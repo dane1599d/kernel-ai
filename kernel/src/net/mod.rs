@@ -87,8 +87,24 @@ fn now() -> Instant {
 pub fn init(transport: SplitTransport) -> Result<(), &'static str> {
     // Every receive buffer and every frame in flight is bounced, one buffer to a
     // request: a slot for each descriptor of both queues (P6 G66).
-    crate::virtio::hal::add_slots(2 * mm::bounce::queue_slots(QUEUE_SIZE as u64, 1, false))
-        .map_err(|_| "net: no bounce slots for the card's queues")?;
+    let slots =
+        crate::virtio::hal::add_slots(2 * mm::bounce::queue_slots(QUEUE_SIZE as u64, 1, false))
+            .map_err(|_| "net: no bounce slots for the card's queues")?;
+    match start(transport) {
+        Ok(()) => {
+            slots.keep();
+            Ok(())
+        }
+        Err(error) => {
+            // Slots a receive buffer still holds stay (`give_back`).
+            crate::virtio::hal::give_back(slots);
+            Err(error)
+        }
+    }
+}
+
+/// [`init`], once the card's bounce slots are set aside.
+fn start(transport: SplitTransport) -> Result<(), &'static str> {
     let mut nic = Nic::new(transport).map_err(|_| "net: virtio-net setup failed")?;
     let interrupts = nic.transport().routed();
     if interrupts {
