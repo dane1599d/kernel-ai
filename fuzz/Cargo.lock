@@ -989,6 +989,7 @@ version = "0.0.0"
 dependencies = [
  "acpitables",
  "agentabi",
+ "appabi",
  "bootslot",
  "captable",
  "deskcore",
@@ -1007,6 +1008,7 @@ dependencies = [
  "kaituf",
  "kaizip",
  "libfuzzer-sys",
+ "livecore",
  "look",
  "netdest",
  "nvme",

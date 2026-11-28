@@ -76,6 +76,8 @@ gguf = { path = "../gguf" }
 kaifs = { path = "../kaifs" }
 nvme = { path = "../nvme" }
 pci = { path = "../pci" }
+appabi = { path = "../appabi" }
+livecore = { path = "../livecore" }
 xhci = { path = "../xhci" }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 kaimedia = { path = "../kaimedia" }
@@ -319,6 +321,27 @@ bench = false
 [[bin]]
 name = "dev_cfg"
 path = "fuzz_targets/dev_cfg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "appabi_call"
+path = "fuzz_targets/appabi_call.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "appabi_wave"
+path = "fuzz_targets/appabi_wave.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "live_sections"
+path = "fuzz_targets/live_sections.rs"
 test = false
 doc = false
 bench = false
