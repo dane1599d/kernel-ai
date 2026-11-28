@@ -137,9 +137,10 @@ fn image(facts: &dyn Facts, sha: &str, short: &str) -> String {
     match sizes.as_slice() {
         [] => format!("MISSING: Release run {} printed no image size", run.named()),
         [(bytes, n)] => format!(
-            "{bytes} bytes ({} MiB), Release run {}, {n} builds",
+            "{bytes} bytes ({} MiB, rounded down), Release run {}, {n} build{}",
             bytes >> 20,
-            run.named()
+            run.named(),
+            if *n == 1 { "" } else { "s" }
         ),
         many => format!(
             "builds DIFFER, Release run {}: {}",
