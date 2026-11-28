@@ -136,17 +136,23 @@ impl<H: Hal> Controller<H> {
                 }
             }
             Decode::HubStatus => {
-                // Bit N is port N (bit 0 the hub itself). The endpoint is armed
-                // again once `service_step` has cleared the ports' changes:
-                // until then the hub would answer at once with the same bits.
-                let mut ports = 0u16;
-                for (byte, bits) in report.iter().take(2).enumerate() {
-                    ports |= u16::from(*bits) << (8 * byte);
+                // Bit N is port N, bit 0 the hub itself; bits past its ports
+                // mean nothing. With something to service the endpoint is armed
+                // again once `service_step` has cleared the changes: until then
+                // the hub would answer at once with the same bits. With nothing,
+                // it is armed now, or the hub would never be heard again.
+                let mut bits = 0u32;
+                for (byte, got) in report.iter().take(2).enumerate() {
+                    bits |= u32::from(*got) << (8 * byte);
                 }
-                if let Some(hub) = self.devices[endpoint.device].as_mut() {
-                    hub.hub_changed |= ports & !1;
+                let marked = self.devices[endpoint.device].as_mut().map_or(0, |hub| {
+                    let marks = (bits & ((2u32 << hub.hub_ports) - 1)) as u16;
+                    hub.hub_changed |= marks;
+                    marks
+                });
+                if marked != 0 {
+                    return;
                 }
-                return;
             }
         }
         self.arm(index);

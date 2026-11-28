@@ -282,7 +282,7 @@ impl<H: Hal> Controller<H> {
         }
     }
 
-    fn give_back(&mut self, page: Dma) {
+    pub(super) fn give_back(&mut self, page: Dma) {
         if let Some(free) = self.spare.iter_mut().find(|p| p.is_none()) {
             *free = Some(page);
         }

@@ -29,6 +29,8 @@ pub struct Device {
     pub(super) powered: bool,
     pub(super) enabled: bool,
     pub(super) change: u16,
+    /// For a hub: its own wHubChange (local power, over-current).
+    hub_change: u16,
 }
 
 impl Device {
@@ -42,6 +44,7 @@ impl Device {
             powered: false,
             enabled: false,
             change: 0,
+            hub_change: 0,
         }
     }
 
@@ -124,6 +127,14 @@ impl Device {
                 _ => return None,
             },
             (0x00, 9) | (0x21, 0x0A) | (0x21, 0x0B) => Vec::new(),
+            (0xA0, 0) if matches!(self.kind, Kind::Hub(_)) => {
+                let [c0, c1] = self.hub_change.to_le_bytes();
+                vec![0, 0, c0, c1]
+            }
+            (0x20, 1) if matches!(self.kind, Kind::Hub(_)) && value < 2 => {
+                self.hub_change &= !(1 << value);
+                Vec::new()
+            }
             (0xA0, 6) => {
                 let Kind::Hub(ports) = &self.kind else {
                     return None;
@@ -212,13 +223,24 @@ impl Device {
         }
     }
 
-    /// The hub's status-change bitmap (USB 2.0 11.12.4): bit N for port N with
-    /// a change not cleared.
+    /// A change of the hub's own (wHubChange bits: 1 local power, 2
+    /// over-current), which its status-change bitmap reports as bit 0.
+    pub fn hub_event(&mut self, change: u16) {
+        self.hub_change |= change;
+    }
+
+    pub fn hub_change(&self) -> u16 {
+        self.hub_change
+    }
+
+    /// The hub's status-change bitmap (USB 2.0 11.12.4): bit 0 for a change
+    /// of its own, bit N for port N with a change not cleared.
     pub fn changes(&self) -> Vec<u8> {
         let Kind::Hub(ports) = &self.kind else {
             return Vec::new();
         };
         let mut bitmap = vec![0u8; (ports.len() + 1).div_ceil(8)];
+        bitmap[0] |= u8::from(self.hub_change != 0);
         for (at, port) in ports.iter().enumerate() {
             if port.as_ref().is_some_and(|d| d.change != 0) {
                 bitmap[(at + 1) / 8] |= 1 << ((at + 1) % 8);

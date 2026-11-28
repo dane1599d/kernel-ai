@@ -9,9 +9,14 @@
 //! endpoint is armed again: until its ports' changes are cleared, a hub would
 //! answer at once with the same bits.
 //!
-//! A hub port's service ends early when its hub goes (its slot is freed) or
-//! the hub's root port changes: that change is serviced first, and detaches
-//! the hub with everything behind it.
+//! A report of the hub's own change (bit 0: its local power or over-current)
+//! is cleared with GET_STATUS and CLEAR_FEATURE on the hub; a report with
+//! nothing to service arms the endpoint again at once.
+//!
+//! A hub port's service ends early when its hub goes (its slot is freed), the
+//! hub's root port changes, or the port of a hub above it that leads to it
+//! does: that change is serviced first, and detaches the hub with everything
+//! behind it.
 
 use super::enumerate::{
     HUB_BUDGET_NS, HUB_RESET_TIMEOUT_NS, RESET_RECOVERY_NS, SETTLE_NS, child_path, child_route,
@@ -59,6 +64,10 @@ impl<H: Hal> Controller<H> {
             self.arm_hubs();
             return None;
         };
+        if number == 0 {
+            self.clear_hub_change(hub);
+            return Some(0);
+        }
         let Ok(status) = self.port_status(hub, number) else {
             self.errors += 1;
             return Some(0);
@@ -109,8 +118,9 @@ impl<H: Hal> Controller<H> {
             .as_ref()
             .filter(|d| d.slot == slot)
             .map(|d| d.root_port);
-        let Some(root) = root.filter(|&root| !self.root_marked(root)) else {
-            // The hub is gone, or its root port changed: that comes first.
+        let Some(root) = root.filter(|&root| !self.root_marked(root) && !self.above_changed(hub))
+        else {
+            // The hub is gone, or the way to it changed: that comes first.
             self.service = Service::Idle;
             return Some(0);
         };
@@ -136,11 +146,11 @@ impl<H: Hal> Controller<H> {
                 Some(RESET_POLL_NS)
             }
             (HubStage::Resetting, Ok(status)) if status.reset_done() => {
-                for feature in [descriptor::C_PORT_RESET, descriptor::C_PORT_CONNECTION] {
-                    let clear = descriptor::clear_port_feature(port, feature);
-                    if self.control(hub, clear).is_err() {
-                        self.errors += 1;
-                    }
+                // Only the reset's change: a connect change since is the next
+                // report's, for a device that came and went meanwhile.
+                let clear = descriptor::clear_port_feature(port, descriptor::C_PORT_RESET);
+                if self.control(hub, clear).is_err() {
+                    self.errors += 1;
                 }
                 self.service = Service::Hub {
                     stage: HubStage::Recovering,
@@ -175,6 +185,48 @@ impl<H: Hal> Controller<H> {
                 Some(0)
             }
         }
+    }
+
+    /// The hub's own change: read with GET_STATUS on the hub, and each bit
+    /// cleared with its feature.
+    fn clear_hub_change(&mut self, hub: usize) {
+        let status = self
+            .read(hub, descriptor::get_hub_status())
+            .and_then(|back| descriptor::PortStatus::parse(&back));
+        let Ok(status) = status else {
+            self.errors += 1;
+            return;
+        };
+        for (bit, feature) in [
+            (0, descriptor::C_HUB_LOCAL_POWER),
+            (1, descriptor::C_HUB_OVER_CURRENT),
+        ] {
+            if status.change & (1 << bit) != 0
+                && self
+                    .control(hub, descriptor::clear_hub_feature(feature))
+                    .is_err()
+            {
+                self.errors += 1;
+            }
+        }
+    }
+
+    /// Whether a hub above the one in device `hub` has a change marked on
+    /// the port that leads to it.
+    fn above_changed(&self, hub: usize) -> bool {
+        let Some(below) = self.devices[hub].as_ref() else {
+            return false;
+        };
+        self.devices.iter().flatten().any(|above| {
+            let tier = tier_of(above.route);
+            let mask = (1u32 << (4 * u32::from(tier))) - 1;
+            let port = (below.route >> (4 * u32::from(tier))) & 0xF;
+            above.root_port == below.root_port
+                && tier < tier_of(below.route)
+                && below.route & mask == above.route
+                && port != 0
+                && above.hub_changed & (1 << port) != 0
+        })
     }
 
     /// Sets up the device on port `port` of the hub in device `hub`, reset

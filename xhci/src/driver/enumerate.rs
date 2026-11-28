@@ -163,6 +163,7 @@ impl<H: Hal> Controller<H> {
             speed,
             translator: path.translator,
             hub_changed: 0,
+            hub_ports: 0,
             ep0: Producer::new(ep0_mem.phys(), ring::ENTRIES),
             ep0_mem,
             output,
@@ -311,7 +312,13 @@ impl<H: Hal> Controller<H> {
         };
         self.write_input(index, add, last, contexts, speed, &path, Some(info));
         let input = self.input_phys(index);
-        self.command(Trb::configure_endpoint(input, slot))?;
+        if let Err(error) = self.command(Trb::configure_endpoint(input, slot)) {
+            // The controller took no ring for an endpoint it was not given.
+            if let Some((_, _, endpoint)) = status {
+                self.give_back(endpoint.ring_mem);
+            }
+            return Err(error);
+        }
         if let Some((_, _, endpoint)) = status
             && let Some(free) = self.endpoints.iter_mut().find(|e| e.is_none())
         {
@@ -325,6 +332,9 @@ impl<H: Hal> Controller<H> {
             hub_ports: Some(hub.ports),
         };
         let ports = hub.ports.min(descriptor::MAX_HUB_PORTS);
+        if let Some(device) = self.devices[index].as_mut() {
+            device.hub_ports = ports;
+        }
         for port in 1..=ports {
             self.control(
                 index,
@@ -339,6 +349,16 @@ impl<H: Hal> Controller<H> {
                 continue;
             }
             let route = child_route(path.route, tier, port);
+            // The connect is handled here: the service acts on a connect
+            // change only, so the hub's first report after this setup does
+            // not take its device for a new one. Cleared before the reset, so
+            // a reconnect during the reset still shows.
+            if status.change & 1 != 0 {
+                self.control(
+                    index,
+                    descriptor::clear_port_feature(port, descriptor::C_PORT_CONNECTION),
+                )?;
+            }
             let outcome = match self.reset_hub_port(index, port) {
                 Ok(status) => {
                     let child = child_path(&path, speed, slot, tier, port, status.speed());
@@ -381,9 +401,10 @@ impl<H: Hal> Controller<H> {
                 return Err(Error::Timeout);
             }
         }
-        for feature in [descriptor::C_PORT_RESET, descriptor::C_PORT_CONNECTION] {
-            self.control(index, descriptor::clear_port_feature(port, feature))?;
-        }
+        self.control(
+            index,
+            descriptor::clear_port_feature(port, descriptor::C_PORT_RESET),
+        )?;
         self.hal.delay(RESET_RECOVERY_NS);
         let status = self.port_status(index, port)?;
         match status.connected() && status.enabled() {
@@ -394,7 +415,11 @@ impl<H: Hal> Controller<H> {
 
     /// Runs a reading control transfer and returns what came, up to
     /// [`READ_BYTES`].
-    fn read(&mut self, index: usize, request: descriptor::Request) -> Result<ReadBack, Error> {
+    pub(super) fn read(
+        &mut self,
+        index: usize,
+        request: descriptor::Request,
+    ) -> Result<ReadBack, Error> {
         let len = self.control(index, request)?.min(READ_BYTES);
         let mut back = ReadBack {
             bytes: [0; READ_BYTES],
@@ -586,7 +611,7 @@ fn kind_of(decode: &Decode) -> Option<DeviceKind> {
 }
 
 /// Bytes a control read brought back.
-struct ReadBack {
+pub(super) struct ReadBack {
     bytes: [u8; READ_BYTES],
     len: usize,
 }
