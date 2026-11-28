@@ -230,7 +230,7 @@ static HHDM: HhdmRequest = HhdmRequest::new();
 #[unsafe(link_section = ".requests")]
 static RSDP: RsdpRequest = RsdpRequest::new();
 
-/// Application processors, in xAPIC mode (flag 0: no x2APIC).
+/// Application processors (flag 0: Limine leaves the mode; `apic` picks it).
 #[used]
 #[unsafe(link_section = ".requests")]
 static MP: MpRequest = MpRequest::new(0);
@@ -431,7 +431,7 @@ fn init_devices() -> &'static acpitables::Platform {
         let apic_id = apic::init_local(platform)?;
         smp::set_boot_lapic(apic_id);
         hpet::init(platform)?;
-        hpet::select_clock(cmdline());
+        hpet::select_clock(cmdline(), platform.virtualbox());
         if cmdline().split_whitespace().any(|word| word == "stamp=ms") {
             serial::stamp_lines(true);
             log!("serial: each line starts with [the kernel clock h the HPET], in seconds");
