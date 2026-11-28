@@ -11,6 +11,8 @@
 //!   "neither", a list after a comma whose first item is not a path, a child
 //!   folder by its bare name, three more apostrophe marks, and the carry
 //!   decided from the last word that keeps off. It only ever adds a refusal.
+//!   Its state-word release ("notes/q3 isn't sorted yet, sort it") is
+//!   decided in [`release`].
 //!
 //! Each pass's own doc says what it reads and what it does not.
 
@@ -18,6 +20,7 @@ use alloc::string::String;
 
 mod added;
 mod main_pass;
+mod release;
 
 /// The first path `line` keeps off, as either pass reads it; `starts_order`
 /// says whether a word after "and" starts another order (a row's cue, as the
