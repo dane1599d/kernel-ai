@@ -81,6 +81,13 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         expect: &["apic: x2APIC (apic=x2apic)", "smp: 12 CPU(s) online"],
         ..case("tlb-x2apic", "test=tlb apic=x2apic")
     },
+    // And in xAPIC, the default: 9 to 16 CPUs came up as 8 before G48 (#1637's
+    // review).
+    TestCase {
+        cpus: Some(12),
+        expect: &["apic: xAPIC", "smp: 12 CPU(s) online"],
+        ..case("smp-xapic-12", "test=smp")
+    },
     case("storm", "test=storm"),
     case("fpu", "test=fpu"),
     case("probe", "test=probe"),
@@ -182,6 +189,13 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
             "runaway-stall: a clock jump past the limit was not run time, and the runaway still died at its limit",
         ],
         ..case("runaway-stall", "test=runaway-stall")
+    },
+    // The TSC clock's fall back to the HPET, forced while every CPU reads the
+    // clock (#1680's review): on KVM, where the TSC is the clock.
+    TestCase {
+        kvm_only: true,
+        expect: &["clock-switch: no CPU's time went back or stood still across the switch"],
+        ..case("clock-switch", "test=clock-switch clock=tsc")
     },
     case("matvec", "test=matvec"),
     // The graft: the model window past 4 GiB, with RAM above 4 GiB for its copies.
