@@ -146,9 +146,11 @@ pub(super) fn draw(state: &mut State, screen: &Screen) {
     let (width, height, desk) = (state.width, state.height, &state.desk);
     let mask = &mut state.mask;
     // Only a client drawn at the screen's scale reads the shadows' light.
-    state.painter.track_shade(shown.iter().any(|(id, _, _, at)| {
-        sharp(scale, *at) && desk.window(*id).is_some_and(|w| !w.minimized)
-    }));
+    state.painter.track_shade(
+        shown.iter().any(|(id, _, _, at)| {
+            sharp(scale, *at) && desk.window(*id).is_some_and(|w| !w.minimized)
+        }),
+    );
     for &clip in &damage {
         // What the painter writes of a window's content in this clip, the mask
         // says whose it is: a hole for a client drawn at the screen's scale (its
