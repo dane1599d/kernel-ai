@@ -34,14 +34,15 @@ const F_FLUSH: u64 = 1 << 9;
 /// one that is not whole blocks; virtio-drivers never reads it (G58).
 const F_BLK_SIZE: u64 = 1 << 6;
 const BLK_SIZE_AT: usize = 20;
-/// virtio-drivers 0.13's virtio-blk queue depth, which it keeps private.
-const QUEUE_SIZE: u64 = 16;
 /// Buffers one request shares: its header, its data and its status byte. The
 /// data is always the staging buffer, used in place; the header (16 bytes), the
-/// status, the device ID ([`ID_LEN`]) and an indirect list of 3 descriptors (48
-/// bytes) are bounced, each within a slot.
+/// status, the device ID ([`ID_LEN`]) and an indirect list of one descriptor
+/// per buffer are bounced, each within a slot.
 const REQUEST_BUFFERS: u64 = 3;
-const _: () = assert!(ID_LEN as u64 <= SLOT_BYTES && 3 * 16 <= SLOT_BYTES);
+/// Bytes in one split-queue descriptor (VIRTIO 1.3 §2.7.5).
+const DESCRIPTOR_BYTES: u64 = 16;
+const _: () =
+    assert!(ID_LEN as u64 <= SLOT_BYTES && REQUEST_BUFFERS * DESCRIPTOR_BYTES <= SLOT_BYTES);
 
 type Device = VirtIOBlk<KernelHal, PciTransport>;
 
@@ -81,10 +82,27 @@ impl Disk {
             }
             false => 1,
         };
-        // With or without indirect descriptors, whichever the device takes.
-        hal::add_slots(queue_slots(QUEUE_SIZE, REQUEST_BUFFERS, true))
+        // Setting up shares no buffer, so the slots are added after it, for the
+        // depth the driver reports; with or without indirect descriptors,
+        // whichever the device takes.
+        let device = Device::new(transport).map_err(|_| "blk: virtio-blk setup failed")?;
+        let depth = u64::from(device.virt_queue_size());
+        let slots = hal::add_slots(queue_slots(depth, REQUEST_BUFFERS, true))
             .map_err(|_| "blk: no bounce slots for the disk's queue")?;
-        let mut device = Device::new(transport).map_err(|_| "blk: virtio-blk setup failed")?;
+        match Self::with_device(device, block, flush) {
+            Ok(disk) => {
+                slots.keep();
+                Ok(disk)
+            }
+            Err(error) => {
+                // The device is gone, and with it every buffer it was shared.
+                hal::give_back(slots);
+                Err(error)
+            }
+        }
+    }
+
+    fn with_device(mut device: Device, block: u64, flush: bool) -> Result<Disk, &'static str> {
         device.disable_interrupts();
         let mut id = [0u8; ID_LEN];
         let serial = match device.device_id(&mut id) {
