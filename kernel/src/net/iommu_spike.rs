@@ -1,26 +1,28 @@
 //! Spike S07-2's bad DMA (ADR 0007, "Spikes that settle it"): with the card
-//! confined by `iommu=spike`, a frame to send is pointed at a canary page
-//! that is in no mapping of its domain. Its read must log an IO_PAGE_FAULT
-//! for that address and leave the canary as it was; the kernel then stops
-//! the card and carries on.
+//! confined by `iommu=spike`, the next receive descriptor it will fill is
+//! pointed at a canary page, whose physical address is an IOVA its domain
+//! does not map, and a ping to the gateway brings a frame in. The card's
+//! write must log an IO_PAGE_FAULT for that address and leave the canary
+//! as it was; the kernel then stops the card and carries on.
 //!
-//! The canary lies in the direct map, so the HAL hands it to the card in
-//! place, at its physical address, which is an IOVA the domain does not map.
+//! Only the descriptor table the card reads is changed: the driver keeps its
+//! own copy of each descriptor, so nothing it frees or copies back moves.
 
-use super::NET;
+use super::{NET, ping};
 use crate::{log, memory, virtio};
+use core::net::Ipv4Addr;
 
 /// The canary's every byte.
 const CANARY: u8 = 0xc5;
-/// Bytes of it sent: the 12-byte header and a minimum frame.
-const SENT: usize = super::virtio_net::HEADER + 60;
+/// The gateway, whose echo reply is the frame the card writes.
+const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 
 /// `test=net-static` with `iommu=spike`, after its pings: the bad DMA.
 pub fn probe() -> Result<(), &'static str> {
     let canary = memory::with(|m| m.allocate_contiguous(1)).ok_or("iommu-spike: no canary page")?;
     let virt = (memory::hhdm() + canary) as *mut u8;
     // SAFETY: the frame was just allocated and is in the direct map; it is
-    // never freed, since the card is reset, not drained.
+    // never freed.
     let page = unsafe {
         core::ptr::write_bytes(virt, CANARY, 4096);
         core::slice::from_raw_parts(virt, 4096)
@@ -28,12 +30,17 @@ pub fn probe() -> Result<(), &'static str> {
     if virtio::iommu::mapped(canary) {
         return Err("iommu-spike: the canary is mapped in the card's domain");
     }
-    // The driver stops first: no poll may reclaim the probe frame.
-    let mut net = NET.lock().take().ok_or("iommu-spike: no network card")?;
-    log!("iommu-spike: the driver is stopped; sending a frame from the canary at {canary:#x}");
-    // SAFETY: the canary is never freed.
-    unsafe { net.device.probe_transmit(&page[..SENT]) }?;
+    let head = {
+        let mut guard = NET.lock();
+        let net = guard.as_mut().ok_or("iommu-spike: no network card")?;
+        net.device.redirect_next_receive(canary)
+    }
+    .ok_or("iommu-spike: no receive descriptor to point at the canary")?;
+    log!("iommu-spike: receive descriptor {head} points at the canary at {canary:#x}; pinging in");
+    // The reply never comes back: the card's write to the canary faults.
+    let _ = ping::ping(GATEWAY, 1, |_, _| {}, || false);
     let fault = virtio::iommu::fault_for(canary);
+    let mut net = NET.lock().take().ok_or("iommu-spike: no network card")?;
     net.device.reset();
     // The rings and buffers stay allocated: the card is reset, and the spike
     // does not unmap and invalidate before freeing them.

@@ -49,8 +49,9 @@ pub(super) const CASES: &[TestCase] = &[
     },
     // Spike S07-2 (ADR 0007): the card confined to its own AMD-Vi domain,
     // ACCESS_PLATFORM negotiated. Its pings and DNS are translated DMA;
-    // then a frame pointed at an unmapped canary page must fault, leave the
-    // canary intact, and cost only the card.
+    // then the card's next receive buffer is pointed at an unmapped canary
+    // page, and its write of a ping reply must fault, leave the canary
+    // intact, and cost only the card.
     TestCase {
         dns: true,
         server: false,
@@ -63,6 +64,7 @@ pub(super) const CASES: &[TestCase] = &[
             "static 10.0.2.15/24 via 10.0.2.2",
             "net-static: 3 of 3 pings to the gateway answered",
             "net-static: kai.test resolved to 10.0.2.99 through dns=",
+            "iommu-spike: receive descriptor ",
             "iommu-spike: IO_PAGE_FAULT at the canary logged",
             "iommu-spike: the canary page is intact",
             "iommu-spike: the card is reset and its driver gone; the kernel carries on",

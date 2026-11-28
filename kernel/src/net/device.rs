@@ -191,19 +191,14 @@ impl NicDevice {
         self.card.get_mut().refill();
     }
 
-    /// Spike S07-2: gives the card `buffer` to send as it is, unbounced when
-    /// it lies in the direct map, and kicks it. Never reclaimed: the card is
-    /// reset after ([`Self::reset`]).
-    ///
-    /// # Safety
-    /// `buffer` must stay allocated until the card is reset.
-    pub unsafe fn probe_transmit(&mut self, buffer: &[u8]) -> Result<(), &'static str> {
-        let card = self.card.get_mut();
-        // SAFETY: the caller keeps `buffer` until the reset.
-        unsafe { card.nic.transmit_begin(buffer) }
-            .map_err(|_| "net: the probe frame was refused")?;
-        card.nic.kick_transmit();
-        Ok(())
+    /// Spike S07-2: points the next receive buffer the card will fill at
+    /// `phys`, in the card's descriptor table only: the descriptor's index.
+    pub fn redirect_next_receive(&mut self, phys: u64) -> Option<u16> {
+        self.card
+            .get_mut()
+            .nic
+            .transport_mut()
+            .redirect_next(super::RECEIVE_QUEUE, phys)
     }
 
     /// Resets the card: it stops all DMA (VirtIO 1.2, 2.1).

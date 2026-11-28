@@ -42,6 +42,7 @@ const ACCESS_PLATFORM: u64 = 1 << 33;
 /// Where a queue's rings are, physical, and its size.
 #[derive(Clone, Copy)]
 struct Rings {
+    descriptors: u64,
     available: u64,
     used: u64,
     size: u32,
@@ -136,6 +137,40 @@ impl SplitTransport {
         // Hal::dma_alloc in the direct map, `4 + 2 * size` bytes at least, and
         // lives while the queue does; `idx` is 2-aligned.
         Some(unsafe { read_ring(rings.available + 2) })
+    }
+
+    /// Spike S07-2: points the buffer of the next descriptor the device will
+    /// use on `queue` at `phys`, in the descriptor table the device reads
+    /// only (the driver keeps its own copy, VirtQueue's shadow). The
+    /// descriptor's index; None when the queue is not kept, holds no buffer
+    /// the device has not used, or the next is indirect.
+    pub fn redirect_next(&mut self, queue: u16, phys: u64) -> Option<u16> {
+        let rings = (*self.rings.get(usize::from(queue))?)?;
+        let size = u64::from(rings.size);
+        // SAFETY: as in `avail_idx` and `avail_event`: the used ring's `idx`
+        // and the available ring's `idx` and entries are inside rings the
+        // driver allocated in the direct map, all 2-aligned.
+        let (used, avail) = unsafe { (read_ring(rings.used + 2), read_ring(rings.available + 2)) };
+        if used == avail {
+            return None;
+        }
+        // SAFETY: entry `used % size` is inside the available ring.
+        let head = unsafe { read_ring(rings.available + 4 + 2 * (u64::from(used) % size)) };
+        if u64::from(head) >= size {
+            return None;
+        }
+        // A descriptor is 16 bytes: addr, len, flags at 12 (VirtIO 1.2, 2.7.5).
+        let at = crate::memory::hhdm() + rings.descriptors + 16 * u64::from(head);
+        // SAFETY: descriptor `head` is inside the table the driver allocated in
+        // the direct map, 16-aligned; the device reads it, so the accesses are
+        // volatile.
+        unsafe {
+            if ((at + 12) as *const u16).read_volatile() & 4 != 0 {
+                return None;
+            }
+            (at as *mut u64).write_volatile(phys);
+        }
+        Some(head)
     }
 
     /// Gives `queue` MSI-X table entry `entry` when it is set up; every other
@@ -239,6 +274,7 @@ impl Transport for SplitTransport {
         self.write64(QUEUE_DEVICE, device_area);
         if let Some(kept) = self.rings.get_mut(usize::from(queue)) {
             *kept = Some(Rings {
+                descriptors,
                 available: driver_area,
                 used: device_area,
                 size,
