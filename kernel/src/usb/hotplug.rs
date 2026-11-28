@@ -144,6 +144,7 @@ pub fn self_test() -> Result<(), &'static str> {
                     let keys = KEYS.load(Ordering::Relaxed) - keys_at;
                     // Each letter and Enter, down and up.
                     if keys < 2 * (line.len() as u64 + 1) {
+                        log!("usb: hot-plug: {line:?} came with {keys} USB key changes");
                         return Err("usb: a line came from another keyboard, not over USB");
                     }
                     log!("usb: hot-plug: {line:?} typed whole over USB ({keys} key changes)");

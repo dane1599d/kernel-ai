@@ -272,9 +272,12 @@ pub(super) const CASES: &[TestCase] = &[
     // unplugged, and sets up a keyboard plugged in on the first one's port.
     // Every key typed comes whole, over USB. QEMU's USB ports 1 and 2 are the
     // xHCI's root ports 5 and 6: qemu-xhci numbers its USB 3 ports first.
+    // No 8042: QEMU then has no PS/2 keyboard to send a key to instead, so a
+    // key the USB path does not count fails the case rather than hiding.
     TestCase {
         usb: &["usb-kbd,id=kbd1,port=1"],
         keys: &[USB_HOTPLUG],
+        no_8042: true,
         expect: &[
             "usb: hot-plug thread started",
             "usb: port 6: mouse 0627:0001, ",
