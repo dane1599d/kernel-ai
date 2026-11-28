@@ -5,9 +5,15 @@
 //! function of the space as the function reads now, so it is host-tested and
 //! fuzzed; the kernel's handler (not written yet) asks it before every write.
 //!
-//! A driver may move a device's BARs, steal its interrupts or turn off its
-//! own isolation (Interrupt Disable, SERR) only by writing here, so the filter
-//! fails closed: whatever it cannot read with confidence is refused.
+//! A driver may move a device's BARs or steal its interrupts only by writing
+//! here, so the filter fails closed: whatever it cannot read with confidence is
+//! refused. It refuses the writes named below and no others. It is not an
+//! isolation boundary by itself: the registers of every other capability (PCIe
+//! Device and Link Control, power management, vendor capabilities) stay
+//! writable, and what keeps a function's DMA and interrupts inside its own
+//! allowance is the IOMMU and the interrupt remapping the kernel programs, not
+//! this filter. Of the capabilities that can change what a function decodes or
+//! how it addresses memory, it refuses the bodies of the ones below.
 //!
 //! `space` is the function's configuration space as read: 256 bytes, or 4096
 //! for PCIe, and no other size. The write is `width` bytes (1, 2 or 4) of
@@ -37,12 +43,15 @@
 //!   from 0x100 (a zero header dword there means none). Each header dword is
 //!   refused, and the bodies of SR-IOV (ID 0x0010, 0x40 bytes), Resizable BAR
 //!   (0x0015) and VF Resizable BAR (0x0024), 0x34 bytes each, which move BARs
-//!   too, from the capability's start whatever follows it. `next` is masked
-//!   with 0xFFC; it is 0, which ends the walk, or at least 0x100. The list is
-//!   malformed, and then every extended write is refused, when it has a loop, a
-//!   pointer out of range or an all-ones header; a capability that starts
-//!   inside a BAR mover's body; or a Multicast capability (0x0012), which has
-//!   a base address.
+//!   too, and of ACS (0x000D, 8 bytes and the egress control vector when the
+//!   capability has one), ATS (0x000F, 8), PRI (0x0013, 0x10) and PASID
+//!   (0x001B, 8), which change how a function's requests are routed or
+//!   translated, from the capability's start whatever follows it. `next` is
+//!   masked with 0xFFC; it is 0, which ends the walk, or at least 0x100. The
+//!   list is malformed, and then every extended write is refused, when it has
+//!   a loop, a pointer out of range or an all-ones header; a capability whose
+//!   body of those runs past 0xFFF or contains another capability's start; or
+//!   a Multicast capability (0x0012), which has a base address.
 //! - A write that overlaps any refused byte is refused.
 //!
 //! The walks bound their work and their stack: a bitmap of 512 bytes of refused
@@ -82,12 +91,24 @@ const CAP_MSIX: u8 = 0x11;
 const CAP_ENHANCED_ALLOCATION: u8 = 0x14;
 const MSIX_BYTES: usize = 12;
 const EXT_MULTICAST: u16 = 0x0012;
+const EXT_ACS: u16 = 0x000D;
+const EXT_ATS: u16 = 0x000F;
+const EXT_PRI: u16 = 0x0013;
+const EXT_PASID: u16 = 0x001B;
 const EXT_SRIOV: u16 = 0x0010;
 const EXT_RESIZABLE_BAR: u16 = 0x0015;
 const EXT_VF_RESIZABLE_BAR: u16 = 0x0024;
 /// The spec's lengths of the capabilities that move BARs, from their start.
 const SRIOV_BYTES: usize = 0x40;
 const RESIZABLE_BAR_BYTES: usize = 0x34;
+const ATS_BYTES: usize = 8;
+const PRI_BYTES: usize = 0x10;
+const PASID_BYTES: usize = 8;
+/// ACS: the header and its capability and control registers, then, when the
+/// capability register's Egress Control bit (5) is set, one bit per egress port
+/// (its bits 15:8, 0 meaning 256) in whole dwords.
+const ACS_BYTES: usize = 8;
+const ACS_EGRESS_CONTROL: u32 = 1 << 5;
 
 /// Why a write was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,8 +129,8 @@ pub enum Refused {
     CommandBits,
     /// The header type is neither 0 nor 1: nothing above the header is written.
     HeaderType,
-    /// A capability's ID or next byte, or the body of MSI, MSI-X, SR-IOV or a
-    /// Resizable BAR.
+    /// A capability's ID or next byte, or the body of MSI, MSI-X, SR-IOV, a
+    /// Resizable BAR, ACS, ATS, PRI or PASID.
     Capability,
     /// The standard list is malformed, so nothing from 0x40 up is written.
     BadList,
@@ -283,13 +304,31 @@ fn extended(space: &[u8], refused: &mut Bytes) -> Result<(), ()> {
         let body = match (dword(dword_at) & 0xFFFF) as u16 {
             EXT_SRIOV => SRIOV_BYTES,
             EXT_RESIZABLE_BAR | EXT_VF_RESIZABLE_BAR => RESIZABLE_BAR_BYTES,
+            EXT_ATS => ATS_BYTES,
+            EXT_PRI => PRI_BYTES,
+            EXT_PASID => PASID_BYTES,
+            EXT_ACS if dword_at + ACS_BYTES > EXTENDED_END => return Err(()),
+            EXT_ACS => {
+                let register = dword(dword_at + 4);
+                match register & ACS_EGRESS_CONTROL {
+                    0 => ACS_BYTES,
+                    _ => match (register >> 8 & 0xFF) as usize {
+                        0 => ACS_BYTES + 256 / 8,
+                        ports => ACS_BYTES + ports.div_ceil(32) * 4,
+                    },
+                }
+            }
             // A base address of its own.
             EXT_MULTICAST => return Err(()),
             _ => continue,
         };
+        // A body that runs off the space is not one the function has.
+        if dword_at + body > EXTENDED_END {
+            return Err(());
+        }
         // Another capability starting inside the body would leave it unowned
         // by the walk's order: a malformed list, however it came to be.
-        let inside = (dword_at + 4..(dword_at + body).min(EXTENDED_END)).step_by(4);
+        let inside = (dword_at + 4..dword_at + body).step_by(4);
         if inside
             .into_iter()
             .any(|a| starts[slot(a) / 64] >> (slot(a) % 64) & 1 != 0)
