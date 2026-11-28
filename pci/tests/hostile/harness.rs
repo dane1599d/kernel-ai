@@ -18,7 +18,7 @@
 
 #![allow(dead_code)]
 
-use pci::cfg::allow_write;
+use pci::cfg::{Refused, allow_write};
 
 pub const HEADER_BYTES: usize = 8;
 
@@ -70,14 +70,16 @@ pub fn check(space: &[u8], offset: u16, width: u8, value: u32) {
         assert_eq!(verdict.is_ok(), wanted, "header write {offset:#x}/{width}");
         return;
     }
+    // The model's verdict, with the reason where it knows one, is the
+    // filter's: an allowed write when the model allows, and the same
+    // `Refused` when it does not.
     let model = Model::of(space);
-    if model.refuses(start, end) {
-        assert!(
-            verdict.is_err(),
-            "{offset:#x}/{width} touches {:?}",
-            model.why(start, end)
-        );
-    }
+    assert_eq!(
+        verdict,
+        model.verdict(start, end),
+        "{offset:#x}/{width} touches {:?}",
+        model.why(start, end)
+    );
     if verdict.is_err() {
         return;
     }
@@ -96,8 +98,10 @@ pub fn check(space: &[u8], offset: u16, width: u8, value: u32) {
 
 /// What a device's space says about the bytes it owns, from the spec.
 struct Model {
-    /// Every write from 0x40 up (or from 0x100 up) is refused.
-    all_above_header: bool,
+    /// Every write from 0x40 up is refused: the header type, or the list.
+    bad_type: bool,
+    bad_list: bool,
+    /// Every write from 0x100 up is refused.
     all_extended: bool,
     /// Byte ranges the capabilities own.
     ranges: Vec<(usize, usize)>,
@@ -106,14 +110,15 @@ struct Model {
 impl Model {
     fn of(space: &[u8]) -> Model {
         let mut model = Model {
-            all_above_header: space[0x0E] & 0x7F > 1,
+            bad_type: space[0x0E] & 0x7F > 1,
+            bad_list: false,
             all_extended: false,
             ranges: Vec::new(),
         };
-        if space[6] & 0x10 != 0 && !model.all_above_header {
+        if space[6] & 0x10 != 0 && !model.bad_type {
             model.standard(space);
         }
-        if !model.all_above_header {
+        if !model.bad_type && !model.bad_list {
             model.extended(space);
         }
         model
@@ -126,7 +131,7 @@ impl Model {
             // A pointer out of range, a revisit, or more hops than a dword
             // each in 0x40..0x100 allows.
             if !(0x40..=0xFC).contains(&at) || visited.contains(&at) || visited.len() == 48 {
-                self.all_above_header = true;
+                self.bad_list = true;
                 return;
             }
             visited.push(at);
@@ -139,13 +144,13 @@ impl Model {
                     [usize::from(control >> 8 & 1)],
                 0x11 => 12,
                 0x14 | 0x08 => {
-                    self.all_above_header = true;
+                    self.bad_list = true;
                     return;
                 }
                 _ => 0,
             };
             if at + len > 0x100 {
-                self.all_above_header = true;
+                self.bad_list = true;
                 return;
             }
             self.ranges.push((at, at + len));
@@ -181,24 +186,57 @@ impl Model {
             let len = match id {
                 0x0010 => 0x40,
                 0x0015 | 0x0024 => 0x34,
+                0x000F | 0x001B => 8,
+                0x0013 => 0x10,
+                0x000D => {
+                    if start + 8 > 4096 {
+                        self.all_extended = true;
+                        return;
+                    }
+                    let cap = dword(start + 4);
+                    // Egress Control (bit 5): a vector of bits 15:8 ports.
+                    let field = (cap >> 8 & 0xFF) as usize;
+                    let ports = match (cap >> 5 & 1, field) {
+                        (0, _) => 0,
+                        (_, 0) => 256,
+                        (_, n) => n,
+                    };
+                    8 + ports.div_ceil(32) * 4
+                }
                 0x0012 => {
                     self.all_extended = true;
                     return;
                 }
                 _ => continue,
             };
-            if caps.iter().any(|c| c.0 > start && c.0 < start + len) {
+            if start + len > 4096 || caps.iter().any(|c| c.0 > start && c.0 < start + len) {
                 self.all_extended = true;
                 return;
             }
-            self.ranges.push((start, (start + len).min(4096)));
+            self.ranges.push((start, start + len));
         }
     }
 
     fn refuses(&self, start: usize, end: usize) -> bool {
-        (self.all_above_header && end > 0x40)
-            || (self.all_extended && end > 0x100)
-            || self.ranges.iter().any(|&(a, b)| a < end && start < b)
+        self.verdict(start, end).is_err()
+    }
+
+    /// The filter's order: header type, then the standard list, then the
+    /// extended list (only for a write in it), then what a capability owns.
+    fn verdict(&self, start: usize, end: usize) -> Result<(), Refused> {
+        if self.bad_type {
+            return Err(Refused::HeaderType);
+        }
+        if self.bad_list {
+            return Err(Refused::BadList);
+        }
+        if self.all_extended && start >= 0x100 {
+            return Err(Refused::BadExtended);
+        }
+        match self.ranges.iter().any(|&(a, b)| a < end && start < b) {
+            true => Err(Refused::Capability),
+            false => Ok(()),
+        }
     }
 
     fn why(&self, start: usize, end: usize) -> Option<(usize, usize)> {

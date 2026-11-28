@@ -249,12 +249,87 @@ fn bar_movers_are_refused_for_their_spec_length_whatever_follows() {
         refused(&s, 0x200, 4, 0, Refused::Capability);
         ok(&s, 0x204, 4, 0);
     }
-    // At the end of the space the body is clipped there, not past it.
+    // A body that ends exactly at 0x1000 is fine; one past it is not a
+    // capability the function has, so the extended list is malformed.
+    let mut s = space(4096);
+    put(&mut s, 0x100, &(0x0001u32 | 0xFC0 << 20).to_le_bytes());
+    put(&mut s, 0xFC0, &(0x0010u32 | 1 << 16).to_le_bytes());
+    refused(&s, 0xFFC, 4, 0, Refused::Capability);
+    ok(&s, 0xFBC, 4, 0);
+    for (id, at) in [(0x0010u32, 0xFC4usize), (0x0015, 0xFD0), (0x0024, 0xFFC)] {
+        let mut s = space(4096);
+        put(
+            &mut s,
+            0x100,
+            &(0x0001u32 | (at as u32) << 20).to_le_bytes(),
+        );
+        put(&mut s, at, &(id | 1 << 16).to_le_bytes());
+        for offset in [0x100, 0x104, 0x800, at as u16] {
+            refused(&s, offset, 4, 0, Refused::BadExtended);
+        }
+        ok(&s, 0x40, 4, 0); // the standard space is not the extended list
+    }
+}
+
+#[test]
+fn the_routing_capabilities_are_refused_for_their_spec_length() {
+    // ACS 8 bytes, ATS 8, PRI 0x10, PASID 8, each with another capability
+    // right after it, which stays refused for its header and no more.
+    for (id, bytes) in [
+        (0x000Du32, 8usize),
+        (0x000F, 8),
+        (0x0013, 0x10),
+        (0x001B, 8),
+    ] {
+        let mut s = space(4096);
+        put(&mut s, 0x100, &(id | 1 << 16 | 0x200 << 20).to_le_bytes());
+        put(&mut s, 0x200, &(0x0001u32 | 1 << 16).to_le_bytes());
+        for offset in (0x100..0x100 + bytes as u16).step_by(4) {
+            refused(&s, offset, 4, 0, Refused::Capability);
+            refused(&s, offset + 2, 2, 0, Refused::Capability);
+        }
+        ok(&s, 0x100 + bytes as u16, 4, 0);
+        refused(&s, 0x200, 4, 0, Refused::Capability);
+        ok(&s, 0x204, 4, 0);
+        // Another capability starting inside the body is a malformed list.
+        let mut s = space(4096);
+        put(&mut s, 0x100, &(id | 1 << 16 | 0x104 << 20).to_le_bytes());
+        put(&mut s, 0x104, &(0x0001u32 | 1 << 16).to_le_bytes());
+        refused(&s, 0x800, 4, 0, Refused::BadExtended);
+    }
+}
+
+#[test]
+fn acs_has_an_egress_control_vector_when_its_capability_register_says_so() {
+    // (capability register, body bytes)
+    for (register, bytes) in [
+        (0u32, 8usize),
+        (0x0000_2000, 8),      // a size without the Egress Control bit is ignored
+        (0x0000_0820, 12),     // 8 ports: one dword
+        (0x0000_2020, 12),     // 32 ports
+        (0x0000_2120, 16),     // 33 ports: two dwords
+        (0x0000_0020, 8 + 32), // 0 means 256 ports
+        (0x0000_FF20, 8 + 32),
+    ] {
+        let mut s = space(4096);
+        put(&mut s, 0x100, &(0x000Du32 | 1 << 16).to_le_bytes());
+        put(&mut s, 0x104, &register.to_le_bytes());
+        for offset in (0x100..0x100 + bytes as u16).step_by(4) {
+            refused(&s, offset, 4, 0, Refused::Capability);
+        }
+        ok(&s, 0x100 + bytes as u16, 4, 0);
+    }
+    // ACS in the last dword has no room for its registers.
+    let mut s = space(4096);
+    put(&mut s, 0x100, &(0x0001u32 | 0xFFC << 20).to_le_bytes());
+    put(&mut s, 0xFFC, &(0x000Du32 | 1 << 16).to_le_bytes());
+    refused(&s, 0x800, 4, 0, Refused::BadExtended);
+    // One whose vector runs off the end likewise.
     let mut s = space(4096);
     put(&mut s, 0x100, &(0x0001u32 | 0xFE0 << 20).to_le_bytes());
-    put(&mut s, 0xFE0, &(0x0010u32 | 1 << 16).to_le_bytes());
-    refused(&s, 0xFFC, 4, 0, Refused::Capability);
-    ok(&s, 0xFDC, 4, 0);
+    put(&mut s, 0xFE0, &(0x000Du32 | 1 << 16).to_le_bytes());
+    put(&mut s, 0xFE4, &0x0000_0020u32.to_le_bytes()); // 256 ports: ends at 0x1008
+    refused(&s, 0x800, 4, 0, Refused::BadExtended);
 }
 
 #[test]
@@ -331,6 +406,26 @@ fn an_msi_or_msix_body_past_0xff_is_a_malformed_standard_list() {
     s[0x34] = 0xF0;
     put(&mut s, 0xF0, &msi(0x0080));
     refused(&s, 0xFE, 2, 0, Refused::Capability);
+    ok(&s, 0x100, 4, 0);
+}
+
+#[test]
+fn an_msi_of_24_bytes_at_0xe8_and_an_msix_at_0xf4_end_exactly_at_0x100() {
+    let mut s = space(4096);
+    s[0x34] = 0xE8;
+    put(&mut s, 0xE8, &[0x05, 0x00, 0x80, 0x01]); // 64-bit and masking: 24
+    for offset in (0xE8..0x100).step_by(4) {
+        refused(&s, offset, 4, 0, Refused::Capability);
+    }
+    ok(&s, 0xE4, 4, 0);
+    ok(&s, 0x100, 4, 0);
+    let mut s = space(4096);
+    s[0x34] = 0xF4;
+    put(&mut s, 0xF4, &[0x11, 0x00, 0x00, 0x80]);
+    for offset in (0xF4..0x100).step_by(4) {
+        refused(&s, offset, 4, 0, Refused::Capability);
+    }
+    ok(&s, 0xF0, 4, 0);
     ok(&s, 0x100, 4, 0);
 }
 
