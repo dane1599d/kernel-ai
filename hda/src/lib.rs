@@ -12,6 +12,8 @@
 #![no_std]
 
 #[cfg(test)]
+extern crate self as hda;
+#[cfg(test)]
 extern crate std;
 
 pub mod controller;
