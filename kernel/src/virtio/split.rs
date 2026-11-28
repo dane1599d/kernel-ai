@@ -35,6 +35,9 @@ pub const COMMON_CFG_BYTES: u64 = 56;
 const NO_VECTOR: u16 = 0xFFFF;
 /// Queues whose rings are kept: the network card's two.
 const KEPT_QUEUES: usize = 2;
+/// VIRTIO_F_ACCESS_PLATFORM (VirtIO 1.2, 6): the device's DMA goes through
+/// the platform's IOMMU.
+const ACCESS_PLATFORM: u64 = 1 << 33;
 
 /// Where a queue's rings are, physical, and its size.
 #[derive(Clone, Copy)]
@@ -54,6 +57,11 @@ pub struct SplitTransport {
     rings: [Option<Rings>; KEPT_QUEUES],
     /// Whether the device took that entry when the queue was set up.
     routed_taken: bool,
+    /// The function's requester ID: bus << 8 | device << 3 | function.
+    device_id: u16,
+    /// Spike S07-2: whether its DMA is confined by the IOMMU, so
+    /// ACCESS_PLATFORM is negotiated and each queue's rings are mapped.
+    confined: bool,
 }
 
 /// Where `function`'s common configuration structure lies, from its
@@ -80,15 +88,30 @@ pub fn common_cfg(ecam: &EcamAccess, function: DeviceFunction) -> Option<(u8, u6
 }
 
 impl SplitTransport {
-    /// Wraps `inner`, whose common configuration is mapped at `common`.
-    pub fn new(inner: PciTransport, common: u64) -> Self {
+    /// Wraps `inner`, whose common configuration is mapped at `common`;
+    /// `device_id` is the function's requester ID.
+    pub fn new(inner: PciTransport, common: u64, device_id: u16) -> Self {
         Self {
             inner,
             common,
             routed: None,
             routed_taken: false,
             rings: [None; KEPT_QUEUES],
+            device_id,
+            confined: false,
         }
+    }
+
+    /// Spike S07-2: confines the device's DMA to its own IOMMU domain when
+    /// `iommu=spike` kept a unit and the device offers ACCESS_PLATFORM.
+    /// Called before the driver's init: whether it was.
+    pub fn confine(&mut self) -> core::result::Result<bool, &'static str> {
+        if !super::iommu::spike_on() || self.inner.read_device_features() & ACCESS_PLATFORM == 0 {
+            return Ok(false);
+        }
+        super::iommu::confine(self.device_id)?;
+        self.confined = true;
+        Ok(true)
     }
 
     /// The device's `avail_event` for `queue`, the available index it wants to
@@ -157,7 +180,8 @@ impl Transport for SplitTransport {
     }
 
     fn write_driver_features(&mut self, driver_features: u64) {
-        self.inner.write_driver_features(driver_features)
+        let platform = if self.confined { ACCESS_PLATFORM } else { 0 };
+        self.inner.write_driver_features(driver_features | platform)
     }
 
     fn max_queue_size(&mut self, queue: u16) -> u32 {
@@ -192,6 +216,14 @@ impl Transport for SplitTransport {
         driver_area: PhysAddr,
         device_area: PhysAddr,
     ) {
+        if self.confined {
+            // The split rings' sizes (VirtIO 1.2, 2.7): the device reaches
+            // them through the domain, at IOVA = physical address.
+            let size = u64::from(size);
+            super::iommu::map(descriptors, 16 * size);
+            super::iommu::map(driver_area, 6 + 2 * size);
+            super::iommu::map(device_area, 6 + 8 * size);
+        }
         self.write16(QUEUE_SELECT, queue);
         self.write16(QUEUE_SIZE, size as u16);
         if let Some((routed, entry)) = self.routed {

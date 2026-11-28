@@ -47,6 +47,28 @@ pub(super) const CASES: &[TestCase] = &[
         ],
         ..case("net-static", "test=net-static ip=static")
     },
+    // Spike S07-2 (ADR 0007): the card confined to its own AMD-Vi domain,
+    // ACCESS_PLATFORM negotiated. Its pings and DNS are translated DMA;
+    // then a frame pointed at an unmapped canary page must fault, leave the
+    // canary intact, and cost only the card.
+    TestCase {
+        dns: true,
+        server: false,
+        iommu: true,
+        iommu_platform: true,
+        expect: &[
+            "iommu-spike: the unit is kept for one confined device",
+            "iommu-spike: 00:",
+            "net: the card's DMA is confined by the IOMMU (ACCESS_PLATFORM)",
+            "static 10.0.2.15/24 via 10.0.2.2",
+            "net-static: 3 of 3 pings to the gateway answered",
+            "net-static: kai.test resolved to 10.0.2.99 through dns=",
+            "iommu-spike: IO_PAGE_FAULT at the canary logged",
+            "iommu-spike: the canary page is intact",
+            "iommu-spike: the card is reset and its driver gone; the kernel carries on",
+        ],
+        ..case("iommu-spike", "test=net-static ip=static iommu=spike")
+    },
     // P5 task 1: a NetDest handle resolves only names under its hosts, a
     // connect counts only for what it resolved or names, and it only shrinks.
     TestCase {

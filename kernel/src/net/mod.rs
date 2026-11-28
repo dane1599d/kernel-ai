@@ -10,6 +10,7 @@
 
 pub mod dest;
 mod device;
+pub mod iommu_spike;
 pub mod ping;
 pub mod resolve;
 pub mod setup;
@@ -104,7 +105,12 @@ pub fn init(transport: SplitTransport) -> Result<(), &'static str> {
 }
 
 /// [`init`], once the card's bounce slots are set aside.
-fn start(transport: SplitTransport) -> Result<(), &'static str> {
+fn start(mut transport: SplitTransport) -> Result<(), &'static str> {
+    // Spike S07-2: with iommu=spike, the card's DMA goes through its own
+    // IOMMU domain, ACCESS_PLATFORM negotiated.
+    if transport.confine()? {
+        log!("net: the card's DMA is confined by the IOMMU (ACCESS_PLATFORM)");
+    }
     let mut nic = Nic::new(transport).map_err(|_| "net: virtio-net setup failed")?;
     let interrupts = nic.transport().routed();
     if interrupts {

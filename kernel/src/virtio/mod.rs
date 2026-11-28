@@ -8,7 +8,7 @@ pub mod hal;
 // The AMD IOMMU (ADR 0007 section 5): not virtio, but its bring-up comes
 // first in this walk's `init`, before any driver here starts DMA.
 #[path = "../iommu.rs"]
-mod iommu;
+pub(crate) mod iommu;
 mod pci;
 pub mod split;
 

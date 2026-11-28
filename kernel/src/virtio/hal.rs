@@ -85,6 +85,8 @@ pub fn add_slots(slots: u64) -> Result<Slots, &'static str> {
             give_back(added);
             return Err("virtio: the bounce pool cannot track more slots");
         }
+        // Spike S07-2: a confined device may be handed any slot.
+        super::iommu::bounce_added(phys, pages);
         added.runs.push((phys, pages));
         left -= run;
     }

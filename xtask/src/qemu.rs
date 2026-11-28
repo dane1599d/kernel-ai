@@ -137,6 +137,11 @@ pub fn args(
     for (at, word) in iommu.iter().enumerate() {
         args.insert(2 + at, word.to_string());
     }
+    if sizing.iommu_platform
+        && let Some(at) = args.iter().position(|arg| arg == NET_DEVICE)
+    {
+        args[at] = format!("{NET_DEVICE},disable-legacy=on,iommu_platform=on");
+    }
     args.push("-smp".into());
     args.push(vm_cpus(accel, sizing).to_string());
     args.push("-drive".into());
@@ -814,5 +819,24 @@ mod tests {
         assert_eq!(list[..4], ["-machine", "q35", "-device", "amd-iommu"]);
         let plain = super::args(&firmware, Accel::Kvm, true, None, Sizing::default());
         assert!(!plain.iter().any(|w| w == "amd-iommu"));
+        assert!(!plain.iter().any(|w| w.contains("iommu_platform")));
+    }
+
+    /// Spike S07-2's card: modern only, its DMA through the IOMMU.
+    #[test]
+    fn an_iommu_platform_case_gets_a_confinable_card() {
+        let firmware = Firmware {
+            code: PathBuf::from("code.fd"),
+            vars: PathBuf::from("target/ovmf-vars.fd"),
+        };
+        let sizing = Sizing {
+            iommu: true,
+            iommu_platform: true,
+            ..Sizing::default()
+        };
+        let list = super::args(&firmware, Accel::Kvm, true, None, sizing);
+        let card = super::NET_DEVICE;
+        assert!(list.contains(&format!("{card},disable-legacy=on,iommu_platform=on")));
+        assert!(!list.iter().any(|w| w == card));
     }
 }
