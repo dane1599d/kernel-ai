@@ -105,6 +105,13 @@ pub(super) fn refresh_bar(state: &mut State) {
     }
 }
 
+/// Whether a client drawn at `at` is shown at the screen's scale, as its own
+/// px: the frame holds only its hole, and the overlay reads the shadows' light.
+/// At 1x there is no such client.
+fn sharp(scale: u32, at: u32) -> bool {
+    scale != deskcore::scale::ONE && at == scale
+}
+
 /// Repaints the damage into the frame, copies it to the screen and flushes it.
 pub(super) fn draw(state: &mut State, screen: &Screen) {
     taskbar::damage(state);
@@ -139,9 +146,9 @@ pub(super) fn draw(state: &mut State, screen: &Screen) {
     let (width, height, desk) = (state.width, state.height, &state.desk);
     let mask = &mut state.mask;
     // Only a client drawn at the screen's scale reads the shadows' light.
-    state.painter.track_shade(
-        scale != deskcore::scale::ONE && shown.iter().any(|(_, _, _, at)| *at == scale),
-    );
+    state.painter.track_shade(shown.iter().any(|(id, _, _, at)| {
+        sharp(scale, *at) && desk.window(*id).is_some_and(|w| !w.minimized)
+    }));
     for &clip in &damage {
         // What the painter writes of a window's content in this clip, the mask
         // says whose it is: a hole for a client drawn at the screen's scale (its
@@ -153,7 +160,7 @@ pub(super) fn draw(state: &mut State, screen: &Screen) {
                     .iter()
                     .find(|(w, ..)| *w == id)
                     .and_then(|(_, pid, buffer, drawn_at)| {
-                        let sharp = scale != deskcore::scale::ONE && *drawn_at == scale;
+                        let sharp = sharp(scale, *drawn_at);
                         source(pools, *pid, buffer).map(|source| (source, sharp))
                     });
             let mut pixels = Pixels {
