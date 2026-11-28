@@ -7,6 +7,7 @@ mod enumerate;
 mod fake;
 #[cfg(test)]
 mod hotplug;
+mod hub_ports;
 #[cfg(test)]
 mod hubs;
 mod poll;
@@ -84,6 +85,8 @@ enum Decode {
     BootKeyboard(hid::Keyboard),
     BootMouse,
     Report(DeviceKind, PointerLayout),
+    /// A hub's status-change endpoint: a bitmap of its ports that changed.
+    HubStatus,
 }
 
 /// One interrupt-IN endpoint with its ring and report buffer.
@@ -133,6 +136,13 @@ struct Device {
     /// Where it is: its root port, and its route behind hubs (0 on the port).
     root_port: u8,
     route: u32,
+    speed: u8,
+    /// The transaction translator a low- or full-speed device behind a
+    /// high-speed hub talks through: that hub's slot and port.
+    translator: Option<(u8, u8)>,
+    /// For a hub: its ports whose status changed, a bit per port, from its
+    /// status-change endpoint, not serviced yet.
+    hub_changed: u16,
     output: Dma,
     input: Dma,
     ep0: Producer,

@@ -135,6 +135,19 @@ impl<H: Hal> Controller<H> {
                     });
                 }
             }
+            Decode::HubStatus => {
+                // Bit N is port N (bit 0 the hub itself). The endpoint is armed
+                // again once `service_step` has cleared the ports' changes:
+                // until then the hub would answer at once with the same bits.
+                let mut ports = 0u16;
+                for (byte, bits) in report.iter().take(2).enumerate() {
+                    ports |= u16::from(*bits) << (8 * byte);
+                }
+                if let Some(hub) = self.devices[endpoint.device].as_mut() {
+                    hub.hub_changed |= ports & !1;
+                }
+                return;
+            }
         }
         self.arm(index);
     }
@@ -231,9 +244,14 @@ impl<H: Hal> Controller<H> {
         }
     }
 
-    /// How many interrupt endpoints have a transfer queued: a device that
-    /// stopped answering drops out.
+    /// How many HID interrupt endpoints have a transfer queued: a device that
+    /// stopped answering drops out. Hubs' status-change endpoints are not
+    /// counted.
     pub fn listening(&self) -> usize {
-        self.endpoints.iter().flatten().filter(|e| e.armed).count()
+        self.endpoints
+            .iter()
+            .flatten()
+            .filter(|e| e.armed && !matches!(e.decode, Decode::HubStatus))
+            .count()
     }
 }
