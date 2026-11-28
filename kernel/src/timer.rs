@@ -26,7 +26,16 @@ pub fn rate_hz() -> u64 {
 fn period_ns() -> u64 {
     1_000_000_000 / rate_hz()
 }
-const CALIBRATION_NS: u64 = 10_000_000;
+/// The calibration: [`CALIBRATION_WINDOWS`] windows of [`CALIBRATION_WINDOW_NS`]
+/// (10 ms in all, as one window was before), whose median rate is kept
+/// ([`acpitables::hpet_counter::calibrated_rate`]). Each window's ends are the
+/// quickest of [`PAIR_SAMPLES`] APIC reads, each between two clock reads
+/// ([`acpitables::hpet_counter::best_pair`]): one 10 ms window read its APIC
+/// count 23% late under KVM once (#1688's run 46167786869), and every sleep
+/// and deadline of that boot ran 23% off.
+const CALIBRATION_WINDOWS: usize = 5;
+const CALIBRATION_WINDOW_NS: u64 = 2_000_000;
+const PAIR_SAMPLES: usize = 8;
 
 /// CPU 0's tick count: the system-wide clock the tests measure.
 static TICKS: AtomicU64 = AtomicU64::new(0);
@@ -54,13 +63,18 @@ pub fn init() -> Result<(), &'static str> {
     }
     apic::timer_configure();
     apic::timer_start(u32::MAX);
-    let start = hpet::nanos();
-    while hpet::nanos() - start < CALIBRATION_NS {
-        core::hint::spin_loop();
+    let mut points = [(0, 0); CALIBRATION_WINDOWS + 1];
+    points[0] = counted_at();
+    for at in 1..points.len() {
+        let from = points[at - 1].0;
+        while hpet::nanos().saturating_sub(from) < CALIBRATION_WINDOW_NS {
+            core::hint::spin_loop();
+        }
+        points[at] = counted_at();
     }
-    let counted = u64::from(u32::MAX - apic::timer_remaining());
     apic::timer_start(0);
-    let per_ms = counted * 1_000_000 / CALIBRATION_NS;
+    let (per_ms, low, high) =
+        acpitables::hpet_counter::calibrated_rate(&points).unwrap_or_default();
     if per_ms == 0 {
         return Err("timer: local APIC timer did not count during calibration");
     }
@@ -75,7 +89,23 @@ pub fn init() -> Result<(), &'static str> {
         hpet::frequency_hz(),
         rate_hz()
     );
+    log!(
+        "timer: calibrated over {CALIBRATION_WINDOWS} windows of {} ms: {low} to {high} counts/ms",
+        CALIBRATION_WINDOW_NS / 1_000_000
+    );
     Ok(())
+}
+
+/// The clock's nanoseconds and the APIC timer's counts since it started at
+/// `u32::MAX`, at about the same moment: of [`PAIR_SAMPLES`] APIC reads, each
+/// between two clock reads, the quickest, at its middle.
+fn counted_at() -> (u64, u64) {
+    let samples = (0..PAIR_SAMPLES).map(|_| {
+        let before = hpet::nanos();
+        let counted = u64::from(u32::MAX - apic::timer_remaining());
+        (before, counted, hpet::nanos())
+    });
+    acpitables::hpet_counter::best_pair(samples).unwrap_or_default()
 }
 
 /// Called from the timer interrupt.
