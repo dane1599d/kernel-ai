@@ -579,11 +579,10 @@ mod tests {
         assert_eq!(keyboards(&typed, true), 1);
         assert_eq!(keyboards(&typed, false), 0);
         assert_eq!(keyboards(&case("plain", "test=x"), true), 0);
-        let own = TestCase {
-            usb: &["usb-kbd", "usb-tablet"],
-            ..typed
-        };
-        assert_eq!(keyboards(&own, true), 1);
+        // Its own keyboard, options and all, is the only one.
+        for usb in [&["usb-kbd", "usb-tablet"][..], &["usb-kbd,id=kbd1,port=1"]] {
+            assert_eq!(keyboards(&TestCase { usb, ..typed }, true), 1, "{usb:?}");
+        }
     }
 
     /// A stamped line matches as the same line without its stamp; a program's
