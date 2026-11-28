@@ -174,6 +174,14 @@ impl Recheck {
     pub fn confirming(&self) -> bool {
         self.confirming
     }
+
+    /// Starts the window from `sample` instead, keeping whether it is the
+    /// confirming one. After a [`Verdict::Confirm`] the window must start from
+    /// a fresh sample: one stalled sample ends one window and would start the
+    /// next, so a healthy TSC would miss twice and switch (#1680's review).
+    pub fn restart(&mut self, sample: (u64, u64)) {
+        self.start = sample;
+    }
 }
 
 #[cfg(test)]
@@ -408,5 +416,25 @@ mod tests {
             check.step((t + s + 2_000_000, h + s), 1_000),
             Verdict::Switch
         );
+    }
+
+    #[test]
+    fn a_confirming_window_from_a_fresh_sample_clears_a_one_sample_stall() {
+        let s = 1_000_000_000;
+        let mut check = Recheck::new((10 * s, 10 * s));
+        // One sample stalled 100 ms between its TSC and HPET reads; the next
+        // is healthy. From the stalled sample the confirming window would miss
+        // too, by the same 100 ms the other way, and switch.
+        assert_eq!(
+            check.step((20 * s, 20 * s + 100_000_000), 1_000),
+            Verdict::Confirm
+        );
+        let mut unrestarted = check;
+        assert_eq!(unrestarted.step((21 * s, 21 * s), 1_000), Verdict::Switch);
+        // Restarted from a fresh sample, it is healthy and the TSC stays.
+        check.restart((20 * s + 200_000_000, 20 * s + 200_000_000));
+        assert!(check.confirming());
+        assert_eq!(check.step((21 * s, 21 * s), 1_000), Verdict::Keep);
+        assert!(!check.confirming());
     }
 }
