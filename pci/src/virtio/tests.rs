@@ -208,3 +208,36 @@ fn a_structure_larger_than_any_device_needs_is_refused() {
         Err(CapError::TooLarge(COMMON_CFG))
     );
 }
+
+/// A confined device's drop turns bus mastering off even after a reset
+/// that settled: its entry names the virtio domain, where every virtio
+/// device's rings are. One not confined keeps it unless the reset failed.
+#[test]
+fn a_confined_device_always_loses_bus_mastering_on_drop() {
+    assert!(clears_bus_master(true, true));
+    assert!(clears_bus_master(true, false));
+    assert!(clears_bus_master(false, false));
+    assert!(!clears_bus_master(false, true));
+}
+
+/// Bus Master Enable is cleared with the rest of the command kept, the
+/// status half written as zeros, and read back; a function that keeps the
+/// bit is reported.
+#[test]
+fn bus_mastering_off_is_read_back() {
+    let register = Cell::new(0xFFFF_0507u32);
+    let writes = Cell::new(0);
+    let written = Cell::new(0u32);
+    let off = bus_master_off(
+        || register.get(),
+        |value| {
+            writes.set(writes.get() + 1);
+            written.set(value);
+            register.set(register.get() & 0xFFFF_0000 | value);
+        },
+    );
+    assert!(off);
+    assert_eq!((writes.get(), written.get()), (1, 0x0503));
+    let stuck = bus_master_off(|| 0x0007, |_| {});
+    assert!(!stuck, "a bit that reads back set is reported");
+}

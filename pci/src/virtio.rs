@@ -227,5 +227,28 @@ pub fn reset_settled(
     }
 }
 
+/// The command register's Bus Master Enable (bit 2).
+pub const BUS_MASTER: u32 = 1 << 2;
+
+/// Whether a virtio transport's drop turns bus mastering off once the
+/// reset is waited for: when the reset did not `settle` (H7-4), and always
+/// for a `confined` device, whose entry still names the virtio domain,
+/// which holds every virtio device's rings: a device dropped there is never
+/// driven again, so it must master nothing more.
+pub fn clears_bus_master(confined: bool, settled: bool) -> bool {
+    confined || !settled
+}
+
+/// Turns Bus Master Enable off in the command register, through `read` and
+/// `write` of the dword at offset 0x04, and reads it back: whether it reads
+/// 0. The status half is written as zeros, which leaves its bits alone (its
+/// error bits clear on a 1). The read back also makes a posted ECAM store
+/// land before the caller frees what the device could reach.
+pub fn bus_master_off(mut read: impl FnMut() -> u32, mut write: impl FnMut(u32)) -> bool {
+    let command = read() & 0xFFFF;
+    write(command & !BUS_MASTER);
+    read() & BUS_MASTER == 0
+}
+
 #[cfg(test)]
 mod tests;

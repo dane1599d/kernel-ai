@@ -116,6 +116,11 @@ pub fn static_check() -> Result<(), &'static str> {
             return Err("net-static: the IOMMU domain was reached with interrupts off");
         }
         log!("net-static: no IOMMU domain call had interrupts off");
+        // The domain is identity-mapped, so all of that passes unconfined
+        // too: DMA it does not map must fault (the plain iommu-on case).
+        if net::canary::asked() {
+            net::canary::run()?;
+        }
     }
     Ok(())
 }

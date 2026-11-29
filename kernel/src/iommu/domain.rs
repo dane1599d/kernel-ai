@@ -134,8 +134,7 @@ impl After {
 }
 
 /// Page-table frames from the reserve taken before the lock, read and
-/// written through the direct map. `amdvi::domain` keeps the tables an
-/// unmap retires, so `retire` is never called here.
+/// written through the direct map.
 struct Frames<'a> {
     reserve: &'a mut Vec<u64>,
 }
@@ -145,7 +144,13 @@ impl DmaAlloc for Frames<'_> {
         self.reserve.pop()
     }
 
-    fn retire(&mut self, _phys: u64) {}
+    /// Never called: `amdvi::domain` wraps this allocator in its own, which
+    /// keeps the tables an unmap retires until a flush completes, and hands
+    /// them back for [`After`] to free. A call here would be a table freed
+    /// with no completed flush, so it panics rather than drop it silently.
+    fn retire(&mut self, _phys: u64) {
+        unreachable!("iommu: a table retired past amdvi::domain's free rule")
+    }
 
     fn read(&self, phys: u64, index: usize) -> u64 {
         // SAFETY: `phys` is a table frame `alloc` gave, in the direct map.
@@ -254,13 +259,11 @@ pub fn admit(device: u16, offered: bool) -> Result<bool, &'static str> {
     if !on() {
         return amdvi::domain::admit(asked, false, offered, None, || Ok(()));
     }
-    let listed = with(|kept| {
-        kept.as_ref().and_then(|k| {
-            k.ivhd
-                .device(device)
-                .map(|d| d.alias.filter(|&alias| alias != device))
-        })
+    let entry = with(|kept| {
+        kept.as_ref()
+            .and_then(|k| k.ivhd.device(device).map(|d| d.alias))
     });
+    let listed = amdvi::domain::listed(device, entry);
     amdvi::domain::admit(true, true, offered, listed, || confine(device))
 }
 
@@ -356,11 +359,11 @@ pub fn hold(phys: u64, bytes: u64) -> Result<(), Unheld> {
                     after.free = held.free;
                     Ok(())
                 }
-                Err(HoldError::NoMemory { free }) => {
+                Err(HoldError::Undone { free, .. }) => {
                     after.free = free;
                     Err(Unheld::Unmapped)
                 }
-                Err(HoldError::Stuck) => Err(Unheld::Kept),
+                Err(HoldError::Stuck { .. }) => Err(Unheld::Kept),
             };
             after.flush = waits.failed;
             while kept.reserve.len() > RESERVE.max(want) {
@@ -417,6 +420,21 @@ pub fn release(phys: u64, bytes: u64) -> Result<(), &'static str> {
     });
     after.finish();
     result
+}
+
+/// Whether the virtio domain maps `phys`'s page; false with no unit kept.
+pub fn mapped(phys: u64) -> bool {
+    if !on() {
+        return false;
+    }
+    with(|kept| {
+        kept.as_mut().is_some_and(|k| {
+            let frames = Frames {
+                reserve: &mut k.reserve,
+            };
+            k.domain.mapped(&frames, phys)
+        })
+    })
 }
 
 /// The events the kept unit logged since the last call; none without it.

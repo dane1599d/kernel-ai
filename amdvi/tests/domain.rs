@@ -4,8 +4,8 @@
 
 mod kit;
 
-use amdvi::domain::{Domain, Flush, Held, HoldError, Stuck, admit, tables_for};
-use amdvi::pagetable::DmaAlloc;
+use amdvi::domain::{Domain, Flush, Held, HoldError, Stuck, admit, listed, tables_for};
+use amdvi::pagetable::{DmaAlloc, MapError};
 use kit::FakeDma;
 
 /// A flush that completes while `ok`, counting each.
@@ -89,11 +89,13 @@ fn a_hold_out_of_frames_undoes_flushes_and_frees_only_if_the_flush_completed() {
         assert_eq!(f.flushes, 1, "the undo is flushed");
         assert!(!d.mapped(&a, 0x7f_0000_0000));
         match err {
-            HoldError::NoMemory { free } => {
+            HoldError::Undone { error, free } => {
                 assert!(ok);
+                assert_eq!(error, MapError::NoMemory);
                 assert_eq!(free.len(), 2, "both tables the undo emptied");
             }
-            HoldError::Stuck => {
+            HoldError::Stuck { error } => {
+                assert_eq!(error, MapError::NoMemory);
                 assert!(!ok);
                 assert_eq!(d.retired(), 2, "kept until a flush completes");
             }
@@ -191,4 +193,91 @@ fn a_hold_needs_at_most_one_table_per_region_it_touches() {
         a.left = tables_for(phys, bytes, 4);
         d.hold(&mut a, &mut sink(true), phys, bytes).unwrap();
     }
+}
+
+/// A hold of two pages whose second cannot get a table undoes the first:
+/// neither page is mapped or held, and every table the first page's map
+/// made, emptied by the undo, is handed back once the flush completed.
+#[test]
+fn a_two_page_hold_whose_second_page_gets_no_table_undoes_the_first() {
+    let mut a = FakeDma::new();
+    let mut f = sink(true);
+    let mut d = Domain::new(&mut a, 4).unwrap();
+    // The last page under 2 MiB and the first above it: the first page
+    // takes three tables, and the second a level-1 table of its own.
+    let (phys, bytes) = (0x1f_f000, 8192);
+    a.left = 3;
+    let err = d.hold(&mut a, &mut f, phys, bytes).unwrap_err();
+    let HoldError::Undone { error, free } = err else {
+        panic!("the flush completed: {err:?}");
+    };
+    assert_eq!(error, MapError::NoMemory);
+    for page in [phys, phys + 4096] {
+        assert!(!d.mapped(&a, page), "{page:#x} is unmapped");
+        assert!(!d.holds(page), "{page:#x} is not held");
+    }
+    assert_eq!(free.len(), 3, "the three tables the first page's map made");
+    assert_eq!(d.retired(), 0);
+    assert_eq!(f.flushes, 1);
+    // The refs are clear: holding the first page again maps it anew.
+    a.left = 3;
+    d.hold(&mut a, &mut f, phys, 4096).unwrap();
+    assert!(d.mapped(&a, phys));
+    assert_eq!(f.flushes, 2);
+}
+
+/// A release whose flush did not complete keeps its emptied tables; the
+/// next hold that runs out of frames and whose flush completes hands back
+/// both sets, the release's and its own undo's.
+#[test]
+fn a_stuck_release_then_an_undone_hold_hands_back_both_sets() {
+    let mut a = FakeDma::new();
+    let mut f = sink(true);
+    let mut d = Domain::new(&mut a, 4).unwrap();
+    d.hold(&mut a, &mut f, 0x4000_0000, 4096).unwrap();
+    f.ok = false;
+    assert_eq!(
+        d.release(&mut a, &mut f, 0x4000_0000, 4096),
+        Err(Stuck::NotFlushed)
+    );
+    let stuck = d.retired();
+    assert!(stuck > 0);
+    // Room for two of the three tables a far page needs, and the flush
+    // after the undo completes.
+    f.ok = true;
+    a.left = 2;
+    let err = d.hold(&mut a, &mut f, 0x7f_0000_0000, 4096).unwrap_err();
+    let HoldError::Undone { error, free } = err else {
+        panic!("the flush completed: {err:?}");
+    };
+    assert_eq!(error, MapError::NoMemory);
+    assert_eq!(free.len(), stuck + 2, "the release's tables and the undo's");
+    assert_eq!(d.retired(), 0);
+    assert!(!d.mapped(&a, 0x4000_0000));
+    assert!(!d.mapped(&a, 0x7f_0000_0000));
+}
+
+/// The IVHD's alias for a device: none, or the device itself, is its own
+/// entry, which admit confines; another device's is refused, as is a
+/// device no entry lists.
+#[test]
+fn only_a_foreign_alias_is_kept_for_admit_to_refuse() {
+    let device = 0x18;
+    assert_eq!(listed(device, Some(None)), Some(None));
+    assert_eq!(listed(device, Some(Some(device))), Some(None));
+    assert_eq!(listed(device, Some(Some(0x10))), Some(Some(0x10)));
+    assert_eq!(listed(device, None), None);
+    let confine = || Ok(());
+    assert_eq!(
+        admit(
+            true,
+            true,
+            true,
+            listed(device, Some(Some(device))),
+            confine
+        ),
+        Ok(true)
+    );
+    let never = || -> Result<(), &'static str> { panic!("confined under a foreign alias") };
+    assert!(admit(true, true, true, listed(device, Some(Some(0x10))), never).is_err());
 }

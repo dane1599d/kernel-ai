@@ -230,6 +230,23 @@ mod tests {
         assert!(near(text, "counts", "62500", 1).is_err());
     }
 
+    /// `iommu_platform` rewrites the command line around `-device
+    /// amd-iommu` (`qemu::net::confinable`), which only `iommu` adds: a case
+    /// with one and not the other would fail at boot, or translate nothing.
+    #[test]
+    fn iommu_platform_implies_iommu() {
+        let cases = test_cases();
+        let confined: Vec<&str> = cases
+            .iter()
+            .filter(|case| case.iommu_platform)
+            .map(|case| case.name)
+            .collect();
+        assert!(confined.len() >= 3, "{confined:?}");
+        for case in &cases {
+            assert!(!case.iommu_platform || case.iommu, "{}", case.name);
+        }
+    }
+
     #[test]
     fn a_kvm_only_case_says_it_is_skipped_under_tcg() {
         let cases = test_cases();

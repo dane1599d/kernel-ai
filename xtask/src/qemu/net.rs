@@ -1,5 +1,7 @@
-//! The VM's network card (and, for `iommu=on`, every virtio device's
-//! confinement), the HTTPS mock's forward, and the USB input devices.
+//! The VM's network card and its variants (no vectors, behind a bridge, a
+//! TAP netdev), the HTTPS mock's forward, the USB input devices, the HD
+//! Audio controller and the QMP socket, and `iommu_platform`'s rewrite of
+//! every virtio device and the IOMMU for `iommu=on` ([`confinable`]).
 
 use super::free_port;
 use crate::cases::TestCase;

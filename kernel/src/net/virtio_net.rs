@@ -152,6 +152,10 @@ impl<H: Hal, T: Transport + EventIndex, const SIZE: usize> VirtioNet<H, T, SIZE>
         &self.transport
     }
 
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
     pub fn disable_interrupts(&mut self) {
         self.rx.set_dev_notify(false);
         self.tx.set_dev_notify(false);
