@@ -232,17 +232,17 @@ mod tests {
 
     /// `iommu_platform` rewrites the command line around `-device
     /// amd-iommu` (`qemu::net::confinable`), which only `iommu` adds: a case
-    /// with one and not the other would fail at boot, or translate nothing.
+    /// with `iommu_platform` and not `iommu` would fail at boot.
     #[test]
     fn iommu_platform_implies_iommu() {
-        let cases = test_cases();
+        let cases = every_case();
         let confined: Vec<&str> = cases
             .iter()
             .filter(|case| case.iommu_platform)
             .map(|case| case.name)
             .collect();
         assert!(confined.len() >= 3, "{confined:?}");
-        for case in &cases {
+        for case in cases {
             assert!(!case.iommu_platform || case.iommu, "{}", case.name);
         }
     }

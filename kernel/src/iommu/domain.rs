@@ -37,7 +37,7 @@ use amdvi::command::{Command, Pages};
 use amdvi::domain::{Domain, Flush, HoldError, Stuck, tables_for};
 use amdvi::dte::{DeviceEntry, ENTRY_BYTES};
 use amdvi::event::Event;
-use amdvi::pagetable::DmaAlloc;
+use amdvi::pagetable::{DmaAlloc, MapError};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use spin::Mutex;
 use x86_64::instructions::interrupts;
@@ -111,6 +111,8 @@ fn with<R>(f: impl FnOnce(&mut Option<Kept>) -> R) -> R {
 struct After {
     flush: Option<&'static str>,
     note: Option<&'static str>,
+    /// Why a hold's map failed, logged with the note.
+    error: Option<MapError>,
     free: Vec<u64>,
 }
 
@@ -126,6 +128,9 @@ impl After {
         }
         if let Some(note) = self.note {
             log!("iommu: {note}");
+        }
+        if let Some(error) = self.error {
+            log!("iommu: a hold in the virtio domain did not map: {error:?}");
         }
         for table in self.free {
             free(table, 1);
@@ -359,11 +364,15 @@ pub fn hold(phys: u64, bytes: u64) -> Result<(), Unheld> {
                     after.free = held.free;
                     Ok(())
                 }
-                Err(HoldError::Undone { free, .. }) => {
+                Err(HoldError::Undone { error, free }) => {
                     after.free = free;
+                    after.error = Some(error);
                     Err(Unheld::Unmapped)
                 }
-                Err(HoldError::Stuck { .. }) => Err(Unheld::Kept),
+                Err(HoldError::Stuck { error }) => {
+                    after.error = Some(error);
+                    Err(Unheld::Kept)
+                }
             };
             after.flush = waits.failed;
             while kept.reserve.len() > RESERVE.max(want) {

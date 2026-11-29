@@ -23,7 +23,7 @@ pub trait Flush {
 /// mapped were undone.
 #[derive(Debug, PartialEq, Eq)]
 pub enum HoldError {
-    /// Nothing stays mapped and the flush completed: the caller may free
+    /// Nothing this hold mapped stays mapped, and the flush completed: the caller may free
     /// its memory, and these tables.
     Undone { error: MapError, free: Vec<u64> },
     /// The flush after the undo did not complete: the IOMMU may still reach

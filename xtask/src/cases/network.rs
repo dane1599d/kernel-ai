@@ -90,6 +90,19 @@ pub(super) const CASES: &[TestCase] = &[
         ],
         ..IOMMU_ON
     },
+    // iommu=on with no IOMMU at all (no -device amd-iommu, so no IVRS) fails
+    // closed: no unit is kept, the card is refused, never mastering, and the
+    // boot carries on without it.
+    TestCase {
+        server: false,
+        expect: &[
+            "iommu: iommu=on, but no unit kept: virtio devices are NOT DRIVEN",
+            "NOT DRIVEN under iommu=on: iommu=on, but no IOMMU unit was kept",
+            " refused: its bus mastering off, read back",
+            "boot-ok",
+        ],
+        ..case("iommu-on (no unit kept)", "test iommu=on")
+    },
     // P5 task 1: a NetDest handle resolves only names under its hosts, a
     // connect counts only for what it resolved or names, and it only shrinks.
     TestCase {

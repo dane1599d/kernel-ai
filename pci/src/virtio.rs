@@ -11,7 +11,9 @@
 //! bound), a vendor capability placed too high, and a structure outside its
 //! BAR or larger than a device needs;
 //! [`notify_index`] and [`reset_settled`] are the checked notify and the
-//! bounded reset the kernel's transport uses in place of its own.
+//! bounded reset the kernel's transport uses in place of its own, and
+//! [`bus_master_off`] and [`clears_bus_master`] turn a dropped or refused
+//! function's bus mastering off, read back, and say when.
 
 use crate::{ConfigRegionAccess, PciAddress};
 use alloc::vec::Vec;

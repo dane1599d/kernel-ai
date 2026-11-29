@@ -47,9 +47,14 @@ pub fn run() -> Result<(), &'static str> {
     let virt = (memory::hhdm() + canary) as *mut u8;
     // SAFETY: the frame was just allocated and is in the direct map; it is
     // never freed, so the card's write, had it gone through, hits nothing.
-    let page = unsafe {
-        core::ptr::write_bytes(virt, CANARY, 4096);
-        core::slice::from_raw_parts(virt, 4096)
+    unsafe { core::ptr::write_bytes(virt, CANARY, 4096) };
+    // How many bytes differ from the canary's: read volatile, as the card
+    // may have written them behind the compiler's back.
+    let changed = || {
+        (0..4096)
+            // SAFETY: inside the canary's frame, as above.
+            .filter(|&at| unsafe { virt.add(at).read_volatile() } != CANARY)
+            .count()
     };
     if domain::mapped(canary) {
         return Err("iommu-canary: the canary is mapped in the virtio domain");
@@ -68,12 +73,17 @@ pub fn run() -> Result<(), &'static str> {
         "iommu-canary: {card}'s receive descriptor {head} points at the unmapped canary at {canary:#x}"
     );
     // The reply is never read: the card's write of it faults.
-    let _ = ping::ping(GATEWAY, 1, |_, _| {}, || false);
+    if let Err(why) = ping::ping(GATEWAY, 1, |_, _| {}, || false) {
+        log!("iommu-canary: the ping did not go out: {why}");
+    }
     let mut seen = Vec::new();
     let started = hpet::nanos();
     while !seen.iter().any(|e| faulted(e, requester)) {
         if hpet::nanos() - started > FAULT_NS {
-            log!("iommu-canary: events while waiting for the fault: {seen:?}");
+            log!(
+                "iommu-canary: events while waiting for the fault: {seen:?}; {} canary byte(s) changed",
+                changed()
+            );
             return Err("iommu-canary: no IO_PAGE_FAULT from the card within 1 s");
         }
         threads::sleep_ms(5);
@@ -81,7 +91,8 @@ pub fn run() -> Result<(), &'static str> {
     }
     // The card goes: its transport's drop resets it and turns its bus
     // mastering off before its rings are released.
-    drop(NET.lock().take());
+    let net = NET.lock().take();
+    drop(net);
     threads::sleep_ms(SETTLE_MS);
     seen.extend(domain::events()?);
     if !seen.iter().all(|e| faulted(e, requester)) {
@@ -92,7 +103,9 @@ pub fn run() -> Result<(), &'static str> {
         "iommu-canary: IO_PAGE_FAULT from {card} at the canary ({} event(s), all the card's)",
         seen.len()
     );
-    if page.iter().any(|&b| b != CANARY) {
+    let bytes = changed();
+    if bytes != 0 {
+        log!("iommu-canary: {bytes} canary byte(s) changed");
         return Err("iommu-canary: the canary page changed");
     }
     log!("iommu-canary: the canary page is intact");

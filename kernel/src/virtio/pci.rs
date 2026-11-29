@@ -359,11 +359,18 @@ fn bind(
         return None;
     }
     log!("pci: {driver} at {at} (id 1af4:{:04x})", ids.device);
-    // Firmware assigned the BARs; make sure the device decodes them and may DMA.
+    // Firmware assigned the BARs; make sure the device decodes them. It may
+    // DMA only once its transport is set up and admitted: nothing before
+    // that uses DMA, and a function that fails there (or is refused under
+    // iommu=on) never masters at all.
     let (_, command) = root.get_status_command(at);
-    root.set_command(at, command | Command::MEMORY_SPACE | Command::BUS_MASTER);
+    root.set_command(at, command | Command::MEMORY_SPACE);
     let mut transport = match virtio_transport(root, access, at, kind) {
-        Ok(transport) => transport,
+        Ok(transport) => {
+            let (_, command) = root.get_status_command(at);
+            root.set_command(at, command | Command::BUS_MASTER);
+            transport
+        }
         Err(message) => {
             log!("pci: {driver} at {at}: {message}");
             found.net_failed |= kind == DeviceType::Network;

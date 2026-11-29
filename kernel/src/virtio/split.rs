@@ -133,7 +133,11 @@ impl SplitTransport {
                 log!("iommu: {bus:02x}:{device:02x}.{function} NOT DRIVEN under iommu=on: {why}");
                 // Its entry is pass-through: it must master nothing, not
                 // only be reset by the drop.
-                self.bus_master_off();
+                if self.bus_master_off() {
+                    log!(
+                        "iommu: {bus:02x}:{device:02x}.{function} refused: its bus mastering off, read back"
+                    );
+                }
                 Err("refused under iommu=on")
             }
         }
@@ -174,8 +178,12 @@ impl SplitTransport {
     /// of each descriptor (VirtQueue's shadow), so nothing it frees or
     /// copies back moves. The descriptor's index; None when the queue is not
     /// kept, holds no buffer the device has not used, or the next is
-    /// indirect.
+    /// indirect, or when the device is not confined.
     pub fn redirect_next(&mut self, queue: u16, phys: u64) -> Option<u16> {
+        // Unconfined, the device would write straight into `phys`.
+        if !self.confined {
+            return None;
+        }
         let rings = (*self.rings.get(usize::from(queue))?)?;
         let size = u64::from(rings.size);
         // SAFETY: as in `avail_idx` and `avail_event`: the used ring's `idx`
@@ -400,8 +408,13 @@ impl Drop for SplitTransport {
         let off = self.bus_master_off();
         let f = self.function;
         if !settled {
+            let state = if off {
+                "is off"
+            } else {
+                "could not be turned off"
+            };
             log!(
-                "virtio: {f} did not reset within {} ms; its bus mastering is off",
+                "virtio: {f} did not reset within {} ms; its bus mastering {state}",
                 RESET_TIMEOUT_NS / 1_000_000
             );
         } else if off {
