@@ -33,7 +33,7 @@ mod walk;
 mod warming;
 
 pub(crate) use testcase::case;
-pub use testcase::{Https, TestCase, UpdateDisk};
+pub use testcase::{Https, SlotB, TestCase, UpdateDisk};
 
 /// Lines no case expects, from the founder's second walkthrough: a package
 /// service that failed, a line the panel or an app terminal dropped, an answer

@@ -3,6 +3,7 @@
 //! read-only update and import disks.
 
 use super::ESP_DRIVE;
+use crate::cases::SlotB;
 use crate::image;
 use std::path::Path;
 
@@ -68,32 +69,21 @@ pub struct BootDisk {
     pub slot_b: SlotB,
 }
 
-/// What a slot case's kai-b holds as its `boot/slot`, for R's rebuild of a
-/// lost record from the slots' own (ADR 0008 §4, bug hunt 7 H7-14).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SlotB {
-    /// kai-a's record, as every slot disk's slots do.
-    #[default]
-    Same,
-    /// An empty file, which reads as no record, as an installed disk's
-    /// zeroed kai-b has none.
-    Cleared,
-    /// kai-a's record with this `release_seq`.
-    Release(u32),
-}
-
 /// kai-b's `boot/slot` for `slot_b`, from kai-a's `record`.
 fn b_record(record: &str, slot_b: SlotB) -> String {
     match slot_b {
         SlotB::Same => record.into(),
         SlotB::Cleared => String::new(),
-        SlotB::Release(seq) => record
-            .lines()
-            .map(|line| match line.starts_with("release_seq ") {
-                true => format!("release_seq {seq}\n"),
-                false => format!("{line}\n"),
-            })
-            .collect(),
+        SlotB::Release(seq) => {
+            debug_assert!(record.lines().any(|line| line.starts_with("release_seq ")));
+            record
+                .lines()
+                .map(|line| match line.starts_with("release_seq ") {
+                    true => format!("release_seq {seq}\n"),
+                    false => format!("{line}\n"),
+                })
+                .collect()
+        }
     }
 }
 

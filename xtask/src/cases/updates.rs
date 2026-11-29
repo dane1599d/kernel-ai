@@ -6,10 +6,9 @@
 //! trial boot and commit, B staged, B failing all three of its tries through R,
 //! and A again, saying what happened to B.
 
-use super::{TestCase, UpdateDisk, case};
+use super::{SlotB, TestCase, UpdateDisk, case};
 use crate::blklog::Data;
 use crate::disk::Fixture;
-use crate::qemu::SlotB;
 
 mod watchdog;
 use watchdog::{HC_HANGS, HU_COMMITS, WD_COMMITS};
