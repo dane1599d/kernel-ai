@@ -78,6 +78,32 @@ const USB_HOTPLUG: &[&str] = &[
     "ret",
 ];
 
+/// `test=usb-hotplug` as [`USB_HOTPLUG`], every device behind the hub on
+/// QEMU's USB port 1: the mouse on its port 2, the keyboards on its port 1.
+const USB_HUB_HOTPLUG: &[&str] = &[
+    r#"@{"execute":"device_add","arguments":{"driver":"usb-mouse","id":"mouse","bus":"xhci.0","port":"1.2"}}"#,
+    "h",
+    "o",
+    "t",
+    "ret",
+    "~3000",
+    "!mouse_move 10 20",
+    r#"@{"execute":"device_del","arguments":{"id":"mouse"}}"#,
+    "~3000",
+    "o",
+    "n",
+    "e",
+    "ret",
+    r#"@{"execute":"device_del","arguments":{"id":"kbd1"}}"#,
+    "~3000",
+    r#"@{"execute":"device_add","arguments":{"driver":"usb-kbd","id":"kbd2","bus":"xhci.0","port":"1.1"}}"#,
+    "~3000",
+    "t",
+    "w",
+    "o",
+    "ret",
+];
+
 pub(super) const CASES: &[TestCase] = &[
     TestCase {
         keys: &[KAI],
@@ -289,6 +315,24 @@ pub(super) const CASES: &[TestCase] = &[
             "detached, and no key lost",
         ],
         ..case("usb-hotplug", "test=usb-hotplug")
+    },
+    // P7 row 5: the same behind a hub (QEMU's usb-hub on its USB port 1, the
+    // xHCI's root port 5). The hub's status-change endpoint reports each
+    // plug and unplug on its ports; the usb-ports thread resets the hub's
+    // port with hub class requests and sets up what is on it.
+    TestCase {
+        usb: &["usb-hub,port=1", "usb-kbd,id=kbd1,port=1.1"],
+        keys: &[USB_HUB_HOTPLUG],
+        no_8042: true,
+        expect: &[
+            "usb: port 5, route 0x2: detached",
+            "usb: port 5, route 0x1: detached",
+            "usb: hot-plug: \"hot\" typed whole over USB",
+            "usb: hot-plug: \"one\" typed whole over USB",
+            "usb: hot-plug: \"two\" typed whole over USB",
+            "detached, and no key lost",
+        ],
+        ..case("usb-hub-hotplug", "test=usb-hotplug")
     },
     TestCase {
         disk: Some(Fixture::Raw),

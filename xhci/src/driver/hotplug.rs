@@ -258,3 +258,114 @@ fn a_device_gone_before_its_debounce_is_over_is_not_set_up() {
     assert_eq!(changes, []);
     assert_eq!((fake.slots(), controller.listening()), (0, 0));
 }
+
+/// Routes of the changes, detaches and attaches apart, each sorted.
+fn routes(changes: &[Change]) -> (Vec<u32>, Vec<u32>) {
+    let (mut gone, mut set_up) = (Vec::new(), Vec::new());
+    for change in changes {
+        match change {
+            Change::Detached { route, .. } => gone.push(*route),
+            Change::Attached(report) => {
+                assert!(report.outcome.is_ok(), "{report:?}");
+                set_up.push(report.route);
+            }
+        }
+    }
+    gone.sort();
+    set_up.sort();
+    (gone, set_up)
+}
+
+#[test]
+fn a_keyboard_unplugged_from_a_hub_port_and_plugged_back_is_set_up_again() {
+    let fake = Fake::new(vec![Some(Device::hub(vec![
+        Some(Device::keyboard()),
+        None,
+    ]))]);
+    let mut controller = start(&fake);
+    // The hub is slot 1 and listens; the boot cleared its ports' changes.
+    assert!(!fake.hub_changes(1), "no change left from the boot");
+    assert_eq!(controller.listening(), 1);
+    fake.hub(1, 0, |hub| hub.unplug_port(1));
+    assert!(fake.hub_changes(1), "the hub reports port 1");
+    assert_eq!(
+        service(&mut controller),
+        [Change::Detached { port: 1, route: 1 }]
+    );
+    assert_eq!((disables(&fake), controller.listening()), (1, 0));
+    // Plugged back: the hub's endpoint was armed again once serviced.
+    fake.hub(1, 0, |hub| hub.plug_port(1, Device::keyboard()));
+    assert!(fake.hub_changes(1), "the hub listens again");
+    let changes = service(&mut controller);
+    assert_eq!(routes(&changes), (vec![], vec![1]));
+    let keyboard = attached(&changes[0]).outcome.unwrap();
+    assert_eq!(keyboard.kinds[0], Some(DeviceKind::Keyboard));
+    assert_eq!((fake.slots(), controller.listening()), (2, 1));
+    // Behind the high-speed hub, the full-speed keyboard uses its translator.
+    let slot = fake.slot(2);
+    assert_eq!((slot.route, slot.parent_slot, slot.parent_port), (1, 1, 1));
+    assert!(fake.report(2, KEYBOARD_DCI, &[0, 0, 4, 0, 0, 0, 0, 0]));
+    let mut inputs = Vec::new();
+    controller.poll(|input| inputs.push(input));
+    assert_eq!(inputs.len(), 1, "it types");
+}
+
+#[test]
+fn a_hub_plugged_into_a_hub_brings_what_is_behind_it_and_takes_it_away() {
+    let fake = Fake::new(vec![Some(Device::hub(vec![None, None]))]);
+    let mut controller = start(&fake);
+    let inner = Device::hub(vec![Some(Device::keyboard())]);
+    fake.hub(1, 0, |outer| outer.plug_port(2, inner));
+    assert!(fake.hub_changes(1));
+    let changes = service(&mut controller);
+    assert_eq!(routes(&changes), (vec![], vec![0x2, 0x12]));
+    assert_eq!(controller.listening(), 1);
+    // The inner hub (slot 2) listens too: its keyboard (slot 3) goes.
+    fake.hub(1, 0x2, |inner| inner.unplug_port(1));
+    assert!(fake.hub_changes(2));
+    assert_eq!(
+        service(&mut controller),
+        [Change::Detached {
+            port: 1,
+            route: 0x12
+        }]
+    );
+    // Back again, and then the inner hub is unplugged with it.
+    fake.hub(1, 0x2, |inner| inner.plug_port(1, Device::keyboard()));
+    assert!(fake.hub_changes(2));
+    assert_eq!(routes(&service(&mut controller)), (vec![], vec![0x12]));
+    fake.hub(1, 0, |outer| outer.unplug_port(2));
+    assert!(fake.hub_changes(1));
+    assert_eq!(routes(&service(&mut controller)), (vec![0x2, 0x12], vec![]));
+    assert_eq!(controller.listening(), 0);
+    assert!(fake.enabled(1), "the outer hub stays");
+    assert!(!fake.enabled(2) && !fake.enabled(3));
+}
+
+#[test]
+fn a_hub_removed_while_a_device_behind_it_is_set_up_takes_the_setup_along() {
+    let fake = Fake::new(vec![Some(Device::hub(vec![None]))]);
+    let mut controller = start(&fake);
+    // The boot's own port reset events, serviced first: nothing happens.
+    assert_eq!(service(&mut controller), []);
+    fake.hub(1, 0, |hub| hub.plug_port(1, Device::keyboard()));
+    assert!(fake.hub_changes(1));
+    controller.poll(|_| {});
+    // The keyboard's debounce starts; then the hub's root port goes.
+    let (wait, changes) = step(&mut controller);
+    assert_eq!((wait, changes), (Some(super::enumerate::SETTLE_NS), vec![]));
+    fake.unplug(1);
+    controller.poll(|_| {});
+    fake.delay(super::enumerate::SETTLE_NS);
+    let mut changes = Vec::new();
+    while let (Some(_), mut more) = step(&mut controller) {
+        changes.append(&mut more);
+    }
+    assert_eq!(changes, [Change::Detached { port: 1, route: 0 }]);
+    assert_eq!(
+        (fake.slots(), disables(&fake)),
+        (1, 1),
+        "no slot for the keyboard"
+    );
+    assert_eq!(controller.listening(), 0);
+}

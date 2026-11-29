@@ -1,14 +1,12 @@
 //! Hot-plug on the root ports (P7 row 5). [`Controller::poll`] only marks a
 //! port whose status changed; [`Controller::service_step`], called again
 //! after the wait each step returns, then detaches what was on it and sets
-//! up what is on it now. A detached device's slot is disabled and its pages kept for the next
-//! device, since a `Dma` is never freed.
-//!
-//! A change behind a hub is not seen: the hub's status-change endpoint is not
-//! listened to, so a device unplugged from a hub is detached only when its
-//! hub's root port changes.
+//! up what is on it now. A detached device's slot is disabled and its pages
+//! kept for the next device, since a `Dma` is never freed. Root ports come
+//! first; then the hubs' ports (`hub_ports`).
 
 use super::enumerate::{HUB_BUDGET_NS, RESET_RECOVERY_NS, SETTLE_NS};
+use super::hub_ports::HubStage;
 use super::{Controller, PortReport, RESET_TIMEOUT_NS};
 use crate::Error;
 use crate::context::Path;
@@ -39,6 +37,15 @@ pub(super) enum Service {
         port: u8,
         until: u64,
     },
+    /// Port `port` of the hub in device `hub`, at `stage` until `until`.
+    /// `slot` is the hub's: a hub detached meanwhile no longer has it.
+    Hub {
+        stage: HubStage,
+        hub: usize,
+        slot: u8,
+        port: u8,
+        until: u64,
+    },
 }
 
 /// What [`Controller::service_ports`] did on a root port.
@@ -59,9 +66,15 @@ impl<H: Hal> Controller<H> {
         }
     }
 
-    /// Whether a root port changed since the last [`Self::service_ports`].
+    /// Whether a root port, or a hub's port, changed since the last
+    /// [`Self::service_ports`].
     pub fn ports_changed(&self) -> bool {
-        self.changed.iter().any(|word| *word != 0)
+        self.changed.iter().any(|word| *word != 0) || self.hubs_changed()
+    }
+
+    /// Whether root port `port` is marked as changed.
+    pub(super) fn root_marked(&self, port: u8) -> bool {
+        self.changed[usize::from(port / 64)] & (1 << (port % 64)) != 0
     }
 
     fn take_changed(&mut self) -> Option<u8> {
@@ -101,7 +114,9 @@ impl<H: Hal> Controller<H> {
         let left = |until: u64| until.saturating_sub(now);
         match self.service {
             Service::Idle => {
-                let number = self.take_changed()?;
+                let Some(number) = self.take_changed() else {
+                    return self.next_hub_port(report);
+                };
                 let at = self.caps.portsc(number);
                 let portsc = self.hal.read32(at);
                 // Cleared first: a change after this read marks the port again.
@@ -173,6 +188,7 @@ impl<H: Hal> Controller<H> {
                 self.set_up_port(number, report);
                 Some(0)
             }
+            Service::Hub { .. } => self.hub_step(report, now),
         }
     }
 
@@ -226,7 +242,7 @@ impl<H: Hal> Controller<H> {
     /// pages are kept for the next device once the controller has let go of
     /// them; if Disable Slot fails it may not have, and they are never used
     /// again.
-    fn detach(&mut self, index: usize) {
+    pub(super) fn detach(&mut self, index: usize) {
         let Some(device) = self.devices[index].take() else {
             return;
         };
@@ -266,7 +282,7 @@ impl<H: Hal> Controller<H> {
         }
     }
 
-    fn give_back(&mut self, page: Dma) {
+    pub(super) fn give_back(&mut self, page: Dma) {
         if let Some(free) = self.spare.iter_mut().find(|p| p.is_none()) {
             *free = Some(page);
         }
