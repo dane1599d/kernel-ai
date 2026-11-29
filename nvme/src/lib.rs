@@ -1,8 +1,9 @@
 //! NVMe logic that does not touch hardware, so it can be unit-tested on the host:
 //! the controller registers, the 64-byte commands and 16-byte completions, the
-//! queues' head, tail and phase bookkeeping, PRP lists, and the Identify data the
-//! kernel reads. The kernel's driver (`kernel/src/nvme/`) does the register and
-//! memory accesses; everything it decides comes from here.
+//! queues' head, tail and phase bookkeeping, PRP lists, the Identify data the
+//! kernel reads, and how it finds the namespaces. The kernel's driver
+//! (`kernel/src/nvme/`) does the register and memory accesses; everything it
+//! decides comes from here.
 //!
 //! Written from the NVM Express Base Specification 2.0; no code was taken from
 //! another driver.
@@ -12,6 +13,7 @@
 pub mod blocks;
 pub mod command;
 pub mod identify;
+pub mod namespaces;
 pub mod prp;
 pub mod queue;
 pub mod regs;

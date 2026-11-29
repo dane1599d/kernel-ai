@@ -206,26 +206,24 @@ fn start(function: Function) -> Result<(), &'static str> {
         id.atomic_blocks
     );
     controller.create_io_queues()?;
-    let namespaces = controller.namespaces(id.namespaces, MAX_NAMESPACES)?;
     let mut found = Vec::new();
-    for nsid in namespaces {
-        let ns = controller.identify_namespace(nsid)?;
+    controller.each_namespace::<MAX_NAMESPACES>(id.namespaces, |nsid, ns| {
         if ns.metadata_bytes != 0 {
             log!(
                 "nvme: namespace {nsid} carries {} bytes of metadata a block; only plain blocks are read",
                 ns.metadata_bytes
             );
-            continue;
+            return;
         }
         let Some(shift) = nvme::blocks::shift_for(ns.block_bytes) else {
             log!(
                 "nvme: namespace {nsid} has {}-byte blocks; only 512 and 4096 are read",
                 ns.block_bytes
             );
-            continue;
+            return;
         };
         found.push((nsid, ns, shift));
-    }
+    })?;
     let max_transfer = id.max_transfer(controller.min_page_shift(), STAGING_BYTES);
     let controller = Arc::new(Mutex::new(controller));
     for (nsid, ns, shift) in found {
