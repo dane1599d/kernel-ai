@@ -221,6 +221,8 @@ pub struct State {
     pub corb_size: u8,
     /// Commands the CORB carried.
     pub commands: usize,
+    /// Each BDL entry's interrupt-on-completion, as the stream read them.
+    pub ioc: Vec<bool>,
     /// Every register write, in order: (offset, value).
     pub writes: Vec<(u64, u64)>,
     /// A bit that never moves, so one wait times out.
@@ -229,6 +231,11 @@ pub struct State {
     pub hostile_rirb: Option<u64>,
     /// STATESTS reads that show no codec yet.
     pub wake_reads: u32,
+    /// Responses since RINTFL was last cleared. At RINTCNT's count (0 is
+    /// 256) the CORB stalls until the driver clears RINTFL, and RINTFL is set
+    /// only when RIRBCTL's RINTCTL is: as QEMU's ICH6 does, so a driver that
+    /// leaves RINTCTL off gets one answer and then none.
+    pub responses: u16,
 }
 
 /// Which bit of the controller is stuck, and the wait it stalls.
@@ -270,10 +277,12 @@ impl FakeRegs {
             played: None,
             corb_size: 0x42,
             commands: 0,
+            ioc: Vec::new(),
             writes: Vec::new(),
             stuck: None,
             hostile_rirb: None,
             wake_reads: 0,
+            responses: 0,
         }))
     }
 
@@ -351,8 +360,20 @@ impl State {
             at.add(1).write(high);
         }
         self.put(RIRBWP, 2, wp);
-        let sts = self.get(RIRBSTS, 1) | u64::from(RIRBSTS_RINTFL);
-        self.put(RIRBSTS, 1, sts);
+        self.responses = self.responses.saturating_add(1);
+        if self.count_reached() && self.get(RIRBCTL, 1) as u8 & RIRBCTL_RINTCTL != 0 {
+            let sts = self.get(RIRBSTS, 1) | u64::from(RIRBSTS_RINTFL);
+            self.put(RIRBSTS, 1, sts);
+        }
+    }
+
+    /// Whether RINTCNT's responses have come since RINTFL was cleared.
+    fn count_reached(&self) -> bool {
+        let count = match self.get(RINTCNT, 2) as u16 & 0xFF {
+            0 => 256,
+            n => n,
+        };
+        self.responses >= count
     }
 
     pub fn run_corb(&mut self) {
@@ -363,7 +384,7 @@ impl State {
         let n = Self::entries(self.get(CORBSIZE, 1) as u8);
         let wp = self.get(CORBWP, 2) as u16 % n;
         let mut rp = self.get(CORBRP, 2) as u16 % n;
-        while rp != wp {
+        while rp != wp && !self.count_reached() {
             rp = (rp + 1) % n;
             // SAFETY: the driver's CORB, in a page the fake host handed out.
             let cmd = unsafe {
@@ -408,6 +429,7 @@ impl State {
                 let e = bdl.add(16 * i);
                 let addr = cpu_of(e.cast::<u64>().read()) as *const u8;
                 let len = e.add(8).cast::<u32>().read() as usize;
+                self.ioc.push(e.add(12).cast::<u32>().read() & 1 != 0);
                 bytes.extend_from_slice(std::slice::from_raw_parts(addr, len));
             }
         }
@@ -447,7 +469,15 @@ impl FakeRegs {
                     s.put(STATESTS, 2, u64::from(present));
                 }
             }
-            STATESTS | RIRBSTS | CORBSTS => {
+            RIRBSTS => {
+                let old = s.get(at, n);
+                s.put(at, n, old & !value);
+                if old & value & u64::from(RIRBSTS_RINTFL) != 0 {
+                    s.responses = 0;
+                    s.run_corb();
+                }
+            }
+            STATESTS | CORBSTS => {
                 let old = s.get(at, n);
                 s.put(at, n, old & !value);
             }

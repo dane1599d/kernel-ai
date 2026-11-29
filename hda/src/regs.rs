@@ -47,6 +47,10 @@ pub const GCTL_UNSOL: u32 = 1 << 8;
 pub const CORBRP_RST: u16 = 1 << 15;
 /// CORBCTL and RIRBCTL: the DMA engine runs.
 pub const RING_RUN: u8 = 1 << 1;
+/// RIRBCTL: RINTFL is set after RINTCNT responses. A controller may stall the
+/// CORB at that count until RINTFL is cleared (QEMU's ICH6 does), so it is
+/// needed even when the response interrupt itself stays off (INTCTL's CIE).
+pub const RIRBCTL_RINTCTL: u8 = 1 << 0;
 /// RIRBWP: resets the write pointer to 0 (write only).
 pub const RIRBWP_RST: u16 = 1 << 15;
 /// RIRBSTS: a response interrupt is pending.
@@ -79,6 +83,10 @@ pub const SD_BDPU: u64 = 0x1C;
 pub const SD_SRST: u8 = 1 << 0;
 /// SDnCTL byte 0: the stream's DMA runs.
 pub const SD_RUN: u8 = 1 << 1;
+/// SDnCTL byte 0: interrupt on a BDL entry's completion (with its IOC).
+pub const SD_IOCE: u8 = 1 << 2;
+/// INTCTL: the global interrupt enable; bits 29:0 enable stream n's.
+pub const INTCTL_GIE: u32 = 1 << 31;
 /// SDnSTS: buffer completion, FIFO error, descriptor error.
 pub const SD_STS_CLEAR: u8 = (1 << 2) | (1 << 3) | (1 << 4);
 

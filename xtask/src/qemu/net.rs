@@ -62,9 +62,10 @@ pub fn net_behind_bridge(args: &mut Vec<String>) {
     }
 }
 
-/// The `qemu-xhci` controller with the case's USB devices, and a QMP socket
-/// when the case sends `@` lines, powers off or resets (its SHUTDOWN reason);
-/// the port goes to the test run.
+/// The `qemu-xhci` controller with the case's USB devices, the HD Audio
+/// controller and codec for an `hda` case, and a QMP socket when the case
+/// sends `@` lines, powers off or resets (its SHUTDOWN reason); the port goes
+/// to the test run.
 ///
 /// With `no_8042` (G56's board shape), a case that types keys and has no USB
 /// keyboard of its own gets one, as a board with no 8042 has: QEMU's monitor
@@ -73,6 +74,18 @@ pub fn net_behind_bridge(args: &mut Vec<String>) {
 /// failing with nowhere for its keys to go.
 pub fn input_args(case: &TestCase, no_8042: bool) -> Result<(Vec<String>, Option<u16>), String> {
     let mut args = Vec::new();
+    if case.hda {
+        // The WAV backend takes the samples at the sample rate, so the
+        // stream's position moves as on hardware, and keeps them to listen to.
+        args.extend([
+            "-audiodev".into(),
+            format!("wav,id=kai-audio,path={}", crate::cases::HDA_WAV),
+            "-device".into(),
+            "intel-hda,id=kai-hda".into(),
+            "-device".into(),
+            "hda-duplex,bus=kai-hda.0,audiodev=kai-audio".into(),
+        ]);
+    }
     // A case's own keyboard may carry options (`usb-kbd,id=kbd1,port=1`): the
     // device is the name before the first comma.
     let has_keyboard = case

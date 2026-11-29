@@ -91,6 +91,7 @@ mod fpu_tests;
 mod gdt;
 mod handle;
 mod handle_tests;
+mod hda;
 mod hpet;
 mod https_tests;
 mod i8042;
