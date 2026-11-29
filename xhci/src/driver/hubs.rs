@@ -212,15 +212,18 @@ fn a_broken_hub_holds_the_boot_for_a_bounded_time() {
         })
         .collect();
     let fake = Fake::new(vec![Some(Device::hub(ports))]);
-    let (_controller, reports) = enumerate(&fake);
-    assert_eq!(reports.len(), 16);
+    let (controller, reports) = enumerate(&fake);
+    // The budget lasts eight resets; the ports after them are left to the
+    // service (H7-8), which tries them after the boot.
+    assert_eq!(reports.len(), 9);
     assert!(
-        reports[..15]
+        reports[..8]
             .iter()
             .all(|r| r.outcome == Err(Error::Timeout)),
         "{reports:?}"
     );
-    assert_eq!(attached(&reports[15]).hub_ports, Some(15));
+    assert_eq!(attached(&reports[8]).hub_ports, Some(15));
+    assert!(controller.ports_changed());
     assert!(fake.now() < 3_000_000_000, "{} ns", fake.now());
 }
 

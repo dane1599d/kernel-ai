@@ -15,8 +15,9 @@
 //!
 //! A hub port's service ends early when its hub goes (its slot is freed), the
 //! hub's root port changes, or the port of a hub above it that leads to it
-//! does: that change is serviced first, and detaches the hub with everything
-//! behind it.
+//! does: that change is serviced first. If it detaches the hub, everything
+//! behind it goes too; if not (a suspend or over-current change, say), the
+//! port is serviced again afterwards as a connect change.
 
 use super::enumerate::{
     HUB_BUDGET_NS, HUB_RESET_TIMEOUT_NS, RESET_RECOVERY_NS, SETTLE_NS, child_path, child_route,
@@ -84,7 +85,12 @@ impl<H: Hal> Controller<H> {
                 }
             }
         }
-        let connect_change = status.change & 1 != 0;
+        let pending = self.devices[hub].as_mut().is_some_and(|d| {
+            let was = d.hub_connects & (1 << number) != 0;
+            d.hub_connects &= !(1 << number);
+            was
+        });
+        let connect_change = status.change & 1 != 0 || pending;
         if connect_change || !(status.connected() && status.enabled()) {
             self.detach_behind(hub, number, report);
         }
@@ -114,16 +120,26 @@ impl<H: Hal> Controller<H> {
         else {
             return Some(0);
         };
-        let root = self.devices[hub]
+        let Some(root) = self.devices[hub]
             .as_ref()
             .filter(|d| d.slot == slot)
-            .map(|d| d.root_port);
-        let Some(root) = root.filter(|&root| !self.root_marked(root) && !self.above_changed(hub))
+            .map(|d| d.root_port)
         else {
-            // The hub is gone, or the way to it changed: that comes first.
+            // The hub is gone, and the port with it.
             self.service = Service::Idle;
             return Some(0);
         };
+        if self.root_marked(root) || self.above_changed(hub) {
+            // The way to the hub changed: that comes first. The port is
+            // serviced again after it as a connect change, its own already
+            // cleared, unless that change detaches the hub with its marks.
+            self.service = Service::Idle;
+            if let Some(device) = self.devices[hub].as_mut() {
+                device.hub_changed |= 1 << port;
+                device.hub_connects |= 1 << port;
+            }
+            return Some(0);
+        }
         if stage != HubStage::Resetting && now < until {
             return Some(until - now);
         }

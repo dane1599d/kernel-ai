@@ -12,6 +12,8 @@ mod hub_hotplug;
 mod hub_ports;
 #[cfg(test)]
 mod hubs;
+#[cfg(test)]
+mod hunt7;
 mod poll;
 mod ports;
 #[cfg(test)]
@@ -145,6 +147,10 @@ struct Device {
     /// For a hub: its ports whose status changed, a bit per port (bit 0 the
     /// hub itself), from its status-change endpoint, not serviced yet.
     hub_changed: u16,
+    /// For a hub: its ports whose connect change was read and cleared but
+    /// whose service was cut short by a change on the way to the hub; they
+    /// are serviced again as connect changes.
+    hub_connects: u16,
     /// For a hub: its number of ports, which bound its marks.
     hub_ports: u8,
     output: Dma,
