@@ -384,8 +384,11 @@ impl<H: Host, R: Regs> Controller<H, R> {
         self.regs
             .write32(RIRBUBASE, ((base + RIRB_AT as u64) >> 32) as u32);
         self.regs.write16(RIRBWP, RIRBWP_RST);
-        // One response per interrupt, so an interrupt-driven host later sees
-        // each; polled, the status is cleared after every response.
+        // RINTFL after every response, cleared after each is read. A
+        // controller may hold the CORB at RINTCNT's count until RINTFL is
+        // cleared, and sets RINTFL only with RINTCTL on: so RINTCTL is on,
+        // though the response interrupt (INTCTL's CIE) stays off and the RIRB
+        // is polled.
         self.regs.write16(RINTCNT, 1);
         self.regs.write8(RIRBSTS, RIRBSTS_RINTFL | RIRBSTS_OIS);
         self.corb_entries = corb_entries;
@@ -393,7 +396,7 @@ impl<H: Host, R: Regs> Controller<H, R> {
         self.corb_wp = 0;
         self.rirb_rp = 0;
         self.rings = Some(rings);
-        self.regs.write8(RIRBCTL, RING_RUN);
+        self.regs.write8(RIRBCTL, RING_RUN | RIRBCTL_RINTCTL);
         self.regs.write8(CORBCTL, RING_RUN);
         self.wait("the rings to run", RESET_NS, |r| {
             r.read8(CORBCTL) & RING_RUN != 0 && r.read8(RIRBCTL) & RING_RUN != 0

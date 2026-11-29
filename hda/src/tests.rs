@@ -233,6 +233,11 @@ struct State {
     hostile_rirb: Option<u64>,
     /// STATESTS reads that show no codec yet.
     wake_reads: u32,
+    /// Responses since RINTFL was last cleared. At RINTCNT's count (0 is
+    /// 256) the CORB stalls until the driver clears RINTFL, and RINTFL is set
+    /// only when RIRBCTL's RINTCTL is: as QEMU's ICH6 does, so a driver that
+    /// leaves RINTCTL off gets one answer and then none.
+    responses: u16,
 }
 
 /// Which bit of the controller is stuck, and the wait it stalls.
@@ -279,6 +284,7 @@ impl FakeRegs {
             stuck: None,
             hostile_rirb: None,
             wake_reads: 0,
+            responses: 0,
         }))
     }
 
@@ -356,8 +362,20 @@ impl State {
             at.add(1).write(high);
         }
         self.put(RIRBWP, 2, wp);
-        let sts = self.get(RIRBSTS, 1) | u64::from(RIRBSTS_RINTFL);
-        self.put(RIRBSTS, 1, sts);
+        self.responses = self.responses.saturating_add(1);
+        if self.count_reached() && self.get(RIRBCTL, 1) as u8 & RIRBCTL_RINTCTL != 0 {
+            let sts = self.get(RIRBSTS, 1) | u64::from(RIRBSTS_RINTFL);
+            self.put(RIRBSTS, 1, sts);
+        }
+    }
+
+    /// Whether RINTCNT's responses have come since RINTFL was cleared.
+    fn count_reached(&self) -> bool {
+        let count = match self.get(RINTCNT, 2) as u16 & 0xFF {
+            0 => 256,
+            n => n,
+        };
+        self.responses >= count
     }
 
     fn run_corb(&mut self) {
@@ -368,7 +386,7 @@ impl State {
         let n = Self::entries(self.get(CORBSIZE, 1) as u8);
         let wp = self.get(CORBWP, 2) as u16 % n;
         let mut rp = self.get(CORBRP, 2) as u16 % n;
-        while rp != wp {
+        while rp != wp && !self.count_reached() {
             rp = (rp + 1) % n;
             // SAFETY: the driver's CORB, in a page the fake host handed out.
             let cmd = unsafe {
@@ -453,7 +471,15 @@ impl FakeRegs {
                     s.put(STATESTS, 2, u64::from(present));
                 }
             }
-            STATESTS | RIRBSTS | CORBSTS => {
+            RIRBSTS => {
+                let old = s.get(at, n);
+                s.put(at, n, old & !value);
+                if old & value & u64::from(RIRBSTS_RINTFL) != 0 {
+                    s.responses = 0;
+                    s.run_corb();
+                }
+            }
+            STATESTS | CORBSTS => {
                 let old = s.get(at, n);
                 s.put(at, n, old & !value);
             }
@@ -666,6 +692,42 @@ fn nids(path: &graph::Path) -> Vec<u8> {
 
 fn le16(bytes: &[u8], frame: usize) -> i16 {
     i16::from_le_bytes([bytes[frame * 4], bytes[frame * 4 + 1]])
+}
+
+/// CI run 46184216351: QEMU's ICH6 answered the first command and then held
+/// the CORB at RINTCNT's count, waiting for a RINTFL it never set with
+/// RIRBCTL's RINTCTL off. The driver turns RINTCTL on and clears RINTFL
+/// after every response, so the whole walk is answered; the fake stalls as
+/// QEMU does, which this test checks first.
+#[test]
+fn every_command_is_answered_past_rintcnt() {
+    let regs = FakeRegs::new(qemu_duplex());
+    let mut hda = Controller::new(FakeHost::default(), &regs);
+    hda.open().unwrap();
+    let s = regs.state();
+    assert!(
+        s.writes
+            .contains(&(RIRBCTL, u64::from(RING_RUN | RIRBCTL_RINTCTL))),
+        "RIRBCTL with RINTCTL"
+    );
+    assert_eq!(s.get(RINTCNT, 2), 1);
+    assert!(s.commands > 20, "{} commands", s.commands);
+    drop(s);
+
+    // With RINTCTL turned off, the fake answers once more and then stalls,
+    // as QEMU did.
+    regs.write8(RIRBCTL, RING_RUN);
+    assert!(
+        hda.command(0, Verb::get_parameter(param::VENDOR_ID))
+            .is_ok()
+    );
+    assert_eq!(
+        hda.command(0, Verb::get_parameter(param::NODE_COUNT)),
+        Err(Error::NoResponse {
+            nid: 0,
+            verb: 0xF0004
+        })
+    );
 }
 
 #[test]
