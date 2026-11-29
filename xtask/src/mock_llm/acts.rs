@@ -376,7 +376,54 @@ pub(super) const ACTS: &[(&str, &str)] = &[
     // `app-build` ("Kai builds apps"): the app's source is the c-app-1 round's
     // answer (`app.rs`).
     (BUILD_LINE, BUILD_CALL),
+    // `goal-run` (G1): the person's line, typed in the Terminal, sets the goal
+    // ([`GOAL_STEPS`] plans its steps).
+    (
+        GOAL_LINE,
+        r#"{"name":"goal_set","arguments":{"text":"move the files in notes/q3 into folders","steps":10,"tokens":100000,"wall":"2h"}}"#,
+    ),
 ];
+
+/// `goal-run`'s line, as `kernel/src/goal_tests.rs` types it: it names the
+/// folder `notes/q3` and "move", so the goal's scope holds `fs_list`,
+/// `fs_read` and `fs_move` there.
+pub(super) const GOAL_LINE: &str = "move the files in notes/q3 into folders and keep at it";
+/// The goal's text, as `goal_set` gives it and the planner's line starts.
+const GOAL_TEXT: &str = "move the files in notes/q3 into folders";
+
+/// The goals agent's planning jobs for `goal-run`'s goal, keyed by the plan
+/// line's `done:` (`goalcore::planner::plan_line`: the steps that ran, newest
+/// first): two reads that run unattended, a move that asks on the card, and
+/// the goal met.
+const GOAL_STEPS: &[(&str, &str)] = &[
+    (
+        "nothing yet",
+        r#"{"name":"fs_list","arguments":{"path":"notes/q3"}}"#,
+    ),
+    (
+        "fs_list",
+        r#"{"name":"fs_read","arguments":{"path":"notes/q3/a.txt"}}"#,
+    ),
+    (
+        "fs_read, fs_list",
+        r#"{"name":"fs_move","arguments":{"from":"notes/q3/a.txt","to":"notes/q3/b.txt"}}"#,
+    ),
+    (
+        "fs_move, fs_read, fs_list",
+        r#"{"name":"say","arguments":{"text":"The files in notes/q3 are moved."}}"#,
+    ),
+];
+
+/// The goals agent's next step for a plan line of `goal-run`'s goal; `None` for
+/// any other line.
+pub(super) fn goal_step(line: &str) -> Option<&'static str> {
+    let rest = line.strip_prefix("goal: ")?.strip_prefix(GOAL_TEXT)?;
+    let done = rest.lines().find_map(|l| l.strip_prefix("done: "))?;
+    GOAL_STEPS
+        .iter()
+        .find(|(ran, _)| *ran == done)
+        .map(|(_, call)| *call)
+}
 
 /// Calls for a second turn (`act-convo`, P1 task 10), keyed by the latest
 /// earlier request in the history llm sent, then the request line. They come

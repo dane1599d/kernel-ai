@@ -60,6 +60,7 @@ fn scan(c: char) -> Option<(u8, bool)> {
         '+' => (0x0D, true),
         '*' => (0x09, true),
         '.' => (0x34, false),
+        '/' => (0x35, false),
         _ => return None,
     })
 }

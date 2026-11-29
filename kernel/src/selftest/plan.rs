@@ -83,6 +83,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::DeskTerm
             | SelfTest::AppNotes { .. }
             | SelfTest::DeskAgent
+            | SelfTest::GoalRun
             | SelfTest::DeskDefault
             | SelfTest::DeskNoMemory
             | SelfTest::DeskWarming
@@ -244,8 +245,9 @@ pub fn plan(test: SelfTest) -> Option<String> {
                 plan.push_str(crate::app_terminal_tests::PLAN);
                 kabi::plan::SHELL_DESK
             }
-            // Notes saves its state through `fs`, so the shell has `files` too.
-            SelfTest::AppNotes { .. } => {
+            // The goal's steps act on the person's files, so the shell has
+            // `files` too.
+            SelfTest::AppNotes { .. } | SelfTest::GoalRun => {
                 plan.push('\n');
                 plan.push_str(crate::agent_desk_tests::DESK);
                 kabi::plan::SHELL_DESK_FILES
@@ -467,6 +469,11 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
     ) {
         plan.push('\n');
         plan.push_str(crate::agent_desk_tests::APPS);
+    }
+    // The Terminal and the `goals` agent, after the shell, its route.
+    if test == SelfTest::GoalRun {
+        plan.push('\n');
+        plan.push_str(crate::goal_tests::APPS);
     }
     if test == SelfTest::AppSettings {
         plan.push('\n');

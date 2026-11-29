@@ -36,7 +36,7 @@ const WAIT_MS: u64 = 60_000;
 pub(crate) const START: (i32, i32) = POINTS.screen_centre();
 /// The Terminal's title bar: it is the first window, and Notes' the second,
 /// below it.
-const TERM_TITLE: (i32, i32) = POINTS.window_title(0, 102);
+pub(crate) const TERM_TITLE: (i32, i32) = POINTS.window_title(0, 102);
 /// Time for comphost to start Notes and paint its first frame under TCG.
 pub(crate) const OPEN_MS: u64 = 20_000;
 /// Time for the harness's keys, and for the shell to take a line.

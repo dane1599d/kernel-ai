@@ -259,4 +259,43 @@ pub(super) const CASES: &[TestCase] = &[
         memory_mib: Some(KEEP_RUNNING_MIB),
         ..case("desk-many", "test=desk-many")
     },
+    // G1: the `goals` agent's first boot (`kernel/src/goal_tests.rs`). The
+    // person's line sets a goal on the card; the agent runs two reads with no
+    // card, asks on the card for a move, runs it on the yes, and `undo goals`
+    // undoes it. The mock model plans each step (`mock_llm/acts.rs`).
+    TestCase {
+        expect: &[
+            "goal-run: made notes/q3/a.txt",
+            "up; goals agent",
+            "goal-run: y on the card set the goal",
+            "goals: goal 1 step 1 ran",
+            "goals: goal 1 step 2 ran",
+            "goal-run: the third step, fs_move, asks on the card and has not run",
+            "goal-run: y ran the third step: a.txt is b.txt",
+            "goals: goal 1 step 3 ran",
+            "goal-run: undo goals answered \"ok Undone:",
+            "goal-run: the goal ran two steps unattended, asked for the third, ran it on y, and undo goals put it back",
+        ],
+        forbid: GOAL_FORBID,
+        data: Some(DATA),
+        memory_mib: Some(KEEP_RUNNING_MIB),
+        ..case("goal-run", "test=goal-run")
+    },
+];
+
+/// [`super::FORBID`], and what the goals agent says when a goal or a step
+/// goes wrong: none of `goal-run`'s may.
+const GOAL_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    super::ROOM_WARNING,
+    "goals: goal 1 paused",
+    "goals: goal 1 failed",
+    "the person said no",
+    "goals: the shell's queue:",
+    "not planned:",
+    "goals: report ",
 ];
