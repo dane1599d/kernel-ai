@@ -127,13 +127,28 @@ pub enum Event {
 }
 
 /// QEMU's `amd-iommu` by its PCI vendor and device ID (hw/i386/amd_iommu.c).
+/// QEMU borrowed the ID from a real AMD IOMMU, so on its own it names that
+/// part too: [`qemu_unit`] also wants a sign of QEMU.
 pub const QEMU_AMD_IOMMU: (u16, u16) = (0x1022, 0x1419);
+
+/// The OEM ID QEMU's ACPI tables carry (its SeaBIOS and OVMF builds alike).
+pub const QEMU_OEM_ID: [u8; 6] = *b"BOCHS ";
+
+/// Whether a unit with PCI `ids` is QEMU's `amd-iommu`: the ID is
+/// [`QEMU_AMD_IOMMU`], and either CPUID's hypervisor bit is set
+/// (`hypervisor`) or the tables' OEM ID (`oem_id`) is [`QEMU_OEM_ID`]. The
+/// ID alone is also a real AMD part's, which must name an event's address.
+pub fn qemu_unit(ids: Option<(u16, u16)>, hypervisor: bool, oem_id: &[u8; 6]) -> bool {
+    ids == Some(QEMU_AMD_IOMMU) && (hypervisor || *oem_id == QEMU_OEM_ID)
+}
 
 /// Whether an event's `logged` address names `expected`. QEMU through 11.0.5
 /// leaves every event's address 0: `amdvi_setevent_bits` builds the address
 /// field's mask from its start bit, 64, so the mask shifts out (fixed
 /// upstream in 4adfb431c0, 2026-08-14, after 11.0.5). So on QEMU's unit
-/// (`qemu`) an address of 0 is taken too; any other unit must name it.
+/// (`qemu`, from [`qemu_unit`]: the PCI ID and a hypervisor bit or QEMU's
+/// OEM ID, as the ID is also real AMD hardware's) an address of 0 is taken
+/// too; any other unit must name it.
 pub fn names(logged: u64, expected: u64, qemu: bool) -> bool {
     logged == expected || qemu && logged == 0
 }

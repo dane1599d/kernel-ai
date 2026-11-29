@@ -98,6 +98,7 @@ mod icount_tests;
 mod idt;
 mod input;
 mod interrupt_tests;
+mod iommu;
 mod ipc;
 mod ipc_queued_tests;
 mod ipc_rtt_tests;
