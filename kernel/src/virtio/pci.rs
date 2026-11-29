@@ -362,9 +362,9 @@ fn bind(
     // Firmware assigned the BARs; make sure the device decodes them. It may
     // DMA only once its transport is set up and admitted: nothing before
     // that uses DMA, and a function that fails there (or is refused under
-    // iommu=on) never masters at all.
+    // iommu=on) never masters at all, whatever firmware left set.
     let (_, command) = root.get_status_command(at);
-    root.set_command(at, command | Command::MEMORY_SPACE);
+    root.set_command(at, (command | Command::MEMORY_SPACE) - Command::BUS_MASTER);
     let mut transport = match virtio_transport(root, access, at, kind) {
         Ok(transport) => {
             let (_, command) = root.get_status_command(at);
