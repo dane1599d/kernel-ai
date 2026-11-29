@@ -139,6 +139,14 @@ impl SplitTransport {
         Some(unsafe { read_ring(rings.available + 2) })
     }
 
+    /// Spike S07-2: `queue`'s used index as the device last wrote it.
+    pub fn used_idx(&self, queue: u16) -> Option<u16> {
+        let rings = (*self.rings.get(usize::from(queue))?)?;
+        // SAFETY: as in `avail_event`: the used ring's `idx` is inside a ring
+        // the driver allocated in the direct map, 2-aligned.
+        Some(unsafe { read_ring(rings.used + 2) })
+    }
+
     /// Spike S07-2: points the buffer of the next descriptor the device will
     /// use on `queue` at `phys`, in the descriptor table the device reads
     /// only (the driver keeps its own copy, VirtQueue's shadow). The

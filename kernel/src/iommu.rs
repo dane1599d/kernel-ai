@@ -585,6 +585,23 @@ pub fn mapped(address: u64) -> bool {
         .is_some_and(|(_, table)| table.translate(&Frames, address).is_some())
 }
 
+/// The kept unit's status and event pointers, in words, for the spike's log.
+pub fn spike_state() -> alloc::string::String {
+    let guard = SPIKE.lock();
+    let Some(spike) = guard.as_ref() else {
+        return "no unit kept".into();
+    };
+    let mmio = &spike.unit.mmio;
+    let state = mmio.read(regs::STATUS);
+    alloc::format!(
+        "IOMMU status {state:#x} (EventLogRun {}, overflow {}), event head {:#x} tail {:#x}",
+        state & status::EVENT_LOG_RUN != 0,
+        state & status::EVENT_OVERFLOW != 0,
+        mmio.read(regs::EVENT_HEAD),
+        mmio.read(regs::EVENT_TAIL)
+    )
+}
+
 /// Waits for an IO_PAGE_FAULT from the confined device at the page of
 /// `address`: Ok with every event logged meanwhile, or why not.
 pub fn fault_for(address: u64) -> Result<Vec<Event>, &'static str> {

@@ -30,17 +30,28 @@ pub fn probe() -> Result<(), &'static str> {
     if virtio::iommu::mapped(canary) {
         return Err("iommu-spike: the canary is mapped in the card's domain");
     }
-    let head = {
+    let (head, before) = {
         let mut guard = NET.lock();
         let net = guard.as_mut().ok_or("iommu-spike: no network card")?;
-        net.device.redirect_next_receive(canary)
-    }
-    .ok_or("iommu-spike: no receive descriptor to point at the canary")?;
+        let before = net.device.receive_used();
+        (net.device.redirect_next_receive(canary), before)
+    };
+    let head = head.ok_or("iommu-spike: no receive descriptor to point at the canary")?;
     log!("iommu-spike: receive descriptor {head} points at the canary at {canary:#x}; pinging in");
     // The reply never comes back: the card's write to the canary faults.
     let _ = ping::ping(GATEWAY, 1, |_, _| {}, || false);
     let fault = virtio::iommu::fault_for(canary);
     let mut net = NET.lock().take().ok_or("iommu-spike: no network card")?;
+    // Which of the three it was, if no fault came: the card never used the
+    // descriptor (the used index stayed), the IOMMU dropped the write
+    // silently (it moved, the canary held), or the write went through (the
+    // canary changed: the card is not confined).
+    let after = net.device.receive_used();
+    let changed = page.iter().filter(|&&b| b != CANARY).count();
+    log!(
+        "iommu-spike: receive used index {before:?} before the ping, {after:?} after; {changed} canary byte(s) changed; {}",
+        virtio::iommu::spike_state()
+    );
     net.device.reset();
     // The rings and buffers stay allocated: the card is reset, and the spike
     // does not unmap and invalidate before freeing them.

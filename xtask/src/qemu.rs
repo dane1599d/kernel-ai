@@ -137,10 +137,17 @@ pub fn args(
     for (at, word) in iommu.iter().enumerate() {
         args.insert(2 + at, word.to_string());
     }
-    if sizing.iommu_platform
-        && let Some(at) = args.iter().position(|arg| arg == NET_DEVICE)
-    {
-        args[at] = format!("{NET_DEVICE},disable-legacy=on,iommu_platform=on");
+    if sizing.iommu_platform {
+        if let Some(at) = args.iter().position(|arg| arg == NET_DEVICE) {
+            args[at] = format!("{NET_DEVICE},disable-legacy=on,iommu_platform=on");
+        }
+        // QEMU's amd-iommu translates nothing without dma-remap (off by
+        // default, and absent before 10.2): every device stays on its
+        // pass-through alias whatever its DTE says. With it, the kernel's
+        // INVALIDATE_DEVTAB_ENTRY moves the card onto its page table.
+        if let Some(at) = args.iter().position(|arg| arg == "amd-iommu") {
+            args[at] = "amd-iommu,dma-remap=on".into();
+        }
     }
     args.push("-smp".into());
     args.push(vm_cpus(accel, sizing).to_string());
@@ -838,5 +845,21 @@ mod tests {
         let card = super::NET_DEVICE;
         assert!(list.contains(&format!("{card},disable-legacy=on,iommu_platform=on")));
         assert!(!list.iter().any(|w| w == card));
+        // Without dma-remap, QEMU's amd-iommu passes every DMA through.
+        assert_eq!(
+            list[..4],
+            ["-machine", "q35", "-device", "amd-iommu,dma-remap=on"]
+        );
+        let check = super::args(
+            &firmware,
+            Accel::Kvm,
+            true,
+            None,
+            Sizing {
+                iommu: true,
+                ..Sizing::default()
+            },
+        );
+        assert!(!check.iter().any(|w| w.contains("dma-remap")));
     }
 }

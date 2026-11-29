@@ -191,6 +191,15 @@ impl NicDevice {
         self.card.get_mut().refill();
     }
 
+    /// Spike S07-2: the receive queue's used index as the card wrote it.
+    pub fn receive_used(&self) -> Option<u16> {
+        self.card
+            .borrow()
+            .nic
+            .transport()
+            .used_idx(super::RECEIVE_QUEUE)
+    }
+
     /// Spike S07-2: points the next receive buffer the card will fill at
     /// `phys`, in the card's descriptor table only: the descriptor's index.
     pub fn redirect_next_receive(&mut self, phys: u64) -> Option<u16> {
