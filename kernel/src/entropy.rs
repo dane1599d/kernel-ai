@@ -9,12 +9,12 @@
 
 use crate::log;
 use crate::virtio::hal::KernelHal;
+use crate::virtio::split::SplitTransport;
 use alloc::vec::Vec;
 use core::arch::x86_64::{__cpuid, __cpuid_count, _rdrand64_step, _rdseed64_step};
 use csprng::{Csprng, SEED_BYTES};
 use spin::Mutex;
 use virtio_drivers::device::rng::VirtIORng;
-use virtio_drivers::transport::pci::PciTransport;
 use x86_64::instructions::interrupts::without_interrupts;
 
 /// None until seeded, and for good on a machine with no source.
@@ -33,7 +33,7 @@ const DEVICE_TRIES: u32 = 8;
 /// bump that changes it comes here first.
 const RNG_QUEUE_SIZE: u64 = 8;
 
-struct Device(VirtIORng<KernelHal, PciTransport>);
+struct Device(VirtIORng<KernelHal, SplitTransport>);
 
 // SAFETY: the device is only used under the DEVICE mutex, by one thread at a
 // time; nothing in it is tied to a particular CPU.
@@ -176,7 +176,7 @@ fn seeded(seeds: &[(Source, [u8; SEED_BYTES])]) -> Option<Csprng> {
 
 /// The PCI walk found a virtio-rng: it joins the sources, and its first 32
 /// bytes are mixed in now, or seed the generator if nothing else could.
-pub fn attach(transport: PciTransport) {
+pub fn attach(transport: SplitTransport) {
     // Its queue's buffers are the seed's, one to a request (P6 G66).
     const _: () = assert!(SEED_BYTES as u64 <= mm::bounce::SLOT_BYTES);
     let Ok(slots) = crate::virtio::hal::add_slots(mm::bounce::queue_slots(RNG_QUEUE_SIZE, 1, true))
@@ -195,7 +195,10 @@ pub fn attach(transport: PciTransport) {
     without_interrupts(|| *DEVICE.lock() = Some(Device(device)));
     let Some(seed) = device_seed() else {
         log!("entropy: the virtio-rng gave no bytes; it is left out");
-        without_interrupts(|| *DEVICE.lock() = None);
+        // Dropped with interrupts on and the lock released: its reset waits
+        // up to 100 ms, and its queue frees through `memory::with`.
+        let dead = without_interrupts(|| DEVICE.lock().take());
+        drop(dead);
         crate::virtio::hal::give_back(slots);
         return;
     };

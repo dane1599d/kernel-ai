@@ -7,8 +7,9 @@
 use crate::{ConfigRegionAccess, PciAddress};
 use alloc::vec::Vec;
 
-/// Hops a capability list is followed for, as `split::common_cfg` does: a list
-/// that loops or runs on is cut off here.
+/// Hops a capability list is followed for: a list that loops or runs on is
+/// cut off here. (`virtio::layout` refuses one that loops instead, since
+/// virtio-drivers' own walk of it, which comes after, has no bound.)
 pub const MAX_CAPABILITY_HOPS: usize = 48;
 /// The MSI-X capability's ID.
 pub const CAP_MSIX: u8 = 0x11;
@@ -221,7 +222,7 @@ pub fn message(apic_id: u8, vector: u8) -> (u64, u32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     extern crate std;
     use super::*;
     use core::cell::RefCell;
@@ -229,13 +230,13 @@ mod tests {
 
     /// One function's configuration space by dword offset; absent reads as 0.
     #[derive(Default)]
-    struct Space(RefCell<BTreeMap<u16, u32>>);
+    pub(crate) struct Space(RefCell<BTreeMap<u16, u32>>);
 
     impl Space {
-        fn set(&self, offset: u16, value: u32) {
+        pub(crate) fn set(&self, offset: u16, value: u32) {
             self.0.borrow_mut().insert(offset, value);
         }
-        fn get(&self, offset: u16) -> u32 {
+        pub(crate) fn get(&self, offset: u16) -> u32 {
             self.0.borrow().get(&offset).copied().unwrap_or(0)
         }
     }
@@ -249,11 +250,11 @@ mod tests {
         }
     }
 
-    const AT: fn() -> PciAddress = || PciAddress::new(0, 0, 4, 0);
+    pub(crate) const AT: fn() -> PciAddress = || PciAddress::new(0, 0, 4, 0);
 
     /// A function with power management at 0x40, MSI at 0x50 and MSI-X at 0x70:
     /// 16 entries, table in BAR 0 at 0x3000, PBA in BAR 0 at 0x3800.
-    fn xhci_like() -> Space {
+    pub(crate) fn xhci_like() -> Space {
         let space = Space::default();
         space.set(0x04, STATUS_CAPABILITIES);
         space.set(CAPABILITY_POINTER, 0x40);
