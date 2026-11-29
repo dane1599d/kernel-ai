@@ -5,7 +5,7 @@
 //! block a real machine's disk, network or interrupts (the decisions row of
 //! 2026-11-28, "amdvi-clean-room").
 //!
-//! It runs first in [`super::init`], before the PCI walk starts any driver.
+//! It runs first in [`crate::virtio::init`], before the PCI walk starts any driver.
 //! With `iommu=on` (or `iommu=check`), each IOMMU gets a device table of pass-through entries
 //! (IV clear, so interrupts pass as sent), a command buffer and an event
 //! log, and one COMPLETION_WAIT proves the IOMMU reads its commands; a unit
@@ -73,8 +73,12 @@ pub fn init(platform: &acpitables::Platform, cmdline: &str) {
                     ns / 1000
                 );
                 if said("iommu=check") {
-                    let ids = super::pci::ids(platform, id);
-                    check(&mut on, id, ids == Some(amdvi::event::QEMU_AMD_IOMMU));
+                    let qemu = amdvi::event::qemu_unit(
+                        crate::virtio::pci::ids(platform, id),
+                        cpufeat::Features::detect().hypervisor,
+                        &platform.oem_id,
+                    );
+                    check(&mut on, id, qemu);
                 }
             }
             Err(why) => log!(
@@ -285,7 +289,7 @@ fn bring_up(base: u64) -> Result<(Unit, u64), &'static str> {
 /// IOMMU, one line each. A check the specification settles fails the boot
 /// case when it does not hold; a status bit QEMU may not model is a `note`.
 /// `qemu` is whether the unit is QEMU's `amd-iommu`, whose events carry no
-/// address ([`amdvi::event::names`]).
+/// address ([`amdvi::event::qemu_unit`], [`amdvi::event::names`]).
 fn check(unit: &mut Unit, own: u16, qemu: bool) {
     let mut failed = 0;
     let mut say = |name: &str, result: Result<(), &str>| match result {
