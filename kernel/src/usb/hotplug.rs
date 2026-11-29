@@ -95,13 +95,9 @@ fn report(change: Change) {
             ATTACHED.fetch_add(1, Ordering::Relaxed);
             log_report(report);
         }
-        Change::Detached { port, route: 0 } => {
+        Change::Detached { .. } => {
             DETACHED.fetch_add(1, Ordering::Relaxed);
-            log!("usb: port {port}: detached");
-        }
-        Change::Detached { port, route } => {
-            DETACHED.fetch_add(1, Ordering::Relaxed);
-            log!("usb: port {port}, route {route:#x}: detached");
+            log!("usb: port {}: detached", change.place());
         }
     }
 }
