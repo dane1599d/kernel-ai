@@ -181,13 +181,13 @@ pub(super) enum Keep {
 }
 
 /// The layout for the directory ESP `esp`, whose kernel and bundle every slot
-/// gets, with `record` as each slot's `boot/slot`, and after the slots a
+/// gets, with `records` as kai-r's, kai-a's and kai-b's `boot/slot`, then a
 /// `kai-data` partition of `data_mib` MiB if asked for. The partitions are
 /// [`PARTITION_MIB`]; `room` says what a larger volume does.
 pub(super) fn plan(
     esp: &Path,
     cmdline: &str,
-    record: &str,
+    records: [&str; 3],
     data_mib: Option<u64>,
     room: Room,
     image_id: &str,
@@ -218,7 +218,7 @@ pub(super) fn plan(
         esp_files.push(file(crate::notices::FILE, read(&notices)?));
     }
     let mut trees = vec![esp_files];
-    for _ in SLOTS {
+    for record in records {
         trees.push(slot_tree(&boot, record)?);
     }
     let mut volumes = Vec::new();
@@ -317,7 +317,7 @@ pub(super) fn write(plan: &Plan, out: &Path, keep: Option<(&Path, Keep)>) -> Res
 /// of `updated` has the slot it was writing as it left it, so a resumed download
 /// finds the chunks the first run wrote; `build` makes every boot's slots anew.
 pub fn build_keeping_b(esp: &Path, out: &Path, cmdline: &str, record: &str) -> Result<u64, String> {
-    let plan = plan(esp, cmdline, record, None, Room::Grow, DISK_NAME, 512)?;
+    let plan = plan(esp, cmdline, [record; 3], None, Room::Grow, DISK_NAME, 512)?;
     let same = fs::metadata(out).is_ok_and(|old| old.len() == plan.bytes());
     if !same {
         write(&plan, out, None)?;
@@ -330,15 +330,16 @@ pub fn build_keeping_b(esp: &Path, out: &Path, cmdline: &str, record: &str) -> R
     Ok(plan.bytes())
 }
 
-/// Writes the slot disk to `out`, for a disk of `sector`-byte sectors; its size.
+/// Writes the slot disk to `out`, for a disk of `sector`-byte sectors, with
+/// `records` as kai-r's, kai-a's and kai-b's `boot/slot`; its size.
 pub fn build(
     esp: &Path,
     out: &Path,
     cmdline: &str,
-    record: &str,
+    records: [&str; 3],
     sector: usize,
 ) -> Result<u64, String> {
-    let plan = plan(esp, cmdline, record, None, Room::Grow, DISK_NAME, sector)?;
+    let plan = plan(esp, cmdline, records, None, Room::Grow, DISK_NAME, sector)?;
     write(&plan, out, None)?;
     Ok(plan.bytes())
 }
@@ -419,7 +420,7 @@ pub fn build_release(
     let plan = plan(
         esp,
         RELEASE_CMDLINE,
-        record,
+        [record; 3],
         Some(data_mib),
         Room::Fixed,
         image_id,
@@ -561,7 +562,7 @@ mod tests {
         assert!(same(&one, &two, 0, len), "two builds differ");
         // Its first four partitions hold the slot disk's own bytes.
         let slots = esp.join("slots.img");
-        build(&esp, &slots, "", RECORD, 512).unwrap();
+        build(&esp, &slots, "", [RECORD; 3], 512).unwrap();
         let parts = partitions(&one);
         let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
@@ -719,7 +720,7 @@ mod tests {
         // The command line is the new boot's, in the ESP.
         assert!(read_at(&out, at(0), 64 * MIB as usize) != esp_bytes);
         // `build` makes every slot anew.
-        build(&esp, &out, "test=update", RECORD, 512).unwrap();
+        build(&esp, &out, "test=update", [RECORD; 3], 512).unwrap();
         assert_eq!(read_at(&out, at(3) + 4096, 8), fresh_b);
         assert_eq!(read_at(&out, past, 8), [0u8; 8]);
         // A disk of another size is not carried over.
@@ -758,7 +759,7 @@ mod tests {
     fn the_release_disk_reports_each_slots_fill() {
         let esp = fake_esp("fill");
         let record = "kai-slot 1\nrelease_seq 1\nepoch 1\nversion 0.1.0\ncommit x\nchannel dev\n";
-        let plan = plan(&esp, "", record, Some(16), Room::Fixed, DISK_NAME, 512).unwrap();
+        let plan = plan(&esp, "", [record; 3], Some(16), Room::Fixed, DISK_NAME, 512).unwrap();
         let lines = fill_lines(&plan);
         assert_eq!(lines.len(), 3);
         for (line, name) in lines.iter().zip(SLOTS) {
@@ -772,7 +773,7 @@ mod tests {
     fn the_disk_has_four_partitions_in_order_with_the_slot_types_and_the_adrs_sizes() {
         let esp = fake_esp("slots-test");
         let out = esp.join("slots.img");
-        build(&esp, &out, "", RECORD, 512).unwrap();
+        build(&esp, &out, "", [RECORD; 3], 512).unwrap();
         let parts = partitions(&out);
         let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["EFI system partition", "kai-r", "kai-a", "kai-b"]);
