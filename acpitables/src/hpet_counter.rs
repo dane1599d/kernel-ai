@@ -137,6 +137,21 @@ pub fn rate_between(from: (u64, u64), to: (u64, u64)) -> u64 {
     u64::try_from(ticks * 1_000_000_000 / u128::from(nanos)).unwrap_or(u64::MAX)
 }
 
+/// One try of the boot drift check from three points of (TSC, reference ns),
+/// each a [`best_pair`], a window apart: the drift between the two windows'
+/// rates in ppm of the first, and the second rate, which becomes the clock's.
+/// A window with a rate of 0 (no reference time, or a TSC that stood still or
+/// went back) is a miss of `u64::MAX` ppm, so the HPET stays the clock and the
+/// kernel never divides by that rate (#1723's review).
+pub fn drift_try(start: (u64, u64), middle: (u64, u64), end: (u64, u64)) -> (u64, u64) {
+    let (base, check) = (rate_between(start, middle), rate_between(middle, end));
+    if base == 0 || check == 0 {
+        return (u64::MAX, check);
+    }
+    let ppm = u128::from(base.abs_diff(check)) * 1_000_000 / u128::from(base);
+    (u64::try_from(ppm).unwrap_or(u64::MAX), check)
+}
+
 /// Tries at most of the boot drift check ([`steady_drift`]).
 pub const DRIFT_TRIES: usize = 3;
 
@@ -542,5 +557,23 @@ mod tests {
         assert_eq!(steady_drift([450, 380, 520, 1], 100), Err(380));
         assert_eq!(steady_drift(core::iter::repeat(101), 100), Err(101));
         assert_eq!(steady_drift([], 100), Err(u64::MAX));
+    }
+
+    #[test]
+    fn a_try_with_a_window_of_rate_0_is_a_miss() {
+        let w = 100_000_000;
+        // 2.3 GHz, then 0.01% faster: 100 ppm.
+        let (a, b) = ((0, 0), (230_000_000, w));
+        assert_eq!(drift_try(a, b, (460_023_000, 2 * w)), (100, 2_300_230_000));
+        // No reference time in the second window.
+        assert_eq!(drift_try(a, b, (460_000_000, w)), (u64::MAX, 0));
+        // A TSC that stood still, in either window.
+        assert_eq!(drift_try(a, b, (230_000_000, 2 * w)).0, u64::MAX);
+        assert_eq!(drift_try(a, (0, w), (230_000_000, 2 * w)).0, u64::MAX);
+        // A TSC that went back.
+        assert_eq!(drift_try(a, b, (100, 2 * w)), (u64::MAX, 0));
+        // Two windows of rate 0 never pass, however many tries.
+        let zero = drift_try(a, (0, 0), (0, 0)).0;
+        assert_eq!(steady_drift([zero; 3], 100), Err(u64::MAX));
     }
 }

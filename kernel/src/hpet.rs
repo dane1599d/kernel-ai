@@ -20,9 +20,10 @@
 //!
 //! The TSC is kept only if it calibrates, and then agrees with the HPET within
 //! [`DRIFT_PPM`] between two windows of [`DRIFT_WINDOW_NS`], in one of
-//! [`DRIFT_TRIES`] tries; otherwise the HPET stays the clock. After boot it is re-checked against the HPET every
-//! [`RECHECK_NS`] ([`recheck`]): a TSC that changed rate later puts the HPET back
-//! as the clock, unless `clock=tsc` asked for the TSC, which only warns.
+//! [`DRIFT_TRIES`] tries; otherwise the HPET stays the clock. After boot it is
+//! re-checked against the HPET every [`RECHECK_NS`] ([`recheck`]): a TSC that
+//! changed rate later puts the HPET back as the clock, unless `clock=tsc` asked
+//! for the TSC, which only warns.
 //!
 //! With `clock=icount`, `nanos` reads the TSC at exactly 1 GHz, unmeasured: under
 //! QEMU's `-icount` the TSC is the virtual clock in nanoseconds, a fixed number per
@@ -35,7 +36,7 @@
 use crate::percpu::{self, MAX_CPUS};
 use crate::{log, memory};
 use acpitables::fadt::PM_TIMER_HZ;
-use acpitables::hpet_counter::{DRIFT_TRIES, Recheck, Verdict, rate_between, steady_drift};
+use acpitables::hpet_counter::{DRIFT_TRIES, Recheck, Verdict, drift_try, steady_drift};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::structures::paging::PageTableFlags;
@@ -483,8 +484,9 @@ fn try_tsc(why: &str) {
                 let start = zero_pair();
                 let middle = pair_after(start, DRIFT_WINDOW_NS);
                 let end = pair_after(middle, DRIFT_WINDOW_NS);
-                check = rate_between(middle, end);
-                Some(cpufeat::drift_ppm(rate_between(start, middle), check))
+                let (ppm, rate) = drift_try(start, middle, end);
+                check = rate;
+                Some(ppm)
             });
             let (ppm, tries) = match steady_drift(drifts, DRIFT_PPM) {
                 Ok(passed) => passed,
