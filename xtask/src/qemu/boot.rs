@@ -23,7 +23,8 @@ pub fn boot_from_image(args: &mut [String], esp: &Path, target_dir: &Path) -> Re
 /// `target/slots.img` and boots from it in place of the directory ESP.
 /// `fresh` is a chain's first boot: with `boot.data`, it formats `kai-data`
 /// and every later boot keeps it. With `boot.keep_b`, slot B keeps what the
-/// last boot left (a resumed download).
+/// last boot left (a resumed download). kai-r and kai-a hold `record` as
+/// their `boot/slot`, and kai-b what `boot.slot_b` says.
 pub fn boot_from_slots(
     args: &mut Vec<String>,
     esp: &Path,
@@ -35,12 +36,16 @@ pub fn boot_from_slots(
 ) -> Result<(), String> {
     let out = target_dir.join(SLOTS_IMAGE);
     let sector = if boot.four_k { 4096 } else { 512 };
+    if boot.slot_b != SlotB::Same && (boot.data || boot.keep_b) {
+        return Err("only a plain slot disk gives kai-b a record of its own".into());
+    }
+    let b = b_record(record, boot.slot_b);
     let bytes = match (boot.data, boot.keep_b) {
         (true, true) => return Err("a slot disk with kai-data does not keep slot B".into()),
         (true, false) => image::slot_data::build(esp, &out, cmdline, record, sector, fresh)?,
         (false, true) if boot.four_k => return Err("a 4Kn slot disk does not keep slot B".into()),
         (false, true) => image::slots::build_keeping_b(esp, &out, cmdline, record)?,
-        (false, false) => image::slots::build(esp, &out, cmdline, record, sector)?,
+        (false, false) => image::slots::build(esp, &out, cmdline, [record, record, &b], sector)?,
     };
     let on = if boot.nvme { "NVMe" } else { "virtio-blk" };
     println!(
@@ -59,6 +64,37 @@ pub struct BootDisk {
     pub data: bool,
     /// Slot B kept from the last boot's disk (a resumed download).
     pub keep_b: bool,
+    /// What kai-b's `boot/slot` holds.
+    pub slot_b: SlotB,
+}
+
+/// What a slot case's kai-b holds as its `boot/slot`, for R's rebuild of a
+/// lost record from the slots' own (ADR 0008 §4, bug hunt 7 H7-14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlotB {
+    /// kai-a's record, as every slot disk's slots do.
+    #[default]
+    Same,
+    /// An empty file, which reads as no record, as an installed disk's
+    /// zeroed kai-b has none.
+    Cleared,
+    /// kai-a's record with this `release_seq`.
+    Release(u32),
+}
+
+/// kai-b's `boot/slot` for `slot_b`, from kai-a's `record`.
+fn b_record(record: &str, slot_b: SlotB) -> String {
+    match slot_b {
+        SlotB::Same => record.into(),
+        SlotB::Cleared => String::new(),
+        SlotB::Release(seq) => record
+            .lines()
+            .map(|line| match line.starts_with("release_seq ") {
+                true => format!("release_seq {seq}\n"),
+                false => format!("{line}\n"),
+            })
+            .collect(),
+    }
 }
 
 impl BootDisk {
@@ -133,5 +169,29 @@ mod tests {
         let none = Path::new("no-such-dir");
         let err = boot_from_slots(&mut Vec::new(), none, none, "", "", false, boot).unwrap_err();
         assert_eq!(err, "a slot disk with kai-data does not keep slot B");
+        let boot = BootDisk {
+            keep_b: true,
+            slot_b: SlotB::Cleared,
+            ..Default::default()
+        };
+        let err = boot_from_slots(&mut Vec::new(), none, none, "", "", false, boot).unwrap_err();
+        assert_eq!(
+            err,
+            "only a plain slot disk gives kai-b a record of its own"
+        );
+    }
+
+    /// kai-b's record differs from kai-a's only in what the case asks for.
+    #[test]
+    fn kai_bs_record_is_kai_as_cleared_or_at_another_release() {
+        let record = "kai-slot 1\nrelease_seq 1\nepoch 1\nversion 0.1.0\ncommit x\nchannel dev\n";
+        assert_eq!(b_record(record, SlotB::Same), record);
+        assert_eq!(
+            bootslot::slotfile::parse(&b_record(record, SlotB::Cleared)),
+            None
+        );
+        let newer = b_record(record, SlotB::Release(2));
+        assert_eq!(newer, record.replace("release_seq 1", "release_seq 2"));
+        assert_eq!(bootslot::slotfile::parse(&newer).unwrap().release_seq, 2);
     }
 }

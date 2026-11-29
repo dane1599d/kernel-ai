@@ -21,7 +21,8 @@ mod shutdown;
 #[cfg(test)]
 pub use boot::boot_from_disk_on;
 pub use boot::{
-    BootDisk, boot_from_disk, boot_from_image, boot_from_slots, import_disk_args, update_disk_args,
+    BootDisk, SlotB, boot_from_disk, boot_from_image, boot_from_slots, import_disk_args,
+    update_disk_args,
 };
 use console::{CPU_LINE, ci_warning, forbidden_verdict};
 pub use console::{from_programs, without_stamp};

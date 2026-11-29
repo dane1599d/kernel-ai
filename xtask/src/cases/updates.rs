@@ -9,6 +9,7 @@
 use super::{TestCase, UpdateDisk, case};
 use crate::blklog::Data;
 use crate::disk::Fixture;
+use crate::qemu::SlotB;
 
 mod watchdog;
 use watchdog::{HC_HANGS, HU_COMMITS, WD_COMMITS};
@@ -144,6 +145,37 @@ pub(super) const INSTALL: &[&str] = &[
     "slots: R arms kai-a (trial)",
     "slots: next boot kai-a",
 ];
+
+/// R with no record rebuilds it from each slot's `boot/slot` (ADR 0008 §4,
+/// bug hunt 7 H7-14): an installed disk's kai-b has none, so only kai-a,
+/// at its own release, is a trial.
+const REBUILD_B_CLEARED: TestCase = TestCase {
+    slot_b: SlotB::Cleared,
+    ..boot(
+        "slot-rebuild-b-cleared",
+        "test=slot panic=reset",
+        &[
+            "slots: booted recovery (record missing)",
+            "slots: in R with no record: rebuilt from boot/slot: kai-a Some(1), kai-b None",
+            "slots: R arms kai-a (trial)",
+            "slots: next boot kai-a",
+        ],
+    )
+};
+/// The same with kai-b at a newer release than kai-a: the newer is armed.
+const REBUILD_B_NEWER: TestCase = TestCase {
+    slot_b: SlotB::Release(2),
+    ..boot(
+        "slot-rebuild-b-newer",
+        "test=slot panic=reset",
+        &[
+            "slots: booted recovery (record missing)",
+            "slots: in R with no record: rebuilt from boot/slot: kai-a Some(1), kai-b Some(2)",
+            "slots: R arms kai-b (trial)",
+            "slots: next boot kai-b",
+        ],
+    )
+};
 
 /// `update-stage` boot 3: B, written by `updated`, boots as its trial.
 const B_UP: TestCase = boot(
@@ -608,4 +640,6 @@ pub(super) const CASES: &[TestCase] = &[
         INSTALL,
         Some(&RB_COMMIT),
     ),
+    REBUILD_B_CLEARED,
+    REBUILD_B_NEWER,
 ];

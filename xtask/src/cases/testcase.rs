@@ -180,6 +180,8 @@ pub struct TestCase {
     /// a download that was stopped can resume from what it had written (P5
     /// task 10); otherwise every boot makes the slots anew from its bundle.
     pub keeps_slot_b: bool,
+    /// What a slot case's kai-b holds as its `boot/slot`.
+    pub slot_b: crate::qemu::SlotB,
     /// The POSTs the HTTPS mock must have taken, each `(path, body)`, in order
     /// and no others: empty for a case that checks none.
     pub posts: &'static [(&'static str, &'static str)],
@@ -307,6 +309,7 @@ pub(crate) const fn case(name: &'static str, cmdline: &'static str) -> TestCase 
         online: None,
         online_release: None,
         keeps_slot_b: false,
+        slot_b: crate::qemu::SlotB::Same,
         posts: &[],
     }
 }
