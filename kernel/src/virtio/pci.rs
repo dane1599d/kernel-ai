@@ -115,6 +115,22 @@ impl pci::ConfigRegionAccess for EcamAccess {
     }
 }
 
+/// The vendor and device ID of segment 0's function `bdf` (bus << 8 |
+/// device << 3 | function), or `None` when no window holds it or nothing
+/// answers there.
+pub(crate) fn ids(platform: &acpitables::Platform, bdf: u16) -> Option<(u16, u16)> {
+    let (bus, device, function) = ((bdf >> 8) as u8, (bdf >> 3 & 31) as u8, (bdf & 7) as u8);
+    let window = platform
+        .ecam
+        .iter()
+        .find(|w| w.segment == 0 && (w.start_bus..=w.end_bus).contains(&bus))?;
+    let word = EcamAccess::load(EcamAccess::new(window).address(bus, device, function, 0));
+    match word as u16 {
+        0xffff => None,
+        vendor => Some((vendor, (word >> 16) as u16)),
+    }
+}
+
 /// The devices the drivers take, each with its transport or BAR set up.
 pub struct Found {
     /// The first network card; any other is left alone.

@@ -73,7 +73,8 @@ pub fn init(platform: &acpitables::Platform, cmdline: &str) {
                     ns / 1000
                 );
                 if said("iommu=check") {
-                    check(&mut on, id);
+                    let ids = super::pci::ids(platform, id);
+                    check(&mut on, id, ids == Some(amdvi::event::QEMU_AMD_IOMMU));
                 }
             }
             Err(why) => log!(
@@ -283,7 +284,9 @@ fn bring_up(base: u64) -> Result<(Unit, u64), &'static str> {
 /// `iommu=check`: the command and event-log formats proved against the
 /// IOMMU, one line each. A check the specification settles fails the boot
 /// case when it does not hold; a status bit QEMU may not model is a `note`.
-fn check(unit: &mut Unit, own: u16) {
+/// `qemu` is whether the unit is QEMU's `amd-iommu`, whose events carry no
+/// address ([`amdvi::event::names`]).
+fn check(unit: &mut Unit, own: u16, qemu: bool) {
     let mut failed = 0;
     let mut say = |name: &str, result: Result<(), &str>| match result {
         Ok(()) => log!("iommu-check: {name} ok"),
@@ -388,7 +391,12 @@ fn check(unit: &mut Unit, own: u16) {
     say(
         "illegal command event",
         logged.and_then(|events| match events.as_slice() {
-            [Event::IllegalCommand { address }] if *address == at => Ok(()),
+            [Event::IllegalCommand { address }] if amdvi::event::names(*address, at, qemu) => {
+                if *address != at {
+                    log!("iommu-check: note: QEMU leaves event addresses 0");
+                }
+                Ok(())
+            }
             other => {
                 log!("iommu-check: the events: {other:?}, the command at {at:#x}");
                 Err("not one ILLEGAL_COMMAND_ERROR at the command's address")

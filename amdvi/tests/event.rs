@@ -5,7 +5,7 @@
 #[path = "../../testkit/hostile.rs"]
 mod hostile;
 
-use amdvi::event::{EVENT_BYTES, Event, EventError, EventLog, Flags};
+use amdvi::event::{EVENT_BYTES, Event, EventError, EventLog, Flags, QEMU_AMD_IOMMU, names};
 use amdvi::regs;
 
 fn entry(words: [u32; 4]) -> [u8; EVENT_BYTES] {
@@ -198,4 +198,17 @@ fn the_base_registers_hold_address_and_size() {
         assert_eq!(regs::ring_base(0x20_0000, entries), None);
     }
     assert_eq!(regs::ring_base(0x20_0010, 256), None);
+}
+
+#[test]
+fn an_address_of_zero_names_a_command_only_on_qemus_unit() {
+    assert_eq!(QEMU_AMD_IOMMU, (0x1022, 0x1419));
+    assert!(names(0x313_c080, 0x313_c080, false));
+    assert!(names(0x313_c080, 0x313_c080, true));
+    // QEMU through 11.0.5 logs every address as 0.
+    assert!(names(0, 0x313_c080, true));
+    assert!(!names(0, 0x313_c080, false));
+    // A wrong address that is not 0 is wrong on QEMU too.
+    assert!(!names(0x313_c090, 0x313_c080, true));
+    assert!(!names(0x313_c090, 0x313_c080, false));
 }
