@@ -119,8 +119,28 @@ pub fn fallback(record: &Record, slot: Slot) -> bool {
         && state.failures < last
 }
 
+/// What R's no-record boot finds on the disk: the `release_seq` in kai-a's
+/// and kai-b's `boot/slot`, `None` for one it cannot read, and R's own, the
+/// rebuild's floor ([`bootslot::rebuild`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Disk {
+    pub a: Option<u32>,
+    pub b: Option<u32>,
+    pub floor: u32,
+}
+
+impl Disk {
+    /// A fresh slot disk: one release in every slot.
+    pub const FRESH: Disk = Disk {
+        a: Some(1),
+        b: Some(1),
+        floor: 1,
+    };
+}
+
 pub struct Walk {
     k: Kernel,
+    disk: Disk,
     /// Each state reached, and the state and boot it was first reached by.
     pub parent: HashMap<State, Option<(State, Step)>>,
     /// How each slot's boot from each record may end, found once.
@@ -231,8 +251,14 @@ pub fn apply(state: &mut State, write: Write, slot: Slot, path: &[Step]) {
 
 impl Walk {
     pub fn new(k: Kernel) -> Walk {
+        Walk::on(k, Disk::FRESH)
+    }
+
+    /// The walk with R's no-record boot finding `disk`.
+    pub fn on(k: Kernel, disk: Disk) -> Walk {
         Walk {
             k,
+            disk,
             parent: HashMap::new(),
             outcomes: HashMap::new(),
             transitions: 0,
@@ -313,11 +339,11 @@ impl Walk {
                 booted.budget[i]
             );
         }
-        let k = self.k;
+        let (k, disk) = (self.k, self.disk);
         let outcomes = self
             .outcomes
             .entry((slot as u8, state.record))
-            .or_insert_with(|| Rc::new(outcomes(&k, slot, record, path)))
+            .or_insert_with(|| Rc::new(outcomes(&k, disk, slot, record, path)))
             .clone();
         let mut next = Vec::new();
         let mut seen = HashSet::new();
@@ -358,9 +384,15 @@ const UNSET: u8 = u8::MAX;
 /// after a boot depends only on these two, since the boot starts with the
 /// one-shot taken: so each pair is walked once, and each state that reaches
 /// it only carries its trials' counts over.
-fn outcomes(k: &Kernel, slot: Slot, record: Option<Record>, path: &mut Vec<Step>) -> Vec<Outcome> {
+fn outcomes(
+    k: &Kernel,
+    disk: Disk,
+    slot: Slot,
+    record: Option<Record>,
+    path: &mut Vec<Step>,
+) -> Vec<Outcome> {
     let (plans, meant) = match (slot, record) {
-        (Slot::R, _) => r_plans(k, record),
+        (Slot::R, _) => r_plans(k, record, disk),
         // NoRecord: nothing is written, so R installs next.
         (_, None) => (vec![vec![]], None),
         (_, Some(record)) => (plans(k, slot, record), None),

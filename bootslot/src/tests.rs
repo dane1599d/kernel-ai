@@ -666,7 +666,7 @@ fn a_store_that_refuses_every_one_shot_ends_in_r_staying_up() {
 #[test]
 fn a_record_rebuilt_from_the_slots_arms_the_newest_with_its_own_release() {
     let mut nv = Nv::default();
-    assert_eq!(rebuild(&mut nv, Some(4), Some(6)), Some(Slot::B));
+    assert_eq!(rebuild(&mut nv, Some(4), Some(6), 0), Some(Slot::B));
     assert_eq!(nv.one_shot, Some(Slot::B));
     let (a, b) = (*nv.record.slot(Slot::A), *nv.record.slot(Slot::B));
     assert_eq!((a.release_seq, b.release_seq), (4, 6));
@@ -680,22 +680,74 @@ fn a_record_rebuilt_from_the_slots_arms_the_newest_with_its_own_release() {
 
     // A slot with no readable record is Unbootable, and the other armed.
     let mut nv = Nv::default();
-    assert_eq!(rebuild(&mut nv, Some(4), None), Some(Slot::A));
+    assert_eq!(rebuild(&mut nv, Some(4), None, 0), Some(Slot::A));
     assert_eq!(nv.record.slot(Slot::B).reason, Reason::Unbootable);
     assert_eq!(nv.record.slot(Slot::B).tries, 0);
     assert_eq!(nv.record.slot(Slot::A).release_seq, 4);
     let mut nv = Nv::default();
-    assert_eq!(rebuild(&mut nv, None, Some(6)), Some(Slot::B));
+    assert_eq!(rebuild(&mut nv, None, Some(6), 0), Some(Slot::B));
     assert_eq!(nv.record.slot(Slot::A).reason, Reason::Unbootable);
     // Neither: nothing armed, and R stays up.
     let mut nv = Nv::default();
-    assert_eq!(rebuild(&mut nv, None, None), None);
+    assert_eq!(rebuild(&mut nv, None, None, 0), None);
     assert_eq!(nv.one_shot, None);
     // A tie is a fresh install: A above B, A armed.
     let mut tie = Nv::default();
-    assert_eq!(rebuild(&mut tie, Some(5), Some(5)), Some(Slot::A));
+    assert_eq!(rebuild(&mut tie, Some(5), Some(5), 5), Some(Slot::A));
     let mut installed = Nv::default();
     install(&mut installed, 5);
     assert_eq!(tie, installed);
     assert!(tie.record.slot(Slot::A).priority > tie.record.slot(Slot::B).priority);
+}
+
+/// R's own release is a floor on the one lost: B committed at 6, A retired at
+/// 4, R refreshed to 6, then kai-b's record is damaged and NVRAM lost. A is
+/// never armed, and R stays up.
+#[test]
+fn a_rebuild_never_arms_a_slot_below_rs_own_release() {
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, Some(4), None, 6), None);
+    assert_eq!(nv.one_shot, None);
+    assert_eq!(nv.record.slot(Slot::A).reason, Reason::Unbootable);
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, Some(4), Some(6), 6), Some(Slot::B));
+    assert_eq!(nv.record.slot(Slot::A).reason, Reason::Unbootable);
+    assert_eq!(nv.record.slot(Slot::B).release_seq, 6);
+}
+
+/// Round 148: B staged at 6 failed its tries and A stays committed at 5, then
+/// NVRAM is lost. The rebuild arms B, the newer; when B spends its tries, R
+/// arms A, though it is a trial now, since nothing committed since.
+#[test]
+fn a_rebuilt_newest_that_fails_falls_back_to_the_other_slot() {
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, Some(5), Some(6), 5), Some(Slot::B));
+    // B faults before its checks on each boot: R sees each one.
+    let armed = [(); TRIES as usize].map(|()| r_boots(&mut nv));
+    assert_eq!(
+        armed,
+        [InR::Arm(Slot::B), InR::Arm(Slot::B), InR::Arm(Slot::A)]
+    );
+    assert_eq!(nv.record.slot(Slot::B).reason, Reason::Unbootable);
+    assert_eq!(nv.one_shot, Some(Slot::A));
+    assert_eq!(nv.record.slot(Slot::A).tries, TRIES);
+    // A spends its own tries too: then nothing is left, and R stays up.
+    for _ in 0..TRIES {
+        if r_boots(&mut nv) == InR::Stay {
+            break;
+        }
+    }
+    assert_eq!(nv.record.slot(Slot::A).reason, Reason::Unbootable);
+    assert_eq!(r_boots(&mut nv), InR::Stay);
+    // Once a slot commits, a failed trial falls back only to a committed one.
+    let mut nv = Nv::default();
+    rebuild(&mut nv, Some(5), Some(6), 5);
+    commit(&mut nv, Slot::B, 1);
+    stage_begin(&mut nv, Slot::A);
+    stage_end(&mut nv, Slot::A, 7);
+    restart_into(&mut nv, Slot::A);
+    for _ in 0..TRIES {
+        r_boots(&mut nv);
+    }
+    assert_eq!(nv.one_shot, Some(Slot::B), "back to the committed B");
 }

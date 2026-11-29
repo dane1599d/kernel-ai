@@ -15,8 +15,11 @@
 
 pub mod glue;
 pub mod pending;
+mod rebuild;
 pub mod slotfile;
 pub mod window;
+
+pub use rebuild::{install, rebuild};
 
 /// The record's magic and version.
 pub const MAGIC: &[u8; 4] = b"KAB1";
@@ -259,12 +262,12 @@ pub fn read(found: Option<&[u8]>) -> Result<Option<Record>, Undecodable> {
 pub enum Start {
     /// R with a record: [`r_boots`].
     RBoots(Record),
-    /// R with none: [`install`].
+    /// R with none: [`rebuild`], from kai-a's and kai-b's `boot/slot`.
     Install,
     /// A system slot with its record: *up*, then probation.
     Slot(Record),
     /// A system slot with no record (NVRAM lost it, the one-shot survived):
-    /// nothing is written, so R, booting next, still installs. *Up* on an
+    /// nothing is written, so R, booting next, still rebuilds. *Up* on an
     /// empty record would write one with no floors, armed nowhere.
     NoRecord,
 }
@@ -642,7 +645,7 @@ pub fn r_boots(nv: &mut Nv) -> InR {
     // Read once: the boot that ended here came up, or it did not.
     let came_up = core::mem::take(&mut nv.record.came_up);
     let next = if state.reason != Reason::None || nv.record.below_floor(slot) {
-        nv.record.other_successful(slot)
+        rebuild::fallback(&nv.record, slot)
     } else if state.successful {
         let failures = state.failures.saturating_add(1);
         nv.record.slot_mut(slot).failures = failures;
@@ -666,7 +669,7 @@ pub fn r_boots(nv: &mut Nv) -> InR {
         let gone = nv.record.slot_mut(slot);
         gone.reason = Reason::Unbootable;
         gone.priority = 0;
-        nv.record.other_successful(slot)
+        rebuild::fallback(&nv.record, slot)
     };
     match next {
         Some(next) => {
@@ -678,47 +681,6 @@ pub fn r_boots(nv: &mut Nv) -> InR {
             InR::Stay
         }
     }
-}
-
-/// *R boots* with no record (a fresh install, or NVRAM cleared): the record
-/// rebuilt from each system slot's `boot/slot` (ADR 0008 §4), `a` and `b` the
-/// `release_seq` each names, `None` for one R could not read. Each slot with a
-/// record is a trial of its own release, the newer above the older (A above
-/// B on a tie), and the newer is armed; one with none is Unbootable. Nothing
-/// is committed and the floors stay 0 until a slot passes probation. The
-/// slot armed, or `None` when neither slot has a record and R stays up (bug
-/// hunt 7, H7-14: the record was once rebuilt as both slots at R's release,
-/// so a retired older slot booted and committed).
-pub fn rebuild(nv: &mut Nv, a: Option<u32>, b: Option<u32>) -> Option<Slot> {
-    nv.record = Record::default();
-    let newest = match (a, b) {
-        (Some(a), Some(b)) if b > a => Slot::B,
-        (Some(_), _) => Slot::A,
-        (None, Some(_)) => Slot::B,
-        (None, None) => return None,
-    };
-    let release = |slot| if slot == Slot::A { a } else { b };
-    for slot in [Slot::A, Slot::B] {
-        if release(slot).is_none() {
-            *nv.record.slot_mut(slot) = SlotState {
-                reason: Reason::Unbootable,
-                ..SlotState::default()
-            };
-        }
-    }
-    // The older first, so the newer is staged above it.
-    for slot in [newest.other()?, newest] {
-        if let Some(release_seq) = release(slot) {
-            stage_end(nv, slot, release_seq);
-        }
-    }
-    arm(nv, newest);
-    Some(newest)
-}
-
-/// [`rebuild`] for a disk whose slots both hold `release_seq`: A armed.
-pub fn install(nv: &mut Nv, release_seq: u32) {
-    rebuild(nv, Some(release_seq), Some(release_seq));
 }
 
 /// What became of an update staged into `slot` with `release_seq`, seen from a

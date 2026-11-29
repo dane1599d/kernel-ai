@@ -3,7 +3,7 @@
 //! `LoaderEntryOneShot` through `efi.rs`.
 //!
 //! - In R: what `bootslot::r_boots` arms, after a fault or a lost boot; with no
-//!   record, a fresh install (`bootslot::install`) from R's own `kai-slot 1`.
+//!   record, `bootslot::rebuild` from kai-a's and kai-b's `boot/slot`.
 //! - In A or B: once the required checks pass (the supervisor running and the
 //!   shell serving), *up*. A fault from then on goes through [`on_fault`], which
 //!   records it and deletes the one-shot, so R boots next.
@@ -30,7 +30,7 @@
 //! other failed read leaves it armed, petted, for the whole boot.
 
 use crate::efi::{self, Guid, KAI, NV_BS_RT};
-use crate::{bootfiles, ipc, log, threads};
+use crate::{bootfiles, ipc, log, slot_volume, threads};
 use bootslot::glue::SetFailed;
 use bootslot::{ArmFailed, InR, Nv, Reason, Record, Refused, Slot, UpFailed};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -555,13 +555,10 @@ fn in_r(had_record: bool, before: Nv, mut nv: Nv) {
     let decision = if had_record {
         bootslot::r_boots(&mut nv)
     } else {
-        // Each slot's own release, not R's (ADR 0008 §4, bug hunt 7 H7-14).
-        let (a, b) = (
-            crate::slot_volume::release(Slot::A),
-            crate::slot_volume::release(Slot::B),
-        );
-        let Some(armed) = bootslot::rebuild(&mut nv, a, b) else {
-            log!("slots: no record and no boot/slot in kai-a or kai-b; R stays up");
+        // Each slot's own release, not R's: R's is the floor (ADR 0008 §4, H7-14).
+        let ((a, b), floor) = (slot_volume::releases(), own_release().map_or(0, |r| r.0));
+        let Some(armed) = bootslot::rebuild(&mut nv, a, b, floor) else {
+            log!("slots: no record; kai-a {a:?}, kai-b {b:?}, R's release {floor}; R stays up");
             return;
         };
         match (a, b) {

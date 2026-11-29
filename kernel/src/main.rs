@@ -221,6 +221,13 @@ static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 #[unsafe(link_section = ".requests")]
 pub(crate) static MODULES: ModulesRequest = ModulesRequest::new();
 
+/// The kernel's own file: the GPT GUID of the disk it came from
+/// (`slot_volume`).
+#[used]
+#[unsafe(link_section = ".requests")]
+pub(crate) static EXECUTABLE_FILE: limine::request::ExecutableFileRequest =
+    limine::request::ExecutableFileRequest::new();
+
 #[used]
 #[unsafe(link_section = ".requests")]
 static MEMMAP: MemmapRequest = MemmapRequest::new();

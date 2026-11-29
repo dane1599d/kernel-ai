@@ -716,19 +716,20 @@ fn slot_release(disk: &mut Mem, first: u64, sectors: u64) -> Option<u32> {
 #[test]
 fn an_installed_disks_first_r_boot_labels_kai_a_with_its_own_release() {
     let mut running = Running::new(7, KAI_B_TYPE);
-    // R, from another release than the slot it installs.
+    // R from an older committed release than the slot it installs: R's own
+    // release is the rebuild's floor.
     let r = running.table.partitions[1].first;
-    fat32(&mut running.disk, r, 8, Some(99));
+    fat32(&mut running.disk, r, 8, Some(3));
     let mut disk = Mem::new(disk_sectors());
     let plan = install(&mut disk, &running, "first-r");
     let mut release =
         |n: usize| slot_release(&mut disk, plan.parts[n].first, plan.parts[n].sectors());
     let (r, a, b) = (release(1), release(2), release(3));
-    assert_eq!(r, Some(99));
+    assert_eq!(r, Some(3));
     assert_eq!(a, Some(running.committed.release_seq));
     assert_eq!(b, None, "kai-b is cleared");
     let mut nv = bootslot::Nv::default();
-    assert_eq!(bootslot::rebuild(&mut nv, a, b), Some(bootslot::Slot::A));
+    assert_eq!(bootslot::rebuild(&mut nv, a, b, 3), Some(bootslot::Slot::A));
     let slot = |s| *nv.record.slot(s);
     assert_eq!(
         slot(bootslot::Slot::A).release_seq,

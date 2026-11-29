@@ -1,7 +1,9 @@
 //! A system slot's `boot/slot` record, read from the slot's own FAT32 volume
 //! through `espfat`, read-only: R rebuilds a lost `KaiBootState` from these
-//! (ADR 0008 §4, [`bootslot::rebuild`]). Nothing here writes a slot; `updated`
-//! alone does, through its SLOT_* calls.
+//! (ADR 0008 §4, [`bootslot::rebuild`]). Only the boot disk's slots are read
+//! ([`block::with_boot_partition`]): a second Kernel AI disk's records are
+//! never taken for this one's. Nothing here writes a slot; `updated` alone
+//! does, through its SLOT_* calls.
 
 use crate::block::{self, Device};
 use bootslot::Slot;
@@ -31,17 +33,42 @@ impl espfat::Disk for Volume<'_> {
     }
 }
 
+/// The `release_seq` that kai-a's and kai-b's `boot/slot` name.
+pub fn releases() -> (Option<u32>, Option<u32>) {
+    (release(Slot::A), release(Slot::B))
+}
+
+/// The boot disk's GPT GUID, from the file Limine loaded the kernel from;
+/// `None` when it names none.
+fn boot_disk() -> Option<diskmap::Guid> {
+    let uuid = crate::EXECUTABLE_FILE
+        .response()?
+        .executable_file()
+        .gpt_disk_uuid;
+    if uuid.is_null() {
+        return None;
+    }
+    // GPT keeps the first three fields little-endian, as Limine reads them.
+    let mut guid = [0u8; 16];
+    guid[..4].copy_from_slice(&uuid.a.to_le_bytes());
+    guid[4..6].copy_from_slice(&uuid.b.to_le_bytes());
+    guid[6..8].copy_from_slice(&uuid.c.to_le_bytes());
+    guid[8..].copy_from_slice(&uuid.d);
+    Some(diskmap::Guid(guid))
+}
+
 /// The `release_seq` the `kai-slot 1` record at `boot/slot` in system slot
-/// `slot`'s volume names; `None` when the scan found no such partition, its
-/// volume does not mount, or the record is missing or does not parse.
-pub fn release(slot: Slot) -> Option<u32> {
+/// `slot`'s volume on the boot disk names; `None` when the boot disk has no
+/// such partition, its volume does not mount, or the record is missing or
+/// does not parse.
+fn release(slot: Slot) -> Option<u32> {
     const _: () = assert!(SECTOR as usize == espfat::SECTOR);
     let kind = match slot {
         Slot::A => diskmap::KAI_A_TYPE,
         Slot::B => diskmap::KAI_B_TYPE,
         Slot::R => return None,
     };
-    block::with_partition(kind, |part| {
+    block::with_boot_partition(boot_disk(), kind, |part| {
         let sectors = part.sectors();
         let mut volume = espfat::Volume::open(Volume(part), 0, sectors).ok()?;
         let record = volume.read_file("boot/slot", RECORD_MAX).ok()?;
