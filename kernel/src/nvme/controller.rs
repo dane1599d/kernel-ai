@@ -15,6 +15,7 @@ use nvme::{CompletionQueue, SubmissionQueue};
 
 /// Entries per queue: one page of 64-byte commands.
 const ENTRIES: u16 = 64;
+const FEW_ENTRIES: &str = "nvme: the controller's queues hold fewer than 2 entries";
 /// The one I/O queue pair's ID.
 const IO_QID: u16 = 1;
 /// How long one command may take. A timeout disables the controller until
@@ -117,7 +118,7 @@ impl Controller {
         if caps.bar_bytes(IO_QID + 1) > mapped {
             return Err("nvme: the doorbells lie past the mapped registers");
         }
-        let entries = ENTRIES.min(caps.max_entries.min(u32::from(u16::MAX)) as u16);
+        let entries = caps.queue_entries(ENTRIES).ok_or(FEW_ENTRIES)?;
         let controller = Self {
             regs,
             caps,
@@ -316,10 +317,27 @@ impl Controller {
         identify::Controller::parse(page).map_err(|_| "nvme: a bad Identify Controller page")
     }
 
-    /// The active namespace IDs, at most `max`.
-    pub fn namespaces(&mut self, max: usize) -> Result<alloc::vec::Vec<u32>, &'static str> {
-        let page = self.identify(cmd::CNS_ACTIVE_NAMESPACES, 0)?;
-        Ok(identify::active_namespaces(page).take(max).collect())
+    /// The active namespace IDs, at most `max`, of a controller with NN
+    /// `count`: from the active namespace list (CNS 02h) from NVMe 1.1, and
+    /// otherwise, or if the list fails, each NSID up to NN whose Identify
+    /// Namespace gives it a size.
+    pub fn namespaces(
+        &mut self,
+        count: u32,
+        max: usize,
+    ) -> Result<alloc::vec::Vec<u32>, &'static str> {
+        if identify::lists_namespaces(self.read32(regs::VS))
+            && let Ok(page) = self.identify(cmd::CNS_ACTIVE_NAMESPACES, 0)
+        {
+            return Ok(identify::active_namespaces(page).take(max).collect());
+        }
+        let mut active = alloc::vec::Vec::new();
+        for nsid in identify::scanned_namespaces(count, max) {
+            if identify::Namespace::active(self.identify(cmd::CNS_NAMESPACE, nsid)?) {
+                active.push(nsid);
+            }
+        }
+        Ok(active)
     }
 
     pub fn identify_namespace(&mut self, nsid: u32) -> Result<identify::Namespace, &'static str> {
@@ -329,7 +347,7 @@ impl Controller {
 
     /// Creates the I/O queue pair.
     pub fn create_io_queues(&mut self) -> Result<(), &'static str> {
-        let entries = ENTRIES.min(self.caps.max_entries.min(u32::from(u16::MAX)) as u16);
+        let entries = self.caps.queue_entries(ENTRIES).ok_or(FEW_ENTRIES)?;
         let pair = Pair::new(IO_QID, entries)?;
         let (cq, sq) = (pair.cq_mem.phys, pair.sq_mem.phys);
         let cid = self.cid();

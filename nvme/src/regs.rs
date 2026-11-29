@@ -54,6 +54,14 @@ impl Capabilities {
         }
     }
 
+    /// Entries for a queue of at most `most`, within MQES; `None` below the 2
+    /// entries a queue needs (a full queue keeps one empty). The spec forbids
+    /// an MQES of 0, but CAP is device input.
+    pub fn queue_entries(&self, most: u16) -> Option<u16> {
+        let entries = u32::from(most).min(self.max_entries);
+        (entries >= 2).then_some(entries as u16)
+    }
+
     /// Whether the controller takes the driver's 4 KiB pages.
     pub fn takes_4k_pages(&self) -> bool {
         self.page_min_shift <= 12 && 12 <= self.page_max_shift
@@ -131,6 +139,17 @@ mod tests {
         assert_eq!(admin_queue_attributes(32), 0x001F_001F);
         assert_eq!(enable_configuration(), 0x0046_0001);
         assert_eq!(version(0x0001_0400), (1, 4, 0));
+    }
+
+    #[test]
+    fn queues_need_two_entries() {
+        // H7-6: MQES 0 with the NVM set gives queues of one entry, which
+        // SubmissionQueue::new refuses with a panic.
+        assert_eq!(Capabilities::parse(1 << 37).queue_entries(64), None);
+        assert_eq!(Capabilities::parse(1 << 37 | 1).queue_entries(64), Some(2));
+        let qemu = Capabilities::parse(0x0040_0020_0f01_07ff);
+        assert_eq!(qemu.queue_entries(64), Some(64));
+        assert_eq!(qemu.queue_entries(1), None);
     }
 
     #[test]

@@ -104,6 +104,12 @@ pub struct Namespace {
 }
 
 impl Namespace {
+    /// Whether an Identify Namespace page is for an active namespace: one
+    /// that is not reads as zeros, NSZE included.
+    pub fn active(page: &[u8]) -> bool {
+        page.len() >= 8 && u64_at(page, 0) != 0
+    }
+
     pub fn parse(page: &[u8]) -> Result<Self, IdentifyError> {
         if page.len() < IDENTIFY_BYTES {
             return Err(IdentifyError::Short);
@@ -127,6 +133,21 @@ impl Namespace {
             write_protected: page[99] & 1 == 1,
         })
     }
+}
+
+/// Whether a controller of version `vs` (the VS register) lists its active
+/// namespaces with CNS 02h, which came in NVMe 1.1. Before it, each NSID up
+/// to NN is identified in turn ([`scanned_namespaces`]).
+pub fn lists_namespaces(vs: u32) -> bool {
+    let (major, minor, _) = crate::regs::version(vs);
+    (major, minor) >= (1, 1)
+}
+
+/// The NSIDs to identify one by one, at most `max`, on a controller of NN
+/// `namespaces` without the active namespace list. One that is not active
+/// identifies with a size of 0 ([`Namespace::active`]).
+pub fn scanned_namespaces(namespaces: u32, max: usize) -> core::ops::RangeInclusive<u32> {
+    1..=namespaces.min(u32::try_from(max).unwrap_or(u32::MAX))
 }
 
 /// The active namespace IDs in a CNS 2 page: ascending, ended by the first zero.
@@ -216,6 +237,24 @@ mod tests {
                 "flbas {flbas:#x}"
             );
         }
+    }
+
+    #[test]
+    fn nvme_1_0_identifies_each_namespace_in_turn() {
+        // H7-7: CNS 02h does not exist before 1.1, so a 1.0 controller's
+        // namespaces are found by identifying NSID 1 up to NN.
+        assert!(!lists_namespaces(0x0001_0000));
+        assert!(scanned_namespaces(1, 8).eq([1]));
+        assert!(lists_namespaces(0x0001_0100));
+        assert!(lists_namespaces(0x0001_0400));
+        assert!(lists_namespaces(0x0002_0000));
+        assert!(scanned_namespaces(256, 8).eq(1..=8));
+        assert_eq!(scanned_namespaces(0, 8).count(), 0);
+        // An NSID that is not active identifies as zeros; an active one has a size.
+        let mut id = page();
+        assert!(!Namespace::active(&id));
+        id[0..8].copy_from_slice(&1u64.to_le_bytes());
+        assert!(Namespace::active(&id));
     }
 
     #[test]
