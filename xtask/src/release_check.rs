@@ -27,10 +27,11 @@
 //!
 //! Each line names its run's event. A `pull_request` run tested REV merged
 //! into its base, not REV's tree alone, so a run from any other event is
-//! taken first, and a `pull_request` one says so. For the Release and CI
-//! lines, which build REV itself, a green `pull_request` run alone is missing:
-//! its merge ref may sit on a stale main. A run gh lists with no event is
-//! skipped.
+//! taken first, and a green `pull_request` run alone is missing: its merge
+//! ref may sit on a stale main. For the Release and CI lines it built the
+//! merge ref, not REV; for the fluency and actbench lines it judged the merge
+//! ref's model input, which is REV's only if the base's `MODEL_PATHS` and
+//! [`GATE_PATHS`] files are. A run gh lists with no event is skipped.
 //!
 //! It reads git and, through `gh`, the repository's Actions runs; it starts,
 //! dispatches and signs nothing. Exit 1 when a line a machine checks is missing.
@@ -274,6 +275,17 @@ fn merge_ref_only(what: &str, run: &Run, short: &str) -> String {
     )
 }
 
+/// What a fluency or actbench line says when its only passing run is a
+/// `pull_request` one, which judged the merge ref's model input, not REV's.
+/// Both workflows run on workflow_dispatch, never on push.
+fn merge_ref_model_only(what: &str, run: &Run) -> String {
+    let at = &run.sha[..run.sha.len().min(12)];
+    format!(
+        "only a pull_request run (the merge ref's model input): {what} run {} at {at}: re-run with workflow_dispatch",
+        run.id
+    )
+}
+
 fn notices_line(facts: &dyn Facts, sha: &str, short: &str) -> Result<Line, String> {
     const WHAT: &str = "NOTICES.txt the same in the image and the release";
     let at: Vec<Run> = own_tree_first(
@@ -314,12 +326,17 @@ fn fluency_line(facts: &dyn Facts, sha: &str) -> Result<Line, String> {
     const WHAT: &str = "fluency at least 47/50 on the model input";
     let runs = on_model_input(facts, "fluency-model.yml", sha)?;
     let mut seen = Vec::new();
+    let mut merge_ref = None;
     for run in runs.iter().filter(|r| r.conclusion == "success") {
         let log = facts.log(run.id)?;
         let Some((first, repaired)) = rhai_score(&log) else {
             continue;
         };
         let at = &run.sha[..run.sha.len().min(12)];
+        if repaired >= FLUENCY_BAR && run.event == "pull_request" {
+            merge_ref.get_or_insert(run);
+            continue;
+        }
         if repaired >= FLUENCY_BAR {
             return Ok(Line::new(
                 WHAT,
@@ -331,6 +348,13 @@ fn fluency_line(facts: &dyn Facts, sha: &str) -> Result<Line, String> {
             ));
         }
         seen.push(format!("run {} at {at}: {repaired}/50", run.named()));
+    }
+    if let Some(run) = merge_ref {
+        return Ok(Line::new(
+            WHAT,
+            State::Missing,
+            merge_ref_model_only("fluency", run),
+        ));
     }
     let detail = match seen.is_empty() {
         true => format!(
@@ -370,9 +394,13 @@ fn actbench_line(facts: &dyn Facts, sha: &str) -> Result<Line, String> {
     const WHAT: &str = "actbench green on the model input";
     let runs = on_model_input(facts, "actbench-model.yml", sha)?;
     let mut why = Vec::new();
+    let mut merge_ref = None;
     for run in &runs {
         let at = &run.sha[..run.sha.len().min(12)];
         match gated_seeds(facts, run.id)? {
+            Ok(_) if run.event == "pull_request" => {
+                merge_ref.get_or_insert(run);
+            }
             Ok(n) => {
                 return Ok(Line::new(
                     WHAT,
@@ -385,6 +413,13 @@ fn actbench_line(facts: &dyn Facts, sha: &str) -> Result<Line, String> {
             }
             Err(e) => why.push(format!("run {} at {at}: {e}", run.named())),
         }
+    }
+    if let Some(run) = merge_ref {
+        return Ok(Line::new(
+            WHAT,
+            State::Missing,
+            merge_ref_model_only("actbench", run),
+        ));
     }
     let detail = match why.is_empty() {
         true => "no green actbench run at this model input".to_string(),

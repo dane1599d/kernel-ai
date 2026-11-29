@@ -10,10 +10,12 @@
 //! `share` cannot fail: the queue notifies the device right after it. So it never
 //! allocates. Each virtio wrapper calls [`add_slots`] at init for as many buffers
 //! as its queues can hold shared at once ([`mm::bounce::queue_slots`]), and fails
-//! its init if it cannot get them; and each bounces only buffers of at most
+//! its init if it cannot get them, giving back what it got when its init fails
+//! later ([`give_back`]); and each bounces only buffers of at most
 //! [`SLOT_BYTES`], which its own constants assert at compile time.
 
 use crate::{log, memory, threads};
+use alloc::vec::Vec;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 use mm::bounce::{BouncePool, SLOT_BYTES};
@@ -46,25 +48,63 @@ static POOL: Mutex<BouncePool> = Mutex::new(BouncePool::new());
 /// a fragmented memory map still has room for them.
 const RUN_SLOTS: u64 = 32;
 
-/// Sets aside `slots` more bounce slots for good, for a wrapper's queues; an
-/// error (with what was already added kept) when the frames or the pool's lists
-/// cannot be had.
-pub fn add_slots(slots: u64) -> Result<(), &'static str> {
+/// The bounce slots one [`add_slots`] set aside: kept for good once the
+/// wrapper is up ([`Slots::keep`]), or handed to [`give_back`] when its init
+/// fails after all.
+#[must_use]
+pub struct Slots {
+    /// Each run's first frame and its pages.
+    runs: Vec<(u64, u64)>,
+}
+
+impl Slots {
+    /// The wrapper is up: its slots stay in the pool for good.
+    pub fn keep(self) {}
+}
+
+/// Sets aside `slots` more bounce slots for a wrapper's queues; an error (with
+/// nothing added) when the frames or the pool's lists cannot be had.
+pub fn add_slots(slots: u64) -> Result<Slots, &'static str> {
     let per_page = mm::PAGE_SIZE / SLOT_BYTES;
+    let mut added = Slots { runs: Vec::new() };
+    added
+        .runs
+        .try_reserve_exact(slots.div_ceil(RUN_SLOTS) as usize)
+        .map_err(|_| "virtio: no room to note bounce slots")?;
     let mut left = slots;
     while left > 0 {
         let run = left.min(RUN_SLOTS);
         let pages = run.div_ceil(per_page);
-        let phys = allocate(pages as usize).ok_or("virtio: out of frames for bounce slots")?;
-        let added = with_pool(|pool| pool.add(phys, pages * per_page));
-        if added.is_err() {
+        let Some(phys) = allocate(pages as usize) else {
+            give_back(added);
+            return Err("virtio: out of frames for bounce slots");
+        };
+        if with_pool(|pool| pool.add(phys, pages * per_page)).is_err() {
             // The frames were not handed out; give them back.
             let _ = release(phys, pages as usize);
+            give_back(added);
             return Err("virtio: the bounce pool cannot track more slots");
         }
+        added.runs.push((phys, pages));
         left -= run;
     }
-    Ok(())
+    Ok(added)
+}
+
+/// Takes `slots` out of the pool and frees their frames: the wrapper that added
+/// them failed its init. A run with a slot still taken (a device that kept a
+/// buffer) stays in the pool, and the log says so.
+pub fn give_back(slots: Slots) {
+    for (phys, pages) in slots.runs {
+        match with_pool(|pool| pool.remove(phys)) {
+            Ok(_) => {
+                if release(phys, pages as usize).is_err() {
+                    log!("virtio: cannot free the bounce frames at {phys:#x}");
+                }
+            }
+            Err(error) => log!("virtio: bounce slots at {phys:#x} kept ({error:?})"),
+        }
+    }
 }
 
 /// The bounce slots, and how many are free now.
@@ -107,8 +147,10 @@ fn in_place(buffer: NonNull<[u8]>) -> Option<u64> {
 // SAFETY: dma_alloc returns fresh, zeroed, page-aligned, physically contiguous frames
 // reachable through the direct map. share hands the device either the buffer itself,
 // when it lies wholly in the direct map (where a virtual range is a physical range),
-// or frames of its own holding a copy, so the device never sees memory that is not
-// physically contiguous.
+// or a bounce slot holding a copy of it: SLOT_BYTES within one page, set aside at a
+// wrapper's init, and the caller's alone until unshare copies it back and returns it.
+// So the device never sees memory that is not physically contiguous, nor another
+// buffer's bytes.
 unsafe impl Hal for KernelHal {
     fn dma_alloc(pages: usize, _direction: BufferDirection) -> (PhysAddr, NonNull<u8>) {
         let Some(phys) = allocate(pages) else {
@@ -137,7 +179,7 @@ unsafe impl Hal for KernelHal {
         NonNull::new(virt as *mut u8).expect("device window address is not null")
     }
 
-    unsafe fn share(buffer: NonNull<[u8]>, direction: BufferDirection) -> PhysAddr {
+    unsafe fn share(buffer: NonNull<[u8]>, _direction: BufferDirection) -> PhysAddr {
         if let Some(phys) = in_place(buffer) {
             IN_PLACE.fetch_add(1, Ordering::Relaxed);
             return phys;
@@ -152,13 +194,14 @@ unsafe impl Hal for KernelHal {
         let Some(phys) = with_pool(BouncePool::take) else {
             panic!("virtio: every bounce slot is taken; a queue holds more than it added");
         };
-        if direction != BufferDirection::DeviceToDriver {
-            // SAFETY: the driver guarantees the buffer is valid for `len` bytes; the
-            // slot is ours until `unshare` and at least that large.
-            unsafe {
-                core::ptr::copy_nonoverlapping(buffer.cast::<u8>().as_ptr(), direct_map(phys), len)
-            };
-        }
+        // Copied in for every direction, at most a slot: a device that writes
+        // fewer bytes than the buffer holds leaves the caller's own there, as it
+        // would in place, never a buffer an earlier share bounced through the slot.
+        // SAFETY: the driver guarantees the buffer is valid for `len` bytes; the
+        // slot is ours until `unshare` and at least that large.
+        unsafe {
+            core::ptr::copy_nonoverlapping(buffer.cast::<u8>().as_ptr(), direct_map(phys), len)
+        };
         phys
     }
 
@@ -166,6 +209,11 @@ unsafe impl Hal for KernelHal {
         // The same buffer gets the same answer as in `share`: used in place, there
         // is nothing to copy back or free.
         if in_place(buffer) == Some(phys) {
+            return;
+        }
+        if !with_pool(|pool| pool.is_taken(phys)) {
+            // Nothing to copy from: the slot may hold another buffer by now.
+            log!("virtio: an unshare of {phys:#x} that is no taken bounce slot");
             return;
         }
         let len = buffer.len();

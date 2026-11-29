@@ -204,9 +204,10 @@ pub fn split_reads() -> u64 {
 
 /// From CPU 0's tick: with a 32-bit counter (or the PM timer's 24 bits, which
 /// wrap every 4.7 s) and the TSC as the clock, reads the counter once a second
-/// so the carry never misses a wrap. The HPET clock reads it every tick anyway;
-/// a 64-bit counter needs nothing. With the TSC as the clock, every
-/// [`RECHECK_NS`] it is checked against the HPET ([`recheck`]).
+/// so the carry never misses a wrap. With the reference counter as the clock
+/// it is read every tick anyway; a 64-bit counter needs nothing. With the TSC
+/// as the clock, every [`RECHECK_NS`] it is checked against the reference
+/// counter ([`recheck`]).
 pub fn on_tick(tick: u64) {
     let rate = crate::timer::rate_hz();
     if !WIDE.load(Ordering::Relaxed) && tsc_clock() && tick.is_multiple_of(rate) {
@@ -235,8 +236,9 @@ fn recheck_sample(mult: u64) -> (u64, u64) {
 }
 
 /// From CPU 0's tick: ends a re-check window (see [`RECHECK_NS`]) and acts on
-/// it; whether the next window is the confirming one. A confirmed miss puts the
-/// HPET back as the clock ([`fall_back`]), or with `clock=tsc` warns once.
+/// it; whether the next window is the confirming one, which starts from a fresh
+/// sample. A confirmed miss puts the reference counter back as the clock
+/// ([`fall_back`]), or with `clock=tsc` warns once.
 fn recheck() -> bool {
     let mult = TSC_MULT.load(Ordering::Acquire);
     let Some(mut guard) = RECHECK.try_lock() else {
@@ -250,6 +252,9 @@ fn recheck() -> bool {
     }
     let verdict = check.step(recheck_sample(mult), RECHECK_PPM);
     RECHECK_MAX_PPM.store(check.max_ppm, Ordering::Relaxed);
+    if verdict == Verdict::Confirm {
+        check.restart(recheck_sample(mult));
+    }
     let confirming = check.confirming();
     if verdict != Verdict::Switch {
         return confirming;
@@ -273,9 +278,9 @@ fn recheck() -> bool {
     false
 }
 
-/// Puts the HPET back as the clock, offset to the latest time any CPU has seen
-/// so no reader sees time go back, and stops the re-checks; how far the clock
-/// stepped forward, when the TSC clock ran slow.
+/// Puts the reference counter back as the clock, offset to the latest time any
+/// CPU has seen so no reader sees time go back, and stops the re-checks; how
+/// far the clock stepped forward, when the TSC clock ran slow.
 fn fall_back() -> u64 {
     RECHECK_DUE.store(u64::MAX, Ordering::Relaxed);
     let mult = TSC_MULT.load(Ordering::Acquire);
@@ -287,7 +292,8 @@ fn fall_back() -> u64 {
     let hpet = hpet_nanos();
     HPET_OFFSET.store(base.saturating_sub(hpet), Ordering::Relaxed);
     FELL_BACK.store(true, Ordering::Relaxed);
-    // Last, so a reader that sees the HPET as the clock also sees its offset.
+    // Last, so a reader that sees the reference counter as the clock also sees
+    // its offset.
     TSC_MULT.store(0, Ordering::Release);
     hpet.saturating_sub(base)
 }

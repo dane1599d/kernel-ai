@@ -73,7 +73,13 @@ pub fn net_behind_bridge(args: &mut Vec<String>) {
 /// failing with nowhere for its keys to go.
 pub fn input_args(case: &TestCase, no_8042: bool) -> Result<(Vec<String>, Option<u16>), String> {
     let mut args = Vec::new();
-    let wants_keyboard = no_8042 && !case.keys.is_empty() && !case.usb.contains(&"usb-kbd");
+    // A case's own keyboard may carry options (`usb-kbd,id=kbd1,port=1`): the
+    // device is the name before the first comma.
+    let has_keyboard = case
+        .usb
+        .iter()
+        .any(|device| device.split(',').next() == Some("usb-kbd"));
+    let wants_keyboard = no_8042 && !case.keys.is_empty() && !has_keyboard;
     let keyboard: &[&str] = match wants_keyboard {
         true => &["usb-kbd"],
         false => &[],

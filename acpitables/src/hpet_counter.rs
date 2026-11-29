@@ -98,6 +98,34 @@ pub fn best_pair(samples: impl IntoIterator<Item = (u64, u64, u64)>) -> Option<(
         .map(|(before, hpet, after)| (before + after.wrapping_sub(before) / 2, hpet))
 }
 
+/// Calibration windows at most [`calibrated_rate`] looks at.
+pub const MAX_WINDOWS: usize = 16;
+
+/// The local APIC timer's counts per millisecond from calibration points of
+/// (clock nanoseconds, counts so far), each a [`best_pair`]: the median of the
+/// windows between consecutive points, then the lowest and the highest. A host
+/// stall inside one window's reads makes that window's rate wrong, by 23% in
+/// #1688's run 46167786869; the median of five ignores up to two such windows.
+/// Windows past [`MAX_WINDOWS`], and any that took no time, are left out;
+/// `None` with no window left.
+pub fn calibrated_rate(points: &[(u64, u64)]) -> Option<(u64, u64, u64)> {
+    let mut rates = [0u64; MAX_WINDOWS];
+    let mut count = 0;
+    for pair in points.windows(2) {
+        let ((from_ns, from), (to_ns, to)) = (pair[0], pair[1]);
+        let nanos = to_ns.saturating_sub(from_ns);
+        if nanos == 0 || count == MAX_WINDOWS {
+            continue;
+        }
+        let counted = u128::from(to.saturating_sub(from));
+        rates[count] = (counted * 1_000_000 / u128::from(nanos)) as u64;
+        count += 1;
+    }
+    let rates = &mut rates[..count];
+    rates.sort_unstable();
+    Some((*rates.get(count / 2)?, rates[0], rates[count - 1]))
+}
+
 /// Whether a measured TSC rate is one to trust: within 1% of the rate the
 /// hypervisor reports (CPUID 0x40000010), when it reports one, and within 0.5%
 /// of `last`, the window before. With no reported rate, the second alone (and
@@ -173,6 +201,14 @@ impl Recheck {
     /// Whether the next window is the confirming one.
     pub fn confirming(&self) -> bool {
         self.confirming
+    }
+
+    /// Starts the window from `sample` instead, keeping whether it is the
+    /// confirming one. After a [`Verdict::Confirm`] the window must start from
+    /// a fresh sample: one stalled sample ends one window and would start the
+    /// next, so a healthy TSC would miss twice and switch (#1680's review).
+    pub fn restart(&mut self, sample: (u64, u64)) {
+        self.start = sample;
     }
 }
 
@@ -351,6 +387,30 @@ mod tests {
     }
 
     #[test]
+    fn a_window_a_stall_lengthened_does_not_move_the_calibrated_rate() {
+        // 62,600 counts/ms over five 2 ms windows; the third's end point was
+        // read 2.3 ms late, as a host stall would make it, so it and the
+        // fourth window are off and the median is not.
+        let points = [
+            (0, 0),
+            (2_000_000, 125_200),
+            (4_000_000, 250_400),
+            (6_000_000, 519_380),
+            (8_000_000, 500_800),
+            (10_000_000, 626_000),
+        ];
+        let (median, low, high) = calibrated_rate(&points).unwrap();
+        assert_eq!(median, 62_600);
+        assert_eq!((low, high), (0, 134_490));
+        // Steady windows: no spread.
+        let steady = [(0, 0), (1_000_000, 62_600), (2_000_000, 125_200)];
+        assert_eq!(calibrated_rate(&steady), Some((62_600, 62_600, 62_600)));
+        // No window, or none that took time.
+        assert_eq!(calibrated_rate(&[(5, 0)]), None);
+        assert_eq!(calibrated_rate(&[(5, 0), (5, 10)]), None);
+    }
+
+    #[test]
     fn a_rate_is_settled_only_when_steady_and_near_the_reported_one() {
         let ghz = 2_700_000_000;
         assert!(settled(ghz, ghz + 1_000, None), "steady, nothing reported");
@@ -408,5 +468,25 @@ mod tests {
             check.step((t + s + 2_000_000, h + s), 1_000),
             Verdict::Switch
         );
+    }
+
+    #[test]
+    fn a_confirming_window_from_a_fresh_sample_clears_a_one_sample_stall() {
+        let s = 1_000_000_000;
+        let mut check = Recheck::new((10 * s, 10 * s));
+        // One sample stalled 100 ms between its TSC and HPET reads; the next
+        // is healthy. From the stalled sample the confirming window would miss
+        // too, by the same 100 ms the other way, and switch.
+        assert_eq!(
+            check.step((20 * s, 20 * s + 100_000_000), 1_000),
+            Verdict::Confirm
+        );
+        let mut unrestarted = check;
+        assert_eq!(unrestarted.step((21 * s, 21 * s), 1_000), Verdict::Switch);
+        // Restarted from a fresh sample, it is healthy and the TSC stays.
+        check.restart((20 * s + 200_000_000, 20 * s + 200_000_000));
+        assert!(check.confirming());
+        assert_eq!(check.step((21 * s, 21 * s), 1_000), Verdict::Keep);
+        assert!(!check.confirming());
     }
 }
