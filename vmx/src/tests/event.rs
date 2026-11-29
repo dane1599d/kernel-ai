@@ -59,6 +59,29 @@ fn injections_entry_would_refuse_are_refused() {
     assert_eq!(coded.check(), Err(Refusal::ErrorCode(0x30)));
 }
 
+/// Bug hunt 7, H7-12: VM entry refuses an error code with bits 31:16 set
+/// (26.2.1.3), so the event is refused before it. Bit 15, #PF's SGX bit, is
+/// in the low half and allowed.
+#[test]
+fn an_error_code_past_bit_15_is_refused() {
+    assert_eq!(
+        Event::exception(13, Some(0x1_0000)),
+        Err(Refusal::ErrorCodeHigh(0x1_0000))
+    );
+    assert_eq!(
+        Event::exception(14, Some(1 << 31)),
+        Err(Refusal::ErrorCodeHigh(1 << 31))
+    );
+    assert_eq!(
+        Event::exception(8, Some(0xFFFF_FFFF)),
+        Err(Refusal::ErrorCodeHigh(0xFFFF_FFFF))
+    );
+    let sgx = Event::exception(14, Some(0x8000)).unwrap();
+    assert_eq!(sgx.check(), Ok(()));
+    assert_eq!(sgx.encode(), 0x8000_0B0E);
+    assert!(Event::exception(14, Some(0xFFFF)).is_ok());
+}
+
 #[test]
 fn exit_information_decodes_or_is_refused() {
     assert_eq!(ExitEvent::decode(0), Ok(None));

@@ -6,6 +6,7 @@
 use super::fake::{Device, Fake};
 use super::{Change, Controller};
 use crate::hal::Hal;
+use std::string::ToString;
 use std::vec;
 use std::vec::Vec;
 
@@ -87,10 +88,10 @@ fn a_port_s_change_leaves_its_siblings_and_other_hubs_alone() {
     assert_eq!(controller.listening(), 3);
     fake.hub(1, 0, |hub| hub.unplug_port(1));
     assert!(fake.hub_changes(1));
-    assert_eq!(
-        service(&mut controller),
-        [Change::Detached { port: 1, route: 1 }]
-    );
+    let changes = service(&mut controller);
+    assert_eq!(changes, [Change::Detached { port: 1, route: 1 }]);
+    // Logged where the keyboard was set up: port 1 of the hub on root port 1.
+    assert_eq!(changes[0].place().to_string(), "1.1");
     assert_eq!(
         controller.listening(),
         2,

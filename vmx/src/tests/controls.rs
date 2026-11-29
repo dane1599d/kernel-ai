@@ -52,11 +52,54 @@ fn the_minimum_passes_and_each_part_of_it_is_needed() {
         Err(Refusal::BelowMinimum(Word::Secondary, secondary::EPT))
     );
     let no_io = Controls {
-        primary: primary::SECONDARY_CONTROLS,
+        primary: need.primary & !primary::IO_BITMAPS,
         ..need
     };
     assert_eq!(
         no_io.check(),
+        Err(Refusal::BelowMinimum(Word::Primary, primary::IO_BITMAPS))
+    );
+    // Bug hunt 7, H7-11: without CR8 load exiting and without TPR shadow, a
+    // 64-bit guest's MOV to CR8 writes the host's TPR.
+    assert_eq!(
+        need.primary & (primary::CR8_LOAD_EXITING | primary::CR8_STORE_EXITING),
+        primary::CR8_LOAD_EXITING | primary::CR8_STORE_EXITING
+    );
+    let no_cr8 = Controls {
+        primary: primary::IO_BITMAPS | primary::SECONDARY_CONTROLS,
+        ..need
+    };
+    assert_eq!(
+        no_cr8.check(),
+        Err(Refusal::BelowMinimum(
+            Word::Primary,
+            primary::CR8_LOAD_EXITING | primary::CR8_STORE_EXITING
+        ))
+    );
+    let no_cr8_store = Controls {
+        primary: need.primary & !primary::CR8_STORE_EXITING,
+        ..need
+    };
+    assert_eq!(
+        no_cr8_store.check(),
+        Err(Refusal::BelowMinimum(
+            Word::Primary,
+            primary::CR8_STORE_EXITING
+        ))
+    );
+    // TPR shadow stands in for both: CR8 is then the virtual-APIC page's.
+    let shadowed = Controls {
+        primary: primary::TPR_SHADOW | primary::IO_BITMAPS | primary::SECONDARY_CONTROLS,
+        ..need
+    };
+    assert_eq!(shadowed.check(), Ok(()));
+    // ...but not for the rest of the word.
+    let shadowed_no_io = Controls {
+        primary: primary::TPR_SHADOW | primary::SECONDARY_CONTROLS,
+        ..need
+    };
+    assert_eq!(
+        shadowed_no_io.check(),
         Err(Refusal::BelowMinimum(Word::Primary, primary::IO_BITMAPS))
     );
     let no_nmi = Controls {
@@ -159,7 +202,7 @@ fn adjust_refuses_what_the_cpu_cannot_do() {
     // Secondary controls without the primary bit that activates them: the
     // CPU would ignore them, EPT and all.
     let inactive = Controls {
-        primary: primary::IO_BITMAPS,
+        primary: Controls::required().primary & !primary::SECONDARY_CONTROLS,
         ..Controls::required()
     };
     assert_eq!(
@@ -222,7 +265,9 @@ fn census() -> [Census; 2] {
 }
 
 /// The G16 census's fitted words, as `adjust()` vectors: both models give the
-/// same ones, from the plain MSRs and from the TRUE ones.
+/// same ones, from the plain MSRs and from the TRUE ones. The primary word
+/// holds CR8 load and store exiting (bits 19 and 20, 0x18_0000), which both
+/// models may set and neither fixes (bug hunt 7, H7-11).
 #[test]
 fn adjust_fits_the_minimum_to_each_intel_model_the_census_read() {
     let need = Controls::required();
@@ -239,7 +284,7 @@ fn adjust_fits_the_minimum_to_each_intel_model_the_census_read() {
                 plain.exit,
                 plain.entry
             ),
-            (0x1f, 0x8601_e172, 0x2, 0x3f_6fff, 0xd1ff),
+            (0x1f, 0x8619_e172, 0x2, 0x3f_6fff, 0xd1ff),
             "{name}, plain MSRs"
         );
         let fitted = need
@@ -253,7 +298,7 @@ fn adjust_fits_the_minimum_to_each_intel_model_the_census_read() {
                 fitted.exit,
                 fitted.entry
             ),
-            (0x1f, 0x8600_6172, 0x2, 0x3f_6ffb, 0xd1fb),
+            (0x1f, 0x8618_6172, 0x2, 0x3f_6ffb, 0xd1fb),
             "{name}, TRUE MSRs"
         );
         assert_eq!(fitted.exceptions, need.exceptions, "{name}");

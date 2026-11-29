@@ -5,7 +5,9 @@
 #[path = "../../testkit/hostile.rs"]
 mod hostile;
 
-use amdvi::event::{EVENT_BYTES, Event, EventError, EventLog, Flags, QEMU_AMD_IOMMU, names};
+use amdvi::event::{
+    EVENT_BYTES, Event, EventError, EventLog, Flags, QEMU_AMD_IOMMU, QEMU_OEM_ID, names, qemu_unit,
+};
 use amdvi::regs;
 
 fn entry(words: [u32; 4]) -> [u8; EVENT_BYTES] {
@@ -211,4 +213,20 @@ fn an_address_of_zero_names_a_command_only_on_qemus_unit() {
     // A wrong address that is not 0 is wrong on QEMU too.
     assert!(!names(0x313_c090, 0x313_c080, true));
     assert!(!names(0x313_c090, 0x313_c080, false));
+}
+
+#[test]
+fn the_pci_id_alone_is_not_qemu_so_the_address_is_still_checked() {
+    let bare_metal = *b"ALASKA";
+    // Real AMD hardware with QEMU's borrowed ID: no hypervisor bit, its own OEM ID.
+    let qemu = qemu_unit(Some(QEMU_AMD_IOMMU), false, &bare_metal);
+    assert!(!qemu);
+    assert!(!names(0, 0x313_c080, qemu));
+    assert!(names(0x313_c080, 0x313_c080, qemu));
+    // Either sign of QEMU, with the ID, makes it QEMU's unit.
+    assert!(qemu_unit(Some(QEMU_AMD_IOMMU), true, &bare_metal));
+    assert!(qemu_unit(Some(QEMU_AMD_IOMMU), false, &QEMU_OEM_ID));
+    // Without the ID, neither sign is enough.
+    assert!(!qemu_unit(Some((0x1022, 0x1481)), true, &QEMU_OEM_ID));
+    assert!(!qemu_unit(None, true, &QEMU_OEM_ID));
 }
