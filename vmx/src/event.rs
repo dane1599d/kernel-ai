@@ -70,6 +70,9 @@ pub enum Refusal {
     Vector(u8),
     /// An error code where the vector delivers none, or none where it does.
     ErrorCode(u8),
+    /// An error code with bits 31:16 set, which VM entry refuses (26.2.1.3):
+    /// the code, whole.
+    ErrorCodeHigh(u32),
     /// A software event's instruction length is not 1-15.
     Length(u8),
     /// Reserved bits are set in an information field.
@@ -142,7 +145,8 @@ impl Event {
     /// [`Event::check`] for a guest whose CR0.PE is `protected`. A hardware
     /// exception that normally delivers an error code must have one, except
     /// that with unrestricted guest and CR0.PE clear it must not (26.2.1.3):
-    /// an injected #GP into a real-mode guest has no error code.
+    /// an injected #GP into a real-mode guest has no error code. The code's
+    /// bits 31:16 must be 0.
     pub const fn check_in(&self, protected: bool) -> Result<(), Refusal> {
         let v = self.vector;
         match self.kind {
@@ -153,8 +157,12 @@ impl Event {
         }
         let wants_code =
             protected && matches!(self.kind, EventType::HardwareException) && delivers_code(v);
-        if wants_code != self.error_code.is_some() {
-            return Err(Refusal::ErrorCode(v));
+        match self.error_code {
+            _ if wants_code != self.error_code.is_some() => return Err(Refusal::ErrorCode(v)),
+            // The exception error-code field is 32 bits, of which VM entry
+            // takes only 15:0 (bit 15 is #PF's SGX bit).
+            Some(code) if code & 0xFFFF_0000 != 0 => return Err(Refusal::ErrorCodeHigh(code)),
+            _ => {}
         }
         if self.kind.has_length() && !(self.length >= 1 && self.length <= 15) {
             return Err(Refusal::Length(self.length));
