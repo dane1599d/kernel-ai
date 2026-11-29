@@ -103,10 +103,15 @@ fn act_log(seed: u32, extra: &str, limit: &str, verdict: &str) -> String {
 
 /// Run 30's gated act jobs for 42, 1 and 2 (job ids 3001 to 3003).
 fn gated(b: &mut Branch) {
+    gated_as(b, 30);
+}
+
+/// A run's gated act jobs for 42, 1 and 2 (job ids `run * 100 + 1` to `+ 3`).
+fn gated_as(b: &mut Branch, run: u64) {
     b.jobs.insert(
-        30,
+        run,
         jobs(
-            30,
+            run,
             &[
                 ("plan", "success"),
                 ("actbench act seed 42", "success"),
@@ -116,9 +121,9 @@ fn gated(b: &mut Branch) {
             ],
         ),
     );
-    for (job, seed) in [(3001, 42), (3002, 1), (3003, 2)] {
+    for (i, seed) in [(1, 42), (2, 1), (3, 2)] {
         b.job_logs
-            .insert(job, act_log(seed, " --gate", "", "passes"));
+            .insert(run * 100 + i, act_log(seed, " --gate", "", "passes"));
     }
 }
 
@@ -503,10 +508,10 @@ fn an_older_ci_run_and_exactly_47() {
     );
 }
 
-/// A `pull_request` run tested REV merged into its base: it counts, but a run
-/// A `pull_request` run built a merge ref, which may sit on a stale main: a
-/// run from another event is taken first, and for the Release and CI lines,
-/// which build REV itself, a pull_request run alone is missing.
+/// A `pull_request` run tested a merge ref, which may sit on a stale main: a
+/// run from another event is taken first, and a pull_request run alone is
+/// missing, on the Release and CI lines (it built the merge ref, not REV) and
+/// on the fluency and actbench lines (it judged the merge ref's model input).
 #[test]
 fn a_pull_request_run_is_taken_last_and_alone_is_missing() {
     let mut b = ready();
@@ -557,8 +562,7 @@ fn a_pull_request_run_is_taken_last_and_alone_is_missing() {
         "only a pull_request run (merge ref): CI run 43 at rc2: re-run on push or workflow_dispatch"
     );
 
-    // Fluency reads the model input, not REV's tree: a pull_request run is
-    // taken after a push one, and named, but still counts.
+    // Fluency: a pull_request run listed first loses to the push run...
     let mut b = ready();
     b.runs.insert(
         "fluency-model.yml",
@@ -570,14 +574,43 @@ fn a_pull_request_run_is_taken_last_and_alone_is_missing() {
         lines[2].detail.starts_with("run 20 (push) at docs: 48/50"),
         "{lines:#?}"
     );
+    // ...and alone, even at 50/50, is missing: it judged the merge ref's
+    // model input. So is it beside a push run under the bar.
     b.runs
         .insert("fluency-model.yml", vec![pr_run(25, "docs", "success")]);
     let lines = check(&b, "rc2").unwrap();
-    assert_eq!(lines[2].state, State::Met);
+    assert_eq!(lines[2].state, State::Missing);
+    let only = "only a pull_request run (the merge ref's model input): fluency run 25 at docs: re-run with workflow_dispatch";
+    assert_eq!(lines[2].detail, only);
+    b.runs.insert(
+        "fluency-model.yml",
+        vec![pr_run(25, "docs", "success"), run(20, "docs", "success")],
+    );
+    b.logs.insert(20, fluency_log("", "", 40, 46));
+    let lines = check(&b, "rc2").unwrap();
+    assert_eq!(lines[2].state, State::Missing);
+    assert_eq!(lines[2].detail, only);
+
+    // actbench: the same. Run 30's gated jobs, as a pull_request run, lose
+    // to a push run's and alone are missing.
+    let mut b = ready();
+    b.runs
+        .insert("actbench-model.yml", vec![pr_run(30, "docs", "success")]);
+    let lines = check(&b, "rc2").unwrap();
+    assert_eq!(lines[3].state, State::Missing, "{lines:#?}");
+    assert_eq!(
+        lines[3].detail,
+        "only a pull_request run (the merge ref's model input): actbench run 30 at docs: re-run with workflow_dispatch"
+    );
+    gated_as(&mut b, 31);
+    b.runs.insert(
+        "actbench-model.yml",
+        vec![pr_run(30, "docs", "success"), run(31, "docs", "success")],
+    );
+    let lines = check(&b, "rc2").unwrap();
+    assert_eq!(lines[3].state, State::Met, "{lines:#?}");
     assert!(
-        lines[2]
-            .detail
-            .starts_with("run 25 (pull_request: REV merged into its base) at docs: 50/50"),
+        lines[3].detail.starts_with("run 31 (push) at docs"),
         "{lines:#?}"
     );
 }

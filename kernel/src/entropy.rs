@@ -28,7 +28,9 @@ const RDSEED_TRIES: u32 = 128;
 const RDRAND_TRIES: u32 = 10;
 /// Requests to the device for one seed: it may answer short.
 const DEVICE_TRIES: u32 = 8;
-/// virtio-drivers 0.13's virtio-rng queue depth, which it keeps private.
+/// virtio-drivers 0.13's virtio-rng queue depth, which it keeps private and
+/// has no getter for; kernel/Cargo.toml pins virtio-drivers to =0.13.0 so a
+/// bump that changes it comes here first.
 const RNG_QUEUE_SIZE: u64 = 8;
 
 struct Device(VirtIORng<KernelHal, PciTransport>);
@@ -177,14 +179,16 @@ fn seeded(seeds: &[(Source, [u8; SEED_BYTES])]) -> Option<Csprng> {
 pub fn attach(transport: PciTransport) {
     // Its queue's buffers are the seed's, one to a request (P6 G66).
     const _: () = assert!(SEED_BYTES as u64 <= mm::bounce::SLOT_BYTES);
-    if crate::virtio::hal::add_slots(mm::bounce::queue_slots(RNG_QUEUE_SIZE, 1, true)).is_err() {
+    let Ok(slots) = crate::virtio::hal::add_slots(mm::bounce::queue_slots(RNG_QUEUE_SIZE, 1, true))
+    else {
         log!("entropy: no bounce slots for the virtio-rng; it is left out");
         return;
-    }
+    };
     let device = match VirtIORng::<KernelHal, _>::new(transport) {
         Ok(device) => device,
         Err(error) => {
             log!("entropy: the virtio-rng did not set up ({error:?})");
+            crate::virtio::hal::give_back(slots);
             return;
         }
     };
@@ -192,8 +196,10 @@ pub fn attach(transport: PciTransport) {
     let Some(seed) = device_seed() else {
         log!("entropy: the virtio-rng gave no bytes; it is left out");
         without_interrupts(|| *DEVICE.lock() = None);
+        crate::virtio::hal::give_back(slots);
         return;
     };
+    slots.keep();
     let now = now_ms();
     let first = without_interrupts(|| {
         let mut rng = RNG.lock();
