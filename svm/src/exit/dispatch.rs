@@ -86,6 +86,10 @@ pub enum Kernel {
     /// and the guest runs again where it was.
     HostEvent,
     /// A machine check in the guest: the host's #MC handler runs (APM 15.12.18).
+    /// The intercept consumed the #MC, so nothing else runs that handler.
+    /// It comes first, before an event the guest was delivering is looked
+    /// at: that event stays in [`Exit::interrupted`] for the run loop to
+    /// weigh once the handler has run.
     MachineCheck,
     /// The guest can take an interrupt now (VINTR).
     InterruptWindow,
@@ -325,6 +329,12 @@ pub fn dispatch(exit: &Exit, guest: &Guest) -> Action {
         None => Next::Decode(insn),
     };
     let kernel = |what, insn| Action::Kernel(what, next(insn));
+    // The host's #MC handler runs whatever EXITINTINFO holds, a reserved
+    // type included: a check in the guest's event delivery is still the
+    // host's to handle and log (bug hunt 7, H7-13).
+    if code.exception() == Some(18) {
+        return Action::Kernel(Kernel::MachineCheck, Next::Stay);
+    }
     match crate::Event::decode(exit.interrupted) {
         Err(_) => return Action::Kill(Kill::BadInfo(code)),
         Ok(Some(event)) => return delivering(code, event),

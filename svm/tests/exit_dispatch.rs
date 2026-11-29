@@ -575,6 +575,31 @@ fn an_exit_during_delivery_redelivers_or_kills() {
     );
 }
 
+/// Bug hunt 7, H7-13: a machine check while the guest delivers an event is
+/// still the host's. The #MC intercept consumed it, so its handler runs,
+/// whatever EXITINTINFO holds, a reserved type included.
+#[test]
+fn a_machine_check_during_delivery_runs_the_hosts_handler() {
+    let mc = ExitCode(0x052);
+    let handler = Action::Kernel(Kernel::MachineCheck, Next::Stay);
+    let pf = Event::exception(14, Some(2)).unwrap();
+    for interrupted in [
+        Event::interrupt(0x30).encode(),
+        Event::nmi().encode(),
+        pf.encode(),
+        Event::software(0x80).encode(),
+        1 << 31 | 1 << 8,
+    ] {
+        assert_eq!(during(mc, 0, interrupted), handler, "{interrupted:#x}");
+    }
+    assert_eq!(during(mc, 0, 0), handler);
+    // Any other exception during delivery still kills the guest.
+    assert_eq!(
+        during(ExitCode(0x051), 0, Event::interrupt(0x30).encode()),
+        Action::Kill(Kill::Delivery(ExitCode(0x051)))
+    );
+}
+
 #[test]
 fn every_exit_code_constant_has_a_name() {
     let all = [

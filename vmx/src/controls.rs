@@ -178,6 +178,12 @@ impl Controls {
     /// - **External-interrupt and NMI exiting**: physical interrupts and
     ///   NMIs exit to the host, so its timer, IPIs and watchdog keep the CPU
     ///   while a guest runs. Without them the guest's IDT takes them.
+    /// - **CR8 load and store exiting**: with these and TPR shadow both off,
+    ///   a 64-bit guest's MOV to CR8 writes the local APIC's real TPR (SDM
+    ///   26.3), which VM exit does not restore: a TPR of 15 holds the host's
+    ///   timer and IPIs in the APIC, during the guest and after it. A set
+    ///   with TPR shadow on may leave them out ([`Controls::check`]): its MOV
+    ///   to or from CR8 reaches the virtual-APIC page's VTPR instead.
     /// - **I/O bitmaps**: with neither these nor unconditional I/O exiting,
     ///   the guest's IN and OUT reach every port itself (26.1.3).
     /// - **Secondary controls and EPT**: without EPT, the guest's paging
@@ -194,7 +200,10 @@ impl Controls {
     pub const fn required() -> Self {
         Self {
             pin: pin::EXTERNAL_INTERRUPT_EXITING | pin::NMI_EXITING,
-            primary: primary::IO_BITMAPS | primary::SECONDARY_CONTROLS,
+            primary: primary::CR8_LOAD_EXITING
+                | primary::CR8_STORE_EXITING
+                | primary::IO_BITMAPS
+                | primary::SECONDARY_CONTROLS,
             secondary: secondary::EPT,
             exit: exit::HOST_ADDRESS_SPACE_SIZE
                 | exit::SAVE_EFER
@@ -231,12 +240,18 @@ impl Controls {
 
     /// Whether the set holds the host's minimum: Err names the first word
     /// that lacks bits of it. The kernel checks every set before VMLAUNCH,
-    /// including one a caller built field by field.
+    /// including one a caller built field by field. TPR shadow stands in for
+    /// CR8 load and store exiting: the guest's CR8 is then the virtual-APIC
+    /// page's, not the host's.
     pub const fn check(&self) -> Result<(), Refusal> {
         let need = Self::required();
+        let need_primary = match self.primary & primary::TPR_SHADOW {
+            0 => need.primary,
+            _ => need.primary & !(primary::CR8_LOAD_EXITING | primary::CR8_STORE_EXITING),
+        };
         let words = [
             (Word::Pin, self.pin, need.pin),
-            (Word::Primary, self.primary, need.primary),
+            (Word::Primary, self.primary, need_primary),
             (Word::Secondary, self.secondary, need.secondary),
             (Word::Exit, self.exit, need.exit),
             (Word::Entry, self.entry, need.entry),
