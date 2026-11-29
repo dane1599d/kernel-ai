@@ -582,6 +582,7 @@ fn execute(options: &Options) -> Result<(), String> {
                         four_k: case.four_k,
                         data: case.boot_data,
                         keep_b: case.keeps_slot_b,
+                        slot_b: case.slot_b,
                     },
                 )?;
             }

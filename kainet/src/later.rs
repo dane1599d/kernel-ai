@@ -11,8 +11,10 @@
 //!   callers' answers were kept, or it was kept too long), so the caller can
 //!   say so at once; or [`NONE`] when it holds none for that caller and id,
 //!   not yet made. A take whose reply was lost to the caller's timeout after
-//!   `fetch` took it has used that answer (or that `gone`), so the caller's
-//!   next take is [`NONE`] until its own limit: a narrow case, told late.
+//!   `fetch` took it is put back ([`Keep::untake`]), so the caller's next take
+//!   finds that answer (or that `gone`) again. Under emulation a 20 ms call
+//!   is often withdrawn so, and the answer lost with it held that request to
+//!   the caller's 60 s limit (the `net-grant` case's TCG timeouts).
 //!
 //! `fetch` serves one call at a time, so a call that comes while it makes a
 //! request waits in the kernel. The caller gives each call a short timeout:
@@ -155,6 +157,25 @@ impl<T> Keep<T> {
             None => Taken::None,
         }
     }
+
+    /// Puts back what a take found when its reply never reached `caller`
+    /// (the call was withdrawn at its timeout after `fetch` took it), so the
+    /// caller's next take finds it again: an answer is kept anew, as by
+    /// [`Keep::put`], and a let-go id is remembered again. What that lets go
+    /// is handed back.
+    pub fn untake(&mut self, caller: u64, id: u32, taken: Taken<T>, now_ns: u64) -> Vec<T> {
+        match taken {
+            Taken::Answer(value) => self.put(caller, id, value, now_ns),
+            Taken::Gone => {
+                if self.gone.len() >= MAX_GONE {
+                    self.gone.pop_front();
+                }
+                self.gone.push_back((caller, id));
+                Vec::new()
+            }
+            Taken::None => Vec::new(),
+        }
+    }
 }
 
 /// A start or a take.
@@ -283,6 +304,34 @@ mod tests {
         // An id started again is kept, not gone.
         keep.put(1, 5, 500, 0);
         assert_eq!(keep.take(1, 5), Taken::Answer(500));
+    }
+
+    /// A take whose reply was lost is put back: the next take finds the same
+    /// answer, or the same `gone`, not `none`.
+    #[test]
+    fn a_take_put_back_is_found_by_the_next_take() {
+        let mut keep = Keep::default();
+        keep.put(1, 7, "a", 0);
+        let taken = keep.take(1, 7);
+        assert_eq!(taken, Taken::Answer("a"));
+        assert!(keep.untake(1, 7, taken, 5).is_empty());
+        assert_eq!(keep.take(2, 7), Taken::None);
+        assert_eq!(keep.take(1, 7), Taken::Answer("a"));
+        // A `gone` lost the same way is told again.
+        keep.put(1, 8, "old", 0);
+        keep.put(1, 9, "new", 0);
+        let gone = keep.take(1, 8);
+        assert_eq!(gone, Taken::Gone);
+        assert!(keep.untake(1, 8, gone, 5).is_empty());
+        assert_eq!(keep.take(1, 8), Taken::Gone);
+        assert_eq!(keep.take(1, 8), Taken::None);
+        assert!(keep.untake(1, 8, Taken::None, 5).is_empty());
+        assert_eq!(keep.take(1, 8), Taken::None);
+        // An answer put back replaces what the caller kept since, as a put
+        // does, and expires from when it was put back.
+        assert_eq!(keep.untake(1, 7, Taken::Answer("b"), 10), ["new"]);
+        assert!(keep.expire(KEEP_NS + 9).is_empty());
+        assert_eq!(keep.expire(KEEP_NS + 10), ["b"]);
     }
 
     #[test]
