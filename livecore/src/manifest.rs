@@ -182,7 +182,11 @@ fn values<'a>(lines: &mut core::str::Lines<'a>, keys: &[&str]) -> Result<Vec<&'a
             let line = lines.next().ok_or_else(|| format!("no {key} line"))?;
             line.strip_prefix(key)
                 .and_then(|rest| rest.strip_prefix(' '))
-                .filter(|value| !value.is_empty() && (key == "licence" || !value.contains(' ')))
+                .filter(|value| {
+                    !value.is_empty()
+                        && (key == "licence" || !value.contains(' '))
+                        && !value.bytes().any(|b| b.is_ascii_control())
+                })
                 .ok_or_else(|| format!("expected {key}, got {line:?}"))
         })
         .collect()
@@ -299,6 +303,23 @@ pub(crate) mod tests {
         let text = manifest().format();
         assert!(text.starts_with("kai-manifest 2\nlifecycle 1\n"));
         assert_eq!(Manifest::parse(&text), Ok(manifest()));
+    }
+
+    #[test]
+    fn a_value_with_a_control_character_is_refused() {
+        let text = manifest().format();
+        for control in ['\r', '\t', '\0', '\x1b', '\x7f'] {
+            for key in ["component", "version", "engine", "licence", "source"] {
+                let line = text.lines().find(|l| l.starts_with(key)).unwrap();
+                let bad = text.replace(line, &format!("{line}{control}x"));
+                assert!(Manifest::parse(&bad).is_err(), "{key} {control:?}");
+            }
+        }
+        // A CR on the last line with no newline after it, which lines() keeps.
+        let bare = text.trim_end_matches('\n').to_string() + "\r";
+        assert!(Manifest::parse(&bare).is_err());
+        // A CRLF line ending is still a line ending.
+        assert_eq!(Manifest::parse(&text.replace('\n', "\r\n")), Ok(manifest()));
     }
 
     #[test]

@@ -4,20 +4,9 @@
 //! Err, never a panic or a hang (the fake clock bounds every wait), and no
 //! DMA is left running after an error.
 
+use super::harness::quiet;
 use super::*;
 use crate::controller::VERB_BUDGET;
-
-/// The rings and the stream are stopped and point at nothing.
-fn quiet(regs: &FakeRegs) {
-    assert_eq!(regs.read8(CORBCTL) & RING_RUN, 0, "the CORB stopped");
-    assert_eq!(regs.read8(RIRBCTL) & RING_RUN, 0, "the RIRB stopped");
-    for base in [CORBLBASE, CORBUBASE, RIRBLBASE, RIRBUBASE] {
-        assert_eq!(regs.read32(base), 0, "ring base {base:#x} cleared");
-    }
-    assert_eq!(regs.read8(sd(4, SD_CTL0)) & SD_RUN, 0, "the stream stopped");
-    assert_eq!(regs.read32(sd(4, SD_BDPL)), 0);
-    assert_eq!(regs.read32(sd(4, SD_BDPU)), 0);
-}
 
 #[test]
 fn random_answers_from_the_codec() {

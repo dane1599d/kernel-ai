@@ -54,6 +54,12 @@ fn mutated_artifacts_are_read_or_refused() {
 }
 
 #[test]
+fn the_input_that_crashed_the_fuzz_run_is_refused() {
+    harness::live_sections(harness::CR_IN_THE_LAST_LINE);
+    assert!(livecore::artifact::parse(harness::CR_IN_THE_LAST_LINE).is_err());
+}
+
+#[test]
 fn the_artifact_seeds_read() {
     for lifecycle in [1, 2] {
         let bytes = harness::artifact(lifecycle);

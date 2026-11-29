@@ -30,6 +30,10 @@ pub enum BounceError {
     NotASlot,
     /// A slot returned that was not taken.
     NotTaken,
+    /// A run to remove that is not one [`BouncePool::add`] added.
+    NoSuchRun,
+    /// A run to remove with a slot still taken.
+    InUse,
 }
 
 /// One contiguous run of slots, added at once.
@@ -45,9 +49,10 @@ struct Run {
 #[derive(Debug, Default)]
 pub struct BouncePool {
     runs: Vec<Run>,
-    /// Free slots' addresses; its capacity is every slot's, so returning a slot
-    /// never allocates.
-    free: Vec<u64>,
+    /// Free slots' addresses, each with its index in `taken`, so a take needs
+    /// no search; its capacity is every slot's, so returning a slot never
+    /// allocates.
+    free: Vec<(u64, usize)>,
     /// Whether each slot, by index across the runs, is taken.
     taken: Vec<bool>,
 }
@@ -88,24 +93,58 @@ impl BouncePool {
         self.taken
             .try_reserve_exact(count)
             .map_err(|_| BounceError::NoRoom)?;
-        self.runs.push(Run {
-            base,
-            slots,
-            first: self.taken.len(),
-        });
+        let first = self.taken.len();
+        self.runs.push(Run { base, slots, first });
         self.taken.resize(total, false);
         // Lowest address on top, so a fresh pool hands out its slots in order.
-        self.free
-            .extend((0..slots).rev().map(|slot| base + slot * SLOT_BYTES));
+        self.free.extend(
+            (0..count)
+                .rev()
+                .map(|slot| (base + slot as u64 * SLOT_BYTES, first + slot)),
+        );
         Ok(())
+    }
+
+    /// Removes the run [`add`](Self::add) added at `base`, every slot of which
+    /// must be free, and returns how many slots it had: a wrapper whose init
+    /// failed after adding its slots gives them back. The lists keep their
+    /// capacity, so a later add of as many slots does not allocate.
+    pub fn remove(&mut self, base: u64) -> Result<u64, BounceError> {
+        let at = self
+            .runs
+            .iter()
+            .position(|run| run.base == base)
+            .ok_or(BounceError::NoSuchRun)?;
+        let Run { slots, first, .. } = self.runs[at];
+        let count = slots as usize;
+        if self.taken[first..first + count].contains(&true) {
+            return Err(BounceError::InUse);
+        }
+        self.runs.remove(at);
+        self.taken.drain(first..first + count);
+        self.free
+            .retain(|&(_, index)| !(first..first + count).contains(&index));
+        // Every slot after the run moves down by its length.
+        for run in self.runs.iter_mut().filter(|run| run.first > first) {
+            run.first -= count;
+        }
+        for (_, index) in self.free.iter_mut().filter(|(_, index)| *index > first) {
+            *index -= count;
+        }
+        Ok(slots)
     }
 
     /// A free slot's address, now taken; `None` when every slot is.
     pub fn take(&mut self) -> Option<u64> {
-        let phys = self.free.pop()?;
-        let index = self.index(phys)?;
+        let (phys, index) = self.free.pop()?;
         self.taken[index] = true;
         Some(phys)
+    }
+
+    /// Whether `phys` is the start of a slot [`take`](Self::take) handed out
+    /// and not yet given back.
+    pub fn is_taken(&self, phys: u64) -> bool {
+        self.index(phys).is_some_and(|index| self.taken[index])
     }
 
     /// Returns the slot at `phys`, which [`take`](Self::take) handed out.
@@ -116,7 +155,7 @@ impl BouncePool {
         }
         self.taken[index] = false;
         // Within capacity: there are never more free slots than slots.
-        self.free.push(phys);
+        self.free.push((phys, index));
         Ok(())
     }
 

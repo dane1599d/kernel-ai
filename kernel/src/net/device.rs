@@ -29,6 +29,8 @@ const _: () = assert!((super::virtio_net::HEADER + FRAME_MTU) as u64 <= mm::boun
 /// Set once the card filled a receive buffer it was never given, so that is
 /// logged once, not on every poll after.
 static STALLED: AtomicBool = AtomicBool::new(false);
+/// Set once a frame too large for a bounce slot was dropped, logged once.
+static OVERSIZE: AtomicBool = AtomicBool::new(false);
 
 /// While set, a poll gives the card no receive buffers back, so it uses up the
 /// ones it holds: `test=net-throughput`'s dry-ring check alone sets it
@@ -90,6 +92,17 @@ impl Card {
     fn transmit(&mut self, frame: &[u8]) {
         self.reclaim();
         let header = super::virtio_net::HEADER;
+        // smoltcp keeps to FRAME_MTU, which fits (the assert above); a larger
+        // frame would make `share` panic, so it is dropped instead.
+        if (header + frame.len()) as u64 > mm::bounce::SLOT_BYTES {
+            if !OVERSIZE.swap(true, Ordering::Relaxed) {
+                log!(
+                    "net: dropped a {}-byte frame, over a bounce slot",
+                    frame.len()
+                );
+            }
+            return;
+        }
         let mut buffer = vec![0u8; header + frame.len()];
         buffer[header..].copy_from_slice(frame);
         // SAFETY: the buffer is kept in `tx` until the card gives its token back.

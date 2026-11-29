@@ -103,6 +103,13 @@ pub fn args(
         (false, true) => "q35,hpet=off",
         (true, true) => "q35,i8042=off,hpet=off",
     };
+    // The IOMMU before every PCI device, so it takes the first free slot
+    // (00:02.0, as acpitables' IVRS fixtures were captured).
+    let iommu: &[&str] = if sizing.iommu {
+        &["-device", "amd-iommu"]
+    } else {
+        &[]
+    };
     let mut args: Vec<String> = [
         "-machine",
         machine,
@@ -113,10 +120,10 @@ pub fn args(
         "stdio",
         "-device",
         "isa-debug-exit,iobase=0xf4,iosize=0x04",
-        // The hardware watchdog (ADR 0008 §5): the kernel arms it on a boot of
-        // slot A or B, keeps it armed only for a trial, and its reset is
-        // QEMU's default action. At slot 0x1e, which q35 leaves free, so no
-        // other device's address moves.
+        // The hardware watchdog (ADR 0008 §5): the kernel arms it from the PCI
+        // bind on a boot of slot A or B whose lever runs, keeps it armed only
+        // for a trial, and its reset is QEMU's default action. At slot 0x1e,
+        // which q35 leaves free, so no other device's address moves.
         "-device",
         "i6300esb,addr=0x1e",
         "-netdev",
@@ -127,6 +134,9 @@ pub fn args(
     .iter()
     .map(|s| s.to_string())
     .collect();
+    for (at, word) in iommu.iter().enumerate() {
+        args.insert(2 + at, word.to_string());
+    }
     args.push("-smp".into());
     args.push(vm_cpus(accel, sizing).to_string());
     args.push("-drive".into());
@@ -579,11 +589,10 @@ mod tests {
         assert_eq!(keyboards(&typed, true), 1);
         assert_eq!(keyboards(&typed, false), 0);
         assert_eq!(keyboards(&case("plain", "test=x"), true), 0);
-        let own = TestCase {
-            usb: &["usb-kbd", "usb-tablet"],
-            ..typed
-        };
-        assert_eq!(keyboards(&own, true), 1);
+        // Its own keyboard, options and all, is the only one.
+        for usb in [&["usb-kbd", "usb-tablet"][..], &["usb-kbd,id=kbd1,port=1"]] {
+            assert_eq!(keyboards(&TestCase { usb, ..typed }, true), 1, "{usb:?}");
+        }
     }
 
     /// An `hda` case gets ICH6's HD Audio controller, QEMU's duplex codec on
@@ -812,5 +821,23 @@ mod tests {
             list.windows(2)
                 .any(|w| w[0] == "-machine" && w[1] == "q35,i8042=off,hpet=off")
         );
+    }
+
+    /// The IOMMU comes right after the machine, ahead of every device, and
+    /// only for a case that asks.
+    #[test]
+    fn an_iommu_case_gets_amd_iommu_ahead_of_the_devices() {
+        let firmware = Firmware {
+            code: PathBuf::from("code.fd"),
+            vars: PathBuf::from("target/ovmf-vars.fd"),
+        };
+        let sizing = Sizing {
+            iommu: true,
+            ..Sizing::default()
+        };
+        let list = super::args(&firmware, Accel::Kvm, true, None, sizing);
+        assert_eq!(list[..4], ["-machine", "q35", "-device", "amd-iommu"]);
+        let plain = super::args(&firmware, Accel::Kvm, true, None, Sizing::default());
+        assert!(!plain.iter().any(|w| w == "amd-iommu"));
     }
 }

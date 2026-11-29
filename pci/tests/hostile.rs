@@ -159,7 +159,7 @@ fn seeded_mutations_of_the_whole_input() {
 }
 
 #[test]
-fn random_capability_chains_never_let_a_protected_byte_change() {
+fn random_capability_chains_are_judged_as_the_model_judges_them() {
     let mut rng = XorShift::new(0x000D_ECF6);
     for case in 0..1_000 {
         let wide = case % 2 == 0;
@@ -169,7 +169,7 @@ fn random_capability_chains_never_let_a_protected_byte_change() {
         space[0x34] = (0x40 + 4 * rng.below(48)) as u8;
         for slot in 0..48 {
             let at = 0x40 + 4 * slot;
-            let id = [0x05, 0x11, 0x01, 0x09, 0x10, 0x00][rng.below(6)];
+            let id = [0x05, 0x11, 0x01, 0x09, 0x10, 0x00, 0x14, 0x08][rng.below(8)];
             let next = match rng.below(6) {
                 0 => 0,
                 1 => rng.below(256) as u8,
@@ -182,15 +182,32 @@ fn random_capability_chains_never_let_a_protected_byte_change() {
             );
         }
         if wide {
-            for slot in 0..16 {
-                let at = 0x100 + 4 * slot;
-                let id = [0x0001u32, 0x0010, 0x0015, 0x0024, 0x000E][rng.below(5)];
+            // Extended capabilities anywhere in 0x100..=0xFFC, a third of
+            // them near 0xF80 where a body can run off the space.
+            let place = |rng: &mut XorShift| match rng.below(3) {
+                0 => 0xF80 + 4 * rng.below(32) as u32,
+                _ => 0x100 + 4 * rng.below(0x3C0) as u32,
+            };
+            let mut next_at = 0x100;
+            for _ in 0..16 {
+                let at = next_at;
+                let id = [
+                    0x0001u32, 0x0010, 0x0015, 0x0024, 0x000E, 0x000D, 0x000F, 0x0013, 0x001B,
+                    0x0012,
+                ][rng.below(10)];
                 let next = match rng.below(5) {
                     0 => 0,
                     1 => rng.below(4096) as u32,
-                    _ => 0x100 + 4 * rng.below(16) as u32,
+                    _ => place(&mut rng),
                 };
                 put(&mut space, at, &(id | 1 << 16 | next << 20).to_le_bytes());
+                if at + 8 <= 4096 && rng.below(2) == 0 {
+                    put(&mut space, at + 4, &(rng.next() as u32).to_le_bytes());
+                }
+                next_at = match next {
+                    0 => place(&mut rng) as usize,
+                    n => (n & 0xFFC).max(0x100) as usize,
+                };
             }
         }
         // Writes: everywhere the filter might wrongly allow, and random ones.
@@ -203,6 +220,49 @@ fn random_capability_chains_never_let_a_protected_byte_change() {
                 width,
                 rng.next() as u32,
             );
+        }
+    }
+}
+
+/// Every extended capability that owns a body, at the start, the end and
+/// every placement near 0xF80, with each ACS register that sizes it: every
+/// dword write in and around the body is judged as the model judges it.
+#[test]
+fn every_extended_capability_at_every_placement_near_the_ends() {
+    let ids = [
+        0x0001u32, 0x0010, 0x0015, 0x0024, 0x000D, 0x000F, 0x0013, 0x001B, 0x0012,
+    ];
+    let acs = [0u32, 0x20, 0x820, 0x2020, 0x2120, 0xFF20, 0x2000];
+    let places = (0x104..0x1C0)
+        .step_by(4)
+        .chain((0xF00..0x1000).step_by(4))
+        .chain([0x400, 0x7FC, 0x800]);
+    for at in places {
+        for id in ids {
+            for register in if id == 0x000D { &acs[..] } else { &acs[..1] } {
+                let mut space = vec![0u8; 4096];
+                put(
+                    &mut space,
+                    0x100,
+                    &(1u32 | 1 << 16 | (at as u32) << 20).to_le_bytes(),
+                );
+                put(&mut space, at, &(id | 1 << 16).to_le_bytes());
+                if at + 8 <= 4096 {
+                    put(&mut space, at + 4, &register.to_le_bytes());
+                }
+                let from = at.saturating_sub(8).max(0x100);
+                for offset in (from..(at + 0x50).min(4096)).step_by(4) {
+                    for width in [4u8, 2, 1] {
+                        harness::check(
+                            &space,
+                            offset as u16,
+                            width,
+                            0xFFFF_FFFF >> (32 - 8 * u32::from(width)),
+                        );
+                    }
+                }
+                harness::check(&space, 0x800, 4, 0);
+            }
         }
     }
 }

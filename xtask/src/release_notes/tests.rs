@@ -95,7 +95,7 @@ fn the_draft_has_each_pin_the_notices_hash_the_size_and_the_checklist() {
         "## Files",
         // sha256("abc")
         "- NOTICES.txt: SHA-256 `ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad`, 3 bytes",
-        "- image: 1048576 bytes (1 MiB), Release run 77 (push), 2 builds",
+        "- image: 1048576 bytes (1 MiB, rounded down), Release run 77 (push), 2 builds",
         "## Checklist",
         "- met: release/seq above the last release's: 2, above v0.1.0-rc.1's 1",
         "- met: NOTICES.txt the same in the image and the release: Release run 77 (push) at abc passed",
@@ -166,7 +166,7 @@ fn a_push_run_is_taken_over_a_pull_request_run_at_one_sha() {
     f.logs.insert(80, log(222));
     let text = draft(&f, &f, "abc").unwrap();
     assert!(
-        text.contains("- image: 222 bytes (0 MiB), Release run 80 (push), 1 builds"),
+        text.contains("- image: 222 bytes (0 MiB, rounded down), Release run 80 (push), 1 build"),
         "{text}"
     );
     // Alone, a pull_request run is used, and named for what it built.

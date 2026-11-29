@@ -86,7 +86,13 @@ pub fn input_args(case: &TestCase, no_8042: bool) -> Result<(Vec<String>, Option
             "hda-duplex,bus=kai-hda.0,audiodev=kai-audio".into(),
         ]);
     }
-    let wants_keyboard = no_8042 && !case.keys.is_empty() && !case.usb.contains(&"usb-kbd");
+    // A case's own keyboard may carry options (`usb-kbd,id=kbd1,port=1`): the
+    // device is the name before the first comma.
+    let has_keyboard = case
+        .usb
+        .iter()
+        .any(|device| device.split(',').next() == Some("usb-kbd"));
+    let wants_keyboard = no_8042 && !case.keys.is_empty() && !has_keyboard;
     let keyboard: &[&str] = match wants_keyboard {
         true => &["usb-kbd"],
         false => &[],
