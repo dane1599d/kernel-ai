@@ -360,7 +360,12 @@ impl Configuration {
                             interval: body[6],
                         });
                     }
-                    if let Some(mut interface) = current.filter(|_| interrupt_in) {
+                    // Endpoint 0 is not an interrupt one, and an address
+                    // another interface kept would share its ring (one
+                    // context a DCI): both are left out.
+                    let taken = body[2] & 0xF == 0
+                        || config.interfaces().any(|kept| kept.endpoint == body[2]);
+                    if let Some(mut interface) = current.filter(|_| interrupt_in && !taken) {
                         interface.endpoint = body[2];
                         interface.max_packet = u16::from_le_bytes([body[4], body[5]]) & 0x7FF;
                         interface.interval = body[6];
@@ -587,6 +592,34 @@ mod tests {
             0xFF,
         ];
         assert_eq!(Configuration::parse(&numbered_0).unwrap().hub, None);
+    }
+
+    #[test]
+    fn a_hid_endpoint_numbered_0_or_already_kept_is_left_out() {
+        // H7-10: HID interfaces at 0x81, 0x81 and 0x80. The second would share
+        // the first's ring at DCI 3, and the third would take EP0's DCI.
+        let mut bytes = std::vec![9, 2, 0, 0, 3, 1, 0, 0xA0, 50];
+        for (number, endpoint) in [(0, 0x81), (1, 0x81), (2, 0x80)] {
+            bytes.extend_from_slice(&[9, 4, number, 0, 1, 3, 1, 1, 0]);
+            bytes.extend_from_slice(&[9, 0x21, 0x11, 1, 0, 1, 0x22, 63, 0]);
+            bytes.extend_from_slice(&[7, 5, endpoint, 3, 8, 0, 10]);
+        }
+        bytes[2] = bytes.len() as u8;
+        let config = Configuration::parse(&bytes).unwrap();
+        let kept: std::vec::Vec<_> = config
+            .interfaces()
+            .map(|i| (i.number, i.endpoint))
+            .collect();
+        assert_eq!(kept, [(0, 0x81)]);
+        // An interface whose first interrupt IN is taken keeps a later one.
+        bytes.extend_from_slice(&[7, 5, 0x82, 3, 8, 0, 10]);
+        bytes[2] = bytes.len() as u8;
+        let config = Configuration::parse(&bytes).unwrap();
+        let kept: std::vec::Vec<_> = config
+            .interfaces()
+            .map(|i| (i.number, i.endpoint))
+            .collect();
+        assert_eq!(kept, [(0, 0x81), (2, 0x82)]);
     }
 
     #[test]

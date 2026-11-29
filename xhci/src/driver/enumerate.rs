@@ -197,6 +197,7 @@ impl<H: Hal> Controller<H> {
             speed,
             translator: path.translator,
             hub_changed: 0,
+            hub_connects: 0,
             hub_ports: 0,
             ep0: Producer::new(ep0_mem.phys(), ring::ENTRIES),
             ep0_mem,
@@ -380,6 +381,15 @@ impl<H: Hal> Controller<H> {
         for port in 1..=ports {
             let status = self.port_status(index, port)?;
             if !status.connected() {
+                continue;
+            }
+            if self.hal.now_ns() > self.hub_deadline {
+                // The hub budget is spent: the port is left to the service,
+                // its connect change still set, rather than reset here and
+                // given up on.
+                if let Some(device) = self.devices[index].as_mut() {
+                    device.hub_changed |= 1 << port;
+                }
                 continue;
             }
             let route = child_route(path.route, tier, port);
