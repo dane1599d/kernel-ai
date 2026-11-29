@@ -5,8 +5,10 @@
 //! in and out of it in place (see `hal.rs`). Every read and write is checked
 //! against the disk and the buffer before it reaches the driver, which panics on
 //! a length that is not a whole number of sectors. The disks go to `block`.
+//! Under `iommu=on` the staging buffer is held in the virtio domain for good.
 
 use super::hal::{self, KernelHal};
+use super::split::SplitTransport;
 use crate::{block, log, memory};
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -16,7 +18,6 @@ use mm::bounce::{SLOT_BYTES, queue_slots};
 use mm::dma::{self, ReadError, SECTOR};
 use virtio_drivers::device::blk::VirtIOBlk;
 use virtio_drivers::transport::Transport;
-use virtio_drivers::transport::pci::PciTransport;
 
 /// One disk's staging buffer, and so the most one read moves: 512 KiB.
 pub const STAGING_BYTES: usize = 512 * 1024;
@@ -44,7 +45,7 @@ const DESCRIPTOR_BYTES: u64 = 16;
 const _: () =
     assert!(ID_LEN as u64 <= SLOT_BYTES && REQUEST_BUFFERS * DESCRIPTOR_BYTES <= SLOT_BYTES);
 
-type Device = VirtIOBlk<KernelHal, PciTransport>;
+type Device = VirtIOBlk<KernelHal, SplitTransport>;
 
 pub struct Disk {
     device: Device,
@@ -57,7 +58,7 @@ pub struct Disk {
     /// Whether the device offered FLUSH, and so negotiated it.
     flush: bool,
     /// [`STAGING_BYTES`] of contiguous frames in the direct map, used by this disk
-    /// alone and never freed.
+    /// alone and never freed (nor unmapped from the virtio domain).
     staging: &'static mut [u8],
 }
 
@@ -66,7 +67,7 @@ pub struct Disk {
 unsafe impl Send for Disk {}
 
 impl Disk {
-    fn new(mut transport: PciTransport) -> Result<Disk, &'static str> {
+    fn new(mut transport: SplitTransport) -> Result<Disk, &'static str> {
         let features = transport.read_device_features();
         let flush = features & F_FLUSH != 0;
         let block = match features & F_BLK_SIZE != 0 {
@@ -117,6 +118,16 @@ impl Disk {
         let staging = unsafe {
             core::slice::from_raw_parts_mut((memory::hhdm() + phys) as *mut u8, STAGING_BYTES)
         };
+        // Zeroed before the IOMMU maps it, so the device never reads the last
+        // owner's bytes; then held in the virtio domain for good, so a read or
+        // write shared in place maps nothing and needs no table frame.
+        staging.fill(0);
+        if let Err(unheld) = crate::iommu::domain::hold(phys, STAGING_BYTES as u64) {
+            if unheld == crate::iommu::domain::Unheld::Unmapped {
+                let _ = memory::with(|m| m.free_contiguous(phys, pages));
+            }
+            return Err("blk: the staging buffer does not map in the IOMMU");
+        }
         Ok(Disk {
             sectors: device.capacity(),
             block,
@@ -223,7 +234,7 @@ impl block::Device for Disk {
 }
 
 /// Sets up each block device the probe found and hands it to `block`.
-pub fn init(transports: Vec<PciTransport>) {
+pub fn init(transports: Vec<SplitTransport>) {
     for transport in transports {
         match Disk::new(transport) {
             Ok(disk) => block::register(Box::new(disk)),

@@ -48,6 +48,13 @@ fn cpu_phys_limit() -> u64 {
     1 << bits
 }
 
+/// Whether `len` bytes at `phys` lie inside what the CPU can address, so
+/// [`map_physical`] would map them rather than refuse.
+pub fn addressable(phys: u64, len: u64) -> bool {
+    let limit = PHYS_LIMIT.load(core::sync::atomic::Ordering::Relaxed);
+    mm::physical_pages(phys, len, limit).is_some()
+}
+
 /// Maps `len` bytes of physical memory starting at `phys` into the device window and
 /// returns the virtual address of `phys`. Mappings are permanent.
 /// A range past what the CPU can address (or past 2^64) is refused, never mapped.

@@ -280,6 +280,27 @@ pub(super) const CASES: &[TestCase] = &[
         ],
         ..case("no-8042", "test=usb")
     },
+    // v0.3: HD Audio on QEMU's intel-hda (ICH6) with its hda-duplex codec,
+    // recorded to target/hda.wav. The kernel opens the codec's output path,
+    // queues the tone, and passes once the stream's position in its buffer has
+    // moved and its buffer completions have interrupted on MSI. The node
+    // numbers are QEMU's to give, so only their shape is checked.
+    TestCase {
+        hda: true,
+        expect: &[
+            "pci: hda at ",
+            "(id 8086:2668), BAR0 ",
+            ": HD Audio 1.0, codecs 0x0001, interrupts on MSI vector 0x",
+            ": codec 0, vendor 1af4",
+            ": output path pin ",
+            ") -> DAC ",
+            ": a 375 Hz tone queued on output stream ",
+            ": 48000 Hz, 16-bit, 2 channels, a 8192-byte cyclic buffer",
+            "hda: the stream position moved: ",
+            " buffer interrupts on MSI",
+        ],
+        ..case("hda", "test=hda")
+    },
     // P7: a keyboard and a relative mouse (boot protocol) on xHCI.
     TestCase {
         usb: &["usb-kbd", "usb-mouse"],
@@ -292,6 +313,24 @@ pub(super) const CASES: &[TestCase] = &[
             "usb: received \"kai\" over USB",
         ],
         ..case("usb-mouse", "test=usb")
+    },
+    // P7 row 5: a keyboard and a tablet behind a hub (QEMU's usb-hub, full
+    // speed, eight ports) on QEMU's USB port 1. The hub is set up with hub
+    // class requests, each device gets a slot routed through the hub's ports,
+    // and QEMU's keys still reach the console over the keyboard. QEMU's USB
+    // port 1 is the xHCI's root port 5: qemu-xhci numbers its four USB 3 ports
+    // first, then its USB 2 ports, where a full-speed hub goes.
+    TestCase {
+        usb: &["usb-hub,port=1", "usb-kbd,port=1.1", "usb-tablet,port=1.2"],
+        keys: &[USB_TABLET],
+        expect: &[
+            "usb: port 5: hub 0409:55aa of 8 ports, full speed",
+            "usb: port 5.1: keyboard 0627:0001, full speed",
+            "usb: port 5.2: tablet 0627:0001, full speed",
+            "usb: USB tablet at 16384 8192 of 32767 32767, buttons 1",
+            "usb: received \"kai\" over USB",
+        ],
+        ..case("usb-hub", "test=usb")
     },
     // P7 row 5: hot-plug. The usb-ports thread sets up a mouse plugged in
     // while the keyboard types, detaches it and the keyboard when they are
@@ -325,8 +364,8 @@ pub(super) const CASES: &[TestCase] = &[
         keys: &[USB_HUB_HOTPLUG],
         no_8042: true,
         expect: &[
-            "usb: port 5, route 0x2: detached",
-            "usb: port 5, route 0x1: detached",
+            "usb: port 5.2: detached",
+            "usb: port 5.1: detached",
             "usb: hot-plug: \"hot\" typed whole over USB",
             "usb: hot-plug: \"one\" typed whole over USB",
             "usb: hot-plug: \"two\" typed whole over USB",

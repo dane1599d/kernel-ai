@@ -111,7 +111,7 @@ pub trait Driver {
 
 ### 3. PCI, `devmatch` and the device record
 
-- A kernel `pci` module (kernel/src/pci/) on `pci_types` replaces the enumeration inside `virtio`. It walks every MCFG segment and bus range, maps each bus (1 MiB of ECAM) only when the walk reaches it, follows bridges through the secondary bus numbers firmware set, and leaves BARs as firmware assigned them. No BAR reassignment and no hot-plug before v1.0. Capability walks stop after 48 hops, as `split::common_cfg` does today (kernel/src/virtio/split.rs:38).
+- A kernel `pci` module (kernel/src/pci/) on `pci_types` replaces the enumeration inside `virtio`. It walks every MCFG segment and bus range, maps each bus (1 MiB of ECAM) only when the walk reaches it, follows bridges through the secondary bus numbers firmware set, and leaves BARs as firmware assigned them. No BAR reassignment and no hot-plug before v1.0. Capability walks stop after 48 hops, as `pci::msix::MAX_CAPABILITY_HOPS` does today (pci/src/msix.rs:12).
 - `devmatch`, a `no_std` host-tested crate, holds the compiled-in table that replaces the arms in `probe` and `Found`. The kernel stays a static binary (docs/decisions.md:14).
 
 ```rust

@@ -75,6 +75,7 @@ fn keyboard() -> Controller<FakeHal> {
         speed: crate::regs::speed::FULL,
         translator: None,
         hub_changed: 0,
+        hub_connects: 0,
         hub_ports: 0,
         output: page(&mut hal),
         input: page(&mut hal),

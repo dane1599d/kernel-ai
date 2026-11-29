@@ -1495,6 +1495,7 @@ dependencies = [
 name = "installer"
 version = "0.1.0-dev"
 dependencies = [
+ "bootslot",
  "diskmap",
  "espfat",
  "kaifs",
@@ -1670,8 +1671,10 @@ dependencies = [
  "devmatch",
  "diskmap",
  "editcore",
+ "espfat",
  "fsproto",
  "gfxcore",
+ "hda",
  "kabi",
  "kaibundle",
  "kaiprofile",

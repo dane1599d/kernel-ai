@@ -1,37 +1,46 @@
 //! A virtio PCI transport that writes the 64-bit queue addresses as two 32-bit
 //! halves, as the VirtIO 1.2 spec requires of a driver (4.1.3.1). virtio-drivers
 //! 0.13 writes each with one 64-bit store, which QEMU accepts and VirtualBox's
-//! virtio-net never completes: the vCPU retries the store forever. Everything but
-//! `queue_set` goes to the wrapped transport unchanged. It also gives one
-//! queue an MSI-X entry ([`SplitTransport::route_queue`]): the network card's
-//! receive queue, so frames raise an interrupt (P5 plan 3.2). And it keeps
+//! virtio-net never completes: the vCPU retries the store forever. Everything
+//! but `queue_set`, `notify` and the drop goes to the wrapped transport
+//! unchanged. It also gives one queue an MSI-X entry
+//! ([`SplitTransport::route_queue`]): the network card's receive queue, so
+//! frames raise an interrupt (P5 plan 3.2). And it keeps
 //! where each queue's rings are, so a driver can read the published available
 //! index and the device's `avail_event` there ([`SplitTransport::avail_idx`],
 //! [`SplitTransport::avail_event`]).
+//!
+//! Every virtio device has one, the disks and the virtio-rng too, for two more
+//! things virtio-drivers does unchecked (bug hunt 7). Its notify indexes
+//! the notify region by the device's `queue_notify_off` and unwraps; this one
+//! checks the index ([`pci::virtio::notify_index`], H7-3). And its drop waits
+//! for the device to read back a reset with no bound; this one waits
+//! [`RESET_TIMEOUT_NS`], turns bus mastering off if the device has not reset by
+//! then, and never runs the wrapped transport's drop (H7-4).
 
 use super::pci::EcamAccess;
-use crate::log;
+use crate::{hpet, log};
+use core::mem::ManuallyDrop;
+use core::sync::atomic::{AtomicBool, Ordering};
+use pci::ConfigRegionAccess;
+use pci::virtio::{notify_index, reset_settled};
 use virtio_drivers::transport::pci::PciTransport;
-use virtio_drivers::transport::pci::bus::{ConfigurationAccess, DeviceFunction};
+use virtio_drivers::transport::pci::bus::DeviceFunction;
 use virtio_drivers::transport::{DeviceStatus, DeviceType, InterruptStatus, Transport};
 use virtio_drivers::{PhysAddr, Result};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-/// Vendor-specific PCI capability, which virtio's structures are.
-const CAP_VENDOR: u8 = 0x09;
-/// The common configuration structure's `cfg_type`.
-const COMMON_CFG: u8 = 1;
 /// Offsets in the common configuration structure.
 const MSIX_CONFIG: u64 = 16;
+const DEVICE_STATUS: u64 = 20;
 const QUEUE_SELECT: u64 = 22;
 const QUEUE_SIZE: u64 = 24;
 const QUEUE_MSIX_VECTOR: u64 = 26;
 const QUEUE_ENABLE: u64 = 28;
+const QUEUE_NOTIFY_OFF: u64 = 30;
 const QUEUE_DESC: u64 = 32;
 const QUEUE_DRIVER: u64 = 40;
 const QUEUE_DEVICE: u64 = 48;
-/// Bytes of it the driver writes.
-pub const COMMON_CFG_BYTES: u64 = 56;
 /// No MSI-X entry: the event is not signalled (VirtIO 1.2, 4.1.4.3).
 const NO_VECTOR: u16 = 0xFFFF;
 /// Queues whose rings are kept: the network card's two.
@@ -39,6 +48,21 @@ const KEPT_QUEUES: usize = 2;
 /// VIRTIO_F_ACCESS_PLATFORM (VirtIO 1.2, 6): the device's DMA goes through
 /// the platform's IOMMU, so it uses the addresses the driver gives as IOVAs.
 const ACCESS_PLATFORM: u64 = 1 << 33;
+/// How long a reset is waited for before the device is given up (H7-4).
+pub const RESET_TIMEOUT_NS: u64 = 100_000_000;
+/// Command register bit 2.
+const BUS_MASTER: u32 = 1 << 2;
+/// A notify outside the region has been logged.
+static NOTIFY_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Where a device's queues are notified: its notify region, mapped uncached,
+/// as much of it as is mapped, and `notify_off_multiplier`.
+#[derive(Clone, Copy)]
+pub struct Notify {
+    pub base: u64,
+    pub len: u64,
+    pub multiplier: u32,
+}
 
 /// Where a queue's rings are, physical, and its size.
 #[derive(Clone, Copy)]
@@ -49,55 +73,43 @@ struct Rings {
 }
 
 pub struct SplitTransport {
-    inner: PciTransport,
+    /// Never dropped: its drop only resets the device, unbounded.
+    inner: ManuallyDrop<PciTransport>,
     /// The common configuration structure, mapped uncached.
     common: u64,
+    notify: Notify,
+    /// The function, to turn its bus mastering off.
+    access: EcamAccess,
+    function: DeviceFunction,
     /// The queue given an MSI-X entry, and the entry.
     routed: Option<(u16, u16)>,
     /// Each kept queue's rings, physical, and its size.
     rings: [Option<Rings>; KEPT_QUEUES],
     /// Whether the device took that entry when the queue was set up.
     routed_taken: bool,
-    /// The function's requester ID: bus << 8 | device << 3 | function.
-    device_id: u16,
     /// Whether `iommu=on` confined it, so ACCESS_PLATFORM is acked.
     confined: bool,
 }
 
-/// Where `function`'s common configuration structure lies, from its
-/// capabilities: the BAR it is in and its offset there, both as the device
-/// says. The caller bounds them against that BAR before mapping anything.
-pub fn common_cfg(ecam: &EcamAccess, function: DeviceFunction) -> Option<(u8, u64)> {
-    let mut at = (ecam.read_word(function, 0x34) & 0xFC) as u8;
-    for _ in 0..48 {
-        if at == 0 {
-            return None;
-        }
-        let header = ecam.read_word(function, at);
-        let next = (header >> 8) as u8;
-        if header as u8 == CAP_VENDOR && (header >> 24) as u8 == COMMON_CFG {
-            // A capability placed so its fields run past the 256-byte header
-            // is garbage, not an overflow.
-            let bar = (ecam.read_word(function, at.checked_add(4)?) & 0xFF) as u8;
-            let offset = u64::from(ecam.read_word(function, at.checked_add(8)?));
-            return Some((bar, offset));
-        }
-        at = next & 0xFC;
-    }
-    None
-}
-
 impl SplitTransport {
-    /// Wraps `inner`, whose common configuration is mapped at `common`;
-    /// `device_id` is the function's requester ID.
-    pub fn new(inner: PciTransport, common: u64, device_id: u16) -> Self {
+    /// Wraps `inner`, the transport of `function`, whose common configuration
+    /// is mapped at `common` and its notify region at `notify`.
+    pub fn new(
+        inner: PciTransport,
+        common: u64,
+        notify: Notify,
+        access: EcamAccess,
+        function: DeviceFunction,
+    ) -> Self {
         Self {
-            inner,
+            inner: ManuallyDrop::new(inner),
             common,
+            notify,
+            access,
+            function,
             routed: None,
             routed_taken: false,
             rings: [None; KEPT_QUEUES],
-            device_id,
             confined: false,
         }
     }
@@ -108,9 +120,9 @@ impl SplitTransport {
     /// ([`crate::iommu::domain::admit`]). Without `iommu=on`, nothing.
     pub fn admit(mut self) -> core::result::Result<Self, &'static str> {
         let offered = self.inner.read_device_features() & ACCESS_PLATFORM != 0;
-        let id = self.device_id;
-        let (bus, device, function) = (id >> 8, id >> 3 & 31, id & 7);
-        match crate::iommu::domain::admit(id, offered) {
+        let f = self.function;
+        let (bus, device, function) = (f.bus, f.device, f.function);
+        match crate::iommu::domain::admit(requester_id(f), offered) {
             Ok(confined) => {
                 if confined {
                     log!("iommu: {bus:02x}:{device:02x}.{function} confined to the virtio domain");
@@ -161,6 +173,19 @@ impl SplitTransport {
         self.routed_taken
     }
 
+    /// Whether queues `0..queues` each have a `queue_notify_off` inside the
+    /// notify region, checked once before the driver sets them up (H7-3).
+    pub fn notify_offsets_fit(&mut self, queues: u16) -> bool {
+        (0..queues).all(|queue| self.notify_at(queue).is_some())
+    }
+
+    /// Where in the notify region `queue` is notified, if inside it.
+    fn notify_at(&mut self, queue: u16) -> Option<u64> {
+        self.write16(QUEUE_SELECT, queue);
+        let off = self.read16(QUEUE_NOTIFY_OFF);
+        notify_index(off, self.notify.multiplier, self.notify.len)
+    }
+
     fn write16(&mut self, offset: u64, value: u16) {
         // SAFETY: `common` maps the device's common configuration structure for at
         // least COMMON_CFG_BYTES, uncached, and every offset used is inside it.
@@ -199,8 +224,19 @@ impl Transport for SplitTransport {
         self.inner.max_queue_size(queue)
     }
 
+    /// As virtio-drivers notifies, with the index checked: a device whose
+    /// `queue_notify_off` moved outside the region after setup is not
+    /// notified, and the request waits on it.
     fn notify(&mut self, queue: u16) {
-        self.inner.notify(queue)
+        match self.notify_at(queue) {
+            // SAFETY: `notify.base` maps `notify.len` bytes of the notify region
+            // uncached, and the 16 bits at `at` are inside it and 2-aligned.
+            Some(at) => unsafe { ((self.notify.base + at) as *mut u16).write_volatile(queue) },
+            None if !NOTIFY_REFUSED.swap(true, Ordering::Relaxed) => {
+                log!("virtio: a queue's notify offset lies outside its region; not notified")
+            }
+            None => {}
+        }
     }
 
     fn get_status(&self) -> DeviceStatus {
@@ -280,6 +316,44 @@ impl Transport for SplitTransport {
     ) -> Result<()> {
         self.inner.write_config_space(offset, value)
     }
+}
+
+impl Drop for SplitTransport {
+    /// Resets the device, waiting at most [`RESET_TIMEOUT_NS`] for it to read
+    /// back 0; one that does not has its bus mastering turned off, so it does
+    /// no more DMA into memory the driver may free (H7-4).
+    fn drop(&mut self) {
+        let status = self.common + DEVICE_STATUS;
+        // SAFETY: `device_status` is a byte of the common configuration
+        // structure, which `common` maps uncached.
+        unsafe { (status as *mut u8).write_volatile(0) };
+        // SAFETY: as above.
+        let read = || unsafe { (status as *const u8).read_volatile() };
+        if reset_settled(read, hpet::nanos, RESET_TIMEOUT_NS) {
+            return;
+        }
+        let f = self.function;
+        log!(
+            "virtio: {f} did not reset within {} ms; its bus mastering is off",
+            RESET_TIMEOUT_NS / 1_000_000
+        );
+        let address = pci::PciAddress::new(0, f.bus, f.device, f.function);
+        // SAFETY: offset 0x04 of this function's configuration space. The
+        // status half is written as zeros, which leaves its bits alone. The
+        // ECAM store is posted: reading it back makes it land before the
+        // driver frees the rings.
+        unsafe {
+            let command = self.access.read(address, 0x04) & 0xFFFF;
+            self.access.write(address, 0x04, command & !BUS_MASTER);
+            self.access.read(address, 0x04);
+        }
+    }
+}
+
+/// `function`'s requester ID, as the IOMMU's device table indexes it:
+/// bus << 8 | device << 3 | function.
+fn requester_id(function: DeviceFunction) -> u16 {
+    u16::from(function.bus) << 8 | u16::from(function.device) << 3 | u16::from(function.function)
 }
 
 /// The 16 bits at `phys` in a ring, through the direct map.

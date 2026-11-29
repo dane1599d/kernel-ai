@@ -18,7 +18,8 @@
 # and ivrs.rs, seeded with the sample machine and QEMU's own IVRS tables.
 # And the readers of other bytes with a hostile test of their own: `uelf`, the
 # boot `kai_bundle`, `slot_record` (KaiBootState, `kai-slot 1` and `pending`),
-# `gpt_read`, `gguf_file` and `kaifs_image`, whose bodies are in each crate's
+# `gpt_read`, `gguf_file`, `kaifs_image` and `espfat_read` (the recovery slot's
+# FAT32 reads), whose bodies are in each crate's
 # tests (hostile/harness.rs, hostile/image.rs, harness/gguf_file.rs), seeded
 # with that test's samples; and the device-facing readers, `nvme_identify` and
 # `xhci_descriptors` (USB descriptors, hub descriptor and port status), and
@@ -147,6 +148,7 @@ jobs:
             gpt_read) seed="-p diskmap --test hostile" ;;
             gguf_file) seed="-p gguf --test hostile" ;;
             kaifs_image) seed="-p kaifs --test hostile" ;;
+            espfat_read) seed="-p espfat --test hostile" ;;
             nvme_identify) seed="-p nvme --test hostile" ;;
             xhci_descriptors) seed="-p xhci --test hostile" ;;
             dev_cfg) seed="-p pci --test hostile" ;;

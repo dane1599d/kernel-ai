@@ -206,7 +206,7 @@ fn start(function: Function) -> Result<(), &'static str> {
         id.atomic_blocks
     );
     controller.create_io_queues()?;
-    let namespaces = controller.namespaces(MAX_NAMESPACES)?;
+    let namespaces = controller.namespaces(id.namespaces, MAX_NAMESPACES)?;
     let mut found = Vec::new();
     for nsid in namespaces {
         let ns = controller.identify_namespace(nsid)?;

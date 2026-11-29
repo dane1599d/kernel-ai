@@ -23,6 +23,9 @@ pub struct Device {
     pub super_speed: bool,
     /// Resets of its port never finish.
     pub stuck: bool,
+    /// Its configuration repeats its HID interface twice more, at the same
+    /// interrupt IN (0x81) and at 0x80, as a broken device's might.
+    pub doubled: bool,
     /// On its hub's port; false once unplugged from it, when the port keeps
     /// its connect change for the hub to report.
     present: bool,
@@ -40,6 +43,7 @@ impl Device {
             speed,
             super_speed: false,
             stuck: false,
+            doubled: false,
             present: true,
             powered: false,
             enabled: false,
@@ -89,9 +93,17 @@ impl Device {
             Kind::Hub(_) => (9, 0, 0, &[]),
         };
         let mut bytes = vec![9, 2, 0, 0, 1, 1, 0, 0xA0, 50];
-        bytes.extend([9, 4, 0, 0, 1, class, subclass, protocol, 0]);
-        bytes.extend(extra);
-        bytes.extend([7, 5, 0x81, 3, 8, 0, 10]);
+        let endpoints: &[u8] = if self.doubled {
+            &[0x81, 0x81, 0x80]
+        } else {
+            &[0x81]
+        };
+        for (number, &endpoint) in endpoints.iter().enumerate() {
+            bytes.extend([9, 4, number as u8, 0, 1, class, subclass, protocol, 0]);
+            bytes.extend(extra);
+            bytes.extend([7, 5, endpoint, 3, 8, 0, 10]);
+        }
+        bytes[4] = endpoints.len() as u8;
         let total = bytes.len() as u16;
         bytes[2..4].copy_from_slice(&total.to_le_bytes());
         bytes
@@ -187,10 +199,9 @@ impl Device {
             }
             (0x23, 1) => {
                 if let Some(Some(device)) = self.port(index) {
-                    match value {
-                        16 => device.change &= !1,
-                        20 => device.change &= !(1 << 4),
-                        _ => {}
+                    // C_PORT_CONNECTION (16) up to C_PORT_RESET (20).
+                    if (16..=20).contains(&value) {
+                        device.change &= !(1 << (value - 16));
                     }
                 } else if self.port(index).is_none() {
                     return None;
@@ -220,6 +231,14 @@ impl Device {
         device.change |= 1;
         if let Some(port) = self.port(number) {
             *port = Some(device);
+        }
+    }
+
+    /// A change on this hub's port `number` that leaves what is on it
+    /// connected and enabled, such as C_PORT_SUSPEND (`1 << 2`).
+    pub fn port_event(&mut self, number: usize, change: u16) {
+        if let Some(Some(device)) = self.port(number) {
+            device.change |= change;
         }
     }
 

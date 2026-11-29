@@ -91,6 +91,7 @@ mod fpu_tests;
 mod gdt;
 mod handle;
 mod handle_tests;
+mod hda;
 mod hpet;
 mod https_tests;
 mod i8042;
@@ -161,6 +162,7 @@ mod shell_tests;
 mod shm;
 mod shm_tests;
 mod show_tests;
+mod slot_volume;
 mod slots;
 mod smp;
 mod smp_tests;
@@ -218,6 +220,13 @@ static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 #[used]
 #[unsafe(link_section = ".requests")]
 pub(crate) static MODULES: ModulesRequest = ModulesRequest::new();
+
+/// The kernel's own file: the GPT GUID of the disk it came from
+/// (`slot_volume`).
+#[used]
+#[unsafe(link_section = ".requests")]
+pub(crate) static EXECUTABLE_FILE: limine::request::ExecutableFileRequest =
+    limine::request::ExecutableFileRequest::new();
 
 #[used]
 #[unsafe(link_section = ".requests")]

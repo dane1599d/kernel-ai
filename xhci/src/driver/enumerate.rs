@@ -57,6 +57,40 @@ pub struct PortReport {
     pub outcome: Result<Attached, Error>,
 }
 
+impl PortReport {
+    /// Where the device is, for a log: its root port, then the port on each
+    /// hub on the way, as `1.3.2`.
+    pub fn place(&self) -> Place {
+        Place::new(self.port, self.route)
+    }
+}
+
+/// A [`PortReport`]'s root port and route string, shown as `1.3.2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    port: u8,
+    route: u32,
+}
+
+impl Place {
+    pub(super) const fn new(port: u8, route: u32) -> Self {
+        Self { port, route }
+    }
+}
+
+impl core::fmt::Display for Place {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", self.port)?;
+        // A hub's ports count from 1, so the first 0 nibble ends the route.
+        let mut route = self.route;
+        while route & 0xF != 0 {
+            write!(f, ".{}", route & 0xF)?;
+            route >>= 4;
+        }
+        Ok(())
+    }
+}
+
 impl<H: Hal> Controller<H> {
     /// Sets up the device on each connected root port and starts listening to
     /// its HID interfaces. `report` hears about each connected port.
@@ -163,6 +197,7 @@ impl<H: Hal> Controller<H> {
             speed,
             translator: path.translator,
             hub_changed: 0,
+            hub_connects: 0,
             hub_ports: 0,
             ep0: Producer::new(ep0_mem.phys(), ring::ENTRIES),
             ep0_mem,
@@ -346,6 +381,15 @@ impl<H: Hal> Controller<H> {
         for port in 1..=ports {
             let status = self.port_status(index, port)?;
             if !status.connected() {
+                continue;
+            }
+            if self.hal.now_ns() > self.hub_deadline {
+                // The hub budget is spent: the port is left to the service,
+                // its connect change still set, rather than reset here and
+                // given up on.
+                if let Some(device) = self.devices[index].as_mut() {
+                    device.hub_changed |= 1 << port;
+                }
                 continue;
             }
             let route = child_route(path.route, tier, port);

@@ -44,14 +44,18 @@ pub(super) fn command_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''")).replace(',', ",,")
 }
 
-/// `iommu=on`'s card: modern only, its DMA through the IOMMU once
-/// ACCESS_PLATFORM is negotiated. QEMU's amd-iommu translates nothing
-/// without dma-remap (off by default, and absent before 10.2): every device
-/// stays on its pass-through alias whatever its DTE says. With it, the
-/// kernel's INVALIDATE_DEVTAB_ENTRY moves the card onto its page table.
+/// `iommu=on`'s virtio devices, the card and any disk, rng or GPU: modern
+/// only, their DMA through the IOMMU once ACCESS_PLATFORM is negotiated (the
+/// kernel refuses one that does not offer it). QEMU's amd-iommu translates
+/// nothing without dma-remap (off by default, and absent before 10.2): every
+/// device stays on its pass-through alias whatever its DTE says. With it, the
+/// kernel's INVALIDATE_DEVTAB_ENTRY moves each onto the virtio domain's table.
 pub fn confinable(args: &mut [String]) {
-    if let Some(at) = args.iter().position(|arg| arg == NET_DEVICE) {
-        args[at] = format!("{NET_DEVICE},disable-legacy=on,iommu_platform=on");
+    for at in 1..args.len() {
+        let driver = args[at].split(',').next().unwrap_or_default();
+        if args[at - 1] == "-device" && driver.starts_with("virtio-") && driver.ends_with("-pci") {
+            args[at].push_str(",disable-legacy=on,iommu_platform=on");
+        }
     }
     if let Some(at) = args.iter().position(|arg| arg == "amd-iommu") {
         args[at] = "amd-iommu,dma-remap=on".into();
@@ -76,9 +80,10 @@ pub fn net_behind_bridge(args: &mut Vec<String>) {
     }
 }
 
-/// The `qemu-xhci` controller with the case's USB devices, and a QMP socket
-/// when the case sends `@` lines, powers off or resets (its SHUTDOWN reason);
-/// the port goes to the test run.
+/// The `qemu-xhci` controller with the case's USB devices, the HD Audio
+/// controller and codec for an `hda` case, and a QMP socket when the case
+/// sends `@` lines, powers off or resets (its SHUTDOWN reason); the port goes
+/// to the test run.
 ///
 /// With `no_8042` (G56's board shape), a case that types keys and has no USB
 /// keyboard of its own gets one, as a board with no 8042 has: QEMU's monitor
@@ -87,6 +92,18 @@ pub fn net_behind_bridge(args: &mut Vec<String>) {
 /// failing with nowhere for its keys to go.
 pub fn input_args(case: &TestCase, no_8042: bool) -> Result<(Vec<String>, Option<u16>), String> {
     let mut args = Vec::new();
+    if case.hda {
+        // The WAV backend takes the samples at the sample rate, so the
+        // stream's position moves as on hardware, and keeps them to listen to.
+        args.extend([
+            "-audiodev".into(),
+            format!("wav,id=kai-audio,path={}", crate::cases::HDA_WAV),
+            "-device".into(),
+            "intel-hda,id=kai-hda".into(),
+            "-device".into(),
+            "hda-duplex,bus=kai-hda.0,audiodev=kai-audio".into(),
+        ]);
+    }
     // A case's own keyboard may carry options (`usb-kbd,id=kbd1,port=1`): the
     // device is the name before the first comma.
     let has_keyboard = case
@@ -161,5 +178,32 @@ mod tests {
         super::net_behind_bridge(&mut args);
         let card = format!("{NET_DEVICE},disable-legacy=on,iommu_platform=on,bus=kai-rp0");
         assert!(args.contains(&card), "{args:?}");
+    }
+
+    /// Every virtio device is confinable, the data disk and the rng too, and
+    /// nothing else is touched: the kernel refuses a virtio device under
+    /// `iommu=on` that does not offer ACCESS_PLATFORM.
+    #[test]
+    fn every_virtio_device_gets_iommu_platform() {
+        let disk = "virtio-blk-pci,drive=kai-data,serial=kai-data";
+        let mut args = words(&[
+            "-device",
+            NET_DEVICE,
+            "-device",
+            disk,
+            "-device",
+            "virtio-rng-pci",
+            "-device",
+            "nvme,drive=x",
+            "-blockdev",
+            "virtio-blk-pci",
+        ]);
+        confinable(&mut args);
+        let platform = ",disable-legacy=on,iommu_platform=on";
+        assert_eq!(args[1], format!("{NET_DEVICE}{platform}"));
+        assert_eq!(args[3], format!("{disk}{platform}"));
+        assert_eq!(args[5], format!("virtio-rng-pci{platform}"));
+        assert_eq!(args[7], "nvme,drive=x");
+        assert_eq!(args[9], "virtio-blk-pci");
     }
 }
