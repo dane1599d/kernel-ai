@@ -47,6 +47,39 @@ pub(super) const CASES: &[TestCase] = &[
         ],
         ..case("net-static", "test=net-static ip=static")
     },
+    // ADR 0007 section 5, after spike S07-2: with iommu=on the card is
+    // confined to the virtio domain, ACCESS_PLATFORM negotiated, so its
+    // static address, pings and DNS are all translated DMA through a table
+    // that holds only what the kernel handed it. QEMU's amd-iommu needs
+    // dma-remap=on to translate at all (the S07-2 decisions row).
+    TestCase {
+        dns: true,
+        server: false,
+        iommu: true,
+        iommu_platform: true,
+        expect: &[
+            "iommu: 00:02.0 at 0xfed80000: a completion wait came back in ",
+            "iommu: 00:02.0 kept for the virtio domain",
+            "iommu: 00:03.0 confined to the virtio domain",
+            "static 10.0.2.15/24 via 10.0.2.2",
+            "net-static: 3 of 3 pings to the gateway answered",
+            "net-static: kai.test resolved to 10.0.2.99 through dns=",
+        ],
+        forbid: &[
+            "pkg: FAIL",
+            "cannot ask yet",
+            "dropped a result",
+            "did not reach the app",
+            "supervision: supervisor died",
+            super::ROOM_WARNING,
+            "not confined",
+            "does not offer ACCESS_PLATFORM",
+            "do not map in the IOMMU",
+            "are kept:",
+            "stays mapped:",
+        ],
+        ..case("iommu-on", "test=net-static ip=static iommu=on")
+    },
     // P5 task 1: a NetDest handle resolves only names under its hosts, a
     // connect counts only for what it resolved or names, and it only shrinks.
     TestCase {

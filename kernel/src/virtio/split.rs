@@ -10,6 +10,7 @@
 //! [`SplitTransport::avail_event`]).
 
 use super::pci::EcamAccess;
+use crate::log;
 use virtio_drivers::transport::pci::PciTransport;
 use virtio_drivers::transport::pci::bus::{ConfigurationAccess, DeviceFunction};
 use virtio_drivers::transport::{DeviceStatus, DeviceType, InterruptStatus, Transport};
@@ -35,6 +36,9 @@ pub const COMMON_CFG_BYTES: u64 = 56;
 const NO_VECTOR: u16 = 0xFFFF;
 /// Queues whose rings are kept: the network card's two.
 const KEPT_QUEUES: usize = 2;
+/// VIRTIO_F_ACCESS_PLATFORM (VirtIO 1.2, 6): the device's DMA goes through
+/// the platform's IOMMU, so it uses the addresses the driver gives as IOVAs.
+const ACCESS_PLATFORM: u64 = 1 << 33;
 
 /// Where a queue's rings are, physical, and its size.
 #[derive(Clone, Copy)]
@@ -54,6 +58,8 @@ pub struct SplitTransport {
     rings: [Option<Rings>; KEPT_QUEUES],
     /// Whether the device took that entry when the queue was set up.
     routed_taken: bool,
+    /// The function's requester ID: bus << 8 | device << 3 | function.
+    device_id: u16,
 }
 
 /// Where `function`'s common configuration structure lies, from its
@@ -80,14 +86,45 @@ pub fn common_cfg(ecam: &EcamAccess, function: DeviceFunction) -> Option<(u8, u6
 }
 
 impl SplitTransport {
-    /// Wraps `inner`, whose common configuration is mapped at `common`.
-    pub fn new(inner: PciTransport, common: u64) -> Self {
+    /// Wraps `inner`, whose common configuration is mapped at `common`;
+    /// `device_id` is the function's requester ID.
+    pub fn new(inner: PciTransport, common: u64, device_id: u16) -> Self {
         Self {
             inner,
             common,
             routed: None,
             routed_taken: false,
             rings: [None; KEPT_QUEUES],
+            device_id,
+        }
+    }
+
+    /// The features to ack beyond the driver's: ACCESS_PLATFORM when the
+    /// device offers it and `iommu=on` confined it to the virtio domain.
+    /// A device that offers it and is not confined is not acked it, so it
+    /// fails FEATURES_OK and does no DMA at all.
+    fn platform(&mut self) -> u64 {
+        let offered = self.inner.read_device_features() & ACCESS_PLATFORM != 0;
+        let id = self.device_id;
+        let (bus, device, function) = (id >> 8, id >> 3 & 31, id & 7);
+        if !crate::iommu::domain::on() {
+            return 0;
+        }
+        if !offered {
+            log!(
+                "iommu: {bus:02x}:{device:02x}.{function} does not offer ACCESS_PLATFORM; its DMA passes through"
+            );
+            return 0;
+        }
+        match crate::iommu::domain::confine(id) {
+            Ok(()) => {
+                log!("iommu: {bus:02x}:{device:02x}.{function} confined to the virtio domain");
+                ACCESS_PLATFORM
+            }
+            Err(why) => {
+                log!("iommu: {bus:02x}:{device:02x}.{function} not confined: {why}");
+                0
+            }
         }
     }
 
@@ -157,7 +194,8 @@ impl Transport for SplitTransport {
     }
 
     fn write_driver_features(&mut self, driver_features: u64) {
-        self.inner.write_driver_features(driver_features)
+        let platform = self.platform();
+        self.inner.write_driver_features(driver_features | platform)
     }
 
     fn max_queue_size(&mut self, queue: u16) -> u32 {

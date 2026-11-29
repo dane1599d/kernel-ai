@@ -23,7 +23,23 @@ pub mod control {
     pub const EVENT_LOG_EN: u64 = 1 << 2;
     pub const EVENT_INT_EN: u64 = 1 << 3;
     pub const COM_WAIT_INT_EN: u64 = 1 << 4;
+    pub const PASS_PW: u64 = 1 << 8;
+    pub const RES_PASS_PW: u64 = 1 << 9;
+    /// The IOMMU's reads of the device table are snooped: the kernel writes
+    /// the table through the cache and flushes no line, so it always sets it.
+    pub const COHERENT: u64 = 1 << 10;
+    pub const ISOC: u64 = 1 << 11;
     pub const CMD_BUF_EN: u64 = 1 << 12;
+
+    /// The Control bits the IVHD's flags byte asks for (section 5.2.2.1):
+    /// bit 0 HtTunEn, 1 PassPW, 2 ResPassPW and 3 Isoc become Control bits
+    /// 1, 8, 9 and 11; with [`COHERENT`] always. Flags bits 7:4 (IotlbSup,
+    /// Coherent, PreFSup, PPRSup) report what the IOMMU can do, and set
+    /// nothing.
+    pub fn from_ivhd(flags: u8) -> u64 {
+        let set = |n: u32, bit: u64| if flags >> n & 1 == 1 { bit } else { 0 };
+        set(0, HT_TUN_EN) | set(1, PASS_PW) | set(2, RES_PASS_PW) | set(3, ISOC) | COHERENT
+    }
 }
 
 /// Status register bits. The first three are cleared by writing 1.
@@ -33,6 +49,13 @@ pub mod status {
     pub const COM_WAIT_INT: u64 = 1 << 2;
     pub const EVENT_LOG_RUN: u64 = 1 << 3;
     pub const CMD_BUF_RUN: u64 = 1 << 4;
+
+    /// Whether the command buffer and the event log have both stopped:
+    /// after CmdBufEn and EventLogEn are cleared, their memory may be
+    /// freed only once CmdBufRun and EventLogRun read 0 (section 3.3).
+    pub const fn stopped(status: u64) -> bool {
+        status & (CMD_BUF_RUN | EVENT_LOG_RUN) == 0
+    }
 }
 
 /// The Device Table Base Address register: the table at `phys`, of `bytes`

@@ -9,6 +9,8 @@
 //!   (section 2.4).
 //! - [`event`]: the 128-bit event log entries (section 2.5), decoded from
 //!   bytes the IOMMU wrote, so never trusted.
+//! - [`refs`]: how many shares hold each page mapped, so a page two
+//!   buffers share stays mapped until both are done.
 //! - [`regs`]: the MMIO registers the command buffer and event log need
 //!   (section 3.3).
 //!
@@ -26,6 +28,7 @@ pub mod command;
 pub mod dte;
 pub mod event;
 pub mod pagetable;
+pub mod refs;
 pub mod regs;
 
 /// Bits `lo..=hi` of `value`, shifted down.

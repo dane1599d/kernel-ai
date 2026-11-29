@@ -429,7 +429,10 @@ fn split_transport(
     let phys = pci::bar_range(base, size, offset, split::COMMON_CFG_BYTES)
         .ok_or("its common configuration lies outside its BAR")?;
     let common = memory::map_physical(phys, split::COMMON_CFG_BYTES, DEVICE)?;
-    Ok(SplitTransport::new(transport, common))
+    let device_id = u16::from(function.bus) << 8
+        | u16::from(function.device) << 3
+        | u16::from(function.function);
+    Ok(SplitTransport::new(transport, common, device_id))
 }
 
 /// BAR0 of a function being bound (an NVMe or xHCI controller, the

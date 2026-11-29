@@ -13,7 +13,15 @@
 //! its init if it cannot get them, giving back what it got when its init fails
 //! later ([`give_back`]); and each bounces only buffers of at most
 //! [`SLOT_BYTES`], which its own constants assert at compile time.
+//!
+//! With `iommu=on`, everything handed to a device is held in the virtio
+//! domain ([`crate::iommu::domain`]) while the device has it: the bounce
+//! slots for good, `dma_alloc` memory until `dma_dealloc`, and a buffer
+//! shared in place until `unshare`. Memory the domain could not unmap is
+//! never freed. Mapping a buffer shared in place can need a table frame;
+//! without one, a buffer that fits a slot is bounced instead.
 
+use crate::iommu::domain;
 use crate::{log, memory, threads};
 use alloc::vec::Vec;
 use core::ptr::NonNull;
@@ -79,9 +87,14 @@ pub fn add_slots(slots: u64) -> Result<Slots, &'static str> {
             give_back(added);
             return Err("virtio: out of frames for bounce slots");
         };
+        if domain::hold(phys, pages * mm::PAGE_SIZE).is_err() {
+            let _ = release(phys, pages as usize);
+            give_back(added);
+            return Err("virtio: the bounce slots do not map in the IOMMU");
+        }
         if with_pool(|pool| pool.add(phys, pages * per_page)).is_err() {
             // The frames were not handed out; give them back.
-            let _ = release(phys, pages as usize);
+            free_run(phys, pages);
             give_back(added);
             return Err("virtio: the bounce pool cannot track more slots");
         }
@@ -97,13 +110,19 @@ pub fn add_slots(slots: u64) -> Result<Slots, &'static str> {
 pub fn give_back(slots: Slots) {
     for (phys, pages) in slots.runs {
         match with_pool(|pool| pool.remove(phys)) {
-            Ok(_) => {
-                if release(phys, pages as usize).is_err() {
-                    log!("virtio: cannot free the bounce frames at {phys:#x}");
-                }
-            }
+            Ok(_) => free_run(phys, pages),
             Err(error) => log!("virtio: bounce slots at {phys:#x} kept ({error:?})"),
         }
+    }
+}
+
+/// Frees a run of bounce frames out of the pool, once the IOMMU no longer
+/// reaches it.
+fn free_run(phys: u64, pages: u64) {
+    if let Err(why) = domain::release(phys, pages * mm::PAGE_SIZE) {
+        log!("virtio: the bounce frames at {phys:#x} are kept: {why}");
+    } else if release(phys, pages as usize).is_err() {
+        log!("virtio: cannot free the bounce frames at {phys:#x}");
     }
 }
 
@@ -157,6 +176,10 @@ unsafe impl Hal for KernelHal {
             // Physical address 0 tells the driver the allocation failed (frame 0 is reserved).
             return (0, NonNull::dangling());
         };
+        if domain::hold(phys, (pages * PAGE_SIZE) as u64).is_err() {
+            let _ = release(phys, pages);
+            return (0, NonNull::dangling());
+        }
         let virt = direct_map(phys);
         // SAFETY: the frames were just allocated and are mapped by the direct map.
         unsafe { core::ptr::write_bytes(virt, 0, pages * PAGE_SIZE) };
@@ -167,6 +190,11 @@ unsafe impl Hal for KernelHal {
     }
 
     unsafe fn dma_dealloc(phys: PhysAddr, _virt: NonNull<u8>, pages: usize) -> i32 {
+        if let Err(why) = domain::release(phys, (pages * PAGE_SIZE) as u64) {
+            // The device may still reach them: kept, never reused.
+            log!("virtio: DMA frames at {phys:#x} are kept: {why}");
+            return 0;
+        }
         match release(phys, pages) {
             Ok(()) => 0,
             Err(_) => -1,
@@ -180,11 +208,17 @@ unsafe impl Hal for KernelHal {
     }
 
     unsafe fn share(buffer: NonNull<[u8]>, _direction: BufferDirection) -> PhysAddr {
-        if let Some(phys) = in_place(buffer) {
-            IN_PLACE.fetch_add(1, Ordering::Relaxed);
-            return phys;
-        }
         let len = buffer.len();
+        if let Some(phys) = in_place(buffer) {
+            if domain::hold(phys, len as u64).is_ok() {
+                IN_PLACE.fetch_add(1, Ordering::Relaxed);
+                return phys;
+            }
+            // A slot is mapped already; a larger buffer has nowhere to go.
+            if len as u64 > SLOT_BYTES {
+                panic!("virtio: a {len}-byte buffer shared in place does not map in the IOMMU");
+            }
+        }
         // Neither can happen while every wrapper keeps to its slots and refuses
         // larger buffers first (see the module's docs); the queue would notify the
         // device of whatever came back, so there is nothing safe to return.
@@ -209,6 +243,9 @@ unsafe impl Hal for KernelHal {
         // The same buffer gets the same answer as in `share`: used in place, there
         // is nothing to copy back or free.
         if in_place(buffer) == Some(phys) {
+            if let Err(why) = domain::release(phys, buffer.len() as u64) {
+                log!("virtio: a buffer at {phys:#x} shared in place stays mapped: {why}");
+            }
             return;
         }
         if !with_pool(|pool| pool.is_taken(phys)) {
