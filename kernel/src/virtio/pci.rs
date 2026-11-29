@@ -375,6 +375,7 @@ fn virtio_transport(
             CapError::NoBar(_) => "a virtio structure is not in a memory BAR",
             CapError::OutsideBar(_) => "a virtio structure lies outside its BAR",
             CapError::Missing(_) => "a virtio structure is missing",
+            CapError::TooLarge(_) => "a virtio structure is larger than any device needs",
         },
     )?;
     // virtio-drivers maps each, and panics on one past what the CPU addresses.
@@ -401,7 +402,7 @@ fn virtio_transport(
         _ => 1,
     };
     if !transport.notify_offsets_fit(queues) {
-        return Err("a queue's notify offset lies outside its notify region");
+        return Err("a queue's notify offset lies past the mapped part of its notify region");
     }
     Ok(transport)
 }

@@ -117,7 +117,16 @@ impl<H: Hal, T: Transport + EventIndex, const SIZE: usize> VirtioNet<H, T, SIZE>
         let indirect = features.contains(Features::RING_INDIRECT_DESC);
         let event_idx = features.contains(Features::RING_EVENT_IDX);
         let rx = VirtQueue::new(&mut transport, RECEIVE, indirect, event_idx)?;
-        let tx = VirtQueue::new(&mut transport, TRANSMIT, indirect, event_idx)?;
+        let tx = match VirtQueue::new(&mut transport, TRANSMIT, indirect, event_idx) {
+            Ok(tx) => tx,
+            Err(error) => {
+                // The transport resets the device before rx's rings are
+                // freed, not after: locals drop before a parameter.
+                drop(transport);
+                drop(rx);
+                return Err(error);
+            }
+        };
         transport.finish_init();
         Ok(Self {
             transport,

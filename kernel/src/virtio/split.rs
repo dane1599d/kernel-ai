@@ -1,10 +1,11 @@
 //! A virtio PCI transport that writes the 64-bit queue addresses as two 32-bit
 //! halves, as the VirtIO 1.2 spec requires of a driver (4.1.3.1). virtio-drivers
 //! 0.13 writes each with one 64-bit store, which QEMU accepts and VirtualBox's
-//! virtio-net never completes: the vCPU retries the store forever. Everything but
-//! `queue_set`, `notify` and the drop goes to the wrapped transport unchanged. It also gives one
-//! queue an MSI-X entry ([`SplitTransport::route_queue`]): the network card's
-//! receive queue, so frames raise an interrupt (P5 plan 3.2). And it keeps
+//! virtio-net never completes: the vCPU retries the store forever. Everything
+//! but `queue_set`, `notify` and the drop goes to the wrapped transport
+//! unchanged. It also gives one queue an MSI-X entry
+//! ([`SplitTransport::route_queue`]): the network card's receive queue, so
+//! frames raise an interrupt (P5 plan 3.2). And it keeps
 //! where each queue's rings are, so a driver can read the published available
 //! index and the device's `avail_event` there ([`SplitTransport::avail_idx`],
 //! [`SplitTransport::avail_event`]).
@@ -308,10 +309,13 @@ impl Drop for SplitTransport {
         );
         let address = pci::PciAddress::new(0, f.bus, f.device, f.function);
         // SAFETY: offset 0x04 of this function's configuration space. The
-        // status half is written as zeros, which leaves its bits alone.
+        // status half is written as zeros, which leaves its bits alone. The
+        // ECAM store is posted: reading it back makes it land before the
+        // driver frees the rings.
         unsafe {
             let command = self.access.read(address, 0x04) & 0xFFFF;
             self.access.write(address, 0x04, command & !BUS_MASTER);
+            self.access.read(address, 0x04);
         }
     }
 }

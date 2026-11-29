@@ -4,7 +4,12 @@
 //! walks the capability list with no hop count, adds a capability's offset and
 //! length in u32 and its field offsets in u8, indexes its notify region with
 //! an unwrap, and waits for a reset with no bound. [`layout`] walks the list
-//! as it would, and refuses a list or a capability it could not take safely;
+//! as it would, and refuses a list or a capability it could not take safely:
+//! a list that comes back to a capability already read (where the kernel's
+//! other walks, `msix::capabilities`, cut off after 48 hops, this one refuses
+//! the function, since virtio-drivers' own walk comes after it and has no
+//! bound), a vendor capability placed too high, and a structure outside its
+//! BAR or larger than a device needs;
 //! [`notify_index`] and [`reset_settled`] are the checked notify and the
 //! bounded reset the kernel's transport uses in place of its own.
 
@@ -22,9 +27,17 @@ pub const DEVICE_CFG: u8 = 4;
 /// Bytes of the common configuration structure a driver uses.
 pub const COMMON_CFG_BYTES: u64 = 56;
 /// The furthest a vendor capability may start: virtio-drivers reads up to its
-/// notify multiplier, the dword at +16, adding to a u8 offset, so a capability
-/// past this would wrap (or read past the 256-byte header).
+/// notify multiplier, the dword at +16, adding to a u8 offset, so a notify
+/// capability past this would wrap. It is deliberately conservative: every
+/// vendor capability is held to it, though one at 0xF0 that virtio-drivers
+/// reads only to +12 would not wrap.
 pub const LAST_CAP_OFFSET: u16 = 0xEC;
+/// The largest notify region taken: QEMU's page per queue for 1024 queues.
+/// virtio-drivers maps every structure whole, so a length near 4 GiB in a
+/// large BAR would otherwise map gigabytes.
+pub const MAX_NOTIFY_BYTES: u64 = 4 << 20;
+/// The largest common, ISR or device configuration taken; QEMU's are a page.
+pub const MAX_STRUCTURE_BYTES: u64 = 64 << 10;
 /// Status register bit: the function has a capability list.
 const STATUS_CAPABILITIES: u32 = 1 << 20;
 const CAPABILITY_POINTER: u16 = 0x34;
@@ -67,6 +80,9 @@ pub enum CapError {
     OutsideBar(u8),
     /// No structure of this `cfg_type`, or one too short for its fields.
     Missing(u8),
+    /// A structure of this `cfg_type` longer than [`MAX_NOTIFY_BYTES`] or
+    /// [`MAX_STRUCTURE_BYTES`].
+    TooLarge(u8),
 }
 
 fn read(access: &impl ConfigRegionAccess, address: PciAddress, offset: u16) -> u32 {
@@ -138,6 +154,13 @@ pub fn layout(
         let index = read(access, address, at + 4) as u8;
         let offset = read(access, address, at + 8);
         let length = read(access, address, at + 12);
+        let most = match cfg_type {
+            NOTIFY_CFG => MAX_NOTIFY_BYTES,
+            _ => MAX_STRUCTURE_BYTES,
+        };
+        if u64::from(length) > most {
+            return Err(CapError::TooLarge(cfg_type));
+        }
         let (base, size) = match index {
             0..=5 => bar(index).ok_or(CapError::NoBar(index))?,
             _ => return Err(CapError::NoBar(index)),

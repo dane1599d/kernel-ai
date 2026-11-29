@@ -195,7 +195,10 @@ pub fn attach(transport: SplitTransport) {
     without_interrupts(|| *DEVICE.lock() = Some(Device(device)));
     let Some(seed) = device_seed() else {
         log!("entropy: the virtio-rng gave no bytes; it is left out");
-        without_interrupts(|| *DEVICE.lock() = None);
+        // Dropped with interrupts on and the lock released: its reset waits
+        // up to 100 ms, and its queue frees through `memory::with`.
+        let dead = without_interrupts(|| DEVICE.lock().take());
+        drop(dead);
         crate::virtio::hal::give_back(slots);
         return;
     };

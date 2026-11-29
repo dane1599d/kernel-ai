@@ -183,3 +183,28 @@ fn a_reset_that_never_settles_gives_up_within_its_budget() {
     assert!(reset_settled(clears, now, 100_000_000));
     assert_eq!(reads.get(), 3);
 }
+
+/// virtio-drivers maps each structure whole: a length near 4 GiB in a large
+/// BAR would map gigabytes and run the kernel out of page tables.
+#[test]
+fn a_structure_larger_than_any_device_needs_is_refused() {
+    let big = |index: u8| (index == 4).then_some((0x40_0000_0000, 16 << 30));
+    let space = qemu_net();
+    assert!(layout(&space, AT(), big).is_ok());
+    space.set(0x74 + 12, 0xFFFF_F000);
+    assert_eq!(layout(&space, AT(), big), Err(CapError::TooLarge(ISR_CFG)));
+    space.set(0x74 + 12, 0x1000);
+    space.set(0x50 + 12, (MAX_NOTIFY_BYTES + 2) as u32);
+    assert_eq!(
+        layout(&space, AT(), big),
+        Err(CapError::TooLarge(NOTIFY_CFG))
+    );
+    // QEMU's page per queue for 1024 queues is the most taken.
+    space.set(0x50 + 12, MAX_NOTIFY_BYTES as u32);
+    assert!(layout(&space, AT(), big).is_ok());
+    space.set(0x84 + 12, (MAX_STRUCTURE_BYTES + 1) as u32);
+    assert_eq!(
+        layout(&space, AT(), big),
+        Err(CapError::TooLarge(COMMON_CFG))
+    );
+}

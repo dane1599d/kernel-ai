@@ -171,9 +171,20 @@ impl Gpu {
             VirtQueue::new(transport, index, false, false)
                 .map_err(|_| "virtio-gpu: cannot set up a queue")
         };
-        let control = queue(&mut transport, CONTROL_QUEUE)?;
-        let cursor_queue = queue(&mut transport, CURSOR_QUEUE)?;
+        // Allocated before the queues: the device is never given it unless
+        // both are set up, and a queue set up is freed only once the transport
+        // has reset the device (it drops first below; a parameter drops after
+        // the locals).
         let commands = Frames::new(PAGE_SIZE)?;
+        let control = queue(&mut transport, CONTROL_QUEUE)?;
+        let cursor_queue = match queue(&mut transport, CURSOR_QUEUE) {
+            Ok(queue) => queue,
+            Err(error) => {
+                drop(transport);
+                drop(control);
+                return Err(error);
+            }
+        };
         transport.finish_init();
         Ok(Self {
             transport,
