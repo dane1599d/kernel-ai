@@ -427,7 +427,7 @@ pub(super) const CASES: &[TestCase] = &[
     },
     // P7 row 5: hot-plug two tiers deep: an inner hub and a mouse behind it
     // plugged in while "hot" is typed, then the inner hub unplugged with the
-    // mouse on it.
+    // mouse on it, which takes the mouse along: each is detached by its place.
     TestCase {
         usb: &["usb-hub,port=1", "usb-kbd,id=kbd1,port=1.1"],
         keys: &[USB_HUB_NESTED_HOTPLUG],
@@ -436,6 +436,7 @@ pub(super) const CASES: &[TestCase] = &[
             "usb: port 5.3: hub",
             "usb: port 5.3.2: mouse",
             "usb: port 5.3: detached",
+            "usb: port 5.3.2: detached",
             "usb: port 5.1: detached",
             "usb: hot-plug: \"hot\" typed whole over USB",
             "usb: hot-plug: \"one\" typed whole over USB",
