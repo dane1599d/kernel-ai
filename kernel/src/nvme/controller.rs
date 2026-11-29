@@ -10,6 +10,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 use nvme::command::{self as cmd, Command, Completion};
 use nvme::identify::{self, IDENTIFY_BYTES};
+use nvme::namespaces::{self, Identify};
 use nvme::regs::{self, Capabilities};
 use nvme::{CompletionQueue, SubmissionQueue};
 
@@ -304,45 +305,26 @@ impl Controller {
         Err("nvme: a command timed out")
     }
 
-    /// Identify with `cns` for `nsid`; the page stays in `scratch`.
-    fn identify(&mut self, cns: u32, nsid: u32) -> Result<&[u8], &'static str> {
-        let cid = self.cid();
-        let page = self.scratch.phys;
-        self.run(false, Command::identify(cid, cns, nsid, page))?;
-        Ok(self.scratch.bytes(IDENTIFY_BYTES))
-    }
-
     pub fn identify_controller(&mut self) -> Result<identify::Controller, &'static str> {
         let page = self.identify(cmd::CNS_CONTROLLER, 0)?;
         identify::Controller::parse(page).map_err(|_| "nvme: a bad Identify Controller page")
     }
 
-    /// The active namespace IDs, at most `max`, of a controller with NN
-    /// `count`: from the active namespace list (CNS 02h) from NVMe 1.1, and
-    /// otherwise, or if the list fails, each NSID up to NN whose Identify
-    /// Namespace gives it a size.
-    pub fn namespaces(
+    /// Hands `found` each active namespace, at most `MAX`, of a controller with
+    /// NN `count`, and its Identify Namespace data, identifying each once
+    /// ([`namespaces::each`]).
+    pub fn each_namespace<const MAX: usize>(
         &mut self,
         count: u32,
-        max: usize,
-    ) -> Result<alloc::vec::Vec<u32>, &'static str> {
-        if identify::lists_namespaces(self.read32(regs::VS))
-            && let Ok(page) = self.identify(cmd::CNS_ACTIVE_NAMESPACES, 0)
-        {
-            return Ok(identify::active_namespaces(page).take(max).collect());
-        }
-        let mut active = alloc::vec::Vec::new();
-        for nsid in identify::scanned_namespaces(count, max) {
-            if identify::Namespace::active(self.identify(cmd::CNS_NAMESPACE, nsid)?) {
-                active.push(nsid);
-            }
-        }
-        Ok(active)
-    }
-
-    pub fn identify_namespace(&mut self, nsid: u32) -> Result<identify::Namespace, &'static str> {
-        let page = self.identify(cmd::CNS_NAMESPACE, nsid)?;
-        identify::Namespace::parse(page).map_err(|_| "nvme: a bad Identify Namespace page")
+        mut found: impl FnMut(u32, identify::Namespace),
+    ) -> Result<(), &'static str> {
+        let vs = self.read32(regs::VS);
+        namespaces::each::<MAX, _>(self, vs, count, |nsid, page| {
+            let ns = identify::Namespace::parse(page)
+                .map_err(|_| "nvme: a bad Identify Namespace page")?;
+            found(nsid, ns);
+            Ok(())
+        })
     }
 
     /// Creates the I/O queue pair.
@@ -396,5 +378,17 @@ impl Controller {
     pub fn flush(&mut self, nsid: u32) -> Result<(), &'static str> {
         let cid = self.cid();
         self.run(true, Command::flush(cid, nsid)).map(|_| ())
+    }
+}
+
+impl Identify for Controller {
+    type Error = &'static str;
+
+    /// Identify with `cns` for `nsid`; the page stays in `scratch`.
+    fn identify(&mut self, cns: u32, nsid: u32) -> Result<&[u8], &'static str> {
+        let cid = self.cid();
+        let page = self.scratch.phys;
+        self.run(false, Command::identify(cid, cns, nsid, page))?;
+        Ok(self.scratch.bytes(IDENTIFY_BYTES))
     }
 }
