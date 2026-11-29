@@ -288,7 +288,7 @@ fn answered(parts: Parts, moved: &[Handle]) -> (String, Option<Handle>) {
 
 /// Replies `answer`, moving `shm` with it; an `Shm` that did not move is let go.
 fn reply(answer: &str, shm: Option<Handle>) {
-    if let Err(Some(shm)) = try_reply(answer, shm) {
+    if let Err((_, Some(shm))) = try_reply(answer, shm) {
         let _ = sys::handle_close(shm);
     }
 }
@@ -299,17 +299,17 @@ fn is_shm(handle: Handle) -> bool {
     sys::handle_info(handle).is_ok_and(|i| i.kind() == Some(Kind::Shm))
 }
 
-/// Replies `answer`, moving `shm` with it; on a failure, `shm` is handed
-/// back, still `fetch`'s unless the kernel took it before the reply failed
-/// ([`is_shm`]).
-fn try_reply(answer: &str, shm: Option<Handle>) -> Result<(), Option<Handle>> {
+/// Replies `answer`, moving `shm` with it; on a failure, the error and `shm`
+/// are handed back, `shm` still `fetch`'s unless the kernel took it before
+/// the reply failed ([`is_shm`]).
+fn try_reply(answer: &str, shm: Option<Handle>) -> Result<(), (kabi::Error, Option<Handle>)> {
     let sent = match shm {
         Some(shm) => sys::reply_h(answer.as_bytes(), &[shm]),
         None => sys::reply_h(answer.as_bytes(), &[]),
     };
     sent.map(|_| ()).map_err(|error| {
         println!("fetch: a reply failed: {error:?}");
-        shm
+        (error, shm)
     })
 }
 
@@ -402,21 +402,33 @@ fn main() -> i32 {
             }
             Some(Ok(Message::Take { id })) => {
                 close_all(&moved);
-                // A reply that never reached the caller (its call withdrawn
-                // at its timeout after `fetch` took it) puts back what the
-                // take found, for the caller's next take.
-                // A caller gone after the kernel took the body to move drops
-                // it with the reply: the answer is lost, told as `gone`.
+                // A reply that never reached the caller because its call
+                // was withdrawn at its timeout after `fetch` took it (the
+                // kernel's NotFound) puts back what the take found, for the
+                // caller's next take. A caller gone after the kernel took the
+                // body to move drops it with the reply: the answer is lost,
+                // told as `gone`. Any other failure would fail the same way
+                // again, so it is not put back, and the body is let go.
                 let lost = match keep.take(info.caller_pid, id) {
-                    later::Taken::Answer((answer, shm)) => {
-                        try_reply(&answer, shm).err().map(|shm| match shm {
-                            Some(h) if !is_shm(h) => later::Taken::Gone,
-                            shm => later::Taken::Answer((answer, shm)),
-                        })
-                    }
-                    later::Taken::Gone => try_reply(later::GONE, None)
-                        .err()
-                        .map(|_| later::Taken::Gone),
+                    later::Taken::Answer((answer, shm)) => match try_reply(&answer, shm) {
+                        Ok(()) => None,
+                        Err((kabi::Error::NotFound, Some(h))) if !is_shm(h) => {
+                            Some(later::Taken::Gone)
+                        }
+                        Err((kabi::Error::NotFound, shm)) => {
+                            Some(later::Taken::Answer((answer, shm)))
+                        }
+                        Err((_, shm)) => {
+                            if let Some(shm) = shm {
+                                let _ = sys::handle_close(shm);
+                            }
+                            None
+                        }
+                    },
+                    later::Taken::Gone => match try_reply(later::GONE, None) {
+                        Err((kabi::Error::NotFound, _)) => Some(later::Taken::Gone),
+                        _ => None,
+                    },
                     later::Taken::None => {
                         reply(later::NONE, None);
                         None
