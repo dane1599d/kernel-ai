@@ -183,9 +183,25 @@ pub struct TestCase {
     /// a download that was stopped can resume from what it had written (P5
     /// task 10); otherwise every boot makes the slots anew from its bundle.
     pub keeps_slot_b: bool,
+    /// What a slot case's kai-b holds as its `boot/slot`.
+    pub slot_b: SlotB,
     /// The POSTs the HTTPS mock must have taken, each `(path, body)`, in order
     /// and no others: empty for a case that checks none.
     pub posts: &'static [(&'static str, &'static str)],
+}
+
+/// What a slot case's kai-b holds as its `boot/slot`, for R's rebuild of a
+/// lost record from the slots' own (ADR 0008 §4, bug hunt 7 H7-14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlotB {
+    /// kai-a's record, as every slot disk's slots do.
+    #[default]
+    Same,
+    /// An empty file, which reads as no record, like an installed disk's
+    /// zeroed kai-b (whose volume does not mount, a different read path).
+    Cleared,
+    /// kai-a's record with this `release_seq`.
+    Release(u32),
 }
 
 /// What the HTTPS mock serves a case: its hosts are `netcore::fixture`'s
@@ -311,6 +327,7 @@ pub(crate) const fn case(name: &'static str, cmdline: &'static str) -> TestCase 
         online: None,
         online_release: None,
         keeps_slot_b: false,
+        slot_b: SlotB::Same,
         posts: &[],
     }
 }

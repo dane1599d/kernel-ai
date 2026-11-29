@@ -52,7 +52,7 @@ Parts
 - crypto-common 0.2.2: MIT OR Apache-2.0.
 - ctr 0.10.1: MIT OR Apache-2.0.
 - ctutils 0.4.6: Apache-2.0 OR MIT.
-- curve25519-dalek 5.0.0: BSD-3-Clause.
+- curve25519-dalek 5.1.0: BSD-3-Clause.
 - der 0.7.10: Apache-2.0 OR MIT.
 - der 0.8.3: Apache-2.0 OR MIT.
 - digest 0.10.7: MIT OR Apache-2.0.
@@ -2487,11 +2487,12 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 --------------------------------------------------------------------------------
-BSD-3-Clause: curve25519-dalek 5.0.0
+BSD-3-Clause: curve25519-dalek 5.1.0
 --------------------------------------------------------------------------------
 
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are

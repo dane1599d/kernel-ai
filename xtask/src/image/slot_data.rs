@@ -30,7 +30,7 @@ pub fn build(
     let plan = slots::plan(
         esp,
         cmdline,
-        record,
+        [record; 3],
         Some(DATA_MIB),
         room,
         DISK_NAME,
@@ -190,8 +190,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kai-slot-4kn-{}", std::process::id()));
         let esp = fake_esp(&dir);
         let (small, big) = (dir.join("512.img"), dir.join("4096.img"));
-        slots::build(&esp, &small, "test=slot", RECORD, 512).unwrap();
-        slots::build(&esp, &big, "test=slot", RECORD, 4096).unwrap();
+        slots::build(&esp, &small, "test=slot", [RECORD; 3], 512).unwrap();
+        slots::build(&esp, &big, "test=slot", [RECORD; 3], 4096).unwrap();
         let bytes = |parts: &[diskmap::Partition], sector: u64| -> Vec<(u64, u64)> {
             parts
                 .iter()
