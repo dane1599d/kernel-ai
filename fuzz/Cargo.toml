@@ -74,6 +74,7 @@ bootslot = { path = "../bootslot" }
 diskmap = { path = "../diskmap" }
 gguf = { path = "../gguf" }
 kaifs = { path = "../kaifs" }
+espfat = { path = "../espfat" }
 nvme = { path = "../nvme" }
 pci = { path = "../pci" }
 appabi = { path = "../appabi" }
@@ -359,6 +360,13 @@ bench = false
 [[bin]]
 name = "amdvi_events"
 path = "fuzz_targets/amdvi_events.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "espfat_read"
+path = "fuzz_targets/espfat_read.rs"
 test = false
 doc = false
 bench = false
