@@ -126,6 +126,55 @@ pub fn calibrated_rate(points: &[(u64, u64)]) -> Option<(u64, u64, u64)> {
     Some((*rates.get(count / 2)?, rates[0], rates[count - 1]))
 }
 
+/// The TSC's rate in Hz between two points of (TSC, reference nanoseconds),
+/// each a [`best_pair`]; 0 for points that took no time.
+pub fn rate_between(from: (u64, u64), to: (u64, u64)) -> u64 {
+    let nanos = to.1.saturating_sub(from.1);
+    if nanos == 0 {
+        return 0;
+    }
+    let ticks = u128::from(to.0.saturating_sub(from.0));
+    u64::try_from(ticks * 1_000_000_000 / u128::from(nanos)).unwrap_or(u64::MAX)
+}
+
+/// One try of the boot drift check from three points of (TSC, reference ns),
+/// each a [`best_pair`], a window apart: the drift between the two windows'
+/// rates in ppm of the first, and the second rate, which becomes the clock's.
+/// A window with a rate of 0 (no reference time, or a TSC that stood still or
+/// went back) is a miss of `u64::MAX` ppm, so the HPET stays the clock and the
+/// kernel never divides by that rate (#1723's review).
+pub fn drift_try(start: (u64, u64), middle: (u64, u64), end: (u64, u64)) -> (u64, u64) {
+    let (base, check) = (rate_between(start, middle), rate_between(middle, end));
+    if base == 0 || check == 0 {
+        return (u64::MAX, check);
+    }
+    let ppm = u128::from(base.abs_diff(check)) * 1_000_000 / u128::from(base);
+    (u64::try_from(ppm).unwrap_or(u64::MAX), check)
+}
+
+/// Tries at most of the boot drift check ([`steady_drift`]).
+pub const DRIFT_TRIES: usize = 3;
+
+/// The boot drift check: each item is one try's drift in ppm between two
+/// windows measured afresh, taken lazily, at most [`DRIFT_TRIES`]. The first
+/// within `limit` passes, as (its drift, the tries it took); with none, the
+/// least drift any try showed is the refusal. A vCPU preempted between one
+/// end's reads put one window of a steady TSC 129 ppm off (run 46196794030),
+/// and another try is clean; a TSC whose rate really moves misses every try.
+pub fn steady_drift(
+    drifts: impl IntoIterator<Item = u64>,
+    limit: u64,
+) -> Result<(u64, usize), u64> {
+    let mut least = u64::MAX;
+    for (at, ppm) in drifts.into_iter().take(DRIFT_TRIES).enumerate() {
+        if ppm <= limit {
+            return Ok((ppm, at + 1));
+        }
+        least = least.min(ppm);
+    }
+    Err(least)
+}
+
 /// Whether a measured TSC rate is one to trust: within 1% of the rate the
 /// hypervisor reports (CPUID 0x40000010), when it reports one, and within 0.5%
 /// of `last`, the window before. With no reported rate, the second alone (and
@@ -488,5 +537,43 @@ mod tests {
         assert!(check.confirming());
         assert_eq!(check.step((21 * s, 21 * s), 1_000), Verdict::Keep);
         assert!(!check.confirming());
+    }
+
+    #[test]
+    fn one_stalled_try_passes_on_the_next_and_a_real_drift_never_does() {
+        let s = 1_000_000_000;
+        // 2.3 GHz over 100 ms: 230,000,000 ticks.
+        assert_eq!(rate_between((0, 0), (230_000_000, s / 10)), 2_300_000_000);
+        assert_eq!(rate_between((5, 7), (9, 7)), 0, "no time");
+        assert_eq!(rate_between((9, 0), (5, s)), 0, "a TSC that went back");
+        // A one-end stall of about 13 us: 129 ppm, then a clean try.
+        let mut taken = 0;
+        let tries = [129, 4, 3].into_iter().inspect(|_| taken += 1);
+        assert_eq!(steady_drift(tries, 100), Ok((4, 2)));
+        assert_eq!(taken, 2, "no third try once one passed");
+        assert_eq!(steady_drift([0], 100), Ok((0, 1)));
+        assert_eq!(steady_drift([100], 100), Ok((100, 1)), "at the limit");
+        // A TSC whose rate moved misses every try; the least is reported.
+        assert_eq!(steady_drift([450, 380, 520, 1], 100), Err(380));
+        assert_eq!(steady_drift(core::iter::repeat(101), 100), Err(101));
+        assert_eq!(steady_drift([], 100), Err(u64::MAX));
+    }
+
+    #[test]
+    fn a_try_with_a_window_of_rate_0_is_a_miss() {
+        let w = 100_000_000;
+        // 2.3 GHz, then 0.01% faster: 100 ppm.
+        let (a, b) = ((0, 0), (230_000_000, w));
+        assert_eq!(drift_try(a, b, (460_023_000, 2 * w)), (100, 2_300_230_000));
+        // No reference time in the second window.
+        assert_eq!(drift_try(a, b, (460_000_000, w)), (u64::MAX, 0));
+        // A TSC that stood still, in either window.
+        assert_eq!(drift_try(a, b, (230_000_000, 2 * w)).0, u64::MAX);
+        assert_eq!(drift_try(a, (0, w), (230_000_000, 2 * w)).0, u64::MAX);
+        // A TSC that went back.
+        assert_eq!(drift_try(a, b, (100, 2 * w)), (u64::MAX, 0));
+        // Two windows of rate 0 never pass, however many tries.
+        let zero = drift_try(a, (0, 0), (0, 0)).0;
+        assert_eq!(steady_drift([zero; 3], 100), Err(u64::MAX));
     }
 }
