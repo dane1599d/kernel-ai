@@ -17,14 +17,24 @@
 //! `iommu` boot case) then proves the command and event-log formats against
 //! the IOMMU itself ([`check`]); it ends on a deliberately bad command, which
 //! real hardware answers by halting the command buffer, so it is for QEMU.
+//!
+//! `iommu=spike` (spike S07-2, a throwaway branch) brings the unit up and
+//! keeps it, so one device can be confined ([`confine`]): the network card,
+//! when it offers VIRTIO_F_ACCESS_PLATFORM. Its entry points at an I/O page
+//! table that maps only what it may reach: its rings ([`map`], from the
+//! transport's `queue_set`) and the bounce slots ([`bounce_added`]), at
+//! IOVA = physical address. Anything else it is pointed at faults
+//! ([`fault_for`]).
 
 use crate::{hpet, log, memory};
 use alloc::vec::Vec;
 use amdvi::command::{COMMAND_BYTES, Command, CommandRing, Pages};
 use amdvi::dte::{DeviceEntry, ENTRY_BYTES, MAX_DEVICES, table_bytes};
 use amdvi::event::{Event, EventLog};
+use amdvi::pagetable::{Access, DmaAlloc, IoPageTable, MapError, PAGE};
 use amdvi::regs::{self, control, status};
 use core::sync::atomic::{Ordering, fence};
+use spin::Mutex;
 use x86_64::structures::paging::PageTableFlags;
 
 /// The registers this module uses end below 0x2028; the block is 16 KiB.
@@ -58,7 +68,8 @@ pub fn init(platform: &acpitables::Platform, cmdline: &str) {
         return;
     }
     // `iommu=check` (the boot case) brings the unit up too, then checks it.
-    if !said("iommu=on") && !said("iommu=check") {
+    let spike = said("iommu=spike");
+    if !said("iommu=on") && !said("iommu=check") && !spike {
         log!("iommu: left off until iommu=on (spike S07-2); DMA is not confined");
         return;
     }
@@ -72,9 +83,21 @@ pub fn init(platform: &acpitables::Platform, cmdline: &str) {
                     unit.base,
                     ns / 1000
                 );
+                // QEMU's amd-iommu: its ID, and a hypervisor under it (#1726
+                // has the sturdier check, which waits for review).
+                let qemu = super::pci::ids(platform, id) == Some(amdvi::event::QEMU_AMD_IOMMU)
+                    && cpufeat::Features::detect().hypervisor;
                 if said("iommu=check") {
-                    let ids = super::pci::ids(platform, id);
-                    check(&mut on, id, ids == Some(amdvi::event::QEMU_AMD_IOMMU));
+                    check(&mut on, id, qemu);
+                }
+                if spike && SPIKE.lock().is_none() {
+                    *SPIKE.lock() = Some(Spike {
+                        unit: on,
+                        domain: None,
+                        bounce: Vec::new(),
+                        qemu,
+                    });
+                    log!("iommu-spike: the unit is kept for one confined device");
                 }
             }
             Err(why) => log!(
@@ -128,6 +151,8 @@ struct Unit {
     commands: u64,
     events: u64,
     store: u64,
+    /// The device table.
+    devices: u64,
 }
 
 impl Unit {
@@ -269,6 +294,7 @@ fn bring_up(base: u64) -> Result<(Unit, u64), &'static str> {
         commands,
         events,
         store,
+        devices,
     };
     match unit.wait(STORE, false) {
         // On for good: the table, the rings and the store page stay the IOMMU's.
@@ -412,5 +438,208 @@ fn check(unit: &mut Unit, own: u16, qemu: bool) {
     match failed {
         0 => log!("iommu-check: every check passed"),
         n => log!("iommu-check: {n} check(s) FAILED"),
+    }
+}
+
+/// The domain the confined device's entry names.
+const SPIKE_DOMAIN: u16 = 2;
+/// How long [`fault_for`] waits for the fault's event.
+const FAULT_NS: u64 = 500_000_000;
+
+/// `iommu=spike`'s unit, kept after the bring-up, and its one confined device.
+struct Spike {
+    unit: Unit,
+    /// The confined device and its page table.
+    domain: Option<(u16, IoPageTable)>,
+    /// Every run of bounce slots so far, physical, in pages: mapped into the
+    /// domain when it is made, and each later one as it comes.
+    bounce: Vec<(u64, u64)>,
+    /// Whether the unit is QEMU's `amd-iommu`, whose events carry no address.
+    qemu: bool,
+}
+
+// SAFETY: the unit's registers and memory are reached only under SPIKE's lock.
+unsafe impl Send for Spike {}
+
+static SPIKE: Mutex<Option<Spike>> = Mutex::new(None);
+
+/// Page-table frames from the kernel's allocator, read and written through
+/// the direct map. A retired table is kept: the spike never frees one.
+struct Frames;
+
+impl DmaAlloc for Frames {
+    fn alloc(&mut self) -> Option<u64> {
+        zeroed(1)
+    }
+
+    fn retire(&mut self, _phys: u64) {}
+
+    fn read(&self, phys: u64, index: usize) -> u64 {
+        // SAFETY: `phys` is a table frame `alloc` gave, in the direct map.
+        unsafe {
+            core::ptr::read_volatile((memory::hhdm() + phys + 8 * index as u64) as *const u64)
+        }
+    }
+
+    fn write(&mut self, phys: u64, index: usize, value: u64) {
+        // SAFETY: as in `read`.
+        unsafe {
+            core::ptr::write_volatile(
+                (memory::hhdm() + phys + 8 * index as u64) as *mut u64,
+                value,
+            )
+        }
+    }
+}
+
+/// Whether `iommu=spike` kept a unit to confine a device with.
+pub fn spike_on() -> bool {
+    SPIKE.lock().is_some()
+}
+
+/// Maps `pages` pages from `phys` at IOVA = `phys`, skipping pages already
+/// mapped.
+fn map_into(table: &mut IoPageTable, phys: u64, pages: u64) -> Result<(), MapError> {
+    for page in 0..pages {
+        let at = phys + page * PAGE;
+        match table.map(&mut Frames, at, at, 1, Access::READ_WRITE) {
+            Ok(()) | Err(MapError::Mapped(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Confines `device` (bus << 8 | device << 3 | function): its entry gets a
+/// 4-level page table holding only the bounce slots so far; [`map`] adds its
+/// rings. Then INVALIDATE_DEVTAB_ENTRY and a COMPLETION_WAIT.
+pub fn confine(device: u16) -> Result<(), &'static str> {
+    let mut guard = SPIKE.lock();
+    let spike = guard.as_mut().ok_or("iommu: no unit kept (iommu=spike)")?;
+    if spike.domain.is_some() {
+        return Err("iommu: a device is confined already");
+    }
+    let mut table = IoPageTable::new(&mut Frames, 4).map_err(|_| "iommu: no page table")?;
+    for &(phys, pages) in &spike.bounce {
+        map_into(&mut table, phys, pages).map_err(|_| "iommu: the bounce slots did not map")?;
+    }
+    let words = DeviceEntry::paged_for(SPIKE_DOMAIN, &table)
+        .encode()
+        .map_err(|_| "iommu: the entry does not encode")?;
+    let at = (memory::hhdm() + spike.unit.devices + device as u64 * ENTRY_BYTES as u64) as *mut u64;
+    // The low word (V, TV, Mode, root) last, so the entry never names the
+    // new table with the old domain.
+    for index in [3, 2, 1, 0] {
+        // SAFETY: entry `device` lies inside the device table.
+        unsafe { core::ptr::write_volatile(at.add(index), words[index]) };
+    }
+    fence(Ordering::SeqCst);
+    spike
+        .unit
+        .stage(&Command::InvalidateDevtabEntry { device })?;
+    spike.unit.wait(STORE + 0x10, false)?;
+    spike.domain = Some((device, table));
+    let (bus, dev, function) = (device >> 8, device >> 3 & 31, device & 7);
+    log!(
+        "iommu-spike: {bus:02x}:{dev:02x}.{function} confined to domain {SPIKE_DOMAIN}, {} bounce run(s) mapped",
+        spike.bounce.len()
+    );
+    Ok(())
+}
+
+/// Maps the pages under `bytes` bytes from `phys` into the confined
+/// device's domain, if there is one.
+pub fn map(phys: u64, bytes: u64) {
+    let mut guard = SPIKE.lock();
+    let Some((_, table)) = guard.as_mut().and_then(|s| s.domain.as_mut()) else {
+        return;
+    };
+    let first = phys & !(PAGE - 1);
+    let pages = (phys + bytes.max(1)).div_ceil(PAGE) - first / PAGE;
+    if let Err(e) = map_into(table, first, pages) {
+        log!("iommu-spike: {pages} page(s) at {first:#x} did not map: {e:?}");
+    }
+}
+
+/// A run of `pages` bounce-slot pages at `phys`: kept, and mapped into the
+/// confined device's domain if there is one.
+pub fn bounce_added(phys: u64, pages: u64) {
+    let mut guard = SPIKE.lock();
+    let Some(spike) = guard.as_mut() else {
+        return;
+    };
+    spike.bounce.push((phys, pages));
+    if let Some((_, table)) = spike.domain.as_mut()
+        && let Err(e) = map_into(table, phys, pages)
+    {
+        log!("iommu-spike: bounce run at {phys:#x} did not map: {e:?}");
+    }
+}
+
+/// Whether `address` translates in the confined device's domain.
+pub fn mapped(address: u64) -> bool {
+    let guard = SPIKE.lock();
+    guard
+        .as_ref()
+        .and_then(|s| s.domain.as_ref())
+        .is_some_and(|(_, table)| table.translate(&Frames, address).is_some())
+}
+
+/// The kept unit's status and event pointers, in words, for the spike's log.
+pub fn spike_state() -> alloc::string::String {
+    let guard = SPIKE.lock();
+    let Some(spike) = guard.as_ref() else {
+        return "no unit kept".into();
+    };
+    let mmio = &spike.unit.mmio;
+    let state = mmio.read(regs::STATUS);
+    alloc::format!(
+        "IOMMU status {state:#x} (EventLogRun {}, overflow {}), event head {:#x} tail {:#x}",
+        state & status::EVENT_LOG_RUN != 0,
+        state & status::EVENT_OVERFLOW != 0,
+        mmio.read(regs::EVENT_HEAD),
+        mmio.read(regs::EVENT_TAIL)
+    )
+}
+
+/// Waits for an IO_PAGE_FAULT from the confined device at the page of
+/// `address`: Ok with every event logged meanwhile, or why not.
+pub fn fault_for(address: u64) -> Result<Vec<Event>, &'static str> {
+    let started = hpet::nanos();
+    let mut seen = Vec::new();
+    loop {
+        {
+            let guard = SPIKE.lock();
+            let spike = guard.as_ref().ok_or("iommu: no unit kept")?;
+            let (device, _) = spike.domain.as_ref().ok_or("iommu: no device confined")?;
+            seen.extend(spike.unit.events()?);
+            // QEMU through 11.0.5 logs the address as 0 (amdvi::event::names):
+            // there the fault is judged on the device and the code alone.
+            let hit = seen.iter().find_map(|e| match e {
+                Event::IoPageFault {
+                    device: d,
+                    address: a,
+                    ..
+                } if d == device
+                    && amdvi::event::names(a & !(PAGE - 1), address & !(PAGE - 1), spike.qemu) =>
+                {
+                    Some(*a)
+                }
+                _ => None,
+            });
+            if let Some(logged) = hit {
+                if logged & !(PAGE - 1) != address & !(PAGE - 1) {
+                    log!(
+                        "iommu-spike: note: QEMU leaves event addresses 0, so the IOVA is not checked"
+                    );
+                }
+                return Ok(seen);
+            }
+        }
+        if hpet::nanos() - started > FAULT_NS {
+            log!("iommu-spike: events while waiting for the fault: {seen:?}");
+            return Err("no IO_PAGE_FAULT for the address within 500 ms");
+        }
+        crate::threads::sleep_ms(5);
     }
 }

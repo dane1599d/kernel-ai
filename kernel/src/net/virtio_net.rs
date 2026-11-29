@@ -130,6 +130,12 @@ impl<H: Hal, T: Transport + EventIndex, const SIZE: usize> VirtioNet<H, T, SIZE>
         })
     }
 
+    /// Resets the device, which stops its DMA (VirtIO 1.2, 2.1).
+    pub fn reset(&mut self) {
+        self.transport
+            .set_status(virtio_drivers::transport::DeviceStatus::empty());
+    }
+
     /// Whether the device took VIRTIO_F_EVENT_IDX.
     pub fn event_idx(&self) -> bool {
         self.event_idx
@@ -141,6 +147,10 @@ impl<H: Hal, T: Transport + EventIndex, const SIZE: usize> VirtioNet<H, T, SIZE>
 
     pub fn transport(&self) -> &T {
         &self.transport
+    }
+
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
     }
 
     pub fn disable_interrupts(&mut self) {

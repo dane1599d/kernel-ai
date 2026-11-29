@@ -99,6 +99,9 @@ pub fn static_check() -> Result<(), &'static str> {
         return Err("net-static: kai.test did not resolve to 10.0.2.99");
     }
     log!("net-static: kai.test resolved to 10.0.2.99 through dns=");
+    if crate::virtio::iommu::spike_on() {
+        net::iommu_spike::probe()?;
+    }
     Ok(())
 }
 
