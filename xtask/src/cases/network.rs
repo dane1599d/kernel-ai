@@ -71,14 +71,16 @@ pub(super) const CASES: &[TestCase] = &[
     // The same with a virtio-gpu, confined too, and the kernel console on
     // it: every log line flushes through the GPU with interrupts off, which
     // must reach neither the domain's lock nor the frame allocator (round
-    // 153); net-static counts any call that did.
+    // 153); net-static counts any call that did. The GPU's `-vga none`
+    // frees 00:01.0, so the IOMMU takes it, the card 00:02.0 and the GPU
+    // 00:03.0.
     TestCase {
         name: "iommu-on (gpu console)",
         gpu: true,
         expect: &[
-            "iommu: 00:02.0 kept for the virtio domain",
+            "iommu: 00:01.0 kept for the virtio domain",
+            "iommu: 00:02.0 confined to the virtio domain",
             "iommu: 00:03.0 confined to the virtio domain",
-            "iommu: 00:04.0 confined to the virtio domain",
             "display: virtio-gpu offers ",
             "net-static: 3 of 3 pings to the gateway answered",
             "net-static: the IOMMU logged no event under iommu=on",
@@ -221,6 +223,7 @@ const IOMMU_ON: TestCase = TestCase {
         "does not map in the IOMMU",
         "did not unmap",
         "no unit kept",
+        "no room to note DMA frames",
         "are kept:",
         "stays mapped:",
     ],

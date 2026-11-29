@@ -56,8 +56,8 @@ pub fn in_place_shares() -> u64 {
 }
 
 /// The `dma_alloc` memory the virtio domain holds, for [`KernelHal::share`]
-/// to find without a lock. A region that finds no free entry is shared in
-/// place with a hold of its own, as before.
+/// to find without a lock. Under `iommu=on` an allocation that finds no free
+/// entry fails, so no `dma_alloc` buffer is shared with a hold of its own.
 static HELD: Regions<64> = Regions::new();
 
 /// The bounce slots every wrapper added, shared by all of them: `share` does not
@@ -211,11 +211,18 @@ unsafe impl Hal for KernelHal {
             }
             return (0, NonNull::dangling());
         }
-        if domain::on() {
-            // Noted after the hold, so a share found here is always mapped.
-            if let Some(region) = Region::new(phys, pages as u64) {
-                HELD.add(region);
+        // Noted after the hold, so a share found here is always mapped. Under
+        // `iommu=on` one that cannot be noted is no allocation: its shares
+        // would take holds of their own, and the console's from `log!`.
+        if domain::on() && !Region::new(phys, pages as u64).is_some_and(|region| HELD.add(region)) {
+            log!("virtio: no room to note DMA frames at {phys:#x}; the allocation fails");
+            match domain::release(phys, (pages * PAGE_SIZE) as u64) {
+                Ok(()) => {
+                    let _ = release(phys, pages);
+                }
+                Err(why) => log!("virtio: DMA frames at {phys:#x} are kept: {why}"),
             }
+            return (0, NonNull::dangling());
         }
         (
             phys,
