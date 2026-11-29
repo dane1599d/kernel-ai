@@ -19,8 +19,8 @@
 //!   else, TCG included.
 //!
 //! The TSC is kept only if it calibrates, and then agrees with the HPET within
-//! [`DRIFT_PPM`] between two windows of [`DRIFT_WINDOW_NS`]; otherwise the HPET
-//! stays the clock. After boot it is re-checked against the HPET every
+//! [`DRIFT_PPM`] between two windows of [`DRIFT_WINDOW_NS`], in one of
+//! [`DRIFT_TRIES`] tries; otherwise the HPET stays the clock. After boot it is re-checked against the HPET every
 //! [`RECHECK_NS`] ([`recheck`]): a TSC that changed rate later puts the HPET back
 //! as the clock, unless `clock=tsc` asked for the TSC, which only warns.
 //!
@@ -35,7 +35,7 @@
 use crate::percpu::{self, MAX_CPUS};
 use crate::{log, memory};
 use acpitables::fadt::PM_TIMER_HZ;
-use acpitables::hpet_counter::{Recheck, Verdict};
+use acpitables::hpet_counter::{DRIFT_TRIES, Recheck, Verdict, rate_between, steady_drift};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::structures::paging::PageTableFlags;
@@ -401,6 +401,19 @@ fn measure_over(window_ns: u64) -> u64 {
     (u128::from(ticks) * 1_000_000_000 / u128::from(now - start_ns)) as u64
 }
 
+/// A zero pair ([`zero_pair`]) taken once `window_ns` of reference time has
+/// passed since `from`'s, spinning on the TSC between reads as
+/// [`measure_over`] does.
+fn pair_after(from: (u64, u64), window_ns: u64) -> (u64, u64) {
+    while hpet_nanos().saturating_sub(from.1) < window_ns {
+        let spun = tsc();
+        while tsc().wrapping_sub(spun) < SPIN_TICKS {
+            core::hint::spin_loop();
+        }
+    }
+    zero_pair()
+}
+
 /// Picks the clock (see the module's docs) and logs which, and why. Runs on the
 /// boot CPU before the others start.
 pub fn select_clock(cmdline: &str, virtualbox: bool) {
@@ -446,7 +459,8 @@ pub fn select_clock(cmdline: &str, virtualbox: bool) {
 /// windows in a row agree and, when the hypervisor reports the TSC's rate, match
 /// it; with none in [`WINDOWS`] ([`WINDOWS_UNREPORTED`] with no reported rate)
 /// the HPET stays the clock. A settled rate must
-/// then hold within [`DRIFT_PPM`] between two windows of [`DRIFT_WINDOW_NS`].
+/// then hold within [`DRIFT_PPM`] between two windows of [`DRIFT_WINDOW_NS`], in
+/// one of [`DRIFT_TRIES`] tries.
 fn try_tsc(why: &str) {
     let r = reference();
     let reported_hz = cpufeat::hypervisor_tsc_khz().map(|khz| u64::from(khz) * 1000);
@@ -461,18 +475,28 @@ fn try_tsc(why: &str) {
             // Two windows of DRIFT_WINDOW_NS each, not the 25 ms rate that
             // settled against one: an HPET read's jitter is about 10 ppm of
             // 100 ms but four times that of 25 ms, which put 19 of 345 KVM
-            // boots over DRIFT_PPM on a steady TSC (#1628's review).
-            let base = measure_over(DRIFT_WINDOW_NS);
-            let check = measure_over(DRIFT_WINDOW_NS);
-            let ppm = cpufeat::drift_ppm(base, check);
-            if ppm > DRIFT_PPM {
-                log!(
-                    "clock: the {r}: the TSC settled at {} MHz but then drifted {ppm} ppm against the {r} over {} ms, over {DRIFT_PPM} ({why})",
-                    rate / 1_000_000,
-                    DRIFT_WINDOW_NS / 1_000_000
-                );
-                return;
-            }
+            // boots over DRIFT_PPM on a steady TSC (#1628's review). Each
+            // window's ends are zero pairs, and a try that misses is measured
+            // again, up to DRIFT_TRIES ([`steady_drift`]).
+            let mut check = 0;
+            let drifts = core::iter::from_fn(|| {
+                let start = zero_pair();
+                let middle = pair_after(start, DRIFT_WINDOW_NS);
+                let end = pair_after(middle, DRIFT_WINDOW_NS);
+                check = rate_between(middle, end);
+                Some(cpufeat::drift_ppm(rate_between(start, middle), check))
+            });
+            let (ppm, tries) = match steady_drift(drifts, DRIFT_PPM) {
+                Ok(passed) => passed,
+                Err(least) => {
+                    log!(
+                        "clock: the {r}: the TSC settled at {} MHz but then drifted at least {least} ppm against the {r} over {} ms in {DRIFT_TRIES} tries, over {DRIFT_PPM} ({why})",
+                        rate / 1_000_000,
+                        DRIFT_WINDOW_NS / 1_000_000
+                    );
+                    return;
+                }
+            };
             let mult = (((1_000_000_000u128) << 32) / u128::from(check)) as u64;
             set_zero(0);
             // Last, so a reader that sees the rate also sees the zero points.
@@ -481,7 +505,7 @@ fn try_tsc(why: &str) {
             // The first tick schedules the first re-check.
             RECHECK_DUE.store(0, Ordering::Relaxed);
             log!(
-                "clock: the TSC, {} MHz, settled after {window} windows and within {ppm} ppm of the {r} over {} ms ({why}; hypervisor says {} MHz)",
+                "clock: the TSC, {} MHz, settled after {window} windows and within {ppm} ppm of the {r} over {} ms, try {tries} ({why}; hypervisor says {} MHz)",
                 check / 1_000_000,
                 DRIFT_WINDOW_NS / 1_000_000,
                 reported_hz.map_or(0, |hz| hz / 1_000_000)
