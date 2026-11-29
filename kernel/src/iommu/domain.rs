@@ -13,11 +13,16 @@
 //! with no unit kept refuses every virtio device ([`admit`]).
 //!
 //! The HAL runs from `log!` too, with interrupts off: a virtio-gpu console's
-//! flush shares its command page. So under the domain's lock nothing logs,
-//! takes or frees a frame ([`with`]): table frames are taken before it, a
-//! reserve the hold draws on ([`tables_for`]), and what is to be logged or
-//! freed is done once it is dropped ([`After`]). Without a unit kept, a hold
-//! or release takes no lock at all.
+//! flush shares its command page. That page is `dma_alloc` memory, held for
+//! its lifetime, so the HAL shares it without calling here at all
+//! (`virtio::hal`'s `HELD`): nothing on the log path reaches this lock or
+//! the frame allocator. A call here with interrupts off is counted
+//! ([`interrupts_off`]) and fails `net-static` under `iommu=on`.
+//!
+//! Under the lock nothing logs, takes or frees a frame ([`with`]): table
+//! frames are taken before it, a reserve the hold draws on
+//! ([`tables_for`]), and what is to be logged or freed is done once it is
+//! dropped ([`After`]). Without a unit kept, a hold or release takes no lock.
 //!
 //! Faults are not handled yet: a device's DMA outside the table is blocked
 //! and logged in the event log, which only [`events`] reads. Under QEMU one
@@ -25,7 +30,7 @@
 //! used (the S07-2 decisions row).
 
 use super::{STORE, Unit, release as free, zeroed};
-use crate::{log, memory};
+use crate::{log, memory, threads};
 use acpitables::ivrs::Ivhd;
 use alloc::vec::Vec;
 use amdvi::command::{Command, Pages};
@@ -33,8 +38,9 @@ use amdvi::domain::{Domain, Flush, HoldError, Stuck, tables_for};
 use amdvi::dte::{DeviceEntry, ENTRY_BYTES};
 use amdvi::event::Event;
 use amdvi::pagetable::DmaAlloc;
-use core::sync::atomic::{AtomicBool, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use spin::Mutex;
+use x86_64::instructions::interrupts;
 
 /// The domain every confined virtio device's entry names (1 is pass-through's).
 const VIRTIO_DOMAIN: u16 = 2;
@@ -48,6 +54,11 @@ const RESERVE: usize = LEVELS as usize - 1;
 static ASKED: AtomicBool = AtomicBool::new(false);
 /// A unit is kept: set once, after [`KEPT`] is.
 static ON: AtomicBool = AtomicBool::new(false);
+/// Calls that reached the lock or the frame allocator with interrupts off
+/// once threads ran: the log path, which must never.
+static INTERRUPTS_OFF: AtomicU64 = AtomicU64::new(0);
+/// How many times a hold tops up the reserve before it maps with what it has.
+const TOP_UPS: usize = 3;
 
 /// The unit kept for confinement and its one domain.
 struct Kept {
@@ -68,13 +79,30 @@ unsafe impl Send for Kept {}
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
-/// Runs `f` under the lock, with interrupts off, as the log path that
-/// reaches the HAL runs: so an interrupt on this CPU never spins on a lock
-/// this CPU holds. In `f` nothing logs, nor takes or frees a frame through
-/// `memory::with` (which wants interrupts on, and whose holder may wait on
-/// this CPU's TLB shootdown): only the heap's own lock nests inside.
+/// Counts a call made with interrupts off once threads run: none should be.
+fn note_interrupts() {
+    if threads::running() && !interrupts::are_enabled() {
+        INTERRUPTS_OFF.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// How many calls reached the domain's lock or its frames with interrupts
+/// off (the log path) since boot: 0 unless the HAL's lock-free share broke.
+pub fn interrupts_off() -> u64 {
+    INTERRUPTS_OFF.load(Ordering::Relaxed)
+}
+
+/// Runs `f` under the lock, never preempted, as the HAL's pool is. Every
+/// caller runs with interrupts on (the log path never gets here), and no
+/// interrupt handler takes the lock. In `f` nothing logs, nor takes or
+/// frees a frame through `memory::with`, whose holder may wait on this
+/// CPU's TLB shootdown; only the heap's lock nests inside.
 fn with<R>(f: impl FnOnce(&mut Option<Kept>) -> R) -> R {
-    x86_64::instructions::interrupts::without_interrupts(|| f(&mut KEPT.lock()))
+    note_interrupts();
+    threads::preempt_disable();
+    let result = f(&mut KEPT.lock());
+    threads::preempt_enable();
+    result
 }
 
 /// What a call under the lock left for after it: a wait that did not
@@ -89,6 +117,10 @@ struct After {
 impl After {
     /// Logs and frees, once the lock is dropped.
     fn finish(self) {
+        debug_assert!(
+            self.free.is_empty() || !threads::running() || interrupts::are_enabled(),
+            "iommu: tables freed with interrupts off"
+        );
         if let Some(why) = self.flush {
             log!("iommu: an invalidation of the virtio domain did not complete: {why}");
         }
@@ -173,6 +205,10 @@ pub(super) fn ask() {
 
 /// `n` zeroed frames, or as many as memory had.
 fn frames(n: usize) -> Vec<u64> {
+    debug_assert!(
+        n == 0 || !threads::running() || interrupts::are_enabled(),
+        "iommu: table frames taken with interrupts off"
+    );
     (0..n).map_while(|_| zeroed(1)).collect()
 }
 
@@ -285,47 +321,61 @@ pub fn hold(phys: u64, bytes: u64) -> Result<(), Unheld> {
     if !on() {
         return Ok(());
     }
-    // The frames this hold may map with, beyond the reserve's, taken now.
+    // The reserve must hold what this hold may map with. Checked under the
+    // lock that maps, topped up outside it, and checked again: another hold
+    // may have drawn on it meanwhile.
     let want = tables_for(phys, bytes, LEVELS);
-    let have = with(|kept| kept.as_ref().map_or(0, |k| k.reserve.len()));
-    let fresh = frames(want.saturating_sub(have));
+    let mut fresh = Vec::new();
     let mut after = After::default();
-    let result = with(|kept| {
-        let Some(kept) = kept.as_mut() else {
-            after.free = fresh;
-            return Ok(());
-        };
-        kept.reserve.extend(fresh);
-        let mut waits = Waits {
-            unit: &mut kept.unit,
-            waits: &mut kept.waits,
-            failed: None,
-        };
-        let mut frames = Frames {
-            reserve: &mut kept.reserve,
-        };
-        let result = match kept.domain.hold(&mut frames, &mut waits, phys, bytes) {
-            Ok(held) => {
-                // Mapped whatever the wait said: an IOMMU that kept a
-                // not-present copy may fault the device's first access.
-                if !held.flushed {
-                    after.note = Some("the invalidation after a map did not complete");
+    let mut top_ups = 0;
+    let result = loop {
+        let step = with(|kept| {
+            let Some(kept) = kept.as_mut() else {
+                after.free.append(&mut fresh);
+                return Ok(Ok(()));
+            };
+            kept.reserve.append(&mut fresh);
+            if kept.reserve.len() < want && top_ups < TOP_UPS {
+                return Err(want - kept.reserve.len());
+            }
+            let mut waits = Waits {
+                unit: &mut kept.unit,
+                waits: &mut kept.waits,
+                failed: None,
+            };
+            let mut frames = Frames {
+                reserve: &mut kept.reserve,
+            };
+            let result = match kept.domain.hold(&mut frames, &mut waits, phys, bytes) {
+                Ok(held) => {
+                    // Mapped whatever the wait said: an IOMMU that kept a
+                    // not-present copy may fault the device's first access.
+                    if !held.flushed {
+                        after.note = Some("the invalidation after a map did not complete");
+                    }
+                    after.free = held.free;
+                    Ok(())
                 }
-                after.free = held.free;
-                Ok(())
+                Err(HoldError::NoMemory { free }) => {
+                    after.free = free;
+                    Err(Unheld::Unmapped)
+                }
+                Err(HoldError::Stuck) => Err(Unheld::Kept),
+            };
+            after.flush = waits.failed;
+            while kept.reserve.len() > RESERVE.max(want) {
+                after.free.extend(kept.reserve.pop());
             }
-            Err(HoldError::NoMemory { free }) => {
-                after.free = free;
-                Err(Unheld::Unmapped)
+            Ok(result)
+        });
+        match step {
+            Ok(result) => break result,
+            Err(short) => {
+                top_ups += 1;
+                fresh = frames(short);
             }
-            Err(HoldError::Stuck) => Err(Unheld::Kept),
-        };
-        after.flush = waits.failed;
-        while kept.reserve.len() > RESERVE {
-            after.free.extend(kept.reserve.pop());
         }
-        result
-    });
+    };
     after.finish();
     result
 }

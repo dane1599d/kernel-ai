@@ -20,10 +20,17 @@
 //! shared in place until `unshare`. Memory the domain could not unmap is
 //! never freed. Mapping a buffer shared in place can need a table frame;
 //! without one, a buffer that fits a slot is bounced instead.
+//!
+//! A buffer shared in place inside `dma_alloc` memory, which the domain
+//! holds until `dma_dealloc`, takes no hold of its own, and so no lock
+//! ([`HELD`]): the virtio-gpu console's flush shares its command page from
+//! `log!`, with interrupts off, where nothing may reach the domain's lock or
+//! the frame allocator (round 153).
 
 use crate::iommu::domain;
 use crate::{log, memory, threads};
 use alloc::vec::Vec;
+use amdvi::regions::{Region, Regions};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 use mm::bounce::{BouncePool, SLOT_BYTES};
@@ -47,6 +54,11 @@ static IN_PLACE: AtomicU64 = AtomicU64::new(0);
 pub fn in_place_shares() -> u64 {
     IN_PLACE.load(Ordering::Relaxed)
 }
+
+/// The `dma_alloc` memory the virtio domain holds, for [`KernelHal::share`]
+/// to find without a lock. A region that finds no free entry is shared in
+/// place with a hold of its own, as before.
+static HELD: Regions<64> = Regions::new();
 
 /// The bounce slots every wrapper added, shared by all of them: `share` does not
 /// know which device it shares for.
@@ -199,6 +211,12 @@ unsafe impl Hal for KernelHal {
             }
             return (0, NonNull::dangling());
         }
+        if domain::on() {
+            // Noted after the hold, so a share found here is always mapped.
+            if let Some(region) = Region::new(phys, pages as u64) {
+                HELD.add(region);
+            }
+        }
         (
             phys,
             NonNull::new(virt).expect("direct-map address is not null"),
@@ -206,6 +224,10 @@ unsafe impl Hal for KernelHal {
     }
 
     unsafe fn dma_dealloc(phys: PhysAddr, _virt: NonNull<u8>, pages: usize) -> i32 {
+        // Dropped before the unmap, so no share finds it once it may go.
+        if let Some(region) = Region::new(phys, pages as u64) {
+            HELD.remove(region);
+        }
         if let Err(why) = domain::release(phys, (pages * PAGE_SIZE) as u64) {
             // The device may still reach them: kept, never reused.
             log!("virtio: DMA frames at {phys:#x} are kept: {why}");
@@ -226,6 +248,10 @@ unsafe impl Hal for KernelHal {
     unsafe fn share(buffer: NonNull<[u8]>, _direction: BufferDirection) -> PhysAddr {
         let len = buffer.len();
         if let Some(phys) = in_place(buffer) {
+            if HELD.covers(phys, len as u64) {
+                IN_PLACE.fetch_add(1, Ordering::Relaxed);
+                return phys;
+            }
             if domain::hold(phys, len as u64).is_ok() {
                 IN_PLACE.fetch_add(1, Ordering::Relaxed);
                 return phys;
@@ -259,6 +285,9 @@ unsafe impl Hal for KernelHal {
         // The same buffer gets the same answer as in `share`: used in place, there
         // is nothing to copy back or free.
         if in_place(buffer) == Some(phys) {
+            if HELD.covers(phys, buffer.len() as u64) {
+                return;
+            }
             if let Err(why) = domain::release(phys, buffer.len() as u64) {
                 log!("virtio: a buffer at {phys:#x} shared in place stays mapped: {why}");
             }

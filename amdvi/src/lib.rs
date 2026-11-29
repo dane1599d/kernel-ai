@@ -13,6 +13,8 @@
 //!   table only after a completed flush, and who is confined in it.
 //! - [`refs`]: how many shares hold each page mapped, so a page two
 //!   buffers share stays mapped until both are done.
+//! - [`regions`]: the memory the domain holds for good, found without a
+//!   lock.
 //! - [`regs`]: the MMIO registers the command buffer and event log need
 //!   (section 3.3).
 //!
@@ -32,6 +34,7 @@ pub mod dte;
 pub mod event;
 pub mod pagetable;
 pub mod refs;
+pub mod regions;
 pub mod regs;
 
 /// Bits `lo..=hi` of `value`, shifted down.

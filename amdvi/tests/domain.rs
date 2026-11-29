@@ -173,7 +173,7 @@ fn a_release_whose_unmap_fails_keeps_the_memory() {
 /// 1 GiB and 512 GiB region the range touches.
 #[test]
 fn a_hold_needs_at_most_one_table_per_region_it_touches() {
-    assert_eq!(tables_for(0x20_0000, 0, 4), 0);
+    assert_eq!(tables_for(0x20_0000, 0, 4), 3);
     assert_eq!(tables_for(0x20_0000, 4096, 4), 3);
     // 512 KiB inside one 2 MiB region, and across a 2 MiB line.
     assert_eq!(tables_for(0x20_0000, 512 * 1024, 4), 3);

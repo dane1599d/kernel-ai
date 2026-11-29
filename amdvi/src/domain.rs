@@ -196,10 +196,8 @@ impl Domain {
 /// table of `levels` levels: one per 2 MiB, 1 GiB, ... region it touches,
 /// below the root. The kernel takes that many frames before its lock.
 pub fn tables_for(phys: u64, bytes: u64, levels: u8) -> usize {
-    if bytes == 0 {
-        return 0;
-    }
-    let last = phys.saturating_add(bytes - 1);
+    // A hold of 0 bytes maps one page, as refs::pages counts it.
+    let last = phys.saturating_add(bytes.max(1) - 1);
     (1..u32::from(levels))
         .map(|level| {
             let shift = 12 + 9 * level;

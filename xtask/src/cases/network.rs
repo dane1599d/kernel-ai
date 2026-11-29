@@ -64,6 +64,25 @@ pub(super) const CASES: &[TestCase] = &[
             "entropy: virtio-rng mixed in",
             "net-static: 3 of 3 pings to the gateway answered",
             "net-static: the IOMMU logged no event under iommu=on",
+            "net-static: no IOMMU domain call had interrupts off",
+        ],
+        ..IOMMU_ON
+    },
+    // The same with a virtio-gpu, confined too, and the kernel console on
+    // it: every log line flushes through the GPU with interrupts off, which
+    // must reach neither the domain's lock nor the frame allocator (round
+    // 153); net-static counts any call that did.
+    TestCase {
+        name: "iommu-on (gpu console)",
+        gpu: true,
+        expect: &[
+            "iommu: 00:02.0 kept for the virtio domain",
+            "iommu: 00:03.0 confined to the virtio domain",
+            "iommu: 00:04.0 confined to the virtio domain",
+            "display: virtio-gpu offers ",
+            "net-static: 3 of 3 pings to the gateway answered",
+            "net-static: the IOMMU logged no event under iommu=on",
+            "net-static: no IOMMU domain call had interrupts off",
         ],
         ..IOMMU_ON
     },
@@ -187,6 +206,7 @@ const IOMMU_ON: TestCase = TestCase {
         "net-static: 3 of 3 pings to the gateway answered",
         "net-static: kai.test resolved to 10.0.2.99 through dns=",
         "net-static: the IOMMU logged no event under iommu=on",
+        "net-static: no IOMMU domain call had interrupts off",
     ],
     forbid: &[
         "pkg: FAIL",
