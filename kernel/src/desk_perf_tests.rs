@@ -131,6 +131,23 @@ fn start_hogs() -> Result<Vec<u64>, &'static str> {
     Ok(hogs)
 }
 
+/// Logs each of `hogs` (`hog-1` first) no longer running `when`: one that
+/// exited (a `work` given arguments it refuses exits 3) leaves (f) measured
+/// with less load than it names, and the case forbids the line.
+fn check_hogs(hogs: &[u64], when: &str) {
+    use process::State;
+    for (i, &pid) in hogs.iter().enumerate() {
+        let running = process::with_table(|table| {
+            table
+                .iter()
+                .any(|p| p.pid == pid && matches!(p.state, State::Starting | State::Running))
+        });
+        if !running {
+            log!("desk-perf: (f) hog-{} exited {when}", i + 1);
+        }
+    }
+}
+
 /// Kills the hogs and waits, up to [`REAP_MS`], until each is gone from the
 /// process table: a hog still exiting holds its name, so `hog-<i>` cannot be
 /// started again until then (Busy).
@@ -304,8 +321,10 @@ fn keys() -> Result<Vec<u8>, &'static str> {
 fn loaded_drag(gated: bool) -> impl FnMut() -> Result<Vec<u8>, &'static str> {
     move || {
         let hogs = start_hogs()?;
+        check_hogs(&hogs, "before the scene started");
         threads::sleep_ms(500);
         let loaded = perf("perf drag");
+        check_hogs(&hogs, "before the scene ended");
         if let Err(error) = stop_hogs(&hogs) {
             if gated {
                 return Err(error);

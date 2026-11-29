@@ -331,10 +331,9 @@ mod tests {
             None
         );
         let firsts: Vec<u64> = sizes.iter().step_by(CALIBRATION_RUNS).copied().collect();
-        // 200 to 12,800, then the cap at 16,384.
-        let doubling = (0..7).map(|k| CALIBRATION_ITERS << k);
-        let expected: Vec<u64> = doubling.chain([MAX_CALIBRATION_ITERS]).collect();
-        assert_eq!(firsts, expected);
+        // 200 doubling to 12,800, then the cap at 16,384, written out as the
+        // second clock's are, so a change to either constant shows here.
+        assert_eq!(firsts, [200, 400, 800, 1_600, 3_200, 6_400, 12_800, 16_384]);
         assert_eq!(sizes.len(), firsts.len() * CALIBRATION_RUNS);
     }
 
