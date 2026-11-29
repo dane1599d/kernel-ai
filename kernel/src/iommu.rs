@@ -83,15 +83,19 @@ pub fn init(platform: &acpitables::Platform, cmdline: &str) {
                     unit.base,
                     ns / 1000
                 );
+                // QEMU's amd-iommu: its ID, and a hypervisor under it (#1726
+                // has the sturdier check, which waits for review).
+                let qemu = super::pci::ids(platform, id) == Some(amdvi::event::QEMU_AMD_IOMMU)
+                    && cpufeat::Features::detect().hypervisor;
                 if said("iommu=check") {
-                    let ids = super::pci::ids(platform, id);
-                    check(&mut on, id, ids == Some(amdvi::event::QEMU_AMD_IOMMU));
+                    check(&mut on, id, qemu);
                 }
                 if spike && SPIKE.lock().is_none() {
                     *SPIKE.lock() = Some(Spike {
                         unit: on,
                         domain: None,
                         bounce: Vec::new(),
+                        qemu,
                     });
                     log!("iommu-spike: the unit is kept for one confined device");
                 }
@@ -450,6 +454,8 @@ struct Spike {
     /// Every run of bounce slots so far, physical, in pages: mapped into the
     /// domain when it is made, and each later one as it comes.
     bounce: Vec<(u64, u64)>,
+    /// Whether the unit is QEMU's `amd-iommu`, whose events carry no address.
+    qemu: bool,
 }
 
 // SAFETY: the unit's registers and memory are reached only under SPIKE's lock.
@@ -590,11 +596,26 @@ pub fn fault_for(address: u64) -> Result<Vec<Event>, &'static str> {
             let spike = guard.as_ref().ok_or("iommu: no unit kept")?;
             let (device, _) = spike.domain.as_ref().ok_or("iommu: no device confined")?;
             seen.extend(spike.unit.events()?);
-            let hit = seen.iter().any(|e| {
-                matches!(e, Event::IoPageFault { device: d, address: a, .. }
-                    if d == device && a & !(PAGE - 1) == address & !(PAGE - 1))
+            // QEMU through 11.0.5 logs the address as 0 (amdvi::event::names):
+            // there the fault is judged on the device and the code alone.
+            let hit = seen.iter().find_map(|e| match e {
+                Event::IoPageFault {
+                    device: d,
+                    address: a,
+                    ..
+                } if d == device
+                    && amdvi::event::names(a & !(PAGE - 1), address & !(PAGE - 1), spike.qemu) =>
+                {
+                    Some(*a)
+                }
+                _ => None,
             });
-            if hit {
+            if let Some(logged) = hit {
+                if logged & !(PAGE - 1) != address & !(PAGE - 1) {
+                    log!(
+                        "iommu-spike: note: QEMU leaves event addresses 0, so the IOVA is not checked"
+                    );
+                }
                 return Ok(seen);
             }
         }
