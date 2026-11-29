@@ -5,7 +5,7 @@
 //! and the i6300esb watchdog.
 
 use super::hal::{DEVICE, KernelHal};
-use super::split::{self, SplitTransport};
+use super::split::{Notify, SplitTransport};
 use crate::devices::{Outcome, error};
 use crate::{log, memory};
 use alloc::boxed::Box;
@@ -140,11 +140,11 @@ pub struct Found {
     /// A network card was there, but its transport could not be set up.
     pub net_failed: bool,
     /// Every block device, in bus order.
-    pub disks: Vec<PciTransport>,
+    pub disks: Vec<SplitTransport>,
     /// The first virtio-gpu; any other is left alone.
     pub gpu: Option<SplitTransport>,
     /// The first virtio-rng, for ENTROPY; any other is left alone.
-    pub rng: Option<PciTransport>,
+    pub rng: Option<SplitTransport>,
     /// Every NVMe controller, in bus order.
     pub nvme: Vec<crate::nvme::Function>,
     /// Every xHCI controller, in bus order.
@@ -235,7 +235,7 @@ fn bind(
     if driver == "i6300esb" {
         let config = access.address(at.bus, at.device, at.function, 0);
         // The watchdog does no DMA: memory decoding alone.
-        let bound = memory_bar0(root, at, false).and_then(|(bar, bar_len)| {
+        let bound = memory_bar0(root, access, at, false).and_then(|(bar, bar_len)| {
             let config = config.ok_or("its configuration space is not mapped")?;
             let state = crate::watchdog::bind(config, bar, bar_len)?;
             Ok((bar, state))
@@ -252,7 +252,7 @@ fn bind(
         });
     }
     if matches!(driver, "nvme" | "xhci") {
-        return match memory_bar0(root, at, true) {
+        return match memory_bar0(root, access, at, true) {
             Ok((bar, bar_len)) => {
                 log!(
                     "pci: {driver} at {at}, BAR0 {bar:#x} ({} KiB)",
@@ -325,45 +325,85 @@ fn bind(
     // Firmware assigned the BARs; make sure the device decodes them and may DMA.
     let (_, command) = root.get_status_command(at);
     root.set_command(at, command | Command::MEMORY_SPACE | Command::BUS_MASTER);
-    let Ok(transport) = PciTransport::new::<KernelHal, _>(root, at) else {
-        log!("pci: {driver} at {at}: transport setup failed");
-        found.net_failed |= kind == DeviceType::Network;
-        return Some(Outcome::Failed(error::TRANSPORT));
-    };
-    let split = match kind {
-        DeviceType::Network => split_transport(root, access, at, transport).map(|mut split| {
-            match enable_msix(root, access, at, crate::net::on_interrupt) {
-                Ok(vector) => {
-                    split.route_queue(crate::net::RECEIVE_QUEUE, 0);
-                    found.net_vector = Some(vector);
-                }
-                Err(why) => log!("pci: {driver} at {at}: {why}; polled"),
-            }
-            split
-        }),
-        DeviceType::GPU => split_transport(root, access, at, transport),
-        DeviceType::EntropySource => {
-            found.rng = Some(transport);
-            return Some(Outcome::Running(None));
-        }
-        _ => {
-            found.disks.push(transport);
-            return Some(Outcome::Running(None));
-        }
-    };
-    match (kind, split) {
-        (DeviceType::Network, Ok(transport)) => {
-            found.net = Some(transport);
-            return Some(Outcome::Running(found.net_vector));
-        }
-        (_, Ok(transport)) => found.gpu = Some(transport),
-        (kind, Err(message)) => {
+    let mut transport = match virtio_transport(root, access, at, kind) {
+        Ok(transport) => transport,
+        Err(message) => {
             log!("pci: {driver} at {at}: {message}");
             found.net_failed |= kind == DeviceType::Network;
             return Some(Outcome::Failed(error::TRANSPORT));
         }
+    };
+    match kind {
+        DeviceType::Network => {
+            match enable_msix(root, access, at, crate::net::on_interrupt) {
+                Ok(vector) => {
+                    transport.route_queue(crate::net::RECEIVE_QUEUE, 0);
+                    found.net_vector = Some(vector);
+                }
+                Err(why) => log!("pci: {driver} at {at}: {why}; polled"),
+            }
+            found.net = Some(transport);
+            return Some(Outcome::Running(found.net_vector));
+        }
+        DeviceType::GPU => found.gpu = Some(transport),
+        DeviceType::EntropySource => found.rng = Some(transport),
+        _ => found.disks.push(transport),
     }
     Some(Outcome::Running(None))
+}
+
+/// The most of a notify region mapped: far more than QEMU uses, a page per queue
+/// for the few queues a driver here sets up.
+const NOTIFY_MAP_BYTES: u64 = 64 * 1024;
+
+/// The transport of a virtio function, once its capabilities and its queues'
+/// notify offsets are checked: virtio-drivers' own `PciTransport::new` and
+/// notify trust them (bug hunt 7, H7-1 to H7-3). A transport refused after it
+/// was made is dropped with a bounded reset (H7-4).
+fn virtio_transport(
+    root: &mut PciRoot<EcamAccess>,
+    access: &EcamAccess,
+    at: DeviceFunction,
+    kind: DeviceType,
+) -> Result<SplitTransport, &'static str> {
+    use pci::virtio::{self, COMMON_CFG_BYTES, CapError};
+    let address = pci::PciAddress::new(0, at.bus, at.device, at.function);
+    let layout = virtio::layout(access, address, |bar| memory_bar(root, access, at, bar)).map_err(
+        |error| match error {
+            CapError::Loops => "its capability list loops",
+            CapError::TooHigh(_) => "a virtio capability runs past the configuration header",
+            CapError::NoBar(_) => "a virtio structure is not in a memory BAR",
+            CapError::OutsideBar(_) => "a virtio structure lies outside its BAR",
+            CapError::Missing(_) => "a virtio structure is missing",
+        },
+    )?;
+    // virtio-drivers maps each, and panics on one past what the CPU addresses.
+    if !layout
+        .regions
+        .iter()
+        .all(|r| memory::addressable(r.phys, r.len))
+    {
+        return Err("a virtio structure lies past what the CPU can address");
+    }
+    let common = memory::map_physical(layout.common.phys, COMMON_CFG_BYTES, DEVICE)?;
+    let len = layout.notify.len.min(NOTIFY_MAP_BYTES);
+    let notify = Notify {
+        base: memory::map_physical(layout.notify.phys, len, DEVICE)?,
+        len,
+        multiplier: layout.multiplier,
+    };
+    let inner =
+        PciTransport::new::<KernelHal, _>(root, at).map_err(|_| "transport setup failed")?;
+    let mut transport = SplitTransport::new(inner, common, notify, *access, at);
+    // The net and GPU drivers set up two queues, blk and rng one.
+    let queues = match kind {
+        DeviceType::Network | DeviceType::GPU => 2,
+        _ => 1,
+    };
+    if !transport.notify_offsets_fit(queues) {
+        return Err("a queue's notify offset lies outside its notify region");
+    }
+    Ok(transport)
 }
 
 /// Gives the function's first MSI-X entry a vector of its own, delivered to the
@@ -378,7 +418,7 @@ fn enable_msix(
     use pci::msix::{self, ENTRY_BYTES};
     let address = pci::PciAddress::new(0, function.bus, function.device, function.function);
     let msix = msix::msix(access, address).ok_or("no MSI-X")?;
-    let (base, size) = memory_bar(root, function, msix.table_bar)
+    let (base, size) = memory_bar(root, access, function, msix.table_bar)
         .ok_or("its MSI-X table is not in a memory BAR")?;
     // The table's offset is the device's to give: keep it inside the BAR.
     let entry = pci::bar_range(base, size, u64::from(msix.table_offset), ENTRY_BYTES)
@@ -413,37 +453,19 @@ fn enable_msix(
     Ok(vector)
 }
 
-/// A transport with its queue addresses written in halves (the network card's
-/// and the GPU's).
-fn split_transport(
-    root: &mut PciRoot<EcamAccess>,
-    access: &EcamAccess,
-    function: DeviceFunction,
-    transport: PciTransport,
-) -> Result<SplitTransport, &'static str> {
-    let (bar, offset) =
-        split::common_cfg(access, function).ok_or("no common configuration found")?;
-    let (base, size) =
-        memory_bar(root, function, bar).ok_or("its common configuration is not in a memory BAR")?;
-    // The offset is the device's to give: keep it inside the BAR.
-    let phys = pci::bar_range(base, size, offset, split::COMMON_CFG_BYTES)
-        .ok_or("its common configuration lies outside its BAR")?;
-    let common = memory::map_physical(phys, split::COMMON_CFG_BYTES, DEVICE)?;
-    Ok(SplitTransport::new(transport, common))
-}
-
 /// BAR0 of a function being bound (an NVMe or xHCI controller, the
 /// watchdog), with memory decoding turned on, and bus mastering too for one
 /// that does DMA (`dma`).
 fn memory_bar0(
     root: &mut PciRoot<EcamAccess>,
+    access: &EcamAccess,
     function: DeviceFunction,
     dma: bool,
 ) -> Result<(u64, u64), &'static str> {
     let (_, command) = root.get_status_command(function);
     // Sizing a BAR rewrites it: keep decoding off meanwhile.
     root.set_command(function, command - Command::MEMORY_SPACE);
-    let bar = memory_bar(root, function, 0);
+    let bar = memory_bar(root, access, function, 0);
     let master = if dma {
         Command::BUS_MASTER
     } else {
@@ -456,13 +478,16 @@ fn memory_bar0(
 /// Memory BAR `index` (0-5) of `function`: its address and size, as firmware
 /// assigned them. Sizing rewrites the BAR (`bar_info` turns decoding off
 /// meanwhile), so this is only for a function being bound, before its driver
-/// starts.
+/// starts. A 64-bit BAR at 5, or the upper half of a 64-bit one, is refused
+/// before `bar_info`, which would leave it all-ones and decoding off (H7-5).
 fn memory_bar(
     root: &mut PciRoot<EcamAccess>,
+    access: &EcamAccess,
     function: DeviceFunction,
     index: u8,
 ) -> Option<(u64, u64)> {
-    if index > 5 {
+    let bars = core::array::from_fn(|i| access.read_word(function, 0x10 + 4 * i as u8));
+    if !pci::sizable_bar(&bars, index) {
         return None;
     }
     match root.bar_info(function, index) {

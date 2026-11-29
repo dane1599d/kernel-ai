@@ -7,6 +7,7 @@
 //! a length that is not a whole number of sectors. The disks go to `block`.
 
 use super::hal::{self, KernelHal};
+use super::split::SplitTransport;
 use crate::{block, log, memory};
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -16,7 +17,6 @@ use mm::bounce::{SLOT_BYTES, queue_slots};
 use mm::dma::{self, ReadError, SECTOR};
 use virtio_drivers::device::blk::VirtIOBlk;
 use virtio_drivers::transport::Transport;
-use virtio_drivers::transport::pci::PciTransport;
 
 /// One disk's staging buffer, and so the most one read moves: 512 KiB.
 pub const STAGING_BYTES: usize = 512 * 1024;
@@ -44,7 +44,7 @@ const DESCRIPTOR_BYTES: u64 = 16;
 const _: () =
     assert!(ID_LEN as u64 <= SLOT_BYTES && REQUEST_BUFFERS * DESCRIPTOR_BYTES <= SLOT_BYTES);
 
-type Device = VirtIOBlk<KernelHal, PciTransport>;
+type Device = VirtIOBlk<KernelHal, SplitTransport>;
 
 pub struct Disk {
     device: Device,
@@ -66,7 +66,7 @@ pub struct Disk {
 unsafe impl Send for Disk {}
 
 impl Disk {
-    fn new(mut transport: PciTransport) -> Result<Disk, &'static str> {
+    fn new(mut transport: SplitTransport) -> Result<Disk, &'static str> {
         let features = transport.read_device_features();
         let flush = features & F_FLUSH != 0;
         let block = match features & F_BLK_SIZE != 0 {
@@ -223,7 +223,7 @@ impl block::Device for Disk {
 }
 
 /// Sets up each block device the probe found and hands it to `block`.
-pub fn init(transports: Vec<PciTransport>) {
+pub fn init(transports: Vec<SplitTransport>) {
     for transport in transports {
         match Disk::new(transport) {
             Ok(disk) => block::register(Box::new(disk)),
