@@ -683,3 +683,59 @@ fn the_current_contents_say_blank_gpt_or_what_else() {
     apply(&over, &mut running.disk.clone(), &mut luks).unwrap();
     installed(&luks.cut(), &over, &running);
 }
+
+/// Reads a volume's sectors for `espfat`, read-only.
+struct Fat<'a>(&'a mut Mem);
+
+impl espfat::Disk for Fat<'_> {
+    fn read(&mut self, lba: u64, out: &mut [u8; S]) -> Result<(), espfat::IoError> {
+        installer::Disk::read(self.0, lba, out).map_err(|_| espfat::IoError)
+    }
+
+    fn write(&mut self, _: u64, _: &[u8; S]) -> Result<(), espfat::IoError> {
+        Err(espfat::IoError)
+    }
+
+    fn flush(&mut self) -> Result<(), espfat::IoError> {
+        Ok(())
+    }
+}
+
+/// The `release_seq` the `boot/slot` of the volume at `first` names, as R's
+/// rebuild reads it (kernel/src/slot_volume.rs).
+fn slot_release(disk: &mut Mem, first: u64, sectors: u64) -> Option<u32> {
+    let mut volume = espfat::Volume::open(Fat(disk), first, sectors).ok()?;
+    let record = volume.read_file("boot/slot", 4096).ok()?;
+    let text = std::str::from_utf8(&record).ok()?;
+    Some(bootslot::slotfile::parse(text)?.release_seq)
+}
+
+/// Bug hunt 7, H7-14: an installed disk's first R boot labels kai-a with the
+/// release kai-a holds, the committed slot's, not kai-r's; and the cleared
+/// kai-b is Unbootable, not a trial.
+#[test]
+fn an_installed_disks_first_r_boot_labels_kai_a_with_its_own_release() {
+    let mut running = Running::new(7, KAI_B_TYPE);
+    // R from an older committed release than the slot it installs: R's own
+    // release is the rebuild's floor.
+    let r = running.table.partitions[1].first;
+    fat32(&mut running.disk, r, 8, Some(3));
+    let mut disk = Mem::new(disk_sectors());
+    let plan = install(&mut disk, &running, "first-r");
+    let mut release =
+        |n: usize| slot_release(&mut disk, plan.parts[n].first, plan.parts[n].sectors());
+    let (r, a, b) = (release(1), release(2), release(3));
+    assert_eq!(r, Some(3));
+    assert_eq!(a, Some(running.committed.release_seq));
+    assert_eq!(b, None, "kai-b is cleared");
+    let mut nv = bootslot::Nv::default();
+    assert_eq!(bootslot::rebuild(&mut nv, a, b, 3), Some(bootslot::Slot::A));
+    let slot = |s| *nv.record.slot(s);
+    assert_eq!(
+        slot(bootslot::Slot::A).release_seq,
+        running.committed.release_seq
+    );
+    assert_eq!(slot(bootslot::Slot::A).tries, bootslot::TRIES);
+    assert_eq!(slot(bootslot::Slot::B).reason, bootslot::Reason::Unbootable);
+    assert_eq!(nv.record.min_release_seq, 0);
+}

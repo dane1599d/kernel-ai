@@ -18,4 +18,5 @@ kaifs = { path = "../kaifs", default-features = false }
 sha2 = { version = "0.11.1", default-features = false }
 
 [dev-dependencies]
+bootslot = { path = "../bootslot" }
 kaifs = { path = "../kaifs" }

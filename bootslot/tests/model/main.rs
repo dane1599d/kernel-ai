@@ -65,7 +65,7 @@ use bootslot::{
 };
 use starts::starts;
 use std::time::{Duration, Instant};
-use walk::{Walk, budget};
+use walk::{Disk, Walk, budget};
 
 /// Boots in each sequence.
 const DEPTH: u8 = 10;
@@ -91,10 +91,43 @@ fn every_sequence_of_ten_boots_keeps_the_floors_and_the_rule() {
     assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
 }
 
+/// R's no-record boot over the disks it may find (bug hunt 7, H7-14): the
+/// slots' releases differing either way, one record or both missing, and a
+/// slot below R's own release. Every sequence from no record keeps the rule,
+/// and a disk with a slot to boot reaches a commit.
+#[test]
+fn r_rebuilds_from_any_disk_and_every_sequence_keeps_the_rule() {
+    let disks = [
+        (Some(1), Some(2), 1),
+        (Some(2), Some(1), 1),
+        (Some(1), None, 1),
+        (None, Some(1), 1),
+        (None, None, 1),
+        (Some(1), Some(2), 2),
+        (Some(1), None, 2),
+    ];
+    let starts: Vec<_> = starts()
+        .into_iter()
+        .filter(|s| s.record.is_none())
+        .collect();
+    for (a, b, floor) in disks {
+        let disk = Disk { a, b, floor };
+        let mut walk = Walk::on(kernel::REAL, disk);
+        walk.run(&starts, DEPTH);
+        let bootable = a.is_some_and(|a| a >= floor) || b.is_some_and(|b| b >= floor);
+        let committed = walk
+            .parent
+            .keys()
+            .filter_map(|s| s.record.as_ref().map(walk::unkey))
+            .any(|r| r.slot(Slot::A).successful || r.slot(Slot::B).successful);
+        assert_eq!(committed, bootable, "{disk:?}");
+    }
+}
+
 /// The walk's size, from its own run.
 const STARTS: usize = 4_883;
-const STATES: usize = 426_586;
-const TRANSITIONS: u64 = 2_851_033;
+const STATES: usize = 596_176;
+const TRANSITIONS: u64 = 3_863_000;
 
 /// [`budget`]'s bound is reached: a trial of 3 tries that comes up and is
 /// reset, then dies before *up*, three times over, boots 5 times before R

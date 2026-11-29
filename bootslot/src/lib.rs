@@ -15,8 +15,11 @@
 
 pub mod glue;
 pub mod pending;
+mod rebuild;
 pub mod slotfile;
 pub mod window;
+
+pub use rebuild::{install, rebuild};
 
 /// The record's magic and version.
 pub const MAGIC: &[u8; 4] = b"KAB1";
@@ -259,12 +262,12 @@ pub fn read(found: Option<&[u8]>) -> Result<Option<Record>, Undecodable> {
 pub enum Start {
     /// R with a record: [`r_boots`].
     RBoots(Record),
-    /// R with none: [`install`].
+    /// R with none: [`rebuild`], from kai-a's and kai-b's `boot/slot`.
     Install,
     /// A system slot with its record: *up*, then probation.
     Slot(Record),
     /// A system slot with no record (NVRAM lost it, the one-shot survived):
-    /// nothing is written, so R, booting next, still installs. *Up* on an
+    /// nothing is written, so R, booting next, still rebuilds. *Up* on an
     /// empty record would write one with no floors, armed nowhere.
     NoRecord,
 }
@@ -642,7 +645,7 @@ pub fn r_boots(nv: &mut Nv) -> InR {
     // Read once: the boot that ended here came up, or it did not.
     let came_up = core::mem::take(&mut nv.record.came_up);
     let next = if state.reason != Reason::None || nv.record.below_floor(slot) {
-        nv.record.other_successful(slot)
+        rebuild::fallback(&nv.record, slot)
     } else if state.successful {
         let failures = state.failures.saturating_add(1);
         nv.record.slot_mut(slot).failures = failures;
@@ -666,7 +669,7 @@ pub fn r_boots(nv: &mut Nv) -> InR {
         let gone = nv.record.slot_mut(slot);
         gone.reason = Reason::Unbootable;
         gone.priority = 0;
-        nv.record.other_successful(slot)
+        rebuild::fallback(&nv.record, slot)
     };
     match next {
         Some(next) => {
@@ -678,19 +681,6 @@ pub fn r_boots(nv: &mut Nv) -> InR {
             InR::Stay
         }
     }
-}
-
-/// *R boots* with no record (a fresh install, or NVRAM cleared): a new record
-/// with both system slots as trials of `release_seq`, A above B, and A armed.
-/// Nothing is committed until a slot passes probation. R reads `release_seq`
-/// from its own `kai-slot 1`; on a fresh install every slot holds the same
-/// release. Rebuilding after NVRAM is cleared on a machine whose slots differ
-/// reads each slot's record, through `updated` and SLOT_READ.
-pub fn install(nv: &mut Nv, release_seq: u32) {
-    nv.record = Record::default();
-    stage_end(nv, Slot::B, release_seq);
-    stage_end(nv, Slot::A, release_seq);
-    arm(nv, Slot::A);
 }
 
 /// What became of an update staged into `slot` with `release_seq`, seen from a

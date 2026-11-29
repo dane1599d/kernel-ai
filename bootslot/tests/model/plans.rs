@@ -3,10 +3,10 @@
 //! each step on a [`Tape`].
 
 use crate::kernel::Kernel;
-use crate::walk::{committed, fallback};
+use crate::walk::{Disk, committed, fallback};
 use bootslot::glue::SetFailed;
 use bootslot::{
-    InR, Nv, Record, Refused, Slot, Told, install, r_boots, recovery, restart_into, rollback,
+    InR, Nv, Record, Refused, Slot, Told, r_boots, rebuild, recovery, restart_into, rollback,
     stage_begin, stage_end, up,
 };
 use std::cell::{Cell, RefCell};
@@ -34,7 +34,7 @@ pub enum Tag {
     StageBegin(Slot),
     /// A stage of this slot: its tries start again.
     Stage(Slot),
-    /// R with no record: both system slots start as trials.
+    /// R with no record: the record rebuilt from the slots' `boot/slot`.
     Install,
     Other,
 }
@@ -196,8 +196,13 @@ impl Up {
 type Racer = fn(&mut Nv, Slot) -> Option<Tag>;
 
 /// R's boot: what it may write, and the record it means to store if that
-/// changed. Checks rule 7.
-pub fn r_plans(k: &Kernel, record: Option<Record>) -> (Vec<Vec<Write>>, Option<Record>) {
+/// changed. With no record, R rebuilds one from `disk`, and writes nothing
+/// when no slot qualifies (`slots::in_r`). Checks rule 7.
+pub fn r_plans(
+    k: &Kernel,
+    record: Option<Record>,
+    disk: Disk,
+) -> (Vec<Vec<Write>>, Option<Record>) {
     let before = Nv {
         record: record.unwrap_or_default(),
         one_shot: None,
@@ -205,10 +210,10 @@ pub fn r_plans(k: &Kernel, record: Option<Record>) -> (Vec<Vec<Write>>, Option<R
     let mut nv = before;
     let decision = match record {
         Some(_) => r_boots(&mut nv),
-        None => {
-            install(&mut nv, 1);
-            InR::Arm(Slot::A)
-        }
+        None => match rebuild(&mut nv, disk.a, disk.b, disk.floor) {
+            Some(slot) => InR::Arm(slot),
+            None => InR::Stay,
+        },
     };
     let tag = if record.is_some() {
         Tag::Other
@@ -221,7 +226,10 @@ pub fn r_plans(k: &Kernel, record: Option<Record>) -> (Vec<Vec<Write>>, Option<R
             "R stays up with a committed slot to fall back to: {record:?}"
         );
     }
-    let changed = record.is_none() || nv.record != before.record;
+    let changed = match record {
+        None => decision != InR::Stay,
+        Some(_) => nv.record != before.record,
+    };
     let mut out = Vec::new();
     // The one-shot's write failing (0) or the record's (1), or neither.
     for fail in [None, Some(0), Some(1)] {
