@@ -659,3 +659,43 @@ fn a_store_that_refuses_every_one_shot_ends_in_r_staying_up() {
     let boots = boots_until_r_stays_up_with_no_one_shot_stored(fresh);
     assert!(boots.is_some(), "R reset for ever from an install");
 }
+
+/// H7-14: KaiBootState lost after B committed release 6 and A, at 4, was
+/// retired. R rebuilds from the slots' own records: B, the newer, is armed,
+/// and each slot keeps its own release, not R's.
+#[test]
+fn a_record_rebuilt_from_the_slots_arms_the_newest_with_its_own_release() {
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, Some(4), Some(6)), Some(Slot::B));
+    assert_eq!(nv.one_shot, Some(Slot::B));
+    let (a, b) = (*nv.record.slot(Slot::A), *nv.record.slot(Slot::B));
+    assert_eq!((a.release_seq, b.release_seq), (4, 6));
+    assert!(b.priority > a.priority);
+    assert_eq!((a.tries, b.tries), (TRIES, TRIES));
+    assert!(!a.successful && !b.successful);
+    assert_eq!(nv.record.min_release_seq, 0, "nothing committed yet");
+    // Every sequence of boots after it keeps the rule.
+    let mut path = [Event::Up; 8];
+    assert!(explore(nv, 6, &mut path, 0) > 0);
+
+    // A slot with no readable record is Unbootable, and the other armed.
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, Some(4), None), Some(Slot::A));
+    assert_eq!(nv.record.slot(Slot::B).reason, Reason::Unbootable);
+    assert_eq!(nv.record.slot(Slot::B).tries, 0);
+    assert_eq!(nv.record.slot(Slot::A).release_seq, 4);
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, None, Some(6)), Some(Slot::B));
+    assert_eq!(nv.record.slot(Slot::A).reason, Reason::Unbootable);
+    // Neither: nothing armed, and R stays up.
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, None, None), None);
+    assert_eq!(nv.one_shot, None);
+    // A tie is a fresh install: A above B, A armed.
+    let mut tie = Nv::default();
+    assert_eq!(rebuild(&mut tie, Some(5), Some(5)), Some(Slot::A));
+    let mut installed = Nv::default();
+    install(&mut installed, 5);
+    assert_eq!(tie, installed);
+    assert!(tie.record.slot(Slot::A).priority > tie.record.slot(Slot::B).priority);
+}

@@ -680,17 +680,45 @@ pub fn r_boots(nv: &mut Nv) -> InR {
     }
 }
 
-/// *R boots* with no record (a fresh install, or NVRAM cleared): a new record
-/// with both system slots as trials of `release_seq`, A above B, and A armed.
-/// Nothing is committed until a slot passes probation. R reads `release_seq`
-/// from its own `kai-slot 1`; on a fresh install every slot holds the same
-/// release. Rebuilding after NVRAM is cleared on a machine whose slots differ
-/// reads each slot's record, through `updated` and SLOT_READ.
-pub fn install(nv: &mut Nv, release_seq: u32) {
+/// *R boots* with no record (a fresh install, or NVRAM cleared): the record
+/// rebuilt from each system slot's `boot/slot` (ADR 0008 §4), `a` and `b` the
+/// `release_seq` each names, `None` for one R could not read. Each slot with a
+/// record is a trial of its own release, the newer above the older (A above
+/// B on a tie), and the newer is armed; one with none is Unbootable. Nothing
+/// is committed and the floors stay 0 until a slot passes probation. The
+/// slot armed, or `None` when neither slot has a record and R stays up (bug
+/// hunt 7, H7-14: the record was once rebuilt as both slots at R's release,
+/// so a retired older slot booted and committed).
+pub fn rebuild(nv: &mut Nv, a: Option<u32>, b: Option<u32>) -> Option<Slot> {
     nv.record = Record::default();
-    stage_end(nv, Slot::B, release_seq);
-    stage_end(nv, Slot::A, release_seq);
-    arm(nv, Slot::A);
+    let newest = match (a, b) {
+        (Some(a), Some(b)) if b > a => Slot::B,
+        (Some(_), _) => Slot::A,
+        (None, Some(_)) => Slot::B,
+        (None, None) => return None,
+    };
+    let release = |slot| if slot == Slot::A { a } else { b };
+    for slot in [Slot::A, Slot::B] {
+        if release(slot).is_none() {
+            *nv.record.slot_mut(slot) = SlotState {
+                reason: Reason::Unbootable,
+                ..SlotState::default()
+            };
+        }
+    }
+    // The older first, so the newer is staged above it.
+    for slot in [newest.other()?, newest] {
+        if let Some(release_seq) = release(slot) {
+            stage_end(nv, slot, release_seq);
+        }
+    }
+    arm(nv, newest);
+    Some(newest)
+}
+
+/// [`rebuild`] for a disk whose slots both hold `release_seq`: A armed.
+pub fn install(nv: &mut Nv, release_seq: u32) {
+    rebuild(nv, Some(release_seq), Some(release_seq));
 }
 
 /// What became of an update staged into `slot` with `release_seq`, seen from a

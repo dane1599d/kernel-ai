@@ -243,7 +243,9 @@ static PARTITIONS: Mutex<Vec<Found>> = Mutex::new(Vec::new());
 const KNOWN: [(diskmap::Guid, &str); 5] = [
     (diskmap::KAI_DATA_TYPE, kabi::fs::DATA_SERIAL),
     (diskmap::KAI_CACHE_TYPE, "kai-cache"),
-    // The slots (ADR 0008 §1), reached only through `updated`'s SLOT_* calls.
+    // The slots (ADR 0008 §1), written only through `updated`'s SLOT_* calls;
+    // R reads kai-a's and kai-b's `boot/slot` to rebuild a lost record
+    // (`slot_volume`).
     (diskmap::KAI_R_TYPE, "kai-r"),
     (diskmap::KAI_A_TYPE, "kai-a"),
     (diskmap::KAI_B_TYPE, "kai-b"),

@@ -162,6 +162,7 @@ mod shell_tests;
 mod shm;
 mod shm_tests;
 mod show_tests;
+mod slot_volume;
 mod slots;
 mod smp;
 mod smp_tests;

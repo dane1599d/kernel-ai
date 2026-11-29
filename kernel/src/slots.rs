@@ -555,15 +555,24 @@ fn in_r(had_record: bool, before: Nv, mut nv: Nv) {
     let decision = if had_record {
         bootslot::r_boots(&mut nv)
     } else {
-        let Some((release_seq, _)) = own_release() else {
-            log!("slots: no record and no {SLOT_FILE}; R stays up");
+        // Each slot's own release, not R's (ADR 0008 §4, bug hunt 7 H7-14).
+        let (a, b) = (
+            crate::slot_volume::release(Slot::A),
+            crate::slot_volume::release(Slot::B),
+        );
+        let Some(armed) = bootslot::rebuild(&mut nv, a, b) else {
+            log!("slots: no record and no boot/slot in kai-a or kai-b; R stays up");
             return;
         };
-        bootslot::install(&mut nv, release_seq);
-        log!(
-            "slots: in R with no record: installed release {release_seq} in kai-a and kai-b as trials"
-        );
-        InR::Arm(Slot::A)
+        match (a, b) {
+            (Some(a), Some(b)) if a == b => log!(
+                "slots: in R with no record: installed release {a} in kai-a and kai-b as trials"
+            ),
+            _ => {
+                log!("slots: in R with no record: rebuilt from boot/slot: kai-a {a:?}, kai-b {b:?}")
+            }
+        }
+        InR::Arm(armed)
     };
     match decision {
         InR::Arm(slot) => {
