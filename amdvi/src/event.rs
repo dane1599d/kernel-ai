@@ -126,6 +126,18 @@ pub enum Event {
     },
 }
 
+/// QEMU's `amd-iommu` by its PCI vendor and device ID (hw/i386/amd_iommu.c).
+pub const QEMU_AMD_IOMMU: (u16, u16) = (0x1022, 0x1419);
+
+/// Whether an event's `logged` address names `expected`. QEMU through 11.0.5
+/// leaves every event's address 0: `amdvi_setevent_bits` builds the address
+/// field's mask from its start bit, 64, so the mask shifts out (fixed
+/// upstream in 4adfb431c0, 2026-08-14, after 11.0.5). So on QEMU's unit
+/// (`qemu`) an address of 0 is taken too; any other unit must name it.
+pub fn names(logged: u64, expected: u64, qemu: bool) -> bool {
+    logged == expected || qemu && logged == 0
+}
+
 impl Event {
     /// The entry in `words`; any words are one.
     pub fn decode(words: [u32; 4]) -> Self {
