@@ -191,6 +191,22 @@ impl NicDevice {
         self.card.get_mut().refill();
     }
 
+    /// The card's requester ID, as the IOMMU's events name it.
+    pub fn requester(&self) -> u16 {
+        self.card.borrow().nic.transport().requester()
+    }
+
+    /// `iommu=on`'s canary: points the next receive buffer the card will
+    /// fill at `phys`, in the card's descriptor table only: the
+    /// descriptor's index ([`crate::virtio::split::SplitTransport::redirect_next`]).
+    pub fn redirect_next_receive(&mut self, phys: u64) -> Option<u16> {
+        self.card
+            .get_mut()
+            .nic
+            .transport_mut()
+            .redirect_next(super::RECEIVE_QUEUE, phys)
+    }
+
     /// How many receive buffers the card holds: given and not yet taken back.
     pub fn held(&self) -> usize {
         self.card.borrow().rx.iter().filter(|b| b.is_some()).count()

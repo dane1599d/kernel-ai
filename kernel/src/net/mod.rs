@@ -8,6 +8,7 @@
 //! frames wake that thread and every waiter (`wake`); without it, waiters poll
 //! at fixed gaps.
 
+pub mod canary;
 pub mod dest;
 mod device;
 pub mod ping;

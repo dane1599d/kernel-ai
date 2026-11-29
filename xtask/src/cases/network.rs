@@ -53,6 +53,7 @@ pub(super) const CASES: &[TestCase] = &[
     // GPT read and the entropy are translated DMA too.
     TestCase {
         name: "iommu-on (blk and rng)",
+        cmdline: IOMMU_ON_PLAIN,
         data: Some(super::apps::DATA),
         rng: true,
         expect: &[
@@ -76,6 +77,7 @@ pub(super) const CASES: &[TestCase] = &[
     // 00:03.0.
     TestCase {
         name: "iommu-on (gpu console)",
+        cmdline: IOMMU_ON_PLAIN,
         gpu: true,
         expect: &[
             "iommu: 00:01.0 kept for the virtio domain",
@@ -87,6 +89,19 @@ pub(super) const CASES: &[TestCase] = &[
             "net-static: no IOMMU domain call had interrupts off",
         ],
         ..IOMMU_ON
+    },
+    // iommu=on with no IOMMU at all (no -device amd-iommu, so no IVRS) fails
+    // closed: no unit is kept, the card is refused, never mastering, and the
+    // boot carries on without it.
+    TestCase {
+        server: false,
+        expect: &[
+            "iommu: iommu=on, but no unit kept: virtio devices are NOT DRIVEN",
+            "NOT DRIVEN under iommu=on: iommu=on, but no IOMMU unit was kept",
+            " refused: its bus mastering off, read back",
+            "boot-ok",
+        ],
+        ..case("iommu-on (no unit kept)", "test iommu=on")
     },
     // P5 task 1: a NetDest handle resolves only names under its hosts, a
     // connect counts only for what it resolved or names, and it only shrinks.
@@ -195,6 +210,13 @@ pub(super) const CASES: &[TestCase] = &[
 // that holds only what the kernel handed a virtio device, and the IOMMU
 // logs no fault. QEMU's amd-iommu needs dma-remap=on to translate at all
 // (the S07-2 decisions row).
+//
+// The domain is identity-mapped, so all of that passes as well with the
+// card never confined. `iommu-canary` then points the card's next receive
+// descriptor at a page the domain does not map: its write must fault from
+// 00:03.0 (VGA is 00:01.0, the IOMMU 00:02.0), matched on the device alone
+// as QEMU logs the address as 0, and leave the page intact; the card is
+// dropped with its bus mastering off, and nothing more is logged.
 const IOMMU_ON: TestCase = TestCase {
     dns: true,
     server: false,
@@ -209,6 +231,11 @@ const IOMMU_ON: TestCase = TestCase {
         "net-static: kai.test resolved to 10.0.2.99 through dns=",
         "net-static: the IOMMU logged no event under iommu=on",
         "net-static: no IOMMU domain call had interrupts off",
+        "iommu-canary: 00:03.0's receive descriptor ",
+        "iommu-canary: IO_PAGE_FAULT from 00:03.0 at the canary (",
+        "iommu-canary: the canary page is intact",
+        "virtio: 00:03.0 dropped: reset, and its bus mastering off, read back",
+        "iommu-canary: with the card dropped, the IOMMU logged no event more",
     ],
     forbid: &[
         "pkg: FAIL",
@@ -226,6 +253,13 @@ const IOMMU_ON: TestCase = TestCase {
         "no room to note DMA frames",
         "are kept:",
         "stays mapped:",
+        "bus mastering reads back on",
     ],
-    ..case("iommu-on", "test=net-static ip=static iommu=on")
+    ..case(
+        "iommu-on",
+        "test=net-static ip=static iommu=on iommu-canary",
+    )
 };
+
+/// The other iommu-on cases' command line: no canary, so their card stays.
+const IOMMU_ON_PLAIN: &str = "test=net-static ip=static iommu=on";

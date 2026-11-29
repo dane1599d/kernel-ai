@@ -23,7 +23,7 @@ use crate::{hpet, log};
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, Ordering};
 use pci::ConfigRegionAccess;
-use pci::virtio::{notify_index, reset_settled};
+use pci::virtio::{bus_master_off, clears_bus_master, notify_index, reset_settled};
 use virtio_drivers::transport::pci::PciTransport;
 use virtio_drivers::transport::pci::bus::DeviceFunction;
 use virtio_drivers::transport::{DeviceStatus, DeviceType, InterruptStatus, Transport};
@@ -50,8 +50,6 @@ const KEPT_QUEUES: usize = 2;
 const ACCESS_PLATFORM: u64 = 1 << 33;
 /// How long a reset is waited for before the device is given up (H7-4).
 pub const RESET_TIMEOUT_NS: u64 = 100_000_000;
-/// Command register bit 2.
-const BUS_MASTER: u32 = 1 << 2;
 /// A notify outside the region has been logged.
 static NOTIFY_REFUSED: AtomicBool = AtomicBool::new(false);
 
@@ -67,6 +65,7 @@ pub struct Notify {
 /// Where a queue's rings are, physical, and its size.
 #[derive(Clone, Copy)]
 struct Rings {
+    descriptors: u64,
     available: u64,
     used: u64,
     size: u32,
@@ -132,6 +131,13 @@ impl SplitTransport {
             }
             Err(why) => {
                 log!("iommu: {bus:02x}:{device:02x}.{function} NOT DRIVEN under iommu=on: {why}");
+                // Its entry is pass-through: it must master nothing, not
+                // only be reset by the drop.
+                if self.bus_master_off() {
+                    log!(
+                        "iommu: {bus:02x}:{device:02x}.{function} refused: its bus mastering off, read back"
+                    );
+                }
                 Err("refused under iommu=on")
             }
         }
@@ -161,6 +167,51 @@ impl SplitTransport {
         Some(unsafe { read_ring(rings.available + 2) })
     }
 
+    /// The function's requester ID, as the IOMMU's events name it.
+    pub fn requester(&self) -> u16 {
+        requester_id(self.function)
+    }
+
+    /// `iommu=on`'s canary ([`crate::net::canary`]): points the buffer of
+    /// the next descriptor the device will use on `queue` at `phys`, in the
+    /// descriptor table the device reads only. The driver keeps its own copy
+    /// of each descriptor (VirtQueue's shadow), so nothing it frees or
+    /// copies back moves. The descriptor's index; None when the queue is not
+    /// kept, holds no buffer the device has not used, or the next is
+    /// indirect, or when the device is not confined.
+    pub fn redirect_next(&mut self, queue: u16, phys: u64) -> Option<u16> {
+        // Unconfined, the device would write straight into `phys`.
+        if !self.confined {
+            return None;
+        }
+        let rings = (*self.rings.get(usize::from(queue))?)?;
+        let size = u64::from(rings.size);
+        // SAFETY: as in `avail_idx` and `avail_event`: the used ring's `idx`
+        // and the available ring's `idx` are inside rings the driver
+        // allocated in the direct map, 2-aligned.
+        let (used, avail) = unsafe { (read_ring(rings.used + 2), read_ring(rings.available + 2)) };
+        if used == avail || size == 0 {
+            return None;
+        }
+        // SAFETY: entry `used % size` is inside the available ring.
+        let head = unsafe { read_ring(rings.available + 4 + 2 * (u64::from(used) % size)) };
+        if u64::from(head) >= size {
+            return None;
+        }
+        // A descriptor is 16 bytes: addr, len, flags at 12 (VirtIO 1.2, 2.7.5).
+        let at = crate::memory::hhdm() + rings.descriptors + 16 * u64::from(head);
+        // SAFETY: descriptor `head` is inside the table the driver allocated
+        // in the direct map, 16-aligned; the device reads it, so the accesses
+        // are volatile.
+        unsafe {
+            if ((at + 12) as *const u16).read_volatile() & 4 != 0 {
+                return None;
+            }
+            (at as *mut u64).write_volatile(phys);
+        }
+        Some(head)
+    }
+
     /// Gives `queue` MSI-X table entry `entry` when it is set up; every other
     /// queue and the configuration change get none. MSI-X must be on.
     pub fn route_queue(&mut self, queue: u16, entry: u16) {
@@ -184,6 +235,24 @@ impl SplitTransport {
         self.write16(QUEUE_SELECT, queue);
         let off = self.read16(QUEUE_NOTIFY_OFF);
         notify_index(off, self.notify.multiplier, self.notify.len)
+    }
+
+    /// Turns the function's bus mastering off and reads it back
+    /// ([`bus_master_off`]): whether it reads 0, logged when not.
+    fn bus_master_off(&self) -> bool {
+        let f = self.function;
+        let address = pci::PciAddress::new(0, f.bus, f.device, f.function);
+        // SAFETY: offset 0x04 of this function's configuration space, the
+        // command and status registers.
+        let off = bus_master_off(
+            || unsafe { self.access.read(address, 0x04) },
+            // SAFETY: as above.
+            |value| unsafe { self.access.write(address, 0x04, value) },
+        );
+        if !off {
+            log!("virtio: {f}'s bus mastering reads back on after it was turned off");
+        }
+        off
     }
 
     fn write16(&mut self, offset: u64, value: u16) {
@@ -278,6 +347,7 @@ impl Transport for SplitTransport {
         self.write64(QUEUE_DEVICE, device_area);
         if let Some(kept) = self.rings.get_mut(usize::from(queue)) {
             *kept = Some(Rings {
+                descriptors,
                 available: driver_area,
                 used: device_area,
                 size,
@@ -321,7 +391,9 @@ impl Transport for SplitTransport {
 impl Drop for SplitTransport {
     /// Resets the device, waiting at most [`RESET_TIMEOUT_NS`] for it to read
     /// back 0; one that does not has its bus mastering turned off, so it does
-    /// no more DMA into memory the driver may free (H7-4).
+    /// no more DMA into memory the driver may free (H7-4). So does a confined
+    /// one whatever the reset did: its entry still names the virtio domain,
+    /// and it is never driven again ([`clears_bus_master`]).
     fn drop(&mut self) {
         let status = self.common + DEVICE_STATUS;
         // SAFETY: `device_status` is a byte of the common configuration
@@ -329,23 +401,24 @@ impl Drop for SplitTransport {
         unsafe { (status as *mut u8).write_volatile(0) };
         // SAFETY: as above.
         let read = || unsafe { (status as *const u8).read_volatile() };
-        if reset_settled(read, hpet::nanos, RESET_TIMEOUT_NS) {
+        let settled = reset_settled(read, hpet::nanos, RESET_TIMEOUT_NS);
+        if !clears_bus_master(self.confined, settled) {
             return;
         }
+        let off = self.bus_master_off();
         let f = self.function;
-        log!(
-            "virtio: {f} did not reset within {} ms; its bus mastering is off",
-            RESET_TIMEOUT_NS / 1_000_000
-        );
-        let address = pci::PciAddress::new(0, f.bus, f.device, f.function);
-        // SAFETY: offset 0x04 of this function's configuration space. The
-        // status half is written as zeros, which leaves its bits alone. The
-        // ECAM store is posted: reading it back makes it land before the
-        // driver frees the rings.
-        unsafe {
-            let command = self.access.read(address, 0x04) & 0xFFFF;
-            self.access.write(address, 0x04, command & !BUS_MASTER);
-            self.access.read(address, 0x04);
+        if !settled {
+            let state = if off {
+                "is off"
+            } else {
+                "could not be turned off"
+            };
+            log!(
+                "virtio: {f} did not reset within {} ms; its bus mastering {state}",
+                RESET_TIMEOUT_NS / 1_000_000
+            );
+        } else if off {
+            log!("virtio: {f} dropped: reset, and its bus mastering off, read back");
         }
     }
 }

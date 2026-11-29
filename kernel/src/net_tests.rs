@@ -108,6 +108,13 @@ pub fn static_check() -> Result<(), &'static str> {
             return Err("net-static: the IOMMU logged events under iommu=on");
         }
         log!("net-static: the IOMMU logged no event under iommu=on");
+        // The domain is identity-mapped, so all of that passes unconfined
+        // too: DMA it does not map must fault (the plain iommu-on case).
+        // Before the count below, which then covers its domain calls and
+        // the confined card's drop.
+        if net::canary::asked() {
+            net::canary::run()?;
+        }
         // Nothing reached the domain's lock or its frames from the log
         // path (a virtio-gpu console's flush), which runs with interrupts off.
         let off = crate::iommu::domain::interrupts_off();

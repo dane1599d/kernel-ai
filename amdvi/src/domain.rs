@@ -18,15 +18,17 @@ pub trait Flush {
     fn flush(&mut self) -> bool;
 }
 
-/// Why a hold mapped nothing.
+/// Why a hold mapped nothing: a page did not map (`error`, most often
+/// [`MapError::NoMemory`], no frame for a table), and the pages it had
+/// mapped were undone.
 #[derive(Debug, PartialEq, Eq)]
 pub enum HoldError {
-    /// No frame for a table. Nothing stays mapped and the flush completed:
-    /// the caller may free its memory, and these tables.
-    NoMemory { free: Vec<u64> },
-    /// No frame for a table, and the flush after the undo did not complete:
-    /// the IOMMU may still reach the memory, so the caller keeps it.
-    Stuck,
+    /// Nothing this hold mapped stays mapped, and the flush completed: the caller may free
+    /// its memory, and these tables.
+    Undone { error: MapError, free: Vec<u64> },
+    /// The flush after the undo did not complete: the IOMMU may still reach
+    /// the memory, so the caller keeps it.
+    Stuck { error: MapError },
 }
 
 /// Why a release may have left the memory reachable: the caller keeps it.
@@ -101,6 +103,11 @@ impl Domain {
         self.retired.len()
     }
 
+    /// Whether some hold keeps `address`'s page.
+    pub fn holds(&self, address: u64) -> bool {
+        self.refs.holds(address)
+    }
+
     /// Whether `address`'s page is mapped.
     pub fn mapped(&self, a: &impl DmaAlloc, address: u64) -> bool {
         self.table.translate(a, address & !0xfff).is_some()
@@ -126,11 +133,7 @@ impl Domain {
             retired: &mut self.retired,
         };
         for (n, &page) in new.iter().enumerate() {
-            if self
-                .table
-                .map(&mut a, page, page, 1, Access::READ_WRITE)
-                .is_err()
-            {
+            if let Err(error) = self.table.map(&mut a, page, page, 1, Access::READ_WRITE) {
                 for &done in &new[..n] {
                     let _ = self.table.unmap(&mut a, done, 1);
                 }
@@ -138,8 +141,8 @@ impl Domain {
                 // The new directory entries were live in a tree a device
                 // entry names: nothing is freed before a completed flush.
                 return match self.flush(f) {
-                    Some(free) => Err(HoldError::NoMemory { free }),
-                    None => Err(HoldError::Stuck),
+                    Some(free) => Err(HoldError::Undone { error, free }),
+                    None => Err(HoldError::Stuck { error }),
                 };
             }
         }
@@ -204,6 +207,15 @@ pub fn tables_for(phys: u64, bytes: u64, levels: u8) -> usize {
             ((last >> shift) - (phys >> shift) + 1) as usize
         })
         .sum()
+}
+
+/// What [`admit`] takes as `listed` for requester ID `device`, from the
+/// IVHD's entry for it (`entry`: `None` when no entry lists it, else the
+/// alias the entry gives, if any). An alias that is the device itself is no
+/// alias: its DMA arrives under its own ID, so its own entry is the one
+/// read. Any other alias is kept, and [`admit`] refuses it.
+pub fn listed(device: u16, entry: Option<Option<u16>>) -> Option<Option<u16>> {
+    entry.map(|alias| alias.filter(|&alias| alias != device))
 }
 
 /// Whether a virtio function is driven, and whether ACCESS_PLATFORM is
