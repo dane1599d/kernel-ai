@@ -99,6 +99,16 @@ pub fn static_check() -> Result<(), &'static str> {
         return Err("net-static: kai.test did not resolve to 10.0.2.99");
     }
     log!("net-static: kai.test resolved to 10.0.2.99 through dns=");
+    // Under iommu=on, all of that was translated DMA: the IOMMU logged
+    // nothing it blocked.
+    if crate::iommu::domain::on() {
+        let events = crate::iommu::domain::events()?;
+        if !events.is_empty() {
+            log!("net-static: the IOMMU logged {events:?}");
+            return Err("net-static: the IOMMU logged events under iommu=on");
+        }
+        log!("net-static: the IOMMU logged no event under iommu=on");
+    }
     Ok(())
 }
 

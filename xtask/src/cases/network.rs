@@ -50,8 +50,9 @@ pub(super) const CASES: &[TestCase] = &[
     // ADR 0007 section 5, after spike S07-2: with iommu=on the card is
     // confined to the virtio domain, ACCESS_PLATFORM negotiated, so its
     // static address, pings and DNS are all translated DMA through a table
-    // that holds only what the kernel handed it. QEMU's amd-iommu needs
-    // dma-remap=on to translate at all (the S07-2 decisions row).
+    // that holds only what the kernel handed a virtio device, and the IOMMU
+    // logs no fault. QEMU's amd-iommu needs dma-remap=on to translate at all
+    // (the S07-2 decisions row).
     TestCase {
         dns: true,
         server: false,
@@ -64,6 +65,7 @@ pub(super) const CASES: &[TestCase] = &[
             "static 10.0.2.15/24 via 10.0.2.2",
             "net-static: 3 of 3 pings to the gateway answered",
             "net-static: kai.test resolved to 10.0.2.99 through dns=",
+            "net-static: the IOMMU logged no event under iommu=on",
         ],
         forbid: &[
             "pkg: FAIL",
@@ -72,8 +74,8 @@ pub(super) const CASES: &[TestCase] = &[
             "did not reach the app",
             "supervision: supervisor died",
             super::ROOM_WARNING,
-            "not confined",
-            "does not offer ACCESS_PLATFORM",
+            "NOT DRIVEN under iommu=on",
+            "did not complete",
             "do not map in the IOMMU",
             "are kept:",
             "stays mapped:",

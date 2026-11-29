@@ -44,6 +44,20 @@ pub(super) fn command_word(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''")).replace(',', ",,")
 }
 
+/// `iommu=on`'s card: modern only, its DMA through the IOMMU once
+/// ACCESS_PLATFORM is negotiated. QEMU's amd-iommu translates nothing
+/// without dma-remap (off by default, and absent before 10.2): every device
+/// stays on its pass-through alias whatever its DTE says. With it, the
+/// kernel's INVALIDATE_DEVTAB_ENTRY moves the card onto its page table.
+pub fn confinable(args: &mut [String]) {
+    if let Some(at) = args.iter().position(|arg| arg == NET_DEVICE) {
+        args[at] = format!("{NET_DEVICE},disable-legacy=on,iommu_platform=on");
+    }
+    if let Some(at) = args.iter().position(|arg| arg == "amd-iommu") {
+        args[at] = "amd-iommu,dma-remap=on".into();
+    }
+}
+
 /// Gives the network card no MSI-X vectors, so the kernel polls it.
 pub fn net_without_vectors(args: &mut [String]) {
     if let Some(at) = args.iter().position(|arg| arg.starts_with(NET_DEVICE)) {
@@ -52,8 +66,8 @@ pub fn net_without_vectors(args: &mut [String]) {
 }
 
 pub fn net_behind_bridge(args: &mut Vec<String>) {
-    if let Some(at) = args.iter().position(|arg| arg == NET_DEVICE) {
-        args[at] = format!("{NET_DEVICE},bus=kai-rp0");
+    if let Some(at) = args.iter().position(|arg| arg.starts_with(NET_DEVICE)) {
+        args[at] = format!("{},bus=kai-rp0", args[at]);
         let port = [
             "pcie-root-port,id=kai-rp0,chassis=1".into(),
             "-device".into(),
@@ -112,4 +126,40 @@ pub fn input_args(case: &TestCase, no_8042: bool) -> Result<(Vec<String>, Option
         format!("tcp:127.0.0.1:{port},server=on,wait=off"),
     ]);
     Ok((args, Some(port)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NET_DEVICE, confinable};
+
+    fn words(list: &[&str]) -> Vec<String> {
+        list.iter().map(|w| w.to_string()).collect()
+    }
+
+    /// `iommu=on`'s card is modern only with iommu_platform, and the IOMMU
+    /// gets dma-remap, without which QEMU's amd-iommu passes all DMA through.
+    #[test]
+    fn a_confinable_case_gets_iommu_platform_and_dma_remap() {
+        let mut args = words(&["-device", "amd-iommu", "-device", NET_DEVICE]);
+        confinable(&mut args);
+        assert_eq!(
+            args,
+            [
+                "-device",
+                "amd-iommu,dma-remap=on",
+                "-device",
+                &format!("{NET_DEVICE},disable-legacy=on,iommu_platform=on"),
+            ]
+        );
+    }
+
+    /// A card behind the bridge keeps what confinable added.
+    #[test]
+    fn the_bridge_keeps_a_confinable_cards_options() {
+        let mut args = words(&["-device", NET_DEVICE]);
+        confinable(&mut args);
+        super::net_behind_bridge(&mut args);
+        let card = format!("{NET_DEVICE},disable-legacy=on,iommu_platform=on,bus=kai-rp0");
+        assert!(args.contains(&card), "{args:?}");
+    }
 }

@@ -87,8 +87,10 @@ pub fn add_slots(slots: u64) -> Result<Slots, &'static str> {
             give_back(added);
             return Err("virtio: out of frames for bounce slots");
         };
-        if domain::hold(phys, pages * mm::PAGE_SIZE).is_err() {
-            let _ = release(phys, pages as usize);
+        if let Err(unheld) = domain::hold(phys, pages * mm::PAGE_SIZE) {
+            if unheld == domain::Unheld::Unmapped {
+                let _ = release(phys, pages as usize);
+            }
             give_back(added);
             return Err("virtio: the bounce slots do not map in the IOMMU");
         }
@@ -176,13 +178,22 @@ unsafe impl Hal for KernelHal {
             // Physical address 0 tells the driver the allocation failed (frame 0 is reserved).
             return (0, NonNull::dangling());
         };
-        if domain::hold(phys, (pages * PAGE_SIZE) as u64).is_err() {
-            let _ = release(phys, pages);
+        let virt = direct_map(phys);
+        // SAFETY: the frames were just allocated and are mapped by the direct
+        // map. Zeroed before the IOMMU maps them, so no device reads the last
+        // owner's bytes.
+        unsafe { core::ptr::write_bytes(virt, 0, pages * PAGE_SIZE) };
+        if let Err(unheld) = domain::hold(phys, (pages * PAGE_SIZE) as u64) {
+            match unheld {
+                domain::Unheld::Unmapped => {
+                    let _ = release(phys, pages);
+                }
+                domain::Unheld::Kept => {
+                    log!("virtio: DMA frames at {phys:#x} are kept: unmapped but not flushed")
+                }
+            }
             return (0, NonNull::dangling());
         }
-        let virt = direct_map(phys);
-        // SAFETY: the frames were just allocated and are mapped by the direct map.
-        unsafe { core::ptr::write_bytes(virt, 0, pages * PAGE_SIZE) };
         (
             phys,
             NonNull::new(virt).expect("direct-map address is not null"),

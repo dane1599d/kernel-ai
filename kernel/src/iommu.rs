@@ -13,8 +13,8 @@
 //! stopped. Its Control bits follow the IVHD's flags, with Coherent always
 //! ([`amdvi::regs::control::from_ivhd`]). `iommu=check` translates nothing.
 //! `iommu=on` keeps the first unit that comes up for the virtio domain
-//! ([`domain`]): each virtio device that offers ACCESS_PLATFORM reaches only
-//! what the kernel handed it, and every other device passes through.
+//! ([`domain`]): every virtio device is confined to what the kernel handed
+//! any virtio device, or not driven, and every other device passes through.
 //! `iommu=off` says so and does nothing.
 //!
 //! The formats are `amdvi`'s; this module only maps the registers, gives the
@@ -88,8 +88,7 @@ pub fn init(platform: &acpitables::Platform, cmdline: &str) {
                     check(&mut on, id, qemu);
                 }
                 if said("iommu=on") && !domain::on() {
-                    let covers = unit.devices.iter().map(|d| (d.first, d.last)).collect();
-                    match domain::keep(on, covers) {
+                    match domain::keep(on, unit.clone()) {
                         Ok(()) => log!(
                             "iommu: {bus:02x}:{device:02x}.{function} kept for the virtio domain"
                         ),
@@ -224,7 +223,8 @@ impl Unit {
 /// log, turns it on, and waits for one COMPLETION_WAIT: the unit, and how
 /// long that took in nanoseconds. Control takes the IVHD's `flags`. On an
 /// error the IOMMU is left off, and its memory freed once its rings have
-/// stopped.
+/// stopped. Control keeps the bits it had (`before`) and adds the IVHD's;
+/// the kernel clears none the firmware set.
 fn bring_up(base: u64, flags: u8) -> Result<(Unit, u64), &'static str> {
     let uncached = PageTableFlags::PRESENT
         | PageTableFlags::WRITABLE

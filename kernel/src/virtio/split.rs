@@ -60,6 +60,8 @@ pub struct SplitTransport {
     routed_taken: bool,
     /// The function's requester ID: bus << 8 | device << 3 | function.
     device_id: u16,
+    /// Whether `iommu=on` confined it, so ACCESS_PLATFORM is acked.
+    confined: bool,
 }
 
 /// Where `function`'s common configuration structure lies, from its
@@ -96,34 +98,29 @@ impl SplitTransport {
             routed_taken: false,
             rings: [None; KEPT_QUEUES],
             device_id,
+            confined: false,
         }
     }
 
-    /// The features to ack beyond the driver's: ACCESS_PLATFORM when the
-    /// device offers it and `iommu=on` confined it to the virtio domain.
-    /// A device that offers it and is not confined is not acked it, so it
-    /// fails FEATURES_OK and does no DMA at all.
-    fn platform(&mut self) -> u64 {
+    /// Under `iommu=on`, confines the device to the virtio domain before
+    /// it is driven, so ACCESS_PLATFORM is acked; or refuses it, with a
+    /// line saying why, so it is never driven on pass-through
+    /// ([`crate::iommu::domain::admit`]). Without `iommu=on`, nothing.
+    pub fn admit(mut self) -> core::result::Result<Self, &'static str> {
         let offered = self.inner.read_device_features() & ACCESS_PLATFORM != 0;
         let id = self.device_id;
         let (bus, device, function) = (id >> 8, id >> 3 & 31, id & 7);
-        if !crate::iommu::domain::on() {
-            return 0;
-        }
-        if !offered {
-            log!(
-                "iommu: {bus:02x}:{device:02x}.{function} does not offer ACCESS_PLATFORM; its DMA passes through"
-            );
-            return 0;
-        }
-        match crate::iommu::domain::confine(id) {
-            Ok(()) => {
-                log!("iommu: {bus:02x}:{device:02x}.{function} confined to the virtio domain");
-                ACCESS_PLATFORM
+        match crate::iommu::domain::admit(id, offered) {
+            Ok(confined) => {
+                if confined {
+                    log!("iommu: {bus:02x}:{device:02x}.{function} confined to the virtio domain");
+                }
+                self.confined = confined;
+                Ok(self)
             }
             Err(why) => {
-                log!("iommu: {bus:02x}:{device:02x}.{function} not confined: {why}");
-                0
+                log!("iommu: {bus:02x}:{device:02x}.{function} NOT DRIVEN under iommu=on: {why}");
+                Err("refused under iommu=on")
             }
         }
     }
@@ -194,7 +191,7 @@ impl Transport for SplitTransport {
     }
 
     fn write_driver_features(&mut self, driver_features: u64) {
-        let platform = self.platform();
+        let platform = if self.confined { ACCESS_PLATFORM } else { 0 };
         self.inner.write_driver_features(driver_features | platform)
     }
 

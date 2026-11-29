@@ -432,7 +432,7 @@ fn split_transport(
     let device_id = u16::from(function.bus) << 8
         | u16::from(function.device) << 3
         | u16::from(function.function);
-    Ok(SplitTransport::new(transport, common, device_id))
+    SplitTransport::new(transport, common, device_id).admit()
 }
 
 /// BAR0 of a function being bound (an NVMe or xHCI controller, the

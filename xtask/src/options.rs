@@ -115,10 +115,6 @@ pub struct Sizing {
     /// `-device amd-iommu`, first among the devices: an AMD IOMMU and its
     /// IVRS (ADR 0007 section 5). Set by a case, not by a flag.
     pub iommu: bool,
-    /// The network card with `iommu_platform=on`, so its DMA goes through
-    /// the IOMMU once ACCESS_PLATFORM is negotiated (`iommu=on`, ADR 0007). Set by a
-    /// case, not by a flag.
-    pub iommu_platform: bool,
 }
 
 /// The most vCPUs `--cpus` and the host-sized runs give a VM, kept at 8 so
