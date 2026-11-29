@@ -273,6 +273,8 @@ pub(super) const CASES: &[TestCase] = &[
             "goal-run: the third step, fs_move, asks on the card and has not run",
             "goal-run: y ran the third step: a.txt is b.txt",
             "goals: goal 1 step 3 ran",
+            // The planner's `say` closes the goal (unordered: no race with the undo).
+            "goals: goal 1 done",
             "goal-run: undo goals answered \"ok Undone:",
             "goal-run: the goal ran two steps unattended, asked for the third, ran it on y, and undo goals put it back",
         ],

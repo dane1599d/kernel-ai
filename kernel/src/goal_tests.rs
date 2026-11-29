@@ -1,5 +1,5 @@
 //! `test=goal-run` (row G1 of `docs/plans/agents-os.md`): the first boot that
-//! runs the `goals` agent. The plan is this case's own ([`GOALS`]): `goals`
+//! runs the `goals` agent. The plan is this case's own ([`APPS`]): `goals`
 //! stays out of the shipped plans (`kabi::plan`) until it has been seen to run
 //! here. The mock model answers the person's line with `goal_set` and each of
 //! the agent's planning jobs with the goal's next step
@@ -11,11 +11,13 @@
 //!    on `desktop`'s card; `y` on the card sets the goal, and the shell queues
 //!    `goal-add` for `goals`.
 //! 3. `goals` takes the goal and plans its steps as `act` jobs: `fs_list` and
-//!    `fs_read` of the folder run with no card (each logs "goals: goal 1 step
-//!    <n> ran"; the agent plans only a goal it took, so step 1 is goal-add
-//!    reaching it).
-//! 4. The third step, `fs_move`, asks on the card. Until the `y` nothing
-//!    moves; after it `a.txt` is `b.txt`.
+//!    `fs_read` of the folder run with no card, and log "goals: goal 1 step 1
+//!    ran" and "step 2 ran" before the move's card. The agent plans only a
+//!    goal it took from the shell's queue, so step 1's line is also goal-add
+//!    reaching it.
+//! 4. Step 3, `fs_move`, asks on the card. Until the `y` nothing moves; after
+//!    it `a.txt` is `b.txt` and "step 3 ran". The planner's `say` then closes
+//!    the goal: "goals: goal 1 done".
 //! 5. `undo goals`, the person's line, undoes the agent's newest live entry,
 //!    the move: it answers "Undone:" and `a.txt` is back.
 //!
@@ -58,6 +60,10 @@ const MAX_YES: usize = 5;
 const STEPS_MS: u64 = 300_000;
 const POLL_MS: u64 = 200;
 const CALL_MS: u64 = 60_000;
+/// Time for the planner's `say` to close the goal ("goals: goal 1 done")
+/// before the case ends: the boot ends with the case, and xtask needs the line.
+/// A planning job and a few of the agent's one-second turns, under TCG too.
+const DONE_MS: u64 = 30_000;
 
 /// `/home/user/notes/q3/a.txt`, made in one action.
 fn make_folder() -> Result<(), &'static str> {
@@ -191,6 +197,7 @@ pub fn check() -> Result<(), &'static str> {
     if !exists(BEFORE) || exists(AFTER) {
         return Err("goal-run: undo goals did not put a.txt back");
     }
+    threads::sleep_ms(DONE_MS);
     log!(
         "goal-run: the goal ran two steps unattended, asked for the third, ran it on y, and undo goals put it back"
     );
