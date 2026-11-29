@@ -76,6 +76,9 @@ gguf = { path = "../gguf" }
 kaifs = { path = "../kaifs" }
 nvme = { path = "../nvme" }
 pci = { path = "../pci" }
+hda = { path = "../hda" }
+devkit = { path = "../devkit" }
+amdvi = { path = "../amdvi" }
 xhci = { path = "../xhci" }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 kaimedia = { path = "../kaimedia" }
@@ -319,6 +322,20 @@ bench = false
 [[bin]]
 name = "dev_cfg"
 path = "fuzz_targets/dev_cfg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hda_codec"
+path = "fuzz_targets/hda_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "amdvi_events"
+path = "fuzz_targets/amdvi_events.rs"
 test = false
 doc = false
 bench = false
