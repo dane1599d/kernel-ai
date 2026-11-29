@@ -72,6 +72,10 @@ fn keyboard() -> Controller<FakeHal> {
         slot: SLOT,
         root_port: 1,
         route: 0,
+        speed: crate::regs::speed::FULL,
+        translator: None,
+        hub_changed: 0,
+        hub_ports: 0,
         output: page(&mut hal),
         input: page(&mut hal),
         ep0: Producer::new(ep0_mem.phys(), ring::ENTRIES),
@@ -108,6 +112,7 @@ fn keyboard() -> Controller<FakeHal> {
         changed: [0; 4],
         deferred: [None; super::DEFERRED],
         spare: [const { None }; super::SPARE_PAGES],
+        service: super::ports::Service::Idle,
     };
     controller.devices[0] = Some(device);
     controller.endpoints[0] = Some(endpoint);

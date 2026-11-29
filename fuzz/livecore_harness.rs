@@ -106,7 +106,6 @@ pub fn artifact(lifecycle: u32) -> Vec<u8> {
     module
 }
 
-/// The corpus seeds: `(target, input)`, the two artifacts and a bare bundle.
 /// The input fuzz run 46190365782 crashed `live_sections` with: a manifest whose
 /// last line, `source fed876543209`, ends in a CR with no newline after it, which
 /// `Manifest::parse` once read and `format` then `parse` could not give back.
@@ -132,6 +131,8 @@ pub const CR_IN_THE_LAST_LINE: &[u8] = &[
     0x6B, 0x61, 0x67, 0x65, 0x5D, 0x0A,
 ];
 
+/// The corpus seeds: `(target, input)`, the two artifacts, a bare bundle and
+/// [`CR_IN_THE_LAST_LINE`].
 pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("live_sections", artifact(1)),

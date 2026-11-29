@@ -17,14 +17,14 @@ use crate::{Error, PAGE, hid};
 /// Settle time after power-up or a connect (USB 2.0 TATTDB, 100 ms) and after
 /// a reset (TRSTRCY, 10 ms).
 pub(super) const SETTLE_NS: u64 = 100_000_000;
-const RESET_RECOVERY_NS: u64 = 10_000_000;
+pub(super) const RESET_RECOVERY_NS: u64 = 10_000_000;
 /// Hubs deep a device may be: the route string has five nibbles (xHCI 8.9), so
 /// five hubs, and a device behind the fifth.
 pub const MAX_TIERS: u8 = 5;
 /// How long a hub port may take to finish its reset (USB 2.0 TDRST is 50 ms at
 /// most), and how long all the hub ports of one `enumerate` may spend waiting:
 /// a broken hub must not hold the boot.
-const HUB_RESET_TIMEOUT_NS: u64 = 250_000_000;
+pub(super) const HUB_RESET_TIMEOUT_NS: u64 = 250_000_000;
 pub(super) const HUB_BUDGET_NS: u64 = 2_000_000_000;
 /// How often a hub port's status is read while it resets.
 const POLL_NS: u64 = 10_000_000;
@@ -160,6 +160,10 @@ impl<H: Hal> Controller<H> {
             slot,
             root_port: path.root_port,
             route: path.route,
+            speed,
+            translator: path.translator,
+            hub_changed: 0,
+            hub_ports: 0,
             ep0: Producer::new(ep0_mem.phys(), ring::ENTRIES),
             ep0_mem,
             output,
@@ -212,7 +216,7 @@ impl<H: Hal> Controller<H> {
             descriptor::get_descriptor(descriptor::CONFIGURATION, 0, total),
         )?)?;
         if device.class == descriptor::CLASS_HUB {
-            return self.attach_hub(index, speed, path, tier, &device, config.value, report);
+            return self.attach_hub(index, speed, path, tier, &device, &config, report);
         }
         let mut chosen = [None; MAX_HID];
         for (at, interface) in config.interfaces().enumerate() {
@@ -231,7 +235,7 @@ impl<H: Hal> Controller<H> {
             if matches!(decode, Decode::BootKeyboard(_)) {
                 optional(self.control(index, descriptor::set_idle(interface.number)))?;
             }
-            kinds[at] = Some(kind_of(decode));
+            kinds[at] = kind_of(decode);
         }
         self.configure_endpoints(index, speed, &path, &chosen)?;
         Ok(Attached {
@@ -255,7 +259,7 @@ impl<H: Hal> Controller<H> {
         path: Path,
         tier: u8,
         device: &descriptor::Device,
-        configuration: u8,
+        config: &Configuration,
         report: &mut dyn FnMut(PortReport),
     ) -> Result<Attached, Error> {
         if device.usb >= 0x0300 || speed >= speed::SUPER || tier >= MAX_TIERS {
@@ -267,7 +271,7 @@ impl<H: Hal> Controller<H> {
             });
         }
         let slot = self.devices[index].as_ref().ok_or(Error::TooMany)?.slot;
-        self.control(index, descriptor::set_configuration(configuration))?;
+        self.control(index, descriptor::set_configuration(config.value))?;
         let bytes = self.read(
             index,
             descriptor::get_hub_descriptor(descriptor::HUB_DESCRIPTOR_MAX),
@@ -277,9 +281,49 @@ impl<H: Hal> Controller<H> {
             ports: hub.ports,
             think_time: hub.think_time,
         };
-        self.write_input(index, 1, 1, &[], speed, &path, Some(info));
+        // Its status-change endpoint, listened to for hot-plug behind it.
+        let status = match config.hub {
+            Some(status) if self.endpoints.iter().any(Option::is_none) => {
+                let ring_mem = self.page()?;
+                let dci = context::dci(status.endpoint);
+                let interval = context::interrupt_interval(speed, status.interval);
+                let packet = status.max_packet.max(1);
+                let context = EndpointContext::interrupt_in(packet, interval, ring_mem.phys());
+                let endpoint = Endpoint {
+                    slot,
+                    dci,
+                    ring: Producer::new(ring_mem.phys(), ring::ENTRIES),
+                    ring_mem,
+                    device: index,
+                    buffer: 0,
+                    len: packet.min(REPORT_BYTES),
+                    decode: Decode::HubStatus,
+                    armed: false,
+                    recovery: Recovery::Idle,
+                    failures: 0,
+                };
+                Some((dci, context, endpoint))
+            }
+            _ => None,
+        };
+        let (add, last, contexts) = match &status {
+            Some((dci, context, _)) => (1 | (1 << dci), *dci, &[(*dci, *context)][..]),
+            None => (1, 1, &[][..]),
+        };
+        self.write_input(index, add, last, contexts, speed, &path, Some(info));
         let input = self.input_phys(index);
-        self.command(Trb::configure_endpoint(input, slot))?;
+        if let Err(error) = self.command(Trb::configure_endpoint(input, slot)) {
+            // The controller took no ring for an endpoint it was not given.
+            if let Some((_, _, endpoint)) = status {
+                self.give_back(endpoint.ring_mem);
+            }
+            return Err(error);
+        }
+        if let Some((_, _, endpoint)) = status
+            && let Some(free) = self.endpoints.iter_mut().find(|e| e.is_none())
+        {
+            *free = Some(endpoint);
+        }
         let attached = Attached {
             speed,
             vendor: device.vendor,
@@ -288,6 +332,9 @@ impl<H: Hal> Controller<H> {
             hub_ports: Some(hub.ports),
         };
         let ports = hub.ports.min(descriptor::MAX_HUB_PORTS);
+        if let Some(device) = self.devices[index].as_mut() {
+            device.hub_ports = ports;
+        }
         for port in 1..=ports {
             self.control(
                 index,
@@ -301,24 +348,21 @@ impl<H: Hal> Controller<H> {
             if !status.connected() {
                 continue;
             }
-            let route = path.route | (u32::from(port) << (4 * u32::from(tier)));
+            let route = child_route(path.route, tier, port);
+            // The connect is handled here: the service acts on a connect
+            // change only, so the hub's first report after this setup does
+            // not take its device for a new one. Cleared before the reset, so
+            // a reconnect during the reset still shows.
+            if status.change & 1 != 0 {
+                self.control(
+                    index,
+                    descriptor::clear_port_feature(port, descriptor::C_PORT_CONNECTION),
+                )?;
+            }
             let outcome = match self.reset_hub_port(index, port) {
                 Ok(status) => {
-                    let child_speed = status.speed();
-                    // A low- or full-speed device behind a high-speed hub talks
-                    // through that hub's translator; behind a full-speed hub, the
-                    // translator its hub already uses.
-                    let translator = match child_speed {
-                        speed::LOW | speed::FULL if speed == speed::HIGH => Some((slot, port)),
-                        speed::LOW | speed::FULL => path.translator,
-                        _ => None,
-                    };
-                    let child = Path {
-                        root_port: path.root_port,
-                        route,
-                        translator,
-                    };
-                    self.attach(child, child_speed, tier + 1, report)
+                    let child = child_path(&path, speed, slot, tier, port, status.speed());
+                    self.attach(child, status.speed(), tier + 1, report)
                 }
                 Err(error) => Err(error),
             };
@@ -331,7 +375,7 @@ impl<H: Hal> Controller<H> {
         Ok(attached)
     }
 
-    fn port_status(&mut self, index: usize, port: u8) -> Result<PortStatus, Error> {
+    pub(super) fn port_status(&mut self, index: usize, port: u8) -> Result<PortStatus, Error> {
         let bytes = self.read(index, descriptor::get_port_status(port))?;
         PortStatus::parse(&bytes)
     }
@@ -357,9 +401,10 @@ impl<H: Hal> Controller<H> {
                 return Err(Error::Timeout);
             }
         }
-        for feature in [descriptor::C_PORT_RESET, descriptor::C_PORT_CONNECTION] {
-            self.control(index, descriptor::clear_port_feature(port, feature))?;
-        }
+        self.control(
+            index,
+            descriptor::clear_port_feature(port, descriptor::C_PORT_RESET),
+        )?;
         self.hal.delay(RESET_RECOVERY_NS);
         let status = self.port_status(index, port)?;
         match status.connected() && status.enabled() {
@@ -370,7 +415,11 @@ impl<H: Hal> Controller<H> {
 
     /// Runs a reading control transfer and returns what came, up to
     /// [`READ_BYTES`].
-    fn read(&mut self, index: usize, request: descriptor::Request) -> Result<ReadBack, Error> {
+    pub(super) fn read(
+        &mut self,
+        index: usize,
+        request: descriptor::Request,
+    ) -> Result<ReadBack, Error> {
         let len = self.control(index, request)?.min(READ_BYTES);
         let mut back = ReadBack {
             bytes: [0; READ_BYTES],
@@ -517,16 +566,52 @@ fn optional(result: Result<usize, Error>) -> Result<(), Error> {
     }
 }
 
-fn kind_of(decode: &Decode) -> DeviceKind {
+/// The route of the device on port `port` of a hub at `route`, `tier` hubs
+/// deep.
+pub(super) fn child_route(route: u32, tier: u8, port: u8) -> u32 {
+    route | (u32::from(port) << (4 * u32::from(tier)))
+}
+
+/// How many hubs are above a device at `route`: its route's nibbles.
+pub(super) fn tier_of(route: u32) -> u8 {
+    (32 - route.leading_zeros()).div_ceil(4) as u8
+}
+
+/// Where the device on port `port` of the hub at `path` (at `speed`, in
+/// `slot`, `tier` hubs deep) is, at `child_speed`. A low- or full-speed
+/// device behind a high-speed hub talks through that hub's translator;
+/// behind a full-speed hub, the translator its hub already uses.
+pub(super) fn child_path(
+    path: &Path,
+    speed: u8,
+    slot: u8,
+    tier: u8,
+    port: u8,
+    child_speed: u8,
+) -> Path {
+    let translator = match child_speed {
+        speed::LOW | speed::FULL if speed == speed::HIGH => Some((slot, port)),
+        speed::LOW | speed::FULL => path.translator,
+        _ => None,
+    };
+    Path {
+        root_port: path.root_port,
+        route: child_route(path.route, tier, port),
+        translator,
+    }
+}
+
+fn kind_of(decode: &Decode) -> Option<DeviceKind> {
     match decode {
-        Decode::BootKeyboard(_) => DeviceKind::Keyboard,
-        Decode::BootMouse => DeviceKind::Mouse,
-        Decode::Report(kind, _) => *kind,
+        Decode::BootKeyboard(_) => Some(DeviceKind::Keyboard),
+        Decode::BootMouse => Some(DeviceKind::Mouse),
+        Decode::Report(kind, _) => Some(*kind),
+        Decode::HubStatus => None,
     }
 }
 
 /// Bytes a control read brought back.
-struct ReadBack {
+pub(super) struct ReadBack {
     bytes: [u8; READ_BYTES],
     len: usize,
 }

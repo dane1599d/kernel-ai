@@ -90,6 +90,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "amdvi"
+version = "0.1.0-dev"
+
+[[package]]
 name = "appabi"
 version = "0.1.0-dev"
 
@@ -825,6 +829,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
+name = "hda"
+version = "0.1.0-dev"
+dependencies = [
+ "devkit",
+]
+
+[[package]]
 name = "hkdf"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -989,14 +1000,17 @@ version = "0.0.0"
 dependencies = [
  "acpitables",
  "agentabi",
+ "amdvi",
  "appabi",
  "bootslot",
  "captable",
  "deskcore",
+ "devkit",
  "diskmap",
  "fsproto",
  "getrandom 0.3.4",
  "gguf",
+ "hda",
  "kabi",
  "kaiagent",
  "kaibundle",
