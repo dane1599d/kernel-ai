@@ -9,7 +9,15 @@
 //!
 //! Each map and unmap is followed by INVALIDATE_IOMMU_PAGES with PDE and a
 //! COMPLETION_WAIT, and a table an unmap empties is freed only once that
-//! completed; memory the IOMMU may still reach is never freed.
+//! completed; memory the IOMMU may still reach is never freed. `iommu=on`
+//! with no unit kept refuses every virtio device ([`admit`]).
+//!
+//! The HAL runs from `log!` too, with interrupts off: a virtio-gpu console's
+//! flush shares its command page. So under the domain's lock nothing logs,
+//! takes or frees a frame ([`with`]): table frames are taken before it, a
+//! reserve the hold draws on ([`tables_for`]), and what is to be logged or
+//! freed is done once it is dropped ([`After`]). Without a unit kept, a hold
+//! or release takes no lock at all.
 //!
 //! Faults are not handled yet: a device's DMA outside the table is blocked
 //! and logged in the event log, which only [`events`] reads. Under QEMU one
@@ -17,21 +25,29 @@
 //! used (the S07-2 decisions row).
 
 use super::{STORE, Unit, release as free, zeroed};
-use crate::{log, memory, threads};
+use crate::{log, memory};
 use acpitables::ivrs::Ivhd;
 use alloc::vec::Vec;
 use amdvi::command::{Command, Pages};
-use amdvi::domain::{Domain, Flush, HoldError};
+use amdvi::domain::{Domain, Flush, HoldError, Stuck, tables_for};
 use amdvi::dte::{DeviceEntry, ENTRY_BYTES};
 use amdvi::event::Event;
 use amdvi::pagetable::DmaAlloc;
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicBool, Ordering, fence};
 use spin::Mutex;
 
 /// The domain every confined virtio device's entry names (1 is pass-through's).
 const VIRTIO_DOMAIN: u16 = 2;
 /// A 4-level table covers 48 bits of IOVA, so every physical address.
 const LEVELS: u8 = 4;
+/// Table frames kept for the next hold: what a page in a new 2 MiB, 1 GiB
+/// and 512 GiB region needs.
+const RESERVE: usize = LEVELS as usize - 1;
+
+/// `iommu=on` was on the command line.
+static ASKED: AtomicBool = AtomicBool::new(false);
+/// A unit is kept: set once, after [`KEPT`] is.
+static ON: AtomicBool = AtomicBool::new(false);
 
 /// The unit kept for confinement and its one domain.
 struct Kept {
@@ -43,6 +59,8 @@ struct Kept {
     /// A different store for each completion wait, so a wait never takes
     /// an earlier one's store for its own.
     waits: u64,
+    /// Zeroed table frames taken before the lock, for holds to map with.
+    reserve: Vec<u64>,
 }
 
 // SAFETY: the unit's registers and memory are reached only under KEPT's lock.
@@ -50,23 +68,49 @@ unsafe impl Send for Kept {}
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
+/// Runs `f` under the lock, with interrupts off, as the log path that
+/// reaches the HAL runs: so an interrupt on this CPU never spins on a lock
+/// this CPU holds. In `f` nothing logs, nor takes or frees a frame through
+/// `memory::with` (which wants interrupts on, and whose holder may wait on
+/// this CPU's TLB shootdown): only the heap's own lock nests inside.
 fn with<R>(f: impl FnOnce(&mut Option<Kept>) -> R) -> R {
-    // Never preempted holding the lock, as the HAL's pool is. Interrupts
-    // stay on: the tables are allocated and freed in here through
-    // `memory::with`, and no HAL call runs in an interrupt handler.
-    threads::preempt_disable();
-    let result = f(&mut KEPT.lock());
-    threads::preempt_enable();
-    result
+    x86_64::instructions::interrupts::without_interrupts(|| f(&mut KEPT.lock()))
 }
 
-/// Page-table frames from the kernel's allocator, read and written through
-/// the direct map. `amdvi::domain` keeps the tables an unmap retires.
-struct Frames;
+/// What a call under the lock left for after it: a wait that did not
+/// complete, a line, and table frames to free.
+#[derive(Default)]
+struct After {
+    flush: Option<&'static str>,
+    note: Option<&'static str>,
+    free: Vec<u64>,
+}
 
-impl DmaAlloc for Frames {
+impl After {
+    /// Logs and frees, once the lock is dropped.
+    fn finish(self) {
+        if let Some(why) = self.flush {
+            log!("iommu: an invalidation of the virtio domain did not complete: {why}");
+        }
+        if let Some(note) = self.note {
+            log!("iommu: {note}");
+        }
+        for table in self.free {
+            free(table, 1);
+        }
+    }
+}
+
+/// Page-table frames from the reserve taken before the lock, read and
+/// written through the direct map. `amdvi::domain` keeps the tables an
+/// unmap retires, so `retire` is never called here.
+struct Frames<'a> {
+    reserve: &'a mut Vec<u64>,
+}
+
+impl DmaAlloc for Frames<'_> {
     fn alloc(&mut self) -> Option<u64> {
-        zeroed(1)
+        self.reserve.pop()
     }
 
     fn retire(&mut self, _phys: u64) {}
@@ -90,10 +134,12 @@ impl DmaAlloc for Frames {
 }
 
 /// The unit's flush: INVALIDATE_IOMMU_PAGES over the domain with PDE, then
-/// a COMPLETION_WAIT with a store of its own.
+/// a COMPLETION_WAIT with a store of its own. Why the last one failed, for
+/// after the lock.
 struct Waits<'a> {
     unit: &'a mut Unit,
     waits: &'a mut u64,
+    failed: Option<&'static str>,
 }
 
 impl Waits<'_> {
@@ -113,36 +159,54 @@ impl Flush for Waits<'_> {
         });
         let done = staged.and_then(|()| self.wait());
         if let Err(why) = done {
-            log!("iommu: an invalidation of the virtio domain did not complete: {why}");
+            self.failed = Some(why);
         }
         done.is_ok()
     }
 }
 
-fn free_tables(tables: Vec<u64>) {
-    for table in tables {
-        free(table, 1);
-    }
+/// `iommu=on` is on the command line: from here every virtio device is
+/// confined or refused, also if no unit is kept.
+pub(super) fn ask() {
+    ASKED.store(true, Ordering::Release);
+}
+
+/// `n` zeroed frames, or as many as memory had.
+fn frames(n: usize) -> Vec<u64> {
+    (0..n).map_while(|_| zeroed(1)).collect()
 }
 
 /// Keeps `unit` for confinement, described by `ivhd`: the virtio domain's
 /// empty table is made, and no device names it yet.
 pub(super) fn keep(unit: Unit, ivhd: Ivhd) -> Result<(), &'static str> {
-    let domain = Domain::new(&mut Frames, LEVELS).map_err(|_| "no memory for a page table")?;
+    let mut reserve = frames(1 + RESERVE);
+    let Ok(domain) = Domain::new(
+        &mut Frames {
+            reserve: &mut reserve,
+        },
+        LEVELS,
+    ) else {
+        for frame in reserve {
+            free(frame, 1);
+        }
+        return Err("no memory for a page table");
+    };
     with(|kept| {
         *kept = Some(Kept {
             unit,
             ivhd,
             domain,
             waits: 0,
+            reserve,
         })
     });
+    ON.store(true, Ordering::Release);
     Ok(())
 }
 
 /// Whether `iommu=on` kept a unit, so virtio devices are confined.
 pub fn on() -> bool {
-    with(|kept| kept.is_some())
+    ON.load(Ordering::Acquire)
 }
 
 /// Whether a virtio function with requester ID `device` (bus << 8 |
@@ -150,17 +214,18 @@ pub fn on() -> bool {
 /// (`offered` says if it offers it): [`amdvi::domain::admit`], with the
 /// IVHD's entry for it and [`confine`].
 pub fn admit(device: u16, offered: bool) -> Result<bool, &'static str> {
+    let asked = ASKED.load(Ordering::Acquire);
+    if !on() {
+        return amdvi::domain::admit(asked, false, offered, None, || Ok(()));
+    }
     let listed = with(|kept| {
-        kept.as_ref().map(|k| {
+        kept.as_ref().and_then(|k| {
             k.ivhd
                 .device(device)
                 .map(|d| d.alias.filter(|&alias| alias != device))
         })
     });
-    match listed {
-        None => amdvi::domain::admit(false, offered, None, || Ok(())),
-        Some(listed) => amdvi::domain::admit(true, offered, listed, || confine(device)),
-    }
+    amdvi::domain::admit(true, true, offered, listed, || confine(device))
 }
 
 /// Points `device`'s entry at the virtio domain, then INVALIDATE_DEVTAB_ENTRY
@@ -185,6 +250,7 @@ fn confine(device: u16) -> Result<(), &'static str> {
         let mut waits = Waits {
             unit: &mut kept.unit,
             waits: &mut kept.waits,
+            failed: None,
         };
         let done = waits
             .unit
@@ -214,54 +280,93 @@ pub enum Unheld {
 }
 
 /// Holds the pages under `bytes` bytes from `phys` in the virtio domain,
-/// mapping those not held yet. Nothing when `iommu=on` kept no unit.
+/// mapping those not held yet. Nothing, and no lock, when no unit is kept.
 pub fn hold(phys: u64, bytes: u64) -> Result<(), Unheld> {
-    with(|kept| {
+    if !on() {
+        return Ok(());
+    }
+    // The frames this hold may map with, beyond the reserve's, taken now.
+    let want = tables_for(phys, bytes, LEVELS);
+    let have = with(|kept| kept.as_ref().map_or(0, |k| k.reserve.len()));
+    let fresh = frames(want.saturating_sub(have));
+    let mut after = After::default();
+    let result = with(|kept| {
         let Some(kept) = kept.as_mut() else {
+            after.free = fresh;
             return Ok(());
         };
+        kept.reserve.extend(fresh);
         let mut waits = Waits {
             unit: &mut kept.unit,
             waits: &mut kept.waits,
+            failed: None,
         };
-        match kept.domain.hold(&mut Frames, &mut waits, phys, bytes) {
+        let mut frames = Frames {
+            reserve: &mut kept.reserve,
+        };
+        let result = match kept.domain.hold(&mut frames, &mut waits, phys, bytes) {
             Ok(held) => {
                 // Mapped whatever the wait said: an IOMMU that kept a
                 // not-present copy may fault the device's first access.
                 if !held.flushed {
-                    log!("iommu: the invalidation after a map did not complete");
+                    after.note = Some("the invalidation after a map did not complete");
                 }
-                free_tables(held.free);
+                after.free = held.free;
                 Ok(())
             }
             Err(HoldError::NoMemory { free }) => {
-                free_tables(free);
+                after.free = free;
                 Err(Unheld::Unmapped)
             }
             Err(HoldError::Stuck) => Err(Unheld::Kept),
+        };
+        after.flush = waits.failed;
+        while kept.reserve.len() > RESERVE {
+            after.free.extend(kept.reserve.pop());
         }
-    })
+        result
+    });
+    after.finish();
+    result
 }
 
 /// Releases one hold on those pages, unmapping the pages no hold keeps.
 /// An error means the IOMMU may still reach them: the caller must not free
 /// the memory.
 pub fn release(phys: u64, bytes: u64) -> Result<(), &'static str> {
-    with(|kept| {
+    if !on() {
+        return Ok(());
+    }
+    let mut after = After::default();
+    let result = with(|kept| {
         let Some(kept) = kept.as_mut() else {
             return Ok(());
         };
         let mut waits = Waits {
             unit: &mut kept.unit,
             waits: &mut kept.waits,
+            failed: None,
         };
-        let tables = kept
-            .domain
-            .release(&mut Frames, &mut waits, phys, bytes)
-            .map_err(|_| "the invalidation after an unmap did not complete")?;
-        free_tables(tables);
-        Ok(())
-    })
+        let mut frames = Frames {
+            reserve: &mut kept.reserve,
+        };
+        let result = match kept.domain.release(&mut frames, &mut waits, phys, bytes) {
+            Ok(free) => {
+                after.free = free;
+                Ok(())
+            }
+            Err(Stuck::NotFlushed) => Err("the invalidation after an unmap did not complete"),
+            Err(Stuck::NotUnmapped { free }) => {
+                after.free = free;
+                after.note = Some("a page of the virtio domain did not unmap");
+                Err("a page did not unmap")
+            }
+        };
+        after.flush = waits.failed;
+        result
+    });
+    after.finish();
+    result
 }
 
 /// The events the kept unit logged since the last call; none without it.

@@ -29,10 +29,15 @@ pub enum HoldError {
     Stuck,
 }
 
-/// A release whose flush did not complete: the IOMMU may still reach the
-/// memory, so the caller keeps it. The emptied tables stay too.
+/// Why a release may have left the memory reachable: the caller keeps it.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Stuck;
+pub enum Stuck {
+    /// The flush after the unmap did not complete. The emptied tables stay.
+    NotFlushed,
+    /// A page's path is not one this crate wrote, so its PTE may still be
+    /// live; the flush completed, and these tables may be freed.
+    NotUnmapped { free: Vec<u64> },
+}
 
 /// A hold that mapped: the tables now safe to free, and whether the flush
 /// completed (when it did not, the pages are mapped all the same, and an
@@ -173,34 +178,60 @@ impl Domain {
             inner: a,
             retired: &mut self.retired,
         };
+        // Each page was mapped by its first hold, so this only fails on a
+        // table this crate did not write; the flush still runs for the rest.
+        let mut unmapped = true;
         for &page in &last {
-            // Each page was mapped by its first hold, so this only fails on
-            // a table this crate did not write; the flush still runs.
-            let _ = self.table.unmap(&mut a, page, 1);
+            unmapped &= self.table.unmap(&mut a, page, 1).is_ok();
         }
-        self.flush(f).ok_or(Stuck)
+        match (self.flush(f), unmapped) {
+            (None, _) => Err(Stuck::NotFlushed),
+            (Some(free), true) => Ok(free),
+            (Some(free), false) => Err(Stuck::NotUnmapped { free }),
+        }
     }
 }
 
+/// The most new tables a hold of `bytes` bytes from `phys` can need in a
+/// table of `levels` levels: one per 2 MiB, 1 GiB, ... region it touches,
+/// below the root. The kernel takes that many frames before its lock.
+pub fn tables_for(phys: u64, bytes: u64, levels: u8) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    let last = phys.saturating_add(bytes - 1);
+    (1..u32::from(levels))
+        .map(|level| {
+            let shift = 12 + 9 * level;
+            ((last >> shift) - (phys >> shift) + 1) as usize
+        })
+        .sum()
+}
+
 /// Whether a virtio function is driven, and whether ACCESS_PLATFORM is
-/// acked: `Ok(false)` without `iommu=on` (`on`), `Ok(true)` once `confine`
-/// wrote its entry, and an error when it must not be driven at all. Under
-/// `iommu=on` every virtio device is confined or refused: the domain holds
-/// every virtio allocation, so one device left on pass-through could be
-/// steered through rings a confined device can rewrite.
+/// acked: `Ok(false)` without `iommu=on` (`asked`), `Ok(true)` once
+/// `confine` wrote its entry, and an error when it must not be driven at
+/// all. Under `iommu=on` every virtio device is confined or refused, also
+/// when no unit was `kept` for the domain: the domain holds every virtio
+/// allocation, so one device left on pass-through could be steered through
+/// rings a confined device can rewrite.
 ///
 /// `offered` is whether the device offers ACCESS_PLATFORM (one that does
 /// not bypasses a QEMU vIOMMU whatever its entry says); `listed` is the
 /// IVHD's entry for it, `None` when no entry lists it, with the alias its
 /// DMA arrives as. An aliased device is refused: its entry is the alias's.
 pub fn admit(
-    on: bool,
+    asked: bool,
+    kept: bool,
     offered: bool,
     listed: Option<Option<u16>>,
     confine: impl FnOnce() -> Result<(), &'static str>,
 ) -> Result<bool, &'static str> {
-    if !on {
+    if !asked {
         return Ok(false);
+    }
+    if !kept {
+        return Err("iommu=on, but no IOMMU unit was kept for the virtio domain");
     }
     if !offered {
         return Err("it does not offer ACCESS_PLATFORM, so the IOMMU cannot confine it");

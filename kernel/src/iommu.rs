@@ -14,7 +14,8 @@
 //! ([`amdvi::regs::control::from_ivhd`]). `iommu=check` translates nothing.
 //! `iommu=on` keeps the first unit that comes up for the virtio domain
 //! ([`domain`]): every virtio device is confined to what the kernel handed
-//! any virtio device, or not driven, and every other device passes through.
+//! any virtio device, or not driven (also when no unit was kept), and every
+//! other device passes through.
 //! `iommu=off` says so and does nothing.
 //!
 //! The formats are `amdvi`'s; this module only maps the registers, gives the
@@ -49,6 +50,18 @@ const PASS_THROUGH_DOMAIN: u16 = 1;
 
 /// Reads the IVRS the platform parse kept and brings up each IOMMU in it.
 pub fn init(platform: &acpitables::Platform, cmdline: &str) {
+    let said = |word: &str| cmdline.split_whitespace().any(|w| w == word);
+    let asked = said("iommu=on") && !said("iommu=off");
+    if asked {
+        domain::ask();
+    }
+    init_units(platform, said);
+    if asked && !domain::on() {
+        log!("iommu: iommu=on, but no unit kept: virtio devices are NOT DRIVEN");
+    }
+}
+
+fn init_units(platform: &acpitables::Platform, said: impl Fn(&str) -> bool) {
     let Some(ivrs) = &platform.ivrs else {
         return;
     };
@@ -59,7 +72,6 @@ pub fn init(platform: &acpitables::Platform, cmdline: &str) {
         units.len(),
         ivrs.dropped
     );
-    let said = |word: &str| cmdline.split_whitespace().any(|w| w == word);
     if said("iommu=off") {
         log!("iommu: off on the command line; DMA is not confined");
         return;

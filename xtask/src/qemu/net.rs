@@ -1,4 +1,5 @@
-//! The VM's network card, the HTTPS mock's forward, and the USB input devices.
+//! The VM's network card (and, for `iommu=on`, every virtio device's
+//! confinement), the HTTPS mock's forward, and the USB input devices.
 
 use super::free_port;
 use crate::cases::TestCase;
@@ -50,16 +51,20 @@ pub(super) fn command_word(word: &str) -> String {
 /// nothing without dma-remap (off by default, and absent before 10.2): every
 /// device stays on its pass-through alias whatever its DTE says. With it, the
 /// kernel's INVALIDATE_DEVTAB_ENTRY moves each onto the virtio domain's table.
-pub fn confinable(args: &mut [String]) {
+/// An error when there is no amd-iommu device to give dma-remap: both
+/// `iommu-on` cases would pass with nothing translated.
+pub fn confinable(args: &mut [String]) -> Result<(), String> {
     for at in 1..args.len() {
         let driver = args[at].split(',').next().unwrap_or_default();
         if args[at - 1] == "-device" && driver.starts_with("virtio-") && driver.ends_with("-pci") {
             args[at].push_str(",disable-legacy=on,iommu_platform=on");
         }
     }
-    if let Some(at) = args.iter().position(|arg| arg == "amd-iommu") {
-        args[at] = "amd-iommu,dma-remap=on".into();
-    }
+    let iommu = (1..args.len())
+        .find(|&at| args[at - 1] == "-device" && args[at].split(',').next() == Some("amd-iommu"))
+        .ok_or("xtask: an iommu_platform case without -device amd-iommu")?;
+    args[iommu].push_str(",dma-remap=on");
+    Ok(())
 }
 
 /// Gives the network card no MSI-X vectors, so the kernel polls it.
@@ -158,7 +163,7 @@ mod tests {
     #[test]
     fn a_confinable_case_gets_iommu_platform_and_dma_remap() {
         let mut args = words(&["-device", "amd-iommu", "-device", NET_DEVICE]);
-        confinable(&mut args);
+        confinable(&mut args).unwrap();
         assert_eq!(
             args,
             [
@@ -173,8 +178,8 @@ mod tests {
     /// A card behind the bridge keeps what confinable added.
     #[test]
     fn the_bridge_keeps_a_confinable_cards_options() {
-        let mut args = words(&["-device", NET_DEVICE]);
-        confinable(&mut args);
+        let mut args = words(&["-device", "amd-iommu", "-device", NET_DEVICE]);
+        confinable(&mut args).unwrap();
         super::net_behind_bridge(&mut args);
         let card = format!("{NET_DEVICE},disable-legacy=on,iommu_platform=on,bus=kai-rp0");
         assert!(args.contains(&card), "{args:?}");
@@ -197,13 +202,43 @@ mod tests {
             "nvme,drive=x",
             "-blockdev",
             "virtio-blk-pci",
+            "-device",
+            "amd-iommu",
         ]);
-        confinable(&mut args);
+        confinable(&mut args).unwrap();
         let platform = ",disable-legacy=on,iommu_platform=on";
         assert_eq!(args[1], format!("{NET_DEVICE}{platform}"));
         assert_eq!(args[3], format!("{disk}{platform}"));
         assert_eq!(args[5], format!("virtio-rng-pci{platform}"));
         assert_eq!(args[7], "nvme,drive=x");
         assert_eq!(args[9], "virtio-blk-pci");
+    }
+
+    /// The IOMMU word qemu::args gives an iommu case gets dma-remap=on, by
+    /// its driver name, whatever options follow it; with no amd-iommu at all
+    /// confinable is an error, never a case that translates nothing.
+    #[test]
+    fn qemus_iommu_word_gets_dma_remap_and_its_absence_is_an_error() {
+        use crate::options::Sizing;
+        use crate::{Accel, Firmware};
+        let firmware = Firmware {
+            code: std::path::PathBuf::from("code.fd"),
+            vars: std::path::PathBuf::from("target/ovmf-vars.fd"),
+        };
+        let sizing = Sizing {
+            iommu: true,
+            ..Sizing::default()
+        };
+        let mut args = crate::qemu::args(&firmware, Accel::Kvm, true, None, sizing);
+        confinable(&mut args).unwrap();
+        assert!(
+            args.iter().any(|w| w == "amd-iommu,dma-remap=on"),
+            "{args:?}"
+        );
+        let mut more = words(&["-device", "amd-iommu,intremap=on"]);
+        confinable(&mut more).unwrap();
+        assert_eq!(more[1], "amd-iommu,intremap=on,dma-remap=on");
+        let mut plain = crate::qemu::args(&firmware, Accel::Kvm, true, None, Sizing::default());
+        assert!(confinable(&mut plain).is_err());
     }
 }

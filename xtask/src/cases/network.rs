@@ -199,6 +199,8 @@ const IOMMU_ON: TestCase = TestCase {
         "did not complete",
         "do not map in the IOMMU",
         "does not map in the IOMMU",
+        "did not unmap",
+        "no unit kept",
         "are kept:",
         "stays mapped:",
     ],

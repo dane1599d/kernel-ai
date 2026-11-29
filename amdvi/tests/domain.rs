@@ -4,7 +4,8 @@
 
 mod kit;
 
-use amdvi::domain::{Domain, Flush, Held, HoldError, Stuck, admit};
+use amdvi::domain::{Domain, Flush, Held, HoldError, Stuck, admit, tables_for};
+use amdvi::pagetable::DmaAlloc;
 use kit::FakeDma;
 
 /// A flush that completes while `ok`, counting each.
@@ -51,7 +52,10 @@ fn emptied_tables_are_freed_only_after_a_completed_flush() {
     d.hold(&mut a, &mut f, 0x4000_0000, 4096).unwrap();
     // The flush after the unmap fails: the tables it emptied are kept.
     f.ok = false;
-    assert_eq!(d.release(&mut a, &mut f, 0x4000_0000, 4096), Err(Stuck));
+    assert_eq!(
+        d.release(&mut a, &mut f, 0x4000_0000, 4096),
+        Err(Stuck::NotFlushed)
+    );
     assert!(!d.mapped(&a, 0x4000_0000));
     let kept = d.retired();
     assert!(kept > 0);
@@ -112,19 +116,79 @@ fn a_release_of_a_page_still_held_unmaps_and_flushes_nothing() {
 #[test]
 fn without_iommu_on_nothing_is_acked_and_the_device_is_driven() {
     let never = || -> Result<(), &'static str> { panic!("confined without iommu=on") };
-    assert_eq!(admit(false, true, Some(None), never), Ok(false));
-    assert_eq!(admit(false, false, None, never), Ok(false));
+    assert_eq!(admit(false, false, true, Some(None), never), Ok(false));
+    assert_eq!(admit(false, false, false, None, never), Ok(false));
 }
 
 #[test]
 fn under_iommu_on_a_device_is_confined_and_acked_or_not_driven() {
     let never = || -> Result<(), &'static str> { panic!("confined when it must be refused") };
-    assert_eq!(admit(true, true, Some(None), || Ok(())), Ok(true));
+    assert_eq!(admit(true, true, true, Some(None), || Ok(())), Ok(true));
     // A failed confine refuses it, so it is never driven on pass-through.
-    assert_eq!(admit(true, true, Some(None), || Err("wait")), Err("wait"));
+    assert_eq!(
+        admit(true, true, true, Some(None), || Err("wait")),
+        Err("wait")
+    );
     // No ACCESS_PLATFORM: it would bypass the IOMMU.
-    assert!(admit(true, false, Some(None), never).is_err());
+    assert!(admit(true, true, false, Some(None), never).is_err());
     // Not listed by the IVHD, or listed under an alias: its entry is not its own.
-    assert!(admit(true, true, None, never).is_err());
-    assert!(admit(true, true, Some(Some(0x28)), never).is_err());
+    assert!(admit(true, true, true, None, never).is_err());
+    assert!(admit(true, true, true, Some(Some(0x28)), never).is_err());
+}
+
+/// iommu=on with no unit kept (no IVRS, or every unit failed) fails closed:
+/// the device is refused, not driven on pass-through.
+#[test]
+fn under_iommu_on_with_no_unit_kept_every_device_is_refused() {
+    let never = || -> Result<(), &'static str> { panic!("confined with no unit") };
+    assert!(admit(true, false, true, Some(None), never).is_err());
+    assert!(admit(true, false, true, None, never).is_err());
+}
+
+/// A page whose path this crate did not write (a corrupt PTE) does not
+/// unmap: the release says so, so the caller keeps the memory, and the
+/// tables the completed flush freed are still handed back.
+#[test]
+fn a_release_whose_unmap_fails_keeps_the_memory() {
+    let mut a = FakeDma::new();
+    let mut f = sink(true);
+    let mut d = Domain::new(&mut a, 4).unwrap();
+    d.hold(&mut a, &mut f, 0x20_0000, 4096).unwrap();
+    // 0x20_0000: index 0 at levels 4 and 3, 1 at level 2, 0 at level 1.
+    let mut table = d.table().root();
+    for at in [0, 0, 1] {
+        table = a.read(table, at) & 0x000f_ffff_ffff_f000;
+    }
+    // A leaf with a Next Level is not one this crate wrote.
+    let leaf = a.read(table, 0);
+    a.write(table, 0, leaf | 1 << 9);
+    assert_eq!(
+        d.release(&mut a, &mut f, 0x20_0000, 4096),
+        Err(Stuck::NotUnmapped { free: vec![] })
+    );
+    assert_eq!(f.flushes, 2, "the flush still ran");
+}
+
+/// The frames taken before the lock cover any hold: one table per 2 MiB,
+/// 1 GiB and 512 GiB region the range touches.
+#[test]
+fn a_hold_needs_at_most_one_table_per_region_it_touches() {
+    assert_eq!(tables_for(0x20_0000, 0, 4), 0);
+    assert_eq!(tables_for(0x20_0000, 4096, 4), 3);
+    // 512 KiB inside one 2 MiB region, and across a 2 MiB line.
+    assert_eq!(tables_for(0x20_0000, 512 * 1024, 4), 3);
+    assert_eq!(tables_for(0x3f_f000, 8192, 4), 4);
+    // Across a 1 GiB line: two of each of the lower two levels.
+    assert_eq!(tables_for(0x3fff_f000, 8192, 4), 5);
+    // Each count is enough: a fresh domain given exactly that many maps it.
+    for (phys, bytes) in [
+        (0x3f_f000, 8192),
+        (0x3fff_f000, 8192),
+        (0x7f_0000_0000, 4096),
+    ] {
+        let mut a = FakeDma::new();
+        let mut d = Domain::new(&mut a, 4).unwrap();
+        a.left = tables_for(phys, bytes, 4);
+        d.hold(&mut a, &mut sink(true), phys, bytes).unwrap();
+    }
 }

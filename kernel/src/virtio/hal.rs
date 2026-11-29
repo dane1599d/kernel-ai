@@ -87,6 +87,11 @@ pub fn add_slots(slots: u64) -> Result<Slots, &'static str> {
             give_back(added);
             return Err("virtio: out of frames for bounce slots");
         };
+        // SAFETY: the frames were just allocated and the direct map covers
+        // them. Zeroed before the IOMMU maps them for good: a bounce copies
+        // only a buffer's length, so a slot's tail would show a device the
+        // last owner's bytes.
+        unsafe { core::ptr::write_bytes(direct_map(phys), 0, (pages * mm::PAGE_SIZE) as usize) };
         if let Err(unheld) = domain::hold(phys, pages * mm::PAGE_SIZE) {
             if unheld == domain::Unheld::Unmapped {
                 let _ = release(phys, pages as usize);
