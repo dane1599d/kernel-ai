@@ -7,7 +7,7 @@
 
 use super::enumerate::{HUB_BUDGET_NS, RESET_RECOVERY_NS, SETTLE_NS};
 use super::hub_ports::HubStage;
-use super::{Controller, PortReport, RESET_TIMEOUT_NS};
+use super::{Controller, Place, PortReport, RESET_TIMEOUT_NS};
 use crate::Error;
 use crate::context::Path;
 use crate::hal::{Dma, Hal};
@@ -56,6 +56,17 @@ pub enum Change {
     Detached { port: u8, route: u32 },
     /// A device was connected, and set up or not, as `enumerate` reports one.
     Attached(PortReport),
+}
+
+impl Change {
+    /// Where the device that came or went is, for a log, as
+    /// [`PortReport::place`] shows it.
+    pub fn place(&self) -> Place {
+        match self {
+            Self::Detached { port, route } => Place::new(*port, *route),
+            Self::Attached(report) => report.place(),
+        }
+    }
 }
 
 impl<H: Hal> Controller<H> {

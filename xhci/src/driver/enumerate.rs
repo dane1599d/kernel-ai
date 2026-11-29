@@ -61,10 +61,7 @@ impl PortReport {
     /// Where the device is, for a log: its root port, then the port on each
     /// hub on the way, as `1.3.2`.
     pub fn place(&self) -> Place {
-        Place {
-            port: self.port,
-            route: self.route,
-        }
+        Place::new(self.port, self.route)
     }
 }
 
@@ -73,6 +70,12 @@ impl PortReport {
 pub struct Place {
     port: u8,
     route: u32,
+}
+
+impl Place {
+    pub(super) const fn new(port: u8, route: u32) -> Self {
+        Self { port, route }
+    }
 }
 
 impl core::fmt::Display for Place {

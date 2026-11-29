@@ -343,8 +343,8 @@ pub(super) const CASES: &[TestCase] = &[
         keys: &[USB_HUB_HOTPLUG],
         no_8042: true,
         expect: &[
-            "usb: port 5, route 0x2: detached",
-            "usb: port 5, route 0x1: detached",
+            "usb: port 5.2: detached",
+            "usb: port 5.1: detached",
             "usb: hot-plug: \"hot\" typed whole over USB",
             "usb: hot-plug: \"one\" typed whole over USB",
             "usb: hot-plug: \"two\" typed whole over USB",
