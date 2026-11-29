@@ -2,6 +2,10 @@
 //! error, never a panic, and a refused replace writes nothing.
 
 mod common;
+#[path = "hostile/harness.rs"]
+mod harness;
+#[path = "../../testkit/hostile.rs"]
+mod hostile;
 
 use common::*;
 use espfat::{Error, SECTOR, Volume};
@@ -226,5 +230,69 @@ fn random_damage_never_panics() {
             }
             let _ = v.replace("A.TXT", &pattern(700, 9));
         }
+    }
+}
+
+#[test]
+fn the_slot_volume_reads_what_the_fuzz_target_starts_from() {
+    for flags in 0..4 {
+        let mut disk = harness::base(flags);
+        let room = disk.size;
+        let mut v = Volume::open(&mut disk, 0, room).unwrap();
+        assert_eq!(
+            v.read_file("boot/slot", 4096).unwrap(),
+            harness::SLOT_RECORD
+        );
+        assert_eq!(
+            v.read_file("kai/blob", 1 << 16).unwrap(),
+            pattern(harness::BLOB_LEN, 3)
+        );
+        let usage = v.check().unwrap();
+        assert_eq!((usage.leaked, usage.bad), (0, 0));
+    }
+}
+
+/// Each seed returns, and every seed but the clean volumes is refused for what
+/// it names: the slot's reads end in an error, not in a panic or a loop.
+#[test]
+fn the_fuzz_target_returns_for_every_seed_and_a_mutation_of_it() {
+    for (n, (_, seed)) in (0u64..).zip(harness::seeds()) {
+        harness::espfat_read(&seed);
+        if seed.len() > 1 {
+            let mut disk = harness::disk(&seed).unwrap();
+            let room = disk.size;
+            let refused = match Volume::open(&mut disk, 0, room) {
+                Err(_) => true,
+                Ok(mut v) => {
+                    v.read_file("boot/slot", 4096).is_err()
+                        || v.read_file("kai/blob", 1 << 16).is_err()
+                        || v.check().is_err()
+                }
+            };
+            assert!(refused, "seed {n} describes a sound volume");
+        }
+        hostile::fuzz(&seed, 0xE5FA + n, 100, harness::espfat_read);
+        hostile::truncations(&seed, |_, cut| harness::espfat_read(cut));
+    }
+}
+
+#[test]
+fn a_hostile_volume_allocates_no_more_than_its_clusters_and_the_limit() {
+    for (_, seed) in harness::seeds() {
+        let ((), peak) = hostile::peak_alloc(|| harness::espfat_read(&seed));
+        assert!(peak < 32 << 20, "{peak} bytes");
+    }
+}
+
+/// Writes [`harness::seeds`] to `$FUZZ_SEED_DIR/espfat_read/`, for
+/// `.github/workflows/fuzz.yml` to run before libFuzzer.
+#[test]
+#[ignore = "writes the fuzz corpus seeds; fuzz.yml runs it"]
+fn write_fuzz_seeds() {
+    let dir = std::env::var("FUZZ_SEED_DIR").expect("FUZZ_SEED_DIR names the corpus folder");
+    for (n, (target, bytes)) in harness::seeds().into_iter().enumerate() {
+        let folder = std::path::Path::new(&dir).join(target);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("seed-{n}")), bytes).unwrap();
     }
 }
