@@ -605,6 +605,9 @@ fn execute(options: &Options) -> Result<(), String> {
             if case.rng {
                 args.extend(["-device".to_string(), "virtio-rng-pci".to_string()]);
             }
+            if case.iommu_platform {
+                qemu::net::confinable(&mut args)?;
+            }
             if case.bridge {
                 qemu::net_behind_bridge(&mut args);
             }

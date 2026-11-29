@@ -244,24 +244,27 @@ pub fn shadowed() -> bool {
 /// A zeroed `0x00RRGGBB` back buffer the size of `screen`, in contiguous frames
 /// in the direct map (kept for the kernel's life).
 fn make_shadow(screen: Surface) -> Option<Surface> {
-    use crate::virtio::hal::KernelHal;
-    use virtio_drivers::{BufferDirection, Hal, PAGE_SIZE};
-    let pages = (screen.width * screen.height * 4).div_ceil(PAGE_SIZE);
-    let (phys, virt) = KernelHal::dma_alloc(pages, BufferDirection::Both);
-    if phys == 0 {
+    // From the frame allocator, not the virtio HAL: no device is given it,
+    // so under `iommu=on` it is never mapped for one (round 152).
+    let bytes = (screen.width * screen.height * 4) as u64;
+    let pages = bytes.div_ceil(mm::PAGE_SIZE);
+    let Some(phys) = crate::memory::with(|m| m.allocate_contiguous(pages)) else {
         log!(
             "display: no frames for a 0x00RRGGBB back buffer over a non-BGRX GOP; \
              clients draw in the framebuffer"
         );
         return None;
-    }
+    };
+    let virt = (crate::memory::hhdm() + phys) as *mut u8;
+    // SAFETY: the frames were just allocated, and the direct map covers them.
+    unsafe { core::ptr::write_bytes(virt, 0, (pages * mm::PAGE_SIZE) as usize) };
     log!(
         "display: GOP pixels are packed by its masks; clients draw in a {}x{} back buffer",
         screen.width,
         screen.height
     );
     Some(Surface {
-        base: virt.cast::<u32>(),
+        base: NonNull::new(virt.cast::<u32>()).expect("direct-map address is not null"),
         width: screen.width,
         height: screen.height,
         stride: screen.width,

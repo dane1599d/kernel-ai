@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 mod boot;
 mod console;
 mod keys;
-mod net;
+pub mod net;
 mod shutdown;
 
 #[cfg(test)]

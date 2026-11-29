@@ -9,6 +9,12 @@
 //!   (section 2.4).
 //! - [`event`]: the 128-bit event log entries (section 2.5), decoded from
 //!   bytes the IOMMU wrote, so never trusted.
+//! - [`domain`]: one identity-mapped domain held by count, which frees a
+//!   table only after a completed flush, and who is confined in it.
+//! - [`refs`]: how many shares hold each page mapped, so a page two
+//!   buffers share stays mapped until both are done.
+//! - [`regions`]: the memory the domain holds for good, found without a
+//!   lock.
 //! - [`regs`]: the MMIO registers the command buffer and event log need
 //!   (section 3.3).
 //!
@@ -23,9 +29,12 @@
 extern crate alloc;
 
 pub mod command;
+pub mod domain;
 pub mod dte;
 pub mod event;
 pub mod pagetable;
+pub mod refs;
+pub mod regions;
 pub mod regs;
 
 /// Bits `lo..=hi` of `value`, shifted down.

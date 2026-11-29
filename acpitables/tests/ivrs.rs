@@ -276,3 +276,38 @@ fn the_platform_parse_keeps_the_ivrs() {
         )]
     );
 }
+
+/// `iommu=on` confines only a device its unit's IVHD lists, and QEMU lists
+/// only the functions present at boot: with a card at 00:03.0 (behind a
+/// root port in `q35-devices`) it is listed, and the bus behind the port
+/// too; with none (`q35`), 00:03.0 is not. Its flags are 0x11 (HtTunEn and
+/// IotlbSup), so the kernel's Control gets HtTunEn with Coherent.
+#[test]
+fn qemus_ivhd_lists_the_functions_present_and_no_others() {
+    let listed =
+        |bytes: &[u8], id: u16| ivrs::parse(bytes).unwrap().iommus()[0].device(id).is_some();
+    let (devices, bare) = (FIXTURES[1].1, FIXTURES[0].1);
+    assert!(listed(devices, 0x0018));
+    assert!(listed(devices, 0x0100));
+    assert!(!listed(bare, 0x0018));
+    assert!(!listed(bare, 0x0100));
+    for (name, bytes) in FIXTURES {
+        assert_eq!(
+            ivrs::parse(bytes).unwrap().iommus()[0].flags,
+            0x11,
+            "{name}"
+        );
+    }
+}
+
+/// `iommu=on` refuses a device whose DMA arrives under an alias: behind
+/// `q35-devices`' PCI bridge, bus 2 is listed with the bridge's 00:05.0
+/// (0x28) as its alias, while the card behind the root port has none.
+#[test]
+fn a_device_behind_qemus_pci_bridge_is_listed_under_the_bridges_alias() {
+    let ivrs = ivrs::parse(FIXTURES[1].1).unwrap();
+    let iommu = ivrs.iommus()[0];
+    assert_eq!(iommu.device(0x0205).and_then(|d| d.alias), Some(0x0028));
+    assert_eq!(iommu.device(0x0100).and_then(|d| d.alias), None);
+    assert_eq!(iommu.device(0x0018).and_then(|d| d.alias), None);
+}

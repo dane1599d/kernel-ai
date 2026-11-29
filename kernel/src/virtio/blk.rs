@@ -5,6 +5,7 @@
 //! in and out of it in place (see `hal.rs`). Every read and write is checked
 //! against the disk and the buffer before it reaches the driver, which panics on
 //! a length that is not a whole number of sectors. The disks go to `block`.
+//! Under `iommu=on` the staging buffer is held in the virtio domain for good.
 
 use super::hal::{self, KernelHal};
 use super::split::SplitTransport;
@@ -57,7 +58,7 @@ pub struct Disk {
     /// Whether the device offered FLUSH, and so negotiated it.
     flush: bool,
     /// [`STAGING_BYTES`] of contiguous frames in the direct map, used by this disk
-    /// alone and never freed.
+    /// alone and never freed (nor unmapped from the virtio domain).
     staging: &'static mut [u8],
 }
 
@@ -117,6 +118,16 @@ impl Disk {
         let staging = unsafe {
             core::slice::from_raw_parts_mut((memory::hhdm() + phys) as *mut u8, STAGING_BYTES)
         };
+        // Zeroed before the IOMMU maps it, so the device never reads the last
+        // owner's bytes; then held in the virtio domain for good, so a read or
+        // write shared in place maps nothing and needs no table frame.
+        staging.fill(0);
+        if let Err(unheld) = crate::iommu::domain::hold(phys, STAGING_BYTES as u64) {
+            if unheld == crate::iommu::domain::Unheld::Unmapped {
+                let _ = memory::with(|m| m.free_contiguous(phys, pages));
+            }
+            return Err("blk: the staging buffer does not map in the IOMMU");
+        }
         Ok(Disk {
             sectors: device.capacity(),
             block,

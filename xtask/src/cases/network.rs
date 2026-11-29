@@ -47,6 +47,47 @@ pub(super) const CASES: &[TestCase] = &[
         ],
         ..case("net-static", "test=net-static ip=static")
     },
+    IOMMU_ON,
+    // The same with a virtio-blk data disk and a virtio-rng, also confined:
+    // under iommu=on every virtio device is confined or not driven, so the
+    // GPT read and the entropy are translated DMA too.
+    TestCase {
+        name: "iommu-on (blk and rng)",
+        data: Some(super::apps::DATA),
+        rng: true,
+        expect: &[
+            "iommu: 00:02.0 kept for the virtio domain",
+            "iommu: 00:03.0 confined to the virtio domain",
+            "iommu: 00:04.0 confined to the virtio domain",
+            "iommu: 00:05.0 confined to the virtio domain",
+            "block: kai-data is blk disk ",
+            "entropy: virtio-rng mixed in",
+            "net-static: 3 of 3 pings to the gateway answered",
+            "net-static: the IOMMU logged no event under iommu=on",
+            "net-static: no IOMMU domain call had interrupts off",
+        ],
+        ..IOMMU_ON
+    },
+    // The same with a virtio-gpu, confined too, and the kernel console on
+    // it: every log line flushes through the GPU with interrupts off, which
+    // must reach neither the domain's lock nor the frame allocator (round
+    // 153); net-static counts any call that did. The GPU's `-vga none`
+    // frees 00:01.0, so the IOMMU takes it, the card 00:02.0 and the GPU
+    // 00:03.0.
+    TestCase {
+        name: "iommu-on (gpu console)",
+        gpu: true,
+        expect: &[
+            "iommu: 00:01.0 kept for the virtio domain",
+            "iommu: 00:02.0 confined to the virtio domain",
+            "iommu: 00:03.0 confined to the virtio domain",
+            "display: virtio-gpu offers ",
+            "net-static: 3 of 3 pings to the gateway answered",
+            "net-static: the IOMMU logged no event under iommu=on",
+            "net-static: no IOMMU domain call had interrupts off",
+        ],
+        ..IOMMU_ON
+    },
     // P5 task 1: a NetDest handle resolves only names under its hosts, a
     // connect counts only for what it resolved or names, and it only shrinks.
     TestCase {
@@ -147,3 +188,44 @@ pub(super) const CASES: &[TestCase] = &[
         ..case("net-stream-polled", "test=net-stream")
     },
 ];
+
+// ADR 0007 section 5, after spike S07-2: with iommu=on the card is
+// confined to the virtio domain, ACCESS_PLATFORM negotiated, so its
+// static address, pings and DNS are all translated DMA through a table
+// that holds only what the kernel handed a virtio device, and the IOMMU
+// logs no fault. QEMU's amd-iommu needs dma-remap=on to translate at all
+// (the S07-2 decisions row).
+const IOMMU_ON: TestCase = TestCase {
+    dns: true,
+    server: false,
+    iommu: true,
+    iommu_platform: true,
+    expect: &[
+        "iommu: 00:02.0 at 0xfed80000: a completion wait came back in ",
+        "iommu: 00:02.0 kept for the virtio domain",
+        "iommu: 00:03.0 confined to the virtio domain",
+        "static 10.0.2.15/24 via 10.0.2.2",
+        "net-static: 3 of 3 pings to the gateway answered",
+        "net-static: kai.test resolved to 10.0.2.99 through dns=",
+        "net-static: the IOMMU logged no event under iommu=on",
+        "net-static: no IOMMU domain call had interrupts off",
+    ],
+    forbid: &[
+        "pkg: FAIL",
+        "cannot ask yet",
+        "dropped a result",
+        "did not reach the app",
+        "supervision: supervisor died",
+        super::ROOM_WARNING,
+        "NOT DRIVEN under iommu=on",
+        "did not complete",
+        "do not map in the IOMMU",
+        "does not map in the IOMMU",
+        "did not unmap",
+        "no unit kept",
+        "no room to note DMA frames",
+        "are kept:",
+        "stays mapped:",
+    ],
+    ..case("iommu-on", "test=net-static ip=static iommu=on")
+};

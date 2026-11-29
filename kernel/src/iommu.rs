@@ -9,14 +9,22 @@
 //! With `iommu=on` (or `iommu=check`), each IOMMU gets a device table of pass-through entries
 //! (IV clear, so interrupts pass as sent), a command buffer and an event
 //! log, and one COMPLETION_WAIT proves the IOMMU reads its commands; a unit
-//! that fails is turned off again. Nothing is translated: every device keeps
-//! reaching memory as before. `iommu=off` says so and does nothing.
+//! that fails is turned off again, its memory freed once both rings have
+//! stopped. Its Control bits follow the IVHD's flags, with Coherent always
+//! ([`amdvi::regs::control::from_ivhd`]). `iommu=check` translates nothing.
+//! `iommu=on` keeps the first unit that comes up for the virtio domain
+//! ([`domain`]): every virtio device is confined to what the kernel handed
+//! any virtio device, or not driven (also when no unit was kept), and every
+//! other device passes through.
+//! `iommu=off` says so and does nothing.
 //!
 //! The formats are `amdvi`'s; this module only maps the registers, gives the
 //! IOMMU its memory and writes the registers in order. `iommu=check` (the
 //! `iommu` boot case) then proves the command and event-log formats against
 //! the IOMMU itself ([`check`]); it ends on a deliberately bad command, which
 //! real hardware answers by halting the command buffer, so it is for QEMU.
+
+pub mod domain;
 
 use crate::{hpet, log, memory};
 use alloc::vec::Vec;
@@ -42,6 +50,18 @@ const PASS_THROUGH_DOMAIN: u16 = 1;
 
 /// Reads the IVRS the platform parse kept and brings up each IOMMU in it.
 pub fn init(platform: &acpitables::Platform, cmdline: &str) {
+    let said = |word: &str| cmdline.split_whitespace().any(|w| w == word);
+    let asked = said("iommu=on") && !said("iommu=off");
+    if asked {
+        domain::ask();
+    }
+    init_units(platform, said);
+    if asked && !domain::on() {
+        log!("iommu: iommu=on, but no unit kept: virtio devices are NOT DRIVEN");
+    }
+}
+
+fn init_units(platform: &acpitables::Platform, said: impl Fn(&str) -> bool) {
     let Some(ivrs) = &platform.ivrs else {
         return;
     };
@@ -52,7 +72,6 @@ pub fn init(platform: &acpitables::Platform, cmdline: &str) {
         units.len(),
         ivrs.dropped
     );
-    let said = |word: &str| cmdline.split_whitespace().any(|w| w == word);
     if said("iommu=off") {
         log!("iommu: off on the command line; DMA is not confined");
         return;
@@ -65,7 +84,7 @@ pub fn init(platform: &acpitables::Platform, cmdline: &str) {
     for unit in units {
         let id = unit.device_id;
         let (bus, device, function) = (id >> 8, id >> 3 & 31, id & 7);
-        match bring_up(unit.base) {
+        match bring_up(unit.base, unit.flags) {
             Ok((mut on, ns)) => {
                 log!(
                     "iommu: {bus:02x}:{device:02x}.{function} at {:#x}: a completion wait came back in {} us; every device passes through",
@@ -79,6 +98,14 @@ pub fn init(platform: &acpitables::Platform, cmdline: &str) {
                         &platform.oem_id,
                     );
                     check(&mut on, id, qemu);
+                }
+                if said("iommu=on") && !domain::on() {
+                    match domain::keep(on, unit.clone()) {
+                        Ok(()) => log!(
+                            "iommu: {bus:02x}:{device:02x}.{function} kept for the virtio domain"
+                        ),
+                        Err(why) => log!("iommu: no virtio domain: {why}"),
+                    }
                 }
             }
             Err(why) => log!(
@@ -129,6 +156,8 @@ fn release(phys: u64, pages: u64) {
 struct Unit {
     mmio: Mmio,
     ring: CommandRing,
+    /// The device table's physical address.
+    devices: u64,
     commands: u64,
     events: u64,
     store: u64,
@@ -204,15 +233,17 @@ impl Unit {
 
 /// Gives the IOMMU at `base` its device table, command buffer and event
 /// log, turns it on, and waits for one COMPLETION_WAIT: the unit, and how
-/// long that took in nanoseconds. On an error the IOMMU is left off and its
-/// memory freed.
-fn bring_up(base: u64) -> Result<(Unit, u64), &'static str> {
-    let flags = PageTableFlags::PRESENT
+/// long that took in nanoseconds. Control takes the IVHD's `flags`. On an
+/// error the IOMMU is left off, and its memory freed once its rings have
+/// stopped. Control keeps the bits it had (`before`) and adds the IVHD's;
+/// the kernel clears none the firmware set.
+fn bring_up(base: u64, flags: u8) -> Result<(Unit, u64), &'static str> {
+    let uncached = PageTableFlags::PRESENT
         | PageTableFlags::WRITABLE
         | PageTableFlags::NO_CACHE
         | PageTableFlags::WRITE_THROUGH
         | PageTableFlags::NO_EXECUTE;
-    let mmio = Mmio(memory::map_physical(base, MMIO_BYTES, flags)?);
+    let mmio = Mmio(memory::map_physical(base, MMIO_BYTES, uncached)?);
     if mmio.read(regs::CONTROL) & control::IOMMU_EN != 0 {
         return Err("already on when the kernel started");
     }
@@ -266,10 +297,11 @@ fn bring_up(base: u64) -> Result<(Unit, u64), &'static str> {
     }
     let before = mmio.read(regs::CONTROL);
     let on = control::IOMMU_EN | control::CMD_BUF_EN | control::EVENT_LOG_EN;
-    mmio.write(regs::CONTROL, before | on);
+    mmio.write(regs::CONTROL, before | control::from_ivhd(flags) | on);
     let mut unit = Unit {
         mmio,
         ring: CommandRing::new(COMMANDS).expect("256 commands is a ring"),
+        devices,
         commands,
         events,
         store,
@@ -279,6 +311,16 @@ fn bring_up(base: u64) -> Result<(Unit, u64), &'static str> {
         Ok(ns) => Ok((unit, ns)),
         Err(why) => {
             unit.mmio.write(regs::CONTROL, before);
+            // The IOMMU may still read the ring, write the log or store the
+            // wait until CmdBufRun and EventLogRun read 0.
+            let started = hpet::nanos();
+            while !status::stopped(unit.mmio.read(regs::STATUS)) {
+                if hpet::nanos() - started > WAIT_NS {
+                    log!("iommu: its rings did not stop within 100 ms; their memory is kept");
+                    return Err(why);
+                }
+                core::hint::spin_loop();
+            }
             free();
             Err(why)
         }

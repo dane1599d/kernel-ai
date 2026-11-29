@@ -68,6 +68,9 @@ pub struct TestCase {
     pub no_hpet: bool,
     /// Boot with `-device amd-iommu` (ADR 0007 section 5).
     pub iommu: bool,
+    /// The virtio devices with `iommu_platform=on`, and the IOMMU with
+    /// `dma-remap=on`, so `iommu=on` confines them (ADR 0007, S07-2).
+    pub iommu_platform: bool,
     /// Attach the disk as an NVMe controller (`-device nvme`) instead of
     /// virtio-blk.
     pub nvme: bool,
@@ -272,6 +275,7 @@ pub(crate) const fn case(name: &'static str, cmdline: &'static str) -> TestCase 
         no_8042: false,
         no_hpet: false,
         iommu: false,
+        iommu_platform: false,
         kvm_only: false,
         nvme: false,
         four_k: false,

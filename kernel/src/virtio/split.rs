@@ -45,6 +45,9 @@ const QUEUE_DEVICE: u64 = 48;
 const NO_VECTOR: u16 = 0xFFFF;
 /// Queues whose rings are kept: the network card's two.
 const KEPT_QUEUES: usize = 2;
+/// VIRTIO_F_ACCESS_PLATFORM (VirtIO 1.2, 6): the device's DMA goes through
+/// the platform's IOMMU, so it uses the addresses the driver gives as IOVAs.
+const ACCESS_PLATFORM: u64 = 1 << 33;
 /// How long a reset is waited for before the device is given up (H7-4).
 pub const RESET_TIMEOUT_NS: u64 = 100_000_000;
 /// Command register bit 2.
@@ -84,6 +87,8 @@ pub struct SplitTransport {
     rings: [Option<Rings>; KEPT_QUEUES],
     /// Whether the device took that entry when the queue was set up.
     routed_taken: bool,
+    /// Whether `iommu=on` confined it, so ACCESS_PLATFORM is acked.
+    confined: bool,
 }
 
 impl SplitTransport {
@@ -105,6 +110,30 @@ impl SplitTransport {
             routed: None,
             routed_taken: false,
             rings: [None; KEPT_QUEUES],
+            confined: false,
+        }
+    }
+
+    /// Under `iommu=on`, confines the device to the virtio domain before
+    /// it is driven, so ACCESS_PLATFORM is acked; or refuses it, with a
+    /// line saying why, so it is never driven on pass-through
+    /// ([`crate::iommu::domain::admit`]). Without `iommu=on`, nothing.
+    pub fn admit(mut self) -> core::result::Result<Self, &'static str> {
+        let offered = self.inner.read_device_features() & ACCESS_PLATFORM != 0;
+        let f = self.function;
+        let (bus, device, function) = (f.bus, f.device, f.function);
+        match crate::iommu::domain::admit(requester_id(f), offered) {
+            Ok(confined) => {
+                if confined {
+                    log!("iommu: {bus:02x}:{device:02x}.{function} confined to the virtio domain");
+                }
+                self.confined = confined;
+                Ok(self)
+            }
+            Err(why) => {
+                log!("iommu: {bus:02x}:{device:02x}.{function} NOT DRIVEN under iommu=on: {why}");
+                Err("refused under iommu=on")
+            }
         }
     }
 
@@ -187,7 +216,8 @@ impl Transport for SplitTransport {
     }
 
     fn write_driver_features(&mut self, driver_features: u64) {
-        self.inner.write_driver_features(driver_features)
+        let platform = if self.confined { ACCESS_PLATFORM } else { 0 };
+        self.inner.write_driver_features(driver_features | platform)
     }
 
     fn max_queue_size(&mut self, queue: u16) -> u32 {
@@ -318,6 +348,12 @@ impl Drop for SplitTransport {
             self.access.read(address, 0x04);
         }
     }
+}
+
+/// `function`'s requester ID, as the IOMMU's device table indexes it:
+/// bus << 8 | device << 3 | function.
+fn requester_id(function: DeviceFunction) -> u16 {
+    u16::from(function.bus) << 8 | u16::from(function.device) << 3 | u16::from(function.function)
 }
 
 /// The 16 bits at `phys` in a ring, through the direct map.

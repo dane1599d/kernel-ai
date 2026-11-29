@@ -395,8 +395,9 @@ const NOTIFY_MAP_BYTES: u64 = 64 * 1024;
 
 /// The transport of a virtio function, once its capabilities and its queues'
 /// notify offsets are checked: virtio-drivers' own `PciTransport::new` and
-/// notify trust them (bug hunt 7, H7-1 to H7-3). A transport refused after it
-/// was made is dropped with a bounded reset (H7-4).
+/// notify trust them (bug hunt 7, H7-1 to H7-3), and admitted under
+/// `iommu=on` ([`SplitTransport::admit`]). A transport refused after it was
+/// made is dropped with a bounded reset (H7-4).
 fn virtio_transport(
     root: &mut PciRoot<EcamAccess>,
     access: &EcamAccess,
@@ -441,7 +442,9 @@ fn virtio_transport(
     if !transport.notify_offsets_fit(queues) {
         return Err("a queue's notify offset lies past the mapped part of its notify region");
     }
-    Ok(transport)
+    // Under `iommu=on`, confined before any queue is set up, or refused
+    // (and reset as it drops).
+    transport.admit()
 }
 
 /// Gives the function's first MSI-X entry a vector of its own, delivered to the

@@ -99,6 +99,24 @@ pub fn static_check() -> Result<(), &'static str> {
         return Err("net-static: kai.test did not resolve to 10.0.2.99");
     }
     log!("net-static: kai.test resolved to 10.0.2.99 through dns=");
+    // Under iommu=on, all of that was translated DMA: the IOMMU logged
+    // nothing it blocked.
+    if crate::iommu::domain::on() {
+        let events = crate::iommu::domain::events()?;
+        if !events.is_empty() {
+            log!("net-static: the IOMMU logged {events:?}");
+            return Err("net-static: the IOMMU logged events under iommu=on");
+        }
+        log!("net-static: the IOMMU logged no event under iommu=on");
+        // Nothing reached the domain's lock or its frames from the log
+        // path (a virtio-gpu console's flush), which runs with interrupts off.
+        let off = crate::iommu::domain::interrupts_off();
+        if off != 0 {
+            log!("net-static: {off} IOMMU domain calls had interrupts off");
+            return Err("net-static: the IOMMU domain was reached with interrupts off");
+        }
+        log!("net-static: no IOMMU domain call had interrupts off");
+    }
     Ok(())
 }
 

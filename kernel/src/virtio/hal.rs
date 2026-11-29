@@ -13,9 +13,24 @@
 //! its init if it cannot get them, giving back what it got when its init fails
 //! later ([`give_back`]); and each bounces only buffers of at most
 //! [`SLOT_BYTES`], which its own constants assert at compile time.
+//!
+//! With `iommu=on`, everything handed to a device is held in the virtio
+//! domain ([`crate::iommu::domain`]) while the device has it: the bounce
+//! slots for good, `dma_alloc` memory until `dma_dealloc`, and a buffer
+//! shared in place until `unshare`. Memory the domain could not unmap is
+//! never freed. Mapping a buffer shared in place can need a table frame;
+//! without one, a buffer that fits a slot is bounced instead.
+//!
+//! A buffer shared in place inside `dma_alloc` memory, which the domain
+//! holds until `dma_dealloc`, takes no hold of its own, and so no lock
+//! ([`HELD`]): the virtio-gpu console's flush shares its command page from
+//! `log!`, with interrupts off, where nothing may reach the domain's lock or
+//! the frame allocator (round 153).
 
+use crate::iommu::domain;
 use crate::{log, memory, threads};
 use alloc::vec::Vec;
+use amdvi::regions::{Region, Regions};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 use mm::bounce::{BouncePool, SLOT_BYTES};
@@ -39,6 +54,11 @@ static IN_PLACE: AtomicU64 = AtomicU64::new(0);
 pub fn in_place_shares() -> u64 {
     IN_PLACE.load(Ordering::Relaxed)
 }
+
+/// The `dma_alloc` memory the virtio domain holds, for [`KernelHal::share`]
+/// to find without a lock. Under `iommu=on` an allocation that finds no free
+/// entry fails, so no `dma_alloc` buffer is shared with a hold of its own.
+static HELD: Regions<64> = Regions::new();
 
 /// The bounce slots every wrapper added, shared by all of them: `share` does not
 /// know which device it shares for.
@@ -79,9 +99,21 @@ pub fn add_slots(slots: u64) -> Result<Slots, &'static str> {
             give_back(added);
             return Err("virtio: out of frames for bounce slots");
         };
+        // SAFETY: the frames were just allocated and the direct map covers
+        // them. Zeroed before the IOMMU maps them for good: a bounce copies
+        // only a buffer's length, so a slot's tail would show a device the
+        // last owner's bytes.
+        unsafe { core::ptr::write_bytes(direct_map(phys), 0, (pages * mm::PAGE_SIZE) as usize) };
+        if let Err(unheld) = domain::hold(phys, pages * mm::PAGE_SIZE) {
+            if unheld == domain::Unheld::Unmapped {
+                let _ = release(phys, pages as usize);
+            }
+            give_back(added);
+            return Err("virtio: the bounce slots do not map in the IOMMU");
+        }
         if with_pool(|pool| pool.add(phys, pages * per_page)).is_err() {
             // The frames were not handed out; give them back.
-            let _ = release(phys, pages as usize);
+            free_run(phys, pages);
             give_back(added);
             return Err("virtio: the bounce pool cannot track more slots");
         }
@@ -97,13 +129,19 @@ pub fn add_slots(slots: u64) -> Result<Slots, &'static str> {
 pub fn give_back(slots: Slots) {
     for (phys, pages) in slots.runs {
         match with_pool(|pool| pool.remove(phys)) {
-            Ok(_) => {
-                if release(phys, pages as usize).is_err() {
-                    log!("virtio: cannot free the bounce frames at {phys:#x}");
-                }
-            }
+            Ok(_) => free_run(phys, pages),
             Err(error) => log!("virtio: bounce slots at {phys:#x} kept ({error:?})"),
         }
+    }
+}
+
+/// Frees a run of bounce frames out of the pool, once the IOMMU no longer
+/// reaches it.
+fn free_run(phys: u64, pages: u64) {
+    if let Err(why) = domain::release(phys, pages * mm::PAGE_SIZE) {
+        log!("virtio: the bounce frames at {phys:#x} are kept: {why}");
+    } else if release(phys, pages as usize).is_err() {
+        log!("virtio: cannot free the bounce frames at {phys:#x}");
     }
 }
 
@@ -158,8 +196,34 @@ unsafe impl Hal for KernelHal {
             return (0, NonNull::dangling());
         };
         let virt = direct_map(phys);
-        // SAFETY: the frames were just allocated and are mapped by the direct map.
+        // SAFETY: the frames were just allocated and are mapped by the direct
+        // map. Zeroed before the IOMMU maps them, so no device reads the last
+        // owner's bytes.
         unsafe { core::ptr::write_bytes(virt, 0, pages * PAGE_SIZE) };
+        if let Err(unheld) = domain::hold(phys, (pages * PAGE_SIZE) as u64) {
+            match unheld {
+                domain::Unheld::Unmapped => {
+                    let _ = release(phys, pages);
+                }
+                domain::Unheld::Kept => {
+                    log!("virtio: DMA frames at {phys:#x} are kept: unmapped but not flushed")
+                }
+            }
+            return (0, NonNull::dangling());
+        }
+        // Noted after the hold, so a share found here is always mapped. Under
+        // `iommu=on` one that cannot be noted is no allocation: its shares
+        // would take holds of their own, and the console's from `log!`.
+        if domain::on() && !Region::new(phys, pages as u64).is_some_and(|region| HELD.add(region)) {
+            log!("virtio: no room to note DMA frames at {phys:#x}; the allocation fails");
+            match domain::release(phys, (pages * PAGE_SIZE) as u64) {
+                Ok(()) => {
+                    let _ = release(phys, pages);
+                }
+                Err(why) => log!("virtio: DMA frames at {phys:#x} are kept: {why}"),
+            }
+            return (0, NonNull::dangling());
+        }
         (
             phys,
             NonNull::new(virt).expect("direct-map address is not null"),
@@ -167,6 +231,15 @@ unsafe impl Hal for KernelHal {
     }
 
     unsafe fn dma_dealloc(phys: PhysAddr, _virt: NonNull<u8>, pages: usize) -> i32 {
+        // Dropped before the unmap, so no share finds it once it may go.
+        if let Some(region) = Region::new(phys, pages as u64) {
+            HELD.remove(region);
+        }
+        if let Err(why) = domain::release(phys, (pages * PAGE_SIZE) as u64) {
+            // The device may still reach them: kept, never reused.
+            log!("virtio: DMA frames at {phys:#x} are kept: {why}");
+            return 0;
+        }
         match release(phys, pages) {
             Ok(()) => 0,
             Err(_) => -1,
@@ -180,11 +253,21 @@ unsafe impl Hal for KernelHal {
     }
 
     unsafe fn share(buffer: NonNull<[u8]>, _direction: BufferDirection) -> PhysAddr {
-        if let Some(phys) = in_place(buffer) {
-            IN_PLACE.fetch_add(1, Ordering::Relaxed);
-            return phys;
-        }
         let len = buffer.len();
+        if let Some(phys) = in_place(buffer) {
+            if HELD.covers(phys, len as u64) {
+                IN_PLACE.fetch_add(1, Ordering::Relaxed);
+                return phys;
+            }
+            if domain::hold(phys, len as u64).is_ok() {
+                IN_PLACE.fetch_add(1, Ordering::Relaxed);
+                return phys;
+            }
+            // A slot is mapped already; a larger buffer has nowhere to go.
+            if len as u64 > SLOT_BYTES {
+                panic!("virtio: a {len}-byte buffer shared in place does not map in the IOMMU");
+            }
+        }
         // Neither can happen while every wrapper keeps to its slots and refuses
         // larger buffers first (see the module's docs); the queue would notify the
         // device of whatever came back, so there is nothing safe to return.
@@ -209,6 +292,12 @@ unsafe impl Hal for KernelHal {
         // The same buffer gets the same answer as in `share`: used in place, there
         // is nothing to copy back or free.
         if in_place(buffer) == Some(phys) {
+            if HELD.covers(phys, buffer.len() as u64) {
+                return;
+            }
+            if let Err(why) = domain::release(phys, buffer.len() as u64) {
+                log!("virtio: a buffer at {phys:#x} shared in place stays mapped: {why}");
+            }
             return;
         }
         if !with_pool(|pool| pool.is_taken(phys)) {
