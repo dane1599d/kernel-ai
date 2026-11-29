@@ -150,6 +150,7 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         gpu: true,
         memory_mib: Some(2048),
         min_timeout: Some(std::time::Duration::from_secs(1_200)),
+        forbid: DESK_PERF_FORBID,
         expect: &[
             "desk-perf: reference p50 ",
             "desk-perf: stream p50 ",
@@ -170,6 +171,7 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         gpu: true,
         memory_mib: Some(2048),
         min_timeout: Some(std::time::Duration::from_secs(1_200)),
+        forbid: DESK_PERF_FORBID,
         expect: &[
             "desk-perf: reference p50 ",
             "desk-perf: stream p50 ",
@@ -504,6 +506,18 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         ],
         ..case("desk-takeover", "test=desk-takeover")
     },
+];
+
+/// The desk-perf cases' forbid: the base list, and a hog gone before (f) ended,
+/// which would leave the loaded drag measured with less load than it names.
+const DESK_PERF_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    crate::cases::ROOM_WARNING,
+    "desk-perf: (f) hog-",
 ];
 
 /// What changes while the desk is still (the tray's chip, memory and
