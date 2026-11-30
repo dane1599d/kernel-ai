@@ -504,6 +504,10 @@ impl EditorWindow {
             self.screen
                 .note(format!("{path} was not opened again: {why}"), true);
         }
+        // The text kept may have been put on a new screen, with no request out.
+        if self.files.take_replaced() {
+            self.tickets.clear();
+        }
     }
 
     /// `editor_status`: the file and line, the edits made and how the last build

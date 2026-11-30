@@ -93,3 +93,34 @@ fn a_status_does_not_bring_back_a_window_the_person_closed() {
     assert_eq!(app.window(), None);
     assert!(os.puts.is_empty());
 }
+
+/// A checkpoint whose path the editor will not ask the door for puts its text
+/// on a new screen without any reply; that is not the replacing of a later one.
+#[test]
+fn a_screen_replaced_on_waking_is_not_counted_against_a_later_reply() {
+    let (app, os) = edited();
+    let kept = app.export(comp_editor_window::SCHEMA).unwrap();
+    let mut state: comp_editor_window::V1 =
+        compsdk::state::decode(&kept, comp_editor_window::SCHEMA).unwrap();
+    state.path = Some(String::from("/etc/hosts"));
+    let kept = compsdk::state::encode(comp_editor_window::SCHEMA, &state);
+    let mut os = Os {
+        disk: os.disk.clone(),
+        ..Os::default()
+    };
+    let mut woke = EditorWindow::import(&kept, comp_editor_window::SCHEMA).unwrap();
+    woke.on_size(&mut os, 10, 60).unwrap();
+    assert!(os.pending.is_empty(), "no read for that path");
+    save(&mut woke, &mut os);
+    // A source takes its place, and a read the agent asks for is refused.
+    woke.act_open(&mut os, "notes", "src/lib.rs", 1).unwrap();
+    assert_eq!(os.edit_ticket, 1);
+    open_file(&mut woke, &mut os, OTHER).unwrap();
+    let (ticket, _) = os.pending.remove(0);
+    woke.on_file_reply(&mut os, ticket, Err(String::from("denied: not yours")))
+        .unwrap();
+    // The open's answer is still the screen's: it asks for what it shows next.
+    woke.on_edit_reply(&mut os, 1, Ok(b"ok opened notes 2".to_vec()))
+        .unwrap();
+    assert_eq!(os.edit_ticket, 2, "{:?}", os.log);
+}

@@ -150,11 +150,6 @@ impl Files {
         std::mem::take(&mut self.replaced)
     }
 
-    /// Whether a request is out.
-    pub(crate) fn busy(&self) -> bool {
-        self.job.is_some()
-    }
-
     /// The path of the file open, if any.
     pub(crate) fn path(&self) -> Option<&str> {
         self.editor.as_ref().map(FileEditor::path)
@@ -167,6 +162,7 @@ impl Files {
         }
         self.new = false;
         self.restore = None;
+        self.replaced = false;
         // A read still out would open its file over the source that takes the
         // place of this one: its answer is not wanted.
         if matches!(self.job, Some(Job::Read { .. })) {
