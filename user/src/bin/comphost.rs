@@ -163,6 +163,20 @@ impl Env for SysEnv {
         sys::time_ns() / 1_000_000
     }
 
+    fn instance_seed(&mut self) -> u64 {
+        let mut bytes = [0u8; 8];
+        match sys::entropy(&mut bytes) {
+            Ok(8) => u64::from_le_bytes(bytes),
+            // No RDSEED or RDRAND: the date in ms, which differs between
+            // instances unless the clock was set back or there is none.
+            _ => {
+                let since_boot_ms = sys::time_ns() / 1_000_000;
+                let date_s = sys::clock_now().unwrap_or(0);
+                date_s.wrapping_mul(1000).wrapping_add(since_boot_ms % 1000)
+            }
+        }
+    }
+
     fn log(&mut self, text: &str) {
         println!("{text}");
     }

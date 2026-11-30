@@ -58,6 +58,10 @@ impl Env for WithDisk {
         self.inner.now_ms()
     }
 
+    fn instance_seed(&mut self) -> u64 {
+        self.inner.instance_seed()
+    }
+
     fn log(&mut self, text: &str) {
         self.inner.log(text);
     }
