@@ -475,8 +475,11 @@ fn bounds_of(m: &dyn Measure, ops: &[Op]) -> Rect {
 /// to stay in the box: the caret's x lies inside it, and the text does not stop
 /// short of the box's right edge once it fits again.
 pub fn follow_carets(tree: &Tree, places: &Places, st: &mut State, m: &dyn Measure) {
-    st.hscroll.retain(|id, _| tree.get(*id).is_some());
-    let Some(id) = st.focus else {
+    // Only the focused field keeps its offset: another reads from its start
+    // again, whatever the app set its value to meanwhile.
+    let focus = st.focus;
+    st.hscroll.retain(|id, _| Some(*id) == focus);
+    let Some(id) = focus else {
         return;
     };
     let (Some(Widget::TextLine(f)), Some(p)) = (tree.get(id).map(|n| &n.widget), places.get(&id))

@@ -196,3 +196,44 @@ fn the_thumb_of_a_padded_scroll_view_is_at_the_end_when_the_offset_is() {
     assert!(ys[11] < ys[12], "{ys:?}");
     assert_eq!(ys[12], 100 - 17, "{ys:?}");
 }
+
+#[test]
+fn a_field_the_app_resets_after_it_lost_focus_reads_from_its_start() {
+    let mut w = Window::new("t", 200, 100);
+    let field = |v: &str| {
+        Widget::TextLine(TextField {
+            label: String::new(),
+            value: v.into(),
+            placeholder: String::new(),
+            max_len: 2000,
+        })
+    };
+    w.put(1, ROOT, Layout::FIT, field(&"a".repeat(50))).unwrap();
+    w.put(
+        2,
+        ROOT,
+        Layout::FIT,
+        Widget::Button {
+            text: "ok".into(),
+            action: None,
+        },
+    )
+    .unwrap();
+    w.focus(1).unwrap();
+    w.commit(&FixedAdvance);
+    w.focus(2).unwrap();
+    w.put(1, ROOT, Layout::FIT, field("hi")).unwrap();
+    let f = w.commit(&FixedAdvance);
+    let x = f
+        .list
+        .groups
+        .iter()
+        .filter(|g| g.node == 1)
+        .flat_map(|g| &g.ops)
+        .find_map(|op| match op {
+            Op::Text { x, text, .. } if text == "hi" => Some(*x),
+            _ => None,
+        })
+        .unwrap();
+    assert!((0..200).contains(&x), "{x}");
+}
