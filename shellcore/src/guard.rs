@@ -116,7 +116,6 @@ pub fn refused(call: &str, arg: &str, value: &str) -> String {
     format!("{call}'s {arg} \"{value}\" is a placeholder; use the name the request gives, or ask")
 }
 
-/// Whether `row`'s argument `arg` is what the call acts on.
 /// The first free target of a direct call to `row` whose value is a
 /// placeholder for `line`, as `(argument, value)`: the shell asks which one
 /// instead of running the call. An enum target is checked by its type. A
@@ -127,12 +126,9 @@ pub fn placeholder_target<'a>(
     args: impl IntoIterator<Item = (&'a str, &'a str)>,
     line: &str,
 ) -> Option<(&'a str, &'a str)> {
-    use agentabi::ArgType;
     args.into_iter().find_map(|(name, value)| {
         let named = row.args.iter().find(|arg| arg.name == name);
-        let free = named.is_some_and(|arg| {
-            !matches!(arg.ty, ArgType::Enum(_) | ArgType::Opt(ArgType::Enum(_)))
-        });
+        let free = named.is_some_and(|arg| !closed(&arg.ty));
         let item = value
             .split(agentabi::consent::ITEM)
             .find(|item| placeholder(item, line))?;
@@ -140,6 +136,18 @@ pub fn placeholder_target<'a>(
     })
 }
 
+/// Whether `ty` takes only values its row declares: an enum, or an option or a
+/// list of one, whose values are never a model's placeholder however they read.
+fn closed(ty: &agentabi::ArgType) -> bool {
+    use agentabi::ArgType;
+    match ty {
+        ArgType::Enum(_) => true,
+        ArgType::Opt(inner) | ArgType::List(inner, _) => closed(inner),
+        _ => false,
+    }
+}
+
+/// Whether `row`'s argument `arg` is what the call acts on.
 pub fn is_target(row: &agentabi::Action, arg: &str) -> bool {
     row.args
         .iter()
