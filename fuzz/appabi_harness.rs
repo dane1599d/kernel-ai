@@ -115,6 +115,10 @@ impl Guest for Bytes<'_> {
         })
     }
 
+    fn has_export(&mut self, _: &str) -> bool {
+        true
+    }
+
     fn rep(&mut self, h: u32) -> Result<u32, Trap> {
         Ok(h)
     }
@@ -150,7 +154,12 @@ pub fn appabi_call(data: &[u8]) -> bool {
         return false;
     };
     let value = value.expect("a function with a result gives a value");
-    let printed = wave::print(&value, &ty).expect("a lifted value has its type");
+    let printed = match wave::print(&value, &ty) {
+        Ok(printed) => printed,
+        // Lifted within the budget, but longer than any reply as text.
+        Err(why) if why == wave::TOO_LONG || why.ends_with("too long to print") => return true,
+        Err(why) => panic!("a lifted value has its type: {why}"),
+    };
     if printed.len() <= MAX_TEXT {
         let again = wave::parse(&printed, &ty).expect("a printed value reads");
         assert_eq!(wave::print(&again, &ty).unwrap(), printed);
@@ -171,7 +180,13 @@ pub fn appabi_wave(data: &[u8]) {
     let shapes = shapes();
     let ty = &shapes[pick as usize % shapes.len()];
     if let Ok(value) = wave::parse(text, ty) {
-        let printed = wave::print(&value, ty).expect("a parsed value prints");
+        let printed = match wave::print(&value, ty) {
+            Ok(printed) => printed,
+            // Text near the limit can print longer than it read (a left-out
+            // `none` field, an escape written out).
+            Err(why) if why == wave::TOO_LONG => return,
+            Err(why) => panic!("a parsed value prints: {why}"),
+        };
         let again = wave::parse(&printed, ty).expect("printed text parses");
         assert_eq!(wave::print(&again, ty).unwrap(), printed);
     }
