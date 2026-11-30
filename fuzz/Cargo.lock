@@ -377,6 +377,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
+name = "cpufeat"
+version = "0.1.0-dev"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -964,6 +968,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "infer"
+version = "0.1.0-dev"
+dependencies = [
+ "bpe",
+ "gguf",
+ "libm",
+ "quant",
+]
+
+[[package]]
 name = "inout"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1112,6 +1126,7 @@ dependencies = [
  "kaimem",
  "kainet",
  "kaipkg",
+ "kaiprofile",
  "kaituf",
  "kaizip",
  "libfuzzer-sys",
@@ -1124,6 +1139,7 @@ dependencies = [
  "pci",
  "promptcore",
  "rustls",
+ "semindex",
  "serde_json",
  "shellcore",
  "surfabi",
@@ -1580,6 +1596,13 @@ name = "promptcore"
 version = "0.1.0-dev"
 
 [[package]]
+name = "quant"
+version = "0.1.0-dev"
+dependencies = [
+ "cpufeat",
+]
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1809,6 +1832,16 @@ dependencies = [
  "hybrid-array",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "semindex"
+version = "0.1.0-dev"
+dependencies = [
+ "bpe",
+ "diskmap",
+ "infer",
+ "libm",
 ]
 
 [[package]]

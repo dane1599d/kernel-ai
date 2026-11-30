@@ -36,7 +36,8 @@
 # records, `kai-memory 1` (`kaimem_text`), `kai-goals 1` (`goals_text`) and
 # `pkg`'s store (`kaipkg_store`, kaipkg/tests/hostile/store.rs), seeded by their
 # crates' hostile tests; and promptcore's `kai-cc 1` wire (`cc_wire`) and the
-# entries it prepares (`cc_entry`), in fuzz/cc_harness.rs.
+# entries it prepares (`cc_entry`), in fuzz/cc_harness.rs; and two agent records, `kai-profile 1` (`kai_profile`) and
+# `kai-index 1` (`kai_index`), in fuzz/{profile,index}_harness.rs.
 # The targets are fuzz/fuzz_targets/*.rs, outside the workspace; their bodies
 # are fuzz/harness.rs, fuzz/surfabi_harness.rs, fuzz/look_harness.rs and
 # fuzz/media_harness.rs, which
@@ -164,6 +165,8 @@ jobs:
             goals_text) seed="-p goalcore --test hostile" ;;
             kaipkg_store) seed="-p kaipkg --test hostile" ;;
             cc_wire | cc_entry) seed="-p promptcore --test hostile" ;;
+            kai_profile) seed="-p kaiprofile --test hostile" ;;
+            kai_index) seed="-p semindex --test hostile" ;;
             # llmproto is a model path, so its tests carry no seeds: they are files.
             llm_answer) mkdir -p "$FUZZ_SEED_DIR/$TARGET"; cp fuzz/seeds/llm_answer/* "$FUZZ_SEED_DIR/$TARGET/"; exit 0 ;;
             nvme_identify) seed="-p nvme --test hostile" ;;
