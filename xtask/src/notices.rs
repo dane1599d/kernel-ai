@@ -10,8 +10,10 @@
 //! its version or a licence does; a PR that adds a crate of our own leaves it alone.
 //! `--check-sbom FILE` checks the release's CycloneDX SBOM against it: every crate
 //! of its Parts is a component, and every registry component's licence is one
-//! `deny.toml` allows (see [`sbom_problems`]); it reads the committed file and
-//! runs no cargo-about, which the release's build runners do not have.
+//! `deny.toml` allows (see [`sbom_problems`]); so is each non-crate part of
+//! `notices.json`, under its own licence (see [`parts`]). It reads the
+//! committed files and runs no cargo-about, which the release's build runners
+//! do not have.
 //! `--check` regenerates it and fails when the committed file differs; CI runs
 //! it, so only CI and whoever changes dependencies need cargo-about. `make_esp`
 //! copies the file to the boot drive with [`image_line`] on top.
@@ -21,6 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+
+mod parts;
 
 pub const FILE: &str = "NOTICES.txt";
 const REPOSITORY: &str = "https://github.com/dane1599d/kernel-ai";
@@ -105,13 +109,20 @@ fn check_sbom(root: &Path, path: &Path) -> Result<(), String> {
     let sbom = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let notices =
         fs::read_to_string(root.join(FILE)).map_err(|e| format!("cannot read {FILE}: {e}"))?;
-    let problems = sbom_problems(&notices, &sbom, &crate::licences::rules(root)?)?;
+    let rules = crate::licences::rules(root)?;
+    let hand_path = root.join("xtask/notices.json");
+    let hand =
+        fs::read_to_string(&hand_path).map_err(|e| format!("{}: {e}", hand_path.display()))?;
+    let mut problems = sbom_problems(&notices, &sbom, &rules)?;
+    problems.extend(parts::problems(&hand, &sbom, &rules)?);
     for problem in &problems {
         println!("xtask: {problem}");
     }
     match problems.is_empty() {
         true => {
-            println!("xtask: the SBOM lists every crate of {FILE}, each under an allowed licence");
+            println!(
+                "xtask: the SBOM lists every crate and part of {FILE}, each under an allowed licence"
+            );
             Ok(())
         }
         false => Err(format!(
@@ -156,7 +167,9 @@ fn parts_crates(notices: &str) -> (BTreeSet<(String, String)>, Vec<String>) {
 /// notices list that is no component, a Parts line that looks like a crate and
 /// does not parse, and a registry component with no licence or one that
 /// `deny.toml`'s rules do not allow. Our own crates (a `file://` purl) are
-/// listed in the SBOM and not judged: their licence is the workspace's.
+/// listed in the SBOM and not judged: their licence is the workspace's. Nor
+/// are the non-crate parts (a `pkg:generic/` purl): [`parts::problems`] judges
+/// them by the hand list, and refuses one it does not name.
 pub fn sbom_problems(
     notices: &str,
     sbom: &str,
@@ -185,7 +198,7 @@ pub fn sbom_problems(
     }
     for component in components {
         let (name, version) = (field(component, "name"), field(component, "version"));
-        if field(component, "purl").contains("file://") {
+        if field(component, "purl").contains("file://") || parts::is_generic(component) {
             continue;
         }
         let expression = rules.clarified(&name).map(str::to_owned).or_else(|| {
@@ -662,8 +675,15 @@ mod tests {
         let scratch = Scratch::new("check-sbom-no-cargo-about");
         let dir = &scratch.0;
         let (good, short) = (dir.join("good.cdx.json"), dir.join("short.cdx.json"));
-        fs::write(&good, sbom(&components)).unwrap();
-        fs::write(&short, sbom(&components[1..])).unwrap();
+        let hand = fs::read_to_string(root.join("xtask/notices.json")).unwrap();
+        let with_parts = |components: &[(&str, &str, &str)]| {
+            let mut doc: serde_json::Value = serde_json::from_str(&sbom(components)).unwrap();
+            let list = doc["components"].as_array_mut().unwrap();
+            list.extend(parts::sample_components(&hand));
+            doc.to_string()
+        };
+        fs::write(&good, with_parts(&components)).unwrap();
+        fs::write(&short, with_parts(&components[1..])).unwrap();
         let args = |path: &Path| ["--check-sbom".to_owned(), path.display().to_string()];
         let never = |_: &Path| -> Result<String, String> { panic!("cargo-about ran") };
         assert_eq!(dispatch(&root, &args(&good), never), Ok(()));

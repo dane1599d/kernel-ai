@@ -4,7 +4,9 @@
 # `kernel-ai.cdx.json`, which is uploaded as
 # an artifact named `sbom-<commit>`. A second script step checks that the SBOM
 # lists every crate (name and version) that NOTICES.txt lists, and fails if one
-# is missing or a NOTICES line that looks like a crate does not parse.
+# is missing or a NOTICES line that looks like a crate does not parse. A third
+# step checks the parts no Cargo.lock entry covers (Limine, core and alloc, the
+# fonts, ...): xtask/notices.json lists them, and each is a component.
 # On `main` and by hand (Actions tab, "SBOM", Run workflow); a pull request
 # runs it only when it changes this file or the script. It is not attached to a release and
 # not signed: P8's release checklist takes the artifact from here.
@@ -18,6 +20,7 @@ on:
     paths:
       - .github/workflows/sbom.yml
       - .github/release/sbom.sh
+      - xtask/notices.json
 
 permissions:
   contents: read
@@ -82,6 +85,32 @@ jobs:
             exit 1
           fi
           echo "every crate in NOTICES.txt is in the SBOM"
+      - name: Check that it lists every non-crate part of xtask/notices.json
+        run: |
+          set -euo pipefail
+          # The parts with a pkg:generic component: all but those that ride
+          # inside a crate (Noto Sans Mono, the Tock file). Each must be there,
+          # at the hand list's version when that starts with a digit (the
+          # others take the toolchain's channel).
+          jq -r '.parts[]
+            | select(.name | IN("Noto Sans Mono", "Tock network capabilities") | not)
+            | [.name, (.version | split(" ")[0])] | @tsv' xtask/notices.json > "$RUNNER_TEMP/hand.tsv"
+          test -s "$RUNNER_TEMP/hand.tsv"
+          echo "$(wc -l < "$RUNNER_TEMP/hand.tsv") non-crate parts in xtask/notices.json"
+          missing=0
+          while IFS=$'\t' read -r name version; do
+            found=$(jq -r --arg n "$name" '.components[]
+              | select(.name == $n and (.purl | startswith("pkg:generic/"))) | .version' sbom/kernel-ai.cdx.json)
+            if [ -z "$found" ]; then
+              echo "::error::xtask/notices.json lists $name; the SBOM does not"
+              missing=1
+            elif [[ "$version" =~ ^[0-9] && "$found" != "$version" ]]; then
+              echo "::error::xtask/notices.json lists $name $version; the SBOM has $found"
+              missing=1
+            fi
+          done < "$RUNNER_TEMP/hand.tsv"
+          test "$missing" = 0
+          echo "every non-crate part of xtask/notices.json is in the SBOM"
       - name: Upload the SBOM
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
