@@ -12,6 +12,8 @@
 
 extern crate alloc;
 
+pub mod file;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use minicbor::{Decode, Decoder, Encode, Encoder};
