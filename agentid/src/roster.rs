@@ -19,6 +19,7 @@
 //!   at the door.
 
 use crate::name::Name;
+use agentabi::Action;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -117,13 +118,17 @@ impl Agent {
         self.manifest().map(|manifest| &manifest.budgets)
     }
 
-    /// Whether the agent's own grants let it call the row `row`. Whether it may in
-    /// fact is for the tiers to say, after this.
-    pub fn allows(&self, row: &str) -> bool {
+    /// Whether the agent's own grants let it call `action`, asked for as `name`
+    /// (its name, or an old one of a renamed row). A group grant is decided by
+    /// whose row it is, not its name's start ([`kaiagent::Pattern::holds`]).
+    /// Whether it may in fact is for the tiers to say, after this.
+    pub fn allows(&self, action: &Action, name: &str) -> bool {
         match &self.kind {
             Kind::Builtin(Builtin::Kai) => true,
             Kind::Builtin(_) => false,
-            Kind::Packaged(manifest) => manifest.allows(row),
+            Kind::Packaged(manifest) => [action.name, name]
+                .iter()
+                .any(|name| manifest.holds(name, &action.owner)),
         }
     }
 }

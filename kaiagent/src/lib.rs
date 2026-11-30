@@ -56,6 +56,8 @@ extern crate std;
 
 mod actions;
 mod budgets;
+#[cfg(test)]
+mod group_tests;
 mod meter;
 pub mod net;
 mod refusal;
@@ -254,10 +256,19 @@ impl Manifest {
         self.class == Class::Background || self.net.is_some()
     }
 
-    /// Whether the manifest lets the agent call the row `name`. Whether it may in
-    /// fact is for the tiers to say, after this.
+    /// Whether the manifest names the row `name`, by its name alone. The door
+    /// asks [`Manifest::holds`].
     pub fn allows(&self, name: &str) -> bool {
         self.actions.iter().any(|pattern| pattern.allows(name))
+    }
+
+    /// Whether the manifest lets the agent call the row `name`, which `owner`
+    /// runs ([`Pattern::holds`]). Whether it may in fact is for the tiers to say,
+    /// after this.
+    pub fn holds(&self, name: &str, owner: &agentabi::Owner) -> bool {
+        self.actions
+            .iter()
+            .any(|pattern| pattern.holds(name, owner))
     }
 }
 
