@@ -1,6 +1,7 @@
 //! A call's arguments, checked against its row and written as Rhai literals.
 
 use super::Arguments;
+use agentabi::consent::ITEM;
 use agentabi::{Action, ArgType};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -40,12 +41,7 @@ pub(crate) fn arguments(row: &'static Action, call: &Call) -> Result<Arguments, 
             }
             return Err(format!("{} needs its {} argument", row.name, arg.name));
         };
-        // A list the user's line must name is refused: consent reads it as one
-        // joined text, in which an item with no words ("*", "/", "..", "") is
-        // not there at all. Checking each item is a later consent change.
-        let (text, rhai) = (!(arg.from_request && holds_list(&arg.ty)))
-            .then(|| literal(&arg.ty, value))
-            .flatten()
+        let (text, rhai) = literal(&arg.ty, value)
             .ok_or_else(|| format!("{} is not a valid {}", value, arg.name))?;
         args.values.push((arg.name, text));
         args.rhai.push(rhai);
@@ -69,40 +65,20 @@ pub(super) fn literal(ty: &ArgType, value: &Value) -> Option<(String, String)> {
         }
         (ArgType::Path | ArgType::Host, Value::String(s)) => Some((s.clone(), quote(s)?)),
         // A list, as the decoder writes one: each item checked as its own
-        // type. Consent reads the items joined by ","; the call takes a Rhai
-        // array of their literals.
-        // A list of hosts is refused: the consent filters that ground a
-        // destination match only a bare host, so its items would go unchecked.
-        (ArgType::List(inner, max), Value::Array(items))
-            if items.len() <= usize::from(*max) && !is_host(inner) =>
-        {
+        // type. Consent reads the items joined by `consent::ITEM`, a control
+        // character `quote` refuses in any item, and checks each on its own;
+        // the call takes a Rhai array of their literals.
+        (ArgType::List(inner, max), Value::Array(items)) if items.len() <= usize::from(*max) => {
             let (texts, rhai): (Vec<String>, Vec<String>) = items
                 .iter()
                 .map(|item| literal(inner, item))
                 .collect::<Option<Vec<_>>>()?
                 .into_iter()
                 .unzip();
-            Some((texts.join(","), format!("[{}]", rhai.join(", "))))
+            let text = texts.join(ITEM.encode_utf8(&mut [0; 4]));
+            Some((text, format!("[{}]", rhai.join(", "))))
         }
         _ => None,
-    }
-}
-
-/// Whether `ty` is a list, or an option of one.
-fn holds_list(ty: &ArgType) -> bool {
-    match ty {
-        ArgType::List(..) => true,
-        ArgType::Opt(inner) => holds_list(inner),
-        _ => false,
-    }
-}
-
-/// Whether `ty` is a host, or an option of one.
-fn is_host(ty: &ArgType) -> bool {
-    match ty {
-        ArgType::Host => true,
-        ArgType::Opt(inner) => is_host(inner),
-        _ => false,
     }
 }
 
@@ -147,7 +123,7 @@ mod tests {
             args.rhai,
             ["\"I love it\"", "\"is it positive?\"", "[\"yes\", \"no\"]"]
         );
-        assert_eq!(args.values[2], ("answers", String::from("yes,no")));
+        assert_eq!(args.values[2], ("answers", alloc::format!("yes{ITEM}no")));
     }
 
     #[test]
