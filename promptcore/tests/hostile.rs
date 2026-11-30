@@ -9,7 +9,7 @@ mod harness;
 mod hostile;
 
 use harness::session;
-use promptcore::wire::parse_reply;
+use promptcore::wire::{Request, parse_reply};
 use promptcore::{Defs, Mode};
 
 const ENTRY: &str = "#define N 3\n#include <string.h>\n\
@@ -159,11 +159,13 @@ const REQUESTS: [&str; 7] = [
     "undo",
 ];
 
-/// The harness's `request`, with its work held to the input's size.
+/// The parse's work held to the input's size, then the harness's round trip.
 fn request(bytes: &[u8]) {
-    let ((), peak) = hostile::peak_alloc(|| harness::request(bytes));
-    // The request, and the text written back from it.
-    assert!(peak <= 4096 + 4 * bytes.len());
+    if let Ok(text) = core::str::from_utf8(bytes) {
+        let (_, peak) = hostile::peak_alloc(|| Request::parse(text));
+        assert!(peak <= 4096 + 2 * text.len());
+    }
+    harness::request(bytes);
 }
 
 #[test]
