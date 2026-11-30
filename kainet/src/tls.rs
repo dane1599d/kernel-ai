@@ -358,6 +358,16 @@ impl<C: Side, T: Transport> Session<C, T> {
         &self.tls
     }
 
+    /// Whether decrypted bytes wait that no read has taken, once what the
+    /// transport already gave is decrypted. It never waits on the transport,
+    /// so bytes still in it are not seen. A failure counts as bytes waiting.
+    pub fn unread(&mut self) -> bool {
+        if self.tls.plain().is_empty() && self.advance(None).is_err() {
+            return true;
+        }
+        !self.tls.plain().is_empty()
+    }
+
     /// Gives up a read after `bytes` taken in with no plaintext, in place of
     /// [`MAX_EMPTY_BYTES`]: for a test, which cannot make rustls send empty
     /// records, to reach the limit with a real record fed a little at a time.

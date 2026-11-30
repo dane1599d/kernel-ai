@@ -44,6 +44,10 @@ impl Stream for Conn {
         self.at += n;
         Ok(n)
     }
+
+    fn pending(&mut self) -> bool {
+        self.at < self.out.len()
+    }
 }
 
 /// Each new connection takes the next script: its replies in turn.
