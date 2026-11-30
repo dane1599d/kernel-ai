@@ -365,17 +365,7 @@ impl<E: Env> Core<E> {
         if blob == self.checkpoint && storage == self.storage {
             return Ok(None);
         }
-        if crate::state::join(&blob, &storage)
-            .map_or(true, |saved| saved.len() > kabi::live::MAX_CHECKPOINT)
-        {
-            return Err(Stop::Fault(Fault::new(
-                Reason::Export,
-                format!(
-                    "its state and storage are over {} KiB",
-                    kabi::live::MAX_CHECKPOINT / 1024
-                ),
-            )));
-        }
+        crate::state::fits(&blob, &storage).map_err(Stop::Fault)?;
         self.report(&Report {
             schema: u64::from(version.schema),
             blob: &blob,

@@ -10,6 +10,7 @@
 use crate::cbor::{self, Item};
 use crate::ledger::Ledger;
 use crate::txn::Storage;
+use crate::{Fault, Reason};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -88,6 +89,10 @@ pub fn join(state: &[u8], storage: &Storage) -> Result<Vec<u8>, &'static str> {
     if schema_of(state).is_none() {
         return Err("the state is not a schema and a body");
     }
+    // What follows the body would be read back as the storage, or refuse to.
+    if cbor::item_len(state) != Ok(state.len()) {
+        return Err("the state is not one CBOR item");
+    }
     if storage.is_empty() {
         return Ok(state.to_vec());
     }
@@ -104,6 +109,24 @@ pub fn join(state: &[u8], storage: &Storage) -> Result<Vec<u8>, &'static str> {
     Ok(saved)
 }
 
+/// Whether `state` joined with `storage` is something the kernel takes: one
+/// CBOR item, and with the storage at most [`kabi::live::MAX_CHECKPOINT`]. An
+/// event over it would end the host with the kernel's `TooBig`, so a version
+/// whose state does not fit fails its export instead.
+pub(crate) fn fits(state: &[u8], storage: &Storage) -> Result<(), Fault> {
+    match join(state, storage) {
+        Ok(saved) if saved.len() <= kabi::live::MAX_CHECKPOINT => Ok(()),
+        Ok(_) => Err(Fault::new(
+            Reason::Export,
+            format!(
+                "its state and storage are over {} KiB",
+                kabi::live::MAX_CHECKPOINT / 1024
+            ),
+        )),
+        Err(why) => Err(Fault::new(Reason::Export, why)),
+    }
+}
+
 /// What [`join`] made: the state, and the storage.
 pub fn split(saved: &[u8]) -> Result<(Vec<u8>, Storage), &'static str> {
     match saved.first() {
@@ -117,14 +140,8 @@ pub fn split(saved: &[u8]) -> Result<(Vec<u8>, Storage), &'static str> {
     let mut state = Vec::with_capacity(end);
     state.push(0x82);
     state.extend_from_slice(&saved[1..end]);
-    let Item::Map(entries) = cbor::parse(&saved[end..])? else {
-        return Err("the storage is not a map");
-    };
     let mut storage = Storage::new();
-    for (key, value) in entries {
-        let (Item::Text(key), Item::Bytes(value)) = (key, value) else {
-            return Err("a stored entry is not text to bytes");
-        };
+    for (key, value) in cbor::text_to_bytes(&saved[end..])? {
         let key = String::from_utf8(key).map_err(|_| "a stored key is not UTF-8")?;
         if storage.insert(key, value).is_some() {
             return Err("a key is stored twice");
@@ -224,5 +241,22 @@ mod tests {
         ] {
             assert_eq!(schema_of(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn many_keys_and_deep_bodies_split_back() {
+        let state = [0x82, 0x01, 0x80];
+        let storage: Storage = (0..2048).map(|n| (format!("k{n}"), vec![1])).collect();
+        let saved = join(&state, &storage).unwrap();
+        assert!(saved.len() <= kabi::live::MAX_CHECKPOINT);
+        assert_eq!(split(&saved), Ok((state.to_vec(), storage)));
+        let mut deep = vec![0x82, 0x01];
+        deep.extend([0x81; 40]);
+        deep.push(0x00);
+        let one: Storage = [(String::from("k"), vec![])].into_iter().collect();
+        let saved = join(&deep, &one).unwrap();
+        assert_eq!(split(&saved), Ok((deep, one.clone())));
+        // Bytes after the body would be read back as the storage.
+        assert!(join(&[0x82, 0x01, 0x80, 0x00], &one).is_err());
     }
 }
