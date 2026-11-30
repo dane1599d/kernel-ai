@@ -5,6 +5,7 @@
 
 use super::act::with_calls;
 use super::*;
+use agentabi::consent::ITEM;
 use alloc::format;
 use alloc::vec;
 
@@ -142,4 +143,42 @@ fn a_list_of_hosts_the_line_types_runs() {
         host.app_requests.borrow()[0].1,
         "kai-call 1\nfunc app:notes/actions@1.0.0#drop\nargs {names: [\"api.weather.example\"]}\n"
     );
+}
+
+/// A placeholder item in a list target asks which one, though the line holds
+/// its word ("item") or says nothing the list names: each item is checked on
+/// its own, and the question names the item, never the joined list.
+#[test]
+fn a_placeholder_item_in_a_list_asks_which_one() {
+    for kind in ["list:text", "option:list:text"] {
+        for (items, line, item) in [
+            (
+                r#"["ideas","<item>"]"#,
+                "drop ideas and the other item",
+                "<item>",
+            ),
+            (r#"["<note1>","<note2>"]"#, "drop my notes", "<note1>"),
+            (r#"["ideas","package_name"]"#, "tidy up", "package_name"),
+        ] {
+            let (host, mut shell) = list_row(kind, TARGET, REMOVES, items);
+            let reply = shell.eval(line);
+            let which = format!("Which names? \"{item}\" is a placeholder");
+            assert!(reply.text.starts_with(&which), "{kind} {items}: {reply:?}");
+            assert!(!reply.text.contains(ITEM), "{kind} {items}: {reply:?}");
+            assert!(host.app_requests.borrow().is_empty(), "{kind} {items}");
+        }
+    }
+}
+
+/// An item the line names does not carry one beside it that it does not.
+#[test]
+fn a_named_item_beside_an_unnamed_one_asks() {
+    let (host, mut shell) = list_row("list:text", TARGET, REMOVES, r#"["ideas","recipes"]"#);
+    assert_eq!(shell.eval("drop ideas").confirm, Some(1));
+    assert!(host.app_requests.borrow().is_empty());
+    let items = r#"["api.weather.example","tracker.example"]"#;
+    let (host, mut shell) = list_row("list:host", "role=option", READS_ONLINE, items);
+    let reply = shell.eval("what's the weather on api.weather.example");
+    assert_eq!(reply.confirm, Some(1), "{reply:?}");
+    assert!(host.app_requests.borrow().is_empty());
 }
