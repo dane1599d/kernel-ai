@@ -248,17 +248,13 @@ impl Tree {
 
     /// Writes `data` at `pos` in a scratch file, zero-filling any gap.
     pub(crate) fn write_at(&mut self, inode: u32, pos: u64, data: &[u8]) -> Result<(), Errno> {
-        let file = self.inodes.get(&inode).ok_or(Errno::BADF)?;
-        if !file.writable {
-            return Err(Errno::ROFS);
+        let used = self.write_room(inode, pos, data.len() as u64)?;
+        // An empty write changes nothing, even one past the end of the file.
+        if data.is_empty() {
+            return Ok(());
         }
-        let pos = usize::try_from(pos).map_err(|_| Errno::FBIG)?;
-        let end = pos.checked_add(data.len()).ok_or(Errno::FBIG)?;
-        let growth = end.saturating_sub(file.data.len());
-        let used = self.scratch_used.checked_add(growth).ok_or(Errno::NOSPC)?;
-        if used > self.limits.scratch_bytes {
-            return Err(Errno::NOSPC);
-        }
+        let pos = pos as usize;
+        let end = pos + data.len();
         let file = &mut self.inodes.get_mut(&inode).ok_or(Errno::BADF)?.data;
         if file.len() < end {
             file.resize(end, 0);
@@ -266,6 +262,29 @@ impl Tree {
         file[pos..end].copy_from_slice(data);
         self.scratch_used = used;
         Ok(())
+    }
+
+    /// The scratch bytes in use after `len` bytes are written at `pos` in a
+    /// scratch file (its gap zero-filled), or why they cannot be: nothing is
+    /// changed, so a write can be refused before any of it is copied.
+    pub(crate) fn write_room(&self, inode: u32, pos: u64, len: u64) -> Result<usize, Errno> {
+        let file = self.inodes.get(&inode).ok_or(Errno::BADF)?;
+        if !file.writable {
+            return Err(Errno::ROFS);
+        }
+        if len == 0 {
+            return Ok(self.scratch_used);
+        }
+        let pos = usize::try_from(pos).map_err(|_| Errno::FBIG)?;
+        let end = pos
+            .checked_add(usize::try_from(len).map_err(|_| Errno::FBIG)?)
+            .ok_or(Errno::FBIG)?;
+        let growth = end.saturating_sub(file.data.len());
+        let used = self.scratch_used.checked_add(growth).ok_or(Errno::NOSPC)?;
+        if used > self.limits.scratch_bytes {
+            return Err(Errno::NOSPC);
+        }
+        Ok(used)
     }
 
     pub(crate) fn truncate(&mut self, inode: u32) -> Result<(), Errno> {

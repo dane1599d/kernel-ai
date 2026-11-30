@@ -363,9 +363,13 @@ impl Wasi {
         mem.bytes(out, 4)?;
         let path = self.resolve(mem, a(0), a(2), a(3))?;
         let write = rights & RIGHT_FD_WRITE != 0;
+        let number;
         let fd = match self.tree.kind(&path) {
             Some(Kind::Dir) if oflags & OFLAGS_TRUNC != 0 || write => return Err(Errno::ISDIR),
-            Some(Kind::Dir) => Fd::Dir(path),
+            Some(Kind::Dir) => {
+                number = self.free_fd()?;
+                Fd::Dir(path)
+            }
             Some(Kind::File) if oflags & OFLAGS_DIRECTORY != 0 => return Err(Errno::NOTDIR),
             Some(Kind::File) if oflags & OFLAGS_CREAT != 0 && oflags & OFLAGS_EXCL != 0 => {
                 return Err(Errno::EXIST);
@@ -374,13 +378,16 @@ impl Wasi {
                 if write && !tree::writable(&path) {
                     return Err(Errno::ROFS);
                 }
+                // The fd comes before anything is created or truncated: an open
+                // that fails for want of one must leave the file as it was.
                 let inode = match self.tree.inode(&path) {
                     None if oflags & OFLAGS_CREAT == 0 => return Err(Errno::NOENT),
                     None => {
-                        self.free_fd()?;
+                        number = self.free_fd()?;
                         self.tree.create(&path)?
                     }
                     Some(inode) => {
+                        number = self.free_fd()?;
                         if oflags & OFLAGS_TRUNC != 0 {
                             self.tree.truncate(inode)?;
                         }
@@ -397,7 +404,6 @@ impl Wasi {
                 }
             }
         };
-        let number = self.free_fd()?;
         if let Fd::File { inode, .. } = fd {
             self.tree.open(inode);
         }
@@ -478,13 +484,16 @@ impl Wasi {
     fn fd_write(&mut self, mem: &mut Guest, fd: u32, iovs: u32, count: u32, out: u32) -> Res {
         mem.bytes(out, 4)?;
         let iovs = mem.iovs(iovs, count)?;
-        let mut data = Vec::new();
-        for (ptr, len) in iovs {
-            data.extend_from_slice(mem.bytes(ptr, len)?);
-        }
-        let total = u32::try_from(data.len()).map_err(|_| Errno::INVAL)?;
+        // The size is known before a byte is copied: up to MAX_IOVS ranges of
+        // up to 4 GiB each, in u64.
+        let total = iovs.iter().map(|&(_, len)| u64::from(len)).sum::<u64>();
+        let total = u32::try_from(total).map_err(|_| Errno::INVAL)?;
         match self.fd(fd)?.clone() {
-            Fd::Out(n) => self.capture(n, &data),
+            Fd::Out(n) => {
+                for &(ptr, len) in &iovs {
+                    self.capture(n, mem.bytes(ptr, len)?);
+                }
+            }
             Fd::File {
                 inode,
                 pos,
@@ -497,7 +506,14 @@ impl Wasi {
                 } else {
                     pos
                 };
-                self.tree.write_at(inode, at, &data)?;
+                // Refused whole before any of it is written, then written
+                // straight from the guest's memory at a running offset.
+                self.tree.write_room(inode, at, u64::from(total))?;
+                let mut to = at;
+                for &(ptr, len) in &iovs {
+                    self.tree.write_at(inode, to, mem.bytes(ptr, len)?)?;
+                    to += u64::from(len);
+                }
                 if let Some(Some(Fd::File { pos, .. })) = self.fds.get_mut(fd as usize) {
                     *pos = at + u64::from(total);
                 }
