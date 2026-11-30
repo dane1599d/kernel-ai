@@ -76,7 +76,7 @@ fn a_state_with_a_byte_after_its_body_fails_the_export() {
     assert_eq!(call(&mut host, "get"), "ok 0 schema 1");
     let log = kernel.log.borrow();
     let why = format!("version {GOOD} failed to start: {trailing}; starting 1 instead");
-    assert!(log.iter().any(|line| *line == why), "{log:?}");
+    assert!(log.contains(&why), "{log:?}");
     drop(log);
     // A swap: the candidate is rolled back as an export failure.
     let reply = call(&mut host, "ctl swap c-0123456789ab");
