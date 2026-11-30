@@ -199,18 +199,11 @@ impl Window {
                     })
                 });
                 if let Some(s) = scroll {
-                    let extent = self.places.get(&s).map_or(0, |p| p.extent);
-                    // A list's rows lie inside its 1 px frame.
-                    let list = matches!(
-                        self.tree.get(s).map(|n| &n.widget),
-                        Some(Widget::ItemList { .. })
-                    );
-                    let view = self
-                        .rect(s)
-                        .map_or(0, |r| if list { r.h - 2 } else { r.h.max(r.w) });
+                    // As far as layout let it go: along the view's own axis.
+                    let reach = self.places.get(&s).map_or(0, |p| p.reach);
                     let off = self.st.scroll.get(&s).copied().unwrap_or(0);
                     let step = dy.saturating_mul(metric::WHEEL_STEP);
-                    let new = off.saturating_add(step).clamp(0, (extent - view).max(0));
+                    let new = off.saturating_add(step).clamp(0, reach);
                     if new != off {
                         self.st.scroll.insert(s, new);
                         self.dirty = true;
@@ -597,10 +590,14 @@ impl Window {
             ),
             _ => return None,
         };
-        let ev = match new {
-            Some(t) => self.change(f, Value::Text(t)).ok().flatten(),
-            None => None,
-        };
+        let mut ev = None;
+        if let Some(t) = new {
+            // A change the field refuses (it is full) leaves the caret where it was.
+            match self.change(f, Value::Text(t)) {
+                Ok(applied) => ev = applied,
+                Err(_) => return None,
+            }
+        }
         if ev.is_some() || new_caret_differs(self.st.caret.get(&f), caret) {
             self.st.caret.insert(f, caret);
             self.dirty = true;
