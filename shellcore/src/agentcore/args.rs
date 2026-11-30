@@ -40,7 +40,12 @@ pub(crate) fn arguments(row: &'static Action, call: &Call) -> Result<Arguments, 
             }
             return Err(format!("{} needs its {} argument", row.name, arg.name));
         };
-        let (text, rhai) = literal(&arg.ty, value)
+        // A list the user's line must name is refused: consent reads it as one
+        // joined text, in which an item with no words ("*", "/", "..", "") is
+        // not there at all. Checking each item is a later consent change.
+        let (text, rhai) = (!(arg.from_request && holds_list(&arg.ty)))
+            .then(|| literal(&arg.ty, value))
+            .flatten()
             .ok_or_else(|| format!("{} is not a valid {}", value, arg.name))?;
         args.values.push((arg.name, text));
         args.rhai.push(rhai);
@@ -66,7 +71,11 @@ pub(super) fn literal(ty: &ArgType, value: &Value) -> Option<(String, String)> {
         // A list, as the decoder writes one: each item checked as its own
         // type. Consent reads the items joined by ","; the call takes a Rhai
         // array of their literals.
-        (ArgType::List(inner, max), Value::Array(items)) if items.len() <= usize::from(*max) => {
+        // A list of hosts is refused: the consent filters that ground a
+        // destination match only a bare host, so its items would go unchecked.
+        (ArgType::List(inner, max), Value::Array(items))
+            if items.len() <= usize::from(*max) && !is_host(inner) =>
+        {
             let (texts, rhai): (Vec<String>, Vec<String>) = items
                 .iter()
                 .map(|item| literal(inner, item))
@@ -76,6 +85,24 @@ pub(super) fn literal(ty: &ArgType, value: &Value) -> Option<(String, String)> {
             Some((texts.join(","), format!("[{}]", rhai.join(", "))))
         }
         _ => None,
+    }
+}
+
+/// Whether `ty` is a list, or an option of one.
+fn holds_list(ty: &ArgType) -> bool {
+    match ty {
+        ArgType::List(..) => true,
+        ArgType::Opt(inner) => holds_list(inner),
+        _ => false,
+    }
+}
+
+/// Whether `ty` is a host, or an option of one.
+fn is_host(ty: &ArgType) -> bool {
+    match ty {
+        ArgType::Host => true,
+        ArgType::Opt(inner) => is_host(inner),
+        _ => false,
     }
 }
 
