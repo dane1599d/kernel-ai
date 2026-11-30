@@ -8,7 +8,8 @@
 //! is made. Each frame's rectangle is checked before its pixels are read, and
 //! each frame is counted against the frame ceiling and the byte budget before
 //! its copy is made. A frame's rectangle may reach past the canvas; only the
-//! part on it is drawn.
+//! part on it is drawn, and the part off it is still decoded, so it is charged
+//! to the byte budget (its decode work is held to `max_bytes` like the rest).
 
 use crate::{Budget, Error, Format, Frame, Image, Info, Limits, check_size, rgba_bytes};
 use gif::{ColorOutput, DecodeOptions, DisposalMethod, MemoryLimit};
@@ -85,6 +86,10 @@ pub(crate) fn decode(bytes: &[u8], budget: &mut Budget) -> Result<Image, Error> 
                 String::from("a frame's size and its pixels disagree"),
             ));
         }
+        // What lies off the canvas is decoded and thrown away: charged here,
+        // so the work a file asks for stays tied to the budget.
+        let (_, cols, _, rows) = on_canvas(width, height, &place);
+        budget.reserve(rect.saturating_sub(rgba_bytes(cols as u32, rows as u32)))?;
         // The scratch for a frame's pixels grows to the largest frame, and
         // only its growth is counted.
         if rect as usize > pixels.len() {

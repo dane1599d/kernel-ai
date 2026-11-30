@@ -190,3 +190,41 @@ fn a_gif_cut_or_with_blocks_that_lie_is_refused() {
     let unknown = gif_with(8, 8, &[0x99, 0x99, 0x99], false);
     refused("gif unknown block", &unknown, Format::Gif);
 }
+
+/// H9-14: frames the size of the whole budget on a canvas of one pixel. Each
+/// is decoded whole and all but a pixel thrown away, so the work they ask for
+/// is charged to the byte budget like a frame on the canvas.
+#[test]
+fn frames_off_a_small_canvas_are_charged_to_the_budget() {
+    let side = LIMITS.max_side as u16;
+    let mut out = Vec::new();
+    {
+        let mut encoder = gif::Encoder::new(&mut out, 1, 1, &[0, 0, 0, 255, 255, 255]).unwrap();
+        for _ in 0..LIMITS.max_frames {
+            let frame = gif::Frame::from_indexed_pixels(
+                side,
+                side,
+                vec![0; usize::from(side) * usize::from(side)],
+                None,
+            );
+            encoder.write_frame(&frame).unwrap();
+        }
+    }
+    let (got, _) = run_under("gif off-canvas frames", &out, &LIMITS);
+    assert_eq!(got.map(dims), Err(kaimedia::Error::TooBig(Ceiling::Bytes)));
+}
+
+/// A frame that reaches only a little past the canvas costs only that little.
+#[test]
+fn a_frame_a_little_past_the_canvas_still_decodes() {
+    let mut out = Vec::new();
+    {
+        let mut encoder = gif::Encoder::new(&mut out, 8, 8, &[0, 0, 0, 255, 255, 255]).unwrap();
+        let mut frame = gif::Frame::from_indexed_pixels(8, 8, vec![1; 64], None);
+        frame.left = 4;
+        frame.top = 4;
+        encoder.write_frame(&frame).unwrap();
+    }
+    let image = body("gif frame half off", &out).expect("decodes");
+    assert_eq!((image.width, image.height, image.frames.len()), (8, 8, 1));
+}

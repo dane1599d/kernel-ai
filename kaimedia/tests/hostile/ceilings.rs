@@ -56,7 +56,7 @@ fn samples_all() -> Vec<Sample> {
             width: w,
             height: h,
             frames: 1,
-            least: 12288,
+            least: 30724,
         },
         Sample {
             name: "jpeg",
@@ -72,7 +72,7 @@ fn samples_all() -> Vec<Sample> {
             width: u32::from(samples::GIF_W),
             height: u32::from(samples::GIF_H),
             frames: 4,
-            least: 21504,
+            least: 22432,
         },
         Sample {
             name: "webp",
@@ -88,7 +88,7 @@ fn samples_all() -> Vec<Sample> {
             width: 16,
             height: 12,
             frames: 2,
-            least: 2304,
+            least: 3840,
         },
     ]
 }
