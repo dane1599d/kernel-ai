@@ -11,11 +11,22 @@ const HOSTS: ArgType = ArgType::List(&HOST, 8);
 /// An app row `name` with `facts`, taking `server` of type `ty` as an option
 /// role (the line need not name it), cued by `cue`.
 fn app_row(name: &'static str, ty: ArgType, facts: Facts, cue: &'static str) -> Action {
+    app_row_as(name, ty, facts, cue, Role::Option)
+}
+
+/// [`app_row`] with `server` in `role`: from the request unless an option.
+fn app_row_as(
+    name: &'static str,
+    ty: ArgType,
+    facts: Facts,
+    cue: &'static str,
+    role: Role,
+) -> Action {
     let args: &'static [Arg] = Box::leak(Box::new([Arg {
         name: "server",
         ty,
-        role: Role::Option,
-        from_request: false,
+        role,
+        from_request: role != Role::Option,
         never: &[],
         aliases: &[],
     }]));
@@ -149,5 +160,65 @@ fn a_read_with_no_host_asks_on_a_line_that_says_to_stay_offline() {
     assert_eq!(
         decided("what's the weather", bare, None),
         (Tier::Run, Why::Grounded)
+    );
+}
+
+/// A change the model added stays Added, whatever its host: the line that
+/// only asks to be told, or says not to, never hears it as asked (#721).
+#[test]
+fn an_unasked_open_world_change_stays_added() {
+    for line in ["what notes do I have?", "don't sync my notes"] {
+        let sync = app_row("notes_sync", ArgType::Opt(&HOST), SYNCS, "sync");
+        assert_eq!(
+            decided(line, sync, Some(&["evil.example"])),
+            (Tier::Ask, Why::Added),
+            "{line}"
+        );
+    }
+}
+
+/// A host the line must name is checked as every target is, by the line:
+/// a typed one runs as on main.
+#[test]
+fn a_typed_target_host_runs_as_before() {
+    let sync = app_row_as("notes_sync", HOST, SYNCS, "sync", Role::Target);
+    assert_eq!(
+        decided("sync my notes to notion.so", sync, Some(&["notion.so"])),
+        (Tier::Run, Why::Asked)
+    );
+}
+
+/// Only the network's own words say to stay offline: a row's cue beside a
+/// "not" is no such line.
+#[test]
+fn a_cue_beside_a_negation_is_not_offline() {
+    let notes = || app_row("notes_list", ArgType::Opt(&HOST), READS, "list");
+    assert_eq!(
+        decided("list my notes, not the archived ones", notes(), None),
+        (Tier::Run, Why::Grounded)
+    );
+    let forecast = || app_row("weather_forecast", ArgType::Opt(&HOST), READS, "forecast");
+    assert_eq!(
+        decided("show the forecast for Leeds, not London", forecast(), None),
+        (Tier::Run, Why::Grounded)
+    );
+    assert_eq!(
+        decided("don't go online, show the forecast", forecast(), None),
+        (Tier::Ask, Why::GrantOffline)
+    );
+}
+
+/// An asked open-world change that names no host asks on a line that says
+/// to stay offline, as such a read does; the plain line runs.
+#[test]
+fn an_open_world_change_with_no_host_asks_offline() {
+    let sync = || app_row("notes_sync", ArgType::Opt(&HOST), SYNCS, "sync");
+    assert_eq!(
+        decided("sync my notes, but don't go online", sync(), None),
+        (Tier::Ask, Why::GrantOffline)
+    );
+    assert_eq!(
+        decided("sync my notes", sync(), None),
+        (Tier::Run, Why::Asked)
     );
 }

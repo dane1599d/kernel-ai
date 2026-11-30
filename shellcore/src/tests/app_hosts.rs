@@ -66,6 +66,11 @@ fn a_read_with_no_host_asks_when_the_line_says_to_stay_offline() {
     let reply = shell.eval("don't go online, what's the weather");
     assert_eq!(reply.confirm, Some(1), "{reply:?}");
     assert!(host.app_requests.borrow().is_empty());
+    // A cue beside a "not" says nothing of the network.
+    let (host, mut shell) = row("weather", READS, "{}");
+    let reply = shell.eval("show the weather for Leeds, not London");
+    assert!(reply.ok && reply.confirm.is_none(), "{reply:?}");
+    assert_eq!(host.app_requests.borrow().len(), 1);
     let (host, mut shell) = row("weather", READS, "{}");
     let reply = shell.eval("what's the weather");
     assert!(reply.ok && reply.confirm.is_none(), "{reply:?}");

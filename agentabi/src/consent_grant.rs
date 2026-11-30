@@ -137,20 +137,29 @@ fn phrase_at(words: &[Word], at: usize, phrase: &[&str]) -> bool {
 /// or, in one sentence, a word that touches the network (or a word of the
 /// row's cues) and any word that negates, before or after it. A question's
 /// sentence runs on into its answer: "search online? no, just guess".
-pub(super) fn offline_said(words: &[Word], row: &Action) -> bool {
+fn offline_said(words: &[Word], row: &Action) -> bool {
+    offline_said_by(words, |w| {
+        row.cues
+            .iter()
+            .any(|cue| cue.split(' ').any(|c| c == w.text))
+    })
+}
+
+/// [`offline_said`] in the network's own words only: no row's cue, so "list
+/// my notes, not the archived ones" says nothing of the network.
+pub(super) fn network_offline_said(words: &[Word]) -> bool {
+    offline_said_by(words, |_| false)
+}
+
+/// [`offline_said`], with `cue` the words heard beside the network's own.
+fn offline_said_by(words: &[Word], cue: impl Fn(&Word) -> bool) -> bool {
     let off = words.iter().enumerate().any(|(at, w)| {
         w.text.starts_with("offline")
             || OFFLINE_WORDS.contains(&w.text.as_str())
             || (w.text == "off" && phrase_at(words, at + 1, &["line"]))
             || (w.text == "off" && phrase_at(words, at + 1, &["grid"]))
     });
-    let hint = |w: &Word| {
-        NET_HINTS.iter().any(|start| w.text.starts_with(start))
-            || row
-                .cues
-                .iter()
-                .any(|cue| cue.split(' ').any(|c| c == w.text))
-    };
+    let hint = |w: &Word| NET_HINTS.iter().any(|start| w.text.starts_with(start)) || cue(w);
     off || words.iter().filter(|w| hint(w)).any(|w| {
         let answered = |n: &Word| w.sentence_asks && n.sentence == w.sentence + 1;
         words
