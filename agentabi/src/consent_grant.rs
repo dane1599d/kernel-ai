@@ -15,13 +15,14 @@
 //!    contiguous run of the line's words, in order, lower case, each once,
 //!    joined by `/`: no query, no other character.
 //! 4. One such fetch in a plan, and none in a loop (the shell's plan lists a
-//!    looped call twice): any more asks.
+//!    looped call twice): any more asks. One fetch holds one such host: a
+//!    call with two (two host arguments, or two items of a list) asks too.
 //!
 //! What still leaks: which host of the app's grants, and which run of up to
 //! three of the user's own words, a plan picked.
 
 use super::{Call, Decision, Label, Value, Why, Word, negated, value_of};
-use crate::{Action, ArgType, Tier};
+use crate::{Action, Tier, is_host};
 use alloc::string::String;
 use alloc::vec::Vec;
 use nethosts::Grounding;
@@ -220,7 +221,7 @@ fn app_word(app: &str) -> bool {
 fn digits_in(row: &Action, call: &Call) -> bool {
     row.args
         .iter()
-        .filter(|arg| !matches!(arg.ty, ArgType::Host))
+        .filter(|arg| !is_host(&arg.ty))
         .filter_map(|arg| value_of(call, arg.name))
         .any(|value| value.text.bytes().any(|b| b.is_ascii_digit()))
 }
@@ -268,7 +269,7 @@ fn path_ok(words: &[Word], text: &str) -> bool {
 fn arguments_ok(words: &[Word], row: &Action, call: &Call) -> bool {
     row.args
         .iter()
-        .filter(|arg| !matches!(arg.ty, ArgType::Host))
+        .filter(|arg| !is_host(&arg.ty))
         .filter_map(|arg| value_of(call, arg.name))
         .all(|value: Value| {
             // `path_ok` refuses `UNKNOWN` too; it is said here outright so an
@@ -279,19 +280,23 @@ fn arguments_ok(words: &[Word], row: &Action, call: &Call) -> bool {
         })
 }
 
-/// The apps that hold a grant for a host of `call`.
-fn holders(net: &Grounding, row: &Action, call: &Call) -> Vec<String> {
-    row.args
-        .iter()
-        .filter(|arg| matches!(arg.ty, ArgType::Host))
-        .filter_map(|arg| value_of(call, arg.name))
-        .filter_map(|value| nethosts::Host::parse(value.text).ok())
-        .flat_map(|host| net.granted.holders(&host))
-        .collect()
+/// The apps that hold a grant for `host`: only its own holders' words ask
+/// for it, never those of another host the call holds.
+fn holders(net: &Grounding, host: &str) -> Vec<String> {
+    nethosts::Host::parse(host)
+        .map(|host| net.granted.holders(&host))
+        .unwrap_or_default()
 }
 
-/// The decision for a read whose host only a grant grounds.
-pub(super) fn read(words: &[Word], net: &Grounding, row: &Action, call: &Call) -> Decision {
+/// The decision for a read whose hosts `granted` only a grant grounds (at
+/// least one).
+pub(super) fn read(
+    words: &[Word],
+    net: &Grounding,
+    row: &Action,
+    call: &Call,
+    granted: &[&str],
+) -> Decision {
     // The line's own word comes first: no rule waives it (ADR 0002 D3).
     if offline_said(words, row) {
         return Decision::new(Tier::Ask, Why::GrantOffline);
@@ -301,7 +306,11 @@ pub(super) fn read(words: &[Word], net: &Grounding, row: &Action, call: &Call) -
         Label::System => return Decision::new(Tier::Ask, Why::GrantSteered(SYSTEM)),
         Label::Literal => {}
     }
-    if !online_asked(words, row, call, &holders(net, row, call)) {
+    // Rule 4 within one call: each grant-only host is a fetch of its own.
+    let [host] = granted else {
+        return Decision::new(Tier::Ask, Why::GrantMany);
+    };
+    if !online_asked(words, row, call, &holders(net, host)) {
         return Decision::new(Tier::Ask, Why::Ungrounded);
     }
     if !arguments_ok(words, row, call) {

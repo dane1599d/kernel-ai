@@ -163,9 +163,10 @@ pub(super) fn inside_argument(
                     .all(|c| said.iter().any(|s| s.text == c.text))
             })
         })
-        .filter_map(|arg| value_of(call, arg.name))
-        .any(|value| {
-            let text = value.text.strip_prefix(HOME).unwrap_or(value.text);
+        .filter_map(|arg| Some((arg, value_of(call, arg.name)?)))
+        .flat_map(|(arg, value)| items(&arg.ty, value.text))
+        .any(|item| {
+            let text = item.strip_prefix(HOME).unwrap_or(item);
             let value_len = self::words(text).len();
             if value_len < len {
                 return false;
