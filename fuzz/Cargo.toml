@@ -39,6 +39,14 @@ publish = false
 # (ADR 0007 section 5). All are workspace
 # crates (MPL-2.0 or the workspace's own), with no new external dependency.
 #
+# And four more parsers of untrusted bytes (P8 row 1; P5 plan section 6):
+# netcore's DNS replies (`dns_reply`, dns_harness.rs), llmproto's `act` answers
+# and HTTP responses (`llm_answer`, llm_harness.rs, whose seeds are the files in
+# seeds/llm_answer), kailink's objects through `Session::link` (`kailink_link`,
+# kailink_harness.rs) and bpe's tokenizer from a GGUF vocabulary (`bpe_build`,
+# bpe_harness.rs). They add the graph's smoltcp (0BSD), wasmparser and
+# wasm-encoder (Apache-2.0 WITH LLVM-exception), the workspace's own versions.
+#
 # Being outside the workspace, this crate is outside `cargo deny`'s graph, so
 # its one dependency the workspace lacks is listed here (C's review of #677):
 # libfuzzer-sys is "(MIT OR Apache-2.0) AND NCSA", NCSA being libFuzzer's own
@@ -75,6 +83,11 @@ diskmap = { path = "../diskmap" }
 gguf = { path = "../gguf" }
 kaifs = { path = "../kaifs" }
 espfat = { path = "../espfat" }
+netcore = { path = "../netcore" }
+llmproto = { path = "../llmproto" }
+kailink = { path = "../kailink" }
+bpe = { path = "../bpe" }
+wasmparser = { version = "0.228.0", default-features = false }
 nvme = { path = "../nvme" }
 pci = { path = "../pci" }
 appabi = { path = "../appabi" }
@@ -367,6 +380,34 @@ bench = false
 [[bin]]
 name = "espfat_read"
 path = "fuzz_targets/espfat_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns_reply"
+path = "fuzz_targets/dns_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "llm_answer"
+path = "fuzz_targets/llm_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kailink_link"
+path = "fuzz_targets/kailink_link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bpe_build"
+path = "fuzz_targets/bpe_build.rs"
 test = false
 doc = false
 bench = false

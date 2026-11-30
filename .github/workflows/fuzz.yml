@@ -28,7 +28,11 @@
 # command ring head, `amdvi_events` (amdvi/tests/hostile/harness.rs); and
 # `appabi`'s guest calls and WAVE text (`appabi_call`, `appabi_wave`, in
 # fuzz/appabi_harness.rs) and livecore's section readers (`live_sections`, in
-# fuzz/livecore_harness.rs), seeded by those crates' hostile tests.
+# fuzz/livecore_harness.rs), seeded by those crates' hostile tests; and netcore's
+# DNS replies (`dns_reply`), llmproto's `act` answers and HTTP responses
+# (`llm_answer`, seeded with the files in fuzz/seeds/llm_answer), kailink's
+# objects (`kailink_link`) and bpe's tokenizer from a GGUF vocabulary
+# (`bpe_build`), in fuzz/{dns,llm,kailink,bpe}_harness.rs.
 # The targets are fuzz/fuzz_targets/*.rs, outside the workspace; their bodies
 # are fuzz/harness.rs, fuzz/surfabi_harness.rs, fuzz/look_harness.rs and
 # fuzz/media_harness.rs, which
@@ -149,6 +153,11 @@ jobs:
             gguf_file) seed="-p gguf --test hostile" ;;
             kaifs_image) seed="-p kaifs --test hostile" ;;
             espfat_read) seed="-p espfat --test hostile" ;;
+            dns_reply) seed="-p netcore --test hostile" ;;
+            kailink_link) seed="-p kailink --test hostile" ;;
+            bpe_build) seed="-p bpe --test hostile" ;;
+            # llmproto is a model path, so its tests carry no seeds: they are files.
+            llm_answer) mkdir -p "$FUZZ_SEED_DIR/$TARGET"; cp fuzz/seeds/llm_answer/* "$FUZZ_SEED_DIR/$TARGET/"; exit 0 ;;
             nvme_identify) seed="-p nvme --test hostile" ;;
             xhci_descriptors) seed="-p xhci --test hostile" ;;
             dev_cfg) seed="-p pci --test hostile" ;;
