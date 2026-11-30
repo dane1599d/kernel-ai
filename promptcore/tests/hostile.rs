@@ -3,11 +3,14 @@
 //! refused; what reads writes back as the same bytes. Work and memory stay
 //! bounded by the input.
 
+#[path = "../../fuzz/cc_harness.rs"]
+mod harness;
 #[path = "../../testkit/hostile.rs"]
 mod hostile;
 
-use promptcore::wire::{Record, Reply, Request, parse_reply};
-use promptcore::{Defs, Mode, open};
+use harness::session;
+use promptcore::wire::{Request, parse_reply};
+use promptcore::{Defs, Mode};
 
 const ENTRY: &str = "#define N 3\n#include <string.h>\n\
 typedef struct { I64 x, y; } Pt;\n\
@@ -23,42 +26,14 @@ do { y--; } while (y > 0);\n\
 Hi;\n\
 /* the end */ Sq(y)";
 
-fn session() -> Defs {
-    let mut defs = Defs::new();
-    for (seq, entry) in [
-        "I64 Twice(I64 x) { return x + x; }",
-        "typedef long long Big;",
-        "U0 Bye(void) { }",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let p = defs.prepare(seq as u64, entry, Mode::Eval).unwrap();
-        defs.commit(seq as u64, p.defs, &p.drops);
-    }
-    defs
-}
-
+/// The harness's `entry`, with its work held to the input's size.
 fn entry(defs: &Defs, bytes: &[u8]) {
-    let Ok(text) = core::str::from_utf8(bytes) else {
-        return;
-    };
-    let _ = open(text);
-    for mode in [Mode::Eval, Mode::Replay] {
-        let (result, peak) = hostile::peak_alloc(|| defs.prepare(9, text, mode));
-        if let Ok(p) = &result {
-            // The unit is the prelude, the entry's text a few times over, and
-            // fixed wrappers.
-            let prelude = defs.prelude(&[]).len();
-            assert!(p.source.len() <= 64 + prelude + 8 * text.len(), "{text:?}");
-            assert!(p.defs.len() <= text.len());
-        }
-        assert!(
-            peak <= 64 * 1024 + 64 * text.len(),
-            "{peak} bytes for {} bytes",
-            text.len()
-        );
-    }
+    let ((), peak) = hostile::peak_alloc(|| harness::entry(defs, bytes));
+    assert!(
+        peak <= 64 * 1024 + 64 * bytes.len(),
+        "{peak} bytes for {} bytes",
+        bytes.len()
+    );
 }
 
 #[test]
@@ -184,15 +159,13 @@ const REQUESTS: [&str; 7] = [
     "undo",
 ];
 
+/// The parse's work held to the input's size, then the harness's round trip.
 fn request(bytes: &[u8]) {
-    let Ok(text) = core::str::from_utf8(bytes) else {
-        return;
-    };
-    let (result, peak) = hostile::peak_alloc(|| Request::parse(text));
-    if let Ok(request) = result {
-        assert_eq!(request.text(), text);
+    if let Ok(text) = core::str::from_utf8(bytes) {
+        let (_, peak) = hostile::peak_alloc(|| Request::parse(text));
+        assert!(peak <= 4096 + 2 * text.len());
     }
-    assert!(peak <= 4096 + 2 * text.len());
+    harness::request(bytes);
 }
 
 #[test]
@@ -205,16 +178,9 @@ fn mutated_requests_are_read_or_refused() {
 
 const REPLY: &[u8] = b"out 13\nline 1\nline 2def fn 7 2\nSqdef type - 12\nstruct Pointretyped Sq\nvalue i64 2\n42need 3 9\n{\"a\":\"b\"}";
 
+/// The harness's `reply`, with its work held to the input's size.
 fn reply(bytes: &[u8]) {
-    let (result, peak) = hostile::peak_alloc(|| parse_reply(bytes));
-    if let Ok(records) = result {
-        let mut again = Reply::new(usize::MAX);
-        for record in &records {
-            again.push(record).unwrap();
-        }
-        assert_eq!(again.into_bytes(), bytes);
-        assert!(records.last().is_some_and(Record::terminal));
-    }
+    let ((), peak) = hostile::peak_alloc(|| harness::reply(bytes));
     assert!(peak <= 4096 + 64 * bytes.len());
 }
 
@@ -248,4 +214,42 @@ fn extreme_numbers_are_read_or_refused() {
             }
         }
     }
+}
+
+/// The fuzz targets' own entry points over their seeds and mutations of them.
+#[test]
+fn the_fuzz_targets_return_for_their_seeds_and_mutations() {
+    let mut seeds: Vec<Vec<u8>> = REQUESTS
+        .iter()
+        .map(|r| [&[0u8][..], r.as_bytes()].concat())
+        .collect();
+    seeds.push([&[1u8][..], REPLY].concat());
+    for (n, seed) in seeds.iter().enumerate() {
+        harness::cc_wire(seed);
+        hostile::fuzz(seed, 0xCC + n as u64, 3_000, harness::cc_wire);
+    }
+    harness::cc_entry(ENTRY.as_bytes());
+    hostile::fuzz(ENTRY.as_bytes(), 0xCE, 3_000, harness::cc_entry);
+}
+
+/// Writes the `cc_wire` and `cc_entry` targets' seeds to
+/// `$FUZZ_SEED_DIR/cc_wire/` and `cc_entry/`: each request, with an even byte
+/// first, the reply sample with an odd one, and the sample entry.
+#[test]
+#[ignore = "writes the fuzz corpus seeds; fuzz.yml runs it"]
+fn write_fuzz_seeds() {
+    let dir = std::env::var("FUZZ_SEED_DIR").expect("FUZZ_SEED_DIR names the corpus folder");
+    let wire = std::path::Path::new(&dir).join("cc_wire");
+    let entries = std::path::Path::new(&dir).join("cc_entry");
+    std::fs::create_dir_all(&wire).unwrap();
+    std::fs::create_dir_all(&entries).unwrap();
+    for (n, request) in REQUESTS.iter().enumerate() {
+        std::fs::write(
+            wire.join(format!("request-{n}")),
+            [&[0u8][..], request.as_bytes()].concat(),
+        )
+        .unwrap();
+    }
+    std::fs::write(wire.join("reply"), [&[1u8][..], REPLY].concat()).unwrap();
+    std::fs::write(entries.join("entry"), ENTRY).unwrap();
 }
