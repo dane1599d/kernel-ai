@@ -67,6 +67,9 @@ pub struct Placed {
     /// For a scroll view: its child's length along the scroll axis; for a
     /// list, its rows' height together.
     pub extent: i32,
+    /// For the same: how far it can scroll, its `extent` less its own view along
+    /// the axis (its content box; a list's rows inside the frame).
+    pub reach: i32,
 }
 
 /// Every shown node's place. Nodes not shown (pages of other tabs) are missing.
@@ -346,6 +349,7 @@ pub fn layout(
             rect: window,
             clip: window,
             extent: 0,
+            reach: 0,
         },
     );
     for id in tree.preorder() {
@@ -362,6 +366,7 @@ pub fn layout(
         let gap = i32::from(node.layout.gap);
         let clip = placed.clip;
         let mut extent = 0;
+        let mut reach = 0;
         let kids: Vec<(NodeId, Rect, Rect)> = match &node.widget {
             Widget::Stack { axis } => run(tree, &node.children, &nat, content, *axis, gap)
                 .into_iter()
@@ -373,6 +378,7 @@ pub fn layout(
                 // A list longer than its box scrolls (the wheel, or a key
                 // taking the selection out of view).
                 extent = node.children.iter().map(row).sum();
+                reach = (extent - inner.h).max(0);
                 let off = scroll
                     .get(&id)
                     .copied()
@@ -415,6 +421,7 @@ pub fn layout(
                         Axis::Column => (nh.max(content.h), content.h),
                     };
                     extent = len;
+                    reach = (len - view).max(0);
                     let off = scroll
                         .get(&id)
                         .copied()
@@ -457,6 +464,7 @@ pub fn layout(
             && let Some(pl) = places.get_mut(&id)
         {
             pl.extent = extent;
+            pl.reach = reach;
         }
         for (k, rect, kclip) in kids {
             places.insert(
@@ -465,6 +473,7 @@ pub fn layout(
                     rect,
                     clip: kclip,
                     extent: 0,
+                    reach: 0,
                 },
             );
         }

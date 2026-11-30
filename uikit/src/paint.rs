@@ -429,6 +429,9 @@ fn ops_of(
     ops
 }
 
+/// Px a glyph may reach past its advance, for damage.
+const OVERHANG: i32 = 2;
+
 /// What the focus ring goes around.
 fn focus_rect(m: &dyn Measure, w: &Widget, r: Rect) -> Rect {
     match w {
@@ -439,17 +442,33 @@ fn focus_rect(m: &dyn Measure, w: &Widget, r: Rect) -> Rect {
     }
 }
 
-/// The bounding box of a node's ops.
-fn bounds_of(ops: &[Op]) -> Rect {
+/// The bounding box of a node's ops. Text is as the theme measures it, which is
+/// bigger than the type table's at a text size over 100%.
+fn bounds_of(m: &dyn Measure, ops: &[Op]) -> Rect {
     ops.iter().fold(Rect::default(), |acc, op| match op {
         Op::Fill { rect, .. } | Op::Icon { rect, .. } | Op::Image { rect, .. } => acc.union(rect),
         Op::Stroke { rect, width, .. } => acc.union(&rect.outset(*width)),
         Op::Text {
             x, y, style, text, ..
         } => {
-            // Text bounds are approximate: wide enough for any font's glyphs.
-            let w = style.size() * text.chars().count() as i32;
-            acc.union(&Rect::new(*x, *y, w, style.line()))
+            // Wide enough for any font's glyphs: the type table's size per
+            // character, or the measured advance if that is more, and a little
+            // over for a glyph that overhangs its advance.
+            let table = style.size() * text.chars().count() as i32;
+            let lines = text.split('\n');
+            let measured = lines
+                .clone()
+                .map(|l| m.advance(*style, l))
+                .max()
+                .unwrap_or(0);
+            let rows = lines.count().max(1) as i32;
+            let w = table.max(measured + OVERHANG);
+            acc.union(&Rect::new(
+                *x,
+                *y,
+                w,
+                style.line().max(m.line(*style)) * rows,
+            ))
         }
         Op::PushClip(_) | Op::PopClip => acc,
     })
@@ -473,7 +492,7 @@ pub fn paint(tree: &Tree, places: &Places, st: &State, m: &dyn Measure) -> Displ
         } else {
             p.clip.outset(ring).intersect(&window)
         };
-        let bounds = bounds_of(&ops).intersect(&clip);
+        let bounds = bounds_of(m, &ops).intersect(&clip);
         groups.push(Group {
             node: id,
             clip,
@@ -496,7 +515,7 @@ pub fn paint(tree: &Tree, places: &Places, st: &State, m: &dyn Measure) -> Displ
             }
             ops.push(text_in(m, r, TypeStyle::Label, Token::Text, item));
         }
-        let bounds = bounds_of(&ops).intersect(&window);
+        let bounds = bounds_of(m, &ops).intersect(&window);
         groups.push(Group {
             node: menu,
             clip: window,
