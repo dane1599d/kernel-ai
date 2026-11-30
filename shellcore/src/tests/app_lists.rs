@@ -182,3 +182,62 @@ fn a_named_item_beside_an_unnamed_one_asks() {
     assert_eq!(reply.confirm, Some(1), "{reply:?}");
     assert!(host.app_requests.borrow().is_empty());
 }
+
+/// A shell with an app row `notes_sort` whose `keys` target, of type `kind`
+/// (`sig` in WIT), is a list of the enum `order`, which declares `file-name`,
+/// and whose model calls it with `["file-name"]`.
+fn enum_list_row(kind: &str, sig: &str) -> (Rc<FakeHost>, Shell) {
+    let rows = format!(
+        "version 2
+kai-actions 1
+world app:notes/notes@1.0.0
+action notes_sort
+export app:notes/actions@1.0.0#sort
+doc Sort notes by the keys given.
+type order = enum {{ file-name, size }}
+sig func(keys: {sig}) -> result<string, string>
+arg keys {kind} role=target
+facts {REMOVES}
+end
+"
+    );
+    let sort = r#"{"name":"notes_sort","arguments":{"keys":["file-name"]}}"#;
+    let (host, shell) = with_calls(vec![call(sort)]);
+    host.apps.borrow_mut().rows.load("notes", &rows).unwrap();
+    (host, shell)
+}
+
+const ENUM_LISTS: [(&str, &str, &str); 2] = [
+    ("list:enum", "list<order>", "[file-name]"),
+    (
+        "option:list:enum",
+        "option<list<order>>",
+        "some([file-name])",
+    ),
+];
+
+/// A value the row's enum declares is never a placeholder, though it reads
+/// like one ("file-name"), as an item of a list or of an option of one: the
+/// line naming it runs, and a line that does not asks as for any call it did
+/// not ask for, never "Which keys?" as if the model had made it up.
+#[test]
+fn a_list_of_enum_values_shaped_like_a_placeholder_is_no_placeholder() {
+    for (kind, sig, args) in ENUM_LISTS {
+        let (host, mut shell) = enum_list_row(kind, sig);
+        host.app_replies
+            .borrow_mut()
+            .push_back(String::from("kai-reply 1\nresult ok(\"done\")\nundo 4\n"));
+        let reply = shell.eval("sort my notes by file name");
+        assert!(reply.ok && reply.confirm.is_none(), "{kind}: {reply:?}");
+        assert_eq!(
+            host.app_requests.borrow()[0].1,
+            format!("kai-call 1\nfunc app:notes/actions@1.0.0#sort\nargs {{keys: {args}}}\n")
+        );
+
+        let (host, mut shell) = enum_list_row(kind, sig);
+        let reply = shell.eval("sort my notes by name");
+        assert_eq!(reply.confirm, Some(1), "{kind}: {reply:?}");
+        assert!(!reply.text.contains("placeholder"), "{kind}: {reply:?}");
+        assert!(host.app_requests.borrow().is_empty(), "{kind}");
+    }
+}
