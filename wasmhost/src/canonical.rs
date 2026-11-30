@@ -562,6 +562,10 @@ impl Guest for CoreInstance {
             .collect()
     }
 
+    fn has_export(&mut self, export: &str) -> bool {
+        self.instance.get_func(&self.store, export).is_some()
+    }
+
     fn rep(&mut self, _h: u32) -> Result<u32, Trap> {
         Err(Trap("this host has no resources yet".into()))
     }
