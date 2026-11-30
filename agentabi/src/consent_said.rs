@@ -25,19 +25,27 @@ pub(super) fn arguments_in_line(words: &[Word], row: &Action, call: &Call) -> bo
             names_a_thing(text)
                 && (said_unnegated(words, text, row) || pointed_back(words, row, text))
         };
+        // Un-negated pointer words: each names one symbol of a list, so one
+        // "this" never names "focused", "selected" and "here" at once.
+        let pointers = (0..words.len())
+            .filter(|&at| {
+                POINTERS.contains(&words[at].text.as_str())
+                    && !negated_for(words, at, at, Some(row))
+            })
+            .count();
+        let mut pointed = 0;
         items(&arg.ty, value.text).all(|item| {
-            named(item)
+            let said = named(item)
                 // A file is named by its place under home: "a note called ideas"
                 // names /home/user/ideas (files.rs's PATH).
                 || item.strip_prefix(HOME).is_some_and(named)
                 || arg.aliases.iter().any(|(written, means)| {
                     fold_eq(means, item) && said_unnegated(words, written, row)
-                })
-                || (SYMBOLS.contains(&item)
-                    && (0..words.len()).any(|at| {
-                        POINTERS.contains(&words[at].text.as_str())
-                            && !negated_for(words, at, at, Some(row))
-                    }))
+                });
+            said || (SYMBOLS.contains(&item) && {
+                pointed += 1;
+                pointed <= pointers
+            })
         })
     })
 }

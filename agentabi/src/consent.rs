@@ -320,8 +320,9 @@ fn decide_one(
         if !hosts_grounded(words, hosts, row, call) {
             return Decision::new(Tier::Ask, Why::Ungrounded);
         }
-        if granted_only(words, hosts, row, call) {
-            return consent_grant::read(words, hosts.net, row, call);
+        let granted = granted_only(words, hosts, row, call);
+        if !granted.is_empty() {
+            return consent_grant::read(words, hosts.net, row, call, &granted);
         }
         return Decision::new(row.min_tier.max(Tier::Run), Why::Grounded);
     }
