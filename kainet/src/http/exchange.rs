@@ -16,7 +16,8 @@
 //! - **Kept connections:** any exchange whose response was read whole, from a
 //!   server that did not say it closes, gives its connection back to a
 //!   [`super::Keep`], but only when no byte came past the body's framing
-//!   (past its length, after a bodiless head, after the last chunk): such a
+//!   (past its length, after a bodiless head, after the last chunk), read or
+//!   still waiting in the connection ([`super::Stream::pending`]): such a
 //!   connection is out of step, so it is dropped.
 //! - **Limits:** [`Limits::max_head`] bounds the response head;
 //!   [`Limits::max_body`] bounds both the body's bytes on the wire and its

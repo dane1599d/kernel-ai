@@ -244,6 +244,10 @@ fn read<'b>(
         return Err(HttpError::Head("not HTTP/1.1"));
     }
     let status = response.code.ok_or(HttpError::Head("no status"))?;
+    // As `status_line`: wire's answers carry only these (bug hunt 9, H9-8).
+    if !(100..=599).contains(&status) {
+        return Err(HttpError::Head("a status outside 100 to 599"));
+    }
     let mut length: Option<u64> = None;
     let mut chunked = false;
     let mut location = None;
@@ -307,7 +311,12 @@ fn read<'b>(
             }
             location = Some(String::from(value));
         } else if name.eq_ignore_ascii_case("content-range") {
-            content_range = Some(parse_content_range(value)?);
+            // Only a 206's range is checked; another status's may be no range
+            // of bytes at all, as a 416's `bytes */<length>` (bug hunt 9, H9-6).
+            content_range = match status {
+                206 => Some(parse_content_range(value)?),
+                _ => parse_content_range(value).ok(),
+            };
         } else if name.eq_ignore_ascii_case("retry-after") {
             retry_after = number(value).and_then(|n| u32::try_from(n).ok());
         } else if name.eq_ignore_ascii_case("connection") {
@@ -369,7 +378,11 @@ fn number(text: &str) -> Option<u64> {
 
 fn parse_content_range(value: &str) -> Result<ContentRange, HttpError> {
     let bad = HttpError::Head("a bad Content-Range");
-    let spec = value.strip_prefix("bytes ").ok_or(bad.clone())?;
+    let spec = value
+        .get(..6)
+        .filter(|unit| unit.eq_ignore_ascii_case("bytes "))
+        .map(|_| &value[6..])
+        .ok_or(bad.clone())?;
     let (range, total) = spec.split_once('/').ok_or(bad.clone())?;
     let (first, last) = range.split_once('-').ok_or(bad.clone())?;
     let (first, last) = (

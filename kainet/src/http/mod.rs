@@ -100,6 +100,12 @@ impl From<TlsError> for HttpError {
 pub trait Stream {
     fn send(&mut self, bytes: &[u8]) -> Result<(), HttpError>;
     fn recv(&mut self, buf: &mut [u8]) -> Result<usize, HttpError>;
+    /// Whether bytes came in that no `recv` has taken: after a response read
+    /// whole, the connection is out of step, so a [`Keep`] does not keep it.
+    /// The default knows of none.
+    fn pending(&mut self) -> bool {
+        false
+    }
 }
 
 impl<C: Side, T: Transport> Stream for Session<C, T> {
@@ -109,6 +115,10 @@ impl<C: Side, T: Transport> Stream for Session<C, T> {
 
     fn recv(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
         Ok(self.read(buf)?)
+    }
+
+    fn pending(&mut self) -> bool {
+        self.unread()
     }
 }
 
@@ -234,8 +244,13 @@ impl<C: Connect> Connect for Keep<C> {
         self.reused
     }
 
-    fn give_back(&mut self, url: &Url, stream: Self::Stream) {
+    fn give_back(&mut self, url: &Url, mut stream: Self::Stream) {
         drop(self.take(url));
+        // Bytes past the response would answer the next request (bug hunt 9,
+        // H9-7): the connection is out of step, so it goes.
+        if stream.pending() {
+            return;
+        }
         if self.kept.len() == MAX_KEPT {
             self.kept.remove(0);
         }
@@ -514,9 +529,9 @@ impl Fetch<'_> {
                 }
                 _ => {}
             }
-            let received = self.read_body(&mut stream, head.framing, buf, sink)?;
-            // Read whole and not closing: the connection may carry the next.
-            if connect.keeps() && !head.close && head.framing != Framing::Close {
+            let (received, over) = self.read_framed(&mut stream, head.framing, buf, sink)?;
+            // Read whole, in step and not closing: it may carry the next.
+            if connect.keeps() && !head.close && head.framing != Framing::Close && !over {
                 connect.give_back(&url, stream);
             }
             return Ok(Fetched {
@@ -557,8 +572,8 @@ impl Fetch<'_> {
             allow: self.allow,
             clock: self.clock,
         }
-        .read_body(&mut stream, head.framing, buf, &mut |_| Ok(()));
-        if drained.is_ok() {
+        .read_framed(&mut stream, head.framing, buf, &mut |_| Ok(()));
+        if drained.is_ok_and(|(_, over)| !over) {
             connect.give_back(url, stream);
         }
     }
@@ -642,21 +657,9 @@ impl Fetch<'_> {
         }
     }
 
-    fn read_body(
-        &self,
-        stream: &mut impl Stream,
-        framing: Framing,
-        first: Vec<u8>,
-        sink: &mut dyn FnMut(&[u8]) -> Result<(), HttpError>,
-    ) -> Result<u64, HttpError> {
-        self.read_framed(stream, framing, first, sink)
-            .map(|(received, _)| received)
-    }
-
-    /// [`Fetch::read_body`], and whether any byte came past the body's
-    /// framing: past its length, after a bodiless head, or after the last
-    /// chunk. Such a connection is out of step, so is never kept
-    /// ([`Fetch::exchange`]).
+    /// The body, passed to `sink`: how many bytes, and whether any byte came
+    /// past its framing (past its length, after a bodiless head, or after the
+    /// last chunk). Such a connection is out of step, so is never kept.
     fn read_framed(
         &self,
         stream: &mut impl Stream,

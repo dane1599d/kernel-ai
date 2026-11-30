@@ -519,6 +519,37 @@ fn a_connection_with_bytes_past_the_framing_is_not_kept() {
     }
 }
 
+/// Bug hunt 9, H9-7: bytes past the framing that a read has not reached yet,
+/// still waiting in the connection, put it out of step too: it is dropped,
+/// and the next request is not answered with them.
+#[test]
+fn bytes_past_the_framing_not_yet_read_drop_the_connection() {
+    let at = url("https://a.test/");
+    let fake = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfake";
+    let mut past_length = reply("200 OK", &[], b"ok");
+    past_length.extend_from_slice(fake);
+    let mut past_chunks = chunked("200 OK", &[], b"ok", 1);
+    past_chunks.extend_from_slice(fake);
+    let mut bodiless = b"HTTP/1.1 204 No Content\r\n\r\n".to_vec();
+    bodiless.extend_from_slice(fake);
+    for (wire, body) in [
+        (past_length, &b"ok"[..]),
+        (past_chunks, b"ok"),
+        (bodiless, b""),
+    ] {
+        let real = reply("200 OK", &[], b"real");
+        let scripts = vec![vec![wire, real.clone()], vec![real]];
+        let mut keep = Keep::new(Server::owned(scripts).stepped(1));
+        let (answer, got) = run(&mut keep, ask(Verb::Get, &at), 100);
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(got, body);
+        assert_eq!(keep.held(), 0, "{body:?}");
+        let (answer, got) = run(&mut keep, ask(Verb::Get, &at), 100);
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(got, b"real", "the next request's own answer");
+    }
+}
+
 /// A `Url` built by hand with a byte that is not visible ASCII in its path
 /// or host is refused before anything is sent: the request line and `Host`
 /// stay one line each.
