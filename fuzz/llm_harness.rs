@@ -42,8 +42,8 @@ pub fn llm_answer(data: &[u8]) {
 /// Two calls the same, but for floats: serde_json without `float_roundtrip`
 /// reads a long decimal to within an ulp or two, so a float moves by that much
 /// on each write and read (fuzz run 46331511151:
-/// 19999999999999903883139815726120959.5e3 gave 1.9999999999999905e37, then
-/// 1.9999999999999902e37), and the reading is not a fixed point. llmproto is
+/// 19999999999999903883139815726120959.5e3 read as 1.9999999999999902e37, which
+/// was written and read back as 1.9999999999999905e37), and the reading is not a fixed point. llmproto is
 /// a model path, so the harness allows it: the name, integers, strings and
 /// bools stay exact, and a float may differ by a few ulps.
 fn same_call(a: &act::Call, b: &act::Call) -> bool {
@@ -67,7 +67,10 @@ fn same(a: &serde_json::Value, b: &serde_json::Value) -> bool {
                 x.as_f64().unwrap_or(f64::NAN),
                 y.as_f64().unwrap_or(f64::NAN),
             );
-            (x - y).abs() <= 4.0 * f64::EPSILON * x.abs().max(y.abs())
+            // Below the smallest normal an ulp is a fixed 5e-324, so the
+            // relative bound is under one ulp there: it has an absolute floor.
+            let gap = (x - y).abs();
+            gap <= 4.0 * f64::EPSILON * x.abs().max(y.abs()) || gap <= 4.0 * f64::from_bits(1)
         }
         _ => a == b,
     }
