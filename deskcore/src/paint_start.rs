@@ -43,9 +43,14 @@ pub fn recent(chat: &crate::chat::Chat) -> Vec<String> {
         .collect()
 }
 
-/// The first All apps row shown, so the selected one is in view.
-fn first_shown(start: &Start) -> usize {
-    (start.sheet().selected_index() + 1).saturating_sub(geo::ALL_ROWS as usize)
+/// The first All apps row shown in Start at `area`, so the selected one is in view.
+fn first_shown(start: &Start, area: Rect) -> usize {
+    (start.sheet().selected_index() + 1).saturating_sub(geo::all_rows(area) as usize)
+}
+
+/// The first search row shown in Start at `area`, so the selected one is in view.
+fn first_found(start: &Start, area: Rect) -> usize {
+    (start.selected() + 1).saturating_sub(geo::search_rows(area) as usize)
 }
 
 /// What a click at `at` inside Start does: a tile, a recent line, "All
@@ -71,7 +76,8 @@ pub fn click(
                     return (false, Some(crate::start::open(&start.apps()[i])));
                 }
             }
-            for (n, line) in recent(chat).iter().enumerate() {
+            let shown = geo::recent_rows(area) as usize;
+            for (n, line) in recent(chat).iter().enumerate().take(shown) {
                 if geo::recent_row(area, n as i32).contains(at) {
                     start.set_text(line);
                     return (true, None);
@@ -80,13 +86,15 @@ pub fn click(
             (false, None)
         }
         View::Search => {
-            let rows = start.rows().len() as i32;
-            let hit = (0..rows).find(|&n| geo::search_row(area, n).contains(at));
-            (false, hit.and_then(|n| start.pick_row(n as usize)))
+            let first = first_found(start, area);
+            let rows = (start.rows().len() - first.min(start.rows().len())) as i32;
+            let hit = (0..rows.min(geo::search_rows(area)))
+                .find(|&n| geo::search_row(area, n).contains(at));
+            (false, hit.and_then(|n| start.pick_row(first + n as usize)))
         }
         View::AllApps => {
-            let first = first_shown(start);
-            let hit = (0..geo::ALL_ROWS).find(|&n| geo::all_row(area, n).contains(at));
+            let first = first_shown(start, area);
+            let hit = (0..geo::all_rows(area)).find(|&n| geo::all_row(area, n).contains(at));
             let app = hit.and_then(|n| start.apps().get(first + n as usize));
             (false, app.map(crate::start::open))
         }
@@ -248,7 +256,8 @@ impl Painter {
             "Recent",
         );
         let muted = self.palette.muted;
-        for (n, line) in recent(scene.chat).iter().enumerate() {
+        let shown = geo::recent_rows(area) as usize;
+        for (n, line) in recent(scene.chat).iter().enumerate().take(shown) {
             let row = geo::recent_row(area, n as i32);
             if hover.is_some_and(|p| row.contains(p)) {
                 self.start_fill(c, row, area);
@@ -314,9 +323,12 @@ impl Painter {
         start: &Start,
         hover: Option<Point>,
     ) {
-        for (n, row) in start.rows().iter().enumerate() {
+        let first = first_found(start, area);
+        let rows = start.rows();
+        let shown = rows.iter().enumerate().skip(first);
+        for (n, (i, row)) in shown.take(geo::search_rows(area) as usize).enumerate() {
             let r = geo::search_row(area, n as i32);
-            let selected = n == start.selected();
+            let selected = i == start.selected();
             let hovered = hover.is_some_and(|p| r.contains(p));
             self.start_row_ground(c, r, area, selected, hovered);
             match row {
@@ -350,9 +362,9 @@ impl Painter {
             text,
             "All apps",
         );
-        let first = first_shown(start);
+        let first = first_shown(start, area);
         let apps = start.apps().iter().enumerate().skip(first);
-        for (n, (i, app)) in apps.take(geo::ALL_ROWS as usize).enumerate() {
+        for (n, (i, app)) in apps.take(geo::all_rows(area) as usize).enumerate() {
             let r = geo::all_row(area, n as i32);
             let selected = i == start.sheet().selected_index();
             let hovered = hover.is_some_and(|p| r.contains(p));
