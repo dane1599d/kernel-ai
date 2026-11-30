@@ -1,6 +1,6 @@
 //! The `kaipkg_store` fuzz target's body (plan P6 G41): what `pkg` reads from
 //! the person's own disk, which `kaipkg/tests/hostile.rs` also runs over
-//! hostile records. A later `fuzz/fuzz_targets/kaipkg_store.rs` includes this
+//! hostile records. `fuzz/fuzz_targets/kaipkg_store.rs` includes this
 //! file by `#[path]` and calls [`kaipkg_store`] with libFuzzer's input. It
 //! must return for any input, and only a bug in kaipkg may panic.
 //!

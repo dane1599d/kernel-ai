@@ -1051,6 +1051,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaimem"
+version = "0.1.0-dev"
+dependencies = [
+ "agentabi",
+]
+
+[[package]]
 name = "kainet"
 version = "0.1.0-dev"
 dependencies = [
@@ -1093,6 +1100,7 @@ dependencies = [
  "fsproto",
  "getrandom 0.3.4",
  "gguf",
+ "goalcore",
  "hda",
  "kabi",
  "kaiagent",
@@ -1101,6 +1109,7 @@ dependencies = [
  "kaigrants",
  "kailink",
  "kaimedia",
+ "kaimem",
  "kainet",
  "kaipkg",
  "kaituf",
