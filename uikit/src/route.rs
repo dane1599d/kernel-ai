@@ -338,7 +338,8 @@ impl Window {
                     Some(Widget::TextArea(_))
                 );
                 let b = field_box(m, &f, r, area);
-                let x = at.x - b.x - metric::CONTROL_PAD;
+                let x = at.x - b.x - metric::CONTROL_PAD
+                    + self.st.hscroll.get(&t).copied().unwrap_or(0);
                 let line_no = if area {
                     ((at.y - b.y - metric::AREA_PAD) / m.line(TypeStyle::Body)).max(0) as usize
                 } else {
