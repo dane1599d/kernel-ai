@@ -365,17 +365,7 @@ impl<E: Env> Core<E> {
         if blob == self.checkpoint && storage == self.storage {
             return Ok(None);
         }
-        if crate::state::join(&blob, &storage)
-            .map_or(true, |saved| saved.len() > kabi::live::MAX_CHECKPOINT)
-        {
-            return Err(Stop::Fault(Fault::new(
-                Reason::Export,
-                format!(
-                    "its state and storage are over {} KiB",
-                    kabi::live::MAX_CHECKPOINT / 1024
-                ),
-            )));
-        }
+        crate::state::fits(&blob, &storage).map_err(Stop::Fault)?;
         self.report(&Report {
             schema: u64::from(version.schema),
             blob: &blob,
@@ -519,6 +509,10 @@ pub(crate) fn export_own<I: Instance>(version: &mut Version<I>) -> Result<Vec<u8
         .instance
         .export(0)?
         .ok_or_else(|| Fault::new(Reason::Export, "it cannot export its own state"))?;
+    if crate::cbor::item_len(&blob) != Ok(blob.len()) {
+        // What follows the body would be read back as the storage, or refuse to.
+        return Err(Fault::new(Reason::Export, "its state is not one CBOR item"));
+    }
     match crate::state::schema_of(&blob) {
         Some(schema) if schema == u64::from(version.schema) => Ok(blob),
         found => Err(Fault::new(
