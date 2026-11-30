@@ -73,6 +73,16 @@ fn the_fuzz_target_returns_for_the_fixtures_and_their_mutations() {
     }
 }
 
+/// The input libFuzzer's out-of-memory report named: a reloc section whose
+/// count (about 247 million) is far past its bytes. It was a `with_capacity`
+/// of the count; it must give an error or link, and allocate by the input.
+#[test]
+fn a_reloc_count_past_the_section_is_an_error_not_an_allocation() {
+    let object = include_bytes!("fixtures/reloc_count_huge.o");
+    harness::kailink_link(object);
+    assert!(rich_session().link(object, &allow).is_err());
+}
+
 /// Writes the `kailink_link` target's seeds to `$FUZZ_SEED_DIR/kailink_link/`:
 /// each fixture object, named for it.
 #[test]
@@ -84,4 +94,6 @@ fn write_fuzz_seeds() {
     for name in FIXTURES {
         std::fs::write(folder.join(name), fixture(name)).unwrap();
     }
+    let huge = include_bytes!("fixtures/reloc_count_huge.o");
+    std::fs::write(folder.join("reloc_count_huge"), huge).unwrap();
 }

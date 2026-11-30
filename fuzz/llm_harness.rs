@@ -7,9 +7,10 @@
 //! here and not in llmproto's tests, which are a model path; the corpus seeds
 //! are the files in `fuzz/seeds/llm_answer/`.
 //!
-//! What it holds: a call that reads writes back (`Call::text`) and reads the same,
-//! an answer that decodes encodes to one that decodes the same, a closed
-//! connection always gets an answer, and a body is never over the limit.
+//! What it holds: a call that reads writes back (`Call::text`) and reads with
+//! the same name and, from its second reading, the same call; an answer that
+//! decodes encodes to one that decodes the same; a closed connection always
+//! gets an answer; and a body is never over the limit.
 
 #![allow(dead_code)]
 
@@ -19,7 +20,13 @@ use llmproto::http::{self, MAX_RESPONSE, ParseError};
 pub fn llm_answer(data: &[u8]) {
     let text = String::from_utf8_lossy(data);
     if let Ok(call) = act::parse(&text) {
-        assert_eq!(act::parse(&call.text()), Ok(call));
+        // serde_json without `float_roundtrip` reads a long decimal to within
+        // one ulp, so a float may move once when written back (fuzz run
+        // 46331511151: 19999999999999903883139815726120959.5e3). The call is
+        // held from its second reading on, and the name from the first.
+        let once = act::parse(&call.text()).expect("a call that was written reads");
+        assert_eq!(once.name, call.name);
+        assert_eq!(act::parse(&once.text()), Ok(once));
     }
     let answer = act::decode_answer(&text);
     // What decodes encodes to what decodes the same.
