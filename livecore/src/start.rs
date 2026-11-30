@@ -188,12 +188,16 @@ impl<E: Env> Host<E> {
                 )));
             }
         }
-        let blob = export_own(&mut version).map_err(|fault| {
-            fail(format!(
-                "version {} failed to start: {}",
-                version.label, fault.detail
-            ))
-        })?;
+        // After a refused restore the storage is still the saved one, which a
+        // state that is small alone can still push over the kernel's limit.
+        let blob = export_own(&mut version)
+            .and_then(|blob| crate::state::fits(&blob, &core.storage).map(|()| blob))
+            .map_err(|fault| {
+                fail(format!(
+                    "version {} failed to start: {}",
+                    version.label, fault.detail
+                ))
+            })?;
         core.report(&Report {
             label: &version.label,
             schema: u64::from(version.schema),
@@ -240,6 +244,9 @@ fn restore_saved<E: Env>(
     })?;
     core.checkpoint = state;
     core.storage = storage;
+    // The version was staged before the storage was read, and its view is a
+    // snapshot: its migration must see what was stored, not nothing.
+    version.instance.view(&core.storage);
     let blob = restore_into(version, &core.checkpoint, saved.schema)?;
     crate::state::fits(&blob, &core.storage)?;
     Ok(blob)

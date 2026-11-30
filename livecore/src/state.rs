@@ -89,10 +89,6 @@ pub fn join(state: &[u8], storage: &Storage) -> Result<Vec<u8>, &'static str> {
     if schema_of(state).is_none() {
         return Err("the state is not a schema and a body");
     }
-    // What follows the body would be read back as the storage, or refuse to.
-    if cbor::item_len(state) != Ok(state.len()) {
-        return Err("the state is not one CBOR item");
-    }
     if storage.is_empty() {
         return Ok(state.to_vec());
     }
@@ -109,10 +105,11 @@ pub fn join(state: &[u8], storage: &Storage) -> Result<Vec<u8>, &'static str> {
     Ok(saved)
 }
 
-/// Whether `state` joined with `storage` is something the kernel takes: one
-/// CBOR item, and with the storage at most [`kabi::live::MAX_CHECKPOINT`]. An
-/// event over it would end the host with the kernel's `TooBig`, so a version
-/// whose state does not fit fails its export instead.
+/// Whether `state` joined with `storage` is something the kernel takes: a
+/// state with a schema, and with the storage at most
+/// [`kabi::live::MAX_CHECKPOINT`]. An event over it would end the host with the
+/// kernel's `TooBig`, so a version whose state does not fit fails its export
+/// instead.
 pub(crate) fn fits(state: &[u8], storage: &Storage) -> Result<(), Fault> {
     match join(state, storage) {
         Ok(saved) if saved.len() <= kabi::live::MAX_CHECKPOINT => Ok(()),
@@ -255,8 +252,6 @@ mod tests {
         deep.push(0x00);
         let one: Storage = [(String::from("k"), vec![])].into_iter().collect();
         let saved = join(&deep, &one).unwrap();
-        assert_eq!(split(&saved), Ok((deep, one.clone())));
-        // Bytes after the body would be read back as the storage.
-        assert!(join(&[0x82, 0x01, 0x80, 0x00], &one).is_err());
+        assert_eq!(split(&saved), Ok((deep, one)));
     }
 }

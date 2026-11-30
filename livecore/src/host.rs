@@ -509,6 +509,10 @@ pub(crate) fn export_own<I: Instance>(version: &mut Version<I>) -> Result<Vec<u8
         .instance
         .export(0)?
         .ok_or_else(|| Fault::new(Reason::Export, "it cannot export its own state"))?;
+    if crate::cbor::item_len(&blob) != Ok(blob.len()) {
+        // What follows the body would be read back as the storage, or refuse to.
+        return Err(Fault::new(Reason::Export, "its state is not one CBOR item"));
+    }
     match crate::state::schema_of(&blob) {
         Some(schema) if schema == u64::from(version.schema) => Ok(blob),
         found => Err(Fault::new(
