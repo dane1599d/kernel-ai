@@ -12,6 +12,7 @@ mod boot;
 mod console;
 mod keys;
 pub mod net;
+mod retry;
 mod run;
 mod shutdown;
 

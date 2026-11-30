@@ -3,6 +3,7 @@
 
 use super::console::{CPU_LINE, ci_warning, forbidden_verdict};
 use super::keys::Typist;
+use super::retry::{self, Clash};
 use super::{QEMU_PASS, from_programs, shutdown, without_stamp};
 use crate::Accel;
 use crate::cases::TestCase;
@@ -83,13 +84,37 @@ pub struct TestRun<'a> {
     pub capture: Option<(&'static str, Arc<Mutex<Option<String>>>)>,
 }
 
+/// Runs the case, starting QEMU again with a fresh port when it could not bind
+/// the monitor's or QMP's ([`retry`]); any other failure is the case's.
 pub fn run_test(
     qemu: &Path,
     args: &[String],
     target_dir: &Path,
     run: &TestRun,
 ) -> Result<(), String> {
-    let (accel, timeout, monitor, qmp) = (run.accel, run.timeout, run.monitor, run.qmp);
+    retry::retrying(
+        args,
+        run.monitor,
+        run.qmp,
+        &mut |args, monitor, qmp, clash| {
+            run_once(qemu, args, target_dir, run, (monitor, qmp), clash)
+        },
+        &mut super::free_port,
+    )
+}
+
+/// One start of the case, on the monitor and QMP ports `ports`. A QEMU that
+/// exits for want of one of them says so in `clash`.
+fn run_once(
+    qemu: &Path,
+    args: &[String],
+    target_dir: &Path,
+    run: &TestRun,
+    ports: (u16, Option<u16>),
+    clash: &mut Option<Clash>,
+) -> Result<(), String> {
+    let (accel, timeout) = (run.accel, run.timeout);
+    let (monitor, qmp) = ports;
     let (stages, keys_on, stops) = (run.case.keys, run.case.keys_on, run.case.stops);
     let (powers_off, resets) = (run.case.powers_off, run.case.resets);
     let forbid = run.case.forbidden();
@@ -111,9 +136,21 @@ pub fn run_test(
         .current_dir(target_dir)
         .args(args)
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot start QEMU: {e}"))?;
     let stdout = child.stdout.take().ok_or("QEMU stdout was not captured")?;
+    let stderr = child.stderr.take().ok_or("QEMU stderr was not captured")?;
+    // QEMU's own complaints go to the log as they came; a port it could not bind
+    // is kept to be said again as the reason for starting it again.
+    let complaints = thread::spawn(move || {
+        let mut taken = None;
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            eprintln!("{line}");
+            taken = taken.or_else(|| retry::clash(&line));
+        }
+        taken
+    });
     // Heard from the start: the event comes once, maybe before the last line.
     let shutdown = match (powers_off || resets, qmp) {
         (true, Some(port)) => Some(shutdown::listen(port)),
@@ -263,6 +300,20 @@ pub fn run_test(
         }
         thread::sleep(Duration::from_millis(50));
     };
+    // Before the guest ran: QEMU gave up with status 1 on a port it could not
+    // bind. Said apart, so the case is started again.
+    if !stopped
+        && status.code() == Some(1)
+        && let Some(taken) = complaints.join().ok().flatten()
+    {
+        let _ = reader.join();
+        let _ = echo.join();
+        *clash = Some(taken);
+        return Err(format!(
+            "FAIL: QEMU exited with {status}: it could not bind its {} port {}",
+            taken.option, taken.port
+        ));
+    }
     let (missing, unseen, cpu_line, warnings, forbidden) = reader.join().unwrap_or(all);
     // Every echoed line is out before the verdict.
     let _ = echo.join();
@@ -309,6 +360,71 @@ pub fn run_test(
 #[cfg(test)]
 mod tests {
     use super::{power_off_verdict, reset_verdict};
+
+    /// A QEMU that cannot bind its QMP port is started again with another, and
+    /// the case passes on the second start; any other exit with status 1 is the
+    /// case's FAIL. The "QEMU" is a script that clashes on its first start.
+    #[cfg(unix)]
+    #[test]
+    fn a_qemu_that_could_not_bind_its_qmp_port_is_started_again() {
+        use super::{TestRun, run_test};
+        use crate::Accel;
+        use crate::cases::{TestCase, case};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("kai-qmp-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-qemu");
+        // $1 is the -qmp option's value. The first start leaves a marker and
+        // fails as QEMU does; the second says what the case expects.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 if [ ! -e '{m}' ]; then : > '{m}'; \
+                 echo \"qemu-system-x86_64: -qmp $1: Failed to find an available port: Address already in use\" >&2; exit 1; fi\n\
+                 case \"$1\" in *:2222,*) echo 'taken again' >&2; exit 1;; esac\n\
+                 echo 'hello from the guest'; exec sleep 30\n",
+                m = dir.join("first").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake = TestCase {
+            expect: &["hello from the guest"],
+            stops: true,
+            ..case("fake", "test=fake")
+        };
+        let run = TestRun {
+            case: &fake,
+            accel: Accel::Tcg,
+            timeout: Duration::from_secs(20),
+            monitor: 1111,
+            qmp: Some(2222),
+            exact: Vec::new(),
+            contains: Vec::new(),
+            cut: None,
+            capture: None,
+        };
+        let args = vec!["tcp:127.0.0.1:2222,server=on,wait=off".to_string()];
+        // The first start clashes on 2222; the script has no way to know the
+        // fresh port, so the second start passes on it not being 2222.
+        let result = run_test(&script, &args, &dir, &run);
+        assert_eq!(result, Ok(()));
+        // A start that exits with status 1 for anything else fails as before.
+        std::fs::remove_file(dir.join("first")).unwrap();
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'qemu: -drive: no such file' >&2; exit 1\n",
+        )
+        .unwrap();
+        let failed = run_test(&script, &args, &dir, &run).unwrap_err();
+        assert!(failed.contains("QEMU exited with"), "{failed}");
+        assert!(!failed.contains("could not bind"), "{failed}");
+        assert!(!dir.join("first").exists(), "not started a second time");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// Only `guest-shutdown` passes: a reset that paused QEMU is a FAIL, and so
     /// is no event at all.
