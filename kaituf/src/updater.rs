@@ -51,6 +51,16 @@ pub trait Cache {
     fn save(&mut self, role: &str, bytes: &[u8]) -> Result<(), Error>;
 }
 
+/// The name a delegated role's metadata is cached under: its own name, as ever,
+/// unless that could name another file (`./timestamp`, `a/../root`), when it is
+/// quoted as it is in a URL, so no role is kept where a top-level one is.
+fn cache_key(role: &str) -> String {
+    match role.starts_with('.') || role.bytes().any(|b| matches!(b, b'/' | b'\\' | 0)) {
+        true => crate::quote(role),
+        false => role.into(),
+    }
+}
+
 pub struct Updater<'a> {
     remote: &'a mut dyn Remote,
     cache: &'a mut dyn Cache,
@@ -152,7 +162,8 @@ impl<'a> Updater<'a> {
         if self.trusted.trusted_through(role, delegator)? {
             return Ok(());
         }
-        if let Some(bytes) = self.cache.load(role)?
+        let key = cache_key(role);
+        if let Some(bytes) = self.cache.load(&key)?
             && self.trusted.update_targets(&bytes, role, delegator).is_ok()
         {
             return Ok(());
@@ -171,7 +182,7 @@ impl<'a> Updater<'a> {
         };
         let bytes = fetch(self.remote, &name, named.length.unwrap_or(TARGETS_MAX))?;
         self.trusted.update_targets(&bytes, role, delegator)?;
-        self.cache.save(role, &bytes)
+        self.cache.save(&key, &bytes)
     }
 
     /// The paths targets role `role` lists, loaded as `delegator` delegates it,
