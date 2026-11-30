@@ -221,6 +221,11 @@ impl Checkpoint for Memo {
 struct Var(Vec<Nv>);
 
 impl Boot for Var {
+    /// Only `stage` writes this variable, so the `nv` it was given is the newest.
+    fn record(&mut self) -> Result<Option<Record>, &'static str> {
+        Ok(None)
+    }
+
     fn set(&mut self, nv: &Nv) -> Result<(), &'static str> {
         self.0.push(*nv);
         Ok(())

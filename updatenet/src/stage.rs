@@ -30,7 +30,7 @@ use crate::plan::{Job, Refused};
 use crate::slot::{READ_BACK, SlotPartial};
 use alloc::format;
 use alloc::string::String;
-use bootslot::{Nv, Slot};
+use bootslot::{Nv, Record, Slot};
 use kainet::chunks::Chunks;
 use kainet::download::{DownloadError, Fetcher, Report, download};
 use kainet::http::HttpError;
@@ -39,7 +39,17 @@ use kaituf::meta::TargetFile;
 
 /// The boot variable, which `stage` changes through the stage events and writes
 /// back. A `set` is durable when it returns.
+///
+/// `updated` is not its only writer: the kernel commits the running slot when it
+/// passes probation, and that can land during a long download. So each `set`
+/// starts from the record as the variable holds it then ([`Boot::record`]), with
+/// only the stage event applied: a copy read before the download, written back,
+/// would take that commit and the floors it raised away.
 pub trait Boot {
+    /// The record as the variable holds it now, or `None` when only `stage`
+    /// writes it (the `nv` it was given is then the newest).
+    fn record(&mut self) -> Result<Option<Record>, &'static str>;
+
     fn set(&mut self, nv: &Nv) -> Result<(), &'static str>;
 
     /// Called once, after every chunk, the read-back and the metadata check
@@ -178,6 +188,15 @@ fn confirm(
     }
 }
 
+/// `nv`'s record as the variable holds it now ([`Boot::record`]), so the stage
+/// event applied next lands on the newest copy.
+fn fresh(nv: &mut Nv, boot: &mut dyn Boot) -> Result<(), Stop> {
+    if let Some(record) = boot.record().map_err(Stop::Store)? {
+        nv.record = record;
+    }
+    Ok(())
+}
+
 /// Streams `job`'s image into its slot. `list` is the chunk list [`Job::chunks`]
 /// accepted; `fetch` fetches a range of the image ([`crate::net::Over::range`]).
 ///
@@ -186,6 +205,9 @@ fn confirm(
 /// crash resumes at the first unchecked chunk; after a [`Stop::Bad`] it starts the
 /// image's download again from the checkpoint, which a bad chunk leaves where it
 /// was. On success the slot is a trial of the release, at the boot variable.
+///
+/// Each write of the boot variable is the record read again just before it
+/// ([`Boot::record`]) with that one event applied; `nv` is left as last written.
 ///
 /// `recheck` refreshes the signed metadata again ([`crate::plan::refresh`]) and
 /// gives the pair it names. It is called once, after every chunk and the read-back
@@ -200,6 +222,7 @@ pub fn stage(
     recheck: &mut dyn FnMut() -> Result<(TargetFile, TargetFile), Refused>,
     fetch: &mut Fetcher<'_>,
 ) -> Result<Staged, Stop> {
+    fresh(nv, boot)?;
     bootslot::stage_begin(nv, job.slot);
     boot.set(nv).map_err(Stop::Store)?;
     let report = match download(list, partial, fetch) {
@@ -213,6 +236,7 @@ pub fn stage(
     };
     confirm(job, recheck)?;
     boot.before_trial(job).map_err(Stop::Store)?;
+    fresh(nv, boot)?;
     bootslot::stage_end(nv, job.slot, job.release.seq);
     boot.set(nv).map_err(Stop::Store)?;
     Ok(Staged {

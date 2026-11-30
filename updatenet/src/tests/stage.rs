@@ -304,6 +304,81 @@ fn a_boot_variable_that_cannot_be_written_stops_before_the_slot_is_touched() {
 }
 
 #[test]
+fn a_probation_commit_during_the_download_stays_and_the_trial_goes_above_it() {
+    use core::cell::Cell;
+    /// The boot variable as the firmware holds it: the kernel's probation
+    /// thread writes it too.
+    struct Firmware<'a>(&'a Cell<Nv>);
+    impl Boot for Firmware<'_> {
+        fn record(&mut self) -> Result<Option<Record>, &'static str> {
+            Ok(Some(self.0.get().record))
+        }
+        fn set(&mut self, nv: &Nv) -> Result<(), &'static str> {
+            self.0.set(*nv);
+            Ok(())
+        }
+    }
+    let r = release(2, 25);
+    // B runs on trial (release SEQ - 1, its try spent at *up*); A is the
+    // committed slot it came from, and the update goes into A.
+    let mut start = record(SEQ - 2);
+    start.min_release_seq = SEQ - 2;
+    start.slots[Slot::B as usize] = SlotState {
+        priority: 3,
+        tries: bootslot::TRIES - 1,
+        release_seq: SEQ - 1,
+        ..SlotState::default()
+    };
+    let firmware = Cell::new(Nv {
+        record: start,
+        one_shot: Some(Slot::B),
+    });
+    let job = Job {
+        slot: Slot::A,
+        ..r.job.clone()
+    };
+    let mut nv = firmware.get();
+    let mut slot = Mem::new(r.bytes.len() + 4096);
+    let mut memo = Memo::default();
+    let mut server = Server::new(&r.bytes);
+    let mut partial = SlotPartial::new(&mut slot, &mut memo, &job.release);
+    let mut committed = false;
+    let staged = stage(
+        &job,
+        &r.list,
+        &mut nv,
+        &mut Firmware(&firmware),
+        &mut partial,
+        &mut signed(&r),
+        &mut |range, sink| {
+            // B passes probation while the first chunk is on its way.
+            if !committed {
+                let mut now = firmware.get();
+                bootslot::commit(&mut now, Slot::B, 0);
+                firmware.set(now);
+                committed = true;
+            }
+            server.fetch(range, sink)
+        },
+    )
+    .unwrap();
+    assert_eq!((staged.slot, staged.release_seq), (Slot::A, SEQ));
+    let held = firmware.get().record;
+    // B's commit and the floor it raised are still there...
+    assert!(held.slot(Slot::B).successful, "{held:?}");
+    assert_eq!(held.min_release_seq, SEQ - 1);
+    // ...and A is a trial of the new release, above B.
+    let a = held.slot(Slot::A);
+    assert_eq!(
+        (a.reason, a.release_seq, a.tries, a.successful),
+        (Reason::None, SEQ, bootslot::TRIES, false)
+    );
+    assert!(a.priority > held.slot(Slot::B).priority);
+    assert!(bootslot::may_boot(&held, Slot::A));
+    assert_eq!(nv.record, held, "the caller's copy is the one written");
+}
+
+#[test]
 fn the_slot_is_flushed_before_a_mark_says_a_chunk_is_in_it() {
     // A slot whose flush fails: the mark must not advance past what it holds.
     struct Unflushable(Mem);

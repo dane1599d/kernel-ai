@@ -205,6 +205,14 @@ struct Lever<'a> {
 }
 
 impl Boot for Lever<'_> {
+    /// BOOTREC_GET: the kernel commits this slot when it passes probation.
+    fn record(&mut self) -> Result<Option<Record>, &'static str> {
+        record(self.handle).map(Some).map_err(|why| {
+            println!("updated: {why}");
+            "the boot record cannot be read"
+        })
+    }
+
     fn set(&mut self, nv: &Nv) -> Result<(), &'static str> {
         set(self.handle, nv, false).map_err(|why| {
             println!("updated: {why}");
@@ -423,6 +431,9 @@ pub fn update(handle: Handle, restart_now: bool, args: &str) -> Result<Staged, S
         println!("updated: the verified metadata is in /system/trust");
     }
     let (other, release_seq) = (staged.slot, staged.release_seq);
+    // From the record as the firmware holds it now, as `stage` wrote each of
+    // its changes: probation may still commit the running slot.
+    nv.record = record(handle)?;
     bootslot::restart_into(&mut nv, other);
     if restart_now {
         println!("updated: restarting into {other:?}");

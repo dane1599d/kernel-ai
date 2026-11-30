@@ -433,6 +433,11 @@ struct Var {
 }
 
 impl Boot for Var {
+    /// Only `stage` writes this variable, so the `nv` it was given is the newest.
+    fn record(&mut self) -> Result<Option<Record>, &'static str> {
+        Ok(None)
+    }
+
     fn set(&mut self, nv: &Nv) -> Result<(), &'static str> {
         if self.fail_nth == Some(self.sets.len() + 1) {
             return Err("the boot variable cannot be written");

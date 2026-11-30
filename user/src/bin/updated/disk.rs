@@ -267,6 +267,11 @@ pub fn update(handle: Handle, restart_now: bool) -> Result<Staged, String> {
             target.length
         ));
     }
+    // Each write starts from the record as the firmware holds it then: the
+    // kernel commits the running slot when it passes probation, which can land
+    // during the copy, and an older copy written back would take that commit
+    // and the floors it raised away.
+    nv.record = record(handle)?;
     bootslot::stage_begin(&mut nv, other);
     set(handle, &nv, false)?;
     let got = stream(handle, offset, length, other as u64)?;
@@ -294,12 +299,17 @@ pub fn update(handle: Handle, restart_now: bool) -> Result<Staged, String> {
         };
         restore::record_pending(updates, pending)?;
     }
-    bootslot::stage_end(&mut nv, other, release_seq);
-    bootslot::restart_into(&mut nv, other);
-    if restart_now {
-        println!("updated: restarting into {other:?}");
-    }
-    let staged = set(handle, &nv, restart_now);
+    // The record is read inside the result, so a read that fails gets the same
+    // clean-up as a set that fails.
+    let staged = record(handle).and_then(|fresh| {
+        nv.record = fresh;
+        bootslot::stage_end(&mut nv, other, release_seq);
+        bootslot::restart_into(&mut nv, other);
+        if restart_now {
+            println!("updated: restarting into {other:?}");
+        }
+        set(handle, &nv, restart_now)
+    });
     if staged.is_err()
         && let Some(updates) = dirs.updates
     {
