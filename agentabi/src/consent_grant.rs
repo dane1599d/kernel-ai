@@ -20,8 +20,8 @@
 //! What still leaks: which host of the app's grants, and which run of up to
 //! three of the user's own words, a plan picked.
 
-use super::{Call, Decision, Label, Value, Why, Word, negated, value_of};
-use crate::{Action, ArgType, Tier};
+use super::{Call, Decision, Label, Value, Why, Word, items, negated, value_of};
+use crate::{Action, Tier, is_host};
 use alloc::string::String;
 use alloc::vec::Vec;
 use nethosts::Grounding;
@@ -220,7 +220,7 @@ fn app_word(app: &str) -> bool {
 fn digits_in(row: &Action, call: &Call) -> bool {
     row.args
         .iter()
-        .filter(|arg| !matches!(arg.ty, ArgType::Host))
+        .filter(|arg| !is_host(&arg.ty))
         .filter_map(|arg| value_of(call, arg.name))
         .any(|value| value.text.bytes().any(|b| b.is_ascii_digit()))
 }
@@ -268,7 +268,7 @@ fn path_ok(words: &[Word], text: &str) -> bool {
 fn arguments_ok(words: &[Word], row: &Action, call: &Call) -> bool {
     row.args
         .iter()
-        .filter(|arg| !matches!(arg.ty, ArgType::Host))
+        .filter(|arg| !is_host(&arg.ty))
         .filter_map(|arg| value_of(call, arg.name))
         .all(|value: Value| {
             // `path_ok` refuses `UNKNOWN` too; it is said here outright so an
@@ -283,9 +283,10 @@ fn arguments_ok(words: &[Word], row: &Action, call: &Call) -> bool {
 fn holders(net: &Grounding, row: &Action, call: &Call) -> Vec<String> {
     row.args
         .iter()
-        .filter(|arg| matches!(arg.ty, ArgType::Host))
-        .filter_map(|arg| value_of(call, arg.name))
-        .filter_map(|value| nethosts::Host::parse(value.text).ok())
+        .filter(|arg| is_host(&arg.ty))
+        .filter_map(|arg| Some((arg, value_of(call, arg.name)?)))
+        .flat_map(|(arg, value)| items(&arg.ty, value.text))
+        .filter_map(|item| nethosts::Host::parse(item).ok())
         .flat_map(|host| net.granted.holders(&host))
         .collect()
 }

@@ -24,7 +24,7 @@ pub(super) fn line_names_destination(
     row: &Action,
     call: &Call,
 ) -> bool {
-    row.args.iter().any(|arg| matches!(arg.ty, ArgType::Host))
+    host_given(row, call)
         && every_host(
             words,
             hosts,
@@ -48,7 +48,7 @@ pub(super) fn send_destination(words: &[Word], hosts: &Hosts, row: &Action, call
                 && !negated(words, at)
         })
     };
-    row.args.iter().any(|arg| matches!(arg.ty, ArgType::Host))
+    host_given(row, call)
         && every_host(words, hosts, row, call, |verdict| match verdict {
             Verdict::Run(Ground::Typed) => true,
             Verdict::Run(Ground::Table(word)) => !typed_any && after_to(word),
@@ -56,9 +56,18 @@ pub(super) fn send_destination(words: &[Word], hosts: &Hosts, row: &Action, call
         })
 }
 
-/// Whether `accept` takes the grounding verdict of every host argument of
-/// `call`. A word in a clause that negates counts for nothing, and a host that
-/// came from content is never grounded.
+/// Whether `call` gives a value to some host argument of `row`: a host, an
+/// option of one, or a list of them.
+fn host_given(row: &Action, call: &Call) -> bool {
+    row.args
+        .iter()
+        .any(|arg| is_host(&arg.ty) && value_of(call, arg.name).is_some())
+}
+
+/// Whether `accept` takes the grounding verdict of every host of `call`: a
+/// bare host, an option's value, and each item of a list of them. An option
+/// left out holds no host. A word in a clause that negates counts for nothing,
+/// and a host that came from content is never grounded.
 pub(super) fn every_host(
     words: &[Word],
     hosts: &Hosts,
@@ -69,22 +78,22 @@ pub(super) fn every_host(
     let marked: Vec<LineWord> = (0..words.len())
         .map(|at| LineWord::new(&words[at].text, !negated(words, at)))
         .collect();
-    row.args
-        .iter()
-        .filter(|arg| matches!(arg.ty, ArgType::Host))
-        .all(|arg| {
-            value_of(call, arg.name).is_some_and(|value| {
-                let origin = match value.label {
-                    Label::Content(_) => Origin::Content,
-                    _ => Origin::Line,
-                };
-                accept(
-                    &hosts
-                        .net
-                        .decide(hosts.line, &marked, value.text, origin, Bytes::Unchecked),
-                )
-            })
+    row.args.iter().filter(|arg| is_host(&arg.ty)).all(|arg| {
+        let Some(value) = value_of(call, arg.name) else {
+            return matches!(arg.ty, ArgType::Opt(_));
+        };
+        let origin = match value.label {
+            Label::Content(_) => Origin::Content,
+            _ => Origin::Line,
+        };
+        items(&arg.ty, value.text).all(|item| {
+            accept(
+                &hosts
+                    .net
+                    .decide(hosts.line, &marked, item, origin, Bytes::Unchecked),
+            )
         })
+    })
 }
 
 /// Whether some host of `call` is grounded only by an app's grant (ADR 0002

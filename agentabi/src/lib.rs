@@ -350,10 +350,20 @@ const fn check_row(row: &Action) -> Result<(), &'static str> {
     Ok(())
 }
 
-const fn is_host(ty: &ArgType) -> bool {
+/// Whether `ty` is a host, or holds one in an option or a list.
+pub(crate) const fn is_host(ty: &ArgType) -> bool {
     match ty {
         ArgType::Host => true,
         ArgType::List(inner, _) | ArgType::Opt(inner) => is_host(inner),
+        _ => false,
+    }
+}
+
+/// Whether `ty` is a list, or an option of one.
+pub(crate) const fn holds_list(ty: &ArgType) -> bool {
+    match ty {
+        ArgType::List(..) => true,
+        ArgType::Opt(inner) => holds_list(inner),
         _ => false,
     }
 }

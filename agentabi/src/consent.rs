@@ -15,7 +15,7 @@
 //! an undo-less or outbound call, and a line that is not English gets no consent
 //! for changes.
 
-use crate::{Action, ArgType, Inverse, Role, Tier, derive, find};
+use crate::{Action, ArgType, Inverse, Role, Tier, derive, find, holds_list, is_host};
 use alloc::vec::Vec;
 
 #[path = "consent_grant.rs"]
@@ -61,7 +61,14 @@ pub enum Label {
 /// host or path.
 pub const UNKNOWN: &str = "\u{0}";
 
-/// One argument value and where it came from.
+/// Between the items of a list argument's [`Value::text`]: the unit separator,
+/// which no item holds (the shell's literals refuse control characters). Consent
+/// reads each item on its own, so an item with no words is never named by its
+/// siblings, and none can fake a boundary.
+pub const ITEM: char = '\u{1f}';
+
+/// One argument value and where it came from. A list's items are joined by
+/// [`ITEM`]; an empty list is one empty item, which names nothing.
 #[derive(Clone, Copy, Debug)]
 pub struct Value<'a> {
     pub text: &'a str,
@@ -287,8 +294,8 @@ fn decide_one(
     // A send goes only to a site the line names (typed, or a word of the host
     // table): never one only an app's grant grounds, nor one read content
     // gave. No answer on a card can widen that (P5 close, ADR 0002 D3).
-    let sends_to_host = matches!(row.inverse, Inverse::Hold { .. })
-        && row.args.iter().any(|arg| matches!(arg.ty, ArgType::Host));
+    let sends_to_host =
+        matches!(row.inverse, Inverse::Hold { .. }) && row.args.iter().any(|arg| is_host(&arg.ty));
     if sends_to_host && !send_destination(words, hosts, row, call) {
         return Decision::new(Tier::Never, Why::SendHost);
     }
@@ -338,8 +345,10 @@ fn decide_one(
 
 fn has_never_value(row: &Action, call: &Call) -> bool {
     row.args.iter().any(|arg| {
-        value_of(call, arg.name)
-            .is_some_and(|value| arg.never.iter().any(|never| fold_eq(never, value.text)))
+        value_of(call, arg.name).is_some_and(|value| {
+            items(&arg.ty, value.text)
+                .any(|item| arg.never.iter().any(|never| fold_eq(never, item)))
+        })
     })
 }
 
@@ -400,6 +409,12 @@ fn value_of<'a>(call: &Call<'a>, name: &str) -> Option<Value<'a>> {
         .iter()
         .find(|(key, _)| *key == name)
         .map(|(_, value)| *value)
+}
+
+/// The items of a value `text` of type `ty`: split at [`ITEM`] when `ty` holds
+/// a list, else `text` whole.
+fn items<'a>(ty: &ArgType, text: &'a str) -> core::str::SplitN<'a, char> {
+    text.splitn(if holds_list(ty) { usize::MAX } else { 1 }, ITEM)
 }
 
 #[cfg(test)]
