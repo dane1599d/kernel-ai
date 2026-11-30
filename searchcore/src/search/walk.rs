@@ -224,8 +224,15 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                     Vec::from([Record::Remove { object }])
                 }
                 // The very version indexed: after a fall back a file's generation
-                // may go back, and an older one is not the one indexed.
-                (Ok(()), Some(entry)) if entry.generation == row.stat.changed => {
+                // may go back, and an older one is not the one indexed; and one
+                // may come again for another write (kaifs counts from the
+                // generation it mounted at), so the file's size and time must
+                // be the indexed ones too.
+                (Ok(()), Some(entry))
+                    if entry.generation == row.stat.changed
+                        && entry.length == row.stat.size
+                        && entry.modified_ns == row.stat.mtime =>
+                {
                     walk.seen.insert(object);
                     if walk.pending.path_of(object) == Some(path) {
                         continue;

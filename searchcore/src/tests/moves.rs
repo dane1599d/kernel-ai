@@ -302,3 +302,25 @@ fn a_fall_back_that_undoes_commits_takes_the_index_back_with_it() {
     assert_eq!(opened, crate::Opened::Read { torn: false });
     assert_eq!(again.index(), &index);
 }
+
+/// H8-13: kaifs counts from the generation it mounted at, so after a fall back
+/// a file can be written at a generation an undone commit used. Same generation
+/// is not the same version: the file is read again.
+#[test]
+fn a_file_rewritten_at_a_reused_generation_is_read_again() {
+    let (mut search, _) = open(trip(), Disk::default(), Model::keyword());
+    search.walk(0).unwrap();
+    let earlier = search.files_mut().clone();
+    search
+        .files_mut()
+        .write("/home/user/notes/trip.txt", "the flight to porto");
+    search.walk(0).unwrap();
+    search.files_mut().fall_back_to(&earlier);
+    search
+        .files_mut()
+        .write("/home/user/notes/trip.txt", "the flight to madrid");
+    search.walk(0).unwrap();
+    let found = search.query(&ask("madrid"), 0, &mut everything());
+    assert_eq!(paths(&found), ["/home/user/notes/trip.txt"]);
+    assert_eq!(search.query(&ask("porto"), 0, &mut everything()), "ok 0");
+}
