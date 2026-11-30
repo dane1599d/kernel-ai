@@ -3,6 +3,8 @@
 
 mod common;
 
+#[path = "../../fuzz/kailink_harness.rs"]
+mod harness;
 #[path = "../../testkit/hostile.rs"]
 mod hostile;
 
@@ -57,5 +59,29 @@ fn every_fixture_links_to_a_well_formed_module() {
         if let Ok(linked) = session.link(&fixture(name), &allow) {
             well_formed(&linked.wasm);
         }
+    }
+}
+
+/// The fuzz target's body (`fuzz/kailink_harness.rs`, with its own session)
+/// over each fixture and mutations of it.
+#[test]
+fn the_fuzz_target_returns_for_the_fixtures_and_their_mutations() {
+    for (i, name) in FIXTURES.iter().enumerate() {
+        let sample = fixture(name);
+        harness::kailink_link(&sample);
+        hostile::fuzz(&sample, 0xF11 + i as u64, 300, harness::kailink_link);
+    }
+}
+
+/// Writes the `kailink_link` target's seeds to `$FUZZ_SEED_DIR/kailink_link/`:
+/// each fixture object, named for it.
+#[test]
+#[ignore = "writes the fuzz corpus seeds; fuzz.yml runs it"]
+fn write_fuzz_seeds() {
+    let dir = std::env::var("FUZZ_SEED_DIR").expect("FUZZ_SEED_DIR names the corpus folder");
+    let folder = std::path::Path::new(&dir).join("kailink_link");
+    std::fs::create_dir_all(&folder).unwrap();
+    for name in FIXTURES {
+        std::fs::write(folder.join(name), fixture(name)).unwrap();
     }
 }

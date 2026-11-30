@@ -3,6 +3,8 @@
 //! more than a small multiple of the file. Whatever builds encodes any text and
 //! decodes any id, and decoding what it encoded gives the text back.
 
+#[path = "../../fuzz/bpe_harness.rs"]
+mod harness;
 #[path = "../../testkit/hostile.rs"]
 mod hostile;
 
@@ -292,4 +294,29 @@ fn adversarial_vocabularies() {
         Tokenizer::from_gguf(&header).err(),
         Some(Error::MissingKey("tokenizer.ggml.tokens"))
     );
+}
+
+/// The fuzz target's body (`fuzz/bpe_harness.rs`) over the sample and its
+/// mutations.
+#[test]
+fn the_fuzz_target_returns_for_the_sample_and_its_mutations() {
+    let file = sample();
+    harness::bpe_build(&file);
+    hostile::truncations(&file, |_, prefix| harness::bpe_build(prefix));
+    hostile::fuzz(&file, 0xB9E, 1500, harness::bpe_build);
+}
+
+/// Writes the `bpe_build` target's seeds to `$FUZZ_SEED_DIR/bpe_build/`: the
+/// sample vocabulary, and one with no merges and no specials.
+#[test]
+#[ignore = "writes the fuzz corpus seeds; fuzz.yml runs it"]
+fn write_fuzz_seeds() {
+    let dir = std::env::var("FUZZ_SEED_DIR").expect("FUZZ_SEED_DIR names the corpus folder");
+    let folder = std::path::Path::new(&dir).join("bpe_build");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (tokens, types, _) = vocab();
+    let plain = sample_with(&tokens[..256], &types[..256], &[]);
+    for (n, seed) in [sample(), plain].into_iter().enumerate() {
+        std::fs::write(folder.join(format!("seed-{n}")), seed).unwrap();
+    }
 }
