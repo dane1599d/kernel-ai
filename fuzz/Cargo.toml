@@ -57,6 +57,12 @@ publish = false
 # (`cc_wire`) and the entries it prepares (`cc_entry`), in cc_harness.rs, run by
 # promptcore/tests/hostile.rs too. A workspace crate, no new dependency.
 #
+# And two agent records (ADR 0013): `kai-profile 1` (`kai_profile`,
+# profile_harness.rs) and the `search` service's `kai-index 1` (`kai_index`,
+# index_harness.rs), run by kaiprofile's and semindex's hostile tests too.
+# semindex brings infer, bpe, gguf, quant and cpufeat into this graph: the
+# workspace's own crates, with no new external dependency.
+#
 # Being outside the workspace, this crate is outside `cargo deny`'s graph, so
 # its one dependency the workspace lacks is listed here (C's review of #677):
 # libfuzzer-sys is "(MIT OR Apache-2.0) AND NCSA", NCSA being libFuzzer's own
@@ -100,6 +106,8 @@ bpe = { path = "../bpe" }
 kaimem = { path = "../kaimem" }
 goalcore = { path = "../goalcore" }
 promptcore = { path = "../promptcore" }
+kaiprofile = { path = "../kaiprofile" }
+semindex = { path = "../semindex" }
 wasmparser = { version = "0.228.0", default-features = false }
 nvme = { path = "../nvme" }
 pci = { path = "../pci" }
@@ -456,6 +464,20 @@ bench = false
 [[bin]]
 name = "cc_entry"
 path = "fuzz_targets/cc_entry.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kai_profile"
+path = "fuzz_targets/kai_profile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kai_index"
+path = "fuzz_targets/kai_index.rs"
 test = false
 doc = false
 bench = false
