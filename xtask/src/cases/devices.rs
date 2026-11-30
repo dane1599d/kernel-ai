@@ -104,6 +104,36 @@ const USB_HUB_HOTPLUG: &[&str] = &[
     "ret",
 ];
 
+/// `test=usb-hotplug` as [`USB_HUB_HOTPLUG`], with a hub plugged into the
+/// first hub's port 3 and a mouse into the hub's port 2, two tiers down. Both
+/// are set up while "hot" is typed; the mouse is moved, then the inner hub is
+/// unplugged with the mouse still behind it. The keyboards go as before.
+const USB_HUB_NESTED_HOTPLUG: &[&str] = &[
+    r#"@{"execute":"device_add","arguments":{"driver":"usb-hub","id":"hub2","bus":"xhci.0","port":"1.3"}}"#,
+    r#"@{"execute":"device_add","arguments":{"driver":"usb-mouse","id":"mouse","bus":"xhci.0","port":"1.3.2"}}"#,
+    "~2000",
+    "h",
+    "o",
+    "t",
+    "ret",
+    "~3000",
+    "!mouse_move 10 20",
+    r#"@{"execute":"device_del","arguments":{"id":"hub2"}}"#,
+    "~3000",
+    "o",
+    "n",
+    "e",
+    "ret",
+    r#"@{"execute":"device_del","arguments":{"id":"kbd1"}}"#,
+    "~3000",
+    r#"@{"execute":"device_add","arguments":{"driver":"usb-kbd","id":"kbd2","bus":"xhci.0","port":"1.1"}}"#,
+    "~3000",
+    "t",
+    "w",
+    "o",
+    "ret",
+];
+
 pub(super) const CASES: &[TestCase] = &[
     TestCase {
         keys: &[KAI],
@@ -332,6 +362,28 @@ pub(super) const CASES: &[TestCase] = &[
         ],
         ..case("usb-hub", "test=usb")
     },
+    // P7 row 5: hubs two tiers deep. An inner hub on the first hub's port 3
+    // holds a keyboard on its port 2, and a tablet sits on the first hub's
+    // port 1. Each device's slot is routed through both hubs' ports, and the
+    // route string is 3.2 below the root port.
+    TestCase {
+        usb: &[
+            "usb-hub,port=1",
+            "usb-hub,port=1.3",
+            "usb-kbd,port=1.3.2",
+            "usb-tablet,port=1.1",
+        ],
+        keys: &[USB_TABLET],
+        expect: &[
+            "usb: port 5: hub",
+            "usb: port 5.3: hub",
+            "usb: port 5.3.2: keyboard",
+            "usb: port 5.1: tablet",
+            "usb: USB tablet at 16384 8192 of 32767 32767, buttons 1",
+            "usb: received \"kai\" over USB",
+        ],
+        ..case("usb-hub-nested", "test=usb")
+    },
     // P7 row 5: hot-plug. The usb-ports thread sets up a mouse plugged in
     // while the keyboard types, detaches it and the keyboard when they are
     // unplugged, and sets up a keyboard plugged in on the first one's port.
@@ -372,6 +424,26 @@ pub(super) const CASES: &[TestCase] = &[
             "detached, and no key lost",
         ],
         ..case("usb-hub-hotplug", "test=usb-hotplug")
+    },
+    // P7 row 5: hot-plug two tiers deep: an inner hub and a mouse behind it
+    // plugged in while "hot" is typed, then the inner hub unplugged with the
+    // mouse on it, which takes the mouse along: each is detached by its place.
+    TestCase {
+        usb: &["usb-hub,port=1", "usb-kbd,id=kbd1,port=1.1"],
+        keys: &[USB_HUB_NESTED_HOTPLUG],
+        no_8042: true,
+        expect: &[
+            "usb: port 5.3: hub",
+            "usb: port 5.3.2: mouse",
+            "usb: port 5.3: detached",
+            "usb: port 5.3.2: detached",
+            "usb: port 5.1: detached",
+            "usb: hot-plug: \"hot\" typed whole over USB",
+            "usb: hot-plug: \"one\" typed whole over USB",
+            "usb: hot-plug: \"two\" typed whole over USB",
+            "detached, and no key lost",
+        ],
+        ..case("usb-hub-nested-hotplug", "test=usb-hotplug")
     },
     TestCase {
         disk: Some(Fixture::Raw),
