@@ -320,6 +320,11 @@ fn decide_one(
         if !hosts_grounded(words, hosts, row, call) {
             return Decision::new(Tier::Ask, Why::Ungrounded);
         }
+        // A read that names no host goes online all the same: a line that
+        // says to stay off the network asks, as a grant-only read does.
+        if holds_no_host(row, call) && consent_grant::offline_said(words, row) {
+            return Decision::new(Tier::Ask, Why::GrantOffline);
+        }
         let granted = granted_only(words, hosts, row, call);
         if !granted.is_empty() {
             return consent_grant::read(words, hosts.net, row, call, &granted);
@@ -334,6 +339,12 @@ fn decide_one(
     }
     if !english {
         return Decision::new(Tier::Ask, Why::NotEnglish);
+    }
+    // An open-world change reaches its hosts as a read does, an option's or a
+    // list's too: each is grounded (typed, a table word or a grant), or it
+    // asks, whether or not the line must name it.
+    if row.facts.open_world && !hosts_grounded(words, hosts, row, call) {
+        return Decision::new(derive(row).max(Tier::Ask), Why::Ungrounded);
     }
     let asked =
         matches!(cued(words, row, Some(call)), Some(false)) && arguments_in_line(words, row, call);

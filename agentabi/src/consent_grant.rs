@@ -137,7 +137,7 @@ fn phrase_at(words: &[Word], at: usize, phrase: &[&str]) -> bool {
 /// or, in one sentence, a word that touches the network (or a word of the
 /// row's cues) and any word that negates, before or after it. A question's
 /// sentence runs on into its answer: "search online? no, just guess".
-fn offline_said(words: &[Word], row: &Action) -> bool {
+pub(super) fn offline_said(words: &[Word], row: &Action) -> bool {
     let off = words.iter().enumerate().any(|(at, w)| {
         w.text.starts_with("offline")
             || OFFLINE_WORDS.contains(&w.text.as_str())

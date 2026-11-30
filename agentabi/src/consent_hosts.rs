@@ -64,6 +64,12 @@ fn host_given(row: &Action, call: &Call) -> bool {
         .any(|arg| is_host(&arg.ty) && value_of(call, arg.name).is_some())
 }
 
+/// Whether `call` holds no host at all: its row has none, or every host
+/// argument is an option left out.
+pub(super) fn holds_no_host(row: &Action, call: &Call) -> bool {
+    host_items(row, call).is_some_and(|held| held.is_empty())
+}
+
 /// Every host `call` holds, with where it came from: a bare host, an
 /// option's value, and each item of a list of them. An option left out holds
 /// none; `None` when a host the row needs is left out.
