@@ -2,6 +2,11 @@
 //! or written by someone else, so anything out of shape refuses the whole file, and
 //! anything accepted writes back as it was read.
 
+#[path = "../../fuzz/goals_harness.rs"]
+mod harness;
+#[path = "../../testkit/hostile.rs"]
+mod hostile;
+
 use goalcore::{Budget, Door, Goals, MAX_GOALS, Presence, Scope, Spec, Step, StepDone, Tier};
 
 const T0: u64 = 1_000_000;
@@ -368,4 +373,26 @@ fn damaging_any_line_is_refused_or_reads_back_unchanged() {
     // A few harmless ones are accepted: a text, a note or a path swapped for other
     // good words. Nearly all are not.
     assert!(accepted * 4 < tried, "{accepted} of {tried} accepted");
+}
+
+/// The fuzz target's body (`fuzz/goals_harness.rs`) over the good file and its
+/// mutations and prefixes.
+#[test]
+fn the_fuzz_target_returns_for_the_good_file_and_its_mutations() {
+    let text = good();
+    harness::goals_text(text.as_bytes());
+    hostile::truncations(text.as_bytes(), |_, cut| harness::goals_text(cut));
+    hostile::fuzz(text.as_bytes(), 0x6F41, 10_000, harness::goals_text);
+}
+
+/// Writes the `goals_text` target's seeds to `$FUZZ_SEED_DIR/goals_text/`: the
+/// good file, and an empty one (a header and the next id only).
+#[test]
+#[ignore = "writes the fuzz corpus seeds; fuzz.yml runs it"]
+fn write_fuzz_seeds() {
+    let dir = std::env::var("FUZZ_SEED_DIR").expect("FUZZ_SEED_DIR names the corpus folder");
+    let folder = std::path::Path::new(&dir).join("goals_text");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("good"), good()).unwrap();
+    std::fs::write(folder.join("empty"), Goals::new().to_text()).unwrap();
 }

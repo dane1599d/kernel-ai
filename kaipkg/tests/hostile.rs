@@ -104,3 +104,16 @@ fn the_store_body_refuses_or_reads_back_hostile_records() {
     }
     store::kaipkg_store(&[]);
 }
+
+/// Writes the `kaipkg_store` target's seeds to `$FUZZ_SEED_DIR/kaipkg_store/`:
+/// a good input for each reader, numbered.
+#[test]
+#[ignore = "writes the fuzz corpus seeds; fuzz.yml runs it"]
+fn write_fuzz_seeds() {
+    let dir = std::env::var("FUZZ_SEED_DIR").expect("FUZZ_SEED_DIR names the corpus folder");
+    let folder = std::path::Path::new(&dir).join("kaipkg_store");
+    std::fs::create_dir_all(&folder).unwrap();
+    for (n, sample) in store_samples().iter().enumerate() {
+        std::fs::write(folder.join(format!("seed-{n}")), sample).unwrap();
+    }
+}

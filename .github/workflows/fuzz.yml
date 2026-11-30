@@ -32,7 +32,10 @@
 # DNS replies (`dns_reply`), llmproto's `act` answers and HTTP responses
 # (`llm_answer`, seeded with the files in fuzz/seeds/llm_answer), kailink's
 # objects (`kailink_link`) and bpe's tokenizer from a GGUF vocabulary
-# (`bpe_build`), in fuzz/{dns,llm,kailink,bpe}_harness.rs.
+# (`bpe_build`), in fuzz/{dns,llm,kailink,bpe}_harness.rs; and the person's own
+# records, `kai-memory 1` (`kaimem_text`), `kai-goals 1` (`goals_text`) and
+# `pkg`'s store (`kaipkg_store`, kaipkg/tests/hostile/store.rs), seeded by their
+# crates' hostile tests.
 # The targets are fuzz/fuzz_targets/*.rs, outside the workspace; their bodies
 # are fuzz/harness.rs, fuzz/surfabi_harness.rs, fuzz/look_harness.rs and
 # fuzz/media_harness.rs, which
@@ -156,6 +159,9 @@ jobs:
             dns_reply) seed="-p netcore --test hostile" ;;
             kailink_link) seed="-p kailink --test hostile" ;;
             bpe_build) seed="-p bpe --test hostile" ;;
+            kaimem_text) seed="-p kaimem --test hostile" ;;
+            goals_text) seed="-p goalcore --test hostile" ;;
+            kaipkg_store) seed="-p kaipkg --test hostile" ;;
             # llmproto is a model path, so its tests carry no seeds: they are files.
             llm_answer) mkdir -p "$FUZZ_SEED_DIR/$TARGET"; cp fuzz/seeds/llm_answer/* "$FUZZ_SEED_DIR/$TARGET/"; exit 0 ;;
             nvme_identify) seed="-p nvme --test hostile" ;;

@@ -47,6 +47,12 @@ publish = false
 # bpe_harness.rs). They add the graph's smoltcp (0BSD), wasmparser and
 # wasm-encoder (Apache-2.0 WITH LLVM-exception), the workspace's own versions.
 #
+# And three readers of the person's own records (ADR 0013 sections 3 and 5; P6
+# G41): `kai-memory 1` (`kaimem_text`, kaimem_harness.rs), `kai-goals 1`
+# (`goals_text`, goals_harness.rs) and what `pkg` reads from the disk
+# (`kaipkg_store`, whose body is kaipkg/tests/hostile/store.rs). All workspace
+# crates, with no new external dependency.
+#
 # Being outside the workspace, this crate is outside `cargo deny`'s graph, so
 # its one dependency the workspace lacks is listed here (C's review of #677):
 # libfuzzer-sys is "(MIT OR Apache-2.0) AND NCSA", NCSA being libFuzzer's own
@@ -87,6 +93,8 @@ netcore = { path = "../netcore" }
 llmproto = { path = "../llmproto" }
 kailink = { path = "../kailink" }
 bpe = { path = "../bpe" }
+kaimem = { path = "../kaimem" }
+goalcore = { path = "../goalcore" }
 wasmparser = { version = "0.228.0", default-features = false }
 nvme = { path = "../nvme" }
 pci = { path = "../pci" }
@@ -408,6 +416,27 @@ bench = false
 [[bin]]
 name = "bpe_build"
 path = "fuzz_targets/bpe_build.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kaimem_text"
+path = "fuzz_targets/kaimem_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "goals_text"
+path = "fuzz_targets/goals_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kaipkg_store"
+path = "fuzz_targets/kaipkg_store.rs"
 test = false
 doc = false
 bench = false
