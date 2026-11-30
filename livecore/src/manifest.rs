@@ -200,7 +200,15 @@ fn world_of_interface(interface: &str) -> Result<String, String> {
         Some((name, major))
             if kebab(name) && !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()) =>
         {
-            Ok(format!("app:{name}/{name}@{major}.0.0"))
+            // Only a world kai-manifest 2 can say: its major is at most nine
+            // digits, so what reads here also formats back and reads there.
+            let world = format!("app:{name}/{name}@{major}.0.0");
+            match World::parse(&world) {
+                Some(_) => Ok(world),
+                None => Err(format!(
+                    "interface {interface:?} has a major past nine digits"
+                )),
+            }
         }
         _ => Err(format!("interface {interface:?} is not <name>@<major>")),
     }
@@ -402,5 +410,22 @@ pub(crate) mod tests {
         assert!(!compatible("app:notes/notes@1.0.0", "app:todo/notes@1.0.0"));
         assert!(compatible("odd", "odd"));
         assert!(!compatible("odd", "app:notes/notes@1.0.0"));
+    }
+    /// H8-19: a kai-manifest 1 interface major past nine digits is refused, so
+    /// whatever reads here formats back as kai-manifest 2 and reads there.
+    #[test]
+    fn every_manifest_read_formats_back() {
+        let text = |major: &str| {
+            format!(
+                "kai-manifest 1\nlifecycle 1\ncomponent notes\nversion 2\ninterface notes@{major}\nfeatures -\nbuild ab12\nsource cd34\n"
+            )
+        };
+        for major in ["1", "999999999", "1234567890", "99999999999999999999"] {
+            if let Ok(m) = Manifest::parse(&text(major)) {
+                assert_eq!(Manifest::parse(&m.format()), Ok(m), "{major}");
+            }
+        }
+        assert!(Manifest::parse(&text("999999999")).is_ok());
+        assert!(Manifest::parse(&text("1234567890")).is_err());
     }
 }
