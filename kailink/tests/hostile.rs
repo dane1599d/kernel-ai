@@ -83,6 +83,15 @@ fn a_reloc_count_past_the_section_is_an_error_not_an_allocation() {
     assert!(rich_session().link(object, &allow).is_err());
 }
 
+/// The second out-of-memory input (fuzz run 46343790818): a data section of 25
+/// bytes whose segment count is 0xBFFFFFFF, which sized `segment_align`.
+#[test]
+fn a_data_count_past_the_section_is_an_error_not_an_allocation() {
+    let object = include_bytes!("fixtures/data_count_huge.o");
+    harness::kailink_link(object);
+    assert!(rich_session().link(object, &allow).is_err());
+}
+
 /// Writes the `kailink_link` target's seeds to `$FUZZ_SEED_DIR/kailink_link/`:
 /// each fixture object, named for it.
 #[test]
@@ -96,4 +105,6 @@ fn write_fuzz_seeds() {
     }
     let huge = include_bytes!("fixtures/reloc_count_huge.o");
     std::fs::write(folder.join("reloc_count_huge"), huge).unwrap();
+    let huge = include_bytes!("fixtures/data_count_huge.o");
+    std::fs::write(folder.join("data_count_huge"), huge).unwrap();
 }
