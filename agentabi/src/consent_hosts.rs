@@ -64,12 +64,49 @@ fn host_given(row: &Action, call: &Call) -> bool {
         .any(|arg| is_host(&arg.ty) && value_of(call, arg.name).is_some())
 }
 
+/// An open-world change's hosts the line need not name (not `from_request`,
+/// which `arguments_in_line` checks): each is grounded as a read's is, typed,
+/// a table word or a grant.
+pub(super) fn unnamed_hosts_grounded(
+    words: &[Word],
+    hosts: &Hosts,
+    row: &Action,
+    call: &Call,
+) -> bool {
+    every_host_of(
+        words,
+        hosts,
+        row,
+        call,
+        |arg| !arg.from_request,
+        |verdict| matches!(verdict, Verdict::Run(_)),
+    )
+}
+
+/// Whether the line names none of `call`'s hosts: it holds none, or only
+/// hosts a grant alone grounds.
+pub(super) fn line_names_no_host(words: &[Word], hosts: &Hosts, row: &Action, call: &Call) -> bool {
+    every_host(words, hosts, row, call, |verdict| {
+        matches!(verdict, Verdict::Run(Ground::Granted))
+    })
+}
+
+/// Whether `call` holds no host at all: its row has none, or every host
+/// argument is an option left out.
+pub(super) fn holds_no_host(row: &Action, call: &Call) -> bool {
+    host_items(row, call, |_| true).is_some_and(|held| held.is_empty())
+}
+
 /// Every host `call` holds, with where it came from: a bare host, an
 /// option's value, and each item of a list of them. An option left out holds
 /// none; `None` when a host the row needs is left out.
-fn host_items<'a>(row: &Action, call: &Call<'a>) -> Option<Vec<(&'a str, Origin)>> {
+fn host_items<'a>(
+    row: &Action,
+    call: &Call<'a>,
+    keep: impl Fn(&crate::Arg) -> bool,
+) -> Option<Vec<(&'a str, Origin)>> {
     let mut held = Vec::new();
-    for arg in row.args.iter().filter(|arg| is_host(&arg.ty)) {
+    for arg in row.args.iter().filter(|arg| is_host(&arg.ty) && keep(arg)) {
         let Some(value) = value_of(call, arg.name) else {
             if matches!(arg.ty, ArgType::Opt(_)) {
                 continue;
@@ -102,8 +139,20 @@ pub(super) fn every_host(
     call: &Call,
     accept: impl Fn(&Verdict) -> bool,
 ) -> bool {
+    every_host_of(words, hosts, row, call, |_| true, accept)
+}
+
+/// [`every_host`] over the host arguments `keep` takes.
+fn every_host_of(
+    words: &[Word],
+    hosts: &Hosts,
+    row: &Action,
+    call: &Call,
+    keep: impl Fn(&crate::Arg) -> bool,
+    accept: impl Fn(&Verdict) -> bool,
+) -> bool {
     let marked = marked(words);
-    host_items(row, call).is_some_and(|held| {
+    host_items(row, call, keep).is_some_and(|held| {
         held.into_iter().all(|(item, origin)| {
             accept(
                 &hosts
@@ -125,7 +174,7 @@ pub(super) fn granted_only<'a>(
     call: &Call<'a>,
 ) -> Vec<&'a str> {
     let marked = marked(words);
-    host_items(row, call)
+    host_items(row, call, |_| true)
         .unwrap_or_default()
         .into_iter()
         .filter(|&(item, origin)| {

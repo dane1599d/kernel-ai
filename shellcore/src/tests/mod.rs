@@ -21,6 +21,7 @@ mod agentconsent;
 mod agentstep;
 mod agentundo;
 mod apart;
+mod app_hosts;
 mod app_lists;
 mod appbuild;
 mod appcard;
