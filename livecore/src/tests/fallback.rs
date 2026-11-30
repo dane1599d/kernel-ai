@@ -2,10 +2,12 @@
 //! boot manifest's good version that will not load boots 2 instead).
 
 use super::fake::Bug;
-use super::{V1, broken, call, host_with, kernel, ledger};
+use super::{V1, broken, call, host_with, kernel, ledger, reason_count};
+use crate::Reason;
 use crate::host::{EXIT_NO_VERSION, Host};
 use crate::settings::Settings;
 use alloc::boxed::Box;
+use alloc::format;
 
 const GOOD: &str = "c-0123456789ab";
 
@@ -60,4 +62,26 @@ fn a_missing_version_falls_back_and_without_a_fallback_the_host_ends() {
     let exit = Host::start(env, "counter", settings).err().unwrap();
     assert_eq!(exit.code, EXIT_NO_VERSION);
     assert_eq!(ledger(&kernel).active(), None);
+}
+
+/// A state with a byte after its body is not one CBOR item: what follows would
+/// be read back as the storage. The version that wrote it fails its export,
+/// whether it is starting or swapped in, and is never saved.
+#[test]
+fn a_state_with_a_byte_after_its_body_fails_the_export() {
+    let trailing = "its state is not one CBOR item";
+    // A fresh start: the version fails to start, and the fallback starts.
+    let kernel = super::kernel(&[V1, broken(GOOD, Bug::Trailing)]);
+    let mut host = host_with(&kernel, 10, "version=c-0123456789ab fallback=1");
+    assert_eq!(call(&mut host, "get"), "ok 0 schema 1");
+    let log = kernel.log.borrow();
+    let why = format!("version {GOOD} failed to start: {trailing}; starting 1 instead");
+    assert!(log.iter().any(|line| *line == why), "{log:?}");
+    drop(log);
+    // A swap: the candidate is rolled back as an export failure.
+    let reply = call(&mut host, "ctl swap c-0123456789ab");
+    assert_eq!(reply, format!("err rolled back {GOOD}: export: {trailing}"));
+    assert_eq!(reason_count(&kernel, Reason::Export), 1);
+    assert_eq!(ledger(&kernel).active(), Some("1"));
+    assert_eq!(call(&mut host, "get"), "ok 0 schema 1");
 }
