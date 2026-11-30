@@ -39,6 +39,9 @@ pub trait Env {
     /// Compiles and instantiates a module; `quiet` drops its log lines.
     fn load(&mut self, module: &[u8], quiet: bool) -> Result<Self::Instance, Fault>;
     fn now_ms(&self) -> u64;
+    /// A number that differs between host instances, from the kernel's
+    /// entropy where there is some: this instance's undo ids start from it.
+    fn instance_seed(&mut self) -> u64;
     fn log(&mut self, text: &str);
 }
 
@@ -215,7 +218,8 @@ pub(crate) fn exit(code: i32, why: impl Into<String>) -> Exit {
 }
 
 impl<E: Env> Core<E> {
-    pub(crate) fn new(env: E, name: &str, settings: Settings) -> Self {
+    pub(crate) fn new(mut env: E, name: &str, settings: Settings) -> Self {
+        let history = History::new(env.instance_seed());
         Self {
             env,
             name: name.to_string(),
@@ -226,7 +230,7 @@ impl<E: Env> Core<E> {
             recent: VecDeque::new(),
             calls: 0,
             next_ticket: 1,
-            history: History::default(),
+            history,
         }
     }
 

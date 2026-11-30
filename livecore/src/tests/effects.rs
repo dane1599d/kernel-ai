@@ -8,6 +8,7 @@ extern crate std;
 use super::fake::{Bug, INJECT, Spec};
 use super::{call, host_with, kernel, ledger};
 use crate::state::split;
+use crate::undo::first_id;
 use crate::{Instance, Reason};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -68,7 +69,7 @@ fn a_call_commits_its_writes_with_the_checkpoint_and_sends_its_effects() {
     let (result, effects, undo) = parts(&call(&mut host, "kadd"));
     assert_eq!(result, "result \"a 1\"");
     assert_eq!(effects, ["1 notify(\"a 1\")"]);
-    assert_eq!(undo, Some(1));
+    assert_eq!(undo, Some(first_id(0)));
     assert_eq!(stored(&kernel, "count").as_deref(), Some("1"));
     // The next call reads what the last one wrote, and its first ticket follows.
     assert!(call(&mut host, "kget").starts_with("kai-reply 1\nresult \"1 by a seed "));
@@ -114,12 +115,12 @@ fn undo_restores_the_state_before_a_call_unless_it_changed_since() {
     let undone = call(&mut host, &std::format!("kai-undo 1\nid {second}\n"));
     assert_eq!(
         undone,
-        std::format!("kai-reply 1\nundone {second}\nundo 3\n")
+        std::format!("kai-reply 1\nundone {second}\nundo {}\n", second + 1)
     );
     assert_eq!(stored(&kernel, "count").as_deref(), Some("1"));
     assert!(call(&mut host, "get").starts_with("ok 1 "));
     // Undoing the undo redoes.
-    call(&mut host, "kai-undo 1\nid 3\n");
+    call(&mut host, &std::format!("kai-undo 1\nid {}\n", second + 1));
     assert_eq!(stored(&kernel, "count").as_deref(), Some("2"));
     // With force, a changed state is undone anyway.
     let forced = call(&mut host, &std::format!("kai-undo 1\nid {first}\nforce\n"));
@@ -135,13 +136,18 @@ fn a_committed_swap_clears_the_undo_history() {
     let _guard = alone();
     let kernel = kernel(&[A, B]);
     let mut host = host_with(&kernel, 10, "version=a probation_calls=1 probation_ms=0");
-    call(&mut host, "kadd");
+    let first = parts(&call(&mut host, "kadd")).2.unwrap();
+    let undo = std::format!("kai-undo 1\nid {first}\n");
     assert!(call(&mut host, "ctl swap b").starts_with("ok probation b"));
     // Probation: an undo waits.
-    assert!(call(&mut host, "kai-undo 1\nid 1\n").contains("refused an undo waits"));
+    assert!(call(&mut host, &undo).contains("refused an undo waits"));
     call(&mut host, "kadd");
     assert_eq!(ledger(&kernel).active(), Some("b"));
-    assert!(call(&mut host, "kai-undo 1\nid 1\n").contains("refused no undo 1"));
+    let gone = call(&mut host, &undo);
+    assert!(
+        gone.contains(&std::format!("refused no undo {first}: only the last")),
+        "{gone}"
+    );
 }
 
 #[test]
@@ -249,7 +255,7 @@ fn a_call_that_is_not_a_request_commits_like_one_but_leaves_no_undo_entry() {
     // call's: the window's edit took none.
     let (_, effects, undo) = parts(&call(&mut host, "kadd"));
     assert_eq!(effects, ["2 notify(\"a 2\")"]);
-    assert_eq!(undo, Some(1));
+    assert_eq!(undo, Some(first_id(0)));
     let (_, lines) = ui_call(&mut host, b"kadd").unwrap();
     assert_eq!(lines, "effect 3 notify(\"a 3\")\n");
     // And the call after sees what the window's call wrote.
@@ -464,4 +470,55 @@ fn during_probation_a_standby_export_fault_reloads_the_standby_and_keeps_probati
         "nothing kept"
     );
     assert!(call(&mut host, "ctl status").contains("probation"));
+}
+
+/// H8-16: ids restart with each host process, so an id kept from before a
+/// restart named whatever change the new host gave that number, and undid it
+/// without asking. Each instance numbers from its own base now: the old id is
+/// refused, and the new host's own ids work as before.
+#[test]
+fn an_undo_id_from_before_a_restart_is_refused_and_undoes_nothing() {
+    let _guard = alone();
+    let kernel = kernel(&[A]);
+    let settings = "version=a probation_calls=3 probation_ms=0";
+    let mut host = host_with(&kernel, 10, settings);
+    let (_, _, a1) = parts(&call(&mut host, "kadd"));
+    let (_, _, a2) = parts(&call(&mut host, "kadd"));
+    let (a1, a2) = (a1.unwrap(), a2.unwrap());
+    drop(host);
+    // The skeptic's sequence: B, then an undo of B, so the new host's latest
+    // entry is that undo, whose state is the one now.
+    let mut again = host_with(&kernel, 11, settings);
+    let (_, _, b) = parts(&call(&mut again, "kadd"));
+    let b = b.unwrap();
+    assert!(b != a1 && b != a2, "{a1} {a2} {b}");
+    let undone = call(&mut again, &std::format!("kai-undo 1\nid {b}\n"));
+    let redo: u64 = undone
+        .rsplit("undo ")
+        .next()
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(redo != a1 && redo != a2, "{a1} {a2} {redo}");
+    assert_eq!(stored(&kernel, "count").as_deref(), Some("2"));
+    // Each old id is refused as from before the restart, with or without
+    // force, and the state stays as it is.
+    for old in [a1, a2] {
+        for force in ["", "force\n"] {
+            let reply = call(&mut again, &std::format!("kai-undo 1\nid {old}\n{force}"));
+            assert_eq!(
+                reply,
+                std::format!("kai-reply 1\nrefused no undo {old}: {}\n", crate::RESTARTED)
+            );
+        }
+    }
+    assert_eq!(stored(&kernel, "count").as_deref(), Some("2"));
+    // The new host's own id still undoes: the undo of B, redoing it.
+    let redone = call(&mut again, &std::format!("kai-undo 1\nid {redo}\n"));
+    assert!(
+        redone.starts_with(&std::format!("kai-reply 1\nundone {redo}\n")),
+        "{redone}"
+    );
+    assert_eq!(stored(&kernel, "count").as_deref(), Some("3"));
 }
