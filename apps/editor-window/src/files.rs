@@ -89,6 +89,8 @@ pub(crate) struct Files {
     /// What to say once the screen has taken the file's answers, which say
     /// "editing" over it.
     say_after: Option<String>,
+    /// The screen was replaced by a file's, since this was last asked.
+    replaced: bool,
 }
 
 impl Files {
@@ -138,6 +140,16 @@ impl Files {
         self.editor.is_some()
     }
 
+    /// Whether the request out is a write: what a Save-and-close waits for.
+    pub(crate) fn saving(&self) -> bool {
+        matches!(self.job, Some(Job::Write { .. }))
+    }
+
+    /// Whether a file replaced the screen since the last ask.
+    pub(crate) fn take_replaced(&mut self) -> bool {
+        std::mem::take(&mut self.replaced)
+    }
+
     /// Whether a request is out.
     pub(crate) fn busy(&self) -> bool {
         self.job.is_some()
@@ -155,6 +167,11 @@ impl Files {
         }
         self.new = false;
         self.restore = None;
+        // A read still out would open its file over the source that takes the
+        // place of this one: its answer is not wanted.
+        if matches!(self.job, Some(Job::Read { .. })) {
+            self.job = None;
+        }
     }
 
     /// Answers what the screen asks of "the service" from the file, at once.
@@ -291,6 +308,23 @@ impl Files {
         let Some(job) = self.job.take() else {
             return;
         };
+        // What was typed while the read was out is not for it to take away.
+        if matches!(job, Job::Read { .. })
+            && self.restore.is_none()
+            && !matches!(&outcome, Err(why) if !why.starts_with(MISSING))
+            && self.unsaved(screen)
+        {
+            let Job::Read { path, .. } = job else {
+                return;
+            };
+            screen.note(
+                format!(
+                    "{path} was read, but there are edits not saved; save them, then open it again"
+                ),
+                true,
+            );
+            return;
+        }
         match (job, outcome) {
             (Job::Read { path, .. }, Ok(bytes)) => {
                 self.start(screen, grid, &path, &bytes, false, now_ms);
@@ -462,6 +496,7 @@ impl Files {
                 }
                 self.editor = Some(editor);
                 self.new = new;
+                self.replaced = true;
                 *screen = Screen::new(grid.0, grid.1);
                 screen.set_file_mode(true);
                 screen.open(COMPONENT, None, Some((&name, kept.line.max(1))));

@@ -174,7 +174,7 @@ fn the_agent_s_open_leaves_a_saved_file_for_a_component_and_not_an_edited_one() 
 
 /// The agent's `editor_open_file`: the same door as Ctrl-O, and an answer that says only
 /// that the file is on its way.
-fn open_file(app: &mut EditorWindow, os: &mut Os, path: &str) -> Result<String, String> {
+pub(super) fn open_file(app: &mut EditorWindow, os: &mut Os, path: &str) -> Result<String, String> {
     app.act_open_file(os, path)
 }
 
@@ -249,23 +249,23 @@ fn the_doors_reason_for_the_agents_file_shows_in_the_status_row() {
     let (mut app, mut os) = window();
     open_file(&mut app, &mut os, "/home/user/c.txt").unwrap();
     let (ticket, _) = os.pending.remove(0);
-    app.on_reply(&mut os, ticket, Err("the OS has no file door".into()))
+    app.on_file_reply(&mut os, ticket, Err("the OS has no file door".into()))
         .unwrap();
     assert_eq!(os.status(), "the OS has no file door");
     assert!(app.status(&mut os).ends_with("the OS has no file door"));
 }
 
 /// The window asked to close, as the user's close button does.
-fn close_it(app: &mut EditorWindow, os: &mut Os) {
+pub(super) fn close_it(app: &mut EditorWindow, os: &mut Os) {
     app.ui_event(os, 7, &UiEvent::CloseRequested).unwrap();
 }
 
-fn pressed(app: &mut EditorWindow, os: &mut Os, node: NodeId) {
+pub(super) fn pressed(app: &mut EditorWindow, os: &mut Os, node: NodeId) {
     app.ui_event(os, 7, &UiEvent::Pressed(node)).unwrap();
 }
 
 /// A file open with `x` typed into it: edits the disk does not have.
-fn edited() -> (EditorWindow, Os) {
+pub(super) fn edited() -> (EditorWindow, Os) {
     let (mut app, mut os) = window();
     os.disk.insert(PATH.into(), todo());
     open_path(&mut app, &mut os, PATH);
@@ -500,7 +500,7 @@ fn a_file_that_cannot_be_read_again_still_shows_the_text_that_was_kept() {
     let mut woke = EditorWindow::import(&kept, comp_editor_window::SCHEMA).unwrap();
     woke.on_size(&mut os, 10, 60).unwrap();
     let (ticket, _) = os.pending.remove(0);
-    woke.on_reply(&mut os, ticket, Err(String::from("denied: not yours")))
+    woke.on_file_reply(&mut os, ticket, Err(String::from("denied: not yours")))
         .unwrap();
     serve(&mut woke, &mut os);
     assert_eq!(&os.rows()[..1], ["xbuy milk"]);
