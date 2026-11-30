@@ -66,14 +66,15 @@ fn frame(rect: Rect, token: Token) -> Op {
     }
 }
 
-/// A scroll bar's thumb in a view `view` px long (`0 < view < extent`) scrolled
-/// `off` px into `extent` px: its offset along the bar and its length, 16 px up
-/// to the whole view. In i64: an app can make `extent` millions of px, and
+/// A scroll bar's thumb on a bar `view` px long, for content `extent` px long
+/// that can scroll `reach` px (`0 < reach`), scrolled `off` px: its offset along
+/// the bar and its length, 16 px up to the whole bar. The thumb is at the end
+/// when the offset is. In i64: an app can make `extent` millions of px, and
 /// `view * view` and `off * (view - len)` would leave i32.
-fn thumb_span(view: i32, extent: i32, off: i32) -> (i32, i32) {
+fn thumb_span(view: i32, extent: i32, reach: i32, off: i32) -> (i32, i32) {
     let (view, extent, off) = (i64::from(view), i64::from(extent), i64::from(off));
     let len = (view * view / extent).max(16).min(view);
-    let pos = off * (view - len) / (extent - view);
+    let pos = off * (view - len) / i64::from(reach).max(1);
     // Both lie in 0..=view, so they fit back in i32.
     (pos as i32, len as i32)
 }
@@ -147,14 +148,20 @@ fn ops_of(
             ops.push(fill(b, Token::Desk, RADIUS));
             ops.push(frame(b, Token::LineStrong));
             ops.push(Op::PushClip(b.inset(1)));
-            let x = b.x + CONTROL_PAD;
+            let x = b.x + CONTROL_PAD - st.hscroll.get(&id).copied().unwrap_or(0);
             let y0 = if area {
                 b.y + AREA_PAD
             } else {
                 b.y + (b.h - m.line(TypeStyle::Body)) / 2
             };
             if f.value.is_empty() {
-                ops.push(text_at(x, y0, TypeStyle::Body, Token::Dim, &f.placeholder));
+                ops.push(text_at(
+                    b.x + CONTROL_PAD,
+                    y0,
+                    TypeStyle::Body,
+                    Token::Dim,
+                    &f.placeholder,
+                ));
             }
             let at = st.caret.get(&id).copied().unwrap_or(f.value.len());
             let mut start = 0;
@@ -175,14 +182,9 @@ fn ops_of(
             ops.push(frame(r, Token::LineStrong));
             // The scroll bar of a list longer than its box.
             let view = r.h - 2;
-            if let Some(p) = places.get(&id).filter(|p| p.extent > view && view > 0) {
-                let off = st
-                    .scroll
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(0)
-                    .clamp(0, p.extent - view);
-                let (pos, len) = thumb_span(view, p.extent, off);
+            if let Some(p) = places.get(&id).filter(|p| p.reach > 0 && view > 0) {
+                let off = st.scroll.get(&id).copied().unwrap_or(0).clamp(0, p.reach);
+                let (pos, len) = thumb_span(view, p.extent, p.reach, off);
                 let thumb = Rect::new(r.right() - 1 - SCROLLBAR_W, r.y + 1 + pos, SCROLLBAR_W, len);
                 ops.push(fill(thumb, Token::LineStrong, SCROLLBAR_W / 2));
             }
@@ -363,14 +365,9 @@ fn ops_of(
                 crate::widget::Axis::Row => r.w,
                 crate::widget::Axis::Column => r.h,
             };
-            if let Some(p) = p.filter(|p| p.extent > view && view > 0) {
-                let off = st
-                    .scroll
-                    .get(&id)
-                    .copied()
-                    .unwrap_or(0)
-                    .clamp(0, p.extent - view);
-                let (pos, len) = thumb_span(view, p.extent, off);
+            if let Some(p) = p.filter(|p| p.reach > 0 && view > 0) {
+                let off = st.scroll.get(&id).copied().unwrap_or(0).clamp(0, p.reach);
+                let (pos, len) = thumb_span(view, p.extent, p.reach, off);
                 let thumb = match axis {
                     crate::widget::Axis::Row => {
                         Rect::new(r.x + pos, r.bottom() - SCROLLBAR_W, len, SCROLLBAR_W)
@@ -472,6 +469,44 @@ fn bounds_of(m: &dyn Measure, ops: &[Op]) -> Rect {
         }
         Op::PushClip(_) | Op::PopClip => acc,
     })
+}
+
+/// Scrolls the focused single-line text field sideways as far as its caret needs
+/// to stay in the box: the caret's x lies inside it, and the text does not stop
+/// short of the box's right edge once it fits again.
+pub fn follow_carets(tree: &Tree, places: &Places, st: &mut State, m: &dyn Measure) {
+    // Only the focused field keeps its offset: another reads from its start
+    // again, whatever the app set its value to meanwhile.
+    let focus = st.focus;
+    st.hscroll.retain(|id, _| Some(*id) == focus);
+    let Some(id) = focus else {
+        return;
+    };
+    let (Some(Widget::TextLine(f)), Some(p)) = (tree.get(id).map(|n| &n.widget), places.get(&id))
+    else {
+        return;
+    };
+    let b = field_box(m, f, p.rect, false);
+    let room = (b.w - 2 * CONTROL_PAD - 1).max(1);
+    let at = st.caret.get(&id).copied().unwrap_or(f.value.len());
+    let at = (0..=at.min(f.value.len()))
+        .rev()
+        .find(|&i| f.value.is_char_boundary(i))
+        .unwrap_or(0);
+    let caret_x = m.advance(TypeStyle::Body, &f.value[..at]);
+    let end = m.advance(TypeStyle::Body, &f.value);
+    let mut off = st.hscroll.get(&id).copied().unwrap_or(0);
+    off = off.clamp(0, (end + 1 - room).max(0));
+    if caret_x < off {
+        off = caret_x;
+    } else if caret_x > off + room {
+        off = caret_x - room;
+    }
+    if off == 0 {
+        st.hscroll.remove(&id);
+    } else {
+        st.hscroll.insert(id, off);
+    }
 }
 
 /// The display list of the whole window.
