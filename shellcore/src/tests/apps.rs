@@ -670,3 +670,34 @@ fn an_apps_row_refusing_inside_try_passes_the_check() {
     )
     .unwrap_or_else(|e| panic!("{e}: {script}"));
 }
+
+/// An app row's list argument, as the decoder writes it (a JSON list), runs
+/// with each item checked as its type and reaches the app as a WAVE list.
+#[test]
+fn an_apps_list_argument_reaches_it_as_a_list() {
+    const TAGS: &str = "version 2
+kai-actions 1
+world app:notes/notes@1.0.0
+action notes_tag
+export app:notes/actions@1.0.0#tag
+doc Tag every note.
+sig func(tags: option<list<string>>) -> result<string, string>
+arg tags option:list:text max=32 role=option
+facts read-only=no destructive=no idempotent=no open-world=no
+cues tag
+inverse snapshot
+end
+";
+    let tag = r#"{"name":"notes_tag","arguments":{"tags":["a","b"]}}"#;
+    let (host, mut shell) = with_calls(vec![call(tag)]);
+    host.apps.borrow_mut().rows.load("notes", TAGS).unwrap();
+    host.app_replies
+        .borrow_mut()
+        .push_back(String::from("kai-reply 1\nresult ok(\"done\")\nundo 4\n"));
+    let reply = shell.eval("tag my notes a and b");
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(
+        host.app_requests.borrow()[0].1,
+        "kai-call 1\nfunc app:notes/actions@1.0.0#tag\nargs {tags: some([\"a\", \"b\"])}\n"
+    );
+}

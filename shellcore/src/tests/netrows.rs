@@ -447,3 +447,18 @@ fn show_lists_a_fetch_as_a_read() {
     assert!(shown.contains("reads net_fetch"), "{shown}");
     assert!(!shown.contains("uses no OS functions"), "{shown}");
 }
+
+/// A tagged `query` with the answers to pick from, as the decoder writes
+/// `answers` (a JSON list): asked apart as a yes or no, and its answer shown.
+#[test]
+fn a_tagged_query_with_answers_is_asked_apart() {
+    let json = r#"{"name":"query","arguments":{"data":"I love it","question":"is it positive?","answers":["yes","no"]}}"#;
+    let (host, mut shell) = with_calls(vec![call(json)]);
+    let reply = shell.eval("is 'I love it' positive?");
+    assert!(reply.ok && reply.confirm.is_none(), "{reply:?}");
+    assert!(reply.text.contains("yes"), "{reply:?}");
+    let asked = host.queries.borrow();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].kind, llmproto::query::QueryKind::Bool);
+    assert_eq!(asked[0].data, "I love it");
+}
