@@ -83,6 +83,9 @@ pub(super) fn act(request: &Value) -> String {
     if let Some(call) = super::sends::call(&line) {
         return call;
     }
+    if let Some(call) = super::acts::goal_step(&line) {
+        return call.to_string();
+    }
     // A history turn's request is a message of its own that starts `Request: `.
     let before = earlier
         .iter()
@@ -181,6 +184,31 @@ mod tests {
             after("w1: [t1] textbox \"Search\"").arguments["text"],
             "Notes shows no note I know."
         );
+    }
+
+    /// `goal-run`: the goals agent's plan line, as goalcore words it after each
+    /// step that ran, is answered with the goal's next step.
+    #[test]
+    fn the_goal_runs_plan_lines_are_answered_step_by_step() {
+        let plan = |done: &str| {
+            let line = format!("goal: move the files in notes/q3 into folders\ndone: {done}");
+            let request = json!({"messages": [
+                {"role": "system", "content": "pack"},
+                {"role": "system", "content": llmproto::pack::MODE_ACT},
+                {"role": "user", "content": format!("Request: {line}")},
+            ]});
+            llmproto::act::parse(&act(&request)).unwrap().name
+        };
+        assert_eq!(plan("nothing yet"), "fs_list");
+        assert_eq!(plan("fs_list"), "fs_read");
+        assert_eq!(plan("fs_read, fs_list"), "fs_move");
+        assert_eq!(plan("fs_move, fs_read, fs_list"), "say");
+        // The person's line sets the goal.
+        let set = ACTS
+            .iter()
+            .find(|(line, _)| *line == super::super::acts::GOAL_LINE);
+        let set = llmproto::act::parse(set.unwrap().1).unwrap();
+        assert_eq!(set.name, "goal_set");
     }
 
     #[test]

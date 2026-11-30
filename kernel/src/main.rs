@@ -89,6 +89,7 @@ mod founder_walk_tests;
 mod fpu;
 mod fpu_tests;
 mod gdt;
+mod goal_tests;
 mod handle;
 mod handle_tests;
 mod hda;

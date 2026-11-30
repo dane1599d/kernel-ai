@@ -284,6 +284,9 @@ pub enum SelfTest {
     },
     /// `desk-agent` (P3 task 10): the agent opens Notes and acts inside it.
     DeskAgent,
+    /// `goal-run` (G1): the `goals` agent runs a goal the person set on the
+    /// card, asks on the card for its third step, and `undo goals` undoes it.
+    GoalRun,
     /// The v0.1 system as the default boot plans it: the desktop, the Apps
     /// sheet's catalogue, and an app opened (`desk-default`).
     DeskDefault,
