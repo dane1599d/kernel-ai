@@ -107,7 +107,8 @@ pub enum Refused {
     NotInstalled(String),
     /// Resolution's one sentence.
     Unresolved(String),
-    /// The download's length or SHA-256 is not its index entry's.
+    /// The download's length or SHA-256 is not its index entry's, or the entry's
+    /// length is more than a package may be.
     BadHash(String),
     /// The object's own header differs from its index entry (cargo's rule).
     HeaderDiffers(String),
@@ -399,6 +400,11 @@ impl Store {
                 Ok(()) => Ok(()),
                 Err(_) => refuse(Refused::EffectsDiffer(entry.name.clone())),
             };
+        }
+        // The size is the signed index's, and a mirror's partial is read whole
+        // below: nothing over what a package may be is fetched.
+        if entry.size > crate::bundle::MAX_BYTES as u64 {
+            return refuse(Refused::BadHash(entry.name.clone()));
         }
         let partial = partial_path(&entry.sha);
         let mut have = cx.vol.read(&partial)?.map_or(0, |b| b.len() as u64);
@@ -739,70 +745,4 @@ pub fn check(vol: &mut dyn Volume, store: &Store, now: Time) -> Result<Summary, 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::memvol::MemVolume;
-
-    /// A volume whose writes to `current` fail, as a full disk's would.
-    struct Full(MemVolume);
-
-    impl Volume for Full {
-        fn begin(&mut self, action: u64) -> Result<(), String> {
-            self.0.begin(action)
-        }
-        fn commit(&mut self) -> Result<(), String> {
-            self.0.commit()
-        }
-        fn abort(&mut self) -> Result<(), String> {
-            self.0.abort()
-        }
-        fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
-            self.0.read(path)
-        }
-        fn list(&mut self, dir: &str) -> Result<Vec<String>, String> {
-            self.0.list(dir)
-        }
-        fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
-            match path == CURRENT {
-                true => Err("no space".into()),
-                false => self.0.write(path, bytes),
-            }
-        }
-        fn append(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
-            self.0.append(path, bytes)
-        }
-        fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
-            self.0.rename(from, to)
-        }
-        fn remove(&mut self, path: &str) -> Result<(), String> {
-            self.0.remove(path)
-        }
-    }
-
-    struct NoLedger;
-
-    impl Ledger for NoLedger {
-        fn switched(&mut self, _: &mut dyn Volume, _: u64, _: &Generation) -> Result<(), String> {
-            Ok(())
-        }
-        fn collected(&mut self, _: &mut dyn Volume, _: &[u64], _: usize) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_switch_that_fails_partway_aborts_its_action() {
-        let mut vol = Full(MemVolume::default());
-        let mut cx = Ctx {
-            vol: &mut vol,
-            ledger: &mut NoLedger,
-            now: Time(1),
-            action: 1,
-        };
-        let failed = Store::default().setup(&mut cx, Vec::new());
-        assert_eq!(failed, Err(Error::Store("no space".into())));
-        assert!(vol.0.files().is_empty(), "nothing of it is kept");
-        // No action is left open to block the next writer.
-        assert_eq!(vol.0.begin(2), Ok(()));
-    }
-}
+mod tests;
