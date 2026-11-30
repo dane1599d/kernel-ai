@@ -1122,6 +1122,7 @@ dependencies = [
  "netdest",
  "nvme",
  "pci",
+ "promptcore",
  "rustls",
  "serde_json",
  "shellcore",

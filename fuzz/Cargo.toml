@@ -53,6 +53,10 @@ publish = false
 # (`kaipkg_store`, whose body is kaipkg/tests/hostile/store.rs). All workspace
 # crates, with no new external dependency.
 #
+# And promptcore's `kai-cc 1` wire (ADR 0012 section 6): requests and replies
+# (`cc_wire`) and the entries it prepares (`cc_entry`), in cc_harness.rs, run by
+# promptcore/tests/hostile.rs too. A workspace crate, no new dependency.
+#
 # Being outside the workspace, this crate is outside `cargo deny`'s graph, so
 # its one dependency the workspace lacks is listed here (C's review of #677):
 # libfuzzer-sys is "(MIT OR Apache-2.0) AND NCSA", NCSA being libFuzzer's own
@@ -95,6 +99,7 @@ kailink = { path = "../kailink" }
 bpe = { path = "../bpe" }
 kaimem = { path = "../kaimem" }
 goalcore = { path = "../goalcore" }
+promptcore = { path = "../promptcore" }
 wasmparser = { version = "0.228.0", default-features = false }
 nvme = { path = "../nvme" }
 pci = { path = "../pci" }
@@ -437,6 +442,20 @@ bench = false
 [[bin]]
 name = "kaipkg_store"
 path = "fuzz_targets/kaipkg_store.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cc_wire"
+path = "fuzz_targets/cc_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cc_entry"
+path = "fuzz_targets/cc_entry.rs"
 test = false
 doc = false
 bench = false
