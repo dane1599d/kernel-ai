@@ -1,6 +1,8 @@
 //! PNG through `png` 0.18: the header is read, and checked against the
-//! ceilings, before the image's buffer is made; `png`'s own scratch (the
-//! chunks it keeps, its inflater) is held to what the budget has left. 16-bit
+//! ceilings, before the image's buffer is made. Colour profiles and text are
+//! not read (nothing here uses them), and `png`'s own scratch (the chunks it
+//! keeps, its inflater, a row) is a fixed allowance charged to the budget
+//! first, so no pool of its own sits beside it. 16-bit
 //! samples are cut to 8, palettes and low bit depths widened, and every colour
 //! type made RGBA. An animated PNG gives its default image.
 
@@ -15,17 +17,31 @@ fn bad(e: png::DecodingError) -> Error {
     }
 }
 
+/// What `png` may hold for itself (a few rows, the small chunks it keeps),
+/// counted in the budget before it reads anything: 16 KiB and four rows of
+/// the widest sample (16-bit RGBA and a filter byte), by the width the header
+/// claims. A width that lies only makes this larger, and the budget caps it.
+fn scratch_for(bytes: &[u8]) -> u64 {
+    let width = bytes.get(16..20).map_or(0, |w| {
+        u64::from(u32::from_be_bytes([w[0], w[1], w[2], w[3]]))
+    });
+    (16 << 10) + 4 * (width * 8 + 1)
+}
+
 fn reader(bytes: &[u8], scratch: u64) -> Result<png::Reader<Cursor<&[u8]>>, Error> {
     let limits = png::Limits {
         bytes: usize::try_from(scratch).unwrap_or(usize::MAX),
     };
     let mut decoder = Decoder::new_with_limits(Cursor::new(bytes), limits);
     decoder.set_transformations(Transformations::normalize_to_color8());
+    // A profile is inflated whole into `png`'s pool, and nothing here uses it.
+    decoder.set_ignore_iccp_chunk(true);
+    decoder.set_ignore_text_chunk(true);
     decoder.read_info().map_err(bad)
 }
 
 pub(crate) fn probe(bytes: &[u8], limits: &Limits) -> Result<Info, Error> {
-    let reader = reader(bytes, limits.max_bytes)?;
+    let reader = reader(bytes, limits.max_bytes.min(scratch_for(bytes)))?;
     let info = reader.info();
     Ok(Info {
         format: Format::Png,
@@ -36,7 +52,9 @@ pub(crate) fn probe(bytes: &[u8], limits: &Limits) -> Result<Info, Error> {
 }
 
 pub(crate) fn decode(bytes: &[u8], budget: &mut Budget) -> Result<Image, Error> {
-    let mut reader = reader(bytes, budget.left())?;
+    let scratch = budget.left().min(scratch_for(bytes));
+    budget.reserve(scratch)?;
+    let mut reader = reader(bytes, scratch)?;
     let (width, height) = {
         let info = reader.info();
         (info.width, info.height)

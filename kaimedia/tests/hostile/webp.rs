@@ -143,3 +143,34 @@ fn a_webp_frame_off_its_canvas_or_with_a_bad_lossless_header_is_refused() {
         refused(&format!("webp vp8l data {fill:#x}"), &bytes, Format::Webp);
     }
 }
+
+/// H9-16: an animation's canvas and frame buffer, which `image-webp` makes
+/// beside the output, are charged to the budget: an animation the size of the
+/// ceiling is refused, never decoded at a peak past it.
+#[test]
+fn an_animation_at_the_ceiling_is_held_to_the_budget() {
+    let side = LIMITS.max_side;
+    let bytes = samples::webp_animated(side, side, &[(samples::rgba(side, side, true), 10)]);
+    let (got, _) = run_under("webp animated 1024", &bytes, &LIMITS);
+    assert_eq!(got.map(dims), Err(Error::TooBig(Ceiling::Bytes)));
+    // And the same under a budget that holds its whole working set.
+    let roomy = kaimedia::Limits {
+        max_input: 4 << 20,
+        max_bytes: 20 << 20,
+        ..LIMITS
+    };
+    let (got, peak) = run_under("webp animated roomy", &bytes, &roomy);
+    assert_eq!(got.map(dims), Ok((side, side, 1)));
+    assert!(peak <= roomy.max_bytes as usize, "{peak} bytes at once");
+}
+
+/// A smaller animation inside the budget still decodes.
+#[test]
+fn a_small_animation_still_decodes() {
+    let bytes = samples::webp_animated(256, 256, &[(samples::rgba(256, 256, true), 10)]);
+    let image = body("webp animated 256", &bytes).expect("decodes");
+    assert_eq!(
+        (image.width, image.height, image.frames.len()),
+        (256, 256, 1)
+    );
+}

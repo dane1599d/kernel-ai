@@ -196,3 +196,43 @@ fn a_png_whose_image_data_is_in_one_byte_chunks_decodes_as_it_does_whole() {
         assert_eq!(image, whole, "IDAT in chunks of {piece}");
     }
 }
+
+/// A 1024 x 1024 RGBA8 PNG of zeros carrying an `iCCP` profile of `profile`
+/// zero bytes (a zlib stream of about 1 KB per MiB).
+fn png_with_profile(profile: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut info = png::Info::with_size(1024, 1024);
+        info.color_type = png::ColorType::Rgba;
+        info.bit_depth = png::BitDepth::Eight;
+        info.icc_profile = Some(vec![0u8; profile].into());
+        let mut writer = png::Encoder::with_info(&mut out, info)
+            .unwrap()
+            .write_header()
+            .unwrap();
+        writer
+            .write_image_data(&vec![0u8; 1024 * 1024 * 4])
+            .unwrap();
+    }
+    out
+}
+
+/// H9-15: a colour profile that inflates to the size of the budget, which
+/// nothing here reads, is not inflated: the decode holds the image and the
+/// scratch it was charged for, not a second `max_bytes` beside them.
+#[test]
+fn a_colour_profile_bomb_stays_inside_the_budget() {
+    let bytes = png_with_profile(7 << 20);
+    assert!(bytes.len() < 64 << 10, "{} bytes", bytes.len());
+    let image = body("png icc bomb", &bytes).expect("the image itself is fine");
+    assert_eq!((image.width, image.height), (1024, 1024));
+}
+
+/// H9-15: reading only the header does not inflate the profile either.
+#[test]
+fn probing_a_colour_profile_bomb_allocates_little() {
+    let bytes = png_with_profile(7 << 20);
+    let (info, peak) = super::hostile::peak_alloc(|| kaimedia::probe(&bytes, &LIMITS));
+    assert_eq!(info.map(|i| (i.width, i.height)), Ok((1024, 1024)));
+    assert!(peak <= (2 << 20), "{peak} bytes allocated by probe");
+}
