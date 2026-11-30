@@ -147,7 +147,7 @@ impl Files {
 
     /// Whether a file replaced the screen since the last ask.
     pub(crate) fn take_replaced(&mut self) -> bool {
-        std::mem::take(&mut self.replaced)
+        core::mem::take(&mut self.replaced)
     }
 
     /// The path of the file open, if any.
