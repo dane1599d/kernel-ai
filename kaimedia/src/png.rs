@@ -18,14 +18,34 @@ fn bad(e: png::DecodingError) -> Error {
 }
 
 /// What `png` may hold for itself (a few rows, the small chunks it keeps),
-/// counted in the budget before it reads anything: 16 KiB and four rows of
-/// the widest sample (16-bit RGBA and a filter byte), by the width the header
-/// claims. A width that lies only makes this larger, and the budget caps it.
+/// counted in the budget before it reads anything: 16 KiB, four rows of the
+/// widest sample (16-bit RGBA and a filter byte) by the width the header
+/// claims, and twice each `eXIf` chunk before the image data (`png` cannot skip
+/// it, and keeps it in a buffer that doubles). Lies only make this larger, and
+/// the budget caps it.
 fn scratch_for(bytes: &[u8]) -> u64 {
     let width = bytes.get(16..20).map_or(0, |w| {
         u64::from(u32::from_be_bytes([w[0], w[1], w[2], w[3]]))
     });
-    (16 << 10) + 4 * (width * 8 + 1)
+    let mut total = (16 << 10) + 4 * (width * 8 + 1);
+    let mut at = 8usize;
+    while let Some(head) = at.checked_add(8).and_then(|end| bytes.get(at..end)) {
+        let size = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
+        match &head[4..8] {
+            b"IDAT" | b"IEND" => break,
+            b"eXIf" => total = total.saturating_add(size.saturating_mul(2)),
+            _ => {}
+        }
+        // Length, type, data and CRC.
+        match usize::try_from(size)
+            .ok()
+            .and_then(|n| at.checked_add(12)?.checked_add(n))
+        {
+            Some(next) => at = next,
+            None => break,
+        }
+    }
+    total
 }
 
 fn reader(bytes: &[u8], scratch: u64) -> Result<png::Reader<Cursor<&[u8]>>, Error> {

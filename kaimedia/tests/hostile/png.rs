@@ -236,3 +236,46 @@ fn probing_a_colour_profile_bomb_allocates_little() {
     assert_eq!(info.map(|i| (i.width, i.height)), Ok((1024, 1024)));
     assert!(peak <= (2 << 20), "{peak} bytes allocated by probe");
 }
+
+/// A 16 x 16 RGBA8 PNG with an `eXIf` chunk of `exif` bytes before its data.
+fn png_with_exif(exif: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut info = png::Info::with_size(16, 16);
+        info.color_type = png::ColorType::Rgba;
+        info.bit_depth = png::BitDepth::Eight;
+        info.exif_metadata = Some(vec![7u8; exif].into());
+        let mut writer = png::Encoder::with_info(&mut out, info)
+            .unwrap()
+            .write_header()
+            .unwrap();
+        writer.write_image_data(&[0u8; 16 * 16 * 4]).unwrap();
+    }
+    out
+}
+
+/// `png` cannot skip `eXIf`: its buffer doubles, so the allowance counts twice
+/// the chunk, and a camera's 40 KB of it on a small image still decodes.
+#[test]
+fn a_png_with_a_large_exif_chunk_decodes_and_probes() {
+    let bytes = png_with_exif(40 << 10);
+    let limits = kaimedia::Limits::DEFAULT;
+    let image = decode(&bytes, &limits).expect("decodes");
+    assert_eq!((image.width, image.height), (16, 16));
+    let info = kaimedia::probe(&bytes, &limits).expect("probes");
+    assert_eq!((info.width, info.height), (16, 16));
+}
+
+/// An `eXIf` chunk larger than the budget is refused as too big.
+#[test]
+fn an_exif_chunk_past_the_budget_is_too_big() {
+    let bytes = png_with_exif(40 << 10);
+    let tight = kaimedia::Limits {
+        max_bytes: 32 << 10,
+        ..LIMITS
+    };
+    assert_eq!(
+        decode(&bytes, &tight).map(dims),
+        Err(kaimedia::Error::TooBig(Ceiling::Bytes))
+    );
+}
