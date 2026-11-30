@@ -696,3 +696,32 @@ fn an_allow_whose_once_is_missing_or_wrong_is_no_run_for_the_agent() {
         assert!(told.contains("not run"), "{once:?}: {told}");
     }
 }
+
+/// bug-hunt-8 H8-12: what a retired agent's steps came to is not kept under
+/// its name for a later agent installed under the same name, which waits on
+/// the old id and hears nothing of it.
+#[test]
+fn a_retired_agents_outcomes_are_not_told_to_a_later_one_of_its_name() {
+    let (host, mut shell, badge) = with_agent();
+    step(&mut shell, badge, RR);
+    let menu = take_agents_card(&mut shell);
+    let once = host.mint(menu.id, menu.call());
+    let ran = shell.eval_console(&format!("answer {} allow once={once}", menu.id));
+    assert!(ran.ok, "{ran:?}");
+    // A step still waiting at retirement is told "not run" to no one either.
+    let waiting = step(&mut shell, badge, RR);
+    let waiting: u64 = waiting["ok asked ".len()..]
+        .split(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let old = shell.roster_mut().by_name("notes-agent").unwrap().id();
+    shell.retire_agent(old).unwrap();
+    let new = shell.roster_mut().install(manifest()).unwrap();
+    assert_ne!(new.badge(), old.badge());
+    for id in [menu.id, waiting] {
+        let told = step(&mut shell, u64::from(new.badge()), &format!("wait {id}"));
+        assert!(told.starts_with("err unknown step"), "{id}: {told}");
+    }
+}
