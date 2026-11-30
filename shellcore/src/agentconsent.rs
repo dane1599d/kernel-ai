@@ -133,8 +133,9 @@ impl Shell {
     }
 
     /// Retires packaged agent `id`: its open questions are withdrawn and its
-    /// waiting ones leave the card's queue, logged and told, so they give
-    /// their places back at once.
+    /// waiting ones leave the card's queue, logged, so they give their places
+    /// back at once. What its steps came to is forgotten: it can no longer
+    /// wait, and a later agent installed under its name must not hear it.
     pub fn retire_agent(&mut self, id: agentid::AgentId) -> Result<(), agentid::InstallError> {
         let agent = self.roster.retire(id)?;
         let name = String::from(agent.name().as_str());
@@ -162,6 +163,7 @@ impl Shell {
         }
         self.retire_card_question(&name);
         self.agent_admissions.retain(|(_, a)| a.caller().id() != id);
+        self.agents_told.retain(|told| told.agent != name);
         self.save_log();
         Ok(())
     }
