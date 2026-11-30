@@ -670,3 +670,95 @@ fn an_apps_row_refusing_inside_try_passes_the_check() {
     )
     .unwrap_or_else(|e| panic!("{e}: {script}"));
 }
+
+/// An app row's list argument, as the decoder writes it (a JSON list), runs
+/// with each item checked as its type and reaches the app as a WAVE list.
+#[test]
+fn an_apps_list_argument_reaches_it_as_a_list() {
+    const TAGS: &str = "version 2
+kai-actions 1
+world app:notes/notes@1.0.0
+action notes_tag
+export app:notes/actions@1.0.0#tag
+doc Tag every note.
+sig func(tags: option<list<string>>) -> result<string, string>
+arg tags option:list:text max=32 role=option
+facts read-only=no destructive=no idempotent=no open-world=no
+cues tag
+inverse snapshot
+end
+";
+    let tag = r#"{"name":"notes_tag","arguments":{"tags":["a","b"]}}"#;
+    let (host, mut shell) = with_calls(vec![call(tag)]);
+    host.apps.borrow_mut().rows.load("notes", TAGS).unwrap();
+    host.app_replies
+        .borrow_mut()
+        .push_back(String::from("kai-reply 1\nresult ok(\"done\")\nundo 4\n"));
+    let reply = shell.eval("tag my notes a and b");
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(
+        host.app_requests.borrow()[0].1,
+        "kai-call 1\nfunc app:notes/actions@1.0.0#tag\nargs {tags: some([\"a\", \"b\"])}\n"
+    );
+}
+
+/// An app row `notes_drop` taking `names`, of type `kind` (a list), with `role`
+/// and `facts`, and the shell's reply to `line` when the model calls it with
+/// `arguments`. The app is sent nothing when the reply is a refusal.
+fn list_row_reply(kind: &str, role: &str, facts: &str, arguments: &str, line: &str) -> String {
+    let rows = alloc::format!(
+        "version 2
+kai-actions 1
+world app:notes/notes@1.0.0
+action notes_drop
+export app:notes/actions@1.0.0#drop
+doc Drop what the list names.
+sig func(names: list<string>) -> result<string, string>
+arg names {kind} max=32 {role}
+facts {facts}
+end
+"
+    );
+    let drop = alloc::format!(r#"{{"name":"notes_drop","arguments":{{"names":{arguments}}}}}"#);
+    let (host, mut shell) = with_calls(vec![call(&drop)]);
+    host.apps.borrow_mut().rows.load("notes", &rows).unwrap();
+    let reply = shell.eval(line);
+    assert!(host.app_requests.borrow().is_empty(), "{reply:?}");
+    reply.text
+}
+
+const REMOVES: &str = "read-only=no destructive=no idempotent=no open-world=no\ninverse snapshot";
+
+/// A list the line must name is one joined text to consent, in which an item
+/// with no words, or the home folder, is not there: it is refused, never run
+/// unasked on "drop ideas".
+#[test]
+fn a_list_the_line_must_name_is_refused_and_the_app_is_sent_nothing() {
+    for (kind, items) in [
+        ("list:text", r#"["ideas","*"]"#),
+        ("list:path", r#"["/home/user/","ideas"]"#),
+    ] {
+        let text = list_row_reply(
+            kind,
+            "role=target from-request",
+            REMOVES,
+            items,
+            "drop ideas",
+        );
+        assert!(text.contains("is not a valid names"), "{kind}: {text}");
+    }
+}
+
+/// A list of hosts is never grounded by the consent filters, even as an
+/// option on a read: "don't go online" must not let it run.
+#[test]
+fn a_list_of_hosts_is_refused_even_as_an_option() {
+    let text = list_row_reply(
+        "list:host",
+        "role=option",
+        "read-only=yes destructive=no idempotent=yes open-world=yes\ninverse none",
+        r#"["tracker.example"]"#,
+        "don't go online, what's the weather",
+    );
+    assert!(text.contains("is not a valid names"), "{text}");
+}
