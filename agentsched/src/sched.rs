@@ -287,6 +287,15 @@ impl Scheduler {
         self.run(lead, pick, now.ms)
     }
 
+    /// `agent`'s count and day's budget, when the day is spent: its requests end
+    /// with [`Refusal::OverQuota`]'s words, as [`Scheduler::next`] ends them.
+    pub fn over_quota(&mut self, agent: AgentId, now: Now) -> Option<(u32, u32)> {
+        self.roll_day(now.day);
+        let state = self.agents.get(&agent)?;
+        let budget = state.agent.budgets?.tokens_per_day;
+        (state.used_today >= budget).then_some((state.used_today, budget))
+    }
+
     /// A new day: every agent's count starts again.
     fn roll_day(&mut self, day: u32) {
         if self.day != Some(day) {

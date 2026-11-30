@@ -72,8 +72,8 @@ pub(super) fn run_agent_job(
     cold: &mut bool,
     stale: &mut bool,
 ) -> Option<usize> {
-    let (ticket, job) = backends.jobs.next_job()?;
-    let (kind, queued, owner) = (job.kind, job.queued?, job.badge);
+    let (ticket, job) = backends.jobs.next_job(now())?;
+    let (kind, owner) = (job.kind, job.badge);
     let text = format!("{} {}", kind.word(), job.request);
     let local = matches!(backends.local, Some(Ok(_)));
     let mut response = vec![0u8; http::MAX_RESPONSE];
@@ -121,18 +121,18 @@ pub(super) fn run_agent_job(
     // history are computed again before their next request.
     *cold |= local;
     *stale |= local && kind == jobs::Kind::Act;
-    if came.is_some() {
-        return came;
-    }
-    let reply = match answer {
+    // Charged whether it finished or gave way to the request that came: an
+    // interrupted run decoded its tokens too, and starts again from its prompt.
+    let used = match &backends.local {
+        Some(Ok(local)) => local.used(),
+        _ => 0,
+    };
+    let reply = came.is_none().then(|| match answer {
         Ok(text) => format!("ok {text}"),
         Err(error) => format!("err {}", printable(&error, MAX_ERROR_CHARS, 1)),
-    };
-    if let Some(Ok(local)) = &backends.local {
-        backends.jobs.charge(ticket, local.used(), now());
-    }
-    backends.jobs.finish(queued, reply);
-    None
+    });
+    backends.jobs.ran(ticket, used, now(), reply);
+    came
 }
 
 /// An agent's `act` job: one tagged call, decoded with no conversation, never the

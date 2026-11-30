@@ -234,16 +234,16 @@ fn the_next_job_is_the_highest_class_then_the_oldest() {
     let index = ticket(&start(&mut jobs, INDEX, "agent-start ask embed this"));
     let first = ticket(&start(&mut jobs, GOALS, "agent-start script one"));
     let second = ticket(&start(&mut jobs, GOALS, "agent-start script two"));
-    assert_eq!(jobs.next_job().map(|(t, _)| t), Some(first));
+    assert_eq!(jobs.next_job(NOW).map(|(t, _)| t), Some(first));
     let request = jobs.job(first).unwrap().queued.unwrap();
     jobs.finish(request, "ok".to_string());
-    assert_eq!(jobs.next_job().map(|(t, _)| t), Some(second));
+    assert_eq!(jobs.next_job(NOW).map(|(t, _)| t), Some(second));
     let request = jobs.job(second).unwrap().queued.unwrap();
     jobs.finish(request, "ok".to_string());
     // Embedding work only when no background job waits.
-    assert_eq!(jobs.next_job().map(|(t, _)| t), Some(index));
+    assert_eq!(jobs.next_job(NOW).map(|(t, _)| t), Some(index));
     jobs.handle(by(INDEX), Command::Stop(index), 0, 0, NOW);
-    assert!(jobs.next_job().is_none());
+    assert!(jobs.next_job(NOW).is_none());
 }
 
 #[test]
@@ -423,4 +423,144 @@ fn a_taken_answer_says_what_its_job_used() {
     jobs.finish(request, "ok ok say".to_string());
     let taken = jobs.handle(by(GOALS), Command::Take(t), 0, 0, NOW);
     assert_eq!(taken, "used 75 ok ok say");
+}
+
+/// `goals` with a day of `tokens`.
+fn budget(jobs: &mut Jobs, tokens: u32) {
+    jobs.scheduler().set_agent(Agent {
+        id: AgentId(GOALS as u32),
+        class: Class::Background,
+        weight: 1,
+        budgets: Some(Budgets {
+            tokens_per_day: tokens,
+            kv_positions: 2_048,
+            pool_mib: 64,
+        }),
+    });
+}
+
+/// Bug hunt 8, H8-9: a run that gave way to the person's request decoded its
+/// tokens too. They are charged, and told with the answer of the run that ends it.
+#[test]
+fn an_interrupted_run_is_charged_and_told_with_the_answer() {
+    let mut jobs = jobs();
+    budget(&mut jobs, 10_000);
+    let t = ticket(&start(&mut jobs, GOALS, "agent-start ask what is due"));
+    assert_eq!(jobs.next_job(NOW).map(|(t, _)| t), Some(t));
+    jobs.ran(t, 300, NOW, None);
+    assert_eq!(jobs.next_job(NOW).map(|(t, _)| t), Some(t), "it runs again");
+    jobs.ran(t, 200, NOW, Some("ok x".to_string()));
+    assert_eq!(
+        jobs.scheduler().used_today(AgentId(GOALS as u32)),
+        Some(500)
+    );
+    let take = jobs.handle(by(GOALS), Command::Take(t), 0, 0, NOW);
+    assert_eq!(take, "used 500 ok x");
+    // Its own agent-stop while it runs ends it, and the run is still charged.
+    let t = ticket(&start(&mut jobs, GOALS, "agent-start ask again"));
+    assert_eq!(jobs.next_job(NOW).map(|(t, _)| t), Some(t));
+    jobs.handle(by(GOALS), Command::Stop(t), 0, 0, NOW);
+    jobs.ran(t, 100, NOW, None);
+    assert_eq!(
+        jobs.scheduler().used_today(AgentId(GOALS as u32)),
+        Some(600)
+    );
+    assert!(jobs.next_job(NOW).is_none());
+}
+
+/// Bug hunt 8, H8-10: jobs taken while the day had room do not run once a run
+/// has spent it; they end in the scheduler's words, and a new day runs again.
+#[test]
+fn an_agents_waiting_jobs_end_once_its_day_is_spent() {
+    let mut jobs = jobs();
+    budget(&mut jobs, 100);
+    let a = ticket(&start(&mut jobs, GOALS, "agent-start ask one"));
+    let b = ticket(&start(&mut jobs, GOALS, "agent-start ask two"));
+    assert_eq!(jobs.next_job(NOW).map(|(t, _)| t), Some(a));
+    jobs.ran(a, 5_000, NOW, Some("ok".to_string()));
+    assert!(jobs.next_job(NOW).is_none());
+    let take = jobs.handle(by(GOALS), Command::Take(b), 0, 0, NOW);
+    assert_eq!(take, "ended Over quota: goals used 100 tokens today");
+    let tomorrow = Now { ms: 0, day: 2 };
+    let c = ticket(&jobs.handle(
+        by(GOALS),
+        parse("agent-start ask three").unwrap().unwrap(),
+        40,
+        20,
+        tomorrow,
+    ));
+    assert_eq!(jobs.next_job(tomorrow).map(|(t, _)| t), Some(c));
+}
+
+/// Bug hunt 8, H8-11: a restarted agent (the same badge, a new pid) does not
+/// find its places held by the jobs of the run that died, and answers nobody
+/// takes are dropped after a while.
+#[test]
+fn a_new_run_of_an_agent_ends_the_old_runs_jobs() {
+    let mut jobs = jobs();
+    let old = Caller {
+        pid: 40,
+        badge: GOALS,
+    };
+    let mut tickets = Vec::new();
+    for _ in 0..MAX_JOBS {
+        let reply = jobs.handle(
+            old,
+            parse("agent-start ask x").unwrap().unwrap(),
+            40,
+            20,
+            NOW,
+        );
+        tickets.push(ticket(&reply));
+    }
+    let new = Caller {
+        pid: 41,
+        badge: GOALS,
+    };
+    let reply = jobs.handle(
+        new,
+        parse("agent-start ask y").unwrap().unwrap(),
+        40,
+        20,
+        NOW,
+    );
+    assert!(reply.starts_with("ok "), "{reply}");
+    let y = ticket(&reply);
+    for t in tickets {
+        assert!(jobs.job(t).is_none(), "{t}");
+    }
+    assert_eq!(jobs.next_job(NOW).map(|(t, _)| t), Some(y));
+    // The same run's answers, left untaken: the badge fills, then frees.
+    jobs.ran(y, 0, NOW, Some("ok y".to_string()));
+    for _ in 1..MAX_JOBS {
+        let t = ticket(&jobs.handle(
+            new,
+            parse("agent-start ask z").unwrap().unwrap(),
+            40,
+            20,
+            NOW,
+        ));
+        jobs.next_job(NOW);
+        jobs.ran(t, 0, NOW, Some("ok z".to_string()));
+    }
+    let full = jobs.handle(
+        new,
+        parse("agent-start ask w").unwrap().unwrap(),
+        40,
+        20,
+        NOW,
+    );
+    assert_eq!(full, "err goals has 64 requests waiting");
+    let later = Now {
+        ms: NOW.ms + UNTAKEN_MS,
+        day: NOW.day,
+    };
+    let reply = jobs.handle(
+        new,
+        parse("agent-start ask w").unwrap().unwrap(),
+        40,
+        20,
+        later,
+    );
+    assert!(reply.starts_with("ok "), "{reply}");
 }

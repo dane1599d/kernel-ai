@@ -47,6 +47,9 @@ pub const BUILTIN: [(u64, &str, Class); 3] = [
 /// The most answers kept for one badge before it takes them: a badge with this many
 /// jobs, waiting or done, starts no more.
 pub const MAX_JOBS: usize = MAX_QUEUED;
+/// How long a done answer waits to be taken before it is dropped, so a badge whose
+/// answers nobody takes is not full for good (bug hunt 8, H8-11).
+pub const UNTAKEN_MS: u64 = 10 * 60 * 1_000;
 
 /// Which answer a job asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,7 +189,8 @@ pub fn refusal_words(refusal: Refusal, name: &str) -> String {
 }
 
 /// Who sent a request, as the kernel reports it (`RECV_H`): the process, and the
-/// badge of the route it came through. Only the badge is read.
+/// badge of the route it came through. Only the badge names the agent; the pid
+/// only tells one run of it from the next ([`Jobs::handle`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caller {
     pub pid: u64,
@@ -205,6 +209,11 @@ pub struct Job {
     pub done: Option<String>,
     /// The tokens it was charged ([`Jobs::charge`]), told with its answer.
     pub used: u32,
+    /// The pid of the agent's process that started it: the run of the agent it
+    /// is for, never who the agent is.
+    pub pid: u64,
+    /// When its answer was kept, in the loop's milliseconds.
+    pub done_ms: u64,
 }
 
 /// Agents' jobs and the scheduler they wait in.
@@ -212,6 +221,13 @@ pub struct Jobs {
     sched: Scheduler,
     jobs: BTreeMap<u64, Job>,
     next_ticket: u64,
+    /// The job the loop runs, and its badge: [`Jobs::next_job`] hands it out and
+    /// [`Jobs::ran`] ends the run, charged even if the job was stopped meanwhile.
+    running: Option<(u64, u64)>,
+    /// Each badge's pid: the run of the agent whose jobs these are.
+    instances: BTreeMap<u64, u64>,
+    /// The loop's last time, in milliseconds.
+    now_ms: u64,
 }
 
 impl Jobs {
@@ -226,6 +242,9 @@ impl Jobs {
             sched,
             jobs: BTreeMap::new(),
             next_ticket: (run << 32) | 1,
+            running: None,
+            instances: BTreeMap::new(),
+            now_ms: 0,
         }
     }
 
@@ -242,15 +261,67 @@ impl Jobs {
     /// The job to run next when the caller runs requests whole (slice 2a): one of the
     /// highest class waiting, the oldest first. The person's requests never wait for
     /// it: the caller runs it only while none waits, and stops it when one comes.
-    pub fn next_job(&self) -> Option<(u64, &Job)> {
-        self.jobs
+    /// The caller runs it, then says how with [`Jobs::ran`].
+    ///
+    /// An agent whose day is spent runs nothing more: its waiting jobs end with
+    /// `ended Over quota: ...` at `now` (a new day starts its count again), as
+    /// [`Scheduler::next`] ends a request (bug hunt 8, H8-10).
+    pub fn next_job(&mut self, now: Now) -> Option<(u64, &Job)> {
+        self.now_ms = now.ms;
+        self.end_over_quota(now);
+        let ticket = self
+            .jobs
             .iter()
             .filter(|(_, job)| job.queued.is_some())
             .min_by_key(|(ticket, job)| {
                 let class = self.sched.class_of(AgentId(job.badge as u32));
                 (class.unwrap_or(Class::Index), **ticket)
             })
-            .map(|(ticket, job)| (*ticket, job))
+            .map(|(ticket, _)| *ticket)?;
+        let job = &self.jobs[&ticket];
+        self.running = Some((ticket, job.badge));
+        Some((ticket, job))
+    }
+
+    /// Ends the waiting jobs of every agent whose day is spent.
+    fn end_over_quota(&mut self, now: Now) {
+        let waiting: alloc::vec::Vec<(RequestId, u64)> = self
+            .jobs
+            .values()
+            .filter_map(|job| Some((job.queued?, job.badge)))
+            .collect();
+        for (request, badge) in waiting {
+            if let Some((used, budget)) = self.sched.over_quota(AgentId(badge as u32), now) {
+                let name = builtin_name(badge).unwrap_or("this agent");
+                let why = refusal_words(Refusal::OverQuota { used, budget }, name);
+                self.ended(request, &why);
+            }
+        }
+    }
+
+    /// Job `ticket`, from [`Jobs::next_job`], ran and took `tokens`: they are
+    /// charged to its agent's day whether or not it finished, since a run that
+    /// gave way to a request decoded them too and starts again from its prompt
+    /// (bug hunt 8, H8-9). `reply` is its answer, or `None` when it was
+    /// interrupted and waits to run again. A job its agent stopped meanwhile is
+    /// still charged, to the badge that ran it.
+    pub fn ran(&mut self, ticket: u64, tokens: u32, now: Now, reply: Option<String>) {
+        self.now_ms = now.ms;
+        let badge = match self.running.take() {
+            Some((running, badge)) if running == ticket => Some(badge),
+            _ => self.jobs.get(&ticket).map(|job| job.badge),
+        };
+        if let Some(job) = self.jobs.get_mut(&ticket) {
+            job.used = job.used.saturating_add(tokens);
+        }
+        if let Some(badge) = badge {
+            self.sched.charge_whole(AgentId(badge as u32), tokens, now);
+        }
+        if let Some(reply) = reply
+            && let Some(request) = self.jobs.get(&ticket).and_then(|job| job.queued)
+        {
+            self.finish(request, reply);
+        }
     }
 
     /// Counts what job `ticket` spent against its agent's day, and keeps it.
@@ -282,28 +353,72 @@ impl Jobs {
         now: Now,
     ) -> String {
         let badge = caller.badge;
+        self.now_ms = now.ms;
         match command {
             Command::Start { kind, request } => {
-                self.start(badge, kind, request, prompt_tokens, max_new, now)
+                self.new_instance(caller);
+                self.start(caller, kind, request, prompt_tokens, max_new, now)
             }
             Command::Take(ticket) => self.take(badge, ticket),
             Command::Stop(ticket) => self.stop(badge, ticket),
         }
     }
 
+    /// A job started by a new run of the agent on `caller`'s badge (a pid other
+    /// than its last one) ends the old run's jobs: their answers are for a process
+    /// that is gone, and would hold the badge's places (bug hunt 8, H8-11). A
+    /// restarted agent has no tickets, so it starts before it takes or stops; a
+    /// take or stop from another pid is the badge's as before.
+    fn new_instance(&mut self, caller: Caller) {
+        if caller.badge == NO_AGENT || caller.badge == KAI {
+            return;
+        }
+        if self.instances.insert(caller.badge, caller.pid) == Some(caller.pid) {
+            return;
+        }
+        let old: alloc::vec::Vec<u64> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.badge == caller.badge && job.pid != caller.pid)
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for ticket in old {
+            self.drop_job(ticket);
+        }
+    }
+
+    /// Drops job `ticket`, and its scheduler request if it waits.
+    fn drop_job(&mut self, ticket: u64) {
+        if let Some(job) = self.jobs.remove(&ticket)
+            && let Some(id) = job.queued
+        {
+            self.sched.finish(id);
+        }
+    }
+
+    /// Drops `badge`'s answers left untaken for [`UNTAKEN_MS`].
+    fn drop_untaken(&mut self, badge: u64) {
+        let now = self.now_ms;
+        self.jobs.retain(|_, job| {
+            job.badge != badge || job.done.is_none() || now.saturating_sub(job.done_ms) < UNTAKEN_MS
+        });
+    }
+
     fn start(
         &mut self,
-        badge: u64,
+        caller: Caller,
         kind: Kind,
         request: &str,
         prompt_tokens: u32,
         max_new: u32,
         now: Now,
     ) -> String {
+        let badge = caller.badge;
         if badge == NO_AGENT || badge == KAI {
             return String::from("err the person's requests and services' are not agent jobs");
         }
         let name = builtin_name(badge).unwrap_or("this agent");
+        self.drop_untaken(badge);
         if self.jobs.values().filter(|job| job.badge == badge).count() >= MAX_JOBS {
             return format!("err {}", refusal_words(Refusal::QueueFull, name));
         }
@@ -330,6 +445,8 @@ impl Jobs {
                         queued: Some(id),
                         done: None,
                         used: 0,
+                        pid: caller.pid,
+                        done_ms: 0,
                     },
                 );
                 format!("ok {ticket}")
@@ -359,13 +476,8 @@ impl Jobs {
     }
 
     fn stop(&mut self, badge: u64, ticket: u64) -> String {
-        if self.mine(badge, ticket).is_none() {
-            return String::from("ok");
-        }
-        if let Some(job) = self.jobs.remove(&ticket)
-            && let Some(id) = job.queued
-        {
-            self.sched.finish(id);
+        if self.mine(badge, ticket).is_some() {
+            self.drop_job(ticket);
         }
         String::from("ok")
     }
@@ -379,6 +491,7 @@ impl Jobs {
         {
             job.queued = None;
             job.done = Some(reply);
+            job.done_ms = self.now_ms;
         }
     }
 
