@@ -120,15 +120,18 @@ pub fn release_of(target: &TargetFile) -> Result<Release, Refused> {
 }
 
 /// The signed metadata, refreshed from `remote` (against the root the device
-/// holds and the roles it cached, at `now` seconds since 1970), and the two
-/// targets of the release it names. Metadata that does not verify, is expired,
-/// rolls back or is missing is [`Refused::Repository`].
+/// holds and the roles it cached, at the time `now` reads as the refresh
+/// starts, in seconds since 1970), and the two targets of the release it names.
+/// Metadata that does not verify, is expired, rolls back or is missing is
+/// [`Refused::Repository`], and so is a clock that cannot be read. The clock is
+/// read on every call, never once for a whole update: the refresh asked again
+/// after a long download must see metadata that expired meanwhile.
 pub fn refresh(
     remote: &mut dyn Remote,
     cache: &mut dyn Cache,
-    now: u64,
+    now: &dyn Fn() -> Result<u64, Refused>,
 ) -> Result<(TargetFile, TargetFile), Refused> {
-    let mut updater = Updater::new(remote, cache, now).map_err(repository)?;
+    let mut updater = Updater::new(remote, cache, now()?).map_err(repository)?;
     updater.refresh().map_err(repository)?;
     // Only the top-level role signs the release: a delegation's entry for
     // either path never stands in.

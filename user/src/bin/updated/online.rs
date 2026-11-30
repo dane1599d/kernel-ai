@@ -40,7 +40,7 @@ use kainet::http::{Keep, TlsConnect, Url};
 use kaipkg::online::{Hosts, Online};
 use updatenet::blocks;
 use updatenet::net::Over;
-use updatenet::plan::{self, Job, Machine};
+use updatenet::plan::{self, Job, Machine, Refused};
 use updatenet::slot::{Checkpoint, Mark, SlotIo, SlotPartial};
 use updatenet::stage::{self, Boot, Stop};
 use user::tls::{self, NetDial};
@@ -275,6 +275,13 @@ fn speed_line(job: &Job, report: &Report, elapsed_ns: u64) -> String {
     )
 }
 
+/// TUF's reference time (ADR 0008 §7), for [`plan::refresh`] to read as each
+/// refresh starts: the metadata asked again after a long download is held to the
+/// time it is asked at, not to the time the update started.
+fn trust_now(handle: Handle) -> Result<u64, Refused> {
+    sys::trust_time(handle).map_err(|e| Refused::Repository(format!("TRUST_TIME: {e:?}")))
+}
+
 /// `step=online`: stages the repository's release into the idle slot (in R, the
 /// slot `into=` names), and restarts into it at once when `restart_now`;
 /// otherwise its one-shot is set and the restart waits (`window.rs`).
@@ -283,9 +290,7 @@ pub fn update(handle: Handle, restart_now: bool, args: &str) -> Result<Staged, S
         return Err(String::from("step=online takes online=test"));
     }
     let Trusted {
-        dirs,
-        mut cache,
-        now,
+        dirs, mut cache, ..
     } = trusted(handle)?;
     let dest = netdest().ok_or("updated has no NetDest handle")?;
     let info = sys::slot_info(handle, 1).map_err(|e| format!("SLOT_INFO: {e:?}"))?;
@@ -305,6 +310,7 @@ pub fn update(handle: Handle, restart_now: bool, args: &str) -> Result<Staged, S
 
     let config = tls::config().map_err(|e| format!("no TLS configuration: {e:?}"))?;
     let clock = || sys::time_ns();
+    let now = || trust_now(handle);
     let hosts = Hosts::mock();
     // Where the time goes, summed over the stage (`split.rs`).
     let split = Split::default();
@@ -331,7 +337,7 @@ pub fn update(handle: Handle, restart_now: bool, args: &str) -> Result<Staged, S
     };
 
     let mut repository = online(&hosts, true);
-    let (image, list) = plan::refresh(&mut repository, &mut cache, now)
+    let (image, list) = plan::refresh(&mut repository, &mut cache, &now)
         .map_err(|why| format!("refused: {}", why.why()))?;
     let release = plan::release_of(&image).map_err(|why| format!("refused: {}", why.why()))?;
     println!(
@@ -373,9 +379,10 @@ pub fn update(handle: Handle, restart_now: bool, args: &str) -> Result<Staged, S
         handle,
         dirs: &dirs,
     };
-    // The metadata again, from a connection of its own, once the image has
-    // checked out: a long download can span a newer release.
-    let mut recheck = || plan::refresh(&mut online(&hosts, false), &mut cache, now);
+    // The metadata again, from a connection of its own and at the time it is
+    // asked, once the image has checked out: a long download can span a newer
+    // release, or the expiry of the metadata the update started from.
+    let mut recheck = || plan::refresh(&mut online(&hosts, false), &mut cache, &now);
     let started = sys::time_ns();
     // A stop that is the network's (a cut, a timeout, a busy server) is not the end:
     // the checked chunks are kept, and another call resumes at the first unchecked.

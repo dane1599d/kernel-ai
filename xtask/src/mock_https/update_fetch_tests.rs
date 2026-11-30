@@ -281,8 +281,17 @@ enum Failed {
 /// One run of `updated`'s update against `mock`: refresh, plan, fetch the chunk
 /// list, stage.
 fn run(mock: &Mock, device: &mut Device) -> Result<Staged, Failed> {
-    let mut online = online(mock);
     let now = test_root().unwrap().clock();
+    run_at(mock, device, &|| Ok(now))
+}
+
+/// [`run`] with the device's clock `now`, which each refresh reads.
+fn run_at(
+    mock: &Mock,
+    device: &mut Device,
+    now: &dyn Fn() -> Result<u64, Refused>,
+) -> Result<Staged, Failed> {
+    let mut online = online(mock);
     let mut cache = TufCache {
         vol: &mut device.trust,
     };
@@ -622,5 +631,36 @@ fn a_certificate_for_another_name_is_refused() {
         "{failed:?}"
     );
     assert!(device.slot.writes.is_empty());
+    assert!(!bootslot::may_boot(&device.nv.record, Slot::B));
+}
+
+#[test]
+fn metadata_that_expires_during_the_download_is_a_retry_and_never_a_trial() {
+    let published = Published::standard();
+    let mock = published.serve();
+    let mut device = Device::new(&published, SEQ - 1);
+    // Inside the timestamp's week when the update starts, and past it when the
+    // re-check asks, as a download that cut and retried for eight days leaves it.
+    let start = test_root().unwrap().clock();
+    let reads = core::cell::Cell::new(0u32);
+    let clock = || {
+        reads.set(reads.get() + 1);
+        Ok::<u64, Refused>(match reads.get() {
+            1 => start,
+            _ => start + 8 * 86_400,
+        })
+    };
+    let failed = run_at(&mock, &mut device, &clock).unwrap_err();
+    let Failed::Stop(Stop::Retry { after_s: None, why }) = &failed else {
+        panic!("{failed:?}");
+    };
+    assert!(
+        why.contains("could not be confirmed") && why.contains("expired"),
+        "{why}"
+    );
+    assert_eq!(reads.get(), 2, "the re-check reads the clock again");
+    // The image is whole and checked, and the slot is still Updating.
+    assert_eq!(device.written(), &published.image[..]);
+    assert_eq!(device.var.0.len(), 1, "never a trial");
     assert!(!bootslot::may_boot(&device.nv.record, Slot::B));
 }
