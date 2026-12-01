@@ -573,6 +573,17 @@ impl Host for System {
         self.state.memory().trash_list()
     }
 
+    /// Outside any action, as `TrashDrop` must be: while the line's is open
+    /// it waits, and the next sweep drops it.
+    fn memory_drop(&self, trash: u64) -> Result<(), String> {
+        if self.files.is_open() {
+            return Err(String::from(
+                "the line's action is open; the next sweep drops it",
+            ));
+        }
+        self.state.memory().drop_item(trash)
+    }
+
     fn net_grants_read(&self) -> Result<Option<String>, String> {
         self.state.read(files::NETGRANTS)
     }

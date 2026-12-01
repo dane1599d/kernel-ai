@@ -136,6 +136,17 @@ impl MemoryVol {
             .collect()
     }
 
+    /// Removes trash item `trash` for good, with every snapshot of the volume
+    /// that holds it (`TrashDrop`), committed on its own: never inside an
+    /// action, which `fs` refuses.
+    pub fn drop_item(&self, trash: u64) -> Result<(), String> {
+        let root = self.root()?;
+        match ask(root, Request::TrashDrop { id: trash })?.0 {
+            Reply::Emptied { .. } => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     /// The trash, oldest first, with each item's age.
     pub fn trash_list(&self) -> Result<Vec<MemoryTrashed>, String> {
         let now = sys::clock_now()
