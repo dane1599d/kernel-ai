@@ -286,3 +286,23 @@ fn runs_of_no_tokens_hold_a_peer_back_no_longer_than_aging() {
     assert!(maints >= 9, "maint ran {maints} times");
     assert!(longest <= AGING_MS + 2_000, "a job waited {longest} ms");
 }
+
+/// rc34: of two answers that gave way, held in no place but the slot, the
+/// slot holds the later one, and that one goes first: index gave way to
+/// goals, goals to the person, and maint, waiting, must not take the slot.
+#[test]
+fn of_two_slot_only_answers_the_later_give_way_goes_first() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    let index = start(&mut jobs, INDEX, at(0));
+    assert_eq!(jobs.next_job(at(0)).map(|(t, _)| t), Some(index));
+    let goals = start(&mut jobs, GOALS, at(500));
+    jobs.ran(index, 10, at(1_000), None);
+    jobs.gave_way(index, 1_000);
+    let maint = start(&mut jobs, MAINT, at(1_000));
+    assert_eq!(jobs.next_job(at(1_000)).map(|(t, _)| t), Some(goals));
+    jobs.ran(goals, 100, at(2_000), None);
+    jobs.gave_way(goals, 2_000);
+    assert!(jobs.slot_only(index, 2_000) && jobs.slot_only(goals, 2_000));
+    assert_eq!(jobs.next_job(at(2_000)).map(|(t, _)| t), Some(goals));
+    assert!(jobs.waits(maint));
+}

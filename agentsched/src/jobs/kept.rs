@@ -142,6 +142,7 @@ impl Jobs {
     /// now, if it has not already, wherever it is kept, its slot alone too.
     pub fn gave_way(&mut self, ticket: u64, now_ms: u64) {
         self.since.entry(ticket).or_insert(now_ms);
+        self.last_gave = Some(ticket);
     }
 
     /// Whether job `ticket`'s state is [`KEEP_MS`] old or older: it may not

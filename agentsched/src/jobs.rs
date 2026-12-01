@@ -259,6 +259,8 @@ pub struct Jobs {
     /// The pool's bytes, and whether a state may spill.
     pool_bytes: u64,
     spill: bool,
+    /// The job whose answer gave way last: the one its slot holds.
+    last_gave: Option<u64>,
 }
 
 impl Jobs {
@@ -280,6 +282,7 @@ impl Jobs {
             since: BTreeMap::new(),
             pool_bytes: u64::from(config.pool_mib) << 20,
             spill: config.spill,
+            last_gave: None,
         }
     }
 
@@ -311,12 +314,12 @@ impl Jobs {
         self.end_over_quota(now);
         self.end_timed_out();
         // An answer that gave way and is held nowhere but its slot goes next in
-        // its class, else a peer's job would overwrite it (F3's carry-on).
+        // its class, else a peer's job would overwrite it (F3's carry-on). The
+        // slot holds the last one that gave way; an earlier one is gone from it.
         let first = self
-            .jobs
-            .iter()
-            .filter(|(ticket, _)| self.slot_only(**ticket, now.ms))
-            .find_map(|(_, job)| job.queued);
+            .last_gave
+            .filter(|ticket| self.slot_only(*ticket, now.ms))
+            .and_then(|ticket| self.jobs.get(&ticket)?.queued);
         let ticket = loop {
             let request = self.sched.next_whole(now.ms, first)?;
             match self.ticket_of(request) {
