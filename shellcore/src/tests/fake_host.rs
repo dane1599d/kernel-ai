@@ -33,6 +33,11 @@ impl FakeHost {
                 files.insert(name.into(), text.into());
                 Ok(None)
             }
+            crate::MemoryOp::Trash(name)
+                if self.memory_refused.borrow().as_deref() == Some(name) =>
+            {
+                Err(format!("{name} is busy"))
+            }
             crate::MemoryOp::Trash(name) => {
                 let text = files.remove(name).ok_or_else(|| format!("no {name}"))?;
                 let id = trash.iter().map(|t| t.0).max().unwrap_or(0) + 1;
@@ -342,6 +347,9 @@ impl Host for FakeHost {
     }
 
     fn memory_trash_list(&self) -> Result<Vec<crate::MemoryTrashed>, String> {
+        if self.memory_list_fails.get() {
+            return Err(String::from("the trash could not be listed"));
+        }
         let now = self.clock.get();
         Ok(self
             .memory_trash

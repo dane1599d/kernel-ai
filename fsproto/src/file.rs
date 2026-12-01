@@ -3,7 +3,7 @@
 //! path, the failed ones too. The exchange itself is the client's [`Link`], the
 //! kernel's CALL_H in a service and a fake in the host tests.
 
-use crate::{How, MAX_DATA, Reply, Request};
+use crate::{How, Listing, MAX_DATA, MAX_LIST, Reply, Request};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -68,6 +68,30 @@ pub fn read<L: Link>(
     })();
     link.close(file);
     result.map(Some)
+}
+
+/// Every name in `dir`, each page asked for after the last until none
+/// follows: a folder of more than one listing's [`MAX_LIST`] names is listed
+/// whole, never cut at the first page.
+pub fn list<L: Link>(link: &mut L, dir: L::Handle) -> Result<Vec<Listing>, String> {
+    let mut all = Vec::new();
+    let mut after = None;
+    loop {
+        let request = Request::List {
+            after,
+            max: MAX_LIST,
+        };
+        match link.ask(dir, &request)? {
+            (Reply::Listed { names, more }, _) => {
+                all.extend(names);
+                match more {
+                    Some(cursor) => after = Some(cursor),
+                    None => return Ok(all),
+                }
+            }
+            other => return Err(format!("listing: {other:?}")),
+        }
+    }
 }
 
 /// Replaces `name` in `dir` with `bytes`, in one `fs` action so a reader never
@@ -188,6 +212,58 @@ mod tests {
             "{} handles still open",
             link.open.len()
         );
+    }
+
+    /// A folder of `names`, listed a page of at most `max` names at a time
+    /// after the cursor's name.
+    struct Folder {
+        names: Vec<alloc::string::String>,
+    }
+
+    impl Link for Folder {
+        type Handle = u32;
+
+        fn ask(&mut self, _: u32, request: &Request) -> Result<(Reply, Option<u32>), String> {
+            let Request::List { after, max } = request else {
+                return Ok((Reply::Failed(Error::Invalid), None));
+            };
+            let from = match after {
+                Some(cursor) => self.names.iter().position(|n| *n == cursor.name).unwrap() + 1,
+                None => 0,
+            };
+            let page: Vec<Listing> = self.names[from..]
+                .iter()
+                .take(*max as usize)
+                .map(|name| Listing {
+                    name: name.clone(),
+                    kind: Kind::File,
+                    object: 1,
+                })
+                .collect();
+            let more = (from + page.len() < self.names.len()).then(|| crate::Cursor {
+                hash: 0,
+                name: page.last().unwrap().name.clone(),
+            });
+            Ok((Reply::Listed { names: page, more }, None))
+        }
+
+        fn close(&mut self, _: u32) {}
+    }
+
+    #[test]
+    fn a_folder_past_one_page_is_listed_whole() {
+        for count in [0, 1, 24, 25, 600] {
+            let names: Vec<_> = (0..count).map(|n| alloc::format!("m{n:04}-1")).collect();
+            let mut link = Folder {
+                names: names.clone(),
+            };
+            let listed: Vec<_> = list(&mut link, 0)
+                .unwrap()
+                .into_iter()
+                .map(|l| l.name)
+                .collect();
+            assert_eq!(listed, names, "{count} names");
+        }
     }
 
     #[test]

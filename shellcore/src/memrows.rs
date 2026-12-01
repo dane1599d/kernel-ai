@@ -139,6 +139,17 @@ pub(crate) fn ran() -> How {
 }
 
 impl Shell {
+    /// Empties llm's conversation after a memory changed, so words the model
+    /// echoed from State do not outlive it there; a refusal (a busy llm) is
+    /// audited, so it is seen.
+    pub(crate) fn forget_conversation(&self) {
+        if let Err(why) = self.host.forget() {
+            self.host.audit(&format!(
+                "memory: llm kept its conversation after a memory changed: {why}"
+            ));
+        }
+    }
+
     /// A memory row's call, which `call_row` hands here with its tier decided.
     pub(crate) fn memory_call(
         &mut self,
@@ -167,16 +178,14 @@ impl Shell {
     }
 
     /// Whether `text`, which the line does not hold, came from the data the
-    /// request carried: the focused window's title, the selection, or the
-    /// apps turn.
+    /// request sent the model, as it saw it: the focused window's title and
+    /// the selection, cleaned and cut, and the apps turn.
     fn memory_from_data(&self, request: &str, text: &str) -> bool {
-        let state = self.host.state();
-        let values: Vec<&str> = [&state.window, &state.selection]
-            .into_iter()
-            .filter_map(|v| v.as_deref())
-            .collect();
-        let apps = crate::apps::wire(self.host.as_ref());
-        from_data(request, text, &values, &[apps.as_str()])
+        let Some(sent) = &self.memory_book.sent else {
+            return false;
+        };
+        let values: Vec<&str> = sent.values.iter().map(String::as_str).collect();
+        from_data(request, text, &values, &[sent.apps.as_str()])
     }
 
     /// `memory_remember`: the line's own words run; the model's ask; Content's,
@@ -293,7 +302,7 @@ impl Shell {
         }
         let Some(question) = crate::memask::edit_question(memory, &old, text) else {
             return Reply::err(
-                "Not changed: those words are too long to ask about on the card; say them yourself",
+                "Not changed: the card cannot show those words (too long, or not plain text); say them yourself",
             );
         };
         let waiting = Waiting::Edit {
@@ -323,7 +332,7 @@ impl Shell {
             Ok(trash) => trash,
             Err(why) => return Reply::err(format!("Not changed: {why}")),
         };
-        let _ = self.host.forget();
+        self.forget_conversation();
         let change = Change {
             action: String::from("memory_edit"),
             owner: String::from("memory"),
@@ -384,14 +393,18 @@ impl Shell {
         // Each memory's files go to the trash, which keeps the newest for the
         // undo for 10 minutes; then the sweep drops them for good.
         let mut forgot = Vec::new();
+        let mut stayed: Vec<String> = Vec::new();
         for &memory in memories {
             match self.trash_memory(memory) {
                 Ok(trash) => forgot.push((memory, trash)),
-                Err(why) => self.host.audit(&format!("memory {memory}: {why}")),
+                Err(why) => {
+                    self.host.audit(&format!("memory {memory}: {why}"));
+                    stayed.push(format!("{memory}"));
+                }
             }
         }
         if !forgot.is_empty() {
-            let _ = self.host.forget();
+            self.forget_conversation();
         }
         let changes: Vec<Change> = forgot
             .iter()
@@ -425,8 +438,14 @@ impl Shell {
         };
         self.memory_logged(id, &logged, &call, how, changes);
         self.shown = Some(logged);
+        // Any that could not go is named, so no one takes it for gone.
+        let kept = match stayed.as_slice() {
+            [] => String::new(),
+            [one] => format!("; memory {one} was not forgotten and stays"),
+            many => format!("; memories {} were not forgotten and stay", many.join(", ")),
+        };
         Reply::ok(format!(
-            "{said}; gone for good in 10 minutes unless you undo"
+            "{said}; gone for good in 10 minutes unless you undo{kept}"
         ))
     }
 }

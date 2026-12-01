@@ -19,6 +19,21 @@ use kabi::handle::{Handle, Rights};
 use shellcore::{HIGH_WATER, MemoryOp, MemoryTrashed};
 use user::sys;
 
+/// The shell's own `kai-fs 1` exchange, for `fsproto::file`'s helpers.
+struct Shell;
+
+impl fsproto::file::Link for Shell {
+    type Handle = Handle;
+
+    fn ask(&mut self, on: Handle, request: &Request) -> Result<(Reply, Option<Handle>), String> {
+        ask(on, request.clone())
+    }
+
+    fn close(&mut self, handle: Handle) {
+        close(handle);
+    }
+}
+
 /// How long a reading of `fs`'s clock is used before it is read again.
 const CLOCK_EVERY_NS: u64 = 60 * 1_000_000_000;
 
@@ -58,35 +73,21 @@ impl MemoryVol {
     }
 
     /// Every file in the root, with its text, the listing paged to its end
-    /// (512 memories and their versions are past one listing's 200); folders
-    /// (the trash's own) are passed over.
+    /// (`fsproto::file::list`: 512 memories and their versions are past one
+    /// listing's 24 names); folders (the trash's own) are passed over.
     pub fn files(&self) -> Result<Vec<(String, String)>, String> {
         let root = self.root()?;
         let mut files = Vec::new();
-        let mut after = None;
-        loop {
-            let request = Request::List {
-                after,
-                max: fsproto::MAX_LIST,
-            };
-            let (page, more) = match ask(root, request)?.0 {
-                Reply::Listed { names, more } => (names, more),
-                other => return Err(unexpected(&other)),
-            };
-            for listed in page {
-                if listed.kind != fsproto::Kind::File {
-                    continue;
-                }
-                let file = open(root, &listed.name, How::Existing, Rights::READ)?;
-                let text = read_all(file);
-                close(file);
-                files.push((listed.name, text?));
+        for listed in fsproto::file::list(&mut Shell, root)? {
+            if listed.kind != fsproto::Kind::File {
+                continue;
             }
-            match more {
-                Some(cursor) => after = Some(cursor),
-                None => return Ok(files),
-            }
+            let file = open(root, &listed.name, How::Existing, Rights::READ)?;
+            let text = read_all(file);
+            close(file);
+            files.push((listed.name, text?));
         }
+        Ok(files)
     }
 
     /// Runs `ops` in order as action `action`, of its own: all of them or

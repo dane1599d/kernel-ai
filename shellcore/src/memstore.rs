@@ -72,6 +72,17 @@ pub(crate) struct MemoryBook {
     /// The line the running request's entry was logged with (`remember
     /// (memory 12)`, `list (5)`), which its model turn keeps too.
     pub(crate) logged: Option<String>,
+    /// The data the running request sent the model, as the model saw it:
+    /// the State's window title and selection, cleaned and cut, and the apps
+    /// turn. Words from it make no memory (r204 item 9).
+    pub(crate) sent: Option<Sent>,
+}
+
+/// What a request sent the model besides its line.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Sent {
+    pub(crate) values: Vec<String>,
+    pub(crate) apps: String,
 }
 
 impl MemoryBook {
@@ -136,7 +147,13 @@ impl Shell {
     /// [`HIGH_WATER`]'s and every live and trashed file's.
     fn read_memories(&mut self) -> Result<(), String> {
         let files = self.host.memory_files()?;
-        let trashed = self.host.memory_trash_list()?;
+        // The trash only raises the next id, which `next` keeps anyway: a
+        // trash that cannot be read leaves the memories readable.
+        let trashed = self.host.memory_trash_list().unwrap_or_else(|why| {
+            self.host
+                .audit(&format!("memory: the trash could not be read: {why}"));
+            Vec::new()
+        });
         let mut live: BTreeMap<u64, Vec<LiveFile>> = BTreeMap::new();
         let mut water = 0;
         for (name, text) in files {
@@ -326,13 +343,22 @@ impl Shell {
     }
 
     /// Whether trash item `trash` is one of memory `id`'s files, trashed less
-    /// than 10 minutes ago.
-    fn fresh(&mut self, id: u64, trash: u64) -> Result<bool, String> {
-        Ok(self.host.memory_trash_list()?.iter().any(|t| {
+    /// than 10 minutes ago; why not, in `gone`'s words if it is gone for
+    /// good. Item 0 is one whose trash id was lost after its change committed:
+    /// its words may well be in the trash still, so the undo says it cannot
+    /// find them rather than that they are gone.
+    fn fresh(&mut self, id: u64, trash: u64, gone: String) -> Result<(), String> {
+        if trash == 0 {
+            return Err(format!(
+                "this undo cannot find memory {id}'s file in the trash; the sweep drops it 10 minutes after it went"
+            ));
+        }
+        let fresh = self.host.memory_trash_list()?.iter().any(|t| {
             t.trash == trash
                 && file_id(&t.name).is_some_and(|(of, _)| of == id)
                 && t.age_ns < FORGET_UNDO_NS
-        }))
+        });
+        if fresh { Ok(()) } else { Err(gone) }
     }
 
     /// A check for a file brought back in place of memory `id`'s live ones:
@@ -368,11 +394,9 @@ impl Shell {
     /// Brings trashed item `trash` back, if it was trashed less than 10
     /// minutes ago and its words are not kept again.
     fn restore_memory(&mut self, id: u64, trash: u64) -> Result<(), String> {
-        if !self.fresh(id, trash)? {
-            return Err(format!(
-                "memory {id} was not forgotten in the last 10 minutes; it is gone for good"
-            ));
-        }
+        let gone =
+            format!("memory {id} was not forgotten in the last 10 minutes; it is gone for good");
+        self.fresh(id, trash, gone)?;
         let mut check = self.restore_check(id)?;
         self.change_memories(&[MemoryOp::Restore(trash)], &mut check)
             .map(|_| ())
@@ -459,11 +483,10 @@ impl Shell {
             MemoryUndo::Edit(trash) => {
                 // The version now goes and the one before comes back, in one
                 // change: each is the newest at its own name.
-                if !self.fresh(id, trash)? {
-                    return Err(format!(
-                        "memory {id}'s words before were trashed over 10 minutes ago; they are gone for good"
-                    ));
-                }
+                let gone = format!(
+                    "memory {id}'s words before were trashed over 10 minutes ago; they are gone for good"
+                );
+                self.fresh(id, trash, gone)?;
                 let now = self
                     .live_files(id)?
                     .first()
@@ -477,7 +500,7 @@ impl Shell {
                 (format!("memory {id} as it was"), MemoryUndo::Edit(newer))
             }
         };
-        let _ = self.host.forget();
+        self.forget_conversation();
         Ok(done)
     }
 }

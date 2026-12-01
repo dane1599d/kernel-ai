@@ -78,6 +78,16 @@ impl Shell {
             read: None,
             apps: crate::apps::wire(self.host.as_ref()),
         };
+        // What the model saw besides the line, which makes no memory.
+        let shown = self.host.state();
+        self.memory_book.sent = Some(crate::memstore::Sent {
+            values: [shown.window, shown.selection]
+                .into_iter()
+                .flatten()
+                .map(|v| crate::state::clean(&v))
+                .collect(),
+            apps: asked.apps.clone(),
+        });
         // The apps' reads are answered while the model thinks.
         let host = Rc::clone(&self.host);
         let answer = host.act_serving(&asked, &mut |waiting| self.serve_waiting(waiting));
@@ -152,6 +162,7 @@ impl Shell {
         self.memory_book.scrub = scrub.map(|row| (id, row));
         self.showed = Showed::default();
         let outcome = self.execute(id, request, &call);
+        self.memory_book.sent = None;
         self.steered = None;
         let scrubbed = self.memory_book.scrub.take().map(|(_, row)| {
             let logged = self.memory_book.logged.take();

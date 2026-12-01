@@ -14,15 +14,35 @@ use alloc::vec::Vec;
 use kaimem::remember::MAX_QUESTION;
 use termcore::once::{CallArg, call_text};
 
-/// `words`, cut with `…` so that `around` bytes and they fit the card's
-/// question; `None` if not even a few of them fit.
+/// `words` as the card shows them: printable ASCII, `?` for any other
+/// character and for `"` and `\\`, as the State line cleans its values; the
+/// card (`termcore::menu`) shows nothing else.
+fn shown(words: &str) -> String {
+    words
+        .chars()
+        .map(|c| match c {
+            ' '..='~' if c != '"' && c != '\\' => c,
+            _ => '?',
+        })
+        .collect()
+}
+
+/// `words`, shown and cut with `...` so that `around` bytes and they fit the
+/// card's question; `None` if not even a few of them fit.
 fn clipped(words: &str, around: usize) -> Option<String> {
+    let words = shown(words);
     let room = MAX_QUESTION.checked_sub(around)?;
     if words.len() <= room {
-        return Some(String::from(words));
+        return Some(words);
     }
-    let keep = room.checked_sub('…'.len_utf8()).filter(|keep| *keep >= 8)?;
-    Some(format!("{}…", &words[..words.floor_char_boundary(keep)]))
+    let keep = room.checked_sub("...".len()).filter(|keep| *keep >= 8)?;
+    Some(format!("{}...", &words[..keep]))
+}
+
+/// Whether `words` reach the card as they are: an edit's new words are
+/// bound by the card's ONCE, so they are never cleaned or cut.
+fn showable(words: &str) -> bool {
+    shown(words) == words
 }
 
 /// The card's question for forgetting memory `memory`, which says `words`:
@@ -39,10 +59,11 @@ pub(crate) fn forget_question(memory: u64, words: &str, reason: &str) -> String 
 }
 
 /// The card's question for changing memory `memory` from `old` to `new`, or
-/// `None` if the new words do not fit: they are never cut.
+/// `None` if the new words do not fit or are not printable ASCII: they are
+/// never cut or cleaned.
 pub(crate) fn edit_question(memory: u64, old: &str, new: &str) -> Option<String> {
     let asked = format!("Change memory {memory} to \"{new}\"? y/n");
-    if asked.len() > MAX_QUESTION {
+    if asked.len() > MAX_QUESTION || !showable(new) {
         return None;
     }
     let shaped = |old: &str| format!("Memory {memory} says \"{old}\". {asked}");
@@ -197,7 +218,13 @@ mod tests {
         let long = "word ".repeat(40);
         let asked = forget_question(3, &long, "why");
         assert!(asked.len() <= MAX_QUESTION, "{asked}");
-        assert!(asked.contains("…\", with memory_forget(3)? why"), "{asked}");
+        assert!(
+            asked.contains("...\", with memory_forget(3)? why"),
+            "{asked}"
+        );
+        let accented = forget_question(3, "my name is Zoë \"Z\"", "why");
+        assert!(accented.contains("\"my name is Zo? ?Z?\""), "{accented}");
+        assert!(accented.is_ascii(), "{accented}");
     }
 
     #[test]
@@ -208,5 +235,11 @@ mod tests {
             "Memory 1 says \"I use metric units\". Change memory 1 to \"I use imperial units\"? y/n"
         );
         assert_eq!(edit_question(1, "a", &"x".repeat(120)), None);
+        assert_eq!(edit_question(1, "a", "my name is Zoë"), None);
+        let old = edit_question(1, "my name is Zoë", "my name is Zoe").unwrap();
+        assert!(
+            old.starts_with("Memory 1 says \"my name is Zo?\"."),
+            "{old}"
+        );
     }
 }

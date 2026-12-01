@@ -19,6 +19,15 @@ fn with_two() -> (Rc<FakeHost>, Shell) {
     (host, shell)
 }
 
+/// A volume holding memory 1 with `words`, as an earlier shell kept them
+/// (some words a line's remember would ask about first).
+fn with_words(words: &str) -> Rc<FakeHost> {
+    let (host, _) = with_memory("I use metric units");
+    let file = host.memory_files.borrow()["m1-1"].replace("I use metric units", words);
+    host.memory_files.borrow_mut().insert("m1-1".into(), file);
+    host
+}
+
 fn edit(id: u64, text: &str) -> Result<Call, ActError> {
     call(&format!(
         r#"{{"name":"memory_edit","arguments":{{"id":{id},"text":"{text}"}}}}"#
@@ -297,6 +306,11 @@ fn a_forget_whose_trash_cannot_be_read_after_is_still_made() {
     assert!(live(&host).is_empty());
     let undo = shell.eval("undo");
     assert!(!undo.ok, "{undo:?}");
+    assert!(
+        undo.text.contains("cannot find memory 1's file"),
+        "{undo:?}"
+    );
+    assert!(!undo.text.contains("gone for good"), "{undo:?}");
 }
 
 /// Fold-in: the sweep runs on its own, with no use of the store, each pass.
@@ -330,4 +344,131 @@ fn why_after_already_remembers_names_the_memory() {
     let why = shell.eval("why");
     assert!(!why.text.contains("metric"), "{why:?}");
     assert!(why.text.contains("memory 1"), "{why:?}");
+}
+
+/// rc24 A: a memory over the card's room for its words, or one that is not
+/// plain ASCII, still reaches the card when its forget asks, its words cut
+/// with `...` and cleaned.
+#[test]
+fn a_long_or_accented_memorys_forget_still_asks_on_the_card() {
+    let long = "my favourite walk is the long loop by the lake";
+    assert_eq!(long.len(), 46);
+    for words in [long, "my sister is called Zoë"] {
+        let host = with_words(words);
+        let mut shell = super::shell(&host);
+        host.calls.borrow_mut().push_back(forget(1));
+        let asked = shell.eval("forget that one");
+        assert!(asked.confirm.is_some(), "{words}: {asked:?}");
+        assert!(asked.text.is_ascii(), "{asked:?}");
+        assert!(live(&host) == ["m1-1"], "{words}");
+    }
+}
+
+/// rc24 B: words bind on their edges, and a number binds only through a
+/// direct "forget memory N".
+#[test]
+fn a_forget_binds_on_word_edges_and_a_direct_number_only() {
+    let host = with_words("Ana");
+    let mut shell = super::shell(&host);
+    for line in [
+        "forget the banana list",
+        "forget everything except memory 1",
+        "forget it, memory 1 is wrong",
+        "memory 1 is old, forget it",
+        "forget the old memory, not memory 1",
+    ] {
+        host.calls.borrow_mut().push_back(forget(1));
+        let asked = shell.eval(line);
+        assert!(asked.confirm.is_some(), "{line}: {asked:?}");
+        assert_eq!(live(&host), ["m1-1"], "{line}");
+        shell.pending = None;
+    }
+}
+
+/// rc24 C, the edit path: new words that are the selection the model was
+/// shown, and not the line's, are refused, not asked.
+#[test]
+fn an_edit_whose_words_are_the_selection_is_refused() {
+    let (host, mut shell) = with_memory("I use metric units");
+    *host.state.borrow_mut() = crate::state::State {
+        selection: Some(String::from("I use imperial units.")),
+        ..Default::default()
+    };
+    host.calls
+        .borrow_mut()
+        .push_back(edit(1, "I use Imperial units"));
+    let refused = shell.eval("update it with this");
+    assert!(!refused.ok && refused.confirm.is_none(), "{refused:?}");
+    assert!(
+        refused.text.contains("never made from what a window"),
+        "{refused:?}"
+    );
+    assert!(on_disk(&host).contains("metric"));
+}
+
+/// rc24 C, the apps turn: a proposal whose words an app's row wrote into
+/// the request's apps turn is refused.
+#[test]
+fn a_proposal_from_the_apps_turn_is_refused() {
+    let (host, mut shell) = with_calls(vec![remember("Add a note and return its id")]);
+    host.apps
+        .borrow_mut()
+        .rows
+        .load("notes", super::apps::NOTES)
+        .unwrap();
+    host.lists_services.set(true);
+    *host.services.borrow_mut() = vec![(String::from("notes"), true)];
+    host.app_replies
+        .borrow_mut()
+        .push_back(String::from(super::apps::NOTES));
+    let refused = shell.eval("note this for later");
+    assert!(
+        host.act_apps
+            .borrow()
+            .last()
+            .is_some_and(|apps| apps.contains("Add a note and return its id")),
+        "the apps turn holds the row's words"
+    );
+    assert!(!refused.ok && refused.confirm.is_none(), "{refused:?}");
+    assert!(
+        refused.text.contains("never made from what a window"),
+        "{refused:?}"
+    );
+    assert!(live(&host).is_empty());
+}
+
+/// rc24 fold-in: a busy llm that keeps its conversation after a forget is
+/// audited.
+#[test]
+fn a_conversation_llm_kept_after_a_forget_is_audited() {
+    let (host, mut shell) = with_memory("I use metric units");
+    *host.forget_refused.borrow_mut() = Some(String::from("llm is busy"));
+    host.calls.borrow_mut().push_back(forget(1));
+    assert!(shell.eval("forget memory 1").ok);
+    let audit = host.audit.borrow().join("\n");
+    assert!(
+        audit.contains("memory: llm kept its conversation after a memory changed: llm is busy"),
+        "{audit}"
+    );
+}
+
+/// rc24 fold-in: forget_all names any memory that stays; and a trash that
+/// cannot be listed stops none of the others.
+#[test]
+fn forget_all_names_the_memories_that_stay() {
+    let (host, mut shell) = with_two();
+    *host.memory_refused.borrow_mut() = Some(String::from("m2-1"));
+    host.memory_list_fails.set(true);
+    host.calls
+        .borrow_mut()
+        .push_back(call(r#"{"name":"memory_forget_all","arguments":{}}"#));
+    let id = shell.eval("forget everything").confirm.expect("asks");
+    let once = host.mint(id, "memory_forget_all()");
+    let done = shell.eval(&format!("answer {id} allow once={once}"));
+    assert!(done.ok, "{done:?}");
+    assert!(
+        done.text.contains("memory 2 was not forgotten and stays"),
+        "{done:?}"
+    );
+    assert_eq!(live(&host), ["m2-1"]);
 }
