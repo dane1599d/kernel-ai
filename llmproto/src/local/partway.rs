@@ -38,12 +38,21 @@ pub struct Partway {
     /// The answer so far, and its tokens.
     bytes: Vec<u8>,
     made: usize,
+    /// The tokens an earlier answer had made, dropped when this run started
+    /// again from its prompt because its slot was taken.
+    dropped: Option<usize>,
 }
 
 impl Partway {
     /// Tokens of the answer made so far.
     pub fn made(&self) -> usize {
         self.made
+    }
+
+    /// When this run started again from its prompt, its slot taken: the tokens
+    /// the answer had made before. A run that ends gives it by [`Run::Done`].
+    pub fn started_again(&self) -> Option<usize> {
+        self.dropped
     }
 
     /// The answer so far, as one the model did not end: what a stop for time
@@ -85,6 +94,7 @@ pub fn complete_from(
         }
         on_step(step)
     };
+    let had = from.as_ref().map(Partway::made).filter(|&made| made > 0);
     let held = from.filter(|partway| {
         partway.pending.is_some()
             && engine.cached_len() == partway.cached
@@ -121,6 +131,7 @@ pub fn complete_from(
             pending: last.filter(|_| reply.tokens > 0),
             made: before.unwrap_or(0) + reply.tokens,
             bytes,
+            dropped: had.filter(|_| before.is_none()),
         }));
     }
     let answer = done(bytes, reply.ending);

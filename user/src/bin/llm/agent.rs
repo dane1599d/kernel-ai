@@ -267,21 +267,31 @@ fn agent_ask(
     };
     let tried = from.as_ref().map(Partway::made);
     match local.complete_from(&chat::ask(question), from, stop) {
-        Ok(Run::Partway(partway)) => Asked::Partway(partway),
+        Ok(Run::Partway(partway)) => {
+            // It started again and gave way again before its end: said now.
+            if let Some(made) = partway.started_again() {
+                restarted(made);
+            }
+            Asked::Partway(partway)
+        }
         Ok(Run::Resumed(made, done)) => {
             println!("agent: an ask carried on from token {made} in its slot");
             chat::answer(&done).into()
         }
         Ok(Run::Done(done)) => {
             if let Some(made) = tried.filter(|&made| made > 0) {
-                println!(
-                    "agent: an ask that gave way at token {made} started again from its prompt: its slot was taken"
-                );
+                restarted(made);
             }
             chat::answer(&done).into()
         }
         Err(error) => Asked::Answer(Err(error)),
     }
+}
+
+fn restarted(made: usize) {
+    println!(
+        "agent: an ask that gave way at token {made} started again from its prompt: its slot was taken"
+    );
 }
 
 /// A `health` reply while an agent's job runs on the local model: the last
