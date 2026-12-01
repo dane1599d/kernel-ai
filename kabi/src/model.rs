@@ -490,6 +490,26 @@ mod tests {
         assert_eq!(POOL_MAX_PAGES * 4096, 512 << 20);
     }
 
+    /// The admission budget is half of what is free, and the reserve keeps the
+    /// default services and llm's engine under it: the budget's slack is half
+    /// of what is past the reserve. The pool takes at most half of that slack,
+    /// so an app the person opens gets at least as much as the pool (it fails
+    /// with a share of 2, which takes the whole slack).
+    #[test]
+    fn the_pool_leaves_at_least_half_the_slack_for_other_processes() {
+        use super::pool_pages;
+        let reserve = 380_000;
+        for past in (0..2_000_000u64).step_by(9_973) {
+            let free = reserve + past;
+            let slack = past / 2;
+            let pool = pool_pages(free, reserve);
+            assert!(
+                pool <= slack / 2,
+                "free {free}: pool {pool} of slack {slack}"
+            );
+        }
+    }
+
     #[test]
     fn only_the_holder_gets_the_holders_page_cap() {
         let per_process = 128 * 1024;
