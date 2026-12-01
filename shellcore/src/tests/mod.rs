@@ -250,10 +250,12 @@ struct FakeHost {
     /// instructions run through, when `triggers_on` is set.
     standing_disk: RefCell<Option<String>>,
     /// The `memory` volume: its root's files, its trash (trash id, name,
-    /// text, when trashed), and how many trashed items were dropped.
+    /// text, when trashed), how many trashed items were dropped, and how many
+    /// changes (actions) it took.
     pub(crate) memory_files: RefCell<std::collections::BTreeMap<String, String>>,
     pub(crate) memory_trash: RefCell<Vec<(u64, String, String, u64)>>,
     pub(crate) memory_drops: Cell<u32>,
+    pub(crate) memory_changes: Cell<u32>,
     triggers_on: Cell<bool>,
     triggers: FakeTriggers,
     /// What the supervisor set each process to (class, page quota); a process
@@ -494,6 +496,7 @@ impl FakeHost {
             memory_files: RefCell::new(std::collections::BTreeMap::new()),
             memory_trash: RefCell::new(Vec::new()),
             memory_drops: Cell::new(0),
+            memory_changes: Cell::new(0),
             triggers_on: Cell::new(false),
             triggers: FakeTriggers::default(),
             profile_state: RefCell::new(std::collections::BTreeMap::new()),

@@ -83,6 +83,17 @@ pub enum FsRefused {
     Kept(String),
 }
 
+/// One step of a [`Host::memory_change`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryOp<'a> {
+    /// Makes file `name` holding `text`; refused if `name` is taken.
+    Write { name: &'a str, text: &'a str },
+    /// Moves file `name` to the trash.
+    Trash(&'a str),
+    /// Moves trash item `trash` back where it was.
+    Restore(u64),
+}
+
 /// An item in the `memory` volume's trash: its trash id, its file's name, and
 /// how long ago it was trashed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -512,22 +523,17 @@ pub trait Host {
         Ok(())
     }
     /// The person's memories on the `memory` volume (ADR 0013 §3): each
-    /// `m<id>` file in its root with its text, a one-record `kai-memory 1`
+    /// `m<id>-<v>` file in its root with its text, a one-record `kai-memory 1`
     /// file. A host with no route to the volume has none.
     fn memory_files(&self) -> Result<Vec<(String, String)>, String> {
         Ok(Vec::new())
     }
-    /// Writes `text` as the new file `name` in the volume's root. A host with
-    /// no route to the volume keeps nothing, and says so.
-    fn memory_write(&self, _name: &str, _text: &str) -> Result<(), String> {
-        Err(String::from("this shell has no memory volume"))
-    }
-    /// Moves file `name` to the volume's trash: its trash id.
-    fn memory_trash(&self, _name: &str) -> Result<u64, String> {
-        Err(String::from("this shell has no memory volume"))
-    }
-    /// Brings trashed item `trash` back to the root.
-    fn memory_restore(&self, _trash: u64) -> Result<(), String> {
+    /// Runs `ops` in order as one change of the volume, all or none (one
+    /// `kai-fs` action): the trash id of each [`MemoryOp::Trash`], in order. A
+    /// [`MemoryOp::Restore`] of an item that is not the newest trashed at its
+    /// path is refused, as `TrashRestore` would bring back that newer one. A
+    /// host with no route to the volume keeps nothing, and says so.
+    fn memory_change(&self, _ops: &[MemoryOp<'_>]) -> Result<Vec<u64>, String> {
         Err(String::from("this shell has no memory volume"))
     }
     /// What the volume's trash holds, each with how long ago it was trashed.

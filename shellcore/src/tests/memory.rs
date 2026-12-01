@@ -445,8 +445,8 @@ fn an_agents_file_row_reaches_no_memory_path() {
     }
 }
 
-/// Each memory is its own file, `m<id>`, holding its record alone; a file of
-/// another name or shape is left out, and said so in the audit.
+/// Each memory is its own file, `m<id>-<v>`, holding its record alone; a
+/// file of another name or shape is left out, and said so in the audit.
 #[test]
 fn each_memory_is_its_own_file_and_a_bad_one_is_left_out() {
     let (host, mut shell) = with_memory("I use metric units");
@@ -457,12 +457,15 @@ fn each_memory_is_its_own_file_and_a_bad_one_is_left_out() {
     {
         let files = host.memory_files.borrow();
         let names: Vec<&String> = files.keys().collect();
-        assert_eq!(names, ["m1", "m2"]);
-        assert!(files["m1"].contains("metric") && !files["m1"].contains("Ana"));
-        assert!(files["m2"].contains("Ana") && !files["m2"].contains("metric"));
+        assert_eq!(names, ["m1-1", "m2-1"]);
+        assert!(files["m1-1"].contains("metric") && !files["m1-1"].contains("Ana"));
+        assert!(files["m2-1"].contains("Ana") && !files["m2-1"].contains("metric"));
     }
-    let two = host.memory_files.borrow()["m2"].clone();
-    host.memory_files.borrow_mut().insert("m3".into(), two);
+    let two = host.memory_files.borrow()["m2-1"].clone();
+    host.memory_files
+        .borrow_mut()
+        .insert("m3-1".into(), two.clone());
+    host.memory_files.borrow_mut().insert("m4".into(), two);
     host.memory_files
         .borrow_mut()
         .insert("notes".into(), "kai-memory 1".into());
@@ -471,8 +474,87 @@ fn each_memory_is_its_own_file_and_a_bad_one_is_left_out() {
     let listed = again.eval("what do you remember");
     assert_eq!(listed.text.lines().count(), 2, "{listed:?}");
     let audit = host.audit.borrow().join("\n");
-    assert!(audit.contains("memory: m3 left out"), "{audit}");
-    assert!(audit.contains("memory: notes left out"), "{audit}");
+    for name in ["m3-1", "m4", "notes"] {
+        assert!(
+            audit.contains(&format!("memory: {name} left out")),
+            "{audit}"
+        );
+    }
+}
+
+/// The live names of the memory volume's root.
+fn live(host: &FakeHost) -> Vec<String> {
+    host.memory_files.borrow().keys().cloned().collect()
+}
+
+/// Each version of a memory has its own name, so an edit's undo, its redo
+/// and its undo again bring back the right words each time, a restart
+/// between each: `TrashRestore` brings back the newest at a name, and no
+/// name holds two. An edit and each undo are one change, so no moment has
+/// two live versions.
+#[test]
+fn an_edits_undo_redo_and_undo_again_bring_back_the_right_words_after_restarts() {
+    let (host, mut shell) = with_memory("I use metric units");
+    let edit = r#"{"name":"memory_edit","arguments":{"id":1,"text":"I use imperial units"}}"#;
+    host.calls.borrow_mut().push_back(call(edit));
+    let changes = host.memory_changes.get();
+    assert!(shell.eval("change memory 1 to I use imperial units").ok);
+    assert_eq!(
+        host.memory_changes.get(),
+        changes + 1,
+        "the edit is one change"
+    );
+    assert_eq!(live(&host), ["m1-2"]);
+    let steps = [
+        ("metric", "imperial", "m1-1"),
+        ("imperial", "metric", "m1-2"),
+        ("metric", "imperial", "m1-1"),
+    ];
+    for (now, gone, name) in steps {
+        let mut again = super::shell(&host);
+        let changes = host.memory_changes.get();
+        let undone = again.eval("undo");
+        assert!(undone.ok, "{now}: {undone:?}");
+        assert_eq!(host.memory_changes.get(), changes + 1, "{now}: one change");
+        assert_eq!(live(&host), [name], "{now}");
+        assert!(on_disk(&host).contains(now) && !on_disk(&host).contains(gone));
+        host.calls.borrow_mut().push_back(call(LIST));
+        let listed = again.eval("what do you remember");
+        assert_eq!(
+            listed.text,
+            format!("memory 1: I use {now} units"),
+            "{listed:?}"
+        );
+    }
+    // `m1-2` is in the trash: the next edit takes a name never used.
+    host.calls.borrow_mut().push_back(call(edit));
+    assert!(shell.eval("change memory 1 to I use imperial units").ok);
+    assert_eq!(live(&host), ["m1-3"]);
+}
+
+/// Two live versions of one memory, which a crash or a bug could leave,
+/// load as the newest, with an audit line for the other; a forget then
+/// trashes both, so the older words do not come back.
+#[test]
+fn two_live_versions_load_as_the_newest_and_a_forget_takes_both() {
+    let (host, _) = with_memory("I use metric units");
+    let newer = host.memory_files.borrow()["m1-1"].replace("metric", "imperial");
+    host.memory_files.borrow_mut().insert("m1-3".into(), newer);
+    let mut again = super::shell(&host);
+    host.calls.borrow_mut().push_back(call(LIST));
+    let listed = again.eval("what do you remember");
+    assert_eq!(listed.text, "memory 1: I use imperial units", "{listed:?}");
+    let audit = host.audit.borrow().join("\n");
+    assert!(
+        audit.contains("memory: m1-1 left out: a later version of memory 1 is kept"),
+        "{audit}"
+    );
+    host.calls.borrow_mut().push_back(forget(1));
+    assert!(again.eval("forget memory 1").ok);
+    assert!(live(&host).is_empty(), "{:?}", live(&host));
+    host.calls.borrow_mut().push_back(call(LIST));
+    let listed = super::shell(&host).eval("what do you remember");
+    assert_eq!(listed.text, "Kai remembers nothing yet", "{listed:?}");
 }
 
 /// A forget's undo is the trash's: it works after a restart, inside the 10

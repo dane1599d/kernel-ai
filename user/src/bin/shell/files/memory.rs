@@ -4,8 +4,9 @@
 //! The root is asked for with [`Request::MemoryRoot`] on the `/system/state`
 //! `Dir` and kept here, private: no route, script, app or agent is ever handed
 //! it or a handle beneath it, and no file row resolves through it (those go
-//! through `Files`' home `Dir` only). Each change is an action of its own, or
-//! part of the line's open one, as `/system/state`'s files are.
+//! through `Files`' home `Dir` only). Each change, however many files it
+//! writes, trashes or brings back, is one action of its own, or part of the
+//! line's open one, as `/system/state`'s files are: all of it lands or none.
 
 use super::{ask, close, expect_done, list, open, read_all, unexpected, write_all};
 use alloc::format;
@@ -14,7 +15,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use fsproto::{How, Reply, Request, TrashItem};
 use kabi::handle::{Handle, Rights};
-use shellcore::MemoryTrashed;
+use shellcore::{MemoryOp, MemoryTrashed};
 use user::sys;
 
 /// The `memory` volume's root, asked for once on `/system/state`.
@@ -66,53 +67,73 @@ impl MemoryVol {
         Ok(files)
     }
 
-    /// Makes file `name` holding `text`: refused if `name` is taken. In the
-    /// open action if `action` is `None`, else in action `action` of its own.
-    pub fn write(&self, name: &str, text: &str, action: Option<u64>) -> Result<(), String> {
-        let root = self.root()?;
-        self.changed(root, action, || {
-            let file = open(root, name, How::CreateFile, Rights::WRITE)?;
-            let wrote = write_all(file, text.as_bytes());
-            close(file);
-            wrote
-        })
-    }
-
-    /// Moves file `name` to the trash: the trash item's id.
-    pub fn trash(&self, name: &str, action: Option<u64>) -> Result<u64, String> {
-        let root = self.root()?;
-        self.changed(root, action, || {
-            expect_done(root, Request::Trash { name: name.into() })
-        })?;
-        // The newest item that was `name` is the one just trashed.
-        self.items()?
-            .iter()
-            .rev()
-            .find(|item| item.path == name)
-            .map(|item| item.id)
-            .ok_or_else(|| format!("{name} is not in the trash after it was trashed"))
-    }
-
-    /// Moves trash item `trash` back where it was. `TrashRestore` brings back
-    /// the newest item that was at a path, so one that is not the newest there
-    /// is refused, never mistaken for it.
-    pub fn restore(&self, trash: u64, action: Option<u64>) -> Result<(), String> {
+    /// Runs `ops` in order as one action (the line's open one if `action`
+    /// is `None`, else action `action` of its own): all of them or none. The
+    /// trash id of each Trash, in order.
+    ///
+    /// `TrashRestore` brings back the newest item trashed at a path, so a
+    /// Restore of one that is not the newest there, before or after this
+    /// change's own Trashes, is refused before anything is asked, never
+    /// mistaken for it.
+    pub fn change(&self, ops: &[MemoryOp<'_>], action: Option<u64>) -> Result<Vec<u64>, String> {
         let root = self.root()?;
         let items = self.items()?;
-        let path = items
-            .iter()
-            .find(|item| item.id == trash)
-            .map(|item| item.path.clone())
-            .ok_or_else(|| String::from("that memory is no longer in the trash"))?;
-        let newest = items.iter().rev().find(|item| item.path == path);
-        if newest.map(|item| item.id) != Some(trash) {
-            return Err(format!(
-                "a later {path} is in the trash, so this one cannot be brought back"
-            ));
+        let mut restores = Vec::new();
+        for op in ops {
+            let MemoryOp::Restore(trash) = *op else {
+                continue;
+            };
+            let path = items
+                .iter()
+                .find(|item| item.id == trash)
+                .map(|item| item.path.clone())
+                .ok_or_else(|| String::from("that memory is no longer in the trash"))?;
+            let newest = items.iter().rev().find(|item| item.path == path);
+            let trashed_here = ops.iter().any(|o| *o == MemoryOp::Trash(&path));
+            if newest.map(|item| item.id) != Some(trash) || trashed_here {
+                return Err(format!(
+                    "a later {path} is in the trash, so this one cannot be brought back"
+                ));
+            }
+            restores.push(path);
         }
         self.changed(root, action, || {
-            expect_done(root, Request::TrashRestore { path })
-        })
+            let mut restores = restores.iter();
+            for op in ops {
+                match *op {
+                    MemoryOp::Write { name, text } => {
+                        let file = open(root, name, How::CreateFile, Rights::WRITE)?;
+                        let wrote = write_all(file, text.as_bytes());
+                        close(file);
+                        wrote?;
+                    }
+                    MemoryOp::Trash(name) => {
+                        expect_done(root, Request::Trash { name: name.into() })?;
+                    }
+                    MemoryOp::Restore(_) => {
+                        let path = restores.next().cloned().unwrap_or_default();
+                        expect_done(root, Request::TrashRestore { path })?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        // The newest item that was each trashed name is the one just trashed.
+        let items = self.items()?;
+        ops.iter()
+            .filter_map(|op| match *op {
+                MemoryOp::Trash(name) => Some(name),
+                _ => None,
+            })
+            .map(|name| {
+                items
+                    .iter()
+                    .rev()
+                    .find(|item| item.path == name)
+                    .map(|item| item.id)
+                    .ok_or_else(|| format!("{name} is not in the trash after it was trashed"))
+            })
+            .collect()
     }
 
     /// The trash, oldest first, with each item's age.

@@ -565,16 +565,8 @@ impl Host for System {
     }
 
     /// As the rules are written: with the line's files, if it changed any.
-    fn memory_write(&self, name: &str, text: &str) -> Result<(), String> {
-        self.state.memory().write(name, text, self.own_action())
-    }
-
-    fn memory_trash(&self, name: &str) -> Result<u64, String> {
-        self.state.memory().trash(name, self.own_action())
-    }
-
-    fn memory_restore(&self, trash: u64) -> Result<(), String> {
-        self.state.memory().restore(trash, self.own_action())
+    fn memory_change(&self, ops: &[shellcore::MemoryOp<'_>]) -> Result<Vec<u64>, String> {
+        self.state.memory().change(ops, self.own_action())
     }
 
     fn memory_trash_list(&self) -> Result<Vec<shellcore::MemoryTrashed>, String> {

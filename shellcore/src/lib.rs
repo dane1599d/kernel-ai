@@ -112,8 +112,9 @@ pub use engine::Exec;
 use engine::Line;
 pub use guard::placeholder_target;
 pub use host::{
-    Consent, FsChange, FsRead, FsRefused, FsUndone, Host, MAX_REFUSED_RULES, MemoryTrashed,
-    NO_FILES, NO_NET, Proof, SetAside, refused_rules_file, refused_rules_full, refused_rules_name,
+    Consent, FsChange, FsRead, FsRefused, FsUndone, Host, MAX_REFUSED_RULES, MemoryOp,
+    MemoryTrashed, NO_FILES, NO_NET, Proof, SetAside, refused_rules_file, refused_rules_full,
+    refused_rules_name,
 };
 pub use ledger::LogFailed;
 pub use panel::PanelResult;

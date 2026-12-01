@@ -244,8 +244,9 @@ impl Shell {
 
     fn memory_edited(&mut self, id: u64, memory: u64, text: &str, how: How) -> Reply {
         let time = self.host.wall_ns();
-        // The store checks the words; the old file goes to the trash, which
-        // keeps it for the undo, and the new one is written in its place.
+        // The store checks the words; the next version is written and the
+        // one before goes to the trash, which keeps it for the undo, in one
+        // change.
         let edited = self.memories().and_then(|store| {
             store.edit(Who::User, memory, text, time)?;
             store
@@ -257,14 +258,10 @@ impl Shell {
             Ok(edited) => edited,
             Err(why) => return Reply::err(format!("Not changed: {why}")),
         };
-        let trash = match self.trash_memory(memory) {
+        let trash = match self.replace_memory(&edited) {
             Ok(trash) => trash,
             Err(why) => return Reply::err(format!("Not changed: {why}")),
         };
-        if let Err(why) = self.write_memory(&edited) {
-            let _ = self.host.memory_restore(trash);
-            return Reply::err(format!("Not changed: {why}"));
-        }
         let change = Change {
             action: String::from("memory_edit"),
             owner: String::from("memory"),

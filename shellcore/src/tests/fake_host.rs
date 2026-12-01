@@ -12,6 +12,44 @@ impl FakeHost {
         self.ledger.set(ledger);
         out
     }
+
+    /// One step of [`Host::memory_change`]: the trash id, for a Trash.
+    fn memory_op(&self, op: crate::MemoryOp<'_>) -> Result<Option<u64>, String> {
+        let mut files = self.memory_files.borrow_mut();
+        let mut trash = self.memory_trash.borrow_mut();
+        match op {
+            crate::MemoryOp::Write { name, text } => {
+                if files.contains_key(name) {
+                    return Err(format!("{name} is there already"));
+                }
+                files.insert(name.into(), text.into());
+                Ok(None)
+            }
+            crate::MemoryOp::Trash(name) => {
+                let text = files.remove(name).ok_or_else(|| format!("no {name}"))?;
+                let id = trash.iter().map(|t| t.0).max().unwrap_or(0) + 1;
+                trash.push((id, name.into(), text, self.clock.get()));
+                Ok(Some(id))
+            }
+            crate::MemoryOp::Restore(id) => {
+                let at = trash
+                    .iter()
+                    .position(|t| t.0 == id)
+                    .ok_or_else(|| format!("no trash item {id}"))?;
+                let name = trash[at].1.clone();
+                // TrashRestore takes a path, and brings back the newest there.
+                if trash.iter().rposition(|t| t.1 == name) != Some(at) {
+                    return Err(format!("a later {name} is in the trash"));
+                }
+                if files.contains_key(&name) {
+                    return Err(format!("{name} is there already"));
+                }
+                let (_, name, text, _) = trash.remove(at);
+                files.insert(name, text);
+                Ok(None)
+            }
+        }
+    }
 }
 
 impl Host for FakeHost {
@@ -254,36 +292,27 @@ impl Host for FakeHost {
             .collect())
     }
 
-    /// As kai-fs's CreateFile: a name the root holds is refused.
-    fn memory_write(&self, name: &str, text: &str) -> Result<(), String> {
-        let mut files = self.memory_files.borrow_mut();
-        if files.contains_key(name) {
-            return Err(format!("{name} is there already"));
+    /// As one kai-fs action: all of `ops` or none. A Write of a name the
+    /// root holds is refused (CreateFile), and a Restore is TrashRestore's of
+    /// the item's path, so one that is not the newest there is refused.
+    fn memory_change(&self, ops: &[crate::MemoryOp<'_>]) -> Result<Vec<u64>, String> {
+        let files_before = self.memory_files.borrow().clone();
+        let trash_before = self.memory_trash.borrow().clone();
+        let mut trashed = Vec::new();
+        let mut done = Ok(());
+        for op in ops {
+            done = self.memory_op(*op).map(|id| trashed.extend(id));
+            if done.is_err() {
+                break;
+            }
         }
-        files.insert(name.into(), text.into());
-        Ok(())
-    }
-
-    fn memory_trash(&self, name: &str) -> Result<u64, String> {
-        let text = self
-            .memory_files
-            .borrow_mut()
-            .remove(name)
-            .ok_or_else(|| format!("no {name}"))?;
-        let mut trash = self.memory_trash.borrow_mut();
-        let id = trash.iter().map(|t| t.0).max().unwrap_or(0) + 1;
-        trash.push((id, name.into(), text, self.clock.get()));
-        Ok(id)
-    }
-
-    fn memory_restore(&self, id: u64) -> Result<(), String> {
-        let mut trash = self.memory_trash.borrow_mut();
-        let at = trash
-            .iter()
-            .position(|t| t.0 == id)
-            .ok_or_else(|| format!("no trash item {id}"))?;
-        let (_, name, text, _) = trash.remove(at);
-        self.memory_write(&name, &text)
+        if let Err(why) = done {
+            *self.memory_files.borrow_mut() = files_before;
+            *self.memory_trash.borrow_mut() = trash_before;
+            return Err(why);
+        }
+        self.memory_changes.set(self.memory_changes.get() + 1);
+        Ok(trashed)
     }
 
     fn memory_trash_list(&self) -> Result<Vec<crate::MemoryTrashed>, String> {
