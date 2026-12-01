@@ -20,6 +20,8 @@ use user::sys;
 
 #[path = "files/find.rs"]
 mod find;
+#[path = "files/memory.rs"]
+mod memory;
 #[path = "files/state.rs"]
 mod state;
 use find::find;

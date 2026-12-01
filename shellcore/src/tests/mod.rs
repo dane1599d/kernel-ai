@@ -57,6 +57,8 @@ mod guard;
 mod log;
 mod logdisk;
 mod look;
+mod memory;
+mod memory_review;
 mod models;
 mod models_window;
 mod more;
@@ -249,6 +251,17 @@ struct FakeHost {
     /// `/system/state/standing`, and the event source and owners standing
     /// instructions run through, when `triggers_on` is set.
     standing_disk: RefCell<Option<String>>,
+    /// The `memory` volume: its root's files, its trash (trash id, name,
+    /// text, when trashed), how many trashed items were dropped, and how many
+    /// changes (actions) it took.
+    pub(crate) memory_files: RefCell<std::collections::BTreeMap<String, String>>,
+    pub(crate) memory_trash: RefCell<Vec<(u64, String, String, u64)>>,
+    pub(crate) memory_drops: Cell<u32>,
+    pub(crate) memory_changes: Cell<u32>,
+    /// Whether the trash cannot be listed, after a change commits too.
+    pub(crate) memory_list_fails: Cell<bool>,
+    /// A file whose Trash is refused.
+    pub(crate) memory_refused: RefCell<Option<String>>,
     triggers_on: Cell<bool>,
     triggers: FakeTriggers,
     /// What the supervisor set each process to (class, page quota); a process
@@ -486,6 +499,12 @@ impl FakeHost {
             net_write_fails: Cell::new(0),
             net_disk: RefCell::new(None),
             standing_disk: RefCell::new(None),
+            memory_files: RefCell::new(std::collections::BTreeMap::new()),
+            memory_trash: RefCell::new(Vec::new()),
+            memory_drops: Cell::new(0),
+            memory_changes: Cell::new(0),
+            memory_list_fails: Cell::new(false),
+            memory_refused: RefCell::new(None),
             triggers_on: Cell::new(false),
             triggers: FakeTriggers::default(),
             profile_state: RefCell::new(std::collections::BTreeMap::new()),

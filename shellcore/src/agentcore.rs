@@ -72,11 +72,22 @@ impl Shell {
         let asked = ActRequest {
             line: request.to_string(),
             // Data, never consent (ADR 0010 §5): it reaches the model only.
-            state: self.state_line().unwrap_or_default(),
+            // With at most 3 memories the line shares a word with (M2).
+            state: self.state_for(request),
             timeout_ms: SCRIPT_ROUND_MS,
             read: None,
             apps: crate::apps::wire(self.host.as_ref()),
         };
+        // What the model saw besides the line, which makes no memory.
+        let shown = self.host.state();
+        self.memory_book.sent = Some(crate::memstore::Sent {
+            values: [shown.window, shown.selection]
+                .into_iter()
+                .flatten()
+                .map(|v| crate::state::clean(&v))
+                .collect(),
+            apps: asked.apps.clone(),
+        });
         // The apps' reads are answered while the model thinks.
         let host = Rc::clone(&self.host);
         let answer = host.act_serving(&asked, &mut |waiting| self.serve_waiting(waiting));
@@ -120,8 +131,14 @@ impl Shell {
                 return None;
             }
         };
+        // A memory row's line and arguments may hold a memory's words: its
+        // audit line names the row alone, in every round.
+        let first = match crate::memrows::scrubbed(&call.name) {
+            Some(row) => String::from(row),
+            None => call.text(),
+        };
         self.host
-            .audit(&format!("request {id}: the model called {}", call.text()));
+            .audit(&format!("request {id}: the model called {first}"));
         // A view the model asked for comes back to it once (ADR 0005 §6).
         let call = match self.second_round(id, &asked, call) {
             crate::ui::Round::First(call) => call,
@@ -134,20 +151,41 @@ impl Shell {
                 return Some(reply);
             }
         };
+        // The call that runs, from whichever round: a memory row's entries
+        // and model turn name the row alone, its call tagged with no
+        // arguments (r204 items 3 and 4).
+        let scrub = crate::memrows::scrubbed(&call.name);
+        let called = match scrub {
+            Some(row) => crate::memrows::scrubbed_call(row),
+            None => call.text(),
+        };
+        self.memory_book.scrub = scrub.map(|row| (id, row));
         self.showed = Showed::default();
         let outcome = self.execute(id, request, &call);
+        self.memory_book.sent = None;
         self.steered = None;
+        let scrubbed = self.memory_book.scrub.take().map(|(_, row)| {
+            let logged = self.memory_book.logged.take();
+            logged.unwrap_or_else(|| crate::memrows::line(row, None))
+        });
+        let request = match &scrubbed {
+            Some(line) => line.as_str(),
+            None => request,
+        };
         let showed = core::mem::take(&mut self.showed);
         // A turn that asked is remembered once it is answered (`actions`).
         match &mut self.pending {
             Some(pending) if outcome.reply.confirm == Some(id) => {
-                pending.call = Some(call.text());
+                pending.call = Some(called);
             }
             _ => remember(
                 self.host.as_ref(),
                 request,
-                &call.text(),
-                &outcome.reply.text,
+                &called,
+                match crate::memrows::shows_memories(&call.name) {
+                    true => crate::memrows::SHOWN,
+                    false => &outcome.reply.text,
+                },
                 &showed,
             ),
         }
@@ -414,6 +452,10 @@ impl Shell {
         }
         if agentabi::GOAL_ROWS.iter().any(|r| r.name == row.name) {
             let reply = self.goal_call(id, request, row.name, &args.values, decision);
+            return outcome(decision.tier, decision.why, reply);
+        }
+        if agentabi::MEMORY_ROWS.iter().any(|r| r.name == row.name) {
+            let reply = self.memory_call(id, request, row.name, &args.values, decision);
             return outcome(decision.tier, decision.why, reply);
         }
         if agentabi::PKG_ROWS.iter().any(|r| r.name == row.name) {

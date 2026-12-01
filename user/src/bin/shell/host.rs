@@ -560,6 +560,38 @@ impl Host for System {
         self.state.untrash(name, self.files.next_action())
     }
 
+    fn memory_files(&self) -> Result<Vec<(String, String)>, String> {
+        self.state.memory().files()
+    }
+
+    /// As an action of its own, all or none: any action the line left open
+    /// lands first, as `cc build`'s artifact does.
+    fn memory_change(
+        &self,
+        ops: &[shellcore::MemoryOp<'_>],
+        check: &mut dyn FnMut(&str) -> Result<(), String>,
+    ) -> Result<Vec<Option<u64>>, String> {
+        self.files.commit().map_err(|e| e.to_string())?;
+        self.state
+            .memory()
+            .change(ops, check, self.files.next_action())
+    }
+
+    fn memory_trash_list(&self) -> Result<Vec<shellcore::MemoryTrashed>, String> {
+        self.state.memory().trash_list()
+    }
+
+    /// Outside any action, as `TrashDrop` must be: while the line's is open
+    /// it waits, and the next sweep drops it.
+    fn memory_drop(&self, trash: u64) -> Result<(), String> {
+        if self.files.is_open() {
+            return Err(String::from(
+                "the line's action is open; the next sweep drops it",
+            ));
+        }
+        self.state.memory().drop_item(trash)
+    }
+
     fn net_grants_read(&self) -> Result<Option<String>, String> {
         self.state.read(files::NETGRANTS)
     }

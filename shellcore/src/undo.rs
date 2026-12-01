@@ -15,6 +15,20 @@ use kabi::policy;
 /// policy switch at most every 100 ms.
 const BUSY_RETRY_MS: u64 = 100;
 
+/// How a memory row's change is put back. The `memory` volume's trash holds
+/// what a forget or an edit put aside, for 10 minutes; then it is dropped
+/// for good (`Shell::sweep_memories`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryUndo {
+    /// Trash it: the undo of `memory_remember`.
+    Forget,
+    /// Bring trashed item `trash` back: a forget's undo.
+    Restore(u64),
+    /// Trash the memory's file and bring trashed item `trash`, its file
+    /// before an edit, back.
+    Edit(u64),
+}
+
 /// How to put one change back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inverse {
@@ -62,6 +76,9 @@ pub enum Inverse {
     /// `goal_resume` or `goal_pause` (G2). The shell queues it for `goals`
     /// (`Shell::revert_goal`).
     Goal { id: u64, paused: bool },
+    /// Put memory `id` back as it was before a memory row (M2): `how` says
+    /// how. The shell's memory store does it (`Shell::revert_memory`).
+    Memory { id: u64, how: MemoryUndo },
     /// Put app `app`'s state back from before its call kept as `id` (ADR 0003
     /// §4's checkpoint undo, `kai-undo 1`): the app runs its own inverse.
     App { app: Name, id: u64 },
@@ -281,6 +298,11 @@ pub fn target(inverse: Inverse) -> String {
         Inverse::Keep { app, .. } => format!("{} keep-running as before", app.as_str()),
         Inverse::Goal { id, paused: true } => format!("goal {id} paused again"),
         Inverse::Goal { id, paused: false } => format!("goal {id} going again"),
+        Inverse::Memory {
+            id,
+            how: MemoryUndo::Forget,
+        } => format!("memory {id} forgotten"),
+        Inverse::Memory { id, .. } => format!("memory {id} as it was"),
         Inverse::App { app, .. } => format!("{} as it was", app.as_str()),
         Inverse::Appearance {
             setting, before, ..
@@ -434,6 +456,7 @@ fn revert_one(
         | Inverse::Profile { .. }
         | Inverse::Keep { .. }
         | Inverse::Goal { .. }
+        | Inverse::Memory { .. }
         | Inverse::NetGrant { .. }
         | Inverse::Unsend { .. }
         | Inverse::Refused { .. }
@@ -493,6 +516,9 @@ pub fn reverse(inverse: Inverse) -> Inverse {
             paused: !paused,
         },
         Inverse::NetGrant { id, held } => Inverse::NetGrant { id, held: !held },
+        // Never used: the trash id a revert puts aside is new, so
+        // `Shell::revert_memory` gives its redo itself.
+        Inverse::Memory { id, how } => Inverse::Memory { id, how },
         // Never used: the undo of a cancel is logged with no inverse
         // (`Shell::revert_entry`), so it never sends.
         Inverse::Unsend { entry } => Inverse::Unsend { entry },
@@ -567,6 +593,11 @@ pub fn inverse_word(inverse: Option<Inverse>) -> String {
         Some(Inverse::Profile { key }) => format!("profile:{key}"),
         Some(Inverse::Keep { app, on }) => format!("keep:{}:{}", app.escaped(), u8::from(on)),
         Some(Inverse::Goal { id, paused }) => format!("goal:{id}:{}", u8::from(paused)),
+        Some(Inverse::Memory { id, how }) => match how {
+            MemoryUndo::Forget => format!("memory:{id}:forget"),
+            MemoryUndo::Restore(trash) => format!("memory:{id}:restore{trash}"),
+            MemoryUndo::Edit(trash) => format!("memory:{id}:edit{trash}"),
+        },
         Some(Inverse::App { app, id }) => format!("app:{}:{id}", app.escaped()),
         Some(Inverse::Appearance {
             setting,
@@ -641,6 +672,17 @@ pub fn parse_inverse(text: &str) -> Option<Option<Inverse>> {
         "goal" => Inverse::Goal {
             id: number(parts.next())?,
             paused: flag(parts.next())?,
+        },
+        "memory" => Inverse::Memory {
+            id: number(parts.next())?,
+            how: match parts.next()? {
+                "forget" => MemoryUndo::Forget,
+                word => match (word.strip_prefix("restore"), word.strip_prefix("edit")) {
+                    (Some(trash), _) => MemoryUndo::Restore(trash.parse().ok()?),
+                    (_, Some(trash)) => MemoryUndo::Edit(trash.parse().ok()?),
+                    _ => return None,
+                },
+            },
         },
         "app" => Inverse::App {
             app: Name::from_word(parts.next()?)?,

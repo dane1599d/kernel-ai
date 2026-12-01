@@ -78,6 +78,7 @@ impl Shell {
             send: None,
             power: false,
             goal: None,
+            memory: None,
         });
         // The highlight starts on Allow only for a call the line plainly asked
         // for: one with no undo, an ungrounded fetch, or one the line asked for

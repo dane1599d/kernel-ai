@@ -87,6 +87,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AppNotes { .. }
             | SelfTest::DeskAgent
             | SelfTest::GoalRun
+            | SelfTest::MemRemember
             | SelfTest::GoalCheckin
             | SelfTest::DeskDefault
             | SelfTest::DeskNoMemory
@@ -251,7 +252,10 @@ pub fn plan(test: SelfTest) -> Option<String> {
             }
             // The goal's steps act on the person's files, so the shell has
             // `files` too.
-            SelfTest::AppNotes { .. } | SelfTest::GoalRun | SelfTest::GoalCheckin => {
+            SelfTest::AppNotes { .. }
+            | SelfTest::GoalRun
+            | SelfTest::MemRemember
+            | SelfTest::GoalCheckin => {
                 plan.push('\n');
                 plan.push_str(crate::agent_desk_tests::DESK);
                 kabi::plan::SHELL_DESK_FILES
@@ -459,7 +463,7 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
         plan.push('\n');
         plan.push_str(crate::term_tests::PLAN);
     }
-    if matches!(test, SelfTest::AppNotes { .. }) {
+    if matches!(test, SelfTest::AppNotes { .. } | SelfTest::MemRemember) {
         plan.push('\n');
         plan.push_str(&crate::app_notes_tests::notes());
     }
