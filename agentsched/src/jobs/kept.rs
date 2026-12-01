@@ -112,6 +112,21 @@ impl Jobs {
         );
     }
 
+    /// Job `ticket`'s answer gave way as of `now_ms`: its state's age starts
+    /// now, if it has not already, wherever it is kept, its slot alone too.
+    pub fn gave_way(&mut self, ticket: u64, now_ms: u64) {
+        self.since.entry(ticket).or_insert(now_ms);
+    }
+
+    /// Whether job `ticket`'s state is [`KEPT_MS`] old or older: it may not
+    /// carry on, from its slot or anywhere, and starts again from its prompt
+    /// (which starts its age again, [`Jobs::from_prompt`]).
+    pub fn expired(&self, ticket: u64, now_ms: u64) -> bool {
+        self.since
+            .get(&ticket)
+            .is_some_and(|since| now_ms.saturating_sub(*since) >= KEPT_MS)
+    }
+
     /// Where job `ticket`'s state is kept, if out of its slot.
     pub fn kept_at(&self, ticket: u64) -> Option<Place> {
         self.kept.get(&ticket).map(|k| k.place)
@@ -125,25 +140,36 @@ impl Jobs {
     /// The states to let go now, and where each is: every one whose job no
     /// longer waits (it finished, ended or was stopped), and every one kept
     /// [`KEPT_MS`] or longer. They are no longer kept here; llm frees them.
+    /// An expired job keeps its age until it starts again from its prompt, so
+    /// a state held in its slot alone cannot carry on past it either.
     pub fn let_go(&mut self, now_ms: u64) -> Vec<(u64, Place)> {
         let gone: Vec<(u64, Place)> = self
             .kept
             .iter()
-            .filter(|(ticket, k)| {
-                let waits = self.jobs.get(ticket).is_some_and(|j| j.queued.is_some());
-                !waits || now_ms.saturating_sub(k.kept_ms) >= KEPT_MS
-            })
+            .filter(|(ticket, _)| !self.waits(**ticket) || self.expired(**ticket, now_ms))
             .map(|(ticket, k)| (*ticket, k.place))
             .collect();
         for (ticket, _) in &gone {
             self.kept.remove(ticket);
         }
         let jobs = &self.jobs;
-        self.since.retain(|ticket, since| {
-            jobs.get(ticket).is_some_and(|j| j.queued.is_some())
-                && now_ms.saturating_sub(*since) < KEPT_MS
-        });
+        self.since
+            .retain(|ticket, _| jobs.get(ticket).is_some_and(|j| j.queued.is_some()));
         gone
+    }
+
+    /// Whether job `ticket` still waits to run.
+    pub fn waits(&self, ticket: u64) -> bool {
+        self.jobs.get(&ticket).is_some_and(|j| j.queued.is_some())
+    }
+
+    /// Time the running job spent off the model (moving its state in or out):
+    /// it does not count toward its [`crate::REQUEST_MS`], which counts model
+    /// work alone.
+    pub fn off_model(&mut self, ms: u64) {
+        if let Some((_, _, began)) = &mut self.running {
+            *began = began.saturating_add(ms);
+        }
     }
 
     /// The pool's snapshots' bytes, `badge`'s alone or all.
@@ -167,7 +193,13 @@ impl Jobs {
     fn demotable(&self, class: Class, coming: u64) -> Option<u64> {
         self.kept
             .iter()
-            .filter(|(ticket, k)| k.place == Place::Ram && k.class >= class && **ticket != coming)
+            .filter(|(ticket, k)| {
+                // A dead job's snapshot is let go, wiped, never spilled.
+                k.place == Place::Ram
+                    && k.class >= class
+                    && **ticket != coming
+                    && self.waits(**ticket)
+            })
             .min_by_key(|(ticket, k)| {
                 let idle = self.now_ms.saturating_sub(k.kept_ms) >= IDLE_HOLD_MS;
                 (

@@ -8,7 +8,8 @@ extern crate std;
 use crate::chat::{Engine, Role, Turn};
 use crate::fixture::{self, Spec};
 use crate::kvstore::{
-    Applied, KvStore, MAX_POOL_BYTES, Move, Place, Region, Unkept, pool_budget, request_key,
+    Applied, KvStore, MAX_POOL_BYTES, Move, Place, Region, TABLE_MIN, Unkept, pool_budget,
+    request_key, table_room,
 };
 use crate::segments::{self, Key, Snapshot};
 use crate::segments_tests::{ROOMY, key, later, reply, saved};
@@ -21,6 +22,10 @@ use quant::Tier;
 struct Mem {
     bytes: Vec<u8>,
     fail_writes: bool,
+    /// A write at this offset fails, once.
+    fail_once_at: Option<u64>,
+    /// The flush after this many more fails.
+    fail_flush_after: Option<usize>,
     block: u64,
 }
 
@@ -33,6 +38,8 @@ impl Mem {
         Self {
             bytes: vec![0; len],
             fail_writes: false,
+            fail_once_at: None,
+            fail_flush_after: None,
             block,
         }
     }
@@ -65,6 +72,13 @@ impl Region for Mem {
 
     fn write_at(&mut self, at: u64, bytes: &[u8]) -> bool {
         assert!(self.whole(at, bytes.len()), "a write of part of a block");
+        if self
+            .fail_once_at
+            .is_some_and(|fail| (at..at + bytes.len() as u64).contains(&fail))
+        {
+            self.fail_once_at = None;
+            return false;
+        }
         let at = at as usize;
         match self.bytes.get_mut(at..at + bytes.len()) {
             Some(part) if !self.fail_writes => {
@@ -76,7 +90,17 @@ impl Region for Mem {
     }
 
     fn flush(&mut self) -> bool {
-        true
+        match self.fail_flush_after {
+            Some(0) => {
+                self.fail_flush_after = None;
+                false
+            }
+            Some(n) => {
+                self.fail_flush_after = Some(n - 1);
+                true
+            }
+            None => true,
+        }
     }
 }
 
@@ -187,7 +211,7 @@ fn spills_on_a_sectored_region_take_whole_sectors_and_come_back() {
         file, room,
         "the fixture's file should not fill whole sectors"
     );
-    let region = Mem::sectored(2 * room as usize, SECTOR);
+    let region = Mem::sectored((table_room(SECTOR) + 2 * room) as usize, SECTOR);
     let mut store = KvStore::new(MAX_POOL_BYTES, Some(region));
     store.park(&e, &k, 1, Place::Spill).unwrap();
     store.park(&e, &k, 2, Place::Spill).unwrap();
@@ -246,14 +270,15 @@ fn the_pool_and_the_region_keep_to_their_room() {
         Err(Unkept::NoRoom)
     );
     let file = e.slot_file_bytes();
-    let mut small = KvStore::new(MAX_POOL_BYTES, Some(Mem::new(file - 1)));
+    let table = TABLE_MIN as usize;
+    let mut small = KvStore::new(MAX_POOL_BYTES, Some(Mem::new(table + file - 1)));
     assert_eq!(
         small.park(&e, &k, REQUEST, Place::Spill),
         Err(Unkept::NoRoom)
     );
     // A region with room for one file holds two in turn: a restored one's room
     // is given back.
-    let mut one = KvStore::new(MAX_POOL_BYTES, Some(Mem::new(file)));
+    let mut one = KvStore::new(MAX_POOL_BYTES, Some(Mem::new(table + file)));
     one.park(&e, &k, 1, Place::Spill).unwrap();
     assert_eq!(one.park(&e, &k, 2, Place::Spill), Err(Unkept::NoRoom));
     one.restore(&mut e, &k, 1, &later()).unwrap();
@@ -367,10 +392,7 @@ fn a_forgotten_state_is_scrubbed() {
     let mut store = KvStore::new(MAX_POOL_BYTES, Some(Mem::sectored(ROOM, 512)));
     store.park(&e, &k, REQUEST, Place::Spill).unwrap();
     store.park(&e, &k, REQUEST + 1, Place::Ram).unwrap();
-    let written = |store: &mut KvStore<Mem>| {
-        let mem = store.region_mut().unwrap();
-        mem.bytes.iter().filter(|b| **b != 0).count()
-    };
+    let written = |store: &mut KvStore<Mem>| written(store.region_mut().unwrap());
     assert!(written(&mut store) > 0);
     assert!(store.forget(REQUEST));
     assert_eq!(written(&mut store), 0, "the spill file's blocks are zeros");
@@ -383,16 +405,103 @@ fn a_forgotten_state_is_scrubbed() {
     store.restore(&mut e, &k, REQUEST, &saved()).unwrap();
     assert_eq!(written(&mut store), 0, "a restored spill file is scrubbed");
     computed(&mut e);
-    // A failed scrub is said, and its room is still given back.
+    // A failed scrub is said, and the file keeps its room and its line in the
+    // table until its zeros take, at the next let-go.
     store.park(&e, &k, REQUEST, Place::Spill).unwrap();
     store.region_mut().unwrap().fail_writes = true;
     assert!(!store.forget(REQUEST));
-    assert_eq!(store.place(REQUEST), None);
-    // A wiped snapshot holds nothing and keeps its buffers.
+    assert_eq!((store.place(REQUEST), store.unscrubbed()), (None, 1));
+    store.region_mut().unwrap().fail_writes = false;
+    assert!(store.forget(REQUEST));
+    assert_eq!((written(&mut store), store.unscrubbed()), (0, 0));
+    // A wiped snapshot holds nothing, keeps its buffers, and every byte of
+    // their memory is zero (a `clear` alone would leave the keys and values).
     let mut snapshot = Snapshot::new();
     e.snapshot_slot(&k, &mut snapshot).unwrap();
     let held = snapshot.capacities();
+    assert!(!snapshot.memory_is_zero());
     snapshot.wipe();
     assert_eq!((snapshot.positions(), snapshot.bytes()), (0, 0));
     assert_eq!(snapshot.capacities(), held);
+    assert!(snapshot.memory_is_zero());
+}
+
+/// Bytes past the region's table that are not zero: what files left there.
+fn written(mem: &Mem) -> usize {
+    mem.bytes[TABLE_MIN as usize..]
+        .iter()
+        .filter(|b| **b != 0)
+        .count()
+}
+
+/// A spill file left by a store that never let it go (llm restarted, the
+/// machine rebooted or lost power) is zeroed by the next store opened over the
+/// same region, before it spills anything; so is one whose zeros failed.
+#[test]
+fn a_store_opened_again_zeroes_what_the_last_one_left() {
+    let bytes = fixture::build(&Spec::tiny());
+    let k = key(Tier::best());
+    let mut e = engine(&bytes);
+    computed(&mut e);
+    let mut store = KvStore::new(MAX_POOL_BYTES, Some(Mem::sectored(ROOM, 512)));
+    store.park(&e, &k, 1, Place::Spill).unwrap();
+    store.park(&e, &k, 2, Place::Spill).unwrap();
+    store.region_mut().unwrap().fail_writes = true;
+    assert!(!store.forget(2));
+    let mut left = store.into_region().unwrap();
+    assert!(written(&left) > 0);
+    left.fail_writes = false;
+    let mut again = KvStore::new(MAX_POOL_BYTES, Some(left));
+    assert_eq!(again.unscrubbed(), 0);
+    assert_eq!(
+        written(again.region_mut().unwrap()),
+        0,
+        "nothing left of either file"
+    );
+    assert_eq!(again.place(1), None);
+}
+
+/// On a disk of 4 KiB blocks every write is whole blocks, the last one padded
+/// and the flush's too, so a spill goes and comes back.
+#[test]
+fn spills_on_a_4k_block_region_go_and_come_back() {
+    let bytes = fixture::build(&Spec::tiny());
+    let k = key(Tier::best());
+    for route in [&[Place::Spill][..], &[Place::Ram, Place::Spill]] {
+        let mut store = KvStore::new(MAX_POOL_BYTES, Some(Mem::sectored(ROOM, 4096)));
+        let (mut e, n) = round_trip(&bytes, &mut store, route, &k);
+        assert!(n > 0, "{route:?}");
+        answers_as_fresh(&bytes, &mut e, n);
+        assert_eq!(
+            written(store.region_mut().unwrap()),
+            0,
+            "{route:?}: let go once back"
+        );
+    }
+}
+
+/// A spill that fails part way leaves nothing of what it wrote.
+#[test]
+fn a_spill_that_fails_part_way_is_zeroed() {
+    let bytes = fixture::build(&Spec::tiny());
+    let k = key(Tier::best());
+    let mut e = engine(&bytes);
+    computed(&mut e);
+    let mut store = KvStore::new(MAX_POOL_BYTES, Some(Mem::sectored(ROOM, 512)));
+    // The file's flush fails, after the table's and the whole file is on the
+    // disk.
+    store.region_mut().unwrap().fail_flush_after = Some(1);
+    assert_eq!(
+        store.park(&e, &k, REQUEST, Place::Spill),
+        Err(Unkept::Failed)
+    );
+    assert_eq!((store.place(REQUEST), store.unscrubbed()), (None, 0));
+    assert_eq!(written(store.region_mut().unwrap()), 0);
+    // A write that fails at the file's start leaves nothing either.
+    store.region_mut().unwrap().fail_once_at = Some(TABLE_MIN);
+    assert_eq!(
+        store.park(&e, &k, REQUEST, Place::Spill),
+        Err(Unkept::Failed)
+    );
+    assert_eq!(written(store.region_mut().unwrap()), 0);
 }

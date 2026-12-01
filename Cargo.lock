@@ -1480,6 +1480,7 @@ dependencies = [
  "libm",
  "quant",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -1764,6 +1765,7 @@ dependencies = [
  "sched",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -3037,6 +3039,7 @@ dependencies = [
  "uipaint",
  "updatenet",
  "wasmhost",
+ "zeroize",
 ]
 
 [[package]]

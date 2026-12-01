@@ -17,6 +17,8 @@ kabi = { path = "../kabi" }
 sched = { path = "../sched" }
 serde = { version = "1.0.229", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
+# An agent's answer kept partway is wiped when let go (F4). In the tree through kainet; MIT or Apache-2.0.
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 infer = { path = "../infer" }

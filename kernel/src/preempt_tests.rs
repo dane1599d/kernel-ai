@@ -81,7 +81,12 @@ pub fn check(cmdline: &str) -> Result<(), &'static str> {
 }
 
 pub fn check_spill(cmdline: &str) -> Result<(), &'static str> {
-    run(Case::Spill, cmdline)
+    // The steps' failures name agent-preempt, whose steps these are: said
+    // here as this case's, once, as it fails.
+    run(Case::Spill, cmdline).map_err(|why| {
+        let why = why.strip_prefix("agent-preempt").unwrap_or(why);
+        &*alloc::format!("agent-spill{why}").leak()
+    })
 }
 
 fn run(case: Case, cmdline: &str) -> Result<(), &'static str> {

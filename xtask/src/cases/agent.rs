@@ -381,4 +381,5 @@ const SPILL_FORBID: &[&str] = &[
     " was refused (",
     " was not there",
     "is kept in the pool",
+    "could not be scrubbed",
 ];

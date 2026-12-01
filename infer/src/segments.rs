@@ -34,6 +34,7 @@ use crate::kv::KvCache;
 use alloc::vec;
 use alloc::vec::Vec;
 use quant::Tier;
+use zeroize::Zeroizing;
 
 /// `kai-kv 1`.
 pub const MAGIC: [u8; 8] = *b"kai-kv 1";
@@ -160,7 +161,8 @@ pub(crate) fn save(
 ) -> Result<(), Error> {
     let n = tokens.len().min(kv.len());
     let tokens = &tokens[..n];
-    let mut buf = vec![0u8; CHUNK];
+    // Staging copies of the slot are wiped as they go (`Zeroizing`).
+    let mut buf = Zeroizing::new(vec![0u8; CHUNK]);
     // The values' hash first, so the header can lead.
     let mut fnv = Fnv::new();
     for row in rows(kv, n) {
@@ -170,7 +172,12 @@ pub(crate) fn save(
         });
     }
     let mut ok = out(&header(key, kv.shape(), tokens, fnv.0));
-    let ids: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+    let ids = Zeroizing::new(
+        tokens
+            .iter()
+            .flat_map(|t| t.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    );
     ok = ok && ids.chunks(CHUNK).all(&mut *out);
     ok = ok && rows(kv, n).all(|row| each_chunk(row, &mut buf, out));
     match ok {
@@ -211,16 +218,17 @@ pub(crate) fn restore(
     if u32_at(68) != layers || u32_at(72) != width || n > kv.capacity() || n == 0 {
         return Err(Refused::Shape);
     }
-    let mut ids = vec![0u8; 4 * n];
+    let mut ids = Zeroizing::new(vec![0u8; 4 * n]);
     if !input(&mut ids) {
         return Err(Refused::Short);
     }
-    let tokens: Vec<u32> = ids
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| u32::from_le_bytes(*b))
-        .collect();
+    let mut tokens = Zeroizing::new(
+        ids.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect::<Vec<u32>>(),
+    );
     // A prompt reuses at most all but its last token (the reply needs its
     // logits), as `Engine::reply` does; a file that gives it none is refused
     // before its values are read.
@@ -232,7 +240,7 @@ pub(crate) fn restore(
     if tokens_hash(&tokens) != u64_at(80) || shared.min(prompt.len().saturating_sub(1)) == 0 {
         return Err(Refused::Tokens);
     }
-    let mut buf = vec![0u8; CHUNK];
+    let mut buf = Zeroizing::new(vec![0u8; CHUNK]);
     let mut fnv = Fnv::new();
     for layer in 0..layers {
         let (keys, values) = kv.positions_mut(layer, n);
@@ -253,7 +261,7 @@ pub(crate) fn restore(
         return Err(Refused::Values);
     }
     kv.set_len(n);
-    Ok(tokens)
+    Ok(core::mem::take(&mut *tokens))
 }
 
 /// Writes `from` as the `kai-kv 1` file its slot would have been saved as, to
@@ -264,14 +272,19 @@ pub fn save_snapshot(from: &Snapshot, out: &mut dyn FnMut(&[u8]) -> bool) -> Res
     let Some(key) = from.key.as_ref().filter(|_| !from.tokens.is_empty()) else {
         return Err(Error::Shape("an empty snapshot has no file"));
     };
-    let mut buf = vec![0u8; CHUNK];
+    let mut buf = Zeroizing::new(vec![0u8; CHUNK]);
     let mut fnv = Fnv::new();
     each_chunk(&from.halves, &mut buf, &mut |bytes| {
         fnv.update(bytes);
         true
     });
     let mut ok = out(&header(key, from.shape, &from.tokens, fnv.0));
-    let ids: Vec<u8> = from.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+    let ids = Zeroizing::new(
+        from.tokens
+            .iter()
+            .flat_map(|t| t.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    );
     ok = ok && ids.chunks(CHUNK).all(&mut *out);
     ok = ok && each_chunk(&from.halves, &mut buf, out);
     match ok {
@@ -332,12 +345,30 @@ impl Snapshot {
         (self.halves.capacity(), self.tokens.capacity())
     }
 
-    /// Overwrites what it holds with zeros, then forgets it: a snapshot let go
-    /// leaves no keys, values or tokens in memory given back.
+    /// Overwrites what it holds with zeros, all of its buffers' memory, by
+    /// writes the optimiser keeps (`zeroize`), then forgets it: a snapshot let
+    /// go leaves no keys, values or tokens in memory given back.
     pub fn wipe(&mut self) {
-        self.tokens.fill(0);
-        self.halves.fill(0);
+        use zeroize::Zeroize;
+        self.tokens.zeroize();
+        self.halves.zeroize();
         self.clear();
+    }
+
+    /// Whether every byte of its buffers' memory is zero, for the tests that
+    /// a wipe reaches it all.
+    #[cfg(test)]
+    pub(crate) fn memory_is_zero(&self) -> bool {
+        // SAFETY: each buffer was written up to its capacity before (a wipe
+        // zeroes it all), so these bytes are initialized; nothing writes them.
+        let bytes = |ptr: *const u8, len: usize| unsafe { core::slice::from_raw_parts(ptr, len) };
+        bytes(self.halves.as_ptr().cast(), 2 * self.halves.capacity())
+            .iter()
+            .chain(bytes(
+                self.tokens.as_ptr().cast(),
+                4 * self.tokens.capacity(),
+            ))
+            .all(|b| *b == 0)
     }
 
     /// Forgets what it holds and keeps its buffers.

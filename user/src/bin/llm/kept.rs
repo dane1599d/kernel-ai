@@ -17,11 +17,12 @@
 
 use super::Backends;
 use crate::agent::{now, question};
+use crate::local::Local;
 use agentsched::Place;
 use agentsched::jobs::Park;
 use llmproto::chat;
 use llmproto::local::Partway;
-use user::println;
+use user::{println, sys};
 
 /// Gives the pool what llm holds for it, and looks for the spill region. The
 /// pool is the `granted` MiB the kernel's plan line gives llm beside its engine
@@ -39,6 +40,13 @@ pub(super) fn set_up(backends: &mut Backends, granted: u64, test: Option<u64>) {
     };
     let bytes = mib.min(infer::kvstore::MAX_POOL_BYTES >> 20) << 20;
     let spills = local.set_pool(bytes);
+    // Opening the store zeroed what an llm before this one left in the region.
+    if local.unscrubbed() > 0 {
+        println!(
+            "agent: {} spill files a run before this one left could not be scrubbed",
+            local.unscrubbed()
+        );
+    }
     backends.jobs.set_pool_bytes(bytes);
     backends.jobs.set_spill(spills);
     let region = match spills {
@@ -53,7 +61,9 @@ pub(super) fn set_up(backends: &mut Backends, granted: u64, test: Option<u64>) {
 
 /// Job `ticket`'s answer that gave way, ready to carry on in the script slot:
 /// still there, or brought back from where it was kept. `None` when it starts
-/// again from its prompt (said when it had made tokens).
+/// again from its prompt (said when it had made tokens), as one kept
+/// [`agentsched::jobs::KEPT_MS`] does from anywhere, its slot too. Moving it
+/// back is not the job's model work (`Jobs::off_model`).
 pub(super) fn resume(
     backends: &mut Backends,
     ticket: u64,
@@ -62,38 +72,25 @@ pub(super) fn resume(
 ) -> Option<Partway> {
     let partway = backends.partways.remove(&ticket)?;
     let kept = backends.jobs.unkeep(ticket);
+    let expired = backends.jobs.expired(ticket, now().ms);
     let Some(Ok(local)) = &mut backends.local else {
         return None;
     };
-    let request = chat::ask(question(text));
-    if local.holds(&partway, &request) {
-        if kept.is_some() {
-            local.let_go(ticket);
-        }
+    let began = sys::time_ns();
+    let back = carry_on(local, ticket, badge, text, &partway, kept, expired);
+    // A kept copy not brought back is let go, scrubbed, either way.
+    if kept.is_some() && !back {
+        let_go(local, ticket);
+    }
+    backends.jobs.off_model(ms_since(began));
+    if back {
         return Some(partway);
     }
-    if let Some(place) = kept {
-        let back = local.bring_back(badge, ticket, &request);
-        match back {
-            Ok(_) if local.holds(&partway, &request) => {
-                println!(
-                    "agent: job {ticket}'s answer came back from {} at token {}",
-                    words(place),
-                    partway.made()
-                );
-                return Some(partway);
-            }
-            Ok(_) => println!(
-                "agent: job {ticket}'s answer kept in {} was not there",
-                words(place)
-            ),
-            Err(why) => println!(
-                "agent: job {ticket}'s answer kept in {} was refused ({why:?})",
-                words(place)
-            ),
-        }
-    }
-    if partway.made() > 0 {
+    if expired {
+        println!(
+            "agent: job {ticket}'s answer was kept 10 minutes; it starts again from its prompt"
+        );
+    } else if partway.made() > 0 {
         println!(
             "agent: an ask that gave way at token {} started again from its prompt: its slot was taken",
             partway.made()
@@ -102,15 +99,67 @@ pub(super) fn resume(
     None
 }
 
+/// Whether `partway` is in the script slot to carry on: still there, or brought
+/// back from `kept`. Never when `expired`.
+fn carry_on(
+    local: &mut Local,
+    ticket: u64,
+    badge: u64,
+    text: &str,
+    partway: &Partway,
+    kept: Option<Place>,
+    expired: bool,
+) -> bool {
+    if expired {
+        return false;
+    }
+    let request = chat::ask(question(text));
+    if local.holds(partway, &request) {
+        return true;
+    }
+    let Some(place) = kept else {
+        return false;
+    };
+    let began = sys::time_ns();
+    match local.bring_back(badge, ticket, &request) {
+        Ok(_) if local.holds(partway, &request) => {
+            println!(
+                "agent: job {ticket}'s answer came back from {} at token {} in {} ms",
+                words(place),
+                partway.made(),
+                ms_since(began)
+            );
+            return true;
+        }
+        Ok(_) => println!(
+            "agent: job {ticket}'s answer kept in {} was not there",
+            words(place)
+        ),
+        Err(why) => println!(
+            "agent: job {ticket}'s answer kept in {} was refused ({why:?})",
+            words(place)
+        ),
+    }
+    false
+}
+
 /// Keeps job `ticket`'s answer that gave way: the script slot still holds it,
-/// and a copy goes as far up the ladder as fits, making room first.
+/// and a copy goes as far up the ladder as fits, making room first. Its age
+/// starts as it first gives way. One stopped in its prompt has nothing to carry
+/// on, so no copy is made. Moving it is not the job's model work.
 pub(super) fn keep(backends: &mut Backends, ticket: u64, badge: u64, partway: Partway) {
+    let at = now().ms;
+    backends.jobs.gave_way(ticket, at);
+    let made = partway.made();
     backends.partways.insert(ticket, partway);
     let Some(Ok(local)) = &mut backends.local else {
         return;
     };
+    if made == 0 {
+        return;
+    }
+    let began = sys::time_ns();
     let bytes = local.slot_bytes();
-    let at = now().ms;
     loop {
         match backends.jobs.park(ticket, bytes) {
             Park::Demote { ticket: other, to } => {
@@ -132,57 +181,100 @@ pub(super) fn keep(backends: &mut Backends, ticket: u64, badge: u64, partway: Pa
                 );
             }
             Park::To(to @ (Place::Ram | Place::Spill)) => {
-                let mut to = to;
-                let kept = loop {
-                    match local.keep(badge, ticket, to) {
-                        Ok(()) => break Some(to),
-                        // The pool's memory was refused: the state spills.
-                        Err(why) if to == Place::Ram && local.spills() => {
-                            println!(
-                                "agent: job {ticket}'s answer did not fit the pool ({why:?}); it spills"
-                            );
-                            to = Place::Spill;
-                        }
-                        Err(why) => {
-                            println!(
-                                "agent: job {ticket}'s answer was not kept in {} ({why:?})",
-                                words(to)
-                            );
-                            break None;
-                        }
-                    }
-                };
-                if let Some(to) = kept {
+                if let Some(to) = keep_at(local, badge, ticket, to, bytes) {
                     backends.jobs.kept(ticket, to, bytes, at);
                     println!(
-                        "agent: job {ticket}'s answer is kept in {} ({bytes} bytes)",
-                        words(to)
+                        "agent: job {ticket}'s answer is kept in {} ({bytes} bytes) in {} ms",
+                        words(to),
+                        ms_since(began)
                     );
                 }
-                return;
+                break;
             }
-            Park::To(_) => return,
+            Park::To(_) => break,
+        }
+    }
+    backends.jobs.off_model(ms_since(began));
+}
+
+/// Keeps the script slot's state at `to`, or spills it if the pool cannot take
+/// it: where it went. A snapshot under `BIG_BYTES` would come from the heap's
+/// `brk`, whose refusal past the quota ends llm, so only one of its own mapping
+/// (MEM_COMMIT, whose refusal is an error) goes to the pool.
+fn keep_at(local: &mut Local, badge: u64, ticket: u64, to: Place, bytes: u64) -> Option<Place> {
+    let small = bytes < SMALLEST_POOLED;
+    let mut to = match to {
+        Place::Ram if small && local.spills() => Place::Spill,
+        Place::Ram if small => return None,
+        to => to,
+    };
+    loop {
+        match local.keep(badge, ticket, to) {
+            Ok(()) => return Some(to),
+            // The pool's memory was refused: the state spills.
+            Err(why) if to == Place::Ram && local.spills() => {
+                println!("agent: job {ticket}'s answer did not fit the pool ({why:?}); it spills");
+                to = Place::Spill;
+            }
+            Err(why) => {
+                println!(
+                    "agent: job {ticket}'s answer was not kept in {} ({why:?})",
+                    words(to)
+                );
+                return None;
+            }
         }
     }
 }
 
+/// The smallest state the pool takes: its keys and values are then
+/// `BIG_BYTES` or more (a file is its header, 4 bytes a token of at most
+/// `CONTEXT_CAP`, then its keys and values), their own MEM_COMMIT mapping.
+const SMALLEST_POOLED: u64 =
+    kabi::heap::BIG_BYTES as u64 + 4 * kabi::model::CONTEXT_CAP as u64 + 4096;
+
+/// Lets job `ticket`'s kept state go, scrubbed, and says so if its zeros fail.
+fn let_go(local: &mut Local, ticket: u64) {
+    if !local.let_go(ticket) {
+        println!(
+            "agent: job {ticket}'s spill file could not be scrubbed ({} left to zero)",
+            local.unscrubbed()
+        );
+    }
+}
+
+fn ms_since(began: u64) -> u64 {
+    sys::time_ns().saturating_sub(began) / 1_000_000
+}
+
 /// At every turn of llm's loop, before the script slot is warmed: lets go,
-/// scrubbed, the states whose jobs ended or that were kept too long, and says
-/// whether the slot holds an answer kept nowhere else, which warming it would
-/// lose.
+/// scrubbed, the states whose jobs ended or that were kept too long, and any
+/// the store holds for a job no longer kept; drops the answers whose jobs no
+/// longer wait or that are past 10 minutes; and says whether the slot holds an
+/// answer kept nowhere else, which warming it would lose.
 pub(super) fn slot_held(backends: &mut Backends) -> bool {
-    for (ticket, _) in backends.jobs.let_go(now().ms) {
-        backends.partways.remove(&ticket);
-        if let Some(Ok(local)) = &mut backends.local
-            && !local.let_go(ticket)
-        {
-            println!("agent: job {ticket}'s spill file could not be scrubbed");
+    let at = now().ms;
+    let gone = backends.jobs.let_go(at);
+    if let Some(Ok(local)) = &mut backends.local {
+        for (ticket, _) in &gone {
+            let_go(local, *ticket);
+        }
+        for ticket in local.kept_states() {
+            if backends.jobs.kept_at(ticket).is_none() {
+                let_go(local, ticket);
+            }
         }
     }
     let jobs = &backends.jobs;
-    backends
-        .partways
-        .retain(|ticket, _| jobs.job(*ticket).is_some_and(|job| job.queued.is_some()));
+    backends.partways.retain(|ticket, _| {
+        let expired = jobs.expired(*ticket, at);
+        if expired && jobs.waits(*ticket) {
+            println!(
+                "agent: job {ticket}'s answer was kept 10 minutes; it starts again from its prompt"
+            );
+        }
+        jobs.waits(*ticket) && !expired
+    });
     backends
         .partways
         .keys()

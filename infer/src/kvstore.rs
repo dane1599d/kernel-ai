@@ -21,8 +21,9 @@ use alloc::vec::Vec;
 
 /// The pool's ceiling (ADR 0013 question 4): 512 MiB.
 pub const MAX_POOL_BYTES: u64 = 512 << 20;
-/// Bytes a spill reads or writes at a time.
-const STEP: usize = 64 << 10;
+#[path = "kvstore_spill.rs"]
+mod spill;
+pub use spill::{TABLE_MIN, table_room};
 
 /// The pool for `free_after_load` bytes of memory free once the model is in:
 /// all of it up to [`MAX_POOL_BYTES`] (the plan's default for small machines).
@@ -43,12 +44,15 @@ pub enum Place {
 /// Raw bytes a spill file goes to: the `kai-cache` region in the OS, a buffer
 /// in the tests. Each call is whole or fails, and moves whole blocks at a
 /// block's offset: the store aligns every file to [`Region::block`] and pads
-/// its last block.
+/// its last block. Its start holds the table of its files ([`table_room`]).
 pub trait Region {
-    /// The bytes every offset and length is a multiple of: a sector for a
-    /// disk. It divides 64 KiB, the most the store moves at once.
+    /// The bytes every offset and length is a multiple of: the disk's block.
     fn block(&self) -> u64 {
         1
+    }
+    /// The most bytes one call moves: whole blocks.
+    fn step(&self) -> usize {
+        64 << 10
     }
     /// Its bytes.
     fn size(&self) -> u64;
@@ -116,18 +120,33 @@ pub struct KvStore<R: Region> {
     budget: u64,
     ram: BTreeMap<u64, Snapshot>,
     spills: BTreeMap<u64, Extent>,
+    /// Files let go whose zeros have not taken: still in the table.
+    dirty: Vec<Extent>,
     region: Option<R>,
 }
 
 impl<R: Region> KvStore<R> {
-    /// A store with a pool of `budget` bytes, spilling to `region` if any.
+    /// A store with a pool of `budget` bytes, spilling to `region` if any: one
+    /// whose step is not whole blocks, or with no room past its table, is
+    /// none. Every file a store before it left there is zeroed first.
     pub fn new(budget: u64, region: Option<R>) -> Self {
-        Self {
+        let mut store = Self {
             budget,
             ram: BTreeMap::new(),
             spills: BTreeMap::new(),
-            region,
-        }
+            dirty: Vec::new(),
+            region: region.filter(spill::usable),
+        };
+        store.open_region();
+        store
+    }
+
+    /// The requests it keeps a state for, in the pool or spilled.
+    pub fn kept(&self) -> Vec<u64> {
+        let mut kept: Vec<u64> = self.ram.keys().chain(self.spills.keys()).copied().collect();
+        kept.sort_unstable();
+        kept.dedup();
+        kept
     }
 
     /// Whether it has a region to spill to.
@@ -205,6 +224,7 @@ impl<R: Region> KvStore<R> {
                     .snapshot_slot(key, &mut snapshot)
                     .map_err(|_| Unkept::Failed)?;
                 if self.ram_bytes() + snapshot.bytes() as u64 > self.budget {
+                    snapshot.wipe();
                     return Err(Unkept::PoolFull);
                 }
                 self.ram.insert(request, snapshot);
@@ -219,10 +239,10 @@ impl<R: Region> KvStore<R> {
 
     /// Moves `request`'s RAM snapshot to `to`: [`Place::Spill`], the same file
     /// written from the snapshot, or [`Place::Cold`]. Its pool bytes come back
-    /// either way; a spill that fails leaves it cold.
+    /// either way, and the snapshot is wiped; a spill that fails leaves it cold.
     pub fn demote(&mut self, request: u64, to: Place) -> Result<(), Unkept> {
-        let snapshot = self.ram.remove(&request).ok_or(Unkept::Elsewhere)?;
-        match to {
+        let mut snapshot = self.ram.remove(&request).ok_or(Unkept::Elsewhere)?;
+        let moved = match to {
             Place::Spill => {
                 let len = segments::snapshot_file_bytes(&snapshot) as u64;
                 self.spill(request, len, |out| {
@@ -230,7 +250,9 @@ impl<R: Region> KvStore<R> {
                 })
             }
             _ => Ok(()),
-        }
+        };
+        snapshot.wipe();
+        moved
     }
 
     /// Brings `request`'s state back into the engine's slot in use for a prompt
@@ -258,134 +280,16 @@ impl<R: Region> KvStore<R> {
         back
     }
 
-    /// Fills the engine's slot in use from the spill file at `extent`.
-    fn read_back(
-        &mut self,
-        engine: &mut Engine<'_>,
-        key: &Key,
-        extent: Extent,
-        turns: &[Turn<'_>],
-    ) -> Result<usize, Refused> {
-        let Some(region) = self.region.as_mut() else {
-            return Err(Refused::Short);
-        };
-        // Whole steps of blocks are read, and handed out as the engine asks.
-        let end = extent.at + extent.room;
-        let mut at = extent.at;
-        let mut chunk: Vec<u8> = Vec::new();
-        let mut used = 0;
-        engine.restore_slot(key, turns, &mut |out| {
-            let mut done = 0;
-            while done < out.len() {
-                if used == chunk.len() {
-                    let step = (end - at).min(STEP as u64) as usize;
-                    chunk.resize(step, 0);
-                    if step == 0 || !region.read_at(at, &mut chunk) {
-                        return false;
-                    }
-                    (at, used) = (at + step as u64, 0);
-                }
-                let take = (out.len() - done).min(chunk.len() - used);
-                out[done..done + take].copy_from_slice(&chunk[used..used + take]);
-                (done, used) = (done + take, used + take);
-            }
-            true
-        })
-    }
-
-    /// Forgets whatever is kept for `request`, so that it is really gone: a
-    /// snapshot's buffers are zeroed before they are given back, and a spill
-    /// file's blocks are overwritten with zeros and made durable (ADR 0013
-    /// section 3, forgetting really forgets). False if the region failed to
-    /// take the zeros; the room is let go either way.
-    pub fn forget(&mut self, request: u64) -> bool {
-        if let Some(mut snapshot) = self.ram.remove(&request) {
-            snapshot.wipe();
-        }
-        let Some(extent) = self.spills.remove(&request) else {
-            return true;
-        };
-        let Some(region) = self.region.as_mut() else {
-            return false;
-        };
-        let zeros = alloc::vec![0u8; STEP];
-        let end = extent.at + extent.room;
-        let mut at = extent.at;
-        let mut ok = true;
-        while ok && at < end {
-            let step = (end - at).min(STEP as u64) as usize;
-            ok = region.write_at(at, &zeros[..step]);
-            at += step as u64;
-        }
-        ok && region.flush()
-    }
-
     /// The region, for the tests that a forgotten spill is scrubbed.
     #[cfg(test)]
     pub(crate) fn region_mut(&mut self) -> Option<&mut R> {
         self.region.as_mut()
     }
 
-    /// Writes a file of `len` bytes for `request`, from `write`, into the first
-    /// room in the region that fits it, and makes it durable.
-    fn spill(
-        &mut self,
-        request: u64,
-        len: u64,
-        write: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) -> bool,
-    ) -> Result<(), Unkept> {
-        let block = self.region.as_ref().map_or(1, Region::block);
-        if block == 0 || !(STEP as u64).is_multiple_of(block) {
-            return Err(Unkept::NoRoom);
-        }
-        let room = len.div_ceil(block) * block;
-        let at = self.room(room).ok_or(Unkept::NoRoom)?;
-        let region = self.region.as_mut().ok_or(Unkept::NoRoom)?;
-        let end = at + room;
-        let mut next = at;
-        let mut pending: Vec<u8> = Vec::with_capacity(STEP);
-        let put = |bytes: &[u8], region: &mut R, next: &mut u64| {
-            let fits = *next + bytes.len() as u64 <= end;
-            let written = fits && region.write_at(*next, bytes);
-            *next += bytes.len() as u64;
-            written
-        };
-        // Whole steps go out as they fill, so every write is whole blocks.
-        let wrote = write(&mut |bytes| {
-            pending.extend_from_slice(bytes);
-            let mut ok = true;
-            while ok && pending.len() >= STEP {
-                ok = put(&pending[..STEP], region, &mut next);
-                pending.drain(..STEP);
-            }
-            ok
-        });
-        // The last block is padded with zeros, which a restore never reads as file.
-        pending.resize(pending.len().div_ceil(block as usize) * block as usize, 0);
-        let ok = wrote
-            && (pending.is_empty() || put(&pending, region, &mut next))
-            && next == end
-            && region.flush();
-        if !ok {
-            return Err(Unkept::Failed);
-        }
-        self.spills.insert(request, Extent { at, room });
-        Ok(())
-    }
-
-    /// The lowest offset with `len` free bytes in the region: extents start at
-    /// whole blocks, since each takes whole blocks from one.
-    fn room(&self, len: u64) -> Option<u64> {
-        let size = self.region.as_ref()?.size();
-        let mut taken: Vec<Extent> = self.spills.values().copied().collect();
-        taken.sort_by_key(|e| e.at);
-        let mut at = 0;
-        for e in taken {
-            if e.at.saturating_sub(at) >= len {
-                return Some(at);
-            }
-            at = at.max(e.at + e.room);
-        }
-        (size.saturating_sub(at) >= len).then_some(at)
+    /// The region back, for the tests that a store opened over it again
+    /// zeroes what this one left.
+    #[cfg(test)]
+    pub(crate) fn into_region(self) -> Option<R> {
+        self.region
     }
 }

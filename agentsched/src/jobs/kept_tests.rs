@@ -161,3 +161,61 @@ fn a_state_is_let_go_when_its_job_ends_or_after_ten_minutes() {
     assert_eq!(jobs.let_go(KEPT_MS + 2_000), []);
     assert_eq!(jobs.let_go(2 * KEPT_MS + 1_000), [(waits, Place::Ram)]);
 }
+
+/// Past KEPT_MS a job whose answer gave way may not carry on from anywhere,
+/// its slot alone included: its age runs from the first give-way, a later
+/// give-way or keeping does not start it again, and only a run from its prompt
+/// does.
+#[test]
+fn past_ten_minutes_an_answer_held_only_in_its_slot_starts_again() {
+    let mut jobs = jobs(0);
+    let t = start(&mut jobs, GOALS);
+    jobs.gave_way(t, 0);
+    assert!(!jobs.expired(t, KEPT_MS - 1));
+    jobs.gave_way(t, 300_000);
+    park(&mut jobs, t, 1, 400_000);
+    assert!(jobs.expired(t, KEPT_MS));
+    assert_eq!(jobs.let_go(KEPT_MS), [(t, Place::Spill)]);
+    // Still expired after the let-go: nothing starts its age again but a run
+    // from its prompt.
+    jobs.gave_way(t, KEPT_MS + 1);
+    assert!(jobs.expired(t, KEPT_MS + 1));
+    jobs.from_prompt(t);
+    jobs.gave_way(t, KEPT_MS + 2);
+    assert!(!jobs.expired(t, KEPT_MS + 3));
+}
+
+/// A job that ended is never spilled to make room: its snapshot is let go,
+/// and a live one's gives way instead.
+#[test]
+fn a_dead_jobs_snapshot_is_let_go_not_spilled() {
+    let mut jobs = jobs(100);
+    let dead = start(&mut jobs, GOALS);
+    let live = start(&mut jobs, GOALS);
+    let coming = start(&mut jobs, GOALS);
+    park(&mut jobs, dead, 40, 0);
+    park(&mut jobs, live, 40, 1);
+    stop(&mut jobs, GOALS, dead);
+    assert_eq!(
+        jobs.park(coming, 40 * MIB),
+        Park::Demote {
+            ticket: live,
+            to: Place::Spill
+        }
+    );
+    assert_eq!(jobs.let_go(2), [(dead, Place::Ram)]);
+}
+
+/// Moving a state in or out is not the job's model work: it does not count
+/// toward its time per request.
+#[test]
+fn time_off_the_model_is_not_run_time() {
+    let mut jobs = jobs(0);
+    let t = start(&mut jobs, GOALS);
+    let at = |ms| Now { ms, day: 1 };
+    assert_eq!(jobs.next_job(at(1_000)).map(|(t, _)| t), Some(t));
+    jobs.off_model(700);
+    jobs.off_model(300);
+    jobs.ran(t, 1, at(11_000), None);
+    assert_eq!(jobs.job(t).map(|job| job.ran_ms), Some(9_000));
+}

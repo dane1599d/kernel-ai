@@ -9,7 +9,11 @@
 //! **The spill region** is `kai-cache`'s past the two slot regions
 //! (`kabi::model::KV_SPILL_REGION`, the founder's choice of 2026-11-06), through
 //! MODEL_KV_LOAD and MODEL_KV_SAVE. Its size is found once, by reading: the
-//! kernel refuses an offset past its end.
+//! kernel refuses an offset past its end. Every write is whole blocks of
+//! [`SPILL_BLOCK`], which a disk of 512-byte sectors and one of 4 KiB blocks
+//! both take whole, and every call moves up to `KV_IO_BYTES`, one request to
+//! the disk (S13-1 measured it 28-30% faster than 64 KiB). Opening the store
+//! zeroes any file a run of llm before this one left (`infer::kvstore`).
 
 use super::{Local, SLOTS};
 use agentsched::Place;
@@ -17,14 +21,20 @@ use alloc::vec;
 use alloc::vec::Vec;
 use infer::kvstore::{KvStore, Region, Unkept, request_key};
 use infer::segments::Refused;
-use kabi::model::{KV_SECTOR, KV_SPILL_REGION};
+use kabi::model::{KV_IO_BYTES, KV_SECTOR, KV_SPILL_REGION};
 use llmproto::chat;
 use user::sys;
+use zeroize::Zeroize;
+
+/// What every spill write is whole blocks of: 4 KiB, a whole block of a 4Kn
+/// disk and eight sectors of a 512-byte one. The kernel refuses a write of part
+/// of a block.
+pub const SPILL_BLOCK: u64 = 4096;
 
 /// The `kai-cache` spill region.
 pub struct Spill {
     size: u64,
-    /// The last sector written, to write again with the flush.
+    /// The last block written, to write again with the flush: wiped once it is.
     last: Option<(u64, Vec<u8>)>,
 }
 
@@ -54,7 +64,7 @@ impl Spill {
             }
         }
         Some(Self {
-            size: high,
+            size: high / SPILL_BLOCK * SPILL_BLOCK,
             last: None,
         })
     }
@@ -62,7 +72,11 @@ impl Spill {
 
 impl Region for Spill {
     fn block(&self) -> u64 {
-        KV_SECTOR
+        SPILL_BLOCK
+    }
+
+    fn step(&self) -> usize {
+        KV_IO_BYTES as usize
     }
 
     fn size(&self) -> u64 {
@@ -75,17 +89,26 @@ impl Region for Spill {
 
     fn write_at(&mut self, at: u64, bytes: &[u8]) -> bool {
         let sent = sys::model_kv_save(KV_SPILL_REGION, at, bytes, false).is_ok();
-        if sent && bytes.len() >= KV_SECTOR as usize {
-            let tail = &bytes[bytes.len() - KV_SECTOR as usize..];
-            self.last = Some((at + (bytes.len() as u64 - KV_SECTOR), tail.to_vec()));
+        let block = SPILL_BLOCK as usize;
+        if sent && bytes.len() >= block {
+            if let Some((_, mut old)) = self.last.take() {
+                old.zeroize();
+            }
+            let tail = &bytes[bytes.len() - block..];
+            self.last = Some((at + (bytes.len() - block) as u64, tail.to_vec()));
         }
         sent
     }
 
-    /// The kernel flushes with a write: the last sector goes again, flushed.
+    /// The kernel flushes with a write: the last block goes again, flushed,
+    /// and its copy is wiped.
     fn flush(&mut self) -> bool {
         match self.last.take() {
-            Some((at, sector)) => sys::model_kv_save(KV_SPILL_REGION, at, &sector, true).is_ok(),
+            Some((at, mut block)) => {
+                let flushed = sys::model_kv_save(KV_SPILL_REGION, at, &block, true).is_ok();
+                block.zeroize();
+                flushed
+            }
             None => true,
         }
     }
@@ -156,6 +179,16 @@ impl Local {
     /// Whether a spill region was found.
     pub fn spills(&self) -> bool {
         self.kept.has_region()
+    }
+
+    /// The jobs whose states the store holds, in the pool or spilled.
+    pub fn kept_states(&self) -> Vec<u64> {
+        self.kept.kept()
+    }
+
+    /// Spill files let go whose zeros have not taken yet.
+    pub fn unscrubbed(&self) -> usize {
+        self.kept.unscrubbed()
     }
 }
 
