@@ -353,7 +353,8 @@ pub enum Request {
     #[n(34)]
     MemoryRoot,
     /// On a `Dir` in the `memory` volume: removes for good the one trashed
-    /// item `id` ([`TrashItem::id`]) from beneath it, then drops every
+    /// file `id` ([`TrashItem::id`]; a folder is Invalid, as a purge takes only
+    /// the item's own object) from beneath it, then drops every
     /// snapshot of the volume that holds that item's object, as
     /// [`Request::Purge`] does, in one commit; [`Reply::Emptied`] counts the
     /// snapshots. The rest of the trash is left as it is, so other forgotten

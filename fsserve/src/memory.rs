@@ -112,9 +112,9 @@ impl<D: BlockDev> Server<D> {
         }
     }
 
-    /// [`Request::TrashDrop`]: trashed item `id` from beneath `target`'s `Dir`
+    /// [`Request::TrashDrop`]: trashed file `id` from beneath `target`'s `Dir`
     /// removed for good, then the snapshots of `memory` holding its object
-    /// dropped, how many in [`Reply::Emptied`]. One commit, made by the
+    /// dropped, how many in [`Reply::Emptied`]. A trashed folder is Invalid. One commit, made by the
     /// caller's answer; a failure drops both.
     pub(crate) fn trash_drop(
         &mut self,
@@ -131,6 +131,11 @@ impl<D: BlockDev> Server<D> {
             .into_iter()
             .find(|(item, _)| item.folder == id)
             .ok_or(Error::NotFound)?;
+        // A record is one file; purge takes only the item's own object, so a
+        // folder, whose contents other snapshots may hold, is refused.
+        if self.fs().stat(item.ino).map_err(error)?.kind != kaifs::FileType::File {
+            return Err(Error::Invalid);
+        }
         self.drop_slot(item.folder, true)?;
         let count = self.fs().purge(item.ino).map_err(error)?;
         Ok(Reply::Emptied {

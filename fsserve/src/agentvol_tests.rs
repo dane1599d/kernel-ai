@@ -488,6 +488,18 @@ fn a_trash_drop_takes_one_forgotten_memory_and_its_snapshots_alone() {
     }
     assert_eq!(trashed(&mut c, root), items);
     assert_eq!(trashed(&mut c, HOME_USER), home_items);
+    // A trashed folder is refused: a purge takes only the item's own object.
+    let trash_sub = Request::Trash { name: "sub".into() };
+    assert_eq!(shell(&mut c, root, trash_sub), Reply::Done);
+    let folder = trashed(&mut c, root);
+    let (path, sub_id) = folder.last().unwrap().clone();
+    assert_eq!(path, "sub");
+    let reply = shell(&mut c, root, take(sub_id));
+    assert_eq!(reply, Reply::Failed(Error::Invalid));
+    assert_eq!(trashed(&mut c, root), folder);
+    let restore = Request::TrashRestore { path: "sub".into() };
+    assert_eq!(shell(&mut c, root, restore), Reply::Done);
+    assert_eq!(trashed(&mut c, root), items);
 
     // `a` goes, with the two snapshots that hold it, in one commit.
     let memory = snapshot_ids(&mut c, MEMORY.into());
