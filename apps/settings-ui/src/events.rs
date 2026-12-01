@@ -43,6 +43,15 @@ pub fn on_ui(settings: &Settings, view: &mut View, e: &UiEvent) -> (bool, Option
             (true, None)
         }
         UiEvent::Pressed(THEME) => (false, Some(settings.next_theme())),
+        // Turning the memories' page asks the system nothing.
+        UiEvent::Pressed(MEMORY_NEXT) => {
+            view.memory_page += 1;
+            (true, None)
+        }
+        UiEvent::Pressed(MEMORY_PREVIOUS) => {
+            view.memory_page = view.memory_page.saturating_sub(1);
+            (true, None)
+        }
         // The words typed for a Change, kept for the next draw.
         UiEvent::Changed(MEMORY_WORDS, Value::Text(text)) => {
             view.memory_words = text.clone();

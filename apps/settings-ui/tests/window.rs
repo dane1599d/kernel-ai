@@ -574,11 +574,14 @@ fn the_agents_view_of_every_settings_page_is_whole_and_fits_300_tokens() {
     }
 }
 
-/// With more memories than the window holds, every row drawn is inside the
-/// window, the rest are counted, and nothing off the window takes focus.
+/// With more memories than the window holds, each page's rows are inside
+/// the window, the paging line says which they are, and nothing off the
+/// window is built to take focus.
 #[test]
-fn twenty_memories_show_the_rows_that_fit_and_count_the_rest() {
-    use comp_settings_ui::{MEMORY_FORGET, MEMORY_ROWS_SHOWN, MORE_MEMORIES};
+fn twenty_memories_show_seven_a_page_every_page_inside_the_window() {
+    use comp_settings_ui::{
+        MEMORY_FORGET, MEMORY_NEXT, MEMORY_PREVIOUS, MEMORY_ROWS_SHOWN, MORE_MEMORIES,
+    };
     let s = Settings {
         memories: (1..=20)
             .map(|id| comp_settings::MemoryLine {
@@ -589,34 +592,42 @@ fn twenty_memories_show_the_rows_that_fit_and_count_the_rest() {
         ..settings()
     };
     let at = Page::ALL.iter().position(|p| *p == Page::Memories).unwrap();
+    for (page, shown, rows) in [
+        (0, "1-7 of 20", 7),
+        (1, "8-14 of 20", 7),
+        (2, "15-20 of 20", 6),
+    ] {
+        let mut view = View::page(at);
+        view.memory_page = page;
+        let tree = build(&s, &mut view);
+        let mut w = Window::new("Settings", SIZE.0, SIZE.1);
+        for e in &tree {
+            w.put(e.id, e.parent, e.layout, e.widget.clone()).unwrap();
+        }
+        let f = w.commit(&FixedAdvance);
+        for n in &f.a11y {
+            let b = n.bounds;
+            assert!(
+                b.x + b.w <= i32::from(SIZE.0) && b.y + b.h <= i32::from(SIZE.1),
+                "page {page}: {} {:?} is off the window",
+                n.id,
+                n.name
+            );
+        }
+        let has = |id| tree.iter().any(|e| e.id == id);
+        let forgets = tree
+            .iter()
+            .filter(|e| (MEMORY_FORGET..MEMORY_FORGET + 1000).contains(&e.id))
+            .count();
+        assert!(forgets == rows && rows <= MEMORY_ROWS_SHOWN, "page {page}");
+        let line = f.a11y.iter().find(|n| n.id == MORE_MEMORIES).unwrap();
+        assert_eq!(line.name, shown);
+        assert_eq!(has(MEMORY_PREVIOUS), page > 0, "page {page}");
+        assert_eq!(has(MEMORY_NEXT), page < 2, "page {page}");
+    }
+    // A page past the last, after memories went, shows the last.
     let mut view = View::page(at);
-    let tree = build(&s, &mut view);
-    let mut w = Window::new("Settings", SIZE.0, SIZE.1);
-    for e in &tree {
-        w.put(e.id, e.parent, e.layout, e.widget.clone()).unwrap();
-    }
-    let f = w.commit(&FixedAdvance);
-    for n in &f.a11y {
-        let b = n.bounds;
-        assert!(
-            b.y + b.h <= i32::from(SIZE.1),
-            "{} {:?} is off the window",
-            n.id,
-            n.name
-        );
-    }
-    let forgets = tree
-        .iter()
-        .filter(|e| (MEMORY_FORGET..MEMORY_FORGET + 1000).contains(&e.id))
-        .count();
-    assert_eq!(forgets, MEMORY_ROWS_SHOWN);
-    let more = f
-        .a11y
-        .iter()
-        .find(|n| n.id == MORE_MEMORIES)
-        .expect("a more line");
-    assert_eq!(
-        more.name,
-        format!("{} more not shown", 20 - MEMORY_ROWS_SHOWN)
-    );
+    view.memory_page = 9;
+    build(&s, &mut view);
+    assert_eq!(view.memory_page, 2);
 }

@@ -97,6 +97,9 @@ pub const MEMORY_WORDS: NodeId = 52;
 pub const FORGET_ALL: NodeId = 53;
 pub const NO_MEMORIES: NodeId = 54;
 pub const MORE_MEMORIES: NodeId = 55;
+pub const MEMORY_PAGES: NodeId = 56;
+pub const MEMORY_PREVIOUS: NodeId = 57;
+pub const MEMORY_NEXT: NodeId = 58;
 pub const MEMORY: NodeId = 15_000;
 pub const MEMORY_TEXT: NodeId = 16_000;
 pub const MEMORY_EDIT: NodeId = 17_000;
@@ -124,6 +127,8 @@ pub struct View {
     pub(crate) touched: Option<NodeId>,
     /// The words typed on "What Kernel AI remembers", for a Change.
     pub(crate) memory_words: String,
+    /// The page of memories shown, from 0.
+    pub memory_page: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
