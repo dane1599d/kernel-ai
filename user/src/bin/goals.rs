@@ -137,10 +137,12 @@ fn run() -> i32 {
         // goalcore sees the goal as active with a step in flight.
         for goal in core::mem::take(&mut agent.steps.carded) {
             if let Some(goal) = agent.goals.get(goal) {
-                post_line(&format!(
+                let line = format!(
                     "Goal '{}' is waiting for you: its next step is on your card",
                     goal.text
-                ));
+                );
+                println!("goals: {line}");
+                post_line(&line);
             }
         }
         // How the agent stands, for the panel's header, when it changed.
