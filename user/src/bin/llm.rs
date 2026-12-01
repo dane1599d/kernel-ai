@@ -268,7 +268,13 @@ fn main() -> i32 {
                 came
             }
             Some(local) if cold && !held => {
-                let came = warm(local, warm_lang, &mut request, &mut caller);
+                // The Rhai prompt comes back from its saved file when there is
+                // one (an agent's job took the slot), else it is prefilled.
+                let saved = !save_script && warm_lang == Lang::Rhai;
+                let came = match saved && local.restore_slot(local::SLOTS.script) {
+                    true => None,
+                    false => warm(local, warm_lang, &mut request, &mut caller),
+                };
                 cold = came.is_some();
                 // The saved prefix is the Rhai prompt's.
                 if !cold && warm_lang == Lang::Rhai && core::mem::take(&mut save_script) {

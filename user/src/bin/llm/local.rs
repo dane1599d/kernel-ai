@@ -347,27 +347,35 @@ impl Local {
     /// prompt came back; a slot that did not is left to the idle warm-up, and
     /// saved after it.
     pub fn restore(&mut self) -> (bool, bool) {
-        let mut restored = [false; 2];
-        for (i, slot) in [SLOTS.act, SLOTS.script].into_iter().enumerate() {
-            let started = sys::time_ns();
-            let key = self.kv_key(slot);
-            self.engine.use_slot(slot);
-            let mut input = crate::kvfile::reader(slot as u64);
-            let got = match slot == SLOTS.act {
-                true => local::act::restore(&mut self.engine, &self.history, &key, &mut input),
-                false => local::restore(&mut self.engine, &key, &mut input),
-            };
-            let ms = (sys::time_ns() - started) / 1_000_000;
-            match got {
-                Ok(n) => println!("local: KV slot {slot} restored, {n} positions, in {ms} ms"),
-                Err(why) => println!("local: KV slot {slot} not restored ({why:?}) in {ms} ms"),
-            }
-            restored[i] = got.is_ok();
-            if slot == SLOTS.act && got.is_ok() {
-                self.act_written = Some(self.engine.cached_len());
-            }
+        (
+            self.restore_slot(SLOTS.act),
+            self.restore_slot(SLOTS.script),
+        )
+    }
+
+    /// Fills KV slot `slot` from its `kai-kv 1` file, logging it: whether it
+    /// came back. The files hold the prefixes alone, never a conversation, and
+    /// `restore_slot`'s checks refuse a file of another model, pack or prompt.
+    /// Also how the script prompt comes back after an agent's job took its
+    /// slot: a read of about 0.4 s, not a prefill of about 40 s (S13-1).
+    pub fn restore_slot(&mut self, slot: usize) -> bool {
+        let started = sys::time_ns();
+        let key = self.kv_key(slot);
+        self.engine.use_slot(slot);
+        let mut input = crate::kvfile::reader(slot as u64);
+        let got = match slot == SLOTS.act {
+            true => local::act::restore(&mut self.engine, &self.history, &key, &mut input),
+            false => local::restore(&mut self.engine, &key, &mut input),
+        };
+        let ms = (sys::time_ns() - started) / 1_000_000;
+        match got {
+            Ok(n) => println!("local: KV slot {slot} restored, {n} positions, in {ms} ms"),
+            Err(why) => println!("local: KV slot {slot} not restored ({why:?}) in {ms} ms"),
         }
-        (restored[0], restored[1])
+        if slot == SLOTS.act && got.is_ok() {
+            self.act_written = Some(self.engine.cached_len());
+        }
+        got.is_ok()
     }
 
     /// **Interim** (S10-3): writes KV slot `slot` as its `kai-kv 1` file, logging
