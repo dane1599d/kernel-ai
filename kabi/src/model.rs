@@ -314,8 +314,57 @@ pub fn shape(text: &str) -> alloc::string::String {
     out
 }
 
+/// The test words a boot's command line hands `llm`, as `llm.<name>=<ms>`:
+/// `cold_ms` (`desk-warming`: llm says it is not warm for that long) and
+/// `agent_quantum_ms` (`agent-preempt`: each token of an agent's answer waits that
+/// long).
+pub const LLM_TEST_WORDS: [&str; 2] = ["cold_ms", "agent_quantum_ms"];
+
+/// What `llm` is given of `cmdline`'s [`LLM_TEST_WORDS`], each name and its
+/// milliseconds: none unless `test_boot`, so a person's boot command line can
+/// neither hold the panel back nor slow an agent. A word whose value is not a
+/// number is left out.
+pub fn llm_test_words(cmdline: &str, test_boot: bool) -> Vec<(&'static str, u64)> {
+    if !test_boot {
+        return Vec::new();
+    }
+    LLM_TEST_WORDS
+        .into_iter()
+        .filter_map(|name| {
+            cmdline.split_whitespace().find_map(|word| {
+                let ms = word
+                    .strip_prefix("llm.")?
+                    .strip_prefix(name)?
+                    .strip_prefix('=')?;
+                Some((name, ms.parse().ok()?))
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn llm_test_words_are_a_test_boots_alone() {
+        let line = "test=agent-preempt llm.agent_quantum_ms=1000 llm.cold_ms=20000";
+        assert_eq!(
+            super::llm_test_words(line, true),
+            [("cold_ms", 20_000), ("agent_quantum_ms", 1_000)]
+        );
+        // A person's boot: the same words do nothing.
+        let plain = "llm.agent_quantum_ms=1000 llm.cold_ms=20000";
+        assert!(super::llm_test_words(plain, false).is_empty());
+        for odd in [
+            "llm.agent_quantum_ms=",
+            "llm.agent_quantum_ms=1s",
+            "llm.agent_quantum_msx=5",
+            "agent_quantum_ms=5",
+            "llm.agent_quantum_ms 5",
+        ] {
+            assert!(super::llm_test_words(odd, true).is_empty(), "{odd:?}");
+        }
+    }
+
     #[test]
     fn a_switch_names_its_model_by_a_whole_lowercase_sha256() {
         let sha = "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597";

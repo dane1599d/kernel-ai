@@ -107,25 +107,13 @@ pub fn plan_line() -> String {
             false => log!("llm: no room for model_sha256= beside the server's arguments"),
         }
     }
-    // A test boot's `llm.cold_ms=N` (founder test 2's `desk-warming` case):
-    // llm says it is not warm for N ms after it starts. `llm.agent_quantum_ms=N`
-    // (`agent-preempt`): each token of an agent's answer waits N ms. Only a
-    // test boot's count: a person's boot command line cannot hold the panel
-    // back, or slow an agent.
-    for name in ["cold_ms", "agent_quantum_ms"] {
-        let ms = crate::cmdline()
-            .split_whitespace()
-            .find_map(|w| {
-                w.strip_prefix("llm.")?
-                    .strip_prefix(name)?
-                    .strip_prefix('=')
-            })
-            .filter(|ms| crate::test_boot() && ms.parse::<u64>().is_ok());
-        if let Some(ms) = ms {
-            let word = format!(" {name}={ms}");
-            if passed.len() + word.len() + RESTART_ROOM <= kabi::MAX_ARGS {
-                passed.push_str(&word);
-            }
+    // A test boot's `llm.cold_ms=N` (founder test 2's `desk-warming` case) and
+    // `llm.agent_quantum_ms=N` (`agent-preempt`); a person's boot passes neither
+    // (`kabi::model::llm_test_words`).
+    for (name, ms) in kabi::model::llm_test_words(crate::cmdline(), crate::test_boot()) {
+        let word = format!(" {name}={ms}");
+        if passed.len() + word.len() + RESTART_ROOM <= kabi::MAX_ARGS {
+            passed.push_str(&word);
         }
     }
     line.push_str(&passed);
