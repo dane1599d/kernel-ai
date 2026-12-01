@@ -564,3 +564,64 @@ fn a_new_run_of_an_agent_ends_the_old_runs_jobs() {
     );
     assert!(reply.starts_with("ok "), "{reply}");
 }
+
+/// F3: a job's time per request counts over all its runs, so one that gave way
+/// to the person and carried on is not given 120 s again each time. Once it has
+/// run [`REQUEST_MS`], it ends in the ADR's words, by name.
+#[test]
+fn a_jobs_time_counts_over_its_runs_and_ends_it_by_name() {
+    let mut jobs = jobs();
+    let t = ticket(&start(&mut jobs, GOALS, "agent-start ask what is due"));
+    let at = |ms| Now { ms, day: 1 };
+    assert_eq!(jobs.next_job(at(1_000)).map(|(t, _)| t), Some(t));
+    assert_eq!(jobs.time_left_ms(t), REQUEST_MS);
+    jobs.ran(t, 10, at(91_000), None);
+    assert_eq!(jobs.job(t).map(|job| job.ran_ms), Some(90_000));
+    assert_eq!(jobs.time_left_ms(t), 30_000);
+    // The person's request took 50 s: no time of the job's.
+    assert_eq!(jobs.next_job(at(141_000)).map(|(t, _)| t), Some(t));
+    jobs.ran(t, 10, at(161_000), None);
+    assert_eq!(jobs.time_left_ms(t), 10_000);
+    assert_eq!(jobs.next_job(at(200_000)).map(|(t, _)| t), Some(t));
+    jobs.ran(t, 10, at(210_000), None);
+    assert_eq!(jobs.time_left_ms(t), 0);
+    assert!(jobs.next_job(at(211_000)).is_none());
+    let take = jobs.handle(by(GOALS), Command::Take(t), 0, 0, at(211_000));
+    assert_eq!(
+        take,
+        "used 30 ended Timed out: the request from goals ran over 120 s"
+    );
+    // A run under the time carries on.
+    let t = ticket(&start(&mut jobs, GOALS, "agent-start ask again"));
+    assert_eq!(jobs.next_job(at(300_000)).map(|(t, _)| t), Some(t));
+    jobs.ran(t, 1, at(419_999), None);
+    assert_eq!(jobs.next_job(at(420_000)).map(|(t, _)| t), Some(t));
+}
+
+/// F3: a job that starts again from its prompt each time the person's request
+/// stops it (an `act`, or an `ask` whose slot was taken) keeps none of what it
+/// ran: a run every 25 s, stopped ten times, still finishes, as it does alone.
+/// The day's tokens count every run.
+#[test]
+fn a_job_preempted_again_and_again_still_finishes() {
+    let mut jobs = jobs();
+    budget(&mut jobs, 10_000);
+    let t = ticket(&start(&mut jobs, GOALS, "agent-start act {}"));
+    let at = |ms| Now { ms, day: 1 };
+    for run in 0..10 {
+        let began = run * 30_000;
+        assert_eq!(
+            jobs.next_job(at(began)).map(|(t, _)| t),
+            Some(t),
+            "run {run}"
+        );
+        jobs.from_prompt(t);
+        assert_eq!(jobs.time_left_ms(t), REQUEST_MS, "run {run}");
+        jobs.ran(t, 10, at(began + 25_000), None);
+    }
+    assert_eq!(jobs.next_job(at(300_000)).map(|(t, _)| t), Some(t));
+    jobs.from_prompt(t);
+    jobs.ran(t, 10, at(330_000), Some("ok done".to_string()));
+    let take = jobs.handle(by(GOALS), Command::Take(t), 0, 0, at(330_000));
+    assert_eq!(take, "used 110 ok done");
+}

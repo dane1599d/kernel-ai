@@ -78,10 +78,13 @@ const LOCAL_STACK_PAGES: u64 = 64;
 /// own; control characters are refused as well.
 pub fn plan_line() -> String {
     let model = crate::model::get().is_some() || crate::model::fill::pending();
+    // The pool's pages (F4) are a ceiling beside the engine's, and llm is told
+    // them, as `pool_mib=`, so it never keeps more in RAM than it may commit.
+    let pool = crate::model::pool_pages();
     let mut line = match model {
         true => format!(
             "llm caps=serve+net+model+threads netdest=llm burst_ms=10000 pages={} stack_pages={LOCAL_STACK_PAGES}",
-            crate::model::holder_pages() + LOCAL_STACK_PAGES
+            crate::model::holder_pages() + pool + LOCAL_STACK_PAGES
         ),
         false => format!(
             "llm caps=serve+net netdest=llm burst_ms=10000 pages={}",
@@ -89,6 +92,9 @@ pub fn plan_line() -> String {
         ),
     };
     let mut passed = String::new();
+    if model && pool > 0 {
+        passed.push_str(&format!(" pool_mib={}", pool / 256));
+    }
     if let Some((ip, port, model)) = target() {
         passed.push_str(&format!(" host={ip}:{port}"));
         if model.chars().all(|c| !c.is_whitespace() && !c.is_control()) {
@@ -107,15 +113,11 @@ pub fn plan_line() -> String {
             false => log!("llm: no room for model_sha256= beside the server's arguments"),
         }
     }
-    // A test boot's `llm.cold_ms=N` (founder test 2's `desk-warming` case):
-    // llm says it is not warm for N ms after it starts. Only a test boot's
-    // counts: a person's boot command line cannot hold the panel back.
-    let cold = crate::cmdline()
-        .split_whitespace()
-        .find_map(|w| w.strip_prefix("llm.cold_ms="))
-        .filter(|ms| crate::test_boot() && ms.parse::<u64>().is_ok());
-    if let Some(ms) = cold {
-        let word = format!(" cold_ms={ms}");
+    // A test boot's `llm.cold_ms=N` (founder test 2's `desk-warming` case) and
+    // `llm.agent_quantum_ms=N` (`agent-preempt`); a person's boot passes neither
+    // (`kabi::model::llm_test_words`).
+    for (name, ms) in kabi::model::llm_test_words(crate::cmdline(), crate::test_boot()) {
+        let word = format!(" {name}={ms}");
         if passed.len() + word.len() + RESTART_ROOM <= kabi::MAX_ARGS {
             passed.push_str(&word);
         }

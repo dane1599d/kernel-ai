@@ -188,10 +188,34 @@ pub const fn kv_extent(region: u64, offset: u64, len: u64, partition: u64) -> Op
 
 /// The one service, and program, that may map the model.
 pub const HOLDER: &str = "llm";
-/// Most pages the model's holder may be granted: 768 MiB, for the engine's two
-/// KV slots (608 MiB) and a pool of workers. Every other process keeps the
-/// kernel's per-process cap (512 MiB, ADR 0001 D4).
-pub const MAX_PAGES_HOLDER: u64 = 192 * 1024;
+/// Most pages the model's holder may be granted: 1,280 MiB, for the engine's
+/// two KV slots (608 MiB), a pool of workers, and up to [`POOL_MAX_PAGES`] for
+/// agents' answers kept in RAM (ADR 0013 section 2, F4). Every other process
+/// keeps the kernel's per-process cap (512 MiB, ADR 0001 D4).
+pub const MAX_PAGES_HOLDER: u64 = 192 * 1024 + POOL_MAX_PAGES;
+
+/// The most pages llm's pool of agents' snapshots may be granted: 512 MiB (ADR
+/// 0013 question 4, its default).
+pub const POOL_MAX_PAGES: u64 = 128 * 1024;
+/// The pool takes this share of the frames free past the model's reserve: the
+/// rest stays for the admission budget's other processes (apps, a build
+/// service's `notes` and `edit`).
+pub const POOL_SLACK_SHARE: u64 = 4;
+
+/// The pages llm is granted for its pool when `free` frames are free after the
+/// model is copied, of which `reserve` are the model's reserve for the
+/// services: a share of what is past the reserve, at most [`POOL_MAX_PAGES`], in
+/// whole MiB. None past the reserve is none: the pool is opportunistic, and a
+/// machine that runs a model runs it with a pool of 0, as before.
+pub const fn pool_pages(free: u64, reserve: u64) -> u64 {
+    let share = free.saturating_sub(reserve) / POOL_SLACK_SHARE;
+    let pages = if share < POOL_MAX_PAGES {
+        share
+    } else {
+        POOL_MAX_PAGES
+    };
+    pages / 256 * 256
+}
 
 /// The most pages a process named `name` running `program` may be granted:
 /// [`MAX_PAGES_HOLDER`] for the holder, `per_process` for anything else.
@@ -314,8 +338,72 @@ pub fn shape(text: &str) -> alloc::string::String {
     out
 }
 
+/// The most background agents `test=latency` keeps decoding (S13-1): the two
+/// built-in agents of the `background` class, `goals` and `maint`.
+pub const LATENCY_MAX_AGENTS: usize = 2;
+
+/// How many agents `test=latency` keeps decoding while the person types (S13-1's
+/// foreground half): `latency.agents=N` on the command line, at most
+/// [`LATENCY_MAX_AGENTS`]; none without it, or with a value that is not a number,
+/// which is S02-2's baseline as on main.
+pub fn latency_agents(cmdline: &str) -> usize {
+    cmdline
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("latency.agents=")?.parse::<usize>().ok())
+        .map_or(0, |n| n.min(LATENCY_MAX_AGENTS))
+}
+
+/// The test words a boot's command line hands `llm`, as `llm.<name>=<ms>`:
+/// `cold_ms` (`desk-warming`: llm says it is not warm for that long) and
+/// `agent_quantum_ms` (`agent-preempt`: each token of an agent's answer waits that
+/// long).
+pub const LLM_TEST_WORDS: [&str; 2] = ["cold_ms", "agent_quantum_ms"];
+
+/// What `llm` is given of `cmdline`'s [`LLM_TEST_WORDS`], each name and its
+/// milliseconds: none unless `test_boot`, so a person's boot command line can
+/// neither hold the panel back nor slow an agent. A word whose value is not a
+/// number is left out.
+pub fn llm_test_words(cmdline: &str, test_boot: bool) -> Vec<(&'static str, u64)> {
+    if !test_boot {
+        return Vec::new();
+    }
+    LLM_TEST_WORDS
+        .into_iter()
+        .filter_map(|name| {
+            cmdline.split_whitespace().find_map(|word| {
+                let ms = word
+                    .strip_prefix("llm.")?
+                    .strip_prefix(name)?
+                    .strip_prefix('=')?;
+                Some((name, ms.parse().ok()?))
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn llm_test_words_are_a_test_boots_alone() {
+        let line = "test=agent-preempt llm.agent_quantum_ms=1000 llm.cold_ms=20000";
+        assert_eq!(
+            super::llm_test_words(line, true),
+            [("cold_ms", 20_000), ("agent_quantum_ms", 1_000)]
+        );
+        // A person's boot: the same words do nothing.
+        let plain = "llm.agent_quantum_ms=1000 llm.cold_ms=20000";
+        assert!(super::llm_test_words(plain, false).is_empty());
+        for odd in [
+            "llm.agent_quantum_ms=",
+            "llm.agent_quantum_ms=1s",
+            "llm.agent_quantum_msx=5",
+            "agent_quantum_ms=5",
+            "llm.agent_quantum_ms 5",
+        ] {
+            assert!(super::llm_test_words(odd, true).is_empty(), "{odd:?}");
+        }
+    }
+
     #[test]
     fn a_switch_names_its_model_by_a_whole_lowercase_sha256() {
         let sha = "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597";
@@ -403,10 +491,64 @@ mod tests {
         assert_eq!(super::KV_REGION_BYTES % super::KV_IO_BYTES, 0);
     }
 
+    /// F4: the pool is a share of what is free past the reserve, in whole MiB,
+    /// never over 512 MiB, and 0 with nothing past the reserve.
+    #[test]
+    fn the_pool_is_a_share_of_the_room_past_the_reserve() {
+        use super::{POOL_MAX_PAGES, POOL_SLACK_SHARE, pool_pages};
+        let reserve = 380_000;
+        assert_eq!(pool_pages(0, reserve), 0);
+        assert_eq!(pool_pages(reserve, reserve), 0);
+        assert_eq!(pool_pages(reserve + 255 * POOL_SLACK_SHARE, reserve), 0);
+        assert_eq!(pool_pages(reserve + 1_000 * POOL_SLACK_SHARE, reserve), 768);
+        assert_eq!(pool_pages(reserve + (1 << 40), reserve), POOL_MAX_PAGES);
+        assert_eq!(POOL_MAX_PAGES * 4096, 512 << 20);
+    }
+
+    /// The admission budget is half of what is free, and the reserve keeps the
+    /// default services and llm's engine under it: the budget's slack is half
+    /// of what is past the reserve. The pool takes at most half of that slack,
+    /// so an app the person opens gets at least as much as the pool (it fails
+    /// with a share of 2, which takes the whole slack).
+    #[test]
+    fn the_pool_leaves_at_least_half_the_slack_for_other_processes() {
+        use super::pool_pages;
+        let reserve = 380_000;
+        for past in (0..2_000_000u64).step_by(9_973) {
+            let free = reserve + past;
+            let slack = past / 2;
+            let pool = pool_pages(free, reserve);
+            assert!(
+                pool <= slack / 2,
+                "free {free}: pool {pool} of slack {slack}"
+            );
+        }
+    }
+
+    #[test]
+    fn latency_agents_come_from_one_word_and_are_at_most_two() {
+        use super::latency_agents;
+        assert_eq!(latency_agents("test=latency"), 0);
+        assert_eq!(latency_agents("test=latency latency.agents=2"), 2);
+        assert_eq!(latency_agents("latency.agents=1 test=latency"), 1);
+        assert_eq!(latency_agents("test=latency latency.agents=9"), 2);
+        for odd in [
+            "latency.agents=",
+            "latency.agents=two",
+            "latency.agent=2",
+            "agents=2",
+        ] {
+            assert_eq!(latency_agents(odd), 0, "{odd}");
+        }
+    }
+
     #[test]
     fn only_the_holder_gets_the_holders_page_cap() {
         let per_process = 128 * 1024;
-        assert_eq!(super::max_pages("llm", "llm", per_process), 192 * 1024);
+        assert_eq!(
+            super::max_pages("llm", "llm", per_process),
+            192 * 1024 + super::POOL_MAX_PAGES
+        );
         for (name, program) in [("shell", "shell"), ("llm", "shell"), ("work", "llm")] {
             assert_eq!(super::max_pages(name, program, per_process), per_process);
         }

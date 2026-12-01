@@ -3,6 +3,7 @@
 use super::{TestCase, case};
 use crate::blklog::Data;
 use crate::disk::Fixture;
+use std::time::Duration;
 
 /// A fresh `kai-data` disk, for the shell's `/system/state`.
 const DATA: Data = Data {
@@ -220,6 +221,32 @@ pub(super) const CASES: &[TestCase] = &[
         ],
         ..case("local-ask", "test=local-ask")
     },
+    // F3's exit test (`kernel/src/preempt_tests.rs`): the case, as `goals`, asks
+    // `hi`; each token of its answer waits 1 s. The typed `ask hi` takes its slot
+    // and is answered first; the agent's answer starts again from its prompt. The
+    // person's `new` then leaves the slot alone, and the answer carries on in it.
+    // Both lines answer as the host engine alone does (local_golden=).
+    TestCase {
+        disk: Some(Fixture::LocalAsk),
+        server: false,
+        keys: &[ASK_HI],
+        expect: &[
+            "agent-preempt: goals started an ask",
+            " gave way after ",
+            "kai> ask hi",
+            "agent-preempt: the typed line was answered first; the agent's answer waits",
+            "agent: an ask that gave way at token ",
+            "started again from its prompt: its slot was taken",
+            "agent-preempt: new was answered while the agent's answer waits",
+            "agent: an ask carried on from token ",
+            "agent-preempt: the agent's answer equals its answer alone, after the person's line came first",
+        ],
+        forbid: PREEMPT_FORBID,
+        ..case(
+            "agent-preempt",
+            "test=agent-preempt llm.agent_quantum_ms=1000",
+        )
+    },
     // L5's exit test: the model on the disk writes the script for a plain-English
     // request, and the shell checks it, with no server. xtask adds the shell's
     // reply, worked out on the host, as an exact line.
@@ -300,6 +327,53 @@ pub(super) const CASES: &[TestCase] = &[
         min_timeout: Some(std::time::Duration::from_secs(300)),
         ..case("mem-remember", "test=mem-remember")
     },
+    // G3: a goal with a minute to its deadline waits for the person on the card
+    // (`kernel/src/goal_tests.rs`, `checkin`). The panel posts "Goal '...' is
+    // waiting for you", its header shows `goals waiting`, and at 75% of the time
+    // the goal, behind, posts one check-in line before the deadline. The third
+    // step never runs.
+    TestCase {
+        expect: &[
+            "goal-checkin: made notes/q3/a.txt",
+            "up; goals agent",
+            "goal-checkin: y on the card set the goal, with a minute to its deadline",
+            "goals: goal 1 step 1 ran",
+            "goals: goal 1 step 2 ran",
+            "goal-checkin: the third step asks on the card, and nobody answers it",
+            "is waiting for you",
+            "desktop: the panel shows the agents: goals waiting",
+            // The line gives the share gone when the agent's turn saw the mark
+            // (75% and a turn or two: 76% in CI), so only its words are matched.
+            "It is behind: ",
+            "% of the time has gone",
+            "desktop: the history shows a goal's line",
+            "goal-checkin: the goal waited for the person past 75% of its time",
+        ],
+        forbid: CHECKIN_FORBID,
+        data: Some(DATA),
+        memory_mib: Some(KEEP_RUNNING_MIB),
+        min_timeout: Some(Duration::from_secs(300)),
+        ..case("goal-checkin", "test=goal-checkin")
+    },
+];
+
+/// [`GOAL_FORBID`], and the third step's run: nobody answers its card.
+const CHECKIN_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    super::ROOM_WARNING,
+    "goals: goal 1 paused",
+    "goals: goal 1 failed",
+    "the person said no",
+    "goals: the shell's queue:",
+    "not planned:",
+    "goals: report ",
+    "goals: goal 1 step 3 ran",
+    "the panel's line was not posted",
+    "the panel was not given",
 ];
 
 /// [`super::FORBID`], and what the goals agent says when a goal or a step
@@ -317,4 +391,16 @@ const GOAL_FORBID: &[&str] = &[
     "goals: the shell's queue:",
     "not planned:",
     "goals: report ",
+];
+
+/// [`super::FORBID`], and the agent's answer giving way before it was under way:
+/// `agent-preempt`'s person's line must come in the middle of the answer.
+const PREEMPT_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    super::ROOM_WARNING,
+    " gave way after 0 tokens",
 ];

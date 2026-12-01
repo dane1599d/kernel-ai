@@ -168,6 +168,9 @@ pub enum SelfTest {
     Model,
     /// L4: `ask` is answered by the model on the disk, with no LLM server.
     LocalAsk,
+    /// F3: the person's line preempts a background agent's answer on the
+    /// model on the disk, and the agent's answer is its answer alone.
+    AgentPreempt,
     /// L5: the model on the disk writes a script the shell checks, with no server.
     LocalScript,
     /// S02-2: Enter to the busy sign and to done, with the model on the disk.
@@ -289,6 +292,9 @@ pub enum SelfTest {
     GoalRun,
     /// `test=mem-remember`: the memory rows (agents M2).
     MemRemember,
+    /// `goal-checkin` (G3): a goal with a minute to its deadline waits for the
+    /// person, and at 75% of the time the panel posts its check-in line.
+    GoalCheckin,
     /// The v0.1 system as the default boot plans it: the desktop, the Apps
     /// sheet's catalogue, and an app opened (`desk-default`).
     DeskDefault,

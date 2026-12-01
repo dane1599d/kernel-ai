@@ -47,8 +47,10 @@ pub const fn holder_pages() -> u64 {
     HOLDER_PAGES + kabi::thread::POOL_PAGES + kabi::model::ENGINE_PAGES
 }
 
-// What the plan line grants llm must fit what its holder may hold.
-const _: () = assert!(holder_pages() <= kabi::model::MAX_PAGES_HOLDER);
+// What the plan line grants llm, its pool at its largest too, must fit what its
+// holder may hold.
+const _: () =
+    assert!(holder_pages() + kabi::model::POOL_MAX_PAGES <= kabi::model::MAX_PAGES_HOLDER);
 
 /// Pages the default plan's other services ask for, with room to spare.
 const OTHER_SERVICES_PAGES: u64 = kabi::plan::system::OTHER_SERVICES_PAGES;
@@ -56,6 +58,22 @@ const OTHER_SERVICES_PAGES: u64 = kabi::plan::system::OTHER_SERVICES_PAGES;
 /// Frames that must stay free after copying the model. Processes may hold half of
 /// what is free, so twice what llm and the other services ask for.
 const RESERVE_FRAMES: u64 = 2 * (OTHER_SERVICES_PAGES + holder_pages());
+
+/// The pages llm is granted for its pool of agents' snapshots (ADR 0013 section
+/// 2, F4), worked out as its plan line is written: a share of the frames free
+/// past [`RESERVE_FRAMES`], up to 512 MiB (`kabi::model::pool_pages`). With no
+/// model copied yet (one the model store will fill), none: the frames free now
+/// would count the model's own. The grant is a ceiling on what llm commits,
+/// not frames taken: llm commits a snapshot's pages as it keeps one and gives
+/// them back when it lets it go, wiped first, and every page committed again
+/// is mapped zeroed (MEM_COMMIT), so no one is handed a forgotten state.
+pub fn pool_pages() -> u64 {
+    if get().is_none() {
+        return 0;
+    }
+    let free = crate::memory::with(|m| m.free_frames());
+    kabi::model::pool_pages(free, RESERVE_FRAMES)
+}
 
 pub struct Model {
     len: u64,

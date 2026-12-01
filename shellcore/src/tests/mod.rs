@@ -47,6 +47,7 @@ mod files;
 mod fuzz;
 mod goalkeep;
 mod goalkeep_hunt;
+mod goalposts;
 mod goalreports;
 mod goals;
 mod goalsteps;

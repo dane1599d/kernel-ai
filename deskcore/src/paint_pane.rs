@@ -103,7 +103,17 @@ impl Painter {
             x += self.draw_text(c, end, x, y, TypeStyle::MonoTitle, muted, name) + 8.0;
         }
         let y = self.baseline(header.y, header.h, TypeStyle::Small);
-        self.draw_text(c, end, x, y, TypeStyle::Small, muted, state);
+        x += self.draw_text(c, end, x, y, TypeStyle::Small, muted, state) + 8.0;
+        // How each agent stands, as the shell said: one that waits for the
+        // person is in the text's ink, the rest muted.
+        for (name, agent) in scene.panel.agents() {
+            let ink = match agent {
+                crate::panel_agents::AgentState::Waiting => self.palette.text,
+                _ => muted,
+            };
+            let text = alloc::format!("{name} {}", agent.word());
+            x += self.draw_text(c, end, x, y, TypeStyle::Small, ink, &text) + 8.0;
+        }
         self.item(c, parts.close, Icon::Close, false);
         let rule = Rect::new(header.x + 1, header.bottom(), header.w - 2, 1);
         fill(c, rule, header.grow(1), self.palette.line);

@@ -1,5 +1,5 @@
-//! `cargo xtask latency --local ID [--store DIR] [--accel kvm] [--cpus N]
-//! [--timeout SECS]`: spike S02-2's baseline (ADR 0002, P1 plan section 5). Boots
+//! `cargo xtask latency --local ID [--store DIR] [--agents N] [--accel kvm]
+//! [--cpus N] [--timeout SECS]`: spike S02-2's baseline (ADR 0002, P1 plan section 5). Boots
 //! `test=latency` with the catalog model on the `kai-model` disk and types
 //! [`REQUESTS`] at the terminal, one at each `latency: ready for keys`. The kernel
 //! times each by its own clock, Enter to the busy sign and Enter to the reply on
@@ -7,6 +7,11 @@
 //! It boots twice on one data disk, so the second boot's first request shows the
 //! KV files the first boot saved in `kai-cache` (S10-3). `tune-model.yml` runs it
 //! on a KVM runner (mode `latency`); never on a PC without the founder's OK.
+//!
+//! `--agents N` (at most 2) is S13-1's foreground half: from request 2 on, N
+//! background agents keep decoding while the requests are typed
+//! (`kernel/src/latency_agents.rs`), so their medians read against S02-2's alone.
+//! `tune-model.yml`'s mode `latency-agents` runs both, one after the other.
 
 use crate::cases::{TestCase, case};
 use crate::disk::ModelDisk;
@@ -31,8 +36,26 @@ const BOOTS: usize = 2;
 /// to two rounds each.
 const LEAST: Duration = Duration::from_secs(1_800);
 
-const USAGE: &str = "usage: cargo xtask latency --local ID [--store DIR] [--accel kvm] \
-                     [--cpus N] [--timeout SECS]";
+const USAGE: &str = "usage: cargo xtask latency --local ID [--store DIR] [--agents N] \
+                     [--accel kvm] [--cpus N] [--timeout SECS]";
+
+/// The kernel's command line, and the line that says the agents run, for
+/// `agents` background agents (0 is S02-2's baseline).
+fn latency_case(agents: &str) -> Result<(&'static str, &'static [&'static str]), String> {
+    let n: usize = agents.parse().map_err(|_| USAGE)?;
+    if n > kabi::model::LATENCY_MAX_AGENTS {
+        return Err(format!(
+            "--agents is at most {}",
+            kabi::model::LATENCY_MAX_AGENTS
+        ));
+    }
+    if n == 0 {
+        return Ok(("test=latency", &["latency: done"]));
+    }
+    let cmdline = format!("test=latency latency.agents={n}").leak();
+    let decoding = format!("latency: {n} agents decoding while the requests are typed").leak();
+    Ok((cmdline, vec![&*decoding, "latency: done"].leak()))
+}
 
 /// QEMU `sendkey` names that type `text` and press Enter.
 fn keys(text: &str) -> Result<&'static [&'static str], String> {
@@ -50,7 +73,7 @@ fn keys(text: &str) -> Result<&'static [&'static str], String> {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
-    let (own, rest) = split(args, &["--local", "--store"]);
+    let (own, rest) = split(args, &["--local", "--store", "--agents"]);
     let value = |name: &str| own.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     let id = value("--local").ok_or(USAGE)?;
     let path = crate::models::stored(&id, value("--store").as_deref())?;
@@ -58,11 +81,12 @@ pub fn main(args: &[String]) -> Result<(), String> {
     println!("xtask: {}", disk.describe());
     let stages: Vec<&'static [&'static str]> =
         REQUESTS.iter().map(|r| keys(r)).collect::<Result<_, _>>()?;
+    let (cmdline, expect) = latency_case(&value("--agents").unwrap_or_else(|| "0".into()))?;
     let latency = TestCase {
         keys: stages.leak(),
-        expect: &["latency: done"],
+        expect,
         server: false,
-        ..case("latency", "test=latency")
+        ..case("latency", cmdline)
     };
     let booter = Booter::build(&rest)?;
     let cmdline = format!("{} {}", latency.cmdline, disk.cmdline());
@@ -121,5 +145,16 @@ mod tests {
                 .all(|r| !r.contains("switch") || r.contains("round robin"))
         );
         assert!(keys("Upper").is_err());
+    }
+
+    #[test]
+    fn agents_go_on_the_command_line_and_are_at_most_two() {
+        assert_eq!(latency_case("0").unwrap().0, "test=latency");
+        let (cmdline, expect) = latency_case("2").unwrap();
+        assert_eq!(cmdline, "test=latency latency.agents=2");
+        assert_eq!(kabi::model::latency_agents(cmdline), 2);
+        assert!(expect[0].contains("2 agents decoding"));
+        assert!(latency_case("3").is_err());
+        assert!(latency_case("x").is_err());
     }
 }

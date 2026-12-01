@@ -400,7 +400,18 @@ pub(super) const ACTS: &[(&str, &str)] = &[
         GOAL_LINE,
         r#"{"name":"goal_set","arguments":{"text":"move the files in notes/q3 into folders","steps":10,"tokens":100000,"wall":"2h"}}"#,
     ),
+    // `goal-checkin` (G3): the same goal with a minute to go, so 75% of the time
+    // to its deadline comes while its third step still waits on the card.
+    (
+        CHECKIN_LINE,
+        r#"{"name":"goal_set","arguments":{"text":"move the files in notes/q3 into folders","by":"1m","steps":10,"tokens":100000,"wall":"2h"}}"#,
+    ),
 ];
+
+/// `goal-checkin`'s line, as `kernel/src/goal_tests.rs` types it: it names the
+/// folder and "move" as [`GOAL_LINE`] does, and its goal is the same goal, so
+/// [`GOAL_STEPS`] plans it.
+pub(super) const CHECKIN_LINE: &str = "move the files in notes/q3 into folders within a minute";
 
 /// `goal-run`'s line, as `kernel/src/goal_tests.rs` types it: it names the
 /// folder `notes/q3` and "move", so the goal's scope holds `fs_list`,
