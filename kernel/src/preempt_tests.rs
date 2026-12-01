@@ -54,18 +54,18 @@ const AGENT_PID: u64 = 0;
 
 /// `text` to llm on the route `goals`' badge is on.
 fn as_agent(text: &str) -> Result<String, &'static str> {
-    as_badge(GOALS, text)
+    as_badge(GOALS, text, "agent-preempt: llm did not answer the agent")
 }
 
-/// `text` to llm on the route agent `badge` is on.
-fn as_badge(badge: u64, text: &str) -> Result<String, &'static str> {
+/// `text` to llm on the route agent `badge` is on; `why` if llm does not answer.
+fn as_badge(badge: u64, text: &str, why: &'static str) -> Result<String, &'static str> {
     let deadline = hpet::nanos() + CALL_MS * 1_000_000;
     let extra = Extra {
         badge,
         ..Extra::default()
     };
     let (reply, ..) = ipc::call_with("llm", text.as_bytes(), AGENT_PID, deadline, || false, extra)
-        .map_err(|_| "agent-preempt: llm did not answer the agent")?;
+        .map_err(|_| why)?;
     Ok(String::from_utf8_lossy(&reply).into_owned())
 }
 
@@ -221,9 +221,12 @@ pub fn check_classes(cmdline: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// `agent-classes`' words when llm does not answer an agent's call.
+const NO_ANSWER: &str = "agent-classes: llm did not answer an agent";
+
 /// `ask hi` as agent `badge`: its ticket.
 fn start_ask(badge: u64) -> Result<String, &'static str> {
-    let started = as_badge(badge, "agent-start ask hi")?;
+    let started = as_badge(badge, "agent-start ask hi", NO_ANSWER)?;
     started
         .strip_prefix("ok ")
         .map(String::from)
@@ -232,6 +235,6 @@ fn start_ask(badge: u64) -> Result<String, &'static str> {
 
 /// Agent `badge`'s reply for `ticket`, once it is no longer pending.
 fn taken(badge: u64, ticket: &str) -> Result<Option<String>, &'static str> {
-    let reply = as_badge(badge, &alloc::format!("agent-take {ticket}"))?;
+    let reply = as_badge(badge, &alloc::format!("agent-take {ticket}"), NO_ANSWER)?;
     Ok((reply != "pending").then_some(reply))
 }

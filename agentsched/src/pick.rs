@@ -6,8 +6,11 @@
 //! its run took after it ran ([`Scheduler::paid_whole`]), so its deficit may go
 //! below zero. An agent is served while its deficit is above zero, and a debt is
 //! paid off by the visits that pass it over, so over many jobs each agent of a
-//! class gets the tokens its weight says, however long its jobs. An agent alone
-//! in its class owes nothing: it took no one's turn.
+//! class gets the tokens its weight says, however long its jobs. An agent picked
+//! alone in its class owes nothing for that run, and a debt it brings to a pick
+//! where it is alone is cleared: it took no one's turn. An answer that gave way
+//! and is held only in its slot runs next in its class, still paid for
+//! ([`Scheduler::next_whole`]'s `first`).
 
 use crate::sched::{Pick, Scheduler};
 use crate::{AGING_MS, AgentId, BLOCK_TOKENS, Batch, Class, MAX_BATCH, Place, RequestId, Shape};

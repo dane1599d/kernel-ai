@@ -293,8 +293,8 @@ fn main() -> i32 {
             ),
             came => came,
         };
-        // Named spill files left to zero, or a job waiting (one of a higher class
-        // stopped the run): look again in 1 ms, not 60 s.
+        // Named spill files left to zero, or any agent's job waiting (the next
+        // runs at once, not when some request comes): look again in 1 ms, not 60 s.
         let wait_ms = if tidying || backends.jobs.waiting() {
             1
         } else {

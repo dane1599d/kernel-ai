@@ -310,8 +310,15 @@ impl Jobs {
         self.now_ms = now.ms;
         self.end_over_quota(now);
         self.end_timed_out();
+        // An answer that gave way and is held nowhere but its slot goes next in
+        // its class, else a peer's job would overwrite it (F3's carry-on).
+        let first = self
+            .jobs
+            .iter()
+            .filter(|(ticket, _)| self.slot_only(**ticket, now.ms))
+            .find_map(|(_, job)| job.queued);
         let ticket = loop {
-            let request = self.sched.next_whole(now.ms)?;
+            let request = self.sched.next_whole(now.ms, first)?;
             match self.ticket_of(request) {
                 Some(ticket) => break ticket,
                 // No job holds it: it is no one's to run.
@@ -328,12 +335,27 @@ impl Jobs {
     /// person's request, and carries on (or starts again from its prompt) once
     /// no higher class waits (ADR 0013 section 2).
     pub fn outranked(&self, ticket: u64) -> bool {
-        let Some(class) = self.jobs.get(&ticket).map(|job| self.class(job.badge)) else {
+        let Some(class) = self.jobs.get(&ticket).and_then(|job| self.class_of(job)) else {
             return false;
         };
         self.jobs
             .iter()
-            .any(|(t, job)| *t != ticket && job.queued.is_some() && self.class(job.badge) < class)
+            .any(|(t, job)| *t != ticket && self.class_of(job).is_some_and(|c| c < class))
+    }
+
+    /// A waiting job's class: the one its request was made in, which the
+    /// scheduler picks by. None once it no longer waits.
+    fn class_of(&self, job: &Job) -> Option<Class> {
+        self.sched.class_of_request(job.queued?)
+    }
+
+    /// Whether job `ticket`'s answer gave way and is held only in its slot as
+    /// of `now_ms`: it waits, was kept nowhere else, and is not past its time.
+    pub fn slot_only(&self, ticket: u64, now_ms: u64) -> bool {
+        self.waits(ticket)
+            && self.since.contains_key(&ticket)
+            && !self.kept.contains_key(&ticket)
+            && !self.expired(ticket, now_ms)
     }
 
     /// Whether any job waits to run.

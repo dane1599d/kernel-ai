@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::{AGING_MS, Place};
+use kept::KEEP_MS;
 use std::string::ToString;
 use std::vec::Vec;
 
@@ -167,4 +168,121 @@ fn a_job_that_gave_way_to_a_higher_class_carries_on() {
     assert_eq!(jobs.job(index).unwrap().ran_ms, 1_100 + 900);
     let taken = jobs.handle(by(INDEX), Command::Take(index), 0, 0, at(4_000));
     assert_eq!(taken, "used 20 ok index's answer");
+}
+
+fn deficit(jobs: &Jobs, badge: u64) -> i64 {
+    jobs.sched.agents[&AgentId(badge as u32)].deficit
+}
+
+/// r210: an answer that gave way and is held only in its slot runs next in
+/// its class, ahead of a peer whose job would overwrite the slot, though its
+/// partial run put its agent in debt. Kept elsewhere (or past its time), it
+/// waits its turn as any job does.
+#[test]
+fn an_answer_held_only_in_its_slot_runs_next_in_its_class() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    let goals = start(&mut jobs, GOALS, at(0));
+    let maint = start(&mut jobs, MAINT, at(0));
+    assert_eq!(jobs.next_job(at(0)).map(|(t, _)| t), Some(goals));
+    // The person's request stopped it after 100 tokens; llm kept it nowhere.
+    jobs.ran(goals, 100, at(5_000), None);
+    jobs.gave_way(goals, 5_000);
+    assert!(deficit(&jobs, GOALS) < 0, "its partial run is paid for");
+    assert!(jobs.slot_only(goals, 5_000));
+    assert_eq!(jobs.next_job(at(6_000)).map(|(t, _)| t), Some(goals));
+    jobs.ran(goals, 50, at(8_000), Some("ok done".to_string()));
+    // Still charged: maint goes next.
+    assert_eq!(jobs.next_job(at(8_000)).map(|(t, _)| t), Some(maint));
+
+    // Kept in the pool, it no longer needs its slot: maint's turn comes first.
+    let mut jobs = Jobs::new(Config::default(), 7);
+    let again = start(&mut jobs, GOALS, at(0));
+    let maint = start(&mut jobs, MAINT, at(0));
+    assert_eq!(jobs.next_job(at(0)).map(|(t, _)| t), Some(again));
+    jobs.ran(again, 100, at(10_000), None);
+    jobs.gave_way(again, 10_000);
+    jobs.kept(again, Place::Ram, 1 << 20, 10_000);
+    assert!(!jobs.slot_only(again, 10_000));
+    assert_eq!(jobs.next_job(at(10_000)).map(|(t, _)| t), Some(maint));
+    // And one past its time starts again from its prompt anyway.
+    assert!(!jobs.slot_only(again, 10_000 + KEEP_MS));
+}
+
+/// An agent picked alone in its class pays nothing for that run, even if a
+/// peer came while it ran: it took no one's turn.
+#[test]
+fn a_run_picked_alone_leaves_no_debt_for_a_peer_that_came_meanwhile() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    let goals = start(&mut jobs, GOALS, at(0));
+    assert_eq!(jobs.next_job(at(0)).map(|(t, _)| t), Some(goals));
+    let maint = start(&mut jobs, MAINT, at(1_000));
+    jobs.ran(goals, 300, at(2_000), Some("ok done".to_string()));
+    assert!(deficit(&jobs, GOALS) >= 0);
+    // Picked with a peer waiting, it pays.
+    let goals = start(&mut jobs, GOALS, at(2_000));
+    let first = jobs.next_job(at(2_000)).map(|(t, _)| t).unwrap();
+    jobs.ran(first, 300, at(3_000), Some("ok done".to_string()));
+    let payer = if first == goals { GOALS } else { MAINT };
+    assert!(first == goals || first == maint);
+    assert!(deficit(&jobs, payer) < 0);
+}
+
+/// A job stopped while its agent is in debt leaves the debt with the agent:
+/// its next job waits for the peer it owes.
+#[test]
+fn a_job_dropped_in_debt_leaves_the_debt() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    let goals = start(&mut jobs, GOALS, at(0));
+    let maint = start(&mut jobs, MAINT, at(0));
+    assert_eq!(jobs.next_job(at(0)).map(|(t, _)| t), Some(goals));
+    jobs.ran(goals, 300, at(1_000), None);
+    jobs.handle(by(GOALS), Command::Stop(goals), 0, 0, at(1_000));
+    assert!(deficit(&jobs, GOALS) < 0);
+    let goals = start(&mut jobs, GOALS, at(1_000));
+    assert_eq!(jobs.next_job(at(1_000)).map(|(t, _)| t), Some(maint));
+    jobs.ran(maint, 30, at(2_000), Some("ok done".to_string()));
+    assert!(jobs.waits(goals));
+}
+
+/// An agent that leaves its class with credit keeps at most one visit's
+/// worth for when it comes back, at its weight then.
+#[test]
+fn credit_kept_over_a_leave_is_at_most_one_visit() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    set(&mut jobs, GOALS, Class::Background, 10);
+    let goals = start(&mut jobs, GOALS, at(0));
+    start(&mut jobs, MAINT, at(0));
+    assert_eq!(jobs.next_job(at(0)).map(|(t, _)| t), Some(goals));
+    jobs.ran(goals, 1, at(10), None);
+    assert_eq!(deficit(&jobs, GOALS), 10 * 32 - 1);
+    set(&mut jobs, GOALS, Class::Background, 1);
+    jobs.handle(by(GOALS), Command::Stop(goals), 0, 0, at(20));
+    assert_eq!(deficit(&jobs, GOALS), 32);
+}
+
+/// Runs charged no tokens (a server's answer counts none) never end their
+/// agent's visit, so its peer waits for aging: at most a minute and a run.
+#[test]
+fn runs_of_no_tokens_hold_a_peer_back_no_longer_than_aging() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    let mut waiting = [
+        (start(&mut jobs, GOALS, at(0)), 0u64),
+        (start(&mut jobs, MAINT, at(0)), 0),
+    ];
+    let (mut now, mut longest, mut maints) = (0, 0, 0);
+    while now < 600_000 {
+        let (ticket, job) = jobs.next_job(at(now)).unwrap();
+        let i = usize::from(job.badge == MAINT);
+        let badge = job.badge;
+        assert_eq!(waiting[i].0, ticket);
+        longest = longest.max(now - waiting[i].1);
+        now += 1_000;
+        let tokens = if badge == GOALS { 0 } else { 30 };
+        jobs.ran(ticket, tokens, at(now), Some("ok done".to_string()));
+        jobs.handle(by(badge), Command::Take(ticket), 0, 0, at(now));
+        waiting[i] = (start(&mut jobs, badge, at(now)), now);
+        maints += i;
+    }
+    assert!(maints >= 9, "maint ran {maints} times");
+    assert!(longest <= AGING_MS + 2_000, "a job waited {longest} ms");
 }

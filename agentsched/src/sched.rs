@@ -60,7 +60,9 @@ impl Req {
     }
 }
 
-/// How the next request was chosen: only a fair pick pays the agent's deficit.
+/// How the next request was chosen: in [`Scheduler::next`]'s quanta, only a fair
+/// pick pays the agent's deficit. Whole jobs ([`Scheduler::next_whole`]) pay for
+/// every run, however picked, unless the agent was alone in its class.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pick {
     Foreground,
@@ -93,6 +95,9 @@ pub struct Scheduler {
     /// The grammar answer under way: it has decoded and not ended, and keeps the
     /// model while nothing of a higher class waits.
     pub(crate) open: Option<RequestId>,
+    /// The agent of the last whole job picked while no other agent of its class
+    /// waited: its run took no one's turn, so it pays nothing for it.
+    alone: Option<AgentId>,
 }
 
 impl Scheduler {
@@ -110,6 +115,7 @@ impl Scheduler {
             last_call: None,
             visits: [Visit::default(); 4],
             open: None,
+            alone: None,
         }
     }
 
@@ -455,17 +461,41 @@ impl Scheduler {
     }
 
     /// The request whose job runs next when the caller runs each whole (llm's
-    /// agent jobs): the highest class waiting, then within it the oldest of the
-    /// foreground, else one waiting over [`crate::AGING_MS`] in its class, else
-    /// deficit round robin over tokens. Tell it what the run took with
+    /// agent jobs): the highest class waiting; within it `first`, if it is of
+    /// that class (an answer that gave way and is held nowhere but its slot,
+    /// which another job would overwrite), else the oldest of the foreground,
+    /// else one waiting over [`crate::AGING_MS`] in its class, else deficit
+    /// round robin over tokens. Tell it what the run took with
     /// [`Scheduler::paid_whole`].
-    pub fn next_whole(&mut self, now_ms: u64) -> Option<RequestId> {
-        self.lead(now_ms, None, true).map(|(id, _)| id)
+    pub fn next_whole(&mut self, now_ms: u64, first: Option<RequestId>) -> Option<RequestId> {
+        self.alone = None;
+        let top = self.reqs.values().map(|r| r.class).min()?;
+        let pick = match first.filter(|f| self.reqs.get(f).is_some_and(|r| r.class == top)) {
+            Some(first) => first,
+            None => self.lead(now_ms, None, true)?.0,
+        };
+        let (agent, class) = (self.reqs[&pick].agent, self.reqs[&pick].class);
+        if !self
+            .reqs
+            .values()
+            .any(|r| r.class == class && r.agent != agent)
+        {
+            self.alone = Some(agent);
+        }
+        Some(pick)
+    }
+
+    /// The class `request` was made in, if it is still here: the one source of
+    /// a waiting job's class.
+    pub fn class_of_request(&self, request: RequestId) -> Option<Class> {
+        self.reqs.get(&request).map(|r| r.class)
     }
 
     /// A whole run of `agent`'s `request` (gone if it finished or was stopped)
     /// took `tokens` at `now_ms`: its agent pays them from its deficit, however
-    /// it was picked, and a request that waits again waits from now.
+    /// it was picked, unless it was picked alone in its class (a peer that came
+    /// during the run finds no debt), and a request that waits again waits from
+    /// now.
     pub fn paid_whole(
         &mut self,
         agent: AgentId,
@@ -473,7 +503,10 @@ impl Scheduler {
         tokens: u32,
         now_ms: u64,
     ) {
-        if let Some(state) = self.agents.get_mut(&agent) {
+        let alone = self.alone.take() == Some(agent);
+        if let Some(state) = self.agents.get_mut(&agent)
+            && !alone
+        {
             state.deficit -= i64::from(tokens);
         }
         if let Some(req) = request.and_then(|id| self.reqs.get_mut(&id)) {
