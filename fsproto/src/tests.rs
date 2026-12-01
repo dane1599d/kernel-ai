@@ -175,6 +175,7 @@ fn full_trash() -> Reply {
             })
             .collect(),
         more: true,
+        now: u64::MAX,
     }
 }
 
@@ -189,6 +190,7 @@ fn one_path_at_the_whole_trash_budget_fits_one_message() {
             action: u64::MAX,
         }],
         more: true,
+        now: u64::MAX,
     };
     assert!(encode_reply(&reply).len() <= MAX_MESSAGE);
 }
@@ -288,4 +290,41 @@ fn a_restored_reply_fits_one_message_whatever_the_names() {
         panic!("not a Restored reply");
     };
     assert_eq!(rows.len(), MAX_ROWS as usize);
+}
+
+/// [`Reply::Trash`] as a client built before `now` has it.
+#[derive(Debug, PartialEq, Decode)]
+enum OldReply {
+    #[n(12)]
+    Trash {
+        #[n(0)]
+        items: Vec<TrashItem>,
+        #[n(1)]
+        more: bool,
+    },
+}
+
+/// `now` is a third element after the two an older client knows, which it
+/// skips: it reads the new reply as it read the old.
+#[test]
+fn an_older_client_reads_a_trash_list_with_now() {
+    let item = TrashItem {
+        id: 3,
+        path: "a.txt".into(),
+        kind: Kind::File,
+        deleted: 5,
+        action: 0,
+    };
+    let reply = Reply::Trash {
+        items: vec![item.clone()],
+        more: true,
+        now: 9,
+    };
+    let bytes = encode_reply(&reply);
+    let old = OldReply::Trash {
+        items: vec![item],
+        more: true,
+    };
+    assert_eq!(decode::<OldReply>(&bytes), Ok(old));
+    assert_eq!(decode_reply(&bytes), Ok(reply));
 }

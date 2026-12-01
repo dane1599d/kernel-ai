@@ -49,6 +49,8 @@ impl<D: BlockDev> Server<D> {
         Ok(Reply::Trash {
             items,
             more: rest.peek().is_some(),
+            // Moved to the call's time before any request is answered.
+            now: self.fs().clock,
         })
     }
 
