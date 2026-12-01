@@ -207,7 +207,8 @@ impl Jobs {
             .sum()
     }
 
-    fn class(&self, badge: u64) -> Class {
+    /// The class `badge`'s jobs run in; the lowest for one llm does not know.
+    pub(super) fn class(&self, badge: u64) -> Class {
         self.sched
             .class_of(AgentId(badge as u32))
             .unwrap_or(Class::Index)

@@ -293,10 +293,14 @@ impl Jobs {
         self.jobs.get(&ticket)
     }
 
-    /// The job to run next when the caller runs requests whole (slice 2a): one of the
-    /// highest class waiting, the oldest first. The person's requests never wait for
-    /// it: the caller runs it only while none waits, and stops it when one comes.
-    /// The caller runs it, then says how with [`Jobs::ran`].
+    /// The job to run next when the caller runs requests whole (slice 2a), as
+    /// [`Scheduler::next_whole`] picks it: the highest class waiting first, then
+    /// within it one that has waited over [`crate::AGING_MS`], else deficit round
+    /// robin over tokens by each agent's weight (the built-ins' is 1: no manifest
+    /// gives one yet). The person's requests never wait for it: the caller runs
+    /// it only while none waits, and stops it when one comes, or when a job of a
+    /// higher class comes ([`Jobs::outranked`]). The caller runs it, then says
+    /// how with [`Jobs::ran`].
     ///
     /// An agent whose day is spent runs nothing more: its waiting jobs end with
     /// `ended Over quota: ...` at `now` (a new day starts its count again), as
@@ -306,18 +310,35 @@ impl Jobs {
         self.now_ms = now.ms;
         self.end_over_quota(now);
         self.end_timed_out();
-        let ticket = self
-            .jobs
-            .iter()
-            .filter(|(_, job)| job.queued.is_some())
-            .min_by_key(|(ticket, job)| {
-                let class = self.sched.class_of(AgentId(job.badge as u32));
-                (class.unwrap_or(Class::Index), **ticket)
-            })
-            .map(|(ticket, _)| *ticket)?;
+        let ticket = loop {
+            let request = self.sched.next_whole(now.ms)?;
+            match self.ticket_of(request) {
+                Some(ticket) => break ticket,
+                // No job holds it: it is no one's to run.
+                None => self.sched.finish_whole(request),
+            }
+        };
         let job = &self.jobs[&ticket];
         self.running = Some((ticket, job.badge, now.ms));
         Some((ticket, job))
+    }
+
+    /// Whether a job of a higher class than job `ticket`'s waits: the run of
+    /// `ticket` stops at its next step's end and gives way to it, as to the
+    /// person's request, and carries on (or starts again from its prompt) once
+    /// no higher class waits (ADR 0013 section 2).
+    pub fn outranked(&self, ticket: u64) -> bool {
+        let Some(class) = self.jobs.get(&ticket).map(|job| self.class(job.badge)) else {
+            return false;
+        };
+        self.jobs
+            .iter()
+            .any(|(t, job)| *t != ticket && job.queued.is_some() && self.class(job.badge) < class)
+    }
+
+    /// Whether any job waits to run.
+    pub fn waiting(&self) -> bool {
+        self.jobs.values().any(|job| job.queued.is_some())
     }
 
     /// The time job `ticket` may still run before it ends with a timeout.
@@ -375,20 +396,26 @@ impl Jobs {
     /// (bug hunt 8, H8-9). `reply` is its answer, or `None` when it was
     /// interrupted and waits to run again. A job its agent stopped meanwhile is
     /// still charged, to the badge that ran it. The run's time, from
-    /// [`Jobs::next_job`] to `now`, counts toward the job's [`REQUEST_MS`].
+    /// [`Jobs::next_job`] to `now`, counts toward the job's [`REQUEST_MS`], and
+    /// the tokens toward its agent's turns among its class ([`Jobs::next_job`]).
     pub fn ran(&mut self, ticket: u64, tokens: u32, now: Now, reply: Option<String>) {
         self.now_ms = now.ms;
         let (badge, began) = match self.running.take() {
             Some((running, badge, began)) if running == ticket => (Some(badge), Some(began)),
             _ => (self.jobs.get(&ticket).map(|job| job.badge), None),
         };
+        let mut request = None;
         if let Some(job) = self.jobs.get_mut(&ticket) {
             job.used = job.used.saturating_add(tokens);
             let took = began.map_or(0, |began| now.ms.saturating_sub(began));
             job.ran_ms = job.ran_ms.saturating_add(took);
+            request = job.queued;
         }
         if let Some(badge) = badge {
-            self.sched.charge_whole(AgentId(badge as u32), tokens, now);
+            let agent = AgentId(badge as u32);
+            self.sched.charge_whole(agent, tokens, now);
+            // Its turn among its class's agents is paid too (deficit round robin).
+            self.sched.paid_whole(agent, request, tokens, now.ms);
         }
         if let Some(reply) = reply
             && let Some(request) = self.jobs.get(&ticket).and_then(|job| job.queued)
@@ -465,7 +492,7 @@ impl Jobs {
         if let Some(job) = self.jobs.remove(&ticket)
             && let Some(id) = job.queued
         {
-            self.sched.finish(id);
+            self.sched.finish_whole(id);
         }
     }
 
@@ -559,7 +586,7 @@ impl Jobs {
     /// The loop's answer for scheduler request `request`: its reply, kept for
     /// `agent-take`. The scheduler is told the request is over.
     pub fn finish(&mut self, request: RequestId, reply: String) {
-        self.sched.finish(request);
+        self.sched.finish_whole(request);
         if let Some(ticket) = self.ticket_of(request)
             && let Some(job) = self.jobs.get_mut(&ticket)
         {
@@ -578,3 +605,5 @@ impl Jobs {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod turns_tests;

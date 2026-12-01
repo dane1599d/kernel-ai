@@ -1,5 +1,13 @@
 //! Who gets the next quantum: the highest class with anything waiting, then within
 //! it the foreground's oldest, or aging, then deficit round robin over tokens.
+//!
+//! **Whole jobs** (llm runs an agent's job whole, not quantum by quantum; F4's
+//! follow-up): the same order picks the next job, and the agent pays the tokens
+//! its run took after it ran ([`Scheduler::paid_whole`]), so its deficit may go
+//! below zero. An agent is served while its deficit is above zero, and a debt is
+//! paid off by the visits that pass it over, so over many jobs each agent of a
+//! class gets the tokens its weight says, however long its jobs. An agent alone
+//! in its class owes nothing: it took no one's turn.
 
 use crate::sched::{Pick, Scheduler};
 use crate::{AGING_MS, AgentId, BLOCK_TOKENS, Batch, Class, MAX_BATCH, Place, RequestId, Shape};
@@ -11,6 +19,7 @@ impl Scheduler {
         &mut self,
         now_ms: u64,
         open: Option<RequestId>,
+        whole: bool,
     ) -> Option<(RequestId, Pick)> {
         // An open grammar answer keeps the model unless a higher class waits.
         if let Some(open) = open
@@ -45,7 +54,7 @@ impl Scheduler {
             if aged.is_some() {
                 return aged.map(|id| (id, Pick::Aged));
             }
-            return self.round_robin(class).map(|id| (id, Pick::Fair));
+            return self.round_robin(class, whole).map(|id| (id, Pick::Fair));
         }
         None
     }
@@ -60,9 +69,10 @@ impl Scheduler {
     }
 
     /// Deficit round robin over tokens: each visit gives an agent its weight times
-    /// a block, and the agent is served while that covers its next quantum. Agents
-    /// are visited in id order, so the order is the same on every run.
-    fn round_robin(&mut self, class: Class) -> Option<RequestId> {
+    /// a block, and the agent is served while that covers its next quantum (a
+    /// whole job: while it is above zero). Agents are visited in id order, so the
+    /// order is the same on every run.
+    fn round_robin(&mut self, class: Class, whole: bool) -> Option<RequestId> {
         let at = class.index();
         let ring: Vec<AgentId> = self
             .agents
@@ -78,7 +88,11 @@ impl Scheduler {
             self.visits[at] = Default::default();
             return None;
         }
-        // A visit refills at least a block, which covers any quantum, so the second
+        if whole {
+            self.lift(&ring);
+        }
+        // A visit refills at least a block, which covers any quantum (and, after
+        // the lift, puts someone's whole-job deficit above zero), so the second
         // turn of this loop at the latest serves someone.
         for _ in 0..ring.len() * 2 + 2 {
             let agent = match self.visits[at].at.filter(|a| ring.contains(a)) {
@@ -91,19 +105,51 @@ impl Scheduler {
                         .find(|a| Some(*a) > last)
                         .unwrap_or(ring[0]);
                     let state = self.agents.get_mut(&next).expect("a ring agent is known");
-                    state.deficit += i64::from(state.agent.weight) * i64::from(BLOCK_TOKENS);
+                    state.deficit += refill(state.agent.weight);
                     self.visits[at].at = Some(next);
                     self.visits[at].last = Some(next);
                     next
                 }
             };
             let head = self.head(agent, class)?;
-            if self.agents[&agent].deficit >= i64::from(self.reqs[&head].cost()) {
+            let cost = match whole {
+                true => 1,
+                false => i64::from(self.reqs[&head].cost()),
+            };
+            if self.agents[&agent].deficit >= cost {
                 return Some(head);
             }
             self.visits[at].at = None;
         }
         None
+    }
+
+    /// Before a whole job's pick in `ring`: an agent alone owes nothing, and
+    /// when every agent is in debt, the passes in which none would be served are
+    /// made at once, each agent refilled as often as it would have been.
+    fn lift(&mut self, ring: &[AgentId]) {
+        if let [alone] = ring {
+            let state = self.agents.get_mut(alone).expect("a ring agent is known");
+            state.deficit = state.deficit.max(0);
+            return;
+        }
+        // Visits each agent needs before it is above zero, and so the passes
+        // in which nobody is.
+        let passes = ring
+            .iter()
+            .map(|a| {
+                let state = &self.agents[a];
+                (-state.deficit).max(-1) / refill(state.agent.weight) + 1
+            })
+            .min()
+            .unwrap_or(1)
+            - 1;
+        if passes > 0 {
+            for a in ring {
+                let state = self.agents.get_mut(a).expect("a ring agent is known");
+                state.deficit += passes * refill(state.agent.weight);
+            }
+        }
     }
 
     /// The sequences that decode beside `lead` when batching is on: another agent's
@@ -148,4 +194,9 @@ impl Scheduler {
         }
         found
     }
+}
+
+/// What a visit gives an agent of `weight`: its weight times a block.
+pub(crate) fn refill(weight: u32) -> i64 {
+    i64::from(weight.max(1)) * i64::from(BLOCK_TOKENS)
 }

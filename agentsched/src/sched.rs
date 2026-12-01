@@ -276,7 +276,7 @@ impl Scheduler {
         if let Some(end) = self.expired() {
             return end;
         }
-        let Some((lead, pick)) = self.lead(now.ms, open) else {
+        let Some((lead, pick)) = self.lead(now.ms, open, false) else {
             self.last_call = Some((now.ms, Vec::new()));
             return Decision::Idle;
         };
@@ -424,6 +424,17 @@ impl Scheduler {
     /// Takes `request` out: its slot and snapshot are free, and an agent with
     /// nothing else in its class starts its next visit with no deficit.
     pub(crate) fn remove(&mut self, request: RequestId) {
+        self.remove_as(request, false);
+    }
+
+    /// [`Scheduler::finish`] of a request run whole ([`Scheduler::next_whole`]):
+    /// its agent keeps a debt until visits pay it, and what is left of its
+    /// visit, at most one visit's tokens, for its next job.
+    pub fn finish_whole(&mut self, request: RequestId) {
+        self.remove_as(request, true);
+    }
+
+    fn remove_as(&mut self, request: RequestId, whole: bool) {
         let Some(req) = self.reqs.remove(&request) else {
             return;
         };
@@ -436,7 +447,38 @@ impl Scheduler {
             .any(|r| r.agent == req.agent && r.class == req.class)
             && let Some(state) = self.agents.get_mut(&req.agent)
         {
-            state.deficit = 0;
+            state.deficit = match whole {
+                true => state.deficit.min(crate::pick::refill(state.agent.weight)),
+                false => 0,
+            };
+        }
+    }
+
+    /// The request whose job runs next when the caller runs each whole (llm's
+    /// agent jobs): the highest class waiting, then within it the oldest of the
+    /// foreground, else one waiting over [`crate::AGING_MS`] in its class, else
+    /// deficit round robin over tokens. Tell it what the run took with
+    /// [`Scheduler::paid_whole`].
+    pub fn next_whole(&mut self, now_ms: u64) -> Option<RequestId> {
+        self.lead(now_ms, None, true).map(|(id, _)| id)
+    }
+
+    /// A whole run of `agent`'s `request` (gone if it finished or was stopped)
+    /// took `tokens` at `now_ms`: its agent pays them from its deficit, however
+    /// it was picked, and a request that waits again waits from now.
+    pub fn paid_whole(
+        &mut self,
+        agent: AgentId,
+        request: Option<RequestId>,
+        tokens: u32,
+        now_ms: u64,
+    ) {
+        if let Some(state) = self.agents.get_mut(&agent) {
+            state.deficit -= i64::from(tokens);
+        }
+        if let Some(req) = request.and_then(|id| self.reqs.get_mut(&id)) {
+            req.waiting_since_ms = now_ms;
+            req.last_run_ms = now_ms;
         }
     }
 }

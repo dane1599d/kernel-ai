@@ -273,6 +273,26 @@ pub(super) const CASES: &[TestCase] = &[
             "test=agent-spill llm.agent_quantum_ms=1000 llm.agent_pool_mib=0",
         )
     },
+    // F4's follow-up (`kernel/src/preempt_tests.rs`, `check_classes`): `index`'s
+    // ask, embedding work, is under way when `goals`, background work, starts
+    // one. index's run gives way to the higher class, goals' answer comes first,
+    // and both answer as the host engine alone does (local_golden=).
+    TestCase {
+        disk: Some(Fixture::LocalAsk),
+        server: false,
+        expect: &[
+            "agent-classes: index started an ask",
+            "agent-classes: goals started an ask while index's was under way",
+            " gave way to a job of a higher class",
+            "agent-classes: goals' answer came first; index's waits",
+            "agent-classes: both answers equal their answer alone; the background's came first",
+        ],
+        forbid: PREEMPT_FORBID,
+        ..case(
+            "agent-classes",
+            "test=agent-classes llm.agent_quantum_ms=1000",
+        )
+    },
     // L5's exit test: the model on the disk writes the script for a plain-English
     // request, and the shell checks it, with no server. xtask adds the shell's
     // reply, worked out on the host, as an exact line.
