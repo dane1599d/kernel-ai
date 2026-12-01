@@ -78,10 +78,13 @@ const LOCAL_STACK_PAGES: u64 = 64;
 /// own; control characters are refused as well.
 pub fn plan_line() -> String {
     let model = crate::model::get().is_some() || crate::model::fill::pending();
+    // The pool's pages (F4) are a ceiling beside the engine's, and llm is told
+    // them, as `pool_mib=`, so it never keeps more in RAM than it may commit.
+    let pool = crate::model::pool_pages();
     let mut line = match model {
         true => format!(
             "llm caps=serve+net+model+threads netdest=llm burst_ms=10000 pages={} stack_pages={LOCAL_STACK_PAGES}",
-            crate::model::holder_pages() + LOCAL_STACK_PAGES
+            crate::model::holder_pages() + pool + LOCAL_STACK_PAGES
         ),
         false => format!(
             "llm caps=serve+net netdest=llm burst_ms=10000 pages={}",
@@ -89,6 +92,9 @@ pub fn plan_line() -> String {
         ),
     };
     let mut passed = String::new();
+    if model && pool > 0 {
+        passed.push_str(&format!(" pool_mib={}", pool / 256));
+    }
     if let Some((ip, port, model)) = target() {
         passed.push_str(&format!(" host={ip}:{port}"));
         if model.chars().all(|c| !c.is_whitespace() && !c.is_control()) {
