@@ -133,8 +133,22 @@ fn run() -> i32 {
                 _ => {}
             }
         }
+        // A step on the person's card waits for them as a question does, though
+        // goalcore sees the goal as active with a step in flight.
+        for goal in core::mem::take(&mut agent.steps.carded) {
+            if let Some(goal) = agent.goals.get(goal) {
+                post_line(&format!(
+                    "Goal '{}' is waiting for you: its next step is on your card",
+                    goal.text
+                ));
+            }
+        }
         // How the agent stands, for the panel's header, when it changed.
-        let state = agent.goals.agent_state();
+        let state = if agent.steps.on_card.is_empty() {
+            agent.goals.agent_state()
+        } else {
+            Some(goalcore::AgentState::Waiting)
+        };
         if state != told {
             let word = state.map_or("none", goalcore::AgentState::word);
             match call_shell(&format!("agent-step state {word}")) {
@@ -155,6 +169,11 @@ fn post(event: &Event) {
         Event::Waiting { line, .. } => line,
         _ => return,
     };
+    post_line(line);
+}
+
+/// One line for the panel's history, through the shell.
+fn post_line(line: &str) {
     match call_shell(&format!("agent-step post {line}")) {
         Ok(reply) if reply.starts_with("ok") => {}
         Ok(reply) => println!("goals: the panel's line was not posted: {reply}"),
@@ -390,6 +409,9 @@ fn targets(call: &llmproto::act::Call) -> Vec<String> {
 struct ShellSteps {
     refused: Vec<u64>,
     on_card: BTreeMap<u64, u64>,
+    /// Goals whose step went on the card since the last turn ended: the person is
+    /// waited on, which the panel says (G3).
+    carded: Vec<u64>,
 }
 
 impl Steps<String> for ShellSteps {
@@ -413,6 +435,7 @@ impl Steps<String> for ShellSteps {
         match read {
             Reply::Asked(entry) => {
                 self.on_card.insert(goal, entry);
+                self.carded.push(goal);
                 Outcome::Later
             }
             Reply::Waiting => Outcome::Later,
