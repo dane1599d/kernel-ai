@@ -150,6 +150,11 @@ impl Local {
     /// one was found. States kept before are let go.
     pub fn set_pool(&mut self, pool_bytes: u64) -> bool {
         self.kept = store(pool_bytes);
+        self.spills()
+    }
+
+    /// Whether a spill region was found.
+    pub fn spills(&self) -> bool {
         self.kept.has_region()
     }
 }

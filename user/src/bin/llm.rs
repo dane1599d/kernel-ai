@@ -218,8 +218,12 @@ fn main() -> i32 {
         partways: Default::default(),
         quantum_ms: arg(&args, "agent_quantum_ms").map_or(0, |ms| ms.parse().unwrap_or(0)),
     };
-    let pool_mib = arg(&args, "agent_pool_mib").map_or(0, |mib| mib.parse().unwrap_or(0));
-    kept::set_up(&mut backends, pool_mib);
+    let mib = |name| arg(&args, name).and_then(|mib| mib.parse().ok());
+    kept::set_up(
+        &mut backends,
+        mib("pool_mib").unwrap_or(0),
+        mib("agent_pool_mib"),
+    );
     let mut request = vec![0u8; kabi::MAX_MESSAGE];
     let mut response = vec![0u8; http::MAX_RESPONSE];
     // App rounds the shell starts and comes back for (`llmproto::appjob`).

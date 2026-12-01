@@ -23,9 +23,15 @@ use llmproto::chat;
 use llmproto::local::Partway;
 use user::println;
 
-/// Gives the pool `mib` MiB (a test boot's `agent_pool_mib`, else 0: the pool's
-/// pages are not llm's yet) and looks for the spill region.
-pub(super) fn set_up(backends: &mut Backends, mib: u64) {
+/// Gives the pool what llm holds for it, and looks for the spill region. The
+/// pool is the `granted` MiB the kernel's plan line gives llm beside its engine
+/// (`pool_mib=`; with none, 0, and every answer that gives way spills), never
+/// more: a test boot's `agent_pool_mib` (`test` here) can only lower it. So a
+/// snapshot's pages are always ones llm's quota holds, and a refused one
+/// (MEM_COMMIT's NoMemory, a failed `try_reserve`) spills instead: the heap is
+/// never pushed past the quota, which would end llm.
+pub(super) fn set_up(backends: &mut Backends, granted: u64, test: Option<u64>) {
+    let mib = test.map_or(granted, |test| test.min(granted));
     let Some(Ok(local)) = &mut backends.local else {
         backends.jobs.set_pool_bytes(0);
         backends.jobs.set_spill(false);
@@ -126,20 +132,32 @@ pub(super) fn keep(backends: &mut Backends, ticket: u64, badge: u64, partway: Pa
                 );
             }
             Park::To(to @ (Place::Ram | Place::Spill)) => {
-                match local.keep(badge, ticket, to) {
-                    Ok(()) => {
-                        backends.jobs.kept(ticket, to, bytes, at);
-                        println!(
-                            "agent: job {ticket}'s answer is kept in {} ({bytes} bytes)",
-                            words(to)
-                        );
+                let mut to = to;
+                let kept = loop {
+                    match local.keep(badge, ticket, to) {
+                        Ok(()) => break Some(to),
+                        // The pool's memory was refused: the state spills.
+                        Err(why) if to == Place::Ram && local.spills() => {
+                            println!(
+                                "agent: job {ticket}'s answer did not fit the pool ({why:?}); it spills"
+                            );
+                            to = Place::Spill;
+                        }
+                        Err(why) => {
+                            println!(
+                                "agent: job {ticket}'s answer was not kept in {} ({why:?})",
+                                words(to)
+                            );
+                            break None;
+                        }
                     }
-                    Err(why) => {
-                        println!(
-                            "agent: job {ticket}'s answer was not kept in {} ({why:?})",
-                            words(to)
-                        );
-                    }
+                };
+                if let Some(to) = kept {
+                    backends.jobs.kept(ticket, to, bytes, at);
+                    println!(
+                        "agent: job {ticket}'s answer is kept in {} ({bytes} bytes)",
+                        words(to)
+                    );
                 }
                 return;
             }
