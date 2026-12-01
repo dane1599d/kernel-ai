@@ -18,8 +18,12 @@
 //!   of the volume still holding a forgotten record, so forgetting forgets once
 //!   the record's 10-minute undo has passed. It is taken only on a handle in
 //!   this volume, with DELETE, outside any action, and commits.
+//! - [`Request::TrashDrop`] is how a forgotten record goes for good once its
+//!   undo has passed: forgetting is a trash, whose restore is the undo, and
+//!   this removes that one item from the trash and purges it in one commit,
+//!   leaving every other forgotten record's undo as it was.
 
-use crate::{BASE, Call, DIR_RIGHTS, Mint, Server, error, stat};
+use crate::{BASE, Call, DIR_RIGHTS, Mint, Server, Target, error, stat};
 #[cfg(doc)]
 use fsproto::Request;
 use fsproto::{Error, Reply};
@@ -75,15 +79,10 @@ impl<D: BlockDev> Server<D> {
     /// the trash), is Invalid, since every snapshot holds the root and a live
     /// record's snapshots are other records' open undo windows too.
     pub(crate) fn purge(&mut self, call: &Call, object: u64) -> Result<Reply, Error> {
-        let delete = call.rights.contains(kabi::handle::Rights::DELETE);
-        if Badge::parse(call.badge).volume != MEMORY || !delete {
-            return Err(Error::Permission);
-        }
-        // Another caller's action is answered Busy before any request reaches
-        // here (`Server::answer`); the caller's own is refused. The root is
-        // always live, so the check below refuses it too: named here so it
-        // never depends on that.
-        if self.owner.is_some() || object == ROOT {
+        self.purge_allowed(call)?;
+        // The root is always live, so the check below refuses it too: named
+        // here so it never depends on that.
+        if object == ROOT {
             return Err(Error::Invalid);
         }
         let fs = self.fs();
@@ -94,6 +93,51 @@ impl<D: BlockDev> Server<D> {
             Err(e) => return Err(error(e)),
         }
         let count = fs.purge(object).map_err(error)?;
+        Ok(Reply::Emptied {
+            count: count as u64,
+        })
+    }
+
+    /// Purge's and TrashDrop's gate: a handle in `memory` with DELETE, outside
+    /// any action. Another caller's action is answered Busy before any
+    /// request reaches here (`Server::answer`); the caller's own is refused.
+    fn purge_allowed(&self, call: &Call) -> Result<(), Error> {
+        let delete = call.rights.contains(kabi::handle::Rights::DELETE);
+        if Badge::parse(call.badge).volume != MEMORY || !delete {
+            return Err(Error::Permission);
+        }
+        match self.owner {
+            Some(_) => Err(Error::Invalid),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Request::TrashDrop`]: trashed file `id` from beneath `target`'s `Dir`
+    /// removed for good, then the snapshots of `memory` holding its object
+    /// dropped, how many in [`Reply::Emptied`]. A trashed folder is Invalid. One commit, made by the
+    /// caller's answer; a failure drops both.
+    pub(crate) fn trash_drop(
+        &mut self,
+        call: &Call,
+        target: &Target,
+        id: u64,
+    ) -> Result<Reply, Error> {
+        self.purge_allowed(call)?;
+        if target.file {
+            return Err(Error::NotDir);
+        }
+        let (item, _) = self
+            .beneath(target.object)?
+            .into_iter()
+            .find(|(item, _)| item.folder == id)
+            .ok_or(Error::NotFound)?;
+        // A record is one file; purge takes only the item's own object, so a
+        // folder, whose contents other snapshots may hold, is refused.
+        if self.fs().stat(item.ino).map_err(error)?.kind != kaifs::FileType::File {
+            return Err(Error::Invalid);
+        }
+        self.drop_slot(item.folder, true)?;
+        let count = self.fs().purge(item.ino).map_err(error)?;
         Ok(Reply::Emptied {
             count: count as u64,
         })
