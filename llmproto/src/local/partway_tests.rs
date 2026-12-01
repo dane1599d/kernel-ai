@@ -227,11 +227,11 @@ fn the_answer_so_far_is_cut_off() {
     assert!(so_far.text.len() < whole.text.len());
 }
 
-/// Started again with its slot taken, and stopped again before its end: the run
-/// says what it dropped, carries on from its new place, and answers as alone.
-/// A run that carried on says nothing dropped.
+/// Whether the slot holds it, asked before a run: a stop leaves it held, another
+/// prompt in its slot does not, and the prompt again (taken from the cache, then
+/// stopped) holds it again as the run's own, which carries on to the answer.
 #[test]
-fn started_again_and_stopped_again_it_says_so_and_carries_on() {
+fn held_by_says_whether_it_carries_on() {
     let request = request("hi");
     let bytes = fixture::local_ask();
     let whole = alone(&bytes, Tier::best(), &request);
@@ -244,11 +244,12 @@ fn started_again_and_stopped_again_it_says_so_and_carries_on() {
         }
     };
     let first = partway(run(&mut engine, &request, None, stop_at(3)));
-    assert_eq!(first.started_again(), None);
+    assert!(first.held_by(&engine, &request));
+    assert!(!first.held_by(&engine, &request_other()));
     complete(&mut engine, &request_other(), |_| Next::Continue).unwrap();
-    let again = partway(run(&mut engine, &request, Some(first), stop_at(5)));
-    assert_eq!((again.started_again(), again.made()), (Some(3), 5));
-    let on = partway(run(&mut engine, &request, Some(again), stop_at(2)));
-    assert_eq!((on.started_again(), on.made()), (None, 7));
-    assert_eq!(finish(&mut engine, &request, on), Run::Resumed(7, whole));
+    assert!(!first.held_by(&engine, &request));
+    let again = partway(run(&mut engine, &request, None, stop_at(5)));
+    assert_eq!(again.made(), 5);
+    assert!(again.held_by(&engine, &request));
+    assert_eq!(finish(&mut engine, &request, again), Run::Resumed(5, whole));
 }

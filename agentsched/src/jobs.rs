@@ -34,6 +34,9 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 
+mod gate;
+pub use gate::{Check, Gate};
+
 /// The badge of a route that is no agent's.
 pub const NO_AGENT: u64 = 0;
 /// `kai`'s badge: the shell, which is the person.
@@ -226,9 +229,11 @@ pub struct Job {
     pub pid: u64,
     /// When its answer was kept, in the loop's milliseconds.
     pub done_ms: u64,
-    /// How long it has run, over all its runs: a run that gave way to the
-    /// person's request and carried on later counts both (ADR 0013 section 2's
-    /// time per request). Past [`REQUEST_MS`] it ends ([`Jobs::next_job`]).
+    /// How long the work it keeps has run (ADR 0013 section 2's time per
+    /// request): a run that gave way to the person's request and carried on later
+    /// counts both, and one that starts again from its prompt
+    /// ([`Jobs::from_prompt`]) counts from there. Past [`REQUEST_MS`] it ends
+    /// ([`Jobs::next_job`]).
     pub ran_ms: u64,
 }
 
@@ -307,6 +312,17 @@ impl Jobs {
         self.jobs
             .get(&ticket)
             .map_or(0, |job| REQUEST_MS.saturating_sub(job.ran_ms))
+    }
+
+    /// Job `ticket`'s run, from [`Jobs::next_job`], starts from its prompt: what
+    /// its earlier runs computed is thrown away, so their time no longer counts
+    /// toward its [`REQUEST_MS`]. A job the person's requests stop again and
+    /// again is not timed out for work it does not keep; the tokens those runs
+    /// took stay charged to its agent's day ([`Jobs::ran`]).
+    pub fn from_prompt(&mut self, ticket: u64) {
+        if let Some(job) = self.jobs.get_mut(&ticket) {
+            job.ran_ms = 0;
+        }
     }
 
     /// Ends the waiting jobs that have run [`REQUEST_MS`] or more.

@@ -247,7 +247,16 @@ fn main() -> i32 {
         // at first and when history changed, the script prompt at first and after
         // another prompt took the script slot, but not while an agent's answer
         // that gave way waits in it. A warm-up a request cut short is finished at
-        // the next idle turn.
+        // the next idle turn. An answer whose job no longer waits (it timed out,
+        // or its agent stopped it) is let go here, before the slot is warmed.
+        if let Some((ticket, _)) = &backends.partway
+            && backends
+                .jobs
+                .job(*ticket)
+                .is_none_or(|job| job.queued.is_none())
+        {
+            backends.partway = None;
+        }
         let held = backends.partway.is_some();
         let waiting = match local {
             Some(local) if stale => {

@@ -19,7 +19,7 @@
 // `script` is the parent's function and, by its import, `llmproto::script`.
 use super::{Backends, MAX_ERROR_CHARS, handle, local, recv, script};
 use agentsched::Now;
-use agentsched::jobs::{self, Caller, Jobs};
+use agentsched::jobs::{self, Caller, Check, Gate, Jobs};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -98,13 +98,19 @@ pub(super) fn run_agent_job(
     };
     let (kind, owner) = (job.kind, job.badge);
     let text = format!("{} {}", kind.word(), job.request);
-    let until =
-        sys::time_ns().saturating_add(backends.jobs.time_left_ms(ticket).saturating_mul(1_000_000));
-    // Another job's answer partway is lost to this one, which takes its slot.
+    // Another job's answer partway is lost to this one, which takes its slot;
+    // this job's own carries on only while the slot still holds it.
     let from = match backends.partway.take() {
-        Some((held, partway)) if held == ticket => Some(partway),
+        Some((held, partway)) if held == ticket => held_still(backends, &text, partway),
         _ => None,
     };
+    // A run from its prompt keeps nothing of the job's earlier runs: their time
+    // no longer counts toward its time per request (their tokens do, a day's).
+    if from.is_none() {
+        backends.jobs.from_prompt(ticket);
+    }
+    let until =
+        sys::time_ns().saturating_add(backends.jobs.time_left_ms(ticket).saturating_mul(1_000_000));
     let quantum_ms = backends.quantum_ms;
     let local = matches!(backends.local, Some(Ok(_)));
     let mut response = vec![0u8; http::MAX_RESPONSE];
@@ -122,22 +128,23 @@ pub(super) fn run_agent_job(
         Jobs::new(agentsched::Config::default(), 0),
     );
     let mut came = None;
-    let mut polled = 0;
+    let mut gate = Gate::new(until, AGENT_POLL_NS);
     let mut timed_out = false;
     let mut stop = || {
-        let at = sys::time_ns();
-        if at >= until {
-            timed_out = true;
-            return true;
-        }
-        if came.is_none() && at.saturating_sub(polled) >= AGENT_POLL_NS {
-            polled = at;
-            let running = Running {
-                ticket,
-                owner,
-                health: &health_now,
-            };
-            job_poll(request, caller, &mut came, &mut jobs, &running);
+        match gate.check(sys::time_ns()) {
+            Check::Cut => {
+                timed_out = true;
+                return true;
+            }
+            Check::Poll if came.is_none() => {
+                let running = Running {
+                    ticket,
+                    owner,
+                    health: &health_now,
+                };
+                job_poll(request, caller, &mut came, &mut jobs, &running);
+            }
+            _ => {}
         }
         came.is_some()
     };
@@ -168,7 +175,10 @@ pub(super) fn run_agent_job(
                 "agent: job {ticket} gave way after {} tokens of its answer",
                 partway.made()
             );
-            backends.partway = Some((ticket, partway));
+            // Out of time, it ends (`Jobs::next_job`): nothing to carry on.
+            if !timed_out {
+                backends.partway = Some((ticket, partway));
+            }
             Err(String::from("gave way"))
         }
         // Only a stop of the job's own makes one partway: else, as cut off.
@@ -200,7 +210,39 @@ pub(super) fn run_agent_job(
         Err(error) => format!("err {}", printable(&error, MAX_ERROR_CHARS, 1)),
     });
     backends.jobs.ran(ticket, used, now(), reply);
+    // A partway answer is kept only while its job waits to carry it on: one
+    // that timed out or that its agent stopped leaves the slot to be warmed.
+    if backends
+        .jobs
+        .job(ticket)
+        .is_none_or(|job| job.queued.is_none())
+    {
+        backends.partway = None;
+    }
     came
+}
+
+/// `partway`, the answer job `text` gave way in, if the script slot still holds
+/// it: else it starts again from its prompt, and says so.
+fn held_still(backends: &mut Backends, text: &str, partway: Partway) -> Option<Partway> {
+    let Some(Ok(local)) = &mut backends.local else {
+        return None;
+    };
+    if local.holds(&partway, &chat::ask(question(text))) {
+        return Some(partway);
+    }
+    if partway.made() > 0 {
+        println!(
+            "agent: an ask that gave way at token {} started again from its prompt: its slot was taken",
+            partway.made()
+        );
+    }
+    None
+}
+
+/// The question in an `ask` job's `text`.
+fn question(text: &str) -> &str {
+    text.split_once(' ').map_or("", |(_, rest)| rest).trim()
 }
 
 /// An agent's `act` job: one tagged call, decoded with no conversation, never the
@@ -261,37 +303,18 @@ fn agent_ask(
     from: Option<Partway>,
     stop: &mut dyn FnMut(&Step) -> bool,
 ) -> Asked {
-    let question = text.split_once(' ').map_or("", |(_, rest)| rest).trim();
     let Some(Ok(local)) = &mut backends.local else {
         return handle(backends, text, response).into();
     };
-    let tried = from.as_ref().map(Partway::made);
-    match local.complete_from(&chat::ask(question), from, stop) {
-        Ok(Run::Partway(partway)) => {
-            // It started again and gave way again before its end: said now.
-            if let Some(made) = partway.started_again() {
-                restarted(made);
-            }
-            Asked::Partway(partway)
-        }
+    match local.complete_from(&chat::ask(question(text)), from, stop) {
+        Ok(Run::Partway(partway)) => Asked::Partway(partway),
         Ok(Run::Resumed(made, done)) => {
             println!("agent: an ask carried on from token {made} in its slot");
             chat::answer(&done).into()
         }
-        Ok(Run::Done(done)) => {
-            if let Some(made) = tried.filter(|&made| made > 0) {
-                restarted(made);
-            }
-            chat::answer(&done).into()
-        }
+        Ok(Run::Done(done)) => chat::answer(&done).into(),
         Err(error) => Asked::Answer(Err(error)),
     }
-}
-
-fn restarted(made: usize) {
-    println!(
-        "agent: an ask that gave way at token {made} started again from its prompt: its slot was taken"
-    );
 }
 
 /// A `health` reply while an agent's job runs on the local model: the last

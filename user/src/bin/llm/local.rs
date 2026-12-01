@@ -422,6 +422,13 @@ impl Local {
         }
     }
 
+    /// Whether the script slot still holds `partway`, an answer to `request`
+    /// that gave way: it carries on, else starts again from its prompt.
+    pub fn holds(&mut self, partway: &Partway, request: &chat::Request) -> bool {
+        self.engine.use_slot(SLOTS.script);
+        partway.held_by(&self.engine, request)
+    }
+
     /// [`Self::complete`], carried on from `from` while the script slot still
     /// holds it, with `stop` asked after every step: an agent's `ask` gives way to a
     /// request that comes, at the end of a quantum, and goes on from there later
