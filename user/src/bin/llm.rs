@@ -299,8 +299,13 @@ fn main() -> i32 {
             ),
             came => came,
         };
-        // Named spill files left to zero: look again in 1 ms, not 60 s.
-        let wait_ms = if tidying { 1 } else { 0 };
+        // Named spill files left to zero, or any agent's job waiting (the next
+        // runs at once, not when some request comes): look again in 1 ms, not 60 s.
+        let wait_ms = if tidying || backends.jobs.waiting() {
+            1
+        } else {
+            0
+        };
         let len = match waiting.map_or_else(|| recv(&mut request, wait_ms, &mut caller), Ok) {
             Ok(len) => len.min(request.len()),
             Err(kabi::Error::TimedOut) => continue,

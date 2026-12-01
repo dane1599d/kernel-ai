@@ -102,7 +102,7 @@ impl Jobs {
         if self.ram_bytes(None) + bytes <= self.pool_bytes {
             return Park::To(Place::Ram);
         }
-        let class = self.class(job.badge);
+        let class = self.class(ticket);
         match self.demotable(class, ticket, now_ms) {
             Some(snapshot) => Park::Demote {
                 ticket: snapshot,
@@ -122,7 +122,7 @@ impl Jobs {
                 return;
             }
         };
-        let class = self.class(badge);
+        let class = self.class(ticket);
         // Its age runs from when it was first kept, through restores, until
         // the job starts again from its prompt (`Jobs::from_prompt`).
         let kept_ms = *self.since.entry(ticket).or_insert(now_ms);
@@ -142,6 +142,7 @@ impl Jobs {
     /// now, if it has not already, wherever it is kept, its slot alone too.
     pub fn gave_way(&mut self, ticket: u64, now_ms: u64) {
         self.since.entry(ticket).or_insert(now_ms);
+        self.last_gave = Some(ticket);
     }
 
     /// Whether job `ticket`'s state is [`KEEP_MS`] old or older: it may not
@@ -207,9 +208,12 @@ impl Jobs {
             .sum()
     }
 
-    fn class(&self, badge: u64) -> Class {
-        self.sched
-            .class_of(AgentId(badge as u32))
+    /// The class job `ticket` waits in (its request's, the scheduler's one
+    /// source); the lowest for one that no longer waits.
+    pub(super) fn class(&self, ticket: u64) -> Class {
+        self.jobs
+            .get(&ticket)
+            .and_then(|job| self.class_of(job))
             .unwrap_or(Class::Index)
     }
 

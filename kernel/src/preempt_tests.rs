@@ -23,11 +23,16 @@
 //! (`llm.agent_pool_mib=0`) and a `kai-cache` disk: the agent's answer is
 //! spilled as it gives way, the typed `ask hi` takes its slot, and the answer
 //! comes back from the spill region, exactly, with no `new` between.
+//!
+//! `test=agent-classes` (F4's follow-up) has no person's line: `index`'s ask,
+//! embedding work, is under way when `goals`, background work, starts one.
+//! index's run gives way at the step's end that sees it, goals' answer comes
+//! first, and index's then comes too; each has the golden hash, its answer alone.
 
 use crate::ipc::{self, Extra};
 use crate::{hpet, llm, local_tests, log, model, terminal, threads};
 use alloc::string::String;
-use kabi::handle::agent::GOALS;
+use kabi::handle::agent::{GOALS, INDEX};
 use kabi::model::fnv1a;
 
 /// Which case runs.
@@ -49,13 +54,18 @@ const AGENT_PID: u64 = 0;
 
 /// `text` to llm on the route `goals`' badge is on.
 fn as_agent(text: &str) -> Result<String, &'static str> {
+    as_badge(GOALS, text, "agent-preempt: llm did not answer the agent")
+}
+
+/// `text` to llm on the route agent `badge` is on; `why` if llm does not answer.
+fn as_badge(badge: u64, text: &str, why: &'static str) -> Result<String, &'static str> {
     let deadline = hpet::nanos() + CALL_MS * 1_000_000;
     let extra = Extra {
-        badge: GOALS,
+        badge,
         ..Extra::default()
     };
     let (reply, ..) = ipc::call_with("llm", text.as_bytes(), AGENT_PID, deadline, || false, extra)
-        .map_err(|_| "agent-preempt: llm did not answer the agent")?;
+        .map_err(|_| why)?;
     Ok(String::from_utf8_lossy(&reply).into_owned())
 }
 
@@ -156,4 +166,81 @@ fn run(case: Case, cmdline: &str) -> Result<(), &'static str> {
     }
     log!("{name}: the agent's answer equals its answer alone, after the person's line came first");
     Ok(())
+}
+
+/// `test=agent-classes`: see the module's docs.
+pub fn check_classes(cmdline: &str) -> Result<(), &'static str> {
+    if llm::target().is_some() {
+        return Err("agent-classes: the boot names an LLM server; this case runs without one");
+    }
+    let golden = local_tests::golden(cmdline)
+        .ok_or("agent-classes: the command line has no local_golden=")?;
+    if model::get().is_none() {
+        return Err("agent-classes: the kai-model disk was not loaded");
+    }
+    wait(WAIT_MS, || ipc::server_of("llm").is_some() && llm::warm())
+        .map_err(|_| "agent-classes: llm did not come up warm")?;
+    // The model's health line, which xtask looks for on every model disk's boot.
+    let health = llm::health().map_err(|_| "agent-classes: llm's health failed")?;
+    log!("agent-classes: health: {health}");
+    let index = start_ask(INDEX)?;
+    log!("agent-classes: index started an ask");
+    threads::sleep_ms(UNDER_WAY_MS);
+    if taken(INDEX, &index)?.is_some() {
+        return Err("agent-classes: index's answer came before goals' ask");
+    }
+    let goals = start_ask(GOALS)?;
+    log!("agent-classes: goals started an ask while index's was under way");
+    let mut first = None;
+    wait(WAIT_MS, || {
+        first = taken(GOALS, &goals).ok().flatten();
+        first.is_some()
+    })
+    .map_err(|_| "agent-classes: goals' answer never came")?;
+    if taken(INDEX, &index)?.is_some() {
+        return Err("agent-classes: index's answer came before goals'");
+    }
+    log!("agent-classes: goals' answer came first; index's waits");
+    let mut second = None;
+    wait(WAIT_MS, || {
+        second = taken(INDEX, &index).ok().flatten();
+        second.is_some()
+    })
+    .map_err(|_| "agent-classes: index's answer never came")?;
+    for (name, reply) in [("goals", first), ("index", second)] {
+        let reply = reply.unwrap_or_default();
+        // `used <n> ok <answer>`: what llm charged the agent, then its answer.
+        let answer = reply
+            .split_once(" ok ")
+            .filter(|(used, _)| used.starts_with("used "))
+            .map(|(_, answer)| answer)
+            .ok_or("agent-classes: a job did not answer")?;
+        if fnv1a(answer.as_bytes()) != golden {
+            log!("agent-classes: {name} got: {reply}");
+            return Err("agent-classes: an answer is not its answer alone");
+        }
+        // As the terminal shows an answer: xtask holds every boot of this
+        // disk to the golden answer's exact line.
+        log!("= {answer}");
+    }
+    log!("agent-classes: both answers equal their answer alone; the background's came first");
+    Ok(())
+}
+
+/// `agent-classes`' words when llm does not answer an agent's call.
+const NO_ANSWER: &str = "agent-classes: llm did not answer an agent";
+
+/// `ask hi` as agent `badge`: its ticket.
+fn start_ask(badge: u64) -> Result<String, &'static str> {
+    let started = as_badge(badge, "agent-start ask hi", NO_ANSWER)?;
+    started
+        .strip_prefix("ok ")
+        .map(String::from)
+        .ok_or("agent-classes: llm did not take an agent's ask")
+}
+
+/// Agent `badge`'s reply for `ticket`, once it is no longer pending.
+fn taken(badge: u64, ticket: &str) -> Result<Option<String>, &'static str> {
+    let reply = as_badge(badge, &alloc::format!("agent-take {ticket}"), NO_ANSWER)?;
+    Ok((reply != "pending").then_some(reply))
 }

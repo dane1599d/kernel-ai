@@ -83,7 +83,8 @@ const AGENT_POLL_NS: u64 = 50_000_000;
 /// came. Agents' commands, `warm` and `health` are answered at once and the job
 /// goes on; the person's request, or the job's own `agent-stop`, stops it, is
 /// answered next, and the job goes on in a later idle turn, exactly (ADR 0013
-/// section 2; [`jobs::while_job`]). A job that runs out of its time stops too,
+/// section 2; [`jobs::while_job`]). A job of a higher class's that an agent
+/// starts meanwhile stops it too, and runs in the next idle turn. A job that runs out of its time stops too,
 /// and ends. `Some(len)` when such a request came.
 pub(super) fn run_agent_job(
     backends: &mut Backends,
@@ -127,6 +128,8 @@ pub(super) fn run_agent_job(
     let mut came = None;
     let mut gate = Gate::new(until, AGENT_POLL_NS);
     let mut timed_out = false;
+    // A job of a higher class came: it runs next, and this run gives way.
+    let mut outranked = false;
     let mut stop = || {
         match gate.check(sys::time_ns()) {
             Check::Cut => {
@@ -140,10 +143,11 @@ pub(super) fn run_agent_job(
                     health: &health_now,
                 };
                 job_poll(request, caller, &mut came, &mut jobs, &running);
+                outranked |= came.is_none() && jobs.outranked(ticket);
             }
             _ => {}
         }
-        came.is_some()
+        came.is_some() || outranked
     };
     // What the job is charged, and told with its answer, is what it ran:
     // never the count left from the person's last request.
@@ -165,7 +169,10 @@ pub(super) fn run_agent_job(
         jobs::Kind::Act => agent_act(backends, &text, &mut response, &mut stop).into(),
     };
     backends.jobs = jobs;
-    let gave_way = came.is_some() || timed_out;
+    if outranked {
+        println!("agent: job {ticket} gave way to a job of a higher class");
+    }
+    let gave_way = came.is_some() || timed_out || outranked;
     let answer = match answer {
         Asked::Partway(partway) if gave_way => {
             println!(
@@ -181,7 +188,7 @@ pub(super) fn run_agent_job(
         // Only a stop of the job's own makes one partway: else, as cut off.
         Asked::Partway(partway) => chat::answer(&partway.cut_off()),
         Asked::Answer(answer) => {
-            if came.is_some() {
+            if came.is_some() || outranked {
                 println!(
                     "agent: job {ticket} gave way; its {} answer starts again from its prompt",
                     kind.word()
