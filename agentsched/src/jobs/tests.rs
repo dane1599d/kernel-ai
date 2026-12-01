@@ -564,3 +564,33 @@ fn a_new_run_of_an_agent_ends_the_old_runs_jobs() {
     );
     assert!(reply.starts_with("ok "), "{reply}");
 }
+
+/// F3: a job's time per request counts over all its runs, so one that gave way
+/// to the person and carried on is not given 120 s again each time. Once it has
+/// run [`REQUEST_MS`], it ends in the ADR's words, by name.
+#[test]
+fn a_jobs_time_counts_over_its_runs_and_ends_it_by_name() {
+    let mut jobs = jobs();
+    let t = ticket(&start(&mut jobs, GOALS, "agent-start ask what is due"));
+    let at = |ms| Now { ms, day: 1 };
+    assert_eq!(jobs.next_job(at(1_000)).map(|(t, _)| t), Some(t));
+    assert_eq!(jobs.time_left_ms(t), REQUEST_MS);
+    jobs.ran(t, 10, at(91_000), None);
+    assert_eq!(jobs.job(t).map(|job| job.ran_ms), Some(90_000));
+    assert_eq!(jobs.time_left_ms(t), 30_000);
+    // The person's request took 50 s: no time of the job's.
+    assert_eq!(jobs.next_job(at(141_000)).map(|(t, _)| t), Some(t));
+    jobs.ran(t, 10, at(171_000), None);
+    assert_eq!(jobs.time_left_ms(t), 0);
+    assert!(jobs.next_job(at(172_000)).is_none());
+    let take = jobs.handle(by(GOALS), Command::Take(t), 0, 0, at(172_000));
+    assert_eq!(
+        take,
+        "used 20 ended Timed out: the request from goals ran over 120 s"
+    );
+    // A run under the time carries on.
+    let t = ticket(&start(&mut jobs, GOALS, "agent-start ask again"));
+    assert_eq!(jobs.next_job(at(200_000)).map(|(t, _)| t), Some(t));
+    jobs.ran(t, 1, at(319_999), None);
+    assert_eq!(jobs.next_job(at(320_000)).map(|(t, _)| t), Some(t));
+}

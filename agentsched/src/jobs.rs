@@ -27,7 +27,8 @@
 //! is free text.
 
 use crate::{
-    Agent, AgentId, Ask, Class, Config, MAX_QUEUED, Now, Refusal, RequestId, Scheduler, Shape,
+    Agent, AgentId, Ask, Class, Config, End, MAX_QUEUED, Now, REQUEST_MS, Refusal, RequestId,
+    Scheduler, Shape,
 };
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -188,6 +189,17 @@ pub fn refusal_words(refusal: Refusal, name: &str) -> String {
     }
 }
 
+/// Why a request of agent `name`'s was ended, in the ADR's words.
+pub fn end_words(end: End, name: &str) -> String {
+    match end {
+        End::Timeout => format!(
+            "Timed out: the request from {name} ran over {} s",
+            REQUEST_MS / 1_000
+        ),
+        End::OverQuota { used, budget } => refusal_words(Refusal::OverQuota { used, budget }, name),
+    }
+}
+
 /// Who sent a request, as the kernel reports it (`RECV_H`): the process, and the
 /// badge of the route it came through. Only the badge names the agent; the pid
 /// only tells one run of it from the next ([`Jobs::handle`]).
@@ -214,6 +226,10 @@ pub struct Job {
     pub pid: u64,
     /// When its answer was kept, in the loop's milliseconds.
     pub done_ms: u64,
+    /// How long it has run, over all its runs: a run that gave way to the
+    /// person's request and carried on later counts both (ADR 0013 section 2's
+    /// time per request). Past [`REQUEST_MS`] it ends ([`Jobs::next_job`]).
+    pub ran_ms: u64,
 }
 
 /// Agents' jobs and the scheduler they wait in.
@@ -221,9 +237,10 @@ pub struct Jobs {
     sched: Scheduler,
     jobs: BTreeMap<u64, Job>,
     next_ticket: u64,
-    /// The job the loop runs, and its badge: [`Jobs::next_job`] hands it out and
-    /// [`Jobs::ran`] ends the run, charged even if the job was stopped meanwhile.
-    running: Option<(u64, u64)>,
+    /// The job the loop runs, its badge and when the run began: [`Jobs::next_job`]
+    /// hands it out and [`Jobs::ran`] ends the run, charged even if the job was
+    /// stopped meanwhile.
+    running: Option<(u64, u64, u64)>,
     /// Each badge's pid: the run of the agent whose jobs these are.
     instances: BTreeMap<u64, u64>,
     /// The loop's last time, in milliseconds.
@@ -265,10 +282,12 @@ impl Jobs {
     ///
     /// An agent whose day is spent runs nothing more: its waiting jobs end with
     /// `ended Over quota: ...` at `now` (a new day starts its count again), as
-    /// [`Scheduler::next`] ends a request (bug hunt 8, H8-10).
+    /// [`Scheduler::next`] ends a request (bug hunt 8, H8-10). A job that has run
+    /// over [`REQUEST_MS`], over all its runs, ends with `ended Timed out: ...`.
     pub fn next_job(&mut self, now: Now) -> Option<(u64, &Job)> {
         self.now_ms = now.ms;
         self.end_over_quota(now);
+        self.end_timed_out();
         let ticket = self
             .jobs
             .iter()
@@ -279,8 +298,29 @@ impl Jobs {
             })
             .map(|(ticket, _)| *ticket)?;
         let job = &self.jobs[&ticket];
-        self.running = Some((ticket, job.badge));
+        self.running = Some((ticket, job.badge, now.ms));
         Some((ticket, job))
+    }
+
+    /// The time job `ticket` may still run before it ends with a timeout.
+    pub fn time_left_ms(&self, ticket: u64) -> u64 {
+        self.jobs
+            .get(&ticket)
+            .map_or(0, |job| REQUEST_MS.saturating_sub(job.ran_ms))
+    }
+
+    /// Ends the waiting jobs that have run [`REQUEST_MS`] or more.
+    fn end_timed_out(&mut self) {
+        let over: alloc::vec::Vec<(RequestId, u64)> = self
+            .jobs
+            .values()
+            .filter(|job| job.ran_ms >= REQUEST_MS)
+            .filter_map(|job| Some((job.queued?, job.badge)))
+            .collect();
+        for (request, badge) in over {
+            let name = builtin_name(badge).unwrap_or("this agent");
+            self.ended(request, &end_words(End::Timeout, name));
+        }
     }
 
     /// Ends the waiting jobs of every agent whose day is spent.
@@ -304,15 +344,18 @@ impl Jobs {
     /// gave way to a request decoded them too and starts again from its prompt
     /// (bug hunt 8, H8-9). `reply` is its answer, or `None` when it was
     /// interrupted and waits to run again. A job its agent stopped meanwhile is
-    /// still charged, to the badge that ran it.
+    /// still charged, to the badge that ran it. The run's time, from
+    /// [`Jobs::next_job`] to `now`, counts toward the job's [`REQUEST_MS`].
     pub fn ran(&mut self, ticket: u64, tokens: u32, now: Now, reply: Option<String>) {
         self.now_ms = now.ms;
-        let badge = match self.running.take() {
-            Some((running, badge)) if running == ticket => Some(badge),
-            _ => self.jobs.get(&ticket).map(|job| job.badge),
+        let (badge, began) = match self.running.take() {
+            Some((running, badge, began)) if running == ticket => (Some(badge), Some(began)),
+            _ => (self.jobs.get(&ticket).map(|job| job.badge), None),
         };
         if let Some(job) = self.jobs.get_mut(&ticket) {
             job.used = job.used.saturating_add(tokens);
+            let took = began.map_or(0, |began| now.ms.saturating_sub(began));
+            job.ran_ms = job.ran_ms.saturating_add(took);
         }
         if let Some(badge) = badge {
             self.sched.charge_whole(AgentId(badge as u32), tokens, now);
@@ -447,6 +490,7 @@ impl Jobs {
                         used: 0,
                         pid: caller.pid,
                         done_ms: 0,
+                        ran_ms: 0,
                     },
                 );
                 format!("ok {ticket}")

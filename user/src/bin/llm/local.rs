@@ -11,13 +11,14 @@
 //! keeps its KV cache between requests, so a prompt that starts like the last one
 //! (the script system prompt, say) is not computed again.
 
+use crate::speed::Speed;
 use alloc::format;
 use alloc::string::String;
 use infer::Next;
 use infer::chat::{Budget, Engine, Step};
 use llmproto::act::{self, ActError, ActRequest, Call, History, Turn};
 use llmproto::chat::{self, Completion};
-use llmproto::local;
+use llmproto::local::{self, Partway, Run};
 use llmproto::query::{self, QueryRequest};
 use llmproto::script::{self, Answer, AnswerError, ScriptRequest};
 use llmproto::tune::{self, TuneRequest};
@@ -36,62 +37,6 @@ const SLEEP_EVERY_NS: u64 = 1_000_000_000;
 /// How often a request asks the kernel whether its caller pressed Stop.
 const STOP_CHECK_NS: u64 = 50_000_000;
 
-/// How fast an answer came, and how much of its prompt the cache held.
-#[derive(Clone, Copy)]
-struct Speed {
-    /// From the request to the first token of the answer.
-    first_ns: u64,
-    /// Tokens after the first, and the time they took.
-    tokens: usize,
-    decode_ns: u64,
-    /// Prompt tokens taken from the cache, and computed.
-    cached: usize,
-    computed: usize,
-    /// Answer tokens jump-forward fed as blocks, not decoded one by one.
-    forced: usize,
-}
-
-impl Speed {
-    fn per_second(&self) -> Option<f64> {
-        (self.tokens > 0 && self.decode_ns > 0)
-            .then(|| self.tokens as f64 * 1e9 / self.decode_ns as f64)
-    }
-
-    /// `tune`'s line: the prompt, the first token and the answer's rate.
-    fn timing(&self) -> String {
-        format!(
-            "{} prompt tokens ({} from the cache), first token after {} ms, {}",
-            self.cached + self.computed,
-            self.cached,
-            self.first_ns / 1_000_000,
-            self.rate()
-        )
-    }
-
-    fn rate(&self) -> String {
-        match self.per_second() {
-            Some(rate) => format!("{} more tokens at {rate:.2} tokens/s", self.tokens),
-            None => String::from("too short to time"),
-        }
-    }
-
-    fn describe(&self) -> String {
-        let rate = match self.per_second() {
-            Some(rate) => format!("{rate:.1} tokens/s"),
-            None => String::from("too short to time"),
-        };
-        let forced = match self.forced {
-            0 => String::new(),
-            n => format!(", {n} of {} answer tokens forced", self.tokens + 1),
-        };
-        format!(
-            "{rate}, {} of {} prompt tokens from the cache{forced}",
-            self.cached,
-            self.cached + self.computed
-        )
-    }
-}
-
 /// Prompt tokens a request must have computed for its prefill rate to count.
 const MEASURED_TOKENS: usize = 32;
 /// The prefill rate assumed before any is measured: a slow guest's.
@@ -99,38 +44,6 @@ const SLOW_TOKENS_PER_S: f64 = 10.0;
 /// Time kept for writing a short script after its prompt: 40 tokens at a slow
 /// guest's 8 tokens/s.
 const SCRIPT_DECODE_NS: u64 = 5_000_000_000;
-
-/// The first bytes [`model_id`] hashes: the GGUF header, tokenizer and tensor
-/// table, and the first tensors.
-const ID_HEAD: usize = 32 << 20;
-/// Further 1 MiB samples it hashes, evenly spaced.
-const ID_SAMPLES: usize = 64;
-/// Hashed between 1 ms sleeps, so the burst limit never sees one long run.
-const ID_STEP: usize = 16 << 20;
-
-/// **Interim** (S10-3), the model's identity for its KV files' key when the
-/// boot names no SHA-256 (a model attached by path): the file's length, and FNV-1a64 over its first
-/// [`ID_HEAD`] bytes and [`ID_SAMPLES`] 1 MiB samples spread over the rest,
-/// about 96 MiB. All of the 2.5 GB would take the guest over 10 s.
-fn model_id(bytes: &[u8]) -> [u8; 32] {
-    let mut fnv = kabi::model::Fnv1a::new();
-    let mut hash = |part: &[u8]| {
-        for piece in part.chunks(ID_STEP) {
-            fnv.update(piece);
-            sys::sleep_ms(1);
-        }
-    };
-    hash(&bytes[..bytes.len().min(ID_HEAD)]);
-    let rest = bytes.len().saturating_sub(ID_HEAD);
-    for i in 0..ID_SAMPLES {
-        let at = ID_HEAD + rest / ID_SAMPLES * i;
-        hash(&bytes[at.min(bytes.len())..(at + (1 << 20)).min(bytes.len())]);
-    }
-    let mut id = [0u8; 32];
-    id[..8].copy_from_slice(&fnv.finish().to_le_bytes());
-    id[8..16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
-    id
-}
 
 /// One decode of a request (a request may take two: `act` then its script), for
 /// the profile `act` logs.
@@ -410,7 +323,7 @@ impl Local {
         let bytes = self.bytes;
         let model_sha256 = *self.model_id.get_or_insert_with(|| {
             println!("local: no model_sha256=; the KV files are keyed by a sampled hash");
-            model_id(bytes)
+            crate::modelid::model_id(bytes)
         });
         infer::segments::Key {
             model_sha256,
@@ -503,26 +416,37 @@ impl Local {
 
     /// The model's greedy answer to `request`, for `ask`, `:why` and `:model`.
     pub fn complete(&mut self, request: &chat::Request) -> Result<Completion, String> {
-        self.complete_until(request, || false)
+        match self.complete_from(request, None, |_| false)? {
+            Run::Done(done) | Run::Resumed(_, done) => Ok(done),
+            Run::Partway(partway) => Ok(partway.cut_off()),
+        }
     }
 
-    /// [`Self::complete`], with `stop` asked at every step: an agent's job gives
-    /// way to a request that comes (F3 slice 2a).
-    pub fn complete_until(
+    /// [`Self::complete`], carried on from `from` while the script slot still
+    /// holds it, with `stop` asked after every step: an agent's `ask` gives way to a
+    /// request that comes, at the end of a quantum, and goes on from there later
+    /// ([`local::complete_from`]; ADR 0013 section 2, F3).
+    pub fn complete_from(
         &mut self,
         request: &chat::Request,
-        mut stop: impl FnMut() -> bool,
-    ) -> Result<Completion, String> {
+        from: Option<Partway>,
+        mut stop: impl FnMut(&Step) -> bool,
+    ) -> Result<Run, String> {
         self.engine.use_slot(SLOTS.script);
         let mut clock = Clock::new(DEADLINE_MS, self.prefill_rate);
-        let done = local::complete(&mut self.engine, request, |step| match stop() {
-            true => Next::Stop,
-            false => clock.step(step),
-        });
+        let mut gave_way = false;
+        let done =
+            local::complete_from(&mut self.engine, request, from, |step| match stop(&step) {
+                true => {
+                    gave_way = true;
+                    Next::Stop
+                }
+                false => clock.step(step),
+            });
         self.used = clock.used();
         self.last = clock.speed().or(self.last);
         self.prefill_rate = clock.rate().or(self.prefill_rate);
-        let completion = done.map_err(|error| match error {
+        let run = done.map_err(|error| match error {
             infer::Error::ContextFull => {
                 String::from("the question is too long for the model's context")
             }
@@ -534,7 +458,11 @@ impl Local {
                 DEADLINE_MS / 1000
             ));
         }
-        Ok(completion)
+        // Stopped for time, not to give way: the answer so far, cut off.
+        Ok(match run {
+            Run::Partway(partway) if !gave_way => Run::Done(partway.cut_off()),
+            run => run,
+        })
     }
 
     /// A script for the shell's `request`, within the time the shell gives one
