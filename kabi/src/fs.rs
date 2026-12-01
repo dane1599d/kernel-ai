@@ -18,6 +18,11 @@ pub const DATA_SERIAL: &str = "kai-data";
 pub const SYSTEM: u8 = 1;
 pub const HOME: u8 = 2;
 pub const MODELS: u8 = 3;
+/// ADR 0013's `memory` volume (kaifs's `vol::MEMORY`): the user's approved
+/// memories. `fs` mints its root only to the shell, on a `kai-fs 1`
+/// `MemoryRoot` request sent on its [`SYSTEM_STATE`] `Dir`, so no fixed badge
+/// names it; `index` (5) has no badge at all.
+pub const MEMORY: u8 = 4;
 
 const FILE_BIT: u64 = 1 << 55;
 const EPOCH_SHIFT: u32 = 40;
