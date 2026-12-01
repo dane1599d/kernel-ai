@@ -60,6 +60,7 @@ mod budgets;
 mod group_tests;
 mod meter;
 pub mod net;
+pub mod package;
 mod refusal;
 #[cfg(test)]
 mod tests;
