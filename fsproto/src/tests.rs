@@ -65,6 +65,8 @@ fn every_request_round_trips() {
             len: MAX_SHM_DATA as u32,
         },
         Request::WriteShm { off: 0, len: 1 },
+        Request::Purge { object: u64::MAX },
+        Request::MemoryRoot,
     ];
     for request in requests {
         let bytes = encode_request(&request);
@@ -201,6 +203,29 @@ fn the_bulk_requests_keep_their_numbers() {
     assert_eq!(write, [0x82, 0x01, 0x82, 0x18, 29, 0x82, 0x01, 0x02]);
     let copied = encode_reply(&Reply::Copied { len: 3 });
     assert_eq!(copied, [0x82, 0x01, 0x82, 0x10, 0x81, 0x03]);
+}
+
+/// `Purge` and `MemoryRoot` are new numbers, 33 and 34, in `kai-fs 1`: no
+/// request an older client sends changes its bytes, and an `fs` that knows no
+/// number refuses it as a bad request rather than reading it as something
+/// else.
+#[test]
+fn the_memory_requests_take_new_numbers() {
+    let purge = encode_request(&Request::Purge { object: 7 });
+    assert_eq!(purge, [0x82, 0x01, 0x82, 0x18, 33, 0x81, 0x07]);
+    let root = encode_request(&Request::MemoryRoot);
+    assert_eq!(root, [0x82, 0x01, 0x82, 0x18, 34, 0x80]);
+    let since = encode_request(&Request::ChangesSince {
+        since: 1,
+        after: None,
+    });
+    assert_eq!(since, [0x82, 0x01, 0x82, 0x18, 32, 0x81, 0x01]);
+    assert_eq!(
+        encode_request(&Request::Stat),
+        [0x82, 0x01, 0x82, 0x01, 0x80]
+    );
+    let unknown = [0x82, 0x01, 0x82, 0x18, 35, 0x81, 0x07];
+    assert_eq!(decode_request(&unknown), Err(Error::BadRequest));
 }
 
 #[test]

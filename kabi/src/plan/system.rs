@@ -185,6 +185,28 @@ mod tests {
         assert_eq!(files_caps, files);
     }
 
+    /// Only the shell's lines hold the `state` capability: its `/system/state`
+    /// `Dir` is what `fs` mints the `memory` volume's root on (`kai-fs 1`'s
+    /// `MemoryRoot`, ADR 0013 §3), so a `state` on any other line would reach
+    /// the user's memories. This fails until such a line is weighed.
+    #[test]
+    fn only_the_shell_lines_hold_the_state_capability() {
+        let state = |line: &str| {
+            line.split_whitespace()
+                .filter_map(|word| word.strip_prefix("caps="))
+                .any(|caps| caps.split('+').any(|cap| cap == "state"))
+        };
+        for files in [false, true] {
+            for line in plan("llm", files).lines() {
+                let name = line.split(' ').next().unwrap_or_default();
+                assert!(!state(line) || name == "shell", "{line}");
+            }
+        }
+        for line in super::super::SHELL_LINES {
+            assert_eq!(state(line), line.contains("+files"), "{line}");
+        }
+    }
+
     /// No line of the plan the OS ships names a host in the `.test` zone (RFC
     /// 6761), as a destination or anywhere else: `kai.test` is the boot cases'
     /// DNS and HTTPS mock, which a shipping system must never reach (P5 close,

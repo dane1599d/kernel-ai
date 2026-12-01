@@ -21,6 +21,7 @@ extern crate alloc;
 mod abort_tests;
 #[cfg(test)]
 mod agentvol_tests;
+mod apps;
 pub mod batch;
 mod buffer;
 mod bulk;
@@ -36,6 +37,7 @@ mod dropped_tests;
 #[cfg(test)]
 mod durable_tests;
 mod lookup;
+mod memory;
 #[cfg(test)]
 mod model_tests;
 pub mod models;
@@ -61,8 +63,8 @@ use fsproto::{
     Outcome, Reply, Request, Stat, Version,
 };
 use kabi::fs::{
-    Badge, HOME, HOME_USER, MODELS, MODELS_ROOT, SYSTEM, SYSTEM_APPS, SYSTEM_PKG, SYSTEM_RESTART,
-    SYSTEM_SETTINGS, SYSTEM_STATE, SYSTEM_TRUST, SYSTEM_UPDATES,
+    Badge, HOME, HOME_USER, MEMORY, MODELS, MODELS_ROOT, SYSTEM, SYSTEM_APPS, SYSTEM_PKG,
+    SYSTEM_RESTART, SYSTEM_SETTINGS, SYSTEM_STATE, SYSTEM_TRUST, SYSTEM_UPDATES,
 };
 use kabi::handle::Rights;
 use kaifs::allocator::Spend;
@@ -417,24 +419,6 @@ impl<D: BlockDev> Server<D> {
         person
     }
 
-    /// `/system/apps` is every app's saved state, one folder an app, and the
-    /// plan line's `dir=apps` hands the root (its badge is fixed): through it
-    /// the one request allowed is an open of the caller's own folder, by its
-    /// exact process name. A sibling, `..`, a longer path, a listing or a
-    /// rename is refused, so the handle that open mints, beneath which `..`
-    /// stops, is all an app ever reaches.
-    fn own_folder_only(&self, caller: u64, request: &Request) -> Result<(), Error> {
-        let Request::Open { path, .. } = request else {
-            return Err(Error::Permission);
-        };
-        let mut name = [0; kabi::MAX_NAME];
-        let len = (self.name_of)(caller, &mut name).ok_or(Error::Permission)?;
-        match core::str::from_utf8(name.get(..len).ok_or(Error::Permission)?) {
-            Ok(name) if path == name && kaifs::items::valid_name(name) => Ok(()),
-            _ => Err(Error::Permission),
-        }
-    }
-
     /// Aborts the open action if its owner is dead; the kernel (0) never dies.
     fn reap(&mut self) {
         if let Some(owner) = self.owner
@@ -701,6 +685,7 @@ impl<D: BlockDev> Server<D> {
             false => call,
         };
         let request = fsproto::decode_request(call.request)?;
+        self.memory_caller(call)?;
         if call.badge == SYSTEM_APPS {
             self.own_folder_only(call.caller, &request)?;
         }
@@ -789,6 +774,9 @@ impl<D: BlockDev> Server<D> {
             // reserve: an emptied trash, a dropped update snapshot. (Abort
             // allocates nothing.)
             Request::EmptyTrash | Request::UpdateDrop { .. } | Request::Abort => Spend::All,
+            // A forgotten memory's snapshots: it frees space, and forgetting
+            // must work on a full disk.
+            Request::Purge { .. } => Spend::All,
             // Space that may come back only later, while its copy-on-write
             // costs blocks now, so a loop of it could drain all of the
             // reserve: half, as a trash. The person has their own quarter
@@ -906,7 +894,7 @@ impl<D: BlockDev> Server<D> {
                 | MODELS_ROOT
         );
         let ours = epoch == self.epoch || fixed;
-        if !matches!(volume, SYSTEM | HOME | MODELS) || !ours {
+        if !matches!(volume, SYSTEM | HOME | MODELS | MEMORY) || !ours {
             return Err(Error::NotFound);
         }
         let object = match badge {
@@ -992,6 +980,8 @@ impl<D: BlockDev> Server<D> {
                 need(Rights::DELETE)?;
                 self.empty_trash(object)?
             }
+            Request::Purge { object } => self.purge(call, object)?,
+            Request::MemoryRoot => return self.memory_root(call),
             Request::Read { off, len } => {
                 file()?;
                 need(Rights::READ)?;
@@ -1444,7 +1434,8 @@ fn changes(request: &Request) -> bool {
         | Request::SealedRemove { .. }
         | Request::ModelHint { .. }
         | Request::WriteShm { .. }
-        | Request::SealedPushShm { .. } => true,
+        | Request::SealedPushShm { .. }
+        | Request::Purge { .. } => true,
         Request::Stat
         | Request::List { .. }
         | Request::Read { .. }
@@ -1455,7 +1446,8 @@ fn changes(request: &Request) -> bool {
         | Request::Generation
         | Request::TrashList { .. }
         | Request::ModelInfo { .. }
-        | Request::ReadShm { .. } => false,
+        | Request::ReadShm { .. }
+        | Request::MemoryRoot => false,
     }
 }
 
