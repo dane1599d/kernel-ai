@@ -397,3 +397,50 @@ fn a_memory_is_changed_then_forgotten_by_keys() {
     }
     assert_eq!(sent, [Intent::ForgetMemory(1)]);
 }
+
+/// Twenty memories by keys: Next is the page's last stop, and each press
+/// shows the next seven, Next keeping the focus; turning the page asks the
+/// system nothing. From Next, Tab goes round to the second page's first
+/// Forget, which names the eighth memory.
+#[test]
+fn keys_page_through_twenty_memories() {
+    let memories = (1..=20)
+        .map(|id| comp_settings::MemoryLine {
+            id,
+            text: format!("memory number {id}"),
+        })
+        .collect();
+    let mut w = Keyed::new(Settings {
+        memories,
+        ..settings()
+    });
+    let mut sent = w.key(Key::Tab);
+    for _ in 0..Page::ALL.len() - 1 {
+        sent.extend(w.key(Key::Right));
+    }
+    // The words, Forget all, seven rows of Change and Forget, then Next.
+    for _ in 0..1 + 1 + 14 + 1 {
+        sent.extend(w.key(Key::Tab));
+    }
+    sent.extend(w.key(Key::Enter));
+    assert_eq!(w.view.memory_page, 1);
+    assert!(sent.is_empty(), "{sent:?}");
+    // Round from Next: the tabs, the words, Forget all, Change, Forget.
+    for _ in 0..5 {
+        sent.extend(w.key(Key::Tab));
+    }
+    sent.extend(w.key(Key::Enter));
+    assert_eq!(sent, [Intent::ForgetMemory(8)]);
+    // On from that Forget, past six rows and Previous, to Next and the last
+    // page; Previous brings the second back.
+    let mut sent = Vec::new();
+    for _ in 0..12 + 1 + 1 {
+        sent.extend(w.key(Key::Tab));
+    }
+    sent.extend(w.key(Key::Enter));
+    assert_eq!(w.view.memory_page, 2);
+    assert!(sent.is_empty(), "{sent:?}");
+    let previous = uikit::widget::UiEvent::Pressed(comp_settings_ui::MEMORY_PREVIOUS);
+    assert_eq!(on_ui(&w.settings, &mut w.view, &previous), (true, None));
+    assert_eq!(w.view.memory_page, 1);
+}
