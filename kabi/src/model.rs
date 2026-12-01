@@ -113,21 +113,56 @@ pub const ENGINE_OTHER_BYTES: u64 = 32 << 20;
 /// Pages the llm plan line adds for the engine when a model is loaded.
 pub const ENGINE_PAGES: u64 = (KV_BYTES + ENGINE_OTHER_BYTES) / 4096;
 
-/// Guest memory with no model, in MiB.
-pub const GUEST_BASE_MIB: u64 = 512;
+/// Pages the llm service gets besides the engine's (the kernel's plan line).
+pub const HOLDER_PAGES: u64 = 1024;
+
+/// Pages the llm service gets with a model loaded: its own, its workers' stacks
+/// and the engine's KV cache and tokenizer. The model's window is the kernel's.
+pub const fn holder_pages() -> u64 {
+    HOLDER_PAGES + crate::thread::POOL_PAGES + ENGINE_PAGES
+}
+
+/// Frames the kernel keeps free after copying a model, or it refuses the model
+/// (`kernel/src/model.rs`, which asserts its own equals this): processes may
+/// hold half of what is free, so twice what llm and the other services ask for.
+pub const RESERVE_FRAMES: u64 = 2 * (crate::plan::system::OTHER_SERVICES_PAGES + holder_pages());
+
+/// Frames the kernel copies a model file of `len` bytes into: whole 2 MiB runs,
+/// and the window's tables, a page directory per 512 runs and the PDPT
+/// (`mm::window::table_frames`, which the kernel asserts this matches).
+pub const fn model_frames(len: u64) -> u64 {
+    let runs = len.div_ceil(2 << 20);
+    match runs {
+        0 => 0,
+        runs => runs * 512 + runs.div_ceil(512) + 1,
+    }
+}
+
+/// Guest memory with no model, in MiB: [`GUEST_BOOT_MIB`] and a step.
+pub const GUEST_BASE_MIB: u64 = GUEST_BOOT_MIB + GUEST_STEP_MIB;
 /// A model's share of guest memory is rounded up to a multiple of this, in MiB.
 pub const GUEST_STEP_MIB: u64 = 64;
+/// The most RAM the boot may take before the kernel copies a model: its
+/// image, its boot modules, the loader's tables and its heap. Measured at 325
+/// MiB on 2026-12-01 with 29 boot programs (S13-1 run 46661869904: 3830 MiB free
+/// of 4155 MiB of RAM at the model's check), so 123 MiB to grow. Every boot with
+/// a model says what it took (`model: the boot took N MiB`), and `local-ask`
+/// fails once that is more than this.
+pub const GUEST_BOOT_MIB: u64 = 448;
 
-/// The guest memory, in MiB, a model file of `len` bytes needs: the usual
-/// amount, room for the copy the kernel keeps, and twice the pages llm's
-/// engine gets with a model, since processes may hold half of what is free; so
-/// every other service gets as much as without it. xtask sizes its VMs by it,
-/// and the OS's Models says by it which models this machine can run (P5 task 9).
+/// The guest memory, in MiB, a model file of `len` bytes needs: what the
+/// kernel's own check asks to be free (the model's frames and
+/// [`RESERVE_FRAMES`]), rounded up to a step, and [`GUEST_BASE_MIB`] for the
+/// boot. xtask sizes its VMs by it, and the OS's Models says by it which models
+/// this machine can run (P5 task 9), reading the machine's RAM rounded up to a
+/// step (`modelchan::fetch::guest_mib_of`): the base's step beyond
+/// [`GUEST_BOOT_MIB`] is that rounding, so a machine Models says fits keeps the
+/// model. The pool for agents' snapshots is not counted: llm gets one only from
+/// what is free past the reserve, and none is fine.
 pub const fn guest_mib(len: u64) -> u64 {
-    const MIB: u64 = 1024 * 1024;
-    let engine_mib = ENGINE_PAGES * 4096 / MIB;
-    let extra = len.div_ceil(MIB) + 2 * engine_mib;
-    GUEST_BASE_MIB + extra.next_multiple_of(GUEST_STEP_MIB)
+    const FRAMES_PER_MIB: u64 = 256;
+    let need = (model_frames(len) + RESERVE_FRAMES).div_ceil(FRAMES_PER_MIB);
+    GUEST_BASE_MIB + need.next_multiple_of(GUEST_STEP_MIB)
 }
 
 /// **Interim** (S10-3; removed at P2 task 10): llm's KV slots saved in the
@@ -561,6 +596,36 @@ mod tests {
     }
 
     use super::*;
+
+    /// The catalog's models, old (2026-11) and now: what the kernel's check
+    /// asks to be free, plus the boot, is never more than `guest_mib` less the
+    /// step Models rounds a machine's RAM up by.
+    #[test]
+    fn guest_mib_holds_what_the_kernels_check_needs_and_the_boot() {
+        const MIB: u64 = 1 << 20;
+        for (len, old, now) in [
+            (639_446_688, 2368, 2624),
+            (1_107_409_472, 2816, 3072),
+            (2_497_281_120, 4160, 4416),
+        ] {
+            assert_eq!(guest_mib(len), now, "{len}");
+            assert!(now > old);
+            // The worst machine Models says fits: a step less a MiB under it.
+            let ram_mib = now - GUEST_STEP_MIB + 1;
+            let free_mib = ram_mib - GUEST_BOOT_MIB;
+            let needed = (model_frames(len) + RESERVE_FRAMES).div_ceil(256);
+            assert!(
+                free_mib >= needed,
+                "{len}: {free_mib} MiB free, {needed} needed"
+            );
+        }
+        // Run 46661869904's own numbers: 2382 MiB and 1481 MiB, as it said.
+        assert_eq!(model_frames(2_497_281_120) * 4096 / MIB, 2382);
+        assert_eq!(RESERVE_FRAMES / 256, 1481);
+        assert_eq!(model_frames(0), 0);
+        assert_eq!(model_frames(1), 512 + 2);
+        assert_eq!(guest_mib(0), GUEST_BASE_MIB + 1536);
+    }
 
     #[test]
     fn fnv1a_matches_the_published_vectors() {
