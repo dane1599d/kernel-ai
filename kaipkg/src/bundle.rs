@@ -19,6 +19,10 @@ pub const HEADER: &str = "kai-package";
 /// The ADR 0003 artifact's path inside an `app` package, its second file.
 pub const ARTIFACT: &str = "app.wasm";
 
+/// An agent package's second file: its component, whose `kai.app` section holds
+/// the manifest (ADR 0013 §6).
+pub const AGENT: &str = "agent.wasm";
+
 /// Whether `path` is a plain relative path: `/` between segments that are not
 /// empty, `.` or `..`, with no backslash, colon, whitespace or control character.
 pub fn valid_path(path: &str) -> Result<(), &'static str> {

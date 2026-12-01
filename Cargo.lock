@@ -1533,6 +1533,7 @@ dependencies = [
  "agentabi",
  "kabi",
  "kaipkg",
+ "livecore",
  "netdest",
 ]
 
