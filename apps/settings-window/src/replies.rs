@@ -31,6 +31,23 @@ pub const MAX_LINE: usize = 200;
 pub const MAX_NAME: usize = 64;
 /// Largest answer read (the host gives no more: `wasmhost::settings::MAX_REPLY`).
 pub const MAX_ANSWER: usize = 64 << 10;
+/// Most memories kept: all the shell can hold (`kaimem::record::MAX_MEMORIES`),
+/// so the page reaches every one.
+pub const MAX_MEMORIES: usize = 512;
+/// The most `memories` can come to over all its pages, each line a number of
+/// at most 19 digits, a space, words of at most `kaimem::record::MAX_TEXT`
+/// (200) bytes and a newline. Each page of it is at most the host's reply.
+pub const MAX_MEMORIES_ANSWER: usize = MAX_MEMORIES * (19 + 1 + 200 + 1);
+
+impl Read {
+    /// The largest whole answer this read takes, over all its pages.
+    pub const fn limit(self) -> usize {
+        match self {
+            Read::Memories => MAX_MEMORIES_ANSWER,
+            _ => MAX_ANSWER,
+        }
+    }
+}
 
 /// `answer` without its last line, and the line after it, if that line is
 /// `more <n>`: a long list's page, with the line the next one starts from.
@@ -97,7 +114,7 @@ impl Read {
     /// apps whose rows are still to be read (`grants <app>`, [`apply_rows`]);
     /// the other reads give none.
     pub fn apply(self, settings: &mut Settings, answer: &[u8]) -> Result<Vec<String>, String> {
-        if answer.len() > MAX_ANSWER {
+        if answer.len() > self.limit() {
             return Err(String::from("the answer is too large"));
         }
         match self {
@@ -276,7 +293,7 @@ fn net(text: &str) -> Vec<NetLine> {
     out
 }
 
-/// `memories`' lines as the page shows them, the first [`MAX_LINES`]; a line
+/// `memories`' lines as the page shows them, the first [`MAX_MEMORIES`]; a line
 /// out of shape is left out, so it offers no Change or Forget.
 fn memories(text: &str) -> Vec<MemoryLine> {
     let mut out: Vec<MemoryLine> = Vec::new();
@@ -289,7 +306,7 @@ fn memories(text: &str) -> Vec<MemoryLine> {
             .flatten();
         let text = line(words, MAX_LINE);
         if let (Some(id), false) = (id, text.is_empty())
-            && out.len() < MAX_LINES
+            && out.len() < MAX_MEMORIES
             && !out.iter().any(|m| m.id == id)
         {
             out.push(MemoryLine { id, text });

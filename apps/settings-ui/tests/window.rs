@@ -631,3 +631,37 @@ fn twenty_memories_show_seven_a_page_every_page_inside_the_window() {
     build(&s, &mut view);
     assert_eq!(view.memory_page, 2);
 }
+
+/// Past the 64 a list once kept: with 300 memories the last page is reached,
+/// and it too is inside the window.
+#[test]
+fn the_last_of_three_hundred_memories_is_on_a_page_inside_the_window() {
+    use comp_settings_ui::{MEMORY_NEXT, MORE_MEMORIES};
+    let s = Settings {
+        memories: (1..=300)
+            .map(|id| comp_settings::MemoryLine {
+                id,
+                text: format!("memory number {id}"),
+            })
+            .collect(),
+        ..settings()
+    };
+    let at = Page::ALL.iter().position(|p| *p == Page::Memories).unwrap();
+    let mut view = View::page(at);
+    view.memory_page = usize::MAX;
+    let tree = build(&s, &mut view);
+    assert_eq!(view.memory_page, 42);
+    let mut w = Window::new("Settings", SIZE.0, SIZE.1);
+    for e in &tree {
+        w.put(e.id, e.parent, e.layout, e.widget.clone()).unwrap();
+    }
+    let f = w.commit(&FixedAdvance);
+    for n in &f.a11y {
+        let b = n.bounds;
+        assert!(b.y + b.h <= i32::from(SIZE.1), "{} {:?}", n.id, n.name);
+    }
+    let line = f.a11y.iter().find(|n| n.id == MORE_MEMORIES).unwrap();
+    assert_eq!(line.name, "295-300 of 300");
+    assert!(f.a11y.iter().any(|n| n.name == "300: memory number 300"));
+    assert!(!tree.iter().any(|e| e.id == MEMORY_NEXT));
+}

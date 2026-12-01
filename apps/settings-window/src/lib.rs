@@ -331,15 +331,15 @@ impl SettingsWindow {
     /// on the pages when the last one comes.
     fn page_of(&mut self, read: Read, mut have: Vec<u8>, answer: Vec<u8>) {
         let paged = matches!(read, Read::Net | Read::Rules | Read::Memories);
-        // The memories page keeps the first lines it can show: no page past
-        // them is asked for.
+        // The memories are read whole, up to all the shell can hold: no page
+        // past that is asked for.
         let full = |have: &[u8]| {
-            read == Read::Memories && have.split(|&b| b == b'\n').count() > replies::MAX_LINES
+            read == Read::Memories && have.split(|&b| b == b'\n').count() > replies::MAX_MEMORIES
         };
         if let Some((body, next)) = replies::split_more(&answer).filter(|_| paged && !full(&have)) {
             have.extend_from_slice(body);
             have.push(b'\n');
-            if have.len() > replies::MAX_ANSWER {
+            if have.len() > read.limit() {
                 self.unread(read);
                 log(&alloc::format!(
                     "settings: {}: the answer is too large",
@@ -586,6 +586,47 @@ mod tests {
         let ids: Vec<u32> = app.settings.net.iter().map(|n| n.id).collect();
         assert_eq!(ids, [1, 2, 3]);
         assert!(!app.settings.net_unread);
+    }
+
+    /// Answers the waiting `memories` read in pages of 20 lines, as the shell
+    /// does, until no more page is asked for; how many pages were sent.
+    fn memories_in_pages(app: &mut SettingsWindow, all: usize) -> usize {
+        let line = |id: usize| alloc::format!("{id} {}", "w".repeat(180));
+        let mut from = 0;
+        let mut pages = 0;
+        while let Some(ticket) = app.pending.iter().rev().find_map(|(t, p)| {
+            matches!(
+                p,
+                Pending::Read(Read::Memories) | Pending::More(Read::Memories, _)
+            )
+            .then_some(*t)
+        }) {
+            let to = (from + 20).min(all);
+            let mut page: Vec<String> = (from..to).map(|i| line(i + 1)).collect();
+            if to < all {
+                page.push(alloc::format!("more {to}"));
+            }
+            app.on_reply(ticket, Ok(page.join("\n").into_bytes()));
+            from = to;
+            pages += 1;
+        }
+        pages
+    }
+
+    /// Every memory the shell holds is read, page by page, past the 64 a
+    /// list keeps: the page reaches each of them. No page past 512 is asked.
+    #[test]
+    fn every_memory_is_read_page_by_page_up_to_all_the_shell_holds() {
+        let mut app = SettingsWindow::new(0);
+        app.pending.push((7, Pending::Read(Read::Memories)));
+        assert_eq!(memories_in_pages(&mut app, 300), 15);
+        assert_eq!(app.settings.memories.len(), 300);
+        assert_eq!(app.settings.memories[299].id, 300);
+        assert!(!app.settings.memories_unread);
+        let mut app = SettingsWindow::new(0);
+        app.pending.push((7, Pending::Read(Read::Memories)));
+        assert!(memories_in_pages(&mut app, 600) <= 27);
+        assert_eq!(app.settings.memories.len(), replies::MAX_MEMORIES);
     }
 
     /// A refused read is not an empty list: the page says it could not be read.
