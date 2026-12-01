@@ -314,6 +314,21 @@ pub fn shape(text: &str) -> alloc::string::String {
     out
 }
 
+/// The most background agents `test=latency` keeps decoding (S13-1): the two
+/// built-in agents of the `background` class, `goals` and `maint`.
+pub const LATENCY_MAX_AGENTS: usize = 2;
+
+/// How many agents `test=latency` keeps decoding while the person types (S13-1's
+/// foreground half): `latency.agents=N` on the command line, at most
+/// [`LATENCY_MAX_AGENTS`]; none without it, or with a value that is not a number,
+/// which is S02-2's baseline as on main.
+pub fn latency_agents(cmdline: &str) -> usize {
+    cmdline
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("latency.agents=")?.parse::<usize>().ok())
+        .map_or(0, |n| n.min(LATENCY_MAX_AGENTS))
+}
+
 /// The test words a boot's command line hands `llm`, as `llm.<name>=<ms>`:
 /// `cold_ms` (`desk-warming`: llm says it is not warm for that long) and
 /// `agent_quantum_ms` (`agent-preempt`: each token of an agent's answer waits that
@@ -450,6 +465,23 @@ mod tests {
         assert_eq!(super::KV_REGION_BYTES % super::KV_SECTOR, 0);
         assert_eq!(super::KV_IO_BYTES % super::KV_SECTOR, 0);
         assert_eq!(super::KV_REGION_BYTES % super::KV_IO_BYTES, 0);
+    }
+
+    #[test]
+    fn latency_agents_come_from_one_word_and_are_at_most_two() {
+        use super::latency_agents;
+        assert_eq!(latency_agents("test=latency"), 0);
+        assert_eq!(latency_agents("test=latency latency.agents=2"), 2);
+        assert_eq!(latency_agents("latency.agents=1 test=latency"), 1);
+        assert_eq!(latency_agents("test=latency latency.agents=9"), 2);
+        for odd in [
+            "latency.agents=",
+            "latency.agents=two",
+            "latency.agent=2",
+            "agents=2",
+        ] {
+            assert_eq!(latency_agents(odd), 0, "{odd}");
+        }
     }
 
     #[test]
