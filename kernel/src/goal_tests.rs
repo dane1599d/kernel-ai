@@ -21,6 +21,13 @@
 //! 5. `undo goals`, the person's line, undoes the agent's newest live entry,
 //!    the move: it answers "Undone:" and `a.txt` is back.
 //!
+//! `test=goal-checkin` (G3) is the same boot with a deadline a minute away
+//! ([`CHECKIN_LINE`]) and no `y` on the third step's card: the goal waits for the
+//! person, so the panel posts "Goal '...' is waiting for you", the pane's header
+//! shows `goals waiting`, and at 75% of the time to the deadline, with the goal
+//! behind, the panel posts its check-in line, once. The case's own checks are on
+//! the console (`xtask/src/cases/agent.rs`).
+//!
 //! Every key is the case's own (`claim_tests::type_keys`), as `desk-sends`
 //! types; the host sends none.
 
@@ -42,6 +49,8 @@ pub const APPS: &str = "term uses=desktop caps=call+term pages=4096 stack_pages=
 const CASE: &str = "goal-run";
 /// The person's line: `xtask/src/mock_llm/acts.rs`'s `GOAL_LINE`.
 const LINE: &str = "move the files in notes/q3 into folders and keep at it";
+/// The check-in case's line: `xtask/src/mock_llm/acts.rs`'s `CHECKIN_LINE`.
+const CHECKIN_LINE: &str = "move the files in notes/q3 into folders within a minute";
 const FOLDER: &str = "notes/q3";
 const BEFORE: &str = "notes/q3/a.txt";
 const AFTER: &str = "notes/q3/b.txt";
@@ -64,6 +73,10 @@ const CALL_MS: u64 = 60_000;
 /// before the case ends: the boot ends with the case, and xtask needs the line.
 /// A planning job and a few of the agent's one-second turns, under TCG too.
 const DONE_MS: u64 = 30_000;
+/// The goal's deadline is a minute from the person's yes, so 75% is at 45 s: this
+/// is past it, and past the check-in's trip through the shell to `desktop`, but
+/// not past the deadline (the goal pauses there). The yes itself is part of it.
+const CHECKIN_MS: u64 = 50_000;
 
 /// `/home/user/notes/q3/a.txt`, made in one action.
 fn make_folder() -> Result<(), &'static str> {
@@ -158,6 +171,35 @@ fn open_terminal(at: &mut (i32, i32)) -> Result<(), &'static str> {
         "desktop to lend the keys to the terminal",
         input::leased,
     )
+}
+
+/// The goal's third step waits on the card and the person never answers it; the
+/// check-in comes on its own at 75% of the minute.
+pub fn checkin() -> Result<(), &'static str> {
+    make_folder()?;
+    log!("goal-checkin: made notes/q3/a.txt");
+    let mut at = START;
+    open_terminal(&mut at)?;
+    type_text(CHECKIN_LINE);
+    type_text("\n");
+    let asked = card("goal_set on the card", CALL_MS)?;
+    if !asked.contains("goal_set") {
+        return Err("goal-checkin: the card did not ask for goal_set");
+    }
+    yes()?;
+    log!("goal-checkin: y on the card set the goal, with a minute to its deadline");
+    let asked = card("the third step on the card", STEPS_MS)?;
+    if !asked.contains("fs_move") {
+        return Err("goal-checkin: a step before the move asked on the card");
+    }
+    log!("goal-checkin: the third step asks on the card, and nobody answers it");
+    // The goal is behind its time: the check-in is posted before the deadline.
+    threads::sleep_ms(CHECKIN_MS);
+    if !exists(BEFORE) || exists(AFTER) {
+        return Err("goal-checkin: the move ran without the person's yes");
+    }
+    log!("goal-checkin: the goal waited for the person past 75% of its time");
+    Ok(())
 }
 
 pub fn check() -> Result<(), &'static str> {

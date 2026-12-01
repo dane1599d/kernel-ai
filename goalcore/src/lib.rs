@@ -72,6 +72,8 @@ mod valid;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_state;
 
 pub use checkin::{CheckIn, CheckKind};
 pub use flight::{ENDED_IN_FLIGHT, FINISHED_AFTER_END, LAPSED, LAPSED_NEXT};
@@ -79,7 +81,7 @@ pub use goal::{
     Ask, AskKind, Budget, Door, Goal, Pause, Posted, Presence, Proposal, Resource, Scope, Spec,
     State, Step, StepLog, StepStatus, Tier,
 };
-pub use goals::Goals;
+pub use goals::{AgentState, Goals};
 pub use run::{REPEATED, Refusal, StepDone, Verdict};
 pub use text::MAGIC;
 

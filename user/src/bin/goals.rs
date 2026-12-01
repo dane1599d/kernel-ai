@@ -96,6 +96,8 @@ fn run() -> i32 {
     println!("up; goals agent");
     let mut agent = Agent::default();
     let mut runner = Runner::new();
+    // How the panel was last told the agent stands; the shell starts with none.
+    let mut told: Option<goalcore::AgentState> = None;
     loop {
         agent.take_queued();
         let now = now_ms();
@@ -124,13 +126,39 @@ fn run() -> i32 {
         }
         for event in &events {
             report(event);
+            post(event);
             match event {
                 Event::Done { goal } | Event::Failed { goal } => end(*goal),
                 Event::Waiting { goal, .. } => agent.park_ask(*goal),
                 _ => {}
             }
         }
+        // How the agent stands, for the panel's header, when it changed.
+        let state = agent.goals.agent_state();
+        if state != told {
+            let word = state.map_or("none", goalcore::AgentState::word);
+            match call_shell(&format!("agent-step state {word}")) {
+                Ok(reply) if reply.starts_with("ok") => told = state,
+                Ok(reply) => println!("goals: the panel's state was not set: {reply}"),
+                Err(why) => println!("goals: the panel's state was not set: {why}"),
+            }
+        }
         sys::sleep_ms(TURN_MS);
+    }
+}
+
+/// A check-in and a goal that waits for the person are the panel's lines: the shell
+/// gives them to `desktop` (G3). The words are the goal's, shown, never run.
+fn post(event: &Event) {
+    let line = match event {
+        Event::CheckIn { check, .. } => &check.line,
+        Event::Waiting { line, .. } => line,
+        _ => return,
+    };
+    match call_shell(&format!("agent-step post {line}")) {
+        Ok(reply) if reply.starts_with("ok") => {}
+        Ok(reply) => println!("goals: the panel's line was not posted: {reply}"),
+        Err(why) => println!("goals: the panel's line was not posted: {why}"),
     }
 }
 
@@ -408,7 +436,7 @@ impl Steps<String> for ShellSteps {
     }
 }
 
-/// One event, as the log says it; the panel's lines come with G3.
+/// One event, as the log says it ([`post`] gives the panel its lines).
 fn report(event: &Event) {
     match event {
         Event::Ran { goal, step, entry } => {

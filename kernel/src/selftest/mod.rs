@@ -287,6 +287,9 @@ pub enum SelfTest {
     /// `goal-run` (G1): the `goals` agent runs a goal the person set on the
     /// card, asks on the card for its third step, and `undo goals` undoes it.
     GoalRun,
+    /// `goal-checkin` (G3): a goal with a minute to its deadline waits for the
+    /// person, and at 75% of the time the panel posts its check-in line.
+    GoalCheckin,
     /// The v0.1 system as the default boot plans it: the desktop, the Apps
     /// sheet's catalogue, and an app opened (`desk-default`).
     DeskDefault,

@@ -209,6 +209,13 @@ mod tests {
             .find(|(line, _)| *line == super::super::acts::GOAL_LINE);
         let set = llmproto::act::parse(set.unwrap().1).unwrap();
         assert_eq!(set.name, "goal_set");
+        // `goal-checkin`'s line sets the same goal, with a minute to its deadline.
+        let set = ACTS
+            .iter()
+            .find(|(line, _)| *line == super::super::acts::CHECKIN_LINE);
+        let set = llmproto::act::parse(set.unwrap().1).unwrap();
+        assert_eq!(set.name, "goal_set");
+        assert_eq!(set.arguments["by"], "1m");
     }
 
     #[test]
