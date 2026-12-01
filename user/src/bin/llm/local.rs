@@ -283,6 +283,8 @@ pub struct Local {
     used: u32,
     /// Agents' answers kept out of the script slot (F4, [`pool`]).
     kept: pool::Store,
+    /// Agents' own slot, and the script prompt to restore ([`pool::AgentSlot`]).
+    pub agent: pool::AgentSlot,
 }
 
 impl Local {
@@ -296,7 +298,9 @@ impl Local {
         };
         let mut engine = Engine::load(bytes, Tier::best(), kabi::model::CONTEXT_CAP, budget)
             .map_err(|error| format!("{error}"))?;
-        engine.add_slot().map_err(|error| format!("{error}"))?;
+        engine
+            .add_slot(usize::MAX)
+            .map_err(|error| format!("{error}"))?;
         engine.set_clock(user::pool::cycles);
         engine.set_parallel(workers);
         let grammar = local::act::grammar().map_err(|error| format!("{error}"))?;
@@ -314,6 +318,7 @@ impl Local {
             model_id: None,
             used: 0,
             kept: pool::Store::new(0, None),
+            agent: pool::AgentSlot::default(),
         })
     }
 
@@ -430,20 +435,22 @@ impl Local {
 
     /// The model's greedy answer to `request`, for `ask`, `:why` and `:model`.
     pub fn complete(&mut self, request: &chat::Request) -> Result<Completion, String> {
+        self.engine.use_slot(SLOTS.script);
         match self.complete_from(request, None, |_| false)? {
             Run::Done(done) | Run::Resumed(_, done) => Ok(done),
             Run::Partway(partway) => Ok(partway.cut_off()),
         }
     }
 
-    /// Whether the script slot still holds `partway`, an answer to `request`
-    /// that gave way: it carries on, else starts again from its prompt.
+    /// Whether agents' slot (their own, else the script slot) still holds
+    /// `partway`, an answer to `request` that gave way: it carries on, else
+    /// starts again from its prompt.
     pub fn holds(&mut self, partway: &Partway, request: &chat::Request) -> bool {
-        self.engine.use_slot(SLOTS.script);
+        self.engine.use_slot(self.ask_slot());
         partway.held_by(&self.engine, request)
     }
 
-    /// [`Self::complete`], carried on from `from` while the script slot still
+    /// [`Self::complete`] in the slot in use, carried on from `from` while it still
     /// holds it, with `stop` asked after every step: an agent's `ask` gives way to a
     /// request that comes, at the end of a quantum, and goes on from there later
     /// ([`local::complete_from`]; ADR 0013 section 2, F3).
@@ -453,7 +460,6 @@ impl Local {
         from: Option<Partway>,
         mut stop: impl FnMut(&Step) -> bool,
     ) -> Result<Run, String> {
-        self.engine.use_slot(SLOTS.script);
         let mut clock = Clock::new(DEADLINE_MS, self.prefill_rate);
         let mut gave_way = false;
         let done =
@@ -501,7 +507,7 @@ impl Local {
         request: &ScriptRequest,
         mut stop: impl FnMut() -> bool,
     ) -> Result<Answer, AnswerError> {
-        self.engine.use_slot(SLOTS.script);
+        self.script_back();
         let mut clock = Clock::new(
             request.timeout_ms.min(request.lang.service_timeout_ms()),
             self.prefill_rate,

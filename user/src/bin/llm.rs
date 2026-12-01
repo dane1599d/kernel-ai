@@ -246,6 +246,7 @@ fn main() -> i32 {
         _ => false,
     };
     loop {
+        agent::turned();
         let mut caller = RecvInfo::default();
         let (held, tidying) = kept::slot_held(&mut backends);
         let local = match &mut backends.local {
@@ -268,11 +269,11 @@ fn main() -> i32 {
                 came
             }
             Some(local) if cold && !held => {
-                // The Rhai prompt comes back from its saved file when there is
-                // one (an agent's job took the slot), else it is prefilled.
+                // The Rhai prompt comes back from its saved file at the person's
+                // script stage when there is one, else it is prefilled now.
                 let saved = !save_script && warm_lang == Lang::Rhai;
-                let came = match saved && local.restore_slot(local::SLOTS.script) {
-                    true => None,
+                let came = match saved {
+                    true => local.script_later(),
                     false => warm(local, warm_lang, &mut request, &mut caller),
                 };
                 cold = came.is_some();
@@ -338,6 +339,7 @@ fn main() -> i32 {
             }
             continue;
         }
+        agent::person_came(command);
         // A request with another prompt than the warm one takes the script
         // slot: a C program's card, unless `c>` keeps it warm, and every other.
         cold |= match command {

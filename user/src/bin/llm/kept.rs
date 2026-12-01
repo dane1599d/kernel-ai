@@ -41,7 +41,18 @@ pub(super) fn set_up(backends: &mut Backends, granted: u64, test: Option<u64>) {
         backends.jobs.set_spill(false);
         return;
     };
-    let bytes = mib.min(infer::kvstore::MAX_POOL_BYTES >> 20) << 20;
+    let pool = mib.min(infer::kvstore::MAX_POOL_BYTES >> 20) << 20;
+    // Agents' own slot first, if the pool holds it and room for snapshots.
+    let carved = local.carve_agent_slot(pool);
+    let bytes = pool - carved;
+    match carved {
+        0 => println!("agent: no slot of their own for agents' asks; they share the script slot"),
+        _ => println!(
+            "agent: a slot of their own for agents' asks ({} MiB of the pool's {})",
+            carved >> 20,
+            pool >> 20
+        ),
+    }
     let spills = local.set_pool(bytes);
     // What an llm before this one left in the region is zeroed on idle turns;
     // a file it cannot zero stays named.
@@ -282,6 +293,16 @@ pub(super) fn sweep(backends: &mut Backends) {
     let at = now().ms;
     let gone = backends.jobs.let_go(at);
     if let Some(Ok(local)) = &mut backends.local {
+        // Agents' own slot is wiped once the answer it holds is let go, as a
+        // snapshot is: its job no longer waits, or it is past its time.
+        let jobs = &backends.jobs;
+        if local
+            .agent
+            .holder
+            .is_some_and(|t| !jobs.waits(t) || jobs.expired(t, at))
+        {
+            local.wipe_agent_slot();
+        }
         for (ticket, _) in &gone {
             let_go(local, *ticket);
         }
@@ -319,10 +340,13 @@ pub(super) fn slot_held(backends: &mut Backends) -> (bool, bool) {
         tidying = tidy(local);
     }
     let jobs = &backends.jobs;
-    let held = backends
-        .partways
-        .keys()
-        .any(|ticket| jobs.kept_at(*ticket).is_none());
+    // With agents' own slot, the script slot never holds an agent's answer.
+    let shared = matches!(&backends.local, Some(Ok(local)) if local.agent.slot.is_none());
+    let held = shared
+        && backends
+            .partways
+            .keys()
+            .any(|ticket| jobs.kept_at(*ticket).is_none());
     (held, tidying)
 }
 

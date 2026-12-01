@@ -369,7 +369,7 @@ fn two_slots_each_keep_their_own_prompt_and_answer_as_a_fresh_engine() {
     };
     for tier in Tier::all() {
         let mut engine = Engine::load(&bytes, tier, 256, ROOMY).unwrap();
-        let second = engine.add_slot().unwrap();
+        let second = engine.add_slot(usize::MAX).unwrap();
         assert_eq!((second, engine.slot()), (1, 0));
         let fresh = |asked: &Asked| {
             let mut engine = Engine::load(&bytes, tier, 256, ROOMY).unwrap();
@@ -408,7 +408,33 @@ fn uncached_tokens_counts_what_the_cache_lacks() {
     assert_eq!(engine.uncached_tokens(&one.turns()), whole);
     ask(&mut engine, &one).unwrap();
     assert_eq!(engine.uncached_tokens(&one.turns()), 1);
-    let second = engine.add_slot().unwrap();
+    let second = engine.add_slot(usize::MAX).unwrap();
     engine.use_slot(second);
     assert_eq!(engine.uncached_tokens(&one.turns()), whole);
+}
+
+/// A slot of fewer positions (agents' own, ADR 0013 section 2's rung 1) takes
+/// only their memory, refuses a prompt past them as the context's end, and
+/// answers a short one; a wiped slot holds nothing, its next prompt all computed.
+#[test]
+fn a_smaller_slot_ends_at_its_size_and_a_wiped_one_keeps_nothing() {
+    let bytes = fixture::build(&Spec::tiny());
+    let mut engine = Engine::load(&bytes, Tier::all().next().unwrap(), 256, ROOMY).unwrap();
+    let whole = engine.about().kv_bytes;
+    let one = asked(Some(SYSTEM), "how many cpus");
+    let prompt = engine.conversation_tokens(&one.turns());
+    let small = engine.add_slot(prompt - 1).unwrap();
+    assert_eq!(engine.about().kv_bytes - whole, whole * (prompt - 1) / 256);
+    engine.use_slot(small);
+    assert_eq!(ask(&mut engine, &one).unwrap_err(), Error::ContextFull);
+    engine.use_slot(0);
+    assert!(ask(&mut engine, &one).is_ok());
+    let roomy = engine.add_slot(prompt + 40).unwrap();
+    engine.use_slot(roomy);
+    assert!(ask(&mut engine, &one).is_ok());
+    assert!(engine.cached_len() >= prompt);
+    engine.wipe_slot();
+    assert_eq!(engine.cached_len(), 0);
+    assert_eq!(engine.uncached_tokens(&one.turns()), prompt);
+    assert_eq!(ask(&mut engine, &one).unwrap().cached, 0);
 }

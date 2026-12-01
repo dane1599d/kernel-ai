@@ -24,6 +24,7 @@ use agentsched::jobs::{self, Caller, Check, Gate, Jobs};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use infer::chat::Step;
 use kabi::handle::RecvInfo;
 use llmproto::act::{ActError, ActRequest, History};
@@ -77,6 +78,31 @@ const AGENT_SCRIPT_TOKENS: u32 = 1024;
 /// prefill block about 350 ms), so it looks after every one, and the person
 /// waits for the quantum in flight. A look waits 1 ms for a request.
 const AGENT_POLL_NS: u64 = 50_000_000;
+/// How long agents' jobs wait after the person's last request (S13-1): the
+/// shell's calls that follow one (its script stage, its history) come within
+/// it, so they never wait for an agent's quantum or a slot's move.
+const HOLD_NS: u64 = 1_000_000_000;
+/// When the person's last request came or was answered, in ns of llm's clock.
+static PERSON_NS: AtomicU64 = AtomicU64::new(0);
+/// Whether the request being served is the person's.
+static SERVING: AtomicBool = AtomicBool::new(false);
+
+/// A request that is not an agent's came: agents' jobs hold off for
+/// [`HOLD_NS`]. `warm` and `health` (the panel's and Monitor's polls) do not count.
+pub(super) fn person_came(command: Option<&str>) {
+    if !matches!(command, Some("warm" | "health")) {
+        PERSON_NS.store(sys::time_ns(), Ordering::Relaxed);
+        SERVING.store(true, Ordering::Relaxed);
+    }
+}
+
+/// llm's loop turned: the person's request, if it was one, is answered, and
+/// the hold runs from now.
+pub(super) fn turned() {
+    if SERVING.swap(false, Ordering::Relaxed) {
+        PERSON_NS.store(sys::time_ns(), Ordering::Relaxed);
+    }
+}
 
 /// Runs the next agent job while no request waits (F3). On the local model it
 /// asks at a step's end, every [`AGENT_POLL_NS`] at most, whether a request
@@ -93,13 +119,23 @@ pub(super) fn run_agent_job(
     cold: &mut bool,
     stale: &mut bool,
 ) -> Option<usize> {
+    let since = sys::time_ns().saturating_sub(PERSON_NS.load(Ordering::Relaxed));
+    if since < HOLD_NS && backends.jobs.waiting() {
+        return None;
+    }
     let (ticket, job) = backends.jobs.next_job(now())?;
     let (kind, owner) = (job.kind, job.badge);
     let text = format!("{} {}", kind.word(), job.request);
     // This job's answer that gave way carries on from its slot, or from where
     // it was kept (F4); another job's stays kept for its own turn.
+    let own = matches!(&backends.local, Some(Ok(local)) if local.agent.slot.is_some());
     let from = match kind {
-        jobs::Kind::Ask => crate::kept::resume(backends, ticket, owner, &text),
+        jobs::Kind::Ask => {
+            if let Some(Ok(local)) = &mut backends.local {
+                local.use_agent_slot(ticket);
+            }
+            crate::kept::resume(backends, ticket, owner, &text)
+        }
         _ => None,
     };
     // A run from its prompt keeps nothing of the job's earlier runs: their time
@@ -164,7 +200,7 @@ pub(super) fn run_agent_job(
                 }
                 stop()
             };
-            agent_ask(backends, &text, &mut response, from, &mut step)
+            agent_ask(backends, ticket, &text, &mut response, from, &mut step)
         }
         jobs::Kind::Act => agent_act(backends, &text, &mut response, &mut stop).into(),
     };
@@ -200,8 +236,17 @@ pub(super) fn run_agent_job(
     // The script slot held the agent's prompt: it is warmed again first. An agent's
     // call also took the act slot, with no conversation: the person's act prefix and
     // history are computed again before their next request.
-    *cold |= local;
+    // An ask in agents' own slot leaves the script slot as it was.
+    *cold |= local && !(own && kind == jobs::Kind::Ask);
     *stale |= local && kind == jobs::Kind::Act;
+    // A finished ask's state in agents' own slot is wiped, as a snapshot is.
+    if own
+        && kind == jobs::Kind::Ask
+        && !gave_way
+        && let Some(Ok(local)) = &mut backends.local
+    {
+        local.wipe_agent_slot();
+    }
     // Charged whether it finished or gave way to the request that came: an
     // interrupted run computed its tokens too, whether it carries on or starts
     // again from its prompt.
@@ -278,6 +323,7 @@ impl From<Result<String, String>> for Asked {
 /// `stop` on the local model.
 fn agent_ask(
     backends: &mut Backends,
+    ticket: u64,
     text: &str,
     response: &mut [u8],
     from: Option<Partway>,
@@ -286,6 +332,8 @@ fn agent_ask(
     let Some(Ok(local)) = &mut backends.local else {
         return handle(backends, text, response).into();
     };
+    // In agents' slot (their own, else the script slot), wiped if another's.
+    local.use_agent_slot(ticket);
     match local.complete_from(&chat::ask(question(text)), from, stop) {
         Ok(Run::Partway(partway)) => Asked::Partway(partway),
         Ok(Run::Resumed(made, done)) => {
