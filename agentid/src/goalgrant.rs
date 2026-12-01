@@ -18,6 +18,8 @@
 //!   installs, removes or switches code or a model (`INSTALL_ROWS`), or that changes
 //!   what apps or goals may reach (`PERMISSION_ROWS`). The person can still do those with
 //!   their own line.
+//! - **It never covers a memory write** (`MEMORY_ROWS`): a scope that names one,
+//!   or a group that holds one, is refused whole ([`GrantRefused::Memory`]).
 //! - **It ends with the goal.** [`Roster::revoke_goal`] drops it, and a call that
 //!   waited (for a yes, in a queue) is refused when it is checked again.
 
@@ -56,6 +58,17 @@ pub const PERMISSION_ROWS: &[&str] = &[
     "goal_resume",
     "goal_cancel",
 ];
+/// Rows that write the person's memories (ADR 0013 section 3: an agent writes
+/// only to its own scope, and only with `memory write` in its manifest; `goals`
+/// has neither): never in a goal's ceiling, since a goal that could remember or
+/// forget could shape the State lines of later requests. `memory_list` and
+/// `memory_search` are reads.
+pub const MEMORY_ROWS: &[&str] = &[
+    "memory_remember",
+    "memory_edit",
+    "memory_forget",
+    "memory_forget_all",
+];
 /// The most goals that hold a ceiling at once (goalcore keeps at most this many).
 pub const MAX_GOAL_GRANTS: usize = 16;
 
@@ -72,6 +85,8 @@ pub enum GrantRefused {
     SendsOrInstalls(String),
     /// A scope entry is, or covers, a row that changes what apps may reach.
     Permissions(String),
+    /// A scope entry is, or covers, a row that writes the person's memories.
+    Memory(String),
     /// A scope entry is a row that never runs.
     Never(String),
     /// The scope names no row.
@@ -93,6 +108,10 @@ impl fmt::Display for GrantRefused {
             Self::Permissions(r) => write!(
                 f,
                 "{r}: a goal may not change what apps or goals may reach; do that with your own line"
+            ),
+            Self::Memory(r) => write!(
+                f,
+                "{r}: a goal may not change your memories; do that with your own line"
             ),
             Self::Never(r) => write!(f, "{r}: that action never runs"),
             Self::Empty => f.write_str("a goal needs at least one action"),
@@ -148,6 +167,9 @@ impl Roster {
                 }
                 if PERMISSION_ROWS.contains(&action.name) {
                     return Err(GrantRefused::Permissions(action.name.to_string()));
+                }
+                if MEMORY_ROWS.contains(&action.name) {
+                    return Err(GrantRefused::Memory(action.name.to_string()));
                 }
                 if agentabi::derive(action) == Tier::Never {
                     return Err(GrantRefused::Never(action.name.to_string()));
@@ -231,6 +253,10 @@ impl Roster {
         // A send, install or permission row is refused even if a ceiling named it.
         let never = sends_or_installs(action) || PERMISSION_ROWS.contains(&action.name);
         if !(is_goals && held) || never {
+            return Err(Denied::OutsideGrants);
+        }
+        // So is a memory write.
+        if MEMORY_ROWS.contains(&action.name) {
             return Err(Denied::OutsideGrants);
         }
         Ok(Admission::for_goal(caller.clone(), action.name, goal))

@@ -336,6 +336,23 @@ pub(super) const CASES: &[TestCase] = &[
         memory_mib: Some(KEEP_RUNNING_MIB),
         ..case("goal-run", "test=goal-run")
     },
+    // M2: the memory rows (`kernel/src/memory_rows_tests.rs`) on the real
+    // shell, fs and `memory` volume. The person's line keeps memory 1, the
+    // list shows it, forget trashes it and undo brings it back; a note worded
+    // "remember …", read from Notes' window, makes none. The purge after 10
+    // minutes is host-tested.
+    TestCase {
+        expect: &[
+            "mem-remember: the person's line kept memory 1, and memory_list shows it",
+            "mem-remember: memory_forget trashed memory 1, and undo brought it back",
+            "mem-remember: a note worded remember made no memory and asked nothing",
+            "mem-remember: remember, list, forget and undo ran on the memory volume, a note made none, and the log names no memory's words",
+        ],
+        data: Some(DATA),
+        memory_mib: Some(KEEP_RUNNING_MIB),
+        min_timeout: Some(std::time::Duration::from_secs(300)),
+        ..case("mem-remember", "test=mem-remember")
+    },
     // G3: a goal with a minute to its deadline waits for the person on the card
     // (`kernel/src/goal_tests.rs`, `checkin`). The panel posts "Goal '...' is
     // waiting for you", its header shows `goals waiting`, and at 75% of the time

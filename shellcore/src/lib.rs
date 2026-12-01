@@ -61,6 +61,11 @@ mod host;
 mod instructions;
 mod landing;
 pub mod ledger;
+mod memask;
+pub use memstore::HIGH_WATER;
+mod membind;
+mod memrows;
+mod memstore;
 mod models;
 mod netask;
 pub mod netgrant;
@@ -110,8 +115,9 @@ pub use engine::Exec;
 use engine::Line;
 pub use guard::placeholder_target;
 pub use host::{
-    Consent, FsChange, FsRead, FsRefused, FsUndone, Host, MAX_REFUSED_RULES, NO_FILES, NO_NET,
-    Proof, SetAside, refused_rules_file, refused_rules_full, refused_rules_name,
+    Consent, FsChange, FsRead, FsRefused, FsUndone, Host, MAX_REFUSED_RULES, MemoryOp,
+    MemoryTrashed, NO_FILES, NO_NET, Proof, SetAside, refused_rules_file, refused_rules_full,
+    refused_rules_name,
 };
 pub use ledger::LogFailed;
 pub use panel::PanelResult;
@@ -329,6 +335,8 @@ pub struct Shell {
     agents_told: Vec<agentstep::Told>,
     /// The goals the person set and the queue to `goals` (G2).
     goal_book: goalrows::GoalBook,
+    /// The person's memories (M2), read from the `memory` volume on first use.
+    memory_book: memstore::MemoryBook,
     /// The admission of the agent whose step is running: no rule of the
     /// person's covers it (`agentconsent`).
     acting: Option<agentid::Admission>,
@@ -480,6 +488,7 @@ impl Shell {
             roster: agentid::Roster::new(),
             agents_told: Vec::new(),
             goal_book: goalrows::GoalBook::default(),
+            memory_book: memstore::MemoryBook::default(),
             acting: None,
             acting_from: 0,
             agent_asks: agentid::Asks::new(),

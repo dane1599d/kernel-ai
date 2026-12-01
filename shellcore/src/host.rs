@@ -83,6 +83,28 @@ pub enum FsRefused {
     Kept(String),
 }
 
+/// One step of a [`Host::memory_change`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryOp<'a> {
+    /// Makes file `name` holding `text`; refused if `name` is taken.
+    Write { name: &'a str, text: &'a str },
+    /// Makes file `name` hold `text`, made if it is new.
+    Put { name: &'a str, text: &'a str },
+    /// Moves file `name` to the trash.
+    Trash(&'a str),
+    /// Moves trash item `trash` back where it was.
+    Restore(u64),
+}
+
+/// An item in the `memory` volume's trash: its trash id, its file's name, and
+/// how long ago it was trashed, on `fs`'s clock alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryTrashed {
+    pub trash: u64,
+    pub name: String,
+    pub age_ns: u64,
+}
+
 /// A restore `fs` committed: its generation, which a restore of it undoes, and
 /// how many of the transaction's files it left as they are, because a later
 /// change touched them (`fs` keeps those; a file's old version goes beside it).
@@ -501,6 +523,36 @@ pub trait Host {
     /// Writes the whole standing-instruction store, after one changes.
     fn standing_write(&self, _text: &str) -> Result<(), String> {
         Ok(())
+    }
+    /// The person's memories on the `memory` volume (ADR 0013 §3): each
+    /// `m<id>-<v>` file in its root with its text, a one-record `kai-memory 1`
+    /// file. A host with no route to the volume has none.
+    fn memory_files(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
+    }
+    /// Runs `ops` in order as one change of the volume, all or none (one
+    /// `kai-fs` action). A [`MemoryOp::Restore`] of an item that is not the
+    /// newest trashed at its path is refused, as `TrashRestore` would bring
+    /// back that newer one, and so is one whose file's text `check` refuses,
+    /// before anything commits. `Err` only when nothing changed; once the
+    /// change committed, the trash id of each [`MemoryOp::Trash`], in order,
+    /// `None` for one the trash could not then be read for. A host with no
+    /// route to the volume keeps nothing, and says so.
+    fn memory_change(
+        &self,
+        _ops: &[MemoryOp<'_>],
+        _check: &mut dyn FnMut(&str) -> Result<(), String>,
+    ) -> Result<Vec<Option<u64>>, String> {
+        Err(String::from("this shell has no memory volume"))
+    }
+    /// What the volume's trash holds, each with how long ago it was trashed.
+    fn memory_trash_list(&self) -> Result<Vec<MemoryTrashed>, String> {
+        Ok(Vec::new())
+    }
+    /// Removes trashed item `trash` for good, and every snapshot of the
+    /// volume that holds it (`kai-fs`'s `TrashDrop`): forgetting forgets.
+    fn memory_drop(&self, _trash: u64) -> Result<(), String> {
+        Err(String::from("this shell has no memory volume"))
     }
     /// Gives each process its class and quota (P3 task 12), through the
     /// supervisor's PROC_CLASS_SET and PROC_QUOTA_SET; every one's settings from

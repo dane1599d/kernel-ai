@@ -12,6 +12,58 @@ impl FakeHost {
         self.ledger.set(ledger);
         out
     }
+
+    /// One step of [`Host::memory_change`]: the trash id, for a Trash.
+    fn memory_op(
+        &self,
+        op: crate::MemoryOp<'_>,
+        check: &mut dyn FnMut(&str) -> Result<(), String>,
+    ) -> Result<Option<u64>, String> {
+        let mut files = self.memory_files.borrow_mut();
+        let mut trash = self.memory_trash.borrow_mut();
+        match op {
+            crate::MemoryOp::Write { name, text } => {
+                if files.contains_key(name) {
+                    return Err(format!("{name} is there already"));
+                }
+                files.insert(name.into(), text.into());
+                Ok(None)
+            }
+            crate::MemoryOp::Put { name, text } => {
+                files.insert(name.into(), text.into());
+                Ok(None)
+            }
+            crate::MemoryOp::Trash(name)
+                if self.memory_refused.borrow().as_deref() == Some(name) =>
+            {
+                Err(format!("{name} is busy"))
+            }
+            crate::MemoryOp::Trash(name) => {
+                let text = files.remove(name).ok_or_else(|| format!("no {name}"))?;
+                let id = trash.iter().map(|t| t.0).max().unwrap_or(0) + 1;
+                trash.push((id, name.into(), text, self.clock.get()));
+                Ok(Some(id))
+            }
+            crate::MemoryOp::Restore(id) => {
+                let at = trash
+                    .iter()
+                    .position(|t| t.0 == id)
+                    .ok_or_else(|| format!("no trash item {id}"))?;
+                let name = trash[at].1.clone();
+                // TrashRestore takes a path, and brings back the newest there.
+                if trash.iter().rposition(|t| t.1 == name) != Some(at) {
+                    return Err(format!("a later {name} is in the trash"));
+                }
+                if files.contains_key(&name) {
+                    return Err(format!("{name} is there already"));
+                }
+                check(&trash[at].2)?;
+                let (_, name, text, _) = trash.remove(at);
+                files.insert(name, text);
+                Ok(None)
+            }
+        }
+    }
 }
 
 impl Host for FakeHost {
@@ -109,10 +161,19 @@ impl Host for FakeHost {
         ))
     }
 
+    /// As llm keeps a turn: only one `decode_remember` takes.
     fn remember(&self, line: &str, call: &str, result: &str) {
-        self.remembered
-            .borrow_mut()
-            .push((line.into(), call.into(), result.into()));
+        let wire = format!(
+            "remember {} {} {}\n{line}{call}{result}",
+            line.len(),
+            call.len(),
+            result.len()
+        );
+        if llmproto::act::history::decode_remember(&wire).is_some() {
+            self.remembered
+                .borrow_mut()
+                .push((line.into(), call.into(), result.into()));
+        }
     }
 
     fn forget(&self) -> Result<(), String> {
@@ -243,6 +304,76 @@ impl Host for FakeHost {
     fn standing_write(&self, text: &str) -> Result<(), String> {
         *self.standing_disk.borrow_mut() = Some(text.into());
         Ok(())
+    }
+
+    fn memory_files(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(self
+            .memory_files
+            .borrow()
+            .iter()
+            .map(|(name, text)| (name.clone(), text.clone()))
+            .collect())
+    }
+
+    /// As one kai-fs action: all of `ops` or none. A Write of a name the
+    /// root holds is refused (CreateFile), and a Restore is TrashRestore's of
+    /// the item's path, so one that is not the newest there is refused.
+    fn memory_change(
+        &self,
+        ops: &[crate::MemoryOp<'_>],
+        check: &mut dyn FnMut(&str) -> Result<(), String>,
+    ) -> Result<Vec<Option<u64>>, String> {
+        let files_before = self.memory_files.borrow().clone();
+        let trash_before = self.memory_trash.borrow().clone();
+        let mut trashed = Vec::new();
+        let mut done = Ok(());
+        for op in ops {
+            done = self.memory_op(*op, check).map(|id| trashed.extend(id));
+            if done.is_err() {
+                break;
+            }
+        }
+        if let Err(why) = done {
+            *self.memory_files.borrow_mut() = files_before;
+            *self.memory_trash.borrow_mut() = trash_before;
+            return Err(why);
+        }
+        self.memory_changes.set(self.memory_changes.get() + 1);
+        // A trash that cannot be read after the commit: the change stands.
+        if self.memory_list_fails.get() {
+            return Ok(trashed.iter().map(|_| None).collect());
+        }
+        Ok(trashed.into_iter().map(Some).collect())
+    }
+
+    fn memory_trash_list(&self) -> Result<Vec<crate::MemoryTrashed>, String> {
+        if self.memory_list_fails.get() {
+            return Err(String::from("the trash could not be listed"));
+        }
+        let now = self.clock.get();
+        Ok(self
+            .memory_trash
+            .borrow()
+            .iter()
+            .map(|(trash, name, _, at)| crate::MemoryTrashed {
+                trash: *trash,
+                name: name.clone(),
+                age_ns: now.saturating_sub(*at),
+            })
+            .collect())
+    }
+
+    fn memory_drop(&self, id: u64) -> Result<(), String> {
+        let mut trash = self.memory_trash.borrow_mut();
+        let before = trash.len();
+        trash.retain(|t| t.0 != id);
+        match trash.len() < before {
+            true => {
+                self.memory_drops.set(self.memory_drops.get() + 1);
+                Ok(())
+            }
+            false => Err(format!("no trash item {id}")),
+        }
     }
 
     /// As the supervisor does: with `cap` a `mem` only lowers, and only a quota

@@ -6,6 +6,25 @@ use alloc::collections::BTreeSet;
 
 impl FakeHost {
     pub(super) fn fake_fs_read(&self, read: FsRead) -> Result<String, String> {
+        // One tree under both, as a disk holds them: the `memory` volume's
+        // files at `/memory/<name>`, beside home's (relative) paths. Only a
+        // path that escaped home could reach them.
+        match read {
+            FsRead::Read(path) | FsRead::Whole(path) if path.starts_with("/memory/") => {
+                let name = &path["/memory/".len()..];
+                return self
+                    .memory_files
+                    .borrow()
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| String::from("NotFound"));
+            }
+            FsRead::List(dir) if dir.starts_with("/memory") => {
+                let names: Vec<String> = self.memory_files.borrow().keys().cloned().collect();
+                return Ok(names.join("\n"));
+            }
+            _ => {}
+        }
         let files = self.files.borrow();
         match read {
             FsRead::List(dir) => Ok(files

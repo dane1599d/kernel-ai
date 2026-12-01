@@ -297,6 +297,13 @@ const PERMS: &[(&str, &str)] = &[
     ("goal_pause", "goals"),
     ("goal_resume", "goals"),
     ("goal_cancel", "goals"),
+    // The person's memories, on the `memory` volume, which no app reaches.
+    ("memory_remember", "memory"),
+    ("memory_list", "memory"),
+    ("memory_search", "memory"),
+    ("memory_edit", "memory"),
+    ("memory_forget", "memory"),
+    ("memory_forget_all", "memory"),
     ("disk_format", "disk.admin"),
 ];
 
