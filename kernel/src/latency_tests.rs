@@ -8,6 +8,10 @@
 //! who did not type at once finds it. Nothing here passes or fails on the numbers: this is
 //! a measurement, and the marks (100 ms to the busy sign; 2-4 s to done) are read
 //! from its output.
+//!
+//! With `latency.agents=N` (S13-1's foreground half), N background agents keep
+//! decoding from request 2 on ([`crate::latency_agents`]): requests 2-5 are then
+//! the person's typing-to-done with agents preempted, against S02-2's alone.
 
 use crate::{console, ipc, llm, log, model, terminal, threads};
 use alloc::vec::Vec;
@@ -44,6 +48,7 @@ pub fn check() -> Result<(), &'static str> {
     .map_err(|_| "latency: llm and the shell did not come up")?;
     threads::spawn("terminal", terminal::run, 0)
         .map_err(|_| "latency: cannot start the terminal")?;
+    let agents = kabi::model::latency_agents(crate::cmdline());
     threads::sleep_ms(200);
     let mut times = Vec::with_capacity(REQUESTS);
     for n in 1..=REQUESTS {
@@ -53,6 +58,7 @@ pub fn check() -> Result<(), &'static str> {
                 .map_err(|_| "latency: llm never cached both prompts")?;
             let waited = (crate::hpet::nanos() - started) / 1_000_000;
             log!("latency: both prompts cached {waited} ms after request 1");
+            crate::latency_agents::start(agents)?;
         }
         let shown = terminal::replies_shown();
         log!("latency: ready for keys");
@@ -71,6 +77,7 @@ pub fn check() -> Result<(), &'static str> {
         );
         times.push(t);
     }
+    crate::latency_agents::stop(agents);
     report(&times);
     let health = llm::health().unwrap_or_default();
     log!("latency: health: {health}");
