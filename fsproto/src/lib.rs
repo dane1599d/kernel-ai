@@ -612,13 +612,19 @@ pub enum Reply {
         #[n(0)]
         generation: u64,
     },
-    /// Trashed items, and whether more follow the last.
+    /// Trashed items, whether more follow the last, and `fs`'s clock at the
+    /// call, on [`TrashItem::deleted`]'s clock: an item's age is `now -
+    /// deleted`, whatever the wall clock says. It never goes behind what `fs`
+    /// last committed; a list commits nothing. `now` is new; a client built
+    /// before it skips it, as minicbor skips a field it does not know.
     #[n(12)]
     Trash {
         #[n(0)]
         items: Vec<TrashItem>,
         #[n(1)]
         more: bool,
+        #[n(2)]
+        now: u64,
     },
     /// [`Request::EmptyTrash`]'s answer: how many items went for good; a
     /// [`Request::Purge`]'s, how many snapshots.
