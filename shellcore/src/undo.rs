@@ -15,16 +15,18 @@ use kabi::policy;
 /// policy switch at most every 100 ms.
 const BUSY_RETRY_MS: u64 = 100;
 
-/// How a memory row's change is put back.
+/// How a memory row's change is put back. The `memory` volume's trash holds
+/// what a forget or an edit put aside, for 10 minutes; then it is dropped
+/// for good (`Shell::sweep_memories`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryUndo {
-    /// Forget it again: the undo of `memory_remember`.
+    /// Trash it: the undo of `memory_remember`.
     Forget,
-    /// Bring a forgotten one back: within 10 minutes, then it is purged.
-    Restore,
-    /// Put back the words an edit replaced, which the shell keeps under this
-    /// key in memory only, never in the log.
-    Text(u64),
+    /// Bring trashed item `trash` back: a forget's undo.
+    Restore(u64),
+    /// Trash the memory's file and bring trashed item `trash`, its file
+    /// before an edit, back.
+    Edit(u64),
 }
 
 /// How to put one change back.
@@ -514,15 +516,9 @@ pub fn reverse(inverse: Inverse) -> Inverse {
             paused: !paused,
         },
         Inverse::NetGrant { id, held } => Inverse::NetGrant { id, held: !held },
-        Inverse::Memory { id, how } => Inverse::Memory {
-            id,
-            how: match how {
-                MemoryUndo::Forget => MemoryUndo::Restore,
-                MemoryUndo::Restore => MemoryUndo::Forget,
-                // The key holds the words the undo replaced in turn.
-                MemoryUndo::Text(key) => MemoryUndo::Text(key),
-            },
-        },
+        // Never used: the trash id a revert puts aside is new, so
+        // `Shell::revert_memory` gives its redo itself.
+        Inverse::Memory { id, how } => Inverse::Memory { id, how },
         // Never used: the undo of a cancel is logged with no inverse
         // (`Shell::revert_entry`), so it never sends.
         Inverse::Unsend { entry } => Inverse::Unsend { entry },
@@ -599,8 +595,8 @@ pub fn inverse_word(inverse: Option<Inverse>) -> String {
         Some(Inverse::Goal { id, paused }) => format!("goal:{id}:{}", u8::from(paused)),
         Some(Inverse::Memory { id, how }) => match how {
             MemoryUndo::Forget => format!("memory:{id}:forget"),
-            MemoryUndo::Restore => format!("memory:{id}:restore"),
-            MemoryUndo::Text(key) => format!("memory:{id}:text{key}"),
+            MemoryUndo::Restore(trash) => format!("memory:{id}:restore{trash}"),
+            MemoryUndo::Edit(trash) => format!("memory:{id}:edit{trash}"),
         },
         Some(Inverse::App { app, id }) => format!("app:{}:{id}", app.escaped()),
         Some(Inverse::Appearance {
@@ -681,8 +677,11 @@ pub fn parse_inverse(text: &str) -> Option<Option<Inverse>> {
             id: number(parts.next())?,
             how: match parts.next()? {
                 "forget" => MemoryUndo::Forget,
-                "restore" => MemoryUndo::Restore,
-                text => MemoryUndo::Text(text.strip_prefix("text")?.parse().ok()?),
+                word => match (word.strip_prefix("restore"), word.strip_prefix("edit")) {
+                    (Some(trash), _) => MemoryUndo::Restore(trash.parse().ok()?),
+                    (_, Some(trash)) => MemoryUndo::Edit(trash.parse().ok()?),
+                    _ => return None,
+                },
             },
         },
         "app" => Inverse::App {

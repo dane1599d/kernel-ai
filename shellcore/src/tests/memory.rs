@@ -29,9 +29,18 @@ fn forget(id: u64) -> Result<Call, ActError> {
 
 const LIST: &str = r#"{"name":"memory_list","arguments":{}}"#;
 
-/// The texts the `memory` volume's file keeps.
+/// What the `memory` volume's root keeps: each file, name and text.
 fn on_disk(host: &FakeHost) -> String {
-    host.memory_disk.borrow().clone().unwrap_or_default()
+    let files = host.memory_files.borrow();
+    let all: Vec<String> = files.iter().map(|(n, t)| format!("{n}\n{t}")).collect();
+    all.join("\n")
+}
+
+/// What its trash keeps.
+fn in_trash(host: &FakeHost) -> String {
+    let trash = host.memory_trash.borrow();
+    let all: Vec<String> = trash.iter().map(|t| format!("{}\n{}", t.1, t.2)).collect();
+    all.join("\n")
 }
 
 /// A shell that kept `text` on the person's "remember that …" line.
@@ -124,6 +133,7 @@ fn forget_is_undone_within_ten_minutes_and_purged_after() {
     assert!(on_disk(&host).contains("I use metric units"));
     host.calls.borrow_mut().push_back(forget(1));
     assert!(shell.eval("forget memory 1").ok);
+    assert!(in_trash(&host).contains("metric"));
     host.clock.set(host.clock.get() + TEN_MINUTES_NS);
     let late = shell.eval("undo");
     assert!(!late.ok, "{late:?}");
@@ -131,8 +141,11 @@ fn forget_is_undone_within_ten_minutes_and_purged_after() {
         late.text.contains("not forgotten in the last 10 minutes"),
         "{late:?}"
     );
-    assert!(host.memory_purges.get() >= 1);
-    assert!(!on_disk(&host).contains("metric"));
+    // The next use sweeps the trash: the record is dropped for good.
+    host.calls.borrow_mut().push_back(call(LIST));
+    shell.eval("what do you remember");
+    assert_eq!(host.memory_drops.get(), 1);
+    assert!(!on_disk(&host).contains("metric") && !in_trash(&host).contains("metric"));
 }
 
 /// `memory_forget_all` asks, then forgets each; undo brings them back.
@@ -231,7 +244,7 @@ fn a_memory_never_makes_a_call_run_that_the_line_did_not_ask_for() {
 #[test]
 fn a_restart_reads_the_memories_back() {
     let (host, _) = with_memory("my sister is Ana");
-    let mut again = shell(&host);
+    let mut again = super::shell(&host);
     host.calls.borrow_mut().push_back(call(LIST));
     let listed = again.eval("what do you remember");
     assert_eq!(listed.text, "memory 1: my sister is Ana", "{listed:?}");
@@ -261,12 +274,16 @@ fn an_agents_step_reaches_no_memory_row() {
     assert!(on_disk(&host).is_empty());
 }
 
-/// A memory row's undo reads back from the log's word, and an edit's keeps
-/// only a key there, never the memory's words.
+/// A memory row's undo reads back from the log's word, which names a trash
+/// id at most, never the memory's words.
 #[test]
 fn a_memory_undo_reads_back_from_its_word() {
     use crate::undo::{Inverse, MemoryUndo, inverse_word, parse_inverse};
-    for how in [MemoryUndo::Forget, MemoryUndo::Restore, MemoryUndo::Text(7)] {
+    for how in [
+        MemoryUndo::Forget,
+        MemoryUndo::Restore(4),
+        MemoryUndo::Edit(7),
+    ] {
         let inverse = Inverse::Memory { id: 3, how };
         let word = inverse_word(Some(inverse));
         assert_eq!(parse_inverse(&word), Some(Some(inverse)), "{word}");
@@ -274,14 +291,15 @@ fn a_memory_undo_reads_back_from_its_word() {
     assert_eq!(
         inverse_word(Some(Inverse::Memory {
             id: 3,
-            how: MemoryUndo::Text(7)
+            how: MemoryUndo::Edit(7)
         })),
-        "memory:3:text7"
+        "memory:3:edit7"
     );
     for bad in [
         "memory:3",
-        "memory:3:text",
-        "memory:3:textx",
+        "memory:3:restore",
+        "memory:3:editx",
+        "memory:3:text7",
         "memory:3:forget:1",
         "memory:x:forget",
     ] {
@@ -425,4 +443,56 @@ fn an_agents_file_row_reaches_no_memory_path() {
             assert!(!wire.starts_with("ok run"), "{row} {path}: {wire}");
         }
     }
+}
+
+/// Each memory is its own file, `m<id>`, holding its record alone; a file of
+/// another name or shape is left out, and said so in the audit.
+#[test]
+fn each_memory_is_its_own_file_and_a_bad_one_is_left_out() {
+    let (host, mut shell) = with_memory("I use metric units");
+    host.calls
+        .borrow_mut()
+        .push_back(remember("my sister is Ana"));
+    assert!(shell.eval("remember that my sister is Ana").ok);
+    {
+        let files = host.memory_files.borrow();
+        let names: Vec<&String> = files.keys().collect();
+        assert_eq!(names, ["m1", "m2"]);
+        assert!(files["m1"].contains("metric") && !files["m1"].contains("Ana"));
+        assert!(files["m2"].contains("Ana") && !files["m2"].contains("metric"));
+    }
+    let two = host.memory_files.borrow()["m2"].clone();
+    host.memory_files.borrow_mut().insert("m3".into(), two);
+    host.memory_files
+        .borrow_mut()
+        .insert("notes".into(), "kai-memory 1".into());
+    let mut again = super::shell(&host);
+    host.calls.borrow_mut().push_back(call(LIST));
+    let listed = again.eval("what do you remember");
+    assert_eq!(listed.text.lines().count(), 2, "{listed:?}");
+    let audit = host.audit.borrow().join("\n");
+    assert!(audit.contains("memory: m3 left out"), "{audit}");
+    assert!(audit.contains("memory: notes left out"), "{audit}");
+}
+
+/// A forget's undo is the trash's: it works after a restart, inside the 10
+/// minutes; and a new memory never takes a trashed one's id.
+#[test]
+fn a_forget_is_undone_after_a_restart_and_its_id_is_not_reused() {
+    let (host, mut shell) = with_memory("I use metric units");
+    host.calls.borrow_mut().push_back(forget(1));
+    assert!(shell.eval("forget memory 1").ok);
+    let mut again = super::shell(&host);
+    let back = again.eval("undo");
+    assert!(back.ok, "the forget's undo after a restart: {back:?}");
+    assert!(on_disk(&host).contains("metric"), "{}", on_disk(&host));
+    assert!(!in_trash(&host).contains("metric"));
+    // Forgotten again, memory 1 is in the trash: the next memory is 2.
+    host.calls.borrow_mut().push_back(forget(1));
+    assert!(again.eval("forget memory 1").ok);
+    host.calls
+        .borrow_mut()
+        .push_back(remember("my sister is Ana"));
+    let kept = again.eval("remember that my sister is Ana");
+    assert!(kept.text.contains("(memory 2)"), "{kept:?}");
 }

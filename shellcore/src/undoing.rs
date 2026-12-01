@@ -359,7 +359,15 @@ impl Shell {
                     .map_err(Refused::Failed),
                 undo::Inverse::Memory { id: memory, how } => self
                     .revert_memory(memory, how)
-                    .map(|text| (text, undo::reverse(inverse)))
+                    .map(|(text, redo)| {
+                        (
+                            text,
+                            undo::Inverse::Memory {
+                                id: memory,
+                                how: redo,
+                            },
+                        )
+                    })
                     .map_err(Refused::Failed),
                 undo::Inverse::Profile { key } => self
                     .revert_profile(key)

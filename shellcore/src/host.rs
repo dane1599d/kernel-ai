@@ -83,6 +83,15 @@ pub enum FsRefused {
     Kept(String),
 }
 
+/// An item in the `memory` volume's trash: its trash id, its file's name, and
+/// how long ago it was trashed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryTrashed {
+    pub trash: u64,
+    pub name: String,
+    pub age_ns: u64,
+}
+
 /// A restore `fs` committed: its generation, which a restore of it undoes, and
 /// how many of the transaction's files it left as they are, because a later
 /// change touched them (`fs` keeps those; a file's old version goes beside it).
@@ -502,21 +511,33 @@ pub trait Host {
     fn standing_write(&self, _text: &str) -> Result<(), String> {
         Ok(())
     }
-    /// The person's memories as the `memory` volume holds them (`kai-memory
-    /// 1`, ADR 0013 §3), read on first use; `None` for none kept yet.
-    fn memory_read(&self) -> Result<Option<String>, String> {
-        Ok(None)
+    /// The person's memories on the `memory` volume (ADR 0013 §3): each
+    /// `m<id>` file in its root with its text, a one-record `kai-memory 1`
+    /// file. A host with no route to the volume has none.
+    fn memory_files(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
     }
-    /// Writes the whole memory store, after a memory changes. A host with no
-    /// route to the `memory` volume keeps none, and says so.
-    fn memory_write(&self, _text: &str) -> Result<(), String> {
+    /// Writes `text` as the new file `name` in the volume's root. A host with
+    /// no route to the volume keeps nothing, and says so.
+    fn memory_write(&self, _name: &str, _text: &str) -> Result<(), String> {
         Err(String::from("this shell has no memory volume"))
     }
-    /// Drops every snapshot of the `memory` volume that still holds a record
-    /// the store forgot more than 10 minutes ago, so forgetting really
-    /// forgets (`kaifs::Fs::purge`).
-    fn memory_purge(&self) -> Result<(), String> {
-        Ok(())
+    /// Moves file `name` to the volume's trash: its trash id.
+    fn memory_trash(&self, _name: &str) -> Result<u64, String> {
+        Err(String::from("this shell has no memory volume"))
+    }
+    /// Brings trashed item `trash` back to the root.
+    fn memory_restore(&self, _trash: u64) -> Result<(), String> {
+        Err(String::from("this shell has no memory volume"))
+    }
+    /// What the volume's trash holds, each with how long ago it was trashed.
+    fn memory_trash_list(&self) -> Result<Vec<MemoryTrashed>, String> {
+        Ok(Vec::new())
+    }
+    /// Removes trashed item `trash` for good, and every snapshot of the
+    /// volume that holds it (`kai-fs`'s `TrashDrop`): forgetting forgets.
+    fn memory_drop(&self, _trash: u64) -> Result<(), String> {
+        Err(String::from("this shell has no memory volume"))
     }
     /// Gives each process its class and quota (P3 task 12), through the
     /// supervisor's PROC_CLASS_SET and PROC_QUOTA_SET; every one's settings from

@@ -245,18 +245,72 @@ impl Host for FakeHost {
         Ok(())
     }
 
-    fn memory_read(&self) -> Result<Option<String>, String> {
-        self.state_read("memory_read", &self.memory_disk)
+    fn memory_files(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(self
+            .memory_files
+            .borrow()
+            .iter()
+            .map(|(name, text)| (name.clone(), text.clone()))
+            .collect())
     }
 
-    fn memory_write(&self, text: &str) -> Result<(), String> {
-        *self.memory_disk.borrow_mut() = Some(text.into());
+    /// As kai-fs's CreateFile: a name the root holds is refused.
+    fn memory_write(&self, name: &str, text: &str) -> Result<(), String> {
+        let mut files = self.memory_files.borrow_mut();
+        if files.contains_key(name) {
+            return Err(format!("{name} is there already"));
+        }
+        files.insert(name.into(), text.into());
         Ok(())
     }
 
-    fn memory_purge(&self) -> Result<(), String> {
-        self.memory_purges.set(self.memory_purges.get() + 1);
-        Ok(())
+    fn memory_trash(&self, name: &str) -> Result<u64, String> {
+        let text = self
+            .memory_files
+            .borrow_mut()
+            .remove(name)
+            .ok_or_else(|| format!("no {name}"))?;
+        let mut trash = self.memory_trash.borrow_mut();
+        let id = trash.iter().map(|t| t.0).max().unwrap_or(0) + 1;
+        trash.push((id, name.into(), text, self.clock.get()));
+        Ok(id)
+    }
+
+    fn memory_restore(&self, id: u64) -> Result<(), String> {
+        let mut trash = self.memory_trash.borrow_mut();
+        let at = trash
+            .iter()
+            .position(|t| t.0 == id)
+            .ok_or_else(|| format!("no trash item {id}"))?;
+        let (_, name, text, _) = trash.remove(at);
+        self.memory_write(&name, &text)
+    }
+
+    fn memory_trash_list(&self) -> Result<Vec<crate::MemoryTrashed>, String> {
+        let now = self.clock.get();
+        Ok(self
+            .memory_trash
+            .borrow()
+            .iter()
+            .map(|(trash, name, _, at)| crate::MemoryTrashed {
+                trash: *trash,
+                name: name.clone(),
+                age_ns: now.saturating_sub(*at),
+            })
+            .collect())
+    }
+
+    fn memory_drop(&self, id: u64) -> Result<(), String> {
+        let mut trash = self.memory_trash.borrow_mut();
+        let before = trash.len();
+        trash.retain(|t| t.0 != id);
+        match trash.len() < before {
+            true => {
+                self.memory_drops.set(self.memory_drops.get() + 1);
+                Ok(())
+            }
+            false => Err(format!("no trash item {id}")),
+        }
     }
 
     /// As the supervisor does: with `cap` a `mem` only lowers, and only a quota

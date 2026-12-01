@@ -1,80 +1,70 @@
-//! The person's memories as the shell holds them (ADR 0013 §3, M2):
-//! `kaimem`'s store, read from the `memory` volume on first use and written
-//! back whole after each change; the purge of what was forgotten more than 10
-//! minutes ago; the memories act's State line carries; and `undo` of a
-//! memory row.
+//! The person's memories as the shell holds them (ADR 0013 §3, M2), on the
+//! `memory` volume, one file per memory (the manager's layout):
 //!
-//! The shell is the person here: every read and write is `Who::User`, since
-//! an agent's step never reaches a memory row (`memrows`).
+//! - **`m<id>`** in the volume's root is memory `id`: a one-record
+//!   `kai-memory 1` file, written with `kaimem::record::encode`. No file holds
+//!   two memories' words. The shell reads them all and loads their union into
+//!   `kaimem`'s store, which keeps the rules (scope, the same text twice, at
+//!   most 512); a bad or doubled file is left out and audited.
+//! - **Forget** moves `m<id>` to the volume's trash, and `undo` brings it back
+//!   from there, after a restart too. An edit writes a new `m<id>` and trashes
+//!   the old one.
+//! - **The sweep** drops every trashed memory 10 minutes after it was trashed,
+//!   for good, with every snapshot of the volume that holds it (`kai-fs`'s
+//!   `TrashDrop`): forgetting really forgets.
+//!
+//! The store here is a cache of the volume, read again after each change. The
+//! shell is the person: every read and write is `Who::User`, since an agent's
+//! step never reaches a memory row (`memrows`).
 
 use crate::undo::MemoryUndo;
 use crate::{Reply, Shell};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use kaimem::store::{Memories, Who};
+use kaimem::record::{self, Memory};
+use kaimem::store::{FORGET_UNDO_NS, Memories, Who};
 
-/// The memories, and the words edits replaced, for `undo`.
+/// How often the sweep looks at the trash, at most: once a minute.
+const SWEEP_EVERY_NS: u64 = 60 * 1_000_000_000;
+
+/// The memories, as the volume last read gave them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MemoryBook {
-    /// `None` until read from the volume; a read that failed leaves it so,
-    /// and the next use tries again, so a store never overwrites the disk's
-    /// with nothing.
+    /// `None` until read, and after each change, so the next use reads the
+    /// volume again. A read that failed leaves it so.
     store: Option<Memories>,
-    /// Each edit's replaced words, by key: in memory only, so the log never
-    /// holds a memory's text, and a restart drops them (that undo then says
-    /// so).
-    edits: Vec<(u64, String)>,
-    next_key: u64,
-    /// The request whose call is a `memory_remember` or `memory_edit`, and
-    /// that row: while it runs, every entry, audit line and model turn of it
-    /// names the row and the memory, never the line's words, so forgetting
-    /// leaves them nowhere on disk (the manager's default on M2).
+    /// When the sweep last looked at the trash.
+    swept_ns: Option<u64>,
+    /// The request whose call is a memory row, and that row: while it runs,
+    /// every entry, audit line and model turn of it names the row and the
+    /// memory, never the line's words (the manager's default on M2).
     pub(crate) scrub: Option<(u64, &'static str)>,
     /// The line the running request's entry was logged with (`remember
     /// (memory 12)`, `list (5)`), which its model turn keeps too.
     pub(crate) logged: Option<String>,
 }
 
-impl MemoryBook {
-    /// Keeps `text` for an undo: its key.
-    pub(crate) fn keep_words(&mut self, text: String) -> u64 {
-        self.next_key += 1;
-        self.edits.push((self.next_key, text));
-        self.next_key
-    }
+/// Memory `id`'s file name.
+pub(crate) fn file_name(id: u64) -> String {
+    format!("m{id}")
+}
+
+/// The memory a file name names: `m12` is 12.
+fn file_id(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix('m')?;
+    let plain = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    (plain && !digits.starts_with('0')).then(|| digits.parse().ok())?
 }
 
 impl Shell {
-    /// The store, read from the `memory` volume the first time; with what was
-    /// forgotten more than 10 minutes ago purged, from the volume's snapshots
-    /// too.
+    /// The store, read from the `memory` volume when it is not cached; the
+    /// sweep runs first, at most once a minute.
     pub(crate) fn memories(&mut self) -> Result<&mut Memories, String> {
+        self.sweep_memories();
         if self.memory_book.store.is_none() {
-            let store = match self.host.memory_read()? {
-                Some(file) => {
-                    let loaded = Memories::load(&file)?;
-                    for skipped in &loaded.skipped {
-                        self.host.audit(&format!(
-                            "memory: lines {}-{} left out: {:?}",
-                            skipped.first, skipped.last, skipped.why
-                        ));
-                    }
-                    loaded.memories
-                }
-                None => Memories::new(),
-            };
+            let store = self.read_memories()?;
             self.memory_book.store = Some(store);
-        }
-        let now = self.host.now_ns();
-        let purged = match self.memory_book.store.as_mut() {
-            Some(store) => store.purge(now),
-            None => 0,
-        };
-        if purged > 0
-            && let Err(why) = self.host.memory_purge()
-        {
-            self.host.audit(&format!("memory: the purge failed: {why}"));
         }
         self.memory_book
             .store
@@ -82,10 +72,95 @@ impl Shell {
             .ok_or_else(|| String::from("the memories could not be read"))
     }
 
-    /// Writes the store back to the `memory` volume.
-    pub(crate) fn save_memories(&mut self) -> Result<(), String> {
-        let text = self.memories()?.save();
-        self.host.memory_write(&text)
+    /// Reads every `m<id>` file into one store. Ids are never used twice: the
+    /// next is past every file's and every trashed one's, so a memory brought
+    /// back from the trash never meets another of its id.
+    fn read_memories(&mut self) -> Result<Memories, String> {
+        let files = self.host.memory_files()?;
+        let trashed = self.host.memory_trash_list()?;
+        let mut kept: Vec<Memory> = Vec::new();
+        for (name, text) in files {
+            let read = file_id(name.as_str()).ok_or("not a memory's name");
+            let one = read.and_then(|id| {
+                let decoded = record::decode(&text).map_err(|_| "not a kai-memory 1 file")?;
+                match decoded.memories.as_slice() {
+                    [memory] if memory.id == id => Ok(memory.clone()),
+                    _ => Err("not one memory of its name"),
+                }
+            });
+            match one {
+                Ok(memory) => kept.push(memory),
+                Err(why) => self.host.audit(&format!("memory: {name} left out: {why}")),
+            }
+        }
+        let next = kept
+            .iter()
+            .map(|m| m.id)
+            .chain(trashed.iter().filter_map(|t| file_id(&t.name)))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let loaded = Memories::load(&record::encode(next, &kept))?;
+        for skipped in &loaded.skipped {
+            self.host
+                .audit(&format!("memory: a file left out: {:?}", skipped.why));
+        }
+        Ok(loaded.memories)
+    }
+
+    /// Drops for good every memory trashed 10 minutes ago or more, with the
+    /// snapshots that hold it; at most once a minute. A restart keeps the
+    /// trash, so a memory forgotten before it is dropped after it too.
+    pub(crate) fn sweep_memories(&mut self) {
+        let now = self.host.now_ns();
+        if let Some(at) = self.memory_book.swept_ns
+            && now.saturating_sub(at) < SWEEP_EVERY_NS
+        {
+            return;
+        }
+        self.memory_book.swept_ns = Some(now);
+        let Ok(trashed) = self.host.memory_trash_list() else {
+            return;
+        };
+        for item in trashed {
+            if item.age_ns < FORGET_UNDO_NS || file_id(&item.name).is_none() {
+                continue;
+            }
+            if let Err(why) = self.host.memory_drop(item.trash) {
+                self.host
+                    .audit(&format!("memory: {} was not dropped: {why}", item.name));
+            }
+        }
+    }
+
+    /// Writes memory `memory` as its own file; the cache is read again.
+    pub(crate) fn write_memory(&mut self, memory: &Memory) -> Result<(), String> {
+        self.memory_book.store = None;
+        let text = record::encode(memory.id + 1, core::slice::from_ref(memory));
+        self.host.memory_write(&file_name(memory.id), &text)
+    }
+
+    /// Moves memory `id`'s file to the trash: its trash id.
+    pub(crate) fn trash_memory(&mut self, id: u64) -> Result<u64, String> {
+        self.memory_book.store = None;
+        self.host.memory_trash(&file_name(id))
+    }
+
+    /// Brings trashed item `trash` back, if it was trashed less than 10
+    /// minutes ago.
+    fn restore_memory(&mut self, id: u64, trash: u64) -> Result<(), String> {
+        self.memory_book.store = None;
+        let trashed = self.host.memory_trash_list()?;
+        let item = trashed
+            .iter()
+            .find(|t| t.trash == trash && t.name == file_name(id))
+            .filter(|t| t.age_ns < FORGET_UNDO_NS);
+        if item.is_none() {
+            return Err(format!(
+                "memory {id} was not forgotten in the last 10 minutes; it is gone for good"
+            ));
+        }
+        self.host.memory_restore(trash)
     }
 
     /// What `memory_list` shows: each memory with its number, newest first.
@@ -145,35 +220,57 @@ impl Shell {
         }
     }
 
-    /// `undo` of a memory row's change: memory `id` forgotten again, brought
-    /// back (within 10 minutes), or given back the words an edit replaced.
-    pub(crate) fn revert_memory(&mut self, id: u64, how: MemoryUndo) -> Result<String, String> {
-        let now = self.host.now_ns();
-        let wall = self.host.wall_ns();
-        let said = match how {
+    /// `undo` of a memory row's change, and its redo: memory `id` trashed
+    /// again, brought back from the trash (within 10 minutes), or its file
+    /// before an edit brought back in place of the one after it.
+    pub(crate) fn revert_memory(
+        &mut self,
+        id: u64,
+        how: MemoryUndo,
+    ) -> Result<(String, MemoryUndo), String> {
+        match how {
             MemoryUndo::Forget => {
-                self.memories()?.forget(Who::User, id, now)?;
-                format!("memory {id} forgotten")
+                let trash = self.trash_memory(id)?;
+                Ok((format!("memory {id} forgotten"), MemoryUndo::Restore(trash)))
             }
-            MemoryUndo::Restore => {
-                self.memories()?.restore(Who::User, id, now)?;
-                format!("memory {id} kept again")
+            MemoryUndo::Restore(trash) => {
+                self.restore_memory(id, trash)?;
+                Ok((format!("memory {id} kept again"), MemoryUndo::Forget))
             }
-            MemoryUndo::Text(key) => {
-                let at = self
-                    .memory_book
-                    .edits
+            MemoryUndo::Edit(trash) => {
+                // Checked before the newer file goes, so a refused undo
+                // leaves both where they are.
+                let fresh = self
+                    .host
+                    .memory_trash_list()?
                     .iter()
-                    .position(|(k, _)| *k == key)
-                    .ok_or_else(|| format!("memory {id}'s words before were not kept"))?;
-                let before = self.memory_book.edits[at].1.clone();
-                let replaced = self.memories()?.edit(Who::User, id, &before, wall)?;
-                // The redo puts these back, under the same key.
-                self.memory_book.edits[at].1 = replaced;
-                format!("memory {id} as it was")
+                    .any(|t| t.trash == trash && t.age_ns < FORGET_UNDO_NS);
+                if !fresh {
+                    return Err(format!(
+                        "memory {id}'s words before were trashed over 10 minutes ago; they are gone for good"
+                    ));
+                }
+                let newer = self.trash_memory(id)?;
+                if let Err(why) = self.restore_memory(id, trash) {
+                    let _ = self.restore_memory(id, newer);
+                    return Err(why);
+                }
+                Ok((format!("memory {id} as it was"), MemoryUndo::Edit(newer)))
             }
-        };
-        self.save_memories()?;
-        Ok(said)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_names_its_memory_only_as_m_and_digits() {
+        assert_eq!(file_id("m12"), Some(12));
+        assert_eq!(file_name(12), "m12");
+        for name in ["m", "m012", "m1x", "12", "M12", "m-1", "m 1"] {
+            assert_eq!(file_id(name), None, "{name}");
+        }
     }
 }

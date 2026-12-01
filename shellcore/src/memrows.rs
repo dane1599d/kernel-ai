@@ -163,22 +163,26 @@ impl Shell {
     /// Keeps `text`, logged with forgetting it as its undo.
     fn memory_kept(&mut self, id: u64, text: &str, how: How) -> Reply {
         let time = self.host.wall_ns();
-        let memory = match self.memories() {
-            Ok(store) => store.remember(Who::User, text, kaimem::record::Scope::All, id, time),
-            Err(why) => Err(why),
-        };
-        let memory = match memory {
-            Ok(memory) => memory,
+        // The store keeps its rules (the same text twice, at most 512); the
+        // memory is kept once its own file is written.
+        let made = self.memories().and_then(|store| {
+            let had = store.list(Who::User).len();
+            let memory = store.remember(Who::User, text, kaimem::record::Scope::All, id, time)?;
+            let new = store.list(Who::User).len() > had;
+            let kept = store.get(Who::User, memory).cloned();
+            Ok((memory, new, kept))
+        });
+        let memory = match made {
+            Ok((memory, false, _)) => {
+                return Reply::ok(format!("Kai already remembers that (memory {memory})"));
+            }
+            Ok((memory, true, Some(kept))) => match self.write_memory(&kept) {
+                Ok(()) => memory,
+                Err(why) => return Reply::err(format!("Not remembered: {why}")),
+            },
+            Ok((_, true, None)) => return Reply::err("Not remembered: the store lost it"),
             Err(why) => return Reply::err(format!("Not remembered: {why}")),
         };
-        if let Err(why) = self.save_memories() {
-            // Not on the disk, so not kept: forgotten at once, with no undo.
-            let now = self.host.now_ns();
-            if let Ok(store) = self.memories() {
-                let _ = store.forget(Who::User, memory, now);
-            }
-            return Reply::err(format!("Not remembered: {why}"));
-        }
         let change = Change {
             action: String::from("memory_remember"),
             owner: String::from("memory"),
@@ -240,21 +244,27 @@ impl Shell {
 
     fn memory_edited(&mut self, id: u64, memory: u64, text: &str, how: How) -> Reply {
         let time = self.host.wall_ns();
-        let before = match self.memories() {
-            Ok(store) => store.edit(Who::User, memory, text, time),
-            Err(why) => Err(why),
-        };
-        let before = match before {
-            Ok(before) => before,
+        // The store checks the words; the old file goes to the trash, which
+        // keeps it for the undo, and the new one is written in its place.
+        let edited = self.memories().and_then(|store| {
+            store.edit(Who::User, memory, text, time)?;
+            store
+                .get(Who::User, memory)
+                .cloned()
+                .ok_or_else(|| format!("no memory {memory}"))
+        });
+        let edited = match edited {
+            Ok(edited) => edited,
             Err(why) => return Reply::err(format!("Not changed: {why}")),
         };
-        if let Err(why) = self.save_memories() {
-            if let Ok(store) = self.memories() {
-                let _ = store.edit(Who::User, memory, &before, time);
-            }
+        let trash = match self.trash_memory(memory) {
+            Ok(trash) => trash,
+            Err(why) => return Reply::err(format!("Not changed: {why}")),
+        };
+        if let Err(why) = self.write_memory(&edited) {
+            let _ = self.host.memory_restore(trash);
             return Reply::err(format!("Not changed: {why}"));
         }
-        let key = self.memory_book.keep_words(before);
         let change = Change {
             action: String::from("memory_edit"),
             owner: String::from("memory"),
@@ -263,7 +273,7 @@ impl Shell {
             after: String::from("edited"),
             inverse: Some(Inverse::Memory {
                 id: memory,
-                how: MemoryUndo::Text(key),
+                how: MemoryUndo::Edit(trash),
             }),
         };
         let call = call_text("memory_edit", &[CallArg::Int(memory as i64)]).unwrap_or_default();
@@ -317,28 +327,18 @@ impl Shell {
 
     /// Forgets each of `memories`, logged with bringing it back as its undo.
     fn memories_forgotten(&mut self, id: u64, memories: &[u64], how: How) -> Reply {
-        let now = self.host.now_ns();
+        // Each file goes to the trash, which keeps it for the undo for 10
+        // minutes; then the sweep drops it for good.
         let mut forgot = Vec::new();
         for &memory in memories {
-            let done = self
-                .memories()
-                .and_then(|s| s.forget(Who::User, memory, now));
-            match done {
-                Ok(()) => forgot.push(memory),
+            match self.trash_memory(memory) {
+                Ok(trash) => forgot.push((memory, trash)),
                 Err(why) => self.host.audit(&format!("memory {memory}: {why}")),
             }
         }
-        if let Err(why) = self.save_memories() {
-            for &memory in &forgot {
-                if let Ok(store) = self.memories() {
-                    let _ = store.restore(Who::User, memory, now);
-                }
-            }
-            return Reply::err(format!("Not forgotten: {why}"));
-        }
         let changes: Vec<Change> = forgot
             .iter()
-            .map(|&memory| Change {
+            .map(|&(memory, trash)| Change {
                 action: String::from("memory_forget"),
                 owner: String::from("memory"),
                 res: format!("memory {memory}"),
@@ -346,14 +346,14 @@ impl Shell {
                 after: String::from("forgotten"),
                 inverse: Some(Inverse::Memory {
                     id: memory,
-                    how: MemoryUndo::Restore,
+                    how: MemoryUndo::Restore(trash),
                 }),
             })
             .collect();
         // The entry names ids only, never the line's words.
         let (call, said, logged) = match forgot.as_slice() {
             [] => return Reply::err("Nothing was forgotten"),
-            [one] => (
+            [(one, _)] => (
                 call_text("memory_forget", &[CallArg::Int(*one as i64)]).unwrap_or_default(),
                 format!("Memory {one} forgotten"),
                 line("memory_forget", Some(*one)),
