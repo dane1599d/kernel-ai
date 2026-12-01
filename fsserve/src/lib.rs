@@ -38,6 +38,11 @@ mod dropped_tests;
 mod durable_tests;
 mod lookup;
 mod memory;
+mod mutates;
+use mutates::changes;
+// The test modules take `How` through `super::*`.
+#[cfg(test)]
+use fsproto::How;
 #[cfg(test)]
 mod model_tests;
 pub mod models;
@@ -59,8 +64,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use fsproto::{
-    Cursor, DropCause, Error, How, Kind, Listing, MAX_DATA, MAX_LIST, MAX_ROWS, MAX_SHM_DATA,
-    Outcome, Reply, Request, Stat, Version,
+    Cursor, DropCause, Error, Kind, Listing, MAX_DATA, MAX_LIST, MAX_ROWS, MAX_SHM_DATA, Outcome,
+    Reply, Request, Stat, Version,
 };
 use kabi::fs::{
     Badge, HOME, HOME_USER, MEMORY, MODELS, MODELS_ROOT, SYSTEM, SYSTEM_APPS, SYSTEM_PKG,
@@ -776,7 +781,7 @@ impl<D: BlockDev> Server<D> {
             Request::EmptyTrash | Request::UpdateDrop { .. } | Request::Abort => Spend::All,
             // A forgotten memory's snapshots: it frees space, and forgetting
             // must work on a full disk.
-            Request::Purge { .. } => Spend::All,
+            Request::Purge { .. } | Request::TrashDrop { .. } => Spend::All,
             // Space that may come back only later, while its copy-on-write
             // costs blocks now, so a loop of it could drain all of the
             // reserve: half, as a trash. The person has their own quarter
@@ -981,6 +986,7 @@ impl<D: BlockDev> Server<D> {
                 self.empty_trash(object)?
             }
             Request::Purge { object } => self.purge(call, object)?,
+            Request::TrashDrop { id } => self.trash_drop(call, target, id)?,
             Request::MemoryRoot => return self.memory_root(call),
             Request::Read { off, len } => {
                 file()?;
@@ -1407,47 +1413,6 @@ impl<D: BlockDev> Server<D> {
                 _ => Err(error(e)),
             },
         }
-    }
-}
-
-/// Whether a request changes the filesystem.
-fn changes(request: &Request) -> bool {
-    match request {
-        Request::Open { how, .. } => *how != How::Existing,
-        Request::Write { .. }
-        | Request::Truncate { .. }
-        | Request::Rename { .. }
-        | Request::Trash { .. }
-        | Request::Begin { .. }
-        | Request::Commit
-        | Request::Abort
-        | Request::Restore { .. }
-        | Request::TrashRestore { .. }
-        | Request::EmptyTrash
-        | Request::Sync
-        | Request::UpdateSnapshot
-        | Request::UpdateRestore { .. }
-        | Request::UpdateDrop { .. }
-        | Request::SealedBegin { .. }
-        | Request::SealedPush { .. }
-        | Request::SealedFinish
-        | Request::SealedRemove { .. }
-        | Request::ModelHint { .. }
-        | Request::WriteShm { .. }
-        | Request::SealedPushShm { .. }
-        | Request::Purge { .. } => true,
-        Request::Stat
-        | Request::List { .. }
-        | Request::Read { .. }
-        | Request::History
-        | Request::Changes { .. }
-        | Request::ChangesSince { .. }
-        | Request::Df
-        | Request::Generation
-        | Request::TrashList { .. }
-        | Request::ModelInfo { .. }
-        | Request::ReadShm { .. }
-        | Request::MemoryRoot => false,
     }
 }
 
