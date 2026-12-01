@@ -163,17 +163,15 @@ mod tests {
 
     /// Run 46661869904's own numbers: the boot took 330 MiB of 4160 before the
     /// model's check (3830 free), which needs the model's 2382 MiB and 1481 MiB
-    /// for the services. `guest_mib` alone is 33 MiB short; the case floor fits,
-    /// with room for the boot to grow, and `--mem` may ask for more.
+    /// for the services. `guest_mib` was 4160 then, 33 MiB short; since #1844 it
+    /// is 4416 and fits alone. The case floor fits with room for the boot to
+    /// grow, and `--mem` may ask for more.
     #[test]
     fn the_boot_has_room_for_the_model_and_the_services() {
         let model = crate::disk::memory_mib_for(2_497_281_120);
-        assert_eq!(model, 4160);
+        assert_eq!(model, 4416);
         let (boot, needed, reserve) = (4160 - 3830, 2382, 1481);
-        assert!(
-            model - boot < needed + reserve,
-            "guest_mib alone was refused"
-        );
+        assert!(model - boot >= needed + reserve, "guest_mib alone fits");
         let vm = memory_mib(model, None);
         assert!(vm - boot >= needed + reserve + 256, "{vm} MiB");
         assert_eq!(vm, crate::cases::with_case_room(model));

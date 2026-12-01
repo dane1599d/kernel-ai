@@ -218,7 +218,10 @@ pub(super) const CASES: &[TestCase] = &[
             "kai> ask hi",
             "local-ask: the kernel's ask got the golden answer",
             "local-ask: answered locally; the restarted llm remapped the model, not reloaded it",
+            // What the boot took before the model's check, which guest_mib counts on.
+            "model: the boot took ",
         ],
+        forbid: LOCAL_ASK_FORBID,
         ..case("local-ask", "test=local-ask")
     },
     // F3's exit test (`kernel/src/preempt_tests.rs`): the case, as `goals`, asks
@@ -462,6 +465,18 @@ const GOAL_FORBID: &[&str] = &[
     "goals: the shell's queue:",
     "not planned:",
     "goals: report ",
+];
+
+/// [`super::FORBID`], and the boot outgrowing what `kabi::model::guest_mib`
+/// counts for it: Models would then say a model fits that the boot refuses.
+const LOCAL_ASK_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    super::ROOM_WARNING,
+    "the boot outgrew kabi::model::GUEST_BOOT_MIB",
 ];
 
 /// [`super::FORBID`], and the agent's answer giving way before it was under way:
