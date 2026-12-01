@@ -10,6 +10,36 @@ use crate::run::Refusal;
 use crate::{MAX_ACTIVE, MAX_GOALS};
 use alloc::vec::Vec;
 
+/// How the panel shows the `goals` agent (ADR 0013 section 5): one word for all
+/// its goals, the one that needs the person first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentState {
+    /// A goal is approved and taking steps.
+    Working,
+    /// A goal waits for the person: a step asks, or a question is up.
+    Waiting,
+    /// Every goal that is not finished is paused.
+    Paused,
+}
+
+impl AgentState {
+    /// The word on the wire and in the panel.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Waiting => "waiting",
+            Self::Paused => "paused",
+        }
+    }
+
+    /// The state a [`AgentState::word`] names.
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::Working, Self::Waiting, Self::Paused]
+            .into_iter()
+            .find(|state| state.word() == word)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Goals {
     pub(crate) list: Vec<Goal>,
@@ -41,6 +71,22 @@ impl Goals {
 
     pub fn get_mut(&mut self, id: u64) -> Option<&mut Goal> {
         self.list.iter_mut().find(|goal| goal.id == id)
+    }
+
+    /// The agent's state for the panel: waiting if any goal waits for the person,
+    /// else working if any takes steps, else paused if any is paused; `None`
+    /// when no goal is live (a proposed goal is not the agent's yet).
+    pub fn agent_state(&self) -> Option<AgentState> {
+        let has = |f: fn(State) -> bool| self.list.iter().any(|goal| f(goal.state));
+        if has(|state| state == State::Waiting) {
+            Some(AgentState::Waiting)
+        } else if has(|state| state == State::Active) {
+            Some(AgentState::Working)
+        } else if has(|state| matches!(state, State::Paused(_))) {
+            Some(AgentState::Paused)
+        } else {
+            None
+        }
     }
 
     /// Goals approved and neither paused nor finished.

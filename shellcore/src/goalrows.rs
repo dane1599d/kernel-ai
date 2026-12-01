@@ -29,6 +29,8 @@ use termcore::once::{CallArg, call_text};
 
 /// The most commands waiting for `goals`, taken or not.
 pub const MAX_QUEUED: usize = 16;
+/// The most posted lines waiting for the panel.
+pub const MAX_POSTS: usize = 8;
 /// Kai's badge: the shell's own caller, which sets a goal's ceiling.
 const KAI_BADGE: u32 = 1;
 /// What an agent's step to a goal row is told.
@@ -70,9 +72,23 @@ pub(crate) struct GoalBook {
     pub(crate) queue: Vec<Queued>,
     next_n: u64,
     next_goal: u64,
+    /// Lines `goals` posted for the panel and the shell has not given
+    /// `desktop` yet, oldest first, at most [`MAX_POSTS`].
+    pub(crate) posts: Vec<String>,
+    /// How `goals` says it stands, and what `desktop` was last told.
+    pub(crate) agent_state: Option<goalcore::AgentState>,
+    pub(crate) told: Option<goalcore::AgentState>,
 }
 
 impl GoalBook {
+    /// Keeps a posted line; the oldest goes when [`MAX_POSTS`] wait.
+    pub(crate) fn post(&mut self, line: String) {
+        if self.posts.len() >= MAX_POSTS {
+            self.posts.remove(0);
+        }
+        self.posts.push(line);
+    }
+
     pub(crate) fn queue(&mut self, goal: u64, command: String) -> Result<(), String> {
         if self.queue.len() >= MAX_QUEUED {
             return Err(String::from(

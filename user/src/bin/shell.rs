@@ -17,6 +17,8 @@ mod takes;
 pub(crate) use takes::*;
 #[path = "shell/files.rs"]
 mod files;
+#[path = "shell/goalpanel.rs"]
+mod goalpanel;
 #[path = "shell/host.rs"]
 mod host;
 #[path = "shell/net.rs"]
@@ -569,6 +571,8 @@ fn main() -> i32 {
         take_events(&mut shell, &mut events);
         waiting::run_held(&mut shell, held);
         let mut took = take_panel(&mut shell, &mut warmth);
+        // What the goals agent posted for the panel since the last pass.
+        goalpanel::give(&mut shell);
         waiting::run_held(&mut shell, held);
         // A send falls due: a Terminal line that came meanwhile (an `undo`
         // typed as it did) is answered first, and a wake (a click on the

@@ -92,6 +92,9 @@ pub struct Panel {
     /// The running model's name, as the shell said it (`panel model`),
     /// cleaned at the boundary.
     model: Option<String>,
+    /// The agents the header names and how each stands, as the shell said
+    /// (`panel agents`); none when none shows.
+    agents: alloc::vec::Vec<(String, crate::panel_agents::AgentState)>,
     /// When the last `undo` line was queued ([`Panel::send`]): a Stop that
     /// comes within [`UNDO_GUARD_MS`] of it is the same click again, over
     /// the undo link's place, and is ignored.
@@ -124,6 +127,7 @@ impl Panel {
             interrupt: false,
             leave: false,
             model: None,
+            agents: alloc::vec::Vec::new(),
             undo_at_ms: None,
             enter_held: false,
         }
@@ -179,6 +183,21 @@ impl Panel {
         let changed = self.model.as_deref() != Some(name.as_str());
         self.model = Some(name);
         changed
+    }
+
+    /// The agents the header names; true when they changed.
+    pub fn set_agents(
+        &mut self,
+        agents: alloc::vec::Vec<(String, crate::panel_agents::AgentState)>,
+    ) -> bool {
+        let changed = self.agents != agents;
+        self.agents = agents;
+        changed
+    }
+
+    /// The agents the header names and how each stands.
+    pub fn agents(&self) -> &[(String, crate::panel_agents::AgentState)] {
+        &self.agents
     }
 
     /// The running model's name, once the shell said it.

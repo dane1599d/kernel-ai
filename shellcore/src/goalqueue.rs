@@ -8,6 +8,7 @@ use crate::goalrows::GOALS_ONLY;
 use crate::{Reply, Shell};
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use goalcore::report::Report;
 
 impl Shell {
@@ -19,15 +20,61 @@ impl Shell {
         text: &str,
     ) -> Option<Reply> {
         let report = text.strip_prefix("report ");
-        if text != "next" && report.is_none() {
+        let post = text.strip_prefix("post ");
+        let state = text.strip_prefix("state ");
+        if text != "next" && report.is_none() && post.is_none() && state.is_none() {
             return None;
         }
         if caller.name().as_str() != "goals" {
             return Some(Reply::err(GOALS_ONLY));
         }
-        Some(match report {
-            Some(rest) => self.goal_report(rest),
-            None => self.goal_next(),
+        Some(match (report, post, state) {
+            (Some(rest), ..) => self.goal_report(rest),
+            (_, Some(line), _) => self.goal_post(line),
+            (.., Some(word)) => self.goal_state(word.trim()),
+            _ => self.goal_next(),
+        })
+    }
+
+    /// `agent-step post <line>`: one line for the panel's history, a goal's check-in
+    /// or "waiting for you". It is kept as one printable line (the words are the
+    /// goal's, never run), and the shell gives it to `desktop`
+    /// ([`Shell::take_goal_posts`]).
+    fn goal_post(&mut self, line: &str) -> Reply {
+        let line = one_line(line);
+        if line.is_empty() {
+            return Reply::err("usage: agent-step post <line>");
+        }
+        self.goal_book.post(line);
+        Reply::ok("posted")
+    }
+
+    /// `agent-step state working|waiting|paused|none`: how the panel shows the
+    /// goals agent.
+    fn goal_state(&mut self, word: &str) -> Reply {
+        let state = match word {
+            "none" => None,
+            word => match goalcore::AgentState::from_word(word) {
+                Some(state) => Some(state),
+                None => return Reply::err("usage: agent-step state working|waiting|paused|none"),
+            },
+        };
+        self.goal_book.agent_state = state;
+        Reply::ok("noted")
+    }
+
+    /// The lines `goals` posted for the panel since the last call, oldest first.
+    pub fn take_goal_posts(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.goal_book.posts)
+    }
+
+    /// The goals agent's state for the panel when it changed since the last call:
+    /// `Some(state)` to tell (`None` inside: nothing to show), `None` for no change.
+    pub fn take_goal_agent_state(&mut self) -> Option<Option<goalcore::AgentState>> {
+        let book = &mut self.goal_book;
+        (book.agent_state != book.told).then(|| {
+            book.told = book.agent_state;
+            book.agent_state
         })
     }
 

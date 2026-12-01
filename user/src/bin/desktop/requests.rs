@@ -210,6 +210,29 @@ fn panel_request(state: &mut State, bytes: &[u8], pid: u64) -> Option<String> {
         }
         return Some(String::from("ok"));
     }
+    // A goal's line for the history, and how the agents stand (G3).
+    if let Some(line) = deskcore::panel_agents::parse_goal(text) {
+        if chat_push(state, Who::Note, line) {
+            println!(
+                "desktop: the history shows a goal's line ({} characters)",
+                line.chars().count()
+            );
+        }
+        return Some(String::from("ok"));
+    }
+    if let Some(agents) = deskcore::panel_agents::parse_agents(text) {
+        let shown: Vec<String> = agents
+            .iter()
+            .map(|(name, agent)| alloc::format!("{name} {}", agent.word()))
+            .collect();
+        if state.panel.set_agents(agents) {
+            println!("desktop: the panel shows the agents: {}", shown.join(", "));
+            state
+                .extra
+                .push(deskcore::paint_pane::header_area(&state.desk));
+        }
+        return Some(String::from("ok"));
+    }
     if let Some(note) = panel_wire::parse_note(text) {
         chat_push(state, Who::Note, note);
         return Some(String::from("ok"));
