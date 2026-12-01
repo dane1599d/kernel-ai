@@ -121,8 +121,16 @@ impl Shell {
                 return None;
             }
         };
+        // A memory row's line and arguments may hold a memory's words: from
+        // here on its audit line, entries and model turn name the row alone.
+        let scrub = crate::memrows::scrubbed(&call.name);
+        let called = match scrub {
+            Some(row) => String::from(row),
+            None => call.text(),
+        };
         self.host
-            .audit(&format!("request {id}: the model called {}", call.text()));
+            .audit(&format!("request {id}: the model called {called}"));
+        self.memory_book.scrub = scrub.map(|row| (id, row));
         // A view the model asked for comes back to it once (ADR 0005 §6).
         let call = match self.second_round(id, &asked, call) {
             crate::ui::Round::First(call) => call,
@@ -138,17 +146,28 @@ impl Shell {
         self.showed = Showed::default();
         let outcome = self.execute(id, request, &call);
         self.steered = None;
+        let scrubbed = self.memory_book.scrub.take().map(|(_, row)| {
+            let memory = self.memory_book.last.take();
+            crate::memrows::line(row, memory)
+        });
+        let (request, called) = match &scrubbed {
+            Some(line) => (line.as_str(), called),
+            None => (request, call.text()),
+        };
         let showed = core::mem::take(&mut self.showed);
         // A turn that asked is remembered once it is answered (`actions`).
         match &mut self.pending {
             Some(pending) if outcome.reply.confirm == Some(id) => {
-                pending.call = Some(call.text());
+                pending.call = Some(called);
             }
             _ => remember(
                 self.host.as_ref(),
                 request,
-                &call.text(),
-                &outcome.reply.text,
+                &called,
+                match crate::memrows::shows_memories(&call.name) {
+                    true => crate::memrows::SHOWN,
+                    false => &outcome.reply.text,
+                },
                 &showed,
             ),
         }

@@ -26,6 +26,13 @@ pub(crate) struct MemoryBook {
     /// so).
     edits: Vec<(u64, String)>,
     next_key: u64,
+    /// The request whose call is a `memory_remember` or `memory_edit`, and
+    /// that row: while it runs, every entry, audit line and model turn of it
+    /// names the row and the memory, never the line's words, so forgetting
+    /// leaves them nowhere on disk (the manager's default on M2).
+    pub(crate) scrub: Option<(u64, &'static str)>,
+    /// The memory the last remember or edit kept or changed.
+    pub(crate) last: Option<u64>,
 }
 
 impl MemoryBook {

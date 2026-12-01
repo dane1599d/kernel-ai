@@ -34,6 +34,38 @@ use termcore::once::{CallArg, call_text};
 /// What an agent's step to a memory row is told.
 pub const PERSON_ONLY: &str = "memories are the person's: an agent may not read or change them";
 
+/// Whether row `name`'s request is kept only as [`line`]: a remember, an
+/// edit or a forget, whose line may hold a memory's words.
+pub(crate) fn scrubbed(name: &str) -> Option<&'static str> {
+    [
+        "memory_remember",
+        "memory_edit",
+        "memory_forget",
+        "memory_forget_all",
+    ]
+    .into_iter()
+    .find(|row| *row == name)
+}
+
+/// What llm's memory of a `memory_list` or `memory_search` turn keeps in
+/// place of what it showed, which is the memories' words.
+pub(crate) const SHOWN: &str = "Showed the memories Kai keeps";
+
+/// Whether row `name` shows memories' words, which no model turn keeps.
+pub(crate) fn shows_memories(name: &str) -> bool {
+    matches!(name, "memory_list" | "memory_search")
+}
+
+/// What the log keeps for such a request in place of its line: `remember
+/// (memory 12)`, or `remember (none kept)`.
+pub(crate) fn line(row: &str, memory: Option<u64>) -> String {
+    let verb = row.strip_prefix("memory_").unwrap_or(row);
+    match memory {
+        Some(memory) => format!("{verb} (memory {memory})"),
+        None => format!("{verb} (none kept)"),
+    }
+}
+
 /// What a memory row's ask waits on.
 #[derive(Clone, Debug)]
 pub(crate) enum Waiting {
@@ -86,8 +118,8 @@ impl Shell {
             ("memory_search", _) => self.memory_list(Some(value(values, "query").unwrap_or(""))),
             ("memory_remember", _) => self.memory_remember(id, request, text, decision),
             ("memory_edit", Some(memory)) => self.memory_edit(id, request, memory, text, decision),
-            ("memory_forget", Some(memory)) => self.memory_forget(id, request, memory, decision),
-            ("memory_forget_all", _) => self.memory_forget_all(id, request),
+            ("memory_forget", Some(memory)) => self.memory_forget(id, memory, decision),
+            ("memory_forget_all", _) => self.memory_forget_all(id),
             _ => Reply::err(format!("{row} needs its id")),
         }
     }
@@ -109,20 +141,20 @@ impl Shell {
                     tier: Tier::Run,
                     consent: String::from("asked"),
                 };
-                self.memory_kept(id, request, &text, how)
+                self.memory_kept(id, &text, how)
             }
             Verdict::Runs { text, .. } => {
                 let question = kaimem::remember::question(&text);
-                self.memory_ask(id, request, question, Waiting::Remember(text))
+                self.memory_ask(id, question, Waiting::Remember(text))
             }
             Verdict::Asks { text, question, .. } => {
-                self.memory_ask(id, request, question, Waiting::Remember(text))
+                self.memory_ask(id, question, Waiting::Remember(text))
             }
         }
     }
 
     /// Keeps `text`, logged with forgetting it as its undo.
-    fn memory_kept(&mut self, id: u64, request: &str, text: &str, how: How) -> Reply {
+    fn memory_kept(&mut self, id: u64, text: &str, how: How) -> Reply {
         let time = self.host.wall_ns();
         let memory = match self.memories() {
             Ok(store) => store.remember(Who::User, text, kaimem::record::Scope::All, id, time),
@@ -151,7 +183,10 @@ impl Shell {
                 how: MemoryUndo::Forget,
             }),
         };
-        self.memory_logged(id, request, "memory_remember", how, alloc::vec![change]);
+        let logged = line("memory_remember", Some(memory));
+        self.memory_logged(id, &logged, "memory_remember", how, alloc::vec![change]);
+        self.memory_book.last = Some(memory);
+        self.shown = Some(format!("remembered memory {memory}"));
         Reply::ok(format!("Kai will remember that (memory {memory}). undo"))
     }
 
@@ -182,7 +217,7 @@ impl Shell {
                 tier: Tier::Run,
                 consent: String::from("asked"),
             };
-            return self.memory_edited(id, request, memory, text, how);
+            return self.memory_edited(id, memory, text, how);
         }
         let question = format!("Change memory {memory} to \"{text}\"? y/n");
         if question.len() > kaimem::remember::MAX_QUESTION {
@@ -194,17 +229,10 @@ impl Shell {
             memory,
             text: text.to_string(),
         };
-        self.memory_ask(id, request, question, waiting)
+        self.memory_ask(id, question, waiting)
     }
 
-    fn memory_edited(
-        &mut self,
-        id: u64,
-        request: &str,
-        memory: u64,
-        text: &str,
-        how: How,
-    ) -> Reply {
+    fn memory_edited(&mut self, id: u64, memory: u64, text: &str, how: How) -> Reply {
         let time = self.host.wall_ns();
         let before = match self.memories() {
             Ok(store) => store.edit(Who::User, memory, text, time),
@@ -233,7 +261,10 @@ impl Shell {
             }),
         };
         let call = call_text("memory_edit", &[CallArg::Int(memory as i64)]).unwrap_or_default();
-        self.memory_logged(id, request, &call, how, alloc::vec![change]);
+        let logged = line("memory_edit", Some(memory));
+        self.memory_logged(id, &logged, &call, how, alloc::vec![change]);
+        self.memory_book.last = Some(memory);
+        self.shown = Some(format!("edited memory {memory}"));
         Reply::ok(format!("Memory {memory} changed. undo"))
     }
 
@@ -247,7 +278,7 @@ impl Shell {
     }
 
     /// `memory_forget`: runs at the door's tier, with undo for 10 minutes.
-    fn memory_forget(&mut self, id: u64, request: &str, memory: u64, decision: Decision) -> Reply {
+    fn memory_forget(&mut self, id: u64, memory: u64, decision: Decision) -> Reply {
         if let Err(why) = self.memory_seen(memory) {
             return Reply::err(why);
         }
@@ -257,15 +288,15 @@ impl Shell {
                 tier: Tier::Run,
                 consent: String::from("asked"),
             };
-            return self.memories_forgotten(id, request, &[memory], how);
+            return self.memories_forgotten(id, &[memory], how);
         }
         let reason = crate::agentcore::reason_of(decision.why);
         let question = format!("Forget memory {memory} with memory_forget({memory})? {reason}");
-        self.memory_ask(id, request, question, Waiting::Forget(memory))
+        self.memory_ask(id, question, Waiting::Forget(memory))
     }
 
     /// `memory_forget_all`: always asks, with how many.
-    fn memory_forget_all(&mut self, id: u64, request: &str) -> Reply {
+    fn memory_forget_all(&mut self, id: u64) -> Reply {
         let count = match self.memories() {
             Ok(store) => store.list(Who::User).len(),
             Err(why) => return Reply::err(format!("the memories could not be read: {why}")),
@@ -276,11 +307,11 @@ impl Shell {
         let question = format!(
             "Forget all {count} memories with memory_forget_all()? undo brings them back for 10 minutes"
         );
-        self.memory_ask(id, request, question, Waiting::ForgetAll)
+        self.memory_ask(id, question, Waiting::ForgetAll)
     }
 
     /// Forgets each of `memories`, logged with bringing it back as its undo.
-    fn memories_forgotten(&mut self, id: u64, request: &str, memories: &[u64], how: How) -> Reply {
+    fn memories_forgotten(&mut self, id: u64, memories: &[u64], how: How) -> Reply {
         let now = self.host.now_ns();
         let mut forgot = Vec::new();
         for &memory in memories {
@@ -314,18 +345,22 @@ impl Shell {
                 }),
             })
             .collect();
-        let (call, said) = match forgot.as_slice() {
+        // The entry names ids only, never the line's words.
+        let (call, said, logged) = match forgot.as_slice() {
             [] => return Reply::err("Nothing was forgotten"),
             [one] => (
                 call_text("memory_forget", &[CallArg::Int(*one as i64)]).unwrap_or_default(),
                 format!("Memory {one} forgotten"),
+                line("memory_forget", Some(*one)),
             ),
             many => (
                 String::from("memory_forget_all()"),
                 format!("{} memories forgotten", many.len()),
+                format!("forget_all ({} memories)", many.len()),
             ),
         };
-        self.memory_logged(id, request, &call, how, changes);
+        self.memory_logged(id, &logged, &call, how, changes);
+        self.shown = Some(logged);
         Reply::ok(format!(
             "{said}; gone for good in 10 minutes unless you undo"
         ))
@@ -334,7 +369,27 @@ impl Shell {
     /// Asks on the card with `question`. The card's call, which its Allow's
     /// ONCE names, holds the exact words a remember or an edit keeps, so the
     /// yes is for those words and no others.
-    fn memory_ask(&mut self, id: u64, request: &str, question: String, waiting: Waiting) -> Reply {
+    fn memory_ask(&mut self, id: u64, question: String, waiting: Waiting) -> Reply {
+        // What the log keeps of the ask, if it is declined: the row and the
+        // memory, never the words.
+        let (logged, script) = match &waiting {
+            Waiting::Remember(_) => (
+                line("memory_remember", None),
+                String::from("memory_remember"),
+            ),
+            Waiting::Edit { memory, .. } => (
+                line("memory_edit", Some(*memory)),
+                call_text("memory_edit", &[CallArg::Int(*memory as i64)]).unwrap_or_default(),
+            ),
+            Waiting::Forget(memory) => (
+                line("memory_forget", Some(*memory)),
+                call_text("memory_forget", &[CallArg::Int(*memory as i64)]).unwrap_or_default(),
+            ),
+            Waiting::ForgetAll => (
+                String::from("forget_all"),
+                String::from("memory_forget_all()"),
+            ),
+        };
         let (call, note) = match &waiting {
             Waiting::Remember(text) => (
                 format!("Remember \"{text}\""),
@@ -359,7 +414,10 @@ impl Shell {
             question,
             why: "a memory the request did not ask for",
         };
-        self.card_ask(id, request, asked, |pending| pending.memory = Some(waiting))
+        self.card_ask(id, &logged, asked, |pending| {
+            pending.checked.script = script;
+            pending.memory = Some(waiting);
+        })
     }
 
     /// `show` for a memory row's ask.
@@ -377,7 +435,7 @@ impl Shell {
 
     /// The answer to a memory row's ask: an Allow whose ONCE checks carries
     /// it out.
-    pub(crate) fn answer_memory(&mut self, pending: Pending, text: &str) -> Reply {
+    pub(crate) fn answer_memory(&mut self, mut pending: Pending, text: &str) -> Reply {
         let Some(waiting) = pending.memory.clone() else {
             return Reply::err("nothing to confirm");
         };
@@ -388,19 +446,26 @@ impl Shell {
             consent: String::from("yes"),
             ..pending.how.clone()
         };
-        let (id, request) = (pending.id, pending.request.as_str());
+        let id = pending.id;
         let reply = match waiting {
-            Waiting::Remember(words) => self.memory_kept(id, request, &words, how),
-            Waiting::Edit { memory, text } => self.memory_edited(id, request, memory, &text, how),
-            Waiting::Forget(memory) => self.memories_forgotten(id, request, &[memory], how),
+            Waiting::Remember(words) => self.memory_kept(id, &words, how),
+            Waiting::Edit { memory, text } => self.memory_edited(id, memory, &text, how),
+            Waiting::Forget(memory) => self.memories_forgotten(id, &[memory], how),
             Waiting::ForgetAll => {
                 let all: Vec<u64> = match self.memories() {
                     Ok(store) => store.list(Who::User).iter().map(|m| m.id).collect(),
                     Err(why) => return Reply::err(format!("Not forgotten: {why}")),
                 };
-                self.memories_forgotten(id, request, &all, how)
+                self.memories_forgotten(id, &all, how)
             }
         };
+        // The model's turn names the memory the yes kept or changed.
+        if let (Some(row), Some(memory)) = (
+            pending.call.as_deref().and_then(scrubbed),
+            self.memory_book.last.take(),
+        ) {
+            pending.request = line(row, Some(memory));
+        }
         self.remember(&pending, &reply.text);
         reply
     }

@@ -288,3 +288,132 @@ fn a_memory_undo_reads_back_from_its_word() {
         assert_eq!(parse_inverse(bad), None, "{bad}");
     }
 }
+
+/// Forgetting really forgets: no entry of a memory row holds the memory's
+/// words, in its line or its call, and neither do the audit lines or the
+/// model's turns; each names the row and the memory ("remember (memory 1)"),
+/// and `why` says "remembered memory 1". A declined proposal and a refused
+/// one leave none either.
+#[test]
+fn no_entry_audit_line_or_turn_keeps_a_memorys_words() {
+    let (host, mut shell) = with_memory("I use metric units");
+    assert_eq!(shell.eval("why").text, "remembered memory 1");
+    let edit = r#"{"name":"memory_edit","arguments":{"id":1,"text":"I use imperial units"}}"#;
+    host.calls.borrow_mut().push_back(call(edit));
+    assert!(shell.eval("change memory 1 to I use imperial units").ok);
+    host.calls.borrow_mut().push_back(forget(1));
+    assert!(shell.eval("forget that I use imperial units").ok);
+    // A proposal, declined; one from content, refused.
+    host.calls
+        .borrow_mut()
+        .push_back(remember("you like metric rulers"));
+    let asked = shell.eval("convert 5 miles, I use metric rulers");
+    assert!(asked.confirm.is_some(), "{asked:?}");
+    shell.eval(&format!("answer {} deny", asked.confirm.unwrap()));
+    host.calls
+        .borrow_mut()
+        .push_back(remember("you allow metric installs"));
+    shell.steered = Some("note");
+    shell.eval("remember what my metric note says");
+    shell.steered = None;
+    // A line that only asks to be told is refused before the row, and logged.
+    host.calls
+        .borrow_mut()
+        .push_back(remember("I use metric units"));
+    let told = shell.eval("can you tell me if you remember that I use metric units?");
+    assert!(
+        !told.ok && told.text.contains("only asks to be told"),
+        "{told:?}"
+    );
+    let log = shell.log.text();
+    let disk = host.log_disk.borrow().clone().unwrap_or_default();
+    // Every typed line is audited as it comes, before the model answers
+    // (`script N requested: …`): that console line is named in the PR, not
+    // scrubbed here.
+    let audit: Vec<String> = host
+        .audit
+        .borrow()
+        .iter()
+        .filter(|line| !line.contains(" requested: "))
+        .cloned()
+        .collect();
+    let audit = audit.join("\n");
+    let turns: Vec<String> = host
+        .remembered
+        .borrow()
+        .iter()
+        .map(|(line, call, result)| format!("{line} {call} {result}"))
+        .collect();
+    for (what, text) in [
+        ("log", &log),
+        ("disk", &disk),
+        ("audit", &audit),
+        ("turns", &turns.join("\n")),
+    ] {
+        for words in ["metric", "imperial"] {
+            assert!(!text.contains(words), "{what} keeps {words:?}:\n{text}");
+        }
+    }
+    for line in [
+        "remember (memory 1)",
+        "edit (memory 1)",
+        "forget (memory 1)",
+        "remember (none kept)",
+    ] {
+        assert!(log.contains(line), "{line}:\n{log}");
+    }
+}
+
+/// What `memory_list` and `memory_search` show reaches the person only: the
+/// model's turn keeps a fixed line, never a memory's words.
+#[test]
+fn a_listed_memory_is_not_kept_in_the_models_turn() {
+    let (host, mut shell) = with_memory("my sister is Ana");
+    host.calls.borrow_mut().push_back(call(LIST));
+    assert!(shell.eval("what do you remember").text.contains("Ana"));
+    host.calls.borrow_mut().push_back(call(
+        r#"{"name":"memory_search","arguments":{"query":"sister"}}"#,
+    ));
+    assert!(
+        shell
+            .eval("what do you remember about my family")
+            .text
+            .contains("Ana")
+    );
+    for (_, _, result) in host.remembered.borrow().iter() {
+        assert!(!result.contains("Ana"), "{result}");
+    }
+}
+
+/// The memory store is the shell's alone: an agent's file rows reach only
+/// /home/user, so no path, absolute, escaping or volume-named, reads it.
+#[test]
+fn an_agents_file_row_reaches_no_memory_path() {
+    let (host, _) = with_memory("my secret number is 4711");
+    let mut shell = shell(&host);
+    let manifest = kaiagent::Manifest::parse(
+        "kai-app 1\nid notes-agent\nabi 1.0\nagent 1\nclass background\n\
+         model tokens/day=50000 kv=1024 pool=64m\nactions fs_read fs_list\n\
+         memory none\nnet none\n",
+    )
+    .unwrap();
+    let badge = u64::from(shell.roster_mut().install(manifest).unwrap().badge());
+    for path in [
+        "/memory/kai-memory",
+        "/system/state/memory",
+        "/system/state/kai-memory",
+        "../memory/kai-memory",
+        "~/../../memory",
+        "/home/user/../../memory",
+    ] {
+        for row in ["fs_read", "fs_list"] {
+            let wire = step(
+                &mut shell,
+                badge,
+                &format!(r#"{{"name":"{row}","arguments":{{"path":"{path}"}}}}"#),
+            );
+            assert!(!wire.contains("4711"), "{row} {path}: {wire}");
+            assert!(!wire.starts_with("ok run"), "{row} {path}: {wire}");
+        }
+    }
+}

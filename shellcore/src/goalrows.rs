@@ -315,7 +315,6 @@ impl Shell {
         if menu.is_err() {
             return Reply::err(format!("not asked: {call} does not fit its card"));
         }
-        self.host.audit(&format!("request {id}: {call} asks"));
         let mut checked = Checked::shown_only(call);
         checked.note = Some(note);
         self.shown = Some(format!(
@@ -348,6 +347,9 @@ impl Shell {
             memory: None,
         };
         wait(&mut pending);
+        // The script `wait` left, which for a memory row names no words.
+        self.host
+            .audit(&format!("request {id}: {} asks", pending.checked.script));
         self.pending = Some(pending);
         Reply::menu(id, Menu::encode(id, Origin::Added, &question, "", "", call))
     }
