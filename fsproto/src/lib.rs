@@ -327,7 +327,9 @@ pub enum Request {
     },
     /// Drops every snapshot of the `memory` volume whose tree still holds
     /// object `object`, a forgotten record's, so no undo brings it back (ADR
-    /// 0013 §3), and commits: [`Reply::Emptied`] counts the snapshots. Only on
+    /// 0013 §3), and commits: [`Reply::Emptied`] counts the snapshots. Invalid
+    /// for the root or an object still in the live tree, the trash included:
+    /// only one gone for good is purged. Only on
     /// a handle in that volume (the [`Request::MemoryRoot`] handle or one opened
     /// beneath it), with DELETE; Permission on any other volume. Never inside an
     /// action: Invalid in the caller's own, Busy in another's. An `fs` older
@@ -337,12 +339,16 @@ pub enum Request {
         #[n(0)]
         object: u64,
     },
-    /// The `memory` volume's root (ADR 0013 §3) as a new `Dir` handle with
-    /// the rights the caller's handle has, in [`Reply::Opened`]. Only on the
+    /// The `memory` volume's root (ADR 0013 §3) as a new `Dir` handle, in
+    /// [`Reply::Opened`], with the rights of the handle it was asked on as an
+    /// [`Request::Open`] gives a `Dir`'s: those a `Dir` can carry, and the base
+    /// ones (DUPLICATE, TRANSFER, INSPECT). Only on the
     /// `/system/state` `Dir` a process gets with the `state` capability
     /// ([`kabi::fs::SYSTEM_STATE`]), which only the shell's plan lines hold,
     /// and only from the caller named `shell`: Permission otherwise. The
-    /// handle reaches that volume alone. An older `fs` answers
+    /// handle reaches that volume alone, and a call on it, or on any handle
+    /// opened beneath it, from a caller not named `shell` is NotFound, not
+    /// Permission, so no other process learns the volume is there. An older `fs` answers
     /// [`Error::BadRequest`].
     #[n(34)]
     MemoryRoot,

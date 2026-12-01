@@ -68,16 +68,6 @@ fn create(c: &mut Client, dir: u64, name: &str) -> Mint {
     }
 }
 
-/// How many snapshots the `memory` volume holds.
-fn memory_snapshots(c: &mut Client) -> usize {
-    let fs = c.server.fs();
-    let active = fs.volume();
-    fs.set_volume(MEMORY.into()).unwrap();
-    let count = fs.snapshots().len();
-    fs.set_volume(active).unwrap();
-    count
-}
-
 #[test]
 fn a_disk_gains_memory_and_index_at_start_and_only_the_shell_reaches_memory() {
     let mut disk = MemDisk::new(BLOCKS);
@@ -251,56 +241,129 @@ fn the_memory_root_never_walks_out_of_its_volume() {
     };
     assert!(stat(&mut c, root.badge, "kept"));
     assert!(!stat(&mut c, SYSTEM_STATE, "kept"));
+    // `/system/state`'s folders and `/home/user` are not beneath it: the two
+    // roots are both object 1, so a name only the other volume holds tells
+    // them apart.
+    for name in ["state", "pkg", "apps", "settings", "user", "restart"] {
+        let request = Request::Open {
+            path: name.into(),
+            rights: Rights::READ.bits(),
+            how: How::Existing,
+        };
+        let (reply, mint) = c.call(SHELL, root.badge, DIR_RIGHTS, request);
+        assert_eq!(reply, Reply::Failed(Error::NotFound), "{name}");
+        assert!(mint.is_none());
+    }
+}
+
+/// The ids of volume `volume`'s snapshots.
+fn snapshot_ids(c: &mut Client, volume: u64) -> Vec<u64> {
+    let fs = c.server.fs();
+    let active = fs.volume();
+    fs.set_volume(volume).unwrap();
+    let ids = fs.snapshots().keys().copied().collect();
+    fs.set_volume(active).unwrap();
+    ids
+}
+
+/// Every volume's snapshot ids but `memory`'s.
+fn other_snapshots(c: &mut Client) -> Vec<Vec<u64>> {
+    [SYSTEM, HOME, MODELS]
+        .map(|volume| snapshot_ids(c, volume.into()))
+        .to_vec()
+}
+
+/// The shell's action `action` on the memory root, `change` in it.
+fn action(c: &mut Client, root: u64, action: u64, change: impl FnOnce(&mut Client)) {
+    assert_eq!(shell(c, root, Request::Begin { action }), Reply::Done);
+    change(c);
+    let reply = shell(c, root, Request::Commit);
+    assert!(matches!(reply, Reply::Committed { .. }), "{reply:?}");
+}
+
+/// Memory as the purge tests leave it, each action's undo snapshot the tree
+/// before it (kaifs's `txn.rs`): action 1 makes `kept` (its snapshot holds
+/// neither record), action 2 makes `forgotten` (holds `kept` alone), action
+/// 3 trashes `forgotten` (holds both). A home action leaves a snapshot of
+/// another volume. The root's badge, `kept`'s and `forgotten`'s, and the
+/// three memory snapshots in order.
+fn three_snapshots(c: &mut Client) -> (u64, Mint, Mint, [u64; 3]) {
+    let root = root(c).badge;
+    let mut kept = None;
+    let mut forgotten = None;
+    let mut ids = Vec::new();
+    action(c, root, 1, |c| kept = Some(create(c, root, "kept")));
+    ids.push(snapshot_ids(c, MEMORY.into()));
+    action(c, root, 2, |c| {
+        forgotten = Some(create(c, root, "forgotten"))
+    });
+    ids.push(snapshot_ids(c, MEMORY.into()));
+    action(c, root, 3, |c| {
+        let trash = Request::Trash {
+            name: "forgotten".into(),
+        };
+        assert_eq!(shell(c, root, trash), Reply::Done);
+    });
+    ids.push(snapshot_ids(c, MEMORY.into()));
+    // One new snapshot an action, and only of `memory`.
+    assert_eq!(ids.iter().map(Vec::len).collect::<Vec<_>>(), [1, 2, 3]);
+    let ids = [ids[0][0], ids[1][1], ids[2][2]];
+    assert_eq!(c.home(Request::Begin { action: 4 }).0, Reply::Done);
+    c.open("home.txt", How::CreateFile).unwrap();
+    assert!(matches!(c.home(Request::Commit).0, Reply::Committed { .. }));
+    (root, kept.unwrap(), forgotten.unwrap(), ids)
+}
+
+/// The root, a kept record and a record still in the trash are refused, and
+/// drop nothing: every snapshot holds the root, and a live record's snapshots
+/// are other records' open undo windows too.
+#[test]
+fn a_purge_of_the_root_or_a_live_record_is_refused_and_drops_nothing() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let mut c = start(&mut disk);
+    let (root, kept, forgotten, ids) = three_snapshots(&mut c);
+    let others = other_snapshots(&mut c);
+    assert!(others.iter().any(|ids| !ids.is_empty()));
+    let objects = [
+        kaifs::ROOT,
+        Badge::parse(kept.badge).object,
+        Badge::parse(forgotten.badge).object,
+    ];
+    for object in objects {
+        for badge in [root, kept.badge] {
+            let reply = shell(&mut c, badge, Request::Purge { object });
+            assert_eq!(reply, Reply::Failed(Error::Invalid), "object {object}");
+        }
+    }
+    assert_eq!(snapshot_ids(&mut c, MEMORY.into()), ids);
+    assert_eq!(other_snapshots(&mut c), others);
 }
 
 #[test]
 fn a_purge_drops_the_memory_snapshots_holding_a_record_and_nothing_else() {
     let mut disk = MemDisk::new(BLOCKS);
     let mut c = start(&mut disk);
-    let root = root(&mut c).badge;
-    // A record made in one action, then forgotten in another: each commit
-    // leaves an undo snapshot of `memory`, and both still hold the record.
-    assert_eq!(
-        shell(&mut c, root, Request::Begin { action: 1 }),
-        Reply::Done
-    );
-    let record = create(&mut c, root, "forgotten");
-    let kept = create(&mut c, root, "kept");
-    assert!(matches!(
-        shell(&mut c, root, Request::Commit),
-        Reply::Committed { .. }
-    ));
-    assert_eq!(
-        shell(&mut c, root, Request::Begin { action: 2 }),
-        Reply::Done
-    );
-    let trash = Request::Trash {
-        name: "forgotten".into(),
+    let (root, kept, forgotten, [none, kept_only, both]) = three_snapshots(&mut c);
+    // Forgotten for good: out of the trash, so out of the live tree. An
+    // emptied trash takes no undo snapshot.
+    let reply = shell(&mut c, root, Request::EmptyTrash);
+    assert_eq!(reply, Reply::Emptied { count: 1 });
+    assert_eq!(snapshot_ids(&mut c, MEMORY.into()), [none, kept_only, both]);
+    let others = other_snapshots(&mut c);
+    let purge = Request::Purge {
+        object: Badge::parse(forgotten.badge).object,
     };
-    assert_eq!(shell(&mut c, root, trash), Reply::Done);
-    assert!(matches!(
-        shell(&mut c, root, Request::Commit),
-        Reply::Committed { .. }
-    ));
-    let before = memory_snapshots(&mut c);
-    assert!(before >= 1, "{before}");
-    let object = Badge::parse(record.badge).object;
-    let purge = Request::Purge { object };
     // Refused inside an action, the shell's own or another caller's.
     assert_eq!(
-        shell(&mut c, root, Request::Begin { action: 3 }),
+        shell(&mut c, root, Request::Begin { action: 5 }),
         Reply::Done
     );
-    assert_eq!(
-        shell(&mut c, root, purge.clone()),
-        Reply::Failed(Error::Invalid)
-    );
+    let reply = shell(&mut c, root, purge.clone());
+    assert_eq!(reply, Reply::Failed(Error::Invalid));
     assert_eq!(shell(&mut c, root, Request::Abort), Reply::Done);
-    assert_eq!(c.home(Request::Begin { action: 4 }).0, Reply::Done);
-    assert_eq!(
-        shell(&mut c, root, purge.clone()),
-        Reply::Failed(Error::Busy)
-    );
+    assert_eq!(c.home(Request::Begin { action: 6 }).0, Reply::Done);
+    let reply = shell(&mut c, root, purge.clone());
+    assert_eq!(reply, Reply::Failed(Error::Busy));
     assert_eq!(c.home(Request::Abort).0, Reply::Done);
     // Refused without DELETE, and on any other volume, the shell's own
     // `/home/user` and `/system/state` too: nothing else's snapshots go.
@@ -313,19 +376,19 @@ fn a_purge_drops_the_memory_snapshots_holding_a_record_and_nothing_else() {
             assert_eq!(reply, Reply::Failed(Error::Permission), "{badge:#x}");
         }
     }
-    assert_eq!(memory_snapshots(&mut c), before);
-    // The shell's purge drops them, and commits: a restart finds them gone.
-    let Reply::Emptied { count } = shell(&mut c, root, purge.clone()) else {
-        panic!("not emptied");
-    };
-    assert!(count >= 1, "{count}");
-    let after = before - count as usize;
-    assert_eq!(memory_snapshots(&mut c), after);
+    assert_eq!(snapshot_ids(&mut c, MEMORY.into()), [none, kept_only, both]);
+    // The shell's purge drops the one snapshot that holds the record, keeps
+    // the two that do not, and commits: a restart finds the same.
+    let reply = shell(&mut c, kept.badge, purge.clone());
+    assert_eq!(reply, Reply::Emptied { count: 1 });
+    assert_eq!(snapshot_ids(&mut c, MEMORY.into()), [none, kept_only]);
+    assert_eq!(other_snapshots(&mut c), others);
     assert_eq!(shell(&mut c, root, purge), Reply::Emptied { count: 0 });
     drop(c);
     let mut c = start(&mut disk);
-    assert_eq!(memory_snapshots(&mut c), after);
-    // The record still kept reads as it was.
+    assert_eq!(snapshot_ids(&mut c, MEMORY.into()), [none, kept_only]);
+    assert_eq!(other_snapshots(&mut c), others);
+    // The kept record reads as it was.
     let reply = c.call(SHELL, kept.badge, kept.rights, Request::Stat).0;
     assert!(matches!(reply, Reply::Stat(_)));
 }

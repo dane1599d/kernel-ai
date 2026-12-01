@@ -48,7 +48,8 @@ impl<D: BlockDev> Server<D> {
     }
 
     /// [`Request::MemoryRoot`]: the volume's root, minted with the rights of
-    /// the `/system/state` handle it was asked on.
+    /// the `/system/state` handle it was asked on, as an Open mints a `Dir`:
+    /// `(rights & DIR_RIGHTS) | BASE`.
     pub(crate) fn memory_root(&mut self, call: &Call) -> Result<(Reply, Option<Mint>), Error> {
         if call.badge != SYSTEM_STATE || !self.is_shell(call.caller) {
             return Err(Error::Permission);
@@ -68,17 +69,31 @@ impl<D: BlockDev> Server<D> {
     /// [`Request::Purge`]: the snapshots of `memory` that hold `object`
     /// dropped, how many in [`Reply::Emptied`]. The caller's answer commits
     /// it, as for any change outside an action.
+    ///
+    /// Only an object gone from the live tree, a record forgotten for good, is
+    /// purged: the root, or any object still there (a record kept, or one in
+    /// the trash), is Invalid, since every snapshot holds the root and a live
+    /// record's snapshots are other records' open undo windows too.
     pub(crate) fn purge(&mut self, call: &Call, object: u64) -> Result<Reply, Error> {
         let delete = call.rights.contains(kabi::handle::Rights::DELETE);
         if Badge::parse(call.badge).volume != MEMORY || !delete {
             return Err(Error::Permission);
         }
-        match self.owner {
-            Some(owner) if owner == call.caller => return Err(Error::Invalid),
-            Some(_) => return Err(Error::Busy),
-            None => {}
+        // Another caller's action is answered Busy before any request reaches
+        // here (`Server::answer`); the caller's own is refused. The root is
+        // always live, so the check below refuses it too: named here so it
+        // never depends on that.
+        if self.owner.is_some() || object == ROOT {
+            return Err(Error::Invalid);
         }
-        let count = self.fs().purge(object).map_err(error)?;
+        let fs = self.fs();
+        fs.set_volume(MEMORY.into()).map_err(error)?;
+        match fs.stat(object) {
+            Ok(_) => return Err(Error::Invalid),
+            Err(kaifs::Error::NotFound) => {}
+            Err(e) => return Err(error(e)),
+        }
+        let count = fs.purge(object).map_err(error)?;
         Ok(Reply::Emptied {
             count: count as u64,
         })
