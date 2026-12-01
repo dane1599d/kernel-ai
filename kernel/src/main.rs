@@ -108,6 +108,7 @@ mod irq;
 mod keep_tests;
 mod keyboard;
 mod keys_tests;
+mod latency_agents;
 mod latency_tests;
 mod lines;
 mod live_commands;
