@@ -5,8 +5,9 @@
 //! **Preemption.** The person's request stops the job at the end of the quantum in
 //! flight: a prefill block of `infer::PREFILL_TOKENS`, or a token of the answer.
 //! It is answered next, and the job goes on in a later idle turn. A free answer
-//! (`ask`) carries on from where it gave way while the script slot still holds
-//! it, and starts again from its prompt otherwise; a grammar answer (`act`,
+//! (`ask`) carries on from where it gave way: from the script slot while that
+//! still holds it, else from the RAM pool or the spill region it was kept in
+//! (F4, [`crate::kept`]), else again from its prompt; a grammar answer (`act`,
 //! `script`) always starts again from its prompt, whose cache is kept (Q4, the
 //! row `2026-11-18-agentsched-grammar-preemption`). Either way the answer is
 //! the one the agent gets alone. Decode stays serial: one job at a time (S13-2).
@@ -36,7 +37,7 @@ use user::{println, sys};
 
 /// The time, as an agent's day counts it: the host's date when the firmware gave
 /// one (days since 1970 UTC), else day 0 for the whole boot.
-fn now() -> Now {
+pub(super) fn now() -> Now {
     Now {
         ms: sys::time_ns() / 1_000_000,
         day: sys::clock_now().map_or(0, |secs| (secs / 86_400) as u32),
@@ -91,17 +92,13 @@ pub(super) fn run_agent_job(
     cold: &mut bool,
     stale: &mut bool,
 ) -> Option<usize> {
-    let Some((ticket, job)) = backends.jobs.next_job(now()) else {
-        // Nothing to carry on: the script slot is the person's prompt's again.
-        backends.partway = None;
-        return None;
-    };
+    let (ticket, job) = backends.jobs.next_job(now())?;
     let (kind, owner) = (job.kind, job.badge);
     let text = format!("{} {}", kind.word(), job.request);
-    // Another job's answer partway is lost to this one, which takes its slot;
-    // this job's own carries on only while the slot still holds it.
-    let from = match backends.partway.take() {
-        Some((held, partway)) if held == ticket => held_still(backends, &text, partway),
+    // This job's answer that gave way carries on from its slot, or from where
+    // it was kept (F4); another job's stays kept for its own turn.
+    let from = match kind {
+        jobs::Kind::Ask => crate::kept::resume(backends, ticket, owner, &text),
         _ => None,
     };
     // A run from its prompt keeps nothing of the job's earlier runs: their time
@@ -177,7 +174,7 @@ pub(super) fn run_agent_job(
             );
             // Out of time, it ends (`Jobs::next_job`): nothing to carry on.
             if !timed_out {
-                backends.partway = Some((ticket, partway));
+                crate::kept::keep(backends, ticket, owner, partway);
             }
             Err(String::from("gave way"))
         }
@@ -210,38 +207,11 @@ pub(super) fn run_agent_job(
         Err(error) => format!("err {}", printable(&error, MAX_ERROR_CHARS, 1)),
     });
     backends.jobs.ran(ticket, used, now(), reply);
-    // A partway answer is kept only while its job waits to carry it on: one
-    // that timed out or that its agent stopped leaves the slot to be warmed.
-    if backends
-        .jobs
-        .job(ticket)
-        .is_none_or(|job| job.queued.is_none())
-    {
-        backends.partway = None;
-    }
     came
 }
 
-/// `partway`, the answer job `text` gave way in, if the script slot still holds
-/// it: else it starts again from its prompt, and says so.
-fn held_still(backends: &mut Backends, text: &str, partway: Partway) -> Option<Partway> {
-    let Some(Ok(local)) = &mut backends.local else {
-        return None;
-    };
-    if local.holds(&partway, &chat::ask(question(text))) {
-        return Some(partway);
-    }
-    if partway.made() > 0 {
-        println!(
-            "agent: an ask that gave way at token {} started again from its prompt: its slot was taken",
-            partway.made()
-        );
-    }
-    None
-}
-
 /// The question in an `ask` job's `text`.
-fn question(text: &str) -> &str {
+pub(super) fn question(text: &str) -> &str {
     text.split_once(' ').map_or("", |(_, rest)| rest).trim()
 }
 

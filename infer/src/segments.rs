@@ -332,6 +332,14 @@ impl Snapshot {
         (self.halves.capacity(), self.tokens.capacity())
     }
 
+    /// Overwrites what it holds with zeros, then forgets it: a snapshot let go
+    /// leaves no keys, values or tokens in memory given back.
+    pub fn wipe(&mut self) {
+        self.tokens.fill(0);
+        self.halves.fill(0);
+        self.clear();
+    }
+
     /// Forgets what it holds and keeps its buffers.
     pub fn clear(&mut self) {
         self.key = None;

@@ -145,3 +145,7 @@ fn done(bytes: Vec<u8>, ending: Ending) -> Completion {
 #[cfg(test)]
 #[path = "partway_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "kept_tests.rs"]
+mod kept_tests;

@@ -354,3 +354,45 @@ fn a_move_back_for_another_agent_is_refused() {
         Err(Unkept::Elsewhere)
     );
 }
+
+/// Forgetting really forgets (agents OS plan F4, ADR 0013 section 3): a spill
+/// file let go is overwritten with zeros on the region, and a snapshot let go
+/// is wiped. A region that fails the zeros says so.
+#[test]
+fn a_forgotten_state_is_scrubbed() {
+    let bytes = fixture::build(&Spec::tiny());
+    let k = key(Tier::best());
+    let mut e = engine(&bytes);
+    computed(&mut e);
+    let mut store = KvStore::new(MAX_POOL_BYTES, Some(Mem::sectored(ROOM, 512)));
+    store.park(&e, &k, REQUEST, Place::Spill).unwrap();
+    store.park(&e, &k, REQUEST + 1, Place::Ram).unwrap();
+    let written = |store: &mut KvStore<Mem>| {
+        let mem = store.region_mut().unwrap();
+        mem.bytes.iter().filter(|b| **b != 0).count()
+    };
+    assert!(written(&mut store) > 0);
+    assert!(store.forget(REQUEST));
+    assert_eq!(written(&mut store), 0, "the spill file's blocks are zeros");
+    assert_eq!(store.place(REQUEST), None);
+    assert!(store.forget(REQUEST + 1));
+    assert_eq!(store.ram_bytes(), 0);
+    // A state brought back is scrubbed where it was kept.
+    store.park(&e, &k, REQUEST, Place::Spill).unwrap();
+    assert!(written(&mut store) > 0);
+    store.restore(&mut e, &k, REQUEST, &saved()).unwrap();
+    assert_eq!(written(&mut store), 0, "a restored spill file is scrubbed");
+    computed(&mut e);
+    // A failed scrub is said, and its room is still given back.
+    store.park(&e, &k, REQUEST, Place::Spill).unwrap();
+    store.region_mut().unwrap().fail_writes = true;
+    assert!(!store.forget(REQUEST));
+    assert_eq!(store.place(REQUEST), None);
+    // A wiped snapshot holds nothing and keeps its buffers.
+    let mut snapshot = Snapshot::new();
+    e.snapshot_slot(&k, &mut snapshot).unwrap();
+    let held = snapshot.capacities();
+    snapshot.wipe();
+    assert_eq!((snapshot.positions(), snapshot.bytes()), (0, 0));
+    assert_eq!(snapshot.capacities(), held);
+}

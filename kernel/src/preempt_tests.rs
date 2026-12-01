@@ -18,6 +18,11 @@
 //! 3. The agent's answer, taken with `agent-take`, has the FNV-1a hash xtask put
 //!    on the command line (`local_golden=`): the host engine's answer to `hi`
 //!    alone, which the typed `ask hi` must show too.
+//!
+//! `test=agent-spill` (row F4) is the same with no RAM pool
+//! (`llm.agent_pool_mib=0`) and a `kai-cache` disk: the agent's answer is
+//! spilled as it gives way, the typed `ask hi` takes its slot, and the answer
+//! comes back from the spill region, exactly, with no `new` between.
 
 use crate::ipc::{self, Extra};
 use crate::{hpet, llm, local_tests, log, model, terminal, threads};
@@ -25,7 +30,12 @@ use alloc::string::String;
 use kabi::handle::agent::GOALS;
 use kabi::model::fnv1a;
 
-const CASE: &str = "agent-preempt";
+/// Which case runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Preempt,
+    Spill,
+}
 /// How long the services get to come up and warm, and the agent's answer to
 /// come.
 const WAIT_MS: u64 = 120_000;
@@ -67,6 +77,18 @@ fn wait(ms: u64, mut done: impl FnMut() -> bool) -> Result<(), ()> {
 }
 
 pub fn check(cmdline: &str) -> Result<(), &'static str> {
+    run(Case::Preempt, cmdline)
+}
+
+pub fn check_spill(cmdline: &str) -> Result<(), &'static str> {
+    run(Case::Spill, cmdline)
+}
+
+fn run(case: Case, cmdline: &str) -> Result<(), &'static str> {
+    let name = match case {
+        Case::Preempt => "agent-preempt",
+        Case::Spill => "agent-spill",
+    };
     if llm::target().is_some() {
         return Err("agent-preempt: the boot names an LLM server; this case runs without one");
     }
@@ -80,34 +102,36 @@ pub fn check(cmdline: &str) -> Result<(), &'static str> {
     })
     .map_err(|_| "agent-preempt: llm and the shell did not come up warm")?;
     let health = llm::health().map_err(|_| "agent-preempt: llm's health failed")?;
-    log!("{CASE}: health: {health}");
+    log!("{name}: health: {health}");
     threads::spawn("terminal", terminal::run, 0)
         .map_err(|_| "agent-preempt: cannot start the terminal")?;
     let started = as_agent("agent-start ask hi")?;
     let ticket = started
         .strip_prefix("ok ")
         .ok_or("agent-preempt: llm did not take the agent's ask")?;
-    log!("{CASE}: goals started an ask");
+    log!("{name}: goals started an ask");
     threads::sleep_ms(UNDER_WAY_MS);
     if !pending(ticket)? {
         return Err("agent-preempt: the agent's answer came before the person's line");
     }
     let shown = terminal::replies_shown();
-    log!("{CASE}: ready for keys");
+    log!("{name}: ready for keys");
     wait(WAIT_MS, || terminal::replies_shown() > shown)
         .map_err(|_| "agent-preempt: the typed line was never answered")?;
     if !pending(ticket)? {
         return Err("agent-preempt: the agent's answer came before the typed line's");
     }
-    log!("{CASE}: the typed line was answered first; the agent's answer waits");
-    threads::sleep_ms(UNDER_WAY_MS);
-    if !pending(ticket)? {
-        return Err("agent-preempt: the agent's answer came before the person's new");
+    log!("{name}: the typed line was answered first; the agent's answer waits");
+    if case == Case::Preempt {
+        threads::sleep_ms(UNDER_WAY_MS);
+        if !pending(ticket)? {
+            return Err("agent-preempt: the agent's answer came before the person's new");
+        }
+        // The person's `new` empties their conversation: the act slot's, which
+        // llm computes again, never the script slot.
+        ipc::call("llm", b"new", CALL_MS).map_err(|_| "agent-preempt: llm did not answer new")?;
+        log!("{name}: new was answered while the agent's answer waits");
     }
-    // The person's `new` empties their conversation: the act slot's, which
-    // llm computes again, never the script slot.
-    ipc::call("llm", b"new", CALL_MS).map_err(|_| "agent-preempt: llm did not answer new")?;
-    log!("{CASE}: new was answered while the agent's answer waits");
     let take = alloc::format!("agent-take {ticket}");
     let mut reply = String::new();
     wait(WAIT_MS, || {
@@ -122,9 +146,9 @@ pub fn check(cmdline: &str) -> Result<(), &'static str> {
         .map(|(_, answer)| answer)
         .ok_or("agent-preempt: the agent's job did not answer")?;
     if fnv1a(answer.as_bytes()) != golden {
-        log!("{CASE}: the agent got: {reply}");
+        log!("{name}: the agent got: {reply}");
         return Err("agent-preempt: the agent's answer is not its answer alone");
     }
-    log!("{CASE}: the agent's answer equals its answer alone, after the person's line came first");
+    log!("{name}: the agent's answer equals its answer alone, after the person's line came first");
     Ok(())
 }

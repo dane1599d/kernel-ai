@@ -35,7 +35,9 @@ use alloc::format;
 use alloc::string::String;
 
 mod gate;
+mod kept;
 pub use gate::{Check, Gate};
+pub use kept::{KEPT_MS, Park};
 
 /// The badge of a route that is no agent's.
 pub const NO_AGENT: u64 = 0;
@@ -250,6 +252,13 @@ pub struct Jobs {
     instances: BTreeMap<u64, u64>,
     /// The loop's last time, in milliseconds.
     now_ms: u64,
+    /// Jobs' states out of their slots ([`kept`]), and since when each job's
+    /// has been kept.
+    kept: BTreeMap<u64, kept::Kept>,
+    since: BTreeMap<u64, u64>,
+    /// The pool's bytes, and whether a state may spill.
+    pool_bytes: u64,
+    spill: bool,
 }
 
 impl Jobs {
@@ -267,6 +276,10 @@ impl Jobs {
             running: None,
             instances: BTreeMap::new(),
             now_ms: 0,
+            kept: BTreeMap::new(),
+            since: BTreeMap::new(),
+            pool_bytes: u64::from(config.pool_mib) << 20,
+            spill: config.spill,
         }
     }
 
@@ -323,6 +336,7 @@ impl Jobs {
         if let Some(job) = self.jobs.get_mut(&ticket) {
             job.ran_ms = 0;
         }
+        self.since.remove(&ticket);
     }
 
     /// Ends the waiting jobs that have run [`REQUEST_MS`] or more.

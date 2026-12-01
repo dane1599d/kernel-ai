@@ -112,7 +112,7 @@ pub fn system_prompts() -> String {
 }
 
 /// A request's conversation as the engine's turns.
-pub(crate) fn turns(request: &chat::Request) -> Vec<Turn<'_>> {
+pub fn turns(request: &chat::Request) -> Vec<Turn<'_>> {
     request
         .messages
         .iter()

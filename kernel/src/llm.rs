@@ -107,9 +107,9 @@ pub fn plan_line() -> String {
             false => log!("llm: no room for model_sha256= beside the server's arguments"),
         }
     }
-    // A test boot's `llm.cold_ms=N` (founder test 2's `desk-warming` case) and
-    // `llm.agent_quantum_ms=N` (`agent-preempt`); a person's boot passes neither
-    // (`kabi::model::llm_test_words`).
+    // A test boot's `llm.cold_ms=N` (founder test 2's `desk-warming` case),
+    // `llm.agent_quantum_ms=N` (`agent-preempt`) and `llm.agent_pool_mib=N`
+    // (`agent-spill`); a person's boot passes none (`kabi::model::llm_test_words`).
     for (name, ms) in kabi::model::llm_test_words(crate::cmdline(), crate::test_boot()) {
         let word = format!(" {name}={ms}");
         if passed.len() + word.len() + RESTART_ROOM <= kabi::MAX_ARGS {

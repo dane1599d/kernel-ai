@@ -130,6 +130,11 @@ impl<R: Region> KvStore<R> {
         }
     }
 
+    /// Whether it has a region to spill to.
+    pub fn has_region(&self) -> bool {
+        self.region.is_some()
+    }
+
     /// Bytes the pool's snapshots hold.
     pub fn ram_bytes(&self) -> u64 {
         self.ram.values().map(|s| s.bytes() as u64).sum()
@@ -168,10 +173,10 @@ impl<R: Region> KvStore<R> {
             (Place::Ram, to @ (Place::Spill | Place::Cold)) => {
                 self.demote(mv.request, to).map(|()| Applied::Kept)
             }
-            (Place::Spill, Place::Cold) => {
-                self.forget(mv.request);
-                Ok(Applied::Kept)
-            }
+            (Place::Spill, Place::Cold) => match self.forget(mv.request) {
+                true => Ok(Applied::Kept),
+                false => Err(Unkept::Failed),
+            },
             (_, Place::Slot) => self
                 .restore(engine, &key, mv.request, turns)
                 .map(Applied::Restored)
@@ -190,6 +195,7 @@ impl<R: Region> KvStore<R> {
         request: u64,
         to: Place,
     ) -> Result<(), Unkept> {
+        // An earlier state of the same request's is replaced.
         self.forget(request);
         match to {
             Place::Slot | Place::Cold => Ok(()),
@@ -229,8 +235,9 @@ impl<R: Region> KvStore<R> {
 
     /// Brings `request`'s state back into the engine's slot in use for a prompt
     /// of `turns`: the positions that prompt reuses, 0 for a state kept nowhere
-    /// (the run prefills). Kept state is let go either way; a refused one leaves
-    /// the slot empty, as a cold start.
+    /// (the run prefills). Kept state is let go either way, scrubbed as
+    /// [`KvStore::forget`] does; a refused one leaves the slot empty, as a cold
+    /// start.
     pub fn restore(
         &mut self,
         engine: &mut Engine<'_>,
@@ -238,12 +245,27 @@ impl<R: Region> KvStore<R> {
         request: u64,
         turns: &[Turn<'_>],
     ) -> Result<usize, Refused> {
-        if let Some(snapshot) = self.ram.remove(&request) {
-            return engine.restore_snapshot(key, turns, &snapshot);
+        if let Some(mut snapshot) = self.ram.remove(&request) {
+            let back = engine.restore_snapshot(key, turns, &snapshot);
+            snapshot.wipe();
+            return back;
         }
-        let Some(extent) = self.spills.remove(&request) else {
+        let Some(extent) = self.spills.get(&request).copied() else {
             return Ok(0);
         };
+        let back = self.read_back(engine, key, extent, turns);
+        self.forget(request);
+        back
+    }
+
+    /// Fills the engine's slot in use from the spill file at `extent`.
+    fn read_back(
+        &mut self,
+        engine: &mut Engine<'_>,
+        key: &Key,
+        extent: Extent,
+        turns: &[Turn<'_>],
+    ) -> Result<usize, Refused> {
         let Some(region) = self.region.as_mut() else {
             return Err(Refused::Short);
         };
@@ -271,10 +293,37 @@ impl<R: Region> KvStore<R> {
         })
     }
 
-    /// Forgets whatever is kept for `request`.
-    pub fn forget(&mut self, request: u64) {
-        self.ram.remove(&request);
-        self.spills.remove(&request);
+    /// Forgets whatever is kept for `request`, so that it is really gone: a
+    /// snapshot's buffers are zeroed before they are given back, and a spill
+    /// file's blocks are overwritten with zeros and made durable (ADR 0013
+    /// section 3, forgetting really forgets). False if the region failed to
+    /// take the zeros; the room is let go either way.
+    pub fn forget(&mut self, request: u64) -> bool {
+        if let Some(mut snapshot) = self.ram.remove(&request) {
+            snapshot.wipe();
+        }
+        let Some(extent) = self.spills.remove(&request) else {
+            return true;
+        };
+        let Some(region) = self.region.as_mut() else {
+            return false;
+        };
+        let zeros = alloc::vec![0u8; STEP];
+        let end = extent.at + extent.room;
+        let mut at = extent.at;
+        let mut ok = true;
+        while ok && at < end {
+            let step = (end - at).min(STEP as u64) as usize;
+            ok = region.write_at(at, &zeros[..step]);
+            at += step as u64;
+        }
+        ok && region.flush()
+    }
+
+    /// The region, for the tests that a forgotten spill is scrubbed.
+    #[cfg(test)]
+    pub(crate) fn region_mut(&mut self) -> Option<&mut R> {
+        self.region.as_mut()
     }
 
     /// Writes a file of `len` bytes for `request`, from `write`, into the first
