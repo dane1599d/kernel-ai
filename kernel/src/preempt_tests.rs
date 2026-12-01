@@ -219,6 +219,9 @@ pub fn check_classes(cmdline: &str) -> Result<(), &'static str> {
             log!("agent-classes: {name} got: {reply}");
             return Err("agent-classes: an answer is not its answer alone");
         }
+        // As the terminal shows an answer: xtask holds every boot of this
+        // disk to the golden answer's exact line.
+        log!("= {answer}");
     }
     log!("agent-classes: both answers equal their answer alone; the background's came first");
     Ok(())
