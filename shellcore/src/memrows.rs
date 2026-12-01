@@ -34,14 +34,17 @@ use termcore::once::{CallArg, call_text};
 /// What an agent's step to a memory row is told.
 pub const PERSON_ONLY: &str = "memories are the person's: an agent may not read or change them";
 
-/// Whether row `name`'s request is kept only as [`line`]: a remember, an
-/// edit or a forget, whose line may hold a memory's words.
+/// Whether row `name`'s request is kept only as [`line`]: every memory row,
+/// since a remember, an edit, a forget or a search's query may hold a
+/// memory's words.
 pub(crate) fn scrubbed(name: &str) -> Option<&'static str> {
     [
         "memory_remember",
         "memory_edit",
         "memory_forget",
         "memory_forget_all",
+        "memory_list",
+        "memory_search",
     ]
     .into_iter()
     .find(|row| *row == name)
@@ -62,6 +65,8 @@ pub(crate) fn line(row: &str, memory: Option<u64>) -> String {
     let verb = row.strip_prefix("memory_").unwrap_or(row);
     match memory {
         Some(memory) => format!("{verb} (memory {memory})"),
+        // A read that did not run shows nothing.
+        None if matches!(verb, "list" | "search") => String::from(verb),
         None => format!("{verb} (none kept)"),
     }
 }
@@ -114,8 +119,10 @@ impl Shell {
         let memory = value(values, "id").and_then(|v| v.parse::<u64>().ok());
         let text = value(values, "text").unwrap_or_default();
         match (row, memory) {
-            ("memory_list", _) => self.memory_list(None),
-            ("memory_search", _) => self.memory_list(Some(value(values, "query").unwrap_or(""))),
+            ("memory_list", _) => self.memory_list(id, None),
+            ("memory_search", _) => {
+                self.memory_list(id, Some(value(values, "query").unwrap_or("")))
+            }
             ("memory_remember", _) => self.memory_remember(id, request, text, decision),
             ("memory_edit", Some(memory)) => self.memory_edit(id, request, memory, text, decision),
             ("memory_forget", Some(memory)) => self.memory_forget(id, memory, decision),
@@ -185,7 +192,6 @@ impl Shell {
         };
         let logged = line("memory_remember", Some(memory));
         self.memory_logged(id, &logged, "memory_remember", how, alloc::vec![change]);
-        self.memory_book.last = Some(memory);
         self.shown = Some(format!("remembered memory {memory}"));
         Reply::ok(format!("Kai will remember that (memory {memory}). undo"))
     }
@@ -263,7 +269,6 @@ impl Shell {
         let call = call_text("memory_edit", &[CallArg::Int(memory as i64)]).unwrap_or_default();
         let logged = line("memory_edit", Some(memory));
         self.memory_logged(id, &logged, &call, how, alloc::vec![change]);
-        self.memory_book.last = Some(memory);
         self.shown = Some(format!("edited memory {memory}"));
         Reply::ok(format!("Memory {memory} changed. undo"))
     }
@@ -460,17 +465,14 @@ impl Shell {
             }
         };
         // The model's turn names the memory the yes kept or changed.
-        if let (Some(row), Some(memory)) = (
-            pending.call.as_deref().and_then(scrubbed),
-            self.memory_book.last.take(),
-        ) {
-            pending.request = line(row, Some(memory));
+        if let Some(logged) = self.memory_book.logged.take() {
+            pending.request = logged;
         }
         self.remember(&pending, &reply.text);
         reply
     }
 
-    fn memory_logged(
+    pub(crate) fn memory_logged(
         &mut self,
         id: u64,
         request: &str,
@@ -478,6 +480,7 @@ impl Shell {
         how: How,
         changes: Vec<Change>,
     ) {
+        self.memory_book.logged = Some(String::from(request));
         self.log.push(Entry {
             agent: agentid::Name::kai(),
             id,

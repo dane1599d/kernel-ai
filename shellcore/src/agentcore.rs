@@ -147,8 +147,8 @@ impl Shell {
         let outcome = self.execute(id, request, &call);
         self.steered = None;
         let scrubbed = self.memory_book.scrub.take().map(|(_, row)| {
-            let memory = self.memory_book.last.take();
-            crate::memrows::line(row, memory)
+            let logged = self.memory_book.logged.take();
+            logged.unwrap_or_else(|| crate::memrows::line(row, None))
         });
         let (request, called) = match &scrubbed {
             Some(line) => (line.as_str(), called),

@@ -31,8 +31,9 @@ pub(crate) struct MemoryBook {
     /// names the row and the memory, never the line's words, so forgetting
     /// leaves them nowhere on disk (the manager's default on M2).
     pub(crate) scrub: Option<(u64, &'static str)>,
-    /// The memory the last remember or edit kept or changed.
-    pub(crate) last: Option<u64>,
+    /// The line the running request's entry was logged with (`remember
+    /// (memory 12)`, `list (5)`), which its model turn keeps too.
+    pub(crate) logged: Option<String>,
 }
 
 impl MemoryBook {
@@ -88,7 +89,9 @@ impl Shell {
     }
 
     /// What `memory_list` shows: each memory with its number, newest first.
-    pub(crate) fn memory_list(&mut self, query: Option<&str>) -> Reply {
+    /// Its entry counts them, `list (5)` or `search (3 found)`: a query may
+    /// hold a memory's words, so neither it nor what was shown is logged.
+    pub(crate) fn memory_list(&mut self, id: u64, query: Option<&str>) -> Reply {
         let store = match self.memories() {
             Ok(store) => store,
             Err(why) => return Reply::err(format!("the memories could not be read: {why}")),
@@ -97,16 +100,26 @@ impl Shell {
             Some(query) => store.search(Who::User, query),
             None => store.list(Who::User),
         };
-        if shown.is_empty() {
+        let (row, logged) = match query {
+            Some(_) => ("memory_search", format!("search ({} found)", shown.len())),
+            None => ("memory_list", format!("list ({})", shown.len())),
+        };
+        let lines: Vec<String> = shown
+            .iter()
+            .map(|m| format!("memory {}: {}", m.id, m.text))
+            .collect();
+        let how = crate::actions::How {
+            form: crate::actlog::Form::Call,
+            tier: agentabi::Tier::Run,
+            consent: String::from("asked"),
+        };
+        self.memory_logged(id, &logged, row, how, Vec::new());
+        if lines.is_empty() {
             return Reply::ok(String::from(match query {
                 Some(_) => "no memory has those words",
                 None => "Kai remembers nothing yet",
             }));
         }
-        let lines: Vec<String> = shown
-            .iter()
-            .map(|m| format!("memory {}: {}", m.id, m.text))
-            .collect();
         Reply::ok(lines.join("\n"))
     }
 

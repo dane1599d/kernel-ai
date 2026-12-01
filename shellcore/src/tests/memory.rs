@@ -298,6 +298,13 @@ fn a_memory_undo_reads_back_from_its_word() {
 fn no_entry_audit_line_or_turn_keeps_a_memorys_words() {
     let (host, mut shell) = with_memory("I use metric units");
     assert_eq!(shell.eval("why").text, "remembered memory 1");
+    // Reads: a query and what was shown are counted, never logged.
+    host.calls.borrow_mut().push_back(call(
+        r#"{"name":"memory_search","arguments":{"query":"metric"}}"#,
+    ));
+    assert!(shell.eval("what do you remember about metric").ok);
+    host.calls.borrow_mut().push_back(call(LIST));
+    assert!(shell.eval("what do you remember").ok);
     let edit = r#"{"name":"memory_edit","arguments":{"id":1,"text":"I use imperial units"}}"#;
     host.calls.borrow_mut().push_back(call(edit));
     assert!(shell.eval("change memory 1 to I use imperial units").ok);
@@ -356,6 +363,8 @@ fn no_entry_audit_line_or_turn_keeps_a_memorys_words() {
     }
     for line in [
         "remember (memory 1)",
+        "search (1 found)",
+        "list (1)",
         "edit (memory 1)",
         "forget (memory 1)",
         "remember (none kept)",
