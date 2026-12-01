@@ -1,36 +1,331 @@
 //! ADR 0013's `memory` and `index` volumes through `fs`: a disk gains both at
-//! start, once, and no badge reaches either, so no app route does.
+//! start, once. Only the shell reaches `memory`: `fs` mints its root for a
+//! `MemoryRoot` asked on the `/system/state` `Dir` by the caller named
+//! `shell`, and that root reaches its own volume alone. No agent, app or other
+//! caller reaches it, whatever badge it holds, and no badge reaches `index`. A
+//! purge, on `memory` alone, drops the snapshots that still hold a forgotten
+//! record.
 
-use super::tests::{ALICE, BLOCKS, Client};
+use super::tests::{ALICE, BLOCKS, BOB, Client};
 use super::*;
+use fsproto::{decode_reply, encode_request};
 use kaifs::MemDisk;
-use kaifs::vol::{AGENT_VOLUMES, INDEX, MEMORY};
+use kaifs::vol::{AGENT_VOLUMES, INDEX};
+
+/// The shell's pid in these tests.
+const SHELL: u64 = 3;
+/// A built-in agent's process (`goals`).
+const AGENT: u64 = 9;
+
+/// SHELL runs as `shell`, AGENT as `goals`, ALICE as `notes-window` and BOB
+/// as `kai`, the shell's agent name, which is not its process's; no one else
+/// has a name.
+fn names(pid: u64, out: &mut [u8; kabi::MAX_NAME]) -> Option<usize> {
+    let name: &[u8] = match pid {
+        SHELL => b"shell",
+        AGENT => b"goals",
+        ALICE => b"notes-window",
+        BOB => b"kai",
+        _ => return None,
+    };
+    out[..name.len()].copy_from_slice(name);
+    Some(name.len())
+}
+
+fn start(disk: &mut MemDisk) -> Client<'_> {
+    let (mut c, _) = Client::start(disk);
+    c.server.set_name_of(names);
+    c
+}
+
+/// `caller`'s MemoryRoot on `badge`.
+fn ask_root(c: &mut Client, caller: u64, badge: u64) -> (Reply, Option<Mint>) {
+    c.call(caller, badge, DIR_RIGHTS, Request::MemoryRoot)
+}
+
+/// The shell's memory root, through its `/system/state`.
+fn root(c: &mut Client) -> Mint {
+    match ask_root(c, SHELL, SYSTEM_STATE) {
+        (Reply::Opened(..), Some(mint)) => mint,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn shell(c: &mut Client, badge: u64, request: Request) -> Reply {
+    c.call(SHELL, badge, DIR_RIGHTS, request).0
+}
+
+/// The shell's new file `name` beneath `dir`.
+fn create(c: &mut Client, dir: u64, name: &str) -> Mint {
+    let request = Request::Open {
+        path: name.into(),
+        rights: DIR_RIGHTS.bits(),
+        how: How::CreateFile,
+    };
+    match c.call(SHELL, dir, DIR_RIGHTS, request) {
+        (Reply::Opened(..), Some(mint)) => mint,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// How many snapshots the `memory` volume holds.
+fn memory_snapshots(c: &mut Client) -> usize {
+    let fs = c.server.fs();
+    let active = fs.volume();
+    fs.set_volume(MEMORY.into()).unwrap();
+    let count = fs.snapshots().len();
+    fs.set_volume(active).unwrap();
+    count
+}
 
 #[test]
-fn a_disk_gains_memory_and_index_at_start_and_no_badge_reaches_them() {
+fn a_disk_gains_memory_and_index_at_start_and_only_the_shell_reaches_memory() {
     let mut disk = MemDisk::new(BLOCKS);
-    let (mut c, _) = Client::start(&mut disk);
+    let mut c = start(&mut disk);
     let volumes = c.server.fs().volumes();
     for (id, name) in AGENT_VOLUMES {
         assert!(volumes.contains(&(id, name.into())), "{name}");
     }
-    let file = c.open("a.txt", How::CreateFile).unwrap();
-    let real = Badge::parse(file.badge);
-    for volume in [MEMORY, INDEX] {
+    assert_eq!(u64::from(MEMORY), kaifs::vol::MEMORY);
+    // The shell's root, asked on its `/system/state`: a `Dir` in `memory`,
+    // with no more rights than the state handle had.
+    let root = root(&mut c);
+    let parsed = Badge::parse(root.badge);
+    assert_eq!(
+        (parsed.volume, parsed.file, parsed.object),
+        (MEMORY, false, kaifs::ROOT)
+    );
+    assert_eq!(root.rights, DIR_RIGHTS | BASE);
+    let narrow = Rights::READ | Rights::ENUMERATE;
+    let (_, read_only) = c.call(SHELL, SYSTEM_STATE, narrow, Request::MemoryRoot);
+    assert_eq!(read_only.unwrap().rights, narrow | BASE);
+    let record = create(&mut c, root.badge, "memories");
+    let write = Request::Write {
+        off: 0,
+        data: b"metric units".to_vec(),
+    };
+    assert_eq!(
+        c.call(SHELL, record.badge, record.rights, write).0,
+        Reply::Done
+    );
+    // Every other caller, an agent's process among them, finds nothing
+    // through the shell's memory handles, with any rights; `index` has
+    // nothing for anyone, the shell too.
+    let read = || Request::Read { off: 0, len: 64 };
+    for caller in [AGENT, ALICE, BOB, 0, 42] {
+        for (badge, request) in [
+            (root.badge, Request::Stat),
+            (
+                root.badge,
+                Request::List {
+                    after: None,
+                    max: 8,
+                },
+            ),
+            (root.badge, Request::MemoryRoot),
+            (root.badge, Request::Purge { object: 1 }),
+            (record.badge, read()),
+            (record.badge, Request::Stat),
+        ] {
+            let reply = c.call(caller, badge, DIR_RIGHTS, request).0;
+            assert_eq!(reply, Reply::Failed(Error::NotFound), "caller {caller}");
+        }
+    }
+    let home = c.open("a.txt", How::CreateFile).unwrap();
+    let real = Badge::parse(home.badge);
+    for caller in [SHELL, AGENT, ALICE] {
         for file in [false, true] {
-            let badge = Badge {
-                volume: volume as u8,
+            let index = Badge {
+                volume: INDEX as u8,
                 file,
                 object: kaifs::ROOT,
                 ..real
             };
-            let reply = c.call(ALICE, badge.raw(), DIR_RIGHTS, Request::Stat).0;
-            assert_eq!(reply, Reply::Failed(Error::NotFound), "volume {volume}");
+            let reply = c.call(caller, index.raw(), DIR_RIGHTS, Request::Stat).0;
+            assert_eq!(reply, Reply::Failed(Error::NotFound), "caller {caller}");
         }
     }
-    // A restart finds them and adds nothing. (Its commit of the skipped id
-    // counters, #1137, moves the generation, so the volumes are compared.)
+    // A restart finds them and adds nothing, and serves the same badges.
+    // (Its commit of the skipped id counters, #1137, moves the generation,
+    // so the volumes are compared.)
     drop(c);
-    let (mut c, _) = Client::start(&mut disk);
+    let mut c = start(&mut disk);
     assert_eq!(c.server.fs().volumes(), volumes);
+    let reply = c.call(SHELL, record.badge, record.rights, read()).0;
+    assert_eq!(reply, Reply::Data(b"metric units".to_vec()));
+}
+
+/// The root is minted on `/system/state` alone, the `state` capability's
+/// `Dir`, and to the shell alone: the shell asking on any other handle is
+/// refused, and so is any other caller holding the state badge.
+#[test]
+fn the_memory_root_is_minted_only_on_the_state_dir_and_only_to_the_shell() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let mut c = start(&mut disk);
+    let folder = c.open("notes", How::Mkdir).unwrap();
+    let file = c.open("a.txt", How::CreateFile).unwrap();
+    let models = kabi::fs::MODELS_ROOT;
+    for badge in [
+        HOME_USER,
+        folder.badge,
+        file.badge,
+        models,
+        SYSTEM_PKG,
+        SYSTEM_TRUST,
+        SYSTEM_UPDATES,
+        SYSTEM_APPS,
+        SYSTEM_SETTINGS,
+        SYSTEM_RESTART,
+    ] {
+        let (reply, mint) = ask_root(&mut c, SHELL, badge);
+        assert!(mint.is_none(), "{badge:#x}");
+        assert_eq!(reply, Reply::Failed(Error::Permission), "{badge:#x}");
+    }
+    for caller in [AGENT, ALICE, BOB, 0, 42] {
+        let (reply, mint) = ask_root(&mut c, caller, SYSTEM_STATE);
+        assert_eq!(reply, Reply::Failed(Error::Permission), "caller {caller}");
+        assert!(mint.is_none());
+    }
+    // A `/system/state` handle `fs` minted beneath it, asked by the shell, is
+    // not the state capability's `Dir` either.
+    let open = Request::Open {
+        path: "restart".into(),
+        rights: DIR_RIGHTS.bits(),
+        how: How::Existing,
+    };
+    let (_, inner) = c.call(SHELL, SYSTEM_STATE, DIR_RIGHTS, open);
+    let (reply, mint) = ask_root(&mut c, SHELL, inner.unwrap().badge);
+    assert_eq!(reply, Reply::Failed(Error::Permission));
+    assert!(mint.is_none());
+}
+
+/// The root reaches the `memory` volume alone: no path climbs out of it, and
+/// nothing renames out of it into `/system/state` or `/home/user`.
+#[test]
+fn the_memory_root_never_walks_out_of_its_volume() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let mut c = start(&mut disk);
+    let root = root(&mut c);
+    create(&mut c, root.badge, "kept");
+    for path in [
+        "..",
+        "../restart",
+        "a/../..",
+        "/system/state",
+        "/",
+        "../../home",
+    ] {
+        for how in [How::Existing, How::CreateFile, How::Mkdir] {
+            let request = Request::Open {
+                path: path.into(),
+                rights: DIR_RIGHTS.bits(),
+                how,
+            };
+            let (reply, mint) = c.call(SHELL, root.badge, DIR_RIGHTS, request);
+            assert!(mint.is_none(), "{path}: {reply:?}");
+        }
+    }
+    for into in [SYSTEM_STATE, HOME_USER] {
+        let bytes = encode_request(&Request::Rename {
+            from: "kept".into(),
+            to: "kept".into(),
+        });
+        let call = Call {
+            caller: SHELL,
+            badge: root.badge,
+            rights: DIR_RIGHTS,
+            request: &bytes,
+            now: 1_000_000,
+        };
+        let reply = decode_reply(&c.server.call_into(&call, Ok((into, DIR_RIGHTS))).reply);
+        assert_eq!(reply.unwrap(), Reply::Failed(Error::Invalid), "{into:#x}");
+    }
+    // The record is where it was, and nothing landed in `/system/state`.
+    let stat = |c: &mut Client, dir, name: &str| {
+        let request = Request::Open {
+            path: name.into(),
+            rights: Rights::READ.bits(),
+            how: How::Existing,
+        };
+        c.call(SHELL, dir, DIR_RIGHTS, request).1.is_some()
+    };
+    assert!(stat(&mut c, root.badge, "kept"));
+    assert!(!stat(&mut c, SYSTEM_STATE, "kept"));
+}
+
+#[test]
+fn a_purge_drops_the_memory_snapshots_holding_a_record_and_nothing_else() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let mut c = start(&mut disk);
+    let root = root(&mut c).badge;
+    // A record made in one action, then forgotten in another: each commit
+    // leaves an undo snapshot of `memory`, and both still hold the record.
+    assert_eq!(
+        shell(&mut c, root, Request::Begin { action: 1 }),
+        Reply::Done
+    );
+    let record = create(&mut c, root, "forgotten");
+    let kept = create(&mut c, root, "kept");
+    assert!(matches!(
+        shell(&mut c, root, Request::Commit),
+        Reply::Committed { .. }
+    ));
+    assert_eq!(
+        shell(&mut c, root, Request::Begin { action: 2 }),
+        Reply::Done
+    );
+    let trash = Request::Trash {
+        name: "forgotten".into(),
+    };
+    assert_eq!(shell(&mut c, root, trash), Reply::Done);
+    assert!(matches!(
+        shell(&mut c, root, Request::Commit),
+        Reply::Committed { .. }
+    ));
+    let before = memory_snapshots(&mut c);
+    assert!(before >= 1, "{before}");
+    let object = Badge::parse(record.badge).object;
+    let purge = Request::Purge { object };
+    // Refused inside an action, the shell's own or another caller's.
+    assert_eq!(
+        shell(&mut c, root, Request::Begin { action: 3 }),
+        Reply::Done
+    );
+    assert_eq!(
+        shell(&mut c, root, purge.clone()),
+        Reply::Failed(Error::Invalid)
+    );
+    assert_eq!(shell(&mut c, root, Request::Abort), Reply::Done);
+    assert_eq!(c.home(Request::Begin { action: 4 }).0, Reply::Done);
+    assert_eq!(
+        shell(&mut c, root, purge.clone()),
+        Reply::Failed(Error::Busy)
+    );
+    assert_eq!(c.home(Request::Abort).0, Reply::Done);
+    // Refused without DELETE, and on any other volume, the shell's own
+    // `/home/user` and `/system/state` too: nothing else's snapshots go.
+    let no_delete = DIR_RIGHTS.difference(Rights::DELETE);
+    let reply = c.call(SHELL, root, no_delete, purge.clone()).0;
+    assert_eq!(reply, Reply::Failed(Error::Permission));
+    for badge in [HOME_USER, SYSTEM_STATE, kabi::fs::MODELS_ROOT] {
+        for caller in [SHELL, ALICE] {
+            let reply = c.call(caller, badge, DIR_RIGHTS, purge.clone()).0;
+            assert_eq!(reply, Reply::Failed(Error::Permission), "{badge:#x}");
+        }
+    }
+    assert_eq!(memory_snapshots(&mut c), before);
+    // The shell's purge drops them, and commits: a restart finds them gone.
+    let Reply::Emptied { count } = shell(&mut c, root, purge.clone()) else {
+        panic!("not emptied");
+    };
+    assert!(count >= 1, "{count}");
+    let after = before - count as usize;
+    assert_eq!(memory_snapshots(&mut c), after);
+    assert_eq!(shell(&mut c, root, purge), Reply::Emptied { count: 0 });
+    drop(c);
+    let mut c = start(&mut disk);
+    assert_eq!(memory_snapshots(&mut c), after);
+    // The record still kept reads as it was.
+    let reply = c.call(SHELL, kept.badge, kept.rights, Request::Stat).0;
+    assert!(matches!(reply, Reply::Stat(_)));
 }

@@ -325,6 +325,27 @@ pub enum Request {
         #[n(1)]
         after: Option<(u64, u64)>,
     },
+    /// Drops every snapshot of the `memory` volume whose tree still holds
+    /// object `object`, a forgotten record's, so no undo brings it back (ADR
+    /// 0013 §3), and commits: [`Reply::Emptied`] counts the snapshots. Only on
+    /// a handle in that volume (the [`Request::MemoryRoot`] handle or one opened
+    /// beneath it), with DELETE; Permission on any other volume. Never inside an
+    /// action: Invalid in the caller's own, Busy in another's. An `fs` older
+    /// than this request answers [`Error::BadRequest`].
+    #[n(33)]
+    Purge {
+        #[n(0)]
+        object: u64,
+    },
+    /// The `memory` volume's root (ADR 0013 §3) as a new `Dir` handle with
+    /// the rights the caller's handle has, in [`Reply::Opened`]. Only on the
+    /// `/system/state` `Dir` a process gets with the `state` capability
+    /// ([`kabi::fs::SYSTEM_STATE`]), which only the shell's plan lines hold,
+    /// and only from the caller named `shell`: Permission otherwise. The
+    /// handle reaches that volume alone. An older `fs` answers
+    /// [`Error::BadRequest`].
+    #[n(34)]
+    MemoryRoot,
 }
 
 /// Where a listing goes on: the last name it gave, with its hash.
@@ -579,7 +600,8 @@ pub enum Reply {
         #[n(1)]
         more: bool,
     },
-    /// [`Request::EmptyTrash`]'s answer: how many items went for good.
+    /// [`Request::EmptyTrash`]'s answer: how many items went for good; a
+    /// [`Request::Purge`]'s, how many snapshots.
     #[n(13)]
     Emptied {
         #[n(0)]
