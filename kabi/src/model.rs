@@ -188,10 +188,34 @@ pub const fn kv_extent(region: u64, offset: u64, len: u64, partition: u64) -> Op
 
 /// The one service, and program, that may map the model.
 pub const HOLDER: &str = "llm";
-/// Most pages the model's holder may be granted: 768 MiB, for the engine's two
-/// KV slots (608 MiB) and a pool of workers. Every other process keeps the
-/// kernel's per-process cap (512 MiB, ADR 0001 D4).
-pub const MAX_PAGES_HOLDER: u64 = 192 * 1024;
+/// Most pages the model's holder may be granted: 1,280 MiB, for the engine's
+/// two KV slots (608 MiB), a pool of workers, and up to [`POOL_MAX_PAGES`] for
+/// agents' answers kept in RAM (ADR 0013 section 2, F4). Every other process
+/// keeps the kernel's per-process cap (512 MiB, ADR 0001 D4).
+pub const MAX_PAGES_HOLDER: u64 = 192 * 1024 + POOL_MAX_PAGES;
+
+/// The most pages llm's pool of agents' snapshots may be granted: 512 MiB (ADR
+/// 0013 question 4, its default).
+pub const POOL_MAX_PAGES: u64 = 128 * 1024;
+/// The pool takes this share of the frames free past the model's reserve: the
+/// rest stays for the admission budget's other processes (apps, a build
+/// service's `notes` and `edit`).
+pub const POOL_SLACK_SHARE: u64 = 4;
+
+/// The pages llm is granted for its pool when `free` frames are free after the
+/// model is copied, of which `reserve` are the model's reserve for the
+/// services: a share of what is past the reserve, at most [`POOL_MAX_PAGES`], in
+/// whole MiB. None past the reserve is none: the pool is opportunistic, and a
+/// machine that runs a model runs it with a pool of 0, as before.
+pub const fn pool_pages(free: u64, reserve: u64) -> u64 {
+    let share = free.saturating_sub(reserve) / POOL_SLACK_SHARE;
+    let pages = if share < POOL_MAX_PAGES {
+        share
+    } else {
+        POOL_MAX_PAGES
+    };
+    pages / 256 * 256
+}
 
 /// The most pages a process named `name` running `program` may be granted:
 /// [`MAX_PAGES_HOLDER`] for the holder, `per_process` for anything else.
@@ -467,6 +491,40 @@ mod tests {
         assert_eq!(super::KV_REGION_BYTES % super::KV_IO_BYTES, 0);
     }
 
+    /// F4: the pool is a share of what is free past the reserve, in whole MiB,
+    /// never over 512 MiB, and 0 with nothing past the reserve.
+    #[test]
+    fn the_pool_is_a_share_of_the_room_past_the_reserve() {
+        use super::{POOL_MAX_PAGES, POOL_SLACK_SHARE, pool_pages};
+        let reserve = 380_000;
+        assert_eq!(pool_pages(0, reserve), 0);
+        assert_eq!(pool_pages(reserve, reserve), 0);
+        assert_eq!(pool_pages(reserve + 255 * POOL_SLACK_SHARE, reserve), 0);
+        assert_eq!(pool_pages(reserve + 1_000 * POOL_SLACK_SHARE, reserve), 768);
+        assert_eq!(pool_pages(reserve + (1 << 40), reserve), POOL_MAX_PAGES);
+        assert_eq!(POOL_MAX_PAGES * 4096, 512 << 20);
+    }
+
+    /// The admission budget is half of what is free, and the reserve keeps the
+    /// default services and llm's engine under it: the budget's slack is half
+    /// of what is past the reserve. The pool takes at most half of that slack,
+    /// so an app the person opens gets at least as much as the pool (it fails
+    /// with a share of 2, which takes the whole slack).
+    #[test]
+    fn the_pool_leaves_at_least_half_the_slack_for_other_processes() {
+        use super::pool_pages;
+        let reserve = 380_000;
+        for past in (0..2_000_000u64).step_by(9_973) {
+            let free = reserve + past;
+            let slack = past / 2;
+            let pool = pool_pages(free, reserve);
+            assert!(
+                pool <= slack / 2,
+                "free {free}: pool {pool} of slack {slack}"
+            );
+        }
+    }
+
     #[test]
     fn latency_agents_come_from_one_word_and_are_at_most_two() {
         use super::latency_agents;
@@ -487,7 +545,10 @@ mod tests {
     #[test]
     fn only_the_holder_gets_the_holders_page_cap() {
         let per_process = 128 * 1024;
-        assert_eq!(super::max_pages("llm", "llm", per_process), 192 * 1024);
+        assert_eq!(
+            super::max_pages("llm", "llm", per_process),
+            192 * 1024 + super::POOL_MAX_PAGES
+        );
         for (name, program) in [("shell", "shell"), ("llm", "shell"), ("work", "llm")] {
             assert_eq!(super::max_pages(name, program, per_process), per_process);
         }
