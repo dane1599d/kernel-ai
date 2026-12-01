@@ -133,6 +133,43 @@ fn hostile_headers_are_refused() {
     }
 }
 
+/// A usable range over the other GPT copy is refused: a partition there would
+/// let writes to it spoil the copy the reader falls back to.
+#[test]
+fn a_usable_range_over_the_other_copy_is_refused() {
+    let header_crc = |h: &mut [u8]| {
+        h[16..20].fill(0);
+        let crc = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+    };
+    let backup = (SECTORS as usize - 1) * SECTOR;
+    // The primary's usable range, and kai-cache, to just before the backup
+    // header: over the backup's array.
+    let mut d = disk(&specs());
+    let array_at = 2 * SECTOR;
+    let array_len = (ENTRIES * ENTRY_BYTES) as usize;
+    let cache = &mut d.0[array_at + 128..array_at + 256];
+    cache[40..48].copy_from_slice(&(SECTORS - 2).to_le_bytes());
+    let crc = crc32(&d.0[array_at..array_at + array_len]);
+    let h = &mut d.0[SECTOR..2 * SECTOR];
+    h[48..56].copy_from_slice(&(SECTORS - 2).to_le_bytes());
+    h[88..92].copy_from_slice(&crc.to_le_bytes());
+    header_crc(h);
+    d.0[backup] = b'X';
+    assert_eq!(read(&mut d), Err(Error::NoTable));
+    // The backup's usable range from LBA 2: over the primary's array.
+    let mut d = disk(&specs());
+    let h = &mut d.0[backup..backup + SECTOR];
+    h[40..48].copy_from_slice(&2u64.to_le_bytes());
+    header_crc(h);
+    d.0[SECTOR] = b'X';
+    assert_eq!(read(&mut d), Err(Error::NoTable));
+    // Unedited, each copy alone still reads.
+    let mut d = disk(&specs());
+    d.0[SECTOR] = b'X';
+    assert!(read(&mut d).unwrap().from_backup);
+}
+
 #[test]
 fn hostile_partitions_are_refused() {
     let mut overlap = specs();

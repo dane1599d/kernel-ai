@@ -211,6 +211,14 @@ fn header(sector: &[u8], at: u64, sectors: u64) -> Option<Header> {
     };
     let array = u64::from(h.entries) * u64::from(h.entry_bytes);
     let array_sectors = array.div_ceil(sector.len() as u64);
+    // The other copy, where [`read`] looks for it, with an array the size of
+    // this one's (UEFI keeps the two alike): the backup's header at the last
+    // LBA and its array just before, or the primary's header at 1 and its array
+    // after. Writes to a partition over it would spoil the fallback.
+    let (other_first, other_last) = match at {
+        1 => (sectors.saturating_sub(1 + array_sectors), sectors - 1),
+        _ => (1, 1 + array_sectors),
+    };
     let sane = h.entry_bytes >= 128
         && h.entry_bytes.is_power_of_two()
         && h.entry_bytes <= 4096
@@ -222,7 +230,9 @@ fn header(sector: &[u8], at: u64, sectors: u64) -> Option<Header> {
         && h.entries_at >= 2
         && h.entries_at.checked_add(array_sectors).is_some_and(|end| end < sectors)
         // The array lies outside the usable range.
-        && (h.entries_at + array_sectors <= h.first_usable || h.entries_at > h.last_usable);
+        && (h.entries_at + array_sectors <= h.first_usable || h.entries_at > h.last_usable)
+        // So does the other copy.
+        && (other_last < h.first_usable || other_first > h.last_usable);
     sane.then_some(h)
 }
 
