@@ -67,6 +67,8 @@ pub(crate) struct Pending {
     pub power: bool,
     /// For a goal row, what waits on the answer.
     pub goal: Option<crate::goalrows::Waiting>,
+    /// For a memory row, what waits on the answer.
+    pub memory: Option<crate::memrows::Waiting>,
 }
 
 /// Each call of `checked`'s plan with its consent for `request`, with the
@@ -249,6 +251,7 @@ impl Shell {
             send: None,
             power: false,
             goal: None,
+            memory: None,
         });
         Reply {
             ok: true,

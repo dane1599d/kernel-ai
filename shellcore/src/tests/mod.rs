@@ -56,6 +56,7 @@ mod guard;
 mod log;
 mod logdisk;
 mod look;
+mod memory;
 mod models;
 mod models_window;
 mod more;
@@ -248,6 +249,9 @@ struct FakeHost {
     /// `/system/state/standing`, and the event source and owners standing
     /// instructions run through, when `triggers_on` is set.
     standing_disk: RefCell<Option<String>>,
+    /// The `memory` volume's `kai-memory 1` file, and how many purges it had.
+    pub(crate) memory_disk: RefCell<Option<String>>,
+    pub(crate) memory_purges: Cell<u32>,
     triggers_on: Cell<bool>,
     triggers: FakeTriggers,
     /// What the supervisor set each process to (class, page quota); a process
@@ -485,6 +489,8 @@ impl FakeHost {
             net_write_fails: Cell::new(0),
             net_disk: RefCell::new(None),
             standing_disk: RefCell::new(None),
+            memory_disk: RefCell::new(None),
+            memory_purges: Cell::new(0),
             triggers_on: Cell::new(false),
             triggers: FakeTriggers::default(),
             profile_state: RefCell::new(std::collections::BTreeMap::new()),

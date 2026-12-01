@@ -72,7 +72,8 @@ impl Shell {
         let asked = ActRequest {
             line: request.to_string(),
             // Data, never consent (ADR 0010 §5): it reaches the model only.
-            state: self.state_line().unwrap_or_default(),
+            // With at most 3 memories the line shares a word with (M2).
+            state: self.state_for(request),
             timeout_ms: SCRIPT_ROUND_MS,
             read: None,
             apps: crate::apps::wire(self.host.as_ref()),
@@ -414,6 +415,10 @@ impl Shell {
         }
         if agentabi::GOAL_ROWS.iter().any(|r| r.name == row.name) {
             let reply = self.goal_call(id, request, row.name, &args.values, decision);
+            return outcome(decision.tier, decision.why, reply);
+        }
+        if agentabi::MEMORY_ROWS.iter().any(|r| r.name == row.name) {
+            let reply = self.memory_call(id, request, row.name, &args.values, decision);
             return outcome(decision.tier, decision.why, reply);
         }
         if agentabi::PKG_ROWS.iter().any(|r| r.name == row.name) {

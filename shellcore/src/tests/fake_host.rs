@@ -245,6 +245,20 @@ impl Host for FakeHost {
         Ok(())
     }
 
+    fn memory_read(&self) -> Result<Option<String>, String> {
+        self.state_read("memory_read", &self.memory_disk)
+    }
+
+    fn memory_write(&self, text: &str) -> Result<(), String> {
+        *self.memory_disk.borrow_mut() = Some(text.into());
+        Ok(())
+    }
+
+    fn memory_purge(&self) -> Result<(), String> {
+        self.memory_purges.set(self.memory_purges.get() + 1);
+        Ok(())
+    }
+
     /// As the supervisor does: with `cap` a `mem` only lowers, and only a quota
     /// that changed has a `mem` from before.
     fn profile_apply(

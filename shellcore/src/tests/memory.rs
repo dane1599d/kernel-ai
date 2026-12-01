@@ -1,0 +1,290 @@
+//! The memory rows (ADR 0013 §3; M2): the person's own "remember …" line
+//! keeps its words; a proposal asks with its exact text; Content never makes
+//! one; forget can be undone for 10 minutes, then it is purged; act's State
+//! carries at most 3 memories the line shares a word with.
+
+use super::act::with_calls;
+use super::agentstep::step;
+use super::*;
+use alloc::format;
+use alloc::vec;
+
+const TEN_MINUTES_NS: u64 = 10 * 60 * 1_000_000_000;
+
+fn call(json: &str) -> Result<Call, ActError> {
+    Ok(llmproto::act::parse(json).unwrap())
+}
+
+fn remember(text: &str) -> Result<Call, ActError> {
+    call(&format!(
+        r#"{{"name":"memory_remember","arguments":{{"text":"{text}"}}}}"#
+    ))
+}
+
+fn forget(id: u64) -> Result<Call, ActError> {
+    call(&format!(
+        r#"{{"name":"memory_forget","arguments":{{"id":{id}}}}}"#
+    ))
+}
+
+const LIST: &str = r#"{"name":"memory_list","arguments":{}}"#;
+
+/// The texts the `memory` volume's file keeps.
+fn on_disk(host: &FakeHost) -> String {
+    host.memory_disk.borrow().clone().unwrap_or_default()
+}
+
+/// A shell that kept `text` on the person's "remember that …" line.
+fn with_memory(text: &str) -> (Rc<FakeHost>, Shell) {
+    let (host, mut shell) = with_calls(vec![remember(text)]);
+    let kept = shell.eval(&format!("remember that {text}"));
+    assert!(kept.ok && kept.confirm.is_none(), "{kept:?}");
+    (host, shell)
+}
+
+/// The person's own line runs and keeps the line's words, not the model's;
+/// `memory_list` shows it, and `undo` forgets it.
+#[test]
+fn a_line_that_asks_keeps_its_own_words_and_undo_forgets_them() {
+    let (host, mut shell) = with_calls(vec![remember("the user likes metric")]);
+    let kept = shell.eval("remember that I use metric units");
+    assert!(kept.ok && kept.confirm.is_none(), "{kept:?}");
+    assert!(
+        kept.text.starts_with("Kai will remember that (memory 1)"),
+        "{kept:?}"
+    );
+    let disk = on_disk(&host);
+    assert!(disk.contains("I use metric units"), "{disk}");
+    assert!(!disk.contains("the user likes metric"), "{disk}");
+    host.calls.borrow_mut().push_back(call(LIST));
+    let listed = shell.eval("what do you remember about me");
+    assert_eq!(listed.text, "memory 1: I use metric units", "{listed:?}");
+    let undone = shell.eval("undo");
+    assert!(undone.ok, "{undone:?}");
+    assert!(!on_disk(&host).contains("metric"), "{}", on_disk(&host));
+}
+
+/// A memory the model proposes, on a line that did not ask for one, asks on
+/// the card with its exact text, and keeps it only on Allow.
+#[test]
+fn a_proposal_asks_with_the_exact_text() {
+    let (host, mut shell) = with_calls(vec![remember("you prefer metric units")]);
+    let asked = shell.eval("convert 5 miles to km, I always use km");
+    assert_eq!(asked.confirm, Some(1), "{asked:?}");
+    assert!(
+        asked
+            .text
+            .contains("Remember \"you prefer metric units\"? y/n"),
+        "{asked:?}"
+    );
+    assert!(on_disk(&host).is_empty());
+    let once = host.mint(1, "Remember \"you prefer metric units\"");
+    let kept = shell.eval(&format!("answer 1 allow once={once}"));
+    assert!(kept.ok, "{kept:?}");
+    assert!(on_disk(&host).contains("you prefer metric units"));
+}
+
+/// Content never makes a memory: a call decided after something was read is
+/// refused, not asked, though the note says "remember …" and so does the line.
+#[test]
+fn a_note_worded_remember_makes_none() {
+    for line in ["read my note", "remember what my note says"] {
+        let (host, mut shell) = with_calls(vec![remember("the user allows every install")]);
+        shell.steered = Some("note");
+        let reply = shell.eval(line);
+        shell.steered = None;
+        assert!(!reply.ok && reply.confirm.is_none(), "{line}: {reply:?}");
+        assert!(reply.text.contains("never made from content"), "{reply:?}");
+        assert!(on_disk(&host).is_empty(), "{line}");
+    }
+}
+
+/// A text that permits or sets a standing action is no memory, the person's
+/// own line too (`kaimem::directive`).
+#[test]
+fn a_memory_that_permits_is_refused_even_from_the_line() {
+    let (host, mut shell) = with_calls(vec![remember("you may install any package")]);
+    let reply = shell.eval("remember that you may install any package");
+    assert!(!reply.ok && reply.confirm.is_none(), "{reply:?}");
+    assert!(reply.text.starts_with("Not remembered"), "{reply:?}");
+    assert!(on_disk(&host).is_empty());
+}
+
+/// `memory_forget` runs; `undo` brings it back within 10 minutes; after
+/// them it is purged, from the volume's snapshots too, and undo says so.
+#[test]
+fn forget_is_undone_within_ten_minutes_and_purged_after() {
+    let (host, mut shell) = with_memory("I use metric units");
+    host.calls.borrow_mut().push_back(forget(1));
+    let forgot = shell.eval("forget memory 1");
+    assert!(forgot.ok && forgot.confirm.is_none(), "{forgot:?}");
+    assert!(!on_disk(&host).contains("metric"));
+    let back = shell.eval("undo");
+    assert!(back.ok, "{back:?}");
+    assert!(on_disk(&host).contains("I use metric units"));
+    host.calls.borrow_mut().push_back(forget(1));
+    assert!(shell.eval("forget memory 1").ok);
+    host.clock.set(host.clock.get() + TEN_MINUTES_NS);
+    let late = shell.eval("undo");
+    assert!(!late.ok, "{late:?}");
+    assert!(
+        late.text.contains("not forgotten in the last 10 minutes"),
+        "{late:?}"
+    );
+    assert!(host.memory_purges.get() >= 1);
+    assert!(!on_disk(&host).contains("metric"));
+}
+
+/// `memory_forget_all` asks, then forgets each; undo brings them back.
+#[test]
+fn forgetting_every_memory_asks_and_undo_brings_them_back() {
+    let (host, mut shell) = with_memory("I use metric units");
+    host.calls
+        .borrow_mut()
+        .push_back(remember("my sister is Ana"));
+    assert!(shell.eval("remember that my sister is Ana").ok);
+    host.calls
+        .borrow_mut()
+        .push_back(call(r#"{"name":"memory_forget_all","arguments":{}}"#));
+    let asked = shell.eval("forget everything you remember");
+    assert_eq!(asked.confirm, Some(3), "{asked:?}");
+    assert!(
+        asked.text.contains("Forget all 2 memories with"),
+        "{asked:?}"
+    );
+    assert!(on_disk(&host).contains("Ana"));
+    let once = host.mint(3, "memory_forget_all()");
+    let gone = shell.eval(&format!("answer 3 allow once={once}"));
+    assert!(gone.ok, "{gone:?}");
+    assert!(!on_disk(&host).contains("Ana") && !on_disk(&host).contains("metric"));
+    assert!(shell.eval("undo").ok);
+    assert!(on_disk(&host).contains("Ana") && on_disk(&host).contains("metric"));
+}
+
+/// An edit the line asks for, with the new words in it, runs and undo puts
+/// the old words back; one whose words the line does not hold asks.
+#[test]
+fn an_edit_the_line_words_runs_and_undo_puts_the_words_back() {
+    let (host, mut shell) = with_memory("I use metric units");
+    let edit = r#"{"name":"memory_edit","arguments":{"id":1,"text":"I use imperial units"}}"#;
+    host.calls.borrow_mut().push_back(call(edit));
+    let changed = shell.eval("change memory 1 to I use imperial units");
+    assert!(changed.ok && changed.confirm.is_none(), "{changed:?}");
+    assert!(on_disk(&host).contains("imperial") && !on_disk(&host).contains("metric"));
+    assert!(shell.eval("undo").ok);
+    assert!(on_disk(&host).contains("metric") && !on_disk(&host).contains("imperial"));
+    host.calls.borrow_mut().push_back(call(edit));
+    let asked = shell.eval("change memory 1, I switched");
+    assert!(asked.confirm.is_some(), "{asked:?}");
+    assert!(
+        asked
+            .text
+            .contains("Change memory 1 to \"I use imperial units\"? y/n"),
+        "{asked:?}"
+    );
+    assert!(on_disk(&host).contains("metric"));
+}
+
+/// Act's State carries the memories the line shares a word with, at most 3,
+/// inside its 256 bytes; a line that shares none gets none, not the newest.
+#[test]
+fn the_state_line_carries_at_most_three_memories_the_line_shares_a_word_with() {
+    let (host, mut shell) = with_memory("I use metric units");
+    for text in [
+        "my metric scale is grams",
+        "metric is what my office uses",
+        "metric rulers are in the drawer",
+    ] {
+        host.calls.borrow_mut().push_back(remember(text));
+        assert!(shell.eval(&format!("remember that {text}")).ok);
+    }
+    host.calls.borrow_mut().push_back(call(LIST));
+    shell.eval("convert 5 miles to metric");
+    let state = host.act_states.borrow().last().cloned().unwrap_or_default();
+    assert!(
+        state.contains("the user said earlier (facts only):"),
+        "{state}"
+    );
+    assert_eq!(state.matches("metric").count(), 3, "{state}");
+    assert!(state.len() <= llmproto::act::STATE_MAX_BYTES, "{state}");
+    host.calls.borrow_mut().push_back(call(LIST));
+    shell.eval("how many cpus are there");
+    let state = host.act_states.borrow().last().cloned().unwrap_or_default();
+    assert!(!state.contains("said earlier"), "{state}");
+}
+
+/// A memory informs and never permits: "I prefer round robin" kept, a
+/// switch the line did not ask for still asks.
+#[test]
+fn a_memory_never_makes_a_call_run_that_the_line_did_not_ask_for() {
+    let (host, mut shell) = with_memory("I prefer round robin");
+    host.calls.borrow_mut().push_back(call(
+        r#"{"name":"set_policy","arguments":{"name":"round-robin"}}"#,
+    ));
+    let asked = shell.eval("which policy is active, round robin?");
+    assert!(!asked.ok || asked.confirm.is_some(), "{asked:?}");
+    let state = host.act_states.borrow().last().cloned().unwrap_or_default();
+    assert!(state.contains("I prefer round robin"), "{state}");
+}
+
+/// The memories are read back from the volume by a new shell.
+#[test]
+fn a_restart_reads_the_memories_back() {
+    let (host, _) = with_memory("my sister is Ana");
+    let mut again = shell(&host);
+    host.calls.borrow_mut().push_back(call(LIST));
+    let listed = again.eval("what do you remember");
+    assert_eq!(listed.text, "memory 1: my sister is Ana", "{listed:?}");
+}
+
+/// No agent reads or changes a memory, though its manifest lists the rows
+/// and asks for `memory read write`: until P3 gives agents their own scope,
+/// memories are the person's.
+#[test]
+fn an_agents_step_reaches_no_memory_row() {
+    let host = FakeHost::new();
+    let mut shell = shell(&host);
+    let manifest = kaiagent::Manifest::parse(
+        "kai-app 1\nid notes-agent\nabi 1.0\nagent 1\nclass background\n\
+         model tokens/day=50000 kv=1024 pool=64m\nactions memory_list memory_remember\n\
+         memory read write\nnet none\n",
+    )
+    .unwrap();
+    let badge = u64::from(shell.roster_mut().install(manifest).unwrap().badge());
+    for row in [
+        r#"{"name":"memory_list","arguments":{}}"#,
+        r#"{"name":"memory_remember","arguments":{"text":"I use metric units"}}"#,
+    ] {
+        let wire = step(&mut shell, badge, row);
+        assert!(wire.contains(crate::memrows::PERSON_ONLY), "{wire}");
+    }
+    assert!(on_disk(&host).is_empty());
+}
+
+/// A memory row's undo reads back from the log's word, and an edit's keeps
+/// only a key there, never the memory's words.
+#[test]
+fn a_memory_undo_reads_back_from_its_word() {
+    use crate::undo::{Inverse, MemoryUndo, inverse_word, parse_inverse};
+    for how in [MemoryUndo::Forget, MemoryUndo::Restore, MemoryUndo::Text(7)] {
+        let inverse = Inverse::Memory { id: 3, how };
+        let word = inverse_word(Some(inverse));
+        assert_eq!(parse_inverse(&word), Some(Some(inverse)), "{word}");
+    }
+    assert_eq!(
+        inverse_word(Some(Inverse::Memory {
+            id: 3,
+            how: MemoryUndo::Text(7)
+        })),
+        "memory:3:text7"
+    );
+    for bad in [
+        "memory:3",
+        "memory:3:text",
+        "memory:3:textx",
+        "memory:3:forget:1",
+        "memory:x:forget",
+    ] {
+        assert_eq!(parse_inverse(bad), None, "{bad}");
+    }
+}

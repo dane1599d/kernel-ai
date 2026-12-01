@@ -502,6 +502,22 @@ pub trait Host {
     fn standing_write(&self, _text: &str) -> Result<(), String> {
         Ok(())
     }
+    /// The person's memories as the `memory` volume holds them (`kai-memory
+    /// 1`, ADR 0013 §3), read on first use; `None` for none kept yet.
+    fn memory_read(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    /// Writes the whole memory store, after a memory changes. A host with no
+    /// route to the `memory` volume keeps none, and says so.
+    fn memory_write(&self, _text: &str) -> Result<(), String> {
+        Err(String::from("this shell has no memory volume"))
+    }
+    /// Drops every snapshot of the `memory` volume that still holds a record
+    /// the store forgot more than 10 minutes ago, so forgetting really
+    /// forgets (`kaifs::Fs::purge`).
+    fn memory_purge(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// Gives each process its class and quota (P3 task 12), through the
     /// supervisor's PROC_CLASS_SET and PROC_QUOTA_SET; every one's settings from
     /// before, so `undo` can put them back. With `cap` (a switch, #517) a

@@ -36,6 +36,15 @@ pub const PERSON_ONLY: &str = "goals are the person's: an agent may not set or c
 /// What every agent but `goals` is told at the queue.
 pub const GOALS_ONLY: &str = "only the goals agent takes the goal queue";
 
+/// A card's ask for a row the shell carries out: its short call, what it
+/// does in full (on `show`), the card's question and why it asks.
+pub(crate) struct Asked<'a> {
+    pub(crate) call: &'a str,
+    pub(crate) note: String,
+    pub(crate) question: String,
+    pub(crate) why: &'a str,
+}
+
 /// What a goal row's ask waits on.
 #[derive(Clone, Debug)]
 pub(crate) enum Waiting {
@@ -277,6 +286,30 @@ impl Shell {
         waiting: Waiting,
         question: String,
     ) -> Reply {
+        let asked = Asked {
+            call,
+            note,
+            question,
+            why: "a goal row always asks",
+        };
+        self.card_ask(id, request, asked, |pending| pending.goal = Some(waiting))
+    }
+
+    /// Asks once on a card for a row the shell carries out itself (a goal
+    /// row, a memory row): `wait` sets what the yes carries out.
+    pub(crate) fn card_ask(
+        &mut self,
+        id: u64,
+        request: &str,
+        asked: Asked,
+        wait: impl FnOnce(&mut Pending),
+    ) -> Reply {
+        let Asked {
+            call,
+            note,
+            question,
+            why,
+        } = asked;
         let menu = Menu::new(id, &question, Some(""), Some(""), Origin::Added)
             .and_then(|menu| menu.with_call(call));
         if menu.is_err() {
@@ -286,11 +319,10 @@ impl Shell {
         let mut checked = Checked::shown_only(call);
         checked.note = Some(note);
         self.shown = Some(format!(
-            "{}
-asked first: a goal row always asks",
+            "{}\nasked first: {why}",
             crate::script::shown(id, &checked)
         ));
-        self.pending = Some(Pending {
+        let mut pending = Pending {
             id,
             request: request.to_string(),
             checked,
@@ -312,8 +344,11 @@ asked first: a goal row always asks",
             net: None,
             send: None,
             power: false,
-            goal: Some(waiting),
-        });
+            goal: None,
+            memory: None,
+        };
+        wait(&mut pending);
+        self.pending = Some(pending);
         Reply::menu(id, Menu::encode(id, Origin::Added, &question, "", "", call))
     }
 

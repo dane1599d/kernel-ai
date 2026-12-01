@@ -61,6 +61,8 @@ mod host;
 mod instructions;
 mod landing;
 pub mod ledger;
+mod memrows;
+mod memstore;
 mod models;
 mod netask;
 pub mod netgrant;
@@ -329,6 +331,8 @@ pub struct Shell {
     agents_told: Vec<agentstep::Told>,
     /// The goals the person set and the queue to `goals` (G2).
     goal_book: goalrows::GoalBook,
+    /// The person's memories (M2), read from the `memory` volume on first use.
+    memory_book: memstore::MemoryBook,
     /// The admission of the agent whose step is running: no rule of the
     /// person's covers it (`agentconsent`).
     acting: Option<agentid::Admission>,
@@ -480,6 +484,7 @@ impl Shell {
             roster: agentid::Roster::new(),
             agents_told: Vec::new(),
             goal_book: goalrows::GoalBook::default(),
+            memory_book: memstore::MemoryBook::default(),
             acting: None,
             acting_from: 0,
             agent_asks: agentid::Asks::new(),

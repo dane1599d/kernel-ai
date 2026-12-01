@@ -147,6 +147,12 @@ impl Shell {
         if pending.goal.is_some() && is_show(text) {
             return self.show_goal_ask(pending);
         }
+        if pending.memory.is_some() {
+            return match is_show(text) {
+                true => self.show_memory_ask(pending),
+                false => self.answer_memory(pending, text),
+            };
+        }
         if is_show(text) {
             let question = self.question(id, &pending.request, &pending.checked, &pending.asking);
             let shown = script::shown(id, &pending.checked);
