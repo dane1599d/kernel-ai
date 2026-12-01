@@ -299,7 +299,10 @@ pub(super) const CASES: &[TestCase] = &[
             "goal-checkin: the third step asks on the card, and nobody answers it",
             "is waiting for you",
             "desktop: the panel shows the agents: goals waiting",
-            "It is behind: 75% of the time has gone",
+            // The line gives the share gone when the agent's turn saw the mark
+            // (75% and a turn or two: 76% in CI), so only its words are matched.
+            "It is behind: ",
+            "% of the time has gone",
             "desktop: the history shows a goal's line",
             "goal-checkin: the goal waited for the person past 75% of its time",
         ],
