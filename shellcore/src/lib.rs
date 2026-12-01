@@ -65,6 +65,7 @@ mod memask;
 pub use memstore::HIGH_WATER;
 mod membind;
 mod memrows;
+mod memsettings;
 mod memstore;
 mod models;
 mod netask;

@@ -9,7 +9,7 @@
 //!
 //! Each request is checked when it is sent ([`classify`]) against the whole
 //! grammar of its verb, not only the verb, and tagged [`Kind::Read`] or
-//! [`Kind::Change`]. A read is one of nine exact lines. A change is passed on
+//! [`Kind::Change`]. A read is one of [`READS`]' exact lines, or a page of a long list. A change is passed on
 //! only for a real key or click: the request carries `user`, true only when it
 //! was queued during [`CoreInstance::ui_input`] or
 //! [`CoreInstance::ui_events_user`], and a call may send one change. A call
@@ -62,6 +62,9 @@ pub const READS: &[&str] = &[
     "file apps",
     "file updates",
     "net",
+    // What Kernel AI remembers (agents M3), each memory's words as the
+    // shell's cards show them.
+    "memories",
 ];
 /// The settings `appearance-set` takes (`look::appearance`).
 pub const APPEARANCE_SETTINGS: &[&str] = &[
@@ -84,7 +87,14 @@ pub const CHANGES: &[&str] = &[
     "keep-running",
     "restart-window",
     "net-revoke",
+    // The memory rows (agents M3): an edit and Forget all ask on the shell's
+    // card before anything changes.
+    "memory-edit",
+    "memory-forget",
+    "memory-forget-all",
 ];
+/// Longest new words `memory-edit` takes (`comp_settings::MAX_MEMORY_WORDS`).
+pub const MAX_MEMORY_WORDS: usize = 64;
 
 /// What a request does to the system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,9 +190,32 @@ fn row_ok(text: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// The line a page of `net` or `rules` starts from: digits, nine at most.
+/// The line a page of `net`, `rules` or `memories` starts from: digits, nine
+/// at most.
 fn page_from(from: &str) -> bool {
     !from.is_empty() && from.len() <= 9 && from.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A memory's number: 1 to 19 ASCII digits that fit a `u64`.
+fn memory_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 19
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && text.parse::<u64>().is_ok()
+}
+
+/// `<id> <words>`, as `memory-edit` takes them: the words 1 to
+/// [`MAX_MEMORY_WORDS`] printable bytes with no space at either end; `"` and
+/// `\` are refused before it ([`classify`]), as `comp_settings::memory_words_ok`
+/// and the shell refuse them: the card cannot show them as typed.
+fn memory_edit(args: &str) -> bool {
+    args.split_once(' ').is_some_and(|(id, words)| {
+        memory_id(id)
+            && !words.is_empty()
+            && words.len() <= MAX_MEMORY_WORDS
+            && !words.starts_with(' ')
+            && !words.ends_with(' ')
+    })
 }
 
 /// `<app> <row>`, as `grants-revoke` and `grants-restore` take them.
@@ -192,8 +225,8 @@ fn app_row(args: &str) -> bool {
 }
 
 /// What `request` is, or why it is not a request an app may send. A read is one
-/// of [`READS`], exactly, `grants <app>`, or the next page of `net` or
-/// `rules` (`net <from>`). A change is a verb of [`CHANGES`] with arguments that
+/// of [`READS`], exactly, `grants <app>`, or the next page of `net`, `rules`
+/// or `memories` (`net <from>`). A change is a verb of [`CHANGES`] with arguments that
 /// fit that verb's grammar. Only printable ASCII is allowed, so no control,
 /// bidirectional or look-alike character reaches a log or a handler.
 pub fn classify(request: &str) -> Result<Kind, String> {
@@ -208,7 +241,7 @@ pub fn classify(request: &str) -> Result<Kind, String> {
     }
     if READS.contains(&request)
         || request.strip_prefix("grants ").is_some_and(app_ok)
-        || ["net ", "rules "]
+        || ["net ", "rules ", "memories "]
             .iter()
             .any(|verb| request.strip_prefix(verb).is_some_and(page_from))
     {
@@ -233,6 +266,14 @@ pub fn classify(request: &str) -> Result<Kind, String> {
         "net-revoke" => {
             !args.is_empty() && args.len() <= 9 && args.bytes().all(|b| b.is_ascii_digit())
         }
+        "memory-edit" if args.contains(['"', '\\']) => {
+            return Err(String::from(
+                "`memory-edit`: a memory's words hold no \" or \\, which the card cannot show",
+            ));
+        }
+        "memory-edit" => memory_edit(args),
+        "memory-forget" => memory_id(args),
+        "memory-forget-all" => args.is_empty() && !request.ends_with(' '),
         _ => return Err(alloc::format!("`{verb}` is not a request")),
     };
     if fits {

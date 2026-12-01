@@ -76,6 +76,8 @@ pub(crate) struct MemoryBook {
     /// the State's window title and selection, cleaned and cut, and the apps
     /// turn. Words from it make no memory (r204 item 9).
     pub(crate) sent: Option<Sent>,
+    /// A Settings change waiting for the card (`crate::memsettings`).
+    pub(crate) card: Option<crate::memsettings::MemoryCard>,
 }
 
 /// What a request sent the model besides its line.

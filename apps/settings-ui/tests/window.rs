@@ -41,6 +41,16 @@ fn settings() -> Settings {
             source: "https://github.com/dane1599d/kernel-ai".into(),
             notices: "54 crates; see NOTICES.txt".into(),
         },
+        memories: vec![
+            comp_settings::MemoryLine {
+                id: 2,
+                text: "My sister is Ana".into(),
+            },
+            comp_settings::MemoryLine {
+                id: 1,
+                text: "I use metric units".into(),
+            },
+        ],
         ..Settings::default()
     }
 }
@@ -562,4 +572,51 @@ fn the_agents_view_of_every_settings_page_is_whole_and_fits_300_tokens() {
             appview::paints("settings", &f);
         }
     }
+}
+
+/// With more memories than the window holds, every row drawn is inside the
+/// window, the rest are counted, and nothing off the window takes focus.
+#[test]
+fn twenty_memories_show_the_rows_that_fit_and_count_the_rest() {
+    use comp_settings_ui::{MEMORY_FORGET, MEMORY_ROWS_SHOWN, MORE_MEMORIES};
+    let s = Settings {
+        memories: (1..=20)
+            .map(|id| comp_settings::MemoryLine {
+                id,
+                text: format!("memory number {id}"),
+            })
+            .collect(),
+        ..settings()
+    };
+    let at = Page::ALL.iter().position(|p| *p == Page::Memories).unwrap();
+    let mut view = View::page(at);
+    let tree = build(&s, &mut view);
+    let mut w = Window::new("Settings", SIZE.0, SIZE.1);
+    for e in &tree {
+        w.put(e.id, e.parent, e.layout, e.widget.clone()).unwrap();
+    }
+    let f = w.commit(&FixedAdvance);
+    for n in &f.a11y {
+        let b = n.bounds;
+        assert!(
+            b.y + b.h <= i32::from(SIZE.1),
+            "{} {:?} is off the window",
+            n.id,
+            n.name
+        );
+    }
+    let forgets = tree
+        .iter()
+        .filter(|e| (MEMORY_FORGET..MEMORY_FORGET + 1000).contains(&e.id))
+        .count();
+    assert_eq!(forgets, MEMORY_ROWS_SHOWN);
+    let more = f
+        .a11y
+        .iter()
+        .find(|n| n.id == MORE_MEMORIES)
+        .expect("a more line");
+    assert_eq!(
+        more.name,
+        format!("{} more not shown", 20 - MEMORY_ROWS_SHOWN)
+    );
 }

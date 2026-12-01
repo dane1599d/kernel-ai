@@ -9,6 +9,7 @@ node 2 clip 0,0 640x460
   text 636,7 label muted "About"
   text 700,7 label text "Network"
   fill 688,30 80x2 accent r0
+  text 780,7 label muted "What Kernel AI remembers"
   fill 0,31 640x1 line r0
 node 4 clip 0,0 640x460
   text 12,44 heading text "Network"

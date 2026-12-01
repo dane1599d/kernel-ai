@@ -43,6 +43,12 @@ pub fn on_ui(settings: &Settings, view: &mut View, e: &UiEvent) -> (bool, Option
             (true, None)
         }
         UiEvent::Pressed(THEME) => (false, Some(settings.next_theme())),
+        // The words typed for a Change, kept for the next draw.
+        UiEvent::Changed(MEMORY_WORDS, Value::Text(text)) => {
+            view.memory_words = text.clone();
+            view.touched = Some(MEMORY_WORDS);
+            (true, None)
+        }
         UiEvent::Pressed(id) => (false, pressed(settings, view, *id)),
         UiEvent::Changed(id, value) => {
             view.touched = Some(*id);
@@ -101,6 +107,15 @@ fn pressed(settings: &Settings, view: &View, id: NodeId) -> Option<Intent> {
     }
     if let Some(slot) = nth(id, NET_REVOKE) {
         return settings.revoke_net(*view.shown.net.get(slot)?);
+    }
+    if let Some(slot) = nth(id, MEMORY_EDIT) {
+        return settings.edit_memory(*view.shown.memories.get(slot)?, &view.memory_words);
+    }
+    if let Some(slot) = nth(id, MEMORY_FORGET) {
+        return settings.forget_memory(*view.shown.memories.get(slot)?);
+    }
+    if id == FORGET_ALL {
+        return settings.forget_all_memories();
     }
     let rule = *view.shown.rules.get(nth(id, REMOVE)?)?;
     settings

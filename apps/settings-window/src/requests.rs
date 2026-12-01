@@ -14,6 +14,9 @@
 //! | `Restore` | `grants-restore <app> <row>` |
 //! | `KeepRunning` | `keep-running on\|off <app>` |
 //! | `RestartWindow` | `restart-window <start> <end>` or `restart-window off` |
+//! | `EditMemory` | `memory-edit <id> <words>`, which the shell asks about on its card |
+//! | `ForgetMemory` | `memory-forget <id>` |
+//! | `ForgetAllMemories` | `memory-forget-all`, which the shell asks about on its card |
 //!
 //! A name (a theme, a profile, an app) is the rest of the line, so it holds
 //! spaces if it must; one that is empty, over its limit or holds a control
@@ -55,6 +58,11 @@ impl Applied {
             Applied::Intent(Intent::Appearance(_)) => Some(Read::FileAppearance),
             Applied::Intent(Intent::KeepRunning { .. }) => Some(Read::FileApps),
             Applied::Intent(Intent::RestartWindow(_)) => Some(Read::FileUpdates),
+            // What the shell keeps now: a forget is gone, and an edit or
+            // Forget all waits for the card's yes.
+            Applied::Intent(
+                Intent::ForgetMemory(_) | Intent::EditMemory { .. } | Intent::ForgetAllMemories,
+            ) => Some(Read::Memories),
             Applied::Intent(Intent::RemoveRule(_)) => Some(Read::Rules),
             Applied::Intent(_) => None,
         }
@@ -145,7 +153,13 @@ pub fn plan(before: &Appearance, intent: &Intent) -> Vec<Planned> {
         Intent::RestartWindow(Some((start, end))) => one(format!("restart-window {start} {end}")),
         Intent::RestartWindow(None) => one(String::from("restart-window off")),
         Intent::RevokeNet(id) => one(format!("net-revoke {id}")),
+        Intent::EditMemory { id, text } if comp_settings::memory_words_ok(text) => {
+            one(format!("memory-edit {id} {text}"))
+        }
+        Intent::ForgetMemory(id) => one(format!("memory-forget {id}")),
+        Intent::ForgetAllMemories => one(String::from("memory-forget-all")),
         Intent::UseProfile(_)
+        | Intent::EditMemory { .. }
         | Intent::KeepRunning { .. }
         | Intent::Revoke { .. }
         | Intent::Restore { .. } => Vec::new(),
@@ -418,6 +432,12 @@ mod tests {
             },
             Intent::RestartWindow(Some((1, 2))),
             Intent::RestartWindow(None),
+            Intent::EditMemory {
+                id: 3,
+                text: "I use imperial units".into(),
+            },
+            Intent::ForgetMemory(3),
+            Intent::ForgetAllMemories,
         ];
         for intent in intents {
             for planned in plan(&dark(), &intent) {
@@ -428,6 +448,34 @@ mod tests {
                     planned.request
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_memory_intents_are_the_memory_requests_and_read_the_memories_back() {
+        let edit = Intent::EditMemory {
+            id: 3,
+            text: "I use imperial units".into(),
+        };
+        let sent = |intent: &Intent| -> Vec<String> {
+            plan(&Appearance::default(), intent)
+                .into_iter()
+                .map(|p| {
+                    assert_eq!(p.then.read_back(), Some(crate::replies::Read::Memories));
+                    p.request
+                })
+                .collect()
+        };
+        assert_eq!(sent(&edit), ["memory-edit 3 I use imperial units"]);
+        assert_eq!(sent(&Intent::ForgetMemory(3)), ["memory-forget 3"]);
+        assert_eq!(sent(&Intent::ForgetAllMemories), ["memory-forget-all"]);
+        // Words the host would refuse are not sent.
+        for text in ["", " padded", "Zo\u{eb}", "say \"hi\"", "a\\b"] {
+            let bad = Intent::EditMemory {
+                id: 3,
+                text: text.into(),
+            };
+            assert!(sent(&bad).is_empty(), "{text:?}");
         }
     }
 
