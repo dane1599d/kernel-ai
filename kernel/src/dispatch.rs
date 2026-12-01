@@ -108,6 +108,7 @@ pub(crate) fn run(test: SelfTest) {
         SelfTest::AppNotes { reread } => run_case(|| app_notes_tests::check(reread)),
         SelfTest::DeskAgent => run_case(agent_desk_tests::agent_check),
         SelfTest::GoalRun => run_case(goal_tests::check),
+        SelfTest::MemRemember => run_case(memory_rows_tests::check),
         SelfTest::DeskDefault => run_case(default_tests::check),
         SelfTest::DeskNoMemory => run_case(default_tests::no_memory_check),
         SelfTest::DeskWarming => run_case(default_tests::warming_check),

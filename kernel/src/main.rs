@@ -120,6 +120,7 @@ mod manifest_tests;
 mod many_tests;
 mod mem_tests;
 mod memory;
+mod memory_rows_tests;
 mod metrics;
 mod model;
 mod model_fill_tests;

@@ -560,6 +560,27 @@ impl Host for System {
         self.state.untrash(name, self.files.next_action())
     }
 
+    fn memory_files(&self) -> Result<Vec<(String, String)>, String> {
+        self.state.memory().files()
+    }
+
+    /// As the rules are written: with the line's files, if it changed any.
+    fn memory_write(&self, name: &str, text: &str) -> Result<(), String> {
+        self.state.memory().write(name, text, self.own_action())
+    }
+
+    fn memory_trash(&self, name: &str) -> Result<u64, String> {
+        self.state.memory().trash(name, self.own_action())
+    }
+
+    fn memory_restore(&self, trash: u64) -> Result<(), String> {
+        self.state.memory().restore(trash, self.own_action())
+    }
+
+    fn memory_trash_list(&self) -> Result<Vec<shellcore::MemoryTrashed>, String> {
+        self.state.memory().trash_list()
+    }
+
     fn net_grants_read(&self) -> Result<Option<String>, String> {
         self.state.read(files::NETGRANTS)
     }
@@ -666,5 +687,13 @@ impl Host for System {
         )
         .map_err(|error| alloc::format!("llm service: {error:?}"))?;
         query::decode_reply(&reply[..len.min(reply.len())])
+    }
+}
+
+impl System {
+    /// The action a memory change goes in: the line's open one (`None`), so
+    /// it lands with the line's files, or one of its own.
+    fn own_action(&self) -> Option<u64> {
+        (!self.files.is_open()).then(|| self.files.next_action())
     }
 }

@@ -287,6 +287,8 @@ pub enum SelfTest {
     /// `goal-run` (G1): the `goals` agent runs a goal the person set on the
     /// card, asks on the card for its third step, and `undo goals` undoes it.
     GoalRun,
+    /// `test=mem-remember`: the memory rows (agents M2).
+    MemRemember,
     /// The v0.1 system as the default boot plans it: the desktop, the Apps
     /// sheet's catalogue, and an app opened (`desk-default`).
     DeskDefault,

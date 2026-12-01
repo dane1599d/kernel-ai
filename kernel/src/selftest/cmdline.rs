@@ -164,6 +164,7 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             }),
             "test=desk-agent" => Some(SelfTest::DeskAgent),
             "test=goal-run" => Some(SelfTest::GoalRun),
+            "test=mem-remember" => Some(SelfTest::MemRemember),
             "test=desk-default" => Some(SelfTest::DeskDefault),
             "test=desk-no-memory" => Some(SelfTest::DeskNoMemory),
             "test=desk-warming" => Some(SelfTest::DeskWarming),

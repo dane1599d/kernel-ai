@@ -14,6 +14,8 @@ use shellcore::FsRefused;
 /// home `Dir` only.
 pub struct State {
     dir: Option<Handle>,
+    /// The `memory` volume, reached through `dir` alone.
+    memory: super::memory::MemoryVol,
 }
 
 /// The action log's file beneath `/system/state`.
@@ -57,7 +59,15 @@ const _: () = {
 impl State {
     /// `/system/state` through `dir`, the second `Dir` STARTUP lists.
     pub(super) fn new(dir: Option<Handle>) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            memory: super::memory::MemoryVol::new(dir),
+        }
+    }
+
+    /// The `memory` volume (M2): the shell's own, never handed on.
+    pub fn memory(&self) -> &super::memory::MemoryVol {
+        &self.memory
     }
 
     /// File `name` as `/system/state` holds it; `None` only with no such file
