@@ -28,8 +28,12 @@ mod apps;
 mod kvfile;
 #[path = "llm/local.rs"]
 mod local;
+#[path = "llm/modelid.rs"]
+mod modelid;
 #[path = "llm/remote.rs"]
 mod remote;
+#[path = "llm/speed.rs"]
+mod speed;
 #[path = "llm/workers.rs"]
 mod workers;
 
@@ -144,6 +148,12 @@ struct Backends {
     /// The last `health` reply's words before its status, for a `health` that
     /// comes while an agent's job runs (`health_while_job`).
     health_said: Option<String>,
+    /// An agent's `ask` that gave way, and its ticket: it carries on from the
+    /// script slot, which is not warmed again until it is done (F3).
+    partway: Option<(u64, llmproto::local::Partway)>,
+    /// A test boot's `agent_quantum_ms=N` (`agent-preempt`): an agent's job waits
+    /// N ms at each step, so the person's line comes in the middle of its answer.
+    quantum_ms: u64,
 }
 
 /// What a turn costs a server's history: about four bytes a token, as no
@@ -203,6 +213,8 @@ fn main() -> i32 {
         warming: false,
         jobs: Jobs::new(agentsched::Config::default(), restart.parse().unwrap_or(0)),
         health_said: None,
+        partway: None,
+        quantum_ms: arg(&args, "agent_quantum_ms").map_or(0, |ms| ms.parse().unwrap_or(0)),
     };
     let mut request = vec![0u8; kabi::MAX_MESSAGE];
     let mut response = vec![0u8; http::MAX_RESPONSE];
@@ -233,8 +245,19 @@ fn main() -> i32 {
         };
         // Each slot is warmed on its own while no request waits: the act prefix
         // at first and when history changed, the script prompt at first and after
-        // another prompt took the script slot. A warm-up a request cut short is
-        // finished at the next idle turn.
+        // another prompt took the script slot, but not while an agent's answer
+        // that gave way waits in it. A warm-up a request cut short is finished at
+        // the next idle turn. An answer whose job no longer waits (it timed out,
+        // or its agent stopped it) is let go here, before the slot is warmed.
+        if let Some((ticket, _)) = &backends.partway
+            && backends
+                .jobs
+                .job(*ticket)
+                .is_none_or(|job| job.queued.is_none())
+        {
+            backends.partway = None;
+        }
+        let held = backends.partway.is_some();
         let waiting = match local {
             Some(local) if stale => {
                 let came = warm_act(local, &mut request, &mut caller);
@@ -244,7 +267,7 @@ fn main() -> i32 {
                 }
                 came
             }
-            Some(local) if cold => {
+            Some(local) if cold && !held => {
                 let came = warm(local, warm_lang, &mut request, &mut caller);
                 cold = came.is_some();
                 // The saved prefix is the Rhai prompt's.
@@ -255,7 +278,7 @@ fn main() -> i32 {
             }
             _ => None,
         };
-        if waiting.is_none() && local_warmable(&backends, stale, cold) {
+        if waiting.is_none() && local_warmable(&backends, stale, cold && !held) {
             continue;
         }
         // Both slots are warm and no request waits: an agent's job may run, and gives

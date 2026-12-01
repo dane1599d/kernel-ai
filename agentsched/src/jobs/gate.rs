@@ -1,0 +1,97 @@
+//! What llm does at the end of each step of an agent's job (ADR 0013 section 2;
+//! row F3): cut the run at the time the job has left, else ask whether the
+//! person's request came, at most every `every_ns`. A step is a quantum (a
+//! prefill block or a token), so with quanta at least `every_ns` long, every
+//! quantum's end asks, and the person waits for the quantum in flight alone.
+
+/// What to do at a step's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    /// The job's time is up: the run stops here, and the job ends.
+    Cut,
+    /// Ask whether a request came: one that did stops the run.
+    Poll,
+    /// Go on to the next step.
+    Go,
+}
+
+/// A run's checks at its steps' ends, in nanoseconds of one clock.
+#[derive(Clone, Debug)]
+pub struct Gate {
+    until_ns: u64,
+    every_ns: u64,
+    polled_ns: Option<u64>,
+}
+
+impl Gate {
+    /// A run that may go on until `until_ns`, asking at most every `every_ns`.
+    pub fn new(until_ns: u64, every_ns: u64) -> Self {
+        Self {
+            until_ns,
+            every_ns,
+            polled_ns: None,
+        }
+    }
+
+    /// The check at a step that ended at `at_ns`. The first step's end asks.
+    pub fn check(&mut self, at_ns: u64) -> Check {
+        if at_ns >= self.until_ns {
+            return Check::Cut;
+        }
+        match self.polled_ns {
+            Some(polled) if at_ns.saturating_sub(polled) < self.every_ns => Check::Go,
+            _ => {
+                self.polled_ns = Some(at_ns);
+                Check::Poll
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+    const EVERY: u64 = 50 * MS;
+
+    /// The run is cut at the first step's end at or past its time left, and
+    /// not before.
+    #[test]
+    fn a_run_is_cut_at_the_first_step_past_its_time() {
+        let mut gate = Gate::new(1_000 * MS, EVERY);
+        let mut at = 0;
+        let mut cut = None;
+        while cut.is_none() {
+            at += 75 * MS;
+            if gate.check(at) == Check::Cut {
+                cut = Some(at);
+            }
+        }
+        assert_eq!(cut, Some(1_050 * MS));
+        assert_eq!(Gate::new(0, EVERY).check(0), Check::Cut);
+    }
+
+    /// The person's request, coming at any time, is seen at the first step's
+    /// end that asks: on quanta of a token on the 4B model (75 to 100 ms) or a
+    /// prefill block (about 350 ms), that is the end of the quantum in flight.
+    /// Shorter steps wait at most the poll's interval and one step.
+    #[test]
+    fn the_person_waits_for_the_quantum_in_flight_alone() {
+        for step in [10 * MS, 50 * MS, 75 * MS, 100 * MS, 350 * MS] {
+            for came in (0..2_000 * MS).step_by(7 * MS as usize) {
+                let mut gate = Gate::new(u64::MAX, EVERY);
+                let mut at = 0;
+                let seen = loop {
+                    at += step;
+                    if gate.check(at) == Check::Poll && at >= came {
+                        break at;
+                    }
+                };
+                let waited = seen - came;
+                let most = if step >= EVERY { step } else { EVERY + step };
+                assert!(waited <= most, "step {step} came {came} waited {waited}");
+            }
+        }
+    }
+}

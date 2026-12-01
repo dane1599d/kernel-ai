@@ -59,6 +59,7 @@ pub(crate) fn run(test: SelfTest) {
         SelfTest::PkgStore(step) => run_case(|| pkg_tests::check(step)),
         SelfTest::Model => run_case(|| model_tests::check(cmdline())),
         SelfTest::LocalAsk => run_case(|| local_tests::check(cmdline())),
+        SelfTest::AgentPreempt => run_case(|| preempt_tests::check(cmdline())),
         SelfTest::LocalScript => run_case(|| local_tests::check_script(cmdline())),
         SelfTest::Latency => run_case(latency_tests::check),
         SelfTest::ProcStop => run_case(stop_tests::check),

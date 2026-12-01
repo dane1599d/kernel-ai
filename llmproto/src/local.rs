@@ -458,6 +458,8 @@ pub fn describe(error: &infer::Error) -> String {
 }
 
 pub mod act;
+mod partway;
+pub use partway::{Partway, Run, complete_from};
 
 #[cfg(test)]
 mod tests;

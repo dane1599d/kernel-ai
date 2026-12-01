@@ -220,6 +220,32 @@ pub(super) const CASES: &[TestCase] = &[
         ],
         ..case("local-ask", "test=local-ask")
     },
+    // F3's exit test (`kernel/src/preempt_tests.rs`): the case, as `goals`, asks
+    // `hi`; each token of its answer waits 1 s. The typed `ask hi` takes its slot
+    // and is answered first; the agent's answer starts again from its prompt. The
+    // person's `new` then leaves the slot alone, and the answer carries on in it.
+    // Both lines answer as the host engine alone does (local_golden=).
+    TestCase {
+        disk: Some(Fixture::LocalAsk),
+        server: false,
+        keys: &[ASK_HI],
+        expect: &[
+            "agent-preempt: goals started an ask",
+            " gave way after ",
+            "kai> ask hi",
+            "agent-preempt: the typed line was answered first; the agent's answer waits",
+            "agent: an ask that gave way at token ",
+            "started again from its prompt: its slot was taken",
+            "agent-preempt: new was answered while the agent's answer waits",
+            "agent: an ask carried on from token ",
+            "agent-preempt: the agent's answer equals its answer alone, after the person's line came first",
+        ],
+        forbid: PREEMPT_FORBID,
+        ..case(
+            "agent-preempt",
+            "test=agent-preempt llm.agent_quantum_ms=1000",
+        )
+    },
     // L5's exit test: the model on the disk writes the script for a plain-English
     // request, and the shell checks it, with no server. xtask adds the shell's
     // reply, worked out on the host, as an exact line.
@@ -300,4 +326,16 @@ const GOAL_FORBID: &[&str] = &[
     "goals: the shell's queue:",
     "not planned:",
     "goals: report ",
+];
+
+/// [`super::FORBID`], and the agent's answer giving way before it was under way:
+/// `agent-preempt`'s person's line must come in the middle of the answer.
+const PREEMPT_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    super::ROOM_WARNING,
+    " gave way after 0 tokens",
 ];

@@ -148,6 +148,7 @@ mod pointer;
 mod port;
 mod power;
 mod power_tests;
+mod preempt_tests;
 mod process;
 mod profile_floor_tests;
 mod profile_tests;

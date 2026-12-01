@@ -109,6 +109,7 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             )),
             "test=model" => Some(SelfTest::Model),
             "test=local-ask" => Some(SelfTest::LocalAsk),
+            "test=agent-preempt" => Some(SelfTest::AgentPreempt),
             "test=local-script" => Some(SelfTest::LocalScript),
             "test=latency" => Some(SelfTest::Latency),
             "test=proc-stop" => Some(SelfTest::ProcStop),
