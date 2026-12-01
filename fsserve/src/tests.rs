@@ -945,7 +945,7 @@ fn a_dead_owners_action_is_aborted_and_writes_go_on() {
 
 impl Client<'_> {
     /// Moves `name` in the folder `dir` names (its badge) to the trash.
-    fn trash(&mut self, dir: u64, name: &str) {
+    pub(crate) fn trash(&mut self, dir: u64, name: &str) {
         let request = Request::Trash { name: name.into() };
         assert_eq!(self.call(ALICE, dir, DIR_RIGHTS, request).0, Reply::Done);
     }
@@ -958,7 +958,7 @@ impl Client<'_> {
                 .call(ALICE, dir, DIR_RIGHTS, Request::TrashList { after })
                 .0
             {
-                Reply::Trash { items, more } => {
+                Reply::Trash { items, more, .. } => {
                     after = items.last().map(|i| i.id);
                     paths.extend(items.into_iter().map(|i| i.path));
                     if !more {
@@ -982,7 +982,7 @@ fn the_trash_lists_by_path_and_gives_back_by_name() {
     c.trash(notes.badge, "plan.txt");
     c.trash(HOME_USER, "old.txt");
     assert_eq!(c.trash_paths(HOME_USER), ["notes/plan.txt", "old.txt"]);
-    let Reply::Trash { items, more } = c.home(Request::TrashList { after: None }).0 else {
+    let Reply::Trash { items, more, .. } = c.home(Request::TrashList { after: None }).0 else {
         panic!("no trash");
     };
     assert!(!more);
@@ -1162,7 +1162,7 @@ fn a_long_trash_comes_in_pages() {
         c.open(&name, How::CreateFile).unwrap();
         c.trash(HOME_USER, &name);
     }
-    let Reply::Trash { items, more } = c.home(Request::TrashList { after: None }).0 else {
+    let Reply::Trash { items, more, .. } = c.home(Request::TrashList { after: None }).0 else {
         panic!("no trash");
     };
     assert_eq!((items.len(), more), (fsproto::MAX_TRASH_ITEMS, true));
