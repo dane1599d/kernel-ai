@@ -392,3 +392,133 @@ fn a_purge_drops_the_memory_snapshots_holding_a_record_and_nothing_else() {
     let reply = c.call(SHELL, kept.badge, kept.rights, Request::Stat).0;
     assert!(matches!(reply, Reply::Stat(_)));
 }
+
+/// The ids of the items in the trash beneath `dir`, by path.
+fn trashed(c: &mut Client, dir: u64) -> Vec<(String, u64)> {
+    match shell(c, dir, Request::TrashList { after: None }) {
+        Reply::Trash { items, .. } => items.into_iter().map(|i| (i.path, i.id)).collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Forgetting a memory is a trash, whose restore is its undo; once that has
+/// passed, TrashDrop takes that one item for good and purges the snapshots
+/// holding it. The other forgotten memory keeps its restore and the
+/// snapshots that do not hold the dropped one stay. Action 1 makes `b` (its
+/// snapshot holds neither), 2 makes `a` (holds `b`), 3 trashes `a` and 4
+/// trashes `b` (both hold both: a trashed item is still in the live tree).
+#[test]
+fn a_trash_drop_takes_one_forgotten_memory_and_its_snapshots_alone() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let mut c = start(&mut disk);
+    let root = root(&mut c).badge;
+    let mut a = None;
+    action(&mut c, root, 1, |c| {
+        create(c, root, "b");
+    });
+    action(&mut c, root, 2, |c| a = Some(create(c, root, "a")));
+    for (n, name) in [(3, "a"), (4, "b")] {
+        action(&mut c, root, n, |c| {
+            let trash = Request::Trash { name: name.into() };
+            assert_eq!(shell(c, root, trash), Reply::Done);
+        });
+    }
+    let ids = snapshot_ids(&mut c, MEMORY.into());
+    assert_eq!(ids.len(), 4);
+    // A home file in its trash, and a home snapshot.
+    assert_eq!(c.home(Request::Begin { action: 5 }).0, Reply::Done);
+    c.open("home.txt", How::CreateFile).unwrap();
+    assert!(matches!(c.home(Request::Commit).0, Reply::Committed { .. }));
+    let trash = Request::Trash {
+        name: "home.txt".into(),
+    };
+    assert_eq!(c.home(trash).0, Reply::Done);
+    let others = other_snapshots(&mut c);
+    let items = trashed(&mut c, root);
+    let paths: Vec<&str> = items.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(paths, ["a", "b"]);
+    let (a_id, b_id) = (items[0].1, items[1].1);
+    let take = |id| Request::TrashDrop { id };
+
+    // Refused: another volume (its own item's id too), no DELETE, inside an
+    // action, a caller that is not the shell, an id not in this trash or not
+    // beneath this Dir. Nothing goes.
+    let home_items = trashed(&mut c, HOME_USER);
+    assert_eq!(home_items.len(), 1);
+    for (badge, id) in [
+        (HOME_USER, home_items[0].1),
+        (HOME_USER, a_id),
+        (SYSTEM_STATE, a_id),
+    ] {
+        let reply = c.call(SHELL, badge, DIR_RIGHTS, take(id)).0;
+        assert_eq!(reply, Reply::Failed(Error::Permission), "{badge:#x}");
+    }
+    let no_delete = DIR_RIGHTS.difference(Rights::DELETE);
+    let reply = c.call(SHELL, root, no_delete, take(a_id)).0;
+    assert_eq!(reply, Reply::Failed(Error::Permission));
+    assert_eq!(
+        shell(&mut c, root, Request::Begin { action: 6 }),
+        Reply::Done
+    );
+    assert_eq!(
+        shell(&mut c, root, take(a_id)),
+        Reply::Failed(Error::Invalid)
+    );
+    assert_eq!(shell(&mut c, root, Request::Abort), Reply::Done);
+    for caller in [AGENT, ALICE, BOB, 42] {
+        let reply = c.call(caller, root, DIR_RIGHTS, take(a_id)).0;
+        assert_eq!(reply, Reply::Failed(Error::NotFound), "caller {caller}");
+    }
+    let sub = {
+        let request = Request::Open {
+            path: "sub".into(),
+            rights: DIR_RIGHTS.bits(),
+            how: How::Mkdir,
+        };
+        c.call(SHELL, root, DIR_RIGHTS, request).1.unwrap().badge
+    };
+    for (badge, id) in [
+        (root, u64::MAX),
+        (root, 0),
+        (root, home_items[0].1),
+        (sub, a_id),
+    ] {
+        let reply = shell(&mut c, badge, take(id));
+        assert_eq!(reply, Reply::Failed(Error::NotFound), "{id}");
+    }
+    assert_eq!(trashed(&mut c, root), items);
+    assert_eq!(trashed(&mut c, HOME_USER), home_items);
+
+    // `a` goes, with the two snapshots that hold it, in one commit.
+    let memory = snapshot_ids(&mut c, MEMORY.into());
+    let reply = shell(&mut c, root, take(a_id));
+    assert_eq!(reply, Reply::Emptied { count: 2 });
+    let kept = [ids[0], ids[1]];
+    assert_eq!(snapshot_ids(&mut c, MEMORY.into()), kept);
+    assert!(memory.len() > kept.len());
+    assert_eq!(other_snapshots(&mut c), others);
+    assert_eq!(trashed(&mut c, root), [("b".into(), b_id)]);
+    assert_eq!(
+        shell(&mut c, root, take(a_id)),
+        Reply::Failed(Error::NotFound)
+    );
+    let gone = Badge::parse(a.unwrap().badge).object;
+    let reply = shell(&mut c, root, Request::Purge { object: gone });
+    assert_eq!(reply, Reply::Emptied { count: 0 });
+    // After a restart: the same, and `b`'s undo still brings it back.
+    drop(c);
+    let mut c = start(&mut disk);
+    let root = self::root(&mut c).badge;
+    assert_eq!(snapshot_ids(&mut c, MEMORY.into()), kept);
+    assert_eq!(other_snapshots(&mut c), others);
+    assert_eq!(trashed(&mut c, root), [("b".into(), b_id)]);
+    let restore = Request::TrashRestore { path: "b".into() };
+    assert_eq!(shell(&mut c, root, restore), Reply::Done);
+    let open = Request::Open {
+        path: "b".into(),
+        rights: Rights::READ.bits(),
+        how: How::Existing,
+    };
+    assert!(matches!(shell(&mut c, root, open), Reply::Opened(..)));
+    assert_eq!(trashed(&mut c, HOME_USER), home_items);
+}

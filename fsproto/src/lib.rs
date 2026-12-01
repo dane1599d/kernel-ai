@@ -352,6 +352,19 @@ pub enum Request {
     /// [`Error::BadRequest`].
     #[n(34)]
     MemoryRoot,
+    /// On a `Dir` in the `memory` volume: removes for good the one trashed
+    /// item `id` ([`TrashItem::id`]) from beneath it, then drops every
+    /// snapshot of the volume that holds that item's object, as
+    /// [`Request::Purge`] does, in one commit; [`Reply::Emptied`] counts the
+    /// snapshots. The rest of the trash is left as it is, so other forgotten
+    /// records keep their undo. NotFound for an id not in this `Dir`'s trash;
+    /// Permission on any other volume or without DELETE; never inside an
+    /// action, as for Purge. An older `fs` answers [`Error::BadRequest`].
+    #[n(35)]
+    TrashDrop {
+        #[n(0)]
+        id: u64,
+    },
 }
 
 /// Where a listing goes on: the last name it gave, with its hash.

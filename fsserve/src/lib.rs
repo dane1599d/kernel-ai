@@ -776,7 +776,7 @@ impl<D: BlockDev> Server<D> {
             Request::EmptyTrash | Request::UpdateDrop { .. } | Request::Abort => Spend::All,
             // A forgotten memory's snapshots: it frees space, and forgetting
             // must work on a full disk.
-            Request::Purge { .. } => Spend::All,
+            Request::Purge { .. } | Request::TrashDrop { .. } => Spend::All,
             // Space that may come back only later, while its copy-on-write
             // costs blocks now, so a loop of it could drain all of the
             // reserve: half, as a trash. The person has their own quarter
@@ -981,6 +981,7 @@ impl<D: BlockDev> Server<D> {
                 self.empty_trash(object)?
             }
             Request::Purge { object } => self.purge(call, object)?,
+            Request::TrashDrop { id } => self.trash_drop(call, target, id)?,
             Request::MemoryRoot => return self.memory_root(call),
             Request::Read { off, len } => {
                 file()?;
@@ -1435,7 +1436,8 @@ fn changes(request: &Request) -> bool {
         | Request::ModelHint { .. }
         | Request::WriteShm { .. }
         | Request::SealedPushShm { .. }
-        | Request::Purge { .. } => true,
+        | Request::Purge { .. }
+        | Request::TrashDrop { .. } => true,
         Request::Stat
         | Request::List { .. }
         | Request::Read { .. }
