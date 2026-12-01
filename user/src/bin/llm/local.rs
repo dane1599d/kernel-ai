@@ -12,6 +12,9 @@
 //! (the script system prompt, say) is not computed again.
 
 use crate::speed::Speed;
+
+#[path = "pool.rs"]
+pub mod pool;
 use alloc::format;
 use alloc::string::String;
 use infer::Next;
@@ -278,6 +281,8 @@ pub struct Local {
     /// Tokens the last `complete` or script took: its prompt's computed tokens
     /// and its answer's, what an agent's job is charged (F3 slice 2a).
     used: u32,
+    /// Agents' answers kept out of the script slot (F4, [`pool`]).
+    kept: pool::Store,
 }
 
 impl Local {
@@ -308,6 +313,7 @@ impl Local {
             bytes,
             model_id: None,
             used: 0,
+            kept: pool::Store::new(0, None),
         })
     }
 

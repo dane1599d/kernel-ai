@@ -24,6 +24,8 @@ extern crate alloc;
 mod agent;
 #[path = "llm/apps.rs"]
 mod apps;
+#[path = "llm/kept.rs"]
+mod kept;
 #[path = "llm/kvfile.rs"]
 mod kvfile;
 #[path = "llm/local.rs"]
@@ -148,9 +150,9 @@ struct Backends {
     /// The last `health` reply's words before its status, for a `health` that
     /// comes while an agent's job runs (`health_while_job`).
     health_said: Option<String>,
-    /// An agent's `ask` that gave way, and its ticket: it carries on from the
-    /// script slot, which is not warmed again until it is done (F3).
-    partway: Option<(u64, llmproto::local::Partway)>,
+    /// Agents' `ask`s that gave way, by ticket: each carries on from the script
+    /// slot, the pool or the spill region (F3, F4; `kept`).
+    partways: alloc::collections::BTreeMap<u64, llmproto::local::Partway>,
     /// A test boot's `agent_quantum_ms=N` (`agent-preempt`): an agent's job waits
     /// N ms at each step, so the person's line comes in the middle of its answer.
     quantum_ms: u64,
@@ -213,9 +215,15 @@ fn main() -> i32 {
         warming: false,
         jobs: Jobs::new(agentsched::Config::default(), restart.parse().unwrap_or(0)),
         health_said: None,
-        partway: None,
+        partways: Default::default(),
         quantum_ms: arg(&args, "agent_quantum_ms").map_or(0, |ms| ms.parse().unwrap_or(0)),
     };
+    let mib = |name| arg(&args, name).and_then(|mib| mib.parse().ok());
+    kept::set_up(
+        &mut backends,
+        mib("pool_mib").unwrap_or(0),
+        mib("agent_pool_mib"),
+    );
     let mut request = vec![0u8; kabi::MAX_MESSAGE];
     let mut response = vec![0u8; http::MAX_RESPONSE];
     // App rounds the shell starts and comes back for (`llmproto::appjob`).
@@ -239,6 +247,7 @@ fn main() -> i32 {
     };
     loop {
         let mut caller = RecvInfo::default();
+        let (held, tidying) = kept::slot_held(&mut backends);
         let local = match &mut backends.local {
             Some(Ok(local)) => Some(local),
             _ => None,
@@ -246,18 +255,9 @@ fn main() -> i32 {
         // Each slot is warmed on its own while no request waits: the act prefix
         // at first and when history changed, the script prompt at first and after
         // another prompt took the script slot, but not while an agent's answer
-        // that gave way waits in it. A warm-up a request cut short is finished at
-        // the next idle turn. An answer whose job no longer waits (it timed out,
-        // or its agent stopped it) is let go here, before the slot is warmed.
-        if let Some((ticket, _)) = &backends.partway
-            && backends
-                .jobs
-                .job(*ticket)
-                .is_none_or(|job| job.queued.is_none())
-        {
-            backends.partway = None;
-        }
-        let held = backends.partway.is_some();
+        // that gave way waits in it, kept nowhere else. A warm-up a request cut
+        // short is finished at the next idle turn. Answers whose jobs no longer
+        // wait, or kept too long, are let go first (`kept::slot_held`).
         let waiting = match local {
             Some(local) if stale => {
                 let came = warm_act(local, &mut request, &mut caller);
@@ -293,7 +293,9 @@ fn main() -> i32 {
             ),
             came => came,
         };
-        let len = match waiting.map_or_else(|| recv(&mut request, 0, &mut caller), Ok) {
+        // Named spill files left to zero: look again in 1 ms, not 60 s.
+        let wait_ms = if tidying { 1 } else { 0 };
+        let len = match waiting.map_or_else(|| recv(&mut request, wait_ms, &mut caller), Ok) {
             Ok(len) => len.min(request.len()),
             Err(kabi::Error::TimedOut) => continue,
             Err(error) => {

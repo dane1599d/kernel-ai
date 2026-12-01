@@ -43,6 +43,8 @@ updatenet = { path = "../updatenet" }
 kainet = { path = "../kainet", features = ["roots"] }
 netdest = { path = "../netdest" }
 rustls = { version = "=0.23.46", default-features = false }
+# llm wipes its copies of agents' spilled KV (F4). In the tree through kainet; MIT or Apache-2.0.
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 kaituf = { path = "../kaituf" }
 modelchan = { path = "../modelchan" }
 comp-models = { path = "../apps/models" }

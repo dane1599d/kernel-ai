@@ -247,6 +247,32 @@ pub(super) const CASES: &[TestCase] = &[
             "test=agent-preempt llm.agent_quantum_ms=1000",
         )
     },
+    // F4's exit test (`kernel/src/preempt_tests.rs`): no RAM pool and a
+    // `kai-cache` disk, so the agent's answer is spilled as it gives way to the
+    // typed `ask hi`, which takes its slot; it comes back from the spill region
+    // and carries on, never from its prompt, and answers as the host engine alone.
+    TestCase {
+        disk: Some(Fixture::LocalAsk),
+        data: Some(DATA),
+        server: false,
+        keys: &[ASK_HI],
+        expect: &[
+            "agent: a pool of 0 MiB for answers that give way; the spill region found",
+            "agent-spill: goals started an ask",
+            " gave way after ",
+            "answer is kept in the spill region (",
+            "kai> ask hi",
+            "agent-spill: the typed line was answered first; the agent's answer waits",
+            "answer came back from the spill region at token ",
+            "agent: an ask carried on from token ",
+            "agent-spill: the agent's answer equals its answer alone, after the person's line came first",
+        ],
+        forbid: SPILL_FORBID,
+        ..case(
+            "agent-spill",
+            "test=agent-spill llm.agent_quantum_ms=1000 llm.agent_pool_mib=0",
+        )
+    },
     // L5's exit test: the model on the disk writes the script for a plain-English
     // request, and the shell checks it, with no server. xtask adds the shell's
     // reply, worked out on the host, as an exact line.
@@ -386,4 +412,22 @@ const PREEMPT_FORBID: &[&str] = &[
     "supervision: supervisor died",
     super::ROOM_WARNING,
     " gave way after 0 tokens",
+];
+
+/// [`PREEMPT_FORBID`], and `agent-spill`'s answer kept or brought back any way
+/// but from the spill region.
+const SPILL_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    super::ROOM_WARNING,
+    " gave way after 0 tokens",
+    "started again from its prompt",
+    "answer was not kept in ",
+    " was refused (",
+    " was not there",
+    "is kept in the pool",
+    "could not be scrubbed",
 ];

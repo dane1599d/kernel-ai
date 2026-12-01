@@ -59,11 +59,17 @@ impl Partway {
 
     /// The answer so far, as one the model did not end: what a stop for time
     /// gives, as `reply` stopped then would.
-    pub fn cut_off(self) -> Completion {
-        Completion {
-            text: String::from_utf8_lossy(&self.bytes).into_owned(),
-            cut_off: true,
-        }
+    pub fn cut_off(mut self) -> Completion {
+        let bytes = core::mem::take(&mut self.bytes);
+        done(bytes, Ending::MaxTokens)
+    }
+}
+
+/// The answer so far is the agent's words: wiped when it is let go (F4,
+/// forgetting really forgets).
+impl Drop for Partway {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.bytes);
     }
 }
 
@@ -98,12 +104,14 @@ pub fn complete_from(
     };
     let held = from.filter(|partway| partway.held_by(engine, request));
     let (reply, mut bytes, before) = match held {
-        Some(Partway {
-            pending: Some(pending),
-            bytes,
-            made,
-            ..
-        }) => {
+        Some(
+            mut partway @ Partway {
+                pending: Some(pending),
+                made,
+                ..
+            },
+        ) => {
+            let bytes = core::mem::take(&mut partway.bytes);
             let left = max.saturating_sub(made);
             match engine.continue_reply(pending, left, &mut Sampler::greedy(), &mut step) {
                 Ok(reply) => (reply, bytes, Some(made)),
@@ -135,13 +143,20 @@ pub fn complete_from(
     })
 }
 
-fn done(bytes: Vec<u8>, ending: Ending) -> Completion {
-    Completion {
+/// The answer in `bytes`, which are wiped once it is made.
+fn done(mut bytes: Vec<u8>, ending: Ending) -> Completion {
+    let answer = Completion {
         text: String::from_utf8_lossy(&bytes).into_owned(),
         cut_off: ending != Ending::EndToken,
-    }
+    };
+    zeroize::Zeroize::zeroize(&mut bytes);
+    answer
 }
 
 #[cfg(test)]
 #[path = "partway_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "kept_tests.rs"]
+mod kept_tests;

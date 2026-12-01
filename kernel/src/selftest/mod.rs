@@ -171,6 +171,9 @@ pub enum SelfTest {
     /// F3: the person's line preempts a background agent's answer on the
     /// model on the disk, and the agent's answer is its answer alone.
     AgentPreempt,
+    /// F4: with no RAM pool, a preempted agent's answer is spilled to
+    /// `kai-cache`, comes back from there, and is its answer alone.
+    AgentSpill,
     /// L5: the model on the disk writes a script the shell checks, with no server.
     LocalScript,
     /// S02-2: Enter to the busy sign and to done, with the model on the disk.
