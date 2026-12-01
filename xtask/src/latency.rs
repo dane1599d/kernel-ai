@@ -39,6 +39,19 @@ const LEAST: Duration = Duration::from_secs(1_800);
 const USAGE: &str = "usage: cargo xtask latency --local ID [--store DIR] [--agents N] \
                      [--accel kvm] [--cpus N] [--timeout SECS]";
 
+/// Guest memory for the latency boot with a model disk needing `model_mib`
+/// (`kabi::model::guest_mib`), and `--mem`'s `asked`: what every boot case with a
+/// model disk gets (`cases::with_case_room`), the case floor under the model's
+/// share. `guest_mib` alone is the 512 MiB base under it, which the boot's own
+/// modules have outgrown beside the kernel's reserve for the services: run
+/// 46661869904 had 3830 MiB free on 4160 MiB for a model of 2382 MiB and a
+/// reserve of 1481 MiB, and the model was refused (S13-1, 2026-12-01).
+fn memory_mib(model_mib: u64, asked: Option<u64>) -> u64 {
+    asked
+        .unwrap_or(0)
+        .max(crate::cases::with_case_room(model_mib))
+}
+
 /// The kernel's command line, and the line that says the agents run, for
 /// `agents` background agents (0 is S02-2's baseline).
 fn latency_case(agents: &str) -> Result<(&'static str, &'static [&'static str]), String> {
@@ -92,7 +105,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let cmdline = format!("{} {}", latency.cmdline, disk.cmdline());
     let firmware = booter.prepare(&cmdline)?;
     let monitor = crate::qemu::free_port()?;
-    let sizing = crate::qemu::run_sizing(booter.accel, booter.options.sizing, true);
+    let mut sizing = crate::qemu::run_sizing(booter.accel, booter.options.sizing, true);
+    sizing.mem_mib = Some(memory_mib(disk.memory_mib(), sizing.mem_mib));
     let mut qemu_args = crate::qemu::args(&firmware, booter.accel, true, Some(&disk), sizing);
     // A fresh GPT data disk with an empty kai-cache, kept for the second boot.
     let data = crate::blklog::Data {
@@ -145,6 +159,26 @@ mod tests {
                 .all(|r| !r.contains("switch") || r.contains("round robin"))
         );
         assert!(keys("Upper").is_err());
+    }
+
+    /// Run 46661869904's own numbers: the boot took 330 MiB of 4160 before the
+    /// model's check (3830 free), which needs the model's 2382 MiB and 1481 MiB
+    /// for the services. `guest_mib` alone is 33 MiB short; the case floor fits,
+    /// with room for the boot to grow, and `--mem` may ask for more.
+    #[test]
+    fn the_boot_has_room_for_the_model_and_the_services() {
+        let model = crate::disk::memory_mib_for(2_497_281_120);
+        assert_eq!(model, 4160);
+        let (boot, needed, reserve) = (4160 - 3830, 2382, 1481);
+        assert!(
+            model - boot < needed + reserve,
+            "guest_mib alone was refused"
+        );
+        let vm = memory_mib(model, None);
+        assert!(vm - boot >= needed + reserve + 256, "{vm} MiB");
+        assert_eq!(vm, crate::cases::with_case_room(model));
+        assert_eq!(memory_mib(model, Some(8192)), 8192);
+        assert_eq!(memory_mib(model, Some(1024)), vm);
     }
 
     #[test]
