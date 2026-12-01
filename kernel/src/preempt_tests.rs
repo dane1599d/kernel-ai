@@ -180,6 +180,9 @@ pub fn check_classes(cmdline: &str) -> Result<(), &'static str> {
     }
     wait(WAIT_MS, || ipc::server_of("llm").is_some() && llm::warm())
         .map_err(|_| "agent-classes: llm did not come up warm")?;
+    // The model's health line, which xtask looks for on every model disk's boot.
+    let health = llm::health().map_err(|_| "agent-classes: llm's health failed")?;
+    log!("agent-classes: health: {health}");
     let index = start_ask(INDEX)?;
     log!("agent-classes: index started an ask");
     threads::sleep_ms(UNDER_WAY_MS);
