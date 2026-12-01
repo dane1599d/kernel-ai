@@ -578,7 +578,7 @@ impl Host for System {
     }
 
     fn memory_trash_list(&self) -> Result<Vec<shellcore::MemoryTrashed>, String> {
-        self.state.memory().trash_list(self.own_action())
+        self.state.memory().trash_list()
     }
 
     /// Outside any action, as `TrashDrop` must be: while the line's is open
@@ -698,13 +698,5 @@ impl Host for System {
         )
         .map_err(|error| alloc::format!("llm service: {error:?}"))?;
         query::decode_reply(&reply[..len.min(reply.len())])
-    }
-}
-
-impl System {
-    /// An action of its own for reading `fs`'s clock, or `None` while the
-    /// line's is open: the reading waits for the next sweep.
-    fn own_action(&self) -> Option<u64> {
-        (!self.files.is_open()).then(|| self.files.next_action())
     }
 }

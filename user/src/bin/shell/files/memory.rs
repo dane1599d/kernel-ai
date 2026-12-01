@@ -16,8 +16,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use fsproto::{How, Reply, Request, TrashItem};
 use kabi::handle::{Handle, Rights};
-use shellcore::{HIGH_WATER, MemoryOp, MemoryTrashed};
-use user::sys;
+use shellcore::{MemoryOp, MemoryTrashed};
 
 /// The shell's own `kai-fs 1` exchange, for `fsproto::file`'s helpers.
 struct Shell;
@@ -34,15 +33,10 @@ impl fsproto::file::Link for Shell {
     }
 }
 
-/// How long a reading of `fs`'s clock is used before it is read again.
-const CLOCK_EVERY_NS: u64 = 60 * 1_000_000_000;
-
 /// The `memory` volume's root, asked for once on `/system/state`.
 pub struct MemoryVol {
     state: Option<Handle>,
     root: Cell<Option<Handle>>,
-    /// `fs`'s clock as last read, and when (the shell's uptime) it was.
-    clock: Cell<Option<(u64, u64)>>,
 }
 
 impl MemoryVol {
@@ -51,7 +45,6 @@ impl MemoryVol {
         Self {
             state,
             root: Cell::new(None),
-            clock: Cell::new(None),
         }
     }
 
@@ -106,7 +99,7 @@ impl MemoryVol {
         action: u64,
     ) -> Result<Vec<Option<u64>>, String> {
         let root = self.root()?;
-        let items = self.items()?;
+        let (items, _) = self.items()?;
         let mut restores = Vec::new();
         for op in ops {
             let MemoryOp::Restore(trash) = *op else {
@@ -153,7 +146,7 @@ impl MemoryVol {
             Ok(())
         })?;
         // Committed: a trash that cannot be read now leaves the change made.
-        let items = self.items().unwrap_or_default();
+        let (items, _) = self.items().unwrap_or_default();
         Ok(ops
             .iter()
             .filter_map(|op| match *op {
@@ -183,15 +176,10 @@ impl MemoryVol {
     }
 
     /// The trash, oldest first, with each item's age on `fs`'s clock alone
-    /// (r204 item 7): its `deleted` against [`MemoryVol::fs_now`]. `action`
-    /// is the action a reading of the clock may take.
-    pub fn trash_list(&self, action: Option<u64>) -> Result<Vec<MemoryTrashed>, String> {
-        let items = self.items()?;
-        let latest = items.iter().map(|item| item.deleted).max().unwrap_or(0);
-        let now = match items.is_empty() {
-            true => 0,
-            false => self.fs_now(action).unwrap_or(0).max(latest),
-        };
+    /// (r204 item 7): `TrashList`'s `now` less the item's `deleted`, both
+    /// `fs`'s, whatever the wall clock says.
+    pub fn trash_list(&self) -> Result<Vec<MemoryTrashed>, String> {
+        let (items, now) = self.items()?;
         Ok(items
             .into_iter()
             .filter(|item| item.kind == fsproto::Kind::File)
@@ -203,56 +191,26 @@ impl MemoryVol {
             .collect())
     }
 
-    /// `fs`'s clock, which `TrashItem::deleted` is on: until `kai-fs` tells
-    /// it, the time `fs` stamps on [`HIGH_WATER`] when the shell writes it
-    /// again with its own bytes, at most once a minute (a reading is used
-    /// that long, so an age is at most a minute short, never long). `None`
-    /// with no high-water file, or no `action` to write it in.
-    fn fs_now(&self, action: Option<u64>) -> Option<u64> {
-        let uptime = sys::time_ns();
-        if let Some((now, at)) = self.clock.get()
-            && uptime.saturating_sub(at) < CLOCK_EVERY_NS
-        {
-            return Some(now);
-        }
-        let root = self.root().ok()?;
-        let file = open(root, HIGH_WATER, How::Existing, Rights::READ).ok()?;
-        let text = read_all(file);
-        close(file);
-        let text = text.ok()?;
-        self.changed(root, action?, || put(root, HIGH_WATER, &text))
-            .ok()?;
-        let request = Request::Open {
-            path: HIGH_WATER.into(),
-            rights: Rights::READ.bits(),
-            how: How::Existing,
-        };
-        let now = match ask(root, request).ok()? {
-            (Reply::Opened(stat, _), Some(file)) => {
-                close(file);
-                stat.mtime
-            }
-            _ => return None,
-        };
-        self.clock.set(Some((now, uptime)));
-        Some(now)
-    }
-
-    /// Every item in the root's trash, oldest first, path without its `/`.
-    fn items(&self) -> Result<Vec<TrashItem>, String> {
+    /// Every item in the root's trash, oldest first, path without its `/`,
+    /// and `fs`'s clock as the last page gave it.
+    fn items(&self) -> Result<(Vec<TrashItem>, u64), String> {
         let root = self.root()?;
         let mut items: Vec<TrashItem> = Vec::new();
         let mut after = None;
         loop {
             match ask(root, Request::TrashList { after })?.0 {
-                Reply::Trash { items: page, more } => {
+                Reply::Trash {
+                    items: page,
+                    more,
+                    now,
+                } => {
                     after = page.last().map(|item| item.id);
                     items.extend(page.into_iter().map(|mut item| {
                         item.path = String::from(item.path.trim_start_matches('/'));
                         item
                     }));
                     if !more || after.is_none() {
-                        return Ok(items);
+                        return Ok((items, now));
                     }
                 }
                 other => return Err(unexpected(&other)),
