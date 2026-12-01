@@ -13,7 +13,8 @@
 //! [`SPILL_BLOCK`], which a disk of 512-byte sectors and one of 4 KiB blocks
 //! both take whole, and every call moves up to `KV_IO_BYTES`, one request to
 //! the disk (S13-1 measured it 28-30% faster than 64 KiB). Opening the store
-//! zeroes any file a run of llm before this one left (`infer::kvstore`).
+//! names any file a run of llm before this one left, and idle turns zero them
+//! (`infer::kvstore`, `KvStore::tidy`).
 
 use super::{Local, SLOTS};
 use agentsched::Place;
@@ -98,6 +99,13 @@ impl Region for Spill {
             self.last = Some((at + (bytes.len() - block) as u64, tail.to_vec()));
         }
         sent
+    }
+
+    /// Wipes the copy of the last block, however the spill or zeroing ended.
+    fn wipe_kept(&mut self) {
+        if let Some((_, mut block)) = self.last.take() {
+            block.zeroize();
+        }
     }
 
     /// The kernel flushes with a write: the last block goes again, flushed,
@@ -196,9 +204,14 @@ impl Local {
         self.kept.scrub_failures()
     }
 
-    /// One idle turn's zeroing of named files: at most `budget` bytes.
-    pub fn tidy(&mut self, budget: u64) -> bool {
+    /// One step of zeroing named files: at most `budget` bytes.
+    pub fn tidy(&mut self, budget: u64) -> infer::kvstore::Tidy {
         self.kept.tidy(budget)
+    }
+
+    /// Named files it cannot zero.
+    pub fn unzeroable(&self) -> usize {
+        self.kept.unzeroable()
     }
 }
 

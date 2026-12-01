@@ -46,7 +46,8 @@ pub enum Place {
 /// Raw bytes a spill file goes to: the `kai-cache` region in the OS, a buffer
 /// in the tests. Each call is whole or fails, and moves whole blocks at a
 /// block's offset: the store aligns every file to [`Region::block`] and pads
-/// its last block. Its start holds the table of its files ([`table_room`]).
+/// its last block. Its start holds two copies of the table of its files
+/// ([`table_room`] each; files start at [`first_file`]).
 pub trait Region {
     /// The bytes every offset and length is a multiple of: the disk's block.
     fn block(&self) -> u64 {
@@ -62,6 +63,23 @@ pub trait Region {
     fn write_at(&mut self, at: u64, bytes: &[u8]) -> bool;
     /// Makes what was written durable.
     fn flush(&mut self) -> bool;
+    /// Wipes any copy of written bytes it keeps (a block kept to write again
+    /// with the flush): called as every spill and every zeroing ends, however
+    /// it ends.
+    fn wipe_kept(&mut self) {}
+}
+
+/// What one idle turn's zeroing came to ([`KvStore::tidy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tidy {
+    /// No file is left to zero.
+    Clean,
+    /// A step was zeroed, and files are left: tidy again soon.
+    More,
+    /// A file's zeros failed: it went to the back, to be tried again later.
+    Failed,
+    /// The table cannot be read: nothing is zeroed or spilled until it can.
+    Unread,
 }
 
 /// Why a state was not kept where it was sent.

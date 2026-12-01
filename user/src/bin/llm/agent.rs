@@ -207,6 +207,9 @@ pub(super) fn run_agent_job(
         Err(error) => format!("err {}", printable(&error, MAX_ERROR_CHARS, 1)),
     });
     backends.jobs.ran(ticket, used, now(), reply);
+    // Let go now, before the request that stopped the job is served, so the
+    // run and that request are never one stretch between two let-goes.
+    crate::kept::sweep(backends);
     came
 }
 

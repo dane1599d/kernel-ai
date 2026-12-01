@@ -22,7 +22,7 @@
 //! failure is counted ([`KvStore::scrub_failures`]) for the caller to say.
 
 use super::table::{self, Table, first_file, table_room};
-use super::{Extent, KvStore, Region, Unkept};
+use super::{Extent, KvStore, Region, Tidy, Unkept};
 use crate::chat::{Engine, Turn};
 use crate::segments::{Key, Refused};
 use alloc::vec;
@@ -48,7 +48,11 @@ impl<R: Region> KvStore<R> {
             return;
         }
         let (block, size) = (region.block(), region.size());
-        let Table { seq, files } = table::newest(&a, &b).unwrap_or(Table {
+        // Both copies ours and neither whole: what they named is unknown.
+        let Ok(table) = table::read(&a, &b) else {
+            return;
+        };
+        let Table { seq, files } = table.unwrap_or(Table {
             seq: 0,
             files: Vec::new(),
         });
@@ -80,7 +84,9 @@ impl<R: Region> KvStore<R> {
             .chain(&self.odd)
             .copied()
             .collect();
-        let seq = self.seq + 1;
+        let Some(seq) = self.seq.checked_add(1) else {
+            return false;
+        };
         let Some(copy) = table::encode(seq, &files, room as usize) else {
             return false;
         };
@@ -97,38 +103,41 @@ impl<R: Region> KvStore<R> {
         let zeros = vec![0u8; step];
         let end = at + len;
         let mut next = at;
-        while next < end {
+        let mut ok = true;
+        while ok && next < end {
             let len = (end - next).min(step as u64) as usize;
-            if !region.write_at(next, &zeros[..len]) {
-                return false;
-            }
+            ok = region.write_at(next, &zeros[..len]);
             next += len as u64;
         }
-        region.flush()
+        let ok = ok && region.flush();
+        region.wipe_kept();
+        ok
     }
 
-    /// One idle turn's share of the zeroing: at most `budget` bytes of the
-    /// files left to zero, from the first; a file whose zeros all took leaves
-    /// the table. Reads the table first, if it could not be read before.
-    /// Whether none is left.
-    pub fn tidy(&mut self, budget: u64) -> bool {
+    /// One step of the zeroing: at most `budget` bytes of the files left to
+    /// zero, from the first; a file whose zeros all took leaves the table. A
+    /// file whose zeros fail goes to the back, so one that never takes does
+    /// not hold the others up. Reads the table first, if it could not be read
+    /// before.
+    pub fn tidy(&mut self, budget: u64) -> Tidy {
         if !self.table_read {
             self.open_region();
             if !self.table_read {
-                return false;
+                return Tidy::Unread;
             }
         }
         let Some(first) = self.dirty.first().copied() else {
-            return true;
+            return Tidy::Clean;
         };
         let Some(region) = self.region.as_mut() else {
-            return true;
+            return Tidy::Clean;
         };
         let block = region.block();
         let len = first.room.min(budget.max(block) / block * block);
         if !Self::zero(region, first.at, len) {
             self.failures += 1;
-            return false;
+            self.dirty.rotate_left(1);
+            return Tidy::Failed;
         }
         // What is zero need not be named: the rest of the file is.
         self.dirty[0] = Extent {
@@ -139,7 +148,20 @@ impl<R: Region> KvStore<R> {
             self.dirty.remove(0);
             self.write_table();
         }
-        self.dirty.is_empty()
+        match self.dirty.is_empty() {
+            true => Tidy::Clean,
+            false => Tidy::More,
+        }
+    }
+
+    /// Whether the region's table has been read (or there is no region).
+    pub fn table_read(&self) -> bool {
+        self.table_read || self.region.is_none()
+    }
+
+    /// Named files it cannot zero (not whole blocks, past the probed end).
+    pub fn unzeroable(&self) -> usize {
+        self.odd.len()
     }
 
     /// Forgets whatever is kept for `request`, so that it is really gone: a
@@ -260,6 +282,7 @@ impl<R: Region> KvStore<R> {
         pending.resize(pending.len().div_ceil(block as usize) * block as usize, 0);
         let ok = wrote && (pending.is_empty() || put(&pending, region)) && region.flush();
         let ok = ok && next == end;
+        region.wipe_kept();
         debug_assert_eq!(pending.capacity(), capacity, "the staging buffer grew");
         pending.zeroize();
         if !ok {
@@ -282,14 +305,20 @@ impl<R: Region> KvStore<R> {
             .copied()
             .collect();
         taken.sort_by_key(|e| e.at);
-        let mut at = first_file(region.block());
+        let block = region.block();
+        let mut at = first_file(block);
+        // Every gap is inside the region and starts on a block: a named file
+        // may be anywhere, the probed end too.
+        let fits = |at: u64, end: u64| end.min(size).saturating_sub(at) >= len;
         for e in taken {
-            if e.at.saturating_sub(at) >= len {
+            if fits(at, e.at) {
                 return Some(at);
             }
-            at = at.max(e.at.saturating_add(e.room));
+            at = at
+                .max(e.at.saturating_add(e.room))
+                .checked_next_multiple_of(block)?;
         }
-        (size.saturating_sub(at) >= len).then_some(at)
+        fits(at, size).then_some(at)
     }
 
     /// Files whose zeros have not taken yet, and named files it cannot zero:

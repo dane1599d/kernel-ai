@@ -21,6 +21,8 @@ use crate::agent::{now, question};
 use crate::local::Local;
 use agentsched::Place;
 use agentsched::jobs::Park;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use infer::kvstore::Tidy;
 use llmproto::chat;
 use llmproto::local::Partway;
 use user::{println, sys};
@@ -41,12 +43,17 @@ pub(super) fn set_up(backends: &mut Backends, granted: u64, test: Option<u64>) {
     };
     let bytes = mib.min(infer::kvstore::MAX_POOL_BYTES >> 20) << 20;
     let spills = local.set_pool(bytes);
-    // What an llm before this one left in the region is zeroed on idle turns.
-    if local.unscrubbed() > 0 {
+    // What an llm before this one left in the region is zeroed on idle turns;
+    // a file it cannot zero stays named.
+    let (named, odd) = (local.unscrubbed(), local.unzeroable());
+    if named > odd {
         println!(
             "agent: {} spill files a run before this one left are zeroed on idle turns",
-            local.unscrubbed()
+            named - odd
         );
+    }
+    if odd > 0 {
+        println!("agent: {odd} spill files named in the table cannot be zeroed; they stay named");
     }
     backends.jobs.set_pool_bytes(bytes);
     backends.jobs.set_spill(spills);
@@ -83,7 +90,7 @@ pub(super) fn resume(
     // A kept copy is let go, scrubbed, however it carries on: brought back
     // (the store let it go as it read it), from its slot, or not at all.
     if kept.is_some() {
-        let_go(local, ticket);
+        local.let_go(ticket);
     }
     said_scrubs(local, ticket, failures);
     backends.jobs.off_model(ms_since(began));
@@ -165,7 +172,7 @@ pub(super) fn keep(backends: &mut Backends, ticket: u64, badge: u64, partway: Pa
     let began = sys::time_ns();
     let bytes = local.slot_bytes();
     loop {
-        match backends.jobs.park(ticket, bytes) {
+        match backends.jobs.park(ticket, bytes, at) {
             Park::Demote { ticket: other, to } => {
                 let to = match local.demote(other, to) {
                     Ok(()) => to,
@@ -256,20 +263,22 @@ fn said_scrubs(local: &Local, ticket: u64, failures: u64) {
     }
 }
 
-/// Bytes of named files zeroed on each turn of llm's loop: about 16 calls of
-/// `KV_IO_BYTES`, tens of milliseconds, so the person's request is not held.
+/// Bytes of named files zeroed a step: 16 calls of `KV_IO_BYTES`, tens of
+/// milliseconds, so the person's request waits at most a step. With a 1 ms
+/// look between steps, a full 384 MiB region takes 48 steps, a few seconds.
 const TIDY_BYTES: u64 = 8 << 20;
 
 fn ms_since(began: u64) -> u64 {
     sys::time_ns().saturating_sub(began) / 1_000_000
 }
 
-/// At every turn of llm's loop, before the script slot is warmed: lets go,
-/// scrubbed, the states whose jobs ended or that were kept too long, and any
-/// the store holds for a job no longer kept; drops the answers whose jobs no
-/// longer wait or that are past 10 minutes; and says whether the slot holds an
-/// answer kept nowhere else, which warming it would lose.
-pub(super) fn slot_held(backends: &mut Backends) -> bool {
+/// Lets go, scrubbed, the states whose jobs ended or that were kept too long,
+/// and any the store holds for a job no longer kept, and drops the answers
+/// whose jobs no longer wait or that are past their time. At every turn's
+/// start ([`slot_held`]) and as an agent's run ends, before the request that
+/// stopped it is served, so no stretch between two holds both
+/// (`agentsched::jobs::TURN_MS`).
+pub(super) fn sweep(backends: &mut Backends) {
     let at = now().ms;
     let gone = backends.jobs.let_go(at);
     if let Some(Ok(local)) = &mut backends.local {
@@ -281,28 +290,69 @@ pub(super) fn slot_held(backends: &mut Backends) -> bool {
                 let_go(local, ticket);
             }
         }
-        let failures = local.scrub_failures();
-        local.tidy(TIDY_BYTES);
-        if local.scrub_failures() > failures {
-            println!(
-                "agent: a spill file named in the table could not be scrubbed; it is tried again"
-            );
-        }
     }
     let jobs = &backends.jobs;
     backends.partways.retain(|ticket, _| {
         let expired = jobs.expired(*ticket, at);
         if expired && jobs.waits(*ticket) {
-            println!(
-                "agent: job {ticket}'s answer was kept its 7 minutes; it starts again from its prompt"
-            );
+            println!("agent: job {ticket}'s answer was kept its 7 minutes; it starts again from its prompt");
         }
         jobs.waits(*ticket) && !expired
     });
-    backends
+}
+
+/// When the last zeroing failure was said, in ms of llm's clock plus one.
+static SAID_FAILED: AtomicU64 = AtomicU64::new(0);
+/// Whether an unreadable table was said.
+static SAID_UNREAD: AtomicBool = AtomicBool::new(false);
+/// A zeroing failure is said at most this often.
+const SAY_EVERY_MS: u64 = 600_000;
+
+/// At every turn of llm's loop, before the script slot is warmed: [`sweep`],
+/// then a step of zeroing named files. Says whether the slot holds an answer
+/// kept nowhere else, which warming it would lose, and whether files are left
+/// to zero, so the loop comes back in a millisecond rather than a minute.
+pub(super) fn slot_held(backends: &mut Backends) -> (bool, bool) {
+    sweep(backends);
+    let mut tidying = false;
+    if let Some(Ok(local)) = &mut backends.local {
+        tidying = tidy(local);
+    }
+    let jobs = &backends.jobs;
+    let held = backends
         .partways
         .keys()
-        .any(|ticket| jobs.kept_at(*ticket).is_none())
+        .any(|ticket| jobs.kept_at(*ticket).is_none());
+    (held, tidying)
+}
+
+/// A step of zeroing named files: whether more are left that it can zero now.
+/// A failure is said at most every 10 minutes, an unreadable table once.
+fn tidy(local: &mut Local) -> bool {
+    match local.tidy(TIDY_BYTES) {
+        Tidy::More => true,
+        Tidy::Clean => false,
+        Tidy::Failed => {
+            let at = now().ms + 1;
+            let last = SAID_FAILED.load(Ordering::Relaxed);
+            if last == 0 || at.saturating_sub(last) >= SAY_EVERY_MS {
+                SAID_FAILED.store(at, Ordering::Relaxed);
+                println!(
+                    "agent: a spill file named in the table could not be scrubbed; it is tried again ({} left)",
+                    local.unscrubbed()
+                );
+            }
+            false
+        }
+        Tidy::Unread => {
+            if !SAID_UNREAD.swap(true, Ordering::Relaxed) {
+                println!(
+                    "agent: the spill region's table cannot be read; nothing spills until it can"
+                );
+            }
+            false
+        }
+    }
 }
 
 fn words(place: Place) -> &'static str {

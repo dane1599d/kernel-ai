@@ -247,7 +247,7 @@ fn main() -> i32 {
     };
     loop {
         let mut caller = RecvInfo::default();
-        let held = kept::slot_held(&mut backends);
+        let (held, tidying) = kept::slot_held(&mut backends);
         let local = match &mut backends.local {
             Some(Ok(local)) => Some(local),
             _ => None,
@@ -293,7 +293,9 @@ fn main() -> i32 {
             ),
             came => came,
         };
-        let len = match waiting.map_or_else(|| recv(&mut request, 0, &mut caller), Ok) {
+        // Named spill files left to zero: look again in 1 ms, not 60 s.
+        let wait_ms = if tidying { 1 } else { 0 };
+        let len = match waiting.map_or_else(|| recv(&mut request, wait_ms, &mut caller), Ok) {
             Ok(len) => len.min(request.len()),
             Err(kabi::Error::TimedOut) => continue,
             Err(error) => {

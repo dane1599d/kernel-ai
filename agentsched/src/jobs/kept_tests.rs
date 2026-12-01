@@ -40,7 +40,7 @@ fn stop(jobs: &mut Jobs, badge: u64, ticket: u64) {
 fn park(jobs: &mut Jobs, ticket: u64, mib: u64, now_ms: u64) -> Vec<(u64, Place)> {
     let mut moves = Vec::new();
     loop {
-        match jobs.park(ticket, mib * MIB) {
+        match jobs.park(ticket, mib * MIB, now_ms) {
             Park::Demote { ticket: other, to } => {
                 let bytes = jobs.kept.get(&other).map_or(0, |k| k.bytes);
                 jobs.kept(other, to, bytes, now_ms);
@@ -72,11 +72,11 @@ fn a_state_goes_to_the_pool_then_spills_then_is_dropped() {
     // No pool at all: every state spills; no spill either: it is dropped.
     let mut none = self::jobs(0);
     let c = start(&mut none, GOALS);
-    assert_eq!(none.park(c, MIB), Park::To(Place::Spill));
+    assert_eq!(none.park(c, MIB, none.now_ms), Park::To(Place::Spill));
     none.set_spill(false);
-    assert_eq!(none.park(c, MIB), Park::To(Place::Cold));
+    assert_eq!(none.park(c, MIB, none.now_ms), Park::To(Place::Cold));
     // Nothing computed is nothing to keep.
-    assert_eq!(none.park(c, 0), Park::To(Place::Cold));
+    assert_eq!(none.park(c, 0, none.now_ms), Park::To(Place::Cold));
 }
 
 /// An idle holder's snapshot is demoted first, then the lowest class; a
@@ -104,7 +104,10 @@ fn idle_holders_then_the_lowest_class_give_way() {
     );
     // The index class's state finds no lower snapshot to push out.
     let low = start(&mut jobs, INDEX);
-    assert_eq!(jobs.park(low, 40 * MIB), Park::To(Place::Spill));
+    assert_eq!(
+        jobs.park(low, 40 * MIB, jobs.now_ms),
+        Park::To(Place::Spill)
+    );
 }
 
 /// An agent over its pool share spills its own state, even with room in the
@@ -125,8 +128,8 @@ fn an_agent_over_its_share_spills_its_own() {
     let a = start(&mut jobs, GOALS);
     let b = start(&mut jobs, GOALS);
     assert_eq!(park(&mut jobs, a, 50, 0), [(a, Place::Ram)]);
-    assert_eq!(jobs.park(b, 20 * MIB), Park::To(Place::Spill));
-    assert_eq!(jobs.park(b, 14 * MIB), Park::To(Place::Ram));
+    assert_eq!(jobs.park(b, 20 * MIB, jobs.now_ms), Park::To(Place::Spill));
+    assert_eq!(jobs.park(b, 14 * MIB, jobs.now_ms), Park::To(Place::Ram));
 }
 
 /// Forgetting really forgets: a state goes when its job ends however it ends,
@@ -149,7 +152,7 @@ fn a_state_is_let_go_when_its_job_ends_or_after_ten_minutes() {
     gone.sort_by_key(|(ticket, _)| *ticket);
     assert_eq!(gone, [(done, Place::Ram), (stopped, Place::Ram)]);
     // A job that ended keeps nothing new.
-    assert_eq!(jobs.park(done, MIB), Park::To(Place::Cold));
+    assert_eq!(jobs.park(done, MIB, jobs.now_ms), Park::To(Place::Cold));
     // Restored at 5 min and kept again: still 10 minutes from the first time.
     assert_eq!(jobs.unkeep(waits), Some(Place::Ram));
     park(&mut jobs, waits, 1, 300_000);
@@ -197,7 +200,7 @@ fn a_dead_jobs_snapshot_is_let_go_not_spilled() {
     park(&mut jobs, live, 40, 1);
     stop(&mut jobs, GOALS, dead);
     assert_eq!(
-        jobs.park(coming, 40 * MIB),
+        jobs.park(coming, 40 * MIB, jobs.now_ms),
         Park::Demote {
             ticket: live,
             to: Place::Spill
@@ -226,7 +229,6 @@ fn time_off_the_model_is_not_run_time() {
 /// make room in the pool.
 #[test]
 fn an_expired_state_is_dropped_never_spilled() {
-    const { assert!(KEEP_MS + TURN_MS == KEPT_MS && TURN_MS > crate::REQUEST_MS) };
     let mut jobs = jobs(100);
     let old = start(&mut jobs, GOALS);
     let new = start(&mut jobs, GOALS);
@@ -234,12 +236,26 @@ fn an_expired_state_is_dropped_never_spilled() {
     jobs.gave_way(new, KEEP_MS);
     jobs.now_ms = KEEP_MS;
     assert_eq!(
-        jobs.park(new, 60 * MIB),
+        jobs.park(new, 60 * MIB, jobs.now_ms),
         Park::Demote {
             ticket: old,
             to: Place::Cold
         }
     );
     jobs.gave_way(old, 0);
-    assert_eq!(jobs.park(old, MIB), Park::To(Place::Cold));
+    assert_eq!(jobs.park(old, MIB, jobs.now_ms), Park::To(Place::Cold));
+}
+
+/// park reads the caller's clock, not the one the job's run began on: a state
+/// resumed just before KEEP_MS that gives way after it is dropped, not kept.
+#[test]
+fn park_reads_the_clock_it_is_given() {
+    let mut jobs = jobs(512);
+    let t = start(&mut jobs, GOALS);
+    jobs.gave_way(t, 0);
+    let at = |ms| Now { ms, day: 1 };
+    assert_eq!(jobs.next_job(at(KEEP_MS - 1_000)).map(|(t, _)| t), Some(t));
+    // The run began before KEEP_MS; it gives way after.
+    assert_eq!(jobs.park(t, MIB, KEEP_MS - 1_000), Park::To(Place::Ram));
+    assert_eq!(jobs.park(t, MIB, KEEP_MS + 5_000), Park::To(Place::Cold));
 }

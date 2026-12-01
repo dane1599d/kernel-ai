@@ -25,10 +25,14 @@ use alloc::vec::Vec;
 
 /// The longest a state is kept: 10 minutes, `kaimem::FORGET_UNDO_NS`.
 pub const KEPT_MS: u64 = 600_000;
-/// The longest turn of llm's loop, between two let-goes: an agent's run, cut at
-/// its 120 s ([`crate::REQUEST_MS`]), or one of the person's requests, at most
-/// two of the shell's 70 s rounds; with room.
+/// The longest stretch of llm's loop between two let-goes. llm lets go at
+/// every turn's start and again as an agent's run ends, before the request
+/// that stopped it is served, so a stretch holds one agent's run (its 120 s,
+/// [`crate::REQUEST_MS`], with its state's moves of a few seconds) or one of
+/// the person's requests (at most two of the shell's 70 s rounds), never both;
+/// with room.
 pub const TURN_MS: u64 = 180_000;
+const _: () = assert!(KEEP_MS + TURN_MS == KEPT_MS && TURN_MS > crate::REQUEST_MS + 30_000);
 /// How long an answer may carry on after it first gave way: [`KEPT_MS`] less
 /// a turn, so that, let go at the turn after it expires, no state is kept
 /// [`KEPT_MS`].
@@ -66,20 +70,21 @@ impl Jobs {
         self.spill = spill;
     }
 
-    /// Where job `ticket`'s state of `bytes` goes as it leaves its slot. A job
-    /// that no longer waits keeps nothing.
-    pub fn park(&self, ticket: u64, bytes: u64) -> Park {
+    /// Where job `ticket`'s state of `bytes` goes as it leaves its slot at
+    /// `now_ms`, the caller's clock. A job that no longer waits keeps nothing,
+    /// nor one past its time.
+    pub fn park(&self, ticket: u64, bytes: u64, now_ms: u64) -> Park {
         let Some(job) = self.jobs.get(&ticket).filter(|job| job.queued.is_some()) else {
             return Park::To(Place::Cold);
         };
-        if bytes == 0 || self.expired(ticket, self.now_ms) {
+        if bytes == 0 || self.expired(ticket, now_ms) {
             return Park::To(Place::Cold);
         }
         // A snapshot past its time is dropped to make room, never spilled.
         if let Some(old) = self
             .kept
             .iter()
-            .find(|(t, k)| k.place == Place::Ram && self.expired(**t, self.now_ms))
+            .find(|(t, k)| k.place == Place::Ram && self.expired(**t, now_ms))
             .map(|(t, _)| *t)
             .filter(|_| self.ram_bytes(None) + bytes > self.pool_bytes)
         {
@@ -98,7 +103,7 @@ impl Jobs {
             return Park::To(Place::Ram);
         }
         let class = self.class(job.badge);
-        match self.demotable(class, ticket) {
+        match self.demotable(class, ticket, now_ms) {
             Some(snapshot) => Park::Demote {
                 ticket: snapshot,
                 to: self.beyond_ram(),
@@ -211,7 +216,7 @@ impl Jobs {
     /// The pool's snapshot that gives way to a state of `class`: an idle
     /// holder's first (its job waited [`IDLE_HOLD_MS`]), then the lowest class,
     /// then the least recently kept; never one of a higher class than `class`.
-    fn demotable(&self, class: Class, coming: u64) -> Option<u64> {
+    fn demotable(&self, class: Class, coming: u64, now_ms: u64) -> Option<u64> {
         self.kept
             .iter()
             .filter(|(ticket, k)| {
@@ -222,7 +227,7 @@ impl Jobs {
                     && self.waits(**ticket)
             })
             .min_by_key(|(ticket, k)| {
-                let idle = self.now_ms.saturating_sub(k.kept_ms) >= IDLE_HOLD_MS;
+                let idle = now_ms.saturating_sub(k.kept_ms) >= IDLE_HOLD_MS;
                 (
                     core::cmp::Reverse(idle),
                     core::cmp::Reverse(k.class),

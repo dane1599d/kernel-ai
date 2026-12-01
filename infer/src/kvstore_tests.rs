@@ -8,7 +8,7 @@ extern crate std;
 use crate::chat::{Engine, Role, Turn};
 use crate::fixture::{self, Spec};
 use crate::kvstore::{
-    Applied, KvStore, MAX_POOL_BYTES, Move, Place, Region, TABLE_MIN, Unkept, first_file,
+    Applied, KvStore, MAX_POOL_BYTES, Move, Place, Region, TABLE_MIN, Tidy, Unkept, first_file,
     pool_budget, request_key,
 };
 use crate::segments::{self, Key, Snapshot};
@@ -28,6 +28,8 @@ struct Mem {
     fail_flush_after: Option<usize>,
     /// A read at this offset fails, once.
     fail_read_at: Option<u64>,
+    /// Every write that touches these bytes fails.
+    fail_range: Option<(u64, u64)>,
     block: u64,
     step: usize,
 }
@@ -42,6 +44,7 @@ impl Mem {
             bytes: vec![0; len],
             fail_writes: false,
             fail_read_at: None,
+            fail_range: None,
             step: 64 << 10,
             fail_once_at: None,
             fail_flush_after: None,
@@ -85,6 +88,13 @@ impl Region for Mem {
 
     fn write_at(&mut self, at: u64, bytes: &[u8]) -> bool {
         assert!(self.whole(at, bytes.len()), "a write of part of a block");
+        let end = at + bytes.len() as u64;
+        if self
+            .fail_range
+            .is_some_and(|(from, to)| at < to && from < end)
+        {
+            return false;
+        }
         if self
             .fail_once_at
             .is_some_and(|fail| (at..at + bytes.len() as u64).contains(&fail))
@@ -425,7 +435,7 @@ fn a_forgotten_state_is_scrubbed() {
     assert!(!store.forget(REQUEST));
     assert_eq!((store.place(REQUEST), store.unscrubbed()), (None, 1));
     store.region_mut().unwrap().fail_writes = false;
-    assert!(store.tidy(u64::MAX));
+    assert_eq!(store.tidy(u64::MAX), Tidy::Clean);
     assert_eq!((written(&mut store), store.unscrubbed()), (0, 0));
     // A wiped snapshot holds nothing, keeps its buffers, and every byte of
     // their memory is zero (a `clear` alone would leave the keys and values).
@@ -470,7 +480,7 @@ fn a_store_opened_again_zeroes_what_the_last_one_left() {
     assert_eq!(again.unscrubbed(), 2);
     again.park(&e, &k, 3, Place::Spill).unwrap();
     let mut turns = 0;
-    while !again.tidy(4096) {
+    while again.tidy(4096) != Tidy::Clean {
         turns += 1;
         assert!(turns < 10_000);
     }
@@ -486,7 +496,7 @@ fn a_store_opened_again_zeroes_what_the_last_one_left() {
     // A third store finds an empty table.
     let mut third = KvStore::new(MAX_POOL_BYTES, again.into_region());
     assert_eq!(third.unscrubbed(), 0);
-    assert!(third.tidy(4096));
+    assert_eq!(third.tidy(4096), Tidy::Clean);
 }
 
 /// While the table cannot be read, it is neither written nor spilled to: an
@@ -506,7 +516,7 @@ fn an_unread_table_is_left_alone_until_it_reads() {
     assert_eq!(store.park(&e, &k, 2, Place::Spill), Err(Unkept::NoRoom));
     assert_eq!(store.region_mut().unwrap().bytes[..table.len()], table[..]);
     // The next idle turn reads it: the old file is named, and zeroed.
-    while !store.tidy(u64::MAX) {}
+    while store.tidy(u64::MAX) != Tidy::Clean {}
     store.park(&e, &k, 2, Place::Spill).unwrap();
     assert!(store.forget(2));
     assert_eq!(written(store.region_mut().unwrap()), 0);
@@ -551,7 +561,7 @@ fn a_file_that_cannot_be_zeroed_stays_named() {
     let rest = mem.bytes.split_off(ROOM);
     let mut short = KvStore::new(MAX_POOL_BYTES, Some(mem));
     assert_eq!(short.unscrubbed(), 1);
-    assert!(short.tidy(u64::MAX), "nothing it can zero");
+    assert_eq!(short.tidy(u64::MAX), Tidy::Clean, "nothing it can zero");
     // A spill writes the table again, still naming the file.
     short.spill(2, 4096, feed(4096, 1)).unwrap();
     assert!(short.forget(2));
@@ -559,7 +569,7 @@ fn a_file_that_cannot_be_zeroed_stays_named() {
     mem.bytes.extend_from_slice(&rest);
     let mut whole = KvStore::new(MAX_POOL_BYTES, Some(mem));
     assert_eq!(whole.unscrubbed(), 1);
-    while !whole.tidy(u64::MAX) {}
+    while whole.tidy(u64::MAX) != Tidy::Clean {}
     assert_eq!(written(whole.region_mut().unwrap()), 0);
 }
 
@@ -628,4 +638,51 @@ fn a_spill_that_fails_part_way_is_zeroed() {
         Err(Unkept::Failed)
     );
     assert_eq!(written(store.region_mut().unwrap()), 0);
+}
+
+/// A named file whose zeros never take goes to the back each time: the files
+/// behind it are zeroed, and it keeps its name and its room.
+#[test]
+fn a_file_that_never_zeroes_does_not_hold_the_others_up() {
+    let mut store = KvStore::new(MAX_POOL_BYTES, Some(Mem::sectored(4 * ROOM, 512)));
+    store.spill(1, 64 << 10, feed(64 << 10, 1)).unwrap();
+    store.spill(2, 64 << 10, feed(64 << 10, 2)).unwrap();
+    let mut mem = store.into_region().unwrap();
+    let first = 2 * TABLE_MIN;
+    mem.fail_range = Some((first, first + 512));
+    let mut store = KvStore::new(MAX_POOL_BYTES, Some(mem));
+    assert_eq!(store.tidy(u64::MAX), Tidy::Failed);
+    assert_eq!(store.tidy(u64::MAX), Tidy::More);
+    assert_eq!(store.unscrubbed(), 1);
+    let mem = store.region_mut().unwrap();
+    let second = (first + (64 << 10)) as usize;
+    assert!(
+        mem.bytes[second..second + (64 << 10)]
+            .iter()
+            .all(|b| *b == 0)
+    );
+    for _ in 0..3 {
+        assert_eq!(store.tidy(u64::MAX), Tidy::Failed);
+    }
+    assert_eq!((store.unscrubbed(), store.scrub_failures()), (1, 4));
+}
+
+/// A gap the store would spill into is inside the probed region and starts on
+/// a block, whatever the named files around it.
+#[test]
+fn room_is_inside_the_region_and_on_a_block() {
+    let mut big = KvStore::new(MAX_POOL_BYTES, Some(Mem::sectored(4 * ROOM, 4096)));
+    big.spill(1, 64 << 10, feed(64 << 10, 1)).unwrap();
+    big.spill(2, 3 * ROOM as u64, feed(3 * ROOM, 2)).unwrap();
+    assert!(big.forget(1));
+    let mut mem = big.into_region().unwrap();
+    mem.bytes.truncate(2 * ROOM);
+    let mut short = KvStore::new(MAX_POOL_BYTES, Some(mem));
+    // The big file runs past the end: no gap past it, only the one before.
+    assert_eq!(
+        short.spill(3, 2 * ROOM as u64, feed(2 * ROOM, 3)),
+        Err(Unkept::NoRoom)
+    );
+    short.spill(4, 64 << 10, feed(64 << 10, 4)).unwrap();
+    assert!(short.forget(4));
 }

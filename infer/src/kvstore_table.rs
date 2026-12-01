@@ -98,6 +98,17 @@ pub(super) fn newest(a: &[u8], b: &[u8]) -> Option<Table> {
     }
 }
 
+/// The table two copies hold: the newer that reads whole, none for a region
+/// with no table yet. `Err` when both are ours (their magic) but neither reads
+/// whole: what they named is unknown, so the region is left alone.
+pub(super) fn read(a: &[u8], b: &[u8]) -> Result<Option<Table>, ()> {
+    match newest(a, b) {
+        Some(table) => Ok(Some(table)),
+        None if a.starts_with(&MAGIC) && b.starts_with(&MAGIC) => Err(()),
+        None => Ok(None),
+    }
+}
+
 /// Whether `file` can be zeroed on a region of `size` bytes and `block`: whole
 /// blocks, past the table, inside the region, with no overflow. One that
 /// cannot is kept named, never dropped: the region may be larger than probed.
@@ -146,6 +157,19 @@ mod tests {
         let mut big = before.clone();
         big[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(decode(&big), None);
+    }
+
+    /// Two copies of ours that neither read whole are no table to trust: the
+    /// region is left alone. One alone, torn on its first write, is no table.
+    #[test]
+    fn two_spoiled_copies_are_unreadable() {
+        let mut a = encode(1, &[file(8192, 4096)], 4096).unwrap();
+        let mut b = encode(2, &[file(8192, 4096)], 4096).unwrap();
+        a[30] ^= 1;
+        b[30] ^= 1;
+        assert_eq!(read(&a, &b), Err(()));
+        assert_eq!(read(&a, &[0; 4096]), Ok(None));
+        assert_eq!(read(&[0; 4096], &[0; 4096]), Ok(None));
     }
 
     #[test]
