@@ -59,6 +59,7 @@ mod logdisk;
 mod look;
 mod memory;
 mod memory_review;
+mod memory_settings;
 mod models;
 mod models_window;
 mod more;

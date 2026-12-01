@@ -119,6 +119,7 @@ mod local_tests;
 mod logbook;
 mod manifest_tests;
 mod many_tests;
+mod mem_settings_tests;
 mod mem_tests;
 mod memory;
 mod memory_rows_tests;

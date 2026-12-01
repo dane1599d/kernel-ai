@@ -32,10 +32,12 @@ pub enum Page {
     /// The hosts each app may reach (P5 task 13).
     Network,
     About,
+    /// What Kernel AI remembers about the person (agents M3).
+    Memories,
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Page::Appearance,
         Page::Access,
         Page::Rules,
@@ -44,6 +46,7 @@ impl Page {
         Page::About,
         // Last, so the tabs before keep their places.
         Page::Network,
+        Page::Memories,
     ];
 
     pub fn title(self) -> &'static str {
@@ -55,6 +58,7 @@ impl Page {
             Page::Updates => "Updates",
             Page::Network => "Network",
             Page::About => "About",
+            Page::Memories => "What Kernel AI remembers",
         }
     }
 }
@@ -115,6 +119,18 @@ pub struct NetLine {
     pub text: String,
 }
 
+/// One line of `memories`: a memory by its number, and its words as the
+/// shell shows them (printable ASCII, as its cards do).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryLine {
+    pub id: u64,
+    pub text: String,
+}
+
+/// Longest new words an edit sends: the shell's card shows them whole, so it
+/// refuses more ([`Settings::edit_memory`] keeps under it).
+pub const MAX_MEMORY_WORDS: usize = 64;
+
 /// What Settings asks the OS to do for a choice. Each is one of the agent's
 /// rows, so it is logged and undoable.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +151,13 @@ pub enum Intent {
     RestartWindow(Option<(u16, u16)>),
     /// Takes network grant `n` back (`net-revoke <n>`, P5 task 13).
     RevokeNet(u32),
+    /// Changes memory `id` to `text` (`memory-edit <id> <text>`): the shell
+    /// asks on its card with the exact words before it changes anything.
+    EditMemory { id: u64, text: String },
+    /// Forgets memory `id` (`memory-forget <id>`), with undo.
+    ForgetMemory(u64),
+    /// Forgets every memory (`memory-forget-all`): the shell asks on its card.
+    ForgetAllMemories,
 }
 
 /// Everything the pages show.
@@ -157,6 +180,10 @@ pub struct Settings {
     pub net_unread: bool,
     pub rules_unread: bool,
     pub about: About,
+    /// What Kernel AI remembers, by number.
+    pub memories: Vec<MemoryLine>,
+    /// The last read of the memories failed.
+    pub memories_unread: bool,
 }
 
 impl Settings {
@@ -218,6 +245,34 @@ impl Settings {
             .then_some(Intent::RevokeNet(id))
     }
 
+    /// Changing memory `id` to `text`, trimmed, if it is listed and `text` is
+    /// new words that fit the shell's card: printable ASCII, at most
+    /// [`MAX_MEMORY_WORDS`] bytes, and not what it says now.
+    pub fn edit_memory(&self, id: u64, text: &str) -> Option<Intent> {
+        let text = text.trim();
+        let fits = !text.is_empty()
+            && text.len() <= MAX_MEMORY_WORDS
+            && text.bytes().all(|b| (0x20..=0x7e).contains(&b));
+        let listed = self.memories.iter().find(|m| m.id == id)?;
+        (fits && listed.text != text).then(|| Intent::EditMemory {
+            id,
+            text: String::from(text),
+        })
+    }
+
+    /// Forgetting memory `id`, if it is listed.
+    pub fn forget_memory(&self, id: u64) -> Option<Intent> {
+        self.memories
+            .iter()
+            .any(|m| m.id == id)
+            .then_some(Intent::ForgetMemory(id))
+    }
+
+    /// Forgetting every memory, if any is listed.
+    pub fn forget_all_memories(&self) -> Option<Intent> {
+        (!self.memories.is_empty()).then_some(Intent::ForgetAllMemories)
+    }
+
     /// Setting the restart window; `None` turns it off. Ends that are not
     /// minutes of a day, or the same minute, are refused.
     pub fn restart_window(&self, window: Option<(u16, u16)>) -> Option<Intent> {
@@ -253,6 +308,10 @@ impl Settings {
             }
             Intent::RestartWindow(w) => self.updates.restart_window = *w,
             Intent::RevokeNet(id) => self.net.retain(|n| n.id != *id),
+            Intent::ForgetMemory(id) => self.memories.retain(|m| m.id != *id),
+            // These ask on the shell's card: nothing changes until its yes,
+            // and the memories are read again.
+            Intent::EditMemory { .. } | Intent::ForgetAllMemories => {}
         }
     }
 }

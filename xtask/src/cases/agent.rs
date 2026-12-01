@@ -353,6 +353,36 @@ pub(super) const CASES: &[TestCase] = &[
         min_timeout: Some(std::time::Duration::from_secs(300)),
         ..case("mem-remember", "test=mem-remember")
     },
+    // M3: Settings' "What Kernel AI remembers" (`kernel/src/mem_settings_tests.rs`).
+    // The person's line keeps memory 1 and Settings lists it; the keys go to
+    // the last tab, type the new words and press Change, which asks on the
+    // shell's card with them, and `y` changes it; Forget forgets it with no
+    // card, and `undo` brings it back. The keys are pinned in
+    // `apps/settings-ui/tests/keys.rs`.
+    TestCase {
+        keys: &[
+            &[
+                "tab", "right", "right", "right", "right", "right", "right", "right", "tab", "i",
+                "spc", "u", "s", "e", "spc", "i", "m", "p", "e", "r", "i", "a", "l", "spc", "u",
+                "n", "i", "t", "s", "tab", "tab", "ret",
+            ],
+            &["~600", "y", "y"],
+            &["tab", "ret"],
+        ],
+        expect: &[
+            "mem-settings: \"remember that I use metric units\" answered \"ok Kai will remember that (memory 1)",
+            "settings: memories 1",
+            "mem-settings: Change asked on the card with the exact words",
+            "mem-settings: the card's y changed memory 1 to the words typed in Settings",
+            "mem-settings: Forget in Settings forgot memory 1 with no card",
+            "mem-settings: undo brought memory 1 back",
+            "mem-settings: Settings listed memory 1, its edit asked on the card and changed it on y, its Forget forgot it, undo brought it back, and the log names no memory's words",
+        ],
+        data: Some(DATA),
+        memory_mib: Some(KEEP_RUNNING_MIB),
+        min_timeout: Some(std::time::Duration::from_secs(300)),
+        ..case("mem-settings", "test=mem-settings")
+    },
     // G3: a goal with a minute to its deadline waits for the person on the card
     // (`kernel/src/goal_tests.rs`, `checkin`). The panel posts "Goal '...' is
     // waiting for you", its header shows `goals waiting`, and at 75% of the time

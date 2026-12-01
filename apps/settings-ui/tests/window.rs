@@ -41,6 +41,16 @@ fn settings() -> Settings {
             source: "https://github.com/dane1599d/kernel-ai".into(),
             notices: "54 crates; see NOTICES.txt".into(),
         },
+        memories: vec![
+            comp_settings::MemoryLine {
+                id: 2,
+                text: "My sister is Ana".into(),
+            },
+            comp_settings::MemoryLine {
+                id: 1,
+                text: "I use metric units".into(),
+            },
+        ],
         ..Settings::default()
     }
 }

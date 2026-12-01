@@ -306,6 +306,9 @@ fn every_change_takes_its_own_arguments_and_nothing_looser() {
         "restart-window 1380 60",
         "restart-window off",
         "net-revoke 4",
+        "memory-edit 3 I use imperial units",
+        "memory-forget 3",
+        "memory-forget-all",
     ];
     for text in changes {
         assert_eq!(classify(text), Ok(Kind::Change), "{text}");
@@ -492,6 +495,40 @@ fn net_lists_the_grants_and_net_revoke_takes_a_grant_number() {
         "net-revoke 1 2",
         "net-revoke 1234567890",
         "net weather",
+    ] {
+        assert!(classify(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn memories_list_and_the_memory_rows_take_a_number_and_words() {
+    assert_eq!(classify("memories"), Ok(Kind::Read));
+    assert_eq!(classify("memories 64"), Ok(Kind::Read));
+    for good in [
+        "memory-forget 9999999999999999999",
+        "memory-edit 1 x",
+        "memory-edit 1 my sister is Ana, not Anna",
+    ] {
+        assert_eq!(classify(good), Ok(Kind::Change), "{good:?}");
+    }
+    let long = alloc::format!("memory-edit 1 {}", "x".repeat(65));
+    for bad in [
+        "memory-forget",
+        "memory-forget ",
+        "memory-forget #1",
+        "memory-forget -1",
+        "memory-forget 1 2",
+        "memory-forget 18446744073709551616",
+        "memory-edit 1",
+        "memory-edit 1 ",
+        "memory-edit one x",
+        "memory-edit 1  x",
+        "memory-edit 1 x ",
+        "memory-edit 1 Zo\u{eb}",
+        long.as_str(),
+        "memory-forget-all ",
+        "memory-forget-all 1",
+        "memories everything",
     ] {
         assert!(classify(bad).is_err(), "{bad:?}");
     }

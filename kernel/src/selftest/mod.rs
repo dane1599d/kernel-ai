@@ -295,6 +295,8 @@ pub enum SelfTest {
     GoalRun,
     /// `test=mem-remember`: the memory rows (agents M2).
     MemRemember,
+    /// `test=mem-settings`: Settings' "What Kernel AI remembers" (agents M3).
+    MemSettings,
     /// `goal-checkin` (G3): a goal with a minute to its deadline waits for the
     /// person, and at 75% of the time the panel posts its check-in line.
     GoalCheckin,

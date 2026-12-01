@@ -87,6 +87,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::DeskAgent
             | SelfTest::GoalRun
             | SelfTest::MemRemember
+            | SelfTest::MemSettings
             | SelfTest::GoalCheckin
             | SelfTest::DeskDefault
             | SelfTest::DeskNoMemory
@@ -296,6 +297,13 @@ pub fn plan(test: SelfTest) -> Option<String> {
                 plan.push_str(crate::agent_desk_tests::DESK);
                 crate::app_settings_tests::SHELL
             }
+            // The shell keeps the memories in `/system/state`'s `memory`
+            // volume, and asks about a Settings edit on `desktop`'s card.
+            SelfTest::MemSettings => {
+                plan.push('\n');
+                plan.push_str(crate::agent_desk_tests::DESK);
+                crate::mem_settings_tests::SHELL
+            }
             // The shell keeps the app's grants in `/system/state`, and asks
             // about each host on `desktop`'s card.
             SelfTest::NetGrant => {
@@ -496,6 +504,11 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
     if test == SelfTest::NetGrant {
         plan.push('\n');
         plan.push_str(crate::net_grant_tests::APPS);
+    }
+    // Settings, started on demand, whose route is `desktop`.
+    if test == SelfTest::MemSettings {
+        plan.push('\n');
+        plan.push_str(crate::mem_settings_tests::APPS);
     }
     // The headless test app, whose route is `desktop`.
     if test == SelfTest::WaitReads {

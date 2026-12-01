@@ -154,6 +154,7 @@ fn page_word(page: Page) -> &'static str {
         Page::Updates => "updates",
         Page::Network => "network",
         Page::About => "about",
+        Page::Memories => "memories",
     }
 }
 
@@ -205,6 +206,14 @@ impl SettingsWindow {
         self.view.page
     }
 
+    /// Marks `read`'s list as not read, so its page says so and not that it
+    /// is empty.
+    fn unread(&mut self, read: Read) {
+        self.settings
+            .set_unread(read == Read::Net, read == Read::Rules);
+        self.settings.memories_unread |= read == Read::Memories;
+    }
+
     fn wait_for(&mut self, ticket: u32, what: Pending) {
         if self.pending.len() == MAX_PENDING {
             self.pending.remove(0);
@@ -253,8 +262,7 @@ impl SettingsWindow {
             (what, Err(why)) => {
                 // A list that could not be read is not an empty one.
                 if let Pending::Read(read) | Pending::More(read, _) = what {
-                    self.settings
-                        .set_unread(read == Read::Net, read == Read::Rules);
+                    self.unread(read);
                 }
                 log(&alloc::format!("settings: refused: {why}"));
             }
@@ -312,13 +320,17 @@ impl SettingsWindow {
     /// when lines are left, and the next page is asked for; the whole is put
     /// on the pages when the last one comes.
     fn page_of(&mut self, read: Read, mut have: Vec<u8>, answer: Vec<u8>) {
-        let paged = matches!(read, Read::Net | Read::Rules);
-        if let Some((body, next)) = replies::split_more(&answer).filter(|_| paged) {
+        let paged = matches!(read, Read::Net | Read::Rules | Read::Memories);
+        // The memories page keeps the first lines it can show: no page past
+        // them is asked for.
+        let full = |have: &[u8]| {
+            read == Read::Memories && have.split(|&b| b == b'\n').count() > replies::MAX_LINES
+        };
+        if let Some((body, next)) = replies::split_more(&answer).filter(|_| paged && !full(&have)) {
             have.extend_from_slice(body);
             have.push(b'\n');
             if have.len() > replies::MAX_ANSWER {
-                self.settings
-                    .set_unread(read == Read::Net, read == Read::Rules);
+                self.unread(read);
                 log(&alloc::format!(
                     "settings: {}: the answer is too large",
                     read.request()
@@ -350,8 +362,7 @@ impl SettingsWindow {
                 }
             }
             Err(why) => {
-                self.settings
-                    .set_unread(read == Read::Net, read == Read::Rules);
+                self.unread(read);
                 log(&alloc::format!("settings: {}: {why}", read.request()));
             }
         }

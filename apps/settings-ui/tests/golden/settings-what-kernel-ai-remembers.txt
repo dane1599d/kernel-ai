@@ -1,0 +1,46 @@
+node 0 clip 0,0 640x460
+  fill 0,0 640x460 window r0
+node 2 clip 0,0 640x460
+  text 12,7 label muted "Appearance"
+  text 116,7 label muted "What apps can do"
+  text 268,7 label muted "Rules and profiles"
+  text 436,7 label muted "Keep running"
+  text 556,7 label muted "Updates"
+  text 636,7 label muted "About"
+  text 700,7 label muted "Network"
+  text 780,7 label text "What Kernel AI remembers"
+  fill 768,30 216x2 accent r0
+  fill 0,31 640x1 line r0
+node 4 clip 0,0 640x460
+  text 12,44 heading text "What Kernel AI remembers"
+node 52 clip 0,0 640x460
+  text 12,76 small muted "New words"
+  fill 12,96 616x28 desk r4
+  stroke 12,96 616x28 line_strong w1 r4
+  clip 13,97 614x26
+  text 22,100 body dim "Type the words, then Change on a memory"
+  unclip
+node 53 clip 0,0 640x460
+  fill 12,132 100x28 raised r4
+  stroke 12,132 100x28 line_strong w1 r4
+  text 22,137 label text "Forget all"
+node 16000 clip 0,0 640x460
+  text 12,168 body text "2: My sister is Ana"
+node 17000 clip 0,0 640x460
+  fill 492,168 68x28 raised r4
+  stroke 492,168 68x28 line_strong w1 r4
+  text 502,173 label text "Change"
+node 18000 clip 0,0 640x460
+  fill 560,168 68x28 raised r4
+  stroke 560,168 68x28 line_strong w1 r4
+  text 570,173 label text "Forget"
+node 16001 clip 0,0 640x460
+  text 12,204 body text "1: I use metric units"
+node 17001 clip 0,0 640x460
+  fill 492,204 68x28 raised r4
+  stroke 492,204 68x28 line_strong w1 r4
+  text 502,209 label text "Change"
+node 18001 clip 0,0 640x460
+  fill 560,204 68x28 raised r4
+  stroke 560,204 68x28 line_strong w1 r4
+  text 570,209 label text "Forget"

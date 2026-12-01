@@ -13,13 +13,14 @@
 //! | `apps` | the names of the apps that can nap, one a line |
 //! | `file appearance`, `file apps`, `file updates` | the settings file's bytes |
 //! | `net`, `net <from>` | one line a network grant: `#<n> <app> <host> <session or always>`, and `more <n>` as `rules` |
+//! | `memories`, `memories <from>` | one line a memory: `<n> <words>`, the words printable ASCII as the shell's cards show them, and `more <n>` as `rules` |
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use comp_settings::access;
 use comp_settings::files::{Appearance, Apps, Updates};
-use comp_settings::{NetLine, RuleLine, RuleRef, Settings};
+use comp_settings::{MemoryLine, NetLine, RuleLine, RuleRef, Settings};
 use comp_settings_ui::clock;
 
 /// Most lines kept of a list.
@@ -58,11 +59,12 @@ pub enum Read {
     FileApps,
     FileUpdates,
     Net,
+    Memories,
 }
 
 impl Read {
     /// All of them: no more than a call may queue (`wasmhost::settings::MAX_QUEUED`).
-    pub const ALL: [Read; 9] = [
+    pub const ALL: [Read; 10] = [
         Read::Rules,
         Read::Grants,
         Read::About,
@@ -72,6 +74,7 @@ impl Read {
         Read::FileApps,
         Read::FileUpdates,
         Read::Net,
+        Read::Memories,
     ];
 
     /// The request that asks for it.
@@ -86,6 +89,7 @@ impl Read {
             Read::FileApps => "file apps",
             Read::FileUpdates => "file updates",
             Read::Net => "net",
+            Read::Memories => "memories",
         }
     }
 
@@ -126,6 +130,10 @@ impl Read {
                         settings.net = net(text);
                         settings.net_unread = false;
                     }
+                    Read::Memories => {
+                        settings.memories = memories(text);
+                        settings.memories_unread = false;
+                    }
                     _ => {}
                 }
             }
@@ -152,6 +160,8 @@ impl Read {
             Read::FileAppearance => format!("appearance theme {}", settings.appearance.theme),
             Read::FileApps => format!("keep running {}", settings.apps.keep_running.len()),
             Read::Net => format!("net {} grants", settings.net.len()),
+            // How many, never their words.
+            Read::Memories => format!("memories {}", settings.memories.len()),
             Read::FileUpdates => match settings.updates.restart_window {
                 Some((start, end)) => format!("restart window {}-{}", clock(start), clock(end)),
                 None => String::from("restart window off"),
@@ -266,6 +276,28 @@ fn net(text: &str) -> Vec<NetLine> {
     out
 }
 
+/// `memories`' lines as the page shows them, the first [`MAX_LINES`]; a line
+/// out of shape is left out, so it offers no Change or Forget.
+fn memories(text: &str) -> Vec<MemoryLine> {
+    let mut out: Vec<MemoryLine> = Vec::new();
+    for l in text.lines() {
+        let Some((id, words)) = l.split_once(' ') else {
+            continue;
+        };
+        let id = (!id.is_empty() && id.len() <= 19 && id.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| id.parse::<u64>().ok())
+            .flatten();
+        let text = line(words, MAX_LINE);
+        if let (Some(id), false) = (id, text.is_empty())
+            && out.len() < MAX_LINES
+            && !out.iter().any(|m| m.id == id)
+        {
+            out.push(MemoryLine { id, text });
+        }
+    }
+    out
+}
+
 fn rules(text: &str) -> Vec<RuleLine> {
     let mut out: Vec<RuleLine> = Vec::new();
     for l in text.lines() {
@@ -343,6 +375,27 @@ mod tests {
         assert!(note.ends_with("may come back after a restart"), "{note}");
         assert_eq!(change_note(b""), None);
         assert_eq!(change_note(b"\n"), None);
+    }
+
+    #[test]
+    fn memories_lines_become_the_page_and_bad_ones_are_left_out() {
+        let s = read(
+            Read::Memories,
+            concat!(
+                "2 My sister is Ana\n",
+                "1 I use metric units\n",
+                "x not a number\n",
+                "3\n",
+                "1 again\n",
+                "-4 negative\n",
+            ),
+        );
+        let got: Vec<(u64, &str)> = s.memories.iter().map(|m| (m.id, m.text.as_str())).collect();
+        assert_eq!(got, [(2, "My sister is Ana"), (1, "I use metric units")]);
+        assert!(!s.memories_unread);
+        // The log counts them, never their words.
+        assert_eq!(Read::Memories.summary(&s, 0), "memories 2");
+        assert_eq!(read(Read::Memories, "").memories, []);
     }
 
     #[test]

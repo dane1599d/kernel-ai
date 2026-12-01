@@ -17,7 +17,7 @@ use termcore::once::{CallArg, call_text};
 /// `words` as the card shows them: printable ASCII, `?` for any other
 /// character and for `"` and `\\`, as the State line cleans its values; the
 /// card (`termcore::menu`) shows nothing else.
-fn shown(words: &str) -> String {
+pub(crate) fn shown(words: &str) -> String {
     words
         .chars()
         .map(|c| match c {

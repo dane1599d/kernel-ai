@@ -116,6 +116,9 @@ pub(crate) fn is_change(request: &str) -> bool {
             | "net-revoke"
             | "keep-running"
             | "restart-window"
+            | "memory-edit"
+            | "memory-forget"
+            | "memory-forget-all"
     )
 }
 
@@ -159,6 +162,14 @@ impl Shell {
                 })
             }
             ("net-revoke", which) => self.net_revoke_by_click(&logged, which),
+            // What Kernel AI remembers (agents M3, `crate::memsettings`): the
+            // request's own words are never logged.
+            ("memories", skip) if skip.is_empty() || paging::skip_of(skip).is_some() => {
+                self.settings_memories(paging::skip_of(skip).unwrap_or(0))
+            }
+            ("memory-edit", rest) => self.settings_memory_edit(rest),
+            ("memory-forget", which) => self.settings_memory_forget(which),
+            ("memory-forget-all", "") => self.settings_memory_forget_all(),
             ("about", "") => Ok(about()),
             ("profiles", "") => Ok(self.profile_lines()),
             ("apps", "") => self.app_names().map(|names| names.join("\n")),

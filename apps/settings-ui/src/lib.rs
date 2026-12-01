@@ -10,6 +10,7 @@
 extern crate alloc;
 
 mod events;
+mod memories;
 mod rows;
 mod tree;
 
@@ -90,6 +91,15 @@ pub const NET_TEXT: NodeId = 13_000;
 pub const NET_REVOKE: NodeId = 14_000;
 // About.
 pub const ABOUT: NodeId = 10_000;
+// What Kernel AI remembers (agents M3): each memory with Change and Forget.
+pub const MEMORY_WORDS: NodeId = 52;
+pub const FORGET_ALL: NodeId = 53;
+pub const NO_MEMORIES: NodeId = 54;
+pub const MORE_MEMORIES: NodeId = 55;
+pub const MEMORY: NodeId = 15_000;
+pub const MEMORY_TEXT: NodeId = 16_000;
+pub const MEMORY_EDIT: NodeId = 17_000;
+pub const MEMORY_FORGET: NodeId = 18_000;
 
 /// Most slots of one kind of row: one block of ids.
 pub const MAX_ROWS: usize = 1000;
@@ -111,6 +121,8 @@ pub struct View {
     /// The control the last change came from, put again on the next draw
     /// ([`redraw`]).
     pub(crate) touched: Option<NodeId>,
+    /// The words typed on "What Kernel AI remembers", for a Change.
+    pub(crate) memory_words: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -123,6 +135,8 @@ pub(crate) struct Shown {
     pub(crate) keep: Slots<String>,
     /// The network grants shown, by number.
     pub(crate) net: Slots<u32>,
+    /// The memories shown, by number.
+    pub(crate) memories: Slots<u64>,
 }
 
 impl View {
@@ -179,6 +193,7 @@ pub fn build(settings: &Settings, view: &mut View) -> Vec<Entry> {
         Page::Updates => updates(settings, &mut tree),
         Page::Network => network(settings, &mut view.shown, &mut tree),
         Page::About => about(settings, &mut tree),
+        Page::Memories => memories::memories(settings, view, &mut tree),
     }
     tree
 }

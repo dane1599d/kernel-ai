@@ -322,3 +322,78 @@ fn the_net_grant_cases_keys_revoke_the_first_network_grant() {
     }
     assert_eq!(sent, [Intent::RevokeNet(4)]);
 }
+
+/// A key that types `c` into the focused field, as the OS sends one.
+fn typed(w: &mut Keyed, text: &str) -> Vec<Intent> {
+    let mut intents = Vec::new();
+    for c in text.chars() {
+        let key = if c == ' ' {
+            Key::Space
+        } else {
+            Key::Other(0x04)
+        };
+        let ev = Input::Key {
+            key,
+            down: true,
+            mods: Mods::default(),
+            text: String::from(c),
+        };
+        for event in w.window.input(ev, &FixedAdvance) {
+            let (draw, intent) = on_ui(&w.settings, &mut w.view, &event);
+            intents.extend(intent);
+            if draw {
+                let next = build(&w.settings, &mut w.view);
+                for change in redraw(&w.tree, &next, &mut w.view) {
+                    match change {
+                        Change::Put(e) => w.window.put(e.id, e.parent, e.layout, e.widget).unwrap(),
+                        Change::Remove(id) => w.window.remove(id).unwrap(),
+                    }
+                }
+                w.tree = next;
+                w.window.commit(&FixedAdvance);
+            }
+        }
+    }
+    intents
+}
+
+/// The keys the `mem-settings` boot case sends on "What Kernel AI
+/// remembers": `tab`, `right` to the last tab, `tab` into the words, the
+/// words, `tab tab ret` to Change on memory 1; then `tab ret` to its Forget.
+#[test]
+fn a_memory_is_changed_then_forgotten_by_keys() {
+    let memories = vec![comp_settings::MemoryLine {
+        id: 1,
+        text: "I use metric units".into(),
+    }];
+    let mut w = Keyed::new(Settings {
+        memories,
+        ..settings()
+    });
+    let mut sent = w.key(Key::Tab);
+    let at = Page::ALL.iter().position(|p| *p == Page::Memories).unwrap();
+    assert_eq!(at, Page::ALL.len() - 1, "the last tab");
+    for _ in 0..at {
+        sent.extend(w.key(Key::Right));
+    }
+    assert_eq!(w.view.page, at);
+    sent.extend(w.key(Key::Tab));
+    sent.extend(typed(&mut w, "i use imperial units"));
+    for key in [Key::Tab, Key::Tab, Key::Enter] {
+        sent.extend(w.key(key));
+    }
+    assert_eq!(
+        sent,
+        [Intent::EditMemory {
+            id: 1,
+            text: "i use imperial units".into(),
+        }]
+    );
+    // The edit waits for the shell's card; the page is unchanged.
+    w.apply(&sent[0]);
+    let mut sent = Vec::new();
+    for key in [Key::Tab, Key::Enter] {
+        sent.extend(w.key(key));
+    }
+    assert_eq!(sent, [Intent::ForgetMemory(1)]);
+}

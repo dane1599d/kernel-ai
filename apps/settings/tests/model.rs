@@ -269,3 +269,39 @@ fn removing_one_kind_leaves_the_other_with_the_same_number() {
     assert_eq!(s.rules.len(), 1);
     assert_eq!(s.rules[0].id, RuleRef::Rule(2));
 }
+
+#[test]
+fn a_memory_is_changed_or_forgotten_only_if_listed_and_new_words_fit_the_card() {
+    use comp_settings::{MAX_MEMORY_WORDS, MemoryLine};
+    let mut s = Settings {
+        memories: vec![MemoryLine {
+            id: 4,
+            text: "I use metric units".into(),
+        }],
+        ..Settings::default()
+    };
+    assert_eq!(
+        s.edit_memory(4, "  I use imperial units "),
+        Some(Intent::EditMemory {
+            id: 4,
+            text: "I use imperial units".into(),
+        })
+    );
+    for words in ["", "   ", "I use metric units", "my name is Zo\u{eb}"] {
+        assert_eq!(s.edit_memory(4, words), None, "{words:?}");
+    }
+    assert_eq!(s.edit_memory(4, &"x".repeat(MAX_MEMORY_WORDS + 1)), None);
+    assert_eq!(s.edit_memory(5, "new words"), None);
+    assert_eq!(s.forget_memory(5), None);
+    assert_eq!(s.forget_memory(4), Some(Intent::ForgetMemory(4)));
+    assert_eq!(s.forget_all_memories(), Some(Intent::ForgetAllMemories));
+    // An edit asks on the shell's card: the page changes only once read again.
+    s.applied(&Intent::EditMemory {
+        id: 4,
+        text: "x".into(),
+    });
+    assert_eq!(s.memories[0].text, "I use metric units");
+    s.applied(&Intent::ForgetMemory(4));
+    assert!(s.memories.is_empty());
+    assert_eq!(s.forget_all_memories(), None);
+}
