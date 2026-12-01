@@ -1,19 +1,27 @@
 //! The spill region's files (ADR 0013 section 2's third place), so that a
-//! forgotten state is gone from the disk too: every file is in a table at the
-//! region's start before a byte of it is written, and leaves it only once its
-//! blocks are zeros on the disk. A store opened over a region zeroes every file
-//! the table names, left by an llm that restarted, a reboot or a power cut, before
-//! it spills anything (the `kai-cache` rule: nothing in it outlives its use).
+//! forgotten state is gone from the disk too. Every file is named in the
+//! region's table ([`super::table`]) before a byte of it is written, and leaves
+//! it only once its blocks are zeros on the disk.
+//!
+//! **Opening.** A store opened over a region reads its table: every file it
+//! names, left by an llm that restarted, a reboot or a power cut, counts as
+//! taken and is zeroed a step at a time on idle turns ([`KvStore::tidy`]), so
+//! the person's first request does not wait for it. An entry that cannot be
+//! zeroed (not whole blocks, past the probed end, overflowing) is kept named,
+//! never dropped. While the table cannot be read, nothing is spilled and the
+//! table is not written: the next idle turn reads it again.
 //!
 //! **Whole blocks.** Every read and write is whole blocks of [`Region::block`] at
 //! a block's offset, in steps of [`Region::step`]: a 4 KiB-block disk refuses a
-//! write of part of a block. A file's last block is padded with zeros.
+//! write of part of a block. A file's last block is padded with zeros. The
+//! staging buffer holds one step and never grows, so no copy of a file is left
+//! in memory given back unwiped.
 //!
 //! **Zeros that fail.** A spill that fails part way, or a file whose zeroing
-//! fails, stays in the table and in the store's own list, its room taken, and is
-//! zeroed again at the next let-go and at the next open. Each failure is said
-//! to the caller.
+//! fails, stays named, its room taken, and is zeroed again on idle turns. Each
+//! failure is counted ([`KvStore::scrub_failures`]) for the caller to say.
 
+use super::table::{self, Table, first_file, table_room};
 use super::{Extent, KvStore, Region, Unkept};
 use crate::chat::{Engine, Turn};
 use crate::segments::{Key, Refused};
@@ -21,117 +29,142 @@ use alloc::vec;
 use alloc::vec::Vec;
 use zeroize::Zeroize;
 
-/// The table's first bytes.
-const MAGIC: [u8; 8] = *b"kaispil1";
-/// The table takes at least this much of the region's start.
-pub const TABLE_MIN: u64 = 4096;
-/// A table entry: a file's offset and its room, little-endian.
-const ENTRY: usize = 16;
-
-/// The table's room: whole blocks, at least [`TABLE_MIN`].
-pub fn table_room(block: u64) -> u64 {
-    TABLE_MIN.div_ceil(block) * block
-}
-
 /// Whether `region`'s block and step can be used: the step whole blocks.
 pub(super) fn usable<R: Region>(region: &R) -> bool {
     let (block, step) = (region.block(), region.step() as u64);
-    block > 0 && step > 0 && step.is_multiple_of(block) && region.size() > table_room(block)
+    block > 0 && step > 0 && step.is_multiple_of(block) && region.size() > first_file(block)
 }
 
 impl<R: Region> KvStore<R> {
-    /// Zeroes every file the region's table names, then writes an empty table.
-    /// A file whose zeroing fails is kept in the table, to be zeroed again.
+    /// Reads the region's table: what it names is to be zeroed (or kept named,
+    /// if it cannot be). A copy that cannot be read leaves the table unread.
     pub(super) fn open_region(&mut self) {
         let Some(region) = self.region.as_mut() else {
             return;
         };
         let room = table_room(region.block()) as usize;
-        let mut table = vec![0u8; room];
-        if region.read_at(0, &mut table) && table[..8] == MAGIC {
-            let count = u32::from_le_bytes(table[8..12].try_into().unwrap()) as usize;
-            let most = (room - ENTRY) / ENTRY;
-            for i in 0..count.min(most) {
-                let at = ENTRY * (i + 1);
-                let word =
-                    |o: usize| u64::from_le_bytes(table[at + o..at + o + 8].try_into().unwrap());
-                let extent = Extent {
-                    at: word(0),
-                    room: word(8),
-                };
-                if extent.at >= room as u64 && extent.at + extent.room <= region.size() {
-                    self.dirty.push(extent);
-                }
+        let (mut a, mut b) = (vec![0u8; room], vec![0u8; room]);
+        if !region.read_at(0, &mut a) || !region.read_at(room as u64, &mut b) {
+            return;
+        }
+        let (block, size) = (region.block(), region.size());
+        let Table { seq, files } = table::newest(&a, &b).unwrap_or(Table {
+            seq: 0,
+            files: Vec::new(),
+        });
+        self.seq = seq;
+        for file in files {
+            match table::zeroable(file, block, size) {
+                true => self.dirty.push(file),
+                false => self.odd.push(file),
             }
         }
-        self.scrub_dirty();
+        self.table_read = true;
     }
 
-    /// Writes the table: every file the store holds, and every one whose zeros
-    /// have not taken yet. False if the region refused it.
+    /// Writes the table's next copy: every file the store holds, every one whose
+    /// zeros have not taken, and every one it cannot zero. False if the table
+    /// was never read, or the region refused it.
     fn write_table(&mut self) -> bool {
+        if !self.table_read {
+            return false;
+        }
         let Some(region) = self.region.as_mut() else {
             return false;
         };
-        let room = table_room(region.block()) as usize;
-        let files: Vec<Extent> = self.spills.values().chain(&self.dirty).copied().collect();
-        if ENTRY * (files.len() + 1) > room {
+        let room = table_room(region.block());
+        let files: Vec<Extent> = self
+            .spills
+            .values()
+            .chain(&self.dirty)
+            .chain(&self.odd)
+            .copied()
+            .collect();
+        let seq = self.seq + 1;
+        let Some(copy) = table::encode(seq, &files, room as usize) else {
             return false;
+        };
+        let written = region.write_at((seq % 2) * room, &copy) && region.flush();
+        if written {
+            self.seq = seq;
         }
-        let mut table = vec![0u8; room];
-        table[..8].copy_from_slice(&MAGIC);
-        table[8..12].copy_from_slice(&(files.len() as u32).to_le_bytes());
-        for (i, file) in files.iter().enumerate() {
-            let at = ENTRY * (i + 1);
-            table[at..at + 8].copy_from_slice(&file.at.to_le_bytes());
-            table[at + 8..at + 16].copy_from_slice(&file.room.to_le_bytes());
-        }
-        region.write_at(0, &table) && region.flush()
+        written
     }
 
-    /// Writes zeros over `extent`, durably.
-    fn zero(region: &mut R, extent: Extent) -> bool {
+    /// Writes zeros over `len` bytes at `at`, durably.
+    fn zero(region: &mut R, at: u64, len: u64) -> bool {
         let step = region.step();
         let zeros = vec![0u8; step];
-        let end = extent.at + extent.room;
-        let mut at = extent.at;
-        while at < end {
-            let len = (end - at).min(step as u64) as usize;
-            if !region.write_at(at, &zeros[..len]) {
+        let end = at + len;
+        let mut next = at;
+        while next < end {
+            let len = (end - next).min(step as u64) as usize;
+            if !region.write_at(next, &zeros[..len]) {
                 return false;
             }
-            at += len as u64;
+            next += len as u64;
         }
         region.flush()
     }
 
-    /// Zeroes the files whose zeros have not taken, and writes the table
-    /// without those that took. False if any is left.
-    fn scrub_dirty(&mut self) -> bool {
-        let Some(region) = self.region.as_mut() else {
-            return self.dirty.is_empty();
+    /// One idle turn's share of the zeroing: at most `budget` bytes of the
+    /// files left to zero, from the first; a file whose zeros all took leaves
+    /// the table. Reads the table first, if it could not be read before.
+    /// Whether none is left.
+    pub fn tidy(&mut self, budget: u64) -> bool {
+        if !self.table_read {
+            self.open_region();
+            if !self.table_read {
+                return false;
+            }
+        }
+        let Some(first) = self.dirty.first().copied() else {
+            return true;
         };
-        self.dirty.retain(|extent| !Self::zero(region, *extent));
-        self.write_table() && self.dirty.is_empty()
+        let Some(region) = self.region.as_mut() else {
+            return true;
+        };
+        let block = region.block();
+        let len = first.room.min(budget.max(block) / block * block);
+        if !Self::zero(region, first.at, len) {
+            self.failures += 1;
+            return false;
+        }
+        // What is zero need not be named: the rest of the file is.
+        self.dirty[0] = Extent {
+            at: first.at + len,
+            room: first.room - len,
+        };
+        if self.dirty[0].room == 0 {
+            self.dirty.remove(0);
+            self.write_table();
+        }
+        self.dirty.is_empty()
     }
 
     /// Forgets whatever is kept for `request`, so that it is really gone: a
     /// snapshot is wiped before its memory is given back, and a spill file's
     /// blocks are overwritten with zeros and made durable before it leaves the
-    /// table (ADR 0013 section 3, forgetting really forgets). False if any file
-    /// is left unzeroed: it stays in the table, its room taken, and is zeroed
-    /// again at the next let-go and the next open.
+    /// table (ADR 0013 section 3, forgetting really forgets). False if its zeros
+    /// fail: it stays named, its room taken, and is zeroed again on idle turns.
     pub fn forget(&mut self, request: u64) -> bool {
         if let Some(mut snapshot) = self.ram.remove(&request) {
             snapshot.wipe();
         }
-        match self.spills.remove(&request) {
-            Some(extent) => self.dirty.push(extent),
-            // Nothing on the disk for it, and nothing left to zero: no IO.
-            None if self.dirty.is_empty() => return true,
-            None => {}
+        let Some(file) = self.spills.remove(&request) else {
+            return true;
+        };
+        let zeroed = match self.region.as_mut() {
+            Some(region) => Self::zero(region, file.at, file.room),
+            None => false,
+        };
+        if !zeroed {
+            self.failures += 1;
+            self.dirty.push(file);
+            return false;
         }
-        self.scrub_dirty()
+        self.write_table();
+        true
     }
 
     /// Fills the engine's slot in use from the spill file at `extent`.
@@ -145,24 +178,24 @@ impl<R: Region> KvStore<R> {
         let Some(region) = self.region.as_mut() else {
             return Err(Refused::Short);
         };
-        // Whole steps of blocks are read, and handed out as the engine asks.
+        // Whole steps of blocks are read into one buffer of a step, and
+        // handed out as the engine asks.
         let step = region.step();
         let end = extent.at + extent.room;
         let mut at = extent.at;
-        let mut chunk: Vec<u8> = Vec::new();
-        let mut used = 0;
+        let mut chunk = vec![0u8; step];
+        let (mut used, mut filled) = (0, 0);
         let back = engine.restore_slot(key, turns, &mut |out| {
             let mut done = 0;
             while done < out.len() {
-                if used == chunk.len() {
-                    let len = (end - at).min(step as u64) as usize;
-                    chunk.resize(len, 0);
-                    if len == 0 || !region.read_at(at, &mut chunk) {
+                if used == filled {
+                    filled = (end - at).min(step as u64) as usize;
+                    if filled == 0 || !region.read_at(at, &mut chunk[..filled]) {
                         return false;
                     }
-                    (at, used) = (at + len as u64, 0);
+                    (at, used) = (at + filled as u64, 0);
                 }
-                let take = (out.len() - done).min(chunk.len() - used);
+                let take = (out.len() - done).min(filled - used);
                 out[done..done + take].copy_from_slice(&chunk[used..used + take]);
                 (done, used) = (done + take, used + take);
             }
@@ -173,54 +206,61 @@ impl<R: Region> KvStore<R> {
     }
 
     /// Writes a file of `len` bytes for `request`, from `write`, into the first
-    /// room in the region that fits it, and makes it durable. The file is in the
-    /// table before its first byte is written; one that fails is zeroed, and
-    /// stays in the table if its zeros fail too.
-    pub(super) fn spill(
+    /// room in the region that fits it, and makes it durable. The file is named
+    /// in the table before its first byte is written; one that fails is zeroed,
+    /// and stays named if its zeros fail too. Nothing spills while the table
+    /// is unread.
+    pub(crate) fn spill(
         &mut self,
         request: u64,
         len: u64,
         write: impl FnOnce(&mut dyn FnMut(&[u8]) -> bool) -> bool,
     ) -> Result<(), Unkept> {
         let (block, step) = match self.region.as_ref() {
-            Some(region) => (region.block(), region.step()),
-            None => return Err(Unkept::NoRoom),
+            Some(region) if self.table_read => (region.block(), region.step()),
+            _ => return Err(Unkept::NoRoom),
         };
         let room = len.div_ceil(block) * block;
         let at = self.room(room).ok_or(Unkept::NoRoom)?;
-        let extent = Extent { at, room };
-        self.spills.insert(request, extent);
+        self.spills.insert(request, Extent { at, room });
         if !self.write_table() {
-            // Nothing of it was written; the table is as it was, or none.
+            // Nothing of it was written; the table is as it was.
             self.spills.remove(&request);
             return Err(Unkept::Failed);
         }
         let region = self.region.as_mut().ok_or(Unkept::NoRoom)?;
         let end = at + room;
         let mut next = at;
+        // One step's buffer, filled up to its capacity and sent whole: it is
+        // never extended past what it holds, so nothing is left in an old one.
         let mut pending: Vec<u8> = Vec::with_capacity(step);
-        let put = |bytes: &[u8], region: &mut R, next: &mut u64| {
-            let fits = *next + bytes.len() as u64 <= end;
-            let written = fits && region.write_at(*next, bytes);
-            *next += bytes.len() as u64;
+        let capacity = pending.capacity();
+        let mut put = |bytes: &[u8], region: &mut R| {
+            let fits = next + bytes.len() as u64 <= end;
+            let written = fits && region.write_at(next, bytes);
+            next += bytes.len() as u64;
             written
         };
-        // Whole steps go out as they fill, so every write is whole blocks.
-        let wrote = write(&mut |bytes| {
-            pending.extend_from_slice(bytes);
-            let mut ok = true;
-            while ok && pending.len() >= step {
-                ok = put(&pending[..step], region, &mut next);
-                pending.drain(..step);
+        let wrote = write(&mut |mut bytes| {
+            while !bytes.is_empty() {
+                let take = bytes.len().min(step - pending.len());
+                pending.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                if pending.len() == step {
+                    let sent = put(&pending, region);
+                    pending.clear();
+                    if !sent {
+                        return false;
+                    }
+                }
             }
-            ok
+            true
         });
         // The last block is padded with zeros, which a restore never reads as file.
         pending.resize(pending.len().div_ceil(block as usize) * block as usize, 0);
-        let ok = wrote
-            && (pending.is_empty() || put(&pending, region, &mut next))
-            && next == end
-            && region.flush();
+        let ok = wrote && (pending.is_empty() || put(&pending, region)) && region.flush();
+        let ok = ok && next == end;
+        debug_assert_eq!(pending.capacity(), capacity, "the staging buffer grew");
         pending.zeroize();
         if !ok {
             self.forget(request);
@@ -234,20 +274,32 @@ impl<R: Region> KvStore<R> {
     fn room(&self, len: u64) -> Option<u64> {
         let region = self.region.as_ref()?;
         let size = region.size();
-        let mut taken: Vec<Extent> = self.spills.values().chain(&self.dirty).copied().collect();
+        let mut taken: Vec<Extent> = self
+            .spills
+            .values()
+            .chain(&self.dirty)
+            .chain(&self.odd)
+            .copied()
+            .collect();
         taken.sort_by_key(|e| e.at);
-        let mut at = table_room(region.block());
+        let mut at = first_file(region.block());
         for e in taken {
             if e.at.saturating_sub(at) >= len {
                 return Some(at);
             }
-            at = at.max(e.at + e.room);
+            at = at.max(e.at.saturating_add(e.room));
         }
         (size.saturating_sub(at) >= len).then_some(at)
     }
 
-    /// Files whose zeros have not taken yet: still in the table, room taken.
+    /// Files whose zeros have not taken yet, and named files it cannot zero:
+    /// both still in the table, their room taken.
     pub fn unscrubbed(&self) -> usize {
-        self.dirty.len()
+        self.dirty.len() + self.odd.len()
+    }
+
+    /// How many zeroings have failed so far, each counted once as it fails.
+    pub fn scrub_failures(&self) -> u64 {
+        self.failures
     }
 }

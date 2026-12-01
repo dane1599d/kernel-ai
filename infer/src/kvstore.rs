@@ -23,7 +23,9 @@ use alloc::vec::Vec;
 pub const MAX_POOL_BYTES: u64 = 512 << 20;
 #[path = "kvstore_spill.rs"]
 mod spill;
-pub use spill::{TABLE_MIN, table_room};
+#[path = "kvstore_table.rs"]
+mod table;
+pub use table::{TABLE_MIN, first_file, table_room};
 
 /// The pool for `free_after_load` bytes of memory free once the model is in:
 /// all of it up to [`MAX_POOL_BYTES`] (the plan's default for small machines).
@@ -122,19 +124,31 @@ pub struct KvStore<R: Region> {
     spills: BTreeMap<u64, Extent>,
     /// Files let go whose zeros have not taken: still in the table.
     dirty: Vec<Extent>,
+    /// Files the table names that cannot be zeroed: kept named.
+    odd: Vec<Extent>,
+    /// The table's last copy written, and whether it has been read.
+    seq: u64,
+    table_read: bool,
+    /// Zeroings that failed.
+    failures: u64,
     region: Option<R>,
 }
 
 impl<R: Region> KvStore<R> {
     /// A store with a pool of `budget` bytes, spilling to `region` if any: one
     /// whose step is not whole blocks, or with no room past its table, is
-    /// none. Every file a store before it left there is zeroed first.
+    /// none. It reads the region's table; every file a store before it left
+    /// there is zeroed on idle turns ([`KvStore::tidy`]).
     pub fn new(budget: u64, region: Option<R>) -> Self {
         let mut store = Self {
             budget,
             ram: BTreeMap::new(),
             spills: BTreeMap::new(),
             dirty: Vec::new(),
+            odd: Vec::new(),
+            seq: 0,
+            table_read: false,
+            failures: 0,
             region: region.filter(spill::usable),
         };
         store.open_region();

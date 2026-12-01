@@ -130,7 +130,7 @@ fn an_agent_over_its_share_spills_its_own() {
 }
 
 /// Forgetting really forgets: a state goes when its job ends however it ends,
-/// and none is kept KEPT_MS or more, counted from its first keeping through
+/// and none is kept KEEP_MS or more, counted from its first keeping through
 /// restores; a job that starts again from its prompt starts the count again.
 #[test]
 fn a_state_is_let_go_when_its_job_ends_or_after_ten_minutes() {
@@ -153,16 +153,16 @@ fn a_state_is_let_go_when_its_job_ends_or_after_ten_minutes() {
     // Restored at 5 min and kept again: still 10 minutes from the first time.
     assert_eq!(jobs.unkeep(waits), Some(Place::Ram));
     park(&mut jobs, waits, 1, 300_000);
-    assert_eq!(jobs.let_go(KEPT_MS - 1), []);
-    assert_eq!(jobs.let_go(KEPT_MS), [(waits, Place::Ram)]);
+    assert_eq!(jobs.let_go(KEEP_MS - 1), []);
+    assert_eq!(jobs.let_go(KEEP_MS), [(waits, Place::Ram)]);
     // Started again from its prompt, its new state counts from then.
     jobs.from_prompt(waits);
-    park(&mut jobs, waits, 1, KEPT_MS + 1_000);
-    assert_eq!(jobs.let_go(KEPT_MS + 2_000), []);
-    assert_eq!(jobs.let_go(2 * KEPT_MS + 1_000), [(waits, Place::Ram)]);
+    park(&mut jobs, waits, 1, KEEP_MS + 1_000);
+    assert_eq!(jobs.let_go(KEEP_MS + 2_000), []);
+    assert_eq!(jobs.let_go(2 * KEEP_MS + 1_000), [(waits, Place::Ram)]);
 }
 
-/// Past KEPT_MS a job whose answer gave way may not carry on from anywhere,
+/// Past KEEP_MS a job whose answer gave way may not carry on from anywhere,
 /// its slot alone included: its age runs from the first give-way, a later
 /// give-way or keeping does not start it again, and only a run from its prompt
 /// does.
@@ -171,18 +171,18 @@ fn past_ten_minutes_an_answer_held_only_in_its_slot_starts_again() {
     let mut jobs = jobs(0);
     let t = start(&mut jobs, GOALS);
     jobs.gave_way(t, 0);
-    assert!(!jobs.expired(t, KEPT_MS - 1));
+    assert!(!jobs.expired(t, KEEP_MS - 1));
     jobs.gave_way(t, 300_000);
     park(&mut jobs, t, 1, 400_000);
-    assert!(jobs.expired(t, KEPT_MS));
-    assert_eq!(jobs.let_go(KEPT_MS), [(t, Place::Spill)]);
+    assert!(jobs.expired(t, KEEP_MS));
+    assert_eq!(jobs.let_go(KEEP_MS), [(t, Place::Spill)]);
     // Still expired after the let-go: nothing starts its age again but a run
     // from its prompt.
-    jobs.gave_way(t, KEPT_MS + 1);
-    assert!(jobs.expired(t, KEPT_MS + 1));
+    jobs.gave_way(t, KEEP_MS + 1);
+    assert!(jobs.expired(t, KEEP_MS + 1));
     jobs.from_prompt(t);
-    jobs.gave_way(t, KEPT_MS + 2);
-    assert!(!jobs.expired(t, KEPT_MS + 3));
+    jobs.gave_way(t, KEEP_MS + 2);
+    assert!(!jobs.expired(t, KEEP_MS + 3));
 }
 
 /// A job that ended is never spilled to make room: its snapshot is let go,
@@ -218,4 +218,28 @@ fn time_off_the_model_is_not_run_time() {
     jobs.off_model(300);
     jobs.ran(t, 1, at(11_000), None);
     assert_eq!(jobs.job(t).map(|job| job.ran_ms), Some(9_000));
+}
+
+/// The bound holds with the loop's slack: an answer stops carrying on at
+/// KEEP_MS, and is let go at the next turn, at most TURN_MS later, before
+/// KEPT_MS. A state past its time is dropped, never spilled: kept anew, or to
+/// make room in the pool.
+#[test]
+fn an_expired_state_is_dropped_never_spilled() {
+    const { assert!(KEEP_MS + TURN_MS == KEPT_MS && TURN_MS > crate::REQUEST_MS) };
+    let mut jobs = jobs(100);
+    let old = start(&mut jobs, GOALS);
+    let new = start(&mut jobs, GOALS);
+    park(&mut jobs, old, 60, 0);
+    jobs.gave_way(new, KEEP_MS);
+    jobs.now_ms = KEEP_MS;
+    assert_eq!(
+        jobs.park(new, 60 * MIB),
+        Park::Demote {
+            ticket: old,
+            to: Place::Cold
+        }
+    );
+    jobs.gave_way(old, 0);
+    assert_eq!(jobs.park(old, MIB), Park::To(Place::Cold));
 }

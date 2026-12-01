@@ -37,7 +37,7 @@ use alloc::string::String;
 mod gate;
 mod kept;
 pub use gate::{Check, Gate};
-pub use kept::{KEPT_MS, Park};
+pub use kept::{KEEP_MS, KEPT_MS, Park, TURN_MS};
 
 /// The badge of a route that is no agent's.
 pub const NO_AGENT: u64 = 0;

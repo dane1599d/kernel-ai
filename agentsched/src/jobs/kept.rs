@@ -25,6 +25,14 @@ use alloc::vec::Vec;
 
 /// The longest a state is kept: 10 minutes, `kaimem::FORGET_UNDO_NS`.
 pub const KEPT_MS: u64 = 600_000;
+/// The longest turn of llm's loop, between two let-goes: an agent's run, cut at
+/// its 120 s ([`crate::REQUEST_MS`]), or one of the person's requests, at most
+/// two of the shell's 70 s rounds; with room.
+pub const TURN_MS: u64 = 180_000;
+/// How long an answer may carry on after it first gave way: [`KEPT_MS`] less
+/// a turn, so that, let go at the turn after it expires, no state is kept
+/// [`KEPT_MS`].
+pub const KEEP_MS: u64 = KEPT_MS - TURN_MS;
 
 /// A job's state out of its slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,8 +72,21 @@ impl Jobs {
         let Some(job) = self.jobs.get(&ticket).filter(|job| job.queued.is_some()) else {
             return Park::To(Place::Cold);
         };
-        if bytes == 0 {
+        if bytes == 0 || self.expired(ticket, self.now_ms) {
             return Park::To(Place::Cold);
+        }
+        // A snapshot past its time is dropped to make room, never spilled.
+        if let Some(old) = self
+            .kept
+            .iter()
+            .find(|(t, k)| k.place == Place::Ram && self.expired(**t, self.now_ms))
+            .map(|(t, _)| *t)
+            .filter(|_| self.ram_bytes(None) + bytes > self.pool_bytes)
+        {
+            return Park::Demote {
+                ticket: old,
+                to: Place::Cold,
+            };
         }
         let agent = AgentId(job.badge as u32);
         let share = self.sched.agents.get(&agent).and_then(|a| a.agent.budgets);
@@ -118,13 +139,13 @@ impl Jobs {
         self.since.entry(ticket).or_insert(now_ms);
     }
 
-    /// Whether job `ticket`'s state is [`KEPT_MS`] old or older: it may not
+    /// Whether job `ticket`'s state is [`KEEP_MS`] old or older: it may not
     /// carry on, from its slot or anywhere, and starts again from its prompt
     /// (which starts its age again, [`Jobs::from_prompt`]).
     pub fn expired(&self, ticket: u64, now_ms: u64) -> bool {
         self.since
             .get(&ticket)
-            .is_some_and(|since| now_ms.saturating_sub(*since) >= KEPT_MS)
+            .is_some_and(|since| now_ms.saturating_sub(*since) >= KEEP_MS)
     }
 
     /// Where job `ticket`'s state is kept, if out of its slot.
@@ -139,7 +160,7 @@ impl Jobs {
 
     /// The states to let go now, and where each is: every one whose job no
     /// longer waits (it finished, ended or was stopped), and every one kept
-    /// [`KEPT_MS`] or longer. They are no longer kept here; llm frees them.
+    /// [`KEEP_MS`] or longer. They are no longer kept here; llm frees them.
     /// An expired job keeps its age until it starts again from its prompt, so
     /// a state held in its slot alone cannot carry on past it either.
     pub fn let_go(&mut self, now_ms: u64) -> Vec<(u64, Place)> {

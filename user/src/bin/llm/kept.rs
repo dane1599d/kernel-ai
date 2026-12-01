@@ -11,9 +11,10 @@
 //! restored state is bit for bit what was saved (`llmproto` `kept_tests`).
 //!
 //! **Forgetting really forgets.** A kept state goes, scrubbed, when its job ends
-//! however it ends, and when it has been kept [`agentsched::jobs::KEPT_MS`] (10 minutes,
-//! a forgotten memory's time to come back): [`slot_held`] lets them go at every
-//! turn of llm's loop.
+//! however it ends. An answer carries on at most [`agentsched::jobs::KEEP_MS`]
+//! after it first gave way, and is let go at the next turn of llm's loop
+//! ([`slot_held`]), so nothing is kept [`agentsched::jobs::KEPT_MS`] (10
+//! minutes, a forgotten memory's time to come back).
 
 use super::Backends;
 use crate::agent::{now, question};
@@ -40,10 +41,10 @@ pub(super) fn set_up(backends: &mut Backends, granted: u64, test: Option<u64>) {
     };
     let bytes = mib.min(infer::kvstore::MAX_POOL_BYTES >> 20) << 20;
     let spills = local.set_pool(bytes);
-    // Opening the store zeroed what an llm before this one left in the region.
+    // What an llm before this one left in the region is zeroed on idle turns.
     if local.unscrubbed() > 0 {
         println!(
-            "agent: {} spill files a run before this one left could not be scrubbed",
+            "agent: {} spill files a run before this one left are zeroed on idle turns",
             local.unscrubbed()
         );
     }
@@ -62,7 +63,7 @@ pub(super) fn set_up(backends: &mut Backends, granted: u64, test: Option<u64>) {
 /// Job `ticket`'s answer that gave way, ready to carry on in the script slot:
 /// still there, or brought back from where it was kept. `None` when it starts
 /// again from its prompt (said when it had made tokens), as one kept
-/// [`agentsched::jobs::KEPT_MS`] does from anywhere, its slot too. Moving it
+/// [`agentsched::jobs::KEEP_MS`] does from anywhere, its slot too. Moving it
 /// back is not the job's model work (`Jobs::off_model`).
 pub(super) fn resume(
     backends: &mut Backends,
@@ -77,18 +78,21 @@ pub(super) fn resume(
         return None;
     };
     let began = sys::time_ns();
+    let failures = local.scrub_failures();
     let back = carry_on(local, ticket, badge, text, &partway, kept, expired);
-    // A kept copy not brought back is let go, scrubbed, either way.
-    if kept.is_some() && !back {
+    // A kept copy is let go, scrubbed, however it carries on: brought back
+    // (the store let it go as it read it), from its slot, or not at all.
+    if kept.is_some() {
         let_go(local, ticket);
     }
+    said_scrubs(local, ticket, failures);
     backends.jobs.off_model(ms_since(began));
     if back {
         return Some(partway);
     }
     if expired {
         println!(
-            "agent: job {ticket}'s answer was kept 10 minutes; it starts again from its prompt"
+            "agent: job {ticket}'s answer was kept its 7 minutes; it starts again from its prompt"
         );
     } else if partway.made() > 0 {
         println!(
@@ -235,13 +239,26 @@ const SMALLEST_POOLED: u64 =
 
 /// Lets job `ticket`'s kept state go, scrubbed, and says so if its zeros fail.
 fn let_go(local: &mut Local, ticket: u64) {
-    if !local.let_go(ticket) {
+    let failures = local.scrub_failures();
+    local.let_go(ticket);
+    said_scrubs(local, ticket, failures);
+}
+
+/// Says each zeroing that failed since `failures`, job `ticket`'s or a named
+/// file's: it stays named and is zeroed again on idle turns.
+fn said_scrubs(local: &Local, ticket: u64, failures: u64) {
+    let failed = local.scrub_failures().saturating_sub(failures);
+    if failed > 0 {
         println!(
-            "agent: job {ticket}'s spill file could not be scrubbed ({} left to zero)",
+            "agent: job {ticket}'s spill file could not be scrubbed ({failed} failed; {} left to zero)",
             local.unscrubbed()
         );
     }
 }
+
+/// Bytes of named files zeroed on each turn of llm's loop: about 16 calls of
+/// `KV_IO_BYTES`, tens of milliseconds, so the person's request is not held.
+const TIDY_BYTES: u64 = 8 << 20;
 
 fn ms_since(began: u64) -> u64 {
     sys::time_ns().saturating_sub(began) / 1_000_000
@@ -264,13 +281,20 @@ pub(super) fn slot_held(backends: &mut Backends) -> bool {
                 let_go(local, ticket);
             }
         }
+        let failures = local.scrub_failures();
+        local.tidy(TIDY_BYTES);
+        if local.scrub_failures() > failures {
+            println!(
+                "agent: a spill file named in the table could not be scrubbed; it is tried again"
+            );
+        }
     }
     let jobs = &backends.jobs;
     backends.partways.retain(|ticket, _| {
         let expired = jobs.expired(*ticket, at);
         if expired && jobs.waits(*ticket) {
             println!(
-                "agent: job {ticket}'s answer was kept 10 minutes; it starts again from its prompt"
+                "agent: job {ticket}'s answer was kept its 7 minutes; it starts again from its prompt"
             );
         }
         jobs.waits(*ticket) && !expired

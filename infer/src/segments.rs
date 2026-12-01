@@ -264,6 +264,33 @@ pub(crate) fn restore(
     Ok(core::mem::take(&mut *tokens))
 }
 
+/// [`restore`], its tokens added to `into` (the engine's cached ones) and its
+/// own copy of them wiped (F4: an agent's words leave no copy behind).
+pub(crate) fn restore_into(
+    key: &Key,
+    kv: &mut KvCache,
+    prompt: &[u32],
+    input: &mut dyn FnMut(&mut [u8]) -> bool,
+    into: &mut Vec<u32>,
+) -> Result<(), Refused> {
+    let tokens = Zeroizing::new(restore(key, kv, prompt, input)?);
+    into.extend_from_slice(&tokens);
+    Ok(())
+}
+
+/// [`restore_snapshot`], into `into` as [`restore_into`] does.
+pub(crate) fn restore_ram_into(
+    key: &Key,
+    kv: &mut KvCache,
+    prompt: &[u32],
+    from: &Snapshot,
+    into: &mut Vec<u32>,
+) -> Result<(), Refused> {
+    let tokens = Zeroizing::new(restore_snapshot(key, kv, prompt, from)?);
+    into.extend_from_slice(&tokens);
+    Ok(())
+}
+
 /// Writes `from` as the `kai-kv 1` file its slot would have been saved as, to
 /// `out`, in order: how a RAM snapshot the pool demotes becomes a spill file
 /// without the engine (ADR 0013 section 2). The bytes are those [`save`] writes

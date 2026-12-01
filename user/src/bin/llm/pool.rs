@@ -186,9 +186,19 @@ impl Local {
         self.kept.kept()
     }
 
-    /// Spill files let go whose zeros have not taken yet.
+    /// Spill files named whose zeros have not taken yet.
     pub fn unscrubbed(&self) -> usize {
         self.kept.unscrubbed()
+    }
+
+    /// Zeroings that have failed so far.
+    pub fn scrub_failures(&self) -> u64 {
+        self.kept.scrub_failures()
+    }
+
+    /// One idle turn's zeroing of named files: at most `budget` bytes.
+    pub fn tidy(&mut self, budget: u64) -> bool {
+        self.kept.tidy(budget)
     }
 }
 

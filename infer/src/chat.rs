@@ -321,9 +321,9 @@ impl<'a> Engine<'a> {
     ) -> Result<usize, crate::segments::Refused> {
         let prompt = self.chat.conversation(&self.tok, turns);
         self.cached.clear();
-        let tokens = crate::segments::restore(key, &mut self.kv, &prompt, input)?;
-        self.cached.extend_from_slice(&tokens);
-        let shared = tokens
+        crate::segments::restore_into(key, &mut self.kv, &prompt, input, &mut self.cached)?;
+        let shared = self
+            .cached
             .iter()
             .zip(&prompt)
             .take_while(|(a, b)| a == b)
@@ -362,9 +362,9 @@ impl<'a> Engine<'a> {
     ) -> Result<usize, crate::segments::Refused> {
         let prompt = self.chat.conversation(&self.tok, turns);
         self.cached.clear();
-        let tokens = crate::segments::restore_snapshot(key, &mut self.kv, &prompt, from)?;
-        self.cached.extend_from_slice(&tokens);
-        let shared = tokens
+        crate::segments::restore_ram_into(key, &mut self.kv, &prompt, from, &mut self.cached)?;
+        let shared = self
+            .cached
             .iter()
             .zip(&prompt)
             .take_while(|(a, b)| a == b)
