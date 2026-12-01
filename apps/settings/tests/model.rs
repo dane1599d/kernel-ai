@@ -287,7 +287,9 @@ fn a_memory_is_changed_or_forgotten_only_if_listed_and_new_words_fit_the_card() 
             text: "I use imperial units".into(),
         })
     );
-    for words in ["", "   ", "I use metric units", "my name is Zo\u{eb}"] {
+    // The same words as shown are sent: the page may be older than the memory.
+    assert!(s.edit_memory(4, "I use metric units").is_some());
+    for words in ["", "   ", "my name is Zo\u{eb}", "say \"hi\"", "a\\b"] {
         assert_eq!(s.edit_memory(4, words), None, "{words:?}");
     }
     assert_eq!(s.edit_memory(4, &"x".repeat(MAX_MEMORY_WORDS + 1)), None);

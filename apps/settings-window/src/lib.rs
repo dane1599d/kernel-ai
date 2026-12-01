@@ -31,7 +31,7 @@ use compsdk::{Component, ImportError};
 use minicbor::{Decode, Encode};
 use replies::Read;
 use requests::Applied;
-use uikit::widget::{UiError, UiEvent};
+use uikit::widget::{UiError, UiEvent, Value};
 
 /// The component's state schema.
 pub const SCHEMA: u32 = 1;
@@ -166,6 +166,9 @@ pub struct SettingsWindow {
     pending: Vec<(u32, Pending)>,
     /// Apps whose rows are still to be asked for, next first.
     to_ask: Vec<String>,
+    /// An edit or Forget all went to the shell's card, whose answer Settings
+    /// is not told: the memories are read again on the window's next event.
+    memories_stale: bool,
 }
 
 impl SettingsWindow {
@@ -176,6 +179,7 @@ impl SettingsWindow {
             shown: Shown::default(),
             pending: Vec::new(),
             to_ask: Vec::new(),
+            memories_stale: false,
         }
     }
 
@@ -286,6 +290,12 @@ impl SettingsWindow {
                 // What the shell kept is read again, so the page shows its word
                 // for it and not only what was asked.
                 let again = then.read_back();
+                // The card's answer comes later: the next event reads again.
+                if let Applied::Intent(Intent::EditMemory { .. } | Intent::ForgetAllMemories) =
+                    &then
+                {
+                    self.memories_stale = true;
+                }
                 // A row withheld or given back is read again for that app.
                 let rows = match &then {
                     Applied::Intent(Intent::Revoke { app, .. } | Intent::Restore { app, .. }) => {
@@ -368,14 +378,40 @@ impl SettingsWindow {
         }
     }
 
+    /// Reads the memories again before `event` is handled, if a card may have
+    /// changed them since the last read, or `event` turns to their page; not
+    /// while a read of them is waiting.
+    fn read_memories_for(&mut self, event: &UiEvent) {
+        let to_page = matches!(event, UiEvent::Changed(comp_settings_ui::TABS, Value::Index(i))
+            if Page::ALL.get(*i as usize) == Some(&Page::Memories));
+        let waiting = self.pending.iter().any(|(_, p)| {
+            matches!(
+                p,
+                Pending::Read(Read::Memories) | Pending::More(Read::Memories, _)
+            )
+        });
+        if (self.memories_stale || to_page) && !waiting {
+            self.memories_stale = false;
+            let ticket = send(Read::Memories.request());
+            self.wait_for(ticket, Pending::Read(Read::Memories));
+        }
+    }
+
     /// `settings_open`: shows a page, by the word the agent uses for it.
     pub fn act_open(&mut self, word: &str) -> Result<String, String> {
         let word = word.trim().to_ascii_lowercase();
+        // The agent never opens the memories' page: it would put Forget under
+        // the person's keys. Kai's `memory_list` shows them.
+        let opens = |page: &&Page| **page != Page::Memories;
         let at = Page::ALL
             .iter()
-            .position(|page| page_word(*page) == word)
+            .position(|page| opens(&page) && page_word(*page) == word)
             .ok_or_else(|| {
-                let words: Vec<&str> = Page::ALL.iter().map(|page| page_word(*page)).collect();
+                let words: Vec<&str> = Page::ALL
+                    .iter()
+                    .filter(opens)
+                    .map(|page| page_word(*page))
+                    .collect();
                 alloc::format!("Pages: {}.", words.join(", "))
             })?;
         self.view = View::page(at);
@@ -393,6 +429,7 @@ impl OnUi for SettingsWindow {
             self.shown.window = None;
             return sink.close(window);
         }
+        self.read_memories_for(event);
         let (redraw, intent) = comp_settings_ui::on_ui(&self.settings, &mut self.view, event);
         if let Some(intent) = intent {
             self.carry_out(&intent);
@@ -462,15 +499,72 @@ mod tests {
     #[test]
     fn every_page_opens_by_its_word_and_a_wrong_word_lists_them_all() {
         let mut app = SettingsWindow::new(0);
-        for page in Page::ALL {
+        let opened = Page::ALL.iter().filter(|p| **p != Page::Memories);
+        for &page in opened.clone() {
             let said = app.act_open(&page_word(page).to_ascii_uppercase());
             assert_eq!(said, Ok(format!("Showing {}.", page.title())), "{page:?}");
+            assert_eq!(Page::ALL[app.page()], page);
         }
         let why = app.act_open("everything").unwrap_err();
-        for page in Page::ALL {
+        for &page in opened {
             assert!(why.contains(page_word(page)), "{why}");
         }
         assert!(why.contains("network"), "{why}");
+    }
+
+    /// The agent's `settings_open` never shows the memories' page, where
+    /// Forget would sit under the person's keys.
+    #[test]
+    fn the_agent_cannot_open_the_memories_page() {
+        let mut app = SettingsWindow::new(0);
+        let why = app.act_open("memories").unwrap_err();
+        assert!(!why.contains("memories"), "{why}");
+        assert_eq!(app.page(), 0);
+    }
+
+    /// An edit's card is answered outside Settings: the window's next event
+    /// reads the memories again, and the page shows the words the yes kept.
+    #[test]
+    fn after_an_edit_asks_on_the_card_the_next_event_shows_the_new_words() {
+        let mut app = SettingsWindow::new(0);
+        app.pending.push((7, Pending::Read(Read::Memories)));
+        app.on_reply(7, Ok(b"1 I use metric units".to_vec()));
+        let edit = Intent::EditMemory {
+            id: 1,
+            text: "I use imperial units".into(),
+        };
+        let then = requests::plan(&app.settings.appearance, &edit)
+            .remove(0)
+            .then;
+        app.pending.push((8, Pending::Change(then)));
+        app.on_reply(8, Ok(b"it asks first: answer it on the card".to_vec()));
+        // Its read-back, before the card's answer, still shows the old words.
+        let back = app.pending.last().unwrap().0;
+        app.on_reply(back, Ok(b"1 I use metric units".to_vec()));
+        assert_eq!(app.settings.memories[0].text, "I use metric units");
+        // The person answers y on the card, then presses a key in Settings.
+        // (On the host no window opens, so `on_ui`'s first step is called.)
+        app.read_memories_for(&UiEvent::Pressed(comp_settings_ui::THEME));
+        let again = app
+            .pending
+            .iter()
+            .rev()
+            .find(|(_, p)| matches!(p, Pending::Read(Read::Memories)))
+            .map(|(t, _)| *t)
+            .expect("the memories are read again");
+        app.on_reply(again, Ok(b"1 I use imperial units".to_vec()));
+        assert_eq!(app.settings.memories[0].text, "I use imperial units");
+        assert!(!app.memories_stale);
+        // Turning to the page reads them too; one read waits at a time.
+        let to_page = UiEvent::Changed(comp_settings_ui::TABS, Value::Index(7));
+        app.read_memories_for(&to_page);
+        app.read_memories_for(&to_page);
+        let reads = app
+            .pending
+            .iter()
+            .filter(|(_, p)| matches!(p, Pending::Read(Read::Memories)))
+            .count();
+        assert_eq!(reads, 1);
     }
 
     /// The answer to `net` in pages: the second is asked for when the first

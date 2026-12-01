@@ -9,7 +9,7 @@
 //!
 //! Each request is checked when it is sent ([`classify`]) against the whole
 //! grammar of its verb, not only the verb, and tagged [`Kind::Read`] or
-//! [`Kind::Change`]. A read is one of nine exact lines. A change is passed on
+//! [`Kind::Change`]. A read is one of [`READS`]' exact lines, or a page of a long list. A change is passed on
 //! only for a real key or click: the request carries `user`, true only when it
 //! was queued during [`CoreInstance::ui_input`] or
 //! [`CoreInstance::ui_events_user`], and a call may send one change. A call
@@ -190,7 +190,8 @@ fn row_ok(text: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// The line a page of `net` or `rules` starts from: digits, nine at most.
+/// The line a page of `net`, `rules` or `memories` starts from: digits, nine
+/// at most.
 fn page_from(from: &str) -> bool {
     !from.is_empty() && from.len() <= 9 && from.bytes().all(|b| b.is_ascii_digit())
 }
@@ -204,7 +205,9 @@ fn memory_id(text: &str) -> bool {
 }
 
 /// `<id> <words>`, as `memory-edit` takes them: the words 1 to
-/// [`MAX_MEMORY_WORDS`] printable bytes with no space at either end.
+/// [`MAX_MEMORY_WORDS`] printable bytes with no space at either end; `"` and
+/// `\` are refused before it ([`classify`]), as `comp_settings::memory_words_ok`
+/// and the shell refuse them: the card cannot show them as typed.
 fn memory_edit(args: &str) -> bool {
     args.split_once(' ').is_some_and(|(id, words)| {
         memory_id(id)
@@ -222,8 +225,8 @@ fn app_row(args: &str) -> bool {
 }
 
 /// What `request` is, or why it is not a request an app may send. A read is one
-/// of [`READS`], exactly, `grants <app>`, or the next page of `net` or
-/// `rules` (`net <from>`). A change is a verb of [`CHANGES`] with arguments that
+/// of [`READS`], exactly, `grants <app>`, or the next page of `net`, `rules`
+/// or `memories` (`net <from>`). A change is a verb of [`CHANGES`] with arguments that
 /// fit that verb's grammar. Only printable ASCII is allowed, so no control,
 /// bidirectional or look-alike character reaches a log or a handler.
 pub fn classify(request: &str) -> Result<Kind, String> {
@@ -262,6 +265,11 @@ pub fn classify(request: &str) -> Result<Kind, String> {
         // A network grant's number, as `net` lists it (P5 task 13).
         "net-revoke" => {
             !args.is_empty() && args.len() <= 9 && args.bytes().all(|b| b.is_ascii_digit())
+        }
+        "memory-edit" if args.contains(['"', '\\']) => {
+            return Err(String::from(
+                "`memory-edit`: a memory's words hold no \" or \\, which the card cannot show",
+            ));
         }
         "memory-edit" => memory_edit(args),
         "memory-forget" => memory_id(args),

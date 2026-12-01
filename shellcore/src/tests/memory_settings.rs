@@ -134,3 +134,60 @@ fn forget_all_from_settings_asks_on_the_card_with_how_many() {
     let none = shell.settings(SETTINGS_APP, "memory-forget-all", true);
     assert!(none.is_err(), "{none:?}");
 }
+
+/// The card's question is built when the card opens: an edit queued for a
+/// memory forgotten since never shows its words.
+#[test]
+fn a_queued_edit_of_a_memory_forgotten_since_never_reaches_the_card() {
+    let (_, mut shell) = with_memory("I use metric units");
+    let edit = "memory-edit 1 I use imperial units";
+    assert_eq!(
+        shell.settings(SETTINGS_APP, edit, true).as_deref(),
+        Ok(ON_CARD)
+    );
+    // A Settings forget drops it at once.
+    assert!(
+        shell
+            .settings(SETTINGS_APP, "memory-forget 1", true)
+            .is_ok()
+    );
+    assert!(!shell.card_waiting());
+    assert!(shell.eval("undo").ok);
+    // Forgotten some other way, it is dropped when the card would open.
+    assert_eq!(
+        shell.settings(SETTINGS_APP, edit, true).as_deref(),
+        Ok(ON_CARD)
+    );
+    assert!(shell.memories_forgotten(99, &[1], crate::memrows::ran()).ok);
+    let card = shell.eval_console(TAKE_CARD);
+    assert!(card.ok && card.confirm.is_none(), "{card:?}");
+    assert!(!shell.card_waiting());
+}
+
+/// Words the store or the card would refuse are refused before any card, and
+/// the card asks about the words as they would be kept.
+#[test]
+fn an_edits_words_are_trimmed_and_checked_before_the_card() {
+    let (_, mut shell) = with_memory("I use metric units");
+    for bad in [
+        "memory-edit 1 say \"hi\"",
+        "memory-edit 1 a\\b",
+        "memory-edit 1    ",
+    ] {
+        let refused = shell.settings(SETTINGS_APP, bad, true);
+        assert!(refused.is_err(), "{bad:?}: {refused:?}");
+        assert!(!shell.card_waiting(), "{bad:?}");
+        // Each says why, not "too long, or not plain text".
+        let why = refused.unwrap_err();
+        assert!(!why.contains("too long"), "{bad:?}: {why}");
+    }
+    let asked = shell.settings(SETTINGS_APP, "memory-edit 1  I use imperial units ", true);
+    assert_eq!(asked.as_deref(), Ok(ON_CARD));
+    let menu = take_card(&mut shell);
+    assert!(
+        menu.question()
+            .ends_with("Change memory 1 to \"I use imperial units\"? y/n"),
+        "{}",
+        menu.question()
+    );
+}

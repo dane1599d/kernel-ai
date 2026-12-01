@@ -88,17 +88,6 @@ fn name_ok(name: &str, max: usize) -> bool {
         && !name.contains("  ")
 }
 
-/// A memory's new words as the host takes them (`wasmhost::settings`):
-/// printable ASCII, 1 to [`comp_settings::MAX_MEMORY_WORDS`] bytes, no space
-/// at either end.
-fn words_ok(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= comp_settings::MAX_MEMORY_WORDS
-        && text.bytes().all(|b| (0x20..=0x7e).contains(&b))
-        && !text.starts_with(' ')
-        && !text.ends_with(' ')
-}
-
 fn on(b: bool) -> &'static str {
     if b { "on" } else { "off" }
 }
@@ -164,7 +153,7 @@ pub fn plan(before: &Appearance, intent: &Intent) -> Vec<Planned> {
         Intent::RestartWindow(Some((start, end))) => one(format!("restart-window {start} {end}")),
         Intent::RestartWindow(None) => one(String::from("restart-window off")),
         Intent::RevokeNet(id) => one(format!("net-revoke {id}")),
-        Intent::EditMemory { id, text } if words_ok(text) => {
+        Intent::EditMemory { id, text } if comp_settings::memory_words_ok(text) => {
             one(format!("memory-edit {id} {text}"))
         }
         Intent::ForgetMemory(id) => one(format!("memory-forget {id}")),
@@ -481,7 +470,7 @@ mod tests {
         assert_eq!(sent(&Intent::ForgetMemory(3)), ["memory-forget 3"]);
         assert_eq!(sent(&Intent::ForgetAllMemories), ["memory-forget-all"]);
         // Words the host would refuse are not sent.
-        for text in ["", " padded", "Zo\u{eb}"] {
+        for text in ["", " padded", "Zo\u{eb}", "say \"hi\"", "a\\b"] {
             let bad = Intent::EditMemory {
                 id: 3,
                 text: text.into(),

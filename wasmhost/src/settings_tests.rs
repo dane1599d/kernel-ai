@@ -525,6 +525,8 @@ fn memories_list_and_the_memory_rows_take_a_number_and_words() {
         "memory-edit 1  x",
         "memory-edit 1 x ",
         "memory-edit 1 Zo\u{eb}",
+        "memory-edit 1 say \"hi\"",
+        "memory-edit 1 a\\b",
         long.as_str(),
         "memory-forget-all ",
         "memory-forget-all 1",

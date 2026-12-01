@@ -10,6 +10,12 @@ use crate::*;
 use comp_settings::MAX_MEMORY_WORDS;
 use uikit::widget::TextField;
 
+/// The memories the page shows: as many rows as the window's height holds
+/// under the words, Forget all and a "more" line (`tests/window.rs` holds
+/// each inside the window). The page has no scroll, so a row past them would
+/// be drawn off the window yet take focus; the rest are counted instead.
+pub const MEMORY_ROWS_SHOWN: usize = 7;
+
 pub(crate) fn memories(s: &Settings, view: &mut View, tree: &mut Vec<Entry>) {
     if s.memories.is_empty() {
         view.shown.memories = rows::Slots::default();
@@ -53,7 +59,7 @@ pub(crate) fn memories(s: &Settings, view: &mut View, tree: &mut Vec<Entry>) {
     let slots = view.shown.memories.place(&ids);
     let mut room = Room::of(tree);
     let mut fitted = 0;
-    for (m, slot) in s.memories.iter().zip(slots) {
+    for (m, slot) in s.memories.iter().zip(slots).take(MEMORY_ROWS_SHOWN) {
         let at = MEMORY + slot as u32;
         let button = |id: NodeId, text: &str, action: &str| {
             entry(

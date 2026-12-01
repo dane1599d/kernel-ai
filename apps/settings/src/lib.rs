@@ -131,6 +131,19 @@ pub struct MemoryLine {
 /// refuses more ([`Settings::edit_memory`] keeps under it).
 pub const MAX_MEMORY_WORDS: usize = 64;
 
+/// Whether `text` is new words for a memory as the host and the shell's card
+/// take them: 1 to [`MAX_MEMORY_WORDS`] bytes of printable ASCII, no space
+/// at either end, and no `"` or `\`, which the card cannot show as typed.
+pub fn memory_words_ok(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_MEMORY_WORDS
+        && text
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+        && !text.starts_with(' ')
+        && !text.ends_with(' ')
+}
+
 /// What Settings asks the OS to do for a choice. Each is one of the agent's
 /// rows, so it is logged and undoable.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,16 +258,13 @@ impl Settings {
             .then_some(Intent::RevokeNet(id))
     }
 
-    /// Changing memory `id` to `text`, trimmed, if it is listed and `text` is
-    /// new words that fit the shell's card: printable ASCII, at most
-    /// [`MAX_MEMORY_WORDS`] bytes, and not what it says now.
+    /// Changing memory `id` to `text`, trimmed, if it is listed and `text`
+    /// fits the shell's card ([`memory_words_ok`]). Words the same as the
+    /// page shows are still sent: the page may be older than the memory.
     pub fn edit_memory(&self, id: u64, text: &str) -> Option<Intent> {
         let text = text.trim();
-        let fits = !text.is_empty()
-            && text.len() <= MAX_MEMORY_WORDS
-            && text.bytes().all(|b| (0x20..=0x7e).contains(&b));
-        let listed = self.memories.iter().find(|m| m.id == id)?;
-        (fits && listed.text != text).then(|| Intent::EditMemory {
+        let listed = self.memories.iter().any(|m| m.id == id);
+        (listed && memory_words_ok(text)).then(|| Intent::EditMemory {
             id,
             text: String::from(text),
         })

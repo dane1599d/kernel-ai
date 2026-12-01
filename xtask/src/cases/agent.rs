@@ -381,6 +381,7 @@ pub(super) const CASES: &[TestCase] = &[
         data: Some(DATA),
         memory_mib: Some(KEEP_RUNNING_MIB),
         min_timeout: Some(std::time::Duration::from_secs(300)),
+        forbid: MEM_SETTINGS_FORBID,
         ..case("mem-settings", "test=mem-settings")
     },
     // G3: a goal with a minute to its deadline waits for the person on the card
@@ -411,6 +412,20 @@ pub(super) const CASES: &[TestCase] = &[
         min_timeout: Some(Duration::from_secs(300)),
         ..case("goal-checkin", "test=goal-checkin")
     },
+];
+
+/// [`super::FORBID`], and the words the keys type into Settings: no line
+/// may echo them, since the window, the card and the log name the memory by
+/// its number. (Its first words are the person's own line, which the case
+/// logs as it types it.)
+const MEM_SETTINGS_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    super::ROOM_WARNING,
+    "imperial",
 ];
 
 /// [`GOAL_FORBID`], and the third step's run: nobody answers its card.

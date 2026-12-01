@@ -643,7 +643,8 @@ impl Shell {
     }
 }
 
-fn answer(reply: Reply) -> Result<String, String> {
+/// A row's reply as a `kai:settings` answer.
+pub(crate) fn answer(reply: Reply) -> Result<String, String> {
     match reply.ok {
         true => Ok(reply.text),
         false => Err(reply.text),

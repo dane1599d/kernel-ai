@@ -11,6 +11,7 @@ extern crate alloc;
 
 mod events;
 mod memories;
+pub use memories::MEMORY_ROWS_SHOWN;
 mod rows;
 mod tree;
 
