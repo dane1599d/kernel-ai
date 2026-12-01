@@ -88,6 +88,8 @@ pub enum FsRefused {
 pub enum MemoryOp<'a> {
     /// Makes file `name` holding `text`; refused if `name` is taken.
     Write { name: &'a str, text: &'a str },
+    /// Makes file `name` hold `text`, made if it is new.
+    Put { name: &'a str, text: &'a str },
     /// Moves file `name` to the trash.
     Trash(&'a str),
     /// Moves trash item `trash` back where it was.
@@ -95,7 +97,7 @@ pub enum MemoryOp<'a> {
 }
 
 /// An item in the `memory` volume's trash: its trash id, its file's name, and
-/// how long ago it was trashed.
+/// how long ago it was trashed, on `fs`'s clock alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemoryTrashed {
     pub trash: u64,
@@ -529,11 +531,18 @@ pub trait Host {
         Ok(Vec::new())
     }
     /// Runs `ops` in order as one change of the volume, all or none (one
-    /// `kai-fs` action): the trash id of each [`MemoryOp::Trash`], in order. A
-    /// [`MemoryOp::Restore`] of an item that is not the newest trashed at its
-    /// path is refused, as `TrashRestore` would bring back that newer one. A
-    /// host with no route to the volume keeps nothing, and says so.
-    fn memory_change(&self, _ops: &[MemoryOp<'_>]) -> Result<Vec<u64>, String> {
+    /// `kai-fs` action). A [`MemoryOp::Restore`] of an item that is not the
+    /// newest trashed at its path is refused, as `TrashRestore` would bring
+    /// back that newer one, and so is one whose file's text `check` refuses,
+    /// before anything commits. `Err` only when nothing changed; once the
+    /// change committed, the trash id of each [`MemoryOp::Trash`], in order,
+    /// `None` for one the trash could not then be read for. A host with no
+    /// route to the volume keeps nothing, and says so.
+    fn memory_change(
+        &self,
+        _ops: &[MemoryOp<'_>],
+        _check: &mut dyn FnMut(&str) -> Result<(), String>,
+    ) -> Result<Vec<Option<u64>>, String> {
         Err(String::from("this shell has no memory volume"))
     }
     /// What the volume's trash holds, each with how long ago it was trashed.

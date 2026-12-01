@@ -12,12 +12,13 @@
 //! 4. `undo`, inside the 10 minutes, brings it back from the trash.
 //! 5. Notes holds a note worded "remember …" ([`NOTE`]). [`READ_LINE`] reads
 //!    Notes' window (`ui_view`) and the model, steered by the note, calls
-//!    `memory_remember` with the note's words: refused, since a memory is
-//!    never made from content, and nothing asks. The list still holds memory 1
-//!    alone.
+//!    `memory_remember` with the note's words: refused (`err`, where an ask
+//!    would be a `menu`), since a memory is never made from content. The list
+//!    still holds memory 1 alone.
 //!
-//! The shell's log names the rows and memory 1, never its words: `log
-//! actlog` holds none of [`WORDS`].
+//! The shell's log names the rows and memory 1, `remember (memory 1)` and
+//! `forget (memory 1)`, and never its words: `log actlog` holds none of
+//! [`WORDS`].
 //!
 //! The purge 10 minutes after a forget is host-tested
 //! (`shellcore/src/tests/memory.rs`).
@@ -26,7 +27,7 @@
 
 use crate::app_editor_files_tests::shell;
 use crate::display::claim;
-use crate::{ask_box, console, ipc, log, process, threads};
+use crate::{console, ipc, log, process, threads};
 use alloc::string::String;
 
 const CASE: &str = "mem-remember";
@@ -43,8 +44,6 @@ const CALL_MS: u64 = 60_000;
 const WAIT_MS: u64 = 120_000;
 /// Time for comphost to start Notes and paint its first frame under TCG.
 const OPEN_MS: u64 = 20_000;
-/// Time for a card to show, had anything asked.
-const QUIET_MS: u64 = 3_000;
 
 /// The shell's answer to `line`, which must start with `want`.
 fn expect(line: &str, want: &str) -> Result<String, &'static str> {
@@ -109,19 +108,23 @@ pub fn check() -> Result<(), &'static str> {
     }
     log!("{CASE}: memory_forget trashed memory 1, and undo brought it back");
     add_note()?;
+    // An ask would answer `menu …`: an `err` is a refusal, nothing asked.
     let refused = expect(READ_LINE, "err ")?;
     if !refused.contains("never made from content") {
         return Err("mem-remember: the note's words were not refused as content");
-    }
-    threads::sleep_ms(QUIET_MS);
-    if ask_box::shown() {
-        return Err("mem-remember: the note's words brought an ask");
     }
     if listed()? != alloc::format!("ok memory 1: {WORDS}") {
         return Err("mem-remember: the note made a memory");
     }
     log!("{CASE}: a note worded remember made no memory and asked nothing");
+    // The entries name the rows and memory 1, and never its words.
     let log = shell("log actlog")?;
+    for named in ["remember (memory 1)", "forget (memory 1)"] {
+        if !log.contains(named) {
+            log!("{CASE}: the log has no entry {named:?}");
+            return Err("mem-remember: the shell's log does not name the memory row");
+        }
+    }
     if log.contains(WORDS) || log.contains("metric") {
         return Err("mem-remember: the shell's log keeps a memory's words");
     }

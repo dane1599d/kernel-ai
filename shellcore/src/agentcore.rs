@@ -121,16 +121,14 @@ impl Shell {
                 return None;
             }
         };
-        // A memory row's line and arguments may hold a memory's words: from
-        // here on its audit line, entries and model turn name the row alone.
-        let scrub = crate::memrows::scrubbed(&call.name);
-        let called = match scrub {
+        // A memory row's line and arguments may hold a memory's words: its
+        // audit line names the row alone, in every round.
+        let first = match crate::memrows::scrubbed(&call.name) {
             Some(row) => String::from(row),
             None => call.text(),
         };
         self.host
-            .audit(&format!("request {id}: the model called {called}"));
-        self.memory_book.scrub = scrub.map(|row| (id, row));
+            .audit(&format!("request {id}: the model called {first}"));
         // A view the model asked for comes back to it once (ADR 0005 §6).
         let call = match self.second_round(id, &asked, call) {
             crate::ui::Round::First(call) => call,
@@ -143,6 +141,15 @@ impl Shell {
                 return Some(reply);
             }
         };
+        // The call that runs, from whichever round: a memory row's entries
+        // and model turn name the row alone, its call tagged with no
+        // arguments (r204 items 3 and 4).
+        let scrub = crate::memrows::scrubbed(&call.name);
+        let called = match scrub {
+            Some(row) => crate::memrows::scrubbed_call(row),
+            None => call.text(),
+        };
+        self.memory_book.scrub = scrub.map(|row| (id, row));
         self.showed = Showed::default();
         let outcome = self.execute(id, request, &call);
         self.steered = None;
@@ -150,9 +157,9 @@ impl Shell {
             let logged = self.memory_book.logged.take();
             logged.unwrap_or_else(|| crate::memrows::line(row, None))
         });
-        let (request, called) = match &scrubbed {
-            Some(line) => (line.as_str(), called),
-            None => (request, call.text()),
+        let request = match &scrubbed {
+            Some(line) => line.as_str(),
+            None => request,
         };
         let showed = core::mem::take(&mut self.showed);
         // A turn that asked is remembered once it is answered (`actions`).

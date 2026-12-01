@@ -564,13 +564,21 @@ impl Host for System {
         self.state.memory().files()
     }
 
-    /// As the rules are written: with the line's files, if it changed any.
-    fn memory_change(&self, ops: &[shellcore::MemoryOp<'_>]) -> Result<Vec<u64>, String> {
-        self.state.memory().change(ops, self.own_action())
+    /// As an action of its own, all or none: any action the line left open
+    /// lands first, as `cc build`'s artifact does.
+    fn memory_change(
+        &self,
+        ops: &[shellcore::MemoryOp<'_>],
+        check: &mut dyn FnMut(&str) -> Result<(), String>,
+    ) -> Result<Vec<Option<u64>>, String> {
+        self.files.commit().map_err(|e| e.to_string())?;
+        self.state
+            .memory()
+            .change(ops, check, self.files.next_action())
     }
 
     fn memory_trash_list(&self) -> Result<Vec<shellcore::MemoryTrashed>, String> {
-        self.state.memory().trash_list()
+        self.state.memory().trash_list(self.own_action())
     }
 
     /// Outside any action, as `TrashDrop` must be: while the line's is open
@@ -694,8 +702,8 @@ impl Host for System {
 }
 
 impl System {
-    /// The action a memory change goes in: the line's open one (`None`), so
-    /// it lands with the line's files, or one of its own.
+    /// An action of its own for reading `fs`'s clock, or `None` while the
+    /// line's is open: the reading waits for the next sweep.
     fn own_action(&self) -> Option<u64> {
         (!self.files.is_open()).then(|| self.files.next_action())
     }

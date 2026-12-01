@@ -14,7 +14,11 @@ impl FakeHost {
     }
 
     /// One step of [`Host::memory_change`]: the trash id, for a Trash.
-    fn memory_op(&self, op: crate::MemoryOp<'_>) -> Result<Option<u64>, String> {
+    fn memory_op(
+        &self,
+        op: crate::MemoryOp<'_>,
+        check: &mut dyn FnMut(&str) -> Result<(), String>,
+    ) -> Result<Option<u64>, String> {
         let mut files = self.memory_files.borrow_mut();
         let mut trash = self.memory_trash.borrow_mut();
         match op {
@@ -22,6 +26,10 @@ impl FakeHost {
                 if files.contains_key(name) {
                     return Err(format!("{name} is there already"));
                 }
+                files.insert(name.into(), text.into());
+                Ok(None)
+            }
+            crate::MemoryOp::Put { name, text } => {
                 files.insert(name.into(), text.into());
                 Ok(None)
             }
@@ -44,6 +52,7 @@ impl FakeHost {
                 if files.contains_key(&name) {
                     return Err(format!("{name} is there already"));
                 }
+                check(&trash[at].2)?;
                 let (_, name, text, _) = trash.remove(at);
                 files.insert(name, text);
                 Ok(None)
@@ -147,10 +156,19 @@ impl Host for FakeHost {
         ))
     }
 
+    /// As llm keeps a turn: only one `decode_remember` takes.
     fn remember(&self, line: &str, call: &str, result: &str) {
-        self.remembered
-            .borrow_mut()
-            .push((line.into(), call.into(), result.into()));
+        let wire = format!(
+            "remember {} {} {}\n{line}{call}{result}",
+            line.len(),
+            call.len(),
+            result.len()
+        );
+        if llmproto::act::history::decode_remember(&wire).is_some() {
+            self.remembered
+                .borrow_mut()
+                .push((line.into(), call.into(), result.into()));
+        }
     }
 
     fn forget(&self) -> Result<(), String> {
@@ -295,13 +313,17 @@ impl Host for FakeHost {
     /// As one kai-fs action: all of `ops` or none. A Write of a name the
     /// root holds is refused (CreateFile), and a Restore is TrashRestore's of
     /// the item's path, so one that is not the newest there is refused.
-    fn memory_change(&self, ops: &[crate::MemoryOp<'_>]) -> Result<Vec<u64>, String> {
+    fn memory_change(
+        &self,
+        ops: &[crate::MemoryOp<'_>],
+        check: &mut dyn FnMut(&str) -> Result<(), String>,
+    ) -> Result<Vec<Option<u64>>, String> {
         let files_before = self.memory_files.borrow().clone();
         let trash_before = self.memory_trash.borrow().clone();
         let mut trashed = Vec::new();
         let mut done = Ok(());
         for op in ops {
-            done = self.memory_op(*op).map(|id| trashed.extend(id));
+            done = self.memory_op(*op, check).map(|id| trashed.extend(id));
             if done.is_err() {
                 break;
             }
@@ -312,7 +334,11 @@ impl Host for FakeHost {
             return Err(why);
         }
         self.memory_changes.set(self.memory_changes.get() + 1);
-        Ok(trashed)
+        // A trash that cannot be read after the commit: the change stands.
+        if self.memory_list_fails.get() {
+            return Ok(trashed.iter().map(|_| None).collect());
+        }
+        Ok(trashed.into_iter().map(Some).collect())
     }
 
     fn memory_trash_list(&self) -> Result<Vec<crate::MemoryTrashed>, String> {

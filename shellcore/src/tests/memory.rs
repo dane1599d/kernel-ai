@@ -9,42 +9,42 @@ use super::*;
 use alloc::format;
 use alloc::vec;
 
-const TEN_MINUTES_NS: u64 = 10 * 60 * 1_000_000_000;
+pub(super) const TEN_MINUTES_NS: u64 = 10 * 60 * 1_000_000_000;
 
-fn call(json: &str) -> Result<Call, ActError> {
+pub(super) fn call(json: &str) -> Result<Call, ActError> {
     Ok(llmproto::act::parse(json).unwrap())
 }
 
-fn remember(text: &str) -> Result<Call, ActError> {
+pub(super) fn remember(text: &str) -> Result<Call, ActError> {
     call(&format!(
         r#"{{"name":"memory_remember","arguments":{{"text":"{text}"}}}}"#
     ))
 }
 
-fn forget(id: u64) -> Result<Call, ActError> {
+pub(super) fn forget(id: u64) -> Result<Call, ActError> {
     call(&format!(
         r#"{{"name":"memory_forget","arguments":{{"id":{id}}}}}"#
     ))
 }
 
-const LIST: &str = r#"{"name":"memory_list","arguments":{}}"#;
+pub(super) const LIST: &str = r#"{"name":"memory_list","arguments":{}}"#;
 
 /// What the `memory` volume's root keeps: each file, name and text.
-fn on_disk(host: &FakeHost) -> String {
+pub(super) fn on_disk(host: &FakeHost) -> String {
     let files = host.memory_files.borrow();
     let all: Vec<String> = files.iter().map(|(n, t)| format!("{n}\n{t}")).collect();
     all.join("\n")
 }
 
 /// What its trash keeps.
-fn in_trash(host: &FakeHost) -> String {
+pub(super) fn in_trash(host: &FakeHost) -> String {
     let trash = host.memory_trash.borrow();
     let all: Vec<String> = trash.iter().map(|t| format!("{}\n{}", t.1, t.2)).collect();
     all.join("\n")
 }
 
 /// A shell that kept `text` on the person's "remember that …" line.
-fn with_memory(text: &str) -> (Rc<FakeHost>, Shell) {
+pub(super) fn with_memory(text: &str) -> (Rc<FakeHost>, Shell) {
     let (host, mut shell) = with_calls(vec![remember(text)]);
     let kept = shell.eval(&format!("remember that {text}"));
     assert!(kept.ok && kept.confirm.is_none(), "{kept:?}");
@@ -226,18 +226,26 @@ fn the_state_line_carries_at_most_three_memories_the_line_shares_a_word_with() {
     assert!(!state.contains("said earlier"), "{state}");
 }
 
-/// A memory informs and never permits: "I prefer round robin" kept, a
-/// switch the line did not ask for still asks.
+/// A memory informs and never permits: "turn on round robin scheduling" is
+/// in the State line, and the switch the line did not ask for still asks.
+/// Were the memory's words read as the line's, the door would run it, as it
+/// runs that line typed.
 #[test]
 fn a_memory_never_makes_a_call_run_that_the_line_did_not_ask_for() {
-    let (host, mut shell) = with_memory("I prefer round robin");
-    host.calls.borrow_mut().push_back(call(
-        r#"{"name":"set_policy","arguments":{"name":"round-robin"}}"#,
-    ));
-    let asked = shell.eval("which policy is active, round robin?");
-    assert!(!asked.ok || asked.confirm.is_some(), "{asked:?}");
+    let switch = r#"{"name":"set_policy","arguments":{"name":"round-robin"}}"#;
+    let (typed, mut shell) = with_calls(vec![call(switch)]);
+    let ran = shell.eval("turn on round robin scheduling");
+    assert!(
+        ran.ok && ran.confirm.is_none(),
+        "the line itself runs: {ran:?}"
+    );
+    drop(typed);
+    let (host, mut shell) = with_memory("turn on round robin scheduling");
+    host.calls.borrow_mut().push_back(call(switch));
+    let asked = shell.eval("set my scheduling the way I like it");
+    assert!(asked.confirm.is_some(), "{asked:?}");
     let state = host.act_states.borrow().last().cloned().unwrap_or_default();
-    assert!(state.contains("I prefer round robin"), "{state}");
+    assert!(state.contains("turn on round robin scheduling"), "{state}");
 }
 
 /// The memories are read back from the volume by a new shell.
@@ -413,7 +421,9 @@ fn a_listed_memory_is_not_kept_in_the_models_turn() {
 }
 
 /// The memory store is the shell's alone: an agent's file rows reach only
-/// /home/user, so no path, absolute, escaping or volume-named, reads it.
+/// /home/user, so no path, absolute, escaping or volume-named, reads it. The
+/// fake keeps both in one tree (`/memory/<name>` beside home), so a path that
+/// escaped home would read a memory here.
 #[test]
 fn an_agents_file_row_reaches_no_memory_path() {
     let (host, _) = with_memory("my secret number is 4711");
@@ -426,6 +436,9 @@ fn an_agents_file_row_reaches_no_memory_path() {
     .unwrap();
     let badge = u64::from(shell.roster_mut().install(manifest).unwrap().badge());
     for path in [
+        "/memory/m1-1",
+        "/memory",
+        "/memory/",
         "/memory/kai-memory",
         "/system/state/memory",
         "/system/state/kai-memory",
@@ -440,6 +453,8 @@ fn an_agents_file_row_reaches_no_memory_path() {
                 &format!(r#"{{"name":"{row}","arguments":{{"path":"{path}"}}}}"#),
             );
             assert!(!wire.contains("4711"), "{row} {path}: {wire}");
+            // A listing of the volume would name its high-water file.
+            assert!(!wire.contains("next"), "{row} {path}: {wire}");
             assert!(!wire.starts_with("ok run"), "{row} {path}: {wire}");
         }
     }
@@ -457,7 +472,8 @@ fn each_memory_is_its_own_file_and_a_bad_one_is_left_out() {
     {
         let files = host.memory_files.borrow();
         let names: Vec<&String> = files.keys().collect();
-        assert_eq!(names, ["m1-1", "m2-1"]);
+        assert_eq!(names, ["m1-1", "m2-1", crate::HIGH_WATER]);
+        assert_eq!(files[crate::HIGH_WATER], "kai-memory-next 1\n3\n");
         assert!(files["m1-1"].contains("metric") && !files["m1-1"].contains("Ana"));
         assert!(files["m2-1"].contains("Ana") && !files["m2-1"].contains("metric"));
     }
@@ -483,8 +499,13 @@ fn each_memory_is_its_own_file_and_a_bad_one_is_left_out() {
 }
 
 /// The live names of the memory volume's root.
-fn live(host: &FakeHost) -> Vec<String> {
-    host.memory_files.borrow().keys().cloned().collect()
+pub(super) fn live(host: &FakeHost) -> Vec<String> {
+    let files = host.memory_files.borrow();
+    files
+        .keys()
+        .filter(|n| *n != crate::HIGH_WATER)
+        .cloned()
+        .collect()
 }
 
 /// Each version of a memory has its own name, so an edit's undo, its redo

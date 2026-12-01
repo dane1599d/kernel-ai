@@ -412,7 +412,8 @@ fn the_fixed_line_is_cut_to_the_result_limit_on_a_character() {
         outcome: Some(format!("Done: {}", "é".repeat(400))),
         withheld: false,
     };
-    crate::agentcore::remember(host.as_ref(), "line", "call", "reply", &showed);
+    let call = r#"{"name":"say","arguments":{}}"#;
+    crate::agentcore::remember(host.as_ref(), "line", call, "reply", &showed);
     let remembered = last_remembered(&host);
     assert!(remembered.len() <= 300, "{}", remembered.len());
     assert!(remembered.starts_with(&format!("{SHOWED_PAGE}. Done: é")));

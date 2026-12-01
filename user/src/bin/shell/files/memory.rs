@@ -1,27 +1,33 @@
 //! The `memory` volume (ADR 0013 §3, M2): the person's memories, one file
-//! `m<id>` each in its root, which the shell alone reaches.
+//! `m<id>-<v>` per version of each in its root, and the high-water file,
+//! which the shell alone reaches.
 //!
 //! The root is asked for with [`Request::MemoryRoot`] on the `/system/state`
 //! `Dir` and kept here, private: no route, script, app or agent is ever handed
 //! it or a handle beneath it, and no file row resolves through it (those go
 //! through `Files`' home `Dir` only). Each change, however many files it
-//! writes, trashes or brings back, is one action of its own, or part of the
-//! line's open one, as `/system/state`'s files are: all of it lands or none.
+//! writes, trashes or brings back, is one action of its own: all of it lands
+//! or none.
 
-use super::{ask, close, expect_done, list, open, read_all, unexpected, write_all};
+use super::{ask, close, expect_done, open, read_all, unexpected, write_all};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use fsproto::{How, Reply, Request, TrashItem};
 use kabi::handle::{Handle, Rights};
-use shellcore::{MemoryOp, MemoryTrashed};
+use shellcore::{HIGH_WATER, MemoryOp, MemoryTrashed};
 use user::sys;
+
+/// How long a reading of `fs`'s clock is used before it is read again.
+const CLOCK_EVERY_NS: u64 = 60 * 1_000_000_000;
 
 /// The `memory` volume's root, asked for once on `/system/state`.
 pub struct MemoryVol {
     state: Option<Handle>,
     root: Cell<Option<Handle>>,
+    /// `fs`'s clock as last read, and when (the shell's uptime) it was.
+    clock: Cell<Option<(u64, u64)>>,
 }
 
 impl MemoryVol {
@@ -30,6 +36,7 @@ impl MemoryVol {
         Self {
             state,
             root: Cell::new(None),
+            clock: Cell::new(None),
         }
     }
 
@@ -50,32 +57,53 @@ impl MemoryVol {
         }
     }
 
-    /// Every file in the root, with its text; folders (the trash's own) are
-    /// not memories and are passed over.
+    /// Every file in the root, with its text, the listing paged to its end
+    /// (512 memories and their versions are past one listing's 200); folders
+    /// (the trash's own) are passed over.
     pub fn files(&self) -> Result<Vec<(String, String)>, String> {
         let root = self.root()?;
         let mut files = Vec::new();
-        for name in list(root)? {
-            if name.ends_with('/') {
-                continue;
+        let mut after = None;
+        loop {
+            let request = Request::List {
+                after,
+                max: fsproto::MAX_LIST,
+            };
+            let (page, more) = match ask(root, request)?.0 {
+                Reply::Listed { names, more } => (names, more),
+                other => return Err(unexpected(&other)),
+            };
+            for listed in page {
+                if listed.kind != fsproto::Kind::File {
+                    continue;
+                }
+                let file = open(root, &listed.name, How::Existing, Rights::READ)?;
+                let text = read_all(file);
+                close(file);
+                files.push((listed.name, text?));
             }
-            let file = open(root, &name, How::Existing, Rights::READ)?;
-            let text = read_all(file);
-            close(file);
-            files.push((name, text?));
+            match more {
+                Some(cursor) => after = Some(cursor),
+                None => return Ok(files),
+            }
         }
-        Ok(files)
     }
 
-    /// Runs `ops` in order as one action (the line's open one if `action`
-    /// is `None`, else action `action` of its own): all of them or none. The
-    /// trash id of each Trash, in order.
+    /// Runs `ops` in order as action `action`, of its own: all of them or
+    /// none. Each restored file's text goes to `check` before the commit, and
+    /// one it refuses aborts the whole. Once committed, the trash id of each
+    /// Trash, in order, `None` for one the trash could not then be read for.
     ///
     /// `TrashRestore` brings back the newest item trashed at a path, so a
     /// Restore of one that is not the newest there, before or after this
     /// change's own Trashes, is refused before anything is asked, never
     /// mistaken for it.
-    pub fn change(&self, ops: &[MemoryOp<'_>], action: Option<u64>) -> Result<Vec<u64>, String> {
+    pub fn change(
+        &self,
+        ops: &[MemoryOp<'_>],
+        check: &mut dyn FnMut(&str) -> Result<(), String>,
+        action: u64,
+    ) -> Result<Vec<Option<u64>>, String> {
         let root = self.root()?;
         let items = self.items()?;
         let mut restores = Vec::new();
@@ -107,33 +135,39 @@ impl MemoryVol {
                         close(file);
                         wrote?;
                     }
+                    MemoryOp::Put { name, text } => put(root, name, text)?,
                     MemoryOp::Trash(name) => {
                         expect_done(root, Request::Trash { name: name.into() })?;
                     }
                     MemoryOp::Restore(_) => {
                         let path = restores.next().cloned().unwrap_or_default();
-                        expect_done(root, Request::TrashRestore { path })?;
+                        expect_done(root, Request::TrashRestore { path: path.clone() })?;
+                        let file = open(root, &path, How::Existing, Rights::READ)?;
+                        let text = read_all(file);
+                        close(file);
+                        check(&text?)?;
                     }
                 }
             }
             Ok(())
         })?;
-        // The newest item that was each trashed name is the one just trashed.
-        let items = self.items()?;
-        ops.iter()
+        // Committed: a trash that cannot be read now leaves the change made.
+        let items = self.items().unwrap_or_default();
+        Ok(ops
+            .iter()
             .filter_map(|op| match *op {
                 MemoryOp::Trash(name) => Some(name),
                 _ => None,
             })
             .map(|name| {
+                // The newest item that was the name is the one just trashed.
                 items
                     .iter()
                     .rev()
                     .find(|item| item.path == name)
                     .map(|item| item.id)
-                    .ok_or_else(|| format!("{name} is not in the trash after it was trashed"))
             })
-            .collect()
+            .collect())
     }
 
     /// Removes trash item `trash` for good, with every snapshot of the volume
@@ -147,13 +181,17 @@ impl MemoryVol {
         }
     }
 
-    /// The trash, oldest first, with each item's age.
-    pub fn trash_list(&self) -> Result<Vec<MemoryTrashed>, String> {
-        let now = sys::clock_now()
-            .map(|s| s.saturating_mul(1_000_000_000))
-            .unwrap_or_else(|_| sys::time_ns());
-        Ok(self
-            .items()?
+    /// The trash, oldest first, with each item's age on `fs`'s clock alone
+    /// (r204 item 7): its `deleted` against [`MemoryVol::fs_now`]. `action`
+    /// is the action a reading of the clock may take.
+    pub fn trash_list(&self, action: Option<u64>) -> Result<Vec<MemoryTrashed>, String> {
+        let items = self.items()?;
+        let latest = items.iter().map(|item| item.deleted).max().unwrap_or(0);
+        let now = match items.is_empty() {
+            true => 0,
+            false => self.fs_now(action).unwrap_or(0).max(latest),
+        };
+        Ok(items
             .into_iter()
             .filter(|item| item.kind == fsproto::Kind::File)
             .map(|item| MemoryTrashed {
@@ -162,6 +200,41 @@ impl MemoryVol {
                 age_ns: now.saturating_sub(item.deleted),
             })
             .collect())
+    }
+
+    /// `fs`'s clock, which `TrashItem::deleted` is on: until `kai-fs` tells
+    /// it, the time `fs` stamps on [`HIGH_WATER`] when the shell writes it
+    /// again with its own bytes, at most once a minute (a reading is used
+    /// that long, so an age is at most a minute short, never long). `None`
+    /// with no high-water file, or no `action` to write it in.
+    fn fs_now(&self, action: Option<u64>) -> Option<u64> {
+        let uptime = sys::time_ns();
+        if let Some((now, at)) = self.clock.get()
+            && uptime.saturating_sub(at) < CLOCK_EVERY_NS
+        {
+            return Some(now);
+        }
+        let root = self.root().ok()?;
+        let file = open(root, HIGH_WATER, How::Existing, Rights::READ).ok()?;
+        let text = read_all(file);
+        close(file);
+        let text = text.ok()?;
+        self.changed(root, action?, || put(root, HIGH_WATER, &text))
+            .ok()?;
+        let request = Request::Open {
+            path: HIGH_WATER.into(),
+            rights: Rights::READ.bits(),
+            how: How::Existing,
+        };
+        let now = match ask(root, request).ok()? {
+            (Reply::Opened(stat, _), Some(file)) => {
+                close(file);
+                stat.mtime
+            }
+            _ => return None,
+        };
+        self.clock.set(Some((now, uptime)));
+        Some(now)
     }
 
     /// Every item in the root's trash, oldest first, path without its `/`.
@@ -186,17 +259,14 @@ impl MemoryVol {
         }
     }
 
-    /// Runs `change` in the open action (`action` `None`), or in action
-    /// `action` of its own on the root, committed, or aborted if it failed.
+    /// Runs `change` in action `action` of its own on the root, committed, or
+    /// aborted if it failed.
     fn changed(
         &self,
         root: Handle,
-        action: Option<u64>,
+        action: u64,
         change: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
-        let Some(action) = action else {
-            return change();
-        };
         if let Err(why) = expect_done(root, Request::Begin { action }) {
             let _ = ask(root, Request::Abort);
             return Err(why);
@@ -212,4 +282,14 @@ impl MemoryVol {
         let _ = ask(root, Request::Abort);
         Err(why)
     }
+}
+
+/// Makes file `name` beneath `root` hold `text` whole, made if it is new.
+fn put(root: Handle, name: &str, text: &str) -> Result<(), String> {
+    let file = open(root, name, How::Existing, Rights::WRITE)
+        .or_else(|_| open(root, name, How::CreateFile, Rights::WRITE))?;
+    let wrote = expect_done(file, Request::Truncate { size: 0 })
+        .and_then(|()| write_all(file, text.as_bytes()));
+    close(file);
+    wrote
 }
