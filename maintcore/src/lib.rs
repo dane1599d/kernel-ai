@@ -32,6 +32,8 @@ pub const LOOP_RESTARTS: usize = 3;
 pub const LOOP_WINDOW_MS: u64 = 10 * 60 * 1000;
 /// How long after a proposal the same service is not proposed again: an hour.
 pub const COOLDOWN_MS: u64 = 60 * 60 * 1000;
+/// How long a proposal that could not be shown waits before it is made again.
+pub const RETRY_MS: u64 = 30_000;
 /// The most services watched at once; a new one past it is not watched.
 pub const MAX_SERVICES: usize = 64;
 /// The longest service name kept.
@@ -88,6 +90,11 @@ pub struct Watch {
     last_restart: BTreeMap<String, u64>,
     /// Services the supervisor had given up on at the last poll.
     gave_up: BTreeSet<String>,
+    /// The time of the last poll, on the supervisor's clock.
+    now_ms: u64,
+    /// Until when a service whose proposal could not be shown is not proposed
+    /// again, so a failing post is not tried every poll.
+    retry_at: BTreeMap<String, u64>,
 }
 
 impl Watch {
@@ -133,6 +140,9 @@ impl Watch {
     }
 
     fn propose(&mut self, service: String, at_ms: u64, why: Why) -> Option<Proposal> {
+        if self.waiting_to_retry(&service) {
+            return None;
+        }
         if self
             .proposed
             .get(&service)
@@ -162,10 +172,22 @@ impl Watch {
         })
     }
 
-    /// A proposal that could not be shown is forgotten, so the next sighting of
-    /// the same trouble proposes again rather than waiting out the cooldown.
+    /// A proposal that could not be shown is forgotten, give-up included, so the
+    /// trouble is proposed again, after [`RETRY_MS`], rather than waiting out the
+    /// cooldown or never.
     pub fn unpropose(&mut self, service: &str) {
         self.proposed.remove(service);
+        self.gave_up.remove(service);
+        if self.retry_at.len() < MAX_SERVICES || self.retry_at.contains_key(service) {
+            self.retry_at
+                .insert(String::from(service), self.now_ms + RETRY_MS);
+        }
+    }
+
+    fn waiting_to_retry(&self, service: &str) -> bool {
+        self.retry_at
+            .get(service)
+            .is_some_and(|until| self.now_ms < *until)
     }
 
     /// Services watched for restarts now.

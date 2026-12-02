@@ -53,7 +53,7 @@ fn main() -> i32 {
         match call_shell("agent-step services").and_then(|reply| parse(&reply)) {
             Ok(seen) => {
                 failed = 0;
-                for proposal in watch.poll(&seen) {
+                for proposal in watch.poll(&seen, sys::time_ns() / 1_000_000) {
                     proposals += 1;
                     println!("maint: proposal {proposals}: {}", proposal.line);
                     if let Err(why) = post(&proposal.line) {

@@ -54,6 +54,29 @@ fn maints_post_has_a_queue_of_its_own_and_goals_lines_are_not_pushed_out() {
 }
 
 #[test]
+fn a_goals_line_may_not_begin_as_maints_do() {
+    let host = FakeHost::new();
+    let mut shell = shell(&host);
+    for line in ["maint: crasher restarted", "  Maint : x", "MAINT:x"] {
+        let told = step(&mut shell, GOALS, &format!("post {line}"));
+        assert!(told.starts_with("err "), "{line}: {told}");
+    }
+    assert!(shell.take_goal_posts().is_empty());
+    // Words about maint further in, and other names, are the goal's own.
+    for line in [
+        "Goal 'x' asked maint: nothing",
+        "maintenance: ok",
+        "maint is fine",
+    ] {
+        assert_eq!(
+            step(&mut shell, GOALS, &format!("post {line}")),
+            "ok posted"
+        );
+    }
+    assert_eq!(shell.take_goal_posts().len(), 3);
+}
+
+#[test]
 fn maint_may_not_queue_or_set_the_goals_state_and_another_agent_may_not_post_for_it() {
     let (_, mut shell, other) = with_agent();
     for call in ["next", "report 1 ok", "state working"] {

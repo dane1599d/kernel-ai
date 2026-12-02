@@ -450,8 +450,10 @@ pub struct Health {
 }
 
 /// The most restart times one service gives in `service-records`: the newest.
-/// A reader asking twice a second misses none (a restart takes a start and an
-/// exit), and 64 services still fit one message.
+/// A reader asking twice a second can miss some of a burst of more than four
+/// restarts in half a second (the first backoffs are 50, 100 and 200 ms), but
+/// the times it does see are enough to tell a loop, and 64 services still fit
+/// one message.
 pub const HEALTH_TIMES: usize = 4;
 
 /// The answer to `service-records`: `ok`, then `name:pid:flags:times` for each

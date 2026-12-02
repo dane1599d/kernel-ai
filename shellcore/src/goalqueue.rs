@@ -45,6 +45,9 @@ impl Shell {
         if line.is_empty() {
             return Reply::err("usage: agent-step post <line>");
         }
+        if speaks_as_maint(&line) {
+            return Reply::err("a goal's line may not begin as maint's lines do");
+        }
         self.goal_book.post(line);
         Reply::ok("posted")
     }
@@ -161,6 +164,13 @@ impl Shell {
 /// What goals reported, as one printable line for `goal_list` and the audit:
 /// every character but printable ASCII (a newline, a control) a space, runs of spaces one, at
 /// most `goalcore::MAX_TEXT` characters.
+/// Whether `line` begins "maint:", as the panel shows `maint`'s lines (it names
+/// the agent that way): a goal's words must not pass for them.
+fn speaks_as_maint(line: &str) -> bool {
+    let name = line.trim_start().split(':').next().unwrap_or("");
+    line.contains(':') && name.trim_end().eq_ignore_ascii_case("maint")
+}
+
 pub(crate) fn one_line(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
