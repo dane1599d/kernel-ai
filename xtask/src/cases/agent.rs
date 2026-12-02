@@ -228,7 +228,9 @@ pub(super) const CASES: &[TestCase] = &[
     // `hi`; each token of its answer waits 1 s. The typed `ask hi` takes its slot
     // and is answered first; the agent's answer starts again from its prompt. The
     // person's `new` then leaves the slot alone, and the answer carries on in it.
-    // Both lines answer as the host engine alone does (local_golden=).
+    // Both lines answer as the host engine alone does (local_golden=). A pool of
+    // 16 MiB has no room for agents' own slot, so the agent shares the script
+    // slot the typed line takes: this case is that path's.
     TestCase {
         disk: Some(Fixture::LocalAsk),
         server: false,
@@ -247,7 +249,7 @@ pub(super) const CASES: &[TestCase] = &[
         forbid: PREEMPT_FORBID,
         ..case(
             "agent-preempt",
-            "test=agent-preempt llm.agent_quantum_ms=1000",
+            "test=agent-preempt llm.agent_quantum_ms=1000 llm.agent_pool_mib=16",
         )
     },
     // F4's exit test (`kernel/src/preempt_tests.rs`): no RAM pool and a
@@ -284,6 +286,8 @@ pub(super) const CASES: &[TestCase] = &[
         disk: Some(Fixture::LocalAsk),
         server: false,
         expect: &[
+            // The pool holds agents' own slot: their asks run there (S13-1).
+            "agent: a slot of their own for agents' asks (",
             "agent-classes: index started an ask",
             "agent-classes: goals started an ask while index's was under way",
             " gave way to a job of a higher class",

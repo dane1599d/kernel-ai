@@ -756,7 +756,7 @@ mod tests {
         let mut first = None;
         for tier in quant::Tier::all() {
             let mut engine = Engine::load(&bytes, tier, 3072, budget).unwrap();
-            engine.add_slot().unwrap();
+            engine.add_slot(usize::MAX).unwrap();
             let answer = routed(
                 &mut engine,
                 &g,

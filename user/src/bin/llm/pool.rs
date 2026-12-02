@@ -122,6 +122,27 @@ impl Region for Spill {
     }
 }
 
+/// Positions of agents' own KV slot: an `ask`'s prompt and its 512 tokens.
+pub const AGENT_POSITIONS: usize = 1024;
+/// What the pool must still hold beside agents' slot for it to be carved:
+/// room for a few snapshots (an ask's is about 10 MB on the 4B, S13-1).
+pub const AGENT_ROOM: u64 = 32 << 20;
+
+/// Agents' own KV slot (ADR 0013 section 2's rung 1, "if memory allows"),
+/// carved from llm's pool grant when it holds it and [`AGENT_ROOM`]: agents'
+/// `ask`s run there, so they never take the person's script prompt. Without
+/// it they share the script slot, as before.
+#[derive(Default)]
+pub struct AgentSlot {
+    /// The slot's index, if carved.
+    pub slot: Option<usize>,
+    /// The job whose answer it holds: wiped when another's runs or it is let go.
+    pub holder: Option<u64>,
+    /// The script prompt is restored from its file at the person's next script
+    /// stage ([`Local::script_back`]), not on an idle turn.
+    pub script_due: bool,
+}
+
 /// The store llm keeps agents' states in.
 pub type Store = KvStore<Spill>;
 
@@ -131,6 +152,67 @@ pub fn store(pool_bytes: u64) -> Store {
 }
 
 impl Local {
+    /// The slot agents' asks run in: their own, else the script slot.
+    pub fn ask_slot(&self) -> usize {
+        self.agent.slot.unwrap_or(SLOTS.script)
+    }
+
+    /// Carves agents' own slot from a pool of `pool_bytes` if it holds it and
+    /// [`AGENT_ROOM`] besides: the bytes it took, 0 if none.
+    pub fn carve_agent_slot(&mut self, pool_bytes: u64) -> u64 {
+        let about = self.engine.about();
+        let positions = AGENT_POSITIONS.min(about.context);
+        let Some(need) = about.config.kv_bytes(positions).map(|b| b as u64) else {
+            return 0;
+        };
+        if pool_bytes < need + AGENT_ROOM {
+            return 0;
+        }
+        match self.engine.add_slot(positions) {
+            Ok(slot) => {
+                self.agent.slot = Some(slot);
+                need
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// Agents' slot for job `ticket`'s run, wiped first if it holds another's
+    /// answer (kept elsewhere by F4's ladder, or started again from its prompt).
+    pub fn use_agent_slot(&mut self, ticket: u64) {
+        let slot = self.ask_slot();
+        if self.agent.slot.is_some() && self.agent.holder.is_some_and(|h| h != ticket) {
+            self.wipe_agent_slot();
+        }
+        self.agent.holder = self.agent.slot.map(|_| ticket);
+        self.engine.use_slot(slot);
+    }
+
+    /// Wipes agents' own slot, if there is one: nothing of its answer is kept.
+    pub fn wipe_agent_slot(&mut self) {
+        if let Some(slot) = self.agent.slot {
+            self.engine.use_slot(slot);
+            self.engine.wipe_slot();
+            self.agent.holder = None;
+        }
+    }
+
+    /// The script prompt comes back from its file at the person's script stage
+    /// (`llm.rs`'s idle turn no longer restores it): `None`, no request read.
+    pub fn script_later(&mut self) -> Option<usize> {
+        self.agent.script_due = true;
+        None
+    }
+
+    /// The script slot, its prompt restored first if an agent's job took it; a
+    /// file `restore_slot` refuses is prefilled by the script as before.
+    pub fn script_back(&mut self) {
+        if core::mem::take(&mut self.agent.script_due) {
+            self.restore_slot(SLOTS.script);
+        }
+        self.engine.use_slot(SLOTS.script);
+    }
+
     /// The key job `ticket` of agent `badge` is kept under: the script slot's
     /// model and tier, the agent and the job.
     fn kept_key(&mut self, badge: u64, ticket: u64) -> infer::segments::Key {
@@ -140,7 +222,7 @@ impl Local {
 
     /// Bytes the script slot's state would take kept: what the policy weighs.
     pub fn slot_bytes(&mut self) -> u64 {
-        self.engine.use_slot(SLOTS.script);
+        self.engine.use_slot(self.ask_slot());
         self.engine.slot_file_bytes() as u64
     }
 
@@ -148,7 +230,7 @@ impl Local {
     /// slot still holds it after, so it may yet carry on in place.
     pub fn keep(&mut self, badge: u64, ticket: u64, to: Place) -> Result<(), Unkept> {
         let key = self.kept_key(badge, ticket);
-        self.engine.use_slot(SLOTS.script);
+        self.engine.use_slot(self.ask_slot());
         self.kept.park(&self.engine, &key, ticket, kv_place(to))
     }
 
@@ -166,7 +248,7 @@ impl Local {
         request: &chat::Request,
     ) -> Result<usize, Refused> {
         let key = self.kept_key(badge, ticket);
-        self.engine.use_slot(SLOTS.script);
+        self.engine.use_slot(self.ask_slot());
         let turns = llmproto::local::turns(request);
         self.kept.restore(&mut self.engine, &key, ticket, &turns)
     }

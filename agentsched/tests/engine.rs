@@ -112,7 +112,7 @@ impl<'a> Rig<'a> {
     fn new(bytes: &'a [u8], tier: Tier, slots: usize) -> Self {
         let mut engine = Engine::load(bytes, tier, 256, BUDGET).unwrap();
         for _ in 1..slots {
-            engine.add_slot().unwrap();
+            engine.add_slot(usize::MAX).unwrap();
         }
         let mut sched = Scheduler::new(Config {
             kv_slots: slots,

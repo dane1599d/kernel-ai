@@ -51,6 +51,14 @@ impl KvCache {
         self.len = 0;
     }
 
+    /// Forgets every position and zeroes every key and value, so a forgotten
+    /// state's numbers are gone from memory too.
+    pub fn wipe(&mut self) {
+        self.keys.fill(0);
+        self.values.fill(0);
+        self.len = 0;
+    }
+
     /// Forgets the positions from `len` on and keeps those before it: the keys and
     /// values at a position depend only on the tokens there and before, so they
     /// hold for any prompt that starts with those tokens.

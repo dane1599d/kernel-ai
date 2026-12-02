@@ -55,8 +55,7 @@ pub enum LoadError {
     File(gguf::Error),
     Tokenizer(bpe::Error),
     Model(Error),
-    /// The tokenizer, logits and tables would take this many bytes, more than the
-    /// budget allows.
+    /// The tokenizer, logits and tables would take this many bytes, past the budget.
     TooLarge(usize),
     /// The KV budget holds fewer than [`MIN_CONTEXT`] positions of this model.
     NoContext(usize),
@@ -122,8 +121,7 @@ pub enum Ending {
     ContextFull,
     /// The callback said stop.
     Stopped,
-    /// Under a shape, the model picked a token past a field's limit; the answer
-    /// ends before it.
+    /// Under a shape, the model picked a token past a field's limit; it ends before.
     Overflow(Overflow),
 }
 
@@ -159,8 +157,7 @@ pub struct Engine<'a> {
     tok: Tokenizer,
     chat: Chat,
     logits: Vec<f32>,
-    /// The token at each position of `kv`, so a prompt that starts like the last
-    /// one runs only from where they part.
+    /// The token at each position of `kv`: a prompt like the last runs from where they part.
     cached: Vec<u32>,
     /// The tokens a JSON shape may ever allow: those of printable ASCII alone.
     ascii: Vec<u32>,
@@ -260,12 +257,11 @@ impl<'a> Engine<'a> {
         })
     }
 
-    /// Adds a KV slot of as many positions as slot 0: a second cache with its own
-    /// prompt cache, so two prompts that share no start (the skill pack and the
-    /// script prompt, S02-2) each stay computed. It takes as much memory as slot
-    /// 0. Returns its index; [`Engine::use_slot`] switches to it.
-    pub fn add_slot(&mut self) -> Result<usize, Error> {
-        let kv = self.model.kv_cache()?;
+    /// Adds a KV slot of `positions` (at most slot 0's) with its own prompt cache,
+    /// so prompts that share no start each stay computed (S02-2): its index, for
+    /// [`Engine::use_slot`]. A smaller slot's answers end where its cache does.
+    pub fn add_slot(&mut self, positions: usize) -> Result<usize, Error> {
+        let kv = KvCache::new(&self.about.config, positions.min(self.about.context))?;
         let mut cached = Vec::new();
         cached
             .try_reserve_exact(kv.capacity())
@@ -276,9 +272,8 @@ impl<'a> Engine<'a> {
         Ok(self.slots.len() - 1)
     }
 
-    /// Answers from KV slot `slot` from now on (its own cache, untouched by the
-    /// others); an unknown slot changes nothing. Switching moves no keys or
-    /// values: the slots swap places.
+    /// Answers from KV slot `slot` from now on, its own cache untouched by the
+    /// others (an unknown slot changes nothing); the slots swap places, no copy.
     pub fn use_slot(&mut self, slot: usize) {
         if slot == self.slot || slot >= self.slots.len() {
             return;
@@ -292,10 +287,16 @@ impl<'a> Engine<'a> {
         self.slot = slot;
     }
 
-    /// How many tokens the slot in use holds computed: after
-    /// [`Engine::restore_slot`], the file's.
+    /// How many tokens the slot in use holds computed (after a restore, the file's).
     pub fn cached_len(&self) -> usize {
         self.cached.len()
+    }
+
+    /// Wipes the slot in use, its keys, values and tokens zeroed: nothing kept.
+    pub fn wipe_slot(&mut self) {
+        self.kv.wipe();
+        self.cached.fill(0);
+        self.cached.clear();
     }
 
     /// Writes the slot in use as a `kai-kv 1` file ([`crate::segments`]) to
@@ -377,8 +378,7 @@ impl<'a> Engine<'a> {
         self.slot
     }
 
-    /// Runs the model on `par`'s workers from now on (one thread until this is
-    /// called), with the same bits.
+    /// Runs the model on `par`'s workers from now on (one thread before), same bits.
     pub fn set_parallel(&mut self, par: &'a dyn Parallel) {
         self.model.set_parallel(par);
         self.about.workers = par.workers();
