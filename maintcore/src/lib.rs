@@ -77,6 +77,8 @@ pub struct Watch {
     restarts: BTreeMap<String, VecDeque<u64>>,
     /// When each service was last proposed.
     proposed: BTreeMap<String, u64>,
+    /// The pid each service had in the last listing ([`Watch::poll`]).
+    pids: BTreeMap<String, u64>,
 }
 
 impl Watch {
@@ -152,6 +154,9 @@ impl Watch {
         self.restarts.len()
     }
 }
+
+mod poll;
+pub use poll::Listed;
 
 #[cfg(test)]
 mod tests;

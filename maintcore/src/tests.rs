@@ -100,3 +100,67 @@ fn what_is_kept_is_bounded() {
     }
     assert!(watch.restarts["svc-0"].len() <= LOOP_RESTARTS);
 }
+
+fn listed(name: &str, pid: u64) -> (String, Option<u64>) {
+    (name.to_string(), (pid != 0).then_some(pid))
+}
+
+#[test]
+fn a_new_pid_in_the_listing_is_a_restart_and_three_make_a_loop() {
+    let mut watch = Watch::new();
+    // The first listing only records.
+    assert!(
+        watch
+            .poll(&[listed("crasher", 7), listed("shell", 3)], 0)
+            .is_empty()
+    );
+    assert!(
+        watch
+            .poll(&[listed("crasher", 7), listed("shell", 3)], 1_000)
+            .is_empty()
+    );
+    assert!(
+        watch
+            .poll(&[listed("crasher", 8), listed("shell", 3)], 2_000)
+            .is_empty()
+    );
+    assert!(
+        watch
+            .poll(&[listed("crasher", 9), listed("shell", 3)], 3_000)
+            .is_empty()
+    );
+    let made = watch.poll(&[listed("crasher", 10), listed("shell", 3)], 4_000);
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].service, "crasher");
+    assert_eq!(made[0].why, Why::CrashLoop);
+    // The loop goes on: one proposal, then the cooldown.
+    assert!(watch.poll(&[listed("crasher", 11)], 5_000).is_empty());
+}
+
+#[test]
+fn a_stop_and_a_start_the_person_made_is_no_restart() {
+    let mut watch = Watch::new();
+    watch.poll(&[listed("crasher", 7)], 0);
+    for (n, at) in [
+        (0, 1_000),
+        (20, 2_000),
+        (0, 3_000),
+        (21, 4_000),
+        (0, 5_000),
+        (22, 6_000),
+    ] {
+        assert!(watch.poll(&[listed("crasher", n)], at).is_empty(), "{at}");
+    }
+}
+
+#[test]
+fn a_listing_of_bad_names_and_floods_is_bounded() {
+    let mut watch = Watch::new();
+    let flood: Vec<_> = (0..200)
+        .map(|n| listed(&alloc::format!("svc{n}"), 100 + n as u64))
+        .chain([listed("BAD NAME", 1)])
+        .collect();
+    assert!(watch.poll(&flood, 0).is_empty());
+    assert!(watch.pids.len() <= MAX_SERVICES);
+    assert!(!watch.pids.contains_key("BAD NAME"));
+}

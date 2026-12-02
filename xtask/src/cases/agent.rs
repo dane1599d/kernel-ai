@@ -439,6 +439,43 @@ pub(super) const CASES: &[TestCase] = &[
         min_timeout: Some(Duration::from_secs(300)),
         ..case("goal-checkin", "test=goal-checkin")
     },
+    // X1: the `maint` agent (`kernel/src/maint_tests.rs`). `crasher` is a
+    // supervised service that faults every 1.5 s; `maint` reads the supervisor's
+    // list through the shell, sees three restarts, and posts one line for the
+    // panel. The loop goes on past the third restart and no second proposal comes.
+    // Nothing is stopped or started on `maint`'s account: it has no such step.
+    TestCase {
+        expect: &[
+            "up; maint agent",
+            "maint-propose: maint and the crasher are up",
+            "maint: proposal 1: crasher restarted 3 times in 10 minutes. Look at why with :fault crasher?",
+            "desktop: the history shows a goal's line",
+            "maint-propose: the crasher restarted 6 times and maint was still running",
+            "maint-propose: one crash loop, one proposal, and nothing changed",
+        ],
+        forbid: MAINT_FORBID,
+        data: Some(DATA),
+        memory_mib: Some(KEEP_RUNNING_MIB),
+        min_timeout: Some(Duration::from_secs(300)),
+        ..case("maint-propose", "test=maint-propose")
+    },
+];
+
+/// [`super::FORBID`], a second proposal for the one loop, `maint` failing to read
+/// or post, and the supervisor stopping or starting anything on request.
+const MAINT_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    super::ROOM_WARNING,
+    "maint: proposal 2:",
+    "maint: the services were not read",
+    "the panel's line was not posted",
+    "the panel was not given",
+    "restarted on request",
+    "stopped, so not restarted",
 ];
 
 /// [`super::FORBID`], and the words the keys type into Settings: no line

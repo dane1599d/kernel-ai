@@ -114,6 +114,7 @@ pub(crate) fn run(test: SelfTest) {
         SelfTest::MemRemember => run_case(memory_rows_tests::check),
         SelfTest::MemSettings => run_case(mem_settings_tests::check),
         SelfTest::GoalCheckin => run_case(goal_tests::checkin),
+        SelfTest::MaintPropose => run_case(maint_tests::check),
         SelfTest::DeskDefault => run_case(default_tests::check),
         SelfTest::DeskNoMemory => run_case(default_tests::no_memory_check),
         SelfTest::DeskWarming => run_case(default_tests::warming_check),

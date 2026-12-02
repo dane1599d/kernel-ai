@@ -25,7 +25,10 @@ impl Shell {
         if text != "next" && report.is_none() && post.is_none() && state.is_none() {
             return None;
         }
-        if caller.name().as_str() != "goals" {
+        // `maint` posts its proposals through the same door; the rest is `goals`'.
+        let name = caller.name().as_str();
+        let maint_posts = name == "maint" && post.is_some();
+        if name != "goals" && !maint_posts {
             return Some(Reply::err(GOALS_ONLY));
         }
         Some(match (report, post, state) {
@@ -161,7 +164,7 @@ impl Shell {
 /// What goals reported, as one printable line for `goal_list` and the audit:
 /// every character but printable ASCII (a newline, a control) a space, runs of spaces one, at
 /// most `goalcore::MAX_TEXT` characters.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         let c = if (' '..='~').contains(&c) { c } else { ' ' };

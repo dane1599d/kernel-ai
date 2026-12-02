@@ -61,6 +61,7 @@ mod host;
 mod instructions;
 mod landing;
 pub mod ledger;
+mod maintstep;
 mod memask;
 pub use memstore::HIGH_WATER;
 mod membind;
