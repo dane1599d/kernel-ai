@@ -6,9 +6,12 @@
 //! [`REPLAY_NS`], and never while no quota is set).
 //!
 //! The file is `kai-quotas 1`, then one line an agent with a quota, `<agent>
-//! <tokens a day>`. An agent with none has no line. A file out of shape is
-//! audited and read as no quota, and is not written over until a quota is
-//! set again: a lowering the person made is not lifted by a guess.
+//! <tokens a day>`. An agent with none has no line. A line for an agent llm
+//! does not know (a packaged agent's, later) is kept as it is and not
+//! replayed. A file out of shape is read as no quota, and the person is told
+//! (a notice) as well as the audit; it is not written over until a quota is
+//! set again. A file that could not be read is never written: the other
+//! lowerings in it would be lost, so the new one holds until llm restarts.
 
 use crate::Shell;
 use alloc::collections::BTreeMap;
@@ -36,7 +39,12 @@ pub(crate) fn parse(text: &str) -> Option<BTreeMap<String, u32>> {
     let mut quotas = BTreeMap::new();
     for line in lines.filter(|l| !l.is_empty()) {
         let (agent, tokens) = line.split_once(' ')?;
-        if !agentabi::AGENTS.contains(&agent) || !tokens.bytes().all(|b| b.is_ascii_digit()) {
+        let named = !agent.is_empty()
+            && agent.len() <= kabi::MAX_NAME
+            && agent
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !named || !tokens.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         quotas.insert(String::from(agent), tokens.parse().ok()?);
@@ -54,33 +62,35 @@ pub(crate) fn encode(quotas: &BTreeMap<String, u32>) -> String {
 }
 
 impl Shell {
-    /// The saved quotas, read once.
-    fn saved_quotas(&mut self) -> BTreeMap<String, u32> {
+    /// The saved quotas, read once; why not when the file could not be read
+    /// (it is read again next time).
+    fn saved_quotas(&mut self) -> Result<BTreeMap<String, u32>, String> {
         if let Some(saved) = &self.quota_book.saved {
-            return saved.clone();
+            return Ok(saved.clone());
         }
         let saved = match self.host.quotas_read() {
             Ok(None) => BTreeMap::new(),
             Ok(Some(text)) => parse(&text).unwrap_or_else(|| {
-                self.host
-                    .audit("agent quotas: /system/state/quotas is out of shape; none is replayed");
+                let why = "the saved agent quotas are out of shape, so none is put back after llm restarts; set them again";
+                self.host.audit(&format!("agent quotas: {why}"));
+                self.notices.push(String::from(why));
                 BTreeMap::new()
             }),
-            // Read again on the next pass.
             Err(why) => {
                 self.host.audit(&format!(
                     "agent quotas: the saved quotas were not read: {why}"
                 ));
-                return BTreeMap::new();
+                return Err(format!("the saved quotas could not be read: {why}"));
             }
         };
         self.quota_book.saved = Some(saved.clone());
-        saved
+        Ok(saved)
     }
 
     /// Saves `agent`'s quota, `tokens` a day or none, beside the others.
     pub(crate) fn save_quota(&mut self, agent: &str, tokens: Option<u32>) -> Result<(), String> {
-        let mut quotas = self.saved_quotas();
+        // Never write over a file that could not be read.
+        let mut quotas = self.saved_quotas()?;
         match tokens {
             Some(tokens) => quotas.insert(String::from(agent), tokens),
             None => quotas.remove(agent),
@@ -101,7 +111,9 @@ impl Shell {
             return;
         }
         self.quota_book.checked_ns = Some(now);
-        let saved = self.saved_quotas();
+        let Ok(saved) = self.saved_quotas() else {
+            return;
+        };
         if saved.is_empty() {
             return;
         }
@@ -109,7 +121,11 @@ impl Shell {
         let Ok(held) = self.host.agent_quota("quota-list") else {
             return;
         };
-        for (agent, tokens) in &saved {
+        // A packaged agent's line waits for llm to know it.
+        let known = saved
+            .iter()
+            .filter(|(agent, _)| agentabi::AGENTS.contains(&agent.as_str()));
+        for (agent, tokens) in known {
             let holds = held.lines().any(|line| {
                 let mut words = line.split(' ');
                 words.next() == Some(agent) && words.nth(2) == Some(&format!("{tokens}"))
@@ -146,7 +162,7 @@ mod tests {
             "",
             "kai-quotas 2\n",
             "kai-quotas 1\ngoals\n",
-            "kai-quotas 1\nkai 5\n",
+            "kai-quotas 1\nNotes 5\n",
             "kai-quotas 1\ngoals -1\n",
             "kai-quotas 1\ngoals 99999999999\n",
         ] {

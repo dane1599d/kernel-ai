@@ -200,3 +200,48 @@ fn an_unsaved_lowering_says_it_holds_until_llm_restarts() {
     );
     assert_eq!(quota(&host, "goals"), Some(0));
 }
+
+/// A file that could not be read is never written over: the lowerings in it
+/// are kept, and the new one says it holds until llm restarts.
+#[test]
+fn a_quota_file_that_could_not_be_read_is_never_written_over() {
+    let (host, mut shell) = with_calls(vec![set("goals", 0)]);
+    let saved = Some(String::from("kai-quotas 1\nmaint 100\n"));
+    *host.quotas_file.borrow_mut() = saved.clone();
+    host.quotas_read_fails.set(true);
+    let lowered = shell.eval("set the quota of goals to 0 tokens a day");
+    assert!(lowered.ok, "{lowered:?}");
+    assert!(
+        lowered.text.contains("it holds until llm restarts"),
+        "{lowered:?}"
+    );
+    assert_eq!(*host.quotas_file.borrow(), saved);
+    assert_eq!(quota(&host, "goals"), Some(0));
+}
+
+/// An agent llm does not know keeps its line, unreplayed; a file out of
+/// shape is told to the person.
+#[test]
+fn an_unknown_agents_line_is_kept_and_a_bad_file_is_told() {
+    let (host, mut shell) = with_calls(vec![set("goals", 0)]);
+    *host.quotas_file.borrow_mut() =
+        Some(String::from("kai-quotas 1\nweather-agent 300\nmaint 100\n"));
+    llm_restarts(&host);
+    shell.replay_quotas();
+    assert_eq!(quota(&host, "maint"), Some(100));
+    assert!(shell.eval("set the quota of goals to 0 tokens a day").ok);
+    let file = host.quotas_file.borrow().clone().unwrap();
+    assert_eq!(
+        file,
+        "kai-quotas 1\ngoals 0\nmaint 100\nweather-agent 300\n"
+    );
+    // Out of shape: the person hears of it.
+    *host.quotas_file.borrow_mut() = Some(String::from("kai-quotas 1\ngoals lots\n"));
+    let mut again = super::shell(&host);
+    again.replay_quotas();
+    assert!(
+        again.notices.iter().any(|n| n.contains("out of shape")),
+        "{:?}",
+        again.notices
+    );
+}

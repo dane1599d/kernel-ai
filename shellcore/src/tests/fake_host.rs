@@ -120,7 +120,10 @@ impl Host for FakeHost {
     }
 
     fn quotas_read(&self) -> Result<Option<String>, String> {
-        Ok(self.quotas_file.borrow().clone())
+        match self.quotas_read_fails.get() {
+            true => Err(String::from("fs did not answer")),
+            false => Ok(self.quotas_file.borrow().clone()),
+        }
     }
 
     fn quotas_write(&self, text: &str) -> Result<(), String> {

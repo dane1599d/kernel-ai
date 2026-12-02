@@ -156,6 +156,7 @@ struct FakeHost {
     /// `/system/state/quotas` (F5), and whether writing it fails.
     pub(crate) quotas_file: RefCell<Option<String>>,
     pub(crate) quotas_write_fails: Cell<bool>,
+    pub(crate) quotas_read_fails: Cell<bool>,
     /// How many `keep` requests the supervisor refuses next, as one for an app
     /// not serving yet.
     keep_fails: Cell<u32>,
@@ -448,6 +449,7 @@ impl FakeHost {
             keep_file: RefCell::new(None),
             quotas_file: RefCell::new(None),
             quotas_write_fails: Cell::new(false),
+            quotas_read_fails: Cell::new(false),
             keep_fails: Cell::new(0),
             keep_refusal: RefCell::new(None),
             restart_file: RefCell::new(None),
