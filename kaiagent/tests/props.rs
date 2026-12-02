@@ -2,8 +2,9 @@
 //! section 6): the `actions` line is the ceiling the one door holds a packaged
 //! agent to before any tier, so what it holds must be exactly what it names.
 //!
-//! - Any text that parses is the manifest's one way of being written: what
-//!   [`Manifest::format`] gives, which parses back to the same manifest.
+//! - A manifest as [`Manifest::format`] writes it parses back to the same
+//!   manifest, and is written the same again. (Not every text that parses is
+//!   in that form: `model -` and a partial `model` line parse too.)
 //! - A row is held only when an entry names it, as itself or as its group's,
 //!   and only for the group's owner: a package's group never holds an OS row
 //!   or another package's, an OS group never a package's.
@@ -217,8 +218,8 @@ fn the_ceiling_holds_only_what_it_names_and_only_for_its_owner() {
     assert!(held > 0 && refused > 0, "{held} held, {refused} refused");
 }
 
-/// A text one byte off a good manifest is refused, or is another manifest's
-/// one way of being written: never read loosely.
+/// A text one byte off a written manifest is refused, or reads as a manifest
+/// that is written as that text again.
 #[test]
 fn a_manifest_one_byte_off_is_refused_or_written_one_way() {
     let bytes = b"abcz019_ *-=.\n ";

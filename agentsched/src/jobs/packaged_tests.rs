@@ -191,3 +191,79 @@ fn a_name_on_a_newer_badge_retires_the_old_one() {
     );
     assert!(start(&mut jobs, 9, 10, 10).starts_with("ok "));
 }
+
+#[test]
+fn a_reinstall_at_the_cap_takes_the_old_badges_place() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    for n in 0..packaged::MAX_PACKAGED as u64 {
+        let reply = add(
+            &mut jobs,
+            KAI,
+            AGENT + n,
+            &manifest(&format!("agent{n}"), 100, 64),
+        );
+        assert_eq!(reply, "ok", "{n}");
+    }
+    let next = AGENT + packaged::MAX_PACKAGED as u64;
+    // agent0 removed and installed again: a newer badge, the same place.
+    assert_eq!(
+        add(&mut jobs, KAI, next, &manifest("agent0", 100, 64)),
+        "ok"
+    );
+    assert_eq!(
+        start(&mut jobs, AGENT, 10, 10),
+        "err this agent is not an agent llm knows"
+    );
+    assert!(start(&mut jobs, next, 10, 10).starts_with("ok "));
+    // Still full for a new name.
+    assert_eq!(
+        add(&mut jobs, KAI, next + 1, &manifest("newcomer", 100, 64)),
+        "err 32 agents are added already"
+    );
+}
+
+#[test]
+fn a_retired_badge_is_never_added_again() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    assert_eq!(add(&mut jobs, KAI, 6, &manifest("helper", 100, 64)), "ok");
+    assert_eq!(add(&mut jobs, KAI, 9, &manifest("helper", 100, 64)), "ok");
+    // Badge 6 is gone; no name brings it back, nor one below the highest.
+    assert_eq!(
+        add(&mut jobs, KAI, 6, &manifest("other", 100, 64)),
+        "err badge 6 was retired"
+    );
+    assert_eq!(
+        add(&mut jobs, KAI, 7, &manifest("other", 100, 64)),
+        "err badge 7 was retired"
+    );
+    assert_eq!(add(&mut jobs, KAI, 10, &manifest("other", 100, 64)), "ok");
+}
+
+#[test]
+fn an_interactive_agent_runs_in_the_background_until_watching_is_told() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    let text = manifest("helper", 100, 64).replace("class background", "class interactive");
+    assert_eq!(add(&mut jobs, KAI, AGENT, &text), "ok");
+    assert_eq!(
+        jobs.scheduler().class_of(AgentId(AGENT as u32)),
+        Some(Class::Background)
+    );
+}
+
+#[test]
+fn the_cap_is_the_rosters() {
+    assert_eq!(packaged::MAX_PACKAGED, agentid::MAX_PACKAGED);
+}
+
+#[test]
+fn a_retired_badges_kept_state_is_let_go() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    assert_eq!(add(&mut jobs, KAI, 6, &manifest("helper", 100, 512)), "ok");
+    let reply = start(&mut jobs, 6, 10, 10);
+    let ticket: u64 = reply.strip_prefix("ok ").unwrap().parse().unwrap();
+    jobs.kept(ticket, crate::Place::Ram, 1 << 20, 0);
+    assert_eq!(jobs.kept_at(ticket), Some(crate::Place::Ram));
+    assert_eq!(add(&mut jobs, KAI, 9, &manifest("helper", 100, 512)), "ok");
+    assert_eq!(jobs.let_go(0), [(ticket, crate::Place::Ram)]);
+    assert_eq!(jobs.ram_bytes(None), 0);
+}

@@ -3,10 +3,11 @@
 //! real `agentid::Roster` and tells llm each install and upgrade with
 //! `agent-add`, as it will on the shell's own route; other routes try the same.
 //!
-//! After every step llm serves exactly the roster's live packaged agents, on
-//! the badges the roster minted: never a built-in's badge, never a retired one
-//! whose name came back on a newer badge, never one the shell did not add, and
-//! never one another route claimed.
+//! After every step llm serves every live packaged agent the roster holds, on
+//! the badge the roster minted, and no other badge but a retired one whose
+//! name has not come back (until P4 tells llm of a retire): never a built-in's
+//! badge, never a retired one whose name came back on a newer badge, never one
+//! the shell did not add, and never one another route claimed.
 //!
 //! The generator is splitmix64 on a seed, so a failure names the seed.
 
@@ -141,8 +142,8 @@ fn run(seed: u64) {
                 assert_eq!(reply, "err only the shell adds agents", "seed {seed}");
             }
         }
-        // llm serves a packaged badge exactly when the roster holds it live
-        // under the newest badge of its name.
+        // llm serves every badge the roster holds live, and a badge only if
+        // the shell added it and no newer badge has its name.
         let live: BTreeSet<u64> = roster
             .iter()
             .filter(|a| a.manifest().is_some())
@@ -172,7 +173,7 @@ fn run(seed: u64) {
 }
 
 #[test]
-fn llm_serves_exactly_the_rosters_live_packaged_agents() {
+fn llm_serves_the_rosters_live_agents_and_no_badge_it_was_not_given() {
     for seed in 0..SEEDS {
         let outcome = std::panic::catch_unwind(|| run(seed));
         if let Err(cause) = outcome {

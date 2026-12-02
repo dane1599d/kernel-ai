@@ -282,6 +282,9 @@ pub struct Jobs {
     last_gave: Option<u64>,
     /// Each packaged agent's name, by badge ([`packaged`]).
     names: BTreeMap<u64, String>,
+    /// The highest packaged badge ever added: one at or below it that
+    /// `names` does not hold was retired, and never comes back.
+    highest: u64,
 }
 
 impl Jobs {
@@ -305,6 +308,7 @@ impl Jobs {
             spill: config.spill,
             last_gave: None,
             names: BTreeMap::new(),
+            highest: 0,
         }
     }
 

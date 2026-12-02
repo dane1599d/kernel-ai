@@ -17,10 +17,19 @@
 //!   the roster retired it, since the roster never hands out a badge twice:
 //!   the old badge's jobs and budgets go, and its routes are answered as an
 //!   unknown agent's. A name on an older badge than the one holding it is
-//!   refused. Retiring itself, and uninstall's revocation, are P4's.
+//!   refused. Retiring itself, and uninstall's revocation, are P4's: until P4
+//!   tells llm of a retire, a name that never comes back holds one of the
+//!   [`MAX_PACKAGED`] places, and its badge is still served.
+//! - **No badge twice, here too.** A badge at or below the highest llm was
+//!   given, that no name holds, was retired and is refused, so never reusing
+//!   a badge does not rest on the shell's roster alone.
+//! - **Background, for now.** Every packaged agent runs in the background
+//!   class, an `interactive` one too: ADR 0013 gives that class only while its
+//!   window or panel entry is open, and nothing tells llm so yet (P4's, or the
+//!   panel's).
 
 use super::{BUILTIN, Jobs, KAI, builtin_name};
-use crate::{Agent, AgentId};
+use crate::{Agent, AgentId, Class};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -58,7 +67,11 @@ impl Jobs {
             Some(name) if *name != manifest.id => {
                 return format!("err badge {badge} is {name}'s");
             }
-            None if self.names.len() >= MAX_PACKAGED => {
+            None if badge <= self.highest => {
+                return format!("err badge {badge} was retired");
+            }
+            // A reinstall's old badge gives up its place.
+            None if self.names.len() - usize::from(held.is_some()) >= MAX_PACKAGED => {
                 return format!("err {MAX_PACKAGED} agents are added already");
             }
             _ => {}
@@ -66,9 +79,13 @@ impl Jobs {
         if let Some(old) = held {
             self.retire(old);
         }
-        self.sched
-            .set_agent(Agent::packaged(AgentId(id), &manifest, 1));
+        let agent = Agent {
+            class: Class::Background,
+            ..Agent::packaged(AgentId(id), &manifest, 1)
+        };
+        self.sched.set_agent(agent);
         self.names.insert(badge, manifest.id.to_string());
+        self.highest = self.highest.max(badge);
         String::from("ok")
     }
 
