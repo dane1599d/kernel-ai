@@ -32,7 +32,7 @@ fn request(question: &str) -> chat::Request {
 
 fn engine(bytes: &[u8], tier: Tier) -> Engine<'_> {
     let mut engine = Engine::load(bytes, tier, 512, BUDGET).unwrap();
-    engine.add_slot().unwrap();
+    engine.add_slot(usize::MAX).unwrap();
     engine
 }
 
