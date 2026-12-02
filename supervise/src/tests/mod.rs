@@ -486,6 +486,7 @@ fn state_round_trips_and_damage_is_ignored() {
             pid: 42,
             started_ms: 1234,
             version: None,
+            agent: None,
         },
         Record {
             name: "hog".into(),
@@ -498,16 +499,30 @@ fn state_round_trips_and_damage_is_ignored() {
             pid: 0,
             started_ms: 0,
             version: Some("p-0a1b2c3d4e5f".into()),
+            agent: Some(9),
         },
     ];
     assert_eq!(decode(encode(&records).as_bytes()), records);
     assert!(decode(b"").is_empty());
     assert!(decode(b"garbage").is_empty());
     assert!(decode(&[0xFF, 0xFE]).is_empty());
-    let damaged = alloc::format!("{STATE_MAGIC}\ncrasher x 1 0 0 0 0 0\nhog 2 0 0 0 0 7 99 -");
+    let damaged = alloc::format!("{STATE_MAGIC}\ncrasher x 1 0 0 0 0 0\nhog 2 0 0 0 0 7 99 - -");
     // State in an older layout reads as none rather than as shifted fields.
     assert!(decode(b"supervisor-state 2\nhog 2 0 0 7").is_empty());
     assert_eq!(decode(damaged.as_bytes()).len(), 1);
+    // Version 6 had no agent's badge: its records carry over, with none; a
+    // version-7 badge below the first packaged one drops its line.
+    let old = decode(b"supervisor-state 6\nhog 2 0 0 0 0 7 99 p-0a1b2c3d4e5f 5");
+    assert_eq!(old.len(), 1);
+    assert_eq!(
+        (old[0].version.as_deref(), old[0].agent),
+        (Some("p-0a1b2c3d4e5f"), None)
+    );
+    assert!(decode(b"supervisor-state 7\nhog 2 0 0 0 0 7 99 - 4").is_empty());
+    assert_eq!(
+        decode(b"supervisor-state 7\nhog 2 0 0 0 0 7 99 - 5")[0].agent,
+        Some(5)
+    );
     // Version 3 had no stopped flag: its records carry over, none stopped.
     let old = decode(
         b"supervisor-state 3

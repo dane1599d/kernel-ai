@@ -97,6 +97,9 @@ pub struct Record {
     /// digits), so a restarted supervisor still knows it: a withdraw ends it, a
     /// second `run` of it is the same version, and an exit starts it again.
     pub version: Option<String>,
+    /// The packaged agent's badge it runs with (`run … agent=`, row P3), so a
+    /// restarted supervisor starts it again with the same one.
+    pub agent: Option<u64>,
 }
 
 impl Record {
@@ -140,7 +143,9 @@ impl Record {
     }
 }
 
-pub(crate) const STATE_MAGIC: &str = "supervisor-state 6";
+pub(crate) const STATE_MAGIC: &str = "supervisor-state 7";
+/// The state before `agent`, still read: its records have none.
+pub(crate) const STATE_MAGIC_6: &str = "supervisor-state 6";
 /// The state before `version`, still read: its records have none.
 pub(crate) const STATE_MAGIC_5: &str = "supervisor-state 5";
 /// The state before `keep`, still read so an update keeps the counts.
@@ -154,7 +159,7 @@ pub fn encode(records: &[Record]) -> String {
     for record in records {
         text.push('\n');
         text.push_str(&format!(
-            "{} {} {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {} {}",
             record.name,
             record.restarts,
             record.quick_failures,
@@ -163,7 +168,10 @@ pub fn encode(records: &[Record]) -> String {
             u8::from(record.keep),
             record.pid,
             record.started_ms,
-            record.version.as_deref().unwrap_or("-")
+            record.version.as_deref().unwrap_or("-"),
+            record
+                .agent
+                .map_or(String::from("-"), |badge| badge.to_string())
         ));
         for at in &record.recent {
             text.push_str(&format!(" {at}"));
@@ -189,11 +197,12 @@ pub fn decode(bytes: &[u8]) -> Vec<Record> {
         return Vec::new();
     };
     let mut lines = text.lines();
-    let (has_stopped, has_keep, has_version) = match lines.next() {
-        Some(STATE_MAGIC) => (true, true, true),
-        Some(STATE_MAGIC_5) => (true, true, false),
-        Some(STATE_MAGIC_4) => (true, false, false),
-        Some(STATE_MAGIC_3) => (false, false, false),
+    let (has_stopped, has_keep, has_version, has_agent) = match lines.next() {
+        Some(STATE_MAGIC) => (true, true, true, true),
+        Some(STATE_MAGIC_6) => (true, true, true, false),
+        Some(STATE_MAGIC_5) => (true, true, false, false),
+        Some(STATE_MAGIC_4) => (true, false, false, false),
+        Some(STATE_MAGIC_3) => (false, false, false, false),
         _ => return Vec::new(),
     };
     lines
@@ -216,6 +225,14 @@ pub fn decode(bytes: &[u8]) -> Vec<Record> {
             } else {
                 None
             };
+            let agent = match (has_agent, has_agent.then(|| words.next()).flatten()) {
+                (false, _) => None,
+                (true, Some("-")) => None,
+                (true, Some(word)) => {
+                    Some(saved_number(word).filter(|b| *b >= kabi::handle::agent::FIRST_PACKAGED)?)
+                }
+                (true, None) => return None,
+            };
             let recent = words.map(saved_number).collect::<Option<Vec<u64>>>()?;
             Some(Record {
                 name,
@@ -228,6 +245,7 @@ pub fn decode(bytes: &[u8]) -> Vec<Record> {
                 pid,
                 started_ms,
                 version,
+                agent,
             })
         })
         .collect()

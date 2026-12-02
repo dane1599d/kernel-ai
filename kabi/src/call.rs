@@ -47,7 +47,10 @@ pub const BRK: u64 = 4;
 pub const TIME: u64 = 5;
 /// `args(buf, cap) -> len`: the argument string the program was started with.
 pub const ARGS: u64 = 6;
-/// `spawn(&SpawnRequest) -> pid` (needs [`super::cap::SUPERVISE`])
+/// `spawn(&SpawnRequest, agent) -> pid` (needs [`super::cap::SUPERVISE`]).
+/// `agent` (1.7) is a packaged agent's badge for a line whose plan says
+/// `agent=pkg` (`super::handle::agent::PACKAGED`), and 0, as every caller
+/// before 1.7 passed, for any other line: the request's layout is unchanged.
 pub const SPAWN: u64 = 7;
 /// `wait_child(&mut ExitRecord, timeout_ms) -> 1 if a record was written, 0 on
 /// timeout, 2 if a request waits for the caller's own service` (the supervisor

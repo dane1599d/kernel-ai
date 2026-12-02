@@ -303,7 +303,14 @@ pub fn supervisor_pid() -> u64 {
 }
 
 /// The `spawn` system call: the supervisor starts a service.
-pub fn spawn_service(slot: usize, request_ptr: u64) -> Result<u64, Error> {
+/// The packaged agents' badges this boot bound, each to its plan line (row P3,
+/// `supervise::agentbadge`).
+static BADGES: Mutex<supervise::agentbadge::Bindings> =
+    Mutex::new(supervise::agentbadge::Bindings::new());
+
+/// SPAWN: `agent` is a packaged agent's badge for a line whose own plan says
+/// `agent=pkg`, else 0 (ABI 1.7; `kabi::call::SPAWN`).
+pub fn spawn_service(slot: usize, request_ptr: u64, agent: u64) -> Result<u64, Error> {
     let request: kabi::SpawnRequest = read_struct(slot, request_ptr)?;
     let name_len = usize::try_from(request.name_len).map_err(|_| Error::Invalid)?;
     let args_len = usize::try_from(request.args_len).map_err(|_| Error::Invalid)?;
@@ -403,10 +410,26 @@ pub fn spawn_service(slot: usize, request_ptr: u64) -> Result<u64, Error> {
     // Its routes, folders and boot files come from the kernel's own copy of the
     // plan, never the request: the plan line is the authority (ADR 0011 §12).
     // Its folders and boot files go only to the program the line names.
-    let grants = plan_grants(name, program).map_err(|why| {
+    let mut grants = plan_grants(name, program).map_err(|why| {
         log!("supervision: {why}");
         Error::Permission
     })?;
+    // A packaged agent's badge, held to this line's own plan copy and bound
+    // to it for the boot: one holder per badge (`supervise::agentbadge`). The
+    // caller supervises: SPAWN needs SUPERVISE.
+    {
+        let mut badges = BADGES.lock();
+        let packaged = badges
+            .check(name, grants.agent_pkg, agent, true)
+            .map_err(|why| {
+                log!("supervision: {name}: agent badge {agent} refused: {why:?}");
+                Error::Permission
+            })?;
+        if let Some(badge) = packaged {
+            badges.bind(badge, name);
+            grants.agent = Some(badge);
+        }
+    }
     let uses: Vec<&str> = grants.uses.iter().map(String::as_str).collect();
     let request = SpawnRequest {
         name,

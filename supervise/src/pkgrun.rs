@@ -7,13 +7,17 @@ use crate::{Folder, ServiceSpec, Start, valid_name};
 use alloc::format;
 use alloc::string::String;
 
-/// `run <name> version=<label>`: the holder of `/system/pkg` asks for `start=pkg`
-/// service `name` on package version `label` (`p-` and 12 hex digits), which it
-/// added with COMP_ADD. The supervisor takes it from no one else ([`check_run`]).
+/// `run <name> version=<label> [agent=<badge>]`: the holder of `/system/pkg`
+/// asks for `start=pkg` service `name` on package version `label` (`p-` and 12
+/// hex digits), which it added with COMP_ADD. The supervisor takes it from no
+/// one else ([`check_run`]). `agent=` is a packaged agent's badge, for a line
+/// whose plan says `agent=pkg`, and only one `pkg` told it of
+/// ([`InstalledAgent`], [`check_run_agent`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Run<'a> {
     pub name: &'a str,
     pub version: &'a str,
+    pub agent: Option<u64>,
 }
 
 impl<'a> Run<'a> {
@@ -22,7 +26,10 @@ impl<'a> Run<'a> {
     }
 
     pub fn encode(self) -> String {
-        format!("run {} version={}", self.name, self.version)
+        match self.agent {
+            Some(badge) => format!("run {} version={} agent={badge}", self.name, self.version),
+            None => format!("run {} version={}", self.name, self.version),
+        }
     }
 
     /// `withdraw <name> version=<label>`: the holder of `/system/pkg` took
@@ -40,14 +47,136 @@ impl<'a> Run<'a> {
 
     fn parse_verb(text: &'a str, verb: &str) -> Option<Self> {
         let mut words = text.split_whitespace();
-        let (Some(said), Some(name), Some(version), None) =
+        let (Some(said), Some(name), Some(version), agent, None) = (
+            words.next(),
+            words.next(),
+            words.next(),
+            words.next(),
+            words.next(),
+        ) else {
+            return None;
+        };
+        let version = version.strip_prefix("version=")?;
+        // Only a `run` names an agent's badge.
+        let agent = match agent {
+            None => None,
+            Some(word) if verb == "run" => Some(badge(word.strip_prefix("agent=")?)?),
+            Some(_) => return None,
+        };
+        (said == verb && valid_name(name) && kabi::live::is_package_label(version)).then_some(Run {
+            name,
+            version,
+            agent,
+        })
+    }
+}
+
+/// A badge as `pkg` writes one: digits only, no leading zero, within `u32`.
+fn badge(word: &str) -> Option<u64> {
+    let plain = !word.is_empty()
+        && word.bytes().all(|b| b.is_ascii_digit())
+        && (word == "0" || !word.starts_with('0'));
+    plain
+        .then(|| word.parse::<u32>().ok())
+        .flatten()
+        .map(u64::from)
+}
+
+/// `installed-agent <name> badge=<n>`: the holder of `/system/pkg` installed
+/// packaged agent `name` (row P3), whose badge the shell's roster minted. A
+/// later `run` of `name` may carry that badge, and no other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstalledAgent<'a> {
+    pub name: &'a str,
+    pub badge: u64,
+}
+
+impl<'a> InstalledAgent<'a> {
+    pub const VERB: &'static str = "installed-agent";
+
+    pub fn parse(text: &'a str) -> Option<Self> {
+        let mut words = text.split_whitespace();
+        let (Some(Self::VERB), Some(name), Some(badge_word), None) =
             (words.next(), words.next(), words.next(), words.next())
         else {
             return None;
         };
-        let version = version.strip_prefix("version=")?;
-        (said == verb && valid_name(name) && kabi::live::is_package_label(version))
-            .then_some(Run { name, version })
+        let badge = badge(badge_word.strip_prefix("badge=")?)?;
+        valid_name(name).then_some(Self { name, badge })
+    }
+
+    pub fn encode(self) -> String {
+        format!("{} {} badge={}", Self::VERB, self.name, self.badge)
+    }
+}
+
+/// The most agents' badges the supervisor keeps from `installed-agent`.
+pub const MAX_SEEN: usize = 64;
+
+/// The packaged agents' badges `pkg` told the supervisor of: each line's
+/// newest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    badges: alloc::vec::Vec<(String, u64)>,
+}
+
+impl Seen {
+    /// Answers `installed-agent` for `installed`, whose line is `spec`, from a
+    /// caller already held to be `/system/pkg`'s ([`check_run_name`]).
+    pub fn install(
+        &mut self,
+        installed: InstalledAgent,
+        spec: &ServiceSpec,
+    ) -> Result<(), &'static str> {
+        if !spec.agent_pkg {
+            return Err(NOT_AGENT_LINE);
+        }
+        let first = kabi::handle::agent::FIRST_PACKAGED;
+        if installed.badge < first {
+            return Err("err not a packaged agent's badge");
+        }
+        // A badge is one agent's: never a second line's.
+        if self
+            .badges
+            .iter()
+            .any(|(name, b)| *b == installed.badge && name != installed.name)
+        {
+            return Err("err that badge is another agent's");
+        }
+        let full = self.badges.len() >= MAX_SEEN;
+        match self
+            .badges
+            .iter_mut()
+            .find(|(name, _)| name == installed.name)
+        {
+            Some(entry) => entry.1 = installed.badge,
+            None if full => return Err("err too many agents"),
+            None => self
+                .badges
+                .push((String::from(installed.name), installed.badge)),
+        }
+        Ok(())
+    }
+
+    /// Whether `pkg` told of `badge` as line `name`'s newest.
+    pub fn holds(&self, name: &str, badge: u64) -> bool {
+        self.badges.iter().any(|(n, b)| n == name && *b == badge)
+    }
+}
+
+/// The answer to an `installed-agent` or a `run … agent=` for a line whose
+/// plan does not say `agent=pkg`.
+pub const NOT_AGENT_LINE: &str = "err not an agent=pkg service";
+
+/// Whether `run`'s badge fits its line `spec`: a line with `agent=pkg` runs
+/// only with a badge `seen` holds for it; any other line, with none.
+pub fn check_run_agent(run: &Run, spec: &ServiceSpec, seen: &Seen) -> Result<(), &'static str> {
+    match (spec.agent_pkg, run.agent) {
+        (false, None) => Ok(()),
+        (false, Some(_)) => Err(NOT_AGENT_LINE),
+        (true, None) => Err("err an agent=pkg service runs with agent=<badge>"),
+        (true, Some(badge)) if seen.holds(run.name, badge) => Ok(()),
+        (true, Some(_)) => Err("err pkg installed no agent with that badge"),
     }
 }
 

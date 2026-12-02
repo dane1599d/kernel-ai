@@ -21,21 +21,64 @@ pub(super) fn run_package(services: &mut [Service], run: supervise::Run, caller:
             return String::from(why);
         }
     };
+    // A packaged agent's badge only as pkg told of it, on its agent=pkg line.
+    let fits = supervise::check_run_agent(&run, &services[index].spec, &seen());
+    if let Err(why) = fits {
+        println!("{:?} from pid {caller} refused: {why}", run.encode());
+        return String::from(why);
+    }
     let service = &mut services[index];
     let name = service.spec.name.clone();
     if service.pid.is_some() {
-        return match service.record.version.as_deref() == Some(run.version) {
+        let same = service.record.version.as_deref() == Some(run.version)
+            && service.record.agent == run.agent;
+        return match same {
             true => String::from("ok"),
             false => String::from(supervise::RUNS_ANOTHER),
         };
     }
     service.record.version = Some(String::from(run.version));
+    service.record.agent = run.agent;
     service.record.stopped = false;
     service.record.gave_up = false;
     service.start_at_ms = Some(now_ms());
     println!("{name} starts on package version {} for pkg", run.version);
     save(services);
     String::from("ok")
+}
+
+/// The packaged agents' badges `pkg` told of (`installed-agent`, row P3).
+static SEEN: spin::Mutex<Option<supervise::Seen>> = spin::Mutex::new(None);
+
+fn seen() -> supervise::Seen {
+    SEEN.lock().clone().unwrap_or_default()
+}
+
+/// `installed-agent <name> badge=<n>` from `caller`: only from the holder of
+/// `/system/pkg` (`supervise::check_run_name`), for an agent=pkg line.
+pub(super) fn installed_agent(
+    services: &mut [Service],
+    installed: supervise::InstalledAgent,
+    caller: u64,
+) -> String {
+    let held: Vec<(&ServiceSpec, Option<u64>)> =
+        services.iter().map(|s| (&s.spec, s.pid)).collect();
+    let index = match supervise::check_run_name(installed.name, &held, caller) {
+        Ok(index) => index,
+        Err(why) => {
+            println!("{:?} from pid {caller} refused: {why}", installed.encode());
+            return String::from(why);
+        }
+    };
+    let mut seen = SEEN.lock();
+    let seen = seen.get_or_insert_with(Default::default);
+    match seen.install(installed, &services[index].spec) {
+        Ok(()) => String::from("ok"),
+        Err(why) => {
+            println!("{:?} refused: {why}", installed.encode());
+            String::from(why)
+        }
+    }
 }
 
 /// `withdraw <name> version=<label>` from `caller`: the store holder took that

@@ -91,10 +91,12 @@ pub fn args(buf: &mut [u8]) -> Result<usize, Error> {
     read_into(call::ARGS, buf, 0)
 }
 
-pub fn spawn(request: &SpawnRequest) -> Result<u64, Error> {
+/// `agent` is a packaged agent's badge for a line whose plan says `agent=pkg`,
+/// else 0 (`kabi::call::SPAWN`, ABI 1.7).
+pub fn spawn(request: &SpawnRequest, agent: u64) -> Result<u64, Error> {
     call(
         call::SPAWN,
-        [request as *const SpawnRequest as u64, 0, 0, 0, 0, 0],
+        [request as *const SpawnRequest as u64, agent, 0, 0, 0, 0],
     )
 }
 

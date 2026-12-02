@@ -42,6 +42,8 @@ pub fn supervisor_state(data: &[u8]) {
 
 /// The records `text` says, line by line, from the layout of each version:
 ///
+/// - `supervisor-state 7`: as 6, with the packaged agent's badge (`-`, or
+///   digits at least 5) after the version;
 /// - `supervisor-state 6`: name, restarts, quick failures, gave up, stopped,
 ///   keep, pid, started, the package version (`-` or `p-` and 12 lower-case
 ///   hex digits), then the recent restarts;
@@ -54,16 +56,17 @@ pub fn supervisor_state(data: &[u8]) {
 /// is not a label is left out; a state with another first line has none.
 pub fn expected(text: &str) -> Vec<Record> {
     let mut lines = text.lines();
-    let (stopped_at, keep_at, version_at) = match lines.next() {
-        Some("supervisor-state 6") => (Some(4), Some(5), Some(8)),
-        Some("supervisor-state 5") => (Some(4), Some(5), None),
-        Some("supervisor-state 4") => (Some(4), None, None),
-        Some("supervisor-state 3") => (None, None, None),
+    let (stopped_at, keep_at, version_at, agent_at) = match lines.next() {
+        Some("supervisor-state 7") => (Some(4), Some(5), Some(8), Some(9)),
+        Some("supervisor-state 6") => (Some(4), Some(5), Some(8), None),
+        Some("supervisor-state 5") => (Some(4), Some(5), None, None),
+        Some("supervisor-state 4") => (Some(4), None, None, None),
+        Some("supervisor-state 3") => (None, None, None, None),
         _ => return Vec::new(),
     };
     let flags = usize::from(stopped_at.is_some()) + usize::from(keep_at.is_some());
     let (pid_at, started_at) = (4 + flags, 5 + flags);
-    let fixed = 6 + flags + usize::from(version_at.is_some());
+    let fixed = 6 + flags + usize::from(version_at.is_some()) + usize::from(agent_at.is_some());
     let mut out = Vec::new();
     'lines: for line in lines {
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -73,7 +76,7 @@ pub fn expected(text: &str) -> Vec<Record> {
         let mut numbers = Vec::new();
         for (i, word) in words.iter().enumerate() {
             let flag = i == 3 || Some(i) == stopped_at || Some(i) == keep_at;
-            if i == 0 || flag || Some(i) == version_at {
+            if i == 0 || flag || Some(i) == version_at || Some(i) == agent_at {
                 continue;
             }
             match number(word) {
@@ -85,6 +88,13 @@ pub fn expected(text: &str) -> Vec<Record> {
             None | Some("-") => None,
             Some(label) if is_label(label) => Some(label.to_string()),
             Some(_) => continue,
+        };
+        let agent = match agent_at.map(|i| words[i]) {
+            None | Some("-") => None,
+            Some(word) => match number(word).filter(|b| *b >= 5) {
+                Some(badge) => Some(badge),
+                None => continue,
+            },
         };
         let number = |i: usize| numbers.iter().find(|(at, _)| *at == i).unwrap().1;
         let flag = |at: Option<usize>| at.is_some_and(|i| words[i] == "1");
@@ -99,6 +109,7 @@ pub fn expected(text: &str) -> Vec<Record> {
             started_ms: number(started_at),
             recent: (fixed..words.len()).map(number).collect(),
             version,
+            agent,
         });
     }
     out

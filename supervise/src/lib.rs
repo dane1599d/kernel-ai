@@ -17,6 +17,7 @@ use kabi::Limits;
 #[cfg(test)]
 use kabi::cap;
 
+pub mod agentbadge;
 pub mod appcall;
 pub mod budget;
 mod pkgrun;
@@ -56,6 +57,10 @@ pub struct ServiceSpec {
     /// From `agent=<name>`: the agent this line runs (ADR 0013 section 1), whose
     /// badge (`kabi::handle::agent`) the kernel puts on its route to `llm`.
     pub agent: Option<u64>,
+    /// From `agent=pkg` (row P3): a packaged agent, whose badge is not the
+    /// plan's but given at SPAWN, which the kernel holds to this line
+    /// ([`agentbadge`]).
+    pub agent_pkg: bool,
     /// From `net_mib=`: the MiB a day its `netdest=` may move, both ways
     /// (P5 task 14, an agent's manifest's `bytes/day`); the kernel counts them
     /// on the handle's record. None: not counted.
@@ -277,6 +282,8 @@ pub struct Grants {
     pub llm_dest: bool,
     /// The badge on its route to `llm`, from `agent=`.
     pub agent: Option<u64>,
+    /// From `agent=pkg`: the badge comes at SPAWN ([`agentbadge`]).
+    pub agent_pkg: bool,
     /// The MiB a day its `netdest=` may move, from `net_mib=`.
     pub net_mib: Option<u32>,
     /// The routes of [`Grants::uses`] the process may call through but never
@@ -512,6 +519,8 @@ pub fn check_for(
 
 #[cfg(test)]
 mod agent_tests;
+#[cfg(test)]
+mod agentbadge_tests;
 #[cfg(test)]
 mod net_mib_tests;
 #[cfg(test)]

@@ -23,7 +23,12 @@ use bitflags::bitflags;
 /// node again under a node outside it, so GRANT_REVOKE of the source's
 /// node still reaches the copy (bug hunt 2's H2-18; decision row
 /// `2026-11-25-grant-revoke-reaches-derived-handles`). No in-tree caller did so.
-pub const ABI: (u32, u32) = (1, 6);
+///
+/// 1.7 (P3, agents in comphost): SPAWN's second argument is a packaged
+/// agent's badge for a plan line whose `agent=` is [`agent::PACKAGED`], at
+/// least [`agent::FIRST_PACKAGED`]. 0 is no badge, the meaning it had for
+/// every caller before 1.7, which passed 0 there (`user::sys::spawn`).
+pub const ABI: (u32, u32) = (1, 7);
 
 /// The name of the ELF note that carries [`ABI`], and its type.
 pub const NOTE_NAME: &[u8; 4] = b"KAI\0";
@@ -338,6 +343,14 @@ pub mod agent {
         ("maint", MAINT, "maint"),
     ];
 
+    /// A plan line's `agent=pkg`: a packaged agent, whose badge the roster
+    /// minted at install and the supervisor gives at SPAWN from `pkg`'s `run`
+    /// (row P3). The kernel holds it to the line's own plan copy.
+    pub const PACKAGED: &str = "pkg";
+    /// The lowest packaged agent's badge: every one below is a built-in's or
+    /// no agent's.
+    pub const FIRST_PACKAGED: u64 = MAINT + 1;
+
     /// The badge of the built-in agent `name`, and the program it runs.
     pub fn builtin(name: &str) -> Option<(u64, &'static str)> {
         BUILTIN
@@ -374,5 +387,22 @@ mod tests {
         }
         assert_eq!(Kind::from_raw(0), None);
         assert_eq!(Kind::from_raw(24), None);
+    }
+
+    /// 1.7 adds SPAWN's packaged badge as its second argument, beside an
+    /// unchanged request: a caller from before passes 0 there, no badge, and
+    /// no packaged badge is ever a built-in's or 0.
+    #[test]
+    fn a_packaged_badge_is_spawns_second_argument_and_none_is_zero() {
+        assert_eq!(ABI, (1, 7));
+        assert_eq!(core::mem::size_of::<crate::SpawnRequest>(), 10 * 8);
+        assert_eq!(agent::FIRST_PACKAGED, 5);
+        assert!(
+            agent::BUILTIN
+                .iter()
+                .all(|(_, badge, _)| *badge < agent::FIRST_PACKAGED)
+        );
+        assert_eq!(agent::PACKAGED, "pkg");
+        assert!(agent::builtin(agent::PACKAGED).is_none());
     }
 }
