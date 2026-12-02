@@ -22,6 +22,11 @@
 //!   admit_for_goal_in`), never `goals`' own grants, and refused once the
 //!   goal ended or its ceiling was revoked; `agent-step goal=<id> end` drops
 //!   the ceiling when the goal ends.
+//! - **A packaged agent's effect** (row P3): `agent-step effect <row> <WAVE
+//!   arguments>`, a `kai:app` effect as its component made it. The door
+//!   admits the row by its name before the arguments are read, so a row
+//!   outside the manifest's `actions` is refused however they are written;
+//!   then the arguments become the row's call, and the step goes on as any.
 
 use crate::deskask::Asker;
 use crate::{Reply, Shell};
@@ -30,6 +35,8 @@ use alloc::string::{String, ToString};
 
 /// The one request an agent's route may send.
 pub const STEP: &str = "agent-step ";
+/// What a packaged agent's `kai:app` effect is stepped as, after [`STEP`].
+pub const EFFECT: &str = "effect ";
 /// What a card's answers to agents are kept for, every agent together.
 pub(crate) const MAX_TOLD: usize = 16;
 /// What an agent's step is told while the person's own question waits.
@@ -69,6 +76,26 @@ impl Shell {
         Some(reply.to_wire())
     }
 
+    /// A packaged agent's effect `<row> <WAVE arguments>` as the row's call:
+    /// the door first, by the row's name alone, then the arguments.
+    fn effect_call(
+        &mut self,
+        caller: &agentid::Caller,
+        name: &str,
+        effect: &str,
+    ) -> Result<llmproto::act::Call, Reply> {
+        let (row, args) = effect.split_once(' ').unwrap_or((effect, ""));
+        if let Err(denied) = self.roster.admit(caller, row) {
+            self.host
+                .audit(&format!("{name}'s step {row} refused: {denied}"));
+            return Err(Reply::err(format!("refused: {denied}")));
+        }
+        let action = agentabi::find(&agentabi::ROWS, row)
+            .ok_or_else(|| Reply::err(format!("not a call: no row {row}")))?;
+        crate::effects::call_of(action, args.trim())
+            .map_err(|why| Reply::err(format!("not a call: {why}")))
+    }
+
     /// Agent `badge`'s step: `<call>` as the act model writes one, or
     /// `wait <id>` for an asked step's answer.
     pub fn agent_step(&mut self, badge: u64, text: &str) -> Reply {
@@ -97,9 +124,16 @@ impl Shell {
         if let (Some(goal), "end") = (goal, text) {
             return self.goal_end(&caller, goal);
         }
-        let call = match llmproto::act::parse(text) {
-            Ok(call) => call,
-            Err(why) => return Reply::err(format!("not a call: {why:?}")),
+        let call = match (text.strip_prefix(EFFECT), goal) {
+            (Some(effect), None) => match self.effect_call(&caller, &name, effect) {
+                Ok(call) => call,
+                Err(reply) => return reply,
+            },
+            (Some(_), Some(_)) => return Reply::err("a goal's step is a call, not an effect"),
+            (None, _) => match llmproto::act::parse(text) {
+                Ok(call) => call,
+                Err(why) => return Reply::err(format!("not a call: {why:?}")),
+            },
         };
         let admitted = match goal {
             Some(goal) => self

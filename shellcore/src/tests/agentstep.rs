@@ -130,3 +130,53 @@ fn a_step_that_carried_handles_is_refused_and_runs_nothing() {
     // The kernel's own requests are the caller's to answer, handles or not.
     assert_eq!(shell.from_route(0, 1, "cpus()"), None);
 }
+
+fn effect(shell: &mut Shell, badge: u64, row_and_args: &str) -> String {
+    step(shell, badge, &format!("effect {row_and_args}"))
+}
+
+/// A packaged agent's `kai:app` effect (P3): the door admits the row by its
+/// name before reading the arguments, so one outside the manifest is
+/// refused whatever follows, and nothing runs, asks or is logged.
+#[test]
+fn an_effect_outside_the_manifest_is_refused_at_the_door_before_its_arguments() {
+    let (host, mut shell, badge) = with_agent();
+    let before = shell.log.last_id();
+    for args in [r#"{name: "build-3"}"#, "%%% not wave", ""] {
+        assert_eq!(
+            effect(&mut shell, badge, &format!("process_stop {args}")),
+            "err refused: the agent's grants do not include that action",
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        effect(&mut shell, badge, "nosuch_row {}"),
+        "err refused: no such action"
+    );
+    assert!(
+        host.audit
+            .borrow()
+            .iter()
+            .any(|a| a.contains("process_stop refused"))
+    );
+    assert_eq!(shell.log.last_id(), before, "nothing logged");
+    assert!(!shell.desk_ask_waiting(), "nothing asked");
+}
+
+#[test]
+fn an_effect_inside_the_manifest_runs_or_asks_as_its_call() {
+    let (host, mut shell, badge) = with_agent();
+    let wire = effect(&mut shell, badge, "cpus {}");
+    assert!(wire.starts_with("ok run #"), "{wire}");
+    let id = shell.log.last_id();
+    assert_eq!(shell.log.get(id).unwrap().agent.as_str(), "notes-agent");
+    let wire = effect(&mut shell, badge, r#"set_policy {name: "round-robin"}"#);
+    assert!(wire.starts_with("ok asked "), "{wire}");
+    assert_eq!(host.policy.get(), None, "nothing ran before the yes");
+    // Arguments that are not the row's are no call.
+    let wire = effect(&mut shell, badge, "cpus {nope: 1}");
+    assert!(wire.starts_with("err not a call: "), "{wire}");
+    // A goal's step is never an effect.
+    let wire = step(&mut shell, badge, "goal=1 effect cpus {}");
+    assert_eq!(wire, "err a goal's step is a call, not an effect");
+}

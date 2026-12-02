@@ -3,6 +3,10 @@
 //! ADR 0005 section 4): every function the worlds import and export, once each, its canonical version, its core signature and its
 //! component types for `appabi`. The OS never parses WIT; this is generated on the
 //! host with wit-parser, and the xtask tests fail when the file drifts from `wit/`.
+//!
+//! It writes `wasmhost/src/agent_tables.rs` too: the `kai:agent` world's own
+//! interfaces (ADR 0013 section 6), `model` and `memory` imported and `run`
+//! exported. Its `kai:app` imports are the app tables' rows.
 
 use crate::wit;
 use std::fmt::Write as _;
@@ -13,6 +17,10 @@ use wit_parser::{Function, Handle, Resolve, Type, TypeDefKind, WorldItem};
 
 /// Where the generated tables live.
 pub const OUTPUT: &str = "wasmhost/src/tables.rs";
+/// Where the agent world's own tables live.
+pub const AGENT_OUTPUT: &str = "wasmhost/src/agent_tables.rs";
+/// The agent world, whose own package's interfaces go in [`AGENT_OUTPUT`].
+const AGENT_WORLD: (&str, &str) = ("kai:agent", "agent");
 /// The worlds whose imports and exports the host serves, as (package, world).
 const WORLDS: &[(&str, &str)] = &[
     ("kai:app", "app"),
@@ -28,15 +36,22 @@ const WORLDS: &[(&str, &str)] = &[
 
 pub fn main(args: &[String]) -> Result<(), String> {
     let root = crate::workspace_root();
-    let text = generate(&root.join("wit"))?;
-    let path = root.join(OUTPUT);
+    let outputs = [
+        (OUTPUT, generate(&root.join("wit"))?),
+        (AGENT_OUTPUT, generate_agent(&root.join("wit"))?),
+    ];
     match args {
         [] => {
-            fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
-            println!("xtask: wit-tables: wrote {OUTPUT}");
+            for (output, text) in &outputs {
+                let path = root.join(output);
+                fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+                println!("xtask: wit-tables: wrote {output}");
+            }
             Ok(())
         }
-        [flag] if flag == "--check" => check(&path, &text),
+        [flag] if flag == "--check" => outputs
+            .iter()
+            .try_for_each(|(output, text)| check(&root.join(output), text)),
         _ => Err("usage: cargo xtask wit-tables [--check]".into()),
     }
 }
@@ -48,7 +63,8 @@ pub fn check(path: &Path, text: &str) -> Result<(), String> {
         .replace("\r\n", "\n");
     if current != text {
         return Err(format!(
-            "{OUTPUT} is out of date with wit/: run `cargo xtask wit-tables`"
+            "{} is out of date with wit/: run `cargo xtask wit-tables`",
+            path.display()
         ));
     }
     Ok(())
@@ -56,9 +72,31 @@ pub fn check(path: &Path, text: &str) -> Result<(), String> {
 
 /// The tables for the app worlds, as Rust source.
 pub fn generate(wit_root: &Path) -> Result<String, String> {
+    tables(wit_root, WORLDS, None, ("IMPORTS", "EXPORTS"))
+}
+
+/// The agent world's own tables, as Rust source.
+pub fn generate_agent(wit_root: &Path) -> Result<String, String> {
+    let only = Some(AGENT_WORLD.0);
+    tables(
+        wit_root,
+        &[AGENT_WORLD],
+        only,
+        ("AGENT_IMPORTS", "AGENT_EXPORTS"),
+    )
+}
+
+/// The tables of `worlds`' interfaces, those of package `only` alone when it
+/// is given, under the names `lists`.
+fn tables(
+    wit_root: &Path,
+    worlds_named: &[(&str, &str)],
+    only: Option<&str>,
+    lists: (&str, &str),
+) -> Result<String, String> {
     let (resolve, packages) = wit::load_tree(wit_root)?;
     let mut worlds = Vec::new();
-    for (package, world) in WORLDS {
+    for (package, world) in worlds_named {
         let id = packages
             .iter()
             .find(|(name, _)| name.starts_with(&format!("{package}@")))
@@ -73,8 +111,8 @@ pub fn generate(wit_root: &Path) -> Result<String, String> {
     }
     let mut out = String::from(HEADER);
     for (list, variant) in [
-        ("IMPORTS", AbiVariant::GuestImport),
-        ("EXPORTS", AbiVariant::GuestExport),
+        (lists.0, AbiVariant::GuestImport),
+        (lists.1, AbiVariant::GuestExport),
     ] {
         let _ = writeln!(
             out,
@@ -99,6 +137,10 @@ pub const {list}: &[WitFunc] = &["
                 let iface = &resolve.interfaces[*id];
                 let pkg =
                     &resolve.packages[iface.package.ok_or("an interface outside a package")?];
+                let package = format!("{}:{}", pkg.name.namespace, pkg.name.name);
+                if only.is_some_and(|only| only != package) {
+                    continue;
+                }
                 let name = format!(
                     "{}:{}/{}",
                     pkg.name.namespace,
@@ -304,5 +346,7 @@ mod tests {
         let root = crate::workspace_root();
         let text = super::generate(&root.join("wit")).unwrap();
         super::check(&root.join(super::OUTPUT), &text).unwrap();
+        let text = super::generate_agent(&root.join("wit")).unwrap();
+        super::check(&root.join(super::AGENT_OUTPUT), &text).unwrap();
     }
 }
