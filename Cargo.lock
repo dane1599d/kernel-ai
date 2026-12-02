@@ -2565,6 +2565,7 @@ dependencies = [
  "bootslot",
  "ccserve",
  "comp-models",
+ "comp-settings-window",
  "deskcore",
  "editcore",
  "fsproto",
