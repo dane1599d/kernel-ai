@@ -23,10 +23,10 @@ fn three_restarts_in_ten_minutes_propose_a_look_once() {
         .observe(restart("llm", 4 * MIN))
         .expect("a crash loop");
     assert_eq!(proposal.why, Why::CrashLoop);
-    assert_eq!(proposal.read, ":fault llm");
+    assert_eq!(proposal.read, "ps");
     assert_eq!(
         proposal.line,
-        "llm restarted 3 times in 10 minutes. Look at why with :fault llm?"
+        "llm restarted 3 times in 10 minutes. See whether it is running with ps?"
     );
     // The loop goes on, and the cooldown holds the next proposal back for an hour.
     for at in 5..60 {
@@ -101,66 +101,124 @@ fn what_is_kept_is_bounded() {
     assert!(watch.restarts["svc-0"].len() <= LOOP_RESTARTS);
 }
 
-fn listed(name: &str, pid: u64) -> (String, Option<u64>) {
-    (name.to_string(), (pid != 0).then_some(pid))
-}
-
-#[test]
-fn a_new_pid_in_the_listing_is_a_restart_and_three_make_a_loop() {
-    let mut watch = Watch::new();
-    // The first listing only records.
-    assert!(
-        watch
-            .poll(&[listed("crasher", 7), listed("shell", 3)], 0)
-            .is_empty()
-    );
-    assert!(
-        watch
-            .poll(&[listed("crasher", 7), listed("shell", 3)], 1_000)
-            .is_empty()
-    );
-    assert!(
-        watch
-            .poll(&[listed("crasher", 8), listed("shell", 3)], 2_000)
-            .is_empty()
-    );
-    assert!(
-        watch
-            .poll(&[listed("crasher", 9), listed("shell", 3)], 3_000)
-            .is_empty()
-    );
-    let made = watch.poll(&[listed("crasher", 10), listed("shell", 3)], 4_000);
-    assert_eq!(made.len(), 1);
-    assert_eq!(made[0].service, "crasher");
-    assert_eq!(made[0].why, Why::CrashLoop);
-    // The loop goes on: one proposal, then the cooldown.
-    assert!(watch.poll(&[listed("crasher", 11)], 5_000).is_empty());
-}
-
-#[test]
-fn a_stop_and_a_start_the_person_made_is_no_restart() {
-    let mut watch = Watch::new();
-    watch.poll(&[listed("crasher", 7)], 0);
-    for (n, at) in [
-        (0, 1_000),
-        (20, 2_000),
-        (0, 3_000),
-        (21, 4_000),
-        (0, 5_000),
-        (22, 6_000),
-    ] {
-        assert!(watch.poll(&[listed("crasher", n)], at).is_empty(), "{at}");
+fn seen(name: &str, restarts: &[u64]) -> Seen {
+    Seen {
+        name: name.to_string(),
+        gave_up: false,
+        stopped: false,
+        restarts: restarts.to_vec(),
     }
 }
 
 #[test]
-fn a_listing_of_bad_names_and_floods_is_bounded() {
+fn three_restarts_in_the_supervisors_record_make_one_proposal_however_often_it_is_read() {
     let mut watch = Watch::new();
-    let flood: Vec<_> = (0..200)
-        .map(|n| listed(&alloc::format!("svc{n}"), 100 + n as u64))
-        .chain([listed("BAD NAME", 1)])
+    assert!(watch.poll(&[seen("crasher", &[])]).is_empty());
+    assert!(watch.poll(&[seen("crasher", &[1_000, 1_050])]).is_empty());
+    // The same two again, and a third: counted once each.
+    let made = watch.poll(&[seen("crasher", &[1_000, 1_050, 1_150])]);
+    assert_eq!(made.len(), 1);
+    assert_eq!(
+        (made[0].service.as_str(), made[0].why),
+        ("crasher", Why::CrashLoop)
+    );
+    assert_eq!(made[0].read, "ps");
+    assert!(made[0].line.ends_with("with ps?"), "{}", made[0].line);
+    // The loop goes on: the cooldown holds the next.
+    assert!(
+        watch
+            .poll(&[seen("crasher", &[1_050, 1_150, 1_350, 1_750])])
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_service_stopped_by_the_person_has_no_restart_to_count() {
+    let mut watch = Watch::new();
+    // A restart the person asks for is not in the record's list.
+    for _ in 0..10 {
+        assert!(watch.poll(&[seen("crasher", &[])]).is_empty());
+    }
+}
+
+#[test]
+fn the_default_backoff_is_seen_whether_it_is_read_every_half_second_or_every_ten_seconds() {
+    // A service that crashes at start, restarted by the supervisor's own policy:
+    // gaps of 50, 100, 200, 400, 800, 1600 ms and on. Every restart is in the
+    // record's list, so no poll cadence loses one.
+    for poll_ms in [500u64, 10_000] {
+        let mut record = supervise::Record::new("crasher");
+        let mut at = 0u64;
+        let mut watch = Watch::new();
+        let mut proposals = 0;
+        let mut next_poll = 0u64;
+        let mut now = 0u64;
+        for _ in 0..12 {
+            // The service ran 100 ms and crashed: a quick failure.
+            now = at + 100;
+            if let supervise::Decision::RestartAfterMs(wait) =
+                record.on_exit(&supervise::POLICY, now, 100)
+            {
+                at = now + wait;
+            }
+            while next_poll <= now {
+                proposals += poll_record(&mut watch, &record);
+                next_poll += poll_ms;
+            }
+        }
+        proposals += poll_record(&mut watch, &record);
+        assert_eq!(proposals, 1, "polled every {poll_ms} ms, at {now}");
+    }
+}
+
+/// The record as `service-records` carries it to `maint`, and the proposals it makes.
+fn poll_record(watch: &mut Watch, record: &supervise::Record) -> usize {
+    let text = supervise::health_listing(core::slice::from_ref(record));
+    let health = supervise::parse_health(&text).expect("a listing");
+    let seen: Vec<Seen> = health
+        .into_iter()
+        .map(|h| Seen {
+            name: h.name,
+            gave_up: h.gave_up,
+            stopped: h.stopped,
+            restarts: h.restarts,
+        })
         .collect();
-    assert!(watch.poll(&flood, 0).is_empty());
-    assert!(watch.pids.len() <= MAX_SERVICES);
-    assert!(!watch.pids.contains_key("BAD NAME"));
+    watch.poll(&seen).len()
+}
+
+#[test]
+fn a_service_the_supervisor_gave_up_on_is_proposed_once() {
+    let mut watch = Watch::new();
+    let mut gone = seen("crasher", &[]);
+    gone.gave_up = true;
+    let made = watch.poll(core::slice::from_ref(&gone));
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].why, Why::GaveUp);
+    assert!(watch.poll(core::slice::from_ref(&gone)).is_empty());
+    // Stopped by the person afterwards: nothing to say.
+    let mut stopped = seen("notes", &[]);
+    stopped.gave_up = true;
+    stopped.stopped = true;
+    assert!(watch.poll(&[stopped]).is_empty());
+}
+
+#[test]
+fn a_proposal_that_could_not_be_posted_is_made_again_at_the_next_sighting() {
+    let mut watch = Watch::new();
+    assert_eq!(watch.poll(&[seen("crasher", &[10, 20, 30])]).len(), 1);
+    watch.unpropose("crasher");
+    assert_eq!(watch.poll(&[seen("crasher", &[10, 20, 30, 40])]).len(), 1);
+}
+
+#[test]
+fn a_flood_of_services_and_bad_names_is_bounded() {
+    let mut watch = Watch::new();
+    let flood: Vec<Seen> = (0..200)
+        .map(|n| seen(&alloc::format!("svc{n}"), &[100 + n as u64]))
+        .chain([seen("BAD NAME", &[1, 2, 3])])
+        .collect();
+    assert!(watch.poll(&flood).is_empty());
+    assert!(watch.last_restart.len() <= MAX_SERVICES);
+    assert!(!watch.last_restart.contains_key("BAD NAME"));
 }

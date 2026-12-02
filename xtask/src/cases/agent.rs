@@ -440,16 +440,18 @@ pub(super) const CASES: &[TestCase] = &[
         ..case("goal-checkin", "test=goal-checkin")
     },
     // X1: the `maint` agent (`kernel/src/maint_tests.rs`). `crasher` is a
-    // supervised service that faults every 1.5 s; `maint` reads the supervisor's
-    // list through the shell, sees three restarts, and posts one line for the
-    // panel. The loop goes on past the third restart and no second proposal comes.
-    // Nothing is stopped or started on `maint`'s account: it has no such step.
+    // supervised service that faults every 1.5 s under the default restart policy
+    // (its backoff grows to 1.6 s); `maint` reads the supervisor's records through
+    // the shell, finds three restarts, and posts one line for the panel, shown
+    // under its name. The loop goes on past the third restart and no second
+    // proposal comes. Nothing is stopped or started on `maint`'s account: it has
+    // no such step.
     TestCase {
         expect: &[
             "up; maint agent",
             "maint-propose: maint and the crasher are up",
-            "maint: proposal 1: crasher restarted 3 times in 10 minutes. Look at why with :fault crasher?",
-            "desktop: the history shows a goal's line",
+            "maint: proposal 1: crasher restarted 3 times in 10 minutes. See whether it is running with ps?",
+            "desktop: the history shows maint's line",
             "maint-propose: the crasher restarted 6 times and maint was still running",
             "maint-propose: one crash loop, one proposal, and nothing changed",
         ],
@@ -461,8 +463,9 @@ pub(super) const CASES: &[TestCase] = &[
     },
 ];
 
-/// [`super::FORBID`], a second proposal for the one loop, `maint` failing to read
-/// or post, and the supervisor stopping or starting anything on request.
+/// [`super::FORBID`], a second proposal for the one loop, `maint` failing to post
+/// or failing to read twice in a row (a read lost to the supervisor's first start
+/// pass is let go), and the supervisor stopping or restarting anything on request.
 const MAINT_FORBID: &[&str] = &[
     "pkg: FAIL",
     "cannot ask yet",

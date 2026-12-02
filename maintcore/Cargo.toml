@@ -10,3 +10,7 @@ publish = false
 # `no_std` and no dependencies; `user/src/bin/maint` runs it.
 [lib]
 doctest = false
+
+[dev-dependencies]
+# The default backoff, driven through the supervisor's own record, in a test.
+supervise = { path = "../supervise" }

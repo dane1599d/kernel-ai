@@ -1793,6 +1793,9 @@ dependencies = [
 [[package]]
 name = "maintcore"
 version = "0.1.0-dev"
+dependencies = [
+ "supervise",
+]
 
 [[package]]
 name = "managed"

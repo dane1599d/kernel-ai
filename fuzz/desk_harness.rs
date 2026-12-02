@@ -288,6 +288,7 @@ pub fn desk_parsers(bytes: &[u8]) {
         let _ = panel_wire::parse_said(text);
         let _ = panel_wire::parse_note(text);
         let _ = deskcore::panel_agents::parse_goal(text);
+        let _ = deskcore::panel_agents::parse_line(text);
         let _ = deskcore::panel_agents::parse_agents(text);
         let _ = panel_wire::parse_take(text);
         let _ = panel_wire::parse_done(text);

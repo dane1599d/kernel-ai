@@ -2,24 +2,32 @@
 //! loop and proposes, and changes nothing.
 //!
 //! `crasher` is a supervised service that faults every 1.5 s, so the supervisor
-//! restarts it again and again. `maint` reads the supervisor's list through the
-//! shell twice a second, sees the pid change three times, and posts one line for
-//! the panel: "crasher restarted 3 times in 10 minutes. Look at why with :fault
-//! crasher?". The shell gives it to `desktop`. The loop goes on past the third
-//! restart, and no second proposal comes: the same service is not proposed again
-//! for an hour. `maint` has no step that changes anything, so the case checks that
-//! it is still running and that nothing was stopped on its account. The case's own
-//! checks are on the console (`xtask/src/cases/agent.rs`).
+//! restarts it again and again, under its default restart policy: a growing
+//! backoff, 50, 100, 200, 400, 800 and then 1600 ms. `maint` reads the
+//! supervisor's records through the shell twice a second, finds three restarts
+//! in them, and posts one line for the panel: "crasher restarted 3 times in 10
+//! minutes. See whether it is running with ps?". The shell gives it to `desktop`
+//! under `maint`'s name. The loop goes on past the third restart, and no second
+//! proposal comes: the same service is not proposed again for an hour.
+//!
+//! The kernel cannot read the console, so the case watches the crasher restart
+//! six times, three more than the proposal needs, which is seconds more than
+//! `maint`'s half-second reads and the shell's pass need; the proposal's line is
+//! then on the console for the host to check. `maint` has no step that changes
+//! anything, so the case also checks that it is still running; the host forbids
+//! the supervisor stopping or restarting anything on request. The case's own checks
+//! are on the console (`xtask/src/cases/agent.rs`).
 
 use crate::agent_desk_tests::wait;
 use crate::display::claim;
 use crate::{log, process, threads};
 use alloc::vec::Vec;
 
-/// `crasher` as a supervised service that crashes every 1.5 s, and `maint`: its
+/// `crasher` as a supervised service that crashes every 1.5 s under the default
+/// restart policy, and `maint`: its
 /// routes are `llm`'s and the shell's, which carry its badge (`agent=`), so it
 /// comes after the shell.
-pub const APPS: &str = "crasher backoff_max_ms=200 max_restarts=1000 after_ms=1500\n\
+pub const APPS: &str = "crasher after_ms=1500\n\
      maint caps=call uses=llm+shell agent=maint pages=1024 stack_pages=64 burst_ms=10000";
 
 const CASE: &str = "maint-propose";

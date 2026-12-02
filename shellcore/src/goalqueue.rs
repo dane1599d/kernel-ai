@@ -25,10 +25,7 @@ impl Shell {
         if text != "next" && report.is_none() && post.is_none() && state.is_none() {
             return None;
         }
-        // `maint` posts its proposals through the same door; the rest is `goals`'.
-        let name = caller.name().as_str();
-        let maint_posts = name == "maint" && post.is_some();
-        if name != "goals" && !maint_posts {
+        if caller.name().as_str() != "goals" {
             return Some(Reply::err(GOALS_ONLY));
         }
         Some(match (report, post, state) {

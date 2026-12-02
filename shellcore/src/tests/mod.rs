@@ -181,6 +181,8 @@ struct FakeHost {
     /// Whether the supervisor lists its services, and metrics show the processes
     /// above (services from pid 20, plain processes from pid 30).
     lists_services: Cell<bool>,
+    /// What the supervisor says to `service-records`, when it answers.
+    health: RefCell<Option<String>>,
     /// What a `scriptrun` child does with a request; none runs scripts here.
     apart: RefCell<Option<Apart>>,
     /// Requests sent to a child.
@@ -457,6 +459,7 @@ impl FakeHost {
             ]),
             services: RefCell::new(alloc::vec![(String::from("notes"), false)]),
             lists_services: Cell::new(false),
+            health: RefCell::new(None),
             apart: RefCell::new(None),
             apart_requests: RefCell::new(Vec::new()),
             proofs: RefCell::new(Vec::new()),

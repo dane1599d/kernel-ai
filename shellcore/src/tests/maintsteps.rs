@@ -1,55 +1,69 @@
-//! What `maint` may ask the shell (agents X1): read the services and post a line
-//! for the panel. Both are the agent's alone; neither changes anything.
+//! What `maint` may ask the shell (agents X1): read the supervisor's records of
+//! the services and post a line for the panel, in a queue of its own. Both are the
+//! agent's alone; neither changes anything.
 
 use super::agentstep::{step, with_agent};
 use super::*;
 
 const MAINT: u64 = 4;
+const GOALS: u64 = 2;
 
 #[test]
-fn maint_reads_the_services_the_supervisor_lists() {
+fn maint_reads_the_supervisors_records_and_the_shell_adds_nothing() {
     let host = FakeHost::new();
-    host.lists_services.set(true);
-    host.services
-        .borrow_mut()
-        .extend([("shell".to_string(), true), ("crasher".to_string(), false)]);
+    *host.health.borrow_mut() = Some("ok crasher:12:-:950,1000 notes:0:sg:-".into());
     let mut shell = shell(&host);
-    let told = step(&mut shell, MAINT, "services");
-    assert!(told.starts_with("ok services "), "{told}");
-    assert!(
-        told.contains(" shell=") && told.contains(" crasher=stopped"),
-        "{told}"
+    assert_eq!(
+        step(&mut shell, MAINT, "services"),
+        "ok services crasher:12:-:950,1000 notes:0:sg:-"
     );
 }
 
 #[test]
-fn another_agent_reads_no_services_and_a_list_that_fails_is_an_error() {
+fn another_agent_reads_no_records_and_a_failing_read_is_an_error() {
     let (_, mut shell, other) = with_agent();
     let told = step(&mut shell, other, "services");
     assert!(told.contains("only the maint agent"), "{told}");
-    // The fake cannot list services unless told to: its refusal comes back.
+    // `goals` is no reader of them either.
+    let told = step(&mut shell, GOALS, "services");
+    assert!(told.contains("only the maint agent"), "{told}");
+    // The fake cannot answer unless told to: its refusal comes back.
     let told = step(&mut shell, MAINT, "services");
     assert!(told.starts_with("err "), "{told}");
 }
 
 #[test]
-fn maints_post_is_kept_for_the_panel_but_it_may_not_queue_or_set_the_state() {
+fn maints_post_has_a_queue_of_its_own_and_goals_lines_are_not_pushed_out() {
     let host = FakeHost::new();
     let mut shell = shell(&host);
-    assert_eq!(
-        step(
-            &mut shell,
-            MAINT,
-            "post crasher restarted 3 times in 10 minutes. Look at why with :fault crasher?"
-        ),
-        "ok posted"
-    );
+    step(&mut shell, GOALS, "post Goal 'x' is waiting for you: hello");
+    for n in 0..6 {
+        assert_eq!(
+            step(&mut shell, MAINT, &format!("post line {n}")),
+            "ok posted"
+        );
+    }
+    // The goals' line is where it was, and maint keeps its newest four.
     assert_eq!(shell.take_goal_posts().len(), 1);
+    assert_eq!(
+        shell.take_maint_posts(),
+        ["line 2", "line 3", "line 4", "line 5"]
+    );
+    assert!(shell.take_maint_posts().is_empty());
+    assert!(step(&mut shell, MAINT, "post  \n").starts_with("err "));
+}
+
+#[test]
+fn maint_may_not_queue_or_set_the_goals_state_and_another_agent_may_not_post_for_it() {
+    let (_, mut shell, other) = with_agent();
     for call in ["next", "report 1 ok", "state working"] {
         let told = step(&mut shell, MAINT, call);
         assert!(told.contains("only the goals agent"), "{call}: {told}");
     }
+    let told = step(&mut shell, other, "post hello");
+    assert!(told.contains("only the goals agent"), "{told}");
     assert_eq!(shell.take_goal_agent_state(), None);
+    assert!(shell.take_maint_posts().is_empty() && shell.take_goal_posts().is_empty());
 }
 
 #[test]
