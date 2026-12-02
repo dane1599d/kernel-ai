@@ -125,6 +125,7 @@ pub(super) fn run_agent_job(
     }
     let (ticket, job) = backends.jobs.next_job(now())?;
     let (kind, owner) = (job.kind, job.badge);
+    let began = sys::time_ns();
     let text = format!("{} {}", kind.word(), job.request);
     // This job's answer that gave way carries on from its slot, or from where
     // it was kept (F4); another job's stays kept for its own turn.
@@ -258,6 +259,23 @@ pub(super) fn run_agent_job(
         Ok(text) => format!("ok {text}"),
         Err(error) => format!("err {}", printable(&error, MAX_ERROR_CHARS, 1)),
     });
+    // One line a run, for S13-1's reading of where agents' time goes: never
+    // a word of the ask or the answer.
+    let why = match (came.is_some(), outranked, timed_out) {
+        (true, ..) => "a request came",
+        (_, true, _) => "outranked",
+        (.., true) => "out of time",
+        _ => "done",
+    };
+    let class = backends
+        .jobs
+        .scheduler()
+        .class_of(agentsched::AgentId(owner as u32));
+    println!(
+        "agent: run of job {ticket} ({class:?}, {}): {used} tokens in {} ms; {why}",
+        kind.word(),
+        (sys::time_ns() - began) / 1_000_000
+    );
     backends.jobs.ran(ticket, used, now(), reply);
     // Let go now, before the request that stopped the job is served, so the
     // run and that request are never one stretch between two let-goes.
