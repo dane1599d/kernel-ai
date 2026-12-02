@@ -16,6 +16,11 @@
 //!   memory text or query over [`MAX_MEMORY_TEXT`], a search limit of 0 or
 //!   over [`MAX_LIMIT`], text that is not UTF-8, or a third request of a kind
 //!   while [`MAX_WAITING`] wait for their answers, each trap.
+//! - **What comphost closes (2b).** The grant closes the imports. What an
+//!   agent's instance may do past them is comphost's agent mode: it loads an
+//!   agent with the agent grant alone (no `shell_line`), calls none of its
+//!   lifecycle or UI exports, and sends its effects only as `agent-step`, so a
+//!   `Notify` effect is not shown as the person's.
 
 use crate::canonical::CoreInstance;
 use crate::effects::text;
@@ -35,8 +40,10 @@ pub(crate) const MODEL: &str = "kai:agent/model";
 pub(crate) const MEMORY: &str = "kai:agent/memory";
 pub(crate) const RUN: &str = "kai:agent/run";
 
-/// The longest prompt, in bytes.
-pub const MAX_PROMPT: usize = 16_384;
+/// The longest prompt, in bytes: what fits in one message to llm after
+/// `agent-start ask max=<n> ` (the WIT's 16,384 is its ceiling; this host
+/// traps lower, at one message).
+pub const MAX_PROMPT: usize = kabi::MAX_MESSAGE - 64;
 /// The longest memory text or search query, in bytes.
 pub const MAX_MEMORY_TEXT: usize = 1_024;
 /// The most memories one search may ask for.
@@ -296,7 +303,10 @@ impl CoreInstance {
         self.run_export("start", &[])
     }
 
-    /// `run.stop`: nothing it queues is run.
+    /// `run.stop`: nothing it queues is run. Requests comphost took before
+    /// stay counted as waiting, and their answers are not given: `stop` is an
+    /// instance's last call, and comphost drops the instance after it (2b),
+    /// with whatever was in flight.
     pub fn agent_stop(&mut self) -> Result<(), Fault> {
         let done = self.run_export("stop", &[]);
         let agent = &mut self.store.data_mut().agent;

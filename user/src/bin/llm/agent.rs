@@ -55,7 +55,7 @@ pub(super) fn agent_command(jobs: &mut Jobs, caller: Caller, text: &str) -> Stri
         Err(why) => return format!("err {}", printable(&why, MAX_ERROR_CHARS, 1)),
     };
     let (prompt, max_new) = match command {
-        jobs::Command::Start { kind, request } => (
+        jobs::Command::Start { kind, request, .. } => (
             u32::try_from(request.len() / 3 + 1).unwrap_or(u32::MAX),
             match kind {
                 jobs::Kind::Act => AGENT_ACT_TOKENS,
@@ -124,7 +124,7 @@ pub(super) fn run_agent_job(
         return None;
     }
     let (ticket, job) = backends.jobs.next_job(now())?;
-    let (kind, owner) = (job.kind, job.badge);
+    let (kind, owner, max) = (job.kind, job.badge, job.max);
     let text = format!("{} {}", kind.word(), job.request);
     // This job's answer that gave way carries on from its slot, or from where
     // it was kept (F4); another job's stays kept for its own turn.
@@ -193,10 +193,20 @@ pub(super) fn run_agent_job(
     let answer = match kind {
         jobs::Kind::Script => agent_script(backends, &text, &mut response, &mut stop).into(),
         jobs::Kind::Ask => {
+            // An ask that named its most tokens (`max=`, a packaged agent's,
+            // row P3) ends there, as one the model cut off: never a stop that
+            // gives way. Counted from where it carries on.
+            let mut tokens = from.as_ref().map_or(0, |partway| partway.made());
             // A test boot's slower answer: each token waits, the prompt does not.
             let mut step = |step: &Step| {
-                if quantum_ms > 0 && matches!(step, Step::Token(_)) {
-                    sys::sleep_ms(quantum_ms);
+                if matches!(step, Step::Token(_)) {
+                    tokens += 1;
+                    if max.is_some_and(|max| tokens > max as usize) {
+                        return true;
+                    }
+                    if quantum_ms > 0 {
+                        sys::sleep_ms(quantum_ms);
+                    }
                 }
                 stop()
             };

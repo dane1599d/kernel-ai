@@ -370,3 +370,32 @@ fn what_stop_queues_is_dropped() {
         ticket(&mut agent, "prompt", &[Val::U32(4), Val::U32(8)]).unwrap();
     }
 }
+
+/// What an agent may import is the agent world's, at its version: a new
+/// version of `kai:agent` or `kai:app` comes in through the tables, and
+/// this fails until the hand list is looked at again.
+#[test]
+fn may_import_is_the_agent_worlds_own_at_its_version() {
+    for entry in crate::agent_tables::AGENT_IMPORTS {
+        assert!(
+            crate::agent::may_import(entry.interface),
+            "{}",
+            entry.interface
+        );
+        assert_eq!(entry.version, "0.1", "{}", entry.interface);
+    }
+    let app = IMPORTS
+        .iter()
+        .filter(|f| crate::agent::may_import(f.interface));
+    let mut seen = 0;
+    for entry in app {
+        assert!(
+            ["kai:app/log", "kai:app/clock", "kai:app/effects"].contains(&entry.interface),
+            "{}",
+            entry.interface
+        );
+        assert_eq!(entry.version, "0.1", "{}", entry.interface);
+        seen += 1;
+    }
+    assert!(seen >= 3);
+}

@@ -85,12 +85,28 @@ impl Shell {
         effect: &str,
     ) -> Result<llmproto::act::Call, Reply> {
         let (row, args) = effect.split_once(' ').unwrap_or((effect, ""));
-        if let Err(denied) = self.roster.admit(caller, row) {
+        // Only a row's name in shape is named, in the audit too: a token that
+        // ran into its arguments holds no row, and its words stay out.
+        let shaped = !row.is_empty()
+            && row.len() <= agentabi::MAX_NAME
+            && row
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !shaped {
             self.host
-                .audit(&format!("{name}'s step {row} refused: {denied}"));
-            return Err(Reply::err(format!("refused: {denied}")));
+                .audit(&format!("{name}'s step a malformed row refused"));
+            return Err(Reply::err("refused: no such action"));
         }
-        let action = agentabi::find(&agentabi::ROWS, row)
+        let admission = match self.roster.admit(caller, row) {
+            Ok(admission) => admission,
+            Err(denied) => {
+                self.host
+                    .audit(&format!("{name}'s step {row} refused: {denied}"));
+                return Err(Reply::err(format!("refused: {denied}")));
+            }
+        };
+        // The registry's own name: a renamed row's old one admits as the new.
+        let action = agentabi::find(&agentabi::ROWS, admission.row())
             .ok_or_else(|| Reply::err(format!("not a call: no row {row}")))?;
         crate::effects::call_of(action, args.trim())
             .map_err(|why| Reply::err(format!("not a call: {why}")))

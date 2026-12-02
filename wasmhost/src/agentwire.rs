@@ -39,7 +39,13 @@ pub const UNPARSED: &str = "the answer did not parse";
 /// answer it gets at once, when it cannot be sent.
 pub fn send(request: &AgentRequest) -> Result<(Route, String), String> {
     let (route, text) = match request {
-        AgentRequest::Prompt { text, .. } => (Route::Llm, format!("agent-start ask {text}")),
+        // Its most tokens go with it: llm's run ends the answer there.
+        AgentRequest::Prompt {
+            text, max_tokens, ..
+        } => (
+            Route::Llm,
+            format!("agent-start ask max={max_tokens} {text}"),
+        ),
         AgentRequest::Search { query, .. } => (
             Route::Shell,
             step(&call("memory_search", &[("query", json_text(query))])),
@@ -60,16 +66,18 @@ pub fn send(request: &AgentRequest) -> Result<(Route, String), String> {
 }
 
 /// The message for a `kai:app` effect `call(name, args)`, on the shell's
-/// route: `None` for a name no row could have (it is refused unsent).
+/// route: `None` for a name no row could have, or arguments with a raw line
+/// break, which one message line cannot carry unchanged (it is refused
+/// unsent; a WAVE string writes a line break as `\n`).
 pub fn effect(name: &str, args: &str) -> Option<String> {
     let plain = !name.is_empty()
         && name.len() <= livecore::txn::MAX_EFFECT_NAME
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    let args = args.replace(['\n', '\r'], " ");
+    let one_line = !args.contains(['\n', '\r']);
     let text = format!("agent-step effect {name} {args}");
-    (plain && text.len() <= MAX_REQUEST).then_some(text)
+    (plain && one_line && text.len() <= MAX_REQUEST).then_some(text)
 }
 
 /// The message that asks llm for job `ticket`'s answer.
@@ -134,21 +142,28 @@ pub enum Taken {
     Done(Result<String, String>),
 }
 
-/// What llm's answer to `agent-take` says.
+/// What llm's answer to `agent-take` says, as `goalcore::planner` reads it:
+/// `pending`, or `busy …` while llm cannot answer, is not yet; else the job's
+/// reply, after `used <n> ` when llm charged it: `ok <answer>`, `err <why>`,
+/// or `ended <why>` (a time-out, a spent day, an unknown ticket).
 pub fn taken(reply: &str) -> Taken {
-    if reply == "pending" {
+    if reply == "pending" || reply.starts_with("busy ") {
         return Taken::Pending;
     }
-    if let Some(why) = reply.strip_prefix("ended ") {
-        return Taken::Done(Err(why.to_string()));
-    }
-    // `used <n> ` before the answer when llm charged the job.
-    let answer = reply
+    let reply = reply
         .strip_prefix("used ")
         .and_then(|rest| rest.split_once(' '))
         .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        .map_or(reply, |(_, answer)| answer);
-    Taken::Done(Ok(answer.to_string()))
+        .map_or(reply, |(_, reply)| reply);
+    let done = match (reply.strip_prefix("ok "), reply.strip_prefix("err ")) {
+        (Some(answer), _) => Ok(answer.to_string()),
+        (None, Some(why)) => Err(why.to_string()),
+        _ => match reply.strip_prefix("ended ") {
+            Some(why) => Err(why.to_string()),
+            None => Err(String::from(UNPARSED)),
+        },
+    };
+    Taken::Done(done)
 }
 
 /// The shell's answer to an `agent-step`.
@@ -195,10 +210,12 @@ pub fn stepped(reply: &str) -> Stepped {
 }
 
 /// A `memory_list` or `memory_search` step's words as the agent's entries,
-/// at most `limit` (`kai:agent/memory`'s `search`).
+/// at most `limit` (`kai:agent/memory`'s `search`): the memory row takes no
+/// limit, so the lines past it are not read, and a long reply the shell cut
+/// is no error.
 pub fn found(words: &str, limit: u32) -> Result<Vec<(u64, String)>, String> {
     let mut entries = Vec::new();
-    for line in words.lines() {
+    for line in words.lines().take(limit.min(MAX_LIMIT) as usize) {
         let Some((id, text)) = line
             .strip_prefix("memory ")
             .and_then(|rest| rest.split_once(": "))

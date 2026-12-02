@@ -24,7 +24,7 @@ fn each_request_goes_on_the_route_its_kind_picks() {
     };
     assert_eq!(
         send(&prompt),
-        Ok((Route::Llm, "agent-start ask tidy?".into()))
+        Ok((Route::Llm, "agent-start ask max=8 tidy?".into()))
     );
     let search = AgentRequest::Search {
         ticket: 2,
@@ -78,7 +78,7 @@ fn an_agent_names_no_route_badge_or_second_command() {
     };
     let (route, text) = send(&sly).unwrap();
     assert_eq!(route, Route::Llm);
-    assert!(text.starts_with("agent-start ask "));
+    assert!(text.starts_with("agent-start ask max=8 "));
     for bad in [
         "",
         "Fs_list",
@@ -93,9 +93,13 @@ fn an_agent_names_no_route_badge_or_second_command() {
     // `wait` is a row name in form; the shell reads `effect wait …` as an
     // effect, never as `agent-step wait`.
     assert_eq!(effect("wait", "5").unwrap(), "agent-step effect wait 5");
+    // A raw line break is refused, never changed: a WAVE string writes `\n`.
+    for broken in ["{path: \"a\"}\nagent-step wait 1", "{path: \"a\rb\"}"] {
+        assert!(effect("fs_list", broken).is_none(), "{broken:?}");
+    }
     assert_eq!(
-        effect("fs_list", "{path: \"a\"}\nagent-step wait 1").unwrap(),
-        "agent-step effect fs_list {path: \"a\"} agent-step wait 1"
+        effect("fs_list", r#"{path: "a\nb"}"#).unwrap(),
+        r#"agent-step effect fs_list {path: "a\nb"}"#
     );
 }
 
@@ -120,20 +124,35 @@ fn llms_answers_read_back() {
     for bad in ["", "ok", "ok x", "4", "okay 3"] {
         assert_eq!(started(bad), Err(UNPARSED.into()), "{bad:?}");
     }
+    // llm's own shapes (`agentsched::jobs`, as goalcore reads them).
     assert_eq!(taken("pending"), Taken::Pending);
+    assert_eq!(taken("busy Kai is writing an app"), Taken::Pending);
+    assert_eq!(taken("ok the answer"), Taken::Done(Ok("the answer".into())));
+    assert_eq!(
+        taken("used 40 ok the answer"),
+        Taken::Done(Ok("the answer".into()))
+    );
+    assert_eq!(
+        taken("err the model is away"),
+        Taken::Done(Err("the model is away".into()))
+    );
+    assert_eq!(taken("used 7 err cut"), Taken::Done(Err("cut".into())));
     assert_eq!(
         taken("ended Timed out"),
         Taken::Done(Err("Timed out".into()))
     );
     assert_eq!(
-        taken("used 40 the answer"),
-        Taken::Done(Ok("the answer".into()))
+        taken("used 300 ended Timed out"),
+        Taken::Done(Err("Timed out".into()))
     );
     assert_eq!(
-        taken("used x the answer"),
-        Taken::Done(Ok("used x the answer".into()))
+        taken("ended unknown ticket"),
+        Taken::Done(Err("unknown ticket".into()))
     );
-    assert_eq!(taken("plain"), Taken::Done(Ok("plain".into())));
+    // Nothing else is an answer: an error is never read as a success.
+    for odd in ["plain", "used 40 the answer", "used x ok y", "okay", "busy"] {
+        assert_eq!(taken(odd), Taken::Done(Err(UNPARSED.into())), "{odd:?}");
+    }
 }
 
 #[test]
@@ -175,6 +194,8 @@ fn the_shells_answers_read_back() {
         Ok(vec![(3, "a: b".to_string()), (9, "c".to_string())])
     );
     assert_eq!(found("memory 3: a\nnot a memory", 4), Err(UNPARSED.into()));
+    // Past the limit nothing is read: a reply the shell cut is no error.
+    assert_eq!(found("memory 3: a\nmemory 4: b\nmemo", 2).unwrap().len(), 2);
     assert_eq!(
         remembered("Kai will remember that (memory 12). undo"),
         Ok(12)

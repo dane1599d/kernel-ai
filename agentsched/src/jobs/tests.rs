@@ -37,7 +37,8 @@ fn the_commands_parse_and_anything_else_is_no_agent_command() {
         parse("agent-start act tidy the notes folder"),
         Ok(Some(Command::Start {
             kind: Kind::Act,
-            request: "tidy the notes folder"
+            request: "tidy the notes folder",
+            max: None,
         }))
     );
     assert_eq!(parse("agent-take 12"), Ok(Some(Command::Take(12))));
@@ -624,4 +625,38 @@ fn a_job_preempted_again_and_again_still_finishes() {
     jobs.ran(t, 10, at(330_000), Some("ok done".to_string()));
     let take = jobs.handle(by(GOALS), Command::Take(t), 0, 0, at(330_000));
     assert_eq!(take, "used 110 ok done");
+}
+
+/// Row P3: an ask may name its most tokens, which the job keeps and the
+/// scheduler counts; no other kind takes one, and a bad one is refused.
+#[test]
+fn an_ask_names_its_most_tokens() {
+    assert_eq!(
+        parse("agent-start ask max=16 how tidy?"),
+        Ok(Some(Command::Start {
+            kind: Kind::Ask,
+            request: "how tidy?",
+            max: Some(16)
+        }))
+    );
+    // Not an ask's: the words are the request.
+    assert_eq!(
+        parse("agent-start act max=16 tidy"),
+        Ok(Some(Command::Start {
+            kind: Kind::Act,
+            request: "max=16 tidy",
+            max: None
+        }))
+    );
+    for bad in [
+        "agent-start ask max=0 x",
+        "agent-start ask max=x y",
+        "agent-start ask max=+3 y",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    let mut jobs = jobs();
+    let reply = start(&mut jobs, GOALS, "agent-start ask max=16 how tidy?");
+    let job = jobs.job(ticket(&reply)).unwrap();
+    assert_eq!((job.max, job.request.as_str()), (Some(16), "how tidy?"));
 }
