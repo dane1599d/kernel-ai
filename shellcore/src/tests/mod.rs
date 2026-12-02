@@ -42,6 +42,7 @@ mod door_build;
 mod effects;
 mod fake_files;
 mod fake_host;
+mod fake_memory;
 mod fake_system;
 mod files;
 mod fuzz;
@@ -152,6 +153,9 @@ struct FakeHost {
     /// What the supervisor was told to keep running, and the saved list.
     kept: RefCell<Vec<(String, bool)>>,
     keep_file: RefCell<Option<String>>,
+    /// `/system/state/quotas` (F5), and whether writing it fails.
+    pub(crate) quotas_file: RefCell<Option<String>>,
+    pub(crate) quotas_write_fails: Cell<bool>,
     /// How many `keep` requests the supervisor refuses next, as one for an app
     /// not serving yet.
     keep_fails: Cell<u32>,
@@ -442,6 +446,8 @@ impl FakeHost {
             audit: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
             keep_file: RefCell::new(None),
+            quotas_file: RefCell::new(None),
+            quotas_write_fails: Cell::new(false),
             keep_fails: Cell::new(0),
             keep_refusal: RefCell::new(None),
             restart_file: RefCell::new(None),

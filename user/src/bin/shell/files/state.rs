@@ -27,6 +27,9 @@ pub const RULES: &str = "rules";
 pub const STANDING: &str = "standing";
 /// The apps kept running, never napped (`kai-keep 1`, P4).
 pub const KEEP: &str = "keep";
+/// The agents' quotas the person set (`kai-quotas 1`, F5), which llm is
+/// told again whenever it has lost one.
+pub const QUOTAS: &str = "quotas";
 /// The user's appearance (`kai-appearance 1`, P4 task 8).
 pub const APPEARANCE: &str = "appearance";
 /// The rows withheld from apps' effects (`kai-withheld 1`, P4 task 7).

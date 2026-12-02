@@ -484,6 +484,20 @@ impl Host for System {
         }
     }
 
+    fn quotas_read(&self) -> Result<Option<String>, String> {
+        self.state.read(files::QUOTAS)
+    }
+
+    /// As the keep-running list is: with the line's files, if it changed any.
+    fn quotas_write(&self, text: &str) -> Result<(), String> {
+        match self.files.is_open() {
+            true => self.state.write_in(files::QUOTAS, text),
+            false => self
+                .state
+                .write(files::QUOTAS, text, self.files.next_action()),
+        }
+    }
+
     fn restart_read(&self) -> Result<Option<String>, String> {
         self.state.read(files::RESTART)
     }
