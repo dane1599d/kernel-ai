@@ -80,11 +80,12 @@ fn text(rng: &mut Rng) -> String {
 }
 
 /// What the person and an agent may see and write: "the user reads and writes every
-/// memory; an agent reads its own and those for all, and writes only its own".
+/// memory; an agent reads and writes only its own" (row P3).
 fn sees(who: Who, scope: &Scope) -> bool {
     match (who, scope) {
-        (Who::User, _) | (_, Scope::All) => true,
+        (Who::User, _) => true,
         (Who::Agent(name), Scope::Agent(own)) => name == own,
+        (Who::Agent(_), Scope::All) => false,
     }
 }
 

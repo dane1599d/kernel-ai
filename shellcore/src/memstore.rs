@@ -7,7 +7,7 @@
 //!   so `TrashRestore`, which brings back the newest item trashed at a path,
 //!   brings back the one meant. The shell reads them all and loads their union
 //!   into `kaimem`'s store, which keeps the rules (scope, the same text twice,
-//!   at most 512); a bad or doubled file is left out and audited, and of two
+//!   at most 512, an agent's caps); a bad or doubled file is left out and audited, and of two
 //!   live versions of one memory the highest is kept. A forget still reaches
 //!   every live file of its id, those left out included.
 //! - **[`HIGH_WATER`]** holds the next id and no words: ids are never used
@@ -21,9 +21,10 @@
 //!   trashed, for good, with every snapshot of the volume that holds it
 //!   (`kai-fs`'s `TrashDrop`): forgetting really forgets.
 //!
-//! The store here is a cache of the volume, read again after each change. The
-//! shell is the person: every read and write is `Who::User`, since an agent's
-//! step never reaches a memory row (`memrows`).
+//! The store here is a cache of the volume, read again after each change.
+//! The shell is the person, `Who::User`, but for a packaged agent's own
+//! memories (row P3, `agentmem`), which it keeps, reads and changes as
+//! `Who::Agent`, the store holding it to its own scope and its caps.
 
 use crate::host::MemoryOp;
 use crate::undo::MemoryUndo;
@@ -430,9 +431,15 @@ impl Shell {
             Some(_) => ("memory_search", format!("search ({} found)", shown.len())),
             None => ("memory_list", format!("list ({})", shown.len())),
         };
+        // The person sees whose each is: an agent's note is not their words.
         let lines: Vec<String> = shown
             .iter()
-            .map(|m| format!("memory {}: {}", m.id, m.text))
+            .map(|m| match (&m.scope, agent) {
+                (record::Scope::Agent(owner), None) => {
+                    format!("memory {} ({owner}): {}", m.id, m.text)
+                }
+                _ => format!("memory {}: {}", m.id, m.text),
+            })
             .collect();
         let how = crate::actions::How {
             form: crate::actlog::Form::Call,

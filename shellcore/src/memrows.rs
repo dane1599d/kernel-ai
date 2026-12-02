@@ -363,7 +363,10 @@ impl Shell {
             Ok(trash) => trash,
             Err(why) => return Reply::err(format!("Not changed: {why}")),
         };
-        self.forget_conversation();
+        // Only the person's words reach llm's conversation (`kaimem::prompt`).
+        if edited.scope == kaimem::record::Scope::All {
+            self.forget_conversation();
+        }
         let change = Change {
             action: String::from("memory_edit"),
             owner: String::from("memory"),
@@ -425,6 +428,14 @@ impl Shell {
         // undo for 10 minutes; then the sweep drops them for good.
         let mut forgot = Vec::new();
         let mut stayed: Vec<String> = Vec::new();
+        // Only the person's words reach llm's conversation: an agent's own
+        // forget leaves it be. One the store left out counts as the person's.
+        let persons = memories.iter().any(|&memory| {
+            self.memories()
+                .ok()
+                .and_then(|store| store.get(Who::User, memory))
+                .is_none_or(|kept| kept.scope == kaimem::record::Scope::All)
+        });
         for &memory in memories {
             match self.trash_memory(memory) {
                 Ok(trash) => forgot.push((memory, trash)),
@@ -434,7 +445,7 @@ impl Shell {
                 }
             }
         }
-        if !forgot.is_empty() {
+        if !forgot.is_empty() && persons {
             self.forget_conversation();
         }
         let changes: Vec<Change> = forgot

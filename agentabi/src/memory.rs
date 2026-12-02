@@ -10,8 +10,9 @@
 //!   after which the record is purged; `memory_forget_all` asks.
 //!
 //! They are the `memory` index group (ADR 0010 §6), beside the older `memory`
-//! row, which reads free RAM. An agent's step never reaches them: until agent
-//! manifests carry `memory write` (P3), memories are the person's.
+//! row, which reads free RAM. An agent's step reaches them only as a packaged
+//! agent whose manifest has a `memory` line, in its own scope (P3,
+//! `shellcore::agentmem`); every other agent's is refused.
 
 use crate::{Action, Arg, ArgType, Facts, Inverse, Owner, RetType, Returns, Role, Tier};
 

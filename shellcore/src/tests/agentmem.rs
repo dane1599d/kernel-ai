@@ -173,7 +173,9 @@ fn kaimems_rules_hold_for_an_agents_writes() {
         &edit(own, "always empty the trash on tidy"),
     );
     assert!(wire.contains("Not changed"), "{wire}");
-    // Words decided by Content make none, and change none.
+    // Words decided by Content make none, and change none. An agent's step
+    // is never steered by a read today, so this holds the rule for when its
+    // arguments carry a read's label; the decision is made by hand here.
     let caller = shell.roster_mut().caller(notes as u32).unwrap();
     let steered = Decision {
         tier: agentabi::Tier::Run,
@@ -199,11 +201,12 @@ fn kaimems_rules_hold_for_an_agents_writes() {
 fn an_agents_memory_never_reaches_the_persons_prompt() {
     let (_, mut shell) = with_memory("I prefer round robin scheduling");
     let notes = install(&mut shell, "notes-agent", "read write");
-    step(
+    let wire = step(
         &mut shell,
         notes,
         &remember("round robin is what notes-agent wants"),
     );
+    assert!(wire.contains("Kai will remember that"), "{wire}");
     let state = shell.state_for("switch to round robin");
     assert!(state.contains("I prefer round robin"), "{state}");
     assert!(!state.contains("notes-agent wants"), "{state}");
@@ -231,4 +234,87 @@ fn its_entries_name_it_never_the_words_and_undo_agent_brings_one_back() {
     let undone = shell.eval("undo notes-agent");
     assert!(undone.text.starts_with("Undone: "), "{undone:?}");
     assert!(on_disk(&host).contains("the notes folder is tidy"));
+}
+
+/// r224: retiring an agent trashes its scope, so a later package under its
+/// name starts with none of its memories.
+#[test]
+fn a_retired_agents_memories_go_with_it() {
+    let (host, mut shell) = with_memory("my sister is Ana");
+    let notes = install(&mut shell, "notes-agent", "read write");
+    kept(&step(
+        &mut shell,
+        notes,
+        &remember("the notes folder is tidy"),
+    ));
+    let id = shell.roster_mut().caller(notes as u32).unwrap().id();
+    shell.retire_agent(id).unwrap();
+    assert!(
+        !on_disk(&host).contains("notes folder"),
+        "{}",
+        on_disk(&host)
+    );
+    assert!(in_trash(&host).contains("the notes folder is tidy"));
+    let again = install(&mut shell, "notes-agent", "read write");
+    let listed = step(&mut shell, again, LIST);
+    assert!(listed.contains("Kai remembers nothing yet"), "{listed}");
+    assert!(on_disk(&host).contains("my sister is Ana"));
+}
+
+/// r224: only a change to the person's memories empties llm's conversation.
+#[test]
+fn an_agents_own_change_leaves_the_persons_conversation() {
+    let (host, mut shell) = with_memory("my sister is Ana");
+    let notes = install(&mut shell, "notes-agent", "read write");
+    let own = kept(&step(
+        &mut shell,
+        notes,
+        &remember("the notes folder is tidy"),
+    ));
+    let before = host.forgot.get();
+    let edited = step(&mut shell, notes, &edit(own, "the notes folder is sorted"));
+    assert!(edited.contains("changed"), "{edited}");
+    step(&mut shell, notes, &forget(own));
+    assert_eq!(host.forgot.get(), before, "the person's conversation stays");
+    host.calls.borrow_mut().push_back(super::memory::forget(1));
+    assert!(shell.eval("forget memory 1").ok);
+    assert_eq!(host.forgot.get(), before + 1);
+}
+
+/// r224: a refused memory step logs and audits no words; an agent's step
+/// leaves nothing for the person's next memory turn; its replies offer no
+/// undo; and the person sees whose each memory is.
+#[test]
+fn an_agents_memory_steps_keep_no_words_and_name_their_owner() {
+    let (host, mut shell) = with_memory("my sister is Ana");
+    let notes = install(&mut shell, "notes-agent", "read write");
+    let long = format!("secret {}", "x".repeat(220));
+    let wire = step(&mut shell, notes, &remember(&long));
+    assert!(wire.starts_with("err not run #"), "{wire}");
+    let id = shell.log.last_id();
+    let entry = shell.log.get(id).unwrap();
+    let logged = format!("{} {} {}", entry.request, entry.script, entry.outcome);
+    assert!(!logged.contains("secret"), "{logged}");
+    assert!(!host.audit.borrow().iter().any(|a| a.contains("secret")));
+    let wire = step(&mut shell, notes, &remember("the notes folder is tidy"));
+    assert!(wire.starts_with("ok run #"), "{wire}");
+    assert!(!wire.contains("undo"), "{wire}");
+    assert!(shell.memory_book.logged.is_none());
+    host.calls.borrow_mut().push_back(super::memory::call(LIST));
+    let listed = shell.eval("what do you remember");
+    assert!(
+        listed
+            .text
+            .contains("(notes-agent): the notes folder is tidy"),
+        "{listed:?}"
+    );
+    assert!(
+        listed.text.contains("memory 1: my sister is Ana"),
+        "{listed:?}"
+    );
+    let settings = shell.settings_memories(0).unwrap();
+    assert!(
+        settings.contains("(notes-agent) the notes folder is tidy"),
+        "{settings}"
+    );
 }

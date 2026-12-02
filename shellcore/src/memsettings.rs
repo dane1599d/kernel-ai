@@ -65,7 +65,8 @@ fn memory_of(which: &str) -> Result<u64, String> {
 }
 
 impl Shell {
-    /// `memories <skip>`: each memory as `<n> <words>`, newest first.
+    /// `memories <skip>`: each memory as `<n> <words>`, an agent's own as
+    /// `<n> (<agent>) <words>`, newest first.
     pub(crate) fn settings_memories(&mut self, skip: usize) -> Result<String, String> {
         let store = self
             .memories()
@@ -73,7 +74,13 @@ impl Shell {
         let lines: Vec<String> = store
             .list(Who::User)
             .iter()
-            .map(|m| format!("{} {}", m.id, shown(&m.text)))
+            .map(|m| match &m.scope {
+                // Whose it is, so an agent's note is not read as the person's.
+                kaimem::record::Scope::Agent(owner) => {
+                    format!("{} ({owner}) {}", m.id, shown(&m.text))
+                }
+                kaimem::record::Scope::All => format!("{} {}", m.id, shown(&m.text)),
+            })
             .collect();
         Ok(paging::page(&lines, skip))
     }

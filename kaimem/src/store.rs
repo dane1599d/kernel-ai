@@ -5,11 +5,21 @@
 //!
 //! Every read and write names who does it ([`Who`]), and the store keeps the
 //! scope rule itself (C on #650): the user reads and writes every memory; an
-//! agent reads its own and those for all, and writes only its own.
+//! agent reads and writes only its own (ADR 0013 §3; row P3), never the
+//! person's (`all`) nor another agent's.
+//!
+//! An agent's scope is held to [`MAX_PER_AGENT`], and every agent's together
+//! to [`MAX_FOR_AGENTS`], half the store: the rest is room no agent can take,
+//! so an agent never crowds out the person's own remember, nor the undo of
+//! their forget.
 
 use crate::record::{self, Memory, Scope, Skipped, is_agent_name, text_problem};
 
 pub use crate::record::MAX_MEMORIES;
+/// The most memories one agent's scope keeps.
+pub const MAX_PER_AGENT: usize = 64;
+/// The most memories every agent's scope keeps together: half the store.
+pub const MAX_FOR_AGENTS: usize = MAX_MEMORIES / 2;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -27,8 +37,9 @@ pub enum Who<'a> {
 impl Who<'_> {
     fn sees(&self, scope: &Scope) -> bool {
         match (self, scope) {
-            (Who::User, _) | (_, Scope::All) => true,
+            (Who::User, _) => true,
             (Who::Agent(name), Scope::Agent(own)) => *name == own,
+            (Who::Agent(_), Scope::All) => false,
         }
     }
 
@@ -131,6 +142,24 @@ impl Memories {
             return Err(format!(
                 "Kai keeps at most {MAX_MEMORIES} memories; forget some first"
             ));
+        }
+        if let Scope::Agent(name) = &scope {
+            let own = self.kept.iter().filter(|m| m.scope == scope).count();
+            if own >= MAX_PER_AGENT {
+                return Err(format!(
+                    "{name} keeps at most {MAX_PER_AGENT} memories; forget some first"
+                ));
+            }
+            let agents = self
+                .kept
+                .iter()
+                .filter(|m| matches!(m.scope, Scope::Agent(_)))
+                .count();
+            if agents >= MAX_FOR_AGENTS {
+                return Err(format!(
+                    "agents keep at most {MAX_FOR_AGENTS} memories together; the rest are the person's"
+                ));
+            }
         }
         // A file read back may name the last id there is (bug hunt H2-6). No
         // id is handed out twice, so this memory is refused instead.

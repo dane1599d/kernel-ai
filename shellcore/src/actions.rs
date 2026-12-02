@@ -551,13 +551,18 @@ impl Shell {
 
     /// Logs a request that ran nothing: refused, declined, answered in words.
     pub(crate) fn record(&mut self, id: u64, request: &str, script: &str, outcome: &str) {
-        self.host.audit(&format!("script {id} {outcome}"));
         // A memory row's line and call may hold a memory's words: the entry
-        // names the row alone (M2).
+        // names the row alone (M2), and a refusal that quotes its argument
+        // keeps only what comes before the quote (r224).
         let scrubbed = match self.memory_book.scrub {
             Some((at, row)) if at == id => Some((crate::memrows::line(row, None), row)),
             _ => None,
         };
+        let outcome = match (&scrubbed, outcome.split_once(": ")) {
+            (Some(_), Some((head, _))) => head,
+            _ => outcome,
+        };
+        self.host.audit(&format!("script {id} {outcome}"));
         let (request, script) = match &scrubbed {
             Some((line, row)) => (line.as_str(), *row),
             None => (request, script),

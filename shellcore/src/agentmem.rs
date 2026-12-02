@@ -13,15 +13,29 @@
 //!   only those: a memory of the person's (`all`) or another agent's is
 //!   answered as no memory at all, so its id says nothing.
 //! - **kaimem's rules, unchanged.** A remember goes through
-//!   `kaimem::remember::decide` as `Asker::Agent`: text decided by Content is
-//!   refused, and so is a directive (`kaimem::directive`), whoever writes it.
-//!   An edit is held to the same.
+//!   `kaimem::remember::decide` as `Asker::Agent`: a directive
+//!   (`kaimem::directive`) is refused, whoever writes it, and an edit is held
+//!   to the same. An agent's step is never steered by a read today, so its
+//!   words are Literal: the Content refusal is here for when an agent's
+//!   arguments carry a read's label, and whatever an agent keeps stays in its
+//!   own scope, which never reaches the person's prompt.
+//! - **Room for the person.** The store holds each agent to its own cap and
+//!   all agents together to half of it (`kaimem::store::MAX_PER_AGENT`,
+//!   `MAX_FOR_AGENTS`), so no agent blocks the person's remember or undo.
+//! - **Retired, forgotten.** Retiring an agent trashes its scope, which the
+//!   sweep then purges: a later package under its name starts with none.
+//! - **The person's conversation** is emptied only for a change to the
+//!   person's own memories: an agent's forget or edit leaves it be.
 //! - **Never the person's words.** The person's prompt carries scope `all`
 //!   only (`kaimem::prompt`), so an agent's notes never stand in for what the
 //!   user said. Entries name the agent and the memory's number, never its
 //!   words; forget, the trash, undo (`undo <agent>`) and the purge are M2's.
 //! - **No card.** The manifest's `memory` line is what the person approved
-//!   for it, at install (P4's ask): these run without asking, within it.
+//!   for it, at install (P4's ask): these run without asking, within it, and
+//!   its replies offer no undo, which is the person's (`undo <agent>`).
+//! - **Ids are shared.** A memory's id is the store's next, so the ids an
+//!   agent sees tell it roughly how many memories were made in all; never
+//!   what they are.
 
 use crate::Reply;
 use crate::Shell;
@@ -38,6 +52,16 @@ use kaimem::store::Who;
 /// that does not exist.
 fn no_memory(memory: u64) -> String {
     format!("no memory {memory}; memory_list shows them")
+}
+
+/// A reply's words as an agent is told them: the undo is the person's.
+fn for_agent(mut reply: Reply) -> Reply {
+    reply.text = reply
+        .text
+        .replace("). undo", ").")
+        .replace(" changed. undo", " changed.")
+        .replace("unless you undo", "unless the person undoes it");
+    reply
 }
 
 impl Shell {
@@ -71,7 +95,7 @@ impl Shell {
             Why::Steered(source) => Label::Content(source),
             _ => Label::Literal,
         };
-        match row {
+        let reply = match row {
             "memory_list" | "memory_search" if !grant.read => {
                 Reply::err(format!("{name} may not read memories"))
             }
@@ -111,6 +135,33 @@ impl Shell {
                 }
             }
             _ => Reply::err(PERSON_ONLY),
+        };
+        for_agent(reply)
+    }
+
+    /// Trashes every memory of retired agent `name`'s scope, which the sweep
+    /// purges after 10 minutes: a later agent under its name finds none.
+    pub(crate) fn trash_agents_memories(&mut self, name: &str) {
+        let scope = Scope::Agent(name.to_string());
+        let theirs: alloc::vec::Vec<u64> = match self.memories() {
+            Ok(store) => store
+                .list(Who::User)
+                .iter()
+                .filter(|m| m.scope == scope)
+                .map(|m| m.id)
+                .collect(),
+            Err(why) => {
+                self.host.audit(&format!(
+                    "memory: {name}'s memories could not be read: {why}"
+                ));
+                return;
+            }
+        };
+        for memory in theirs {
+            if let Err(why) = self.trash_memory(memory) {
+                self.host
+                    .audit(&format!("memory {memory} of retired {name}: {why}"));
+            }
         }
     }
 

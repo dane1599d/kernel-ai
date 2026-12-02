@@ -139,6 +139,7 @@ impl Shell {
     pub fn retire_agent(&mut self, id: agentid::AgentId) -> Result<(), agentid::InstallError> {
         let agent = self.roster.retire(id)?;
         let name = String::from(agent.name().as_str());
+        self.trash_agents_memories(&name);
         self.agent_asks.withdraw_agent(id);
         let mut at = 0;
         while at < self.desk_asks.len() {
