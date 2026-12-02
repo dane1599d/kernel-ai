@@ -241,6 +241,11 @@ impl Scheduler {
         }
     }
 
+    /// Agent `agent` as it was set, if it is known: its class and budgets.
+    pub fn agent(&self, agent: AgentId) -> Option<&Agent> {
+        self.agents.get(&agent).map(|a| &a.agent)
+    }
+
     /// The class `agent` runs in, if it is known.
     pub fn class_of(&self, agent: AgentId) -> Option<Class> {
         self.agents.get(&agent).map(|a| a.agent.class)

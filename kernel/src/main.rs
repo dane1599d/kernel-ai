@@ -156,6 +156,7 @@ mod process;
 mod profile_floor_tests;
 mod profile_tests;
 mod qemu;
+mod quota_tests;
 mod saved_tests;
 mod sched_control;
 mod sched_tests;

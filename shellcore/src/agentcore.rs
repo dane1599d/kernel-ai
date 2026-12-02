@@ -458,6 +458,10 @@ impl Shell {
             let reply = self.memory_call(id, request, row.name, &args.values, decision);
             return outcome(decision.tier, decision.why, reply);
         }
+        if agentabi::AGENT_ROWS.iter().any(|r| r.name == row.name) {
+            let reply = self.agent_call(id, request, row.name, &args.values, decision);
+            return outcome(decision.tier, decision.why, reply);
+        }
         if agentabi::PKG_ROWS.iter().any(|r| r.name == row.name) {
             let reply = self.pkg_call(id, request, row.name, &args.values, decision);
             return outcome(decision.tier, decision.why, reply);

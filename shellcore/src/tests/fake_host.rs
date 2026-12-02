@@ -176,6 +176,10 @@ impl Host for FakeHost {
         }
     }
 
+    fn agent_quota(&self, command: &str) -> Result<String, String> {
+        super::quota::fake_llm(self, command)
+    }
+
     fn forget(&self) -> Result<(), String> {
         self.forgot.set(self.forgot.get() + 1);
         self.forget_refused.borrow().clone().map_or(Ok(()), Err)

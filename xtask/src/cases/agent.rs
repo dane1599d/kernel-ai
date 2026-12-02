@@ -411,6 +411,24 @@ pub(super) const CASES: &[TestCase] = &[
         forbid: MEM_SETTINGS_FORBID,
         ..case("mem-settings", "test=mem-settings")
     },
+    // F5: the person's quota on an agent (`kernel/src/quota_tests.rs`). The
+    // person's line lowers goals' tokens a day to 0, and goals' request on its
+    // badge is refused over quota by name; a raise typed in the Terminal asks
+    // on the card, and y takes it; undo puts the 0 back; agent_list shows it.
+    TestCase {
+        expect: &[
+            "agent-quota: the lowering ran, and goals is refused over quota by name",
+            "Over quota: goals used 0 tokens today",
+            "agent-quota: the raise asks on the card, and nothing changed before y",
+            "agent-quota: y on the card raised goals' quota, and its request was taken",
+            "agent-quota: undo put goals' quota back to 0",
+            "agent-quota: a lowering ran and refused goals over quota by name, a raise asked on the card, undo put it back, and agent_list shows it",
+        ],
+        data: Some(DATA),
+        memory_mib: Some(KEEP_RUNNING_MIB),
+        min_timeout: Some(std::time::Duration::from_secs(300)),
+        ..case("agent-quota", "test=agent-quota")
+    },
     // G3: a goal with a minute to its deadline waits for the person on the card
     // (`kernel/src/goal_tests.rs`, `checkin`). The panel posts "Goal '...' is
     // waiting for you", its header shows `goals waiting`, and at 75% of the time

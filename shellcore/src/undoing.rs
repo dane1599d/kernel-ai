@@ -369,6 +369,9 @@ impl Shell {
                         )
                     })
                     .map_err(Refused::Failed),
+                undo::Inverse::Quota { agent, tokens } => self
+                    .revert_quota(agent.as_str(), tokens)
+                    .map_err(Refused::Failed),
                 undo::Inverse::Profile { key } => self
                     .revert_profile(key)
                     .map(|(text, redo)| (text, undo::Inverse::Profile { key: redo }))

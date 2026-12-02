@@ -79,6 +79,10 @@ pub enum Inverse {
     /// Put memory `id` back as it was before a memory row (M2): `how` says
     /// how. The shell's memory store does it (`Shell::revert_memory`).
     Memory { id: u64, how: MemoryUndo },
+    /// Set agent `agent`'s tokens a day back to `tokens` (`None`: no quota),
+    /// as before an `agent_quota_set` (F5). llm holds it
+    /// (`Shell::revert_quota`).
+    Quota { agent: Name, tokens: Option<u32> },
     /// Put app `app`'s state back from before its call kept as `id` (ADR 0003
     /// §4's checkpoint undo, `kai-undo 1`): the app runs its own inverse.
     App { app: Name, id: u64 },
@@ -303,6 +307,7 @@ pub fn target(inverse: Inverse) -> String {
             how: MemoryUndo::Forget,
         } => format!("memory {id} forgotten"),
         Inverse::Memory { id, .. } => format!("memory {id} as it was"),
+        Inverse::Quota { agent, .. } => format!("{}'s quota as it was", agent.as_str()),
         Inverse::App { app, .. } => format!("{} as it was", app.as_str()),
         Inverse::Appearance {
             setting, before, ..
@@ -457,6 +462,7 @@ fn revert_one(
         | Inverse::Keep { .. }
         | Inverse::Goal { .. }
         | Inverse::Memory { .. }
+        | Inverse::Quota { .. }
         | Inverse::NetGrant { .. }
         | Inverse::Unsend { .. }
         | Inverse::Refused { .. }
@@ -519,6 +525,9 @@ pub fn reverse(inverse: Inverse) -> Inverse {
         // Never used: the trash id a revert puts aside is new, so
         // `Shell::revert_memory` gives its redo itself.
         Inverse::Memory { id, how } => Inverse::Memory { id, how },
+        // Never used: `Shell::revert_quota` gives its redo, the quota it
+        // replaced.
+        Inverse::Quota { agent, tokens } => Inverse::Quota { agent, tokens },
         // Never used: the undo of a cancel is logged with no inverse
         // (`Shell::revert_entry`), so it never sends.
         Inverse::Unsend { entry } => Inverse::Unsend { entry },
@@ -598,6 +607,10 @@ pub fn inverse_word(inverse: Option<Inverse>) -> String {
             MemoryUndo::Restore(trash) => format!("memory:{id}:restore{trash}"),
             MemoryUndo::Edit(trash) => format!("memory:{id}:edit{trash}"),
         },
+        Some(Inverse::Quota { agent, tokens }) => match tokens {
+            Some(tokens) => format!("quota:{}:{tokens}", agent.escaped()),
+            None => format!("quota:{}:none", agent.escaped()),
+        },
         Some(Inverse::App { app, id }) => format!("app:{}:{id}", app.escaped()),
         Some(Inverse::Appearance {
             setting,
@@ -668,6 +681,13 @@ pub fn parse_inverse(text: &str) -> Option<Option<Inverse>> {
         "keep" => Inverse::Keep {
             app: Name::from_word(parts.next()?)?,
             on: flag(parts.next())?,
+        },
+        "quota" => Inverse::Quota {
+            agent: Name::from_word(parts.next()?)?,
+            tokens: match parts.next()? {
+                "none" => None,
+                n => Some(n.parse().ok()?),
+            },
         },
         "goal" => Inverse::Goal {
             id: number(parts.next())?,

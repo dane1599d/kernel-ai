@@ -69,6 +69,8 @@ pub(crate) struct Pending {
     pub goal: Option<crate::goalrows::Waiting>,
     /// For a memory row, what waits on the answer.
     pub memory: Option<crate::memrows::Waiting>,
+    /// For a raise of an agent's quota, what its yes sets (F5).
+    pub quota: Option<crate::agentquota::Raise>,
 }
 
 /// Each call of `checked`'s plan with its consent for `request`, with the
@@ -252,6 +254,7 @@ impl Shell {
             power: false,
             goal: None,
             memory: None,
+            quota: None,
         });
         Reply {
             ok: true,

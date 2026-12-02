@@ -237,6 +237,14 @@ const CASES: &[(&str, Run)] = &[
             "forget memory 1",
         )
     }),
+    // A lowering runs (F5); its undo lifts the quota again.
+    ("agent_quota_set", || {
+        line(
+            &[r#"{"name":"agent_quota_set","arguments":{"agent":"goals","tokens":0}}"#],
+            &[],
+            "set the quota of goals to 0 tokens a day",
+        )
+    }),
 ];
 
 /// Rows with no undo case yet, each with why; a row leaves this list when it
