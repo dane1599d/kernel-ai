@@ -524,6 +524,24 @@ fn the_state_form_holds_three_relevant_memories_within_its_room() {
     assert_eq!(prompt::state(&all, "switch to round robin", 10), "");
 }
 
+/// Row P3: an agent's own memories are its notes, not the user's earlier
+/// words, so neither of the person's prompt forms carries one, however
+/// relevant.
+#[test]
+fn an_agents_own_memories_never_reach_the_persons_prompt() {
+    let mut agents = memory(1, 9, "round robin is what I want");
+    agents.scope = Scope::Agent("notes-agent".into());
+    let persons = memory(2, 1, "I prefer round robin scheduling");
+    let request = "switch to round robin";
+    assert_eq!(prompt::state(&[&agents], request, 256), "");
+    assert_eq!(prompt::section(&[&agents], request), "");
+    let state = prompt::state(&[&agents, &persons], request, 256);
+    assert!(state.contains("I prefer round robin"), "{state}");
+    assert!(!state.contains("what I want"), "{state}");
+    let section = prompt::section(&[&agents, &persons], request);
+    assert!(!section.contains("what I want"), "{section}");
+}
+
 /// C on #652: every way a memory is made holds the directive rule, not only
 /// `remember::decide`.
 #[test]

@@ -407,15 +407,25 @@ impl Shell {
     /// What `memory_list` shows: each memory with its number, newest first.
     /// Its entry counts them, `list (5)` or `search (3 found)`: a query may
     /// hold a memory's words, so neither it nor what was shown is logged.
-    pub(crate) fn memory_list(&mut self, id: u64, query: Option<&str>) -> Reply {
+    /// For `agent`, only its own memories, never the person's or another's.
+    pub(crate) fn memory_list_as(
+        &mut self,
+        id: u64,
+        query: Option<&str>,
+        agent: Option<&str>,
+    ) -> Reply {
         let store = match self.memories() {
             Ok(store) => store,
             Err(why) => return Reply::err(format!("the memories could not be read: {why}")),
         };
-        let shown = match query {
-            Some(query) => store.search(Who::User, query),
-            None => store.list(Who::User),
+        let who = agent.map_or(Who::User, Who::Agent);
+        let mut shown = match query {
+            Some(query) => store.search(who, query),
+            None => store.list(who),
         };
+        if let Some(agent) = agent {
+            shown.retain(|m| matches!(&m.scope, record::Scope::Agent(own) if own == agent));
+        }
         let (row, logged) = match query {
             Some(_) => ("memory_search", format!("search ({} found)", shown.len())),
             None => ("memory_list", format!("list ({})", shown.len())),

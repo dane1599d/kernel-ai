@@ -258,9 +258,9 @@ fn a_restart_reads_the_memories_back() {
     assert_eq!(listed.text, "memory 1: my sister is Ana", "{listed:?}");
 }
 
-/// No agent reads or changes a memory, though its manifest lists the rows
-/// and asks for `memory read write`: until P3 gives agents their own scope,
-/// memories are the person's.
+/// No agent reads or changes a memory without a `memory` line, though its
+/// manifest lists the rows: memories are the person's, and an agent's own
+/// scope (P3, `tests::agentmem`) is only for one whose manifest asks.
 #[test]
 fn an_agents_step_reaches_no_memory_row() {
     let host = FakeHost::new();
@@ -268,7 +268,7 @@ fn an_agents_step_reaches_no_memory_row() {
     let manifest = kaiagent::Manifest::parse(
         "kai-app 1\nid notes-agent\nabi 1.0\nagent 1\nclass background\n\
          model tokens/day=50000 kv=1024 pool=64m\nactions memory_list memory_remember\n\
-         memory read write\nnet none\n",
+         memory none\nnet none\n",
     )
     .unwrap();
     let badge = u64::from(shell.roster_mut().install(manifest).unwrap().badge());
