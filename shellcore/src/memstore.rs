@@ -164,6 +164,10 @@ impl Shell {
                 water = read_high_water(&text).unwrap_or(0);
                 continue;
             }
+            // The retired agents' names (`agentmem`), no memory.
+            if name == crate::agentmem::RETIRED {
+                continue;
+            }
             let Some((id, v)) = file_id(&name) else {
                 self.host
                     .audit(&format!("memory: {name} left out: not a memory's name"));
@@ -387,10 +391,16 @@ impl Shell {
             .filter(|agent| agent.manifest().is_some())
             .map(|agent| String::from(agent.name().as_str()))
             .collect();
+        let retired = self.retired();
         Ok(move |text: &str| {
             let back = one_memory(id, text).map_err(String::from)?;
             if let record::Scope::Agent(owner) = &back.scope {
-                if !installed.contains(owner) {
+                // Not installed, or from before its name was retired: a
+                // later agent under the name is not the one it was.
+                let before_retire = retired
+                    .iter()
+                    .any(|(name, at)| name == owner && back.time <= *at);
+                if !installed.contains(owner) || before_retire {
                     return Err(format!("memory {id} is a removed agent's"));
                 }
                 // The agents' caps hold for what comes back too.

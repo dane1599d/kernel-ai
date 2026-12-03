@@ -388,3 +388,63 @@ fn an_undo_never_takes_an_agent_past_its_cap() {
         "{undone:?}"
     );
 }
+
+/// rc52: a person's forget-all that took an agent's memory too keeps its own
+/// part after the agent is retired: its undo brings the person's back, and
+/// never the agent's.
+#[test]
+fn a_retire_leaves_the_persons_part_of_a_mixed_entry() {
+    let (host, mut shell) = with_memory("I use metric units");
+    let notes = install(&mut shell, "notes-agent", "read write");
+    kept(&step(
+        &mut shell,
+        notes,
+        &remember("the notes folder is tidy"),
+    ));
+    host.calls.borrow_mut().push_back(super::memory::call(
+        r#"{"name":"memory_forget_all","arguments":{}}"#,
+    ));
+    let asked = shell.eval("forget everything you remember");
+    let id = asked.confirm.expect("forget-all asks");
+    let once = host.mint(id, "memory_forget_all()");
+    assert!(shell.eval(&format!("answer {id} allow once={once}")).ok);
+    assert!(!on_disk(&host).contains("metric"));
+    let agent = shell.roster_mut().caller(notes as u32).unwrap().id();
+    shell.retire_agent(agent).unwrap();
+    let undone = shell.eval(&format!("undo {id}"));
+    assert!(undone.ok, "{undone:?}");
+    let disk = on_disk(&host);
+    assert!(disk.contains("I use metric units"), "{disk}");
+    assert!(!disk.contains("notes folder"), "{disk}");
+}
+
+/// rc52: an agent memory that only the person's forget still names, its own
+/// entry gone from the log, does not come back to a same-name agent
+/// installed after the retire.
+#[test]
+fn a_memory_named_only_by_the_persons_entry_stays_with_the_retired_agent() {
+    let (host, mut shell) = with_memory("my sister is Ana");
+    let notes = install(&mut shell, "notes-agent", "read write");
+    let own = kept(&step(
+        &mut shell,
+        notes,
+        &remember("the notes folder is tidy"),
+    ));
+    let made = shell.log.last_id();
+    host.calls
+        .borrow_mut()
+        .push_back(super::memory::forget(own));
+    assert!(shell.eval(&format!("forget memory {own}")).ok);
+    let forgot = shell.log.last_id();
+    assert!(in_trash(&host).contains("the notes folder is tidy"));
+    // The agent's own entry rotated out of the log.
+    shell.log.take_entries_of(&[made]);
+    let agent = shell.roster_mut().caller(notes as u32).unwrap().id();
+    shell.retire_agent(agent).unwrap();
+    let again = install(&mut shell, "notes-agent", "read write");
+    let undone = shell.eval(&format!("undo {forgot}"));
+    assert!(!undone.text.starts_with("Undone: "), "{undone:?}");
+    assert!(undone.text.contains("a removed agent's"), "{undone:?}");
+    let listed = step(&mut shell, again, LIST);
+    assert!(listed.contains("Kai remembers nothing yet"), "{listed}");
+}

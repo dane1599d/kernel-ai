@@ -52,6 +52,11 @@ use kaimem::record::Scope;
 use kaimem::remember::{Asker, Verdict};
 use kaimem::store::Who;
 
+/// The `memory` volume's file of agents retired in the last 10 minutes: one
+/// `<name> <wall ns>` a line, no memory's words.
+pub const RETIRED: &str = "retired";
+const RETIRED_HEADER: &str = "kai-memory-retired 1";
+
 /// What an agent is told of a memory it may not see: the same as for one
 /// that does not exist.
 fn no_memory(memory: u64) -> String {
@@ -198,7 +203,13 @@ impl Shell {
             self.memory_book.store = None;
         }
         // Their trashed versions go at once: nothing brings one back.
-        let trashed = self.host.memory_trash_list().unwrap_or_default();
+        let trashed = self.host.memory_trash_list().unwrap_or_else(|why| {
+            self.host.audit(&format!(
+                "memory: {name}'s trashed memories could not be listed: {why}"
+            ));
+            left += 1;
+            alloc::vec::Vec::new()
+        });
         for item in trashed {
             let Some((id, _)) = crate::memstore::file_id(&item.name) else {
                 continue;
@@ -214,32 +225,88 @@ impl Shell {
             }
         }
         // No entry, the agent's or the person's, undoes into the scope again.
+        // A person's entry that changed others too (a forget-all) keeps its
+        // own part, undoable as before; the agent's part is taken out.
+        let theirs = |c: &crate::actlog::Change| matches!(c.inverse, Some(crate::undo::Inverse::Memory { id, .. }) if ids.contains(&id));
         let touched: alloc::vec::Vec<u64> = self
             .log
             .entries()
-            .filter(|e| {
-                e.changes.iter().any(|c| {
-                    matches!(c.inverse, Some(crate::undo::Inverse::Memory { id, .. }) if ids.contains(&id))
-                })
-            })
+            .filter(|e| e.changes.iter().any(theirs))
             .map(|e| e.id)
             .collect();
+        let cleared = !touched.is_empty();
         for at in touched {
             if let Some(entry) = self.log.get_mut(at) {
-                for change in &mut entry.changes {
-                    if matches!(change.inverse, Some(crate::undo::Inverse::Memory { id, .. }) if ids.contains(&id))
-                    {
-                        change.inverse = None;
-                    }
+                let mixed = entry.agent.as_str() != name && !entry.changes.iter().all(theirs);
+                match mixed {
+                    true => entry.changes.retain(|c| !theirs(c)),
+                    false => entry
+                        .changes
+                        .iter_mut()
+                        .filter(|c| theirs(c))
+                        .for_each(|c| c.inverse = None),
                 }
             }
         }
         self.save_log();
+        // A memory of its scope from before now never comes back, though a
+        // later agent is installed under its name: kept on the volume, for as
+        // long as the trash can hold one (`restore_check`).
+        self.note_retired(name);
+        if cleared {
+            self.notices.push(format!(
+                "{name}'s memory changes can no longer be undone; undo now reaches the entry before them"
+            ));
+        }
         if left > 0 {
             self.notices.push(format!(
                 "{left} of {name}'s memories could not be removed with it; Settings shows them"
             ));
         }
+    }
+
+    /// Adds retired agent `name`, as of now, to the volume's [`RETIRED`] file,
+    /// whose entries older than the trash's 10 minutes are let go.
+    fn note_retired(&mut self, name: &str) {
+        let now = self.host.wall_ns();
+        let mut retired = self.retired();
+        retired
+            .retain(|(n, at)| n != name && now.saturating_sub(*at) < kaimem::store::FORGET_UNDO_NS);
+        retired.push((String::from(name), now));
+        let mut text = format!("{RETIRED_HEADER}\n");
+        for (n, at) in &retired {
+            text.push_str(&format!("{n} {at}\n"));
+        }
+        let ops = [crate::host::MemoryOp::Put {
+            name: RETIRED,
+            text: &text,
+        }];
+        if let Err(why) = self.host.memory_change(&ops, &mut |_| Ok(())) {
+            self.host
+                .audit(&format!("memory: {name} not kept as retired: {why}"));
+            self.notices.push(format!(
+                "{name}'s memories in the trash may come back with an undo for 10 minutes"
+            ));
+        }
+        self.memory_book.store = None;
+    }
+
+    /// The agents retired in the last 10 minutes, each with when.
+    pub(crate) fn retired(&self) -> alloc::vec::Vec<(String, u64)> {
+        let files = self.host.memory_files().unwrap_or_default();
+        let Some((_, text)) = files.iter().find(|(n, _)| n == RETIRED) else {
+            return alloc::vec::Vec::new();
+        };
+        let mut lines = text.lines();
+        if lines.next() != Some(RETIRED_HEADER) {
+            return alloc::vec::Vec::new();
+        }
+        lines
+            .filter_map(|line| {
+                let (n, at) = line.split_once(' ')?;
+                Some((String::from(n), at.parse().ok()?))
+            })
+            .collect()
     }
 
     /// Whether memory `memory` is agent `name`'s own: kept, and in its scope.

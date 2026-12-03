@@ -762,3 +762,30 @@ fn agents_never_take_the_persons_room() {
     }
     assert_eq!(store.list(USER).len(), MAX_MEMORIES);
 }
+
+/// rc52: every agent together is held to its cap on a restore too.
+#[test]
+fn a_restore_never_takes_the_agents_past_theirs() {
+    use crate::store::{MAX_FOR_AGENTS, MAX_PER_AGENT};
+    let mut store = Memories::new();
+    let names: Vec<String> = (0..=MAX_FOR_AGENTS / MAX_PER_AGENT)
+        .map(|n| format!("agent{n}"))
+        .collect();
+    for name in &names[..MAX_FOR_AGENTS / MAX_PER_AGENT] {
+        for i in 0..MAX_PER_AGENT {
+            let scope = Scope::Agent(name.clone());
+            store
+                .remember(Who::Agent(name), &format!("note {i}"), scope, 1, 1)
+                .unwrap();
+        }
+    }
+    let first = &names[0];
+    let gone = store.list(Who::Agent(first)).last().unwrap().id;
+    store.forget(Who::Agent(first), gone, 1).unwrap();
+    let late = &names[MAX_FOR_AGENTS / MAX_PER_AGENT];
+    store
+        .remember(Who::Agent(late), "a note", Scope::Agent(late.clone()), 1, 1)
+        .unwrap();
+    let refused = store.restore(Who::Agent(first), gone, 2).unwrap_err();
+    assert!(refused.contains("agents keep at most"), "{refused}");
+}
