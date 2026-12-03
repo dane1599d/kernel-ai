@@ -18,6 +18,7 @@ const TRIAL_REPORT: &str = "init, started, a key and a click ran; 1 window";
 mod act;
 mod actions;
 mod agentconsent;
+mod agentmem;
 mod agentstep;
 mod agentundo;
 mod apart;
@@ -57,6 +58,7 @@ mod guard;
 mod log;
 mod logdisk;
 mod look;
+mod maintsteps;
 mod memory;
 mod memory_review;
 mod memory_settings;
@@ -180,6 +182,8 @@ struct FakeHost {
     /// Whether the supervisor lists its services, and metrics show the processes
     /// above (services from pid 20, plain processes from pid 30).
     lists_services: Cell<bool>,
+    /// What the supervisor says to `service-records`, when it answers.
+    health: RefCell<Option<String>>,
     /// What a `scriptrun` child does with a request; none runs scripts here.
     apart: RefCell<Option<Apart>>,
     /// Requests sent to a child.
@@ -456,6 +460,7 @@ impl FakeHost {
             ]),
             services: RefCell::new(alloc::vec![(String::from("notes"), false)]),
             lists_services: Cell::new(false),
+            health: RefCell::new(None),
             apart: RefCell::new(None),
             apart_requests: RefCell::new(Vec::new()),
             proofs: RefCell::new(Vec::new()),

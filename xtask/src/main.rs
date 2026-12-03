@@ -57,6 +57,7 @@ mod decisions;
 mod disk;
 mod doctor;
 mod edit_smoke;
+mod embed;
 mod esp;
 mod floatguard;
 mod fluency;
@@ -140,6 +141,7 @@ fn main() -> ExitCode {
         Some("actbench") => actbench::main(&args[1..], &workspace_root().join("target")),
         Some("groups") => groups::main(&args[1..], &workspace_root().join("target")),
         Some("latency") => latency::main(&args[1..]),
+        Some("embed") => embed::main(&args[1..]),
         Some("doctor") => doctor::main(&args[1..]),
         Some("vbox") => vbox::main(&args[1..]),
         Some("ccwasm") => cc::main(&args[1..], &workspace_root()),

@@ -133,6 +133,9 @@ impl Shell {
             _ => return Reply::err("that route is no agent's"),
         };
         let name = caller.name().as_str().to_string();
+        if let Some(reply) = self.maint_step(&caller, text) {
+            return reply;
+        }
         if let Some(reply) = self.goal_queue_step(&caller, text) {
             return reply;
         }
@@ -208,7 +211,13 @@ impl Shell {
         self.acting_from = id;
         // `show` and `why` stay about the person's last script.
         let shown = self.shown.take();
+        // A memory row's line and call may hold a memory's words: its entry
+        // names the row alone, refused or not, as the person's does (M2).
+        self.memory_book.scrub = crate::memrows::scrubbed(&call.name).map(|row| (id, row));
         let reply = self.agent_runs(id, words, &call, name);
+        self.memory_book.scrub = None;
+        // Nor is the agent's entry the person's next memory turn.
+        self.memory_book.logged = None;
         self.shown = shown;
         self.acting = None;
         self.stamp_entries(id, id, stamp.name());
@@ -247,7 +256,13 @@ impl Shell {
                 }
             };
         }
-        let tier = outcome.tier.name();
+        // An agent's own memory row runs within its manifest's `memory`
+        // line, never on a card (`agentmem`).
+        let tier = match (crate::memrows::scrubbed(&call.name), outcome.reply.ok) {
+            (Some(_), true) => "run",
+            (Some(_), false) => "not run",
+            (None, _) => outcome.tier.name(),
+        };
         match outcome.reply.ok {
             true => Reply::ok(format!("{tier} #{id}: {}", outcome.reply.text)),
             false => Reply::err(format!("{tier} #{id}: {}", outcome.reply.text)),

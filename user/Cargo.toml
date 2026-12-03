@@ -19,6 +19,8 @@ bench = false
 agentsched = { path = "../agentsched" }
 # The goals agent (ADR 0013 section 5): its loop and its rows.
 goalcore = { path = "../goalcore" }
+# The maint agent (ADR 0013 section 7): its rules.
+maintcore = { path = "../maintcore" }
 agentabi = { path = "../agentabi" }
 appabi = { path = "../appabi" }
 bootslot = { path = "../bootslot" }

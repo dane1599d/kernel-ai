@@ -382,14 +382,13 @@ impl Window {
                     out.extend(self.change(t, Value::Index(row)).ok().flatten());
                 }
             }
-            Widget::Tabs { labels, .. } => {
+            Widget::Tabs { labels, selected } => {
                 if at.y < r.y + metric::TAB_H {
-                    let mut x = r.x;
-                    for (i, w) in crate::layout::tab_widths(m, &labels)
-                        .into_iter()
-                        .enumerate()
-                    {
-                        if at.x >= x && at.x < x + w {
+                    let widths = crate::layout::tab_widths(m, &labels);
+                    let mut x = r.x - crate::layout::tab_offset(&widths, selected as usize, r.w);
+                    for (i, w) in widths.into_iter().enumerate() {
+                        // Only the part of a tab on the bar can be clicked.
+                        if at.x >= x.max(r.x) && at.x < (x + w).min(r.x + r.w) {
                             out.extend(self.change(t, Value::Index(i as u32)).ok().flatten());
                         }
                         x += w;

@@ -1,6 +1,7 @@
 node 0 clip 0,0 640x460
   fill 0,0 640x460 window r0
 node 2 clip 0,0 640x460
+  clip 0,0 640x32
   text 12,7 label text "Appearance"
   fill 0,30 104x2 accent r0
   text 116,7 label muted "What apps can do"
@@ -10,6 +11,7 @@ node 2 clip 0,0 640x460
   text 636,7 label muted "About"
   text 700,7 label muted "Network"
   text 780,7 label muted "What Kernel AI remembers"
+  unclip
   fill 0,31 640x1 line r0
 node 4 clip 0,0 640x460
   text 12,44 heading text "Appearance"

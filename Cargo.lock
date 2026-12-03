@@ -1793,6 +1793,9 @@ dependencies = [
 [[package]]
 name = "maintcore"
 version = "0.1.0-dev"
+dependencies = [
+ "supervise",
+]
 
 [[package]]
 name = "managed"
@@ -2565,6 +2568,7 @@ dependencies = [
  "bootslot",
  "ccserve",
  "comp-models",
+ "comp-settings-window",
  "deskcore",
  "editcore",
  "fsproto",
@@ -3021,6 +3025,7 @@ dependencies = [
  "livecore",
  "llmproto",
  "look",
+ "maintcore",
  "modelchan",
  "netdest",
  "p256",
@@ -3565,6 +3570,7 @@ dependencies = [
  "rustc-demangle",
  "rustls",
  "sched",
+ "semindex",
  "semver",
  "serde_json",
  "sha2 0.11.1",

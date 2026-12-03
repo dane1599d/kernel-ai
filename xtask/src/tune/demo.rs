@@ -33,6 +33,14 @@ const LEAST: Duration = Duration::from_secs(1_200);
 const USAGE: &str = "usage: cargo xtask tune demo --local ID [--store DIR] [--accel kvm] \
                      [--cpus N] [--timeout SECS]";
 
+/// Guest memory for the demo VM: `--mem` when given, never under the case floor
+/// every boot with a model disk gets (`cases::with_case_room`). `guest_mib` alone
+/// is the 512 MiB base under the model, too little for the boot beside it (as
+/// #1842 found for `latency`).
+fn demo_memory_mib(model_mib: u64, asked: Option<u64>) -> Option<u64> {
+    asked.max(Some(crate::cases::with_case_room(model_mib)))
+}
+
 pub fn main(args: &[String]) -> Result<(), String> {
     let (own, rest) = split(args, &["--local", "--store"]);
     let value = |name: &str| own.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
@@ -44,7 +52,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let cmdline = format!("{} {}", DEMO.cmdline, disk.cmdline());
     let firmware = booter.prepare(&cmdline)?;
     let monitor = crate::qemu::free_port()?;
-    let sizing = crate::qemu::run_sizing(booter.accel, booter.options.sizing, true);
+    let mut sizing = crate::qemu::run_sizing(booter.accel, booter.options.sizing, true);
+    sizing.mem_mib = demo_memory_mib(disk.memory_mib(), sizing.mem_mib);
     let mut qemu_args = crate::qemu::args(&firmware, booter.accel, true, Some(&disk), sizing);
     qemu_args.push("-monitor".into());
     qemu_args.push(format!("tcp:127.0.0.1:{monitor},server=on,wait=off"));
@@ -71,4 +80,22 @@ pub fn main(args: &[String]) -> Result<(), String> {
         booter.target().join("tune-demo.ppm").display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod floor_tests {
+    use super::demo_memory_mib;
+
+    #[test]
+    fn the_demo_vm_gets_the_case_floor_and_a_larger_mem_stands() {
+        let model = crate::disk::memory_mib_for(2_497_281_120);
+        let floor = crate::cases::with_case_room(model);
+        assert!(floor > model, "the floor is over guest_mib alone");
+        assert_eq!(demo_memory_mib(model, None), Some(floor));
+        assert_eq!(demo_memory_mib(model, Some(1024)), Some(floor));
+        assert_eq!(
+            demo_memory_mib(model, Some(floor + 4096)),
+            Some(floor + 4096)
+        );
+    }
 }

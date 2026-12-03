@@ -178,8 +178,9 @@ fn goals() -> Scope {
     Scope::Agent(String::from("goals"))
 }
 
+/// Row P3: an agent sees its own scope only, never the person's (`all`).
 #[test]
-fn agents_see_their_own_memories_and_those_for_all() {
+fn agents_see_their_own_memories_only() {
     let mut store = Memories::new();
     store
         .remember(USER, "for everyone", Scope::All, 1, 1)
@@ -189,10 +190,7 @@ fn agents_see_their_own_memories_and_those_for_all() {
     store.remember(USER, "for index", index, 3, 3).unwrap();
     let texts = |seen: Vec<&Memory>| seen.iter().map(|m| m.text.clone()).collect::<Vec<_>>();
     assert_eq!(texts(store.list(USER)).len(), 3);
-    assert_eq!(
-        texts(store.list(Who::Agent("goals"))),
-        ["for goals", "for everyone"]
-    );
+    assert_eq!(texts(store.list(Who::Agent("goals"))), ["for goals"]);
     assert_eq!(
         texts(store.search(Who::Agent("index"), "FOR goals")),
         Vec::<String>::new()
@@ -213,7 +211,7 @@ fn an_agent_reads_and_writes_no_other_agents_memory_and_writes_none_for_all() {
     assert!(store.get(index, theirs).is_none());
     assert!(store.edit(index, theirs, "mine now", 3).is_err());
     assert!(store.forget(index, theirs, 3).is_err());
-    assert!(store.get(index, all).is_some(), "it reads those for all");
+    assert!(store.get(index, all).is_none(), "nor the person's");
     assert!(store.edit(index, all, "changed", 3).is_err());
     assert!(store.forget(index, all, 3).is_err());
     assert!(store.remember(index, "planted", Scope::All, 3, 3).is_err());
@@ -524,6 +522,25 @@ fn the_state_form_holds_three_relevant_memories_within_its_room() {
     assert_eq!(prompt::state(&all, "switch to round robin", 10), "");
 }
 
+/// Row P3: an agent's own memories are its notes, not the user's earlier
+/// words, so neither of the person's prompt forms carries one, however
+/// relevant.
+#[test]
+fn an_agents_own_memories_never_reach_the_persons_prompt() {
+    let mut agents = memory(1, 9, "round robin is what I want");
+    agents.scope = Scope::Agent("notes-agent".into());
+    let persons = memory(2, 1, "I prefer round robin scheduling");
+    let request = "switch to round robin";
+    assert_eq!(prompt::state(&[&agents], request, 256), "");
+    assert_eq!(prompt::section(&[&agents], request), "");
+    let state = prompt::state(&[&agents, &persons], request, 256);
+    assert!(state.contains("I prefer round robin"), "{state}");
+    assert!(!state.contains("what I want"), "{state}");
+    let section = prompt::section(&[&agents, &persons], request);
+    assert!(section.contains("I prefer round robin"), "{section}");
+    assert!(!section.contains("what I want"), "{section}");
+}
+
 /// C on #652: every way a memory is made holds the directive rule, not only
 /// `remember::decide`.
 #[test]
@@ -690,4 +707,85 @@ fn a_store_out_of_ids_refuses_a_memory_and_keeps_its_own() {
     let back = Memories::load(&store.save()).unwrap();
     assert!(back.skipped.is_empty());
     assert_eq!(back.memories.list(USER).len(), 2);
+}
+
+/// Row P3: one agent, or every agent together, cannot crowd out the
+/// person: an agent's scope keeps at most 64, agents together half the
+/// store, and the person's own remember still runs.
+#[test]
+fn agents_never_take_the_persons_room() {
+    use crate::store::{MAX_FOR_AGENTS, MAX_PER_AGENT};
+    let mut store = Memories::new();
+    let scope = |n: usize| Scope::Agent(format!("agent{n}"));
+    let who = |n: usize| format!("agent{n}");
+    for i in 0..MAX_PER_AGENT {
+        let name = who(0);
+        store
+            .remember(Who::Agent(&name), &format!("note {i}"), scope(0), 1, 1)
+            .unwrap();
+    }
+    let name = who(0);
+    // An undo of a forget is held to the cap too (rc45).
+    let first = store.list(Who::Agent(&name)).last().unwrap().id;
+    store.forget(Who::Agent(&name), first, 1).unwrap();
+    store
+        .remember(Who::Agent(&name), "in its place", scope(0), 1, 1)
+        .unwrap();
+    assert!(
+        store
+            .restore(Who::Agent(&name), first, 2)
+            .unwrap_err()
+            .contains("at most")
+    );
+    let full = store.remember(Who::Agent(&name), "one more", scope(0), 1, 1);
+    assert_eq!(
+        full,
+        Err(format!(
+            "agent0 keeps at most {MAX_PER_AGENT} memories; forget some first"
+        ))
+    );
+    for n in 1..MAX_FOR_AGENTS / MAX_PER_AGENT {
+        let name = who(n);
+        for i in 0..MAX_PER_AGENT {
+            store
+                .remember(Who::Agent(&name), &format!("note {i}"), scope(n), 1, 1)
+                .unwrap();
+        }
+    }
+    let late = who(9);
+    let refused = store.remember(Who::Agent(&late), "a note", scope(9), 1, 1);
+    assert!(refused.unwrap_err().contains("agents keep at most"));
+    for i in 0..MAX_MEMORIES - MAX_FOR_AGENTS {
+        store
+            .remember(USER, &format!("my fact {i}"), Scope::All, 1, 1)
+            .unwrap();
+    }
+    assert_eq!(store.list(USER).len(), MAX_MEMORIES);
+}
+
+/// rc52: every agent together is held to its cap on a restore too.
+#[test]
+fn a_restore_never_takes_the_agents_past_theirs() {
+    use crate::store::{MAX_FOR_AGENTS, MAX_PER_AGENT};
+    let mut store = Memories::new();
+    let names: Vec<String> = (0..=MAX_FOR_AGENTS / MAX_PER_AGENT)
+        .map(|n| format!("agent{n}"))
+        .collect();
+    for name in &names[..MAX_FOR_AGENTS / MAX_PER_AGENT] {
+        for i in 0..MAX_PER_AGENT {
+            let scope = Scope::Agent(name.clone());
+            store
+                .remember(Who::Agent(name), &format!("note {i}"), scope, 1, 1)
+                .unwrap();
+        }
+    }
+    let first = &names[0];
+    let gone = store.list(Who::Agent(first)).last().unwrap().id;
+    store.forget(Who::Agent(first), gone, 1).unwrap();
+    let late = &names[MAX_FOR_AGENTS / MAX_PER_AGENT];
+    store
+        .remember(Who::Agent(late), "a note", Scope::Agent(late.clone()), 1, 1)
+        .unwrap();
+    let refused = store.restore(Who::Agent(first), gone, 2).unwrap_err();
+    assert!(refused.contains("agents keep at most"), "{refused}");
 }

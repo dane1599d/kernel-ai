@@ -1,15 +1,17 @@
 //! The `maint` agent's rules (ADR 0013 section 7; row X1 of
 //! `docs/plans/agents-os.md`): it reads the machine's health and proposes, and
 //! it applies nothing. A proposal is a line for the panel and a read the person
-//! may run (`:fault <service>`, the log's own door); every change still goes
-//! through the one door, at its own tier, from the person's line. So this crate
-//! has no call to make, and holds no handle.
+//! may run (`ps`); every change still goes through the one door, at its own tier,
+//! from the person's line. So this crate has no call to make, and holds no handle.
 //!
-//! What it watches, as the OS half feeds it ([`Signal`]): a service the supervisor
-//! restarted, and a fault a service reported. A crash loop is
-//! [`LOOP_RESTARTS`] restarts within [`LOOP_WINDOW_MS`]: one proposal names it,
-//! and the same service is not proposed again for [`COOLDOWN_MS`], so a loop
-//! cannot flood the panel. A fault proposes once per service per cooldown too.
+//! What it watches, as the OS half feeds it: the supervisor's records of the
+//! services ([`Watch::poll`], which `maint` runs), or a [`Signal`] of one event
+//! ([`Watch::observe`]). A crash loop is [`LOOP_RESTARTS`] restarts by the
+//! supervisor's policy within [`LOOP_WINDOW_MS`]: one proposal names it, and the
+//! same service is not proposed again for [`COOLDOWN_MS`], so a loop cannot
+//! flood the panel. A service the supervisor gave up on is proposed once too.
+//! [`Signal::Fault`], a fault a service reported, has no feed yet (the `S`
+//! records come later), and only the tests send it.
 //!
 //! The names come from the supervisor's records, not from a model or a file, but
 //! they are held to a service name's shape all the same, and what is kept is
@@ -20,7 +22,7 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
 
@@ -30,6 +32,8 @@ pub const LOOP_RESTARTS: usize = 3;
 pub const LOOP_WINDOW_MS: u64 = 10 * 60 * 1000;
 /// How long after a proposal the same service is not proposed again: an hour.
 pub const COOLDOWN_MS: u64 = 60 * 60 * 1000;
+/// How long a proposal that could not be shown waits before it is made again.
+pub const RETRY_MS: u64 = 30_000;
 /// The most services watched at once; a new one past it is not watched.
 pub const MAX_SERVICES: usize = 64;
 /// The longest service name kept.
@@ -42,6 +46,8 @@ pub enum Signal {
     Restart { service: String, at_ms: u64 },
     /// `service` reported a fault at `at_ms` (an `S` record, a panic it logged).
     Fault { service: String, at_ms: u64 },
+    /// The supervisor stopped restarting `service`, at `at_ms`.
+    GaveUp { service: String, at_ms: u64 },
 }
 
 /// Why `maint` proposes.
@@ -49,6 +55,8 @@ pub enum Signal {
 pub enum Why {
     CrashLoop,
     Fault,
+    /// The supervisor stopped restarting the service: too many restarts, too fast.
+    GaveUp,
 }
 
 /// A line for the panel, and the read the person may run. Never an action.
@@ -57,7 +65,7 @@ pub struct Proposal {
     pub service: String,
     pub why: Why,
     pub line: String,
-    /// A read the person may type: `:fault <service>`.
+    /// A read the person may type: `ps`, which lists the running services.
     pub read: String,
 }
 
@@ -77,6 +85,16 @@ pub struct Watch {
     restarts: BTreeMap<String, VecDeque<u64>>,
     /// When each service was last proposed.
     proposed: BTreeMap<String, u64>,
+    /// The newest restart time seen for each service ([`Watch::poll`]), so a
+    /// restart the supervisor lists again is counted once.
+    last_restart: BTreeMap<String, u64>,
+    /// Services the supervisor had given up on at the last poll.
+    gave_up: BTreeSet<String>,
+    /// The time of the last poll, on the supervisor's clock.
+    now_ms: u64,
+    /// Until when a service whose proposal could not be shown is not proposed
+    /// again, so a failing post is not tried every poll.
+    retry_at: BTreeMap<String, u64>,
 }
 
 impl Watch {
@@ -89,6 +107,7 @@ impl Watch {
         let (service, at_ms, why) = match signal {
             Signal::Restart { service, at_ms } => (service, at_ms, Why::CrashLoop),
             Signal::Fault { service, at_ms } => (service, at_ms, Why::Fault),
+            Signal::GaveUp { service, at_ms } => (service, at_ms, Why::GaveUp),
         };
         if !is_service_name(&service) {
             return None;
@@ -121,6 +140,9 @@ impl Watch {
     }
 
     fn propose(&mut self, service: String, at_ms: u64, why: Why) -> Option<Proposal> {
+        if self.waiting_to_retry(&service) {
+            return None;
+        }
         if self
             .proposed
             .get(&service)
@@ -134,17 +156,38 @@ impl Watch {
         self.proposed.insert(service.clone(), at_ms);
         let line = match why {
             Why::CrashLoop => format!(
-                "{service} restarted {LOOP_RESTARTS} times in {} minutes. Look at why with :fault {service}?",
+                "{service} restarted {LOOP_RESTARTS} times in {} minutes. See whether it is running with ps?",
                 LOOP_WINDOW_MS / 60_000
             ),
-            Why::Fault => format!("{service} reported a fault. Look at it with :fault {service}?"),
+            Why::Fault => format!("{service} reported a fault. See whether it is running with ps?"),
+            Why::GaveUp => format!(
+                "The supervisor gave up restarting {service}: it kept failing. See what is running with ps?"
+            ),
         };
         Some(Proposal {
-            read: format!(":fault {service}"),
+            read: String::from("ps"),
             service,
             why,
             line,
         })
+    }
+
+    /// A proposal that could not be shown is forgotten, give-up included, so the
+    /// trouble is proposed again, after [`RETRY_MS`], rather than waiting out the
+    /// cooldown or never.
+    pub fn unpropose(&mut self, service: &str) {
+        self.proposed.remove(service);
+        self.gave_up.remove(service);
+        if self.retry_at.len() < MAX_SERVICES || self.retry_at.contains_key(service) {
+            self.retry_at
+                .insert(String::from(service), self.now_ms + RETRY_MS);
+        }
+    }
+
+    fn waiting_to_retry(&self, service: &str) -> bool {
+        self.retry_at
+            .get(service)
+            .is_some_and(|until| self.now_ms < *until)
     }
 
     /// Services watched for restarts now.
@@ -152,6 +195,9 @@ impl Watch {
         self.restarts.len()
     }
 }
+
+mod poll;
+pub use poll::Seen;
 
 #[cfg(test)]
 mod tests;
