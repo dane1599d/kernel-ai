@@ -29,7 +29,7 @@ impl Plan {
             (!service.dirs.is_empty(), "dir="),
             (service.boot.is_some(), "bootfiles="),
             (service.netdest.is_some() || service.llm_dest, "netdest="),
-            (service.agent.is_some(), "agent="),
+            (service.agent.is_some() || service.agent_pkg, "agent="),
         ];
         if let Some((_, key)) = bound.iter().find(|(held, _)| *held)
             && service.program != program
@@ -43,7 +43,8 @@ impl Plan {
             .uses
             .iter()
             .filter(|used| {
-                (service.agent.is_some() && kabi::handle::agent::BADGED.contains(&used.as_str()))
+                ((service.agent.is_some() || service.agent_pkg)
+                    && kabi::handle::agent::BADGED.contains(&used.as_str()))
                     || sends(&self.services, used)
             })
             .cloned()
@@ -56,6 +57,7 @@ impl Plan {
             netdest: service.netdest.clone(),
             llm_dest: service.llm_dest,
             agent: service.agent,
+            agent_pkg: service.agent_pkg,
             net_mib: service.net_mib,
         })
     }
@@ -229,13 +231,23 @@ pub(crate) fn parse_line(line: &str, earlier: &[ServiceSpec]) -> Result<ServiceS
     }
     // An agent's badge rides on its route to `llm`: a line with none has
     // nowhere to carry it.
+    // `agent=pkg`: a packaged agent, its badge given at SPAWN (row P3).
+    let agent_pkg = agent_word == Some(kabi::handle::agent::PACKAGED);
     let agent = agent_word
+        .filter(|_| !agent_pkg)
         .map(|value| agent_badge(name, program, value))
         .transpose()?;
-    if agent.is_none() && uses.iter().any(|used| used == AGENTS_CALL) {
+    if agent.is_none() && !agent_pkg && uses.iter().any(|used| used == AGENTS_CALL) {
         return Err(format!("{name}: no route may go to {AGENTS_CALL}"));
     }
-    if agent.is_some() && !uses.iter().any(|used| used == kabi::handle::agent::SERVICE) {
+    if agent_pkg && !uses.iter().any(|used| used == AGENTS_CALL) {
+        return Err(format!(
+            "{name}: agent=pkg needs a route to {AGENTS_CALL} in uses="
+        ));
+    }
+    if (agent.is_some() || agent_pkg)
+        && !uses.iter().any(|used| used == kabi::handle::agent::SERVICE)
+    {
         return Err(format!(
             "{name}: agent= needs a route to {} in uses=",
             kabi::handle::agent::SERVICE
@@ -261,6 +273,12 @@ pub(crate) fn parse_line(line: &str, earlier: &[ServiceSpec]) -> Result<ServiceS
         args.extend(netdest_word);
     }
     let start = start.unwrap_or_default();
+    // A packaged agent is a package's component, run on `pkg`'s word.
+    if agent_pkg && (start != Start::Pkg || program != PACKAGED_PROGRAM) {
+        return Err(format!(
+            "{name}: agent=pkg is for a start=pkg line running {PACKAGED_PROGRAM}"
+        ));
+    }
     if unsupervised && start != Start::Boot {
         return Err(format!("{name}: an unsupervised process takes no start="));
     }
@@ -296,6 +314,7 @@ pub(crate) fn parse_line(line: &str, earlier: &[ServiceSpec]) -> Result<ServiceS
         netdest,
         llm_dest,
         agent,
+        agent_pkg,
         net_mib,
         start,
         policy,
@@ -450,6 +469,9 @@ pub const UNCALLABLE: &[&str] = &["shell", "edit"];
 /// agent's badge and is pinned, and the shell admits an agent's step by that
 /// badge alone (ADR 0013 section 5).
 pub const AGENTS_CALL: &str = "shell";
+
+/// The one program a line with `agent=pkg` may run: the component host.
+pub const PACKAGED_PROGRAM: &str = "comphost";
 
 /// The routes in `uses=A+B`: each a service listed before this one, so routes
 /// form no cycle, never itself or `edit`, `shell` only from an agent's line

@@ -165,8 +165,7 @@ static KNOWN: spin::Mutex<(Vec<Index>, Vec<Index>)> = spin::Mutex::new((Vec::new
 /// requests (P4 task 13, [`local`]). Every handle a request moved is closed
 /// once it is answered, and an answer is at most one message. With no `serve`
 /// in its plan line it idles. Any other receive that fails is tried again a
-/// second later: the supervisor restarts a service that exited, never one
-/// that idles (H3-12).
+/// second later: the supervisor restarts a service that exited, never one that idles (H3-12).
 fn serve(mut answer: impl FnMut(&str, &[Handle], u64) -> String) -> ! {
     let mut request = [0u8; kaipkg::local::MAX_REQUEST];
     loop {
@@ -750,6 +749,7 @@ fn start_app(
     let run = supervise::Run {
         name: &service,
         version: &label,
+        agent: None,
     };
     let mut reply = [0u8; 256];
     let len = sys::call_route(supervisor(), run.encode().as_bytes(), &mut reply, CALL_MS)
@@ -823,6 +823,7 @@ fn withdraw_apps(vol: &mut dyn Volume, from: u64, to: u64) -> Result<Vec<String>
         let withdraw = supervise::Run {
             name: &service,
             version: &label,
+            agent: None,
         };
         // A failed save or kill leaves the supervisor's record as it was, so
         // the same withdraw is sent again, a few times, before it is shown.
@@ -903,8 +904,7 @@ fn now(vol: &mut dyn Volume) -> Time {
 
 /// [`now`] for kaituf's expiry checks on the mirror, which needs the date:
 /// without one the time is near 1970, and metadata that expired long ago would
-/// pass (a freeze attack), so the mirror is refused, as `updated` stops without
-/// TRUST_TIME.
+/// pass (a freeze attack), so the mirror is refused, as `updated` stops without TRUST_TIME.
 fn dated(vol: &mut dyn Volume) -> Result<Time, String> {
     match sys::pkg_time() {
         Ok(_) => Ok(now(vol)),
