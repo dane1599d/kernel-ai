@@ -228,6 +228,36 @@ pub fn encode_may_run(name: &str) -> String {
     format!("{MAY_RUN} {name}")
 }
 
+/// `may-run-agent <name>`: [`MAY_RUN`] for a packaged agent, asked before the
+/// shell mints a badge (agents plan P4b): `ok` only for a `start=pkg` line
+/// whose plan also says `agent=pkg`, else [`NOT_AGENT_LINE`] or why not.
+pub const MAY_RUN_AGENT: &str = "may-run-agent";
+
+pub fn parse_may_run_agent(text: &str) -> Option<&str> {
+    let mut words = text.split_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some(MAY_RUN_AGENT), Some(name), None) if valid_name(name) => Some(name),
+        _ => None,
+    }
+}
+
+pub fn encode_may_run_agent(name: &str) -> String {
+    format!("{MAY_RUN_AGENT} {name}")
+}
+
+/// The answer to `may-run-agent <name>`, gated as a [`Run`] is.
+pub fn may_run_agent(
+    name: &str,
+    services: &[(&ServiceSpec, Option<u64>)],
+    caller: u64,
+) -> Result<(), &'static str> {
+    let at = check_run_name(name, services, caller)?;
+    match services[at].0.agent_pkg {
+        true => Ok(()),
+        false => Err(NOT_AGENT_LINE),
+    }
+}
+
 /// Why [`withdraw_saving_first`] left the app running.
 #[derive(Debug, PartialEq, Eq)]
 pub enum WithdrawError<E> {

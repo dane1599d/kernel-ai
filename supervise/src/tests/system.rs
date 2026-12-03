@@ -86,6 +86,26 @@ fn may_run_asks_what_a_run_would_get_and_starts_nothing() {
     }
 }
 
+/// An agent's may-run is `ok` only for an `agent=pkg` line, so the shell
+/// mints no badge for a line that would refuse it (P4b's review, r237).
+#[test]
+fn may_run_agent_wants_an_agent_pkg_line() {
+    let plan = parse_plan(&format!(
+        "llm caps=serve\n{RUN_PLAN}\nhelper program=comphost caps=serve+component+call uses=llm+shell start=pkg agent=pkg"
+    ));
+    assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+    let pids = [None, Some(10), Some(11), None, Some(13), None];
+    let held: Vec<(&ServiceSpec, Option<u64>)> = plan.services.iter().zip(pids).collect();
+    assert_eq!(parse_may_run_agent("may-run-agent helper"), Some("helper"));
+    assert_eq!(encode_may_run_agent("helper"), "may-run-agent helper");
+    assert_eq!(parse_may_run_agent("may-run helper"), None);
+    assert_eq!(may_run_agent("helper", &held, 11), Ok(()));
+    // An app's start=pkg line runs no agent.
+    assert_eq!(may_run_agent("notes", &held, 11), Err(NOT_AGENT_LINE));
+    assert_eq!(may_run_agent("files", &held, 11), Err(NOT_PLANNED));
+    assert!(may_run_agent("helper", &held, 13).is_err());
+}
+
 #[test]
 fn a_withdraw_reads_as_a_run_and_is_gated_as_one() {
     let plan = parse_plan(RUN_PLAN);
