@@ -36,6 +36,8 @@ kaiagent = { path = "../kaiagent" }
 ccserve = { path = "../ccserve" }
 # A test holds `script::net::MAX_URL` equal to `kainet::wire::MAX_URL`.
 kainet = { path = "../kainet" }
+# A test holds the Settings app's memory limits to kaimem's.
+comp-settings-window = { path = "../apps/settings-window" }
 # ui_open's forwarded path passes the editor's own check (founder test 2, item 6).
 editcore = { path = "../editcore" }
 # A held request given back twice runs once, on desktop's own queues (#938).

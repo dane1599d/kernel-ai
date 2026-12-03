@@ -431,6 +431,100 @@ pub fn proof_fits(request: Request, proof: Proof) -> Result<(), &'static str> {
 /// tell a service from a plain process (`services`).
 pub const SERVICES: &str = "services";
 
+/// The request that lists what `maint` reads: each service's pid, whether it is
+/// stopped or given up, and when the policy last restarted it. `services` is
+/// unchanged for its readers.
+pub const RECORDS: &str = "service-records";
+
+/// A service as `service-records` lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Health {
+    pub name: String,
+    pub pid: u64,
+    pub stopped: bool,
+    /// The supervisor stopped restarting it: too many restarts too fast.
+    pub gave_up: bool,
+    /// When the restart policy last restarted it, boot-relative ms, oldest first.
+    /// Not a restart the person asked for, and not an update's.
+    pub restarts: Vec<u64>,
+}
+
+/// The most restart times one service gives in `service-records`: the newest.
+/// A reader asking twice a second can miss some of a burst of more than four
+/// restarts in half a second (the first backoffs are 50, 100 and 200 ms), but
+/// the times it does see are enough to tell a loop, and 64 services still fit
+/// one message.
+pub const HEALTH_TIMES: usize = 4;
+
+/// The answer to `service-records`: `ok`, then `name:pid:flags:times` for each
+/// service (`flags` is `-`, or `s` for stopped and `g` for given up; `times` is
+/// the newest [`HEALTH_TIMES`] restart times joined by `,`, or `-`). Protected
+/// names are left out, as in [`listing`].
+pub fn health_listing(records: &[Record]) -> String {
+    let mut text = String::from("ok");
+    for record in records
+        .iter()
+        .filter(|r| !PROTECTED.contains(&r.name.as_str()))
+    {
+        let mut flags = String::new();
+        if record.stopped {
+            flags.push('s');
+        }
+        if record.gave_up {
+            flags.push('g');
+        }
+        if flags.is_empty() {
+            flags.push('-');
+        }
+        let times = if record.recent.is_empty() {
+            String::from("-")
+        } else {
+            let from = record.recent.len().saturating_sub(HEALTH_TIMES);
+            let times: Vec<String> = record.recent[from..]
+                .iter()
+                .map(|t| format!("{t}"))
+                .collect();
+            times.join(",")
+        };
+        text.push_str(&format!(" {}:{}:{flags}:{times}", record.name, record.pid));
+    }
+    text
+}
+
+/// Reads a [`health_listing`]; `None` if it is not one.
+pub fn parse_health(text: &str) -> Option<Vec<Health>> {
+    let mut words = text.split_whitespace();
+    if words.next()? != "ok" {
+        return None;
+    }
+    words
+        .map(|word| {
+            let mut parts = word.split(':');
+            let name = parts.next()?.to_string();
+            let pid = parts.next()?.parse().ok()?;
+            let flags = parts.next()?;
+            let times = parts.next()?;
+            if parts.next().is_some() || !flags.bytes().all(|b| matches!(b, b'-' | b's' | b'g')) {
+                return None;
+            }
+            let restarts = match times {
+                "-" => Vec::new(),
+                times => times
+                    .split(',')
+                    .map(|t| t.parse().ok())
+                    .collect::<Option<Vec<u64>>>()?,
+            };
+            Some(Health {
+                name,
+                pid,
+                stopped: flags.contains('s'),
+                gave_up: flags.contains('g'),
+                restarts,
+            })
+        })
+        .collect()
+}
+
 /// A service as `services` lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listed {
