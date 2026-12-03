@@ -129,7 +129,7 @@ fn a_file_out_of_shape_is_refused_whole() {
     assert!(refused(&text[..text.len() - 1]).contains("newline"));
     assert!(refused(&format!("{text}\n")).contains("expected `goal`"));
     assert!(refused(&format!("{text}trailing\n")).contains("expected `goal`"));
-    assert!(refused(&"x".repeat(600 * 1024)).contains("too large"));
+    assert!(refused(&"x".repeat(1024 * 1024 + 1)).contains("too large"));
 }
 
 #[test]

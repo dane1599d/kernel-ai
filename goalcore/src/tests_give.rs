@@ -145,3 +145,44 @@ fn a_goal_of_the_most_steps_has_room_in_its_log_for_every_one() {
     const { assert!(MAX_LOG >= MAX_STEPS as usize) };
     assert_eq!(MAX_STEPS, 500);
 }
+
+/// The `kai-goals 1` reader takes the one goal the writer can now write: 500
+/// steps run and its log full, every field at its longest.
+#[test]
+fn a_goal_with_its_longest_log_reads_back_from_its_file() {
+    let mut goals = Goals::new();
+    let mut long = spec();
+    long.budget.steps = MAX_STEPS;
+    let id = goals.set(long, T0).unwrap();
+    goals.approve(id, T0).unwrap();
+    let goal = goals.get_mut(id).unwrap();
+    for n in 1..=MAX_LOG as u32 {
+        let ran = n <= MAX_STEPS;
+        goal.log.push(StepLog {
+            n,
+            at_ms: T0,
+            proposal: Proposal {
+                row: "r".repeat(ROW_CHARS),
+                targets: vec!["p".repeat(255); MAX_TARGETS],
+                tier: Tier::Run,
+                tokens_est: 100,
+            },
+            status: if ran {
+                StepStatus::Ran
+            } else {
+                StepStatus::Denied
+            },
+            entry: ran.then_some(u64::from(n)),
+            tokens: 100,
+            note: "n".repeat(MAX_TEXT),
+        });
+    }
+    goal.steps_run = MAX_STEPS;
+    goal.steps_ok = MAX_STEPS;
+    goal.denied = MAX_LOG as u32 - MAX_STEPS;
+    goal.asked = goal.denied;
+    goal.tokens_spent = 100 * MAX_LOG as u64;
+    let text = goals.to_text();
+    let back = Goals::parse(&text).expect("the file reads back");
+    assert_eq!(back.to_text(), text);
+}

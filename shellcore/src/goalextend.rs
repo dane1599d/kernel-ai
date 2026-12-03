@@ -47,6 +47,9 @@ impl Shell {
             Ok(kept) => return Reply::err(format!("goal {goal} is {}", kept.state)),
             Err(why) => return Reply::err(why),
         };
+        if let Err(why) = total(kept.budget, more) {
+            return Reply::err(format!("not extended: {why}"));
+        }
         if let (Some(by), Some(old)) = (by_ms, kept.by_ms)
             && by <= old
         {
@@ -102,7 +105,10 @@ impl Shell {
         if let Err(why) = self.goal_book.queue(goal, command) {
             return Reply::err(why);
         }
-        let after = (before.0.plus(more), by_ms.or(before.1));
+        let after = match total(before.0, more) {
+            Ok(budget) => (budget, by_ms.or(before.1)),
+            Err(why) => return Reply::err(format!("not extended: {why}")),
+        };
         if let Ok(kept) = self.goal_book.goal(goal) {
             (kept.budget, kept.by_ms) = after;
             // `goals` gives it and goes on: what stopped it is behind it.
@@ -151,6 +157,32 @@ fn given(values: &[(&'static str, String)], now: u64) -> Result<(Budget, Option<
         return Err(String::from("say how much more: steps, tokens, wall or by"));
     }
     Ok((more, by_ms))
+}
+
+/// `budget` with `more` added, if each total stays within `goal_set`'s own
+/// limits: [`agentabi::MAX_STEPS`] steps, [`agentabi::MAX_TOKENS`] tokens and
+/// `goalcore::MAX_WALL_MS` of time. Checked: nothing wraps or is cut silently.
+pub(crate) fn total(budget: Budget, more: Budget) -> Result<Budget, String> {
+    let steps = budget
+        .steps
+        .checked_add(more.steps)
+        .filter(|steps| i64::from(*steps) <= agentabi::MAX_STEPS)
+        .ok_or_else(|| format!("a goal runs at most {} steps", agentabi::MAX_STEPS))?;
+    let tokens = budget
+        .tokens
+        .checked_add(more.tokens)
+        .filter(|tokens| i64::try_from(*tokens).is_ok_and(|t| t <= agentabi::MAX_TOKENS))
+        .ok_or_else(|| format!("a goal spends at most {} tokens", agentabi::MAX_TOKENS))?;
+    let wall_ms = budget
+        .wall_ms
+        .checked_add(more.wall_ms)
+        .filter(|wall| *wall <= goalcore::MAX_WALL_MS)
+        .ok_or_else(|| String::from("a goal takes at most 30 days"))?;
+    Ok(Budget {
+        steps,
+        tokens,
+        wall_ms,
+    })
 }
 
 /// The card's words for what is added: only what the call names.

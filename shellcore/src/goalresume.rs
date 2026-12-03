@@ -65,8 +65,16 @@ impl Shell {
                 "Goal {goal} is stopped: {reasons}. Resuming needs a later deadline: goal_extend({goal}, by=…)"
             ));
         }
-        let more = copied(first, &stop);
-        let after = budget.plus(more);
+        // The first budget again, held to what room `goal_set`'s limits leave.
+        let more = room(budget, copied(first, &stop));
+        let Ok(after) = crate::goalextend::total(budget, more) else {
+            return Reply::err(format!("Goal {goal} is stopped: {reasons}."));
+        };
+        if more == Budget::NONE {
+            return Reply::err(format!(
+                "Goal {goal} is stopped: {reasons}, and has the most a goal may have"
+            ));
+        }
         let call = call_text("goal_extend", &[CallArg::Int(goal as i64)]).unwrap_or_default();
         let amounts = amounts(more, after);
         let question = match format!(
@@ -126,6 +134,19 @@ fn copied(first: Budget, stop: &[Pause]) -> Budget {
         } else {
             0
         },
+    }
+}
+
+/// `more`, each part no more than `goal_set`'s limit leaves above `budget`.
+fn room(budget: Budget, more: Budget) -> Budget {
+    let max_steps = u32::try_from(agentabi::MAX_STEPS).unwrap_or(u32::MAX);
+    let max_tokens = u64::try_from(agentabi::MAX_TOKENS).unwrap_or(0);
+    Budget {
+        steps: more.steps.min(max_steps.saturating_sub(budget.steps)),
+        tokens: more.tokens.min(max_tokens.saturating_sub(budget.tokens)),
+        wall_ms: more
+            .wall_ms
+            .min(goalcore::MAX_WALL_MS.saturating_sub(budget.wall_ms)),
     }
 }
 

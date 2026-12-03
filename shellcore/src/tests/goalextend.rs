@@ -283,3 +283,51 @@ fn the_second_cards_call_is_no_row_and_a_model_naming_it_is_refused() {
     assert!(own.starts_with("err"), "{own}");
     assert!(shell.log.get(entries[0]).unwrap().live());
 }
+
+#[test]
+fn an_extend_past_goal_sets_own_limits_is_refused_before_any_ask() {
+    for (json, why) in [
+        // 10 steps now: 491 more is 501.
+        (
+            r#"{"name":"goal_extend","arguments":{"id":1,"steps":491}}"#,
+            "runs at most 500 steps",
+        ),
+        // 5000 tokens now: 195001 more is 200001.
+        (
+            r#"{"name":"goal_extend","arguments":{"id":1,"tokens":195001}}"#,
+            "spends at most 200000 tokens",
+        ),
+        (
+            r#"{"name":"goal_extend","arguments":{"id":1,"wall":"30d"}}"#,
+            "takes at most 30 days",
+        ),
+    ] {
+        let (host, mut shell) = with_goal();
+        host.calls.borrow_mut().push_back(call(json));
+        let reply = shell.eval("give goal 1 more of everything");
+        assert_eq!(reply.text, format!("not extended: a goal {why}"), "{json}");
+        assert!(shell.pending.is_none(), "{json}");
+    }
+    // Up to the limit is asked.
+    let (host, mut shell) = with_goal();
+    host.calls.borrow_mut().push_back(call(
+        r#"{"name":"goal_extend","arguments":{"id":1,"steps":490,"tokens":195000}}"#,
+    ));
+    let asked = shell.eval("give goal 1 as much as it may have");
+    assert!(asked.text.contains("goal_extend(1)"), "{asked:?}");
+}
+
+#[test]
+fn a_goals_own_step_never_extends_or_resumes_its_goal() {
+    let (_, mut shell) = with_goal();
+    step(&mut shell, GOALS, "goal=1 stopped paused-steps");
+    for json in [
+        r#"{"name":"goal_extend","arguments":{"id":1,"steps":5}}"#,
+        r#"{"name":"goal_resume","arguments":{"id":1}}"#,
+    ] {
+        let own = step(&mut shell, GOALS, &format!("goal=1 {json}"));
+        assert!(own.starts_with("err refused"), "{json}: {own}");
+        assert!(shell.pending.is_none(), "{json}");
+    }
+    assert_eq!(step(&mut shell, GOALS, "next"), "ok none");
+}

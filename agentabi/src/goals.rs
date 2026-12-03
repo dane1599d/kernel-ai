@@ -40,9 +40,11 @@ const STEPS: ArgType = ArgType::Int {
     min: 1,
     max: MAX_STEPS,
 };
+/// The most tokens a goal spends: `goal_set`'s, and its extends' totals.
+pub const MAX_TOKENS: i64 = 200_000;
 const TOKENS: ArgType = ArgType::Int {
     min: 1,
-    max: 200_000,
+    max: MAX_TOKENS,
 };
 // "2h", "1d", "90m": parsed by code; anything else is refused.
 const WALL: ArgType = ArgType::Text { max: 16 };

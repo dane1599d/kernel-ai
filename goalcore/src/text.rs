@@ -47,8 +47,10 @@ use core::fmt::Write;
 
 /// The first line of the file.
 pub const MAGIC: &str = "kai-goals 1";
-/// The largest file read: 16 goals of 128 steps fit well inside it.
-const MAX_FILE: usize = 512 * 1024;
+/// The largest file read: one goal whose log is full, every field at its
+/// longest (about 660 KiB), or 16 goals of full logs of plain steps (about
+/// 110 bytes a step) fit inside it.
+const MAX_FILE: usize = 1024 * 1024;
 
 fn tier_word(tier: Tier) -> &'static str {
     match tier {

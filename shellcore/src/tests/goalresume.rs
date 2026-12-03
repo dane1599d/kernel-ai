@@ -226,3 +226,31 @@ fn a_report_of_the_goal_still_stopped_keeps_its_resume_and_one_going_on_drops_it
         shell.goal_book_list()
     );
 }
+
+#[test]
+fn a_resume_adds_no_more_than_goal_sets_limits_leave() {
+    let set = r#"{"name":"goal_set","arguments":{"text":"tidy the files in notes/q3","steps":400,"tokens":5000,"wall":"2h"}}"#;
+    let host = FakeHost::new();
+    let mut shell = shell(&host);
+    host.calls.borrow_mut().push_back(call(set));
+    shell.eval("keep tidying the files in notes/q3");
+    let once = host.mint(1, "goal_set(1)");
+    assert!(shell.eval(&format!("answer 1 allow once={once}")).ok);
+    step(&mut shell, GOALS, "next");
+    step(&mut shell, GOALS, "report 1 ok");
+    step(&mut shell, GOALS, "goal=1 stopped paused-steps");
+    let asked = resume(&host, &mut shell);
+    assert_eq!(
+        question(&asked),
+        "Goal 1 used up its steps. Add 100 steps (500 in all) with goal_extend(1)?"
+    );
+    assert!(allow(&host, &mut shell, &asked).ok);
+    // At the most, a stop resumes no more.
+    step(&mut shell, GOALS, "goal=1 stopped paused-steps");
+    let full = resume(&host, &mut shell);
+    assert_eq!(
+        full.text,
+        "Goal 1 is stopped: steps, and has the most a goal may have"
+    );
+    assert!(!full.ok && shell.pending.is_none(), "{full:?}");
+}
