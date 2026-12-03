@@ -192,11 +192,33 @@ impl<'a> Model<'a> {
         tokens: &[u32],
         embedding: &mut [f32],
     ) -> Result<(), Error> {
+        self.embed_until(kv, tokens, embedding, &mut || true)
+            .map(|_| ())
+    }
+
+    /// [`Model::embed`], asking `go` before each block of [`PREFILL_TOKENS`],
+    /// the first too: `Ok(false)` when it said no before a block, with the
+    /// blocks before it in `kv` and `embedding` untouched. The caller carries on
+    /// with the tokens `kv` does not hold yet (`tokens[ran..]`, where `ran` is
+    /// how far `kv` grew), and the vector has the bits of [`Model::embed`] run
+    /// whole, since a block gives the bits of its tokens run one at a time.
+    /// Every check comes before `go` is asked or the cache changes. The search
+    /// service's lease (S3a): embedding stops at a block's end once llm takes
+    /// the CPU back, and never starts a block without it.
+    pub fn embed_until(
+        &mut self,
+        kv: &mut KvCache,
+        tokens: &[u32],
+        embedding: &mut [f32],
+        go: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, Error> {
         let e = self.config.n_embd;
         if embedding.len() != e {
             return Err(Error::Embedding);
         }
-        let last = self.run_blocks(kv, tokens)?;
+        let Some(last) = self.run_until(kv, tokens, go)? else {
+            return Ok(false);
+        };
         let (w, c) = (&self.weights, &self.config);
         rms_norm(
             &self.s.x[last * e..][..e],
@@ -209,13 +231,24 @@ impl<'a> Model<'a> {
             let scale = (1.0 / norm) as f32;
             embedding.iter_mut().for_each(|v| *v *= scale);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Checks `tokens` and `kv`, then runs the tokens in blocks; the index of
     /// the last token within the last block, whose row of the residual stream
     /// the caller reads. Every check comes before the cache changes.
     fn run_blocks(&mut self, kv: &mut KvCache, tokens: &[u32]) -> Result<usize, Error> {
+        Ok(self.run_until(kv, tokens, &mut || true)?.unwrap_or(0))
+    }
+
+    /// [`Model::run_blocks`], asking `go` before each block: `None` once it
+    /// says no. The checks come first, before `go` is asked.
+    fn run_until(
+        &mut self,
+        kv: &mut KvCache,
+        tokens: &[u32],
+        go: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<usize>, Error> {
         let c = self.config;
         if tokens.is_empty() {
             return Err(Error::EmptyPrompt);
@@ -231,10 +264,13 @@ impl<'a> Model<'a> {
         }
         let mut last = 0;
         for block in tokens.chunks(PREFILL_TOKENS) {
+            if !go() {
+                return Ok(None);
+            }
             self.block(kv, block);
             last = block.len() - 1;
         }
-        Ok(last)
+        Ok(Some(last))
     }
 
     /// Whether `kv` was made for this model: its shape, and no more positions

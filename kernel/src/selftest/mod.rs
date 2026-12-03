@@ -181,6 +181,9 @@ pub enum SelfTest {
     /// F4's follow-up: a background agent's ask stops embedding work's, runs
     /// first, and both answers are their answers alone.
     AgentClasses,
+    /// S3a: the search service's lease from llm, handed out, timed, taken
+    /// back and ended, with no model.
+    AgentLease,
     /// L5: the model on the disk writes a script the shell checks, with no server.
     LocalScript,
     /// S02-2: Enter to the busy sign and to done, with the model on the disk.

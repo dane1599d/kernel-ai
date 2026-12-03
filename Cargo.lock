@@ -2482,6 +2482,7 @@ dependencies = [
  "infer",
  "libm",
  "quant",
+ "sha2 0.11.1",
 ]
 
 [[package]]

@@ -210,6 +210,14 @@ pub trait Host {
     fn agent_quota(&self, _command: &str) -> Result<String, String> {
         Err(String::from("llm is not running here"))
     }
+    /// The agents' quotas as `/system/state/quotas` holds them, and why not
+    /// when it could not be read.
+    fn quotas_read(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn quotas_write(&self, _text: &str) -> Result<(), String> {
+        Err(String::from("there is no /system/state here"))
+    }
     /// Forgets the conversation (`new`), or says why llm did not.
     fn forget(&self) -> Result<(), String> {
         Ok(())
@@ -443,6 +451,11 @@ pub trait Host {
     fn service_health(&self) -> Result<String, String> {
         Err(String::from("the services' records cannot be read here"))
     }
+    /// llm's `health` reply, for the `maint` agent, which may not ask llm itself.
+    /// An error when llm does not answer in a moment (it is loading or busy).
+    fn model_health(&self) -> Result<String, String> {
+        Err(String::from("the model's health cannot be read here"))
+    }
     /// Revokes a standing rule's grant node, through the `Grant` handle the
     /// trusted path gave for it.
     fn revoke_rule(&self, _handle: u32) -> Result<(), String> {
@@ -491,6 +504,19 @@ pub trait Host {
         Ok(None)
     }
     fn keep_write(&self, _text: &str) -> Result<(), String> {
+        Err(String::from("there is no /system/state here"))
+    }
+    /// The next packaged agent's badge as `/system/state/agents` holds it
+    /// (`kai-agents 1`): `None` with no file, and why not when it could not be read.
+    fn agents_read(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    /// Writes the agents file, before the badge before its next is minted.
+    fn agents_write(&self, _text: &str) -> Result<(), String> {
+        Err(String::from("there is no /system/state here"))
+    }
+    /// Keeps an agents file refused at start as `agents.refused`: that name.
+    fn agents_set_aside(&self, _text: &str) -> Result<String, String> {
         Err(String::from("there is no /system/state here"))
     }
     /// `keep <app> on|off` to the supervisor: app `app` naps or is kept running.

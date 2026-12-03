@@ -27,6 +27,29 @@ pub const MAX_SUMMARY: usize = 80;
 pub const MAX_LICENCE: usize = 64;
 /// The most grants one row names.
 pub const MAX_GRANTS: usize = 16;
+/// An agent row's one grant is `actions:<n>`, how many actions its manifest
+/// names (at most [`MAX_AGENT_ACTIONS`], kaiagent's own cap): the patterns
+/// themselves (`notes_*`) fit no grant, and the card shows them, not the row.
+pub const AGENT_ACTIONS: &str = "actions:";
+pub const MAX_AGENT_ACTIONS: usize = 32;
+
+/// An agent row's grant for `actions` actions.
+pub fn agent_grant(actions: usize) -> String {
+    format!("{AGENT_ACTIONS}{actions}")
+}
+
+/// The count an agent row's grants hold: exactly one [`agent_grant`].
+pub fn agent_actions(grants: &[String]) -> Option<usize> {
+    let [grant] = grants else {
+        return None;
+    };
+    let n = grant.strip_prefix(AGENT_ACTIONS)?;
+    let plain = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let n: usize = (plain && (n == "0" || !n.starts_with('0')))
+        .then(|| n.parse().ok())
+        .flatten()?;
+    (n <= MAX_AGENT_ACTIONS).then_some(n)
+}
 
 /// Where a row's package is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +87,7 @@ pub struct Row {
     pub place: Place,
     pub name: String,
     pub version: Version,
-    /// `app`, `data`, `model` or `linux-layer`.
+    /// `app`, `data`, `model`, `linux-layer` or `agent`.
     pub kind: String,
     pub size: u64,
     pub licence: String,
@@ -244,7 +267,7 @@ fn row(line: &str) -> Result<Row, String> {
     let place = Place::parse(place).ok_or_else(|| format!("no place {place:?}"))?;
     valid_name(name).map_err(|why| format!("{name:?}: {why}"))?;
     let version = Version::parse(version).map_err(|why| format!("{name}: {why}"))?;
-    if !matches!(kind, "app" | "data" | "model" | "linux-layer") {
+    if !matches!(kind, "app" | "data" | "model" | "linux-layer" | "agent") {
         return Err(format!("{name}: no kind {kind:?}"));
     }
     let plain = !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit());
@@ -270,6 +293,11 @@ fn row(line: &str) -> Result<Row, String> {
     };
     if grants.len() > MAX_GRANTS || !grants.iter().all(grant_ok) {
         return Err(format!("{name}: bad grants"));
+    }
+    if kind == "agent" && agent_actions(&grants).is_none() {
+        return Err(format!(
+            "{name}: an agent row's grant is its count of actions"
+        ));
     }
     let installed = match installed {
         "-" => None,

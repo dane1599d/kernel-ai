@@ -24,6 +24,7 @@ extern crate alloc;
 mod abilities;
 mod actions;
 pub mod actlog;
+mod agentbadges;
 mod agentconsent;
 mod agentcore;
 mod agentmem;
@@ -77,6 +78,7 @@ mod models;
 mod netask;
 pub mod netgrant;
 pub mod outbox;
+mod quotastore;
 mod sound;
 mod startup;
 pub use models::MODELS_APP;
@@ -345,6 +347,7 @@ pub struct Shell {
     maint_book: maintstep::MaintBook,
     /// The person's memories (M2), read from the `memory` volume on first use.
     memory_book: memstore::MemoryBook,
+    quota_book: quotastore::QuotaBook,
     /// The admission of the agent whose step is running: no rule of the
     /// person's covers it (`agentconsent`).
     acting: Option<agentid::Admission>,
@@ -498,6 +501,7 @@ impl Shell {
             goal_book: goalrows::GoalBook::default(),
             maint_book: maintstep::MaintBook::default(),
             memory_book: memstore::MemoryBook::default(),
+            quota_book: quotastore::QuotaBook::default(),
             acting: None,
             acting_from: 0,
             agent_asks: agentid::Asks::new(),
@@ -539,6 +543,7 @@ impl Shell {
         .with_saved_standing()
         .with_saved_keep()
         .with_saved_withheld()
+        .with_saved_badges()
     }
 
     /// What the script the last line ran printed, then its error if it failed;

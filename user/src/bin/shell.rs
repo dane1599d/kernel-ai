@@ -120,6 +120,11 @@ fn desktop_pid() -> Option<u64> {
 // them by name (`shell/routes.rs`).
 use kabi::plan::shell_route;
 
+/// How long the shell waits for llm's `health` on `maint`'s behalf: llm answers
+/// it between requests, and a model that is loading does not, which is not a
+/// failure to report.
+const MODEL_HEALTH_MS: u64 = 500;
+
 /// The route to the llm service.
 fn llm() -> kabi::handle::Handle {
     user::route(shell_route::LLM).unwrap_or(kabi::handle::Handle::NONE)
@@ -639,6 +644,7 @@ fn main() -> i32 {
         shell.retry_keep();
         // A forgotten memory is dropped 10 minutes on, line or no line.
         shell.sweep_memories();
+        shell.replay_quotas();
         // A held send is due within the wait: wake for it then.
         if let Some(left) = shell.next_send_ms(now_ms()) {
             wait_ms = wait_ms.min(left.max(1));

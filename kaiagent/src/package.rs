@@ -8,9 +8,11 @@
 //! each valid on their own, and the manifest's `id` is the header's `name`: the
 //! package that is installed and the agent whose grants are asked for are one.
 //!
-//! The install paths still parse headers with [`kaipkg::header::Header::parse`],
-//! which refuses `kind agent` by name, until `pkg` calls [`check`] (P4): nothing
-//! installs an agent package that has not been through here.
+//! Every install path but one parses headers with
+//! [`kaipkg::header::Header::parse`], which refuses `kind agent` by name. The
+//! one is `pkg`'s agent path (P4b), which calls [`check`] on the bytes first and
+//! then `kaipkg::store::Store::install_agent`: nothing installs an agent package
+//! that has not been through here.
 
 use crate::Manifest;
 use alloc::format;
@@ -60,4 +62,17 @@ pub fn check(package: &[u8]) -> Result<Checked, String> {
         ));
     }
     Ok(Checked { header, manifest })
+}
+
+/// An image's offer of `package`, whose index entry's grants are `grants`:
+/// checked as [`check`] checks it, and its one grant must be its manifest's
+/// count of actions (`kaipkg::catalog::agent_grant`), so the catalogue's row
+/// says what the card will (agents plan P4b).
+pub fn offered(package: &[u8], grants: &[String]) -> Result<Checked, String> {
+    let checked = check(package)?;
+    let count = kaipkg::catalog::agent_grant(checked.manifest.actions.len());
+    match grants == [count.clone()] {
+        true => Ok(checked),
+        false => Err(format!("its index grant is not {count}")),
+    }
 }

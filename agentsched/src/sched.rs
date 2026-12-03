@@ -536,4 +536,12 @@ impl Scheduler {
             req.last_run_ms = now_ms;
         }
     }
+
+    /// `agent` pays `tokens` more for a whole run already paid for (a lease's
+    /// block that ran past its last `go`, S3a): its deficit only.
+    pub fn paid_late(&mut self, agent: AgentId, tokens: u32) {
+        if let Some(state) = self.agents.get_mut(&agent) {
+            state.deficit -= i64::from(tokens);
+        }
+    }
 }
