@@ -194,8 +194,43 @@ pub const EDIT_BASE: &str = "edit caps=serve+publish pages=2048 burst_ms=10000";
 /// file in a byte loop), with room for a longer one.
 pub const EDITOR: &str = "editor program=comphost caps=serve+component+call+edit uses=desktop pages=8192 stack_pages=512 burst_ms=20000 version=1 fuel_call=20000000";
 
+/// What starts a plan word only a test boot passes on: `test.agent=<file>`
+/// on the shell's line, `test.boot` on `pkg`'s (row P3).
+pub const TEST_WORD: &str = "test.";
+
+/// `args` as a service is started with them: its `test.` words only in a
+/// test boot. The kernel applies it at SPAWN, so a plan line alone cannot
+/// open a test path in a normal boot: the kernel's own test-boot flag must be
+/// set too.
+pub fn test_args(args: &str, test_boot: bool) -> String {
+    let mut kept = String::new();
+    for word in args
+        .split(' ')
+        .filter(|w| test_boot || !w.starts_with(TEST_WORD))
+    {
+        if !kept.is_empty() {
+            kept.push(' ');
+        }
+        kept.push_str(word);
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
+    /// Row P3: a `test.` word reaches a service only in a test boot, the rest
+    /// always, in order.
+    #[test]
+    fn test_words_reach_a_service_only_in_a_test_boot() {
+        let args = "restart=0 test.agent=agent-fixture.kaipkg routes=pkg test.boot";
+        assert_eq!(super::test_args(args, true), args);
+        assert_eq!(super::test_args(args, false), "restart=0 routes=pkg");
+        assert_eq!(super::test_args("", false), "");
+        assert_eq!(super::test_args("test.boot", false), "");
+        // Only the prefix: a word that merely holds it stays.
+        assert_eq!(super::test_args("x=test.y", false), "x=test.y");
+    }
+
     use super::*;
     use alloc::vec::Vec;
 

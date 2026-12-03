@@ -414,6 +414,11 @@ pub fn spawn_service(slot: usize, request_ptr: u64, agent: u64) -> Result<u64, E
         log!("supervision: {why}");
         Error::Permission
     })?;
+    // Its `test.` words only in a test boot: a plan word alone opens no test
+    // path (row P3; `kabi::plan::test_args`). Read before a badge is bound,
+    // so a refusal here binds none.
+    let args = core::str::from_utf8(&args[..args_len]).map_err(|_| Error::Invalid)?;
+    let args = kabi::plan::test_args(args, crate::test_boot());
     // A packaged agent's badge, held to this line's own plan copy and bound
     // to it for the boot: one holder per badge (`supervise::agentbadge`). The
     // caller supervises: SPAWN needs SUPERVISE.
@@ -437,7 +442,7 @@ pub fn spawn_service(slot: usize, request_ptr: u64, agent: u64) -> Result<u64, E
     let request = SpawnRequest {
         name,
         program,
-        args: &args[..args_len],
+        args: args.as_bytes(),
         limits,
         spawner: me,
         supervisor: false,
@@ -683,10 +688,12 @@ fn start_unsupervised() {
             caps: 0,
             ..service.limits
         };
+        // As SPAWN gives them: `test.` words in a test boot alone.
+        let args = kabi::plan::test_args(&service.args, crate::test_boot());
         match spawn(&SpawnRequest {
             name: &service.name,
             program: &service.program,
-            args: service.args.as_bytes(),
+            args: args.as_bytes(),
             limits,
             spawner: 0,
             supervisor: false,

@@ -14,8 +14,13 @@
 //!   install, back to `<from>`'s parent `<to>`, only while `<from>` is still
 //!   current, and each app it takes out ends (`withdraw`); `ok generation <n>`.
 //!
+//! - `install-agent <name> badge=<n>`, from the shell only, in a test boot
+//!   only, with the agent package's File handle ([`agent`], row P3).
+//!
 //! Anything that fails is `err <why>`. Every other holder of a `uses=pkg`
 //! route (the desktop's catalogue, say) reads, never installs or switches.
+
+mod agent;
 
 use super::{BootRepo, Calls, IMAGE_NAMES, KNOWN, NoLedger, now, start_apps, withdraw_apps};
 use alloc::format;
@@ -47,9 +52,10 @@ pub(crate) fn answer(
     let (verb, rest) = text.split_once(' ')?;
     let answer = match verb {
         "local-next" => next(vol, rest),
-        "local" | "switch-back" if !from_shell(caller) => {
+        "local" | "switch-back" | "install-agent" if !from_shell(caller) => {
             Err(format!("only the shell may ask for {verb}"))
         }
+        "install-agent" => agent::install(vol, rest, handles),
         "local" => install(vol, rest, handles),
         "switch-back" => switch_back(vol, rest),
         _ => return None,

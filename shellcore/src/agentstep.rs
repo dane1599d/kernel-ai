@@ -57,6 +57,18 @@ pub(crate) struct Told {
     pub(crate) line: String,
 }
 
+/// Each live packaged agent on `roster`, its badge and its manifest's text,
+/// in rising badge order: how an llm that restarted is told of them again,
+/// since llm refuses a badge below the highest it was given (row P3).
+pub fn packaged_in_order(roster: &agentid::Roster) -> alloc::vec::Vec<(u64, String)> {
+    let mut agents: alloc::vec::Vec<(u64, String)> = roster
+        .iter()
+        .filter_map(|agent| Some((u64::from(agent.id().badge()), agent.manifest()?.format())))
+        .collect();
+    agents.sort_by_key(|(badge, _)| *badge);
+    agents
+}
+
 impl Shell {
     /// The gate for a request that came through a route with badge `badge`
     /// and moved `handles` handles (which the caller has closed): `None` for
