@@ -8,10 +8,11 @@
 //!   every agent package, a test fixture or not, is refused.
 //! - **Checked before anything is added**: `kaiagent::package::check` reads
 //!   the bytes as hostile, as an agent package, and its name must be `name`.
-//! - **Then the OS's own path**: the component is added as a package version
-//!   (COMP_ADD), the supervisor is told the badge (`installed-agent`, which it
-//!   takes only from this process), and `run <name> version=<label>
-//!   agent=<n>` starts it, which the kernel holds to the line's `agent=pkg`.
+//! - **Then the OS's own path**: the supervisor is told the badge first
+//!   (`installed-agent`, which it takes only from this process and only for
+//!   an `agent=pkg` line), then the component is added as a package version
+//!   (COMP_ADD), and `run <name> version=<label> agent=<n>` starts it, which
+//!   the kernel holds to the line's `agent=pkg`.
 
 use super::super::{CALL_MS, supervisor};
 use alloc::format;
@@ -68,13 +69,15 @@ pub(crate) fn install(
         .get(1)
         .map(|(_, bytes)| *bytes)
         .ok_or("the package has no component")?;
+    // The supervisor first: it takes the badge only for an `agent=pkg` line,
+    // so nothing is added under another line's name.
+    tell(&installed.encode())?;
     let sha = kaipkg::sha256(component);
     match sys::comp_add(installed.name, component, &sha) {
         Ok(()) | Err(kabi::Error::Busy) => {}
         Err(e) => return Err(format!("COMP_ADD {}: {e:?}", installed.name)),
     }
     let label = kabi::live::package_label(&sha);
-    tell(&installed.encode())?;
     let run = supervise::Run {
         name: installed.name,
         version: &label,
