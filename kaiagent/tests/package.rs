@@ -181,3 +181,10 @@ fn an_offer_names_its_count_of_actions() {
         assert!(kaiagent::package::offered(&good(), bad).is_err(), "{bad:?}");
     }
 }
+
+/// The catalogue's agent rows carry a count of actions up to kaipkg's cap,
+/// which must be the manifest's own (P4b).
+#[test]
+fn the_catalogues_cap_on_actions_is_the_manifests() {
+    assert_eq!(kaipkg::catalog::MAX_AGENT_ACTIONS, kaiagent::MAX_ACTIONS);
+}
