@@ -144,8 +144,8 @@ fn another_kind_is_not_an_agent_and_a_format_one_install_still_refuses_agents() 
     assert_eq!(why(&data), "a data package is not an agent");
     let app = package(&header("notes-agent", "app"), &module);
     assert!(check(&app).is_err());
-    // The parse every install path uses names `kind agent` and refuses it, so an
-    // agent package that skips `check` installs nowhere.
+    // The parse every install path but `pkg`'s agent path uses (which runs
+    // `check` first) names `kind agent` and refuses it.
     assert_eq!(
         Header::parse(&header("notes-agent", "agent")).unwrap_err(),
         "kind agent is reserved in format 1 (ADR 0013)"
@@ -169,4 +169,22 @@ fn cut_or_bent_at_every_byte_a_package_is_read_or_refused_never_a_panic() {
         bent[at] ^= 0x55;
         let _ = check(&bent);
     }
+}
+
+/// An image's offer lists the agent only when its index grant is its own
+/// count of actions, so the catalogue's row and the card agree (P4b).
+#[test]
+fn an_offer_names_its_count_of_actions() {
+    let grant = |text: &str| [String::from(text)];
+    assert!(kaiagent::package::offered(&good(), &grant("actions:3")).is_ok());
+    for bad in [&grant("actions:2")[..], &grant("files")[..], &[]] {
+        assert!(kaiagent::package::offered(&good(), bad).is_err(), "{bad:?}");
+    }
+}
+
+/// The catalogue's agent rows carry a count of actions up to kaipkg's cap,
+/// which must be the manifest's own (P4b).
+#[test]
+fn the_catalogues_cap_on_actions_is_the_manifests() {
+    assert_eq!(kaipkg::catalog::MAX_AGENT_ACTIONS, kaiagent::MAX_ACTIONS);
 }
