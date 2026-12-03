@@ -51,7 +51,7 @@ pub(super) fn now() -> Now {
 pub(super) fn agent_command(jobs: &mut Jobs, caller: Caller, text: &str) -> String {
     // The person's quotas on the agents (F5), `kai`'s badge only.
     match jobs::parse_quota(text) {
-        Ok(Some(quota)) => return jobs.quota(caller.badge, quota),
+        Ok(Some(quota)) => return jobs.quota(caller.badge, quota, now()),
         Err(why) => return format!("err {}", printable(&why, MAX_ERROR_CHARS, 1)),
         Ok(None) => {}
     }

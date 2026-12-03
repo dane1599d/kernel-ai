@@ -271,6 +271,8 @@ struct FakeHost {
     pub(crate) memory_refused: RefCell<Option<String>>,
     /// Each built-in agent's tokens a day, as llm holds them (F5).
     pub(crate) quotas: RefCell<std::collections::BTreeMap<String, Option<u32>>>,
+    /// llm takes a `quota-set` but its answer comes too late.
+    pub(crate) quota_late: Cell<bool>,
     triggers_on: Cell<bool>,
     triggers: FakeTriggers,
     /// What the supervisor set each process to (class, page quota); a process
@@ -517,6 +519,7 @@ impl FakeHost {
             memory_changes: Cell::new(0),
             memory_list_fails: Cell::new(false),
             memory_refused: RefCell::new(None),
+            quota_late: Cell::new(false),
             quotas: RefCell::new(
                 ["goals", "index", "maint"]
                     .map(|a| (String::from(a), None))

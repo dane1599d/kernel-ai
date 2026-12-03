@@ -23,7 +23,11 @@ pub(super) fn fake_llm(host: &FakeHost, command: &str) -> Result<String, String>
             let (agent, tokens) = rest.split_once(' ').ok_or("out of shape")?;
             let tokens = (tokens != "none").then(|| tokens.parse::<u32>().unwrap());
             let slot = quotas.get_mut(agent).ok_or("no such agent")?;
-            Ok(word(core::mem::replace(slot, tokens)))
+            let before = word(core::mem::replace(slot, tokens));
+            match host.quota_late.get() {
+                true => Err(String::from("llm did not answer (Timeout)")),
+                false => Ok(before),
+            }
         }
         _ => Err(format!("unknown request {command:?}")),
     }
@@ -244,4 +248,78 @@ fn an_unknown_agents_line_is_kept_and_a_bad_file_is_told() {
         "{:?}",
         again.notices
     );
+}
+/// r226: the model's own `undo` never raises or lifts a quota; the person's
+/// typed `undo` may.
+#[test]
+fn the_models_undo_never_raises_a_quota() {
+    let (host, mut shell) = with_calls(vec![
+        set("goals", 0),
+        call(r#"{"name":"undo","arguments":{"steps":1}}"#),
+    ]);
+    assert!(shell.eval("set the quota of goals to 0 tokens a day").ok);
+    let refused = shell.eval("never mind that");
+    assert!(!refused.ok, "{refused:?}");
+    assert!(refused.text.contains("only you may undo"), "{refused:?}");
+    assert_eq!(quota(&host, "goals"), Some(0));
+    assert!(shell.eval("undo").ok);
+    assert_eq!(quota(&host, "goals"), None);
+}
+
+/// r226: a goal's scope never takes in a row its ceiling would refuse, so
+/// the person's yes is not wasted.
+#[test]
+fn a_goal_that_says_tokens_or_quota_never_takes_in_the_quota_row() {
+    for line in [
+        "read the notes in notes/q3 and count their tokens",
+        "keep the quota of notes in notes/q3 tidy",
+    ] {
+        if let Ok(scope) = crate::goalscope::scope(line, |_| Ok(())) {
+            assert!(
+                !scope.rows.iter().any(|r| r == "agent_quota_set"),
+                "{line}: {scope:?}"
+            );
+        }
+    }
+}
+
+/// r226: undo puts a quota back only while llm still holds what the change
+/// left; moved since (llm's restart), it asks first.
+#[test]
+fn undo_of_a_quota_moved_since_asks_first() {
+    let (host, mut shell) = with_calls(vec![set("goals", 0)]);
+    assert!(shell.eval("set the quota of goals to 0 tokens a day").ok);
+    host.quotas
+        .borrow_mut()
+        .insert(String::from("goals"), Some(77));
+    let asked = shell.eval("undo");
+    assert!(asked.text.ends_with("y/n"), "{asked:?}");
+    assert_eq!(quota(&host, "goals"), Some(77));
+}
+
+/// r226: a lowering that asks says so, not "Raise".
+#[test]
+fn an_asked_lowering_is_worded_as_one() {
+    let (_, mut shell) = with_calls(vec![set("goals", 10)]);
+    let asked = shell.eval("make goals use less");
+    let menu = Menu::decode(&asked.to_wire()).expect("a vague line asks");
+    assert!(
+        menu.question().starts_with("Lower goals from no quota"),
+        "{}",
+        menu.question()
+    );
+}
+
+/// r226: a `quota-set` llm took but answered too late is logged, with its
+/// undo, once llm is seen to hold it.
+#[test]
+fn a_late_answer_is_logged_once_llm_holds_it() {
+    let (host, mut shell) = with_calls(vec![set("goals", 0)]);
+    host.quota_late.set(true);
+    let lowered = shell.eval("set the quota of goals to 0 tokens a day");
+    assert!(lowered.ok, "{lowered:?}");
+    assert!(shell.log.text().contains("agent_quota_set"));
+    host.quota_late.set(false);
+    assert!(shell.eval("undo").ok);
+    assert_eq!(quota(&host, "goals"), None);
 }

@@ -609,8 +609,30 @@ impl Shell {
     /// Likewise a row Settings withheld from an app's effects: reverting an
     /// entry whose inverse gives the row back (a withhold undone, or an undo of
     /// a restore undone) is the person's, never Kai's.
+    ///
+    /// And an agent's quota (F5): reverting an entry whose inverse lifts the
+    /// quota or sets it above what the change left it at raises it, which
+    /// only the card's Allow or the person's typed `undo` may do.
     pub(crate) fn kai_undo_refusal(&self) -> Option<String> {
         let entry = self.log.get(self.log.undo_target()?)?;
+        let raises = entry.changes.iter().find_map(|c| match &c.inverse {
+            Some(Inverse::Quota { agent, tokens }) => {
+                let after = c.after.parse::<u32>().ok();
+                let up = match (tokens, after) {
+                    (None, _) => true,
+                    (Some(back), Some(after)) => *back > after,
+                    (Some(_), None) => false,
+                };
+                up.then(|| String::from(agent.as_str()))
+            }
+            _ => None,
+        });
+        if let Some(agent) = raises {
+            return Some(format!(
+                "#{} would raise {agent}'s quota, which only you may undo: type `undo`, or set it with its card",
+                entry.id
+            ));
+        }
         let widens = |inverse: &Option<Inverse>| match inverse {
             Some(Inverse::NetGrant { held: false, .. }) => Some("a network grant"),
             Some(Inverse::Grant {
