@@ -76,6 +76,7 @@ fn main() -> i32 {
     let saved = sys::state_load(&mut buf)
         .map(|len| supervise::decode(&buf[..len.min(buf.len())]))
         .unwrap_or_default();
+    pkg::restore_seen(&saved);
     let mut plan = vec![0u8; kabi::MAX_PLAN];
     let plan = match sys::plan(&mut plan) {
         Ok(len) if len > plan.len() => {
@@ -259,6 +260,9 @@ fn handle(services: &mut [Service], text: &str, caller: u64) -> String {
     }
     if let Some(run) = supervise::Run::parse(text) {
         return pkg::run_package(services, run, caller);
+    }
+    if let Some(installed) = supervise::InstalledAgent::parse(text) {
+        return pkg::installed_agent(services, installed, caller);
     }
     if let Some(withdraw) = supervise::Run::parse_withdraw(text) {
         return pkg::withdraw_package(services, withdraw, caller);
@@ -663,7 +667,9 @@ fn start(service: &mut Service, now: u64) -> Result<(), kabi::Error> {
         program_ptr: program.as_ptr() as u64,
         program_len: program.len() as u64,
     };
-    match sys::spawn(&request) {
+    // A packaged agent's badge, only for its agent=pkg line (row P3).
+    let agent = service.record.agent.filter(|_| service.spec.agent_pkg);
+    match sys::spawn(&request, agent.unwrap_or(0)) {
         Ok(pid) => {
             service.pid = Some(pid);
             service.record.pid = pid;

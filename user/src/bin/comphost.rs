@@ -24,6 +24,8 @@ use sha2::{Digest, Sha256};
 use user::{arg, args, println, sys};
 use wasmhost::{Limits, LiveInstance};
 
+#[path = "comphost/agent.rs"]
+mod agent;
 #[path = "comphost/disk.rs"]
 mod disk;
 #[path = "comphost/edit.rs"]
@@ -192,6 +194,16 @@ fn main() -> i32 {
             return 1;
         }
     };
+    // An agent package's component runs on its badged routes, with no
+    // window, lifecycle or ledger (row P3).
+    if agent::wanted(&args) {
+        let limits = Limits {
+            fuel_call: settings.fuel_call,
+            fuel_life: settings.fuel_life,
+            memory_bytes: settings.memory_kib as usize * 1024,
+        };
+        return agent::run(&args, limits);
+    }
     let mut windows = ui::Ui::new();
     let mut env = SysEnv {
         windows: windows.is_some(),

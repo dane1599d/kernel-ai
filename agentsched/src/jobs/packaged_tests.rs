@@ -267,3 +267,15 @@ fn a_retired_badges_kept_state_is_let_go() {
     assert_eq!(jobs.let_go(0), [(ticket, crate::Place::Ram)]);
     assert_eq!(jobs.ram_bytes(None), 0);
 }
+
+/// Row P3, 2b-2: a route with no badge starts no agent job, so comphost's
+/// agent mode on an unbadged line gets nothing from llm.
+#[test]
+fn no_badge_starts_no_agent_job() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    assert_eq!(
+        start(&mut jobs, NO_AGENT, 10, 10),
+        "err the person's requests and services' are not agent jobs"
+    );
+    assert!(jobs.next_job(NOW).is_none());
+}

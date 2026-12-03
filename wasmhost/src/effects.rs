@@ -73,7 +73,12 @@ fn read(caller: &Caller<'_, HostState>, ptr: i32, len: i32, max: usize) -> Resul
         .ok_or_else(|| Error::new("bytes outside memory"))
 }
 
-fn text(caller: &Caller<'_, HostState>, ptr: i32, len: i32, max: usize) -> Result<String, Error> {
+pub(crate) fn text(
+    caller: &Caller<'_, HostState>,
+    ptr: i32,
+    len: i32,
+    max: usize,
+) -> Result<String, Error> {
     String::from_utf8(read(caller, ptr, len, max)?).map_err(|_| Error::new("text is not UTF-8"))
 }
 
