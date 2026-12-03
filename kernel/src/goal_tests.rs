@@ -300,9 +300,7 @@ pub fn set() -> Result<(), &'static str> {
     type_text(RESUME_STEPS);
     type_text("\n");
     let asked = card("the resume's card", CALL_MS)?;
-    if !asked.contains("used up its steps")
-        || !asked.contains("1 steps (2 in all) with goal_extend(1)?")
-    {
+    if !asked.contains("Out of steps. Give with goal_extend(1): steps +1 to 2?") {
         return Err("goal-set: the resume's card did not name goal 1's own budget");
     }
     log!("goal-set: the resume asks to add goal 1's first budget with goal_extend(1)");

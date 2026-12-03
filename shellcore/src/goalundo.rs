@@ -11,7 +11,8 @@
 //!   goals' steps may interleave.
 //! - **Allow** undoes them newest first, each under `undo <id>`'s checks (a later
 //!   entry on what it changed refuses it), and stops at the first that is not
-//!   undone, saying how many were. Deny leaves them all.
+//!   undone, or that asks (what it puts back changed since), saying how many
+//!   were. Deny leaves them all.
 
 use crate::goalrows::{Asked, Waiting};
 use crate::{Reply, Shell};
@@ -78,7 +79,17 @@ impl Shell {
     pub(crate) fn goal_steps_undone(&mut self, goal: u64, entries: &[u64]) -> Reply {
         let mut undone = 0;
         for &entry in entries {
+            self.undo_asking = None;
             let reply = self.undo_entry(entry);
+            // An undo that asks (what it puts back changed since) stops here:
+            // its question is the person's, and only what was undone counts.
+            if self.undo_asking.is_some() {
+                return Reply::ok(format!(
+                    "Undid {undone} of goal {goal}'s {} steps; #{entry} asks: {}",
+                    entries.len(),
+                    reply.text
+                ));
+            }
             if !reply.ok || reply.confirm.is_some() {
                 return Reply::err(format!(
                     "Undid {undone} of goal {goal}'s {} steps; #{entry}: {}",

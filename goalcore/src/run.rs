@@ -639,12 +639,16 @@ impl Goal {
     }
 
     /// The person pauses it. A step already running finishes; no other starts.
+    /// A goal its budget or its deadline stopped is now the person's pause:
+    /// their resume goes on with it, and it stops again if it still lacks room.
     pub fn pause(&mut self) -> Result<(), Refusal> {
-        if self.state != State::Active {
-            return Err(Refusal::NotActive(self.state));
+        match self.state {
+            State::Active | State::Paused(Pause::Budget(_) | Pause::Deadline) => {
+                self.state = State::Paused(Pause::User);
+                Ok(())
+            }
+            state => Err(Refusal::NotActive(state)),
         }
-        self.state = State::Paused(Pause::User);
-        Ok(())
     }
 
     /// The person resumes a goal they paused. A goal paused by its budget or its
@@ -726,7 +730,17 @@ impl Goal {
                 "the new deadline is not later than now and the old one",
             )));
         }
-        self.budget = self.budget.plus(more);
+        // More time counts from now for a goal already past its time: what
+        // it was stopped for is behind it, as the card says ("from now").
+        let elapsed = now.saturating_sub(self.started_ms.unwrap_or(now));
+        let base = match more.wall_ms {
+            0 => self.budget,
+            _ => Budget {
+                wall_ms: self.budget.wall_ms.max(elapsed),
+                ..self.budget
+            },
+        };
+        self.budget = base.plus(more);
         if by_ms.is_some() {
             self.by_ms = by_ms;
         }

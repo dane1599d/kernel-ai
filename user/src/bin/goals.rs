@@ -137,6 +137,8 @@ fn run() -> i32 {
         // What stopped a goal by itself, for the person's resume: a stop the
         // turn made or the deadline's tick, told once each time it changes.
         agent.tell_stops(now);
+        // A finished goal's log goes once its end is told: the heap stays bounded.
+        agent.goals.shed_finished();
         // A step on the person's card waits for them as a question does, though
         // goalcore sees the goal as active with a step in flight.
         for goal in core::mem::take(&mut agent.steps.carded) {
@@ -192,8 +194,22 @@ struct Agent {
     goals: Goals,
     planner: JobPlanner<RouteLlm, String>,
     steps: ShellSteps,
-    /// The stop words the shell was last told for each stopped goal.
-    told_stops: BTreeMap<u64, String>,
+    /// What the shell was told, or is being told, of each stopped goal.
+    told_stops: BTreeMap<u64, Told>,
+}
+
+/// Tries before goals stops telling the shell a goal's stop: the shell refused
+/// it (after its restart, say), and asking every second would never end.
+const STOP_TRIES: u32 = 4;
+
+/// One goal's stop words, and how telling the shell went.
+#[derive(Clone, PartialEq, Eq)]
+struct Told {
+    words: String,
+    taken: bool,
+    tries: u32,
+    /// Turns to wait before the next try: 2, 4, 8 after each refusal.
+    wait: u32,
 }
 
 impl Default for Agent {
@@ -253,21 +269,46 @@ impl Agent {
             stops.push(pause);
             stopped.insert(goal.id, goalcore::queue::stopped(&stops));
         }
-        // Told only once the shell took it: a failed call is tried next turn.
-        let told = core::mem::take(&mut self.told_stops);
+        // Told once the shell took it. A refusal is tried again after 2, 4 and
+        // 8 turns, then no more, said once.
+        let mut told = core::mem::take(&mut self.told_stops);
         for (goal, words) in stopped {
-            if told.get(&goal) == Some(&words) {
-                self.told_stops.insert(goal, words);
+            let mut now_told = match told.remove(&goal) {
+                Some(was) if was.words == words => was,
+                _ => Told {
+                    words,
+                    taken: false,
+                    tries: 0,
+                    wait: 0,
+                },
+            };
+            if now_told.taken || now_told.tries >= STOP_TRIES {
+                self.told_stops.insert(goal, now_told);
                 continue;
             }
+            if now_told.wait > 0 {
+                now_told.wait -= 1;
+                self.told_stops.insert(goal, now_told);
+                continue;
+            }
+            let words = &now_told.words;
             match call_shell(&format!("agent-step goal={goal} stopped {words}")) {
                 Ok(reply) if reply.starts_with("ok") => {
                     println!("goals: goal {goal} stopped ({words})");
-                    self.told_stops.insert(goal, words);
+                    now_told.taken = true;
                 }
-                Ok(reply) => println!("goals: goal {goal} stopped ({words}): {reply}"),
-                Err(why) => println!("goals: goal {goal} stopped ({words}): {why}"),
+                answer => {
+                    now_told.tries += 1;
+                    now_told.wait = 1 << now_told.tries;
+                    if now_told.tries == STOP_TRIES {
+                        let why = answer.unwrap_or_else(|why| why);
+                        println!(
+                            "goals: goal {goal} stopped ({words}); the shell did not take it: {why}"
+                        );
+                    }
+                }
             }
+            self.told_stops.insert(goal, now_told);
         }
     }
 

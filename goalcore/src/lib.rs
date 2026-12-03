@@ -103,6 +103,9 @@ pub const MAX_CHECKINS: usize = 8;
 pub const MAX_STEPS: u32 = 500;
 /// Most tokens a goal's budget may allow.
 pub const MAX_TOKENS: u64 = 10_000_000;
+/// Most tokens `goal_set` gives a goal (`agentabi::MAX_TOKENS`), and the most
+/// a give ([`Goals::give`]) raises its tokens to.
+pub const MAX_GOAL_TOKENS: u64 = 200_000;
 /// Longest a goal may take: 30 days.
 pub const MAX_WALL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// The time every goal time is counted in, in ms, from the boot clock's `ns`
@@ -117,8 +120,14 @@ pub fn now_ms(boot_ns: u64) -> u64 {
 }
 
 /// Most steps one goal's log holds; a goal that reaches it takes no more.
-/// It holds a goal of [`MAX_STEPS`] steps with room for the steps said no to.
-pub const MAX_LOG: usize = 512;
+/// It holds a goal of [`MAX_STEPS`] steps with room for 64 more held, said no
+/// to or asked.
+pub const MAX_LOG: usize = MAX_STEPS as usize + 64;
+/// Most step lines all goals' logs hold at once: at it no goal is planned until
+/// one finishes, so the goals agent's heap stays bounded (about 1.3 KiB a line
+/// at the longest, 150 bytes for a plain step). A finished goal sheds its log
+/// ([`Goals::shed_finished`]).
+pub const MAX_LOG_ALL: usize = 2048;
 /// Goals kept, finished ones included: forget one to make room.
 pub const MAX_GOALS: usize = 16;
 /// Goals active (approved and neither paused nor finished) at once: the storm

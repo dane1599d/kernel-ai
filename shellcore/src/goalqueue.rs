@@ -134,6 +134,14 @@ impl Shell {
         // ceiling back: the safe way round.
         let refused_add =
             queued.command.starts_with("goal-add ") && !matches!(report, Some(Report::Ok(_)));
+        // An extend goals did not give: the goal is as it was before the yes.
+        if let (Some(before), false) = (&queued.before, matches!(report, Some(Report::Ok(_))))
+            && let Ok(kept) = self.goal_book.goal(queued.goal)
+        {
+            kept.budget = before.budget;
+            kept.by_ms = before.by_ms;
+            kept.stop.clone_from(&before.stop);
+        }
         if refused_add {
             self.roster.revoke_goal(queued.goal);
         }

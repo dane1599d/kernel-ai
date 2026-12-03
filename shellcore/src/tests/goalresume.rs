@@ -56,7 +56,7 @@ fn a_steps_stop_resumes_on_a_card_naming_the_goals_own_first_steps() {
     let asked = resume(&host, &mut shell);
     assert_eq!(
         question(&asked),
-        "Goal 1 used up its steps. Add 10 steps (20 in all) with goal_extend(1)?"
+        "Out of steps. Give with goal_extend(1): steps +10 to 20?"
     );
     // Nothing is queued before the yes; the Allow is goal_extend's one yes.
     assert_eq!(step(&mut shell, GOALS, "next"), "ok none");
@@ -79,7 +79,7 @@ fn every_resource_that_ran_out_is_named_and_given_its_first_amount() {
     let asked = resume(&host, &mut shell);
     assert_eq!(
         question(&asked),
-        "Goal 1 used up its steps and time. Add 10 steps (20 in all), 2h time (4h in all) with goal_extend(1)?"
+        "Out of steps and time. Give with goal_extend(1): steps +10 to 20, time 2h from now?"
     );
     allow(&host, &mut shell, &asked);
     assert_eq!(
@@ -99,7 +99,7 @@ fn the_amount_is_the_goals_never_the_models_arguments() {
     let asked = shell.eval("resume goal 1");
     if asked.confirm.is_some() {
         assert!(
-            question(&asked).contains("5000 tokens (10000 in all)"),
+            question(&asked).contains("tokens +5000 to 10000"),
             "{asked:?}"
         );
     } else {
@@ -208,11 +208,12 @@ fn a_report_of_the_goal_still_stopped_keeps_its_resume_and_one_going_on_drops_it
     assert!(shell.goal_book_list().contains("goal 1 stopped"));
     let card = resume(&host, &mut shell);
     assert!(
-        question(&card).contains("5000 tokens (10000 in all)"),
+        question(&card).contains("tokens +5000 to 10000"),
         "{card:?}"
     );
     shell.eval(&format!("answer {} deny", card.confirm.unwrap()));
-    // A report of it no longer stopped by itself drops the stop.
+    // The person's pause makes the stop theirs (goalcore's `Goal::pause`), as
+    // goals reports it.
     host.calls
         .borrow_mut()
         .push_back(call(r#"{"name":"goal_pause","arguments":{"id":1}}"#));
@@ -242,7 +243,7 @@ fn a_resume_adds_no_more_than_goal_sets_limits_leave() {
     let asked = resume(&host, &mut shell);
     assert_eq!(
         question(&asked),
-        "Goal 1 used up its steps. Add 100 steps (500 in all) with goal_extend(1)?"
+        "Out of steps. Give with goal_extend(1): steps +100 to 500?"
     );
     assert!(allow(&host, &mut shell, &asked).ok);
     // At the most, a stop resumes no more.

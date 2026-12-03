@@ -76,17 +76,11 @@ impl Shell {
             ));
         }
         let call = call_text("goal_extend", &[CallArg::Int(goal as i64)]).unwrap_or_default();
-        let amounts = amounts(more, after);
-        let question = match format!(
-            "Goal {goal} used up its {reasons}. Add {amounts} with {call}?"
-        ) {
-            question if question.len() <= termcore::menu::MAX_TEXT => question,
-            _ => format!(
-                "Goal {goal} used up its {reasons}. Add its first budget again with {call}? Type show"
-            ),
-        };
+        let wall_from_now = stop.contains(&Pause::Budget(Resource::Wall));
+        let gives = crate::goalextend::gives(&call, (more, after), None, wall_from_now);
+        let question = face(&reasons, &gives);
         let note = format!(
-            "goal {goal}, \"{text}\", stopped: it used up its {reasons}; resuming adds {amounts}, its first budget again, and it goes on"
+            "goal {goal}, \"{text}\", stopped: it used up its {reasons}; resuming gives its first budget again ({gives}) and it goes on"
         );
         let waiting = Waiting::Extend {
             goal,
@@ -95,6 +89,16 @@ impl Shell {
             stopped: Some(stop),
         };
         self.goal_ask(id, request, &call, note, waiting, question)
+    }
+}
+
+/// A resume card's face: the reason in front when it fits the card; the
+/// amounts name each resource that ran out either way, so the face always
+/// carries them.
+pub(crate) fn face(reasons: &str, gives: &str) -> String {
+    match format!("Out of {reasons}. {gives}") {
+        question if question.len() <= termcore::menu::MAX_TEXT => question,
+        _ => String::from(gives),
     }
 }
 
@@ -148,24 +152,4 @@ fn room(budget: Budget, more: Budget) -> Budget {
             .wall_ms
             .min(goalcore::MAX_WALL_MS.saturating_sub(budget.wall_ms)),
     }
-}
-
-/// "10 steps (20 in all), 2h time (4h in all)": what is added, and the total.
-fn amounts(more: Budget, after: Budget) -> String {
-    let span = crate::goalextend::span;
-    let mut parts: Vec<String> = Vec::new();
-    if more.steps > 0 {
-        parts.push(format!("{} steps ({} in all)", more.steps, after.steps));
-    }
-    if more.tokens > 0 {
-        parts.push(format!("{} tokens ({} in all)", more.tokens, after.tokens));
-    }
-    if more.wall_ms > 0 {
-        parts.push(format!(
-            "{} time ({} in all)",
-            span(more.wall_ms),
-            span(after.wall_ms)
-        ));
-    }
-    parts.join(", ")
 }

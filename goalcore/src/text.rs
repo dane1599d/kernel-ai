@@ -47,9 +47,9 @@ use core::fmt::Write;
 
 /// The first line of the file.
 pub const MAGIC: &str = "kai-goals 1";
-/// The largest file read: one goal whose log is full, every field at its
-/// longest (about 660 KiB), or 16 goals of full logs of plain steps (about
-/// 110 bytes a step) fit inside it.
+/// The largest file read: one goal whose log is full ([`MAX_LOG`] lines), every
+/// field at its longest, is about 740 KiB. Only a new goal's file is written
+/// (`goal-add`), and a finished goal's log is shed ([`Goals::shed_finished`]).
 const MAX_FILE: usize = 1024 * 1024;
 
 fn tier_word(tier: Tier) -> &'static str {

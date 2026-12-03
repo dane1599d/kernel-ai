@@ -48,6 +48,7 @@ mod fake_system;
 mod files;
 mod fuzz;
 mod goalextend;
+mod goalfixes;
 mod goalkeep;
 mod goalkeep_hunt;
 mod goalposts;

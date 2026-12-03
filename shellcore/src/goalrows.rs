@@ -100,6 +100,18 @@ pub(crate) struct Queued {
     pub(crate) goal: u64,
     pub(crate) command: String,
     pub(crate) taken: bool,
+    /// For a `goal-extend`, the goal as the shell knew it before the yes: put
+    /// back if `goals` does not report it done, so the shell's copy follows
+    /// goals' report only.
+    pub(crate) before: Option<Before>,
+}
+
+/// A goal's budget, deadline and stop before an extend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Before {
+    pub(crate) budget: goalcore::Budget,
+    pub(crate) by_ms: Option<u64>,
+    pub(crate) stop: Vec<goalcore::Pause>,
 }
 
 /// The goals the person set and the queue to `goals`.
@@ -127,6 +139,16 @@ impl GoalBook {
     }
 
     pub(crate) fn queue(&mut self, goal: u64, command: String) -> Result<(), String> {
+        self.queue_from(goal, command, None)
+    }
+
+    /// Queues `command`, with what the goal was before it ([`Queued::before`]).
+    pub(crate) fn queue_from(
+        &mut self,
+        goal: u64,
+        command: String,
+        before: Option<Before>,
+    ) -> Result<(), String> {
         if self.queue.len() >= MAX_QUEUED {
             return Err(String::from(
                 "the goals agent has not taken its last changes yet; try again soon",
@@ -138,6 +160,7 @@ impl GoalBook {
             goal,
             command,
             taken: false,
+            before,
         });
         Ok(())
     }
@@ -160,6 +183,7 @@ impl GoalBook {
             goal,
             command: format!("goal-cancel {goal}"),
             taken: false,
+            before: None,
         });
     }
 

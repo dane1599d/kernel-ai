@@ -16,7 +16,7 @@
 
 use crate::actions::{How, Pending};
 use crate::actlog::Change;
-use crate::goalrows::{Waiting, value};
+use crate::goalrows::{Before, Waiting, value};
 use crate::{Reply, Shell};
 use alloc::format;
 use alloc::string::String;
@@ -47,9 +47,10 @@ impl Shell {
             Ok(kept) => return Reply::err(format!("goal {goal} is {}", kept.state)),
             Err(why) => return Reply::err(why),
         };
-        if let Err(why) = total(kept.budget, more) {
-            return Reply::err(format!("not extended: {why}"));
-        }
+        let after = match total(kept.budget, more) {
+            Ok(after) => after,
+            Err(why) => return Reply::err(format!("not extended: {why}")),
+        };
         if let (Some(by), Some(old)) = (by_ms, kept.by_ms)
             && by <= old
         {
@@ -58,9 +59,14 @@ impl Shell {
             ));
         }
         let call = call_text("goal_extend", &[CallArg::Int(goal as i64)]).unwrap_or_default();
-        let question = format!(
-            "Give goal {goal} {}, with {call}? Type show to see them",
-            adds(more, by_ms, now)
+        let wall_from_now = kept
+            .stop
+            .contains(&goalcore::Pause::Budget(goalcore::Resource::Wall));
+        let question = gives(
+            &call,
+            (more, after),
+            by_ms.map(|by| (by, now)),
+            wall_from_now,
         );
         let note = format!(
             "goal {goal}, \"{}\": {}; if its budget or its deadline stopped it, it goes on",
@@ -98,11 +104,18 @@ impl Shell {
                 };
                 return Reply::err(format!("not extended: goal {goal} is {now} now"));
             }
-            Ok(kept) => (kept.budget, kept.by_ms),
+            Ok(kept) => (kept.budget, kept.by_ms, kept.stop.clone()),
             Err(why) => return Reply::err(why),
         };
         let command = goalcore::queue::extend(goal, more, by_ms);
-        if let Err(why) = self.goal_book.queue(goal, command) {
+        // Until goals reports it, the shell's copy is the yes's; a refusal
+        // puts the goal back as it was, its resume card included.
+        let was = Before {
+            budget: before.0,
+            by_ms: before.1,
+            stop: before.2,
+        };
+        if let Err(why) = self.goal_book.queue_from(goal, command, Some(was)) {
             return Reply::err(why);
         }
         let after = match total(before.0, more) {
@@ -185,25 +198,34 @@ pub(crate) fn total(budget: Budget, more: Budget) -> Result<Budget, String> {
     })
 }
 
-/// The card's words for what is added: only what the call names.
-fn adds(more: Budget, by_ms: Option<u64>, now: u64) -> String {
+/// The card's face for `goal_extend`'s `call`, an extend's or a resume's: each
+/// part the call gives, what it adds and the total after, in one compact form
+/// that holds every part within the card's 120 characters, whatever the goal's
+/// id ("Give with goal_extend(1): steps +5 to 15, time +1h to 3h, deadline in
+/// 3h?"). Time a goal is past (`wall_from_now`) counts from now, as
+/// `goalcore::Goal::give` gives it.
+pub(crate) fn gives(
+    call: &str,
+    (more, after): (Budget, Budget),
+    by: Option<(u64, u64)>,
+    wall_from_now: bool,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     if more.steps > 0 {
-        parts.push(format!("{} more steps", more.steps));
+        parts.push(format!("steps +{} to {}", more.steps, after.steps));
     }
     if more.tokens > 0 {
-        parts.push(format!("{} more tokens", more.tokens));
+        parts.push(format!("tokens +{} to {}", more.tokens, after.tokens));
     }
-    if more.wall_ms > 0 {
-        parts.push(format!("{} more time", span(more.wall_ms)));
+    match (more.wall_ms, wall_from_now) {
+        (0, _) => {}
+        (wall, true) => parts.push(format!("time {} from now", span(wall))),
+        (wall, false) => parts.push(format!("time +{} to {}", span(wall), span(after.wall_ms))),
     }
-    if let Some(by) = by_ms {
-        parts.push(format!(
-            "a deadline {} from now",
-            span(by.saturating_sub(now))
-        ));
+    if let Some((by, now)) = by {
+        parts.push(format!("deadline in {}", span(by.saturating_sub(now))));
     }
-    parts.join(", ")
+    format!("Give with {call}: {}?", parts.join(", "))
 }
 
 /// `show`'s words: each limit before and after.

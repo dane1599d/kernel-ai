@@ -35,14 +35,17 @@ impl Budget {
         wall_ms: 0,
     };
 
-    /// This budget with `more` added to each limit, each held to its most.
+    /// This budget with `more` added to each limit, each held to its most:
+    /// tokens to `goal_set`'s ([`crate::MAX_GOAL_TOKENS`]), never below what the
+    /// budget already had.
     pub fn plus(self, more: Self) -> Self {
+        let tokens = self
+            .tokens
+            .saturating_add(more.tokens)
+            .min(crate::MAX_GOAL_TOKENS);
         Self {
             steps: self.steps.saturating_add(more.steps).min(crate::MAX_STEPS),
-            tokens: self
-                .tokens
-                .saturating_add(more.tokens)
-                .min(crate::MAX_TOKENS),
+            tokens: tokens.max(self.tokens),
             wall_ms: self
                 .wall_ms
                 .saturating_add(more.wall_ms)

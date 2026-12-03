@@ -366,6 +366,7 @@ impl<C: Clone + PartialEq> Runner<C> {
             .map(|goal| goal.id)
             .collect();
         for id in ids {
+            let logged = goals.logged();
             let Some(goal) = goals.get_mut(id) else {
                 continue;
             };
@@ -375,6 +376,10 @@ impl<C: Clone + PartialEq> Runner<C> {
             if let Some(pause) = goal.planning_over(now) {
                 hold(goal, pause, events);
                 continue;
+            }
+            // All goals' logs are full: none is planned until one finishes.
+            if logged >= crate::MAX_LOG_ALL {
+                return;
             }
             let (plan, tokens) = parts.planner.next(goal, now);
             goal.charge(tokens);

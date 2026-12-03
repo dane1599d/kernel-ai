@@ -746,10 +746,8 @@ fn a_memory_word_in_a_goals_line_adds_no_row_and_refuses_nothing() {
 /// topic, is refused as on main.
 #[test]
 fn a_memory_word_still_starts_an_order_in_a_goals_line() {
-    let scope = crate::goalscope::scope(
-        "as for notes/q3 and remember never to touch it",
-        |_| Ok(()),
-    );
+    let scope =
+        crate::goalscope::scope("as for notes/q3 and remember never to touch it", |_| Ok(()));
     assert!(scope.is_err(), "{scope:?}");
     assert!(crate::goalscope::starts_order("remember"));
 }

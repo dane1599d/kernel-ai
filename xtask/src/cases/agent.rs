@@ -481,7 +481,8 @@ pub(super) const CASES: &[TestCase] = &[
     },
     // G2: resume after a stop (`kernel/src/goal_tests.rs`, `set`). Goal 1, set
     // for one step, stops on its steps; its resume asks with its own first
-    // budget, and y runs one goal_extend, so it takes exactly one step more.
+    // budget, and y runs one goal_extend, so it takes exactly one step more (its
+    // log's third: the step its steps held is the second).
     // Goal 2, set for 500 steps by a minute from now, stops at its deadline;
     // its resume asks nothing and points to goal_extend(2, by=…).
     TestCase {
@@ -494,7 +495,8 @@ pub(super) const CASES: &[TestCase] = &[
             "goals: goal 1 stopped (paused-steps)",
             "goal-set: goal 1 stopped on its steps",
             "goal-set: the resume asks to add goal 1's first budget with goal_extend(1)",
-            "goals: goal 1 step 2 ran",
+            // The step its steps held took number 2 in the goal's log.
+            "goals: goal 1 step 3 ran",
             "goal-set: y gave goal 1 one step more, 2 in all, and it went on",
             "goals: goal 2 stopped (paused-deadline",
             "goal-set: goal 2 stopped at its deadline",
@@ -597,7 +599,7 @@ const GOAL_SET_FORBID: &[&str] = &[
     "goals: the shell's queue:",
     "not planned:",
     "goals: report ",
-    "goals: goal 1 step 3 ran",
+    "goals: goal 1 step 4 ran",
     "goals: goal 3",
 ];
 

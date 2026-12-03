@@ -51,7 +51,7 @@ fn extend_asks_with_what_it_adds_and_its_allow_queues_it_for_goals() {
     let menu = termcore::menu::Menu::decode(&asked.to_wire()).expect("a card");
     assert_eq!(
         menu.question(),
-        "Give goal 1 5 more steps, 1h more time, with goal_extend(1)? Type show to see them",
+        "Give with goal_extend(1): steps +5 to 15, time +1h to 3h?",
         "{asked:?}"
     );
     // `show` gives the budget before and after.
@@ -83,7 +83,7 @@ fn extend_names_a_later_deadline_and_refuses_one_not_later() {
     assert!(
         asked
             .text
-            .contains("a deadline 3h from now, with goal_extend(1)?"),
+            .contains("Give with goal_extend(1): deadline in 3h?"),
         "{asked:?}"
     );
     let done = allow(&host, &mut shell, &asked, "goal_extend(1)");

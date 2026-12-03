@@ -86,7 +86,13 @@ impl Shell {
             return Reply::err(why);
         }
         let before = match self.goal_book.goal(goal) {
-            Ok(kept) => core::mem::replace(&mut kept.state, word),
+            Ok(kept) => {
+                // A pause makes a stop the person's (goalcore's `Goal::pause`).
+                if pause {
+                    kept.stop.clear();
+                }
+                core::mem::replace(&mut kept.state, word)
+            }
             Err(why) => return Reply::err(why),
         };
         let call = call_text(row, &[CallArg::Int(goal as i64)]).unwrap_or_default();
