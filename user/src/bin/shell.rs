@@ -639,6 +639,7 @@ fn main() -> i32 {
         shell.retry_keep();
         // A forgotten memory is dropped 10 minutes on, line or no line.
         shell.sweep_memories();
+        shell.replay_quotas();
         // A held send is due within the wait: wake for it then.
         if let Some(left) = shell.next_send_ms(now_ms()) {
             wait_ms = wait_ms.min(left.max(1));

@@ -210,6 +210,14 @@ pub trait Host {
     fn agent_quota(&self, _command: &str) -> Result<String, String> {
         Err(String::from("llm is not running here"))
     }
+    /// The agents' quotas as `/system/state/quotas` holds them, and why not
+    /// when it could not be read.
+    fn quotas_read(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn quotas_write(&self, _text: &str) -> Result<(), String> {
+        Err(String::from("there is no /system/state here"))
+    }
     /// Forgets the conversation (`new`), or says why llm did not.
     fn forget(&self) -> Result<(), String> {
         Ok(())
