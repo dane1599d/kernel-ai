@@ -266,21 +266,28 @@ fn the_models_undo_never_raises_a_quota() {
     assert_eq!(quota(&host, "goals"), None);
 }
 
-/// r226: a goal's scope never takes in a row its ceiling would refuse, so
-/// the person's yes is not wasted.
+/// r226 and rc49: a goal's scope never takes in an agent row, which its
+/// ceiling would refuse, and a goal line that says "tokens" or "quota" still
+/// gets its card: the words are a goal's budget, not the quota row.
 #[test]
-fn a_goal_that_says_tokens_or_quota_never_takes_in_the_quota_row() {
+fn a_goal_that_says_tokens_or_quota_gets_its_card_and_no_agent_row() {
     for line in [
-        "read the notes in notes/q3 and count their tokens",
-        "keep the quota of notes in notes/q3 tidy",
+        "keep tidying the files in notes/q3 for the next two hours, at most 5000 tokens",
+        "keep tidying the files in notes/q3 within my quota",
     ] {
-        if let Ok(scope) = crate::goalscope::scope(line, |_| Ok(())) {
-            assert!(
-                !scope.rows.iter().any(|r| r == "agent_quota_set"),
-                "{line}: {scope:?}"
-            );
-        }
+        let scope = crate::goalscope::scope(line, |_| Ok(()));
+        let scope = scope.unwrap_or_else(|why| panic!("{line}: {why}"));
+        assert!(
+            !scope.rows.iter().any(|r| r.starts_with("agent_")),
+            "{line}: {scope:?}"
+        );
     }
+    let (_, mut shell) = with_calls(vec![call(
+        r#"{"name":"goal_set","arguments":{"text":"tidy the files in notes/q3","steps":10,"tokens":5000,"wall":"2h"}}"#,
+    )]);
+    let asked = shell
+        .eval("keep tidying the files in notes/q3 for the next two hours, at most 5000 tokens");
+    assert!(asked.text.starts_with("menu 1 added\nGoal: "), "{asked:?}");
 }
 
 /// r226: undo puts a quota back only while llm still holds what the change
