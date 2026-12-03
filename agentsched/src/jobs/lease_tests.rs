@@ -91,13 +91,15 @@ fn only_embedding_work_takes_a_lease() {
 }
 
 /// No `go` before llm hands the lease out, `go` with each block's tokens while
-/// held, `wait` once it is taken back, and `ended` after `agent-stop`.
+/// held, `wait` once it is taken back (the block in flight then charged once),
+/// and `ended` after `agent-stop`.
 #[test]
 fn go_only_while_held_and_the_checks_tokens_are_charged() {
     let mut jobs = Jobs::new(Config::default(), 7);
-    let ticket = lease(&mut jobs, 96);
+    let ticket = lease(&mut jobs, 128);
     // Waiting: tokens said now ran with no lease, and are not taken.
     assert_eq!(check(&mut jobs, ticket, 32, 10), "wait");
+    assert_eq!(jobs.job(ticket).unwrap().used, 0);
     assert_eq!(jobs.lease_held(), None);
     let (next, job) = jobs.next_job(at(20)).unwrap();
     assert_eq!((next, job.kind), (ticket, Kind::Lease));
@@ -115,20 +117,72 @@ fn go_only_while_held_and_the_checks_tokens_are_charged() {
     assert_eq!(jobs.end_lease(ticket, at(710)), 64);
     assert_eq!(jobs.lease_held(), None);
     assert_eq!(jobs.job(ticket).unwrap().used, 64);
+    // The block that was running then is charged with the next check, once.
     assert_eq!(check(&mut jobs, ticket, 32, 720), "wait");
-    assert_eq!(jobs.job(ticket).unwrap().used, 64);
+    assert_eq!(jobs.job(ticket).unwrap().used, 96);
+    assert_eq!(check(&mut jobs, ticket, 32, 730), "wait");
+    assert_eq!(jobs.job(ticket).unwrap().used, 96);
     // Handed out again, it carries on; stopped by its holder, it is gone.
-    assert_eq!(jobs.next_job(at(730)).unwrap().0, ticket);
-    assert_eq!(check(&mut jobs, ticket, 0, 731), "go");
+    assert_eq!(jobs.next_job(at(740)).unwrap().0, ticket);
+    assert_eq!(check(&mut jobs, ticket, 0, 741), "go");
     assert_eq!(check(&mut jobs, ticket, 32, 1_060), "go");
     assert_eq!(jobs.end_lease(ticket, at(1_061)), 32);
-    assert_eq!(jobs.job(ticket).unwrap().used, 96);
+    assert_eq!(jobs.job(ticket).unwrap().used, 128);
     assert_eq!(
         say(&mut jobs, INDEX, &format!("agent-stop {ticket}"), 1_062),
         "ok"
     );
     assert_eq!(check(&mut jobs, ticket, 0, 1_063), "ended unknown ticket");
     assert!(!jobs.waiting());
+}
+
+/// A check past the tokens the lease was started for is charged up to them,
+/// and ends it; however big, it never overflows the day's count.
+#[test]
+fn a_lease_ends_at_the_tokens_it_was_started_for() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    let ticket = lease(&mut jobs, 64);
+    jobs.next_job(at(0)).unwrap();
+    assert_eq!(check(&mut jobs, ticket, 32, 1), "go");
+    assert_eq!(
+        check(&mut jobs, ticket, u32::MAX, 2),
+        "ended the lease ran over its 64 tokens"
+    );
+    assert_eq!(jobs.lease_held(), None);
+    assert_eq!(check(&mut jobs, ticket, 0, 3), "ended unknown ticket");
+    // Charged 64: a second lease's whole tokens still fit in a day's count.
+    let again = lease(&mut jobs, 64);
+    jobs.next_job(at(4)).unwrap();
+    assert_eq!(check(&mut jobs, again, 64, 5), "go");
+    assert_eq!(jobs.end_lease(again, at(6)), 64);
+    // The late block of a lease already at its tokens is charged nothing.
+    assert_eq!(check(&mut jobs, again, u32::MAX, 7), "wait");
+    assert_eq!(jobs.job(again).unwrap().used, 64);
+    // The scheduler's day count saturates.
+    let index = crate::AgentId(INDEX as u32);
+    jobs.scheduler().charge_whole(index, u32::MAX, at(8));
+    jobs.scheduler().charge_whole(index, u32::MAX, at(8));
+}
+
+/// A lease held to its time per request is taken back, and ends at the next
+/// pick, as any job does.
+#[test]
+fn a_lease_runs_out_of_its_time() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    let ticket = lease(&mut jobs, 64);
+    jobs.next_job(at(0)).unwrap();
+    assert_eq!(jobs.time_left_ms(ticket), REQUEST_MS);
+    assert_eq!(check(&mut jobs, ticket, 32, 1), "go");
+    // Checked before each block, as its holder does, to the last.
+    assert_eq!(check(&mut jobs, ticket, 32, REQUEST_MS - 1), "go");
+    jobs.end_lease(ticket, at(REQUEST_MS));
+    assert_eq!(jobs.time_left_ms(ticket), 0);
+    assert_eq!(check(&mut jobs, ticket, 0, REQUEST_MS + 1), "wait");
+    assert!(jobs.next_job(at(REQUEST_MS + 2)).is_none());
+    assert_eq!(
+        check(&mut jobs, ticket, 0, REQUEST_MS + 3),
+        "ended Timed out: the request from index ran over 120 s"
+    );
 }
 
 /// The person's request and a job of a higher class each take the lease back:

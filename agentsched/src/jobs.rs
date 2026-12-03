@@ -334,8 +334,10 @@ pub struct Jobs {
     /// The highest packaged badge ever added: one at or below it that
     /// `names` does not hold was retired, and never comes back.
     highest: u64,
-    /// The lease the loop has handed out ([`lease`]).
+    /// The lease the loop has handed out ([`lease`]), and the one it took back
+    /// last, whose next check carries the block that ran past its last `go`.
     held: Option<lease::Held>,
+    taken_back: Option<u64>,
 }
 
 impl Jobs {
@@ -361,6 +363,7 @@ impl Jobs {
             names: BTreeMap::new(),
             highest: 0,
             held: None,
+            taken_back: None,
         }
     }
 

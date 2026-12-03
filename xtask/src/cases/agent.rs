@@ -304,16 +304,22 @@ pub(super) const CASES: &[TestCase] = &[
         )
     },
     // S3a (`kernel/src/lease_tests.rs`): the search service's lease, on
-    // index's badge with no model: refused to goals, handed out, its check
-    // timed, taken back by goals' ask and by the person's request, ended when
-    // nobody checks it, and gone once its holder stops it.
+    // index's badge with no model: refused to goals, handed out, its blocks'
+    // tokens charged, health as outside it, its check timed, taken back by
+    // goals' ask and by the person's request, ended when nobody checks it, and
+    // gone once its holder stops it. KVM only: the person's request must be
+    // checked within llm's 1 s hold after it, and llm's look for an unused
+    // lease must come within 1.5 s of its 5 s, which TCG's pace does not
+    // promise.
     TestCase {
         server: false,
+        kvm_only: true,
         expect: &[
             "agent-lease: goals may not take a lease",
             "agent-lease: index's lease was handed out",
-            "agent-lease: a check takes ",
-            "(Index, lease): ",
+            "agent-lease: health during the lease is health outside it: ",
+            "agent-lease: a check from a kernel thread takes ",
+            "(Index, lease): 64 tokens in ",
             " ms; outranked",
             "agent-lease: goals' job ran, and the lease was handed out again",
             " ms; a request came",

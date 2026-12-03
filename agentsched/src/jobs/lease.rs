@@ -16,7 +16,10 @@
 //!   handing out `go`, and the job waits again (or ends, when unused or out of
 //!   time). The holder hears it at its next check, a block's end at most.
 //! - The tokens the checks carry are charged to the agent's day and turn among
-//!   its class, as a run's are ([`Jobs::end_lease`]). `agent-stop` ends it.
+//!   its class, as a run's are ([`Jobs::end_lease`]), up to the tokens the
+//!   lease was started for: a check past them ends it (`ended the lease ran
+//!   over its N tokens`). The first check after a take-back carries the block
+//!   that ran past the last `go`, and is charged too. `agent-stop` ends it.
 
 use super::{Command, Jobs, Kind};
 use crate::{Class, Now};
@@ -84,7 +87,10 @@ impl Jobs {
 
     /// `agent-lease`: `go` while `badge`'s lease `ticket` is held, after its
     /// `tokens` are counted; `wait` while it waits; `ended <why>` once it ended,
-    /// which forgets it, as `agent-take` does a done job's answer.
+    /// which forgets it, as `agent-take` does a done job's answer. A check
+    /// that takes the lease past the tokens it was started for is charged up to
+    /// them and ends it. The first check after the loop took the lease back
+    /// carries the block that ran past its last `go`: charged too, once.
     pub(super) fn lease_check(&mut self, badge: u64, ticket: u64, tokens: u32, now: Now) -> String {
         let Some(job) = self.mine(badge, ticket) else {
             return String::from("ended unknown ticket");
@@ -93,21 +99,44 @@ impl Jobs {
             return String::from("err agent-lease takes a lease's ticket");
         }
         if job.done.is_some() {
-            return self
-                .jobs
-                .remove(&ticket)
-                .and_then(|job| job.done)
-                .unwrap_or_default();
+            return self.forget(ticket);
         }
-        match &mut self.held {
-            Some(held) if held.ticket == ticket => {
-                held.tokens = held.tokens.saturating_add(tokens);
-                held.checked_ms = now.ms;
-                String::from("go")
+        let (declared, agent) = (lease_tokens(&job.request).unwrap_or(0), job.badge);
+        let held = self.held.filter(|held| held.ticket == ticket);
+        let spent = job.used.saturating_add(held.map_or(0, |held| held.tokens));
+        let room = declared.saturating_sub(spent);
+        let Some(mut held) = held else {
+            // Taken back: the block in flight then is charged; any other
+            // tokens said while not held ran without a lease, and none are taken.
+            if self.taken_back == Some(ticket) {
+                self.taken_back = None;
+                let late = tokens.min(room);
+                self.charge(ticket, late, now);
+                self.sched.paid_late(crate::AgentId(agent as u32), late);
             }
-            // Tokens said while not held ran without a lease: none are taken.
-            _ => String::from("wait"),
+            return String::from("wait");
+        };
+        held.tokens = held.tokens.saturating_add(tokens.min(room));
+        held.checked_ms = now.ms;
+        self.held = Some(held);
+        if tokens > room {
+            self.end_lease(ticket, now);
+            self.taken_back = None;
+            if let Some(request) = self.jobs.get(&ticket).and_then(|job| job.queued) {
+                let why = format!("the lease ran over its {declared} tokens");
+                self.ended(request, &why);
+            }
+            return self.forget(ticket);
         }
+        String::from("go")
+    }
+
+    /// Ended lease `ticket`'s words, and the ticket forgotten.
+    fn forget(&mut self, ticket: u64) -> String {
+        self.jobs
+            .remove(&ticket)
+            .and_then(|job| job.done)
+            .unwrap_or_default()
     }
 
     /// The lease held, if any: its ticket.
@@ -133,8 +162,11 @@ impl Jobs {
             _ => 0,
         };
         self.ran(ticket, tokens, now, None);
-        if unused && let Some(request) = self.jobs.get(&ticket).and_then(|job| job.queued) {
-            self.ended(request, "the lease went unused");
+        let queued = self.jobs.get(&ticket).and_then(|job| job.queued);
+        match queued {
+            Some(request) if unused => self.ended(request, "the lease went unused"),
+            Some(_) => self.taken_back = Some(ticket),
+            None => {}
         }
         tokens
     }

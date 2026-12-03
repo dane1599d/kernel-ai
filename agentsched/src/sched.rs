@@ -255,7 +255,7 @@ impl Scheduler {
             let room = state.agent.budgets.map_or(u32::MAX, |b| {
                 b.tokens_per_day.saturating_sub(state.used_today)
             });
-            state.used_today += tokens.min(room);
+            state.used_today = state.used_today.saturating_add(tokens.min(room));
         }
     }
 
@@ -530,6 +530,14 @@ impl Scheduler {
         if let Some(req) = request.and_then(|id| self.reqs.get_mut(&id)) {
             req.waiting_since_ms = now_ms;
             req.last_run_ms = now_ms;
+        }
+    }
+
+    /// `agent` pays `tokens` more for a whole run already paid for (a lease's
+    /// block that ran past its last `go`, S3a): its deficit only.
+    pub fn paid_late(&mut self, agent: AgentId, tokens: u32) {
+        if let Some(state) = self.agents.get_mut(&agent) {
+            state.deficit -= i64::from(tokens);
         }
     }
 }

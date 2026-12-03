@@ -103,8 +103,11 @@ fn check(file: PathBuf, llama: PathBuf) -> Result<(), String> {
     let width = model.config().n_embd;
     let tok = bpe::Tokenizer::from_gguf(gguf.header()).map_err(|e| e.to_string())?;
     let dims = u16::try_from(width).map_err(|_| "a vector too wide")?;
+    // The pinned file only, as `search` loads it.
+    let pinned = semindex::qwen::checked(loaded.bytes(), &mut || {})
+        .map_err(|e| format!("the model is not the pinned embedder: {e:?}"))?;
     let mut embedder =
-        Qwen3Embedder::new(model, &tok, [0; 32], dims).map_err(|e| format!("{e:?}"))?;
+        Qwen3Embedder::new(model, &tok, &pinned, dims).map_err(|e| format!("{e:?}"))?;
     let (mut worst, mut sum, mut token_diffs) = (f32::MAX, 0.0f32, 0);
     let mut scores = Vec::new();
     let mut ours = vec![0.0f32; width];
@@ -181,5 +184,22 @@ mod tests {
         );
         assert_eq!(texts, strings(&corpus::build()));
         assert!((cosine(&[1.0, 0.0], &[2.0, 0.0]) - 1.0).abs() < 1e-6);
+    }
+
+    /// `search` checks the embedder against the catalog's pin, held in code.
+    #[test]
+    fn the_code_pins_the_catalogs_embedder() {
+        let catalog: Value = serde_json::from_str(include_str!("../../models.json")).unwrap();
+        let entry = catalog["embedders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == semindex::qwen::NAME)
+            .unwrap();
+        let hex: String = semindex::qwen::SHA256
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(entry["sha256"].as_str(), Some(hex.as_str()));
     }
 }

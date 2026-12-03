@@ -4,9 +4,13 @@
 //!
 //! 1. Only embedding work takes a lease: `goals`' is refused.
 //! 2. index's lease says `wait` until llm hands it out, then `go`.
-//! 3. The check's cost: [`TIMED`] checks, each a call to llm and its reply, as
-//!    `search` makes one before each block, timed against a block of the 0.6B
-//!    embedder in the guest ([`BLOCK_NS`]).
+//! 3. Two blocks' checks carry their 32 tokens each (the run line says 64), and
+//!    `health` during the lease is what it is outside one.
+//!    Then the check's cost: [`TIMED`] checks from a kernel thread, each a call
+//!    to llm and its reply, timed against a block of the 0.6B embedder in the
+//!    guest ([`BLOCK_NS`]). `search` will call from ring 3, which adds a
+//!    syscall's entry and exit: this is the floor of what it pays. Over 1% of
+//!    a block fails the case.
 //! 4. goals' ask outranks it: llm takes the lease back (its run line says
 //!    `outranked`), runs goals' job, and hands the lease out again.
 //! 5. The person's request takes it back too: the next check says `wait`, for
@@ -32,6 +36,8 @@ const BLOCK_NS: u64 = 32 * 1_000_000_000 / 96;
 /// Longer than `agentsched::jobs::LEASE_UNUSED_MS` (5 s), for llm's next look.
 const SILENT_MS: u64 = 6_500;
 const NO_ANSWER: &str = "agent-lease: llm did not answer index";
+/// The most a check may take, in millionths of a block: 1%.
+const MOST_PPM: u64 = 10_000;
 
 fn index(text: &str) -> Result<String, &'static str> {
     as_badge(INDEX, text, NO_ANSWER)
@@ -47,7 +53,19 @@ fn take_lease(tokens: u32) -> Result<String, &'static str> {
 }
 
 fn check(ticket: &str) -> Result<String, &'static str> {
-    index(&format!("agent-lease {ticket} 0"))
+    check_with(ticket, 0)
+}
+
+/// A check carrying the `tokens` of the block before it.
+fn check_with(ticket: &str, tokens: u32) -> Result<String, &'static str> {
+    index(&format!("agent-lease {ticket} {tokens}"))
+}
+
+/// llm's `health` reply, as the panel and `updated` ask it.
+fn health() -> Result<String, &'static str> {
+    let reply = ipc::call("llm", b"health", 10_000)
+        .map_err(|_| "agent-lease: llm did not answer health")?;
+    Ok(String::from_utf8_lossy(&reply).into_owned())
 }
 
 /// Checks `ticket` every 10 ms until llm says `go`.
@@ -77,10 +95,22 @@ pub fn check_lease() -> Result<(), &'static str> {
         return Err("agent-lease: goals took a lease");
     }
     log!("agent-lease: goals may not take a lease");
+    let outside = health()?;
 
     let ticket = take_lease(96)?;
     until_go(&ticket, "agent-lease: index's lease was never handed out")?;
     log!("agent-lease: index's lease was handed out");
+    for _ in 0..2 {
+        if check_with(&ticket, 32)? != "go" {
+            return Err("agent-lease: a block's check was not go");
+        }
+    }
+    let during = health()?;
+    if during != outside {
+        log!("agent-lease: health outside a lease: {outside}; during one: {during}");
+        return Err("agent-lease: health during the lease is not health outside it");
+    }
+    log!("agent-lease: health during the lease is health outside it: {during}");
 
     let mut took = Vec::with_capacity(TIMED);
     for _ in 0..TIMED {
@@ -94,16 +124,15 @@ pub fn check_lease() -> Result<(), &'static str> {
     }
     took.sort_unstable();
     let median = took[TIMED / 2];
-    // Hundredths of a percent of a block.
-    let share = median * 10_000 / BLOCK_NS;
+    let ppm = median * 1_000_000 / BLOCK_NS;
     log!(
-        "agent-lease: a check takes {} us (median of {TIMED}, at most {} us): {}.{:02}% of a {} ms block",
-        median / 1_000,
-        took[TIMED - 1] / 1_000,
-        share / 100,
-        share % 100,
+        "agent-lease: a check from a kernel thread takes {median} ns (median of {TIMED}, at most {} ns): {ppm} ppm of a {} ms block",
+        took[TIMED - 1],
         BLOCK_NS / 1_000_000
     );
+    if ppm > MOST_PPM {
+        return Err("agent-lease: a check takes over 1% of a block");
+    }
 
     let goals = as_badge(GOALS, "agent-start ask hi", NO_ANSWER)?;
     let goals = goals

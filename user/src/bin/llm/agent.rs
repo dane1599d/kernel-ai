@@ -169,7 +169,7 @@ pub(super) fn run_agent_job(
         _ => 0,
     };
     let said = backends.health_said.clone();
-    let health_now = move || health_while_job(said.as_deref(), tps10);
+    let mut health_now = move || health_while_job(said.as_deref(), tps10);
     let mut jobs = core::mem::replace(
         &mut backends.jobs,
         Jobs::new(agentsched::Config::default(), 0),
@@ -186,12 +186,13 @@ pub(super) fn run_agent_job(
                 return true;
             }
             Check::Poll if came.is_none() => {
-                let running = Running {
+                let mut running = Running {
                     ticket,
                     owner,
-                    health: &health_now,
+                    health: &mut health_now,
+                    warm: "ok no",
                 };
-                job_poll(request, caller, &mut came, &mut jobs, &running, 1);
+                job_poll(request, caller, &mut came, &mut jobs, &mut running, 1);
                 outranked |= came.is_none() && jobs.outranked(ticket);
             }
             _ => {}
@@ -415,7 +416,9 @@ struct Running<'a> {
     ticket: u64,
     owner: u64,
     /// The `health` reply, made only when one comes.
-    health: &'a dyn Fn() -> String,
+    health: &'a mut dyn FnMut() -> String,
+    /// The `warm` reply: a job's run may take the slots; a lease leaves them.
+    warm: &'static str,
 }
 
 /// One request, if any came within `wait_ms`, while agent job `running` runs:
@@ -426,7 +429,7 @@ fn job_poll(
     caller: &mut RecvInfo,
     came: &mut Option<usize>,
     jobs: &mut Jobs,
-    running: &Running<'_>,
+    running: &mut Running<'_>,
     wait_ms: u64,
 ) {
     *came = recv(request, wait_ms, caller).ok();
@@ -443,7 +446,7 @@ fn job_poll(
     };
     let mut reply = match text.split([' ', '\n']).next().unwrap_or("") {
         _ if !jobs::may_serve(caller.badge, text) => String::from(jobs::AGENTS_USE_JOBS),
-        "warm" => String::from("ok no"),
+        "warm" => String::from(running.warm),
         "health" => (running.health)(),
         _ => agent_command(jobs, from, text),
     };
