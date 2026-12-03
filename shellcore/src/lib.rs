@@ -26,6 +26,7 @@ mod actions;
 pub mod actlog;
 mod agentconsent;
 mod agentcore;
+mod agentmem;
 mod agentquota;
 pub mod agentstep;
 pub mod analyse;
@@ -62,6 +63,7 @@ mod host;
 mod instructions;
 mod landing;
 pub mod ledger;
+mod maintstep;
 mod memask;
 pub use memstore::HIGH_WATER;
 mod membind;
@@ -338,6 +340,7 @@ pub struct Shell {
     agents_told: Vec<agentstep::Told>,
     /// The goals the person set and the queue to `goals` (G2).
     goal_book: goalrows::GoalBook,
+    maint_book: maintstep::MaintBook,
     /// The person's memories (M2), read from the `memory` volume on first use.
     memory_book: memstore::MemoryBook,
     quota_book: quotastore::QuotaBook,
@@ -492,6 +495,7 @@ impl Shell {
             roster: agentid::Roster::new(),
             agents_told: Vec::new(),
             goal_book: goalrows::GoalBook::default(),
+            maint_book: maintstep::MaintBook::default(),
             memory_book: memstore::MemoryBook::default(),
             quota_book: quotastore::QuotaBook::default(),
             acting: None,

@@ -10,7 +10,11 @@
 //! - `agent-take <ticket>`: `pending`, the answer as its own request's reply
 //!   (after `used <n> ` when llm charged the job `n` tokens, so the agent can
 //!   charge its own budget, a goal's tokens), or `ended <why>`;
-//! - `agent-stop <ticket>`: `ok`, the request dropped.
+//! - `agent-stop <ticket>`: `ok`, the request dropped;
+//! - `agent-add <badge>` and a packaged agent's manifest on the lines after:
+//!   `ok` once the scheduler holds that badge to the manifest's class and
+//!   budgets ([`packaged`]). Only `kai`'s route, the shell's, which holds the
+//!   roster that minted the badge, may send it.
 //!
 //! **Only the route's badge names an agent** ([`Caller`]): the kernel puts it
 //! on the route (`RECV_H`'s `RecvInfo::badge`), and no process can forge it. The
@@ -36,6 +40,7 @@ use alloc::string::String;
 
 mod gate;
 mod kept;
+mod packaged;
 mod quota;
 pub use gate::{Check, Gate};
 pub use kept::{KEEP_MS, KEPT_MS, Park, TURN_MS};
@@ -97,9 +102,17 @@ impl Kind {
 /// An agent command, read from a request's text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command<'a> {
-    Start { kind: Kind, request: &'a str },
+    Start {
+        kind: Kind,
+        request: &'a str,
+    },
     Take(u64),
     Stop(u64),
+    /// A packaged agent's badge and its manifest's text.
+    Add {
+        badge: u64,
+        manifest: &'a str,
+    },
 }
 
 /// The agent command `text` is, `Ok(None)` when it is no agent command, or why it
@@ -123,6 +136,12 @@ pub fn parse(text: &str) -> Result<Option<Command<'_>>, String> {
             Ok(Some(Command::Start { kind, request }))
         }
         "agent-take" => Ok(Some(Command::Take(ticket(rest)?))),
+        "agent-add" => {
+            let (badge, manifest) = rest.split_once('\n').unwrap_or((rest, ""));
+            let badge =
+                ticket(badge).map_err(|_| format!("agent-add takes a badge, not {badge:?}"))?;
+            Ok(Some(Command::Add { badge, manifest }))
+        }
         "agent-stop" => Ok(Some(Command::Stop(ticket(rest)?))),
         _ => Ok(None),
     }
@@ -265,6 +284,11 @@ pub struct Jobs {
     spill: bool,
     /// The job whose answer gave way last: the one its slot holds.
     last_gave: Option<u64>,
+    /// Each packaged agent's name, by badge ([`packaged`]).
+    names: BTreeMap<u64, String>,
+    /// The highest packaged badge ever added: one at or below it that
+    /// `names` does not hold was retired, and never comes back.
+    highest: u64,
 }
 
 impl Jobs {
@@ -287,6 +311,8 @@ impl Jobs {
             pool_bytes: u64::from(config.pool_mib) << 20,
             spill: config.spill,
             last_gave: None,
+            names: BTreeMap::new(),
+            highest: 0,
         }
     }
 
@@ -398,7 +424,7 @@ impl Jobs {
             .filter_map(|job| Some((job.queued?, job.badge)))
             .collect();
         for (request, badge) in over {
-            let name = builtin_name(badge).unwrap_or("this agent");
+            let name = &self.name_of(badge);
             self.ended(request, &end_words(End::Timeout, name));
         }
     }
@@ -412,7 +438,7 @@ impl Jobs {
             .collect();
         for (request, badge) in waiting {
             if let Some((used, budget)) = self.sched.over_quota(AgentId(badge as u32), now) {
-                let name = builtin_name(badge).unwrap_or("this agent");
+                let name = &self.name_of(badge);
                 let why = refusal_words(Refusal::OverQuota { used, budget }, name);
                 self.ended(request, &why);
             }
@@ -490,6 +516,10 @@ impl Jobs {
             }
             Command::Take(ticket) => self.take(badge, ticket),
             Command::Stop(ticket) => self.stop(badge, ticket),
+            Command::Add {
+                badge: added,
+                manifest,
+            } => self.add(badge, added, manifest),
         }
     }
 
@@ -546,7 +576,7 @@ impl Jobs {
         if badge == NO_AGENT || badge == KAI {
             return String::from("err the person's requests and services' are not agent jobs");
         }
-        let name = builtin_name(badge).unwrap_or("this agent");
+        let name = &self.name_of(badge);
         self.drop_untaken(badge);
         if self.jobs.values().filter(|job| job.badge == badge).count() >= MAX_JOBS {
             return format!("err {}", refusal_words(Refusal::QueueFull, name));
@@ -632,6 +662,8 @@ impl Jobs {
     }
 }
 
+#[cfg(test)]
+mod packaged_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

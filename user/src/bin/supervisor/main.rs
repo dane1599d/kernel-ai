@@ -240,6 +240,9 @@ fn handle(services: &mut [Service], text: &str, caller: u64) -> String {
     if text.trim() == supervise::SERVICES {
         return supervise::listing(&records);
     }
+    if text.trim() == supervise::RECORDS {
+        return supervise::health_listing(&records);
+    }
     if let Some((app, request)) = supervise::appcall::parse(text) {
         return app_call(services, app, request, caller);
     }

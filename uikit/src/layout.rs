@@ -132,6 +132,26 @@ pub fn tab_widths(m: &dyn Measure, labels: &[alloc::string::String]) -> Vec<i32>
         .collect()
 }
 
+/// How much of the next tab stays on the bar after the selected one, so a
+/// bar wider than its place always shows something to click to go on.
+const TAB_PEEK: i32 = 24;
+
+/// How far a tab bar of `widths` is scrolled left in `avail` px so the
+/// `selected` tab is whole on screen, with a peek of the next: 0 while the bar
+/// fits, else the least that does it, never past the selected tab's own left
+/// edge (a tab wider than the bar starts at the left) and never past the
+/// bar's end.
+pub fn tab_offset(widths: &[i32], selected: usize, avail: i32) -> i32 {
+    let total: i32 = widths.iter().sum();
+    if total <= avail || avail <= 0 {
+        return 0;
+    }
+    let start: i32 = widths.iter().take(selected).sum();
+    let end = start + widths.get(selected).copied().unwrap_or(0);
+    let peek = widths.get(selected + 1).map_or(0, |&w| w.min(TAB_PEEK));
+    (end + peek - avail).max(0).min(start).min(total - avail)
+}
+
 fn pad_w(p: &Insets) -> i32 {
     i32::from(p.left) + i32::from(p.right)
 }

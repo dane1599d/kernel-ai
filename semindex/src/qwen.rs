@@ -122,6 +122,14 @@ impl<'a> Qwen3Embedder<'a> {
     }
 }
 
+impl Qwen3Embedder<'_> {
+    /// The token ids of the text it last embedded, `<|endoftext|>` included:
+    /// what the golden compares with llama.cpp's (S2).
+    pub fn last_ids(&self) -> &[u32] {
+        &self.ids
+    }
+}
+
 impl Embedder for Qwen3Embedder<'_> {
     fn id(&self) -> EmbedderId {
         self.id.clone()
