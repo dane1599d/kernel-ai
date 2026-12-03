@@ -25,7 +25,10 @@ mod memory;
 #[path = "files/state.rs"]
 mod state;
 use find::find;
-pub use state::{APPEARANCE, KEEP, LOG, NETGRANTS, RESTART, RULES, STANDING, State, WITHHELD};
+pub use state::{
+    AGENTS, AGENTS_REFUSED, APPEARANCE, KEEP, LOG, NETGRANTS, RESTART, RULES, STANDING, State,
+    WITHHELD,
+};
 
 const CALL_MS: u64 = 10_000;
 /// The most of a file `fs_read` hands a script: a few messages' worth.

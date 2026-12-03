@@ -476,6 +476,24 @@ impl Host for System {
         }
     }
 
+    fn agents_read(&self) -> Result<Option<String>, String> {
+        self.state.read(files::AGENTS)
+    }
+
+    /// As its own action: an install writes it before it mints, outside any
+    /// line's file changes.
+    fn agents_write(&self, text: &str) -> Result<(), String> {
+        self.state
+            .write(files::AGENTS, text, self.files.next_action())
+    }
+
+    /// At start, before any line; a later refused file replaces it.
+    fn agents_set_aside(&self, text: &str) -> Result<String, String> {
+        self.state
+            .write(files::AGENTS_REFUSED, text, self.files.next_action())
+            .map(|()| String::from(files::AGENTS_REFUSED))
+    }
+
     fn restart_read(&self) -> Result<Option<String>, String> {
         self.state.read(files::RESTART)
     }

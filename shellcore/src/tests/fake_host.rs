@@ -12,58 +12,6 @@ impl FakeHost {
         self.ledger.set(ledger);
         out
     }
-
-    /// One step of [`Host::memory_change`]: the trash id, for a Trash.
-    fn memory_op(
-        &self,
-        op: crate::MemoryOp<'_>,
-        check: &mut dyn FnMut(&str) -> Result<(), String>,
-    ) -> Result<Option<u64>, String> {
-        let mut files = self.memory_files.borrow_mut();
-        let mut trash = self.memory_trash.borrow_mut();
-        match op {
-            crate::MemoryOp::Write { name, text } => {
-                if files.contains_key(name) {
-                    return Err(format!("{name} is there already"));
-                }
-                files.insert(name.into(), text.into());
-                Ok(None)
-            }
-            crate::MemoryOp::Put { name, text } => {
-                files.insert(name.into(), text.into());
-                Ok(None)
-            }
-            crate::MemoryOp::Trash(name)
-                if self.memory_refused.borrow().as_deref() == Some(name) =>
-            {
-                Err(format!("{name} is busy"))
-            }
-            crate::MemoryOp::Trash(name) => {
-                let text = files.remove(name).ok_or_else(|| format!("no {name}"))?;
-                let id = trash.iter().map(|t| t.0).max().unwrap_or(0) + 1;
-                trash.push((id, name.into(), text, self.clock.get()));
-                Ok(Some(id))
-            }
-            crate::MemoryOp::Restore(id) => {
-                let at = trash
-                    .iter()
-                    .position(|t| t.0 == id)
-                    .ok_or_else(|| format!("no trash item {id}"))?;
-                let name = trash[at].1.clone();
-                // TrashRestore takes a path, and brings back the newest there.
-                if trash.iter().rposition(|t| t.1 == name) != Some(at) {
-                    return Err(format!("a later {name} is in the trash"));
-                }
-                if files.contains_key(&name) {
-                    return Err(format!("{name} is there already"));
-                }
-                check(&trash[at].2)?;
-                let (_, name, text, _) = trash.remove(at);
-                files.insert(name, text);
-                Ok(None)
-            }
-        }
-    }
 }
 
 impl Host for FakeHost {
@@ -659,6 +607,23 @@ impl Host for FakeHost {
     fn keep_write(&self, text: &str) -> Result<(), String> {
         *self.keep_file.borrow_mut() = Some(String::from(text));
         Ok(())
+    }
+
+    fn agents_read(&self) -> Result<Option<String>, String> {
+        self.state_read("agents_read", &self.agents_file)
+    }
+
+    fn agents_write(&self, text: &str) -> Result<(), String> {
+        if self.agents_write_fails.get() {
+            return Err(String::from("the disk is full"));
+        }
+        *self.agents_file.borrow_mut() = Some(String::from(text));
+        Ok(())
+    }
+
+    fn agents_set_aside(&self, text: &str) -> Result<String, String> {
+        *self.agents_aside.borrow_mut() = Some(String::from(text));
+        Ok(String::from("agents.refused"))
     }
 
     fn keep_running(&self, app: &str, on: bool) -> Result<(), String> {

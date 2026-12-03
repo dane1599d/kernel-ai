@@ -27,6 +27,10 @@ pub const RULES: &str = "rules";
 pub const STANDING: &str = "standing";
 /// The apps kept running, never napped (`kai-keep 1`, P4).
 pub const KEEP: &str = "keep";
+/// The next packaged agent's badge (`kai-agents 1`, agents plan P4a), and
+/// where one refused at start is kept.
+pub const AGENTS: &str = "agents";
+pub const AGENTS_REFUSED: &str = "agents.refused";
 /// The user's appearance (`kai-appearance 1`, P4 task 8).
 pub const APPEARANCE: &str = "appearance";
 /// The rows withheld from apps' effects (`kai-withheld 1`, P4 task 7).

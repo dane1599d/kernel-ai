@@ -24,6 +24,7 @@ extern crate alloc;
 mod abilities;
 mod actions;
 pub mod actlog;
+mod agentbadges;
 mod agentconsent;
 mod agentcore;
 mod agentmem;
@@ -535,6 +536,7 @@ impl Shell {
         .with_saved_standing()
         .with_saved_keep()
         .with_saved_withheld()
+        .with_saved_badges()
     }
 
     /// What the script the last line ran printed, then its error if it failed;
