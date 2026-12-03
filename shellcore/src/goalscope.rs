@@ -105,22 +105,21 @@ pub(crate) fn starts_order(word: &str) -> bool {
         .any(|cue| !cue.contains(' ') && plain(cue).trim() == word)
 }
 
+/// Whether a goal's scope looks at `row` at all: never a goal row, nor an
+/// agent row (F5: "tokens" and "quota" are a goal's words too, and a goal's
+/// ceiling never holds an agent's quota), nor a shell-owned read.
 fn considered(row: &Action) -> bool {
-    !row.name.starts_with("goal_") && !(row.owner == Owner::Shell && row.facts.read_only)
+    !row.name.starts_with("goal_")
+        && !row.name.starts_with("agent_")
+        && !(row.owner == Owner::Shell && row.facts.read_only)
 }
 
 /// Whether a goal's ceiling may hold `row`: not a shell-owned change (a
-/// permission or a restart), never-tier, a send or an install, nor a row
-/// `agentid::Roster::grant_goal` refuses (a permission, such as an agent's
-/// quota, or a memory write): an ask that named one would waste the
-/// person's yes, since the ceiling is then refused whole.
+/// permission or a restart), never-tier, a send or an install.
 fn may_hold(row: &Action) -> bool {
-    use agentid::goalgrant::{MEMORY_ROWS, PERMISSION_ROWS};
     row.owner != Owner::Shell
         && agentabi::derive(row) != Tier::Never
         && !agentid::goalgrant::sends_or_installs(row)
-        && !PERMISSION_ROWS.contains(&row.name)
-        && !MEMORY_ROWS.contains(&row.name)
         && !reaches_past_folders(row)
 }
 
