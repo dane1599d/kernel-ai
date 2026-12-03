@@ -249,8 +249,14 @@ fn ops_of(
             ));
         }
         Widget::Tabs { labels, selected } => {
-            let mut x = r.x;
-            for (i, (l, w)) in labels.iter().zip(layout::tab_widths(m, labels)).enumerate() {
+            let widths = layout::tab_widths(m, labels);
+            // A bar wider than its place scrolls to keep the selected tab whole.
+            let mut x = r.x - layout::tab_offset(&widths, *selected as usize, r.w);
+            let scrolled = x != r.x || widths.iter().sum::<i32>() > r.w;
+            if scrolled {
+                ops.push(Op::PushClip(Rect::new(r.x, r.y, r.w, TAB_H)));
+            }
+            for (i, (l, w)) in labels.iter().zip(widths).enumerate() {
                 let tab = Rect::new(x, r.y, w, TAB_H);
                 let on = i as u32 == *selected;
                 let token = if on { Token::Text } else { Token::Muted };
@@ -269,6 +275,9 @@ fn ops_of(
                     ));
                 }
                 x += w;
+            }
+            if scrolled {
+                ops.push(Op::PopClip);
             }
             ops.push(fill(
                 Rect::new(r.x, r.y + TAB_H - 1, r.w, 1),

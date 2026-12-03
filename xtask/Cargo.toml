@@ -20,6 +20,7 @@ deskcore = { path = "../deskcore", features = ["mock"] }
 deskgeom = { path = "../deskgeom" }
 gguf = { path = "../gguf" }
 infer = { path = "../infer" }
+semindex = { path = "../semindex" }
 diskmap = { path = "../diskmap" }
 kaifs = { path = "../kaifs" }
 installer = { path = "../installer" }

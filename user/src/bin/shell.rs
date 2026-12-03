@@ -427,7 +427,12 @@ fn ask_app_once(app: &str, request: &str) -> Result<String, String> {
 
 /// Sends `request` to the supervisor over the route; its answer.
 fn ask_supervisor(request: &str) -> Result<String, String> {
-    let mut reply = vec![0u8; 2048];
+    ask_supervisor_up_to(request, 2048)
+}
+
+/// [`ask_supervisor`], for an answer of up to `cap` bytes.
+fn ask_supervisor_up_to(request: &str, cap: usize) -> Result<String, String> {
+    let mut reply = vec![0u8; cap];
     let len = sys::call_route(
         supervisor(),
         request.as_bytes(),

@@ -91,6 +91,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::MemRemember
             | SelfTest::MemSettings
             | SelfTest::GoalCheckin
+            | SelfTest::MaintPropose
             | SelfTest::DeskDefault
             | SelfTest::DeskNoMemory
             | SelfTest::DeskWarming
@@ -259,7 +260,8 @@ pub fn plan(test: SelfTest) -> Option<String> {
             SelfTest::AppNotes { .. }
             | SelfTest::GoalRun
             | SelfTest::MemRemember
-            | SelfTest::GoalCheckin => {
+            | SelfTest::GoalCheckin
+            | SelfTest::MaintPropose => {
                 plan.push('\n');
                 plan.push_str(crate::agent_desk_tests::DESK);
                 kabi::plan::SHELL_DESK_FILES
@@ -493,6 +495,11 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
     if matches!(test, SelfTest::GoalRun | SelfTest::GoalCheckin) {
         plan.push('\n');
         plan.push_str(crate::goal_tests::APPS);
+    }
+    // `crasher`, which the supervisor restarts, and `maint`, after the shell.
+    if test == SelfTest::MaintPropose {
+        plan.push('\n');
+        plan.push_str(crate::maint_tests::APPS);
     }
     if test == SelfTest::AppSettings {
         plan.push('\n');

@@ -21,8 +21,9 @@
 //!
 //! A forget, an edit, or the undo of a remember empties llm's conversation,
 //! so words the model echoed from State do not outlive the memory there.
-//! An agent's step reaches none of the rows: memories are the person's until
-//! agent manifests carry `memory write` (P3).
+//! An agent's step reaches the rows only as a packaged agent whose manifest
+//! has a `memory` line, in its own scope (`agentmem`, row P3); every other
+//! agent's is refused ([`PERSON_ONLY`]).
 
 use crate::actions::How;
 use crate::actlog::Change;
@@ -159,15 +160,15 @@ impl Shell {
         values: &[(&'static str, String)],
         decision: Decision,
     ) -> Reply {
-        if self.agent_acting().is_some() {
-            return Reply::err(PERSON_ONLY);
+        if let Some(caller) = self.agent_acting().map(|a| a.caller().clone()) {
+            return self.agent_memory_call(id, &caller, row, values, decision);
         }
         let memory = value(values, "id").and_then(|v| v.parse::<u64>().ok());
         let text = value(values, "text").unwrap_or_default();
         match (row, memory) {
-            ("memory_list", _) => self.memory_list(id, None),
+            ("memory_list", _) => self.memory_list_as(id, None, None),
             ("memory_search", _) => {
-                self.memory_list(id, Some(value(values, "query").unwrap_or("")))
+                self.memory_list_as(id, Some(value(values, "query").unwrap_or("")), None)
             }
             ("memory_remember", _) => self.memory_remember(id, request, text, decision),
             ("memory_edit", Some(memory)) => self.memory_edit(id, request, memory, text, decision),
@@ -216,14 +217,31 @@ impl Shell {
         }
     }
 
-    /// Keeps `text`, logged with forgetting it as its undo.
+    /// Keeps `text` for the person, logged with forgetting it as its undo.
     pub(crate) fn memory_kept(&mut self, id: u64, text: &str, how: How) -> Reply {
+        self.memory_kept_in(id, text, kaimem::record::Scope::All, how)
+    }
+
+    /// Keeps `text` in `scope`, written as its owner: the person for `all`,
+    /// else the agent it names, whom the store holds to its own scope.
+    pub(crate) fn memory_kept_in(
+        &mut self,
+        id: u64,
+        text: &str,
+        scope: kaimem::record::Scope,
+        how: How,
+    ) -> Reply {
         let time = self.host.wall_ns();
+        let owner = scope.clone();
+        let who = match &owner {
+            kaimem::record::Scope::All => Who::User,
+            kaimem::record::Scope::Agent(name) => Who::Agent(name),
+        };
         // The store keeps its rules (the same text twice, at most 512); the
         // memory is kept once its own file is written.
         let made = self.memories().and_then(|store| {
             let had = store.list(Who::User).len();
-            let memory = store.remember(Who::User, text, kaimem::record::Scope::All, id, time)?;
+            let memory = store.remember(who, text, scope, id, time)?;
             let new = store.list(Who::User).len() > had;
             let kept = store.get(Who::User, memory).cloned();
             Ok((memory, new, kept))
@@ -313,12 +331,25 @@ impl Shell {
     }
 
     pub(crate) fn memory_edited(&mut self, id: u64, memory: u64, text: &str, how: How) -> Reply {
+        self.memory_edited_as(id, memory, text, how, Who::User)
+    }
+
+    /// [`Shell::memory_edited`] written as `who`, whom the store holds to
+    /// the memories it may write.
+    pub(crate) fn memory_edited_as(
+        &mut self,
+        id: u64,
+        memory: u64,
+        text: &str,
+        how: How,
+        who: Who,
+    ) -> Reply {
         let time = self.host.wall_ns();
         // The store checks the words; the next version is written and the
         // one before goes to the trash, which keeps it for the undo, in one
         // change.
         let edited = self.memories().and_then(|store| {
-            store.edit(Who::User, memory, text, time)?;
+            store.edit(who, memory, text, time)?;
             store
                 .get(Who::User, memory)
                 .cloned()
@@ -332,7 +363,10 @@ impl Shell {
             Ok(trash) => trash,
             Err(why) => return Reply::err(format!("Not changed: {why}")),
         };
-        self.forget_conversation();
+        // Only the person's words reach llm's conversation (`kaimem::prompt`).
+        if edited.scope == kaimem::record::Scope::All {
+            self.forget_conversation();
+        }
         let change = Change {
             action: String::from("memory_edit"),
             owner: String::from("memory"),
@@ -394,6 +428,14 @@ impl Shell {
         // undo for 10 minutes; then the sweep drops them for good.
         let mut forgot = Vec::new();
         let mut stayed: Vec<String> = Vec::new();
+        // Only the person's words reach llm's conversation: an agent's own
+        // forget leaves it be. One the store left out counts as the person's.
+        let persons = memories.iter().any(|&memory| {
+            self.memories()
+                .ok()
+                .and_then(|store| store.get(Who::User, memory))
+                .is_none_or(|kept| kept.scope == kaimem::record::Scope::All)
+        });
         for &memory in memories {
             match self.trash_memory(memory) {
                 Ok(trash) => forgot.push((memory, trash)),
@@ -403,7 +445,7 @@ impl Shell {
                 }
             }
         }
-        if !forgot.is_empty() {
+        if !forgot.is_empty() && persons {
             self.forget_conversation();
         }
         let changes: Vec<Change> = forgot

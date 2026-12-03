@@ -4,6 +4,8 @@
 //! the rest of the panel's requests they come from the shell alone, as text:
 //!
 //! - `panel goal <text>` → `ok`: one line for the history, as code's note;
+//! - `panel agent-line <name> <text>` → `ok`: one line from the agent `name`, for
+//!   the history, shown with its name (`maint`'s proposals);
 //! - `panel agents <name>=<state> ...` → `ok`: every agent that shows, at most
 //!   [`MAX_AGENTS`]; `panel agents -` is none.
 
@@ -13,6 +15,7 @@ use alloc::vec::Vec;
 
 const GOAL: &str = "panel goal ";
 const AGENTS: &str = "panel agents ";
+const LINE: &str = "panel agent-line ";
 /// The most agents the header names.
 pub const MAX_AGENTS: usize = 4;
 /// The longest agent name the header shows.
@@ -59,6 +62,27 @@ pub fn parse_goal(request: &str) -> Option<&str> {
     request
         .strip_prefix(GOAL)
         .filter(|text| !text.trim().is_empty() && text.len() <= MAX_SAID)
+}
+
+/// An agent's line for the history, as its request: cut to [`MAX_SAID`] at a
+/// character. `None` for a name the header would not show.
+pub fn encode_line(name: &str, text: &str) -> Option<String> {
+    if !name_ok(name) {
+        return None;
+    }
+    let mut end = text.len().min(MAX_SAID);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(alloc::format!("{LINE}{name} {}", &text[..end]))
+}
+
+/// The agent and the text an [`encode_line`] request carries; `None` for
+/// anything else, for a name that is not an agent's, an empty line and one over
+/// [`MAX_SAID`].
+pub fn parse_line(request: &str) -> Option<(&str, &str)> {
+    let (name, text) = request.strip_prefix(LINE)?.split_once(' ')?;
+    (name_ok(name) && !text.trim().is_empty() && text.len() <= MAX_SAID).then_some((name, text))
 }
 
 /// The agents that show, as a request.
@@ -120,6 +144,27 @@ mod tests {
         assert_eq!(parse_goal("panel note x"), None);
         let over = alloc::format!("{GOAL}{}", "x".repeat(MAX_SAID + 1));
         assert_eq!(parse_goal(&over), None);
+    }
+
+    #[test]
+    fn an_agents_line_carries_its_name_and_a_stranger_is_refused() {
+        let text = encode_line("maint", "crasher restarted 3 times. See with ps?").unwrap();
+        assert_eq!(
+            parse_line(&text),
+            Some(("maint", "crasher restarted 3 times. See with ps?"))
+        );
+        assert_eq!(encode_line("Maint", "x"), None);
+        for bad in [
+            "panel agent-line maint",
+            "panel agent-line maint ",
+            "panel agent-line MAINT x",
+            "panel agent-line  x",
+            "panel goal x",
+        ] {
+            assert_eq!(parse_line(bad), None, "{bad:?}");
+        }
+        let over = alloc::format!("{LINE}maint {}", "x".repeat(MAX_SAID + 1));
+        assert_eq!(parse_line(&over), None);
     }
 
     #[test]
