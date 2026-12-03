@@ -652,6 +652,7 @@ fn an_ask_names_its_most_tokens() {
         "agent-start ask max=0 x",
         "agent-start ask max=x y",
         "agent-start ask max=+3 y",
+        "agent-start ask max=16",
     ] {
         assert!(parse(bad).is_err(), "{bad}");
     }
@@ -659,4 +660,16 @@ fn an_ask_names_its_most_tokens() {
     let reply = start(&mut jobs, GOALS, "agent-start ask max=16 how tidy?");
     let job = jobs.job(ticket(&reply)).unwrap();
     assert_eq!((job.max, job.request.as_str()), (Some(16), "how tidy?"));
+}
+
+/// rc47: an ask's answer stops at `max` tokens, not `max + 1`: the engine has
+/// added the token when its step comes.
+#[test]
+fn an_answer_stops_at_its_max_tokens() {
+    for max in [1u32, 16] {
+        let max_ = max as usize;
+        assert!(!answer_full(max_ - 1, Some(max)), "{max}");
+        assert!(answer_full(max_, Some(max)), "{max}");
+    }
+    assert!(!answer_full(10_000, None));
 }
