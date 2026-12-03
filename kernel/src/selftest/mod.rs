@@ -307,6 +307,10 @@ pub enum SelfTest {
     /// `goal-checkin` (G3): a goal with a minute to its deadline waits for the
     /// person, and at 75% of the time the panel posts its check-in line.
     GoalCheckin,
+    /// `goal-set` (G2): a goal its steps stopped resumes on a card that names
+    /// its own first budget, whose Allow runs one `goal_extend`; one its deadline
+    /// stopped points to `goal_extend(id, by=…)`.
+    GoalSet,
     /// `maint-propose` (X1): a service in a crash loop gets one proposal from
     /// the `maint` agent, and nothing is changed.
     MaintPropose,

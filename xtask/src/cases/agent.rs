@@ -461,6 +461,34 @@ pub(super) const CASES: &[TestCase] = &[
         min_timeout: Some(Duration::from_secs(300)),
         ..case("goal-checkin", "test=goal-checkin")
     },
+    // G2: resume after a stop (`kernel/src/goal_tests.rs`, `set`). Goal 1, set
+    // for one step, stops on its steps; its resume asks with its own first
+    // budget, and y runs one goal_extend, so it takes exactly one step more.
+    // Goal 2, set for 500 steps by a minute from now, stops at its deadline;
+    // its resume asks nothing and points to goal_extend(2, by=…).
+    TestCase {
+        expect: &[
+            "goal-set: made notes/q3/a.txt",
+            "up; goals agent",
+            "goal-set: y set goal 1, for one step",
+            "goal-set: y set goal 2, for 500 steps by a minute from now",
+            "goals: goal 1 step 1 ran",
+            "goals: goal 1 stopped (paused-steps)",
+            "goal-set: goal 1 stopped on its steps",
+            "goal-set: the resume asks to add goal 1's first budget with goal_extend(1)",
+            "goals: goal 1 step 2 ran",
+            "goal-set: y gave goal 1 one step more, 2 in all, and it went on",
+            "goals: goal 2 stopped (paused-deadline",
+            "goal-set: goal 2 stopped at its deadline",
+            "goal-set: resume goal 2 answered \"err Goal 2 is stopped: deadline",
+            "goal-set: a steps stop resumed on one card with the goal's own budget, and a deadline stop pointed to goal_extend by",
+        ],
+        forbid: GOAL_SET_FORBID,
+        data: Some(DATA),
+        memory_mib: Some(KEEP_RUNNING_MIB),
+        min_timeout: Some(Duration::from_secs(420)),
+        ..case("goal-set", "test=goal-set")
+    },
     // X1: the `maint` agent (`kernel/src/maint_tests.rs`). `crasher` is a
     // supervised service that faults every 1.5 s under the default restart policy
     // (its backoff grows to 1.6 s); `maint` reads the supervisor's records through
@@ -534,6 +562,25 @@ const CHECKIN_FORBID: &[&str] = &[
     "goals: goal 1 step 3 ran",
     "the panel's line was not posted",
     "the panel was not given",
+];
+
+/// [`super::FORBID`], what goes wrong for a goal, and a third step of goal 1:
+/// the resume's one yes gives it one step more, never two.
+const GOAL_SET_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    super::ROOM_WARNING,
+    "goals: goal 1 failed",
+    "goals: goal 2 failed",
+    "the person said no",
+    "goals: the shell's queue:",
+    "not planned:",
+    "goals: report ",
+    "goals: goal 1 step 3 ran",
+    "goals: goal 3",
 ];
 
 /// [`super::FORBID`], and what the goals agent says when a goal or a step
