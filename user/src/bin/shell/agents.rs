@@ -100,11 +100,12 @@ fn install(shell: &mut Shell, files: &files::Files, path: &str) -> Result<String
     };
     let name = checked.manifest.id.clone();
     let text = checked.manifest.format();
-    let id = match shell.roster_mut().install(checked.manifest) {
+    // Its badge's successor saved first (P4a): a restarted shell mints past it.
+    let id = match shell.install_agent(checked.manifest) {
         Ok(id) => id,
         Err(why) => {
             files::close(file);
-            return Err(format!("the roster: {why}"));
+            return Err(why);
         }
     };
     let badge = u64::from(id.badge());

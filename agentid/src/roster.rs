@@ -27,6 +27,8 @@ use kaiagent::{Budgets, Manifest};
 
 /// The most packaged agents installed at once.
 pub const MAX_PACKAGED: usize = 32;
+/// The first badge a packaged agent can have: the one after the built-ins'.
+pub const FIRST_PACKAGED: u32 = Builtin::ALL.len() as u32 + 1;
 
 /// The next roster's serial: a caller made by one roster is not live on another.
 static NEXT_SERIAL: AtomicU32 = AtomicU32::new(1);
@@ -236,7 +238,7 @@ impl Roster {
         Self {
             serial: NEXT_SERIAL.fetch_add(1, Ordering::Relaxed),
             agents,
-            next: Builtin::ALL.len() as u32 + 1,
+            next: FIRST_PACKAGED,
             goal_grants: alloc::collections::BTreeMap::new(),
             goal_folders: alloc::collections::BTreeMap::new(),
         }
@@ -283,6 +285,18 @@ impl Roster {
             && self
                 .get(caller.id)
                 .is_some_and(|agent| agent.name == caller.name)
+    }
+
+    /// The badge [`Roster::install`] mints next.
+    pub fn next_badge(&self) -> u32 {
+        self.next
+    }
+
+    /// Mints from `next` on, a badge an earlier roster saved before it minted
+    /// ([`crate::badgefile`]), so a shell that restarted hands out no badge
+    /// twice. Never goes back.
+    pub fn resume_at(&mut self, next: u32) {
+        self.next = self.next.max(next);
     }
 
     /// Installs `manifest`'s agent under a new badge.

@@ -506,6 +506,19 @@ pub trait Host {
     fn keep_write(&self, _text: &str) -> Result<(), String> {
         Err(String::from("there is no /system/state here"))
     }
+    /// The next packaged agent's badge as `/system/state/agents` holds it
+    /// (`kai-agents 1`): `None` with no file, and why not when it could not be read.
+    fn agents_read(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    /// Writes the agents file, before the badge before its next is minted.
+    fn agents_write(&self, _text: &str) -> Result<(), String> {
+        Err(String::from("there is no /system/state here"))
+    }
+    /// Keeps an agents file refused at start as `agents.refused`: that name.
+    fn agents_set_aside(&self, _text: &str) -> Result<String, String> {
+        Err(String::from("there is no /system/state here"))
+    }
     /// `keep <app> on|off` to the supervisor: app `app` naps or is kept running.
     fn keep_running(&self, _app: &str, _on: bool) -> Result<(), String> {
         Err(String::from("apps cannot be kept running here"))

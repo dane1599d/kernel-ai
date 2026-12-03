@@ -26,7 +26,8 @@ mod memory;
 mod state;
 use find::find;
 pub use state::{
-    APPEARANCE, KEEP, LOG, NETGRANTS, QUOTAS, RESTART, RULES, STANDING, State, WITHHELD,
+    AGENTS, AGENTS_REFUSED, APPEARANCE, KEEP, LOG, NETGRANTS, QUOTAS, RESTART, RULES, STANDING,
+    State, WITHHELD,
 };
 
 const CALL_MS: u64 = 10_000;

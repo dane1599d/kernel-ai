@@ -619,6 +619,23 @@ impl Host for FakeHost {
         Ok(())
     }
 
+    fn agents_read(&self) -> Result<Option<String>, String> {
+        self.state_read("agents_read", &self.agents_file)
+    }
+
+    fn agents_write(&self, text: &str) -> Result<(), String> {
+        if self.agents_write_fails.get() {
+            return Err(String::from("the disk is full"));
+        }
+        *self.agents_file.borrow_mut() = Some(String::from(text));
+        Ok(())
+    }
+
+    fn agents_set_aside(&self, text: &str) -> Result<String, String> {
+        *self.agents_aside.borrow_mut() = Some(String::from(text));
+        Ok(String::from("agents.refused"))
+    }
+
     fn keep_running(&self, app: &str, on: bool) -> Result<(), String> {
         if self.keep_fails.get() > 0 {
             self.keep_fails.set(self.keep_fails.get() - 1);

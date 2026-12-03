@@ -17,6 +17,7 @@ const TRIAL_REPORT: &str = "init, started, a key and a click ran; 1 window";
 
 mod act;
 mod actions;
+mod agentbadges;
 mod agentconsent;
 mod agentmem;
 mod agentstep;
@@ -160,6 +161,10 @@ struct FakeHost {
     pub(crate) quotas_file: RefCell<Option<String>>,
     pub(crate) quotas_write_fails: Cell<bool>,
     pub(crate) quotas_read_fails: Cell<bool>,
+    /// `/system/state/agents`, the copy set aside, and whether a write fails.
+    agents_file: RefCell<Option<String>>,
+    agents_aside: RefCell<Option<String>>,
+    agents_write_fails: Cell<bool>,
     /// How many `keep` requests the supervisor refuses next, as one for an app
     /// not serving yet.
     keep_fails: Cell<u32>,
@@ -457,6 +462,9 @@ impl FakeHost {
             quotas_file: RefCell::new(None),
             quotas_write_fails: Cell::new(false),
             quotas_read_fails: Cell::new(false),
+            agents_file: RefCell::new(None),
+            agents_aside: RefCell::new(None),
+            agents_write_fails: Cell::new(false),
             keep_fails: Cell::new(0),
             keep_refusal: RefCell::new(None),
             restart_file: RefCell::new(None),
