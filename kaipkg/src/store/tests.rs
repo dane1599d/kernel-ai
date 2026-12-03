@@ -100,7 +100,7 @@ fn an_entry_longer_than_a_package_may_be_is_refused_before_any_piece_is_fetched(
     };
     let mut source = Endless(0);
     let entry = too_big();
-    let result = Store::default().fetch(&mut cx, &mut source, &entry);
+    let result = Store::default().fetch(&mut cx, &mut source, &entry, false);
     assert_eq!(result, Err(Error::Refused(Refused::BadHash("big".into()))));
     assert_eq!(source.0, 0, "nothing was fetched");
     assert!(vol.files().is_empty(), "and no partial was kept");

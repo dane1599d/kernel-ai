@@ -39,8 +39,9 @@ use alloc::vec::Vec;
 use kabi::handle::{Handle, Kind};
 use kaiagent::package::Checked;
 use kaipkg::fsvol::FsVolume;
+use kaipkg::header::{Header, Kind as PackageKind};
 use kaipkg::index::Index;
-use kaipkg::resolve::{Entry, Want};
+use kaipkg::resolve::Entry;
 use kaipkg::store::{self, Ctx, Store, Volume};
 use user::{println, sys};
 
@@ -98,8 +99,13 @@ pub(crate) fn install_signed(vol: &mut Vol, rest: &str) -> Result<String, String
         .ok_or("agent-install takes sha256=<64 hex digits>")?;
     let text = format!("{} {name} {badge}", supervise::InstalledAgent::VERB);
     let agent = supervise::InstalledAgent::parse(&text).ok_or("agent-install takes badge=<n>")?;
-    if installed(vol, name)?.is_some() {
+    if stored(vol, name)?.is_some() {
         return Err(format!("{name} is installed already"));
+    }
+    // Only what the image offers, which passed `offer`'s checks: not another
+    // version of it, nor one whose index grant is not its count of actions.
+    if offered(name)? != sha {
+        return Err(format!("the image offers {name} at another sha256"));
     }
     let (entry, bytes) = kaipkg::image::fetch(&mut BootRepo, name, &sha)?;
     check(&bytes, name)?;
@@ -117,26 +123,21 @@ pub(crate) fn install_signed(vol: &mut Vol, rest: &str) -> Result<String, String
         bytes: &bytes,
         pieces: 0,
     };
-    let want = [Want { name, range: None }];
     let n = store
-        .install(
-            &mut cx,
-            &mut source,
-            &[entry],
-            kaipkg::PROVIDED,
-            &want,
-            false,
-        )
+        .install_agent(&mut cx, &mut source, entry, kaipkg::PROVIDED)
         .map_err(|why| format!("{name} is not installed: {why:?}"))?;
     match run(&agent, &bytes) {
         Ok(label) => Ok(format!("ok {name} generation {n} from {parent} as {label}")),
-        // Nothing runs it: the generation that holds it goes too.
+        // Not run: the generation that holds it goes too, and a run the
+        // supervisor recorded though its answer never came is withdrawn.
         Err(why) => {
-            let back = store.rollback(&mut cx, parent);
-            let back = back.map_or_else(
-                |e| format!("not switched back: {e:?}"),
-                |m| format!("generation {m} puts {parent}'s packages back"),
-            );
+            let back = match store.rollback(&mut cx, parent) {
+                Ok(m) => format!(
+                    "generation {m} puts {parent}'s packages back; {}",
+                    ended(super::super::withdraw_apps(cx.vol, n, m))
+                ),
+                Err(e) => format!("not switched back: {e:?}"),
+            };
             Err(format!("{name} did not run ({why}); {back}"))
         }
     }
@@ -144,7 +145,9 @@ pub(crate) fn install_signed(vol: &mut Vol, rest: &str) -> Result<String, String
 
 /// `agent-remove <name>`.
 pub(crate) fn remove(vol: &mut Vol, name: &str) -> Result<String, String> {
-    if installed(vol, name)?.is_none() {
+    // By its header's kind, not the full check: an agent a newer check
+    // refuses can still be removed.
+    if !stored(vol, name)?.is_some_and(|object| is_agent(&object)) {
         return Err(format!("{name} is not an installed agent"));
     }
     let store = Store::default();
@@ -160,12 +163,18 @@ pub(crate) fn remove(vol: &mut Vol, name: &str) -> Result<String, String> {
     let n = store
         .remove(&mut cx, &[], kaipkg::PROVIDED, &[], name)
         .map_err(|why| format!("{name} is not removed: {why:?}"))?;
-    let ended = super::super::withdraw_apps(cx.vol, parent, n)?;
-    let ended = match ended.is_empty() {
-        true => String::from("nothing was running"),
-        false => format!("withdrawn: {}", ended.join(", ")),
-    };
+    // The switch is made: what could not be withdrawn is said, not an error.
+    let ended = ended(super::super::withdraw_apps(cx.vol, parent, n));
     Ok(format!("ok generation {n} from {parent}; {ended}"))
+}
+
+/// What a withdraw ended, or why it could not, in words.
+fn ended(withdrawn: Result<Vec<String>, String>) -> String {
+    match withdrawn {
+        Ok(ended) if ended.is_empty() => String::from("nothing was running"),
+        Ok(ended) => format!("withdrawn: {}", ended.join(", ")),
+        Err(why) => format!("not withdrawn: {why}"),
+    }
 }
 
 /// `agent-run <name> badge=<n>`.
@@ -193,7 +202,8 @@ pub(crate) fn service(
     let object = vol
         .read(&store::object_path(sha))?
         .ok_or_else(|| format!("{name}'s object is not in the store"))?;
-    if kaiagent::package::check(&object).is_err() {
+    // By its header's kind: an agent a newer check refuses still ends.
+    if !is_agent(&object) {
         return Ok(None);
     }
     Ok(component(&object).map(|bytes| (name.to_string(), bytes.to_vec())))
@@ -243,8 +253,8 @@ fn check(package: &[u8], name: &str) -> Result<Checked, String> {
     Ok(checked)
 }
 
-/// Agent `name`'s object, if the current generation installs it as one.
-fn installed(vol: &mut dyn Volume, name: &str) -> Result<Option<Vec<u8>>, String> {
+/// Package `name`'s object, if the current generation installs it.
+fn stored(vol: &mut dyn Volume, name: &str) -> Result<Option<Vec<u8>>, String> {
     let current = store::current(vol)?;
     let Some(package) = store::generation(vol, current)?
         .packages
@@ -256,6 +266,24 @@ fn installed(vol: &mut dyn Volume, name: &str) -> Result<Option<Vec<u8>>, String
     let object = vol
         .read(&store::object_path(&package.sha))?
         .ok_or_else(|| format!("{name}'s object is not in the store"))?;
+    Ok(Some(object))
+}
+
+/// Whether `object`'s own header says `kind agent`.
+fn is_agent(object: &[u8]) -> bool {
+    let header = kaipkg::bundle::files(object).ok().and_then(|files| {
+        let text = core::str::from_utf8(files.first()?.1).ok()?;
+        Header::parse_with(text, true).ok()
+    });
+    header.is_some_and(|h| h.kind == PackageKind::Agent)
+}
+
+/// Agent `name`'s object, if the current generation installs it as one that
+/// checks as an agent package now.
+fn installed(vol: &mut dyn Volume, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some(object) = stored(vol, name)? else {
+        return Ok(None);
+    };
     match kaiagent::package::check(&object) {
         Ok(_) => Ok(Some(object)),
         Err(_) => Err(format!("{name} is installed, and not as an agent")),
@@ -274,9 +302,9 @@ fn offered(name: &str) -> Result<kaipkg::Sha, String> {
 }
 
 /// Whether the supervisor would run agent `name` from a package: its plan
-/// line says `start=pkg agent=pkg`.
+/// line says `start=pkg agent=pkg` (`may-run-agent`).
 fn may_run(name: &str) -> Result<bool, String> {
-    let ask = supervise::encode_may_run(name);
+    let ask = supervise::encode_may_run_agent(name);
     let mut reply = [0u8; 256];
     let len = sys::call_route(supervisor(), ask.as_bytes(), &mut reply, CALL_MS)
         .map_err(|e| format!("the supervisor did not answer {name}'s may-run: {e:?}"))?;

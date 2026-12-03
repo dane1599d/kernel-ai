@@ -255,15 +255,16 @@ fn names_entry(h: &Header, entry: &Entry) -> bool {
     h.name == entry.name && h.version == entry.version && h.depends == entry.depends
 }
 
-fn object_header(bytes: &[u8]) -> Result<Header, String> {
+/// `bytes`' header; one of `kind agent` only when `agents` says so: what is
+/// stored already, and [`Store::install_agent`]'s fetch, never another fetch.
+fn object_header(bytes: &[u8], agents: bool) -> Result<Header, String> {
     let files = bundle::files(bytes)?;
     let (_, header) = files
         .first()
         .filter(|(p, _)| *p == HEADER)
         .ok_or("no header")?;
     let header = core::str::from_utf8(header).map_err(|_| "a header is not text")?;
-    // An agent's too: only `pkg`'s agent path, which checks it as one, adds it.
-    Header::parse_with(header, true)
+    Header::parse_with(header, agents)
 }
 
 /// An entry for each package of `installed` whose object `index` does not
@@ -290,7 +291,7 @@ fn stored_entries(
             version: p.version,
             sha: p.sha,
             size: bytes.len() as u64,
-            depends: object_header(&bytes)?.depends,
+            depends: object_header(&bytes, true)?.depends,
             grants: p.grants.clone(),
             effects: Vec::new(),
             yanked: false,
@@ -335,7 +336,7 @@ impl Store {
             return Ok(false);
         }
         for (entry, bytes) in image {
-            self.fetch(cx, &mut Local(bytes), entry)?;
+            self.fetch(cx, &mut Local(bytes), entry, false)?;
         }
         let packages = image
             .iter()
@@ -385,14 +386,20 @@ impl Store {
 
     /// Fetches `entry`'s object unless it is stored: piece by piece into
     /// `.partial` (resuming what is there), then checked and renamed in.
-    fn fetch(&self, cx: &mut Ctx<'_>, source: &mut dyn Source, entry: &Entry) -> Result<(), Error> {
+    fn fetch(
+        &self,
+        cx: &mut Ctx<'_>,
+        source: &mut dyn Source,
+        entry: &Entry,
+        agents: bool,
+    ) -> Result<(), Error> {
         if present(cx.vol, &entry.sha)? {
             // Already here, and checked when it came; but this entry must say
             // what the object's header says (an entry for 1.0.1 with the 1.0.0
             // object's hash would record the wrong version), and its effects
             // are what the card showed, so they must be the object's too.
             let object = cx.vol.read(&object_path(&entry.sha))?.unwrap_or_default();
-            let header = object_header(&object);
+            let header = object_header(&object, agents);
             if !header.as_ref().is_ok_and(|h| names_entry(h, entry)) {
                 return refuse(Refused::HeaderDiffers(entry.name.clone()));
             }
@@ -423,7 +430,7 @@ impl Store {
         let why = if got.len() as u64 != entry.size || sha256(&got) != entry.sha {
             Some(Refused::BadHash(entry.name.clone()))
         } else {
-            match object_header(&got) {
+            match object_header(&got, agents) {
                 Ok(h) if names_entry(&h, entry) => {
                     if effects::check(&h, &got, &entry.effects).is_err() {
                         Some(Refused::EffectsDiffer(entry.name.clone()))
@@ -457,6 +464,39 @@ impl Store {
         provided: &[(&str, Version)],
         wants: &[Want<'_>],
         force: bool,
+    ) -> Result<u64, Error> {
+        self.install_kinds(cx, source, index, provided, wants, force, false)
+    }
+
+    /// Installs agent package `entry` alone, as [`Store::install`] would,
+    /// its object's `kind agent` header taken: `pkg`'s agent path only, which
+    /// has checked the bytes as an agent's (`kaiagent::package::check`). Every
+    /// other fetch refuses an agent's header (P4b's review, r237).
+    pub fn install_agent(
+        &self,
+        cx: &mut Ctx<'_>,
+        source: &mut dyn Source,
+        entry: Entry,
+        provided: &[(&str, Version)],
+    ) -> Result<u64, Error> {
+        let name = entry.name.clone();
+        let want = [Want {
+            name: &name,
+            range: None,
+        }];
+        self.install_kinds(cx, source, &[entry], provided, &want, false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_kinds(
+        &self,
+        cx: &mut Ctx<'_>,
+        source: &mut dyn Source,
+        index: &[Entry],
+        provided: &[(&str, Version)],
+        wants: &[Want<'_>],
+        force: bool,
+        agents: bool,
     ) -> Result<u64, Error> {
         let cur = current(cx.vol)?;
         let now = generation(cx.vol, cur)?;
@@ -496,7 +536,7 @@ impl Store {
             return refuse(Refused::Failed(p.name.clone()));
         }
         for entry in picks.iter().filter_map(|p| p.entry.as_ref()) {
-            self.fetch(cx, source, entry)?;
+            self.fetch(cx, source, entry, agents)?;
         }
         let packages = picks
             .into_iter()
@@ -689,7 +729,7 @@ pub fn check(vol: &mut dyn Volume, store: &Store, now: Time) -> Result<Summary, 
         let bytes = vol
             .read(&object_path(&p.sha))?
             .ok_or_else(|| alloc::format!("current {cur} names {}, which is not stored", p.name))?;
-        let header = object_header(&bytes)?;
+        let header = object_header(&bytes, true)?;
         for d in header
             .depends
             .iter()

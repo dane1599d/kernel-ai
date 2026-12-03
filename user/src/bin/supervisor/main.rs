@@ -258,6 +258,12 @@ fn handle(services: &mut [Service], text: &str, caller: u64) -> String {
             Err(why) => String::from(why),
         };
     }
+    if let Some(name) = supervise::parse_may_run_agent(text) {
+        let held: Vec<(&ServiceSpec, Option<u64>)> =
+            services.iter().map(|s| (&s.spec, s.pid)).collect();
+        let answer = supervise::may_run_agent(name, &held, caller);
+        return String::from(answer.map_or_else(|why| why, |()| "ok"));
+    }
     if let Some(run) = supervise::Run::parse(text) {
         return pkg::run_package(services, run, caller);
     }

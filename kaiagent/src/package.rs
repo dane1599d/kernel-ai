@@ -8,9 +8,11 @@
 //! each valid on their own, and the manifest's `id` is the header's `name`: the
 //! package that is installed and the agent whose grants are asked for are one.
 //!
-//! The install paths still parse headers with [`kaipkg::header::Header::parse`],
-//! which refuses `kind agent` by name, until `pkg` calls [`check`] (P4): nothing
-//! installs an agent package that has not been through here.
+//! Every install path but one parses headers with
+//! [`kaipkg::header::Header::parse`], which refuses `kind agent` by name. The
+//! one is `pkg`'s agent path (P4b), which calls [`check`] on the bytes first and
+//! then `kaipkg::store::Store::install_agent`: nothing installs an agent package
+//! that has not been through here.
 
 use crate::Manifest;
 use alloc::format;

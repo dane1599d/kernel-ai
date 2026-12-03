@@ -144,8 +144,8 @@ fn another_kind_is_not_an_agent_and_a_format_one_install_still_refuses_agents() 
     assert_eq!(why(&data), "a data package is not an agent");
     let app = package(&header("notes-agent", "app"), &module);
     assert!(check(&app).is_err());
-    // The parse every install path uses names `kind agent` and refuses it, so an
-    // agent package that skips `check` installs nowhere.
+    // The parse every install path but `pkg`'s agent path uses (which runs
+    // `check` first) names `kind agent` and refuses it.
     assert_eq!(
         Header::parse(&header("notes-agent", "agent")).unwrap_err(),
         "kind agent is reserved in format 1 (ADR 0013)"

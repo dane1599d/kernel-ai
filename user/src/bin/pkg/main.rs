@@ -789,7 +789,7 @@ fn app_artifact(
         .first()
         .and_then(|(_, text)| core::str::from_utf8(text).ok())
         .ok_or_else(|| format!("{name}: no header"))?;
-    let header = Header::parse(header)?;
+    let header = Header::parse_with(header, true)?;
     if header.kind != PackageKind::App {
         return Ok(None);
     }
