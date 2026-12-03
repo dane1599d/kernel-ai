@@ -3565,6 +3565,7 @@ dependencies = [
  "rustc-demangle",
  "rustls",
  "sched",
+ "semindex",
  "semver",
  "serde_json",
  "sha2 0.11.1",
