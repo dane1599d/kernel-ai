@@ -11,7 +11,13 @@
 //!   alone (`wasmhost::agent`): no `shell_line`, no window, no lifecycle or UI
 //!   export is called. `run.start` once, then each answer through
 //!   `run.on-event`, each call inside its own transaction so its `kai:app`
-//!   effects are taken.
+//!   effects are taken. `model.tokens-left` reads 0 until llm can be asked
+//!   for an agent's day (P4): the budget itself holds in llm.
+//! - **Which routes.** It does not check its badge or that route 1 is the
+//!   shell, and need not: the kernel stamps the badge only on an
+//!   `agent=pkg` line's `llm` and `shell` routes, `uses=` order gives the
+//!   indexes, and supervise refuses a route to the shell on any other line,
+//!   so an unbadged line has no second route and this mode stops.
 //! - **Where.** `route(0)` is llm and `route(1)` the shell (`uses=llm+shell`),
 //!   picked by `agentwire` from the request's kind. Every effect is an
 //!   `agent-step effect`, so it meets the one door before any tier; a `Notify`
@@ -29,7 +35,7 @@ use wasmhost::agentwire::{self, Route, Started, Stepped, Taken};
 use wasmhost::{CoreInstance, Grants, Limits};
 
 /// The plan word that runs a line's component as an agent.
-pub const WORD: &str = "agent";
+pub const WORD: &str = livecore::settings::AGENT_WORD;
 const CALL_MS: u64 = 10_000;
 /// How long the loop waits when nothing came back.
 const IDLE_MS: u64 = 100;
@@ -97,7 +103,10 @@ pub fn run(args: &str, limits: Limits) -> i32 {
         waiting: VecDeque::new(),
         next_effect: 1,
     };
-    host.call(&mut agent, |a| a.agent_start());
+    // An agent that cannot start is refused, so the supervisor sees it end.
+    if !host.call(&mut agent, |a| a.agent_start()) {
+        return livecore::host::EXIT_REFUSED;
+    }
     loop {
         let moved = host.turn(&mut agent);
         if !moved {
@@ -136,7 +145,7 @@ impl Agent {
         &mut self,
         agent: &mut CoreInstance,
         f: impl FnOnce(&mut CoreInstance) -> Result<(), livecore::Fault>,
-    ) {
+    ) -> bool {
         let inputs = Inputs {
             now_ms: sys::time_ns() / 1_000_000,
             seed: 0,
@@ -147,7 +156,7 @@ impl Agent {
         let txn = agent.finish();
         if let Err(fault) = done {
             println!("comphost: the agent faulted: {}", fault.detail);
-            return;
+            return false;
         }
         for request in agent.take_agent() {
             self.waiting.push_back(Waiting::Request(request));
@@ -166,6 +175,7 @@ impl Agent {
                 )),
             }
         }
+        true
     }
 
     /// Delivers an event on the next turn.
@@ -190,7 +200,7 @@ impl Agent {
             if let Event::EffectDone(ticket, outcome) = &event {
                 println!("comphost: agent effect {ticket}: {outcome:?}");
             }
-            self.call(agent, |a| a.agent_event(event));
+            let _ = self.call(agent, |a| a.agent_event(event));
         }
         moved
     }

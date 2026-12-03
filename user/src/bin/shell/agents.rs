@@ -20,7 +20,7 @@ use crate::files;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fsproto::{How, Reply, Request};
 use kabi::handle::{Handle, Rights};
 use shellcore::Shell;
@@ -37,6 +37,8 @@ const CALL_MS: u64 = 10_000;
 /// llm's pid when it was last told, and when the shell last looked.
 static LLM_PID: AtomicU64 = AtomicU64::new(0);
 static LOOKED_NS: AtomicU64 = AtomicU64::new(0);
+/// Whether an `agent-add` was not taken, and is to be sent again.
+static UNTOLD: AtomicBool = AtomicBool::new(false);
 
 /// Installs the test boot's agent package, if the plan line names one.
 pub fn test_install(shell: &mut Shell, files: &files::Files) {
@@ -51,6 +53,8 @@ pub fn test_install(shell: &mut Shell, files: &files::Files) {
 }
 
 fn install(shell: &mut Shell, files: &files::Files, path: &str) -> Result<String, String> {
+    // The route first: a file opened is closed on every way out.
+    let pkg = crate::pkg_route()?;
     let home = files.home_dir()?;
     let file = files::open(home, path, How::Existing, Rights::READ | Rights::TRANSFER)?;
     let read = read_bytes(file);
@@ -79,10 +83,13 @@ fn install(shell: &mut Shell, files: &files::Files, path: &str) -> Result<String
     };
     let badge = u64::from(id.badge());
     let added = tell_llm(badge, &text);
+    // Not taken (llm busy or restarting): told again until it is.
+    if added != "ok" {
+        UNTOLD.store(true, Ordering::Relaxed);
+    }
     LLM_PID.store(llm_pid().unwrap_or(0), Ordering::Relaxed);
     let request = format!("install-agent {name} badge={badge}");
     let mut reply = [0u8; 256];
-    let pkg = crate::pkg_route()?;
     let sent = sys::call_h(
         pkg,
         request.as_bytes(),
@@ -95,9 +102,16 @@ fn install(shell: &mut Shell, files: &files::Files, path: &str) -> Result<String
         Ok((len, _)) => String::from_utf8_lossy(&reply[..len.min(reply.len())]).into_owned(),
         Err(e) => {
             files::close(file);
-            return Err(format!("pkg did not answer: {e:?}"));
+            format!("err pkg did not answer: {e:?}")
         }
     };
+    // pkg did not run it: no agent is left on the roster for it.
+    if !ran.starts_with("ok ") {
+        if let Err(why) = shell.retire_agent(id) {
+            println!("agent: {name} stays on the roster: {why}");
+        }
+        return Err(format!("pkg did not run {name}: {ran}"));
+    }
     Ok(format!("{name} is badge {badge}; llm: {added}; pkg: {ran}"))
 }
 
@@ -155,18 +169,26 @@ pub fn tell_restarted_llm(shell: &mut Shell) {
         return;
     }
     LOOKED_NS.store(now, Ordering::Relaxed);
+    // No packaged agent: nothing to tell, and no METRICS read.
+    let agents = readds(shell);
+    if agents.is_empty() {
+        return;
+    }
     let Some(pid) = llm_pid() else {
         return;
     };
     let told = LLM_PID.load(Ordering::Relaxed);
-    if told == 0 || pid == told {
+    if pid == told && !UNTOLD.load(Ordering::Relaxed) {
         return;
     }
-    let agents = readds(shell);
+    let mut all = true;
     for (badge, manifest) in &agents {
         let said = tell_llm(*badge, manifest);
-        println!("agent: llm restarted; badge {badge} again: {said}");
+        println!("agent: llm told of badge {badge} again: {said}");
+        all &= said == "ok";
     }
+    // Until llm takes every one, they are told again on a later look.
+    UNTOLD.store(!all, Ordering::Relaxed);
     LLM_PID.store(pid, Ordering::Relaxed);
 }
 
