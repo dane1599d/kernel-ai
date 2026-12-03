@@ -3011,6 +3011,7 @@ dependencies = [
  "goalcore",
  "infer",
  "kabi",
+ "kaiagent",
  "kaibundle",
  "kaifs",
  "kainet",
