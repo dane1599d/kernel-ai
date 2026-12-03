@@ -416,6 +416,13 @@ impl Host for System {
         ask_supervisor_up_to(supervise::RECORDS, kabi::MAX_MESSAGE)
     }
 
+    fn model_health(&self) -> Result<String, String> {
+        let mut reply = vec![0u8; kabi::MAX_MESSAGE];
+        let len = sys::call_route(llm(), b"health", &mut reply, MODEL_HEALTH_MS)
+            .map_err(|error| format!("llm did not answer health: {error:?}"))?;
+        Ok(String::from_utf8_lossy(&reply[..len.min(reply.len())]).into_owned())
+    }
+
     fn services(&self) -> Result<Vec<Service>, String> {
         let text = ask_supervisor(supervise::SERVICES)?;
         let listed = supervise::parse_listing(&text)
