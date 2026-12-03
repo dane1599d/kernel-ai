@@ -41,6 +41,12 @@ pub(crate) struct Badges {
     pub(crate) pending: Option<Vec<Saved>>,
     /// Each live packaged agent's package SHA-256, by badge.
     pub(crate) shas: Vec<(u32, [u8; 32])>,
+    /// Saved agents `pkg` installs that were not given their badge back this
+    /// run, for want of an answer: the file keeps them for the next start,
+    /// and their names stay taken.
+    pub(crate) kept: Vec<Saved>,
+    /// `pkg`'s last refusal to list its agents, audited once.
+    pub(crate) list_refused: Option<String>,
 }
 
 impl Shell {
@@ -98,6 +104,17 @@ impl Shell {
         if self.badges.pending.is_some() {
             return Err(String::from(NOT_YET));
         }
+        // Asked before the file is written: a refusal after it would leave
+        // a file the next start refuses (r238).
+        if let Some(kept) = self.badges.kept.iter().find(|k| k.name == manifest.id) {
+            return Err(format!(
+                "{} is installed and keeps badge {} until the shell restarts",
+                kept.name, kept.badge
+            ));
+        }
+        self.roster
+            .may_install(&manifest)
+            .map_err(|why| format!("the roster: {why}"))?;
         let badge = self.roster.next_badge();
         let after = badge
             .checked_add(1)
@@ -142,7 +159,7 @@ impl Shell {
 
     /// The file for the roster as it is now.
     fn badge_file(&self) -> badgefile::File {
-        let agents = self
+        let mut agents: Vec<Saved> = self
             .roster
             .iter()
             .filter(|agent| agent.manifest().is_some())
@@ -156,6 +173,8 @@ impl Shell {
                 })
             })
             .collect();
+        agents.extend(self.badges.kept.iter().cloned());
+        agents.sort_by_key(|saved| saved.badge);
         badgefile::File {
             next: self.roster.next_badge(),
             agents,

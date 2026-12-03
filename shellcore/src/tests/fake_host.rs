@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// An `agent_pkg` answer that stands for `pkg` not answering at all.
+pub(super) const SILENT: &str = "pkg did not answer";
+
 /// When the fake keeps a refused rules file: 2026-11-27 04:12 UTC.
 pub(super) const KEPT_NS: u64 = 1_795_752_720_000_000_000;
 
@@ -638,6 +641,9 @@ impl Host for FakeHost {
         }
         let answers = self.agent_pkg.borrow();
         let found = answers.iter().find(|(asked, _)| asked == request);
+        if found.is_some_and(|(_, said)| said.as_ref().is_err_and(|why| why == SILENT)) {
+            return Err(String::from(SILENT));
+        }
         Ok(found.map_or_else(|| Err(String::from("unknown")), |(_, said)| said.clone()))
     }
 

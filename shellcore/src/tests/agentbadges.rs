@@ -30,14 +30,26 @@ fn installs_notes(host: &FakeHost, sha: &[u8; 32], badge: u32) {
         "agent-list",
         Ok(&format!("\nnotes-agent {}", hex(sha))),
     );
-    let manifest = format!(
-        "notes-agent sha256={} place=installed may-run=yes\n{}",
+    has_manifest(host, "notes-agent", sha, badge);
+}
+
+/// `pkg`'s `agent-manifest` answer for `id` at `sha`, and its run.
+fn has_manifest(host: &FakeHost, id: &str, sha: &[u8; 32], badge: u32) {
+    let text = format!(
+        "{id} sha256={} place=installed may-run=yes\n{}",
         hex(sha),
-        manifest().format()
+        named(id).format()
     );
-    answer(host, "agent-manifest notes-agent", Ok(&manifest));
-    let run = format!("agent-run notes-agent badge={badge}");
-    answer(host, &run, Ok("notes-agent as p-0a1b2c3d4e5f"));
+    answer(host, &format!("agent-manifest {id}"), Ok(&text));
+    let run = format!("agent-run {id} badge={badge}");
+    answer(host, &run, Ok("as p-0a1b2c3d4e5f"));
+}
+
+/// Whether `host` was asked to take any agent off.
+fn took_off(host: &FakeHost) -> bool {
+    asked(host)
+        .iter()
+        .any(|a| a.contains("agent-remove") || a.contains("agent-retire"))
 }
 
 /// A shell started on `host`'s disk, reconciled with a `pkg` that installs
@@ -104,6 +116,11 @@ fn a_file_out_of_shape_is_set_aside_and_its_agents_removed() {
     assert!(audit.contains("agents file on disk was refused"), "{audit}");
     assert!(shell.reconcile_agents());
     assert!(asked(&host).contains(&String::from("pkg agent-remove notes-agent")));
+    let told = shell.take_notices().join("\n");
+    assert!(
+        told.contains("notes-agent (the roster has no badge"),
+        "{told}"
+    );
     let refused = shell.install_agent(manifest(), SHA).unwrap_err();
     assert!(refused.contains("until the shell restarts"), "{refused}");
     assert!(shell.roster_mut().by_name("notes-agent").is_none());
@@ -171,6 +188,8 @@ fn a_saved_agent_pkg_does_not_install_is_retired() {
             host.agents_file.borrow().as_deref(),
             Some("kai-agents 1\nnext 7\n")
         );
+        let told = shell.take_notices().join("\n");
+        assert!(told.contains("notes-agent (pkg does not install"), "{told}");
     }
 }
 
@@ -223,4 +242,109 @@ fn a_retired_agent_leaves_the_file() {
         host.agents_file.borrow().as_deref(),
         Some("kai-agents 1\nnext 6\n")
     );
+}
+
+/// r238: a pass that loses `pkg` halfway changes nothing, so its retry gives
+/// each agent its badge back once and takes none off.
+#[test]
+fn a_retried_reconcile_restores_each_agent_once() {
+    let host = FakeHost::new();
+    let text = format!(
+        "kai-agents 1\nnext 7\nagent 5 notes-agent {0}\nagent 6 mail-agent {0}\n",
+        hex(&SHA)
+    );
+    *host.agents_file.borrow_mut() = Some(text.clone());
+    let list = format!("\nnotes-agent {0}\nmail-agent {0}", hex(&SHA));
+    answer(&host, "agent-list", Ok(&list));
+    has_manifest(&host, "notes-agent", &SHA, 5);
+    answer(&host, "agent-manifest mail-agent", Err(fake_host::SILENT));
+    let mut shell = shell(&host);
+    assert!(!shell.reconcile_agents());
+    assert!(shell.roster_mut().by_name("notes-agent").is_none());
+    host.agent_pkg
+        .borrow_mut()
+        .retain(|(a, _)| a != "agent-manifest mail-agent");
+    has_manifest(&host, "mail-agent", &SHA, 6);
+    assert!(shell.reconcile_agents());
+    assert!(!took_off(&host), "{:?}", asked(&host));
+    let roster = shell.roster_mut();
+    assert_eq!(roster.by_name("notes-agent").unwrap().id().badge(), 5);
+    assert_eq!(roster.by_name("mail-agent").unwrap().id().badge(), 6);
+    let runs = asked(&host)
+        .iter()
+        .filter(|a| a.contains("agent-run notes-agent"))
+        .count();
+    assert_eq!(runs, 1);
+    assert_eq!(host.agents_file.borrow().as_deref(), Some(text.as_str()));
+    assert!(asked(&host).contains(&format!("llm agent-add 5\n{}", manifest().format())));
+}
+
+/// r238: `pkg` lists the saved package but answers `err` for its manifest
+/// (its supervisor slow at boot): it stays installed and saved, not run, its
+/// name taken this run, and the next start gives its badge back.
+#[test]
+fn a_manifest_not_had_leaves_the_agent_installed() {
+    let host = FakeHost::new();
+    let text = format!("kai-agents 1\nnext 7\nagent 6 notes-agent {}\n", hex(&SHA));
+    *host.agents_file.borrow_mut() = Some(text.clone());
+    let list = format!("\nnotes-agent {}", hex(&SHA));
+    answer(&host, "agent-list", Ok(&list));
+    answer(
+        &host,
+        "agent-manifest notes-agent",
+        Err("the supervisor did not answer"),
+    );
+    let mut shell = shell(&host);
+    assert!(shell.reconcile_agents());
+    assert!(!took_off(&host), "{:?}", asked(&host));
+    assert!(shell.roster_mut().by_name("notes-agent").is_none());
+    assert!(shell.take_notices().is_empty());
+    assert_eq!(host.agents_file.borrow().as_deref(), Some(text.as_str()));
+    assert!(shell.install_agent(manifest(), SHA).is_err());
+    assert_eq!(
+        shell
+            .install_agent(named("mail-agent"), SHA)
+            .unwrap()
+            .badge(),
+        7
+    );
+    host.agent_pkg.borrow_mut().clear();
+    installs_notes(&host, &SHA, 6);
+    let list = format!("\nnotes-agent {0}\nmail-agent {0}", hex(&SHA));
+    host.agent_pkg
+        .borrow_mut()
+        .retain(|(a, _)| a != "agent-list");
+    answer(&host, "agent-list", Ok(&list));
+    has_manifest(&host, "mail-agent", &SHA, 7);
+    let mut again = shell_of(&host);
+    assert_eq!(
+        again
+            .roster_mut()
+            .by_name("notes-agent")
+            .unwrap()
+            .id()
+            .badge(),
+        6
+    );
+}
+
+/// r238: an install the roster refuses writes nothing, so the file still
+/// reads at the next start.
+#[test]
+fn an_install_the_roster_refuses_leaves_the_file_whole() {
+    let host = FakeHost::new();
+    let mut shell = started(&host);
+    shell.install_agent(manifest(), SHA).unwrap();
+    let saved = host.agents_file.borrow().clone();
+    let refused = shell.install_agent(manifest(), SHA).unwrap_err();
+    assert!(refused.contains("already an agent"), "{refused}");
+    assert_eq!(*host.agents_file.borrow(), saved);
+    assert!(agentid::badgefile::parse(&saved.unwrap()).is_ok());
+}
+
+/// A shell started on `host`, reconciled with what `host`'s pkg answers.
+fn shell_of(host: &Rc<FakeHost>) -> Shell {
+    let mut shell = shell(host);
+    assert!(shell.reconcile_agents());
+    shell
 }

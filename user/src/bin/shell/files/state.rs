@@ -77,6 +77,11 @@ impl State {
         &self.memory
     }
 
+    /// Whether the shell was given `/system/state` at all.
+    pub fn is_given(&self) -> bool {
+        self.dir.is_some()
+    }
+
     /// File `name` as `/system/state` holds it; `None` only with no such file
     /// or no handle (nothing was ever written there), and why not for any other
     /// failure: a full disk or an fs error is no proof the file is absent.

@@ -517,7 +517,12 @@ impl Host for System {
         crate::agents::ask_llm(request)
     }
 
+    /// With no `/system/state` handle the file is not known to be absent:
+    /// unread, so reconcile removes nothing (r238).
     fn agents_read(&self) -> Result<Option<String>, String> {
+        if !self.state.is_given() {
+            return Err(String::from("the shell has no /system/state"));
+        }
         self.state.read(files::AGENTS)
     }
 

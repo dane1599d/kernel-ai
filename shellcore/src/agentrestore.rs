@@ -1,21 +1,26 @@
 //! The start's reconcile of the roster file with `pkg` (agents plan P4c-1;
-//! P4 design check, findings 5, 18, 19 and 26).
+//! P4 design check, findings 5, 18, 19 and 26; r238).
 //!
-//! Once `pkg` answers, each agent the file saved ([`crate::agentbadges`]):
+//! Once `pkg` has answered for every agent the file saved
+//! ([`crate::agentbadges`]), and not before (a pass that loses `pkg` halfway
+//! changes nothing and is tried again whole), each saved agent:
 //!
 //! - **installed with the same SHA-256** (`agent-list`) gets its badge back,
 //!   under the manifest `pkg` reads from its verified package
-//!   (`agent-manifest`, the hash matched again), never one from the file, and
-//!   is run under it (`agent-run`): after a reboot nothing else runs it;
-//! - **not installed, or at another SHA-256**, is retired: llm is told
-//!   (`agent-retire`), and the file drops it (a crash between an install's
-//!   file write and its switch).
+//!   (`agent-manifest`, the hash matched again), never one from the file; llm
+//!   is told of it (`agent-add`) and it is run (`agent-run`): after a reboot
+//!   nothing else runs it;
+//! - **not installed, or installed at another SHA-256**, is retired: llm is
+//!   told (`agent-retire`), its memories go as a retire's do, and the file
+//!   drops it (a crash between an install's file write and its switch);
+//! - **installed, but its manifest not had** (`pkg` answered `err`, or
+//!   something out of shape) is left installed and not run: the file keeps
+//!   it, and the next start asks again.
 //!
 //! Each agent `pkg` installs that the file does not name is removed
-//! (`agent-remove`): a crash between a remove's file write and its switch, or
-//! a file refused at start. Until this is done no agent installs; a `pkg` that
-//! does not answer is asked again later, and one that answers `err` for an
-//! agent is taken at its word.
+//! (`agent-remove`), with its memories: a crash between a remove's file write
+//! and its switch, or a file missing or refused at start. The person is told
+//! of every agent taken off. Until this is done no agent installs.
 
 use crate::Shell;
 use agentid::badgefile::Saved;
@@ -25,6 +30,15 @@ use alloc::vec::Vec;
 
 /// An installed agent as `agent-list` gives it: its name and SHA-256.
 type Listed = (String, [u8; 32]);
+
+/// What `pkg`'s answers say to do with a saved agent.
+enum Found {
+    Restore(kaiagent::Manifest),
+    /// `pkg` does not install that package: retired, for the reason given.
+    Retire(String),
+    /// `pkg` installs it but its manifest was not had: kept, for why.
+    Keep(String),
+}
 
 impl Shell {
     /// Reconciles the roster with `pkg`: true once done, false when `pkg` did
@@ -37,40 +51,73 @@ impl Shell {
             Err(_) => return false,
             Ok(Ok(text)) => listed(&text),
             Ok(Err(why)) => {
-                self.host
-                    .audit(&format!("agents: pkg did not list its agents: {why}"));
+                if self.badges.list_refused.as_ref() != Some(&why) {
+                    self.host
+                        .audit(&format!("agents: pkg did not list its agents: {why}"));
+                    self.badges.list_refused = Some(why);
+                }
                 return false;
             }
         };
-        let mut restored = Vec::new();
+        // Every answer first, nothing changed: a retry starts clean (r238).
+        let mut found = Vec::new();
         for entry in &saved {
             let installed = listed
                 .iter()
                 .any(|(n, sha)| *n == entry.name && *sha == entry.sha);
-            let kept = match installed {
-                true => match self.restore_saved(entry) {
-                    Ok(kept) => kept,
-                    // pkg did not answer: the whole reconcile again later.
+            found.push(match installed {
+                true => match self.saved_manifest(entry) {
+                    Ok(found) => found,
                     Err(()) => return false,
                 },
-                false => Err(String::from("pkg does not install it at that sha256")),
+                false => Found::Retire(String::from("pkg does not install that package")),
+            });
+        }
+        let mut restored = Vec::new();
+        let mut gone = Vec::new();
+        for (entry, found) in saved.iter().zip(found) {
+            let found = match found {
+                Found::Restore(manifest) => match self.roster.restore(entry.badge, manifest) {
+                    Ok(_) => {
+                        self.badges.shas.push((entry.badge, entry.sha));
+                        restored.push(entry.badge);
+                        continue;
+                    }
+                    Err(why) => Found::Keep(format!("the roster: {why}")),
+                },
+                other => other,
             };
-            match kept {
-                Ok(()) => restored.push(entry.badge),
-                Err(why) => self.retire_saved(entry, &why),
+            match found {
+                Found::Retire(why) => {
+                    self.retire_saved(entry, &why);
+                    gone.push((entry.name.clone(), why));
+                }
+                Found::Keep(why) => {
+                    self.host.audit(&format!(
+                        "agents: {} (badge {}) is left installed and not run this start: {why}",
+                        entry.name, entry.badge
+                    ));
+                    self.badges.kept.push(entry.clone());
+                }
+                Found::Restore(_) => {}
             }
         }
         for (name, _) in &listed {
-            let known = saved
-                .iter()
-                .any(|e| e.name == *name && restored.contains(&e.badge));
+            let known = restored_or_kept(&saved, &restored, &self.badges.kept, name);
             if !known {
-                let said = self.host.agent_pkg(&format!("agent-remove {name}"));
-                self.host.audit(&format!(
-                    "agents: {name} is installed with no badge on the roster, so it is \
-                     removed: {said:?}"
-                ));
+                self.remove_unknown(name);
+                if !gone.iter().any(|(n, _)| n == name) {
+                    gone.push((name.clone(), String::from("the roster has no badge for it")));
+                }
             }
+        }
+        if !gone.is_empty() {
+            let named: Vec<String> = gone.iter().map(|(n, why)| format!("{n} ({why})")).collect();
+            self.notices.push(format!(
+                "These agents were taken off at start, with their memories: {}. \
+                 Install them again to use them.",
+                named.join(", ")
+            ));
         }
         self.badges.pending = None;
         self.save_badges();
@@ -80,42 +127,41 @@ impl Shell {
         true
     }
 
-    /// Saved agent `entry` back on the roster under its badge, with the
-    /// manifest of the package `pkg` installs: `Err(())` when `pkg` did not
-    /// answer, else whether it is back, and why not.
-    fn restore_saved(&mut self, entry: &Saved) -> Result<Result<(), String>, ()> {
+    /// What `pkg`'s manifest for saved agent `entry` says to do: `Err(())`
+    /// when `pkg` did not answer.
+    fn saved_manifest(&mut self, entry: &Saved) -> Result<Found, ()> {
         let answer = self
             .host
             .agent_pkg(&format!("agent-manifest {}", entry.name))
             .map_err(|_| ())?;
         let text = match answer {
             Ok(text) => text,
-            Err(why) => return Ok(Err(format!("pkg has no manifest for it: {why}"))),
+            Err(why) => return Ok(Found::Keep(format!("pkg has no manifest for it: {why}"))),
         };
         let Some((head, manifest)) = text.split_once('\n') else {
-            return Ok(Err(String::from("pkg's manifest answer is out of shape")));
+            return Ok(Found::Keep(String::from(
+                "pkg's manifest answer is out of shape",
+            )));
         };
         let hex: String = entry.sha.iter().map(|b| format!("{b:02x}")).collect();
-        let want = format!("{} sha256={hex} place=installed ", entry.name);
-        if !head.starts_with(&want) {
-            return Ok(Err(format!("pkg's package is not the saved one: {head}")));
+        let package = format!("{} sha256=", entry.name);
+        if !head.starts_with(&format!("{package}{hex} place=installed ")) {
+            return Ok(match head.strip_prefix(&package) {
+                Some(rest) if !rest.starts_with(&hex) => {
+                    Found::Retire(String::from("pkg installs another package"))
+                }
+                _ => Found::Keep(format!("pkg's answer is not for the saved package: {head}")),
+            });
         }
-        let manifest = match kaiagent::Manifest::parse(manifest) {
-            Ok(manifest) if manifest.id == entry.name => manifest,
-            Ok(_) => return Ok(Err(String::from("pkg's manifest names another agent"))),
-            Err(why) => return Ok(Err(format!("its manifest is refused: {why}"))),
-        };
-        Ok(match self.roster.restore(entry.badge, manifest) {
-            Ok(_) => {
-                self.badges.shas.push((entry.badge, entry.sha));
-                Ok(())
-            }
-            Err(why) => Err(format!("the roster: {why}")),
+        Ok(match kaiagent::Manifest::parse(manifest) {
+            Ok(manifest) if manifest.id == entry.name => Found::Restore(manifest),
+            Ok(_) => Found::Keep(String::from("pkg's manifest names another agent")),
+            Err(why) => Found::Keep(format!("its manifest is refused: {why}")),
         })
     }
 
     /// Saved agent `entry`, not given its badge back for `why`: llm is told
-    /// it is retired, and the file drops it.
+    /// it is retired, and its memories go as a retire's do.
     fn retire_saved(&mut self, entry: &Saved, why: &str) {
         let told = self
             .host
@@ -124,18 +170,38 @@ impl Shell {
             "agents: {} (badge {}) is retired at start: {why}; llm: {told:?}",
             entry.name, entry.badge
         ));
+        self.trash_agents_memories(&entry.name);
     }
 
-    /// Runs restored agent `badge` under it: after a reboot nothing else does.
+    /// Installed agent `name`, with no badge: removed, and its memories with
+    /// it once `pkg` has.
+    fn remove_unknown(&mut self, name: &str) {
+        let said = self.host.agent_pkg(&format!("agent-remove {name}"));
+        self.host.audit(&format!(
+            "agents: {name} is installed with no badge on the roster, so it is removed: {said:?}"
+        ));
+        if matches!(said, Ok(Ok(_))) {
+            self.trash_agents_memories(name);
+        }
+    }
+
+    /// Restored agent `badge`: llm is told of it first, then it is run under
+    /// it, since after a reboot nothing else does.
     fn run_restored(&mut self, badge: u32) {
-        let Some(name) = self
-            .roster
-            .caller(badge)
-            .ok()
-            .map(|c| String::from(c.name().as_str()))
-        else {
+        let Some(agent) = self.roster.iter().find(|a| a.id().badge() == badge) else {
             return;
         };
+        let name = String::from(agent.name().as_str());
+        let manifest = agent.manifest().map(kaiagent::Manifest::format);
+        if let Some(manifest) = manifest {
+            let told = self
+                .host
+                .agent_llm(&format!("agent-add {badge}\n{manifest}"));
+            if told.as_deref() != Ok("ok") {
+                self.host
+                    .audit(&format!("agents: llm was not told of {name}: {told:?}"));
+            }
+        }
         let said = self
             .host
             .agent_pkg(&format!("agent-run {name} badge={badge}"));
@@ -144,6 +210,14 @@ impl Shell {
                 .audit(&format!("agents: {name} did not run at start: {said:?}"));
         }
     }
+}
+
+/// Whether installed agent `name` keeps its package: restored, or kept.
+fn restored_or_kept(saved: &[Saved], restored: &[u32], kept: &[Saved], name: &str) -> bool {
+    kept.iter().any(|k| k.name == name)
+        || saved
+            .iter()
+            .any(|e| e.name == name && restored.contains(&e.badge))
 }
 
 /// `agent-list`'s lines after `ok`: each `<name> <sha256>`; a line out of
