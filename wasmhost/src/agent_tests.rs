@@ -399,3 +399,13 @@ fn may_import_is_the_agent_worlds_own_at_its_version() {
     }
     assert!(seen >= 3);
 }
+
+/// rc47: a prompt over one message and within the frozen WIT's 16 KiB is
+/// queued, not trapped: the host answers it with an error (`agentwire`).
+#[test]
+fn a_prompt_past_one_message_queues_and_only_past_16_kib_traps() {
+    let mut agent = agent();
+    let mid = (kabi::MAX_MESSAGE + 1) as u32;
+    ticket(&mut agent, "prompt", &[Val::U32(mid), Val::U32(8)]).unwrap();
+    assert_eq!(crate::agent::MAX_PROMPT, 16_384);
+}

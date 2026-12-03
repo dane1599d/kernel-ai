@@ -122,15 +122,29 @@ fn json_text(text: &str) -> String {
     out
 }
 
-/// llm's answer to `agent-start`: its ticket, or why not.
-pub fn started(reply: &str) -> Result<u64, String> {
-    if let Some(why) = reply.strip_prefix("err ") {
-        return Err(why.to_string());
+/// llm's answer to `agent-start`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Started {
+    /// Queued as job `ticket`: take it later.
+    Ticket(u64),
+    /// llm cannot take it now (`busy …`, an app round): start it again later.
+    Busy,
+    /// Refused, with why, or an answer that did not parse.
+    Refused(String),
+}
+
+/// What llm's answer to `agent-start` says.
+pub fn started(reply: &str) -> Started {
+    if reply.starts_with("busy ") {
+        return Started::Busy;
     }
-    reply
-        .strip_prefix("ok ")
-        .and_then(|t| t.parse().ok())
-        .ok_or_else(|| String::from(UNPARSED))
+    if let Some(why) = reply.strip_prefix("err ") {
+        return Started::Refused(why.to_string());
+    }
+    match reply.strip_prefix("ok ").and_then(|t| t.parse().ok()) {
+        Some(ticket) => Started::Ticket(ticket),
+        None => Started::Refused(String::from(UNPARSED)),
+    }
 }
 
 /// llm's answer to `agent-take`.
@@ -210,9 +224,10 @@ pub fn stepped(reply: &str) -> Stepped {
 }
 
 /// A `memory_list` or `memory_search` step's words as the agent's entries,
-/// at most `limit` (`kai:agent/memory`'s `search`): the memory row takes no
-/// limit, so the lines past it are not read, and a long reply the shell cut
-/// is no error.
+/// at most `limit` (`kai:agent/memory`'s `search`). The memory row takes no
+/// limit (giving it one would change the act model's registry), so the limit
+/// is the reader's: the lines past it are not read, and a long reply the
+/// shell cut is no error.
 pub fn found(words: &str, limit: u32) -> Result<Vec<(u64, String)>, String> {
     let mut entries = Vec::new();
     for line in words.lines().take(limit.min(MAX_LIMIT) as usize) {

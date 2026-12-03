@@ -201,7 +201,7 @@ pub(super) fn run_agent_job(
             let mut step = |step: &Step| {
                 if matches!(step, Step::Token(_)) {
                     tokens += 1;
-                    if max.is_some_and(|max| tokens > max as usize) {
+                    if jobs::answer_full(tokens, max) {
                         return true;
                     }
                     if quantum_ms > 0 {
@@ -330,7 +330,9 @@ impl From<Result<String, String>> for Asked {
 }
 
 /// An agent's `ask` job: the answer, carried on `from` where it gave way, with
-/// `stop` on the local model.
+/// `stop` on the local model. An ask's `max=` holds on the local model only:
+/// on a server back end the answer is the server's ask, within its own cap,
+/// and `max=` counts in the scheduler alone.
 fn agent_ask(
     backends: &mut Backends,
     ticket: u64,

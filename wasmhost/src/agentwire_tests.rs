@@ -7,8 +7,8 @@ extern crate std;
 
 use crate::agent::AgentRequest;
 use crate::agentwire::{
-    MAX_REQUEST, Route, Stepped, Taken, UNPARSED, effect, found, remembered, send, started,
-    stepped, taken,
+    MAX_REQUEST, Route, Started, Stepped, Taken, UNPARSED, effect, found, remembered, send,
+    started, stepped, taken,
 };
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -111,18 +111,27 @@ fn an_oversize_request_is_answered_unsent() {
         max_tokens: 8,
     };
     assert_eq!(send(&prompt), Err("the request is over one message".into()));
+    // Under the WIT's 16 KiB, over one message: answered, not trapped.
+    let mid = AgentRequest::Prompt {
+        ticket: 2,
+        text: "x".repeat(crate::agent::MAX_PROMPT - 1),
+        max_tokens: 8,
+    };
+    assert!(send(&mid).is_err());
     assert!(effect("fs_list", &"x".repeat(MAX_REQUEST)).is_none());
 }
 
 #[test]
 fn llms_answers_read_back() {
-    assert_eq!(started("ok 4294967297"), Ok(4_294_967_297));
+    assert_eq!(started("ok 4294967297"), Started::Ticket(4_294_967_297));
     assert_eq!(
         started("err Over quota: helper used 100 tokens today"),
-        Err("Over quota: helper used 100 tokens today".into())
+        Started::Refused("Over quota: helper used 100 tokens today".into())
     );
-    for bad in ["", "ok", "ok x", "4", "okay 3"] {
-        assert_eq!(started(bad), Err(UNPARSED.into()), "{bad:?}");
+    // An app round: start it again later, never an error.
+    assert_eq!(started("busy Kai is writing an app"), Started::Busy);
+    for bad in ["", "ok", "ok x", "4", "okay 3", "busy"] {
+        assert_eq!(started(bad), Started::Refused(UNPARSED.into()), "{bad:?}");
     }
     // llm's own shapes (`agentsched::jobs`, as goalcore reads them).
     assert_eq!(taken("pending"), Taken::Pending);

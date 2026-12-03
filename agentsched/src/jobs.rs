@@ -143,6 +143,10 @@ pub fn parse(text: &str) -> Result<Option<Command<'_>>, String> {
                         .ok_or_else(|| format!("max= takes a number of tokens, not {n:?}"))?;
                     (Some(max), rest)
                 }
+                // `max=<n>` alone names no request.
+                (Kind::Ask, None) if request.starts_with("max=") => {
+                    return Err(String::from("agent-start needs a request after max="));
+                }
                 _ => (None, request),
             };
             if request.trim().is_empty() {
@@ -160,6 +164,13 @@ pub fn parse(text: &str) -> Result<Option<Command<'_>>, String> {
         "agent-stop" => Ok(Some(Command::Stop(ticket(rest)?))),
         _ => Ok(None),
     }
+}
+
+/// Whether an ask's answer of `tokens` tokens is as long as its `max=` lets
+/// it be: the engine has added a token to the answer when its step comes,
+/// so the answer stops at `max` tokens, never `max + 1`.
+pub fn answer_full(tokens: usize, max: Option<u32>) -> bool {
+    max.is_some_and(|max| tokens >= max as usize)
 }
 
 /// What llm says to an agent's request that is not an agent command.

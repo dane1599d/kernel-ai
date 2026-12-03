@@ -40,10 +40,10 @@ pub(crate) const MODEL: &str = "kai:agent/model";
 pub(crate) const MEMORY: &str = "kai:agent/memory";
 pub(crate) const RUN: &str = "kai:agent/run";
 
-/// The longest prompt, in bytes: what fits in one message to llm after
-/// `agent-start ask max=<n> ` (the WIT's 16,384 is its ceiling; this host
-/// traps lower, at one message).
-pub const MAX_PROMPT: usize = kabi::MAX_MESSAGE - 64;
+/// The longest prompt, in bytes: the frozen WIT's trap. A prompt that does
+/// not fit in one message to llm is answered with an error, never sent
+/// (`agentwire::send`).
+pub const MAX_PROMPT: usize = 16_384;
 /// The longest memory text or search query, in bytes.
 pub const MAX_MEMORY_TEXT: usize = 1_024;
 /// The most memories one search may ask for.
