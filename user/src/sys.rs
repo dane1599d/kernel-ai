@@ -91,8 +91,7 @@ pub fn args(buf: &mut [u8]) -> Result<usize, Error> {
     read_into(call::ARGS, buf, 0)
 }
 
-/// `agent` is a packaged agent's badge for a line whose plan says `agent=pkg`,
-/// else 0 (`kabi::call::SPAWN`, ABI 1.7).
+/// `agent`: a packaged agent's badge, or 0 ([`kabi::call::SPAWN`]).
 pub fn spawn(request: &SpawnRequest, agent: u64) -> Result<u64, Error> {
     call(
         call::SPAWN,
@@ -664,8 +663,7 @@ pub fn power_off() -> Error {
 }
 
 /// Restarts the machine (POWER_REBOOT). Returns only with why it did not:
-/// Permission without a `Power` handle (`cap::POWER`). Commit what must be kept
-/// first.
+/// Permission without a `Power` handle (`cap::POWER`). Commit what must be kept first.
 pub fn power_reboot() -> Error {
     match call(call::POWER_REBOOT, [0; 6]) {
         Ok(_) => Error::Invalid,
