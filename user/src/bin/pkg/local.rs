@@ -14,13 +14,14 @@
 //!   install, back to `<from>`'s parent `<to>`, only while `<from>` is still
 //!   current, and each app it takes out ends (`withdraw`); `ok generation <n>`.
 //!
-//! - `install-agent <name> badge=<n>`, from the shell only, in a test boot
-//!   only, with the agent package's File handle ([`agent`], row P3).
+//! - `agent-manifest`, `agent-install`, `agent-remove` and `agent-run`, from
+//!   the shell only: packaged agents from the image's signed repository
+//!   ([`agent`], P4b); `install-agent`, a test boot's from a file (P3).
 //!
 //! Anything that fails is `err <why>`. Every other holder of a `uses=pkg`
 //! route (the desktop's catalogue, say) reads, never installs or switches.
 
-mod agent;
+pub(crate) mod agent;
 
 use super::{BootRepo, Calls, IMAGE_NAMES, KNOWN, NoLedger, now, start_apps, withdraw_apps};
 use alloc::format;
@@ -52,10 +53,17 @@ pub(crate) fn answer(
     let (verb, rest) = text.split_once(' ')?;
     let answer = match verb {
         "local-next" => next(vol, rest),
-        "local" | "switch-back" | "install-agent" if !from_shell(caller) => {
+        "local" | "switch-back" | "install-agent" | "agent-manifest" | "agent-install"
+        | "agent-remove" | "agent-run"
+            if !from_shell(caller) =>
+        {
             Err(format!("only the shell may ask for {verb}"))
         }
         "install-agent" => agent::install(vol, rest, handles),
+        "agent-manifest" => agent::manifest(vol, rest),
+        "agent-install" => agent::install_signed(vol, rest),
+        "agent-remove" => agent::remove(vol, rest),
+        "agent-run" => agent::run_installed(vol, rest),
         "local" => install(vol, rest, handles),
         "switch-back" => switch_back(vol, rest),
         _ => return None,

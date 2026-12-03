@@ -17,10 +17,19 @@
 //!   and refuses the rest. A change the line leads to is the person's, typed and
 //!   decided at its own tier.
 //!
+//! - **The machine.** Every [`STATS_MS`] it asks for the CPUs' load (`agent-step
+//!   stats`, SCHED_STATS summed up by the shell into one number) and every
+//!   [`HEALTH_MS`] for the local model's state (`agent-step health`). Both are
+//!   one line with no process or service in it; the shell answers `later` when
+//!   one is not due and `waiting` while a card waits for the person. A load over 95% for 5 minutes, or
+//!   a model that has not been able to run for a minute, is one proposal too. The
+//!   start line's `busy_permille=` and `busy_ms=` set the first limit, `stats_ms=`
+//!   how often it is read, for a case that cannot wait 5 minutes.
+//!
 //! It serves nothing: routes form no cycle (ADR 0001), so everything goes one way,
 //! from here to the shell over the badged route. Not yet read: the protected
 //! services (`llm`, `shell`, `supervisor`, which the supervisor leaves out of its
-//! lists), SCHED_STATS, the health summary and `S` records.
+//! lists) and `S` records.
 
 #![no_std]
 #![no_main]
@@ -30,8 +39,8 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use maintcore::{Seen, Watch};
-use user::{println, route, sys};
+use maintcore::{Limits, Proposal, Seen, Watch};
+use user::{arg, args, println, route, sys};
 
 user::entry!(main);
 
@@ -39,27 +48,45 @@ user::entry!(main);
 const STEP_MS: u64 = 10_000;
 /// How often the list is read.
 const POLL_MS: u64 = 500;
+/// How often the CPUs' load is read, unless `stats_ms=` says otherwise. The shell
+/// gives it no oftener than every 10 s.
+const STATS_MS: u64 = 30_000;
+/// How often the model's state is read; the shell gives it no oftener than every
+/// minute.
+const HEALTH_MS: u64 = 60_000;
 /// The shell's route, after llm's in the plan line's `uses=llm+shell`.
 const SHELL: usize = 1;
 
 fn main() -> i32 {
     println!("up; maint agent");
-    let mut watch = Watch::new();
+    let started = args();
+    let number = |key: &str, default: u64| {
+        arg(&started, key)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let defaults = Limits::default();
+    let mut watch = Watch::with_limits(Limits {
+        busy_permille: number("busy_permille", u64::from(defaults.busy_permille)) as u32,
+        busy_ms: number("busy_ms", defaults.busy_ms),
+    });
+    let stats_ms = number("stats_ms", STATS_MS);
     let mut proposals = 0u32;
     // Reads that failed in a row: the supervisor may be busy with its first start
     // pass, so one is let go and a second is said (once, until a read succeeds).
     let mut failed = 0u32;
+    // When the load and the model's state were last read, and whether a read of
+    // each has been said to fail.
+    let mut stats_at = 0u64;
+    let mut health_at = 0u64;
+    let mut said = [false; 2];
     loop {
+        let now = sys::time_ns() / 1_000_000;
         match call_shell("agent-step services").and_then(|reply| parse(&reply)) {
             Ok(seen) => {
                 failed = 0;
-                for proposal in watch.poll(&seen, sys::time_ns() / 1_000_000) {
-                    proposals += 1;
-                    println!("maint: proposal {proposals}: {}", proposal.line);
-                    if let Err(why) = post(&proposal.line) {
-                        println!("maint: the panel's line was not posted: {why}");
-                        watch.unpropose(&proposal.service);
-                    }
+                for proposal in watch.poll(&seen, now) {
+                    propose(&mut watch, &mut proposals, proposal);
                 }
             }
             Err(why) => {
@@ -69,8 +96,86 @@ fn main() -> i32 {
                 }
             }
         }
+        if now.saturating_sub(stats_at) >= stats_ms {
+            let reply = call_shell("agent-step stats");
+            // From when the shell answered, not from when it was asked: its own
+            // gap runs from its side of the call.
+            stats_at = sys::time_ns() / 1_000_000;
+            match reply.and_then(|reply| match not_due(&reply, "stats") {
+                true => Ok(None),
+                false => field(&reply, "stats busy").map(Some),
+            }) {
+                Ok(None) => {}
+                Ok(Some(busy)) => {
+                    said[0] = false;
+                    if let Some(proposal) = watch.load(busy as u32, now) {
+                        propose(&mut watch, &mut proposals, proposal);
+                    }
+                }
+                Err(why) if !said[0] => {
+                    said[0] = true;
+                    println!("maint: the load was not read: {}", plain(&why));
+                }
+                Err(_) => {}
+            }
+        }
+        if now.saturating_sub(health_at) >= HEALTH_MS {
+            let reply = call_shell("agent-step health");
+            health_at = sys::time_ns() / 1_000_000;
+            match reply {
+                Ok(reply) if not_due(&reply, "health") => {}
+                Ok(reply) if reply.starts_with("ok health state=") => {
+                    said[1] = false;
+                    let failed = reply.trim_end() == "ok health state=failed";
+                    if let Some(proposal) = watch.model(failed, now) {
+                        propose(&mut watch, &mut proposals, proposal);
+                    }
+                }
+                // llm loading or busy does not answer in a moment: no reading.
+                Ok(reply) if !said[1] => {
+                    said[1] = true;
+                    println!("maint: the model's state was not read: {}", plain(&reply));
+                }
+                Err(why) if !said[1] => {
+                    said[1] = true;
+                    println!("maint: the model's state was not read: {}", plain(&why));
+                }
+                _ => {}
+            }
+        }
         sys::sleep_ms(POLL_MS);
     }
+}
+
+/// Logs a proposal and posts it for the panel; one the shell would not take is
+/// forgotten, so it is made again after a back-off.
+fn propose(watch: &mut Watch, proposals: &mut u32, proposal: Proposal) {
+    *proposals += 1;
+    println!("maint: proposal {proposals}: {}", proposal.line);
+    if let Err(why) = post(&proposal.line) {
+        println!("maint: the panel's line was not posted: {why}");
+        watch.unpropose(&proposal.service);
+    }
+}
+
+/// Whether the shell said the reading is not due (`ok stats later`, `ok health
+/// waiting`): it is no failure, and nothing was read.
+fn not_due(reply: &str, what: &str) -> bool {
+    reply
+        .strip_prefix("ok ")
+        .and_then(|rest| rest.strip_prefix(what))
+        .is_some_and(|rest| matches!(rest.trim(), "later" | "waiting"))
+}
+
+/// The number after `key=` in a reply `ok <key>=<n> ...`.
+fn field(reply: &str, key: &str) -> Result<u64, String> {
+    reply
+        .strip_prefix("ok ")
+        .and_then(|rest| rest.strip_prefix(key))
+        .and_then(|rest| rest.strip_prefix('='))
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|number| number.parse().ok())
+        .ok_or_else(|| reply.to_string())
 }
 
 /// One line for the panel, through the shell.

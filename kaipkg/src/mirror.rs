@@ -167,7 +167,8 @@ pub struct Listing {
 /// The repository's packages at `now` (seconds since 1970 UTC): its metadata
 /// refreshed from `cache`, which must hold a trusted root, then every target of
 /// [`ROLE`] as an index entry. An error means the metadata did not verify, and
-/// nothing is listed; a target whose entry does not parse is refused by name.
+/// nothing is listed; a target whose entry does not parse, or an agent's, is
+/// refused by name.
 /// `remote` is a [`Mirror`], or the online repository (`crate::online`).
 pub fn index(remote: &mut dyn Remote, cache: &mut dyn Cache, now: u64) -> Result<Listing, String> {
     let tuf = |e: kaituf::Error| e.to_string();
@@ -180,6 +181,11 @@ pub fn index(remote: &mut dyn Remote, cache: &mut dyn Cache, now: u64) -> Result
         let parsed = found.and_then(|target| {
             Index::parse(&target).and_then(|index| {
                 index.check_path(&target)?;
+                // An agent installs from the image's repository alone, where
+                // `pkg` checks it as one before it is offered (P4b).
+                if index.kind == crate::header::Kind::Agent.name() {
+                    return Err("an agent is not taken from a mirror".into());
+                }
                 Ok((index.entry()?, index))
             })
         });

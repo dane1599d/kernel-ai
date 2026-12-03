@@ -60,6 +60,7 @@ mod guard;
 mod log;
 mod logdisk;
 mod look;
+mod maintreads;
 mod maintsteps;
 mod memory;
 mod memory_review;
@@ -156,6 +157,10 @@ struct FakeHost {
     /// What the supervisor was told to keep running, and the saved list.
     kept: RefCell<Vec<(String, bool)>>,
     keep_file: RefCell<Option<String>>,
+    /// `/system/state/quotas` (F5), and whether writing it fails.
+    pub(crate) quotas_file: RefCell<Option<String>>,
+    pub(crate) quotas_write_fails: Cell<bool>,
+    pub(crate) quotas_read_fails: Cell<bool>,
     /// `/system/state/agents`, the copy set aside, and whether a write fails.
     agents_file: RefCell<Option<String>>,
     agents_aside: RefCell<Option<String>>,
@@ -454,6 +459,9 @@ impl FakeHost {
             audit: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
             keep_file: RefCell::new(None),
+            quotas_file: RefCell::new(None),
+            quotas_write_fails: Cell::new(false),
+            quotas_read_fails: Cell::new(false),
             agents_file: RefCell::new(None),
             agents_aside: RefCell::new(None),
             agents_write_fails: Cell::new(false),

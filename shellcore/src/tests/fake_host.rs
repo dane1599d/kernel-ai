@@ -119,6 +119,21 @@ impl Host for FakeHost {
         super::quota::fake_llm(self, command)
     }
 
+    fn quotas_read(&self) -> Result<Option<String>, String> {
+        match self.quotas_read_fails.get() {
+            true => Err(String::from("fs did not answer")),
+            false => Ok(self.quotas_file.borrow().clone()),
+        }
+    }
+
+    fn quotas_write(&self, text: &str) -> Result<(), String> {
+        if self.quotas_write_fails.get() {
+            return Err(String::from("the disk is full"));
+        }
+        *self.quotas_file.borrow_mut() = Some(String::from(text));
+        Ok(())
+    }
+
     fn forget(&self) -> Result<(), String> {
         self.forgot.set(self.forgot.get() + 1);
         self.forget_refused.borrow().clone().map_or(Ok(()), Err)

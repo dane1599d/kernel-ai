@@ -210,6 +210,14 @@ pub trait Host {
     fn agent_quota(&self, _command: &str) -> Result<String, String> {
         Err(String::from("llm is not running here"))
     }
+    /// The agents' quotas as `/system/state/quotas` holds them, and why not
+    /// when it could not be read.
+    fn quotas_read(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn quotas_write(&self, _text: &str) -> Result<(), String> {
+        Err(String::from("there is no /system/state here"))
+    }
     /// Forgets the conversation (`new`), or says why llm did not.
     fn forget(&self) -> Result<(), String> {
         Ok(())
@@ -442,6 +450,11 @@ pub trait Host {
     /// shell holds no second copy of the format.
     fn service_health(&self) -> Result<String, String> {
         Err(String::from("the services' records cannot be read here"))
+    }
+    /// llm's `health` reply, for the `maint` agent, which may not ask llm itself.
+    /// An error when llm does not answer in a moment (it is loading or busy).
+    fn model_health(&self) -> Result<String, String> {
+        Err(String::from("the model's health cannot be read here"))
     }
     /// Revokes a standing rule's grant node, through the `Grant` handle the
     /// trusted path gave for it.

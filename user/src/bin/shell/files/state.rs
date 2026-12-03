@@ -27,6 +27,9 @@ pub const RULES: &str = "rules";
 pub const STANDING: &str = "standing";
 /// The apps kept running, never napped (`kai-keep 1`, P4).
 pub const KEEP: &str = "keep";
+/// The agents' quotas the person set (`kai-quotas 1`, F5), which llm is
+/// told again whenever it has lost one.
+pub const QUOTAS: &str = "quotas";
 /// The next packaged agent's badge (`kai-agents 1`, agents plan P4a), and
 /// where one refused at start is kept.
 pub const AGENTS: &str = "agents";
