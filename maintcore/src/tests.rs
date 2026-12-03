@@ -273,3 +273,67 @@ fn a_maint_that_starts_again_does_not_count_restarts_older_than_the_window() {
     let live = [now - 3_000, now - 2_000, now - 1_000];
     assert_eq!(watch.poll(&[seen("crasher", &live)], now).len(), 1);
 }
+
+fn quick() -> Limits {
+    Limits {
+        busy_permille: 500,
+        busy_ms: 4_000,
+    }
+}
+
+#[test]
+fn a_cpu_busy_for_the_whole_while_proposes_once_and_a_dip_starts_the_count_again() {
+    let mut watch = Watch::with_limits(quick());
+    assert_eq!(watch.load(900, 1_000), None);
+    assert_eq!(watch.load(600, 3_000), None);
+    // A sample below the limit: the count begins again.
+    assert_eq!(watch.load(100, 4_000), None);
+    assert_eq!(watch.load(900, 5_000), None);
+    assert_eq!(watch.load(900, 8_000), None);
+    let made = watch.load(900, 9_000).expect("busy for 4 seconds");
+    assert_eq!(made.why, Why::Busy);
+    assert_eq!(made.read, "ps");
+    assert_eq!(
+        made.line,
+        "The CPU has been over 50% busy for 4 seconds. See what is running with ps?"
+    );
+    // It goes on being busy: the cooldown holds the next for an hour.
+    assert_eq!(watch.load(900, 10_000), None);
+    assert!(watch.load(900, 9_000 + COOLDOWN_MS).is_some());
+}
+
+#[test]
+fn the_default_limits_ask_for_five_minutes_over_ninety_five_percent() {
+    let mut watch = Watch::new();
+    for at in 0..9 {
+        assert_eq!(watch.load(990, at * 30_000), None, "{at}");
+    }
+    assert!(watch.load(949, 300_000).is_none());
+    assert!(watch.load(990, 330_000).is_none());
+    assert!(watch.load(990, 330_000 + 300_000).is_some());
+}
+
+#[test]
+fn a_model_that_cannot_run_for_a_minute_proposes_once() {
+    let mut watch = Watch::new();
+    assert_eq!(watch.model(true, 0), None);
+    assert_eq!(watch.model(true, 30_000), None);
+    // Loading again in between: not a failure, and the count begins again.
+    assert_eq!(watch.model(false, 40_000), None);
+    assert_eq!(watch.model(true, 50_000), None);
+    assert_eq!(watch.model(true, 100_000), None);
+    let made = watch.model(true, 110_000).expect("a minute");
+    assert_eq!(made.why, Why::ModelFailed);
+    assert_eq!(made.read, "ps");
+    assert_eq!(watch.model(true, 120_000), None);
+}
+
+#[test]
+fn a_machine_proposal_that_could_not_be_posted_comes_again_after_the_back_off() {
+    let mut watch = Watch::with_limits(quick());
+    watch.load(900, 0);
+    let made = watch.load(900, 4_000).unwrap();
+    watch.unpropose(&made.service);
+    assert_eq!(watch.load(900, 5_000), None);
+    assert!(watch.load(900, 4_000 + RETRY_MS).is_some());
+}

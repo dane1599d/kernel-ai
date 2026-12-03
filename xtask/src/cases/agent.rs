@@ -472,10 +472,11 @@ pub(super) const CASES: &[TestCase] = &[
         expect: &[
             "up; maint agent",
             "maint-propose: maint and the crasher are up",
-            "maint: proposal 1: crasher restarted 3 times in 10 minutes. See whether it is running with ps?",
+            "crasher restarted 3 times in 10 minutes. See whether it is running with ps?",
+            "The CPU has been over 4% busy for 4 seconds. See what is running with ps?",
             "desktop: the history shows maint's line",
             "maint-propose: the crasher restarted 6 times and maint was still running",
-            "maint-propose: one crash loop, one proposal, and nothing changed",
+            "maint-propose: one crash loop, one busy CPU, a proposal for each, and nothing changed",
         ],
         forbid: MAINT_FORBID,
         data: Some(DATA),
@@ -485,9 +486,10 @@ pub(super) const CASES: &[TestCase] = &[
     },
 ];
 
-/// [`super::FORBID`], a second proposal for the one loop, `maint` failing to post
-/// or failing to read twice in a row (a read lost to the supervisor's first start
-/// pass is let go), and the supervisor stopping or restarting anything on request.
+/// [`super::FORBID`], a third proposal (one for the loop, one for the load), `maint`
+/// failing to post, to read the services twice in a row (a read lost to the
+/// supervisor's first start pass is let go), or to read the load, and the
+/// supervisor stopping or restarting anything on request.
 const MAINT_FORBID: &[&str] = &[
     "pkg: FAIL",
     "cannot ask yet",
@@ -495,8 +497,9 @@ const MAINT_FORBID: &[&str] = &[
     "did not reach the app",
     "supervision: supervisor died",
     super::ROOM_WARNING,
-    "maint: proposal 2:",
+    "maint: proposal 3:",
     "maint: the services were not read",
+    "maint: the load was not read",
     "the panel's line was not posted",
     "the panel was not given",
     "restarted on request",

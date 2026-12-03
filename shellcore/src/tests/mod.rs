@@ -58,6 +58,7 @@ mod guard;
 mod log;
 mod logdisk;
 mod look;
+mod maintreads;
 mod maintsteps;
 mod memory;
 mod memory_review;
