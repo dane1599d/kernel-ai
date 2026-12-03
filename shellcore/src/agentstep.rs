@@ -155,6 +155,9 @@ impl Shell {
         if let (Some(goal), "end") = (goal, text) {
             return self.goal_end(&caller, goal);
         }
+        if let (Some(goal), Some(words)) = (goal, text.strip_prefix("stopped ")) {
+            return self.goal_stopped(&caller, goal, words);
+        }
         let call = match (text.strip_prefix(EFFECT), goal) {
             (Some(effect), None) => match self.effect_call(&caller, &name, effect) {
                 Ok(call) => call,
@@ -201,6 +204,10 @@ impl Shell {
         }
         let stamp = admission.stamp();
         let id = self.take_id();
+        // What cancel offers to undo is this goal's own steps (`goalundo`).
+        if let Some(goal) = goal {
+            self.goal_book.stepped(goal, id);
+        }
         // The words the door gives an agent's line: none, so an agent
         // borrows no consent (ADR 0013 §1), and no rule of the person's
         // covers it while it runs (`agentconsent`). `acting` stays set for

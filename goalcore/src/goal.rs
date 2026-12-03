@@ -27,6 +27,33 @@ pub struct Budget {
     pub wall_ms: u64,
 }
 
+impl Budget {
+    /// No more of anything.
+    pub const NONE: Self = Self {
+        steps: 0,
+        tokens: 0,
+        wall_ms: 0,
+    };
+
+    /// This budget with `more` added to each limit, each held to its most:
+    /// tokens to `goal_set`'s ([`crate::MAX_GOAL_TOKENS`]), never below what the
+    /// budget already had.
+    pub fn plus(self, more: Self) -> Self {
+        let tokens = self
+            .tokens
+            .saturating_add(more.tokens)
+            .min(crate::MAX_GOAL_TOKENS);
+        Self {
+            steps: self.steps.saturating_add(more.steps).min(crate::MAX_STEPS),
+            tokens: tokens.max(self.tokens),
+            wall_ms: self
+                .wall_ms
+                .saturating_add(more.wall_ms)
+                .min(crate::MAX_WALL_MS),
+        }
+    }
+}
+
 /// A row's own tier, as the shell decides it: a `Run` row runs at once, an `Ask`
 /// row (no undo, or the open world) waits for the person.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

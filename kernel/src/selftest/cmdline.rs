@@ -173,6 +173,7 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=mem-settings" => Some(SelfTest::MemSettings),
             "test=agent-quota" => Some(SelfTest::AgentQuota),
             "test=goal-checkin" => Some(SelfTest::GoalCheckin),
+            "test=goal-set" => Some(SelfTest::GoalSet),
             "test=maint-propose" => Some(SelfTest::MaintPropose),
             "test=desk-default" => Some(SelfTest::DeskDefault),
             "test=desk-no-memory" => Some(SelfTest::DeskNoMemory),

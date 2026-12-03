@@ -420,7 +420,35 @@ pub(super) const ACTS: &[(&str, &str)] = &[
         CHECKIN_LINE,
         r#"{"name":"goal_set","arguments":{"text":"move the files in notes/q3 into folders","by":"1m","steps":10,"tokens":100000,"wall":"2h"}}"#,
     ),
+    // `goal-set` (G2): goal 1 for one step, which its steps stop; goal 2 for
+    // 500 steps by a minute from now, which its deadline stops; the list the
+    // case polls, and the two resumes ([`SET_STEPS`] plans both goals).
+    (
+        "sort the files in notes/q3 one at a time",
+        r#"{"name":"goal_set","arguments":{"text":"sort the files in notes/q3","steps":1,"tokens":100000,"wall":"2h"}}"#,
+    ),
+    (
+        "sort the files in notes/q3 by the minute",
+        r#"{"name":"goal_set","arguments":{"text":"keep sorting the files in notes/q3","by":"1m","steps":500,"tokens":100000,"wall":"2h"}}"#,
+    ),
+    ("show my goals", r#"{"name":"goal_list","arguments":{}}"#),
+    (
+        "resume goal 1",
+        r#"{"name":"goal_resume","arguments":{"id":1}}"#,
+    ),
+    (
+        "resume goal 2",
+        r#"{"name":"goal_resume","arguments":{"id":2}}"#,
+    ),
 ];
+
+/// `goal-set`'s goals, by their text: each step lists the folder, until a
+/// stop holds the goal.
+const SET_TEXTS: [&str; 2] = [
+    "sort the files in notes/q3",
+    "keep sorting the files in notes/q3",
+];
+const SET_STEPS: &str = r#"{"name":"fs_list","arguments":{"path":"notes/q3"}}"#;
 
 /// `goal-checkin`'s line, as `kernel/src/goal_tests.rs` types it: it names the
 /// folder and "move" as [`GOAL_LINE`] does, and its goal is the same goal, so
@@ -457,9 +485,13 @@ const GOAL_STEPS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The goals agent's next step for a plan line of `goal-run`'s goal; `None` for
-/// any other line.
+/// The goals agent's next step for a plan line of `goal-run`'s or `goal-set`'s
+/// goals; `None` for any other line.
 pub(super) fn goal_step(line: &str) -> Option<&'static str> {
+    let text = line.lines().next()?.strip_prefix("goal: ")?;
+    if SET_TEXTS.contains(&text) {
+        return Some(SET_STEPS);
+    }
     let rest = line.strip_prefix("goal: ")?.strip_prefix(GOAL_TEXT)?;
     let done = rest.lines().find_map(|l| l.strip_prefix("done: "))?;
     GOAL_STEPS

@@ -7,10 +7,11 @@
 //! - **Goals come from the shell's queue** (A-core's G2, #1092). The shell runs
 //!   `goal_set`, takes the person's one yes, sets the goal's grant ceiling and
 //!   queues `goal-add <id>` with the goal's `kai-goals 1` file; the goal rows queue
-//!   `goal-pause`, `goal-resume`, `goal-cancel` and `goal-list`. This agent takes
-//!   each with `agent-step next` and says what came of it with `agent-step report
-//!   <n> <result>`, the result in `goalcore::report`'s one shape (#1124): `ok` with
-//!   the named goals' status lines, `gone <id>`, or `err <why>`.
+//!   `goal-pause`, `goal-resume`, `goal-extend` (`goalcore::queue`), `goal-cancel`
+//!   and `goal-list`. This agent takes each with `agent-step next` and says what
+//!   came of it with `agent-step report <n> <result>`, the result in
+//!   `goalcore::report`'s one shape (#1124): `ok` with the named goals' status
+//!   lines, `gone <id>`, or `err <why>`.
 //! - **The planner** asks llm for each goal's next step as an agent `act` job
 //!   (`agent-start act`, then `agent-take`), with the goal, what is done and what
 //!   is next as the line (S13-5's form). The call it answers is a step; `say` is
@@ -133,6 +134,11 @@ fn run() -> i32 {
                 _ => {}
             }
         }
+        // What stopped a goal by itself, for the person's resume: a stop the
+        // turn made or the deadline's tick, told once each time it changes.
+        agent.tell_stops(now);
+        // A finished goal's log goes once its end is told: the heap stays bounded.
+        agent.goals.shed_finished();
         // A step on the person's card waits for them as a question does, though
         // goalcore sees the goal as active with a step in flight.
         for goal in core::mem::take(&mut agent.steps.carded) {
@@ -188,6 +194,22 @@ struct Agent {
     goals: Goals,
     planner: JobPlanner<RouteLlm, String>,
     steps: ShellSteps,
+    /// What the shell was told, or is being told, of each stopped goal.
+    told_stops: BTreeMap<u64, Told>,
+}
+
+/// Tries before goals stops telling the shell a goal's stop: the shell refused
+/// it (after its restart, say), and asking every second would never end.
+const STOP_TRIES: u32 = 4;
+
+/// One goal's stop words, and how telling the shell went.
+#[derive(Clone, PartialEq, Eq)]
+struct Told {
+    words: String,
+    taken: bool,
+    tries: u32,
+    /// Turns to wait before the next try: 2, 4, 8 after each refusal.
+    wait: u32,
 }
 
 impl Default for Agent {
@@ -196,6 +218,7 @@ impl Default for Agent {
             goals: Goals::new(),
             planner: JobPlanner::new(RouteLlm, plan_request, plan_of),
             steps: ShellSteps::default(),
+            told_stops: BTreeMap::new(),
         }
     }
 }
@@ -229,6 +252,66 @@ impl Agent {
         }
     }
 
+    /// Tells the shell what stopped each goal its budget or its deadline paused
+    /// (`goalcore::queue`'s closed set of words, every one that holds it back at
+    /// `now`), so the person's resume asks with the reason. Once per change: a
+    /// goal that goes on, or that the person paused, is forgotten here.
+    fn tell_stops(&mut self, now: u64) {
+        let mut stopped = BTreeMap::new();
+        for goal in self.goals.list() {
+            let goalcore::State::Paused(pause) = goal.state else {
+                continue;
+            };
+            if !goalcore::queue::STOPS.contains(&pause) {
+                continue;
+            }
+            let mut stops = goal.stops(now);
+            stops.push(pause);
+            stopped.insert(goal.id, goalcore::queue::stopped(&stops));
+        }
+        // Told once the shell took it. A refusal is tried again after 2, 4 and
+        // 8 turns, then no more, said once.
+        let mut told = core::mem::take(&mut self.told_stops);
+        for (goal, words) in stopped {
+            let mut now_told = match told.remove(&goal) {
+                Some(was) if was.words == words => was,
+                _ => Told {
+                    words,
+                    taken: false,
+                    tries: 0,
+                    wait: 0,
+                },
+            };
+            if now_told.taken || now_told.tries >= STOP_TRIES {
+                self.told_stops.insert(goal, now_told);
+                continue;
+            }
+            if now_told.wait > 0 {
+                now_told.wait -= 1;
+                self.told_stops.insert(goal, now_told);
+                continue;
+            }
+            let words = &now_told.words;
+            match call_shell(&format!("agent-step goal={goal} stopped {words}")) {
+                Ok(reply) if reply.starts_with("ok") => {
+                    println!("goals: goal {goal} stopped ({words})");
+                    now_told.taken = true;
+                }
+                answer => {
+                    now_told.tries += 1;
+                    now_told.wait = 1 << now_told.tries;
+                    if now_told.tries == STOP_TRIES {
+                        let why = answer.unwrap_or_else(|why| why);
+                        println!(
+                            "goals: goal {goal} stopped ({words}); the shell did not take it: {why}"
+                        );
+                    }
+                }
+            }
+            self.told_stops.insert(goal, now_told);
+        }
+    }
+
     /// One queued `goal-*` command, and what came of it.
     fn handle(&mut self, text: &str) -> Report {
         let (command, rest) = text.split_once([' ', '\n']).unwrap_or((text, ""));
@@ -246,6 +329,7 @@ impl Agent {
             ("goal-pause" | "goal-resume" | "goal-cancel", Err(_)) => {
                 Report::Err(format!("{command} takes a goal id"))
             }
+            ("goal-extend", _) => self.give(rest, now),
             _ => Report::Err(format!("unknown command {command:?}")),
         }
     }
@@ -266,6 +350,24 @@ impl Agent {
         let id = goal.id;
         match self.goals.adopt(goal.clone()) {
             Ok(()) => self.status(id),
+            Err(why) => Report::Err(why.words()),
+        }
+    }
+
+    /// `goal-extend <id> <steps> <tokens> <wall_ms> <by_ms|->`, the numbers the
+    /// shell wrote from the person's yes ([`goalcore::queue::extend`]): more
+    /// budget and/or a later deadline, all or nothing.
+    fn give(&mut self, rest: &str, now: u64) -> Report {
+        let Some((id, more, by)) = goalcore::queue::parse_extend(rest) else {
+            return Report::Err(String::from(
+                "goal-extend takes <id> <steps> <tokens> <wall_ms> <by_ms|->",
+            ));
+        };
+        if self.goals.get(id).is_none() {
+            return Report::Gone(id);
+        }
+        match self.goals.give(id, now, more, by) {
+            Ok(_) => self.status(id),
             Err(why) => Report::Err(why.words()),
         }
     }

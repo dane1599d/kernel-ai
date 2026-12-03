@@ -720,3 +720,34 @@ fn a_quoted_negation_still_refuses_a_goal() {
     );
     assert!(scope.is_err(), "{scope:?}");
 }
+
+/// A goal never holds a memory row, so its line is not read for one: "remember"
+/// or "don't forget" is how the person says the goal, and neither adds a
+/// memory row (which `grant_goal` refuses whole) nor refuses the goal.
+#[test]
+fn a_memory_word_in_a_goals_line_adds_no_row_and_refuses_nothing() {
+    for line in [
+        "sort the files in notes/q3, and remember the drafts",
+        "sort the files in notes/q3 and don't forget the drafts",
+        "sort the files in notes/q3 and list my memories",
+    ] {
+        let scope = crate::goalscope::scope(line, |_| Ok(()));
+        assert_eq!(
+            scope.map(|scope| scope.rows),
+            Ok(alloc::vec!["fs_list".to_string(), "fs_read".to_string()]),
+            "{line}"
+        );
+    }
+}
+
+/// The memory rows' cues still start an order when a goal's line is split
+/// into clauses (r236), though a goal's scope never holds them: "and remember
+/// never to touch it" is an order of its own, so the folder before it, with no
+/// topic, is refused as on main.
+#[test]
+fn a_memory_word_still_starts_an_order_in_a_goals_line() {
+    let scope =
+        crate::goalscope::scope("as for notes/q3 and remember never to touch it", |_| Ok(()));
+    assert!(scope.is_err(), "{scope:?}");
+    assert!(crate::goalscope::starts_order("remember"));
+}

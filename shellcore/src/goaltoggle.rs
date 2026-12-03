@@ -28,6 +28,15 @@ impl Shell {
         if let Err(why) = self.goal_toggles(goal) {
             return Reply::err(why);
         }
+        // A goal its budget or deadline stopped goes on only with more
+        // (`goalresume`): the resume asks, with the reason.
+        let stopped = self
+            .goal_book
+            .goal(goal)
+            .is_ok_and(|kept| !kept.stop.is_empty());
+        if !pause && stopped {
+            return self.goal_resume_stopped(id, request, goal);
+        }
         if decision.tier == agentabi::Tier::Run {
             let consent = match decision.why {
                 Why::TakenAs => "taken-as",
@@ -77,7 +86,13 @@ impl Shell {
             return Reply::err(why);
         }
         let before = match self.goal_book.goal(goal) {
-            Ok(kept) => core::mem::replace(&mut kept.state, word),
+            Ok(kept) => {
+                // A pause makes a stop the person's (goalcore's `Goal::pause`).
+                if pause {
+                    kept.stop.clear();
+                }
+                core::mem::replace(&mut kept.state, word)
+            }
             Err(why) => return Reply::err(why),
         };
         let call = call_text(row, &[CallArg::Int(goal as i64)]).unwrap_or_default();
