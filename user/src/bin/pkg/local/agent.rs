@@ -21,6 +21,9 @@
 //! - `agent-remove <name>`: an installed agent's package removed as a new
 //!   generation, and the agent withdrawn. `ok generation <n> from <parent>`.
 //!   The shell's undo is `switch-back`, then `agent-run`.
+//! - `agent-list`: each agent the current generation installs, by its
+//!   header's kind, as `<name> <sha256>` lines after `ok`: what the shell
+//!   reconciles its roster with at start (P4c-1).
 //! - `agent-run <name> badge=<n>`: the installed agent run under the badge,
 //!   as at start and after an undo: its stored object checked again first.
 //! - `install-agent <name> badge=<n>` (P3), with the package's File handle,
@@ -175,6 +178,21 @@ fn ended(withdrawn: Result<Vec<String>, String>) -> String {
         Ok(ended) => format!("withdrawn: {}", ended.join(", ")),
         Err(why) => format!("not withdrawn: {why}"),
     }
+}
+
+/// `agent-list`.
+pub(crate) fn list(vol: &mut Vol) -> Result<String, String> {
+    let current = store::current(vol)?;
+    let mut out = String::from("ok");
+    for package in store::generation(vol, current)?.packages {
+        let object = vol
+            .read(&store::object_path(&package.sha))?
+            .ok_or_else(|| format!("{}'s object is not in the store", package.name))?;
+        if is_agent(&object) {
+            out.push_str(&format!("\n{} {}", package.name, kaipkg::hex(&package.sha)));
+        }
+    }
+    Ok(out)
 }
 
 /// `agent-run <name> badge=<n>`.

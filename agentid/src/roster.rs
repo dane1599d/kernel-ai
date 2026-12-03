@@ -7,8 +7,9 @@
 //!   twice. The four built-in agents come first (`kai`, `goals`, `index`, `maint`) with
 //!   the badges 1 to 4; a packaged agent gets the next number up when it is installed,
 //!   and the number is never handed out again, even after the agent is retired.
-//! - **The name is the durable identity.** Badges do not outlive a boot; the log does.
-//!   A name belongs to one live agent at a time.
+//! - **The name is the durable identity.** A name belongs to one live agent at a
+//!   time. A packaged agent's badge outlives a boot only through the shell's roster
+//!   file ([`crate::badgefile`], [`Roster::restore`]); the log keeps the name.
 //! - **A packaged agent is its manifest.** [`Roster::install`] takes a checked
 //!   [`kaiagent::Manifest`] and binds it to a badge; the agent's ceiling at the door
 //!   and its budgets are the manifest's, and an upgrade replaces them under the same
@@ -179,6 +180,9 @@ pub enum InstallError {
     NotPackaged,
     /// An upgrade keeps the name.
     NameChanged,
+    /// A restore's badge is not a packaged one this roster minted and no live
+    /// agent holds.
+    NotMinted,
 }
 
 impl fmt::Display for InstallError {
@@ -189,6 +193,7 @@ impl fmt::Display for InstallError {
             Self::BadName => write!(f, "the manifest's id is not an agent's name"),
             Self::NotPackaged => write!(f, "no installed agent has that badge"),
             Self::NameChanged => write!(f, "an upgrade keeps the agent's name"),
+            Self::NotMinted => write!(f, "that badge is not one this roster gave out"),
         }
     }
 }
@@ -301,6 +306,33 @@ impl Roster {
 
     /// Installs `manifest`'s agent under a new badge.
     pub fn install(&mut self, manifest: Manifest) -> Result<AgentId, InstallError> {
+        let id = AgentId(self.next);
+        self.put(id, manifest)?;
+        self.next = self.next.checked_add(1).ok_or(InstallError::Full)?;
+        Ok(id)
+    }
+
+    /// Gives `manifest`'s agent back `badge`, one an earlier roster of this
+    /// device minted for it ([`crate::badgefile`]): below the next badge, a
+    /// packaged one, and held by no live agent. Minting goes on from `next`.
+    pub fn restore(&mut self, badge: u32, manifest: Manifest) -> Result<AgentId, InstallError> {
+        let held = self.agents.iter().any(|agent| agent.id.0 == badge);
+        if !(FIRST_PACKAGED..self.next).contains(&badge) || held {
+            return Err(InstallError::NotMinted);
+        }
+        let id = AgentId(badge);
+        self.put(id, manifest)?;
+        Ok(id)
+    }
+
+    /// Why [`Roster::install`] would refuse `manifest` now, if it would: a
+    /// shell saves the badge before it mints, so it asks first (r238).
+    pub fn may_install(&self, manifest: &Manifest) -> Result<(), InstallError> {
+        self.may_put(AgentId(self.next), manifest).map(|_| ())
+    }
+
+    /// `manifest`'s agent's name, if it may go on the roster as `id`.
+    fn may_put(&self, id: AgentId, manifest: &Manifest) -> Result<Name, InstallError> {
         let name = Name::new(&manifest.id).map_err(|_| InstallError::BadName)?;
         if self.by_name(name.as_str()).is_some() {
             return Err(InstallError::Taken(name));
@@ -310,17 +342,21 @@ impl Roster {
             .iter()
             .filter(|agent| agent.manifest().is_some())
             .count();
-        if packaged >= MAX_PACKAGED {
+        if packaged >= MAX_PACKAGED || id.0 == u32::MAX {
             return Err(InstallError::Full);
         }
-        let id = AgentId(self.next);
-        self.next = self.next.checked_add(1).ok_or(InstallError::Full)?;
+        Ok(name)
+    }
+
+    /// Puts `manifest`'s agent on the roster as `id`.
+    fn put(&mut self, id: AgentId, manifest: Manifest) -> Result<(), InstallError> {
+        let name = self.may_put(id, &manifest)?;
         self.agents.push(Agent {
             id,
             name,
             kind: Kind::Packaged(manifest),
         });
-        Ok(id)
+        Ok(())
     }
 
     /// Replaces a packaged agent's manifest under the same badge and name: its

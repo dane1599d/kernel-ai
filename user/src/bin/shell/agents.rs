@@ -12,6 +12,9 @@
 //!   (`agent-add`, which llm takes only on this route), and moves the package
 //!   to `pkg` (`install-agent`, which `pkg` takes only from this process),
 //!   which runs it under that badge.
+//! - **At start** the roster file is reconciled with `pkg` (P4c-1,
+//!   `Shell::reconcile_agents`), asked again every [`LLM_LOOK_NS`] until `pkg`
+//!   answers; no agent installs before.
 //! - **An llm that restarted** knows no packaged agent: when its pid changes,
 //!   each live one's `agent-add` is sent again, in rising badge order, since
 //!   llm refuses a badge below the highest it was given.
@@ -100,8 +103,9 @@ fn install(shell: &mut Shell, files: &files::Files, path: &str) -> Result<String
     };
     let name = checked.manifest.id.clone();
     let text = checked.manifest.format();
-    // Its badge's successor saved first (P4a): a restarted shell mints past it.
-    let id = match shell.install_agent(checked.manifest) {
+    // Saved first with its package's hash (P4a, P4c-1): a restarted shell
+    // mints past it, and gives it its badge back only for that package.
+    let id = match shell.install_agent(checked.manifest, kaipkg::sha256(&package)) {
         Ok(id) => id,
         Err(why) => {
             files::close(file);
@@ -165,6 +169,47 @@ fn read_bytes(file: Handle) -> Result<Vec<u8>, String> {
             other => return Err(files::unexpected(&other)),
         }
     }
+}
+
+/// Whether the start's reconcile is done, and when it was last tried.
+static RECONCILED: AtomicBool = AtomicBool::new(false);
+static RECONCILE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The start's reconcile of the roster with `pkg`, tried every
+/// [`LLM_LOOK_NS`] until `pkg` answers.
+pub fn reconcile(shell: &mut Shell) {
+    if RECONCILED.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = sys::time_ns();
+    let tried = RECONCILE_NS.load(Ordering::Relaxed);
+    if tried != 0 && now.saturating_sub(tried) < LLM_LOOK_NS {
+        return;
+    }
+    RECONCILE_NS.store(now, Ordering::Relaxed);
+    RECONCILED.store(shell.reconcile_agents(), Ordering::Relaxed);
+}
+
+/// `pkg`'s answer to one of the shell's agent requests, as long as one
+/// message (`Host::agent_pkg`).
+pub fn ask_pkg(request: &str) -> Result<Result<String, String>, String> {
+    let mut reply = alloc::vec![0u8; kabi::MAX_MESSAGE];
+    let len = sys::call_route(crate::pkg_route()?, request.as_bytes(), &mut reply, CALL_MS)
+        .map_err(|e| format!("pkg did not answer: {e:?}"))?;
+    let text = core::str::from_utf8(&reply[..len.min(reply.len())])
+        .map_err(|_| String::from("pkg's answer is not text"))?;
+    Ok(match text.strip_prefix("ok") {
+        Some(rest) => Ok(String::from(rest.strip_prefix(' ').unwrap_or(rest))),
+        None => Err(String::from(text.strip_prefix("err ").unwrap_or(text))),
+    })
+}
+
+/// llm's answer to the shell's `agent-retire` (`Host::agent_llm`).
+pub fn ask_llm(request: &str) -> Result<String, String> {
+    let mut reply = [0u8; 256];
+    let len = sys::call_route(crate::llm(), request.as_bytes(), &mut reply, CALL_MS)
+        .map_err(|e| format!("llm did not answer: {e:?}"))?;
+    Ok(String::from_utf8_lossy(&reply[..len.min(reply.len())]).into_owned())
 }
 
 /// `agent-add <badge>` and its manifest on llm's route: llm's answer.

@@ -262,6 +262,38 @@ fn a_retired_agents_memories_go_with_it() {
     assert!(on_disk(&host).contains("my sister is Ana"));
 }
 
+/// r238: an agent retired at start (its package no longer installed) loses
+/// its memories as a retire does, so a reinstall under its name has none.
+#[test]
+fn an_agent_retired_at_start_leaves_no_memories() {
+    let (host, mut shell) = with_memory("my sister is Ana");
+    let notes = install(&mut shell, "notes-agent", "read write");
+    kept(&step(
+        &mut shell,
+        notes,
+        &remember("the notes folder is tidy"),
+    ));
+    let saved = format!(
+        "kai-agents 1\nnext 6\nagent {notes} notes-agent {}\n",
+        "ab".repeat(32)
+    );
+    *host.agents_file.borrow_mut() = Some(saved);
+    host.agent_pkg
+        .borrow_mut()
+        .push((String::from("agent-list"), Ok(String::new())));
+    let mut again = super::shell(&host);
+    assert!(again.reconcile_agents());
+    assert!(
+        !on_disk(&host).contains("notes folder"),
+        "{}",
+        on_disk(&host)
+    );
+    let back = install(&mut again, "notes-agent", "read write");
+    let listed = step(&mut again, back, LIST);
+    assert!(listed.contains("Kai remembers nothing yet"), "{listed}");
+    assert!(on_disk(&host).contains("my sister is Ana"));
+}
+
 /// r224: only a change to the person's memories empties llm's conversation.
 #[test]
 fn an_agents_own_change_leaves_the_persons_conversation() {

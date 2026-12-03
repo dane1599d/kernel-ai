@@ -515,6 +515,17 @@ pub trait Host {
     fn agents_write(&self, _text: &str) -> Result<(), String> {
         Err(String::from("there is no /system/state here"))
     }
+    /// `pkg`'s answer to one of the shell's agent requests (`agent-list`,
+    /// `agent-manifest`, `agent-run`, `agent-remove`; P4c-1), as long as one
+    /// message: `Ok(Ok(rest))` after its `ok`, `Ok(Err(why))` after its `err`,
+    /// and `Err` when `pkg` did not answer.
+    fn agent_pkg(&self, _request: &str) -> Result<Result<String, String>, String> {
+        Err(String::from("there is no pkg service here"))
+    }
+    /// llm's answer to the shell's `agent-retire` on `kai`'s route.
+    fn agent_llm(&self, _request: &str) -> Result<String, String> {
+        Err(String::from("there is no llm here"))
+    }
     /// Keeps an agents file refused at start as `agents.refused`: that name.
     fn agents_set_aside(&self, _text: &str) -> Result<String, String> {
         Err(String::from("there is no /system/state here"))

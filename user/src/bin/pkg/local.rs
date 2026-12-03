@@ -16,7 +16,8 @@
 //!
 //! - `agent-manifest`, `agent-install`, `agent-remove` and `agent-run`, from
 //!   the shell only: packaged agents from the image's signed repository
-//!   ([`agent`], P4b); `install-agent`, a test boot's from a file (P3).
+//!   ([`agent`], P4b), and `agent-list` (P4c-1); `install-agent`, a test
+//!   boot's from a file (P3).
 //!
 //! Anything that fails is `err <why>`. Every other holder of a `uses=pkg`
 //! route (the desktop's catalogue, say) reads, never installs or switches.
@@ -50,11 +51,11 @@ pub(crate) fn answer(
     handles: &[Handle],
     caller: u64,
 ) -> Option<String> {
-    let (verb, rest) = text.split_once(' ')?;
+    let (verb, rest) = text.split_once(' ').unwrap_or((text, ""));
     let answer = match verb {
         "local-next" => next(vol, rest),
         "local" | "switch-back" | "install-agent" | "agent-manifest" | "agent-install"
-        | "agent-remove" | "agent-run"
+        | "agent-remove" | "agent-run" | "agent-list"
             if !from_shell(caller) =>
         {
             Err(format!("only the shell may ask for {verb}"))
@@ -64,6 +65,7 @@ pub(crate) fn answer(
         "agent-install" => agent::install_signed(vol, rest),
         "agent-remove" => agent::remove(vol, rest),
         "agent-run" => agent::run_installed(vol, rest),
+        "agent-list" => agent::list(vol),
         "local" => install(vol, rest, handles),
         "switch-back" => switch_back(vol, rest),
         _ => return None,

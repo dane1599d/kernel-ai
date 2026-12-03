@@ -279,3 +279,50 @@ fn no_badge_starts_no_agent_job() {
     );
     assert!(jobs.next_job(NOW).is_none());
 }
+
+fn retire(jobs: &mut Jobs, from: u64, badge: u64) -> String {
+    let text = format!("agent-retire {badge}");
+    let command = parse(&text).unwrap().unwrap();
+    jobs.handle(by(from), command, 0, 0, NOW)
+}
+
+/// `agent-retire` (P4c-1): only the shell's, never a built-in's; the badge's
+/// jobs, name and place go, and it is never served or added again.
+#[test]
+fn the_shell_retires_a_packaged_badge_for_good() {
+    assert_eq!(parse("agent-retire 5"), Ok(Some(Command::Retire(5))));
+    for bad in ["agent-retire", "agent-retire x", "agent-retire 5 "] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    let mut jobs = Jobs::new(Config::default(), 7);
+    assert_eq!(
+        add(&mut jobs, KAI, AGENT, &manifest("helper", 100, 64)),
+        "ok"
+    );
+    assert!(start(&mut jobs, AGENT, 10, 10).starts_with("ok "));
+    for from in [NO_AGENT, 2, AGENT, 9] {
+        assert_eq!(
+            retire(&mut jobs, from, AGENT),
+            "err only the shell retires agents"
+        );
+    }
+    for builtin in [0, KAI, 2, 3, 4] {
+        assert!(retire(&mut jobs, KAI, builtin).starts_with("err badge"));
+    }
+    assert_eq!(retire(&mut jobs, KAI, AGENT), "ok");
+    assert!(jobs.next_job(NOW).is_none(), "its job is gone");
+    assert_eq!(
+        start(&mut jobs, AGENT, 10, 10),
+        "err this agent is not an agent llm knows"
+    );
+    assert_eq!(
+        add(&mut jobs, KAI, AGENT, &manifest("helper", 100, 64)),
+        "err badge 5 was retired"
+    );
+    assert_eq!(add(&mut jobs, KAI, 9, &manifest("helper", 100, 64)), "ok");
+    // One llm never held, as a fresh llm hears at start: ok, and it changes
+    // nothing, so a lower badge the shell adds back after it is still taken.
+    let mut fresh = Jobs::new(Config::default(), 7);
+    assert_eq!(retire(&mut fresh, KAI, 8), "ok");
+    assert_eq!(add(&mut fresh, KAI, 6, &manifest("other", 100, 64)), "ok");
+}

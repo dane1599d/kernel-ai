@@ -138,6 +138,7 @@ impl Shell {
     /// wait, and a later agent installed under its name must not hear it.
     pub fn retire_agent(&mut self, id: agentid::AgentId) -> Result<(), agentid::InstallError> {
         let agent = self.roster.retire(id)?;
+        self.forget_badge(id.badge());
         let name = String::from(agent.name().as_str());
         self.trash_agents_memories(&name);
         self.agent_asks.withdraw_agent(id);
