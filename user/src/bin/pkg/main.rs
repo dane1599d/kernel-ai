@@ -747,9 +747,11 @@ fn start_app(
         Err(e) => return Err(format!("COMP_ADD {service}: {e:?}")),
     }
     let label = kabi::live::package_label(&sha);
+    // An agent package's badge is 2b-2's: none yet.
     let run = supervise::Run {
         name: &service,
         version: &label,
+        agent: None,
     };
     let mut reply = [0u8; 256];
     let len = sys::call_route(supervisor(), run.encode().as_bytes(), &mut reply, CALL_MS)
@@ -823,6 +825,7 @@ fn withdraw_apps(vol: &mut dyn Volume, from: u64, to: u64) -> Result<Vec<String>
         let withdraw = supervise::Run {
             name: &service,
             version: &label,
+            agent: None,
         };
         // A failed save or kill leaves the supervisor's record as it was, so
         // the same withdraw is sent again, a few times, before it is shown.

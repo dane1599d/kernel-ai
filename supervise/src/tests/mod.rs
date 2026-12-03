@@ -519,6 +519,7 @@ fn state_round_trips_and_damage_is_ignored() {
         (Some("p-0a1b2c3d4e5f"), None)
     );
     assert!(decode(b"supervisor-state 7\nhog 2 0 0 0 0 7 99 - 4").is_empty());
+    assert!(decode(b"supervisor-state 7\nhog 2 0 0 0 0 7 99 - 4294967296").is_empty());
     assert_eq!(
         decode(b"supervisor-state 7\nhog 2 0 0 0 0 7 99 - 5")[0].agent,
         Some(5)

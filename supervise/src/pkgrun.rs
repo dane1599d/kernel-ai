@@ -3,7 +3,7 @@
 //! the order a withdraw takes so a supervisor that dies between its steps
 //! never restarts a withdrawn version.
 
-use crate::{Folder, ServiceSpec, Start, valid_name};
+use crate::{Folder, Record, ServiceSpec, Start, valid_name};
 use alloc::format;
 use alloc::string::String;
 
@@ -110,14 +110,18 @@ impl<'a> InstalledAgent<'a> {
     }
 }
 
-/// The most agents' badges the supervisor keeps from `installed-agent`.
+/// The most agents' lines the supervisor keeps a newest badge for.
 pub const MAX_SEEN: usize = 64;
+/// The most badges it keeps in all, every one a line has had this boot.
+pub const MAX_EVER: usize = 256;
 
 /// The packaged agents' badges `pkg` told the supervisor of: each line's
-/// newest.
+/// newest, which a `run` may carry, and every one each line has had, so a
+/// badge is never a second line's though its first moved on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
-    badges: alloc::vec::Vec<(String, u64)>,
+    newest: alloc::vec::Vec<(String, u64)>,
+    ever: alloc::vec::Vec<(String, u64)>,
 }
 
 impl Seen {
@@ -135,32 +139,47 @@ impl Seen {
         if installed.badge < first {
             return Err("err not a packaged agent's badge");
         }
-        // A badge is one agent's: never a second line's.
-        if self
-            .badges
-            .iter()
-            .any(|(name, b)| *b == installed.badge && name != installed.name)
-        {
+        self.keep(installed.name, installed.badge)
+    }
+
+    /// Line `name`'s badge `badge` as its newest: never one another line has
+    /// had.
+    fn keep(&mut self, name: &str, badge: u64) -> Result<(), &'static str> {
+        if self.ever.iter().any(|(n, b)| *b == badge && n != name) {
             return Err("err that badge is another agent's");
         }
-        let full = self.badges.len() >= MAX_SEEN;
-        match self
-            .badges
-            .iter_mut()
-            .find(|(name, _)| name == installed.name)
+        let new_line = !self.newest.iter().any(|(n, _)| n == name);
+        let new_badge = !self.ever.iter().any(|(n, b)| n == name && *b == badge);
+        if (new_line && self.newest.len() >= MAX_SEEN) || (new_badge && self.ever.len() >= MAX_EVER)
         {
-            Some(entry) => entry.1 = installed.badge,
-            None if full => return Err("err too many agents"),
-            None => self
-                .badges
-                .push((String::from(installed.name), installed.badge)),
+            return Err("err too many agents");
+        }
+        match self.newest.iter_mut().find(|(n, _)| n == name) {
+            Some(entry) => entry.1 = badge,
+            None => self.newest.push((String::from(name), badge)),
+        }
+        if new_badge {
+            self.ever.push((String::from(name), badge));
         }
         Ok(())
     }
 
+    /// What a restarted supervisor knew: each saved record's badge, which
+    /// `pkg` told its predecessor of, as that line's newest (the records are
+    /// the supervisor's own state, never a caller's).
+    pub fn restore(records: &[Record]) -> Self {
+        let mut seen = Self::default();
+        for record in records {
+            if let Some(badge) = record.agent {
+                let _ = seen.keep(&record.name, badge);
+            }
+        }
+        seen
+    }
+
     /// Whether `pkg` told of `badge` as line `name`'s newest.
     pub fn holds(&self, name: &str, badge: u64) -> bool {
-        self.badges.iter().any(|(n, b)| n == name && *b == badge)
+        self.newest.iter().any(|(n, b)| n == name && *b == badge)
     }
 }
 

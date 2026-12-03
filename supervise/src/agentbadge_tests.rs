@@ -210,3 +210,43 @@ fn a_run_names_only_a_badge_pkg_installed_for_that_line() {
     );
     assert!(check_run_agent(&helper, spec("helper"), &seen).is_err());
 }
+
+/// r229: a badge newly bound for a spawn that failed is free again; one a
+/// line already held stays its.
+#[test]
+fn a_failed_spawns_new_badge_is_released() {
+    let mut bindings = Bindings::new();
+    assert!(bindings.bind(7, "helper"));
+    assert!(!bindings.bind(7, "helper"), "bound already");
+    bindings.release(7);
+    assert_eq!(bindings.check("other", true, 7, true), Ok(Some(7)));
+}
+
+/// r229: every badge a line has had stays its, not only the newest; and a
+/// restarted supervisor knows its records' badges.
+#[test]
+fn a_lines_old_badge_is_never_another_lines() {
+    let two = format!("{AGENT}\n{}", AGENT.replace("helper ", "other "));
+    let plan = plan(&two);
+    assert_eq!(plan.errors, Vec::<String>::new());
+    let spec = |name: &str| plan.services.iter().find(|s| s.name == name).unwrap();
+    let install = |text| InstalledAgent::parse(text).unwrap();
+    let mut seen = Seen::default();
+    assert_eq!(
+        seen.install(install("installed-agent helper badge=7"), spec("helper")),
+        Ok(())
+    );
+    assert_eq!(
+        seen.install(install("installed-agent helper badge=9"), spec("helper")),
+        Ok(())
+    );
+    assert_eq!(
+        seen.install(install("installed-agent other badge=7"), spec("other")),
+        Err("err that badge is another agent's")
+    );
+    let mut record = Record::new("helper");
+    record.agent = Some(9);
+    let restored = Seen::restore(&[record, Record::new("notes")]);
+    assert!(restored.holds("helper", 9));
+    assert!(!restored.holds("notes", 9));
+}

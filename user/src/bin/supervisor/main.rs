@@ -76,6 +76,7 @@ fn main() -> i32 {
     let saved = sys::state_load(&mut buf)
         .map(|len| supervise::decode(&buf[..len.min(buf.len())]))
         .unwrap_or_default();
+    pkg::restore_seen(&saved);
     let mut plan = vec![0u8; kabi::MAX_PLAN];
     let plan = match sys::plan(&mut plan) {
         Ok(len) if len > plan.len() => {

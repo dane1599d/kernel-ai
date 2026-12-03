@@ -47,8 +47,14 @@ pub(super) fn run_package(services: &mut [Service], run: supervise::Run, caller:
     String::from("ok")
 }
 
-/// The packaged agents' badges `pkg` told of (`installed-agent`, row P3).
+/// The packaged agents' badges `pkg` told of (`installed-agent`, row P3); a
+/// restarted supervisor starts from its saved records' ([`restore_seen`]).
 static SEEN: spin::Mutex<Option<supervise::Seen>> = spin::Mutex::new(None);
+
+/// What a restarted supervisor knew of agents' badges: its saved records'.
+pub(super) fn restore_seen(records: &[supervise::Record]) {
+    *SEEN.lock() = Some(supervise::Seen::restore(records));
+}
 
 fn seen() -> supervise::Seen {
     SEEN.lock().clone().unwrap_or_default()

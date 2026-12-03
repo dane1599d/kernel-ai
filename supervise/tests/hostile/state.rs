@@ -91,7 +91,7 @@ pub fn expected(text: &str) -> Vec<Record> {
         };
         let agent = match agent_at.map(|i| words[i]) {
             None | Some("-") => None,
-            Some(word) => match number(word).filter(|b| *b >= 5) {
+            Some(word) => match number(word).filter(|b| *b >= 5 && *b <= u64::from(u32::MAX)) {
                 Some(badge) => Some(badge),
                 None => continue,
             },

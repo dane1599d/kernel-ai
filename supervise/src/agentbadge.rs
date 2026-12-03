@@ -54,6 +54,8 @@ impl Bindings {
     /// The badge the kernel stamps for a SPAWN of line `name` with `badge`
     /// (0: none) by a caller that does or does not `supervise`, on a line
     /// whose own plan says `agent=pkg` or not: `None` for no packaged badge.
+    /// The kernel passes `supervises` true, as SPAWN's own gate checked
+    /// SUPERVISE; it is a parameter so the host tests hold the rule.
     pub fn check(
         &self,
         name: &str,
@@ -85,10 +87,19 @@ impl Bindings {
     }
 
     /// Line `name` now runs with `badge`, which [`Bindings::check`] passed:
-    /// it is that line's for the rest of the boot.
-    pub fn bind(&mut self, badge: u64, name: &str) {
-        if !self.bound.iter().any(|(b, _)| *b == badge) {
+    /// it is that line's for the rest of the boot. Whether it was newly
+    /// bound, which [`Bindings::release`] undoes if the spawn then failed.
+    pub fn bind(&mut self, badge: u64, name: &str) -> bool {
+        let new = !self.bound.iter().any(|(b, _)| *b == badge);
+        if new {
             self.bound.push((badge, String::from(name)));
         }
+        new
+    }
+
+    /// `badge`, newly bound for a spawn that then failed, is free again: no
+    /// process ever held it.
+    pub fn release(&mut self, badge: u64) {
+        self.bound.retain(|(b, _)| *b != badge);
     }
 }

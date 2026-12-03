@@ -228,9 +228,9 @@ pub fn decode(bytes: &[u8]) -> Vec<Record> {
             let agent = match (has_agent, has_agent.then(|| words.next()).flatten()) {
                 (false, _) => None,
                 (true, Some("-")) => None,
-                (true, Some(word)) => {
-                    Some(saved_number(word).filter(|b| *b >= kabi::handle::agent::FIRST_PACKAGED)?)
-                }
+                (true, Some(word)) => Some(saved_number(word).filter(|b| {
+                    *b >= kabi::handle::agent::FIRST_PACKAGED && *b <= u64::from(u32::MAX)
+                })?),
                 (true, None) => return None,
             };
             let recent = words.map(saved_number).collect::<Option<Vec<u64>>>()?;
