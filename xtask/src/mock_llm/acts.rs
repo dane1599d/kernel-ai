@@ -376,6 +376,20 @@ pub(super) const ACTS: &[(&str, &str)] = &[
     // `app-build` ("Kai builds apps"): the app's source is the c-app-1 round's
     // answer (`app.rs`).
     (BUILD_LINE, BUILD_CALL),
+    // `agent-quota` (F5): the person's lines that lower, raise and list the
+    // agents' quotas.
+    (
+        "set the quota of goals to 0 tokens a day",
+        r#"{"name":"agent_quota_set","arguments":{"agent":"goals","tokens":0}}"#,
+    ),
+    (
+        "set the quota of goals to 50000 tokens a day",
+        r#"{"name":"agent_quota_set","arguments":{"agent":"goals","tokens":50000}}"#,
+    ),
+    (
+        "which agents are running",
+        r#"{"name":"agent_list","arguments":{}}"#,
+    ),
     // `mem-remember` (M2): the memory rows on the person's own lines; the
     // note's line reads Notes' window first ([`READS`]).
     (

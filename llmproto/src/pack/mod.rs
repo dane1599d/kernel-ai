@@ -111,6 +111,7 @@ pub const INDEX: &[(&str, &[&str])] = &[
             "memory_forget_all",
         ],
     ),
+    ("agent", &["agent_list", "agent_quota_set"]),
 ];
 
 /// Each index group's gloss, at most [`GLOSS_TOKENS`] (ADR 0010 §6's
@@ -129,6 +130,7 @@ pub const GLOSS: &[(&str, &str)] = &[
     ("net", "web, send"),
     ("goal", "long tasks"),
     ("memory", "what Kai remembers"),
+    ("agent", "quotas"),
 ];
 /// The longest a gloss may be, in estimated tokens.
 pub const GLOSS_TOKENS: usize = 12;

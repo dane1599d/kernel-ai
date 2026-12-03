@@ -105,12 +105,13 @@ pub(crate) fn starts_order(word: &str) -> bool {
         .any(|cue| !cue.contains(' ') && plain(cue).trim() == word)
 }
 
-/// Whether a goal's line is read for `row`. Not the goal rows, nor the
-/// memory rows: a goal never holds a memory (`agentid::goalgrant::MEMORY_ROWS`),
-/// so "remember" or "don't forget" in a goal's line is how it is said, not a
-/// row it asks for, and neither adds a memory row nor refuses the goal.
+/// Whether a goal's scope looks at `row` at all: never a goal row, nor an
+/// agent row (F5: "tokens" and "quota" are a goal's words too, and a goal's
+/// ceiling never holds an agent's quota), nor a memory row (a goal never holds
+/// a memory: "remember" in its line is how it is said), nor a shell-owned read.
 fn considered(row: &Action) -> bool {
     !row.name.starts_with("goal_")
+        && !row.name.starts_with("agent_")
         && !row.name.starts_with("memory_")
         && !(row.owner == Owner::Shell && row.facts.read_only)
 }

@@ -297,6 +297,18 @@ impl Host for System {
         let _ = sys::call_route(llm(), request.as_bytes(), &mut reply, MEMORY_CALL_MS);
     }
 
+    fn agent_quota(&self, command: &str) -> Result<String, String> {
+        // llm takes `quota-*` from this route alone: its badge is `kai`'s.
+        let mut reply = vec![0u8; 1024];
+        let len = sys::call_route(llm(), command.as_bytes(), &mut reply, MEMORY_CALL_MS)
+            .map_err(|error| alloc::format!("llm did not answer ({error:?})"))?;
+        let text = String::from_utf8_lossy(&reply[..len.min(reply.len())]);
+        match text.strip_prefix("ok") {
+            Some(rest) => Ok(String::from(rest.trim_start_matches([' ', '\n']))),
+            None => Err(String::from(text.strip_prefix("err ").unwrap_or(&text))),
+        }
+    }
+
     fn forget(&self) -> Result<(), String> {
         // `new` empties llm's conversation, so it fills its slots again.
         warmth::cooled();

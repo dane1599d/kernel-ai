@@ -406,6 +406,7 @@ impl Shell {
             power: false,
             goal: None,
             memory: None,
+            quota: None,
         };
         wait(&mut pending);
         // The script `wait` left, which for a memory row names no words.

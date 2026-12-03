@@ -58,6 +58,9 @@ pub const PERMISSION_ROWS: &[&str] = &[
     "goal_resume",
     "goal_extend",
     "goal_cancel",
+    // An agent's tokens a day (F5): a goal that could raise them, the `goals`
+    // agent's own among them, could widen itself.
+    "agent_quota_set",
 ];
 /// Rows that write the person's memories (ADR 0013 section 3: an agent writes
 /// only to its own scope, and only with `memory write` in its manifest; `goals`
