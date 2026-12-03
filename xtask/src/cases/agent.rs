@@ -291,6 +291,9 @@ pub(super) const CASES: &[TestCase] = &[
             "agent-classes: index started an ask",
             "agent-classes: goals started an ask while index's was under way",
             " gave way to a job of a higher class",
+            // The run's one line: its class and why it stopped, no words of it.
+            "(Index, ask): ",
+            " ms; outranked",
             "agent-classes: goals' answer came first; index's waits",
             "agent-classes: both answers equal their answer alone; the background's came first",
         ],
