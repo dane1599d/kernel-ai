@@ -61,3 +61,16 @@ pub fn check(package: &[u8]) -> Result<Checked, String> {
     }
     Ok(Checked { header, manifest })
 }
+
+/// An image's offer of `package`, whose index entry's grants are `grants`:
+/// checked as [`check`] checks it, and its one grant must be its manifest's
+/// count of actions (`kaipkg::catalog::agent_grant`), so the catalogue's row
+/// says what the card will (agents plan P4b).
+pub fn offered(package: &[u8], grants: &[String]) -> Result<Checked, String> {
+    let checked = check(package)?;
+    let count = kaipkg::catalog::agent_grant(checked.manifest.actions.len());
+    match grants == [count.clone()] {
+        true => Ok(checked),
+        false => Err(format!("its index grant is not {count}")),
+    }
+}

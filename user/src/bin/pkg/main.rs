@@ -283,7 +283,7 @@ fn catalog_rows(vol: &mut dyn Volume) -> Result<Vec<catalog::Row>, String> {
                     .first()
                     .and_then(|(_, text)| core::str::from_utf8(text).ok())
                     .ok_or_else(|| format!("{}: no header", package.name))?;
-                let header = Header::parse(text)?;
+                let header = Header::parse_with(text, true)?;
                 let effects = kaipkg::effects::declared(&header, &object)?;
                 let size = object.len() as u64;
                 let grants = package.grants.clone();
@@ -448,6 +448,7 @@ fn image(vol: &mut FsVolume<Calls>, step: Option<&str>) -> Result<String, String
     let checked = kaipkg::image::check(&mut BootRepo, kaipkg::PROVIDED)
         .map_err(|why| format!("the image's repository is refused: {why}"))?;
     KNOWN.lock().0 = checked.indexes.clone();
+    local::agent::offer(&checked.agents);
     *IMAGE_NAMES.lock() = kaipkg::image::names(&checked);
     for (path, why) in &checked.refused {
         println!("pkg: the image's {path} is refused: {why}");
@@ -773,9 +774,8 @@ fn start_app(
     }
 }
 
-/// The service package `name`, whose object is `sha`, runs as and its artifact,
-/// if it is an app: an artifact of another app's component is refused
-/// (`kaipkg::app::service`).
+/// The service package `name` (object `sha`) runs as and its artifact, if it is
+/// an app: an artifact of another app's component is refused (`kaipkg::app::service`).
 fn app_artifact(
     vol: &mut dyn Volume,
     name: &str,
@@ -804,7 +804,7 @@ fn app_artifact(
     Ok(Some((service, artifact)))
 }
 
-/// Each app generation `from` held that generation `to` does not, withdrawn
+/// Each app or agent generation `from` held that generation `to` does not, withdrawn
 /// from the supervisor (`withdraw`), so an undo ends the build it took out;
 /// `name as label` for each one that was running. A withdraw the supervisor
 /// could not save or end is sent again, up to `supervise::WITHDRAW_TRIES`.
@@ -816,7 +816,7 @@ fn withdraw_apps(vol: &mut dyn Volume, from: u64, to: u64) -> Result<Vec<String>
             continue;
         }
         let name = &package.name;
-        let Some((service, artifact)) = app_artifact(vol, name, &package.sha)? else {
+        let Some((service, artifact)) = local::agent::service(vol, name, &package.sha)? else {
             continue;
         };
         let label = kabi::live::package_label(&kaipkg::sha256(&artifact));

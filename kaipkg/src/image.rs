@@ -14,9 +14,15 @@
 //! [`ROLE`] role lists is then checked on its own: its length and SHA-256, then
 //! its own header against its `custom.kai` index entry (cargo's rule). One that
 //! fails is refused by name and left out; the rest are kept.
+//!
+//! An agent package (`kind agent`, ADR 0013 §6) is never part of generation
+//! 1: it is offered ([`Checked::agents`]), `pkg` checks it as an agent
+//! (`kaiagent::package::check`, which this crate cannot call) before it lists
+//! it, and an install asks and takes it from the image again ([`fetch`]).
 
+use crate::Sha;
 use crate::bundle::{self, HEADER};
-use crate::header::Header;
+use crate::header::{Header, Kind};
 use crate::index::Index;
 use crate::resolve::{self, Entry, Want};
 use crate::version::Version;
@@ -52,13 +58,23 @@ pub struct Checked {
     /// The index entry of each kept package, for the catalogue
     /// (`crate::catalog`).
     pub indexes: Vec<Index>,
+    /// Each agent package the role lists, verified as any target is: offered,
+    /// never in `packages`, so the image installs no agent unasked.
+    pub agents: Vec<(Entry, Vec<u8>, Index)>,
 }
 
 /// Every package name the image's repository lists: those it keeps, and those
 /// it refuses too. `pkg` keeps these from a local build, so a refused package
 /// of the image (a damaged medium, a failed closure) cannot be squatted.
 pub fn names(checked: &Checked) -> Vec<String> {
-    let mut names: Vec<String> = checked.indexes.iter().map(|i| i.name.clone()).collect();
+    let agents = checked.agents.iter().map(|(_, _, i)| &i.name);
+    let mut names: Vec<String> = checked
+        .indexes
+        .iter()
+        .map(|i| &i.name)
+        .chain(agents)
+        .cloned()
+        .collect();
     let refused = checked.refused.iter().filter_map(|(path, _)| {
         let target = path.strip_suffix(".kpkg")?;
         Some(target.rsplit_once('-')?.0.to_string())
@@ -109,11 +125,17 @@ pub fn check(files: &mut dyn Files, provided: &[(&str, Version)]) -> Result<Chec
         ..Checked::default()
     };
     for target in targets {
-        let kept = |name: &str| checked.packages.iter().any(|(e, _)| e.name == name);
+        let kept = |name: &str| {
+            let agent = checked.agents.iter().any(|(e, ..)| e.name == name);
+            agent || checked.packages.iter().any(|(e, _)| e.name == name)
+        };
         match package(files, &target) {
             Ok((entry, ..)) if kept(&entry.name) => {
                 let why = format!("the image has another version of {}", entry.name);
                 checked.refused.push((target.path, why));
+            }
+            Ok((entry, bytes, index)) if index.kind == Kind::Agent.name() => {
+                checked.agents.push((entry, bytes, index));
             }
             Ok((entry, bytes, index)) => {
                 checked.packages.push((entry, bytes));
@@ -130,6 +152,30 @@ pub fn check(files: &mut dyn Files, provided: &[(&str, Version)]) -> Result<Chec
     let indexes = core::mem::take(&mut checked.indexes);
     checked.indexes = indexes.into_iter().filter(|i| kept(i)).collect();
     Ok(checked)
+}
+
+/// Agent package `name` whose SHA-256 is `sha`, read from the image's
+/// repository again and checked as [`check`] checks each target: its entry and
+/// bytes. An install takes the bytes from here, under metadata verified now,
+/// never from an earlier check's.
+pub fn fetch(files: &mut dyn Files, name: &str, sha: &Sha) -> Result<(Entry, Vec<u8>), String> {
+    let Listed { targets, .. } = listed(files, ROLE)?;
+    let named = |t: &TargetFile| {
+        t.hashes
+            .iter()
+            .any(|(alg, h)| alg == "sha256" && h[..] == sha[..])
+    };
+    let target = targets.iter().find(|t| named(t)).ok_or_else(|| {
+        format!("the image's repository lists no package of that sha256 for {name}")
+    })?;
+    let (entry, bytes, index) = package(files, target)?;
+    if entry.name != name || index.kind != Kind::Agent.name() {
+        return Err(format!(
+            "that sha256 is {} ({}), not agent {name}",
+            entry.name, index.kind
+        ));
+    }
+    Ok((entry, bytes))
 }
 
 /// What one role lists, from [`listed`].
@@ -216,7 +262,8 @@ fn entry_and_index(target: &TargetFile, bytes: &[u8]) -> Result<(Entry, Index), 
         .map(|(_, text)| *text)
         .ok_or("its first file is not kai-package")?;
     let text = core::str::from_utf8(text).map_err(|_| "its header is not text")?;
-    let header = Header::parse(text)?;
+    // An agent's header too: it is offered, never seeded ([`Checked::agents`]).
+    let header = Header::parse_with(text, true)?;
     index.matches(&header, text)?;
     effects::check(&header, bytes, &index.effects)?;
     app::service(&header, bytes)?;

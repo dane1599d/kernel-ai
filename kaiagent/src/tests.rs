@@ -817,3 +817,10 @@ fn a_destination_that_is_too_long_once_written_in_full_is_refused() {
     let full = format!("proto:tcp,addrs:none,{four}");
     assert!(netdest::Dest::parse(&full).is_err());
 }
+
+/// The catalogue's agent rows carry a count of actions up to kaipkg's cap,
+/// which must be this crate's own (P4b).
+#[test]
+fn the_catalogues_cap_on_actions_is_the_manifests() {
+    assert_eq!(kaipkg::catalog::MAX_AGENT_ACTIONS, MAX_ACTIONS);
+}

@@ -262,7 +262,8 @@ fn object_header(bytes: &[u8]) -> Result<Header, String> {
         .filter(|(p, _)| *p == HEADER)
         .ok_or("no header")?;
     let header = core::str::from_utf8(header).map_err(|_| "a header is not text")?;
-    Header::parse(header)
+    // An agent's too: only `pkg`'s agent path, which checks it as one, adds it.
+    Header::parse_with(header, true)
 }
 
 /// An entry for each package of `installed` whose object `index` does not

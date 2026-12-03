@@ -1,52 +1,212 @@
-//! `install-agent <name> badge=<n>` (row P3): the shell's test install of a
-//! packaged agent, the package moved as its File handle, run under the badge
-//! the shell's roster minted. Until P4's install ask, a test boot's alone.
+//! Packaged agents in `pkg` (rows P3 and P4b; ADR 0013 §6). Every request is
+//! the shell's alone (`from_shell`), and every path that admits an agent's
+//! bytes reads them as hostile first (`kaiagent::package::check`): the
+//! image's offers at boot, an install, a run of an installed one.
 //!
-//! - **From the shell alone**, by the name the kernel gave it (`from_shell`).
-//! - **Only in a test boot**: `pkg`'s plan line carries `test.boot`, which
-//!   the kernel passes on only in one (`kabi::plan::test_args`). Elsewhere
-//!   every agent package, a test fixture or not, is refused.
-//! - **Checked before anything is added**: `kaiagent::package::check` reads
-//!   the bytes as hostile, as an agent package, and its name must be `name`.
-//! - **Then the OS's own path**: the supervisor is told the badge first
-//!   (`installed-agent`, which it takes only from this process and only for
-//!   an `agent=pkg` line), then the component is added as a package version
-//!   (COMP_ADD), and `run <name> version=<label> agent=<n>` starts it, which
-//!   the kernel holds to the line's `agent=pkg`.
+//! - **Offers**: the image's agent packages are never part of generation 1
+//!   (`kaipkg::image::Checked::agents`). Each one that checks as an agent,
+//!   whose index grant is its count of actions, is listed in the catalogue
+//!   ([`offer`]); the rest are refused by name.
+//! - `agent-manifest <name>`: the installed agent's, else the image's offer's,
+//!   checked manifest, `ok <name> sha256=<hex> place=<installed|image>
+//!   may-run=<yes|no>` and the manifest's text on the lines after. The shell
+//!   asks with it, mints a badge only for a `may-run=yes`, and installs that
+//!   sha256 and no other.
+//! - `agent-install <name> sha256=<hex> badge=<n>`: the image's package of
+//!   that SHA-256, fetched again under metadata verified now and checked,
+//!   installed as a new generation and run under the badge; if it cannot run,
+//!   the generation is switched back. `ok <name> generation <n> from <parent>
+//!   as <label>`. Only signed packages: never a file, and never the mirror's
+//!   yet.
+//! - `agent-remove <name>`: an installed agent's package removed as a new
+//!   generation, and the agent withdrawn. `ok generation <n> from <parent>`.
+//!   The shell's undo is `switch-back`, then `agent-run`.
+//! - `agent-run <name> badge=<n>`: the installed agent run under the badge,
+//!   as at start and after an undo: its stored object checked again first.
+//! - `install-agent <name> badge=<n>` (P3), with the package's File handle,
+//!   in a test boot only: a test's agent, never a signed one.
+//!
+//! Running is the OS's own path: the supervisor is told the badge first
+//! (`installed-agent`, which it takes only from this process and only for an
+//! `agent=pkg` line), then the component is added as a package version
+//! (COMP_ADD), and `run <name> version=<label> agent=<n>` starts it.
 
-use super::super::{CALL_MS, supervisor};
+use super::super::{BootRepo, CALL_MS, KNOWN, Memory, NoLedger, app_artifact, now, supervisor};
+use super::ACTION;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use kabi::handle::{Handle, Kind};
+use kaiagent::package::Checked;
 use kaipkg::fsvol::FsVolume;
-use user::sys;
+use kaipkg::index::Index;
+use kaipkg::resolve::{Entry, Want};
+use kaipkg::store::{self, Ctx, Store, Volume};
+use user::{println, sys};
 
 /// The plan word a test boot's `pkg` line carries (`kabi::plan::TEST_WORD`).
 pub(crate) const TEST_BOOT: &str = "test.boot";
 /// The most bytes an agent package may be: its component and a header.
 const MAX_PACKAGE: u64 = kabi::live::MAX_ARTIFACT as u64 + 64 * 1024;
 
-/// Whether this `pkg` was started in a test boot: the kernel left its
-/// `test.boot` word in.
-fn test_boot() -> bool {
-    let mut args = [0u8; kabi::MAX_ARGS];
-    let len = sys::args(&mut args).unwrap_or(0);
-    let args = core::str::from_utf8(&args[..len.min(args.len())]).unwrap_or("");
-    args.split(' ').any(|word| word == TEST_BOOT)
+type Vol = FsVolume<super::super::Calls>;
+
+/// Lists each of the image's `agents` that checks as an agent package, and
+/// whose index grant is its manifest's count of actions, as an offer.
+pub(crate) fn offer(agents: &[(Entry, Vec<u8>, Index)]) {
+    for (entry, bytes, index) in agents {
+        let checked = kaiagent::package::offered(bytes, &index.grants);
+        match checked {
+            Ok(_) => KNOWN.lock().0.push(index.clone()),
+            Err(why) => println!("pkg: the image's agent {} is refused: {why}", entry.name),
+        }
+    }
 }
 
-/// `install-agent <name> badge=<n>`, from the shell, with the package's File
-/// handle: `ok <name> as <label>`, or why not.
-pub(crate) fn install(
-    vol: &mut FsVolume<super::super::Calls>,
-    rest: &str,
-    handles: &[Handle],
-) -> Result<String, String> {
-    if !test_boot() {
-        return Err("an agent package installs only in a test boot until P4".into());
+/// `agent-manifest <name>`.
+pub(crate) fn manifest(vol: &mut Vol, name: &str) -> Result<String, String> {
+    let (bytes, place) = match installed(vol, name)? {
+        Some(bytes) => (bytes, "installed"),
+        None => {
+            let sha = offered(name)?;
+            (kaipkg::image::fetch(&mut BootRepo, name, &sha)?.1, "image")
+        }
+    };
+    let checked = check(&bytes, name)?;
+    let runs = match may_run(name)? {
+        true => "yes",
+        false => "no",
+    };
+    Ok(format!(
+        "ok {name} sha256={} place={place} may-run={runs}\n{}",
+        kaipkg::hex(&kaipkg::sha256(&bytes)),
+        checked.manifest.format()
+    ))
+}
+
+/// `agent-install <name> sha256=<hex> badge=<n>`.
+pub(crate) fn install_signed(vol: &mut Vol, rest: &str) -> Result<String, String> {
+    let mut words = rest.split(' ');
+    let (Some(name), Some(sha), Some(badge), None) =
+        (words.next(), words.next(), words.next(), words.next())
+    else {
+        return Err("agent-install takes <name> sha256=<hex> badge=<n>".into());
+    };
+    let sha = sha
+        .strip_prefix("sha256=")
+        .and_then(kaipkg::unhex)
+        .ok_or("agent-install takes sha256=<64 hex digits>")?;
+    let text = format!("{} {name} {badge}", supervise::InstalledAgent::VERB);
+    let agent = supervise::InstalledAgent::parse(&text).ok_or("agent-install takes badge=<n>")?;
+    if installed(vol, name)?.is_some() {
+        return Err(format!("{name} is installed already"));
     }
-    let text = format!("installed-agent {rest}");
-    let installed =
+    let (entry, bytes) = kaipkg::image::fetch(&mut BootRepo, name, &sha)?;
+    check(&bytes, name)?;
+    let store = Store::default();
+    let mut ledger = NoLedger;
+    let time = now(vol);
+    let mut cx = Ctx {
+        vol,
+        ledger: &mut ledger,
+        now: time,
+        action: ACTION,
+    };
+    let parent = store::current(cx.vol)?;
+    let mut source = Memory {
+        bytes: &bytes,
+        pieces: 0,
+    };
+    let want = [Want { name, range: None }];
+    let n = store
+        .install(
+            &mut cx,
+            &mut source,
+            &[entry],
+            kaipkg::PROVIDED,
+            &want,
+            false,
+        )
+        .map_err(|why| format!("{name} is not installed: {why:?}"))?;
+    match run(&agent, &bytes) {
+        Ok(label) => Ok(format!("ok {name} generation {n} from {parent} as {label}")),
+        // Nothing runs it: the generation that holds it goes too.
+        Err(why) => {
+            let back = store.rollback(&mut cx, parent);
+            let back = back.map_or_else(
+                |e| format!("not switched back: {e:?}"),
+                |m| format!("generation {m} puts {parent}'s packages back"),
+            );
+            Err(format!("{name} did not run ({why}); {back}"))
+        }
+    }
+}
+
+/// `agent-remove <name>`.
+pub(crate) fn remove(vol: &mut Vol, name: &str) -> Result<String, String> {
+    if installed(vol, name)?.is_none() {
+        return Err(format!("{name} is not an installed agent"));
+    }
+    let store = Store::default();
+    let mut ledger = NoLedger;
+    let time = now(vol);
+    let mut cx = Ctx {
+        vol,
+        ledger: &mut ledger,
+        now: time,
+        action: ACTION,
+    };
+    let parent = store::current(cx.vol)?;
+    let n = store
+        .remove(&mut cx, &[], kaipkg::PROVIDED, &[], name)
+        .map_err(|why| format!("{name} is not removed: {why:?}"))?;
+    let ended = super::super::withdraw_apps(cx.vol, parent, n)?;
+    let ended = match ended.is_empty() {
+        true => String::from("nothing was running"),
+        false => format!("withdrawn: {}", ended.join(", ")),
+    };
+    Ok(format!("ok generation {n} from {parent}; {ended}"))
+}
+
+/// `agent-run <name> badge=<n>`.
+pub(crate) fn run_installed(vol: &mut Vol, rest: &str) -> Result<String, String> {
+    let text = format!("{} {rest}", supervise::InstalledAgent::VERB);
+    let agent =
+        supervise::InstalledAgent::parse(&text).ok_or("agent-run takes <name> badge=<n>")?;
+    let bytes = installed(vol, agent.name)?
+        .ok_or_else(|| format!("{} is not an installed agent", agent.name))?;
+    check(&bytes, agent.name)?;
+    let label = run(&agent, &bytes)?;
+    Ok(format!("ok {} as {label}", agent.name))
+}
+
+/// The service and component a withdraw of package `name` names: an app's,
+/// or an agent's (its own name), or none for anything else.
+pub(crate) fn service(
+    vol: &mut dyn Volume,
+    name: &str,
+    sha: &kaipkg::Sha,
+) -> Result<Option<(String, Vec<u8>)>, String> {
+    if let Some(app) = app_artifact(vol, name, sha)? {
+        return Ok(Some(app));
+    }
+    let object = vol
+        .read(&store::object_path(sha))?
+        .ok_or_else(|| format!("{name}'s object is not in the store"))?;
+    if kaiagent::package::check(&object).is_err() {
+        return Ok(None);
+    }
+    Ok(component(&object).map(|bytes| (name.to_string(), bytes.to_vec())))
+}
+
+/// `install-agent <name> badge=<n>` (P3), from the shell, with the package's
+/// File handle, in a test boot only: `ok <name> as <label>`, or why not.
+pub(crate) fn install(vol: &mut Vol, rest: &str, handles: &[Handle]) -> Result<String, String> {
+    if !test_boot() {
+        return Err("a package from a file installs only in a test boot".into());
+    }
+    let text = format!("{} {rest}", supervise::InstalledAgent::VERB);
+    let agent =
         supervise::InstalledAgent::parse(&text).ok_or("install-agent takes <name> badge=<n>")?;
     let [file] = handles else {
         return Err("install-agent takes the package's File handle and nothing else".into());
@@ -57,34 +217,99 @@ pub(crate) fn install(
     }
     let package = vol.read_handle(*file, MAX_PACKAGE)?;
     // Read as hostile, before anything is added.
-    let checked = kaiagent::package::check(&package)?;
-    if checked.header.name != installed.name {
+    check(&package, agent.name)?;
+    let label = run(&agent, &package)?;
+    Ok(format!("ok {} as {label}", agent.name))
+}
+
+/// Whether this `pkg` was started in a test boot: the kernel left its
+/// `test.boot` word in.
+fn test_boot() -> bool {
+    let mut args = [0u8; kabi::MAX_ARGS];
+    let len = sys::args(&mut args).unwrap_or(0);
+    let args = core::str::from_utf8(&args[..len.min(args.len())]).unwrap_or("");
+    args.split(' ').any(|word| word == TEST_BOOT)
+}
+
+/// `package` checked as an agent package named `name`.
+fn check(package: &[u8], name: &str) -> Result<Checked, String> {
+    let checked = kaiagent::package::check(package)?;
+    if checked.header.name != name {
         return Err(format!(
-            "the package is {}, not {}",
-            checked.header.name, installed.name
+            "the package is {}, not {name}",
+            checked.header.name
         ));
     }
-    let files = kaipkg::bundle::files(&package)?;
-    let component = files
+    Ok(checked)
+}
+
+/// Agent `name`'s object, if the current generation installs it as one.
+fn installed(vol: &mut dyn Volume, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let current = store::current(vol)?;
+    let Some(package) = store::generation(vol, current)?
+        .packages
+        .into_iter()
+        .find(|p| p.name == name)
+    else {
+        return Ok(None);
+    };
+    let object = vol
+        .read(&store::object_path(&package.sha))?
+        .ok_or_else(|| format!("{name}'s object is not in the store"))?;
+    match kaiagent::package::check(&object) {
+        Ok(_) => Ok(Some(object)),
+        Err(_) => Err(format!("{name} is installed, and not as an agent")),
+    }
+}
+
+/// The SHA-256 the image offers agent `name` at ([`offer`]).
+fn offered(name: &str) -> Result<kaipkg::Sha, String> {
+    KNOWN
+        .lock()
+        .0
+        .iter()
+        .find(|i| i.name == name && i.kind == "agent")
+        .map(|i| i.sha)
+        .ok_or_else(|| format!("no agent called {name} is installed or offered"))
+}
+
+/// Whether the supervisor would run agent `name` from a package: its plan
+/// line says `start=pkg agent=pkg`.
+fn may_run(name: &str) -> Result<bool, String> {
+    let ask = supervise::encode_may_run(name);
+    let mut reply = [0u8; 256];
+    let len = sys::call_route(supervisor(), ask.as_bytes(), &mut reply, CALL_MS)
+        .map_err(|e| format!("the supervisor did not answer {name}'s may-run: {e:?}"))?;
+    Ok(&reply[..len.min(reply.len())] == b"ok")
+}
+
+/// The component of a checked agent package.
+fn component(package: &[u8]) -> Option<&[u8]> {
+    kaipkg::bundle::files(package)
+        .ok()?
         .get(1)
         .map(|(_, bytes)| *bytes)
-        .ok_or("the package has no component")?;
+}
+
+/// Runs checked agent package `package` under the badge: the label it runs as.
+fn run(agent: &supervise::InstalledAgent<'_>, package: &[u8]) -> Result<String, String> {
+    let component = component(package).ok_or("the package has no component")?;
     // The supervisor first: it takes the badge only for an `agent=pkg` line,
     // so nothing is added under another line's name.
-    tell(&installed.encode())?;
+    tell(&agent.encode())?;
     let sha = kaipkg::sha256(component);
-    match sys::comp_add(installed.name, component, &sha) {
+    match sys::comp_add(agent.name, component, &sha) {
         Ok(()) | Err(kabi::Error::Busy) => {}
-        Err(e) => return Err(format!("COMP_ADD {}: {e:?}", installed.name)),
+        Err(e) => return Err(format!("COMP_ADD {}: {e:?}", agent.name)),
     }
     let label = kabi::live::package_label(&sha);
     let run = supervise::Run {
-        name: installed.name,
+        name: agent.name,
         version: &label,
-        agent: Some(installed.badge),
+        agent: Some(agent.badge),
     };
     tell(&run.encode())?;
-    Ok(format!("ok {} as {label}", installed.name))
+    Ok(label)
 }
 
 /// Sends `text` to the supervisor: Ok on its `ok`, else its words.

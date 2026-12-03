@@ -170,3 +170,14 @@ fn cut_or_bent_at_every_byte_a_package_is_read_or_refused_never_a_panic() {
         let _ = check(&bent);
     }
 }
+
+/// An image's offer lists the agent only when its index grant is its own
+/// count of actions, so the catalogue's row and the card agree (P4b).
+#[test]
+fn an_offer_names_its_count_of_actions() {
+    let grant = |text: &str| [String::from(text)];
+    assert!(kaiagent::package::offered(&good(), &grant("actions:3")).is_ok());
+    for bad in [&grant("actions:2")[..], &grant("files")[..], &[]] {
+        assert!(kaiagent::package::offered(&good(), bad).is_err(), "{bad:?}");
+    }
+}
