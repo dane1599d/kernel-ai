@@ -13,7 +13,7 @@
 use crate::actions::{How, Pending};
 use crate::actlog::{Change, Entry, Form, State};
 use crate::goalrows::Asked;
-use crate::undo::{Inverse, Name};
+use crate::undo::{Inverse, Name, Refused};
 use crate::{Reply, Shell};
 use agentabi::Tier;
 use agentabi::consent::{Decision, Why};
@@ -30,6 +30,8 @@ pub const PERSON_ONLY: &str = "agents' quotas are the person's: an agent may not
 pub(crate) struct Raise {
     agent: String,
     tokens: u32,
+    /// The quota the card showed it replacing.
+    from: Option<u32>,
 }
 
 /// One line of llm's `quota-list`.
@@ -168,15 +170,20 @@ impl Shell {
                 tier: Tier::Run,
                 consent: String::from("asked"),
             };
-            return self.quota_set(id, request, agent, tokens, how);
+            return self.quota_set(id, request, agent, tokens, now, how);
         }
         let call = call_text(
             "agent_quota_set",
             &[CallArg::Text(agent), CallArg::Int(i64::from(tokens))],
         )
         .unwrap_or_default();
-        // The card shows the call itself: its ONCE names it.
-        let question = format!("Raise {agent} from {} with {call}?", quota_words(now));
+        // The card shows the call itself: its ONCE names it. A lowering asks
+        // only for a vague line's reading, or one steered by a read.
+        let (verb, why) = match raise {
+            true => ("Raise", "a raise of an agent's quota always asks"),
+            false => ("Lower", "the request did not plainly name this change"),
+        };
+        let question = format!("{verb} {agent} from {} with {call}?", quota_words(now));
         let asked = Asked {
             call: &call,
             note: format!(
@@ -184,24 +191,38 @@ impl Shell {
                 quota_words(now)
             ),
             question,
-            why: "a raise of an agent's quota always asks",
+            why,
         };
         let raise = Raise {
             agent: String::from(agent),
             tokens,
+            from: now,
         };
         self.card_ask(id, request, asked, |pending| pending.quota = Some(raise))
     }
 
     /// Sets `agent`'s tokens a day, logged with the quota it replaced as its
-    /// undo.
-    fn quota_set(&mut self, id: u64, request: &str, agent: &str, tokens: u32, how: How) -> Reply {
+    /// undo; `from` is the quota read before, which an answer llm gave too late
+    /// is logged with once llm is seen to hold the new one.
+    fn quota_set(
+        &mut self,
+        id: u64,
+        request: &str,
+        agent: &str,
+        tokens: u32,
+        from: Option<u32>,
+        how: How,
+    ) -> Reply {
         let Some(name) = Name::new(agent) else {
             return Reply::err(format!("{agent} is not an agent"));
         };
         let before = match self.set_quota(agent, Some(tokens)) {
             Ok(before) => before,
-            Err(why) => return Reply::err(format!("Not set: {why}")),
+            // llm may have taken it after the call gave up: read what holds.
+            Err(why) => match self.quota_of(agent) {
+                Ok(Some(held)) if held == Some(tokens) => from,
+                _ => return Reply::err(format!("Not set: {why}")),
+            },
         };
         let call = call_text(
             "agent_quota_set",
@@ -256,13 +277,25 @@ impl Shell {
 
     /// The undo of an `agent_quota_set`: `agent`'s quota back to `tokens`,
     /// and the redo, the quota that undo replaced.
+    /// Only while llm still holds what the change left (`after`), unless
+    /// `anyway`: a quota moved since (llm's restart) asks first.
     pub(crate) fn revert_quota(
         &mut self,
         agent: &str,
         tokens: Option<u32>,
-    ) -> Result<(String, Inverse), String> {
-        let name = Name::new(agent).ok_or_else(|| format!("{agent} is not an agent"))?;
-        let before = self.set_quota(agent, tokens)?;
+        after: &str,
+        anyway: bool,
+    ) -> Result<(String, Inverse), Refused> {
+        let name =
+            Name::new(agent).ok_or_else(|| Refused::Failed(format!("{agent} is not an agent")))?;
+        let held = self.quota_of(agent).map_err(Refused::Failed)?;
+        let Some(held) = held else {
+            return Err(Refused::Failed(format!("{agent} is not an agent")));
+        };
+        if !anyway && quota_word(held) != after {
+            return Err(Refused::Moved(quota_words(held)));
+        }
+        let before = self.set_quota(agent, tokens).map_err(Refused::Failed)?;
         let text = format!("{agent} has {} again", quota_words(tokens));
         Ok((
             text,
@@ -271,6 +304,15 @@ impl Shell {
                 tokens: before,
             },
         ))
+    }
+
+    /// `agent`'s quota as llm holds it now: `None` if llm knows no such agent.
+    fn quota_of(&self, agent: &str) -> Result<Option<Option<u32>>, String> {
+        let text = self.quota_list()?;
+        Ok(listed(&text)
+            .iter()
+            .find(|a| a.agent == agent)
+            .map(|a| a.quota))
     }
 
     /// `show` for a raise's ask.
@@ -303,6 +345,7 @@ impl Shell {
             &pending.request,
             &raise.agent,
             raise.tokens,
+            raise.from,
             how,
         );
         self.remember(&pending, &reply.text);

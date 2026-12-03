@@ -230,14 +230,13 @@ impl Scheduler {
 
     /// Counts `tokens` against `agent`'s day for work the caller ran whole, outside
     /// [`Scheduler::next`]'s quanta (llm's slice 2a runs an agent's request as one
-    /// call): never past the day's budget, which is then spent.
+    /// call): all of them, since they ran, even past the day's budget (a run the
+    /// person's lowering met midway, F5's review r226), so a later raise does not
+    /// forgive what was spent.
     pub fn charge_whole(&mut self, agent: AgentId, tokens: u32, now: Now) {
         self.roll_day(now.day);
         if let Some(state) = self.agents.get_mut(&agent) {
-            let room = state.agent.budgets.map_or(u32::MAX, |b| {
-                b.tokens_per_day.saturating_sub(state.used_today)
-            });
-            state.used_today += tokens.min(room);
+            state.used_today = state.used_today.saturating_add(tokens);
         }
     }
 
@@ -308,7 +307,7 @@ impl Scheduler {
     }
 
     /// A new day: every agent's count starts again.
-    fn roll_day(&mut self, day: u32) {
+    pub(crate) fn roll_day(&mut self, day: u32) {
         if self.day != Some(day) {
             self.day = Some(day);
             for state in self.agents.values_mut() {

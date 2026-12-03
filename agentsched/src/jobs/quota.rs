@@ -15,7 +15,7 @@
 //! used today refuses its next request at once with `Over quota: …`.
 
 use super::{BUILTIN, Jobs, KAI};
-use crate::{AgentId, Class};
+use crate::{AgentId, Class, Now};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -75,11 +75,13 @@ fn class_word(class: Class) -> &'static str {
 }
 
 impl Jobs {
-    /// Answers quota command `quota` from the route with `badge`.
-    pub fn quota(&mut self, badge: u64, quota: Quota<'_>) -> String {
+    /// Answers quota command `quota` from the route with `badge` at `now`:
+    /// a new day starts the counts again before they are listed.
+    pub fn quota(&mut self, badge: u64, quota: Quota<'_>, now: Now) -> String {
         if badge != KAI {
             return String::from(ONLY_KAI);
         }
+        self.sched.roll_day(now.day);
         match quota {
             Quota::List => {
                 let lines: Vec<String> = BUILTIN
@@ -141,6 +143,20 @@ fn tokens_word(tokens: Option<u32>) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A new day lists no use.
+    #[test]
+    fn a_new_day_lists_no_use() {
+        let mut jobs = jobs();
+        jobs.charge(0, 0, NOW);
+        let goals = crate::AgentId(2);
+        jobs.scheduler().charge_whole(goals, 40, NOW);
+        let today = jobs.quota(KAI, Quota::List, NOW);
+        assert!(today.contains("goals background 40 none"), "{today}");
+        let tomorrow = Now { ms: 0, day: 2 };
+        let listed = jobs.quota(KAI, Quota::List, tomorrow);
+        assert!(listed.contains("goals background 0 none"), "{listed}");
+    }
+
     use super::*;
     use crate::jobs::{Caller, Command, Kind};
     use crate::{Config, Now};
@@ -165,8 +181,8 @@ mod tests {
         let mut jobs = jobs();
         let set = parse_quota("quota-set goals 0").unwrap().unwrap();
         for badge in [0, 2, 3, 4, 99] {
-            assert_eq!(jobs.quota(badge, set), ONLY_KAI, "{badge}");
-            assert_eq!(jobs.quota(badge, Quota::List), ONLY_KAI, "{badge}");
+            assert_eq!(jobs.quota(badge, set, NOW), ONLY_KAI, "{badge}");
+            assert_eq!(jobs.quota(badge, Quota::List, NOW), ONLY_KAI, "{badge}");
         }
         assert!(start(&mut jobs).starts_with("ok "));
     }
@@ -175,15 +191,15 @@ mod tests {
     fn a_quota_of_none_left_refuses_the_agent_by_name_and_none_lifts_it() {
         let mut jobs = jobs();
         let zero = parse_quota("quota-set goals 0").unwrap().unwrap();
-        assert_eq!(jobs.quota(KAI, zero), "ok none");
+        assert_eq!(jobs.quota(KAI, zero, NOW), "ok none");
         assert_eq!(
             start(&mut jobs),
             "err Over quota: goals used 0 tokens today"
         );
         let lift = parse_quota("quota-set goals none").unwrap().unwrap();
-        assert_eq!(jobs.quota(KAI, lift), "ok 0");
+        assert_eq!(jobs.quota(KAI, lift, NOW), "ok 0");
         assert!(start(&mut jobs).starts_with("ok "));
-        let list = jobs.quota(KAI, Quota::List);
+        let list = jobs.quota(KAI, Quota::List, NOW);
         assert_eq!(
             list,
             "ok\ngoals background 0 none waiting\nindex index 0 none idle\nmaint background 0 none idle"
@@ -204,6 +220,12 @@ mod tests {
         ] {
             assert!(parse_quota(bad).is_err(), "{bad}");
         }
+        // An agent's badge never reaches them: llm refuses it at the gate.
+        for badge in [2, 3, 4] {
+            for text in ["quota-list", "quota-set goals none"] {
+                assert!(!crate::jobs::may_serve(badge, text), "{badge} {text}");
+            }
+        }
         // Answered beside an agent's running job, which goes on.
         for text in ["quota-list", "quota-set goals 5"] {
             assert_eq!(
@@ -213,6 +235,9 @@ mod tests {
         }
         let mut jobs = jobs();
         let kai = parse_quota("quota-set kai 5").unwrap().unwrap();
-        assert_eq!(jobs.quota(KAI, kai), "err kai is not an agent llm knows");
+        assert_eq!(
+            jobs.quota(KAI, kai, NOW),
+            "err kai is not an agent llm knows"
+        );
     }
 }

@@ -110,11 +110,17 @@ fn considered(row: &Action) -> bool {
 }
 
 /// Whether a goal's ceiling may hold `row`: not a shell-owned change (a
-/// permission or a restart), never-tier, a send or an install.
+/// permission or a restart), never-tier, a send or an install, nor a row
+/// `agentid::Roster::grant_goal` refuses (a permission, such as an agent's
+/// quota, or a memory write): an ask that named one would waste the
+/// person's yes, since the ceiling is then refused whole.
 fn may_hold(row: &Action) -> bool {
+    use agentid::goalgrant::{MEMORY_ROWS, PERMISSION_ROWS};
     row.owner != Owner::Shell
         && agentabi::derive(row) != Tier::Never
         && !agentid::goalgrant::sends_or_installs(row)
+        && !PERMISSION_ROWS.contains(&row.name)
+        && !MEMORY_ROWS.contains(&row.name)
         && !reaches_past_folders(row)
 }
 
