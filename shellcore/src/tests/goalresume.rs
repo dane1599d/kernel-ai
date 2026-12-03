@@ -191,3 +191,38 @@ fn stopped_takes_only_the_closed_set_and_only_from_goals() {
         format!("err {GOALS_ONLY}")
     );
 }
+
+#[test]
+fn a_report_of_the_goal_still_stopped_keeps_its_resume_and_one_going_on_drops_it() {
+    let (host, mut shell) = with_goal();
+    step(&mut shell, GOALS, "goal=1 stopped paused-tokens");
+    // The person's own extend gives steps, not the tokens it lacked.
+    host.calls.borrow_mut().push_back(call(
+        r#"{"name":"goal_extend","arguments":{"id":1,"steps":5}}"#,
+    ));
+    let asked = shell.eval("give goal 1 five more steps");
+    assert!(allow(&host, &mut shell, &asked).ok);
+    assert!(!shell.goal_book_list().contains("goal 1 stopped"));
+    step(&mut shell, GOALS, "next");
+    step(&mut shell, GOALS, "report 2 ok\ngoal 1 paused-tokens 3/15");
+    assert!(shell.goal_book_list().contains("goal 1 stopped"));
+    let card = resume(&host, &mut shell);
+    assert!(
+        question(&card).contains("5000 tokens (10000 in all)"),
+        "{card:?}"
+    );
+    shell.eval(&format!("answer {} deny", card.confirm.unwrap()));
+    // A report of it no longer stopped by itself drops the stop.
+    host.calls
+        .borrow_mut()
+        .push_back(call(r#"{"name":"goal_pause","arguments":{"id":1}}"#));
+    assert!(shell.eval("please pause goal 1 for now").ok);
+    let taken = step(&mut shell, GOALS, "next");
+    assert!(taken.starts_with("ok #3 goal-pause 1"), "{taken}");
+    step(&mut shell, GOALS, "report 3 ok\ngoal 1 paused 3/15");
+    assert!(
+        shell.goal_book_list().contains("goal 1 paused"),
+        "{}",
+        shell.goal_book_list()
+    );
+}

@@ -131,10 +131,12 @@ fn run() -> i32 {
             match event {
                 Event::Done { goal } | Event::Failed { goal } => end(*goal),
                 Event::Waiting { goal, .. } => agent.park_ask(*goal),
-                Event::Paused { goal, pause } => stopped(&agent.goals, *goal, *pause, now),
                 _ => {}
             }
         }
+        // What stopped a goal by itself, for the person's resume: a stop the
+        // turn made or the deadline's tick, told once each time it changes.
+        agent.tell_stops(now);
         // A step on the person's card waits for them as a question does, though
         // goalcore sees the goal as active with a step in flight.
         for goal in core::mem::take(&mut agent.steps.carded) {
@@ -190,6 +192,8 @@ struct Agent {
     goals: Goals,
     planner: JobPlanner<RouteLlm, String>,
     steps: ShellSteps,
+    /// The stop words the shell was last told for each stopped goal.
+    told_stops: BTreeMap<u64, String>,
 }
 
 impl Default for Agent {
@@ -198,6 +202,7 @@ impl Default for Agent {
             goals: Goals::new(),
             planner: JobPlanner::new(RouteLlm, plan_request, plan_of),
             steps: ShellSteps::default(),
+            told_stops: BTreeMap::new(),
         }
     }
 }
@@ -227,6 +232,41 @@ impl Agent {
             let result = self.handle(command).encode();
             if let Err(why) = call_shell(&format!("agent-step report {id} {result}")) {
                 println!("goals: report {id}: {why}");
+            }
+        }
+    }
+
+    /// Tells the shell what stopped each goal its budget or its deadline paused
+    /// (`goalcore::queue`'s closed set of words, every one that holds it back at
+    /// `now`), so the person's resume asks with the reason. Once per change: a
+    /// goal that goes on, or that the person paused, is forgotten here.
+    fn tell_stops(&mut self, now: u64) {
+        let mut stopped = BTreeMap::new();
+        for goal in self.goals.list() {
+            let goalcore::State::Paused(pause) = goal.state else {
+                continue;
+            };
+            if !goalcore::queue::STOPS.contains(&pause) {
+                continue;
+            }
+            let mut stops = goal.stops(now);
+            stops.push(pause);
+            stopped.insert(goal.id, goalcore::queue::stopped(&stops));
+        }
+        // Told only once the shell took it: a failed call is tried next turn.
+        let told = core::mem::take(&mut self.told_stops);
+        for (goal, words) in stopped {
+            if told.get(&goal) == Some(&words) {
+                self.told_stops.insert(goal, words);
+                continue;
+            }
+            match call_shell(&format!("agent-step goal={goal} stopped {words}")) {
+                Ok(reply) if reply.starts_with("ok") => {
+                    println!("goals: goal {goal} stopped ({words})");
+                    self.told_stops.insert(goal, words);
+                }
+                Ok(reply) => println!("goals: goal {goal} stopped ({words}): {reply}"),
+                Err(why) => println!("goals: goal {goal} stopped ({words}): {why}"),
             }
         }
     }
@@ -322,27 +362,6 @@ impl Agent {
         if let Some(next) = self.goals.get_mut(id).and_then(Goal::park_ask) {
             println!("goals: goal {id} paused: {next}");
         }
-    }
-}
-
-/// Tells the shell what stopped goal `goal` (`pause`, and whatever else holds it
-/// back at `now`), in `goalcore::queue`'s closed set of words, so the person's
-/// resume asks with the reason.
-fn stopped(goals: &Goals, goal: u64, pause: goalcore::Pause, now: u64) {
-    let Some(kept) = goals.get(goal) else {
-        return;
-    };
-    let mut stops = kept.stops(now);
-    if !stops.contains(&pause) {
-        stops.push(pause);
-    }
-    let words = goalcore::queue::stopped(&stops);
-    if words.is_empty() {
-        return;
-    }
-    match call_shell(&format!("agent-step goal={goal} stopped {words}")) {
-        Ok(reply) => println!("goals: goal {goal} stopped ({words}): {reply}"),
-        Err(why) => println!("goals: goal {goal} stopped ({words}): {why}"),
     }
 }
 
