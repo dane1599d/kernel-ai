@@ -43,6 +43,7 @@ mod door_build;
 mod effects;
 mod fake_files;
 mod fake_host;
+mod fake_memory;
 mod fake_system;
 mod files;
 mod fuzz;
