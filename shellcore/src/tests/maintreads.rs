@@ -3,9 +3,10 @@
 //! a process. Both are `maint`'s alone, and the load is read no faster than the
 //! shell can spare.
 
+use super::agentstep::RR;
 use super::agentstep::{step, with_agent};
 use super::*;
-use crate::maintstep::MIN_STATS_GAP_NS;
+use crate::maintstep::{MIN_HEALTH_GAP_NS, MIN_STATS_GAP_NS, SAME_LINE_NS};
 use alloc::boxed::Box;
 use kabi::sched::{SchedStats, ThreadRecord};
 
@@ -97,11 +98,8 @@ fn the_load_is_read_no_faster_than_the_gap_and_the_window_is_watched_once_each()
     let mut shell = shell_on(&host);
     assert!(step(&mut shell, MAINT, "stats").starts_with("ok stats"));
     host.clock.set(host.clock.get() + MIN_STATS_GAP_NS - 1);
-    let told = step(&mut shell, MAINT, "stats");
-    assert!(
-        told.starts_with("err ") && told.contains("a moment ago"),
-        "{told}"
-    );
+    // Not due is no error: `maint` waits and asks again.
+    assert_eq!(step(&mut shell, MAINT, "stats"), "ok stats later");
     assert_eq!(host.windows.get(), 1, "a refused read watched nothing");
     host.clock.set(host.clock.get() + 1);
     assert!(step(&mut shell, MAINT, "stats").starts_with("ok stats"));
@@ -112,14 +110,67 @@ fn the_load_is_read_no_faster_than_the_gap_and_the_window_is_watched_once_each()
 fn the_models_state_is_the_word_in_healths_status_and_nothing_around_it() {
     let host = MachineHost::new();
     let mut shell = shell_on(&host);
+    let read = |shell: &mut Shell| {
+        host.clock.set(host.clock.get() + MIN_HEALTH_GAP_NS);
+        step(shell, MAINT, "health")
+    };
     // llm does not answer: an error, not a state.
-    assert!(step(&mut shell, MAINT, "health").starts_with("err "));
+    assert!(read(&mut shell).starts_with("err "));
     *host.health.borrow_mut() = Ok("ok Qwen at /models/q.gguf; status state=failed tps10=0".into());
-    assert_eq!(step(&mut shell, MAINT, "health"), "ok health state=failed");
+    assert_eq!(read(&mut shell), "ok health state=failed");
     *host.health.borrow_mut() = Ok(format!("err {}", llmproto::chat::NO_MODEL));
-    assert_eq!(step(&mut shell, MAINT, "health"), "ok health state=none");
+    assert_eq!(read(&mut shell), "ok health state=none");
     *host.health.borrow_mut() = Ok("ok something else entirely".into());
-    assert!(step(&mut shell, MAINT, "health").starts_with("err "));
+    assert!(read(&mut shell).starts_with("err "));
+}
+
+#[test]
+fn the_models_state_is_read_no_faster_than_a_minute_apart() {
+    let host = MachineHost::new();
+    *host.health.borrow_mut() = Ok("ok x; status state=ready tps10=85".into());
+    let mut shell = shell_on(&host);
+    assert_eq!(step(&mut shell, MAINT, "health"), "ok health state=ready");
+    host.clock.set(host.clock.get() + MIN_HEALTH_GAP_NS - 1);
+    assert_eq!(step(&mut shell, MAINT, "health"), "ok health later");
+    host.clock.set(host.clock.get() + 1);
+    assert_eq!(step(&mut shell, MAINT, "health"), "ok health state=ready");
+}
+
+#[test]
+fn neither_is_read_while_a_card_waits_for_the_person() {
+    let (host, mut shell, other) = with_agent();
+    // Another agent's change puts a card in front of the person.
+    assert!(step(&mut shell, other, RR).starts_with("ok asked "));
+    assert!(shell.desk_ask_waiting());
+    assert_eq!(step(&mut shell, MAINT, "stats"), "ok stats waiting");
+    assert_eq!(step(&mut shell, MAINT, "health"), "ok health waiting");
+    // Nothing was read, so nothing was stamped: they are due when it is answered.
+    assert!(host.health.borrow().is_none());
+}
+
+#[test]
+fn a_line_maint_posted_is_not_posted_again_for_an_hour_even_by_a_maint_that_began_again() {
+    let host = MachineHost::new();
+    let mut shell = shell_on(&host);
+    let line = "crasher restarted 3 times in 10 minutes. See whether it is running with ps?";
+    assert_eq!(
+        step(&mut shell, MAINT, &format!("post {line}")),
+        "ok posted"
+    );
+    // A new `maint` has no memory of it; the shell has.
+    host.clock.set(host.clock.get() + SAME_LINE_NS - 1);
+    assert_eq!(
+        step(&mut shell, MAINT, &format!("post {line}")),
+        "ok posted already"
+    );
+    assert_eq!(shell.take_maint_posts(), [line]);
+    host.clock.set(host.clock.get() + 1);
+    assert_eq!(
+        step(&mut shell, MAINT, &format!("post {line}")),
+        "ok posted"
+    );
+    // Another line is its own.
+    assert_eq!(step(&mut shell, MAINT, "post other"), "ok posted");
 }
 
 #[test]

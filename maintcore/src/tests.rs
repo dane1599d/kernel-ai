@@ -337,3 +337,28 @@ fn a_machine_proposal_that_could_not_be_posted_comes_again_after_the_back_off() 
     assert_eq!(watch.load(900, 5_000), None);
     assert!(watch.load(900, 4_000 + RETRY_MS).is_some());
 }
+
+#[test]
+fn the_machines_names_are_outside_the_cap_on_services() {
+    let mut watch = Watch::with_limits(quick());
+    // 64 services proposed fill the cap.
+    for n in 0..MAX_SERVICES {
+        watch.observe(Signal::Fault {
+            service: alloc::format!("svc-{n}"),
+            at_ms: 0,
+        });
+    }
+    assert!(
+        watch
+            .observe(Signal::Fault {
+                service: "one-more".to_string(),
+                at_ms: 0
+            })
+            .is_none()
+    );
+    // The load is still proposed, and the model's state, and with room to spare.
+    watch.load(900, 0);
+    assert!(watch.load(900, 4_000).is_some());
+    assert!(watch.model(true, 0).is_none());
+    assert!(watch.model(true, 60_000).is_some());
+}

@@ -12,7 +12,7 @@
 //!
 //! `spin` holds one CPU busy for good. `maint`, started with `busy_permille=40
 //! busy_ms=4000 stats_ms=12000` (the defaults are 95% for 5 minutes, read every 30
-//! s), asks the shell for the load, a second's watch of the scheduler summed into
+//! s), asks the shell for the load, a short watch of the scheduler summed into
 //! one number, and finds it over the limit in two readings: one more line, "The CPU
 //! has been over 4% busy for 4 seconds". The loop's line and the load's come in
 //! either order, one each.

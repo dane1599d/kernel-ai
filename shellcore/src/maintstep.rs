@@ -6,8 +6,12 @@
 //! The load and the model's state are summaries (`ok stats busy=<permille>
 //! cpus=<n>`, `ok health state=<word>`): no process, pid or service in them, so the
 //! protected services stay out of what `maint` sees. Reading the load watches the
-//! scheduler for a second, during which the shell serves nothing else, so it is
-//! given no more often than every [`MIN_STATS_GAP_NS`].
+//! scheduler for [`STATS_WINDOW_MS`], during which the shell serves nothing else,
+//! so it is given no more often than every [`MIN_STATS_GAP_NS`], and the model's
+//! state no more often than every [`MIN_HEALTH_GAP_NS`]. Neither is read while a
+//! card waits for the person. A reading not due answers `ok stats later` (or
+//! `waiting`), which is no error. The shell also keeps when each line was posted, so
+//! a `maint` that starts again does not say it again within [`SAME_LINE_NS`].
 //!
 //! The lines it posts have a queue of their own, small, so they never push out a
 //! goal's. The shell gives them to `desktop` under `maint`'s name
@@ -22,10 +26,18 @@ use alloc::vec::Vec;
 /// What any other agent is told.
 pub const MAINT_ONLY: &str = "only the maint agent reads the services";
 /// How long the scheduler is watched for one reading of the load.
-const STATS_WINDOW_MS: u64 = 1_000;
+const STATS_WINDOW_MS: u64 = 200;
 /// The least time between two readings of the load: the shell is held for a
-/// window each, so one in ten seconds is a tenth of its time at most.
+/// window each, so one in ten seconds is a fiftieth of its time at most.
 pub const MIN_STATS_GAP_NS: u64 = 10_000_000_000;
+/// The least time between two reads of the model's state (llm may be busy, and the
+/// shell waits for it).
+pub const MIN_HEALTH_GAP_NS: u64 = 60_000_000_000;
+/// How long a line is not posted again: an hour, `maint`'s own cooldown kept
+/// where a `maint` that starts again cannot lose it.
+pub const SAME_LINE_NS: u64 = 3_600_000_000_000;
+/// The most lines remembered for it.
+const MAX_SAID: usize = 32;
 /// The most of `maint`'s lines waiting for the panel.
 const MAX_MAINT_POSTS: usize = 4;
 
@@ -33,8 +45,11 @@ const MAX_MAINT_POSTS: usize = 4;
 #[derive(Default)]
 pub(crate) struct MaintBook {
     posts: Vec<String>,
-    /// The scheduler's clock at the last reading of the load.
+    /// The scheduler's clock at the last reading of the load, and of `health`.
     stats_at_ns: Option<u64>,
+    health_at_ns: Option<u64>,
+    /// Each line posted lately, and when.
+    said: Vec<(String, u64)>,
 }
 
 impl Shell {
@@ -70,6 +85,9 @@ impl Shell {
     /// `ok stats busy=<permille> cpus=<n>`: how busy the CPUs were over the last
     /// second, in thousandths of all of them.
     fn maint_stats(&mut self) -> Reply {
+        if self.desk_ask_waiting() {
+            return Reply::ok("stats waiting");
+        }
         let now = match self.host.sched_stats(0) {
             Ok(header) => header.now_ns,
             Err(error) => return Reply::err(format!("the scheduler cannot be read: {error:?}")),
@@ -79,7 +97,7 @@ impl Shell {
             .stats_at_ns
             .is_some_and(|last| now.saturating_sub(last) < MIN_STATS_GAP_NS)
         {
-            return Reply::err("the load was read a moment ago");
+            return Reply::ok("stats later");
         }
         self.maint_book.stats_at_ns = Some(now);
         match self.host.sched_stats(STATS_WINDOW_MS) {
@@ -97,6 +115,18 @@ impl Shell {
     /// `ok health state=<word>`: the local model's state, as llm's `health`
     /// says it, and nothing of the words around it.
     fn maint_health(&mut self) -> Reply {
+        if self.desk_ask_waiting() {
+            return Reply::ok("health waiting");
+        }
+        let now = self.host.now_ns();
+        let book = &mut self.maint_book;
+        if book
+            .health_at_ns
+            .is_some_and(|last| now.saturating_sub(last) < MIN_HEALTH_GAP_NS)
+        {
+            return Reply::ok("health later");
+        }
+        book.health_at_ns = Some(now);
         match self.host.model_health() {
             Err(why) => Reply::err(one_line(&why)),
             Ok(text) => match llmproto::health::state_of(&text) {
@@ -113,6 +143,16 @@ impl Shell {
         if line.is_empty() {
             return Reply::err("usage: agent-step post <line>");
         }
+        let now = self.host.now_ns();
+        let said = &mut self.maint_book.said;
+        said.retain(|(_, at)| now.saturating_sub(*at) < SAME_LINE_NS);
+        if said.iter().any(|(was, _)| *was == line) {
+            return Reply::ok("posted already");
+        }
+        if said.len() >= MAX_SAID {
+            said.remove(0);
+        }
+        said.push((line.clone(), now));
         let posts = &mut self.maint_book.posts;
         if posts.len() >= MAX_MAINT_POSTS {
             posts.remove(0);

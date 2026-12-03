@@ -20,7 +20,8 @@
 //! - **The machine.** Every [`STATS_MS`] it asks for the CPUs' load (`agent-step
 //!   stats`, SCHED_STATS summed up by the shell into one number) and every
 //!   [`HEALTH_MS`] for the local model's state (`agent-step health`). Both are
-//!   one line with no process or service in it. A load over 95% for 5 minutes, or
+//!   one line with no process or service in it; the shell answers `later` when
+//!   one is not due and `waiting` while a card waits for the person. A load over 95% for 5 minutes, or
 //!   a model that has not been able to run for a minute, is one proposal too. The
 //!   start line's `busy_permille=` and `busy_ms=` set the first limit, `stats_ms=`
 //!   how often it is read, for a case that cannot wait 5 minutes.
@@ -50,8 +51,9 @@ const POLL_MS: u64 = 500;
 /// How often the CPUs' load is read, unless `stats_ms=` says otherwise. The shell
 /// gives it no oftener than every 10 s.
 const STATS_MS: u64 = 30_000;
-/// How often the model's state is read.
-const HEALTH_MS: u64 = 10_000;
+/// How often the model's state is read; the shell gives it no oftener than every
+/// minute.
+const HEALTH_MS: u64 = 60_000;
 /// The shell's route, after llm's in the plan line's `uses=llm+shell`.
 const SHELL: usize = 1;
 
@@ -95,9 +97,16 @@ fn main() -> i32 {
             }
         }
         if now.saturating_sub(stats_at) >= stats_ms {
-            stats_at = now;
-            match call_shell("agent-step stats").and_then(|reply| field(&reply, "stats busy")) {
-                Ok(busy) => {
+            let reply = call_shell("agent-step stats");
+            // From when the shell answered, not from when it was asked: its own
+            // gap runs from its side of the call.
+            stats_at = sys::time_ns() / 1_000_000;
+            match reply.and_then(|reply| match not_due(&reply, "stats") {
+                true => Ok(None),
+                false => field(&reply, "stats busy").map(Some),
+            }) {
+                Ok(None) => {}
+                Ok(Some(busy)) => {
                     said[0] = false;
                     if let Some(proposal) = watch.load(busy as u32, now) {
                         propose(&mut watch, &mut proposals, proposal);
@@ -111,8 +120,10 @@ fn main() -> i32 {
             }
         }
         if now.saturating_sub(health_at) >= HEALTH_MS {
-            health_at = now;
-            match call_shell("agent-step health") {
+            let reply = call_shell("agent-step health");
+            health_at = sys::time_ns() / 1_000_000;
+            match reply {
+                Ok(reply) if not_due(&reply, "health") => {}
                 Ok(reply) if reply.starts_with("ok health state=") => {
                     said[1] = false;
                     let failed = reply.trim_end() == "ok health state=failed";
@@ -145,6 +156,15 @@ fn propose(watch: &mut Watch, proposals: &mut u32, proposal: Proposal) {
         println!("maint: the panel's line was not posted: {why}");
         watch.unpropose(&proposal.service);
     }
+}
+
+/// Whether the shell said the reading is not due (`ok stats later`, `ok health
+/// waiting`): it is no failure, and nothing was read.
+fn not_due(reply: &str, what: &str) -> bool {
+    reply
+        .strip_prefix("ok ")
+        .and_then(|rest| rest.strip_prefix(what))
+        .is_some_and(|rest| matches!(rest.trim(), "later" | "waiting"))
 }
 
 /// The number after `key=` in a reply `ok <key>=<n> ...`.

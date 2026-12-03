@@ -175,7 +175,11 @@ impl Watch {
         {
             return None;
         }
-        if !self.proposed.contains_key(&service) && self.proposed.len() >= MAX_SERVICES {
+        // The machine's own names (`!cpu`, `!model`) are not services: they are not
+        // counted in the cap, and the cap does not stop them.
+        let machine = service.starts_with('!');
+        let services = self.proposed.keys().filter(|k| !k.starts_with('!')).count();
+        if !machine && !self.proposed.contains_key(&service) && services >= MAX_SERVICES {
             return None;
         }
         self.proposed.insert(service.clone(), at_ms);
