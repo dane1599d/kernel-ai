@@ -21,9 +21,13 @@
 //!   own scope, which never reaches the person's prompt.
 //! - **Room for the person.** The store holds each agent to its own cap and
 //!   all agents together to half of it (`kaimem::store::MAX_PER_AGENT`,
-//!   `MAX_FOR_AGENTS`), so no agent blocks the person's remember or undo.
-//! - **Retired, forgotten.** Retiring an agent trashes its scope, which the
-//!   sweep then purges: a later package under its name starts with none.
+//!   `MAX_FOR_AGENTS`), on a remember and on an undo or redo that brings one
+//!   back: the person always has at least 256 places; above that, free room
+//!   is open to agents until they hold 256 together.
+//! - **Retired, forgotten.** Retiring an agent removes its scope for good: its
+//!   live files and their trashed versions are dropped, no entry's undo brings
+//!   one back, and a file of a removed agent's scope never comes back
+//!   (`restore_check`): a later package under its name starts with none.
 //! - **The person's conversation** is emptied only for a change to the
 //!   person's own memories: an agent's forget or edit leaves it be.
 //! - **Never the person's words.** The person's prompt carries scope `all`
@@ -136,32 +140,105 @@ impl Shell {
             }
             _ => Reply::err(PERSON_ONLY),
         };
-        for_agent(reply)
+        // A list's words are the memories': they are shown as kept.
+        match row {
+            "memory_list" | "memory_search" => reply,
+            _ => for_agent(reply),
+        }
     }
 
-    /// Trashes every memory of retired agent `name`'s scope, which the sweep
-    /// purges after 10 minutes: a later agent under its name finds none.
+    /// Removes every memory of retired agent `name`'s scope for good: each
+    /// live file of the scope on the volume, those the store left out too,
+    /// and every trashed version of a memory it held, dropped from the trash
+    /// at once; and no log entry keeps an undo that would bring one back. A
+    /// later agent under its name finds none. What could not go is audited
+    /// and told to the person.
     pub(crate) fn trash_agents_memories(&mut self, name: &str) {
         let scope = Scope::Agent(name.to_string());
-        let theirs: alloc::vec::Vec<u64> = match self.memories() {
-            Ok(store) => store
-                .list(Who::User)
+        let mut left = 0;
+        // The volume's own files, not the store's: a doubled or left-out one
+        // in the scope goes too.
+        let files = self.host.memory_files().unwrap_or_else(|why| {
+            self.host.audit(&format!(
+                "memory: {name}'s memories could not be read: {why}"
+            ));
+            left += 1;
+            alloc::vec::Vec::new()
+        });
+        let mut ids: alloc::collections::BTreeSet<u64> = alloc::collections::BTreeSet::new();
+        let mut names = alloc::vec::Vec::new();
+        for (file, text) in &files {
+            let Some((id, _)) = crate::memstore::file_id(file) else {
+                continue;
+            };
+            let read = kaimem::record::decode(text);
+            if read.is_ok_and(|read| read.memories.iter().any(|m| m.scope == scope)) {
+                ids.insert(id);
+                names.push(file.clone());
+            }
+        }
+        // Every memory its own entries changed was its own scope's.
+        for entry in self.log.entries().filter(|e| e.agent.as_str() == name) {
+            for change in &entry.changes {
+                if let Some(crate::undo::Inverse::Memory { id, .. }) = change.inverse {
+                    ids.insert(id);
+                }
+            }
+        }
+        if !names.is_empty() {
+            let ops: alloc::vec::Vec<crate::host::MemoryOp<'_>> = names
                 .iter()
-                .filter(|m| m.scope == scope)
-                .map(|m| m.id)
-                .collect(),
-            Err(why) => {
-                self.host.audit(&format!(
-                    "memory: {name}'s memories could not be read: {why}"
-                ));
-                return;
-            }
-        };
-        for memory in theirs {
-            if let Err(why) = self.trash_memory(memory) {
+                .map(|n| crate::host::MemoryOp::Trash(n))
+                .collect();
+            if let Err(why) = self.host.memory_change(&ops, &mut |_| Ok(())) {
                 self.host
-                    .audit(&format!("memory {memory} of retired {name}: {why}"));
+                    .audit(&format!("memory: {name}'s memories stayed: {why}"));
+                left += names.len();
             }
+            self.memory_book.store = None;
+        }
+        // Their trashed versions go at once: nothing brings one back.
+        let trashed = self.host.memory_trash_list().unwrap_or_default();
+        for item in trashed {
+            let Some((id, _)) = crate::memstore::file_id(&item.name) else {
+                continue;
+            };
+            if ids.contains(&id)
+                && let Err(why) = self.host.memory_drop(item.trash)
+            {
+                self.host.audit(&format!(
+                    "memory: {} of {name} was not dropped: {why}",
+                    item.name
+                ));
+                left += 1;
+            }
+        }
+        // No entry, the agent's or the person's, undoes into the scope again.
+        let touched: alloc::vec::Vec<u64> = self
+            .log
+            .entries()
+            .filter(|e| {
+                e.changes.iter().any(|c| {
+                    matches!(c.inverse, Some(crate::undo::Inverse::Memory { id, .. }) if ids.contains(&id))
+                })
+            })
+            .map(|e| e.id)
+            .collect();
+        for at in touched {
+            if let Some(entry) = self.log.get_mut(at) {
+                for change in &mut entry.changes {
+                    if matches!(change.inverse, Some(crate::undo::Inverse::Memory { id, .. }) if ids.contains(&id))
+                    {
+                        change.inverse = None;
+                    }
+                }
+            }
+        }
+        self.save_log();
+        if left > 0 {
+            self.notices.push(format!(
+                "{left} of {name}'s memories could not be removed with it; Settings shows them"
+            ));
         }
     }
 

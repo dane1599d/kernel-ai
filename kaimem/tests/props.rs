@@ -8,7 +8,7 @@
 //! The generator is splitmix64 on a seed, so a failure names the seed that makes it.
 
 use kaimem::record::{Memory, Scope, is_agent_name, text_problem};
-use kaimem::store::{FORGET_UNDO_NS, MAX_MEMORIES, Memories, Who};
+use kaimem::store::{FORGET_UNDO_NS, MAX_FOR_AGENTS, MAX_MEMORIES, MAX_PER_AGENT, Memories, Who};
 
 const SEEDS: u64 = 300;
 const STEPS: usize = 250;
@@ -165,6 +165,21 @@ impl World {
             .map(|m| m.id)
     }
 
+    /// Whether one more of `scope` takes an agent past its cap, or the agents
+    /// together past theirs.
+    fn agents_full(&self, scope: &Scope) -> bool {
+        let Scope::Agent(_) = scope else {
+            return false;
+        };
+        let own = self.kept.iter().filter(|m| m.scope == *scope).count();
+        let agents = self
+            .kept
+            .iter()
+            .filter(|m| matches!(m.scope, Scope::Agent(_)))
+            .count();
+        own >= MAX_PER_AGENT || agents >= MAX_FOR_AGENTS
+    }
+
     fn remember(&mut self, rng: &mut Rng) {
         let who = WHOS[rng.below(WHOS.len())];
         let scope = scopes()[rng.below(8)].clone();
@@ -180,7 +195,7 @@ impl World {
         } else if let Some(same) = self.same(&scope, trimmed, None) {
             self.tally.same_again += 1;
             Some(same)
-        } else if self.kept.len() >= MAX_MEMORIES {
+        } else if self.kept.len() >= MAX_MEMORIES || self.agents_full(&scope) {
             None
         } else {
             let id = self.next;
@@ -305,7 +320,7 @@ impl World {
         };
         let (memory, _) = &self.forgotten[at];
         let again = self.same(&memory.scope, &memory.text, None).is_some();
-        if !again && self.kept.len() >= MAX_MEMORIES {
+        if !again && (self.kept.len() >= MAX_MEMORIES || self.agents_full(&memory.scope)) {
             assert!(got.is_err(), "restored into a full store");
             return;
         }

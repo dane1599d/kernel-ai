@@ -58,7 +58,7 @@ pub(crate) struct LiveFile {
 pub(crate) struct MemoryBook {
     /// `None` until read, and after each change, so the next use reads the
     /// volume again. A read that failed leaves it so.
-    store: Option<Memories>,
+    pub(crate) store: Option<Memories>,
     /// Every live file of each memory, highest version first, as the same
     /// read gave them: those the store left out too, which a forget reaches.
     live: BTreeMap<u64, Vec<LiveFile>>,
@@ -101,7 +101,7 @@ pub(crate) fn file_name(id: u64, v: u64) -> String {
 }
 
 /// The memory and version a file name names: `m12-3` is memory 12's third.
-fn file_id(name: &str) -> Option<(u64, u64)> {
+pub(crate) fn file_id(name: &str) -> Option<(u64, u64)> {
     let (id, v) = name.strip_prefix('m')?.split_once('-')?;
     let number = |digits: &str| {
         let plain = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
@@ -379,8 +379,32 @@ impl Shell {
             .filter(|m| m.id != id)
             .cloned()
             .collect();
+        // The packaged agents installed now: a memory of a removed one's
+        // scope never comes back (row P3).
+        let installed: Vec<String> = self
+            .roster
+            .iter()
+            .filter(|agent| agent.manifest().is_some())
+            .map(|agent| String::from(agent.name().as_str()))
+            .collect();
         Ok(move |text: &str| {
             let back = one_memory(id, text).map_err(String::from)?;
+            if let record::Scope::Agent(owner) = &back.scope {
+                if !installed.contains(owner) {
+                    return Err(format!("memory {id} is a removed agent's"));
+                }
+                // The agents' caps hold for what comes back too.
+                let own = others.iter().filter(|m| m.scope == back.scope).count();
+                let agents = others
+                    .iter()
+                    .filter(|m| matches!(m.scope, record::Scope::Agent(_)))
+                    .count();
+                if own >= kaimem::store::MAX_PER_AGENT || agents >= kaimem::store::MAX_FOR_AGENTS {
+                    return Err(format!(
+                        "memory {id} cannot come back: {owner}, or the agents together, keep as many as they may"
+                    ));
+                }
+            }
             let mut all = others.clone();
             all.push(back);
             let read = record::decode(&record::encode(next, &all))?;
@@ -487,6 +511,14 @@ impl Shell {
         id: u64,
         how: MemoryUndo,
     ) -> Result<(String, MemoryUndo), String> {
+        let scope_all = |shell: &mut Self| {
+            shell
+                .memories()
+                .ok()
+                .and_then(|store| store.get(Who::User, id))
+                .map(|kept| kept.scope == record::Scope::All)
+        };
+        let before = scope_all(self);
         let done = match how {
             MemoryUndo::Forget => {
                 let trash = self.trash_memory(id)?;
@@ -519,7 +551,11 @@ impl Shell {
                 (format!("memory {id} as it was"), MemoryUndo::Edit(newer))
             }
         };
-        self.forget_conversation();
+        // Only the person's words reach llm's conversation: one the store
+        // cannot place, before or after, counts as theirs.
+        if before.or_else(|| scope_all(self)).unwrap_or(true) {
+            self.forget_conversation();
+        }
         Ok(done)
     }
 }

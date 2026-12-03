@@ -5,7 +5,9 @@
 //! Settings ([`crate::settings`]); the agent's `ui_act` never sends one, and
 //! Settings' window is private to the agent.
 //!
-//! - **`memories`** lists each memory as `<n> <words>`, its words printable
+//! - **`memories`** lists each memory as `<n> <words>`, an agent's own as
+//!   `<n> (<agent>) <words>` (an agent's name is at most 12 characters, so a
+//!   line is at most 216 bytes), its words printable
 //!   ASCII as the cards show them, a page an answer ([`crate::paging`]). It
 //!   is not logged: Settings reads it each time it opens.
 //! - **`memory-forget <n>`** runs on the click, with undo for 10 minutes, as

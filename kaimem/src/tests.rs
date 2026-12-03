@@ -725,6 +725,18 @@ fn agents_never_take_the_persons_room() {
             .unwrap();
     }
     let name = who(0);
+    // An undo of a forget is held to the cap too (rc45).
+    let first = store.list(Who::Agent(&name)).last().unwrap().id;
+    store.forget(Who::Agent(&name), first, 1).unwrap();
+    store
+        .remember(Who::Agent(&name), "in its place", scope(0), 1, 1)
+        .unwrap();
+    assert!(
+        store
+            .restore(Who::Agent(&name), first, 2)
+            .unwrap_err()
+            .contains("at most")
+    );
     let full = store.remember(Who::Agent(&name), "one more", scope(0), 1, 1);
     assert_eq!(
         full,

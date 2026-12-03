@@ -9,9 +9,11 @@
 //! person's (`all`) nor another agent's.
 //!
 //! An agent's scope is held to [`MAX_PER_AGENT`], and every agent's together
-//! to [`MAX_FOR_AGENTS`], half the store: the rest is room no agent can take,
-//! so an agent never crowds out the person's own remember, nor the undo of
-//! their forget.
+//! to [`MAX_FOR_AGENTS`], half the store, so the person always has at least
+//! `MAX_MEMORIES - MAX_FOR_AGENTS` (256) places for their own remember and
+//! the undo of their forget; above that, free room is open to agents until
+//! they hold 256 together. The shell holds an undo that brings an agent's
+//! memory back to the same caps.
 
 use crate::record::{self, Memory, Scope, Skipped, is_agent_name, text_problem};
 
@@ -143,23 +145,8 @@ impl Memories {
                 "Kai keeps at most {MAX_MEMORIES} memories; forget some first"
             ));
         }
-        if let Scope::Agent(name) = &scope {
-            let own = self.kept.iter().filter(|m| m.scope == scope).count();
-            if own >= MAX_PER_AGENT {
-                return Err(format!(
-                    "{name} keeps at most {MAX_PER_AGENT} memories; forget some first"
-                ));
-            }
-            let agents = self
-                .kept
-                .iter()
-                .filter(|m| matches!(m.scope, Scope::Agent(_)))
-                .count();
-            if agents >= MAX_FOR_AGENTS {
-                return Err(format!(
-                    "agents keep at most {MAX_FOR_AGENTS} memories together; the rest are the person's"
-                ));
-            }
+        if let Some(full) = self.agents_full(&scope) {
+            return Err(full);
         }
         // A file read back may name the last id there is (bug hunt H2-6). No
         // id is handed out twice, so this memory is refused instead.
@@ -176,6 +163,30 @@ impl Memories {
             text: text.to_string(),
         });
         Ok(id)
+    }
+
+    /// Why one more memory of `scope` would take an agent past its cap, or
+    /// the agents together past theirs; `None` for room, or for `all`.
+    fn agents_full(&self, scope: &Scope) -> Option<String> {
+        let Scope::Agent(name) = scope else {
+            return None;
+        };
+        let own = self.kept.iter().filter(|m| m.scope == *scope).count();
+        if own >= MAX_PER_AGENT {
+            return Some(format!(
+                "{name} keeps at most {MAX_PER_AGENT} memories; forget some first"
+            ));
+        }
+        let agents = self
+            .kept
+            .iter()
+            .filter(|m| matches!(m.scope, Scope::Agent(_)))
+            .count();
+        (agents >= MAX_FOR_AGENTS).then(|| {
+            format!(
+                "agents keep at most {MAX_FOR_AGENTS} memories together; the rest are the person's"
+            )
+        })
     }
 
     fn same(&self, scope: &Scope, text: &str) -> Option<&Memory> {
@@ -285,6 +296,10 @@ impl Memories {
             return Err(format!(
                 "Kai keeps at most {MAX_MEMORIES} memories; forget some first"
             ));
+        }
+        // The agents' caps hold for what comes back too (rc45).
+        if !kept_again && let Some(full) = self.agents_full(&back.scope) {
+            return Err(full);
         }
         let (memory, _) = self.forgotten.remove(at);
         if !kept_again {

@@ -254,7 +254,8 @@ fn a_retired_agents_memories_go_with_it() {
         "{}",
         on_disk(&host)
     );
-    assert!(in_trash(&host).contains("the notes folder is tidy"));
+    // Removed for good (rc45): not even in the trash.
+    assert!(!in_trash(&host).contains("the notes folder is tidy"));
     let again = install(&mut shell, "notes-agent", "read write");
     let listed = step(&mut shell, again, LIST);
     assert!(listed.contains("Kai remembers nothing yet"), "{listed}");
@@ -316,5 +317,74 @@ fn an_agents_memory_steps_keep_no_words_and_name_their_owner() {
     assert!(
         settings.contains("(notes-agent) the notes folder is tidy"),
         "{settings}"
+    );
+}
+
+/// rc45: after a retire, nothing brings the agent's memories back: not an
+/// undo of its forget (named or bare), not a same-name reinstall; its
+/// trashed versions are dropped, and a bare undo is not stuck on its entries.
+#[test]
+fn a_retired_agents_forgets_are_not_undone_back() {
+    let (host, mut shell) = with_memory("my sister is Ana");
+    let notes = install(&mut shell, "notes-agent", "read write");
+    let gone = kept(&step(
+        &mut shell,
+        notes,
+        &remember("the notes folder is tidy"),
+    ));
+    step(&mut shell, notes, &forget(gone));
+    kept(&step(
+        &mut shell,
+        notes,
+        &remember("the blue folder holds mail"),
+    ));
+    assert!(in_trash(&host).contains("the notes folder is tidy"));
+    let id = shell.roster_mut().caller(notes as u32).unwrap().id();
+    shell.retire_agent(id).unwrap();
+    // Dropped from the trash at once, live and forgotten alike.
+    let trash = in_trash(&host);
+    assert!(
+        !trash.contains("notes folder") && !trash.contains("blue folder"),
+        "{trash}"
+    );
+    let named = shell.eval("undo notes-agent");
+    assert!(!named.text.contains("kept again"), "{named:?}");
+    // A bare undo passes the agent's entries by, to the person's own.
+    let bare = shell.eval("undo");
+    assert_eq!(bare.text, "Undone: memory 1 forgotten", "stuck: {bare:?}");
+    let again = install(&mut shell, "notes-agent", "read write");
+    let listed = step(&mut shell, again, LIST);
+    assert!(listed.contains("Kai remembers nothing yet"), "{listed}");
+    let disk = on_disk(&host);
+    assert!(
+        !disk.contains("notes folder") && !disk.contains("blue folder"),
+        "{disk}"
+    );
+}
+
+/// rc45: an undo that would bring an agent's memory back is held to its
+/// caps, as a remember is.
+#[test]
+fn an_undo_never_takes_an_agent_past_its_cap() {
+    let (_, mut shell) = with_memory("my sister is Ana");
+    let notes = install(&mut shell, "notes-agent", "read write");
+    let mut first = 0;
+    for i in 0..kaimem::store::MAX_PER_AGENT {
+        let wire = step(&mut shell, notes, &remember(&format!("note number {i}")));
+        let id = kept(&wire);
+        if i == 0 {
+            first = id;
+        }
+    }
+    step(&mut shell, notes, &forget(first));
+    let forgot = shell.log.last_id();
+    let wire = step(&mut shell, notes, &remember("one more note"));
+    assert!(wire.contains("Kai will remember that"), "{wire}");
+    // The forget's undo would make 65.
+    let undone = shell.eval(&format!("undo {forgot}"));
+    assert!(!undone.text.starts_with("Undone: "), "{undone:?}");
+    assert!(
+        undone.text.contains("keep as many as they may"),
+        "{undone:?}"
     );
 }
