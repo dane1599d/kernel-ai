@@ -248,7 +248,7 @@ fn the_next_job_is_the_highest_class_then_the_oldest() {
 }
 
 #[test]
-fn a_job_run_whole_is_charged_to_its_agent_and_never_past_its_day() {
+fn a_job_run_whole_is_charged_to_its_agent_whole_even_past_its_day() {
     let mut jobs = jobs();
     jobs.scheduler().set_agent(Agent {
         id: AgentId(GOALS as u32),
@@ -263,13 +263,14 @@ fn a_job_run_whole_is_charged_to_its_agent_and_never_past_its_day() {
     let t = ticket(&start(&mut jobs, GOALS, "agent-start ask what is due"));
     jobs.charge(t, 70, NOW);
     assert_eq!(jobs.scheduler().used_today(AgentId(GOALS as u32)), Some(70));
+    // A run that went past the day is counted whole: it ran (F5's r226).
     jobs.charge(t, 70, NOW);
     assert_eq!(
         jobs.scheduler().used_today(AgentId(GOALS as u32)),
-        Some(100)
+        Some(140)
     );
     let reply = start(&mut jobs, GOALS, "agent-start ask another");
-    assert_eq!(reply, "err Over quota: goals used 100 tokens today");
+    assert_eq!(reply, "err Over quota: goals used 140 tokens today");
     // A new day starts the count again.
     let tomorrow = Now { ms: 0, day: 2 };
     jobs.charge(t, 5, tomorrow);
@@ -481,7 +482,8 @@ fn an_agents_waiting_jobs_end_once_its_day_is_spent() {
     jobs.ran(a, 5_000, NOW, Some("ok".to_string()));
     assert!(jobs.next_job(NOW).is_none());
     let take = jobs.handle(by(GOALS), Command::Take(b), 0, 0, NOW);
-    assert_eq!(take, "ended Over quota: goals used 100 tokens today");
+    // The run is counted whole, past the day (F5's r226).
+    assert_eq!(take, "ended Over quota: goals used 5000 tokens today");
     let tomorrow = Now { ms: 0, day: 2 };
     let c = ticket(&jobs.handle(
         by(GOALS),

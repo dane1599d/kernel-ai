@@ -51,3 +51,4 @@ apps (build or install a new app): app_build app_install
 net (web, send): net_fetch net_lookup query net_send
 goal (long tasks): goal_set goal_list goal_pause goal_resume goal_cancel
 memory (what Kai remembers): memory_remember memory_list memory_search memory_edit memory_forget memory_forget_all
+agent (quotas): agent_list agent_quota_set

@@ -307,6 +307,8 @@ pub enum SelfTest {
     MemRemember,
     /// `test=mem-settings`: Settings' "What Kernel AI remembers" (agents M3).
     MemSettings,
+    /// `test=agent-quota`: the person's quota on an agent (agents F5).
+    AgentQuota,
     /// `goal-checkin` (G3): a goal with a minute to its deadline waits for the
     /// person, and at 75% of the time the panel posts its check-in line.
     GoalCheckin,
