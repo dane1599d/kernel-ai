@@ -303,6 +303,28 @@ pub(super) const CASES: &[TestCase] = &[
             "test=agent-classes llm.agent_quantum_ms=1000",
         )
     },
+    // S3a (`kernel/src/lease_tests.rs`): the search service's lease, on
+    // index's badge with no model: refused to goals, handed out, its check
+    // timed, taken back by goals' ask and by the person's request, ended when
+    // nobody checks it, and gone once its holder stops it.
+    TestCase {
+        server: false,
+        expect: &[
+            "agent-lease: goals may not take a lease",
+            "agent-lease: index's lease was handed out",
+            "agent-lease: a check takes ",
+            "(Index, lease): ",
+            " ms; outranked",
+            "agent-lease: goals' job ran, and the lease was handed out again",
+            " ms; a request came",
+            "agent-lease: the person's request took the lease back; the next check said wait",
+            "agent-lease: handed out again after the person's hold",
+            " ms; unused",
+            "agent-lease: a lease nobody checked ended",
+            "agent-lease: a lease its holder stopped is gone",
+        ],
+        ..case("agent-lease", "test=agent-lease")
+    },
     // P3: a packaged agent (`apps/agent-fixture`) installed by the shell's
     // test path, run by pkg under its roster badge in comphost's agent mode;
     // its `process_stop`, outside its manifest's `actions fs_list`, is refused

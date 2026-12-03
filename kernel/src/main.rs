@@ -111,6 +111,7 @@ mod keyboard;
 mod keys_tests;
 mod latency_agents;
 mod latency_tests;
+mod lease_tests;
 mod lines;
 mod live_commands;
 mod live_tests;

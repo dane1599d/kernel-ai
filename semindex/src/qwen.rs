@@ -53,6 +53,34 @@ pub enum Unusable {
     NoEndOfText,
     /// The engine could not make the KV cache.
     Engine(infer::Error),
+    /// The file's SHA-256 is not the pinned one: it is never parsed or run
+    /// ([`checked`]).
+    Sha256,
+}
+
+/// Hashed between `between` calls, so a guest's burst limit never sees one
+/// long run over the 639 MB file.
+pub const SHA_STEP: usize = 16 << 20;
+
+/// `bytes` once their SHA-256 is `sha256`, the pinned model's
+/// (`xtask/models.json`), else [`Unusable::Sha256`]: the search service
+/// parses and loads the embedder only from what this gives it (ADR 0013
+/// section 4, S3). `between` runs after each [`SHA_STEP`].
+pub fn checked<'b>(
+    bytes: &'b [u8],
+    sha256: &[u8; 32],
+    between: &mut dyn FnMut(),
+) -> Result<&'b [u8], Unusable> {
+    use sha2::{Digest as _, Sha256};
+    let mut hash = Sha256::new();
+    for piece in bytes.chunks(SHA_STEP) {
+        hash.update(piece);
+        between();
+    }
+    match hash.finalize().as_slice() == sha256.as_slice() {
+        true => Ok(bytes),
+        false => Err(Unusable::Sha256),
+    }
 }
 
 pub struct Qwen3Embedder<'a> {
@@ -104,21 +132,49 @@ impl<'a> Qwen3Embedder<'a> {
     /// The first `out.len()` values of `text`'s vector: `text`'s tokens and
     /// `<|endoftext|>`, run from an empty cache.
     fn run(&mut self, text: &str, out: &mut [f32]) -> Result<(), EmbedError> {
-        if out.len() != usize::from(self.id.dims) {
-            return Err(EmbedError::Model);
-        }
+        self.start(text)?;
+        self.carry_on(out, &mut || true).map(|_| ())
+    }
+
+    /// Readies document `text` to be embedded by [`Qwen3Embedder::carry_on`],
+    /// from an empty cache: the tokens it takes, `<|endoftext|>` included, which
+    /// the search service asks llm's lease for (S3a).
+    pub fn start(&mut self, text: &str) -> Result<usize, EmbedError> {
         self.ids.clear();
         self.tok.encode(text, &mut self.ids);
         self.ids.push(self.eos);
+        self.kv.clear();
         if self.ids.len() > self.kv.capacity() {
+            self.ids.clear();
             return Err(EmbedError::TooLong);
         }
-        self.kv.clear();
-        self.model
-            .embed(&mut self.kv, &self.ids, &mut self.full)
+        Ok(self.ids.len())
+    }
+
+    /// Embeds the text [`Qwen3Embedder::start`] readied, from where an
+    /// earlier call stopped, asking `go` before each block of
+    /// [`infer::PREFILL_TOKENS`] (the first too): `Ok(true)` with the first
+    /// `out.len()` values of its vector in `out`, `Ok(false)` when `go` said
+    /// no before a block, `out` untouched. Called again, it carries on, and the
+    /// vector is the one [`Embedder::embed_document`] gives. The search
+    /// service's `go` is llm's lease: no lease, no block.
+    pub fn carry_on(
+        &mut self,
+        out: &mut [f32],
+        go: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, EmbedError> {
+        if out.len() != usize::from(self.id.dims) || self.ids.is_empty() {
+            return Err(EmbedError::Model);
+        }
+        let ran = self.kv.len();
+        let done = self
+            .model
+            .embed_until(&mut self.kv, &self.ids[ran..], &mut self.full, go)
             .map_err(|_| EmbedError::Model)?;
-        out.copy_from_slice(&self.full[..out.len()]);
-        Ok(())
+        if done {
+            out.copy_from_slice(&self.full[..out.len()]);
+        }
+        Ok(done)
     }
 }
 

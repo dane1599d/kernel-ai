@@ -5,7 +5,9 @@
 use super::{CORPUS, corpus_index};
 use crate::embed::{EmbedError, Embedder, EmbedderId, unit};
 use crate::format::{Header, Refused, open};
-use crate::qwen::{BpeTokens, DIMS, NAME, QUERY_INSTRUCTION, Qwen3Embedder, Unusable};
+use crate::qwen::{
+    BpeTokens, DIMS, NAME, QUERY_INSTRUCTION, Qwen3Embedder, SHA_STEP, Unusable, checked,
+};
 use crate::scope::Scope;
 use crate::search::{Query, search};
 use crate::{Tokens, chunk, half};
@@ -237,4 +239,67 @@ fn an_index_of_another_embedders_vectors_is_rebuilt() {
     }
     let keyword_only = Header { embedder: None };
     assert_eq!(open(&bytes, &keyword_only).err(), Some(Refused::Embedder));
+}
+
+/// The search service's lease (S3a): a document readied by `start` and
+/// embedded by `carry_on`, stopped before blocks and carried on, is the
+/// vector `embed_document` gives, and no block runs without a go.
+#[test]
+fn a_document_embedded_under_a_lease_stops_between_blocks_and_carries_on() {
+    let fx = Fixture::new(&spec());
+    let (file, tok) = (fx.file(), fx.tokenizer());
+    let mut e = embedder(&file, &tok);
+    let text = "Notes from the budget meeting: the Leeds office moves in spring, \
+                the travel budget is cut by a tenth, and the new hires start in May";
+    let whole = document(&mut e, text);
+    let tokens = e.start(text).unwrap();
+    assert_eq!(tokens, e.last_ids().len());
+    assert!(tokens > 2 * infer::PREFILL_TOKENS, "{tokens} tokens");
+    let mut out = vec![9.0; usize::from(DIMS)];
+    // No lease: nothing runs, however often it is asked.
+    for _ in 0..3 {
+        assert_eq!(e.carry_on(&mut out, &mut || false), Ok(false));
+    }
+    assert!(out.iter().all(|&v| v == 9.0));
+    let mut runs = 0;
+    while !e
+        .carry_on(&mut out, &mut {
+            let mut once = true;
+            move || core::mem::take(&mut once)
+        })
+        .unwrap()
+    {
+        runs += 1;
+        assert!(out.iter().all(|&v| v == 9.0));
+    }
+    assert_eq!(runs + 1, tokens.div_ceil(infer::PREFILL_TOKENS));
+    assert_eq!(out, whole);
+    // Too long is said before any block, and nothing is readied.
+    assert_eq!(e.start(&"word ".repeat(CONTEXT)), Err(EmbedError::TooLong));
+    assert_eq!(e.carry_on(&mut out, &mut || true), Err(EmbedError::Model));
+}
+
+/// The embedder's file is used only once its SHA-256 is the pinned one.
+#[test]
+fn only_the_pinned_files_bytes_are_handed_on() {
+    use sha2::{Digest as _, Sha256};
+    let fx = Fixture::new(&spec());
+    let mut pinned = [0u8; 32];
+    pinned.copy_from_slice(Sha256::digest(&fx.bytes).as_slice());
+    let mut steps = 0;
+    let bytes = checked(&fx.bytes, &pinned, &mut || steps += 1).unwrap();
+    assert_eq!(bytes.as_ptr(), fx.bytes.as_ptr());
+    assert_eq!(steps, fx.bytes.len().div_ceil(SHA_STEP));
+    let mut other = pinned;
+    other[31] ^= 1;
+    assert_eq!(
+        checked(&fx.bytes, &other, &mut || {}),
+        Err(Unusable::Sha256)
+    );
+    let mut changed = fx.bytes.clone();
+    changed[100] ^= 1;
+    assert_eq!(
+        checked(&changed, &pinned, &mut || {}),
+        Err(Unusable::Sha256)
+    );
 }

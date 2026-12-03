@@ -36,6 +36,8 @@ use llmproto::script::ScriptRequest;
 use llmproto::text::printable;
 use user::{println, sys};
 
+mod lease;
+
 /// The time, as an agent's day counts it: the host's date when the firmware gave
 /// one (days since 1970 UTC), else day 0 for the whole boot.
 pub(super) fn now() -> Now {
@@ -55,12 +57,18 @@ pub(super) fn agent_command(jobs: &mut Jobs, caller: Caller, text: &str) -> Stri
         Err(why) => return format!("err {}", printable(&why, MAX_ERROR_CHARS, 1)),
     };
     let (prompt, max_new) = match command {
+        // A lease's tokens are the chunk's, as its holder counted them.
+        jobs::Command::Start {
+            kind: jobs::Kind::Lease,
+            request,
+            ..
+        } => (jobs::lease_tokens(request).unwrap_or(0), 0),
         jobs::Command::Start { kind, request, .. } => (
             u32::try_from(request.len() / 3 + 1).unwrap_or(u32::MAX),
             match kind {
                 jobs::Kind::Act => AGENT_ACT_TOKENS,
                 jobs::Kind::Ask => AGENT_ASK_TOKENS,
-                jobs::Kind::Script => AGENT_SCRIPT_TOKENS,
+                jobs::Kind::Script | jobs::Kind::Lease => AGENT_SCRIPT_TOKENS,
             },
         ),
         _ => (0, 0),
@@ -125,6 +133,10 @@ pub(super) fn run_agent_job(
     }
     let (ticket, job) = backends.jobs.next_job(now())?;
     let (kind, owner, max) = (job.kind, job.badge, job.max);
+    // The search service's turn on the CPU: llm's model stays off (S3a).
+    if kind == jobs::Kind::Lease {
+        return lease::run(backends, ticket, owner, request, caller);
+    }
     let began = sys::time_ns();
     let text = format!("{} {}", kind.word(), job.request);
     // This job's answer that gave way carries on from its slot, or from where
@@ -179,7 +191,7 @@ pub(super) fn run_agent_job(
                     owner,
                     health: &health_now,
                 };
-                job_poll(request, caller, &mut came, &mut jobs, &running);
+                job_poll(request, caller, &mut came, &mut jobs, &running, 1);
                 outranked |= came.is_none() && jobs.outranked(ticket);
             }
             _ => {}
@@ -214,6 +226,8 @@ pub(super) fn run_agent_job(
             agent_ask(backends, ticket, &text, &mut response, from, &mut step)
         }
         jobs::Kind::Act => agent_act(backends, &text, &mut response, &mut stop).into(),
+        // Held by `lease::run` above, never decoded.
+        jobs::Kind::Lease => Asked::Answer(Err(String::from("a lease has no answer"))),
     };
     backends.jobs = jobs;
     if outranked {
@@ -404,17 +418,18 @@ struct Running<'a> {
     health: &'a dyn Fn() -> String,
 }
 
-/// One request, if any came, while agent job `running` runs: answered at once
-/// unless [`jobs::while_job`] says it stops the job, which then leaves it in
-/// `request` (its length in `came`) for the main loop (bug hunt #19).
+/// One request, if any came within `wait_ms`, while agent job `running` runs:
+/// answered at once unless [`jobs::while_job`] says it stops the job, which then
+/// leaves it in `request` (its length in `came`) for the main loop (bug hunt #19).
 fn job_poll(
     request: &mut [u8],
     caller: &mut RecvInfo,
     came: &mut Option<usize>,
     jobs: &mut Jobs,
     running: &Running<'_>,
+    wait_ms: u64,
 ) {
-    *came = recv(request, 1, caller).ok();
+    *came = recv(request, wait_ms, caller).ok();
     let Some(len) = *came else {
         return;
     };
