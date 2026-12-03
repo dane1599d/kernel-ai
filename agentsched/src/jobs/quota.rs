@@ -172,6 +172,7 @@ mod tests {
         let ask = Command::Start {
             kind: Kind::Ask,
             request: "hi",
+            max: None,
         };
         jobs.handle(GOALS, ask, 4, 16, NOW)
     }
