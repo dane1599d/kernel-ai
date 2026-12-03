@@ -17,9 +17,13 @@
 //!   the roster retired it, since the roster never hands out a badge twice:
 //!   the old badge's jobs and budgets go, and its routes are answered as an
 //!   unknown agent's. A name on an older badge than the one holding it is
-//!   refused. Retiring itself, and uninstall's revocation, are P4's: until P4
-//!   tells llm of a retire, a name that never comes back holds one of the
-//!   [`MAX_PACKAGED`] places, and its badge is still served.
+//!   refused.
+//! - **`agent-retire <badge>`** (P4c-1), `kai`'s route only: the shell retired
+//!   the badge from its roster (a remove, or a roster entry with no package at
+//!   start), so its jobs, budgets and name go, and its place with them, and
+//!   it is never added again. A badge llm does not hold is `ok` and changes
+//!   nothing: the shell sends it whatever llm heard, and after a reboot a
+//!   badge it retires may be above one it adds back next.
 //! - **No badge twice, here too.** A badge at or below the highest llm was
 //!   given, that no name holds, was retired and is refused, so never reusing
 //!   a badge does not rest on the shell's roster alone.
@@ -86,6 +90,20 @@ impl Jobs {
         self.sched.set_agent(agent);
         self.names.insert(badge, manifest.id.to_string());
         self.highest = self.highest.max(badge);
+        String::from("ok")
+    }
+
+    /// Answers `agent-retire` from the route with badge `from`.
+    pub(super) fn retire_packaged(&mut self, from: u64, badge: u64) -> String {
+        if from != KAI {
+            return String::from("err only the shell retires agents");
+        }
+        if badge == 0 || badge == KAI || BUILTIN.iter().any(|(b, ..)| *b == badge) {
+            return format!("err badge {badge} is not a packaged agent's");
+        }
+        if self.names.contains_key(&badge) {
+            self.retire(badge);
+        }
         String::from("ok")
     }
 

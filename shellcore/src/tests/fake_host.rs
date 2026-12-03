@@ -616,6 +616,21 @@ impl Host for FakeHost {
         Ok(())
     }
 
+    fn agent_pkg(&self, request: &str) -> Result<Result<String, String>, String> {
+        self.agent_asked.borrow_mut().push(format!("pkg {request}"));
+        if self.pkg_down.get() {
+            return Err(String::from("pkg did not answer"));
+        }
+        let answers = self.agent_pkg.borrow();
+        let found = answers.iter().find(|(asked, _)| asked == request);
+        Ok(found.map_or_else(|| Err(String::from("unknown")), |(_, said)| said.clone()))
+    }
+
+    fn agent_llm(&self, request: &str) -> Result<String, String> {
+        self.agent_asked.borrow_mut().push(format!("llm {request}"));
+        Ok(String::from("ok"))
+    }
+
     fn agents_set_aside(&self, text: &str) -> Result<String, String> {
         *self.agents_aside.borrow_mut() = Some(String::from(text));
         Ok(String::from("agents.refused"))

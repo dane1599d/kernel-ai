@@ -488,6 +488,14 @@ impl Host for System {
         }
     }
 
+    fn agent_pkg(&self, request: &str) -> Result<Result<String, String>, String> {
+        crate::agents::ask_pkg(request)
+    }
+
+    fn agent_llm(&self, request: &str) -> Result<String, String> {
+        crate::agents::ask_llm(request)
+    }
+
     fn agents_read(&self) -> Result<Option<String>, String> {
         self.state.read(files::AGENTS)
     }

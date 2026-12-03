@@ -16,7 +16,9 @@
 //! - `agent-add <badge>` and a packaged agent's manifest on the lines after:
 //!   `ok` once the scheduler holds that badge to the manifest's class and
 //!   budgets ([`packaged`]). Only `kai`'s route, the shell's, which holds the
-//!   roster that minted the badge, may send it.
+//!   roster that minted the badge, may send it;
+//! - `agent-retire <badge>`, `kai`'s route too: `ok` once the badge's jobs,
+//!   budgets and name are gone (P4c-1), never to be served or added again.
 //!
 //! **Only the route's badge names an agent** ([`Caller`]): the kernel puts it
 //! on the route (`RECV_H`'s `RecvInfo::badge`), and no process can forge it. The
@@ -117,6 +119,8 @@ pub enum Command<'a> {
         badge: u64,
         manifest: &'a str,
     },
+    /// A packaged agent's badge, retired.
+    Retire(u64),
 }
 
 /// The agent command `text` is, `Ok(None)` when it is no agent command, or why it
@@ -164,6 +168,11 @@ pub fn parse(text: &str) -> Result<Option<Command<'_>>, String> {
             Ok(Some(Command::Add { badge, manifest }))
         }
         "agent-stop" => Ok(Some(Command::Stop(ticket(rest)?))),
+        "agent-retire" => {
+            let badge =
+                ticket(rest).map_err(|_| format!("agent-retire takes a badge, not {rest:?}"))?;
+            Ok(Some(Command::Retire(badge)))
+        }
         _ => Ok(None),
     }
 }
@@ -558,6 +567,7 @@ impl Jobs {
                 badge: added,
                 manifest,
             } => self.add(badge, added, manifest),
+            Command::Retire(retired) => self.retire_packaged(badge, retired),
         }
     }
 

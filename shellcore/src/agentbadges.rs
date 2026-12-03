@@ -1,51 +1,73 @@
-//! A packaged agent's badge across a shell restart (agents plan P4a, r229's
-//! follow-up).
+//! The roster's packaged agents across a shell restart and a reboot (agents
+//! plan P4a, r229's follow-up; P4c-1).
 //!
-//! The roster is the shell's, so a shell that restarted would mint from the
-//! first packaged badge again, and give a new agent a badge this boot already
-//! gave. llm (its `highest`) and the kernel (a badge bound to another line)
-//! would refuse it, so the install would fail; the shell must not try.
+//! The roster is the shell's. `/system/state/agents` (`kai-agents 1`,
+//! [`agentid::badgefile`]) keeps the next badge and each packaged agent's
+//! badge, name and package SHA-256, never its manifest.
 //!
-//! - **Saved before it is minted.** [`Shell::install_agent`] writes the badge
-//!   after the one it is about to mint to `/system/state/agents`
-//!   (`kai-agents 1`, [`agentid::badgefile`]) first, and mints nothing when
-//!   that write fails. A number the file passes but no install took is never
-//!   handed out: a gap, never a repeat.
-//! - **Resumed at start.** [`Shell::with_saved_badges`] reads the file, and
-//!   the roster mints from the number it holds on.
+//! - **Saved before it is minted.** [`Shell::install_agent`] writes the file
+//!   with the new agent and the badge after its own first, and mints nothing
+//!   when that write fails: a gap, never a repeat. A retire writes it again
+//!   ([`Shell::forget_badge`]).
+//! - **Read at start.** [`Shell::with_saved_badges`] resumes minting at the
+//!   file's `next`, and keeps its agents for [`Shell::reconcile_agents`]
+//!   (`agentrestore`), which gives each its badge back only once `pkg` shows
+//!   it installed with the same SHA-256. No agent installs before then.
 //! - **A file out of shape** is kept as `agents.refused`, a fresh one is
-//!   written for the next start, and no packaged agent is installed this run:
-//!   the number the shell would resume from is not known. A file that could
-//!   not be read is not written over, and installs nothing either. The shell
-//!   starts in both, with the built-in agents.
+//!   written, and the shell starts with the built-in agents: no packaged
+//!   agent installs this run, and reconcile removes every installed one, as
+//!   no badge for it is known. A file that could not be read is not written
+//!   over, and nothing is installed or reconciled this run.
 
 use crate::Shell;
-use agentid::badgefile;
+use agentid::badgefile::{self, Saved};
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 /// The file's name in audits and the start's unread list.
 pub(crate) const AGENTS: &str = "agents file";
 /// Why an install is refused after a start that could not resume.
 const NOT_THIS_RUN: &str = "no agent is installed until the shell restarts: the agents file \
      on disk was refused or could not be read at start, so the next badge is not known";
+/// Why an install is refused before the start's reconcile is done.
+const NOT_YET: &str = "no agent is installed until the roster is checked against pkg";
+
+/// What the shell keeps beside the roster for the file.
+#[derive(Debug, Default)]
+pub(crate) struct Badges {
+    /// The saved agents the start's reconcile has still to check, `None` once
+    /// it has (or when there is nothing it may do).
+    pub(crate) pending: Option<Vec<Saved>>,
+    /// Each live packaged agent's package SHA-256, by badge.
+    pub(crate) shas: Vec<(u32, [u8; 32])>,
+}
 
 impl Shell {
-    /// The next badge `/system/state/agents` holds, resumed from.
+    /// What `/system/state/agents` holds, resumed from.
     pub(crate) fn with_saved_badges(mut self) -> Self {
         let read = self.host.agents_read();
         let Some(text) = self.read_at_start(AGENTS, read) else {
+            // No file: nothing saved, and what `pkg` installs has no badge.
+            if !self.unread.contains(&AGENTS) {
+                self.badges.pending = Some(Vec::new());
+            }
             return self;
         };
         let why = match badgefile::parse(&text) {
-            Ok(next) => {
-                self.roster.resume_at(next);
+            Ok(file) => {
+                self.roster.resume_at(file.next);
+                self.badges.pending = Some(file.agents);
                 return self;
             }
             Err(why) => why,
         };
         self.unread.push(AGENTS);
-        let fresh = badgefile::format(agentid::FIRST_PACKAGED);
+        self.badges.pending = Some(Vec::new());
+        let fresh = badgefile::format(&badgefile::File {
+            next: agentid::FIRST_PACKAGED,
+            agents: Vec::new(),
+        });
         let kept = self
             .host
             .agents_set_aside(&text)
@@ -63,25 +85,80 @@ impl Shell {
         self
     }
 
-    /// Installs `manifest`'s agent on the roster under the next badge, once
-    /// the file says the next one is past it.
+    /// Installs `manifest`'s agent, whose package's SHA-256 is `sha`, on the
+    /// roster under the next badge, once the file holds it and a next past it.
     pub fn install_agent(
         &mut self,
         manifest: kaiagent::Manifest,
+        sha: [u8; 32],
     ) -> Result<agentid::AgentId, String> {
         if self.unread.contains(&AGENTS) {
             return Err(String::from(NOT_THIS_RUN));
         }
-        let after = self
-            .roster
-            .next_badge()
+        if self.badges.pending.is_some() {
+            return Err(String::from(NOT_YET));
+        }
+        let badge = self.roster.next_badge();
+        let after = badge
             .checked_add(1)
             .ok_or_else(|| String::from("no badge is left to mint"))?;
+        let mut file = self.badge_file();
+        file.next = after;
+        file.agents.push(Saved {
+            badge,
+            name: manifest.id.clone(),
+            sha,
+        });
         self.host
-            .agents_write(&badgefile::format(after))
+            .agents_write(&badgefile::format(&file))
             .map_err(|why| format!("the next badge could not be saved: {why}"))?;
-        self.roster
+        let id = self
+            .roster
             .install(manifest)
-            .map_err(|why| format!("the roster: {why}"))
+            .map_err(|why| format!("the roster: {why}"))?;
+        self.badges.shas.push((id.badge(), sha));
+        Ok(id)
+    }
+
+    /// Drops retired agent `badge` from the file. A write that fails is
+    /// audited: at the next start the agent is checked against `pkg` again.
+    pub(crate) fn forget_badge(&mut self, badge: u32) {
+        self.badges.shas.retain(|(b, _)| *b != badge);
+        self.save_badges();
+    }
+
+    /// Writes the file as the roster is now, unless it may not be written
+    /// this run or the start's reconcile has still to read it.
+    pub(crate) fn save_badges(&mut self) {
+        if self.unread.contains(&AGENTS) || self.badges.pending.is_some() {
+            return;
+        }
+        let text = badgefile::format(&self.badge_file());
+        if let Err(why) = self.host.agents_write(&text) {
+            self.host
+                .audit(&format!("the agents file could not be saved: {why}"));
+        }
+    }
+
+    /// The file for the roster as it is now.
+    fn badge_file(&self) -> badgefile::File {
+        let agents = self
+            .roster
+            .iter()
+            .filter(|agent| agent.manifest().is_some())
+            .filter_map(|agent| {
+                let badge = agent.id().badge();
+                let (_, sha) = self.badges.shas.iter().find(|(b, _)| *b == badge)?;
+                Some(Saved {
+                    badge,
+                    name: String::from(agent.name().as_str()),
+                    sha: *sha,
+                })
+            })
+            .collect();
+        badgefile::File {
+            next: self.roster.next_badge(),
+            agents,
+        }
     }
 }

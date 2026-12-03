@@ -160,6 +160,11 @@ struct FakeHost {
     agents_file: RefCell<Option<String>>,
     agents_aside: RefCell<Option<String>>,
     agents_write_fails: Cell<bool>,
+    /// `pkg`'s answers to the shell's agent requests, by request; `pkg_down`
+    /// answers none. Every agent request to `pkg` and llm, in order.
+    agent_pkg: RefCell<Vec<(String, Result<String, String>)>>,
+    pkg_down: Cell<bool>,
+    agent_asked: RefCell<Vec<String>>,
     /// How many `keep` requests the supervisor refuses next, as one for an app
     /// not serving yet.
     keep_fails: Cell<u32>,
@@ -457,6 +462,9 @@ impl FakeHost {
             agents_file: RefCell::new(None),
             agents_aside: RefCell::new(None),
             agents_write_fails: Cell::new(false),
+            agent_pkg: RefCell::new(Vec::new()),
+            pkg_down: Cell::new(false),
+            agent_asked: RefCell::new(Vec::new()),
             keep_fails: Cell::new(0),
             keep_refusal: RefCell::new(None),
             restart_file: RefCell::new(None),

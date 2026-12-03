@@ -44,6 +44,8 @@ use mutates::changes;
 #[cfg(test)]
 use fsproto::How;
 #[cfg(test)]
+mod kept_tests;
+#[cfg(test)]
 mod model_tests;
 pub mod models;
 #[cfg(test)]
@@ -98,9 +100,8 @@ fn read_only(badge: u64) -> bool {
     matches!(badge, SYSTEM_SETTINGS | SYSTEM_RESTART)
 }
 
-/// How `fs` learns a caller's process name ([`Server::set_name_of`]): it writes
-/// the name into the buffer and gives its length, or `None` for a pid that is
-/// not running.
+/// How `fs` learns a caller's process name ([`Server::set_name_of`]): it writes the
+/// name into the buffer and gives its length, or `None` for a pid that is not running.
 pub type NameOf = fn(u64, &mut [u8; kabi::MAX_NAME]) -> Option<usize>;
 
 /// How `fs` learns a live caller's plan capability bits ([`Server::set_caps_of`],
@@ -179,8 +180,8 @@ pub enum Started {
 }
 
 /// `/system/state`'s files an update restore keeps ([`Server::kept`]): the
-/// standing rules (`shellcore::rules`).
-const KEPT_STATE: &[&str] = &["rules"];
+/// standing rules (`shellcore::rules`) and the agents' roster (P4c-1).
+const KEPT_STATE: &[&str] = &["rules", "agents"];
 /// Names listed at a time while keeping `/system/trust`.
 const KEPT_PAGE: usize = 64;
 
@@ -438,9 +439,8 @@ impl<D: BlockDev> Server<D> {
         &mut self.fs
     }
 
-    /// Makes the missing [`FOLDERS`], and the disk's epoch if it has none, in
-    /// one commit; `/home/user`'s, `/system/state`'s and `/system/pkg`'s ids and
-    /// the epoch.
+    /// Makes the missing [`FOLDERS`], and the disk's epoch if it has none, in one
+    /// commit; `/home/user`'s, `/system/state`'s and `/system/pkg`'s ids and the epoch.
     fn prepare(&mut self, uuid: &[u8; 16]) -> Result<(u64, u64, [u64; 6], u16), kaifs::Error> {
         let fs = self.fs();
         let writable = fs.writable();

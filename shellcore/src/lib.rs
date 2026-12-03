@@ -29,6 +29,7 @@ mod agentconsent;
 mod agentcore;
 mod agentmem;
 mod agentquota;
+mod agentrestore;
 pub mod agentstep;
 pub mod analyse;
 pub mod apart;
@@ -336,6 +337,8 @@ pub struct Shell {
     grant_memo: appgrants::Memo,
     /// The agents the shell knows (ADR 0013 §1): who a badged route's step is.
     roster: agentid::Roster,
+    /// The roster file's agents still to reconcile, and each one's package hash.
+    badges: agentbadges::Badges,
     /// What the card came to for agents' asked steps, until each waits for it.
     agents_told: Vec<agentstep::Told>,
     /// The goals the person set and the queue to `goals` (G2).
@@ -492,6 +495,7 @@ impl Shell {
             said_no_sudo: false,
             hosts: nethosts::Table::curated(),
             roster: agentid::Roster::new(),
+            badges: agentbadges::Badges::default(),
             agents_told: Vec::new(),
             goal_book: goalrows::GoalBook::default(),
             maint_book: maintstep::MaintBook::default(),

@@ -634,6 +634,7 @@ fn main() -> i32 {
             let _ = sys::card_ready();
         }
         give_appearance(&system);
+        agents::reconcile(&mut shell);
         agents::test_install(&mut shell, &system.files);
         agents::tell_restarted_llm(&mut shell);
         shell.retry_keep();
