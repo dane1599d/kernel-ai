@@ -327,7 +327,7 @@ fn main() -> i32 {
             continue;
         }
         // An agent's job: queued here, answered at once, run in an idle turn.
-        if command.is_some_and(|c| c.starts_with("agent-")) {
+        if command.is_some_and(|c| c.starts_with("agent-") || c.starts_with("quota-")) {
             let from = Caller {
                 pid: caller.caller_pid,
                 badge: caller.badge,

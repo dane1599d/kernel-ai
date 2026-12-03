@@ -49,6 +49,12 @@ pub(super) fn now() -> Now {
 /// prompt's tokens are estimated from its bytes, for the scheduler's checks; what
 /// it really took is charged when it has run.
 pub(super) fn agent_command(jobs: &mut Jobs, caller: Caller, text: &str) -> String {
+    // The person's quotas on the agents (F5), `kai`'s badge only.
+    match jobs::parse_quota(text) {
+        Ok(Some(quota)) => return jobs.quota(caller.badge, quota, now()),
+        Err(why) => return format!("err {}", printable(&why, MAX_ERROR_CHARS, 1)),
+        Ok(None) => {}
+    }
     let command = match jobs::parse(text) {
         Ok(Some(command)) => command,
         Ok(None) => return format!("err unknown request {text:?}"),

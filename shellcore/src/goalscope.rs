@@ -105,8 +105,13 @@ pub(crate) fn starts_order(word: &str) -> bool {
         .any(|cue| !cue.contains(' ') && plain(cue).trim() == word)
 }
 
+/// Whether a goal's scope looks at `row` at all: never a goal row, nor an
+/// agent row (F5: "tokens" and "quota" are a goal's words too, and a goal's
+/// ceiling never holds an agent's quota), nor a shell-owned read.
 fn considered(row: &Action) -> bool {
-    !row.name.starts_with("goal_") && !(row.owner == Owner::Shell && row.facts.read_only)
+    !row.name.starts_with("goal_")
+        && !row.name.starts_with("agent_")
+        && !(row.owner == Owner::Shell && row.facts.read_only)
 }
 
 /// Whether a goal's ceiling may hold `row`: not a shell-owned change (a

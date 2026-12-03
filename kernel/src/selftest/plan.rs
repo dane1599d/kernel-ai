@@ -90,6 +90,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::GoalRun
             | SelfTest::MemRemember
             | SelfTest::MemSettings
+            | SelfTest::AgentQuota
             | SelfTest::GoalCheckin
             | SelfTest::MaintPropose
             | SelfTest::DeskDefault
@@ -261,7 +262,8 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::GoalRun
             | SelfTest::MemRemember
             | SelfTest::GoalCheckin
-            | SelfTest::MaintPropose => {
+            | SelfTest::MaintPropose
+            | SelfTest::AgentQuota => {
                 plan.push('\n');
                 plan.push_str(crate::agent_desk_tests::DESK);
                 kabi::plan::SHELL_DESK_FILES
@@ -515,6 +517,11 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
     if test == SelfTest::NetGrant {
         plan.push('\n');
         plan.push_str(crate::net_grant_tests::APPS);
+    }
+    // The Terminal's window, the person's keys for the raise.
+    if test == SelfTest::AgentQuota {
+        plan.push('\n');
+        plan.push_str(crate::quota_tests::APPS);
     }
     // Settings, started on demand, whose route is `desktop`.
     if test == SelfTest::MemSettings {
