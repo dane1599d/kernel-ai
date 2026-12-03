@@ -28,6 +28,7 @@ mod agentbadges;
 mod agentconsent;
 mod agentcore;
 mod agentmem;
+mod agentquota;
 pub mod agentstep;
 pub mod analyse;
 pub mod apart;

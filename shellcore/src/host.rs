@@ -205,6 +205,11 @@ pub trait Host {
     /// Keeps a finished model turn in llm's conversation memory (P1 task 10): the
     /// user's line, the call as `act` returned it, and the result line.
     fn remember(&self, _line: &str, _call: &str, _result: &str) {}
+    /// llm's answer to the person's quota command (`quota-set`, `quota-list`;
+    /// F5), without its `ok`, or why not.
+    fn agent_quota(&self, _command: &str) -> Result<String, String> {
+        Err(String::from("llm is not running here"))
+    }
     /// Forgets the conversation (`new`), or says why llm did not.
     fn forget(&self) -> Result<(), String> {
         Ok(())

@@ -304,6 +304,9 @@ const PERMS: &[(&str, &str)] = &[
     ("memory_edit", "memory"),
     ("memory_forget", "memory"),
     ("memory_forget_all", "memory"),
+    // The person's quotas on the agents, which `llm` holds by badge.
+    ("agent_list", "agents"),
+    ("agent_quota_set", "agents"),
     ("disk_format", "disk.admin"),
 ];
 

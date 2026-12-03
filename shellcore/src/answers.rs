@@ -147,6 +147,12 @@ impl Shell {
         if pending.goal.is_some() && is_show(text) {
             return self.show_goal_ask(pending);
         }
+        if pending.quota.is_some() {
+            return match is_show(text) {
+                true => self.show_quota_ask(pending),
+                false => self.answer_quota(pending, text),
+            };
+        }
         if pending.memory.is_some() {
             return match is_show(text) {
                 true => self.show_memory_ask(pending),

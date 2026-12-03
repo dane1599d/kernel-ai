@@ -5,15 +5,6 @@ use super::*;
 /// When the fake keeps a refused rules file: 2026-11-27 04:12 UTC.
 pub(super) const KEPT_NS: u64 = 1_795_752_720_000_000_000;
 
-impl FakeHost {
-    pub(super) fn with_ledger<T>(&self, f: impl FnOnce(&mut crate::ledger::Ledger) -> T) -> T {
-        let mut ledger = self.ledger.get();
-        let out = f(&mut ledger);
-        self.ledger.set(ledger);
-        out
-    }
-}
-
 impl Host for FakeHost {
     fn now_ns(&self) -> u64 {
         self.clock.set(self.clock.get() + self.step_ns.get());
@@ -122,6 +113,10 @@ impl Host for FakeHost {
                 .borrow_mut()
                 .push((line.into(), call.into(), result.into()));
         }
+    }
+
+    fn agent_quota(&self, command: &str) -> Result<String, String> {
+        super::quota::fake_llm(self, command)
     }
 
     fn forget(&self) -> Result<(), String> {

@@ -1,8 +1,16 @@
-//! The test host's memory volume: one step of [`Host::memory_change`].
+//! The test host's own helpers on [`FakeHost`], beside its side of
+//! [`Host`] (`fake_host.rs`).
 
 use super::*;
 
 impl FakeHost {
+    pub(super) fn with_ledger<T>(&self, f: impl FnOnce(&mut crate::ledger::Ledger) -> T) -> T {
+        let mut ledger = self.ledger.get();
+        let out = f(&mut ledger);
+        self.ledger.set(ledger);
+        out
+    }
+
     /// One step of [`Host::memory_change`]: the trash id, for a Trash.
     pub(super) fn memory_op(
         &self,

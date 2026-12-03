@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+mod agents;
 pub mod consent;
 mod desk;
 mod files;
@@ -27,6 +28,7 @@ mod send;
 mod show;
 mod ui;
 
+pub use agents::*;
 pub use desk::*;
 pub use files::*;
 pub use goals::*;

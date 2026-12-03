@@ -43,8 +43,10 @@ use alloc::string::String;
 mod gate;
 mod kept;
 mod packaged;
+mod quota;
 pub use gate::{Check, Gate};
 pub use kept::{KEEP_MS, KEPT_MS, Park, TURN_MS};
+pub use quota::{ONLY_KAI, Quota, parse_quota};
 
 /// The badge of a route that is no agent's.
 pub const NO_AGENT: u64 = 0;
@@ -206,7 +208,9 @@ pub enum WhileJob {
 /// the job from its prompt and it never finished (bug hunt #19).
 pub fn while_job(badge: u64, text: &str, running: u64, owner: u64) -> WhileJob {
     let command = text.split([' ', '\n']).next().unwrap_or("");
-    if !may_serve(badge, text) || matches!(command, "warm" | "health") {
+    // The person's quota commands ([`quota`]) are answered beside the job.
+    if !may_serve(badge, text) || matches!(command, "warm" | "health" | "quota-set" | "quota-list")
+    {
         return WhileJob::Answer;
     }
     match parse(text) {
