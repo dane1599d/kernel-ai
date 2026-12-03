@@ -250,3 +250,24 @@ fn a_lines_old_badge_is_never_another_lines() {
     assert!(restored.holds("helper", 9));
     assert!(!restored.holds("notes", 9));
 }
+
+/// Row P3, 2b-2: comphost's `agent` word runs nothing as an agent on a line
+/// without a badge: such a line may not route to the shell at all (only an
+/// agent line may), so its agent mode finds no route and does nothing, and
+/// llm refuses an `agent-start` on a route with no badge.
+#[test]
+fn an_agent_word_without_a_badge_gets_no_route_to_the_shell() {
+    let line = "loose program=comphost caps=serve+component+call uses=llm+shell start=pkg agent";
+    let errors = plan(line).errors;
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("no route may go to shell")),
+        "{errors:?}"
+    );
+    // With agent=pkg it plans, and its word reaches comphost as an argument.
+    let good = plan(&format!("{AGENT} agent"));
+    assert_eq!(good.errors, Vec::<String>::new());
+    let spec = good.services.iter().find(|s| s.name == "helper").unwrap();
+    assert!(spec.args.split(' ').any(|word| word == "agent"));
+}

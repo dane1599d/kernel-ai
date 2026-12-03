@@ -8,6 +8,8 @@
 extern crate alloc;
 
 // A program's crate root sits in src/bin, so its modules are named by path.
+#[path = "shell/agents.rs"]
+mod agents;
 #[path = "shell/apart.rs"]
 mod apart;
 #[path = "shell/build.rs"]
@@ -545,6 +547,8 @@ fn main() -> i32 {
     };
     let mut shell = Shell::new(system.clone(), DEFAULT_CONFIG);
     println!("up (restart {})", arg(&args, "restart").unwrap_or("0"));
+    // A test boot's packaged agent (row P3): inert unless the kernel kept the word.
+    agents::test_install(&mut shell, &system.files);
     let mut line = vec![0u8; kabi::MAX_MESSAGE];
     let mut events = vec![0u8; kabi::event::READ_BYTES];
     // The first wait binds the shell's service, so the next pass's read of the
@@ -627,6 +631,7 @@ fn main() -> i32 {
             let _ = sys::card_ready();
         }
         give_appearance(&system);
+        agents::tell_restarted_llm(&mut shell);
         shell.retry_keep();
         // A forgotten memory is dropped 10 minutes on, line or no line.
         shell.sweep_memories();

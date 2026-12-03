@@ -221,3 +221,31 @@ fn a_spoofed_row_shape_is_refused_and_its_audit_holds_no_arguments() {
     );
     assert!(!shell.desk_ask_waiting(), "nothing asked");
 }
+
+/// Row P3: an llm that restarted is told of the live packaged agents again
+/// in rising badge order, whatever order the roster holds them in; built-ins
+/// and retired ones are not told.
+#[test]
+fn packaged_agents_are_told_again_in_rising_badge_order() {
+    let (_, mut shell, first) = with_agent();
+    let other = kaiagent::Manifest::parse(
+        &manifest()
+            .format()
+            .replace("id notes-agent", "id mail-agent"),
+    )
+    .unwrap();
+    let second = shell.roster_mut().install(other).unwrap();
+    let third = kaiagent::Manifest::parse(
+        &manifest()
+            .format()
+            .replace("id notes-agent", "id tidy-agent"),
+    )
+    .unwrap();
+    let third = shell.roster_mut().install(third).unwrap();
+    shell.roster_mut().retire(second).unwrap();
+    let told = crate::agentstep::packaged_in_order(shell.roster_mut());
+    let badges: Vec<u64> = told.iter().map(|(badge, _)| *badge).collect();
+    assert_eq!(badges, [first, u64::from(third.badge())]);
+    assert!(badges.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(told[0].1.contains("id notes-agent"));
+}

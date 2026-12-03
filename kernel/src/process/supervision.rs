@@ -434,10 +434,14 @@ pub fn spawn_service(slot: usize, request_ptr: u64, agent: u64) -> Result<u64, E
         }
     };
     let uses: Vec<&str> = grants.uses.iter().map(String::as_str).collect();
+    // Its `test.` words only in a test boot: a plan word alone opens no test
+    // path (row P3; `kabi::plan::test_args`).
+    let args = core::str::from_utf8(&args[..args_len]).map_err(|_| Error::Invalid)?;
+    let args = kabi::plan::test_args(args, crate::test_boot());
     let request = SpawnRequest {
         name,
         program,
-        args: &args[..args_len],
+        args: args.as_bytes(),
         limits,
         spawner: me,
         supervisor: false,

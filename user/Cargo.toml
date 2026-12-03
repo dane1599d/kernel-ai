@@ -55,6 +55,8 @@ sched = { path = "../sched" }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.11.1", default-features = false }
 supervise = { path = "../supervise" }
+# An agent package checked at install (row P3): pkg and the shell read it as hostile.
+kaiagent = { path = "../kaiagent" }
 systemabi = { path = "../systemabi" }
 kaiprofile = { path = "../kaiprofile" }
 shellcore = { path = "../shellcore" }
