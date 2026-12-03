@@ -1,0 +1,105 @@
+//! `agent-pkg-run` (row P3): a packaged agent runs in comphost under the badge
+//! the shell's roster minted, and the effect it asks for outside its
+//! manifest's `actions` is refused at the one door, before any tier.
+//!
+//! The plan is `pkg` (with `test.boot`), llm, `cc`, the shell (with
+//! `test.agent=agentfix.kpkg` and its route to `pkg`) and the agent's line
+//! (`agent=pkg`, comphost's `agent` word). The kernel passes the `test.` words
+//! on because this is a test boot. Once `pkg` is ready this writes the test
+//! image's agent package into `/home/user`; the shell then installs it
+//! (roster, `agent-add`, `install-agent`), `pkg` adds and runs it, and the
+//! agent's `process_stop` comes to the shell as `agent-step effect`, which
+//! the door refuses. The serial lines (xtask's case) show the refusal reach
+//! the agent, and no card, ask or stop.
+
+use crate::files_tests::ask;
+use crate::pkg_tests::{Step, wait_for};
+use crate::{log, threads};
+use alloc::format;
+use alloc::string::String;
+use fsproto::{How, Reply, Request};
+use kabi::handle::Rights;
+
+/// The agent's plan line: a package's comphost, its badge given at run.
+pub const AGENT: &str = "agentfix program=comphost caps=serve+component+call uses=llm+shell start=pkg agent=pkg pages=8192 stack_pages=512 burst_ms=20000 agent";
+/// Its package, as the test image carries it and `/home/user` then holds it.
+const PACKAGE: &str = "agentfix.kpkg";
+const BOOT_FILE: &str = "test/agentfix.kpkg";
+const UP_MS: u64 = 180_000;
+const POLL_MS: u64 = 100;
+/// Time for the agent's start, its effect and the refusal to be logged.
+const SETTLE_MS: u64 = 15_000;
+
+pub fn plan() -> String {
+    let shell = format!("{} test.agent={PACKAGE}", kabi::plan::SHELL_BUILD);
+    format!(
+        "{} test.boot\n{}\n{}\n{}\n{AGENT}",
+        crate::pkg_tests::plan(Step::Image),
+        crate::llm::plan_line(),
+        kabi::plan::CC,
+        kabi::plan::with_updated(&shell, kabi::plan::ON_DEMAND)
+    )
+}
+
+pub fn check() -> Result<(), &'static str> {
+    wait_for(&format!("case/{}.done", Step::Image.name()))
+        .map_err(|_| "agent-pkg-run: pkg did not finish its image step")?;
+    threads::sleep_ms(crate::cc_build_tests::SYNC_MS);
+    let package = crate::bootfiles::find(BOOT_FILE)
+        .ok_or("agent-pkg-run: this image carries no test agent package")?;
+    write_package(package)?;
+    log!(
+        "agent-pkg-run: wrote /home/user/{PACKAGE}, {} bytes",
+        package.len()
+    );
+    let mut up = false;
+    for _ in 0..UP_MS / POLL_MS {
+        if running("agentfix") {
+            up = true;
+            break;
+        }
+        threads::sleep_ms(POLL_MS);
+    }
+    if !up {
+        return Err("agent-pkg-run: the agent did not start");
+    }
+    log!("agent-pkg-run: agentfix runs in comphost under its badge");
+    threads::sleep_ms(SETTLE_MS);
+    Ok(())
+}
+
+/// Whether a process named `name` is live.
+fn running(name: &str) -> bool {
+    let mut found = false;
+    crate::process::services(|_, service| found |= service.as_str() == name);
+    found
+}
+
+/// `/home/user/agentfix.kpkg` holding `bytes`, in one action.
+fn write_package(bytes: &[u8]) -> Result<(), &'static str> {
+    let home = kabi::fs::HOME_USER;
+    let done = |reply: Reply| match reply {
+        Reply::Done => Ok(()),
+        _ => Err("agent-pkg-run: fs refused a request"),
+    };
+    done(ask(home, Request::Begin { action: 31 })?)?;
+    let open = Request::Open {
+        path: PACKAGE.into(),
+        rights: (Rights::READ | Rights::WRITE).bits(),
+        how: How::CreateFile,
+    };
+    let Reply::Opened(_, file) = ask(home, open)? else {
+        return Err("agent-pkg-run: the package cannot be made");
+    };
+    for (at, chunk) in bytes.chunks(fsproto::MAX_DATA).enumerate() {
+        let write = Request::Write {
+            off: (at * fsproto::MAX_DATA) as u64,
+            data: chunk.to_vec(),
+        };
+        done(ask(file, write)?)?;
+    }
+    match ask(home, Request::Commit)? {
+        Reply::Committed { .. } => Ok(()),
+        _ => Err("agent-pkg-run: the package did not commit"),
+    }
+}

@@ -40,15 +40,41 @@ static LOOKED_NS: AtomicU64 = AtomicU64::new(0);
 /// Whether an `agent-add` was not taken, and is to be sent again.
 static UNTOLD: AtomicBool = AtomicBool::new(false);
 
-/// Installs the test boot's agent package, if the plan line names one.
+/// Whether the test install is over (done, given up, or never asked for),
+/// and when it was last tried.
+static INSTALL_OVER: AtomicBool = AtomicBool::new(false);
+static TRIED_NS: AtomicU64 = AtomicU64::new(0);
+/// How long the test install looks for its package: the case writes it once
+/// `pkg` is ready.
+const INSTALL_FOR_NS: u64 = 600_000_000_000;
+
+/// Installs the test boot's agent package, if the plan line names one: tried
+/// again every [`LLM_LOOK_NS`] until it is there, for [`INSTALL_FOR_NS`].
 pub fn test_install(shell: &mut Shell, files: &files::Files) {
+    if INSTALL_OVER.load(Ordering::Relaxed) {
+        return;
+    }
     let args = user::args();
     let Some(path) = user::arg(&args, TEST_AGENT) else {
+        INSTALL_OVER.store(true, Ordering::Relaxed);
         return;
     };
+    let now = sys::time_ns();
+    let tried = TRIED_NS.load(Ordering::Relaxed);
+    if tried != 0 && now.saturating_sub(tried) < LLM_LOOK_NS {
+        return;
+    }
+    TRIED_NS.store(now, Ordering::Relaxed);
     match install(shell, files, path) {
-        Ok(said) => println!("agent: {said}"),
-        Err(why) => println!("agent: {path} not installed: {why}"),
+        Ok(said) => {
+            INSTALL_OVER.store(true, Ordering::Relaxed);
+            println!("agent: {said}");
+        }
+        Err(why) if now >= INSTALL_FOR_NS => {
+            INSTALL_OVER.store(true, Ordering::Relaxed);
+            println!("agent: {path} not installed: {why}");
+        }
+        Err(_) => {}
     }
 }
 
