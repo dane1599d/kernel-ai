@@ -412,6 +412,10 @@ impl Host for System {
         Ok(before)
     }
 
+    fn service_health(&self) -> Result<String, String> {
+        ask_supervisor_up_to(supervise::RECORDS, kabi::MAX_MESSAGE)
+    }
+
     fn services(&self) -> Result<Vec<Service>, String> {
         let text = ask_supervisor(supervise::SERVICES)?;
         let listed = supervise::parse_listing(&text)

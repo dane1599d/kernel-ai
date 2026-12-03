@@ -145,6 +145,24 @@ impl Scheduler {
         }
     }
 
+    /// Drops `agent` and every request of its: an agent the roster retired,
+    /// whose badge no route carries again (badges are never reused).
+    pub fn remove_agent(&mut self, agent: AgentId) {
+        let mine: Vec<RequestId> = self
+            .reqs
+            .iter()
+            .filter(|(_, req)| req.agent == agent)
+            .map(|(id, _)| *id)
+            .collect();
+        for request in mine {
+            self.remove_as(request, true);
+        }
+        self.agents.remove(&agent);
+        if self.alone == Some(agent) {
+            self.alone = None;
+        }
+    }
+
     /// Tokens `agent` has used today, if it is known.
     pub fn used_today(&self, agent: AgentId) -> Option<u32> {
         self.agents.get(&agent).map(|a| a.used_today)

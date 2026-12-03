@@ -436,6 +436,13 @@ pub trait Host {
     fn services(&self) -> Result<Vec<targets::Service>, String> {
         Err(String::from("services cannot be listed here"))
     }
+    /// The supervisor's `service-records` answer, as text for the `maint` agent
+    /// (`ok name:pid:flags:times ...`): each service's restarts by the restart
+    /// policy and whether it was given up. Left to `maint` to read, so the
+    /// shell holds no second copy of the format.
+    fn service_health(&self) -> Result<String, String> {
+        Err(String::from("the services' records cannot be read here"))
+    }
     /// Revokes a standing rule's grant node, through the `Grant` handle the
     /// trusted path gave for it.
     fn revoke_rule(&self, _handle: u32) -> Result<(), String> {

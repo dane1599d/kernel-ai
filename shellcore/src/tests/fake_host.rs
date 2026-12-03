@@ -586,6 +586,13 @@ impl Host for FakeHost {
             .ok_or_else(|| format!("{package} is not installed"))
     }
 
+    fn service_health(&self) -> Result<String, String> {
+        self.health
+            .borrow()
+            .clone()
+            .ok_or_else(|| String::from("the services' records cannot be read here"))
+    }
+
     fn services(&self) -> Result<Vec<crate::targets::Service>, String> {
         if !self.lists_services.get() {
             return Err(String::from("services cannot be listed here"));

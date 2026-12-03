@@ -2,7 +2,8 @@
 //! (a check-in, "waiting for you") for the history, and how the agent stands for
 //! the pane's header. The shell takes them from the goals agent's route
 //! (`agent-step post`, `agent-step state`) and gives them here, once; `desktop`
-//! takes them from the shell alone.
+//! takes them from the shell alone. `maint`'s lines (X1) come the same way, from
+//! its own queue, and show under its name.
 
 use crate::{desktop, report_to_desktop};
 use alloc::string::String;
@@ -22,6 +23,11 @@ pub(crate) fn give(shell: &mut Shell) {
     };
     for line in shell.take_goal_posts() {
         say(route, &panel_agents::encode_goal(&line), "a goal's line");
+    }
+    for line in shell.take_maint_posts() {
+        if let Some(request) = panel_agents::encode_line("maint", &line) {
+            say(route, &request, "maint's line");
+        }
     }
     if let Some(state) = shell.take_goal_agent_state() {
         let shown: Vec<_> = state
