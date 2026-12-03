@@ -26,6 +26,7 @@ mod actions;
 pub mod actlog;
 mod agentconsent;
 mod agentcore;
+mod agentmem;
 pub mod agentstep;
 pub mod analyse;
 pub mod apart;

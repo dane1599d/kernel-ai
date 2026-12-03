@@ -7,7 +7,7 @@
 //!   so `TrashRestore`, which brings back the newest item trashed at a path,
 //!   brings back the one meant. The shell reads them all and loads their union
 //!   into `kaimem`'s store, which keeps the rules (scope, the same text twice,
-//!   at most 512); a bad or doubled file is left out and audited, and of two
+//!   at most 512, an agent's caps); a bad or doubled file is left out and audited, and of two
 //!   live versions of one memory the highest is kept. A forget still reaches
 //!   every live file of its id, those left out included.
 //! - **[`HIGH_WATER`]** holds the next id and no words: ids are never used
@@ -21,9 +21,10 @@
 //!   trashed, for good, with every snapshot of the volume that holds it
 //!   (`kai-fs`'s `TrashDrop`): forgetting really forgets.
 //!
-//! The store here is a cache of the volume, read again after each change. The
-//! shell is the person: every read and write is `Who::User`, since an agent's
-//! step never reaches a memory row (`memrows`).
+//! The store here is a cache of the volume, read again after each change.
+//! The shell is the person, `Who::User`, but for a packaged agent's own
+//! memories (row P3, `agentmem`), which it keeps, reads and changes as
+//! `Who::Agent`, the store holding it to its own scope and its caps.
 
 use crate::host::MemoryOp;
 use crate::undo::MemoryUndo;
@@ -57,7 +58,7 @@ pub(crate) struct LiveFile {
 pub(crate) struct MemoryBook {
     /// `None` until read, and after each change, so the next use reads the
     /// volume again. A read that failed leaves it so.
-    store: Option<Memories>,
+    pub(crate) store: Option<Memories>,
     /// Every live file of each memory, highest version first, as the same
     /// read gave them: those the store left out too, which a forget reaches.
     live: BTreeMap<u64, Vec<LiveFile>>,
@@ -100,7 +101,7 @@ pub(crate) fn file_name(id: u64, v: u64) -> String {
 }
 
 /// The memory and version a file name names: `m12-3` is memory 12's third.
-fn file_id(name: &str) -> Option<(u64, u64)> {
+pub(crate) fn file_id(name: &str) -> Option<(u64, u64)> {
     let (id, v) = name.strip_prefix('m')?.split_once('-')?;
     let number = |digits: &str| {
         let plain = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
@@ -161,6 +162,10 @@ impl Shell {
         for (name, text) in files {
             if name == HIGH_WATER {
                 water = read_high_water(&text).unwrap_or(0);
+                continue;
+            }
+            // The retired agents' names (`agentmem`), no memory.
+            if name == crate::agentmem::RETIRED {
                 continue;
             }
             let Some((id, v)) = file_id(&name) else {
@@ -378,8 +383,38 @@ impl Shell {
             .filter(|m| m.id != id)
             .cloned()
             .collect();
+        // The packaged agents installed now: a memory of a removed one's
+        // scope never comes back (row P3).
+        let installed: Vec<String> = self
+            .roster
+            .iter()
+            .filter(|agent| agent.manifest().is_some())
+            .map(|agent| String::from(agent.name().as_str()))
+            .collect();
+        let retired = self.retired();
         Ok(move |text: &str| {
             let back = one_memory(id, text).map_err(String::from)?;
+            if let record::Scope::Agent(owner) = &back.scope {
+                // Not installed, or from before its name was retired: a
+                // later agent under the name is not the one it was.
+                let before_retire = retired
+                    .iter()
+                    .any(|(name, at)| name == owner && back.time <= *at);
+                if !installed.contains(owner) || before_retire {
+                    return Err(format!("memory {id} is a removed agent's"));
+                }
+                // The agents' caps hold for what comes back too.
+                let own = others.iter().filter(|m| m.scope == back.scope).count();
+                let agents = others
+                    .iter()
+                    .filter(|m| matches!(m.scope, record::Scope::Agent(_)))
+                    .count();
+                if own >= kaimem::store::MAX_PER_AGENT || agents >= kaimem::store::MAX_FOR_AGENTS {
+                    return Err(format!(
+                        "memory {id} cannot come back: {owner}, or the agents together, keep as many as they may"
+                    ));
+                }
+            }
             let mut all = others.clone();
             all.push(back);
             let read = record::decode(&record::encode(next, &all))?;
@@ -407,22 +442,38 @@ impl Shell {
     /// What `memory_list` shows: each memory with its number, newest first.
     /// Its entry counts them, `list (5)` or `search (3 found)`: a query may
     /// hold a memory's words, so neither it nor what was shown is logged.
-    pub(crate) fn memory_list(&mut self, id: u64, query: Option<&str>) -> Reply {
+    /// For `agent`, only its own memories, never the person's or another's.
+    pub(crate) fn memory_list_as(
+        &mut self,
+        id: u64,
+        query: Option<&str>,
+        agent: Option<&str>,
+    ) -> Reply {
         let store = match self.memories() {
             Ok(store) => store,
             Err(why) => return Reply::err(format!("the memories could not be read: {why}")),
         };
-        let shown = match query {
-            Some(query) => store.search(Who::User, query),
-            None => store.list(Who::User),
+        let who = agent.map_or(Who::User, Who::Agent);
+        let mut shown = match query {
+            Some(query) => store.search(who, query),
+            None => store.list(who),
         };
+        if let Some(agent) = agent {
+            shown.retain(|m| matches!(&m.scope, record::Scope::Agent(own) if own == agent));
+        }
         let (row, logged) = match query {
             Some(_) => ("memory_search", format!("search ({} found)", shown.len())),
             None => ("memory_list", format!("list ({})", shown.len())),
         };
+        // The person sees whose each is: an agent's note is not their words.
         let lines: Vec<String> = shown
             .iter()
-            .map(|m| format!("memory {}: {}", m.id, m.text))
+            .map(|m| match (&m.scope, agent) {
+                (record::Scope::Agent(owner), None) => {
+                    format!("memory {} ({owner}): {}", m.id, m.text)
+                }
+                _ => format!("memory {}: {}", m.id, m.text),
+            })
             .collect();
         let how = crate::actions::How {
             form: crate::actlog::Form::Call,
@@ -470,6 +521,14 @@ impl Shell {
         id: u64,
         how: MemoryUndo,
     ) -> Result<(String, MemoryUndo), String> {
+        let scope_all = |shell: &mut Self| {
+            shell
+                .memories()
+                .ok()
+                .and_then(|store| store.get(Who::User, id))
+                .map(|kept| kept.scope == record::Scope::All)
+        };
+        let before = scope_all(self);
         let done = match how {
             MemoryUndo::Forget => {
                 let trash = self.trash_memory(id)?;
@@ -502,7 +561,11 @@ impl Shell {
                 (format!("memory {id} as it was"), MemoryUndo::Edit(newer))
             }
         };
-        self.forget_conversation();
+        // Only the person's words reach llm's conversation: one the store
+        // cannot place, before or after, counts as theirs.
+        if before.or_else(|| scope_all(self)).unwrap_or(true) {
+            self.forget_conversation();
+        }
         Ok(done)
     }
 }
