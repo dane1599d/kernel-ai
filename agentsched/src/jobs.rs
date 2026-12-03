@@ -10,6 +10,8 @@
 //! - `agent-take <ticket>`: `pending`, the answer as its own request's reply
 //!   (after `used <n> ` when llm charged the job `n` tokens, so the agent can
 //!   charge its own budget, a goal's tokens), or `ended <why>`;
+//! - an `ask` may say `max=<n>` before its request (row P3): its answer is
+//!   at most `n` tokens, and the scheduler counts that, not the ask's cap;
 //! - `agent-stop <ticket>`: `ok`, the request dropped;
 //! - `agent-add <badge>` and a packaged agent's manifest on the lines after:
 //!   `ok` once the scheduler holds that badge to the manifest's class and
@@ -103,6 +105,8 @@ pub enum Command<'a> {
     Start {
         kind: Kind,
         request: &'a str,
+        /// An ask's `max=<n>`: the most tokens of its answer.
+        max: Option<u32>,
     },
     Take(u64),
     Stop(u64),
@@ -128,10 +132,27 @@ pub fn parse(text: &str) -> Result<Option<Command<'_>>, String> {
             let (word, request) = rest.split_once(' ').unwrap_or((rest, ""));
             let kind = Kind::from_word(word)
                 .ok_or_else(|| format!("agent-start takes act, script or ask, not {word:?}"))?;
+            // `max=<n>` before an ask's request: whole digits above 0.
+            let (max, request) = match (kind, request.split_once(' ')) {
+                (Kind::Ask, Some((word, rest))) if word.starts_with("max=") => {
+                    let n = &word[4..];
+                    let max = n
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|m| *m > 0 && n.bytes().all(|b| b.is_ascii_digit()))
+                        .ok_or_else(|| format!("max= takes a number of tokens, not {n:?}"))?;
+                    (Some(max), rest)
+                }
+                // `max=<n>` alone names no request.
+                (Kind::Ask, None) if request.starts_with("max=") => {
+                    return Err(String::from("agent-start needs a request after max="));
+                }
+                _ => (None, request),
+            };
             if request.trim().is_empty() {
                 return Err(String::from("agent-start needs a request"));
             }
-            Ok(Some(Command::Start { kind, request }))
+            Ok(Some(Command::Start { kind, request, max }))
         }
         "agent-take" => Ok(Some(Command::Take(ticket(rest)?))),
         "agent-add" => {
@@ -143,6 +164,13 @@ pub fn parse(text: &str) -> Result<Option<Command<'_>>, String> {
         "agent-stop" => Ok(Some(Command::Stop(ticket(rest)?))),
         _ => Ok(None),
     }
+}
+
+/// Whether an ask's answer of `tokens` tokens is as long as its `max=` lets
+/// it be: the engine has added a token to the answer when its step comes,
+/// so the answer stops at `max` tokens, never `max + 1`.
+pub fn answer_full(tokens: usize, max: Option<u32>) -> bool {
+    max.is_some_and(|max| tokens >= max as usize)
 }
 
 /// What llm says to an agent's request that is not an agent command.
@@ -239,6 +267,8 @@ pub struct Job {
     pub badge: u64,
     pub kind: Kind,
     pub request: String,
+    /// An ask's most tokens of answer, if it named one (`max=`).
+    pub max: Option<u32>,
     /// The scheduler's request while it waits or runs; none once it is done.
     pub queued: Option<RequestId>,
     /// Its reply, once done.
@@ -506,9 +536,17 @@ impl Jobs {
         let badge = caller.badge;
         self.now_ms = now.ms;
         match command {
-            Command::Start { kind, request } => {
+            Command::Start { kind, request, max } => {
                 self.new_instance(caller);
-                self.start(caller, kind, request, prompt_tokens, max_new, now)
+                let max_new = max.map_or(max_new, |max| max.min(max_new));
+                let reply = self.start(caller, kind, request, prompt_tokens, max_new, now);
+                // The job keeps its own most tokens, which llm's run holds it to.
+                if let Some(ticket) = reply.strip_prefix("ok ").and_then(|t| t.parse().ok())
+                    && let Some(job) = self.jobs.get_mut(&ticket)
+                {
+                    job.max = max;
+                }
+                reply
             }
             Command::Take(ticket) => self.take(badge, ticket),
             Command::Stop(ticket) => self.stop(badge, ticket),
@@ -597,6 +635,7 @@ impl Jobs {
                         badge,
                         kind,
                         request: String::from(request),
+                        max: None,
                         queued: Some(id),
                         done: None,
                         used: 0,
