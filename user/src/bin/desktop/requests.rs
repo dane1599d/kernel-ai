@@ -220,6 +220,15 @@ fn panel_request(state: &mut State, bytes: &[u8], pid: u64) -> Option<String> {
         }
         return Some(String::from("ok"));
     }
+    if let Some((agent, line)) = deskcore::panel_agents::parse_line(text) {
+        if chat_push(state, Who::Note, &alloc::format!("{agent}: {line}")) {
+            println!(
+                "desktop: the history shows {agent}'s line ({} characters)",
+                line.chars().count()
+            );
+        }
+        return Some(String::from("ok"));
+    }
     if let Some(agents) = deskcore::panel_agents::parse_agents(text) {
         let shown: Vec<String> = agents
             .iter()

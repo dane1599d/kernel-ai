@@ -236,6 +236,58 @@ fn services_lists_pids_and_stops_but_no_protected_name() {
 }
 
 #[test]
+fn service_records_carry_the_policys_restarts_and_the_give_up_and_leave_services_alone() {
+    let mut records = vec![
+        Record::new("llm"),
+        Record::new("crasher"),
+        Record::new("notes"),
+    ];
+    records[1].pid = 12;
+    records[1].recent = vec![900, 950, 1_000, 1_050, 1_150];
+    // A restart the person asked for is counted in `restarts`, not in `recent`.
+    records[1].restarts = 9;
+    records[2].stopped = true;
+    records[2].gave_up = true;
+    let text = health_listing(&records);
+    // The newest four.
+    assert_eq!(text, "ok crasher:12:-:950,1000,1050,1150 notes:0:sg:-");
+    assert_eq!(
+        parse_health(&text).unwrap(),
+        vec![
+            Health {
+                name: "crasher".into(),
+                pid: 12,
+                stopped: false,
+                gave_up: false,
+                restarts: vec![950, 1_000, 1_050, 1_150],
+            },
+            Health {
+                name: "notes".into(),
+                pid: 0,
+                stopped: true,
+                gave_up: true,
+                restarts: vec![],
+            },
+        ]
+    );
+    // `services` keeps its shape for its readers.
+    assert_eq!(listing(&records), "ok crasher=12 notes=stopped");
+    assert_eq!(parse_health("ok"), Some(vec![]));
+    for bad in [
+        "",
+        "err x",
+        "ok a",
+        "ok a:1:-",
+        "ok a:x:-:-",
+        "ok a:1:q:-",
+        "ok a:1:-:1,x",
+        "ok a:1:-:-:-",
+    ] {
+        assert_eq!(parse_health(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
 fn unsupervised_lines_take_no_caps_and_stop_is_a_cap() {
     let plan = parse_plan(
         "spinner program=spinner unsupervised
