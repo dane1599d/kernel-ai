@@ -63,6 +63,7 @@ mod flight;
 mod goal;
 mod goals;
 pub mod planner;
+pub mod queue;
 pub mod reply;
 pub mod report;
 mod run;
@@ -72,6 +73,8 @@ mod valid;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_give;
 #[cfg(test)]
 mod tests_state;
 
@@ -97,7 +100,7 @@ pub const ROW_CHARS: usize = 48;
 /// Most check-in times a goal sets.
 pub const MAX_CHECKINS: usize = 8;
 /// Most steps a goal's budget may allow.
-pub const MAX_STEPS: u32 = 64;
+pub const MAX_STEPS: u32 = 500;
 /// Most tokens a goal's budget may allow.
 pub const MAX_TOKENS: u64 = 10_000_000;
 /// Longest a goal may take: 30 days.
@@ -114,7 +117,8 @@ pub fn now_ms(boot_ns: u64) -> u64 {
 }
 
 /// Most steps one goal's log holds; a goal that reaches it takes no more.
-pub const MAX_LOG: usize = 128;
+/// It holds a goal of [`MAX_STEPS`] steps with room for the steps said no to.
+pub const MAX_LOG: usize = 512;
 /// Goals kept, finished ones included: forget one to make room.
 pub const MAX_GOALS: usize = 16;
 /// Goals active (approved and neither paused nor finished) at once: the storm

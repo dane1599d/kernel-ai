@@ -167,7 +167,7 @@ fn a_record_that_does_not_add_up_is_refused_with_its_line() {
         ),
         (
             "budget\t6\t20000\t36000000",
-            "budget\t65\t20000\t36000000".into(),
+            "budget\t501\t20000\t36000000".into(),
             "budget",
         ),
         (

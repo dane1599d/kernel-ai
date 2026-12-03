@@ -7,10 +7,11 @@
 //! - **Goals come from the shell's queue** (A-core's G2, #1092). The shell runs
 //!   `goal_set`, takes the person's one yes, sets the goal's grant ceiling and
 //!   queues `goal-add <id>` with the goal's `kai-goals 1` file; the goal rows queue
-//!   `goal-pause`, `goal-resume`, `goal-cancel` and `goal-list`. This agent takes
-//!   each with `agent-step next` and says what came of it with `agent-step report
-//!   <n> <result>`, the result in `goalcore::report`'s one shape (#1124): `ok` with
-//!   the named goals' status lines, `gone <id>`, or `err <why>`.
+//!   `goal-pause`, `goal-resume`, `goal-extend` (`goalcore::queue`), `goal-cancel`
+//!   and `goal-list`. This agent takes each with `agent-step next` and says what
+//!   came of it with `agent-step report <n> <result>`, the result in
+//!   `goalcore::report`'s one shape (#1124): `ok` with the named goals' status
+//!   lines, `gone <id>`, or `err <why>`.
 //! - **The planner** asks llm for each goal's next step as an agent `act` job
 //!   (`agent-start act`, then `agent-take`), with the goal, what is done and what
 //!   is next as the line (S13-5's form). The call it answers is a step; `say` is
@@ -130,6 +131,7 @@ fn run() -> i32 {
             match event {
                 Event::Done { goal } | Event::Failed { goal } => end(*goal),
                 Event::Waiting { goal, .. } => agent.park_ask(*goal),
+                Event::Paused { goal, pause } => stopped(&agent.goals, *goal, *pause, now),
                 _ => {}
             }
         }
@@ -246,6 +248,7 @@ impl Agent {
             ("goal-pause" | "goal-resume" | "goal-cancel", Err(_)) => {
                 Report::Err(format!("{command} takes a goal id"))
             }
+            ("goal-extend", _) => self.give(rest, now),
             _ => Report::Err(format!("unknown command {command:?}")),
         }
     }
@@ -266,6 +269,24 @@ impl Agent {
         let id = goal.id;
         match self.goals.adopt(goal.clone()) {
             Ok(()) => self.status(id),
+            Err(why) => Report::Err(why.words()),
+        }
+    }
+
+    /// `goal-extend <id> <steps> <tokens> <wall_ms> <by_ms|->`, the numbers the
+    /// shell wrote from the person's yes ([`goalcore::queue::extend`]): more
+    /// budget and/or a later deadline, all or nothing.
+    fn give(&mut self, rest: &str, now: u64) -> Report {
+        let Some((id, more, by)) = goalcore::queue::parse_extend(rest) else {
+            return Report::Err(String::from(
+                "goal-extend takes <id> <steps> <tokens> <wall_ms> <by_ms|->",
+            ));
+        };
+        if self.goals.get(id).is_none() {
+            return Report::Gone(id);
+        }
+        match self.goals.give(id, now, more, by) {
+            Ok(_) => self.status(id),
             Err(why) => Report::Err(why.words()),
         }
     }
@@ -301,6 +322,27 @@ impl Agent {
         if let Some(next) = self.goals.get_mut(id).and_then(Goal::park_ask) {
             println!("goals: goal {id} paused: {next}");
         }
+    }
+}
+
+/// Tells the shell what stopped goal `goal` (`pause`, and whatever else holds it
+/// back at `now`), in `goalcore::queue`'s closed set of words, so the person's
+/// resume asks with the reason.
+fn stopped(goals: &Goals, goal: u64, pause: goalcore::Pause, now: u64) {
+    let Some(kept) = goals.get(goal) else {
+        return;
+    };
+    let mut stops = kept.stops(now);
+    if !stops.contains(&pause) {
+        stops.push(pause);
+    }
+    let words = goalcore::queue::stopped(&stops);
+    if words.is_empty() {
+        return;
+    }
+    match call_shell(&format!("agent-step goal={goal} stopped {words}")) {
+        Ok(reply) => println!("goals: goal {goal} stopped ({words}): {reply}"),
+        Err(why) => println!("goals: goal {goal} stopped ({words}): {why}"),
     }
 }
 

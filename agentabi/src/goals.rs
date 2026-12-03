@@ -34,24 +34,37 @@ const ID: Arg = arg(
     Role::Target,
 );
 
+/// The most steps a goal runs (`goalcore::MAX_STEPS`).
+pub const MAX_STEPS: i64 = 500;
+const STEPS: ArgType = ArgType::Int {
+    min: 1,
+    max: MAX_STEPS,
+};
+const TOKENS: ArgType = ArgType::Int {
+    min: 1,
+    max: 200_000,
+};
+// "2h", "1d", "90m": parsed by code; anything else is refused.
+const WALL: ArgType = ArgType::Text { max: 16 };
+// A time from now, as `wall` is written.
+const BY: ArgType = ArgType::Text { max: 32 };
+
 const SET_ARGS: &[Arg] = &[
     arg("text", ArgType::Text { max: 200 }, Role::Payload),
-    arg("steps", ArgType::Int { min: 1, max: 64 }, Role::Option),
+    arg("steps", STEPS, Role::Option),
+    arg("tokens", TOKENS, Role::Option),
+    arg("wall", WALL, Role::Option),
+    arg("by", ArgType::Opt(&BY), Role::Option),
+    // The times the panel posts how the goal goes, each written as `wall` is
+    // ("1h", "2h"), from now.
     arg(
-        "tokens",
-        ArgType::Int {
-            min: 1,
-            max: 200_000,
-        },
+        "checkins",
+        ArgType::Opt(&ArgType::List(&ArgType::Text { max: 16 }, 8)),
         Role::Option,
     ),
-    // "2h", "1d", "90m": parsed by code; anything else is refused.
-    arg("wall", ArgType::Text { max: 16 }, Role::Option),
-    // "18:00" today, or a wall time like "2h" from now.
-    arg("by", ArgType::Opt(&ArgType::Text { max: 32 }), Role::Option),
 ];
 
-/// `goal_set(text, steps, tokens, wall, by?)`: a standing request. It always
+/// `goal_set(text, steps, tokens, wall, by?, checkins?)`: a standing request. It always
 /// asks, once, with what the goal may use and spend.
 pub const GOAL_SET: Action = Action {
     name: "goal_set",
@@ -132,8 +145,42 @@ pub const GOAL_CANCEL: Action = Action {
     old_name: None,
 };
 
+const EXTEND_ARGS: &[Arg] = &[
+    ID,
+    arg("steps", ArgType::Opt(&STEPS), Role::Option),
+    arg("tokens", ArgType::Opt(&TOKENS), Role::Option),
+    arg("wall", ArgType::Opt(&WALL), Role::Option),
+    arg("by", ArgType::Opt(&BY), Role::Option),
+];
+
+/// `goal_extend(id, steps?, tokens?, wall?, by?)`: more budget, or a later
+/// deadline, for a goal its budget or its deadline stopped. It always asks,
+/// with the budget before and after, so `goal_set` stays the one ask that makes
+/// a goal and a goal never widens itself (`agentid::goalgrant::PERMISSION_ROWS`).
+pub const GOAL_EXTEND: Action = Action {
+    name: "goal_extend",
+    doc: "gives goal id more steps, tokens or time; it asks first",
+    args: EXTEND_ARGS,
+    facts: Facts::LOCAL_CHANGE,
+    inverse: Inverse::Compensate("goal_pause"),
+    cues: &["extend", "more time"],
+    returns: Returns::System,
+    ret: RetType::Unit,
+    owner: OWNER,
+    needs: 0,
+    min_tier: Tier::Ask,
+    old_name: None,
+};
+
 /// The goal rows, in the pack's index as the `goal` group.
-pub const GOAL_ROWS: [Action; 5] = [GOAL_SET, GOAL_LIST, GOAL_PAUSE, GOAL_RESUME, GOAL_CANCEL];
+pub const GOAL_ROWS: [Action; 6] = [
+    GOAL_SET,
+    GOAL_LIST,
+    GOAL_PAUSE,
+    GOAL_RESUME,
+    GOAL_EXTEND,
+    GOAL_CANCEL,
+];
 
 const _: () = assert!(
     crate::check(&GOAL_ROWS).is_ok(),
@@ -149,6 +196,7 @@ mod tests {
     fn setting_and_cancelling_ask_and_the_rest_run() {
         assert_eq!(derive(&GOAL_SET), Tier::Ask);
         assert_eq!(derive(&GOAL_CANCEL), Tier::Ask);
+        assert_eq!(derive(&GOAL_EXTEND), Tier::Ask);
         assert_eq!(derive(&GOAL_LIST), Tier::Run);
         assert_eq!(derive(&GOAL_PAUSE), Tier::Run);
         assert_eq!(derive(&GOAL_RESUME), Tier::Run);

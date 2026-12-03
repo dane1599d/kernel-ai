@@ -187,6 +187,19 @@ impl Goals {
         self.goal(id)?.extend(now, by_ms)
     }
 
+    /// `goal_extend`, approved: more budget and/or a later deadline, all or
+    /// nothing ([`Goal::give`]).
+    pub fn give(
+        &mut self,
+        id: u64,
+        now: u64,
+        more: Budget,
+        by_ms: Option<u64>,
+    ) -> Result<State, Refusal> {
+        self.room(id)?;
+        self.goal(id)?.give(now, more, by_ms)
+    }
+
     /// Drops a finished goal's record. Its steps stay in the `actlog`.
     pub fn forget(&mut self, id: u64) -> Result<(), Refusal> {
         let at = self

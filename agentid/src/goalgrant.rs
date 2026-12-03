@@ -56,6 +56,7 @@ pub const PERMISSION_ROWS: &[&str] = &[
     "goal_set",
     "goal_pause",
     "goal_resume",
+    "goal_extend",
     "goal_cancel",
 ];
 /// Rows that write the person's memories (ADR 0013 section 3: an agent writes

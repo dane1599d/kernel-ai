@@ -283,7 +283,7 @@ fn the_described_arm_leaves_the_shipped_turn_and_pack_id_as_they_are() {
     assert_eq!(apps::turn(&groups).0, SHIPPED_TURN);
     let layered = Arm::Layered.grammar(&groups).unwrap();
     assert_eq!(layered.apps_turn(), SHIPPED_TURN);
-    assert_eq!(llmproto::pack::act_pack_id(), 0x49121ecd31cd5a91);
+    assert_eq!(llmproto::pack::act_pack_id(), 0xdc27b7a9616f9ccd);
     let described = Arm::Described.grammar(&groups).unwrap();
     let turn = described.apps_turn();
     let made = apps::described_turn(&groups, apps::estimate);
