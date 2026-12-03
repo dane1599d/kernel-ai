@@ -117,6 +117,7 @@ mod llm;
 mod llm_commands;
 mod local_tests;
 mod logbook;
+mod maint_tests;
 mod manifest_tests;
 mod many_tests;
 mod mem_settings_tests;

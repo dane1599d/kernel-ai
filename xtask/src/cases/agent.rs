@@ -291,6 +291,9 @@ pub(super) const CASES: &[TestCase] = &[
             "agent-classes: index started an ask",
             "agent-classes: goals started an ask while index's was under way",
             " gave way to a job of a higher class",
+            // The run's one line: its class and why it stopped, no words of it.
+            "(Index, ask): ",
+            " ms; outranked",
             "agent-classes: goals' answer came first; index's waits",
             "agent-classes: both answers equal their answer alone; the background's came first",
         ],
@@ -439,6 +442,46 @@ pub(super) const CASES: &[TestCase] = &[
         min_timeout: Some(Duration::from_secs(300)),
         ..case("goal-checkin", "test=goal-checkin")
     },
+    // X1: the `maint` agent (`kernel/src/maint_tests.rs`). `crasher` is a
+    // supervised service that faults every 1.5 s under the default restart policy
+    // (its backoff grows to 1.6 s); `maint` reads the supervisor's records through
+    // the shell, finds three restarts, and posts one line for the panel, shown
+    // under its name. The loop goes on past the third restart and no second
+    // proposal comes. Nothing is stopped or started on `maint`'s account: it has
+    // no such step.
+    TestCase {
+        expect: &[
+            "up; maint agent",
+            "maint-propose: maint and the crasher are up",
+            "maint: proposal 1: crasher restarted 3 times in 10 minutes. See whether it is running with ps?",
+            "desktop: the history shows maint's line",
+            "maint-propose: the crasher restarted 6 times and maint was still running",
+            "maint-propose: one crash loop, one proposal, and nothing changed",
+        ],
+        forbid: MAINT_FORBID,
+        data: Some(DATA),
+        memory_mib: Some(KEEP_RUNNING_MIB),
+        min_timeout: Some(Duration::from_secs(300)),
+        ..case("maint-propose", "test=maint-propose")
+    },
+];
+
+/// [`super::FORBID`], a second proposal for the one loop, `maint` failing to post
+/// or failing to read twice in a row (a read lost to the supervisor's first start
+/// pass is let go), and the supervisor stopping or restarting anything on request.
+const MAINT_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    super::ROOM_WARNING,
+    "maint: proposal 2:",
+    "maint: the services were not read",
+    "the panel's line was not posted",
+    "the panel was not given",
+    "restarted on request",
+    "stopped, so not restarted",
 ];
 
 /// [`super::FORBID`], and the words the keys type into Settings: no line

@@ -5,7 +5,10 @@
 //! Settings ([`crate::settings`]); the agent's `ui_act` never sends one, and
 //! Settings' window is private to the agent.
 //!
-//! - **`memories`** lists each memory as `<n> <words>`, its words printable
+//! - **`memories`** lists each memory as `<n> <words>`, an agent's own as
+//!   `<n> (<agent>) <words>` (after the number, at most 20 digits, an
+//!   agent's name of at most 12 characters and the words' 200 bytes: at most
+//!   236 bytes a line), its words printable
 //!   ASCII as the cards show them, a page an answer ([`crate::paging`]). It
 //!   is not logged: Settings reads it each time it opens.
 //! - **`memory-forget <n>`** runs on the click, with undo for 10 minutes, as
@@ -65,7 +68,8 @@ fn memory_of(which: &str) -> Result<u64, String> {
 }
 
 impl Shell {
-    /// `memories <skip>`: each memory as `<n> <words>`, newest first.
+    /// `memories <skip>`: each memory as `<n> <words>`, an agent's own as
+    /// `<n> (<agent>) <words>`, newest first.
     pub(crate) fn settings_memories(&mut self, skip: usize) -> Result<String, String> {
         let store = self
             .memories()
@@ -73,7 +77,13 @@ impl Shell {
         let lines: Vec<String> = store
             .list(Who::User)
             .iter()
-            .map(|m| format!("{} {}", m.id, shown(&m.text)))
+            .map(|m| match &m.scope {
+                // Whose it is, so an agent's note is not read as the person's.
+                kaimem::record::Scope::Agent(owner) => {
+                    format!("{} ({owner}) {}", m.id, shown(&m.text))
+                }
+                kaimem::record::Scope::All => format!("{} {}", m.id, shown(&m.text)),
+            })
             .collect();
         Ok(paging::page(&lines, skip))
     }
