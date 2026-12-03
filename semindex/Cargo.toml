@@ -21,6 +21,8 @@ diskmap = { path = "../diskmap" }
 infer = { path = "../infer" }
 # `logf` for BM25's IDF and `sqrtf` for a vector's length, with no `std`.
 libm = "0.2.16"
+# The embedder's file is checked against its pinned SHA-256 before it is parsed.
+sha2 = { version = "0.11.1", default-features = false }
 
 [dev-dependencies]
 # The tests' generated embedding model (ours).
