@@ -95,6 +95,10 @@ pub enum SelfTest {
     /// `c-build` (P4 task 13): `cc build` installs a C app from `local`, and
     /// `undo` switches back.
     CBuild,
+    /// `agent-pkg-run` (row P3): a packaged agent runs in comphost under its
+    /// roster badge, and its effect outside its manifest is refused at the
+    /// one door.
+    AgentPkgRun,
     /// `app-build` ("Kai builds apps"): a typed line builds an app in the
     /// background, its install card opens by itself, and an Allow installs and
     /// opens it; `app-build-deny` (`deny`): a Deny installs nothing.

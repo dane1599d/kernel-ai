@@ -300,6 +300,25 @@ pub(super) const CASES: &[TestCase] = &[
             "test=agent-classes llm.agent_quantum_ms=1000",
         )
     },
+    // P3: a packaged agent (`apps/agent-fixture`) installed by the shell's
+    // test path, run by pkg under its roster badge in comphost's agent mode;
+    // its `process_stop`, outside its manifest's `actions fs_list`, is refused
+    // at the one door before any tier: no card, no ask, nothing stopped
+    // (`kernel/src/agent_pkg_run_tests.rs`).
+    TestCase {
+        expect: &[
+            "agent-pkg-run: wrote /home/user/agentfix.kpkg",
+            "agentfix: wants process_stop as effect 1",
+            "agentfix's step process_stop refused: the agent's grants do not include that action",
+            "comphost: agent effect 1: Err(\"refused: the agent's grants do not include that action\")",
+            "agentfix: effect 1 refused: refused: the agent's grants do not include that action",
+        ],
+        forbid: AGENT_RUN_FORBID,
+        data: Some(DATA),
+        memory_mib: Some(KEEP_RUNNING_MIB),
+        min_timeout: Some(Duration::from_secs(600)),
+        ..case("agent-pkg-run", "test=agent-pkg-run")
+    },
     // L5's exit test: the model on the disk writes the script for a plain-English
     // request, and the shell checks it, with no server. xtask adds the shell's
     // reply, worked out on the host, as an exact line.
@@ -476,6 +495,27 @@ const CHECKIN_FORBID: &[&str] = &[
 
 /// [`super::FORBID`], and what the goals agent says when a goal or a step
 /// goes wrong: none of `goal-run`'s may.
+/// `agent-pkg-run`: no card, ask or tier word for the agent's effect, and
+/// nothing it asked for runs.
+const AGENT_RUN_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    super::ROOM_WARNING,
+    "agent badge",
+    "not installed:",
+    "the agent faulted",
+    "agentfix: effect 1 ran",
+    "on the person's card",
+    "ok asked",
+    "waiting #",
+    "ask #",
+    "run #",
+    "build-3 stopped",
+];
+
 const GOAL_FORBID: &[&str] = &[
     "pkg: FAIL",
     "cannot ask yet",
