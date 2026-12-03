@@ -270,9 +270,10 @@ pub(super) fn run_agent_job(
     let class = backends
         .jobs
         .scheduler()
-        .class_of(agentsched::AgentId(owner as u32));
+        .class_of(agentsched::AgentId(owner as u32))
+        .map_or_else(|| "no class".into(), |c| format!("{c:?}"));
     println!(
-        "agent: run of job {ticket} ({class:?}, {}): {used} tokens in {} ms; {why}",
+        "agent: run of job {ticket} ({class}, {}): {used} tokens in {} ms; {why}",
         kind.word(),
         (sys::time_ns() - began) / 1_000_000
     );
