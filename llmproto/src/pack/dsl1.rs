@@ -24,15 +24,15 @@ string: len() to_upper() to_lower() trim() contains(t) index_of(t) split(t) repl
 array: len() push(x) pop() contains(x) index_of(x) sort() reverse() join(t)
 map: keys() values() contains(k) len()   int: to_string() abs()   floor(n) is n
 // Print exactly what is asked, in its order, with its words and units (MiB, KiB).
-// If the functions below cannot do it, print why instead.
+// If no function below can do it, print why.
 ";
 
 const CALLS: &str = "\
-## Calls (no mark: reads; [undo]: runs, undo puts it back; [ask]: asks first)
-say(text: string)  // answer in words: a greeting, chat, or a question you can answer
+## Calls (no mark: reads; [undo]: undo puts it back; [ask]: asks first)
+say(text: string)  // answer in words: a greeting, chat, or a question
 clarify(question: string, options: [string])  // the request has two readings
-script()  // a Rhai program, written next, for what the functions below can read or compute
-undo(steps: int 1..1)  // puts back the last change made; undo again redoes it
+script()  // a Rhai program, written next, to read or compute
+undo(steps: int 1..1)  // puts back the last change; again redoes it
 ";
 
 /// Shorter docs for `dsl-1` where the registry's doc is the M8 prompt's (kept byte
@@ -45,8 +45,10 @@ pub(super) const BRIEF: &[(&str, &str)] = &[
     ("uptime_ms", "milliseconds since boot"),
     ("get_policy", "the scheduling policy"),
     ("set_policy", "every CPU"),
-    ("tune_undo", "puts back the policy a kept trial replaced"),
+    ("tune_undo", "undoes a kept trial"),
     ("component_revert", "a live component back n versions"),
+    ("process_stop", "stops processes by name"),
+    ("tune", "a scheduler trial for a process"),
 ];
 
 /// Families: rows `<family>_<verb>` that take the same arguments and return the
@@ -54,10 +56,7 @@ pub(super) const BRIEF: &[(&str, &str)] = &[
 /// this doc in place of theirs. A family with fewer than two rows present is
 /// rendered row by row.
 pub(super) const FAMILIES: &[(&str, &str)] = &[
-    (
-        "service",
-        "start runs a stopped one; stop keeps it down; restart resets",
-    ),
+    ("service", "stop keeps it down; restart resets"),
     (
         "pkg",
         "installs or removes a package; undo puts the old set back",
@@ -231,7 +230,7 @@ pub(super) fn row_lines(rows: &[&Action]) -> Vec<String> {
 }
 
 /// What heads the index lines (ADR 0010 §6).
-pub const INDEX_HEADING: &str = "## index (call one and its arguments are shown next)\n";
+pub const INDEX_HEADING: &str = "## index (call one to see its arguments)\n";
 
 /// The header of the service group every one of `rows` belongs to, if any.
 pub(super) fn header(rows: &[&Action]) -> Option<&'static str> {
