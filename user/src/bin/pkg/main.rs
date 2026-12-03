@@ -165,8 +165,7 @@ static KNOWN: spin::Mutex<(Vec<Index>, Vec<Index>)> = spin::Mutex::new((Vec::new
 /// requests (P4 task 13, [`local`]). Every handle a request moved is closed
 /// once it is answered, and an answer is at most one message. With no `serve`
 /// in its plan line it idles. Any other receive that fails is tried again a
-/// second later: the supervisor restarts a service that exited, never one
-/// that idles (H3-12).
+/// second later: the supervisor restarts a service that exited, never one that idles (H3-12).
 fn serve(mut answer: impl FnMut(&str, &[Handle], u64) -> String) -> ! {
     let mut request = [0u8; kaipkg::local::MAX_REQUEST];
     loop {
@@ -747,7 +746,6 @@ fn start_app(
         Err(e) => return Err(format!("COMP_ADD {service}: {e:?}")),
     }
     let label = kabi::live::package_label(&sha);
-    // An agent package's badge is 2b-2's: none yet.
     let run = supervise::Run {
         name: &service,
         version: &label,
@@ -906,8 +904,7 @@ fn now(vol: &mut dyn Volume) -> Time {
 
 /// [`now`] for kaituf's expiry checks on the mirror, which needs the date:
 /// without one the time is near 1970, and metadata that expired long ago would
-/// pass (a freeze attack), so the mirror is refused, as `updated` stops without
-/// TRUST_TIME.
+/// pass (a freeze attack), so the mirror is refused, as `updated` stops without TRUST_TIME.
 fn dated(vol: &mut dyn Volume) -> Result<Time, String> {
     match sys::pkg_time() {
         Ok(_) => Ok(now(vol)),

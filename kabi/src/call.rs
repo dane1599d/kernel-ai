@@ -47,10 +47,8 @@ pub const BRK: u64 = 4;
 pub const TIME: u64 = 5;
 /// `args(buf, cap) -> len`: the argument string the program was started with.
 pub const ARGS: u64 = 6;
-/// `spawn(&SpawnRequest, agent) -> pid` (needs [`super::cap::SUPERVISE`]).
-/// `agent` (1.7) is a packaged agent's badge for a line whose plan says
-/// `agent=pkg` (`super::handle::agent::PACKAGED`), and 0, as every caller
-/// before 1.7 passed, for any other line: the request's layout is unchanged.
+/// `spawn(&SpawnRequest, agent) -> pid` (needs [`super::cap::SUPERVISE`]). `agent` (1.7):
+/// a packaged agent's badge on an `agent=pkg` plan line, else 0, as before 1.7.
 pub const SPAWN: u64 = 7;
 /// `wait_child(&mut ExitRecord, timeout_ms) -> 1 if a record was written, 0 on
 /// timeout, 2 if a request waits for the caller's own service` (the supervisor
@@ -344,10 +342,9 @@ pub const PART_WRITE: u64 = 68;
 pub const PART_FLUSH: u64 = 69;
 /// `endpoint_mint(endpoint, kind, rights, badge) -> handle`: a new handle of a
 /// server-backed kind (`Dir` or `File`) on the caller's own endpoint, which
-/// needs MINT. Its rights are `rights` within that kind's
-/// ([`super::fs`]); a call on it reaches this endpoint with `badge` and those
-/// rights in [`super::handle::RecvInfo`]. The server hands it on with
-/// REPLY_H.
+/// needs MINT. Its rights are `rights` within that kind's ([`super::fs`]); a
+/// call on it reaches this endpoint with `badge` and those rights in
+/// [`super::handle::RecvInfo`]. The server hands it on with REPLY_H.
 pub const ENDPOINT_MINT: u64 = 70;
 
 // ---- Lane K, 71-72 and 80-89 ----
