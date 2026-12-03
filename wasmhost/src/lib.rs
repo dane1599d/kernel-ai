@@ -19,6 +19,13 @@
 
 extern crate alloc;
 
+pub mod agent;
+mod agent_tables;
+#[cfg(test)]
+mod agent_tests;
+pub mod agentwire;
+#[cfg(test)]
+mod agentwire_tests;
 mod canonical;
 mod code;
 #[cfg(test)]

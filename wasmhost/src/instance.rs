@@ -62,6 +62,8 @@ pub(crate) struct HostState {
     pub(crate) edit: crate::edit::EditHost,
     /// The file requests the app sent and comphost has not taken (`kai:files`).
     pub(crate) files: crate::files::FilesHost,
+    /// What an agent asked for and comphost has not answered (`kai:agent`).
+    pub(crate) agent: crate::agent::AgentHost,
 }
 
 /// Most bytes of a panic's file path read from the version.
@@ -229,6 +231,7 @@ impl WasmInstance {
             model_uses: Default::default(),
             edit: Default::default(),
             files: Default::default(),
+            agent: Default::default(),
         };
         let mut store = Store::new(engine, state);
         store.limiter(|state| &mut state.limits);

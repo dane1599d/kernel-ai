@@ -31,6 +31,7 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=shell" => Some(SelfTest::Shell),
             "test=c-prompt" => Some(SelfTest::CPrompt),
             "test=c-build" => Some(SelfTest::CBuild),
+            "test=agent-pkg-run" => Some(SelfTest::AgentPkgRun),
             "test=app-build" => Some(SelfTest::AppBuild { deny: false }),
             "test=app-build-deny" => Some(SelfTest::AppBuild { deny: true }),
             "test=scripts" => Some(SelfTest::Scripts),

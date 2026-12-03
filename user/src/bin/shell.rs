@@ -8,6 +8,8 @@
 extern crate alloc;
 
 // A program's crate root sits in src/bin, so its modules are named by path.
+#[path = "shell/agents.rs"]
+mod agents;
 #[path = "shell/apart.rs"]
 mod apart;
 #[path = "shell/build.rs"]
@@ -632,6 +634,8 @@ fn main() -> i32 {
             let _ = sys::card_ready();
         }
         give_appearance(&system);
+        agents::test_install(&mut shell, &system.files);
+        agents::tell_restarted_llm(&mut shell);
         shell.retry_keep();
         // A forgotten memory is dropped 10 minutes on, line or no line.
         shell.sweep_memories();
