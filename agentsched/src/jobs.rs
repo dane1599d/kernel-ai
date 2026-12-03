@@ -13,6 +13,9 @@
 //! - an `ask` may say `max=<n>` before its request (row P3): its answer is
 //!   at most `n` tokens, and the scheduler counts that, not the ask's cap;
 //! - `agent-stop <ticket>`: `ok`, the request dropped;
+//! - `agent-start lease <tokens>` and `agent-lease <ticket> <tokens>`: the
+//!   search service's turn on the CPU for `tokens` of embedding, which it runs
+//!   itself; llm's model stays off meanwhile ([`lease`], S3a);
 //! - `agent-add <badge>` and a packaged agent's manifest on the lines after:
 //!   `ok` once the scheduler holds that badge to the manifest's class and
 //!   budgets ([`packaged`]). Only `kai`'s route, the shell's, which holds the
@@ -44,10 +47,12 @@ use alloc::string::String;
 
 mod gate;
 mod kept;
+mod lease;
 mod packaged;
 mod quota;
 pub use gate::{Check, Gate};
 pub use kept::{KEEP_MS, KEPT_MS, Park, TURN_MS};
+pub use lease::{LEASE_UNUSED_MS, lease_tokens};
 pub use quota::{ONLY_KAI, Quota, parse_quota};
 
 /// The badge of a route that is no agent's.
@@ -77,6 +82,8 @@ pub enum Kind {
     Script,
     /// An `ask` answer: free text.
     Ask,
+    /// The CPU for an embedding the search service runs itself ([`lease`]).
+    Lease,
 }
 
 impl Kind {
@@ -85,11 +92,12 @@ impl Kind {
             Kind::Act => "act",
             Kind::Script => "script",
             Kind::Ask => "ask",
+            Kind::Lease => "lease",
         }
     }
 
     fn from_word(word: &str) -> Option<Kind> {
-        [Kind::Act, Kind::Script, Kind::Ask]
+        [Kind::Act, Kind::Script, Kind::Ask, Kind::Lease]
             .into_iter()
             .find(|kind| kind.word() == word)
     }
@@ -98,7 +106,7 @@ impl Kind {
     pub fn shape(self) -> Shape {
         match self {
             Kind::Act | Kind::Script => Shape::Grammar,
-            Kind::Ask => Shape::Free,
+            Kind::Ask | Kind::Lease => Shape::Free,
         }
     }
 }
@@ -114,6 +122,12 @@ pub enum Command<'a> {
     },
     Take(u64),
     Stop(u64),
+    /// "Still mine?" from a lease's holder, with the tokens it embedded since
+    /// it last asked.
+    Lease {
+        ticket: u64,
+        tokens: u32,
+    },
     /// A packaged agent's badge and its manifest's text.
     Add {
         badge: u64,
@@ -136,8 +150,9 @@ pub fn parse(text: &str) -> Result<Option<Command<'_>>, String> {
     match command {
         "agent-start" => {
             let (word, request) = rest.split_once(' ').unwrap_or((rest, ""));
-            let kind = Kind::from_word(word)
-                .ok_or_else(|| format!("agent-start takes act, script or ask, not {word:?}"))?;
+            let kind = Kind::from_word(word).ok_or_else(|| {
+                format!("agent-start takes act, script, ask or lease, not {word:?}")
+            })?;
             // `max=<n>` before an ask's request: whole digits above 0.
             let (max, request) = match (kind, request.split_once(' ')) {
                 (Kind::Ask, Some((word, rest))) if word.starts_with("max=") => {
@@ -158,6 +173,9 @@ pub fn parse(text: &str) -> Result<Option<Command<'_>>, String> {
             if request.trim().is_empty() {
                 return Err(String::from("agent-start needs a request"));
             }
+            if kind == Kind::Lease && lease_tokens(request).is_none() {
+                return Err(format!("a lease takes its tokens, not {request:?}"));
+            }
             Ok(Some(Command::Start { kind, request, max }))
         }
         "agent-take" => Ok(Some(Command::Take(ticket(rest)?))),
@@ -168,6 +186,7 @@ pub fn parse(text: &str) -> Result<Option<Command<'_>>, String> {
             Ok(Some(Command::Add { badge, manifest }))
         }
         "agent-stop" => Ok(Some(Command::Stop(ticket(rest)?))),
+        "agent-lease" => lease::parse(rest).map(Some),
         "agent-retire" => {
             let badge =
                 ticket(rest).map_err(|_| format!("agent-retire takes a badge, not {rest:?}"))?;
@@ -328,6 +347,10 @@ pub struct Jobs {
     /// The highest packaged badge ever added: one at or below it that
     /// `names` does not hold was retired, and never comes back.
     highest: u64,
+    /// The lease the loop has handed out ([`lease`]), and the one it took back
+    /// last, whose next check carries the block that ran past its last `go`.
+    held: Option<lease::Held>,
+    taken_back: Option<u64>,
 }
 
 impl Jobs {
@@ -352,6 +375,8 @@ impl Jobs {
             last_gave: None,
             names: BTreeMap::new(),
             highest: 0,
+            held: None,
+            taken_back: None,
         }
     }
 
@@ -399,6 +424,7 @@ impl Jobs {
         };
         let job = &self.jobs[&ticket];
         self.running = Some((ticket, job.badge, now.ms));
+        self.held = (job.kind == Kind::Lease).then(|| lease::Held::new(ticket, now.ms));
         Some((ticket, job))
     }
 
@@ -494,6 +520,7 @@ impl Jobs {
     /// the tokens toward its agent's turns among its class ([`Jobs::next_job`]).
     pub fn ran(&mut self, ticket: u64, tokens: u32, now: Now, reply: Option<String>) {
         self.now_ms = now.ms;
+        self.held = None;
         let (badge, began) = match self.running.take() {
             Some((running, badge, began)) if running == ticket => (Some(badge), Some(began)),
             _ => (self.jobs.get(&ticket).map(|job| job.badge), None),
@@ -562,6 +589,7 @@ impl Jobs {
                 reply
             }
             Command::Take(ticket) => self.take(badge, ticket),
+            Command::Lease { ticket, tokens } => self.lease_check(badge, ticket, tokens, now),
             Command::Stop(ticket) => self.stop(badge, ticket),
             Command::Add {
                 badge: added,
@@ -625,6 +653,9 @@ impl Jobs {
             return String::from("err the person's requests and services' are not agent jobs");
         }
         let name = &self.name_of(badge);
+        if let Some(refused) = self.lease_refused(badge, kind) {
+            return refused;
+        }
         self.drop_untaken(badge);
         if self.jobs.values().filter(|job| job.badge == badge).count() >= MAX_JOBS {
             return format!("err {}", refusal_words(Refusal::QueueFull, name));
@@ -711,6 +742,8 @@ impl Jobs {
     }
 }
 
+#[cfg(test)]
+mod lease_tests;
 #[cfg(test)]
 mod packaged_tests;
 #[cfg(test)]

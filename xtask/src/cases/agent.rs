@@ -303,6 +303,34 @@ pub(super) const CASES: &[TestCase] = &[
             "test=agent-classes llm.agent_quantum_ms=1000",
         )
     },
+    // S3a (`kernel/src/lease_tests.rs`): the search service's lease, on
+    // index's badge with no model: refused to goals, handed out, its blocks'
+    // tokens charged, health as outside it, its check timed, taken back by
+    // goals' ask and by the person's request, ended when nobody checks it, and
+    // gone once its holder stops it. KVM only: the person's request must be
+    // checked within llm's 1 s hold after it, and llm's look for an unused
+    // lease must come within 1.5 s of its 5 s, which TCG's pace does not
+    // promise.
+    TestCase {
+        server: false,
+        kvm_only: true,
+        expect: &[
+            "agent-lease: goals may not take a lease",
+            "agent-lease: index's lease was handed out",
+            "agent-lease: health during the lease is health outside it: ",
+            "agent-lease: a check from a kernel thread takes ",
+            "(Index, lease): 64 tokens in ",
+            " ms; outranked",
+            "agent-lease: goals' job ran, and the lease was handed out again",
+            " ms; a request came",
+            "agent-lease: the person's request took the lease back; the next check said wait",
+            "agent-lease: handed out again after the person's hold",
+            " ms; unused",
+            "agent-lease: a lease nobody checked ended",
+            "agent-lease: a lease its holder stopped is gone",
+        ],
+        ..case("agent-lease", "test=agent-lease")
+    },
     // P3: a packaged agent (`apps/agent-fixture`) installed by the shell's
     // test path, run by pkg under its roster badge in comphost's agent mode;
     // its `process_stop`, outside its manifest's `actions fs_list`, is refused
@@ -490,10 +518,12 @@ pub(super) const CASES: &[TestCase] = &[
         expect: &[
             "up; maint agent",
             "maint-propose: maint and the crasher are up",
-            "maint: proposal 1: crasher restarted 3 times in 10 minutes. See whether it is running with ps?",
-            "desktop: the history shows maint's line",
+            "crasher restarted 3 times in 10 minutes. See whether it is running with ps?",
+            "The CPU has been over 4% busy for 4 seconds. See what is running with ps?",
+            "desktop: the history shows maint's line (75 characters)",
+            "desktop: the history shows maint's line (73 characters)",
             "maint-propose: the crasher restarted 6 times and maint was still running",
-            "maint-propose: one crash loop, one proposal, and nothing changed",
+            "maint-propose: one crash loop, one busy CPU, a proposal for each, and nothing changed",
         ],
         forbid: MAINT_FORBID,
         data: Some(DATA),
@@ -503,9 +533,10 @@ pub(super) const CASES: &[TestCase] = &[
     },
 ];
 
-/// [`super::FORBID`], a second proposal for the one loop, `maint` failing to post
-/// or failing to read twice in a row (a read lost to the supervisor's first start
-/// pass is let go), and the supervisor stopping or restarting anything on request.
+/// [`super::FORBID`], a third proposal (one for the loop, one for the load), `maint`
+/// failing to post, to read the services twice in a row (a read lost to the
+/// supervisor's first start pass is let go), or to read the load, and the
+/// supervisor stopping or restarting anything on request.
 const MAINT_FORBID: &[&str] = &[
     "pkg: FAIL",
     "cannot ask yet",
@@ -513,8 +544,9 @@ const MAINT_FORBID: &[&str] = &[
     "did not reach the app",
     "supervision: supervisor died",
     super::ROOM_WARNING,
-    "maint: proposal 2:",
+    "maint: proposal 3:",
     "maint: the services were not read",
+    "maint: the load was not read",
     "the panel's line was not posted",
     "the panel was not given",
     "restarted on request",

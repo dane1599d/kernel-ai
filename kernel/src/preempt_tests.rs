@@ -58,7 +58,7 @@ fn as_agent(text: &str) -> Result<String, &'static str> {
 }
 
 /// `text` to llm on the route agent `badge` is on; `why` if llm does not answer.
-fn as_badge(badge: u64, text: &str, why: &'static str) -> Result<String, &'static str> {
+pub(crate) fn as_badge(badge: u64, text: &str, why: &'static str) -> Result<String, &'static str> {
     let deadline = hpet::nanos() + CALL_MS * 1_000_000;
     let extra = Extra {
         badge,
@@ -75,7 +75,7 @@ fn pending(ticket: &str) -> Result<bool, &'static str> {
 }
 
 /// Polls `done` every 10 ms for up to `ms`.
-fn wait(ms: u64, mut done: impl FnMut() -> bool) -> Result<(), ()> {
+pub(crate) fn wait(ms: u64, mut done: impl FnMut() -> bool) -> Result<(), ()> {
     let deadline = hpet::nanos() + ms * 1_000_000;
     while !done() {
         if hpet::nanos() >= deadline {

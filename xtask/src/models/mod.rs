@@ -178,6 +178,11 @@ impl Loaded {
         })
     }
 
+    /// The file's bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// The file's bytes, for an engine that outlives this value.
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes

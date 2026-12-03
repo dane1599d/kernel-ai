@@ -10,6 +10,10 @@
 //! supervisor's policy within [`LOOP_WINDOW_MS`]: one proposal names it, and the
 //! same service is not proposed again for [`COOLDOWN_MS`], so a loop cannot
 //! flood the panel. A service the supervisor gave up on is proposed once too.
+//! The machine's own numbers are read too: the CPUs' load from SCHED_STATS
+//! ([`Watch::load`]) and the local model's state from `health` ([`Watch::model`]),
+//! each proposed once an hour at most when it stays bad. Both are summaries the
+//! shell makes; nothing in them names a protected service.
 //! [`Signal::Fault`], a fault a service reported, has no feed yet (the `S`
 //! records come later), and only the tests send it.
 //!
@@ -38,6 +42,9 @@ pub const RETRY_MS: u64 = 30_000;
 pub const MAX_SERVICES: usize = 64;
 /// The longest service name kept.
 pub const MAX_NAME: usize = 32;
+/// How long the local model must have been unable to run before it is proposed
+/// about: a minute (it is also unable while it waits for its file, so not less).
+pub const MODEL_FAILED_MS: u64 = 60_000;
 
 /// What the OS half saw.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +64,10 @@ pub enum Why {
     Fault,
     /// The supervisor stopped restarting the service: too many restarts, too fast.
     GaveUp,
+    /// The CPUs stayed busy ([`Watch::load`]).
+    Busy,
+    /// The local model could not run ([`Watch::model`]).
+    ModelFailed,
 }
 
 /// A line for the panel, and the read the person may run. Never an action.
@@ -95,11 +106,25 @@ pub struct Watch {
     /// Until when a service whose proposal could not be shown is not proposed
     /// again, so a failing post is not tried every poll.
     retry_at: BTreeMap<String, u64>,
+    /// What counts as busy, and for how long ([`Limits`]).
+    limits: Limits,
+    /// Since when the CPUs have been over the limit, in a row of samples.
+    busy_since: Option<u64>,
+    /// Since when the local model has not been able to run, in a row of reads.
+    model_since: Option<u64>,
 }
 
 impl Watch {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A watch with other limits for the machine's load.
+    pub fn with_limits(limits: Limits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
     }
 
     /// Takes `signal` in: a proposal when it makes one.
@@ -150,7 +175,11 @@ impl Watch {
         {
             return None;
         }
-        if !self.proposed.contains_key(&service) && self.proposed.len() >= MAX_SERVICES {
+        // The machine's own names (`!cpu`, `!model`) are not services: they are not
+        // counted in the cap, and the cap does not stop them.
+        let machine = service.starts_with('!');
+        let services = self.proposed.keys().filter(|k| !k.starts_with('!')).count();
+        if !machine && !self.proposed.contains_key(&service) && services >= MAX_SERVICES {
             return None;
         }
         self.proposed.insert(service.clone(), at_ms);
@@ -162,6 +191,15 @@ impl Watch {
             Why::Fault => format!("{service} reported a fault. See whether it is running with ps?"),
             Why::GaveUp => format!(
                 "The supervisor gave up restarting {service}: it kept failing. See what is running with ps?"
+            ),
+            Why::Busy => format!(
+                "The CPU has been over {}% busy for {} seconds. See what is running with ps?",
+                self.limits.busy_permille / 10,
+                self.limits.busy_ms / 1000
+            ),
+            Why::ModelFailed => format!(
+                "The local model has not been able to run for {} seconds. See what is running with ps?",
+                MODEL_FAILED_MS / 1000
             ),
         };
         Some(Proposal {
@@ -196,6 +234,8 @@ impl Watch {
     }
 }
 
+mod machine;
+pub use machine::Limits;
 mod poll;
 pub use poll::Seen;
 

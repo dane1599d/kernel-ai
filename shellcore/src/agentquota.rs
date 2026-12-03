@@ -224,6 +224,7 @@ impl Shell {
                 _ => return Reply::err(format!("Not set: {why}")),
             },
         };
+        let unsaved = self.saved_note(agent, Some(tokens));
         let call = call_text(
             "agent_quota_set",
             &[CallArg::Text(agent), CallArg::Int(i64::from(tokens))],
@@ -256,9 +257,18 @@ impl Shell {
         });
         self.save_log();
         Reply::ok(format!(
-            "{agent} may use {tokens} tokens a day (was {}). undo",
+            "{agent} may use {tokens} tokens a day (was {}){unsaved}. undo",
             quota_words(before)
         ))
+    }
+
+    /// Saves `agent`'s quota for llm's restarts: nothing to say, or that it
+    /// holds only until then.
+    fn saved_note(&mut self, agent: &str, tokens: Option<u32>) -> String {
+        match self.save_quota(agent, tokens) {
+            Ok(()) => String::new(),
+            Err(why) => format!("; it holds until llm restarts, since it was not saved ({why})"),
+        }
     }
 
     /// llm's `quota-set`: the quota it replaced.
@@ -296,7 +306,8 @@ impl Shell {
             return Err(Refused::Moved(quota_words(held)));
         }
         let before = self.set_quota(agent, tokens).map_err(Refused::Failed)?;
-        let text = format!("{agent} has {} again", quota_words(tokens));
+        let unsaved = self.saved_note(agent, tokens);
+        let text = format!("{agent} has {} again{unsaved}", quota_words(tokens));
         Ok((
             text,
             Inverse::Quota {

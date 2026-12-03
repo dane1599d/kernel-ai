@@ -137,6 +137,118 @@ fn a_quota_undo_reads_back_from_its_word() {
     }
 }
 
+/// llm forgetting every quota, as when it restarts.
+fn llm_restarts(host: &FakeHost) {
+    for quota in host.quotas.borrow_mut().values_mut() {
+        *quota = None;
+    }
+}
+
+/// A lowering is saved, and llm is told it again once it has lost it; undo
+/// saves the quota it put back.
+#[test]
+fn a_lowering_survives_llms_restart_and_undo_is_saved_too() {
+    let (host, mut shell) = with_calls(vec![set("goals", 0)]);
+    assert!(shell.eval("set the quota of goals to 0 tokens a day").ok);
+    let saved = host.quotas_file.borrow().clone();
+    assert_eq!(saved.as_deref(), Some("kai-quotas 1\ngoals 0\n"));
+    llm_restarts(&host);
+    shell.replay_quotas();
+    assert_eq!(quota(&host, "goals"), Some(0));
+    // Within REPLAY_NS nothing is asked again; past it, it is.
+    llm_restarts(&host);
+    shell.replay_quotas();
+    assert_eq!(quota(&host, "goals"), None);
+    host.clock
+        .set(host.clock.get() + crate::quotastore::REPLAY_NS);
+    shell.replay_quotas();
+    assert_eq!(quota(&host, "goals"), Some(0));
+    // A new shell reads the file, as at boot.
+    let mut again = super::shell(&host);
+    *host.quotas_file.borrow_mut() = saved;
+    llm_restarts(&host);
+    again.replay_quotas();
+    assert_eq!(quota(&host, "goals"), Some(0));
+    assert!(shell.eval("undo").ok);
+    let lifted = host.quotas_file.borrow().clone();
+    assert_eq!(lifted.as_deref(), Some("kai-quotas 1\n"));
+}
+
+/// With no quota saved, llm is not asked, and a quota it holds is left alone.
+#[test]
+fn with_nothing_saved_replay_changes_nothing() {
+    let (host, mut shell) = with_calls(vec![]);
+    host.quotas
+        .borrow_mut()
+        .insert(String::from("maint"), Some(7));
+    shell.replay_quotas();
+    assert_eq!(quota(&host, "maint"), Some(7));
+    // A file out of shape is no quota, never a guess.
+    *host.quotas_file.borrow_mut() = Some(String::from("kai-quotas 1\ngoals lots\n"));
+    let mut again = super::shell(&host);
+    llm_restarts(&host);
+    again.replay_quotas();
+    assert_eq!(quota(&host, "goals"), None);
+}
+
+/// A lowering that could not be saved still holds, and says until when.
+#[test]
+fn an_unsaved_lowering_says_it_holds_until_llm_restarts() {
+    let (host, mut shell) = with_calls(vec![set("goals", 0)]);
+    host.quotas_write_fails.set(true);
+    let lowered = shell.eval("set the quota of goals to 0 tokens a day");
+    assert!(lowered.ok, "{lowered:?}");
+    assert!(
+        lowered.text.contains("it holds until llm restarts"),
+        "{lowered:?}"
+    );
+    assert_eq!(quota(&host, "goals"), Some(0));
+}
+
+/// A file that could not be read is never written over: the lowerings in it
+/// are kept, and the new one says it holds until llm restarts.
+#[test]
+fn a_quota_file_that_could_not_be_read_is_never_written_over() {
+    let (host, mut shell) = with_calls(vec![set("goals", 0)]);
+    let saved = Some(String::from("kai-quotas 1\nmaint 100\n"));
+    *host.quotas_file.borrow_mut() = saved.clone();
+    host.quotas_read_fails.set(true);
+    let lowered = shell.eval("set the quota of goals to 0 tokens a day");
+    assert!(lowered.ok, "{lowered:?}");
+    assert!(
+        lowered.text.contains("it holds until llm restarts"),
+        "{lowered:?}"
+    );
+    assert_eq!(*host.quotas_file.borrow(), saved);
+    assert_eq!(quota(&host, "goals"), Some(0));
+}
+
+/// An agent llm does not know keeps its line, unreplayed; a file out of
+/// shape is told to the person.
+#[test]
+fn an_unknown_agents_line_is_kept_and_a_bad_file_is_told() {
+    let (host, mut shell) = with_calls(vec![set("goals", 0)]);
+    *host.quotas_file.borrow_mut() =
+        Some(String::from("kai-quotas 1\nweather-agent 300\nmaint 100\n"));
+    llm_restarts(&host);
+    shell.replay_quotas();
+    assert_eq!(quota(&host, "maint"), Some(100));
+    assert!(shell.eval("set the quota of goals to 0 tokens a day").ok);
+    let file = host.quotas_file.borrow().clone().unwrap();
+    assert_eq!(
+        file,
+        "kai-quotas 1\ngoals 0\nmaint 100\nweather-agent 300\n"
+    );
+    // Out of shape: the person hears of it.
+    *host.quotas_file.borrow_mut() = Some(String::from("kai-quotas 1\ngoals lots\n"));
+    let mut again = super::shell(&host);
+    again.replay_quotas();
+    assert!(
+        again.notices.iter().any(|n| n.contains("out of shape")),
+        "{:?}",
+        again.notices
+    );
+}
 /// r226: the model's own `undo` never raises or lifts a quota; the person's
 /// typed `undo` may.
 #[test]

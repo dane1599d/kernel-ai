@@ -35,6 +35,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentPreempt
             | SelfTest::AgentSpill
             | SelfTest::AgentClasses
+            | SelfTest::AgentLease
             | SelfTest::LocalScript
             | SelfTest::Latency
             | SelfTest::ProcStop
