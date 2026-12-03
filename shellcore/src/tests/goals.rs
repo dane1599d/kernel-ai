@@ -739,3 +739,17 @@ fn a_memory_word_in_a_goals_line_adds_no_row_and_refuses_nothing() {
         );
     }
 }
+
+/// The memory rows' cues still start an order when a goal's line is split
+/// into clauses (r236), though a goal's scope never holds them: "and remember
+/// never to touch it" is an order of its own, so the folder before it, with no
+/// topic, is refused as on main.
+#[test]
+fn a_memory_word_still_starts_an_order_in_a_goals_line() {
+    let scope = crate::goalscope::scope(
+        "as for notes/q3 and remember never to touch it",
+        |_| Ok(()),
+    );
+    assert!(scope.is_err(), "{scope:?}");
+    assert!(crate::goalscope::starts_order("remember"));
+}
