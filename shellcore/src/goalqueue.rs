@@ -81,14 +81,6 @@ impl Shell {
         })
     }
 
-    /// A `desktop` that has just started knows nothing of the agent's state: the
-    /// next [`take_goal_agent_state`](Self::take_goal_agent_state) gives it
-    /// again, though it has not changed. Also for a state the shell took but
-    /// could not give.
-    pub fn tell_goal_agent_state_again(&mut self) {
-        self.goal_book.told = None;
-    }
-
     /// The oldest command not taken yet, now taken.
     fn goal_next(&mut self) -> Reply {
         match self.goal_book.queue.iter_mut().find(|q| !q.taken) {

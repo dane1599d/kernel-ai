@@ -50,6 +50,8 @@ use user::{println, sys};
 
 /// The plan word a test boot's `pkg` line carries (`kabi::plan::TEST_WORD`).
 pub(crate) const TEST_BOOT: &str = "test.boot";
+/// The bytes of an object `agent-list` reads for its header.
+const HEAD_BYTES: u32 = 4096;
 /// The most bytes an agent package may be: its component and a header.
 const MAX_PACKAGE: u64 = kabi::live::MAX_ARTIFACT as u64 + 64 * 1024;
 
@@ -185,10 +187,17 @@ pub(crate) fn list(vol: &mut Vol) -> Result<String, String> {
     let current = store::current(vol)?;
     let mut out = String::from("ok");
     for package in store::generation(vol, current)?.packages {
-        let object = vol
-            .read(&store::object_path(&package.sha))?
-            .ok_or_else(|| format!("{}'s object is not in the store", package.name))?;
-        if is_agent(&object) {
+        let path = store::object_path(&package.sha);
+        let gone = || format!("{}'s object is not in the store", package.name);
+        // Its header from the object's first bytes; all of it only when the
+        // header runs past them (rc82: not every object whole).
+        let head = vol.read_head(&path, HEAD_BYTES)?.ok_or_else(gone)?;
+        let agent = match kaipkg::bundle::header_of(&head) {
+            Ok(Some(header)) => header_is_agent(header),
+            Ok(None) => is_agent(&vol.read(&path)?.ok_or_else(gone)?),
+            Err(_) => false,
+        };
+        if agent {
             out.push_str(&format!("\n{} {}", package.name, kaipkg::hex(&package.sha)));
         }
     }
@@ -289,10 +298,19 @@ fn stored(vol: &mut dyn Volume, name: &str) -> Result<Option<Vec<u8>>, String> {
 
 /// Whether `object`'s own header says `kind agent`.
 fn is_agent(object: &[u8]) -> bool {
-    let header = kaipkg::bundle::files(object).ok().and_then(|files| {
-        let text = core::str::from_utf8(files.first()?.1).ok()?;
-        Header::parse_with(text, true).ok()
-    });
+    let files = kaipkg::bundle::files(object);
+    files.is_ok_and(|files| {
+        files
+            .first()
+            .is_some_and(|(_, header)| header_is_agent(header))
+    })
+}
+
+/// Whether header file `header` says `kind agent`.
+fn header_is_agent(header: &[u8]) -> bool {
+    let header = core::str::from_utf8(header)
+        .ok()
+        .and_then(|text| Header::parse_with(text, true).ok());
     header.is_some_and(|h| h.kind == PackageKind::Agent)
 }
 

@@ -1,7 +1,8 @@
 //! What `goals` posted for the panel (G3), given to `desktop`: each line it posted
 //! (a check-in, "waiting for you") for the history, and how the agent stands for
 //! the pane's header. The shell takes them from the goals agent's route
-//! (`agent-step post`, `agent-step state`) and gives them here, once; `desktop`
+//! (`agent-step post`, `agent-step state`) and gives them here, once; the header also
+//! shows `maint`, working while it makes steps and paused when it stops; `desktop`
 //! takes them from the shell alone. `maint`'s lines (X1) come the same way, from
 //! its own queue, and show under its name.
 
@@ -13,18 +14,15 @@ use deskcore::panel_agents::{self, AgentState};
 use shellcore::Shell;
 use user::println;
 
-/// How long the agent's state waits to be given again after `desktop` did not
-/// take it (as `give_appearance`'s retry, in ms).
+/// How long the header waits to be given again after `desktop` did not take
+/// it (as `give_appearance`'s retry, in ms).
 const RETRY_MS: u64 = 10_000;
 /// When it may be given again.
 static RETRY_AT_MS: AtomicU64 = AtomicU64::new(0);
 
-/// The agent's name in the pane's header.
-const NAME: &str = "goals";
-
-/// One pass: the lines posted since the last, then the agent's state if it changed.
+/// One pass: the lines posted since the last, then the header (goals and maint) if it changed.
 /// Nothing is taken while `desktop` is not there, so they wait for it; a new
-/// `desktop` (a restart) is given the state again, as it starts blank.
+/// `desktop` (a restart) is given the header again, as it starts blank.
 pub(crate) fn give(shell: &mut Shell) {
     let Some(route) = desktop() else {
         return;
@@ -37,15 +35,15 @@ pub(crate) fn give(shell: &mut Shell) {
             say(route, &request, "maint's line");
         }
     }
-    // After a refusal the state waits [`RETRY_MS`], so a desktop that keeps
+    // After a refusal the header waits [`RETRY_MS`], so a desktop that keeps
     // refusing, or is slow, costs a call and a line only that often.
     if now_ms() < RETRY_AT_MS.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(state) = shell.take_goal_agent_state() {
-        let shown: Vec<_> = state
-            .map(|s| (String::from(NAME), shown(s)))
+    if let Some(agents) = shell.take_agent_header() {
+        let shown: Vec<_> = agents
             .into_iter()
+            .map(|(name, state)| (String::from(name), shown(state)))
             .collect();
         // Taken but not given: it is given again after [`RETRY_MS`].
         if !say(
@@ -53,7 +51,7 @@ pub(crate) fn give(shell: &mut Shell) {
             &panel_agents::encode_agents(&shown),
             "the agents' state",
         ) {
-            shell.tell_goal_agent_state_again();
+            shell.tell_agent_header_again();
             RETRY_AT_MS.store(now_ms() + RETRY_MS, Ordering::Relaxed);
         }
     }

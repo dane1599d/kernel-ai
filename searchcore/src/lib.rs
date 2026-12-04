@@ -29,7 +29,12 @@
 //!   its change, so the next walk tries it again.
 //! - **Model.** A walk that would embed waits while there is no room for the model
 //!   ([`Walked::NoRoom`]): indexing never pushes out the person's own requests. The
-//!   model is dropped after [`IDLE_NS`] unused ([`Search::idle`]).
+//!   model is dropped after [`IDLE_NS`] unused ([`Search::idle`]). It embeds only
+//!   under llm's lease ([`Leased`]); one refused or taken back holds back the
+//!   files that need vectors, with their old entries kept and the mark below
+//!   them, while the walk's removals still land ([`Walked::HeldBack`]).
+//! - **Status.** [`Search::status`] says whether search is by keyword alone (no
+//!   embedder on the disk), and replies found that way say so.
 //! - **Query.** One request text in, one reply text out ([`text`]). Results come
 //!   from `semindex::search` over the files the caller's `Dir` may read and no
 //!   others: a file it may not read is never returned, takes no place under the
@@ -43,12 +48,14 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod leased;
 mod search;
 pub mod text;
 
 #[cfg(test)]
 mod tests;
 
+pub use leased::{Lease, Leased};
 pub use search::{BATCH_FILES, IDLE_NS, MAX_TRIES, Opened, Search, Walked};
 
 use alloc::boxed::Box;

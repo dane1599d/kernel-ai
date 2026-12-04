@@ -21,6 +21,11 @@
 //! now: its old entry stays and the next walk tries again. After [`MAX_TRIES`]
 //! failed reads a file is given up (its entry leaves and it is reported), so one
 //! file that never reads cannot hold every later change back.
+//!
+//! A file whose vectors llm's lease held back is one that could not be read now,
+//! with no try counted: its old entry stays, no chunk of it goes in without its
+//! vector, and the mark stays below it. Everything else the walk does, the
+//! removals of trashed, deleted and moved-out files above all, still lands.
 
 use super::{BATCH_FILES, Search, entry_records};
 use crate::{Changed, Files, Models, Store};
@@ -59,12 +64,42 @@ pub enum Walked {
     /// The index embeds, and there is no room to map the model now: nothing was
     /// done, and the next walk tries again.
     NoRoom,
+    /// The embedder's lease from llm was refused or taken back partway. The files
+    /// it held back keep their old entries, with the mark below them, and the
+    /// next walk does them; the rest of the walk, its removals too, landed. The
+    /// generation the index is now complete up to.
+    HeldBack { generation: u64 },
+}
+
+/// Why a changed file's entry could not be brought up to date now.
+enum Unread {
+    /// Its bytes could not be read: a try is counted.
+    Failed,
+    /// llm's lease held its vectors back: no try is counted.
+    HeldBack,
 }
 
 impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     /// Indexes everything changed since the index's generation (see the module's
     /// docs).
     pub fn walk(&mut self, now_ns: u64) -> Result<Walked, String> {
+        if let Some(embedder) = self.embedder.as_deref_mut() {
+            embedder.resume();
+        }
+        match self.walk_once(now_ns)? {
+            Walked::Indexed { generation, .. } if self.held_back() => {
+                Ok(Walked::HeldBack { generation })
+            }
+            walked => Ok(walked),
+        }
+    }
+
+    /// Whether llm's lease held the embedder back since it last resumed.
+    pub(super) fn held_back(&self) -> bool {
+        self.embedder.as_ref().is_some_and(|e| e.held_back())
+    }
+
+    fn walk_once(&mut self, now_ns: u64) -> Result<Walked, String> {
         if !self.lease(now_ns)? {
             return Ok(Walked::NoRoom);
         }
@@ -166,7 +201,11 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                 self.tries.remove(&object);
                 records
             }
-            Err(()) => {
+            Err(Unread::HeldBack) => {
+                walk.failed(row.stat.changed);
+                return Ok(false);
+            }
+            Err(Unread::Failed) => {
                 let tries = self.tries.entry(object).or_default();
                 *tries += 1;
                 if *tries < MAX_TRIES {
@@ -297,13 +336,14 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     }
 
     /// The records that bring one changed file's entry up to date, or `Err` when
-    /// its bytes could not be read: its entry is then kept as it is.
+    /// its bytes could not be read or its vectors were held back: its entry is
+    /// then kept as it is.
     fn file_records(
         &mut self,
         row: &Changed,
         pending: &Pending,
         done: &mut Done,
-    ) -> Result<Vec<Record>, ()> {
+    ) -> Result<Vec<Record>, Unread> {
         let object = row.stat.object;
         let indexed = pending.indexed(object);
         let remove = |done: &mut Done| match indexed {
@@ -322,7 +362,7 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
         }
         let Ok(bytes) = self.files.read(path, MAX_FILE) else {
             done.failed += 1;
-            return Err(());
+            return Err(Unread::Failed);
         };
         let prepared = semindex::prepare(
             &self.scope,
@@ -334,6 +374,10 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             &Estimate,
             self.embedder.as_deref_mut(),
         );
+        if self.held_back() {
+            done.failed += 1;
+            return Err(Unread::HeldBack);
+        }
         let Ok(prepared) = prepared else {
             done.skipped += 1;
             return Ok(remove(done));

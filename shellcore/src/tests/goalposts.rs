@@ -67,24 +67,3 @@ fn the_agents_state_is_told_when_it_changes() {
     assert_eq!(shell.take_goal_agent_state(), Some(None));
     assert!(step(&mut shell, GOALS, "state busy").starts_with("err "));
 }
-
-/// A restarted `desktop` starts blank, though the state has not changed: it is
-/// told again, once; with no state to show there is nothing to tell.
-#[test]
-fn the_agents_state_is_told_again_to_a_desktop_that_restarted() {
-    let host = FakeHost::new();
-    let mut shell = shell(&host);
-    step(&mut shell, GOALS, "state paused");
-    assert!(shell.take_goal_agent_state().is_some());
-    assert_eq!(shell.take_goal_agent_state(), None);
-    shell.tell_goal_agent_state_again();
-    assert_eq!(
-        shell.take_goal_agent_state(),
-        Some(Some(goalcore::AgentState::Paused))
-    );
-    assert_eq!(shell.take_goal_agent_state(), None);
-    step(&mut shell, GOALS, "state none");
-    assert_eq!(shell.take_goal_agent_state(), Some(None));
-    shell.tell_goal_agent_state_again();
-    assert_eq!(shell.take_goal_agent_state(), None);
-}

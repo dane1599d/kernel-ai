@@ -24,10 +24,8 @@
 //!   it is never added again. A badge llm does not hold is `ok` and changes
 //!   nothing: the shell sends it whatever llm heard, and after a reboot a
 //!   badge it retires may be above one it adds back next.
-//!   Only the start's reconcile sends it so far: the shell's own retire
-//!   (`retire_agent`) does not tell llm until P4c-2's remove, so until then
-//!   a name retired that way holds one of the [`MAX_PACKAGED`] places, and
-//!   its badge is still served, until llm restarts.
+//!   The shell sends it for every retire, at start and after, again until
+//!   llm says `ok`.
 //! - **No badge twice, here too.** A badge at or below the highest llm was
 //!   given, that no name holds, was retired and is refused, so never reusing
 //!   a badge does not rest on the shell's roster alone.

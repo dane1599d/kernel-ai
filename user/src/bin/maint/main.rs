@@ -26,10 +26,17 @@
 //!   start line's `busy_permille=` and `busy_ms=` set the first limit, `stats_ms=`
 //!   how often it is read, for a case that cannot wait 5 minutes.
 //!
+//! - **The log's system events.** Every [`EVENTS_MS`] it asks the shell for the
+//!   system events (`S` records) the action log gained since it began (`agent-step
+//!   events`: only those, never the person's entries). One whose owner is a service
+//!   is that service reporting a fault: one proposal for it an hour, as for a crash
+//!   loop. The shell shows `maint` in the panel's header, working while it makes
+//!   steps and paused when it stops.
+//!
 //! It serves nothing: routes form no cycle (ADR 0001), so everything goes one way,
 //! from here to the shell over the badged route. Not yet read: the protected
 //! services (`llm`, `shell`, `supervisor`, which the supervisor leaves out of its
-//! lists) and `S` records.
+//! lists).
 
 #![no_std]
 #![no_main]
@@ -39,7 +46,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use maintcore::{Limits, Proposal, Seen, Watch};
+use maintcore::{Limits, Proposal, Seen, Signal, Watch};
 use user::{arg, args, println, route, sys};
 
 user::entry!(main);
@@ -51,6 +58,10 @@ const POLL_MS: u64 = 500;
 /// How often the CPUs' load is read, unless `stats_ms=` says otherwise. The shell
 /// gives it no oftener than every 10 s.
 const STATS_MS: u64 = 30_000;
+/// The most faults waiting to be proposed again.
+const MAX_RETRIES: usize = 8;
+/// How often the system events (`S` records) are read.
+const EVENTS_MS: u64 = 2_000;
 /// How often the model's state is read; the shell gives it no oftener than every
 /// minute.
 const HEALTH_MS: u64 = 60_000;
@@ -79,12 +90,23 @@ fn main() -> i32 {
     // each has been said to fail.
     let mut stats_at = 0u64;
     let mut health_at = 0u64;
-    let mut said = [false; 2];
+    let mut said = [false; 3];
+    // The newest record of the action log seen: `maint` starts from the log's end.
+    let mut events_at = 0u64;
+    let mut after: Option<u64> = None;
+    // The services the supervisor listed at the last read: an event is a fault
+    // of one of those, and of no name `maint` was not shown (the protected
+    // services are not in the list).
+    let mut known: Vec<String> = Vec::new();
+    // Faults whose line the shell would not take, and when to propose them again:
+    // an event is read once, so the retry is `maint`'s.
+    let mut retry: Vec<(String, u64)> = Vec::new();
     loop {
         let now = sys::time_ns() / 1_000_000;
         match call_shell("agent-step services").and_then(|reply| parse(&reply)) {
             Ok(seen) => {
                 failed = 0;
+                known = seen.iter().map(|s| s.name.clone()).collect();
                 for proposal in watch.poll(&seen, now) {
                     propose(&mut watch, &mut proposals, proposal);
                 }
@@ -94,6 +116,36 @@ fn main() -> i32 {
                 if failed == 2 {
                     println!("maint: the services were not read: {}", plain(&why));
                 }
+            }
+        }
+        let due: Vec<String> = retry
+            .iter()
+            .filter(|(_, at)| now >= *at)
+            .map(|(owner, _)| owner.clone())
+            .collect();
+        retry.retain(|(_, at)| now < *at);
+        for owner in due.into_iter().filter(|o| known.contains(o)) {
+            fault(&mut watch, &mut proposals, &mut retry, owner, now);
+        }
+        if now.saturating_sub(events_at) >= EVENTS_MS {
+            events_at = now;
+            let ask = match after {
+                Some(after) => format!("agent-step events {after}"),
+                None => String::from("agent-step events"),
+            };
+            match call_shell(&ask).and_then(|reply| events(&reply)) {
+                Ok((upto, owners)) => {
+                    said[2] = false;
+                    after = Some(upto);
+                    for owner in owners.into_iter().filter(|o| known.contains(o)) {
+                        fault(&mut watch, &mut proposals, &mut retry, owner, now);
+                    }
+                }
+                Err(why) if !said[2] => {
+                    said[2] = true;
+                    println!("maint: the system events were not read: {}", plain(&why));
+                }
+                Err(_) => {}
             }
         }
         if now.saturating_sub(stats_at) >= stats_ms {
@@ -149,12 +201,38 @@ fn main() -> i32 {
 
 /// Logs a proposal and posts it for the panel; one the shell would not take is
 /// forgotten, so it is made again after a back-off.
-fn propose(watch: &mut Watch, proposals: &mut u32, proposal: Proposal) {
+/// Whether the line was posted.
+fn propose(watch: &mut Watch, proposals: &mut u32, proposal: Proposal) -> bool {
     *proposals += 1;
     println!("maint: proposal {proposals}: {}", proposal.line);
     if let Err(why) = post(&proposal.line) {
         println!("maint: the panel's line was not posted: {why}");
         watch.unpropose(&proposal.service);
+        return false;
+    }
+    true
+}
+
+/// A fault `owner` reported, as an event: one proposal for it, and if the shell
+/// would not take the line, another try after the back-off (at most
+/// [`MAX_RETRIES`] waiting).
+fn fault(
+    watch: &mut Watch,
+    proposals: &mut u32,
+    retry: &mut Vec<(String, u64)>,
+    owner: String,
+    now: u64,
+) {
+    let signal = Signal::Fault {
+        service: owner.clone(),
+        at_ms: now,
+    };
+    if let Some(proposal) = watch.observe(signal)
+        && !propose(watch, proposals, proposal)
+        && retry.len() < MAX_RETRIES
+        && !retry.iter().any(|(o, _)| *o == owner)
+    {
+        retry.push((owner, now + maintcore::RETRY_MS));
     }
 }
 
@@ -165,6 +243,25 @@ fn not_due(reply: &str, what: &str) -> bool {
         .strip_prefix("ok ")
         .and_then(|rest| rest.strip_prefix(what))
         .is_some_and(|rest| matches!(rest.trim(), "later" | "waiting"))
+}
+
+/// `ok events <upto>` and a line `<id> <owner> <text>` for each system event: how
+/// far the log was read, and the owner of each event. The text is the log's, not
+/// shown in a proposal; the owner must be a service's name to be one.
+fn events(reply: &str) -> Result<(u64, Vec<String>), String> {
+    let mut lines = reply
+        .strip_prefix("ok events ")
+        .ok_or_else(|| reply.to_string())?
+        .lines();
+    let upto = lines
+        .next()
+        .and_then(|first| first.trim().parse().ok())
+        .ok_or_else(|| reply.to_string())?;
+    let owners = lines
+        .filter_map(|line| line.split(' ').nth(1))
+        .map(String::from)
+        .collect();
+    Ok((upto, owners))
 }
 
 /// The number after `key=` in a reply `ok <key>=<n> ...`.

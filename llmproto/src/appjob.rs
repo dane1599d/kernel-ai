@@ -140,6 +140,14 @@ impl Jobs {
                     false,
                 )
             }
+            // `maint`'s read, through the shell: the same state, with no words.
+            "status" => {
+                let status = Status {
+                    state: Health::Busy,
+                    tps10: 0,
+                };
+                (format!("ok {}", status.line()), false)
+            }
             "script" | "program" | "app" => (
                 format!(
                     "err {}",
