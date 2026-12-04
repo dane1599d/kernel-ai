@@ -4,7 +4,7 @@
 //! saved across a restart, and `undo` turns it back.
 
 use super::act::with_calls;
-use super::memory::{on_disk, remember};
+use super::memory::{call, on_disk, remember};
 use super::*;
 use crate::memprefs;
 use crate::settings::SETTINGS_APP;
@@ -156,4 +156,32 @@ fn the_switch_is_a_click_and_its_words_are_exact() {
             Some(Some(Inverse::MemoryProposals { on: back })) if back == on
         ));
     }
+}
+
+/// r247: the model's own `undo` never turns proposals back on after the
+/// person's click turned them off; the person's typed `undo` does.
+#[test]
+fn the_models_undo_never_turns_proposals_back_on() {
+    let (host, mut shell) = with_calls(vec![call(r#"{"name":"undo","arguments":{"steps":1}}"#)]);
+    off(&mut shell);
+    let refused = shell.eval("never mind that");
+    assert!(!refused.ok, "{refused:?}");
+    assert!(
+        refused
+            .text
+            .contains("would turn memory proposals back on, which only you may undo"),
+        "{refused:?}"
+    );
+    assert!(!shell.memory_proposals());
+    assert_eq!(
+        host.memprefs_file.borrow().as_deref(),
+        Some("kai-memprefs 1\nproposals off\n")
+    );
+    assert!(propose(&host, &mut shell).text.contains(OFF));
+    assert!(shell.eval("undo").ok);
+    assert!(shell.memory_proposals());
+    assert_eq!(
+        host.memprefs_file.borrow().as_deref(),
+        Some("kai-memprefs 1\nproposals on\n")
+    );
 }
