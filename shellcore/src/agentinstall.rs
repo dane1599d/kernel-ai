@@ -235,10 +235,11 @@ impl Shell {
                 }),
             }],
         });
-        self.save_log();
-        Ok(Reply::ok(format!(
-            "Installed agent {name} (badge {badge}); it runs now."
-        )))
+        let said = format!("Installed agent {name} (badge {badge}); it runs now.");
+        Ok(match self.save_log_told(id) {
+            Some(why) => Reply::err(format!("{said}\n{}", Shell::unlanded_note(id, &why))),
+            None => Reply::ok(said),
+        })
     }
 
     /// `pkg`'s verified manifest for agent `name`: `None` when `pkg` has no

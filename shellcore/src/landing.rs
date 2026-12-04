@@ -145,6 +145,11 @@ impl Shell {
         self.landing.unknown.take()
     }
 
+    /// What a reply says of entry `id` when `fs` gave no answer to its Commit.
+    pub(crate) fn unlanded_note(id: u64, why: &str) -> String {
+        format!("#{id} may not have landed: fs gave no answer to the Commit ({why})")
+    }
+
     /// Saves the log; if `fs` gave no answer to its Commit, the entries from
     /// `first` on say "may not have landed" (their changes stay, for an undo if
     /// they did) and `why` comes back: what saved them is not told "done".

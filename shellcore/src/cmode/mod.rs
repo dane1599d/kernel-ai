@@ -323,9 +323,8 @@ impl Shell {
                         // The entry is not told "done" on a guess.
                         if let (Some(why), Some(id)) = (unknown, logged) {
                             let text = shown.trim_end_matches('\n');
-                            return Reply::err(format!(
-                                "{text}\n#{id} may not have landed: fs gave no answer to the Commit ({why})"
-                            ));
+                            let note = Shell::unlanded_note(id, &why);
+                            return Reply::err(format!("{text}\n{note}"));
                         }
                         return Reply::ok(shown.trim_end_matches('\n'));
                     }

@@ -182,7 +182,7 @@ impl Shell {
             "ran",
             alloc::vec![done],
         );
-        self.save_log();
+        let unknown = self.save_log_told(id);
         // `undo` at c> reverts it: an entry with a log entry and no cc step.
         self.c.seq += 1;
         self.c.ran.push(Ran {
@@ -194,9 +194,11 @@ impl Shell {
             names: Vec::new(),
             rebinds: Vec::new(),
         });
-        Reply::ok(format!(
-            "saved {entries} entries to /home/user/{path}; undo puts it back"
-        ))
+        let said = format!("saved {entries} entries to /home/user/{path}; undo puts it back");
+        match unknown {
+            Some(why) => Reply::err(format!("{said}\n{}", Shell::unlanded_note(id, &why))),
+            None => Reply::ok(said),
+        }
     }
 
     /// `:load <name>` (see the module header).

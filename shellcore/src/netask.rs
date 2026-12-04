@@ -417,8 +417,14 @@ impl Shell {
             outcome,
             changes: change.into_iter().collect(),
         });
-        self.save_log();
-        reply
+        match self.save_log_told(id) {
+            Some(why) if reply.ok => Reply::err(format!(
+                "{}\n{}",
+                reply.text,
+                Shell::unlanded_note(id, &why)
+            )),
+            _ => reply,
+        }
     }
 
     /// Keeps the person's Deny of `asking` for [`DENY_HOLDS_NS`].
@@ -577,8 +583,11 @@ impl Shell {
                 inverse: Some(Inverse::NetGrant { id, held: false }),
             }],
         });
-        self.save_log();
-        Ok(words)
+        let text = words;
+        if let Some(why) = self.save_log_told(entry) {
+            return Err(format!("{text}\n{}", Shell::unlanded_note(entry, &why)));
+        }
+        Ok(text)
     }
 
     /// Removes grant `id` from the file and keeps it for its undo. With

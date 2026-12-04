@@ -231,8 +231,9 @@ impl Shell {
         match self.save_log_told(id) {
             // The step may not be saved: the agent is not told it was.
             Some(why) => Reply::err(format!(
-                "{}\n#{id} may not have landed: fs gave no answer to the Commit ({why})",
-                reply.text
+                "{}\n{}",
+                reply.text,
+                Shell::unlanded_note(id, &why)
             )),
             None => reply,
         }

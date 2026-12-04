@@ -255,11 +255,15 @@ impl Shell {
                 }),
             }],
         });
-        self.save_log();
-        Reply::ok(format!(
+        let unknown = self.save_log_told(id);
+        let said = format!(
             "{agent} may use {tokens} tokens a day (was {}){unsaved}. undo",
             quota_words(before)
-        ))
+        );
+        match unknown {
+            Some(why) => Reply::err(format!("{said}\n{}", Shell::unlanded_note(id, &why))),
+            None => Reply::ok(said),
+        }
     }
 
     /// Saves `agent`'s quota for llm's restarts: nothing to say, or that it

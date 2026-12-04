@@ -58,8 +58,10 @@ impl Shell {
         });
         self.host
             .audit(&format!("request {id}: a send to {host} is held {ms} ms"));
-        self.save_log();
-        Reply::ok(line)
+        match self.save_log_told(id) {
+            Some(why) => Reply::err(format!("{line}\n{}", Shell::unlanded_note(id, &why))),
+            None => Reply::ok(line),
+        }
     }
 
     /// Starts the first held send due at `now_ms`: its entry, once the log

@@ -174,7 +174,7 @@ impl Shell {
             outcome: String::from("ran"),
             changes,
         });
-        self.save_log();
+        let unknown = self.save_log_told(id);
         let kept = match (memories, undoable) {
             (0, _) => String::new(),
             (n, true) => format!("; undo brings back its {n} memories for 10 minutes"),
@@ -185,9 +185,11 @@ impl Shell {
             true => String::from(". undo"),
             false => format!("; `install {name}` brings it back"),
         };
-        Reply::ok(format!(
-            "Removed agent {name}: it is stopped at the door{stopped}{kept}{again}"
-        ))
+        let said = format!("Removed agent {name}: it is stopped at the door{stopped}{kept}{again}");
+        match unknown {
+            Some(why) => Reply::err(format!("{said}\n{}", Shell::unlanded_note(id, &why))),
+            None => Reply::ok(said),
+        }
     }
 
     /// Why a bare `undo` stops: since the newest live entry, an agent was
