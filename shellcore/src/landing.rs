@@ -145,6 +145,20 @@ impl Shell {
         self.landing.unknown.take()
     }
 
+    /// Saves the log; if `fs` gave no answer to its Commit, the entries from
+    /// `first` on say "may not have landed" (their changes stay, for an undo if
+    /// they did) and `why` comes back: what saved them is not told "done".
+    pub(crate) fn save_log_told(&mut self, first: u64) -> Option<String> {
+        self.save_log();
+        let why = self.take_commit_unknown()?;
+        for id in first..=self.log.last_id() {
+            crate::ledger::mark_unconfirmed(&mut self.log, id);
+        }
+        self.save_log();
+        self.landing.unknown = None;
+        Some(why)
+    }
+
     /// The last line's result when its file changes did not land, once.
     pub(crate) fn take_not_landed_line(&mut self) -> Option<String> {
         self.landing.line.take()

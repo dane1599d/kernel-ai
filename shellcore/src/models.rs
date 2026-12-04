@@ -92,7 +92,12 @@ impl Shell {
             why: Why::Asked,
         };
         let reply = self.model_use(id, &format!("models: {request}"), sha, decision, CLICK);
-        self.save_log();
+        if let Some(why) = self.save_log_told(id) {
+            return Err(format!(
+                "{}\n#{id} may not have landed: fs gave no answer to the Commit ({why})",
+                reply.text
+            ));
+        }
         match reply.ok {
             true => Ok(reply.text),
             false => Err(reply.text),

@@ -228,8 +228,14 @@ impl Shell {
         self.shown = shown;
         self.acting = None;
         self.stamp_entries(id, id, stamp.name());
-        self.save_log();
-        reply
+        match self.save_log_told(id) {
+            // The step may not be saved: the agent is not told it was.
+            Some(why) => Reply::err(format!(
+                "{}\n#{id} may not have landed: fs gave no answer to the Commit ({why})",
+                reply.text
+            )),
+            None => reply,
+        }
     }
 
     /// The rest of an admitted step `id`, while `acting` holds its admission.

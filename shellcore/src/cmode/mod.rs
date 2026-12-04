@@ -300,6 +300,7 @@ impl Shell {
                     Record::Need { id, call } => next = Some((id, call.to_vec())),
                     Record::Done { .. } => {
                         let logged = self.entry_end(true);
+                        let unknown = self.take_commit_unknown();
                         // Kai's program is in no session of the user's: `undo`
                         // reverts its log entry only, and `:keep` its definitions.
                         let model = self.c.model.is_some();
@@ -319,6 +320,13 @@ impl Shell {
                             shown.push('\n');
                         }
                         shown.push_str(&value);
+                        // The entry is not told "done" on a guess.
+                        if let (Some(why), Some(id)) = (unknown, logged) {
+                            let text = shown.trim_end_matches('\n');
+                            return Reply::err(format!(
+                                "{text}\n#{id} may not have landed: fs gave no answer to the Commit ({why})"
+                            ));
+                        }
                         return Reply::ok(shown.trim_end_matches('\n'));
                     }
                     Record::Err { text: why, .. } => {
