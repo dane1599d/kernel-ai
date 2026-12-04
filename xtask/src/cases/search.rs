@@ -1,4 +1,5 @@
-//! S3b: the search service, run by the built-in agent `index` (ADR 0013 §4).
+//! S3b and S3c: the search service, run by the built-in agent `index` (ADR
+//! 0013 §4), and its queries.
 
 use super::{TestCase, case};
 use crate::blklog::Data;
@@ -23,6 +24,7 @@ const SEARCH_FORBID: &[&str] = &[
     "search: the index did not",
     "search: the lease probe got no lease",
     "search: the home folder's rights could not be narrowed",
+    "searchcheck: FAIL",
 ];
 
 pub(super) const CASES: &[TestCase] = &[
@@ -46,5 +48,25 @@ pub(super) const CASES: &[TestCase] = &[
         forbid: SEARCH_FORBID,
         data: Some(DATA),
         ..case("search-index", "test=search-index")
+    },
+    // S3c (`kernel/src/search_files_tests.rs`): `searchcheck` asks `search 1`
+    // queries, each with its own `Dir` moved with it. Its home folder's `Dir`
+    // finds the note and the private file, a `Dir` for `notes/` the note alone,
+    // and one with no `Dir`, a `File` or a `Dir` that cannot read nothing.
+    TestCase {
+        server: false,
+        expect: &[
+            "up; search",
+            "search: opened a new index; ok keyword-only files 0 ",
+            "searchcheck: the home folder's Dir finds both files",
+            "searchcheck: a Dir for notes/ finds the note and never the private file",
+            "searchcheck: a query with no Dir, a File or a Dir that cannot read finds nothing",
+            "searchcheck: PASS",
+            "search-files: each query ranked over the caller's own Dir and checked through it",
+            "search-files: index holds ",
+        ],
+        forbid: SEARCH_FORBID,
+        data: Some(DATA),
+        ..case("search-files", "test=search-files")
     },
 ];

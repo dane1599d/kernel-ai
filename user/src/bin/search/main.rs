@@ -15,22 +15,25 @@
 //!   idle minutes.
 //! - **Forgetting.** A file deleted, trashed or moved out of the home folder
 //!   leaves the index at the next walk.
-//! - **What it serves.** `status`, one line ([`searchcore::Search::status`]).
-//!   Queries come with S3c, which checks each result against the caller's
-//!   `Dir`: until then any other request is refused.
+//! - **What it serves.** `status`, one line ([`searchcore::Search::status`]),
+//!   and `search 1` queries ([`searchcore::text`]), each with the caller's own
+//!   `Dir` moved with it: only files under that `Dir` are ranked, and each hit
+//!   is checked through it before it is sent ([`access`]). A query with no
+//!   `Dir`, or one search cannot root under the home folder, finds nothing.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+mod access;
 mod files;
 mod lease;
 mod model;
 mod store;
 
 use alloc::string::String;
-use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, Rights};
+use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, RecvInfo, Rights};
 use model::Embedders;
 use searchcore::{Opened, Search, Walked};
 use semindex::Scope;
@@ -75,6 +78,33 @@ fn open(home: Handle, index: Handle, models: Embedders) -> Result<Service, Strin
     Ok(search)
 }
 
+/// A `search 1` query from a caller who moved its `Dir` with it: ranked over
+/// what that `Dir` reaches and checked through it ([`access`]). The `Dir` is
+/// closed once it is answered, as is anything else that came.
+fn query(search: &mut Service, text: &[u8], moved: &[Handle], home: Handle) -> String {
+    let refused = |why: &str| searchcore::text::Reply::Err(String::from(why)).encode();
+    let Some(text) = core::str::from_utf8(text)
+        .ok()
+        .filter(|t| searchcore::text::Request::parse(t).is_some())
+    else {
+        drop(
+            moved
+                .iter()
+                .map(|&h| access::Held(h))
+                .collect::<alloc::vec::Vec<_>>(),
+        );
+        return refused("not a search 1 request");
+    };
+    match access::Caller::from(moved, home) {
+        Ok(caller) => {
+            let mut rooted = caller.rooted.clone();
+            let reply = search.query(text, sys::time_ns(), &mut rooted);
+            caller.checked(&reply, home)
+        }
+        Err(why) => refused(&why),
+    }
+}
+
 fn main() -> i32 {
     println!("up; search");
     let started = args();
@@ -103,11 +133,22 @@ fn main() -> i32 {
     let mut request = alloc::vec![0u8; kabi::MAX_MESSAGE];
     let mut next_walk = 0;
     loop {
-        let mut caller = 0;
-        if let Ok(len) = sys::svc_recv(&mut request, RECV_MS, &mut caller) {
+        let mut info = RecvInfo::default();
+        if let Ok(len) = sys::recv_h(&mut request, RECV_MS, &mut info) {
+            let count = (info.handle_count as usize).min(info.handles.len());
+            let moved: alloc::vec::Vec<Handle> =
+                info.handles[..count].iter().map(|&h| Handle(h)).collect();
             let reply = match &request[..len.min(request.len())] {
-                b"status" => search.status(),
-                _ => String::from("err search serves status alone until S3c"),
+                b"status" => {
+                    drop(
+                        moved
+                            .into_iter()
+                            .map(access::Held)
+                            .collect::<alloc::vec::Vec<_>>(),
+                    );
+                    search.status()
+                }
+                text => query(&mut search, text, &moved, home),
             };
             let _ = sys::svc_reply(reply.as_bytes());
         }

@@ -2,6 +2,7 @@
 //! an index file that a crash can tear, a model that counts its mappings, and a
 //! caller's `Dir` that reads only some folders.
 
+mod access;
 mod leased;
 mod moves;
 mod text;

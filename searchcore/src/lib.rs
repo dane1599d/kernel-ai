@@ -10,7 +10,8 @@
 //! - [`Models`]: the embedding model, which takes 639 MB while it is mapped: whether
 //!   there is room for it, and mapping it.
 //! - [`Access`]: the caller's own `Dir`, asked about each result's path before the
-//!   result is returned.
+//!   result is returned ([`access::Rooted`]; each hit checked again through the
+//!   `Dir` itself with [`access::recheck`]).
 //!
 //! What [`Search`] does with them:
 //!
@@ -48,6 +49,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod access;
 pub mod leased;
 mod search;
 pub mod text;
