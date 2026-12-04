@@ -10,10 +10,13 @@ use fsproto::{How, Reply, Request};
 use kabi::handle::{Handle, Rights};
 use searchcore::Store;
 use user::kaifs::{ask, open, read_at, write_at};
-use user::sys;
+use user::{println, sys};
 
 /// The index file's name in the volume's root.
 pub const FILE: &str = "kai-index";
+/// The most of the index file read back: past it the file is not read, and
+/// the index is rebuilt. A quarter of this line's 32 MiB.
+const MAX_INDEX: u64 = 8 << 20;
 /// Tries of an action another caller's action keeps Busy.
 const BUSY_TRIES: u32 = 100;
 const BUSY_MS: u64 = 20;
@@ -72,8 +75,10 @@ impl Volume {
             let _ = ask(self.root, Request::Abort);
             return Err(why);
         }
-        match ask(self.root, Request::Commit)? {
-            (Reply::Committed { .. }, _) => Ok(()),
+        // Any answer but Committed, no answer included, leaves the action
+        // to abort: an open one would keep other writers Busy.
+        match ask(self.root, Request::Commit) {
+            Ok((Reply::Committed { .. }, _)) => Ok(()),
             other => {
                 let _ = ask(self.root, Request::Abort);
                 Err(format!("committing the index: {other:?}"))
@@ -103,6 +108,10 @@ impl Store for Volume {
             return Ok(Vec::new());
         };
         let read = size(file).and_then(|len| {
+            if len > MAX_INDEX {
+                println!("search: the index file is {len} bytes, over {MAX_INDEX}; rebuilt");
+                return Ok(Vec::new());
+            }
             let mut bytes = alloc::vec![0; len as usize];
             let got = read_at(file, 0, &mut bytes)?;
             bytes.truncate(got);

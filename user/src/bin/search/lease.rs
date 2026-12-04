@@ -115,7 +115,7 @@ impl Lease for Llm {
     }
 }
 
-/// The start line's `lease_probe=<n>`: one lease of a block, `n` checks with
+/// A test boot's `test.lease_probe=<n>`: one lease of a block, `n` checks with
 /// none run, timed and said, then given back. For a boot case to read the
 /// lease's cost from ring 3 with no model on the disk.
 pub fn probe(checks: usize) {

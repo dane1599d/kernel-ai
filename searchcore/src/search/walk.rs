@@ -150,8 +150,13 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             Some(first) => first.saturating_sub(1).clamp(since, top),
             None => top,
         };
-        if !walk.pending.records.is_empty() || mark > since {
-            self.commit(walk.pending.records, mark)?;
+        // A mark with no records moves on in memory alone: `fs`'s generation
+        // counts this agent's own appends, so writing it would be a commit that
+        // the next walk sees, forever. The next batch with records writes it,
+        // and a start from an older mark only looks at those changes again.
+        match walk.pending.records.is_empty() {
+            true => self.index.generation = mark,
+            false => self.commit(walk.pending.records, mark)?,
         }
         // `fs` fell back to an earlier commit, so its generations went back: the
         // index, reconciled whole, is written anew with its mark at `fs`'s, or

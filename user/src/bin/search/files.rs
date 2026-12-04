@@ -1,8 +1,8 @@
 //! `/home/user` as the `index` agent's `Dir` sees it, for `searchcore`'s walk:
 //! `ChangesSince` paged to the round's end, and each changed object's path
 //! now, from a listing of the home folder (kaifs's rows name objects, not
-//! paths). An object the listing does not reach (trashed, deleted or moved
-//! out) has no path, and leaves the index.
+//! paths), the home folder's own object included. An object the listing does
+//! not reach (trashed, deleted or moved out) has no path, and leaves the index.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -11,11 +11,12 @@ use alloc::vec::Vec;
 use fsproto::{How, Kind, Reply, Request};
 use kabi::handle::{Handle, Rights};
 use searchcore::{Changed, Changes, Files};
-use semindex::scope::HOME;
+use semindex::scope::{HOME, MAX_PATH};
 use user::kaifs::{ask, read_at};
-use user::sys;
+use user::{println, sys};
 
-/// Most objects one listing walks; past it the listing fails, and is tried again.
+/// Most objects one listing walks; past it the rest is not listed, so it is not
+/// indexed, and each walk says so.
 const MAX_LISTED: usize = 100_000;
 /// Names a List page asks for.
 const PAGE: u32 = 128;
@@ -36,6 +37,13 @@ impl Drop for Held {
 /// `path`, absolute under [`HOME`], relative to the home folder's `Dir`.
 fn relative(path: &str) -> Option<&str> {
     path.strip_prefix(HOME)?.strip_prefix('/')
+}
+
+/// One object a listing reached: its object, kind and absolute path.
+struct Listed {
+    object: u64,
+    kind: Kind,
+    path: String,
 }
 
 impl Home {
@@ -61,42 +69,51 @@ impl Home {
         }
     }
 
-    /// Everything under `folder`, any depth, each with its stat and path.
-    fn list(&self, folder: &str, out: &mut Vec<Changed>) -> Result<(), String> {
+    /// Everything under `folder`, any depth, from the listings' names: only
+    /// folders are opened, one at a time, and none past [`MAX_PATH`] is
+    /// descended into. Past [`MAX_LISTED`] the rest is left out.
+    fn list(&self, folder: &str) -> Result<Vec<Listed>, String> {
         let rights = Rights::READ | Rights::ENUMERATE;
-        let Some((_, held)) = self.open(folder, rights)? else {
-            return Err(format!("{folder} is not there"));
-        };
-        let dir = if folder == HOME { self.dir } else { held.0 };
-        let mut after = None;
-        loop {
-            let request = Request::List { after, max: PAGE };
-            let (names, more) = match ask(dir, request)? {
-                (Reply::Listed { names, more }, _) => (names, more),
-                other => return Err(format!("listing {folder}: {other:?}")),
+        let mut out = Vec::new();
+        let mut folders = Vec::from([String::from(folder)]);
+        while let Some(at) = folders.pop() {
+            let Some((_, held)) = self.open(&at, rights)? else {
+                // Gone since its folder was listed: nothing under it now.
+                if at == folder {
+                    return Err(format!("{folder} is not there"));
+                }
+                continue;
             };
-            for name in names {
-                let path = format!("{folder}/{}", name.name);
-                let Some((stat, _)) = self.open(&path, rights)? else {
-                    continue;
+            let dir = if at == HOME { self.dir } else { held.0 };
+            let mut after = None;
+            loop {
+                let request = Request::List { after, max: PAGE };
+                let (names, more) = match ask(dir, request)? {
+                    (Reply::Listed { names, more }, _) => (names, more),
+                    other => return Err(format!("listing {at}: {other:?}")),
                 };
-                let is_dir = stat.kind == Kind::Dir;
-                out.push(Changed {
-                    stat,
-                    path: Some(path.clone()),
-                });
-                if out.len() > MAX_LISTED {
-                    return Err(String::from("too many files to list"));
+                for name in names {
+                    if out.len() >= MAX_LISTED {
+                        println!("search: more than {MAX_LISTED} objects; the rest is not indexed");
+                        return Ok(out);
+                    }
+                    let path = format!("{at}/{}", name.name);
+                    if name.kind == Kind::Dir && path.len() <= MAX_PATH {
+                        folders.push(path.clone());
+                    }
+                    out.push(Listed {
+                        object: name.object,
+                        kind: name.kind,
+                        path,
+                    });
                 }
-                if is_dir {
-                    self.list(&path, out)?;
+                match more {
+                    Some(cursor) => after = Some(cursor),
+                    None => break,
                 }
-            }
-            match more {
-                Some(cursor) => after = Some(cursor),
-                None => return Ok(()),
             }
         }
+        Ok(out)
     }
 }
 
@@ -131,12 +148,15 @@ impl Files for Home {
                 fallbacks,
             });
         }
-        let mut listed = Vec::new();
-        self.list(HOME, &mut listed)?;
-        let paths: BTreeMap<u64, String> = listed
+        // The home folder's own object too: a file trashed straight from it
+        // changes only the home folder, and the walk learns of it there.
+        let (home, _) = self.open(HOME, Rights::READ)?.ok_or("no home folder")?;
+        let mut paths: BTreeMap<u64, String> = self
+            .list(HOME)?
             .into_iter()
-            .filter_map(|c| Some((c.stat.object, c.path?)))
+            .map(|listed| (listed.object, listed.path))
             .collect();
+        paths.insert(home.object, String::from(HOME));
         let rows = rows
             .into_iter()
             .map(|stat| Changed {
@@ -166,7 +186,28 @@ impl Files for Home {
 
     fn files_under(&mut self, folder: &str) -> Result<Vec<Changed>, String> {
         let mut out = Vec::new();
-        self.list(folder, &mut out)?;
+        for listed in self.list(folder)? {
+            // A file's stat is what the walk compares with the entry indexed.
+            let stat = match listed.kind {
+                // A folder's row is used for its object and path alone.
+                Kind::Dir => fsproto::Stat {
+                    kind: Kind::Dir,
+                    object: listed.object,
+                    size: 0,
+                    mtime: 0,
+                    crtime: 0,
+                    changed: 0,
+                },
+                _ => match self.open(&listed.path, Rights::READ)? {
+                    Some((stat, _)) => stat,
+                    None => continue,
+                },
+            };
+            out.push(Changed {
+                stat,
+                path: Some(listed.path),
+            });
+        }
         Ok(out)
     }
 

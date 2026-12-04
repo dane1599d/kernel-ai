@@ -289,7 +289,6 @@ fn a_lines_folders_go_only_to_its_own_program() {
         "{:?}",
         other.errors
     );
-    // The search index's volume is the `index` agent's alone.
     // The search service's own line plans as it is, with its folders and badge.
     let line = alloc::format!("llm caps=serve\n{}", kabi::plan::INDEX);
     let planned = parse_plan(&line);
@@ -297,6 +296,7 @@ fn a_lines_folders_go_only_to_its_own_program() {
     let grants = planned.grants("index", "search").unwrap();
     assert_eq!(grants.dirs, [Folder::Index, Folder::Embedder]);
     assert_eq!(grants.agent, Some(3));
+    // The search index's volume is the `index` agent's alone.
     // It runs `search` (ADR 0013 §4), and reads its embedder, read only.
     assert_eq!(kabi::handle::agent::builtin("index"), Some((3, "search")));
     let index =

@@ -30,7 +30,7 @@ mod model;
 mod store;
 
 use alloc::string::String;
-use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP};
+use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, Rights};
 use model::Embedders;
 use searchcore::{Opened, Search, Walked};
 use semindex::Scope;
@@ -59,11 +59,11 @@ fn dirs() -> [Option<Handle>; 3] {
     [dirs.next(), dirs.next(), dirs.next()]
 }
 
-fn open(home: Handle, index: Handle, embedder: Option<Handle>) -> Result<Service, String> {
+fn open(home: Handle, index: Handle, models: Embedders) -> Result<Service, String> {
     let (search, opened) = Search::open(
         files::Home { dir: home },
         store::Volume::new(index),
-        Embedders { dir: embedder },
+        models,
         Scope::new(),
     )?;
     let how = match opened {
@@ -78,14 +78,22 @@ fn open(home: Handle, index: Handle, embedder: Option<Handle>) -> Result<Service
 fn main() -> i32 {
     println!("up; search");
     let started = args();
-    if let Some(checks) = arg(&started, "lease_probe").and_then(|n| n.parse().ok()) {
+    // A test boot's word alone (`kabi::plan::test_args`).
+    if let Some(checks) = arg(&started, "test.lease_probe").and_then(|n| n.parse().ok()) {
         lease::probe(checks);
     }
     let [Some(home), Some(index), embedder] = dirs() else {
         println!("search: no home folder or index volume; nothing to index");
         return 1;
     };
-    let mut search = match open(home, index, embedder) {
+    // FILES's home folder comes with every right a folder's handle has;
+    // search only reads it, so it keeps READ and ENUMERATE alone, before the
+    // first file is read.
+    let Ok(home) = sys::handle_replace(home, Rights::READ | Rights::ENUMERATE) else {
+        println!("search: the home folder's rights could not be narrowed");
+        return 1;
+    };
+    let mut search = match open(home, index, Embedders::new(embedder)) {
         Ok(search) => search,
         Err(why) => {
             println!("search: the index did not open: {why}");
@@ -111,12 +119,23 @@ fn main() -> i32 {
             continue;
         }
         next_walk = now + WALK_MS * 1_000_000;
-        // The embedder came or went: the index is rebuilt for what is there.
-        let present = search.models_mut().present().is_some();
-        if present != search.index().header.embedder.is_some() {
-            match open(home, index, embedder) {
+        // The embedder came, went or was let in: the index is rebuilt for
+        // what is there. When `fs` cannot say, nothing changes.
+        let embeds = search.index().header.embedder.is_some();
+        let usable = match search.models_mut().present() {
+            Ok(Some(version)) => Some(search.models_mut().usable(version, embeds)),
+            Ok(None) => Some(false),
+            Err(_) => None,
+        };
+        if usable.is_some_and(|usable| usable != embeds) {
+            let models = core::mem::take(search.models_mut());
+            match open(home, index, models) {
                 Ok(again) => search = again,
-                Err(why) => println!("search: the index did not reopen: {why}"),
+                Err(why) => {
+                    // The cache went with the failed open: it is made again.
+                    *search.models_mut() = Embedders::new(embedder);
+                    println!("search: the index did not reopen: {why}");
+                }
             }
         }
         match search.walk(now) {
@@ -136,7 +155,11 @@ fn main() -> i32 {
             }
             Ok(Walked::Indexed { .. }) => {}
             Ok(Walked::NoRoom) => {}
-            Ok(Walked::HeldBack) => println!("search: llm's lease was held back; trying later"),
+            Ok(Walked::HeldBack { generation }) => {
+                println!(
+                    "search: llm's lease was held back; complete to {generation}; the rest later"
+                )
+            }
             Err(why) => {
                 println!("search: a walk failed: {why}");
                 next_walk = now + BACKOFF_MS * 1_000_000;
