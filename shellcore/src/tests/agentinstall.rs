@@ -120,6 +120,14 @@ fn the_allow_installs_the_package_it_asked_for() {
                 .any(|c| c.res == "agent notes-agent badge 5")
     });
     assert!(logged, "{}", shell.log.text());
+    // The boot case reads the badge from the audit (P4d).
+    let audit = host.audit.borrow();
+    assert!(
+        audit
+            .iter()
+            .any(|a| a.ends_with("; agent notes-agent is badge 5")),
+        "{audit:?}"
+    );
 }
 
 /// A Deny leaves one declined line and burns no badge.

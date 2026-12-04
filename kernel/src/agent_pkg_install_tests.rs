@@ -1,0 +1,194 @@
+//! `agent-pkg-install` (row P4d; ADR 0013 §§3 and 6): an agent the image's
+//! repository offers installs only on the person's Allow, under a badge
+//! never used before, and a remove or an undo stops it at the door and in
+//! `pkg` and drops what it was waiting on.
+//!
+//! The plan is `fs`, `pkg` on the test image's repository (which offers
+//! `agentask`, `xtask`'s `pkgrepo::agents`), llm, `cc`, `desktop`, the shell
+//! with routes to `desktop` and `pkg`, the Terminal's window, and the agent's
+//! line (`agent=pkg`). In order:
+//!
+//! 1. `install agentask`, typed in the Terminal, asks on desktop's card; `n`
+//!    installs nothing, and nothing runs.
+//! 2. Typed again, `y` installs it as badge 5 and it runs. Its one effect,
+//!    `process_stop`, which its manifest holds, asks on the card and waits.
+//! 3. `undo` takes the install back: the agent stops, and its ask is dropped.
+//! 4. Typed again, `y` installs it as badge 6, not 5 again; its effect asks.
+//! 5. `remove agentask` stops it, and drops its ask.
+//! 6. `undo` brings the same package back as badge 7, and it runs.
+//!
+//! The badges are in the shell's replies, which the kernel's terminal logs
+//! (xtask's case).
+
+use crate::agent_desk_tests::{START, TERM_TITLE, click, wait};
+use crate::app_editor_files_tests::shell;
+use crate::claim_tests::{type_keys, type_text};
+use crate::display::claim;
+use crate::{ask_box, input, log, process, terminal, threads};
+use alloc::format;
+use alloc::string::String;
+
+const CASE: &str = "agent-pkg-install";
+/// The agent's plan line: a package's comphost, its badge given at run.
+pub const AGENT: &str = "agentask program=comphost caps=serve+component+call uses=llm+shell start=pkg agent=pkg pages=8192 stack_pages=512 burst_ms=20000 agent";
+const NAME: &str = "agentask";
+const INSTALL: &str = "install agentask";
+/// The row the agent's one effect asks for (`apps/agent-fixture`).
+const ROW: &str = "process_stop";
+/// `y` and `n`, down and up: a card's first press arms it, the second
+/// answers it.
+const YES: [u8; 2] = [0x15, 0x95];
+const NO: [u8; 2] = [0x31, 0xB1];
+/// Past the card's settle time, in which it takes no key (#864).
+const SETTLE_MS: u64 = termcore::menu::SETTLE_MS + 300;
+const KEY_MS: u64 = 1_000;
+const MAX_KEYS: usize = 5;
+/// An install fetches, checks and switches before the agent starts.
+const UP_MS: u64 = 180_000;
+const POLL_MS: u64 = 200;
+/// Time for a run that should not happen to show.
+const QUIET_MS: u64 = 10_000;
+
+pub fn plan() -> String {
+    format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{AGENT}",
+        kabi::plan::FS,
+        kabi::plan::system::PKG,
+        crate::llm::plan_line(),
+        kabi::plan::CC,
+        crate::agent_desk_tests::DESK,
+        kabi::plan::with_updated(kabi::plan::SHELL_DESK_BUILD, kabi::plan::ON_DEMAND),
+        crate::quota_tests::APPS,
+    )
+}
+
+/// Whether a process named `name` is live.
+fn running(name: &str) -> bool {
+    !process::named(name).is_empty()
+}
+
+/// Polls `done` every [`POLL_MS`] for `ms`.
+fn until(ms: u64, mut done: impl FnMut() -> bool) -> bool {
+    for _ in 0..ms / POLL_MS {
+        if done() {
+            return true;
+        }
+        threads::sleep_ms(POLL_MS);
+    }
+    done()
+}
+
+/// `line` typed in the Terminal's window, which gets the keys first.
+fn typed(at: &mut (i32, i32), line: &str) -> Result<(), &'static str> {
+    click(at, TERM_TITLE);
+    wait(
+        CASE,
+        "desktop to lend the keys to the terminal",
+        input::leased,
+    )?;
+    type_text(line);
+    type_text("\n");
+    Ok(())
+}
+
+/// The card's question once it shows, which must name `want`.
+fn card(want: &str) -> Result<String, &'static str> {
+    if !until(UP_MS, ask_box::shown) {
+        log!("{CASE}: no card came: {}", terminal::card_state());
+        return Err("agent-pkg-install: the card did not come");
+    }
+    let asked = ask_box::question().unwrap_or_default();
+    log!("{CASE}: the card asks {asked:?}");
+    match asked.contains(want) {
+        true => Ok(asked),
+        false => Err("agent-pkg-install: the card asks about something else"),
+    }
+}
+
+/// `key` on the card, past its settle time, until it goes.
+fn answer(key: &[u8; 2]) -> Result<(), &'static str> {
+    threads::sleep_ms(SETTLE_MS);
+    for _ in 0..MAX_KEYS {
+        type_keys(key);
+        threads::sleep_ms(KEY_MS);
+        type_keys(key);
+        threads::sleep_ms(KEY_MS);
+        if !ask_box::shown() {
+            return Ok(());
+        }
+    }
+    Err("agent-pkg-install: the card took no answer")
+}
+
+/// The shell's answer to `line`, which must start with `want`.
+fn expect(line: &str, want: &str) -> Result<String, &'static str> {
+    let reply = shell(line)?;
+    log!("{CASE}: {line:?} answered {:?}", reply.trim_end());
+    match reply.starts_with(want) {
+        true => Ok(reply),
+        false => Err("agent-pkg-install: a line got the wrong answer"),
+    }
+}
+
+/// The install typed and allowed: the agent runs, and its effect asks.
+fn install(at: &mut (i32, i32)) -> Result<(), &'static str> {
+    typed(at, INSTALL)?;
+    card(NAME)?;
+    answer(&YES)?;
+    if !until(UP_MS, || running(NAME)) {
+        return Err("agent-pkg-install: the Allow did not start the agent");
+    }
+    card(ROW)?;
+    Ok(())
+}
+
+/// The agent stopped, and its waiting ask gone from the card.
+fn stopped(what: &str) -> Result<(), &'static str> {
+    if !until(UP_MS, || !running(NAME)) {
+        log!("{CASE}: {NAME} still runs after {what}");
+        return Err("agent-pkg-install: the agent still runs");
+    }
+    if !until(UP_MS, || !ask_box::shown()) {
+        return Err("agent-pkg-install: the agent's ask is still on the card");
+    }
+    Ok(())
+}
+
+pub fn check() -> Result<(), &'static str> {
+    threads::spawn("terminal", terminal::run, 0)?;
+    wait(CASE, "desktop and term", || {
+        claim::showing() && ask_box::alive() && running("term")
+    })?;
+    // term opens its window with its first call.
+    threads::sleep_ms(3_000);
+    let mut at = START;
+
+    typed(&mut at, INSTALL)?;
+    card(NAME)?;
+    answer(&NO)?;
+    if until(QUIET_MS, || running(NAME)) {
+        return Err("agent-pkg-install: the Deny started the agent");
+    }
+    log!("{CASE}: the install asked on the card, and its Deny installed nothing");
+
+    install(&mut at)?;
+    log!("{CASE}: the Allow installed {NAME}; it runs, and its {ROW} asks on the card");
+    expect("undo", "ok Undone:")?;
+    stopped("the install's undo")?;
+    log!("{CASE}: undo took the install back: {NAME} stopped, and its ask was dropped");
+
+    install(&mut at)?;
+    log!("{CASE}: installed again on the Allow; it runs, and its {ROW} asks again");
+    expect("remove agentask", "ok Removed agent agentask")?;
+    stopped("the remove")?;
+    log!("{CASE}: remove stopped {NAME}, and its ask was dropped");
+
+    expect("undo", "ok Undone:")?;
+    if !until(UP_MS, || running(NAME)) {
+        return Err("agent-pkg-install: the remove's undo did not run the agent");
+    }
+    log!(
+        "{CASE}: a Deny installed nothing; an Allow ran {NAME}, undo took it back; another Allow ran it again, remove stopped it, and undo brought it back"
+    );
+    Ok(())
+}

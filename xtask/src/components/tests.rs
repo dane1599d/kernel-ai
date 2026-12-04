@@ -97,6 +97,13 @@ fn an_image_that_ships_refuses_a_fixture() {
         let why = check_no_test_only(&[module("comp/notes/2.wasm"), module(&path)]);
         assert!(why.unwrap_err().contains(&path), "{broken}");
     }
+    // A test agent offered in the image's repository does not ship either
+    // (P4d); an app's target does.
+    let offer = "pkgrepo/targets/agentask-1.0.0.kpkg";
+    let why = check_no_test_only(&[module("comp/notes/2.wasm"), module(offer)]);
+    assert!(why.unwrap_err().contains(offer));
+    let app = module("pkgrepo/targets/notes-1.0.0.kpkg");
+    assert_eq!(check_no_test_only(&[app]), Ok(()));
 }
 
 /// The images that ship call the check before they are made, and the test

@@ -3,6 +3,7 @@
 //! (ADR 0000 section 4) keeps its cases in a table of its own, joined in [`LANES`].
 
 mod agent;
+mod agent_pkg;
 mod apps;
 mod appshow;
 mod cc;
@@ -145,6 +146,7 @@ const LANES: &[&[TestCase]] = &[
     kernel::memory::CASES,
     devices::CASES,
     agent::CASES,
+    agent_pkg::CASES,
     apps::CASES,
     cc::CASES,
     components::CASES,
@@ -274,6 +276,7 @@ mod tests {
             kernel::memory::CASES,
             devices::CASES,
             agent::CASES,
+            agent_pkg::CASES,
             apps::CASES,
             cc::CASES,
             components::CASES,

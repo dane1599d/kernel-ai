@@ -15,6 +15,7 @@
 //! `target/pkgrepo` and serves it as a mirror ([`serve`]; P4 task 2's host
 //! half) until stopped.
 
+mod agents;
 pub mod chunks;
 pub mod mirrors;
 pub mod models;
@@ -225,13 +226,18 @@ pub struct Image {
 /// test root (P4 plan §4, item 3).
 pub fn image(root: &Path, versions: &[Module]) -> Result<Image, String> {
     let packages = pack_all(root, versions)?;
+    // A test image's agents, offered for an install that asks (P4d): in the
+    // image's repository only, never in `packages`, which the cases' mirrors
+    // are built from.
+    let mut signed = packages.clone();
+    signed.extend(agents::offers(versions)?);
     let models = models::for_image()?;
     let keys = Keys::generate()?;
     let now = unix_now()?;
-    let repository = tuf::build_with_models(&packages, &models, &keys, now)?;
+    let repository = tuf::build_with_models(&signed, &models, &keys, now)?;
     println!(
         "xtask: the image's repository: {} packages and {} models signed by test root {}",
-        packages.len(),
+        signed.len(),
         models.len(),
         &keys.root.id()[..12]
     );
