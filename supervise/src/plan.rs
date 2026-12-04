@@ -209,10 +209,11 @@ pub(crate) fn parse_line(line: &str, earlier: &[ServiceSpec]) -> Result<ServiceS
     let dirs = dirs.unwrap_or_default();
     if let Some(only) = dirs
         .iter()
-        .find_map(|d| d.only_for().filter(|o| *o != name || *o != program))
+        .find_map(|d| d.only_for().filter(|o| *o != (name, program)))
     {
         return Err(format!(
-            "{name}: that dir= is for the service {only} running {only} only"
+            "{name}: that dir= is for the service {} running {} only",
+            only.0, only.1
         ));
     }
     // The kernel starts it with no supervisor to answer for it: no capabilities.

@@ -289,6 +289,33 @@ fn a_lines_folders_go_only_to_its_own_program() {
         "{:?}",
         other.errors
     );
+    // The search index's volume is the `index` agent's alone.
+    // It runs `search` (ADR 0013 §4), and reads its embedder, read only.
+    assert_eq!(kabi::handle::agent::builtin("index"), Some((3, "search")));
+    let index = "index program=search caps=call uses=llm agent=index dir=index+embedder";
+    let index = parse_plan(index);
+    assert!(index.errors.is_empty(), "{:?}", index.errors);
+    let grants = index.grants("index", "search").unwrap();
+    let dirs = [Folder::Index, Folder::Embedder];
+    assert_eq!(
+        (grants.dirs.as_slice(), grants.agent),
+        (dirs.as_slice(), Some(3))
+    );
+    assert_eq!(Folder::Index.badge(), kabi::fs::INDEX_ROOT);
+    assert_eq!(Folder::Embedder.badge(), kabi::fs::MODELS_EMBEDDER);
+    assert!(Folder::Embedder.read_only() && !Folder::Index.read_only());
+    for line in [
+        "goals dir=index",
+        "index dir=index",
+        "index program=goals dir=index",
+        "search dir=index",
+        "goals dir=embedder",
+        "updated dir=embedder",
+        "search dir=embedder",
+    ] {
+        let other = parse_plan(line);
+        assert!(!other.errors.is_empty(), "{line}");
+    }
     // A line's `program=` is the program its folder goes to, not its name.
     assert_eq!(plan.grants("store", "pkgd").unwrap().dirs, [Folder::Pkg]);
     assert!(plan.grants("store", "store").is_err());

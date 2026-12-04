@@ -202,4 +202,36 @@ mod tests {
             .collect();
         assert_eq!(entry["sha256"].as_str(), Some(hex.as_str()));
     }
+
+    /// `semindex::qwen::checked_as`, which loads a model against a pin of the
+    /// caller's choosing, is behind `semindex`'s `fixtures` feature, and no
+    /// manifest turns it on but as a dev-dependency: a shipped build loads the
+    /// pinned embedder alone. (A `[features]` line naming `semindex/fixtures`
+    /// fails here too.)
+    #[test]
+    fn no_shipped_build_turns_on_semindexs_fixtures() {
+        let root = crate::tools::workspace_root();
+        let mut manifests = vec![root.join("Cargo.toml")];
+        for dir in std::fs::read_dir(&root).unwrap().flatten() {
+            let path = dir.path().join("Cargo.toml");
+            if path.is_file() {
+                manifests.push(path);
+            }
+        }
+        assert!(manifests.len() > 20, "{manifests:?}");
+        for manifest in manifests {
+            let text = std::fs::read_to_string(&manifest).unwrap();
+            let mut section = String::new();
+            for line in text.lines() {
+                let line = line.trim();
+                if line.starts_with('[') {
+                    section = line.to_string();
+                }
+                let names = line.contains("semindex") && line.contains("fixtures");
+                let dev = section.starts_with("[dev-dependencies")
+                    || section.starts_with("[target.") && section.ends_with(".dev-dependencies]");
+                assert!(!names || dev, "{}: {line}", manifest.display());
+            }
+        }
+    }
 }

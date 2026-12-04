@@ -71,7 +71,8 @@ pub const SHA_STEP: usize = 16 << 20;
 
 /// A model file whose SHA-256 was computed and matched its pin: the only way
 /// to an embedder ([`Qwen3Embedder::new`]), which records the hash it holds.
-/// Only [`checked`] and [`checked_as`] make one.
+/// Only [`checked`] (and, in tests and `fixtures` builds, `checked_as`) make
+/// one.
 pub struct Checked<'b> {
     bytes: &'b [u8],
     sha256: [u8; 32],
@@ -93,12 +94,22 @@ impl<'b> Checked<'b> {
 /// search service parses and loads the embedder only from what this gives it
 /// (ADR 0013 section 4, S3). `between` runs after each [`SHA_STEP`].
 pub fn checked<'b>(bytes: &'b [u8], between: &mut dyn FnMut()) -> Result<Checked<'b>, Unusable> {
-    checked_as(bytes, &SHA256, between)
+    check(bytes, &SHA256, between)
 }
 
 /// [`checked`] against another pin: a generated test model's, whose hash is
-/// its own.
+/// its own. Only the tests and a build with the `fixtures` feature have it, so
+/// a shipped search service loads the pinned file alone.
+#[cfg(any(test, feature = "fixtures"))]
 pub fn checked_as<'b>(
+    bytes: &'b [u8],
+    pin: &[u8; 32],
+    between: &mut dyn FnMut(),
+) -> Result<Checked<'b>, Unusable> {
+    check(bytes, pin, between)
+}
+
+fn check<'b>(
     bytes: &'b [u8],
     pin: &[u8; 32],
     between: &mut dyn FnMut(),

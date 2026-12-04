@@ -24,6 +24,11 @@ libm = "0.2.16"
 # The embedder's file is checked against its pinned SHA-256 before it is parsed.
 sha2 = { version = "0.11.1", default-features = false }
 
+[features]
+# `qwen::checked_as`, which takes a model against a pin other than the shipped
+# embedder's: for a test boot's generated model. No shipped build turns it on.
+fixtures = []
+
 [dev-dependencies]
 # The tests' generated embedding model (ours).
 gguf = { path = "../gguf" }
