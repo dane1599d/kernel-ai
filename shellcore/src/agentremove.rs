@@ -180,8 +180,33 @@ impl Shell {
             (n, true) => format!("; undo brings back its {n} memories for 10 minutes"),
             (n, false) => format!("; its {n} memories go for good in 10 minutes"),
         };
+        // Only an entry `undo` reaches says so (r251).
+        let again = match undoable {
+            true => String::from(". undo"),
+            false => format!("; `install {name}` brings it back"),
+        };
         Reply::ok(format!(
-            "Removed agent {name}: it is stopped at the door{stopped}{kept}. undo"
+            "Removed agent {name}: it is stopped at the door{stopped}{kept}{again}"
+        ))
+    }
+
+    /// Why a bare `undo` stops: since the newest live entry, an agent was
+    /// removed with no undo. Going on to an older entry would undo
+    /// something the person did not mean (r251).
+    pub(crate) fn bare_unremove_refusal(&self) -> Option<String> {
+        let removed = self
+            .log
+            .entries()
+            .rev()
+            .take_while(|e| !e.live())
+            .find_map(|e| {
+                e.changes.iter().find(|c| {
+                    c.action == "pkg_remove" && c.inverse.is_none() && c.res.starts_with("agent ")
+                })
+            })?;
+        let name = removed.res.split(' ').nth(1).unwrap_or("it");
+        Some(format!(
+            "Can't undo removing agent {name}: `install {name}` brings it back. To undo an older entry, name it: undo <number>"
         ))
     }
 
@@ -357,7 +382,7 @@ impl Shell {
                 "#{id} would bring agent {name} back, which only you may undo: type `undo`, or `install {name}`"
             ));
         }
-        let held = self.scope_ids(name).map_or(true, |ids| !ids.is_empty());
+        let held = self.agent_memories(name).map_or(true, |n| n > 0);
         held.then(|| {
             format!(
                 "#{id} would remove agent {name} and its memories for good, which only you may undo: type `undo`"
@@ -368,9 +393,12 @@ impl Shell {
     /// The question an undo of agent `name`'s install asks first, when its
     /// memories would go for good with it, as an undo that removes a model
     /// does: `None` when it holds none (r250).
-    pub(crate) fn uninstall_asks(&self, inverse: Inverse) -> Option<String> {
+    /// With the question, the count it asked about (`usize::MAX` when they
+    /// could not be counted).
+    pub(crate) fn uninstall_asks(&self, inverse: Inverse) -> Option<(String, usize)> {
         let Inverse::Agent {
             name,
+            badge,
             removed: false,
             from,
             to,
@@ -379,18 +407,55 @@ impl Shell {
         else {
             return None;
         };
-        if to > from {
+        let name = name.as_str();
+        // An undo that will fail asks nothing first (r251).
+        let held = self
+            .roster
+            .by_name(name)
+            .is_some_and(|a| a.id().badge() == badge);
+        if to > from || !held {
             return None;
         }
-        let name = name.as_str();
-        let what = match self.scope_ids(name).map(|ids| ids.len()) {
+        let (what, count) = match self.agent_memories(name) {
             Ok(0) => return None,
-            Ok(n) => format!("its {n} memories go"),
-            Err(_) => String::from("its memories (they could not be counted) go"),
+            Ok(n) => (format!("its {n} memories go"), n),
+            Err(_) => (
+                String::from("its memories (they could not be counted) go"),
+                usize::MAX,
+            ),
         };
-        Some(format!(
-            "Undo installing agent {name}? It stops, and {what} for good: no undo brings them back. y/n"
+        Some((
+            format!(
+                "Undo installing agent {name}? It stops, and {what} for good: no undo brings them back. y/n"
+            ),
+            count,
         ))
+    }
+
+    /// How many memories agent `name`'s retire takes for good: its scope's
+    /// live ones, and the trashed ones its own forgets could bring back,
+    /// which `trash_agents_memories` drops too (r251).
+    fn agent_memories(&self, name: &str) -> Result<usize, String> {
+        let mut ids: alloc::collections::BTreeSet<u64> =
+            self.scope_ids(name)?.into_iter().collect();
+        let own: alloc::collections::BTreeSet<u64> = self
+            .log
+            .entries()
+            .filter(|e| e.agent.as_str() == name)
+            .flat_map(|e| e.changes.iter())
+            .filter_map(|c| match c.inverse {
+                Some(Inverse::Memory { id, .. }) => Some(id),
+                _ => None,
+            })
+            .collect();
+        for item in self.host.memory_trash_list()? {
+            if let Some((id, _)) = crate::memstore::file_id(&item.name)
+                && own.contains(&id)
+            {
+                ids.insert(id);
+            }
+        }
+        Ok(ids.len())
     }
 
     /// The undo of an install: the revoke, then `switch-back`.
@@ -424,7 +489,7 @@ impl Shell {
         let offer = self
             .offered_agent(name)
             .map_err(failed)?
-            .ok_or_else(|| failed(format!("{name} is no longer offered")))?;
+            .ok_or_else(|| Refused::Kept(format!("{name} is no longer offered")))?;
         // Asking again finds the same: kept, not failed.
         if offer.sha != *sha {
             return Err(Refused::Kept(format!(
@@ -456,7 +521,7 @@ impl Shell {
                 Ok(Some(now)) if now.installed && now.sha == *sha => {}
                 Ok(Some(now)) if now.installed => {
                     self.keep_unsettled(agent, *sha);
-                    return Err(failed(format!(
+                    return Err(Refused::Kept(format!(
                         "pkg holds another package of {name} now; it is settled at the next start"
                     )));
                 }
@@ -466,7 +531,7 @@ impl Shell {
                 }
                 Err(why) => {
                     self.keep_unsettled(agent, *sha);
-                    return Err(failed(format!(
+                    return Err(Refused::Kept(format!(
                         "pkg did not answer ({lost}; {why}); {name} is settled at the next start"
                     )));
                 }
@@ -508,8 +573,11 @@ fn redo_refusal(inverse: &Inverse) -> Option<String> {
     };
     let line = if *removed { "remove" } else { "install" };
     let name = name.as_str();
-    (to > from)
-        .then(|| format!("agent {name} is made again by `{line} {name}`, which is its own line"))
+    (to > from).then(|| {
+        format!(
+            "agent {name} is made again by `{line} {name}`, which is its own line. To undo an older entry, name it: undo <number>"
+        )
+    })
 }
 
 /// `agent-remove`'s `generation <n> from <parent>; …`: the generation it

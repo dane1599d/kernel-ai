@@ -30,6 +30,7 @@ impl Shell {
                 .bare_send_refusal()
                 .or_else(|| self.bare_unfetch_refusal())
                 .or_else(|| self.bare_untrash_refusal())
+                .or_else(|| self.bare_unremove_refusal())
             {
                 return Reply::err(why);
             }
@@ -349,7 +350,15 @@ impl Shell {
             }
             // An install undone takes the agent's memories for good: the
             // person says so first, as for a model (r250).
-            if !anyway && let Some(question) = self.uninstall_asks(inverse) {
+            // At the typed `y` it counts again, and asks again if the count
+            // grew since (r251).
+            if let Some((question, count)) = self.uninstall_asks(inverse)
+                && (!anyway
+                    || self
+                        .uninstall_asked
+                        .is_some_and(|(e, n)| e != id || count > n))
+            {
+                self.uninstall_asked = Some((id, count));
                 self.undo_asking = Some(id);
                 self.host.audit(&format!(
                     "undo #{id} asks: it removes an agent's memories for good"
