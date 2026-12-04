@@ -13,3 +13,4 @@
 [16001] label "1: I use metric units"
 [17001] button "Change" runs memory_edit
 [18001] button "Forget" runs memory_forget
+[59] switch "Kai may propose memories" = "on"

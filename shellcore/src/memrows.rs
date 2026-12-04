@@ -198,8 +198,8 @@ impl Shell {
             _ => Asker::Proposal { text, label },
         };
         let proposed = matches!(asker, Asker::Proposal { .. });
-        // Proposals are on until Settings has their switch (M3).
-        match kaimem::remember::decide(asker, true) {
+        // Settings' switch (`crate::memprefs`): off, a proposal is refused.
+        match kaimem::remember::decide(asker, self.memory_proposals()) {
             Verdict::Refused(why) => Reply::err(format!("Not remembered: {why}")),
             _ if proposed && self.memory_from_data(request, text) => {
                 Reply::err(format!("Not remembered: {FROM_DATA}"))

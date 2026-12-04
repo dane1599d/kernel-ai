@@ -381,6 +381,10 @@ impl Shell {
                     .revert_keep(app.as_str(), on)
                     .map(|text| (text, undo::reverse(inverse)))
                     .map_err(Refused::Failed),
+                undo::Inverse::MemoryProposals { on } => {
+                    let text = self.revert_memory_proposals(on);
+                    Ok((text, undo::reverse(inverse)))
+                }
                 undo::Inverse::Goal { id: goal, paused } => self
                     .revert_goal(goal, paused)
                     .map(|text| (text, undo::reverse(inverse)))

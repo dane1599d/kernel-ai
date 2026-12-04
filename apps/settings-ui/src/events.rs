@@ -97,6 +97,7 @@ fn changed(settings: &Settings, view: &View, id: NodeId, value: &Value) -> Optio
             let w = if id == START { (n, end) } else { (start, n) };
             settings.restart_window(Some(w))
         }
+        (MEMORY_PROPOSALS, Value::On(on)) => settings.memory_proposals(*on),
         (_, Value::On(on)) => {
             let app = view.shown.keep.get(nth(id, KEEP)?)?;
             settings.keep_running(app, *on)

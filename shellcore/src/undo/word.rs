@@ -37,6 +37,7 @@ pub fn inverse_word(inverse: Option<Inverse>) -> String {
         Some(Inverse::Instruction { id, made }) => format!("instruction:{id}:{}", u8::from(made)),
         Some(Inverse::Profile { key }) => format!("profile:{key}"),
         Some(Inverse::Keep { app, on }) => format!("keep:{}:{}", app.escaped(), u8::from(on)),
+        Some(Inverse::MemoryProposals { on }) => format!("proposals:{}", u8::from(on)),
         Some(Inverse::Goal { id, paused }) => format!("goal:{id}:{}", u8::from(paused)),
         Some(Inverse::Memory { id, how }) => match how {
             MemoryUndo::Forget => format!("memory:{id}:forget"),
@@ -129,6 +130,9 @@ pub fn parse_inverse(text: &str) -> Option<Option<Inverse>> {
         },
         "keep" => Inverse::Keep {
             app: Name::from_word(parts.next()?)?,
+            on: flag(parts.next())?,
+        },
+        "proposals" => Inverse::MemoryProposals {
             on: flag(parts.next())?,
         },
         "quota" => Inverse::Quota {

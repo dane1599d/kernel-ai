@@ -46,3 +46,7 @@ node 18001 clip 0,0 640x460
   fill 560,204 68x28 raised r4
   stroke 560,204 68x28 line_strong w1 r4
   text 570,209 label text "Forget"
+node 59 clip 0,0 640x460
+  fill 12,245 32x18 accent r9
+  fill 28,247 14x14 text r7
+  text 52,244 body text "Kai may propose memories"

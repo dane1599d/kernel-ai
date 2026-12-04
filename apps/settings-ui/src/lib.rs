@@ -100,6 +100,8 @@ pub const MORE_MEMORIES: NodeId = 55;
 pub const MEMORY_PAGES: NodeId = 56;
 pub const MEMORY_PREVIOUS: NodeId = 57;
 pub const MEMORY_NEXT: NodeId = 58;
+// Kai's memory proposals, on or off (ADR 0013 question 5), above the memories.
+pub const MEMORY_PROPOSALS: NodeId = 59;
 pub const MEMORY: NodeId = 15_000;
 pub const MEMORY_TEXT: NodeId = 16_000;
 pub const MEMORY_EDIT: NodeId = 17_000;

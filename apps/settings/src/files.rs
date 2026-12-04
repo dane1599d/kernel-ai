@@ -1,7 +1,8 @@
 //! What the Settings pages read of the system's settings. The shell keeps
-//! them and answers `file appearance`, `file apps` and `file updates` with them
-//! as text (A-core's `kai-appearance 1`, `kai-keep 1` and `kai-updates 1`). An
-//! empty answer, or one out of shape, gives the defaults.
+//! them and answers `file appearance`, `file apps`, `file updates` and `file
+//! memory` with them as text (A-core's `kai-appearance 1`, `kai-keep 1`,
+//! `kai-updates 1` and `kai-memprefs 1`). An empty answer, or one out of
+//! shape, gives the defaults.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -170,4 +171,33 @@ impl Updates {
 /// `(start, end)` as a window, if both are minutes of a day and differ.
 pub fn window(start: u16, end: u16) -> Option<(u16, u16)> {
     (start < DAY_MINUTES && end < DAY_MINUTES && start != end).then_some((start, end))
+}
+
+/// Whether Kai may propose memories (`kai-memprefs 1`, ADR 0013 question 5):
+/// on by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Memory {
+    pub proposals: bool,
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        Memory { proposals: true }
+    }
+}
+
+/// The first line of the shell's memory settings (`shellcore::memprefs`).
+pub const MEMORY_HEADER: &str = "kai-memprefs 1";
+
+impl Memory {
+    /// The shell's `kai-memprefs 1` text: the header, then `proposals on` or
+    /// `proposals off`. Anything else, or an empty answer, is the default.
+    pub fn decode(bytes: &[u8]) -> Self {
+        let text = core::str::from_utf8(bytes).unwrap_or("");
+        let mut lines = text.lines();
+        let off = (lines.next(), lines.next(), lines.next());
+        Memory {
+            proposals: !matches!(off, (Some(MEMORY_HEADER), Some("proposals off"), None)),
+        }
+    }
 }

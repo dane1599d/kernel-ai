@@ -574,6 +574,15 @@ pub trait Host {
     fn standing_write(&self, _text: &str) -> Result<(), String> {
         Ok(())
     }
+    /// The memory settings as `/system/state/memprefs` holds them
+    /// (`kai-memprefs 1`, ADR 0013 question 5): `None` with no file, and why
+    /// not when it could not be read.
+    fn memprefs_read(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn memprefs_write(&self, _text: &str) -> Result<(), String> {
+        Err(String::from("there is no /system/state here"))
+    }
     /// The person's memories on the `memory` volume (ADR 0013 §3): each
     /// `m<id>-<v>` file in its root with its text, a one-record `kai-memory 1`
     /// file. A host with no route to the volume has none.

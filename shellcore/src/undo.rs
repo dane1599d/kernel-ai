@@ -75,6 +75,9 @@ pub enum Inverse {
     /// Keep app `app` running (`on`) or let it nap again, as it was before a
     /// Settings toggle. The shell's list does it (`Shell::revert_keep`).
     Keep { app: Name, on: bool },
+    /// Turn Kai's memory proposals on or off again, as they were before a
+    /// Settings toggle (`Shell::revert_memory_proposals`).
+    MemoryProposals { on: bool },
     /// Pause goal `id` again (`paused`) or resume it, as it was before a
     /// `goal_resume` or `goal_pause` (G2). The shell queues it for `goals`
     /// (`Shell::revert_goal`).
@@ -315,6 +318,7 @@ pub fn target(inverse: Inverse) -> String {
         Inverse::Instruction { id, made: false } => format!("standing instruction S{id}"),
         Inverse::Profile { .. } => String::from("the profile before"),
         Inverse::Keep { app, .. } => format!("{} keep-running as before", app.as_str()),
+        Inverse::MemoryProposals { .. } => String::from("memory proposals as before"),
         Inverse::Goal { id, paused: true } => format!("goal {id} paused again"),
         Inverse::Goal { id, paused: false } => format!("goal {id} going again"),
         Inverse::Memory {
@@ -481,6 +485,7 @@ fn revert_one(
         Inverse::Instruction { .. }
         | Inverse::Profile { .. }
         | Inverse::Keep { .. }
+        | Inverse::MemoryProposals { .. }
         | Inverse::Goal { .. }
         | Inverse::Memory { .. }
         | Inverse::Quota { .. }
@@ -539,6 +544,7 @@ pub fn reverse(inverse: Inverse) -> Inverse {
         },
         Inverse::Instruction { id, made } => Inverse::Instruction { id, made: !made },
         Inverse::Keep { app, on } => Inverse::Keep { app, on: !on },
+        Inverse::MemoryProposals { on } => Inverse::MemoryProposals { on: !on },
         Inverse::Goal { id, paused } => Inverse::Goal {
             id,
             paused: !paused,

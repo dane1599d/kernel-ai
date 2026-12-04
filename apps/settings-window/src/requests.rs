@@ -17,6 +17,7 @@
 //! | `EditMemory` | `memory-edit <id> <words>`, which the shell asks about on its card |
 //! | `ForgetMemory` | `memory-forget <id>` |
 //! | `ForgetAllMemories` | `memory-forget-all`, which the shell asks about on its card |
+//! | `MemoryProposals` | `memory-proposals on\|off` |
 //!
 //! A name (a theme, a profile, an app) is the rest of the line, so it holds
 //! spaces if it must; one that is empty, over its limit or holds a control
@@ -58,6 +59,7 @@ impl Applied {
             Applied::Intent(Intent::Appearance(_)) => Some(Read::FileAppearance),
             Applied::Intent(Intent::KeepRunning { .. }) => Some(Read::FileApps),
             Applied::Intent(Intent::RestartWindow(_)) => Some(Read::FileUpdates),
+            Applied::Intent(Intent::MemoryProposals(_)) => Some(Read::FileMemory),
             // What the shell keeps now: a forget is gone, and an edit or
             // Forget all waits for the card's yes.
             Applied::Intent(
@@ -158,6 +160,7 @@ pub fn plan(before: &Appearance, intent: &Intent) -> Vec<Planned> {
         }
         Intent::ForgetMemory(id) => one(format!("memory-forget {id}")),
         Intent::ForgetAllMemories => one(String::from("memory-forget-all")),
+        Intent::MemoryProposals(proposals) => one(format!("memory-proposals {}", on(*proposals))),
         Intent::UseProfile(_)
         | Intent::EditMemory { .. }
         | Intent::KeepRunning { .. }
@@ -438,6 +441,8 @@ mod tests {
             },
             Intent::ForgetMemory(3),
             Intent::ForgetAllMemories,
+            Intent::MemoryProposals(false),
+            Intent::MemoryProposals(true),
         ];
         for intent in intents {
             for planned in plan(&dark(), &intent) {
@@ -476,6 +481,22 @@ mod tests {
                 text: text.into(),
             };
             assert!(sent(&bad).is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_memory_proposals_switch_is_its_request_and_reads_the_switch_back() {
+        for (proposals, request) in [
+            (false, "memory-proposals off"),
+            (true, "memory-proposals on"),
+        ] {
+            let planned = plan(&dark(), &Intent::MemoryProposals(proposals));
+            let sent: Vec<&str> = planned.iter().map(|p| p.request.as_str()).collect();
+            assert_eq!(sent, [request]);
+            assert_eq!(
+                planned[0].then.read_back(),
+                Some(crate::replies::Read::FileMemory)
+            );
         }
     }
 

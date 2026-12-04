@@ -61,6 +61,8 @@ pub const READS: &[&str] = &[
     "file appearance",
     "file apps",
     "file updates",
+    // Whether Kai's memory proposals are on (`kai-memprefs 1`).
+    "file memory",
     "net",
     // What Kernel AI remembers (agents M3), each memory's words as the
     // shell's cards show them.
@@ -92,6 +94,8 @@ pub const CHANGES: &[&str] = &[
     "memory-edit",
     "memory-forget",
     "memory-forget-all",
+    // Kai's memory proposals on or off (ADR 0013 question 5).
+    "memory-proposals",
 ];
 /// Longest new words `memory-edit` takes (`comp_settings::MAX_MEMORY_WORDS`).
 pub const MAX_MEMORY_WORDS: usize = 64;
@@ -274,6 +278,7 @@ pub fn classify(request: &str) -> Result<Kind, String> {
         "memory-edit" => memory_edit(args),
         "memory-forget" => memory_id(args),
         "memory-forget-all" => args.is_empty() && !request.ends_with(' '),
+        "memory-proposals" => matches!(args, "on" | "off"),
         _ => return Err(alloc::format!("`{verb}` is not a request")),
     };
     if fits {

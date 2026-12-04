@@ -119,6 +119,7 @@ pub(crate) fn is_change(request: &str) -> bool {
             | "memory-edit"
             | "memory-forget"
             | "memory-forget-all"
+            | "memory-proposals"
     )
 }
 
@@ -170,6 +171,7 @@ impl Shell {
             ("memory-edit", rest) => self.settings_memory_edit(rest),
             ("memory-forget", which) => self.settings_memory_forget(which),
             ("memory-forget-all", "") => self.settings_memory_forget_all(),
+            ("memory-proposals", on) => self.settings_memory_proposals(&logged, on),
             ("about", "") => Ok(about()),
             ("profiles", "") => Ok(self.profile_lines()),
             ("apps", "") => self.app_names().map(|names| names.join("\n")),
@@ -501,6 +503,8 @@ impl Shell {
     ///   at start, so none is kept).
     /// - `updates`: the restart window in force as `kai-updates 1` text, or
     ///   empty for none (a saved file out of shape is none, as for `updated`).
+    /// - `memory`: whether Kai's memory proposals are on, as `kai-memprefs 1`
+    ///   text ([`crate::memprefs`]).
     fn settings_file(&self, area: &str) -> Result<String, String> {
         match area {
             "appearance" => match self.host.appearance_read()? {
@@ -513,6 +517,7 @@ impl Shell {
                 saved if saved.is_empty() => Ok(String::new()),
                 saved => Ok(keep_text(&saved)),
             },
+            "memory" => Ok(self.memprefs_file()),
             "updates" => Ok(match self.saved_window()? {
                 Some(w) => restart_text(Some(w)),
                 None => String::new(),
