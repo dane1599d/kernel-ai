@@ -163,6 +163,24 @@ impl Shell {
         format!("#{id} may not have landed: fs gave no answer to the Commit ({why})")
     }
 
+    /// What `fs` gave no answer to since entry `after`, if it did not, once:
+    /// the entries after it say they may not have landed. For a caller whose
+    /// writes were made by others that saved the log themselves.
+    pub(crate) fn unknown_since(&mut self, after: u64) -> Option<String> {
+        let why = self.take_commit_unknown()?;
+        for id in after + 1..=self.log.last_id() {
+            crate::ledger::mark_unconfirmed(&mut self.log, id);
+        }
+        self.save_log();
+        self.landing.unknown = None;
+        Some(why)
+    }
+
+    /// A Commit's no answer from before is no news to what runs next.
+    pub(crate) fn forget_unknown(&mut self) {
+        self.landing.unknown = None;
+    }
+
     /// Saves the log; if `fs` gave no answer to its Commit, the entries from
     /// `first` on say "may not have landed" (their changes stay, for an undo if
     /// they did) and `why` comes back: what saved them is not told "done".

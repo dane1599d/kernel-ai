@@ -116,6 +116,8 @@ impl Shell {
             self.app_job = Some(job);
             return None;
         }
+        self.forget_unknown();
+        let after = self.log.last_id();
         let ended = match self.app_answer(&mut job.rounds, answer) {
             Next::Ask => {
                 let ask = job.rounds.ask(APP_ROUND_MS);
@@ -135,7 +137,14 @@ impl Shell {
             Next::Failed(why) => Some(self.app_finish(job, Err(why))),
         };
         self.save_log();
-        ended
+        // A build whose Commit `fs` gave no answer to is not told as done.
+        match (ended, self.unknown_since(after)) {
+            (Some(PanelResult::Done(text)), Some(why)) => Some(PanelResult::Done(format!(
+                "{text}; {}",
+                Shell::unlanded_note(self.log.last_id(), &why)
+            ))),
+            (ended, _) => ended,
+        }
     }
 
     /// Logs what came of a build in the background, and keeps its notice:
