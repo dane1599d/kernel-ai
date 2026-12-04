@@ -29,6 +29,9 @@ pub enum EmbedError {
     TooLong,
     /// The model failed.
     Model,
+    /// The lease the embedder runs under was not given or was taken back
+    /// ([`Embedder::held_back`]): nothing ran without it.
+    HeldBack,
 }
 
 /// Turns text into a vector, as S13-3's embedder does on `infer` (the shape
@@ -44,6 +47,16 @@ pub trait Embedder {
     fn id(&self) -> EmbedderId;
     fn embed_document(&mut self, text: &str, out: &mut [f32]) -> Result<(), EmbedError>;
     fn embed_query(&mut self, text: &str, out: &mut [f32]) -> Result<(), EmbedError>;
+
+    /// Whether a lease it embeds under was refused or taken back since
+    /// [`Embedder::resume`]: the vectors it gave since are missing, so nothing
+    /// made since may be kept. An embedder with no lease is never held back.
+    fn held_back(&self) -> bool {
+        false
+    }
+
+    /// Clears [`Embedder::held_back`], before a walk tries again.
+    fn resume(&mut self) {}
 }
 
 /// `v` at unit length, or `None` for one of zero length or with a value that

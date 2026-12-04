@@ -90,7 +90,10 @@ fn a_batch_torn_before_its_commit_is_indexed_again() {
             .files()
             .all(|f| !f.path.ends_with("flight.txt"))
     );
-    assert_eq!(search.query(&ask("flight"), 0, &mut everything()), "ok 0");
+    assert_eq!(
+        search.query(&ask("flight"), 0, &mut everything()),
+        "ok 0 keyword-only"
+    );
     search.walk(0).unwrap();
     assert_eq!(search.index().generation, 3);
     let reply = search.query(&ask("flight"), 0, &mut everything());
@@ -222,7 +225,10 @@ fn a_hit_the_callers_dir_refuses_is_never_returned() {
     assert_eq!(paths(&reply), ["/home/user/notes/trip.txt"]);
     assert!(!reply.contains("private"), "{reply}");
     let mut nothing = Dir(vec![]);
-    assert_eq!(search.query(&ask("lisbon"), 0, &mut nothing), "ok 0");
+    assert_eq!(
+        search.query(&ask("lisbon"), 0, &mut nothing),
+        "ok 0 keyword-only"
+    );
 }
 
 #[test]
@@ -250,7 +256,10 @@ fn a_file_deleted_renamed_or_replaced_follows_in_the_index() {
     assert_eq!(paths(&reply), ["/home/user/travel/trip.txt"]);
     let reply = search.query(&ask("agenda"), 0, &mut everything());
     assert_eq!(paths(&reply), ["/home/user/notes/trip.txt"]);
-    assert_eq!(search.query(&ask("soup"), 0, &mut everything()), "ok 0");
+    assert_eq!(
+        search.query(&ask("soup"), 0, &mut everything()),
+        "ok 0 keyword-only"
+    );
     // What it holds reads back from its file.
     let disk = search.store().clone();
     let index = search.index().clone();
@@ -333,4 +342,62 @@ fn files_the_caller_may_not_read_are_not_ranked_at_all() {
             .map(|l| l.split(' ').nth(1).map(String::from))
     };
     assert_eq!(score(&seen), score(&reference), "{seen}\n{reference}");
+}
+
+/// A lease refused or taken back partway holds the walk back: nothing is
+/// written, and no chunk goes in without its vector. Once llm gives leases
+/// again, the next walk indexes everything, every chunk with its vector.
+#[test]
+fn a_walk_held_back_by_the_lease_keeps_nothing_and_the_next_does_it_all() {
+    let model = Model::topics();
+    let lease = model.lease.clone();
+    lease.set(1);
+    let (mut search, _) = open(trip(), Disk::default(), model);
+    let appends = search.store().appends;
+    assert_eq!(search.walk(0).unwrap(), Walked::HeldBack);
+    assert_eq!(search.store().appends, appends, "nothing written");
+    assert_eq!(search.index().files().count(), 0);
+    assert_eq!(search.index().generation, 0);
+    lease.set(u32::MAX);
+    assert!(matches!(
+        search.walk(1).unwrap(),
+        Walked::Indexed { files: 2, .. }
+    ));
+    assert_eq!(search.index().files().count(), 2);
+    let chunks: Vec<_> = search.index().files().flat_map(|f| &f.chunks).collect();
+    assert!(chunks.len() >= 2);
+    assert!(chunks.iter().all(|c| c.vector.is_some()));
+}
+
+/// With no embedder on the disk, status and every reply say search is by
+/// keyword alone; once the embedder comes, the keyword-only index is rebuilt,
+/// never read, and status names the embedder.
+#[test]
+fn status_and_replies_say_keyword_only_until_the_embedder_comes() {
+    let (mut keyword, _) = open(trip(), Disk::default(), Model::keyword());
+    assert_eq!(
+        keyword.status(),
+        "ok keyword-only files 0 chunks 0 generation 0 model none"
+    );
+    keyword.walk(0).unwrap();
+    assert!(keyword.keyword_only());
+    let status = keyword.status();
+    assert!(
+        status.starts_with("ok keyword-only files 2 chunks "),
+        "{status}"
+    );
+    assert!(status.ends_with(" model none"), "{status}");
+    let reply = keyword.query(&ask("hotel"), 0, &mut everything());
+    assert!(reply.starts_with("ok 1 keyword-only\n"), "{reply}");
+    let words_only = keyword.store().clone();
+    let (mut search, opened) = open(trip(), words_only, Model::topics());
+    assert_eq!(opened, Opened::Rebuilt(Refused::Embedder));
+    assert_eq!(
+        search.status(),
+        "ok embedder topics-test files 0 chunks 0 generation 0 model unmapped"
+    );
+    search.walk(0).unwrap();
+    assert!(search.status().ends_with(" model mapped"));
+    let reply = search.query(&ask("hotel"), 0, &mut everything());
+    assert!(reply.starts_with("ok 1\n"), "{reply}");
 }

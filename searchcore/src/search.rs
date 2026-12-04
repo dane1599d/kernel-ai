@@ -172,6 +172,7 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     /// Records that the index would not take are a bug; the index is then read
     /// back from its file, which rebuilds it if it does not hold.
     fn commit(&mut self, records: Vec<Record>, generation: u64) -> Result<(), String> {
+        self.not_held_back()?;
         let mut batch = semindex::Batch::new();
         for record in &records {
             batch.push(record).map_err(|why| String::from(why.why()))?;
@@ -239,7 +240,40 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             Ok(hits) => hits.iter().map(text::Hit::of).collect(),
             Err(why) => return Reply::Err(String::from(why.why())).encode(),
         };
-        Reply::Hits(hits).encode()
+        match self.keyword_only() {
+            true => Reply::Keyword(hits).encode(),
+            false => Reply::Hits(hits).encode(),
+        }
+    }
+
+    /// Whether search is by keyword alone now: the index has no embedder (none
+    /// is on the disk), or its model is not mapped (no room for it).
+    pub fn keyword_only(&self) -> bool {
+        self.index.header.embedder.is_none() || self.embedder.is_none()
+    }
+
+    /// One line for `status`: how the index searches, what it holds, the
+    /// generation it is complete up to, and whether the model is mapped:
+    /// `ok keyword-only files 3 chunks 5 generation 12 model none`, or
+    /// `ok embedder <name> ... model mapped` (or `unmapped`).
+    pub fn status(&self) -> String {
+        let (how, model) = match &self.index.header.embedder {
+            None => (String::from("keyword-only"), "none"),
+            Some(id) => (
+                format!("embedder {}", id.name),
+                if self.embedder.is_some() {
+                    "mapped"
+                } else {
+                    "unmapped"
+                },
+            ),
+        };
+        format!(
+            "ok {how} files {} chunks {} generation {} model {model}",
+            self.index.files().count(),
+            self.index.chunks(),
+            self.index.generation
+        )
     }
 }
 

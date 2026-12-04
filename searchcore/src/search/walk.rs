@@ -59,12 +59,43 @@ pub enum Walked {
     /// The index embeds, and there is no room to map the model now: nothing was
     /// done, and the next walk tries again.
     NoRoom,
+    /// The embedder's lease from llm was refused or taken back partway: no batch
+    /// made since was kept, so no chunk went in without the vector it was due.
+    /// What earlier batches kept is redone harmlessly by the next walk, which
+    /// lists every changed folder again.
+    HeldBack,
 }
+
+/// The walk's own error when the embedder was held back: never returned.
+const HELD_BACK: &str = "the embedder's lease was held back";
 
 impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     /// Indexes everything changed since the index's generation (see the module's
     /// docs).
     pub fn walk(&mut self, now_ns: u64) -> Result<Walked, String> {
+        if let Some(embedder) = self.embedder.as_deref_mut() {
+            embedder.resume();
+        }
+        match self.walk_once(now_ns) {
+            Err(why) if why == HELD_BACK => {
+                // Folders listed in this walk may have had their records dropped.
+                self.folders.clear();
+                self.fallbacks = None;
+                Ok(Walked::HeldBack)
+            }
+            walked => walked,
+        }
+    }
+
+    /// Refuses a commit once the embedder was held back since the walk began.
+    pub(super) fn not_held_back(&self) -> Result<(), String> {
+        match self.embedder.as_ref().is_some_and(|e| e.held_back()) {
+            true => Err(String::from(HELD_BACK)),
+            false => Ok(()),
+        }
+    }
+
+    fn walk_once(&mut self, now_ns: u64) -> Result<Walked, String> {
         if !self.lease(now_ns)? {
             return Ok(Walked::NoRoom);
         }
