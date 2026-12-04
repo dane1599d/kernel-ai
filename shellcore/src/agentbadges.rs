@@ -54,6 +54,9 @@ pub(crate) struct Badges {
     /// Retired badges llm has not yet said `ok` to retiring: told again by
     /// [`Shell::retry_badges`].
     pub(crate) untold: Vec<u32>,
+    /// Agents removed from the roster whose package `pkg` has not removed:
+    /// asked again by [`Shell::retry_badges`] (P4c-3).
+    pub(crate) unremoved: Vec<String>,
 }
 
 impl Shell {
@@ -175,6 +178,7 @@ impl Shell {
             self.save_badges();
         }
         self.tell_retired();
+        self.retry_removes();
     }
 
     /// llm's `agent-retire` for each badge it has not said `ok` to.

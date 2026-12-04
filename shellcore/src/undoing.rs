@@ -369,6 +369,7 @@ impl Shell {
                         )
                     })
                     .map_err(Refused::Failed),
+                undo::Inverse::Agent { .. } => self.revert_agent(inverse),
                 undo::Inverse::Quota { agent, tokens } => {
                     self.revert_quota(agent.as_str(), tokens, &change.after, anyway)
                 }

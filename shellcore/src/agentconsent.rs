@@ -136,11 +136,22 @@ impl Shell {
     /// waiting ones leave the card's queue, logged, so they give their places
     /// back at once. What its steps came to is forgotten: it can no longer
     /// wait, and a later agent installed under its name must not hear it.
+    /// Its memories go for good.
     pub fn retire_agent(&mut self, id: agentid::AgentId) -> Result<(), agentid::InstallError> {
+        let name = self.revoke_agent(id)?;
+        self.trash_agents_memories(&name);
+        Ok(())
+    }
+
+    /// [`Shell::retire_agent`] with its memories left as they are, for a
+    /// remove that trashes them undoably (`agentremove`): its name.
+    pub(crate) fn revoke_agent(
+        &mut self,
+        id: agentid::AgentId,
+    ) -> Result<String, agentid::InstallError> {
         let agent = self.roster.retire(id)?;
         self.forget_badge(id.badge());
         let name = String::from(agent.name().as_str());
-        self.trash_agents_memories(&name);
         self.agent_asks.withdraw_agent(id);
         let mut at = 0;
         while at < self.desk_asks.len() {
@@ -167,7 +178,7 @@ impl Shell {
         self.agent_admissions.retain(|(_, a)| a.caller().id() != id);
         self.agents_told.retain(|told| told.agent != name);
         self.save_log();
-        Ok(())
+        Ok(name)
     }
 
     /// The retired agent `name`'s question already on the card goes too: it

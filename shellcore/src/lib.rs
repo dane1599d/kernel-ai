@@ -30,6 +30,7 @@ mod agentcore;
 mod agentinstall;
 mod agentmem;
 mod agentquota;
+mod agentremove;
 mod agentrestore;
 pub mod agentstep;
 pub mod analyse;

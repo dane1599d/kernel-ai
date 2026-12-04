@@ -21,6 +21,7 @@ mod agentbadges;
 mod agentconsent;
 mod agentinstall;
 mod agentmem;
+mod agentremove;
 mod agentstep;
 mod agentundo;
 mod apart;

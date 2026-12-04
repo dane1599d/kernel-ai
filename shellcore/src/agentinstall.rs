@@ -23,7 +23,7 @@
 //!   roster ([`Shell::retire_agent`]), never leaving it half installed.
 //!
 //! The log entry's change is the generation switch, under the agent's name
-//! and badge. Its undo, with remove, is P4c-3's.
+//! and badge; its undo retires the agent and switches back (`agentremove`).
 
 use crate::actions::Pending;
 use crate::actlog::{Change, Entry, Form, State};
@@ -47,9 +47,9 @@ pub(crate) struct AgentAsk {
 }
 
 /// `pkg`'s `agent-manifest` answer, read as hostile.
-struct Offer {
-    manifest: Manifest,
-    sha: [u8; 32],
+pub(crate) struct Offer {
+    pub(crate) manifest: Manifest,
+    pub(crate) sha: [u8; 32],
     installed: bool,
     may_run: bool,
 }
@@ -204,7 +204,14 @@ impl Shell {
                 res: format!("agent {name} badge {badge}"),
                 before: format!("{from}"),
                 after: format!("{to}"),
-                inverse: None,
+                inverse: crate::undo::Name::new(name).map(|n| crate::undo::Inverse::Agent {
+                    name: n,
+                    badge,
+                    sha: offer.sha,
+                    from: to,
+                    to: from,
+                    removed: false,
+                }),
             }],
         });
         self.save_log();
@@ -215,7 +222,7 @@ impl Shell {
 
     /// `pkg`'s verified manifest for agent `name`: `None` when `pkg` has no
     /// agent of that name to offer.
-    fn offered_agent(&mut self, name: &str) -> Result<Option<Offer>, String> {
+    pub(crate) fn offered_agent(&mut self, name: &str) -> Result<Option<Offer>, String> {
         let text = match self.host.agent_pkg(&format!("agent-manifest {name}")) {
             Ok(Ok(text)) => text,
             // Not an agent pkg will install: P1's packages say what it is.
@@ -237,7 +244,7 @@ impl Shell {
     }
 
     /// Why agent `name`, as `offer` has it, may not be installed now.
-    fn agent_installable(&self, name: &str, offer: &Offer) -> Result<(), String> {
+    pub(crate) fn agent_installable(&self, name: &str, offer: &Offer) -> Result<(), String> {
         if offer.installed {
             return Err(format!("{name} is installed already"));
         }
