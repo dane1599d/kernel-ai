@@ -98,6 +98,36 @@ pub fn meter(mib: u32, agent: &str) -> Meter {
     })
 }
 
+/// Each counted line's meter for the boot, by its name: a line started again
+/// (a crash, a restart, a run after a remove's undo) counts on the same day,
+/// so an agent that ends itself buys no fresh bytes.
+static METERS: Mutex<Vec<Meter>> = Mutex::new(Vec::new());
+
+/// Line `agent`'s meter of `mib` MiB a day: the one it had this boot, or for
+/// a new budget a new meter that starts with today's bytes already spent.
+pub fn meter_for(agent: &str, mib: u32) -> Meter {
+    without_interrupts(|| {
+        let mut meters = METERS.lock();
+        let today = today();
+        let fresh = meter(mib, agent);
+        let Some(at) = meters.iter().position(|m| m.agent == agent) else {
+            meters.push(fresh.clone());
+            return fresh;
+        };
+        let mut old = meters[at].day.lock();
+        old.has_room(today);
+        if old.budget() == fresh.day.lock().budget() {
+            drop(old);
+            return meters[at].clone();
+        }
+        let spent = old.used().min(u64::from(mib) * netdest::meter::MIB);
+        drop(old);
+        let _ = fresh.day.lock().try_send(spent, today);
+        meters[at] = fresh.clone();
+        fresh
+    })
+}
+
 /// `f` on `meter`, with interrupts off as every lock here is taken.
 pub fn with_meter<R>(meter: &Meter, f: impl FnOnce(&mut DayMeter) -> R) -> R {
     without_interrupts(|| f(&mut meter.day.lock()))

@@ -14,14 +14,16 @@
 //!   suffix, and more bytes than the line's;
 //! - with 100 bytes of the day left, an 8 KiB send on the agent's record is
 //!   refused whole, and with none left a connect is, each logged by the
-//!   agent's name (`netcheck`'s `stream=agent-send` and `agent-connect`).
+//!   agent's name (`netcheck`'s `stream=agent-send` and `agent-connect`);
+//! - ended, as a remove ends it, no handle names its record, and started
+//!   again it counts on the same spent day.
 //!
 //! The agent's own component cannot reach the network yet (the `kai:agent`
 //! world imports no `kai:net`), so `netcheck` moves the bytes on a handle to
 //! the agent's record, which counts on the agent's one meter.
 
 use crate::net_tests::{netcheck, wait_for};
-use crate::{handle, log, net, process};
+use crate::{handle, log, net, process, threads};
 use alloc::string::String;
 use alloc::vec::Vec;
 use kabi::handle::{Kind, Rights};
@@ -31,6 +33,9 @@ use supervise::agentnet::{self, AgentNet};
 const MANIFEST_DEST: &str = "proto:tcp,ports:443,hosts:kai.test";
 /// What the day leaves for `stream=agent-send`.
 const LEFT: u64 = 100;
+/// How long the supervisor has to start agentfix again.
+const RESTART_MS: u64 = 60_000;
+const POLL_MS: u64 = 100;
 
 pub fn plan() -> String {
     crate::agent_pkg_run_tests::plan()
@@ -39,6 +44,40 @@ pub fn plan() -> String {
 pub fn check() -> Result<(), &'static str> {
     crate::agent_pkg_run_tests::check()?;
     wait_for(|s| s.address.is_some())?;
+    let (pid, object, rights) = agent_netdest()?;
+    let want = netdest::Dest::parse(MANIFEST_DEST)
+        .map_err(|_| "agent-net-budget: a bad test destination")?;
+    if net::dest::dest(object) != Some(want) {
+        return Err("agent-net-budget: agentfix's NetDest is not its manifest's");
+    }
+    let meter =
+        net::dest::meter_of(object).ok_or("agent-net-budget: agentfix's NetDest is not counted")?;
+    let budget = net::dest::with_meter(&meter, |m| m.budget());
+    if meter.agent != "agentfix" || budget != netdest::meter::MIB {
+        return Err("agent-net-budget: agentfix's day is not its manifest's 1 MiB under its name");
+    }
+    log!(
+        "agent-net-budget: agentfix's NetDest is its manifest's {MANIFEST_DEST}, not its line's, counted at 1 MiB a day"
+    );
+    plan_copy_check()?;
+
+    let today = net::dest::today();
+    net::dest::with_meter(&meter, |m| m.try_send(m.budget() - m.used() - LEFT, today))
+        .map_err(|_| "agent-net-budget: cannot spend agentfix's day")?;
+    let entry = || captable::Entry::new(Kind::NetDest, rights, object);
+    netcheck("agentnet-a", "stream=agent-send", Some(entry()))?;
+    if net::dest::with_meter(&meter, |m| m.used()) != budget - LEFT {
+        return Err("agent-net-budget: a refused send was counted");
+    }
+    net::dest::with_meter(&meter, |m| m.try_send(LEFT, today))
+        .map_err(|_| "agent-net-budget: cannot spend the day's last bytes")?;
+    netcheck("agentnet-b", "stream=agent-connect", Some(entry()))?;
+    log!("agent-net-budget: agentfix past its 1 MiB day was refused a send and a connect, by name");
+    restart_check(pid, object, &meter)
+}
+
+/// agentfix's live process, and its one `NetDest`'s object and rights.
+fn agent_netdest() -> Result<(u64, u64, Rights), &'static str> {
     let running = process::named("agentfix");
     let [(pid, _)] = running.as_slice() else {
         return Err("agent-net-budget: not one agentfix process");
@@ -52,37 +91,39 @@ pub fn check() -> Result<(), &'static str> {
             .collect()
     })
     .map_err(|_| "agent-net-budget: agentfix has no handle table")?;
-    let [(object, rights)] = held.as_slice() else {
-        return Err("agent-net-budget: agentfix holds not one NetDest");
-    };
-    let want = netdest::Dest::parse(MANIFEST_DEST)
-        .map_err(|_| "agent-net-budget: a bad test destination")?;
-    if net::dest::dest(*object) != Some(want) {
-        return Err("agent-net-budget: agentfix's NetDest is not its manifest's");
+    match held.as_slice() {
+        [(object, rights)] => Ok((*pid, *object, *rights)),
+        _ => Err("agent-net-budget: agentfix holds not one NetDest"),
     }
-    let meter = net::dest::meter_of(*object)
-        .ok_or("agent-net-budget: agentfix's NetDest is not counted")?;
-    let budget = net::dest::with_meter(&meter, |m| m.budget());
-    if meter.agent != "agentfix" || budget != netdest::meter::MIB {
-        return Err("agent-net-budget: agentfix's day is not its manifest's 1 MiB under its name");
-    }
-    log!(
-        "agent-net-budget: agentfix's NetDest is its manifest's {MANIFEST_DEST}, not its line's, counted at 1 MiB a day"
-    );
-    plan_copy_check()?;
+}
 
-    let today = net::dest::today();
-    net::dest::with_meter(&meter, |m| m.try_send(m.budget() - m.used() - LEFT, today))
-        .map_err(|_| "agent-net-budget: cannot spend agentfix's day")?;
-    let entry = || captable::Entry::new(Kind::NetDest, *rights, *object);
-    netcheck("agentnet-a", "stream=agent-send", Some(entry()))?;
-    if net::dest::with_meter(&meter, |m| m.used()) != budget - LEFT {
-        return Err("agent-net-budget: a refused send was counted");
+/// agentfix ended, as a remove ends it: no handle names its record any
+/// more. Started again by the supervisor, it counts on the same spent day:
+/// an agent that ends itself buys no fresh bytes.
+fn restart_check(pid: u64, object: u64, meter: &net::dest::Meter) -> Result<(), &'static str> {
+    process::kill(pid, kabi::ExitReason::Killed)
+        .map_err(|_| "agent-net-budget: agentfix could not be ended")?;
+    let mut again = None;
+    for _ in 0..RESTART_MS / POLL_MS {
+        threads::sleep_ms(POLL_MS);
+        if let Some(found) = agent_netdest().ok().filter(|(p, ..)| *p != pid) {
+            again = Some(found);
+            break;
+        }
     }
-    net::dest::with_meter(&meter, |m| m.try_send(LEFT, today))
-        .map_err(|_| "agent-net-budget: cannot spend the day's last bytes")?;
-    netcheck("agentnet-b", "stream=agent-connect", Some(entry()))?;
-    log!("agent-net-budget: agentfix past its 1 MiB day was refused a send and a connect, by name");
+    if handle::names(Kind::NetDest, object) {
+        return Err("agent-net-budget: a handle still names the ended agent's record");
+    }
+    log!("agent-net-budget: once agentfix ended, no handle named its NetDest's record");
+    let (_, object, _) = again.ok_or("agent-net-budget: agentfix was not started again")?;
+    let now =
+        net::dest::meter_of(object).ok_or("agent-net-budget: the new NetDest is not counted")?;
+    let today = net::dest::today();
+    if !alloc::sync::Arc::ptr_eq(&now, meter) || net::dest::with_meter(&now, |m| m.has_room(today))
+    {
+        return Err("agent-net-budget: agentfix started again with a fresh day");
+    }
+    log!("agent-net-budget: agentfix started again counts on its spent day, not a fresh one");
     Ok(())
 }
 

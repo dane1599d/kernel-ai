@@ -604,7 +604,7 @@ pub fn spawn_in(
         // An agent's line: its day's bytes, `net_mib=` (P5 task 14).
         let meter = plan
             .net_mib
-            .map(|mib| crate::net::dest::meter(mib, request.name));
+            .map(|mib| crate::net::dest::meter_for(request.name, mib));
         let Some(object) = crate::net::dest::create_metered(dest.clone(), live, meter) else {
             let moved = take_back();
             crate::handle::destroy(slot);

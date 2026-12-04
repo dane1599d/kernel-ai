@@ -367,6 +367,8 @@ pub(super) const CASES: &[TestCase] = &[
             " has spent its day's bytes: connect refused",
             "[agentnet-b] past its day's bytes, the agent's connect was refused",
             "agent-net-budget: agentfix past its 1 MiB day was refused a send and a connect, by name",
+            "agent-net-budget: once agentfix ended, no handle named its NetDest's record",
+            "agent-net-budget: agentfix started again counts on its spent day, not a fresh one",
         ],
         forbid: AGENT_RUN_FORBID,
         data: Some(DATA),

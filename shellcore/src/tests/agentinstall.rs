@@ -364,3 +364,66 @@ fn routing_between_app_and_agent_installs() {
         "Not asked: its package does not check: bad signature"
     );
 }
+
+/// P5 task 14: a manifest's network is a grant the person reads on the card:
+/// its hosts always stay in the question, with its bytes a day until the
+/// memory and the tokens have gone to `show`, and past the menu's limit the
+/// other parts go first.
+#[test]
+fn the_card_names_the_network_and_keeps_its_hosts_at_the_limit() {
+    let question = |actions: &str, net: &str| {
+        let (host, mut shell) = offered();
+        let text = format!(
+            "kai-app 1\nid notes-agent\nabi 1.0\nagent 1\nclass background\n\
+             model tokens/day=50000 kv=1024 pool=64m\nactions {actions}\nmemory read write\nnet {net}\n"
+        );
+        let head = format!("notes-agent sha256={} place=image may-run=yes\n", hex(&SHA));
+        host.agent_pkg
+            .borrow_mut()
+            .retain(|(a, _)| a != "agent-manifest notes-agent");
+        answer(
+            &host,
+            "agent-manifest notes-agent",
+            Ok(&format!("{head}{text}")),
+        );
+        let asked = shell.eval("install notes-agent");
+        let menu = Menu::decode(&asked.to_wire()).unwrap_or_else(|_| panic!("{asked:?}"));
+        let q = String::from(menu.question());
+        assert!(q.len() <= termcore::menu::MAX_TEXT, "{q}");
+        q
+    };
+    // One host, the default bytes a day: the memory alone goes to `show`.
+    assert_eq!(
+        question("cpus", "proto:tcp,ports:443,hosts:example.org"),
+        "pkg_install(\"notes-agent\")? It acts while you are away: 1 action, 50000 tokens a day, net example.org 10 MiB/day."
+    );
+    // Long hosts: the memory and the tokens go to `show`, never the hosts.
+    let hosts = "api.weather.example+tiles.weather.example";
+    let q = question(
+        "fs_* cpus notes_*",
+        &format!("proto:tcp,ports:443,hosts:{hosts} bytes/day=64m"),
+    );
+    assert!(q.contains(&format!("net {hosts}")), "{q}");
+    assert!(!q.contains("memory") && !q.contains("tokens"), "{q}");
+    // Longer still: the bytes a day and the actions go too, and the hosts
+    // that do not fit are counted for `show`.
+    let hosts = "api.weather.example+tiles.weather.example+radar.weather.example";
+    let q = question(
+        "fs_* cpus notes_*",
+        &format!("proto:tcp,ports:443,hosts:{hosts} bytes/day=64m"),
+    );
+    assert_eq!(
+        q,
+        "pkg_install(\"notes-agent\")? It acts while you are away: net api.weather.example+tiles.weather.example +1 more in show."
+    );
+    // More hosts than fit: the first ones, and how many `show` lists.
+    let many: Vec<String> = (1..=8)
+        .map(|n| format!("mirror-{n}.downloads.example"))
+        .collect();
+    let q = question(
+        "cpus",
+        &format!("proto:tcp,ports:443,hosts:{}", many.join("+")),
+    );
+    assert!(q.contains("net mirror-1.downloads.example"), "{q}");
+    assert!(q.contains("more in show"), "{q}");
+}

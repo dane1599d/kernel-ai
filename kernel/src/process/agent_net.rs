@@ -25,30 +25,17 @@ pub(super) fn apply(
     if len > agentnet::MAX_TEXT {
         return Err(Error::TooBig);
     }
-    if len == 0 {
-        // An agent=pkg line's own netdest= is only its ceiling: with no
-        // network passed, the agent gets none.
-        if grants.agent_pkg {
-            grants.netdest = None;
-            grants.net_mib = None;
-        }
-        return Ok(());
-    }
     let mut text = [0u8; agentnet::MAX_TEXT];
-    copy_from_user(slot, ptr, &mut text[..len])?;
-    let text = core::str::from_utf8(&text[..len]).map_err(|_| Error::Invalid)?;
-    let net = AgentNet::parse(text).ok_or(Error::Invalid)?;
-    let dest = agentnet::check(
-        net,
-        grants.agent_pkg,
-        grants.netdest.as_ref(),
-        grants.net_mib,
-    )
-    .map_err(|why| {
+    let net = match len {
+        0 => None,
+        _ => {
+            copy_from_user(slot, ptr, &mut text[..len])?;
+            let text = core::str::from_utf8(&text[..len]).map_err(|_| Error::Invalid)?;
+            Some(AgentNet::parse(text).ok_or(Error::Invalid)?)
+        }
+    };
+    agentnet::grant(grants, net).map_err(|why| {
         log!("supervision: {name}: agent net refused: {why}");
         Error::Permission
-    })?;
-    grants.netdest = Some(dest);
-    grants.net_mib = Some(net.mib);
-    Ok(())
+    })
 }

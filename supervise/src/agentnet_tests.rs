@@ -304,3 +304,40 @@ fn a_built_in_agents_netdest_is_counted_and_kais_is_not() {
     assert_eq!(shell.errors, Vec::<String>::new());
     assert_eq!(shell.grants("shell", "shell").unwrap().net_mib, None);
 }
+
+/// What SPAWN gives the line: an agent=pkg line's own `netdest=` is only
+/// its ceiling, so `net none` (or a caller from before 1.8) gets no
+/// `NetDest` at all; another line keeps its own and takes none passed.
+#[test]
+fn net_none_under_a_line_with_a_netdest_gets_no_netdest() {
+    let plan = parse_plan(&format!("{BASE}\n{AGENT} {CEILING} net_mib=64"));
+    let line = plan.grants("helper", "comphost").unwrap();
+    assert!(line.netdest.is_some() && line.net_mib == Some(64));
+    let mut none = line.clone();
+    agentnet::grant(&mut none, None).unwrap();
+    assert_eq!((none.netdest, none.net_mib), (None, None));
+    let mut some = line.clone();
+    let net = AgentNet {
+        dest: "proto:tcp,ports:443,hosts:kai.test",
+        mib: 1,
+    };
+    agentnet::grant(&mut some, Some(net)).unwrap();
+    assert_eq!(some.netdest, netdest::Dest::parse(net.dest).ok());
+    assert_eq!(some.net_mib, Some(1));
+    // A refused network changes nothing the caller could use.
+    let mut wide = line.clone();
+    let other = AgentNet {
+        dest: "proto:tcp,ports:443,hosts:other.test",
+        mib: 1,
+    };
+    assert_eq!(agentnet::grant(&mut wide, Some(other)), Err(Refused::Wider));
+    // Another line keeps its own, and takes none passed.
+    let plan = parse_plan(&format!("{BASE}\nnotes caps=net {CEILING} net_mib=5"));
+    let mut notes = plan.grants("notes", "notes").unwrap();
+    agentnet::grant(&mut notes, None).unwrap();
+    assert!(notes.netdest.is_some() && notes.net_mib == Some(5));
+    assert_eq!(
+        agentnet::grant(&mut notes, Some(net)),
+        Err(Refused::NotPackagedLine)
+    );
+}

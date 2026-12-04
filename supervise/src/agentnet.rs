@@ -111,6 +111,30 @@ pub fn ceiling(line_mib: Option<u32>) -> u32 {
     line_mib.map_or(MAX_NET_MIB, |mib| mib.min(MAX_NET_MIB))
 }
 
+/// Sets `grants`, a line's from the plan, for a SPAWN that passed agent
+/// network `net` (none: `net none`, or a caller from before 1.8): on an
+/// `agent=pkg` line, that network and no other, or none at all, since the
+/// line's own `netdest=` is only its ceiling; on any other line, `net` must
+/// be none and the line keeps its own.
+pub fn grant(grants: &mut crate::Grants, net: Option<AgentNet>) -> Result<(), Refused> {
+    let Some(net) = net else {
+        if grants.agent_pkg {
+            grants.netdest = None;
+            grants.net_mib = None;
+        }
+        return Ok(());
+    };
+    let dest = check(
+        net,
+        grants.agent_pkg,
+        grants.netdest.as_ref(),
+        grants.net_mib,
+    )?;
+    grants.netdest = Some(dest);
+    grants.net_mib = Some(net.mib);
+    Ok(())
+}
+
 /// The destination agent network `net` makes on a line that is or is not
 /// `agent=pkg`, with `netdest=` `line` and `net_mib=` `line_mib`, or why not.
 pub fn check(
