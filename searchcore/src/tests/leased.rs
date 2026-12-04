@@ -159,3 +159,30 @@ fn a_lease_taken_back_stops_the_text_before_its_next_block() {
     let asked = &e.lease().asked;
     assert_eq!(&asked[1..], ["check 0", "check 32", "check 32", "stop"]);
 }
+
+/// A lease taken back at the final check: the text's vector stands, since
+/// every block ran on a `go`, and the embedder is held back for the next text.
+#[test]
+fn a_lease_taken_back_at_the_final_check_holds_the_next_text_back() {
+    let mut probe = leased(Llm::default());
+    let mut got = out();
+    probe.embed_document(TEXT, &mut got).unwrap();
+    let tokens: usize = probe.lease().asked[0]
+        .strip_prefix("take ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut e = leased(Llm {
+        goes: Some(tokens.div_ceil(PREFILL_TOKENS)),
+        ..Llm::default()
+    });
+    let mut again = out();
+    e.embed_document(TEXT, &mut again).unwrap();
+    assert_eq!(again, got);
+    assert!(e.held_back());
+    assert_eq!(e.lease().asked.last().map(String::as_str), Some("stop"));
+    assert_eq!(
+        e.embed_document(TEXT, &mut again),
+        Err(EmbedError::HeldBack)
+    );
+}

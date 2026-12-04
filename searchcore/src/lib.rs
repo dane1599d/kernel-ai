@@ -30,8 +30,9 @@
 //! - **Model.** A walk that would embed waits while there is no room for the model
 //!   ([`Walked::NoRoom`]): indexing never pushes out the person's own requests. The
 //!   model is dropped after [`IDLE_NS`] unused ([`Search::idle`]). It embeds only
-//!   under llm's lease ([`Leased`]); one refused or taken back holds the walk back
-//!   with nothing kept that missed its vector ([`Walked::HeldBack`]).
+//!   under llm's lease ([`Leased`]); one refused or taken back holds back the
+//!   files that need vectors, with their old entries kept and the mark below
+//!   them, while the walk's removals still land ([`Walked::HeldBack`]).
 //! - **Status.** [`Search::status`] says whether search is by keyword alone (no
 //!   embedder on the disk), and replies found that way say so.
 //! - **Query.** One request text in, one reply text out ([`text`]). Results come

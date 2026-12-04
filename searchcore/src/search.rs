@@ -172,7 +172,6 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     /// Records that the index would not take are a bug; the index is then read
     /// back from its file, which rebuilds it if it does not hold.
     fn commit(&mut self, records: Vec<Record>, generation: u64) -> Result<(), String> {
-        self.not_held_back()?;
         let mut batch = semindex::Batch::new();
         for record in &records {
             batch.push(record).map_err(|why| String::from(why.why()))?;
@@ -217,9 +216,13 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
         let Some(request) = Request::parse(request) else {
             return Reply::Err(String::from("not a search 1 request")).encode();
         };
-        // The model embeds the query if it can be mapped; else it is by keyword.
+        // The model embeds the query if it can be mapped and llm leases it the
+        // tokens; else it is by keyword. Each query asks for its own lease.
         if let Err(why) = self.lease(now_ns) {
             return Reply::Err(why).encode();
+        }
+        if let Some(embedder) = self.embedder.as_deref_mut() {
+            embedder.resume();
         }
         let query = Query {
             text: &request.query,
@@ -247,24 +250,26 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     }
 
     /// Whether search is by keyword alone now: the index has no embedder (none
-    /// is on the disk), or its model is not mapped (no room for it).
+    /// is on the disk), its model is not mapped (no room for it), or llm's lease
+    /// held it back.
     pub fn keyword_only(&self) -> bool {
-        self.index.header.embedder.is_none() || self.embedder.is_none()
+        self.index.header.embedder.is_none() || self.embedder.is_none() || self.held_back()
     }
 
     /// One line for `status`: how the index searches, what it holds, the
     /// generation it is complete up to, and whether the model is mapped:
     /// `ok keyword-only files 3 chunks 5 generation 12 model none`, or
-    /// `ok embedder <name> ... model mapped` (or `unmapped`).
+    /// `ok embedder <name> ... model mapped` (or `unmapped`, or `held-back`
+    /// when llm's lease held it back since it last resumed).
     pub fn status(&self) -> String {
         let (how, model) = match &self.index.header.embedder {
             None => (String::from("keyword-only"), "none"),
             Some(id) => (
                 format!("embedder {}", id.name),
-                if self.embedder.is_some() {
-                    "mapped"
-                } else {
-                    "unmapped"
+                match (self.embedder.is_some(), self.held_back()) {
+                    (true, true) => "held-back",
+                    (true, false) => "mapped",
+                    (false, _) => "unmapped",
                 },
             ),
         };
