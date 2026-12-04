@@ -97,6 +97,9 @@ impl Shell {
             Ok(Ok(text)) => generations(text),
             _ => None,
         };
+        // A lost or late answer is settled by asking pkg once: one it no
+        // longer holds was removed (r242's rule, as for an install).
+        let gone = switched.is_none() && !matches!(said, Ok(Err(_))) && !self.pkg_holds(name);
         let stopped = match switched {
             Some((to, from)) => {
                 let undo = sha
@@ -119,6 +122,17 @@ impl Shell {
                 });
                 String::new()
             }
+            None if gone => {
+                changes.push(Change {
+                    action: String::from("pkg_remove"),
+                    owner: String::from("pkg"),
+                    res: format!("agent {name} badge {badge}"),
+                    before: String::from("?"),
+                    after: String::from("removed"),
+                    inverse: None,
+                });
+                String::new()
+            }
             None => {
                 self.badges.unremoved.push(String::from(name));
                 self.host
@@ -129,7 +143,7 @@ impl Shell {
                 )
             }
         };
-        let memories = changes.len() - usize::from(switched.is_some());
+        let memories = changes.len() - usize::from(switched.is_some() || gone);
         self.log.push(Entry {
             agent: agentid::Name::kai(),
             id,
@@ -205,12 +219,29 @@ impl Shell {
     }
 
     /// The remove `pkg` did not make, asked for again.
+    /// A remove pkg says it cannot make because it no longer holds the agent
+    /// (an earlier answer lost) is done too.
     pub(crate) fn retry_removes(&mut self) {
         for name in core::mem::take(&mut self.badges.unremoved) {
-            match self.host.agent_pkg(&format!("agent-remove {name}")) {
-                Ok(Ok(_)) => self.host.audit(&format!("agents: {name} is removed now")),
-                _ => self.badges.unremoved.push(name),
+            let done = matches!(
+                self.host.agent_pkg(&format!("agent-remove {name}")),
+                Ok(Ok(_))
+            );
+            if done || !self.pkg_holds(&name) {
+                self.host.audit(&format!("agents: {name} is removed now"));
+            } else {
+                self.badges.unremoved.push(name);
             }
+        }
+    }
+
+    /// Whether `pkg` may still hold agent `name` installed: true unless it
+    /// says it does not.
+    fn pkg_holds(&mut self, name: &str) -> bool {
+        match self.offered_agent(name) {
+            Ok(Some(offer)) => offer.installed,
+            Ok(None) => false,
+            Err(_) => true,
         }
     }
 

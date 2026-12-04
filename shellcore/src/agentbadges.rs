@@ -57,6 +57,9 @@ pub(crate) struct Badges {
     /// Agents removed from the roster whose package `pkg` has not removed:
     /// asked again by [`Shell::retry_badges`] (P4c-3).
     pub(crate) unremoved: Vec<String>,
+    /// llm's last refusal of each retire it has not taken, audited once
+    /// until it changes (r242).
+    pub(crate) untold_said: Vec<(u32, String)>,
 }
 
 impl Shell {
@@ -184,12 +187,19 @@ impl Shell {
     /// llm's `agent-retire` for each badge it has not said `ok` to.
     pub(crate) fn tell_retired(&mut self) {
         let untold = core::mem::take(&mut self.badges.untold);
+        self.badges.untold_said.retain(|(b, _)| untold.contains(b));
         for badge in untold {
             let told = self.host.agent_llm(&format!("agent-retire {badge}"));
             if told.as_deref() != Ok("ok") {
-                self.host.audit(&format!(
-                    "agents: llm has not taken badge {badge}'s retire yet: {told:?}"
-                ));
+                let said = format!("{told:?}");
+                let before = self.badges.untold_said.iter().find(|(b, _)| *b == badge);
+                if before.is_none_or(|(_, last)| *last != said) {
+                    self.host.audit(&format!(
+                        "agents: llm has not taken badge {badge}'s retire yet: {said}"
+                    ));
+                }
+                self.badges.untold_said.retain(|(b, _)| *b != badge);
+                self.badges.untold_said.push((badge, said));
                 self.badges.untold.push(badge);
             }
         }
@@ -203,7 +213,10 @@ impl Shell {
         }
         let text = badgefile::format(&self.badge_file());
         let saved = self.host.agents_write(&text);
-        if let Err(why) = &saved {
+        // Audited once, not at every retry (r242).
+        if let Err(why) = &saved
+            && !self.badges.unsaved
+        {
             self.host
                 .audit(&format!("the agents file could not be saved: {why}"));
         }

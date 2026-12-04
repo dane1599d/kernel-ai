@@ -78,7 +78,7 @@ fn an_agent_install_asks_on_its_own_card() {
     let menu = Menu::decode(&asked.to_wire()).expect("a card");
     assert_eq!(
         menu.question(),
-        "pkg_install(\"notes-agent\")? It acts while you are away: 2 actions, memory none, net none."
+        "pkg_install(\"notes-agent\")? It acts while you are away: 2 actions, 50000 tokens a day, memory none, net none."
     );
     assert_eq!(menu.call(), CALL);
     assert_eq!(menu.selected(), Answer::Deny);
@@ -221,7 +221,137 @@ fn an_install_the_model_picks_asks_too() {
     assert!(shell.reconcile_agents());
     let asked = shell.eval("put the notes agent on this machine");
     let menu = Menu::decode(&asked.to_wire()).expect("a card");
-    assert!(menu.question().starts_with(CALL), "{}", menu.question());
+    // The model's pick says so first (ADR 0002 D6), as P1's card does.
+    let question = menu.question();
+    assert!(
+        question.starts_with("The request did not ask for it: "),
+        "{question}"
+    );
+    assert!(question.contains(CALL), "{question}");
     assert_eq!(menu.selected(), Answer::Deny);
     assert!(!changed(&host, &mut shell), "{:?}", requests(&host));
+}
+
+/// r242: an install data chose says where Kai took it from, first, never
+/// the plain card a typed line gets.
+#[test]
+fn a_steered_install_says_where_kai_took_it_from() {
+    let install = r#"{"name":"pkg_install","arguments":{"name":"notes-agent"}}"#;
+    let view = r#"{"name":"ui_view","arguments":{"window":"notes"}}"#;
+    let calls = alloc::vec![super::memory::call(view), super::memory::call(install)];
+    let (host, mut shell) = with_calls(calls);
+    super::ui::desktop(&host);
+    answer(&host, "agent-list", Ok(""));
+    offers(&host, &SHA, "yes");
+    assert!(shell.reconcile_agents());
+    let asked = shell.eval("look at notes and install notes-agent");
+    let menu = Menu::decode(&asked.to_wire()).expect("a card");
+    let question = menu.question();
+    assert!(
+        question.starts_with("Kai took it from what a window shows: "),
+        "{question}"
+    );
+    assert!(question.contains(CALL), "{question}");
+}
+
+/// r242: the card counts rows, not patterns, marks a group whose rows are
+/// not known, and gives the singular for one.
+#[test]
+fn the_card_counts_rows_and_marks_package_groups() {
+    for (actions, counted) in [
+        ("fs_*", "11 actions,"),
+        ("fs_* cpus notes_*", "12 actions (1 whole group),"),
+        ("cpus", "1 action,"),
+    ] {
+        let (host, mut shell) = offered();
+        let text = format!(
+            "kai-app 1\nid notes-agent\nabi 1.0\nagent 1\nclass background\n\
+             model tokens/day=50000 kv=1024 pool=64m\nactions {actions}\nmemory none\nnet none\n"
+        );
+        let head = format!("notes-agent sha256={} place=image may-run=yes\n", hex(&SHA));
+        host.agent_pkg
+            .borrow_mut()
+            .retain(|(a, _)| a != "agent-manifest notes-agent");
+        answer(
+            &host,
+            "agent-manifest notes-agent",
+            Ok(&format!("{head}{text}")),
+        );
+        let asked = shell.eval("install notes-agent");
+        let menu = Menu::decode(&asked.to_wire()).unwrap_or_else(|_| panic!("{asked:?}"));
+        assert!(menu.question().contains(counted), "{}", menu.question());
+    }
+}
+
+/// r242: an `agent-install` that gives no answer is asked about once: one
+/// pkg installed at the allowed sha is logged as installed; one pkg still
+/// cannot speak for stays off the roster, kept in the file for the next start.
+#[test]
+fn a_silent_install_is_settled_from_what_pkg_holds() {
+    for pkg_speaks in [true, false] {
+        let (host, mut shell) = offered();
+        let install = format!("agent-install notes-agent sha256={} badge=5", hex(&SHA));
+        host.agent_pkg.borrow_mut().retain(|(a, _)| *a != install);
+        answer(&host, &install, Err(super::fake_agents::SILENT));
+        // The card's fetch and the Allow's see the offer; the follow-up after
+        // the silent install sees what pkg holds by then.
+        let offer = host
+            .agent_pkg
+            .borrow()
+            .iter()
+            .find(|(a, _)| a == "agent-manifest notes-agent")
+            .cloned();
+        let (ask, offer) = offer.unwrap();
+        let now = match pkg_speaks {
+            true => Ok(format!(
+                "notes-agent sha256={} place=installed may-run=yes\n{}",
+                hex(&SHA),
+                manifest().format()
+            )),
+            false => Err(String::from(super::fake_agents::SILENT)),
+        };
+        let queue = [
+            (ask.clone(), offer.clone()),
+            (ask.clone(), offer),
+            (ask, now),
+        ];
+        host.agent_pkg_once.borrow_mut().extend(queue);
+        let asked = shell.eval("install notes-agent");
+        let done = allow(&host, &mut shell, &asked);
+        let line = format!("kai-agents 1\nnext 6\nagent 5 notes-agent {}\n", hex(&SHA));
+        assert_eq!(
+            host.agents_file.borrow().as_deref(),
+            Some(line.as_str()),
+            "{done:?}"
+        );
+        let on_roster = shell.roster_mut().by_name("notes-agent").is_some();
+        assert_eq!(on_roster, pkg_speaks, "{done:?}");
+        assert_eq!(done.ok, pkg_speaks, "{done:?}");
+        assert!(!requests(&host).contains(&String::from("llm agent-retire 5")));
+    }
+}
+
+/// r242: a version is P1's; pkg's refusal other than "no such agent" is
+/// told, never hidden behind P1's.
+#[test]
+fn routing_between_app_and_agent_installs() {
+    let (host, mut shell) = offered();
+    let p1 = shell.eval("install notes@2.0.0");
+    assert!(
+        !requests(&host).iter().any(|r| r.contains("notes@")),
+        "{p1:?}"
+    );
+    host.agent_pkg
+        .borrow_mut()
+        .retain(|(a, _)| a != "agent-manifest notes-agent");
+    answer(
+        &host,
+        "agent-manifest notes-agent",
+        Err("its package does not check: bad signature"),
+    );
+    let refused = shell.eval("install notes-agent");
+    assert_eq!(
+        refused.text,
+        "Not asked: its package does not check: bad signature"
+    );
 }

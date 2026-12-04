@@ -48,7 +48,7 @@ impl Shell {
     fn pkg_command(&mut self, request: &str, command: Command, consent: String) -> Reply {
         // One agent package installs by its own ask (`agentinstall`).
         if let Command::Install(names) = &command
-            && let Some(reply) = self.agent_install(self.next_id, request, names)
+            && let Some(reply) = self.agent_install(self.next_id, request, names, None)
         {
             self.next_id += 1;
             return reply;
@@ -115,7 +115,7 @@ impl Shell {
                 .unwrap_or_default()
         };
         if row == "pkg_install"
-            && let Some(reply) = self.agent_install(id, request, &[arg("name")])
+            && let Some(reply) = self.agent_install(id, request, &[arg("name")], Some(decision))
         {
             return reply;
         }

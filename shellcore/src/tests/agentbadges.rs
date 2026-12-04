@@ -468,3 +468,24 @@ fn llm_is_told_of_each_retire_until_it_takes_it() {
         .count();
     assert_eq!(retires, 2);
 }
+
+/// r242: a retry that keeps failing is audited once, not every 2 s.
+#[test]
+fn a_failing_retry_is_audited_once() {
+    let host = FakeHost::new();
+    let mut shell = started(&host);
+    let id = shell.install_agent(manifest(), SHA).unwrap();
+    answer(&host, "llm agent-retire 5", Err(fake_agents::SILENT));
+    host.agents_write_fails.set(true);
+    shell.retire_agent(id).unwrap();
+    for _ in 0..3 {
+        shell.retry_badges();
+    }
+    let audit = host.audit.borrow().join("\n");
+    assert_eq!(
+        audit.matches("llm has not taken badge 5").count(),
+        1,
+        "{audit}"
+    );
+    assert_eq!(audit.matches("could not be saved").count(), 1, "{audit}");
+}

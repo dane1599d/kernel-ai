@@ -7,7 +7,8 @@ use super::*;
 pub(super) const SILENT: &str = "pkg did not answer";
 
 impl FakeHost {
-    /// `pkg`'s answer to `request`: `unknown` unless the list has one.
+    /// `pkg`'s answer to `request`: `unknown`, or no such agent for a
+    /// manifest, unless the list has one.
     pub(super) fn fake_agent_pkg(&self, request: &str) -> Result<Result<String, String>, String> {
         self.agent_asked.borrow_mut().push(format!("pkg {request}"));
         if self.pkg_down.get() {
@@ -16,7 +17,11 @@ impl FakeHost {
         match self.agent_answer(request) {
             Some(Err(why)) if why == SILENT => Err(why),
             Some(said) => Ok(said),
-            None => Ok(Err(String::from("unknown"))),
+            // pkg's own words for a name it has no agent of.
+            None => Ok(Err(match request.strip_prefix("agent-manifest ") {
+                Some(name) => format!("no agent called {name} is installed or offered"),
+                None => String::from("unknown"),
+            })),
         }
     }
 
@@ -32,6 +37,10 @@ impl FakeHost {
     }
 
     fn agent_answer(&self, request: &str) -> Option<Result<String, String>> {
+        let mut once = self.agent_pkg_once.borrow_mut();
+        if let Some(at) = once.iter().position(|(asked, _)| asked == request) {
+            return Some(once.remove(at).1);
+        }
         let answers = self.agent_pkg.borrow();
         let found = answers.iter().find(|(asked, _)| asked == request);
         found.map(|(_, said)| said.clone())

@@ -30,6 +30,7 @@ use crate::actlog::{Change, Entry, Form, State};
 use crate::goalrows::Asked;
 use crate::tiers::Tier;
 use crate::{Reply, Shell};
+use agentabi::consent::{Decision, Why};
 use alloc::format;
 use alloc::string::String;
 use kaiagent::Manifest;
@@ -50,29 +51,33 @@ pub(crate) struct AgentAsk {
 pub(crate) struct Offer {
     pub(crate) manifest: Manifest,
     pub(crate) sha: [u8; 32],
-    installed: bool,
+    pub(crate) installed: bool,
     may_run: bool,
 }
 
 impl Shell {
     /// An install of `names` when it is one agent package: `None` for anything
     /// else, which installs as P1's packages do.
+    /// `decision` is the model's call's consent, `None` for a typed line.
     pub(crate) fn agent_install(
         &mut self,
         id: u64,
         request: &str,
         names: &[String],
+        decision: Option<Decision>,
     ) -> Option<Reply> {
         let [name] = names else {
             return None;
         };
-        if crate::pkg::REPOSITORY.iter().any(|p| p.name == name) {
+        // A version (`notes@2.0.0`) is P1's, never an agent's (r242).
+        let base = name.split('@').next().unwrap_or(name);
+        if name.contains('@') || crate::pkg::REPOSITORY.iter().any(|p| p.name == base) {
             return None;
         }
         let offer = match self.offered_agent(name) {
             Ok(Some(offer)) => offer,
             Ok(None) => return None,
-            Err(why) => return Some(Reply::err(why)),
+            Err(why) => return Some(Reply::err(format!("Not asked: {why}"))),
         };
         if self.acting.is_some() {
             return Some(Reply::err(NOT_BY_AGENTS));
@@ -81,16 +86,7 @@ impl Shell {
             return Some(Reply::err(format!("Not asked: {why}")));
         }
         let call = crate::packages::call("pkg_install", names);
-        let manifest = &offer.manifest;
-        let question = format!(
-            "{call}? It acts while you are away: {} actions, memory {}, {}.",
-            manifest.actions.len(),
-            memory(manifest.memory),
-            match manifest.net {
-                None => "net none",
-                Some(_) => "net out",
-            }
-        );
+        let question = question(&call, &offer.manifest, decision);
         self.host.audit(&format!(
             "request {id}: {call} asks (agent, sha256 {})",
             hex(&offer.sha)
@@ -175,12 +171,33 @@ impl Shell {
         let said = self
             .host
             .agent_pkg(&format!("agent-install {name} sha256={hex} badge={badge}"));
-        let (to, from) = match said.as_ref().map(|said| said.as_deref().map(generations)) {
-            Ok(Ok(Some(switch))) => switch,
-            _ => {
+        let switch = match said.as_ref().map(|said| said.as_deref().map(generations)) {
+            Ok(Ok(Some(switch))) => Some(switch),
+            Ok(Err(_)) => {
                 let _ = self.retire_agent(agent);
                 return Err(format!("pkg did not install it: {said:?}"));
             }
+            // No answer, or one out of shape: pkg may have installed it.
+            // Asked once; never the roster saying one thing and pkg another.
+            _ => match self.offered_agent(name) {
+                Ok(Some(now)) if now.installed && now.sha == offer.sha => None,
+                Ok(_) => {
+                    let _ = self.retire_agent(agent);
+                    return Err(format!("pkg did not install it: {said:?}"));
+                }
+                Err(why) => {
+                    self.keep_unsettled(agent, offer.sha);
+                    return Err(format!(
+                        "pkg did not say whether it installed {name} ({why}); it is \
+                         settled at the next start, from what pkg holds then"
+                    ));
+                }
+            },
+        };
+        // A switch pkg did not name is logged as such.
+        let (to, from) = match switch {
+            Some((to, from)) => (format!("{to}"), format!("{from}")),
+            None => (String::from("installed"), String::from("?")),
         };
         let call = crate::packages::call("pkg_install", core::slice::from_ref(name));
         self.host
@@ -202,15 +219,19 @@ impl Shell {
                 action: String::from("pkg_install"),
                 owner: String::from("pkg"),
                 res: format!("agent {name} badge {badge}"),
-                before: format!("{from}"),
-                after: format!("{to}"),
-                inverse: crate::undo::Name::new(name).map(|n| crate::undo::Inverse::Agent {
-                    name: n,
-                    badge,
-                    sha: offer.sha,
-                    from: to,
-                    to: from,
-                    removed: false,
+                before: from,
+                after: to,
+                // A switch pkg did not name has no undo: P4c-3's remove.
+                inverse: switch.and_then(|(to, from)| {
+                    let name = crate::undo::Name::new(name)?;
+                    Some(crate::undo::Inverse::Agent {
+                        name,
+                        badge,
+                        sha: offer.sha,
+                        from: to,
+                        to: from,
+                        removed: false,
+                    })
                 }),
             }],
         });
@@ -225,14 +246,10 @@ impl Shell {
     pub(crate) fn offered_agent(&mut self, name: &str) -> Result<Option<Offer>, String> {
         let text = match self.host.agent_pkg(&format!("agent-manifest {name}")) {
             Ok(Ok(text)) => text,
-            // Not an agent pkg will install: P1's packages say what it is.
-            Ok(Err(why)) => {
-                if !why.starts_with("no agent called") {
-                    self.host
-                        .audit(&format!("agents: pkg has no agent {name} to offer: {why}"));
-                }
-                return Ok(None);
-            }
+            // Not an agent: P1's packages say what it is. Any other refusal
+            // is pkg's to tell, never hidden behind P1's (r242).
+            Ok(Err(why)) if why.starts_with("no agent called") => return Ok(None),
+            Ok(Err(why)) => return Err(why),
             Err(why) => {
                 return Err(format!(
                     "{name} is not in the image's repository, and pkg did not say \
@@ -241,6 +258,23 @@ impl Shell {
             }
         };
         offer(name, &text).map(Some)
+    }
+
+    /// Agent `agent`, minted for package `sha`, that `pkg` may or may not have
+    /// installed: off the roster, so the door refuses it, but kept in the
+    /// file, so the next start's reconcile decides from what `pkg` holds.
+    fn keep_unsettled(&mut self, agent: agentid::AgentId, sha: [u8; 32]) {
+        let Ok(gone) = self.roster.retire(agent) else {
+            return;
+        };
+        let badge = agent.badge();
+        self.badges.shas.retain(|(b, _)| *b != badge);
+        self.badges.kept.push(agentid::badgefile::Saved {
+            badge,
+            name: String::from(gone.name().as_str()),
+            sha,
+        });
+        self.save_badges();
     }
 
     /// Why agent `name`, as `offer` has it, may not be installed now.
@@ -255,6 +289,72 @@ impl Shell {
         }
         self.may_install_agent(&offer.manifest)
     }
+}
+
+/// The card's question: P1's reason first when the call was the model's
+/// pick or data chose it (ADR 0002 D6), then the call and what the agent
+/// may do in counts; the counts go to `show` when they do not fit.
+fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> String {
+    let why = match decision {
+        Some(d) if d.why == Why::TakenAs => Some(Why::Added),
+        Some(d) if d.tier != Tier::Run => Some(d.why),
+        _ => None,
+    };
+    let reason = why.map_or_else(String::new, |why| {
+        let reason = crate::agentcore::reason_of(why);
+        let mut first = reason.chars();
+        let up: String = first
+            .next()
+            .map(|c| c.to_ascii_uppercase())
+            .into_iter()
+            .collect();
+        format!("{up}{}: ", first.as_str())
+    });
+    let (rows, groups) = rows(manifest);
+    let actions = match (rows, groups) {
+        (1, 0) => String::from("1 action"),
+        (n, 0) => format!("{n} actions"),
+        (n, 1) => format!("{n} actions (1 whole group)"),
+        (n, g) => format!("{n} actions ({g} whole groups)"),
+    };
+    let net = match manifest.net {
+        None => "net none",
+        Some(_) => "net out",
+    };
+    let parts = [
+        actions,
+        format!("{} tokens a day", manifest.budgets.tokens_per_day),
+        format!("memory {}", memory(manifest.memory)),
+        String::from(net),
+    ];
+    // What does not fit goes to `show`, the net first: never the actions
+    // or the budget alone.
+    (2..=parts.len())
+        .rev()
+        .map(|n| {
+            format!(
+                "{reason}{call}? It acts while you are away: {}.",
+                parts[..n].join(", ")
+            )
+        })
+        .find(|q| q.len() <= termcore::menu::MAX_TEXT)
+        .unwrap_or_else(|| {
+            format!("{reason}{call}? It acts while you are away; show lists what it may do.")
+        })
+}
+
+/// The OS rows `manifest`'s actions hold, each once, and how many of its
+/// groups name no OS row: a package's, whose rows are not known yet.
+fn rows(manifest: &Manifest) -> (usize, usize) {
+    let held = agentabi::ROWS
+        .iter()
+        .filter(|row| manifest.actions.iter().any(|p| p.allows(row.name)))
+        .count();
+    let groups = manifest.actions.iter().filter(|p| {
+        matches!(p, kaiagent::Pattern::Group(_))
+            && !agentabi::ROWS.iter().any(|row| p.allows(row.name))
+    });
+    (held, groups.count())
 }
 
 /// `ok <name> sha256=<hex> place=<installed|image> may-run=<yes|no>` and the

@@ -20,6 +20,19 @@ fn installed() -> (Rc<FakeHost>, Shell) {
     (host, shell)
 }
 
+/// `pkg`'s manifest answer for `notes-agent` at `place`.
+fn holds(host: &FakeHost, place: &str) {
+    let text = format!(
+        "notes-agent sha256={} place={place} may-run=yes\n{}",
+        hex(&SHA),
+        manifest().format()
+    );
+    host.agent_pkg
+        .borrow_mut()
+        .retain(|(a, _)| a != "agent-manifest notes-agent");
+    answer(host, "agent-manifest notes-agent", Ok(&text));
+}
+
 /// Where in `host`'s requests `request` was first made.
 fn at(host: &FakeHost, request: &str) -> usize {
     let requests = requests(host);
@@ -126,6 +139,7 @@ fn a_remove_pkg_refuses_fails_closed_and_is_asked_again() {
         .borrow_mut()
         .retain(|(a, _)| a != "agent-remove notes-agent");
     answer(&host, "agent-remove notes-agent", Err("the disk is full"));
+    holds(&host, "installed");
     let removed = shell.eval("remove notes-agent");
     assert!(removed.text.contains("may still run"), "{removed:?}");
     assert!(shell.roster_mut().by_name("notes-agent").is_none());
@@ -253,4 +267,65 @@ fn a_failed_undo_of_a_remove_takes_its_new_badge_back() {
         host.agents_file.borrow().as_deref(),
         Some("kai-agents 1\nnext 7\n")
     );
+}
+
+/// r242's rule: a remove whose answer is lost is settled by asking pkg once;
+/// one pkg no longer holds was removed, and is not asked for again.
+#[test]
+fn a_remove_whose_answer_is_lost_is_settled_from_what_pkg_holds() {
+    let (host, mut shell) = installed();
+    host.agent_pkg
+        .borrow_mut()
+        .retain(|(a, _)| a != "agent-remove notes-agent");
+    answer(
+        &host,
+        "agent-remove notes-agent",
+        Err(super::fake_agents::SILENT),
+    );
+    holds(&host, "image");
+    let removed = shell.eval("remove notes-agent");
+    assert!(
+        removed.ok && !removed.text.contains("may still run"),
+        "{removed:?}"
+    );
+    shell.retry_badges();
+    let asks = requests(&host)
+        .iter()
+        .filter(|r| *r == "pkg agent-remove notes-agent")
+        .count();
+    assert_eq!(asks, 1, "settled: not asked again");
+}
+
+/// A remove asked again that pkg says it cannot make, since it no longer
+/// holds the agent, is done: not asked for again.
+#[test]
+fn a_retried_remove_ends_once_pkg_no_longer_holds_it() {
+    let (host, mut shell) = installed();
+    host.agent_pkg
+        .borrow_mut()
+        .retain(|(a, _)| a != "agent-remove notes-agent");
+    answer(&host, "agent-remove notes-agent", Err("the disk is full"));
+    holds(&host, "installed");
+    assert!(
+        shell
+            .eval("remove notes-agent")
+            .text
+            .contains("may still run")
+    );
+    host.agent_pkg
+        .borrow_mut()
+        .retain(|(a, _)| a != "agent-remove notes-agent");
+    answer(
+        &host,
+        "agent-remove notes-agent",
+        Err("notes-agent is not an installed agent"),
+    );
+    holds(&host, "image");
+    shell.retry_badges();
+    shell.retry_badges();
+    let asks = requests(&host)
+        .iter()
+        .filter(|r| *r == "pkg agent-remove notes-agent")
+        .count();
+    assert_eq!(asks, 2);
 }
