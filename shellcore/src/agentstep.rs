@@ -228,7 +228,7 @@ impl Shell {
         self.shown = shown;
         self.acting = None;
         self.stamp_entries(id, id, stamp.name());
-        match self.save_log_told(id) {
+        match self.save_log_told_from(id, self.log.last_id().max(id)) {
             // A step that ran is not told it was saved on a guess. An ask, a
             // refusal or an error says what it did already: its words stay.
             Some(why) if reply.ok && !reply.text.starts_with("asked ") => Reply::ok(format!(
