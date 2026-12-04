@@ -419,7 +419,7 @@ impl Shell {
         });
         match self.save_log_told(id) {
             Some(why) if reply.ok => Reply::err(format!(
-                "{}\n{}",
+                "{}; {}",
                 reply.text,
                 Shell::unlanded_note(id, &why)
             )),
@@ -585,7 +585,7 @@ impl Shell {
         });
         let text = words;
         if let Some(why) = self.save_log_told(entry) {
-            return Err(format!("{text}\n{}", Shell::unlanded_note(entry, &why)));
+            return Err(format!("{text}; {}", Shell::unlanded_note(entry, &why)));
         }
         Ok(text)
     }

@@ -289,7 +289,7 @@ impl Shell {
         });
         let text = words;
         if let Some(why) = self.save_log_told(id) {
-            return Err(format!("{text}\n{}", Shell::unlanded_note(id, &why)));
+            return Err(format!("{text}; {}", Shell::unlanded_note(id, &why)));
         }
         Ok(text)
     }
@@ -344,7 +344,7 @@ impl Shell {
         });
         let text = outcome;
         if let Some(why) = self.save_log_told(id) {
-            return Err(format!("{text}\n{}", Shell::unlanded_note(id, &why)));
+            return Err(format!("{text}; {}", Shell::unlanded_note(id, &why)));
         }
         Ok(text)
     }
@@ -389,7 +389,7 @@ impl Shell {
         });
         let text = format!("{name} keep-running {}{note}", word(on));
         if let Some(why) = self.save_log_told(id) {
-            return Err(format!("{text}\n{}", Shell::unlanded_note(id, &why)));
+            return Err(format!("{text}; {}", Shell::unlanded_note(id, &why)));
         }
         Ok(text)
     }
@@ -500,7 +500,7 @@ impl Shell {
         });
         let text = format!("{name} {row} {now}");
         if let Some(why) = self.save_log_told(id) {
-            return Err(format!("{text}\n{}", Shell::unlanded_note(id, &why)));
+            return Err(format!("{text}; {}", Shell::unlanded_note(id, &why)));
         }
         Ok(text)
     }

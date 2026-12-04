@@ -59,7 +59,7 @@ impl Shell {
         self.host
             .audit(&format!("request {id}: a send to {host} is held {ms} ms"));
         match self.save_log_told(id) {
-            Some(why) => Reply::err(format!("{line}\n{}", Shell::unlanded_note(id, &why))),
+            Some(why) => Reply::err(format!("{line}; {}", Shell::unlanded_note(id, &why))),
             None => Reply::ok(line),
         }
     }

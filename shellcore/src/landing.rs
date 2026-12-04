@@ -21,6 +21,9 @@ pub(crate) struct Landing {
     pub(crate) line: Option<String>,
     /// `fs` gave no answer to the last Commit: what the log write said.
     unknown: Option<String>,
+    /// The note of a line that ran ok but whose Commit got no answer, and
+    /// nothing else: for an agent's wait, which reads it as run, once.
+    unconfirmed: Option<String>,
     /// The note's own lines in the last reply, which the panel's history
     /// leaves out of what the line said.
     said_note: Vec<String>,
@@ -56,6 +59,7 @@ impl Shell {
         self.notices.extend(earlier);
         self.landing.lost.clear();
         self.landing.unknown = None;
+        self.landing.unconfirmed = None;
         self.landing.line = None;
         self.landing.said_note.clear();
         self.landing.was_ok = false;
@@ -68,9 +72,13 @@ impl Shell {
         // `fs` gave no answer to the Commit: what the line did is not known to
         // be saved, so it is not told "done" on a guess.
         if let Some(why) = self.landing.unknown.take() {
-            notes.push(format!(
+            let note = format!(
                 "its file changes may not have landed: fs gave no answer to the Commit ({why})"
-            ));
+            );
+            if notes.is_empty() && reply.ok {
+                self.landing.unconfirmed = Some(note.clone());
+            }
+            notes.push(note);
         }
         if notes.is_empty() {
             return reply;
@@ -138,6 +146,11 @@ impl Shell {
             true => Ok(()),
             false => Err(notes.join("; ")),
         }
+    }
+
+    /// The note of a line that ran ok but may not have landed, once.
+    pub(crate) fn take_unconfirmed(&mut self) -> Option<String> {
+        self.landing.unconfirmed.take()
     }
 
     /// What `fs` gave no answer to the last Commit, if it did not, once.

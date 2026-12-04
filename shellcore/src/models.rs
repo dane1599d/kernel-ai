@@ -94,7 +94,7 @@ impl Shell {
         let reply = self.model_use(id, &format!("models: {request}"), sha, decision, CLICK);
         if let Some(why) = self.save_log_told(id) {
             return Err(format!(
-                "{}\n{}",
+                "{}; {}",
                 reply.text,
                 Shell::unlanded_note(id, &why)
             ));

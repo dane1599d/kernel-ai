@@ -21,11 +21,29 @@ fn an_agents_step_whose_commit_got_no_answer_is_not_told_done() {
     let (host, mut shell, badge) = with_agent();
     host.commit_unknown.set(true);
     let wire = step(&mut shell, badge, CPUS);
-    assert!(wire.starts_with("err "), "{wire}");
-    assert!(wire.contains("may not have landed"), "{wire}");
+    // It ran: the note rides on the step's own line, which still says so.
+    assert!(wire.starts_with("ok run #"), "{wire}");
+    assert!(
+        wire.contains("; #") && wire.contains("may not have landed"),
+        "{wire}"
+    );
+    assert!(!wire.contains('\n'), "{wire}");
     says_unconfirmed(&shell);
     // The next step is its own.
-    assert!(step(&mut shell, badge, CPUS).starts_with("ok run #"));
+    assert_eq!(step(&mut shell, badge, CPUS).matches("landed").count(), 0);
+}
+
+#[test]
+fn an_asking_step_whose_commit_got_no_answer_still_reads_as_asked() {
+    let (host, mut shell, badge) = with_agent();
+    host.commit_unknown.set(true);
+    let wire = step(&mut shell, badge, super::agentstep::RR);
+    assert!(wire.starts_with("ok asked "), "{wire}");
+    assert!(matches!(
+        goalcore::reply::read(&wire),
+        goalcore::reply::Reply::Asked(_)
+    ));
+    assert!(shell.desk_ask_waiting(), "the card is still up");
 }
 
 #[test]
@@ -203,4 +221,34 @@ fn a_cmode_save_whose_commit_got_no_answer_is_not_told_done() {
     let said = shell.eval(":save demo");
     assert!(!said.ok, "{said:?}");
     told(&said.text, &shell);
+}
+
+#[test]
+fn an_asked_step_allowed_with_no_answer_to_its_commit_is_waited_as_ran_with_the_note() {
+    let host = FakeHost::new();
+    let mut shell = shell(&host);
+    let manifest = kaiagent::Manifest::parse(
+        "kai-app 1\nid files-agent\nabi 1.0\nagent 1\nclass background\n\
+         model tokens/day=50000 kv=1024 pool=64m\nactions fs_create\n\
+         memory none\nnet none\n",
+    )
+    .unwrap();
+    let badge = u64::from(shell.roster_mut().install(manifest).unwrap().badge());
+    host.one_action.set(true);
+    let create = r#"{"name":"fs_create","arguments":{"path":"a.txt","text":"x"}}"#;
+    let asked = step(&mut shell, badge, create);
+    assert!(asked.starts_with("ok asked "), "{asked}");
+    let card = shell.eval_console(termcore::menu::TAKE_CARD);
+    let menu = termcore::menu::Menu::decode(&card.to_wire()).expect("the agent's card");
+    let once = host.mint(menu.id, menu.call());
+    host.commit_unknown.set(true);
+    shell.eval_console(&format!("answer {} allow once={once}", menu.id));
+    let told = step(&mut shell, badge, &format!("wait {}", menu.id));
+    // It ran: told so, with the note on the line, not "did not land".
+    assert!(told.starts_with("ok ran #"), "{told}");
+    assert!(
+        told.contains("; its file changes may not have landed"),
+        "{told}"
+    );
+    assert!(!told.contains("did not land"), "{told}");
 }

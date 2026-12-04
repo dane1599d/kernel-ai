@@ -237,7 +237,7 @@ impl Shell {
         });
         let said = format!("Installed agent {name} (badge {badge}); it runs now.");
         Ok(match self.save_log_told(id) {
-            Some(why) => Reply::err(format!("{said}\n{}", Shell::unlanded_note(id, &why))),
+            Some(why) => Reply::err(format!("{said}; {}", Shell::unlanded_note(id, &why))),
             None => Reply::ok(said),
         })
     }

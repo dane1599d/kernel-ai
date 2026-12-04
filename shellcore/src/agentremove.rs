@@ -187,7 +187,7 @@ impl Shell {
         };
         let said = format!("Removed agent {name}: it is stopped at the door{stopped}{kept}{again}");
         match unknown {
-            Some(why) => Reply::err(format!("{said}\n{}", Shell::unlanded_note(id, &why))),
+            Some(why) => Reply::err(format!("{said}; {}", Shell::unlanded_note(id, &why))),
             None => Reply::ok(said),
         }
     }

@@ -196,7 +196,7 @@ impl Shell {
         });
         let said = format!("saved {entries} entries to /home/user/{path}; undo puts it back");
         match unknown {
-            Some(why) => Reply::err(format!("{said}\n{}", Shell::unlanded_note(id, &why))),
+            Some(why) => Reply::err(format!("{said}; {}", Shell::unlanded_note(id, &why))),
             None => Reply::ok(said),
         }
     }
