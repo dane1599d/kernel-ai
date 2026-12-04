@@ -614,8 +614,14 @@ impl Shell {
     /// And an agent's quota (F5): reverting an entry whose inverse lifts the
     /// quota or sets it above what the change left it at raises it, which
     /// only the card's Allow or the person's typed `undo` may do.
+    ///
+    /// And a packaged agent's (P4c-3, r250): bringing a removed one back, or
+    /// undoing an install that takes its memories for good.
     pub(crate) fn kai_undo_refusal(&self) -> Option<String> {
         let entry = self.log.get(self.log.undo_target()?)?;
+        if let Some(why) = self.agent_undo_refusal(entry) {
+            return Some(why);
+        }
         let raises = entry.changes.iter().find_map(|c| match &c.inverse {
             Some(Inverse::Quota { agent, tokens }) => {
                 let after = c.after.parse::<u32>().ok();
