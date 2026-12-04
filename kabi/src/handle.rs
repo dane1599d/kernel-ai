@@ -339,7 +339,7 @@ pub mod agent {
     pub const BUILTIN: [(&str, u64, &str); 4] = [
         ("kai", KAI, "shell"),
         ("goals", GOALS, "goals"),
-        ("index", INDEX, "index"),
+        ("index", INDEX, "search"),
         ("maint", MAINT, "maint"),
     ];
 
