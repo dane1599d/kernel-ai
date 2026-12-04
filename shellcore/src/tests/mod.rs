@@ -68,11 +68,13 @@ mod guard;
 mod log;
 mod logdisk;
 mod look;
+mod maintevents;
 mod maintreads;
 mod maintsteps;
 mod memory;
 mod memory_review;
 mod memory_settings;
+mod memprefs;
 mod models;
 mod models_window;
 mod more;
@@ -165,6 +167,8 @@ struct FakeHost {
     /// What the supervisor was told to keep running, and the saved list.
     kept: RefCell<Vec<(String, bool)>>,
     keep_file: RefCell<Option<String>>,
+    /// `/system/state/memprefs`: Settings' memory-proposals switch.
+    pub(crate) memprefs_file: RefCell<Option<String>>,
     /// `/system/state/quotas` (F5), and whether writing it fails.
     pub(crate) quotas_file: RefCell<Option<String>>,
     pub(crate) quotas_write_fails: Cell<bool>,
@@ -325,6 +329,8 @@ struct FakeHost {
     log_fails: Cell<u32>,
     /// The next log write's Commit of the open action is refused.
     commit_refused: Cell<bool>,
+    /// The next log write's Commit of the open action gets no answer.
+    commit_unknown: Cell<bool>,
     /// The shell's own ledger of its open action, as `Files` keeps it, so a
     /// rollback or a drop reaches `log_write` as it does there.
     ledger: Cell<crate::ledger::Ledger>,
@@ -476,6 +482,7 @@ impl FakeHost {
             audit: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
             keep_file: RefCell::new(None),
+            memprefs_file: RefCell::new(None),
             quotas_file: RefCell::new(None),
             quotas_write_fails: Cell::new(false),
             quotas_read_fails: Cell::new(false),
@@ -575,6 +582,7 @@ impl FakeHost {
             previews: RefCell::new(Vec::new()),
             log_fails: Cell::new(0),
             commit_refused: Cell::new(false),
+            commit_unknown: Cell::new(false),
             ledger: Cell::default(),
             fs_drop: Cell::new(0),
         })

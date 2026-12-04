@@ -72,6 +72,7 @@ mod landing;
 pub mod ledger;
 mod maintstep;
 mod memask;
+pub mod memprefs;
 pub use memstore::HIGH_WATER;
 mod membind;
 mod memrows;
@@ -289,6 +290,8 @@ pub struct Shell {
     profiles: profiles::Profiles,
     /// The apps kept running, never napped (`/system/state/keep`).
     keep: Vec<String>,
+    /// Whether the model may propose memories (`crate::memprefs`).
+    memory_proposals: bool,
     /// Saved kept apps the supervisor could not reach yet at boot (an app not
     /// serving yet), and when to try them again and when to give up.
     keep_waiting: settings::KeepWaiting,
@@ -484,6 +487,7 @@ impl Shell {
             instructions_removed: Vec::new(),
             profiles: profiles::Profiles::default(),
             keep: Vec::new(),
+            memory_proposals: true,
             keep_waiting: settings::KeepWaiting::default(),
             fired_profiles: Vec::new(),
             app_built: None,
@@ -552,6 +556,7 @@ impl Shell {
         .with_saved_rules()
         .with_saved_standing()
         .with_saved_keep()
+        .with_saved_memprefs()
         .with_saved_withheld()
         .with_saved_badges()
     }

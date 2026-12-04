@@ -90,7 +90,10 @@ fn a_batch_torn_before_its_commit_is_indexed_again() {
             .files()
             .all(|f| !f.path.ends_with("flight.txt"))
     );
-    assert_eq!(search.query(&ask("flight"), 0, &mut everything()), "ok 0");
+    assert_eq!(
+        search.query(&ask("flight"), 0, &mut everything()),
+        "ok 0 keyword-only"
+    );
     search.walk(0).unwrap();
     assert_eq!(search.index().generation, 3);
     let reply = search.query(&ask("flight"), 0, &mut everything());
@@ -222,7 +225,10 @@ fn a_hit_the_callers_dir_refuses_is_never_returned() {
     assert_eq!(paths(&reply), ["/home/user/notes/trip.txt"]);
     assert!(!reply.contains("private"), "{reply}");
     let mut nothing = Dir(vec![]);
-    assert_eq!(search.query(&ask("lisbon"), 0, &mut nothing), "ok 0");
+    assert_eq!(
+        search.query(&ask("lisbon"), 0, &mut nothing),
+        "ok 0 keyword-only"
+    );
 }
 
 #[test]
@@ -250,7 +256,10 @@ fn a_file_deleted_renamed_or_replaced_follows_in_the_index() {
     assert_eq!(paths(&reply), ["/home/user/travel/trip.txt"]);
     let reply = search.query(&ask("agenda"), 0, &mut everything());
     assert_eq!(paths(&reply), ["/home/user/notes/trip.txt"]);
-    assert_eq!(search.query(&ask("soup"), 0, &mut everything()), "ok 0");
+    assert_eq!(
+        search.query(&ask("soup"), 0, &mut everything()),
+        "ok 0 keyword-only"
+    );
     // What it holds reads back from its file.
     let disk = search.store().clone();
     let index = search.index().clone();
@@ -333,4 +342,154 @@ fn files_the_caller_may_not_read_are_not_ranked_at_all() {
             .map(|l| l.split(' ').nth(1).map(String::from))
     };
     assert_eq!(score(&seen), score(&reference), "{seen}\n{reference}");
+}
+
+/// A lease refused or taken back partway holds back the files still to embed:
+/// no chunk goes in without its vector. Once llm gives leases again, the next
+/// walk indexes the rest, every chunk with its vector.
+#[test]
+fn a_walk_held_back_by_the_lease_keeps_no_chunk_without_its_vector() {
+    let model = Model::topics();
+    let lease = model.lease.clone();
+    lease.set(1);
+    let (mut search, _) = open(trip(), Disk::default(), model);
+    let Walked::HeldBack { generation } = search.walk(0).unwrap() else {
+        panic!("held back");
+    };
+    // The one file leased its vectors went in; the other waits, with the mark
+    // below it.
+    assert_eq!(search.index().files().count(), 1);
+    assert!(generation < 2, "{generation}");
+    lease.set(u32::MAX);
+    assert!(matches!(
+        search.walk(1).unwrap(),
+        Walked::Indexed { files: 1.., .. }
+    ));
+    assert_eq!(search.index().files().count(), 2);
+    let chunks: Vec<_> = search.index().files().flat_map(|f| &f.chunks).collect();
+    assert!(chunks.len() >= 2);
+    assert!(chunks.iter().all(|c| c.vector.is_some()));
+}
+
+/// A file trashed while llm refuses the lease still leaves the index at once:
+/// a removal needs no vector. The file edited in the same walk keeps its old
+/// entry, with the mark below its change, until a walk is leased again; and
+/// while the lease is refused, status and query replies say keyword-only.
+#[test]
+fn a_trash_lands_under_a_refused_lease_and_the_edit_waits_for_one() {
+    let model = Model::topics();
+    let lease = model.lease.clone();
+    let (mut search, _) = open(trip(), Disk::default(), model);
+    search.walk(0).unwrap();
+    assert_eq!(search.index().files().count(), 2);
+    search.files_mut().delete("/home/user/notes/soup.txt");
+    search.files_mut().write(
+        "/home/user/notes/trip.txt",
+        "the ferry to porto, a trip by the bank",
+    );
+    lease.set(0);
+    let Walked::HeldBack { generation } = search.walk(1).unwrap() else {
+        panic!("held back");
+    };
+    let held: Vec<&str> = search.index().files().map(|f| f.path.as_str()).collect();
+    assert_eq!(held, ["/home/user/notes/trip.txt"], "the trash landed");
+    assert!(generation < search.files_mut().generation, "{generation}");
+    assert!(
+        search.status().ends_with(" model held-back"),
+        "{}",
+        search.status()
+    );
+    let reply = search.query(&ask("lisbon hotel"), 1, &mut everything());
+    assert!(reply.starts_with("ok 1 keyword-only\n"), "{reply}");
+    assert_eq!(paths(&reply), ["/home/user/notes/trip.txt"]);
+    assert!(paths(&search.query(&ask("ferry porto"), 1, &mut everything())).is_empty());
+    lease.set(u32::MAX);
+    assert!(matches!(
+        search.walk(2).unwrap(),
+        Walked::Indexed { files: 1, .. }
+    ));
+    let reply = search.query(&ask("ferry porto"), 2, &mut everything());
+    assert!(reply.starts_with("ok 1\n"), "{reply}");
+    assert!(search.status().ends_with(" model mapped"));
+    let chunks: Vec<_> = search.index().files().flat_map(|f| &f.chunks).collect();
+    assert!(chunks.iter().all(|c| c.vector.is_some()));
+}
+
+/// With no embedder on the disk, status and every reply say search is by
+/// keyword alone; once the embedder comes, the keyword-only index is rebuilt,
+/// never read, and status names the embedder.
+#[test]
+fn status_and_replies_say_keyword_only_until_the_embedder_comes() {
+    let (mut keyword, _) = open(trip(), Disk::default(), Model::keyword());
+    assert_eq!(
+        keyword.status(),
+        "ok keyword-only files 0 chunks 0 generation 0 model none"
+    );
+    keyword.walk(0).unwrap();
+    assert!(keyword.keyword_only());
+    let status = keyword.status();
+    assert!(
+        status.starts_with("ok keyword-only files 2 chunks "),
+        "{status}"
+    );
+    assert!(status.ends_with(" model none"), "{status}");
+    let reply = keyword.query(&ask("hotel"), 0, &mut everything());
+    assert!(reply.starts_with("ok 1 keyword-only\n"), "{reply}");
+    let words_only = keyword.store().clone();
+    let (mut search, opened) = open(trip(), words_only, Model::topics());
+    assert_eq!(opened, Opened::Rebuilt(Refused::Embedder));
+    assert_eq!(
+        search.status(),
+        "ok embedder topics-test files 0 chunks 0 generation 0 model unmapped"
+    );
+    search.walk(0).unwrap();
+    assert!(search.status().ends_with(" model mapped"));
+    let reply = search.query(&ask("hotel"), 0, &mut everything());
+    assert!(reply.starts_with("ok 1\n"), "{reply}");
+}
+
+/// A file trashed straight from the home folder changes only the home folder,
+/// whose row carries its path: the file leaves the index at the next walk.
+#[test]
+fn a_file_trashed_straight_from_home_leaves_the_index() {
+    let mut home = trip();
+    home.write("/home/user/lighthouse.txt", "the lighthouse keeper's log");
+    let (mut search, _) = open(home, Disk::default(), Model::keyword());
+    search.walk(0).unwrap();
+    assert_eq!(search.index().files().count(), 3);
+    search.files_mut().delete("/home/user/lighthouse.txt");
+    assert!(matches!(
+        search.walk(1).unwrap(),
+        Walked::Indexed { removed: 1, .. }
+    ));
+    assert!(paths(&search.query(&ask("lighthouse"), 1, &mut everything())).is_empty());
+    assert_eq!(search.index().files().count(), 2);
+}
+
+/// `fs`'s generation counts the agent's own appends to the index: a walk that
+/// finds nothing to record moves its mark on without writing, so an idle home
+/// folder costs no write at all.
+#[test]
+fn a_walk_with_nothing_to_record_writes_nothing() {
+    let (mut search, _) = open(trip(), Disk::default(), Model::keyword());
+    search.walk(0).unwrap();
+    let appends = search.store().appends;
+    for round in 1..5 {
+        // The agent's own last append, seen by `changes(since)` with no rows.
+        search.files_mut().generation += 1;
+        let now = search.files_mut().generation;
+        search.walk(round).unwrap();
+        assert_eq!(search.index().generation, now);
+    }
+    assert_eq!(search.store().appends, appends, "no mark-only appends");
+    // The next real change writes the mark with its records.
+    search
+        .files_mut()
+        .write("/home/user/notes/flight.txt", "the flight to lisbon");
+    search.walk(9).unwrap();
+    assert_eq!(search.store().appends, appends + 1);
+    let disk = search.store().clone();
+    let home = core::mem::take(search.files_mut());
+    let (again, _) = open(home, disk, Model::keyword());
+    assert_eq!(again.index().generation, search.index().generation);
 }

@@ -665,3 +665,46 @@ fn the_last_of_three_hundred_memories_is_on_a_page_inside_the_window() {
     assert!(f.a11y.iter().any(|n| n.name == "300: memory number 300"));
     assert!(!tree.iter().any(|e| e.id == MEMORY_NEXT));
 }
+
+/// The memories page's last control is the switch for Kai's memory
+/// proposals: it shows the saved state, and turning it asks the system for
+/// the change only when it is one.
+#[test]
+fn the_memory_proposals_switch_shows_and_turns_the_setting() {
+    use comp_settings::files::Memory;
+    use comp_settings_ui::MEMORY_PROPOSALS;
+    let at = Page::ALL.iter().position(|p| *p == Page::Memories).unwrap();
+    for on in [true, false] {
+        let s = Settings {
+            memory: Memory { proposals: on },
+            ..settings()
+        };
+        let mut view = View::page(at);
+        let tree = build(&s, &mut view);
+        let last = tree.last().unwrap();
+        assert_eq!(last.id, MEMORY_PROPOSALS);
+        assert!(
+            matches!(&last.widget, Widget::Toggle { on: shown, .. } if *shown == on),
+            "{:?}",
+            last.widget
+        );
+        assert_eq!(
+            on_ui(
+                &s,
+                &mut view,
+                &UiEvent::Changed(MEMORY_PROPOSALS, Value::On(!on))
+            )
+            .1,
+            Some(Intent::MemoryProposals(!on))
+        );
+        assert_eq!(
+            on_ui(
+                &s,
+                &mut view,
+                &UiEvent::Changed(MEMORY_PROPOSALS, Value::On(on))
+            )
+            .1,
+            None
+        );
+    }
+}

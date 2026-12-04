@@ -11,7 +11,7 @@
 //! | `about` | `<key>: <value>` lines for `version`, `commit`, `licence`, `source` and `notices` |
 //! | `profiles` | one name a line, the one in use marked `* ` |
 //! | `apps` | the names of the apps that can nap, one a line |
-//! | `file appearance`, `file apps`, `file updates` | the settings file's bytes |
+//! | `file appearance`, `file apps`, `file updates`, `file memory` | the settings file's bytes |
 //! | `net`, `net <from>` | one line a network grant: `#<n> <app> <host> <session or always>`, and `more <n>` as `rules` |
 //! | `memories`, `memories <from>` | one line a memory: `<n> <words>`, the words printable ASCII as the shell's cards show them, and `more <n>` as `rules` |
 
@@ -19,7 +19,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use comp_settings::access;
-use comp_settings::files::{Appearance, Apps, Updates};
+use comp_settings::files::{Appearance, Apps, Memory, Updates};
 use comp_settings::{MemoryLine, NetLine, RuleLine, RuleRef, Settings};
 use comp_settings_ui::clock;
 
@@ -64,7 +64,9 @@ pub fn split_more(answer: &[u8]) -> Option<(&[u8], usize)> {
     Some((&answer[..at.saturating_sub(1)], n))
 }
 
-/// The reads the window makes when the app starts.
+/// The reads the window makes: those it makes when the app starts
+/// ([`Read::ALL`]), and `file memory`, which follows each read of the
+/// memories, so the start's reads stay within half the host's queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Read {
     Rules,
@@ -77,6 +79,7 @@ pub enum Read {
     FileUpdates,
     Net,
     Memories,
+    FileMemory,
 }
 
 impl Read {
@@ -107,6 +110,7 @@ impl Read {
             Read::FileUpdates => "file updates",
             Read::Net => "net",
             Read::Memories => "memories",
+            Read::FileMemory => "file memory",
         }
     }
 
@@ -121,6 +125,7 @@ impl Read {
             Read::FileAppearance => settings.appearance = Appearance::decode(answer),
             Read::FileApps => settings.apps = Apps::decode(answer),
             Read::FileUpdates => settings.updates = Updates::decode(answer),
+            Read::FileMemory => settings.memory = Memory::decode(answer),
             _ => {
                 let text = core::str::from_utf8(answer)
                     .map_err(|_| String::from("the answer is not text"))?;
@@ -179,11 +184,19 @@ impl Read {
             Read::Net => format!("net {} grants", settings.net.len()),
             // How many, never their words.
             Read::Memories => format!("memories {}", settings.memories.len()),
+            Read::FileMemory => format!("memory proposals {}", on_off(settings.memory.proposals)),
             Read::FileUpdates => match settings.updates.restart_window {
                 Some((start, end)) => format!("restart window {}-{}", clock(start), clock(end)),
                 None => String::from("restart window off"),
             },
         }
+    }
+}
+
+fn on_off(on: bool) -> &'static str {
+    match on {
+        true => "on",
+        false => "off",
     }
 }
 
@@ -381,6 +394,16 @@ mod tests {
         let mut s = Settings::default();
         read.apply(&mut s, text.as_bytes()).unwrap();
         s
+    }
+
+    #[test]
+    fn file_memory_is_the_proposals_switch_and_a_read() {
+        assert_eq!(classify(Read::FileMemory.request()), Ok(Kind::Read));
+        let off = read(Read::FileMemory, "kai-memprefs 1\nproposals off\n");
+        assert!(!off.memory.proposals);
+        assert_eq!(Read::FileMemory.summary(&off, 0), "memory proposals off");
+        let on = read(Read::FileMemory, "");
+        assert_eq!(Read::FileMemory.summary(&on, 0), "memory proposals on");
     }
 
     #[test]

@@ -349,6 +349,7 @@ fn only_the_person_gets_the_persons_commands() {
         "ask what is up",
         "script x",
         "health",
+        "status",
         "warm",
     ];
     for badge in [GOALS, INDEX, 4, 99] {
@@ -386,6 +387,7 @@ fn a_running_job_stops_only_for_the_person_or_its_own_stop() {
     assert_eq!(answer(GOALS, "agent-take x"), WhileJob::Answer);
     // The Monitor's health, the panel's warm, and what an agent may not send.
     assert_eq!(answer(NO_AGENT, "health"), WhileJob::Answer);
+    assert_eq!(answer(KAI, "status"), WhileJob::Answer);
     assert_eq!(answer(KAI, "warm"), WhileJob::Answer);
     assert_eq!(answer(GOALS, "act {}"), WhileJob::Answer);
     // No other agent stops it, with any agent-* word, known or not.

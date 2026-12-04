@@ -309,6 +309,8 @@ fn every_change_takes_its_own_arguments_and_nothing_looser() {
         "memory-edit 3 I use imperial units",
         "memory-forget 3",
         "memory-forget-all",
+        "memory-proposals on",
+        "memory-proposals off",
     ];
     for text in changes {
         assert_eq!(classify(text), Ok(Kind::Change), "{text}");
@@ -424,8 +426,11 @@ fn too_many_requests_before_comphost_takes_them_is_a_fault() {
     let fault = app.health().expect_err("one more traps");
     assert!(fault.detail.contains("waiting"), "{}", fault.detail);
     assert_eq!(app.take_settings().len(), MAX_QUEUED);
-    // The start's reads leave room for more.
-    assert!(READS.len() * 2 <= MAX_QUEUED);
+    // The start's reads leave room for more. `file memory` is not one of
+    // them: Settings asks it after the memories' answer (the window's
+    // `tests/guest.rs` counts what it asks at start).
+    let at_start = READS.iter().filter(|r| **r != "file memory").count();
+    assert!(at_start * 2 <= MAX_QUEUED);
 }
 
 #[test]
@@ -530,6 +535,13 @@ fn memories_list_and_the_memory_rows_take_a_number_and_words() {
         long.as_str(),
         "memory-forget-all ",
         "memory-forget-all 1",
+        "memory-proposals",
+        "memory-proposals ",
+        "memory-proposals maybe",
+        "memory-proposals on ",
+        "memory-proposals ON",
+        "memory-proposals off notes",
+        "file memory ",
         "memories everything",
     ] {
         assert!(classify(bad).is_err(), "{bad:?}");

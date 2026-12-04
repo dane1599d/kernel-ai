@@ -54,6 +54,10 @@ pub(super) fn run(
         // end there is (warming, ready, failed, remote or none), never "ready"
         // for one that cannot run, so `updated`'s trial judges the real model.
         let mut response = vec![];
+        // `status` is the model's state as it is when the lease begins: nothing is
+        // asked of a server for it.
+        let status_now = crate::status::reply(backends);
+        let status_reply = || status_now.clone();
         let mut health_now = || {
             response.resize(http::MAX_RESPONSE, 0);
             let reply = match health(backends, &mut response) {
@@ -67,6 +71,7 @@ pub(super) fn run(
             ticket,
             owner,
             health: &mut health_now,
+            status: &status_reply,
             warm: WARM,
         };
         loop {

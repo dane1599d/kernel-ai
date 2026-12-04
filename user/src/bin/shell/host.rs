@@ -416,10 +416,10 @@ impl Host for System {
         ask_supervisor_up_to(supervise::RECORDS, kabi::MAX_MESSAGE)
     }
 
-    fn model_health(&self) -> Result<String, String> {
+    fn model_status(&self) -> Result<String, String> {
         let mut reply = vec![0u8; kabi::MAX_MESSAGE];
-        let len = sys::call_route(llm(), b"health", &mut reply, MODEL_HEALTH_MS)
-            .map_err(|error| format!("llm did not answer health: {error:?}"))?;
+        let len = sys::call_route(llm(), b"status", &mut reply, MODEL_STATUS_MS)
+            .map_err(|error| format!("llm did not answer status: {error:?}"))?;
         Ok(String::from_utf8_lossy(&reply[..len.min(reply.len())]).into_owned())
     }
 
@@ -492,6 +492,19 @@ impl Host for System {
             false => self
                 .state
                 .write(files::KEEP, text, self.files.next_action()),
+        }
+    }
+
+    fn memprefs_read(&self) -> Result<Option<String>, String> {
+        self.state.read(files::MEMPREFS)
+    }
+
+    fn memprefs_write(&self, text: &str) -> Result<(), String> {
+        match self.files.is_open() {
+            true => self.state.write_in(files::MEMPREFS, text),
+            false => self
+                .state
+                .write(files::MEMPREFS, text, self.files.next_action()),
         }
     }
 

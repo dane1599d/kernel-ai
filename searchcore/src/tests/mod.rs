@@ -2,6 +2,7 @@
 //! an index file that a crash can tear, a model that counts its mappings, and a
 //! caller's `Dir` that reads only some folders.
 
+mod leased;
 mod moves;
 mod text;
 mod walk;
@@ -310,6 +311,21 @@ pub fn topics_id() -> EmbedderId {
 /// The model, mapped: it says when it is unmapped.
 pub struct Topics {
     live: Rc<Cell<i32>>,
+    /// Texts its lease lets it embed before it is held back.
+    lease: Rc<Cell<u32>>,
+    held_back: bool,
+}
+
+impl Topics {
+    fn leased(&mut self, text: &str, out: &mut [f32]) -> Result<(), EmbedError> {
+        if self.held_back || self.lease.get() == 0 {
+            self.held_back = true;
+            return Err(EmbedError::HeldBack);
+        }
+        self.lease.set(self.lease.get() - 1);
+        topics(text, out);
+        Ok(())
+    }
 }
 
 impl Drop for Topics {
@@ -334,13 +350,19 @@ impl Embedder for Topics {
     }
 
     fn embed_document(&mut self, text: &str, out: &mut [f32]) -> Result<(), EmbedError> {
-        topics(text, out);
-        Ok(())
+        self.leased(text, out)
     }
 
     fn embed_query(&mut self, text: &str, out: &mut [f32]) -> Result<(), EmbedError> {
-        topics(text, out);
-        Ok(())
+        self.leased(text, out)
+    }
+
+    fn held_back(&self) -> bool {
+        self.held_back
+    }
+
+    fn resume(&mut self) {
+        self.held_back = false;
     }
 }
 
@@ -350,6 +372,8 @@ pub struct Model {
     pub room: bool,
     pub loads: Rc<Cell<u32>>,
     pub live: Rc<Cell<i32>>,
+    /// Texts the model's lease lets it embed, shared with the model mapped.
+    pub lease: Rc<Cell<u32>>,
 }
 
 impl Model {
@@ -366,6 +390,7 @@ impl Model {
             room: true,
             loads: Rc::default(),
             live: Rc::default(),
+            lease: Rc::new(Cell::new(u32::MAX)),
         }
     }
 }
@@ -384,6 +409,8 @@ impl Models for Model {
         self.live.set(self.live.get() + 1);
         Ok(Box::new(Topics {
             live: self.live.clone(),
+            lease: self.lease.clone(),
+            held_back: false,
         }))
     }
 }
@@ -412,7 +439,9 @@ pub fn open(home: Home, disk: Disk, model: Model) -> (Service, crate::Opened) {
 /// The paths a reply names, best first.
 pub fn paths(reply: &str) -> Vec<String> {
     match crate::text::Reply::parse(reply) {
-        Some(crate::text::Reply::Hits(hits)) => hits.into_iter().map(|hit| hit.path).collect(),
+        Some(crate::text::Reply::Hits(hits) | crate::text::Reply::Keyword(hits)) => {
+            hits.into_iter().map(|hit| hit.path).collect()
+        }
         other => panic!("{reply:?} read as {other:?}"),
     }
 }

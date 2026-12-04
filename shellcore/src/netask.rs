@@ -617,6 +617,9 @@ impl Shell {
     ///
     /// And a packaged agent's (P4c-3, r250): bringing a removed one back, or
     /// undoing an install that takes its memories for good.
+    ///
+    /// And Settings' memory-proposals switch (`crate::memprefs`): reverting an
+    /// entry whose inverse turns proposals on is the person's, never Kai's.
     pub(crate) fn kai_undo_refusal(&self) -> Option<String> {
         let entry = self.log.get(self.log.undo_target()?)?;
         if let Some(why) = self.agent_undo_refusal(entry) {
@@ -637,6 +640,16 @@ impl Shell {
         if let Some(agent) = raises {
             return Some(format!(
                 "#{} would raise {agent}'s quota, which only you may undo: type `undo`, or set it with its card",
+                entry.id
+            ));
+        }
+        if entry
+            .changes
+            .iter()
+            .any(|c| matches!(c.inverse, Some(Inverse::MemoryProposals { on: true })))
+        {
+            return Some(format!(
+                "#{} would turn memory proposals back on, which only you may undo: type `undo`, or turn them on in Settings",
                 entry.id
             ));
         }

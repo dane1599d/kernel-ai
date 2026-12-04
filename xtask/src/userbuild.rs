@@ -33,7 +33,8 @@ const USER_PROGRAMS: &[&str] = &[
 /// renderer (`gfx2d`) works in floats (ADR 0005 §1); `cc`, whose wasmi runs the
 /// compiler and the `c>` sessions (ADR 0012 D2); `pkg`, a TLS client (plan
 /// p5-networking §4, item 3: AES-NI and the vector paths run only here); and the
-/// tests that check the kernel keeps vector state apart.
+/// tests that check the kernel keeps vector state apart; and `search`, whose
+/// embedder runs on `infer`.
 const USER_FLOAT_PROGRAMS: &[&str] = &[
     "llm",
     "desktop",
@@ -49,6 +50,7 @@ const USER_FLOAT_PROGRAMS: &[&str] = &[
     "httpscheck",
     "fetch",
     "dlcheck",
+    "search",
 ];
 /// The view guest `appbench` embeds, built first.
 const APPBENCH_GUEST: &str = "comp-viewbench";

@@ -56,7 +56,10 @@ fn a_trashed_folder_takes_its_files_out_of_the_index() {
     );
     let reply = search.query(&ask("lisbon"), 0, &mut everything());
     assert_eq!(paths(&reply), ["/home/user/travel/plan.txt"]);
-    assert_eq!(search.query(&ask("soup"), 0, &mut everything()), "ok 0");
+    assert_eq!(
+        search.query(&ask("soup"), 0, &mut everything()),
+        "ok 0 keyword-only"
+    );
 }
 
 /// A folder moved into one the person excluded takes its files out of the index,
@@ -133,7 +136,10 @@ fn a_read_that_fails_keeps_the_entry_and_is_tried_again() {
     );
     let reply = search.query(&ask("porto"), 0, &mut everything());
     assert_eq!(paths(&reply), ["/home/user/notes/trip.txt"]);
-    assert_eq!(search.query(&ask("lisbon"), 0, &mut everything()), "ok 0");
+    assert_eq!(
+        search.query(&ask("lisbon"), 0, &mut everything()),
+        "ok 0 keyword-only"
+    );
 }
 
 /// The fix check's first HIGH: a folder moved with one of its files also changed
@@ -196,7 +202,10 @@ fn a_file_that_never_reads_is_given_up_and_the_mark_passes_it() {
     };
     assert_eq!(gave_up, ["/home/user/notes/trip.txt"]);
     assert_eq!(generation, 4, "the mark passed it");
-    assert_eq!(search.query(&ask("lisbon"), 0, &mut everything()), "ok 0");
+    assert_eq!(
+        search.query(&ask("lisbon"), 0, &mut everything()),
+        "ok 0 keyword-only"
+    );
     let reads = search.files_mut().reads;
     search.walk(0).unwrap();
     assert_eq!(
@@ -285,7 +294,10 @@ fn a_fall_back_that_undoes_commits_takes_the_index_back_with_it() {
     assert_eq!(search.index().generation, 2, "the mark went back with fs");
     let reply = search.query(&ask("lisbon"), 0, &mut everything());
     assert_eq!(paths(&reply), ["/home/user/notes/trip.txt"], "undone back");
-    assert_eq!(search.query(&ask("porto"), 0, &mut everything()), "ok 0");
+    assert_eq!(
+        search.query(&ask("porto"), 0, &mut everything()),
+        "ok 0 keyword-only"
+    );
     let reply = search.query(&ask("bread"), 0, &mut everything());
     assert!(!reply.contains("bread.txt"), "{reply}");
     // A change after the fall back, at generation 3, below the old mark of 4.
@@ -322,5 +334,8 @@ fn a_file_rewritten_at_a_reused_generation_is_read_again() {
     search.walk(0).unwrap();
     let found = search.query(&ask("madrid"), 0, &mut everything());
     assert_eq!(paths(&found), ["/home/user/notes/trip.txt"]);
-    assert_eq!(search.query(&ask("porto"), 0, &mut everything()), "ok 0");
+    assert_eq!(
+        search.query(&ask("porto"), 0, &mut everything()),
+        "ok 0 keyword-only"
+    );
 }

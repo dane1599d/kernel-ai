@@ -2455,7 +2455,10 @@ name = "searchcore"
 version = "0.1.0-dev"
 dependencies = [
  "fsproto",
+ "infer",
+ "quant",
  "semindex",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -3041,6 +3044,8 @@ dependencies = [
  "quant",
  "rustls",
  "sched",
+ "searchcore",
+ "semindex",
  "serde_json",
  "sha2 0.11.1",
  "shellcore",

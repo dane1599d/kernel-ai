@@ -451,9 +451,10 @@ pub trait Host {
     fn service_health(&self) -> Result<String, String> {
         Err(String::from("the services' records cannot be read here"))
     }
-    /// llm's `health` reply, for the `maint` agent, which may not ask llm itself.
-    /// An error when llm does not answer in a moment (it is loading or busy).
-    fn model_health(&self) -> Result<String, String> {
+    /// llm's `status` reply (`ok status state=<word> tps10=<n>`: the model's state
+    /// and nothing else, asked of no server), for the `maint` agent, which may not
+    /// ask llm itself. An error when llm does not answer in a moment.
+    fn model_status(&self) -> Result<String, String> {
         Err(String::from("the model's health cannot be read here"))
     }
     /// Revokes a standing rule's grant node, through the `Grant` handle the
@@ -572,6 +573,15 @@ pub trait Host {
     /// Writes the whole standing-instruction store, after one changes.
     fn standing_write(&self, _text: &str) -> Result<(), String> {
         Ok(())
+    }
+    /// The memory settings as `/system/state/memprefs` holds them
+    /// (`kai-memprefs 1`, ADR 0013 question 5): `None` with no file, and why
+    /// not when it could not be read.
+    fn memprefs_read(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn memprefs_write(&self, _text: &str) -> Result<(), String> {
+        Err(String::from("there is no /system/state here"))
     }
     /// The person's memories on the `memory` volume (ADR 0013 §3): each
     /// `m<id>-<v>` file in its root with its text, a one-record `kai-memory 1`

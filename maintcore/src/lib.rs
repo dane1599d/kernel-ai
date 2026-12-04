@@ -14,8 +14,8 @@
 //! ([`Watch::load`]) and the local model's state from `health` ([`Watch::model`]),
 //! each proposed once an hour at most when it stays bad. Both are summaries the
 //! shell makes; nothing in them names a protected service.
-//! [`Signal::Fault`], a fault a service reported, has no feed yet (the `S`
-//! records come later), and only the tests send it.
+//! [`Signal::Fault`], a fault a service reported, comes from the action log's
+//! system events (`S` records) whose owner is a service `maint` can see listed.
 //!
 //! The names come from the supervisor's records, not from a model or a file, but
 //! they are held to a service name's shape all the same, and what is kept is

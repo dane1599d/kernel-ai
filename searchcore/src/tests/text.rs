@@ -61,6 +61,8 @@ fn replies() -> Vec<Reply> {
                 .map(|n| hit(&format!("/home/user/{n}"), 500))
                 .collect(),
         ),
+        Reply::Keyword(vec![]),
+        Reply::Keyword(vec![hit("/home/user/notes/trip.txt", 250)]),
         Reply::Err("the folder is not under /home/user".to_string()),
     ]
 }

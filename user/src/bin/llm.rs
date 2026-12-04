@@ -36,6 +36,8 @@ mod modelid;
 mod remote;
 #[path = "llm/speed.rs"]
 mod speed;
+#[path = "llm/status.rs"]
+mod status;
 #[path = "llm/workers.rs"]
 mod workers;
 
@@ -49,7 +51,6 @@ use kabi::model::Fnv1a;
 use llmproto::act::{ActError, ActRequest, History, history};
 use llmproto::chat::Completion;
 use llmproto::chat::{self, NO_MODEL};
-use llmproto::health::{State, Status};
 use llmproto::query::{self, QueryRequest};
 use llmproto::script::{self, AnswerError, Lang, ScriptRequest};
 use llmproto::text::printable;
@@ -390,6 +391,8 @@ fn main() -> i32 {
                 true => String::from("ok no"),
                 false => String::from("ok yes"),
             },
+            // `status`: the model's state and speed, asked of nobody (`status.rs`).
+            Some("status") => status::reply(&backends),
             _ => match handle(&mut backends, text, &mut response) {
                 Ok(text) => format!("ok {text}"),
                 Err(error) => format!("err {}", script::error_line(&error, MAX_ERROR_CHARS)),
@@ -764,19 +767,7 @@ fn query(backends: &mut Backends, text: &str, response: &mut [u8]) -> Result<Str
 /// Monitor app, and for `updated`'s model trial, even when the server's health
 /// failed beside a local model (`llmproto::health::reply`).
 fn health(backends: &mut Backends, response: &mut [u8]) -> Result<String, String> {
-    let status = Status {
-        state: match (&backends.local, &backends.server) {
-            (Some(Ok(_)), _) if backends.warming => State::Warming,
-            (Some(Ok(_)), _) => State::Ready,
-            (Some(Err(_)), _) => State::Failed,
-            (None, Some(_)) => State::Remote,
-            (None, None) => State::NoModel,
-        },
-        tps10: match &backends.local {
-            Some(Ok(local)) => local.tps10(),
-            _ => 0,
-        },
-    };
+    let status = status::of(backends);
     let mut local: Vec<String> = Vec::new();
     if let Some(model) = &mut backends.model {
         local.push(model.describe());

@@ -26,8 +26,8 @@ mod memory;
 mod state;
 use find::find;
 pub use state::{
-    AGENTS, AGENTS_REFUSED, APPEARANCE, KEEP, LOG, NETGRANTS, QUOTAS, RESTART, RULES, STANDING,
-    State, WITHHELD,
+    AGENTS, AGENTS_REFUSED, APPEARANCE, KEEP, LOG, MEMPREFS, NETGRANTS, QUOTAS, RESTART, RULES,
+    STANDING, State, WITHHELD,
 };
 
 const CALL_MS: u64 = 10_000;
@@ -307,7 +307,7 @@ impl Files {
         match &after {
             Ok(()) => self.with_ledger(|l| l.committed(generation)),
             Err(LogFailed::NotLanded { txn, .. }) => self.with_ledger(|l| l.commit_refused(*txn)),
-            Err(LogFailed::Failed(_)) => {}
+            Err(LogFailed::Failed(_) | LogFailed::Unknown(_)) => {}
         }
         after
     }

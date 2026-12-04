@@ -24,6 +24,7 @@ mod panestates;
 mod pkg;
 pub mod release;
 mod rotate;
+mod search;
 mod storage;
 mod testcase;
 mod throughput;
@@ -168,6 +169,7 @@ const LANES: &[&[TestCase]] = &[
     panestates::CASES,
     warming::CASES,
     desksends::CASES,
+    search::CASES,
 ];
 
 /// The cases `cargo xtask test` boots.
@@ -298,6 +300,7 @@ mod tests {
             panestates::CASES,
             warming::CASES,
             desksends::CASES,
+            search::CASES,
         ];
         assert_eq!(
             cases.len(),

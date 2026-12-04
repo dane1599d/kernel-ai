@@ -27,6 +27,9 @@ pub const RULES: &str = "rules";
 pub const STANDING: &str = "standing";
 /// The apps kept running, never napped (`kai-keep 1`, P4).
 pub const KEEP: &str = "keep";
+/// Whether Kai's memory proposals are on (`kai-memprefs 1`, ADR 0013
+/// question 5), saved once Settings' switch has changed.
+pub const MEMPREFS: &str = "memprefs";
 /// The agents' quotas the person set (`kai-quotas 1`, F5), which llm is
 /// told again whenever it has lost one.
 pub const QUOTAS: &str = "quotas";
