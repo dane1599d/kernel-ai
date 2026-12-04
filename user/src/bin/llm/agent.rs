@@ -175,6 +175,9 @@ pub(super) fn run_agent_job(
         _ => 0,
     };
     let said = backends.health_said.clone();
+    let status_said = said.clone();
+    let status_now =
+        move || super::status::from_health(&health_while_job(status_said.as_deref(), tps10));
     let mut health_now = move || health_while_job(said.as_deref(), tps10);
     let mut jobs = core::mem::replace(
         &mut backends.jobs,
@@ -196,6 +199,7 @@ pub(super) fn run_agent_job(
                     ticket,
                     owner,
                     health: &mut health_now,
+                    status: &status_now,
                     warm: "ok no",
                 };
                 job_poll(request, caller, &mut came, &mut jobs, &mut running, 1);
@@ -423,6 +427,8 @@ struct Running<'a> {
     owner: u64,
     /// The `health` reply, made only when one comes.
     health: &'a mut dyn FnMut() -> String,
+    /// The `status` reply: the model's state alone, with no server asked.
+    pub(super) status: &'a dyn Fn() -> String,
     /// The `warm` reply: a job's run may take the slots; a lease leaves them.
     warm: &'static str,
 }
@@ -454,7 +460,7 @@ fn job_poll(
         _ if !jobs::may_serve(caller.badge, text) => String::from(jobs::AGENTS_USE_JOBS),
         "warm" => String::from(running.warm),
         "health" => (running.health)(),
-        "status" => super::status::from_health(&(running.health)()),
+        "status" => (running.status)(),
         _ => agent_command(jobs, from, text),
     };
     reply.truncate(reply.floor_char_boundary(kabi::MAX_MESSAGE));

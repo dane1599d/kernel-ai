@@ -57,6 +57,9 @@ pub(crate) struct MaintBook {
     health_at_ns: Option<u64>,
     /// When `maint` last made a step, and how the header last showed it.
     last_step_ns: Option<u64>,
+    /// When the header was last worked out: a shell that was away longer than
+    /// `maint` may be quiet for is not `maint`'s doing.
+    checked_ns: Option<u64>,
     told: Option<goalcore::AgentState>,
     /// Each line posted lately, and when.
     said: Vec<(String, u64)>,
@@ -166,6 +169,11 @@ impl Shell {
         let Ok(after) = after.parse::<u64>() else {
             return Reply::err("usage: agent-step events [<after>]");
         };
+        // A cursor ahead of the log (the log was cleared or read back shorter):
+        // start again from its end rather than wait for it to catch up.
+        if after > newest {
+            return Reply::ok(format!("events {newest}"));
+        }
         let found = self.log.systems_after(after, MAX_EVENTS);
         let upto = found.last().map_or(newest.max(after), |s| s.id);
         let mut told = format!("events {upto}");
@@ -187,6 +195,16 @@ impl Shell {
     /// empty list clears the header.
     pub fn take_agent_header(&mut self) -> Option<Vec<(&'static str, goalcore::AgentState)>> {
         let now = self.host.now_ns();
+        // The shell itself was away (a long turn of its own): `maint`'s calls
+        // waited for it, so they are not late. It gets the time over again.
+        let away = self
+            .maint_book
+            .checked_ns
+            .is_some_and(|before| now.saturating_sub(before) >= ALIVE_NS / 2);
+        self.maint_book.checked_ns = Some(now);
+        if away && self.maint_book.last_step_ns.is_some() {
+            self.maint_book.last_step_ns = Some(now);
+        }
         let maint =
             self.maint_book
                 .last_step_ns

@@ -58,6 +58,8 @@ const POLL_MS: u64 = 500;
 /// How often the CPUs' load is read, unless `stats_ms=` says otherwise. The shell
 /// gives it no oftener than every 10 s.
 const STATS_MS: u64 = 30_000;
+/// The most faults waiting to be proposed again.
+const MAX_RETRIES: usize = 8;
 /// How often the system events (`S` records) are read.
 const EVENTS_MS: u64 = 2_000;
 /// How often the model's state is read; the shell gives it no oftener than every
@@ -92,11 +94,19 @@ fn main() -> i32 {
     // The newest record of the action log seen: `maint` starts from the log's end.
     let mut events_at = 0u64;
     let mut after: Option<u64> = None;
+    // The services the supervisor listed at the last read: an event is a fault
+    // of one of those, and of no name `maint` was not shown (the protected
+    // services are not in the list).
+    let mut known: Vec<String> = Vec::new();
+    // Faults whose line the shell would not take, and when to propose them again:
+    // an event is read once, so the retry is `maint`'s.
+    let mut retry: Vec<(String, u64)> = Vec::new();
     loop {
         let now = sys::time_ns() / 1_000_000;
         match call_shell("agent-step services").and_then(|reply| parse(&reply)) {
             Ok(seen) => {
                 failed = 0;
+                known = seen.iter().map(|s| s.name.clone()).collect();
                 for proposal in watch.poll(&seen, now) {
                     propose(&mut watch, &mut proposals, proposal);
                 }
@@ -108,6 +118,15 @@ fn main() -> i32 {
                 }
             }
         }
+        let due: Vec<String> = retry
+            .iter()
+            .filter(|(_, at)| now >= *at)
+            .map(|(owner, _)| owner.clone())
+            .collect();
+        retry.retain(|(_, at)| now < *at);
+        for owner in due.into_iter().filter(|o| known.contains(o)) {
+            fault(&mut watch, &mut proposals, &mut retry, owner, now);
+        }
         if now.saturating_sub(events_at) >= EVENTS_MS {
             events_at = now;
             let ask = match after {
@@ -118,14 +137,8 @@ fn main() -> i32 {
                 Ok((upto, owners)) => {
                     said[2] = false;
                     after = Some(upto);
-                    for owner in owners {
-                        let fault = Signal::Fault {
-                            service: owner,
-                            at_ms: now,
-                        };
-                        if let Some(proposal) = watch.observe(fault) {
-                            propose(&mut watch, &mut proposals, proposal);
-                        }
+                    for owner in owners.into_iter().filter(|o| known.contains(o)) {
+                        fault(&mut watch, &mut proposals, &mut retry, owner, now);
                     }
                 }
                 Err(why) if !said[2] => {
@@ -188,12 +201,38 @@ fn main() -> i32 {
 
 /// Logs a proposal and posts it for the panel; one the shell would not take is
 /// forgotten, so it is made again after a back-off.
-fn propose(watch: &mut Watch, proposals: &mut u32, proposal: Proposal) {
+/// Whether the line was posted.
+fn propose(watch: &mut Watch, proposals: &mut u32, proposal: Proposal) -> bool {
     *proposals += 1;
     println!("maint: proposal {proposals}: {}", proposal.line);
     if let Err(why) = post(&proposal.line) {
         println!("maint: the panel's line was not posted: {why}");
         watch.unpropose(&proposal.service);
+        return false;
+    }
+    true
+}
+
+/// A fault `owner` reported, as an event: one proposal for it, and if the shell
+/// would not take the line, another try after the back-off (at most
+/// [`MAX_RETRIES`] waiting).
+fn fault(
+    watch: &mut Watch,
+    proposals: &mut u32,
+    retry: &mut Vec<(String, u64)>,
+    owner: String,
+    now: u64,
+) {
+    let signal = Signal::Fault {
+        service: owner.clone(),
+        at_ms: now,
+    };
+    if let Some(proposal) = watch.observe(signal)
+        && !propose(watch, proposals, proposal)
+        && retry.len() < MAX_RETRIES
+        && !retry.iter().any(|(o, _)| *o == owner)
+    {
+        retry.push((owner, now + maintcore::RETRY_MS));
     }
 }
 

@@ -41,6 +41,76 @@ fn maint_starts_from_the_newest_record_and_then_reads_only_system_events_after_i
     assert!(step(&mut shell, MAINT, "events x").starts_with("err "));
 }
 
+fn entry(id: u64, request: &str) -> crate::actlog::Entry {
+    crate::actlog::Entry {
+        agent: agentid::Name::kai(),
+        id,
+        t_ns: 0,
+        form: crate::actlog::Form::Call,
+        of: None,
+        tier: None,
+        pack: None,
+        consent: String::from("typed"),
+        state: crate::actlog::State::Done,
+        request: request.into(),
+        script: format!("note(\"{request}\")"),
+        outcome: format!("ran {request}"),
+        changes: vec![],
+    }
+}
+
+#[test]
+fn the_persons_entries_between_events_never_reach_maint_and_the_cursor_moves_past_them() {
+    let host = FakeHost::new();
+    let mut shell = shell(&host);
+    shell.log.system(event(1, "fs", "a write failed"));
+    shell.log.push(entry(2, "SECRET-LINE-OF-THE-PERSON"));
+    shell.log.system(event(3, "net", "link down"));
+    shell.log.push(entry(4, "ANOTHER-SECRET"));
+    let told = step(&mut shell, MAINT, "events 0");
+    assert_eq!(told, "ok events 3\n1 fs a write failed\n3 net link down");
+    assert!(!told.contains("SECRET"), "{told}");
+    // Only an entry is new: the cursor still moves, to its number.
+    let told = step(&mut shell, MAINT, "events 3");
+    assert_eq!(told, "ok events 4");
+    shell.log.push(entry(5, "SECRET-AGAIN"));
+    assert_eq!(step(&mut shell, MAINT, "events 4"), "ok events 5");
+}
+
+#[test]
+fn a_cursor_ahead_of_the_log_starts_again_from_its_end() {
+    let host = FakeHost::new();
+    let mut shell = shell(&host);
+    shell.log.system(event(2, "fs", "a write failed"));
+    assert_eq!(step(&mut shell, MAINT, "events 500"), "ok events 2");
+    shell.log.system(event(3, "fs", "again"));
+    assert_eq!(
+        step(&mut shell, MAINT, "events 2"),
+        "ok events 3\n3 fs again"
+    );
+}
+
+#[test]
+fn a_shell_that_was_away_does_not_show_maint_paused() {
+    let host = MachineHost::new();
+    let mut shell = Shell::new(Rc::clone(&host) as Rc<dyn Host>, DEFAULT_CONFIG);
+    step(&mut shell, MAINT, "events");
+    assert!(shell.take_agent_header().is_some());
+    // One long turn of the shell's own: nothing could have been served.
+    host.clock.set(host.clock.get() + 3 * ALIVE_NS);
+    assert_eq!(shell.take_agent_header(), None, "still working");
+    // Then maint is quiet for a while with the shell about: paused.
+    for _ in 0..3 {
+        host.clock.set(host.clock.get() + ALIVE_NS / 4);
+        assert_eq!(shell.take_agent_header(), None);
+    }
+    host.clock.set(host.clock.get() + ALIVE_NS / 4);
+    assert_eq!(
+        shell.take_agent_header(),
+        Some(vec![("maint", AgentState::Paused)])
+    );
+}
+
 #[test]
 fn an_answer_has_at_most_eight_events_and_goes_on_from_the_last_given() {
     let host = FakeHost::new();
@@ -91,8 +161,12 @@ fn the_header_shows_maint_working_while_it_steps_and_paused_after_and_goals_as_i
             ("maint", AgentState::Working)
         ])
     );
-    // maint stops stepping.
-    host.clock.set(host.clock.get() + ALIVE_NS);
+    // maint stops stepping; the shell goes on passing.
+    for _ in 0..3 {
+        host.clock.set(host.clock.get() + ALIVE_NS / 4);
+        assert_eq!(shell.take_agent_header(), None);
+    }
+    host.clock.set(host.clock.get() + ALIVE_NS / 4);
     assert_eq!(
         shell.take_agent_header(),
         Some(vec![
