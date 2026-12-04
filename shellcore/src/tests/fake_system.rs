@@ -91,3 +91,44 @@ impl FakeHost {
         })
     }
 }
+
+impl FakeHost {
+    /// The action log written as `fs` writes it: [`Host::log_write`].
+    pub(super) fn fake_log_write(&self, text: &str) -> Result<(), LogFailed> {
+        if self.log_fails.get() > 0 {
+            self.log_fails.set(self.log_fails.get() - 1);
+            return Err(LogFailed::Failed(String::from("the disk is full")));
+        }
+        // As `fs`: the open action's changes go, and its number is the next
+        // commit's.
+        if self.commit_refused.get()
+            && let Some(open) = self.open_txn.take()
+        {
+            self.commit_refused.set(false);
+            let (before, _) = self.txns.borrow_mut().remove(open);
+            *self.files.borrow_mut() = before;
+            let txn = open as u64 + 1;
+            self.with_ledger(|l| {
+                l.take_for_commit();
+                l.commit_refused(txn);
+            });
+            return self.with_ledger(|l| {
+                l.landed(Err(LogFailed::NotLanded {
+                    txn,
+                    why: String::from("Dropped(NoSpace)"),
+                }))
+            });
+        }
+        // A line that lost its action another way (a drop, never a rollback)
+        // says so, as `Files::land` does.
+        self.with_ledger(|l| l.take_for_commit());
+        if let Some(txn) = self.open_txn.get() {
+            self.with_ledger(|l| l.committed(txn as u64 + 1));
+        }
+        self.with_ledger(|l| l.landed(Ok(())))?;
+        *self.log_disk.borrow_mut() = Some(text.into());
+        self.log_writes.set(self.log_writes.get() + 1);
+        self.open_txn.set(None);
+        Ok(())
+    }
+}

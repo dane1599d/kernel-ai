@@ -355,6 +355,15 @@ impl SettingsWindow {
         self.put(read, &have);
     }
 
+    /// The read that follows `read`: the memory-proposals switch after the
+    /// memories, which its page shows above them.
+    fn after(&mut self, read: Read) {
+        if read == Read::Memories {
+            let ticket = send(Read::FileMemory.request());
+            self.wait_for(ticket, Pending::Read(Read::FileMemory));
+        }
+    }
+
     /// Puts a read's whole answer on the pages.
     fn put(&mut self, read: Read, answer: &[u8]) {
         match read.apply(&mut self.settings, answer) {
@@ -370,6 +379,7 @@ impl SettingsWindow {
                 if read == Read::Grants {
                     self.to_ask = apps;
                 }
+                self.after(read);
             }
             Err(why) => {
                 self.unread(read);
@@ -522,6 +532,24 @@ mod tests {
         assert_eq!(app.page(), 0);
     }
 
+    /// Each read of the memories is followed by the proposals switch, which
+    /// the page shows above them: off is shown off.
+    #[test]
+    fn the_memories_read_is_followed_by_the_proposals_switch() {
+        let mut app = SettingsWindow::new(0);
+        app.pending.push((7, Pending::Read(Read::Memories)));
+        app.on_reply(7, Ok(b"1 I use metric units".to_vec()));
+        let ticket = app
+            .pending
+            .iter()
+            .find(|(_, p)| matches!(p, Pending::Read(Read::FileMemory)))
+            .map(|(t, _)| *t)
+            .expect("the switch is read");
+        assert!(app.settings.memory.proposals);
+        app.on_reply(ticket, Ok(b"kai-memprefs 1\nproposals off\n".to_vec()));
+        assert!(!app.settings.memory.proposals);
+    }
+
     /// An edit's card is answered outside Settings: the window's next event
     /// reads the memories again, and the page shows the words the yes kept.
     #[test]
@@ -538,6 +566,10 @@ mod tests {
             .then;
         app.pending.push((8, Pending::Change(then)));
         app.on_reply(8, Ok(b"it asks first: answer it on the card".to_vec()));
+        // On the host every ticket is 0: the switch's reads that follow the
+        // memories' are let go, so each answer here is the memories'.
+        app.pending
+            .retain(|(_, p)| !matches!(p, Pending::Read(Read::FileMemory)));
         // Its read-back, before the card's answer, still shows the old words.
         let back = app.pending.last().unwrap().0;
         app.on_reply(back, Ok(b"1 I use metric units".to_vec()));
@@ -552,6 +584,8 @@ mod tests {
             .find(|(_, p)| matches!(p, Pending::Read(Read::Memories)))
             .map(|(t, _)| *t)
             .expect("the memories are read again");
+        app.pending
+            .retain(|(_, p)| !matches!(p, Pending::Read(Read::FileMemory)));
         app.on_reply(again, Ok(b"1 I use imperial units".to_vec()));
         assert_eq!(app.settings.memories[0].text, "I use imperial units");
         assert!(!app.memories_stale);

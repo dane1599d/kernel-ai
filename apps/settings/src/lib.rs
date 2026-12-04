@@ -15,7 +15,7 @@ pub mod files;
 use access::AppAccess;
 use alloc::string::String;
 use alloc::vec::Vec;
-use files::{Appearance, Apps, Updates};
+use files::{Appearance, Apps, Memory, Updates};
 
 /// The pages, in the order the tabs show them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +171,8 @@ pub enum Intent {
     ForgetMemory(u64),
     /// Forgets every memory (`memory-forget-all`): the shell asks on its card.
     ForgetAllMemories,
+    /// Kai's memory proposals on or off (`memory-proposals on|off`), with undo.
+    MemoryProposals(bool),
 }
 
 /// Everything the pages show.
@@ -197,6 +199,8 @@ pub struct Settings {
     pub memories: Vec<MemoryLine>,
     /// The last read of the memories failed.
     pub memories_unread: bool,
+    /// Whether Kai may propose memories.
+    pub memory: Memory,
 }
 
 impl Settings {
@@ -278,6 +282,11 @@ impl Settings {
             .then_some(Intent::ForgetMemory(id))
     }
 
+    /// Turning Kai's memory proposals on or off, if that changes them.
+    pub fn memory_proposals(&self, on: bool) -> Option<Intent> {
+        (self.memory.proposals != on).then_some(Intent::MemoryProposals(on))
+    }
+
     /// Forgetting every memory, if any is listed.
     pub fn forget_all_memories(&self) -> Option<Intent> {
         (!self.memories.is_empty()).then_some(Intent::ForgetAllMemories)
@@ -319,6 +328,7 @@ impl Settings {
             Intent::RestartWindow(w) => self.updates.restart_window = *w,
             Intent::RevokeNet(id) => self.net.retain(|n| n.id != *id),
             Intent::ForgetMemory(id) => self.memories.retain(|m| m.id != *id),
+            Intent::MemoryProposals(on) => self.memory.proposals = *on,
             // These ask on the shell's card: nothing changes until its yes,
             // and the memories are read again.
             Intent::EditMemory { .. } | Intent::ForgetAllMemories => {}

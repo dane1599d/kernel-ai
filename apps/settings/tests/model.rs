@@ -307,3 +307,31 @@ fn a_memory_is_changed_or_forgotten_only_if_listed_and_new_words_fit_the_card() 
     assert!(s.memories.is_empty());
     assert_eq!(s.forget_all_memories(), None);
 }
+
+#[test]
+fn memory_proposals_are_on_by_default_and_switch_only_when_that_changes_them() {
+    use comp_settings::files::Memory;
+    let mut s = Settings::default();
+    assert!(s.memory.proposals);
+    assert_eq!(s.memory_proposals(true), None);
+    assert_eq!(
+        s.memory_proposals(false),
+        Some(Intent::MemoryProposals(false))
+    );
+    s.applied(&Intent::MemoryProposals(false));
+    assert!(!s.memory.proposals);
+    assert_eq!(
+        s.memory_proposals(true),
+        Some(Intent::MemoryProposals(true))
+    );
+    assert!(!Memory::decode(b"kai-memprefs 1\nproposals off\n").proposals);
+    for on in [
+        &b""[..],
+        b"kai-memprefs 1\nproposals on\n",
+        b"kai-memprefs 2\nproposals off\n",
+        b"kai-memprefs 1\nproposals off\nmore\n",
+        b"\xff",
+    ] {
+        assert!(Memory::decode(on).proposals, "{on:?}");
+    }
+}

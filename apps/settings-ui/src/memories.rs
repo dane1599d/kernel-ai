@@ -1,5 +1,6 @@
 //! "What Kernel AI remembers" (agents M3): each memory with Forget, a line for
-//! new words with Change on each memory, and Forget all. The window changes
+//! new words with Change on each memory, Forget all, and last the switch for
+//! Kai's memory proposals. The window changes
 //! nothing itself: a press is the model's [`Intent`](comp_settings::Intent),
 //! which the app sends as a `kai:settings` change, passed on only for a real
 //! key or click. An edit and Forget all then ask on the shell's card. The
@@ -35,6 +36,7 @@ pub(crate) fn memories(s: &Settings, view: &mut View, tree: &mut Vec<Entry>) {
                 Tone::Muted,
             ),
         ));
+        proposals(s, tree);
         return;
     }
     tree.push(entry(
@@ -110,6 +112,22 @@ pub(crate) fn memories(s: &Settings, view: &mut View, tree: &mut Vec<Entry>) {
             s.memories.len(),
         );
     }
+    proposals(s, tree);
+}
+
+/// The switch for Kai's memory proposals, the page's last stop, so the keys
+/// to each memory stay as they were. Off, a memory Kai proposes is refused;
+/// the person's own "remember …" line still runs.
+fn proposals(s: &Settings, tree: &mut Vec<Entry>) {
+    tree.push(entry(
+        MEMORY_PROPOSALS,
+        PAGE,
+        wide(),
+        Widget::Toggle {
+            label: String::from("Kai may propose memories"),
+            on: s.memory.proposals,
+        },
+    ));
 }
 
 /// The paging line: "8-14 of 20", with Previous on every page but the first
