@@ -16,4 +16,13 @@ doctest = false
 
 [dependencies]
 fsproto = { path = "../fsproto" }
+# The block the lease is checked before (`infer::PREFILL_TOKENS`).
+infer = { path = "../infer" }
 semindex = { path = "../semindex" }
+
+# The lease-held embedder's tests run a generated model, checked against its own
+# pin (`fixtures`, which no shipped build turns on).
+[dev-dependencies]
+quant = { path = "../quant" }
+semindex = { path = "../semindex", features = ["fixtures"] }
+sha2 = { version = "0.11.1", default-features = false }

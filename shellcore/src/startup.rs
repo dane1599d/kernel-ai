@@ -170,6 +170,11 @@ impl Shell {
             // The line's files are not on the disk, nor the log with them.
             Err(LogFailed::NotLanded { txn, why }) => return Err(self.not_landed(txn, &why)),
             Err(LogFailed::Failed(why)) => return Err(why),
+            // `fs` did not say whether it committed: an editor's save is told.
+            Err(LogFailed::Unknown(why)) => {
+                self.landing.set_unknown(why.clone());
+                return Err(why);
+            }
         }
         self.saved_log = Some(text);
         Ok(())

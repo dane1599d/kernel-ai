@@ -119,6 +119,9 @@ impl FakeHost {
                 }))
             });
         }
+        if let Some(answer) = self.unanswered_commit() {
+            return answer;
+        }
         // A line that lost its action another way (a drop, never a rollback)
         // says so, as `Files::land` does.
         self.with_ledger(|l| l.take_for_commit());

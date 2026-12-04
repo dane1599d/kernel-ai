@@ -103,6 +103,29 @@ pub fn files_with<'a>(
     Ok(files)
 }
 
+/// The header file of a package whose first bytes are `head`, read no
+/// further: `None` when `head` stops before the header's end, so the caller
+/// reads the whole package; an error when `head` is no package's start.
+pub fn header_of(head: &[u8]) -> Result<Option<&[u8]>, &'static str> {
+    let Some(rest) = head.strip_prefix(MAGIC) else {
+        return match MAGIC.starts_with(head) {
+            true => Ok(None),
+            false => Err("a bundle has the wrong magic line"),
+        };
+    };
+    let Some(newline) = rest.iter().position(|&b| b == b'\n') else {
+        return Ok(None);
+    };
+    let len = core::str::from_utf8(&rest[..newline])
+        .ok()
+        .and_then(|line| line.strip_prefix("file kai-package "))
+        .filter(|len| !len.starts_with('+') && !(len.len() > 1 && len.starts_with('0')))
+        .and_then(|len| len.parse::<usize>().ok())
+        .ok_or("a package's first file is not kai-package")?;
+    let body = &rest[newline + 1..];
+    Ok(body.get(..len))
+}
+
 /// A package file of `files`, in order (for tests and xtask's repository tools).
 pub fn build(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::from(MAGIC);
@@ -128,6 +151,23 @@ mod tests {
                 ("app.wasm", &b"\0asm"[..])
             ]
         );
+    }
+
+    #[test]
+    fn a_header_reads_from_the_start_alone() {
+        let bytes = build(&[(HEADER, b"kai-package 1\n"), (AGENT, b"\0asm")]);
+        for cut in 0..bytes.len() {
+            let got = header_of(&bytes[..cut]).unwrap();
+            let whole = cut >= MAGIC.len() + "file kai-package 14\n".len() + 14;
+            assert_eq!(got, whole.then_some(&b"kai-package 1\n"[..]), "{cut}");
+        }
+        for bad in [
+            &b"kai-src 1\n"[..],
+            b"kai-pkg 1\nfile a 0\n",
+            b"kai-pkg 1\nfile kai-package 01\n",
+        ] {
+            assert!(header_of(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

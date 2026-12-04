@@ -36,6 +36,13 @@ pub const MIN_HEALTH_GAP_NS: u64 = 60_000_000_000;
 /// How long a line is not posted again: an hour, `maint`'s own cooldown kept
 /// where a `maint` that starts again cannot lose it.
 pub const SAME_LINE_NS: u64 = 3_600_000_000_000;
+/// `maint` shows as working in the panel's header while it has made a step this
+/// recently (it reads twice a second), and as paused after.
+pub const ALIVE_NS: u64 = 10_000_000_000;
+/// The most system events given in one answer.
+const MAX_EVENTS: usize = 8;
+/// The most of an event's text given.
+const EVENT_CHARS: usize = 80;
 /// The most lines remembered for it.
 const MAX_SAID: usize = 32;
 /// The most of `maint`'s lines waiting for the panel.
@@ -48,6 +55,12 @@ pub(crate) struct MaintBook {
     /// The scheduler's clock at the last reading of the load, and of `health`.
     stats_at_ns: Option<u64>,
     health_at_ns: Option<u64>,
+    /// When `maint` last made a step, and how the header last showed it.
+    last_step_ns: Option<u64>,
+    /// When the header was last worked out: a shell that was away longer than
+    /// `maint` may be quiet for is not `maint`'s doing.
+    checked_ns: Option<u64>,
+    told: Option<goalcore::AgentState>,
     /// Each line posted lately, and when.
     said: Vec<(String, u64)>,
 }
@@ -61,15 +74,18 @@ impl Shell {
         let post = text.strip_prefix("post ");
         let is_maint = caller.name().as_str() == "maint";
         // `post` is `goals`' door's for everyone else (`goalqueue` refuses it).
-        let reads = matches!(text, "services" | "stats" | "health");
+        let events = text == "events" || text.starts_with("events ");
+        let reads = events || matches!(text, "services" | "stats" | "health");
         if !reads && !(post.is_some() && is_maint) {
             return None;
         }
         if !is_maint {
             return Some(Reply::err(MAINT_ONLY));
         }
+        self.maint_book.last_step_ns = Some(self.host.now_ns());
         Some(match post {
             Some(line) => self.maint_post(line),
+            None if events => self.maint_events(text.strip_prefix("events").unwrap_or("").trim()),
             None if text == "stats" => self.maint_stats(),
             None if text == "health" => self.maint_health(),
             None => match self.host.service_health() {
@@ -127,13 +143,93 @@ impl Shell {
             return Reply::ok("health later");
         }
         book.health_at_ns = Some(now);
-        match self.host.model_health() {
+        match self.host.model_status() {
             Err(why) => Reply::err(one_line(&why)),
-            Ok(text) => match llmproto::health::state_of(&text) {
+            // `ok status state=<word> tps10=<n>`, or `err ...` for no model.
+            Ok(text) => match llmproto::health::state_of(text.strip_prefix("ok ").unwrap_or(&text))
+            {
                 Some(state) => Reply::ok(format!("health state={}", state.word())),
                 None => Reply::err("the model's state was not in health's shape"),
             },
         }
+    }
+
+    /// `agent-step events [<after>]`: the system events (`S` records) of the action
+    /// log after record `<after>`, as `ok events <upto>` and a line `<id> <owner>
+    /// <text>` for each. Only `S` records: the entries are the person's requests,
+    /// not `maint`'s to read. With no `<after>` it gives the newest record number
+    /// and no lines, so `maint` starts from now and does not read the log's past.
+    /// `<upto>` is the last record given, or the newest number when none is, so the
+    /// next call goes on from there.
+    fn maint_events(&mut self, after: &str) -> Reply {
+        let newest = self.log.last_id();
+        if after.is_empty() {
+            return Reply::ok(format!("events {newest}"));
+        }
+        let Ok(after) = after.parse::<u64>() else {
+            return Reply::err("usage: agent-step events [<after>]");
+        };
+        // A cursor ahead of the log (the log was cleared or read back shorter):
+        // start again from its end rather than wait for it to catch up.
+        if after > newest {
+            return Reply::ok(format!("events {newest}"));
+        }
+        let found = self.log.systems_after(after, MAX_EVENTS);
+        let upto = found.last().map_or(newest.max(after), |s| s.id);
+        let mut told = format!("events {upto}");
+        for event in found {
+            let owner: String = event
+                .owner
+                .chars()
+                .filter(|c| c.is_ascii_graphic())
+                .collect();
+            let text: String = one_line(&event.text).chars().take(EVENT_CHARS).collect();
+            told.push_str(&format!("\n{} {owner} {text}", event.id));
+        }
+        Reply::ok(told)
+    }
+
+    /// How the panel's header shows the agents, when it changed since the last
+    /// call: `goals` as it says (`agent-step state`) and `maint` as working while it
+    /// is making steps and paused when it stopped (nothing before its first). An
+    /// empty list clears the header.
+    pub fn take_agent_header(&mut self) -> Option<Vec<(&'static str, goalcore::AgentState)>> {
+        let now = self.host.now_ns();
+        // The shell itself was away (a long turn of its own): `maint`'s calls
+        // waited for it, so they are not late. It gets the time over again.
+        let away = self
+            .maint_book
+            .checked_ns
+            .is_some_and(|before| now.saturating_sub(before) >= ALIVE_NS / 2);
+        self.maint_book.checked_ns = Some(now);
+        if away && self.maint_book.last_step_ns.is_some() {
+            self.maint_book.last_step_ns = Some(now);
+        }
+        let maint =
+            self.maint_book
+                .last_step_ns
+                .map(|at| match now.saturating_sub(at) < ALIVE_NS {
+                    true => goalcore::AgentState::Working,
+                    false => goalcore::AgentState::Paused,
+                });
+        let goals = self.goal_book.agent_state;
+        if goals == self.goal_book.told && maint == self.maint_book.told {
+            return None;
+        }
+        self.goal_book.told = goals;
+        self.maint_book.told = maint;
+        let mut shown = Vec::new();
+        shown.extend(goals.map(|state| ("goals", state)));
+        shown.extend(maint.map(|state| ("maint", state)));
+        Some(shown)
+    }
+
+    /// A `desktop` that has just started knows nothing of the header: the next
+    /// [`take_agent_header`](Self::take_agent_header) gives it again, though
+    /// nothing changed. Also for a header the shell took but could not give.
+    pub fn tell_agent_header_again(&mut self) {
+        self.goal_book.told = None;
+        self.maint_book.told = None;
     }
 
     /// One line, kept as one printable line; the oldest goes when

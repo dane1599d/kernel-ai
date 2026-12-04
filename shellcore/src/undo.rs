@@ -11,6 +11,9 @@ use core::cell::RefCell;
 use core::fmt::Write;
 use kabi::policy;
 
+mod word;
+pub use word::{inverse_word, parse_inverse};
+
 /// How long to wait before trying a refused switch once more: the kernel takes a
 /// policy switch at most every 100 ms.
 const BUSY_RETRY_MS: u64 = 100;
@@ -118,6 +121,18 @@ pub enum Inverse {
     /// brings gigabytes, so it is a fresh `model_fetch`, which asks
     /// (`Shell::revert_entry`).
     Fetched { sha: [u8; 32] },
+    /// Put back packaged agent `name`'s install (`removed` false: retire its
+    /// `badge`) or its remove (`removed` true: package `sha` again, under a
+    /// new badge), with `pkg`'s `switch-back` from `from` to `to`. A redo is
+    /// a new line of its own (`Shell::revert_agent`, P4c-3).
+    Agent {
+        name: Name,
+        badge: u32,
+        sha: [u8; 32],
+        from: u64,
+        to: u64,
+        removed: bool,
+    },
     /// Withhold `row` from `app`'s effects again (`withheld`), or give it back:
     /// the undo of `grant_restore` and of `grant_revoke` (P4 task 7).
     Grant {
@@ -215,7 +230,7 @@ impl Name {
     /// The name as one part of an inverse's word: `%`, `:`, `=`, spaces and
     /// control characters as `%XX`, so a time zone's `+05:30`, or a name
     /// with a space, reads back whole (bug-hunt-3 H3-24).
-    fn escaped(&self) -> String {
+    pub(crate) fn escaped(&self) -> String {
         let mut out = String::new();
         for c in self.as_str().chars() {
             if matches!(c, '%' | ':' | '=') || c.is_whitespace() || c.is_control() {
@@ -232,7 +247,7 @@ impl Name {
 
     /// [`Name::escaped`] read back. A `%` without two hex digits after it
     /// stays as it is, as a shell before the escape wrote it.
-    fn from_word(word: &str) -> Option<Self> {
+    pub(crate) fn from_word(word: &str) -> Option<Self> {
         let bytes = word.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
         let mut at = 0;
@@ -312,6 +327,12 @@ pub fn target(inverse: Inverse) -> String {
         } => format!("memory {id} forgotten"),
         Inverse::Memory { id, .. } => format!("memory {id} as it was"),
         Inverse::Quota { agent, .. } => format!("{}'s quota as it was", agent.as_str()),
+        Inverse::Agent {
+            name,
+            removed: true,
+            ..
+        } => format!("agent {} back", name.as_str()),
+        Inverse::Agent { name, .. } => format!("agent {} removed", name.as_str()),
         Inverse::App { app, .. } => format!("{} as it was", app.as_str()),
         Inverse::Appearance {
             setting, before, ..
@@ -468,6 +489,7 @@ fn revert_one(
         | Inverse::Goal { .. }
         | Inverse::Memory { .. }
         | Inverse::Quota { .. }
+        | Inverse::Agent { .. }
         | Inverse::NetGrant { .. }
         | Inverse::Unsend { .. }
         | Inverse::Refused { .. }
@@ -534,6 +556,21 @@ pub fn reverse(inverse: Inverse) -> Inverse {
         // Never used: `Shell::revert_quota` gives its redo, the quota it
         // replaced.
         Inverse::Quota { agent, tokens } => Inverse::Quota { agent, tokens },
+        Inverse::Agent {
+            name,
+            badge,
+            sha,
+            from,
+            to,
+            removed,
+        } => Inverse::Agent {
+            name,
+            badge,
+            sha,
+            from: to,
+            to: from,
+            removed,
+        },
         // Never used: the undo of a cancel is logged with no inverse
         // (`Shell::revert_entry`), so it never sends.
         Inverse::Unsend { entry } => Inverse::Unsend { entry },
@@ -572,209 +609,5 @@ pub fn reverse(inverse: Inverse) -> Inverse {
             back: Some(from),
             from: back,
         },
-    }
-}
-
-/// An inverse as one word, for the log and the `scriptrun` wire: `spec:1:2:3:2`,
-/// `fs:12`, `none`. A held send's cancel is `none`: it lives in the shell's
-/// memory only, so no log read back can cancel, or send, anything.
-pub fn inverse_word(inverse: Option<Inverse>) -> String {
-    match inverse {
-        None | Some(Inverse::Unsend { .. }) => String::from("none"),
-        Some(Inverse::Unread(raw)) => String::from(raw.as_str()),
-        Some(Inverse::Spec {
-            policy,
-            preset,
-            after,
-        }) => format!("spec:{policy}:{preset}:{}:{}", after.0, after.1),
-        Some(Inverse::Started(name)) => format!("started:{}", name.escaped()),
-        Some(Inverse::Stopped(name)) => format!("stopped:{}", name.escaped()),
-        Some(Inverse::Generation { from, to }) => format!("generation:{from}:{to}"),
-        Some(Inverse::Local { from, to }) => format!("local:{from}:{to}"),
-        Some(Inverse::Fs { txn }) => format!("fs:{txn}"),
-        Some(Inverse::Refused { n }) => format!("refused:{n}"),
-        Some(Inverse::Fired {
-            rule,
-            action,
-            app,
-            undo,
-        }) => format!(
-            "fired:{rule}:{}:{}:{}",
-            action.escaped(),
-            app.escaped(),
-            u8::from(undo)
-        ),
-        Some(Inverse::Instruction { id, made }) => format!("instruction:{id}:{}", u8::from(made)),
-        Some(Inverse::Profile { key }) => format!("profile:{key}"),
-        Some(Inverse::Keep { app, on }) => format!("keep:{}:{}", app.escaped(), u8::from(on)),
-        Some(Inverse::MemoryProposals { on }) => format!("proposals:{}", u8::from(on)),
-        Some(Inverse::Goal { id, paused }) => format!("goal:{id}:{}", u8::from(paused)),
-        Some(Inverse::Memory { id, how }) => match how {
-            MemoryUndo::Forget => format!("memory:{id}:forget"),
-            MemoryUndo::Restore(trash) => format!("memory:{id}:restore{trash}"),
-            MemoryUndo::Edit(trash) => format!("memory:{id}:edit{trash}"),
-        },
-        Some(Inverse::Quota { agent, tokens }) => match tokens {
-            Some(tokens) => format!("quota:{}:{tokens}", agent.escaped()),
-            None => format!("quota:{}:none", agent.escaped()),
-        },
-        Some(Inverse::App { app, id }) => format!("app:{}:{id}", app.escaped()),
-        Some(Inverse::Appearance {
-            setting,
-            before,
-            after,
-        }) => format!(
-            "appearance:{}:{}:{}",
-            setting.escaped(),
-            before.escaped(),
-            after.escaped()
-        ),
-        Some(Inverse::Refocus { to, from }) => {
-            format!("refocus:{}:{}", to.escaped(), from.escaped())
-        }
-        Some(Inverse::Reopen(app)) => format!("reopen:{}", app.escaped()),
-        Some(Inverse::Reclose { window, app }) => {
-            format!("reclose:{}:{}", window.escaped(), app.escaped())
-        }
-        Some(Inverse::Grant { app, row, withheld }) => format!(
-            "grant:{}:{}:{}",
-            app.escaped(),
-            row.escaped(),
-            u8::from(withheld)
-        ),
-        Some(Inverse::NetGrant { id, held }) => format!("netgrant:{id}:{}", u8::from(held)),
-        Some(Inverse::Model { back, from }) => format!(
-            "model:{}:{}",
-            back.map_or_else(|| String::from("none"), |b| comp_models::hex(&b)),
-            comp_models::hex(&from)
-        ),
-        Some(Inverse::Fetched { sha }) => format!("fetched:{}", comp_models::hex(&sha)),
-    }
-}
-
-/// [`inverse_word`] read back; `None` for a word it could not have written.
-pub fn parse_inverse(text: &str) -> Option<Option<Inverse>> {
-    let mut parts = text.split(':');
-    let number = |part: Option<&str>| part?.parse::<u64>().ok();
-    let inverse = match parts.next()? {
-        "none" => return Some(None),
-        "spec" => Inverse::Spec {
-            policy: number(parts.next())?,
-            preset: number(parts.next())?,
-            after: (number(parts.next())?, number(parts.next())?),
-        },
-        "started" => Inverse::Started(Name::from_word(parts.next()?)?),
-        "stopped" => Inverse::Stopped(Name::from_word(parts.next()?)?),
-        "generation" => Inverse::Generation {
-            from: number(parts.next())?,
-            to: number(parts.next())?,
-        },
-        "local" => Inverse::Local {
-            from: number(parts.next())?,
-            to: number(parts.next())?,
-        },
-        "fs" => Inverse::Fs {
-            txn: number(parts.next())?,
-        },
-        "fired" => Inverse::Fired {
-            rule: number(parts.next())?,
-            action: Name::from_word(parts.next()?)?,
-            app: Name::from_word(parts.next()?)?,
-            undo: flag(parts.next())?,
-        },
-        "profile" => Inverse::Profile {
-            key: number(parts.next())?,
-        },
-        "keep" => Inverse::Keep {
-            app: Name::from_word(parts.next()?)?,
-            on: flag(parts.next())?,
-        },
-        "proposals" => Inverse::MemoryProposals {
-            on: flag(parts.next())?,
-        },
-        "quota" => Inverse::Quota {
-            agent: Name::from_word(parts.next()?)?,
-            tokens: match parts.next()? {
-                "none" => None,
-                n => Some(n.parse().ok()?),
-            },
-        },
-        "goal" => Inverse::Goal {
-            id: number(parts.next())?,
-            paused: flag(parts.next())?,
-        },
-        "memory" => Inverse::Memory {
-            id: number(parts.next())?,
-            how: match parts.next()? {
-                "forget" => MemoryUndo::Forget,
-                word => match (word.strip_prefix("restore"), word.strip_prefix("edit")) {
-                    (Some(trash), _) => MemoryUndo::Restore(trash.parse().ok()?),
-                    (_, Some(trash)) => MemoryUndo::Edit(trash.parse().ok()?),
-                    _ => return None,
-                },
-            },
-        },
-        "app" => Inverse::App {
-            app: Name::from_word(parts.next()?)?,
-            id: number(parts.next())?,
-        },
-        "appearance" => Inverse::Appearance {
-            setting: Name::from_word(parts.next()?)?,
-            before: Name::from_word(parts.next()?)?,
-            after: Name::from_word(parts.next()?)?,
-        },
-        "instruction" => Inverse::Instruction {
-            id: number(parts.next())?,
-            made: flag(parts.next())?,
-        },
-        "refocus" => Inverse::Refocus {
-            to: Name::from_word(parts.next()?)?,
-            from: Name::from_word(parts.next()?)?,
-        },
-        "reopen" => Inverse::Reopen(Name::from_word(parts.next()?)?),
-        "reclose" => Inverse::Reclose {
-            window: Name::from_word(parts.next()?)?,
-            app: Name::from_word(parts.next()?)?,
-        },
-        "grant" => Inverse::Grant {
-            app: Name::from_word(parts.next()?)?,
-            row: Name::from_word(parts.next()?)?,
-            withheld: flag(parts.next())?,
-        },
-        "netgrant" => Inverse::NetGrant {
-            id: u32::try_from(number(parts.next())?).ok()?,
-            held: flag(parts.next())?,
-        },
-        "model" => {
-            let sha = |part: Option<&str>| modelchan::listing::sha256(part?).ok();
-            let back = match parts.next()? {
-                "none" => None,
-                hex => Some(sha(Some(hex))?),
-            };
-            Inverse::Model {
-                back,
-                from: sha(parts.next())?,
-            }
-        }
-        "refused" => Inverse::Refused {
-            n: number(parts.next())?,
-        },
-        "fetched" => Inverse::Fetched {
-            sha: modelchan::listing::sha256(parts.next()?).ok()?,
-        },
-        _ => return None,
-    };
-    // A word with parts left over was not written by `inverse_word`: a name
-    // with a `:` from before names were escaped (bug-hunt-3 H3-24). It is not
-    // read as other values.
-    parts.next().is_none().then_some(Some(inverse))
-}
-
-/// `0` or `1`.
-fn flag(part: Option<&str>) -> Option<bool> {
-    match part? {
-        "0" => Some(false),
-        "1" => Some(true),
-        _ => None,
     }
 }

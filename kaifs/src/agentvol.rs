@@ -15,7 +15,8 @@
 //! service calls it at start. Only the shell reaches `memory`: `fs` mints its
 //! root on a `kai-fs 1` `MemoryRoot` sent on the shell's `/system/state`
 //! `Dir`, and serves the volume to no other caller; its `Purge` request runs
-//! [`Fs::purge`]. No route reaches `index`.
+//! [`Fs::purge`]. Only the `index` agent reaches `index`: `fs` serves its root
+//! on the fixed `INDEX_ROOT` badge, which only that agent's `dir=index` grants.
 
 use crate::Error;
 use crate::dev::BlockDev;

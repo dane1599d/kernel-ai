@@ -391,7 +391,8 @@ impl Shell {
             .filter(|agent| agent.manifest().is_some())
             .map(|agent| String::from(agent.name().as_str()))
             .collect();
-        let retired = self.retired();
+        // Unread, nothing of a retired agent's may come back (r251).
+        let retired = self.retired()?;
         Ok(move |text: &str| {
             let back = one_memory(id, text).map_err(String::from)?;
             if let record::Scope::Agent(owner) = &back.scope {

@@ -19,7 +19,11 @@ mod act;
 mod actions;
 mod agentbadges;
 mod agentconsent;
+mod agentinstall;
 mod agentmem;
+mod agentremove;
+mod agentremove_r250;
+mod agentremove_r251;
 mod agentstep;
 mod agentundo;
 mod apart;
@@ -42,6 +46,7 @@ mod deskcard;
 mod door;
 mod door_build;
 mod effects;
+mod fake_agents;
 mod fake_files;
 mod fake_host;
 mod fake_memory;
@@ -63,6 +68,7 @@ mod guard;
 mod log;
 mod logdisk;
 mod look;
+mod maintevents;
 mod maintreads;
 mod maintsteps;
 mod memory;
@@ -174,6 +180,8 @@ struct FakeHost {
     /// `pkg`'s answers to the shell's agent requests, by request; `pkg_down`
     /// answers none. Every agent request to `pkg` and llm, in order.
     agent_pkg: RefCell<Vec<(String, Result<String, String>)>>,
+    /// Answers each given once, before `agent_pkg`'s, in order.
+    agent_pkg_once: RefCell<Vec<(String, Result<String, String>)>>,
     pkg_down: Cell<bool>,
     agent_asked: RefCell<Vec<String>>,
     /// How many `keep` requests the supervisor refuses next, as one for an app
@@ -283,6 +291,8 @@ struct FakeHost {
     /// text, when trashed), how many trashed items were dropped, and how many
     /// changes (actions) it took.
     pub(crate) memory_files: RefCell<std::collections::BTreeMap<String, String>>,
+    /// The memory volume's files cannot be read (r250).
+    pub(crate) memory_unread: Cell<bool>,
     pub(crate) memory_trash: RefCell<Vec<(u64, String, String, u64)>>,
     pub(crate) memory_drops: Cell<u32>,
     pub(crate) memory_changes: Cell<u32>,
@@ -319,6 +329,8 @@ struct FakeHost {
     log_fails: Cell<u32>,
     /// The next log write's Commit of the open action is refused.
     commit_refused: Cell<bool>,
+    /// The next log write's Commit of the open action gets no answer.
+    commit_unknown: Cell<bool>,
     /// The shell's own ledger of its open action, as `Files` keeps it, so a
     /// rollback or a drop reaches `log_write` as it does there.
     ledger: Cell<crate::ledger::Ledger>,
@@ -478,6 +490,7 @@ impl FakeHost {
             agents_aside: RefCell::new(None),
             agents_write_fails: Cell::new(false),
             agent_pkg: RefCell::new(Vec::new()),
+            agent_pkg_once: RefCell::new(Vec::new()),
             pkg_down: Cell::new(false),
             agent_asked: RefCell::new(Vec::new()),
             keep_fails: Cell::new(0),
@@ -543,6 +556,7 @@ impl FakeHost {
             net_disk: RefCell::new(None),
             standing_disk: RefCell::new(None),
             memory_files: RefCell::new(std::collections::BTreeMap::new()),
+            memory_unread: Cell::new(false),
             memory_trash: RefCell::new(Vec::new()),
             memory_drops: Cell::new(0),
             memory_changes: Cell::new(0),
@@ -568,6 +582,7 @@ impl FakeHost {
             previews: RefCell::new(Vec::new()),
             log_fails: Cell::new(0),
             commit_refused: Cell::new(false),
+            commit_unknown: Cell::new(false),
             ledger: Cell::default(),
             fs_drop: Cell::new(0),
         })

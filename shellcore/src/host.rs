@@ -451,9 +451,10 @@ pub trait Host {
     fn service_health(&self) -> Result<String, String> {
         Err(String::from("the services' records cannot be read here"))
     }
-    /// llm's `health` reply, for the `maint` agent, which may not ask llm itself.
-    /// An error when llm does not answer in a moment (it is loading or busy).
-    fn model_health(&self) -> Result<String, String> {
+    /// llm's `status` reply (`ok status state=<word> tps10=<n>`: the model's state
+    /// and nothing else, asked of no server), for the `maint` agent, which may not
+    /// ask llm itself. An error when llm does not answer in a moment.
+    fn model_status(&self) -> Result<String, String> {
         Err(String::from("the model's health cannot be read here"))
     }
     /// Revokes a standing rule's grant node, through the `Grant` handle the

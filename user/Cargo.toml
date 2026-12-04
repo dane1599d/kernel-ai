@@ -21,6 +21,10 @@ agentsched = { path = "../agentsched" }
 goalcore = { path = "../goalcore" }
 # The maint agent (ADR 0013 section 7): its rules.
 maintcore = { path = "../maintcore" }
+# The search service the `index` agent runs (ADR 0013 section 4): its loop and
+# its index and embedder.
+searchcore = { path = "../searchcore" }
+semindex = { path = "../semindex" }
 agentabi = { path = "../agentabi" }
 appabi = { path = "../appabi" }
 bootslot = { path = "../bootslot" }

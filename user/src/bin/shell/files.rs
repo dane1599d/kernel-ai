@@ -307,7 +307,7 @@ impl Files {
         match &after {
             Ok(()) => self.with_ledger(|l| l.committed(generation)),
             Err(LogFailed::NotLanded { txn, .. }) => self.with_ledger(|l| l.commit_refused(*txn)),
-            Err(LogFailed::Failed(_)) => {}
+            Err(LogFailed::Failed(_) | LogFailed::Unknown(_)) => {}
         }
         after
     }

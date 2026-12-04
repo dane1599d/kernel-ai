@@ -19,12 +19,21 @@ pub(crate) struct Landing {
     lost: Vec<String>,
     /// The last line's result for the panel and the desk.
     pub(crate) line: Option<String>,
+    /// `fs` gave no answer to the last Commit: what the log write said.
+    unknown: Option<String>,
     /// The note's own lines in the last reply, which the panel's history
     /// leaves out of what the line said.
     said_note: Vec<String>,
     /// The reply was ok before the note made it not: the line ran without
     /// error, so what it printed is real.
     was_ok: bool,
+}
+
+impl Landing {
+    /// A Commit got no answer, `why`.
+    pub(crate) fn set_unknown(&mut self, why: String) {
+        self.unknown = Some(why);
+    }
 }
 
 impl Shell {
@@ -46,6 +55,7 @@ impl Shell {
         let earlier = take(&mut self.landing.notes);
         self.notices.extend(earlier);
         self.landing.lost.clear();
+        self.landing.unknown = None;
         self.landing.line = None;
         self.landing.said_note.clear();
         self.landing.was_ok = false;
@@ -53,8 +63,15 @@ impl Shell {
 
     /// The line's reply, saying what of its file changes did not land.
     pub(crate) fn say_not_landed(&mut self, reply: Reply) -> Reply {
-        let notes = take(&mut self.landing.notes);
+        let mut notes = take(&mut self.landing.notes);
         let lost = take(&mut self.landing.lost);
+        // `fs` gave no answer to the Commit: what the line did is not known to
+        // be saved, so it is not told "done" on a guess.
+        if let Some(why) = self.landing.unknown.take() {
+            notes.push(format!(
+                "its file changes may not have landed: fs gave no answer to the Commit ({why})"
+            ));
+        }
         if notes.is_empty() {
             return reply;
         }
@@ -121,6 +138,11 @@ impl Shell {
             true => Ok(()),
             false => Err(notes.join("; ")),
         }
+    }
+
+    /// What `fs` gave no answer to the last Commit, if it did not, once.
+    pub(crate) fn take_commit_unknown(&mut self) -> Option<String> {
+        self.landing.unknown.take()
     }
 
     /// The last line's result when its file changes did not land, once.

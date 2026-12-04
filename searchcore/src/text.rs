@@ -10,6 +10,7 @@
 //! limit <n>                optional: at most n results, 1 to 20
 //!
 //! ok <n>                   the reply: n results, best first
+//! ok <n> keyword-only      the same, found by keyword alone (no embedder)
 //! hit <score> <modified_ns> <offset> <len> <path>    n lines; score in 0..=1000
 //! err <why>                or why nothing was looked for
 //! ```
@@ -151,6 +152,9 @@ impl Hit {
 pub enum Reply {
     /// The hits, best first: at most [`MAX_HITS`].
     Hits(Vec<Hit>),
+    /// The hits, found by keyword alone: the index has no embedder, or its
+    /// model could not be mapped.
+    Keyword(Vec<Hit>),
     /// Nothing was looked for, and why.
     Err(String),
 }
@@ -160,13 +164,8 @@ impl Reply {
     /// bytes, whatever it held.
     pub fn encode(&self) -> String {
         match self {
-            Self::Hits(hits) => hits
-                .iter()
-                .fold(format!("ok {}", hits.len()), |mut out, hit| {
-                    out.push('\n');
-                    out.push_str(&hit.line());
-                    out
-                }),
+            Self::Hits(hits) => lines(format!("ok {}", hits.len()), hits),
+            Self::Keyword(hits) => lines(format!("ok {} keyword-only", hits.len()), hits),
             Self::Err(why) => format!("err {}", one_line(why)),
         }
     }
@@ -177,10 +176,30 @@ impl Reply {
             return words_ok(why, MAX_WHY).then(|| Self::Err(String::from(why)));
         }
         let mut lines = text.split('\n');
-        let count: usize = number(lines.next()?.strip_prefix("ok ")?)?;
+        let first = lines.next()?.strip_prefix("ok ")?;
+        let (count, keyword) = match first.strip_suffix(" keyword-only") {
+            Some(count) => (count, true),
+            None => (first, false),
+        };
+        let count: usize = number(count)?;
         let hits = lines.map(Hit::parse).collect::<Option<Vec<Hit>>>()?;
-        (hits.len() == count && count <= MAX_HITS).then_some(Self::Hits(hits))
+        if hits.len() != count || count > MAX_HITS {
+            return None;
+        }
+        Some(match keyword {
+            true => Self::Keyword(hits),
+            false => Self::Hits(hits),
+        })
     }
+}
+
+/// `first`, then each hit's line.
+fn lines(first: String, hits: &[Hit]) -> String {
+    hits.iter().fold(first, |mut out, hit| {
+        out.push('\n');
+        out.push_str(&hit.line());
+        out
+    })
 }
 
 /// Printable ASCII words of 1 to `max` bytes, not padded.
