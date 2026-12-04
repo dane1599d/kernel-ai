@@ -77,7 +77,8 @@ pub struct Changed {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
     /// Every committed object changed after the generation asked about, files
-    /// and folders. `fs` answers at most 64 rows a page, in `(changed, object)`
+    /// and folders, the home folder itself among them, with its path: a file
+    /// trashed straight from it changes only the home folder. `fs` answers at most 64 rows a page, in `(changed, object)`
     /// order; the OS half pages with `ChangesSince { since, after }` until `more`
     /// is false (#1148). A trashed, deleted or moved-out object is in no row: the
     /// home folder's handle no longer sees it, and the change to its folder is

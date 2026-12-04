@@ -36,6 +36,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentSpill
             | SelfTest::AgentClasses
             | SelfTest::AgentLease
+            | SelfTest::SearchIndex
             | SelfTest::LocalScript
             | SelfTest::Latency
             | SelfTest::ProcStop
@@ -503,6 +504,11 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
     ) {
         plan.push('\n');
         plan.push_str(crate::goal_tests::APPS);
+    }
+    // The search service, after llm and fs, its routes.
+    if test == SelfTest::SearchIndex {
+        plan.push('\n');
+        plan.push_str(&crate::search_tests::plan_line());
     }
     // `crasher`, which the supervisor restarts, and `maint`, after the shell.
     if test == SelfTest::MaintPropose {

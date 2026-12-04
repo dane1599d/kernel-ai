@@ -447,3 +447,49 @@ fn status_and_replies_say_keyword_only_until_the_embedder_comes() {
     let reply = search.query(&ask("hotel"), 0, &mut everything());
     assert!(reply.starts_with("ok 1\n"), "{reply}");
 }
+
+/// A file trashed straight from the home folder changes only the home folder,
+/// whose row carries its path: the file leaves the index at the next walk.
+#[test]
+fn a_file_trashed_straight_from_home_leaves_the_index() {
+    let mut home = trip();
+    home.write("/home/user/lighthouse.txt", "the lighthouse keeper's log");
+    let (mut search, _) = open(home, Disk::default(), Model::keyword());
+    search.walk(0).unwrap();
+    assert_eq!(search.index().files().count(), 3);
+    search.files_mut().delete("/home/user/lighthouse.txt");
+    assert!(matches!(
+        search.walk(1).unwrap(),
+        Walked::Indexed { removed: 1, .. }
+    ));
+    assert!(paths(&search.query(&ask("lighthouse"), 1, &mut everything())).is_empty());
+    assert_eq!(search.index().files().count(), 2);
+}
+
+/// `fs`'s generation counts the agent's own appends to the index: a walk that
+/// finds nothing to record moves its mark on without writing, so an idle home
+/// folder costs no write at all.
+#[test]
+fn a_walk_with_nothing_to_record_writes_nothing() {
+    let (mut search, _) = open(trip(), Disk::default(), Model::keyword());
+    search.walk(0).unwrap();
+    let appends = search.store().appends;
+    for round in 1..5 {
+        // The agent's own last append, seen by `changes(since)` with no rows.
+        search.files_mut().generation += 1;
+        let now = search.files_mut().generation;
+        search.walk(round).unwrap();
+        assert_eq!(search.index().generation, now);
+    }
+    assert_eq!(search.store().appends, appends, "no mark-only appends");
+    // The next real change writes the mark with its records.
+    search
+        .files_mut()
+        .write("/home/user/notes/flight.txt", "the flight to lisbon");
+    search.walk(9).unwrap();
+    assert_eq!(search.store().appends, appends + 1);
+    let disk = search.store().clone();
+    let home = core::mem::take(search.files_mut());
+    let (again, _) = open(home, disk, Model::keyword());
+    assert_eq!(again.index().generation, search.index().generation);
+}
