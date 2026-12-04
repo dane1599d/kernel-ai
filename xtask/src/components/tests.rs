@@ -115,6 +115,12 @@ fn the_shipping_images_run_the_check_and_only_the_test_images_build_fixtures() {
         ("vbox/mod.rs", include_str!("../vbox/mod.rs")),
     ] {
         assert!(source.contains("components::check_no_test_only("), "{name}");
+        // On the image as made, after the repository's targets join it (r252).
+        let made = source.split_once("image_modules(").map(|(_, after)| after);
+        assert!(
+            made.is_some_and(|after| after.contains("components::check_no_test_only(")),
+            "{name}"
+        );
         assert!(!source.contains("build_for_tests"), "{name}");
     }
     // The tasks that boot test cases (build, test, the smoke) and tune build

@@ -231,7 +231,12 @@ fn execute(options: &Options) -> Result<(), String> {
     modules = shared;
     // The built-in apps as the image's signed repository (ADR 0011 §8).
     let mut image = pkgrepo::image(&root, &versions)?;
-    modules.extend(versions);
+    // An offered test agent rides in the repository alone, not on the
+    // drive as well (r252).
+    let drive = versions
+        .into_iter()
+        .filter(|m| !components::agents::is_offer_file(&m.path));
+    modules.extend(drive);
     let repository = std::mem::take(&mut image.modules);
     let mut modules = crate::image::modules::image_modules(
         crate::image::modules::Image::Run,

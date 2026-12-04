@@ -17,8 +17,10 @@
 //! 5. `remove agentask` stops it, and drops its ask.
 //! 6. `undo` brings the same package back as badge 7, and it runs.
 //!
-//! The badges are in the shell's replies, which the kernel's terminal logs
-//! (xtask's case).
+//! The badges are in the shell's audit lines (xtask's case). Each drop is
+//! proved from the shell (r252): its `log` holds one more of agentask's asks
+//! dropped after each stop, and the card's `y` on the dropped ask runs
+//! nothing (`answered after its agent was retired`).
 
 use crate::agent_desk_tests::{START, TERM_TITLE, click, wait};
 use crate::app_editor_files_tests::shell;
@@ -29,7 +31,10 @@ use alloc::format;
 use alloc::string::String;
 
 const CASE: &str = "agent-pkg-install";
-/// The agent's plan line: a package's comphost, its badge given at run.
+/// The agent's plan line, agent-pkg-run's: a package's comphost, its badge
+/// given at run. comphost's agent mode needs both routes, `llm` and the
+/// shell, whether or not the agent prompts; the burst covers its compile of
+/// the component at start.
 pub const AGENT: &str = "agentask program=comphost caps=serve+component+call uses=llm+shell start=pkg agent=pkg pages=8192 stack_pages=512 burst_ms=20000 agent";
 const NAME: &str = "agentask";
 const INSTALL: &str = "install agentask";
@@ -105,19 +110,36 @@ fn card(want: &str) -> Result<String, &'static str> {
     }
 }
 
-/// `key` on the card, past its settle time, until it goes.
+/// `key` on the card, past its settle time, until the question it answers
+/// goes. It stops the moment that question is gone, so no further press
+/// reaches a card that came up after it (agentask's own ask) (r252).
 fn answer(key: &[u8; 2]) -> Result<(), &'static str> {
+    let asked = ask_box::question();
+    let gone = || !ask_box::shown() || ask_box::question() != asked;
     threads::sleep_ms(SETTLE_MS);
     for _ in 0..MAX_KEYS {
-        type_keys(key);
-        threads::sleep_ms(KEY_MS);
-        type_keys(key);
-        threads::sleep_ms(KEY_MS);
-        if !ask_box::shown() {
-            return Ok(());
+        for _ in 0..2 {
+            type_keys(key);
+            if until(KEY_MS, gone) {
+                return Ok(());
+            }
         }
     }
     Err("agent-pkg-install: the card took no answer")
+}
+
+/// How many of agentask's asks the shell's log holds as dropped.
+fn dropped() -> Result<usize, &'static str> {
+    let log = shell("log")?;
+    let theirs =
+        |l: &&str| l.contains("[agentask]") && l.contains("dropped: the agent was retired");
+    Ok(log.lines().filter(theirs).count())
+}
+
+/// Whether the shell's log holds a made install of agentask.
+fn installs_logged() -> Result<bool, &'static str> {
+    let log = shell("log")?;
+    Ok(log.lines().any(|l| l.contains("install agentask: ran")))
 }
 
 /// The shell's answer to `line`, which must start with `want`.
@@ -142,15 +164,23 @@ fn install(at: &mut (i32, i32)) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The agent stopped, and its waiting ask gone from the card.
-fn stopped(what: &str) -> Result<(), &'static str> {
+/// The agent stopped, and its waiting ask dropped: the shell's log holds
+/// `drops` of them now, and the card's `y` on it runs nothing.
+fn stopped(what: &str, drops: usize) -> Result<(), &'static str> {
     if !until(UP_MS, || !running(NAME)) {
         log!("{CASE}: {NAME} still runs after {what}");
         return Err("agent-pkg-install: the agent still runs");
     }
-    if !until(UP_MS, || !ask_box::shown()) {
-        return Err("agent-pkg-install: the agent's ask is still on the card");
+    let held = dropped()?;
+    if held != drops {
+        log!("{CASE}: the shell's log holds {held} of {NAME}'s asks dropped, not {drops}");
+        return Err("agent-pkg-install: the agent's ask was not dropped");
     }
+    log!("{CASE}: after {what}, the shell's log holds {drops} of {NAME}'s asks dropped");
+    // The dropped question stays on the card until answered: its y runs
+    // nothing, as the shell's audit line shows.
+    card(ROW)?;
+    answer(&YES)?;
     Ok(())
 }
 
@@ -166,21 +196,21 @@ pub fn check() -> Result<(), &'static str> {
     typed(&mut at, INSTALL)?;
     card(NAME)?;
     answer(&NO)?;
-    if until(QUIET_MS, || running(NAME)) {
-        return Err("agent-pkg-install: the Deny started the agent");
+    if until(QUIET_MS, || running(NAME)) || installs_logged()? {
+        return Err("agent-pkg-install: the Deny installed the agent");
     }
     log!("{CASE}: the install asked on the card, and its Deny installed nothing");
 
     install(&mut at)?;
     log!("{CASE}: the Allow installed {NAME}; it runs, and its {ROW} asks on the card");
     expect("undo", "ok Undone:")?;
-    stopped("the install's undo")?;
+    stopped("the install's undo", 1)?;
     log!("{CASE}: undo took the install back: {NAME} stopped, and its ask was dropped");
 
     install(&mut at)?;
     log!("{CASE}: installed again on the Allow; it runs, and its {ROW} asks again");
     expect("remove agentask", "ok Removed agent agentask")?;
-    stopped("the remove")?;
+    stopped("the remove", 2)?;
     log!("{CASE}: remove stopped {NAME}, and its ask was dropped");
 
     expect("undo", "ok Undone:")?;

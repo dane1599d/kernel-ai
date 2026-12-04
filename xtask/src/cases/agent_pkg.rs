@@ -30,12 +30,14 @@ pub const CASES: &[TestCase] = &[
             "agent-pkg-install: the install asked on the card, and its Deny installed nothing",
             "; agent agentask is badge 5",
             "agent-pkg-install: the Allow installed agentask; it runs, and its process_stop asks on the card",
-            "dropped: the agent was retired",
+            "agent-pkg-install: after the install's undo, the shell's log holds 1 of agentask's asks dropped",
+            "answered after its agent was retired",
             "agent-pkg-install: \"undo\" answered \"ok Undone: agent agentask removed",
             "agent-pkg-install: undo took the install back: agentask stopped, and its ask was dropped",
             "; agent agentask is badge 6",
             "agent-pkg-install: installed again on the Allow; it runs, and its process_stop asks again",
             "agent-pkg-install: \"remove agentask\" answered \"ok Removed agent agentask: it is stopped at the door",
+            "agent-pkg-install: after the remove, the shell's log holds 2 of agentask's asks dropped",
             "agent-pkg-install: remove stopped agentask, and its ask was dropped",
             "agent agentask back as badge 7",
             "agent-pkg-install: a Deny installed nothing; an Allow ran agentask, undo took it back; another Allow ran it again, remove stopped it, and undo brought it back",
@@ -49,6 +51,9 @@ pub const CASES: &[TestCase] = &[
             super::ROOM_WARNING,
             "agent badge",
             "the agent faulted",
+            // Each comphost run of the fixture makes one effect, ticket 1, so
+            // this forbids any of them running. A refused one may be logged
+            // (`effect 1 refused`), as the retire tells the agent.
             "agentfix: effect 1 ran",
             "is badge 8",
             "pkg did not remove",

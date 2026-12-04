@@ -51,6 +51,13 @@ pub fn module_path(agent: &AgentFixture) -> String {
     format!("test/{}.kpkg", agent.name)
 }
 
+/// Whether `path` is an offered fixture's boot file, which `pkgrepo` packs
+/// into the image's repository: the image carries it there alone, not as a
+/// boot file too (r252).
+pub fn is_offer_file(path: &str) -> bool {
+    AGENTS.iter().any(|a| a.offered && module_path(a) == path)
+}
+
 /// The agent package for `component`, a built module, with `manifest` in its
 /// `kai.app` section, checked as `pkg` and the shell will check it.
 pub fn bundle(name: &str, mut component: Vec<u8>, manifest: &str) -> Result<Vec<u8>, String> {
@@ -137,6 +144,8 @@ mod tests {
             kaiagent::package::check(&bundle(agent.name, module, &manifest).unwrap()).unwrap();
         assert_eq!(checked.header.name, "agentask");
         assert!(checked.manifest.allows("process_stop"));
-        assert_eq!(checked.manifest.actions.len(), 1);
+        assert_eq!(checked.manifest.actions.len(), 1); // It rides in the repository alone; agentfix stays a boot file.
+        assert!(is_offer_file("test/agentask.kpkg"));
+        assert!(!is_offer_file("test/agentfix.kpkg"));
     }
 }
