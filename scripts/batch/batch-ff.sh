@@ -47,6 +47,10 @@ wait_ci() {  # $1 branch, $2 sha -> prints run id when completed
   return 1
 }
 
+# Returns 0 when the gates are green, 1 when one is not, and 2 when the job
+# listing is still empty after its retries (12-04: an empty second read of a
+# green batch failed the ">= 11 jobs" test and the PR was unlabelled with no
+# reason): the batch is not judged, it is stopped as a CI that did not finish.
 gates_green() {  # $1 run id
   # A GitHub 5xx returns nothing; retry, so a green batch isn't read as red
   # and split (10-30: a 502 split a fully green batch of #473 and #460).
@@ -56,6 +60,7 @@ gates_green() {  # $1 run id
     [ -n "$g" ] && break
     sleep 30
   done
+  [ -n "$g" ] || { echo "    the job listing failed"; return 2; }
   echo "$g" | sed 's/^/    /'
   # A no-boot batch needs lint, and every boot job that ran green: ci.yml skips
   # them only when its `noboot` job finds that nothing the batch changes
@@ -253,7 +258,9 @@ verify() {
   echo "  batch PR #$bpr, head ${c:0:7}, waiting for CI"
   id=$(wait_ci "$name" "$c") || stop "CI did not finish; STOPPING"
   echo "  run $id"
-  if ! gates_green "$id" && observe_only "$id"; then
+  gates_green "$id"; rc=$?
+  [ $rc = 2 ] && stop "CI did not finish (the job listing failed); STOPPING"
+  if [ $rc != 0 ] && observe_only "$id"; then
     if [ -n "$rerun" ]; then
       echo "  the known-flake re-run was used before a resume; not re-running again"
     else
@@ -265,7 +272,9 @@ verify() {
       echo "  re-run $id"
     fi
   fi
-  gates_green "$id" || { failed_cases "$id"; compile_errors "$id"; stop "batch NOT green; STOPPING (fall back to merge-chain.sh)"; }
+  gates_green "$id"; rc=$?
+  [ $rc = 2 ] && stop "CI did not finish (the job listing failed); STOPPING"
+  [ $rc = 0 ] || { failed_cases "$id"; compile_errors "$id"; stop "batch NOT green; STOPPING (fall back to merge-chain.sh)"; }
   others_ok "$name" "$c"; rc=$?
   [ $rc = 2 ] && stop "CI did not finish (another workflow); STOPPING"
   [ $rc = 0 ] || stop "batch NOT green: another workflow failed; STOPPING"

@@ -39,7 +39,7 @@ mkpr() {  # n branch base files...
 }
 
 setup() {
-  rm -rf "$T/origin.git" "$T/work" "$T/prs" "$T/state" "$T"/kill-* "$T/fluency-dispatches" "$T/list-fails" "$T/others" "$T/others-fail" "$T/fail-with" "$T/compile.log" "$T"/on-ci-wait-* "$T/ci-waits" "$T/on-fluency-wait" "$T/ready-hook" "$T/fluency-hook" "$T/on-ready" "$T/moved-head" "$T/edit-fails" "$T/ffpid"
+  rm -rf "$T/origin.git" "$T/work" "$T/prs" "$T/state" "$T"/kill-* "$T/fluency-dispatches" "$T/list-fails" "$T/others" "$T/others-fail" "$T/fail-with" "$T/compile.log" "$T"/on-ci-wait-* "$T/ci-waits" "$T/on-fluency-wait" "$T/ready-hook" "$T/fluency-hook" "$T/on-ready" "$T/moved-head" "$T/edit-fails" "$T/jobs-empty" "$T/ffpid"
   git init -q --bare "$T/origin.git"
   git -C "$T/origin.git" symbolic-ref HEAD refs/heads/main
   git clone -q "$T/origin.git" "$T/work" 2>/dev/null
@@ -754,6 +754,24 @@ check "the failure is logged"                 'grep -q "#8: removing batch-ready
 check "no comment says the label is gone"     '! grep -q "pr comment 8 " "$T/gh.log"'
 check "the log does not claim it was removed" '! grep -q "#8 left out: .*label removed" "$L"'
 rm -f "$T/edit-fails"
+
+echo "== batch-ff.sh: an empty job listing is a CI that did not finish, not a red batch"
+setup
+touch "$T/jobs-empty"; ff 1; rm -f "$T/jobs-empty"
+check "it stops without judging the batch"    'has "the job listing failed" && has "CI did not finish (the job listing failed)" && ! has "NOT green"'
+
+echo "== batch-auto.sh: an empty job listing keeps the label and counts as a wait that ran out"
+setup
+: > "$T/gh.log"; touch "$T/jobs-empty"
+auto_wait "ran out of time waiting for CI"
+rm -f "$T/jobs-empty"
+check "labels kept, no failure claimed"       'grep -q "ran out of time waiting for CI" "$L" && ! grep -q "failed alone" "$L" && [ -s "$T/prs/1/labels" ] && ! grep -q "pr comment 1 " "$T/gh.log"'
+
+echo "== batch-auto.sh: a lone PR failing with no reason to read keeps its label"
+setup
+: > "$T/gh.log"
+CI_RESULT=cancelled auto_wait "failed alone"
+check "label kept, the reason said"           'grep -q "#1 failed alone, but no failure could be read from the run; label kept" "$L" && [ -s "$T/prs/1/labels" ] && ! grep -q "pr comment 1 " "$T/gh.log"'
 
 echo "branches left: $(branches)"
 [ $fails = 0 ] && echo "all batcher tests pass" || { echo "$fails batcher test(s) failed"; exit 1; }

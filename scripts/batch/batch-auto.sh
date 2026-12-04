@@ -256,6 +256,12 @@ batch() {  # PR numbers, or --resume, or --noboot and PR numbers; a failed batch
         return
       fi
       fails=$(grep -E "=failure|fluency run|failed case: |compile error: " "$out" | sed 's/^ *//; s/^failed case: xtask: //' | tr '\n' ' ')
+      # No reason read from the run (a cancelled job, a listing that was not
+      # whole): the PR is not blamed. Its label stays and the next batch tries.
+      if [ -z "${fails// /}" ]; then
+        say "#$1 failed alone, but no failure could be read from the run; label kept"
+        return
+      fi
       unlabel $1 "Batcher: this PR failed in a merge batch on its own: $fails. Fix it, push once, and add \`batch-ready\` again."
       say "#$1 failed alone: $fails"
     elif [ $# -gt 1 ]; then
