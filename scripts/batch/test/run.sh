@@ -782,5 +782,7 @@ rm -f "$T/state/batch-auto.stop"; : > "$T/state/batch-auto.log"
 CI_RESULT=neutral auto_wait "twice in a row"
 check "second time in a row: unlabelled"      'grep -q "#1 failed alone: no failure could be read from the run, twice in a row" "$L" && [ ! -s "$T/prs/1/labels" ] && grep -q "pr comment 1 .*twice in a row" "$T/gh.log"'
 
+. "$HERE/unlabel.sh"
+
 echo "branches left: $(branches)"
 [ $fails = 0 ] && echo "all batcher tests pass" || { echo "$fails batcher test(s) failed"; exit 1; }
