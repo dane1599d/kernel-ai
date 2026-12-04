@@ -120,10 +120,10 @@ fn desktop_pid() -> Option<u64> {
 // them by name (`shell/routes.rs`).
 use kabi::plan::shell_route;
 
-/// How long the shell waits for llm's `health` on `maint`'s behalf: llm answers
+/// How long the shell waits for llm's `status` on `maint`'s behalf: llm answers
 /// it between requests, and a model that is loading does not, which is not a
 /// failure to report.
-const MODEL_HEALTH_MS: u64 = 500;
+const MODEL_STATUS_MS: u64 = 500;
 
 /// The route to the llm service.
 fn llm() -> kabi::handle::Handle {

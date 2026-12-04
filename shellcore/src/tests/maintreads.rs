@@ -14,8 +14,8 @@ const MAINT: u64 = 4;
 
 /// A host with a scheduler that is `busy_permille` busy on `cpus` CPUs, a clock
 /// the test moves, and the model's `health` reply as it is told.
-struct MachineHost {
-    clock: Cell<u64>,
+pub(super) struct MachineHost {
+    pub(super) clock: Cell<u64>,
     cpus: u64,
     busy_permille: Cell<u64>,
     health: RefCell<Result<String, String>>,
@@ -23,7 +23,7 @@ struct MachineHost {
 }
 
 impl MachineHost {
-    fn new() -> Rc<Self> {
+    pub(super) fn new() -> Rc<Self> {
         Rc::new(Self {
             clock: Cell::new(100_000_000_000),
             cpus: 2,
@@ -75,7 +75,7 @@ impl Host for MachineHost {
         }
         Ok(s)
     }
-    fn model_health(&self) -> Result<String, String> {
+    fn model_status(&self) -> Result<String, String> {
         self.health.borrow().clone()
     }
 }
@@ -116,7 +116,7 @@ fn the_models_state_is_the_word_in_healths_status_and_nothing_around_it() {
     };
     // llm does not answer: an error, not a state.
     assert!(read(&mut shell).starts_with("err "));
-    *host.health.borrow_mut() = Ok("ok Qwen at /models/q.gguf; status state=failed tps10=0".into());
+    *host.health.borrow_mut() = Ok("ok status state=failed tps10=0".into());
     assert_eq!(read(&mut shell), "ok health state=failed");
     *host.health.borrow_mut() = Ok(format!("err {}", llmproto::chat::NO_MODEL));
     assert_eq!(read(&mut shell), "ok health state=none");

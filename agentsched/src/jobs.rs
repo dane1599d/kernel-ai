@@ -231,13 +231,17 @@ pub enum WhileJob {
 /// requests, and `agent-stop` of the running job by its own agent, stop it:
 /// no agent's request stops another agent's job.
 /// An agent's polls (`agent-take`, the 1 s planner turn), its other commands,
-/// `warm` and `health` (the Monitor's, every second) are answered without
+/// `warm`, `health` and `status` (the Monitor's, every second, and `maint`'s) are answered without
 /// stopping it, as are requests an agent may not send: else each poll restarted
 /// the job from its prompt and it never finished (bug hunt #19).
 pub fn while_job(badge: u64, text: &str, running: u64, owner: u64) -> WhileJob {
     let command = text.split([' ', '\n']).next().unwrap_or("");
     // The person's quota commands ([`quota`]) are answered beside the job.
-    if !may_serve(badge, text) || matches!(command, "warm" | "health" | "quota-set" | "quota-list")
+    if !may_serve(badge, text)
+        || matches!(
+            command,
+            "warm" | "health" | "status" | "quota-set" | "quota-list"
+        )
     {
         return WhileJob::Answer;
     }

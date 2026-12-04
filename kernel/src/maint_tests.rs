@@ -17,6 +17,8 @@
 //! has been over 4% busy for 4 seconds". The loop's line and the load's come in
 //! either order, one each.
 //!
+//! The panel's header shows `maint` as working while it makes steps.
+//!
 //! The kernel cannot read the console, so the case watches the crasher restart
 //! six times, three more than the proposal needs, which is seconds more than
 //! `maint`'s half-second reads and the shell's pass need; the proposal's line is

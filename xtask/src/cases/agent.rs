@@ -550,6 +550,7 @@ pub(super) const CASES: &[TestCase] = &[
             "maint-propose: maint and the crasher are up",
             "crasher restarted 3 times in 10 minutes. See whether it is running with ps?",
             "The CPU has been over 4% busy for 4 seconds. See what is running with ps?",
+            "desktop: the panel shows the agents: maint working",
             "desktop: the history shows maint's line (75 characters)",
             "desktop: the history shows maint's line (73 characters)",
             "maint-propose: the crasher restarted 6 times and maint was still running",
