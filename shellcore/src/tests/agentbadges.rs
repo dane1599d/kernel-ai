@@ -257,7 +257,7 @@ fn a_retried_reconcile_restores_each_agent_once() {
     let list = format!("\nnotes-agent {0}\nmail-agent {0}", hex(&SHA));
     answer(&host, "agent-list", Ok(&list));
     has_manifest(&host, "notes-agent", &SHA, 5);
-    answer(&host, "agent-manifest mail-agent", Err(fake_host::SILENT));
+    answer(&host, "agent-manifest mail-agent", Err(fake_agents::SILENT));
     let mut shell = shell(&host);
     assert!(!shell.reconcile_agents());
     assert!(shell.roster_mut().by_name("notes-agent").is_none());
@@ -347,4 +347,124 @@ fn shell_of(host: &Rc<FakeHost>) -> Shell {
     let mut shell = shell(host);
     assert!(shell.reconcile_agents());
     shell
+}
+
+/// rc82: agents left installed but not restored hold their places in the
+/// file, so no install takes the roster past its cap.
+#[test]
+fn kept_agents_count_toward_the_cap() {
+    let host = FakeHost::new();
+    let next = agentid::FIRST_PACKAGED + agentid::MAX_PACKAGED as u32;
+    let mut text = format!("kai-agents 1\nnext {next}\n");
+    let mut list = String::new();
+    for n in 0..agentid::MAX_PACKAGED as u32 {
+        text.push_str(&format!(
+            "agent {} a{n} {}\n",
+            agentid::FIRST_PACKAGED + n,
+            hex(&SHA)
+        ));
+        list.push_str(&format!("\na{n} {}", hex(&SHA)));
+    }
+    *host.agents_file.borrow_mut() = Some(text.clone());
+    // pkg lists them all, and has no manifest for any this start.
+    answer(&host, "agent-list", Ok(&list));
+    let mut shell = shell_of(&host);
+    let refused = shell.install_agent(named("mail-agent"), SHA).unwrap_err();
+    assert!(refused.contains("32 agents are installed"), "{refused}");
+    assert_eq!(host.agents_file.borrow().as_deref(), Some(text.as_str()));
+}
+
+/// rc82: the start's notice names only the removes `pkg` made.
+#[test]
+fn the_notice_names_only_what_pkg_removed() {
+    let host = FakeHost::new();
+    let list = format!("\nnotes-agent {0}\nmail-agent {0}", hex(&SHA));
+    answer(&host, "agent-list", Ok(&list));
+    answer(&host, "agent-remove notes-agent", Ok("generation 3 from 2"));
+    answer(
+        &host,
+        "agent-remove mail-agent",
+        Err("not removed: the disk is full"),
+    );
+    let mut shell = shell_of(&host);
+    let told = shell.take_notices().join("\n");
+    assert!(told.contains("notes-agent (the roster"), "{told}");
+    assert!(!told.contains("mail-agent"), "{told}");
+}
+
+/// rc82: a saved agent whose `agent-list` line is out of shape is kept, not
+/// retired: nothing says it is not installed.
+#[test]
+fn an_unread_list_line_keeps_its_agent() {
+    let host = FakeHost::new();
+    let text = format!("kai-agents 1\nnext 7\nagent 6 notes-agent {}\n", hex(&SHA));
+    *host.agents_file.borrow_mut() = Some(text.clone());
+    answer(&host, "agent-list", Ok("\nnotes-agent ABCD"));
+    let mut shell = shell_of(&host);
+    assert!(!took_off(&host), "{:?}", asked(&host));
+    assert_eq!(host.agents_file.borrow().as_deref(), Some(text.as_str()));
+    assert!(shell.install_agent(manifest(), SHA).is_err());
+}
+
+/// rc82: a retire's file write that fails is written again until it holds,
+/// so the retired agent's line does not wait on disk for the next start.
+#[test]
+fn a_retire_not_saved_is_saved_again() {
+    let host = FakeHost::new();
+    let mut shell = started(&host);
+    let id = shell.install_agent(manifest(), SHA).unwrap();
+    host.agents_write_fails.set(true);
+    shell.retire_agent(id).unwrap();
+    assert!(
+        host.agents_file
+            .borrow()
+            .as_deref()
+            .unwrap()
+            .contains("notes-agent")
+    );
+    shell.retry_badges();
+    host.agents_write_fails.set(false);
+    shell.retry_badges();
+    assert_eq!(
+        host.agents_file.borrow().as_deref(),
+        Some("kai-agents 1\nnext 6\n")
+    );
+}
+
+/// rc82: every retire tells llm `agent-retire`, again until llm says `ok`,
+/// at start as after it.
+#[test]
+fn llm_is_told_of_each_retire_until_it_takes_it() {
+    let host = FakeHost::new();
+    let mut shell = started(&host);
+    let id = shell.install_agent(manifest(), SHA).unwrap();
+    answer(&host, "llm agent-retire 5", Err(fake_agents::SILENT));
+    shell.retire_agent(id).unwrap();
+    let told = |host: &FakeHost| {
+        asked(host)
+            .iter()
+            .filter(|a| *a == "llm agent-retire 5")
+            .count()
+    };
+    assert_eq!(told(&host), 1);
+    shell.retry_badges();
+    assert_eq!(told(&host), 2);
+    host.agent_pkg.borrow_mut().clear();
+    shell.retry_badges();
+    shell.retry_badges();
+    assert_eq!(told(&host), 3, "told until it said ok, then no more");
+    // At start: a saved agent pkg does not install, llm silent at first.
+    let host = FakeHost::new();
+    let text = format!("kai-agents 1\nnext 7\nagent 6 notes-agent {}\n", hex(&SHA));
+    *host.agents_file.borrow_mut() = Some(text);
+    answer(&host, "llm agent-retire 6", Err(fake_agents::SILENT));
+    answer(&host, "agent-list", Ok(""));
+    let mut shell = shell_of(&host);
+    host.agent_pkg.borrow_mut().clear();
+    shell.retry_badges();
+    let retires = asked(&host)
+        .iter()
+        .filter(|a| *a == "llm agent-retire 6")
+        .count();
+    assert_eq!(retires, 2);
 }

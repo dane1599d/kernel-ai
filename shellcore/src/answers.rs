@@ -153,6 +153,12 @@ impl Shell {
                 false => self.answer_quota(pending, text),
             };
         }
+        if pending.agent.is_some() {
+            return match is_show(text) {
+                true => self.show_agent_ask(pending),
+                false => self.answer_agent(pending, text),
+            };
+        }
         if pending.memory.is_some() {
             return match is_show(text) {
                 true => self.show_memory_ask(pending),

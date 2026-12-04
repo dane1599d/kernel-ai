@@ -47,7 +47,7 @@ impl Shell {
         let Some(saved) = self.badges.pending.clone() else {
             return true;
         };
-        let listed = match self.host.agent_pkg("agent-list") {
+        let (listed, unread) = match self.host.agent_pkg("agent-list") {
             Err(_) => return false,
             Ok(Ok(text)) => listed(&text),
             Ok(Err(why)) => {
@@ -66,6 +66,10 @@ impl Shell {
                 .iter()
                 .any(|(n, sha)| *n == entry.name && *sha == entry.sha);
             found.push(match installed {
+                // A line out of shape is no proof it is not installed (rc82).
+                _ if unread.contains(&entry.name) => {
+                    Found::Keep(String::from("pkg's list line for it is out of shape"))
+                }
                 true => match self.saved_manifest(entry) {
                     Ok(found) => found,
                     Err(()) => return false,
@@ -104,11 +108,9 @@ impl Shell {
         }
         for (name, _) in &listed {
             let known = restored_or_kept(&saved, &restored, &self.badges.kept, name);
-            if !known {
-                self.remove_unknown(name);
-                if !gone.iter().any(|(n, _)| n == name) {
-                    gone.push((name.clone(), String::from("the roster has no badge for it")));
-                }
+            // Only a remove `pkg` made is told as one (rc82).
+            if !known && self.remove_unknown(name) && !gone.iter().any(|(n, _)| n == name) {
+                gone.push((name.clone(), String::from("the roster has no badge for it")));
             }
         }
         if !gone.is_empty() {
@@ -143,7 +145,7 @@ impl Shell {
                 "pkg's manifest answer is out of shape",
             )));
         };
-        let hex: String = entry.sha.iter().map(|b| format!("{b:02x}")).collect();
+        let hex = crate::agentinstall::hex(&entry.sha);
         let package = format!("{} sha256=", entry.name);
         if !head.starts_with(&format!("{package}{hex} place=installed ")) {
             return Ok(match head.strip_prefix(&package) {
@@ -161,28 +163,30 @@ impl Shell {
     }
 
     /// Saved agent `entry`, not given its badge back for `why`: llm is told
-    /// it is retired, and its memories go as a retire's do.
+    /// it is retired, until it says `ok` (rc82), and its memories go as a
+    /// retire's do.
     fn retire_saved(&mut self, entry: &Saved, why: &str) {
-        let told = self
-            .host
-            .agent_llm(&format!("agent-retire {}", entry.badge));
         self.host.audit(&format!(
-            "agents: {} (badge {}) is retired at start: {why}; llm: {told:?}",
+            "agents: {} (badge {}) is retired at start: {why}",
             entry.name, entry.badge
         ));
+        self.badges.untold.push(entry.badge);
+        self.tell_retired();
         self.trash_agents_memories(&entry.name);
     }
 
     /// Installed agent `name`, with no badge: removed, and its memories with
-    /// it once `pkg` has.
-    fn remove_unknown(&mut self, name: &str) {
+    /// it once `pkg` has. Whether `pkg` removed it.
+    fn remove_unknown(&mut self, name: &str) -> bool {
         let said = self.host.agent_pkg(&format!("agent-remove {name}"));
         self.host.audit(&format!(
             "agents: {name} is installed with no badge on the roster, so it is removed: {said:?}"
         ));
-        if matches!(said, Ok(Ok(_))) {
+        let removed = matches!(said, Ok(Ok(_)));
+        if removed {
             self.trash_agents_memories(name);
         }
+        removed
     }
 
     /// Restored agent `badge`: llm is told of it first, then it is run under
@@ -220,18 +224,23 @@ fn restored_or_kept(saved: &[Saved], restored: &[u32], kept: &[Saved], name: &st
             .any(|e| e.name == name && restored.contains(&e.badge))
 }
 
-/// `agent-list`'s lines after `ok`: each `<name> <sha256>`; a line out of
-/// shape is left out, so its agent counts as not installed.
-fn listed(text: &str) -> Vec<Listed> {
-    text.lines()
-        .filter_map(|line| {
-            let (name, hex) = line.split_once(' ')?;
-            Some((String::from(name), unhex(hex)?))
-        })
-        .collect()
+/// `agent-list`'s lines after `ok`: each `<name> <sha256>`; and the first
+/// word of each line out of shape, whose saved agent is kept, not retired.
+fn listed(text: &str) -> (Vec<Listed>, Vec<String>) {
+    let mut listed = Vec::new();
+    let mut unread = Vec::new();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        let (name, hex) = line.split_once(' ').unwrap_or((line, ""));
+        match unhex(hex) {
+            Some(sha) => listed.push((String::from(name), sha)),
+            None => unread.push(String::from(name)),
+        }
+    }
+    (listed, unread)
 }
 
-fn unhex(text: &str) -> Option<[u8; 32]> {
+/// 64 lowercase hex digits as a SHA-256.
+pub(crate) fn unhex(text: &str) -> Option<[u8; 32]> {
     let bytes = text.as_bytes();
     if bytes.len() != 64 || !bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;

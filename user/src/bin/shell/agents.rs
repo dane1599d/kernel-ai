@@ -176,18 +176,20 @@ static RECONCILED: AtomicBool = AtomicBool::new(false);
 static RECONCILE_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The start's reconcile of the roster with `pkg`, tried every
-/// [`LLM_LOOK_NS`] until `pkg` answers.
+/// [`LLM_LOOK_NS`] until `pkg` answers; then a retire's file write and llm
+/// `agent-retire`, at the same pace, until each is done.
 pub fn reconcile(shell: &mut Shell) {
-    if RECONCILED.load(Ordering::Relaxed) {
-        return;
-    }
     let now = sys::time_ns();
     let tried = RECONCILE_NS.load(Ordering::Relaxed);
     if tried != 0 && now.saturating_sub(tried) < LLM_LOOK_NS {
         return;
     }
     RECONCILE_NS.store(now, Ordering::Relaxed);
-    RECONCILED.store(shell.reconcile_agents(), Ordering::Relaxed);
+    // Once done, what a retire left undone is tried again at the same pace.
+    match RECONCILED.load(Ordering::Relaxed) {
+        true => shell.retry_badges(),
+        false => RECONCILED.store(shell.reconcile_agents(), Ordering::Relaxed),
+    }
 }
 
 /// `pkg`'s answer to one of the shell's agent requests, as long as one
