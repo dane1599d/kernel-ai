@@ -5,8 +5,9 @@
 //!
 //! The plan is `fs`, `pkg` on the test image's repository (which offers
 //! `agentask`, `xtask`'s `pkgrepo::agents`), llm, `cc`, `desktop`, the shell
-//! with routes to `desktop` and `pkg`, the Terminal's window, and the agent's
-//! line (`agent=pkg`). In order:
+//! with routes to `desktop` and `pkg`, the Terminal's window, the agent's
+//! line (`agent=pkg`), and `build-3`, the process its effect stops, so the
+//! shell finds it and asks. In order:
 //!
 //! 1. `install agentask`, typed in the Terminal, asks on desktop's card; `n`
 //!    installs nothing, and nothing runs.
@@ -36,6 +37,11 @@ const CASE: &str = "agent-pkg-install";
 /// shell, whether or not the agent prompts; the burst covers its compile of
 /// the component at start.
 pub const AGENT: &str = "agentask program=comphost caps=serve+component+call uses=llm+shell start=pkg agent=pkg pages=8192 stack_pages=512 burst_ms=20000 agent";
+/// The process agentask's effect stops (`apps/agent-fixture`'s ARGS): a
+/// process, not a service, so the effect is the `process_stop` its manifest
+/// holds. Without it the shell asks the agent which one it meant, and no
+/// card comes (#1913's first CI run).
+const TARGET: &str = "build-3 program=spinner pages=64 idle=1 unsupervised";
 const NAME: &str = "agentask";
 const INSTALL: &str = "install agentask";
 /// The row the agent's one effect asks for (`apps/agent-fixture`).
@@ -56,7 +62,7 @@ const QUIET_MS: u64 = 10_000;
 
 pub fn plan() -> String {
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{AGENT}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{AGENT}\n{TARGET}",
         kabi::plan::FS,
         kabi::plan::system::PKG,
         crate::llm::plan_line(),

@@ -1,5 +1,7 @@
 //! M, packaged agents (P4d): an agent the image's repository offers,
-//! installed on the person's card, removed, and each undone.
+//! installed on the person's card, removed, and each undone. Only this
+//! table's case boots with that repository (`offers_agents`), so every
+//! other case's catalogue is the image's apps alone.
 
 use super::{TestCase, case};
 use crate::blklog::Data;
@@ -56,10 +58,14 @@ pub const CASES: &[TestCase] = &[
             // (`effect 1 refused`), as the retire tells the agent.
             "agentfix: effect 1 ran",
             "is badge 8",
+            // The process the effect stops is in the plan, so the shell asks
+            // on the card rather than ask the agent which one it meant.
+            "No service or process named build-3",
             "pkg did not remove",
             "the image's agent agentask is refused",
         ],
         data: Some(DATA),
+        offers_agents: true,
         memory_mib: Some(MIB),
         min_timeout: Some(Duration::from_secs(900)),
         ..case("agent-pkg-install", "test=agent-pkg-install")

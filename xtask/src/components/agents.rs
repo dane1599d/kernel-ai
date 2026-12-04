@@ -4,8 +4,9 @@
 //! `kaiagent::package::check` reads one. A test image carries it as boot file
 //! `test/<name>.kpkg`, which the `agent-pkg-run` case's kernel writes into
 //! `/home/user`; [`super::check_no_test_only`] refuses an image that has one.
-//! An [`AgentFixture::offered`] one the test image's signed repository also
-//! offers (P4d, `pkgrepo::agents`), for the `agent-pkg-install` case.
+//! An [`AgentFixture::offered`] one a second signed repository of the test
+//! image's also offers (P4d, `pkgrepo::agents`), which only the
+//! `agent-pkg-install` case boots with (`TestCase::offers_agents`).
 
 use crate::esp::Module;
 use std::fs;
@@ -20,7 +21,8 @@ pub struct AgentFixture {
     pub dir: &'static str,
     /// Its manifest's file in `dir`.
     pub manifest: &'static str,
-    /// The test image's repository offers it, for an install that asks.
+    /// The repository a case that `offers_agents` boots with offers it, for
+    /// an install that asks.
     pub offered: bool,
 }
 

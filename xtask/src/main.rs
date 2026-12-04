@@ -521,13 +521,9 @@ fn execute(options: &Options) -> Result<(), String> {
                 }
                 _ => None,
             };
-            if let Some(package) = case.tampered {
-                pkgrepo::flip(&mut modules, package)?;
-            }
+            pkgrepo::for_case(&mut modules, &mut image, case)?;
             esp::make_esp(&esp, &kernel, &modules, &efi, &cmdline)?;
-            if let Some(package) = case.tampered {
-                pkgrepo::flip(&mut modules, package)?;
-            }
+            pkgrepo::for_case(&mut modules, &mut image, case)?;
             modules.truncate(shared);
             let firmware = wsl::firmware(wsl.as_ref(), &qemu, &target_dir)?;
             // A chained slot boot starts on the variables the last boot left.

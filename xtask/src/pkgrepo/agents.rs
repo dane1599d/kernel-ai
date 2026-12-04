@@ -1,4 +1,5 @@
-//! The agents a test image's repository offers (P4d): each
+//! The agents a test image's offering repository offers (P4d), which only
+//! a case that `offers_agents` boots with: each
 //! [`AgentFixture::offered`](crate::components::agents::AgentFixture) package
 //! the boot drive carries, as a `kind agent` target whose index grant is its
 //! manifest's action count, as `kaiagent::package::offered` checks it. `pkg`
