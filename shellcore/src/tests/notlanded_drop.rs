@@ -61,6 +61,23 @@ impl FakeHost {
         reissued.then(|| Err(format!("Dropped: {next} was handed out again")))
     }
 
+    /// As `State::write`: a log written with no action of the line's open is one of
+    /// its own, and its Commit takes a number from the counter the files'
+    /// changes share, which the shell's ledger hears.
+    pub(super) fn log_only_commit(&self) {
+        // Only while a Commit with no answer is unsettled: the fake's other tests
+        // count transactions, and a log write takes one only in the real shell.
+        if !self.ledger.get().unsure() || self.open_txn.get().is_some() {
+            return;
+        }
+        let files = self.files.borrow().clone();
+        let mut txns = self.txns.borrow_mut();
+        txns.push((files.clone(), files));
+        let number = txns.len() as u64;
+        drop(txns);
+        self.with_ledger(|l| l.committed(number));
+    }
+
     /// As `Files::undo`: a number the line lost restores nothing, and a
     /// line that lost one restores no other.
     pub(super) fn undo_lost(&self, txn: u64) -> Option<Result<FsUndone, FsRefused>> {

@@ -133,7 +133,10 @@ impl Files {
             return Err(why);
         }
         let committed = ask(home, Request::Commit).and_then(|(reply, _)| match reply {
-            Reply::Committed { .. } => Ok(file),
+            Reply::Committed { generation } => {
+                self.heard_commit(generation);
+                Ok(file)
+            }
             other => Err(unexpected(&other)),
         });
         match committed {
@@ -278,11 +281,18 @@ impl Files {
         if self.with_ledger(|l| l.reissued(generation)) {
             let _ = ask(home, Request::Abort);
             return Err(format!(
-                "fs gave no answer to the last Commit and began this action as its number, {generation}: it did not land, and this makes no change"
+                "{}: {generation}; the earlier one did not land, and this makes no change",
+                ledger::REISSUED_BEGIN
             ));
         }
         self.with_ledger(|l| l.begin(generation));
         Ok(generation)
+    }
+
+    /// Something of the shell's own (the log, alone) committed as `generation`:
+    /// see [`Ledger::committed`].
+    pub fn heard_commit(&self, generation: u64) {
+        self.with_ledger(|l| l.committed(generation));
     }
 
     /// Whether a line's changes wait for their log line.

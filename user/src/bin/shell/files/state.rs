@@ -174,12 +174,17 @@ impl State {
     /// Writes the whole of file `name`, as one action of its own: a line that
     /// changed no files.
     pub fn write(&self, name: &str, text: &str, action: u64) -> Result<(), String> {
+        self.write_committed(name, text, action).map(|_| ())
+    }
+
+    /// [`State::write`], with the generation it committed as.
+    pub fn write_committed(&self, name: &str, text: &str, action: u64) -> Result<u64, String> {
         let dir = self
             .dir
             .ok_or_else(|| String::from("no /system/state here"))?;
         begin(dir, action)?;
         match self.write_in(name, text) {
-            Ok(()) => commit(dir).map(|_| ()),
+            Ok(()) => commit(dir),
             Err(why) => {
                 let _ = ask(dir, Request::Abort);
                 Err(why)

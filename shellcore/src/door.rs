@@ -117,7 +117,10 @@ impl Shell {
             Err(why) => {
                 // A loss `fs`'s refusal brought out is told to the log now: a
                 // line with no log write after would keep it for the next save.
-                self.settle_log();
+                // Only a refusal that left a loss to tell: not every hung `fs`.
+                if why.contains("Dropped") || why.contains(crate::ledger::REISSUED_BEGIN) {
+                    self.settle_log();
+                }
                 return Err(door_words(row, path, why));
             }
         };

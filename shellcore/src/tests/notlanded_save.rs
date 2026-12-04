@@ -110,9 +110,11 @@ fn a_typed_line_whose_commit_got_no_answer_is_not_told_done() {
 }
 
 /// A Commit that got no answer and was really dropped: `fs` hands its number
-/// to the next action, and the log must not carry the number twice.
+/// to the next commit, which in the real shell is the log's own write (a
+/// log-only action shares the counter), not the next save. The log's own commit
+/// is where it is found, and the earlier entry is told so, with the reason.
 #[test]
-fn a_dropped_commit_with_no_answer_does_not_give_two_entries_one_txn() {
+fn a_dropped_commit_with_no_answer_is_found_when_the_logs_own_write_takes_its_number() {
     let host = FakeHost::new();
     host.files
         .borrow_mut()
@@ -125,17 +127,23 @@ fn a_dropped_commit_with_no_answer_does_not_give_two_entries_one_txn() {
     host.commit_unknown.set(true);
     host.unknown_dropped.set(true);
     let first = shell.door_write(DOOR_APP, "/home/user/a.txt", b"new a\n", false, true);
-    assert!(first.unwrap_err().contains("may not have been saved"));
+    let why = first.unwrap_err();
+    assert!(why.contains("did not land"), "{why}");
     let first_id = shell.log.last_id();
-    // fs hands the dropped number out again: this save is refused, and the
-    // first entry is told it did not land.
-    let second = shell.door_write(DOOR_APP, "/home/user/b.txt", b"new b\n", false, true);
-    assert!(second.unwrap_err().contains("handed out again"));
-    assert_eq!(host.files.borrow()["b.txt"], "old b\n");
-    let first = shell.log.get(first_id).unwrap();
-    assert!(first.changes.is_empty(), "{first:?}");
-    assert!(first.outcome.contains("did not land"), "{}", first.outcome);
-    // The number is free again: the next save lands under it, alone.
+    let entry = shell.log.get(first_id).unwrap();
+    assert!(entry.changes.is_empty(), "{entry:?}");
+    assert!(
+        entry.outcome.contains("handed its number out again"),
+        "{}",
+        entry.outcome
+    );
+    assert!(
+        !entry.outcome.contains("dropped the action"),
+        "{}",
+        entry.outcome
+    );
+    assert_eq!(host.files.borrow()["a.txt"], "old a\n");
+    // The next save is its own, under a number of its own.
     shell
         .door_write(DOOR_APP, "/home/user/b.txt", b"new b\n", false, true)
         .unwrap();
