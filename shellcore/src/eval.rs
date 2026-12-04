@@ -117,6 +117,11 @@ impl Shell {
         {
             return reply;
         }
+        if !self.scope.contains("show")
+            && let Some(name) = input.strip_prefix("show agent ")
+        {
+            return self.show_agent(name.trim());
+        }
         // Package lines come before Rhai, unless their first word is a variable.
         if let Some(word) = pkg::line::first_word(input)
             && !self.scope.contains(word)

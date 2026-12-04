@@ -47,6 +47,16 @@ pub(crate) struct Badges {
     pub(crate) kept: Vec<Saved>,
     /// `pkg`'s last refusal to list its agents, audited once.
     pub(crate) list_refused: Option<String>,
+    /// The file as the roster is now was not written: written again by
+    /// [`Shell::retry_badges`], so a retired agent's line does not wait on
+    /// disk for the next start to give its badge back.
+    pub(crate) unsaved: bool,
+    /// Retired badges llm has not yet said `ok` to retiring: told again by
+    /// [`Shell::retry_badges`].
+    pub(crate) untold: Vec<u32>,
+    /// llm's last refusal of each retire it has not taken, audited once
+    /// until it changes (r242).
+    pub(crate) untold_said: Vec<(u32, String)>,
 }
 
 impl Shell {
@@ -98,23 +108,7 @@ impl Shell {
         manifest: kaiagent::Manifest,
         sha: [u8; 32],
     ) -> Result<agentid::AgentId, String> {
-        if self.unread.contains(&AGENTS) {
-            return Err(String::from(NOT_THIS_RUN));
-        }
-        if self.badges.pending.is_some() {
-            return Err(String::from(NOT_YET));
-        }
-        // Asked before the file is written: a refusal after it would leave
-        // a file the next start refuses (r238).
-        if let Some(kept) = self.badges.kept.iter().find(|k| k.name == manifest.id) {
-            return Err(format!(
-                "{} is installed and keeps badge {} until the shell restarts",
-                kept.name, kept.badge
-            ));
-        }
-        self.roster
-            .may_install(&manifest)
-            .map_err(|why| format!("the roster: {why}"))?;
+        self.may_install_agent(&manifest)?;
         let badge = self.roster.next_badge();
         let after = badge
             .checked_add(1)
@@ -137,11 +131,74 @@ impl Shell {
         Ok(id)
     }
 
-    /// Drops retired agent `badge` from the file. A write that fails is
-    /// audited: at the next start the agent is checked against `pkg` again.
+    /// Why [`Shell::install_agent`] would refuse `manifest` now, if it would:
+    /// asked before the file is written, since a refusal after it would leave
+    /// a file the next start refuses (r238), and before an install's card.
+    pub(crate) fn may_install_agent(&self, manifest: &kaiagent::Manifest) -> Result<(), String> {
+        if self.unread.contains(&AGENTS) {
+            return Err(String::from(NOT_THIS_RUN));
+        }
+        if self.badges.pending.is_some() {
+            return Err(String::from(NOT_YET));
+        }
+        if let Some(kept) = self.badges.kept.iter().find(|k| k.name == manifest.id) {
+            return Err(format!(
+                "{} is installed and keeps badge {} until the shell restarts",
+                kept.name, kept.badge
+            ));
+        }
+        // The kept ones hold places in the file too, which holds no more
+        // than the roster may (rc82).
+        let live = self
+            .roster
+            .iter()
+            .filter(|a| a.manifest().is_some())
+            .count();
+        if live + self.badges.kept.len() >= agentid::MAX_PACKAGED {
+            return Err(format!("the roster: {}", agentid::InstallError::Full));
+        }
+        self.roster
+            .may_install(manifest)
+            .map_err(|why| format!("the roster: {why}"))
+    }
+
+    /// Drops retired agent `badge` from the file, and tells llm it is
+    /// retired. What fails is tried again ([`Shell::retry_badges`]).
     pub(crate) fn forget_badge(&mut self, badge: u32) {
         self.badges.shas.retain(|(b, _)| *b != badge);
         self.save_badges();
+        self.badges.untold.push(badge);
+        self.tell_retired();
+    }
+
+    /// What a retire left undone, tried again: the file written as the
+    /// roster is now, and llm told of each retired badge.
+    pub fn retry_badges(&mut self) {
+        if self.badges.unsaved {
+            self.save_badges();
+        }
+        self.tell_retired();
+    }
+
+    /// llm's `agent-retire` for each badge it has not said `ok` to.
+    pub(crate) fn tell_retired(&mut self) {
+        let untold = core::mem::take(&mut self.badges.untold);
+        self.badges.untold_said.retain(|(b, _)| untold.contains(b));
+        for badge in untold {
+            let told = self.host.agent_llm(&format!("agent-retire {badge}"));
+            if told.as_deref() != Ok("ok") {
+                let said = format!("{told:?}");
+                let before = self.badges.untold_said.iter().find(|(b, _)| *b == badge);
+                if before.is_none_or(|(_, last)| *last != said) {
+                    self.host.audit(&format!(
+                        "agents: llm has not taken badge {badge}'s retire yet: {said}"
+                    ));
+                }
+                self.badges.untold_said.retain(|(b, _)| *b != badge);
+                self.badges.untold_said.push((badge, said));
+                self.badges.untold.push(badge);
+            }
+        }
     }
 
     /// Writes the file as the roster is now, unless it may not be written
@@ -151,10 +208,15 @@ impl Shell {
             return;
         }
         let text = badgefile::format(&self.badge_file());
-        if let Err(why) = self.host.agents_write(&text) {
+        let saved = self.host.agents_write(&text);
+        // Audited once, not at every retry (r242).
+        if let Err(why) = &saved
+            && !self.badges.unsaved
+        {
             self.host
                 .audit(&format!("the agents file could not be saved: {why}"));
         }
+        self.badges.unsaved = saved.is_err();
     }
 
     /// The file for the roster as it is now.

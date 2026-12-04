@@ -27,6 +27,7 @@ pub mod actlog;
 mod agentbadges;
 mod agentconsent;
 mod agentcore;
+mod agentinstall;
 mod agentmem;
 mod agentquota;
 mod agentrestore;
