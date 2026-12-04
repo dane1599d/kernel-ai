@@ -184,6 +184,9 @@ pub enum SelfTest {
     /// S3a: the search service's lease from llm, handed out, timed, taken
     /// back and ended, with no model.
     AgentLease,
+    /// `search-index` (S3b): the search service on a disk with no embedder,
+    /// keyword only, a file in and out of the index, and no `NetDest`.
+    SearchIndex,
     /// L5: the model on the disk writes a script the shell checks, with no server.
     LocalScript,
     /// S02-2: Enter to the busy sign and to done, with the model on the disk.

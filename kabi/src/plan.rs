@@ -126,6 +126,16 @@ pub const SEND_ROLE: &str = "post";
 /// minicbor decoder and the request paths outgrew the default 16-page stack,
 /// as filecheck's and `pkg`'s did.
 pub const FS: &str = "fs caps=serve+partition pages=8192 stack_pages=64 burst_ms=5000";
+
+/// The search service (ADR 0013 §4), run by the built-in agent `index`: the
+/// home folder (`files`), the `index` volume's root and the embedder's folder,
+/// read only (`dir=index+embedder`), and one route, to llm, which carries the
+/// `index` badge. No `netdest=` and no `state`, so it reaches neither the
+/// network nor the `memory` volume. It serves `status` (and S3c's queries).
+/// Its pages hold a keyword index: mapping the 639 MB embedder needs more,
+/// which admission refuses until the line grants it, and indexing waits.
+/// Not in the system plan yet: `test=search-index` boots it.
+pub const INDEX: &str = "index program=search caps=files+call+serve uses=llm agent=index dir=index+embedder pages=8192 stack_pages=128 burst_ms=10000";
 /// The update service (ADR 0008 §10): the only holder of the slots and the boot
 /// record. `kaituf`'s JSON and `kai-fs 1`'s CBOR decoders recurse, hence the
 /// larger stack, which counts within its pages with a 512 KiB root buffer and
@@ -218,6 +228,30 @@ pub fn test_args(args: &str, test_boot: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// The search service reaches no network and no memory: its line has no
+    /// `netdest=`, no `net` or `state` capability, and one route, to llm; its
+    /// folders are the index and the embedder's.
+    #[test]
+    fn the_search_line_holds_no_netdest_and_no_memory_route() {
+        let words: alloc::vec::Vec<&str> = INDEX.split_whitespace().collect();
+        assert_eq!(words[..2], ["index", "program=search"]);
+        assert!(
+            !INDEX.contains("netdest") && !INDEX.contains("routes="),
+            "{INDEX}"
+        );
+        let field = |key: &str| {
+            words
+                .iter()
+                .find_map(|w| w.strip_prefix(key))
+                .unwrap_or_default()
+        };
+        let caps: alloc::vec::Vec<&str> = field("caps=").split('+').collect();
+        assert_eq!(caps, ["files", "call", "serve"]);
+        assert_eq!(field("uses="), "llm");
+        assert_eq!(field("dir="), "index+embedder");
+        assert_eq!(field("agent="), "index");
+    }
     /// Row P3: a `test.` word reaches a service only in a test boot, the rest
     /// always, in order.
     #[test]
