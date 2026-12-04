@@ -25,6 +25,8 @@ pub struct Volume {
     pub root: Handle,
     /// The file in the root this volume keeps.
     name: &'static str,
+    /// The most of it read back.
+    cap: u64,
     /// Action numbers, this process's own.
     actions: u64,
 }
@@ -34,6 +36,7 @@ impl Volume {
         Self {
             root,
             name: FILE,
+            cap: MAX_INDEX,
             actions: 0,
         }
     }
@@ -44,6 +47,7 @@ impl Volume {
         Self {
             root,
             name: semindex::pinfile::FILE,
+            cap: semindex::pinfile::MAX_LEN as u64,
             actions: 0,
         }
     }
@@ -124,8 +128,11 @@ impl Store for Volume {
             return Ok(Vec::new());
         };
         let read = size(file).and_then(|len| {
-            if len > MAX_INDEX {
-                println!("search: the index file is {len} bytes, over {MAX_INDEX}; rebuilt");
+            if len > self.cap {
+                println!(
+                    "search: {} is {len} bytes, over {}; rebuilt",
+                    self.name, self.cap
+                );
                 return Ok(Vec::new());
             }
             let mut bytes = alloc::vec![0; len as usize];

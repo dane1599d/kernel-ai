@@ -4,6 +4,7 @@
 
 mod leased;
 mod moves;
+mod pinning;
 mod text;
 mod walk;
 

@@ -43,6 +43,8 @@ user::entry!(main);
 const WALK_MS: u64 = 2_000;
 /// How long a wait for a request lasts.
 const RECV_MS: u64 = 200;
+/// How long a wait for a request lasts while the embedder is being hashed.
+const HASH_RECV_MS: u64 = 5;
 /// How long a walk that failed waits before the next.
 const BACKOFF_MS: u64 = 10_000;
 
@@ -105,7 +107,14 @@ fn main() -> i32 {
     let mut next_walk = 0;
     loop {
         let mut caller = 0;
-        if let Ok(len) = sys::svc_recv(&mut request, RECV_MS, &mut caller) {
+        // While the embedder is hashed a slice a turn, a request is waited for
+        // briefly: the slices are most of the turn, not a fifth of it.
+        let wait = if search.models_mut().hashing() {
+            HASH_RECV_MS
+        } else {
+            RECV_MS
+        };
+        if let Ok(len) = sys::svc_recv(&mut request, wait, &mut caller) {
             let reply = match &request[..len.min(request.len())] {
                 b"status" => search.status(),
                 _ => String::from("err search serves status alone until S3c"),
