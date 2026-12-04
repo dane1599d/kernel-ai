@@ -12,7 +12,8 @@
 //!   under llm's lease, a block at a time (`searchcore::Leased`). With no file
 //!   in `/embedder` the index is keyword only, and `status` says so; once one
 //!   comes the index is rebuilt for it, never read. It is unmapped after 5
-//!   idle minutes.
+//!   idle minutes. The version hashed and found to be the pin is kept on the
+//!   `index` volume, so a restart opens the index for it at once.
 //! - **Forgetting.** A file deleted, trashed or moved out of the home folder
 //!   leaves the index at the next walk.
 //! - **What it serves.** `status`, one line ([`searchcore::Search::status`]).
@@ -93,7 +94,7 @@ fn main() -> i32 {
         println!("search: the home folder's rights could not be narrowed");
         return 1;
     };
-    let mut search = match open(home, index, Embedders::new(embedder)) {
+    let mut search = match open(home, index, Embedders::new(embedder, index)) {
         Ok(search) => search,
         Err(why) => {
             println!("search: the index did not open: {why}");
@@ -115,25 +116,33 @@ fn main() -> i32 {
         if search.idle(now) {
             println!("search: the embedder went unused for 5 minutes; unmapped");
         }
-        if now < next_walk {
+        // The embedder's hash goes on a slice a turn, between requests.
+        let hashing = search.models_mut().hashing();
+        if now < next_walk && !hashing {
             continue;
         }
-        next_walk = now + WALK_MS * 1_000_000;
+        if !hashing {
+            next_walk = now + WALK_MS * 1_000_000;
+        }
         // The embedder came, went or was let in: the index is rebuilt for
         // what is there. When `fs` cannot say, nothing changes.
         let embeds = search.index().header.embedder.is_some();
         let usable = match search.models_mut().present() {
-            Ok(Some(version)) => Some(search.models_mut().usable(version, embeds)),
+            Ok(Some(version)) => search.models_mut().usable(version, embeds),
             Ok(None) => Some(false),
             Err(_) => None,
         };
+        // Its hash is not done: nothing changes, and the walk waits.
+        if search.models_mut().hashing() {
+            continue;
+        }
         if usable.is_some_and(|usable| usable != embeds) {
             let models = core::mem::take(search.models_mut());
             match open(home, index, models) {
                 Ok(again) => search = again,
                 Err(why) => {
                     // The cache went with the failed open: it is made again.
-                    *search.models_mut() = Embedders::new(embedder);
+                    *search.models_mut() = Embedders::new(embedder, index);
                     println!("search: the index did not reopen: {why}");
                 }
             }

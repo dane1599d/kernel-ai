@@ -23,20 +23,36 @@ const BUSY_MS: u64 = 20;
 
 pub struct Volume {
     pub root: Handle,
+    /// The file in the root this volume keeps.
+    name: &'static str,
     /// Action numbers, this process's own.
     actions: u64,
 }
 
 impl Volume {
     pub fn new(root: Handle) -> Self {
-        Self { root, actions: 0 }
+        Self {
+            root,
+            name: FILE,
+            actions: 0,
+        }
+    }
+
+    /// The embedder's pin file in the same root ([`semindex::pinfile`]), kept
+    /// the way the index is: each write one kaifs action.
+    pub fn pin(root: Handle) -> Self {
+        Self {
+            root,
+            name: semindex::pinfile::FILE,
+            actions: 0,
+        }
     }
 
     /// The index file, made first when `make` and it is not there.
     fn file(&self, make: bool) -> Result<Option<Handle>, String> {
         let rights = Rights::READ | Rights::WRITE;
-        match open(self.root, FILE, How::Existing, rights)? {
-            None if make => open(self.root, FILE, How::CreateFile, rights),
+        match open(self.root, self.name, How::Existing, rights)? {
+            None if make => open(self.root, self.name, How::CreateFile, rights),
             found => Ok(found),
         }
     }
