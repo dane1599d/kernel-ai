@@ -141,7 +141,7 @@ impl Shell {
         match (ended, self.unknown_since(after)) {
             (Some(PanelResult::Done(text)), Some(why)) => Some(PanelResult::Done(format!(
                 "{text}; {}",
-                Shell::unlanded_note(self.log.last_id(), &why)
+                self.unknown_note(after, &why)
             ))),
             (ended, _) => ended,
         }

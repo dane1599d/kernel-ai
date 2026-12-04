@@ -132,10 +132,7 @@ impl Shell {
         let answered = self.settings_answer(app, request, user);
         // A change whose Commit `fs` gave no answer to is not told as made.
         match (answered, self.unknown_since(after)) {
-            (Ok(text), Some(why)) => Err(format!(
-                "{text}; {}",
-                Shell::unlanded_note(self.log.last_id(), &why)
-            )),
+            (Ok(text), Some(why)) => Ok(format!("{text}; {}", self.unknown_note(after, &why))),
             (answered, _) => answered,
         }
     }
@@ -303,7 +300,7 @@ impl Shell {
         });
         let text = words;
         if let Some(why) = self.save_log_told(id) {
-            return Err(format!("{text}; {}", Shell::unlanded_note(id, &why)));
+            return Ok(format!("{text}; {}", Shell::unlanded_note(id, &why)));
         }
         Ok(text)
     }
@@ -358,7 +355,7 @@ impl Shell {
         });
         let text = outcome;
         if let Some(why) = self.save_log_told(id) {
-            return Err(format!("{text}; {}", Shell::unlanded_note(id, &why)));
+            return Ok(format!("{text}; {}", Shell::unlanded_note(id, &why)));
         }
         Ok(text)
     }
@@ -403,7 +400,7 @@ impl Shell {
         });
         let text = format!("{name} keep-running {}{note}", word(on));
         if let Some(why) = self.save_log_told(id) {
-            return Err(format!("{text}; {}", Shell::unlanded_note(id, &why)));
+            return Ok(format!("{text}; {}", Shell::unlanded_note(id, &why)));
         }
         Ok(text)
     }
@@ -514,7 +511,7 @@ impl Shell {
         });
         let text = format!("{name} {row} {now}");
         if let Some(why) = self.save_log_told(id) {
-            return Err(format!("{text}; {}", Shell::unlanded_note(id, &why)));
+            return Ok(format!("{text}; {}", Shell::unlanded_note(id, &why)));
         }
         Ok(text)
     }

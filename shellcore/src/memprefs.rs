@@ -127,7 +127,7 @@ impl Shell {
         });
         let text = format!("memory proposals {}{note}", word(on));
         if let Some(why) = self.save_log_told(id) {
-            return Err(format!("{text}; {}", Shell::unlanded_note(id, &why)));
+            return Ok(format!("{text}; {}", Shell::unlanded_note(id, &why)));
         }
         Ok(text)
     }

@@ -176,23 +176,50 @@ impl Shell {
         Some(why)
     }
 
+    /// What a reply says when `fs` gave no answer to the Commit of a request
+    /// that began after entry `after`: its last entry's note, or, when it made
+    /// none, the plain words.
+    pub(crate) fn unknown_note(&self, after: u64, why: &str) -> String {
+        match self.log.last_id() > after {
+            true => Shell::unlanded_note(self.log.last_id(), why),
+            false => format!("it may not have landed: fs gave no answer to the Commit ({why})"),
+        }
+    }
+
     /// A Commit's no answer from before is no news to what runs next.
     pub(crate) fn forget_unknown(&mut self) {
         self.landing.unknown = None;
     }
 
-    /// Saves the log; if `fs` gave no answer to its Commit, the entries from
-    /// `first` on say "may not have landed" (their changes stay, for an undo if
-    /// they did) and `why` comes back: what saved them is not told "done".
-    pub(crate) fn save_log_told(&mut self, first: u64) -> Option<String> {
+    /// Saves the log; if `fs` gave no answer to its Commit, entry `id` says it
+    /// may not have landed (its changes stay, for an undo if it did) and `why`
+    /// comes back: what saved it is not told "done".
+    pub(crate) fn save_log_told(&mut self, id: u64) -> Option<String> {
+        self.save_log_told_from(id, id)
+    }
+
+    /// [`Shell::save_log_told`] for the entries from `first` to the last: a
+    /// step that ran to the end under one lock of the shell, so all are its own.
+    pub(crate) fn save_log_told_from(&mut self, first: u64, last: u64) -> Option<String> {
         self.save_log();
         let why = self.take_commit_unknown()?;
-        for id in first..=self.log.last_id() {
+        for id in first..=last {
             crate::ledger::mark_unconfirmed(&mut self.log, id);
         }
         self.save_log();
         self.landing.unknown = None;
         Some(why)
+    }
+
+    /// Saves the log; if `fs` gave no answer to its Commit, entry `id` says so,
+    /// and the no-answer stays for the line's reply, which tells it (a card's
+    /// answer, an agent's step): the caller's own reply is as it was.
+    pub(crate) fn save_log_marking(&mut self, id: u64) {
+        self.save_log();
+        if self.landing.unknown.is_some() {
+            crate::ledger::mark_unconfirmed(&mut self.log, id);
+            self.save_log();
+        }
     }
 
     /// The last line's result when its file changes did not land, once.

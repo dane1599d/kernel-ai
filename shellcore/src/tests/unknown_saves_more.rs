@@ -18,9 +18,10 @@ fn says_unconfirmed(shell: &Shell) {
 fn a_memory_forget_click_whose_commit_got_no_answer_is_not_told_done() {
     let (host, mut shell) = super::memory::with_memory("I use metric units");
     host.commit_unknown.set(true);
+    // Ok, with the note: the page reads the real state back.
     let why = shell
         .settings(SETTINGS_APP, "memory-forget 1", true)
-        .unwrap_err();
+        .unwrap();
     assert!(why.contains("; #"), "{why}");
     assert!(why.contains("may not have landed"), "{why}");
     says_unconfirmed(&shell);

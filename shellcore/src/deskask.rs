@@ -341,10 +341,9 @@ impl Shell {
         // checked) is logged as declined and replies ok: it ran nothing, so
         // where the line was typed it is no "Done." (#17).
         let refused = !declined && self.log.get(id).is_some_and(|e| e.outcome == "declined");
-        // It ran, and `fs` gave no answer to its Commit: an agent is told it
-        // ran, with the note, never that it did not land.
+        // It ran, and `fs` gave no answer to its Commit: it is told it ran,
+        // with the note, never that it did not run or did not land.
         let unconfirmed = self.take_unconfirmed().filter(|_| !lapsed && !declined);
-        let unconfirmed = unconfirmed.filter(|_| matches!(asker, Asker::Agent(_)));
         let reply_ok = reply.ok || unconfirmed.is_some();
         let (ran, line) = match (lapsed, declined, reply_ok && !refused) {
             (true, _, _) => (false, UNANSWERED),
@@ -372,14 +371,14 @@ impl Shell {
             false => None,
         };
         let line = match (ran, held) {
-            (true, _) if unconfirmed.is_some() => {
+            (true, held) if unconfirmed.is_some() => {
                 let done = self
                     .done_line
                     .take()
-                    .unwrap_or_else(|| String::from("Done."));
-                let done = crate::panel::without_undo(&done);
+                    .map(|line| crate::panel::without_undo(&line));
+                let base = held.or(done).unwrap_or_else(|| String::from("Done."));
                 let note = unconfirmed.unwrap_or_default();
-                format!("{}; {note}", done.trim_end_matches('.'))
+                format!("{}; {note}", base.trim_end_matches('.'))
             }
             (true, Some(held)) => held,
             (true, None) => self

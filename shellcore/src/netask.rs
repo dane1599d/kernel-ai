@@ -417,14 +417,8 @@ impl Shell {
             outcome,
             changes: change.into_iter().collect(),
         });
-        match self.save_log_told(id) {
-            Some(why) if reply.ok => Reply::err(format!(
-                "{}; {}",
-                reply.text,
-                Shell::unlanded_note(id, &why)
-            )),
-            _ => reply,
-        }
+        self.save_log_marking(id);
+        reply
     }
 
     /// Keeps the person's Deny of `asking` for [`DENY_HOLDS_NS`].
@@ -585,7 +579,7 @@ impl Shell {
         });
         let text = words;
         if let Some(why) = self.save_log_told(entry) {
-            return Err(format!("{text}; {}", Shell::unlanded_note(entry, &why)));
+            return Ok(format!("{text}; {}", Shell::unlanded_note(entry, &why)));
         }
         Ok(text)
     }
