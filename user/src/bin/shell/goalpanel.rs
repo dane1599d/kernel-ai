@@ -6,9 +6,9 @@
 //! its own queue, and show under its name.
 
 use crate::{desktop, now_ms, report_to_desktop};
-use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use deskcore::panel_agents::{self, AgentState};
 use shellcore::Shell;
 use user::println;
