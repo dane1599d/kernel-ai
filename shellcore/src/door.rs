@@ -112,10 +112,15 @@ impl Shell {
             ),
         };
         self.landing_begins();
-        let txn = self
-            .host
-            .fs_change(change)
-            .map_err(|why| door_words(row, path, why))?;
+        let txn = match self.host.fs_change(change) {
+            Ok(txn) => txn,
+            Err(why) => {
+                // A loss `fs`'s refusal brought out is told to the log now: a
+                // line with no log write after would keep it for the next save.
+                self.settle_log();
+                return Err(door_words(row, path, why));
+            }
+        };
         let done = file_done(row, rest, before, after, Some(txn));
         // The log holds a short account, never the text: what was saved is told
         // by its size and a hash, and the file's earlier text is the undo's.

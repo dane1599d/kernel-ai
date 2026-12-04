@@ -273,6 +273,14 @@ impl Files {
                 return Err(unexpected(&other));
             }
         };
+        // `fs` handed out the number of a Commit that got no answer: that one
+        // was dropped, and this action would carry the same number in the log.
+        if self.with_ledger(|l| l.reissued(generation)) {
+            let _ = ask(home, Request::Abort);
+            return Err(format!(
+                "fs gave no answer to the last Commit and began this action as its number, {generation}: it did not land, and this makes no change"
+            ));
+        }
         self.with_ledger(|l| l.begin(generation));
         Ok(generation)
     }
@@ -307,7 +315,8 @@ impl Files {
         match &after {
             Ok(()) => self.with_ledger(|l| l.committed(generation)),
             Err(LogFailed::NotLanded { txn, .. }) => self.with_ledger(|l| l.commit_refused(*txn)),
-            Err(LogFailed::Failed(_) | LogFailed::Unknown(_)) => {}
+            Err(LogFailed::Unknown(_)) => self.with_ledger(|l| l.commit_unknown(generation)),
+            Err(LogFailed::Failed(_)) => {}
         }
         after
     }

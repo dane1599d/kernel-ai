@@ -47,6 +47,9 @@ pub struct Ledger {
     open: Option<u64>,
     lost: Option<u64>,
     unlanded: Option<u64>,
+    /// The generation of a Commit `fs` gave no answer to: whether it landed is
+    /// not known, and the next action's number says ([`Ledger::reissued`]).
+    ambiguous: Option<u64>,
 }
 
 impl Ledger {
@@ -71,6 +74,29 @@ impl Ledger {
                 "Dropped: fs dropped this line's earlier file changes, so it makes no more",
             )),
             None => Ok(()),
+        }
+    }
+
+    /// The Commit of `generation` got no answer. If `fs` dropped it, the next
+    /// action begins as the same number, and a log with two entries of one
+    /// generation would restore one's files for the other's undo.
+    pub fn commit_unknown(&mut self, generation: u64) {
+        self.ambiguous = Some(generation);
+    }
+
+    /// An action `fs` began as `generation`: whether that is the number of a
+    /// Commit that got no answer, which then did not land (`fs` hands out a
+    /// number once it is committed). It is lost, as a refused one is, and
+    /// the caller refuses this action: the earlier one's log entry is told so
+    /// before another entry carries its number. Any other number says the
+    /// earlier Commit landed.
+    pub fn reissued(&mut self, generation: u64) -> bool {
+        match self.ambiguous.take() {
+            Some(unknown) if unknown == generation => {
+                self.lose(generation);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -240,6 +266,27 @@ fn noted(outcome: &str, note: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_number_handed_out_again_after_a_commit_with_no_answer_did_not_land() {
+        let mut ledger = Ledger::default();
+        ledger.begin(7);
+        let generation = ledger.take_for_commit().unwrap();
+        ledger.commit_unknown(generation);
+        // fs began the next action as 7: the Commit was dropped.
+        assert!(ledger.reissued(7));
+        assert!(ledger.may_begin().is_err());
+        assert!(matches!(
+            ledger.landed(Ok(())),
+            Err(LogFailed::NotLanded { txn: 7, .. })
+        ));
+        // The next number says the Commit landed: nothing is lost.
+        ledger.commit_unknown(7);
+        assert!(!ledger.reissued(8));
+        assert_eq!(ledger.landed(Ok(())), Ok(()));
+        // And it is asked once.
+        assert!(!ledger.reissued(8));
+    }
 
     #[test]
     fn a_commit_is_done_only_as_its_own_generation() {

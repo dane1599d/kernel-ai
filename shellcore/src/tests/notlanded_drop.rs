@@ -39,10 +39,26 @@ impl FakeHost {
         let open = self.open_txn.take()?;
         self.commit_unknown.set(false);
         self.with_ledger(|l| l.take_for_commit());
+        self.with_ledger(|l| l.commit_unknown(open as u64 + 1));
+        if self.unknown_dropped.get() {
+            // It never landed: its changes and number are gone.
+            let (before, _) = self.txns.borrow_mut().remove(open);
+            *self.files.borrow_mut() = before;
+        }
         Some(crate::ledger::after_commit(
             open as u64 + 1,
             crate::ledger::CommitAnswer::Unknown(String::from("no reply")),
         ))
+    }
+
+    /// As `Files::begin`: an action begun as the number of a Commit that got no
+    /// answer, which `fs` dropped, is refused.
+    pub(super) fn reissued_number(&self) -> Option<Result<u64, String>> {
+        let next = self.txns.borrow().len() as u64 + 1;
+        let mut ledger = self.ledger.get();
+        let reissued = ledger.reissued(next);
+        self.ledger.set(ledger);
+        reissued.then(|| Err(format!("Dropped: {next} was handed out again")))
     }
 
     /// As `Files::undo`: a number the line lost restores nothing, and a
