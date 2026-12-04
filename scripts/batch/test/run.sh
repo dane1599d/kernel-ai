@@ -767,11 +767,20 @@ auto_wait "ran out of time waiting for CI"
 rm -f "$T/jobs-empty"
 check "labels kept, no failure claimed"       'grep -q "ran out of time waiting for CI" "$L" && ! grep -q "failed alone" "$L" && [ -s "$T/prs/1/labels" ] && ! grep -q "pr comment 1 " "$T/gh.log"'
 
-echo "== batch-auto.sh: a lone PR failing with no reason to read keeps its label"
+echo "== batch-auto.sh: a lone PR whose job was cancelled is unlabelled with the job named"
 setup
 : > "$T/gh.log"
 CI_RESULT=cancelled auto_wait "failed alone"
-check "label kept, the reason said"           'grep -q "#1 failed alone, but no failure could be read from the run; label kept" "$L" && [ -s "$T/prs/1/labels" ] && ! grep -q "pr comment 1 " "$T/gh.log"'
+check "unlabelled, the cancelled job named"   'grep -q "#1 failed alone: .*Boot test.*=cancelled" "$L" && [ ! -s "$T/prs/1/labels" ] && grep -q "pr comment 1 .*=cancelled" "$T/gh.log"'
+
+echo "== batch-auto.sh: a failure with no readable reason keeps the label once, then unlabels"
+setup
+: > "$T/gh.log"
+CI_RESULT=neutral auto_wait "failed alone"
+check "first time: label kept, no comment"    'grep -q "#1 failed alone, but no failure could be read from the run; label kept" "$L" && [ -s "$T/prs/1/labels" ] && ! grep -q "pr comment 1 " "$T/gh.log"'
+rm -f "$T/state/batch-auto.stop"; : > "$T/state/batch-auto.log"
+CI_RESULT=neutral auto_wait "twice in a row"
+check "second time in a row: unlabelled"      'grep -q "#1 failed alone: no failure could be read from the run, twice in a row" "$L" && [ ! -s "$T/prs/1/labels" ] && grep -q "pr comment 1 .*twice in a row" "$T/gh.log"'
 
 echo "branches left: $(branches)"
 [ $fails = 0 ] && echo "all batcher tests pass" || { echo "$fails batcher test(s) failed"; exit 1; }

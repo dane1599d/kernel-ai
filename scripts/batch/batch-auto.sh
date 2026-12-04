@@ -255,13 +255,21 @@ batch() {  # PR numbers, or --resume, or --noboot and PR numbers; a failed batch
         say "#$1 failed alone, but it was pushed to since the batch took it; label kept"
         return
       fi
-      fails=$(grep -E "=failure|fluency run|failed case: |compile error: " "$out" | sed 's/^ *//; s/^failed case: xtask: //' | tr '\n' ' ')
-      # No reason read from the run (a cancelled job, a listing that was not
-      # whole): the PR is not blamed. Its label stays and the next batch tries.
+      fails=$(grep -E "=(failure|cancelled|timed_out|startup_failure)|fluency run|failed case: |compile error: " "$out" | sed 's/^ *//; s/^failed case: xtask: //' | tr '\n' ' ')
+      # A cancelled or timed-out job is a reason (a PR that hangs a shard).
+      # A run that gives none at all keeps the label once, for the same head;
+      # the second such failure in a row unlabels, so it cannot loop forever.
       if [ -z "${fails// /}" ]; then
-        say "#$1 failed alone, but no failure could be read from the run; label kept"
-        return
+        local head seen="$S/no-reason-$1"
+        head=$(gh pr view $1 --repo "$R" --json headRefOid --jq .headRefOid)
+        if [ -n "$head" ] && [ "$(cat "$seen" 2>/dev/null)" != "$head" ]; then
+          echo "$head" > "$seen"
+          say "#$1 failed alone, but no failure could be read from the run; label kept (the second in a row unlabels it)"
+          return
+        fi
+        fails="no failure could be read from the run, twice in a row"
       fi
+      rm -f "$S/no-reason-$1"
       unlabel $1 "Batcher: this PR failed in a merge batch on its own: $fails. Fix it, push once, and add \`batch-ready\` again."
       say "#$1 failed alone: $fails"
     elif [ $# -gt 1 ]; then

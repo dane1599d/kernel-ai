@@ -270,10 +270,10 @@ verify() {
       sleep 90
       id=$(wait_ci "$name" "$c") || stop "CI did not finish; STOPPING"
       echo "  re-run $id"
+      gates_green "$id"; rc=$?
+      [ $rc = 2 ] && stop "CI did not finish (the job listing failed); STOPPING"
     fi
   fi
-  gates_green "$id"; rc=$?
-  [ $rc = 2 ] && stop "CI did not finish (the job listing failed); STOPPING"
   [ $rc = 0 ] || { failed_cases "$id"; compile_errors "$id"; stop "batch NOT green; STOPPING (fall back to merge-chain.sh)"; }
   others_ok "$name" "$c"; rc=$?
   [ $rc = 2 ] && stop "CI did not finish (another workflow); STOPPING"
