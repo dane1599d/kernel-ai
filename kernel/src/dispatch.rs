@@ -39,6 +39,7 @@ pub(crate) fn run(test: SelfTest) {
         SelfTest::CPrompt => run_case(cc_tests::check),
         SelfTest::CBuild => run_case(cc_build_tests::check),
         SelfTest::AgentPkgRun => run_case(agent_pkg_run_tests::check),
+        SelfTest::AgentPkgInstall => run_case(agent_pkg_install_tests::check),
         SelfTest::AppBuild { deny } => run_case(|| app_build_tests::check(deny)),
         SelfTest::Scripts => run_case(script_tests::check),
         SelfTest::Act(which) => run_case(|| act_tests::check(which)),
