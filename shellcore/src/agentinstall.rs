@@ -343,13 +343,20 @@ fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> Stri
         })
 }
 
-/// The OS rows `manifest`'s actions hold, each once, and how many of its
+/// The rows `manifest`'s actions hold, each once: the OS rows its patterns
+/// name, and each package row it names alone (r243); and how many of its
 /// groups name no OS row: a package's, whose rows are not known yet.
 fn rows(manifest: &Manifest) -> (usize, usize) {
+    let os = |name: &str| agentabi::ROWS.iter().any(|row| row.name == name);
     let held = agentabi::ROWS
         .iter()
         .filter(|row| manifest.actions.iter().any(|p| p.allows(row.name)))
         .count();
+    let packaged = manifest
+        .actions
+        .iter()
+        .filter(|p| matches!(p, kaiagent::Pattern::Row(name) if !os(name)));
+    let held = held + packaged.count();
     let groups = manifest.actions.iter().filter(|p| {
         matches!(p, kaiagent::Pattern::Group(_))
             && !agentabi::ROWS.iter().any(|row| p.allows(row.name))

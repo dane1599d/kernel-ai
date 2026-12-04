@@ -120,7 +120,8 @@ impl Jobs {
         held.checked_ms = now.ms;
         self.held = Some(held);
         if tokens > room {
-            self.end_lease(ticket, now);
+            let charged = self.end_lease(ticket, now);
+            self.ran_over = Some((ticket, charged));
             self.taken_back = None;
             if let Some(request) = self.jobs.get(&ticket).and_then(|job| job.queued) {
                 let why = format!("the lease ran over its {declared} tokens");
@@ -154,8 +155,12 @@ impl Jobs {
     /// The loop takes lease `ticket` back at `now`: the tokens its checks carried
     /// are charged as a run's ([`Jobs::ran`]), and it waits for its turn again.
     /// An unused one ends instead: its holder hears `ended` at its next check.
-    /// The tokens charged.
+    /// The tokens charged; for one a check ended past its tokens, what that
+    /// check charged, so the loop's run line says it.
     pub fn end_lease(&mut self, ticket: u64, now: Now) -> u32 {
+        if let Some((_, charged)) = self.ran_over.take_if(|(over, _)| *over == ticket) {
+            return charged;
+        }
         let unused = self.lease_unused(now.ms);
         let tokens = match self.held {
             Some(held) if held.ticket == ticket => held.tokens,
