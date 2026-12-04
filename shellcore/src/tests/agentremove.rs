@@ -8,11 +8,11 @@ use super::memory::{TEN_MINUTES_NS, on_disk, with_memory};
 use super::*;
 use crate::undo::{Inverse, Name, inverse_word, parse_inverse};
 
-const REMOVED: &str = "generation 4 from 3; nothing was running";
+pub(super) const REMOVED: &str = "generation 4 from 3; nothing was running";
 
 /// A shell with `notes-agent` installed from its card at badge 5, as
 /// generation 3 from 2, and `pkg` ready to remove it as generation 4.
-fn installed() -> (Rc<FakeHost>, Shell) {
+pub(super) fn installed() -> (Rc<FakeHost>, Shell) {
     let (host, mut shell) = offered();
     let asked = shell.eval("install notes-agent");
     assert!(allow(&host, &mut shell, &asked).ok);
@@ -21,7 +21,7 @@ fn installed() -> (Rc<FakeHost>, Shell) {
 }
 
 /// `pkg`'s manifest answer for `notes-agent` at `place`.
-fn holds(host: &FakeHost, place: &str) {
+pub(super) fn holds(host: &FakeHost, place: &str) {
     let text = format!(
         "notes-agent sha256={} place={place} may-run=yes\n{}",
         hex(&SHA),
@@ -105,8 +105,9 @@ fn undo_of_a_remove_refuses_another_package() {
     assert!(shell.eval("remove notes-agent").ok);
     offers(&host, &[1; 32], "yes");
     let back = shell.eval("undo");
+    // Kept, not failed: asking again would find the same (r250).
     assert!(
-        !back.ok && back.text.contains("another package"),
+        !back.ok && back.text.contains("another package") && !back.text.contains("try undo again"),
         "{back:?}"
     );
     assert!(shell.roster_mut().by_name("notes-agent").is_none());

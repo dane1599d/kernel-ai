@@ -267,12 +267,25 @@ impl Shell {
 
     /// Adds retired agent `name`, as of now, to the volume's [`RETIRED`] file,
     /// whose entries older than the trash's 10 minutes are let go.
-    fn note_retired(&mut self, name: &str) {
+    pub(crate) fn note_retired(&mut self, name: &str) {
+        self.write_retired(name, true);
+    }
+
+    /// Takes `name` off the [`RETIRED`] file: the undo of its remove brought
+    /// the same package back, so its memories may come back with it (r250).
+    pub(crate) fn lift_retired(&mut self, name: &str) {
+        self.write_retired(name, false);
+    }
+
+    /// The [`RETIRED`] file with `name` added as of now, or taken off.
+    fn write_retired(&mut self, name: &str, add: bool) {
         let now = self.host.wall_ns();
         let mut retired = self.retired();
         retired
             .retain(|(n, at)| n != name && now.saturating_sub(*at) < kaimem::store::FORGET_UNDO_NS);
-        retired.push((String::from(name), now));
+        if add {
+            retired.push((String::from(name), now));
+        }
         let mut text = format!("{RETIRED_HEADER}\n");
         for (n, at) in &retired {
             text.push_str(&format!("{n} {at}\n"));
@@ -281,12 +294,22 @@ impl Shell {
             name: RETIRED,
             text: &text,
         }];
-        if let Err(why) = self.host.memory_change(&ops, &mut |_| Ok(())) {
-            self.host
-                .audit(&format!("memory: {name} not kept as retired: {why}"));
-            self.notices.push(format!(
-                "{name}'s memories in the trash may come back with an undo for 10 minutes"
-            ));
+        match self.host.memory_change(&ops, &mut |_| Ok(())) {
+            Err(why) if add => {
+                self.host
+                    .audit(&format!("memory: {name} not kept as retired: {why}"));
+                self.notices.push(format!(
+                    "{name}'s memories in the trash may come back with an undo for 10 minutes"
+                ));
+            }
+            Err(why) => {
+                self.host
+                    .audit(&format!("memory: {name} is still kept as retired: {why}"));
+                self.notices.push(format!(
+                    "{name}'s memories stay in the trash: undo cannot bring them back"
+                ));
+            }
+            Ok(_) => {}
         }
         self.memory_book.store = None;
     }

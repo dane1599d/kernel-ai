@@ -126,11 +126,15 @@ impl Shell {
         self.host
             .agents_write(&badgefile::format(&file))
             .map_err(|why| format!("the next badge could not be saved: {why}"))?;
+        let name = manifest.id.clone();
         let id = self
             .roster
             .install(manifest)
             .map_err(|why| format!("the roster: {why}"))?;
         self.badges.shas.push((id.badge(), sha));
+        // An older remove of its name, still asked of pkg, is not this
+        // install's to take away (r250).
+        self.badges.unremoved.retain(|n| *n != name);
         Ok(id)
     }
 

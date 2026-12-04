@@ -31,7 +31,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use kaimem::record::Scope;
-use kaimem::store::Who;
 
 /// Why an agent's step is refused an agent remove.
 const NOT_BY_AGENTS: &str = "an agent may not install or remove agents";
@@ -90,6 +89,10 @@ impl Shell {
         if let Err(why) = self.revoke_agent(agent) {
             return Reply::err(format!("Not removed: the roster: {why}"));
         }
+        // A memory of its scope from before now never comes back into a
+        // later agent of its name; only this remove's own undo, of the same
+        // package, lifts that (`reinstall`) (r250).
+        self.note_retired(name);
         let mut changes = self.forget_scope(name);
         let call = crate::packages::call("pkg_remove", &[String::from(name)]);
         let said = self.host.agent_pkg(&format!("agent-remove {name}"));
@@ -134,6 +137,15 @@ impl Shell {
                 String::new()
             }
             None => {
+                // No undo: its memories never come back without it (r250).
+                changes.push(Change {
+                    action: String::from("pkg_remove"),
+                    owner: String::from("pkg"),
+                    res: format!("agent {name} badge {badge}"),
+                    before: String::from("installed"),
+                    after: String::from("stopped at the door"),
+                    inverse: None,
+                });
                 self.badges.unremoved.push(String::from(name));
                 self.host
                     .audit(&format!("agents: pkg did not remove {name}: {said:?}"));
@@ -143,7 +155,10 @@ impl Shell {
                 )
             }
         };
-        let memories = changes.len() - usize::from(switched.is_some() || gone);
+        let memories = changes.len() - 1;
+        let undoable = changes
+            .iter()
+            .any(|c| matches!(c.inverse, Some(Inverse::Agent { .. })));
         self.log.push(Entry {
             agent: agentid::Name::kai(),
             id,
@@ -160,9 +175,10 @@ impl Shell {
             changes,
         });
         self.save_log();
-        let kept = match memories {
-            0 => String::new(),
-            n => format!("; undo brings back its {n} memories for 10 minutes"),
+        let kept = match (memories, undoable) {
+            (0, _) => String::new(),
+            (n, true) => format!("; undo brings back its {n} memories for 10 minutes"),
+            (n, false) => format!("; its {n} memories go for good in 10 minutes"),
         };
         Reply::ok(format!(
             "Removed agent {name}: it is stopped at the door{stopped}{kept}. undo"
@@ -171,30 +187,45 @@ impl Shell {
 
     /// Removes agent `name`, installed but not given its badge this start:
     /// only `pkg` and the file hold it.
+    /// Its memories go for good, as an agent the start finds unknown does:
+    /// it was never restored, so nothing of its could be undone (r250).
     fn remove_kept(&mut self, name: &str) -> Reply {
-        match self.host.agent_pkg(&format!("agent-remove {name}")) {
-            Ok(Ok(_)) => {
-                self.badges.kept.retain(|k| k.name != name);
-                self.save_badges();
-                Reply::ok(format!("Removed agent {name}."))
-            }
-            said => Reply::err(format!("Not removed: {said:?}")),
+        let said = self.host.agent_pkg(&format!("agent-remove {name}"));
+        // A lost answer, or a refusal, is settled by asking pkg once: one
+        // it no longer holds is removed (r242's rule).
+        if !matches!(said, Ok(Ok(_))) && self.pkg_holds(name) {
+            return Reply::err(format!("Not removed: {said:?}"));
         }
+        let badges: Vec<u32> = self
+            .badges
+            .kept
+            .iter()
+            .filter(|k| k.name == name)
+            .map(|k| k.badge)
+            .collect();
+        self.badges.kept.retain(|k| k.name != name);
+        self.save_badges();
+        // `keep_unsettled` left the badge live in llm: retire it there.
+        self.badges.untold.extend(badges.iter().copied());
+        self.tell_retired();
+        self.trash_agents_memories(name);
+        self.host.audit(&format!(
+            "agents: kept agent {name} (badge {badges:?}) removed, with its memories"
+        ));
+        Reply::ok(format!("Removed agent {name}, with its memories."))
     }
 
     /// Each memory of agent `name`'s scope to the trash, as a change whose
     /// undo brings it back for 10 minutes.
     fn forget_scope(&mut self, name: &str) -> Vec<Change> {
-        let scope = Scope::Agent(String::from(name));
-        let ids: Vec<u64> = match self.memories() {
-            Ok(store) => {
-                let who = Who::Agent(name);
-                let theirs = store.list(who).into_iter().filter(|m| m.scope == scope);
-                theirs.map(|m| m.id).collect()
-            }
+        let ids = match self.scope_ids(name) {
+            Ok(ids) => ids,
             Err(why) => {
                 self.host
                     .audit(&format!("memory: {name}'s memories were not read: {why}"));
+                self.notices.push(format!(
+                    "{name}'s memories could not be read, so they stay; Settings shows them"
+                ));
                 Vec::new()
             }
         };
@@ -218,11 +249,37 @@ impl Shell {
         changes
     }
 
+    /// The memories of agent `name`'s scope, by id, from the volume's own
+    /// files, as `trash_agents_memories` finds them: a file the store left
+    /// out or doubled is among them (r250).
+    pub(crate) fn scope_ids(&self, name: &str) -> Result<Vec<u64>, String> {
+        let scope = Scope::Agent(String::from(name));
+        let mut ids = alloc::collections::BTreeSet::new();
+        for (file, text) in self.host.memory_files()? {
+            let Some((id, _)) = crate::memstore::file_id(&file) else {
+                continue;
+            };
+            let read = kaimem::record::decode(&text);
+            if read.is_ok_and(|read| read.memories.iter().any(|m| m.scope == scope)) {
+                ids.insert(id);
+            }
+        }
+        Ok(ids.into_iter().collect())
+    }
+
     /// The remove `pkg` did not make, asked for again.
     /// A remove pkg says it cannot make because it no longer holds the agent
     /// (an earlier answer lost) is done too.
     pub(crate) fn retry_removes(&mut self) {
         for name in core::mem::take(&mut self.badges.unremoved) {
+            // Installed again since, with the person's consent: that install
+            // is not the old remove's to take away (r250).
+            if self.roster.by_name(&name).is_some() {
+                self.host.audit(&format!(
+                    "agents: {name} is installed again; its old remove ends"
+                ));
+                continue;
+            }
             let done = matches!(
                 self.host.agent_pkg(&format!("agent-remove {name}")),
                 Ok(Ok(_))
@@ -259,17 +316,81 @@ impl Shell {
             return Err(Refused::Failed(String::from("not an agent's change")));
         };
         let name = name.as_str();
-        if to > from {
-            let line = if removed { "remove" } else { "install" };
-            return Err(Refused::Kept(format!(
-                "agent {name} is made again by `{line} {name}`, which is its own line"
-            )));
+        if let Some(why) = redo_refusal(&inverse) {
+            return Err(Refused::Kept(why));
         }
         let text = match removed {
             true => self.reinstall(name, &sha, from, to)?,
             false => self.uninstall(name, badge, from, to)?,
         };
         Ok((text, crate::undo::reverse(inverse)))
+    }
+
+    /// Why `entry` may not be undone at all: it redoes an agent's install
+    /// or remove, which is a line of its own. Checked before any of its
+    /// changes is put back, so its memories stay as they are (r250).
+    pub(crate) fn agent_redo_refusal(&self, entry: &Entry) -> Option<String> {
+        entry
+            .changes
+            .iter()
+            .find_map(|c| c.inverse.as_ref().and_then(redo_refusal))
+    }
+
+    /// Why Kai's own `undo` may not revert `entry`: it would bring a removed
+    /// agent back, with every action of its manifest and no card; or undo
+    /// an install whose agent holds memories, which go for good (r250).
+    pub(crate) fn agent_undo_refusal(&self, entry: &Entry) -> Option<String> {
+        let (name, removed) = entry.changes.iter().find_map(|c| match c.inverse {
+            Some(Inverse::Agent {
+                name,
+                removed,
+                from,
+                to,
+                ..
+            }) if to < from => Some((name, removed)),
+            _ => None,
+        })?;
+        let name = name.as_str();
+        let id = entry.id;
+        if removed {
+            return Some(format!(
+                "#{id} would bring agent {name} back, which only you may undo: type `undo`, or `install {name}`"
+            ));
+        }
+        let held = self.scope_ids(name).map_or(true, |ids| !ids.is_empty());
+        held.then(|| {
+            format!(
+                "#{id} would remove agent {name} and its memories for good, which only you may undo: type `undo`"
+            )
+        })
+    }
+
+    /// The question an undo of agent `name`'s install asks first, when its
+    /// memories would go for good with it, as an undo that removes a model
+    /// does: `None` when it holds none (r250).
+    pub(crate) fn uninstall_asks(&self, inverse: Inverse) -> Option<String> {
+        let Inverse::Agent {
+            name,
+            removed: false,
+            from,
+            to,
+            ..
+        } = inverse
+        else {
+            return None;
+        };
+        if to > from {
+            return None;
+        }
+        let name = name.as_str();
+        let what = match self.scope_ids(name).map(|ids| ids.len()) {
+            Ok(0) => return None,
+            Ok(n) => format!("its {n} memories go"),
+            Err(_) => String::from("its memories (they could not be counted) go"),
+        };
+        Some(format!(
+            "Undo installing agent {name}? It stops, and {what} for good: no undo brings them back. y/n"
+        ))
     }
 
     /// The undo of an install: the revoke, then `switch-back`.
@@ -304,8 +425,9 @@ impl Shell {
             .offered_agent(name)
             .map_err(failed)?
             .ok_or_else(|| failed(format!("{name} is no longer offered")))?;
+        // Asking again finds the same: kept, not failed.
         if offer.sha != *sha {
-            return Err(failed(format!(
+            return Err(Refused::Kept(format!(
                 "the image offers another package of {name} now"
             )));
         }
@@ -318,14 +440,40 @@ impl Shell {
         let told = self
             .host
             .agent_llm(&format!("agent-add {badge}\n{manifest}"));
-        let back = match told.as_deref() {
-            Ok("ok") => self.switch_back(to, from),
-            _ => Err(format!("llm did not take it: {told:?}")),
-        };
-        if let Err(why) = back {
+        if told.as_deref() != Ok("ok") {
             let _ = self.revoke_agent(agent);
-            return Err(failed(why));
+            return Err(failed(format!("llm did not take it: {told:?}")));
         }
+        match self.host.agent_pkg(&format!("switch-back {to} {from}")) {
+            Ok(Ok(_)) => {}
+            Ok(Err(why)) => {
+                let _ = self.revoke_agent(agent);
+                return Err(failed(format!("packages not switched back: {why}")));
+            }
+            // A lost answer is settled by asking pkg once, so the roster and
+            // pkg never disagree for want of it (r242's rule; r250).
+            Err(lost) => match self.offered_agent(name) {
+                Ok(Some(now)) if now.installed && now.sha == *sha => {}
+                Ok(Some(now)) if now.installed => {
+                    self.keep_unsettled(agent, *sha);
+                    return Err(failed(format!(
+                        "pkg holds another package of {name} now; it is settled at the next start"
+                    )));
+                }
+                Ok(_) => {
+                    let _ = self.revoke_agent(agent);
+                    return Err(failed(format!("packages not switched back: {lost}")));
+                }
+                Err(why) => {
+                    self.keep_unsettled(agent, *sha);
+                    return Err(failed(format!(
+                        "pkg did not answer ({lost}; {why}); {name} is settled at the next start"
+                    )));
+                }
+            },
+        }
+        // The same package is back: its memories may come back with it.
+        self.lift_retired(name);
         let ran = self
             .host
             .agent_pkg(&format!("agent-run {name} badge={badge}"));
@@ -343,6 +491,25 @@ impl Shell {
             Ok(Err(why)) | Err(why) => Err(format!("packages not switched back: {why}")),
         }
     }
+}
+
+/// Why `inverse` may not be put back: it redoes an agent's install or
+/// remove, which is a line of its own (`install` asks).
+fn redo_refusal(inverse: &Inverse) -> Option<String> {
+    let Inverse::Agent {
+        name,
+        from,
+        to,
+        removed,
+        ..
+    } = inverse
+    else {
+        return None;
+    };
+    let line = if *removed { "remove" } else { "install" };
+    let name = name.as_str();
+    (to > from)
+        .then(|| format!("agent {name} is made again by `{line} {name}`, which is its own line"))
 }
 
 /// `agent-remove`'s `generation <n> from <parent>; …`: the generation it

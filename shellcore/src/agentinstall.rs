@@ -263,7 +263,7 @@ impl Shell {
     /// Agent `agent`, minted for package `sha`, that `pkg` may or may not have
     /// installed: off the roster, so the door refuses it, but kept in the
     /// file, so the next start's reconcile decides from what `pkg` holds.
-    fn keep_unsettled(&mut self, agent: agentid::AgentId, sha: [u8; 32]) {
+    pub(crate) fn keep_unsettled(&mut self, agent: agentid::AgentId, sha: [u8; 32]) {
         let Ok(gone) = self.roster.retire(agent) else {
             return;
         };
