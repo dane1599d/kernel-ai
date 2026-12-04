@@ -102,9 +102,9 @@ static PERSON_NS: AtomicU64 = AtomicU64::new(0);
 static SERVING: AtomicBool = AtomicBool::new(false);
 
 /// A request that is not an agent's came: agents' jobs hold off for
-/// [`HOLD_NS`]. `warm` and `health` (the panel's and Monitor's polls) do not count.
+/// [`HOLD_NS`]. `warm`, `health` and `status` (the panel's, Monitor's and `maint`'s polls) do not count.
 pub(super) fn person_came(command: Option<&str>) {
-    if !matches!(command, Some("warm" | "health")) {
+    if !matches!(command, Some("warm" | "health" | "status")) {
         PERSON_NS.store(sys::time_ns(), Ordering::Relaxed);
         SERVING.store(true, Ordering::Relaxed);
     }
@@ -454,6 +454,7 @@ fn job_poll(
         _ if !jobs::may_serve(caller.badge, text) => String::from(jobs::AGENTS_USE_JOBS),
         "warm" => String::from(running.warm),
         "health" => (running.health)(),
+        "status" => super::status::from_health(&(running.health)()),
         _ => agent_command(jobs, from, text),
     };
     reply.truncate(reply.floor_char_boundary(kabi::MAX_MESSAGE));
