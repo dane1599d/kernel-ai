@@ -63,6 +63,7 @@ mod guard;
 mod log;
 mod logdisk;
 mod look;
+mod maintevents;
 mod maintreads;
 mod maintsteps;
 mod memory;

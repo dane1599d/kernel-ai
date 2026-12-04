@@ -242,6 +242,20 @@ impl ActLog {
         self.keep(Record::Entry(entry));
     }
 
+    /// The system events (`S` records) after record number `after`, oldest
+    /// first, at most `max`. Entries are not among them: only what no request
+    /// caused.
+    pub fn systems_after(&self, after: u64, max: usize) -> Vec<&System> {
+        self.records
+            .iter()
+            .filter_map(|r| match r {
+                Record::System(s) if s.id > after => Some(s),
+                _ => None,
+            })
+            .take(max)
+            .collect()
+    }
+
     pub fn system(&mut self, system: System) {
         self.keep(Record::System(system));
     }

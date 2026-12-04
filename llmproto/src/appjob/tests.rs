@@ -70,6 +70,15 @@ fn one_job_at_a_time_and_other_requests_are_told_why() {
     let health = busy(&mut jobs, "health");
     let status = crate::health::Status::of(&health).expect("a status");
     assert_eq!(status.state, crate::health::State::Busy);
+    // `status`, which `maint` reads, says busy too, not "Kai is writing".
+    let status = busy(&mut jobs, "status");
+    assert_eq!(status, "ok status state=busy tps10=0");
+    assert_eq!(
+        crate::health::Status::of(status.strip_prefix("ok ").unwrap())
+            .expect("a status")
+            .state,
+        crate::health::State::Busy
+    );
     // Another ticket's take and stop do not touch this job.
     let other = ticket + 1;
     assert_eq!(
