@@ -119,7 +119,16 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
         let mut rescanned = false;
         // A listing cut at its limit left folders out: what changed under them is
         // not seen through them, so the whole home folder is reconciled too.
-        if self.fallbacks != Some(changes.fallbacks) || changes.truncated {
+        // (At most once a [`crate::CUT_RECONCILE_NS`]: it lists and opens all of
+        // home.)
+        let cut_due = changes.truncated
+            && self
+                .cut_reconciled
+                .is_none_or(|at| now_ns.saturating_sub(at) >= crate::CUT_RECONCILE_NS);
+        if self.fallbacks != Some(changes.fallbacks) || cut_due {
+            if cut_due {
+                self.cut_reconciled = Some(now_ns);
+            }
             match self.reconcile(HOME, &mut walk)? {
                 true => {
                     rescanned = true;

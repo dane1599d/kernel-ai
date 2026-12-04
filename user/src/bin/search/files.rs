@@ -23,6 +23,14 @@ const PAGE: u32 = 128;
 
 pub struct Home {
     pub dir: Handle,
+    /// A listing cut at its limit has been said, until one is not.
+    told: bool,
+}
+
+impl Home {
+    pub fn new(dir: Handle) -> Self {
+        Self { dir, told: false }
+    }
 }
 
 /// Closes `handle` when dropped.
@@ -95,7 +103,6 @@ impl Home {
                 };
                 for name in names {
                     if out.len() >= MAX_LISTED {
-                        println!("search: more than {MAX_LISTED} objects; the rest is not indexed");
                         return Ok((out, true));
                     }
                     let path = format!("{at}/{}", name.name);
@@ -154,6 +161,10 @@ impl Files for Home {
         // changes only the home folder, and the walk learns of it there.
         let (home, _) = self.open(HOME, Rights::READ)?.ok_or("no home folder")?;
         let (listed, truncated) = self.list(HOME)?;
+        if truncated && !self.told {
+            println!("search: more than {MAX_LISTED} objects; the rest is not indexed");
+        }
+        self.told = truncated;
         let mut paths: BTreeMap<u64, String> = listed
             .into_iter()
             .map(|listed| (listed.object, listed.path))

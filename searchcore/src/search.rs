@@ -20,11 +20,17 @@ use semindex::{Embedder, Header, Index, Query, Record, Refused, Scope};
 /// Most files in one batch: each batch is one kaifs transaction, and a crash loses
 /// at most one.
 pub const BATCH_FILES: usize = 16;
-/// The index file's length past which a commit is followed by writing it anew
-/// from the entries it holds. Half of what the OS half reads back
-/// (`MAX_INDEX`, 8 MiB), so re-saves never reach the cap and force every start to
-/// rebuild.
-pub const COMPACT_AT: usize = 4 << 20;
+/// The most of the index file the OS half reads back: past it the file is not
+/// read, and every start rebuilds. The OS half's own cap is this.
+pub const MAX_INDEX: usize = 8 << 20;
+/// The index file's length past which a commit may be followed by writing it
+/// anew from the entries it holds: half the cap.
+pub const COMPACT_AT: usize = MAX_INDEX / 2;
+/// Room kept under [`MAX_INDEX`]: a file within this of it is written anew
+/// whenever that frees as much, whatever it last came to.
+pub const CAP_SLACK: usize = 1 << 20;
+/// How long a cut listing waits between reconciles of the whole home folder.
+pub const CUT_RECONCILE_NS: u64 = 60 * 1_000_000_000;
 /// How long the embedding model stays mapped unused: 5 minutes (ADR 0013 question
 /// 2's default).
 pub const IDLE_NS: u64 = 5 * 60 * 1_000_000_000;
@@ -64,8 +70,12 @@ pub struct Search<F, S, M> {
     /// What the file came to when it was last written anew, so an index that is
     /// itself large is not written anew at every batch.
     compacted: usize,
-    /// [`COMPACT_AT`], a field so a test can lower it.
+    /// [`COMPACT_AT`], [`MAX_INDEX`] and [`CAP_SLACK`], fields so a test can lower them.
     pub(crate) compact_at: usize,
+    pub(crate) read_cap: usize,
+    pub(crate) cap_slack: usize,
+    /// When a cut listing last had the whole home folder reconciled.
+    pub(crate) cut_reconciled: Option<u64>,
 }
 
 impl<F: Files, S: Store, M: Models> Search<F, S, M> {
@@ -89,6 +99,9 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             stored: 0,
             compacted: 0,
             compact_at: COMPACT_AT,
+            read_cap: MAX_INDEX,
+            cap_slack: CAP_SLACK,
+            cut_reconciled: None,
         };
         let opened = search.load()?;
         Ok((search, opened))
@@ -134,7 +147,10 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                 }
                 self.index = opened.index;
                 self.stored = opened.committed;
-                self.compacted = opened.committed;
+                // Dead records and all: what it holds live is not known until it
+                // is written whole, so it is written at the first batch past the
+                // threshold, never later for having started large.
+                self.compacted = 0;
                 Ok(Opened::Read { torn: opened.torn })
             }
             Some(Err(why)) => {
@@ -211,11 +227,17 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     }
 
     /// Writes the file anew when appends have made it past [`COMPACT_AT`] and
-    /// twice what it came to when last written whole. The batch is already
+    /// twice what it came to when last written whole, or within [`CAP_SLACK`] of
+    /// [`MAX_INDEX`] with that much to free. The batch is already
     /// committed: a rewrite that fails leaves the file as it was, and is tried
     /// at the next batch.
     fn compact(&mut self) {
-        if self.stored > self.compact_at && self.stored > self.compacted.saturating_mul(2) {
+        let doubled = self.stored > self.compacted.saturating_mul(2);
+        // Near the cap a restart would rebuild everything: written anew when that
+        // frees a slack's worth, even if the index is itself over half of it.
+        let near_cap = self.stored > self.read_cap.saturating_sub(self.cap_slack)
+            && self.stored > self.compacted.saturating_add(self.cap_slack);
+        if self.stored > self.compact_at && (doubled || near_cap) {
             let _ = self.rewrite(self.index.generation);
         }
     }

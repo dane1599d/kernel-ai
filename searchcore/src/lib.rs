@@ -61,7 +61,10 @@ pub mod text;
 mod tests;
 
 pub use leased::{Lease, Leased};
-pub use search::{BATCH_FILES, COMPACT_AT, IDLE_NS, MAX_TRIES, Opened, Search, Walked};
+pub use search::{
+    BATCH_FILES, CAP_SLACK, COMPACT_AT, CUT_RECONCILE_NS, IDLE_NS, MAX_INDEX, MAX_TRIES, Opened,
+    Search, Walked,
+};
 
 use alloc::boxed::Box;
 use alloc::string::String;

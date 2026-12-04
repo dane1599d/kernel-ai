@@ -82,3 +82,97 @@ fn a_trash_under_a_folder_past_the_listing_limit_still_leaves_the_index() {
     assert_eq!(search.index().files().count(), 1);
     assert!(paths(&search.query(&ask("lighthouse"), 1, &mut everything())).is_empty());
 }
+
+/// The cut listing's reconcile lists and opens all of home: once a minute at
+/// most, not at every walk that has a change.
+#[test]
+fn a_cut_listing_reconciles_home_at_most_once_a_minute() {
+    let mut home = Home::default();
+    home.write("/home/user/deep/old.txt", "the old lighthouse log");
+    home.write("/home/user/deep/older.txt", "the older lighthouse log");
+    let (mut search, _) = open(home, Disk::default(), Model::keyword());
+    search.walk(0).unwrap();
+    search
+        .files_mut()
+        .unlisted
+        .push(String::from("/home/user/deep"));
+    search.files_mut().delete("/home/user/deep/old.txt");
+    search.walk(1).unwrap();
+    assert_eq!(search.index().files().count(), 1);
+    // Inside the minute the next one is left until it is due.
+    search.files_mut().delete("/home/user/deep/older.txt");
+    search.walk(2_000_000_000).unwrap();
+    assert_eq!(search.index().files().count(), 1);
+    search.files_mut().write("/home/user/x.txt", "bread");
+    search.walk(crate::CUT_RECONCILE_NS + 2).unwrap();
+    assert_eq!(search.index().files().count(), 1, "x is new, older gone");
+    assert!(paths(&search.query(&ask("lighthouse"), 1, &mut everything())).is_empty());
+}
+
+/// A file that starts between the threshold and the cap, full of the dead
+/// records of earlier saves, is written anew at the first batch, not at twice its
+/// own length.
+#[test]
+fn a_big_file_full_of_dead_records_is_written_anew_at_the_first_batch_after_a_start() {
+    let mut home = Home::default();
+    home.write("/home/user/a.txt", "the first note");
+    let (mut search, _) = open(home, Disk::default(), Model::keyword());
+    search.compact_at = usize::MAX;
+    resave(&mut search, "/home/user/a.txt", 60);
+    let dead = search.store().bytes.len();
+    assert_eq!(search.store().replaces, 1, "only the fresh file so far");
+    let disk = search.store().clone();
+    let home = core::mem::take(search.files_mut());
+    let (mut again, _) = open(home, disk, Model::keyword());
+    again.compact_at = dead / 2;
+    again.read_cap = dead * 2;
+    again.files_mut().write("/home/user/a.txt", "one more");
+    again.walk(0).unwrap();
+    assert_eq!(again.store().replaces, 2, "one rewrite at the first batch");
+    assert!(again.store().bytes.len() < dead / 4);
+}
+
+/// Growth across restarts: a live index over half the cap, saved again and
+/// again with a restart now and then, never makes a file the next start would
+/// refuse to read.
+#[test]
+fn re_saves_across_restarts_never_pass_the_read_cap() {
+    let mut home = Home::default();
+    for n in 0..30 {
+        home.write(
+            &format!("/home/user/f{n}.txt"),
+            &"words about lisbon and bread ".repeat(12),
+        );
+    }
+    let (mut search, _) = open(home, Disk::default(), Model::keyword());
+    search.walk(0).unwrap();
+    let live = search.store().bytes.len();
+    let cap = live + live / 3;
+    // The live index is over half the cap, so doubling would pass it.
+    {
+        let service = &mut search;
+        service.compact_at = cap / 2;
+        service.read_cap = cap;
+        service.cap_slack = cap / 8;
+    }
+    for round in 1..150u64 {
+        let text = format!("changed {round} ").repeat(8);
+        search.files_mut().write("/home/user/f0.txt", &text);
+        search.walk(round).unwrap();
+        assert!(
+            search.store().bytes.len() <= cap,
+            "{} bytes past the cap {cap} at round {round}",
+            search.store().bytes.len()
+        );
+        if round % 70 == 0 {
+            let disk = search.store().clone();
+            let home = core::mem::take(search.files_mut());
+            let (mut again, opened) = open(home, disk, Model::keyword());
+            assert_eq!(opened, crate::Opened::Read { torn: false }, "round {round}");
+            again.compact_at = cap / 2;
+            again.read_cap = cap;
+            again.cap_slack = cap / 8;
+            search = again;
+        }
+    }
+}

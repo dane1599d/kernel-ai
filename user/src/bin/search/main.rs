@@ -61,7 +61,7 @@ fn dirs() -> [Option<Handle>; 3] {
 
 fn open(home: Handle, index: Handle, models: Embedders) -> Result<Service, String> {
     let (search, opened) = Search::open(
-        files::Home { dir: home },
+        files::Home::new(home),
         store::Volume::new(index),
         models,
         Scope::new(),
