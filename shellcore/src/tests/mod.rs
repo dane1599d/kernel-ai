@@ -19,6 +19,7 @@ mod act;
 mod actions;
 mod agentbadges;
 mod agentconsent;
+mod agentinstall;
 mod agentmem;
 mod agentstep;
 mod agentundo;
@@ -42,6 +43,7 @@ mod deskcard;
 mod door;
 mod door_build;
 mod effects;
+mod fake_agents;
 mod fake_files;
 mod fake_host;
 mod fake_memory;
@@ -171,6 +173,8 @@ struct FakeHost {
     /// `pkg`'s answers to the shell's agent requests, by request; `pkg_down`
     /// answers none. Every agent request to `pkg` and llm, in order.
     agent_pkg: RefCell<Vec<(String, Result<String, String>)>>,
+    /// Answers each given once, before `agent_pkg`'s, in order.
+    agent_pkg_once: RefCell<Vec<(String, Result<String, String>)>>,
     pkg_down: Cell<bool>,
     agent_asked: RefCell<Vec<String>>,
     /// How many `keep` requests the supervisor refuses next, as one for an app
@@ -476,6 +480,7 @@ impl FakeHost {
             agents_aside: RefCell::new(None),
             agents_write_fails: Cell::new(false),
             agent_pkg: RefCell::new(Vec::new()),
+            agent_pkg_once: RefCell::new(Vec::new()),
             pkg_down: Cell::new(false),
             agent_asked: RefCell::new(Vec::new()),
             keep_fails: Cell::new(0),

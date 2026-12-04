@@ -80,6 +80,7 @@ impl Shell {
             goal: None,
             memory: None,
             quota: None,
+            agent: None,
         });
         // The highlight starts on Allow only for a call the line plainly asked
         // for: one with no undo, an ungrounded fetch, or one the line asked for

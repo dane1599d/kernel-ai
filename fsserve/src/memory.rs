@@ -13,7 +13,9 @@
 //! - Every call on a handle in the volume, the root or one opened beneath it,
 //!   is also served only to the shell by name, so a memory handle an agent, an
 //!   app or another service came to hold finds nothing ([`Error::NotFound`],
-//!   as for a volume with no badge). The `index` volume has no badge at all.
+//!   as for a volume with no badge). The `index` volume is reached only
+//!   through `INDEX_ROOT`, which only the (`index`, `search`) line's
+//!   `dir=index` grants.
 //! - [`Request::Purge`] runs [`kaifs::Fs::purge`], which drops every snapshot
 //!   of the volume still holding a forgotten record, so forgetting forgets once
 //!   the record's 10-minute undo has passed. It is taken only on a handle in

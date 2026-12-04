@@ -2,9 +2,6 @@
 
 use super::*;
 
-/// An `agent_pkg` answer that stands for `pkg` not answering at all.
-pub(super) const SILENT: &str = "pkg did not answer";
-
 /// When the fake keeps a refused rules file: 2026-11-27 04:12 UTC.
 pub(super) const KEPT_NS: u64 = 1_795_752_720_000_000_000;
 
@@ -638,21 +635,11 @@ impl Host for FakeHost {
     }
 
     fn agent_pkg(&self, request: &str) -> Result<Result<String, String>, String> {
-        self.agent_asked.borrow_mut().push(format!("pkg {request}"));
-        if self.pkg_down.get() {
-            return Err(String::from("pkg did not answer"));
-        }
-        let answers = self.agent_pkg.borrow();
-        let found = answers.iter().find(|(asked, _)| asked == request);
-        if found.is_some_and(|(_, said)| said.as_ref().is_err_and(|why| why == SILENT)) {
-            return Err(String::from(SILENT));
-        }
-        Ok(found.map_or_else(|| Err(String::from("unknown")), |(_, said)| said.clone()))
+        self.fake_agent_pkg(request)
     }
 
     fn agent_llm(&self, request: &str) -> Result<String, String> {
-        self.agent_asked.borrow_mut().push(format!("llm {request}"));
-        Ok(String::from("ok"))
+        self.fake_agent_llm(request)
     }
 
     fn agents_set_aside(&self, text: &str) -> Result<String, String> {

@@ -67,9 +67,9 @@ impl Fixture {
     }
 }
 
-fn embedder<'a>(fx: &Fixture, file: &Gguf<'a>, tok: &'a Tokenizer) -> Qwen3Embedder<'a> {
-    let model = Model::new(file, Tier::best(), CONTEXT).unwrap();
-    Qwen3Embedder::new(model, tok, &fx.checked(), DIMS).unwrap()
+/// The embedder over the fixture's file, checked against its own SHA-256.
+fn embedder(fx: &Fixture) -> Qwen3Embedder<'_> {
+    Qwen3Embedder::new(&fx.checked(), Tier::best(), CONTEXT, DIMS).unwrap()
 }
 
 fn document(e: &mut Qwen3Embedder<'_>, text: &str) -> Vec<f32> {
@@ -82,7 +82,7 @@ fn document(e: &mut Qwen3Embedder<'_>, text: &str) -> Vec<f32> {
 fn a_vector_is_the_models_last_token_state_cut_to_256() {
     let fx = Fixture::new(&spec());
     let (file, tok) = (fx.file(), fx.tokenizer());
-    let mut e = embedder(&fx, &file, &tok);
+    let mut e = embedder(&fx);
     let text = "Notes from the budget meeting";
     let ours = document(&mut e, text);
     // The engine's own vector for the text and `<|endoftext|>`, by hand.
@@ -111,8 +111,7 @@ fn a_vector_is_the_models_last_token_state_cut_to_256() {
 #[test]
 fn a_query_is_embedded_after_the_query_instruction() {
     let fx = Fixture::new(&spec());
-    let (file, tok) = (fx.file(), fx.tokenizer());
-    let mut e = embedder(&fx, &file, &tok);
+    let mut e = embedder(&fx);
     let mut query = vec![0.0; usize::from(DIMS)];
     e.embed_query("the budget meeting", &mut query).unwrap();
     let instructed = document(
@@ -126,8 +125,7 @@ fn a_query_is_embedded_after_the_query_instruction() {
 #[test]
 fn a_text_past_the_context_or_a_wrong_buffer_gives_no_vector() {
     let fx = Fixture::new(&spec());
-    let (file, tok) = (fx.file(), fx.tokenizer());
-    let mut e = embedder(&fx, &file, &tok);
+    let mut e = embedder(&fx);
     let long = "word ".repeat(CONTEXT);
     let mut out = vec![0.0; usize::from(DIMS)];
     assert_eq!(e.embed_document(&long, &mut out), Err(EmbedError::TooLong));
@@ -143,22 +141,28 @@ fn only_a_pooling_model_with_room_for_the_cut_is_an_embedder() {
         pooling_type: None,
         ..spec()
     });
-    let (file, tok) = (chat.file(), chat.tokenizer());
-    let model = || Model::new(&file, Tier::best(), CONTEXT).unwrap();
-    assert!(matches!(
-        Qwen3Embedder::new(model(), &tok, &chat.checked(), DIMS),
-        Err(Unusable::NotPooled)
-    ));
+    let new = |fx: &Fixture, dims| {
+        Qwen3Embedder::new(&fx.checked(), Tier::best(), CONTEXT, dims).map(|_| ())
+    };
+    assert_eq!(new(&chat, DIMS), Err(Unusable::NotPooled));
     let fx = Fixture::new(&spec());
-    let (file, tok) = (fx.file(), fx.tokenizer());
-    let model = || Model::new(&file, Tier::best(), CONTEXT).unwrap();
     for dims in [0, 385] {
-        assert!(matches!(
-            Qwen3Embedder::new(model(), &tok, &fx.checked(), dims),
-            Err(Unusable::Dims)
-        ));
+        assert_eq!(new(&fx, dims), Err(Unusable::Dims));
     }
-    assert!(Qwen3Embedder::new(model(), &tok, &fx.checked(), 384).is_ok());
+    assert!(new(&fx, 384).is_ok());
+    // The checked bytes are the model: bytes that are no GGUF are refused.
+    let junk = b"not a model".to_vec();
+    let pin = {
+        use sha2::{Digest as _, Sha256};
+        let mut pin = [0u8; 32];
+        pin.copy_from_slice(Sha256::digest(&junk).as_slice());
+        pin
+    };
+    let checked = checked_as(&junk, &pin, &mut || {}).unwrap();
+    assert!(matches!(
+        Qwen3Embedder::new(&checked, Tier::best(), CONTEXT, DIMS),
+        Err(Unusable::File(_))
+    ));
 }
 
 #[test]
@@ -187,8 +191,7 @@ fn the_chunker_counts_the_models_tokens() {
 #[test]
 fn an_index_with_its_vectors_round_trips_through_kai_index_1() {
     let fx = Fixture::new(&spec());
-    let (file, tok) = (fx.file(), fx.tokenizer());
-    let mut e = embedder(&fx, &file, &tok);
+    let mut e = embedder(&fx);
     let (index, _) = corpus_index(Some(&mut e));
     assert_eq!(index.header.embedder, Some(e.id()));
     let mut vectors = 0;
@@ -217,8 +220,7 @@ fn an_index_with_its_vectors_round_trips_through_kai_index_1() {
 #[test]
 fn an_index_of_another_embedders_vectors_is_rebuilt() {
     let fx = Fixture::new(&spec());
-    let (file, tok) = (fx.file(), fx.tokenizer());
-    let mut e = embedder(&fx, &file, &tok);
+    let mut e = embedder(&fx);
     let (_, bytes) = corpus_index(Some(&mut e));
     let ours = e.id();
     assert!(
@@ -261,8 +263,7 @@ fn an_index_of_another_embedders_vectors_is_rebuilt() {
 #[test]
 fn a_document_embedded_under_a_lease_stops_between_blocks_and_carries_on() {
     let fx = Fixture::new(&spec());
-    let (file, tok) = (fx.file(), fx.tokenizer());
-    let mut e = embedder(&fx, &file, &tok);
+    let mut e = embedder(&fx);
     let text = "Notes from the budget meeting: the Leeds office moves in spring, \
                 the travel budget is cut by a tenth, and the new hires start in May";
     let whole = document(&mut e, text);
@@ -332,7 +333,6 @@ fn only_the_pinned_files_bytes_are_handed_on() {
         checked(&fx.bytes, &mut || {}),
         Err(Unusable::Sha256)
     ));
-    let tok = fx.tokenizer();
-    let e = embedder(&fx, &fx.file(), &tok);
+    let e = embedder(&fx);
     assert_eq!(e.id().sha256, pin);
 }
