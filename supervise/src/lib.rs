@@ -153,6 +153,12 @@ pub enum Folder {
     /// imports a signed model into it and points `kai-modelhint 1` at one
     /// (P4 task 10).
     Models,
+    /// The `index` volume's root, the search index (ADR 0013 §4): the `index`
+    /// agent's only.
+    Index,
+    /// The `models` volume's `/embedder`, the search index's embedding model,
+    /// read only: the `index` agent's only.
+    Embedder,
 }
 
 impl Folder {
@@ -165,6 +171,8 @@ impl Folder {
             "apps" => Some(Folder::Apps),
             "restart" => Some(Folder::Restart),
             "models" => Some(Folder::Models),
+            "index" => Some(Folder::Index),
+            "embedder" => Some(Folder::Embedder),
             _ => None,
         }
     }
@@ -179,23 +187,29 @@ impl Folder {
             Folder::Apps => kabi::fs::SYSTEM_APPS,
             Folder::Restart => kabi::fs::SYSTEM_RESTART,
             Folder::Models => kabi::fs::MODELS_ROOT,
+            Folder::Index => kabi::fs::INDEX_ROOT,
+            Folder::Embedder => kabi::fs::MODELS_EMBEDDER,
         }
     }
 
     /// Whether its `Dir` only reads: the kernel gives it READ and ENUMERATE, and
     /// `fs` refuses a change through it whatever the handle says.
     pub fn read_only(self) -> bool {
-        matches!(self, Folder::Settings | Folder::Restart)
+        matches!(self, Folder::Settings | Folder::Restart | Folder::Embedder)
     }
 
-    /// The one service, by name and by program, a line granting it must be, if
-    /// it has one: the trust store, the updates folder, the restart window and
-    /// the model store are `updated`'s alone (ADR 0008 §10), as the kernel's
-    /// UPDATE capability is.
-    pub fn only_for(self) -> Option<&'static str> {
+    /// The one line, by name and program, a line granting it must be, if it has
+    /// one: the trust store, the updates folder, the restart window and the
+    /// model store are `updated`'s alone (ADR 0008 §10), as the kernel's UPDATE
+    /// capability is; the search index is the `index` agent's line, which runs
+    /// `search`.
+    pub fn only_for(self) -> Option<(&'static str, &'static str)> {
         match self {
             Folder::Pkg | Folder::Settings | Folder::Apps => None,
-            Folder::Trust | Folder::Updates | Folder::Restart | Folder::Models => Some(UPDATED),
+            Folder::Trust | Folder::Updates | Folder::Restart | Folder::Models => {
+                Some((UPDATED, UPDATED))
+            }
+            Folder::Index | Folder::Embedder => Some(INDEX),
         }
     }
 }
@@ -203,6 +217,9 @@ impl Folder {
 /// The update service's program, the only one `dir=trust` and `dir=updates`
 /// may go to.
 pub const UPDATED: &str = "updated";
+/// The `index` agent's line and its program, `search` (ADR 0013 §4), the one
+/// [`Folder::Index`] goes to.
+pub const INDEX: (&str, &str) = ("index", "search");
 
 /// Boot files a plan line lets its service read with BOOT_READ, from `bootfiles=`
 /// (P4 task 1): one folder of the boot bundle, read-only. Like [`Folder`], the

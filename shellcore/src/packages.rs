@@ -46,6 +46,13 @@ impl Shell {
     }
 
     fn pkg_command(&mut self, request: &str, command: Command, consent: String) -> Reply {
+        // One agent package installs by its own ask (`agentinstall`).
+        if let Command::Install(names) = &command
+            && let Some(reply) = self.agent_install(self.next_id, request, names, None)
+        {
+            self.next_id += 1;
+            return reply;
+        }
         let store = &self.pkgs;
         let (call, switch) = match command {
             Command::List => return Reply::ok(store.list()),
@@ -101,6 +108,11 @@ impl Shell {
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default()
         };
+        if row == "pkg_install"
+            && let Some(reply) = self.agent_install(id, request, &[arg("name")], Some(decision))
+        {
+            return reply;
+        }
         let store = &self.pkgs;
         let switch = match row {
             "pkg_list" => return Reply::ok(store.list()),
@@ -274,7 +286,7 @@ impl Shell {
 }
 
 /// The canonical call a package line stands for: `pkg_install("notes")`.
-fn call(action: &str, names: &[String]) -> String {
+pub(crate) fn call(action: &str, names: &[String]) -> String {
     let args: Vec<termcore::once::CallArg> = names
         .iter()
         .map(|n| termcore::once::CallArg::Text(n))

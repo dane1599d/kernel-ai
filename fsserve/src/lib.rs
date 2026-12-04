@@ -36,6 +36,7 @@ mod clock_tests;
 mod dropped_tests;
 #[cfg(test)]
 mod durable_tests;
+mod embedder;
 mod lookup;
 mod memory;
 mod mutates;
@@ -70,8 +71,9 @@ use fsproto::{
     Reply, Request, Stat, Version,
 };
 use kabi::fs::{
-    Badge, HOME, HOME_USER, MEMORY, MODELS, MODELS_ROOT, SYSTEM, SYSTEM_APPS, SYSTEM_PKG,
-    SYSTEM_RESTART, SYSTEM_SETTINGS, SYSTEM_STATE, SYSTEM_TRUST, SYSTEM_UPDATES,
+    Badge, HOME, HOME_USER, INDEX, INDEX_ROOT, MEMORY, MODELS, MODELS_EMBEDDER, MODELS_ROOT,
+    SYSTEM, SYSTEM_APPS, SYSTEM_PKG, SYSTEM_RESTART, SYSTEM_SETTINGS, SYSTEM_STATE, SYSTEM_TRUST,
+    SYSTEM_UPDATES,
 };
 use kabi::handle::Rights;
 use kaifs::allocator::Spend;
@@ -94,10 +96,10 @@ const FOLDERS: [(u8, &str); 7] = [
 /// alone ([`SYSTEM_RESTART`]); made at mount, as [`FOLDERS`] are.
 const RESTART: &str = "restart";
 
-/// Whether `badge` is a fixed folder read only through it: `/system/settings`
-/// and `/system/state/restart`.
+/// Whether `badge` is a fixed folder read only through it: `/system/settings`,
+/// `/system/state/restart` and the `models` volume's `/embedder`.
 fn read_only(badge: u64) -> bool {
-    matches!(badge, SYSTEM_SETTINGS | SYSTEM_RESTART)
+    matches!(badge, SYSTEM_SETTINGS | SYSTEM_RESTART | MODELS_EMBEDDER)
 }
 
 /// How `fs` learns a caller's process name ([`Server::set_name_of`]): it writes the
@@ -284,8 +286,10 @@ impl<D: BlockDev> Server<D> {
         };
         // Past every id the run before could have handed out and never
         // committed (`kaifs::fs::OID_WINDOW`), before a volume is made. Then
-        // ADR 0013's `memory` and `index`, on a disk that lacks them; no badge
-        // names either (`Server::target`), so no client reaches them here.
+        // ADR 0013's `memory` and `index`, on a disk that lacks them: `memory`
+        // is reached only through the shell's `MemoryRoot`, and `index` only
+        // through `INDEX_ROOT`, which only the (`index`, `search`) line's
+        // `dir=index` grants (`Server::target`).
         // Until a commit saves the new counters no id goes out; a disk that
         // cannot commit now (full, or failing writes) still starts, and
         // `answer` tries again before the next change. A disk that needed
@@ -675,9 +679,10 @@ impl<D: BlockDev> Server<D> {
         shm: Option<&mut [u8]>,
     ) -> Result<(Reply, Option<Mint>), Error> {
         self.asking = call.caller;
-        // `/system/settings` and `/system/state/restart` are read only through
-        // their fixed badges, whatever rights the handle carries: nothing they
-        // open gets more than READ and ENUMERATE either.
+        // `/system/settings`, `/system/state/restart` and the `models` volume's
+        // `/embedder` (`MODELS_EMBEDDER`) are read only through their fixed
+        // badges, whatever rights the handle carries: nothing they open gets
+        // more than READ and ENUMERATE either.
         let narrowed;
         let call = match read_only(call.badge) {
             true => {
@@ -886,34 +891,24 @@ impl<D: BlockDev> Server<D> {
             epoch,
             object,
         } = Badge::parse(badge);
-        let fixed = matches!(
-            badge,
-            HOME_USER
-                | SYSTEM_STATE
-                | SYSTEM_PKG
-                | SYSTEM_TRUST
-                | SYSTEM_UPDATES
-                | SYSTEM_SETTINGS
-                | SYSTEM_APPS
-                | SYSTEM_RESTART
-                | MODELS_ROOT
-        );
-        let ours = epoch == self.epoch || fixed;
-        if !matches!(volume, SYSTEM | HOME | MODELS | MEMORY) || !ours {
+        let fixed = match badge {
+            HOME_USER => Some(self.home_user),
+            SYSTEM_STATE => Some(self.system_state),
+            SYSTEM_PKG => Some(self.system_pkg),
+            SYSTEM_TRUST => Some(self.system_trust),
+            SYSTEM_UPDATES => Some(self.system_updates),
+            SYSTEM_SETTINGS => Some(self.system_settings),
+            SYSTEM_APPS => Some(self.system_apps),
+            SYSTEM_RESTART => Some(self.system_restart),
+            MODELS_ROOT | INDEX_ROOT => Some(ROOT),
+            MODELS_EMBEDDER => Some(self.models_embedder()),
+            _ => None,
+        };
+        let ours = epoch == self.epoch || fixed.is_some();
+        if !matches!(volume, SYSTEM | HOME | MODELS | MEMORY | INDEX) || !ours {
             return Err(Error::NotFound);
         }
-        let object = match badge {
-            HOME_USER => self.home_user,
-            SYSTEM_STATE => self.system_state,
-            SYSTEM_PKG => self.system_pkg,
-            SYSTEM_TRUST => self.system_trust,
-            SYSTEM_UPDATES => self.system_updates,
-            SYSTEM_SETTINGS => self.system_settings,
-            SYSTEM_APPS => self.system_apps,
-            SYSTEM_RESTART => self.system_restart,
-            MODELS_ROOT => ROOT,
-            _ => object,
-        };
+        let object = fixed.unwrap_or(object);
         let fs = self.fs();
         fs.set_volume(volume.into()).map_err(error)?;
         if object == 0 {

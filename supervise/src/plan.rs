@@ -209,10 +209,23 @@ pub(crate) fn parse_line(line: &str, earlier: &[ServiceSpec]) -> Result<ServiceS
     let dirs = dirs.unwrap_or_default();
     if let Some(only) = dirs
         .iter()
-        .find_map(|d| d.only_for().filter(|o| *o != name || *o != program))
+        .find_map(|d| d.only_for().filter(|o| *o != (name, program)))
     {
         return Err(format!(
-            "{name}: that dir= is for the service {only} running {only} only"
+            "{name}: that dir= is for the service {} running {} only",
+            only.0, only.1
+        ));
+    }
+    // The search index and its embedder read what is derived from the
+    // person's files: their line reaches no network, ever, and no `memory`
+    // volume (ADR 0013 §4).
+    let search = dirs
+        .iter()
+        .any(|d| matches!(d, Folder::Index | Folder::Embedder));
+    let net = netdest.is_some() || llm_dest || net_mib.is_some();
+    if search && (net || limits.caps & (cap::NET | cap::SYSTEM_STATE) != 0) {
+        return Err(format!(
+            "{name}: a line with dir=index or dir=embedder takes no netdest=, net_mib=, net or state"
         ));
     }
     // The kernel starts it with no supervisor to answer for it: no capabilities.

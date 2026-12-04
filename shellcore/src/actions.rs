@@ -71,6 +71,8 @@ pub(crate) struct Pending {
     pub memory: Option<crate::memrows::Waiting>,
     /// For a raise of an agent's quota, what its yes sets (F5).
     pub quota: Option<crate::agentquota::Raise>,
+    /// For an agent's install, the package its yes installs (P4c-2).
+    pub agent: Option<crate::agentinstall::AgentAsk>,
 }
 
 /// Each call of `checked`'s plan with its consent for `request`, with the
@@ -255,6 +257,7 @@ impl Shell {
             goal: None,
             memory: None,
             quota: None,
+            agent: None,
         });
         Reply {
             ok: true,

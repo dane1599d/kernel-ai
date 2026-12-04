@@ -149,6 +149,9 @@ fn a_lease_ends_at_the_tokens_it_was_started_for() {
         "ended the lease ran over its 64 tokens"
     );
     assert_eq!(jobs.lease_held(), None);
+    // The loop's own end of it, after, says what the check charged.
+    assert_eq!(jobs.end_lease(ticket, at(2)), 64);
+    assert_eq!(jobs.end_lease(ticket, at(2)), 0);
     assert_eq!(check(&mut jobs, ticket, 0, 3), "ended unknown ticket");
     // Charged 64: a second lease's whole tokens still fit in a day's count.
     let again = lease(&mut jobs, 64);

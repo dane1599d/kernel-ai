@@ -2,7 +2,9 @@
 //! start, once. Only the shell reaches `memory`: `fs` mints its root for a
 //! `MemoryRoot` asked on the `/system/state` `Dir` by the caller named
 //! `shell`, and that root reaches its own volume alone. No agent, app or other
-//! caller reaches it, whatever badge it holds, and no badge reaches `index`. A
+//! caller reaches it, whatever badge it holds. `index` is reached through the
+//! fixed `INDEX_ROOT` alone, which only the `index` agent's `dir=index`
+//! grants; the embedder's folder, read only, through `MODELS_EMBEDDER`. A
 //! purge, on `memory` alone, drops the snapshots that still hold a forgotten
 //! record.
 
@@ -16,6 +18,8 @@ use kaifs::vol::{AGENT_VOLUMES, INDEX};
 const SHELL: u64 = 3;
 /// A built-in agent's process (`goals`).
 const AGENT: u64 = 9;
+/// The `index` agent's process.
+const INDEXER: u64 = 11;
 
 /// SHELL runs as `shell`, AGENT as `goals`, ALICE as `notes-window` and BOB
 /// as `kai`, the shell's agent name, which is not its process's; no one else
@@ -24,6 +28,7 @@ fn names(pid: u64, out: &mut [u8; kabi::MAX_NAME]) -> Option<usize> {
     let name: &[u8] = match pid {
         SHELL => b"shell",
         AGENT => b"goals",
+        INDEXER => b"index",
         ALICE => b"notes-window",
         BOB => b"kai",
         _ => return None,
@@ -99,8 +104,7 @@ fn a_disk_gains_memory_and_index_at_start_and_only_the_shell_reaches_memory() {
         Reply::Done
     );
     // Every other caller, an agent's process among them, finds nothing
-    // through the shell's memory handles, with any rights; `index` has
-    // nothing for anyone, the shell too.
+    // through the shell's memory handles, with any rights.
     let read = || Request::Read { off: 0, len: 64 };
     for caller in [AGENT, ALICE, BOB, 0, 42] {
         for (badge, request) in [
@@ -118,20 +122,6 @@ fn a_disk_gains_memory_and_index_at_start_and_only_the_shell_reaches_memory() {
             (record.badge, Request::Stat),
         ] {
             let reply = c.call(caller, badge, DIR_RIGHTS, request).0;
-            assert_eq!(reply, Reply::Failed(Error::NotFound), "caller {caller}");
-        }
-    }
-    let home = c.open("a.txt", How::CreateFile).unwrap();
-    let real = Badge::parse(home.badge);
-    for caller in [SHELL, AGENT, ALICE] {
-        for file in [false, true] {
-            let index = Badge {
-                volume: INDEX as u8,
-                file,
-                object: kaifs::ROOT,
-                ..real
-            };
-            let reply = c.call(caller, index.raw(), DIR_RIGHTS, Request::Stat).0;
             assert_eq!(reply, Reply::Failed(Error::NotFound), "caller {caller}");
         }
     }
@@ -533,4 +523,109 @@ fn a_trash_drop_takes_one_forgotten_memory_and_its_snapshots_alone() {
     };
     assert!(matches!(shell(&mut c, root, open), Reply::Opened(..)));
     assert_eq!(trashed(&mut c, HOME_USER), home_items);
+}
+
+/// The index agent's two grants: `INDEX_ROOT`, the `index` volume's root,
+/// where a file it keeps lands in `index` alone, never in the home folder; and
+/// `MODELS_EMBEDDER`, the `models` volume's `/embedder`, which finds nothing
+/// until the folder is made (after `fs` started too), then reads and lists it
+/// and refuses every change, whatever rights the handle claims. Neither
+/// climbs out of its folder, and the memory root stays the shell's.
+#[test]
+fn the_index_agent_keeps_its_index_and_only_reads_its_embedder() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let mut c = start(&mut disk);
+    let parsed = Badge::parse(INDEX_ROOT);
+    assert_eq!((u64::from(parsed.volume), parsed.object), (INDEX, 0));
+    let open = |path: &str, how| Request::Open {
+        path: path.into(),
+        rights: DIR_RIGHTS.bits(),
+        how,
+    };
+    let file = match c.call(
+        INDEXER,
+        INDEX_ROOT,
+        DIR_RIGHTS,
+        open("kai-index", How::CreateFile),
+    ) {
+        (Reply::Opened(..), Some(mint)) => mint,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(u64::from(Badge::parse(file.badge).volume), INDEX);
+    let write = Request::Write {
+        off: 0,
+        data: b"kai-index 1\n".to_vec(),
+    };
+    assert_eq!(
+        c.call(INDEXER, file.badge, file.rights, write).0,
+        Reply::Done
+    );
+    let read = || Request::Read { off: 0, len: 64 };
+    let data = c.call(INDEXER, file.badge, file.rights, read()).0;
+    assert_eq!(data, Reply::Data(b"kai-index 1\n".to_vec()));
+    assert!(c.open("kai-index", How::Existing).is_err());
+    let climb = c.call(
+        INDEXER,
+        INDEX_ROOT,
+        DIR_RIGHTS,
+        open("../user", How::Existing),
+    );
+    assert!(matches!(climb.0, Reply::Failed(_)) && climb.1.is_none());
+
+    // No `/embedder` yet: nothing. Made later, in `models` (as an import
+    // would), it is found, read only.
+    let stat = c
+        .call(INDEXER, MODELS_EMBEDDER, DIR_RIGHTS, Request::Stat)
+        .0;
+    assert_eq!(stat, Reply::Failed(Error::NotFound));
+    let fs = c.server.fs();
+    fs.set_volume(MODELS.into()).unwrap();
+    let folder = fs.mkdir(kaifs::ROOT, "embedder").unwrap();
+    let model = fs.create(folder, "model.gguf").unwrap();
+    fs.write_file(model, b"GGUF").unwrap();
+    fs.commit().unwrap();
+    let read_only = Request::Open {
+        path: "model.gguf".into(),
+        rights: Rights::READ.bits(),
+        how: How::Existing,
+    };
+    // Asking for more than reading is refused.
+    let reply = c.call(
+        INDEXER,
+        MODELS_EMBEDDER,
+        DIR_RIGHTS,
+        open("model.gguf", How::Existing),
+    );
+    assert_eq!(reply, (Reply::Failed(Error::Permission), None));
+    let reply = c.call(INDEXER, MODELS_EMBEDDER, DIR_RIGHTS, read_only);
+    let model = match reply {
+        (Reply::Opened(..), Some(mint)) => mint,
+        other => panic!("{other:?}"),
+    };
+    assert!(!model.rights.contains(Rights::WRITE));
+    let data = c.call(INDEXER, model.badge, DIR_RIGHTS, read()).0;
+    assert_eq!(data, Reply::Data(b"GGUF".to_vec()));
+    let write = Request::Write {
+        off: 0,
+        data: b"evil".to_vec(),
+    };
+    let reply = c.call(INDEXER, model.badge, model.rights, write).0;
+    assert!(matches!(reply, Reply::Failed(_)), "{reply:?}");
+    for how in [How::CreateFile, How::Mkdir] {
+        let reply = c.call(INDEXER, MODELS_EMBEDDER, DIR_RIGHTS, open("more", how));
+        assert!(matches!(reply.0, Reply::Failed(_)) && reply.1.is_none());
+    }
+    let climb = c.call(
+        INDEXER,
+        MODELS_EMBEDDER,
+        DIR_RIGHTS,
+        open("..", How::Existing),
+    );
+    assert!(matches!(climb.0, Reply::Failed(_)) && climb.1.is_none());
+
+    let (reply, mint) = ask_root(&mut c, INDEXER, SYSTEM_STATE);
+    assert_eq!((reply, mint), (Reply::Failed(Error::Permission), None));
+    let memory = root(&mut c);
+    let reply = c.call(INDEXER, memory.badge, DIR_RIGHTS, Request::Stat).0;
+    assert_eq!(reply, Reply::Failed(Error::NotFound));
 }
