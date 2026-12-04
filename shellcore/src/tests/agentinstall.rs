@@ -262,6 +262,9 @@ fn the_card_counts_rows_and_marks_package_groups() {
         ("fs_*", "11 actions,"),
         ("fs_* cpus notes_*", "12 actions (1 whole group),"),
         ("cpus", "1 action,"),
+        ("notes_add", "1 action,"),
+        ("notes_add notes_delete", "2 actions,"),
+        ("fs_read notes_add", "2 actions,"),
     ] {
         let (host, mut shell) = offered();
         let text = format!(
