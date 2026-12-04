@@ -53,6 +53,12 @@ impl Shell {
             self.next_id += 1;
             return reply;
         }
+        if let Command::Remove(names) = &command
+            && let Some(reply) = self.agent_remove(self.next_id, request, names, &consent, true)
+        {
+            self.next_id += 1;
+            return reply;
+        }
         let store = &self.pkgs;
         let (call, switch) = match command {
             Command::List => return Reply::ok(store.list()),
@@ -112,6 +118,17 @@ impl Shell {
             && let Some(reply) = self.agent_install(id, request, &[arg("name")], Some(decision))
         {
             return reply;
+        }
+        // An agent's remove runs only where a remove runs (`agentremove`).
+        if row == "pkg_remove" {
+            let consent = match decision.why {
+                Why::TakenAs => "taken-as",
+                _ => "asked",
+            };
+            let runs = decision.tier == Tier::Run;
+            if let Some(reply) = self.agent_remove(id, request, &[arg("name")], consent, runs) {
+                return reply;
+            }
         }
         let store = &self.pkgs;
         let switch = match row {

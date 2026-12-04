@@ -7,20 +7,20 @@ use super::agentstep::{manifest, step};
 use super::*;
 use termcore::menu::{Answer, Menu};
 
-const SHA: [u8; 32] = [0xab; 32];
-const CALL: &str = "pkg_install(\"notes-agent\")";
+pub(super) const SHA: [u8; 32] = [0xab; 32];
+pub(super) const CALL: &str = "pkg_install(\"notes-agent\")";
 
-fn hex(sha: &[u8; 32]) -> String {
+pub(super) fn hex(sha: &[u8; 32]) -> String {
     sha.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn answer(host: &FakeHost, request: &str, said: Result<&str, &str>) {
+pub(super) fn answer(host: &FakeHost, request: &str, said: Result<&str, &str>) {
     let said = said.map(String::from).map_err(String::from);
     host.agent_pkg.borrow_mut().push((request.into(), said));
 }
 
 /// `pkg` offers `notes-agent` from the image at `sha`.
-fn offers(host: &FakeHost, sha: &[u8; 32], may_run: &str) {
+pub(super) fn offers(host: &FakeHost, sha: &[u8; 32], may_run: &str) {
     host.agent_pkg
         .borrow_mut()
         .retain(|(asked, _)| asked != "agent-manifest notes-agent");
@@ -34,7 +34,7 @@ fn offers(host: &FakeHost, sha: &[u8; 32], may_run: &str) {
 
 /// A shell reconciled with a `pkg` that installs no agent and offers
 /// `notes-agent`, which installs as generation 3.
-fn offered() -> (Rc<FakeHost>, Shell) {
+pub(super) fn offered() -> (Rc<FakeHost>, Shell) {
     let host = FakeHost::new();
     answer(&host, "agent-list", Ok(""));
     offers(&host, &SHA, "yes");
@@ -49,7 +49,13 @@ fn offered() -> (Rc<FakeHost>, Shell) {
     (host, shell)
 }
 
-fn requests(host: &FakeHost) -> Vec<String> {
+/// The id of the entry that installed an agent from its card.
+pub(super) fn installed_entry(shell: &Shell) -> u64 {
+    let installs = |e: &&crate::actlog::Entry| e.changes.iter().any(|c| c.action == "pkg_install");
+    shell.log.entries().find(installs).expect("an install").id
+}
+
+pub(super) fn requests(host: &FakeHost) -> Vec<String> {
     host.agent_asked.borrow().clone()
 }
 
@@ -63,7 +69,7 @@ fn changed(host: &FakeHost, shell: &mut Shell) -> bool {
             .any(|a| a.starts_with("llm ") || a.contains("agent-install"))
 }
 
-fn allow(host: &FakeHost, shell: &mut Shell, asked: &Reply) -> Reply {
+pub(super) fn allow(host: &FakeHost, shell: &mut Shell, asked: &Reply) -> Reply {
     let id = asked.confirm.expect("a card");
     let once = host.mint(id, CALL);
     shell.eval_console(&format!("answer {id} allow once={once}"))

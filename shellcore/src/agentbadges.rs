@@ -54,6 +54,9 @@ pub(crate) struct Badges {
     /// Retired badges llm has not yet said `ok` to retiring: told again by
     /// [`Shell::retry_badges`].
     pub(crate) untold: Vec<u32>,
+    /// Agents removed from the roster whose package `pkg` has not removed:
+    /// asked again by [`Shell::retry_badges`] (P4c-3).
+    pub(crate) unremoved: Vec<String>,
     /// llm's last refusal of each retire it has not taken, audited once
     /// until it changes (r242).
     pub(crate) untold_said: Vec<(u32, String)>,
@@ -123,11 +126,15 @@ impl Shell {
         self.host
             .agents_write(&badgefile::format(&file))
             .map_err(|why| format!("the next badge could not be saved: {why}"))?;
+        let name = manifest.id.clone();
         let id = self
             .roster
             .install(manifest)
             .map_err(|why| format!("the roster: {why}"))?;
         self.badges.shas.push((id.badge(), sha));
+        // An older remove of its name, still asked of pkg, is not this
+        // install's to take away (r250).
+        self.badges.unremoved.retain(|n| *n != name);
         Ok(id)
     }
 
@@ -178,6 +185,7 @@ impl Shell {
             self.save_badges();
         }
         self.tell_retired();
+        self.retry_removes();
     }
 
     /// llm's `agent-retire` for each badge it has not said `ok` to.

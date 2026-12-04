@@ -30,6 +30,7 @@ mod agentcore;
 mod agentinstall;
 mod agentmem;
 mod agentquota;
+mod agentremove;
 mod agentrestore;
 pub mod agentstep;
 pub mod analyse;
@@ -272,6 +273,9 @@ pub struct Shell {
     tiers: &'static [(&'static str, Tier)],
     /// The entry an `undo` waits on a yes for, because something changed it since.
     undo_asking: Option<u64>,
+    /// The install undo `undo_asking` asked about, and the memories it
+    /// counted then (`agentremove`).
+    uninstall_asked: Option<(u64, usize)>,
     /// The kept refused rules file `rules refused remove <n>` waits on the
     /// person's yes for: its number, and when it asked.
     refused_asking: Option<(usize, u64)>,
@@ -473,6 +477,7 @@ impl Shell {
             tuner: tune::Tuner::default(),
             tiers,
             undo_asking: None,
+            uninstall_asked: None,
             refused_asking: None,
             rules: rules::Rules::default(),
             standing: standing::Standing::default(),

@@ -30,6 +30,7 @@ impl Shell {
                 .bare_send_refusal()
                 .or_else(|| self.bare_unfetch_refusal())
                 .or_else(|| self.bare_untrash_refusal())
+                .or_else(|| self.bare_unremove_refusal())
             {
                 return Reply::err(why);
             }
@@ -227,6 +228,12 @@ impl Shell {
         let Some(entry) = self.log.get(id).cloned() else {
             return Reply::err("nothing to undo");
         };
+        // A redo of an agent's install or remove is refused whole, before
+        // any of its memories is touched (r250).
+        if let Some(why) = self.agent_redo_refusal(&entry) {
+            self.host.audit(&format!("undo #{id} kept: {why}"));
+            return Reply::err(why);
+        }
         let mut said = Vec::new();
         let mut redo: Vec<Change> = Vec::new();
         let mut left = entry.changes.clone();
@@ -341,6 +348,27 @@ impl Shell {
                     }
                 }
             }
+            // An install undone takes the agent's memories for good: the
+            // person says so first, as for a model (r250).
+            // At the typed `y` it counts again, and asks again if the count
+            // grew since (r251).
+            if let Some((question, count)) = self.uninstall_asks(inverse)
+                && (!anyway
+                    || self
+                        .uninstall_asked
+                        .is_some_and(|(e, n)| e != id || count > n))
+            {
+                self.uninstall_asked = Some((id, count));
+                self.undo_asking = Some(id);
+                self.host.audit(&format!(
+                    "undo #{id} asks: it removes an agent's memories for good"
+                ));
+                let mut text = undone(&said);
+                text.push_str(&question);
+                left.push(change);
+                stopped = Some(Reply::ok(text));
+                break;
+            }
             let reverted = match inverse {
                 undo::Inverse::Generation { from, to } => self
                     .switch_generation(from, to, anyway)
@@ -369,6 +397,7 @@ impl Shell {
                         )
                     })
                     .map_err(Refused::Failed),
+                undo::Inverse::Agent { .. } => self.revert_agent(inverse),
                 undo::Inverse::Quota { agent, tokens } => {
                     self.revert_quota(agent.as_str(), tokens, &change.after, anyway)
                 }

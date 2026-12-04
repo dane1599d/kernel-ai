@@ -268,6 +268,9 @@ impl Host for FakeHost {
     }
 
     fn memory_files(&self) -> Result<Vec<(String, String)>, String> {
+        if self.memory_unread.get() {
+            return Err(String::from("the memory volume is not mounted"));
+        }
         Ok(self
             .memory_files
             .borrow()

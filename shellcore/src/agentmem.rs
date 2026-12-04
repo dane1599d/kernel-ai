@@ -267,12 +267,45 @@ impl Shell {
 
     /// Adds retired agent `name`, as of now, to the volume's [`RETIRED`] file,
     /// whose entries older than the trash's 10 minutes are let go.
-    fn note_retired(&mut self, name: &str) {
+    pub(crate) fn note_retired(&mut self, name: &str) {
+        self.write_retired(name, true);
+    }
+
+    /// Takes `name` off the [`RETIRED`] file: the undo of its remove brought
+    /// the same package back, so its memories may come back with it (r250).
+    pub(crate) fn lift_retired(&mut self, name: &str) {
+        self.write_retired(name, false);
+    }
+
+    /// The [`RETIRED`] file with a record of `name` added as of now, or its
+    /// newest record taken off: an older retire of the name still holds
+    /// its memories back (r251). Nothing is written when the file cannot be
+    /// read, which would lose every other record.
+    fn write_retired(&mut self, name: &str, add: bool) {
         let now = self.host.wall_ns();
-        let mut retired = self.retired();
-        retired
-            .retain(|(n, at)| n != name && now.saturating_sub(*at) < kaimem::store::FORGET_UNDO_NS);
-        retired.push((String::from(name), now));
+        let mut retired = match self.retired() {
+            Ok(retired) => retired,
+            Err(why) => {
+                self.host
+                    .audit(&format!("memory: the retired agents were not read: {why}"));
+                self.notices.push(format!(
+                    "{name}'s retired mark could not be changed: the memory volume could not be read"
+                ));
+                return;
+            }
+        };
+        retired.retain(|(_, at)| now.saturating_sub(*at) < kaimem::store::FORGET_UNDO_NS);
+        match add {
+            true => retired.push((String::from(name), now)),
+            false => {
+                let newest = (0..retired.len())
+                    .filter(|&i| retired[i].0 == name)
+                    .max_by_key(|&i| retired[i].1);
+                if let Some(at) = newest {
+                    retired.remove(at);
+                }
+            }
+        }
         let mut text = format!("{RETIRED_HEADER}\n");
         for (n, at) in &retired {
             text.push_str(&format!("{n} {at}\n"));
@@ -281,32 +314,43 @@ impl Shell {
             name: RETIRED,
             text: &text,
         }];
-        if let Err(why) = self.host.memory_change(&ops, &mut |_| Ok(())) {
-            self.host
-                .audit(&format!("memory: {name} not kept as retired: {why}"));
-            self.notices.push(format!(
-                "{name}'s memories in the trash may come back with an undo for 10 minutes"
-            ));
+        match self.host.memory_change(&ops, &mut |_| Ok(())) {
+            Err(why) if add => {
+                self.host
+                    .audit(&format!("memory: {name} not kept as retired: {why}"));
+                self.notices.push(format!(
+                    "{name}'s memories in the trash may come back with an undo for 10 minutes"
+                ));
+            }
+            Err(why) => {
+                self.host
+                    .audit(&format!("memory: {name} is still kept as retired: {why}"));
+                self.notices.push(format!(
+                    "{name}'s memories stay in the trash: undo cannot bring them back"
+                ));
+            }
+            Ok(_) => {}
         }
         self.memory_book.store = None;
     }
 
-    /// The agents retired in the last 10 minutes, each with when.
-    pub(crate) fn retired(&self) -> alloc::vec::Vec<(String, u64)> {
-        let files = self.host.memory_files().unwrap_or_default();
+    /// The agents retired in the last 10 minutes, each with when; one
+    /// retired more than once has a record for each (r251).
+    pub(crate) fn retired(&self) -> Result<alloc::vec::Vec<(String, u64)>, String> {
+        let files = self.host.memory_files()?;
         let Some((_, text)) = files.iter().find(|(n, _)| n == RETIRED) else {
-            return alloc::vec::Vec::new();
+            return Ok(alloc::vec::Vec::new());
         };
         let mut lines = text.lines();
         if lines.next() != Some(RETIRED_HEADER) {
-            return alloc::vec::Vec::new();
+            return Ok(alloc::vec::Vec::new());
         }
-        lines
+        Ok(lines
             .filter_map(|line| {
                 let (n, at) = line.split_once(' ')?;
                 Some((String::from(n), at.parse().ok()?))
             })
-            .collect()
+            .collect())
     }
 
     /// Whether memory `memory` is agent `name`'s own: kept, and in its scope.

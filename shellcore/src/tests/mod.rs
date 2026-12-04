@@ -21,6 +21,9 @@ mod agentbadges;
 mod agentconsent;
 mod agentinstall;
 mod agentmem;
+mod agentremove;
+mod agentremove_r250;
+mod agentremove_r251;
 mod agentstep;
 mod agentundo;
 mod apart;
@@ -285,6 +288,8 @@ struct FakeHost {
     /// text, when trashed), how many trashed items were dropped, and how many
     /// changes (actions) it took.
     pub(crate) memory_files: RefCell<std::collections::BTreeMap<String, String>>,
+    /// The memory volume's files cannot be read (r250).
+    pub(crate) memory_unread: Cell<bool>,
     pub(crate) memory_trash: RefCell<Vec<(u64, String, String, u64)>>,
     pub(crate) memory_drops: Cell<u32>,
     pub(crate) memory_changes: Cell<u32>,
@@ -547,6 +552,7 @@ impl FakeHost {
             net_disk: RefCell::new(None),
             standing_disk: RefCell::new(None),
             memory_files: RefCell::new(std::collections::BTreeMap::new()),
+            memory_unread: Cell::new(false),
             memory_trash: RefCell::new(Vec::new()),
             memory_drops: Cell::new(0),
             memory_changes: Cell::new(0),
