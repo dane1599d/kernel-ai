@@ -344,28 +344,74 @@ fn files_the_caller_may_not_read_are_not_ranked_at_all() {
     assert_eq!(score(&seen), score(&reference), "{seen}\n{reference}");
 }
 
-/// A lease refused or taken back partway holds the walk back: nothing is
-/// written, and no chunk goes in without its vector. Once llm gives leases
-/// again, the next walk indexes everything, every chunk with its vector.
+/// A lease refused or taken back partway holds back the files still to embed:
+/// no chunk goes in without its vector. Once llm gives leases again, the next
+/// walk indexes the rest, every chunk with its vector.
 #[test]
-fn a_walk_held_back_by_the_lease_keeps_nothing_and_the_next_does_it_all() {
+fn a_walk_held_back_by_the_lease_keeps_no_chunk_without_its_vector() {
     let model = Model::topics();
     let lease = model.lease.clone();
     lease.set(1);
     let (mut search, _) = open(trip(), Disk::default(), model);
-    let appends = search.store().appends;
-    assert_eq!(search.walk(0).unwrap(), Walked::HeldBack);
-    assert_eq!(search.store().appends, appends, "nothing written");
-    assert_eq!(search.index().files().count(), 0);
-    assert_eq!(search.index().generation, 0);
+    let Walked::HeldBack { generation } = search.walk(0).unwrap() else {
+        panic!("held back");
+    };
+    // The one file leased its vectors went in; the other waits, with the mark
+    // below it.
+    assert_eq!(search.index().files().count(), 1);
+    assert!(generation < 2, "{generation}");
     lease.set(u32::MAX);
     assert!(matches!(
         search.walk(1).unwrap(),
-        Walked::Indexed { files: 2, .. }
+        Walked::Indexed { files: 1.., .. }
     ));
     assert_eq!(search.index().files().count(), 2);
     let chunks: Vec<_> = search.index().files().flat_map(|f| &f.chunks).collect();
     assert!(chunks.len() >= 2);
+    assert!(chunks.iter().all(|c| c.vector.is_some()));
+}
+
+/// A file trashed while llm refuses the lease still leaves the index at once:
+/// a removal needs no vector. The file edited in the same walk keeps its old
+/// entry, with the mark below its change, until a walk is leased again; and
+/// while the lease is refused, status and query replies say keyword-only.
+#[test]
+fn a_trash_lands_under_a_refused_lease_and_the_edit_waits_for_one() {
+    let model = Model::topics();
+    let lease = model.lease.clone();
+    let (mut search, _) = open(trip(), Disk::default(), model);
+    search.walk(0).unwrap();
+    assert_eq!(search.index().files().count(), 2);
+    search.files_mut().delete("/home/user/notes/soup.txt");
+    search.files_mut().write(
+        "/home/user/notes/trip.txt",
+        "the ferry to porto, a trip by the bank",
+    );
+    lease.set(0);
+    let Walked::HeldBack { generation } = search.walk(1).unwrap() else {
+        panic!("held back");
+    };
+    let held: Vec<&str> = search.index().files().map(|f| f.path.as_str()).collect();
+    assert_eq!(held, ["/home/user/notes/trip.txt"], "the trash landed");
+    assert!(generation < search.files_mut().generation, "{generation}");
+    assert!(
+        search.status().ends_with(" model held-back"),
+        "{}",
+        search.status()
+    );
+    let reply = search.query(&ask("lisbon hotel"), 1, &mut everything());
+    assert!(reply.starts_with("ok 1 keyword-only\n"), "{reply}");
+    assert_eq!(paths(&reply), ["/home/user/notes/trip.txt"]);
+    assert!(paths(&search.query(&ask("ferry porto"), 1, &mut everything())).is_empty());
+    lease.set(u32::MAX);
+    assert!(matches!(
+        search.walk(2).unwrap(),
+        Walked::Indexed { files: 1, .. }
+    ));
+    let reply = search.query(&ask("ferry porto"), 2, &mut everything());
+    assert!(reply.starts_with("ok 1\n"), "{reply}");
+    assert!(search.status().ends_with(" model mapped"));
+    let chunks: Vec<_> = search.index().files().flat_map(|f| &f.chunks).collect();
     assert!(chunks.iter().all(|c| c.vector.is_some()));
 }
 

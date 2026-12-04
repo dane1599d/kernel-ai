@@ -7,6 +7,8 @@
 //! of [`PREFILL_TOKENS`], the first too, with the tokens run since the last
 //! check, and runs the block only on `go`; after the last block a final check
 //! carries that block's tokens, and the lease is given back ([`Lease::stop`]).
+//! A lease taken back at that final check leaves the text's vector standing
+//! (every block of it ran on a `go`) and holds the embedder back for the next.
 //!
 //! It fails closed: a lease refused, not answered or taken back stops the text
 //! before its next block, gives the lease back, and holds the embedder back
@@ -87,7 +89,9 @@ impl<'a, L: Lease> Leased<'a, L> {
             // The last block's tokens are charged; the vector came from blocks
             // that each ran on a `go`.
             Ok(true) => {
-                self.lease.check(last as u32);
+                if !self.lease.check(last as u32) {
+                    self.held_back = true;
+                }
                 Ok(())
             }
             Ok(false) => {
