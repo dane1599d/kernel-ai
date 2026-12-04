@@ -245,7 +245,8 @@ mod tests {
     }
 
     /// The `cargo metadata` of the workspace and of every manifest outside it
-    /// (the spikes' and fuzz's own workspaces), packages only.
+    /// (the spikes' and fuzz's own workspaces), packages only. Build output,
+    /// git's and the worktrees under `.claude` are not walked.
     fn every_manifests_metadata() -> Vec<Value> {
         let root = crate::tools::workspace_root();
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| String::from("cargo"));
@@ -282,7 +283,7 @@ mod tests {
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir).unwrap().flatten() {
                 let path = entry.path();
-                let skip = ["target", ".git", "node_modules"];
+                let skip = ["target", ".git", ".claude", "node_modules"];
                 if path.is_dir() && !skip.iter().any(|s| path.ends_with(s)) {
                     dirs.push(path);
                 } else if path.ends_with("Cargo.toml") && dir != root && !members.contains(&path) {
