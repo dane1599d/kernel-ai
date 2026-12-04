@@ -49,6 +49,12 @@ pub(super) fn offered() -> (Rc<FakeHost>, Shell) {
     (host, shell)
 }
 
+/// The id of the entry that installed an agent from its card.
+pub(super) fn installed_entry(shell: &Shell) -> u64 {
+    let installs = |e: &&crate::actlog::Entry| e.changes.iter().any(|c| c.action == "pkg_install");
+    shell.log.entries().find(installs).expect("an install").id
+}
+
 pub(super) fn requests(host: &FakeHost) -> Vec<String> {
     host.agent_asked.borrow().clone()
 }

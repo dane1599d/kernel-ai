@@ -23,6 +23,7 @@ mod agentinstall;
 mod agentmem;
 mod agentremove;
 mod agentremove_r250;
+mod agentremove_r251;
 mod agentstep;
 mod agentundo;
 mod apart;

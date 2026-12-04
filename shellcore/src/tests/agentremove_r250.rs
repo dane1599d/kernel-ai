@@ -8,10 +8,10 @@ use super::memory::{in_trash, on_disk, with_memory};
 use super::*;
 
 /// An agent that may remember.
-const MEMORY_AGENT: &str = "kai-app 1\nid notes-agent\nabi 1.0\nagent 1\nclass background\n\
-    model tokens/day=50000 kv=1024 pool=64m\nactions memory_remember\n\
+pub(super) const MEMORY_AGENT: &str = "kai-app 1\nid notes-agent\nabi 1.0\nagent 1\nclass background\n\
+    model tokens/day=50000 kv=1024 pool=64m\nactions memory_remember memory_forget\n\
     memory read write\nnet none\n";
-const REMEMBER: &str =
+pub(super) const REMEMBER: &str =
     r#"{"name":"memory_remember","arguments":{"text":"the notes folder is tidy"}}"#;
 /// Kai's own `undo`, as the act model calls it.
 const KAI_UNDO: &str = r#"{"name":"undo","arguments":{"steps":1}}"#;
@@ -19,7 +19,7 @@ const KAI_UNDO: &str = r#"{"name":"undo","arguments":{"steps":1}}"#;
 /// A shell with the person's memory and `notes-agent` installed from its
 /// card at badge 5 (generation 3 from 2), holding one memory of its own;
 /// `pkg` removes it as generation 4.
-fn remembering() -> (Rc<FakeHost>, Shell) {
+pub(super) fn remembering() -> (Rc<FakeHost>, Shell) {
     let (host, mut shell) = with_memory("my sister is Ana");
     answer(&host, "agent-list", Ok(""));
     let offer = format!(
@@ -43,13 +43,13 @@ fn remembering() -> (Rc<FakeHost>, Shell) {
 }
 
 /// Kai calls `undo` next.
-fn kai_undoes(host: &FakeHost) {
+pub(super) fn kai_undoes(host: &FakeHost) {
     let call = llmproto::act::parse(KAI_UNDO).unwrap();
     host.calls.borrow_mut().push_back(Ok(call));
 }
 
 /// `pkg`'s next answer to `request` is `said`, whatever it said before.
-fn now_says(host: &FakeHost, request: &str, said: Result<&str, &str>) {
+pub(super) fn now_says(host: &FakeHost, request: &str, said: Result<&str, &str>) {
     host.agent_pkg.borrow_mut().retain(|(a, _)| a != request);
     answer(host, request, said);
 }
@@ -86,7 +86,13 @@ fn a_remove_marks_its_name_retired_and_a_refused_one_has_no_undo() {
     now_says(&host, "agent-remove notes-agent", Err("the disk is full"));
     let removed = shell.eval("remove notes-agent");
     assert!(removed.text.contains("may still run"), "{removed:?}");
-    assert!(shell.retired().iter().any(|(n, _)| n == "notes-agent"));
+    assert!(
+        shell
+            .retired()
+            .unwrap()
+            .iter()
+            .any(|(n, _)| n == "notes-agent")
+    );
     let entry = shell.log.entries().last().unwrap();
     assert!(!entry.live(), "{}", shell.log.text());
     assert!(
@@ -128,6 +134,8 @@ fn a_refused_redo_of_an_undone_remove_keeps_its_memories() {
     assert!(on_disk(&host).contains("notes folder"), "{back:?}");
     let redo = shell.eval("undo");
     assert!(!redo.ok && redo.text.contains("`remove notes-agent`"));
+    // r251: a bare `undo` is told how to reach an older entry.
+    assert!(redo.text.contains("name it: undo <number>"), "{redo:?}");
     assert!(on_disk(&host).contains("notes folder"), "{redo:?}");
 }
 
