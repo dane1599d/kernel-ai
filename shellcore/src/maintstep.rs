@@ -224,6 +224,14 @@ impl Shell {
         Some(shown)
     }
 
+    /// A `desktop` that has just started knows nothing of the header: the next
+    /// [`take_agent_header`](Self::take_agent_header) gives it again, though
+    /// nothing changed. Also for a header the shell took but could not give.
+    pub fn tell_agent_header_again(&mut self) {
+        self.goal_book.told = None;
+        self.maint_book.told = None;
+    }
+
     /// One line, kept as one printable line; the oldest goes when
     /// [`MAX_MAINT_POSTS`] wait.
     fn maint_post(&mut self, line: &str) -> Reply {

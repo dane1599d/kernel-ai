@@ -176,3 +176,26 @@ fn the_header_shows_maint_working_while_it_steps_and_paused_after_and_goals_as_i
     );
     assert_eq!(shell.take_agent_header(), None);
 }
+
+/// A restarted `desktop` starts blank, though nothing changed: it is given the
+/// header again, once; with nothing to show there is nothing to give.
+#[test]
+fn the_header_is_given_again_to_a_desktop_that_restarted() {
+    let host = MachineHost::new();
+    let mut shell = Shell::new(Rc::clone(&host) as Rc<dyn Host>, DEFAULT_CONFIG);
+    step(&mut shell, MAINT, "events");
+    step(&mut shell, 2, "state waiting");
+    let shown = Some(vec![
+        ("goals", AgentState::Waiting),
+        ("maint", AgentState::Working),
+    ]);
+    assert_eq!(shell.take_agent_header(), shown);
+    assert_eq!(shell.take_agent_header(), None);
+    shell.tell_agent_header_again();
+    assert_eq!(shell.take_agent_header(), shown);
+    assert_eq!(shell.take_agent_header(), None);
+    // Nothing to show before anyone was seen: nothing to give again.
+    let mut quiet = Shell::new(Rc::clone(&host) as Rc<dyn Host>, DEFAULT_CONFIG);
+    quiet.tell_agent_header_again();
+    assert_eq!(quiet.take_agent_header(), None);
+}

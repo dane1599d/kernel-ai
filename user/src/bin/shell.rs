@@ -92,6 +92,9 @@ struct System {
     desktop_pid: core::cell::Cell<u64>,
     /// When the shell last looked for a new `desktop`.
     desktop_looked_ns: core::cell::Cell<u64>,
+    /// A new `desktop` was seen and the goals agent's state is not yet given
+    /// it again ([`goalpanel`]'s state is told only when it changes).
+    desktop_started: core::cell::Cell<bool>,
     /// What the apps asked while the model thought that was not a read, most
     /// of it given back to `desktop` to keep: run after the line, before
     /// anything newer ([`waiting::run_held`]).
@@ -197,6 +200,7 @@ fn give_appearance(system: &System) {
         system.desktop_looked_ns.set(now);
         if let Some(pid) = desktop_pid().filter(|&pid| pid != system.desktop_pid.get()) {
             system.desktop_pid.set(pid);
+            system.desktop_started.set(true);
             system.appearance_due.set(true);
             system.appearance_tried_ns.set(0);
         }
@@ -552,6 +556,7 @@ fn main() -> i32 {
             appearance_tried_ns: core::cell::Cell::new(0),
             desktop_pid: core::cell::Cell::new(0),
             desktop_looked_ns: core::cell::Cell::new(0),
+            desktop_started: core::cell::Cell::new(false),
             held: core::cell::RefCell::default(),
         })
     };
@@ -639,6 +644,9 @@ fn main() -> i32 {
             let _ = sys::card_ready();
         }
         give_appearance(&system);
+        if system.desktop_started.replace(false) {
+            shell.tell_agent_header_again();
+        }
         agents::reconcile(&mut shell);
         agents::test_install(&mut shell, &system.files);
         agents::tell_restarted_llm(&mut shell);
