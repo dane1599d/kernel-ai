@@ -11,6 +11,8 @@
 //!
 //! ok <n>                   the reply: n results, best first
 //! ok <n> keyword-only      the same, found by keyword alone (no embedder)
+//! ok <n> [keyword-only] unchecked   the same, but some results were not
+//!                          checked through the caller's Dir, so not shown
 //! hit <score> <modified_ns> <offset> <len> <path>    n lines; score in 0..=1000
 //! err <why>                or why nothing was looked for
 //! ```
@@ -30,6 +32,9 @@ pub const MAGIC: &str = "search 1";
 pub const MAX_QUERY: usize = 512;
 /// The longest why, in bytes.
 pub const MAX_WHY: usize = 200;
+/// The longest reply: one `kabi` message (`kabi::MAX_MESSAGE`, which the
+/// service holds this to). Hits are dropped from the end until it fits.
+pub const MAX_REPLY: usize = 8192;
 /// The best score a hit has.
 pub const MAX_SCORE: u32 = 1000;
 
@@ -155,6 +160,10 @@ pub enum Reply {
     /// The hits, found by keyword alone: the index has no embedder, or its
     /// model could not be mapped.
     Keyword(Vec<Hit>),
+    /// The hits, but the search stopped checking results through the
+    /// caller's `Dir` before it filled its limit: some results were not
+    /// checked, so not shown.
+    Unchecked { hits: Vec<Hit>, keyword: bool },
     /// Nothing was looked for, and why.
     Err(String),
 }
@@ -166,6 +175,10 @@ impl Reply {
         match self {
             Self::Hits(hits) => lines(format!("ok {}", hits.len()), hits),
             Self::Keyword(hits) => lines(format!("ok {} keyword-only", hits.len()), hits),
+            Self::Unchecked { hits, keyword } => {
+                let how = if *keyword { " keyword-only" } else { "" };
+                lines(format!("ok {}{how} unchecked", hits.len()), hits)
+            }
             Self::Err(why) => format!("err {}", one_line(why)),
         }
     }
@@ -177,6 +190,10 @@ impl Reply {
         }
         let mut lines = text.split('\n');
         let first = lines.next()?.strip_prefix("ok ")?;
+        let (first, unchecked) = match first.strip_suffix(" unchecked") {
+            Some(first) => (first, true),
+            None => (first, false),
+        };
         let (count, keyword) = match first.strip_suffix(" keyword-only") {
             Some(count) => (count, true),
             None => (first, false),
@@ -186,10 +203,19 @@ impl Reply {
         if hits.len() != count || count > MAX_HITS {
             return None;
         }
-        Some(match keyword {
-            true => Self::Keyword(hits),
-            false => Self::Hits(hits),
+        Some(match (keyword, unchecked) {
+            (keyword, true) => Self::Unchecked { hits, keyword },
+            (true, false) => Self::Keyword(hits),
+            (false, false) => Self::Hits(hits),
         })
+    }
+
+    /// Its hits, however they were found; `None` for an `err`.
+    pub fn hits(&self) -> Option<&[Hit]> {
+        match self {
+            Self::Hits(hits) | Self::Keyword(hits) | Self::Unchecked { hits, .. } => Some(hits),
+            Self::Err(_) => None,
+        }
     }
 }
 

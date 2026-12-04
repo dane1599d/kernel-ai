@@ -63,6 +63,14 @@ fn replies() -> Vec<Reply> {
         ),
         Reply::Keyword(vec![]),
         Reply::Keyword(vec![hit("/home/user/notes/trip.txt", 250)]),
+        Reply::Unchecked {
+            hits: vec![],
+            keyword: false,
+        },
+        Reply::Unchecked {
+            hits: vec![hit("/home/user/notes/trip.txt", 250)],
+            keyword: true,
+        },
         Reply::Err("the folder is not under /home/user".to_string()),
     ]
 }

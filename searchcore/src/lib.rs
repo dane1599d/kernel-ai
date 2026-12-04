@@ -134,7 +134,14 @@ pub trait Models {
     fn load(&mut self) -> Result<Box<dyn Embedder>, String>;
 }
 
-/// The caller's own `Dir`: whether it may read `path`.
+/// The caller's own `Dir`.
 pub trait Access {
+    /// Whether it may read `path`: the cheap filter every file in the index
+    /// passes before ranking, by path alone.
     fn may_read(&mut self, path: &str) -> bool;
+    /// Whether it reaches the file at `path` as object `object`, the one the
+    /// index holds there, now: asked of each hit, best first, while the limit
+    /// fills, so a stale row (its file moved, or another made in its place)
+    /// is never returned.
+    fn reaches(&mut self, path: &str, object: u64) -> bool;
 }

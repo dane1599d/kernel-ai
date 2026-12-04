@@ -366,6 +366,19 @@ pub enum Request {
         #[n(0)]
         id: u64,
     },
+    /// On a `Dir`, with one `Dir` of this server's moved in (read by its badge,
+    /// as for [`Request::Rename`]): where the moved one is, as a path relative
+    /// to this one, in [`Reply::Within`] (`""` for this one itself), from its
+    /// live parents now. The `search` service asks it on its own home folder's
+    /// `Dir` about the one a caller sent with a query (S3c), so `fs`, not the
+    /// caller, says which folder that is. Needs READ and ENUMERATE here and on
+    /// the moved one (Permission). A moved handle `fs` did not issue, a closed
+    /// one, a `File`, more than one, or none is Invalid, as is one on another
+    /// volume; one from another disk's epoch, or not at or beneath this one
+    /// (in the trash, say), is NotFound, never part of a path. An `fs` older
+    /// than this request answers [`Error::BadRequest`].
+    #[n(36)]
+    Within,
 }
 
 /// Where a listing goes on: the last name it gave, with its hash.
@@ -673,6 +686,14 @@ pub enum Reply {
         upto: u64,
         #[n(3)]
         fallbacks: u64,
+    },
+    /// [`Request::Within`]'s answer: the moved `Dir`'s path relative to the
+    /// one it was asked on, `""` for that one itself, else names joined by `/`.
+    /// Number 18: 17 is [`Reply::ChangesPage`].
+    #[n(18)]
+    Within {
+        #[n(0)]
+        path: String,
     },
 }
 

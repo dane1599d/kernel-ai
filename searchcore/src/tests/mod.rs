@@ -108,6 +108,14 @@ impl Home {
         }
     }
 
+    /// Each file's path and object now, as `fs` would open it.
+    pub fn objects(&self) -> BTreeMap<String, u64> {
+        self.files
+            .iter()
+            .map(|(path, (object, ..))| (path.clone(), *object))
+            .collect()
+    }
+
     /// Moves file `from` to `to`, keeping its object, as a rename does.
     pub fn rename(&mut self, from: &str, to: &str) {
         self.generation += 1;
@@ -425,6 +433,12 @@ impl Access for Dir {
             .iter()
             .any(|folder| semindex::scope::within(path, folder))
     }
+
+    // Every file it may read it reaches as indexed: the checks after ranking
+    // are `tests::access`'s.
+    fn reaches(&mut self, path: &str, _: u64) -> bool {
+        self.may_read(path)
+    }
 }
 
 pub fn everything() -> Dir {
@@ -440,9 +454,12 @@ pub fn open(home: Home, disk: Disk, model: Model) -> (Service, crate::Opened) {
 /// The paths a reply names, best first.
 pub fn paths(reply: &str) -> Vec<String> {
     match crate::text::Reply::parse(reply) {
-        Some(crate::text::Reply::Hits(hits) | crate::text::Reply::Keyword(hits)) => {
-            hits.into_iter().map(|hit| hit.path).collect()
-        }
+        Some(found) if found.hits().is_some() => found
+            .hits()
+            .unwrap()
+            .iter()
+            .map(|hit| hit.path.clone())
+            .collect(),
         other => panic!("{reply:?} read as {other:?}"),
     }
 }

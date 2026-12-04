@@ -5,8 +5,8 @@
 //!
 //! - its home folder's `Dir` finds both files, once a walk has indexed them;
 //! - a `Dir` for `notes/` alone finds the note and never the private file;
-//! - a query with no `Dir`, with a `File`, or with a `Dir` that cannot read is
-//!   answered `err` and finds nothing.
+//! - a query with no `Dir`, with a `File`, or with a `Dir` that cannot read or
+//!   cannot list is answered `err` and finds nothing.
 //!
 //! It prints a line for each step that passed, or `searchcheck: FAIL ...`,
 //! leaves `searchcheck.ok` in the home folder for the kernel's half once all
@@ -60,7 +60,10 @@ fn run() -> Result<(), String> {
     // The home folder's own Dir: both, once a walk has indexed them.
     let deadline = sys::time_ns() + WAIT_MS * 1_000_000;
     let both = loop {
-        let found = paths(&query(search, &[dup(home, Rights::READ)?])?)?;
+        let found = paths(&query(
+            search,
+            &[dup(home, Rights::READ | Rights::ENUMERATE)?],
+        )?)?;
         if found.len() == 2 {
             break found;
         }
@@ -75,27 +78,35 @@ fn run() -> Result<(), String> {
     println!("searchcheck: the home folder's Dir finds both files");
 
     // notes/ alone: the note, never the private file.
-    let seen = paths(&query(search, &[dup(notes, Rights::READ)?])?)?;
+    let seen = paths(&query(
+        search,
+        &[dup(notes, Rights::READ | Rights::ENUMERATE)?],
+    )?)?;
     if seen != [NOTE] {
         return Err(format!("the notes Dir found {seen:?}"));
     }
     println!("searchcheck: a Dir for notes/ finds the note and never the private file");
 
-    // No Dir, a File, a Dir that cannot read: refused, nothing found.
+    // No Dir, a File, a Dir that cannot read or cannot list: refused, nothing
+    // found.
     let file = open(notes, "lighthouse.txt", How::Existing, Rights::READ)?
         .ok_or("the note is not there")?;
     let listing_only = dup(notes, Rights::ENUMERATE)?;
+    let reading_only = dup(notes, Rights::READ)?;
     for (what, moved) in [
         ("no Dir", Vec::new()),
-        ("a File", Vec::from([file])),
+        ("a File", Vec::from([dup(file, Rights::READ)?])),
         ("a Dir that cannot read", Vec::from([listing_only])),
+        ("a Dir that cannot list", Vec::from([reading_only])),
     ] {
         let reply = query(search, &moved)?;
         if !matches!(Reply::parse(&reply), Some(Reply::Err(_))) {
             return Err(format!("a query with {what} was answered {reply:?}"));
         }
     }
-    println!("searchcheck: a query with no Dir, a File or a Dir that cannot read finds nothing");
+    println!(
+        "searchcheck: a query with no Dir, a File, or a Dir that cannot read or list finds nothing"
+    );
 
     write(home, DONE)?;
     println!("searchcheck: PASS");
@@ -114,10 +125,12 @@ fn write(dir: Handle, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A copy of `handle` with `rights`, to move with a query (moving takes it out
-/// of this table).
+/// A copy of `handle` with `rights` and TRANSFER, to move with a query: CALL_H
+/// moves only a handle that has TRANSFER, and moving takes it out of this
+/// table.
 fn dup(handle: Handle, rights: Rights) -> Result<Handle, String> {
-    sys::handle_dup(handle, rights).map_err(|e| format!("a copy of a handle: {e:?}"))
+    sys::handle_dup(handle, rights | Rights::TRANSFER)
+        .map_err(|e| format!("a copy of a handle: {e:?}"))
 }
 
 /// One query for [`QUERY`], moving `moved`: the reply's text.

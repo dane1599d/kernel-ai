@@ -78,9 +78,10 @@ fn open(home: Handle, index: Handle, models: Embedders) -> Result<Service, Strin
     Ok(search)
 }
 
-/// A `search 1` query from a caller who moved its `Dir` with it: ranked over
-/// what that `Dir` reaches and checked through it ([`access`]). The `Dir` is
-/// closed once it is answered, as is anything else that came.
+/// A `search 1` query from a caller who moved its `Dir` with it: `fs` says
+/// which folder that is, and the query is ranked over it and each hit checked
+/// through it ([`access`]). The `Dir` is closed once it is answered, as is
+/// anything else that came.
 fn query(search: &mut Service, text: &[u8], moved: &[Handle], home: Handle) -> String {
     let refused = |why: &str| searchcore::text::Reply::Err(String::from(why)).encode();
     let Some(text) = core::str::from_utf8(text)
@@ -96,14 +97,13 @@ fn query(search: &mut Service, text: &[u8], moved: &[Handle], home: Handle) -> S
         return refused("not a search 1 request");
     };
     match access::Caller::from(moved, home) {
-        Ok(caller) => {
-            let mut rooted = caller.rooted.clone();
-            let reply = search.query(text, sys::time_ns(), &mut rooted);
-            caller.checked(&reply, home)
-        }
+        Ok(mut caller) => search.query(text, sys::time_ns(), &mut caller),
         Err(why) => refused(&why),
     }
 }
+
+// A reply is cut to one message, so the caller never gets TooBig.
+const _: () = assert!(searchcore::text::MAX_REPLY <= kabi::MAX_MESSAGE);
 
 fn main() -> i32 {
     println!("up; search");

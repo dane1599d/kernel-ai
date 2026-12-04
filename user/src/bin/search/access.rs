@@ -1,33 +1,33 @@
-//! The caller's own `Dir` for a query (S3c; condition 5 of the S3 design): it
-//! comes moved with the request, and only what it reaches is searched or sent.
+//! The caller's own `Dir` for a query (S3c; condition 5 of the S3 design, and
+//! r260): it comes moved with the request, `fs` says which folder it is, and
+//! only what it reaches is ranked or sent.
 //!
-//! - **Its root.** The `Dir`'s object, from `Stat` through it, is looked for
-//!   among the home folder's: the home folder itself, or a folder a listing of
-//!   it reaches. A `Dir` that is not one, has no READ, or is rooted anywhere
-//!   else finds nothing, and the reply says so: search fails closed.
-//! - **Ranked.** Only files under that root ([`searchcore::access::Rooted`]).
-//! - **Checked.** Object ids are per volume, so a root found by its object is
-//!   not proof alone. Each hit is opened through the caller's own `Dir` at its
-//!   path there, and kept only when that is the same file the home folder
-//!   holds at the hit's path ([`searchcore::access::recheck`]).
+//! - **Vouched by `fs`.** A copy of the caller's `Dir` goes to `fs` in a
+//!   `Within` request on search's own home folder's `Dir`, and `fs` answers
+//!   its path beneath home. `fs` refuses a handle it did not issue (another
+//!   server's, routed to itself), a closed one, one from another disk, one on
+//!   another volume, or one outside home: search never believes a caller's own
+//!   answer about where its `Dir` is. Asked again for every query, never kept,
+//!   so a folder renamed or trashed since is seen as it is now.
+//! - **READ and ENUMERATE.** A `Dir` that cannot list its names learns none
+//!   from search either.
+//! - **Ranked** over that folder alone ([`searchcore::access::Rooted`]).
+//! - **Checked.** Each hit, while the limit fills, is opened through the
+//!   caller's `Dir` (now known to be `fs`'s) and kept only when it is the very
+//!   file the index holds there: a stale row is never returned.
 //!
-//! The `Dir` is the caller's: search only stats, lists and opens through it,
-//! READ alone, and closes it once the query is answered.
+//! The `Dir` is the caller's: search only asks `fs` about it and opens through
+//! it, READ alone, and closes it, and every handle a reply moved in, once the
+//! query is answered. What went wrong is logged; the caller is told plainly.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use fsproto::{How, Kind, Reply, Request};
 use kabi::handle::{Handle, Kind as HandleKind, Rights};
-use searchcore::access::{Rooted, recheck};
-use semindex::scope::{HOME, MAX_PATH};
+use searchcore::Access;
+use searchcore::access::Rooted;
 use user::kaifs::ask;
-use user::sys;
-
-/// Most folders a root is looked for among; past it, the `Dir` finds nothing.
-const MAX_FOLDERS: usize = 20_000;
-/// Names a List page asks for.
-const PAGE: u32 = 128;
+use user::{println, sys};
 
 /// Closes `handle` when dropped.
 pub struct Held(pub Handle);
@@ -40,133 +40,92 @@ impl Drop for Held {
     }
 }
 
-/// A caller's `Dir` and the folder under [`HOME`] it is rooted at.
+/// What a caller is told when its `Dir` names no folder search indexes.
+const NOT_A_FOLDER: &str = "the folder that came with the query is not one search can read";
+/// The rights a caller's `Dir` needs: to read files, and to list names.
+const NEEDS: Rights = Rights::READ.union(Rights::ENUMERATE);
+
+/// A caller's `Dir`, vouched for by `fs`, and the folder under home it is.
 pub struct Caller {
     dir: Held,
-    pub rooted: Rooted,
+    rooted: Rooted,
 }
 
-/// What a `Dir` handle answers to `Stat`: its object, if it is a folder.
-fn folder_object(dir: Handle) -> Result<u64, String> {
-    match ask(dir, Request::Stat)? {
-        (Reply::Stat(stat), _) if stat.kind == Kind::Dir => Ok(stat.object),
-        (Reply::Stat(_), _) => Err(String::from("the folder that came is a file")),
-        other => Err(format!("the folder that came: {other:?}")),
-    }
-}
-
-/// `path` under `on` opened READ: its stat, closed again.
-fn stat_at(on: Handle, path: &str) -> Option<fsproto::Stat> {
-    let request = Request::Open {
-        path: path.into(),
-        rights: Rights::READ.bits(),
-        how: How::Existing,
-    };
-    match ask(on, request) {
-        Ok((Reply::Opened(stat, _), handle)) => {
-            drop(handle.map(Held));
-            Some(stat)
-        }
-        Ok((_, handle)) => {
-            drop(handle.map(Held));
-            None
-        }
-        Err(_) => None,
-    }
-}
-
-/// The folder under [`HOME`] whose object is `object`, from listings of the
-/// home folder `home`, breadth first; `None` past [`MAX_FOLDERS`].
-fn folder_of(home: Handle, object: u64) -> Result<Option<String>, String> {
-    let mut queue: Vec<String> = Vec::from([String::from(HOME)]);
-    let mut seen = 0;
-    while let Some(at) = queue.pop() {
-        seen += 1;
-        if seen > MAX_FOLDERS {
-            return Ok(None);
-        }
-        let opened = match at.strip_prefix(HOME).and_then(|r| r.strip_prefix('/')) {
-            None => None,
-            Some(rel) => {
-                let request = Request::Open {
-                    path: rel.into(),
-                    rights: (Rights::READ | Rights::ENUMERATE).bits(),
-                    how: How::Existing,
-                };
-                match ask(home, request)? {
-                    (Reply::Opened(..), Some(handle)) => Some(Held(handle)),
-                    // Gone since it was listed: nothing under it now.
-                    _ => continue,
-                }
-            }
-        };
-        let dir = opened.as_ref().map_or(home, |held| held.0);
-        let mut after = None;
-        loop {
-            let (names, more) = match ask(dir, Request::List { after, max: PAGE })? {
-                (Reply::Listed { names, more }, _) => (names, more),
-                other => return Err(format!("listing {at}: {other:?}")),
-            };
-            for name in names.into_iter().filter(|n| n.kind == Kind::Dir) {
-                let path = format!("{at}/{}", name.name);
-                if name.object == object {
-                    return Ok(Some(path));
-                }
-                if path.len() <= MAX_PATH {
-                    queue.insert(0, path);
-                }
-            }
-            match more {
-                Some(cursor) => after = Some(cursor),
-                None => break,
-            }
-        }
-    }
-    Ok(None)
+/// Why `fs` would not say where the caller's `Dir` is: logged, never sent.
+fn refused(why: &str) -> String {
+    println!("search: a query's Dir was refused: {why}");
+    String::from(NOT_A_FOLDER)
 }
 
 impl Caller {
-    /// The `Dir` a request moved, among `moved`: exactly one handle, a `Dir`
-    /// with READ, rooted at a folder under the home folder `home`. Every handle
-    /// that came is closed when what this gives back is dropped.
+    /// The one `Dir` a request moved, among `moved`, which `fs` places
+    /// beneath the home folder `home`. Every handle that came is closed when
+    /// what this gives back is dropped, or at once on a refusal.
     pub fn from(moved: &[Handle], home: Handle) -> Result<Caller, String> {
         let mut held: Vec<Held> = moved.iter().map(|&h| Held(h)).collect();
         if held.len() != 1 {
             return Err(String::from("a query needs the caller's one Dir with it"));
         }
         let dir = held.remove(0);
-        let info = sys::handle_info(dir.0).map_err(|e| format!("the Dir that came: {e:?}"))?;
-        if info.kind() != Some(HandleKind::Dir) || !info.rights().contains(Rights::READ) {
+        let info = sys::handle_info(dir.0).map_err(|e| refused(&alloc::format!("{e:?}")))?;
+        if info.kind() != Some(HandleKind::Dir) || !info.rights().contains(NEEDS) {
             return Err(String::from(
-                "what came with the query is not a Dir that reads",
+                "a query needs a Dir that reads and lists with it",
             ));
         }
-        let object = folder_object(dir.0)?;
-        let root = match folder_object(home)? == object {
-            true => Some(String::from(HOME)),
-            false => folder_of(home, object)?,
-        };
-        let rooted = root
-            .as_deref()
-            .and_then(Rooted::new)
-            .ok_or("the Dir that came is not a folder search indexes")?;
+        // A copy goes to `fs`, which closes it; the caller's stays here for
+        // the checks. Moving it needs TRANSFER, which the caller's move gave.
+        let copy = sys::handle_dup(dir.0, NEEDS | Rights::TRANSFER)
+            .map_err(|e| refused(&alloc::format!("copying it: {e:?}")))?;
+        let within = within(home, copy).map_err(|why| refused(&why))?;
+        let rooted = Rooted::under_home(&within).ok_or_else(|| refused(&within))?;
         Ok(Caller { dir, rooted })
     }
+}
 
-    /// `reply` with each hit the caller's `Dir` does not reach as the file the
-    /// home folder `home` holds at its path taken out.
-    pub fn checked(&self, reply: &str, home: Handle) -> String {
-        recheck(reply, |path| {
-            let (Some(theirs), Some(ours)) = (
-                self.rooted.relative(path),
-                path.strip_prefix(HOME).and_then(|r| r.strip_prefix('/')),
-            ) else {
-                return false;
-            };
-            match (stat_at(self.dir.0, theirs), stat_at(home, ours)) {
-                (Some(a), Some(b)) => a.kind == Kind::File && a.object == b.object,
-                _ => false,
+/// `fs`'s `Within` on `home` about `moved` (which goes to `fs`): the path.
+fn within(home: Handle, moved: Handle) -> Result<String, String> {
+    let bytes = fsproto::encode_request(&Request::Within);
+    let mut reply = alloc::vec![0u8; fsproto::MAX_MESSAGE];
+    let mut came = [Handle::NONE; kabi::handle::MAX_TRANSFER];
+    let sent = sys::call_h(home, &bytes, &mut reply, 10_000, &[moved], &mut came);
+    // Anything `fs`'s reply moved in is not search's to keep.
+    for handle in came.into_iter().filter(|h| *h != Handle::NONE) {
+        drop(Held(handle));
+    }
+    let (len, _) = sent.map_err(|e| {
+        // Refused before it was taken: the copy is still here.
+        let _ = sys::handle_close(moved);
+        alloc::format!("Within: {e:?}")
+    })?;
+    match fsproto::decode_reply(&reply[..len]) {
+        Ok(Reply::Within { path }) => Ok(path),
+        other => Err(alloc::format!("Within: {other:?}")),
+    }
+}
+
+impl Access for Caller {
+    fn may_read(&mut self, path: &str) -> bool {
+        self.rooted.may_read(path)
+    }
+
+    fn reaches(&mut self, path: &str, object: u64) -> bool {
+        let Some(rel) = self.rooted.relative(path) else {
+            return false;
+        };
+        let request = Request::Open {
+            path: rel.into(),
+            rights: Rights::READ.bits(),
+            how: How::Existing,
+        };
+        match ask(self.dir.0, request) {
+            Ok((reply, handle)) => {
+                drop(handle.map(Held));
+                // Beneath a `Dir` `fs` placed in home, so in home's volume: the
+                // object is the one the index holds, or another file.
+                matches!(reply, Reply::Opened(stat, _) if stat.kind == Kind::File && stat.object == object)
             }
-        })
+            Err(_) => false,
+        }
     }
 }
