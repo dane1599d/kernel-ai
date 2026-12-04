@@ -245,3 +245,80 @@ pub fn check() -> Result<(), &'static str> {
     );
     Ok(())
 }
+
+/// `goal-set`'s lines: `xtask/src/mock_llm/acts.rs`'s `SET_STEPS_LINE`,
+/// `SET_BY_LINE`, `GOALS_LINE` and the resumes.
+const STEPS_LINE: &str = "sort the files in notes/q3 one at a time";
+const BY_LINE: &str = "sort the files in notes/q3 by the minute";
+const GOALS_LINE: &[u8] = b"show my goals";
+const RESUME_STEPS: &str = "resume goal 1";
+const RESUME_BY: &[u8] = b"resume goal 2";
+/// How long goal 2's minute and its stop may take, under TCG too.
+const STOP_MS: u64 = 180_000;
+
+/// `goal_list`'s answer, once it holds `what`.
+fn listed(what: &str, ms: u64) -> Result<String, &'static str> {
+    for _ in 0..ms / 1_000 {
+        if let Ok(reply) = ipc::call("shell", GOALS_LINE, CALL_MS) {
+            let reply = String::from_utf8_lossy(&reply).into_owned();
+            if reply.contains(what) {
+                return Ok(reply);
+            }
+        }
+        threads::sleep_ms(1_000);
+    }
+    log!("goal-set: goal_list never held {what:?}");
+    Err("goal-set: goal_list never showed what the case waited for")
+}
+
+/// A goal set on the card from `line`, whose card names `steps`.
+fn set_goal(line: &str, steps: &str) -> Result<(), &'static str> {
+    type_text(line);
+    type_text("\n");
+    let asked = card("goal_set on the card", CALL_MS)?;
+    if !asked.contains("goal_set") || !asked.contains(steps) {
+        return Err("goal-set: the card did not ask for goal_set with its steps");
+    }
+    yes()
+}
+
+/// G2's resume after a stop: goal 1, set for one step, stops on its steps;
+/// its resume asks on the card with its own first budget, and y runs one
+/// `goal_extend`. Goal 2, set for 500 steps by a minute from now, stops at
+/// its deadline; its resume asks nothing and points to `goal_extend(2, by=…)`.
+pub fn set() -> Result<(), &'static str> {
+    make_folder()?;
+    log!("goal-set: made notes/q3/a.txt");
+    let mut at = START;
+    open_terminal(&mut at)?;
+    set_goal(STEPS_LINE, "up to 1 steps")?;
+    log!("goal-set: y set goal 1, for one step");
+    set_goal(BY_LINE, "up to 500 steps")?;
+    log!("goal-set: y set goal 2, for 500 steps by a minute from now");
+    listed("goal 1 stopped", STEPS_MS)?;
+    log!("goal-set: goal 1 stopped on its steps");
+    type_text(RESUME_STEPS);
+    type_text("\n");
+    let asked = card("the resume's card", CALL_MS)?;
+    if !asked.contains("Out of steps. Give with goal_extend(1): steps +1 to 2?") {
+        return Err("goal-set: the resume's card did not name goal 1's own budget");
+    }
+    log!("goal-set: the resume asks to add goal 1's first budget with goal_extend(1)");
+    yes()?;
+    // goals gives it once and goes on: its report holds the new total.
+    listed("active 1/2", STEPS_MS)?;
+    log!("goal-set: y gave goal 1 one step more, 2 in all, and it went on");
+    listed("goal 2 stopped", STOP_MS)?;
+    log!("goal-set: goal 2 stopped at its deadline");
+    let reply = ipc::call("shell", RESUME_BY, CALL_MS)
+        .map_err(|_| "goal-set: the deadline resume got no reply")?;
+    let reply = String::from_utf8_lossy(&reply);
+    log!("goal-set: resume goal 2 answered {reply:?}");
+    if !reply.contains("Resuming needs a later deadline: goal_extend(2, by=") || ask_box::shown() {
+        return Err("goal-set: the deadline resume did not point to goal_extend by");
+    }
+    log!(
+        "goal-set: a steps stop resumed on one card with the goal's own budget, and a deadline stop pointed to goal_extend by"
+    );
+    Ok(())
+}

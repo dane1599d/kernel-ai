@@ -16,7 +16,7 @@ use crate::goal::{
     Step, StepLog, StepStatus, Tier,
 };
 use crate::valid;
-use crate::{MAX_LOG, MAX_STEPS, MAX_TARGETS, MAX_TOKENS, MAX_WALL_MS};
+use crate::{MAX_LOG, MAX_STEPS, MAX_TARGETS};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -240,6 +240,25 @@ impl Goal {
         } else {
             None
         }
+    }
+
+    /// Everything that holds the goal back at `now`, each once, in one order:
+    /// its deadline, then its steps, tokens and time. What `goals` tells the
+    /// shell when the goal stops (`queue::stopped`), so a resume names each.
+    pub fn stops(&self, now: u64) -> Vec<Pause> {
+        let started = self.started_ms.unwrap_or(now);
+        [
+            self.by_ms
+                .is_some_and(|by| now >= by)
+                .then_some(Pause::Deadline),
+            (self.steps_run >= self.budget.steps).then_some(Pause::Budget(Resource::Steps)),
+            self.out_of_tokens(1),
+            (now.saturating_sub(started) >= self.budget.wall_ms)
+                .then_some(Pause::Budget(Resource::Wall)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Whether `est` more tokens would pass the token budget.
@@ -620,12 +639,16 @@ impl Goal {
     }
 
     /// The person pauses it. A step already running finishes; no other starts.
+    /// A goal its budget or its deadline stopped is now the person's pause:
+    /// their resume goes on with it, and it stops again if it still lacks room.
     pub fn pause(&mut self) -> Result<(), Refusal> {
-        if self.state != State::Active {
-            return Err(Refusal::NotActive(self.state));
+        match self.state {
+            State::Active | State::Paused(Pause::Budget(_) | Pause::Deadline) => {
+                self.state = State::Paused(Pause::User);
+                Ok(())
+            }
+            state => Err(Refusal::NotActive(state)),
         }
-        self.state = State::Paused(Pause::User);
-        Ok(())
     }
 
     /// The person resumes a goal they paused. A goal paused by its budget or its
@@ -651,19 +674,7 @@ impl Goal {
                 other => Refusal::NotPaused(other),
             });
         };
-        self.budget = Budget {
-            steps: self.budget.steps.saturating_add(more.steps).min(MAX_STEPS),
-            tokens: self
-                .budget
-                .tokens
-                .saturating_add(more.tokens)
-                .min(MAX_TOKENS),
-            wall_ms: self
-                .budget
-                .wall_ms
-                .saturating_add(more.wall_ms)
-                .min(MAX_WALL_MS),
-        };
+        self.budget = self.budget.plus(more);
         self.state = match self.over(now, 1) {
             Some(pause) => State::Paused(pause),
             None => State::Active,
@@ -690,6 +701,55 @@ impl Goal {
             Some(pause) => State::Paused(pause),
             None => State::Active,
         };
+        Ok(self.state)
+    }
+
+    /// `goal_extend`, approved: `more` added to each limit (each held to its
+    /// most) and, with `by_ms`, a later deadline. A goal its budget or its
+    /// deadline stopped goes on if it has room again; one the person paused stays
+    /// paused, and one running keeps running. All or nothing: a deadline not
+    /// later than now and the old one changes nothing.
+    pub(crate) fn give(
+        &mut self,
+        now: u64,
+        more: Budget,
+        by_ms: Option<u64>,
+    ) -> Result<State, Refusal> {
+        if !self.running() {
+            return Err(Refusal::Finished(self.state));
+        }
+        if more == Budget::NONE && by_ms.is_none() {
+            return Err(Refusal::BadSpec(String::from(
+                "say how much more: steps, tokens, time or a later deadline",
+            )));
+        }
+        if let Some(by) = by_ms
+            && (by <= now || self.by_ms.is_some_and(|old| by <= old))
+        {
+            return Err(Refusal::BadSpec(String::from(
+                "the new deadline is not later than now and the old one",
+            )));
+        }
+        // More time counts from now for a goal already past its time: what
+        // it was stopped for is behind it, as the card says ("from now").
+        let elapsed = now.saturating_sub(self.started_ms.unwrap_or(now));
+        let base = match more.wall_ms {
+            0 => self.budget,
+            _ => Budget {
+                wall_ms: self.budget.wall_ms.max(elapsed),
+                ..self.budget
+            },
+        };
+        self.budget = base.plus(more);
+        if by_ms.is_some() {
+            self.by_ms = by_ms;
+        }
+        if let State::Paused(Pause::Budget(_) | Pause::Deadline) = self.state {
+            self.state = match self.over(now, 1) {
+                Some(pause) => State::Paused(pause),
+                None => State::Active,
+            };
+        }
         Ok(self.state)
     }
 

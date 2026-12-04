@@ -118,6 +118,9 @@ impl Shell {
                 for status in statuses.iter().filter(|s| s.state.is_final()) {
                     self.goal_ended(status.goal, status.state.word());
                 }
+                for status in statuses.iter().filter(|s| !s.state.is_final()) {
+                    self.goal_stands(status.goal, status.state);
+                }
             }
             Some(Report::Gone(goal)) if *goal == queued.goal => {
                 self.goal_ended(queued.goal, "forgotten");
@@ -131,6 +134,14 @@ impl Shell {
         // ceiling back: the safe way round.
         let refused_add =
             queued.command.starts_with("goal-add ") && !matches!(report, Some(Report::Ok(_)));
+        // An extend goals did not give: the goal is as it was before the yes.
+        if let (Some(before), false) = (&queued.before, matches!(report, Some(Report::Ok(_))))
+            && let Ok(kept) = self.goal_book.goal(queued.goal)
+        {
+            kept.budget = before.budget;
+            kept.by_ms = before.by_ms;
+            kept.stop.clone_from(&before.stop);
+        }
         if refused_add {
             self.roster.revoke_goal(queued.goal);
         }
@@ -149,6 +160,26 @@ impl Shell {
             && matches!(kept.state, "running" | "paused")
         {
             kept.state = "ended";
+        }
+    }
+
+    /// Goal `goal` stands at `state`, as `goals` reported it: one going again
+    /// was given what it lacked, and one still stopped (an extend that gave
+    /// something else) is again for its resume (`goalresume`).
+    fn goal_stands(&mut self, goal: u64, state: goalcore::State) {
+        let Ok(kept) = self.goal_book.goal(goal) else {
+            return;
+        };
+        match state {
+            goalcore::State::Paused(stop) if goalcore::queue::STOPS.contains(&stop) => {
+                // In `STOPS`' order, as `goals`' own word gives them.
+                let held = core::mem::take(&mut kept.stop);
+                kept.stop = goalcore::queue::STOPS
+                    .into_iter()
+                    .filter(|s| *s == stop || held.contains(s))
+                    .collect();
+            }
+            _ => kept.stop.clear(),
         }
     }
 

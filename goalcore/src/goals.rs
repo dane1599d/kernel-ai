@@ -187,6 +187,49 @@ impl Goals {
         self.goal(id)?.extend(now, by_ms)
     }
 
+    /// `goal_extend`, approved: more budget and/or a later deadline, all or
+    /// nothing ([`Goal::give`]).
+    pub fn give(
+        &mut self,
+        id: u64,
+        now: u64,
+        more: Budget,
+        by_ms: Option<u64>,
+    ) -> Result<State, Refusal> {
+        // Room is looked for only when the give would make the goal active.
+        let goal = self.goal(id)?;
+        let mut given = goal.clone();
+        let state = given.give(now, more, by_ms)?;
+        if state.is_live() && !goal.state.is_live() {
+            self.room(id)?;
+        }
+        *self.goal(id)? = given;
+        Ok(state)
+    }
+
+    /// How many step lines all goals' logs hold ([`crate::MAX_LOG_ALL`]).
+    pub fn logged(&self) -> usize {
+        self.list.iter().map(|goal| goal.log.len()).sum()
+    }
+
+    /// Every finished goal's log goes, its counts kept: what `goal_list` and the
+    /// shell need of it is in its status. A step its end cut off while it ran
+    /// keeps its line, so it may still finish once ([`crate::ENDED_IN_FLIGHT`]).
+    /// Its record no longer writes as a `kai-goals 1` file: only a new goal's
+    /// does (`goal-add`).
+    pub fn shed_finished(&mut self) {
+        for goal in self.list.iter_mut().filter(|goal| goal.state.is_final()) {
+            let pending = goal.log.last().filter(|step| {
+                step.status == crate::StepStatus::Failed
+                    && step.entry.is_none()
+                    && step.note == crate::ENDED_IN_FLIGHT
+            });
+            let keep = pending.cloned();
+            goal.log.clear();
+            goal.log.extend(keep);
+        }
+    }
+
     /// Drops a finished goal's record. Its steps stay in the `actlog`.
     pub fn forget(&mut self, id: u64) -> Result<(), Refusal> {
         let at = self

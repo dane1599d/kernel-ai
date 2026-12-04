@@ -100,18 +100,29 @@ pub(crate) fn scope(
 pub(crate) fn starts_order(word: &str) -> bool {
     agentabi::ROWS
         .iter()
-        .filter(|row| considered(row))
+        .filter(|row| ordered(row))
         .flat_map(|row| row.cues.iter())
         .any(|cue| !cue.contains(' ') && plain(cue).trim() == word)
 }
 
-/// Whether a goal's scope looks at `row` at all: never a goal row, nor an
-/// agent row (F5: "tokens" and "quota" are a goal's words too, and a goal's
-/// ceiling never holds an agent's quota), nor a shell-owned read.
-fn considered(row: &Action) -> bool {
+/// Whether `row`'s cues start an order when goalkeep splits a line into its
+/// clauses: never a goal row, nor an agent row (F5: "tokens" and "quota" are a
+/// goal's words too, and a goal's ceiling never holds an agent's quota), nor a
+/// shell-owned read. The memory rows' cues do ("and remember never to touch
+/// it" is an order of its own), though a goal's scope never holds them.
+fn ordered(row: &Action) -> bool {
     !row.name.starts_with("goal_")
         && !row.name.starts_with("agent_")
         && !(row.owner == Owner::Shell && row.facts.read_only)
+}
+
+/// Whether a goal's scope looks at `row` at all: a row whose cues start an
+/// order ([`ordered`]), but not a memory row: a goal never holds a memory
+/// (`agentid::goalgrant::MEMORY_ROWS`), so "remember" or "don't forget" in a
+/// goal's line is how it is said, not a row it asks for, and neither adds a
+/// memory row nor refuses the goal.
+fn considered(row: &Action) -> bool {
+    ordered(row) && !row.name.starts_with("memory_")
 }
 
 /// Whether a goal's ceiling may hold `row`: not a shell-owned change (a

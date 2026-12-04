@@ -129,7 +129,7 @@ fn a_file_out_of_shape_is_refused_whole() {
     assert!(refused(&text[..text.len() - 1]).contains("newline"));
     assert!(refused(&format!("{text}\n")).contains("expected `goal`"));
     assert!(refused(&format!("{text}trailing\n")).contains("expected `goal`"));
-    assert!(refused(&"x".repeat(600 * 1024)).contains("too large"));
+    assert!(refused(&"x".repeat(1024 * 1024 + 1)).contains("too large"));
 }
 
 #[test]
@@ -167,7 +167,7 @@ fn a_record_that_does_not_add_up_is_refused_with_its_line() {
         ),
         (
             "budget\t6\t20000\t36000000",
-            "budget\t65\t20000\t36000000".into(),
+            "budget\t501\t20000\t36000000".into(),
             "budget",
         ),
         (
