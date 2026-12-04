@@ -65,3 +65,46 @@ fn an_agents_asked_file_step_that_did_not_land_is_told_so() {
     );
     assert!(host.files.borrow().is_empty());
 }
+
+#[test]
+fn a_save_whose_commit_got_no_answer_may_not_have_landed() {
+    let host = FakeHost::new();
+    host.files
+        .borrow_mut()
+        .insert("todo.txt".into(), "old\n".into());
+    let mut shell = shell(&host);
+    host.one_action.set(true);
+    host.commit_unknown.set(true);
+    let saved = shell.door_write(DOOR_APP, "/home/user/todo.txt", b"new\n", false, true);
+    let why = saved.unwrap_err();
+    assert!(
+        why.starts_with("/home/user/todo.txt may not have been saved: "),
+        "{why}"
+    );
+    assert!(why.contains("no answer"), "{why}");
+    // Not a loss: the entry keeps its change, for an undo if it did land, and
+    // its outcome says it is unconfirmed.
+    let entry = shell.log.get(shell.log.last_id()).unwrap();
+    assert!(!entry.changes.is_empty(), "{entry:?}");
+    assert!(
+        entry.outcome.contains("may not have landed"),
+        "{}",
+        entry.outcome
+    );
+    // The next save is its own: it lands and says nothing of the last.
+    shell
+        .door_write(DOOR_APP, "/home/user/todo.txt", b"newer\n", false, true)
+        .unwrap();
+}
+
+#[test]
+fn a_typed_line_whose_commit_got_no_answer_is_not_told_done() {
+    let json = r#"{"name":"script","arguments":{"code":"fs_write(\"a.txt\", \"one\");"}}"#;
+    let (host, mut shell) =
+        super::act::with_calls(alloc::vec![Ok(llmproto::act::parse(json).unwrap())]);
+    host.one_action.set(true);
+    host.commit_unknown.set(true);
+    let reply = shell.eval_console("write a.txt");
+    assert!(!reply.ok, "{}", reply.text);
+    assert!(reply.text.contains("may not have landed"), "{}", reply.text);
+}

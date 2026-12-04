@@ -167,13 +167,16 @@ pub enum LogFailed {
     NotLanded { txn: u64, why: String },
     /// The log was not written; the files, if any, are as the line left them.
     Failed(String),
+    /// `fs` gave no answer to the Commit of the line's action: whether the
+    /// files and the log with them landed is not known.
+    Unknown(String),
 }
 
 impl fmt::Display for LogFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LogFailed::NotLanded { why, .. } => write!(f, "the files did not land: {why}"),
-            LogFailed::Failed(why) => f.write_str(why),
+            LogFailed::Failed(why) | LogFailed::Unknown(why) => f.write_str(why),
         }
     }
 }
@@ -189,7 +192,7 @@ pub fn after_commit(generation: u64, answer: CommitAnswer) -> Result<(), LogFail
             txn: generation,
             why,
         }),
-        CommitAnswer::Unknown(why) => Err(LogFailed::Failed(why)),
+        CommitAnswer::Unknown(why) => Err(LogFailed::Unknown(why)),
     }
 }
 
@@ -212,6 +215,15 @@ pub fn take_not_landed(log: &mut ActLog, txn: u64, why: &str) -> Vec<(u64, Vec<S
         taken.push((entry.id, whats));
     }
     taken
+}
+
+/// Marks entry `id`'s outcome as unconfirmed: `fs` gave no answer to the
+/// Commit its changes went in, so it may or may not have landed. The entry
+/// keeps its changes, for an undo if it did.
+pub fn mark_unconfirmed(log: &mut ActLog, id: u64) {
+    for entry in log.entries_mut().filter(|e| e.id == id) {
+        entry.outcome = noted(&entry.outcome, "; may not have landed");
+    }
 }
 
 /// `outcome`, then `note`, as one log record carries them: the outcome gives
@@ -255,7 +267,7 @@ mod tests {
     fn a_commit_with_no_answer_is_not_called_lost() {
         assert!(matches!(
             after_commit(7, CommitAnswer::Unknown("timed out".into())),
-            Err(LogFailed::Failed(_))
+            Err(LogFailed::Unknown(_))
         ));
     }
 
