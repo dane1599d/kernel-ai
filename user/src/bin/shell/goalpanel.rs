@@ -16,7 +16,8 @@ use user::println;
 const NAME: &str = "goals";
 
 /// One pass: the lines posted since the last, then the agent's state if it changed.
-/// Nothing is taken while `desktop` is not there, so they wait for it.
+/// Nothing is taken while `desktop` is not there, so they wait for it; a new
+/// `desktop` (a restart) is given the state again, as it starts blank.
 pub(crate) fn give(shell: &mut Shell) {
     let Some(route) = desktop() else {
         return;
@@ -34,11 +35,14 @@ pub(crate) fn give(shell: &mut Shell) {
             .map(|s| (String::from(NAME), shown(s)))
             .into_iter()
             .collect();
-        say(
+        // Taken but not given: it is given again on the next pass.
+        if !say(
             route,
             &panel_agents::encode_agents(&shown),
             "the agents' state",
-        );
+        ) {
+            shell.tell_goal_agent_state_again();
+        }
     }
 }
 
@@ -50,10 +54,17 @@ fn shown(state: goalcore::AgentState) -> AgentState {
     }
 }
 
-fn say(route: kabi::handle::Handle, request: &str, what: &str) {
+/// Whether `desktop` took it.
+fn say(route: kabi::handle::Handle, request: &str, what: &str) -> bool {
     match report_to_desktop(route, request) {
-        Ok(answer) if answer == "ok" => {}
-        Ok(answer) => println!("the panel was not given {what}: {answer}"),
-        Err(why) => println!("the panel was not given {what}: {why}"),
+        Ok(answer) if answer == "ok" => true,
+        Ok(answer) => {
+            println!("the panel was not given {what}: {answer}");
+            false
+        }
+        Err(why) => {
+            println!("the panel was not given {what}: {why}");
+            false
+        }
     }
 }
