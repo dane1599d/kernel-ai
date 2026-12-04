@@ -129,8 +129,8 @@ eligible() {
     # the PR merged (11-24: #1188, carried in by another PR's merge, its base
     # a merged PR's branch): batched, it left an empty commit on main every loop.
     if [ -n "$head" ] && git -C "$G" merge-base --is-ancestor "$head" "origin/$MAIN" 2>/dev/null; then
-      unlabel $p "Batcher: this PR's head ${head:0:7} is already on main, so there is nothing to land. If GitHub has not marked it merged within a few minutes, close it." && \
-      say "#$p left out: its head ${head:0:7} is already on main; label removed"
+      left_out $p "Batcher: this PR's head ${head:0:7} is already on main, so there is nothing to land. If GitHub has not marked it merged within a few minutes, close it." \
+        "#$p left out: its head ${head:0:7} is already on main; label removed"
       continue
     fi
     ok=1
@@ -203,19 +203,19 @@ batch() {  # PR numbers, or --resume, or --noboot and PR numbers; a failed batch
     left_out $p "Batcher: left out of a merge batch because it conflicts with main in: $files. Rebase onto main, push once, and add \`batch-ready\` again." \
       "#$p left out: conflicts in $files"
   done
-  for p in $(grep -oE "^  #[0-9]+: MERGED" "$out" | grep -oE "[0-9]+"); do say "#$p merged"; done
+  for p in $(grep -oE "^  #[0-9]+: MERGED" "$out" | grep -oE "[0-9]+"); do say "#$p merged"; rm -f "$S/unlabel-fail-$p"; done
   # Its head is on main, but with its label kept the next loop lands it again.
   for p in $(grep -oE "^  #[0-9]+ landed but GitHub still shows it open" "$out" | grep -oE "[0-9]+"); do
-    unlabel $p "Batcher: this PR's head is on main now, but GitHub still shows the PR open, so there is nothing left to land. If GitHub has not marked it merged within a few minutes, close it." && \
-    say "#$p landed but GitHub still shows it open; label removed"
+    left_out $p "Batcher: this PR's head is on main now, but GitHub still shows the PR open, so there is nothing left to land. If GitHub has not marked it merged within a few minutes, close it." \
+      "#$p landed but GitHub still shows it open; label removed"
   done
   grep -q "CI did not finish" "$out" || rm -f "$S/batch-timeouts"
   grep -q "fast-forwarded" "$out" && return
   # Kept labels would have the batcher compose the same no-op batch every loop.
   if grep -q "adds nothing to main" "$out"; then
     for p in $(grep -oE "^  \+ #[0-9]+" "$out" | grep -oE "[0-9]+"); do
-      unlabel $p "Batcher: merged with main, this PR's batch changes nothing (its change is already on main), so there is nothing to land. Close it, or mark it merged by hand." && \
-      say "#$p left out: its batch adds nothing to main; label removed"
+      left_out $p "Batcher: merged with main, this PR's batch changes nothing (its change is already on main), so there is nothing to land. Close it, or mark it merged by hand." \
+        "#$p left out: its batch adds nothing to main; label removed"
     done
     return
   fi

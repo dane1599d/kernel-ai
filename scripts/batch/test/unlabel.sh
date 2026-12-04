@@ -34,3 +34,25 @@ echo "== batch-auto.sh: a removed label clears the count"
 setup
 CI_RESULT=cancelled auto_wait "failed alone"
 check "unlabelled, the count file gone"       '[ ! -s "$T/prs/1/labels" ] && [ ! -e "$T/state/unlabel-fail-1" ]'
+
+echo "== batch-auto.sh: a head already on main leaves the label on when the edit fails"
+setup; carried
+for n in 2 3 4 5 7; do : > "$T/prs/$n/labels"; done
+: > "$T/edit-fails"
+auto_wait "#8: the label stays on twice in a row"
+rm -f "$T/edit-fails"
+check "label kept, not claimed removed"       'grep -q "#8: label kept" "$L" && ! grep -q "#8 left out: its head" "$L" && [ -s "$T/prs/8/labels" ]'
+
+echo "== batch-auto.sh: a no-op batch leaves the label on when the edit fails"
+setup; twin
+: > "$T/edit-fails"
+auto_wait "#8: the label stays on twice in a row"
+rm -f "$T/edit-fails"
+check "label kept, not claimed removed"       'grep -q "#8: label kept" "$L" && ! grep -q "#8 left out: its batch adds nothing" "$L" && [ -s "$T/prs/8/labels" ]'
+
+echo "== batch-auto.sh: a merge clears the PR's count of failed unlabels"
+setup; carried
+for n in 2 3 4 5 7 8; do : > "$T/prs/$n/labels"; done
+mkdir -p "$T/state"; echo 1 > "$T/state/unlabel-fail-1"
+auto_wait "#1 merged"
+check "the marker is gone"                    '[ ! -e "$T/state/unlabel-fail-1" ]'
