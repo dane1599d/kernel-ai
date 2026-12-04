@@ -5,12 +5,19 @@
 //! takes them from the shell alone. `maint`'s lines (X1) come the same way, from
 //! its own queue, and show under its name.
 
-use crate::{desktop, report_to_desktop};
+use crate::{desktop, now_ms, report_to_desktop};
+use core::sync::atomic::{AtomicU64, Ordering};
 use alloc::string::String;
 use alloc::vec::Vec;
 use deskcore::panel_agents::{self, AgentState};
 use shellcore::Shell;
 use user::println;
+
+/// How long the agent's state waits to be given again after `desktop` did not
+/// take it (as `give_appearance`'s retry, in ms).
+const RETRY_MS: u64 = 10_000;
+/// When it may be given again.
+static RETRY_AT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// The agent's name in the pane's header.
 const NAME: &str = "goals";
@@ -30,18 +37,24 @@ pub(crate) fn give(shell: &mut Shell) {
             say(route, &request, "maint's line");
         }
     }
+    // After a refusal the state waits [`RETRY_MS`], so a desktop that keeps
+    // refusing, or is slow, costs a call and a line only that often.
+    if now_ms() < RETRY_AT_MS.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(state) = shell.take_goal_agent_state() {
         let shown: Vec<_> = state
             .map(|s| (String::from(NAME), shown(s)))
             .into_iter()
             .collect();
-        // Taken but not given: it is given again on the next pass.
+        // Taken but not given: it is given again after [`RETRY_MS`].
         if !say(
             route,
             &panel_agents::encode_agents(&shown),
             "the agents' state",
         ) {
             shell.tell_goal_agent_state_again();
+            RETRY_AT_MS.store(now_ms() + RETRY_MS, Ordering::Relaxed);
         }
     }
 }
