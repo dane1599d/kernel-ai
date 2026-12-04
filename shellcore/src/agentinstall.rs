@@ -32,7 +32,7 @@ use crate::tiers::Tier;
 use crate::{Reply, Shell};
 use agentabi::consent::{Decision, Why};
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use kaiagent::Manifest;
 
@@ -54,6 +54,9 @@ pub(crate) struct Offer {
     pub(crate) sha: [u8; 32],
     pub(crate) installed: bool,
     may_run: bool,
+    /// Its line would run it, but its manifest's network is wider than the
+    /// line allows (P5 task 14): nothing is asked.
+    net_wider: bool,
 }
 
 impl Shell {
@@ -283,6 +286,11 @@ impl Shell {
         if offer.installed {
             return Err(format!("{name} is installed already"));
         }
+        if offer.net_wider {
+            return Err(format!(
+                "{name} may not run on this system: its network is wider than its plan line allows"
+            ));
+        }
         if !offer.may_run {
             return Err(format!(
                 "{name} may not run on this system: no plan line runs it from a package"
@@ -345,10 +353,17 @@ fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> Stri
     // A network is a grant the person reads here (P5 task 14): its hosts
     // always stay in the question, and its bytes a day go only after the
     // memory and the tokens have gone to `show`.
+    // The ports too, when they are not HTTPS's alone (r261).
+    let text = dest.to_string();
+    let ports = text
+        .split(',')
+        .find_map(|field| field.strip_prefix("ports:"))
+        .filter(|&ports| ports != "443")
+        .map_or_else(String::new, |ports| format!(" port {ports}"));
     let hosts = dest.hosts.join("+");
     let mib = manifest.net_budget.mib_per_day;
-    let full = format!("net {hosts} {mib} MiB/day");
-    let bare = format!("net {hosts}");
+    let full = format!("net {hosts}{ports} {mib} MiB/day");
+    let bare = format!("net {hosts}{ports}");
     let tries: [&[&String]; 5] = [
         &[&actions, &tokens, &memory, &full],
         &[&actions, &tokens, &full],
@@ -360,18 +375,18 @@ fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> Stri
         .iter()
         .map(|parts| ask(parts))
         .find(fits)
-        .unwrap_or_else(|| some_hosts(&reason, call, &dest.hosts))
+        .unwrap_or_else(|| some_hosts(&reason, call, &dest.hosts, &ports))
 }
 
 /// The question when an agent's hosts are too many to name in full: as many
 /// as fit, in order, and how many more `show` lists. A first host longer
 /// than the menu takes cannot be named in it at all: then the question says
 /// how many hosts there are, and `show` names them.
-fn some_hosts(reason: &str, call: &str, hosts: &[String]) -> String {
+fn some_hosts(reason: &str, call: &str, hosts: &[String], ports: &str) -> String {
     let say = |named: &[String]| {
         let more = hosts.len() - named.len();
         format!(
-            "{reason}{call}? It acts while you are away: net {} +{more} more in show.",
+            "{reason}{call}? It acts while you are away: net {} +{more} more{ports} in show.",
             named.join("+")
         )
     };
@@ -408,7 +423,7 @@ fn rows(manifest: &Manifest) -> (usize, usize) {
     (held, groups.count())
 }
 
-/// `ok <name> sha256=<hex> place=<installed|image> may-run=<yes|no>` and the
+/// `ok <name> sha256=<hex> place=<installed|image> may-run=<yes|no|net>` and the
 /// manifest after it, every word checked.
 fn offer(name: &str, text: &str) -> Result<Offer, String> {
     let shape = || format!("pkg's manifest answer for {name} is out of shape");
@@ -426,9 +441,10 @@ fn offer(name: &str, text: &str) -> Result<Offer, String> {
         "place=image" => false,
         _ => return Err(shape()),
     };
-    let may_run = match *runs {
-        "may-run=yes" => true,
-        "may-run=no" => false,
+    let (may_run, net_wider) = match *runs {
+        "may-run=yes" => (true, false),
+        "may-run=no" => (false, false),
+        "may-run=net" => (false, true),
         _ => return Err(shape()),
     };
     let manifest =
@@ -441,6 +457,7 @@ fn offer(name: &str, text: &str) -> Result<Offer, String> {
         sha,
         installed,
         may_run,
+        net_wider,
     })
 }
 

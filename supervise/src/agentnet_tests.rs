@@ -7,6 +7,7 @@ use super::agentnet::{self, AgentNet, Refused};
 use super::*;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 
 const BASE: &str = "llm caps=serve\nshell caps=serve\npkg caps=serve+call dir=pkg";
@@ -340,4 +341,102 @@ fn net_none_under_a_line_with_a_netdest_gets_no_netdest() {
         agentnet::grant(&mut notes, Some(net)),
         Err(Refused::NotPackagedLine)
     );
+}
+
+/// r261: the shell's card waits on `may-run-agent`, which holds the
+/// manifest's network to the line before anything is asked.
+#[test]
+fn may_run_agent_holds_the_manifests_net_to_the_line() {
+    let plan = parse_plan(&format!("{BASE}\n{AGENT} {CEILING} net_mib=64"));
+    assert_eq!(plan.errors, Vec::<String>::new());
+    let pids = [None, None, Some(11), None];
+    let held: Vec<(&ServiceSpec, Option<u64>)> = plan.services.iter().zip(pids).collect();
+    let text = "may-run-agent helper net=proto:tcp,ports:443,hosts:kai.test mib=10";
+    let (name, net) = parse_may_run_agent(text).unwrap();
+    assert_eq!(encode_may_run_agent(name, net), text);
+    assert_eq!(may_run_agent(name, net, &held, 11), Ok(()));
+    for wide in [
+        "may-run-agent helper net=proto:tcp,ports:443,hosts:other.test mib=10",
+        "may-run-agent helper net=proto:tcp,ports:443,hosts:kai.test mib=65",
+        "may-run-agent helper net=proto:tcp,ports:443,hosts:github.io mib=1",
+    ] {
+        let (name, net) = parse_may_run_agent(wide).unwrap();
+        assert_eq!(
+            may_run_agent(name, net, &held, 11),
+            Err(AGENT_NET_REFUSED),
+            "{wide}"
+        );
+    }
+    for bad in [
+        "may-run-agent helper net=proto:tcp,ports:443,hosts:kai.test",
+        "may-run-agent helper net=proto:tcp,ports:443,hosts:kai.test mib=10 more",
+        "may-run-agent helper mib=10 net=proto:tcp,ports:443,hosts:kai.test",
+        "may-run-agent  helper",
+    ] {
+        assert_eq!(parse_may_run_agent(bad), None, "{bad}");
+    }
+}
+
+/// r261: the networks the supervisor keeps fit its saved state, so a later
+/// remove can still be saved: past [`MAX_NETS`] an install is refused.
+#[test]
+fn the_nets_kept_fit_the_saved_state() {
+    let line = spec("netdest=proto:tcp,ports:443,hosts:example.org");
+    let host = |line: usize, n: usize| format!("{}{line}x{n}.example.org", "a".repeat(56));
+    let net = |line: usize| {
+        let hosts: Vec<String> = (0..8).map(|n| host(line, n)).collect();
+        format!("proto:tcp,ports:443,hosts:{}", hosts.join("+"))
+    };
+    let mut seen = Seen::default();
+    let mut records = Vec::new();
+    let mut refused = None;
+    for at in 0..MAX_SEEN {
+        let name = format!("agent{at}");
+        let dest = net(at);
+        let installed = InstalledAgent {
+            name: &name,
+            badge: 5 + at as u64,
+            net: Some(AgentNet {
+                dest: &dest,
+                mib: 512,
+            }),
+        };
+        match seen.install(installed, &line) {
+            Ok(()) => {
+                let mut record = Record::new(&name);
+                record.version = Some("p-0a1b2c3d4e5f".into());
+                record.agent = Some(5 + at as u64);
+                record.recent = vec![3_600_000, 3_660_000];
+                record.net = seen.net(&name, 5 + at as u64).map(ToString::to_string);
+                records.push(record);
+            }
+            Err(why) => {
+                refused = Some((at, why));
+                break;
+            }
+        }
+    }
+    let (at, why) = refused.expect("an install past the most is refused");
+    assert_eq!(why, AGENT_NETS_FULL);
+    assert!(at > 5, "{at}");
+    // Those kept, with every other line of a 64-line plan, each with a
+    // pid, a start time and two recent restarts, fit the state.
+    for n in records.len()..64 {
+        let mut record = Record::new(&format!("service-{n:02}"));
+        (record.pid, record.started_ms, record.restarts) = (1000 + n as u64, 86_400_000, 12);
+        record.recent = vec![3_600_000, 3_660_000];
+        records.push(record);
+    }
+    assert!(encode(&records).len() <= kabi::MAX_STATE);
+    // A line installed again replaces its own network, counted once.
+    let again = net(0);
+    let installed = InstalledAgent {
+        name: "agent0",
+        badge: 4000,
+        net: Some(AgentNet {
+            dest: &again,
+            mib: 1,
+        }),
+    };
+    assert_eq!(seen.install(installed, &line), Ok(()));
 }

@@ -9,7 +9,8 @@
 //!   ([`offer`]); the rest are refused by name.
 //! - `agent-manifest <name>`: the installed agent's, else the image's offer's,
 //!   checked manifest, `ok <name> sha256=<hex> place=<installed|image>
-//!   may-run=<yes|no>` and the manifest's text on the lines after. The shell
+//!   may-run=<yes|no|net>` and the manifest's text on the lines after (`net`:
+//!   its line would run it, but not with the manifest's network). The shell
 //!   asks with it, mints a badge only for a `may-run=yes`, and installs that
 //!   sha256 and no other.
 //! - `agent-install <name> sha256=<hex> badge=<n>`: the image's package of
@@ -79,10 +80,14 @@ pub(crate) fn manifest(vol: &mut Vol, name: &str) -> Result<String, String> {
         }
     };
     let checked = check(&bytes, name)?;
-    let runs = match may_run(name)? {
-        true => "yes",
-        false => "no",
-    };
+    // The manifest's network is held to the line before the card shows it.
+    let manifest = &checked.manifest;
+    let dest = manifest.net.as_ref().map(ToString::to_string);
+    let net = dest.as_deref().map(|dest| supervise::agentnet::AgentNet {
+        dest,
+        mib: manifest.net_budget.mib_per_day,
+    });
+    let runs = may_run(name, net)?;
     Ok(format!(
         "ok {name} sha256={} place={place} may-run={runs}\n{}",
         kaipkg::hex(&kaipkg::sha256(&bytes)),
@@ -337,12 +342,16 @@ fn offered(name: &str) -> Result<kaipkg::Sha, String> {
 
 /// Whether the supervisor would run agent `name` from a package: its plan
 /// line says `start=pkg agent=pkg` (`may-run-agent`).
-fn may_run(name: &str) -> Result<bool, String> {
-    let ask = supervise::encode_may_run_agent(name);
+fn may_run(name: &str, net: Option<supervise::agentnet::AgentNet>) -> Result<&'static str, String> {
+    let ask = supervise::encode_may_run_agent(name, net);
     let mut reply = [0u8; 256];
     let len = sys::call_route(supervisor(), ask.as_bytes(), &mut reply, CALL_MS)
         .map_err(|e| format!("the supervisor did not answer {name}'s may-run: {e:?}"))?;
-    Ok(&reply[..len.min(reply.len())] == b"ok")
+    Ok(match &reply[..len.min(reply.len())] {
+        b"ok" => "yes",
+        said if said == supervise::AGENT_NET_REFUSED.as_bytes() => "net",
+        _ => "no",
+    })
 }
 
 /// The component of a checked agent package.

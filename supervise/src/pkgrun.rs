@@ -169,6 +169,17 @@ impl Seen {
                 .map_err(|_| AGENT_NET_REFUSED)?;
         }
         let net = installed.net.map(AgentNet::encode);
+        // The supervisor saves each line's network in its state, which must
+        // still fit `kabi::MAX_STATE` for a later remove to be saved.
+        let others: usize = self
+            .newest
+            .iter()
+            .filter(|(n, _, _)| n != installed.name)
+            .filter_map(|(_, _, net)| net.as_ref().map(String::len))
+            .sum();
+        if others + net.as_ref().map_or(0, String::len) > MAX_NETS {
+            return Err(AGENT_NETS_FULL);
+        }
         self.keep(installed.name, installed.badge, net)
     }
 
@@ -222,6 +233,14 @@ impl Seen {
     }
 }
 
+/// The most bytes of agents' networks the supervisor keeps, all lines
+/// together: their text is saved in its state, which leaves room for them
+/// beside every line's record within `kabi::MAX_STATE` (16 KiB).
+pub const MAX_NETS: usize = 6 * 1024;
+
+/// The answer to an `installed-agent` whose network would pass [`MAX_NETS`].
+pub const AGENT_NETS_FULL: &str = "err too much agent network to keep";
+
 /// The answer to an `installed-agent` whose network its line does not allow
 /// ([`crate::agentnet::check`]).
 pub const AGENT_NET_REFUSED: &str = "err the agent's net is not within its line";
@@ -271,33 +290,61 @@ pub fn encode_may_run(name: &str) -> String {
     format!("{MAY_RUN} {name}")
 }
 
-/// `may-run-agent <name>`: [`MAY_RUN`] for a packaged agent, asked before the
-/// shell mints a badge (agents plan P4b): `ok` only for a `start=pkg` line
-/// whose plan also says `agent=pkg`, else [`NOT_AGENT_LINE`] or why not.
+/// `may-run-agent <name> [net=<dest> mib=<n>]`: [`MAY_RUN`] for a packaged
+/// agent, asked before the shell shows its install card (agents plan P4b):
+/// `ok` only for a `start=pkg` line whose plan also says `agent=pkg`, and
+/// whose `netdest=` and `net_mib=` hold the manifest's network, if any (P5
+/// task 14), else [`NOT_AGENT_LINE`], [`AGENT_NET_REFUSED`] or why not.
 pub const MAY_RUN_AGENT: &str = "may-run-agent";
 
-pub fn parse_may_run_agent(text: &str) -> Option<&str> {
-    let mut words = text.split_whitespace();
-    match (words.next(), words.next(), words.next()) {
-        (Some(MAY_RUN_AGENT), Some(name), None) if valid_name(name) => Some(name),
-        _ => None,
+pub fn parse_may_run_agent(text: &str) -> Option<(&str, Option<AgentNet<'_>>)> {
+    let rest = text.strip_prefix(MAY_RUN_AGENT)?.strip_prefix(' ')?;
+    // The network in `installed-agent`'s words.
+    let (name, net) = match rest.split_once(' ') {
+        Some((name, net)) => (name, Some(net)),
+        None => (rest, None),
+    };
+    let net = match net {
+        None => None,
+        Some(words) => {
+            let mut words = words.split(' ');
+            let (Some(dest), Some(mib), None) = (words.next(), words.next(), words.next()) else {
+                return None;
+            };
+            Some(AgentNet {
+                dest: dest.strip_prefix("net=")?,
+                mib: crate::agentnet::number(mib.strip_prefix("mib=")?)?,
+            })
+        }
+    };
+    valid_name(name).then_some((name, net))
+}
+
+pub fn encode_may_run_agent(name: &str, net: Option<AgentNet>) -> String {
+    match net {
+        Some(net) => format!("{MAY_RUN_AGENT} {name} net={} mib={}", net.dest, net.mib),
+        None => format!("{MAY_RUN_AGENT} {name}"),
     }
 }
 
-pub fn encode_may_run_agent(name: &str) -> String {
-    format!("{MAY_RUN_AGENT} {name}")
-}
-
-/// The answer to `may-run-agent <name>`, gated as a [`Run`] is.
+/// The answer to `may-run-agent <name>` with the manifest's network `net`,
+/// gated as a [`Run`] is.
 pub fn may_run_agent(
     name: &str,
+    net: Option<AgentNet>,
     services: &[(&ServiceSpec, Option<u64>)],
     caller: u64,
 ) -> Result<(), &'static str> {
     let at = check_run_name(name, services, caller)?;
-    match services[at].0.agent_pkg {
-        true => Ok(()),
-        false => Err(NOT_AGENT_LINE),
+    let spec = services[at].0;
+    if !spec.agent_pkg {
+        return Err(NOT_AGENT_LINE);
+    }
+    match net {
+        Some(net) => crate::agentnet::check(net, true, spec.netdest.as_ref(), spec.net_mib)
+            .map(drop)
+            .map_err(|_| AGENT_NET_REFUSED),
+        None => Ok(()),
     }
 }
 

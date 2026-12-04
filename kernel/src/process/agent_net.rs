@@ -30,9 +30,18 @@ pub(super) fn apply(
         0 => None,
         _ => {
             copy_from_user(slot, ptr, &mut text[..len])?;
-            let text = core::str::from_utf8(&text[..len]).map_err(|_| Error::Invalid)?;
-            Some(AgentNet::parse(text).ok_or(Error::Invalid)?)
+            Some(core::str::from_utf8(&text[..len]).map_err(|_| Error::Invalid)?)
         }
+    };
+    grant(name, grants, net)
+}
+
+/// [`apply`] once the caller's text `net` is read (`agent-net-wide` runs it
+/// as SPAWN would).
+pub fn grant(name: &str, grants: &mut supervise::Grants, net: Option<&str>) -> Result<(), Error> {
+    let net = match net {
+        None => None,
+        Some(text) => Some(AgentNet::parse(text).ok_or(Error::Invalid)?),
     };
     agentnet::grant(grants, net).map_err(|why| {
         log!("supervision: {name}: agent net refused: {why}");

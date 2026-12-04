@@ -21,7 +21,7 @@
 //! MEM_RELEASE and SHM_UNMAP hold to unmap a page, so it never reads a freed frame
 //! (`futex.rs`).
 
-mod agent_net;
+pub mod agent_net;
 pub mod async_call;
 pub mod burst;
 pub mod components;

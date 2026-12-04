@@ -12,9 +12,10 @@
 //!   counted at 1 MiB a day under its own name;
 //! - the kernel's plan copy refuses a wider network for its line, a shared
 //!   suffix, and more bytes than the line's;
-//! - with 100 bytes of the day left, an 8 KiB send on the agent's record is
-//!   refused whole, and with none left a connect is, each logged by the
-//!   agent's name (`netcheck`'s `stream=agent-send` and `agent-connect`);
+//! - a lookup counts against the day; with 100 bytes of the day left after
+//!   one, an 8 KiB send on the agent's record is refused whole, and with
+//!   none left a resolve and a connect are, each logged by the agent's name
+//!   (`netcheck`'s `stream=agent-send` and `agent-connect`);
 //! - ended, as a remove ends it, no handle names its record, and started
 //!   again it counts on the same spent day.
 //!
@@ -31,7 +32,7 @@ use supervise::agentnet::{self, AgentNet};
 
 /// agentfix's manifest's destination (`apps/agent-fixture/agent.manifest`).
 const MANIFEST_DEST: &str = "proto:tcp,ports:443,hosts:kai.test";
-/// What the day leaves for `stream=agent-send`.
+/// What the day leaves for `stream=agent-send` after its lookup.
 const LEFT: u64 = 100;
 /// How long the supervisor has to start agentfix again.
 const RESTART_MS: u64 = 60_000;
@@ -62,17 +63,22 @@ pub fn check() -> Result<(), &'static str> {
     plan_copy_check()?;
 
     let today = net::dest::today();
-    net::dest::with_meter(&meter, |m| m.try_send(m.budget() - m.used() - LEFT, today))
-        .map_err(|_| "agent-net-budget: cannot spend agentfix's day")?;
+    let before = LEFT + net::dest::RESOLVE_BYTES;
+    net::dest::with_meter(&meter, |m| {
+        m.try_send(m.budget() - m.used() - before, today)
+    })
+    .map_err(|_| "agent-net-budget: cannot spend agentfix's day")?;
     let entry = || captable::Entry::new(Kind::NetDest, rights, object);
     netcheck("agentnet-a", "stream=agent-send", Some(entry()))?;
     if net::dest::with_meter(&meter, |m| m.used()) != budget - LEFT {
-        return Err("agent-net-budget: a refused send was counted");
+        return Err("agent-net-budget: the lookup was not counted, or a refused send was");
     }
     net::dest::with_meter(&meter, |m| m.try_send(LEFT, today))
         .map_err(|_| "agent-net-budget: cannot spend the day's last bytes")?;
     netcheck("agentnet-b", "stream=agent-connect", Some(entry()))?;
-    log!("agent-net-budget: agentfix past its 1 MiB day was refused a send and a connect, by name");
+    log!(
+        "agent-net-budget: agentfix past its 1 MiB day was refused a send, a resolve and a connect, by name"
+    );
     restart_check(pid, object, &meter)
 }
 
@@ -154,6 +160,45 @@ fn plan_copy_check() -> Result<(), &'static str> {
     }
     log!(
         "agent-net-budget: the kernel's plan copy refuses a wider host, a shared suffix and 65 MiB for agentfix's line"
+    );
+    Ok(())
+}
+
+/// `agent-net-wide`: agentfix's line whose `netdest=` does not cover its
+/// manifest's `kai.test`.
+pub const AGENT_WIDE: &str = "agentfix program=comphost caps=serve+component+call uses=llm+shell start=pkg agent=pkg netdest=proto:tcp,ports:443,hosts:example.org net_mib=64 pages=8192 stack_pages=512 burst_ms=20000 agent";
+/// How long agentfix is watched for, never to start.
+const WIDE_MS: u64 = 30_000;
+
+pub fn wide_plan() -> String {
+    crate::agent_pkg_run_tests::plan_with(AGENT_WIDE)
+}
+
+/// `agent-net-wide`: the same install, under a line whose ceiling does not
+/// cover the manifest's network. The supervisor refuses it by name (the
+/// serial line), so agentfix never starts; and the kernel, given that
+/// network as SPAWN would pass it, refuses it by name on its own plan copy.
+pub fn wide_check() -> Result<(), &'static str> {
+    crate::agent_pkg_run_tests::written()?;
+    for _ in 0..WIDE_MS / POLL_MS {
+        if crate::agent_pkg_run_tests::running("agentfix") {
+            return Err("agent-net-wide: agentfix ran with a network its line does not allow");
+        }
+        threads::sleep_ms(POLL_MS);
+    }
+    let mut line = process::supervision::plan_grants("agentfix", "comphost")
+        .map_err(|_| "agent-net-wide: no plan line for agentfix")?;
+    let before = line.clone();
+    let net = alloc::format!("{MANIFEST_DEST} 1");
+    if process::agent_net::grant("agentfix", &mut line, Some(&net)) != Err(kabi::Error::Permission)
+    {
+        return Err("agent-net-wide: the kernel let a network past agentfix's line");
+    }
+    if line != before {
+        return Err("agent-net-wide: a refused network changed agentfix's grants");
+    }
+    log!(
+        "agent-net-wide: agentfix's network, wider than its line, never ran and the kernel refused it"
     );
     Ok(())
 }

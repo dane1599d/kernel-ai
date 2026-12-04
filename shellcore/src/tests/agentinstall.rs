@@ -164,6 +164,23 @@ fn an_agent_that_may_not_run_is_not_asked() {
     assert!(refused.text.contains("may not run"), "{refused:?}");
 }
 
+/// r261: an agent whose manifest's network is wider than its line allows is
+/// refused by name before any card, and nothing changes.
+#[test]
+fn an_agent_whose_network_its_line_refuses_is_not_asked() {
+    let (host, mut shell) = offered();
+    offers(&host, &SHA, "net");
+    let refused = shell.eval("install notes-agent");
+    assert!(refused.confirm.is_none() && !refused.ok, "{refused:?}");
+    assert!(
+        refused
+            .text
+            .contains("its network is wider than its plan line allows"),
+        "{refused:?}"
+    );
+    assert!(!changed(&host, &mut shell), "{:?}", requests(&host));
+}
+
 /// A step after the badge that fails takes the badge back off the roster
 /// and out of the file, and tells llm it is retired.
 #[test]
@@ -397,6 +414,14 @@ fn the_card_names_the_network_and_keeps_its_hosts_at_the_limit() {
         question("cpus", "proto:tcp,ports:443,hosts:example.org"),
         "pkg_install(\"notes-agent\")? It acts while you are away: 1 action, 50000 tokens a day, net example.org 10 MiB/day."
     );
+    // A port that is not 443 is named with the hosts.
+    let q = question(
+        "cpus",
+        "proto:tcp,ports:8443,hosts:example.org bytes/day=5m",
+    );
+    assert!(q.contains("net example.org port 8443 5 MiB/day"), "{q}");
+    let q = question("cpus", "proto:tcp,ports:443+8443,hosts:example.org");
+    assert!(q.contains("net example.org port 443+8443"), "{q}");
     // Long hosts: the memory and the tokens go to `show`, never the hosts.
     let hosts = "api.weather.example+tiles.weather.example";
     let q = question(

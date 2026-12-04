@@ -33,9 +33,14 @@ const POLL_MS: u64 = 100;
 const SETTLE_MS: u64 = 15_000;
 
 pub fn plan() -> String {
+    plan_with(AGENT)
+}
+
+/// [`plan`] with `agent` as the agent's line.
+pub fn plan_with(agent: &str) -> String {
     let shell = format!("{} test.agent={PACKAGE}", kabi::plan::SHELL_BUILD);
     format!(
-        "{} test.boot\n{}\n{}\n{}\n{AGENT}",
+        "{} test.boot\n{}\n{}\n{}\n{agent}",
         crate::pkg_tests::plan(Step::Image),
         crate::llm::plan_line(),
         kabi::plan::CC,
@@ -44,16 +49,7 @@ pub fn plan() -> String {
 }
 
 pub fn check() -> Result<(), &'static str> {
-    wait_for(&format!("case/{}.done", Step::Image.name()))
-        .map_err(|_| "agent-pkg-run: pkg did not finish its image step")?;
-    threads::sleep_ms(crate::cc_build_tests::SYNC_MS);
-    let package = crate::bootfiles::find(BOOT_FILE)
-        .ok_or("agent-pkg-run: this image carries no test agent package")?;
-    write_package(package)?;
-    log!(
-        "agent-pkg-run: wrote /home/user/{PACKAGE}, {} bytes",
-        package.len()
-    );
+    written()?;
     let mut up = false;
     for _ in 0..UP_MS / POLL_MS {
         if running("agentfix") {
@@ -70,8 +66,24 @@ pub fn check() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Once `pkg` is ready, the test image's agent package written into
+/// `/home/user`, where the shell's test install finds it.
+pub fn written() -> Result<(), &'static str> {
+    wait_for(&format!("case/{}.done", Step::Image.name()))
+        .map_err(|_| "agent-pkg-run: pkg did not finish its image step")?;
+    threads::sleep_ms(crate::cc_build_tests::SYNC_MS);
+    let package = crate::bootfiles::find(BOOT_FILE)
+        .ok_or("agent-pkg-run: this image carries no test agent package")?;
+    write_package(package)?;
+    log!(
+        "agent-pkg-run: wrote /home/user/{PACKAGE}, {} bytes",
+        package.len()
+    );
+    Ok(())
+}
+
 /// Whether a process named `name` is live.
-fn running(name: &str) -> bool {
+pub fn running(name: &str) -> bool {
     let mut found = false;
     crate::process::services(|_, service| found |= service.as_str() == name);
     found

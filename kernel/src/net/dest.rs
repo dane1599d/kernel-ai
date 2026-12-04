@@ -65,7 +65,40 @@ pub struct Metered {
     /// The plan line it was made for.
     pub agent: alloc::string::String,
     day: Mutex<DayMeter>,
+    /// The day of the last refusal logged, and which kinds were logged on it
+    /// ([`Metered::first`]).
+    logged: Mutex<(u32, u8)>,
 }
+
+/// The kinds of refusal a meter logs, each at most once a day.
+pub mod refused {
+    pub const SEND: u8 = 1;
+    pub const RECEIVE: u8 = 2;
+    pub const CONNECT: u8 = 4;
+    pub const RESOLVE: u8 = 8;
+}
+
+impl Metered {
+    /// Whether a refusal of `kind` ([`refused`]) on `today` is the first of
+    /// its kind that day, worth a log line: an agent that keeps asking past
+    /// its budget does not fill the log. A clock gone back is the same day.
+    pub fn first(&self, kind: u8, today: u32) -> bool {
+        without_interrupts(|| {
+            let mut logged = self.logged.lock();
+            if today > logged.0 {
+                *logged = (today, 0);
+            }
+            let first = logged.1 & kind == 0;
+            logged.1 |= kind;
+            first
+        })
+    }
+}
+
+/// What one lookup on an agent's `NetDest` counts against its day: a DNS
+/// message's worth, out and back, at its classic 512-byte most. Resolves
+/// count against the budget.
+pub const RESOLVE_BYTES: u64 = 512;
 
 struct Record {
     /// Its slot's generation when it was made: part of its id.
@@ -95,6 +128,7 @@ pub fn meter(mib: u32, agent: &str) -> Meter {
     Arc::new(Metered {
         agent: agent.into(),
         day: Mutex::new(DayMeter::from_mib(mib, today())),
+        logged: Mutex::new((0, 0)),
     })
 }
 
@@ -103,27 +137,21 @@ pub fn meter(mib: u32, agent: &str) -> Meter {
 /// so an agent that ends itself buys no fresh bytes.
 static METERS: Mutex<Vec<Meter>> = Mutex::new(Vec::new());
 
-/// Line `agent`'s meter of `mib` MiB a day: the one it had this boot, or for
-/// a new budget a new meter that starts with today's bytes already spent.
+/// Line `agent`'s meter of `mib` MiB a day: the one it had this boot, its
+/// budget changed in place when `mib` changed, so the day and what it
+/// counted carry on (r261: a fresh meter would start a new day).
 pub fn meter_for(agent: &str, mib: u32) -> Meter {
     without_interrupts(|| {
         let mut meters = METERS.lock();
-        let today = today();
-        let fresh = meter(mib, agent);
-        let Some(at) = meters.iter().position(|m| m.agent == agent) else {
-            meters.push(fresh.clone());
-            return fresh;
-        };
-        let mut old = meters[at].day.lock();
-        old.has_room(today);
-        if old.budget() == fresh.day.lock().budget() {
-            drop(old);
-            return meters[at].clone();
+        if let Some(meter) = meters.iter().find(|m| m.agent == agent) {
+            meter
+                .day
+                .lock()
+                .set_budget(u64::from(mib) * netdest::meter::MIB);
+            return meter.clone();
         }
-        let spent = old.used().min(u64::from(mib) * netdest::meter::MIB);
-        drop(old);
-        let _ = fresh.day.lock().try_send(spent, today);
-        meters[at] = fresh.clone();
+        let fresh = meter(mib, agent);
+        meters.push(fresh.clone());
         fresh
     })
 }

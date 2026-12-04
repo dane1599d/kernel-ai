@@ -102,6 +102,9 @@ pub enum SelfTest {
     /// `agent-net-budget` (P5 task 14): that agent's manifest's `net` line is
     /// its own `NetDest`, counted at its bytes a day, refused past them by name.
     AgentNetBudget,
+    /// `agent-net-wide`: a manifest's network wider than its line is refused
+    /// by the supervisor and the kernel, by name.
+    AgentNetWide,
     /// `app-build` ("Kai builds apps"): a typed line builds an app in the
     /// background, its install card opens by itself, and an Allow installs and
     /// opens it; `app-build-deny` (`deny`): a Deny installs nothing.
