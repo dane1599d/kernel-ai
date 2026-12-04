@@ -65,3 +65,28 @@ fn an_agents_asked_file_step_that_did_not_land_is_told_so() {
     );
     assert!(host.files.borrow().is_empty());
 }
+
+#[test]
+fn a_save_whose_commit_got_no_answer_may_not_have_landed() {
+    let host = FakeHost::new();
+    host.files
+        .borrow_mut()
+        .insert("todo.txt".into(), "old\n".into());
+    let mut shell = shell(&host);
+    host.one_action.set(true);
+    host.commit_unknown.set(true);
+    let saved = shell.door_write(DOOR_APP, "/home/user/todo.txt", b"new\n", false, true);
+    let why = saved.unwrap_err();
+    assert!(
+        why.starts_with("/home/user/todo.txt may not have been saved: "),
+        "{why}"
+    );
+    assert!(why.contains("no answer"), "{why}");
+    // Not a loss: the entry keeps its change, for an undo if it did land.
+    let entry = shell.log.get(shell.log.last_id()).unwrap();
+    assert!(!entry.changes.is_empty(), "{entry:?}");
+    // The next save is its own: it lands and says nothing of the last.
+    shell
+        .door_write(DOOR_APP, "/home/user/todo.txt", b"newer\n", false, true)
+        .unwrap();
+}

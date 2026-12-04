@@ -245,6 +245,19 @@ impl Host for FakeHost {
                 }))
             });
         }
+        // `fs` took the Commit and said nothing: the changes stand, as far as
+        // anyone knows, and the shell cannot tell whether they landed.
+        if self.commit_unknown.get()
+            && let Some(open) = self.open_txn.take()
+        {
+            self.commit_unknown.set(false);
+            let txn = open as u64 + 1;
+            self.with_ledger(|l| l.take_for_commit());
+            return crate::ledger::after_commit(
+                txn,
+                crate::ledger::CommitAnswer::Unknown(String::from("no reply")),
+            );
+        }
         // A line that lost its action another way (a drop, never a rollback)
         // says so, as `Files::land` does.
         self.with_ledger(|l| l.take_for_commit());

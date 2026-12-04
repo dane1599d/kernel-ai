@@ -61,3 +61,33 @@ fn a_loss_another_write_found_becomes_a_notice_when_a_line_begins() {
     let reply = crate::Reply::ok("same");
     assert_eq!(shell.say_not_landed(reply.clone()).text, reply.text);
 }
+
+/// A loss a later, unrelated write finds is said of the action that lost it
+/// (found by its `fs` number in the log), never of the write that found it.
+#[test]
+fn a_loss_found_by_an_unrelated_write_names_the_action_that_lost_it() {
+    let (host, mut shell) =
+        super::act::with_calls(alloc::vec![write("a.txt", "one"), write("b.txt", "two")]);
+    assert!(shell.eval_console("write a.txt").ok);
+    assert!(shell.eval_console("write b.txt").ok);
+    let txns: Vec<(u64, u64)> = shell
+        .log
+        .entries()
+        .filter_map(|e| {
+            e.changes.iter().find_map(|c| match c.inverse {
+                Some(Inverse::Fs { txn }) => Some((e.id, txn)),
+                _ => None,
+            })
+        })
+        .collect();
+    assert_eq!(txns.len(), 2, "{txns:?}");
+    let ((first, lost), (second, _)) = (txns[0], txns[1]);
+    let before = host.audit.borrow().len();
+    shell.not_landed(lost, "disk full");
+    let said = host.audit.borrow()[before..].join("\n");
+    assert!(said.contains(&format!("#{first}: ")), "{said}");
+    assert!(!said.contains(&format!("#{second}: ")), "{said}");
+    let kept = shell.log.get(second).unwrap();
+    assert!(!kept.changes.is_empty(), "{kept:?}");
+    assert!(!kept.outcome.contains("did not land"), "{}", kept.outcome);
+}
