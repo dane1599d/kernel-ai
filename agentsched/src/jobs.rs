@@ -355,6 +355,8 @@ pub struct Jobs {
     /// last, whose next check carries the block that ran past its last `go`.
     held: Option<lease::Held>,
     taken_back: Option<u64>,
+    /// The lease a check ended past its tokens, with the tokens it was charged.
+    ran_over: Option<(u64, u32)>,
 }
 
 impl Jobs {
@@ -381,6 +383,7 @@ impl Jobs {
             highest: 0,
             held: None,
             taken_back: None,
+            ran_over: None,
         }
     }
 
