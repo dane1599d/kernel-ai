@@ -117,7 +117,9 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             .filter(|(_, path, _)| scope::clean(path) && scope::within(path, HOME))
             .collect();
         let mut rescanned = false;
-        if self.fallbacks != Some(changes.fallbacks) {
+        // A listing cut at its limit left folders out: what changed under them is
+        // not seen through them, so the whole home folder is reconciled too.
+        if self.fallbacks != Some(changes.fallbacks) || changes.truncated {
             match self.reconcile(HOME, &mut walk)? {
                 true => {
                     rescanned = true;

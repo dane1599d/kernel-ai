@@ -20,6 +20,11 @@ use semindex::{Embedder, Header, Index, Query, Record, Refused, Scope};
 /// Most files in one batch: each batch is one kaifs transaction, and a crash loses
 /// at most one.
 pub const BATCH_FILES: usize = 16;
+/// The index file's length past which a commit is followed by writing it anew
+/// from the entries it holds. Half of what the OS half reads back
+/// (`MAX_INDEX`, 8 MiB), so re-saves never reach the cap and force every start to
+/// rebuild.
+pub const COMPACT_AT: usize = 4 << 20;
 /// How long the embedding model stays mapped unused: 5 minutes (ADR 0013 question
 /// 2's default).
 pub const IDLE_NS: u64 = 5 * 60 * 1_000_000_000;
@@ -53,6 +58,14 @@ pub struct Search<F, S, M> {
     /// `fs`'s fallback count at the last full reconcile; `None` before the first,
     /// which every start does.
     fallbacks: Option<u64>,
+    /// The index file's length as this process knows it: read, appended or
+    /// written.
+    stored: usize,
+    /// What the file came to when it was last written anew, so an index that is
+    /// itself large is not written anew at every batch.
+    compacted: usize,
+    /// [`COMPACT_AT`], a field so a test can lower it.
+    pub(crate) compact_at: usize,
 }
 
 impl<F: Files, S: Store, M: Models> Search<F, S, M> {
@@ -73,6 +86,9 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             folders: BTreeMap::new(),
             tries: BTreeMap::new(),
             fallbacks: None,
+            stored: 0,
+            compacted: 0,
+            compact_at: COMPACT_AT,
         };
         let opened = search.load()?;
         Ok((search, opened))
@@ -117,6 +133,8 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                     self.store.truncate(opened.committed)?;
                 }
                 self.index = opened.index;
+                self.stored = opened.committed;
+                self.compacted = opened.committed;
                 Ok(Opened::Read { torn: opened.torn })
             }
             Some(Err(why)) => {
@@ -133,6 +151,8 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     fn fresh(&mut self, header: Header) -> Result<(), String> {
         let bytes = semindex::fresh(&header).map_err(|why| String::from(why.why()))?;
         self.store.replace(&bytes)?;
+        self.stored = bytes.len();
+        self.compacted = bytes.len();
         self.index = Index::new(header);
         Ok(())
     }
@@ -176,7 +196,9 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
         for record in &records {
             batch.push(record).map_err(|why| String::from(why.why()))?;
         }
-        self.store.append(&batch.commit(generation))?;
+        let bytes = batch.commit(generation);
+        self.store.append(&bytes)?;
+        self.stored += bytes.len();
         for record in records {
             if let Err(why) = self.index.apply(record) {
                 self.load()?;
@@ -184,7 +206,18 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             }
         }
         self.index.generation = generation;
+        self.compact();
         Ok(())
+    }
+
+    /// Writes the file anew when appends have made it past [`COMPACT_AT`] and
+    /// twice what it came to when last written whole. The batch is already
+    /// committed: a rewrite that fails leaves the file as it was, and is tried
+    /// at the next batch.
+    fn compact(&mut self) {
+        if self.stored > self.compact_at && self.stored > self.compacted.saturating_mul(2) {
+            let _ = self.rewrite(self.index.generation);
+        }
     }
 
     /// Writes the index file anew from the entries it holds, closed at
@@ -205,6 +238,8 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
         }
         bytes.extend(batch.commit(generation));
         self.store.replace(&bytes)?;
+        self.stored = bytes.len();
+        self.compacted = bytes.len();
         self.index.generation = generation;
         Ok(())
     }
