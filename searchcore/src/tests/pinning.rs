@@ -22,6 +22,7 @@ struct State {
     reserves: u32,
     live: Rc<Cell<i32>>,
     read_fails: bool,
+    stat_fails: bool,
     reads: u32,
 }
 
@@ -44,6 +45,9 @@ impl Source for Fake {
     }
 
     fn stat(&mut self) -> Result<Option<Version>, String> {
+        if self.0.borrow().stat_fails {
+            return Err(String::from("Busy"));
+        }
         Ok(self.0.borrow().file.as_ref().map(|(v, _)| *v))
     }
 
@@ -277,4 +281,30 @@ fn no_room_is_asked_while_the_model_is_mapped() {
     );
     drop(region);
     assert_eq!(state.borrow().live.get(), 0);
+}
+
+#[test]
+fn an_fs_error_mid_hash_ends_the_hash_and_waits() {
+    let (state, mut pinning) = setup();
+    assert_eq!(pinning.usable(version(1), false), None);
+    assert!(pinning.hashing());
+    state.borrow_mut().stat_fails = true;
+    assert!(pinning.present().is_err());
+    assert!(!pinning.hashing(), "the loop would spin without walking");
+    assert!(!state.borrow().open);
+    assert_eq!(state.borrow().live.get(), 0);
+    state.borrow_mut().stat_fails = false;
+    // It waits before it is begun again.
+    assert_eq!(pinning.usable(version(1), false), Some(false));
+}
+
+#[test]
+fn a_hash_begun_for_another_version_is_not_carried_on() {
+    let (state, mut pinning) = setup();
+    assert_eq!(pinning.usable(version(1), false), None);
+    state.borrow_mut().file.as_mut().unwrap().0 = version(2);
+    // `usable` is asked of the new version without `present` between.
+    let answer = pinning.usable(version(2), false);
+    assert_ne!(answer, Some(true), "the old hash was carried on");
+    assert!(state.borrow().reads < 40);
 }

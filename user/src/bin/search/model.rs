@@ -47,6 +47,12 @@ struct Os {
     file: Option<Handle>,
 }
 
+impl Drop for Os {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 impl Source for Os {
     type Region = Region;
 
@@ -246,7 +252,9 @@ impl Embedders {
             unsafe { core::slice::from_raw_parts_mut(region.at as *mut u8, size as usize) };
         let read = read_at(file, 0, bytes);
         let _ = sys::handle_close(file);
-        if read.map_err(|e| (e, false))? != bytes.len() {
+        // A bad block in the file comes back as an error, not as wrong bytes: the
+        // file is refused as much as one that does not check.
+        if read.map_err(|e| (e, true))? != bytes.len() {
             return Err((String::from("the embedder's file was cut short"), true));
         }
         let bytes: &'static [u8] = bytes;

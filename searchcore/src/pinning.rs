@@ -116,7 +116,19 @@ impl<S: Source> Pinning<S> {
     /// The file's version now. What was kept for another version, or for a file
     /// that is gone (a hash under way, a room), is given up.
     pub fn present(&mut self) -> Result<Option<Version>, String> {
-        let now = self.src.stat()?;
+        let now = match self.src.stat() {
+            Ok(now) => now,
+            Err(why) => {
+                // fs cannot say: a hash under way ends, and waits, rather than
+                // holding the service's loop on it.
+                if let Some(h) = self.hashing.take() {
+                    self.src.close();
+                    self.room = None;
+                    self.waiting = Some((h.version, self.src.now_ns()));
+                }
+                return Err(why);
+            }
+        };
         if self
             .hashing
             .as_ref()
@@ -147,6 +159,11 @@ impl<S: Source> Pinning<S> {
             return Some(true);
         }
         if self.hashed != Some(version) {
+            // A hash begun for another version is not this one's.
+            if self.hashing.as_ref().is_some_and(|h| h.version != version) {
+                self.hashing = None;
+                self.src.close();
+            }
             let now = self.src.now_ns();
             if self
                 .waiting

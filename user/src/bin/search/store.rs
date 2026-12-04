@@ -129,8 +129,13 @@ impl Store for Volume {
         };
         let read = size(file).and_then(|len| {
             if len > self.cap {
+                let then = if self.name == FILE {
+                    "rebuilt"
+                } else {
+                    "ignored"
+                };
                 println!(
-                    "search: {} is {len} bytes, over {}; rebuilt",
+                    "search: {} is {len} bytes, over {}; {then}",
                     self.name, self.cap
                 );
                 return Ok(Vec::new());
