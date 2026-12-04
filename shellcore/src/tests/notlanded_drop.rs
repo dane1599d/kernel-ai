@@ -29,6 +29,22 @@ impl FakeHost {
         out
     }
 
+    /// As `Files` when `fs` took the open action's Commit and said nothing
+    /// ([`FakeHost::commit_unknown`]): the changes stand, as far as anyone
+    /// knows, and the shell cannot tell whether they landed.
+    pub(super) fn unanswered_commit(&self) -> Option<Result<(), crate::LogFailed>> {
+        if !self.commit_unknown.get() {
+            return None;
+        }
+        let open = self.open_txn.take()?;
+        self.commit_unknown.set(false);
+        self.with_ledger(|l| l.take_for_commit());
+        Some(crate::ledger::after_commit(
+            open as u64 + 1,
+            crate::ledger::CommitAnswer::Unknown(String::from("no reply")),
+        ))
+    }
+
     /// As `Files::undo`: a number the line lost restores nothing, and a
     /// line that lost one restores no other.
     pub(super) fn undo_lost(&self, txn: u64) -> Option<Result<FsUndone, FsRefused>> {

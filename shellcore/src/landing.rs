@@ -63,8 +63,15 @@ impl Shell {
 
     /// The line's reply, saying what of its file changes did not land.
     pub(crate) fn say_not_landed(&mut self, reply: Reply) -> Reply {
-        let notes = take(&mut self.landing.notes);
+        let mut notes = take(&mut self.landing.notes);
         let lost = take(&mut self.landing.lost);
+        // `fs` gave no answer to the Commit: what the line did is not known to
+        // be saved, so it is not told "done" on a guess.
+        if let Some(why) = self.landing.unknown.take() {
+            notes.push(format!(
+                "its file changes may not have landed: fs gave no answer to the Commit ({why})"
+            ));
+        }
         if notes.is_empty() {
             return reply;
         }

@@ -145,6 +145,10 @@ impl Shell {
         // line land in one commit: one `fs` did not commit is no save.
         self.save_log();
         let unknown = self.take_commit_unknown();
+        if unknown.is_some() {
+            crate::ledger::mark_unconfirmed(&mut self.log, id);
+            self.save_log();
+        }
         self.landed()
             .map_err(|note| format!("{path} was not saved: {note}"))?;
         match unknown {

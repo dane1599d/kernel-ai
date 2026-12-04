@@ -217,6 +217,15 @@ pub fn take_not_landed(log: &mut ActLog, txn: u64, why: &str) -> Vec<(u64, Vec<S
     taken
 }
 
+/// Marks entry `id`'s outcome as unconfirmed: `fs` gave no answer to the
+/// Commit its changes went in, so it may or may not have landed. The entry
+/// keeps its changes, for an undo if it did.
+pub fn mark_unconfirmed(log: &mut ActLog, id: u64) {
+    for entry in log.entries_mut().filter(|e| e.id == id) {
+        entry.outcome = noted(&entry.outcome, "; may not have landed");
+    }
+}
+
 /// `outcome`, then `note`, as one log record carries them: the outcome gives
 /// way, so the note is kept whole and an outcome already clipped (a long `c>`
 /// entry's) never goes past [`MAX_TEXT`], which would set the whole log aside

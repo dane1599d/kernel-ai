@@ -62,10 +62,12 @@ fn a_loss_another_write_found_becomes_a_notice_when_a_line_begins() {
     assert_eq!(shell.say_not_landed(reply.clone()).text, reply.text);
 }
 
-/// A loss a later, unrelated write finds is said of the action that lost it
-/// (found by its `fs` number in the log), never of the write that found it.
+/// Guards matching by `fs` number: a loss a later, unrelated write finds is
+/// said of the action that lost it, never of the write that found it. It calls
+/// `not_landed` by hand with the first action's number, as `write_log` does
+/// from the `NotLanded` it is given.
 #[test]
-fn a_loss_found_by_an_unrelated_write_names_the_action_that_lost_it() {
+fn not_landed_matches_the_lost_action_by_its_txn_not_by_the_finding_write() {
     let (host, mut shell) =
         super::act::with_calls(alloc::vec![write("a.txt", "one"), write("b.txt", "two")]);
     assert!(shell.eval_console("write a.txt").ok);
