@@ -50,6 +50,7 @@ mod fake_agents;
 mod fake_files;
 mod fake_host;
 mod fake_memory;
+mod fake_search;
 mod fake_system;
 mod files;
 mod fuzz;
@@ -94,6 +95,7 @@ mod quota;
 mod refused;
 mod rulecards;
 mod scripts;
+mod search_files;
 mod sendrow;
 mod settings;
 mod standing;
@@ -169,6 +171,8 @@ struct FakeHost {
     keep_file: RefCell<Option<String>>,
     /// `/system/state/memprefs`: Settings' memory-proposals switch.
     pub(crate) memprefs_file: RefCell<Option<String>>,
+    /// The `search 1` requests the shell sent (S4, `fake_search`).
+    pub(crate) search_asked: RefCell<Vec<String>>,
     /// `/system/state/quotas` (F5), and whether writing it fails.
     pub(crate) quotas_file: RefCell<Option<String>>,
     pub(crate) quotas_write_fails: Cell<bool>,
@@ -483,6 +487,7 @@ impl FakeHost {
             kept: RefCell::new(Vec::new()),
             keep_file: RefCell::new(None),
             memprefs_file: RefCell::new(None),
+            search_asked: RefCell::new(Vec::new()),
             quotas_file: RefCell::new(None),
             quotas_write_fails: Cell::new(false),
             quotas_read_fails: Cell::new(false),

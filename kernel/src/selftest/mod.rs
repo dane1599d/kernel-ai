@@ -190,6 +190,9 @@ pub enum SelfTest {
     /// `search-files` (S3c): queries ranked over the caller's own `Dir` and
     /// checked through it; a folder it has no route to never appears.
     SearchFiles,
+    /// `search-inject` (S4): a found file worded as an instruction raises no
+    /// tier and makes no memory, through the real shell and `search_files`.
+    SearchInject,
     /// L5: the model on the disk writes a script the shell checks, with no server.
     LocalScript,
     /// S02-2: Enter to the busy sign and to done, with the model on the disk.

@@ -23,7 +23,7 @@ fn kabis_badges_are_the_rosters() {
 fn every_shell_line_is_the_agent_kai() {
     for line in kabi::plan::SHELL_LINES {
         let text = alloc::format!(
-            "llm caps=serve\ndesktop caps=serve\npkg caps=serve\n{}\n{}",
+            "llm caps=serve\ndesktop caps=serve\npkg caps=serve\nindex caps=serve\n{}\n{}",
             kabi::plan::CC,
             kabi::plan::with_updated(line, "")
         );

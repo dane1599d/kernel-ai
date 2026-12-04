@@ -61,7 +61,14 @@ pub const INDEX: &[(&str, &[&str])] = &[
     ),
     (
         "files",
-        &["fs_list", "fs_find", "fs_read", "fs_history", "fs_changes"],
+        &[
+            "fs_list",
+            "fs_find",
+            "search_files",
+            "fs_read",
+            "fs_history",
+            "fs_changes",
+        ],
     ),
     (
         "file_edits",

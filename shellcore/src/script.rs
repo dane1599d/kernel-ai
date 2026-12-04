@@ -68,7 +68,7 @@ impl Checked {
 type RhaiResult<T> = Result<T, Box<EvalAltResult>>;
 
 mod apps;
-mod bind;
+pub(crate) mod bind;
 mod grants;
 mod known;
 mod look;

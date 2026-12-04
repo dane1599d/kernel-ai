@@ -38,6 +38,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentLease
             | SelfTest::SearchIndex
             | SelfTest::SearchFiles
+            | SelfTest::SearchInject
             | SelfTest::LocalScript
             | SelfTest::Latency
             | SelfTest::ProcStop
@@ -284,6 +285,12 @@ pub fn plan(test: SelfTest) -> Option<String> {
                 plan.push('\n');
                 plan.push_str(&crate::app_monitor_tests::plan());
                 kabi::plan::SHELL_DESK
+            }
+            // S4: the search service, then the shell whose route is it.
+            SelfTest::SearchInject => {
+                plan.push('\n');
+                plan.push_str(crate::search_inject_tests::plan_line());
+                kabi::plan::SHELL_SEARCH
             }
             SelfTest::DeskAgent
             | SelfTest::DeskTakeover

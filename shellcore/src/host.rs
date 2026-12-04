@@ -422,6 +422,11 @@ pub trait Host {
     fn fs_change(&self, _change: FsChange) -> Result<u64, String> {
         Err(String::from(NO_FILES))
     }
+    /// One `search 1` query to the `search` service, with the shell's home
+    /// folder's `Dir`: its reply's text (S4; `crate::searchrows`).
+    fn search_files(&self, _request: &str) -> Result<String, String> {
+        Err(String::from(crate::searchrows::NOT_RUNNING))
+    }
     /// The action log as `/system/log` holds it (`actlog 1`), read once at start;
     /// `None` when there is none (P2 task 12).
     fn log_read(&self) -> Option<String> {

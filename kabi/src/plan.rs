@@ -50,15 +50,21 @@ pub const SHELL_DESK_BUILD: &str = "shell caps=serve+call+policy+stop+power+scri
 /// [`SHELL_FILES`] with a route to `pkg`, for `cc build`'s `local-next`, `local`
 /// and its undo (P4 task 13): planned when `pkg` is, after it.
 pub const SHELL_BUILD: &str = "shell caps=serve+call+policy+stop+power+script+files+state uses=llm+supervisor+cc+updated+pkg+fetch+send routes=pkg+fetch+send netdest=proto:tcp,ports:443,hosts:any pages=4096 stack_pages=512 burst_ms=5000 agent=kai";
+/// [`SHELL_FILES`] with a route to the search service, named `index` in
+/// `routes=` (S4's `search_files`, which moves the shell's home folder's `Dir`
+/// with each query). A test line until `index` is in the system's plan:
+/// `test=search-inject` plans it after [`INDEX`].
+pub const SHELL_SEARCH: &str = "shell caps=serve+call+policy+stop+power+script+files+state uses=llm+supervisor+cc+updated+index+fetch+send routes=index+fetch+send netdest=proto:tcp,ports:443,hosts:any pages=4096 stack_pages=512 burst_ms=5000 agent=kai";
 /// Every shell line the kernel plans, for the checks that each starts with
 /// [`SHELL_ROUTES`] and names the routes after them in `routes=`.
-pub const SHELL_LINES: [&str; 6] = [
+pub const SHELL_LINES: [&str; 7] = [
     SHELL,
     SHELL_FILES,
     SHELL_DESK,
     SHELL_DESK_FILES,
     SHELL_DESK_BUILD,
     SHELL_BUILD,
+    SHELL_SEARCH,
 ];
 
 /// The index of the route named `name` among a shell line's routes, where

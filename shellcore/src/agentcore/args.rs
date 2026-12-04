@@ -94,6 +94,7 @@ pub(crate) fn read_from(source: &str) -> String {
     match source {
         "ui" => String::from("what a window shows"),
         "fs" => String::from("a file"),
+        "search" => String::from("a search of your files"),
         "web" => String::from("a web page"),
         "dns" => String::from("a name lookup"),
         agentabi::consent::consent_grant::SYSTEM => String::from("the system's own state"),
@@ -144,5 +145,12 @@ mod tests {
         ] {
             assert!(with(bad.clone()).is_err(), "{bad}");
         }
+    }
+
+    /// S4: a search's answer is named as what it is, never as an app's.
+    #[test]
+    fn a_search_is_named_as_a_search_of_the_files() {
+        assert_eq!(read_from("search"), "a search of your files");
+        assert_eq!(read_from("fs"), "a file");
     }
 }

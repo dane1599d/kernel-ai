@@ -192,7 +192,7 @@ fn the_plan_the_kernel_sends_parses() {
 fn every_shell_lines_routes_are_named_in_order() {
     for line in kabi::plan::SHELL_LINES {
         let text = alloc::format!(
-            "llm caps=serve\ndesktop caps=serve\npkg caps=serve\n{}\n{}",
+            "llm caps=serve\ndesktop caps=serve\npkg caps=serve\nindex caps=serve\n{}\n{}",
             kabi::plan::CC,
             kabi::plan::with_updated(line, "")
         );
