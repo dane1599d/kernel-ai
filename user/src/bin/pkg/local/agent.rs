@@ -103,7 +103,7 @@ pub(crate) fn install_signed(vol: &mut Vol, rest: &str) -> Result<String, String
         .and_then(kaipkg::unhex)
         .ok_or("agent-install takes sha256=<64 hex digits>")?;
     let text = format!("{} {name} {badge}", supervise::InstalledAgent::VERB);
-    let agent = supervise::InstalledAgent::parse(&text).ok_or("agent-install takes badge=<n>")?;
+    let agent = caller_agent(&text).ok_or("agent-install takes badge=<n>")?;
     if stored(vol, name)?.is_some() {
         return Err(format!("{name} is installed already"));
     }
@@ -113,7 +113,7 @@ pub(crate) fn install_signed(vol: &mut Vol, rest: &str) -> Result<String, String
         return Err(format!("the image offers {name} at another sha256"));
     }
     let (entry, bytes) = kaipkg::image::fetch(&mut BootRepo, name, &sha)?;
-    check(&bytes, name)?;
+    let checked = check(&bytes, name)?;
     let store = Store::default();
     let mut ledger = NoLedger;
     let time = now(vol);
@@ -131,7 +131,7 @@ pub(crate) fn install_signed(vol: &mut Vol, rest: &str) -> Result<String, String
     let n = store
         .install_agent(&mut cx, &mut source, entry, kaipkg::PROVIDED)
         .map_err(|why| format!("{name} is not installed: {why:?}"))?;
-    match run(&agent, &bytes) {
+    match run(&agent, &checked, &bytes) {
         Ok(label) => Ok(format!("ok {name} generation {n} from {parent} as {label}")),
         // Not run: the generation that holds it goes too, and a run the
         // supervisor recorded though its answer never came is withdrawn.
@@ -207,12 +207,11 @@ pub(crate) fn list(vol: &mut Vol) -> Result<String, String> {
 /// `agent-run <name> badge=<n>`.
 pub(crate) fn run_installed(vol: &mut Vol, rest: &str) -> Result<String, String> {
     let text = format!("{} {rest}", supervise::InstalledAgent::VERB);
-    let agent =
-        supervise::InstalledAgent::parse(&text).ok_or("agent-run takes <name> badge=<n>")?;
+    let agent = caller_agent(&text).ok_or("agent-run takes <name> badge=<n>")?;
     let bytes = installed(vol, agent.name)?
         .ok_or_else(|| format!("{} is not an installed agent", agent.name))?;
-    check(&bytes, agent.name)?;
-    let label = run(&agent, &bytes)?;
+    let checked = check(&bytes, agent.name)?;
+    let label = run(&agent, &checked, &bytes)?;
     Ok(format!("ok {} as {label}", agent.name))
 }
 
@@ -243,8 +242,7 @@ pub(crate) fn install(vol: &mut Vol, rest: &str, handles: &[Handle]) -> Result<S
         return Err("a package from a file installs only in a test boot".into());
     }
     let text = format!("{} {rest}", supervise::InstalledAgent::VERB);
-    let agent =
-        supervise::InstalledAgent::parse(&text).ok_or("install-agent takes <name> badge=<n>")?;
+    let agent = caller_agent(&text).ok_or("install-agent takes <name> badge=<n>")?;
     let [file] = handles else {
         return Err("install-agent takes the package's File handle and nothing else".into());
     };
@@ -254,8 +252,8 @@ pub(crate) fn install(vol: &mut Vol, rest: &str, handles: &[Handle]) -> Result<S
     }
     let package = vol.read_handle(*file, MAX_PACKAGE)?;
     // Read as hostile, before anything is added.
-    check(&package, agent.name)?;
-    let label = run(&agent, &package)?;
+    let checked = check(&package, agent.name)?;
+    let label = run(&agent, &checked, &package)?;
     Ok(format!("ok {} as {label}", agent.name))
 }
 
@@ -355,12 +353,33 @@ fn component(package: &[u8]) -> Option<&[u8]> {
         .map(|(_, bytes)| *bytes)
 }
 
-/// Runs checked agent package `package` under the badge: the label it runs as.
-fn run(agent: &supervise::InstalledAgent<'_>, package: &[u8]) -> Result<String, String> {
+/// The agent and badge a caller names: never a network, which only the
+/// checked manifest gives ([`run`]).
+fn caller_agent(text: &str) -> Option<supervise::InstalledAgent<'_>> {
+    supervise::InstalledAgent::parse(text).filter(|agent| agent.net.is_none())
+}
+
+/// Runs checked agent package `package` under the badge, with its manifest's
+/// network (P5 task 14): the label it runs as.
+fn run(
+    agent: &supervise::InstalledAgent<'_>,
+    checked: &Checked,
+    package: &[u8],
+) -> Result<String, String> {
     let component = component(package).ok_or("the package has no component")?;
+    let manifest = &checked.manifest;
+    let dest = manifest.net.as_ref().map(ToString::to_string);
+    let told = supervise::InstalledAgent {
+        net: dest.as_deref().map(|dest| supervise::agentnet::AgentNet {
+            dest,
+            mib: manifest.net_budget.mib_per_day,
+        }),
+        ..*agent
+    };
     // The supervisor first: it takes the badge only for an `agent=pkg` line,
-    // so nothing is added under another line's name.
-    tell(&agent.encode())?;
+    // and the network only within that line's, so nothing is added under
+    // another line's name.
+    tell(&told.encode())?;
     let sha = kaipkg::sha256(component);
     match sys::comp_add(agent.name, component, &sha) {
         Ok(()) | Err(kabi::Error::Busy) => {}

@@ -110,7 +110,8 @@ fn send_metered(slot: usize, id: u64, data: &[u8]) -> Result<usize, Error> {
         Ok(day) => day,
         Err(over) => {
             crate::log!(
-                "net: pid {} is over its day's {} bytes ({} used): send refused",
+                "net: agent {} (pid {}) is over its day's {} bytes ({} used): send refused",
+                meter.agent,
                 owner(slot),
                 over.budget,
                 over.used
@@ -149,7 +150,8 @@ fn recv_metered(slot: usize, id: u64, out: &mut [u8]) -> Result<usize, Error> {
             Ok(_) | Err(Error::Busy) => {
                 if net::dest::with_meter(&meter, |m| m.first_refusal(today)) {
                     crate::log!(
-                        "net: pid {} has spent its day's bytes: receive refused (logged once a day)",
+                        "net: agent {} (pid {}) has spent its day's bytes: receive refused (logged once a day)",
+                        meter.agent,
                         owner(slot)
                     );
                 }
@@ -302,7 +304,8 @@ fn connect(slot: usize, raw: u64, addr: u64, port: u64, flags: u64) -> Result<u6
         let today = net::dest::today();
         if !net::dest::with_meter(meter, |m| m.has_room(today)) {
             crate::log!(
-                "net: pid {} has spent its day's bytes: connect refused",
+                "net: agent {} (pid {}) has spent its day's bytes: connect refused",
+                meter.agent,
                 owner(slot)
             );
             return Err(Error::Permission);

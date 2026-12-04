@@ -21,7 +21,9 @@ use fsproto::{How, Reply, Request};
 use kabi::handle::Rights;
 
 /// The agent's plan line: a package's comphost, its badge given at run.
-pub const AGENT: &str = "agentfix program=comphost caps=serve+component+call uses=llm+shell start=pkg agent=pkg pages=8192 stack_pages=512 burst_ms=20000 agent";
+/// Its `netdest=` and `net_mib=` are the ceiling its manifest's `net` line is
+/// held within (P5 task 14, `agent-net-budget`).
+pub const AGENT: &str = "agentfix program=comphost caps=serve+component+call uses=llm+shell start=pkg agent=pkg netdest=proto:tcp,ports:443+8443,hosts:kai.test+example.org net_mib=64 pages=8192 stack_pages=512 burst_ms=20000 agent";
 /// Its package, as the test image carries it and `/home/user` then holds it.
 const PACKAGE: &str = "agentfix.kpkg";
 const BOOT_FILE: &str = "test/agentfix.kpkg";

@@ -99,6 +99,9 @@ pub enum SelfTest {
     /// roster badge, and its effect outside its manifest is refused at the
     /// one door.
     AgentPkgRun,
+    /// `agent-net-budget` (P5 task 14): that agent's manifest's `net` line is
+    /// its own `NetDest`, counted at its bytes a day, refused past them by name.
+    AgentNetBudget,
     /// `app-build` ("Kai builds apps"): a typed line builds an app in the
     /// background, its install card opens by itself, and an Allow installs and
     /// opens it; `app-build-deny` (`deny`): a Deny installs nothing.

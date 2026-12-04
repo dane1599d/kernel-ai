@@ -100,6 +100,10 @@ pub struct Record {
     /// The packaged agent's badge it runs with (`run … agent=`, row P3), so a
     /// restarted supervisor starts it again with the same one.
     pub agent: Option<u64>,
+    /// The packaged agent's network it runs with (`installed-agent … net=`,
+    /// P5 task 14), as `agentnet::AgentNet::encode` writes it, so a restart
+    /// passes the same one at SPAWN.
+    pub net: Option<String>,
 }
 
 impl Record {
@@ -143,7 +147,9 @@ impl Record {
     }
 }
 
-pub(crate) const STATE_MAGIC: &str = "supervisor-state 7";
+pub(crate) const STATE_MAGIC: &str = "supervisor-state 8";
+/// The state before `net`, still read: its records have none.
+pub(crate) const STATE_MAGIC_7: &str = "supervisor-state 7";
 /// The state before `agent`, still read: its records have none.
 pub(crate) const STATE_MAGIC_6: &str = "supervisor-state 6";
 /// The state before `version`, still read: its records have none.
@@ -159,7 +165,7 @@ pub fn encode(records: &[Record]) -> String {
     for record in records {
         text.push('\n');
         text.push_str(&format!(
-            "{} {} {} {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {} {} {}",
             record.name,
             record.restarts,
             record.quick_failures,
@@ -171,7 +177,9 @@ pub fn encode(records: &[Record]) -> String {
             record.version.as_deref().unwrap_or("-"),
             record
                 .agent
-                .map_or(String::from("-"), |badge| badge.to_string())
+                .map_or(String::from("-"), |badge| badge.to_string()),
+            // Two words, the destination and the MiB, or `- -`.
+            record.net.as_deref().unwrap_or("- -"),
         ));
         for at in &record.recent {
             text.push_str(&format!(" {at}"));
@@ -197,12 +205,13 @@ pub fn decode(bytes: &[u8]) -> Vec<Record> {
         return Vec::new();
     };
     let mut lines = text.lines();
-    let (has_stopped, has_keep, has_version, has_agent) = match lines.next() {
-        Some(STATE_MAGIC) => (true, true, true, true),
-        Some(STATE_MAGIC_6) => (true, true, true, false),
-        Some(STATE_MAGIC_5) => (true, true, false, false),
-        Some(STATE_MAGIC_4) => (true, false, false, false),
-        Some(STATE_MAGIC_3) => (false, false, false, false),
+    let (has_stopped, has_keep, has_version, has_agent, has_net) = match lines.next() {
+        Some(STATE_MAGIC) => (true, true, true, true, true),
+        Some(STATE_MAGIC_7) => (true, true, true, true, false),
+        Some(STATE_MAGIC_6) => (true, true, true, false, false),
+        Some(STATE_MAGIC_5) => (true, true, false, false, false),
+        Some(STATE_MAGIC_4) => (true, false, false, false, false),
+        Some(STATE_MAGIC_3) => (false, false, false, false, false),
         _ => return Vec::new(),
     };
     lines
@@ -233,6 +242,17 @@ pub fn decode(bytes: &[u8]) -> Vec<Record> {
                 })?),
                 (true, None) => return None,
             };
+            let net = match has_net {
+                false => None,
+                true => match (words.next()?, words.next()?) {
+                    ("-", "-") => None,
+                    (dest, mib) => {
+                        let text = alloc::format!("{dest} {mib}");
+                        crate::agentnet::AgentNet::parse(&text)?;
+                        Some(text)
+                    }
+                },
+            };
             let recent = words.map(saved_number).collect::<Option<Vec<u64>>>()?;
             Some(Record {
                 name,
@@ -246,6 +266,7 @@ pub fn decode(bytes: &[u8]) -> Vec<Record> {
                 started_ms,
                 version,
                 agent,
+                net,
             })
         })
         .collect()

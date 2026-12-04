@@ -21,6 +21,7 @@
 //! MEM_RELEASE and SHM_UNMAP hold to unmap a page, so it never reads a freed frame
 //! (`futex.rs`).
 
+mod agent_net;
 pub mod async_call;
 pub mod burst;
 pub mod components;
@@ -601,7 +602,9 @@ pub fn spawn_in(
     if let Some(dest) = &plan.netdest {
         let live = |object| crate::handle::names(kabi::handle::Kind::NetDest, object);
         // An agent's line: its day's bytes, `net_mib=` (P5 task 14).
-        let meter = plan.net_mib.map(crate::net::dest::meter);
+        let meter = plan
+            .net_mib
+            .map(|mib| crate::net::dest::meter(mib, request.name));
         let Some(object) = crate::net::dest::create_metered(dest.clone(), live, meter) else {
             let moved = take_back();
             crate::handle::destroy(slot);

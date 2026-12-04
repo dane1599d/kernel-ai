@@ -187,7 +187,7 @@ fn replace_check(spec: &str, port: u16) -> Result<(), &'static str> {
 /// A `NetDest` record for `spec` that is an agent's, with a 1 MiB day of
 /// which only `left` bytes remain: its meter, and a handle's entry for it.
 fn metered_dest(spec: &str, left: u64) -> Result<(Meter, captable::Entry), &'static str> {
-    let meter = net::dest::meter(1);
+    let meter = net::dest::meter(1, "netcheck");
     let today = net::dest::today();
     net::dest::with_meter(&meter, |m| m.try_send(netdest::meter::MIB - left, today))
         .map_err(|_| "net-stream: cannot spend the test meter's day")?;

@@ -675,7 +675,9 @@ fn start(service: &mut Service, now: u64) -> Result<(), kabi::Error> {
     };
     // A packaged agent's badge, only for its agent=pkg line (row P3).
     let agent = service.record.agent.filter(|_| service.spec.agent_pkg);
-    match sys::spawn(&request, agent.unwrap_or(0)) {
+    // Its network, with its badge only (P5 task 14): the kernel checks it again.
+    let net = agent.and(service.record.net.as_deref()).unwrap_or("");
+    match sys::spawn(&request, agent.unwrap_or(0), net) {
         Ok(pid) => {
             service.pid = Some(pid);
             service.record.pid = pid;

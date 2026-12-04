@@ -18,6 +18,7 @@ use kabi::Limits;
 use kabi::cap;
 
 pub mod agentbadge;
+pub mod agentnet;
 pub mod appcall;
 pub mod budget;
 mod pkgrun;
@@ -632,6 +633,8 @@ pub fn check_for(
 mod agent_tests;
 #[cfg(test)]
 mod agentbadge_tests;
+#[cfg(test)]
+mod agentnet_tests;
 #[cfg(test)]
 mod net_mib_tests;
 #[cfg(test)]

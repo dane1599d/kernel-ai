@@ -57,8 +57,15 @@ const MIN_CONNECT_TTL_S: u64 = 60;
 const FRESH_NS: u64 = 1_000_000_000;
 
 /// An agent destination's bytes a day, shared by every record narrowed from
-/// it and every stream on them.
-pub type Meter = Arc<Mutex<DayMeter>>;
+/// it and every stream on them, with the agent's name, which its refusals
+/// are logged under.
+pub type Meter = Arc<Metered>;
+
+pub struct Metered {
+    /// The plan line it was made for.
+    pub agent: alloc::string::String,
+    day: Mutex<DayMeter>,
+}
 
 struct Record {
     /// Its slot's generation when it was made: part of its id.
@@ -83,14 +90,17 @@ pub fn today() -> u32 {
         .unwrap_or(NO_CLOCK)
 }
 
-/// A meter of `mib` MiB a day, from today.
-pub fn meter(mib: u32) -> Meter {
-    Arc::new(Mutex::new(DayMeter::from_mib(mib, today())))
+/// A meter of `mib` MiB a day for agent `agent`, from today.
+pub fn meter(mib: u32, agent: &str) -> Meter {
+    Arc::new(Metered {
+        agent: agent.into(),
+        day: Mutex::new(DayMeter::from_mib(mib, today())),
+    })
 }
 
 /// `f` on `meter`, with interrupts off as every lock here is taken.
 pub fn with_meter<R>(meter: &Meter, f: impl FnOnce(&mut DayMeter) -> R) -> R {
-    without_interrupts(|| f(&mut meter.lock()))
+    without_interrupts(|| f(&mut meter.day.lock()))
 }
 
 static RECORDS: Mutex<Vec<Option<Record>>> = Mutex::new(Vec::new());

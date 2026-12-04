@@ -350,6 +350,30 @@ pub(super) const CASES: &[TestCase] = &[
         min_timeout: Some(Duration::from_secs(600)),
         ..case("agent-pkg-run", "test=agent-pkg-run")
     },
+    // P5 task 14: agentfix's manifest's `net` line is its own `NetDest`,
+    // passed at SPAWN and checked again by the kernel under its line's wider
+    // ceiling, counted at the manifest's 1 MiB a day; past it, a send and a
+    // connect are refused and logged by the agent's name
+    // (`kernel/src/agent_net_budget_tests.rs`).
+    TestCase {
+        dns: true,
+        expect: &[
+            "agentfix: wants process_stop as effect 1",
+            "agent-net-budget: agentfix's NetDest is its manifest's proto:tcp,ports:443,hosts:kai.test, not its line's, counted at 1 MiB a day",
+            "agent-net-budget: the kernel's plan copy refuses a wider host, a shared suffix and 65 MiB for agentfix's line",
+            "net: agent agentfix (pid ",
+            " is over its day's 1048576 bytes (1048476 used): send refused",
+            "[agentnet-a] an 8 KiB send past the agent's day's bytes was refused whole",
+            " has spent its day's bytes: connect refused",
+            "[agentnet-b] past its day's bytes, the agent's connect was refused",
+            "agent-net-budget: agentfix past its 1 MiB day was refused a send and a connect, by name",
+        ],
+        forbid: AGENT_RUN_FORBID,
+        data: Some(DATA),
+        memory_mib: Some(KEEP_RUNNING_MIB),
+        min_timeout: Some(Duration::from_secs(600)),
+        ..case("agent-net-budget", "test=agent-net-budget")
+    },
     // L5's exit test: the model on the disk writes the script for a plain-English
     // request, and the shell checks it, with no server. xtask adds the shell's
     // reply, worked out on the host, as an exact line.
@@ -648,6 +672,7 @@ const AGENT_RUN_FORBID: &[&str] = &[
     "supervision: supervisor died",
     super::ROOM_WARNING,
     "agent badge",
+    "agent net refused",
     "not installed:",
     "the agent faulted",
     "agentfix: effect 1 ran",

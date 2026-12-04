@@ -36,6 +36,12 @@
 //!   left. It sends those 8 KiB, and once the echo is back, a receive, a
 //!   further send and a new connect are each refused with Permission, the
 //!   echo left unread (bug hunt 5's H5-18).
+//! - `stream=agent-send` and `stream=agent-connect` (`agent-net-budget`, P5
+//!   task 14): its `NetDest` is a packaged agent's own, made from its
+//!   manifest's `net` line, which names `kai.test` on port 443. It resolves
+//!   `kai.test` on it; with 100 bytes of the day left, a stream connects and
+//!   an 8 KiB send on it is refused with Permission; with none left, a
+//!   connect is.
 //! - `stream=budget-end`: its `NetDest` is an agent's, with 8 bytes of the
 //!   day left. It sends `bye\n`, which the echo server sends back and then
 //!   closes; reading it spends the day, and a receive once the stream ended
@@ -172,6 +178,8 @@ fn main() -> i32 {
             "replace" => stream_replace(dest, port),
             "budget" => stream_budget(dest, port),
             "budget-end" => stream_budget_end(dest, port),
+            "agent-send" => agent_over(dest, true),
+            "agent-connect" => agent_over(dest, false),
             _ => Err(format!("no stream mode {mode}")),
         };
         return match result {
@@ -547,5 +555,33 @@ fn stream_budget(dest: Handle, port: u16) -> Result<(), String> {
     println!(
         "past its day's bytes, a receive, a send and a connect were each refused, the echo left unread"
     );
+    Ok(())
+}
+
+/// `stream=agent-send` (`send`) and `stream=agent-connect`: see the module's
+/// comment.
+fn agent_over(dest: Handle, send: bool) -> Result<(), String> {
+    let mut addresses = [[0u8; 4]; kabi::net::MAX_ADDRESSES];
+    let count = sys::resolve_on(dest, "kai.test", &mut addresses)
+        .map_err(|e| format!("resolve kai.test on the agent's handle: {e:?}"))?;
+    if count == 0 {
+        return Err("kai.test resolved to nothing".into());
+    }
+    let connected = sys::net_connect(dest, addresses[0], 443, 0);
+    if !send {
+        if connected != Err(Error::Permission) {
+            return Err(format!("a connect past the day's bytes gave {connected:?}"));
+        }
+        println!("past its day's bytes, the agent's connect was refused");
+        return Ok(());
+    }
+    let stream = connected.map_err(|e| format!("a connect with room left: {e:?}"))?;
+    let day = alloc::vec![b'k'; kabi::net::STREAM_MAX_CALL];
+    let sent = sys::net_send(stream, &day);
+    let _ = sys::net_close(stream);
+    if sent != Err(Error::Permission) {
+        return Err(format!("an 8 KiB send past the day's bytes gave {sent:?}"));
+    }
+    println!("an 8 KiB send past the agent's day's bytes was refused whole");
     Ok(())
 }

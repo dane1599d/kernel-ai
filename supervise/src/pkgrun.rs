@@ -3,6 +3,7 @@
 //! the order a withdraw takes so a supervisor that dies between its steps
 //! never restarts a withdrawn version.
 
+use crate::agentnet::AgentNet;
 use crate::{Folder, Record, ServiceSpec, Start, valid_name};
 use alloc::format;
 use alloc::string::String;
@@ -82,13 +83,16 @@ fn badge(word: &str) -> Option<u64> {
         .map(u64::from)
 }
 
-/// `installed-agent <name> badge=<n>`: the holder of `/system/pkg` installed
-/// packaged agent `name` (row P3), whose badge the shell's roster minted. A
-/// later `run` of `name` may carry that badge, and no other.
+/// `installed-agent <name> badge=<n> [net=<dest> mib=<n>]`: the holder of
+/// `/system/pkg` installed packaged agent `name` (row P3), whose badge the
+/// shell's roster minted, with its manifest's network, if any (P5 task 14,
+/// [`crate::agentnet`]). A later `run` of `name` may carry that badge, and no
+/// other, and runs with that network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InstalledAgent<'a> {
     pub name: &'a str,
     pub badge: u64,
+    pub net: Option<AgentNet<'a>>,
 }
 
 impl<'a> InstalledAgent<'a> {
@@ -96,17 +100,35 @@ impl<'a> InstalledAgent<'a> {
 
     pub fn parse(text: &'a str) -> Option<Self> {
         let mut words = text.split_whitespace();
-        let (Some(Self::VERB), Some(name), Some(badge_word), None) =
-            (words.next(), words.next(), words.next(), words.next())
+        let (Some(Self::VERB), Some(name), Some(badge_word)) =
+            (words.next(), words.next(), words.next())
         else {
             return None;
         };
         let badge = badge(badge_word.strip_prefix("badge=")?)?;
-        valid_name(name).then_some(Self { name, badge })
+        let net = match (words.next(), words.next(), words.next()) {
+            (None, _, _) => None,
+            (Some(dest), Some(mib), None) => Some(AgentNet {
+                dest: dest.strip_prefix("net=")?,
+                mib: crate::agentnet::number(mib.strip_prefix("mib=")?)?,
+            }),
+            _ => return None,
+        };
+        valid_name(name).then_some(Self { name, badge, net })
     }
 
     pub fn encode(self) -> String {
-        format!("{} {} badge={}", Self::VERB, self.name, self.badge)
+        match self.net {
+            Some(net) => format!(
+                "{} {} badge={} net={} mib={}",
+                Self::VERB,
+                self.name,
+                self.badge,
+                net.dest,
+                net.mib
+            ),
+            None => format!("{} {} badge={}", Self::VERB, self.name, self.badge),
+        }
     }
 }
 
@@ -120,7 +142,9 @@ pub const MAX_EVER: usize = 256;
 /// badge is never a second line's though its first moved on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
-    newest: alloc::vec::Vec<(String, u64)>,
+    /// Each line's newest badge, with the network `pkg` told of with it, as
+    /// [`AgentNet::encode`] writes it.
+    newest: alloc::vec::Vec<(String, u64, Option<String>)>,
     ever: alloc::vec::Vec<(String, u64)>,
 }
 
@@ -139,24 +163,30 @@ impl Seen {
         if installed.badge < first {
             return Err("err not a packaged agent's badge");
         }
-        self.keep(installed.name, installed.badge)
+        // Its network only within the line's, as the kernel holds it again.
+        if let Some(net) = installed.net {
+            crate::agentnet::check(net, spec.agent_pkg, spec.netdest.as_ref(), spec.net_mib)
+                .map_err(|_| AGENT_NET_REFUSED)?;
+        }
+        let net = installed.net.map(AgentNet::encode);
+        self.keep(installed.name, installed.badge, net)
     }
 
     /// Line `name`'s badge `badge` as its newest: never one another line has
     /// had.
-    fn keep(&mut self, name: &str, badge: u64) -> Result<(), &'static str> {
+    fn keep(&mut self, name: &str, badge: u64, net: Option<String>) -> Result<(), &'static str> {
         if self.ever.iter().any(|(n, b)| *b == badge && n != name) {
             return Err("err that badge is another agent's");
         }
-        let new_line = !self.newest.iter().any(|(n, _)| n == name);
+        let new_line = !self.newest.iter().any(|(n, _, _)| n == name);
         let new_badge = !self.ever.iter().any(|(n, b)| n == name && *b == badge);
         if (new_line && self.newest.len() >= MAX_SEEN) || (new_badge && self.ever.len() >= MAX_EVER)
         {
             return Err("err too many agents");
         }
-        match self.newest.iter_mut().find(|(n, _)| n == name) {
-            Some(entry) => entry.1 = badge,
-            None => self.newest.push((String::from(name), badge)),
+        match self.newest.iter_mut().find(|(n, _, _)| n == name) {
+            Some(entry) => (entry.1, entry.2) = (badge, net),
+            None => self.newest.push((String::from(name), badge, net)),
         }
         if new_badge {
             self.ever.push((String::from(name), badge));
@@ -171,7 +201,7 @@ impl Seen {
         let mut seen = Self::default();
         for record in records {
             if let Some(badge) = record.agent {
-                let _ = seen.keep(&record.name, badge);
+                let _ = seen.keep(&record.name, badge, record.net.clone());
             }
         }
         seen
@@ -179,9 +209,22 @@ impl Seen {
 
     /// Whether `pkg` told of `badge` as line `name`'s newest.
     pub fn holds(&self, name: &str, badge: u64) -> bool {
-        self.newest.iter().any(|(n, b)| n == name && *b == badge)
+        self.newest.iter().any(|(n, b, _)| n == name && *b == badge)
+    }
+
+    /// The network `pkg` told of with line `name`'s newest badge `badge`, as
+    /// [`AgentNet::encode`] wrote it: none for `net none`.
+    pub fn net(&self, name: &str, badge: u64) -> Option<&str> {
+        self.newest
+            .iter()
+            .find(|(n, b, _)| n == name && *b == badge)
+            .and_then(|(_, _, net)| net.as_deref())
     }
 }
+
+/// The answer to an `installed-agent` whose network its line does not allow
+/// ([`crate::agentnet::check`]).
+pub const AGENT_NET_REFUSED: &str = "err the agent's net is not within its line";
 
 /// The answer to an `installed-agent` or a `run … agent=` for a line whose
 /// plan does not say `agent=pkg`.

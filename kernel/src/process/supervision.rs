@@ -309,8 +309,14 @@ static BADGES: Mutex<supervise::agentbadge::Bindings> =
 
 /// The `spawn` system call: the supervisor starts a service. `agent` is a
 /// packaged agent's badge for a line whose own plan says `agent=pkg`, else 0
-/// (ABI 1.7; `kabi::call::SPAWN`).
-pub fn spawn_service(slot: usize, request_ptr: u64, agent: u64) -> Result<u64, Error> {
+/// (ABI 1.7), and `net` the address and length of its network (ABI 1.8;
+/// `kabi::call::SPAWN`).
+pub fn spawn_service(
+    slot: usize,
+    request_ptr: u64,
+    agent: u64,
+    net: (u64, u64),
+) -> Result<u64, Error> {
     let request: kabi::SpawnRequest = read_struct(slot, request_ptr)?;
     let name_len = usize::try_from(request.name_len).map_err(|_| Error::Invalid)?;
     let args_len = usize::try_from(request.args_len).map_err(|_| Error::Invalid)?;
@@ -419,6 +425,9 @@ pub fn spawn_service(slot: usize, request_ptr: u64, agent: u64) -> Result<u64, E
     // so a refusal here binds none.
     let args = core::str::from_utf8(&args[..args_len]).map_err(|_| Error::Invalid)?;
     let args = kabi::plan::test_args(args, crate::test_boot());
+    // A packaged agent's network, held to this line's own plan copy (ABI
+    // 1.8): also before a badge is bound.
+    super::agent_net::apply(slot, name, &mut grants, net.0, net.1)?;
     // A packaged agent's badge, held to this line's own plan copy and bound
     // to it for the boot: one holder per badge (`supervise::agentbadge`). The
     // caller supervises: SPAWN needs SUPERVISE.
