@@ -20,8 +20,12 @@
 //!
 //! The badges are in the shell's audit lines (xtask's case). Each drop is
 //! proved from the shell (r252): its `log` holds one more of agentask's asks
-//! dropped after each stop, and the card's `y` on the dropped ask runs
-//! nothing (`answered after its agent was retired`).
+//! let go after each stop, and the card's `y` on it runs nothing: `build-3`
+//! still runs. The typed `undo` or `remove` lets the card's question go
+//! before the retire does, as any line typed in the console does
+//! (`shellcore`'s `deskask`), so the entry says `discarded: another line came
+//! first`; an ask the retire finds still waiting says `dropped: the agent was
+//! retired`. Either counts (#1913's second CI run).
 
 use crate::agent_desk_tests::{START, TERM_TITLE, click, wait};
 use crate::app_editor_files_tests::shell;
@@ -134,11 +138,17 @@ fn answer(key: &[u8; 2]) -> Result<(), &'static str> {
     Err("agent-pkg-install: the card took no answer")
 }
 
-/// How many of agentask's asks the shell's log holds as dropped.
+/// The outcomes of an ask let go unrun: by a line typed in the console, or
+/// by the retire.
+const LET_GO: [&str; 2] = [
+    "discarded: another line came first",
+    "dropped: the agent was retired",
+];
+
+/// How many of agentask's asks the shell's log holds as let go unrun.
 fn dropped() -> Result<usize, &'static str> {
     let log = shell("log")?;
-    let theirs =
-        |l: &&str| l.contains("[agentask]") && l.contains("dropped: the agent was retired");
+    let theirs = |l: &&str| l.contains("[agentask]") && LET_GO.iter().any(|o| l.contains(o));
     Ok(log.lines().filter(theirs).count())
 }
 
@@ -184,9 +194,13 @@ fn stopped(what: &str, drops: usize) -> Result<(), &'static str> {
     }
     log!("{CASE}: after {what}, the shell's log holds {drops} of {NAME}'s asks dropped");
     // The dropped question stays on the card until answered: its y runs
-    // nothing, as the shell's audit line shows.
+    // nothing, so the process it would stop still runs.
     card(ROW)?;
     answer(&YES)?;
+    if until(QUIET_MS, || !running("build-3")) {
+        return Err("agent-pkg-install: the card's y on a dropped ask ran it");
+    }
+    log!("{CASE}: the card's y on the dropped ask ran nothing; build-3 still runs");
     Ok(())
 }
 

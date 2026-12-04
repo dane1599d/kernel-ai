@@ -33,7 +33,7 @@ pub const CASES: &[TestCase] = &[
             "; agent agentask is badge 5",
             "agent-pkg-install: the Allow installed agentask; it runs, and its process_stop asks on the card",
             "agent-pkg-install: after the install's undo, the shell's log holds 1 of agentask's asks dropped",
-            "answered after its agent was retired",
+            "agent-pkg-install: the card's y on the dropped ask ran nothing; build-3 still runs",
             "agent-pkg-install: \"undo\" answered \"ok Undone: agent agentask removed",
             "agent-pkg-install: undo took the install back: agentask stopped, and its ask was dropped",
             "; agent agentask is badge 6",
