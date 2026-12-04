@@ -6,8 +6,10 @@
 //! first [`DIMS`] values (MRL). The index makes it unit length again and keeps
 //! it as f16 ([`crate::half`]).
 //!
-//! The tokenizer is borrowed, not owned, so the chunker counts with
-//! [`BpeTokens`] while the engine is borrowed to embed.
+//! An embedder is made from a [`Checked`] file alone: the model, its
+//! tokenizer and the hash that names its vectors all come from the bytes whose
+//! SHA-256 was checked, so no vector is ever named by a pin it was not made
+//! with. The chunker counts with [`BpeTokens`] over the embedder's tokenizer.
 
 use crate::chunk::Tokens;
 use crate::embed::{EmbedError, Embedder, EmbedderId, MAX_DIMS};
@@ -16,7 +18,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use bpe::Tokenizer;
+use gguf::Gguf;
 use infer::{KvCache, Model, Pooling};
+use quant::Tier;
 
 /// What [`EmbedderId::name`] says: the catalog id of the pinned model
 /// (`xtask/models.json`).
@@ -51,8 +55,12 @@ pub enum Unusable {
     Dims,
     /// The vocabulary has no `<|endoftext|>`.
     NoEndOfText,
-    /// The engine could not make the KV cache.
+    /// The engine could not load the model or make the KV cache.
     Engine(infer::Error),
+    /// The checked bytes are not a GGUF file.
+    File(gguf::Error),
+    /// The file's tokenizer could not be read.
+    Tokenizer(bpe::Error),
     /// The file's SHA-256 is not the pinned one: it is never parsed or run
     /// ([`checked`]).
     Sha256,
@@ -131,7 +139,7 @@ fn check<'b>(
 pub struct Qwen3Embedder<'a> {
     model: Model<'a>,
     kv: KvCache,
-    tok: &'a Tokenizer,
+    tok: Tokenizer,
     eos: u32,
     id: EmbedderId,
     /// The model's whole vector, before the cut.
@@ -140,17 +148,20 @@ pub struct Qwen3Embedder<'a> {
 }
 
 impl<'a> Qwen3Embedder<'a> {
-    /// The embedder over `model`, with `tok`, both from the `file` that was
-    /// checked, whose SHA-256 its vectors are named by, giving `dims` values a
-    /// vector ([`DIMS`] for `search`). The context `model` was made with
-    /// bounds a text's tokens.
+    /// The embedder over `file`, the bytes that were checked: its model, run
+    /// on `tier` with `context` positions (which bound a text's tokens), and
+    /// its tokenizer are made from them alone, and its vectors are named by
+    /// their SHA-256, `dims` values each ([`DIMS`] for `search`).
     pub fn new(
-        model: Model<'a>,
-        tok: &'a Tokenizer,
-        file: &Checked<'_>,
+        file: &Checked<'a>,
+        tier: Tier,
+        context: usize,
         dims: u16,
     ) -> Result<Self, Unusable> {
         let sha256 = file.sha256();
+        let gguf = Gguf::parse(file.bytes()).map_err(Unusable::File)?;
+        let tok = Tokenizer::from_gguf(gguf.header()).map_err(Unusable::Tokenizer)?;
+        let model = Model::new(&gguf, tier, context).map_err(Unusable::Engine)?;
         let config = model.config();
         if config.pooling != Pooling::Last {
             return Err(Unusable::NotPooled);
@@ -262,7 +273,17 @@ impl Document {
     }
 }
 
-impl Qwen3Embedder<'_> {
+impl<'a> Qwen3Embedder<'a> {
+    /// The engine, for the caller's thread pool (`Model::set_parallel`).
+    pub fn model_mut(&mut self) -> &mut Model<'a> {
+        &mut self.model
+    }
+
+    /// The model's tokenizer, which the chunker counts with ([`BpeTokens`]).
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tok
+    }
+
     /// The token ids of the text it last embedded, `<|endoftext|>` included:
     /// what the golden compares with llama.cpp's (S2).
     pub fn last_ids(&self) -> &[u32] {

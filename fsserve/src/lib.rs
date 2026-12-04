@@ -286,8 +286,10 @@ impl<D: BlockDev> Server<D> {
         };
         // Past every id the run before could have handed out and never
         // committed (`kaifs::fs::OID_WINDOW`), before a volume is made. Then
-        // ADR 0013's `memory` and `index`, on a disk that lacks them; no badge
-        // names either (`Server::target`), so no client reaches them here.
+        // ADR 0013's `memory` and `index`, on a disk that lacks them: `memory`
+        // is reached only through the shell's `MemoryRoot`, and `index` only
+        // through `INDEX_ROOT`, which only the (`index`, `search`) line's
+        // `dir=index` grants (`Server::target`).
         // Until a commit saves the new counters no id goes out; a disk that
         // cannot commit now (full, or failing writes) still starts, and
         // `answer` tries again before the next change. A disk that needed
@@ -677,9 +679,10 @@ impl<D: BlockDev> Server<D> {
         shm: Option<&mut [u8]>,
     ) -> Result<(Reply, Option<Mint>), Error> {
         self.asking = call.caller;
-        // `/system/settings` and `/system/state/restart` are read only through
-        // their fixed badges, whatever rights the handle carries: nothing they
-        // open gets more than READ and ENUMERATE either.
+        // `/system/settings`, `/system/state/restart` and the `models` volume's
+        // `/embedder` (`MODELS_EMBEDDER`) are read only through their fixed
+        // badges, whatever rights the handle carries: nothing they open gets
+        // more than READ and ENUMERATE either.
         let narrowed;
         let call = match read_only(call.badge) {
             true => {

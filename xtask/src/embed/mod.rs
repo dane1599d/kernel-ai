@@ -98,16 +98,18 @@ fn check(file: PathBuf, llama: PathBuf) -> Result<(), String> {
     })?;
     let gguf = loaded.gguf()?;
     let pool = pool();
-    let mut model = infer::Model::new(&gguf, Tier::best(), CONTEXT).map_err(|e| e.to_string())?;
-    model.set_parallel(pool.as_ref());
-    let width = model.config().n_embd;
-    let tok = bpe::Tokenizer::from_gguf(gguf.header()).map_err(|e| e.to_string())?;
+    let width = infer::Model::new(&gguf, Tier::best(), CONTEXT)
+        .map_err(|e| e.to_string())?
+        .config()
+        .n_embd;
     let dims = u16::try_from(width).map_err(|_| "a vector too wide")?;
-    // The pinned file only, as `search` loads it.
+    // The pinned file only, as `search` loads it: the embedder is made from
+    // the checked bytes alone.
     let pinned = semindex::qwen::checked(loaded.bytes(), &mut || {})
         .map_err(|e| format!("the model is not the pinned embedder: {e:?}"))?;
     let mut embedder =
-        Qwen3Embedder::new(model, &tok, &pinned, dims).map_err(|e| format!("{e:?}"))?;
+        Qwen3Embedder::new(&pinned, Tier::best(), CONTEXT, dims).map_err(|e| format!("{e:?}"))?;
+    embedder.model_mut().set_parallel(pool.as_ref());
     let (mut worst, mut sum, mut token_diffs) = (f32::MAX, 0.0f32, 0);
     let mut scores = Vec::new();
     let mut ours = vec![0.0f32; width];
@@ -167,6 +169,7 @@ fn check(file: PathBuf, llama: PathBuf) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// The 100 strings S13-3 measured: 50 queries after the instruction, then
     /// every fourth of the 200 notes, the same on every run.
@@ -203,35 +206,156 @@ mod tests {
         assert_eq!(entry["sha256"].as_str(), Some(hex.as_str()));
     }
 
-    /// `semindex::qwen::checked_as`, which loads a model against a pin of the
-    /// caller's choosing, is behind `semindex`'s `fixtures` feature, and no
-    /// manifest turns it on but as a dev-dependency: a shipped build loads the
-    /// pinned embedder alone. (A `[features]` line naming `semindex/fixtures`
-    /// fails here too.)
-    #[test]
-    fn no_shipped_build_turns_on_semindexs_fixtures() {
-        let root = crate::tools::workspace_root();
-        let mut manifests = vec![root.join("Cargo.toml")];
-        for dir in std::fs::read_dir(&root).unwrap().flatten() {
-            let path = dir.path().join("Cargo.toml");
-            if path.is_file() {
-                manifests.push(path);
+    /// Where a package in `metadata` (`cargo metadata --format-version 1`)
+    /// would build `semindex` with `fixtures` outside its dev-dependencies: a
+    /// normal or build dependency on it, by any key, that turns the feature on,
+    /// or a `[features]` value naming `<key>/fixtures` or `<key>?/fixtures`
+    /// where `<key>` is such a dependency.
+    fn fixtures_turned_on(metadata: &Value) -> Vec<String> {
+        let mut found = Vec::new();
+        for package in metadata["packages"].as_array().into_iter().flatten() {
+            let name = package["name"].as_str().unwrap_or("?");
+            let mut keys = Vec::new();
+            for dep in package["dependencies"].as_array().into_iter().flatten() {
+                if dep["name"] != "semindex" || dep["kind"] == "dev" {
+                    continue;
+                }
+                let key = dep["rename"].as_str().unwrap_or("semindex");
+                keys.push(key.to_string());
+                let features = dep["features"].as_array().into_iter().flatten();
+                if features.clone().any(|f| f == "fixtures") {
+                    found.push(format!("{name}: its dependency {key} turns on fixtures"));
+                }
+            }
+            let features = package["features"].as_object().into_iter().flatten();
+            for (feature, values) in features {
+                for value in values.as_array().into_iter().flatten() {
+                    let value = value.as_str().unwrap_or_default();
+                    let Some((key, wanted)) = value.split_once('/') else {
+                        continue;
+                    };
+                    let key = key.trim_end_matches('?');
+                    if wanted == "fixtures" && keys.iter().any(|k| k == key) {
+                        found.push(format!("{name}: feature {feature} turns on {value}"));
+                    }
+                }
             }
         }
-        assert!(manifests.len() > 20, "{manifests:?}");
-        for manifest in manifests {
-            let text = std::fs::read_to_string(&manifest).unwrap();
-            let mut section = String::new();
-            for line in text.lines() {
-                let line = line.trim();
-                if line.starts_with('[') {
-                    section = line.to_string();
+        found
+    }
+
+    /// The `cargo metadata` of the workspace and of every manifest outside it
+    /// (the spikes' and fuzz's own workspaces), packages only.
+    fn every_manifests_metadata() -> Vec<Value> {
+        let root = crate::tools::workspace_root();
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| String::from("cargo"));
+        let metadata = |manifest: &std::path::Path| -> Value {
+            let out = std::process::Command::new(&cargo)
+                .args([
+                    "metadata",
+                    "--format-version",
+                    "1",
+                    "--no-deps",
+                    "--offline",
+                ])
+                .arg("--manifest-path")
+                .arg(manifest)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}: {}",
+                manifest.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let workspace = metadata(&root.join("Cargo.toml"));
+        let members: Vec<std::path::PathBuf> = workspace["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["manifest_path"].as_str().map(std::path::PathBuf::from))
+            .collect();
+        let mut all = vec![workspace];
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                let skip = ["target", ".git", "node_modules"];
+                if path.is_dir() && !skip.iter().any(|s| path.ends_with(s)) {
+                    dirs.push(path);
+                } else if path.ends_with("Cargo.toml") && dir != root && !members.contains(&path) {
+                    all.push(metadata(&path));
                 }
-                let names = line.contains("semindex") && line.contains("fixtures");
-                let dev = section.starts_with("[dev-dependencies")
-                    || section.starts_with("[target.") && section.ends_with(".dev-dependencies]");
-                assert!(!names || dev, "{}: {line}", manifest.display());
             }
+        }
+        all
+    }
+
+    /// `semindex::qwen::checked_as`, which loads a model against a pin of the
+    /// caller's choosing, is behind `semindex`'s `fixtures` feature, and no
+    /// manifest in the tree turns it on but as a dev-dependency, by any key or
+    /// form, or through a feature of its own: a shipped build loads the pinned
+    /// embedder alone. Read through `cargo metadata`, so a table-form or
+    /// renamed dependency, and a manifest anywhere in the tree, count.
+    #[test]
+    fn no_shipped_build_turns_on_semindexs_fixtures() {
+        let all = every_manifests_metadata();
+        assert!(all.len() > 1, "the spikes' workspaces are read too");
+        for metadata in &all {
+            assert_eq!(fixtures_turned_on(metadata), Vec::<String>::new());
+        }
+    }
+
+    /// The guard's reading: a table-form dependency, a renamed one, a
+    /// build-dependency and a `[features]` value each count; a dev-dependency
+    /// and another package's `fixtures` do not.
+    #[test]
+    fn the_fixtures_guard_catches_every_form() {
+        let dep = |name: &str, rename: Value, kind: Value, features: &[&str]| json!({"name": name, "rename": rename, "kind": kind, "features": features});
+        let package = |deps: Vec<Value>, features: Value| json!({"packages": [{"name": "app", "dependencies": deps, "features": features}]});
+        let caught = [
+            package(
+                vec![dep("semindex", Value::Null, Value::Null, &["fixtures"])],
+                json!({}),
+            ),
+            package(
+                vec![dep("semindex", json!("idx"), Value::Null, &["fixtures"])],
+                json!({}),
+            ),
+            package(
+                vec![dep("semindex", Value::Null, json!("build"), &["fixtures"])],
+                json!({}),
+            ),
+            package(
+                vec![dep("semindex", json!("idx"), Value::Null, &[])],
+                json!({"test-models": ["idx/fixtures"]}),
+            ),
+            package(
+                vec![dep("semindex", Value::Null, Value::Null, &[])],
+                json!({"default": ["semindex?/fixtures"]}),
+            ),
+        ];
+        for metadata in caught {
+            assert_eq!(fixtures_turned_on(&metadata).len(), 1, "{metadata}");
+        }
+        let passed = [
+            package(
+                vec![dep("semindex", Value::Null, json!("dev"), &["fixtures"])],
+                json!({}),
+            ),
+            package(
+                vec![dep("other", Value::Null, Value::Null, &["fixtures"])],
+                json!({"x": ["other/fixtures"]}),
+            ),
+            package(
+                vec![dep("semindex", Value::Null, Value::Null, &[])],
+                json!({}),
+            ),
+        ];
+        for metadata in passed {
+            assert!(fixtures_turned_on(&metadata).is_empty(), "{metadata}");
         }
     }
 }

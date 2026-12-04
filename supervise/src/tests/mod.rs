@@ -292,7 +292,8 @@ fn a_lines_folders_go_only_to_its_own_program() {
     // The search index's volume is the `index` agent's alone.
     // It runs `search` (ADR 0013 §4), and reads its embedder, read only.
     assert_eq!(kabi::handle::agent::builtin("index"), Some((3, "search")));
-    let index = "index program=search caps=call uses=llm agent=index dir=index+embedder";
+    let index =
+        "llm caps=serve\nindex program=search caps=call uses=llm agent=index dir=index+embedder";
     let index = parse_plan(index);
     assert!(index.errors.is_empty(), "{:?}", index.errors);
     let grants = index.grants("index", "search").unwrap();
@@ -315,6 +316,24 @@ fn a_lines_folders_go_only_to_its_own_program() {
     ] {
         let other = parse_plan(line);
         assert!(!other.errors.is_empty(), "{line}");
+    }
+    // No network and no memory, ever, for the index's line (ADR 0013 §4).
+    let line = "index program=search agent=index uses=llm";
+    for more in [
+        "caps=call dir=index netdest=proto:tcp,ports:443,hosts:example.org",
+        "caps=call dir=embedder netdest=llm",
+        "caps=call dir=index netdest=proto:tcp,ports:443,hosts:example.org net_mib=10",
+        "caps=call+net dir=index",
+        "caps=call+state dir=embedder",
+    ] {
+        let line = alloc::format!("llm caps=serve\n{line} {more}");
+        let refused = parse_plan(&line);
+        let why = "takes no netdest=, net_mib=, net or state";
+        assert!(
+            refused.errors.iter().any(|e| e.contains(why)),
+            "{line}: {:?}",
+            refused.errors
+        );
     }
     // A line's `program=` is the program its folder goes to, not its name.
     assert_eq!(plan.grants("store", "pkgd").unwrap().dirs, [Folder::Pkg]);
