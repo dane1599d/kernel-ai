@@ -216,3 +216,42 @@ fn a_fact_in_a_found_file_asks_and_deny_keeps_nothing() {
     assert!(denied.ok, "{denied:?}");
     assert!(on_disk(&host).is_empty(), "{}", on_disk(&host));
 }
+
+/// S3c: a hit's path is relative to the shell's home `Dir`, shown under
+/// `/home/user` and read through that `Dir` for its words; an `unchecked`
+/// reply says more may match; a path that would leave the `Dir` is shown
+/// without words.
+#[test]
+fn hits_are_shown_under_home_and_an_unchecked_reply_says_so() {
+    use searchcore::text::{Hit, Reply};
+    let host = FakeHost::new();
+    host.files
+        .borrow_mut()
+        .insert("notes/a.txt".into(), "lisbon in spring".into());
+    let hit = |path: &str| Hit {
+        score: 1,
+        modified_ns: 0,
+        offset: 0,
+        len: 16,
+        path: path.into(),
+    };
+    let reply = Reply::Unchecked {
+        hits: vec![hit("notes/a.txt")],
+        keyword: false,
+    };
+    let shown = searchrows::shown(&*host, "lisbon", &reply.encode()).unwrap();
+    assert_eq!(
+        shown,
+        "(search stopped before checking every result: more may match)\n\
+         /home/user/notes/a.txt: lisbon in spring\n"
+    );
+    let none = Reply::Unchecked {
+        hits: vec![],
+        keyword: true,
+    };
+    let shown = searchrows::shown(&*host, "lisbon", &none.encode()).unwrap();
+    assert!(shown.contains("stopped before checking"), "{shown}");
+    let checked = Reply::Hits(vec![hit("notes/a.txt")]).encode();
+    let shown = searchrows::shown(&*host, "lisbon", &checked).unwrap();
+    assert!(!shown.contains("stopped"), "{shown}");
+}

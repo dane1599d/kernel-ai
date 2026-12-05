@@ -24,12 +24,10 @@ impl FakeHost {
             .files
             .borrow()
             .iter()
-            .map(|(rel, text)| (format!("/home/user/{rel}"), text))
-            .filter(|(path, _)| {
-                request
-                    .folder
-                    .as_deref()
-                    .is_none_or(|folder| semindex::scope::within(path, folder))
+            .filter(|(rel, _)| {
+                request.folder.as_deref().is_none_or(|folder| {
+                    semindex::scope::within(&format!("/home/user/{rel}"), folder)
+                })
             })
             .filter(|(_, text)| {
                 let text = text.to_lowercase();
@@ -37,12 +35,12 @@ impl FakeHost {
             })
             .take(request.limit.unwrap_or(5))
             .enumerate()
-            .map(|(n, (path, text))| Hit {
+            .map(|(n, (rel, text))| Hit {
                 score: 1000 - n as u32,
                 modified_ns: 0,
                 offset: 0,
                 len: text.len() as u32,
-                path,
+                path: rel.clone(),
             })
             .collect();
         Ok(Reply::Keyword(hits).encode())

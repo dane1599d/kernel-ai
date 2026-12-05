@@ -6,7 +6,8 @@
 //!   path under `/home/user`. At most [`LIMIT`] results.
 //! - **The caller's own folder.** The shell's host sends its home folder's
 //!   `Dir` with the query, so search ranks and returns only what the shell may
-//!   read (S3c).
+//!   read (S3c), each path relative to that folder; it is shown under
+//!   `/home/user`, as the `fs_` rows show paths.
 //! - **The answer.** Each result's path and a few words around what matched,
 //!   read through the shell's own files. It is the files' words, so the script
 //!   gets it as Content labelled `search` (`agentabi::SEARCH_FILES`): a found
@@ -64,20 +65,30 @@ pub fn request(query: &str, since: &str, folder: &str, now_ns: u64) -> Result<St
 /// `reply`, the service's answer, as what the script gets: each file's path
 /// and the words around what matched, read through `host`'s own files.
 pub fn shown(host: &dyn Host, query: &str, reply: &str) -> Result<String, String> {
-    let (hits, keyword) = match Reply::parse(reply) {
-        Some(Reply::Hits(hits)) => (hits, false),
-        Some(Reply::Keyword(hits)) => (hits, true),
+    let (hits, keyword, unchecked) = match Reply::parse(reply) {
+        Some(Reply::Hits(hits)) => (hits, false, false),
+        Some(Reply::Keyword(hits)) => (hits, true, false),
+        Some(Reply::Unchecked { hits, keyword }) => (hits, keyword, true),
         Some(Reply::Err(why)) => return Err(why),
         None => return Err(String::from("search's answer was out of shape")),
     };
-    if hits.is_empty() {
-        return Ok(format!("no file is about {query:?}"));
-    }
     let mut out = String::new();
+    if hits.is_empty() {
+        out = format!("no file is about {query:?}");
+        if unchecked {
+            out.push_str(" (search stopped before checking every result)");
+        }
+        return Ok(out);
+    }
     if keyword {
         out.push_str("(found by keyword: no embedder)\n");
     }
+    if unchecked {
+        out.push_str("(search stopped before checking every result: more may match)\n");
+    }
     for hit in &hits {
+        out.push_str(semindex::scope::HOME);
+        out.push('/');
         out.push_str(&hit.path);
         if let Some(words) = snippet(host, hit) {
             out.push_str(": ");
@@ -88,10 +99,14 @@ pub fn shown(host: &dyn Host, query: &str, reply: &str) -> Result<String, String
     Ok(out)
 }
 
-/// The words of `hit`'s chunk, from the file through the shell's own `Dir`,
-/// on one line and at most [`SNIPPET`] bytes; `None` when it cannot be read.
+/// The words of `hit`'s chunk, from the file through the shell's own `Dir`
+/// (the path is relative to it), on one line and at most [`SNIPPET`] bytes;
+/// `None` when it cannot be read.
 fn snippet(host: &dyn Host, hit: &Hit) -> Option<String> {
-    let rel = crate::script::bind::home_path(&hit.path)?;
+    let rel = hit.path.as_str();
+    if rel.is_empty() || rel.starts_with('/') || rel.split('/').any(|part| part == "..") {
+        return None;
+    }
     let text = host.fs_read(FsRead::Read(rel)).ok()?;
     let start = usize::try_from(hit.offset).ok()?;
     let end = start.saturating_add(hit.len as usize).min(text.len());
