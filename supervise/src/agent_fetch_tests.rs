@@ -66,7 +66,7 @@ fn a_built_in_agent_takes_no_net_and_no_route_to_fetch() {
     // Kai's lines are the person's shell: they keep their route to fetch.
     for line in kabi::plan::SHELL_LINES {
         let text = format!(
-            "llm caps=serve\ndesktop caps=serve\npkg caps=serve\n{}\n{}",
+            "llm caps=serve\ndesktop caps=serve\npkg caps=serve\nindex caps=serve\n{}\n{}",
             kabi::plan::CC,
             kabi::plan::with_updated(line, "")
         );
