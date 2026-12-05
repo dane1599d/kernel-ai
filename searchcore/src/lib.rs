@@ -54,6 +54,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod leased;
+pub mod pinning;
 mod search;
 pub mod text;
 
