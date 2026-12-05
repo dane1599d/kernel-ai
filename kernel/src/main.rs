@@ -166,6 +166,7 @@ mod sched_control;
 mod sched_tests;
 mod script_tests;
 mod scriptrun_tests;
+mod search_files_tests;
 mod search_tests;
 mod selftest;
 mod serial;

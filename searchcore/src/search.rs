@@ -20,6 +20,10 @@ use semindex::{Embedder, Header, Index, Query, Record, Refused, Scope};
 /// Most files in one batch: each batch is one kaifs transaction, and a crash loses
 /// at most one.
 pub const BATCH_FILES: usize = 16;
+/// How many hits a query checks through the caller's `Dir` for each result
+/// its limit takes, before it stops and says some were not checked: a long
+/// stale tail is not walked.
+pub const CHECKS: usize = 4;
 /// The most of the index file the OS half reads back: past it the file is not
 /// read, and every start rebuilds. The OS half's own cap is this.
 pub const MAX_INDEX: usize = 8 << 20;
@@ -288,21 +292,57 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             limit: request.limit.unwrap_or(MAX_HITS),
         };
         // Only what the caller may read is ranked: a file it may not read takes
-        // no place among the results and no part in any score.
-        let visible = visible(&self.index, access);
-        let found = semindex::search(
-            visible.as_ref().unwrap_or(&self.index),
+        // no place among the results and no part in any score. The index is
+        // filtered as it is read, never copied.
+        let found = semindex::search::ranked(
+            &self.index,
             &self.scope,
             &query,
             self.embedder.as_deref_mut(),
+            &mut |path| access.may_read(path),
         );
-        let hits = match found {
-            Ok(hits) => hits.iter().map(text::Hit::of).collect(),
+        let ranked = match found {
+            Ok(hits) => hits,
             Err(why) => return Reply::Err(String::from(why.why())).encode(),
         };
-        match self.keyword_only() {
-            true => Reply::Keyword(hits).encode(),
-            false => Reply::Hits(hits).encode(),
+        // Each hit, best first, is checked through the caller's `Dir` as the
+        // file the index holds at its path, while the limit fills; past
+        // [`CHECKS`] checks a result the limit would take, the rest are not
+        // checked, and the reply says so.
+        let limit = semindex::search::limit(&query);
+        let mut hits = Vec::new();
+        let mut unchecked = false;
+        for (checks, hit) in ranked.iter().enumerate() {
+            if hits.len() == limit {
+                break;
+            }
+            if checks == CHECKS * limit {
+                unchecked = true;
+                break;
+            }
+            if let Some(path) = access.shown(&hit.path)
+                && access.reaches(&hit.path, hit.object)
+            {
+                hits.push(text::Hit::of(hit, path));
+            }
+        }
+        let keyword = self.keyword_only();
+        // At most one message: hits go from the end until it fits, and the
+        // reply says some were not shown.
+        loop {
+            let reply = match (unchecked, keyword) {
+                (true, keyword) => Reply::Unchecked {
+                    hits: hits.clone(),
+                    keyword,
+                },
+                (false, true) => Reply::Keyword(hits.clone()),
+                (false, false) => Reply::Hits(hits.clone()),
+            }
+            .encode();
+            if reply.len() <= text::MAX_REPLY || hits.pop().is_none() {
+                return reply;
+            }
+            unchecked = true;
         }
     }
 
@@ -355,21 +395,4 @@ fn entry_records(entry: &FileEntry, path: &str) -> Vec<Record> {
         chunk: chunk.clone(),
     }));
     records
-}
-
-/// The part of `index` the caller may read, or `None` when that is all of it.
-fn visible(index: &Index, access: &mut dyn Access) -> Option<Index> {
-    let readable: Vec<&FileEntry> = index.files().filter(|f| access.may_read(&f.path)).collect();
-    if readable.len() == index.files().count() {
-        return None;
-    }
-    let mut part = Index::new(index.header.clone());
-    for entry in readable {
-        for record in entry_records(entry, &entry.path) {
-            // Records of an index that holds them already: none is refused.
-            let _ = part.apply(record);
-        }
-    }
-    part.generation = index.generation;
-    Some(part)
 }

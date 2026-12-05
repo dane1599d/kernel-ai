@@ -116,6 +116,7 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=agent-classes" => Some(SelfTest::AgentClasses),
             "test=agent-lease" => Some(SelfTest::AgentLease),
             "test=search-index" => Some(SelfTest::SearchIndex),
+            "test=search-files" => Some(SelfTest::SearchFiles),
             "test=local-script" => Some(SelfTest::LocalScript),
             "test=latency" => Some(SelfTest::Latency),
             "test=proc-stop" => Some(SelfTest::ProcStop),
