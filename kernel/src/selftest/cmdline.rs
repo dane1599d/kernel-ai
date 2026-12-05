@@ -119,6 +119,7 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=agent-preempt" => Some(SelfTest::AgentPreempt),
             "test=agent-spill" => Some(SelfTest::AgentSpill),
             "test=agent-classes" => Some(SelfTest::AgentClasses),
+            "test=agent-badge" => Some(SelfTest::AgentBadge),
             "test=agent-lease" => Some(SelfTest::AgentLease),
             "test=search-index" => Some(SelfTest::SearchIndex),
             "test=search-files" => Some(SelfTest::SearchFiles),

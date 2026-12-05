@@ -40,6 +40,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentPreempt
             | SelfTest::AgentSpill
             | SelfTest::AgentClasses
+            | SelfTest::AgentBadge
             | SelfTest::AgentLease
             | SelfTest::SearchIndex
             | SelfTest::SearchFiles

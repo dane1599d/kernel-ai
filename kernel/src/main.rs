@@ -44,6 +44,7 @@ mod ask_box;
 mod ask_tests;
 mod async_tests;
 mod backtrace;
+mod badge_tests;
 mod bigmap_tests;
 mod blk_tests;
 mod blkflush_tests;

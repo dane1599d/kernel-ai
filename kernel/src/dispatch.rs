@@ -68,6 +68,7 @@ pub(crate) fn run(test: SelfTest) {
         SelfTest::AgentPreempt => run_case(|| preempt_tests::check(cmdline())),
         SelfTest::AgentSpill => run_case(|| preempt_tests::check_spill(cmdline())),
         SelfTest::AgentClasses => run_case(|| preempt_tests::check_classes(cmdline())),
+        SelfTest::AgentBadge => run_case(badge_tests::check),
         SelfTest::AgentLease => run_case(lease_tests::check_lease),
         SelfTest::SearchIndex => run_case(search_tests::check),
         SelfTest::SearchFiles => run_case(search_files_tests::check),
