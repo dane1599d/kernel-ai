@@ -27,7 +27,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use kabi::handle::{Handle, HandleInfo, Kind, Rights};
+use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, Rights};
 use kainet::fetch::Error as FetchError;
 use kainet::http::{Fetch, HttpError, Limits, Method, TlsConnect, Url};
 use kainet::tls::TlsError;
@@ -47,7 +47,7 @@ const SHOWN: usize = 80;
 /// The `NetDest` handle the case moved in: the one that may resolve (NET's
 /// own handle, for the LLM server, may only connect).
 fn dest() -> Option<Handle> {
-    let mut list = [HandleInfo::default(); 16];
+    let mut list = [HandleInfo::default(); MAX_STARTUP];
     let count = sys::startup(&mut list).ok()?.min(list.len());
     list[..count]
         .iter()
