@@ -177,7 +177,11 @@ fn the_shells_badged_and_sending_routes_are_pinned() {
         assert_eq!(shell.pinned, ["llm", "send"]);
         for service in plan.services.iter().filter(|s| s.name != "shell") {
             let grants = plan.grants(&service.name, &service.program).unwrap();
-            assert!(grants.pinned.is_empty(), "{}", service.name);
+            // `index` is an agent too: its route to llm carries its badge.
+            match service.name.as_str() {
+                "index" => assert_eq!(grants.pinned, ["llm"]),
+                _ => assert!(grants.pinned.is_empty(), "{}", service.name),
+            }
         }
     }
     // A route to llm is pinned only for an agent.

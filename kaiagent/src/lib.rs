@@ -41,8 +41,10 @@
 //!   another's.
 //! - **Net.** `none`, or the most its network handle may reach, in `netdest`'s
 //!   text form ([`net`]): TCP to named ports and named hosts, never addresses.
-//!   It is a ceiling: each host still asks once, and a manifest with any asks
-//!   at install. After a destination, `bytes/day=Nm` says how many MiB a day that
+//!   The install card names it in full, every host and its bytes a day, and
+//!   the person's Allow there is the agent's grant for those hosts (P5 plan
+//!   question 10): its fetches ask no one again, and reach nothing past it.
+//!   After a destination, `bytes/day=Nm` says how many MiB a day that
 //!   network may move, both ways (10 when it does not, at most 512; [`DayBytes`]
 //!   counts it).
 //!

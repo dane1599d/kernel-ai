@@ -629,3 +629,99 @@ fn the_index_agent_keeps_its_index_and_only_reads_its_embedder() {
     let reply = c.call(INDEXER, memory.badge, DIR_RIGHTS, Request::Stat).0;
     assert_eq!(reply, Reply::Failed(Error::NotFound));
 }
+
+/// How the `index` agent rewrites its index without holding an action open
+/// while the bytes are written (`search`'s store): into one of two scratch
+/// names, each write its own commit, then one action that only renames, the
+/// index's name taken by the scratch file and the old index left under the
+/// free one.
+#[test]
+fn the_index_is_rewritten_beside_itself_and_swapped_in_by_renames() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let mut c = start(&mut disk);
+    let on_root = |c: &mut Client, request| c.call(INDEXER, INDEX_ROOT, DIR_RIGHTS, request).0;
+    let file = |c: &mut Client, name: &str, how| {
+        let open = Request::Open {
+            path: name.into(),
+            rights: DIR_RIGHTS.bits(),
+            how,
+        };
+        match c.call(INDEXER, INDEX_ROOT, DIR_RIGHTS, open) {
+            (Reply::Opened(..), Some(mint)) => mint,
+            other => panic!("{name}: {other:?}"),
+        }
+    };
+    let write = |c: &mut Client, name: &str, off: u64, data: &[u8]| {
+        // As the store opens a scratch file: the one there, else a new one.
+        let open = Request::Open {
+            path: name.into(),
+            rights: DIR_RIGHTS.bits(),
+            how: How::Existing,
+        };
+        let mint = match c.call(INDEXER, INDEX_ROOT, DIR_RIGHTS, open) {
+            (Reply::Opened(..), Some(mint)) => mint,
+            _ => file(c, name, How::CreateFile),
+        };
+        let request = Request::Write {
+            off,
+            data: data.to_vec(),
+        };
+        c.call(INDEXER, mint.badge, mint.rights, request).0
+    };
+    let read = |c: &mut Client, name: &str| {
+        let mint = file(c, name, How::Existing);
+        let request = Request::Read { off: 0, len: 64 };
+        match c.call(INDEXER, mint.badge, mint.rights, request).0 {
+            Reply::Data(bytes) => bytes,
+            other => panic!("{name}: {other:?}"),
+        }
+    };
+    let rename = |c: &mut Client, from: &str, to: &str| {
+        let request = Request::Rename {
+            from: from.into(),
+            to: to.into(),
+        };
+        on_root(c, request)
+    };
+    assert_eq!(write(&mut c, "kai-index", 0, b"old"), Reply::Done);
+
+    // The scratch file is written outside any action: a caller whose own
+    // action waits gets in between two of its writes.
+    assert_eq!(write(&mut c, "kai-index.a", 0, b"new "), Reply::Done);
+    assert_eq!(c.home(Request::Begin { action: 1 }).0, Reply::Done);
+    assert_eq!(c.home(Request::Abort).0, Reply::Done);
+    assert_eq!(write(&mut c, "kai-index.a", 4, b"index"), Reply::Done);
+    assert_eq!(read(&mut c, "kai-index"), b"old");
+
+    // A swap that is dropped leaves the index as it was.
+    let begin = Request::Begin { action: 1 };
+    assert_eq!(on_root(&mut c, begin.clone()), Reply::Done);
+    assert_eq!(rename(&mut c, "kai-index", "kai-index.b"), Reply::Done);
+    assert_eq!(on_root(&mut c, Request::Abort), Reply::Done);
+    assert_eq!(read(&mut c, "kai-index"), b"old");
+
+    // Swapped in, one action of two renames.
+    assert_eq!(on_root(&mut c, Request::Begin { action: 2 }), Reply::Done);
+    assert_eq!(rename(&mut c, "kai-index", "kai-index.b"), Reply::Done);
+    assert_eq!(rename(&mut c, "kai-index.a", "kai-index"), Reply::Done);
+    assert!(matches!(
+        on_root(&mut c, Request::Commit),
+        Reply::Committed { .. }
+    ));
+    assert_eq!(read(&mut c, "kai-index"), b"new index");
+    assert_eq!(read(&mut c, "kai-index.b"), b"old");
+    // `kai-index.a` is the free name now, and a rename onto a name taken is
+    // refused, so a store that found both scratch files could not swap.
+    let missing = Request::Open {
+        path: "kai-index.a".into(),
+        rights: DIR_RIGHTS.bits(),
+        how: How::Existing,
+    };
+    assert_eq!(on_root(&mut c, missing), Reply::Failed(Error::NotFound));
+    assert_eq!(on_root(&mut c, Request::Begin { action: 3 }), Reply::Done);
+    assert_eq!(
+        rename(&mut c, "kai-index", "kai-index.b"),
+        Reply::Failed(Error::Exists)
+    );
+    assert_eq!(on_root(&mut c, Request::Abort), Reply::Done);
+}

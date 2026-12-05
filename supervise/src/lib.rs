@@ -630,6 +630,8 @@ pub fn check_for(
 }
 
 #[cfg(test)]
+mod agent_fetch_tests;
+#[cfg(test)]
 mod agent_tests;
 #[cfg(test)]
 mod agentbadge_tests;

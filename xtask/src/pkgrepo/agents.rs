@@ -25,7 +25,7 @@ pub fn offers(versions: &[Module]) -> Result<Vec<Package>, String> {
 }
 
 /// `bytes`, an agent package, as the repository's target.
-fn offer(bytes: &[u8]) -> Result<Package, String> {
+pub(super) fn offer(bytes: &[u8]) -> Result<Package, String> {
     let checked = kaiagent::package::check(bytes)?;
     let files = kaipkg::bundle::files(bytes)?;
     let header = files.first().map(|(_, header)| *header).unwrap_or_default();

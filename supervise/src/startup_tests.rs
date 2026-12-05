@@ -38,13 +38,24 @@ fn every_planned_line_fits_startup() {
             );
         }
     }
-    // The system's shell fills STARTUP: its five caps, its two folders, eight
-    // routes and its ceiling. One handle more is refused, so a new route or
-    // folder for it needs one given up first.
+    // The system's shell holds 17: its five caps, its two folders, nine
+    // routes and its ceiling.
     let plan = parse_plan(&kabi::plan::system::plan("llm caps=serve", true));
     let shell = plan.services.iter().find(|s| s.name == "shell").unwrap();
-    assert_eq!(shell.startup_handles(), MAX_STARTUP);
+    assert_eq!(shell.startup_handles(), 17);
     assert_eq!(cap::startup_handles(shell.limits.caps), 5);
+}
+
+/// The system's shell, with its route to the search service, `index`, beside
+/// its others, fits ABI 1.9's 20: with 16 its line was refused.
+#[test]
+fn the_system_shell_has_room_for_its_route_to_index() {
+    let plan = parse_plan(&kabi::plan::system::plan("llm caps=serve", true));
+    assert_eq!(plan.errors, Vec::<String>::new());
+    let shell = plan.services.iter().find(|s| s.name == "shell").unwrap();
+    assert!(shell.uses.iter().any(|route| route == "index"));
+    assert_eq!(shell.startup_handles(), 17);
+    const { assert!(MAX_STARTUP > 16) };
 }
 
 #[test]
@@ -54,8 +65,8 @@ fn a_line_over_startup_is_refused() {
         .iter()
         .map(|name| alloc::format!("{name} caps=serve\n"))
         .collect();
-    // CALL gives no handle of its own: sixteen routes fit, and with a
-    // ceiling as well, seventeen do not.
+    // CALL gives no handle of its own: MAX_STARTUP routes fit, and with a
+    // ceiling as well, one more does not.
     let uses = services.join("+");
     text += &alloc::format!("fits caps=call uses={uses}\n");
     text +=
@@ -65,7 +76,8 @@ fn a_line_over_startup_is_refused() {
     assert_eq!(
         plan.errors,
         [alloc::format!(
-            "over: 17 startup handles, more than the {MAX_STARTUP} a process is given"
+            "over: {} startup handles, more than the {MAX_STARTUP} a process is given",
+            MAX_STARTUP + 1
         )]
     );
 }

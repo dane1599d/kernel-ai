@@ -204,15 +204,24 @@ fn main() -> i32 {
                 skipped,
                 failed,
                 gave_up,
+                unindexed,
+                say_full,
                 generation,
-            }) if files + removed + skipped + failed + gave_up.len() > 0 => {
-                println!(
-                    "search: indexed {files}, removed {removed}, skipped {skipped}, failed {failed}, gave up {}; complete to {generation}; {}",
-                    gave_up.len(),
-                    search.status()
-                );
+            }) => {
+                if files + removed + skipped + failed + gave_up.len() > 0 {
+                    println!(
+                        "search: indexed {files}, removed {removed}, skipped {skipped}, failed {failed}, gave up {}; complete to {generation}; {}",
+                        gave_up.len(),
+                        search.status()
+                    );
+                }
+                // Once, when the index first has no room: not at every pass.
+                if say_full {
+                    println!(
+                        "search: the index is full: {unindexed} files are not indexed and not searchable until room is made"
+                    );
+                }
             }
-            Ok(Walked::Indexed { .. }) => {}
             Ok(Walked::NoRoom) => {}
             Ok(Walked::HeldBack { generation }) => {
                 println!(

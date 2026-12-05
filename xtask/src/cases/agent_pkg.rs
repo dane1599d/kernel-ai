@@ -1,10 +1,12 @@
 //! M, packaged agents (P4d): an agent the image's repository offers,
 //! installed on the person's card, removed, and each undone. Only this
 //! table's case boots with that repository (`offers_agents`), so every
-//! other case's catalogue is the image's apps alone.
+//! other case's catalogue is the image's apps alone. And an agent the online
+//! catalogue offers (P4b's follow-up), from the HTTPS mock's signed repository.
 
-use super::{TestCase, case};
+use super::{Https, TestCase, case};
 use crate::blklog::Data;
+use crate::pkgrepo::mirrors::MirrorKind;
 use std::time::Duration;
 
 /// A fresh `kai-data` disk, for `pkg`'s store and the shell's
@@ -80,5 +82,49 @@ pub const CASES: &[TestCase] = &[
         memory_mib: Some(MIB),
         min_timeout: Some(Duration::from_secs(900)),
         ..case("agent-pkg-install", "test=agent-pkg-install")
+    },
+    // P4b's follow-up (`kernel/src/agent_mirror_tests.rs`): `pkg` lists the
+    // online catalogue on the HTTPS mock, fetches each agent's target once,
+    // reads it as hostile and holds what passes; agentbad's manifest and
+    // agentflip's flipped bytes are refused there by name. agentwide's network
+    // is wider than its line, so it is refused before any card. agentnet's card
+    // names its network's host; `n` installs nothing, and `y` installs it from
+    // the bytes held since the listing, and it runs with its one NetDest.
+    TestCase {
+        https: Some(Https {
+            content: crate::mock_https::Content::new,
+            faults: &[],
+        }),
+        online: Some(MirrorKind::Agents),
+        expect: &[
+            "pkg: the online catalogue offers agent agentnet sha256=",
+            "pkg: the online catalogue offers agent agentwide sha256=",
+            "pkg: the online catalogue's agent agentbad-1.0.0.kpkg is refused: ",
+            "pkg: the online catalogue's agent agentflip-1.0.0.kpkg is refused: length or hash mismatch",
+            "offers 2 of its 4 agents, in ",
+            "agent-mirror-install: pkg holds no NetDest after the listing",
+            "agent-mirror-install: neither agent refused at the listing installs",
+            "agent-mirror-install: agentwide's wider network is refused before any card",
+            "agent-mirror-install: the card named kai.test, and its Deny installed nothing",
+            "pkg: agent agentnet installs from the bytes held since the listing, sha256=",
+            "agent-mirror-install: the Allow installed agentnet; it runs with its one NetDest, and its process_stop asks",
+        ],
+        forbid: &[
+            "pkg: FAIL",
+            "cannot ask yet",
+            "dropped a result",
+            "did not reach the app",
+            "supervision: supervisor died",
+            "the agent faulted",
+            "agentfix: effect 1 ran",
+            "offers agent agentbad",
+            "offers agent agentflip",
+            "process agentwide (pid",
+            super::ROOM_WARNING,
+        ],
+        data: Some(DATA),
+        memory_mib: Some(MIB),
+        min_timeout: Some(Duration::from_secs(900)),
+        ..case("agent-mirror-install", "test=agent-mirror-install")
     },
 ];

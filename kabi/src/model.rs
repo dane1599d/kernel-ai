@@ -597,16 +597,17 @@ mod tests {
 
     use super::*;
 
-    /// The catalog's models, old (2026-11) and now: what the kernel's check
-    /// asks to be free, plus the boot, is never more than `guest_mib` less the
-    /// step Models rounds a machine's RAM up by.
+    /// The catalog's models, before `index` was in the system plan and now
+    /// (its 80 MiB line, twice, in the reserve): what the kernel's check asks
+    /// to be free, plus the boot, is never more than `guest_mib` less the step
+    /// Models rounds a machine's RAM up by.
     #[test]
     fn guest_mib_holds_what_the_kernels_check_needs_and_the_boot() {
         const MIB: u64 = 1 << 20;
         for (len, old, now) in [
-            (639_446_688, 2368, 2624),
-            (1_107_409_472, 2816, 3072),
-            (2_497_281_120, 4160, 4416),
+            (639_446_688, 2624, 2816),
+            (1_107_409_472, 3072, 3264),
+            (2_497_281_120, 4416, 4544),
         ] {
             assert_eq!(guest_mib(len), now, "{len}");
             assert!(now > old);
@@ -619,12 +620,13 @@ mod tests {
                 "{len}: {free_mib} MiB free, {needed} needed"
             );
         }
-        // Run 46661869904's own numbers: 2382 MiB and 1481 MiB, as it said.
+        // Run 46661869904's own numbers: 2382 MiB, and 1481 MiB of reserve as
+        // it said, now 160 MiB more for `index`.
         assert_eq!(model_frames(2_497_281_120) * 4096 / MIB, 2382);
-        assert_eq!(RESERVE_FRAMES / 256, 1481);
+        assert_eq!(RESERVE_FRAMES / 256, 1481 + 160);
         assert_eq!(model_frames(0), 0);
         assert_eq!(model_frames(1), 512 + 2);
-        assert_eq!(guest_mib(0), GUEST_BASE_MIB + 1536);
+        assert_eq!(guest_mib(0), GUEST_BASE_MIB + 1664);
     }
 
     #[test]

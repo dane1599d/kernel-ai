@@ -9,6 +9,8 @@
 //!   `interactive` agent to an open window. An agent's own step may not
 //!   install an agent at all.
 //! - **The card** is made here, never from the manifest's words: the call,
+//!   "from the online catalogue" when `pkg` holds it from that listing
+//!   (`place=mirror`) rather than the image,
 //!   that it acts while you are away, and the counts of its actions, its
 //!   memory and its network, with the highlight on Deny. The full patterns
 //!   and budgets are `show` on the card, or `show agent <name>`.
@@ -32,12 +34,14 @@ use crate::tiers::Tier;
 use crate::{Reply, Shell};
 use agentabi::consent::{Decision, Why};
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use kaiagent::Manifest;
 
 /// Why an agent's step is refused an agent install.
 const NOT_BY_AGENTS: &str = "an agent may not install or remove agents";
+/// Where the card says an agent the online catalogue offers comes from.
+const FROM_CATALOGUE: &str = "from the online catalogue";
 /// Why the card asks.
 const WHY: &str = "an agent's install always asks";
 
@@ -53,6 +57,8 @@ pub(crate) struct Offer {
     pub(crate) manifest: Manifest,
     pub(crate) sha: [u8; 32],
     pub(crate) installed: bool,
+    /// Offered by the online catalogue, not the image: its card says so.
+    mirrored: bool,
     may_run: bool,
     /// Its line would run it, but its manifest's network is wider than the
     /// line allows (P5 task 14): nothing is asked.
@@ -90,7 +96,21 @@ impl Shell {
             return Some(Reply::err(format!("Not asked: {why}")));
         }
         let call = crate::packages::call("pkg_install", names);
-        let question = question(&call, &offer.manifest, decision);
+        let asks = match offer.mirrored {
+            true => format!("{call} {FROM_CATALOGUE}"),
+            false => call.clone(),
+        };
+        let question = match question(&asks, &offer.manifest, decision) {
+            Ok(question) => question,
+            Err(Unasked::Network) => {
+                return Some(Reply::err(format!("Not asked: {name}{TOO_LONG}")));
+            }
+            Err(Unasked::Reason) => {
+                return Some(Reply::err(format!(
+                    "Not asked: the card can't show why Kai picked {name} with its network; type install {name} to be asked"
+                )));
+            }
+        };
         self.host.audit(&format!(
             "request {id}: {call} asks (agent, sha256 {})",
             hex(&offer.sha)
@@ -249,7 +269,24 @@ impl Shell {
     /// `pkg`'s verified manifest for agent `name`: `None` when `pkg` has no
     /// agent of that name to offer.
     pub(crate) fn offered_agent(&mut self, name: &str) -> Result<Option<Offer>, String> {
-        let text = match self.host.agent_pkg(&format!("agent-manifest {name}")) {
+        self.agent_manifest(name, &format!("agent-manifest {name}"))
+    }
+
+    /// [`Shell::offered_agent`], or its package at `sha` that the store still
+    /// holds from an earlier generation (`place=stored`): what an undo of a
+    /// remove switches back to, though no image nor catalogue offers it now.
+    pub(crate) fn offered_agent_at(
+        &mut self,
+        name: &str,
+        sha: &[u8; 32],
+    ) -> Result<Option<Offer>, String> {
+        let ask = format!("agent-manifest {name} sha256={}", hex(sha));
+        self.agent_manifest(name, &ask)
+    }
+
+    /// `pkg`'s answer to `ask`, agent `name`'s manifest.
+    fn agent_manifest(&mut self, name: &str, ask: &str) -> Result<Option<Offer>, String> {
+        let text = match self.host.agent_pkg(ask) {
             Ok(Ok(text)) => text,
             // Not an agent: P1's packages say what it is. Any other refusal
             // is pkg's to tell, never hidden behind P1's (r242).
@@ -301,11 +338,37 @@ impl Shell {
     }
 }
 
+/// Why an install is refused whose network the card cannot name in full.
+pub(crate) const TOO_LONG: &str =
+    "'s network is too long to show on the card, so it can't be installed";
+
+/// Why a card was not asked (r268): its network alone is past the menu's
+/// limit, or it fits only without Kai's reason, which is never dropped.
+#[derive(Debug, PartialEq, Eq)]
+enum Unasked {
+    Network,
+    Reason,
+}
+
+/// The reason's short form, when the model picked the call that the request
+/// did not ask for (`Why::Added`): it says no less. A reason that names
+/// where Kai read the call from is never shortened.
+const SHORT_ADDED: &str = "Kai picked this: ";
+
 /// The card's question: P1's reason first when the call was the model's
 /// pick or data chose it (ADR 0002 D6), then the call and what the agent
 /// may do in counts, and the hosts its network may reach with its bytes a
-/// day; the counts go to `show` when they do not fit, never the hosts.
-fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> String {
+/// day; the counts go to `show` when they do not fit, never the network.
+/// Not asked when the network alone does not fit: the card would name less
+/// than the agent's record lets it reach (P5 plan question 10: the card is
+/// the install's ask for its hosts). When it fits only without the reason,
+/// the reason "the request did not ask for it" takes its short form, and any
+/// other is never cut: then nothing is asked, and a typed install is.
+fn question(
+    call: &str,
+    manifest: &Manifest,
+    decision: Option<Decision>,
+) -> Result<String, Unasked> {
     let why = match decision {
         Some(d) if d.why == Why::TakenAs => Some(Why::Added),
         Some(d) if d.tier != Tier::Run => Some(d.why),
@@ -330,77 +393,69 @@ fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> Stri
     };
     let tokens = format!("{} tokens a day", manifest.budgets.tokens_per_day);
     let memory = format!("memory {}", memory(manifest.memory));
-    let ask = |parts: &[&String]| {
+    let ask_with = |reason: &str, parts: &[&String]| {
         let parts: Vec<&str> = parts.iter().map(|p| p.as_str()).collect();
         format!(
             "{reason}{call}? It acts while you are away: {}.",
             parts.join(", ")
         )
     };
+    let ask = |parts: &[&String]| ask_with(&reason, parts);
     let fits = |q: &String| q.len() <= termcore::menu::MAX_TEXT;
     let Some(dest) = &manifest.net else {
         // No network: `net none` goes to `show` first, never the actions or
         // the budget alone.
         let none = String::from("net none");
         let parts = [&actions, &tokens, &memory, &none];
-        return (2..=parts.len())
+        return Ok((2..=parts.len())
             .rev()
             .map(|n| ask(&parts[..n]))
             .find(fits)
             .unwrap_or_else(|| {
                 format!("{reason}{call}? It acts while you are away; show lists what it may do.")
-            });
+            }));
     };
-    // A network is a grant the person reads here (P5 task 14): its hosts
-    // always stay in the question, and its bytes a day go only after the
-    // memory and the tokens have gone to `show`.
-    // The ports too, when they are not HTTPS's alone (r261).
-    let text = dest.to_string();
-    let ports = text
-        .split(',')
-        .find_map(|field| field.strip_prefix("ports:"))
-        .filter(|&ports| ports != "443")
-        .map_or_else(String::new, |ports| format!(" port {ports}"));
-    let hosts = dest.hosts.join("+");
-    let mib = manifest.net_budget.mib_per_day;
-    let full = format!("net {hosts}{ports} {mib} MiB/day");
-    let bare = format!("net {hosts}{ports}");
-    let tries: [&[&String]; 5] = [
+    // A network is a grant the person reads here (P5 task 14; P5 plan
+    // question 10): the card names it as the agent's record enforces it,
+    // every host, whether the names under them are reached too, and the
+    // bytes a day, and never shortens it. The memory, the tokens and the
+    // actions go to `show` first. Whether it fits is judged on the network
+    // alone, so a long reason is never blamed on it (r268).
+    let full = net_part(dest, manifest.net_budget.mib_per_day);
+    if !fits(&ask_with("", &[&full])) {
+        return Err(Unasked::Network);
+    }
+    let tries: [&[&String]; 4] = [
         &[&actions, &tokens, &memory, &full],
         &[&actions, &tokens, &full],
         &[&actions, &full],
-        &[&actions, &bare],
-        &[&bare],
+        &[&full],
     ];
-    tries
-        .iter()
-        .map(|parts| ask(parts))
-        .find(fits)
-        .unwrap_or_else(|| some_hosts(&reason, call, &dest.hosts, &ports))
+    if let Some(question) = tries.iter().map(|parts| ask(parts)).find(fits) {
+        return Ok(question);
+    }
+    match why {
+        Some(Why::Added) => tries
+            .iter()
+            .map(|parts| ask_with(SHORT_ADDED, parts))
+            .find(fits)
+            .ok_or(Unasked::Reason),
+        _ => Err(Unasked::Reason),
+    }
 }
 
-/// The question when an agent's hosts are too many to name in full: as many
-/// as fit, in order, and how many more `show` lists. A first host longer
-/// than the menu takes cannot be named in it at all: then the question says
-/// how many hosts there are, and `show` names them.
-fn some_hosts(reason: &str, call: &str, hosts: &[String], ports: &str) -> String {
-    let say = |named: &[String]| {
-        let more = hosts.len() - named.len();
-        format!(
-            "{reason}{call}? It acts while you are away: net {} +{more} more{ports} in show.",
-            named.join("+")
-        )
+/// A network as the card names it, in full: `net kai.test and subdomains 1
+/// MiB/day`, `net a.test, b.test and subdomains …`. Its hosts name the names
+/// under them too unless the destination is `match:exact`, which holds for
+/// all its hosts or none (`netdest::Dest::exact`), so a card never mixes the
+/// two: exact hosts read as they always did, joined by `+`. Its port is
+/// HTTPS's alone (`kaiagent::net::PORT`), so the card need not name it.
+fn net_part(dest: &netdest::Dest, mib: u32) -> String {
+    let hosts = match dest.exact {
+        true => dest.hosts.join("+"),
+        false => format!("{} and subdomains", dest.hosts.join(", ")),
     };
-    (1..hosts.len())
-        .rev()
-        .map(|n| say(&hosts[..n]))
-        .find(|q| q.len() <= termcore::menu::MAX_TEXT)
-        .unwrap_or_else(|| {
-            format!(
-                "{reason}{call}? It acts while you are away and reaches {} hosts; show names them.",
-                hosts.len()
-            )
-        })
+    format!("net {hosts} {mib} MiB/day")
 }
 
 /// The rows `manifest`'s actions hold, each once: the OS rows its patterns
@@ -424,8 +479,8 @@ fn rows(manifest: &Manifest) -> (usize, usize) {
     (held, groups.count())
 }
 
-/// `ok <name> sha256=<hex> place=<installed|image> may-run=<yes|no|net>` and the
-/// manifest after it, every word checked.
+/// `ok <name> sha256=<hex> place=<installed|image|mirror|stored>
+/// may-run=<yes|no|net>` and the manifest after it, every word checked.
 fn offer(name: &str, text: &str) -> Result<Offer, String> {
     let shape = || format!("pkg's manifest answer for {name} is out of shape");
     let (head, manifest) = text.split_once('\n').ok_or_else(shape)?;
@@ -437,9 +492,11 @@ fn offer(name: &str, text: &str) -> Result<Offer, String> {
         .strip_prefix("sha256=")
         .and_then(crate::agentrestore::unhex)
         .ok_or_else(shape)?;
-    let installed = match *place {
-        "place=installed" => true,
-        "place=image" => false,
+    let (installed, mirrored) = match *place {
+        "place=installed" => (true, false),
+        "place=image" => (false, false),
+        "place=mirror" => (false, true),
+        "place=stored" => (false, false),
         _ => return Err(shape()),
     };
     let (may_run, net_wider) = match *runs {
@@ -457,6 +514,7 @@ fn offer(name: &str, text: &str) -> Result<Offer, String> {
         manifest,
         sha,
         installed,
+        mirrored,
         may_run,
         net_wider,
     })

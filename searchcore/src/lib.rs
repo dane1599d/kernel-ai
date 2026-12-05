@@ -65,8 +65,8 @@ mod tests;
 
 pub use leased::{Lease, Leased};
 pub use search::{
-    BATCH_FILES, CAP_SLACK, COMPACT_AT, CUT_RECONCILE_NS, IDLE_NS, MAX_INDEX, MAX_TRIES, Opened,
-    Search, Walked,
+    BATCH_FILES, BATCH_TEXT, CAP_SLACK, COMPACT_AT, CUT_RECONCILE_NS, IDLE_NS, MAX_INDEX,
+    MAX_TRIES, Opened, REWRITE_BATCH, Search, Walked,
 };
 
 use alloc::boxed::Box;
@@ -133,6 +133,11 @@ pub trait Store {
     fn truncate(&mut self, len: usize) -> Result<(), String>;
     /// Appends `bytes` in one transaction: all of them land, or none.
     fn append(&mut self, bytes: &[u8]) -> Result<(), String>;
+    /// A pause the walk makes after a batch it committed when another may
+    /// follow at once, so a caller whose own action waits on `fs` (it asks
+    /// again every [`fsproto::busy::WAIT_MS`]) finds the volume free and gets in
+    /// between two of them, not only after the whole walk. Nothing by default.
+    fn gap(&mut self) {}
     /// Replaces the whole file with `bytes`: a rebuild.
     fn replace(&mut self, bytes: &[u8]) -> Result<(), String>;
 }
