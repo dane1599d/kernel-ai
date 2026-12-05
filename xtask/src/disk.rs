@@ -401,21 +401,21 @@ mod tests {
     #[test]
     fn memory_grows_with_the_model_and_the_engine() {
         // The engine's 608 MiB (two KV slots of 2,048 f16 positions, S02-2) is
-        // in the kernel's reserve, held twice with the other services' (1,481
+        // in the kernel's reserve, held twice with the other services' (1,641
         // MiB), on top of the model and the boot's base. Qwen3-4B takes a guest
-        // of 4,416 MiB (4,160 before 2026-12-01, which its boot refused),
-        // Qwen3-0.6B one of 2,624 MiB.
+        // of 4,544 MiB (4,416 before `index` joined the system plan, 4,160
+        // before 2026-12-01, which its boot refused), Qwen3-0.6B one of 2,816.
         assert_eq!(kabi::model::ENGINE_PAGES * 4096 / MIB, 608);
-        assert_eq!(windows_disk("D:/m.gguf", 2_497_281_120).memory_mib(), 4416);
+        assert_eq!(windows_disk("D:/m.gguf", 2_497_281_120).memory_mib(), 4544);
         assert_eq!(
             windows_disk("D:/m.gguf", 639_446_688).memory_mib(),
-            512 + 2112
+            512 + 2304
         );
         assert_eq!(
             windows_disk("D:/m.gguf", 3 * MIB + 777).memory_mib(),
-            512 + 1536
+            512 + 1664
         );
-        assert_eq!(windows_disk("D:/m.gguf", 1).memory_mib(), 512 + 1536);
+        assert_eq!(windows_disk("D:/m.gguf", 1).memory_mib(), 512 + 1664);
     }
 
     #[test]
