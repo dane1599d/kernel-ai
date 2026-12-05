@@ -75,6 +75,8 @@ mod paint_tests;
 #[cfg(test)]
 mod pane_tests;
 #[cfg(test)]
+mod start_agents_tests;
+#[cfg(test)]
 mod start_tests;
 
 #[cfg(test)]

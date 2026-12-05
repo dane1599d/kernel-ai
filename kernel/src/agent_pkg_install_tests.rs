@@ -4,7 +4,8 @@
 //! `pkg` and drops what it was waiting on.
 //!
 //! The plan is `fs`, `pkg` on the test image's repository (which offers
-//! `agentask`, `xtask`'s `pkgrepo::agents`), llm, `cc`, `desktop`, the shell
+//! `agentask`, `xtask`'s `pkgrepo::agents`), llm, `cc`, `desktop` with its
+//! route to `pkg` for Start's catalogue, the shell
 //! with routes to `desktop` and `pkg`, the Terminal's window, the agent's
 //! line (`agent=pkg`), and `build-3`, the process its effect stops, so the
 //! shell finds it and asks. In order:
@@ -17,6 +18,8 @@
 //! 4. Typed again, `y` installs it as badge 6, not 5 again; its effect asks.
 //! 5. `remove agentask` stops it, and drops its ask.
 //! 6. `undo` brings the same package back as badge 7, and it runs.
+//! 7. Its ask is denied on the card. Start's All apps lists it under Agents,
+//!    and Enter on its row (P4d-2) sends `remove agentask`, which stops it.
 //!
 //! The badges are in the shell's audit lines (xtask's case). Each drop is
 //! proved from the shell (r252): its `log` holds one more of agentask's asks
@@ -36,6 +39,16 @@ use alloc::format;
 use alloc::string::String;
 
 const CASE: &str = "agent-pkg-install";
+/// `desktop` as `agent_desk_tests::DESK`, with Start's route to `pkg`.
+const DESK: &str =
+    "desktop caps=display+input+serve+ask uses=pkg pages=8192 stack_pages=512 burst_ms=10000";
+/// Down, pressed and let go: past every row of All apps to the last, the
+/// one agent's.
+const DOWN: [u8; 4] = [0xE0, 0x50, 0xE0, 0xD0];
+const DOWNS: usize = 12;
+const ENTER: [u8; 2] = [0x1C, 0x9C];
+/// Time for `desktop` to take each key in.
+const STEP_MS: u64 = 400;
 /// The agent's plan line, agent-pkg-run's: a package's comphost, its badge
 /// given at run. comphost's agent mode needs both routes, `llm` and the
 /// shell, whether or not the agent prompts; the burst covers its compile of
@@ -71,7 +84,7 @@ pub fn plan() -> String {
         kabi::plan::system::PKG,
         crate::llm::plan_line(),
         kabi::plan::CC,
-        crate::agent_desk_tests::DESK,
+        DESK,
         kabi::plan::with_updated(kabi::plan::SHELL_DESK_BUILD, kabi::plan::ON_DEMAND),
         crate::quota_tests::APPS,
     )
@@ -240,5 +253,27 @@ pub fn check() -> Result<(), &'static str> {
     log!(
         "{CASE}: a Deny installed nothing; an Allow ran {NAME}, undo took it back; another Allow ran it again, remove stopped it, and undo brought it back"
     );
+    removed_from_start()
+}
+
+/// Step 7: agentask's ask denied, Start's All apps opened from the pane's
+/// `apps` line, and Enter on the last row, agentask's under Agents, which
+/// sends `remove agentask` as typed: it stops.
+fn removed_from_start() -> Result<(), &'static str> {
+    card(ROW)?;
+    answer(&NO)?;
+    type_keys(&crate::catalog_tests::CTRL_SPACE);
+    threads::sleep_ms(SETTLE_MS);
+    type_text("apps\n");
+    threads::sleep_ms(STEP_MS * 3);
+    for _ in 0..DOWNS {
+        type_keys(&DOWN);
+        threads::sleep_ms(STEP_MS);
+    }
+    type_keys(&ENTER);
+    if !until(UP_MS, || !running(NAME)) {
+        return Err("agent-pkg-install: Start's Agents row did not remove the agent");
+    }
+    log!("{CASE}: Start's Agents row removed {NAME}, and it stopped");
     Ok(())
 }

@@ -7,13 +7,16 @@
 //!   name starts with the text, else on Ask Kai: "notes" then Enter opens
 //!   Notes, a question then Enter asks Kai.
 //! - All apps, by the `apps` line, "All apps ›" or the taskbar's "more":
-//!   the Apps sheet's rows, in its order, with its keys ([`Sheet`]).
+//!   the Apps sheet's rows, in its order, with its keys ([`Sheet`]), then
+//!   the agents under their own heading, Agents.
 //!
 //! Rows are the catalog's data. Only typed text is ever sent to the model,
-//! as Ask Kai; an app row sends `open <name>` or `install <name>`, which the
-//! shell carries out without the model.
+//! as Ask Kai; an app row sends `open <name>` or `install <name>`, and an
+//! agent's `install <name>` or, installed, `remove <name>`, which the shell
+//! carries out without the model, as the same lines typed. An agent is
+//! never pinned.
 
-use crate::catalog::{App, Sheet, Source};
+use crate::catalog::{App, Sheet};
 use crate::keymap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -59,6 +62,8 @@ pub enum Pick {
     Open(String),
     /// `install <name>`: an offered one.
     Install(String),
+    /// `remove <name>`: an installed agent.
+    Remove(String),
     /// The typed text, to Kai: the panel queues it and the pane opens.
     Ask(String),
     /// Esc: Start closes.
@@ -161,7 +166,7 @@ impl Start {
         self.apps()
             .iter()
             .enumerate()
-            .filter(|(_, a)| matches!(a.source, Source::Installed | Source::BuiltIn))
+            .filter(|(_, a)| a.on_machine() && !a.is_agent())
             .map(|(i, _)| i)
             .take(PINNED)
             .collect()
@@ -269,6 +274,7 @@ impl Start {
                 let pick = pick.map(|p| match p {
                     crate::catalog::Pick::Open(name) => Pick::Open(name),
                     crate::catalog::Pick::Install(name) => Pick::Install(name),
+                    crate::catalog::Pick::Remove(name) => Pick::Remove(name),
                     crate::catalog::Pick::Close => Pick::Close,
                 });
                 return (changed, pick);
@@ -300,18 +306,21 @@ impl Start {
     }
 }
 
-/// What an app row opens: `open` for one on the machine, `install` for an
-/// offer.
+/// What a row asks for: `open` for an app on the machine, `remove` for an
+/// installed agent, `install` for an offer ([`App::pick`]).
 pub fn open(app: &App) -> Pick {
-    match app.source {
-        Source::Installed | Source::BuiltIn => Pick::Open(app.name.clone()),
-        _ => Pick::Install(app.name.clone()),
+    match app.pick() {
+        crate::catalog::Pick::Open(name) => Pick::Open(name),
+        crate::catalog::Pick::Install(name) => Pick::Install(name),
+        crate::catalog::Pick::Remove(name) => Pick::Remove(name),
+        crate::catalog::Pick::Close => Pick::Close,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::Source;
     use crate::catalog::tests::app;
     use crate::desk::usage;
 
