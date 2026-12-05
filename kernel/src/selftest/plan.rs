@@ -21,6 +21,8 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::CPrompt
             | SelfTest::CBuild
             | SelfTest::AgentPkgRun
+            | SelfTest::AgentNetBudget
+            | SelfTest::AgentNetWide
             | SelfTest::AppBuild { .. }
             | SelfTest::Scripts
             | SelfTest::Act(_)
@@ -229,6 +231,8 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::DeskCatalog
             | SelfTest::CBuild
             | SelfTest::AgentPkgRun
+            | SelfTest::AgentNetBudget
+            | SelfTest::AgentNetWide
             | SelfTest::AppBuild { .. }
             | SelfTest::AppEditorBuild
     ) {
