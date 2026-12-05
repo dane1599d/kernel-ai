@@ -57,15 +57,19 @@ fn a_search_runs_unasked_and_shows_each_file_with_its_words() {
 }
 
 #[test]
-fn last_week_is_the_clocks_and_a_folder_is_under_home() {
+fn last_week_is_the_wall_clocks_and_a_folder_is_under_home() {
     let (host, mut shell) = with_calls(vec![search(
         r#""query":"invoices","since":"last week","folder":"notes""#,
     )]);
-    host.clock.set(30 * DAY_NS);
+    // r269: a file's indexed time is wall time; the boot clock, far behind
+    // it, must not be what "last week" counts back from.
+    host.clock.set(DAY_NS);
+    let wall_s = 20_000 * DAY_NS / 1_000_000_000;
+    host.wall_clock.set(Some(wall_s));
     let reply = shell.eval("search my notes folder for invoices from last week");
     assert!(reply.ok, "{reply:?}");
     let request = asked(&host);
-    let now = host.clock.get();
+    let now = wall_s * 1_000_000_000;
     let since = request.since_ns.expect("since");
     assert!(
         since <= now - 7 * DAY_NS && since + DAY_NS > now - 7 * DAY_NS,
@@ -76,7 +80,7 @@ fn last_week_is_the_clocks_and_a_folder_is_under_home() {
 
 #[test]
 fn a_since_or_folder_it_does_not_take_sends_nothing() {
-    let now = 100 * DAY_NS;
+    let now = Some(100 * DAY_NS);
     for (since, folder) in [
         ("next week", ""),
         ("last 3 days", ""),
@@ -254,4 +258,94 @@ fn hits_are_shown_under_home_and_an_unchecked_reply_says_so() {
     let checked = Reply::Hits(vec![hit("notes/a.txt")]).encode();
     let shown = searchrows::shown(&*host, "lisbon", &checked).unwrap();
     assert!(!shown.contains("stopped"), "{shown}");
+}
+
+/// r269: with no date, a `since` is refused plainly and nothing is asked; a
+/// search without one still runs.
+#[test]
+fn with_no_date_since_is_refused_plainly() {
+    assert_eq!(
+        searchrows::request("tax", "last week", "", None),
+        Err(String::from(searchrows::NO_DATE))
+    );
+    assert!(searchrows::request("tax", "", "", None).is_ok());
+    let (host, mut shell) = with_calls(vec![search(r#""query":"tax","since":"today""#)]);
+    host.clock.set(30 * DAY_NS);
+    let reply = shell.eval("find my tax notes from today");
+    assert!(!reply.ok, "{reply:?}");
+    assert!(reply.text.contains("today's date"), "{reply:?}");
+    assert!(host.search_asked.borrow().is_empty());
+}
+
+/// r269 item 1: every file row stays in the shell, `search_files` too: the
+/// child has no route to `index` and no home `Dir`, and would answer that
+/// search is not running.
+#[test]
+fn a_script_that_searches_runs_in_the_shell_not_a_child() {
+    let host = FakeHost::new();
+    let dyn_host: Rc<dyn Host> = host.clone();
+    for script in ["show(search_files(\"tax\"));", "show(fs_list(\"\"));"] {
+        let answer = Answer {
+            summary: String::new(),
+            script: String::from(script),
+        };
+        let checked = crate::script::check_against(
+            &answer,
+            &dyn_host,
+            &DEFAULT_CONFIG,
+            &agentabi::SCRIPT_CALLS,
+        )
+        .unwrap();
+        assert!(!crate::apart::may_run_apart(&checked), "{script}");
+    }
+}
+
+/// r269 item 3: a folder given without `since` stays the folder, as the
+/// model calls it and as a C app does with `since` NULL (`ccserve` leaves a
+/// NULL optional out of the call).
+#[test]
+fn a_folder_without_since_is_the_folder() {
+    let (host, mut shell) = with_calls(vec![search(r#""query":"invoices","folder":"notes""#)]);
+    let reply = shell.eval("search my notes folder for invoices");
+    assert!(reply.ok, "{reply:?}");
+    let request = asked(&host);
+    assert_eq!(request.since_ns, None);
+    assert_eq!(request.folder.as_deref(), Some("/home/user/notes"));
+
+    let host = FakeHost::new();
+    let mut shell = super::shell(&host);
+    shell.entry_begin("search_files(\"invoices\", NULL, \"notes\", out, 4096);");
+    let call = llmproto::act::parse(
+        r#"{"name":"search_files","arguments":{"query":"invoices","folder":"notes"}}"#,
+    )
+    .unwrap();
+    let found = shell.entry_call(&call);
+    assert!(
+        matches!(found.value, Some(Ok(_))),
+        "{:?} {:?}",
+        found.value,
+        found.reply
+    );
+    let request = asked(&host);
+    assert_eq!(request.since_ns, None);
+    assert_eq!(request.folder.as_deref(), Some("/home/user/notes"));
+    shell.entry_end(true);
+}
+
+/// r269 items 6 and 7: a keyword-only answer says search by meaning was not
+/// available, whatever held the embedder back; a query that is not plain
+/// letters is refused plainly and nothing is asked.
+#[test]
+fn keyword_only_and_non_ascii_say_so_plainly() {
+    let (host, mut shell) = with_calls(vec![search(r#""query":"lighthouse""#)]);
+    host.files
+        .borrow_mut()
+        .insert("notes/a.txt".into(), "the lighthouse".into());
+    let reply = shell.eval("find my notes about the lighthouse");
+    assert!(
+        reply.text.contains("search by meaning was not available"),
+        "{reply:?}"
+    );
+    let refused = searchrows::request("café", "", "", None).unwrap_err();
+    assert!(refused.contains("plain letters only"), "{refused}");
 }

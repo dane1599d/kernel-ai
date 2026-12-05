@@ -18,6 +18,10 @@ impl Host for Stub {
     fn interrupted(&self) -> bool {
         self.0.interrupted()
     }
+    /// The real date, so a trial refuses a `since` the real run would.
+    fn unix_seconds(&self) -> Option<u64> {
+        self.0.unix_seconds()
+    }
     fn heap_bytes(&self) -> u64 {
         self.0.heap_bytes()
     }

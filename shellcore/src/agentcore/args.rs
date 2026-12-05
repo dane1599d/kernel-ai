@@ -32,14 +32,27 @@ pub(crate) fn arguments(row: &'static Action, call: &Call) -> Result<Arguments, 
         values: Vec::new(),
         rhai: Vec::new(),
     };
-    for arg in row.args {
+    let given = |name: &str| call.arguments.get(name).filter(|v| !v.is_null());
+    for (n, arg) in row.args.iter().enumerate() {
         // An optional argument left out, or given as null, is a shorter call.
-        let given = call.arguments.get(arg.name).filter(|v| !v.is_null());
-        let Some(value) = given else {
-            if matches!(arg.ty, ArgType::Opt(_)) {
-                continue;
+        // A text one left out before a later one that is given is an empty
+        // literal in its place in the one-line call (r269), so the later one
+        // never lands in its slot; rows read by name (`values`) see it left
+        // out, as before.
+        let Some(value) = given(arg.name) else {
+            let ArgType::Opt(inner) = &arg.ty else {
+                return Err(format!("{} needs its {} argument", row.name, arg.name));
+            };
+            let later = row.args[n + 1..].iter().any(|l| given(l.name).is_some());
+            if later
+                && matches!(
+                    **inner,
+                    ArgType::Text { .. } | ArgType::Enum(_) | ArgType::Path | ArgType::Host
+                )
+            {
+                args.rhai.push(String::from("\"\""));
             }
-            return Err(format!("{} needs its {} argument", row.name, arg.name));
+            continue;
         };
         let (text, rhai) = literal(&arg.ty, value)
             .ok_or_else(|| format!("{} is not a valid {}", value, arg.name))?;

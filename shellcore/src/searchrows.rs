@@ -2,7 +2,8 @@
 //! something, found by the `search` service's index.
 //!
 //! - **The request.** `since` is one of `agentabi::SINCE`, resolved from the
-//!   clock by `semindex::since`, never the model's arithmetic; `folder` is a
+//!   wall clock by `semindex::since`, never the model's arithmetic, since a
+//!   file's indexed time is wall time; with no date, `since` is refused; `folder` is a
 //!   path under `/home/user`. At most [`LIMIT`] results.
 //! - **The caller's own folder.** The shell's host sends its home folder's
 //!   `Dir` with the query, so search ranks and returns only what the shell may
@@ -25,12 +26,29 @@ pub const SNIPPET: usize = 160;
 /// What a search answers when the service is not there.
 pub const NOT_RUNNING: &str = "search is not running";
 
+/// What a `since` is answered when the computer has no date.
+pub const NO_DATE: &str = "since needs today's date, and this computer has none: search without it";
+
 /// The `search 1` request for `query`, `since` (one of `agentabi::SINCE`, or
-/// empty) and `folder` (under `/home/user`, or empty), at clock time `now_ns`.
-pub fn request(query: &str, since: &str, folder: &str, now_ns: u64) -> Result<String, String> {
+/// empty) and `folder` (under `/home/user`, or empty), at wall-clock time
+/// `wall_ns` (nanoseconds since 1970), `None` where there is no date.
+pub fn request(
+    query: &str,
+    since: &str,
+    folder: &str,
+    wall_ns: Option<u64>,
+) -> Result<String, String> {
+    if !query.is_ascii() {
+        return Err(String::from(
+            "search takes plain letters only (ASCII): write the query without accents or symbols",
+        ));
+    }
     let since_ns = match since.trim() {
         "" => None,
-        words if agentabi::SINCE.contains(&words) => semindex::since::resolve(words, now_ns),
+        words if agentabi::SINCE.contains(&words) => {
+            let now = wall_ns.ok_or_else(|| String::from(NO_DATE))?;
+            semindex::since::resolve(words, now)
+        }
         words => {
             return Err(format!(
                 "since is {}, not {words:?}",
@@ -81,7 +99,7 @@ pub fn shown(host: &dyn Host, query: &str, reply: &str) -> Result<String, String
         return Ok(out);
     }
     if keyword {
-        out.push_str("(found by keyword: no embedder)\n");
+        out.push_str("(search by meaning was not available: found by keyword)\n");
     }
     if unchecked {
         out.push_str("(search stopped before checking every result: more may match)\n");
@@ -127,7 +145,8 @@ fn snippet(host: &dyn Host, hit: &Hit) -> Option<String> {
 /// `search_files` as a script calls it: the request, the service's answer
 /// through `host`, and what the script gets.
 pub fn search(host: &dyn Host, query: &str, since: &str, folder: &str) -> Result<String, String> {
-    let request = request(query, since, folder, host.now_ns())?;
+    let wall_ns = host.unix_seconds().map(|s| s.saturating_mul(1_000_000_000));
+    let request = request(query, since, folder, wall_ns)?;
     let reply = host.search_files(&request)?;
     shown(host, query, &reply)
 }
