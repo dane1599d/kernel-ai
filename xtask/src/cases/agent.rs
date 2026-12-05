@@ -550,6 +550,30 @@ pub(super) const CASES: &[TestCase] = &[
         min_timeout: Some(Duration::from_secs(300)),
         ..case("goal-checkin", "test=goal-checkin")
     },
+    // G3: a goal waits for the person's answer to its question
+    // (`kernel/src/goal_tests.rs`, `answer`). Kai's `goal_answer` asks on a card
+    // with the exact words, and a no leaves the goal waiting; the person's own
+    // line answers with no card, the planner is given the answer, and the goal
+    // ends. The goal is never parked as paused.
+    TestCase {
+        expect: &[
+            "up; goals agent",
+            "goal-answer: y on the card set the goal",
+            "is waiting for you: Which folder holds the reports?",
+            "desktop: the panel shows the agents: goals waiting",
+            "goal-answer: goal 1 waits for the person's answer",
+            "goal-answer: Kai's goal_answer asks on the card with the exact words",
+            "goal-answer: a no leaves goal 1 waiting",
+            "goal-answer: the person's own line answered \"ok Done: goal 1 has your answer",
+            "goals: goal 1 done",
+            "goal-answer: the answer went to the planner and the goal ended",
+        ],
+        forbid: ANSWER_FORBID,
+        data: Some(DATA),
+        memory_mib: Some(KEEP_RUNNING_MIB),
+        min_timeout: Some(Duration::from_secs(300)),
+        ..case("goal-answer", "test=goal-answer")
+    },
     // G2: resume after a stop (`kernel/src/goal_tests.rs`, `set`). Goal 1, set
     // for one step, stops on its steps; its resume asks with its own first
     // budget, and y runs one goal_extend, so it takes exactly one step more (its
@@ -735,6 +759,24 @@ const GOAL_FORBID: &[&str] = &[
     "goals: the shell's queue:",
     "not planned:",
     "goals: report ",
+];
+
+/// [`GOAL_FORBID`] but for the person's no, which this case gives to a card, and
+/// with the question's telling to the shell, which must not fail.
+const ANSWER_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    super::ROOM_WARNING,
+    "goals: goal 1 paused",
+    "goals: goal 1 failed",
+    "goals: the shell's queue:",
+    "not planned:",
+    "goals: report ",
+    "question was not told",
+    "not answered:",
 ];
 
 /// [`super::FORBID`], and the boot outgrowing what `kabi::model::guest_mib`

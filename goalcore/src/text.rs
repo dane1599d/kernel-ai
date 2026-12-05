@@ -32,7 +32,7 @@
 //! reads writes back byte for byte.
 
 use crate::goal::{
-    Ask, AskKind, Budget, Goal, Posted, Proposal, Scope, State, StepLog, StepStatus, Tier,
+    Answer, Ask, AskKind, Budget, Goal, Posted, Proposal, Scope, State, StepLog, StepStatus, Tier,
 };
 use crate::goals::Goals;
 use crate::valid;
@@ -144,6 +144,9 @@ fn write_goal(out: &mut String, g: &Goal) {
         u8::from(p.behind_checked),
         u8::from(p.wont_finish)
     );
+    if let Some(answer) = &g.answer {
+        let _ = writeln!(out, "answer\t{}\t{}", answer.question, answer.text);
+    }
     if let Some(ask) = &g.waiting {
         let _ = write!(out, "waiting\t{}\t{}", kind_word(ask.kind), ask.why);
         if let Some(p) = &ask.proposal {
@@ -411,6 +414,16 @@ impl<'a> Reader<'a> {
             behind_checked: self.flag(posted[1])?,
             wont_finish: self.flag(posted[2])?,
         };
+        let answer = match self.key() {
+            Some("answer") => {
+                let f = self.take("answer", 2, 2)?;
+                Some(Answer {
+                    question: self.words(f[0], false)?,
+                    text: self.words(f[1], false)?,
+                })
+            }
+            _ => None,
+        };
         let waiting = match self.key() {
             Some("waiting") => Some(self.waiting()?),
             _ => None,
@@ -453,6 +466,7 @@ impl<'a> Reader<'a> {
             tokens_spent,
             met,
             waiting,
+            answer,
             flight,
             posted,
             log,

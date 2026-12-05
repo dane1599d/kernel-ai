@@ -218,6 +218,31 @@ mod tests {
         assert_eq!(set.arguments["by"], "1m");
     }
 
+    /// `goal-answer`: the planner asks until its line carries the person's
+    /// answer, then says the goal is done; Kai's line answers goal 1.
+    #[test]
+    fn the_answer_goals_planner_asks_until_it_is_answered() {
+        let plan = |line: &str| {
+            let request = json!({"messages": [
+                {"role": "system", "content": "pack"},
+                {"role": "system", "content": llmproto::pack::MODE_ACT},
+                {"role": "user", "content": format!("Request: {line}")},
+            ]});
+            llmproto::act::parse(&act(&request)).unwrap().name
+        };
+        let asked = "goal: move the reports in notes/q3 into folders\ndone: nothing yet";
+        assert_eq!(plan(asked), "clarify");
+        let answered = format!(
+            "{asked}\nyou asked: Which folder holds the reports?\nthe person answered: the reports are in notes/q3"
+        );
+        assert_eq!(plan(&answered), "say");
+        let answer = ACTS
+            .iter()
+            .find(|(line, _)| *line == super::super::acts::ANSWER_LINE);
+        let answer = llmproto::act::parse(answer.unwrap().1).unwrap();
+        assert_eq!(answer.name, "goal_answer");
+    }
+
     #[test]
     fn every_canned_call_is_a_call() {
         let convo = CONVO.iter().map(|(_, line, call)| (*line, *call));

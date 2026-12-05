@@ -182,6 +182,16 @@ impl Shell {
             self.next_id += 1;
             return self.tuner.command(self.host.as_ref(), &input[4..], id);
         }
+        // The person's own answer to a goal's question (`goalanswer`).
+        if let Some(rest) = input.strip_prefix("goal_answer ")
+            && !self.scope.contains("goal_answer")
+            && rest
+                .split(' ')
+                .next()
+                .is_some_and(|goal| goal.parse::<u64>().is_ok())
+        {
+            return self.goal_answer_typed(rest);
+        }
         if let Some(request) = input.strip_prefix('?') {
             return self.ask_for_script(request.trim());
         }

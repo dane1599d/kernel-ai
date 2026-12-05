@@ -77,6 +77,8 @@ pub enum Refusal {
     NotAStep,
     /// What it waits on is a step to say yes or no to, not a question.
     NotAQuestion,
+    /// The answer has no words.
+    EmptyAnswer,
     /// Only a goal the planner finished has a "met" to record.
     NotDone(State),
     /// [`crate::MAX_ACTIVE`] goals are active: pause or finish one first.
@@ -124,6 +126,7 @@ impl Refusal {
             ),
             Self::NotAStep => String::from("the goal asks a question; answer it"),
             Self::NotAQuestion => String::from("the goal waits for a yes or no to a step"),
+            Self::EmptyAnswer => String::from("the answer has no words"),
             Self::NotDone(state) => format!("the goal is {}, not done", state.word()),
             Self::NoSuchGoal(id) => format!("there is no goal #{id}"),
             Self::BadSpec(why) => why.clone(),
@@ -197,6 +200,7 @@ impl Goal {
             tokens_spent: 0,
             met: None,
             waiting: None,
+            answer: None,
             flight: None,
             posted: Posted::default(),
             log: Vec::new(),
@@ -502,11 +506,28 @@ impl Goal {
         Ok(())
     }
 
-    /// The person answered the planner's question (the runner gives the answer to
-    /// the planner): the goal is free to plan its next step.
-    pub fn answered(&mut self) -> Result<(), Refusal> {
+    /// The person answered the planner's question: the goal is free to plan its
+    /// next step, and its line tells the planner the question and `text` (one
+    /// printable line of at most [`crate::MAX_ANSWER`] characters) until that plan
+    /// is made. An answer with no words is no answer.
+    pub fn answered(&mut self, text: &str) -> Result<(), Refusal> {
+        let words = crate::answer_words(text);
         match (&self.state, &self.waiting) {
-            (State::Waiting, Some(Ask { proposal: None, .. })) => {
+            (State::Waiting, Some(Ask { proposal: None, .. })) if words.is_none() => {
+                Err(Refusal::EmptyAnswer)
+            }
+            (
+                State::Waiting,
+                Some(Ask {
+                    proposal: None,
+                    why,
+                    ..
+                }),
+            ) => {
+                self.answer = Some(crate::goal::Answer {
+                    question: why.clone(),
+                    text: words.unwrap_or_default(),
+                });
                 self.waiting = None;
                 self.state = State::Active;
                 // The question's own plan is over: its "next" was said before
