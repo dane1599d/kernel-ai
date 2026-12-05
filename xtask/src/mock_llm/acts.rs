@@ -147,6 +147,11 @@ pub(super) const ACTS: &[(&str, &str)] = &[
         "create notes.txt saying hello",
         r#"{"name":"fs_create","arguments":{"path":"notes.txt","text":"hello"}}"#,
     ),
+    // `fs-busy`: a save while another caller's action is open.
+    (
+        "create busy.txt saying hello",
+        r#"{"name":"fs_create","arguments":{"path":"busy.txt","text":"hello"}}"#,
+    ),
     (
         "list my files",
         r#"{"name":"fs_list","arguments":{"path":""}}"#,

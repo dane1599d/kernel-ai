@@ -222,6 +222,16 @@ pub(super) const CASES: &[TestCase] = &[
         data: Some(VIRTIO),
         ..case("fs-act", "test=fs-act")
     },
+    // A save while another caller's `fs` action is open (the kernel's, held
+    // 1.8 s): the shell says it waited, and the save lands with no Busy shown.
+    TestCase {
+        expect: &[
+            "[shell] fs was busy with another caller's action; waited",
+            "fs-busy: a save while another caller's action was open waited for it and landed",
+        ],
+        data: Some(VIRTIO),
+        ..case("fs-busy", "test=fs-busy")
+    },
     TestCase {
         expect: &["fs-undo: undo restored the file's transaction, and undo again restored it back"],
         data: Some(VIRTIO),

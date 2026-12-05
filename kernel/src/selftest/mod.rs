@@ -25,6 +25,9 @@ pub enum ActCase {
     PkgLocal,
     Convo,
     FsAct,
+    /// `fs-busy`: a save while another caller's `fs` action is open waits
+    /// for it and lands.
+    FsBusy,
     FsUndo,
     FsTrash,
     /// `fs-undo-reboot`'s first boot, then its second (`reread`).

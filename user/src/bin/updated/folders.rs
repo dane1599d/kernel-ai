@@ -77,19 +77,13 @@ impl Folders {
     }
 }
 
-/// Another caller's open action makes a change Busy for a moment: try again
-/// for up to `BUSY_TRIES * BUSY_MS` before giving up.
-const BUSY_TRIES: u32 = 50;
-const BUSY_MS: u64 = 100;
-
+/// Another caller's open action makes a change Busy for a moment: asked again
+/// as every `fs` client does (`user::kaifs::unbusy`).
 pub(crate) fn ask(on: Handle, request: &Request) -> Result<(Reply, Option<Handle>), String> {
-    for _ in 1..BUSY_TRIES {
-        match ask_once(on, request)? {
-            (Reply::Failed(fsproto::Error::Busy), _) => sys::sleep_ms(BUSY_MS),
-            answer => return Ok(answer),
-        }
-    }
-    ask_once(on, request)
+    user::kaifs::unbusy(
+        || ask_once(on, request),
+        |(reply, _)| fsproto::busy::is_busy(reply),
+    )
 }
 
 /// Tries before a `Dir` with no server counts as none: an `fs` the supervisor
