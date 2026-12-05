@@ -208,15 +208,16 @@ struct Agent {
 /// it (after its restart, say), and asking every second would never end.
 const STOP_TRIES: u32 = 4;
 
-/// One goal's stop words, and how telling the shell went.
-#[derive(Clone, PartialEq, Eq)]
 /// A question not yet told to the shell, and how often it was tried.
 struct Asked {
     question: String,
     tries: u32,
+    /// Turns to wait before the next try, as for [`Told`].
     wait: u32,
 }
 
+/// One goal's stop words, and how telling the shell went.
+#[derive(Clone, PartialEq, Eq)]
 struct Told {
     words: String,
     taken: bool,
