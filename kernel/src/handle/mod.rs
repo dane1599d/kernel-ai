@@ -210,20 +210,35 @@ pub fn startup(caps: u64, pid: u64) -> Vec<Entry> {
 }
 
 /// FILES's startup handle: `/home/user` on the `fs` route `fs`. Its badge names
-/// the folder for `fs`, which looks it up itself (ADR 0004 §7).
-fn home_dir(fs: u64) -> Entry {
-    let mut home = Entry::new(Kind::Dir, HOME_RIGHTS | BASE, fs);
+/// the folder for `fs`, which looks it up itself (ADR 0004 §7). Only reading
+/// and listing when `read_only`: an agent's line ([`home_read_only`]).
+fn home_dir(fs: u64, read_only: bool) -> Entry {
+    let rights = match read_only {
+        true => READ_RIGHTS,
+        false => HOME_RIGHTS,
+    };
+    let mut home = Entry::new(Kind::Dir, rights | BASE, fs);
     home.badge = kabi::fs::HOME_USER;
     home
 }
 
 /// The startup `Dir`s on the `fs` route `fs` that `caps` give, in STARTUP's
 /// order: FILES's `/home/user`, then SYSTEM_STATE's `/system/state` (the order
-/// is ABI, `kabi::cap::SYSTEM_STATE`).
-pub fn fs_dirs(caps: u64, fs: u64) -> impl Iterator<Item = Entry> {
-    let files = (caps & cap::FILES != 0).then(|| home_dir(fs));
+/// is ABI, `kabi::cap::SYSTEM_STATE`). The home `Dir` only reads and lists
+/// for an agent's line with `agent`'s badge ([`home_read_only`]).
+pub fn fs_dirs(caps: u64, fs: u64, agent: Option<u64>) -> impl Iterator<Item = Entry> {
+    let files = (caps & cap::FILES != 0).then(|| home_dir(fs, home_read_only(agent)));
     let state = (caps & cap::SYSTEM_STATE != 0).then(|| state_dir(fs));
     files.into_iter().chain(state)
+}
+
+/// Whether a line running agent `agent` (its badge, from `agent=` or given at
+/// SPAWN) gets the home folder to read and list only (ADR 0013 §4): every
+/// agent's but Kai's, the shell, which acts on the person's files for them.
+/// An agent never writes there with FILES's own handle: what it changes goes
+/// through the one door, as asked.
+pub fn home_read_only(agent: Option<u64>) -> bool {
+    agent.is_some_and(|badge| badge != kabi::handle::agent::KAI)
 }
 
 /// SYSTEM_STATE's startup handle: `/system/state` on the `fs` route `fs`, which
@@ -373,7 +388,7 @@ pub fn create_with(
         .flat_map(|fs| dirs.iter().map(move |&d| folder_dir(fs, d)));
     for entry in self::startup(caps, pid)
         .into_iter()
-        .chain(fs.into_iter().flat_map(|fs| fs_dirs(caps, fs)))
+        .chain(fs.into_iter().flat_map(|fs| fs_dirs(caps, fs, agent)))
         .chain(folders)
         .chain(routes?)
     {
