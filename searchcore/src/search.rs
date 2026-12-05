@@ -20,6 +20,14 @@ use semindex::{Embedder, Header, Index, Query, Record, Refused, Scope};
 /// Most files in one batch: each batch is one kaifs transaction, and a crash loses
 /// at most one.
 pub const BATCH_FILES: usize = 16;
+/// Most bytes of file text one batch is built from. A batch holds each file's
+/// records in memory (about 18 times its text: a term is a string of its own),
+/// and the files are bounded by count and frames, not bytes: 16 files of
+/// [`semindex::index::MAX_FILE`] were a gigabyte. A file larger than this is a
+/// batch of its own.
+pub const BATCH_TEXT: u64 = 4 << 20;
+/// Bytes at which writing the index anew closes a batch and starts the next.
+pub const REWRITE_BATCH: usize = 256 << 10;
 /// How many hits a query checks through the caller's `Dir` for each result
 /// its limit takes, before it stops and says some were not checked: a long
 /// stale tail is not walked.
@@ -249,17 +257,37 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     /// Writes the index file anew from the entries it holds, closed at
     /// `generation`: the one way its mark goes back, after `fs` fell back to an
     /// earlier commit. Nothing is read or embedded again.
-    fn rewrite(&mut self, generation: u64) -> Result<(), String> {
+    pub(crate) fn rewrite(&mut self, generation: u64) -> Result<(), String> {
         let why = |why: Refused| String::from(why.why());
         let mut bytes = semindex::fresh(&self.index.header).map_err(why)?;
+        // About the size of the file it replaces, reserved once: growing it
+        // would hold the old buffer and the new together.
+        bytes.reserve(
+            self.stored
+                .min(self.read_cap.saturating_add(self.cap_slack)),
+        );
+        // Each record is cloned as it is written, and a batch closes at
+        // [`REWRITE_BATCH`] bytes: what is held beside the new file is one batch,
+        // not the index again.
         let mut batch = semindex::Batch::new();
         for entry in self.index.files() {
-            let records = entry_records(entry, &entry.path);
-            if batch.len() + records.len() >= MAX_BATCH {
-                bytes.extend(core::mem::take(&mut batch).commit(generation));
-            }
-            for record in &records {
-                batch.push(record).map_err(why)?;
+            let object = entry.object;
+            let file = Record::File {
+                object,
+                path: entry.path.clone(),
+                generation: entry.generation,
+                modified_ns: entry.modified_ns,
+                length: entry.length,
+            };
+            let chunks = entry.chunks.iter().map(|chunk| Record::Chunk {
+                object,
+                chunk: chunk.clone(),
+            });
+            for record in core::iter::once(file).chain(chunks) {
+                if batch.len() + 1 >= MAX_BATCH || batch.size() >= REWRITE_BATCH {
+                    bytes.extend(core::mem::take(&mut batch).commit(generation));
+                }
+                batch.push(&record).map_err(why)?;
             }
         }
         bytes.extend(batch.commit(generation));

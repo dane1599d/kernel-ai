@@ -2,7 +2,7 @@
 //! `Dir`.
 
 use super::*;
-use crate::{BATCH_FILES, IDLE_NS, Opened, Walked};
+use crate::{BATCH_FILES, BATCH_TEXT, IDLE_NS, Opened, Walked};
 use alloc::format;
 use alloc::vec;
 use semindex::Refused;
@@ -102,6 +102,35 @@ fn a_batch_torn_before_its_commit_is_indexed_again() {
 
 /// A crash in a later batch of a long walk: the batches before it are kept, the
 /// mark stays where the walk began, and the next walk does them all again.
+/// A batch is bounded by the text it is built from, not only by its files and
+/// frames: a few large files make several, each holding its records in memory.
+#[test]
+fn a_batch_closes_at_its_share_of_text() {
+    let mut home = Home::default();
+    let mib = 1usize << 20;
+    let files = 10;
+    let text = "word ".repeat(mib / 5);
+    for n in 0..files {
+        home.write(&format!("/home/user/big/{n}.txt"), &text);
+    }
+    let (mut search, _) = open(home, Disk::default(), Model::keyword());
+    search.walk(0).unwrap();
+    let per_batch = (BATCH_TEXT as usize / text.len()).max(1);
+    assert!(per_batch < files && per_batch < BATCH_FILES);
+    assert_eq!(search.store().appends, files.div_ceil(per_batch));
+    assert_eq!(search.index().files().count(), files);
+    // One file over the share is a batch of its own, not refused.
+    let mut home = Home::default();
+    home.write(
+        "/home/user/huge.txt",
+        &"word ".repeat(BATCH_TEXT as usize / 5),
+    );
+    home.write("/home/user/a.txt", "small");
+    let (mut search, _) = open(home, Disk::default(), Model::keyword());
+    search.walk(0).unwrap();
+    assert_eq!(search.index().files().count(), 2);
+}
+
 #[test]
 fn a_walk_cut_short_between_batches_is_done_again_from_its_start() {
     let mut home = Home::default();

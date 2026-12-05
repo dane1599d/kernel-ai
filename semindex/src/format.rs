@@ -173,6 +173,11 @@ impl Batch {
         self.frames == 0
     }
 
+    /// Bytes the batch holds so far, its frames' headers included.
+    pub fn size(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// The bytes to append at [`Opened::committed`], closed by a commit that
     /// marks `generation`.
     pub fn commit(mut self, generation: u64) -> Vec<u8> {

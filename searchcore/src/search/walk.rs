@@ -27,7 +27,7 @@
 //! vector, and the mark stays below it. Everything else the walk does, the
 //! removals of trashed, deleted and moved-out files above all, still lands.
 
-use super::{BATCH_FILES, Search, entry_records};
+use super::{BATCH_FILES, BATCH_TEXT, Search, entry_records};
 use crate::{Changed, Files, Models, Store};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -196,14 +196,20 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
         self.folders.insert(object, String::from(path));
     }
 
-    /// Adds one file's records to the batch, committing the batch first if they
-    /// would not fit.
-    fn push(&mut self, walk: &mut Walk, records: Vec<Record>) -> Result<(), String> {
+    /// Adds one file's records, `text` bytes of text behind them, to the batch,
+    /// committing the batch first if they would not fit.
+    fn push(&mut self, walk: &mut Walk, records: Vec<Record>, text: u64) -> Result<(), String> {
         if walk.pending.full(records.len()) {
-            self.commit(core::mem::take(&mut walk.pending.records), walk.since)?;
-            walk.pending = Pending::new(&self.index);
+            self.flush(walk)?;
         }
-        walk.pending.add(records);
+        walk.pending.add(records, text);
+        Ok(())
+    }
+
+    /// Commits the batch so far and starts the next.
+    fn flush(&mut self, walk: &mut Walk) -> Result<(), String> {
+        self.commit(core::mem::take(&mut walk.pending.records), walk.since)?;
+        walk.pending = Pending::new(&self.index);
         Ok(())
     }
 
@@ -212,6 +218,11 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     fn file(&mut self, row: &Changed, walk: &mut Walk) -> Result<bool, String> {
         let object = row.stat.object;
         walk.seen.insert(object);
+        // Before the file is read: what is built from it, and what the batch
+        // holds already, stay within the batch's share of text.
+        if walk.pending.over_text(row.stat.size) {
+            self.flush(walk)?;
+        }
         let records = match self.file_records(row, &walk.pending, &mut walk.done) {
             Ok(records) => {
                 self.tries.remove(&object);
@@ -239,7 +250,7 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                 }
             }
         };
-        self.push(walk, records)?;
+        self.push(walk, records, row.stat.size)?;
         Ok(true)
     }
 
@@ -301,7 +312,7 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                     continue;
                 }
             };
-            self.push(walk, records)?;
+            self.push(walk, records, row.stat.size)?;
         }
         // What the index holds under the folder and the folder does not.
         let gone: Vec<u64> = walk
@@ -312,7 +323,7 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             .collect();
         for object in gone {
             walk.done.removed += 1;
-            self.push(walk, Vec::from([Record::Remove { object }]))?;
+            self.push(walk, Vec::from([Record::Remove { object }]), 0)?;
         }
         if read_all {
             for (object, path) in folders {
@@ -342,7 +353,7 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                         .collect();
                     for object in gone {
                         walk.done.removed += 1;
-                        self.push(walk, Vec::from([Record::Remove { object }]))?;
+                        self.push(walk, Vec::from([Record::Remove { object }]), 0)?;
                     }
                 }
                 Err(_) => looked = false,
@@ -458,6 +469,8 @@ fn child(folder: &str, path: &str) -> Option<String> {
 struct Pending {
     records: Vec<Record>,
     files: usize,
+    /// Bytes of text the batch's files had.
+    text: u64,
     /// Each path's object, as the index holds them with this batch applied.
     paths: BTreeMap<String, u64>,
     /// Objects the index holds, with this batch applied.
@@ -469,6 +482,7 @@ impl Pending {
         Self {
             records: Vec::new(),
             files: 0,
+            text: 0,
             paths: index.files().map(|f| (f.path.clone(), f.object)).collect(),
             objects: index.files().map(|f| f.object).collect(),
         }
@@ -515,7 +529,13 @@ impl Pending {
         self.files > 0 && (self.files >= BATCH_FILES || self.records.len() + frames >= MAX_BATCH)
     }
 
-    fn add(&mut self, records: Vec<Record>) {
+    /// Whether a file of `size` bytes would take the batch past [`BATCH_TEXT`] of
+    /// text: one file alone is a batch however large.
+    fn over_text(&self, size: u64) -> bool {
+        self.files > 0 && self.text + size > BATCH_TEXT
+    }
+
+    fn add(&mut self, records: Vec<Record>, text: u64) {
         for record in &records {
             match record {
                 Record::File { object, path, .. } => {
@@ -532,6 +552,7 @@ impl Pending {
         }
         if !records.is_empty() {
             self.files += 1;
+            self.text += text;
         }
         self.records.extend(records);
     }
