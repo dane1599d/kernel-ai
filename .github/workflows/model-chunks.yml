@@ -1,7 +1,7 @@
 # The `kai-chunks 1` lists the `models` role signs beside each catalog model
 # (P5 tasks 6 and 9, ADR 0008 §9): `xtask/models/chunks/<sha256>.chunks`,
 # committed like the goldens. This job downloads every pinned GGUF of
-# xtask/models.json, checks its SHA-256 (.github/release/fetch_models.py), and
+# xtask/models.json (the embedders too), checks its SHA-256 (.github/release/fetch_models.py), and
 # requires each committed list to be the file's own, 2 MiB chunk by chunk
 # (`cargo xtask pkgrepo chunks`). When a list is missing or differs it writes
 # them all and uploads them as the `model-chunks` artifact to commit. The
@@ -63,6 +63,16 @@ jobs:
       - name: Otherwise, write the lists to commit
         if: steps.check.outcome == 'failure'
         run: cargo xtask pkgrepo chunks --models "$RUNNER_TEMP/kai-models" --write
+      # Printed too, so a list can be committed from the log without a
+      # download of the artifact: the new or changed files and their text.
+      - name: Print the lists to commit
+        if: steps.check.outcome == 'failure'
+        run: |
+          git status --porcelain xtask/models/chunks | while read -r _ path; do
+            echo "=== $path"
+            cat "$path"
+            echo "=== end $path"
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.check.outcome == 'failure'
         with:

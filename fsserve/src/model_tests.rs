@@ -346,3 +346,108 @@ fn a_write_into_a_sealed_blob_in_an_action_is_refused_at_once() {
     let ino = fs.lookup(ROOT, &name).unwrap().unwrap().ino;
     assert_eq!(fs.read_file(ino).unwrap(), bytes);
 }
+
+/// `embedder/<name>`, the store's name for `search`'s embedding model.
+fn embedder_name_of(bytes: &[u8]) -> String {
+    format!("embedder/{}", name_of(bytes))
+}
+
+#[test]
+fn an_embedder_is_kept_sealed_in_the_embedder_folder_and_seen_by_the_index_agent() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let (mut c, _) = Client::start(&mut disk);
+    let bytes = model((2 << 20) + 4093);
+    let name = name_of(&bytes);
+    // The folder is made by the action, which commits with the file.
+    assert_eq!(c.server.models_embedder(), 0);
+    assert_eq!(
+        import(&mut c, &embedder_name_of(&bytes), &bytes),
+        Reply::Done
+    );
+    assert!(matches!(
+        store(&mut c, ALICE, Request::Commit),
+        Reply::Committed { .. }
+    ));
+    assert_ne!(c.server.models_embedder(), 0);
+    let fs = &mut c.server.fs;
+    fs.set_volume(MODELS.into()).unwrap();
+    // Not a blob of the root: no hint, listing or removal can reach it.
+    assert!(fs.lookup(ROOT, &name).unwrap().is_none());
+    let folder = fs.lookup(ROOT, "embedder").unwrap().unwrap().ino;
+    let ino = fs.lookup(folder, &name).unwrap().unwrap().ino;
+    let mut fnv = kabi::model::Fnv1a::new();
+    fnv.update(&bytes);
+    assert_eq!(
+        fs.get_xattr(ino, FNV_ATTR).unwrap().unwrap(),
+        fnv.finish().to_le_bytes()
+    );
+    assert_eq!(fs.read_file(ino).unwrap(), bytes);
+    let sha: [u8; 32] = Sha256::digest(&bytes).into();
+    assert!(c.server.model_extents(&sha).unwrap().is_none());
+    for request in [
+        Request::SealedRemove {
+            name: embedder_name_of(&bytes),
+        },
+        Request::ModelInfo {
+            name: embedder_name_of(&bytes),
+        },
+        Request::ModelHint {
+            name: Some(embedder_name_of(&bytes)),
+        },
+    ] {
+        assert_eq!(fail(store(&mut c, ALICE, request)), Error::Invalid);
+    }
+    // The index agent reads it, by name, through its own badge.
+    let open = Request::Open {
+        path: name,
+        rights: Rights::READ.bits(),
+        how: How::Existing,
+    };
+    let reply = c.call(ALICE, MODELS_EMBEDDER, DIR_RIGHTS, open);
+    assert!(matches!(reply.0, Reply::Opened(..)), "{reply:?}");
+}
+
+#[test]
+fn a_second_embedder_goes_in_the_folder_there_already_and_a_liar_is_never_kept() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let (mut c, _) = Client::start(&mut disk);
+    let one = model(70_000);
+    let two = model(80_000);
+    for bytes in [&one, &two] {
+        assert_eq!(import(&mut c, &embedder_name_of(bytes), bytes), Reply::Done);
+        assert!(matches!(
+            store(&mut c, ALICE, Request::Commit),
+            Reply::Committed { .. }
+        ));
+    }
+    let liar = embedder_name_of(b"some other model");
+    assert_eq!(fail(import(&mut c, &liar, &one)), Error::Invalid);
+    assert_eq!(fail(store(&mut c, ALICE, Request::Commit)), Error::Invalid);
+    let fs = &mut c.server.fs;
+    fs.set_volume(MODELS.into()).unwrap();
+    let folder = fs.lookup(ROOT, "embedder").unwrap().unwrap().ino;
+    assert!(fs.lookup(folder, &name_of(&one)).unwrap().is_some());
+    assert!(fs.lookup(folder, &name_of(&two)).unwrap().is_some());
+    assert!(
+        fs.lookup(folder, &liar["embedder/".len()..])
+            .unwrap()
+            .is_none()
+    );
+    // Only a store name inside the folder: no path, no other folder.
+    assert_eq!(
+        store(&mut c, ALICE, Request::Begin { action: 2 }),
+        Reply::Done
+    );
+    for bad in [
+        "embedder/x.gguf",
+        "embedder/../x.gguf",
+        "embedder/embedder/x.gguf",
+        "other/x.gguf",
+    ] {
+        let begin = Request::SealedBegin {
+            name: bad.into(),
+            len: 10,
+        };
+        assert_eq!(fail(store(&mut c, ALICE, begin)), Error::Invalid, "{bad}");
+    }
+}

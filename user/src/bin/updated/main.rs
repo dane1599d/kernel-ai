@@ -42,6 +42,7 @@ extern crate alloc;
 
 mod disk;
 mod download;
+mod embedder;
 mod folders;
 mod models;
 mod offers;
