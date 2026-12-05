@@ -269,7 +269,24 @@ impl Shell {
     /// `pkg`'s verified manifest for agent `name`: `None` when `pkg` has no
     /// agent of that name to offer.
     pub(crate) fn offered_agent(&mut self, name: &str) -> Result<Option<Offer>, String> {
-        let text = match self.host.agent_pkg(&format!("agent-manifest {name}")) {
+        self.agent_manifest(name, &format!("agent-manifest {name}"))
+    }
+
+    /// [`Shell::offered_agent`], or its package at `sha` that the store still
+    /// holds from an earlier generation (`place=stored`): what an undo of a
+    /// remove switches back to, though no image nor catalogue offers it now.
+    pub(crate) fn offered_agent_at(
+        &mut self,
+        name: &str,
+        sha: &[u8; 32],
+    ) -> Result<Option<Offer>, String> {
+        let ask = format!("agent-manifest {name} sha256={}", hex(sha));
+        self.agent_manifest(name, &ask)
+    }
+
+    /// `pkg`'s answer to `ask`, agent `name`'s manifest.
+    fn agent_manifest(&mut self, name: &str, ask: &str) -> Result<Option<Offer>, String> {
+        let text = match self.host.agent_pkg(ask) {
             Ok(Ok(text)) => text,
             // Not an agent: P1's packages say what it is. Any other refusal
             // is pkg's to tell, never hidden behind P1's (r242).
@@ -462,8 +479,8 @@ fn rows(manifest: &Manifest) -> (usize, usize) {
     (held, groups.count())
 }
 
-/// `ok <name> sha256=<hex> place=<installed|image|mirror> may-run=<yes|no|net>` and the
-/// manifest after it, every word checked.
+/// `ok <name> sha256=<hex> place=<installed|image|mirror|stored>
+/// may-run=<yes|no|net>` and the manifest after it, every word checked.
 fn offer(name: &str, text: &str) -> Result<Offer, String> {
     let shape = || format!("pkg's manifest answer for {name} is out of shape");
     let (head, manifest) = text.split_once('\n').ok_or_else(shape)?;
@@ -479,6 +496,7 @@ fn offer(name: &str, text: &str) -> Result<Offer, String> {
         "place=installed" => (true, false),
         "place=image" => (false, false),
         "place=mirror" => (false, true),
+        "place=stored" => (false, false),
         _ => return Err(shape()),
     };
     let (may_run, net_wider) = match *runs {

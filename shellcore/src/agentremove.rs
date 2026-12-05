@@ -504,8 +504,9 @@ impl Shell {
         to: u64,
     ) -> Result<String, Refused> {
         let failed = |why: String| Refused::Failed(why);
+        // The package the remove left in the store, else an offer of it.
         let offer = self
-            .offered_agent(name)
+            .offered_agent_at(name, sha)
             .map_err(failed)?
             .ok_or_else(|| Refused::Kept(format!("{name} is no longer offered")))?;
         // Asking again finds the same: kept, not failed.

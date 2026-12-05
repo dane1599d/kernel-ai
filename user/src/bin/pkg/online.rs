@@ -107,7 +107,12 @@ pub(crate) fn run(vol: &mut FsVolume<Calls>, step: &str, args: &str) -> Result<S
     let clock = || sys::time_ns();
     let mut source = Online::new(Hosts::mock(), connect, &clock, REQUEST_NS);
     if step == "online-agent" {
-        return agents(vol, &mut source, time.0);
+        let listed = agents(vol, &mut source, time.0);
+        // The listing is all it reaches: then `pkg` holds no way to the
+        // repository, Ok or not.
+        drop(source);
+        let _ = sys::handle_close(dest);
+        return listed;
     }
     install_from(
         vol,
@@ -137,7 +142,7 @@ fn agents(
         println!("pkg: {what}'s {path} is refused: {why}");
     }
     KNOWN.lock().1 = listing.indexes.clone();
-    let offered = agent_mirror::pin(source, &listing.agents, what);
+    let offered = agent_mirror::pin(source, &listing.agents, listing.expires, what);
     Ok(format!(
         "{what} lists {} packages and offers {offered} of its {} agents, in {} requests",
         listing.entries.len(),

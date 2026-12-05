@@ -46,6 +46,7 @@ fn pinned(repo: &Repository, max: u64) -> (Result<Offer, String>, usize) {
         index,
         entry,
         bytes,
+        expires: listed.expires,
     });
     (got, mirror.requests)
 }
@@ -149,4 +150,53 @@ fn offers_are_capped_by_count_and_bytes_and_one_a_name() {
     assert!(small.hold(named(0)).unwrap_err().contains("agent0"));
     assert!(small.hold(named(1)).unwrap_err().contains("past"));
     assert_eq!(small.indexes().len(), 1);
+}
+
+/// The listing's offers expire with the first of the metadata it was
+/// verified under to expire: the timestamp's, ADR 0008's seven days.
+#[test]
+fn a_listing_expires_with_its_first_metadata_to_expire() {
+    let (repo, _) = repo();
+    let port = serve(&repo);
+    let mut vol = device(&repo);
+    let listed = listing(&mut vol, port, NOW).0.unwrap();
+    let week = kaipkg::sign::ADR_0008.timestamp * 86_400;
+    assert_eq!(listed.expires, NOW.0 + week);
+}
+
+/// Whether there is room is asked from the signed name and length alone:
+/// with none, the agent is refused and nothing of it is fetched.
+#[test]
+fn room_for_an_offer_is_judged_from_its_signed_length() {
+    let (repo, _) = repo();
+    let port = serve(&repo);
+    let mut vol = device(&repo);
+    let listed = listing(&mut vol, port, NOW).0.unwrap();
+    let [target] = listed.agents.as_slice() else {
+        panic!("one agent listed");
+    };
+    let name = kaipkg::index::Index::parse(target).unwrap().name;
+    assert!(
+        Offers::new(target.length)
+            .room(&name, target.length)
+            .is_ok()
+    );
+    let why = Offers::new(target.length - 1)
+        .room(&name, target.length)
+        .unwrap_err();
+    assert!(why.contains("past"), "{why}");
+}
+
+/// An offer goes once its listing's metadata expires, and no sooner.
+#[test]
+fn an_offer_goes_when_its_listing_expires() {
+    let (repo, _) = repo();
+    let offer = pinned(&repo, MAX).0.unwrap();
+    let expires = offer.expires;
+    let mut offers = Offers::new(MAX);
+    offers.hold(offer).unwrap();
+    assert!(offers.expire(expires - 1).is_empty());
+    assert!(offers.get("agentask").is_some());
+    assert_eq!(offers.expire(expires), ["agentask"]);
+    assert!(offers.get("agentask").is_none());
 }

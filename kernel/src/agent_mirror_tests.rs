@@ -7,8 +7,10 @@
 //! agentbad's manifest and agentflip's bytes are refused by name at the
 //! listing, and agentnet installs from the bytes held since.
 //!
+//! 0. Once the listing is done, `pkg` holds no `NetDest`: no way to the
+//!    repository is left for an install to take.
 //! 1. Neither refused agent installs: `install agentbad` and `install
-//!    agentflip` find no offer.
+//!    agentflip` find no offer, and are answered as no package of that name.
 //! 2. `install agentwide` is refused before any card: its manifest's network
 //!    is wider than its plan line's `netdest=`.
 //! 3. `install agentnet`, typed in the Terminal, asks on desktop's card, which
@@ -143,13 +145,13 @@ fn refused(line: &str, want: &str) -> Result<(), &'static str> {
     }
 }
 
-/// How many `NetDest` handles agent `name`'s one live process holds.
+/// How many `NetDest` handles `name`'s one live process holds.
 fn netdests(name: &str) -> Result<usize, &'static str> {
     let running = process::named(name);
     let [(pid, _)] = running.as_slice() else {
-        return Err("agent-mirror-install: not one agent process");
+        return Err("agent-mirror-install: not one process of that name");
     };
-    let slot = process::slot_of_pid(*pid).ok_or("agent-mirror-install: the agent has no slot")?;
+    let slot = process::slot_of_pid(*pid).ok_or("agent-mirror-install: the process has no slot")?;
     let held: Vec<()> = handle::with(slot, |h| {
         h.table
             .iter()
@@ -157,13 +159,17 @@ fn netdests(name: &str) -> Result<usize, &'static str> {
             .map(|_| ())
             .collect()
     })
-    .map_err(|_| "agent-mirror-install: the agent has no handle table")?;
+    .map_err(|_| "agent-mirror-install: the process has no handle table")?;
     Ok(held.len())
 }
 
 pub fn check() -> Result<(), &'static str> {
     crate::pkg_tests::wait_for("case/online-agent.done")
         .map_err(|()| "agent-mirror-install: pkg did not list the online catalogue")?;
+    if netdests("pkg")? != 0 {
+        return Err("agent-mirror-install: pkg kept its NetDest after the listing");
+    }
+    log!("{CASE}: pkg holds no NetDest after the listing");
     threads::spawn("terminal", terminal::run, 0)?;
     wait(CASE, "desktop and term", || {
         claim::showing() && ask_box::alive() && running("term")
@@ -173,7 +179,7 @@ pub fn check() -> Result<(), &'static str> {
     let mut at = START;
 
     for name in ["agentbad", "agentflip"] {
-        refused(&format!("install {name}"), name)?;
+        refused(&format!("install {name}"), &format!("package named {name}"))?;
         if until(QUIET_MS, || running(name)) {
             return Err("agent-mirror-install: a refused agent runs");
         }

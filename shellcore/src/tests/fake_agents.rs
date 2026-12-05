@@ -14,7 +14,18 @@ impl FakeHost {
         if self.pkg_down.get() {
             return Err(String::from(SILENT));
         }
-        match self.agent_answer(request) {
+        // `agent-manifest <name> sha256=<hex>` with no answer of its own is
+        // answered as `agent-manifest <name>`, as pkg does for a package the
+        // store does not hold.
+        let plain = request
+            .strip_prefix("agent-manifest ")
+            .and_then(|rest| rest.split_once(" sha256="))
+            .map(|(name, _)| format!("agent-manifest {name}"));
+        let said = self
+            .agent_answer(request)
+            .or_else(|| plain.as_deref().and_then(|p| self.agent_answer(p)));
+        let request = plain.as_deref().unwrap_or(request);
+        match said {
             Some(Err(why)) if why == SILENT => Err(why),
             Some(said) => Ok(said),
             // pkg's own words for a name it has no agent of.

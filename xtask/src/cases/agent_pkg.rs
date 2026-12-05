@@ -102,6 +102,7 @@ pub const CASES: &[TestCase] = &[
             "pkg: the online catalogue's agent agentbad-1.0.0.kpkg is refused: ",
             "pkg: the online catalogue's agent agentflip-1.0.0.kpkg is refused: length or hash mismatch",
             "offers 2 of its 4 agents, in ",
+            "agent-mirror-install: pkg holds no NetDest after the listing",
             "agent-mirror-install: neither agent refused at the listing installs",
             "agent-mirror-install: agentwide's wider network is refused before any card",
             "agent-mirror-install: the card named kai.test, and its Deny installed nothing",

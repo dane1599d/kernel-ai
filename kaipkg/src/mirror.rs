@@ -164,9 +164,14 @@ pub struct Listing {
     /// Each listed package's index entry, for the catalogue (`crate::catalog`).
     pub indexes: Vec<Index>,
     /// Each agent's target, as the role lists it: never in `entries` nor
-    /// `indexes`, so no app install takes one. `pkg` fetches each once with
-    /// [`pin_agent`] and offers only what checks as an agent.
+    /// `indexes`, so no app install takes one. Only the newest version of
+    /// each name that is not yanked, the catalogue's rule
+    /// (`crate::catalog::rows`); the rest are in `refused`. `pkg` fetches
+    /// each once with [`pin_agent`] and offers only what checks as an agent.
     pub agents: Vec<TargetFile>,
+    /// The earliest expiry of the metadata the listing was verified under,
+    /// in seconds since 1970 UTC: an offer from it is not taken after.
+    pub expires: u64,
 }
 
 /// The repository's packages at `now` (seconds since 1970 UTC): its metadata
@@ -180,6 +185,7 @@ pub fn index(remote: &mut dyn Remote, cache: &mut dyn Cache, now: u64) -> Result
     let mut updater = Updater::new(remote, cache, now).map_err(tuf)?;
     updater.refresh().map_err(tuf)?;
     let mut listing = Listing::default();
+    let mut agents = Vec::new();
     // [`ROLE`]'s own entries, never TUF's search, which asks the top-level
     // `targets` first: what another role says of a package never stands in.
     for (path, found) in updater.own_targets(ROLE, "targets").map_err(tuf)? {
@@ -193,7 +199,7 @@ pub fn index(remote: &mut dyn Remote, cache: &mut dyn Cache, now: u64) -> Result
             // An agent is never an app install's (P4b): `pkg` checks it as an
             // agent from bytes it pins first.
             Ok((_, index, target)) if index.kind == crate::header::Kind::Agent.name() => {
-                listing.agents.push(target);
+                agents.push((path, index, target));
             }
             Ok((entry, index, _)) => {
                 listing.entries.push(entry);
@@ -202,7 +208,53 @@ pub fn index(remote: &mut dyn Remote, cache: &mut dyn Cache, now: u64) -> Result
             Err(why) => listing.refused.push((path, why)),
         }
     }
+    let (newest, passed) = newest(agents);
+    listing.agents = newest;
+    listing.refused.extend(passed);
+    let trusted = updater.trusted();
+    listing.expires = [
+        Some(trusted.root().expires),
+        trusted.timestamp().map(|m| m.expires),
+        trusted.snapshot().map(|m| m.expires),
+        trusted.targets("targets").map(|m| m.expires),
+        trusted.targets(ROLE).map(|m| m.expires),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(0);
     Ok(listing)
+}
+
+/// Of `found`, each agent's path, index entry and target, the newest version
+/// of each name that is not yanked, in the order listed; and each other one,
+/// by its path, with why it is not offered. Decided from the signed metadata
+/// alone, before any of their bytes is fetched.
+fn newest<T>(found: Vec<(String, Index, T)>) -> (Vec<T>, Vec<(String, String)>) {
+    let mut passed = Vec::new();
+    let mut kept: Vec<(String, Index, T)> = Vec::new();
+    for (path, index, target) in found {
+        if index.yanked {
+            passed.push((path, format!("{} {} is yanked", index.name, index.version)));
+            continue;
+        }
+        match kept.iter().position(|(_, k, _)| k.name == index.name) {
+            Some(at) if index.version > kept[at].1.version => {
+                let said = format!("{} {} is listed too", index.name, index.version);
+                let (old, _, _) = core::mem::replace(&mut kept[at], (path, index, target));
+                passed.push((old, said));
+            }
+            Some(at) => {
+                let newer = &kept[at].1;
+                passed.push((
+                    path,
+                    format!("{} {} is listed too", newer.name, newer.version),
+                ));
+            }
+            None => kept.push((path, index, target)),
+        }
+    }
+    (kept.into_iter().map(|(_, _, t)| t).collect(), passed)
 }
 
 /// Agent `target`, as [`index`] listed it under metadata verified then, fetched
@@ -268,6 +320,52 @@ pub fn cached_names(vol: &mut dyn Volume) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
     use crate::memvol::MemVolume;
+
+    fn agent(name: &str, version: &str, yanked: bool) -> (String, Index, ()) {
+        let index = Index {
+            name: name.into(),
+            version: crate::version::Version::parse(version).unwrap(),
+            kind: "agent".into(),
+            summary: String::new(),
+            licence: "MPL-2.0".into(),
+            world: None,
+            depends: Vec::new(),
+            grants: Vec::new(),
+            actions: Vec::new(),
+            effects: Vec::new(),
+            yanked,
+            sha: [0; 32],
+            size: 0,
+        };
+        (format!("{name}-{version}.kpkg"), index, ())
+    }
+
+    /// A yanked agent is passed over by name, and of a name's versions only
+    /// the newest is kept, whatever order they are listed in.
+    #[test]
+    fn only_the_newest_agent_not_yanked_is_offered() {
+        let found = alloc::vec![
+            agent("agentx", "1.0.0", false),
+            agent("agentx", "1.2.0", true),
+            agent("agentx", "1.1.0", false),
+            agent("agenty", "2.0.0", false),
+            agent("agenty", "1.0.0", false),
+        ];
+        let (kept, passed) = newest(found);
+        assert_eq!(kept.len(), 2);
+        let passed: Vec<(&str, &str)> = passed
+            .iter()
+            .map(|(p, w)| (p.as_str(), w.as_str()))
+            .collect();
+        assert_eq!(
+            passed,
+            [
+                ("agentx-1.2.0.kpkg", "agentx 1.2.0 is yanked"),
+                ("agentx-1.0.0.kpkg", "agentx 1.1.0 is listed too"),
+                ("agenty-1.0.0.kpkg", "agenty 2.0.0 is listed too"),
+            ]
+        );
+    }
 
     #[test]
     fn the_names_the_mirror_last_listed_are_read_from_its_cached_role() {

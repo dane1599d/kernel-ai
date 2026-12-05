@@ -330,3 +330,37 @@ fn a_retried_remove_ends_once_pkg_no_longer_holds_it() {
         .count();
     assert_eq!(asks, 2);
 }
+
+/// An agent installed from the online catalogue, whose offer its install
+/// took, comes back with the undo of its remove: from the package the store
+/// still holds at its sha256 (`place=stored`), with nothing fetched.
+#[test]
+fn undo_of_a_remove_brings_back_an_agent_whose_offer_was_taken() {
+    let (host, mut shell) = offered();
+    holds(&host, "mirror");
+    let asked = shell.eval("install notes-agent");
+    assert!(allow(&host, &mut shell, &asked).ok);
+    // The offer is gone: pkg no longer offers notes-agent by name alone.
+    host.agent_pkg
+        .borrow_mut()
+        .retain(|(a, _)| a != "agent-manifest notes-agent");
+    answer(&host, "agent-remove notes-agent", Ok(REMOVED));
+    assert!(shell.eval("remove notes-agent").ok);
+    let at_sha = format!("agent-manifest notes-agent sha256={}", hex(&SHA));
+    let stored = format!(
+        "notes-agent sha256={} place=stored may-run=yes\n{}",
+        hex(&SHA),
+        manifest().format()
+    );
+    answer(&host, &at_sha, Ok(&stored));
+    answer(&host, "switch-back 3 4", Ok("generation 5"));
+    answer(
+        &host,
+        "agent-run notes-agent badge=6",
+        Ok("notes-agent as p-1"),
+    );
+    let back = shell.eval("undo");
+    assert!(back.ok, "{back:?}");
+    assert!(shell.roster_mut().by_name("notes-agent").is_some());
+    assert!(at(&host, &format!("pkg {at_sha}")) < at(&host, "pkg switch-back 3 4"));
+}
