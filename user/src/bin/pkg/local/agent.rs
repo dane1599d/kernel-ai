@@ -8,17 +8,18 @@
 //!   whose index grant is its count of actions, is listed in the catalogue
 //!   ([`offer`]); the rest are refused by name.
 //! - `agent-manifest <name>`: the installed agent's, else the image's offer's,
-//!   checked manifest, `ok <name> sha256=<hex> place=<installed|image>
+//!   else the online catalogue's held one's ([`super::agent_mirror`]),
+//!   checked manifest, `ok <name> sha256=<hex> place=<installed|image|mirror>
 //!   may-run=<yes|no|net>` and the manifest's text on the lines after (`net`:
 //!   its line would run it, but not with the manifest's network). The shell
 //!   asks with it, mints a badge only for a `may-run=yes`, and installs that
 //!   sha256 and no other.
 //! - `agent-install <name> sha256=<hex> badge=<n>`: the image's package of
-//!   that SHA-256, fetched again under metadata verified now and checked,
+//!   that SHA-256, fetched again under metadata verified now, or the online
+//!   catalogue's bytes held since its listing at that SHA-256, and checked,
 //!   installed as a new generation and run under the badge; if it cannot run,
 //!   the generation is switched back. `ok <name> generation <n> from <parent>
-//!   as <label>`. Only signed packages: never a file, and never the mirror's
-//!   yet.
+//!   as <label>`. Only signed packages: never a file.
 //! - `agent-remove <name>`: an installed agent's package removed as a new
 //!   generation, and the agent withdrawn. `ok generation <n> from <parent>`.
 //!   The shell's undo is `switch-back`, then `agent-run`.

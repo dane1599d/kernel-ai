@@ -16,7 +16,8 @@
 //!
 //! - `agent-manifest`, `agent-install`, `agent-remove` and `agent-run`, from
 //!   the shell only: packaged agents from the image's signed repository
-//!   ([`agent`], P4b), and `agent-list` (P4c-1); `install-agent`, a test
+//!   ([`agent`], P4b) or the online catalogue's ([`agent_mirror`]), and
+//!   `agent-list` (P4c-1); `install-agent`, a test
 //!   boot's from a file (P3).
 //!
 //! Anything that fails is `err <why>`. Every other holder of a `uses=pkg`
