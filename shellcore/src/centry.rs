@@ -149,7 +149,10 @@ impl Shell {
                 reply.text
             ));
         }
-        self.save_log();
+        // A Commit with no answer is left for the caller to tell.
+        if let Some(why) = self.save_log_told(id) {
+            self.landing.set_unknown(why);
+        }
         (state == State::Done).then_some(id)
     }
 

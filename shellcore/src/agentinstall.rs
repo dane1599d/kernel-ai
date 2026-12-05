@@ -236,7 +236,7 @@ impl Shell {
                 }),
             }],
         });
-        self.save_log();
+        self.save_log_marking(id);
         Ok(Reply::ok(format!(
             "Installed agent {name} (badge {badge}); it runs now."
         )))

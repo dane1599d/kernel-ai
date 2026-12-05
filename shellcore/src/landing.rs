@@ -21,6 +21,9 @@ pub(crate) struct Landing {
     pub(crate) line: Option<String>,
     /// `fs` gave no answer to the last Commit: what the log write said.
     unknown: Option<String>,
+    /// The note of a line that ran ok but whose Commit got no answer, and
+    /// nothing else: for an agent's wait, which reads it as run, once.
+    unconfirmed: Option<String>,
     /// The note's own lines in the last reply, which the panel's history
     /// leaves out of what the line said.
     said_note: Vec<String>,
@@ -56,6 +59,7 @@ impl Shell {
         self.notices.extend(earlier);
         self.landing.lost.clear();
         self.landing.unknown = None;
+        self.landing.unconfirmed = None;
         self.landing.line = None;
         self.landing.said_note.clear();
         self.landing.was_ok = false;
@@ -68,9 +72,13 @@ impl Shell {
         // `fs` gave no answer to the Commit: what the line did is not known to
         // be saved, so it is not told "done" on a guess.
         if let Some(why) = self.landing.unknown.take() {
-            notes.push(format!(
+            let note = format!(
                 "its file changes may not have landed: fs gave no answer to the Commit ({why})"
-            ));
+            );
+            if notes.is_empty() && reply.ok {
+                self.landing.unconfirmed = Some(note.clone());
+            }
+            notes.push(note);
         }
         if notes.is_empty() {
             return reply;
@@ -140,9 +148,50 @@ impl Shell {
         }
     }
 
+    /// The note of a line that ran ok but may not have landed, once.
+    pub(crate) fn take_unconfirmed(&mut self) -> Option<String> {
+        self.landing.unconfirmed.take()
+    }
+
     /// What `fs` gave no answer to the last Commit, if it did not, once.
     pub(crate) fn take_commit_unknown(&mut self) -> Option<String> {
         self.landing.unknown.take()
+    }
+
+    /// What a reply says of entry `id` when `fs` gave no answer to its Commit.
+    pub(crate) fn unlanded_note(id: u64, why: &str) -> String {
+        format!("#{id} may not have landed: fs gave no answer to the Commit ({why})")
+    }
+
+    /// Saves the log; if `fs` gave no answer to its Commit, entry `id` says it
+    /// may not have landed (its changes stay, for an undo if it did) and `why`
+    /// comes back: what saved it is not told "done".
+    pub(crate) fn save_log_told(&mut self, id: u64) -> Option<String> {
+        self.save_log_told_from(id, id)
+    }
+
+    /// [`Shell::save_log_told`] for the entries from `first` to the last: a
+    /// step that ran to the end under one lock of the shell, so all are its own.
+    pub(crate) fn save_log_told_from(&mut self, first: u64, last: u64) -> Option<String> {
+        self.save_log();
+        let why = self.take_commit_unknown()?;
+        for id in first..=last {
+            crate::ledger::mark_unconfirmed(&mut self.log, id);
+        }
+        self.save_log();
+        self.landing.unknown = None;
+        Some(why)
+    }
+
+    /// Saves the log; if `fs` gave no answer to its Commit, entry `id` says so,
+    /// and the no-answer stays for the line's reply, which tells it (a card's
+    /// answer, an agent's step): the caller's own reply is as it was.
+    pub(crate) fn save_log_marking(&mut self, id: u64) {
+        self.save_log();
+        if self.landing.unknown.is_some() {
+            crate::ledger::mark_unconfirmed(&mut self.log, id);
+            self.save_log();
+        }
     }
 
     /// The last line's result when its file changes did not land, once.
