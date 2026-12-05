@@ -189,10 +189,27 @@ impl Shell {
             ("file", area) => self.settings_file(area),
             ("profile-set", name) if valid_name(name) => self
                 .profile_set_by_click(&logged, name)
-                .map(|was| format!("profile {name} (was {was})")),
+                .map(|was| match was.split_once("; ") {
+                    Some((was, note)) => format!("profile {name} (was {was}); {note}"),
+                    None => format!("profile {name} (was {was})"),
+                }),
             ("rules-remove", which) if valid_rule(which) => {
                 let reply = match which.starts_with('S') {
-                    true => self.remove_instruction(&logged, which),
+                    true => {
+                        let mut reply = self.remove_instruction(&logged, which);
+                        // Its entry is saved now, not with the next line.
+                        if reply.ok {
+                            let id = self.log.last_id();
+                            if let Some(why) = self.save_log_told(id) {
+                                reply = Reply::ok(format!(
+                                    "{}; {}",
+                                    reply.text,
+                                    Shell::unlanded_note(id, &why)
+                                ));
+                            }
+                        }
+                        reply
+                    }
                     false => self.remove_rule(which),
                 };
                 answer(reply)
@@ -268,7 +285,13 @@ impl Shell {
             consent: String::from(CLICK),
             request,
         };
-        self.switch_profile(id, name, logged).map(|(was, _)| was)
+        let (was, _) = self.switch_profile(id, name, logged)?;
+        // The click's entry is saved now, not with the next line: a restart
+        // before then would lose it, and an unanswered Commit says so.
+        Ok(match self.save_log_told(id) {
+            Some(why) => format!("{was}; {}", Shell::unlanded_note(id, &why)),
+            None => was,
+        })
     }
 
     /// `appearance-set`: the `appearance_set` row's change, from a click, with

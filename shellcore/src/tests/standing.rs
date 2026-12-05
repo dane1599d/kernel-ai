@@ -244,7 +244,7 @@ fn a_rule_out_of_shape_is_refused_never_guessed_at() {
 const NOTES: &str = "on minimize(notes) -> app_suspend(notes) until restore(notes)";
 
 /// A shell whose host has an event source, with `NOTES` made through its card.
-fn shell_with_notes_rule() -> (alloc::rc::Rc<super::FakeHost>, crate::Shell) {
+pub(super) fn shell_with_notes_rule() -> (alloc::rc::Rc<super::FakeHost>, crate::Shell) {
     let host = super::FakeHost::new();
     host.triggers_on.set(true);
     let mut shell = super::shell(&host);

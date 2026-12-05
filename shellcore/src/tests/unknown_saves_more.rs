@@ -45,3 +45,28 @@ fn an_app_build_whose_commit_got_no_answer_is_not_told_built() {
     assert!(line.starts_with("Built timer"), "{line}");
     assert!(line.contains("may not have landed"), "{line}");
 }
+
+#[test]
+fn a_profile_click_is_saved_at_once_and_says_when_its_commit_got_no_answer() {
+    let host = FakeHost::new();
+    let mut shell = shell(&host);
+    host.commit_unknown.set(true);
+    let said = shell
+        .settings(SETTINGS_APP, "profile-set quiet", true)
+        .unwrap();
+    assert!(said.starts_with("profile quiet (was default); #"), "{said}");
+    assert!(said.contains("may not have landed"), "{said}");
+    says_unconfirmed(&shell);
+}
+
+#[test]
+fn a_standing_instruction_removed_by_click_is_saved_at_once_and_says_so() {
+    let (host, mut shell) = super::standing::shell_with_notes_rule();
+    host.commit_unknown.set(true);
+    let said = shell
+        .settings(SETTINGS_APP, "rules-remove S1", true)
+        .unwrap();
+    assert!(said.contains("Removed standing instruction S1"), "{said}");
+    assert!(said.contains("may not have landed"), "{said}");
+    says_unconfirmed(&shell);
+}
