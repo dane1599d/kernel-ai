@@ -37,6 +37,7 @@ mod appinstall;
 mod appjob;
 mod appline;
 mod apps;
+mod apps_timeout;
 mod ccbuild;
 mod centry;
 mod cmode;

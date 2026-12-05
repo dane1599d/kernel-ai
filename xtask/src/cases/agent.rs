@@ -343,6 +343,7 @@ pub(super) const CASES: &[TestCase] = &[
             "agentfix's step process_stop refused: the agent's grants do not include that action",
             "comphost: agent effect 1: Err(\"refused: the agent's grants do not include that action\")",
             "agentfix: effect 1 refused: refused: the agent's grants do not include that action",
+            "agent-pkg-run: a Kai line with agentfix running got ",
         ],
         forbid: AGENT_RUN_FORBID,
         data: Some(DATA),
@@ -728,6 +729,9 @@ const AGENT_NET_FORBID: &[&str] = &[
 /// nothing it asked for runs.
 const AGENT_RUN_FORBID: &[&str] = &[
     "pkg: FAIL",
+    // The shell asks the running agent for its rows; it answers at once.
+    "agentfix did not answer a call in time",
+    "agentfix did not answer in time; asking once more",
     "cannot ask yet",
     "dropped a result",
     "did not reach the app",
