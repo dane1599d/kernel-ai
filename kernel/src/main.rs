@@ -19,6 +19,7 @@ extern crate alloc;
 
 mod act_tests;
 mod agent_desk_tests;
+mod agent_net_budget_tests;
 mod agent_pkg_install_tests;
 mod agent_pkg_run_tests;
 mod allow;
@@ -166,6 +167,7 @@ mod sched_control;
 mod sched_tests;
 mod script_tests;
 mod scriptrun_tests;
+mod search_files_tests;
 mod search_tests;
 mod selftest;
 mod serial;

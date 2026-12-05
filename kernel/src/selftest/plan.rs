@@ -21,6 +21,8 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::CPrompt
             | SelfTest::CBuild
             | SelfTest::AgentPkgRun
+            | SelfTest::AgentNetBudget
+            | SelfTest::AgentNetWide
             | SelfTest::AgentPkgInstall
             | SelfTest::AppBuild { .. }
             | SelfTest::Scripts
@@ -38,6 +40,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentClasses
             | SelfTest::AgentLease
             | SelfTest::SearchIndex
+            | SelfTest::SearchFiles
             | SelfTest::LocalScript
             | SelfTest::Latency
             | SelfTest::ProcStop
@@ -186,6 +189,8 @@ pub fn plan(test: SelfTest) -> Option<String> {
         SelfTest::DeskCatalog => crate::catalog_tests::plan(),
         SelfTest::CBuild => crate::cc_build_tests::plan(),
         SelfTest::AgentPkgRun => crate::agent_pkg_run_tests::plan(),
+        SelfTest::AgentNetBudget => crate::agent_net_budget_tests::plan(),
+        SelfTest::AgentNetWide => crate::agent_net_budget_tests::wide_plan(),
         SelfTest::AgentPkgInstall => crate::agent_pkg_install_tests::plan(),
         SelfTest::AppBuild { .. } => crate::app_build_tests::plan(),
         SelfTest::AppEditorBuild => crate::app_editor_build_tests::plan(),
@@ -229,6 +234,8 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::DeskCatalog
             | SelfTest::CBuild
             | SelfTest::AgentPkgRun
+            | SelfTest::AgentNetBudget
+            | SelfTest::AgentNetWide
             | SelfTest::AgentPkgInstall
             | SelfTest::AppBuild { .. }
             | SelfTest::AppEditorBuild
@@ -512,6 +519,11 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
     if test == SelfTest::SearchIndex {
         plan.push('\n');
         plan.push_str(&crate::search_tests::plan_line());
+    }
+    // The search service, then the caller whose route is it (S3c).
+    if test == SelfTest::SearchFiles {
+        plan.push('\n');
+        plan.push_str(&crate::search_files_tests::plan_lines());
     }
     // `crasher`, which the supervisor restarts, and `maint`, after the shell.
     if test == SelfTest::MaintPropose {

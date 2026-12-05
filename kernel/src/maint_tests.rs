@@ -19,6 +19,12 @@
 //!
 //! The panel's header shows `maint` as working while it makes steps.
 //!
+//! The case also shows the two other reads work through the shell: `maint` says
+//! once that it reads the system events (`S` records) after the log's newest
+//! record, and says the model's state when it first reads it. Nothing in a boot
+//! writes an `S` record or fails the model, so no proposal comes of either here;
+//! those are in the host tests (`shellcore`, `maintcore`).
+//!
 //! The kernel cannot read the console, so the case watches the crasher restart
 //! six times, three more than the proposal needs, which is seconds more than
 //! `maint`'s half-second reads and the shell's pass need; the proposal's line is
@@ -51,8 +57,8 @@ const RESTARTS: usize = 6;
 /// Under TCG too: each restart takes a few seconds.
 const LOOP_MS: u64 = 240_000;
 const POLL_MS: u64 = 100;
-/// The least the case waits: a few readings of the load, with room under TCG.
-const LOAD_MARGIN_MS: u64 = 60_000;
+/// The least the case waits: a few readings of the load, and the model's state (read once a minute), with room under TCG.
+const LOAD_MARGIN_MS: u64 = 100_000;
 
 pub fn check() -> Result<(), &'static str> {
     wait(CASE, "desktop, crasher, spin and maint", || {

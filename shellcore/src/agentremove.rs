@@ -192,7 +192,7 @@ impl Shell {
             outcome: String::from("ran"),
             changes,
         });
-        self.save_log();
+        self.save_log_marking(id);
         let kept = match (memories, undoable) {
             (0, _) => String::new(),
             (n, true) => format!("; undo brings back its {n} memories for 10 minutes"),

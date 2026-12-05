@@ -42,6 +42,9 @@ pub fn supervisor_state(data: &[u8]) {
 
 /// The records `text` says, line by line, from the layout of each version:
 ///
+/// - `supervisor-state 8`: as 7, with the packaged agent's network after
+///   the badge, two words: `- -`, or a destination and its MiB a day (digits,
+///   no leading zero, within `u32`);
 /// - `supervisor-state 7`: as 6, with the packaged agent's badge (`-`, or
 ///   digits at least 5) after the version;
 /// - `supervisor-state 6`: name, restarts, quick failures, gave up, stopped,
@@ -56,17 +59,23 @@ pub fn supervisor_state(data: &[u8]) {
 /// is not a label is left out; a state with another first line has none.
 pub fn expected(text: &str) -> Vec<Record> {
     let mut lines = text.lines();
-    let (stopped_at, keep_at, version_at, agent_at) = match lines.next() {
-        Some("supervisor-state 7") => (Some(4), Some(5), Some(8), Some(9)),
-        Some("supervisor-state 6") => (Some(4), Some(5), Some(8), None),
-        Some("supervisor-state 5") => (Some(4), Some(5), None, None),
-        Some("supervisor-state 4") => (Some(4), None, None, None),
-        Some("supervisor-state 3") => (None, None, None, None),
+    let (stopped_at, keep_at, version_at, agent_at, net_at) = match lines.next() {
+        Some("supervisor-state 8") => (Some(4), Some(5), Some(8), Some(9), Some(10)),
+        Some("supervisor-state 7") => (Some(4), Some(5), Some(8), Some(9), None),
+        Some("supervisor-state 6") => (Some(4), Some(5), Some(8), None, None),
+        Some("supervisor-state 5") => (Some(4), Some(5), None, None, None),
+        Some("supervisor-state 4") => (Some(4), None, None, None, None),
+        Some("supervisor-state 3") => (None, None, None, None, None),
         _ => return Vec::new(),
     };
     let flags = usize::from(stopped_at.is_some()) + usize::from(keep_at.is_some());
     let (pid_at, started_at) = (4 + flags, 5 + flags);
-    let fixed = 6 + flags + usize::from(version_at.is_some()) + usize::from(agent_at.is_some());
+    let fixed = 6
+        + flags
+        + usize::from(version_at.is_some())
+        + usize::from(agent_at.is_some())
+        + 2 * usize::from(net_at.is_some());
+    let is_net = |i: usize| net_at.is_some_and(|at| i == at || i == at + 1);
     let mut out = Vec::new();
     'lines: for line in lines {
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -76,7 +85,7 @@ pub fn expected(text: &str) -> Vec<Record> {
         let mut numbers = Vec::new();
         for (i, word) in words.iter().enumerate() {
             let flag = i == 3 || Some(i) == stopped_at || Some(i) == keep_at;
-            if i == 0 || flag || Some(i) == version_at || Some(i) == agent_at {
+            if i == 0 || flag || Some(i) == version_at || Some(i) == agent_at || is_net(i) {
                 continue;
             }
             match number(word) {
@@ -96,6 +105,16 @@ pub fn expected(text: &str) -> Vec<Record> {
                 None => continue,
             },
         };
+        let net = match net_at.map(|i| (words[i], words[i + 1])) {
+            None | Some(("-", "-")) => None,
+            Some((dest, mib)) => {
+                let plain = !mib.starts_with('0') || mib == "0";
+                match number(mib).filter(|n| plain && *n <= u64::from(u32::MAX)) {
+                    Some(_) => Some(format!("{dest} {mib}")),
+                    None => continue,
+                }
+            }
+        };
         let number = |i: usize| numbers.iter().find(|(at, _)| *at == i).unwrap().1;
         let flag = |at: Option<usize>| at.is_some_and(|i| words[i] == "1");
         out.push(Record {
@@ -110,6 +129,7 @@ pub fn expected(text: &str) -> Vec<Record> {
             recent: (fixed..words.len()).map(number).collect(),
             version,
             agent,
+            net,
         });
     }
     out
@@ -201,8 +221,13 @@ pub fn state_samples() -> Vec<Vec<u8>> {
     notes.keep = true;
     let mut net = Record::new("net-0");
     net.gave_up = true;
+    let mut agent = Record::new("agentfix");
+    agent.version = Some("p-0a1b2c3d4e5f".into());
+    agent.agent = Some(9);
+    agent.net = Some("proto:tcp,ports:443,hosts:kai.test 1".into());
     vec![
-        encode(&[shell, notes, net]).into_bytes(),
+        encode(&[shell, notes, net, agent]).into_bytes(),
+        b"supervisor-state 7\nagentfix 0 0 0 0 0 0 0 p-0a1b2c3d4e5f 9 10".to_vec(),
         b"supervisor-state 4\nshell 3 1 0 1 12 90001 1000 2500\nfs 0 0 0 0 0 0".to_vec(),
         b"supervisor-state 3\nshell 3 1 1 12 90001 1000\nfs 0 0 0 0 0".to_vec(),
     ]

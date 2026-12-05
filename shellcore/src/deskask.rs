@@ -341,7 +341,11 @@ impl Shell {
         // checked) is logged as declined and replies ok: it ran nothing, so
         // where the line was typed it is no "Done." (#17).
         let refused = !declined && self.log.get(id).is_some_and(|e| e.outcome == "declined");
-        let (ran, line) = match (lapsed, declined, reply.ok && !refused) {
+        // It ran, and `fs` gave no answer to its Commit: it is told it ran,
+        // with the note, never that it did not run or did not land.
+        let unconfirmed = self.take_unconfirmed().filter(|_| !lapsed && !declined);
+        let reply_ok = reply.ok || unconfirmed.is_some();
+        let (ran, line) = match (lapsed, declined, reply_ok && !refused) {
             (true, _, _) => (false, UNANSWERED),
             (false, true, _) => (false, DECLINED),
             (false, false, true) => (true, ""),
@@ -349,6 +353,7 @@ impl Shell {
         };
         // It ran, but its file changes did not land: that, never "Done".
         let not_landed = self.take_not_landed_line().filter(|_| !lapsed && !declined);
+        let not_landed = not_landed.filter(|_| unconfirmed.is_none());
         // An agent is told the fixed words, for the goals agent's planner to
         // key on: what the log write said stays in the audit and the entry.
         let not_landed = not_landed.map(|line| match asker {
@@ -366,6 +371,15 @@ impl Shell {
             false => None,
         };
         let line = match (ran, held) {
+            (true, held) if unconfirmed.is_some() => {
+                let done = self
+                    .done_line
+                    .take()
+                    .map(|line| crate::panel::without_undo(&line));
+                let base = held.or(done).unwrap_or_else(|| String::from("Done."));
+                let note = unconfirmed.unwrap_or_default();
+                format!("{}; {note}", base.trim_end_matches('.'))
+            }
             (true, Some(held)) => held,
             (true, None) => self
                 .done_line

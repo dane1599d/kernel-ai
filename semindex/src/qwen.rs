@@ -73,6 +73,19 @@ pub const SHA256: [u8; 32] = [
     0xff, 0x06, 0xca, 0xf2, 0x91, 0xcf, 0x0a, 0x5b, 0x27, 0x8c, 0x30, 0x82, 0x49, 0xc3, 0xe4, 0x39,
 ];
 
+/// The pinned file's name in the `models` volume's `/embedder`: its SHA-256 in
+/// lower-case hex and `.gguf`, as every store blob is named, so the name binds
+/// the file to the pin: `fs` keeps a file under it only if its bytes hash to it
+/// (`SealedBegin`, `embedder/<name>`), and `updated` writes no other.
+pub fn file_name() -> String {
+    let mut name = String::with_capacity(SHA256.len() * 2 + 5);
+    for byte in SHA256 {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    name.push_str(".gguf");
+    name
+}
+
 /// Hashed between `between` calls, so a guest's burst limit never sees one
 /// long run over the 639 MB file.
 pub const SHA_STEP: usize = 16 << 20;

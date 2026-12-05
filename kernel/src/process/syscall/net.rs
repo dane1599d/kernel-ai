@@ -109,12 +109,15 @@ fn send_metered(slot: usize, id: u64, data: &[u8]) -> Result<usize, Error> {
     let charged = match net::dest::with_meter(&meter, |m| m.try_send(len, today)) {
         Ok(day) => day,
         Err(over) => {
-            crate::log!(
-                "net: pid {} is over its day's {} bytes ({} used): send refused",
-                owner(slot),
-                over.budget,
-                over.used
-            );
+            if meter.first(net::dest::refused::SEND, today) {
+                crate::log!(
+                    "net: agent {} (pid {}) is over its day's {} bytes ({} used): send refused (logged once a day)",
+                    meter.agent,
+                    owner(slot),
+                    over.budget,
+                    over.used
+                );
+            }
             return Err(Error::Permission);
         }
     };
@@ -147,9 +150,10 @@ fn recv_metered(slot: usize, id: u64, out: &mut [u8]) -> Result<usize, Error> {
         return match net::stream::recv_polled(owner(slot), id, &mut []) {
             Ok(0) => Ok(0),
             Ok(_) | Err(Error::Busy) => {
-                if net::dest::with_meter(&meter, |m| m.first_refusal(today)) {
+                if meter.first(net::dest::refused::RECEIVE, today) {
                     crate::log!(
-                        "net: pid {} has spent its day's bytes: receive refused (logged once a day)",
+                        "net: agent {} (pid {}) has spent its day's bytes: receive refused (logged once a day)",
+                        meter.agent,
                         owner(slot)
                     );
                 }
@@ -301,10 +305,13 @@ fn connect(slot: usize, raw: u64, addr: u64, port: u64, flags: u64) -> Result<u6
     if let Some(meter) = &meter {
         let today = net::dest::today();
         if !net::dest::with_meter(meter, |m| m.has_room(today)) {
-            crate::log!(
-                "net: pid {} has spent its day's bytes: connect refused",
-                owner(slot)
-            );
+            if meter.first(net::dest::refused::CONNECT, today) {
+                crate::log!(
+                    "net: agent {} (pid {}) has spent its day's bytes: connect refused (logged once a day)",
+                    meter.agent,
+                    owner(slot)
+                );
+            }
             return Err(Error::Permission);
         }
     }
@@ -396,6 +403,22 @@ fn resolve(
     let host = netdest::normalize(host).ok_or(Error::Permission)?;
     if !net::dest::allows_name(object, &host) {
         return Err(Error::Permission);
+    }
+    // On an agent's `NetDest`, a lookup counts against its day, before it is
+    // sent, and is refused whole once the day has no room for it.
+    if let Some(meter) = net::dest::meter_of(object) {
+        let today = net::dest::today();
+        let bytes = net::dest::RESOLVE_BYTES;
+        if net::dest::with_meter(&meter, |m| m.try_send(bytes, today)).is_err() {
+            if meter.first(net::dest::refused::RESOLVE, today) {
+                crate::log!(
+                    "net: agent {} (pid {}) has spent its day's bytes: resolve refused (logged once a day)",
+                    meter.agent,
+                    owner(slot)
+                );
+            }
+            return Err(Error::Permission);
+        }
     }
     let host = host.as_str();
     let cancel =

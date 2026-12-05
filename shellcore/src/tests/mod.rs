@@ -47,6 +47,7 @@ mod deskcard;
 mod door;
 mod door_build;
 mod effects;
+mod embedder_fetch;
 mod fake_agents;
 mod fake_files;
 mod fake_host;
@@ -104,6 +105,8 @@ mod transaction;
 mod tune;
 mod ui;
 mod undo_rows;
+mod unknown_saves;
+mod unknown_saves_more;
 mod waiting;
 
 /// A host whose clock moves `step_ns` on every reading.
@@ -332,6 +335,8 @@ struct FakeHost {
     commit_refused: Cell<bool>,
     /// The next log write's Commit of the open action gets no answer.
     commit_unknown: Cell<bool>,
+    /// With `commit_unknown`: `fs` really dropped that Commit.
+    unknown_dropped: Cell<bool>,
     /// The shell's own ledger of its open action, as `Files` keeps it, so a
     /// rollback or a drop reaches `log_write` as it does there.
     ledger: Cell<crate::ledger::Ledger>,
@@ -584,6 +589,7 @@ impl FakeHost {
             log_fails: Cell::new(0),
             commit_refused: Cell::new(false),
             commit_unknown: Cell::new(false),
+            unknown_dropped: Cell::new(false),
             ledger: Cell::default(),
             fs_drop: Cell::new(0),
         })

@@ -91,12 +91,11 @@ pub fn args(buf: &mut [u8]) -> Result<usize, Error> {
     read_into(call::ARGS, buf, 0)
 }
 
-/// `agent`: a packaged agent's badge, or 0 ([`kabi::call::SPAWN`]).
-pub fn spawn(request: &SpawnRequest, agent: u64) -> Result<u64, Error> {
-    call(
-        call::SPAWN,
-        [request as *const SpawnRequest as u64, agent, 0, 0, 0, 0],
-    )
+/// `agent`: a packaged agent's badge, or 0; `net`: its network, or "" ([`kabi::call::SPAWN`]).
+pub fn spawn(request: &SpawnRequest, agent: u64, net: &str) -> Result<u64, Error> {
+    let net = [net.as_ptr() as u64, net.len() as u64];
+    let request = request as *const SpawnRequest as u64;
+    call(call::SPAWN, [request, agent, net[0], net[1], 0, 0])
 }
 
 /// The next exit record, or `None` after `timeout_ms`.

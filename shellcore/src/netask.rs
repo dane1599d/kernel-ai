@@ -417,7 +417,7 @@ impl Shell {
             outcome,
             changes: change.into_iter().collect(),
         });
-        self.save_log();
+        self.save_log_marking(id);
         reply
     }
 
@@ -577,8 +577,11 @@ impl Shell {
                 inverse: Some(Inverse::NetGrant { id, held: false }),
             }],
         });
-        self.save_log();
-        Ok(words)
+        let text = words;
+        if let Some(why) = self.save_log_told(entry) {
+            return Ok(format!("{text}; {}", Shell::unlanded_note(entry, &why)));
+        }
+        Ok(text)
     }
 
     /// Removes grant `id` from the file and keeps it for its undo. With

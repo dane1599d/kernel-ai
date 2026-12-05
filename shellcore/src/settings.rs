@@ -127,6 +127,17 @@ impl Shell {
     /// Answers a `kai:settings` request from app `app`: the answer's text, or
     /// why not.
     pub fn settings(&mut self, app: &str, request: &str, user: bool) -> Result<String, String> {
+        self.forget_unknown();
+        let after = self.log.last_id();
+        let answered = self.settings_answer(app, request, user);
+        // A change whose Commit `fs` gave no answer to is not told as made.
+        match (answered, self.unknown_since(after)) {
+            (Ok(text), Some(why)) => Ok(format!("{text}; {}", self.unknown_note(after, &why))),
+            (answered, _) => answered,
+        }
+    }
+
+    fn settings_answer(&mut self, app: &str, request: &str, user: bool) -> Result<String, String> {
         if app != SETTINGS_APP {
             return Err(String::from("only the Settings app asks for settings"));
         }
@@ -178,10 +189,27 @@ impl Shell {
             ("file", area) => self.settings_file(area),
             ("profile-set", name) if valid_name(name) => self
                 .profile_set_by_click(&logged, name)
-                .map(|was| format!("profile {name} (was {was})")),
+                .map(|was| match was.split_once("; ") {
+                    Some((was, note)) => format!("profile {name} (was {was}); {note}"),
+                    None => format!("profile {name} (was {was})"),
+                }),
             ("rules-remove", which) if valid_rule(which) => {
                 let reply = match which.starts_with('S') {
-                    true => self.remove_instruction(&logged, which),
+                    true => {
+                        let mut reply = self.remove_instruction(&logged, which);
+                        // Its entry is saved now, not with the next line.
+                        if reply.ok {
+                            let id = self.log.last_id();
+                            if let Some(why) = self.save_log_told(id) {
+                                reply = Reply::ok(format!(
+                                    "{}; {}",
+                                    reply.text,
+                                    Shell::unlanded_note(id, &why)
+                                ));
+                            }
+                        }
+                        reply
+                    }
                     false => self.remove_rule(which),
                 };
                 answer(reply)
@@ -257,7 +285,13 @@ impl Shell {
             consent: String::from(CLICK),
             request,
         };
-        self.switch_profile(id, name, logged).map(|(was, _)| was)
+        let (was, _) = self.switch_profile(id, name, logged)?;
+        // The click's entry is saved now, not with the next line: a restart
+        // before then would lose it, and an unanswered Commit says so.
+        Ok(match self.save_log_told(id) {
+            Some(why) => format!("{was}; {}", Shell::unlanded_note(id, &why)),
+            None => was,
+        })
     }
 
     /// `appearance-set`: the `appearance_set` row's change, from a click, with
@@ -287,8 +321,11 @@ impl Shell {
             outcome: words.clone(),
             changes: alloc::vec![change],
         });
-        self.save_log();
-        Ok(words)
+        let text = words;
+        if let Some(why) = self.save_log_told(id) {
+            return Ok(format!("{text}; {}", Shell::unlanded_note(id, &why)));
+        }
+        Ok(text)
     }
 
     /// The restart window saved for `updated`; none for no file or one out of
@@ -339,8 +376,11 @@ impl Shell {
                 inverse: None,
             }],
         });
-        self.save_log();
-        Ok(outcome)
+        let text = outcome;
+        if let Some(why) = self.save_log_told(id) {
+            return Ok(format!("{text}; {}", Shell::unlanded_note(id, &why)));
+        }
+        Ok(text)
     }
 
     /// Keeps app `name` running (`on`) or lets it nap: the supervisor is told,
@@ -381,8 +421,11 @@ impl Shell {
                 inverse: Some(Inverse::Keep { app, on: was }),
             }],
         });
-        self.save_log();
-        Ok(format!("{name} keep-running {}{note}", word(on)))
+        let text = format!("{name} keep-running {}{note}", word(on));
+        if let Some(why) = self.save_log_told(id) {
+            return Ok(format!("{text}; {}", Shell::unlanded_note(id, &why)));
+        }
+        Ok(text)
     }
 
     /// `grants` alone: the apps whose packages declare effect rows, one a line,
@@ -489,8 +532,11 @@ impl Shell {
                 }),
             }],
         });
-        self.save_log();
-        Ok(format!("{name} {row} {now}"))
+        let text = format!("{name} {row} {now}");
+        if let Some(why) = self.save_log_told(id) {
+            return Ok(format!("{text}; {}", Shell::unlanded_note(id, &why)));
+        }
+        Ok(text)
     }
 
     /// `file <area>`: a settings page's saved state, in its one format, for the

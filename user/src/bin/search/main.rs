@@ -12,25 +12,29 @@
 //!   under llm's lease, a block at a time (`searchcore::Leased`). With no file
 //!   in `/embedder` the index is keyword only, and `status` says so; once one
 //!   comes the index is rebuilt for it, never read. It is unmapped after 5
-//!   idle minutes.
+//!   idle minutes. The version hashed and found to be the pin is kept on the
+//!   `index` volume, so a restart opens the index for it at once.
 //! - **Forgetting.** A file deleted, trashed or moved out of the home folder
 //!   leaves the index at the next walk.
-//! - **What it serves.** `status`, one line ([`searchcore::Search::status`]).
-//!   Queries come with S3c, which checks each result against the caller's
-//!   `Dir`: until then any other request is refused.
+//! - **What it serves.** `status`, one line ([`searchcore::Search::status`]),
+//!   and `search 1` queries ([`searchcore::text`]), each with the caller's own
+//!   `Dir` moved with it: only files under that `Dir` are ranked, and each hit
+//!   is checked through it before it is sent ([`access`]). A query with no
+//!   `Dir`, or one search cannot root under the home folder, finds nothing.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+mod access;
 mod files;
 mod lease;
 mod model;
 mod store;
 
 use alloc::string::String;
-use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, Rights};
+use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, RecvInfo, Rights};
 use model::Embedders;
 use searchcore::{Opened, Search, Walked};
 use semindex::Scope;
@@ -42,6 +46,8 @@ user::entry!(main);
 const WALK_MS: u64 = 2_000;
 /// How long a wait for a request lasts.
 const RECV_MS: u64 = 200;
+/// How long a wait for a request lasts while the embedder is being hashed.
+const HASH_RECV_MS: u64 = 5;
 /// How long a walk that failed waits before the next.
 const BACKOFF_MS: u64 = 10_000;
 
@@ -61,7 +67,7 @@ fn dirs() -> [Option<Handle>; 3] {
 
 fn open(home: Handle, index: Handle, models: Embedders) -> Result<Service, String> {
     let (search, opened) = Search::open(
-        files::Home { dir: home },
+        files::Home::new(home),
         store::Volume::new(index),
         models,
         Scope::new(),
@@ -74,6 +80,33 @@ fn open(home: Handle, index: Handle, models: Embedders) -> Result<Service, Strin
     println!("search: opened {how}; {}", search.status());
     Ok(search)
 }
+
+/// A `search 1` query from a caller who moved its `Dir` with it: `fs` says
+/// which folder that is, and the query is ranked over it and each hit checked
+/// through it ([`access`]). The `Dir` is closed once it is answered, as is
+/// anything else that came.
+fn query(search: &mut Service, text: &[u8], moved: &[Handle], home: Handle) -> String {
+    let refused = |why: &str| searchcore::text::Reply::Err(String::from(why)).encode();
+    let Some(text) = core::str::from_utf8(text)
+        .ok()
+        .filter(|t| searchcore::text::Request::parse(t).is_some())
+    else {
+        drop(
+            moved
+                .iter()
+                .map(|&h| access::Held(h))
+                .collect::<alloc::vec::Vec<_>>(),
+        );
+        return refused("not a search 1 request");
+    };
+    match access::Caller::from(moved, home) {
+        Ok(mut caller) => search.query(text, sys::time_ns(), &mut caller),
+        Err(why) => refused(&why),
+    }
+}
+
+// A reply is cut to one message, so the caller never gets TooBig.
+const _: () = assert!(searchcore::text::MAX_REPLY <= kabi::MAX_MESSAGE);
 
 fn main() -> i32 {
     println!("up; search");
@@ -93,7 +126,7 @@ fn main() -> i32 {
         println!("search: the home folder's rights could not be narrowed");
         return 1;
     };
-    let mut search = match open(home, index, Embedders::new(embedder)) {
+    let mut search = match open(home, index, Embedders::new(embedder, index)) {
         Ok(search) => search,
         Err(why) => {
             println!("search: the index did not open: {why}");
@@ -103,11 +136,29 @@ fn main() -> i32 {
     let mut request = alloc::vec![0u8; kabi::MAX_MESSAGE];
     let mut next_walk = 0;
     loop {
-        let mut caller = 0;
-        if let Ok(len) = sys::svc_recv(&mut request, RECV_MS, &mut caller) {
+        // While the embedder is hashed a slice a turn, a request is waited for
+        // briefly: the slices are most of the turn, not a fifth of it.
+        let wait = if search.models_mut().hashing() {
+            HASH_RECV_MS
+        } else {
+            RECV_MS
+        };
+        let mut info = RecvInfo::default();
+        if let Ok(len) = sys::recv_h(&mut request, wait, &mut info) {
+            let count = (info.handle_count as usize).min(info.handles.len());
+            let moved: alloc::vec::Vec<Handle> =
+                info.handles[..count].iter().map(|&h| Handle(h)).collect();
             let reply = match &request[..len.min(request.len())] {
-                b"status" => search.status(),
-                _ => String::from("err search serves status alone until S3c"),
+                b"status" => {
+                    drop(
+                        moved
+                            .into_iter()
+                            .map(access::Held)
+                            .collect::<alloc::vec::Vec<_>>(),
+                    );
+                    search.status()
+                }
+                text => query(&mut search, text, &moved, home),
             };
             let _ = sys::svc_reply(reply.as_bytes());
         }
@@ -115,25 +166,33 @@ fn main() -> i32 {
         if search.idle(now) {
             println!("search: the embedder went unused for 5 minutes; unmapped");
         }
-        if now < next_walk {
+        // The embedder's hash goes on a slice a turn, between requests.
+        let hashing = search.models_mut().hashing();
+        if now < next_walk && !hashing {
             continue;
         }
-        next_walk = now + WALK_MS * 1_000_000;
+        if !hashing {
+            next_walk = now + WALK_MS * 1_000_000;
+        }
         // The embedder came, went or was let in: the index is rebuilt for
         // what is there. When `fs` cannot say, nothing changes.
         let embeds = search.index().header.embedder.is_some();
         let usable = match search.models_mut().present() {
-            Ok(Some(version)) => Some(search.models_mut().usable(version, embeds)),
+            Ok(Some(version)) => search.models_mut().usable(version, embeds),
             Ok(None) => Some(false),
             Err(_) => None,
         };
+        // Its hash is not done: nothing changes, and the walk waits.
+        if search.models_mut().hashing() {
+            continue;
+        }
         if usable.is_some_and(|usable| usable != embeds) {
             let models = core::mem::take(search.models_mut());
             match open(home, index, models) {
                 Ok(again) => search = again,
                 Err(why) => {
                     // The cache went with the failed open: it is made again.
-                    *search.models_mut() = Embedders::new(embedder);
+                    *search.models_mut() = Embedders::new(embedder, index);
                     println!("search: the index did not reopen: {why}");
                 }
             }

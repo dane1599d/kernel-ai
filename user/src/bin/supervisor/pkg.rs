@@ -27,11 +27,17 @@ pub(super) fn run_package(services: &mut [Service], run: supervise::Run, caller:
         println!("{:?} from pid {caller} refused: {why}", run.encode());
         return String::from(why);
     }
+    // Its network as pkg told of it with that badge (P5 task 14), passed at
+    // each SPAWN: none for `net none`.
+    let net = run
+        .agent
+        .and_then(|badge| seen().net(run.name, badge).map(String::from));
     let service = &mut services[index];
     let name = service.spec.name.clone();
     if service.pid.is_some() {
         let same = service.record.version.as_deref() == Some(run.version)
-            && service.record.agent == run.agent;
+            && service.record.agent == run.agent
+            && service.record.net.as_deref() == net.as_deref();
         return match same {
             true => String::from("ok"),
             false => String::from(supervise::RUNS_ANOTHER),
@@ -39,6 +45,7 @@ pub(super) fn run_package(services: &mut [Service], run: supervise::Run, caller:
     }
     service.record.version = Some(String::from(run.version));
     service.record.agent = run.agent;
+    service.record.net = net;
     service.record.stopped = false;
     service.record.gave_up = false;
     service.start_at_ms = Some(now_ms());
@@ -76,6 +83,15 @@ pub(super) fn installed_agent(
             return String::from(why);
         }
     };
+    // Why its network is refused, by name; the check below is the gate.
+    if let Some(net) = installed.net {
+        let spec = &services[index].spec;
+        let checked =
+            supervise::agentnet::check(net, spec.agent_pkg, spec.netdest.as_ref(), spec.net_mib);
+        if let Err(why) = checked {
+            println!("{}: agent net refused: {why}", installed.name);
+        }
+    }
     let mut seen = SEEN.lock();
     let seen = seen.get_or_insert_with(Default::default);
     match seen.install(installed, &services[index].spec) {

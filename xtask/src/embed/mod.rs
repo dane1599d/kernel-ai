@@ -206,6 +206,25 @@ mod tests {
         assert_eq!(entry["sha256"].as_str(), Some(hex.as_str()));
     }
 
+    /// `search` reads the file `updated` downloads the embedder as: the pin's
+    /// name in the store's `embedder/` folder, which `fs` names into by
+    /// `SealedBegin`.
+    #[test]
+    fn search_reads_the_name_updated_stores_the_embedder_under() {
+        let name = semindex::qwen::file_name();
+        assert_eq!(name.len(), 64 + ".gguf".len());
+        let catalog = crate::models::catalog::Catalog::load().unwrap();
+        let [pin] = catalog.embedders.as_slice() else {
+            panic!("one embedder");
+        };
+        assert_eq!(name, format!("{}.gguf", pin.sha256));
+        let sha = kaipkg::unhex(&pin.sha256).unwrap();
+        assert_eq!(
+            modelchan::fetch::embedder_name(&sha),
+            format!("embedder/{name}")
+        );
+    }
+
     /// Where a package in `metadata` (`cargo metadata --format-version 1`)
     /// would build `semindex` with `fixtures` outside its dev-dependencies: a
     /// normal or build dependency on it, by any key, that turns the feature on,

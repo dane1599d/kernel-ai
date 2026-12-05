@@ -90,6 +90,7 @@ fn main() -> i32 {
     // each has been said to fail.
     let mut stats_at = 0u64;
     let mut health_at = 0u64;
+    let mut model_state = String::new();
     let mut said = [false; 3];
     // The newest record of the action log seen: `maint` starts from the log's end.
     let mut events_at = 0u64;
@@ -136,6 +137,9 @@ fn main() -> i32 {
             match call_shell(&ask).and_then(|reply| events(&reply)) {
                 Ok((upto, owners)) => {
                     said[2] = false;
+                    if after.is_none() {
+                        println!("maint: reading the system events after record {upto}");
+                    }
                     after = Some(upto);
                     for owner in owners.into_iter().filter(|o| known.contains(o)) {
                         fault(&mut watch, &mut proposals, &mut retry, owner, now);
@@ -178,7 +182,14 @@ fn main() -> i32 {
                 Ok(reply) if not_due(&reply, "health") => {}
                 Ok(reply) if reply.starts_with("ok health state=") => {
                     said[1] = false;
-                    let failed = reply.trim_end() == "ok health state=failed";
+                    // Said when the state is first read and when it changes, so a
+                    // boot's console shows the read worked.
+                    let state = reply.trim_end().trim_start_matches("ok health state=");
+                    if model_state != state {
+                        model_state = String::from(state);
+                        println!("maint: the model's state is {state}");
+                    }
+                    let failed = state == "failed";
                     if let Some(proposal) = watch.model(failed, now) {
                         propose(&mut watch, &mut proposals, proposal);
                     }
