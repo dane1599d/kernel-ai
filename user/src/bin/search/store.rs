@@ -16,7 +16,7 @@ use user::{println, sys};
 pub const FILE: &str = "kai-index";
 /// The most of the index file read back: past it the file is not read, and
 /// the index is rebuilt. A quarter of this line's 32 MiB.
-const MAX_INDEX: u64 = 8 << 20;
+const MAX_INDEX: u64 = searchcore::MAX_INDEX as u64;
 /// Tries of an action another caller's action keeps Busy.
 const BUSY_TRIES: u32 = 100;
 const BUSY_MS: u64 = 20;
