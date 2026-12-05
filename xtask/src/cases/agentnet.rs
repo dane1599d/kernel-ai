@@ -59,7 +59,8 @@ pub(super) const CASES: &[TestCase] = &[
     // slow fetch is cut at `fetch`'s deadline, whatever it answers, and then
     // the mock's file comes back until the day's bytes, TLS included, are
     // spent: a request is refused by the host's name and the kernel logs the
-    // agent's name. The day is the name's, so an instance started after that
+    // agent's name, under whichever kind met the spent day first; the kernel
+    // waits for that refusal before it ends agentfix. The day is the name's, so an instance started after that
     // finds it spent. Ended, its record goes with it
     // (`kernel/src/agent_net_fetch_tests.rs`).
     TestCase {
@@ -80,11 +81,13 @@ pub(super) const CASES: &[TestCase] = &[
             "agent-net-fetch: agentfix ended mid-request, and no record or stream held its meter after",
             "agentfix: fetch 2 https://updates.kai.test/slow: ",
             "agentfix: fetch 3 https://updates.kai.test/day: 200 with 61440 bytes",
+            "agent-net-fetch: agentfix's own fetches spent its 1 MiB day on its record",
+            // Which kind is refused first, send, receive, connect or resolve,
+            // is timing's: each is logged once a day.
             "net: agent agentfix (pid ",
-            " has spent its day's bytes: resolve refused",
+            "agent-net-fetch: a request past agentfix's day was refused and logged under its name",
             "https://updates.kai.test/day: refused updates.kai.test",
             "agentfix: refused after ",
-            "agent-net-fetch: agentfix's own fetches spent its 1 MiB day on its record",
             "agent-net-fetch: once agentfix ended, no handle named its record",
         ],
         forbid: FETCH_FORBID,

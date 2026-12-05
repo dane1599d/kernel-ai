@@ -93,6 +93,15 @@ impl Metered {
             first
         })
     }
+
+    /// The kinds of refusal ([`refused`]) logged on `today`
+    /// (`agent-net-fetch` waits for one).
+    pub fn logged_on(&self, today: u32) -> u8 {
+        without_interrupts(|| {
+            let logged = self.logged.lock();
+            if logged.0 == today { logged.1 } else { 0 }
+        })
+    }
 }
 
 /// What one lookup on an agent's `NetDest` counts against its day: a DNS

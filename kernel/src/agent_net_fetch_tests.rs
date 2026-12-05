@@ -23,7 +23,8 @@
 //!   node, not by the meter: the supervisor starts agentfix again at once,
 //!   and the new instance's record counts on the same meter, as meant;
 //! - started again, its own fetches, TLS included, spend that day on the
-//!   record, and ended then, no handle names its record.
+//!   record, a request past it is refused and logged under its name, and
+//!   ended then, no handle names its record.
 
 use crate::handle::grant::Kernel;
 use crate::{handle, log, net, process, threads};
@@ -94,8 +95,7 @@ pub fn check() -> Result<(), &'static str> {
         return Err("agent-net-fetch: agentfix's own fetches did not spend its day");
     }
     log!("agent-net-fetch: agentfix's own fetches spent its 1 MiB day on its record");
-    // Its last answer, the refusal, reaches it and is logged.
-    threads::sleep_ms(crate::agent_pkg_run_tests::SETTLE_MS);
+    refused_past_its_day(&meter, again)?;
     process::kill(pid, kabi::ExitReason::Killed)
         .map_err(|_| "agent-net-fetch: agentfix could not be ended")?;
     if !poll(GONE_MS, || !handle::names(Kind::NetDest, object)) {
@@ -164,6 +164,24 @@ fn usable_on(meter: &net::dest::Meter, node: GrantRef) -> usize {
         .filter(|&(_, grant)| grant.is_none_or(|g| g == node && Kernel.alive(g)))
         .filter(|&(object, _)| net::dest::meter_of(object).is_some_and(|m| Arc::ptr_eq(&m, meter)))
         .count()
+}
+
+/// The restarted agentfix, under grant `node`, has a request refused past
+/// its day, logged under its name: whichever of send, receive, connect or
+/// resolve met the spent day first, each logged once a day. It then makes no
+/// more requests, so once no stream under `node` is open, its refusal is on
+/// its way back to it, and it is given time to log it before it is ended.
+fn refused_past_its_day(meter: &net::dest::Meter, node: GrantRef) -> Result<(), &'static str> {
+    let today = net::dest::today();
+    if !poll(SPEND_MS, || meter.logged_on(today) != 0) {
+        return Err("agent-net-fetch: no request past agentfix's day was refused");
+    }
+    if !poll(SPEND_MS, || net::stream::open_under(node) == 0) {
+        return Err("agent-net-fetch: agentfix kept a stream open past its day");
+    }
+    log!("agent-net-fetch: a request past agentfix's day was refused and logged under its name");
+    threads::sleep_ms(crate::agent_pkg_run_tests::SETTLE_MS);
+    Ok(())
 }
 
 /// Whether `done` came true within `ms`.
