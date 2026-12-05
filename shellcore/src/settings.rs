@@ -127,6 +127,17 @@ impl Shell {
     /// Answers a `kai:settings` request from app `app`: the answer's text, or
     /// why not.
     pub fn settings(&mut self, app: &str, request: &str, user: bool) -> Result<String, String> {
+        self.forget_unknown();
+        let after = self.log.last_id();
+        let answered = self.settings_answer(app, request, user);
+        // A change whose Commit `fs` gave no answer to is not told as made.
+        match (answered, self.unknown_since(after)) {
+            (Ok(text), Some(why)) => Ok(format!("{text}; {}", self.unknown_note(after, &why))),
+            (answered, _) => answered,
+        }
+    }
+
+    fn settings_answer(&mut self, app: &str, request: &str, user: bool) -> Result<String, String> {
         if app != SETTINGS_APP {
             return Err(String::from("only the Settings app asks for settings"));
         }
