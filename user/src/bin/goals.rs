@@ -201,7 +201,7 @@ struct Agent {
     /// What the shell was told, or is being told, of each stopped goal.
     told_stops: BTreeMap<u64, Told>,
     /// The questions goals wait on, not yet told to the shell.
-    asks: BTreeMap<u64, String>,
+    asks: BTreeMap<u64, Asked>,
 }
 
 /// Tries before goals stops telling the shell a goal's stop: the shell refused
@@ -210,6 +210,13 @@ const STOP_TRIES: u32 = 4;
 
 /// One goal's stop words, and how telling the shell went.
 #[derive(Clone, PartialEq, Eq)]
+/// A question not yet told to the shell, and how often it was tried.
+struct Asked {
+    question: String,
+    tries: u32,
+    wait: u32,
+}
+
 struct Told {
     words: String,
     taken: bool,
@@ -426,14 +433,22 @@ impl Agent {
             .map(|ask| ask.why.clone());
         match question {
             Some(question) => {
-                self.asks.insert(id, question);
+                self.asks.insert(
+                    id,
+                    Asked {
+                        question,
+                        tries: 0,
+                        wait: 0,
+                    },
+                );
             }
             None => self.park_ask(id),
         }
     }
 
     /// Tells the shell each question the person has not been asked yet, once it
-    /// takes it; one whose goal no longer waits is dropped.
+    /// takes it, as `tell_stops` does: a refusal is tried again after 2, 4 and 8
+    /// turns, then no more, said once. One whose goal no longer waits is dropped.
     fn tell_asks(&mut self) {
         let goals = &self.goals;
         self.asks.retain(|goal, _| {
@@ -442,11 +457,24 @@ impl Agent {
                 .is_some_and(|goal| goal.state == State::Waiting)
         });
         let mut told = Vec::new();
-        for (goal, question) in &self.asks {
-            match call_shell(&format!("agent-step asking {goal} {question}")) {
+        for (goal, ask) in &mut self.asks {
+            if ask.tries >= STOP_TRIES {
+                continue;
+            }
+            if ask.wait > 0 {
+                ask.wait -= 1;
+                continue;
+            }
+            match call_shell(&format!("agent-step asking {goal} {}", ask.question)) {
                 Ok(reply) if reply.starts_with("ok") => told.push(*goal),
-                Ok(reply) => println!("goals: goal {goal}'s question was not told: {reply}"),
-                Err(why) => println!("goals: goal {goal}'s question was not told: {why}"),
+                answer => {
+                    ask.tries += 1;
+                    ask.wait = 1 << ask.tries;
+                    if ask.tries == STOP_TRIES {
+                        let why = answer.unwrap_or_else(|why| why);
+                        println!("goals: goal {goal}'s question was not told: {why}");
+                    }
+                }
             }
         }
         for goal in told {

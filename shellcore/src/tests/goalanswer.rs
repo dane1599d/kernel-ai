@@ -100,6 +100,22 @@ fn the_undo_of_an_answer_pauses_the_goal() {
     assert_eq!(step(&mut shell, GOALS, "next"), "ok #3 goal-pause 1");
 }
 
+fn kais_answer(host: &FakeHost, text: &str) -> String {
+    format!(r#"{{"name":"goal_answer","arguments":{{"id":1,"text":"{text}"}}}}"#)
+        .tap(|json| host.calls.borrow_mut().push_back(call(json)))
+}
+
+trait Tap {
+    fn tap(self, f: impl FnOnce(&Self)) -> Self;
+}
+
+impl Tap for String {
+    fn tap(self, f: impl FnOnce(&Self)) -> Self {
+        f(&self);
+        self
+    }
+}
+
 #[test]
 fn kais_call_asks_with_the_goal_the_question_and_the_exact_words_and_runs_only_on_allow() {
     let (host, mut shell) = waiting_goal();
@@ -109,7 +125,7 @@ fn kais_call_asks_with_the_goal_the_question_and_the_exact_words_and_runs_only_o
     let question = menu.question();
     // The card has room for the call with the exact words and a cut of the
     // goal's name and question; `show` has all of them.
-    for part in ["Goal 1", "tidy the", "Which folder", CALL] {
+    for part in ["Goal 1", "tidy the files", "Which folder", CALL] {
         assert!(question.contains(part), "{part}: {question}");
     }
     let shown = shell.eval("show").text;
@@ -135,41 +151,169 @@ fn kais_call_asks_with_the_goal_the_question_and_the_exact_words_and_runs_only_o
 }
 
 #[test]
-fn a_no_leaves_the_goal_waiting_and_queues_nothing() {
+fn a_yes_on_an_old_card_does_not_answer_a_newer_question() {
     let (host, mut shell) = waiting_goal();
     host.calls.borrow_mut().push_back(call(ANSWER));
     let asked = shell.eval("answer goal 1: the reports are in notes/q3");
     let id = asked.confirm.expect("a card");
+    // The goal asks something else before the person's Allow.
+    step(&mut shell, GOALS, "asking 1 Which year?");
     let once = host.mint(id, CALL);
-    let denied = shell.eval(&format!("answer {id} deny once={once}"));
-    assert!(!denied.text.contains("Done"), "{denied:?}");
+    let late = shell.eval(&format!("answer {id} allow once={once}"));
+    assert!(
+        !late.ok
+            && late
+                .text
+                .contains("now asks something else; nothing was answered"),
+        "{late:?}"
+    );
     assert_eq!(step(&mut shell, GOALS, "next"), "ok none");
+    // It still waits, on the new question.
     assert!(listed(&host, &mut shell).contains("goal 1 waiting"));
 }
 
 #[test]
-fn words_the_card_cannot_show_as_they_are_are_not_asked() {
+fn a_goal_waiting_on_a_question_cannot_be_paused_and_an_undo_after_a_new_question_is_refused() {
     let (host, mut shell) = waiting_goal();
-    for text in [String::from(r#"say "hi""#), "x".repeat(130)] {
-        let json = format!(
-            r#"{{"name":"goal_answer","arguments":{{"id":1,"text":{}}}}}"#,
-            serde_json::to_string(&text).unwrap()
-        );
-        host.calls.borrow_mut().push_back(call(&json));
-        let reply = shell.eval("answer goal 1: whatever");
-        assert!(
-            !reply.ok && reply.text.starts_with("not answered:"),
-            "{text:?}: {reply:?}"
-        );
-        assert!(shell.pending.is_none(), "{text:?}");
-    }
+    host.calls
+        .borrow_mut()
+        .push_back(call(r#"{"name":"goal_pause","arguments":{"id":1}}"#));
+    let pause = shell.eval("please pause it for now");
+    assert!(
+        !pause.ok
+            && pause
+                .text
+                .contains("waits for your answer, so it cannot be paused"),
+        "{pause:?}"
+    );
+    assert_eq!(step(&mut shell, GOALS, "next"), "ok none");
+    // Answered, then asked again: the answer's undo (a pause) is refused too.
+    shell.eval("goal_answer 1 the reports are in notes/q3");
+    step(&mut shell, GOALS, "next");
+    step(&mut shell, GOALS, "report 2 ok");
+    step(&mut shell, GOALS, "asking 1 Which year?");
+    let undone = shell.eval("undo");
+    assert!(
+        !undone.ok && undone.text.contains("waits for your answer"),
+        "{undone:?}"
+    );
+    assert_eq!(step(&mut shell, GOALS, "next"), "ok none");
 }
 
 #[test]
-fn no_agent_answers_for_the_person_and_goals_holds_no_grant_to_it() {
-    let (_, mut shell) = waiting_goal();
-    let own = step(&mut shell, GOALS, &format!("goal=1 {ANSWER}"));
-    assert!(own.starts_with("err refused"), "{own}");
+fn a_goal_the_person_paused_takes_no_answer_until_resumed() {
+    let (host, mut shell) = waiting_goal();
+    step(&mut shell, GOALS, "asking 1 -");
+    host.calls
+        .borrow_mut()
+        .push_back(call(r#"{"name":"goal_pause","arguments":{"id":1}}"#));
+    let paused = shell.eval("please pause it for now");
+    assert!(paused.text.starts_with("Done: goal 1 paused"), "{paused:?}");
+    step(&mut shell, GOALS, "next");
+    step(&mut shell, GOALS, "report 2 ok");
+    step(&mut shell, GOALS, &format!("asking 1 {QUESTION}"));
+    let typed = shell.eval("goal_answer 1 the reports are in notes/q3");
+    assert!(
+        !typed.ok && typed.text.contains("is paused; resume it first"),
+        "{typed:?}"
+    );
+}
+
+#[test]
+fn the_card_keeps_the_name_and_the_question_and_refuses_words_past_what_fits_plainly() {
+    let (host, mut shell) = waiting_goal();
+    let mut most = 0;
+    for n in 1..=goalcore::MAX_ANSWER {
+        let text = "a".repeat(n);
+        kais_answer(&host, &text);
+        let reply = shell.eval("answer goal 1: whatever");
+        match reply.confirm {
+            Some(_) => {
+                // Every card that fits keeps the goal's name and its question.
+                let menu = termcore::menu::Menu::decode(&reply.to_wire()).expect("a card");
+                let question = menu.question();
+                assert!(
+                    question.contains("Goal 1 \"tidy the files in...\"")
+                        && question.contains("asks \"Which folder hold...\""),
+                    "{n}: {question}"
+                );
+                assert!(question.contains(&text), "{n}: {question}");
+                assert_eq!(most, n - 1, "a gap at {n}");
+                most = n;
+            }
+            None => {
+                assert!(
+                    reply.text.contains(&format!(
+                        "too long for the card (at most {most} characters here)"
+                    )) && reply.text.contains("type goal_answer 1"),
+                    "{n}: {reply:?}"
+                );
+            }
+        }
+    }
+    assert!((30..120).contains(&most), "{most}");
+    // Quote marks have their own reason.
+    host.calls.borrow_mut().push_back(call(
+        r#"{"name":"goal_answer","arguments":{"id":1,"text":"say 'hi' \"now\""}}"#,
+    ));
+    let quoted = shell.eval("answer goal 1: whatever");
+    assert!(
+        quoted
+            .text
+            .contains("cannot show quote marks or backslashes"),
+        "{quoted:?}"
+    );
+}
+
+#[test]
+fn words_that_would_change_on_the_way_are_refused_with_a_reason_on_both_paths() {
+    let (host, mut shell) = waiting_goal();
+    for text in ["caf\u{e9} stop".to_string(), "x".repeat(161)] {
+        let typed = shell.eval(&format!("goal_answer 1 {text}"));
+        assert!(
+            !typed.ok && typed.text.contains("would change on the way"),
+            "{typed:?}"
+        );
+    }
+    let json = format!(
+        r#"{{"name":"goal_answer","arguments":{{"id":1,"text":"{}"}}}}"#,
+        "caf\u{e9}"
+    );
+    host.calls.borrow_mut().push_back(call(&json));
+    let kai = shell.eval("answer goal 1: whatever");
+    assert!(kai.text.contains("would change on the way"), "{kai:?}");
+    assert_eq!(step(&mut shell, GOALS, "next"), "ok none");
+    // 160 plain characters pass whole.
+    let whole = shell.eval(&format!("goal_answer 1 {}", "x".repeat(160)));
+    assert!(whole.ok, "{whole:?}");
+    let queued = step(&mut shell, GOALS, "next");
+    assert_eq!(queued, format!("ok #2 goal-answer 1 {}", "x".repeat(160)));
+}
+
+#[test]
+fn a_call_from_a_turn_that_read_content_asks_too_and_a_no_agent_reaches_the_person_only_guard() {
+    let (host, mut shell) = waiting_goal();
+    host.calls.borrow_mut().push_back(call(ANSWER));
+    shell.steered = Some("note");
+    let asked = shell.eval("answer goal 1: the reports are in notes/q3");
+    shell.steered = None;
+    assert!(asked.confirm.is_some(), "{asked:?}");
+    assert_eq!(step(&mut shell, GOALS, "next"), "ok none");
+    // An agent acting under a goal's ceiling reaches the row and is refused by it.
+    let goals = shell.roster.caller(2).unwrap();
+    let admitted = shell
+        .roster
+        .admit_for_goal_in(&goals, 1, "fs_list", &agentabi::ROWS)
+        .unwrap();
+    shell.acting = Some(admitted);
+    let decision = agentabi::consent::Decision {
+        tier: agentabi::Tier::Ask,
+        why: agentabi::consent::Why::Added,
+    };
+    let values = [("id", String::from("1")), ("text", String::from("x"))];
+    let refused = shell.goal_call(9, "answer", "goal_answer", &values, decision);
+    shell.acting = None;
+    assert_eq!(refused, Reply::err(crate::goalrows::PERSON_ONLY));
     assert!(agentid::goalgrant::PERMISSION_ROWS.contains(&"goal_answer"));
     assert_eq!(step(&mut shell, GOALS, "next"), "ok none");
 }

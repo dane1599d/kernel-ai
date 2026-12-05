@@ -311,10 +311,24 @@ pub fn answer() -> Result<(), &'static str> {
         .map_err(|_| "goal-answer: the typed answer got no reply")?;
     let reply = String::from_utf8_lossy(&reply);
     log!("{CASE}: the person's own line answered {reply:?}");
-    if ask_box::shown() || !reply.starts_with("Done: goal 1 has your answer") {
+    if ask_box::shown() || !reply.contains("Done: goal 1 has your answer") {
         return Err("goal-answer: the person's own line was not taken with no card");
     }
-    listed("goal 1 done", STEPS_MS)?;
+    // The shell lists a goal goals ended as "ended", or as "done" once its report
+    // is in: either is the end.
+    let mut ended = false;
+    for _ in 0..STEPS_MS / 1_000 {
+        let reply = ipc::call("shell", GOALS_LINE, CALL_MS).unwrap_or_default();
+        let reply = String::from_utf8_lossy(&reply);
+        if reply.contains("goal 1 ended") || reply.contains("goal 1 done") {
+            ended = true;
+            break;
+        }
+        threads::sleep_ms(1_000);
+    }
+    if !ended {
+        return Err("goal-answer: goal 1 did not end after its answer");
+    }
     threads::sleep_ms(DONE_MS);
     log!("{CASE}: the answer went to the planner and the goal ended");
     Ok(())

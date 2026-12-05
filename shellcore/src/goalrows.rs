@@ -73,6 +73,7 @@ pub(crate) enum Waiting {
     /// `goal_answer`'s yes gives goal `goal`'s question this answer (`goalanswer`).
     Answer {
         goal: u64,
+        question: String,
         text: String,
     },
 }
@@ -499,7 +500,11 @@ impl Shell {
                 stopped,
             } => self.goal_extended(&pending, goal, (more, by_ms), stopped, how),
             Waiting::UndoSteps { goal, entries } => self.goal_steps_undone(goal, &entries),
-            Waiting::Answer { goal, text } => self.goal_answer_yes(&pending, goal, &text, how),
+            Waiting::Answer {
+                goal,
+                question,
+                text,
+            } => self.goal_answer_yes(&pending, (goal, &question), &text, how),
         };
         self.remember(&pending, &reply.text);
         // A cancel whose goal's steps are still live asks, on a card of its

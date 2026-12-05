@@ -521,7 +521,7 @@ pub(super) const CASES: &[TestCase] = &[
             "goal-answer: goal 1 waits for the person's answer",
             "goal-answer: Kai's goal_answer asks on the card with the exact words",
             "goal-answer: a no leaves goal 1 waiting",
-            "goal-answer: the person's own line answered \"Done: goal 1 has your answer",
+            "goal-answer: the person's own line answered \"ok Done: goal 1 has your answer",
             "goals: goal 1 done",
             "goal-answer: the answer went to the planner and the goal ended",
         ],

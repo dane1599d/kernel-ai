@@ -177,9 +177,9 @@ pub const GOAL_EXTEND: Action = Action {
 const ANSWER_ARGS: &[Arg] = &[ID, arg("text", ANSWER, Role::Payload)];
 /// The person's answer to a goal's question: one line, at most
 /// [`MAX_ANSWER`] characters.
-const ANSWER: ArgType = ArgType::Text { max: 200 };
+const ANSWER: ArgType = ArgType::Text { max: 160 };
 /// The most characters of an answer (`goalcore::MAX_ANSWER`).
-pub const MAX_ANSWER: usize = 200;
+pub const MAX_ANSWER: usize = 160;
 
 /// `goal_answer(id, text)`: the person's answer to the question a goal waits on.
 /// It always asks when a call makes it, with the goal, its question and the exact

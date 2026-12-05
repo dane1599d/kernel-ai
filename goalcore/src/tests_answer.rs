@@ -108,5 +108,9 @@ fn the_queued_answer_reads_back_and_refuses_what_it_did_not_write() {
     for bad in ["3", "3 ", "03 x", "x y", "3 \t", "3 caf\u{e9}"] {
         assert_eq!(queue::parse_answer(bad), None, "{bad:?}");
     }
-    assert_eq!(queue::parse_answer(&format!("3 {}", "y".repeat(201))), None);
+    assert_eq!(
+        queue::parse_answer(&format!("3 {}", "y".repeat(MAX_ANSWER + 1))),
+        None
+    );
+    assert!(queue::parse_answer(&format!("3 {}", "y".repeat(MAX_ANSWER))).is_some());
 }

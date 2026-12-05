@@ -23,8 +23,11 @@ use alloc::string::{String, ToString};
 use kaimem::remember::MAX_QUESTION;
 use termcore::once::{CallArg, call_text};
 
-/// The shortest cut of a goal's name or question the card still shows.
-const MIN_CUT: usize = 8;
+/// What the card keeps of the goal's name and of its question: the room left
+/// of its 120 characters is the answer's, so these are cut short; `show` has
+/// them whole.
+const NAME_CUT: usize = 20;
+const QUESTION_CUT: usize = 20;
 
 impl Shell {
     /// The person's typed `goal_answer <id> <text>`: `rest` is what follows the
@@ -52,63 +55,88 @@ impl Shell {
         goal: u64,
         values: &[(&'static str, String)],
     ) -> Reply {
-        let (text, name_and_question) =
+        let (text, (name, question)) =
             match self.answer_checked(goal, value(values, "text").unwrap_or_default()) {
                 Ok(checked) => checked,
                 Err(why) => return Reply::err(format!("not answered: {why}")),
             };
-        let (name, question) = name_and_question;
         // The card's call holds the exact words, so its Allow is for them only.
         let call = call_text(
             "goal_answer",
             &[CallArg::Int(goal as i64), CallArg::Text(&text)],
         )
         .unwrap_or_default();
-        let Some(asked) = card_question(goal, (&name, &question), &text, &call) else {
-            return Reply::err(format!(
-                "not answered: the card cannot show those words as they are; say them in \
-                 plain words, without quote marks, that fit one line of {MAX_QUESTION} characters \
-                 with the call; or type goal_answer {goal} and the words yourself"
-            ));
+        let asked = match card_question(goal, (&name, &question), &text, &call) {
+            Ok(asked) => asked,
+            Err(Cannot::Show) => {
+                return Reply::err(format!(
+                    "not answered: the card cannot show quote marks or backslashes; \
+                     type goal_answer {goal} and your words yourself"
+                ));
+            }
+            Err(Cannot::Fit(most)) => {
+                return Reply::err(format!(
+                    "not answered: those words are too long for the card (at most {most} \
+                     characters here); type goal_answer {goal} and your words yourself"
+                ));
+            }
         };
         let note = format!("goal {goal}, \"{name}\", asked \"{question}\"; you answer \"{text}\"");
-        let waiting = Waiting::Answer { goal, text };
+        let waiting = Waiting::Answer {
+            goal,
+            question,
+            text,
+        };
         self.goal_ask(id, request, &call, note, waiting, asked)
     }
 
-    /// The person's yes: the answer queued, if the goal still waits on its question.
+    /// The person's yes: the answer queued, if the goal still waits on the very
+    /// question the card showed (a newer question is not what they agreed to).
     pub(crate) fn goal_answer_yes(
         &mut self,
         pending: &Pending,
-        goal: u64,
+        (goal, question): (u64, &str),
         text: &str,
         how: How,
     ) -> Reply {
-        if let Err(why) = self.answer_checked(goal, text) {
-            return Reply::err(format!("not answered: {why}"));
+        match self.answer_checked(goal, text) {
+            Ok((_, (_, asking))) if asking == question => {}
+            Ok(_) => {
+                return Reply::err(format!(
+                    "goal {goal} now asks something else; nothing was answered"
+                ));
+            }
+            Err(why) => return Reply::err(format!("not answered: {why}")),
         }
         let consent = how.consent.clone();
         self.goal_answer_run(pending.id, &pending.request, goal, text, &consent)
     }
 
-    /// Goal `goal` waits on a question, and `text` has words: the answer as the
-    /// goal keeps it, and the goal's name and question.
+    /// Goal `goal` waits on a question, and `text` has words that reach the
+    /// planner as typed (one printable line of at most
+    /// [`goalcore::MAX_ANSWER`]; words changed or cut are refused, not
+    /// passed on changed): the answer, and the goal's name and question.
     fn answer_checked(
         &mut self,
         goal: u64,
         text: &str,
     ) -> Result<(String, (String, String)), String> {
-        let text = goalcore::answer_words(text)
+        let words = goalcore::answer_words(text)
             .ok_or_else(|| String::from("usage: goal_answer <goal> <your answer>"))?;
+        if words != text.trim() {
+            return Err(format!(
+                "your words would change on the way (plain printable characters only, at most {} of them); nothing was answered",
+                goalcore::MAX_ANSWER
+            ));
+        }
         let kept = self.goal_book.goal(goal)?;
         match (&kept.asking, kept.state) {
-            (Some(question), "running" | "paused") => {
-                Ok((text, (kept.text.clone(), question.clone())))
-            }
-            (_, state) if !matches!(state, "running" | "paused") => {
+            (Some(question), "running") => Ok((words, (kept.text.clone(), question.clone()))),
+            (Some(_), state) => Err(format!("goal {goal} is {state}; resume it first")),
+            (None, state) if !matches!(state, "running" | "paused") => {
                 Err(format!("goal {goal} is {state}"))
             }
-            _ => Err(format!("goal {goal} is not waiting for an answer")),
+            (None, _) => Err(format!("goal {goal} is not waiting for an answer")),
         }
     }
 
@@ -172,34 +200,32 @@ impl Shell {
     }
 }
 
-/// The card's question: the goal's name and what it asked, cut to fit, and the
-/// exact words of the answer. `None` if the answer does not reach the card as it
-/// is (the card shows printable ASCII, no quote marks), or does not fit.
-fn card_question(goal: u64, asked: (&str, &str), text: &str, call: &str) -> Option<String> {
+/// Why a card cannot hold an answer.
+enum Cannot {
+    /// The card shows no quote mark or backslash as typed.
+    Show,
+    /// Too long with the call: at most this many characters of answer fit.
+    Fit(usize),
+}
+
+/// The card's question: the goal's name and what it asked, each cut short, and
+/// the call holding the exact words of the answer.
+fn card_question(goal: u64, asked: (&str, &str), text: &str, call: &str) -> Result<String, Cannot> {
     let (name, question) = asked;
     if shown(text) != text || call.is_empty() {
-        return None;
+        return Err(Cannot::Show);
     }
-    let bare = format!("Answer with {call}? y/n");
-    if bare.len() > MAX_QUESTION {
-        return None;
+    let (name, question) = (
+        cut(&shown(name), NAME_CUT),
+        cut(&shown(question), QUESTION_CUT),
+    );
+    let made = format!("Goal {goal} \"{name}\" asks \"{question}\": {call}? y/n");
+    match made.len() > MAX_QUESTION {
+        false => Ok(made),
+        true => Err(Cannot::Fit(
+            text.len().saturating_sub(made.len() - MAX_QUESTION),
+        )),
     }
-    let shaped = |name: &str, question: &str| {
-        format!("Goal {goal}, \"{name}\" asks \"{question}\". Answer with {call}? y/n")
-    };
-    let room = MAX_QUESTION.checked_sub(shaped("", "").len())?;
-    let (name, question) = (shown(name), shown(question));
-    // The question gets more of the room than the name: it is what is answered.
-    let each = room / 2;
-    let name_room = each.min(name.len()).max(MIN_CUT.min(name.len()));
-    let question_room = room.saturating_sub(name_room);
-    if question_room < MIN_CUT.min(question.len()) {
-        return Some(bare);
-    }
-    Some(shaped(
-        &cut(&name, name_room),
-        &cut(&question, question_room),
-    ))
 }
 
 /// `words` cut with `...` to at most `room` bytes.

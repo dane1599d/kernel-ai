@@ -123,14 +123,14 @@ pub fn now_ms(boot_ns: u64) -> u64 {
 
 /// Most characters of a person's answer to a goal's question
 /// (`agentabi::MAX_ANSWER`).
-pub const MAX_ANSWER: usize = 200;
+pub const MAX_ANSWER: usize = 160;
 
 /// A person's answer as the goal keeps it: one printable line of at most
 /// [`MAX_ANSWER`] characters (anything else a `?`), or `None` if it has no words.
 pub fn answer_words(text: &str) -> Option<alloc::string::String> {
     match text.trim().is_empty() {
         true => None,
-        false => Some(valid::clean(text)),
+        false => Some(valid::clean(text).chars().take(MAX_ANSWER).collect()),
     }
 }
 

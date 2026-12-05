@@ -511,10 +511,9 @@ impl Goal {
     /// printable line of at most [`crate::MAX_ANSWER`] characters) until that plan
     /// is made. An answer with no words is no answer.
     pub fn answered(&mut self, text: &str) -> Result<(), Refusal> {
-        let blank = text.trim().is_empty();
-        let text = valid::clean(text);
+        let words = crate::answer_words(text);
         match (&self.state, &self.waiting) {
-            (State::Waiting, Some(Ask { proposal: None, .. })) if blank => {
+            (State::Waiting, Some(Ask { proposal: None, .. })) if words.is_none() => {
                 Err(Refusal::EmptyAnswer)
             }
             (
@@ -527,7 +526,7 @@ impl Goal {
             ) => {
                 self.answer = Some(crate::goal::Answer {
                     question: why.clone(),
-                    text,
+                    text: words.unwrap_or_default(),
                 });
                 self.waiting = None;
                 self.state = State::Active;
