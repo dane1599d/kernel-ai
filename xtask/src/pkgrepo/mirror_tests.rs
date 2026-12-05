@@ -19,7 +19,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 /// One request a connection, as the kernel's exchange sends it.
-struct Tcp(u16);
+pub(super) struct Tcp(pub(super) u16);
 
 impl Exchange for Tcp {
     fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>, String> {
@@ -50,7 +50,7 @@ fn file<'a>(repo: &'a Repository, path: &str) -> &'a [u8] {
     &found.unwrap_or_else(|| panic!("no {path}")).1
 }
 
-fn serve(repo: &Repository) -> u16 {
+pub(super) fn serve(repo: &Repository) -> u16 {
     let copy = Repository {
         files: repo.files.clone(),
     };
@@ -58,14 +58,18 @@ fn serve(repo: &Repository) -> u16 {
 }
 
 /// A device that trusts `repo`'s root, as the image's.
-fn device(repo: &Repository) -> MemVolume {
+pub(super) fn device(repo: &Repository) -> MemVolume {
     let mut vol = MemVolume::default();
     let root = file(repo, "metadata/1.root.json");
     vol.write(&format!("{TUF_DIR}/root.json"), root).unwrap();
     vol
 }
 
-fn listing(vol: &mut MemVolume, port: u16, now: Time) -> (Result<Listing, String>, usize) {
+pub(super) fn listing(
+    vol: &mut MemVolume,
+    port: u16,
+    now: Time,
+) -> (Result<Listing, String>, usize) {
     let mut mirror = Mirror::new(Tcp(port));
     let listing = mirror::index(&mut mirror, &mut TufCache { vol }, now.0);
     (listing, mirror.requests)
@@ -345,40 +349,6 @@ fn a_package_top_level_targets_names_too_is_read_from_packages() {
     assert_eq!(checked.refused, honest_image.refused);
     assert_eq!(checked.indexes, honest_image.indexes);
     assert!(checked.packages.iter().any(|(e, _)| e.name == "notes"));
-}
-
-/// An agent the mirror lists is refused by name and never listed: agents come
-/// from the image's repository alone, checked as agents (P4b).
-#[test]
-fn the_mirror_lists_no_agent() {
-    let header_text = "kai-package 1\nname agentfix\nversion 1.0.0\nkind agent\n\
-        summary A test agent\nlicence MIT\n"
-        .to_string();
-    let agent = super::Package {
-        header: kaipkg::header::Header::parse_with(&header_text, true).unwrap(),
-        bytes: kaipkg::bundle::build(&[
-            (kaipkg::bundle::HEADER, header_text.as_bytes()),
-            (kaipkg::bundle::AGENT, b"\0asm"),
-        ]),
-        header_text,
-        actions: Vec::new(),
-        grants: vec![kaipkg::catalog::agent_grant(1)],
-        effects: Vec::new(),
-    };
-    let repo = tuf::build(&[notes(), agent], &keys(1), NOW).unwrap();
-    let port = serve(&repo);
-    let mut vol = device(&repo);
-    let listing = listing(&mut vol, port, NOW).0.unwrap();
-    let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, ["notes"]);
-    assert!(listing.indexes.iter().all(|i| i.kind != "agent"));
-    let refused = &listing.refused;
-    assert!(
-        refused
-            .iter()
-            .any(|(p, why)| p.contains("agentfix") && why.contains("mirror")),
-        "{refused:?}"
-    );
 }
 
 /// A mirror target indexed as data, or as an app, whose bytes carry an

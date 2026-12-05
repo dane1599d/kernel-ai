@@ -19,6 +19,7 @@ extern crate alloc;
 
 mod act_tests;
 mod agent_desk_tests;
+mod agent_mirror_tests;
 mod agent_net_budget_tests;
 mod agent_net_fetch_tests;
 mod agent_pkg_install_tests;

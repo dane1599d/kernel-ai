@@ -8,17 +8,23 @@
 //!   whose index grant is its count of actions, is listed in the catalogue
 //!   ([`offer`]); the rest are refused by name.
 //! - `agent-manifest <name>`: the installed agent's, else the image's offer's,
-//!   checked manifest, `ok <name> sha256=<hex> place=<installed|image>
+//!   else the online catalogue's held one's ([`super::agent_mirror`]),
+//!   checked manifest, `ok <name> sha256=<hex> place=<installed|image|mirror>
 //!   may-run=<yes|no|net>` and the manifest's text on the lines after (`net`:
 //!   its line would run it, but not with the manifest's network). The shell
 //!   asks with it, mints a badge only for a `may-run=yes`, and installs that
 //!   sha256 and no other.
+//! - `agent-manifest <name> sha256=<hex>`: the same, except that an agent not
+//!   installed now whose object at that sha256 the store still holds, as an
+//!   earlier generation left it, answers `place=stored` from that object: what
+//!   the shell's undo of a remove switches back to, with nothing fetched, so
+//!   an agent whose offer was taken at its install can still come back.
 //! - `agent-install <name> sha256=<hex> badge=<n>`: the image's package of
-//!   that SHA-256, fetched again under metadata verified now and checked,
+//!   that SHA-256, fetched again under metadata verified now, or the online
+//!   catalogue's bytes held since its listing at that SHA-256, and checked,
 //!   installed as a new generation and run under the badge; if it cannot run,
 //!   the generation is switched back. `ok <name> generation <n> from <parent>
-//!   as <label>`. Only signed packages: never a file, and never the mirror's
-//!   yet.
+//!   as <label>`. Only signed packages: never a file.
 //! - `agent-remove <name>`: an installed agent's package removed as a new
 //!   generation, and the agent withdrawn. `ok generation <n> from <parent>`.
 //!   The shell's undo is `switch-back`, then `agent-run`.
@@ -37,6 +43,7 @@
 
 use super::super::{BootRepo, CALL_MS, KNOWN, Memory, NoLedger, app_artifact, now, supervisor};
 use super::ACTION;
+use super::agent_mirror;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -54,7 +61,7 @@ pub(crate) const TEST_BOOT: &str = "test.boot";
 /// The bytes of an object `agent-list` reads for its header.
 const HEAD_BYTES: u32 = 4096;
 /// The most bytes an agent package may be: its component and a header.
-const MAX_PACKAGE: u64 = kabi::live::MAX_ARTIFACT as u64 + 64 * 1024;
+pub(crate) const MAX_PACKAGE: u64 = kabi::live::MAX_ARTIFACT as u64 + 64 * 1024;
 
 type Vol = FsVolume<super::super::Calls>;
 
@@ -70,14 +77,30 @@ pub(crate) fn offer(agents: &[(Entry, Vec<u8>, Index)]) {
     }
 }
 
-/// `agent-manifest <name>`.
-pub(crate) fn manifest(vol: &mut Vol, name: &str) -> Result<String, String> {
-    let (bytes, place) = match installed(vol, name)? {
-        Some(bytes) => (bytes, "installed"),
-        None => {
-            let sha = offered(name)?;
-            (kaipkg::image::fetch(&mut BootRepo, name, &sha)?.1, "image")
+/// `agent-manifest <name> [sha256=<hex>]`.
+pub(crate) fn manifest(vol: &mut Vol, rest: &str) -> Result<String, String> {
+    let (name, at) = match rest.split_once(' ') {
+        None => (rest, None),
+        Some((name, sha)) => {
+            let sha = sha
+                .strip_prefix("sha256=")
+                .and_then(kaipkg::unhex)
+                .ok_or("agent-manifest takes <name> [sha256=<64 hex digits>]")?;
+            (name, Some(sha))
         }
+    };
+    let held = match at {
+        Some(sha) => kept(vol, &sha)?,
+        None => None,
+    };
+    let (bytes, place) = match (installed(vol, name)?, held) {
+        (Some(bytes), _) => (bytes, "installed"),
+        (None, Some(bytes)) => (bytes, "stored"),
+        (None, None) => match (offered(name), agent_mirror::bytes(name)) {
+            (Ok(sha), _) => (kaipkg::image::fetch(&mut BootRepo, name, &sha)?.1, "image"),
+            (Err(_), Some(bytes)) => (bytes, "mirror"),
+            (Err(why), None) => return Err(why),
+        },
     };
     let checked = check(&bytes, name)?;
     // The manifest's network is held to the line before the card shows it.
@@ -112,12 +135,17 @@ pub(crate) fn install_signed(vol: &mut Vol, rest: &str) -> Result<String, String
     if stored(vol, name)?.is_some() {
         return Err(format!("{name} is installed already"));
     }
-    // Only what the image offers, which passed `offer`'s checks: not another
-    // version of it, nor one whose index grant is not its count of actions.
-    if offered(name)? != sha {
-        return Err(format!("the image offers {name} at another sha256"));
-    }
-    let (entry, bytes) = kaipkg::image::fetch(&mut BootRepo, name, &sha)?;
+    // Only what the image offers, which passed `offer`'s checks, or the bytes
+    // the online catalogue's listing pinned: not another version of it, nor
+    // one whose index grant is not its count of actions.
+    let (entry, bytes) = match offered(name) {
+        Ok(offered) if offered != sha => {
+            return Err(format!("the image offers {name} at another sha256"));
+        }
+        Ok(_) => kaipkg::image::fetch(&mut BootRepo, name, &sha)?,
+        Err(why) if !agent_mirror::holds(name) => return Err(why),
+        Err(_) => agent_mirror::take(name, &sha)?,
+    };
     let checked = check(&bytes, name)?;
     let store = Store::default();
     let mut ledger = NoLedger;
@@ -297,6 +325,13 @@ fn stored(vol: &mut dyn Volume, name: &str) -> Result<Option<Vec<u8>>, String> {
         .read(&store::object_path(&package.sha))?
         .ok_or_else(|| format!("{name}'s object is not in the store"))?;
     Ok(Some(object))
+}
+
+/// The agent object at `sha`, if the store holds it whole: [`manifest`]'s
+/// check then reads it as hostile, and as the name asked for.
+fn kept(vol: &mut dyn Volume, sha: &kaipkg::Sha) -> Result<Option<Vec<u8>>, String> {
+    let object = vol.read(&store::object_path(sha))?;
+    Ok(object.filter(|bytes| kaipkg::sha256(bytes) == *sha && is_agent(bytes)))
 }
 
 /// Whether `object`'s own header says `kind agent`.

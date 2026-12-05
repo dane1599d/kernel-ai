@@ -9,6 +9,8 @@
 //!   `interactive` agent to an open window. An agent's own step may not
 //!   install an agent at all.
 //! - **The card** is made here, never from the manifest's words: the call,
+//!   "from the online catalogue" when `pkg` holds it from that listing
+//!   (`place=mirror`) rather than the image,
 //!   that it acts while you are away, and the counts of its actions, its
 //!   memory and its network, with the highlight on Deny. The full patterns
 //!   and budgets are `show` on the card, or `show agent <name>`.
@@ -38,6 +40,8 @@ use kaiagent::Manifest;
 
 /// Why an agent's step is refused an agent install.
 const NOT_BY_AGENTS: &str = "an agent may not install or remove agents";
+/// Where the card says an agent the online catalogue offers comes from.
+const FROM_CATALOGUE: &str = "from the online catalogue";
 /// Why the card asks.
 const WHY: &str = "an agent's install always asks";
 
@@ -53,6 +57,8 @@ pub(crate) struct Offer {
     pub(crate) manifest: Manifest,
     pub(crate) sha: [u8; 32],
     pub(crate) installed: bool,
+    /// Offered by the online catalogue, not the image: its card says so.
+    mirrored: bool,
     may_run: bool,
     /// Its line would run it, but its manifest's network is wider than the
     /// line allows (P5 task 14): nothing is asked.
@@ -90,7 +96,11 @@ impl Shell {
             return Some(Reply::err(format!("Not asked: {why}")));
         }
         let call = crate::packages::call("pkg_install", names);
-        let question = match question(&call, &offer.manifest, decision) {
+        let asks = match offer.mirrored {
+            true => format!("{call} {FROM_CATALOGUE}"),
+            false => call.clone(),
+        };
+        let question = match question(&asks, &offer.manifest, decision) {
             Ok(question) => question,
             Err(Unasked::Network) => {
                 return Some(Reply::err(format!("Not asked: {name}{TOO_LONG}")));
@@ -259,7 +269,24 @@ impl Shell {
     /// `pkg`'s verified manifest for agent `name`: `None` when `pkg` has no
     /// agent of that name to offer.
     pub(crate) fn offered_agent(&mut self, name: &str) -> Result<Option<Offer>, String> {
-        let text = match self.host.agent_pkg(&format!("agent-manifest {name}")) {
+        self.agent_manifest(name, &format!("agent-manifest {name}"))
+    }
+
+    /// [`Shell::offered_agent`], or its package at `sha` that the store still
+    /// holds from an earlier generation (`place=stored`): what an undo of a
+    /// remove switches back to, though no image nor catalogue offers it now.
+    pub(crate) fn offered_agent_at(
+        &mut self,
+        name: &str,
+        sha: &[u8; 32],
+    ) -> Result<Option<Offer>, String> {
+        let ask = format!("agent-manifest {name} sha256={}", hex(sha));
+        self.agent_manifest(name, &ask)
+    }
+
+    /// `pkg`'s answer to `ask`, agent `name`'s manifest.
+    fn agent_manifest(&mut self, name: &str, ask: &str) -> Result<Option<Offer>, String> {
+        let text = match self.host.agent_pkg(ask) {
             Ok(Ok(text)) => text,
             // Not an agent: P1's packages say what it is. Any other refusal
             // is pkg's to tell, never hidden behind P1's (r242).
@@ -452,8 +479,8 @@ fn rows(manifest: &Manifest) -> (usize, usize) {
     (held, groups.count())
 }
 
-/// `ok <name> sha256=<hex> place=<installed|image> may-run=<yes|no|net>` and the
-/// manifest after it, every word checked.
+/// `ok <name> sha256=<hex> place=<installed|image|mirror|stored>
+/// may-run=<yes|no|net>` and the manifest after it, every word checked.
 fn offer(name: &str, text: &str) -> Result<Offer, String> {
     let shape = || format!("pkg's manifest answer for {name} is out of shape");
     let (head, manifest) = text.split_once('\n').ok_or_else(shape)?;
@@ -465,9 +492,11 @@ fn offer(name: &str, text: &str) -> Result<Offer, String> {
         .strip_prefix("sha256=")
         .and_then(crate::agentrestore::unhex)
         .ok_or_else(shape)?;
-    let installed = match *place {
-        "place=installed" => true,
-        "place=image" => false,
+    let (installed, mirrored) = match *place {
+        "place=installed" => (true, false),
+        "place=image" => (false, false),
+        "place=mirror" => (false, true),
+        "place=stored" => (false, false),
         _ => return Err(shape()),
     };
     let (may_run, net_wider) = match *runs {
@@ -485,6 +514,7 @@ fn offer(name: &str, text: &str) -> Result<Offer, String> {
         manifest,
         sha,
         installed,
+        mirrored,
         may_run,
         net_wider,
     })

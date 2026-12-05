@@ -43,6 +43,7 @@ pub(crate) fn run(test: SelfTest) {
         SelfTest::AgentNetWide => run_case(agent_net_budget_tests::wide_check),
         SelfTest::AgentNetFetch => run_case(agent_net_fetch_tests::check),
         SelfTest::AgentPkgInstall => run_case(agent_pkg_install_tests::check),
+        SelfTest::AgentMirrorInstall => run_case(agent_mirror_tests::check),
         SelfTest::AppBuild { deny } => run_case(|| app_build_tests::check(deny)),
         SelfTest::Scripts => run_case(script_tests::check),
         SelfTest::Act(which) => run_case(|| act_tests::check(which)),

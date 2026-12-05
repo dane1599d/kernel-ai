@@ -25,6 +25,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentNetWide
             | SelfTest::AgentNetFetch
             | SelfTest::AgentPkgInstall
+            | SelfTest::AgentMirrorInstall
             | SelfTest::AppBuild { .. }
             | SelfTest::Scripts
             | SelfTest::Act(_)
@@ -195,6 +196,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
         SelfTest::AgentNetWide => crate::agent_net_budget_tests::wide_plan(),
         SelfTest::AgentNetFetch => crate::agent_net_fetch_tests::plan(),
         SelfTest::AgentPkgInstall => crate::agent_pkg_install_tests::plan(),
+        SelfTest::AgentMirrorInstall => crate::agent_mirror_tests::plan(),
         SelfTest::AppBuild { .. } => crate::app_build_tests::plan(),
         SelfTest::AppEditorBuild => crate::app_editor_build_tests::plan(),
         SelfTest::Edit | SelfTest::Manifest | SelfTest::ManifestGood => {
@@ -241,6 +243,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentNetWide
             | SelfTest::AgentNetFetch
             | SelfTest::AgentPkgInstall
+            | SelfTest::AgentMirrorInstall
             | SelfTest::AppBuild { .. }
             | SelfTest::AppEditorBuild
     ) {

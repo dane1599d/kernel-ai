@@ -87,9 +87,7 @@ fn main() -> i32 {
         Some(step @ ("mirror" | "mirror-again" | "mirror-tampered" | "mirror-rollback")) => {
             mirror(&mut vol, step)
         }
-        Some(step @ ("online" | "online-again" | "online-tampered" | "online-rollback")) => {
-            online::run(&mut vol, step, args)
-        }
+        Some(step) if online::STEPS.contains(&step) => online::run(&mut vol, step, args),
         // The system's boot: the image's repository, no case file.
         None => image(&mut vol, None),
         Some(other) => Err(format!(

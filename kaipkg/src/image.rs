@@ -253,7 +253,9 @@ pub fn entry(target: &TargetFile, bytes: &[u8]) -> Result<Entry, String> {
     entry_and_index(target, bytes).map(|(entry, _)| entry)
 }
 
-fn entry_and_index(target: &TargetFile, bytes: &[u8]) -> Result<(Entry, Index), String> {
+/// [`entry`], and the index entry it was read from: a mirror's agent is
+/// checked by it too (`crate::mirror::pin_agent`).
+pub fn entry_and_index(target: &TargetFile, bytes: &[u8]) -> Result<(Entry, Index), String> {
     let index = Index::parse(target)?;
     let files = bundle::files(bytes)?;
     let text = files

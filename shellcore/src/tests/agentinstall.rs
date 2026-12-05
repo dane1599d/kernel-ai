@@ -549,3 +549,36 @@ fn a_picked_install_keeps_its_reason_and_its_whole_network() {
         "Not asked: notes-agent's network is too long to show on the card, so it can't be installed"
     );
 }
+
+/// An agent the online catalogue offers (`place=mirror`) asks as the
+/// image's does, and its card says where it comes from; an unknown place is
+/// refused as out of shape.
+#[test]
+fn an_agent_from_the_online_catalogue_says_so_on_its_card() {
+    let (host, mut shell) = offered();
+    let mirrored = |place: &str| {
+        host.agent_pkg
+            .borrow_mut()
+            .retain(|(asked, _)| asked != "agent-manifest notes-agent");
+        let text = format!(
+            "notes-agent sha256={} place={place} may-run=yes\n{}",
+            hex(&SHA),
+            manifest().format()
+        );
+        answer(&host, "agent-manifest notes-agent", Ok(&text));
+    };
+    mirrored("mirror");
+    let asked = shell.eval("install notes-agent");
+    let menu = Menu::decode(&asked.to_wire()).unwrap_or_else(|_| panic!("{asked:?}"));
+    assert_eq!(
+        menu.question(),
+        "pkg_install(\"notes-agent\") from the online catalogue? It acts while you are away: 2 actions, 50000 tokens a day."
+    );
+    assert_eq!(menu.call(), CALL);
+    assert!(!changed(&host, &mut shell), "{:?}", requests(&host));
+    let allowed = allow(&host, &mut shell, &asked);
+    assert!(allowed.ok, "{allowed:?}");
+    mirrored("cloud");
+    let refused = shell.eval("install notes-agent");
+    assert!(refused.text.contains("out of shape"), "{refused:?}");
+}
