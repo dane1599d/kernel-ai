@@ -36,6 +36,13 @@
 //!   left. It sends those 8 KiB, and once the echo is back, a receive, a
 //!   further send and a new connect are each refused with Permission, the
 //!   echo left unread (bug hunt 5's H5-18).
+//! - `stream=agent-send` and `stream=agent-connect` (`agent-net-budget`, P5
+//!   task 14): its `NetDest` is a packaged agent's own, made from its
+//!   manifest's `net` line, which names `kai.test` on port 443. It resolves
+//!   `kai.test` on it, a lookup counted against the day; with 100 bytes of
+//!   the day left after it, a stream connects and an 8 KiB send on it is
+//!   refused with Permission; with none left, a resolve and a connect to the
+//!   address resolved before are.
 //! - `stream=budget-end`: its `NetDest` is an agent's, with 8 bytes of the
 //!   day left. It sends `bye\n`, which the echo server sends back and then
 //!   closes; reading it spends the day, and a receive once the stream ended
@@ -172,6 +179,8 @@ fn main() -> i32 {
             "replace" => stream_replace(dest, port),
             "budget" => stream_budget(dest, port),
             "budget-end" => stream_budget_end(dest, port),
+            "agent-send" => agent_over(dest, true),
+            "agent-connect" => agent_over(dest, false),
             _ => Err(format!("no stream mode {mode}")),
         };
         return match result {
@@ -549,3 +558,40 @@ fn stream_budget(dest: Handle, port: u16) -> Result<(), String> {
     );
     Ok(())
 }
+
+/// `stream=agent-send` (`send`) and `stream=agent-connect`: see the module's
+/// comment.
+fn agent_over(dest: Handle, send: bool) -> Result<(), String> {
+    let mut addresses = [[0u8; 4]; kabi::net::MAX_ADDRESSES];
+    let resolved = sys::resolve_on(dest, "kai.test", &mut addresses);
+    if !send {
+        // The day is spent: the lookup is refused, and a connect to the
+        // address the record resolved before is too.
+        if resolved != Err(Error::Permission) {
+            return Err(format!("a resolve past the day's bytes gave {resolved:?}"));
+        }
+        let connected = sys::net_connect(dest, KAI_TEST, 443, 0);
+        if connected != Err(Error::Permission) {
+            return Err(format!("a connect past the day's bytes gave {connected:?}"));
+        }
+        println!("past its day's bytes, the agent's resolve and connect were refused");
+        return Ok(());
+    }
+    let count = resolved.map_err(|e| format!("resolve kai.test on the agent's handle: {e:?}"))?;
+    if count == 0 || addresses[0] != KAI_TEST {
+        return Err(format!("kai.test resolved to {:?}", &addresses[..count]));
+    }
+    let stream = sys::net_connect(dest, KAI_TEST, 443, 0)
+        .map_err(|e| format!("a connect with room left: {e:?}"))?;
+    let day = alloc::vec![b'k'; kabi::net::STREAM_MAX_CALL];
+    let sent = sys::net_send(stream, &day);
+    let _ = sys::net_close(stream);
+    if sent != Err(Error::Permission) {
+        return Err(format!("an 8 KiB send past the day's bytes gave {sent:?}"));
+    }
+    println!("an 8 KiB send past the agent's day's bytes was refused whole");
+    Ok(())
+}
+
+/// `kai.test`'s address in xtask's DNS fixture (`netcore::fixture`).
+const KAI_TEST: [u8; 4] = [10, 0, 2, 99];

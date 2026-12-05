@@ -138,6 +138,13 @@ impl DayMeter {
     pub fn budget(&self) -> u64 {
         self.budget
     }
+
+    /// A new budget for the same day: what was counted stays counted, and the
+    /// day does not turn, so a change never buys a fresh day (an agent whose
+    /// manifest's bytes a day changed, started again on the same meter).
+    pub fn set_budget(&mut self, budget: u64) {
+        self.budget = budget;
+    }
 }
 
 #[cfg(test)]
@@ -210,6 +217,24 @@ mod tests {
         meter.refund(CAP - 10, 3);
         assert_eq!(meter.used(), MIB - 90);
         assert!(meter.try_receive(CAP, 3).is_some());
+    }
+
+    #[test]
+    fn a_new_budget_keeps_the_day_and_what_it_counted() {
+        let mut meter = DayMeter::from_mib(10, 7);
+        assert!(meter.try_send(4 * MIB, 7).is_ok());
+        // Lowered under what was counted: nothing more moves today.
+        meter.set_budget(MIB);
+        assert_eq!(meter.used(), 4 * MIB);
+        assert!(!meter.has_room(7));
+        // A clock gone back is still the same day, with the same count.
+        assert!(meter.try_send(1, 6).is_err());
+        // Raised: only the difference is left.
+        meter.set_budget(5 * MIB);
+        assert!(meter.try_send(MIB, 7).is_ok());
+        assert!(meter.try_send(1, 7).is_err());
+        // The next day starts again on the new budget.
+        assert!(meter.try_send(5 * MIB, 8).is_ok());
     }
 
     #[test]

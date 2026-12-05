@@ -8,6 +8,9 @@
 //! - a query with no `Dir`, with a `File`, or with a `Dir` that cannot read or
 //!   cannot list is answered `err` and finds nothing.
 //!
+//! Its own writes retry while `fs` answers Busy: `index` may hold `fs`'s one
+//! action for a batch while this starts (S3b), and that is not a failure.
+//!
 //! It prints a line for each step that passed, or `searchcheck: FAIL ...`,
 //! leaves `searchcheck.ok` in the home folder for the kernel's half once all
 //! passed, then idles: the supervisor would restart an exited service.
@@ -20,10 +23,10 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use fsproto::How;
+use fsproto::{Error, How, Reply as FsReply, Request as FsRequest};
 use kabi::handle::{Handle, Rights};
 use searchcore::text::{Reply, Request};
-use user::kaifs::{folder, home, open, write_at};
+use user::kaifs::{ask, home, open};
 use user::{println, sys};
 
 user::entry!(main);
@@ -32,6 +35,10 @@ const CALL_MS: u64 = 30_000;
 /// How long a walk gets to index the two files.
 const WAIT_MS: u64 = 120_000;
 const POLL_MS: u64 = 500;
+/// Tries of a change while another caller's action keeps `fs` Busy, as
+/// search's own store retries: about 10 s in all.
+const BUSY_TRIES: u32 = 500;
+const BUSY_MS: u64 = 20;
 /// The words both files hold; the query is two of them.
 const TEXT: &[u8] = b"the lighthouse keeper's ledger lists the storms of the winter";
 const QUERY: &str = "lighthouse ledger";
@@ -114,16 +121,57 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+/// `request` on `on`, asked again while `fs` answers Busy (another caller's
+/// action is open), a bounded number of times; any other answer is returned.
+fn changed(on: Handle, request: FsRequest) -> Result<(FsReply, Option<Handle>), String> {
+    let mut tries = 0;
+    loop {
+        match ask(on, request.clone())? {
+            (FsReply::Failed(Error::Busy), _) if tries < BUSY_TRIES => {
+                tries += 1;
+                sys::sleep_ms(BUSY_MS);
+            }
+            answer => return Ok(answer),
+        }
+    }
+}
+
+/// `name` under `dir`, opened with `rights`, or made `how` if it is not there.
+fn made(dir: Handle, name: &str, how: How, rights: Rights) -> Result<Handle, String> {
+    if let Some(handle) = open(dir, name, How::Existing, rights)? {
+        return Ok(handle);
+    }
+    let request = FsRequest::Open {
+        path: name.into(),
+        rights: rights.bits(),
+        how,
+    };
+    match changed(dir, request)? {
+        (FsReply::Opened(..), Some(handle)) => Ok(handle),
+        other => Err(format!("making {name}: {other:?}")),
+    }
+}
+
+/// The folder `name` under `home`, made if it is not there.
+fn folder(home: Handle, name: &str) -> Result<Handle, String> {
+    let rights = Rights::READ | Rights::WRITE | Rights::ENUMERATE | Rights::CREATE | Rights::DELETE;
+    made(home, name, How::Mkdir, rights)
+}
+
 /// `TEXT` in `name` under `dir`, made if it is not there.
 fn write(dir: Handle, name: &str) -> Result<(), String> {
-    let rights = Rights::READ | Rights::WRITE;
-    let file = match open(dir, name, How::Existing, rights)? {
-        Some(file) => file,
-        None => open(dir, name, How::CreateFile, rights)?.ok_or("not made")?,
+    const _: () = assert!(TEXT.len() <= fsproto::MAX_DATA);
+    let file = made(dir, name, How::CreateFile, Rights::READ | Rights::WRITE)?;
+    let request = FsRequest::Write {
+        off: 0,
+        data: TEXT.to_vec(),
     };
-    write_at(file, 0, TEXT)?;
+    let wrote = changed(file, request);
     let _ = sys::handle_close(file);
-    Ok(())
+    match wrote? {
+        (FsReply::Done, _) => Ok(()),
+        other => Err(format!("writing {name}: {other:?}")),
+    }
 }
 
 /// A copy of `handle` with `rights`, DUPLICATE and TRANSFER, to move with a
