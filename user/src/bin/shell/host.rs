@@ -462,10 +462,14 @@ impl Host for System {
             // Lost earlier in the line: this log would name its number,
             // which this very write would commit as.
             self.files.land()?;
-            return self
+            // Its own commit takes a number from the counter the files' share: one
+            // that was a Commit with no answer, dropped, is this one's now.
+            let wrote = self
                 .state
-                .write(files::LOG, text, self.files.next_action())
-                .map_err(LogFailed::Failed);
+                .write_committed(files::LOG, text, self.files.next_action())
+                .map_err(LogFailed::Failed)?;
+            self.files.heard_commit(wrote);
+            return self.files.land();
         }
         // `fs` may save a held write here and drop the action, before the
         // Commit: `land` hears that too.

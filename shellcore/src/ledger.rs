@@ -29,6 +29,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+/// Why an action that got no answer to its Commit did not land: `fs` handed its
+/// number out again.
+pub const REISSUED: &str = "fs gave no answer to its Commit and handed its number out again";
+
+/// Said to a caller whose action `fs` began as the number of a Commit that got
+/// no answer (`Files::begin` refuses it); the door tells a refusal that is this
+/// one from the rest by it.
+pub const REISSUED_BEGIN: &str =
+    "fs gave no answer to the last Commit and began this action as its number";
+
 /// What an `undo` of a generation does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Undo {
@@ -47,6 +57,12 @@ pub struct Ledger {
     open: Option<u64>,
     lost: Option<u64>,
     unlanded: Option<u64>,
+    /// The generation of a Commit `fs` gave no answer to: whether it landed is
+    /// not known, and the next action's number says ([`Ledger::reissued`]).
+    ambiguous: Option<u64>,
+    /// `unlanded` is a number `fs` handed out again after a Commit with no
+    /// answer: its words say so, not that `fs` dropped it before a Commit.
+    no_answer: bool,
 }
 
 impl Ledger {
@@ -67,10 +83,52 @@ impl Ledger {
     /// changes landed with it, or take the landed ones out with them.
     pub fn may_begin(&self) -> Result<(), String> {
         match self.unlanded {
+            Some(_) if self.no_answer => Err(format!(
+                "Dropped: {REISSUED}; no more file changes until the log says so"
+            )),
             Some(_) => Err(String::from(
                 "Dropped: fs dropped this line's earlier file changes, so it makes no more",
             )),
             None => Ok(()),
+        }
+    }
+
+    /// The Commit of `generation` got no answer. If `fs` dropped it, the next
+    /// action begins as the same number, and a log with two entries of one
+    /// generation would restore one's files for the other's undo.
+    pub fn commit_unknown(&mut self, generation: u64) {
+        self.ambiguous = Some(generation);
+    }
+
+    /// Whether a Commit that got no answer is not yet known to have landed or
+    /// not.
+    pub fn unsure(&self) -> bool {
+        self.ambiguous.is_some()
+    }
+
+    /// An action `fs` began as `generation`: whether that is the number of a
+    /// Commit that got no answer, which then did not land (`fs` hands out a
+    /// number once it is committed). It is lost, as a refused one is, and
+    /// the caller refuses this action: the earlier one's log entry is told so
+    /// before another entry carries its number. Any other number says the
+    /// earlier Commit landed.
+    pub fn reissued(&mut self, generation: u64) -> bool {
+        self.seen(generation)
+    }
+
+    /// Something committed as `generation` (the log's own write, a restore, a
+    /// build's file) or began as it: `fs`'s counter moves only on a commit, so
+    /// the number of a Commit that got no answer, handed out again, is that
+    /// Commit dropped, and a later one says it landed. Whether it was the
+    /// earlier one that was dropped.
+    fn seen(&mut self, generation: u64) -> bool {
+        match self.ambiguous.take() {
+            Some(unknown) if unknown == generation => {
+                self.lose(generation);
+                self.no_answer = true;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -109,6 +167,7 @@ impl Ledger {
     /// number names a real change now, so its redo restores. A loss the
     /// line has not said yet stays: its changes are not the ones that landed.
     pub fn committed(&mut self, generation: u64) {
+        self.seen(generation);
         if self.lost == Some(generation) {
             self.lost = None;
         }
@@ -122,13 +181,17 @@ impl Ledger {
         let Some(txn) = self.unlanded.take() else {
             return commit;
         };
+        let no_answer = core::mem::take(&mut self.no_answer);
         match commit {
             Err(LogFailed::NotLanded { txn: refused, why }) if refused == txn => {
                 Err(LogFailed::NotLanded { txn, why })
             }
             _ => Err(LogFailed::NotLanded {
                 txn,
-                why: String::from("fs dropped the action before its Commit"),
+                why: String::from(match no_answer {
+                    true => REISSUED,
+                    false => "fs dropped the action before its Commit",
+                }),
             }),
         }
     }
@@ -240,6 +303,27 @@ fn noted(outcome: &str, note: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_number_handed_out_again_after_a_commit_with_no_answer_did_not_land() {
+        let mut ledger = Ledger::default();
+        ledger.begin(7);
+        let generation = ledger.take_for_commit().unwrap();
+        ledger.commit_unknown(generation);
+        // fs began the next action as 7: the Commit was dropped.
+        assert!(ledger.reissued(7));
+        assert!(ledger.may_begin().is_err());
+        assert!(matches!(
+            ledger.landed(Ok(())),
+            Err(LogFailed::NotLanded { txn: 7, .. })
+        ));
+        // The next number says the Commit landed: nothing is lost.
+        ledger.commit_unknown(7);
+        assert!(!ledger.reissued(8));
+        assert_eq!(ledger.landed(Ok(())), Ok(()));
+        // And it is asked once.
+        assert!(!ledger.reissued(8));
+    }
 
     #[test]
     fn a_commit_is_done_only_as_its_own_generation() {

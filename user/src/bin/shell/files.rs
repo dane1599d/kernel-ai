@@ -133,7 +133,10 @@ impl Files {
             return Err(why);
         }
         let committed = ask(home, Request::Commit).and_then(|(reply, _)| match reply {
-            Reply::Committed { .. } => Ok(file),
+            Reply::Committed { generation } => {
+                self.heard_commit(generation);
+                Ok(file)
+            }
             other => Err(unexpected(&other)),
         });
         match committed {
@@ -273,8 +276,23 @@ impl Files {
                 return Err(unexpected(&other));
             }
         };
+        // `fs` handed out the number of a Commit that got no answer: that one
+        // was dropped, and this action would carry the same number in the log.
+        if self.with_ledger(|l| l.reissued(generation)) {
+            let _ = ask(home, Request::Abort);
+            return Err(format!(
+                "{}: {generation}; the earlier one did not land, and this makes no change",
+                ledger::REISSUED_BEGIN
+            ));
+        }
         self.with_ledger(|l| l.begin(generation));
         Ok(generation)
+    }
+
+    /// Something of the shell's own (the log, alone) committed as `generation`:
+    /// see [`Ledger::committed`].
+    pub fn heard_commit(&self, generation: u64) {
+        self.with_ledger(|l| l.committed(generation));
     }
 
     /// Whether a line's changes wait for their log line.
@@ -307,7 +325,8 @@ impl Files {
         match &after {
             Ok(()) => self.with_ledger(|l| l.committed(generation)),
             Err(LogFailed::NotLanded { txn, .. }) => self.with_ledger(|l| l.commit_refused(*txn)),
-            Err(LogFailed::Failed(_) | LogFailed::Unknown(_)) => {}
+            Err(LogFailed::Unknown(_)) => self.with_ledger(|l| l.commit_unknown(generation)),
+            Err(LogFailed::Failed(_)) => {}
         }
         after
     }
