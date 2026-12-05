@@ -99,6 +99,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::MemSettings
             | SelfTest::AgentQuota
             | SelfTest::GoalCheckin
+            | SelfTest::GoalAnswer
             | SelfTest::GoalSet
             | SelfTest::MaintPropose
             | SelfTest::DeskDefault
@@ -276,6 +277,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::GoalRun
             | SelfTest::MemRemember
             | SelfTest::GoalCheckin
+            | SelfTest::GoalAnswer
             | SelfTest::GoalSet
             | SelfTest::MaintPropose
             | SelfTest::AgentQuota => {
@@ -517,7 +519,7 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
     // The Terminal and the `goals` agent, after the shell, its route.
     if matches!(
         test,
-        SelfTest::GoalRun | SelfTest::GoalCheckin | SelfTest::GoalSet
+        SelfTest::GoalRun | SelfTest::GoalCheckin | SelfTest::GoalAnswer | SelfTest::GoalSet
     ) {
         plan.push('\n');
         plan.push_str(crate::goal_tests::APPS);

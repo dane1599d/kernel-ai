@@ -101,7 +101,9 @@ impl Shell {
         self.clarifying = self.panel_clarifying.take();
         self.forgot = false;
         let before = self.log.newest_live();
+        self.in_panel = true;
         let reply = self.eval(line);
+        self.in_panel = false;
         let after = self.log.newest_live();
         self.panel_entry = (after != before).then_some(after).flatten();
         // `new` typed here forgets the terminal's question too: one

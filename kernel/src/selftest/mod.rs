@@ -25,6 +25,9 @@ pub enum ActCase {
     PkgLocal,
     Convo,
     FsAct,
+    /// `fs-busy`: a save while another caller's `fs` action is open waits
+    /// for it and lands.
+    FsBusy,
     FsUndo,
     FsTrash,
     /// `fs-undo-reboot`'s first boot, then its second (`reread`).
@@ -331,6 +334,9 @@ pub enum SelfTest {
     /// `goal-checkin` (G3): a goal with a minute to its deadline waits for the
     /// person, and at 75% of the time the panel posts its check-in line.
     GoalCheckin,
+    /// `goal-answer` (G3): a goal waits on a question; the person's answer, by
+    /// Kai on a card and by their own line, lets it go on.
+    GoalAnswer,
     /// `goal-set` (G2): a goal its steps stopped resumes on a card that names
     /// its own first budget, whose Allow runs one `goal_extend`; one its deadline
     /// stopped points to `goal_extend(id, by=…)`.

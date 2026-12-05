@@ -516,7 +516,7 @@ pub const RULES_REMOVE: Action = Action {
 pub const TYPED_ONLY: [Action; 2] = [RULES, RULES_REMOVE];
 
 /// Every OS row.
-pub const ROWS: [Action; 65] = [
+pub const ROWS: [Action; 66] = [
     CPUS,
     MEMORY,
     UPTIME_MS,
@@ -573,6 +573,7 @@ pub const ROWS: [Action; 65] = [
     crate::GOAL_PAUSE,
     crate::GOAL_RESUME,
     crate::GOAL_EXTEND,
+    crate::GOAL_ANSWER,
     crate::GOAL_CANCEL,
     crate::MEMORY_REMEMBER,
     crate::MEMORY_LIST,

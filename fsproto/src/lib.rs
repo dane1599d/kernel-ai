@@ -12,7 +12,9 @@
 
 extern crate alloc;
 
+pub mod busy;
 pub mod file;
+mod reply_decode;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -559,7 +561,7 @@ impl Error {
 }
 
 /// The answer to one request.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode)]
 pub enum Reply {
     /// Done, and durable if it changed anything outside an action.
     #[n(0)]

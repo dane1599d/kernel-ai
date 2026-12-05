@@ -8,8 +8,9 @@
 //! - a query with no `Dir`, with a `File`, or with a `Dir` that cannot read or
 //!   cannot list is answered `err` and finds nothing.
 //!
-//! Its own writes retry while `fs` answers Busy: `index` may hold `fs`'s one
-//! action for a batch while this starts (S3b), and that is not a failure.
+//! Its own writes wait while `fs` answers Busy, as every `fs` client does
+//! (`user::kaifs::unbusy`): `index` may hold `fs`'s one action for a batch
+//! while this starts (S3b), and that is not a failure.
 //!
 //! It prints a line for each step that passed, or `searchcheck: FAIL ...`,
 //! leaves `searchcheck.ok` in the home folder for the kernel's half once all
@@ -23,7 +24,7 @@ extern crate alloc;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use fsproto::{Error, How, Reply as FsReply, Request as FsRequest};
+use fsproto::{How, Reply as FsReply, Request as FsRequest};
 use kabi::handle::{Handle, Rights};
 use searchcore::text::{Reply, Request};
 use user::kaifs::{ask, home, open};
@@ -35,10 +36,6 @@ const CALL_MS: u64 = 30_000;
 /// How long a walk gets to index the two files.
 const WAIT_MS: u64 = 120_000;
 const POLL_MS: u64 = 500;
-/// Tries of a change while another caller's action keeps `fs` Busy, as
-/// search's own store retries: about 10 s in all.
-const BUSY_TRIES: u32 = 500;
-const BUSY_MS: u64 = 20;
 /// The words both files hold; the query is two of them.
 const TEXT: &[u8] = b"the lighthouse keeper's ledger lists the storms of the winter";
 const QUERY: &str = "lighthouse ledger";
@@ -121,19 +118,9 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// `request` on `on`, asked again while `fs` answers Busy (another caller's
-/// action is open), a bounded number of times; any other answer is returned.
+/// `request` on `on`: `ask` waits out another caller's action.
 fn changed(on: Handle, request: FsRequest) -> Result<(FsReply, Option<Handle>), String> {
-    let mut tries = 0;
-    loop {
-        match ask(on, request.clone())? {
-            (FsReply::Failed(Error::Busy), _) if tries < BUSY_TRIES => {
-                tries += 1;
-                sys::sleep_ms(BUSY_MS);
-            }
-            answer => return Ok(answer),
-        }
-    }
+    ask(on, request)
 }
 
 /// `name` under `dir`, opened with `rights`, or made `how` if it is not there.

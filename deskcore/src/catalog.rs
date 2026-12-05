@@ -5,6 +5,12 @@
 //! when another version is installed, through `pkg_install` with the same
 //! consent as a typed `install`.
 //!
+//! Agents (kind `agent`, P4d) come after the apps, under their own heading
+//! ([`Slot::Agents`]): Enter on an installed one asks to remove it, `remove
+//! <name>`, and on an offered one to install it. A row says how many actions
+//! the agent may ask for; its budget, memory and network are on the install
+//! card, not here.
+//!
 //! The rows come from `pkg`'s `catalog` answer, which `desktop` reads with
 //! `kaipkg::catalog::parse` (strict, hostile-tested) and hands over as [`App`]s
 //! in the order `pkg` gives: installed first by name, then the image's offers,
@@ -54,7 +60,7 @@ pub struct App {
     pub source: Source,
     pub name: String,
     pub version: String,
-    /// `app`, `data`, `model` or `linux-layer`.
+    /// `app`, `data`, `model`, `linux-layer` or `agent`.
     pub kind: String,
     pub bytes: u64,
     pub licence: String,
@@ -82,6 +88,45 @@ impl App {
     pub fn is_update(&self) -> bool {
         self.source != Source::Installed && self.installed.is_some()
     }
+
+    /// An agent's row, which Start lists under Agents.
+    pub fn is_agent(&self) -> bool {
+        self.kind == "agent"
+    }
+
+    /// On this machine: built in or installed.
+    pub fn on_machine(&self) -> bool {
+        matches!(self.source, Source::Installed | Source::BuiltIn)
+    }
+
+    /// An agent row's count of actions, its one grant `actions:<n>`.
+    pub fn actions(&self) -> Option<usize> {
+        let [grant] = self.grants.as_slice() else {
+            return None;
+        };
+        grant.strip_prefix("actions:")?.parse().ok()
+    }
+
+    /// What Enter on this row asks for: an installed agent's remove, an
+    /// app on the machine opened, or an offer installed.
+    pub fn pick(&self) -> Pick {
+        let name = self.name.clone();
+        match (self.on_machine(), self.is_agent()) {
+            (true, true) => Pick::Remove(name),
+            (true, false) => Pick::Open(name),
+            (false, _) => Pick::Install(name),
+        }
+    }
+}
+
+/// One place in the sheet's list: a row, or the Agents heading before the
+/// first agent's row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// The row at this index of [`Sheet::apps`].
+    App(usize),
+    /// "Agents".
+    Agents,
 }
 
 /// What Enter on the sheet asks for.
@@ -93,6 +138,8 @@ pub enum Pick {
     /// Install the offered one (an update when another version is installed):
     /// `pkg_install(<name>)`, asked as a typed `install` is.
     Install(String),
+    /// Remove the installed agent: `remove <name>`, as typed.
+    Remove(String),
     /// Esc: the sheet closes.
     Close,
 }
@@ -105,9 +152,33 @@ pub struct Sheet {
 }
 
 impl Sheet {
-    /// The sheet for `apps`, in `pkg`'s order.
+    /// The sheet for `apps`, in `pkg`'s order, the agents moved after the
+    /// rest.
     pub fn new(apps: Vec<App>) -> Self {
+        let (mut apps, agents): (Vec<App>, Vec<App>) =
+            apps.into_iter().partition(|a| !a.is_agent());
+        apps.extend(agents);
         Sheet { apps, selected: 0 }
+    }
+
+    /// The index of the first agent's row, if any.
+    pub fn first_agent(&self) -> Option<usize> {
+        self.apps.iter().position(App::is_agent)
+    }
+
+    /// The list as drawn: each row, with the Agents heading before the
+    /// first agent's.
+    pub fn slots(&self) -> Vec<Slot> {
+        let mut slots: Vec<Slot> = (0..self.apps.len()).map(Slot::App).collect();
+        if let Some(first) = self.first_agent() {
+            slots.insert(first, Slot::Agents);
+        }
+        slots
+    }
+
+    /// Where row `i` is drawn among [`Sheet::slots`].
+    pub fn slot_of(&self, i: usize) -> usize {
+        i + usize::from(self.first_agent().is_some_and(|first| i >= first))
     }
 
     pub fn apps(&self) -> &[App] {
@@ -135,13 +206,7 @@ impl Sheet {
                 self.selected += 1;
                 (true, None)
             }
-            ENTER => match self.selected() {
-                Some(app) if matches!(app.source, Source::Installed | Source::BuiltIn) => {
-                    (false, Some(Pick::Open(app.name.clone())))
-                }
-                Some(app) => (false, Some(Pick::Install(app.name.clone()))),
-                None => (false, None),
-            },
+            ENTER => (false, self.selected().map(App::pick)),
             ESCAPE => (false, Some(Pick::Close)),
             _ => (false, None),
         }

@@ -135,6 +135,16 @@ pub enum AskKind {
     Question,
 }
 
+/// The person's answer to a goal's question, kept on the goal until the planner
+/// has been given it (its next plan), so a restart before then does not lose it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// The question the goal asked, as the panel showed it.
+    pub question: String,
+    /// The person's words, one printable line of at most [`crate::MAX_ANSWER`].
+    pub text: String,
+}
+
 /// What a goal waits on, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ask {
@@ -350,6 +360,8 @@ pub struct Goal {
     /// Whether the runner checked the goal was met, once it is [`State::Done`].
     pub met: Option<bool>,
     pub waiting: Option<Ask>,
+    /// The person's answer to its question, until the planner is given it.
+    pub answer: Option<Answer>,
     /// The step running now: at most one at a time.
     pub flight: Option<u32>,
     pub posted: Posted,
