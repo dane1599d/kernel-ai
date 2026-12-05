@@ -76,6 +76,9 @@ pub enum Refusal {
     CorsCheck,
     /// The preflight failed (4.8).
     Preflight,
+    /// A redirect from a request of a secure page (an `https` origin) to an
+    /// `http` URL: refused here as mixed content, with no loopback exception.
+    Downgrade,
     /// A redirect to a URL with a user name or password from a cross-origin
     /// request (4.4, HTTP-redirect fetch).
     RedirectCredentials,
@@ -348,6 +351,11 @@ impl Request {
     ///   the current URL;
     /// - step 15: the origin is tainted when the target is another origin than
     ///   the current URL and the current URL is not the page's own origin;
+    /// - a hop from an `https` page to an `http` URL is [`Refusal::Downgrade`]:
+    ///   a server's say-so does not take a secure context to a plain one. HSTS
+    ///   is the caller's: it applies [`crate::hsts::upgrade_url`] to the first
+    ///   URL and to each target *before* following, which turns an `http` hop
+    ///   to a known host into `https`; this method sees only what it is given;
     /// - the URL is added and the tainting is judged again for it (4.1).
     pub fn redirect(&mut self, status: u16, resp: &Headers) -> Result<Hop, Refusal> {
         if self.tainting == Tainting::Cors {
@@ -367,6 +375,11 @@ impl Request {
         let to = origin::parse_url(&target).ok_or(Refusal::Url)?;
         if !matches!(to.scheme.as_str(), "http" | "https") {
             return Err(Refusal::Url);
+        }
+        if to.scheme == "http"
+            && matches!(&self.origin, Origin::Tuple { scheme, .. } if scheme == "https")
+        {
+            return Err(Refusal::Downgrade);
         }
         if self.redirects >= MAX_REDIRECTS {
             return Err(Refusal::TooManyRedirects);
@@ -683,7 +696,10 @@ pub fn finish(
 }
 
 /// A navigation's response: the browser's to show, never a page's to read. It
-/// is not a [`Filtered`] and nothing turns one into the other.
+/// is not a [`Filtered`], and there is no `From` or `Into` between them, so a
+/// navigation's response cannot reach a page by a conversion: the compiler
+/// refuses it (`tests/redirect.rs` holds that as a compile-time check). Keep it
+/// so: never add one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Navigated {
     pub status: u16,

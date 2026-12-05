@@ -481,3 +481,59 @@ fn a_url_with_credentials_is_refused() {
         assert_eq!(r.unwrap_err(), Refusal::UrlCredentials, "{u}");
     }
 }
+
+/// A secure page's request is not sent on to plain `http` by a redirect.
+#[test]
+fn a_secure_page_is_not_redirected_to_plain_http() {
+    let mut r = new(Mode::Cors, Credentials::Omit, "GET", OWN, &[]);
+    assert_eq!(
+        go(&mut r, 302, "http://app.test/x"),
+        Err(Refusal::Downgrade)
+    );
+    assert_eq!(go(&mut r, 302, "//app.test/x"), Ok(Hop::Followed));
+    let ok = h(&[
+        ("access-control-allow-origin", "*"),
+        ("location", "http://third.test/"),
+    ]);
+    let mut c = new(
+        Mode::Cors,
+        Credentials::Omit,
+        "GET",
+        "https://api.test/x",
+        &[],
+    );
+    assert_eq!(c.redirect(302, &ok), Err(Refusal::Downgrade));
+    // A plain page may go to plain.
+    let mut plain = Request::new(
+        Origin::of("http://old.test"),
+        "GET",
+        "http://old.test/a",
+        Mode::Cors,
+        Credentials::Omit,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(go(&mut plain, 302, "http://old.test/b"), Ok(Hop::Followed));
+}
+
+/// `Navigated` has no conversion to `Filtered`: if one is added, the two impls
+/// below overlap and this does not compile.
+#[test]
+fn a_navigation_response_cannot_become_a_page_response() {
+    trait AmbiguousIfInto<A> {
+        fn check() {}
+    }
+    impl<T> AmbiguousIfInto<()> for T {}
+    struct Converts;
+    impl<T: Into<Filtered>> AmbiguousIfInto<Converts> for T {}
+    <webnet::cors::Navigated as AmbiguousIfInto<_>>::check();
+}
+
+/// No partition for an opaque origin: so no cache request can be made for one.
+#[test]
+fn nothing_is_cached_for_an_opaque_origin() {
+    let o = Origin::of("https://app.test");
+    assert!(webnet::origin::Partition::new(&Origin::Opaque, &o).is_none());
+    assert!(webnet::origin::Partition::new(&o, &Origin::of("data:text/plain,x")).is_none());
+    assert!(webnet::origin::Partition::new(&o, &o).is_some());
+}
