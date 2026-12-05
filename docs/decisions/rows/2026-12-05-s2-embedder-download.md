@@ -11,4 +11,6 @@ decision: `search`'s embedding model reaches the guest as a signed download thro
 
 **The case.** `model-download` also downloads a `fixture-embedder` (a role target of kind `embedder`, 4.0 MiB, from the mock): it is not offered, and it lands in `embedder/` under its SHA-256, in no list of models. `search` cannot name the fixture, since it maps only the pinned file, so the read through `MODELS_EMBEDDER` is held by `fsserve`'s host tests, and writing `embedder/…` is `updated`'s alone (the `models` root with WRITE); `search`'s `/embedder` stays read only.
 
-**Not done.** Removing the embedder (no undo of the download names it, as a model's does), and a button for it in the model manager's window.
+**Undo.** `updated`'s download answer carries the embedder's SHA-256, which the shell logs as the download's inverse (`Inverse::Fetched`, as a model's is, since the role's chat models do not name it). `undo` asks the person, then `models remove <sha>` stops the download or, once stored, removes `embedder/<sha>.gguf` (`SealedRemove` takes the same `embedder/` name, from the models holder alone, and leaves the folder). A bare `undo` is the download's, not the change before it. The reply points to `search`'s status, not `model_list`.
+
+**Not done.** A button for the embedder in the model manager's window.

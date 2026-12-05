@@ -42,7 +42,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/kai-models
-          key: model-chunks-${{ hashFiles('xtask/models.json') }}
+          key: model-chunks-${{ hashFiles('xtask/models.json', '.github/release/fetch_models.py') }}
       - name: Download every pinned model and check its SHA-256
         run: python3 -I .github/release/fetch_models.py "$RUNNER_TEMP/kai-models"
       # About 4 GB: saved from main only, which only a run by hand from main is
@@ -53,7 +53,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/kai-models
-          key: model-chunks-${{ hashFiles('xtask/models.json') }}
+          key: model-chunks-${{ hashFiles('xtask/models.json', '.github/release/fetch_models.py') }}
       - name: Install pinned toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - name: The committed lists are the files' own

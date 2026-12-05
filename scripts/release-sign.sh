@@ -237,7 +237,7 @@ walk='
         line = role ".canon signs " key ", sha256 " substr(rest, 23, 64)
         if (kpkg) line = line ", grants " field(e, "grants") ", actions " field(e, "actions") ", yanked " field(e, "yanked")
         else line = line ", length " substr(rest, 99, length(rest) - 99)
-        if (gguf) line = line ", name " field(e, "name") ", licence " field(e, "licence") ", source " field(e, "source")
+        if (gguf) line = line ", name " field(e, "name") ", licence " field(e, "licence") ", source " field(e, "source") ", kind " field(e, "kind")
         if (line !~ /^[ -~]+$/) exit 1
         print line
       }

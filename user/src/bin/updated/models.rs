@@ -337,7 +337,7 @@ impl Channel {
         let host = modelchan::fetch::Source::parse(&target.source)
             .map(|s| s.host)
             .unwrap_or_default();
-        let reply = format!("ok downloading {} {} {host}", target.id, target.length);
+        let reply = embedder::downloading(target, &host, embedder);
         println!("updated: downloading {} from {host}", target.id);
         self.download = Some(run);
         Ok(reply)
@@ -471,7 +471,7 @@ impl Channel {
                         Ok(String::from("ok removed"))
                     }
                     (Reply::Failed(fsproto::Error::NotFound), _) => {
-                        Err(String::from("that model is not in the store"))
+                        embedder::remove(self.store, sha256)
                     }
                     // `fs` refuses the blob `kai-modelhint 1` names, which only
                     // it reads: the model the kernel maps at boot, held even

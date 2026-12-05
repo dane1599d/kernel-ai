@@ -46,6 +46,7 @@ mod deskcard;
 mod door;
 mod door_build;
 mod effects;
+mod embedder_fetch;
 mod fake_agents;
 mod fake_files;
 mod fake_host;

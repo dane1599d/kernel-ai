@@ -218,23 +218,35 @@ impl<D: BlockDev> Server<D> {
             Some(_) => return Err(Error::Busy),
             None => {}
         }
-        let named = blob_sha(name).ok_or(Error::Invalid)?;
+        let (embedder, file) = match name.strip_prefix(EMBEDDER_PREFIX) {
+            Some(file) => (true, file),
+            None => (false, name),
+        };
+        let named = blob_sha(file).ok_or(Error::Invalid)?;
         let fs = self.fs();
         fs.set_volume(MODELS.into()).map_err(error)?;
+        // An embedder is in `/embedder`, which the removal leaves in place;
+        // with no such folder there is nothing to remove.
+        let dir = match (embedder, fs.lookup(ROOT, EMBEDDER).map_err(error)?) {
+            (false, _) => ROOT,
+            (true, Some(entry)) => entry.ino,
+            (true, None) => return Err(Error::NotFound),
+        };
         let entry = fs
-            .lookup(ROOT, name)
+            .lookup(dir, file)
             .map_err(error)?
             .ok_or(Error::NotFound)?;
         if !fs.is_sealed(entry.ino).map_err(error)? {
             return Err(Error::Invalid);
         }
-        if self.hint_names(&named)? {
+        // The hint names root blobs only: an embedder is never one.
+        if !embedder && self.hint_names(&named)? {
             return Err(Error::Permission);
         }
         // A failure here is dropped whole by `answer`: a change outside an
         // action leaves nothing half done.
         let fs = self.fs();
-        fs.remove(ROOT, name).map_err(error)?;
+        fs.remove(dir, file).map_err(error)?;
         fs.drop_undo_holding(MODELS.into(), entry.ino)
             .map_err(error)?;
         // Committed here, not by `answer`, so the GC pass can start after it.

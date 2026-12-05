@@ -13,9 +13,11 @@ use crate::models::{BootRepo, Lists};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use comp_models::{Signed, Store, Stored};
+use comp_models::{Sha256, Signed, Store, Stored, hex};
+use fsproto::{Reply, Request};
 use kabi::handle::Handle;
 use modelchan::fetch;
+use user::println;
 
 /// What a request names: the role's chat models, or its embedders.
 pub struct Pick {
@@ -96,5 +98,32 @@ pub fn stored_apart(store: Handle, listed: &str, id: &str) -> Result<(), String>
     match models.find(id).is_none() && !held {
         true => Ok(()),
         false => Err(format!("the list of models has {id}")),
+    }
+}
+
+/// `ok downloading <id> <length> <host>` for a model; for an embedder the
+/// SHA-256 follows, which the shell logs as the undo's: `models remove <sha>`
+/// stops the download, or removes the file once it is stored.
+pub fn downloading(target: &Signed, host: &str, embedder: bool) -> String {
+    let base = format!("ok downloading {} {} {host}", target.id, target.length);
+    match embedder {
+        true => format!("{base} {}", hex(&target.sha256)),
+        false => base,
+    }
+}
+
+/// `models remove <sha>` when no root blob has it: the embedder with that
+/// SHA-256 leaves `embedder/`, or `Err` that it is not in the store.
+pub fn remove(store: Handle, sha256: &Sha256) -> Result<String, String> {
+    let name = fetch::embedder_name(sha256);
+    match folders::ask(store, &Request::SealedRemove { name: name.clone() })? {
+        (Reply::Done, _) => {
+            println!("updated: {name} removed from the store");
+            Ok(String::from("ok removed"))
+        }
+        (Reply::Failed(fsproto::Error::NotFound), _) => {
+            Err(String::from("that model is not in the store"))
+        }
+        other => Err(format!("the store: {other:?}")),
     }
 }
