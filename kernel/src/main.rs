@@ -91,6 +91,7 @@ mod files_tests;
 mod founder_walk_tests;
 mod fpu;
 mod fpu_tests;
+mod fs_busy_tests;
 mod gdt;
 mod goal_tests;
 mod handle;
