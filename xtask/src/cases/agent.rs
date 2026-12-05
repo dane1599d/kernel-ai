@@ -383,7 +383,7 @@ pub(super) const CASES: &[TestCase] = &[
     TestCase {
         expect: &[
             "agent-pkg-run: wrote /home/user/agentfix.kpkg",
-            "supervisor: agentfix: agent net refused: the destination is wider than its line's netdest=",
+            "[supervisor] agentfix: agent net refused: the destination is wider than its line's netdest=",
             "supervision: agentfix: agent net refused: the destination is wider than its line's netdest=",
             "agent-net-wide: agentfix's network, wider than its line, never ran and the kernel refused it",
         ],
