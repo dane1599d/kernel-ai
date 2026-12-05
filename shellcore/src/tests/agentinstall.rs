@@ -425,7 +425,7 @@ fn the_card_names_the_whole_network_or_does_not_ask() {
     // the memory and the tokens go to `show`.
     assert_eq!(
         question("cpus", "proto:tcp,ports:443,hosts:example.org"),
-        "pkg_install(\"notes-agent\")? It acts while you are away: 1 action, net example.org including its subdomains 10 MiB/day."
+        "pkg_install(\"notes-agent\")? It acts while you are away: 1 action, net example.org and subdomains 10 MiB/day."
     );
     // An exact host names itself alone, as today.
     assert_eq!(
@@ -438,17 +438,18 @@ fn the_card_names_the_whole_network_or_does_not_ask() {
         "proto:tcp,ports:8443,hosts:example.org bytes/day=5m",
     );
     assert!(
-        q.contains("net example.org including its subdomains port 8443 5 MiB/day"),
+        q.contains("net example.org and subdomains port 8443 5 MiB/day"),
         "{q}"
     );
     let q = question("cpus", "proto:tcp,ports:443,hosts:a.example+b.example");
     assert!(
-        q.contains("net a.example+b.example including their subdomains 10 MiB/day"),
+        q.contains("net a.example, b.example and subdomains 10 MiB/day"),
         "{q}"
     );
     // At the menu's limit the network alone is asked, in full; one byte over,
     // nothing is asked, and the install is refused by name.
-    let base = "pkg_install(\"notes-agent\")? It acts while you are away: net  including its subdomains 10 MiB/day.";
+    let base =
+        "pkg_install(\"notes-agent\")? It acts while you are away: net  and subdomains 10 MiB/day.";
     let room = termcore::menu::MAX_TEXT - base.len();
     let at = format!("{}.example", "a".repeat(room - ".example".len()));
     let q = question(
@@ -457,7 +458,7 @@ fn the_card_names_the_whole_network_or_does_not_ask() {
     );
     assert_eq!(q.len(), termcore::menu::MAX_TEXT, "{q}");
     assert!(
-        q.ends_with(&format!(": net {at} including its subdomains 10 MiB/day.")),
+        q.ends_with(&format!(": net {at} and subdomains 10 MiB/day.")),
         "{q}"
     );
     let over = format!("a{at}");

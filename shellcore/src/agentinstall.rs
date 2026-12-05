@@ -380,9 +380,11 @@ fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> Opti
     tries.iter().map(|parts| ask(parts)).find(fits)
 }
 
-/// A network as the card names it, in full: `net kai.test including its
-/// subdomains 1 MiB/day`. A host names the names under it too unless the
-/// destination is `match:exact`.
+/// A network as the card names it, in full: `net kai.test and subdomains 1
+/// MiB/day`, `net a.test, b.test and subdomains …`. Its hosts name the names
+/// under them too unless the destination is `match:exact`, which holds for
+/// all its hosts or none (`netdest::Dest::exact`), so a card never mixes the
+/// two: exact hosts read as they always did, joined by `+`.
 fn net_part(dest: &netdest::Dest, mib: u32) -> String {
     let text = dest.to_string();
     let ports = text
@@ -390,13 +392,11 @@ fn net_part(dest: &netdest::Dest, mib: u32) -> String {
         .find_map(|field| field.strip_prefix("ports:"))
         .filter(|&ports| ports != "443")
         .map_or_else(String::new, |ports| format!(" port {ports}"));
-    let hosts = dest.hosts.join("+");
-    let under = match (dest.exact, dest.hosts.len()) {
-        (true, _) => "",
-        (false, 1) => " including its subdomains",
-        (false, _) => " including their subdomains",
+    let hosts = match dest.exact {
+        true => dest.hosts.join("+"),
+        false => format!("{} and subdomains", dest.hosts.join(", ")),
     };
-    format!("net {hosts}{under}{ports} {mib} MiB/day")
+    format!("net {hosts}{ports} {mib} MiB/day")
 }
 
 /// The rows `manifest`'s actions hold, each once: the OS rows its patterns
