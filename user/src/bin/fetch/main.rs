@@ -42,7 +42,7 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use kabi::handle::{Handle, HandleInfo, Kind, MAX_TRANSFER, RecvInfo, Rights};
+use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, MAX_TRANSFER, RecvInfo, Rights};
 use kainet::fetch::{self, Error, MAX_BODY};
 use kainet::http::TlsConnect;
 use kainet::later::{self, Message};
@@ -99,7 +99,7 @@ const _: () = assert!(wire::MAX_POST <= kabi::MAX_MESSAGE);
 /// none; kept so a plan line that adds one never leaves `fetch` a destination
 /// of its own.
 fn close_own_destinations() {
-    let mut list = [HandleInfo::default(); 16];
+    let mut list = [HandleInfo::default(); MAX_STARTUP];
     let count = sys::startup(&mut list).map_or(0, |n| n.min(list.len()));
     for info in &list[..count] {
         if info.kind() == Some(Kind::NetDest) {

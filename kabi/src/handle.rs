@@ -35,7 +35,13 @@ use bitflags::bitflags;
 /// [`agent::PACKAGED`]. Length 0 is none: the agent gets no `NetDest`. Every
 /// caller before 1.8 passed 0 in both (`user::sys::spawn`), and before 1.8
 /// such a line was never given one but by its own `netdest=`.
-pub const ABI: (u32, u32) = (1, 8);
+///
+/// 1.9 (the search service in the system plan): STARTUP lists up to
+/// [`MAX_STARTUP`] handles, 20 where it was 16, so the system's shell holds a
+/// route to `index` beside its others and its `NetDest`. A program from
+/// before passes a buffer of 16 and gets the count as always; no plan line
+/// before 1.9 gave a process more than 16, so none loses a handle.
+pub const ABI: (u32, u32) = (1, 9);
 
 /// The name of the ELF note that carries [`ABI`], and its type.
 pub const NOTE_NAME: &[u8; 4] = b"KAI\0";
@@ -46,8 +52,11 @@ pub const TABLE_START: usize = 256;
 pub const TABLE_MAX: usize = 4096;
 /// Bits of a handle that index the table; the rest are the slot's generation.
 pub const INDEX_BITS: u32 = 12;
-/// Startup handles a process gets at most, one or two per capability bit.
-pub const MAX_STARTUP: usize = 16;
+/// Startup handles a process gets at most, one or two per capability bit, its
+/// routes, its folders and its `NetDest` (ABI 1.9; 16 before). The kernel
+/// keeps room for this many per process (4 bytes each), and a program lists
+/// them into an array of this size.
+pub const MAX_STARTUP: usize = 20;
 
 /// A handle as ring 3 holds it. 0 is never valid. Bits 0-11 are the table index
 /// and bits 12-31 the slot's generation, so a closed handle stays dead even after
@@ -419,8 +428,16 @@ mod tests {
     /// before passes 0 in both, which is none.
     #[test]
     fn an_agents_network_is_spawns_third_and_fourth_arguments_and_none_is_zero() {
-        assert_eq!(ABI, (1, 8));
+        assert!(ABI.1 >= 8);
         assert_eq!(core::mem::size_of::<crate::SpawnRequest>(), 10 * 8);
         assert_eq!(crate::call::SPAWN, 7);
+    }
+
+    /// 1.9 raises STARTUP's list to 20 handles, an addition: a buffer of 16
+    /// from before still gets the count.
+    #[test]
+    fn startup_lists_up_to_twenty_handles_from_1_9() {
+        assert_eq!(ABI, (1, 9));
+        assert_eq!(MAX_STARTUP, 20);
     }
 }
