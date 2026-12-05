@@ -11,79 +11,9 @@ use fsproto::*;
 
 const STACK: usize = 32 * 1024;
 
-fn stat() -> Stat {
-    Stat {
-        kind: Kind::File,
-        object: 1,
-        size: 2,
-        mtime: 3,
-        crtime: 4,
-        changed: 5,
-    }
-}
+mod common;
 
-fn every_reply() -> Vec<Reply> {
-    let item = TrashItem {
-        id: 1,
-        path: "a/b".into(),
-        kind: Kind::File,
-        deleted: 2,
-        action: 3,
-    };
-    vec![
-        Reply::Done,
-        Reply::Opened(stat(), 7),
-        Reply::Stat(stat()),
-        Reply::Listed {
-            names: vec![Listing {
-                name: "n".into(),
-                kind: Kind::File,
-                object: 1,
-            }],
-            more: Some(Cursor {
-                hash: 1,
-                name: "n".into(),
-            }),
-        },
-        Reply::Data(vec![9; MAX_DATA]),
-        Reply::Committed { generation: 1 },
-        Reply::Restored {
-            rows: vec![(1, Outcome::Back)],
-            generation: 2,
-        },
-        Reply::History(vec![Version {
-            snapshot: 1,
-            generation: 2,
-            stat: stat(),
-        }]),
-        Reply::Changes {
-            rows: vec![stat(); 4],
-            more: true,
-        },
-        Reply::Space { free: 1, total: 2 },
-        Reply::Failed(Error::Busy),
-        Reply::Generation { generation: 3 },
-        Reply::Trash {
-            items: vec![item; 4],
-            more: false,
-            now: 5,
-        },
-        Reply::Emptied { count: 1 },
-        Reply::Snapshot {
-            id: 1,
-            generation: 2,
-        },
-        Reply::Model { len: 1, fnv: 2 },
-        Reply::Copied { len: 3 },
-        Reply::ChangesPage {
-            rows: vec![stat(); 4],
-            more: true,
-            upto: 6,
-            fallbacks: 7,
-        },
-        Reply::Within { path: "x/y".into() },
-    ]
-}
+use common::every_reply;
 
 #[test]
 fn a_reply_decodes_on_a_32_kib_stack() {
