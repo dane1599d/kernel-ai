@@ -10,8 +10,9 @@ use std::time::Duration;
 /// `kai:net`'s 64 KiB body, so about 16 spend its 1 MiB day.
 const DAY_BYTES: usize = 60 * 1024;
 
-/// How fast the slow file's body comes: about a minute for it, so the
-/// kernel ends agentfix mid-request.
+/// How fast the slow file's body comes: about a minute for it, past
+/// `fetch`'s 30 s for a request, so no instance reads it to the end; the
+/// kernel ends the first agentfix 3 s into it.
 const SLOW_BPS: usize = 1024;
 
 /// The mock's files on agentfix's network, one slow, and a path on it that
@@ -54,10 +55,13 @@ pub(super) const CASES: &[TestCase] = &[
     // one (P5 plan question 10: its install card named the hosts and bytes).
     // A host off the record, and a redirect off it, are refused by name with
     // no ask. Ended while `fetch` reads its slow file, no record or stream
-    // counts on its meter after (r268). Started again, the mock's file comes
-    // back until the day's bytes, TLS included, are spent, and then a request
-    // is refused by the host's name and the kernel logs the agent's name.
-    // Ended, its record goes with it (`kernel/src/agent_net_fetch_tests.rs`).
+    // counts on its meter after (r268). Started again by the supervisor, its
+    // slow fetch is cut at `fetch`'s deadline, whatever it answers, and then
+    // the mock's file comes back until the day's bytes, TLS included, are
+    // spent: a request is refused by the host's name and the kernel logs the
+    // agent's name. The day is the name's, so an instance started after that
+    // finds it spent. Ended, its record goes with it
+    // (`kernel/src/agent_net_fetch_tests.rs`).
     TestCase {
         dns: true,
         https: Some(Https {
@@ -72,8 +76,9 @@ pub(super) const CASES: &[TestCase] = &[
             "agentfix: fetch 0 https://example.org/agentfix: refused example.org",
             "comphost: the agent's redirect to example.org is held to its network",
             "agentfix: fetch 1 https://updates.kai.test/away: refused example.org",
+            "[supervisor] agentfix killed (0x0); restart 1 in ",
             "agent-net-fetch: agentfix ended mid-request, and no record or stream held its meter after",
-            "agentfix: fetch 2 https://updates.kai.test/slow: 200 with 61440 bytes",
+            "agentfix: fetch 2 https://updates.kai.test/slow: ",
             "agentfix: fetch 3 https://updates.kai.test/day: 200 with 61440 bytes",
             "net: agent agentfix (pid ",
             " has spent its day's bytes: resolve refused",
