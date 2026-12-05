@@ -39,6 +39,7 @@ mod durable_tests;
 mod embedder;
 mod lookup;
 mod memory;
+mod moved;
 mod mutates;
 use mutates::changes;
 // The test modules take `How` through `super::*`.
@@ -62,6 +63,8 @@ mod sealed_shm_tests;
 #[cfg(test)]
 mod tests;
 mod trash;
+#[cfg(test)]
+mod within_tests;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -863,28 +866,8 @@ impl<D: BlockDev> Server<D> {
         }
     }
 
-    /// The folder a Rename on `source` moves into: the `Dir` whose badge and
-    /// rights the request moved in. It needs CREATE, must be a folder this
-    /// server serves in the same volume (kaifs renames within one), and is
-    /// never a read-only folder or the apps root, whose openings are held to
-    /// one folder a caller ([`Server::own_folder_only`]).
-    fn rename_into(&mut self, source: u64, badge: u64, rights: Rights) -> Result<u64, Error> {
-        if !rights.contains(Rights::CREATE) || read_only(badge) || badge == SYSTEM_APPS {
-            return Err(Error::Permission);
-        }
-        if Badge::parse(badge).volume != Badge::parse(source).volume {
-            return Err(Error::Invalid);
-        }
-        let target = self.target(badge)?;
-        if target.file {
-            return Err(Error::NotDir);
-        }
-        // `target` chose the destination's volume, the source's too.
-        Ok(target.object)
-    }
-
     /// The volume and object `badge` names, checked to exist with its kind.
-    fn target(&mut self, badge: u64) -> Result<Target, Error> {
+    pub(crate) fn target(&mut self, badge: u64) -> Result<Target, Error> {
         let Badge {
             volume,
             file,
@@ -983,6 +966,11 @@ impl<D: BlockDev> Server<D> {
             Request::Purge { object } => self.purge(call, object)?,
             Request::TrashDrop { id } => self.trash_drop(call, target, id)?,
             Request::MemoryRoot => return self.memory_root(call),
+            Request::Within => {
+                dir()?;
+                need(Rights::READ | Rights::ENUMERATE)?;
+                self.within(call.badge, object)?
+            }
             Request::Read { off, len } => {
                 file()?;
                 need(Rights::READ)?;

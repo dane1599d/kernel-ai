@@ -274,6 +274,13 @@ pub(crate) fn parse_line(line: &str, earlier: &[ServiceSpec]) -> Result<ServiceS
     if net_mib.is_some() && netdest.is_none() {
         return Err(format!("{name}: net_mib= needs a netdest="));
     }
+    // A built-in agent's own `netdest=` is counted too: 10 MiB a day unless
+    // its line says (P5 task 14). Kai's is the person's own, not an agent's
+    // budget (the shell's `hosts:any`), and an `agent=pkg` line's is only the
+    // ceiling its manifest's net is held within (`agentnet`).
+    if agent.is_some() && agent_word != Some("kai") && netdest.is_some() && net_mib.is_none() {
+        net_mib = Some(crate::agentnet::DEFAULT_MIB);
+    }
     if llm_dest {
         llm_dest_line(name, program, limits.caps)?;
     }

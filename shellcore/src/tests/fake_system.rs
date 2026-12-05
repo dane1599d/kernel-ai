@@ -56,10 +56,17 @@ impl FakeHost {
             ["models", "ask", "fixture-dl"] => {
                 String::from("ok Download 12.0 MiB from models.kai.test")
             }
+            ["models", "ask", "fixture-embedder"] => {
+                String::from("ok Download 4.0 MiB from models.kai.test")
+            }
             ["models", "ask", id] => format!("err the signed models role names no {id}"),
             ["models", "download", "fixture-dl"] => {
                 String::from("ok downloading fixture-dl 12587009 models.kai.test")
             }
+            ["models", "download", "fixture-embedder"] => format!(
+                "ok downloading fixture-embedder 4198625 models.kai.test {}",
+                comp_models::hex(&super::embedder_fetch::EMBEDDER)
+            ),
             ["models", "use", hex] => {
                 let sha = modelchan::listing::sha256(hex)?;
                 match (m.store.running == Some(sha), m.next() == Some(sha)) {

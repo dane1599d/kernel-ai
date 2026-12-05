@@ -32,6 +32,14 @@ use fsproto::{Error, Reply};
 
 /// Where the store keeps its models, each as `<sha256>.gguf`.
 pub const MODELS_DIR: &str = "/system/models";
+/// The store's folder for `search`'s embedding model: each file in it
+/// `<sha256>.gguf` as in the store's root, but never listed, offered or used
+/// as a chat model, and read only by the `index` agent (`MODELS_EMBEDDER`).
+pub const EMBEDDER_DIR: &str = "embedder";
+/// An embedder's name for `fs`'s `SealedBegin`, beneath the store's root.
+pub fn embedder_name(sha256: &Sha256) -> String {
+    format!("{EMBEDDER_DIR}/{}.gguf", hex(sha256))
+}
 /// Where a download's bytes wait until they are whole (ADR 0011 §5).
 pub const PARTIAL_DIR: &str = "/system/models/.partial";
 /// [`PARTIAL_DIR`] beneath the store's root, the `Dir` `updated` holds.
@@ -329,6 +337,13 @@ impl CopyRefused {
 
 /// How `target` fits `machine`.
 pub fn fit(target: &Signed, machine: &Machine<'_>) -> Fit {
+    fit_as(target, machine, false)
+}
+
+/// As [`fit`], for an embedder when `embedder`: it is never the model `llm`
+/// runs, so the guest's memory is not held against it (`search` maps it only
+/// when there is room for it).
+fn fit_as(target: &Signed, machine: &Machine<'_>, embedder: bool) -> Fit {
     if machine
         .store
         .blobs
@@ -338,7 +353,7 @@ pub fn fit(target: &Signed, machine: &Machine<'_>) -> Fit {
         return Fit::Stored;
     }
     let need_mib = kabi::model::guest_mib(target.length);
-    if need_mib > machine.memory_mib {
+    if !embedder && need_mib > machine.memory_mib {
         return Fit::Memory {
             need_mib,
             have_mib: machine.memory_mib,
@@ -422,12 +437,35 @@ pub struct Job {
     /// fetched from the repository host, then held to the model by
     /// [`Job::check_list`] before any range is fetched.
     pub chunks: String,
+    /// `search`'s embedder: it lands beneath [`EMBEDDER_DIR`] and is never a
+    /// model of the store's root.
+    pub embedder: bool,
 }
 
 /// The download of target `id`, or why it does not start: it must be a target
 /// the role signs, under a licence the project takes, with a pinned source on
 /// one of `machine`'s hosts, not stored yet, and it must fit `machine`.
 pub fn plan(signed: &[Signed], machine: &Machine<'_>, id: &str) -> Result<Job, Refused> {
+    plan_as(signed, machine, id, false)
+}
+
+/// [`plan`] for one of the role's embedders: the same checks, the memory fit
+/// aside, and the file lands in the store's [`EMBEDDER_DIR`]. `machine`'s store
+/// lists the embedder if it is there already.
+pub fn plan_embedder(
+    embedders: &[Signed],
+    machine: &Machine<'_>,
+    id: &str,
+) -> Result<Job, Refused> {
+    plan_as(embedders, machine, id, true)
+}
+
+fn plan_as(
+    signed: &[Signed],
+    machine: &Machine<'_>,
+    id: &str,
+    embedder: bool,
+) -> Result<Job, Refused> {
     let target = signed
         .iter()
         .find(|t| t.id == id)
@@ -439,7 +477,7 @@ pub fn plan(signed: &[Signed], machine: &Machine<'_>, id: &str) -> Result<Job, R
     let hosts = machine.hosts_of(&source).ok_or(Refused::Source(
         "the source's host is not one models come from",
     ))?;
-    match fit(target, machine) {
+    match fit_as(target, machine, embedder) {
         Fit::Fits => {}
         Fit::Stored => return Err(Refused::Stored),
         Fit::Memory { need_mib, have_mib } => return Err(Refused::Memory { need_mib, have_mib }),
@@ -457,8 +495,12 @@ pub fn plan(signed: &[Signed], machine: &Machine<'_>, id: &str) -> Result<Job, R
             .collect(),
         source,
         partial: in_store(&partial_name(&target.sha256)),
-        path: in_store(&format!("{name}.gguf")),
+        path: match embedder {
+            true => in_store(&embedder_name(&target.sha256)),
+            false => in_store(&format!("{name}.gguf")),
+        },
         chunks: format!("{name}{CHUNKS_SUFFIX}"),
+        embedder,
     })
 }
 

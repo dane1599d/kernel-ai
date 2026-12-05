@@ -4,7 +4,8 @@
 //! `pkg` and drops what it was waiting on.
 //!
 //! The plan is `fs`, `pkg` on the test image's repository (which offers
-//! `agentask`, `xtask`'s `pkgrepo::agents`), llm, `cc`, `desktop`, the shell
+//! `agentask`, `xtask`'s `pkgrepo::agents`), llm, `cc`, `desktop` with its
+//! route to `pkg` for Start's catalogue, the shell
 //! with routes to `desktop` and `pkg`, the Terminal's window, the agent's
 //! line (`agent=pkg`), and `build-3`, the process its effect stops, so the
 //! shell finds it and asks. In order:
@@ -17,6 +18,10 @@
 //! 4. Typed again, `y` installs it as badge 6, not 5 again; its effect asks.
 //! 5. `remove agentask` stops it, and drops its ask.
 //! 6. `undo` brings the same package back as badge 7, and it runs.
+//! 7. Its ask is denied on the card. A Super tap opens Start (and ends the
+//!    Terminal's lease on the keys); its name searched, the row after Ask
+//!    Kai is the installed agent's (P4d-2), and Enter on it sends `remove
+//!    agentask`, which asks on the card first (r265): its Allow stops it.
 //!
 //! The badges are in the shell's audit lines (xtask's case). Each drop is
 //! proved from the shell (r252): its `log` holds one more of agentask's asks
@@ -36,6 +41,19 @@ use alloc::format;
 use alloc::string::String;
 
 const CASE: &str = "agent-pkg-install";
+/// `desktop` as the shipped plan has it with `pkg`: the card, and Start's
+/// route to `pkg`, which `uses=` takes the `call` capability for.
+const DESK: &str = kabi::plan::system::DESKTOP_PKG;
+/// A Super tap: Left Super down and up. Under the Terminal's lease it
+/// still reaches `desktop`, which opens Start; Ctrl+Space would not.
+const SUPER: [u8; 4] = [0xE0, 0x5B, 0xE0, 0xDB];
+/// Down, pressed and let go: from Ask Kai to the agent's row.
+const DOWN: [u8; 4] = [0xE0, 0x50, 0xE0, 0xD0];
+const ENTER: [u8; 2] = [0x1C, 0x9C];
+/// Time for `desktop` to take each key in.
+const STEP_MS: u64 = 400;
+/// The call the remove's card names.
+const REMOVE_CALL: &str = "pkg_remove(\"agentask\")";
 /// The agent's plan line, agent-pkg-run's: a package's comphost, its badge
 /// given at run. comphost's agent mode needs both routes, `llm` and the
 /// shell, whether or not the agent prompts; the burst covers its compile of
@@ -71,7 +89,7 @@ pub fn plan() -> String {
         kabi::plan::system::PKG,
         crate::llm::plan_line(),
         kabi::plan::CC,
-        crate::agent_desk_tests::DESK,
+        DESK,
         kabi::plan::with_updated(kabi::plan::SHELL_DESK_BUILD, kabi::plan::ON_DEMAND),
         crate::quota_tests::APPS,
     )
@@ -240,5 +258,32 @@ pub fn check() -> Result<(), &'static str> {
     log!(
         "{CASE}: a Deny installed nothing; an Allow ran {NAME}, undo took it back; another Allow ran it again, remove stopped it, and undo brought it back"
     );
+    removed_from_start()
+}
+
+/// Step 7: agentask's ask denied, Start's All apps opened from the pane's
+/// `apps` line, and Enter on the last row, agentask's under Agents, which
+/// sends `remove agentask`: the shell asks on the card, and its Allow stops
+/// the agent.
+fn removed_from_start() -> Result<(), &'static str> {
+    card(ROW)?;
+    answer(&NO)?;
+    type_keys(&SUPER);
+    threads::sleep_ms(SETTLE_MS);
+    type_text(NAME);
+    threads::sleep_ms(STEP_MS * 3);
+    type_keys(&DOWN);
+    threads::sleep_ms(STEP_MS);
+    type_keys(&ENTER);
+    card(REMOVE_CALL)?;
+    if !running(NAME) {
+        return Err("agent-pkg-install: Start's Agents row removed the agent before its Allow");
+    }
+    log!("{CASE}: Start's Agents row asked on the card, and {NAME} still runs");
+    answer(&YES)?;
+    if !until(UP_MS, || !running(NAME)) {
+        return Err("agent-pkg-install: Start's Agents row did not remove the agent");
+    }
+    log!("{CASE}: Start's Agents row removed {NAME}, and it stopped");
     Ok(())
 }

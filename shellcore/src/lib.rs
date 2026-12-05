@@ -406,6 +406,12 @@ pub struct Shell {
     /// history as code's note ([`Shell::take_panel_note`]): it can carry a
     /// name the model chose, so it is never the bar's.
     panel_note: Option<String>,
+    /// A panel line is being run: an agent's remove from it (Start's row,
+    /// the pane) asks on the card first (`agentremove`, r265).
+    in_panel: bool,
+    /// The panel's last agent remove asked on the card: its id and name. A
+    /// remove of that agent made another way retires its question.
+    remove_asked: Option<(u64, String)>,
     /// `new` ran since the panel's line began: the terminal's question,
     /// set aside meanwhile, is forgotten too.
     forgot: bool,
@@ -536,6 +542,8 @@ impl Shell {
             panel_said: None,
             panel_clarifying: None,
             panel_note: None,
+            in_panel: false,
+            remove_asked: None,
             forgot: false,
             clarified_by_model: false,
             pack_id: llmproto::pack::act_pack_id(),

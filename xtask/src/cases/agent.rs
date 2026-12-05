@@ -350,6 +350,49 @@ pub(super) const CASES: &[TestCase] = &[
         min_timeout: Some(Duration::from_secs(600)),
         ..case("agent-pkg-run", "test=agent-pkg-run")
     },
+    // P5 task 14: agentfix's manifest's `net` line is its own `NetDest`,
+    // passed at SPAWN and checked again by the kernel under its line's wider
+    // ceiling, counted at the manifest's 1 MiB a day, lookups too; past it, a
+    // send, a resolve and a connect are refused and logged by the agent's
+    // name (`kernel/src/agent_net_budget_tests.rs`).
+    TestCase {
+        dns: true,
+        expect: &[
+            "agentfix: wants process_stop as effect 1",
+            "agent-net-budget: agentfix's NetDest is its manifest's proto:tcp,ports:443,hosts:kai.test, not its line's, counted at 1 MiB a day",
+            "agent-net-budget: the kernel's plan copy refuses a wider host, a shared suffix and 65 MiB for agentfix's line",
+            "net: agent agentfix (pid ",
+            " is over its day's 1048576 bytes (1048476 used): send refused",
+            "[agentnet-a] an 8 KiB send past the agent's day's bytes was refused whole",
+            " has spent its day's bytes: resolve refused",
+            " has spent its day's bytes: connect refused",
+            "[agentnet-b] past its day's bytes, the agent's resolve and connect were refused",
+            "agent-net-budget: agentfix past its 1 MiB day was refused a send, a resolve and a connect, by name",
+            "agent-net-budget: once agentfix ended, no handle named its NetDest's record",
+            "agent-net-budget: agentfix started again counts on its spent day, not a fresh one",
+        ],
+        forbid: AGENT_NET_FORBID,
+        data: Some(DATA),
+        memory_mib: Some(KEEP_RUNNING_MIB),
+        min_timeout: Some(Duration::from_secs(600)),
+        ..case("agent-net-budget", "test=agent-net-budget")
+    },
+    // r261: the same install under a line whose `netdest=` does not cover the
+    // manifest's network: the supervisor refuses it by name and agentfix
+    // never runs, and the kernel refuses it by name on its own plan copy.
+    TestCase {
+        expect: &[
+            "agent-pkg-run: wrote /home/user/agentfix.kpkg",
+            "[supervisor] agentfix: agent net refused: the destination is wider than its line's netdest=",
+            "supervision: agentfix: agent net refused: the destination is wider than its line's netdest=",
+            "agent-net-wide: agentfix's network, wider than its line, never ran and the kernel refused it",
+        ],
+        forbid: AGENT_NET_FORBID,
+        data: Some(DATA),
+        memory_mib: Some(KEEP_RUNNING_MIB),
+        min_timeout: Some(Duration::from_secs(600)),
+        ..case("agent-net-wide", "test=agent-net-wide")
+    },
     // L5's exit test: the model on the disk writes the script for a plain-English
     // request, and the shell checks it, with no server. xtask adds the shell's
     // reply, worked out on the host, as an exact line.
@@ -664,6 +707,23 @@ const GOAL_SET_FORBID: &[&str] = &[
 
 /// [`super::FORBID`], and what the goals agent says when a goal or a step
 /// goes wrong: none of `goal-run`'s may.
+/// `agent-net-budget` and `agent-net-wide`: what goes wrong in either. A
+/// refused network is the point of `agent-net-wide`, so only
+/// [`AGENT_RUN_FORBID`] forbids it.
+const AGENT_NET_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    super::ROOM_WARNING,
+    "agent badge",
+    "the agent faulted",
+    "agentfix: effect 1 ran",
+    "on the person's card",
+    "build-3 stopped",
+];
+
 /// `agent-pkg-run`: no card, ask or tier word for the agent's effect, and
 /// nothing it asked for runs.
 const AGENT_RUN_FORBID: &[&str] = &[
@@ -674,6 +734,7 @@ const AGENT_RUN_FORBID: &[&str] = &[
     "supervision: supervisor died",
     super::ROOM_WARNING,
     "agent badge",
+    "agent net refused",
     "not installed:",
     "the agent faulted",
     "agentfix: effect 1 ran",

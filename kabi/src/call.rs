@@ -47,8 +47,8 @@ pub const BRK: u64 = 4;
 pub const TIME: u64 = 5;
 /// `args(buf, cap) -> len`: the argument string the program was started with.
 pub const ARGS: u64 = 6;
-/// `spawn(&SpawnRequest, agent) -> pid` (needs [`super::cap::SUPERVISE`]). `agent` (1.7):
-/// a packaged agent's badge on an `agent=pkg` plan line, else 0, as before 1.7.
+/// `spawn(&SpawnRequest, agent, net_ptr, net_len) -> pid` (needs [`super::cap::SUPERVISE`]). `agent` (1.7): a packaged agent's badge on an `agent=pkg` line, else 0.
+/// `net_ptr`, `net_len` (1.8): its network, `<dest> <mib>` (`supervise::agentnet`), which the kernel checks again on its plan copy; length 0 is none, as before 1.8.
 pub const SPAWN: u64 = 7;
 /// `wait_child(&mut ExitRecord, timeout_ms) -> 1 if a record was written, 0 on
 /// timeout, 2 if a request waits for the caller's own service` (the supervisor

@@ -99,6 +99,12 @@ pub enum SelfTest {
     /// roster badge, and its effect outside its manifest is refused at the
     /// one door.
     AgentPkgRun,
+    /// `agent-net-budget` (P5 task 14): that agent's manifest's `net` line is
+    /// its own `NetDest`, counted at its bytes a day, refused past them by name.
+    AgentNetBudget,
+    /// `agent-net-wide`: a manifest's network wider than its line is refused
+    /// by the supervisor and the kernel, by name.
+    AgentNetWide,
     /// `agent-pkg-install` (row P4d): an agent the image offers installs on
     /// the card's Allow under a new badge each time; undo and remove stop it
     /// and drop its ask, and undo of the remove brings it back.
@@ -191,6 +197,9 @@ pub enum SelfTest {
     /// `search-index` (S3b): the search service on a disk with no embedder,
     /// keyword only, a file in and out of the index, and no `NetDest`.
     SearchIndex,
+    /// `search-files` (S3c): queries ranked over the caller's own `Dir` and
+    /// checked through it; a folder it has no route to never appears.
+    SearchFiles,
     /// L5: the model on the disk writes a script the shell checks, with no server.
     LocalScript,
     /// S02-2: Enter to the busy sign and to done, with the model on the disk.

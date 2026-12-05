@@ -216,9 +216,8 @@ impl EmbedderPin {
 pub struct Catalog {
     pub default: String,
     pub models: Vec<Entry>,
-    /// Read by `search`'s wiring once it lands; until then the tests hold
-    /// the pin to S13-3's file.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// `search`'s embedder: signed into the `models` role as a target of
+    /// kind `embedder`, and held by the tests to the pin in `semindex`.
     pub embedders: Vec<EmbedderPin>,
 }
 
