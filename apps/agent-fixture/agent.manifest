@@ -6,4 +6,4 @@ class background
 model tokens/day=1000 kv=256 pool=16m
 actions fs_list
 memory none
-net none
+net proto:tcp,ports:443,hosts:kai.test bytes/day=1m

@@ -540,6 +540,7 @@ fn state_round_trips_and_damage_is_ignored() {
             started_ms: 1234,
             version: None,
             agent: None,
+            net: None,
         },
         Record {
             name: "hog".into(),
@@ -553,13 +554,15 @@ fn state_round_trips_and_damage_is_ignored() {
             started_ms: 0,
             version: Some("p-0a1b2c3d4e5f".into()),
             agent: Some(9),
+            net: Some("proto:tcp,ports:443,hosts:kai.test 10".into()),
         },
     ];
     assert_eq!(decode(encode(&records).as_bytes()), records);
     assert!(decode(b"").is_empty());
     assert!(decode(b"garbage").is_empty());
     assert!(decode(&[0xFF, 0xFE]).is_empty());
-    let damaged = alloc::format!("{STATE_MAGIC}\ncrasher x 1 0 0 0 0 0\nhog 2 0 0 0 0 7 99 - -");
+    let damaged =
+        alloc::format!("{STATE_MAGIC}\ncrasher x 1 0 0 0 0 0\nhog 2 0 0 0 0 7 99 - - - -");
     // State in an older layout reads as none rather than as shifted fields.
     assert!(decode(b"supervisor-state 2\nhog 2 0 0 7").is_empty());
     assert_eq!(decode(damaged.as_bytes()).len(), 1);

@@ -28,7 +28,14 @@ use bitflags::bitflags;
 /// agent's badge for a plan line whose `agent=` is [`agent::PACKAGED`], at
 /// least [`agent::FIRST_PACKAGED`]. 0 is no badge, the meaning it had for
 /// every caller before 1.7, which passed 0 there (`user::sys::spawn`).
-pub const ABI: (u32, u32) = (1, 7);
+///
+/// 1.8 (P5 task 14, agents' network budgets): SPAWN's third and fourth
+/// arguments are the address and length of a packaged agent's network,
+/// `<dest> <mib>` (`supervise::agentnet`), for a plan line whose `agent=` is
+/// [`agent::PACKAGED`]. Length 0 is none: the agent gets no `NetDest`. Every
+/// caller before 1.8 passed 0 in both (`user::sys::spawn`), and before 1.8
+/// such a line was never given one but by its own `netdest=`.
+pub const ABI: (u32, u32) = (1, 8);
 
 /// The name of the ELF note that carries [`ABI`], and its type.
 pub const NOTE_NAME: &[u8; 4] = b"KAI\0";
@@ -394,7 +401,8 @@ mod tests {
     /// no packaged badge is ever a built-in's or 0.
     #[test]
     fn a_packaged_badge_is_spawns_second_argument_and_none_is_zero() {
-        assert_eq!(ABI, (1, 7));
+        assert_eq!(ABI.0, 1);
+        assert!(ABI.1 >= 7);
         assert_eq!(core::mem::size_of::<crate::SpawnRequest>(), 10 * 8);
         assert_eq!(agent::FIRST_PACKAGED, 5);
         assert!(
@@ -404,5 +412,15 @@ mod tests {
         );
         assert_eq!(agent::PACKAGED, "pkg");
         assert!(agent::builtin(agent::PACKAGED).is_none());
+    }
+
+    /// 1.8 adds SPAWN's agent network as its third and fourth arguments, an
+    /// address and a length, with the request unchanged: a caller from
+    /// before passes 0 in both, which is none.
+    #[test]
+    fn an_agents_network_is_spawns_third_and_fourth_arguments_and_none_is_zero() {
+        assert_eq!(ABI, (1, 8));
+        assert_eq!(core::mem::size_of::<crate::SpawnRequest>(), 10 * 8);
+        assert_eq!(crate::call::SPAWN, 7);
     }
 }

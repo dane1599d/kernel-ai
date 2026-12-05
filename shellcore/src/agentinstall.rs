@@ -32,7 +32,8 @@ use crate::tiers::Tier;
 use crate::{Reply, Shell};
 use agentabi::consent::{Decision, Why};
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use kaiagent::Manifest;
 
 /// Why an agent's step is refused an agent install.
@@ -53,6 +54,9 @@ pub(crate) struct Offer {
     pub(crate) sha: [u8; 32],
     pub(crate) installed: bool,
     may_run: bool,
+    /// Its line would run it, but its manifest's network is wider than the
+    /// line allows (P5 task 14): nothing is asked.
+    net_wider: bool,
 }
 
 impl Shell {
@@ -283,6 +287,11 @@ impl Shell {
         if offer.installed {
             return Err(format!("{name} is installed already"));
         }
+        if offer.net_wider {
+            return Err(format!(
+                "{name} may not run on this system: its network is wider than its plan line allows"
+            ));
+        }
         if !offer.may_run {
             return Err(format!(
                 "{name} may not run on this system: no plan line runs it from a package"
@@ -294,7 +303,8 @@ impl Shell {
 
 /// The card's question: P1's reason first when the call was the model's
 /// pick or data chose it (ADR 0002 D6), then the call and what the agent
-/// may do in counts; the counts go to `show` when they do not fit.
+/// may do in counts, and the hosts its network may reach with its bytes a
+/// day; the counts go to `show` when they do not fit, never the hosts.
 fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> String {
     let why = match decision {
         Some(d) if d.why == Why::TakenAs => Some(Why::Added),
@@ -318,29 +328,78 @@ fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> Stri
         (n, 1) => format!("{n} actions (1 whole group)"),
         (n, g) => format!("{n} actions ({g} whole groups)"),
     };
-    let net = match manifest.net {
-        None => "net none",
-        Some(_) => "net out",
+    let tokens = format!("{} tokens a day", manifest.budgets.tokens_per_day);
+    let memory = format!("memory {}", memory(manifest.memory));
+    let ask = |parts: &[&String]| {
+        let parts: Vec<&str> = parts.iter().map(|p| p.as_str()).collect();
+        format!(
+            "{reason}{call}? It acts while you are away: {}.",
+            parts.join(", ")
+        )
     };
-    let parts = [
-        actions,
-        format!("{} tokens a day", manifest.budgets.tokens_per_day),
-        format!("memory {}", memory(manifest.memory)),
-        String::from(net),
+    let fits = |q: &String| q.len() <= termcore::menu::MAX_TEXT;
+    let Some(dest) = &manifest.net else {
+        // No network: `net none` goes to `show` first, never the actions or
+        // the budget alone.
+        let none = String::from("net none");
+        let parts = [&actions, &tokens, &memory, &none];
+        return (2..=parts.len())
+            .rev()
+            .map(|n| ask(&parts[..n]))
+            .find(fits)
+            .unwrap_or_else(|| {
+                format!("{reason}{call}? It acts while you are away; show lists what it may do.")
+            });
+    };
+    // A network is a grant the person reads here (P5 task 14): its hosts
+    // always stay in the question, and its bytes a day go only after the
+    // memory and the tokens have gone to `show`.
+    // The ports too, when they are not HTTPS's alone (r261).
+    let text = dest.to_string();
+    let ports = text
+        .split(',')
+        .find_map(|field| field.strip_prefix("ports:"))
+        .filter(|&ports| ports != "443")
+        .map_or_else(String::new, |ports| format!(" port {ports}"));
+    let hosts = dest.hosts.join("+");
+    let mib = manifest.net_budget.mib_per_day;
+    let full = format!("net {hosts}{ports} {mib} MiB/day");
+    let bare = format!("net {hosts}{ports}");
+    let tries: [&[&String]; 5] = [
+        &[&actions, &tokens, &memory, &full],
+        &[&actions, &tokens, &full],
+        &[&actions, &full],
+        &[&actions, &bare],
+        &[&bare],
     ];
-    // What does not fit goes to `show`, the net first: never the actions
-    // or the budget alone.
-    (2..=parts.len())
+    tries
+        .iter()
+        .map(|parts| ask(parts))
+        .find(fits)
+        .unwrap_or_else(|| some_hosts(&reason, call, &dest.hosts, &ports))
+}
+
+/// The question when an agent's hosts are too many to name in full: as many
+/// as fit, in order, and how many more `show` lists. A first host longer
+/// than the menu takes cannot be named in it at all: then the question says
+/// how many hosts there are, and `show` names them.
+fn some_hosts(reason: &str, call: &str, hosts: &[String], ports: &str) -> String {
+    let say = |named: &[String]| {
+        let more = hosts.len() - named.len();
+        format!(
+            "{reason}{call}? It acts while you are away: net {} +{more} more{ports} in show.",
+            named.join("+")
+        )
+    };
+    (1..hosts.len())
         .rev()
-        .map(|n| {
-            format!(
-                "{reason}{call}? It acts while you are away: {}.",
-                parts[..n].join(", ")
-            )
-        })
+        .map(|n| say(&hosts[..n]))
         .find(|q| q.len() <= termcore::menu::MAX_TEXT)
         .unwrap_or_else(|| {
-            format!("{reason}{call}? It acts while you are away; show lists what it may do.")
+            format!(
+                "{reason}{call}? It acts while you are away and reaches {} hosts; show names them.",
+                hosts.len()
+            )
         })
 }
 
@@ -365,7 +424,7 @@ fn rows(manifest: &Manifest) -> (usize, usize) {
     (held, groups.count())
 }
 
-/// `ok <name> sha256=<hex> place=<installed|image> may-run=<yes|no>` and the
+/// `ok <name> sha256=<hex> place=<installed|image> may-run=<yes|no|net>` and the
 /// manifest after it, every word checked.
 fn offer(name: &str, text: &str) -> Result<Offer, String> {
     let shape = || format!("pkg's manifest answer for {name} is out of shape");
@@ -383,9 +442,10 @@ fn offer(name: &str, text: &str) -> Result<Offer, String> {
         "place=image" => false,
         _ => return Err(shape()),
     };
-    let may_run = match *runs {
-        "may-run=yes" => true,
-        "may-run=no" => false,
+    let (may_run, net_wider) = match *runs {
+        "may-run=yes" => (true, false),
+        "may-run=no" => (false, false),
+        "may-run=net" => (false, true),
         _ => return Err(shape()),
     };
     let manifest =
@@ -398,6 +458,7 @@ fn offer(name: &str, text: &str) -> Result<Offer, String> {
         sha,
         installed,
         may_run,
+        net_wider,
     })
 }
 
