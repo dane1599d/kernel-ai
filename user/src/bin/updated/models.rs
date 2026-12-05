@@ -15,7 +15,7 @@
 //! about 357,000 pushes of 7 KiB.
 
 use crate::folders::{self, Folders};
-use crate::{download, offers};
+use crate::{download, embedder, offers};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -55,7 +55,7 @@ const LIST_PAGE: u32 = 64;
 
 /// The image's repository, read with BOOT_READ (`bootfiles=pkgrepo`), as `pkg`
 /// reads it.
-struct BootRepo;
+pub(crate) struct BootRepo;
 
 impl Files for BootRepo {
     fn file(&mut self, path: &str, max: u64) -> Result<Option<Vec<u8>>, String> {
@@ -83,7 +83,7 @@ fn role() -> Result<Vec<Signed>, String> {
 }
 
 /// The chunk lists the role signs, each by its model's SHA-256.
-type Lists = Vec<(Sha256, TargetFile)>;
+pub(crate) type Lists = Vec<(Sha256, TargetFile)>;
 
 /// The role's models, and the chunk lists it signs beside them, each by its
 /// model's SHA-256 (the download fetches a list and holds it to its target).
@@ -118,7 +118,7 @@ struct Running {
 
 pub struct Channel {
     update: Handle,
-    store: Handle,
+    pub(crate) store: Handle,
     updates: Handle,
     llm: Option<Handle>,
     import: Option<Running>,
@@ -313,18 +313,23 @@ impl Channel {
         if self.probation.is_some() {
             return Err(String::from(ON_TRIAL));
         }
-        let (signed, lists) = role_and_lists()?;
-        let store = Store {
-            blobs: self
-                .blobs()?
-                .iter()
-                .map(|&(sha256, length, _)| Stored { sha256, length })
-                .collect(),
-            ..Store::default()
-        };
+        let embedder::Pick {
+            signed,
+            lists,
+            embedder,
+        } = embedder::pick(role_and_lists()?, id)?;
+        let store = self.stored(&signed, embedder)?;
         let facts = offers::Facts::read(self.store, &signed)?;
         let machine = facts.machine(&store, self.hosts);
-        let run = download::start(self.store, &signed, &lists, &machine, id, &self.lists)?;
+        let run = download::start(
+            self.store,
+            &signed,
+            &lists,
+            &machine,
+            id,
+            &self.lists,
+            embedder,
+        )?;
         let target = signed
             .iter()
             .find(|t| t.id == run.id())
@@ -332,7 +337,7 @@ impl Channel {
         let host = modelchan::fetch::Source::parse(&target.source)
             .map(|s| s.host)
             .unwrap_or_default();
-        let reply = format!("ok downloading {} {} {host}", target.id, target.length);
+        let reply = embedder::downloading(target, &host, embedder);
         println!("updated: downloading {} from {host}", target.id);
         self.download = Some(run);
         Ok(reply)
@@ -466,7 +471,7 @@ impl Channel {
                         Ok(String::from("ok removed"))
                     }
                     (Reply::Failed(fsproto::Error::NotFound), _) => {
-                        Err(String::from("that model is not in the store"))
+                        embedder::remove(self.store, sha256)
                     }
                     // `fs` refuses the blob `kai-modelhint 1` names, which only
                     // it reads: the model the kernel maps at boot, held even
@@ -505,21 +510,39 @@ impl Channel {
 
     /// `models offers`, or with `id`, `models ask <id>` (`offers.rs`).
     fn offers(&self, id: Option<&str>) -> Result<String, String> {
-        let signed = role()?;
-        let store = Store {
-            blobs: self
-                .blobs()?
+        let (signed, lists) = (role()?, Vec::new());
+        let pick = match id {
+            // The embedders are asked for by name, and never offered.
+            Some(id) => embedder::pick((signed, lists), id)?,
+            None => embedder::Pick {
+                signed,
+                lists,
+                embedder: false,
+            },
+        };
+        let store = self.stored(&pick.signed, pick.embedder)?;
+        let facts = offers::Facts::read(self.store, &pick.signed)?;
+        let machine = facts.machine(&store, self.hosts);
+        match id {
+            None => Ok(offers::offers(&pick.signed, &machine)),
+            Some(id) => offers::ask(&pick.signed, &machine, id, pick.embedder),
+        }
+    }
+
+    /// What the store holds of `signed`: its sealed blobs, or, for the
+    /// embedders, the files in `embedder/`.
+    fn stored(&self, signed: &[Signed], embedder: bool) -> Result<Store, String> {
+        if embedder {
+            return embedder::store(self.store, signed);
+        }
+        let blobs = self.blobs()?;
+        Ok(Store {
+            blobs: blobs
                 .iter()
                 .map(|&(sha256, length, _)| Stored { sha256, length })
                 .collect(),
             ..Store::default()
-        };
-        let facts = offers::Facts::read(self.store, &signed)?;
-        let machine = facts.machine(&store, self.hosts);
-        match id {
-            None => Ok(offers::offers(&signed, &machine)),
-            Some(id) => offers::ask(&signed, &machine, id),
-        }
+        })
     }
 
     /// The store's sealed blobs: each one's SHA-256, length and FNV-1a64.

@@ -51,6 +51,13 @@ pub fn target_sha256(target: &TargetFile) -> Result<Sha, String> {
 }
 /// `custom.kai`'s fields, all required.
 const FIELDS: [&str; 3] = ["name", "licence", "source"];
+/// `custom.kai`'s one optional field: `kind`, whose only value is
+/// [`EMBEDDER`]. A target with it is `search`'s embedding model, which is
+/// downloaded by name into the `models` volume's `/embedder`, never offered,
+/// listed or used as a chat model.
+const KIND: &str = "kind";
+/// The `kind` of the embedding model.
+pub const EMBEDDER: &str = "embedder";
 /// Longest id, in bytes.
 pub const MAX_ID: usize = 64;
 /// Longest field, in bytes.
@@ -68,12 +75,18 @@ pub struct Model {
     pub licence: String,
     /// Where it comes from: the Hugging Face URL at the pinned revision.
     pub source: String,
+    /// `search`'s embedding model, not a chat model (`custom.kai.kind`).
+    pub embedder: bool,
 }
 
 /// The role's models that read, and the targets refused, with why.
 #[derive(Debug, Default)]
 pub struct Checked {
+    /// The chat models: what the model manager lists, offers and uses.
     pub models: Vec<Model>,
+    /// `search`'s embedding models, held apart so nothing that lists, offers
+    /// or switches models can reach one.
+    pub embedders: Vec<Model>,
     pub refused: Vec<(String, String)>,
     /// Each model's chunk list the role signs: the GGUF's SHA-256 and the
     /// list's target, whose length and hash the fetched list is held to.
@@ -99,12 +112,19 @@ fn sort(targets: Vec<TargetFile>, refused: Vec<(String, String)>) -> Checked {
         .partition(|t| t.path.ends_with(CHUNKS_EXTENSION));
     for target in models {
         match parse(&target) {
+            Ok(model) if model.embedder => checked.embedders.push(model),
             Ok(model) => checked.models.push(model),
             Err(why) => checked.refused.push((target.path, why)),
         }
     }
     for list in lists {
-        match list_of(&list, &checked.models) {
+        let all: Vec<Model> = checked
+            .models
+            .iter()
+            .chain(&checked.embedders)
+            .cloned()
+            .collect();
+        match list_of(&list, &all) {
             Ok(sha) => checked.chunks.push((sha, list)),
             Err(why) => checked.refused.push((list.path, why)),
         }
@@ -146,9 +166,15 @@ pub fn parse(target: &TargetFile) -> Result<Model, String> {
         .get("kai")
         .and_then(Value::as_object)
         .ok_or("it has no custom.kai")?;
-    if let Some(key) = kai.keys().find(|key| !FIELDS.contains(&key.as_str())) {
+    let known = |key: &str| FIELDS.contains(&key) || key == KIND;
+    if let Some(key) = kai.keys().find(|key| !known(key)) {
         return Err(format!("custom.kai has an unknown field {key}"));
     }
+    let embedder = match kai.get(KIND) {
+        None => false,
+        Some(Value::String(kind)) if kind == EMBEDDER => true,
+        Some(_) => return Err(format!("custom.kai.{KIND} is not \"{EMBEDDER}\"")),
+    };
     let text = |key: &str| -> Result<String, String> {
         let value = kai
             .get(key)
@@ -173,6 +199,7 @@ pub fn parse(target: &TargetFile) -> Result<Model, String> {
         sha256: sha256(target)?,
         licence,
         source: text("source")?,
+        embedder,
     })
 }
 
@@ -224,6 +251,30 @@ mod tests {
         assert_eq!(ids, ["qwen3-4b-2507"]);
         assert_eq!(checked.refused, []);
         assert_eq!(checked.chunks, [([0xab; 32], beside)]);
+    }
+
+    #[test]
+    fn an_embedder_is_held_apart_from_the_models_with_its_chunk_list() {
+        let mut kai = fields();
+        kai["kind"] = json!("embedder");
+        let embedder = TargetFile {
+            hashes: alloc::vec![("sha256".into(), alloc::vec![0xee; 32])],
+            ..target("qwen3-embedding-0.6b.gguf", kai)
+        };
+        let beside = list(chunks_path(&[0xee; 32]));
+        let model = target("qwen3-4b-2507.gguf", fields());
+        let checked = sort(alloc::vec![model, embedder, beside.clone()], Vec::new());
+        let ids = |m: &[Model]| m.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&checked.models), ["qwen3-4b-2507"]);
+        assert_eq!(ids(&checked.embedders), ["qwen3-embedding-0.6b"]);
+        assert!(checked.embedders[0].embedder && !checked.models[0].embedder);
+        assert_eq!(checked.refused, []);
+        assert_eq!(checked.chunks, [([0xee; 32], beside)]);
+        for bad in [json!("chat"), json!(true)] {
+            let mut kai = fields();
+            kai["kind"] = bad;
+            assert!(parse(&target("m.gguf", kai)).unwrap_err().contains("kind"));
+        }
     }
 
     #[test]

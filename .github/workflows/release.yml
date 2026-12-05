@@ -486,7 +486,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/kai-models
-          key: model-chunks-${{ hashFiles('xtask/models.json') }}
+          key: model-chunks-${{ hashFiles('xtask/models.json', '.github/release/fetch_models.py') }}
       - name: Download every pinned model and check its SHA-256 (hashed, never run)
         run: python3 -I .github/release/fetch_models.py "$RUNNER_TEMP/kai-models"
       - name: Keep the models for later runs, saved from main only
@@ -494,19 +494,19 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/kai-models
-          key: model-chunks-${{ hashFiles('xtask/models.json') }}
+          key: model-chunks-${{ hashFiles('xtask/models.json', '.github/release/fetch_models.py') }}
       - run: rustup show active-toolchain || rustup toolchain install
       - name: The committed chunk lists are the pinned files' own, 2 MiB chunk by chunk
         run: cargo xtask pkgrepo chunks --models "$RUNNER_TEMP/kai-models"
-      - name: The uploaded lists are the commit's own blobs, one for each catalog model
+      - name: The uploaded lists are the commit's own blobs, one for each catalog model and embedder
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/models-chunks"
           committed=$(git ls-tree --name-only "$GITHUB_SHA" xtask/models/chunks/ | wc -l)
-          models=$(python3 -I -c 'import json; print(len(json.load(open("xtask/models.json"))["models"]))')
+          models=$(python3 -I -c 'import json; c = json.load(open("xtask/models.json")); print(len(c["models"]) + len(c.get("embedders", [])))')
           uploaded=$(ls "$dir" | wc -l)
           [ "$committed" = "$models" ] && [ "$uploaded" = "$models" ] || {
-            echo "$models models, $committed committed lists, $uploaded uploaded"; exit 1; }
+            echo "$models models and embedders, $committed committed lists, $uploaded uploaded"; exit 1; }
           for f in "$dir"/*.chunks; do
             git cat-file -p "$GITHUB_SHA:xtask/models/chunks/$(basename "$f")" | cmp - "$f"
           done
