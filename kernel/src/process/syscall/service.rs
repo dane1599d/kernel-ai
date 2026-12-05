@@ -129,8 +129,11 @@ fn call_h(slot: usize, route: u64, args_ptr: u64) -> Result<u64, Error> {
     let moved = match sending.is_empty() {
         true => handle::Moving::none(),
         false => {
+            // A `Dir` or `File` its server minted goes back to it whatever
+            // its ceiling; any other handle needs the server's.
             let server = ipc::server_of(name).and_then(handle::caps_of);
-            handle::take_for(slot, &sending, server.ok_or(Error::Unavailable)?)?
+            let to = handle::route_id_of(name);
+            handle::take_to(slot, &sending, server.ok_or(Error::Unavailable)?, to)?
         }
     };
     let extra = ipc::Extra {
@@ -200,9 +203,13 @@ fn reply_h(
     let moved = match sending.is_empty() {
         true => handle::Moving::none(),
         false => {
-            // The kernel takes no handles.
-            let caller = handle::caps_of(ipc::current_caller(slot)?).ok_or(Error::Invalid)?;
-            handle::take_for(slot, &sending, caller)?
+            // The kernel takes no handles. A `Dir` or `File` the caller's
+            // own service minted goes back to it whatever its ceiling.
+            let pid = ipc::current_caller(slot)?;
+            let caller = handle::caps_of(pid).ok_or(Error::Invalid)?;
+            let to = crate::process::name_of(pid)
+                .and_then(|(name, _)| handle::route_id_of(name.as_str()));
+            handle::take_to(slot, &sending, caller, to)?
         }
     };
     ipc::reply_with(slot, ptr, len, moved)
