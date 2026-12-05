@@ -35,6 +35,21 @@ impl Access for Seen {
         self.checks += 1;
         self.rooted.may_read(path) && self.objects.get(path) == Some(&object)
     }
+
+    fn shown<'a>(&self, path: &'a str) -> Option<&'a str> {
+        self.rooted.relative(path)
+    }
+}
+
+/// The paths a reply names, as the caller sees them: relative to its `Dir`.
+fn shown(reply: &str) -> Vec<String> {
+    let found = Reply::parse(reply).unwrap_or_else(|| panic!("{reply:?}"));
+    found
+        .hits()
+        .unwrap()
+        .iter()
+        .map(|h| h.path.clone())
+        .collect()
 }
 
 fn ask_limit(query: &str, limit: usize) -> String {
@@ -104,10 +119,11 @@ fn a_query_ranks_only_what_is_under_the_root() {
     search.walk(0).unwrap();
     let mut notes = Seen::new("/home/user/notes", search.files_mut());
     let seen = search.query(&ask("lisbon hotel"), 0, &mut notes);
-    assert_eq!(paths(&seen), ["/home/user/notes/trip.txt"]);
+    // Relative to the caller's `Dir`: no folder above `notes/` is named.
+    assert_eq!(shown(&seen), ["trip.txt"]);
     let mut all = Seen::new("/home/user", search.files_mut());
     assert_eq!(
-        paths(&search.query(&ask("lisbon hotel"), 0, &mut all)).len(),
+        shown(&search.query(&ask("lisbon hotel"), 0, &mut all)).len(),
         2
     );
 }
@@ -131,7 +147,7 @@ fn a_stale_row_is_checked_against_the_indexed_file_while_the_limit_fills() {
     let mut notes = Seen::new("/home/user/notes", search.files_mut());
     // `later.txt` keeps no object either: it was written again as a new file.
     let reply = search.query(&ask_limit("lisbon", 1), 0, &mut notes);
-    assert!(paths(&reply).is_empty(), "{reply}");
+    assert!(shown(&reply).is_empty(), "{reply}");
     assert_eq!(notes.checks, 2, "both were checked, in rank order");
     // A file there that is the one indexed is returned, in the stale one's place.
     let mut home = Home::default();
@@ -144,7 +160,7 @@ fn a_stale_row_is_checked_against_the_indexed_file_while_the_limit_fills() {
         .delete_unseen("/home/user/notes/trip.txt");
     let mut notes = Seen::new("/home/user/notes", search.files_mut());
     let reply = search.query(&ask_limit("lisbon", 1), 0, &mut notes);
-    assert_eq!(paths(&reply), ["/home/user/notes/later.txt"]);
+    assert_eq!(shown(&reply), ["later.txt"]);
 }
 
 /// A file moved out of the caller's folder after it was indexed: the stale
@@ -160,7 +176,7 @@ fn a_file_moved_out_after_indexing_is_dropped_by_the_check() {
         .rename("/home/user/notes/trip.txt", "/home/user/private/trip.txt");
     let mut notes = Seen::new("/home/user/notes", search.files_mut());
     let reply = search.query(&ask("lisbon"), 0, &mut notes);
-    assert!(paths(&reply).is_empty(), "{reply}");
+    assert!(shown(&reply).is_empty(), "{reply}");
     assert!(!reply.contains("trip.txt"), "{reply}");
 }
 
@@ -189,7 +205,7 @@ fn a_long_stale_tail_is_not_walked_and_the_reply_says_so() {
 }
 
 /// r260 item 9: twenty hits with deep paths would pass one message; hits go
-/// from the end until the reply fits.
+/// from the end until the reply fits, and it says some were not shown.
 #[test]
 fn a_reply_always_fits_one_message() {
     let mut home = Home::default();
@@ -201,6 +217,11 @@ fn a_reply_always_fits_one_message() {
     search.walk(0).unwrap();
     let reply = search.query(&ask_limit("lisbon", 20), 0, &mut everything());
     assert!(reply.len() <= MAX_REPLY, "{}", reply.len());
+    assert!(
+        matches!(Reply::parse(&reply), Some(Reply::Unchecked { .. })),
+        "{}",
+        reply.lines().next().unwrap_or("")
+    );
     let shown = paths(&reply).len();
     assert!((1..20).contains(&shown), "{shown}");
 }

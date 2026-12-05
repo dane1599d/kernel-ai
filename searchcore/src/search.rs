@@ -263,12 +263,15 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                 unchecked = true;
                 break;
             }
-            if access.reaches(&hit.path, hit.object) {
-                hits.push(text::Hit::of(hit));
+            if let Some(path) = access.shown(&hit.path)
+                && access.reaches(&hit.path, hit.object)
+            {
+                hits.push(text::Hit::of(hit, path));
             }
         }
         let keyword = self.keyword_only();
-        // At most one message: hits go from the end until it fits.
+        // At most one message: hits go from the end until it fits, and the
+        // reply says some were not shown.
         loop {
             let reply = match (unchecked, keyword) {
                 (true, keyword) => Reply::Unchecked {
@@ -282,6 +285,7 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             if reply.len() <= text::MAX_REPLY || hits.pop().is_none() {
                 return reply;
             }
+            unchecked = true;
         }
     }
 

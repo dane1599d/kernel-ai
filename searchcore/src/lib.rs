@@ -144,4 +144,7 @@ pub trait Access {
     /// fills, so a stale row (its file moved, or another made in its place)
     /// is never returned.
     fn reaches(&mut self, path: &str, object: u64) -> bool;
+    /// `path` as the caller sees it, relative to its `Dir`; `None` for one it
+    /// cannot (which [`Access::may_read`] keeps out of every result).
+    fn shown<'a>(&self, path: &'a str) -> Option<&'a str>;
 }

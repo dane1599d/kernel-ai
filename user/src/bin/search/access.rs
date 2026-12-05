@@ -9,12 +9,14 @@
 //!   another volume, or one outside home: search never believes a caller's own
 //!   answer about where its `Dir` is. Asked again for every query, never kept,
 //!   so a folder renamed or trashed since is seen as it is now.
-//! - **READ and ENUMERATE.** A `Dir` that cannot list its names learns none
-//!   from search either.
+//! - **READ and ENUMERATE, DUPLICATE and TRANSFER.** A `Dir` that cannot list
+//!   its names learns none from search either; and search copies it to ask
+//!   `fs`, which needs the other two. One without them is refused plainly.
 //! - **Ranked** over that folder alone ([`searchcore::access::Rooted`]).
 //! - **Checked.** Each hit, while the limit fills, is opened through the
 //!   caller's `Dir` (now known to be `fs`'s) and kept only when it is the very
 //!   file the index holds there: a stale row is never returned.
+//! - **Shown relative** to the caller's `Dir`: no folder above it is named.
 //!
 //! The `Dir` is the caller's: search only asks `fs` about it and opens through
 //! it, READ alone, and closes it, and every handle a reply moved in, once the
@@ -42,8 +44,10 @@ impl Drop for Held {
 
 /// What a caller is told when its `Dir` names no folder search indexes.
 const NOT_A_FOLDER: &str = "the folder that came with the query is not one search can read";
-/// The rights a caller's `Dir` needs: to read files, and to list names.
+/// The rights a caller's `Dir` needs: to read files and list names, and to be
+/// copied and moved to `fs` for its `Within`.
 const NEEDS: Rights = Rights::READ.union(Rights::ENUMERATE);
+const COPIED: Rights = Rights::DUPLICATE.union(Rights::TRANSFER);
 
 /// A caller's `Dir`, vouched for by `fs`, and the folder under home it is.
 pub struct Caller {
@@ -73,8 +77,13 @@ impl Caller {
                 "a query needs a Dir that reads and lists with it",
             ));
         }
+        if !info.rights().contains(COPIED) {
+            return Err(String::from(
+                "a query's Dir needs DUPLICATE and TRANSFER, so fs can say which folder it is",
+            ));
+        }
         // A copy goes to `fs`, which closes it; the caller's stays here for
-        // the checks. Moving it needs TRANSFER, which the caller's move gave.
+        // the checks.
         let copy = sys::handle_dup(dir.0, NEEDS | Rights::TRANSFER)
             .map_err(|e| refused(&alloc::format!("copying it: {e:?}")))?;
         let within = within(home, copy).map_err(|why| refused(&why))?;
@@ -107,6 +116,10 @@ fn within(home: Handle, moved: Handle) -> Result<String, String> {
 impl Access for Caller {
     fn may_read(&mut self, path: &str) -> bool {
         self.rooted.may_read(path)
+    }
+
+    fn shown<'a>(&self, path: &'a str) -> Option<&'a str> {
+        self.rooted.relative(path)
     }
 
     fn reaches(&mut self, path: &str, object: u64) -> bool {

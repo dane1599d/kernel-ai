@@ -6,7 +6,17 @@
 //! none. The query is then ranked over that folder alone ([`Rooted`], the
 //! [`crate::Access`]'s path filter), and each hit is checked through the
 //! caller's own `Dir` as the very file the index holds there while the limit
-//! fills ([`crate::Access::reaches`]).
+//! fills ([`crate::Access::reaches`]). A hit's path is given relative to the
+//! caller's `Dir` ([`Rooted::relative`]): no folder above it is named.
+//!
+//! **A known residual (rc109).** A row whose file is gone or replaced is never
+//! returned, but until the next walk it still counts in the scores of the
+//! files under the root (the number of chunks, each term's document
+//! frequency): the holder of a new folder made with an old one's name could
+//! tell from its own files' scores whether the old rows held a term. That
+//! lasts until the next walk (about 2 s), or for as long as a walk is held back
+//! for room (`Walked::NoRoom`); a walk held so that still applies moves and
+//! removals is a follow-up.
 
 use alloc::string::String;
 use semindex::scope::{HOME, clean, within};

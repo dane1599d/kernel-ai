@@ -12,10 +12,17 @@
 //! ok <n>                   the reply: n results, best first
 //! ok <n> keyword-only      the same, found by keyword alone (no embedder)
 //! ok <n> [keyword-only] unchecked   the same, but some results were not
-//!                          checked through the caller's Dir, so not shown
-//! hit <score> <modified_ns> <offset> <len> <path>    n lines; score in 0..=1000
+//!                          shown: not checked through the caller's Dir, or
+//!                          past what one message holds
+//! hit <score> <modified_ns> <offset> <len> <path>    n lines; score in 0..=1000;
+//!                          the path relative to the caller's Dir
 //! err <why>                or why nothing was looked for
 //! ```
+//!
+//! The caller moves its own `Dir` with the request (CALL_H), with READ and
+//! ENUMERATE, which it searches by, and DUPLICATE and TRANSFER, which `search`
+//! needs to have `fs` say which folder it is (`kai-fs 1`'s `Within`): one
+//! without them is answered `err`, and finds nothing.
 //!
 //! "last week" is the caller's to resolve, with `semindex::since` from the clock:
 //! a request names times only as numbers.
@@ -112,19 +119,22 @@ pub struct Hit {
     /// snippet, with its own `Dir`.
     pub offset: u64,
     pub len: u32,
+    /// Relative to the caller's `Dir`: a caller holding only `notes/` sees no
+    /// folder above it.
     pub path: String,
 }
 
 impl Hit {
-    /// `semindex`'s hit, its score in thousandths.
-    pub fn of(hit: &semindex::Hit) -> Self {
+    /// `semindex`'s hit, its score in thousandths, at `path`, the hit's path
+    /// relative to the caller's `Dir`.
+    pub fn of(hit: &semindex::Hit, path: &str) -> Self {
         let score = (hit.score.clamp(0.0, 1.0) * MAX_SCORE as f32 + 0.5) as u32;
         Self {
             score: score.min(MAX_SCORE),
             modified_ns: hit.modified_ns,
             offset: hit.offset,
             len: hit.len,
-            path: hit.path.clone(),
+            path: String::from(path),
         }
     }
 
@@ -144,10 +154,11 @@ impl Hit {
             len: number(fields.next()?)?,
             path: String::from(fields.next()?),
         };
+        // Relative to the caller's `Dir`: names under it, never above it. A
+        // leading `/` makes an empty name, which `clean` refuses.
         let ok = hit.score <= MAX_SCORE
-            && scope::clean(&hit.path)
-            && hit.path != scope::HOME
-            && scope::within(&hit.path, scope::HOME);
+            && !hit.path.is_empty()
+            && scope::clean(&format!("/{}", hit.path));
         ok.then_some(hit)
     }
 }

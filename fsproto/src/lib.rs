@@ -372,11 +372,12 @@ pub enum Request {
     /// live parents now. The `search` service asks it on its own home folder's
     /// `Dir` about the one a caller sent with a query (S3c), so `fs`, not the
     /// caller, says which folder that is. Needs READ and ENUMERATE here and on
-    /// the moved one (Permission). A moved handle `fs` did not issue, a closed
-    /// one, a `File`, more than one, or none is Invalid, as is one on another
-    /// volume; one from another disk's epoch, or not at or beneath this one
-    /// (in the trash, say), is NotFound, never part of a path. An `fs` older
-    /// than this request answers [`Error::BadRequest`].
+    /// the moved one (Permission). A moved handle `fs` did not issue is
+    /// Permission; a closed one, a `File`, more than one, or none is Invalid,
+    /// as is one on another volume; one from another disk's epoch, or not at
+    /// or beneath this one, is NotFound, never part of a path (one in the
+    /// trash is not beneath a folder, though it is beneath a volume's root).
+    /// An `fs` older than this request answers [`Error::BadRequest`].
     #[n(36)]
     Within,
 }

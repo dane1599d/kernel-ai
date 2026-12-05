@@ -439,6 +439,11 @@ impl Access for Dir {
     fn reaches(&mut self, path: &str, _: u64) -> bool {
         self.may_read(path)
     }
+
+    // Rooted at the home folder, whatever folders it reads.
+    fn shown<'a>(&self, path: &'a str) -> Option<&'a str> {
+        path.strip_prefix("/home/user/")
+    }
 }
 
 pub fn everything() -> Dir {
@@ -458,7 +463,8 @@ pub fn paths(reply: &str) -> Vec<String> {
             .hits()
             .unwrap()
             .iter()
-            .map(|hit| hit.path.clone())
+            // As absolute paths: these tests' `Dir`s are rooted at home.
+            .map(|hit| format!("/home/user/{}", hit.path))
             .collect(),
         other => panic!("{reply:?} read as {other:?}"),
     }
