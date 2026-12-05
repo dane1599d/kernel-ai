@@ -120,7 +120,34 @@ pub fn run(args: &str, limits: Limits) -> i32 {
     }
     loop {
         let moved = host.turn(&mut agent);
-        if !moved {
+        // The wait for a request is the idle wait: the shell's `kai-actions 1`
+        // is answered at once, not after its call timeout on every Kai turn.
+        serve(if moved { 1 } else { IDLE_MS });
+    }
+}
+
+/// What an agent answers a `kai-actions 1` with: the shell remembers it for
+/// that start of the agent (`shellcore::apps::wire`), so it asks once. An
+/// agent declares no rows of its own.
+pub const NO_ROWS: &[u8] = b"err no such app";
+/// What it answers any other request an app would take.
+const NOT_TAKEN: &[u8] = b"err an agent takes no calls";
+
+/// Takes the one request waiting for up to `wait_ms` and answers it.
+fn serve(wait_ms: u64) {
+    let mut request = alloc::vec![0u8; kabi::MAX_MESSAGE];
+    let mut caller = u64::MAX;
+    match sys::svc_recv(&mut request, wait_ms, &mut caller) {
+        Ok(len) => {
+            let rows = livecore::rows::is_request(&request[..len.min(request.len())]);
+            let reply = if rows { NO_ROWS } else { NOT_TAKEN };
+            if let Err(error) = sys::svc_reply(reply) {
+                println!("svc_reply failed: {error:?}");
+            }
+        }
+        Err(kabi::Error::TimedOut) => {}
+        Err(error) => {
+            println!("svc_recv failed: {error:?}");
             sys::sleep_ms(IDLE_MS);
         }
     }

@@ -230,8 +230,22 @@ fn the_memory_requests_take_new_numbers() {
         encode_request(&Request::Stat),
         [0x82, 0x01, 0x82, 0x01, 0x80]
     );
-    let unknown = [0x82, 0x01, 0x82, 0x18, 36, 0x81, 0x07];
+    let unknown = [0x82, 0x01, 0x82, 0x18, 37, 0x81, 0x07];
     assert_eq!(decode_request(&unknown), Err(Error::BadRequest));
+}
+
+/// S3c's `Within` is number 36, a request with nothing in it (the `Dir` it
+/// asks about is moved, not named), and its answer `Within { path }` is
+/// reply 18: an older `fs` refuses the request as a bad one.
+#[test]
+fn within_takes_new_numbers_and_reads_back() {
+    let within = encode_request(&Request::Within);
+    assert_eq!(within, [0x82, 0x01, 0x82, 0x18, 36, 0x80]);
+    assert_eq!(decode_request(&within), Ok(Request::Within));
+    for path in ["", "notes", "notes/2026 q3"] {
+        let reply = Reply::Within { path: path.into() };
+        assert_eq!(decode_reply(&encode_reply(&reply)), Ok(reply));
+    }
 }
 
 #[test]
@@ -327,4 +341,59 @@ fn an_older_client_reads_a_trash_list_with_now() {
     };
     assert_eq!(decode::<OldReply>(&bytes), Ok(old));
     assert_eq!(decode_reply(&bytes), Ok(reply));
+}
+
+/// A Busy answer is asked again `WAIT_MS` apart until it is not, and the wait
+/// is counted; any other answer, or an error, comes back at once.
+#[test]
+fn busy_is_asked_again_until_it_clears() {
+    use crate::busy::{WAIT_MS, is_busy, retried};
+    let mut answers = vec![
+        Reply::Failed(Error::Busy),
+        Reply::Failed(Error::Busy),
+        Reply::Done,
+    ]
+    .into_iter();
+    let mut slept = Vec::new();
+    let (answer, waited) = retried(
+        || Ok::<_, ()>(answers.next().unwrap()),
+        is_busy,
+        |ms| slept.push(ms),
+    );
+    assert_eq!(answer, Ok(Reply::Done));
+    assert_eq!(slept, [WAIT_MS, WAIT_MS]);
+    assert_eq!(waited, 2 * WAIT_MS);
+
+    for first in [Ok(Reply::Failed(Error::NotFound)), Err("no answer")] {
+        let mut asked = 0;
+        let (answer, waited) = retried(
+            || {
+                asked += 1;
+                first.clone()
+            },
+            is_busy,
+            |_| panic!("only Busy waits"),
+        );
+        assert_eq!((answer, waited, asked), (first.clone(), 0, 1));
+    }
+}
+
+/// A holder that never lets go: asked `TRIES` more times, then its Busy is
+/// the answer, after the 2 s backstop and no longer.
+#[test]
+fn busy_gives_up_after_the_backstop() {
+    use crate::busy::{TRIES, WAIT_MS, is_busy, retried};
+    let mut asked = 0;
+    let (answer, waited) = retried(
+        || {
+            asked += 1;
+            Ok::<_, ()>(Reply::Failed(Error::Busy))
+        },
+        is_busy,
+        |_| {},
+    );
+    assert_eq!(answer, Ok(Reply::Failed(Error::Busy)));
+    assert_eq!(asked, TRIES + 1);
+    assert_eq!(waited, u64::from(TRIES) * WAIT_MS);
+    assert_eq!(waited, 2_000);
 }

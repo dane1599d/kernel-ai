@@ -41,6 +41,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentClasses
             | SelfTest::AgentLease
             | SelfTest::SearchIndex
+            | SelfTest::SearchFiles
             | SelfTest::LocalScript
             | SelfTest::Latency
             | SelfTest::ProcStop
@@ -98,6 +99,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::MemSettings
             | SelfTest::AgentQuota
             | SelfTest::GoalCheckin
+            | SelfTest::GoalAnswer
             | SelfTest::GoalSet
             | SelfTest::MaintPropose
             | SelfTest::DeskDefault
@@ -277,6 +279,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::GoalRun
             | SelfTest::MemRemember
             | SelfTest::GoalCheckin
+            | SelfTest::GoalAnswer
             | SelfTest::GoalSet
             | SelfTest::MaintPropose
             | SelfTest::AgentQuota => {
@@ -512,7 +515,7 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
     // The Terminal and the `goals` agent, after the shell, its route.
     if matches!(
         test,
-        SelfTest::GoalRun | SelfTest::GoalCheckin | SelfTest::GoalSet
+        SelfTest::GoalRun | SelfTest::GoalCheckin | SelfTest::GoalAnswer | SelfTest::GoalSet
     ) {
         plan.push('\n');
         plan.push_str(crate::goal_tests::APPS);
@@ -521,6 +524,11 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
     if test == SelfTest::SearchIndex {
         plan.push('\n');
         plan.push_str(&crate::search_tests::plan_line());
+    }
+    // The search service, then the caller whose route is it (S3c).
+    if test == SelfTest::SearchFiles {
+        plan.push('\n');
+        plan.push_str(&crate::search_files_tests::plan_lines());
     }
     // `crasher`, which the supervisor restarts, and `maint`, after the shell.
     if test == SelfTest::MaintPropose {

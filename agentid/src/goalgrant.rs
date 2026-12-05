@@ -57,6 +57,7 @@ pub const PERMISSION_ROWS: &[&str] = &[
     "goal_pause",
     "goal_resume",
     "goal_extend",
+    "goal_answer",
     "goal_cancel",
     // An agent's tokens a day (F5): a goal that could raise them, the `goals`
     // agent's own among them, could widen itself.

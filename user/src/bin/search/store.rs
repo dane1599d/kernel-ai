@@ -17,9 +17,6 @@ pub const FILE: &str = "kai-index";
 /// The most of the index file read back: past it the file is not read, and
 /// the index is rebuilt. A quarter of this line's 32 MiB.
 const MAX_INDEX: u64 = searchcore::MAX_INDEX as u64;
-/// Tries of an action another caller's action keeps Busy.
-const BUSY_TRIES: u32 = 100;
-const BUSY_MS: u64 = 20;
 
 pub struct Volume {
     pub root: Handle,
@@ -72,16 +69,10 @@ impl Volume {
         let begin = Request::Begin {
             action: self.actions,
         };
-        let mut tries = 0;
-        loop {
-            match ask(self.root, begin.clone())? {
-                (Reply::Done, _) => break,
-                (Reply::Failed(fsproto::Error::Busy), _) if tries < BUSY_TRIES => {
-                    tries += 1;
-                    sys::sleep_ms(BUSY_MS);
-                }
-                other => return Err(format!("beginning an index action: {other:?}")),
-            }
+        // `ask` waits out another caller's action (`user::kaifs::unbusy`).
+        match ask(self.root, begin)? {
+            (Reply::Done, _) => {}
+            other => return Err(format!("beginning an index action: {other:?}")),
         }
         let done = self
             .file(make)

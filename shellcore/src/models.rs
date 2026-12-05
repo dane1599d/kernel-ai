@@ -389,12 +389,16 @@ impl Shell {
             res: String::from("model-store"),
             before: String::new(),
             after: String::from(name),
-            inverse: self.fetched(name),
+            inverse: self.fetched(name).or_else(|| embedder_sha(&answer)),
         };
         self.log_change(id, request, call, how, change);
         let what = subject.strip_prefix("Download ").unwrap_or(subject);
+        let shows = match embedder_sha(&answer) {
+            Some(_) => "search's status says when it can use it",
+            None => "model_list shows when it is stored",
+        };
         Reply::ok(format!(
-            "Downloading {name}, {what}; each 2 MiB part is checked against the signed models role before it is kept, and a cut download goes on where it stopped. model_list shows when it is stored"
+            "Downloading {name}, {what}; each 2 MiB part is checked against the signed models role before it is kept, and a cut download goes on where it stopped. {shows}"
         ))
     }
 
@@ -636,4 +640,14 @@ fn listed(models: &Models) -> String {
         })
         .collect();
     lines.join("\n")
+}
+
+/// The embedder's SHA-256 in `updated`'s download answer, `ok downloading <id>
+/// <length> <host> <sha>`: an embedder is no chat model, so the role's models
+/// do not name it, and its undo is the answer's.
+fn embedder_sha(answer: &str) -> Option<Inverse> {
+    let sha = answer.split(' ').nth(5)?;
+    listing::sha256(sha)
+        .ok()
+        .map(|sha| Inverse::Fetched { sha })
 }

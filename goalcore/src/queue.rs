@@ -62,6 +62,24 @@ pub fn parse_stopped(words: &str) -> Option<Vec<Pause>> {
 }
 
 /// The command's word.
+pub const ANSWER: &str = "goal-answer";
+
+/// `goal-answer` for goal `id`: the person's `text`, one printable line.
+pub fn answer(id: u64, text: &str) -> String {
+    format!("{ANSWER} {id} {text}")
+}
+
+/// What follows `goal-answer ` in a queued command, if it is what [`answer`]
+/// writes: the goal and the words (not empty, one printable line).
+pub fn parse_answer(rest: &str) -> Option<(u64, &str)> {
+    let (id, text) = rest.split_once(' ')?;
+    let printable = text.bytes().all(|b| (b' '..=b'~').contains(&b));
+    (printable && !text.trim().is_empty() && text.len() <= crate::MAX_ANSWER)
+        .then(|| number(id).map(|id| (id, text)))
+        .flatten()
+}
+
+/// The command's word.
 pub const EXTEND: &str = "goal-extend";
 
 /// `goal-extend` for goal `id`: `more` and the new deadline `by_ms`.

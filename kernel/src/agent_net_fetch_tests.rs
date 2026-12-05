@@ -55,7 +55,9 @@ pub fn plan() -> String {
 }
 
 pub fn check() -> Result<(), &'static str> {
-    crate::agent_pkg_run_tests::check()?;
+    // Not agent-pkg-run's Kai turns: agentfix's slow request is ended
+    // mid-body below, and it must not have run into `fetch`'s 30 s first.
+    crate::agent_pkg_run_tests::started()?;
     let (pid, object, node) = record()?;
     let want = netdest::Dest::parse(MANIFEST_DEST)
         .map_err(|_| "agent-net-fetch: a bad test destination")?;

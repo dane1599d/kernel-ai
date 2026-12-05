@@ -174,13 +174,41 @@ pub const GOAL_EXTEND: Action = Action {
     old_name: None,
 };
 
+const ANSWER_ARGS: &[Arg] = &[ID, arg("text", ANSWER, Role::Payload)];
+/// The person's answer to a goal's question: one line, at most
+/// [`MAX_ANSWER`] characters.
+const ANSWER: ArgType = ArgType::Text { max: 160 };
+/// The most characters of an answer (`goalcore::MAX_ANSWER`).
+pub const MAX_ANSWER: usize = 160;
+
+/// `goal_answer(id, text)`: the person's answer to the question a goal waits on.
+/// It always asks when a call makes it, with the goal, its question and the exact
+/// words of the answer, so nothing read can answer for the person; the person's
+/// own typed `goal_answer <id> <text>` line runs without a card. Its undo pauses
+/// the goal: an answer once given to the planner cannot be taken back.
+pub const GOAL_ANSWER: Action = Action {
+    name: "goal_answer",
+    doc: "answers the question goal id is waiting on; it asks first",
+    args: ANSWER_ARGS,
+    facts: Facts::LOCAL_CHANGE,
+    inverse: Inverse::Compensate("goal_pause"),
+    cues: &[],
+    returns: Returns::System,
+    ret: RetType::Unit,
+    owner: OWNER,
+    needs: 0,
+    min_tier: Tier::Ask,
+    old_name: None,
+};
+
 /// The goal rows, in the pack's index as the `goal` group.
-pub const GOAL_ROWS: [Action; 6] = [
+pub const GOAL_ROWS: [Action; 7] = [
     GOAL_SET,
     GOAL_LIST,
     GOAL_PAUSE,
     GOAL_RESUME,
     GOAL_EXTEND,
+    GOAL_ANSWER,
     GOAL_CANCEL,
 ];
 
@@ -199,6 +227,7 @@ mod tests {
         assert_eq!(derive(&GOAL_SET), Tier::Ask);
         assert_eq!(derive(&GOAL_CANCEL), Tier::Ask);
         assert_eq!(derive(&GOAL_EXTEND), Tier::Ask);
+        assert_eq!(derive(&GOAL_ANSWER), Tier::Ask);
         assert_eq!(derive(&GOAL_LIST), Tier::Run);
         assert_eq!(derive(&GOAL_PAUSE), Tier::Run);
         assert_eq!(derive(&GOAL_RESUME), Tier::Run);

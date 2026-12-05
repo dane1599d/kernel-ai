@@ -73,6 +73,30 @@ pub fn search(
     query: &Query<'_>,
     embedder: Option<&mut (dyn Embedder + '_)>,
 ) -> Result<Vec<Hit>, Skip> {
+    let mut hits = ranked(index, scope, query, embedder, &mut |_| true)?;
+    hits.truncate(limit(query));
+    Ok(hits)
+}
+
+/// How many results `query` asks for: its limit, at most [`MAX_HITS`].
+pub fn limit(query: &Query<'_>) -> usize {
+    match query.limit {
+        0 => MAX_HITS,
+        n => n.min(MAX_HITS),
+    }
+}
+
+/// Every file that answers `query`, best first, not cut to its limit, over
+/// the files `may_read` lets through and no others: one it refuses is never
+/// ranked and plays no part in any score (`search`'s caller's `Dir`, S3c). The
+/// index is not copied for it.
+pub fn ranked(
+    index: &Index,
+    scope: &Scope,
+    query: &Query<'_>,
+    embedder: Option<&mut (dyn Embedder + '_)>,
+    may_read: &mut dyn FnMut(&str) -> bool,
+) -> Result<Vec<Hit>, Skip> {
     if let Some(folder) = query.folder {
         if !scope::clean(folder) {
             return Err(Skip::Unclean);
@@ -81,10 +105,11 @@ pub fn search(
             return Err(Skip::Outside);
         }
     }
-    let wanted = |path: &str, modified_ns: u64| {
+    let mut wanted = |path: &str, modified_ns: u64| {
         scope.check(path).is_ok()
             && query.folder.is_none_or(|f| scope::within(path, f))
             && query.since_ns.is_none_or(|since| modified_ns >= since)
+            && may_read(path)
     };
     let files: Vec<_> = index
         .files()
@@ -164,11 +189,6 @@ pub fn search(
             .total_cmp(&a.score)
             .then_with(|| a.path.cmp(&b.path))
     });
-    let limit = match query.limit {
-        0 => MAX_HITS,
-        n => n.min(MAX_HITS),
-    };
-    hits.truncate(limit);
     Ok(hits)
 }
 

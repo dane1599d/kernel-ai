@@ -1,5 +1,6 @@
 //! The embedder in `/embedder` on the `models` volume (`dir=embedder`, read
-//! only): mapped only after its SHA-256 matches `semindex`'s pin (`checked`,
+//! only), named by its pin, `<sha256>.gguf` ([`qwen::file_name`]), which
+//! `updated` downloads it as (`models download qwen3-embedding-0.6b`): mapped only after its SHA-256 matches `semindex`'s pin (`checked`,
 //! never `checked_as`, which no shipped build has), into memory reserved
 //! under this line's page quota, and given back when the embedder is dropped
 //! (5 idle minutes, `searchcore::IDLE_NS`).
@@ -31,8 +32,6 @@ use semindex::{EmbedError, Embedder, EmbedderId};
 use user::kaifs::{ask, open, read_at};
 use user::{println, sys};
 
-/// The embedder's file in `/embedder`.
-pub const FILE: &str = "qwen3-embedding-0.6b.gguf";
 /// The context a text is embedded in: a chunk's 400 tokens, with room.
 const CONTEXT: usize = 1024;
 const PAGE: u64 = 4096;
@@ -64,7 +63,13 @@ impl Source for Os {
         let Some(dir) = self.dir else {
             return Ok(None);
         };
-        let Some(file) = open(dir, FILE, fsproto::How::Existing, Rights::READ)? else {
+        let Some(file) = open(
+            dir,
+            &qwen::file_name(),
+            fsproto::How::Existing,
+            Rights::READ,
+        )?
+        else {
             return Ok(None);
         };
         let stat = stat(file);
@@ -76,8 +81,13 @@ impl Source for Os {
     fn open(&mut self) -> Result<Version, String> {
         self.close();
         let dir = self.dir.ok_or("no /embedder")?;
-        let file = open(dir, FILE, fsproto::How::Existing, Rights::READ)?
-            .ok_or("the embedder's file is gone")?;
+        let file = open(
+            dir,
+            &qwen::file_name(),
+            fsproto::How::Existing,
+            Rights::READ,
+        )?
+        .ok_or("the embedder's file is gone")?;
         self.file = Some(file);
         Ok(version_of(&stat(file)?))
     }
@@ -243,9 +253,14 @@ impl Embedders {
         let dir = os
             .dir
             .ok_or_else(|| (String::from("no /embedder"), false))?;
-        let file = open(dir, FILE, fsproto::How::Existing, Rights::READ)
-            .map_err(|e| (e, false))?
-            .ok_or_else(|| (String::from("the embedder's file is gone"), false))?;
+        let file = open(
+            dir,
+            &qwen::file_name(),
+            fsproto::How::Existing,
+            Rights::READ,
+        )
+        .map_err(|e| (e, false))?
+        .ok_or_else(|| (String::from("the embedder's file is gone"), false))?;
         // SAFETY: the region is committed read-write for `size` bytes and lives
         // until `Mapped` drops it, after everything that borrows it.
         let bytes: &'static mut [u8] =

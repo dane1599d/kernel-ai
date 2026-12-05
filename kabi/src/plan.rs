@@ -131,10 +131,13 @@ pub const FS: &str = "fs caps=serve+partition pages=8192 stack_pages=64 burst_ms
 /// home folder (`files`), the `index` volume's root and the embedder's folder,
 /// read only (`dir=index+embedder`), and one route, to llm, which carries the
 /// `index` badge. No `netdest=` and no `state`, so it reaches neither the
-/// network nor the `memory` volume. It serves `status` (and S3c's queries).
+/// network nor the `memory` volume. It serves `status` and `search 1`
+/// queries, each with the caller's own `Dir` moved with it: only what that
+/// `Dir` reaches is ranked or returned (S3c).
 /// Its pages hold a keyword index: mapping the 639 MB embedder needs more,
 /// which admission refuses until the line grants it, and indexing waits.
-/// Not in the system plan yet: `test=search-index` boots it.
+/// Not in the system plan yet: `test=search-index` and `test=search-files`
+/// boot it.
 pub const INDEX: &str = "index program=search caps=files+call+serve uses=llm agent=index dir=index+embedder pages=8192 stack_pages=128 burst_ms=10000";
 /// The update service (ADR 0008 §10): the only holder of the slots and the boot
 /// record. `kaituf`'s JSON and `kai-fs 1`'s CBOR decoders recurse, hence the
