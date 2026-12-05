@@ -5,10 +5,11 @@
 //! (`bytes/day=10m`, whole MiB: [`NetBudget`], 10 when the line does not say, at
 //! most 512).
 //!
-//! It is a ceiling, never a grant: each host the agent reaches still asks the
-//! person once (P5 task 13's per-app grant), and a fetch still runs only from a
-//! host consent grounds. So the line is held to what an agent's network use
-//! needs and no more:
+//! It is the agent's whole network: the install card names it in full, every
+//! host and its bytes a day, and the person's Allow there is the agent's grant
+//! for those hosts (P5 plan question 10), so its fetches (`kai:agent@0.1.1`)
+//! ask no one again and reach nothing past it. So the line is held to what an
+//! agent's network use needs and no more:
 //!
 //! - TCP only, to named ports: an agent fetches over TLS, and `ports:any`,
 //!   none, or a range of [`MAX_RANGE`] ports or more names nothing it can use.

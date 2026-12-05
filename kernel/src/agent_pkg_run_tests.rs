@@ -30,7 +30,7 @@ const BOOT_FILE: &str = "test/agentfix.kpkg";
 const UP_MS: u64 = 180_000;
 const POLL_MS: u64 = 100;
 /// Time for the agent's start, its effect and the refusal to be logged.
-const SETTLE_MS: u64 = 15_000;
+pub const SETTLE_MS: u64 = 15_000;
 
 pub fn plan() -> String {
     plan_with(AGENT)

@@ -6,7 +6,7 @@ use crate::disk::Fixture;
 use std::time::Duration;
 
 /// A fresh `kai-data` disk, for the shell's `/system/state`.
-const DATA: Data = Data {
+pub(super) const DATA: Data = Data {
     nvme: false,
     log: None,
     gpt: true,
@@ -14,7 +14,7 @@ const DATA: Data = Data {
 
 /// fs on the data disk, desktop and Notes together pass the page budget (half
 /// the free memory) of the default 512 MiB guest.
-const KEEP_RUNNING_MIB: u64 = 1024;
+pub(super) const KEEP_RUNNING_MIB: u64 = 1024;
 
 /// Boot 2 of `keep-running`: the shell replays `/system/state/keep`.
 const KEEP_RUNNING_2: TestCase = TestCase {

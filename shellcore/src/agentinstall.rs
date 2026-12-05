@@ -90,7 +90,9 @@ impl Shell {
             return Some(Reply::err(format!("Not asked: {why}")));
         }
         let call = crate::packages::call("pkg_install", names);
-        let question = question(&call, &offer.manifest, decision);
+        let Some(question) = question(&call, &offer.manifest, decision) else {
+            return Some(Reply::err(format!("Not asked: {name}{TOO_LONG}")));
+        };
         self.host.audit(&format!(
             "request {id}: {call} asks (agent, sha256 {})",
             hex(&offer.sha)
@@ -301,11 +303,18 @@ impl Shell {
     }
 }
 
+/// Why an install is refused whose network the card cannot name in full.
+pub(crate) const TOO_LONG: &str =
+    "'s network is too long to show on the card, so it can't be installed";
+
 /// The card's question: P1's reason first when the call was the model's
 /// pick or data chose it (ADR 0002 D6), then the call and what the agent
 /// may do in counts, and the hosts its network may reach with its bytes a
-/// day; the counts go to `show` when they do not fit, never the hosts.
-fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> String {
+/// day; the counts go to `show` when they do not fit, never the network.
+/// `None` when even the network alone does not fit: the card would name
+/// less than the agent's record lets it reach, so nothing is asked (P5
+/// plan question 10: the card is the install's ask for its hosts).
+fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> Option<String> {
     let why = match decision {
         Some(d) if d.why == Why::TakenAs => Some(Why::Added),
         Some(d) if d.tier != Tier::Run => Some(d.why),
@@ -343,18 +352,38 @@ fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> Stri
         // the budget alone.
         let none = String::from("net none");
         let parts = [&actions, &tokens, &memory, &none];
-        return (2..=parts.len())
-            .rev()
-            .map(|n| ask(&parts[..n]))
-            .find(fits)
-            .unwrap_or_else(|| {
-                format!("{reason}{call}? It acts while you are away; show lists what it may do.")
-            });
+        return Some(
+            (2..=parts.len())
+                .rev()
+                .map(|n| ask(&parts[..n]))
+                .find(fits)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{reason}{call}? It acts while you are away; show lists what it may do."
+                    )
+                }),
+        );
     };
-    // A network is a grant the person reads here (P5 task 14): its hosts
-    // always stay in the question, and its bytes a day go only after the
-    // memory and the tokens have gone to `show`.
-    // The ports too, when they are not HTTPS's alone (r261).
+    // A network is a grant the person reads here (P5 task 14; P5 plan
+    // question 10): the card names it as the agent's record enforces it,
+    // every host, whether the names under them are reached too, the ports
+    // when they are not HTTPS's alone (r261), and the bytes a day, and never
+    // shortens it. The memory, the tokens and the actions go to `show`
+    // first; past them, nothing is asked.
+    let full = net_part(dest, manifest.net_budget.mib_per_day);
+    let tries: [&[&String]; 4] = [
+        &[&actions, &tokens, &memory, &full],
+        &[&actions, &tokens, &full],
+        &[&actions, &full],
+        &[&full],
+    ];
+    tries.iter().map(|parts| ask(parts)).find(fits)
+}
+
+/// A network as the card names it, in full: `net kai.test including its
+/// subdomains 1 MiB/day`. A host names the names under it too unless the
+/// destination is `match:exact`.
+fn net_part(dest: &netdest::Dest, mib: u32) -> String {
     let text = dest.to_string();
     let ports = text
         .split(',')
@@ -362,45 +391,12 @@ fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> Stri
         .filter(|&ports| ports != "443")
         .map_or_else(String::new, |ports| format!(" port {ports}"));
     let hosts = dest.hosts.join("+");
-    let mib = manifest.net_budget.mib_per_day;
-    let full = format!("net {hosts}{ports} {mib} MiB/day");
-    let bare = format!("net {hosts}{ports}");
-    let tries: [&[&String]; 5] = [
-        &[&actions, &tokens, &memory, &full],
-        &[&actions, &tokens, &full],
-        &[&actions, &full],
-        &[&actions, &bare],
-        &[&bare],
-    ];
-    tries
-        .iter()
-        .map(|parts| ask(parts))
-        .find(fits)
-        .unwrap_or_else(|| some_hosts(&reason, call, &dest.hosts, &ports))
-}
-
-/// The question when an agent's hosts are too many to name in full: as many
-/// as fit, in order, and how many more `show` lists. A first host longer
-/// than the menu takes cannot be named in it at all: then the question says
-/// how many hosts there are, and `show` names them.
-fn some_hosts(reason: &str, call: &str, hosts: &[String], ports: &str) -> String {
-    let say = |named: &[String]| {
-        let more = hosts.len() - named.len();
-        format!(
-            "{reason}{call}? It acts while you are away: net {} +{more} more{ports} in show.",
-            named.join("+")
-        )
+    let under = match (dest.exact, dest.hosts.len()) {
+        (true, _) => "",
+        (false, 1) => " including its subdomains",
+        (false, _) => " including their subdomains",
     };
-    (1..hosts.len())
-        .rev()
-        .map(|n| say(&hosts[..n]))
-        .find(|q| q.len() <= termcore::menu::MAX_TEXT)
-        .unwrap_or_else(|| {
-            format!(
-                "{reason}{call}? It acts while you are away and reaches {} hosts; show names them.",
-                hosts.len()
-            )
-        })
+    format!("net {hosts}{under}{ports} {mib} MiB/day")
 }
 
 /// The rows `manifest`'s actions hold, each once: the OS rows its patterns

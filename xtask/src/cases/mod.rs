@@ -4,6 +4,7 @@
 
 mod agent;
 mod agent_pkg;
+mod agentnet;
 mod apps;
 mod appshow;
 mod cc;
@@ -148,6 +149,7 @@ const LANES: &[&[TestCase]] = &[
     devices::CASES,
     agent::CASES,
     agent_pkg::CASES,
+    agentnet::CASES,
     apps::CASES,
     cc::CASES,
     components::CASES,
@@ -279,6 +281,7 @@ mod tests {
             devices::CASES,
             agent::CASES,
             agent_pkg::CASES,
+            agentnet::CASES,
             apps::CASES,
             cc::CASES,
             components::CASES,

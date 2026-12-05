@@ -218,10 +218,13 @@ pub(crate) fn parse_line(line: &str, earlier: &[ServiceSpec]) -> Result<ServiceS
     }
     // The search index and its embedder read what is derived from the
     // person's files: their line reaches no network, ever, and no `memory`
-    // volume (ADR 0013 §4).
+    // volume (ADR 0013 §4). Nor does any line running `search`, or the
+    // `index` agent's, whatever its folders (P5 task 14).
     let search = dirs
         .iter()
-        .any(|d| matches!(d, Folder::Index | Folder::Embedder));
+        .any(|d| matches!(d, Folder::Index | Folder::Embedder))
+        || program == SEARCH_PROGRAM
+        || agent_word == Some("index");
     let net = netdest.is_some() || llm_dest || net_mib.is_some();
     if search && (net || limits.caps & (cap::NET | cap::SYSTEM_STATE) != 0) {
         return Err(format!(
@@ -281,6 +284,15 @@ pub(crate) fn parse_line(line: &str, earlier: &[ServiceSpec]) -> Result<ServiceS
     if agent.is_some() && agent_word != Some("kai") && netdest.is_some() && net_mib.is_none() {
         net_mib = Some(crate::agentnet::DEFAULT_MIB);
     }
+    let line = match () {
+        _ if agent_pkg => AgentLine::Pkg {
+            ceiling: netdest.is_some(),
+        },
+        _ if agent.is_some() && agent_word != Some("kai") => AgentLine::BuiltIn,
+        _ => AgentLine::Other,
+    };
+    let fetches = limits.caps & cap::NET != 0 || uses.iter().any(|used| used == AGENTS_FETCH);
+    agent_fetch_line(name, line, fetches)?;
     if llm_dest {
         llm_dest_line(name, program, limits.caps)?;
     }
@@ -484,6 +496,41 @@ pub(crate) fn folders(service: &str, value: &str) -> Result<Vec<Folder>, String>
 /// edit service only the kernel's (ADR 0001 D3). An agent's line is the one
 /// exception for the shell ([`AGENTS_CALL`]).
 pub const UNCALLABLE: &[&str] = &["shell", "edit"];
+
+/// The search index's program, which holds no `NetDest` and never will
+/// (ADR 0013 §4).
+pub const SEARCH_PROGRAM: &str = "search";
+
+/// The service an agent's `kai:net` requests go to (`kai:agent@0.1.1`).
+pub const AGENTS_FETCH: &str = "fetch";
+
+/// What reaches the network from an agent's line (P5 task 14).
+#[derive(Clone, Copy)]
+enum AgentLine {
+    /// A built-in agent's other than Kai's, the person's own shell.
+    BuiltIn,
+    /// `agent=pkg`, with a `netdest=` ceiling or without one.
+    Pkg { ceiling: bool },
+    /// Kai's, or no agent's.
+    Other,
+}
+
+/// An agent reaches the network through `fetch` only as a package, on the
+/// record its manifest names, whose hosts and bytes its install card showed
+/// (P5 plan question 10). So `net` in `caps=`, or a route to `fetch`
+/// (`fetches`), is for an `agent=pkg` line with a `netdest=` ceiling, and
+/// never for a built-in agent's.
+fn agent_fetch_line(name: &str, line: AgentLine, fetches: bool) -> Result<(), String> {
+    match line {
+        AgentLine::BuiltIn if fetches => Err(format!(
+            "{name}: a built-in agent's line takes no net and no route to {AGENTS_FETCH}"
+        )),
+        AgentLine::Pkg { ceiling: false } if fetches => Err(format!(
+            "{name}: an agent=pkg line takes net and a route to {AGENTS_FETCH} only with a netdest="
+        )),
+        _ => Ok(()),
+    }
+}
 
 /// The uncallable service an `agent=` line may route to: its route carries the
 /// agent's badge and is pinned, and the shell admits an agent's step by that

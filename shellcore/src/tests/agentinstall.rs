@@ -390,13 +390,14 @@ fn routing_between_app_and_agent_installs() {
     );
 }
 
-/// P5 task 14: a manifest's network is a grant the person reads on the card:
-/// its hosts always stay in the question, with its bytes a day until the
-/// memory and the tokens have gone to `show`, and past the menu's limit the
-/// other parts go first.
+/// P5 task 14 (P5 plan question 10): the card is the install's ask for an
+/// agent's hosts, so it names the network as the agent's record enforces it:
+/// every host, whether the names under them are reached too, the ports and
+/// the bytes a day, never shortened. The memory, the tokens and the actions
+/// go to `show` first; a network the card cannot name in full is not asked.
 #[test]
-fn the_card_names_the_network_and_keeps_its_hosts_at_the_limit() {
-    let question = |actions: &str, net: &str| {
+fn the_card_names_the_whole_network_or_does_not_ask() {
+    let asked = |actions: &str, net: &str| {
         let (host, mut shell) = offered();
         let text = format!(
             "kai-app 1\nid notes-agent\nabi 1.0\nagent 1\nclass background\n\
@@ -411,15 +412,24 @@ fn the_card_names_the_network_and_keeps_its_hosts_at_the_limit() {
             "agent-manifest notes-agent",
             Ok(&format!("{head}{text}")),
         );
-        let asked = shell.eval("install notes-agent");
+        shell.eval("install notes-agent")
+    };
+    let question = |actions: &str, net: &str| {
+        let asked = asked(actions, net);
         let menu = Menu::decode(&asked.to_wire()).unwrap_or_else(|_| panic!("{asked:?}"));
         let q = String::from(menu.question());
         assert!(q.len() <= termcore::menu::MAX_TEXT, "{q}");
         q
     };
-    // One host, the default bytes a day: the memory alone goes to `show`.
+    // One host, the default bytes a day: it names its subdomains too, and
+    // the memory and the tokens go to `show`.
     assert_eq!(
         question("cpus", "proto:tcp,ports:443,hosts:example.org"),
+        "pkg_install(\"notes-agent\")? It acts while you are away: 1 action, net example.org including its subdomains 10 MiB/day."
+    );
+    // An exact host names itself alone, as today.
+    assert_eq!(
+        question("cpus", "proto:tcp,ports:443,hosts:example.org,match:exact"),
         "pkg_install(\"notes-agent\")? It acts while you are away: 1 action, 50000 tokens a day, net example.org 10 MiB/day."
     );
     // A port that is not 443 is named with the hosts.
@@ -427,36 +437,49 @@ fn the_card_names_the_network_and_keeps_its_hosts_at_the_limit() {
         "cpus",
         "proto:tcp,ports:8443,hosts:example.org bytes/day=5m",
     );
-    assert!(q.contains("net example.org port 8443 5 MiB/day"), "{q}");
-    let q = question("cpus", "proto:tcp,ports:443+8443,hosts:example.org");
-    assert!(q.contains("net example.org port 443+8443"), "{q}");
-    // Long hosts: the memory and the tokens go to `show`, never the hosts.
-    let hosts = "api.weather.example+tiles.weather.example";
-    let q = question(
-        "fs_* cpus notes_*",
-        &format!("proto:tcp,ports:443,hosts:{hosts} bytes/day=64m"),
+    assert!(
+        q.contains("net example.org including its subdomains port 8443 5 MiB/day"),
+        "{q}"
     );
-    assert!(q.contains(&format!("net {hosts}")), "{q}");
-    assert!(!q.contains("memory") && !q.contains("tokens"), "{q}");
-    // Longer still: the bytes a day and the actions go too, and the hosts
-    // that do not fit are counted for `show`.
-    let hosts = "api.weather.example+tiles.weather.example+radar.weather.example";
+    let q = question("cpus", "proto:tcp,ports:443,hosts:a.example+b.example");
+    assert!(
+        q.contains("net a.example+b.example including their subdomains 10 MiB/day"),
+        "{q}"
+    );
+    // At the menu's limit the network alone is asked, in full; one byte over,
+    // nothing is asked, and the install is refused by name.
+    let base = "pkg_install(\"notes-agent\")? It acts while you are away: net  including its subdomains 10 MiB/day.";
+    let room = termcore::menu::MAX_TEXT - base.len();
+    let at = format!("{}.example", "a".repeat(room - ".example".len()));
     let q = question(
         "fs_* cpus notes_*",
-        &format!("proto:tcp,ports:443,hosts:{hosts} bytes/day=64m"),
+        &format!("proto:tcp,ports:443,hosts:{at}"),
+    );
+    assert_eq!(q.len(), termcore::menu::MAX_TEXT, "{q}");
+    assert!(
+        q.ends_with(&format!(": net {at} including its subdomains 10 MiB/day.")),
+        "{q}"
+    );
+    let over = format!("a{at}");
+    let refused = asked(
+        "fs_* cpus notes_*",
+        &format!("proto:tcp,ports:443,hosts:{over}"),
     );
     assert_eq!(
-        q,
-        "pkg_install(\"notes-agent\")? It acts while you are away: net api.weather.example+tiles.weather.example +1 more in show."
+        refused.text,
+        "Not asked: notes-agent's network is too long to show on the card, so it can't be installed"
     );
-    // More hosts than fit: the first ones, and how many `show` lists.
+    // Many hosts are never cut to some and a count: not asked either.
     let many: Vec<String> = (1..=8)
         .map(|n| format!("mirror-{n}.downloads.example"))
         .collect();
-    let q = question(
+    let refused = asked(
         "cpus",
         &format!("proto:tcp,ports:443,hosts:{}", many.join("+")),
     );
-    assert!(q.contains("net mirror-1.downloads.example"), "{q}");
-    assert!(q.contains("more in show"), "{q}");
+    assert!(
+        refused.text.contains("too long to show on the card"),
+        "{}",
+        refused.text
+    );
 }
