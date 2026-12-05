@@ -21,6 +21,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::CPrompt
             | SelfTest::CBuild
             | SelfTest::AgentPkgRun
+            | SelfTest::AgentPkgInstall
             | SelfTest::AppBuild { .. }
             | SelfTest::Scripts
             | SelfTest::Act(_)
@@ -185,6 +186,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
         SelfTest::DeskCatalog => crate::catalog_tests::plan(),
         SelfTest::CBuild => crate::cc_build_tests::plan(),
         SelfTest::AgentPkgRun => crate::agent_pkg_run_tests::plan(),
+        SelfTest::AgentPkgInstall => crate::agent_pkg_install_tests::plan(),
         SelfTest::AppBuild { .. } => crate::app_build_tests::plan(),
         SelfTest::AppEditorBuild => crate::app_editor_build_tests::plan(),
         SelfTest::Edit | SelfTest::Manifest | SelfTest::ManifestGood => {
@@ -227,6 +229,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::DeskCatalog
             | SelfTest::CBuild
             | SelfTest::AgentPkgRun
+            | SelfTest::AgentPkgInstall
             | SelfTest::AppBuild { .. }
             | SelfTest::AppEditorBuild
     ) {

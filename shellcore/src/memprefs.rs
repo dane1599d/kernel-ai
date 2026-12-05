@@ -125,8 +125,11 @@ impl Shell {
                 inverse: Some(Inverse::MemoryProposals { on: was }),
             }],
         });
-        self.save_log();
-        Ok(format!("memory proposals {}{note}", word(on)))
+        let text = format!("memory proposals {}{note}", word(on));
+        if let Some(why) = self.save_log_told(id) {
+            return Ok(format!("{text}; {}", Shell::unlanded_note(id, &why)));
+        }
+        Ok(text)
     }
 
     /// `undo` of a Settings switch: proposals `on` again; its text.

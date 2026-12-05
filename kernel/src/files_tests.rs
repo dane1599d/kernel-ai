@@ -85,10 +85,31 @@ fn state_holder() -> Result<(), &'static str> {
     }
     // With both bits, STARTUP lists the home Dir first, then the state Dir.
     let both = cap::FILES | cap::SYSTEM_STATE;
-    let order: Vec<u64> = handle::fs_dirs(both, 1).map(|e| e.badge).collect();
+    let order: Vec<u64> = handle::fs_dirs(both, 1, None).map(|e| e.badge).collect();
     if order != [kabi::fs::HOME_USER, kabi::fs::SYSTEM_STATE] {
         return Err("files: the startup Dirs are not home first, then state");
     }
+    // An agent's line reads and lists the home folder only; Kai's, the
+    // shell's, and a line with no agent keep every right (ADR 0013 §4).
+    let home = |agent| {
+        handle::fs_dirs(cap::FILES, 1, agent)
+            .map(|e| e.rights)
+            .next()
+    };
+    let writes = Rights::WRITE | Rights::CREATE | Rights::DELETE;
+    let agents = [
+        kabi::handle::agent::INDEX,
+        kabi::handle::agent::FIRST_PACKAGED,
+    ];
+    if agents.iter().any(|&badge| {
+        home(Some(badge)).is_none_or(|r| r.intersects(writes) || !r.contains(Rights::READ))
+    }) || [None, Some(kabi::handle::agent::KAI)]
+        .iter()
+        .any(|&agent| home(agent).is_none_or(|r| !r.contains(writes)))
+    {
+        return Err("files: an agent's home Dir is not read only, or Kai's is");
+    }
+    log!("files: an agent's line gets the home folder to read and list only; Kai's to change");
     let pid = process::named(CLIENT).first().map(|&(pid, _)| pid);
     let slot = pid
         .and_then(|pid| process::with_table(|t| t.iter().position(|p| p.live() && p.pid == pid)))
