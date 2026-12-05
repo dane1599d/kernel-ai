@@ -247,9 +247,58 @@ fn minting() -> Result<(), &'static str> {
     }
     handle::take_for(slot, &[moving], cap::FILES)
         .map_err(|_| "files: a Dir did not move to FILES")?;
+    back_to_issuer(slot, fs_route)?;
     for h in [others, own, not_endpoint, minted] {
         let _ = handle::with(slot, |t| t.table.close(Handle(h as u32)));
     }
+    Ok(())
+}
+
+/// CALL_H and REPLY_H move a `Dir` or `File` back to the service that minted
+/// it, routed to it, whatever that service's ceiling (`fs`'s line has no
+/// folders); routed to another service, it still needs the receiver's.
+fn back_to_issuer(slot: usize, fs_route: u64) -> Result<(), &'static str> {
+    let no_files = cap::SERVE | cap::PARTITION;
+    let other = handle::route_id(CLIENT).map_err(|_| "files: no route id")?;
+    for kind in [Kind::Dir, Kind::File] {
+        let put = |object| {
+            handle::with(slot, |h| {
+                h.table
+                    .insert(Entry::new(kind, Rights::READ | Rights::TRANSFER, object))
+            })
+            .ok()
+            .and_then(Result::ok)
+            .ok_or("files: a test handle cannot be put in filecheck's table")
+        };
+        // Routed to fs, to fs: it moves.
+        let home = put(fs_route)?;
+        handle::take_to(slot, &[home], no_files, Some(fs_route))
+            .map_err(|_| "files: a handle fs minted did not move back to fs")?;
+        // Routed to another service: refused to fs, and to nobody's route.
+        let away = put(other)?;
+        for to in [Some(fs_route), None] {
+            if handle::take_to(slot, &[away], no_files, to).err() != Some(Error::Permission) {
+                return Err("files: a handle routed elsewhere passed fs's ceiling");
+            }
+        }
+        let _ = handle::with(slot, |t| t.table.close(away));
+    }
+    // Another kind whose object happens to be fs's route still needs the
+    // ceiling.
+    let job = handle::with(slot, |h| {
+        h.table
+            .insert(Entry::new(Kind::Job, Rights::TRANSFER, fs_route))
+    })
+    .ok()
+    .and_then(Result::ok)
+    .ok_or("files: a test handle cannot be put in filecheck's table")?;
+    if handle::take_to(slot, &[job], no_files, Some(fs_route)).err() != Some(Error::Permission) {
+        return Err("files: a handle of another kind passed fs's ceiling by its object");
+    }
+    let _ = handle::with(slot, |t| t.table.close(job));
+    log!(
+        "files: a Dir or File goes back to the service that minted it whatever its ceiling; routed elsewhere it does not"
+    );
     Ok(())
 }
 

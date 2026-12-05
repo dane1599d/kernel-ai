@@ -139,6 +139,15 @@ pub fn route_id(name: &str) -> Result<u64, kabi::Error> {
     Ok(index as u64 + 1)
 }
 
+/// The id routes to `name` carry, if any route was ever made to it: unlike
+/// [`route_id`], it makes none.
+pub fn route_id_of(name: &str) -> Option<u64> {
+    let name = Name::new(name)?;
+    let names = ROUTE_NAMES.lock();
+    let index = names.iter().position(|n| *n == Some(name))?;
+    Some(index as u64 + 1)
+}
+
 /// The service a route with object `id` names.
 pub fn route_name(id: u64) -> Option<Name> {
     let index = usize::try_from(id).ok()?.checked_sub(1)?;
@@ -483,7 +492,22 @@ pub fn need_object(
 /// `NetDest` naming a `hosts:any` record (the shell's ceiling) never moves
 /// (Permission): only its narrowings do. On any refusal nothing is taken.
 pub fn take_for(slot: usize, handles: &[Handle], to_caps: u64) -> Result<Moving, kabi::Error> {
-    take_with(slot, handles, to_caps, Table::close)
+    take_with(slot, handles, to_caps, None, Table::close)
+}
+
+/// [`take_for`] for a move to the server of the service whose routes carry
+/// object `to_route` (CALL_H to it, or REPLY_H to it as the caller): a `Dir`
+/// or `File` that service minted, routed to it, goes back to it whatever its
+/// capability bits, since it serves that handle already (`fs`, whose line has
+/// no folders, takes a caller's `Dir` back in a request). Every other handle
+/// still needs the receiver's ceiling.
+pub fn take_to(
+    slot: usize,
+    handles: &[Handle],
+    to_caps: u64,
+    to_route: Option<u64>,
+) -> Result<Moving, kabi::Error> {
+    take_with(slot, handles, to_caps, to_route, Table::close)
 }
 
 /// [`take_for`] for a move that may yet be refused (JOB_SPAWN): the slots
@@ -491,13 +515,14 @@ pub fn take_for(slot: usize, handles: &[Handle], to_caps: u64) -> Result<Moving,
 /// under the handles the caller names, and [`release`] closes them once the
 /// move went through.
 pub fn take_held(slot: usize, handles: &[Handle], to_caps: u64) -> Result<Moving, kabi::Error> {
-    take_with(slot, handles, to_caps, Table::hold)
+    take_with(slot, handles, to_caps, None, Table::hold)
 }
 
 fn take_with(
     slot: usize,
     handles: &[Handle],
     to_caps: u64,
+    to_route: Option<u64>,
     take: fn(&mut Table, Handle) -> Result<Entry, captable::Error>,
 ) -> Result<Moving, kabi::Error> {
     let mut guard = lock(slot);
@@ -505,9 +530,10 @@ fn take_with(
     for (i, &handle) in handles.iter().enumerate() {
         let entry = table.get(handle).map_err(kabi::Error::from)?;
         let pinned = entry.kind == Kind::NetDest && crate::net::dest::any_host(entry.object);
+        let home = matches!(entry.kind, Kind::Dir | Kind::File) && Some(entry.object) == to_route;
         if pinned
             || !entry.rights.contains(Rights::TRANSFER)
-            || !ceiling_allows(to_caps, entry.kind)
+            || !(home || ceiling_allows(to_caps, entry.kind))
         {
             return Err(kabi::Error::Permission);
         }
