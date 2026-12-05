@@ -150,18 +150,19 @@ impl Headers {
 }
 
 /// A list field's members (RFC 9110 5.6.1): split at commas outside quoted
-/// strings, trimmed, empty members dropped (a recipient must accept them), at
-/// most [`MAX_MEMBERS`] of them.
-pub fn split_list(value: &str) -> Vec<&str> {
+/// strings, trimmed, empty members dropped (a recipient must accept them). A list
+/// of more than [`MAX_MEMBERS`] members is `None`, not a shorter list: a rule
+/// that read only the first 128 would miss a `no-store` at the 129th, so every
+/// caller decides what too many means (each one fails safe).
+pub fn split_list(value: &str) -> Option<Vec<&str>> {
     split_at_outside_quotes(value, b',')
 }
 
-/// `split_list` for another separator.
-pub fn split_at_outside_quotes(value: &str, sep: u8) -> Vec<&str> {
+/// [`split_list`] for another separator.
+pub fn split_at_outside_quotes(value: &str, sep: u8) -> Option<Vec<&str>> {
     let mut out = Vec::new();
     let (mut start, mut quoted, mut escaped) = (0, false, false);
-    let bytes = value.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
+    for (i, &b) in value.as_bytes().iter().enumerate() {
         if quoted {
             match (escaped, b) {
                 (true, _) => escaped = false,
@@ -176,14 +177,13 @@ pub fn split_at_outside_quotes(value: &str, sep: u8) -> Vec<&str> {
         } else if b == sep {
             push_member(&mut out, &value[start..i]);
             start = i + 1;
-            if out.len() >= MAX_MEMBERS {
-                return out;
-            }
+        }
+        if out.len() > MAX_MEMBERS {
+            return None;
         }
     }
     push_member(&mut out, &value[start..]);
-    out.truncate(MAX_MEMBERS);
-    out
+    (out.len() <= MAX_MEMBERS).then_some(out)
 }
 
 fn push_member<'a>(out: &mut Vec<&'a str>, member: &'a str) {
@@ -251,9 +251,9 @@ pub fn directive(member: &str) -> Directive {
     }
 }
 
-/// A comma-separated directive list.
-pub fn directives(value: &str) -> Vec<Directive> {
-    split_list(value).into_iter().map(directive).collect()
+/// A comma-separated directive list; `None` for one of too many members.
+pub fn directives(value: &str) -> Option<Vec<Directive>> {
+    Some(split_list(value)?.into_iter().map(directive).collect())
 }
 
 /// `delta-seconds` (RFC 9110 5.6.1.1: digits only, no sign, no fraction; RFC 9111

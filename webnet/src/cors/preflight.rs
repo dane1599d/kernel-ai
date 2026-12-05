@@ -4,7 +4,7 @@
 
 use super::{Credentials, Refusal, Request, Tainting, cors_check};
 use crate::headers::{self, Headers};
-use crate::origin::Origin;
+use crate::origin::{Origin, Partition};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -104,7 +104,8 @@ pub fn unsafe_header_names(h: &Headers) -> Vec<String> {
 /// The preflight request (Fetch 4.8, step 1 of "CORS-preflight fetch"): `OPTIONS`
 /// to the same URL, with `Origin`, `Access-Control-Request-Method` and, when the
 /// request has unsafe headers, `Access-Control-Request-Headers` listing them.
-/// No credentials and no body. `tainted` is as for [`Request::origin_header`].
+/// No credentials and no body. `Accept: */*` is added, as Fetch 4.8 does. The
+/// origin is `null` once the request's origin is tainted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreflightRequest {
     pub url: String,
@@ -116,18 +117,20 @@ pub struct PreflightRequest {
 /// ... CORS-unsafe request-header names is not empty or the method is not
 /// safelisted"). A same-origin or `no-cors` request never is.
 pub fn needs_preflight(req: &Request) -> bool {
-    req.tainting() == Ok(Tainting::Cors)
+    req.tainting() == Tainting::Cors
+        && req.mode() == super::Mode::Cors
         && (!is_safelisted_method(req.method()) || !unsafe_header_names(req.headers()).is_empty())
 }
 
-pub fn preflight_request(req: &Request, tainted: bool) -> PreflightRequest {
+pub fn preflight_request(req: &Request) -> PreflightRequest {
     let mut headers = Headers::new();
-    let origin = if tainted {
+    let origin = if req.tainted_origin() {
         String::from("null")
     } else {
         req.origin().serialize()
     };
     let _ = headers.push("origin", &origin);
+    let _ = headers.push("accept", "*/*");
     let _ = headers.push("access-control-request-method", req.method());
     let names = unsafe_header_names(req.headers());
     if !names.is_empty() {
@@ -159,7 +162,8 @@ pub const DEFAULT_MAX_AGE: u64 = 5;
 fn list(h: &Headers, name: &str) -> Result<Vec<String>, Refusal> {
     let mut out = Vec::new();
     for line in h.get_all(name) {
-        for m in headers::split_list(line) {
+        // A list too long to read whole fails the answer, never passes it short.
+        for m in headers::split_list(line).ok_or(Refusal::Preflight)? {
             if !headers::is_token(m) && m != "*" {
                 return Err(Refusal::Preflight);
             }
@@ -221,6 +225,7 @@ pub fn check_preflight(req: &Request, status: u16, resp: &Headers) -> Result<Per
 
 #[derive(Clone, Debug)]
 struct Cached {
+    partition: Partition,
     origin: String,
     url: String,
     include: bool,
@@ -228,8 +233,8 @@ struct Cached {
     expires: u64,
 }
 
-/// Fetch 4.8 "CORS-preflight cache": answers kept by request origin, URL and
-/// whether credentials were included, so a repeat of the same unsafe request
+/// Fetch 4.8 "CORS-preflight cache": answers kept by network partition key,
+/// request origin, URL and whether credentials were included, so a repeat of the same unsafe request
 /// does not ask again until the answer's `Access-Control-Max-Age` ends. At most
 /// [`MAX_ANSWERS`] are kept, the one ending first going first.
 #[derive(Debug, Default)]
@@ -260,16 +265,20 @@ impl PreflightCache {
         )
     }
 
-    /// Keeps a passed preflight's answer for `req`, at `now`. An opaque origin
-    /// is not kept (its `null` is every opaque origin's name). A `max-age` of 0
-    /// keeps nothing.
-    pub fn insert(&mut self, req: &Request, permit: Permit, now: u64) {
-        if permit.max_age == 0 || matches!(req.origin(), Origin::Opaque) {
+    /// Keeps a passed preflight's answer for `req` in `partition`, at `now`. An
+    /// opaque or tainted origin is not kept (its `null` is every such origin's
+    /// name). A `max-age` of 0 keeps nothing.
+    pub fn insert(&mut self, partition: &Partition, req: &Request, permit: Permit, now: u64) {
+        if permit.max_age == 0 || matches!(req.origin(), Origin::Opaque) || req.tainted_origin() {
             return;
         }
         let (origin, url, include) = Self::key(req.origin(), req);
         self.answers.retain(|c| {
-            c.expires > now && !(c.origin == origin && c.url == url && c.include == include)
+            c.expires > now
+                && !(c.partition == *partition
+                    && c.origin == origin
+                    && c.url == url
+                    && c.include == include)
         });
         let soonest = self
             .answers
@@ -283,6 +292,7 @@ impl PreflightCache {
         }
         let expires = now.saturating_add(permit.max_age);
         self.answers.push(Cached {
+            partition: partition.clone(),
             origin,
             url,
             include,
@@ -294,10 +304,17 @@ impl PreflightCache {
     /// Whether a kept answer allows `req` now without asking: the method listed
     /// (or safelisted, or `*`) and every unsafe header listed (or `*`), and
     /// `Authorization` named.
-    pub fn allows(&self, req: &Request, now: u64) -> bool {
+    pub fn allows(&self, partition: &Partition, req: &Request, now: u64) -> bool {
+        if req.tainted_origin() {
+            return false;
+        }
         let (origin, url, include) = Self::key(req.origin(), req);
         let Some(c) = self.answers.iter().find(|c| {
-            c.expires > now && c.origin == origin && c.url == url && c.include == include
+            c.expires > now
+                && c.partition == *partition
+                && c.origin == origin
+                && c.url == url
+                && c.include == include
         }) else {
             return false;
         };

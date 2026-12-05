@@ -5,9 +5,12 @@
 //! check", HTML's header), and the filtered responses a page may read (3.1.4
 //! "filtered response").
 //!
-//! The whole of it comes down to one function, [`finish`]: it takes a response
-//! that came back, and returns what the requesting page may see of it, or a
-//! refusal. An opaque response is the unit variant [`Filtered::Opaque`]: it has
+//! The whole of it comes down to two calls: [`Request::redirect`], which judges
+//! each hop of a redirect chain and moves the request along it, and [`finish`],
+//! which takes the response that came back and returns what the requesting page
+//! may see of it, or a refusal. Both judge by the request's *current* URL and by
+//! a tainting that only ever gets stricter, so a request redirected out of its
+//! origin is never read as if it had stayed. An opaque response is the unit variant [`Filtered::Opaque`]: it has
 //! no field that could hold a header or a body, status 0, and nothing here can
 //! make one hold them. A CORS response is made only after the CORS check.
 //!
@@ -21,6 +24,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// A request's mode (Fetch 2.2.5, "mode"). `websocket` is not modelled.
+/// `Navigate` is the browser's own: a page cannot make one ([`Request::new`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     SameOrigin,
@@ -55,35 +59,51 @@ pub enum Refusal {
     ForbiddenHeader,
     /// A header line that does not parse.
     Header,
-    /// A URL this crate cannot read, or a scheme other than http and https.
+    /// A URL this crate cannot read, or a scheme other than http and https, or a
+    /// `Location` that is not a plain URL reference.
     Url,
-    /// Mode `same-origin` and a URL of another origin (4.1, main fetch).
+    /// A URL with a user name or password (Request constructor, 5.4).
+    UrlCredentials,
+    /// Mode `same-origin` and a URL of another origin (4.1, main fetch), at the
+    /// first URL or after a redirect.
     SameOriginOnly,
-    /// Mode `no-cors` with a method that is not `GET`, `HEAD` or `POST`
-    /// (Request constructor, "no-cors" needs a CORS-safelisted method).
+    /// Mode `no-cors` with a method that is not `GET`, `HEAD` or `POST`.
     NoCorsMethod,
-    /// The CORS check failed (4.9).
+    /// A page asked for mode `navigate` (5.4), or a navigation was asked for a
+    /// page's answer ([`finish`]).
+    Navigation,
+    /// The CORS check failed (4.9), on the response or on a redirect's.
     CorsCheck,
     /// The preflight failed (4.8).
     Preflight,
     /// A redirect to a URL with a user name or password from a cross-origin
     /// request (4.4, HTTP-redirect fetch).
     RedirectCredentials,
-    /// Blocked by `Cross-Origin-Resource-Policy` (3.? CORP check).
+    /// More than 20 redirects (4.4).
+    TooManyRedirects,
+    /// Blocked by `Cross-Origin-Resource-Policy` (CORP check).
     ResourcePolicy,
 }
 
-/// What a request is, as the page made it (Fetch 2.2.5): the page's own
-/// origin, its URL, mode, credentials mode and the header lines the page set.
+/// What a request is, as the page made it (Fetch 2.2.5), and where a redirect
+/// chain has taken it: the page's own origin, the list of URLs it has been to,
+/// its mode and credentials mode, the header lines it carries, its response
+/// tainting and whether its origin has been tainted (4.4).
 #[derive(Clone, Debug)]
 pub struct Request {
     method: String,
-    url: String,
+    urls: Vec<String>,
     origin: Origin,
     mode: Mode,
     credentials: Credentials,
     headers: Headers,
+    tainting: Tainting,
+    tainted_origin: bool,
+    redirects: u8,
 }
+
+/// Most redirects a request follows (Fetch 4.4: 20).
+pub const MAX_REDIRECTS: u8 = 20;
 
 /// Fetch 2.2.1: `CONNECT`, `TRACE` and `TRACK` are never sent by a page.
 fn forbidden_method(m: &str) -> bool {
@@ -139,14 +159,26 @@ pub fn is_forbidden_request_header(name: &str, value: &str) -> bool {
     matches!(
         n.as_str(),
         "x-http-method" | "x-http-method-override" | "x-method-override"
-    ) && headers::split_list(value)
-        .iter()
-        .any(|m| forbidden_method(m))
+    ) && headers::split_list(value).is_none_or(|ms| ms.iter().any(|m| forbidden_method(m)))
+}
+
+/// Fetch 2.2.2 and 5.4: a `no-cors` request's header list ("request-no-cors"
+/// guard) takes only the four CORS-safelisted names that are no-CORS safe, each
+/// with a safelisted value; any other line is not added.
+fn no_cors_header(name: &str, value: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "accept" | "accept-language" | "content-language" | "content-type"
+    ) && preflight::is_safelisted_header(name, value)
 }
 
 impl Request {
     /// A request from the page at `origin`. The method, the URL, the mode and
-    /// each header line are checked as the Request constructor does (Fetch 5.4).
+    /// each header line are checked as the Request constructor does (Fetch 5.4):
+    /// a forbidden method or header, a URL with credentials, a URL that is not
+    /// http(s), mode `navigate` and `no-cors` with a method that is not
+    /// safelisted are refused; under `no-cors` the lines that are not
+    /// no-CORS-safelisted are left out, as the "request-no-cors" guard does.
     pub fn new(
         origin: Origin,
         method: &str,
@@ -155,14 +187,14 @@ impl Request {
         credentials: Credentials,
         header_lines: &[(&str, &str)],
     ) -> Result<Self, Refusal> {
+        if mode == Mode::Navigate {
+            return Err(Refusal::Navigation);
+        }
         if !headers::is_token(method) || forbidden_method(method) {
             return Err(Refusal::Method);
         }
         let method = normalize_method(method);
-        let parsed = origin::parse_url(url).ok_or(Refusal::Url)?;
-        if !matches!(parsed.scheme.as_str(), "http" | "https") {
-            return Err(Refusal::Url);
-        }
+        check_url(url)?;
         if mode == Mode::NoCors && !preflight::is_safelisted_method(&method) {
             return Err(Refusal::NoCorsMethod);
         }
@@ -171,15 +203,46 @@ impl Request {
             if is_forbidden_request_header(n, v) {
                 return Err(Refusal::ForbiddenHeader);
             }
+            if mode == Mode::NoCors && !no_cors_header(n, v) {
+                continue;
+            }
             headers.push(n, v).map_err(|_| Refusal::Header)?;
         }
-        Ok(Self {
+        let mut req = Self {
             method,
-            url: url.into(),
+            urls: alloc::vec![url.into()],
             origin,
             mode,
             credentials,
             headers,
+            tainting: Tainting::Basic,
+            tainted_origin: false,
+            redirects: 0,
+        };
+        req.retaint()?;
+        Ok(req)
+    }
+
+    /// The browser's own navigation to `url` (mode `navigate`: Fetch 4.1 says
+    /// its response is `basic`, because it is the browser's to show and no page's
+    /// to read). It has no page origin, no credentials mode that a page chose and
+    /// no header a page set, and [`finish`] refuses it: only [`finish_navigation`]
+    /// takes its response, which is not a [`Filtered`].
+    pub fn navigation(method: &str, url: &str) -> Result<Self, Refusal> {
+        if !headers::is_token(method) || forbidden_method(method) {
+            return Err(Refusal::Method);
+        }
+        check_url(url)?;
+        Ok(Self {
+            method: normalize_method(method),
+            urls: alloc::vec![url.into()],
+            origin: Origin::Opaque,
+            mode: Mode::Navigate,
+            credentials: Credentials::Include,
+            headers: Headers::new(),
+            tainting: Tainting::Basic,
+            tainted_origin: false,
+            redirects: 0,
         })
     }
 
@@ -187,8 +250,14 @@ impl Request {
         &self.method
     }
 
+    /// The URL the request is at now: the last of [`Request::urls`].
     pub fn url(&self) -> &str {
-        &self.url
+        self.urls.last().map_or("", String::as_str)
+    }
+
+    /// Every URL the request has been to, the first being the page's.
+    pub fn urls(&self) -> &[String] {
+        &self.urls
     }
 
     pub fn origin(&self) -> &Origin {
@@ -207,68 +276,224 @@ impl Request {
         &self.headers
     }
 
-    /// Whether the URL is of the request's own origin.
-    pub fn is_same_origin(&self) -> bool {
-        origin::same_origin(&self.origin, &Origin::of(&self.url))
+    /// Fetch 2.2.5, "response tainting": `basic` while every URL has been of
+    /// the page's own origin, and once `cors` or `opaque` it stays so (4.1,
+    /// main fetch: the same-origin case applies only while it is `basic`).
+    pub fn tainting(&self) -> Tainting {
+        self.tainting
     }
 
-    /// Fetch 4.1, main fetch: what the response will be tainted as. A
-    /// same-origin URL is `basic`; for another origin `same-origin` mode is a
-    /// network error, `no-cors` taints `opaque` and `cors` taints `cors`. A
-    /// navigation is `basic` (its response is the browser's to show, not the
-    /// page's to read).
-    pub fn tainting(&self) -> Result<Tainting, Refusal> {
-        if self.is_same_origin() || self.mode == Mode::Navigate {
-            return Ok(Tainting::Basic);
+    /// Fetch 4.4 "tainted origin flag": the request has been through another
+    /// origin after leaving its own; its origin is `null` from then on.
+    pub fn tainted_origin(&self) -> bool {
+        self.tainted_origin
+    }
+
+    /// The origin the checks and the `Origin` header use: the page's, or opaque
+    /// once tainted.
+    fn serialized_origin(&self) -> Origin {
+        if self.tainted_origin {
+            Origin::Opaque
+        } else {
+            self.origin.clone()
+        }
+    }
+
+    /// Fetch 4.1, main fetch, for the URL the request is at: a navigation and a
+    /// request at its own origin keep the tainting they have (`basic` unless an
+    /// earlier hop made it stricter); otherwise `same-origin`
+    /// is a network error, `no-cors` is `opaque` and `cors` is `cors`.
+    fn retaint(&mut self) -> Result<(), Refusal> {
+        let here = Origin::of(self.url());
+        // Nothing here ever sets `basic` again, so the tainting only gets stricter.
+        if self.mode == Mode::Navigate || origin::same_origin(&self.origin, &here) {
+            return Ok(());
         }
         match self.mode {
-            Mode::SameOrigin => Err(Refusal::SameOriginOnly),
-            Mode::NoCors => Ok(Tainting::Opaque),
-            Mode::Cors | Mode::Navigate => Ok(Tainting::Cors),
+            Mode::SameOrigin => return Err(Refusal::SameOriginOnly),
+            Mode::NoCors => self.tainting = Tainting::Opaque,
+            Mode::Cors => self.tainting = Tainting::Cors,
+            Mode::Navigate => {}
         }
+        Ok(())
     }
 
     /// Fetch 3.2 "append a request `Origin` header": sent for a `cors` request
-    /// and for any method but `GET` and `HEAD`; the origin is `null` when it is
-    /// opaque or `tainted` (4.4: a redirect through another origin).
-    pub fn origin_header(&self, tainted: bool) -> Option<String> {
-        let cors = self.tainting() == Ok(Tainting::Cors);
-        if !cors && matches!(self.method.as_str(), "GET" | "HEAD") {
+    /// and for any method but `GET` and `HEAD`; `null` when the origin is opaque
+    /// or tainted.
+    pub fn origin_header(&self) -> Option<String> {
+        if self.mode == Mode::Navigate {
             return None;
         }
-        Some(if tainted {
-            "null".into()
-        } else {
-            self.origin.serialize()
-        })
+        if self.tainting != Tainting::Cors && matches!(self.method.as_str(), "GET" | "HEAD") {
+            return None;
+        }
+        Some(self.serialized_origin().serialize())
+    }
+
+    /// Fetch 4.4, HTTP-redirect fetch, for the response `status` and `resp` to
+    /// the request at its current URL. The steps, in order:
+    /// - a `cors`-tainted request's response, a redirect included, must pass the
+    ///   CORS check, with the request's origin `null` once it is tainted (HTTP
+    ///   fetch);
+    /// - a status that is not a redirect, or has no `Location`, ends it: `Final`;
+    /// - the `Location` is read as a plain URL reference ([`resolve_location`]),
+    ///   of http(s), and at most [`MAX_REDIRECTS`] hops are made;
+    /// - steps 8 and 9: a `cors` request, or one tainted `cors`, is refused a
+    ///   target with a user name or password if it is of another origin than the
+    ///   page's (the second, always);
+    /// - a 301 or 302 to a `POST`, and a 303 to anything but `GET` and `HEAD`,
+    ///   become a `GET` without the body's headers;
+    /// - step 14: `Authorization` goes when the target is another origin than
+    ///   the current URL;
+    /// - step 15: the origin is tainted when the target is another origin than
+    ///   the current URL and the current URL is not the page's own origin;
+    /// - the URL is added and the tainting is judged again for it (4.1).
+    pub fn redirect(&mut self, status: u16, resp: &Headers) -> Result<Hop, Refusal> {
+        if self.tainting == Tainting::Cors {
+            cors_check(&self.serialized_origin(), self.credentials, resp)?;
+        }
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(Hop::Final);
+        }
+        let mut lines = resp.get_all("location");
+        let Some(location) = lines.next() else {
+            return Ok(Hop::Final);
+        };
+        if lines.next().is_some() {
+            return Err(Refusal::Url);
+        }
+        let target = resolve_location(self.url(), location)?;
+        let to = origin::parse_url(&target).ok_or(Refusal::Url)?;
+        if !matches!(to.scheme.as_str(), "http" | "https") {
+            return Err(Refusal::Url);
+        }
+        if self.redirects >= MAX_REDIRECTS {
+            return Err(Refusal::TooManyRedirects);
+        }
+        if to.has_credentials
+            && ((self.mode == Mode::Cors && !origin::same_origin(&self.origin, &to.origin))
+                || self.tainting == Tainting::Cors)
+        {
+            return Err(Refusal::RedirectCredentials);
+        }
+        self.redirects += 1;
+        if (matches!(status, 301 | 302) && self.method == "POST")
+            || (status == 303 && !matches!(self.method.as_str(), "GET" | "HEAD"))
+        {
+            self.method = "GET".into();
+            for name in [
+                "content-encoding",
+                "content-language",
+                "content-location",
+                "content-type",
+            ] {
+                self.headers.remove(name);
+            }
+        }
+        let here = Origin::of(self.url());
+        if !origin::same_origin(&here, &to.origin) {
+            self.headers.remove("authorization");
+            if !origin::same_origin(&self.origin, &here) {
+                self.tainted_origin = true;
+            }
+        }
+        self.urls.push(target);
+        self.retaint()?;
+        Ok(Hop::Followed)
     }
 }
 
+/// What [`Request::redirect`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hop {
+    /// Not a redirect: the response is the answer.
+    Final,
+    /// The request is now at the `Location`: send it again.
+    Followed,
+}
+
+/// A URL the request may be made to: readable, http(s), no user name or password.
+fn check_url(url: &str) -> Result<(), Refusal> {
+    let parsed = origin::parse_url(url).ok_or(Refusal::Url)?;
+    if !matches!(parsed.scheme.as_str(), "http" | "https") {
+        return Err(Refusal::Url);
+    }
+    if parsed.has_credentials {
+        return Err(Refusal::UrlCredentials);
+    }
+    Ok(())
+}
+
+/// A `Location` read against the URL it came from, strictly (RFC 9110 10.2.2
+/// takes a URI reference; the URL standard repairs many things this does not):
+/// an absolute `http://` or `https://` URL, `//host/...`, `/path`, or a relative
+/// path, `?query` or `#fragment`. Whitespace, a control byte or a backslash
+/// anywhere, and a scheme without `//` (`http:host`, `javascript:`) are refused,
+/// so no reading of a `Location` can end at another origin than this one names.
+/// Dot segments are left as they are: they cannot change an origin.
+pub fn resolve_location(base: &str, location: &str) -> Result<String, Refusal> {
+    if location.is_empty()
+        || location.len() > origin::MAX_URL
+        || location
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
+    {
+        return Err(Refusal::Url);
+    }
+    let parsed = origin::parse_url(base).ok_or(Refusal::Url)?;
+    let rest = base.split_once("://").map_or("", |(_, r)| r);
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let prefix = alloc::format!("{}://{}", parsed.scheme, &rest[..auth_end]);
+    let path_query = rest[auth_end..].split('#').next().unwrap_or("");
+    if let Some(i) = location.find([':', '/', '?', '#'])
+        && location.as_bytes()[i] == b':'
+    {
+        // A scheme: only `http://` and `https://` forms.
+        let lower = location[..i].to_ascii_lowercase();
+        return if matches!(lower.as_str(), "http" | "https") && location[i..].starts_with("://") {
+            Ok(location.into())
+        } else {
+            Err(Refusal::Url)
+        };
+    }
+    Ok(if location.starts_with("//") {
+        alloc::format!("{}:{location}", parsed.scheme)
+    } else if location.starts_with('/') {
+        alloc::format!("{prefix}{location}")
+    } else if location.starts_with('?') {
+        let path = path_query.split('?').next().unwrap_or("");
+        alloc::format!("{prefix}{path}{location}")
+    } else if location.starts_with('#') {
+        alloc::format!("{prefix}{path_query}")
+    } else {
+        let path = path_query.split('?').next().unwrap_or("");
+        let dir = &path[..path.rfind('/').map_or(0, |i| i + 1)];
+        let dir = if dir.is_empty() { "/" } else { dir };
+        alloc::format!("{prefix}{dir}{location}")
+    })
+}
+
 /// Fetch 3.2.5 "extract header values", for a field that is one value: the
-/// single member of the list, none when the field is absent, and a failure
-/// (`Err`) when there is more than one line or member, since a check must not
-/// guess which a server meant.
-fn single(h: &Headers, name: &str) -> Result<Option<String>, Refusal> {
+/// line itself, none when the field is absent, and a failure when there is more
+/// than one line. The value is compared as it is, not split at commas: a list,
+/// or a trailing comma, is not the one origin or `true` the check wants.
+fn single<'a>(h: &'a Headers, name: &'a str) -> Result<Option<&'a str>, Refusal> {
     let mut lines = h.get_all(name);
-    let Some(first) = lines.next() else {
-        return Ok(None);
-    };
+    let first = lines.next();
     if lines.next().is_some() {
         return Err(Refusal::CorsCheck);
     }
-    let members = headers::split_list(first);
-    match members.as_slice() {
-        [one] => Ok(Some((*one).into())),
-        _ => Err(Refusal::CorsCheck),
-    }
+    Ok(first)
 }
 
 /// Fetch 4.9 "CORS check": the response's `Access-Control-Allow-Origin` must
 /// name the request's origin, or be `*` when credentials are not included, and
 /// with credentials included `Access-Control-Allow-Credentials` must be `true`
-/// (exactly, and case sensitively). A missing, repeated or list-valued
-/// `Access-Control-Allow-Origin` fails. An opaque request origin serializes as
-/// `null`, which a server may allow by name.
+/// (exactly, and case sensitively). A missing or repeated
+/// `Access-Control-Allow-Origin`, or one that is a list, fails. An opaque origin,
+/// a page's own or a tainted request's (4.4), serializes as `null`, which a
+/// server may allow by name.
 pub fn cors_check(
     origin: &Origin,
     credentials: Credentials,
@@ -287,47 +512,9 @@ pub fn cors_check(
         return Ok(());
     }
     match single(resp, "access-control-allow-credentials")? {
-        Some(v) if v == "true" => Ok(()),
+        Some("true") => Ok(()),
         _ => Err(Refusal::CorsCheck),
     }
-}
-
-/// Fetch 4.4, HTTP-redirect fetch, the steps that bear on origins: a redirect
-/// of a `cors` request to a URL that carries a user name or password, from
-/// another origin, is an error; and a redirect from one origin to another,
-/// after the request already left its own, makes the request's origin
-/// `tainted`, so it is sent as `null` from then on. `tainted` is the flag so far.
-/// A relative `location` is of the current URL's origin.
-pub fn follow_redirect(
-    req: &Request,
-    current_url: &str,
-    location: &str,
-    tainted: bool,
-) -> Result<bool, Refusal> {
-    let current = Origin::of(current_url);
-    let abs;
-    let target = if let Some(rest) = location.strip_prefix("//") {
-        let scheme = origin::parse_url(current_url).map_or(String::new(), |u| u.scheme);
-        abs = alloc::format!("{scheme}://{rest}");
-        &abs
-    } else if location.contains("://") {
-        location
-    } else {
-        // A relative reference stays on the current URL's origin.
-        return Ok(tainted);
-    };
-    let to = origin::parse_url(target).ok_or(Refusal::Url)?;
-    if !matches!(to.scheme.as_str(), "http" | "https") {
-        return Err(Refusal::Url);
-    }
-    if to.has_credentials
-        && (req.mode == Mode::Cors || req.tainting() == Ok(Tainting::Cors))
-        && !origin::same_origin(&req.origin, &to.origin)
-    {
-        return Err(Refusal::RedirectCredentials);
-    }
-    let left = !origin::same_origin(&req.origin, &current);
-    Ok(tainted || (left && !origin::same_origin(&current, &to.origin)))
 }
 
 /// Header names a page never reads from a response (Fetch 2.2.6 "forbidden
@@ -423,11 +610,13 @@ impl Filtered {
 /// The names `Access-Control-Expose-Headers` lets a page read (Fetch 3.1.4
 /// "CORS-exposed header-name list" and the `*` rule): `all` for `*` when
 /// credentials are not included, which is then a literal name otherwise.
-fn exposed_names(resp: &Headers, credentials: Credentials) -> (bool, Vec<String>) {
+fn exposed_names(resp: &Headers, credentials: Credentials) -> Result<(bool, Vec<String>), Refusal> {
     let mut names = Vec::new();
     let mut all = false;
     for line in resp.get_all("access-control-expose-headers") {
-        for m in headers::split_list(line) {
+        // Too long a list is not read short: no page gets a response whose
+        // exposed names were cut off.
+        for m in headers::split_list(line).ok_or(Refusal::CorsCheck)? {
             if m == "*" && credentials != Credentials::Include {
                 all = true;
             } else if headers::is_token(m) {
@@ -435,7 +624,7 @@ fn exposed_names(resp: &Headers, credentials: Credentials) -> (bool, Vec<String>
             }
         }
     }
-    (all, names)
+    Ok((all, names))
 }
 
 /// Fetch 3.1.4 and 4.1: what the page may see of `status`, `resp` and `body`,
@@ -452,7 +641,13 @@ pub fn finish(
     resp: Headers,
     body: Vec<u8>,
 ) -> Result<Filtered, Refusal> {
-    match req.tainting()? {
+    if req.mode == Mode::Navigate {
+        return Err(Refusal::Navigation);
+    }
+    // Every check is of the request as the chain left it: the current URL, the
+    // sticky tainting, and the origin `null` once tainted.
+    let origin = req.serialized_origin();
+    match req.tainting {
         Tainting::Basic => {
             let mut headers = Headers::new();
             for (n, v) in resp.iter().filter(|(n, _)| !forbidden_response_header(n)) {
@@ -465,8 +660,8 @@ pub fn finish(
             }))
         }
         Tainting::Cors => {
-            cors_check(&req.origin, req.credentials, &resp)?;
-            let (all, names) = exposed_names(&resp, req.credentials);
+            cors_check(&origin, req.credentials, &resp)?;
+            let (all, names) = exposed_names(&resp, req.credentials)?;
             let mut headers = Headers::new();
             for (n, v) in resp.iter() {
                 let shown = safelisted_response_header(n) || all || names.iter().any(|x| x == n);
@@ -481,10 +676,37 @@ pub fn finish(
             }))
         }
         Tainting::Opaque => {
-            resource_policy_check(&req.origin, &req.url, &resp)?;
+            resource_policy_check(&origin, req.url(), &resp)?;
             Ok(Filtered::Opaque)
         }
     }
+}
+
+/// A navigation's response: the browser's to show, never a page's to read. It
+/// is not a [`Filtered`] and nothing turns one into the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Navigated {
+    pub status: u16,
+    pub headers: Headers,
+    pub body: Vec<u8>,
+}
+
+/// The response to a [`Request::navigation`], with the chain's CORP unchecked:
+/// a top-level navigation is not subject to it.
+pub fn finish_navigation(
+    req: &Request,
+    status: u16,
+    resp: Headers,
+    body: Vec<u8>,
+) -> Result<Navigated, Refusal> {
+    if req.mode != Mode::Navigate {
+        return Err(Refusal::Navigation);
+    }
+    Ok(Navigated {
+        status,
+        headers: resp,
+        body,
+    })
 }
 
 /// The `Cross-Origin-Resource-Policy` check for a `no-cors` request (Fetch 4.1,

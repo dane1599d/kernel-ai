@@ -8,6 +8,7 @@ const URL: &str = "https://example.test/a";
 
 fn get<'a>(url: &'a str, headers: &'a Headers) -> Request<'a> {
     Request {
+        partition: &common::PART,
         method: "GET",
         url,
         headers,
@@ -310,6 +311,7 @@ fn method_and_status_decide_what_is_kept() {
     let fresh = [("cache-control", "max-age=60")];
     for m in ["POST", "HEAD", "get", "PUT", "DELETE"] {
         let r = Request {
+            partition: &common::PART,
             method: m,
             url: URL,
             headers: &none,
@@ -690,6 +692,7 @@ fn an_unsafe_method_invalidates_what_it_changed() {
     assert_eq!(state(&mut c, &none, T0), "miss");
     // The other host's and the other scheme's stay.
     let other = Request {
+        partition: &common::PART,
         method: "GET",
         url: "https://other.test/a",
         headers: &none,

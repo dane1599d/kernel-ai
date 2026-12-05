@@ -163,3 +163,30 @@ pub fn parse_url(url: &str) -> Option<ParsedUrl> {
         has_credentials,
     })
 }
+
+/// The network partition key (Fetch 4.? "HTTP cache partitions", the HTML
+/// standard's "network partition key"): the top-level site a response was
+/// fetched for, and the frame's. A cache entry or a preflight answer belongs to
+/// one, so a site cannot read, or probe for, what another's pages fetched. This
+/// crate has no public-suffix list, so a "site" here is a whole origin: finer
+/// than the spec, and never shared across more than it asks. An opaque origin
+/// is no partition (its `null` would be every opaque origin's), so there is none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Partition(String);
+
+impl Partition {
+    pub fn new(top_level: &Origin, frame: &Origin) -> Option<Partition> {
+        match (top_level, frame) {
+            (Origin::Tuple { .. }, Origin::Tuple { .. }) => Some(Partition(alloc::format!(
+                "{} {}",
+                top_level.serialize(),
+                frame.serialize()
+            ))),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}

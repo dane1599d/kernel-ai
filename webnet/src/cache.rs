@@ -10,7 +10,7 @@
 
 use crate::date;
 use crate::headers::{self, Directive, Headers, Once};
-use crate::origin::{self, Origin};
+use crate::origin::{self, Origin, Partition};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -45,6 +45,10 @@ pub const HEURISTIC_CAP: u64 = 86_400;
 /// The request a cache is asked about.
 #[derive(Clone, Copy, Debug)]
 pub struct Request<'a> {
+    /// Whose cache this is: the top-level site and the frame the response was
+    /// fetched for (the network partition key, [`Partition`]). A response stored
+    /// under one is never served under another.
+    pub partition: &'a Partition,
     pub method: &'a str,
     /// An absolute URL; a fragment is not part of the key (RFC 9111 2).
     pub url: &'a str,
@@ -78,6 +82,9 @@ pub enum Refused {
     Useless,
     /// A response with a later `Date` is already stored for the same request (4).
     Older,
+    /// A `Cache-Control` of more than 128 members, too many to read whole: not
+    /// stored, as a list read short might hide a `no-store`.
+    TooMany,
 }
 
 /// One stored response, for [`Cache::freshen`].
@@ -115,13 +122,18 @@ pub enum Freshen {
     Mismatch,
     /// The 304 carries `no-store`: the entry is removed.
     NoStore,
-    /// The merged headers do not fit.
+    /// The merged entry is over [`Limits::entry`], or its headers do not fit:
+    /// the entry is removed.
     Size,
+    /// The merged `Vary` names other fields than the response was selected by,
+    /// or is `*`: the entry is removed (4.3.4).
+    Vary,
 }
 
 #[derive(Clone, Debug)]
 struct Entry {
     id: u64,
+    partition: Partition,
     key: String,
     /// `Vary`'s field names (lowercase, sorted) with the request's normalized
     /// value of each, none when the request had no such field (4.1).
@@ -173,9 +185,12 @@ fn normalize(value: String) -> String {
     out
 }
 
-fn cache_control(h: &Headers) -> Vec<Directive> {
-    h.combined("cache-control")
-        .map_or_else(Vec::new, |v| headers::directives(&v))
+/// The `Cache-Control` directives, none for a field of too many to read whole.
+fn cache_control(h: &Headers) -> Option<Vec<Directive>> {
+    match h.combined("cache-control") {
+        Some(v) => headers::directives(&v),
+        None => Some(Vec::new()),
+    }
 }
 
 /// Header lines a stored response never keeps (RFC 9110 7.6.1 hop-by-hop, and
@@ -183,8 +198,11 @@ fn cache_control(h: &Headers) -> Vec<Directive> {
 fn without_hop_by_hop(h: &Headers) -> Headers {
     let mut named: Vec<String> = Vec::new();
     for v in h.get_all("connection") {
+        // A `Connection` too long to read names nothing it cannot: the list
+        // that is read is all that is dropped, and the rest was never judged.
         named.extend(
             headers::split_list(v)
+                .unwrap_or_default()
                 .into_iter()
                 .map(str::to_ascii_lowercase),
         );
@@ -238,13 +256,17 @@ struct Analysis {
 }
 
 /// RFC 9111 4.2.1 (freshness lifetime) and 4.2.3 (age at the time of storing).
-fn analyse(resp: &Response, request_time: Time, response_time: Time) -> Analysis {
-    let cc = cache_control(&resp.headers);
+fn analyse(resp: &Response, request_time: Time, response_time: Time) -> Option<Analysis> {
+    let cc = cache_control(&resp.headers)?;
+    // RFC 9110 6.6.1: no `Date`, or one that is not, is the time received; and
+    // one past the time received is no later than it, or a response could claim
+    // a future date to be "newer" than every other and never be replaced.
     let date = resp
         .headers
         .first("date")
         .and_then(|d| date::parse(d, response_time))
-        .unwrap_or(response_time);
+        .unwrap_or(response_time)
+        .min(response_time);
     // 4.2.1: `max-age`, else `Expires` less `Date`, else a heuristic. A `max-age`
     // that does not parse or is given twice differently makes the response stale
     // at once, and so does an `Expires` that is not a date (including `0`).
@@ -284,7 +306,7 @@ fn analyse(resp: &Response, request_time: Time, response_time: Time) -> Analysis
         .and_then(headers::delta_seconds)
         .unwrap_or(0);
     let corrected = age.saturating_add(response_time.saturating_sub(request_time));
-    Analysis {
+    Some(Analysis {
         lifetime,
         initial_age: apparent.max(corrected),
         date,
@@ -292,7 +314,7 @@ fn analyse(resp: &Response, request_time: Time, response_time: Time) -> Analysis
         must_revalidate: headers::has(&cc, "must-revalidate"),
         no_store: headers::has(&cc, "no-store"),
         explicit,
-    }
+    })
 }
 
 fn has_validator(h: &Headers, now: Time) -> bool {
@@ -340,6 +362,7 @@ impl Cache {
         response_time: Time,
     ) -> Result<Handle, Refused> {
         let key = strip_fragment(req.url);
+        let partition = req.partition.clone();
         if req.method != "GET" {
             return Err(Refused::Method);
         }
@@ -347,16 +370,21 @@ impl Cache {
             return Err(Refused::Url);
         }
         // 3: no `no-store` in the request or the response.
-        if headers::has(&cache_control(req.headers), "no-store") {
-            return Err(Refused::NoStore);
+        match cache_control(req.headers) {
+            None => return Err(Refused::TooMany),
+            Some(rc) if headers::has(&rc, "no-store") => return Err(Refused::NoStore),
+            Some(_) => {}
         }
         // A final status; 206 is a part and 304 only says "use the stored one".
         if !(200..=599).contains(&resp.status) || matches!(resp.status, 206 | 304) {
             return Err(Refused::Status);
         }
+        // Judged on the lines as they came: `Connection: cache-control` must not
+        // hide a `no-store` from this check by being stripped first (RFC 9111
+        // 3, RFC 9110 7.6.1 name only the connection's own options).
+        let a = analyse(&resp, request_time, response_time).ok_or(Refused::TooMany)?;
         let headers = without_hop_by_hop(&resp.headers);
         let resp = Response { headers, ..resp };
-        let a = analyse(&resp, request_time, response_time);
         if a.no_store {
             return Err(Refused::NoStore);
         }
@@ -372,7 +400,7 @@ impl Cache {
         if (a.lifetime == 0 || a.no_cache) && !has_validator(&resp.headers, response_time) {
             return Err(Refused::Useless);
         }
-        let same = |e: &Entry| e.key == key && e.vary == vary;
+        let same = |e: &Entry| e.partition == partition && e.key == key && e.vary == vary;
         if self.entries.iter().any(|e| same(e) && e.date > a.date) {
             return Err(Refused::Older);
         }
@@ -380,13 +408,15 @@ impl Cache {
         if let Some(at) = self.entries.iter().position(same) {
             self.remove_at(at);
         }
-        while self.entries.iter().filter(|e| e.key == key).count() >= self.limits.variants.max(1) {
-            self.evict_where(|e| e.key == key);
+        let of_key = |e: &Entry| e.partition == partition && e.key == key;
+        while self.entries.iter().filter(|e| of_key(e)).count() >= self.limits.variants.max(1) {
+            self.evict_where(of_key);
         }
         self.next_id += 1;
         self.tick += 1;
         let entry = Entry {
             id: self.next_id,
+            partition,
             key: key.into(),
             vary,
             request_time,
@@ -454,7 +484,9 @@ impl Cache {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.key == key && vary_matches(e, req.headers))
+            .filter(|(_, e)| {
+                e.partition == *req.partition && e.key == key && vary_matches(e, req.headers)
+            })
             .max_by_key(|(_, e)| (e.date, e.response_time))
             .map(|(i, _)| i);
         let Some(at) = best else { return Lookup::Miss };
@@ -464,15 +496,17 @@ impl Cache {
         let age = e
             .initial_age
             .saturating_add(now.saturating_sub(e.response_time));
-        let rc = cache_control(req.headers);
+        // A request `Cache-Control` too long to read is read as `no-cache`.
+        let overflow = cache_control(req.headers).is_none();
+        let rc = cache_control(req.headers).unwrap_or_default();
         // 5.4: `Pragma: no-cache` means `Cache-Control: no-cache` to a request
         // that has no `Cache-Control`.
-        let req_no_cache = headers::has(&rc, "no-cache")
+        let req_no_cache = overflow
+            || headers::has(&rc, "no-cache")
             || (!req.headers.contains("cache-control")
                 && req.headers.get_all("pragma").any(|p| {
                     headers::split_list(p)
-                        .iter()
-                        .any(|m| m.eq_ignore_ascii_case("no-cache"))
+                        .is_none_or(|ms| ms.iter().any(|m| m.eq_ignore_ascii_case("no-cache")))
                 }));
         let num = |name: &str| match headers::once(&rc, name) {
             Once::One(d) => d.value.as_deref().and_then(headers::delta_seconds),
@@ -516,9 +550,20 @@ impl Cache {
     }
 
     /// The stored response answered `304 Not Modified` (RFC 9111 4.3.3-4.3.4),
-    /// sent at `request_time` and received at `response_time`: its header lines
-    /// replace the stored ones (not the ones that describe the body, 3.2) and
-    /// the freshness starts again.
+    /// sent at `request_time` and received at `response_time`.
+    ///
+    /// The 304 selects the stored response by its validator (4.3.4): a strong
+    /// `ETag` selects one with the same strong `ETag`; a weak one, one with the
+    /// same opaque tag; with no `ETag`, a `Last-Modified` equal to the stored one;
+    /// with no validator, the stored response only if it is the one for its URL
+    /// in this partition. Else nothing is updated (`Mismatch`).
+    ///
+    /// Then the 304's header lines replace the stored ones (not the ones that
+    /// describe the body, 3.2) and the freshness starts again. The merged entry
+    /// is judged as a stored one is: a `no-store` (read on the lines as received)
+    /// or a `Vary` other than the one it was selected by removes it, one over
+    /// [`Limits::entry`] removes it, and the cache is brought back under its
+    /// bytes.
     pub fn freshen(
         &mut self,
         handle: Handle,
@@ -531,36 +576,79 @@ impl Cache {
             .iter()
             .position(|e| e.id == handle.0)
             .ok_or(Freshen::Gone)?;
-        let stored = &self.entries[at].response;
-        if let (Some(new), Some(old)) = (not_modified.first("etag"), stored.headers.first("etag"))
-            && !weak_eq(trim(new), trim(old))
-        {
+        let stored = &self.entries[at];
+        let old = |name: &str| stored.response.headers.first(name).map(trim);
+        let selected = match not_modified.first("etag").map(trim) {
+            Some(new) if !new.starts_with("W/") => old("etag") == Some(new),
+            Some(new) => old("etag").is_some_and(|o| weak_eq(new, o)),
+            None => match not_modified.first("last-modified").map(trim) {
+                Some(lm) => old("last-modified") == Some(lm),
+                None => {
+                    self.entries
+                        .iter()
+                        .filter(|e| e.partition == stored.partition && e.key == stored.key)
+                        .count()
+                        == 1
+                }
+            },
+        };
+        if !selected {
             return Err(Freshen::Mismatch);
+        }
+        // `no-store` on the lines as received: stripping `Connection`'s names
+        // first would let one hide it.
+        match cache_control(not_modified) {
+            Some(rc) if !headers::has(&rc, "no-store") => {}
+            Some(_) => {
+                self.remove_at(at);
+                return Err(Freshen::NoStore);
+            }
+            None => {
+                self.remove_at(at);
+                return Err(Freshen::Size);
+            }
         }
         let fresh = without_hop_by_hop(not_modified);
         let mut merged = Headers::new();
         let keep_body =
             |n: &str| matches!(n, "content-length" | "content-encoding" | "content-range");
-        for (n, v) in stored.headers.iter() {
-            if keep_body(n) || !fresh.contains(n) {
-                merged.push(n, v).map_err(|_| Freshen::Size)?;
+        let built = (|| {
+            for (n, v) in stored.response.headers.iter() {
+                if keep_body(n) || !fresh.contains(n) {
+                    merged.push(n, v).ok()?;
+                }
             }
-        }
-        for (n, v) in fresh.iter().filter(|(n, _)| !keep_body(n)) {
-            merged.push(n, v).map_err(|_| Freshen::Size)?;
-        }
+            for (n, v) in fresh.iter().filter(|(n, _)| !keep_body(n)) {
+                merged.push(n, v).ok()?;
+            }
+            Some(())
+        })();
         let response = Response {
-            status: stored.status,
+            status: stored.response.status,
             headers: merged,
-            body: stored.body.clone(),
+            body: stored.response.body.clone(),
         };
-        let a = analyse(&response, request_time, response_time);
-        if a.no_store {
+        let size = response.body.len() + response.headers.bytes() + stored.key.len();
+        let analysis = analyse(&response, request_time, response_time);
+        let same_vary = |merged: &Headers| {
+            let names = vary_names(merged)?;
+            let kept: Vec<&str> = stored.vary.iter().map(|(n, _)| n.as_str()).collect();
+            (names.iter().map(String::as_str).eq(kept.iter().copied())).then_some(())
+        };
+        let (Some(()), Some(a), Some(())) = (built, analysis, same_vary(&response.headers)) else {
+            let err = if built.is_none() || size > self.limits.entry {
+                Freshen::Size
+            } else {
+                Freshen::Vary
+            };
             self.remove_at(at);
-            return Err(Freshen::NoStore);
+            return Err(err);
+        };
+        if size > self.limits.entry || size > self.limits.bytes {
+            self.remove_at(at);
+            return Err(Freshen::Size);
         }
         let e = &mut self.entries[at];
-        let size = response.body.len() + response.headers.bytes() + e.key.len();
         self.bytes = (self.bytes + size).saturating_sub(e.size);
         e.size = size;
         e.response = response;
@@ -571,6 +659,10 @@ impl Cache {
         e.lifetime = a.lifetime;
         e.no_cache = a.no_cache;
         e.must_revalidate = a.must_revalidate;
+        let id = e.id;
+        while self.bytes > self.limits.bytes && self.entries.len() > 1 {
+            self.evict_where(|e| e.id != id);
+        }
         Ok(())
     }
 
@@ -588,14 +680,8 @@ impl Cache {
         let mut doomed: Vec<String> = alloc::vec![target.into()];
         for name in ["location", "content-location"] {
             if let Some(v) = resp.first(name) {
-                let abs = if v.starts_with('/') && !v.starts_with("//") {
-                    // Path-absolute: the target's own origin.
-                    let rest = target.split_once("://").map_or("", |(_, r)| r);
-                    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
-                    let scheme = target.split_once("://").map_or("", |(s, _)| s);
-                    alloc::format!("{scheme}://{auth}{v}")
-                } else {
-                    v.into()
+                let Ok(abs) = crate::cors::resolve_location(target, v) else {
+                    continue;
                 };
                 let abs = strip_fragment(&abs);
                 if origin::same_origin(&Origin::of(abs), &home) {
@@ -622,20 +708,29 @@ impl Entry {
     }
 }
 
-/// `Vary` (RFC 9111 4.1): the fields it names and the request's value of each.
-fn vary_of(resp: &Headers, req: &Headers) -> Result<Vec<(String, Option<String>)>, Refused> {
+/// The field names of a response's `Vary`, lowercase, sorted, once each; none
+/// for `*`, a member that is not a field name, or a list too long to read whole
+/// (RFC 9111 4.1: `*` never matches, and a `Vary` that cannot be read must not
+/// be read as a shorter one).
+fn vary_names(resp: &Headers) -> Option<Vec<String>> {
     let Some(v) = resp.combined("vary") else {
-        return Ok(Vec::new());
+        return Some(Vec::new());
     };
     let mut names: Vec<String> = Vec::new();
-    for m in headers::split_list(&v) {
+    for m in headers::split_list(&v)? {
         if m == "*" || !headers::is_token(m) {
-            return Err(Refused::Vary);
+            return None;
         }
         names.push(m.to_ascii_lowercase());
     }
     names.sort();
     names.dedup();
+    Some(names)
+}
+
+/// `Vary` (RFC 9111 4.1): the fields it names and the request's value of each.
+fn vary_of(resp: &Headers, req: &Headers) -> Result<Vec<(String, Option<String>)>, Refused> {
+    let names = vary_names(resp).ok_or(Refused::Vary)?;
     Ok(names
         .into_iter()
         .map(|n| {

@@ -6,7 +6,7 @@ use webnet::cache::{Cache, Limits, Lookup, Request as CacheRequest, Response};
 use webnet::cors::preflight::{
     PreflightCache, check_preflight, needs_preflight, unsafe_header_names,
 };
-use webnet::cors::{Credentials, Filtered, Mode, Request, finish, follow_redirect};
+use webnet::cors::{Credentials, Filtered, Mode, Request, finish};
 use webnet::headers::{self, DELTA_MAX, MAX_HEADERS, MAX_MEMBERS, MAX_VALUE};
 use webnet::hsts::{self, MAX_AGE_CAP, Store};
 use webnet::origin::{Origin, parse_url, same_origin};
@@ -20,7 +20,7 @@ fn the_grammars_read_any_text_without_panicking() {
     for _ in 0..ROUNDS {
         let n = rng.below(200);
         let s = rng.text(n);
-        assert!(headers::split_list(&s).len() <= MAX_MEMBERS);
+        assert!(headers::split_list(&s).unwrap_or_default().len() <= MAX_MEMBERS);
         let _ = headers::directives(&s);
         let _ = headers::unquote(&s);
         if let Some(d) = headers::delta_seconds(&s) {
@@ -82,7 +82,7 @@ fn huge_and_nasty_values_are_refused_or_bounded() {
         "9".repeat(1 << 20),
         "max-age=".repeat(1 << 15),
     ] {
-        assert!(headers::split_list(&s).len() <= MAX_MEMBERS);
+        assert!(headers::split_list(&s).unwrap_or_default().len() <= MAX_MEMBERS);
         let _ = headers::directives(&s);
         let _ = hsts::parse(&s);
         let _ = headers::delta_seconds(&s);
@@ -158,6 +158,7 @@ fn the_cache_takes_any_response_and_any_time() {
         };
         let _ = c.store(
             &CacheRequest {
+                partition: &common::PART,
                 method: "GET",
                 url: &url,
                 headers: &rq,
@@ -169,6 +170,7 @@ fn the_cache_takes_any_response_and_any_time() {
         let now = times[rng.below(times.len())];
         if let Lookup::Stale { handle, .. } = c.lookup(
             &CacheRequest {
+                partition: &common::PART,
                 method: "GET",
                 url: &url,
                 headers: &rq,
@@ -265,8 +267,16 @@ fn a_response_is_filtered_whatever_it_says() {
         let _ = unsafe_header_names(r.headers());
         let pre = random_headers(&mut rng);
         let _ = check_preflight(&r, [200, 204, 404, 0, 999][rng.below(5)], &pre);
-        let _ = follow_redirect(&r, r.url(), &rng.text(30), rng.below(2) == 0);
-        let _ = r.origin_header(rng.below(2) == 0);
+        let mut moved = r.clone();
+        let _ = moved.redirect(
+            [301, 302, 303, 307, 200][rng.below(5)],
+            &h(&[
+                ("location", &rng.text(30)),
+                ("access-control-allow-origin", "*"),
+            ]),
+        );
+        let _ = finish(&moved, 200, random_headers(&mut rng), vec![]);
+        let _ = r.origin_header();
     }
 }
 
@@ -317,7 +327,7 @@ fn the_preflight_cache_takes_any_time() {
     let permit = check_preflight(&r, 204, &ok).unwrap();
     for _ in 0..1000 {
         let now = [0, u64::MAX, u64::MAX - 1, rng.next()][rng.below(4)];
-        c.insert(&r, permit.clone(), now);
-        let _ = c.allows(&r, rng.next());
+        c.insert(&common::PART, &r, permit.clone(), now);
+        let _ = c.allows(&common::PART, &r, rng.next());
     }
 }

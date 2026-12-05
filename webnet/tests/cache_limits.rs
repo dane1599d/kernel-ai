@@ -8,6 +8,7 @@ const URL: &str = "https://example.test/a";
 
 fn get<'a>(url: &'a str, headers: &'a Headers) -> Request<'a> {
     Request {
+        partition: &common::PART,
         method: "GET",
         url,
         headers,
@@ -96,6 +97,7 @@ fn state_of(c: &mut Cache, url: &str) -> &'static str {
     let none = Headers::new();
     match c.lookup(
         &Request {
+            partition: &common::PART,
             method: "GET",
             url,
             headers: &none,

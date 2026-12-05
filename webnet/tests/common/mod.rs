@@ -1,5 +1,19 @@
 #![allow(dead_code)]
+use std::sync::LazyLock;
 use webnet::Headers;
+use webnet::origin::{Origin, Partition};
+
+/// The partition the tests' cache entries are in: one page's, framing itself.
+pub static PART: LazyLock<Partition> = LazyLock::new(|| {
+    let o = Origin::of("https://app.test");
+    Partition::new(&o, &o).unwrap()
+});
+
+/// Another site's partition.
+pub static OTHER: LazyLock<Partition> = LazyLock::new(|| {
+    let o = Origin::of("https://evil.test");
+    Partition::new(&o, &o).unwrap()
+});
 
 pub fn h(lines: &[(&str, &str)]) -> Headers {
     Headers::from_pairs(lines.iter().copied()).unwrap()

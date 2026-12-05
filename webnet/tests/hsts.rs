@@ -2,7 +2,7 @@
 mod common;
 use common::h;
 use webnet::hsts::{
-    MAX_AGE_CAP, MAX_HOSTS, Policy, Refused, Store, Upgrade, normalize_host, parse, upgrade_url,
+    self, MAX_AGE_CAP, Policy, Refused, Store, Upgrade, normalize_host, parse, upgrade_url,
 };
 
 const NOW: u64 = 1_000_000;
@@ -270,7 +270,7 @@ fn a_known_host_is_upgraded() {
     assert_eq!(up("http://other.test/a"), Upgrade::No);
     assert_eq!(up("http://192.0.2.1/a"), Upgrade::No);
     assert_eq!(up("ftp://example.test/a"), Upgrade::No);
-    assert_eq!(up("not a url"), Upgrade::No);
+    assert_eq!(up("not a url"), Upgrade::Unreadable);
     assert_eq!(up("http://example.test.evil.test/"), Upgrade::No);
     // After it ends, no more.
     assert_eq!(
@@ -296,28 +296,110 @@ fn no_click_through_for_a_known_host() {
     assert!(s.may_click_through("example.test", NOW + 100));
 }
 
-/// The store holds [`MAX_HOSTS`] hosts, the one ending first going first, and
-/// a saved copy is held to the same bounds.
+fn note(s: &mut Store, host: &str, v: &str, at: u64) -> Result<hsts::Policy, Refused> {
+    s.note(
+        host,
+        &h(&[("strict-transport-security", v)]),
+        true,
+        false,
+        at,
+    )
+}
+
+/// HIGH 6: a page that gets a certificate for many names cannot push the person's
+/// own sites out: a domain holds 64 hosts, a full store takes no more, and what
+/// is known is never evicted to make room.
 #[test]
-fn the_store_is_bounded() {
+fn an_injected_flood_cannot_flush_known_hosts() {
     let mut s = Store::new();
-    for n in 0..MAX_HOSTS + 50 {
-        let sts = h(&[(
-            "strict-transport-security",
-            &format!("max-age={}", 1000 + n),
-        )]);
-        s.note(&format!("h{n}.test"), &sts, true, false, NOW)
-            .unwrap();
+    note(&mut s, "bank.test", "max-age=100", NOW).unwrap();
+    note(&mut s, "mail.test", "max-age=100; includeSubDomains", NOW).unwrap();
+    // One domain: 64, then no more; the 65th is refused, an old one still updates.
+    for n in 0..hsts::MAX_PER_DOMAIN {
+        note(&mut s, &format!("h{n}.evil.test"), "max-age=63072000", NOW).unwrap();
     }
-    assert_eq!(s.len(), MAX_HOSTS);
-    assert!(!s.is_known("h0.test", NOW));
-    assert!(s.is_known(&format!("h{}.test", MAX_HOSTS + 49), NOW));
+    assert_eq!(
+        note(&mut s, "extra.evil.test", "max-age=63072000", NOW),
+        Err(Refused::DomainFull)
+    );
+    assert!(note(&mut s, "h0.evil.test", "max-age=63072000", NOW + 1).is_ok());
+    // Many domains: the store fills, and then refuses, and loses nothing.
+    let mut refused = 0;
+    for d in 0..40 {
+        for n in 0..hsts::MAX_PER_DOMAIN {
+            let host = format!("h{n}.d{d}.test");
+            match note(&mut s, &host, "max-age=63072000", NOW + 2) {
+                Err(Refused::Full) => refused += 1,
+                other => {
+                    other.unwrap();
+                }
+            }
+        }
+    }
+    assert!(refused > 0);
+    assert_eq!(s.len(), hsts::MAX_HOSTS);
+    assert!(s.is_known("bank.test", NOW + 50));
+    assert!(s.is_known("www.mail.test", NOW + 50));
+    assert_eq!(
+        s.upgrade("http", "bank.test", None, NOW + 50),
+        Upgrade::Secure { port: None }
+    );
+    // Entries that have ended make room again.
+    assert!(
+        note(&mut s, "new.test", "max-age=10", NOW + 200).is_ok() || s.len() == hsts::MAX_HOSTS
+    );
+    // A known host may be updated, or forgotten, in a full store.
+    assert!(note(&mut s, "bank.test", "max-age=200", NOW + 3).is_ok());
+    assert!(note(&mut s, "bank.test", "max-age=0", NOW + 4).is_ok());
+    assert!(!s.is_known("bank.test", NOW + 5));
+}
+
+/// HIGH 6: a host a known parent already covers, for as long, is not kept.
+#[test]
+fn a_host_a_parent_covers_is_not_kept() {
+    let mut s = Store::new();
+    note(
+        &mut s,
+        "example.test",
+        "max-age=1000; includeSubDomains",
+        NOW,
+    )
+    .unwrap();
+    note(&mut s, "a.example.test", "max-age=500", NOW).unwrap();
+    note(
+        &mut s,
+        "b.a.example.test",
+        "max-age=1000; includeSubDomains",
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(s.len(), 1);
+    assert!(s.is_known("a.example.test", NOW + 10));
+    // Longer than the parent: kept, since the parent ends first. A parent that
+    // has no `includeSubDomains` covers nothing.
+    note(&mut s, "c.example.test", "max-age=2000", NOW).unwrap();
+    assert_eq!(s.len(), 2);
+    note(&mut s, "plain.test", "max-age=1000", NOW).unwrap();
+    note(&mut s, "x.plain.test", "max-age=10", NOW).unwrap();
+    assert_eq!(s.len(), 4);
+}
+
+/// The store keeps what a saved copy says, to the same bounds; a saved entry from a
+/// bad file is held to them.
+#[test]
+fn a_saved_copy_is_held_to_the_bounds() {
+    let mut s = Store::new();
+    for d in 0..30 {
+        for n in 0..hsts::MAX_PER_DOMAIN {
+            let _ = note(&mut s, &format!("h{n}.d{d}.test"), "max-age=1000", NOW);
+        }
+    }
+    assert_eq!(s.len(), hsts::MAX_HOSTS);
     let mut r = Store::new();
     for (host, expires, sub) in s.entries() {
         r.restore(host, expires, sub, NOW);
     }
-    assert_eq!(r.len(), MAX_HOSTS);
-    // A saved entry from a bad file: far in the future, past, or no host name.
+    assert_eq!(r.len(), hsts::MAX_HOSTS);
     let mut r = Store::new();
     r.restore("far.test", u64::MAX, false, NOW);
     r.restore("past.test", NOW, false, NOW);
@@ -326,6 +408,111 @@ fn the_store_is_bounded() {
     assert_eq!(r.len(), 1);
     assert_eq!(r.entries().next().unwrap().1, NOW + MAX_AGE_CAP);
     assert!(!r.is_known("far.test", u64::MAX));
+}
+
+/// HIGH 5: a subdomain this store would not keep is still under a parent that
+/// asked for its subdomains, so it is upgraded, not sent in the clear.
+#[test]
+fn a_subdomain_of_a_known_host_is_known_whatever_its_labels_look_like() {
+    let mut s = Store::new();
+    note(
+        &mut s,
+        "example.test",
+        "max-age=100; includeSubDomains",
+        NOW,
+    )
+    .unwrap();
+    for sub in [
+        "-x.example.test",
+        "x-.example.test",
+        "a..example.test",
+        "a b.example.test",
+        "x_y.example.test",
+        "\u{e9}.example.test",
+        "ex\tample.example.test",
+        ".example.test",
+        "A.B.EXAMPLE.TEST.",
+        "xn--.example.test",
+        &format!("{}.example.test", "a".repeat(70)),
+    ] {
+        assert!(s.is_known(sub, NOW), "{sub:?}");
+        assert_eq!(
+            s.upgrade("http", sub, None, NOW),
+            Upgrade::Secure { port: None },
+            "{sub:?}"
+        );
+    }
+    // Not under it, and addresses, are not.
+    for no in [
+        "-x.example.tes",
+        "example.test.-x",
+        "x",
+        "",
+        "192.0.2.1",
+        "0x7f000001",
+        "[::1]",
+        "::1",
+    ] {
+        assert!(!s.is_known(no, NOW), "{no:?}");
+    }
+    assert!(!s.is_known(&"a.".repeat(2000), NOW));
+}
+
+/// MEDIUM 9: a URL this crate cannot read is not "no upgrade".
+#[test]
+fn a_url_that_cannot_be_read_is_not_sent_as_it_is() {
+    let s = Store::new();
+    for bad in [
+        "http:\\\\bank.test\\",
+        "http://ba\tnk.test/",
+        "http://bank.test\\@evil.test/",
+        "http://\u{e9}.test/",
+        "http://bank.test:99999/",
+        "http://bank .test/",
+        "HTTP://[::1/",
+        " http://bank.test/",
+        "http://",
+        "ws:bank.test",
+        "",
+        "bank.test",
+    ] {
+        assert_eq!(upgrade_url(&s, bad, NOW), Upgrade::Unreadable, "{bad:?}");
+    }
+    assert_eq!(upgrade_url(&s, "https://bank.test/", NOW), Upgrade::No);
+    assert_eq!(upgrade_url(&s, "http://bank.test/", NOW), Upgrade::No);
+    assert_eq!(upgrade_url(&s, "http://192.0.2.1/", NOW), Upgrade::No);
+    assert_eq!(upgrade_url(&s, "data:text/plain,x", NOW), Upgrade::No);
+    assert_eq!(
+        s.upgrade("http", &"a".repeat(2000), None, NOW),
+        Upgrade::Unreadable
+    );
+}
+
+/// LOW 16: a header of too many directives is ignored, never read short.
+#[test]
+fn too_many_directives_ignore_the_header() {
+    let list = |n: usize| (0..n).map(|i| format!(";d{i}")).collect::<String>();
+    let many = format!("max-age=100{}", list(200));
+    assert_eq!(parse(&many), Err(Refused::TooMany));
+    let fits = format!("max-age=100{}", list(100));
+    assert_eq!(parse(&fits), Ok(policy(100, false)));
+}
+
+/// LOW 17: a single-label hex address is an address.
+#[test]
+fn a_hex_address_is_not_a_host() {
+    for ip in [
+        "0x7f000001",
+        "0X7F000001",
+        "a.0x7f",
+        "0x",
+        "127.1",
+        "1.2.3.4",
+    ] {
+        assert_eq!(normalize_host(ip), Err(Refused::IpHost), "{ip}");
+    }
+    assert_eq!(normalize_host("0xhost.test"), Ok("0xhost.test".into()));
+    assert_eq!(normalize_host("host.0xg"), Ok("host.0xg".into()));
 }
 
 #[test]

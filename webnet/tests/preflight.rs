@@ -1,10 +1,10 @@
 //! The Fetch standard's CORS preflight and its cache, the `Origin` header and redirects.
 mod common;
-use common::h;
+use common::{OTHER, PART, h};
 use webnet::cors::preflight::{
     self, DEFAULT_MAX_AGE, MAX_AGE_CAP, PreflightCache, check_preflight, preflight_request,
 };
-use webnet::cors::{Credentials, Mode, Refusal, Request, follow_redirect};
+use webnet::cors::{Credentials, Mode, Refusal, Request};
 use webnet::origin::Origin;
 
 const PAGE: &str = "https://app.test";
@@ -16,10 +16,6 @@ fn page() -> Origin {
 
 fn req(mode: Mode, cred: Credentials, method: &str, url: &str, hs: &[(&str, &str)]) -> Request {
     Request::new(page(), method, url, mode, cred, hs).unwrap()
-}
-
-fn cors(hs: &[(&str, &str)]) -> Request {
-    req(Mode::Cors, Credentials::SameOrigin, "GET", API, hs)
 }
 
 /// Fetch 4.8: the preflight request names the method and the unsafe headers.
@@ -37,7 +33,7 @@ fn the_preflight_request_says_what_will_be_sent() {
             ("Accept", "*/*"),
         ],
     );
-    let p = preflight_request(&r, false);
+    let p = preflight_request(&r);
     assert_eq!(p.url, API);
     assert_eq!(p.headers.first("origin"), Some("https://app.test"));
     assert_eq!(
@@ -48,13 +44,11 @@ fn the_preflight_request_says_what_will_be_sent() {
         p.headers.first("access-control-request-headers"),
         Some("authorization,x-a,x-b")
     );
-    assert_eq!(
-        preflight_request(&r, true).headers.first("origin"),
-        Some("null")
-    );
+    // `Accept: */*` is sent, as Fetch 4.8 has it.
+    assert_eq!(p.headers.first("accept"), Some("*/*"));
     let r = req(Mode::Cors, Credentials::Omit, "DELETE", API, &[]);
     assert!(
-        !preflight_request(&r, false)
+        !preflight_request(&r)
             .headers
             .contains("access-control-request-headers")
     );
@@ -191,13 +185,13 @@ fn a_preflight_answer_is_kept_for_its_max_age() {
         );
     }
     let p = permit(Some("100"), &mut ans);
-    assert!(!c.allows(&r, 0));
-    c.insert(&r, p, 1000);
-    assert!(c.allows(&r, 1099));
-    assert!(!c.allows(&r, 1100));
+    assert!(!c.allows(&PART, &r, 0));
+    c.insert(&PART, &r, p, 1000);
+    assert!(c.allows(&PART, &r, 1099));
+    assert!(!c.allows(&PART, &r, 1100));
     // Another URL, origin, method, header or credentials mode asks again.
     let other = |m: &str, url: &str, cred, hs: &[(&str, &str)]| {
-        c.allows(&req(Mode::Cors, cred, m, url, hs), 1001)
+        c.allows(&PART, &req(Mode::Cors, cred, m, url, hs), 1001)
     };
     assert!(other("PUT", API, Credentials::Omit, &[("x-a", "1")]));
     assert!(!other(
@@ -224,7 +218,7 @@ fn a_preflight_answer_is_kept_for_its_max_age() {
         &[("x-a", "1")],
     )
     .unwrap();
-    assert!(!c.allows(&foreign, 1001));
+    assert!(!c.allows(&PART, &foreign, 1001));
     // A page with an opaque origin, or an answer with no life, keeps nothing.
     let mut c = PreflightCache::new();
     let opaque = Request::new(
@@ -236,8 +230,8 @@ fn a_preflight_answer_is_kept_for_its_max_age() {
         &[("x-a", "1")],
     )
     .unwrap();
-    c.insert(&opaque, permit(Some("100"), &mut ans), 0);
-    c.insert(&r, permit(Some("0"), &mut ans), 0);
+    c.insert(&PART, &opaque, permit(Some("100"), &mut ans), 0);
+    c.insert(&PART, &r, permit(Some("0"), &mut ans), 0);
     assert!(c.is_empty());
     // It is bounded.
     for n in 0..preflight::MAX_ANSWERS + 20 {
@@ -248,89 +242,31 @@ fn a_preflight_answer_is_kept_for_its_max_age() {
             &format!("https://api.test/{n}"),
             &[("x-a", "1")],
         );
-        c.insert(&rr, permit(Some("100"), &mut ans), 0);
+        c.insert(&PART, &rr, permit(Some("100"), &mut ans), 0);
     }
     assert_eq!(c.len(), preflight::MAX_ANSWERS);
 }
 
-/// Fetch 3.2, `Origin` request header.
+/// Fetch 4.8: the answer is kept for one network partition (4.8 "CORS-preflight
+/// cache" has the partition key in its key), so a page of another site, or the
+/// same origin framed by another, does not use it.
 #[test]
-fn the_origin_header_goes_with_cors_and_with_unsafe_methods() {
-    let o = |mode, m: &str, url: &str, tainted| {
-        req(mode, Credentials::Omit, m, url, &[]).origin_header(tainted)
+fn a_preflight_answer_is_kept_per_partition() {
+    let r = req(Mode::Cors, Credentials::Omit, "PUT", API, &[("x-a", "1")]);
+    let ok = h(&[
+        ("access-control-allow-origin", "https://app.test"),
+        ("access-control-allow-methods", "PUT"),
+        ("access-control-allow-headers", "x-a"),
+        ("access-control-max-age", "600"),
+    ]);
+    let permit = check_preflight(&r, 204, &ok).unwrap();
+    let mut c = PreflightCache::new();
+    c.insert(&PART, &r, permit, 0);
+    assert!(c.allows(&PART, &r, 1));
+    assert!(!c.allows(&OTHER, &r, 1));
+    let framed = {
+        let top = Origin::of("https://evil.test");
+        webnet::origin::Partition::new(&top, &Origin::of("https://app.test")).unwrap()
     };
-    assert_eq!(
-        o(Mode::Cors, "GET", API, false).as_deref(),
-        Some("https://app.test")
-    );
-    assert_eq!(o(Mode::Cors, "GET", API, true).as_deref(), Some("null"));
-    assert_eq!(o(Mode::NoCors, "GET", API, false), None);
-    assert_eq!(o(Mode::NoCors, "HEAD", API, false), None);
-    assert_eq!(
-        o(Mode::NoCors, "POST", API, false).as_deref(),
-        Some("https://app.test")
-    );
-    assert_eq!(o(Mode::Cors, "GET", "https://app.test/x", false), None);
-    assert_eq!(
-        o(Mode::Cors, "POST", "https://app.test/x", false).as_deref(),
-        Some("https://app.test")
-    );
-}
-
-/// Fetch 4.4, the redirect steps that bear on origins.
-#[test]
-fn a_redirect_may_not_carry_credentials_across_origins_and_taints_the_origin() {
-    let r = cors(&[]);
-    let go = |from: &str, to: &str, tainted| follow_redirect(&r, from, to, tainted);
-    assert_eq!(go(API, "https://api.test/next", false), Ok(false));
-    assert_eq!(go(API, "/next", false), Ok(false));
-    assert_eq!(go(API, "next?x=1", false), Ok(false));
-    // From the server's origin to a third, after leaving the page's own: tainted.
-    assert_eq!(go(API, "https://third.test/x", false), Ok(true));
-    assert_eq!(go(API, "//third.test/x", false), Ok(true));
-    assert_eq!(go(API, "https://api.test:8443/x", false), Ok(true));
-    assert_eq!(
-        go("https://third.test/x", "https://third.test/y", true),
-        Ok(true)
-    );
-    // The step looks at the URL it leaves and the one it goes to, so a return to
-    // the page's own origin from another still taints (Fetch 4.4).
-    assert_eq!(go(API, "https://app.test/x", false), Ok(true));
-    // A cross-origin target with a user name or a password is an error.
-    for to in [
-        "https://u:p@third.test/x",
-        "https://u@third.test/x",
-        "https://@third.test/x",
-        "//u:p@third.test/",
-    ] {
-        assert_eq!(
-            go(API, to, false),
-            Err(Refusal::RedirectCredentials),
-            "{to}"
-        );
-    }
-    // To a scheme that is not http(s), or not a URL.
-    for to in [
-        "file:///etc/passwd",
-        "ftp://a.test/",
-        "https://",
-        "https://a b.test/",
-        "javascript://x/%0aalert(1)",
-    ] {
-        assert!(go(API, to, false).is_err(), "{to}");
-    }
-    // A same-origin request is not the CORS case: a page's own redirect.
-    let own = req(
-        Mode::Cors,
-        Credentials::Omit,
-        "GET",
-        "https://app.test/a",
-        &[],
-    );
-    assert_eq!(
-        follow_redirect(&own, "https://app.test/a", "https://app.test/b", false),
-        Ok(false)
-    );
-    let origin = own.origin_header(false);
-    assert_eq!(origin, None);
+    assert!(!c.allows(&framed, &r, 1));
 }

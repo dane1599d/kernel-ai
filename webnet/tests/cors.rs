@@ -73,7 +73,7 @@ fn origins_are_scheme_host_and_port() {
 /// Fetch 4.1: a response's tainting follows the mode and the origin.
 #[test]
 fn tainting_follows_mode_and_origin() {
-    let t = |mode, url| req(mode, Credentials::Omit, "GET", url, &[]).tainting();
+    let t = |mode, url| req_try(mode, "GET", url).map(|r| r.tainting());
     assert_eq!(t(Mode::Cors, "https://app.test/x"), Ok(Tainting::Basic));
     assert_eq!(
         t(Mode::SameOrigin, "https://app.test/x"),
@@ -82,13 +82,16 @@ fn tainting_follows_mode_and_origin() {
     assert_eq!(t(Mode::SameOrigin, API), Err(Refusal::SameOriginOnly));
     assert_eq!(t(Mode::NoCors, API), Ok(Tainting::Opaque));
     assert_eq!(t(Mode::Cors, API), Ok(Tainting::Cors));
-    assert_eq!(t(Mode::Navigate, API), Ok(Tainting::Basic));
     // Another port, scheme or host is another origin.
     assert_eq!(t(Mode::NoCors, "http://app.test/x"), Ok(Tainting::Opaque));
     assert_eq!(
         t(Mode::NoCors, "https://app.test:8443/x"),
         Ok(Tainting::Opaque)
     );
+}
+
+fn req_try(mode: Mode, method: &str, url: &str) -> Result<Request, Refusal> {
+    Request::new(page(), method, url, mode, Credentials::Omit, &[])
 }
 
 /// Fetch 2.2.1, 2.2.2, 5.4: what a page may not send.
@@ -234,19 +237,29 @@ fn the_cors_check_asks_for_the_origin_and_credentials() {
         "null",
         "",
         "https://app.test, https://other.test",
-        "https://app.test,",
         "*, https://app.test",
         "**",
     ] {
         let r = c(Credentials::Omit, &[("access-control-allow-origin", v)]);
-        // A trailing empty member is dropped as a list's empty members are, so
-        // this one names exactly one origin.
-        if v == "https://app.test," {
-            assert_eq!(r, ok);
-        } else {
-            assert_eq!(r, no, "{v:?}");
-        }
+        assert_eq!(r, no, "{v:?}");
     }
+    // Compared as the line is, not as a list: a trailing comma, a list of one.
+    for v in [
+        "https://app.test,",
+        ",https://app.test",
+        " , https://app.test",
+    ] {
+        assert_eq!(
+            c(Credentials::Omit, &[("access-control-allow-origin", v)]),
+            no,
+            "{v:?}"
+        );
+    }
+    let creds = &[
+        ("access-control-allow-origin", "https://app.test"),
+        ("access-control-allow-credentials", "true,"),
+    ];
+    assert_eq!(c(Credentials::Include, creds), no);
     assert_eq!(
         c(
             Credentials::Omit,

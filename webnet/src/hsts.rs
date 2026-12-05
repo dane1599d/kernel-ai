@@ -20,6 +20,10 @@ use alloc::vec::Vec;
 pub const MAX_AGE_CAP: u64 = 2 * 365 * 86_400;
 /// Hosts kept.
 pub const MAX_HOSTS: usize = 1024;
+/// Hosts kept under one registrable-looking domain (its last two labels, until
+/// this crate has a public-suffix list): a site, or one that has got a
+/// certificate for many names, cannot fill the store alone.
+pub const MAX_PER_DOMAIN: usize = 64;
 /// A `Strict-Transport-Security` value longer than this is refused unread.
 pub const MAX_HEADER: usize = 2048;
 
@@ -46,6 +50,15 @@ pub enum Refused {
     Insecure,
     /// Received over a connection with certificate errors (8.1).
     CertErrors,
+    /// More than 128 directives: too many to read whole, so the header is
+    /// ignored (6.1), never read as a shorter one.
+    TooMany,
+    /// The store is full ([`MAX_HOSTS`]) of hosts that have not ended. A new host
+    /// is refused; one known is never evicted to make room, or a page of another
+    /// origin could flush what the person's own sites asked for.
+    Full,
+    /// [`MAX_PER_DOMAIN`] hosts of this domain are kept already.
+    DomainFull,
     /// The host is an IP address (8.1: it must be ignored).
     IpHost,
     /// Not a host name.
@@ -64,7 +77,8 @@ pub fn parse(value: &str) -> Result<Policy, Refused> {
     let mut include = false;
     let mut seen: Vec<String> = Vec::new();
     // The grammar separates directives with `;` (not `,`), and allows empty ones.
-    for member in headers::split_at_outside_quotes(value, b';') {
+    let members = headers::split_at_outside_quotes(value, b';').ok_or(Refused::TooMany)?;
+    for member in members {
         let d = headers::directive(member);
         if !d.valid {
             return Err(Refused::Syntax);
@@ -122,11 +136,52 @@ pub fn normalize_host(host: &str) -> Result<String, Refused> {
             return Err(Refused::Host);
         }
     }
-    let last = host.rsplit('.').next().unwrap_or("");
-    if last.bytes().all(|b| b.is_ascii_digit()) {
+    if ends_in_number(&host) {
         return Err(Refused::IpHost);
     }
     Ok(host)
+}
+
+/// The URL standard's "ends in a number": the last label is all digits, or `0x`
+/// and hex digits (a single-label `0x7f000001` is an IPv4 address to a resolver).
+fn ends_in_number(host: &str) -> bool {
+    let last = host.rsplit('.').next().unwrap_or("");
+    let hex = last
+        .strip_prefix("0x")
+        .or_else(|| last.strip_prefix("0X"))
+        .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+    hex || (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A host as a lookup reads it (8.2): lowercase, one trailing dot dropped, and
+/// nothing else judged. A name [`normalize_host`] would refuse is still walked
+/// up to its parents, since `-x.example.test` is a subdomain of a host that
+/// asked for its subdomains and must not be sent in the clear. An IP address is
+/// [`Refused::IpHost`] (8.1: HSTS is for names), and one too long to be a name is
+/// [`Refused::Host`].
+fn lookup_host(host: &str) -> Result<String, Refused> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.starts_with('[') || host.contains(':') {
+        return Err(Refused::IpHost);
+    }
+    if host.is_empty() || host.len() > 1024 {
+        return Err(Refused::Host);
+    }
+    let host = host.to_ascii_lowercase();
+    if ends_in_number(&host) {
+        return Err(Refused::IpHost);
+    }
+    Ok(host)
+}
+
+/// The last two labels of a host: the domain the per-domain cap counts.
+fn domain_of(host: &str) -> &str {
+    let mut dots = host.rmatch_indices('.');
+    dots.next();
+    match dots.next() {
+        Some((i, _)) => &host[i + 1..],
+        None => host,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +198,9 @@ pub enum Upgrade {
     /// `http` to `https` (`ws` to `wss`): `port` is the explicit port to keep,
     /// none for the scheme's own, 443.
     Secure { port: Option<u16> },
+    /// The URL (or its host) could not be read, so it is not known to be safe
+    /// to send: the caller refuses the load, never sends it as it is.
+    Unreadable,
 }
 
 /// The known HSTS hosts.
@@ -178,7 +236,7 @@ impl Store {
         if let Ok(host) = normalize_host(host) {
             let expires = expires.min(now.saturating_add(MAX_AGE_CAP));
             if expires > now {
-                self.insert(
+                let _ = self.insert(
                     host,
                     Known {
                         expires,
@@ -193,7 +251,9 @@ impl Store {
     /// RFC 6797 8.1: the response from `host` had `headers`. Only the first
     /// `Strict-Transport-Security` line counts, and only one received over
     /// secure transport with no certificate errors, from a host name and not an
-    /// IP address (8.1, 8.1.1). `max-age=0` forgets the host (6.1.1).
+    /// IP address (8.1, 8.1.1). `max-age=0` forgets the host (6.1.1). A host a
+    /// known parent already covers, for as long, is not added (it would only use
+    /// room); a full store, or a full domain, refuses a new host.
     pub fn note(
         &mut self,
         host: &str,
@@ -220,31 +280,47 @@ impl Store {
                 expires: now.saturating_add(policy.max_age),
                 include_subdomains: policy.include_subdomains,
             };
-            self.insert(host, known, now);
+            self.insert(host, known, now)?;
         }
         Ok(policy)
     }
 
-    fn insert(&mut self, host: String, known: Known, now: u64) {
+    fn insert(&mut self, host: String, known: Known, now: u64) -> Result<(), Refused> {
         self.hosts.retain(|_, k| k.expires > now);
-        if !self.hosts.contains_key(&host) && self.hosts.len() >= MAX_HOSTS {
-            let soonest = self
+        // Covered: a parent that has `includeSubDomains` and lasts as long
+        // already makes this host known, so it is not kept as well.
+        let mut parent = host.as_str();
+        while let Some((_, rest)) = parent.split_once('.') {
+            parent = rest;
+            if self
                 .hosts
-                .iter()
-                .min_by_key(|(_, k)| k.expires)
-                .map(|(h, _)| h.clone());
-            if let Some(h) = soonest {
-                self.hosts.remove(&h);
+                .get(parent)
+                .is_some_and(|k| k.include_subdomains && k.expires >= known.expires)
+            {
+                self.hosts.remove(&host);
+                return Ok(());
+            }
+        }
+        if !self.hosts.contains_key(&host) {
+            if self.hosts.len() >= MAX_HOSTS {
+                return Err(Refused::Full);
+            }
+            let domain = domain_of(&host);
+            if self.hosts.keys().filter(|h| domain_of(h) == domain).count() >= MAX_PER_DOMAIN {
+                return Err(Refused::DomainFull);
             }
         }
         self.hosts.insert(host, known);
+        Ok(())
     }
 
     /// RFC 6797 8.2: whether `host` is a known HSTS host at `now`: a match for
-    /// the host itself, or for a parent domain that has `includeSubDomains`. An
-    /// IP address never is (8.1).
+    /// the host itself, or for a parent domain that has `includeSubDomains`. The
+    /// walk up reads every label as it is, whatever it looks like: a name this
+    /// store would not keep is still a subdomain of one it does (it fails
+    /// closed). An IP address, or one too long to be a name, never is.
     pub fn is_known(&self, host: &str, now: u64) -> bool {
-        let Ok(host) = normalize_host(host) else {
+        let Ok(host) = lookup_host(host) else {
             return false;
         };
         let mut name = host.as_str();
@@ -267,9 +343,18 @@ impl Store {
     /// RFC 6797 8.3: a URL of scheme `scheme` (lowercase) to `host` and the
     /// explicit `port` it names, if any. For a known host, `http` becomes
     /// `https` and port 80, named or not, becomes 443; any other named port is
-    /// kept. Other schemes are not changed.
+    /// kept. Other schemes are not changed. A host that is not a name or an
+    /// address is [`Upgrade::Unreadable`] for `http` and `ws`.
     pub fn upgrade(&self, scheme: &str, host: &str, port: Option<u16>, now: u64) -> Upgrade {
-        if !matches!(scheme, "http" | "ws") || !self.is_known(host, now) {
+        if !matches!(scheme, "http" | "ws") {
+            return Upgrade::No;
+        }
+        match lookup_host(host) {
+            Err(Refused::IpHost) => return Upgrade::No,
+            Err(_) => return Upgrade::Unreadable,
+            Ok(_) => {}
+        }
+        if !self.is_known(host, now) {
             return Upgrade::No;
         }
         Upgrade::Secure {
@@ -285,7 +370,10 @@ impl Store {
     }
 }
 
-/// `upgrade` for a URL string, so a caller does not split it.
+/// `upgrade` for a URL string, so a caller does not split it. A URL this crate
+/// cannot read is [`Upgrade::Unreadable`], never "no upgrade": a string a
+/// browser might read as `http://bank.test/` (`http:\\bank.test\\`, a tab in
+/// the scheme) must not go out as it is because this parser said nothing.
 pub fn upgrade_url(store: &Store, url: &str, now: u64) -> Upgrade {
     match origin::parse_url(url) {
         Some(u) if !u.host.is_empty() => {
@@ -297,6 +385,7 @@ pub fn upgrade_url(store: &Store, url: &str, now: u64) -> Upgrade {
                 .and_then(|(_, p)| p.parse::<u16>().ok());
             store.upgrade(&u.scheme, &u.host, explicit, now)
         }
-        _ => Upgrade::No,
+        Some(_) => Upgrade::No,
+        None => Upgrade::Unreadable,
     }
 }
