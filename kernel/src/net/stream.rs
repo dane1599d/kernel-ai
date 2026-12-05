@@ -101,6 +101,20 @@ static STREAMS: Mutex<Streams> = Mutex::new(Streams {
     closing: Vec::new(),
 });
 
+/// How many streams with a socket were connected on a `NetDest` given under
+/// `grant` (`agent-net-fetch`: none once the agent that owned it ended). A
+/// revoke aborts them at once ([`on_revoke`]), and a closed stream lingers
+/// with no meter, so nothing counts on that node after.
+pub fn open_under(grant: GrantRef) -> usize {
+    STREAMS
+        .lock()
+        .open
+        .iter()
+        .flatten()
+        .filter(|s| s.open() && s.grant == Some(grant))
+        .count()
+}
+
 /// A stream's object id: its index, plus 1.
 fn index(id: u64) -> Option<usize> {
     usize::try_from(id.checked_sub(1)?).ok()
