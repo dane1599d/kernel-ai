@@ -102,6 +102,26 @@ fn a_batch_torn_before_its_commit_is_indexed_again() {
 
 /// A crash in a later batch of a long walk: the batches before it are kept, the
 /// mark stays where the walk began, and the next walk does them all again.
+/// A walk of several batches leaves a gap after each but the last, so a writer
+/// that waits on `fs` for the volume gets in between them.
+#[test]
+fn a_walk_pauses_between_its_batches_and_not_after_the_last() {
+    let mut home = Home::default();
+    for n in 0..BATCH_FILES * 2 + 4 {
+        home.write(&format!("/home/user/inbox/{n:02}.txt"), "invoice number");
+    }
+    let (mut search, _) = open(home, Disk::default(), Model::keyword());
+    search.walk(0).unwrap();
+    let disk = search.store();
+    assert_eq!(disk.appends, 3, "three batches");
+    assert_eq!(disk.gaps, 2, "a gap between each and the next");
+    // A walk of one batch pauses not at all.
+    let (mut one, _) = open(Home::default(), Disk::default(), Model::keyword());
+    one.files_mut().write("/home/user/a.txt", "invoice number");
+    one.walk(0).unwrap();
+    assert_eq!((one.store().appends, one.store().gaps), (1, 0));
+}
+
 #[test]
 fn a_walk_cut_short_between_batches_is_done_again_from_its_start() {
     let mut home = Home::default();

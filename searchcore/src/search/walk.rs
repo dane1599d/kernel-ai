@@ -201,6 +201,8 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     fn push(&mut self, walk: &mut Walk, records: Vec<Record>) -> Result<(), String> {
         if walk.pending.full(records.len()) {
             self.commit(core::mem::take(&mut walk.pending.records), walk.since)?;
+            // Another batch follows: a writer waiting on `fs` gets in first.
+            self.store.gap();
             walk.pending = Pending::new(&self.index);
         }
         walk.pending.add(records);
