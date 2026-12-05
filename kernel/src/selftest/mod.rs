@@ -108,6 +108,9 @@ pub enum SelfTest {
     /// `agent-net-wide`: a manifest's network wider than its line is refused
     /// by the supervisor and the kernel, by name.
     AgentNetWide,
+    /// `agent-net-fetch` (`kai:agent@0.1.1`): that agent's own component
+    /// fetches on its record, asking no one, refused by name past its day.
+    AgentNetFetch,
     /// `agent-pkg-install` (row P4d): an agent the image offers installs on
     /// the card's Allow under a new badge each time; undo and remove stop it
     /// and drop its ask, and undo of the remove brings it back.

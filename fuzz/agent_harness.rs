@@ -38,7 +38,7 @@ pub const SAMPLES: [&str; 4] = [
     "kai-app 1\nid maxed\nabi 1.0\nagent 1\nclass background\n\
      model tokens/day=2000000 kv=2048 pool=512m\nactions fs_list fs_read fs_create\n\
      memory read write\n\
-     net ports:440-443,match:exact,hosts:a.example+b.example+c.example bytes/day=512m\n",
+     net ports:443,match:exact,hosts:a.example+b.example+c.example bytes/day=512m\n",
     "kai-app 1\nid tidy\nabi 1.0\nagent 1\nclass interactive\n\
      model kv=512\nactions process_stop service_* pkg_list my_tool_*\nmemory none\n\
      net none\n",

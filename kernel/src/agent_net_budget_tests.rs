@@ -19,9 +19,10 @@
 //! - ended, as a remove ends it, no handle names its record, and started
 //!   again it counts on the same spent day.
 //!
-//! The agent's own component cannot reach the network yet (the `kai:agent`
-//! world imports no `kai:net`), so `netcheck` moves the bytes on a handle to
-//! the agent's record, which counts on the agent's one meter.
+//! Here `netcheck` moves the bytes on a handle to the agent's record, which
+//! counts on the agent's one meter, so each refusal is reached exactly: its
+//! line gives its component no route to `fetch`. `agent-net-fetch`
+//! (`kai:agent@0.1.1`) has the component spend its day itself.
 
 use crate::net_tests::{netcheck, wait_for};
 use crate::{handle, log, net, process, threads};

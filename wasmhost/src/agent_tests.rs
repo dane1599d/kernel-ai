@@ -213,7 +213,13 @@ fn wat_ty(ty: &CoreTy) -> &'static str {
 /// to link for an agent, whatever else it imports.
 #[test]
 fn an_agent_links_nothing_past_its_world() {
-    let allowed = ["kai:app/log", "kai:app/clock", "kai:app/effects"];
+    // `kai:net/http` is the agent world's from 0.1.1 (P5 task 14).
+    let allowed = [
+        "kai:app/log",
+        "kai:app/clock",
+        "kai:app/effects",
+        "kai:net/http",
+    ];
     let mut checked = 0;
     for entry in IMPORTS.iter().filter(|f| !allowed.contains(&f.interface)) {
         let params: Vec<&str> = entry.core_params.iter().map(wat_ty).collect();
@@ -390,14 +396,20 @@ fn may_import_is_the_agent_worlds_own_at_its_version() {
     let mut seen = 0;
     for entry in app {
         assert!(
-            ["kai:app/log", "kai:app/clock", "kai:app/effects"].contains(&entry.interface),
+            [
+                "kai:app/log",
+                "kai:app/clock",
+                "kai:app/effects",
+                "kai:net/http"
+            ]
+            .contains(&entry.interface),
             "{}",
             entry.interface
         );
         assert_eq!(entry.version, "0.1", "{}", entry.interface);
         seen += 1;
     }
-    assert!(seen >= 3);
+    assert!(seen >= 4, "kai:net/http is the agent world's from 0.1.1");
 }
 
 /// rc47: a prompt over one message and within the frozen WIT's 16 KiB is

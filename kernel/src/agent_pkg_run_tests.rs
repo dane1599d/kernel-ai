@@ -30,7 +30,7 @@ const BOOT_FILE: &str = "test/agentfix.kpkg";
 const UP_MS: u64 = 180_000;
 const POLL_MS: u64 = 100;
 /// Time for the agent's start, its effect and the refusal to be logged.
-const SETTLE_MS: u64 = 15_000;
+pub const SETTLE_MS: u64 = 15_000;
 
 /// How long a Kai line may take: its turn, and the rows it asks the apps for.
 const TURN_MS: u64 = 30_000;
@@ -52,6 +52,14 @@ pub fn plan_with(agent: &str) -> String {
 }
 
 pub fn check() -> Result<(), &'static str> {
+    started()?;
+    kai_turns()
+}
+
+/// agentfix written, installed, started and given [`SETTLE_MS`] for its
+/// effect's refusal (`agent-net-fetch` runs this alone: its agent's slow
+/// request must still be in flight after it, within `fetch`'s 30 s).
+pub fn started() -> Result<(), &'static str> {
     written()?;
     let mut up = false;
     for _ in 0..UP_MS / POLL_MS {
@@ -66,6 +74,10 @@ pub fn check() -> Result<(), &'static str> {
     }
     log!("agent-pkg-run: agentfix runs in comphost under its badge");
     threads::sleep_ms(SETTLE_MS);
+    Ok(())
+}
+
+fn kai_turns() -> Result<(), &'static str> {
     // Two Kai turns with the agent running: the shell asks it for its rows, and
     // comphost's agent mode answers at once. A reply that waited out its call
     // timeout would be logged by the supervisor, which the case forbids.

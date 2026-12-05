@@ -213,3 +213,23 @@ fn an_app_without_the_export_is_told_nothing() {
     let told: Result<(), Fault> = app.net_response(0, Err(NetError::Timeout));
     assert!(told.is_ok());
 }
+
+/// `kai:agent@0.1.1`: an agent links `kai:net/http` on the agent grant alone,
+/// as its world says, and is told its answers like an app; comphost holds its
+/// requests to its own record. Neither grant: no link.
+#[test]
+fn an_agent_links_kai_net_on_its_own_grant() {
+    let agent = Grants {
+        agent: true,
+        ..Grants::default()
+    };
+    let guest = guest_with(1, false, false);
+    let mut core = load_core_granted(&guest, LIMITS, None, agent).unwrap();
+    core.health().unwrap();
+    let (ticket, request) = core.take_net().remove(0);
+    assert_eq!(request.url, URL);
+    core.net_response(ticket, Err(NetError::Refused(String::from("example.org"))))
+        .unwrap();
+    assert_eq!(kept(&mut core), (0, 1, 0), "refused, by the host's name");
+    assert!(load_core_granted(&guest, LIMITS, None, Grants::default()).is_err());
+}

@@ -3,10 +3,14 @@
 //!
 //! - **Only with the agent grant.** An instance loaded with [`Grants::agent`]
 //!   links `kai:agent/model` and `kai:agent/memory`, and of the rest only
-//!   `kai:app/log`, `kai:app/clock` and `kai:app/effects` ([`may_import`]):
-//!   every other `kai:` import fails to link, so an agent reaches no storage,
-//!   window, setting, model list, file or network. Without the grant, the
-//!   `kai:agent` imports fail to link instead.
+//!   `kai:app/log`, `kai:app/clock`, `kai:app/effects` and, from 0.1.1,
+//!   `kai:net/http` ([`may_import`]): every other `kai:` import fails to
+//!   link, so an agent reaches no storage, window, setting, model list or
+//!   file. Without the grant, the `kai:agent` imports fail to link instead.
+//! - **Its network is its manifest's.** `kai:net/http` links for every
+//!   agent, as its world says, whatever its line: comphost's agent mode
+//!   answers each request on the agent's own `NetDest` record (P5 task 14),
+//!   and refuses every one when its line gave it none.
 //! - **Nothing acts in the call.** `prompt`, `search`, `remember` and `forget`
 //!   only queue, with a ticket; comphost takes the queue after the call
 //!   ([`CoreInstance::take_agent`]), sends each on the agent's own badged
@@ -57,7 +61,7 @@ pub const MAX_REPLY: usize = kabi::MAX_MESSAGE;
 pub(crate) fn may_import(interface: &str) -> bool {
     matches!(
         interface,
-        "kai:app/log" | "kai:app/clock" | "kai:app/effects" | MODEL | MEMORY
+        "kai:app/log" | "kai:app/clock" | "kai:app/effects" | MODEL | MEMORY | crate::net::NET
     )
 }
 
