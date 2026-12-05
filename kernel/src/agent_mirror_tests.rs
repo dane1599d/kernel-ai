@@ -12,7 +12,8 @@
 //! 2. `install agentwide` is refused before any card: its manifest's network
 //!    is wider than its plan line's `netdest=`.
 //! 3. `install agentnet`, typed in the Terminal, asks on desktop's card, which
-//!    names the network's host; its Deny installs nothing.
+//!    says it is from the online catalogue and names the network's host; its
+//!    Deny installs nothing.
 //! 4. Typed again, its Allow installs it, and it runs holding one `NetDest`,
 //!    its manifest's; its `process_stop` asks on the card.
 
@@ -39,6 +40,8 @@ const WIDE_AGENT: &str = "agentwide program=comphost caps=serve+component+call u
 const TARGET: &str = "build-3 program=spinner pages=64 idle=1 unsupervised";
 /// The host the card must name: the manifest's network, in full.
 const HOST: &str = "kai.test";
+/// Where the card must say the agent comes from.
+const FROM: &str = "from the online catalogue";
 const ROW: &str = "process_stop";
 const YES: [u8; 2] = [0x15, 0x95];
 const NO: [u8; 2] = [0x31, 0xB1];
@@ -181,7 +184,7 @@ pub fn check() -> Result<(), &'static str> {
 
     let install = format!("install {NAME}");
     typed(&mut at, &install)?;
-    card(&[NAME, HOST])?;
+    card(&[NAME, FROM, HOST])?;
     answer(&NO)?;
     if until(QUIET_MS, || running(NAME)) {
         return Err("agent-mirror-install: the Deny installed the agent");
@@ -189,7 +192,7 @@ pub fn check() -> Result<(), &'static str> {
     log!("{CASE}: the card named {HOST}, and its Deny installed nothing");
 
     typed(&mut at, &install)?;
-    card(&[NAME, HOST])?;
+    card(&[NAME, FROM, HOST])?;
     answer(&YES)?;
     if !until(UP_MS, || running(NAME)) {
         return Err("agent-mirror-install: the Allow did not start the agent");
