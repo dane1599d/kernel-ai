@@ -343,6 +343,12 @@ pub(super) const CASES: &[TestCase] = &[
             "agentfix's step process_stop refused: the agent's grants do not include that action",
             "comphost: agent effect 1: Err(\"refused: the agent's grants do not include that action\")",
             "agentfix: effect 1 refused: refused: the agent's grants do not include that action",
+            // Its line gives it no route to `fetch`: each request is refused
+            // by its host's name, and it stops at the first of its day's.
+            "comphost: the agent has no network: example.org refused",
+            "agentfix: fetch 0 https://example.org/agentfix: refused example.org",
+            "agentfix: fetch 2 https://updates.kai.test/slow: refused updates.kai.test",
+            "agentfix: refused after 0 fetches of its day",
         ],
         forbid: AGENT_RUN_FORBID,
         data: Some(DATA),

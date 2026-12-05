@@ -291,8 +291,17 @@ pub(crate) fn parse_line(line: &str, earlier: &[ServiceSpec]) -> Result<ServiceS
         _ if agent.is_some() && agent_word != Some("kai") => AgentLine::BuiltIn,
         _ => AgentLine::Other,
     };
-    let fetches = limits.caps & cap::NET != 0 || uses.iter().any(|used| used == AGENTS_FETCH);
+    let fetch_at = uses.iter().position(|used| used == AGENTS_FETCH);
+    let fetches = limits.caps & cap::NET != 0 || fetch_at.is_some();
     agent_fetch_line(name, line, fetches)?;
+    // comphost's agent mode sends its narrowed handles on its third route
+    // (r268): `fetch` there and nowhere else.
+    if matches!(line, AgentLine::Pkg { .. }) && fetch_at.is_some_and(|at| at != AGENTS_FETCH_ROUTE)
+    {
+        return Err(format!(
+            "{name}: an agent=pkg line routes to {AGENTS_FETCH} third, after llm and shell (uses=llm+shell+{AGENTS_FETCH})"
+        ));
+    }
     if llm_dest {
         llm_dest_line(name, program, limits.caps)?;
     }
@@ -503,6 +512,9 @@ pub const SEARCH_PROGRAM: &str = "search";
 
 /// The service an agent's `kai:net` requests go to (`kai:agent@0.1.1`).
 pub const AGENTS_FETCH: &str = "fetch";
+/// Its route's index on an `agent=pkg` line: comphost's agent mode takes
+/// `route(2)` for it, after llm and the shell.
+pub const AGENTS_FETCH_ROUTE: usize = 2;
 
 /// What reaches the network from an agent's line (P5 task 14).
 #[derive(Clone, Copy)]

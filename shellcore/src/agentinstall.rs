@@ -32,7 +32,7 @@ use crate::tiers::Tier;
 use crate::{Reply, Shell};
 use agentabi::consent::{Decision, Why};
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use kaiagent::Manifest;
 
@@ -90,8 +90,16 @@ impl Shell {
             return Some(Reply::err(format!("Not asked: {why}")));
         }
         let call = crate::packages::call("pkg_install", names);
-        let Some(question) = question(&call, &offer.manifest, decision) else {
-            return Some(Reply::err(format!("Not asked: {name}{TOO_LONG}")));
+        let question = match question(&call, &offer.manifest, decision) {
+            Ok(question) => question,
+            Err(Unasked::Network) => {
+                return Some(Reply::err(format!("Not asked: {name}{TOO_LONG}")));
+            }
+            Err(Unasked::Reason) => {
+                return Some(Reply::err(format!(
+                    "Not asked: the card can't show why Kai picked {name} with its network; type install {name} to be asked"
+                )));
+            }
         };
         self.host.audit(&format!(
             "request {id}: {call} asks (agent, sha256 {})",
@@ -307,14 +315,33 @@ impl Shell {
 pub(crate) const TOO_LONG: &str =
     "'s network is too long to show on the card, so it can't be installed";
 
+/// Why a card was not asked (r268): its network alone is past the menu's
+/// limit, or it fits only without Kai's reason, which is never dropped.
+#[derive(Debug, PartialEq, Eq)]
+enum Unasked {
+    Network,
+    Reason,
+}
+
+/// The reason's short form, when the model picked the call that the request
+/// did not ask for (`Why::Added`): it says no less. A reason that names
+/// where Kai read the call from is never shortened.
+const SHORT_ADDED: &str = "Kai picked this: ";
+
 /// The card's question: P1's reason first when the call was the model's
 /// pick or data chose it (ADR 0002 D6), then the call and what the agent
 /// may do in counts, and the hosts its network may reach with its bytes a
 /// day; the counts go to `show` when they do not fit, never the network.
-/// `None` when even the network alone does not fit: the card would name
-/// less than the agent's record lets it reach, so nothing is asked (P5
-/// plan question 10: the card is the install's ask for its hosts).
-fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> Option<String> {
+/// Not asked when the network alone does not fit: the card would name less
+/// than the agent's record lets it reach (P5 plan question 10: the card is
+/// the install's ask for its hosts). When it fits only without the reason,
+/// the reason "the request did not ask for it" takes its short form, and any
+/// other is never cut: then nothing is asked, and a typed install is.
+fn question(
+    call: &str,
+    manifest: &Manifest,
+    decision: Option<Decision>,
+) -> Result<String, Unasked> {
     let why = match decision {
         Some(d) if d.why == Why::TakenAs => Some(Why::Added),
         Some(d) if d.tier != Tier::Run => Some(d.why),
@@ -339,64 +366,69 @@ fn question(call: &str, manifest: &Manifest, decision: Option<Decision>) -> Opti
     };
     let tokens = format!("{} tokens a day", manifest.budgets.tokens_per_day);
     let memory = format!("memory {}", memory(manifest.memory));
-    let ask = |parts: &[&String]| {
+    let ask_with = |reason: &str, parts: &[&String]| {
         let parts: Vec<&str> = parts.iter().map(|p| p.as_str()).collect();
         format!(
             "{reason}{call}? It acts while you are away: {}.",
             parts.join(", ")
         )
     };
+    let ask = |parts: &[&String]| ask_with(&reason, parts);
     let fits = |q: &String| q.len() <= termcore::menu::MAX_TEXT;
     let Some(dest) = &manifest.net else {
         // No network: `net none` goes to `show` first, never the actions or
         // the budget alone.
         let none = String::from("net none");
         let parts = [&actions, &tokens, &memory, &none];
-        return Some(
-            (2..=parts.len())
-                .rev()
-                .map(|n| ask(&parts[..n]))
-                .find(fits)
-                .unwrap_or_else(|| {
-                    format!(
-                        "{reason}{call}? It acts while you are away; show lists what it may do."
-                    )
-                }),
-        );
+        return Ok((2..=parts.len())
+            .rev()
+            .map(|n| ask(&parts[..n]))
+            .find(fits)
+            .unwrap_or_else(|| {
+                format!("{reason}{call}? It acts while you are away; show lists what it may do.")
+            }));
     };
     // A network is a grant the person reads here (P5 task 14; P5 plan
     // question 10): the card names it as the agent's record enforces it,
-    // every host, whether the names under them are reached too, the ports
-    // when they are not HTTPS's alone (r261), and the bytes a day, and never
-    // shortens it. The memory, the tokens and the actions go to `show`
-    // first; past them, nothing is asked.
+    // every host, whether the names under them are reached too, and the
+    // bytes a day, and never shortens it. The memory, the tokens and the
+    // actions go to `show` first. Whether it fits is judged on the network
+    // alone, so a long reason is never blamed on it (r268).
     let full = net_part(dest, manifest.net_budget.mib_per_day);
+    if !fits(&ask_with("", &[&full])) {
+        return Err(Unasked::Network);
+    }
     let tries: [&[&String]; 4] = [
         &[&actions, &tokens, &memory, &full],
         &[&actions, &tokens, &full],
         &[&actions, &full],
         &[&full],
     ];
-    tries.iter().map(|parts| ask(parts)).find(fits)
+    if let Some(question) = tries.iter().map(|parts| ask(parts)).find(fits) {
+        return Ok(question);
+    }
+    match why {
+        Some(Why::Added) => tries
+            .iter()
+            .map(|parts| ask_with(SHORT_ADDED, parts))
+            .find(fits)
+            .ok_or(Unasked::Reason),
+        _ => Err(Unasked::Reason),
+    }
 }
 
 /// A network as the card names it, in full: `net kai.test and subdomains 1
 /// MiB/day`, `net a.test, b.test and subdomains …`. Its hosts name the names
 /// under them too unless the destination is `match:exact`, which holds for
 /// all its hosts or none (`netdest::Dest::exact`), so a card never mixes the
-/// two: exact hosts read as they always did, joined by `+`.
+/// two: exact hosts read as they always did, joined by `+`. Its port is
+/// HTTPS's alone (`kaiagent::net::PORT`), so the card need not name it.
 fn net_part(dest: &netdest::Dest, mib: u32) -> String {
-    let text = dest.to_string();
-    let ports = text
-        .split(',')
-        .find_map(|field| field.strip_prefix("ports:"))
-        .filter(|&ports| ports != "443")
-        .map_or_else(String::new, |ports| format!(" port {ports}"));
     let hosts = match dest.exact {
         true => dest.hosts.join("+"),
         false => format!("{} and subdomains", dest.hosts.join(", ")),
     };
-    format!("net {hosts}{ports} {mib} MiB/day")
+    format!("net {hosts} {mib} MiB/day")
 }
 
 /// The rows `manifest`'s actions hold, each once: the OS rows its patterns

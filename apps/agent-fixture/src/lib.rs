@@ -12,9 +12,10 @@
 //! From `kai:agent@0.1.1` it fetches too (P5 task 14, the `agent-net-fetch`
 //! case), one request at a time, each after the last's answer: first
 //! [`OFF_RECORD`], a host its manifest's `net` line leaves out; then
-//! [`REDIRECTED`], which redirects off that network; then [`DAY`] again and
-//! again until a request is refused, its day's bytes spent, or [`MAX_FETCHES`]
-//! were made. Each answer is one log line. Under a line that gives it no
+//! [`REDIRECTED`], which redirects off that network; then [`SLOW`], whose
+//! body the mock trickles, so the case can end the agent mid-request; then
+//! [`DAY`] again and again until a request is refused, its day's bytes
+//! spent, or [`MAX_FETCHES`] were made. Each answer is one log line. Under a line that gives it no
 //! network, each is refused at once by its host's name.
 //!
 //! Only test images carry its packages (`xtask`'s `components::agents`).
@@ -29,6 +30,8 @@ pub const OFF_RECORD: &str = "https://example.org/agentfix";
 /// A path on its network that the case's mock redirects to [`OFF_RECORD`]'s
 /// host.
 pub const REDIRECTED: &str = "https://updates.kai.test/away";
+/// A file on its network whose body comes slowly.
+pub const SLOW: &str = "https://updates.kai.test/slow";
 /// A file on its network, fetched until its day's bytes are spent.
 pub const DAY: &str = "https://updates.kai.test/day";
 /// The most requests it makes.
@@ -39,6 +42,7 @@ pub fn url(n: u32) -> &'static str {
     match n {
         0 => OFF_RECORD,
         1 => REDIRECTED,
+        2 => SLOW,
         _ => DAY,
     }
 }

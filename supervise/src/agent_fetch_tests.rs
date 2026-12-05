@@ -100,3 +100,19 @@ fn the_index_gets_no_net_whatever_is_put_on_its_line() {
     let index = plan.services.iter().find(|s| s.name == "index").unwrap();
     assert!(index.netdest.is_none() && index.net_mib.is_none());
 }
+
+/// r268: comphost's agent mode sends its narrowed handles on route 2, so an
+/// `agent=pkg` line that routes to `fetch` routes to it third.
+#[test]
+fn a_packaged_agents_route_to_fetch_is_its_third() {
+    let line = |uses: &str| {
+        format!(
+            "helper program=comphost caps=serve+component+call+net uses={uses} start=pkg agent=pkg {CEILING}"
+        )
+    };
+    assert_eq!(errors(&line("llm+shell+fetch")), Vec::<String>::new());
+    let why = "routes to fetch third, after llm and shell";
+    for uses in ["llm+shell+pkg+fetch", "fetch+llm+shell", "llm+fetch+shell"] {
+        refused(&line(uses), why);
+    }
+}

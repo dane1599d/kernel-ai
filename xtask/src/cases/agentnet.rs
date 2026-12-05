@@ -3,18 +3,23 @@
 
 use super::agent::{DATA, KEEP_RUNNING_MIB};
 use super::{Https, TestCase, case};
-use crate::mock_https::{Content, REPO};
+use crate::mock_https::{Content, Fault, REPO};
 use std::time::Duration;
 
 /// What agentfix fetches past its two refusals, again and again: within
 /// `kai:net`'s 64 KiB body, so about 16 spend its 1 MiB day.
 const DAY_BYTES: usize = 60 * 1024;
 
-/// The mock's file on agentfix's network, and a path on it that redirects
-/// off that network (`apps/agent-fixture`'s URLs).
+/// How fast the slow file's body comes: about a minute for it, so the
+/// kernel ends agentfix mid-request.
+const SLOW_BPS: usize = 1024;
+
+/// The mock's files on agentfix's network, one slow, and a path on it that
+/// redirects off that network (`apps/agent-fixture`'s URLs).
 fn content() -> Content {
     Content::new()
         .file(REPO, "/day", vec![b'k'; DAY_BYTES])
+        .file(REPO, "/slow", vec![b's'; DAY_BYTES])
         .redirect(REPO, "/away", "https://example.org/away")
 }
 
@@ -48,15 +53,16 @@ pub(super) const CASES: &[TestCase] = &[
     // record, and comphost narrows each request from that alone, asking no
     // one (P5 plan question 10: its install card named the hosts and bytes).
     // A host off the record, and a redirect off it, are refused by name with
-    // no ask; the mock's file comes back until the day's bytes, TLS
-    // included, are spent, and then a request is refused by the host's name
-    // and the kernel logs the agent's name. Ended, its record goes with it
-    // (`kernel/src/agent_net_fetch_tests.rs`).
+    // no ask. Ended while `fetch` reads its slow file, no record or stream
+    // counts on its meter after (r268). Started again, the mock's file comes
+    // back until the day's bytes, TLS included, are spent, and then a request
+    // is refused by the host's name and the kernel logs the agent's name.
+    // Ended, its record goes with it (`kernel/src/agent_net_fetch_tests.rs`).
     TestCase {
         dns: true,
         https: Some(Https {
             content,
-            faults: &[],
+            faults: &[(REPO, "/slow", Fault::Slow(SLOW_BPS))],
         }),
         expect: &[
             "agent-pkg-run: wrote /home/user/agentfix.kpkg",
@@ -66,7 +72,9 @@ pub(super) const CASES: &[TestCase] = &[
             "agentfix: fetch 0 https://example.org/agentfix: refused example.org",
             "comphost: the agent's redirect to example.org is held to its network",
             "agentfix: fetch 1 https://updates.kai.test/away: refused example.org",
-            "agentfix: fetch 2 https://updates.kai.test/day: 200 with 61440 bytes",
+            "agent-net-fetch: agentfix ended mid-request, and no record or stream held its meter after",
+            "agentfix: fetch 2 https://updates.kai.test/slow: 200 with 61440 bytes",
+            "agentfix: fetch 3 https://updates.kai.test/day: 200 with 61440 bytes",
             "net: agent agentfix (pid ",
             " has spent its day's bytes: resolve refused",
             "https://updates.kai.test/day: refused updates.kai.test",

@@ -24,6 +24,7 @@
 use super::{NET, Net, next_port};
 use crate::handle::grant::Kernel;
 use crate::hpet;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use captable::grant::{GrantRef, Live};
 use core::net::Ipv4Addr;
@@ -100,6 +101,18 @@ static STREAMS: Mutex<Streams> = Mutex::new(Streams {
     open: Vec::new(),
     closing: Vec::new(),
 });
+
+/// How many streams with a socket count on `meter` (`agent-net-fetch`: none
+/// once the agent ended).
+pub fn open_on(meter: &super::dest::Meter) -> usize {
+    STREAMS
+        .lock()
+        .open
+        .iter()
+        .flatten()
+        .filter(|s| s.open() && s.meter.as_ref().is_some_and(|m| Arc::ptr_eq(m, meter)))
+        .count()
+}
 
 /// A stream's object id: its index, plus 1.
 fn index(id: u64) -> Option<usize> {
