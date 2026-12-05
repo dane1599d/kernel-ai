@@ -12,7 +12,7 @@ fn plans() -> Vec<String> {
         .iter()
         .map(|line| {
             alloc::format!(
-                "llm caps=serve\ndesktop caps=serve\npkg caps=serve\n{}\n{}",
+                "llm caps=serve\ndesktop caps=serve\npkg caps=serve\nindex caps=serve\n{}\n{}",
                 kabi::plan::CC,
                 kabi::plan::with_updated(line, "")
             )

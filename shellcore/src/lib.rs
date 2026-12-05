@@ -84,6 +84,7 @@ mod netask;
 pub mod netgrant;
 pub mod outbox;
 mod quotastore;
+pub mod searchrows;
 mod sound;
 mod startup;
 pub use models::MODELS_APP;

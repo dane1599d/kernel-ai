@@ -483,6 +483,10 @@ impl Host for FakeHost {
         self.fake_fs_change(change)
     }
 
+    fn search_files(&self, request: &str) -> Result<String, String> {
+        self.fake_search(request)
+    }
+
     /// Restores transaction `txn` as kaifs does, file by file: a file that a
     /// later change touched is never restored over. One that existed before
     /// keeps its old text beside it as `name (restored)`; one the transaction

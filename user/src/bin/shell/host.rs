@@ -721,6 +721,10 @@ impl Host for System {
         self.files.change(change)
     }
 
+    fn search_files(&self, request: &str) -> Result<String, String> {
+        crate::search::query(&self.files, request)
+    }
+
     fn fs_undo(&self, txn: u64) -> Result<shellcore::FsUndone, shellcore::FsRefused> {
         self.files.undo(txn)
     }

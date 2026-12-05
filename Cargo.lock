@@ -2599,6 +2599,8 @@ dependencies = [
  "promptcore",
  "rhai",
  "sched",
+ "searchcore",
+ "semindex",
  "serde_json",
  "sha2 0.11.1",
  "termcore",
