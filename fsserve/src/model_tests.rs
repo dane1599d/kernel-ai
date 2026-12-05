@@ -451,3 +451,36 @@ fn a_second_embedder_goes_in_the_folder_there_already_and_a_liar_is_never_kept()
         assert_eq!(fail(store(&mut c, ALICE, begin)), Error::Invalid, "{bad}");
     }
 }
+
+#[test]
+fn an_embedder_is_written_only_by_the_one_that_may_write_a_blob() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let (mut c, _) = Client::start(&mut disk);
+    let bytes = model(20_000);
+    let begin = || Request::SealedBegin {
+        name: embedder_name_of(&bytes),
+        len: bytes.len() as u64,
+    };
+    assert_eq!(
+        store(&mut c, ALICE, Request::Begin { action: 1 }),
+        Reply::Done
+    );
+    // Search's own handle on `/embedder` is read only, and so is every other
+    // route: only the `models` root with WRITE (updated's) begins the file.
+    let read_only = DIR_RIGHTS.difference(Rights::WRITE);
+    for (badge, rights) in [
+        (MODELS_EMBEDDER, DIR_RIGHTS),
+        (MODELS_EMBEDDER, Rights::all()),
+        (HOME_USER, DIR_RIGHTS),
+        (MODELS_ROOT, read_only),
+    ] {
+        let reply = c.call(ALICE, badge, rights, begin()).0;
+        assert_eq!(fail(reply), Error::Permission, "{badge:#x}");
+    }
+    let fs = &mut c.server.fs;
+    fs.set_volume(MODELS.into()).unwrap();
+    assert!(fs.lookup(ROOT, "embedder").unwrap().is_none());
+    // Another caller's action holds `fs`: the holder's begin is refused too.
+    assert_eq!(fail(store(&mut c, BOB, begin())), Error::Busy);
+    assert_eq!(store(&mut c, ALICE, begin()), Reply::Done);
+}

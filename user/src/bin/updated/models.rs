@@ -118,7 +118,7 @@ struct Running {
 
 pub struct Channel {
     update: Handle,
-    store: Handle,
+    pub(crate) store: Handle,
     updates: Handle,
     llm: Option<Handle>,
     import: Option<Running>,

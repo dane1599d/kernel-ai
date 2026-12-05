@@ -174,7 +174,7 @@ pub fn release_test() -> Result<Vec<Model>, String> {
 /// [`fixture_2`] and [`fixture_dl`].
 pub fn for_image() -> Result<Vec<Model>, String> {
     let mut models = catalog()?;
-    models.extend([fixture(), fixture_2(), fixture_dl()]);
+    models.extend([fixture(), fixture_2(), fixture_dl(), fixture_embedder()]);
     Ok(models)
 }
 
@@ -193,8 +193,13 @@ pub const FIXTURE_DL_LEN: u64 = 6 * CHUNK + 4_321;
 /// [`fixture_dl`]'s bytes: the GGUF magic, then a deterministic stream that
 /// nothing runs.
 pub fn fixture_dl_bytes() -> Vec<u8> {
+    stream(FIXTURE_DL_LEN)
+}
+
+/// `len` bytes: the GGUF magic, then a deterministic stream.
+fn stream(len: u64) -> Vec<u8> {
     let mut x = 0x2545_f491_4f6c_dd1du64;
-    let mut bytes: Vec<u8> = (0..FIXTURE_DL_LEN)
+    let mut bytes: Vec<u8> = (0..len)
         .map(|_| {
             x ^= x << 13;
             x ^= x >> 7;
@@ -204,6 +209,42 @@ pub fn fixture_dl_bytes() -> Vec<u8> {
         .collect();
     bytes[..4].copy_from_slice(b"GGUF");
     bytes
+}
+
+/// The id [`fixture_embedder`] has.
+pub const FIXTURE_EMBEDDER: &str = "fixture-embedder";
+pub const FIXTURE_EMBEDDER_REPO: &str = "kernel-ai/fixture-embedder-GGUF";
+pub const FIXTURE_EMBEDDER_FILE: &str = "fixture-embedder.gguf";
+pub const FIXTURE_EMBEDDER_STORAGE: &str =
+    "/xet/0123456789abcdef0123456789abcdef01234567/fixture-embedder.gguf";
+/// [`fixture_embedder`]'s length: two 2 MiB chunks and a short third.
+pub const FIXTURE_EMBEDDER_LEN: u64 = 2 * CHUNK + 4_321;
+
+/// [`fixture_embedder`]'s bytes, other than [`fixture_dl_bytes`]'s.
+pub fn fixture_embedder_bytes() -> Vec<u8> {
+    let mut bytes = stream(FIXTURE_EMBEDDER_LEN);
+    bytes[4] ^= 0x5a;
+    bytes
+}
+
+/// The embedder the `model-download` case downloads, for test images only:
+/// signed as `search`'s embedder is (`custom.kai.kind` `embedder`), from the
+/// mock's pinned resolve URL, so the role holds it apart from the models.
+pub fn fixture_embedder() -> Model {
+    let bytes = fixture_embedder_bytes();
+    Model {
+        id: FIXTURE_EMBEDDER.into(),
+        name: "Embedder fixture (test images only)".into(),
+        length: bytes.len() as u64,
+        sha256: crate::sha256_hex(&bytes),
+        licence: "MIT".into(),
+        source: format!(
+            "https://{}/{FIXTURE_EMBEDDER_REPO}/resolve/{FIXTURE_DL_REVISION}/{FIXTURE_EMBEDDER_FILE}",
+            crate::mock_https::MODELS
+        ),
+        chunks: Some(Chunks::of(&bytes, CHUNK).render()),
+        embedder: true,
+    }
 }
 
 /// The model the `model-download` case downloads (P5 task 9), for test images

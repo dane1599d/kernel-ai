@@ -218,6 +218,35 @@ fn download_check(channel: Option<&mut models::Channel>) -> Result<(), String> {
         return Err(String::from("the store does not hold fixture-dl"));
     }
     println!("updated: the store holds {ID}, as the role signs it");
+    embedder_check(channel)
+}
+
+/// The rest of `model-download`: the role's `fixture-embedder`, which is asked
+/// for by name and never offered, and is stored apart from the models.
+fn embedder_check(channel: &mut models::Channel) -> Result<(), String> {
+    const ID: &str = "fixture-embedder";
+    let offers = channel.answer("models offers");
+    println!("updated: embedder offers none: {}", !offers.contains(ID));
+    println!(
+        "updated: models ask {ID}: {}",
+        channel.answer(&format!("models ask {ID}"))
+    );
+    let started = channel.answer(&format!("models download {ID}"));
+    println!("updated: {started}");
+    if !started.starts_with("ok downloading ") {
+        return Err(started);
+    }
+    while channel.downloading() {
+        channel.tick();
+        sys::sleep_ms(1);
+    }
+    let end = channel.answer("models progress");
+    println!("updated: models progress: {end}");
+    if end != format!("ok downloaded {ID}") {
+        return Err(end);
+    }
+    embedder::stored_apart(channel.store, &channel.answer("models"), ID)?;
+    println!("updated: the embedder is in embedder/ by its SHA-256 and in no list of models");
     Ok(())
 }
 

@@ -10,6 +10,7 @@
 
 use crate::folders;
 use crate::models::{BootRepo, Lists};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use comp_models::{Signed, Store, Stored};
@@ -72,4 +73,28 @@ pub fn store(store: Handle, signed: &[Signed]) -> Result<Store, String> {
         blobs,
         ..Store::default()
     })
+}
+
+/// What the `model-download` case checks of the embedder `id` it downloaded:
+/// the role's target is a file of `embedder/` named by its SHA-256, the
+/// length the role signs, and none of the list of models, which `models`
+/// answers, names it or holds a blob with that SHA-256.
+pub fn stored_apart(store: Handle, listed: &str, id: &str) -> Result<(), String> {
+    let picked = pick((Vec::new(), Vec::new()), id)?;
+    let target = picked
+        .signed
+        .iter()
+        .find(|t| t.id == id)
+        .ok_or_else(|| format!("the role signs no embedder {id}"))?;
+    let name = fetch::embedder_name(&target.sha256);
+    match folders::size(store, &name)? {
+        Some(length) if length == target.length => {}
+        other => return Err(format!("{name} holds {other:?}, not {}", target.length)),
+    }
+    let models = modelchan::listing::parse(listed)?;
+    let held = models.store.blobs.iter().any(|b| b.sha256 == target.sha256);
+    match models.find(id).is_none() && !held {
+        true => Ok(()),
+        false => Err(format!("the list of models has {id}")),
+    }
 }

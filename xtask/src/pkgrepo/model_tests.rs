@@ -63,9 +63,10 @@ fn the_embedder_is_signed_as_one_with_the_catalogs_pin() {
     let signed = models::for_image().unwrap();
     let repo = tuf::build_with_models(&[notes()], &signed, &keys(1), NOW).unwrap();
     let checked = read(repo).unwrap();
-    let [got] = checked.embedders.as_slice() else {
-        panic!("one embedder in the role: {:?}", checked.embedders);
-    };
+    // The catalog's, and the case's fixture, which is signed the same way.
+    let ids: Vec<&str> = checked.embedders.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let got = checked.embedders.iter().find(|m| m.id == pin.id).unwrap();
     assert_eq!(got.id, pin.id);
     assert_eq!(got.licence, pin.license);
     assert_eq!(
@@ -272,7 +273,8 @@ fn a_malformed_target_is_refused_by_path_and_the_rest_kept() {
     // The catalog and the other two fixtures are kept.
     let catalog = models::catalog().unwrap();
     let embedders = catalog.iter().filter(|m| m.embedder).count();
-    assert_eq!(checked.embedders.len(), embedders);
+    // The catalog's, and the case's fixture embedder.
+    assert_eq!(checked.embedders.len(), embedders + 1);
     assert_eq!(checked.models.len(), catalog.len() - embedders + 2);
 }
 
