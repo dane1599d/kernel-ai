@@ -255,7 +255,7 @@ impl Shell {
                 }),
             }],
         });
-        self.save_log();
+        self.save_log_marking(id);
         Reply::ok(format!(
             "{agent} may use {tokens} tokens a day (was {}){unsaved}. undo",
             quota_words(before)

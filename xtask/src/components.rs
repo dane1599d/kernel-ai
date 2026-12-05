@@ -350,6 +350,17 @@ pub fn check_no_test_only(modules: &[Module]) -> Result<(), String> {
                 "{path} is a test agent and must not ship in this image"
             ));
         }
+        // Nor as an offer in the image's signed repository (P4d).
+        let target = format!("/targets/{}-", agent.name);
+        if let Some(m) = modules
+            .iter()
+            .find(|m| m.path.contains(&target) && m.path.ends_with(".kpkg"))
+        {
+            return Err(format!(
+                "{} is a test agent's offer and must not ship in this image",
+                m.path
+            ));
+        }
     }
     Ok(())
 }

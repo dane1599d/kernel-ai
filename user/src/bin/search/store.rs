@@ -16,27 +16,47 @@ use user::{println, sys};
 pub const FILE: &str = "kai-index";
 /// The most of the index file read back: past it the file is not read, and
 /// the index is rebuilt. A quarter of this line's 32 MiB.
-const MAX_INDEX: u64 = 8 << 20;
+const MAX_INDEX: u64 = searchcore::MAX_INDEX as u64;
 /// Tries of an action another caller's action keeps Busy.
 const BUSY_TRIES: u32 = 100;
 const BUSY_MS: u64 = 20;
 
 pub struct Volume {
     pub root: Handle,
+    /// The file in the root this volume keeps.
+    name: &'static str,
+    /// The most of it read back.
+    cap: u64,
     /// Action numbers, this process's own.
     actions: u64,
 }
 
 impl Volume {
     pub fn new(root: Handle) -> Self {
-        Self { root, actions: 0 }
+        Self {
+            root,
+            name: FILE,
+            cap: MAX_INDEX,
+            actions: 0,
+        }
+    }
+
+    /// The embedder's pin file in the same root ([`semindex::pinfile`]), kept
+    /// the way the index is: each write one kaifs action.
+    pub fn pin(root: Handle) -> Self {
+        Self {
+            root,
+            name: semindex::pinfile::FILE,
+            cap: semindex::pinfile::MAX_LEN as u64,
+            actions: 0,
+        }
     }
 
     /// The index file, made first when `make` and it is not there.
     fn file(&self, make: bool) -> Result<Option<Handle>, String> {
         let rights = Rights::READ | Rights::WRITE;
-        match open(self.root, FILE, How::Existing, rights)? {
-            None if make => open(self.root, FILE, How::CreateFile, rights),
+        match open(self.root, self.name, How::Existing, rights)? {
+            None if make => open(self.root, self.name, How::CreateFile, rights),
             found => Ok(found),
         }
     }
@@ -108,8 +128,16 @@ impl Store for Volume {
             return Ok(Vec::new());
         };
         let read = size(file).and_then(|len| {
-            if len > MAX_INDEX {
-                println!("search: the index file is {len} bytes, over {MAX_INDEX}; rebuilt");
+            if len > self.cap {
+                let then = if self.name == FILE {
+                    "rebuilt"
+                } else {
+                    "ignored"
+                };
+                println!(
+                    "search: {} is {len} bytes, over {}; {then}",
+                    self.name, self.cap
+                );
                 return Ok(Vec::new());
             }
             let mut bytes = alloc::vec![0; len as usize];

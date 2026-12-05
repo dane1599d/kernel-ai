@@ -105,6 +105,10 @@ pub enum SelfTest {
     /// `agent-net-wide`: a manifest's network wider than its line is refused
     /// by the supervisor and the kernel, by name.
     AgentNetWide,
+    /// `agent-pkg-install` (row P4d): an agent the image offers installs on
+    /// the card's Allow under a new badge each time; undo and remove stop it
+    /// and drop its ask, and undo of the remove brings it back.
+    AgentPkgInstall,
     /// `app-build` ("Kai builds apps"): a typed line builds an app in the
     /// background, its install card opens by itself, and an Allow installs and
     /// opens it; `app-build-deny` (`deny`): a Deny installs nothing.

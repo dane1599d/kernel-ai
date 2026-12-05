@@ -23,6 +23,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentPkgRun
             | SelfTest::AgentNetBudget
             | SelfTest::AgentNetWide
+            | SelfTest::AgentPkgInstall
             | SelfTest::AppBuild { .. }
             | SelfTest::Scripts
             | SelfTest::Act(_)
@@ -189,6 +190,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
         SelfTest::AgentPkgRun => crate::agent_pkg_run_tests::plan(),
         SelfTest::AgentNetBudget => crate::agent_net_budget_tests::plan(),
         SelfTest::AgentNetWide => crate::agent_net_budget_tests::wide_plan(),
+        SelfTest::AgentPkgInstall => crate::agent_pkg_install_tests::plan(),
         SelfTest::AppBuild { .. } => crate::app_build_tests::plan(),
         SelfTest::AppEditorBuild => crate::app_editor_build_tests::plan(),
         SelfTest::Edit | SelfTest::Manifest | SelfTest::ManifestGood => {
@@ -233,6 +235,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentPkgRun
             | SelfTest::AgentNetBudget
             | SelfTest::AgentNetWide
+            | SelfTest::AgentPkgInstall
             | SelfTest::AppBuild { .. }
             | SelfTest::AppEditorBuild
     ) {

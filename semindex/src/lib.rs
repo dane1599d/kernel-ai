@@ -16,6 +16,8 @@
 //!   a vector's cosine where the index has them, filtered by time and folder.
 //!   Keyword search with time filters is the ADR's fallback if S13-3 fails, so
 //!   it stands on its own.
+//! - [`pinfile`]: the embedder's pin kept on the `index` volume, so a restart
+//!   does not hash the model again.
 //! - [`since`]: "last week" and the like, resolved by code from the clock,
 //!   never by the model.
 //! - [`embed`]: the vector slot, a trait S13-3's embedder fills; vectors are
@@ -38,6 +40,7 @@ pub mod embed;
 pub mod format;
 pub mod half;
 pub mod index;
+pub mod pinfile;
 pub mod qwen;
 pub mod scope;
 pub mod search;

@@ -128,6 +128,8 @@ pub(super) const CASES: &[TestCase] = &[
             "fs: up; kai-data has ",
             "filecheck: boot 1 wrote notes/plan.txt and a 20 KiB file through its Dir handle",
             "files: boot 1: filecheck's step through its Dir handle passed",
+            "files: an agent's line gets the home folder to read and list only; Kai's to change",
+            "files: a Dir or File goes back to the service that minted it whatever its ceiling; routed elsewhere it does not",
             "files: ENDPOINT_MINT, the FILES ceiling and SYSTEM_STATE refuse what they must",
         ],
         server: false,

@@ -165,6 +165,10 @@ pub struct TestCase {
     /// bundle's digests recomputed, so only its signed metadata can tell (P4
     /// task 1's tamper case).
     pub tampered: Option<&'static str>,
+    /// The image's repository also offers the test agents (P4d), signed by the
+    /// same keys: only the case that installs one boots with it, so every
+    /// other case's catalogue is the apps alone.
+    pub offers_agents: bool,
     /// The package mirror the guest reaches at `pkgrepo=` (P4 task 2), signed by
     /// the image's keys, or a tampered one.
     pub mirror: Option<crate::pkgrepo::mirrors::MirrorKind>,
@@ -322,6 +326,7 @@ pub(crate) const fn case(name: &'static str, cmdline: &'static str) -> TestCase 
         store: None,
         store_bad_fnv: false,
         tampered: None,
+        offers_agents: false,
         mirror: None,
         https: None,
         online: None,

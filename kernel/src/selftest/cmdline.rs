@@ -34,6 +34,7 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=agent-pkg-run" => Some(SelfTest::AgentPkgRun),
             "test=agent-net-budget" => Some(SelfTest::AgentNetBudget),
             "test=agent-net-wide" => Some(SelfTest::AgentNetWide),
+            "test=agent-pkg-install" => Some(SelfTest::AgentPkgInstall),
             "test=app-build" => Some(SelfTest::AppBuild { deny: false }),
             "test=app-build-deny" => Some(SelfTest::AppBuild { deny: true }),
             "test=scripts" => Some(SelfTest::Scripts),
