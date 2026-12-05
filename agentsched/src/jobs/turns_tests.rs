@@ -4,7 +4,7 @@
 //! a class only; and a job that gave way to a higher class carries on.
 
 use super::*;
-use crate::{AGING_MS, Place};
+use crate::{AGING_MS, BLOCK_TOKENS, Place};
 use kept::KEEP_MS;
 use std::string::ToString;
 use std::vec::Vec;
@@ -305,4 +305,46 @@ fn of_two_slot_only_answers_the_later_give_way_goes_first() {
     assert!(jobs.slot_only(index, 2_000) && jobs.slot_only(goals, 2_000));
     assert_eq!(jobs.next_job(at(2_000)).map(|(t, _)| t), Some(goals));
     assert!(jobs.waits(maint));
+}
+
+/// S13-1's typed run (run 46796693673, the 12-02 follow-up), as llm ran it:
+/// goals' ask is picked alone, before maint's comes, so that first run owes
+/// nothing; then the person's requests stop goals' job after windows of 21,
+/// 17, 4 and 29 tokens (a carried-on answer computes no prompt again). llm
+/// keeps each answer that gave way in the pool, brings it back as it runs
+/// again (`unkeep`), and lets go what no job holds. A visit is
+/// [`BLOCK_TOKENS`] at weight 1, so goals keeps its turn for the four
+/// windows S13-1 typed (32 - 17 - 4 > 0), and maint's comes in the fifth:
+/// a bounded wait, not starvation.
+#[test]
+fn under_steady_typing_the_peer_runs_once_a_visit_is_spent() {
+    let mut jobs = Jobs::new(Config::default(), 7);
+    let goals = start(&mut jobs, GOALS, at(0));
+    assert_eq!(jobs.next_job(at(0)).map(|(t, _)| t), Some(goals));
+    let maint = start(&mut jobs, MAINT, at(5));
+    let mut now = 3_400;
+    // Its first run: the prompt's 40 and 21 tokens, picked alone.
+    jobs.gave_way(goals, now);
+    jobs.kept(goals, Place::Ram, 10 << 20, now);
+    jobs.ran(goals, 40 + 21, at(now), None);
+    jobs.let_go(now);
+    assert_eq!(
+        deficit(&jobs, GOALS),
+        BLOCK_TOKENS as i64,
+        "alone, it owes nothing"
+    );
+    let mut ran = std::vec![goals];
+    for tokens in [17u32, 4, 29, 20] {
+        // The person's request, then the window.
+        now += 1_800;
+        let (ticket, _) = jobs.next_job(at(now)).expect("both wait");
+        ran.push(ticket);
+        jobs.unkeep(ticket);
+        now += 3_500;
+        jobs.gave_way(ticket, now);
+        jobs.kept(ticket, Place::Ram, 10 << 20, now);
+        jobs.ran(ticket, tokens, at(now), None);
+        jobs.let_go(now);
+    }
+    assert_eq!(ran, [goals, goals, goals, goals, maint]);
 }
