@@ -20,6 +20,17 @@ use semindex::{Embedder, Header, Index, Query, Record, Refused, Scope};
 /// Most files in one batch: each batch is one kaifs transaction, and a crash loses
 /// at most one.
 pub const BATCH_FILES: usize = 16;
+/// Most bytes of file text one batch is built from. A batch holds each file's
+/// records in memory (about 18 times its text: a term is a string of its own),
+/// and the files are bounded by count and frames, not bytes: 16 files of
+/// [`semindex::index::MAX_FILE`] were a gigabyte. A file larger than this is a
+/// batch of its own.
+pub const BATCH_TEXT: u64 = 4 << 20;
+/// Bytes at which writing the index anew closes a batch and starts the next.
+pub const REWRITE_BATCH: usize = 256 << 10;
+/// Most files whose refusal for want of room is remembered: past it they are
+/// forgotten, and each is read again to find out.
+pub const MAX_REFUSED: usize = 4096;
 /// How many hits a query checks through the caller's `Dir` for each result
 /// its limit takes, before it stops and says some were not checked: a long
 /// stale tail is not walked.
@@ -80,6 +91,16 @@ pub struct Search<F, S, M> {
     pub(crate) cap_slack: usize,
     /// When a cut listing last had the whole home folder reconciled.
     pub(crate) cut_reconciled: Option<u64>,
+    /// The last walk left new files out of the index for want of room under
+    /// [`MAX_INDEX`] ([`Search::full`]).
+    full: bool,
+    /// New files refused for want of room, by object: the change that was read
+    /// and the bytes its records would take. Not read again until the room is
+    /// as large as that, or the file has changed ([`MAX_REFUSED`]).
+    pub(crate) refused: BTreeMap<u64, (u64, usize)>,
+    /// The walk that found the index full has said so, and it has not been
+    /// less than full since.
+    said_full: bool,
 }
 
 impl<F: Files, S: Store, M: Models> Search<F, S, M> {
@@ -106,6 +127,9 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             read_cap: MAX_INDEX,
             cap_slack: CAP_SLACK,
             cut_reconciled: None,
+            full: false,
+            refused: BTreeMap::new(),
+            said_full: false,
         };
         let opened = search.load()?;
         Ok((search, opened))
@@ -113,6 +137,21 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
 
     pub fn index(&self) -> &Index {
         &self.index
+    }
+
+    /// Whether the last walk left new files out for want of room: the index is
+    /// as large as it may be, and some files are not searchable.
+    pub fn full(&self) -> bool {
+        self.full
+    }
+
+    /// Whether `add` more bytes in the file would stay under [`MAX_INDEX`] with
+    /// [`CAP_SLACK`] to spare, `pending` bytes of a batch not yet appended
+    /// counted. A file larger than the cap is then never read back whole, and the
+    /// index in memory (about three times its file) stays bounded.
+    pub(crate) fn room_for(&self, pending: usize, add: usize) -> bool {
+        let limit = self.read_cap.saturating_sub(self.cap_slack);
+        self.stored.saturating_add(pending).saturating_add(add) <= limit
     }
 
     pub fn store(&self) -> &S {
@@ -249,17 +288,37 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     /// Writes the index file anew from the entries it holds, closed at
     /// `generation`: the one way its mark goes back, after `fs` fell back to an
     /// earlier commit. Nothing is read or embedded again.
-    fn rewrite(&mut self, generation: u64) -> Result<(), String> {
+    pub(crate) fn rewrite(&mut self, generation: u64) -> Result<(), String> {
         let why = |why: Refused| String::from(why.why());
         let mut bytes = semindex::fresh(&self.index.header).map_err(why)?;
+        // About the size of the file it replaces, reserved once: growing it
+        // would hold the old buffer and the new together.
+        bytes.reserve(
+            self.stored
+                .min(self.read_cap.saturating_add(self.cap_slack)),
+        );
+        // Each record is cloned as it is written, and a batch closes at
+        // [`REWRITE_BATCH`] bytes: what is held beside the new file is one batch,
+        // not the index again.
         let mut batch = semindex::Batch::new();
         for entry in self.index.files() {
-            let records = entry_records(entry, &entry.path);
-            if batch.len() + records.len() >= MAX_BATCH {
-                bytes.extend(core::mem::take(&mut batch).commit(generation));
-            }
-            for record in &records {
-                batch.push(record).map_err(why)?;
+            let object = entry.object;
+            let file = Record::File {
+                object,
+                path: entry.path.clone(),
+                generation: entry.generation,
+                modified_ns: entry.modified_ns,
+                length: entry.length,
+            };
+            let chunks = entry.chunks.iter().map(|chunk| Record::Chunk {
+                object,
+                chunk: chunk.clone(),
+            });
+            for record in core::iter::once(file).chain(chunks) {
+                if batch.len() + 1 >= MAX_BATCH || batch.size() >= REWRITE_BATCH {
+                    bytes.extend(core::mem::take(&mut batch).commit(generation));
+                }
+                batch.push(&record).map_err(why)?;
             }
         }
         bytes.extend(batch.commit(generation));
@@ -370,8 +429,12 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                 },
             ),
         };
+        let full = match self.full {
+            true => "; the index is full and some files are not searchable",
+            false => "",
+        };
         format!(
-            "ok {how} files {} chunks {} generation {} model {model}",
+            "ok {how} files {} chunks {} generation {} model {model}{full}",
             self.index.files().count(),
             self.index.chunks(),
             self.index.generation

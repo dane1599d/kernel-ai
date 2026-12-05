@@ -176,3 +176,32 @@ fn re_saves_across_restarts_never_pass_the_read_cap() {
         }
     }
 }
+
+/// An index written anew goes out in batches of a few hundred KiB, a file's
+/// records spread over them, and reads back the same.
+#[test]
+fn an_index_written_anew_in_several_batches_reads_back_whole() {
+    let mut home = Home::default();
+    for n in 0..8 {
+        let words: Vec<String> = (0..12_000).map(|k| format!("w{n}x{k}")).collect();
+        home.write(&format!("/home/user/f{n}.txt"), &words.join(" "));
+    }
+    let (mut search, _) = open(home, Disk::default(), Model::keyword());
+    search.walk(0).unwrap();
+    let before = search.index().chunks();
+    let replaced = search.store().replaces;
+    search.rewrite(search.index().generation).unwrap();
+    let disk = search.store().clone();
+    assert_eq!(disk.replaces, replaced + 1);
+    assert!(
+        disk.bytes.len() > 3 * crate::REWRITE_BATCH,
+        "{} bytes: not several batches",
+        disk.bytes.len()
+    );
+    let home = core::mem::take(search.files_mut());
+    let (again, opened) = open(home, disk, Model::keyword());
+    assert_eq!(opened, crate::Opened::Read { torn: false });
+    assert_eq!(again.index().files().count(), 8);
+    assert_eq!(again.index().chunks(), before);
+    assert_eq!(again.index().generation, search.index().generation);
+}

@@ -42,6 +42,9 @@ pub struct Home {
     /// Folders the home folder's listing did not reach (past its limit): their
     /// rows have no path, and the answer says it was cut.
     pub unlisted: Vec<String>,
+    /// Files the listing says are 1 byte, whatever they are when read: a file
+    /// that grew after it was listed.
+    pub listed_small: Vec<String>,
 }
 
 const HOME: &str = "/home/user";
@@ -60,6 +63,7 @@ impl Default for Home {
             fail_always: Vec::new(),
             fallbacks: 0,
             unlisted: Vec::new(),
+            listed_small: Vec::new(),
         }
     }
 }
@@ -204,7 +208,15 @@ impl Home {
             .iter()
             .filter(|(path, (_, _, changed))| keep(path, *changed))
             .map(|(path, (object, bytes, changed))| Changed {
-                stat: stat(fsproto::Kind::File, *object, bytes.len() as u64, *changed),
+                stat: stat(
+                    fsproto::Kind::File,
+                    *object,
+                    match self.listed_small.contains(path) {
+                        true => 1,
+                        false => bytes.len() as u64,
+                    },
+                    *changed,
+                ),
                 path: Some(path.clone()),
             })
             .collect()
