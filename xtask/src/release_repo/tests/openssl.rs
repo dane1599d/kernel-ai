@@ -149,17 +149,13 @@ fn the_script_shows_every_key_before_a_passphrase() {
     let quoted = |text: &str| serde_json::to_string(text).unwrap();
     for model in models::catalog().unwrap() {
         let line = format!(
-            "models.canon signs {}, sha256 {}, length {}, name {}, licence {}, source {}, kind {}\n",
+            "models.canon signs {}, sha256 {}, length {}, name {}, licence {}, source {}\n",
             model.target(),
             model.sha256,
             model.length,
             quoted(&model.name),
             quoted(&model.licence),
-            quoted(&model.source),
-            match model.embedder {
-                true => quoted(kaipkg::models::EMBEDDER),
-                false => String::from("none"),
-            }
+            quoted(&model.source)
         );
         assert!(shown.contains(&line), "{line} in {shown}");
     }
