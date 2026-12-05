@@ -65,6 +65,12 @@ impl FakeHost {
         if let Some(why) = self.fs_fail.borrow_mut().take() {
             return Err(why);
         }
+        if self.one_action.get()
+            && self.open_txn.get().is_none()
+            && let Some(refused) = self.reissued_number()
+        {
+            return refused;
+        }
         let before = self.files.borrow().clone();
         let mut files = before.clone();
         match change {

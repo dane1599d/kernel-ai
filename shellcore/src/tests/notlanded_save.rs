@@ -108,3 +108,72 @@ fn a_typed_line_whose_commit_got_no_answer_is_not_told_done() {
     assert!(!reply.ok, "{}", reply.text);
     assert!(reply.text.contains("may not have landed"), "{}", reply.text);
 }
+
+/// A Commit that got no answer and was really dropped: `fs` hands its number
+/// to the next commit, which in the real shell is the log's own write (a
+/// log-only action shares the counter), not the next save. The log's own commit
+/// is where it is found, and the earlier entry is told so, with the reason.
+#[test]
+fn a_dropped_commit_with_no_answer_is_found_when_the_logs_own_write_takes_its_number() {
+    let host = FakeHost::new();
+    host.files
+        .borrow_mut()
+        .insert("a.txt".into(), "old a\n".into());
+    host.files
+        .borrow_mut()
+        .insert("b.txt".into(), "old b\n".into());
+    let mut shell = shell(&host);
+    host.one_action.set(true);
+    host.commit_unknown.set(true);
+    host.unknown_dropped.set(true);
+    let first = shell.door_write(DOOR_APP, "/home/user/a.txt", b"new a\n", false, true);
+    let why = first.unwrap_err();
+    assert!(why.contains("did not land"), "{why}");
+    let first_id = shell.log.last_id();
+    let entry = shell.log.get(first_id).unwrap();
+    assert!(entry.changes.is_empty(), "{entry:?}");
+    assert!(
+        entry.outcome.contains("handed its number out again"),
+        "{}",
+        entry.outcome
+    );
+    assert!(
+        !entry.outcome.contains("dropped the action"),
+        "{}",
+        entry.outcome
+    );
+    assert_eq!(host.files.borrow()["a.txt"], "old a\n");
+    // The next save is its own, under a number of its own.
+    shell
+        .door_write(DOOR_APP, "/home/user/b.txt", b"new b\n", false, true)
+        .unwrap();
+    let txns: alloc::vec::Vec<u64> = shell
+        .log
+        .entries()
+        .flat_map(|e| &e.changes)
+        .filter_map(|c| match c.inverse {
+            Some(crate::undo::Inverse::Fs { txn }) => Some(txn),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(txns.len(), 1, "{txns:?}");
+}
+
+/// The same no answer when the Commit did land: the next action has the next
+/// number, nothing is lost, and the first entry keeps its change.
+#[test]
+fn a_commit_with_no_answer_that_landed_leaves_the_next_save_alone() {
+    let host = FakeHost::new();
+    host.files
+        .borrow_mut()
+        .insert("a.txt".into(), "old a\n".into());
+    let mut shell = shell(&host);
+    host.one_action.set(true);
+    host.commit_unknown.set(true);
+    let first = shell.door_write(DOOR_APP, "/home/user/a.txt", b"new a\n", false, true);
+    assert!(first.unwrap_err().contains("may not have been saved"));
+    shell
+        .door_write(DOOR_APP, "/home/user/a.txt", b"newer a\n", false, true)
+        .unwrap();
+    assert_eq!(host.files.borrow()["a.txt"], "newer a\n");
+}

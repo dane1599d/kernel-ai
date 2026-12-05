@@ -158,6 +158,13 @@ impl Shell {
         }
     }
 
+    /// Writes the log even when it is as it was on the disk, so a loss the host
+    /// holds for the next log write ([`LogFailed::NotLanded`]) is told now.
+    pub(crate) fn settle_log(&mut self) {
+        self.saved_log = None;
+        self.save_log();
+    }
+
     /// [`Shell::save_log`], saying whether the log is on disk: a send goes
     /// only after its `sending` is.
     pub(crate) fn write_log(&mut self) -> Result<(), String> {

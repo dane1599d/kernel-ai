@@ -31,18 +31,54 @@ impl FakeHost {
 
     /// As `Files` when `fs` took the open action's Commit and said nothing
     /// ([`FakeHost::commit_unknown`]): the changes stand, as far as anyone
-    /// knows, and the shell cannot tell whether they landed.
+    /// knows, and the shell cannot tell whether they landed. With no action
+    /// open, the next log write gets that no answer all the same.
     pub(super) fn unanswered_commit(&self) -> Option<Result<(), crate::LogFailed>> {
         if !self.commit_unknown.get() {
             return None;
         }
-        let open = self.open_txn.take()?;
+        let open = self.open_txn.take();
         self.commit_unknown.set(false);
-        self.with_ledger(|l| l.take_for_commit());
+        if let Some(open) = open {
+            self.with_ledger(|l| l.take_for_commit());
+            self.with_ledger(|l| l.commit_unknown(open as u64 + 1));
+            if self.unknown_dropped.get() {
+                // It never landed: its changes and number are gone.
+                let (before, _) = self.txns.borrow_mut().remove(open);
+                *self.files.borrow_mut() = before;
+            }
+        }
         Some(crate::ledger::after_commit(
-            open as u64 + 1,
+            open.map_or(0, |open| open as u64 + 1),
             crate::ledger::CommitAnswer::Unknown(String::from("no reply")),
         ))
+    }
+
+    /// As `Files::begin`: an action begun as the number of a Commit that got no
+    /// answer, which `fs` dropped, is refused.
+    pub(super) fn reissued_number(&self) -> Option<Result<u64, String>> {
+        let next = self.txns.borrow().len() as u64 + 1;
+        let mut ledger = self.ledger.get();
+        let reissued = ledger.reissued(next);
+        self.ledger.set(ledger);
+        reissued.then(|| Err(format!("Dropped: {next} was handed out again")))
+    }
+
+    /// As `State::write`: a log written with no action of the line's open is one of
+    /// its own, and its Commit takes a number from the counter the files'
+    /// changes share, which the shell's ledger hears.
+    pub(super) fn log_only_commit(&self) {
+        // Only while a Commit with no answer is unsettled: the fake's other tests
+        // count transactions, and a log write takes one only in the real shell.
+        if !self.ledger.get().unsure() || self.open_txn.get().is_some() {
+            return;
+        }
+        let files = self.files.borrow().clone();
+        let mut txns = self.txns.borrow_mut();
+        txns.push((files.clone(), files));
+        let number = txns.len() as u64;
+        drop(txns);
+        self.with_ledger(|l| l.committed(number));
     }
 
     /// As `Files::undo`: a number the line lost restores nothing, and a

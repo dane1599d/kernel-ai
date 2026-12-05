@@ -101,6 +101,9 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let committed = signed.is_some();
     let repository = repository(signed, test, &packages)?;
     let modules = image::modules::image_modules(Image::Release { committed }, modules, repository)?;
+    // Again on the image as made: the repository's targets are in it now, so
+    // a test agent's offer among them is refused too (r252).
+    components::check_no_test_only(&modules)?;
     // No extra TLS root ships: a file in `netroots/` would be trusted for
     // every host by fetch and the model download, which have TLS alone
     // (K's review of #753).

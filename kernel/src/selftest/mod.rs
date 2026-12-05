@@ -99,6 +99,10 @@ pub enum SelfTest {
     /// roster badge, and its effect outside its manifest is refused at the
     /// one door.
     AgentPkgRun,
+    /// `agent-pkg-install` (row P4d): an agent the image offers installs on
+    /// the card's Allow under a new badge each time; undo and remove stop it
+    /// and drop its ask, and undo of the remove brings it back.
+    AgentPkgInstall,
     /// `app-build` ("Kai builds apps"): a typed line builds an app in the
     /// background, its install card opens by itself, and an Allow installs and
     /// opens it; `app-build-deny` (`deny`): a Deny installs nothing.

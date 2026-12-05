@@ -6,19 +6,26 @@
 //!
 //! The index embeds only once the file there was hashed whole and is the
 //! pinned one, and admission has room for it: until then it stays keyword
-//! only, as with no file at all. Each version of the file (its object and
-//! the generation that last changed it) is hashed once and probed for room
-//! once.
+//! only, as with no file at all. The rules (admission before the hash, the
+//! hash a slice a turn bound to one version, the pin kept on the `index`
+//! volume, what a failure gives back) are `searchcore::pinning`'s, tested on
+//! the host; this file is the OS behind them. The pin file is a hint: the model
+//! is made from the bytes hashed again as mapped.
 
 use crate::lease::Llm;
+use crate::store::Volume;
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
-use core::cell::Cell;
+use alloc::vec::Vec;
+use core::cell::{Cell, RefCell};
 use fsproto::{Reply, Request};
 use kabi::handle::{Handle, Rights};
 use quant::Tier;
-use searchcore::{Leased, Models};
+use searchcore::pinning::{Pinning, Source};
+use searchcore::{Leased, Models, Store};
+use semindex::pinfile::Version;
 use semindex::qwen::{self, DIMS, NAME, Qwen3Embedder};
 use semindex::{EmbedError, Embedder, EmbedderId};
 use user::kaifs::{ask, open, read_at};
@@ -29,119 +36,149 @@ pub const FILE: &str = "qwen3-embedding-0.6b.gguf";
 /// The context a text is embedded in: a chunk's 400 tokens, with room.
 const CONTEXT: usize = 1024;
 const PAGE: u64 = 4096;
-/// Bytes read at a time while the file is hashed.
-const HASH_STEP: usize = 64 << 10;
-/// How long a version admission had no room for waits before it is asked
-/// again.
-const NO_ROOM_NS: u64 = 5 * 60 * 1_000_000_000;
 
-/// One version of the embedder's file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Version {
-    object: u64,
-    changed: u64,
-    size: u64,
-}
-
+/// The OS behind [`Pinning`]: `/embedder`'s `Dir`, the pin file on the `index`
+/// volume, and the line's page quota.
 #[derive(Default)]
-pub struct Embedders {
-    /// `/embedder`'s `Dir`, if the line has one.
-    pub dir: Option<Handle>,
-    /// The version hashed whole and found to be the pinned one.
-    pinned: Cell<Option<Version>>,
-    /// The last version hashed, pinned or not: none is hashed twice.
-    hashed: Option<Version>,
-    /// The version admission had no room for, and when.
-    no_room: Cell<Option<(Version, u64)>>,
-    /// The room admission gave, kept for the load that follows.
-    room: Cell<Option<Region>>,
+struct Os {
+    dir: Option<Handle>,
+    pin_file: Option<Volume>,
+    /// The file open for the hash.
+    file: Option<Handle>,
 }
 
-impl Embedders {
-    pub fn new(dir: Option<Handle>) -> Self {
-        Self {
-            dir,
-            ..Self::default()
-        }
+impl Drop for Os {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Source for Os {
+    type Region = Region;
+
+    fn now_ns(&self) -> u64 {
+        sys::time_ns()
     }
 
-    /// The file's version, `None` when there is none, or `Err` when `fs` could
-    /// not say: the caller then changes nothing.
-    pub fn present(&self) -> Result<Option<Version>, String> {
+    fn stat(&mut self) -> Result<Option<Version>, String> {
         let Some(dir) = self.dir else {
             return Ok(None);
         };
         let Some(file) = open(dir, FILE, fsproto::How::Existing, Rights::READ)? else {
             return Ok(None);
         };
-        let stat = ask(file, Request::Stat);
+        let stat = stat(file);
         let _ = sys::handle_close(file);
-        match stat? {
-            (Reply::Stat(stat), _) => Ok((stat.size > 0).then_some(Version {
-                object: stat.object,
-                changed: stat.changed,
-                size: stat.size,
-            })),
-            other => Err(format!("the embedder's stat: {other:?}")),
-        }
+        let version = version_of(&stat?);
+        Ok((version.size > 0).then_some(version))
     }
 
-    /// Whether the index should embed with `version`: it is hashed (once) and
-    /// is the pinned file, and admission has room for it. An index that embeds
-    /// with it already keeps it, with no room asked for.
-    pub fn usable(&mut self, version: Version, embeds: bool) -> bool {
-        if embeds && self.pinned.get() == Some(version) {
-            return true;
-        }
-        if self.hashed != Some(version) {
-            self.hashed = Some(version);
-            match self.hash(version) {
-                Ok(true) => self.pinned.set(Some(version)),
-                Ok(false) => {
-                    println!("search: /embedder/{FILE} is not the pinned file; keyword only")
-                }
-                Err(why) => {
-                    // Tried again at the next look.
-                    self.hashed = None;
-                    println!("search: /embedder/{FILE} could not be hashed: {why}");
-                }
-            }
-        }
-        self.pinned.get() == Some(version) && self.room()
-    }
-
-    /// Whether the file's SHA-256 is the pin, read [`HASH_STEP`] at a time.
-    fn hash(&self, version: Version) -> Result<bool, String> {
-        use sha2::{Digest as _, Sha256};
+    fn open(&mut self) -> Result<Version, String> {
+        self.close();
         let dir = self.dir.ok_or("no /embedder")?;
         let file = open(dir, FILE, fsproto::How::Existing, Rights::READ)?
             .ok_or("the embedder's file is gone")?;
-        let mut hash = Sha256::new();
-        let mut buf = alloc::vec![0u8; HASH_STEP];
-        let mut at = 0;
-        let read = loop {
-            if at >= version.size {
-                break Ok(());
-            }
-            match read_at(file, at, &mut buf) {
-                Ok(0) => break Err(String::from("the file was cut short")),
-                Ok(got) => {
-                    let got = got.min((version.size - at) as usize);
-                    hash.update(&buf[..got]);
-                    at += got as u64;
-                }
-                Err(why) => break Err(why),
-            }
-        };
-        let _ = sys::handle_close(file);
-        read?;
-        Ok(hash.finalize().as_slice() == qwen::SHA256.as_slice())
+        self.file = Some(file);
+        Ok(version_of(&stat(file)?))
     }
 
-    /// The current file, if it is the version hashed and pinned.
-    fn pinned_now(&self) -> Option<Version> {
-        let now = self.present().ok()??;
-        (self.pinned.get() == Some(now)).then_some(now)
+    fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, String> {
+        read_at(self.file.ok_or("no file open")?, at, buf)
+    }
+
+    fn stat_open(&mut self) -> Result<Version, String> {
+        Ok(version_of(&stat(self.file.ok_or("no file open")?)?))
+    }
+
+    fn close(&mut self) {
+        if let Some(file) = self.file.take() {
+            let _ = sys::handle_close(file);
+        }
+    }
+
+    fn reserve(&mut self, bytes: u64) -> Result<Region, String> {
+        Region::reserve(bytes)
+    }
+
+    fn read_pin(&mut self) -> Vec<u8> {
+        self.pin_file
+            .as_mut()
+            .and_then(|pin| pin.load().ok())
+            .unwrap_or_default()
+    }
+
+    fn write_pin(&mut self, text: &[u8]) -> Result<(), String> {
+        match self.pin_file.as_mut() {
+            Some(pin) => pin.replace(text),
+            None => Ok(()),
+        }
+    }
+
+    fn say(&mut self, line: &str) {
+        println!("search: {line}");
+    }
+}
+
+pub struct Embedders {
+    pin: RefCell<Pinning<Os>>,
+}
+
+impl Default for Embedders {
+    fn default() -> Self {
+        Self::of(Os::default())
+    }
+}
+
+impl Embedders {
+    fn of(os: Os) -> Self {
+        Self {
+            pin: RefCell::new(Pinning::new(os, qwen::SHA256)),
+        }
+    }
+
+    /// The embedder in `dir`, with the pin file `index`'s volume holds: a file
+    /// there that is the version the pin names is the pinned one with no hash,
+    /// so the index opens as it was made. The model is still checked whole as
+    /// it is mapped.
+    pub fn new(dir: Option<Handle>, index: Handle) -> Self {
+        Self::of(Os {
+            dir,
+            pin_file: Some(Volume::pin(index)),
+            file: None,
+        })
+    }
+
+    /// The file's version, `None` when there is none, or `Err` when `fs` could
+    /// not say: the caller then changes nothing.
+    pub fn present(&self) -> Result<Option<Version>, String> {
+        self.pin.borrow_mut().present()
+    }
+
+    /// Whether the hash of the file is under way.
+    pub fn hashing(&self) -> bool {
+        self.pin.borrow().hashing()
+    }
+
+    /// See [`Pinning::usable`].
+    pub fn usable(&mut self, version: Version, embeds: bool) -> Option<bool> {
+        self.pin.get_mut().usable(version, embeds)
+    }
+}
+
+/// `file`'s stat.
+fn stat(file: Handle) -> Result<fsproto::Stat, String> {
+    match ask(file, Request::Stat)? {
+        (Reply::Stat(stat), _) => Ok(stat),
+        other => Err(format!("the embedder's stat: {other:?}")),
+    }
+}
+
+fn version_of(stat: &fsproto::Stat) -> Version {
+    Version {
+        object: stat.object,
+        changed: stat.changed,
+        mtime: stat.mtime,
+        size: stat.size,
     }
 }
 
@@ -149,87 +186,96 @@ impl Models for Embedders {
     /// The pinned embedder's, once the file there was hashed and found to be
     /// it: what the index's vectors are to come from.
     fn id(&self) -> Option<EmbedderId> {
-        self.pinned_now().map(|_| EmbedderId {
+        self.pin.borrow_mut().pinned_now().map(|_| EmbedderId {
             name: String::from(NAME),
             sha256: qwen::SHA256,
             dims: DIMS,
         })
     }
 
-    /// Admission's answer: a reservation of the file's size committed, and
-    /// kept for the load. A refusal is asked again only after [`NO_ROOM_NS`].
+    /// Admission's answer for the pinned file now there.
     fn room(&self) -> bool {
-        let Some(version) = self.pinned_now() else {
-            return false;
-        };
-        let now = sys::time_ns();
-        if let Some((refused, at)) = self.no_room.get()
-            && refused == version
-            && now.saturating_sub(at) < NO_ROOM_NS
-        {
-            return false;
-        }
-        if let Some(region) = self.room.take() {
-            let fits = region.len >= version.size;
-            self.room.set(Some(region));
-            if fits {
-                return true;
-            }
-            drop(self.room.take());
-        }
-        match Region::reserve(version.size) {
-            Ok(region) => {
-                self.room.set(Some(region));
-                true
-            }
-            Err(why) => {
-                println!("search: {why}; keyword only for now");
-                self.no_room.set(Some((version, now)));
-                false
-            }
-        }
+        self.pin.borrow_mut().room()
     }
 
     fn load(&mut self) -> Result<Box<dyn Embedder>, String> {
-        let version = self
+        let pin = self.pin.get_mut();
+        let version = pin
             .pinned_now()
             .ok_or("the embedder's file is not the one hashed")?;
         let size = version.size;
-        let dir = self.dir.ok_or("no /embedder")?;
-        let region = match self.room.take() {
-            Some(region) if region.len >= size => region,
-            _ => Region::reserve(size)?,
+        let mapped = pin.mapped.clone();
+        let region = match pin.take_room(version) {
+            Some(region) => region,
+            None => Region::reserve(size)?,
         };
-        let file = open(dir, FILE, fsproto::How::Existing, Rights::READ)?
-            .ok_or("the embedder's file is gone")?;
+        let loaded = Self::map(pin.source(), region, size);
+        match loaded {
+            Ok((leased, region)) => {
+                mapped.set(true);
+                Ok(Box::new(Mapped {
+                    leased,
+                    _region: region,
+                    mapped,
+                }))
+            }
+            Err((why, refused)) => {
+                // The pinned file did not hold up: it is not the pin now, and a
+                // restart does not begin from it.
+                if refused {
+                    pin.refused(version);
+                }
+                Err(why)
+            }
+        }
+    }
+}
+
+impl Embedders {
+    /// Reads the file into `region` and makes the model from it, hashed again
+    /// as mapped. `Err`'s flag says the file itself was refused (short or not the
+    /// pin), as opposed to the model failing to run.
+    fn map(
+        os: &mut Os,
+        region: Region,
+        size: u64,
+    ) -> Result<(Leased<'static, Llm>, Region), (String, bool)> {
+        let dir = os
+            .dir
+            .ok_or_else(|| (String::from("no /embedder"), false))?;
+        let file = open(dir, FILE, fsproto::How::Existing, Rights::READ)
+            .map_err(|e| (e, false))?
+            .ok_or_else(|| (String::from("the embedder's file is gone"), false))?;
         // SAFETY: the region is committed read-write for `size` bytes and lives
         // until `Mapped` drops it, after everything that borrows it.
         let bytes: &'static mut [u8] =
             unsafe { core::slice::from_raw_parts_mut(region.at as *mut u8, size as usize) };
         let read = read_at(file, 0, bytes);
         let _ = sys::handle_close(file);
-        if read? != bytes.len() {
-            return Err(String::from("the embedder's file was cut short"));
+        // A bad block in the file comes back as an error, not as wrong bytes: the
+        // file is refused as much as one that does not check.
+        if read.map_err(|e| (e, true))? != bytes.len() {
+            return Err((String::from("the embedder's file was cut short"), true));
         }
         let bytes: &'static [u8] = bytes;
         // Hashed again as mapped: the model and its tokenizer are made from
         // the checked bytes alone.
-        let checked = qwen::checked(bytes, &mut || {})
-            .map_err(|why| format!("the embedder's file is not the pinned one: {why:?}"))?;
+        let checked = qwen::checked(bytes, &mut || {}).map_err(|why| {
+            (
+                format!("the embedder's file is not the pinned one: {why:?}"),
+                true,
+            )
+        })?;
         let inner = Qwen3Embedder::new(&checked, Tier::best(), CONTEXT, DIMS)
-            .map_err(|e| format!("the embedder cannot run: {e:?}"))?;
-        let leased = Leased::new(inner, Llm::new()).map_err(|e| format!("{e:?}"))?;
-        Ok(Box::new(Mapped {
-            leased,
-            _region: region,
-        }))
+            .map_err(|e| (format!("the embedder cannot run: {e:?}"), false))?;
+        let leased = Leased::new(inner, Llm::new()).map_err(|e| (format!("{e:?}"), false))?;
+        Ok((leased, region))
     }
 }
 
 /// Memory reserved and committed for the model, given back when dropped.
 struct Region {
     at: u64,
-    len: u64,
 }
 
 impl Region {
@@ -242,7 +288,7 @@ impl Region {
                 "admission refused the embedder's {len} bytes: {e:?}"
             ));
         }
-        Ok(Self { at, len })
+        Ok(Self { at })
     }
 }
 
@@ -257,6 +303,14 @@ impl Drop for Region {
 struct Mapped {
     leased: Leased<'static, Llm>,
     _region: Region,
+    /// Said false when the model is unmapped, so admission is asked again.
+    mapped: Rc<Cell<bool>>,
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        self.mapped.set(false);
+    }
 }
 
 impl Embedder for Mapped {

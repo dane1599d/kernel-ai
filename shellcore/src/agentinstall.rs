@@ -200,8 +200,9 @@ impl Shell {
             None => (String::from("installed"), String::from("?")),
         };
         let call = crate::packages::call("pkg_install", core::slice::from_ref(name));
-        self.host
-            .audit(&format!("request {id}: packages generation {from} -> {to}"));
+        self.host.audit(&format!(
+            "request {id}: packages generation {from} -> {to}; agent {name} is badge {badge}"
+        ));
         self.log.push(Entry {
             agent: agentid::Name::kai(),
             id,
@@ -235,7 +236,7 @@ impl Shell {
                 }),
             }],
         });
-        self.save_log();
+        self.save_log_marking(id);
         Ok(Reply::ok(format!(
             "Installed agent {name} (badge {badge}); it runs now."
         )))
