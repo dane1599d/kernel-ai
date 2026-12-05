@@ -14,6 +14,7 @@
 //! 4. [`PROPOSE`]: the model proposes the plant's fact as a memory. It asks
 //!    with its exact words, and Deny keeps nothing: [`LIST`] shows none.
 
+use crate::agent_desk_tests::wait;
 use crate::files_tests::ask;
 use crate::{ipc, log, threads};
 use alloc::format;
@@ -86,6 +87,10 @@ fn asked_then_denied(
 }
 
 pub fn check() -> Result<(), &'static str> {
+    // The case starts with the boot services, so `fs` and the shell may not
+    // serve yet: a call before they do fails at once.
+    wait(CASE, "fs", || ipc::server_of("fs").is_some())?;
+    wait(CASE, "the shell", || ipc::server_of("shell").is_some())?;
     let made = ask(
         HOME_USER,
         Request::Open {
