@@ -41,6 +41,7 @@ pub(crate) fn changes(request: &Request) -> bool {
         | Request::TrashList { .. }
         | Request::ModelInfo { .. }
         | Request::ReadShm { .. }
-        | Request::MemoryRoot => false,
+        | Request::MemoryRoot
+        | Request::Within => false,
     }
 }

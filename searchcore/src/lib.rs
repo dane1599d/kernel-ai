@@ -10,7 +10,8 @@
 //! - [`Models`]: the embedding model, which takes 639 MB while it is mapped: whether
 //!   there is room for it, and mapping it.
 //! - [`Access`]: the caller's own `Dir`, asked about each result's path before the
-//!   result is returned.
+//!   result is returned ([`access::Rooted`]; each hit checked again through the
+//!   `Dir` itself with [`access::recheck`]).
 //!
 //! What [`Search`] does with them:
 //!
@@ -53,6 +54,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod access;
 pub mod leased;
 pub mod pinning;
 mod search;
@@ -146,7 +148,17 @@ pub trait Models {
     fn load(&mut self) -> Result<Box<dyn Embedder>, String>;
 }
 
-/// The caller's own `Dir`: whether it may read `path`.
+/// The caller's own `Dir`.
 pub trait Access {
+    /// Whether it may read `path`: the cheap filter every file in the index
+    /// passes before ranking, by path alone.
     fn may_read(&mut self, path: &str) -> bool;
+    /// Whether it reaches the file at `path` as object `object`, the one the
+    /// index holds there, now: asked of each hit, best first, while the limit
+    /// fills, so a stale row (its file moved, or another made in its place)
+    /// is never returned.
+    fn reaches(&mut self, path: &str, object: u64) -> bool;
+    /// `path` as the caller sees it, relative to its `Dir`; `None` for one it
+    /// cannot (which [`Access::may_read`] keeps out of every result).
+    fn shown<'a>(&self, path: &'a str) -> Option<&'a str>;
 }

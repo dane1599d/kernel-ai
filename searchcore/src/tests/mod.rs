@@ -2,6 +2,7 @@
 //! an index file that a crash can tear, a model that counts its mappings, and a
 //! caller's `Dir` that reads only some folders.
 
+mod access;
 mod compact;
 mod leased;
 mod moves;
@@ -111,6 +112,14 @@ impl Home {
         if self.files.remove(path).is_some() {
             self.touch(parent(path));
         }
+    }
+
+    /// Each file's path and object now, as `fs` would open it.
+    pub fn objects(&self) -> BTreeMap<String, u64> {
+        self.files
+            .iter()
+            .map(|(path, (object, ..))| (path.clone(), *object))
+            .collect()
     }
 
     /// Moves file `from` to `to`, keeping its object, as a rename does.
@@ -434,6 +443,17 @@ impl Access for Dir {
             .iter()
             .any(|folder| semindex::scope::within(path, folder))
     }
+
+    // Every file it may read it reaches as indexed: the checks after ranking
+    // are `tests::access`'s.
+    fn reaches(&mut self, path: &str, _: u64) -> bool {
+        self.may_read(path)
+    }
+
+    // Rooted at the home folder, whatever folders it reads.
+    fn shown<'a>(&self, path: &'a str) -> Option<&'a str> {
+        path.strip_prefix("/home/user/")
+    }
 }
 
 pub fn everything() -> Dir {
@@ -449,9 +469,13 @@ pub fn open(home: Home, disk: Disk, model: Model) -> (Service, crate::Opened) {
 /// The paths a reply names, best first.
 pub fn paths(reply: &str) -> Vec<String> {
     match crate::text::Reply::parse(reply) {
-        Some(crate::text::Reply::Hits(hits) | crate::text::Reply::Keyword(hits)) => {
-            hits.into_iter().map(|hit| hit.path).collect()
-        }
+        Some(found) if found.hits().is_some() => found
+            .hits()
+            .unwrap()
+            .iter()
+            // As absolute paths: these tests' `Dir`s are rooted at home.
+            .map(|hit| format!("/home/user/{}", hit.path))
+            .collect(),
         other => panic!("{reply:?} read as {other:?}"),
     }
 }
