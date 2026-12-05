@@ -108,6 +108,7 @@ members = [
     "vmx",
     "wasihost",
     "wasmhost",
+    "webnet",
     "xhci",
     "xtask",
 ]
@@ -214,6 +215,7 @@ default-members = [
     "vmx",
     "wasihost",
     "wasmhost",
+    "webnet",
     "xhci",
     "xtask",
 ]
