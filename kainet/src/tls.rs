@@ -16,6 +16,11 @@ use rustls::unbuffered::{
 /// TLS's largest records (2^14 bytes of plaintext and 256 of overhead).
 pub const MAX_INCOMING: usize = 64 * 1024;
 
+/// A transport's word for the kernel refusing a send or a receive on a
+/// counted `NetDest`'s stream, its day's bytes spent: the fetch is refused by
+/// its host's name, not a broken connection (r268).
+pub const REFUSED: &str = "the network refused it";
+
 /// Why a connection stopped.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TlsError {

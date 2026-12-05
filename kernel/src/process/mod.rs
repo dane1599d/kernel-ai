@@ -600,22 +600,12 @@ pub fn spawn_in(
     // A plan line's `netdest=`: a record of its own, made only now, so a
     // refused spawn never hands it to the spawner with what it moved.
     if let Some(dest) = &plan.netdest {
-        let live = |object| crate::handle::names(kabi::handle::Kind::NetDest, object);
-        // An agent's line: its day's bytes, `net_mib=` (P5 task 14).
-        let meter = plan
-            .net_mib
-            .map(|mib| crate::net::dest::meter_for(request.name, mib));
-        let Some(object) = crate::net::dest::create_metered(dest.clone(), live, meter) else {
+        let Some(entry) = agent_net::record(request.name, dest, plan.net_mib, pid) else {
             let moved = take_back();
             crate::handle::destroy(slot);
             with_table(|table| table[slot] = Process::FREE);
             return Err((Error::NoMemory, moved));
         };
-        let entry = captable::Entry::new(
-            kabi::handle::Kind::NetDest,
-            crate::handle::NETDEST_RIGHTS,
-            object,
-        );
         crate::handle::give_at_start(slot, alloc::vec![entry]);
     }
     // `netdest=llm`: the LLM server's destination, CONNECT only, to the line
@@ -637,6 +627,8 @@ pub fn spawn_in(
     }
     if threads::spawn("user", process_main, slot).is_err() {
         let moved = take_back();
+        // An agent record's node, if one was made: it never ran to end.
+        crate::handle::grant::revoke_owned(pid);
         crate::handle::destroy(slot);
         with_table(|table| table[slot] = Process::FREE);
         supervision::record_load_failure(pid, &name, request.supervisor, request.spawner);

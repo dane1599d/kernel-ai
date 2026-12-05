@@ -48,3 +48,44 @@ pub fn grant(name: &str, grants: &mut supervise::Grants, net: Option<&str>) -> R
         Error::Permission
     })
 }
+
+/// Line `name`'s own `netdest=` record for process `pid`, as its startup
+/// handle, counted at `net_mib` MiB a day when the line says (an agent's,
+/// P5 task 14). A counted record goes under a grant node `pid` owns, which
+/// the kernel revokes when it ends (`grant::revoke_owned`), so what it
+/// narrowed and moved on, `fetch`'s request in flight, and the streams
+/// connected on those end with it (r268). None when the table or the tree
+/// is full.
+pub(super) fn record(
+    name: &str,
+    dest: &netdest::Dest,
+    net_mib: Option<u32>,
+    pid: u64,
+) -> Option<captable::Entry> {
+    let live = |object| crate::handle::names(kabi::handle::Kind::NetDest, object);
+    let meter = net_mib.map(|mib| crate::net::dest::meter_for(name, mib));
+    let counted = meter.is_some();
+    // The record first: one no handle names is swept, while a node made for
+    // a spawn that then fails would have no owner to end it.
+    let object = crate::net::dest::create_metered(dest.clone(), live, meter)?;
+    let grant = match counted {
+        true => Some(
+            crate::handle::grant::create(
+                crate::handle::grant::root(captable::grant::SYSTEM),
+                pid,
+                captable::grant::Life::Session,
+                b"agent net",
+            )
+            .ok()?,
+        ),
+        false => None,
+    };
+    Some(captable::Entry {
+        grant,
+        ..captable::Entry::new(
+            kabi::handle::Kind::NetDest,
+            crate::handle::NETDEST_RIGHTS,
+            object,
+        )
+    })
+}
