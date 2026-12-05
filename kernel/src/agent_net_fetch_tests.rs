@@ -17,13 +17,20 @@
 //! - agentfix holds its manifest's destination, not its line's, counted at
 //!   1 MiB a day under its own name;
 //! - ended, as a remove ends it (P4's one switch), while `fetch` reads its
-//!   slow body, no record a handle names and no open stream counts on its
-//!   meter any more: the record's grant node went with it (r268);
+//!   slow body, the grant node its record was given under is revoked, no
+//!   handle names that record, and no stream connected under that node is
+//!   open, the request in flight included (r268). The check is by that
+//!   node, not by the meter: the supervisor starts agentfix again at once,
+//!   and the new instance's record counts on the same meter, as meant;
 //! - started again, its own fetches, TLS included, spend that day on the
 //!   record, and ended then, no handle names its record.
 
+use crate::handle::grant::Kernel;
 use crate::{handle, log, net, process, threads};
 use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use captable::grant::{GrantRef, Live};
 use kabi::handle::Kind;
 
 /// agentfix's line here: `agent-pkg-run`'s ceiling, with `net` and a route
@@ -48,7 +55,7 @@ pub fn plan() -> String {
 
 pub fn check() -> Result<(), &'static str> {
     crate::agent_pkg_run_tests::check()?;
-    let (pid, object) = record()?;
+    let (pid, object, node) = record()?;
     let want = netdest::Dest::parse(MANIFEST_DEST)
         .map_err(|_| "agent-net-fetch: a bad test destination")?;
     if net::dest::dest(object) != Some(want) {
@@ -63,17 +70,20 @@ pub fn check() -> Result<(), &'static str> {
     log!(
         "agent-net-fetch: agentfix fetches on its manifest's {MANIFEST_DEST}, not its line's, counted at 1 MiB a day"
     );
-    ended_mid_request(pid, &meter)?;
+    ended_mid_request(pid, object, node, &meter)?;
     // Started again by the supervisor, it fetches on and spends its day.
     let mut again = None;
     for _ in 0..RESTART_MS / POLL_MS {
         threads::sleep_ms(POLL_MS);
-        if let Some(found) = record().ok().filter(|(p, _)| *p != pid) {
+        if let Some(found) = record().ok().filter(|(p, _, _)| *p != pid) {
             again = Some(found);
             break;
         }
     }
-    let (pid, object) = again.ok_or("agent-net-fetch: agentfix was not started again")?;
+    let (pid, object, again) = again.ok_or("agent-net-fetch: agentfix was not started again")?;
+    if again == node {
+        return Err("agent-net-fetch: agentfix started again on its ended instance's grant node");
+    }
     // A lookup is refused once it does not fit what is left: the day is spent.
     let spent = || {
         net::dest::with_meter(&meter, |m| {
@@ -96,21 +106,34 @@ pub fn check() -> Result<(), &'static str> {
 }
 
 /// r268: agentfix ended while `fetch` reads its slow body, on a narrowing
-/// of its record moved there: the record's grant node goes with the
-/// process, so no record a handle names and no open stream still counts on
-/// its meter, the request in flight included.
-fn ended_mid_request(pid: u64, meter: &net::dest::Meter) -> Result<(), &'static str> {
-    if !poll(SPEND_MS, || net::stream::open_on(meter) > 0) {
+/// of its record moved there under the record's grant `node`: the node goes
+/// with the process, so no handle names the record, none still usable
+/// reaches its meter through that node, and no stream connected under it is
+/// open. A revoke aborts those streams at once and a closed one lingers with
+/// no meter, so nothing under the node counts after; the poll only waits for
+/// the exit to reach the revoke. The supervisor's restart is left alone: its
+/// record is another node's, and the rest of [`check`] holds it to the day.
+fn ended_mid_request(
+    pid: u64,
+    object: u64,
+    node: GrantRef,
+    meter: &net::dest::Meter,
+) -> Result<(), &'static str> {
+    if !poll(SPEND_MS, || net::stream::open_under(node) > 0) {
         return Err("agent-net-fetch: agentfix's slow request never opened a stream");
     }
     threads::sleep_ms(MID_BODY_MS);
-    if net::stream::open_on(meter) == 0 {
+    if net::stream::open_under(node) == 0 {
         return Err("agent-net-fetch: the slow request ended before agentfix could be");
     }
     process::kill(pid, kabi::ExitReason::Killed)
         .map_err(|_| "agent-net-fetch: agentfix could not be ended")?;
-    let live = |object| handle::names(Kind::NetDest, object);
-    let gone = || net::stream::open_on(meter) == 0 && net::dest::named_on(meter, live) == 0;
+    let gone = || {
+        !Kernel.alive(node)
+            && net::stream::open_under(node) == 0
+            && !handle::names(Kind::NetDest, object)
+            && usable_on(meter, node) == 0
+    };
     if !poll(GONE_MS, gone) {
         return Err("agent-net-fetch: a record or a stream outlived agentfix mid-request");
     }
@@ -118,6 +141,29 @@ fn ended_mid_request(pid: u64, meter: &net::dest::Meter) -> Result<(), &'static 
         "agent-net-fetch: agentfix ended mid-request, and no record or stream held its meter after"
     );
     Ok(())
+}
+
+/// How many handles name a record counting on `meter` and are usable
+/// through `node` or through no node at all: none once `node` is revoked,
+/// since every counted record is given under one.
+fn usable_on(meter: &net::dest::Meter, node: GrantRef) -> usize {
+    // The handle tables first, then the records: never one lock under the
+    // other (`dest::create_metered` asks the tables under its own).
+    let mut held: Vec<(u64, Option<GrantRef>)> = Vec::new();
+    for slot in 0..process::MAX_PROCESSES {
+        let _ = handle::with(slot, |h| {
+            held.extend(
+                h.table
+                    .iter()
+                    .filter(|(_, e)| e.kind == Kind::NetDest)
+                    .map(|(_, e)| (e.object, e.grant)),
+            );
+        });
+    }
+    held.into_iter()
+        .filter(|&(_, grant)| grant.is_none_or(|g| g == node && Kernel.alive(g)))
+        .filter(|&(object, _)| net::dest::meter_of(object).is_some_and(|m| Arc::ptr_eq(&m, meter)))
+        .count()
 }
 
 /// Whether `done` came true within `ms`.
@@ -131,26 +177,30 @@ fn poll(ms: u64, done: impl Fn() -> bool) -> bool {
     done()
 }
 
-/// agentfix's live process and its record: the `NetDest` it holds that is
-/// counted. A narrowing from it on its way to `fetch` is counted on the same
-/// meter, so the record is the one with the manifest's destination.
-fn record() -> Result<(u64, u64), &'static str> {
+/// agentfix's live process, its record (the `NetDest` it holds that is
+/// counted) and the grant node the record was given under. A narrowing from
+/// it on its way to `fetch` is counted on the same meter, so the record is
+/// the one with the manifest's destination.
+fn record() -> Result<(u64, u64, GrantRef), &'static str> {
     let running = process::named("agentfix");
     let [(pid, _)] = running.as_slice() else {
         return Err("agent-net-fetch: not one agentfix process");
     };
     let slot = process::slot_of_pid(*pid).ok_or("agent-net-fetch: agentfix has no slot")?;
     let want = netdest::Dest::parse(MANIFEST_DEST).ok();
-    let object = handle::with(slot, |h| {
+    // Its table first, then the records, as in [`usable_on`].
+    let held: Vec<(u64, Option<GrantRef>)> = handle::with(slot, |h| {
         h.table
             .iter()
             .filter(|(_, e)| e.kind == Kind::NetDest)
-            .map(|(_, e)| e.object)
-            .find(|&object| net::dest::dest(object) == want)
+            .map(|(_, e)| (e.object, e.grant))
+            .collect()
     })
     .map_err(|_| "agent-net-fetch: agentfix has no handle table")?;
-    Ok((
-        *pid,
-        object.ok_or("agent-net-fetch: agentfix holds no record")?,
-    ))
+    let (object, grant) = held
+        .into_iter()
+        .find(|&(object, _)| net::dest::dest(object) == want)
+        .ok_or("agent-net-fetch: agentfix holds no record")?;
+    let node = grant.ok_or("agent-net-fetch: agentfix's record is under no grant node")?;
+    Ok((*pid, object, node))
 }

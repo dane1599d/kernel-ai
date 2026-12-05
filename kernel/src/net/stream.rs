@@ -24,7 +24,6 @@
 use super::{NET, Net, next_port};
 use crate::handle::grant::Kernel;
 use crate::hpet;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use captable::grant::{GrantRef, Live};
 use core::net::Ipv4Addr;
@@ -102,15 +101,17 @@ static STREAMS: Mutex<Streams> = Mutex::new(Streams {
     closing: Vec::new(),
 });
 
-/// How many streams with a socket count on `meter` (`agent-net-fetch`: none
-/// once the agent ended).
-pub fn open_on(meter: &super::dest::Meter) -> usize {
+/// How many streams with a socket were connected on a `NetDest` given under
+/// `grant` (`agent-net-fetch`: none once the agent that owned it ended). A
+/// revoke aborts them at once ([`on_revoke`]), and a closed stream lingers
+/// with no meter, so nothing counts on that node after.
+pub fn open_under(grant: GrantRef) -> usize {
     STREAMS
         .lock()
         .open
         .iter()
         .flatten()
-        .filter(|s| s.open() && s.meter.as_ref().is_some_and(|m| Arc::ptr_eq(m, meter)))
+        .filter(|s| s.open() && s.grant == Some(grant))
         .count()
 }
 

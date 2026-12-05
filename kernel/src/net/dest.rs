@@ -336,22 +336,6 @@ pub fn dest(object: u64) -> Option<Dest> {
     with(|records| record_of(records, object).map(|r| r.dest.clone()))
 }
 
-/// How many records counting on `meter` a handle still names (`live`):
-/// `agent-net-fetch`'s check that an ended agent's network went with it.
-pub fn named_on(meter: &Meter, live: impl Fn(u64) -> bool) -> usize {
-    with(|records| {
-        records
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| r.as_ref().map(|r| (i, r)))
-            .filter(|(i, r)| {
-                r.meter.as_ref().is_some_and(|m| Arc::ptr_eq(m, meter))
-                    && live(id(*i, r.generation))
-            })
-            .count()
-    })
-}
-
 /// The meter `object`'s record counts on, if it is an agent's.
 pub fn meter_of(object: u64) -> Option<Meter> {
     with(|records| record_of(records, object)?.meter.clone())
