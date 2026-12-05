@@ -409,6 +409,11 @@ pub(super) const ACTS: &[(&str, &str)] = &[
         "forget memory 1",
         r#"{"name":"memory_forget","arguments":{"id":1}}"#,
     ),
+    // `mem-volume` (M1): a second memory, kept while memory 1 is forgotten.
+    (
+        "remember that my sister is Ana",
+        r#"{"name":"memory_remember","arguments":{"text":"my sister is Ana"}}"#,
+    ),
     (
         "remember what my note says",
         r#"{"name":"ui_view","arguments":{"window":"notes"}}"#,

@@ -498,3 +498,47 @@ mod tests {
         assert!(!plain.iter().any(|w| w == "amd-iommu"));
     }
 }
+
+/// `-rtc base=` the host's UTC time plus `ahead`, for a boot whose firmware
+/// date must be later than the boot before it on the same disk (`memvol`'s
+/// second boot); none without one, and QEMU's clock is the host's.
+pub fn rtc_args(ahead: Option<std::time::Duration>) -> Vec<String> {
+    let Some(ahead) = ahead else {
+        return Vec::new();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    vec![
+        "-rtc".into(),
+        format!("base={}", utc((now + ahead).as_secs())),
+    ]
+}
+
+/// `secs` since 1970 as QEMU's `YYYY-MM-DDTHH:MM:SS`, UTC (Howard Hinnant's
+/// days-to-civil).
+fn utc(secs: u64) -> String {
+    let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (h, m, s) = (rest / 3600, rest / 60 % 60, rest % 60);
+    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}")
+}
+
+#[cfg(test)]
+mod rtc_tests {
+    #[test]
+    fn utc_writes_qemus_date() {
+        assert_eq!(super::utc(0), "1970-01-01T00:00:00");
+        assert_eq!(super::utc(951_782_400 + 3_661), "2000-02-29T01:01:01");
+        assert_eq!(super::utc(1_798_761_599), "2026-12-31T23:59:59");
+        assert!(super::rtc_args(None).is_empty());
+    }
+}

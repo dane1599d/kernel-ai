@@ -606,6 +606,7 @@ fn execute(options: &Options) -> Result<(), String> {
             if case.gpu {
                 args.extend(screen::gpu_args());
             }
+            args.extend(qemu::rtc_args(case.rtc_ahead));
             if case.rng {
                 args.extend(["-device".to_string(), "virtio-rng-pci".to_string()]);
             }
@@ -667,6 +668,10 @@ fn execute(options: &Options) -> Result<(), String> {
                         },
                     ) => blklog::check_data(&target_dir, data, expect),
                     _ => Ok(()),
+                })
+                .and_then(|()| match case.data_check {
+                    Some(check) => check(&target_dir.join(blklog::IMAGE)),
+                    None => Ok(()),
                 })
                 .and_then(|()| match case.screen {
                     Some(expect) => screen::check(&target_dir, expect),
