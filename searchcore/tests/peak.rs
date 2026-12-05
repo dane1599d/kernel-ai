@@ -221,6 +221,9 @@ struct Held {
     peak: usize,
     left: usize,
     file: usize,
+    /// The most a walk held once the first two had settled and nothing had
+    /// changed.
+    again: usize,
 }
 
 /// A walk of `count` new files of `size` bytes (or, with none, of the first
@@ -260,12 +263,24 @@ fn measure(image: &(Vec<u8>, Home), count: usize, size: usize) -> Held {
     // the image's own left-out files are tried again); the old ones were kept.
     assert_eq!(removed, 0);
     assert!(files + unindexed >= count.max(1), "{walked:?}");
+    let (peak, left, file) = (
+        peak_above(base),
+        live().saturating_sub(base),
+        search.store().len,
+    );
+    // The files left out are not read again while nothing has changed.
+    search.walk(1).unwrap();
+    // The room the first walk made (it wrote the file anew) may take another
+    // file; the walk after that finds the room as it is.
+    let base = reset();
+    search.walk(2).unwrap();
     Held {
         index,
         opening,
-        peak: peak_above(base),
-        left: live().saturating_sub(base),
-        file: search.store().len,
+        peak,
+        left,
+        file,
+        again: peak_above(base),
     }
 }
 
@@ -298,14 +313,15 @@ fn the_walks_peak_memory_stays_within_its_bounds() {
         let held = measure(image, count, size);
         let kib = |bytes: usize| bytes / 1024;
         report.push_str(&std::format!(
-            "{name}: file {} KiB, index in memory {} KiB, open peak {} KiB, walk peak +{} KiB (bound {} MiB), left +{} KiB, file after {} KiB\n",
+            "{name}: file {} KiB, index in memory {} KiB, open peak {} KiB, walk peak +{} KiB (bound {} MiB), left +{} KiB, file after {} KiB, second walk +{} KiB\n",
             kib(image.0.len()),
             kib(held.index),
             kib(held.opening),
             kib(held.peak),
             bound,
             kib(held.left),
-            kib(held.file)
+            kib(held.file),
+            kib(held.again)
         ));
         assert!(
             held.opening <= OPEN_PEAK * MIB,
@@ -316,6 +332,11 @@ fn the_walks_peak_memory_stays_within_its_bounds() {
             held.peak <= bound * MIB,
             "{name}: the walk held {} bytes",
             held.peak
+        );
+        assert!(
+            held.again <= NOTHING_NEW * MIB,
+            "{name}: a walk with nothing new held {} bytes",
+            held.again
         );
         assert!(
             held.file <= 8 * MIB,

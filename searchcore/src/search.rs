@@ -28,6 +28,9 @@ pub const BATCH_FILES: usize = 16;
 pub const BATCH_TEXT: u64 = 4 << 20;
 /// Bytes at which writing the index anew closes a batch and starts the next.
 pub const REWRITE_BATCH: usize = 256 << 10;
+/// Most files whose refusal for want of room is remembered: past it they are
+/// forgotten, and each is read again to find out.
+pub const MAX_REFUSED: usize = 4096;
 /// How many hits a query checks through the caller's `Dir` for each result
 /// its limit takes, before it stops and says some were not checked: a long
 /// stale tail is not walked.
@@ -91,6 +94,10 @@ pub struct Search<F, S, M> {
     /// The last walk left new files out of the index for want of room under
     /// [`MAX_INDEX`] ([`Search::full`]).
     full: bool,
+    /// New files refused for want of room, by object: the change that was read
+    /// and the bytes its records would take. Not read again until the room is
+    /// as large as that, or the file has changed ([`MAX_REFUSED`]).
+    pub(crate) refused: BTreeMap<u64, (u64, usize)>,
     /// The walk that found the index full has said so, and it has not been
     /// less than full since.
     said_full: bool,
@@ -121,6 +128,7 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             cap_slack: CAP_SLACK,
             cut_reconciled: None,
             full: false,
+            refused: BTreeMap::new(),
             said_full: false,
         };
         let opened = search.load()?;

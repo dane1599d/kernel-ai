@@ -201,8 +201,11 @@ fn an_index_with_no_room_leaves_new_files_out_and_says_so_once() {
         "{}",
         search.store().bytes.len()
     );
-    // The next pass finds the same, and says nothing.
+    // The next pass finds the same, says nothing, and reads none of them again:
+    // the room is as it was.
+    let reads = search.files_mut().reads;
     let (again, say) = unindexed(search.walk(1).unwrap());
+    assert_eq!(search.files_mut().reads, reads, "left-out files read again");
     assert_eq!((again, say), (left_out, false));
     assert_eq!(search.index().files().count(), held);
     assert!(search.store().bytes.len() <= 50_000);
@@ -228,11 +231,16 @@ fn an_index_with_no_room_leaves_new_files_out_and_says_so_once() {
     // The room those freed (their dead records are written out of the file at
     // the next walk that finds no room) lets files in again, up to the cap.
     let mut room = still;
+    let reads = search.files_mut().reads;
     for round in 3..6 {
         room = unindexed(search.walk(round).unwrap()).0;
         assert!(search.store().bytes.len() <= 60_000);
     }
     assert!(room < left_out, "{room} left out, was {left_out}");
+    assert!(
+        search.files_mut().reads > reads,
+        "read again once room was made"
+    );
     // Everything gone from the home folder leaves no one out, and the flag clears.
     for n in 0..40 {
         search

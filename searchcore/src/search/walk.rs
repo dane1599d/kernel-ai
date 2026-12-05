@@ -27,7 +27,7 @@
 //! vector, and the mark stays below it. Everything else the walk does, the
 //! removals of trashed, deleted and moved-out files above all, still lands.
 
-use super::{BATCH_FILES, BATCH_TEXT, Search, entry_records};
+use super::{BATCH_FILES, BATCH_TEXT, MAX_REFUSED, Search, entry_records};
 use crate::{Changed, Files, Models, Store};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -246,6 +246,18 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     fn file(&mut self, row: &Changed, walk: &mut Walk) -> Result<bool, String> {
         let object = row.stat.object;
         walk.seen.insert(object);
+        // Held below the mark by another file, it is listed again as the entry
+        // the index holds is (the generation, size and time `reconcile` takes
+        // for the same file): nothing to read.
+        let current = self.index.file(object).is_some_and(|entry| {
+            entry.generation == row.stat.changed
+                && entry.length == row.stat.size
+                && entry.modified_ns == row.stat.mtime
+                && Some(&entry.path) == row.path.as_ref()
+        });
+        if current && !walk.pending.records.iter().any(|r| touches(r, object)) {
+            return Ok(true);
+        }
         // Before the file is read: what is built from it, and what the batch
         // holds already, stay within the batch's share of text.
         if walk.pending.over_text(row.stat.size) {
@@ -435,8 +447,18 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
         // A file the index does not hold waits for room, unread when there is
         // none: the index file stays under [`crate::MAX_INDEX`], and the index
         // in memory, about three times it, with it.
-        if !indexed && !self.room_for(pending.encoded, 0) {
-            return Err(Unread::Full);
+        if !indexed {
+            if !self.room_for(pending.encoded, 0) {
+                return Err(Unread::Full);
+            }
+            // Read, built and refused before, and not changed since: it waits for
+            // as much room as it needed, not read again to find that out.
+            let refused = self.refused.get(&object);
+            if refused.is_some_and(|&(changed, needed)| {
+                changed == row.stat.changed && !self.room_for(pending.encoded, needed)
+            }) {
+                return Err(Unread::Full);
+            }
         }
         let Ok(bytes) = self.files.read(path, MAX_FILE) else {
             done.failed += 1;
@@ -463,8 +485,13 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
         if !indexed {
             let add: usize = prepared.records.iter().map(frame_len).sum();
             if !self.room_for(pending.encoded, add) {
+                if self.refused.len() >= MAX_REFUSED {
+                    self.refused.clear();
+                }
+                self.refused.insert(object, (row.stat.changed, add));
                 return Err(Unread::Full);
             }
+            self.refused.remove(&object);
         }
         done.files += 1;
         let mut records = pending.make_room(path, object);
@@ -513,6 +540,15 @@ impl Walk {
 
     fn failed(&mut self, changed: u64) {
         self.failed_at = Some(self.failed_at.map_or(changed, |at| at.min(changed)));
+    }
+}
+
+/// Whether `record` is about file `object`.
+fn touches(record: &Record, object: u64) -> bool {
+    match record {
+        Record::File { object: o, .. }
+        | Record::Chunk { object: o, .. }
+        | Record::Remove { object: o } => *o == object,
     }
 }
 
