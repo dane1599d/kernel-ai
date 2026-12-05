@@ -11,8 +11,8 @@
 //!
 //! Its lines are on the console for the host; the kernel's half waits for the
 //! marker it leaves once all passed, then logs the pages `index` holds,
-//! keyword only with no embedder mapped: what it needs at boot, for planning it
-//! in the system's lines (its line asks for 8192).
+//! keyword only with no embedder mapped: what it needs at boot, part of its
+//! line's sizing in the system's lines ([`kabi::plan::INDEX`]).
 
 use crate::files_tests::ask;
 use crate::{log, metrics, threads};

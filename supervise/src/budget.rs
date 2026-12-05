@@ -199,9 +199,12 @@ mod tests {
             let big = chosen(ram, 8);
             assert_eq!((big.cache_mib, big.pages), (64, 80 * 256), "{ram}: {big:?}");
         }
-        // 1 GiB beside a model that takes most of it: the middle step.
-        let tight_1g = chosen(1024, 160);
+        // 1 GiB beside a model that takes much of it: the middle step. Beside
+        // `index`'s 80 MiB, 80 MiB of model is that (it was 160 before).
+        let tight_1g = chosen(1024, 80);
         assert_eq!(tight_1g.cache_mib, 32, "{tight_1g:?}");
+        // And beside 160 MiB, only the smallest.
+        assert_eq!(chosen(1024, 160).cache_mib, 16);
     }
 
     #[test]
@@ -296,15 +299,16 @@ mod tests {
     /// The margin is one demand service, as #1036 proposed. On a 1 GiB machine
     /// with no model and the full system plan, the boot services still admit
     /// with MIN_ROOM and the largest demand service beside them. Every demand
-    /// service open at once (299 MiB) fits neither here nor on main (its 16 MiB
-    /// cache leaves 249 MiB), so a margin of all of them would allow no cache
-    /// above 16 MiB on 1 GiB. The 64 MiB cache costs 48 MiB of that room.
+    /// service open at once (299 MiB) fits neither here nor with the 16 MiB
+    /// cache (which leaves 169 MiB), so a margin of all of them would allow no
+    /// cache above 16 MiB on 1 GiB. The 64 MiB cache costs 48 MiB of that room,
+    /// and `index` 80 MiB (201 MiB were left before it was planned).
     #[test]
     fn a_1_gib_machine_with_no_model_still_admits_the_full_plan() {
         let (plan, budget) = system(1024, 8);
         let (sized, fs) = size_fs(&plan, 2048, budget);
         let fs = fs.unwrap();
-        assert_eq!((fs.cache_mib, fs.room_mib), (64, 201), "{fs:?}");
+        assert_eq!((fs.cache_mib, fs.room_mib), (64, 121), "{fs:?}");
         let parsed = crate::parse_plan(&sized);
         let committed = boot_pages(&parsed, 2048);
         assert!(committed <= budget);

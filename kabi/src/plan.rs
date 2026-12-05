@@ -50,15 +50,21 @@ pub const SHELL_DESK_BUILD: &str = "shell caps=serve+call+policy+stop+power+scri
 /// [`SHELL_FILES`] with a route to `pkg`, for `cc build`'s `local-next`, `local`
 /// and its undo (P4 task 13): planned when `pkg` is, after it.
 pub const SHELL_BUILD: &str = "shell caps=serve+call+policy+stop+power+script+files+state uses=llm+supervisor+cc+updated+pkg+fetch+send routes=pkg+fetch+send netdest=proto:tcp,ports:443,hosts:any pages=4096 stack_pages=512 burst_ms=5000 agent=kai";
+/// The system's shell with `kai-data` ([`system::shell`]): [`SHELL_DESK_BUILD`]
+/// with a route to the search service after `pkg`'s, named `index`, for
+/// `search_files`. Planned after [`INDEX`], which `system::lines` plans with
+/// `kai-data`.
+pub const SHELL_SYSTEM: &str = "shell caps=serve+call+policy+stop+power+script+files+state uses=llm+supervisor+cc+updated+desktop+pkg+index+fetch+send routes=desktop+pkg+index+fetch+send netdest=proto:tcp,ports:443,hosts:any pages=4096 stack_pages=512 burst_ms=5000 agent=kai";
 /// Every shell line the kernel plans, for the checks that each starts with
 /// [`SHELL_ROUTES`] and names the routes after them in `routes=`.
-pub const SHELL_LINES: [&str; 6] = [
+pub const SHELL_LINES: [&str; 7] = [
     SHELL,
     SHELL_FILES,
     SHELL_DESK,
     SHELL_DESK_FILES,
     SHELL_DESK_BUILD,
     SHELL_BUILD,
+    SHELL_SYSTEM,
 ];
 
 /// The index of the route named `name` among a shell line's routes, where
@@ -134,11 +140,16 @@ pub const FS: &str = "fs caps=serve+partition pages=8192 stack_pages=64 burst_ms
 /// network nor the `memory` volume. It serves `status` and `search 1`
 /// queries, each with the caller's own `Dir` moved with it: only what that
 /// `Dir` reaches is ranked or returned (S3c).
-/// Its pages hold a keyword index: mapping the 639 MB embedder needs more,
-/// which admission refuses until the line grants it, and indexing waits.
-/// Not in the system plan yet: `test=search-index` and `test=search-files`
-/// boot it.
-pub const INDEX: &str = "index program=search caps=files+call+serve uses=llm agent=index dir=index+embedder pages=8192 stack_pages=128 burst_ms=10000";
+/// Its pages hold a keyword index, and only that in the shipped plan: mapping
+/// the 639 MB embedder needs more, which admission refuses until the line
+/// grants it, and indexing waits.
+/// 80 MiB: the program at boot (about 2.5 MiB, `test=search-files`), and
+/// searchcore's measured peak with a keyword index at its cap (#1949), about
+/// 55 MiB above that, 20 MiB of it the index held, and a margin of about
+/// 22 MiB, which covers the peaks searchcore's tests assert (`tests/peak.rs`).
+/// The system plans it with `kai-data`, after `fs` ([`system::lines`]), and
+/// the system's shell reaches it ([`SHELL_SYSTEM`]).
+pub const INDEX: &str = "index program=search caps=files+call+serve uses=llm agent=index dir=index+embedder pages=20480 stack_pages=128 burst_ms=10000";
 /// The update service (ADR 0008 §10): the only holder of the slots and the boot
 /// record. `kaituf`'s JSON and `kai-fs 1`'s CBOR decoders recurse, hence the
 /// larger stack, which counts within its pages with a 512 KiB root buffer and
@@ -400,6 +411,24 @@ mod tests {
         );
         assert_eq!(named_route("desktop+pkg", "desktop"), Some(4));
         assert_eq!(named_route("desktop+pkg", "pkg"), Some(5));
+    }
+
+    /// The system's shell is [`SHELL_DESK_BUILD`] with one route more, to
+    /// `index` after `pkg`'s, word for word.
+    #[test]
+    fn the_system_shell_is_the_build_shell_with_a_route_to_index() {
+        assert_eq!(
+            SHELL_SYSTEM,
+            SHELL_DESK_BUILD
+                .replacen("+pkg+fetch+send ", "+pkg+index+fetch+send ", 1)
+                .replacen(
+                    "routes=desktop+pkg+fetch+send ",
+                    "routes=desktop+pkg+index+fetch+send ",
+                    1
+                )
+                .as_str()
+        );
+        assert_eq!(named_route("desktop+pkg+index", "index"), Some(6));
     }
 
     #[test]

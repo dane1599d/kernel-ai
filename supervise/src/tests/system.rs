@@ -159,16 +159,17 @@ fn the_v0_1_system_plan_parses_and_its_routes_come_first() {
             assert_eq!(service.program, "comphost", "{name}");
         }
         // The shell's routes after `updated`: `desktop`, and with `pkg` (where the
-        // editor's builds install) `pkg` after it.
+        // editor's builds install) `pkg` after it, then `index` (`search_files`).
         let shell = named("shell").expect("the shell is planned");
         let tail: &[&str] = if files {
-            &["desktop", "pkg", "fetch", "send"]
+            &["desktop", "pkg", "index", "fetch", "send"]
         } else {
             &["desktop", "fetch", "send"]
         };
         assert_eq!(shell.uses[shell.uses.len() - tail.len()..], *tail);
         assert_eq!(named("pkg").is_some(), files);
         assert_eq!(named("fs").is_some(), files);
+        assert_eq!(named("index").is_some(), files);
         let desktop = named("desktop").expect("the desktop is planned");
         assert_eq!(desktop.uses.contains(&String::from("pkg")), files);
         // `updated` reaches Hugging Face's resolve host and its file storage,

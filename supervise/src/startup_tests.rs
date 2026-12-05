@@ -12,7 +12,7 @@ fn plans() -> Vec<String> {
         .iter()
         .map(|line| {
             alloc::format!(
-                "llm caps=serve\ndesktop caps=serve\npkg caps=serve\n{}\n{}",
+                "llm caps=serve\ndesktop caps=serve\npkg caps=serve\nindex caps=serve\n{}\n{}",
                 kabi::plan::CC,
                 kabi::plan::with_updated(line, "")
             )
@@ -38,36 +38,24 @@ fn every_planned_line_fits_startup() {
             );
         }
     }
-    // The system's shell holds 16: its five caps, its two folders, eight
+    // The system's shell holds 17: its five caps, its two folders, nine
     // routes and its ceiling.
     let plan = parse_plan(&kabi::plan::system::plan("llm caps=serve", true));
     let shell = plan.services.iter().find(|s| s.name == "shell").unwrap();
-    assert_eq!(shell.startup_handles(), 16);
+    assert_eq!(shell.startup_handles(), 17);
     assert_eq!(cap::startup_handles(shell.limits.caps), 5);
 }
 
-/// The system's shell has room for a route to the search service, `index`,
-/// beside its others (ABI 1.9's 20): with 16 it had none, and its line with
-/// one more route was refused.
+/// The system's shell, with its route to the search service, `index`, beside
+/// its others, fits ABI 1.9's 20: with 16 its line was refused.
 #[test]
-fn the_system_shell_has_room_for_a_route_to_index() {
-    let line =
-        kabi::plan::system::shell(true).replacen("+pkg+fetch+send ", "+pkg+index+fetch+send ", 1);
-    let line = line.replacen(
-        "routes=desktop+pkg+fetch",
-        "routes=desktop+pkg+index+fetch",
-        1,
-    );
-    let text = alloc::format!(
-        "llm caps=serve\ndesktop caps=serve\npkg caps=serve\nindex caps=serve\n{}\n{}",
-        kabi::plan::CC,
-        kabi::plan::with_updated(&line, "")
-    );
-    let plan = parse_plan(&text);
+fn the_system_shell_has_room_for_its_route_to_index() {
+    let plan = parse_plan(&kabi::plan::system::plan("llm caps=serve", true));
     assert_eq!(plan.errors, Vec::<String>::new());
     let shell = plan.services.iter().find(|s| s.name == "shell").unwrap();
-    assert_eq!(shell.startup_handles(), 17);
     assert!(shell.uses.iter().any(|route| route == "index"));
+    assert_eq!(shell.startup_handles(), 17);
+    const { assert!(MAX_STARTUP > 16) };
 }
 
 #[test]
