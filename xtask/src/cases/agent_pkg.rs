@@ -26,7 +26,9 @@ pub const CASES: &[TestCase] = &[
     // nothing. Typed again, `y` installs it as badge 5, and its one effect
     // asks on the card; `undo` stops it and drops the ask. A second Allow
     // installs it as badge 6, a fresh one; `remove` stops it and drops its
-    // ask; `undo` brings the same package back as badge 7.
+    // ask; `undo` brings the same package back as badge 7. Start, opened
+    // with a Super tap, finds it by name under Ask Kai, and Enter on its
+    // row removes it (P4d-2).
     TestCase {
         expect: &[
             "agent-pkg-install: the install asked on the card, and its Deny installed nothing",
@@ -43,6 +45,11 @@ pub const CASES: &[TestCase] = &[
             "agent-pkg-install: remove stopped agentask, and its ask was dropped",
             "agent agentask back as badge 7",
             "agent-pkg-install: a Deny installed nothing; an Allow ran agentask, undo took it back; another Allow ran it again, remove stopped it, and undo brought it back",
+            // P4d-2: Start lists it under Agents, and its row removes it.
+            "desktop: Start lists agent agentask under Agents, installed: its row removes it: \"1 action",
+            "desktop: the Apps sheet sent \"remove agentask\"",
+            "agent-pkg-install: Start's Agents row asked on the card, and agentask still runs",
+            "agent-pkg-install: Start's Agents row removed agentask, and it stopped",
         ],
         forbid: &[
             "pkg: FAIL",
@@ -63,6 +70,10 @@ pub const CASES: &[TestCase] = &[
             "No service or process named build-3",
             "pkg did not remove",
             "the image's agent agentask is refused",
+            // Step 7's Start search: the name typed where the Terminal had
+            // the keys goes to the model, which asks agentask for its rows.
+            "requested: agentask",
+            "agentask's rows were not asked for",
         ],
         data: Some(DATA),
         offers_agents: true,

@@ -70,6 +70,13 @@ pub(crate) enum Waiting {
         goal: u64,
         entries: Vec<u64>,
     },
+    /// An agent's remove from the panel (`agentremove`, r265): its yes
+    /// removes agent `name` if it is still on the roster as `badge`. Its
+    /// card rides this one's answer path, which is no model's.
+    RemoveAgent {
+        name: String,
+        badge: u32,
+    },
 }
 
 /// A goal the person set, as the shell knows it.
@@ -488,6 +495,9 @@ impl Shell {
                 stopped,
             } => self.goal_extended(&pending, goal, (more, by_ms), stopped, how),
             Waiting::UndoSteps { goal, entries } => self.goal_steps_undone(goal, &entries),
+            Waiting::RemoveAgent { name, badge } => {
+                self.agent_remove_allowed(&pending, &name, badge)
+            }
         };
         self.remember(&pending, &reply.text);
         // A cancel whose goal's steps are still live asks, on a card of its
