@@ -119,6 +119,7 @@ pub(crate) fn run(test: SelfTest) {
         SelfTest::MemSettings => run_case(mem_settings_tests::check),
         SelfTest::AgentQuota => run_case(quota_tests::check),
         SelfTest::GoalCheckin => run_case(goal_tests::checkin),
+        SelfTest::GoalAnswer => run_case(goal_tests::answer),
         SelfTest::GoalSet => run_case(goal_tests::set),
         SelfTest::MaintPropose => run_case(maint_tests::check),
         SelfTest::DeskDefault => run_case(default_tests::check),

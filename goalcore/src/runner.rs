@@ -383,6 +383,11 @@ impl<C: Clone + PartialEq> Runner<C> {
             }
             let (plan, tokens) = parts.planner.next(goal, now);
             goal.charge(tokens);
+            // The planner was given the person's answer in this line: it is
+            // kept only until then (llm busy, `Later`, asks again with it).
+            if !matches!(plan, Plan::Later) {
+                goal.answer = None;
+            }
             if let Some(pause) = goal.planning_over(now) {
                 hold(goal, pause, events);
                 continue;

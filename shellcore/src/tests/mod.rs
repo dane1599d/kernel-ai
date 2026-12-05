@@ -53,6 +53,7 @@ mod fake_memory;
 mod fake_system;
 mod files;
 mod fuzz;
+mod goalanswer;
 mod goalextend;
 mod goalfixes;
 mod goalkeep;

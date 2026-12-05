@@ -28,6 +28,12 @@
 //! behind, the panel posts its check-in line, once. The case's own checks are on
 //! the console (`xtask/src/cases/agent.rs`).
 //!
+//! `test=goal-answer` (G3) sets a goal whose planner asks which folder holds the
+//! reports. The goal waits (`goal_list` says so), Kai's `goal_answer` asks on a
+//! card holding the exact words and the person's no leaves it waiting, and the
+//! person's own typed line answers it with no card: the planner is given the
+//! words, and the goal ends.
+//!
 //! Every key is the case's own (`claim_tests::type_keys`), as `desk-sends`
 //! types; the host sends none.
 
@@ -243,6 +249,74 @@ pub fn check() -> Result<(), &'static str> {
     log!(
         "goal-run: the goal ran two steps unattended, asked for the third, ran it on y, and undo goals put it back"
     );
+    Ok(())
+}
+
+/// `goal-answer`'s line: `xtask/src/mock_llm/acts.rs`'s `ANSWER_GOAL_LINE`, a
+/// goal whose planner asks which folder holds the reports.
+const ANSWER_GOAL_LINE: &str = "move the reports in notes/q3 into folders and keep at it";
+/// The line that has Kai call `goal_answer(1, ...)`: `ANSWER_LINE`, the card's
+/// exact words, and the same words typed as the person's own line.
+const ANSWER_LINE: &str = "answer goal 1: the reports are in notes/q3";
+const ANSWER_WORDS: &str = "the reports are in notes/q3";
+const ANSWER_TYPED: &[u8] = b"goal_answer 1 the reports are in notes/q3";
+/// `n` down and up: a card's first arms it, the second answers it.
+const NO: [u8; 2] = [0x31, 0xb1];
+
+/// A goal asks which folder holds the reports. Kai's `goal_answer` asks on a
+/// card with the exact words, and the person's no leaves the goal waiting; the
+/// person's own line then answers it with no card, and the goal goes on and ends.
+pub fn answer() -> Result<(), &'static str> {
+    const CASE: &str = "goal-answer";
+    make_folder()?;
+    let mut at = START;
+    open_terminal(&mut at)?;
+    type_text(ANSWER_GOAL_LINE);
+    type_text("\n");
+    let asked = card("goal_set on the card", CALL_MS)?;
+    if !asked.contains("goal_set") {
+        return Err("goal-answer: the card did not ask for goal_set");
+    }
+    yes()?;
+    log!("{CASE}: y on the card set the goal");
+    // The planner asks its question: goal_list shows the goal waiting.
+    listed("goal 1 waiting", STEPS_MS)?;
+    log!("{CASE}: goal 1 waits for the person's answer");
+    type_text(ANSWER_LINE);
+    type_text("\n");
+    let asked = card("goal_answer on the card", CALL_MS)?;
+    if !asked.contains("goal_answer") || !asked.contains(ANSWER_WORDS) {
+        return Err("goal-answer: the card did not show the call and the exact words");
+    }
+    log!("{CASE}: Kai's goal_answer asks on the card with the exact words");
+    threads::sleep_ms(SETTLE_MS);
+    for _ in 0..MAX_YES {
+        type_keys(&NO);
+        threads::sleep_ms(KEY_MS);
+        type_keys(&NO);
+        threads::sleep_ms(KEY_MS);
+        if !ask_box::shown() {
+            break;
+        }
+    }
+    if ask_box::shown() {
+        return Err("goal-answer: n on the card did not answer it");
+    }
+    let still = listed("goal 1 waiting", CALL_MS)?;
+    log!(
+        "{CASE}: a no leaves goal 1 waiting: {}",
+        still.replace('\n', "; ")
+    );
+    let reply = ipc::call("shell", ANSWER_TYPED, CALL_MS)
+        .map_err(|_| "goal-answer: the typed answer got no reply")?;
+    let reply = String::from_utf8_lossy(&reply);
+    log!("{CASE}: the person's own line answered {reply:?}");
+    if ask_box::shown() || !reply.starts_with("Done: goal 1 has your answer") {
+        return Err("goal-answer: the person's own line was not taken with no card");
+    }
+    listed("goal 1 done", STEPS_MS)?;
+    threads::sleep_ms(DONE_MS);
+    log!("{CASE}: the answer went to the planner and the goal ended");
     Ok(())
 }
 

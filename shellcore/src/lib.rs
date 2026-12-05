@@ -56,6 +56,7 @@ pub mod door;
 mod effects;
 mod engine;
 mod eval;
+mod goalanswer;
 mod goalextend;
 mod goalkeep;
 mod goalqueue;

@@ -74,6 +74,8 @@ mod valid;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_answer;
+#[cfg(test)]
 mod tests_give;
 #[cfg(test)]
 mod tests_state;
@@ -81,8 +83,8 @@ mod tests_state;
 pub use checkin::{CheckIn, CheckKind};
 pub use flight::{ENDED_IN_FLIGHT, FINISHED_AFTER_END, LAPSED, LAPSED_NEXT};
 pub use goal::{
-    Ask, AskKind, Budget, Door, Goal, Pause, Posted, Presence, Proposal, Resource, Scope, Spec,
-    State, Step, StepLog, StepStatus, Tier,
+    Answer, Ask, AskKind, Budget, Door, Goal, Pause, Posted, Presence, Proposal, Resource, Scope,
+    Spec, State, Step, StepLog, StepStatus, Tier,
 };
 pub use goals::{AgentState, Goals};
 pub use run::{REPEATED, Refusal, StepDone, Verdict};
@@ -117,6 +119,19 @@ pub const MAX_WALL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// was over its budget at its first turn).
 pub fn now_ms(boot_ns: u64) -> u64 {
     boot_ns / 1_000_000
+}
+
+/// Most characters of a person's answer to a goal's question
+/// (`agentabi::MAX_ANSWER`).
+pub const MAX_ANSWER: usize = 200;
+
+/// A person's answer as the goal keeps it: one printable line of at most
+/// [`MAX_ANSWER`] characters (anything else a `?`), or `None` if it has no words.
+pub fn answer_words(text: &str) -> Option<alloc::string::String> {
+    match text.trim().is_empty() {
+        true => None,
+        false => Some(valid::clean(text)),
+    }
 }
 
 /// Most steps one goal's log holds; a goal that reaches it takes no more.

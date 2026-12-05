@@ -420,6 +420,16 @@ pub(super) const ACTS: &[(&str, &str)] = &[
         CHECKIN_LINE,
         r#"{"name":"goal_set","arguments":{"text":"move the files in notes/q3 into folders","by":"1m","steps":10,"tokens":100000,"wall":"2h"}}"#,
     ),
+    // `goal-answer` (G3): a goal whose planner asks a question first
+    // ([`ANSWER_TEXT`]), and Kai's answer to it, which asks on the card.
+    (
+        ANSWER_GOAL_LINE,
+        r#"{"name":"goal_set","arguments":{"text":"move the reports in notes/q3 into folders","steps":10,"tokens":100000,"wall":"2h"}}"#,
+    ),
+    (
+        ANSWER_LINE,
+        r#"{"name":"goal_answer","arguments":{"id":1,"text":"the reports are in notes/q3"}}"#,
+    ),
     // `goal-set` (G2): goal 1 for one step, which its steps stop; goal 2 for
     // 500 steps by a minute from now, which its deadline stops; the list the
     // case polls, and the two resumes ([`SET_STEPS`] plans both goals).
@@ -454,6 +464,17 @@ const SET_STEPS: &str = r#"{"name":"fs_list","arguments":{"path":"notes/q3"}}"#;
 /// folder and "move" as [`GOAL_LINE`] does, and its goal is the same goal, so
 /// [`GOAL_STEPS`] plans it.
 pub(super) const CHECKIN_LINE: &str = "move the files in notes/q3 into folders within a minute";
+
+/// `goal-answer`'s lines, as `kernel/src/goal_tests.rs` types them. The goal's
+/// planner asks which folder holds the reports until its line carries the
+/// person's answer (`goalcore::planner::plan_line`), and then says it is done.
+pub(super) const ANSWER_GOAL_LINE: &str =
+    "move the reports in notes/q3 into folders and keep at it";
+pub(super) const ANSWER_LINE: &str = "answer goal 1: the reports are in notes/q3";
+const ANSWER_TEXT: &str = "move the reports in notes/q3 into folders";
+const ANSWER_QUESTION: &str =
+    r#"{"name":"clarify","arguments":{"question":"Which folder holds the reports?","options":[]}}"#;
+const ANSWER_DONE: &str = r#"{"name":"say","arguments":{"text":"The reports are in folders."}}"#;
 
 /// `goal-run`'s line, as `kernel/src/goal_tests.rs` types it: it names the
 /// folder `notes/q3` and "move", so the goal's scope holds `fs_list`,
@@ -491,6 +512,14 @@ pub(super) fn goal_step(line: &str) -> Option<&'static str> {
     let text = line.lines().next()?.strip_prefix("goal: ")?;
     if SET_TEXTS.contains(&text) {
         return Some(SET_STEPS);
+    }
+    if text.starts_with(ANSWER_TEXT) {
+        let answered = line.lines().any(|l| l.starts_with("the person answered: "));
+        return Some(if answered {
+            ANSWER_DONE
+        } else {
+            ANSWER_QUESTION
+        });
     }
     let rest = line.strip_prefix("goal: ")?.strip_prefix(GOAL_TEXT)?;
     let done = rest.lines().find_map(|l| l.strip_prefix("done: "))?;

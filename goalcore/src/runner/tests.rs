@@ -239,7 +239,7 @@ fn a_question_waits_and_a_given_up_goal_fails() {
         matches!(&asked[..], [Event::Waiting { line, .. }] if line.ends_with("Which folder holds the reports?")),
         "{asked:?}"
     );
-    goals.get_mut(id).unwrap().answered().unwrap();
+    goals.get_mut(id).unwrap().answered("reports").unwrap();
     assert_eq!(turn(&mut goals, T0 + 2), [Event::Failed { goal: id }]);
     assert_eq!(goals.get(id).unwrap().state, State::Failed);
 }

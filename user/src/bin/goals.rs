@@ -15,9 +15,12 @@
 //! - **The planner** asks llm for each goal's next step as an agent `act` job
 //!   (`agent-start act`, then `agent-take`), with the goal, what is done and what
 //!   is next as the line (S13-5's form). The call it answers is a step; `say` is
-//!   the goal met. A `clarify` has no answer path yet (`goal_answer` comes later):
-//!   the goal pauses with the question as what comes next, and the person's resume
-//!   plans it again.
+//!   the goal met. A `clarify` makes the goal wait for the person: the panel says
+//!   "Goal '...' is waiting for you: <the question>", and this agent tells the shell
+//!   the question (`agent-step asking`), so the person can answer it (`goal_answer
+//!   <goal> <words>`, typed, or Kai's call on a card). The shell queues `goal-answer`;
+//!   the goal goes on, and its next planning line tells the planner the question
+//!   and the person's words.
 //! - **The steps** go to the shell as `agent-step goal=<id> <call>` (#1134). The
 //!   shell admits them under that goal's ceiling only and decides the tier on the
 //!   empty line: it runs what may run and puts any ask on the person's card. The
@@ -130,13 +133,14 @@ fn run() -> i32 {
             post(event);
             match event {
                 Event::Done { goal } | Event::Failed { goal } => end(*goal),
-                Event::Waiting { goal, .. } => agent.park_ask(*goal),
+                Event::Waiting { goal, .. } => agent.waits(*goal),
                 _ => {}
             }
         }
         // What stopped a goal by itself, for the person's resume: a stop the
         // turn made or the deadline's tick, told once each time it changes.
         agent.tell_stops(now);
+        agent.tell_asks();
         // A finished goal's log goes once its end is told: the heap stays bounded.
         agent.goals.shed_finished();
         // A step on the person's card waits for them as a question does, though
@@ -196,6 +200,8 @@ struct Agent {
     steps: ShellSteps,
     /// What the shell was told, or is being told, of each stopped goal.
     told_stops: BTreeMap<u64, Told>,
+    /// The questions goals wait on, not yet told to the shell.
+    asks: BTreeMap<u64, String>,
 }
 
 /// Tries before goals stops telling the shell a goal's stop: the shell refused
@@ -219,6 +225,7 @@ impl Default for Agent {
             planner: JobPlanner::new(RouteLlm, plan_request, plan_of),
             steps: ShellSteps::default(),
             told_stops: BTreeMap::new(),
+            asks: BTreeMap::new(),
         }
     }
 }
@@ -330,6 +337,7 @@ impl Agent {
                 Report::Err(format!("{command} takes a goal id"))
             }
             ("goal-extend", _) => self.give(rest, now),
+            ("goal-answer", _) => self.answer(rest),
             _ => Report::Err(format!("unknown command {command:?}")),
         }
     }
@@ -352,6 +360,17 @@ impl Agent {
             Ok(()) => self.status(id),
             Err(why) => Report::Err(why.words()),
         }
+    }
+
+    /// `goal-answer <id> <words>`, as the shell wrote it from the person's answer
+    /// ([`goalcore::queue::answer`]): the goal's question answered, so it plans
+    /// again with the words.
+    fn answer(&mut self, rest: &str) -> Report {
+        let Some((id, text)) = goalcore::queue::parse_answer(rest) else {
+            return Report::Err(String::from("goal-answer takes <id> <words>"));
+        };
+        self.asks.remove(&id);
+        self.with(id, |goals| goals.get_mut(id)?.answered(text).ok())
     }
 
     /// `goal-extend <id> <steps> <tokens> <wall_ms> <by_ms|->`, the numbers the
@@ -395,8 +414,48 @@ impl Agent {
         }
     }
 
+    /// A goal goalcore made wait. The planner's question stays asked: the shell is
+    /// told it ([`Agent::tell_asks`]) so the person can answer it. Anything else
+    /// has no answer path here but the shell's card, and is parked ([`Agent::park_ask`]).
+    fn waits(&mut self, id: u64) {
+        let question = self
+            .goals
+            .get(id)
+            .and_then(|goal| goal.waiting.as_ref())
+            .filter(|ask| ask.kind == goalcore::AskKind::Question)
+            .map(|ask| ask.why.clone());
+        match question {
+            Some(question) => {
+                self.asks.insert(id, question);
+            }
+            None => self.park_ask(id),
+        }
+    }
+
+    /// Tells the shell each question the person has not been asked yet, once it
+    /// takes it; one whose goal no longer waits is dropped.
+    fn tell_asks(&mut self) {
+        let goals = &self.goals;
+        self.asks.retain(|goal, _| {
+            goals
+                .get(*goal)
+                .is_some_and(|goal| goal.state == State::Waiting)
+        });
+        let mut told = Vec::new();
+        for (goal, question) in &self.asks {
+            match call_shell(&format!("agent-step asking {goal} {question}")) {
+                Ok(reply) if reply.starts_with("ok") => told.push(*goal),
+                Ok(reply) => println!("goals: goal {goal}'s question was not told: {reply}"),
+                Err(why) => println!("goals: goal {goal}'s question was not told: {why}"),
+            }
+        }
+        for goal in told {
+            self.asks.remove(&goal);
+        }
+    }
+
     /// A goal goalcore made wait has no answer path here but the shell's card:
-    /// the planner's question, or a step outside the scope (H2-8). It pauses,
+    /// a step outside the scope (H2-8). It pauses,
     /// with why as what comes next, the step never run, and the person's resume
     /// plans it again ([`Goal::park_ask`]).
     fn park_ask(&mut self, id: u64) {
