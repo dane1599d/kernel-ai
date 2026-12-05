@@ -9,8 +9,10 @@
 //! reads a request only between compute slices of about a second. So the
 //! shell asks two ways:
 //! - right before it sends the panel's line ([`Warmth::before_request`]),
-//!   waiting up to [`ASK_MS`]: the person waits on llm then anyway. It asks
-//!   again once the answer is in ([`Warmth::after_request`]);
+//!   waiting up to [`ASK_MS`], but only while llm's warmth is in doubt
+//!   (unconfirmed, or the panel says getting ready): a confirmed llm is not
+//!   asked, so the ask never holds the line back. It asks again once the
+//!   answer is in ([`Warmth::after_request`]);
 //! - between lines, every few seconds, with a short wait ([`PEEK_MS`]) that
 //!   never holds up the shell's loop: an idle llm answers at once, and a busy
 //!   one changes nothing.
@@ -86,9 +88,11 @@ impl Warmth {
         }
     }
 
-    /// Right before the panel's line goes to llm.
+    /// Right before the panel's line goes to llm. The ask waits on llm, so it
+    /// is made only while its warmth is in doubt (`ask_before_line`): a llm
+    /// confirmed warm is not asked, and the person's line goes at once.
     pub(crate) fn before_request(&mut self) {
-        if self.look() {
+        if self.look() && self.readiness.ask_before_line() {
             self.ask(ASK_MS, true);
         }
         self.tell();
