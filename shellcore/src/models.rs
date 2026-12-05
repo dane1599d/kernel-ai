@@ -92,7 +92,13 @@ impl Shell {
             why: Why::Asked,
         };
         let reply = self.model_use(id, &format!("models: {request}"), sha, decision, CLICK);
-        self.save_log();
+        if let Some(why) = self.save_log_told(id) {
+            return Err(format!(
+                "{}; {}",
+                reply.text,
+                Shell::unlanded_note(id, &why)
+            ));
+        }
         match reply.ok {
             true => Ok(reply.text),
             false => Err(reply.text),

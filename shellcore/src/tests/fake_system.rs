@@ -128,6 +128,7 @@ impl FakeHost {
         if let Some(txn) = self.open_txn.get() {
             self.with_ledger(|l| l.committed(txn as u64 + 1));
         }
+        self.log_only_commit();
         self.with_ledger(|l| l.landed(Ok(())))?;
         *self.log_disk.borrow_mut() = Some(text.into());
         self.log_writes.set(self.log_writes.get() + 1);

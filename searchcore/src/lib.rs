@@ -41,6 +41,11 @@
 //!   others: a file it may not read is never returned, takes no place under the
 //!   limit, and plays no part in any score.
 //!
+//! - **Compaction.** The index file only grows by appends, and a file saved again
+//!   leaves its old records behind. Past [`COMPACT_AT`] bytes, and twice what the
+//!   last compaction left, it is written anew from the entries it holds, so the
+//!   OS half's cap on the file read back is not reached by re-saves.
+//!
 //! The index is derived data: losing it loses nothing but time.
 
 #![no_std]
@@ -51,6 +56,7 @@ extern crate std;
 
 pub mod access;
 pub mod leased;
+pub mod pinning;
 mod search;
 pub mod text;
 
@@ -58,7 +64,10 @@ pub mod text;
 mod tests;
 
 pub use leased::{Lease, Leased};
-pub use search::{BATCH_FILES, IDLE_NS, MAX_TRIES, Opened, Search, Walked};
+pub use search::{
+    BATCH_FILES, CAP_SLACK, COMPACT_AT, CUT_RECONCILE_NS, IDLE_NS, MAX_INDEX, MAX_TRIES, Opened,
+    Search, Walked,
+};
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -95,6 +104,11 @@ pub struct Changes {
     /// not what the last full reconcile saw, the walk reconciles the whole home
     /// folder and the index's mark follows `fs`'s back.
     pub fallbacks: u64,
+    /// The listing that gave the rows their paths stopped at its limit: an
+    /// object past it has no path, and a change under a folder past it is not
+    /// seen through that folder. The walk then reconciles the whole home
+    /// folder, which leaves out what the limit does.
+    pub truncated: bool,
 }
 
 /// The files of `/home/user`, as the `index` agent's `Dir` sees them. An `Err` is
@@ -134,7 +148,17 @@ pub trait Models {
     fn load(&mut self) -> Result<Box<dyn Embedder>, String>;
 }
 
-/// The caller's own `Dir`: whether it may read `path`.
+/// The caller's own `Dir`.
 pub trait Access {
+    /// Whether it may read `path`: the cheap filter every file in the index
+    /// passes before ranking, by path alone.
     fn may_read(&mut self, path: &str) -> bool;
+    /// Whether it reaches the file at `path` as object `object`, the one the
+    /// index holds there, now: asked of each hit, best first, while the limit
+    /// fills, so a stale row (its file moved, or another made in its place)
+    /// is never returned.
+    fn reaches(&mut self, path: &str, object: u64) -> bool;
+    /// `path` as the caller sees it, relative to its `Dir`; `None` for one it
+    /// cannot (which [`Access::may_read`] keeps out of every result).
+    fn shown<'a>(&self, path: &'a str) -> Option<&'a str>;
 }

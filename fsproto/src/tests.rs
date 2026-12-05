@@ -230,8 +230,22 @@ fn the_memory_requests_take_new_numbers() {
         encode_request(&Request::Stat),
         [0x82, 0x01, 0x82, 0x01, 0x80]
     );
-    let unknown = [0x82, 0x01, 0x82, 0x18, 36, 0x81, 0x07];
+    let unknown = [0x82, 0x01, 0x82, 0x18, 37, 0x81, 0x07];
     assert_eq!(decode_request(&unknown), Err(Error::BadRequest));
+}
+
+/// S3c's `Within` is number 36, a request with nothing in it (the `Dir` it
+/// asks about is moved, not named), and its answer `Within { path }` is
+/// reply 18: an older `fs` refuses the request as a bad one.
+#[test]
+fn within_takes_new_numbers_and_reads_back() {
+    let within = encode_request(&Request::Within);
+    assert_eq!(within, [0x82, 0x01, 0x82, 0x18, 36, 0x80]);
+    assert_eq!(decode_request(&within), Ok(Request::Within));
+    for path in ["", "notes", "notes/2026 q3"] {
+        let reply = Reply::Within { path: path.into() };
+        assert_eq!(decode_reply(&encode_reply(&reply)), Ok(reply));
+    }
 }
 
 #[test]

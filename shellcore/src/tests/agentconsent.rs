@@ -725,3 +725,23 @@ fn a_retired_agents_outcomes_are_not_told_to_a_later_one_of_its_name() {
         assert!(told.starts_with("err unknown step"), "{id}: {told}");
     }
 }
+
+/// A line typed in the console lets an agent's question on the card go
+/// before any retire, and the log names whose it was: the entry the
+/// `agent-pkg-install` boot case counts (#1913's second CI run).
+#[test]
+fn a_typed_line_lets_an_agents_card_question_go_and_the_log_names_it() {
+    let (_host, mut shell, badge) = with_agent();
+    step(&mut shell, badge, RR);
+    let menu = take_agents_card(&mut shell);
+    let listed = shell.eval("log");
+    let line = format!("#{} [notes-agent] ", menu.id);
+    assert!(
+        listed
+            .text
+            .lines()
+            .any(|l| l.starts_with(&line) && l.ends_with("discarded: another line came first")),
+        "{listed:?}"
+    );
+    assert!(shell.pending.is_none());
+}

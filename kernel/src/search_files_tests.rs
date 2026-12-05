@@ -6,7 +6,8 @@
 //!    folder's `Dir` finds both once a walk has indexed them.
 //! 2. A `Dir` for `notes/` alone finds the note and never the private file: a
 //!    folder the caller has no route to never appears.
-//! 3. A query with no `Dir`, a `File`, or a `Dir` that cannot read finds nothing.
+//! 3. A query with no `Dir`, a `File`, or a `Dir` that cannot read or list
+//!    finds nothing.
 //!
 //! Its lines are on the console for the host; the kernel's half waits for the
 //! marker it leaves once all passed, then logs the pages `index` holds,

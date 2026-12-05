@@ -1,23 +1,28 @@
-//! The caller's own `Dir` at query time (S3c; condition 5 of the S3 design):
-//! what a query may rank, and each result checked again before it is sent.
+//! The caller's own `Dir` at query time (S3c; condition 5 of the S3 design).
 //!
-//! A caller sends its `Dir` with the query. The OS half (`user/src/bin/search`)
-//! finds the folder under [`HOME`] that `Dir` is rooted at, from its object,
-//! and the query is ranked over that folder alone ([`Rooted`], an [`Access`]).
-//! Object ids are per volume, so finding the root is not proof on its own: each
-//! hit is then opened through the caller's own `Dir`, and one it does not reach
-//! as the same file is taken out of the reply ([`recheck`]).
+//! A caller sends its `Dir` with the query, and `fs` says which folder under
+//! [`HOME`] it is (`kai-fs 1`'s `Within`, asked by the OS half on search's own
+//! home folder): a handle `fs` did not issue, or one on another volume, names
+//! none. The query is then ranked over that folder alone ([`Rooted`], the
+//! [`crate::Access`]'s path filter), and each hit is checked through the
+//! caller's own `Dir` as the very file the index holds there while the limit
+//! fills ([`crate::Access::reaches`]). A hit's path is given relative to the
+//! caller's `Dir` ([`Rooted::relative`]): no folder above it is named.
+//!
+//! **A known residual (rc109).** A row whose file is gone or replaced is never
+//! returned, but until the next walk it still counts in the scores of the
+//! files under the root (the number of chunks, each term's document
+//! frequency): the holder of a new folder made with an old one's name could
+//! tell from its own files' scores whether the old rows held a term. That
+//! lasts until the next walk (about 2 s), or for as long as a walk is held back
+//! for room (`Walked::NoRoom`); a walk held so that still applies moves and
+//! removals is a follow-up.
 
-use crate::Access;
-use crate::text::Reply;
 use alloc::string::String;
 use semindex::scope::{HOME, clean, within};
 
-/// Why a reply could not be checked: it was not one [`crate::text`] writes.
-const NOT_A_REPLY: &str = "the reply could not be checked";
-
-/// The folder a caller's `Dir` is rooted at: it may read that folder and what
-/// is under it, nothing else.
+/// The folder a caller's `Dir` is rooted at, as `fs` named it: it may read
+/// that folder and what is under it, by whole path components, nothing else.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rooted {
     root: String,
@@ -29,6 +34,15 @@ impl Rooted {
         (clean(root) && within(root, HOME)).then(|| Rooted {
             root: String::from(root),
         })
+    }
+
+    /// [`HOME`], or the folder `fs`'s `Within` named beneath it: `""` is the
+    /// home folder itself.
+    pub fn under_home(within: &str) -> Option<Self> {
+        match within {
+            "" => Self::new(HOME),
+            rest => Self::new(&alloc::format!("{HOME}/{rest}")),
+        }
     }
 
     pub fn root(&self) -> &str {
@@ -45,27 +59,9 @@ impl Rooted {
             .strip_prefix('/')
             .filter(|rest| !rest.is_empty())
     }
-}
 
-impl Access for Rooted {
-    fn may_read(&mut self, path: &str) -> bool {
+    /// Whether `path` is under the root: the filter before ranking.
+    pub fn may_read(&self, path: &str) -> bool {
         self.relative(path).is_some()
     }
-}
-
-/// `reply` with each hit whose path `reaches` refuses taken out, its count
-/// following; how it was found (by keyword alone or not) and an `err` are kept.
-/// Text that is not a reply is an `err`: nothing unchecked is passed on.
-pub fn recheck(reply: &str, mut reaches: impl FnMut(&str) -> bool) -> String {
-    let checked = match Reply::parse(reply) {
-        Some(Reply::Hits(hits)) => {
-            Reply::Hits(hits.into_iter().filter(|h| reaches(&h.path)).collect())
-        }
-        Some(Reply::Keyword(hits)) => {
-            Reply::Keyword(hits.into_iter().filter(|h| reaches(&h.path)).collect())
-        }
-        Some(err @ Reply::Err(_)) => err,
-        None => Reply::Err(String::from(NOT_A_REPLY)),
-    };
-    checked.encode()
 }

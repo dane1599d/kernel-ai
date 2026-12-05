@@ -3,8 +3,10 @@
 //! caller's `Dir` that reads only some folders.
 
 mod access;
+mod compact;
 mod leased;
 mod moves;
+mod pinning;
 mod text;
 mod walk;
 
@@ -37,6 +39,9 @@ pub struct Home {
     pub fail_always: Vec<String>,
     /// `fs`'s fallback count.
     pub fallbacks: u64,
+    /// Folders the home folder's listing did not reach (past its limit): their
+    /// rows have no path, and the answer says it was cut.
+    pub unlisted: Vec<String>,
 }
 
 const HOME: &str = "/home/user";
@@ -54,6 +59,7 @@ impl Default for Home {
             fail_reads: Vec::new(),
             fail_always: Vec::new(),
             fallbacks: 0,
+            unlisted: Vec::new(),
         }
     }
 }
@@ -106,6 +112,14 @@ impl Home {
         if self.files.remove(path).is_some() {
             self.touch(parent(path));
         }
+    }
+
+    /// Each file's path and object now, as `fs` would open it.
+    pub fn objects(&self) -> BTreeMap<String, u64> {
+        self.files
+            .iter()
+            .map(|(path, (object, ..))| (path.clone(), *object))
+            .collect()
     }
 
     /// Moves file `from` to `to`, keeping its object, as a rename does.
@@ -206,13 +220,14 @@ impl Files for Home {
                 .filter(|(_, (_, changed))| *changed > since)
                 .map(|(path, (object, changed))| Changed {
                     stat: stat(fsproto::Kind::Dir, *object, 0, *changed),
-                    path: Some(path.clone()),
+                    path: Some(path.clone()).filter(|p| !self.unlisted.contains(p)),
                 }),
         );
         Ok(Changes {
             rows,
             generation: self.generation,
             fallbacks: self.fallbacks,
+            truncated: !self.unlisted.is_empty(),
         })
     }
 
@@ -258,6 +273,8 @@ impl Files for Home {
 pub struct Disk {
     pub bytes: Vec<u8>,
     pub appends: usize,
+    /// Times the whole file was written anew.
+    pub replaces: usize,
     pub tear: Option<(usize, usize)>,
 }
 
@@ -288,6 +305,7 @@ impl Store for Disk {
     }
 
     fn replace(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.replaces += 1;
         self.bytes = bytes.to_vec();
         Ok(())
     }
@@ -425,6 +443,17 @@ impl Access for Dir {
             .iter()
             .any(|folder| semindex::scope::within(path, folder))
     }
+
+    // Every file it may read it reaches as indexed: the checks after ranking
+    // are `tests::access`'s.
+    fn reaches(&mut self, path: &str, _: u64) -> bool {
+        self.may_read(path)
+    }
+
+    // Rooted at the home folder, whatever folders it reads.
+    fn shown<'a>(&self, path: &'a str) -> Option<&'a str> {
+        path.strip_prefix("/home/user/")
+    }
 }
 
 pub fn everything() -> Dir {
@@ -440,9 +469,13 @@ pub fn open(home: Home, disk: Disk, model: Model) -> (Service, crate::Opened) {
 /// The paths a reply names, best first.
 pub fn paths(reply: &str) -> Vec<String> {
     match crate::text::Reply::parse(reply) {
-        Some(crate::text::Reply::Hits(hits) | crate::text::Reply::Keyword(hits)) => {
-            hits.into_iter().map(|hit| hit.path).collect()
-        }
+        Some(found) if found.hits().is_some() => found
+            .hits()
+            .unwrap()
+            .iter()
+            // As absolute paths: these tests' `Dir`s are rooted at home.
+            .map(|hit| format!("/home/user/{}", hit.path))
+            .collect(),
         other => panic!("{reply:?} read as {other:?}"),
     }
 }

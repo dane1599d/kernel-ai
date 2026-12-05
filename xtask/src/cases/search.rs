@@ -60,7 +60,7 @@ pub(super) const CASES: &[TestCase] = &[
             "search: opened a new index; ok keyword-only files 0 ",
             "searchcheck: the home folder's Dir finds both files",
             "searchcheck: a Dir for notes/ finds the note and never the private file",
-            "searchcheck: a query with no Dir, a File or a Dir that cannot read finds nothing",
+            "searchcheck: a query with no Dir, a File, or a Dir that cannot read or list finds nothing",
             "searchcheck: PASS",
             "search-files: each query ranked over the caller's own Dir and checked through it",
             "search-files: index holds ",

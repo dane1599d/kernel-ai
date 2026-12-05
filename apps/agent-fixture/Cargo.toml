@@ -8,8 +8,10 @@ publish = false
 # A test fixture for the `agent-pkg-run` boot case (row P3), never shipped: an
 # agent package's component on `kai:agent/agent`, whose start asks for one
 # effect its manifest's `actions` does not hold, so the case sees the one door
-# refuse it before any tier. Only test images carry its package
-# (`xtask`'s `components::agents`); a release image refuses to build with it in.
+# refuse it before any tier; under ask.manifest it is `agentask`, the
+# `agent-pkg-install` case's (P4d), whose effect asks. Only test images
+# carry its packages (`xtask`'s `components::agents`); a release image
+# refuses to build with it in.
 [lib]
 crate-type = ["cdylib", "rlib"]
 doctest = false

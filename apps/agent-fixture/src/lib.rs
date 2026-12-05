@@ -4,7 +4,12 @@
 //! `build-3`, and logs what came of it. The case sees the shell refuse it at
 //! the one door, before any tier: no card, no ask, nothing stopped.
 //!
-//! Only test images carry its package (`xtask`'s `components::agents`).
+//! The same component is `agentask`'s too, the `agent-pkg-install` case's
+//! (P4d): its manifest's `actions` holds `process_stop`, so the effect is
+//! admitted and asks on the person's card. `kai:agent` gives a component no
+//! name of its own, so both packages log as `agentfix:`.
+//!
+//! Only test images carry its packages (`xtask`'s `components::agents`).
 
 /// The effect the fixture asks for: a row its manifest does not hold.
 pub const ROW: &str = "process_stop";

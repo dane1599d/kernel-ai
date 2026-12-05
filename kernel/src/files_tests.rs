@@ -85,10 +85,31 @@ fn state_holder() -> Result<(), &'static str> {
     }
     // With both bits, STARTUP lists the home Dir first, then the state Dir.
     let both = cap::FILES | cap::SYSTEM_STATE;
-    let order: Vec<u64> = handle::fs_dirs(both, 1).map(|e| e.badge).collect();
+    let order: Vec<u64> = handle::fs_dirs(both, 1, None).map(|e| e.badge).collect();
     if order != [kabi::fs::HOME_USER, kabi::fs::SYSTEM_STATE] {
         return Err("files: the startup Dirs are not home first, then state");
     }
+    // An agent's line reads and lists the home folder only; Kai's, the
+    // shell's, and a line with no agent keep every right (ADR 0013 §4).
+    let home = |agent| {
+        handle::fs_dirs(cap::FILES, 1, agent)
+            .map(|e| e.rights)
+            .next()
+    };
+    let writes = Rights::WRITE | Rights::CREATE | Rights::DELETE;
+    let agents = [
+        kabi::handle::agent::INDEX,
+        kabi::handle::agent::FIRST_PACKAGED,
+    ];
+    if agents.iter().any(|&badge| {
+        home(Some(badge)).is_none_or(|r| r.intersects(writes) || !r.contains(Rights::READ))
+    }) || [None, Some(kabi::handle::agent::KAI)]
+        .iter()
+        .any(|&agent| home(agent).is_none_or(|r| !r.contains(writes)))
+    {
+        return Err("files: an agent's home Dir is not read only, or Kai's is");
+    }
+    log!("files: an agent's line gets the home folder to read and list only; Kai's to change");
     let pid = process::named(CLIENT).first().map(|&(pid, _)| pid);
     let slot = pid
         .and_then(|pid| process::with_table(|t| t.iter().position(|p| p.live() && p.pid == pid)))
@@ -226,9 +247,58 @@ fn minting() -> Result<(), &'static str> {
     }
     handle::take_for(slot, &[moving], cap::FILES)
         .map_err(|_| "files: a Dir did not move to FILES")?;
+    back_to_issuer(slot, fs_route)?;
     for h in [others, own, not_endpoint, minted] {
         let _ = handle::with(slot, |t| t.table.close(Handle(h as u32)));
     }
+    Ok(())
+}
+
+/// CALL_H and REPLY_H move a `Dir` or `File` back to the service that minted
+/// it, routed to it, whatever that service's ceiling (`fs`'s line has no
+/// folders); routed to another service, it still needs the receiver's.
+fn back_to_issuer(slot: usize, fs_route: u64) -> Result<(), &'static str> {
+    let no_files = cap::SERVE | cap::PARTITION;
+    let other = handle::route_id(CLIENT).map_err(|_| "files: no route id")?;
+    for kind in [Kind::Dir, Kind::File] {
+        let put = |object| {
+            handle::with(slot, |h| {
+                h.table
+                    .insert(Entry::new(kind, Rights::READ | Rights::TRANSFER, object))
+            })
+            .ok()
+            .and_then(Result::ok)
+            .ok_or("files: a test handle cannot be put in filecheck's table")
+        };
+        // Routed to fs, to fs: it moves.
+        let home = put(fs_route)?;
+        handle::take_to(slot, &[home], no_files, Some(fs_route))
+            .map_err(|_| "files: a handle fs minted did not move back to fs")?;
+        // Routed to another service: refused to fs, and to nobody's route.
+        let away = put(other)?;
+        for to in [Some(fs_route), None] {
+            if handle::take_to(slot, &[away], no_files, to).err() != Some(Error::Permission) {
+                return Err("files: a handle routed elsewhere passed fs's ceiling");
+            }
+        }
+        let _ = handle::with(slot, |t| t.table.close(away));
+    }
+    // Another kind whose object happens to be fs's route still needs the
+    // ceiling.
+    let job = handle::with(slot, |h| {
+        h.table
+            .insert(Entry::new(Kind::Job, Rights::TRANSFER, fs_route))
+    })
+    .ok()
+    .and_then(Result::ok)
+    .ok_or("files: a test handle cannot be put in filecheck's table")?;
+    if handle::take_to(slot, &[job], no_files, Some(fs_route)).err() != Some(Error::Permission) {
+        return Err("files: a handle of another kind passed fs's ceiling by its object");
+    }
+    let _ = handle::with(slot, |t| t.table.close(job));
+    log!(
+        "files: a Dir or File goes back to the service that minted it whatever its ceiling; routed elsewhere it does not"
+    );
     Ok(())
 }
 
