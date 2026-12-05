@@ -40,9 +40,9 @@ use alloc::format;
 use alloc::string::String;
 
 const CASE: &str = "agent-pkg-install";
-/// `desktop` as `agent_desk_tests::DESK`, with Start's route to `pkg`.
-const DESK: &str =
-    "desktop caps=display+input+serve+ask uses=pkg pages=8192 stack_pages=512 burst_ms=10000";
+/// `desktop` as the shipped plan has it with `pkg`: the card, and Start's
+/// route to `pkg`, which `uses=` takes the `call` capability for.
+const DESK: &str = kabi::plan::system::DESKTOP_PKG;
 /// Down, pressed and let go: past every row of All apps to the last, the
 /// one agent's.
 const DOWN: [u8; 4] = [0xE0, 0x50, 0xE0, 0xD0];
