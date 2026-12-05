@@ -315,6 +315,11 @@ impl<'a> In<'a> {
     }
 }
 
+/// The bytes `record` takes in an index file, its frame's header included.
+pub fn frame_len(record: &Record) -> usize {
+    8 + encode(record).len()
+}
+
 fn encode(record: &Record) -> Vec<u8> {
     match record {
         Record::File {

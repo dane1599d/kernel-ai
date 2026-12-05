@@ -29,6 +29,8 @@ fn a_file_changes_reports_is_found_after_one_walk() {
             skipped: 0,
             failed: 0,
             gave_up: vec![],
+            unindexed: 0,
+            say_full: false,
             generation: 2
         }
     );
@@ -129,6 +131,121 @@ fn a_batch_closes_at_its_share_of_text() {
     let (mut search, _) = open(home, Disk::default(), Model::keyword());
     search.walk(0).unwrap();
     assert_eq!(search.index().files().count(), 2);
+}
+
+/// The text a batch counts is what was read: files that grew after they were
+/// listed (an app can) close the batch as soon as it is past its share.
+#[test]
+fn a_file_that_grew_after_it_was_listed_counts_as_read() {
+    let mut home = Home::default();
+    let text = "word ".repeat((1 << 20) / 5);
+    let files = 10;
+    for n in 0..files {
+        let path = format!("/home/user/grew/{n}.txt");
+        home.write(&path, &text);
+        home.listed_small.push(path);
+    }
+    let (mut search, _) = open(home, Disk::default(), Model::keyword());
+    search.walk(0).unwrap();
+    // A batch goes once it is past its share: the file that took it there is its last.
+    let per_batch = BATCH_TEXT as usize / text.len() + 1;
+    assert!(per_batch < files && per_batch < BATCH_FILES);
+    assert_eq!(search.store().appends, files.div_ceil(per_batch));
+    assert_eq!(search.index().files().count(), files);
+}
+
+/// What `status` and a walk say once an index has no more room.
+fn unindexed(walked: Walked) -> (usize, bool) {
+    match walked {
+        Walked::Indexed {
+            unindexed,
+            say_full,
+            ..
+        } => (unindexed, say_full),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn an_index_with_no_room_leaves_new_files_out_and_says_so_once() {
+    let mut home = Home::default();
+    let words = |n: usize| -> String {
+        (0..400)
+            .map(|k| format!("w{n}x{k}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for n in 0..40 {
+        home.write(&format!("/home/user/f{n:02}.txt"), &words(n));
+    }
+    let (mut search, _) = open(home, Disk::default(), Model::keyword());
+    search.read_cap = 60_000;
+    search.cap_slack = 10_000;
+    let (left_out, say) = unindexed(search.walk(0).unwrap());
+    let held = search.index().files().count();
+    assert!(
+        left_out > 0 && held > 5 && held + left_out == 40,
+        "{held} {left_out}"
+    );
+    assert!(say, "the first walk to find it full says so");
+    assert!(search.full());
+    assert!(
+        search
+            .status()
+            .ends_with("the index is full and some files are not searchable"),
+        "{}",
+        search.status()
+    );
+    assert!(
+        search.store().bytes.len() <= 60_000 - 10_000,
+        "{}",
+        search.store().bytes.len()
+    );
+    // The next pass finds the same, and says nothing.
+    let (again, say) = unindexed(search.walk(1).unwrap());
+    assert_eq!((again, say), (left_out, false));
+    assert_eq!(search.index().files().count(), held);
+    assert!(search.store().bytes.len() <= 50_000);
+    // A change to a file the index holds, a move and a removal still land.
+    let kept = search.index().files().next().unwrap().path.clone();
+    let moved = search.index().files().nth(1).unwrap().path.clone();
+    let gone = search.index().files().nth(2).unwrap().path.clone();
+    search
+        .files_mut()
+        .write(&kept, "changed to something short");
+    search.files_mut().rename(&moved, "/home/user/moved.txt");
+    search.files_mut().delete(&gone);
+    let (still, say) = unindexed(search.walk(2).unwrap());
+    assert!(!say);
+    let paths: Vec<_> = search.index().files().map(|f| f.path.clone()).collect();
+    assert!(
+        paths.contains(&String::from("/home/user/moved.txt")),
+        "{paths:?}"
+    );
+    assert!(!paths.contains(&moved) && !paths.contains(&gone));
+    let entry = search.index().files().find(|f| f.path == kept).unwrap();
+    assert_eq!(entry.chunks.len(), 1);
+    // The room those freed (their dead records are written out of the file at
+    // the next walk that finds no room) lets files in again, up to the cap.
+    let mut room = still;
+    for round in 3..6 {
+        room = unindexed(search.walk(round).unwrap()).0;
+        assert!(search.store().bytes.len() <= 60_000);
+    }
+    assert!(room < left_out, "{room} left out, was {left_out}");
+    // Everything gone from the home folder leaves no one out, and the flag clears.
+    for n in 0..40 {
+        search
+            .files_mut()
+            .delete(&format!("/home/user/f{n:02}.txt"));
+    }
+    search.files_mut().delete("/home/user/moved.txt");
+    for round in 3..10 {
+        let (_, _) = unindexed(search.walk(round).unwrap());
+    }
+    assert!(search.store().bytes.len() <= 60_000);
+    assert!(!search.full());
+    assert!(!search.status().contains("full"), "{}", search.status());
 }
 
 #[test]
