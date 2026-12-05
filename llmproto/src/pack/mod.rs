@@ -97,6 +97,7 @@ pub const INDEX: &[(&str, &[&str])] = &[
             "goal_pause",
             "goal_resume",
             "goal_extend",
+            "goal_answer",
             "goal_cancel",
         ],
     ),

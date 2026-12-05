@@ -70,6 +70,12 @@ pub(crate) enum Waiting {
         goal: u64,
         entries: Vec<u64>,
     },
+    /// `goal_answer`'s yes gives goal `goal`'s question this answer (`goalanswer`).
+    Answer {
+        goal: u64,
+        question: String,
+        text: String,
+    },
     /// An agent's remove from the panel (`agentremove`, r265): its yes
     /// removes agent `name` if it is still on the roster as `badge`. Its
     /// card rides this one's answer path, which is no model's.
@@ -98,6 +104,9 @@ pub(crate) struct Kept {
     /// The log entries its steps made, oldest first, at most
     /// [`goalcore::MAX_LOG`]: what cancel offers to undo.
     pub(crate) steps: Vec<u64>,
+    /// The question `goals` says it waits on the person for (`agent-step asking`),
+    /// until the answer is queued.
+    pub(crate) asking: Option<String>,
 }
 
 /// A command for `goals`, and whether it was taken.
@@ -239,9 +248,11 @@ impl GoalBook {
             .goals
             .iter()
             .map(|g| {
-                let state = match g.stop.is_empty() {
-                    true => g.state,
-                    false => "stopped",
+                let state = match (g.stop.is_empty(), g.asking.is_some()) {
+                    (false, _) => "stopped",
+                    // Waiting on the person's answer to its question.
+                    (true, true) if matches!(g.state, "running" | "paused") => "waiting",
+                    (true, _) => g.state,
                 };
                 match g.last.is_empty() {
                     true => format!("goal {} {state}: {}", g.id, g.text),
@@ -282,6 +293,7 @@ impl Shell {
             ("goal_resume", Some(goal)) => self.goal_toggle(id, request, goal, false, decision),
             ("goal_extend", Some(goal)) => self.goal_extend(id, request, goal, values),
             ("goal_cancel", Some(goal)) => self.goal_cancel(id, request, goal),
+            ("goal_answer", Some(goal)) => self.goal_answer(id, request, goal, values),
             _ => Reply::err(format!("{row} needs its id")),
         }
     }
@@ -495,6 +507,11 @@ impl Shell {
                 stopped,
             } => self.goal_extended(&pending, goal, (more, by_ms), stopped, how),
             Waiting::UndoSteps { goal, entries } => self.goal_steps_undone(goal, &entries),
+            Waiting::Answer {
+                goal,
+                question,
+                text,
+            } => self.goal_answer_yes(&pending, (goal, &question), &text, how),
             Waiting::RemoveAgent { name, badge } => {
                 self.agent_remove_allowed(&pending, &name, badge)
             }
@@ -557,6 +574,7 @@ impl Shell {
             first: spec.budget,
             stop: Vec::new(),
             steps: Vec::new(),
+            asking: None,
         });
         let change = Change {
             action: String::from("goal_set"),

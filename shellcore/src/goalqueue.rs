@@ -22,11 +22,20 @@ impl Shell {
         let report = text.strip_prefix("report ");
         let post = text.strip_prefix("post ");
         let state = text.strip_prefix("state ");
-        if text != "next" && report.is_none() && post.is_none() && state.is_none() {
+        let asking = text.strip_prefix("asking ");
+        if text != "next"
+            && report.is_none()
+            && post.is_none()
+            && state.is_none()
+            && asking.is_none()
+        {
             return None;
         }
         if caller.name().as_str() != "goals" {
             return Some(Reply::err(GOALS_ONLY));
+        }
+        if let Some(rest) = asking {
+            return Some(self.goal_asking(rest));
         }
         Some(match (report, post, state) {
             (Some(rest), ..) => self.goal_report(rest),

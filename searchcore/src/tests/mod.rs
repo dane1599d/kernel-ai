@@ -287,6 +287,8 @@ pub struct Disk {
     pub appends: usize,
     /// Times the whole file was written anew.
     pub replaces: usize,
+    /// Times the walk paused between two batches ([`Store::gap`]).
+    pub gaps: usize,
     pub tear: Option<(usize, usize)>,
 }
 
@@ -314,6 +316,10 @@ impl Store for Disk {
                 Ok(())
             }
         }
+    }
+
+    fn gap(&mut self) {
+        self.gaps += 1;
     }
 
     fn replace(&mut self, bytes: &[u8]) -> Result<(), String> {

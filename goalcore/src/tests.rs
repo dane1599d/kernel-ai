@@ -1185,14 +1185,14 @@ fn a_question_waits_for_an_answer_and_is_no_step() {
         Err(Refusal::NotActive(State::Waiting))
     );
     goal.plan(2, "the plan from before the question");
-    goal.answered().unwrap();
+    goal.answered("the reports folder").unwrap();
     assert!(goal.next.is_empty(), "{}", goal.next);
     assert_eq!((goal.state, goal.waiting.is_none()), (State::Active, true));
-    assert_eq!(goal.answered(), Err(Refusal::NothingWaiting));
+    assert_eq!(goal.answered("x"), Err(Refusal::NothingWaiting));
     // A step that asks is a different wait, and counts as another.
     let trash = step("fs_trash", &["reports/a.txt"]);
     goal.propose(T0, trash, Presence::Here, &DOOR).unwrap();
-    assert_eq!(goal.answered(), Err(Refusal::NotAQuestion));
+    assert_eq!(goal.answered("x"), Err(Refusal::NotAQuestion));
     assert_eq!(goal.asked, 2);
 }
 
@@ -1201,7 +1201,7 @@ fn a_question_with_no_words_still_says_the_agent_has_one_and_cancel_closes_it() 
     let mut goal = goal();
     goal.clarify("\n\u{7f}").unwrap();
     assert_eq!(goal.waiting.as_ref().unwrap().why, "??");
-    goal.answered().unwrap();
+    goal.answered("the reports folder").unwrap();
     goal.clarify("").unwrap();
     assert_eq!(
         goal.waiting.as_ref().unwrap().why,

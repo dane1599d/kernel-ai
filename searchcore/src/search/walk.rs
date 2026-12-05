@@ -237,6 +237,8 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     /// Commits the batch so far and starts the next.
     fn flush(&mut self, walk: &mut Walk) -> Result<(), String> {
         self.commit(core::mem::take(&mut walk.pending.records), walk.since)?;
+        // Another batch follows: a writer waiting on `fs` gets in first.
+        self.store.gap();
         walk.pending = Pending::new(&self.index);
         Ok(())
     }
