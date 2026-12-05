@@ -74,8 +74,14 @@ pub(super) fn open(state: &mut State) {
     if state.start.is_some() {
         return;
     }
+    // An agent's row is no app: Start gives agents a heading of their own
+    // (P4d-2); until then the sheet leaves them out.
     let mut apps: Vec<App> = match rows() {
-        Ok(rows) => rows.into_iter().map(app).collect(),
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|r| r.kind != "agent")
+            .map(app)
+            .collect(),
         Err(why) => {
             println!("desktop: the Apps sheet has no package rows: {why}");
             Vec::new()

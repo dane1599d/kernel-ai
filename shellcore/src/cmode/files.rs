@@ -182,7 +182,7 @@ impl Shell {
             "ran",
             alloc::vec![done],
         );
-        self.save_log();
+        self.save_log_marking(id);
         // `undo` at c> reverts it: an entry with a log entry and no cc step.
         self.c.seq += 1;
         self.c.ran.push(Ran {

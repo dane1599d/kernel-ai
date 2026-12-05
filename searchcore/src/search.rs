@@ -20,6 +20,17 @@ use semindex::{Embedder, Header, Index, Query, Record, Refused, Scope};
 /// Most files in one batch: each batch is one kaifs transaction, and a crash loses
 /// at most one.
 pub const BATCH_FILES: usize = 16;
+/// The most of the index file the OS half reads back: past it the file is not
+/// read, and every start rebuilds. The OS half's own cap is this.
+pub const MAX_INDEX: usize = 8 << 20;
+/// The index file's length past which a commit may be followed by writing it
+/// anew from the entries it holds: half the cap.
+pub const COMPACT_AT: usize = MAX_INDEX / 2;
+/// Room kept under [`MAX_INDEX`]: a file within this of it is written anew
+/// whenever that frees as much, whatever it last came to.
+pub const CAP_SLACK: usize = 1 << 20;
+/// How long a cut listing waits between reconciles of the whole home folder.
+pub const CUT_RECONCILE_NS: u64 = 60 * 1_000_000_000;
 /// How long the embedding model stays mapped unused: 5 minutes (ADR 0013 question
 /// 2's default).
 pub const IDLE_NS: u64 = 5 * 60 * 1_000_000_000;
@@ -53,6 +64,18 @@ pub struct Search<F, S, M> {
     /// `fs`'s fallback count at the last full reconcile; `None` before the first,
     /// which every start does.
     fallbacks: Option<u64>,
+    /// The index file's length as this process knows it: read, appended or
+    /// written.
+    stored: usize,
+    /// What the file came to when it was last written anew, so an index that is
+    /// itself large is not written anew at every batch.
+    compacted: usize,
+    /// [`COMPACT_AT`], [`MAX_INDEX`] and [`CAP_SLACK`], fields so a test can lower them.
+    pub(crate) compact_at: usize,
+    pub(crate) read_cap: usize,
+    pub(crate) cap_slack: usize,
+    /// When a cut listing last had the whole home folder reconciled.
+    pub(crate) cut_reconciled: Option<u64>,
 }
 
 impl<F: Files, S: Store, M: Models> Search<F, S, M> {
@@ -73,6 +96,12 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             folders: BTreeMap::new(),
             tries: BTreeMap::new(),
             fallbacks: None,
+            stored: 0,
+            compacted: 0,
+            compact_at: COMPACT_AT,
+            read_cap: MAX_INDEX,
+            cap_slack: CAP_SLACK,
+            cut_reconciled: None,
         };
         let opened = search.load()?;
         Ok((search, opened))
@@ -117,6 +146,11 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                     self.store.truncate(opened.committed)?;
                 }
                 self.index = opened.index;
+                self.stored = opened.committed;
+                // Dead records and all: what it holds live is not known until it
+                // is written whole, so it is written at the first batch past the
+                // threshold, never later for having started large.
+                self.compacted = 0;
                 Ok(Opened::Read { torn: opened.torn })
             }
             Some(Err(why)) => {
@@ -133,6 +167,8 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     fn fresh(&mut self, header: Header) -> Result<(), String> {
         let bytes = semindex::fresh(&header).map_err(|why| String::from(why.why()))?;
         self.store.replace(&bytes)?;
+        self.stored = bytes.len();
+        self.compacted = bytes.len();
         self.index = Index::new(header);
         Ok(())
     }
@@ -176,7 +212,9 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
         for record in &records {
             batch.push(record).map_err(|why| String::from(why.why()))?;
         }
-        self.store.append(&batch.commit(generation))?;
+        let bytes = batch.commit(generation);
+        self.store.append(&bytes)?;
+        self.stored += bytes.len();
         for record in records {
             if let Err(why) = self.index.apply(record) {
                 self.load()?;
@@ -184,7 +222,24 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             }
         }
         self.index.generation = generation;
+        self.compact();
         Ok(())
+    }
+
+    /// Writes the file anew when appends have made it past [`COMPACT_AT`] and
+    /// twice what it came to when last written whole, or within [`CAP_SLACK`] of
+    /// [`MAX_INDEX`] with that much to free. The batch is already
+    /// committed: a rewrite that fails leaves the file as it was, and is tried
+    /// at the next batch.
+    fn compact(&mut self) {
+        let doubled = self.stored > self.compacted.saturating_mul(2);
+        // Near the cap a restart would rebuild everything: written anew when that
+        // frees a slack's worth, even if the index is itself over half of it.
+        let near_cap = self.stored > self.read_cap.saturating_sub(self.cap_slack)
+            && self.stored > self.compacted.saturating_add(self.cap_slack);
+        if self.stored > self.compact_at && (doubled || near_cap) {
+            let _ = self.rewrite(self.index.generation);
+        }
     }
 
     /// Writes the index file anew from the entries it holds, closed at
@@ -205,6 +260,8 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
         }
         bytes.extend(batch.commit(generation));
         self.store.replace(&bytes)?;
+        self.stored = bytes.len();
+        self.compacted = bytes.len();
         self.index.generation = generation;
         Ok(())
     }

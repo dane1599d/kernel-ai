@@ -31,22 +31,25 @@ impl FakeHost {
 
     /// As `Files` when `fs` took the open action's Commit and said nothing
     /// ([`FakeHost::commit_unknown`]): the changes stand, as far as anyone
-    /// knows, and the shell cannot tell whether they landed.
+    /// knows, and the shell cannot tell whether they landed. With no action
+    /// open, the next log write gets that no answer all the same.
     pub(super) fn unanswered_commit(&self) -> Option<Result<(), crate::LogFailed>> {
         if !self.commit_unknown.get() {
             return None;
         }
-        let open = self.open_txn.take()?;
+        let open = self.open_txn.take();
         self.commit_unknown.set(false);
-        self.with_ledger(|l| l.take_for_commit());
-        self.with_ledger(|l| l.commit_unknown(open as u64 + 1));
-        if self.unknown_dropped.get() {
-            // It never landed: its changes and number are gone.
-            let (before, _) = self.txns.borrow_mut().remove(open);
-            *self.files.borrow_mut() = before;
+        if let Some(open) = open {
+            self.with_ledger(|l| l.take_for_commit());
+            self.with_ledger(|l| l.commit_unknown(open as u64 + 1));
+            if self.unknown_dropped.get() {
+                // It never landed: its changes and number are gone.
+                let (before, _) = self.txns.borrow_mut().remove(open);
+                *self.files.borrow_mut() = before;
+            }
         }
         Some(crate::ledger::after_commit(
-            open as u64 + 1,
+            open.map_or(0, |open| open as u64 + 1),
             crate::ledger::CommitAnswer::Unknown(String::from("no reply")),
         ))
     }

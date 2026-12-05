@@ -548,6 +548,8 @@ pub(super) const CASES: &[TestCase] = &[
         expect: &[
             "up; maint agent",
             "maint-propose: maint and the crasher are up",
+            "maint: reading the system events after record",
+            "maint: the model's state is ",
             "crasher restarted 3 times in 10 minutes. See whether it is running with ps?",
             "The CPU has been over 4% busy for 4 seconds. See what is running with ps?",
             "desktop: the panel shows the agents: maint working",

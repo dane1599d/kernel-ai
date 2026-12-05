@@ -23,6 +23,14 @@ const PAGE: u32 = 128;
 
 pub struct Home {
     pub dir: Handle,
+    /// A listing cut at its limit has been said, until one is not.
+    told: bool,
+}
+
+impl Home {
+    pub fn new(dir: Handle) -> Self {
+        Self { dir, told: false }
+    }
 }
 
 /// Closes `handle` when dropped.
@@ -71,8 +79,9 @@ impl Home {
 
     /// Everything under `folder`, any depth, from the listings' names: only
     /// folders are opened, one at a time, and none past [`MAX_PATH`] is
-    /// descended into. Past [`MAX_LISTED`] the rest is left out.
-    fn list(&self, folder: &str) -> Result<Vec<Listed>, String> {
+    /// descended into. Past [`MAX_LISTED`] the rest is left out, and the
+    /// answer says it was cut.
+    fn list(&self, folder: &str) -> Result<(Vec<Listed>, bool), String> {
         let rights = Rights::READ | Rights::ENUMERATE;
         let mut out = Vec::new();
         let mut folders = Vec::from([String::from(folder)]);
@@ -94,8 +103,7 @@ impl Home {
                 };
                 for name in names {
                     if out.len() >= MAX_LISTED {
-                        println!("search: more than {MAX_LISTED} objects; the rest is not indexed");
-                        return Ok(out);
+                        return Ok((out, true));
                     }
                     let path = format!("{at}/{}", name.name);
                     if name.kind == Kind::Dir && path.len() <= MAX_PATH {
@@ -113,7 +121,7 @@ impl Home {
                 }
             }
         }
-        Ok(out)
+        Ok((out, false))
     }
 }
 
@@ -146,13 +154,18 @@ impl Files for Home {
                 rows: Vec::new(),
                 generation,
                 fallbacks,
+                truncated: false,
             });
         }
         // The home folder's own object too: a file trashed straight from it
         // changes only the home folder, and the walk learns of it there.
         let (home, _) = self.open(HOME, Rights::READ)?.ok_or("no home folder")?;
-        let mut paths: BTreeMap<u64, String> = self
-            .list(HOME)?
+        let (listed, truncated) = self.list(HOME)?;
+        if truncated && !self.told {
+            println!("search: more than {MAX_LISTED} objects; the rest is not indexed");
+        }
+        self.told = truncated;
+        let mut paths: BTreeMap<u64, String> = listed
             .into_iter()
             .map(|listed| (listed.object, listed.path))
             .collect();
@@ -168,6 +181,7 @@ impl Files for Home {
             rows,
             generation,
             fallbacks,
+            truncated,
         })
     }
 
@@ -186,7 +200,7 @@ impl Files for Home {
 
     fn files_under(&mut self, folder: &str) -> Result<Vec<Changed>, String> {
         let mut out = Vec::new();
-        for listed in self.list(folder)? {
+        for listed in self.list(folder)?.0 {
             // A file's stat is what the walk compares with the entry indexed.
             let stat = match listed.kind {
                 // A folder's row is used for its object and path alone.
