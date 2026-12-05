@@ -257,7 +257,7 @@ pub fn check() -> Result<(), &'static str> {
 const ANSWER_GOAL_LINE: &str = "move the reports in notes/q3 into folders and keep at it";
 /// The line that has Kai call `goal_answer(1, ...)`: `ANSWER_LINE`, the card's
 /// exact words, and the same words typed as the person's own line.
-const ANSWER_LINE: &str = "answer goal 1: the reports are in notes/q3";
+const ANSWER_LINE: &str = "answer goal 1 the reports are in notes/q3";
 const ANSWER_WORDS: &str = "the reports are in notes/q3";
 const ANSWER_TYPED: &[u8] = b"goal_answer 1 the reports are in notes/q3";
 /// `n` down and up: a card's first arms it, the second answers it.

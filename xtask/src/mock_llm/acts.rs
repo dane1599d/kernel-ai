@@ -470,7 +470,7 @@ pub(super) const CHECKIN_LINE: &str = "move the files in notes/q3 into folders w
 /// person's answer (`goalcore::planner::plan_line`), and then says it is done.
 pub(super) const ANSWER_GOAL_LINE: &str =
     "move the reports in notes/q3 into folders and keep at it";
-pub(super) const ANSWER_LINE: &str = "answer goal 1: the reports are in notes/q3";
+pub(super) const ANSWER_LINE: &str = "answer goal 1 the reports are in notes/q3";
 const ANSWER_TEXT: &str = "move the reports in notes/q3 into folders";
 const ANSWER_QUESTION: &str =
     r#"{"name":"clarify","arguments":{"question":"Which folder holds the reports?","options":[]}}"#;
