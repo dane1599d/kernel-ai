@@ -35,6 +35,7 @@ fn image() -> Image {
         ],
         keys: keys(1),
         packages: Vec::new(),
+        mirrored: Vec::new(),
         now: NOW,
     }
 }

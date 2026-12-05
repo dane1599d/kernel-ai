@@ -16,6 +16,7 @@ use crate::store::{PIECE, Source, Volume};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use kaituf::meta::TargetFile;
 use kaituf::updater::{Cache, Remote, Updater};
 
 /// The role that lists every package (ADR 0011 §3), delegated by `targets`.
@@ -162,13 +163,17 @@ pub struct Listing {
     pub refused: Vec<(String, String)>,
     /// Each listed package's index entry, for the catalogue (`crate::catalog`).
     pub indexes: Vec<Index>,
+    /// Each agent's target, as the role lists it: never in `entries` nor
+    /// `indexes`, so no app install takes one. `pkg` fetches each once with
+    /// [`pin_agent`] and offers only what checks as an agent.
+    pub agents: Vec<TargetFile>,
 }
 
 /// The repository's packages at `now` (seconds since 1970 UTC): its metadata
 /// refreshed from `cache`, which must hold a trusted root, then every target of
 /// [`ROLE`] as an index entry. An error means the metadata did not verify, and
-/// nothing is listed; a target whose entry does not parse, or an agent's, is
-/// refused by name.
+/// nothing is listed; a target whose entry does not parse is refused by name,
+/// and an agent's is listed apart ([`Listing::agents`]).
 /// `remote` is a [`Mirror`], or the online repository (`crate::online`).
 pub fn index(remote: &mut dyn Remote, cache: &mut dyn Cache, now: u64) -> Result<Listing, String> {
     let tuf = |e: kaituf::Error| e.to_string();
@@ -181,16 +186,16 @@ pub fn index(remote: &mut dyn Remote, cache: &mut dyn Cache, now: u64) -> Result
         let parsed = found.and_then(|target| {
             Index::parse(&target).and_then(|index| {
                 index.check_path(&target)?;
-                // An agent installs from the image's repository alone, where
-                // `pkg` checks it as one before it is offered (P4b).
-                if index.kind == crate::header::Kind::Agent.name() {
-                    return Err("an agent is not taken from a mirror".into());
-                }
-                Ok((index.entry()?, index))
+                Ok((index.entry()?, index, target))
             })
         });
         match parsed {
-            Ok((entry, index)) => {
+            // An agent is never an app install's (P4b): `pkg` checks it as an
+            // agent from bytes it pins first.
+            Ok((_, index, target)) if index.kind == crate::header::Kind::Agent.name() => {
+                listing.agents.push(target);
+            }
+            Ok((entry, index, _)) => {
                 listing.entries.push(entry);
                 listing.indexes.push(index);
             }
@@ -198,6 +203,41 @@ pub fn index(remote: &mut dyn Remote, cache: &mut dyn Cache, now: u64) -> Result
         }
     }
     Ok(listing)
+}
+
+/// Agent `target`, as [`index`] listed it under metadata verified then, fetched
+/// whole from `source` and checked: at most `max` bytes, which is refused
+/// before a byte is asked for; its length and SHA-256 the target's; its
+/// header the index entry's ([`crate::image::entry_and_index`]). The bytes
+/// are what an install takes later, so a listing changed since can change
+/// nothing (P4b). Its manifest is the caller's to check, as hostile.
+pub fn pin_agent(
+    source: &mut dyn Source,
+    target: &TargetFile,
+    max: u64,
+) -> Result<(Entry, Vec<u8>, Index), String> {
+    if target.length > max {
+        return Err(format!(
+            "it is {} bytes, past the {max} an agent package may be",
+            target.length
+        ));
+    }
+    let entry = Index::parse(target)?.entry()?;
+    let mut bytes = Vec::with_capacity(usize::try_from(target.length).unwrap_or(0));
+    while (bytes.len() as u64) < target.length {
+        let want = PIECE.min(usize::try_from(target.length - bytes.len() as u64).unwrap_or(PIECE));
+        let piece = source.fetch(&entry, bytes.len() as u64, want)?;
+        if piece.is_empty() {
+            break;
+        }
+        bytes.extend_from_slice(&piece[..piece.len().min(want)]);
+    }
+    kaituf::updater::check_target(target, &bytes).map_err(|e| e.to_string())?;
+    let (entry, index) = crate::image::entry_and_index(target, &bytes)?;
+    if index.kind != crate::header::Kind::Agent.name() {
+        return Err(format!("its header says {}, not agent", index.kind));
+    }
+    Ok((entry, bytes, index))
 }
 
 /// The package names the mirror's [`ROLE`] listed when this device last

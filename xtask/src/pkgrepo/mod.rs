@@ -17,6 +17,7 @@
 
 mod agents;
 pub mod chunks;
+pub mod mirror_agents;
 pub mod mirrors;
 pub mod models;
 mod serve;
@@ -24,6 +25,8 @@ pub(crate) mod tuf;
 
 #[cfg(test)]
 mod image_tests;
+#[cfg(test)]
+mod mirror_agent_tests;
 #[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]
@@ -224,6 +227,8 @@ pub struct Image {
     /// the root the image carries checks both.
     pub keys: Keys,
     pub packages: Vec<Package>,
+    /// The online catalogue's test agents, for [`mirrors::MirrorKind::Agents`].
+    pub mirrored: Vec<Package>,
     pub now: Time,
 }
 
@@ -255,6 +260,7 @@ pub fn image(root: &Path, versions: &[Module]) -> Result<Image, String> {
         offering: as_modules(image_layout(offering)?)?,
         keys,
         packages,
+        mirrored: mirror_agents::mirrored(versions)?,
         now,
     })
 }
@@ -355,7 +361,12 @@ pub fn online_repository(
     image: &Image,
     kind: mirrors::MirrorKind,
 ) -> Result<crate::mock_https::Content, String> {
-    let repository = mirrors::build(kind, &image.packages, &image.keys, image.now)?;
+    let repository = match kind {
+        mirrors::MirrorKind::Agents => {
+            mirrors::with_agents(&image.packages, &image.mirrored, &image.keys, image.now)?
+        }
+        _ => mirrors::build(kind, &image.packages, &image.keys, image.now)?,
+    };
     Ok(online_content(&repository))
 }
 

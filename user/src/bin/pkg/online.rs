@@ -20,14 +20,21 @@
 //!   refused by the handle before any query leaves; then [`FROM_MIRROR`] installs;
 //! - `online-again` (boot 2): undo, then the same install again, from the store;
 //! - `online-tampered`, `online-rollback`: the repository is tampered with, and
-//!   the install is refused by name.
+//!   the install is refused by name;
+//! - `online-agent` (P4b's follow-up): the listing alone, whose agents are
+//!   fetched once, pinned and checked as the image's are, and held as offers
+//!   (`local::agent_mirror`) for the shell's `install <name>` to ask about.
+//!   Nothing is installed here, and `pkg` holds no way to the repository
+//!   after it: an install takes the held bytes.
 
-use super::{Calls, Repository, dated, image, install_from, seed_root};
+use super::local::agent_mirror;
+use super::{Calls, KNOWN, Repository, dated, image, install_from, seed_root};
 use alloc::format;
 use alloc::string::String;
 use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP};
 use kainet::http::{Dial, TlsConnect};
 use kaipkg::fsvol::FsVolume;
+use kaipkg::mirror::TufCache;
 use kaipkg::online::{Hosts, Online};
 use user::tls::{self, NetDial};
 use user::{println, sys};
@@ -37,6 +44,15 @@ use user::{println, sys};
 const REQUEST_NS: u64 = 120_000_000_000;
 /// A name no repository host has, which the handle must refuse to resolve.
 const OFF_LIST: &str = "elsewhere.kai.test";
+
+/// The `step=` words this module runs.
+pub(crate) const STEPS: [&str; 5] = [
+    "online",
+    "online-again",
+    "online-tampered",
+    "online-rollback",
+    "online-agent",
+];
 
 /// Whether the plan line asks for xtask's HTTPS mock (`online=test`).
 fn test_repository(args: &str) -> bool {
@@ -89,7 +105,10 @@ pub(crate) fn run(vol: &mut FsVolume<Calls>, step: &str, args: &str) -> Result<S
     let config = tls::config().map_err(|e| format!("no TLS configuration: {e:?}"))?;
     let connect = TlsConnect { config, dial };
     let clock = || sys::time_ns();
-    let source = Online::new(Hosts::mock(), connect, &clock, REQUEST_NS);
+    let mut source = Online::new(Hosts::mock(), connect, &clock, REQUEST_NS);
+    if step == "online-agent" {
+        return agents(vol, &mut source, time.0);
+    }
     install_from(
         vol,
         step,
@@ -100,4 +119,29 @@ pub(crate) fn run(vol: &mut FsVolume<Calls>, step: &str, args: &str) -> Result<S
             requests: |source| source.requests,
         },
     )
+}
+
+/// `online-agent`: the repository's listing, its packages for the catalogue
+/// and its agents pinned as offers; how many, and how many requests it took.
+fn agents(
+    vol: &mut FsVolume<Calls>,
+    source: &mut Online<'_, TlsConnect<NetDial>>,
+    now: u64,
+) -> Result<String, String> {
+    let what = "the online catalogue";
+    let listing = match kaipkg::mirror::index(source, &mut TufCache { vol }, now) {
+        Ok(listing) => listing,
+        Err(why) => return Ok(format!("{what}'s index is refused: {why}")),
+    };
+    for (path, why) in &listing.refused {
+        println!("pkg: {what}'s {path} is refused: {why}");
+    }
+    KNOWN.lock().1 = listing.indexes.clone();
+    let offered = agent_mirror::pin(source, &listing.agents, what);
+    Ok(format!(
+        "{what} lists {} packages and offers {offered} of its {} agents, in {} requests",
+        listing.entries.len(),
+        listing.agents.len(),
+        source.requests
+    ))
 }

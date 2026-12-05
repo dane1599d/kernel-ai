@@ -23,6 +23,7 @@
 //! route (the desktop's catalogue, say) reads, never installs or switches.
 
 pub(crate) mod agent;
+pub(crate) mod agent_mirror;
 
 use super::{BootRepo, Calls, IMAGE_NAMES, KNOWN, NoLedger, now, start_apps, withdraw_apps};
 use alloc::format;

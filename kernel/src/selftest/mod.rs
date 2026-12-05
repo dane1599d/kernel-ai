@@ -109,6 +109,10 @@ pub enum SelfTest {
     /// the card's Allow under a new badge each time; undo and remove stop it
     /// and drop its ask, and undo of the remove brings it back.
     AgentPkgInstall,
+    /// `agent-mirror-install` (P4b's follow-up): an agent the online
+    /// catalogue offers installs from the bytes `pkg` pinned at the listing;
+    /// a hostile one and one served wrong are refused there by name.
+    AgentMirrorInstall,
     /// `app-build` ("Kai builds apps"): a typed line builds an app in the
     /// background, its install card opens by itself, and an Allow installs and
     /// opens it; `app-build-deny` (`deny`): a Deny installs nothing.

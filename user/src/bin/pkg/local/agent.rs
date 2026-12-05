@@ -37,6 +37,7 @@
 
 use super::super::{BootRepo, CALL_MS, KNOWN, Memory, NoLedger, app_artifact, now, supervisor};
 use super::ACTION;
+use super::agent_mirror;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -54,7 +55,7 @@ pub(crate) const TEST_BOOT: &str = "test.boot";
 /// The bytes of an object `agent-list` reads for its header.
 const HEAD_BYTES: u32 = 4096;
 /// The most bytes an agent package may be: its component and a header.
-const MAX_PACKAGE: u64 = kabi::live::MAX_ARTIFACT as u64 + 64 * 1024;
+pub(crate) const MAX_PACKAGE: u64 = kabi::live::MAX_ARTIFACT as u64 + 64 * 1024;
 
 type Vol = FsVolume<super::super::Calls>;
 
@@ -74,10 +75,11 @@ pub(crate) fn offer(agents: &[(Entry, Vec<u8>, Index)]) {
 pub(crate) fn manifest(vol: &mut Vol, name: &str) -> Result<String, String> {
     let (bytes, place) = match installed(vol, name)? {
         Some(bytes) => (bytes, "installed"),
-        None => {
-            let sha = offered(name)?;
-            (kaipkg::image::fetch(&mut BootRepo, name, &sha)?.1, "image")
-        }
+        None => match (offered(name), agent_mirror::bytes(name)) {
+            (Ok(sha), _) => (kaipkg::image::fetch(&mut BootRepo, name, &sha)?.1, "image"),
+            (Err(_), Some(bytes)) => (bytes, "mirror"),
+            (Err(why), None) => return Err(why),
+        },
     };
     let checked = check(&bytes, name)?;
     // The manifest's network is held to the line before the card shows it.
@@ -112,12 +114,17 @@ pub(crate) fn install_signed(vol: &mut Vol, rest: &str) -> Result<String, String
     if stored(vol, name)?.is_some() {
         return Err(format!("{name} is installed already"));
     }
-    // Only what the image offers, which passed `offer`'s checks: not another
-    // version of it, nor one whose index grant is not its count of actions.
-    if offered(name)? != sha {
-        return Err(format!("the image offers {name} at another sha256"));
-    }
-    let (entry, bytes) = kaipkg::image::fetch(&mut BootRepo, name, &sha)?;
+    // Only what the image offers, which passed `offer`'s checks, or the bytes
+    // the online catalogue's listing pinned: not another version of it, nor
+    // one whose index grant is not its count of actions.
+    let (entry, bytes) = match offered(name) {
+        Ok(offered) if offered != sha => {
+            return Err(format!("the image offers {name} at another sha256"));
+        }
+        Ok(_) => kaipkg::image::fetch(&mut BootRepo, name, &sha)?,
+        Err(why) if !agent_mirror::holds(name) => return Err(why),
+        Err(_) => agent_mirror::take(name, &sha)?,
+    };
     let checked = check(&bytes, name)?;
     let store = Store::default();
     let mut ledger = NoLedger;
