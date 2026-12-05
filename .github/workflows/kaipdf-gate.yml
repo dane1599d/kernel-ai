@@ -1,0 +1,87 @@
+name: kaipdf gate
+
+# P6 plan M-3's host gate for `kaipdf` (PDF's host half, a wrapper over hayro
+# 0.9): spike G13's 20 PDFs, made on the runner by the spike's own
+# `make_corpus.py` (13 generated, 7 fetched from pdf.js at its pinned commit),
+# rendered by kaipdf and by `pdftoppm`, and compared with the spike's pixel
+# limits (kaipdf/tests/corpus.rs). Page counts, the password PDF's error and
+# the peak memory of each file (under 384 MiB) are checked too. No PDF is
+# committed and nothing is uploaded: the results are in this job's log. Runs on
+# a GitHub runner, never on a developer's PC.
+
+on:
+  pull_request:
+    paths:
+      - kaipdf/**
+      - .github/workflows/kaipdf-gate.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The spike's branch, whose make_corpus.py makes the corpus (ADR 0000:43:
+  # the branch is never merged).
+  SPIKE: spike/hayro-pdf
+  # 384 MiB, in KiB, as /usr/bin/time reports it.
+  RSS_LIMIT_KIB: 393216
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Poppler, qpdf, Noto CJK and the corpus tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq poppler-utils qpdf fonts-noto-cjk
+          pdftoppm -v 2>&1 | head -1
+          qpdf --version | head -1
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q reportlab==4.2.5 pillow==11.0.0
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build the gate
+        run: cargo test -p kaipdf --release --test corpus --no-run --locked
+      - name: Make the corpus and the pdftoppm references
+        run: |
+          git fetch --depth=1 origin "$SPIKE"
+          git show FETCH_HEAD:spikes/p6-pdf/make_corpus.py > /tmp/make_corpus.py
+          /tmp/venv/bin/python /tmp/make_corpus.py /tmp/corpus
+          mkdir -p /tmp/refs
+          while IFS=$'\t' read -r name kind dpi; do
+            stem="${name%.pdf}"
+            mkdir -p "/tmp/refs/$stem"
+            # poppler refuses some files (the cut one, the password one): no
+            # reference, as in the spike.
+            timeout 300 pdftoppm -r "$dpi" -l 50 -png "/tmp/corpus/$name" "/tmp/refs/$stem/page" \
+              || echo "pdftoppm refused $name"
+          done < /tmp/corpus/index.tsv
+      - name: Run the gate, each PDF on its own under /usr/bin/time
+        env:
+          KAIPDF_CORPUS: /tmp/corpus
+          KAIPDF_REFS: /tmp/refs
+          KAIPDF_CJK_FONT: /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+        run: |
+          BIN=$(cargo test -p kaipdf --release --test corpus --no-run --locked --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "corpus") | .executable' | tail -1)
+          echo "gate binary: $BIN"
+          failed=0
+          printf '%-30s %10s  %s\n' file 'peak KiB' result
+          while IFS=$'\t' read -r name kind dpi; do
+            set +e
+            KAIPDF_ONLY="$name" /usr/bin/time -f 'RSS %M' -o /tmp/rss "$BIN" --nocapture \
+              > "/tmp/out.$name" 2>&1
+            code=$?
+            set -e
+            rss=$(sed -n 's/^RSS //p' /tmp/rss)
+            result=ok
+            [ "$code" -eq 0 ] || result="FAILED ($code)"
+            [ "${rss:-0}" -le "$RSS_LIMIT_KIB" ] || result="$result PEAK OVER 384 MiB"
+            printf '%-30s %10s  %s\n' "$name" "$rss" "$result"
+            grep -E 'kaipdf gate|panicked|the gate failed|^[A-Za-z0-9_.-]+: ' "/tmp/out.$name" || true
+            [ "$result" = ok ] || failed=1
+          done < /tmp/corpus/index.tsv
+          exit $failed
