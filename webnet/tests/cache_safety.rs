@@ -150,22 +150,44 @@ fn a_304_updates_only_the_response_its_validator_names() {
         c.freshen(id, &h(&[("last-modified", &lm)]), later, later),
         Ok(())
     );
-    // No validator at all: only when there is one response for the URL.
+    // No validator in the 304 (RFC 9111 4.3.4): only a stored response that has
+    // none either, and is the only one for the URL, is selected.
     let mut c = Cache::new();
     let (en, _) = two_variants(&mut c);
     assert_eq!(
         c.freshen(en, &h(&[("x", "1")]), later, later),
         Err(Freshen::Mismatch)
     );
+    // One response, but it has a validator: not selected by a 304 with none.
     let mut c = Cache::new();
     let id = c.store(&req(&PART, &none), ok(&weak, "x"), T0, T0).unwrap();
+    assert_eq!(
+        c.freshen(id, &h(&[("x", "1")]), later, later),
+        Err(Freshen::Mismatch)
+    );
+    // One response, no validator: selected.
+    let bare = [("cache-control", "max-age=1")];
+    let mut c = Cache::new();
+    let id = c.store(&req(&PART, &none), ok(&bare, "x"), T0, T0).unwrap();
     assert_eq!(c.freshen(id, &h(&[("x", "1")]), later, later), Ok(()));
-    // One response for the URL in another partition does not make it "only one".
+    // Two of them, in two partitions, do not make one of them "the only one":
+    // each partition counts its own.
     let mut c = Cache::new();
-    let id = c.store(&req(&PART, &none), ok(&weak, "x"), T0, T0).unwrap();
-    c.store(&req(&OTHER, &none), ok(&weak, "x"), T0, T0)
+    let id = c.store(&req(&PART, &none), ok(&bare, "x"), T0, T0).unwrap();
+    c.store(&req(&OTHER, &none), ok(&bare, "x"), T0, T0)
         .unwrap();
     assert_eq!(c.freshen(id, &h(&[("x", "1")]), later, later), Ok(()));
+    // But two variants in one partition are not unique.
+    let mut c = Cache::new();
+    let vary = [("vary", "accept-language"), ("cache-control", "max-age=1")];
+    let en = h(&[("accept-language", "en")]);
+    let fr = h(&[("accept-language", "fr")]);
+    let id = c.store(&req(&PART, &en), ok(&vary, "e"), T0, T0).unwrap();
+    c.store(&req(&PART, &fr), ok(&vary, "f"), T0, T0).unwrap();
+    assert_eq!(
+        c.freshen(id, &h(&[("x", "1")]), later, later),
+        Err(Freshen::Mismatch)
+    );
 }
 
 /// LOW 13: a 304 that changes what the response varies on drops it.
@@ -348,4 +370,39 @@ fn a_date_in_the_future_does_not_win_forever() {
         panic!()
     };
     assert_eq!(hit.response.body, b"newer");
+}
+
+/// LOW F: `Vary` and the validators are read as received: a `Connection` that
+/// names them neither takes them away nor changes which request gets the response.
+#[test]
+fn connection_cannot_hide_vary_or_a_validator() {
+    let en = h(&[("accept-language", "en")]);
+    let fr = h(&[("accept-language", "fr")]);
+    let mut c = Cache::new();
+    let hs = [
+        ("connection", "vary, etag, cache-control"),
+        ("vary", "accept-language"),
+        ("etag", "\"a\""),
+        ("cache-control", "max-age=1"),
+    ];
+    c.store(&req(&PART, &en), ok(&hs, "english"), T0, T0)
+        .unwrap();
+    // Served to the same request, not to another that the `Vary` tells apart.
+    assert_eq!(state(&mut c, &PART, &en, T0), "fresh");
+    assert_eq!(state(&mut c, &PART, &fr, T0), "miss");
+    // And it can be revalidated: the `ETag` is still there to send.
+    let Lookup::Stale { conditional, .. } = c.lookup(&req(&PART, &en), T0 + 5) else {
+        panic!()
+    };
+    assert_eq!(conditional, vec![("if-none-match", "\"a\"".to_string())]);
+    // A response whose only validator is one a `Connection` names is stored to
+    // be revalidated, as the lines said it had one.
+    let mut c = Cache::new();
+    let none = Headers::new();
+    let hs = [
+        ("connection", "etag"),
+        ("etag", "\"a\""),
+        ("cache-control", "max-age=0"),
+    ];
+    assert!(c.store(&req(&PART, &none), ok(&hs, "x"), T0, T0).is_ok());
 }

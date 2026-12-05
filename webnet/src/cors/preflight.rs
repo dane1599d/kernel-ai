@@ -174,12 +174,14 @@ fn list(h: &Headers, name: &str) -> Result<Vec<String>, Refusal> {
 }
 
 /// Fetch 4.8 "CORS-preflight fetch", step on the response: the CORS check must
-/// pass (with the preflight's own credentials mode), the status be 2xx, the
+/// pass (with the preflight's own credentials mode, and the origin `null` once
+/// the request is tainted, as the preflight was sent with it), the status be 2xx, the
 /// method allowed (a safelisted one needs no listing), and every unsafe header
 /// listed by name (`*` covers them when credentials are not included, but never
 /// `Authorization`, which must be named).
 pub fn check_preflight(req: &Request, status: u16, resp: &Headers) -> Result<Permit, Refusal> {
-    cors_check(req.origin(), req.credentials(), resp).map_err(|_| Refusal::Preflight)?;
+    cors_check(&req.serialized_origin(), req.credentials(), resp)
+        .map_err(|_| Refusal::Preflight)?;
     if !(200..=299).contains(&status) {
         return Err(Refusal::Preflight);
     }

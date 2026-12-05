@@ -5,8 +5,8 @@
 //!
 //! A header that does not follow the grammar is ignored whole (6.1: the user
 //! agent must ignore it), a `max-age` too large is held to [`MAX_AGE_CAP`], and
-//! the store holds at most [`MAX_HOSTS`] hosts, the one expiring first going
-//! first.
+//! the store holds at most [`MAX_HOSTS`] hosts, and a full one drops the host
+//! that ends first from its largest bucket, so a flood can only push out itself.
 
 use crate::headers::{self, Headers};
 use crate::origin;
@@ -20,8 +20,8 @@ use alloc::vec::Vec;
 pub const MAX_AGE_CAP: u64 = 2 * 365 * 86_400;
 /// Hosts kept.
 pub const MAX_HOSTS: usize = 1024;
-/// Hosts kept under one registrable-looking domain (its last two labels, until
-/// this crate has a public-suffix list): a site, or one that has got a
+/// Hosts kept under one registrable-looking domain (one label past a public
+/// suffix, from a small built-in list): a site, or one that has got a
 /// certificate for many names, cannot fill the store alone.
 pub const MAX_PER_DOMAIN: usize = 64;
 /// A `Strict-Transport-Security` value longer than this is refused unread.
@@ -53,10 +53,6 @@ pub enum Refused {
     /// More than 128 directives: too many to read whole, so the header is
     /// ignored (6.1), never read as a shorter one.
     TooMany,
-    /// The store is full ([`MAX_HOSTS`]) of hosts that have not ended. A new host
-    /// is refused; one known is never evicted to make room, or a page of another
-    /// origin could flush what the person's own sites asked for.
-    Full,
     /// [`MAX_PER_DOMAIN`] hosts of this domain are kept already.
     DomainFull,
     /// The host is an IP address (8.1: it must be ignored).
@@ -160,7 +156,9 @@ fn ends_in_number(host: &str) -> bool {
 /// [`Refused::IpHost`] (8.1: HSTS is for names), and one too long to be a name is
 /// [`Refused::Host`].
 fn lookup_host(host: &str) -> Result<String, Refused> {
-    let host = host.strip_suffix('.').unwrap_or(host);
+    // Every trailing dot: `bank.test..` is read as `bank.test`, not as a name
+    // this store has never heard of.
+    let host = host.trim_end_matches('.');
     if host.starts_with('[') || host.contains(':') {
         return Err(Refused::IpHost);
     }
@@ -174,12 +172,137 @@ fn lookup_host(host: &str) -> Result<String, Refused> {
     Ok(host)
 }
 
-/// The last two labels of a host: the domain the per-domain cap counts.
+/// Public suffixes of more than one label, and the shared hosts under which
+/// unrelated people each hold a name (a small built-in list: this crate has no
+/// full public-suffix list yet, and the real one will replace it). A bucket is
+/// the one label before the longest of these a host ends with, and that suffix;
+/// under none it is the last two labels. Without this, every `.co.uk` host would
+/// share one bucket, and one site could fill it for all.
+const MULTI_LABEL_SUFFIXES: &[&str] = &[
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "gov.uk",
+    "me.uk",
+    "ltd.uk",
+    "plc.uk",
+    "net.uk",
+    "sch.uk",
+    "com.au",
+    "net.au",
+    "org.au",
+    "edu.au",
+    "gov.au",
+    "id.au",
+    "co.jp",
+    "ne.jp",
+    "or.jp",
+    "ac.jp",
+    "go.jp",
+    "co.nz",
+    "org.nz",
+    "net.nz",
+    "govt.nz",
+    "ac.nz",
+    "co.za",
+    "org.za",
+    "co.in",
+    "net.in",
+    "org.in",
+    "ac.in",
+    "gov.in",
+    "co.kr",
+    "or.kr",
+    "ac.kr",
+    "go.kr",
+    "com.br",
+    "net.br",
+    "org.br",
+    "gov.br",
+    "com.cn",
+    "net.cn",
+    "org.cn",
+    "gov.cn",
+    "edu.cn",
+    "com.tw",
+    "org.tw",
+    "com.hk",
+    "org.hk",
+    "com.sg",
+    "edu.sg",
+    "com.my",
+    "com.ph",
+    "com.vn",
+    "com.tr",
+    "org.tr",
+    "com.mx",
+    "org.mx",
+    "com.ar",
+    "com.co",
+    "com.pe",
+    "com.ve",
+    "com.ua",
+    "com.pl",
+    "net.pl",
+    "org.pl",
+    "co.il",
+    "org.il",
+    "co.id",
+    "or.id",
+    "co.th",
+    "in.th",
+    "com.ng",
+    "com.eg",
+    "com.sa",
+    "com.pk",
+    "com.bd",
+    "co.ke",
+    "co.tz",
+    "co.ug",
+    // Hosts that give names to the public.
+    "github.io",
+    "gitlab.io",
+    "pages.dev",
+    "workers.dev",
+    "netlify.app",
+    "vercel.app",
+    "herokuapp.com",
+    "appspot.com",
+    "blogspot.com",
+    "wordpress.com",
+    "web.app",
+    "firebaseapp.com",
+    "azurewebsites.net",
+    "cloudfront.net",
+    "amazonaws.com",
+    "s3.amazonaws.com",
+    "fly.dev",
+    "onrender.com",
+    "glitch.me",
+    "repl.co",
+    "surge.sh",
+];
+
+/// The bucket a host is counted in (see [`MULTI_LABEL_SUFFIXES`]).
 fn domain_of(host: &str) -> &str {
-    let mut dots = host.rmatch_indices('.');
-    dots.next();
-    match dots.next() {
-        Some((i, _)) => &host[i + 1..],
+    let mut suffix_len = 0;
+    for s in MULTI_LABEL_SUFFIXES {
+        let hit = host == *s || host.strip_suffix(s).is_some_and(|rest| rest.ends_with('.'));
+        if hit && s.len() > suffix_len {
+            suffix_len = s.len();
+        }
+    }
+    let base = if suffix_len > 0 {
+        suffix_len
+    } else {
+        // Two labels: the last one and a dot are the "suffix" to keep one before.
+        host.rfind('.').map_or(host.len(), |i| host.len() - i - 1)
+    };
+    // The bucket is one label more than the suffix.
+    let before = &host[..host.len() - base];
+    let before = before.strip_suffix('.').unwrap_or(before);
+    match before.rfind('.') {
+        Some(i) => &host[i + 1..],
         None => host,
     }
 }
@@ -302,16 +425,43 @@ impl Store {
             }
         }
         if !self.hosts.contains_key(&host) {
-            if self.hosts.len() >= MAX_HOSTS {
-                return Err(Refused::Full);
-            }
             let domain = domain_of(&host);
             if self.hosts.keys().filter(|h| domain_of(h) == domain).count() >= MAX_PER_DOMAIN {
                 return Err(Refused::DomainFull);
             }
+            if self.hosts.len() >= MAX_HOSTS {
+                self.evict_from_largest_bucket();
+            }
         }
         self.hosts.insert(host, known);
         Ok(())
+    }
+
+    /// Makes room by dropping, from the bucket with the most hosts, the one that
+    /// ends first. The largest bucket is the one most likely to be a flood, and
+    /// a site's own few hosts are in small ones; a flood cannot grow past
+    /// [`MAX_PER_DOMAIN`] a bucket, so it takes many registered names to make
+    /// any bucket outweigh an ordinary person's.
+    fn evict_from_largest_bucket(&mut self) {
+        let mut sizes: BTreeMap<&str, usize> = BTreeMap::new();
+        for h in self.hosts.keys() {
+            *sizes.entry(domain_of(h)).or_default() += 1;
+        }
+        let Some((&largest, _)) = sizes
+            .iter()
+            .max_by_key(|(d, n)| (**n, core::cmp::Reverse(**d)))
+        else {
+            return;
+        };
+        let victim = self
+            .hosts
+            .iter()
+            .filter(|(h, _)| domain_of(h) == largest)
+            .min_by_key(|(_, k)| k.expires)
+            .map(|(h, _)| h.clone());
+        if let Some(v) = victim {
+            self.hosts.remove(&v);
+        }
     }
 
     /// RFC 6797 8.2: whether `host` is a known HSTS host at `now`: a match for

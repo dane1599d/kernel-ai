@@ -647,7 +647,12 @@ fn a_304_for_another_response_or_with_no_store_does_not_freshen() {
     );
     assert_eq!(state(&mut c, &none, T0 + 9), "stale");
     assert_eq!(
-        c.freshen(handle, &h(&[("cache-control", "no-store")]), T0 + 9, T0 + 9),
+        c.freshen(
+            handle,
+            &h(&[("etag", "\"v1\""), ("cache-control", "no-store")]),
+            T0 + 9,
+            T0 + 9
+        ),
         Err(Freshen::NoStore)
     );
     assert!(c.is_empty());
@@ -709,30 +714,6 @@ fn an_unsafe_method_invalidates_what_it_changed() {
         &h(&[("location", "https://example.test/c")]),
     );
     assert_eq!(c.len(), 3);
-}
-
-/// Hop-by-hop lines are not kept (RFC 9110 7.6.1), nor those `Connection` names.
-#[test]
-fn hop_by_hop_lines_are_not_stored() {
-    let none = Headers::new();
-    let mut c = Cache::new();
-    let r = ok(
-        &[
-            ("cache-control", "max-age=60"),
-            ("connection", "x-private, keep-alive"),
-            ("x-private", "1"),
-            ("keep-alive", "timeout=5"),
-            ("transfer-encoding", "chunked"),
-            ("x-public", "1"),
-        ],
-        "b",
-    );
-    c.store(&get(URL, &none), r, T0, T0).unwrap();
-    let Lookup::Fresh(hit) = c.lookup(&get(URL, &none), T0) else {
-        panic!()
-    };
-    let names: Vec<_> = hit.response.headers.iter().map(|(n, _)| n).collect();
-    assert_eq!(names, ["cache-control", "x-public"]);
 }
 
 /// A fragment is not part of the key (RFC 9111 2); a URL that is not one is refused.

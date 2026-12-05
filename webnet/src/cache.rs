@@ -220,12 +220,35 @@ fn without_hop_by_hop(h: &Headers) -> Headers {
                 | "transfer-encoding"
                 | "upgrade"
                 | "proxy-connection"
-        ) || named.iter().any(|x| x == n);
+        ) || (named.iter().any(|x| x == n) && !keeps_whatever_connection_says(n));
         if !hop {
             let _ = out.push(n, v);
         }
     }
     out
+}
+
+/// Lines a `Connection` header cannot take away: the ones that say what the
+/// response is and how long it is good for (RFC 9111 4.1, 4.2, 4.3; RFC 9110
+/// 7.6.1 lets a sender name only its own connection's options). A server that
+/// lists `Vary` or `ETag` there would otherwise change which request gets the
+/// response, or whether it can be revalidated, by what it says about a hop.
+fn keeps_whatever_connection_says(name: &str) -> bool {
+    matches!(
+        name,
+        "cache-control"
+            | "expires"
+            | "date"
+            | "age"
+            | "vary"
+            | "etag"
+            | "last-modified"
+            | "content-length"
+            | "content-encoding"
+            | "content-type"
+            | "content-range"
+            | "location"
+    )
 }
 
 /// A valid `entity-tag` (RFC 9110 8.8.3): `"` opaque-tag `"`, with an optional `W/`.
@@ -383,6 +406,10 @@ impl Cache {
         // hide a `no-store` from this check by being stripped first (RFC 9111
         // 3, RFC 9110 7.6.1 name only the connection's own options).
         let a = analyse(&resp, request_time, response_time).ok_or(Refused::TooMany)?;
+        // `Vary` and the validators too are read as received, before anything
+        // is dropped from the lines.
+        let vary = vary_of(&resp.headers, req.headers)?;
+        let validated = has_validator(&resp.headers, response_time);
         let headers = without_hop_by_hop(&resp.headers);
         let resp = Response { headers, ..resp };
         if a.no_store {
@@ -392,12 +419,11 @@ impl Cache {
         if !cacheable_by_default(resp.status) && !a.explicit {
             return Err(Refused::Status);
         }
-        let vary = vary_of(&resp.headers, req.headers)?;
         let size = resp.body.len() + resp.headers.bytes() + key.len();
         if size > self.limits.entry || size > self.limits.bytes {
             return Err(Refused::TooBig);
         }
-        if (a.lifetime == 0 || a.no_cache) && !has_validator(&resp.headers, response_time) {
+        if (a.lifetime == 0 || a.no_cache) && !validated {
             return Err(Refused::Useless);
         }
         let same = |e: &Entry| e.partition == partition && e.key == key && e.vary == vary;
@@ -583,12 +609,17 @@ impl Cache {
             Some(new) => old("etag").is_some_and(|o| weak_eq(new, o)),
             None => match not_modified.first("last-modified").map(trim) {
                 Some(lm) => old("last-modified") == Some(lm),
+                // RFC 9111 4.3.4: no validator in the 304 selects only a stored
+                // response that has none either, and is the only one for the URL.
                 None => {
-                    self.entries
-                        .iter()
-                        .filter(|e| e.partition == stored.partition && e.key == stored.key)
-                        .count()
-                        == 1
+                    old("etag").is_none()
+                        && old("last-modified").is_none()
+                        && self
+                            .entries
+                            .iter()
+                            .filter(|e| e.partition == stored.partition && e.key == stored.key)
+                            .count()
+                            == 1
                 }
             },
         };

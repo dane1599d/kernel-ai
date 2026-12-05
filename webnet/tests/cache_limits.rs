@@ -132,3 +132,27 @@ fn it_is_a_private_cache() {
         Err(Refused::Useless)
     );
 }
+
+/// Hop-by-hop lines are not kept (RFC 9110 7.6.1), nor those `Connection` names.
+#[test]
+fn hop_by_hop_lines_are_not_stored() {
+    let none = Headers::new();
+    let mut c = Cache::new();
+    let r = ok(
+        &[
+            ("cache-control", "max-age=60"),
+            ("connection", "x-private, keep-alive"),
+            ("x-private", "1"),
+            ("keep-alive", "timeout=5"),
+            ("transfer-encoding", "chunked"),
+            ("x-public", "1"),
+        ],
+        "b",
+    );
+    c.store(&get(URL, &none), r, T0, T0).unwrap();
+    let Lookup::Fresh(hit) = c.lookup(&get(URL, &none), T0) else {
+        panic!()
+    };
+    let names: Vec<_> = hit.response.headers.iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["cache-control", "x-public"]);
+}

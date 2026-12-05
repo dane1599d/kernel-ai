@@ -2,7 +2,7 @@
 //! not where it began; and what a page can ask for to begin with.
 mod common;
 use common::h;
-use webnet::cors::preflight::{needs_preflight, preflight_request};
+use webnet::cors::preflight::{check_preflight, needs_preflight, preflight_request};
 use webnet::cors::{
     Credentials, Filtered, Hop, MAX_REDIRECTS, Mode, Refusal, Request, Tainting, finish,
     finish_navigation, resolve_location,
@@ -432,14 +432,13 @@ fn a_no_cors_request_carries_only_no_cors_safelisted_headers() {
         Mode::NoCors,
         Credentials::Include,
         &[
-            ("Content-Type", "application/json"),
+            ("X-Other", "1"),
             ("X-CSRF-Token", "t"),
             ("Authorization", "Bearer t"),
             ("Accept", "*/*"),
             ("Accept-Language", "en"),
             ("Content-Language", "en"),
             ("Range", "bytes=0-9"),
-            ("Accept", "a{b}"),
             ("Content-Type", "text/plain;charset=UTF-8"),
         ],
     )
@@ -536,4 +535,227 @@ fn nothing_is_cached_for_an_opaque_origin() {
     assert!(webnet::origin::Partition::new(&Origin::Opaque, &o).is_none());
     assert!(webnet::origin::Partition::new(&o, &Origin::of("data:text/plain,x")).is_none());
     assert!(webnet::origin::Partition::new(&o, &o).is_some());
+}
+
+/// MEDIUM A, Fetch 4.8: the preflight of a tainted request is sent with
+/// `Origin: null`, so it is checked against `null`: a server that answers a
+/// static `https://app.test` does not allow the write.
+#[test]
+fn a_tainted_requests_preflight_is_checked_against_null() {
+    let creds = |extra: &[(&str, &str)]| {
+        let mut v = vec![
+            ("access-control-allow-origin", "https://app.test"),
+            ("access-control-allow-credentials", "true"),
+        ];
+        v.extend_from_slice(extra);
+        h(&v)
+    };
+    let mut r = new(
+        Mode::Cors,
+        Credentials::Include,
+        "PUT",
+        "https://api.test/x",
+        &[],
+    );
+    r.redirect(307, &creds(&[("location", "https://third.test/y")]))
+        .unwrap();
+    assert!(r.tainted_origin() && r.method() == "PUT");
+    let answer = |origin: &str, creds: bool| {
+        let mut v = vec![
+            ("access-control-allow-origin", origin),
+            ("access-control-allow-methods", "PUT"),
+        ];
+        if creds {
+            v.push(("access-control-allow-credentials", "true"));
+        }
+        h(&v)
+    };
+    // A static app.test (the page's own name): refused.
+    assert_eq!(
+        check_preflight(&r, 204, &answer("https://app.test", true)),
+        Err(Refusal::Preflight)
+    );
+    // `*` with credentials: refused. `null`: allowed, with the credentials line.
+    assert_eq!(
+        check_preflight(&r, 204, &answer("*", true)),
+        Err(Refusal::Preflight)
+    );
+    assert_eq!(
+        check_preflight(&r, 204, &answer("null", false)),
+        Err(Refusal::Preflight)
+    );
+    assert!(check_preflight(&r, 204, &answer("null", true)).is_ok());
+    // Not tainted: the page's own name is the answer.
+    let own = new(
+        Mode::Cors,
+        Credentials::Include,
+        "PUT",
+        "https://api.test/x",
+        &[],
+    );
+    assert!(check_preflight(&own, 204, &answer("https://app.test", true)).is_ok());
+    assert_eq!(
+        check_preflight(&own, 204, &answer("null", true)),
+        Err(Refusal::Preflight)
+    );
+}
+
+/// Fetch 4.4: the flag is never cleared: a chain that goes out, through a third
+/// origin and home again is still tainted.
+#[test]
+fn a_chain_back_to_the_page_stays_tainted() {
+    let mut r = new(
+        Mode::Cors,
+        Credentials::Omit,
+        "GET",
+        "https://api.test/x",
+        &[],
+    );
+    let hop = |to: &str| h(&[("access-control-allow-origin", "*"), ("location", to)]);
+    r.redirect(302, &hop("https://third.test/y")).unwrap();
+    assert!(r.tainted_origin());
+    r.redirect(302, &hop("https://app.test/home")).unwrap();
+    assert!(r.tainted_origin());
+    assert_eq!(r.origin_header().as_deref(), Some("null"));
+    assert_eq!(r.tainting(), Tainting::Cors);
+    r.redirect(302, &hop("https://api.test/z")).unwrap();
+    assert!(r.tainted_origin());
+}
+
+/// Fetch 3.2: `Origin` goes with `cors` and with any method but `GET` and `HEAD`.
+#[test]
+fn the_origin_header_goes_with_cors_and_with_unsafe_methods() {
+    let o = |mode, m: &str, url: &str| new(mode, Credentials::Omit, m, url, &[]).origin_header();
+    assert_eq!(
+        o(Mode::Cors, "GET", BANK).as_deref(),
+        Some("https://app.test")
+    );
+    assert_eq!(o(Mode::NoCors, "GET", BANK), None);
+    assert_eq!(o(Mode::NoCors, "HEAD", BANK), None);
+    assert_eq!(
+        o(Mode::NoCors, "POST", BANK).as_deref(),
+        Some("https://app.test")
+    );
+    assert_eq!(o(Mode::Cors, "GET", OWN), None);
+    assert_eq!(
+        o(Mode::Cors, "POST", OWN).as_deref(),
+        Some("https://app.test")
+    );
+    assert_eq!(
+        o(Mode::SameOrigin, "POST", OWN).as_deref(),
+        Some("https://app.test")
+    );
+    assert_eq!(o(Mode::SameOrigin, "GET", OWN), None);
+    let nav = Request::navigation("GET", BANK).unwrap();
+    assert_eq!(nav.origin_header(), None);
+}
+
+/// LOW C: a hop that is refused leaves the request where it was, so a caller that
+/// ignores the error does not go on to read a cross-origin answer as `basic`.
+#[test]
+fn a_refused_hop_changes_nothing() {
+    let mut r = new(
+        Mode::SameOrigin,
+        Credentials::Omit,
+        "POST",
+        OWN,
+        &[("content-type", "text/plain"), ("authorization", "t")],
+    );
+    assert_eq!(go(&mut r, 302, BANK), Err(Refusal::SameOriginOnly));
+    assert_eq!(r.urls(), [OWN]);
+    assert_eq!(r.method(), "POST");
+    assert!(r.headers().contains("content-type") && r.headers().contains("authorization"));
+    assert_eq!(r.tainting(), Tainting::Basic);
+    assert!(!r.tainted_origin());
+    // Nothing was spent of the 20 either.
+    for _ in 0..MAX_REDIRECTS {
+        let _ = go(&mut r, 302, BANK);
+    }
+    assert_eq!(go(&mut r, 302, "/n"), Ok(Hop::Followed));
+    // A refused downgrade, or credentials, likewise.
+    let mut c = new(
+        Mode::Cors,
+        Credentials::Omit,
+        "GET",
+        OWN,
+        &[("authorization", "t")],
+    );
+    assert_eq!(
+        go(&mut c, 302, "http://other.test/"),
+        Err(Refusal::Downgrade)
+    );
+    assert_eq!(c.urls().len(), 1);
+    assert!(c.headers().contains("authorization"));
+}
+
+/// LOW D, Fetch HTTP fetch: an opaque request's redirect responses are held to
+/// the resource policy too.
+#[test]
+fn an_opaque_hop_is_held_to_the_resource_policy() {
+    let mut r = new(Mode::NoCors, Credentials::Omit, "GET", OWN, &[]);
+    go(&mut r, 302, BANK).unwrap();
+    assert_eq!(r.tainting(), Tainting::Opaque);
+    let blocked = h(&[
+        ("cross-origin-resource-policy", "same-origin"),
+        ("location", "https://third.test/"),
+    ]);
+    assert_eq!(r.redirect(302, &blocked), Err(Refusal::ResourcePolicy));
+    assert_eq!(r.url(), BANK);
+    let open = h(&[
+        ("cross-origin-resource-policy", "cross-origin"),
+        ("location", "https://third.test/"),
+    ]);
+    assert_eq!(r.redirect(302, &open), Ok(Hop::Followed));
+}
+
+/// LOW G: a name's lines are judged as the one value they make together.
+#[test]
+fn the_no_cors_guard_judges_the_combined_value() {
+    let long = "e".repeat(70);
+    let lines = [("Accept", long.as_str()), ("Accept", long.as_str())];
+    let r = Request::new(page(), "GET", BANK, Mode::NoCors, Credentials::Omit, &lines).unwrap();
+    // Each is short; together they are over 128 bytes: not safelisted.
+    assert!(!r.headers().contains("accept"));
+    let ok = [("Accept", "text/html"), ("accept", "*/*")];
+    let r = Request::new(page(), "GET", BANK, Mode::NoCors, Credentials::Omit, &ok).unwrap();
+    assert_eq!(r.headers().first("accept"), Some("text/html, */*"));
+    assert_eq!(r.headers().get_all("accept").count(), 1);
+    // One unsafe line spoils the combination.
+    let bad = [("Accept", "text/html"), ("accept", "a{b}")];
+    let r = Request::new(page(), "GET", BANK, Mode::NoCors, Credentials::Omit, &bad).unwrap();
+    assert!(!r.headers().contains("accept"));
+    // Two `Content-Type` lines are a list, not a form type.
+    let two = [
+        ("content-type", "text/plain"),
+        ("content-type", "application/json"),
+    ];
+    let r = Request::new(page(), "POST", BANK, Mode::NoCors, Credentials::Omit, &two).unwrap();
+    assert!(!r.headers().contains("content-type"));
+}
+
+/// LOW I: a downgrade is refused for a page the caller says is secure whatever its
+/// origin; a plain page may go to plain.
+#[test]
+fn a_secure_context_is_not_taken_to_plain_http() {
+    let sandboxed = Request::new(
+        Origin::Opaque,
+        "GET",
+        "https://api.test/x",
+        Mode::Cors,
+        Credentials::Omit,
+        &[],
+    )
+    .unwrap();
+    let mut open = sandboxed.clone();
+    let hop = h(&[
+        ("access-control-allow-origin", "*"),
+        ("location", "http://api.test/x"),
+    ]);
+    assert_eq!(open.redirect(302, &hop), Ok(Hop::Followed));
+    let mut secure = sandboxed.with_secure_context(true);
+    assert_eq!(secure.redirect(302, &hop), Err(Refusal::Downgrade));
+    assert_eq!(secure.url(), "https://api.test/x");
+    // An https page that says it is not one (a caller's own call) may.
+    let mut loose = new(Mode::Cors, Credentials::Omit, "GET", OWN, &[]).with_secure_context(false);
+    assert_eq!(go(&mut loose, 302, "http://app.test/x"), Ok(Hop::Followed));
 }

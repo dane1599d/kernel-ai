@@ -16,7 +16,10 @@
 //!
 //! [`preflight`] has the part for requests that must ask first.
 
+mod location;
 pub mod preflight;
+
+pub use location::resolve_location;
 
 use crate::headers::{self, Headers};
 use crate::origin::{self, Origin};
@@ -103,6 +106,7 @@ pub struct Request {
     tainting: Tainting,
     tainted_origin: bool,
     redirects: u8,
+    secure_context: bool,
 }
 
 /// Most redirects a request follows (Fetch 4.4: 20).
@@ -182,6 +186,14 @@ impl Request {
     /// http(s), mode `navigate` and `no-cors` with a method that is not
     /// safelisted are refused; under `no-cors` the lines that are not
     /// no-CORS-safelisted are left out, as the "request-no-cors" guard does.
+    ///
+    /// The first URL is the page's own to have made safe: an `http` URL from an
+    /// `https` page is the caller's mixed-content rule (and HSTS, which turns
+    /// one to a known host into `https`) to apply before the request is made;
+    /// only a redirect's hop is judged here ([`Request::redirect`]). A page is
+    /// taken to be a secure context if its origin is `https`; a page whose
+    /// origin is opaque (a sandboxed frame) is not, unless the caller says so with
+    /// [`Request::with_secure_context`].
     pub fn new(
         origin: Origin,
         method: &str,
@@ -201,15 +213,41 @@ impl Request {
         if mode == Mode::NoCors && !preflight::is_safelisted_method(&method) {
             return Err(Refusal::NoCorsMethod);
         }
+        let secure_context = matches!(&origin, Origin::Tuple { scheme, .. } if scheme == "https");
         let mut headers = Headers::new();
         for (n, v) in header_lines {
             if is_forbidden_request_header(n, v) {
                 return Err(Refusal::ForbiddenHeader);
             }
-            if mode == Mode::NoCors && !no_cors_header(n, v) {
-                continue;
+            if mode != Mode::NoCors {
+                headers.push(n, v).map_err(|_| Refusal::Header)?;
             }
-            headers.push(n, v).map_err(|_| Refusal::Header)?;
+        }
+        if mode == Mode::NoCors {
+            // The guard judges a name's lines as the one value they combine to
+            // (Headers' append combines them): two `Accept` lines that are each
+            // short can together pass the length bound, and one that is unsafe
+            // spoils the lot.
+            let mut seen: Vec<String> = Vec::new();
+            for (n, _) in header_lines {
+                let name = n.to_ascii_lowercase();
+                if seen.contains(&name) {
+                    continue;
+                }
+                seen.push(name.clone());
+                let values = header_lines
+                    .iter()
+                    .filter(|(m, _)| m.eq_ignore_ascii_case(&name));
+                let combined = values
+                    .map(|(_, v)| v.trim_matches([' ', '\t']))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if no_cors_header(&name, &combined) {
+                    headers
+                        .push(&name, &combined)
+                        .map_err(|_| Refusal::Header)?;
+                }
+            }
         }
         let mut req = Self {
             method,
@@ -221,6 +259,7 @@ impl Request {
             tainting: Tainting::Basic,
             tainted_origin: false,
             redirects: 0,
+            secure_context,
         };
         req.retaint()?;
         Ok(req)
@@ -246,7 +285,15 @@ impl Request {
             tainting: Tainting::Basic,
             tainted_origin: false,
             redirects: 0,
+            secure_context: false,
         })
+    }
+
+    /// Says whether the page is a secure context, when its origin cannot (an
+    /// opaque one). A hop to `http` from a secure context is refused.
+    pub fn with_secure_context(mut self, secure: bool) -> Self {
+        self.secure_context = secure;
+        self
     }
 
     pub fn method(&self) -> &str {
@@ -294,7 +341,7 @@ impl Request {
 
     /// The origin the checks and the `Origin` header use: the page's, or opaque
     /// once tainted.
-    fn serialized_origin(&self) -> Origin {
+    pub(crate) fn serialized_origin(&self) -> Origin {
         if self.tainted_origin {
             Origin::Opaque
         } else {
@@ -352,12 +399,29 @@ impl Request {
     /// - step 15: the origin is tainted when the target is another origin than
     ///   the current URL and the current URL is not the page's own origin;
     /// - a hop from an `https` page to an `http` URL is [`Refusal::Downgrade`]:
-    ///   a server's say-so does not take a secure context to a plain one. HSTS
+    ///   (or from a page the caller says is a secure context, whatever its
+    ///   origin): a server's say-so does not take a secure context to a plain one. HSTS
     ///   is the caller's: it applies [`crate::hsts::upgrade_url`] to the first
     ///   URL and to each target *before* following, which turns an `http` hop
     ///   to a known host into `https`; this method sees only what it is given;
+    /// - the request is changed only when every step passes;
     /// - the URL is added and the tainting is judged again for it (4.1).
     pub fn redirect(&mut self, status: u16, resp: &Headers) -> Result<Hop, Refusal> {
+        // Every check is made on a copy and the request is replaced only when
+        // all pass: a caller that ignores an `Err` is left a request that is as
+        // it was, never half way to a URL it was refused.
+        let mut next = self.clone();
+        let hop = next.redirect_inner(status, resp)?;
+        *self = next;
+        Ok(hop)
+    }
+
+    fn redirect_inner(&mut self, status: u16, resp: &Headers) -> Result<Hop, Refusal> {
+        // HTTP fetch: an opaque request's response is held to the resource
+        // policy at every hop, a redirect's included.
+        if self.tainting == Tainting::Opaque {
+            resource_policy_check(&self.serialized_origin(), self.url(), resp)?;
+        }
         if self.tainting == Tainting::Cors {
             cors_check(&self.serialized_origin(), self.credentials, resp)?;
         }
@@ -376,9 +440,7 @@ impl Request {
         if !matches!(to.scheme.as_str(), "http" | "https") {
             return Err(Refusal::Url);
         }
-        if to.scheme == "http"
-            && matches!(&self.origin, Origin::Tuple { scheme, .. } if scheme == "https")
-        {
+        if to.scheme == "http" && self.secure_context {
             return Err(Refusal::Downgrade);
         }
         if self.redirects >= MAX_REDIRECTS {
@@ -436,55 +498,6 @@ fn check_url(url: &str) -> Result<(), Refusal> {
         return Err(Refusal::UrlCredentials);
     }
     Ok(())
-}
-
-/// A `Location` read against the URL it came from, strictly (RFC 9110 10.2.2
-/// takes a URI reference; the URL standard repairs many things this does not):
-/// an absolute `http://` or `https://` URL, `//host/...`, `/path`, or a relative
-/// path, `?query` or `#fragment`. Whitespace, a control byte or a backslash
-/// anywhere, and a scheme without `//` (`http:host`, `javascript:`) are refused,
-/// so no reading of a `Location` can end at another origin than this one names.
-/// Dot segments are left as they are: they cannot change an origin.
-pub fn resolve_location(base: &str, location: &str) -> Result<String, Refusal> {
-    if location.is_empty()
-        || location.len() > origin::MAX_URL
-        || location
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\')
-    {
-        return Err(Refusal::Url);
-    }
-    let parsed = origin::parse_url(base).ok_or(Refusal::Url)?;
-    let rest = base.split_once("://").map_or("", |(_, r)| r);
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let prefix = alloc::format!("{}://{}", parsed.scheme, &rest[..auth_end]);
-    let path_query = rest[auth_end..].split('#').next().unwrap_or("");
-    if let Some(i) = location.find([':', '/', '?', '#'])
-        && location.as_bytes()[i] == b':'
-    {
-        // A scheme: only `http://` and `https://` forms.
-        let lower = location[..i].to_ascii_lowercase();
-        return if matches!(lower.as_str(), "http" | "https") && location[i..].starts_with("://") {
-            Ok(location.into())
-        } else {
-            Err(Refusal::Url)
-        };
-    }
-    Ok(if location.starts_with("//") {
-        alloc::format!("{}:{location}", parsed.scheme)
-    } else if location.starts_with('/') {
-        alloc::format!("{prefix}{location}")
-    } else if location.starts_with('?') {
-        let path = path_query.split('?').next().unwrap_or("");
-        alloc::format!("{prefix}{path}{location}")
-    } else if location.starts_with('#') {
-        alloc::format!("{prefix}{path_query}")
-    } else {
-        let path = path_query.split('?').next().unwrap_or("");
-        let dir = &path[..path.rfind('/').map_or(0, |i| i + 1)];
-        let dir = if dir.is_empty() { "/" } else { dir };
-        alloc::format!("{prefix}{dir}{location}")
-    })
 }
 
 /// Fetch 3.2.5 "extract header values", for a field that is one value: the

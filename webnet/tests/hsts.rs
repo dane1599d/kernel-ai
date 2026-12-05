@@ -306,15 +306,15 @@ fn note(s: &mut Store, host: &str, v: &str, at: u64) -> Result<hsts::Policy, Ref
     )
 }
 
-/// HIGH 6: a page that gets a certificate for many names cannot push the person's
-/// own sites out: a domain holds 64 hosts, a full store takes no more, and what
-/// is known is never evicted to make room.
+/// HIGH 6: a page that gets a certificate for many names cannot push the
+/// person's own sites out: a domain holds 64 hosts, and a full store makes room
+/// from its largest bucket, which is the flood's.
 #[test]
 fn an_injected_flood_cannot_flush_known_hosts() {
     let mut s = Store::new();
     note(&mut s, "bank.test", "max-age=100", NOW).unwrap();
     note(&mut s, "mail.test", "max-age=100; includeSubDomains", NOW).unwrap();
-    // One domain: 64, then no more; the 65th is refused, an old one still updates.
+    note(&mut s, "shop.co.uk", "max-age=100", NOW).unwrap();
     for n in 0..hsts::MAX_PER_DOMAIN {
         note(&mut s, &format!("h{n}.evil.test"), "max-age=63072000", NOW).unwrap();
     }
@@ -323,35 +323,113 @@ fn an_injected_flood_cannot_flush_known_hosts() {
         Err(Refused::DomainFull)
     );
     assert!(note(&mut s, "h0.evil.test", "max-age=63072000", NOW + 1).is_ok());
-    // Many domains: the store fills, and then refuses, and loses nothing.
-    let mut refused = 0;
+    // Many domains: the store fills and stays full, and takes new hosts by
+    // dropping the flood's, not the person's.
     for d in 0..40 {
         for n in 0..hsts::MAX_PER_DOMAIN {
             let host = format!("h{n}.d{d}.test");
-            match note(&mut s, &host, "max-age=63072000", NOW + 2) {
-                Err(Refused::Full) => refused += 1,
-                other => {
-                    other.unwrap();
-                }
-            }
+            note(&mut s, &host, "max-age=63072000", NOW + 2).unwrap();
+            assert!(s.len() <= hsts::MAX_HOSTS);
         }
     }
-    assert!(refused > 0);
     assert_eq!(s.len(), hsts::MAX_HOSTS);
-    assert!(s.is_known("bank.test", NOW + 50));
-    assert!(s.is_known("www.mail.test", NOW + 50));
+    for known in ["bank.test", "www.mail.test", "shop.co.uk"] {
+        assert!(s.is_known(known, NOW + 50), "{known}");
+    }
     assert_eq!(
         s.upgrade("http", "bank.test", None, NOW + 50),
         Upgrade::Secure { port: None }
-    );
-    // Entries that have ended make room again.
-    assert!(
-        note(&mut s, "new.test", "max-age=10", NOW + 200).is_ok() || s.len() == hsts::MAX_HOSTS
     );
     // A known host may be updated, or forgotten, in a full store.
     assert!(note(&mut s, "bank.test", "max-age=200", NOW + 3).is_ok());
     assert!(note(&mut s, "bank.test", "max-age=0", NOW + 4).is_ok());
     assert!(!s.is_known("bank.test", NOW + 5));
+}
+
+/// MEDIUM B: under a multi-label public suffix each registered name has its own
+/// bucket, so one `.co.uk` site cannot lock the rest out.
+#[test]
+fn a_public_suffix_is_not_one_bucket() {
+    let mut s = Store::new();
+    for n in 0..hsts::MAX_PER_DOMAIN {
+        note(&mut s, &format!("h{n}.evil.co.uk"), "max-age=1000", NOW).unwrap();
+    }
+    assert_eq!(
+        note(&mut s, "x.evil.co.uk", "max-age=1000", NOW),
+        Err(Refused::DomainFull)
+    );
+    for host in [
+        "bank.co.uk",
+        "www.shop.co.uk",
+        "a.com.au",
+        "b.co.jp",
+        "tenant.github.io",
+        "other.github.io",
+        "x.herokuapp.com",
+        "y.herokuapp.com",
+    ] {
+        note(&mut s, host, "max-age=1000", NOW).unwrap_or_else(|e| panic!("{host}: {e:?}"));
+    }
+    // And a name that is a suffix itself, or one label, is its own bucket.
+    note(&mut s, "co.uk", "max-age=1000", NOW).unwrap();
+    note(&mut s, "localhost", "max-age=1000", NOW).unwrap();
+    // The tenants of one shared host are separate buckets too.
+    for n in 0..hsts::MAX_PER_DOMAIN {
+        note(&mut s, &format!("h{n}.big.github.io"), "max-age=1000", NOW).unwrap();
+    }
+    assert!(note(&mut s, "other2.github.io", "max-age=1000", NOW).is_ok());
+}
+
+/// MEDIUM B: a store filled with cheap domains, each at its cap, still takes a
+/// new host, by dropping one from the largest bucket.
+#[test]
+fn a_full_store_still_takes_a_new_host() {
+    let mut s = Store::new();
+    for d in 0..16 {
+        for n in 0..hsts::MAX_PER_DOMAIN {
+            note(&mut s, &format!("h{n}.d{d}.test"), "max-age=63072000", NOW).unwrap();
+        }
+    }
+    assert_eq!(s.len(), hsts::MAX_HOSTS);
+    note(&mut s, "fresh.test", "max-age=100", NOW).unwrap();
+    assert_eq!(s.len(), hsts::MAX_HOSTS);
+    assert!(s.is_known("fresh.test", NOW + 1));
+    assert!(s.is_known("fresh.test", NOW + 99));
+    // One went from a bucket of 64, never from one of 1.
+    let known = |d: usize| {
+        (0..hsts::MAX_PER_DOMAIN)
+            .filter(|n| s.is_known(&format!("h{n}.d{d}.test"), NOW + 1))
+            .count()
+    };
+    let lost: usize = (0..16).map(|d| hsts::MAX_PER_DOMAIN - known(d)).sum();
+    assert_eq!(lost, 1);
+}
+
+/// LOW H: every trailing dot is one, so a name is not read as a different one.
+#[test]
+fn trailing_dots_do_not_hide_a_known_host() {
+    let mut s = Store::new();
+    note(
+        &mut s,
+        "example.test",
+        "max-age=100; includeSubDomains",
+        NOW,
+    )
+    .unwrap();
+    for host in [
+        "example.test.",
+        "example.test..",
+        "www.example.test...",
+        "EXAMPLE.TEST..",
+    ] {
+        assert!(s.is_known(host, NOW), "{host}");
+        assert_eq!(
+            s.upgrade("http", host, None, NOW),
+            Upgrade::Secure { port: None },
+            "{host}"
+        );
+    }
+    assert!(!s.is_known("example.test.x", NOW));
 }
 
 /// HIGH 6: a host a known parent already covers, for as long, is not kept.
