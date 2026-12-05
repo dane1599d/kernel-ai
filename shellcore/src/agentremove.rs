@@ -23,6 +23,7 @@
 //! **Undo of an install**: the revoke, then `switch-back`, which withdraws it.
 //! A redo of either is a new line of its own: an install asks.
 
+use crate::actions::Pending;
 use crate::actlog::{Change, Entry, Form, State};
 use crate::tiers::Tier;
 use crate::undo::{Inverse, MemoryUndo, Refused};
@@ -31,6 +32,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use kaimem::record::Scope;
+
+/// What the card asks before a remove from the panel removes an agent.
+const REMOVE_WHY: &str = "a remove from Start or the pane is asked on the card";
 
 /// Why an agent's step is refused an agent remove.
 const NOT_BY_AGENTS: &str = "an agent may not install or remove agents";
@@ -64,6 +68,13 @@ impl Shell {
                 "Not removed: type `remove {name}` to remove an agent"
             )));
         }
+        // From the panel (Start's row, the pane) it asks on the card first:
+        // one press never removes an agent (r265).
+        if self.in_panel
+            && let Some(agent) = agent
+        {
+            return Some(self.ask_agent_remove(id, request, name, agent.badge()));
+        }
         Some(match agent {
             Some(agent) => self.remove_agent(id, request, name, agent, consent),
             None => self.remove_kept(name),
@@ -88,6 +99,13 @@ impl Shell {
             .map(|(_, s)| *s);
         if let Err(why) = self.revoke_agent(agent) {
             return Reply::err(format!("Not removed: the roster: {why}"));
+        }
+        // A remove the panel asked about and this one is not: its card's
+        // answer, when it comes, runs nothing and says so (r265).
+        if let Some((asked, _)) = self.remove_asked.take_if(|(_, n)| n == name)
+            && asked != id
+        {
+            self.retired_card = Some(asked);
         }
         // A memory of its scope from before now never comes back into a
         // later agent of its name; only this remove's own undo, of the same
@@ -547,6 +565,44 @@ impl Shell {
             said => format!(", though it did not run yet ({said:?})"),
         };
         Ok(format!("agent {name} back as badge {badge}{runs}"))
+    }
+
+    /// A remove of agent `name`, badge `badge`, from the panel: asked on the
+    /// card, Allow or Deny, and nothing changes yet (r265).
+    fn ask_agent_remove(&mut self, id: u64, request: &str, name: &str, badge: u32) -> Reply {
+        let call = crate::packages::call("pkg_remove", &[String::from(name)]);
+        self.host
+            .audit(&format!("request {id}: {call} asks (agent, badge {badge})"));
+        let asked = crate::goalrows::Asked {
+            call: &call,
+            note: format!(
+                "agent {name}, badge {badge}: it stops, and its actions, asks and memories go"
+            ),
+            question: format!("{call}? It stops, and what it was allowed goes with it."),
+            why: REMOVE_WHY,
+        };
+        let name = String::from(name);
+        self.remove_asked = Some((id, name.clone()));
+        let waiting = crate::goalrows::Waiting::RemoveAgent { name, badge };
+        self.card_ask(id, request, asked, |pending| pending.goal = Some(waiting))
+    }
+
+    /// The remove a card's Allow was for (`goalrows::answer_goal`, after its
+    /// ONCE checked): agent `name`, if it is still on the roster as `badge`.
+    /// Otherwise nothing changes, and the reply says why.
+    pub(crate) fn agent_remove_allowed(
+        &mut self,
+        pending: &Pending,
+        name: &str,
+        badge: u32,
+    ) -> Reply {
+        let agent = self.roster.by_name(name).map(|a| a.id());
+        let Some(agent) = agent.filter(|a| a.badge() == badge) else {
+            let why = format!("{name} is no longer installed as the agent you were asked about");
+            self.record(pending.id, &pending.request, &pending.checked.script, &why);
+            return Reply::err(format!("Not removed: {why}. Nothing changed."));
+        };
+        self.remove_agent(pending.id, &pending.request, name, agent, "yes")
     }
 
     /// `pkg`'s `switch-back <to> <from>`.

@@ -79,10 +79,11 @@ fn agents_come_after_the_apps_under_their_heading() {
     assert!(!apps.slots().contains(&Slot::Agents));
 }
 
-/// An installed agent is never pinned, and found by search its row sends
-/// `remove <name>`, as typed.
+/// An installed agent is never pinned, and never search's default: its name
+/// then Enter asks Kai, never for a remove (r265). Chosen with an arrow, its
+/// row asks for `remove <name>`, which the shell asks about on the card.
 #[test]
-fn an_agent_is_never_pinned_and_search_removes_it() {
+fn an_agent_is_never_pinned_nor_searchs_default() {
     let mut start = Start::new(rows(), false);
     let pinned: Vec<&str> = start
         .pinned()
@@ -92,10 +93,16 @@ fn an_agent_is_never_pinned_and_search_removes_it() {
     assert_eq!(pinned, ["files", "notes"]);
     start.set_text("agentask");
     assert_eq!(start.view(), View::Search);
+    assert_eq!(start.selected(), 0, "Ask Kai, not the agent");
+    assert_eq!(start.key(ENTER, true).1, Some(Pick::Ask("agentask".into())));
+    start.key(DOWN, true);
     assert_eq!(
         start.key(ENTER, true).1,
         Some(Pick::Remove("agentask".into()))
     );
+    // An offered agent may be the default: its install asks on its card.
+    start.set_text("tidy");
+    assert_eq!(start.selected(), 1);
 }
 
 /// All apps keeps the selected row in view past the heading, a click on the

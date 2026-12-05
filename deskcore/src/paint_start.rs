@@ -29,7 +29,7 @@ const PLACEHOLDER: &str = "Ask Kai or search apps";
 const WARMING: &str = "Kai is getting ready \u{b7} search apps";
 const CUT: &str = "<";
 const AGENTS: &str = "Agents";
-const AGENTS_NOTE: &str = "They act while you are away, on your yes";
+const AGENTS_NOTE: &str = "They work while you're away, only within what you allowed";
 
 /// An agent row's summary line: how many actions it may ask for, then its
 /// summary (data). `None` for an app's row.

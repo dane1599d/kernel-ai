@@ -47,6 +47,7 @@ pub const CASES: &[TestCase] = &[
             // P4d-2: Start lists it under Agents, and its row removes it.
             "desktop: Start lists agent agentask under Agents, installed: its row removes it: \"1 action",
             "desktop: the Apps sheet sent \"remove agentask\"",
+            "agent-pkg-install: Start's Agents row asked on the card, and agentask still runs",
             "agent-pkg-install: Start's Agents row removed agentask, and it stopped",
         ],
         forbid: &[

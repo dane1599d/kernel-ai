@@ -183,13 +183,18 @@ impl Start {
     }
 
     /// The default selection: the first app whose name starts with the
-    /// text, else Ask Kai.
+    /// text, else Ask Kai. An installed agent's row is never the default:
+    /// "news" then Enter must not ask to remove news-digest (r265).
     fn default_row(&self) -> usize {
         let text = self.line.text().trim().to_ascii_lowercase();
         let rows = self.rows();
         rows.iter()
             .position(|row| match row {
-                Row::App(i) => self.apps()[*i].name.to_ascii_lowercase().starts_with(&text),
+                Row::App(i) => {
+                    let app = &self.apps()[*i];
+                    !(app.is_agent() && app.on_machine())
+                        && app.name.to_ascii_lowercase().starts_with(&text)
+                }
                 Row::Ask => false,
             })
             .filter(|_| !text.is_empty())

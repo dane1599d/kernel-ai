@@ -19,7 +19,8 @@
 //! 5. `remove agentask` stops it, and drops its ask.
 //! 6. `undo` brings the same package back as badge 7, and it runs.
 //! 7. Its ask is denied on the card. Start's All apps lists it under Agents,
-//!    and Enter on its row (P4d-2) sends `remove agentask`, which stops it.
+//!    and Enter on its row (P4d-2) sends `remove agentask`, which asks on
+//!    the card first (r265): its Allow stops it.
 //!
 //! The badges are in the shell's audit lines (xtask's case). Each drop is
 //! proved from the shell (r252): its `log` holds one more of agentask's asks
@@ -49,6 +50,8 @@ const DOWNS: usize = 12;
 const ENTER: [u8; 2] = [0x1C, 0x9C];
 /// Time for `desktop` to take each key in.
 const STEP_MS: u64 = 400;
+/// The call the remove's card names.
+const REMOVE_CALL: &str = "pkg_remove(\"agentask\")";
 /// The agent's plan line, agent-pkg-run's: a package's comphost, its badge
 /// given at run. comphost's agent mode needs both routes, `llm` and the
 /// shell, whether or not the agent prompts; the burst covers its compile of
@@ -258,7 +261,8 @@ pub fn check() -> Result<(), &'static str> {
 
 /// Step 7: agentask's ask denied, Start's All apps opened from the pane's
 /// `apps` line, and Enter on the last row, agentask's under Agents, which
-/// sends `remove agentask` as typed: it stops.
+/// sends `remove agentask`: the shell asks on the card, and its Allow stops
+/// the agent.
 fn removed_from_start() -> Result<(), &'static str> {
     card(ROW)?;
     answer(&NO)?;
@@ -271,6 +275,12 @@ fn removed_from_start() -> Result<(), &'static str> {
         threads::sleep_ms(STEP_MS);
     }
     type_keys(&ENTER);
+    card(REMOVE_CALL)?;
+    if !running(NAME) {
+        return Err("agent-pkg-install: Start's Agents row removed the agent before its Allow");
+    }
+    log!("{CASE}: Start's Agents row asked on the card, and {NAME} still runs");
+    answer(&YES)?;
     if !until(UP_MS, || !running(NAME)) {
         return Err("agent-pkg-install: Start's Agents row did not remove the agent");
     }
