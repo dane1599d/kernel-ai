@@ -193,6 +193,19 @@ impl From<HttpError> for Error {
     }
 }
 
+/// `error`, with the kernel's refusal of a send or receive on a counted
+/// stream ([`crate::tls::REFUSED`]) made `host` refused: an agent past its
+/// day's bytes is told so by name, not that the connection broke (r268).
+fn refused_on(error: HttpError, host: &str) -> HttpError {
+    use crate::tls::TlsError;
+    match error {
+        HttpError::Tls(TlsError::Transport(text)) if text == crate::tls::REFUSED => {
+            HttpError::Refused(host.into())
+        }
+        error => error,
+    }
+}
+
 /// `text` as an app is given it: printable ASCII, anything else as `?`, at
 /// most [`MAX_WHY`] bytes.
 pub fn why(text: &str) -> String {
@@ -226,10 +239,12 @@ pub fn serve(
         clock,
     };
     let mut body = Vec::new();
-    let got = fetch.run(connect, request.method, &url, request.range, &mut |bytes| {
-        body.extend_from_slice(bytes);
-        Ok(())
-    })?;
+    let got = fetch
+        .run(connect, request.method, &url, request.range, &mut |bytes| {
+            body.extend_from_slice(bytes);
+            Ok(())
+        })
+        .map_err(|error| refused_on(error, &url.host))?;
     Ok(Response {
         status: got.head.status,
         url: format!("https://{}{}", got.url.authority(), got.url.path),
@@ -284,10 +299,12 @@ pub fn serve_within(
         clock,
     };
     let mut body = Vec::new();
-    let got = fetch.run_within(connect, request.method, &url, request.range, &mut |bytes| {
-        body.extend_from_slice(bytes);
-        Ok(())
-    })?;
+    let got = fetch
+        .run_within(connect, request.method, &url, request.range, &mut |bytes| {
+            body.extend_from_slice(bytes);
+            Ok(())
+        })
+        .map_err(|error| refused_on(error, &url.host))?;
     // Only a redirect the walk handed back has a Location here: a 304, or a
     // 300 with one, is a response like any other (C's review of #755).
     let location = got
@@ -445,6 +462,23 @@ mod tls_kind_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// r268: the kernel's refusal of a counted stream's send or receive is
+    /// the host refused by name; any other broken transport stays one.
+    #[test]
+    fn a_spent_day_is_the_host_refused_not_a_broken_connection() {
+        use crate::tls::{REFUSED, TlsError};
+        let spent = HttpError::Tls(TlsError::Transport(REFUSED));
+        assert_eq!(
+            Error::from(refused_on(spent, "updates.kai.test")),
+            Error::Refused("updates.kai.test".into())
+        );
+        let broke = HttpError::Tls(TlsError::Transport("receive failed"));
+        assert_eq!(
+            Error::from(refused_on(broke, "updates.kai.test")),
+            Error::Tls(TLS_BROKE.into())
+        );
+    }
 
     #[test]
     fn a_grant_takes_names_and_refuses_shared_suffixes() {

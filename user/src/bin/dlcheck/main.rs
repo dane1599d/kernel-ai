@@ -50,7 +50,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use fsproto::How;
-use kabi::handle::{Handle, HandleInfo, Kind, Rights};
+use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, Rights};
 use kainet::chunks::Chunks;
 use kainet::download::{Answer, Direct, DownloadError, Report, download};
 use kainet::http::{Fetch, HttpError, Limits, Method, Range, TlsConnect, Url};
@@ -167,7 +167,7 @@ fn run(args: &str, home: Handle, boot: u8) -> Result<(), String> {
 /// The `NetDest` handle the plan line gave: the one that may resolve (NET's
 /// own handle, for the LLM server, may only connect).
 fn dest() -> Option<Handle> {
-    let mut list = [HandleInfo::default(); 16];
+    let mut list = [HandleInfo::default(); MAX_STARTUP];
     let count = sys::startup(&mut list).ok()?.min(list.len());
     list[..count]
         .iter()

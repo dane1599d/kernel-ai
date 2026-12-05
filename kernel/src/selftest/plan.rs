@@ -23,6 +23,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentPkgRun
             | SelfTest::AgentNetBudget
             | SelfTest::AgentNetWide
+            | SelfTest::AgentNetFetch
             | SelfTest::AgentPkgInstall
             | SelfTest::AgentMirrorInstall
             | SelfTest::AppBuild { .. }
@@ -99,6 +100,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::MemSettings
             | SelfTest::AgentQuota
             | SelfTest::GoalCheckin
+            | SelfTest::GoalAnswer
             | SelfTest::GoalSet
             | SelfTest::MaintPropose
             | SelfTest::DeskDefault
@@ -192,6 +194,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
         SelfTest::AgentPkgRun => crate::agent_pkg_run_tests::plan(),
         SelfTest::AgentNetBudget => crate::agent_net_budget_tests::plan(),
         SelfTest::AgentNetWide => crate::agent_net_budget_tests::wide_plan(),
+        SelfTest::AgentNetFetch => crate::agent_net_fetch_tests::plan(),
         SelfTest::AgentPkgInstall => crate::agent_pkg_install_tests::plan(),
         SelfTest::AgentMirrorInstall => crate::agent_mirror_tests::plan(),
         SelfTest::AppBuild { .. } => crate::app_build_tests::plan(),
@@ -238,6 +241,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentPkgRun
             | SelfTest::AgentNetBudget
             | SelfTest::AgentNetWide
+            | SelfTest::AgentNetFetch
             | SelfTest::AgentPkgInstall
             | SelfTest::AgentMirrorInstall
             | SelfTest::AppBuild { .. }
@@ -278,6 +282,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::GoalRun
             | SelfTest::MemRemember
             | SelfTest::GoalCheckin
+            | SelfTest::GoalAnswer
             | SelfTest::GoalSet
             | SelfTest::MaintPropose
             | SelfTest::AgentQuota => {
@@ -513,7 +518,7 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
     // The Terminal and the `goals` agent, after the shell, its route.
     if matches!(
         test,
-        SelfTest::GoalRun | SelfTest::GoalCheckin | SelfTest::GoalSet
+        SelfTest::GoalRun | SelfTest::GoalCheckin | SelfTest::GoalAnswer | SelfTest::GoalSet
     ) {
         plan.push('\n');
         plan.push_str(crate::goal_tests::APPS);

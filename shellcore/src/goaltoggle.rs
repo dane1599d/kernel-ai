@@ -25,7 +25,7 @@ impl Shell {
         pause: bool,
         decision: Decision,
     ) -> Reply {
-        if let Err(why) = self.goal_toggles(goal) {
+        if let Err(why) = self.goal_toggles(goal, pause) {
             return Reply::err(why);
         }
         // A goal its budget or deadline stopped goes on only with more
@@ -58,8 +58,17 @@ impl Shell {
 
     /// Whether goal `goal` may be paused or resumed: one the person set that
     /// is still going.
-    fn goal_toggles(&mut self, goal: u64) -> Result<(), String> {
+    fn goal_toggles(&mut self, goal: u64, pause: bool) -> Result<(), String> {
         let kept = self.goal_book.goal(goal)?;
+        // A goal waiting on the person's answer is not paused: `goals` could not
+        // (it holds the question, not a pause), and the answer would then run a
+        // goal the list calls paused.
+        if pause && kept.asking.is_some() {
+            return Err(format!(
+                "goal {goal} waits for your answer, so it cannot be paused: \
+                 answer it first with goal_answer {goal} and your words"
+            ));
+        }
         match kept.state {
             "running" | "paused" => Ok(()),
             state => Err(format!("goal {goal} is {state}")),
@@ -79,7 +88,7 @@ impl Shell {
             true => ("goal_pause", "paused", format!("goal-pause {goal}")),
             false => ("goal_resume", "running", format!("goal-resume {goal}")),
         };
-        if let Err(why) = self.goal_toggles(goal) {
+        if let Err(why) = self.goal_toggles(goal, pause) {
             return Reply::err(why);
         }
         if let Err(why) = self.goal_book.queue(goal, command) {
@@ -120,7 +129,7 @@ impl Shell {
     /// `undo` of a pause or resume: goal `goal` paused (`paused`) or going
     /// again, while it is still going: a cancelled or ended goal stays so.
     pub(crate) fn revert_goal(&mut self, goal: u64, paused: bool) -> Result<String, String> {
-        self.goal_toggles(goal)?;
+        self.goal_toggles(goal, paused)?;
         let command = match paused {
             true => format!("goal-pause {goal}"),
             false => format!("goal-resume {goal}"),

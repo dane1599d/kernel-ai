@@ -57,14 +57,14 @@ use alloc::format;
 use alloc::string::String;
 use core::net::Ipv4Addr;
 use kabi::Error;
-use kabi::handle::{Handle, HandleInfo, Kind, Rights};
+use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, Rights};
 use user::{arg, args, println, sys};
 
 user::entry!(main);
 
 /// The startup `NetDest` handle, if the kernel moved one in.
 fn startup_dest() -> Option<Handle> {
-    let mut list = [HandleInfo::default(); 16];
+    let mut list = [HandleInfo::default(); MAX_STARTUP];
     let count = sys::startup(&mut list).ok()?.min(list.len());
     list[..count]
         .iter()
@@ -74,7 +74,7 @@ fn startup_dest() -> Option<Handle> {
 
 /// `http=refused`: HTTP from a NET holder whose only `NetDest` is not the LLM's.
 fn http_refused() -> i32 {
-    let mut list = [HandleInfo::default(); 16];
+    let mut list = [HandleInfo::default(); MAX_STARTUP];
     let count = sys::startup(&mut list).map_or(0, |n| n.min(list.len()));
     let dests = list[..count]
         .iter()
@@ -108,7 +108,7 @@ fn http_refused() -> i32 {
 /// `NetDest` is the LLM's, with exactly CONNECT. `llm=none`: the same grant
 /// without NET in the ceiling, so it holds no `NetDest` at all.
 fn llm_grant(expect: &str) -> i32 {
-    let mut list = [HandleInfo::default(); 16];
+    let mut list = [HandleInfo::default(); MAX_STARTUP];
     let count = sys::startup(&mut list).map_or(0, |n| n.min(list.len()));
     let rights: alloc::vec::Vec<u32> = list[..count]
         .iter()

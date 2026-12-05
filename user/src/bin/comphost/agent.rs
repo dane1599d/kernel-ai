@@ -22,7 +22,13 @@
 //!   picked by `agentwire` from the request's kind. Every effect is an
 //!   `agent-step effect`, so it meets the one door before any tier; a `Notify`
 //!   is not shown as anyone's and is answered as refused.
+//! - **Its network** (`kai:agent@0.1.1`, P5 task 14). On a line that names a
+//!   ceiling (`netdest=`, `caps=` with net, `route(2)` to `fetch`) the kernel
+//!   gave it its manifest's own `NetDest` record, and `kai:net` requests go
+//!   on that alone, asking no one ([`crate::net::Net::for_agent`]). With no
+//!   record or no route, each is refused by its host's name.
 
+use crate::net::Net;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -97,9 +103,14 @@ pub fn run(args: &str, limits: Limits) -> i32 {
             return livecore::host::EXIT_REFUSED;
         }
     };
+    let net = Net::for_agent();
+    if net.is_some() {
+        println!("comphost: the agent's network is its own record, asking no one");
+    }
     let mut host = Agent {
         llm,
         shell,
+        net,
         waiting: VecDeque::new(),
         next_effect: 1,
     };
@@ -109,7 +120,34 @@ pub fn run(args: &str, limits: Limits) -> i32 {
     }
     loop {
         let moved = host.turn(&mut agent);
-        if !moved {
+        // The wait for a request is the idle wait: the shell's `kai-actions 1`
+        // is answered at once, not after its call timeout on every Kai turn.
+        serve(if moved { 1 } else { IDLE_MS });
+    }
+}
+
+/// What an agent answers a `kai-actions 1` with: the shell remembers it for
+/// that start of the agent (`shellcore::apps::wire`), so it asks once. An
+/// agent declares no rows of its own.
+pub const NO_ROWS: &[u8] = b"err no such app";
+/// What it answers any other request an app would take.
+const NOT_TAKEN: &[u8] = b"err an agent takes no calls";
+
+/// Takes the one request waiting for up to `wait_ms` and answers it.
+fn serve(wait_ms: u64) {
+    let mut request = alloc::vec![0u8; kabi::MAX_MESSAGE];
+    let mut caller = u64::MAX;
+    match sys::svc_recv(&mut request, wait_ms, &mut caller) {
+        Ok(len) => {
+            let rows = livecore::rows::is_request(&request[..len.min(request.len())]);
+            let reply = if rows { NO_ROWS } else { NOT_TAKEN };
+            if let Err(error) = sys::svc_reply(reply) {
+                println!("svc_reply failed: {error:?}");
+            }
+        }
+        Err(kabi::Error::TimedOut) => {}
+        Err(error) => {
+            println!("svc_recv failed: {error:?}");
             sys::sleep_ms(IDLE_MS);
         }
     }
@@ -134,6 +172,8 @@ fn fetch(label: &str) -> Result<Vec<u8>, kabi::Error> {
 struct Agent {
     llm: kabi::handle::Handle,
     shell: kabi::handle::Handle,
+    /// Its `kai:net` side: none when its line gave it no network.
+    net: Option<Net>,
     waiting: VecDeque<Waiting>,
     next_effect: u32,
 }
@@ -195,12 +235,20 @@ impl Agent {
             }
         }
         self.waiting = still;
-        let moved = !events.is_empty();
+        let now_ms = sys::time_ns() / 1_000_000;
+        let answers = match &mut self.net {
+            Some(net) => net.pump_agent(agent, now_ms),
+            None => crate::net::refuse_all(agent),
+        };
+        let moved = !events.is_empty() || !answers.is_empty();
         for event in events {
             if let Event::EffectDone(ticket, outcome) = &event {
                 println!("comphost: agent effect {ticket}: {outcome:?}");
             }
             let _ = self.call(agent, |a| a.agent_event(event));
+        }
+        for (ticket, outcome) in answers {
+            let _ = self.call(agent, |a| a.net_response(ticket, outcome));
         }
         moved
     }

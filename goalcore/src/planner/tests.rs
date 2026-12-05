@@ -387,3 +387,36 @@ fn the_plan_line_fits_its_budget_and_keeps_next() {
     assert!(line.contains("\nnext: yyyy"), "{line}");
     assert!(line.contains("\nnot done: "), "{line}");
 }
+
+/// The worst line an answer can make: a long goal text, a full tail of steps with
+/// long row names, and the longest question and answer. It still fits what llm
+/// keeps, and ends with the person's words.
+#[test]
+fn the_plan_line_with_an_answer_fits_its_budget_at_the_worst() {
+    let mut goals = Goals::new();
+    let id = approved(&mut goals, 100_000);
+    let goal = goals.get_mut(id).unwrap();
+    goal.text = "x".repeat(400);
+    for n in 1..5 {
+        logged(
+            goal,
+            n,
+            "a_long_row_name_for_a_step",
+            StepStatus::Failed,
+            "",
+        );
+    }
+    for n in 5..12 {
+        logged(goal, n, "a_long_row_name_for_a_step", StepStatus::Ran, "");
+    }
+    goal.plan(12, &"y".repeat(300));
+    goal.clarify(&"q".repeat(300)).unwrap();
+    goal.answered(&"a".repeat(300)).unwrap();
+    let line = plan_line(goal);
+    assert!(line.len() <= 512, "{} {line}", line.len());
+    assert!(
+        line.ends_with(&format!("answered: {}", "a".repeat(160))),
+        "{line}"
+    );
+    assert!(!line.contains("next:"), "{line}");
+}

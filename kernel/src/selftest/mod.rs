@@ -25,6 +25,9 @@ pub enum ActCase {
     PkgLocal,
     Convo,
     FsAct,
+    /// `fs-busy`: a save while another caller's `fs` action is open waits
+    /// for it and lands.
+    FsBusy,
     FsUndo,
     FsTrash,
     /// `fs-undo-reboot`'s first boot, then its second (`reread`).
@@ -105,6 +108,9 @@ pub enum SelfTest {
     /// `agent-net-wide`: a manifest's network wider than its line is refused
     /// by the supervisor and the kernel, by name.
     AgentNetWide,
+    /// `agent-net-fetch` (`kai:agent@0.1.1`): that agent's own component
+    /// fetches on its record, asking no one, refused by name past its day.
+    AgentNetFetch,
     /// `agent-pkg-install` (row P4d): an agent the image offers installs on
     /// the card's Allow under a new badge each time; undo and remove stop it
     /// and drop its ask, and undo of the remove brings it back.
@@ -332,6 +338,9 @@ pub enum SelfTest {
     /// `goal-checkin` (G3): a goal with a minute to its deadline waits for the
     /// person, and at 75% of the time the panel posts its check-in line.
     GoalCheckin,
+    /// `goal-answer` (G3): a goal waits on a question; the person's answer, by
+    /// Kai on a card and by their own line, lets it go on.
+    GoalAnswer,
     /// `goal-set` (G2): a goal its steps stopped resumes on a card that names
     /// its own first budget, whose Allow runs one `goal_extend`; one its deadline
     /// stopped points to `goal_extend(id, by=…)`.

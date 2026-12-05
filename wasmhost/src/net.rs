@@ -192,9 +192,11 @@ pub(crate) fn fetch(
     Ok(())
 }
 
-/// Whether `grants` lets an app import `kai:net/http`.
+/// Whether `grants` lets a component import `kai:net/http`: an app with the
+/// net grant, or an agent, whose world has it from `kai:agent@0.1.1` and
+/// whose network comphost holds to its own record (`crate::agent`).
 pub(crate) fn granted(grants: Grants) -> bool {
-    grants.net
+    grants.net || grants.agent
 }
 
 impl CoreInstance {

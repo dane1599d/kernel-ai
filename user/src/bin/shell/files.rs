@@ -490,18 +490,29 @@ fn startup_dirs() -> Vec<Handle> {
 /// action, so whichever handle the answer came on, it is that action's.
 static DROPPED: AtomicBool = AtomicBool::new(false);
 
-/// One request on `on`; the reply and the handle it moved, if any.
+/// One request on `on`; the reply and the handle it moved, if any. Asked
+/// again while another caller's action (`index` committing a batch, say)
+/// keeps it Busy (`user::kaifs::unbusy`): a person's save waits a moment for
+/// it, never shows Busy for it.
 pub(crate) fn ask(on: Handle, request: Request) -> Result<(Reply, Option<Handle>), String> {
-    let bytes = fsproto::encode_request(&request);
+    let (reply, moved) = user::kaifs::unbusy(
+        || ask_once(on, &request),
+        |(reply, _)| fsproto::busy::is_busy(reply),
+    )?;
+    if matches!(&reply, Reply::Failed(e) if e.ends_action()) {
+        DROPPED.store(true, Ordering::Relaxed);
+    }
+    Ok((reply, moved))
+}
+
+fn ask_once(on: Handle, request: &Request) -> Result<(Reply, Option<Handle>), String> {
+    let bytes = fsproto::encode_request(request);
     let mut reply = vec![0u8; fsproto::MAX_MESSAGE];
     let mut moved = [Handle::NONE; MAX_TRANSFER];
     let (len, came) = sys::call_h(on, &bytes, &mut reply, CALL_MS, &[], &mut moved)
         .map_err(|e| format!("the fs service did not answer ({e:?})"))?;
     let reply = fsproto::decode_reply(&reply[..len.min(reply.len())])
         .map_err(|_| String::from("the fs service's answer was malformed"))?;
-    if matches!(&reply, Reply::Failed(e) if e.ends_action()) {
-        DROPPED.store(true, Ordering::Relaxed);
-    }
     Ok((reply, (came > 0).then_some(moved[0])))
 }
 

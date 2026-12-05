@@ -28,6 +28,9 @@ const LINE_BUDGET: usize = 512;
 /// What the line keeps of the goal's text at the least, and of its `next`.
 const GOAL_MIN: usize = 60;
 const NEXT_MAX: usize = 100;
+/// What the line keeps of the question the goal asked and of the person's answer.
+const ASKED_MAX: usize = 60;
+const ANSWER_MAX: usize = 160;
 /// A row name as the line tells it: its own words and no more.
 const ROW_MAX: usize = 24;
 
@@ -95,6 +98,16 @@ pub fn plan_line(goal: &Goal) -> String {
         // What the goal said it plans next, when it said: never a guess.
         if !next.is_empty() {
             tail.push_str(&format!("\nnext: {next}"));
+        }
+        // The person's answer to the goal's question, in their own words: the
+        // one place text a person typed is in the line. It has no `next`, which
+        // the answer cleared, so the line still fits.
+        if let Some(answer) = &goal.answer {
+            let question: String = answer.question.chars().take(ASKED_MAX).collect();
+            let text: String = answer.text.chars().take(ANSWER_MAX).collect();
+            tail.push_str(&format!(
+                "\nyou asked: {question}\nthe person answered: {text}"
+            ));
         }
         tail
     };
