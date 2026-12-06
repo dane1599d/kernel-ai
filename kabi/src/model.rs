@@ -388,6 +388,17 @@ pub fn latency_agents(cmdline: &str) -> usize {
         .map_or(0, |n| n.min(LATENCY_MAX_AGENTS))
 }
 
+/// The most tokens each of `test=latency`'s agents asks for (S13-1's rig):
+/// `latency.agent_max=N` on the command line, a whole number above 0, passed
+/// as the ask's `max=` so its answers finish within a typed run and are
+/// counted; none without it (each ask then has the agents' own cap).
+pub fn latency_agent_max(cmdline: &str) -> Option<u32> {
+    cmdline
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("latency.agent_max=")?.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+}
+
 /// The test words a boot's command line hands `llm`, as `llm.<name>=<n>`:
 /// `cold_ms` (`desk-warming`: llm says it is not warm for that long),
 /// `agent_quantum_ms` (`agent-preempt`: each token of an agent's answer waits that
@@ -580,6 +591,25 @@ mod tests {
             "agents=2",
         ] {
             assert_eq!(latency_agents(odd), 0, "{odd}");
+        }
+    }
+
+    #[test]
+    fn latency_agent_max_is_one_whole_number_above_zero() {
+        use super::latency_agent_max;
+        assert_eq!(latency_agent_max("test=latency latency.agents=2"), None);
+        assert_eq!(
+            latency_agent_max("test=latency latency.agents=2 latency.agent_max=32"),
+            Some(32)
+        );
+        for odd in [
+            "latency.agent_max=",
+            "latency.agent_max=0",
+            "latency.agent_max=-1",
+            "latency.agent_max=lots",
+            "latency.agents_max=32",
+        ] {
+            assert_eq!(latency_agent_max(odd), None, "{odd}");
         }
     }
 
