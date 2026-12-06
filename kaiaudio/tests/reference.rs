@@ -11,11 +11,13 @@ use kaiaudio::{Format, Limits, decode};
 use std::path::Path;
 
 /// The Vorbis bound, in units of one 16-bit step: the largest single difference
-/// from libvorbis, and the RMS difference. Both decoders are floating point
-/// (lewton's IMDCT and windows differ in rounding order from libvorbis's), so
-/// bit-exactness is not asked of Vorbis.
-const MAX_STEPS: i32 = 2;
-const RMS_STEPS: f64 = 0.5;
+/// from libvorbis, and the RMS difference. Measured on the runner (run
+/// 47610635531): never more than 1 step, and an RMS of 0.707 = sqrt(1/2) on
+/// ordinary clips, i.e. about half the samples one step apart: the two round
+/// the float output to 16 bits differently (lewton truncates, libvorbis
+/// rounds), a bias and not an error. The bound leaves a little room above it.
+const MAX_STEPS: i32 = 1;
+const RMS_STEPS: f64 = 0.75;
 
 fn i32s(path: &Path) -> Vec<i32> {
     let b = std::fs::read(path).unwrap();
