@@ -1,0 +1,17 @@
+[package]
+name = "kaidoc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaidoc, .docx and .odt reading (P6 plan W-4, the host half): the XML parts
+# of a document into one text model (paragraphs, headings, bold and italic
+# runs, lists, tables), under ceilings on part size, nesting, paragraphs and
+# text. Reads only; the caller hands over the parts (the zip is its to open).
+# The XML reader is this crate's own, and refuses entity declarations.
+# no_std with alloc; host-tested.
+[lib]
+doctest = false
+
+[dependencies]

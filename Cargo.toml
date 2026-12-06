@@ -65,8 +65,10 @@ members = [
     "kaiaudio",
     "kaibundle",
     "kaical",
+    "kaidoc",
     "kaifs",
     "kaigrants",
+    "kaiipp",
     "kailink",
     "kaimail",
     "kaimedia",
@@ -180,8 +182,10 @@ default-members = [
     "kaiaudio",
     "kaibundle",
     "kaical",
+    "kaidoc",
     "kaifs",
     "kaigrants",
+    "kaiipp",
     "kailink",
     "kaimail",
     "kaimedia",
@@ -283,6 +287,10 @@ opt-level = 2
 # Checks the boot drive's SHA-256s at every boot, megabytes of them: unoptimised
 # in the debug kernel that would take seconds.
 [profile.dev.package.kaibundle]
+opt-level = 2
+
+# The damage test reads every byte value at every place of a few documents.
+[profile.dev.package.kaidoc]
 opt-level = 2
 
 # The TUF client: `pkg` and `updated` check a repository's metadata at boot, a

@@ -29,6 +29,8 @@ pub use bpe::chat::{Role, Turn};
 use gguf::Gguf;
 use quant::{Parallel, Tier};
 
+mod forget;
+
 /// Pieces the shape's mask is split into over the workers: several each, so a
 /// slow worker does not hold the step.
 const MASK_PIECES: usize = 32;
@@ -207,10 +209,7 @@ impl<'a> Engine<'a> {
         let chat = Chat::new(&tok).map_err(LoadError::Tokenizer)?;
         let model = Model::new(&file, tier, context).map_err(LoadError::Model)?;
         let kv = model.kv_cache().map_err(LoadError::Model)?;
-        let mut cached = Vec::new();
-        cached
-            .try_reserve_exact(kv.capacity())
-            .map_err(|_| LoadError::Model(Error::OutOfMemory))?;
+        let cached = forget::tokens(kv.capacity()).map_err(LoadError::Model)?;
         let mut logits = Vec::new();
         logits
             .try_reserve_exact(config.vocab)
@@ -262,10 +261,7 @@ impl<'a> Engine<'a> {
     /// [`Engine::use_slot`]. A smaller slot's answers end where its cache does.
     pub fn add_slot(&mut self, positions: usize) -> Result<usize, Error> {
         let kv = KvCache::new(&self.about.config, positions.min(self.about.context))?;
-        let mut cached = Vec::new();
-        cached
-            .try_reserve_exact(kv.capacity())
-            .map_err(|_| Error::OutOfMemory)?;
+        let cached = forget::tokens(kv.capacity())?;
         self.slots.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         self.about.kv_bytes += kv.bytes();
         self.slots.push(Some((kv, cached)));
@@ -294,9 +290,7 @@ impl<'a> Engine<'a> {
 
     /// Wipes the slot in use, its keys, values and tokens zeroed: nothing kept.
     pub fn wipe_slot(&mut self) {
-        self.kv.wipe();
-        self.cached.fill(0);
-        self.cached.clear();
+        self.keep_only(0);
     }
 
     /// Writes the slot in use as a `kai-kv 1` file ([`crate::segments`]) to

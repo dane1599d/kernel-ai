@@ -458,6 +458,7 @@ pub fn describe(error: &infer::Error) -> String {
 }
 
 pub mod act;
+pub mod forget;
 mod partway;
 pub use partway::{Partway, Run, complete_from};
 
