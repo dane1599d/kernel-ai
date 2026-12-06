@@ -18,7 +18,9 @@ use agentabi::consent::{Decision, Why};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use termcore::menu::{Answer, read_answer};
+
+#[path = "answers.rs"]
+pub(crate) mod answers;
 
 /// How long a question waits for its answer.
 pub(crate) const CONFIRM_EXPIRY_NS: u64 = 120_000_000_000;
@@ -65,15 +67,12 @@ pub(crate) struct Pending {
     pub power: bool,
     /// For a goal row, what waits on the answer.
     pub goal: Option<crate::goalrows::Waiting>,
-}
-
-/// `y`, `n`, `yes` or `no`, any case.
-fn yes_or_no(text: &str) -> Option<bool> {
-    match text.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => Some(true),
-        "n" | "no" => Some(false),
-        _ => None,
-    }
+    /// For a memory row, what waits on the answer.
+    pub memory: Option<crate::memrows::Waiting>,
+    /// For a raise of an agent's quota, what its yes sets (F5).
+    pub quota: Option<crate::agentquota::Raise>,
+    /// For an agent's install, the package its yes installs (P4c-2).
+    pub agent: Option<crate::agentinstall::AgentAsk>,
 }
 
 /// Each call of `checked`'s plan with its consent for `request`, with the
@@ -98,10 +97,6 @@ pub(crate) fn told_why(names: &str) -> String {
     format!(
         "{names} would make a change, but the request only asks to be told; nothing was changed. To make a change, say which one"
     )
-}
-
-fn is_show(text: &str) -> bool {
-    matches!(text.trim(), "show" | "why")
 }
 
 impl Shell {
@@ -260,6 +255,9 @@ impl Shell {
             send: None,
             power: false,
             goal: None,
+            memory: None,
+            quota: None,
+            agent: None,
         });
         Reply {
             ok: true,
@@ -559,7 +557,22 @@ impl Shell {
 
     /// Logs a request that ran nothing: refused, declined, answered in words.
     pub(crate) fn record(&mut self, id: u64, request: &str, script: &str, outcome: &str) {
+        // A memory row's line and call may hold a memory's words: the entry
+        // names the row alone (M2), and a refusal that quotes its argument
+        // keeps only what comes before the quote (r224).
+        let scrubbed = match self.memory_book.scrub {
+            Some((at, row)) if at == id => Some((crate::memrows::line(row, None), row)),
+            _ => None,
+        };
+        let outcome = match (&scrubbed, outcome.split_once(": ")) {
+            (Some(_), Some((head, _))) => head,
+            _ => outcome,
+        };
         self.host.audit(&format!("script {id} {outcome}"));
+        let (request, script) = match &scrubbed {
+            Some((line, row)) => (line.as_str(), *row),
+            None => (request, script),
+        };
         let form = match script.is_empty() {
             true => Form::Words,
             false => Form::Script,
@@ -580,272 +593,4 @@ impl Shell {
             changes: Vec::new(),
         });
     }
-
-    /// A bare `y`, `n`, `yes`, `no`, `show` or `why` while a question waits answers
-    /// it. `None` when the line is something else, or names a variable.
-    pub(crate) fn answer_bare(&mut self, input: &str) -> Option<Reply> {
-        let yes = yes_or_no(input);
-        if (yes.is_none() && !is_show(input)) || self.scope.contains(input) {
-            return None;
-        }
-        if yes.is_some() && self.tuner.proposing() {
-            let reply = self.tuner.answer(self.host.as_ref(), input);
-            self.log_kept_trial();
-            return Some(reply);
-        }
-        if let Some(yes) = yes
-            && let Some(id) = self.undo_asking.take()
-        {
-            return Some(self.undo_answer(id, yes));
-        }
-        if self.pending.is_some() {
-            return Some(self.answer_pending(input));
-        }
-        // `show` and `why` with nothing waiting show the last script.
-        yes.map(|_| Reply::err("nothing to answer"))
-    }
-
-    /// `answer <id> <text>` from the terminal's prompt, for a tune proposal or a
-    /// script waiting under `id`.
-    pub(crate) fn answer(&mut self, rest: &str) -> Reply {
-        let (id, text) = rest.split_once(' ').unwrap_or((rest, ""));
-        let id = id.parse::<u64>().ok();
-        if id.is_some_and(|id| self.tuner.waiting(id)) {
-            let reply = self.tuner.answer(self.host.as_ref(), text);
-            self.log_kept_trial();
-            return reply;
-        }
-        if let Some(reply) = self.retired_card_answer(id) {
-            return reply;
-        }
-        match &self.pending {
-            Some(pending) if Some(pending.id) == id => self.answer_pending(text),
-            _ => Reply::err("nothing to confirm"),
-        }
-    }
-
-    /// Answers the waiting script: `show` or `why` keeps it waiting, `y` or `yes`
-    /// runs it, and anything else declines it.
-    fn answer_pending(&mut self, text: &str) -> Reply {
-        let Some(pending) = self.pending.take() else {
-            return Reply::err("nothing to confirm");
-        };
-        let id = pending.id;
-        // An agent's question runs only on the person's yes at its card
-        // (`agentconsent`).
-        let expired = self.host.now_ns().saturating_sub(pending.created_ns) > CONFIRM_EXPIRY_NS;
-        if self.card_is_agents(id) && !is_show(text) && !expired {
-            self.pending = Some(pending);
-            let agent = match self.agent_yes_spent(id) {
-                Ok(agent) => agent,
-                Err(refused) => return refused,
-            };
-            let Some(back) = self.pending.take() else {
-                return Reply::err("nothing to confirm");
-            };
-            // What the yes runs is the agent's: its entries say so.
-            let since = self.next_id;
-            let reply = self.answer_pending_checked(back, text);
-            self.stamp_entries(id, since, &agent);
-            return reply;
-        }
-        self.answer_pending_checked(pending, text)
-    }
-
-    /// [`Shell::answer_pending`] once the answer may go to `pending`.
-    fn answer_pending_checked(&mut self, pending: Pending, text: &str) -> Reply {
-        let id = pending.id;
-        if self.host.now_ns().saturating_sub(pending.created_ns) > CONFIRM_EXPIRY_NS {
-            self.record(id, &pending.request, &pending.checked.script, "expired");
-            self.remember(&pending, "Not run: the question expired");
-            return Reply::err("the script expired; ask again");
-        }
-        if pending.pkg.is_some() && !is_show(text) {
-            return self.answer_pkg(pending, text);
-        }
-        if pending.model.is_some() && !is_show(text) {
-            return self.answer_model(pending, text);
-        }
-        if pending.app.is_some() && !is_show(text) {
-            return self.answer_app(pending, text);
-        }
-        if pending.install.is_some() && !is_show(text) {
-            return self.answer_install(pending, text);
-        }
-        if pending.net.is_some() && !is_show(text) {
-            return self.answer_net(pending, text);
-        }
-        if pending.send.is_some() {
-            return match is_show(text) {
-                true => self.send_show(pending),
-                false => self.answer_send(pending, text),
-            };
-        }
-        if pending.standing.is_some() && !is_show(text) {
-            return self.answer_instruction(pending, text);
-        }
-        if pending.power && !is_show(text) {
-            return self.answer_power(pending, text);
-        }
-        if pending.goal.is_some() && !is_show(text) {
-            return self.answer_goal(pending, text);
-        }
-        if pending.goal.is_some() && is_show(text) {
-            return self.show_goal_ask(pending);
-        }
-        if is_show(text) {
-            let question = self.question(id, &pending.request, &pending.checked, &pending.asking);
-            let shown = script::shown(id, &pending.checked);
-            self.pending = Some(pending);
-            return Reply {
-                ok: true,
-                text: format!("{shown}\n{question}"),
-                confirm: Some(id),
-                more: false,
-            };
-        }
-        let consent = match self.consent_from(&pending, text) {
-            Ok(consent) => consent,
-            Err(note) => {
-                self.record(id, &pending.request, &pending.checked.script, "declined");
-                self.asked_done(id, None);
-                self.remember(&pending, "Not run: declined");
-                return Reply::ok(format!("script {id} not run{note}"));
-            }
-        };
-        match consent.as_str() {
-            "yes" => self
-                .host
-                .audit(&format!("script {id} confirmed; running it")),
-            rule => self
-                .host
-                .audit(&format!("script {id} confirmed, {rule}; running it")),
-        }
-        let lead = match consent.strip_prefix("rule:") {
-            Some(rule) => format!(
-                "Rule #{rule} added; `rules` lists it.
-"
-            ),
-            None => String::new(),
-        };
-        let how = How {
-            consent,
-            ..pending.how
-        };
-        let reply = self.finish(id, &pending.request, &pending.checked, how);
-        let showed = core::mem::take(&mut self.showed);
-        if let Some(call) = &pending.call {
-            let host = self.host.as_ref();
-            crate::agentcore::remember(host, &pending.request, call, &reply.text, &showed);
-        }
-        Reply {
-            text: format!("{lead}{}", reply.text),
-            ..reply
-        }
-    }
-
-    /// The consent an answer gives: `y`/`yes` or the menu's Allow give `yes`; an
-    /// "Always allow" choice writes the rule its menu offered and gives
-    /// `rule:<id>`. Anything else, or a rule that was not offered, declines, with a
-    /// note on why when there is one.
-    ///
-    /// A menu's yes must come with the `ONCE` the trusted path minted for it, and
-    /// that `ONCE` must check, through the kernel, against the question exactly as
-    /// shown; a match uses it up. A typed `y` cannot answer a menu.
-    fn consent_from(&mut self, pending: &Pending, text: &str) -> Result<String, String> {
-        let Some((answer, granted)) = read_answer(text.trim()) else {
-            return match (yes_or_no(text), &pending.menu) {
-                (Some(true), None) => Ok(String::from("yes")),
-                (Some(true), Some(_)) => Err(String::from(": a menu is answered on the menu")),
-                _ => Err(String::new()),
-            };
-        };
-        if answer == Answer::Deny {
-            return Err(String::new());
-        }
-        let Some(call) = &pending.menu else {
-            return Err(String::from(": that question was not a menu"));
-        };
-        let badge = granted.once.ok_or(": the Allow came without its ONCE")?;
-        let digest = termcore::once::digest_call(pending.id, call);
-        // A stop's owner checks and spends its ONCE; checking it here first
-        // would spend it before the owner could.
-        if owner_checks(pending) {
-            self.owner_once = Some(badge);
-        } else if let Err(why) = self.host.once_check(badge, &digest) {
-            self.host
-                .audit(&format!("script {} ONCE refused: {why}", pending.id));
-            return Err(format!(": its Allow did not check ({why})"));
-        }
-        let always = match answer {
-            Answer::AlwaysKind => false,
-            Answer::AlwaysTarget => true,
-            _ => return Ok(String::from("yes")),
-        };
-        let offer = pending.offer.as_ref().ok_or(": no rule can cover it")?;
-        let made = (pending.id, self.host.now_ns());
-        match self.rules.add(offer, always, granted.rule, made) {
-            Ok(rule) => {
-                self.host
-                    .audit(&format!("rule #{rule} added from menu {}", pending.id));
-                self.save_rules();
-                Ok(format!("rule:{rule}"))
-            }
-            Err(why) => Err(format!(": {why}")),
-        }
-    }
-
-    /// `rules_remove <n>`: the rule goes at once; what ran under it stays.
-    pub(crate) fn remove_rule(&mut self, which: &str) -> Reply {
-        let Ok(id) = which.trim().trim_start_matches('#').parse::<u64>() else {
-            return Reply::err("usage: rules_remove <rule number>");
-        };
-        match self.rules.remove(id) {
-            Ok(rule) => {
-                // Its grant node goes too; nothing waits on it.
-                if let Some(Err(why)) = rule.grant.map(|h| self.host.revoke_rule(h)) {
-                    self.host
-                        .audit(&format!("rule #{id}: its node was not revoked: {why}"));
-                }
-                self.host.audit(&format!("rule #{id} removed"));
-                self.save_rules();
-                Reply::ok(format!(
-                    "Removed rule #{id} ({}); it asks again",
-                    rule.action
-                ))
-            }
-            Err(why) => Reply::err(why),
-        }
-    }
-
-    /// Tells llm how a model turn that asked ended, for its conversation memory.
-    pub(crate) fn remember(&self, pending: &Pending, result: &str) {
-        if let Some(call) = &pending.call {
-            let host = self.host.as_ref();
-            crate::agentcore::remember(host, &pending.request, call, result, &Showed::default());
-        }
-    }
-
-    /// `show` or `why`: the last script in full, with why it ran or asked.
-    pub(crate) fn show_last(&self) -> Reply {
-        let Some(text) = &self.shown else {
-            return Reply::err("no script yet");
-        };
-        // `why` names the agent whose entry the newest one is (ADR 0013 §1).
-        match self.log.entries().last().map(|e| &e.agent) {
-            Some(agent) if !agent.is_kai() => Reply::ok(format!("{text}\nby {}", agent.as_str())),
-            _ => Reply::ok(text.clone()),
-        }
-    }
-}
-
-/// Whether `pending`'s call is one whose owner checks the ONCE: a stop or a
-/// restart (the kernel's `PROC_STOP_ONCE`, the supervisor's `once=`).
-fn owner_checks(pending: &Pending) -> bool {
-    pending
-        .checked
-        .plan
-        .names()
-        .iter()
-        .any(|name| crate::rules::OWNER_CHECKED.contains(name))
 }

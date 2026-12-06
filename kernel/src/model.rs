@@ -47,8 +47,10 @@ pub const fn holder_pages() -> u64 {
     HOLDER_PAGES + kabi::thread::POOL_PAGES + kabi::model::ENGINE_PAGES
 }
 
-// What the plan line grants llm must fit what its holder may hold.
-const _: () = assert!(holder_pages() <= kabi::model::MAX_PAGES_HOLDER);
+// What the plan line grants llm, its pool at its largest too, must fit what its
+// holder may hold.
+const _: () =
+    assert!(holder_pages() + kabi::model::POOL_MAX_PAGES <= kabi::model::MAX_PAGES_HOLDER);
 
 /// Pages the default plan's other services ask for, with room to spare.
 const OTHER_SERVICES_PAGES: u64 = kabi::plan::system::OTHER_SERVICES_PAGES;
@@ -56,6 +58,49 @@ const OTHER_SERVICES_PAGES: u64 = kabi::plan::system::OTHER_SERVICES_PAGES;
 /// Frames that must stay free after copying the model. Processes may hold half of
 /// what is free, so twice what llm and the other services ask for.
 const RESERVE_FRAMES: u64 = 2 * (OTHER_SERVICES_PAGES + holder_pages());
+
+// `kabi::model::guest_mib`, which Models and xtask size machines by, is built
+// from the same check: the reserve, the holder's pages and the frames a model
+// is copied into must be the kernel's (a catalog model's sizes, and the most).
+const _: () = assert!(
+    RESERVE_FRAMES == kabi::model::RESERVE_FRAMES
+        && HOLDER_PAGES == kabi::model::HOLDER_PAGES
+        && holder_pages() == kabi::model::holder_pages()
+);
+const _: () = {
+    let lens = [
+        1,
+        639_446_688,
+        1_107_409_472,
+        2_497_281_120,
+        kabi::layout::MODEL_MAX,
+    ];
+    let mut i = 0;
+    while i < lens.len() {
+        let runs = runs_for(lens[i]);
+        assert!(
+            runs * RUN_FRAMES + mm::window::table_frames(runs)
+                == kabi::model::model_frames(lens[i])
+        );
+        i += 1;
+    }
+};
+
+/// The pages llm is granted for its pool of agents' snapshots (ADR 0013 section
+/// 2, F4), worked out as its plan line is written: a share of the frames free
+/// past [`RESERVE_FRAMES`], up to 512 MiB (`kabi::model::pool_pages`). With no
+/// model copied yet (one the model store will fill), none: the frames free now
+/// would count the model's own. The grant is a ceiling on what llm commits,
+/// not frames taken: llm commits a snapshot's pages as it keeps one and gives
+/// them back when it lets it go, wiped first, and every page committed again
+/// is mapped zeroed (MEM_COMMIT), so no one is handed a forgotten state.
+pub fn pool_pages() -> u64 {
+    if get().is_none() {
+        return 0;
+    }
+    let free = crate::memory::with(|m| m.free_frames());
+    kabi::model::pool_pages(free, RESERVE_FRAMES)
+}
 
 pub struct Model {
     len: u64,
@@ -165,9 +210,11 @@ impl Source<'_> {
         match self {
             Source::Disk(disk) => {
                 let sectors = disk.sectors();
-                // QEMU rounds the file up to whole sectors; model_len= says where it ends.
+                // QEMU rounds the file up to whole sectors; model_len= says where it
+                // ends. On a disk of 4 KiB blocks the file is padded to whole blocks.
+                let block = disk.block_sectors();
                 match attached {
-                    Some(len) if sectors_for(len) == sectors => Ok(len),
+                    Some(len) if sectors_for(len).next_multiple_of(block) == sectors => Ok(len),
                     Some(len) => Err(format!(
                         "model_len={len} does not fit a disk of {sectors} sectors"
                     )),
@@ -292,6 +339,20 @@ fn publish(model: Model, from: &str, sha256: Option<[u8; 32]>) -> Result<(), &'s
     }
 }
 
+/// Says what the boot took of the RAM before the model's check, with `free`
+/// frames left, against `kabi::model::GUEST_BOOT_MIB`, which `guest_mib`
+/// counts on: past it, Models says a model fits that this boot would refuse.
+fn said_boot(free: u64) {
+    let took = memory::ram_frames().saturating_sub(free) / 256;
+    let most = kabi::model::GUEST_BOOT_MIB;
+    log!(
+        "model: the boot took {took} MiB of RAM before the model's check (guest_mib counts {most})"
+    );
+    if took > most {
+        log!("model: the boot outgrew kabi::model::GUEST_BOOT_MIB: {took} MiB past {most}");
+    }
+}
+
 /// Notes why the boot's model was not kept, for `:model`.
 fn reject(why: String) {
     REJECTED.call_once(|| why);
@@ -326,6 +387,7 @@ fn copy(mut source: Source, attached: Option<u64>) -> Result<Model, String> {
     let runs = runs_for(len);
     let needed = runs * RUN_FRAMES + mm::window::table_frames(runs);
     let free = memory::with(|m| m.free_frames());
+    said_boot(free);
     if needed.saturating_add(RESERVE_FRAMES) > free {
         return Err(format!(
             "{} MiB do not fit in {} MiB of free memory with {} MiB left for the services",
@@ -344,8 +406,8 @@ fn copy(mut source: Source, attached: Option<u64>) -> Result<Model, String> {
     let mut progress = progress::Progress::new(len);
     let copied = source.stream(len, |_, bytes| {
         let started = hpet::nanos();
-        // Reads are 512 KiB and start on a page boundary, so a piece never crosses a
-        // run: four of them fill one.
+        // Pieces are a power of two of sectors (`dma::step`), at most 512 KiB, read
+        // from file offset 0, so a piece never crosses a 2 MiB run.
         if offset.is_multiple_of(RUN_BYTES) {
             let phys = memory::with(|m| m.allocate_aligned(RUN_FRAMES, RUN_FRAMES))
                 .ok_or("no 2 MiB run of free memory")?;

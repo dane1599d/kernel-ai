@@ -96,9 +96,23 @@ pub const INDEX: &[(&str, &[&str])] = &[
             "goal_list",
             "goal_pause",
             "goal_resume",
+            "goal_extend",
+            "goal_answer",
             "goal_cancel",
         ],
     ),
+    (
+        "memory",
+        &[
+            "memory_remember",
+            "memory_list",
+            "memory_search",
+            "memory_edit",
+            "memory_forget",
+            "memory_forget_all",
+        ],
+    ),
+    ("agent", &["agent_list", "agent_quota_set"]),
 ];
 
 /// Each index group's gloss, at most [`GLOSS_TOKENS`] (ADR 0010 §6's
@@ -109,13 +123,15 @@ pub const GLOSS: &[(&str, &str)] = &[
     ("component", "roll back a component"),
     ("pkg", "install, remove or find packages"),
     ("files", "list, find or read files"),
-    ("file_edits", "write, rename, trash or restore files"),
-    ("ui", "open, close, switch to or type in apps"),
+    ("file_edits", "write, rename, trash, restore files"),
+    ("ui", "open, close, switch or type in apps"),
     ("appearance", "theme, text size or motion"),
-    ("models", "list, import or switch the AI model"),
+    ("models", "list, import or switch models"),
     ("apps", "build or install a new app"),
     ("net", "web, send"),
     ("goal", "long tasks"),
+    ("memory", "what Kai remembers"),
+    ("agent", "quotas"),
 ];
 /// The longest a gloss may be, in estimated tokens.
 pub const GLOSS_TOKENS: usize = 12;

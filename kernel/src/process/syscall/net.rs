@@ -73,12 +73,7 @@ fn run(slot: usize, number: u64, a: &[u64; 6]) -> Result<u64, Error> {
                 .unwrap_or(usize::MAX)
                 .min(net::stream::MAX_CALL);
             let mut data = alloc::vec![0u8; cap];
-            let n = net::stream::recv(owner(slot), id, &mut data)?;
-            // Counted as it arrives: it cannot be refused once here.
-            if let Some(meter) = net::stream::meter_of(owner(slot), id) {
-                let today = net::dest::today();
-                net::dest::with_meter(&meter, |m| m.received(n as u64, today));
-            }
+            let n = recv_metered(slot, id, &mut data)?;
             uaccess::copy_to_user(slot, a[1], &data[..n])?;
             Ok(n as u64)
         }
@@ -111,19 +106,66 @@ fn send_metered(slot: usize, id: u64, data: &[u8]) -> Result<usize, Error> {
     };
     let len = data.len() as u64;
     let today = net::dest::today();
-    if let Err(over) = net::dest::with_meter(&meter, |m| m.try_send(len, today)) {
-        crate::log!(
-            "net: pid {} is over its day's {} bytes ({} used): send refused",
-            owner(slot),
-            over.budget,
-            over.used
-        );
-        return Err(Error::Permission);
-    }
+    let charged = match net::dest::with_meter(&meter, |m| m.try_send(len, today)) {
+        Ok(day) => day,
+        Err(over) => {
+            if meter.first(net::dest::refused::SEND, today) {
+                crate::log!(
+                    "net: agent {} (pid {}) is over its day's {} bytes ({} used): send refused (logged once a day)",
+                    meter.agent,
+                    owner(slot),
+                    over.budget,
+                    over.used
+                );
+            }
+            return Err(Error::Permission);
+        }
+    };
     let sent = net::stream::send(owner(slot), id, data);
     let taken = *sent.as_ref().unwrap_or(&0) as u64;
-    net::dest::with_meter(&meter, |m| m.refund(len.saturating_sub(taken), today));
+    net::dest::with_meter(&meter, |m| m.refund(len.saturating_sub(taken), charged));
     sent
+}
+
+/// NET_RECV on stream `id`: on an agent's `NetDest`, refused (Permission)
+/// once its day's bytes are spent, before anything is read, so what came
+/// stays in the stream, its window closes and the peer stops sending (bug
+/// hunt 5's H5-18). A receive is counted when the app reads it: while the
+/// day has room, its whole `cap` is charged under the meter's lock before the
+/// read and what it did not read given back after, as [`send_metered`] does,
+/// so two receives on two CPUs sharing a meter cannot both pass the budget
+/// (#1433's review). One receive may pass it by its own bytes, and then
+/// nothing more moves that day (`netdest::DayMeter::try_receive`). A stream
+/// that ended with everything read still gives 0, and a revoked one Revoked,
+/// so the app can tell. A refusal is logged once a meter a day.
+fn recv_metered(slot: usize, id: u64, out: &mut [u8]) -> Result<usize, Error> {
+    let Some(meter) = net::stream::meter_of(owner(slot), id) else {
+        return net::stream::recv(owner(slot), id, out);
+    };
+    let today = net::dest::today();
+    let cap = out.len().min(net::stream::MAX_CALL) as u64;
+    let Some(charged) = net::dest::with_meter(&meter, |m| m.try_receive(cap, today)) else {
+        // A receive into no room reads nothing: 0 only once the stream ended,
+        // with the interface polled first so a FIN in the ring counts.
+        return match net::stream::recv_polled(owner(slot), id, &mut []) {
+            Ok(0) => Ok(0),
+            Ok(_) | Err(Error::Busy) => {
+                if meter.first(net::dest::refused::RECEIVE, today) {
+                    crate::log!(
+                        "net: agent {} (pid {}) has spent its day's bytes: receive refused (logged once a day)",
+                        meter.agent,
+                        owner(slot)
+                    );
+                }
+                Err(Error::Permission)
+            }
+            Err(error) => Err(error),
+        };
+    };
+    let received = net::stream::recv(owner(slot), id, out);
+    let read = *received.as_ref().unwrap_or(&0) as u64;
+    net::dest::with_meter(&meter, |m| m.refund(cap.saturating_sub(read), charged));
+    received
 }
 
 /// Where a ring-3 exchange goes: the kernel picks the address, never the caller.
@@ -263,10 +305,13 @@ fn connect(slot: usize, raw: u64, addr: u64, port: u64, flags: u64) -> Result<u6
     if let Some(meter) = &meter {
         let today = net::dest::today();
         if !net::dest::with_meter(meter, |m| m.has_room(today)) {
-            crate::log!(
-                "net: pid {} has spent its day's bytes: connect refused",
-                owner(slot)
-            );
+            if meter.first(net::dest::refused::CONNECT, today) {
+                crate::log!(
+                    "net: agent {} (pid {}) has spent its day's bytes: connect refused (logged once a day)",
+                    meter.agent,
+                    owner(slot)
+                );
+            }
             return Err(Error::Permission);
         }
     }
@@ -358,6 +403,22 @@ fn resolve(
     let host = netdest::normalize(host).ok_or(Error::Permission)?;
     if !net::dest::allows_name(object, &host) {
         return Err(Error::Permission);
+    }
+    // On an agent's `NetDest`, a lookup counts against its day, before it is
+    // sent, and is refused whole once the day has no room for it.
+    if let Some(meter) = net::dest::meter_of(object) {
+        let today = net::dest::today();
+        let bytes = net::dest::RESOLVE_BYTES;
+        if net::dest::with_meter(&meter, |m| m.try_send(bytes, today)).is_err() {
+            if meter.first(net::dest::refused::RESOLVE, today) {
+                crate::log!(
+                    "net: agent {} (pid {}) has spent its day's bytes: resolve refused (logged once a day)",
+                    meter.agent,
+                    owner(slot)
+                );
+            }
+            return Err(Error::Permission);
+        }
     }
     let host = host.as_str();
     let cancel =

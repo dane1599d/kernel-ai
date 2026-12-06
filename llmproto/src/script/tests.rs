@@ -330,3 +330,59 @@ fn an_answer_in_words_is_never_cut_on_the_error_line() {
     assert_eq!(error_line(&long, 160).chars().count(), 160);
     assert_eq!(error_line("server one\ntwo", 160), "server one");
 }
+
+/// A C program or an app at its answer's limit that calls `strlen` with no
+/// `#include <string.h>`, in lines within the limits.
+fn at_limit_calling_strlen(limits: TextLimits) -> String {
+    const CALL: &str = "int f(char *s) { return strlen(s); }";
+    let mut source = String::new();
+    while source.len() + CALL.len() < limits.bytes {
+        let left = limits.bytes - CALL.len() - source.len();
+        let chars = (left - 1).min(limits.line_chars);
+        source.push_str("//");
+        source.push_str(&"x".repeat(chars.saturating_sub(2)));
+        source.push('\n');
+    }
+    source.push_str(CALL);
+    source
+}
+
+/// precheck puts the include in front, and that source is what the shell
+/// keeps and sends back for a repair or a change: its request must frame.
+#[test]
+fn a_repair_of_a_source_precheck_lengthened_still_frames() {
+    for (lang, limits) in [(Lang::App, APP_LIMITS), (Lang::C, SCRIPT_LIMITS)] {
+        let answer = at_limit_calling_strlen(limits);
+        assert_eq!(answer.len(), limits.bytes);
+        assert!(check_text_within(&answer, limits).is_ok());
+        let prepared = match lang {
+            Lang::App => crate::precheck::prepare_app(&answer),
+            _ => crate::precheck::prepare(&answer, &["cpus"]),
+        };
+        assert!(prepared.source.len() > limits.bytes);
+        let repair = ScriptRequest {
+            request: String::from("notes\nadd a counter"),
+            repair: Some((prepared.source, String::from("cc build refused it:\nx"))),
+            timeout_ms: 1,
+            lang,
+        };
+        assert_eq!(
+            ScriptRequest::decode(&repair.encode()),
+            Some(repair.clone())
+        );
+        // A byte past anything precheck makes is still refused.
+        let over = ScriptRequest {
+            repair: Some(("x".repeat(limits.bytes + 21), String::new())),
+            ..repair
+        };
+        assert_eq!(ScriptRequest::decode(&over.encode()), None);
+    }
+    // Rhai, which precheck never touches, keeps its exact limit.
+    let rhai = ScriptRequest {
+        request: String::from("show memory"),
+        repair: Some(("x".repeat(SCRIPT_MAX_BYTES + 1), String::new())),
+        timeout_ms: 1,
+        lang: Lang::Rhai,
+    };
+    assert_eq!(ScriptRequest::decode(&rhai.encode()), None);
+}

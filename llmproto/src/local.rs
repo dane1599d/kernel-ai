@@ -112,7 +112,7 @@ pub fn system_prompts() -> String {
 }
 
 /// A request's conversation as the engine's turns.
-pub(crate) fn turns(request: &chat::Request) -> Vec<Turn<'_>> {
+pub fn turns(request: &chat::Request) -> Vec<Turn<'_>> {
     request
         .messages
         .iter()
@@ -458,6 +458,8 @@ pub fn describe(error: &infer::Error) -> String {
 }
 
 pub mod act;
+mod partway;
+pub use partway::{Partway, Run, complete_from};
 
 #[cfg(test)]
 mod tests;

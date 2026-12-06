@@ -32,6 +32,21 @@
 //! - `stream=replace`: 17 streams in turn, each refused a HANDLE_REPLACE (a
 //!   wider one, or a word with an undefined bit), which closes the handle
 //!   and so the stream: the 17th connect is not Busy (bug hunt 2's H2-17).
+//! - `stream=budget`: its `NetDest` is an agent's, with 8 KiB of the day
+//!   left. It sends those 8 KiB, and once the echo is back, a receive, a
+//!   further send and a new connect are each refused with Permission, the
+//!   echo left unread (bug hunt 5's H5-18).
+//! - `stream=agent-send` and `stream=agent-connect` (`agent-net-budget`, P5
+//!   task 14): its `NetDest` is a packaged agent's own, made from its
+//!   manifest's `net` line, which names `kai.test` on port 443. It resolves
+//!   `kai.test` on it, a lookup counted against the day; with 100 bytes of
+//!   the day left after it, a stream connects and an 8 KiB send on it is
+//!   refused with Permission; with none left, a resolve and a connect to the
+//!   address resolved before are.
+//! - `stream=budget-end`: its `NetDest` is an agent's, with 8 bytes of the
+//!   day left. It sends `bye\n`, which the echo server sends back and then
+//!   closes; reading it spends the day, and a receive once the stream ended
+//!   still gives 0, not Permission, while a send is refused (#1433's review).
 
 #![no_std]
 #![no_main]
@@ -42,14 +57,14 @@ use alloc::format;
 use alloc::string::String;
 use core::net::Ipv4Addr;
 use kabi::Error;
-use kabi::handle::{Handle, HandleInfo, Kind, Rights};
+use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, Rights};
 use user::{arg, args, println, sys};
 
 user::entry!(main);
 
 /// The startup `NetDest` handle, if the kernel moved one in.
 fn startup_dest() -> Option<Handle> {
-    let mut list = [HandleInfo::default(); 16];
+    let mut list = [HandleInfo::default(); MAX_STARTUP];
     let count = sys::startup(&mut list).ok()?.min(list.len());
     list[..count]
         .iter()
@@ -59,7 +74,7 @@ fn startup_dest() -> Option<Handle> {
 
 /// `http=refused`: HTTP from a NET holder whose only `NetDest` is not the LLM's.
 fn http_refused() -> i32 {
-    let mut list = [HandleInfo::default(); 16];
+    let mut list = [HandleInfo::default(); MAX_STARTUP];
     let count = sys::startup(&mut list).map_or(0, |n| n.min(list.len()));
     let dests = list[..count]
         .iter()
@@ -93,7 +108,7 @@ fn http_refused() -> i32 {
 /// `NetDest` is the LLM's, with exactly CONNECT. `llm=none`: the same grant
 /// without NET in the ceiling, so it holds no `NetDest` at all.
 fn llm_grant(expect: &str) -> i32 {
-    let mut list = [HandleInfo::default(); 16];
+    let mut list = [HandleInfo::default(); MAX_STARTUP];
     let count = sys::startup(&mut list).map_or(0, |n| n.min(list.len()));
     let rights: alloc::vec::Vec<u32> = list[..count]
         .iter()
@@ -162,6 +177,10 @@ fn main() -> i32 {
             "hold" => stream_hold(dest, port),
             "revoke" => stream_revoke(dest, port),
             "replace" => stream_replace(dest, port),
+            "budget" => stream_budget(dest, port),
+            "budget-end" => stream_budget_end(dest, port),
+            "agent-send" => agent_over(dest, true),
+            "agent-connect" => agent_over(dest, false),
             _ => Err(format!("no stream mode {mode}")),
         };
         return match result {
@@ -229,6 +248,8 @@ fn main() -> i32 {
 
 const SERVER: [u8; 4] = [10, 0, 2, 2];
 const WAIT_MS: u64 = 10_000;
+/// The line after which xtask's echo server closes the stream.
+const BYE: &[u8] = b"bye\n";
 /// `stream=revoke`'s wait for the kernel's revoke: NET_POLL's longest.
 const REVOKE_WAIT_MS: u64 = 60_000;
 
@@ -456,3 +477,121 @@ fn stream_replace(dest: Handle, port: u16) -> Result<(), String> {
     );
     Ok(())
 }
+
+/// `stream=budget-end`: see the module's comment. The kernel left `dest`'s
+/// day exactly 8 bytes: `bye\n` out and back.
+fn stream_budget_end(dest: Handle, port: u16) -> Result<(), String> {
+    let stream = open(dest, port, 0)?;
+    match sys::net_send(stream, BYE) {
+        Ok(n) if n == BYE.len() => {}
+        other => return Err(format!("sending bye gave {other:?}")),
+    }
+    let mut back = alloc::vec::Vec::new();
+    let mut buf = [0u8; 4096];
+    while back.len() < BYE.len() {
+        let state = sys::net_poll(stream, kabi::net::STREAM_READABLE, WAIT_MS)
+            .map_err(|e| format!("poll: {e:?}"))?;
+        if state & kabi::net::STREAM_READABLE == 0 {
+            return Err(format!(
+                "the echo of bye never came back (state {state:#x})"
+            ));
+        }
+        match sys::net_recv(stream, &mut buf) {
+            Ok(n) => back.extend_from_slice(&buf[..n]),
+            other => return Err(format!("reading the echo of bye gave {other:?}")),
+        }
+    }
+    if back != BYE {
+        return Err(format!("the echo of bye was {back:?}"));
+    }
+    let state = sys::net_poll(stream, kabi::net::STREAM_CLOSED, WAIT_MS)
+        .map_err(|e| format!("poll: {e:?}"))?;
+    if state & kabi::net::STREAM_CLOSED == 0 {
+        return Err(format!("the server never closed (state {state:#x})"));
+    }
+    let ended = sys::net_recv(stream, &mut buf);
+    if ended != Ok(0) {
+        return Err(format!(
+            "a receive on an ended stream past the day's bytes gave {ended:?}"
+        ));
+    }
+    let sent = sys::net_send(stream, b"x");
+    if sent != Err(Error::Permission) {
+        return Err(format!("a send past the day's bytes gave {sent:?}"));
+    }
+    sys::net_close(stream).map_err(|e| format!("close: {e:?}"))?;
+    println!("past its day's bytes, a receive on an ended stream gave 0 and a send was refused");
+    Ok(())
+}
+
+/// `stream=budget`: see the module's comment. The kernel left `dest`'s day
+/// exactly [`kabi::net::STREAM_MAX_CALL`] bytes.
+fn stream_budget(dest: Handle, port: u16) -> Result<(), String> {
+    let stream = open(dest, port, 0)?;
+    let day = alloc::vec![b'k'; kabi::net::STREAM_MAX_CALL];
+    match sys::net_send(stream, &day) {
+        Ok(n) if n == day.len() => {}
+        other => return Err(format!("the day's last {} bytes gave {other:?}", day.len())),
+    }
+    let state = sys::net_poll(stream, kabi::net::STREAM_READABLE, WAIT_MS)
+        .map_err(|e| format!("poll: {e:?}"))?;
+    if state & kabi::net::STREAM_READABLE == 0 {
+        return Err(format!("the echo never came back (state {state:#x})"));
+    }
+    let mut buf = [0u8; 4096];
+    let uses = [
+        ("a receive", sys::net_recv(stream, &mut buf).map(drop)),
+        ("a send", sys::net_send(stream, b"one more").map(drop)),
+        (
+            "a connect",
+            sys::net_connect(dest, SERVER, port, 0).map(drop),
+        ),
+    ];
+    for (what, result) in uses {
+        if result != Err(Error::Permission) {
+            return Err(format!("{what} past the day's bytes gave {result:?}"));
+        }
+    }
+    sys::net_close(stream).map_err(|e| format!("close: {e:?}"))?;
+    println!(
+        "past its day's bytes, a receive, a send and a connect were each refused, the echo left unread"
+    );
+    Ok(())
+}
+
+/// `stream=agent-send` (`send`) and `stream=agent-connect`: see the module's
+/// comment.
+fn agent_over(dest: Handle, send: bool) -> Result<(), String> {
+    let mut addresses = [[0u8; 4]; kabi::net::MAX_ADDRESSES];
+    let resolved = sys::resolve_on(dest, "kai.test", &mut addresses);
+    if !send {
+        // The day is spent: the lookup is refused, and a connect to the
+        // address the record resolved before is too.
+        if resolved != Err(Error::Permission) {
+            return Err(format!("a resolve past the day's bytes gave {resolved:?}"));
+        }
+        let connected = sys::net_connect(dest, KAI_TEST, 443, 0);
+        if connected != Err(Error::Permission) {
+            return Err(format!("a connect past the day's bytes gave {connected:?}"));
+        }
+        println!("past its day's bytes, the agent's resolve and connect were refused");
+        return Ok(());
+    }
+    let count = resolved.map_err(|e| format!("resolve kai.test on the agent's handle: {e:?}"))?;
+    if count == 0 || addresses[0] != KAI_TEST {
+        return Err(format!("kai.test resolved to {:?}", &addresses[..count]));
+    }
+    let stream = sys::net_connect(dest, KAI_TEST, 443, 0)
+        .map_err(|e| format!("a connect with room left: {e:?}"))?;
+    let day = alloc::vec![b'k'; kabi::net::STREAM_MAX_CALL];
+    let sent = sys::net_send(stream, &day);
+    let _ = sys::net_close(stream);
+    if sent != Err(Error::Permission) {
+        return Err(format!("an 8 KiB send past the day's bytes gave {sent:?}"));
+    }
+    println!("an 8 KiB send past the agent's day's bytes was refused whole");
+    Ok(())
+}
+
+/// `kai.test`'s address in xtask's DNS fixture (`netcore::fixture`).
+const KAI_TEST: [u8; 4] = [10, 0, 2, 99];

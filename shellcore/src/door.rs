@@ -81,7 +81,9 @@ impl Shell {
     /// The editor's save: `bytes` as the whole text of `path`, made when `create`
     /// (it must not exist) and replaced otherwise. One logged action; `undo`
     /// puts the file back exactly as it was. A save `fs` did not commit is an
-    /// error, its entry says so, and nothing of it is undone.
+    /// error, its entry says so, and nothing of it is undone. A save whose
+    /// Commit `fs` gave no answer to is an error too, saying it may not have
+    /// landed: the person is never told it was saved on a guess.
     pub fn door_write(
         &mut self,
         app: &str,
@@ -110,10 +112,18 @@ impl Shell {
             ),
         };
         self.landing_begins();
-        let txn = self
-            .host
-            .fs_change(change)
-            .map_err(|why| door_words(row, path, why))?;
+        let txn = match self.host.fs_change(change) {
+            Ok(txn) => txn,
+            Err(why) => {
+                // A loss `fs`'s refusal brought out is told to the log now: a
+                // line with no log write after would keep it for the next save.
+                // Only a refusal that left a loss to tell: not every hung `fs`.
+                if why.contains("Dropped") || why.contains(crate::ledger::REISSUED_BEGIN) {
+                    self.settle_log();
+                }
+                return Err(door_words(row, path, why));
+            }
+        };
         let done = file_done(row, rest, before, after, Some(txn));
         // The log holds a short account, never the text: what was saved is told
         // by its size and a hash, and the file's earlier text is the undo's.
@@ -142,8 +152,19 @@ impl Shell {
         // The log line is written into the open action, so the change and its
         // line land in one commit: one `fs` did not commit is no save.
         self.save_log();
+        let unknown = self.take_commit_unknown();
+        if unknown.is_some() {
+            crate::ledger::mark_unconfirmed(&mut self.log, id);
+            self.save_log();
+        }
         self.landed()
-            .map_err(|note| format!("{path} was not saved: {note}"))
+            .map_err(|note| format!("{path} was not saved: {note}"))?;
+        match unknown {
+            Some(why) => Err(format!(
+                "{path} may not have been saved: fs gave no answer to its Commit ({why})"
+            )),
+            None => Ok(()),
+        }
     }
 }
 

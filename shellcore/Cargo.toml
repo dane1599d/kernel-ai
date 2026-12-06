@@ -7,11 +7,15 @@ publish = false
 
 [dependencies]
 agentid = { path = "../agentid" }
+# The manifest a packaged agent is installed from (agents plan P4a).
+kaiagent = { path = "../kaiagent" }
 goalcore = { path = "../goalcore" }
+kaimem = { path = "../kaimem" }
 agentabi = { path = "../agentabi" }
 appabi = { path = "../appabi" }
 bootslot = { path = "../bootslot" }
 comp-models = { path = "../apps/models" }
+fsproto = { path = "../fsproto" }
 kabi = { path = "../kabi" }
 kaigrants = { path = "../kaigrants" }
 kaiprofile = { path = "../kaiprofile" }
@@ -29,11 +33,12 @@ sha2 = { version = "0.11.1", default-features = false }
 rhai = { version = "=1.27.0", default-features = false, features = ["no_std", "no_float", "no_custom_syntax", "no_module", "internals"] }
 
 [dev-dependencies]
-kaiagent = { path = "../kaiagent" }
 # The `c>` tests run the real `cc` service on the host.
 ccserve = { path = "../ccserve" }
 # A test holds `script::net::MAX_URL` equal to `kainet::wire::MAX_URL`.
 kainet = { path = "../kainet" }
+# A test holds the Settings app's memory limits to kaimem's.
+comp-settings-window = { path = "../apps/settings-window" }
 # ui_open's forwarded path passes the editor's own check (founder test 2, item 6).
 editcore = { path = "../editcore" }
 # A held request given back twice runs once, on desktop's own queues (#938).

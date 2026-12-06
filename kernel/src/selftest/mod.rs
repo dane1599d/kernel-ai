@@ -25,6 +25,9 @@ pub enum ActCase {
     PkgLocal,
     Convo,
     FsAct,
+    /// `fs-busy`: a save while another caller's `fs` action is open waits
+    /// for it and lands.
+    FsBusy,
     FsUndo,
     FsTrash,
     /// `fs-undo-reboot`'s first boot, then its second (`reread`).
@@ -76,6 +79,10 @@ pub enum SelfTest {
     Display,
     /// P7: keys and pointer reports arrive from a USB keyboard, mouse or tablet.
     Usb,
+    /// The HD Audio tone plays: its stream position moves (v0.3).
+    Hda,
+    /// P7 row 5: USB devices plugged in and unplugged while a keyboard types.
+    UsbHotplug,
     Sched,
     Watchdog,
     Smp,
@@ -91,6 +98,33 @@ pub enum SelfTest {
     /// `c-build` (P4 task 13): `cc build` installs a C app from `local`, and
     /// `undo` switches back.
     CBuild,
+    /// `agent-pkg-run` (row P3): a packaged agent runs in comphost under its
+    /// roster badge, and its effect outside its manifest is refused at the
+    /// one door.
+    AgentPkgRun,
+    /// `agent-net-budget` (P5 task 14): that agent's manifest's `net` line is
+    /// its own `NetDest`, counted at its bytes a day, refused past them by name.
+    AgentNetBudget,
+    /// `agent-net-wide`: a manifest's network wider than its line is refused
+    /// by the supervisor and the kernel, by name.
+    AgentNetWide,
+    /// `agent-net-fetch` (`kai:agent@0.1.1`): that agent's own component
+    /// fetches on its record, asking no one, refused by name past its day.
+    AgentNetFetch,
+    /// `agent-pkg-install` (row P4d): an agent the image offers installs on
+    /// the card's Allow under a new badge each time; undo and remove stop it
+    /// and drop its ask, and undo of the remove brings it back.
+    AgentPkgInstall,
+    /// `agent-mirror-install` (P4b's follow-up): an agent the online
+    /// catalogue offers installs from the bytes `pkg` pinned at the listing;
+    /// a hostile one and one served wrong are refused there by name.
+    AgentMirrorInstall,
+    /// `app-build` ("Kai builds apps"): a typed line builds an app in the
+    /// background, its install card opens by itself, and an Allow installs and
+    /// opens it; `app-build-deny` (`deny`): a Deny installs nothing.
+    AppBuild {
+        deny: bool,
+    },
     /// M8b: LLM-written scripts are checked and run by their tier.
     Scripts,
     /// P1 task 7: one tagged call through the one door. `act-plain`: plain
@@ -158,6 +192,24 @@ pub enum SelfTest {
     Model,
     /// L4: `ask` is answered by the model on the disk, with no LLM server.
     LocalAsk,
+    /// F3: the person's line preempts a background agent's answer on the
+    /// model on the disk, and the agent's answer is its answer alone.
+    AgentPreempt,
+    /// F4: with no RAM pool, a preempted agent's answer is spilled to
+    /// `kai-cache`, comes back from there, and is its answer alone.
+    AgentSpill,
+    /// F4's follow-up: a background agent's ask stops embedding work's, runs
+    /// first, and both answers are their answers alone.
+    AgentClasses,
+    /// S3a: the search service's lease from llm, handed out, timed, taken
+    /// back and ended, with no model.
+    AgentLease,
+    /// `search-index` (S3b): the search service on a disk with no embedder,
+    /// keyword only, a file in and out of the index, and no `NetDest`.
+    SearchIndex,
+    /// `search-files` (S3c): queries ranked over the caller's own `Dir` and
+    /// checked through it; a folder it has no route to never appears.
+    SearchFiles,
     /// L5: the model on the disk writes a script the shell checks, with no server.
     LocalScript,
     /// S02-2: Enter to the busy sign and to done, with the model on the disk.
@@ -241,6 +293,8 @@ pub enum SelfTest {
     KeepRunning {
         reread: bool,
     },
+    /// `desktop` serves an app past the processes METRICS lists (H3-8).
+    DeskMany,
     /// Asks answered on `desktop`'s card, and on the console when it dies (P3 task 7).
     DeskCard,
     /// A standing instruction fired by Notes' window minimized and restored (P3 task 11).
@@ -272,6 +326,36 @@ pub enum SelfTest {
     },
     /// `desk-agent` (P3 task 10): the agent opens Notes and acts inside it.
     DeskAgent,
+    /// `goal-run` (G1): the `goals` agent runs a goal the person set on the
+    /// card, asks on the card for its third step, and `undo goals` undoes it.
+    GoalRun,
+    /// `test=mem-remember`: the memory rows (agents M2).
+    MemRemember,
+    /// `test=mem-settings`: Settings' "What Kernel AI remembers" (agents M3).
+    MemSettings,
+    /// `test=mem-volume`: a purged memory is in no snapshot after a reboot
+    /// (agents M1); `after` is the boot after it, and `all` forgets every
+    /// memory with forget-all on the card's Allow, not one with
+    /// `memory_forget`.
+    MemVolume {
+        after: bool,
+        all: bool,
+    },
+    /// `test=agent-quota`: the person's quota on an agent (agents F5).
+    AgentQuota,
+    /// `goal-checkin` (G3): a goal with a minute to its deadline waits for the
+    /// person, and at 75% of the time the panel posts its check-in line.
+    GoalCheckin,
+    /// `goal-answer` (G3): a goal waits on a question; the person's answer, by
+    /// Kai on a card and by their own line, lets it go on.
+    GoalAnswer,
+    /// `goal-set` (G2): a goal its steps stopped resumes on a card that names
+    /// its own first budget, whose Allow runs one `goal_extend`; one its deadline
+    /// stopped points to `goal_extend(id, by=…)`.
+    GoalSet,
+    /// `maint-propose` (X1): a service in a crash loop gets one proposal from
+    /// the `maint` agent, and nothing is changed.
+    MaintPropose,
     /// The v0.1 system as the default boot plans it: the desktop, the Apps
     /// sheet's catalogue, and an app opened (`desk-default`).
     DeskDefault,
@@ -324,8 +408,12 @@ pub enum SelfTest {
     ThreadsKill,
     /// THREAD_PIN: a pinned thread stays, an unpinned one migrates.
     ThreadPin,
-    /// L6: a clock jump past a runaway's limit is not run time.
-    RunawayStall,
+    /// L6: a clock jump past a runaway's limit is not run time (`runaway-stall`);
+    /// with `switch`, the TSC clock's switch back to the HPET, forced while every
+    /// CPU reads the clock, never takes time back (`clock-switch`).
+    Clock {
+        switch: bool,
+    },
     /// L6: a matvec over the thread pool equals the single-thread result.
     Matvec,
     /// L6: keys reach their thread within 20 ms while ring-3 workers compute.

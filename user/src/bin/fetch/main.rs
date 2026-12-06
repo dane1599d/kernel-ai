@@ -42,7 +42,7 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use kabi::handle::{Handle, HandleInfo, Kind, MAX_TRANSFER, RecvInfo, Rights};
+use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, MAX_TRANSFER, RecvInfo, Rights};
 use kainet::fetch::{self, Error, MAX_BODY};
 use kainet::http::TlsConnect;
 use kainet::later::{self, Message};
@@ -99,7 +99,7 @@ const _: () = assert!(wire::MAX_POST <= kabi::MAX_MESSAGE);
 /// none; kept so a plan line that adds one never leaves `fetch` a destination
 /// of its own.
 fn close_own_destinations() {
-    let mut list = [HandleInfo::default(); 16];
+    let mut list = [HandleInfo::default(); MAX_STARTUP];
     let count = sys::startup(&mut list).map_or(0, |n| n.min(list.len()));
     for info in &list[..count] {
         if info.kind() == Some(Kind::NetDest) {
@@ -288,16 +288,29 @@ fn answered(parts: Parts, moved: &[Handle]) -> (String, Option<Handle>) {
 
 /// Replies `answer`, moving `shm` with it; an `Shm` that did not move is let go.
 fn reply(answer: &str, shm: Option<Handle>) {
+    if let Err((_, Some(shm))) = try_reply(answer, shm) {
+        let _ = sys::handle_close(shm);
+    }
+}
+
+/// Whether `handle` is still an `Shm` in `fetch`'s table: a failed reply may
+/// have taken it out before it failed.
+fn is_shm(handle: Handle) -> bool {
+    sys::handle_info(handle).is_ok_and(|i| i.kind() == Some(Kind::Shm))
+}
+
+/// Replies `answer`, moving `shm` with it; on a failure, the error and `shm`
+/// are handed back, `shm` still `fetch`'s unless the kernel took it before
+/// the reply failed ([`is_shm`]).
+fn try_reply(answer: &str, shm: Option<Handle>) -> Result<(), (kabi::Error, Option<Handle>)> {
     let sent = match shm {
         Some(shm) => sys::reply_h(answer.as_bytes(), &[shm]),
         None => sys::reply_h(answer.as_bytes(), &[]),
     };
-    if let Err(error) = sent {
+    sent.map(|_| ()).map_err(|error| {
         println!("fetch: a reply failed: {error:?}");
-        if let Some(shm) = shm {
-            let _ = sys::handle_close(shm);
-        }
-    }
+        (error, shm)
+    })
 }
 
 /// An answer kept for a caller's take (`kainet::later`): its line and body.
@@ -389,10 +402,41 @@ fn main() -> i32 {
             }
             Some(Ok(Message::Take { id })) => {
                 close_all(&moved);
-                match keep.take(info.caller_pid, id) {
-                    later::Taken::Answer((answer, shm)) => reply(&answer, shm),
-                    later::Taken::Gone => reply(later::GONE, None),
-                    later::Taken::None => reply(later::NONE, None),
+                // A reply that never reached the caller because its call
+                // was withdrawn at its timeout after `fetch` took it (the
+                // kernel's NotFound) puts back what the take found, for the
+                // caller's next take. A caller gone after the kernel took the
+                // body to move drops it with the reply: the answer is lost,
+                // told as `gone`. Any other failure would fail the same way
+                // again, so it is not put back, and the body is let go.
+                let lost = match keep.take(info.caller_pid, id) {
+                    later::Taken::Answer((answer, shm)) => match try_reply(&answer, shm) {
+                        Ok(()) => None,
+                        Err((kabi::Error::NotFound, Some(h))) if !is_shm(h) => {
+                            Some(later::Taken::Gone)
+                        }
+                        Err((kabi::Error::NotFound, shm)) => {
+                            Some(later::Taken::Answer((answer, shm)))
+                        }
+                        Err((_, shm)) => {
+                            if let Some(shm) = shm {
+                                let _ = sys::handle_close(shm);
+                            }
+                            None
+                        }
+                    },
+                    later::Taken::Gone => match try_reply(later::GONE, None) {
+                        Err((kabi::Error::NotFound, _)) => Some(later::Taken::Gone),
+                        _ => None,
+                    },
+                    later::Taken::None => {
+                        reply(later::NONE, None);
+                        None
+                    }
+                };
+                if let Some(taken) = lost {
+                    let now = sys::time_ns();
+                    close_let_go(keep.untake(info.caller_pid, id, taken, now));
                 }
             }
             Some(Err(why)) => {

@@ -373,6 +373,84 @@ fn a_client_told_the_scale_draws_at_it_and_the_desk_sizes_the_window_in_logical_
     assert_eq!(d.scale(), 120);
 }
 
+/// H3-26: `desktop` forgot the connection while nothing of the app's was on
+/// the desk, and comphost, which polls only while a window is open, never
+/// heard. It asks before it opens: the greeting comes then, this side starts
+/// again, and the window opens once.
+#[test]
+fn a_show_after_desktop_forgot_the_connection_opens_one_window() {
+    let mut screen = Screen::new(1280, 800);
+    let mut client = Client::new(7, "notes-window");
+    let mut d = Desk::new();
+    assert!(d.ask_before_open(), "no greeting yet");
+    assert_eq!(
+        d.told_before_open(&client.take_events(8192)),
+        (Vec::new(), false)
+    );
+    let Err(open) = d.frame(1, &frame("Notes", 320, 200, "Go")) else {
+        panic!("a first frame opens a window");
+    };
+    let needs = serve(&mut client, &mut screen, &open.calls, true);
+    let Some(Need::MapPool { pool, .. }) = needs.first().copied() else {
+        panic!("{needs:?}");
+    };
+    client.pool_mapped(pool);
+    assert!(!d.ask_before_open(), "a window is open, so comphost polls");
+    // The person closes it: comphost hides it and stops polling.
+    serve(&mut client, &mut screen, &[d.closed(1)], false);
+    assert!(d.ask_before_open());
+    // `desktop` forgets the connection: a new desk, a new client for the pid.
+    let mut screen = Screen::new(1280, 800);
+    let mut client = Client::new(7, "notes-window");
+    // The show's empty call first: its reply is the new greeting.
+    serve(&mut client, &mut screen, &[Vec::new()], false);
+    let (told, anew) = d.told_before_open(&client.take_events(8192));
+    assert!(anew && !told.contains(&Told::Restarted), "{told:?}");
+    let Err(open) = d.frame(1, &frame("Notes", 320, 200, "Go")) else {
+        panic!("the show opens the window again");
+    };
+    let needs = serve(&mut client, &mut screen, &open.calls, true);
+    let Some(Need::MapPool { pool, .. }) = needs.first().copied() else {
+        panic!("{needs:?}");
+    };
+    client.pool_mapped(pool);
+    // The open's reply is no greeting: nothing reopens the window.
+    assert!(!d.told(&client.take_events(8192)).contains(&Told::Restarted));
+    assert_eq!(client.windows().count(), 1);
+    assert_eq!(screen.windows().len(), 1);
+}
+
+/// H3-27: a window opened and closed many times (an app hidden and shown, or
+/// resized) costs `desktop`'s connection nothing: its pool, surface and a11y
+/// end with it, so the 340th open is not refused for a full table.
+#[test]
+fn opening_and_closing_a_window_for_ever_never_fills_the_connection() {
+    let mut screen = Screen::new(1280, 800);
+    let mut client = Client::new(7, "notes-window");
+    let mut d = Desk::new();
+    d.told(&client.take_events(8192));
+    for round in 0..1100 {
+        let Err(open) = d.frame(1, &frame("Notes", 320, 200, "Go")) else {
+            panic!("round {round}: a closed window opens anew");
+        };
+        let needs = serve(&mut client, &mut screen, &open.calls, true);
+        let Some(Need::MapPool { pool, .. }) = needs.first().copied() else {
+            panic!("round {round}: {needs:?}");
+        };
+        client.pool_mapped(pool);
+        let needs = serve(&mut client, &mut screen, &[d.closed(1)], false);
+        assert!(
+            matches!(needs[..], [Need::Closed { .. }]),
+            "round {round}: {needs:?}"
+        );
+        // `desktop` lets an unused pool go (`pools::after_closed`).
+        client.pool_gone(pool);
+        client.take_events(8192);
+    }
+    assert_eq!(client.windows().count(), 0);
+    assert!(screen.windows().is_empty());
+}
+
 /// A window bigger than any buffer `desktop` takes: its buffers are cut to the
 /// most a window may be, never past a u32 (bug hunt 2, H2-11). Before, these
 /// sizes overflowed `w * h * 4` and `BUFFERS * ...` and aborted comphost.
@@ -389,4 +467,47 @@ fn a_window_too_big_for_a_buffer_is_cut_to_the_largest() {
         assert_eq!(open.target.height, side.min(u32::from(h)));
         assert!(open.pool_bytes > 2 * open.target.stride * open.target.height);
     }
+}
+
+/// H3-26 (review follow-up): a poll's reply, not an open's, carries a new
+/// desktop's greeting while every window is hidden (a pending effect keeps
+/// comphost polling). comphost's `reopen` resets the desk then, though it has
+/// no frames to show, so the next open binds the seat on the new desktop and
+/// the window hears its focus there.
+#[test]
+fn a_restart_heard_with_every_window_hidden_binds_the_seat_again() {
+    let mut screen = Screen::new(1280, 800);
+    let mut client = Client::new(7, "notes-window");
+    let mut d = Desk::new();
+    assert!(d.told(&client.take_events(8192)).is_empty());
+    let Err(open) = d.frame(1, &frame("Notes", 320, 200, "Go")) else {
+        panic!("a first frame opens a window");
+    };
+    let needs = serve(&mut client, &mut screen, &open.calls, true);
+    let Some(Need::MapPool { pool, .. }) = needs.first().copied() else {
+        panic!("{needs:?}");
+    };
+    client.pool_mapped(pool);
+    serve(&mut client, &mut screen, &[d.closed(1)], false);
+    assert!(d.windows().is_empty());
+    // A new desktop; the poll's empty call is answered with its greeting.
+    let mut screen = Screen::new(1280, 800);
+    let mut client = Client::new(7, "notes-window");
+    serve(&mut client, &mut screen, &[Vec::new()], false);
+    assert!(d.told(&client.take_events(8192)).contains(&Told::Restarted));
+    // What comphost's `reopen` does before its empty-frames return.
+    d.reset();
+    let Err(open) = d.frame(1, &frame("Notes", 320, 200, "Go")) else {
+        panic!("the show opens the window again");
+    };
+    let needs = serve(&mut client, &mut screen, &open.calls, true);
+    let [Need::MapPool { pool, .. }, Need::Show { window, .. }] = needs[..] else {
+        panic!("{needs:?}");
+    };
+    client.pool_mapped(pool);
+    client.take_events(8192);
+    client.apply(&[Effect::Focus(Focus::Panel)]);
+    client.take_events(8192);
+    client.apply(&[Effect::Focus(Focus::Window(window))]);
+    assert_eq!(d.told(&client.take_events(8192)), [Told::Focus(1)]);
 }

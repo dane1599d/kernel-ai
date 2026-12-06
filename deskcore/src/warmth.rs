@@ -55,6 +55,18 @@ impl Readiness {
         self.confirmed
     }
 
+    /// Whether to ask llm right before the panel's line goes (and so wait on
+    /// its answer): only while its warmth is in doubt. Once llm said "yes" and
+    /// the panel says ready, the answer cannot change what the panel says (a
+    /// "no" or a late one is a re-compaction or a busy llm), so the ask would
+    /// only hold the person's line back, up to a whole warm-up slice. A cool
+    /// the shell made, or a restart, un-confirms it at [`Readiness::look`], and
+    /// the ask is made again. The ask is read-only in llm, which warms itself
+    /// when idle, so skipping it never leaves llm cold.
+    pub fn ask_before_line(&self) -> bool {
+        !(self.confirmed && self.want != Some(false))
+    }
+
     /// Whether a between-lines ask is due at `now` (ns); if so, it counts as
     /// made.
     pub fn due(&mut self, now: u64) -> bool {
@@ -231,5 +243,34 @@ mod tests {
         r.look(LLM, true);
         r.answer(Answer::No, false);
         assert!(r.due(at + WARM_ASK_NS + 1 + COLD_ASK_NS));
+    }
+
+    /// The ask before a panel line is made only while llm's warmth is in doubt.
+    #[test]
+    fn the_ask_before_a_line_is_skipped_once_confirmed_and_ready() {
+        let mut r = Readiness::default();
+        r.look(LLM, false);
+        assert!(
+            r.ask_before_line(),
+            "unconfirmed: the panel needs the answer"
+        );
+        r.answer(Answer::Yes, false);
+        assert!(!r.ask_before_line(), "confirmed and ready");
+        // A brief no keeps it confirmed and ready: still no ask.
+        r.answer(Answer::No, false);
+        assert!(!r.ask_before_line());
+        // What un-confirms it asks again: a cool, a restart, no llm.
+        for look in [(LLM, true), (Some(8), false), (None, false)] {
+            let mut r = warm();
+            assert!(!r.ask_before_line());
+            r.look(look.0, look.1);
+            assert!(r.ask_before_line(), "{look:?}");
+        }
+        // Told "getting ready" and not yet confirmed: asked.
+        let mut r = Readiness::default();
+        r.look(LLM, false);
+        r.answer(Answer::Late, true);
+        assert_eq!(r.want(), Some(false));
+        assert!(r.ask_before_line());
     }
 }

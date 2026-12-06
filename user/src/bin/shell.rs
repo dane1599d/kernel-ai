@@ -8,6 +8,8 @@
 extern crate alloc;
 
 // A program's crate root sits in src/bin, so its modules are named by path.
+#[path = "shell/agents.rs"]
+mod agents;
 #[path = "shell/apart.rs"]
 mod apart;
 #[path = "shell/build.rs"]
@@ -17,6 +19,8 @@ mod takes;
 pub(crate) use takes::*;
 #[path = "shell/files.rs"]
 mod files;
+#[path = "shell/goalpanel.rs"]
+mod goalpanel;
 #[path = "shell/host.rs"]
 mod host;
 #[path = "shell/net.rs"]
@@ -88,6 +92,9 @@ struct System {
     desktop_pid: core::cell::Cell<u64>,
     /// When the shell last looked for a new `desktop`.
     desktop_looked_ns: core::cell::Cell<u64>,
+    /// A new `desktop` was seen and the goals agent's state is not yet given
+    /// it again ([`goalpanel`]'s state is told only when it changes).
+    desktop_started: core::cell::Cell<bool>,
     /// What the apps asked while the model thought that was not a read, most
     /// of it given back to `desktop` to keep: run after the line, before
     /// anything newer ([`waiting::run_held`]).
@@ -115,6 +122,11 @@ fn desktop_pid() -> Option<u64> {
 // `uses=llm+supervisor+cc+updated` (`kabi::plan::SHELL_ROUTES`); those after
 // them by name (`shell/routes.rs`).
 use kabi::plan::shell_route;
+
+/// How long the shell waits for llm's `status` on `maint`'s behalf: llm answers
+/// it between requests, and a model that is loading does not, which is not a
+/// failure to report.
+const MODEL_STATUS_MS: u64 = 500;
 
 /// The route to the llm service.
 fn llm() -> kabi::handle::Handle {
@@ -188,6 +200,7 @@ fn give_appearance(system: &System) {
         system.desktop_looked_ns.set(now);
         if let Some(pid) = desktop_pid().filter(|&pid| pid != system.desktop_pid.get()) {
             system.desktop_pid.set(pid);
+            system.desktop_started.set(true);
             system.appearance_due.set(true);
             system.appearance_tried_ns.set(0);
         }
@@ -423,7 +436,12 @@ fn ask_app_once(app: &str, request: &str) -> Result<String, String> {
 
 /// Sends `request` to the supervisor over the route; its answer.
 fn ask_supervisor(request: &str) -> Result<String, String> {
-    let mut reply = vec![0u8; 2048];
+    ask_supervisor_up_to(request, 2048)
+}
+
+/// [`ask_supervisor`], for an answer of up to `cap` bytes.
+fn ask_supervisor_up_to(request: &str, cap: usize) -> Result<String, String> {
+    let mut reply = vec![0u8; cap];
     let len = sys::call_route(
         supervisor(),
         request.as_bytes(),
@@ -538,6 +556,7 @@ fn main() -> i32 {
             appearance_tried_ns: core::cell::Cell::new(0),
             desktop_pid: core::cell::Cell::new(0),
             desktop_looked_ns: core::cell::Cell::new(0),
+            desktop_started: core::cell::Cell::new(false),
             held: core::cell::RefCell::default(),
         })
     };
@@ -569,6 +588,8 @@ fn main() -> i32 {
         take_events(&mut shell, &mut events);
         waiting::run_held(&mut shell, held);
         let mut took = take_panel(&mut shell, &mut warmth);
+        // What the goals agent posted for the panel since the last pass.
+        goalpanel::give(&mut shell);
         waiting::run_held(&mut shell, held);
         // A send falls due: a Terminal line that came meanwhile (an `undo`
         // typed as it did) is answered first, and a wake (a click on the
@@ -623,7 +644,16 @@ fn main() -> i32 {
             let _ = sys::card_ready();
         }
         give_appearance(&system);
+        if system.desktop_started.replace(false) {
+            shell.tell_agent_header_again();
+        }
+        agents::reconcile(&mut shell);
+        agents::test_install(&mut shell, &system.files);
+        agents::tell_restarted_llm(&mut shell);
         shell.retry_keep();
+        // A forgotten memory is dropped 10 minutes on, line or no line.
+        shell.sweep_memories();
+        shell.replay_quotas();
         // A held send is due within the wait: wake for it then.
         if let Some(left) = shell.next_send_ms(now_ms()) {
             wait_ms = wait_ms.min(left.max(1));

@@ -63,6 +63,25 @@ pub struct Range {
     pub high: Option<Version>,
 }
 
+/// The first version of the next major, or none past the largest major.
+fn major_up(major: u64) -> Option<Version> {
+    major.checked_add(1).map(|m| Version::new(m, 0, 0))
+}
+
+/// The first version of the next minor, carrying into the major.
+fn minor_up(major: u64, minor: u64) -> Option<Version> {
+    (minor.checked_add(1))
+        .map(|m| Version::new(major, m, 0))
+        .or_else(|| major_up(major))
+}
+
+/// The version just above `v`, carrying; none above the largest version.
+fn succ(v: Version) -> Option<Version> {
+    (v.patch.checked_add(1))
+        .map(|p| Version::new(v.major, v.minor, p))
+        .or_else(|| minor_up(v.major, v.minor))
+}
+
 impl Range {
     pub fn matches(&self, v: &Version) -> bool {
         *v >= self.low && self.high.is_none_or(|high| *v < high)
@@ -91,14 +110,18 @@ impl Range {
                 .find_map(|op| word.strip_prefix(op).map(|rest| (op, rest)))
                 .ok_or("a comparison has no >=, >, <= or <")?;
             let v = Version::parse(rest)?;
-            let next = |v: Version| Version::new(v.major, v.minor, v.patch.saturating_add(1));
             match op {
                 ">=" | ">" if !low_set => {
-                    range.low = if op == ">" { next(v) } else { v };
+                    range.low = if op == ">" {
+                        succ(v).ok_or("no version is above the largest one")?
+                    } else {
+                        v
+                    };
                     low_set = true;
                 }
+                // Nothing is above the largest version, so `<=` it has no bound.
                 "<=" | "<" if !high_set => {
-                    range.high = Some(if op == "<=" { next(v) } else { v });
+                    range.high = if op == "<=" { succ(v) } else { Some(v) };
                     high_set = true;
                 }
                 _ => return Err("a range bounds the same side twice"),
@@ -111,19 +134,16 @@ impl Range {
         let n = numbers(version)?;
         let at = |i: usize| n.get(i).copied().unwrap_or(0);
         let low = Version::new(at(0), at(1), at(2));
-        let bump = |major: u64, minor: u64, patch: u64| {
-            (major != u64::MAX).then(|| Version::new(major, minor, patch))
-        };
         let high = match (op, n.len()) {
-            ('=', 3) => bump(low.major, low.minor, low.patch.saturating_add(1)),
+            ('=', 3) => succ(low),
             ('=', _) => return Err("an = range needs MAJOR.MINOR.PATCH"),
-            ('~', 1) | ('^', 1) => bump(low.major.saturating_add(1), 0, 0),
-            ('~', _) => bump(low.major, low.minor.saturating_add(1), 0),
+            ('~', 1) | ('^', 1) => major_up(low.major),
+            ('~', _) => minor_up(low.major, low.minor),
             // Caret: the leftmost non-zero number stays.
-            (_, _) if low.major > 0 => bump(low.major + 1, 0, 0),
-            (_, 2) => bump(0, low.minor.saturating_add(1), 0),
-            (_, _) if low.minor > 0 => bump(0, low.minor + 1, 0),
-            (_, _) => bump(0, 0, low.patch.saturating_add(1)),
+            (_, _) if low.major > 0 => major_up(low.major),
+            (_, 2) => minor_up(0, low.minor),
+            (_, _) if low.minor > 0 => minor_up(0, low.minor),
+            (_, _) => succ(low),
         };
         Ok(Range { low, high })
     }
@@ -132,6 +152,7 @@ impl Range {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     fn v(text: &str) -> Version {
         Version::parse(text).unwrap()
@@ -179,6 +200,25 @@ mod tests {
         admits(">=1.2.0 <2.0.0", &["1.2.0", "1.99.0"], &["2.0.0", "1.1.0"]);
         admits(">1.2.0 <=1.3.0", &["1.2.1", "1.3.0"], &["1.2.0", "1.3.1"]);
         admits(">=3.0.0", &["3.0.0", "99.0.0"], &["2.9.9"]);
+    }
+
+    #[test]
+    fn ranges_at_the_top_of_the_numbers_neither_panic_nor_lose_the_edge() {
+        const M: &str = "18446744073709551615";
+        admits(
+            &format!("^{M}.0"),
+            &[&format!("{M}.0.0"), &format!("{M}.5.5")],
+            &["1.0.0"],
+        );
+        admits(&format!("^0.{M}.0"), &[&format!("0.{M}.7")], &["0.0.1"]);
+        admits(
+            &format!("=1.2.{M}"),
+            &[&format!("1.2.{M}")],
+            &["1.3.0", "1.2.0"],
+        );
+        admits(&format!(">1.2.{M}"), &["1.3.0"], &[&format!("1.2.{M}")]);
+        admits(&format!("<=1.2.{M}"), &[&format!("1.2.{M}")], &["1.3.0"]);
+        assert!(Range::parse(&format!(">{M}.{M}.{M}")).is_err());
     }
 
     #[test]

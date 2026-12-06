@@ -192,7 +192,7 @@ fn the_plan_the_kernel_sends_parses() {
 fn every_shell_lines_routes_are_named_in_order() {
     for line in kabi::plan::SHELL_LINES {
         let text = alloc::format!(
-            "llm caps=serve\ndesktop caps=serve\npkg caps=serve\n{}\n{}",
+            "llm caps=serve\ndesktop caps=serve\npkg caps=serve\nindex caps=serve\n{}\n{}",
             kabi::plan::CC,
             kabi::plan::with_updated(line, "")
         );
@@ -289,6 +289,59 @@ fn a_lines_folders_go_only_to_its_own_program() {
         "{:?}",
         other.errors
     );
+    // The search service's own line plans as it is, with its folders and badge.
+    let line = alloc::format!("llm caps=serve\n{}", kabi::plan::INDEX);
+    let planned = parse_plan(&line);
+    assert!(planned.errors.is_empty(), "{:?}", planned.errors);
+    let grants = planned.grants("index", "search").unwrap();
+    assert_eq!(grants.dirs, [Folder::Index, Folder::Embedder]);
+    assert_eq!(grants.agent, Some(3));
+    // The search index's volume is the `index` agent's alone.
+    // It runs `search` (ADR 0013 §4), and reads its embedder, read only.
+    assert_eq!(kabi::handle::agent::builtin("index"), Some((3, "search")));
+    let index =
+        "llm caps=serve\nindex program=search caps=call uses=llm agent=index dir=index+embedder";
+    let index = parse_plan(index);
+    assert!(index.errors.is_empty(), "{:?}", index.errors);
+    let grants = index.grants("index", "search").unwrap();
+    let dirs = [Folder::Index, Folder::Embedder];
+    assert_eq!(
+        (grants.dirs.as_slice(), grants.agent),
+        (dirs.as_slice(), Some(3))
+    );
+    assert_eq!(Folder::Index.badge(), kabi::fs::INDEX_ROOT);
+    assert_eq!(Folder::Embedder.badge(), kabi::fs::MODELS_EMBEDDER);
+    assert!(Folder::Embedder.read_only() && !Folder::Index.read_only());
+    for line in [
+        "goals dir=index",
+        "index dir=index",
+        "index program=goals dir=index",
+        "search dir=index",
+        "goals dir=embedder",
+        "updated dir=embedder",
+        "search dir=embedder",
+    ] {
+        let other = parse_plan(line);
+        assert!(!other.errors.is_empty(), "{line}");
+    }
+    // No network and no memory, ever, for the index's line (ADR 0013 §4).
+    let line = "index program=search agent=index uses=llm";
+    for more in [
+        "caps=call dir=index netdest=proto:tcp,ports:443,hosts:example.org",
+        "caps=call dir=embedder netdest=llm",
+        "caps=call dir=index netdest=proto:tcp,ports:443,hosts:example.org net_mib=10",
+        "caps=call+net dir=index",
+        "caps=call+state dir=embedder",
+    ] {
+        let line = alloc::format!("llm caps=serve\n{line} {more}");
+        let refused = parse_plan(&line);
+        let why = "takes no netdest=, net_mib=, net or state";
+        assert!(
+            refused.errors.iter().any(|e| e.contains(why)),
+            "{line}: {:?}",
+            refused.errors
+        );
+    }
     // A line's `program=` is the program its folder goes to, not its name.
     assert_eq!(plan.grants("store", "pkgd").unwrap().dirs, [Folder::Pkg]);
     assert!(plan.grants("store", "store").is_err());
@@ -439,6 +492,24 @@ fn too_many_restarts_in_the_window_gives_up_for_good() {
 }
 
 #[test]
+fn a_restart_asked_for_is_counted_but_not_against_the_cap() {
+    // `restart=N` goes to every start: a restart the user asked for shows too,
+    // so `updated` can tell this boot's start again from a new boot (bug hunt
+    // 1, #27). It is no failure: neither the cap nor the backoff sees it.
+    let policy = Policy {
+        max_restarts: 1,
+        ..POLICY
+    };
+    let mut record = Record::new("updated");
+    record.restarted_on_request();
+    record.restarted_on_request();
+    assert_eq!(record.restarts, 2);
+    assert!(record.recent.is_empty() && record.quick_failures == 0);
+    assert_eq!(record.on_exit(&policy, 10, 1), Decision::RestartAfterMs(50));
+    assert_eq!(record.restarts, 3);
+}
+
+#[test]
 fn old_restarts_leave_the_window() {
     let policy = Policy {
         max_restarts: 2,
@@ -467,6 +538,9 @@ fn state_round_trips_and_damage_is_ignored() {
             keep: true,
             pid: 42,
             started_ms: 1234,
+            version: None,
+            agent: None,
+            net: None,
         },
         Record {
             name: "hog".into(),
@@ -478,16 +552,34 @@ fn state_round_trips_and_damage_is_ignored() {
             keep: false,
             pid: 0,
             started_ms: 0,
+            version: Some("p-0a1b2c3d4e5f".into()),
+            agent: Some(9),
+            net: Some("proto:tcp,ports:443,hosts:kai.test 10".into()),
         },
     ];
     assert_eq!(decode(encode(&records).as_bytes()), records);
     assert!(decode(b"").is_empty());
     assert!(decode(b"garbage").is_empty());
     assert!(decode(&[0xFF, 0xFE]).is_empty());
-    let damaged = alloc::format!("{STATE_MAGIC}\ncrasher x 1 0 0 0 0 0\nhog 2 0 0 0 0 7 99");
+    let damaged =
+        alloc::format!("{STATE_MAGIC}\ncrasher x 1 0 0 0 0 0\nhog 2 0 0 0 0 7 99 - - - -");
     // State in an older layout reads as none rather than as shifted fields.
     assert!(decode(b"supervisor-state 2\nhog 2 0 0 7").is_empty());
     assert_eq!(decode(damaged.as_bytes()).len(), 1);
+    // Version 6 had no agent's badge: its records carry over, with none; a
+    // version-7 badge below the first packaged one drops its line.
+    let old = decode(b"supervisor-state 6\nhog 2 0 0 0 0 7 99 p-0a1b2c3d4e5f 5");
+    assert_eq!(old.len(), 1);
+    assert_eq!(
+        (old[0].version.as_deref(), old[0].agent),
+        (Some("p-0a1b2c3d4e5f"), None)
+    );
+    assert!(decode(b"supervisor-state 7\nhog 2 0 0 0 0 7 99 - 4").is_empty());
+    assert!(decode(b"supervisor-state 7\nhog 2 0 0 0 0 7 99 - 4294967296").is_empty());
+    assert_eq!(
+        decode(b"supervisor-state 7\nhog 2 0 0 0 0 7 99 - 5")[0].agent,
+        Some(5)
+    );
     // Version 3 had no stopped flag: its records carry over, none stopped.
     let old = decode(
         b"supervisor-state 3
@@ -516,6 +608,28 @@ hog 2 1 0 1 7 99 5",
     );
 }
 
+#[test]
+fn a_package_version_survives_the_state_round_trip_and_state_5_has_none() {
+    let mut hello = Record::new("hello");
+    hello.pid = 7;
+    hello.recent = vec![10, 20];
+    hello.version = Some("p-0a1b2c3d4e5f".into());
+    let plain = Record::new("fs");
+    let back = decode(encode(&[plain.clone(), hello.clone()]).as_bytes());
+    assert_eq!(back, [plain, hello.clone()]);
+    // State 5 had no version field: its records carry over with none.
+    let old = decode(b"supervisor-state 5\nhello 3 1 0 0 1 7 100 10 20");
+    assert_eq!(old.len(), 1);
+    assert_eq!(
+        (old[0].restarts, old[0].pid, old[0].version.clone()),
+        (3, 7, None)
+    );
+    assert_eq!(old[0].recent, [10, 20]);
+    // A version that is not a package label is damage: the record is dropped.
+    let bad = encode(&[hello]).replace("p-0a1b2c3d4e5f", "evil");
+    assert!(decode(bad.as_bytes()).is_empty());
+}
+
 /// POLICY is the person's: a line that asks for it is refused unless it is
 /// named `shell` and runs `shell`, so neither an app nor a renamed shell can
 /// pass for the person.
@@ -538,4 +652,139 @@ fn only_the_shell_may_hold_policy() {
     let plan = parse_plan("shell caps=serve+policy");
     assert_eq!(plan.services.len(), 1, "{:?}", plan.errors);
     assert_ne!(plan.services[0].limits.caps & cap::POLICY, 0);
+}
+
+#[test]
+fn a_withdrawn_version_is_saved_cleared_before_the_app_is_ended() {
+    use alloc::string::String;
+    use core::cell::RefCell;
+    struct Cx {
+        version: Option<String>,
+        log: RefCell<Vec<String>>,
+        kill_fails: bool,
+        saves_fail: bool,
+    }
+    fn clear(cx: &mut Cx) -> Option<String> {
+        cx.version.take()
+    }
+    fn restore(cx: &mut Cx, v: Option<String>) {
+        cx.version = v;
+    }
+    fn save(cx: &Cx) -> Result<(), u8> {
+        cx.log.borrow_mut().push(format!("save {:?}", cx.version));
+        if cx.saves_fail { Err(9) } else { Ok(()) }
+    }
+    fn kill(cx: &Cx) -> Result<(), u8> {
+        cx.log
+            .borrow_mut()
+            .push(format!("kill (saved version seen: {:?})", cx.version));
+        if cx.kill_fails { Err(7) } else { Ok(()) }
+    }
+    let mk = |kill_fails, saves_fail| Cx {
+        version: Some(String::from("1.0")),
+        log: RefCell::new(Vec::new()),
+        kill_fails,
+        saves_fail,
+    };
+
+    // Saved cleared first, then ended: a death between them restarts nothing.
+    let mut cx = mk(false, false);
+    assert_eq!(
+        withdraw_saving_first(&mut cx, clear, restore, save, kill),
+        Ok(())
+    );
+    assert_eq!(
+        *cx.log.borrow(),
+        ["save None", "kill (saved version seen: None)"]
+    );
+    assert_eq!(cx.version, None);
+
+    // A kill that fails puts the version back and saves it again.
+    let mut cx = mk(true, false);
+    assert_eq!(
+        withdraw_saving_first(&mut cx, clear, restore, save, kill),
+        Err(WithdrawError::NotEnded(7))
+    );
+    assert_eq!(
+        *cx.log.borrow(),
+        [
+            "save None",
+            "kill (saved version seen: None)",
+            "save Some(\"1.0\")"
+        ]
+    );
+    assert_eq!(cx.version.as_deref(), Some("1.0"));
+
+    // A save that fails puts the version back and ends nothing: ending the
+    // app with the old state still saved could restart the withdrawn version.
+    let mut cx = mk(false, true);
+    assert_eq!(
+        withdraw_saving_first(&mut cx, clear, restore, save, kill),
+        Err(WithdrawError::NotSaved(9))
+    );
+    assert_eq!(*cx.log.borrow(), ["save None"]);
+    assert_eq!(cx.version.as_deref(), Some("1.0"));
+
+    // A kill that fails and a second save that fails too: the kill's error
+    // is the answer, and the version is still put back in memory.
+    let mut cx = mk(true, false);
+    let first = core::cell::Cell::new(true);
+    let save_once = |cx: &Cx| {
+        let ok = first.replace(false);
+        save(cx)?;
+        if ok { Ok(()) } else { Err(9) }
+    };
+    assert_eq!(
+        withdraw_saving_first(&mut cx, clear, restore, save_once, kill),
+        Err(WithdrawError::NotEnded(7))
+    );
+    assert_eq!(cx.version.as_deref(), Some("1.0"));
+}
+
+/// What the supervisor says and answers when a withdraw fails: a failed
+/// save ends nothing, so only an app with a pid is said to keep running, and
+/// pkg resends only after NOT_SAVED or NOT_ENDED (#1551 follow-ups 1, 2, 4).
+#[test]
+fn a_failed_withdraw_says_what_runs_and_may_be_sent_again() {
+    let version = "p-0123456789ab";
+    let (line, reply) = WithdrawError::NotSaved(9u8).report("notes", version, Some(12));
+    assert_eq!(
+        line,
+        "notes keeps running package version p-0123456789ab (pid 12): \
+         cannot save it withdrawn: 9"
+    );
+    assert_eq!(reply, "err cannot save it: 9");
+    let (line, reply) = WithdrawError::NotSaved(9u8).report("notes", version, None);
+    assert_eq!(
+        line,
+        "notes keeps package version p-0123456789ab, not running now: \
+         cannot save it withdrawn: 9"
+    );
+    assert!(!line.contains("running package"), "{line}");
+    assert_eq!(reply, "err cannot save it: 9");
+    let (line, reply) = WithdrawError::NotEnded(7u8).report("notes", version, Some(12));
+    assert_eq!(
+        line,
+        "cannot end notes (pid 12) on package version p-0123456789ab: 7"
+    );
+    assert_eq!(reply, "err cannot end it: 7");
+
+    for error in [WithdrawError::NotSaved(9u8), WithdrawError::NotEnded(7)] {
+        for pid in [None, Some(12)] {
+            assert!(withdraw_may_retry(&error.report("notes", version, pid).1));
+        }
+    }
+    for reply in [
+        "ok",
+        RUNS_ANOTHER,
+        NOT_FROM_PKG,
+        NOT_PLANNED,
+        "err only the holder of /system/pkg may run a package",
+        NOT_SAVED,
+        "err cannot save itself: 9",
+        "err cannot end it",
+        "",
+    ] {
+        assert!(!withdraw_may_retry(reply), "{reply:?}");
+    }
 }

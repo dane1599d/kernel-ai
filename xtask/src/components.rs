@@ -329,18 +329,40 @@ pub fn build(root: &Path) -> Result<Vec<Module>, String> {
 /// run, and nothing else.
 pub fn build_for_tests(root: &Path) -> Result<Vec<Module>, String> {
     check_target()?;
-    VERSIONS
+    let mut modules: Vec<Module> = VERSIONS
         .iter()
         .chain(TEST_ONLY)
         .map(|version| build_one(root, version))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    modules.extend(agents::build(root)?);
+    Ok(modules)
 }
 
 /// Fails if one of `modules` is a [`TEST_ONLY`] fixture: what an image that
 /// ships (the release and slot images, a VM image) is checked with before it is
 /// made.
 pub fn check_no_test_only(modules: &[Module]) -> Result<(), String> {
-    check_none_of(modules, TEST_ONLY)
+    check_none_of(modules, TEST_ONLY)?;
+    for agent in agents::AGENTS {
+        let path = agents::module_path(agent);
+        if modules.iter().any(|m| m.path == path) {
+            return Err(format!(
+                "{path} is a test agent and must not ship in this image"
+            ));
+        }
+        // Nor as an offer in the image's signed repository (P4d).
+        let target = format!("/targets/{}-", agent.name);
+        if let Some(m) = modules
+            .iter()
+            .find(|m| m.path.contains(&target) && m.path.ends_with(".kpkg"))
+        {
+            return Err(format!(
+                "{} is a test agent's offer and must not ship in this image",
+                m.path
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Where a version's module sits on the boot drive.
@@ -378,7 +400,13 @@ fn check_target() -> Result<(), String> {
     Ok(())
 }
 
-fn build_one(root: &Path, version: &Version) -> Result<Module, String> {
+/// Builds crate `krate` for wasm32 with the `component` profile: its module.
+pub(crate) fn compile(
+    root: &Path,
+    krate: &str,
+    label: &str,
+    feature: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = Command::new(cargo);
     command
@@ -387,31 +415,33 @@ fn build_one(root: &Path, version: &Version) -> Result<Module, String> {
             "build",
             "--quiet",
             "-p",
-            version.recipe.krate,
+            krate,
             "--target",
             TARGET,
             "--profile",
             "component",
         ])
-        .env("KAI_VERSION", version.label);
-    if let Some(feature) = version.recipe.feature {
+        .env("KAI_VERSION", label);
+    if let Some(feature) = feature {
         command.args(["--features", feature]);
     }
     let status = command
         .status()
         .map_err(|e| format!("cannot run cargo: {e}"))?;
     if !status.success() {
-        return Err(format!(
-            "building {} {} failed",
-            version.recipe.component, version.label
-        ));
+        return Err(format!("building {krate} {label} failed"));
     }
     let wasm = root
         .join("target")
         .join(TARGET)
         .join("component")
-        .join(format!("{}.wasm", version.recipe.krate.replace('-', "_")));
-    let module = fs::read(&wasm).map_err(|e| format!("cannot read {}: {e}", wasm.display()))?;
+        .join(format!("{}.wasm", krate.replace('-', "_")));
+    fs::read(&wasm).map_err(|e| format!("cannot read {}: {e}", wasm.display()))
+}
+
+fn build_one(root: &Path, version: &Version) -> Result<Module, String> {
+    let recipe = &version.recipe;
+    let module = compile(root, recipe.krate, version.label, recipe.feature)?;
     let source = bundle_source(root, version.recipe.dirs)?;
     let (module_len, source_len) = (module.len(), source.len());
     let bytes = pack(root, &version.recipe, version.label, module, &source)?;
@@ -509,5 +539,6 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
+pub mod agents;
 #[cfg(test)]
 mod tests;

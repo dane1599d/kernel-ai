@@ -289,6 +289,40 @@ fn start_is_where_the_adr_puts_it() {
     }
 }
 
+/// On a desk too short for Start's full height, only the rows that fit above
+/// its footer (Recent) and inside it (search, All apps) count.
+#[test]
+fn start_rows_that_do_not_fit_are_not_counted() {
+    for (w, h) in [(1280, 720), (800, 600), (1920, 1080)] {
+        let a = start::start(w, h);
+        let p = start::parts(a);
+        let (recent, search, all) = (
+            start::recent_rows(a),
+            start::search_rows(a),
+            start::all_rows(a),
+        );
+        assert!(recent <= start::RECENT_ROWS && recent > 0, "{h}");
+        for i in 0..recent {
+            assert!(start::recent_row(a, i).bottom() <= p.footer.y, "{h} {i}");
+        }
+        for i in 0..search {
+            assert!(inside(a, start::search_row(a, i)), "{h} {i}");
+        }
+        for i in 0..all {
+            assert!(inside(a, start::all_row(a, i)), "{h} {i}");
+        }
+        // One more would not fit.
+        if recent < start::RECENT_ROWS {
+            assert!(start::recent_row(a, recent).bottom() > p.footer.y);
+        }
+    }
+    // A full-height Start has them all.
+    let a = start::start(1920, 1080);
+    assert_eq!(start::recent_rows(a), start::RECENT_ROWS);
+    assert_eq!(start::search_rows(a), start::SEARCH_ROWS);
+    assert_eq!(start::all_rows(a), start::ALL_ROWS);
+}
+
 /// A tooltip's box sits 8 above the taskbar and on the screen, even over
 /// the first and last items.
 #[test]

@@ -16,4 +16,5 @@ doctest = false
 agentabi = { path = "../agentabi" }
 kabi = { path = "../kabi" }
 kaipkg = { path = "../kaipkg" }
+livecore = { path = "../livecore" }
 netdest = { path = "../netdest" }

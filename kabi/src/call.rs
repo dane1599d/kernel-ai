@@ -21,12 +21,12 @@
 //! | 130-139 | D, drivers (ADR 0007) | RING_ATTACH, RING_NOTIFY, NOTIFY_WAIT, INPUT_PUSH; POWER_OFF 134 (K, ADR 0007 §8) |
 //! | 140-149 | C, components | EDIT_CALL (lane E), CARD_READY |
 //! | 150-159 | V, virtual machines (P6) | |
-//! | 160-169 | M, memory | MEM_RESERVE, MEM_COMMIT, MEM_RELEASE, PROC_QUOTA_SET, PROC_CLASS_SET, PROC_ALIVE 166 |
+//! | 160-169 | M, memory | MEM_RESERVE, MEM_COMMIT, MEM_RELEASE, PROC_QUOTA_SET, PROC_CLASS_SET, PROC_ALIVE 166, PROC_NAME 167 |
 //! | 170-179 | U, updates (P4) | SLOT_INFO, SLOT_READ, SLOT_WRITE, SLOT_FLUSH, BOOTREC_GET, BOOTREC_SET, TRUST_ROOT, TRUST_TIME |
 //! | 180-189 | G-core (P3), second block | ASK_READ, ASK_ANSWER, EVENT_POST, EVENT_READ, APP_CTL, APP_CALL |
 //! | 190-191 | S-io (P2), second block | PART_PEER_ALIVE, PART_PEER_NAME |
 //! | 192-199 | N, network (P5) | NET_CONNECT, NET_SEND, NET_RECV, NET_POLL, NET_CLOSE (task 2) |
-//! | 200-209 | K, second block | SHM_INFO; ENDPOINT_BADGE 201, PART_PEER_CAPS 202 (S-io) |
+//! | 200-209 | K, second block | SHM_INFO; ENDPOINT_BADGE 201, PART_PEER_CAPS 202, PART_SELF 203 (S-io) |
 
 /// `exit(code: i32) -> !`
 pub const EXIT: u64 = 0;
@@ -47,7 +47,8 @@ pub const BRK: u64 = 4;
 pub const TIME: u64 = 5;
 /// `args(buf, cap) -> len`: the argument string the program was started with.
 pub const ARGS: u64 = 6;
-/// `spawn(&SpawnRequest) -> pid` (needs [`super::cap::SUPERVISE`])
+/// `spawn(&SpawnRequest, agent, net_ptr, net_len) -> pid` (needs [`super::cap::SUPERVISE`]). `agent` (1.7): a packaged agent's badge on an `agent=pkg` line, else 0.
+/// `net_ptr`, `net_len` (1.8): its network, `<dest> <mib>` (`supervise::agentnet`), which the kernel checks again on its plan copy; length 0 is none, as before 1.8.
 pub const SPAWN: u64 = 7;
 /// `wait_child(&mut ExitRecord, timeout_ms) -> 1 if a record was written, 0 on
 /// timeout, 2 if a request waits for the caller's own service` (the supervisor
@@ -264,10 +265,12 @@ pub const SHM_CREATE: u64 = 53;
 /// for an object with fewer, so a server mapping a client's `Shm` never faults
 /// past a short one (`shm_map_least`).
 /// Once the grant node its handle came through is revoked, every page reads as
-/// zero and writes reach no one.
+/// zero and writes reach no one. The page tables the mapping adds count against
+/// the caller's page quota: NoMemory when they would pass it.
 pub const SHM_MAP: u64 = 54;
-/// `shm_unmap(address) -> 0`: removes the mapping that starts at `address`. The
-/// pages are freed when no mapping and no handle is left.
+/// `shm_unmap(address) -> 0`: removes the mapping that starts at `address`, and
+/// the page tables it leaves empty. The pages are freed when no mapping and no
+/// handle is left.
 pub const SHM_UNMAP: u64 = 55;
 /// `job_spawn(job, &JobSpawn) -> pid`: starts the program the Job names
 /// (`scriptrun`) as the caller's child, with no capability bits and only the
@@ -339,10 +342,9 @@ pub const PART_WRITE: u64 = 68;
 pub const PART_FLUSH: u64 = 69;
 /// `endpoint_mint(endpoint, kind, rights, badge) -> handle`: a new handle of a
 /// server-backed kind (`Dir` or `File`) on the caller's own endpoint, which
-/// needs MINT. Its rights are `rights` within that kind's
-/// ([`super::fs`]); a call on it reaches this endpoint with `badge` and those
-/// rights in [`super::handle::RecvInfo`]. The server hands it on with
-/// REPLY_H.
+/// needs MINT. Its rights are `rights` within that kind's ([`super::fs`]); a
+/// call on it reaches this endpoint with `badge` and those rights in
+/// [`super::handle::RecvInfo`]. The server hands it on with REPLY_H.
 pub const ENDPOINT_MINT: u64 = 70;
 
 // ---- Lane K, 71-72 and 80-89 ----
@@ -582,7 +584,8 @@ pub const MEM_COMMIT: u64 = 161;
 pub const MEM_RELEASE: u64 = 162;
 /// `proc_quota_set(pid, pages) -> old`: process `pid`'s page quota, which its
 /// heap, `Shm` objects and MEM_COMMIT charge against, becomes `pages`; the old
-/// one. Pages held past a lower quota stay, and the next allocation fails.
+/// one. Pages held past a lower quota stay, and the next allocation fails; the
+/// admission rule counts them until they are given back.
 /// Invalid under 64 pages; Permission to lower the shell's, the supervisor's,
 /// the model service's or `desktop`'s. Needs SUPERVISE (P3 task 12). A third
 /// argument of [`QUOTA_LOWER_ONLY`] makes `pages` a ceiling (#517): a quota at
@@ -604,10 +607,19 @@ pub const PROC_CLASS_SET: u64 = 164;
 /// processes start and end (ADR 0001). Numbered at merge, M's block; 165 is
 /// SHM_SIZE's (#1141).
 pub const PROC_ALIVE: u64 = 166;
+/// `proc_name(pid, ptr, cap) -> len`: the name live process `pid` runs
+/// under, from the process table, for `desktop`, which knows every caller
+/// by it however many processes run: METRICS lists only the first
+/// [`super::MAX_METRIC_PROCESSES`] (H3-8). Needs [`super::cap::DISPLAY`] or
+/// [`super::cap::SUPERVISE`], as [`PROC_ALIVE`], whose answer a name gives
+/// too; Permission otherwise. NotFound when `pid` is not running (pid 0,
+/// the kernel, has no name); TooBig when `cap` is under the name's length,
+/// at most [`super::MAX_NAME`]. Numbered at merge, M's block.
+pub const PROC_NAME: u64 = 167;
 /// S14-2 (spike, never merged): `mem_exec(addr, bytes) -> pages`: the committed
 /// pages of `[addr, addr + bytes)` in a reservation become read-execute (no longer
 /// writable). Invalid outside the reservation area or unaligned.
-pub const MEM_EXEC: u64 = 167;
+pub const MEM_EXEC: u64 = 168;
 // `mem_exec(addr, bytes, exec)`: with `exec` 0 the pages become read-write again.
 
 // ---- U, 170-179 ----
@@ -638,8 +650,11 @@ pub const BOOTREC_GET: u64 = 174;
 /// `bootrec_set(handle, buf, one_shot, restart) -> 0`: writes the 64-byte
 /// record at `buf` (its CRC must hold), and Limine's one-shot for `one_shot`
 /// (a slot, or [`super::update::NONE`] to delete it); a one-shot naming a slot
-/// the record says may not boot is Invalid. With `restart` 1 the machine then
-/// resets into it. Needs WRITE.
+/// the record says may not boot is Invalid, as is a trial staging over the
+/// committed slot. A record that drops a commit or a floor the firmware holds
+/// (one read before probation committed the running slot) is Busy: read
+/// again, or `bootslot::rebase`, and set again (`bootslot::may_set`). With
+/// `restart` 1 the machine then resets into it. Needs WRITE.
 pub const BOOTREC_SET: u64 = 175;
 /// `trust_root(handle, buf, cap) -> len`: the TUF root this slot was built
 /// with (ADR 0008 §2, `kai.root.json` in its bundle), the device's trust
@@ -730,7 +745,9 @@ pub const PART_PEER_NAME: u64 = 191;
 /// (never a loopback, link-local or broadcast answer). Returns at once with a
 /// `Stream` handle; [`NET_POLL`] says when it is connected or failed.
 /// `flags`: [`super::net::STREAM_BULK`]. Permission where the destination
-/// does not allow it; Busy past [`super::net::STREAMS_PER_PROCESS`],
+/// does not allow it, or while the day's bytes are spent (which can be brief:
+/// a receive in flight holds its `cap` of them until it reads, so ask again
+/// before treating the day as done); Busy past [`super::net::STREAMS_PER_PROCESS`],
 /// [`super::net::STREAMS_MAX`], or 4 bulk streams in all or 2 of one
 /// process's; Unavailable with no address yet. Closing the handle closes the
 /// stream. The stream is under the grant node `dest` was given under, if any:
@@ -740,11 +757,15 @@ pub const NET_CONNECT: u64 = 192;
 /// `net_send(stream, ptr, len) -> sent`: queues up to `len` bytes, at most
 /// [`super::net::STREAM_MAX_CALL`] (TooBig over it); 0 while the send buffer
 /// is full. Busy before it connected, Dead once it can no longer send,
-/// Revoked once its grant was.
+/// Revoked once its grant was; Permission, sending nothing, when the bytes
+/// would pass the day's bytes of the agent `NetDest` it was connected on. Permission can also be short-lived while another receive (or send) on the same meter holds its `cap` in the day's last bytes: ask again before treating it as spent for the day.
 pub const NET_SEND: u64 = 193;
 /// `net_recv(stream, ptr, cap) -> received`: up to `cap` bytes, at most
 /// [`super::net::STREAM_MAX_CALL`]; 0 once the peer closed and everything was
-/// read; Busy while nothing has come; Revoked once its grant was.
+/// read; Busy while nothing has come; Revoked once its grant was; Permission,
+/// with nothing read, once the day's bytes of the agent `NetDest` it was
+/// connected on are spent, as a send and a connect on it are refused then
+/// (a stream that ended with everything read still gives 0). Permission can also be short-lived while another receive on the same meter holds its `cap` in the day's last bytes: ask again before treating it as spent for the day.
 pub const NET_RECV: u64 = 194;
 /// `net_poll(stream, want, timeout_ms) -> state`: waits up to `timeout_ms`
 /// (at most 60 s) until the stream is any of `want` (the `STREAM_*` bits of
@@ -793,6 +814,11 @@ pub const ENDPOINT_BADGE: u64 = 201;
 /// [`PART_PEER_NAME`]. NotFound when `pid` is not running; pid 0, the kernel,
 /// has none.
 pub const PART_PEER_CAPS: u64 = 202;
+/// `part_self(partition) -> pid`: the caller's own pid, for `fs`: pids only
+/// count up, so a caller with a lower one ran before this `fs` started, and
+/// may still think an action the last `fs` dropped is open (bug hunt 3,
+/// H3-11). Needs a `Partition` handle (any rights), as [`PART_PEER_NAME`].
+pub const PART_SELF: u64 = 203;
 
 /// The end of the reserved blocks (see the table above): the highest number a
 /// call may have. A call that is not there yet answers NotFound.

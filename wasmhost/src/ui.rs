@@ -223,6 +223,10 @@ impl Guest for InCall<'_, '_> {
         Err(Trap(format!("no calls into the guest from {export}")))
     }
 
+    fn has_export(&mut self, _: &str) -> bool {
+        false
+    }
+
     fn rep(&mut self, _: u32) -> Result<u32, Trap> {
         Err(Trap("kai:ui has no resources".into()))
     }

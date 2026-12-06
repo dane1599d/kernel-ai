@@ -12,7 +12,8 @@
 //!   address comes after `dhcp_wait_ms` and the gateway answers on it.
 //! - `test=net-static`: `ip=static` is used at once, with no DHCP.
 //! - `test=net-dest` (P5 task 1): what a `NetDest` handle allows ([`dest_check`]).
-//! - `test=net-stream` (P5 task 2): TCP streams on one ([`stream_check`]).
+//! - `test=net-stream` (P5 task 2): TCP streams on one, in
+//!   [`crate::net_stream_tests`].
 
 use crate::fpu_tests::wait_exit;
 use crate::net::ping::{self, Outcome};
@@ -25,7 +26,7 @@ use kabi::{ExitReason, Limits};
 use netcore::config::{FALLBACK, FALLBACK_DNS};
 use netcore::fixture;
 
-const SETUP_WAIT_MS: u64 = 15_000;
+pub(crate) const SETUP_WAIT_MS: u64 = 15_000;
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 const PINGS: u16 = 3;
 /// The silent name's own time limit, and how much later than that failing is fine.
@@ -58,6 +59,10 @@ pub fn setup_check() -> Result<(), &'static str> {
     let status = net::status().ok_or("net-setup: no card")?;
     if status.losses != 0 || !matches!(status.source, Source::Dhcp { .. }) {
         return Err("net-setup: the capped lease ran out instead of being renewed");
+    }
+    // Renewals are not new leases (netcore::lease): the count stays at 1.
+    if status.leases != 1 {
+        return Err("net-setup: a renewal counted as a new lease");
     }
     log!("net-setup: the 4 s lease was renewed: still leased after 10 s, none lost");
     // What `:net`, `:resolve` and `:ping` print; xtask checks the text.
@@ -94,10 +99,35 @@ pub fn static_check() -> Result<(), &'static str> {
         return Err("net-static: kai.test did not resolve to 10.0.2.99");
     }
     log!("net-static: kai.test resolved to 10.0.2.99 through dns=");
+    // Under iommu=on, all of that was translated DMA: the IOMMU logged
+    // nothing it blocked.
+    if crate::iommu::domain::on() {
+        let events = crate::iommu::domain::events()?;
+        if !events.is_empty() {
+            log!("net-static: the IOMMU logged {events:?}");
+            return Err("net-static: the IOMMU logged events under iommu=on");
+        }
+        log!("net-static: the IOMMU logged no event under iommu=on");
+        // The domain is identity-mapped, so all of that passes unconfined
+        // too: DMA it does not map must fault (the plain iommu-on case).
+        // Before the count below, which then covers its domain calls and
+        // the confined card's drop.
+        if net::canary::asked() {
+            net::canary::run()?;
+        }
+        // Nothing reached the domain's lock or its frames from the log
+        // path (a virtio-gpu console's flush), which runs with interrupts off.
+        let off = crate::iommu::domain::interrupts_off();
+        if off != 0 {
+            log!("net-static: {off} IOMMU domain calls had interrupts off");
+            return Err("net-static: the IOMMU domain was reached with interrupts off");
+        }
+        log!("net-static: no IOMMU domain call had interrupts off");
+    }
     Ok(())
 }
 
-fn wait_for(ready: impl Fn(&Status) -> bool) -> Result<Status, &'static str> {
+pub(crate) fn wait_for(ready: impl Fn(&Status) -> bool) -> Result<Status, &'static str> {
     for _ in 0..SETUP_WAIT_MS / 10 {
         if let Some(status) = net::status().filter(&ready) {
             return Ok(status);
@@ -202,7 +232,7 @@ fn resolve_checks() -> Result<(), &'static str> {
     }
 }
 
-const NETCHECK_LIMITS: Limits = Limits {
+pub(crate) const NETCHECK_LIMITS: Limits = Limits {
     max_pages: 256,
     max_burst_ms: 10_000,
     caps: 0,
@@ -214,7 +244,7 @@ const NETCHECK_LIMITS: Limits = Limits {
 const KAI_TEST: &str = "proto:tcp,addrs:10.0.2.2,ports:8000,hosts:kai.test";
 
 /// A new record for `spec`, and a `NetDest` handle's entry for it.
-fn netdest(spec: &str) -> Result<(u64, captable::Entry), &'static str> {
+pub(crate) fn netdest(spec: &str) -> Result<(u64, captable::Entry), &'static str> {
     let dest = netdest::Dest::parse(spec).map_err(|_| "net: a bad test destination")?;
     let live = |object| crate::handle::names(kabi::handle::Kind::NetDest, object);
     let object = net::dest::create(dest, live).ok_or("net: no room for a NetDest record")?;
@@ -228,7 +258,11 @@ fn netdest(spec: &str) -> Result<(u64, captable::Entry), &'static str> {
 
 /// Runs `netcheck` as `name` with `args`, holding `dest` if given; whether it
 /// got what it expected.
-fn netcheck(name: &str, args: &str, dest: Option<captable::Entry>) -> Result<(), &'static str> {
+pub(crate) fn netcheck(
+    name: &str,
+    args: &str,
+    dest: Option<captable::Entry>,
+) -> Result<(), &'static str> {
     netcheck_with(name, args, dest, NETCHECK_LIMITS)
 }
 
@@ -658,147 +692,4 @@ fn any_host_pinned() -> Result<(), &'static str> {
         }
         _ => Err("net-dest: a hosts:any handle moved, or its narrowing did not"),
     }
-}
-
-/// `test=net-stream` (P5 task 2): TCP streams on a `NetDest` handle, to xtask's
-/// echo server (`echo=`), from `netcheck`'s stream modes.
-/// - A stream and a bulk one echo 8 KiB and a line; a send over 8 KiB is
-///   TooBig; a port the handle does not name is refused; the 17th stream of a
-///   process is Busy; each closes, and none is left open.
-/// - A process killed while it holds three streams leaves none open.
-/// - Revoking the grant a `NetDest` was given under stops its streams, its
-///   narrowing and itself ([`revoke_check`]).
-/// - A refused HANDLE_REPLACE on a stream closes the stream ([`replace_check`]).
-pub fn stream_check(cmdline: &str) -> Result<(), &'static str> {
-    let (server, port) = cmdline
-        .split_whitespace()
-        .find_map(|w| net::parse_endpoint(w.strip_prefix("echo=")?))
-        .ok_or("net-stream: no echo= on the command line")?;
-    wait_for(|s| s.address.is_some())?;
-    let spec = alloc::format!("proto:tcp,addrs:{server},ports:{port}");
-    let (_, entry) = netdest(&spec)?;
-    netcheck(
-        "netstream-a",
-        &alloc::format!("stream=echo port={port}"),
-        Some(entry),
-    )?;
-    if net::stream::count(0).1 != 0 {
-        return Err("net-stream: a closed stream was left open");
-    }
-    log!("net-stream: streams echoed through the handle, kept to its port and to 16, and closed");
-    match net::interrupts_taken() {
-        Some(taken) if taken > 0 => log!("net-stream: the card raised {taken} receive interrupts"),
-        Some(_) => log!("net-stream: receive interrupts are on, but none came"),
-        None => log!("net-stream: the card was polled, with no receive interrupts"),
-    }
-    let (_, entry) = netdest(&spec)?;
-    let args = alloc::format!("stream=hold port={port}");
-    let request = SpawnRequest {
-        name: "netstream-b",
-        program: "netcheck",
-        args: args.as_bytes(),
-        limits: NETCHECK_LIMITS,
-        spawner: 0,
-        supervisor: false,
-        uses: &[],
-    };
-    let pid = process::spawn_with(&request, alloc::vec![entry], false)
-        .map_err(|_| "net-stream: cannot start netcheck")?;
-    if !comes_to_hold(pid, 3) {
-        return Err("net-stream: netcheck never held 3 streams");
-    }
-    process::kill(pid, ExitReason::Killed).map_err(|_| "net-stream: cannot kill netcheck")?;
-    wait_exit(pid)?;
-    if net::stream::count(pid) != (0, 0) {
-        return Err("net-stream: a killed process's streams stayed open");
-    }
-    log!("net-stream: a process killed with 3 streams open left none");
-    revoke_check(&spec, port)?;
-    replace_check(&spec, port)
-}
-
-/// Whether the process `pid` comes to hold `n` open streams within
-/// [`SETUP_WAIT_MS`].
-fn comes_to_hold(pid: u64, n: usize) -> bool {
-    for _ in 0..SETUP_WAIT_MS / 10 {
-        if net::stream::count(pid).0 == n {
-            return true;
-        }
-        threads::sleep_ms(10);
-    }
-    false
-}
-
-/// Bug hunt 2's H2-18: `netcheck` (`stream=revoke`) holds a `NetDest` given
-/// under a grant node, a narrowing of it, and 3 streams on the two. Revoking
-/// the node aborts the streams at once, before `netcheck` looks; from then on
-/// a poll waiting on one, every use of them, of the `NetDest` and of the
-/// narrowing answers Revoked, and the streams' handles still close.
-fn revoke_check(spec: &str, port: u16) -> Result<(), &'static str> {
-    use crate::handle::grant as grants;
-    use captable::grant::{Life, SYSTEM};
-    let node = grants::create(grants::root(SYSTEM), 0, Life::Request, b"net-stream")
-        .map_err(|_| "net-stream: cannot make a grant node")?;
-    let (_, entry) = netdest(spec)?;
-    let entry = captable::Entry {
-        grant: Some(node),
-        ..entry
-    };
-    let args = alloc::format!("stream=revoke port={port}");
-    let request = SpawnRequest {
-        name: "netstream-c",
-        program: "netcheck",
-        args: args.as_bytes(),
-        limits: NETCHECK_LIMITS,
-        spawner: 0,
-        supervisor: false,
-        uses: &[],
-    };
-    let Ok(pid) = process::spawn_with(&request, alloc::vec![entry], false) else {
-        let _ = grants::revoke(node);
-        return Err("net-stream: cannot start netcheck");
-    };
-    // The third stream opens once the first two have echoed.
-    let held = comes_to_hold(pid, 3);
-    let revoked = grants::revoke(node);
-    // Nothing `netcheck` does can open one meanwhile: every connect on the
-    // NetDest or its narrowing now answers Revoked.
-    let open = net::stream::count(pid).0;
-    if !held || revoked.is_err() {
-        let _ = process::kill(pid, ExitReason::Killed);
-        let _ = wait_exit(pid);
-        return Err("net-stream: netcheck never held 3 streams on its granted NetDest");
-    }
-    let exit = wait_exit(pid)?;
-    if open != 0 {
-        return Err("net-stream: a revoke left the streams on its grant open");
-    }
-    if exit != (ExitReason::Exited, 0) {
-        return Err(
-            "net-stream: a revoked NetDest, its narrowing or a stream on them still worked",
-        );
-    }
-    if net::stream::count(pid) != (0, 0) || net::stream::revoked_places(pid) != 0 {
-        return Err("net-stream: a revoked stream outlived its process");
-    }
-    log!(
-        "net-stream: a revoke aborted the 3 streams on a granted NetDest and its narrowing at once; each use after answered Revoked"
-    );
-    Ok(())
-}
-
-/// Bug hunt 2's H2-17: a refused HANDLE_REPLACE closes a stream's handle, and
-/// with it the stream, as HANDLE_CLOSE does: `netcheck` (`stream=replace`)
-/// opens 17 in turn, each refused, and never meets the limit of 16.
-fn replace_check(spec: &str, port: u16) -> Result<(), &'static str> {
-    let (_, entry) = netdest(spec)?;
-    netcheck(
-        "netstream-d",
-        &alloc::format!("stream=replace port={port}"),
-        Some(entry),
-    )?;
-    log!(
-        "net-stream: a refused HANDLE_REPLACE closed the stream with its handle: 17 in a row never met the limit of 16"
-    );
-    Ok(())
 }

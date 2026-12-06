@@ -37,6 +37,10 @@ pub enum Bug {
     /// The candidate (the version that is not quiet) traps on `kadd` while
     /// [`INJECT`] is set.
     Injected,
+    /// Its export's body is this many bytes (below 65,536) instead of the count.
+    Pad(u16),
+    /// Its export has a byte after the body: not one CBOR item.
+    Trailing,
 }
 
 /// Makes every [`Bug::Injected`] candidate trap on its next `kadd`.
@@ -164,7 +168,9 @@ pub fn load(module: &[u8], quiet: bool) -> Result<Fake, Fault> {
         "ExportOlderTrap" => Bug::ExportOlderTrap,
         "Regress" => Bug::Regress,
         "Injected" => Bug::Injected,
+        "Trailing" => Bug::Trailing,
         other if other.starts_with("HealthAt(") => Bug::HealthAt(number_in(other)),
+        other if other.starts_with("Pad(") => Bug::Pad(number_in(other) as u16),
         other => Bug::TrapAt(number_in(other)),
     };
     LIVE.with(|live| live.set(live.get() + 1));
@@ -256,6 +262,17 @@ impl Instance for Fake {
         } else {
             schema
         };
+        if self.bug == Bug::Trailing {
+            let mut trailing = state(claimed, self.count);
+            trailing.push(0x00);
+            return Ok(Some(trailing));
+        }
+        if let Bug::Pad(len) = self.bug {
+            let mut padded = Vec::from([0x82, claimed as u8, 0x59]);
+            padded.extend_from_slice(&len.to_be_bytes());
+            padded.resize(padded.len() + usize::from(len), 0);
+            return Ok(Some(padded));
+        }
         Ok(Some(state(claimed, self.count)))
     }
 

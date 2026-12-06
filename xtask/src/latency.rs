@@ -1,5 +1,5 @@
-//! `cargo xtask latency --local ID [--store DIR] [--accel kvm] [--cpus N]
-//! [--timeout SECS]`: spike S02-2's baseline (ADR 0002, P1 plan section 5). Boots
+//! `cargo xtask latency --local ID [--store DIR] [--agents N] [--accel kvm]
+//! [--cpus N] [--timeout SECS]`: spike S02-2's baseline (ADR 0002, P1 plan section 5). Boots
 //! `test=latency` with the catalog model on the `kai-model` disk and types
 //! [`REQUESTS`] at the terminal, one at each `latency: ready for keys`. The kernel
 //! times each by its own clock, Enter to the busy sign and Enter to the reply on
@@ -7,6 +7,11 @@
 //! It boots twice on one data disk, so the second boot's first request shows the
 //! KV files the first boot saved in `kai-cache` (S10-3). `tune-model.yml` runs it
 //! on a KVM runner (mode `latency`); never on a PC without the founder's OK.
+//!
+//! `--agents N` (at most 2) is S13-1's foreground half: from request 2 on, N
+//! background agents keep decoding while the requests are typed
+//! (`kernel/src/latency_agents.rs`), so their medians read against S02-2's alone.
+//! `tune-model.yml`'s mode `latency-agents` runs both, one after the other.
 
 use crate::cases::{TestCase, case};
 use crate::disk::ModelDisk;
@@ -31,8 +36,39 @@ const BOOTS: usize = 2;
 /// to two rounds each.
 const LEAST: Duration = Duration::from_secs(1_800);
 
-const USAGE: &str = "usage: cargo xtask latency --local ID [--store DIR] [--accel kvm] \
-                     [--cpus N] [--timeout SECS]";
+const USAGE: &str = "usage: cargo xtask latency --local ID [--store DIR] [--agents N] \
+                     [--accel kvm] [--cpus N] [--timeout SECS]";
+
+/// Guest memory for the latency boot with a model disk needing `model_mib`
+/// (`kabi::model::guest_mib`), and `--mem`'s `asked`: what every boot case with a
+/// model disk gets (`cases::with_case_room`), the case floor under the model's
+/// share. `guest_mib` alone is the 512 MiB base under it, which the boot's own
+/// modules have outgrown beside the kernel's reserve for the services: run
+/// 46661869904 had 3830 MiB free on 4160 MiB for a model of 2382 MiB and a
+/// reserve of 1481 MiB, and the model was refused (S13-1, 2026-12-01).
+fn memory_mib(model_mib: u64, asked: Option<u64>) -> u64 {
+    asked
+        .unwrap_or(0)
+        .max(crate::cases::with_case_room(model_mib))
+}
+
+/// The kernel's command line, and the line that says the agents run, for
+/// `agents` background agents (0 is S02-2's baseline).
+fn latency_case(agents: &str) -> Result<(&'static str, &'static [&'static str]), String> {
+    let n: usize = agents.parse().map_err(|_| USAGE)?;
+    if n > kabi::model::LATENCY_MAX_AGENTS {
+        return Err(format!(
+            "--agents is at most {}",
+            kabi::model::LATENCY_MAX_AGENTS
+        ));
+    }
+    if n == 0 {
+        return Ok(("test=latency", &["latency: done"]));
+    }
+    let cmdline = format!("test=latency latency.agents={n}").leak();
+    let decoding = format!("latency: {n} agents decoding while the requests are typed").leak();
+    Ok((cmdline, vec![&*decoding, "latency: done"].leak()))
+}
 
 /// QEMU `sendkey` names that type `text` and press Enter.
 fn keys(text: &str) -> Result<&'static [&'static str], String> {
@@ -50,7 +86,7 @@ fn keys(text: &str) -> Result<&'static [&'static str], String> {
 }
 
 pub fn main(args: &[String]) -> Result<(), String> {
-    let (own, rest) = split(args, &["--local", "--store"]);
+    let (own, rest) = split(args, &["--local", "--store", "--agents"]);
     let value = |name: &str| own.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
     let id = value("--local").ok_or(USAGE)?;
     let path = crate::models::stored(&id, value("--store").as_deref())?;
@@ -58,17 +94,19 @@ pub fn main(args: &[String]) -> Result<(), String> {
     println!("xtask: {}", disk.describe());
     let stages: Vec<&'static [&'static str]> =
         REQUESTS.iter().map(|r| keys(r)).collect::<Result<_, _>>()?;
+    let (cmdline, expect) = latency_case(&value("--agents").unwrap_or_else(|| "0".into()))?;
     let latency = TestCase {
         keys: stages.leak(),
-        expect: &["latency: done"],
+        expect,
         server: false,
-        ..case("latency", "test=latency")
+        ..case("latency", cmdline)
     };
     let booter = Booter::build(&rest)?;
     let cmdline = format!("{} {}", latency.cmdline, disk.cmdline());
     let firmware = booter.prepare(&cmdline)?;
     let monitor = crate::qemu::free_port()?;
-    let sizing = crate::qemu::run_sizing(booter.accel, booter.options.sizing, true);
+    let mut sizing = crate::qemu::run_sizing(booter.accel, booter.options.sizing, true);
+    sizing.mem_mib = Some(memory_mib(disk.memory_mib(), sizing.mem_mib));
     let mut qemu_args = crate::qemu::args(&firmware, booter.accel, true, Some(&disk), sizing);
     // A fresh GPT data disk with an empty kai-cache, kept for the second boot.
     let data = crate::blklog::Data {
@@ -121,5 +159,35 @@ mod tests {
                 .all(|r| !r.contains("switch") || r.contains("round robin"))
         );
         assert!(keys("Upper").is_err());
+    }
+
+    /// Run 46661869904's own numbers: the boot took 330 MiB of 4160 before the
+    /// model's check (3830 free), which needs the model's 2382 MiB and 1481 MiB
+    /// for the services. `guest_mib` was 4160 then, 33 MiB short; since #1844 it
+    /// fits alone: 4416, and 4544 since `index` joined the system plan (its
+    /// line twice in the reserve, 160 MiB more). The case floor fits with room for the boot to
+    /// grow, and `--mem` may ask for more.
+    #[test]
+    fn the_boot_has_room_for_the_model_and_the_services() {
+        let model = crate::disk::memory_mib_for(2_497_281_120);
+        assert_eq!(model, 4544);
+        let (boot, needed, reserve) = (4160 - 3830, 2382, 1481 + 160);
+        assert!(model - boot >= needed + reserve, "guest_mib alone fits");
+        let vm = memory_mib(model, None);
+        assert!(vm - boot >= needed + reserve + 256, "{vm} MiB");
+        assert_eq!(vm, crate::cases::with_case_room(model));
+        assert_eq!(memory_mib(model, Some(8192)), 8192);
+        assert_eq!(memory_mib(model, Some(1024)), vm);
+    }
+
+    #[test]
+    fn agents_go_on_the_command_line_and_are_at_most_two() {
+        assert_eq!(latency_case("0").unwrap().0, "test=latency");
+        let (cmdline, expect) = latency_case("2").unwrap();
+        assert_eq!(cmdline, "test=latency latency.agents=2");
+        assert_eq!(kabi::model::latency_agents(cmdline), 2);
+        assert!(expect[0].contains("2 agents decoding"));
+        assert!(latency_case("3").is_err());
+        assert!(latency_case("x").is_err());
     }
 }

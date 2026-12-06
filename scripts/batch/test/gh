@@ -13,7 +13,7 @@
 # Nth wait for a batch's CI, $T/on-ci-wait-N runs once (a lane acting while CI
 # runs); at the next wait for a fluency run, $T/on-fluency-wait runs once.
 # $T/prs/<n>/lagging-head is what headRefOid answers while GitHub lags a push;
-# $T/edit-fails fails `gh pr edit`.
+# $T/edit-fails fails `gh pr edit`; $T/jobs-empty makes a run's job listing empty.
 T=${STUB_T:?}
 echo "gh $*" >> "$T/gh.log"
 a="$*"
@@ -96,7 +96,9 @@ case "$1 $2" in
       *--log-failed*) if compile_fails; then cat "$T/compile.log"; else cat "$T/failed.log" 2>/dev/null; fi;;
       *--log*) cat "$T/fluency.log";;
       # CI_SKIP_BOOT: the boot jobs skipped, as CI skips them for a no-boot batch.
-      *) for j in "Format, lint" "Boot test (kvm, shard 1)" "Boot test (kvm, shard 2)" "Boot test (kvm, shard 3)" "Boot test (tcg, shard 1)" "Boot test (tcg, shard 2)" "Boot test (tcg, shard 3)" "Boot test (tcg, shard 4)" "Observe determinism 1" "Observe determinism 2" "Observe determinism 3"; do
+      # $T/jobs-empty: the job listing comes back empty, as in a GitHub API blip.
+      *) [ -f "$T/jobs-empty" ] && exit 0
+         for j in "Format, lint" "Boot test (kvm, shard 1)" "Boot test (kvm, shard 2)" "Boot test (kvm, shard 3)" "Boot test (tcg, shard 1)" "Boot test (tcg, shard 2)" "Boot test (tcg, shard 3)" "Boot test (tcg, shard 4)" "Observe determinism 1" "Observe determinism 2" "Observe determinism 3"; do
            r=${CI_RESULT:-success}; [ -n "${CI_SKIP_BOOT:-}" ] && [ "$j" != "Format, lint" ] && r=skipped; echo "$j=$r"; done;;
     esac;;
   "workflow run") echo dispatched >> "$T/fluency-dispatches";;

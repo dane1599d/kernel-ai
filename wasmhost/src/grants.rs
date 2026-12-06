@@ -31,6 +31,10 @@ pub struct Grants {
     /// May import `kai:net/http`: its process holds a ceiling (`netdest=`)
     /// and a route to `fetch`, and the shell asks the person per host.
     pub net: bool,
+    /// Loaded as an agent package's component (ADR 0013 section 6, row P3):
+    /// it may import `kai:agent/model` and `kai:agent/memory`, and of the rest
+    /// only `kai:app/log`, `clock` and `effects` (`crate::agent`).
+    pub agent: bool,
 }
 
 /// The artifacts the host fetched under a boot label: the signed image's own

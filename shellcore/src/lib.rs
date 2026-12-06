@@ -24,8 +24,14 @@ extern crate alloc;
 mod abilities;
 mod actions;
 pub mod actlog;
+mod agentbadges;
 mod agentconsent;
 mod agentcore;
+mod agentinstall;
+mod agentmem;
+mod agentquota;
+mod agentremove;
+mod agentrestore;
 pub mod agentstep;
 pub mod analyse;
 pub mod apart;
@@ -50,29 +56,46 @@ pub mod door;
 mod effects;
 mod engine;
 mod eval;
+mod goalanswer;
+mod goalextend;
+mod goalkeep;
 mod goalqueue;
+mod goalresume;
 mod goalrows;
 mod goalscope;
 mod goaltoggle;
+mod goalundo;
 pub mod grants;
 mod guard;
 mod host;
 mod instructions;
 mod landing;
 pub mod ledger;
+mod maintstep;
+mod memask;
+pub mod memprefs;
+pub use memstore::HIGH_WATER;
+mod membind;
+mod memrows;
+mod memsettings;
+mod memstore;
 mod models;
 mod netask;
 pub mod netgrant;
 pub mod outbox;
+mod quotastore;
 mod sound;
 mod startup;
 pub use models::MODELS_APP;
 pub use netask::Connect as NetConnect;
 mod packages;
+mod paging;
 mod panel;
 mod pkg;
 mod power;
 mod profiles;
+mod refused;
+pub use refused::untrash_on;
 mod request;
 mod rules;
 pub mod script;
@@ -105,7 +128,11 @@ pub use effects::EffectDone;
 pub use engine::Exec;
 use engine::Line;
 pub use guard::placeholder_target;
-pub use host::{Consent, FsChange, FsRead, FsRefused, Host, NO_FILES, NO_NET, Proof};
+pub use host::{
+    Consent, FsChange, FsRead, FsRefused, FsUndone, Host, MAX_REFUSED_RULES, MemoryOp,
+    MemoryTrashed, NO_FILES, NO_NET, Proof, SetAside, refused_rules_file, refused_rules_full,
+    refused_rules_name,
+};
 pub use ledger::LogFailed;
 pub use panel::PanelResult;
 use rhai::{AST, Dynamic, Engine, EvalAltResult, Scope};
@@ -248,6 +275,12 @@ pub struct Shell {
     tiers: &'static [(&'static str, Tier)],
     /// The entry an `undo` waits on a yes for, because something changed it since.
     undo_asking: Option<u64>,
+    /// The install undo `undo_asking` asked about, and the memories it
+    /// counted then (`agentremove`).
+    uninstall_asked: Option<(u64, usize)>,
+    /// The kept refused rules file `rules refused remove <n>` waits on the
+    /// person's yes for: its number, and when it asked.
+    refused_asking: Option<(usize, u64)>,
     /// Standing rules the menu's "Always allow" wrote.
     rules: rules::Rules,
     /// Standing instructions (P3 task 11), and the ones `rules_remove` ended,
@@ -258,6 +291,8 @@ pub struct Shell {
     profiles: profiles::Profiles,
     /// The apps kept running, never napped (`/system/state/keep`).
     keep: Vec<String>,
+    /// Whether the model may propose memories (`crate::memprefs`).
+    memory_proposals: bool,
     /// Saved kept apps the supervisor could not reach yet at boot (an app not
     /// serving yet), and when to try them again and when to give up.
     keep_waiting: settings::KeepWaiting,
@@ -315,10 +350,16 @@ pub struct Shell {
     grant_memo: appgrants::Memo,
     /// The agents the shell knows (ADR 0013 §1): who a badged route's step is.
     roster: agentid::Roster,
+    /// The roster file's agents still to reconcile, and each one's package hash.
+    badges: agentbadges::Badges,
     /// What the card came to for agents' asked steps, until each waits for it.
     agents_told: Vec<agentstep::Told>,
     /// The goals the person set and the queue to `goals` (G2).
     goal_book: goalrows::GoalBook,
+    maint_book: maintstep::MaintBook,
+    /// The person's memories (M2), read from the `memory` volume on first use.
+    memory_book: memstore::MemoryBook,
+    quota_book: quotastore::QuotaBook,
     /// The admission of the agent whose step is running: no rule of the
     /// person's covers it (`agentconsent`).
     acting: Option<agentid::Admission>,
@@ -365,6 +406,12 @@ pub struct Shell {
     /// history as code's note ([`Shell::take_panel_note`]): it can carry a
     /// name the model chose, so it is never the bar's.
     panel_note: Option<String>,
+    /// A panel line is being run: an agent's remove from it (Start's row,
+    /// the pane) asks on the card first (`agentremove`, r265).
+    in_panel: bool,
+    /// The panel's last agent remove asked on the card: its id and name. A
+    /// remove of that agent made another way retires its question.
+    remove_asked: Option<(u64, String)>,
     /// `new` ran since the panel's line began: the terminal's question,
     /// set aside meanwhile, is forgotten too.
     forgot: bool,
@@ -381,6 +428,8 @@ pub struct Shell {
     /// The state files read once at start that could not be read: never
     /// written over this run ([`Shell::read_at_start`]).
     unread: Vec<&'static str>,
+    /// Why the rule an "Always allow" just added was not saved, for its reply.
+    rule_unsaved: Option<String>,
     /// The ONCE of the menu answer now running, kept for the call's owner to
     /// check: the shell does not spend it (P1 task 14).
     owner_once: Option<u64>,
@@ -438,11 +487,14 @@ impl Shell {
             tuner: tune::Tuner::default(),
             tiers,
             undo_asking: None,
+            uninstall_asked: None,
+            refused_asking: None,
             rules: rules::Rules::default(),
             standing: standing::Standing::default(),
             instructions_removed: Vec::new(),
             profiles: profiles::Profiles::default(),
             keep: Vec::new(),
+            memory_proposals: true,
             keep_waiting: settings::KeepWaiting::default(),
             fired_profiles: Vec::new(),
             app_built: None,
@@ -465,8 +517,12 @@ impl Shell {
             said_no_sudo: false,
             hosts: nethosts::Table::curated(),
             roster: agentid::Roster::new(),
+            badges: agentbadges::Badges::default(),
             agents_told: Vec::new(),
             goal_book: goalrows::GoalBook::default(),
+            maint_book: maintstep::MaintBook::default(),
+            memory_book: memstore::MemoryBook::default(),
+            quota_book: quotastore::QuotaBook::default(),
             acting: None,
             acting_from: 0,
             agent_asks: agentid::Asks::new(),
@@ -486,12 +542,15 @@ impl Shell {
             panel_said: None,
             panel_clarifying: None,
             panel_note: None,
+            in_panel: false,
+            remove_asked: None,
             forgot: false,
             clarified_by_model: false,
             pack_id: llmproto::pack::act_pack_id(),
             saved_log: None,
             unread: Vec::new(),
             owner_once: None,
+            rule_unsaved: None,
             steered: None,
             person_line: false,
             c_entry: None,
@@ -506,7 +565,9 @@ impl Shell {
         .with_saved_rules()
         .with_saved_standing()
         .with_saved_keep()
+        .with_saved_memprefs()
         .with_saved_withheld()
+        .with_saved_badges()
     }
 
     /// What the script the last line ran printed, then its error if it failed;
@@ -533,12 +594,18 @@ impl Shell {
     pub fn eval_console(&mut self, input: &str) -> Reply {
         // The terminal asks for the card the shell said waits: never a typed
         // line, and never the panel's or an app's.
+        // `rules refused remove`'s question takes only the very next line:
+        // the card, `net denied` and an agent's answer, which never reach
+        // `eval_line`, leave it too (#1673's review).
+        let refused = self.refused_asking.take();
         if input == termcore::menu::TAKE_CARD {
+            self.refused_left(refused);
             let reply = self.take_card();
             self.save_log();
             return reply;
         }
         if let Some(reply) = self.status_line(input) {
+            self.refused_left(refused);
             return reply;
         }
         let answering = input.strip_prefix("answer ").and_then(|rest| {
@@ -555,11 +622,13 @@ impl Shell {
         // terminal, or not at all (`agentconsent`).
         if let Some((id, word)) = answering
             && !lapsed
-            && let Some(refused) = self.agent_answer(id, word, Shell::console_mark())
+            && let Some(answered) = self.agent_answer(id, word, Shell::console_mark())
         {
+            self.refused_left(refused);
             self.save_log();
-            return refused;
+            return answered;
         }
+        self.refused_asking = refused;
         let mut reply = self.eval(input);
         self.desk_answered(answering, &reply, lapsed);
         if reply.confirm.is_none() && !reply.more && !self.notices.is_empty() {
@@ -615,7 +684,9 @@ impl Shell {
     /// `new`: llm forgets the conversation. The action log and `undo` stay: what
     /// was done can still be undone.
     fn forget(&mut self) -> Reply {
-        self.host.forget();
+        if let Err(why) = self.host.forget() {
+            return Reply::err(format!("The conversation was not cleared: {why}"));
+        }
         self.clarifying = None;
         // The panel's question goes with the conversation.
         self.panel_clarifying = None;

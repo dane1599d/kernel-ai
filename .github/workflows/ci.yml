@@ -26,13 +26,13 @@ jobs:
     if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'full-ci')
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # The DCO step reads every commit of the pull request.
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
       # What this run checks: everything on main and on a merge batch
       # (`batch/...`), and on a pull request unless it changes only docs (files
-      # under docs/ or ending in .md, none of them read by Rust code), which
+      # under docs/ or ending in .md, none of them named by Rust code), which
       # needs only DCO and the decision rows. Batches and main keep every gate.
       - name: What this run checks
         id: scope
@@ -47,15 +47,20 @@ jobs:
             changed=$(git diff --name-only "$BASE" "$HEAD")
             if ! grep -qvE '^docs/|\.md$' <<<"$changed"; then
               code=false
-              # A doc that Rust code reads at build time (include_str! or
-              # include_bytes!, e.g. a test over a runbook) is code: its test
-              # guards it. Matched by file name, so a doubt builds.
+              # A doc that Rust code may read is code: its test guards it,
+              # whether through include_str!/include_bytes! or at run time
+              # (look's tests read_to_string ADR 0005's colour table). Any .rs
+              # file that names the doc's file name, as a fixed string (as
+              # scripts/batch/noboot.sh's readers()), makes it code, so a doubt
+              # builds; so does an error from git grep.
               for f in $changed; do
-                name=$(basename "$f" | sed 's/[.[\*^$]/\\&/g')
-                if grep -rqE --include='*.rs' "include_(str|bytes)!\([^)]*$name\"" .; then
-                  echo "$f is read by Rust code"
-                  code=true
-                fi
+                name=$(basename "$f")
+                git grep -qF -e "$name" -- '*.rs' && rc=0 || rc=$?
+                case $rc in
+                  0) echo "$f is named by Rust code"; code=true ;;
+                  1) ;;
+                  *) echo "git grep failed ($rc) on $f's name"; code=true ;;
+                esac
               done
             fi
           fi
@@ -95,7 +100,7 @@ jobs:
       - name: Install the WebAssembly target for live components
         if: steps.scope.outputs.code == 'true'
         run: rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: steps.scope.outputs.code == 'true'
@@ -107,6 +112,9 @@ jobs:
       - name: The merge batcher lands, resumes and tidies as it should (stub gh)
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/batch/test/run.sh
+      - name: The fuzz plan reads fuzz/Cargo.toml's [[bin]] tables (scripts/fuzz)
+        if: steps.scope.outputs.code == 'true'
+        run: bash scripts/fuzz/test.sh
       - name: Dependency licences and advisories (deny.toml, ADR 0009 D6)
         if: steps.scope.outputs.code == 'true'
         run: |
@@ -170,10 +178,13 @@ jobs:
         run: cargo clippy -p kernel --target x86_64-unknown-none --features spikes -- -D warnings
       - name: Clippy for the engine crates on the soft-float kernel target
         if: steps.scope.outputs.code == 'true'
-        run: cargo clippy -p gguf -p cpufeat -p quant -p bpe -p infer --target x86_64-unknown-none -- -D warnings
+        run: cargo clippy -p gguf -p cpufeat -p quant -p bpe -p infer -p svm -p vmx -p installer --target x86_64-unknown-none -- -D warnings
+      - name: Clippy for espfat on the device target (no_std, row G43)
+        if: steps.scope.outputs.code == 'true'
+        run: cargo clippy -p espfat --target x86_64-unknown-none -- -D warnings
       - name: Clippy for the soft-float ring-3 programs
         if: steps.scope.outputs.code == 'true'
-        run: cargo clippy -p user --target x86_64-unknown-none --lib --bin supervisor --bin shell --bin crasher --bin spinner --bin hog --bin edit --bin work --bin netcheck --bin handles --bin scriptrun --bin fs --bin filecheck --bin deskdemo --bin tufbench --bin goals -- -D warnings
+        run: cargo clippy -p user --target x86_64-unknown-none --lib --bin supervisor --bin shell --bin crasher --bin spinner --bin hog --bin edit --bin work --bin netcheck --bin handles --bin scriptrun --bin fs --bin filecheck --bin searchcheck --bin deskdemo --bin tufbench --bin goals --bin maint -- -D warnings
       - name: Clippy for the hard-float ring-3 programs
         if: steps.scope.outputs.code == 'true'
         run: |
@@ -189,7 +200,7 @@ jobs:
           cargo build -p comp-monitor-window --target wasm32-unknown-unknown --profile component
           cargo build -p comp-models-window --target wasm32-unknown-unknown --profile component
           cargo build -p comp-editor-window --target wasm32-unknown-unknown --profile component
-          cargo clippy -Zjson-target-spec -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -p user --target user/x86_64-kai-none.json --lib --bin llm --bin desktop --bin probe --bin vecstress --bin workers --bin comphost --bin appbench --bin term --bin cc --bin pkg --bin updated --bin httpscheck --bin fetch --bin dlcheck --bin wasmtimespike -- -D warnings
+          cargo clippy -Zjson-target-spec -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -p user --target user/x86_64-kai-none.json --lib --bin llm --bin desktop --bin probe --bin vecstress --bin workers --bin comphost --bin appbench --bin term --bin cc --bin pkg --bin updated --bin httpscheck --bin fetch --bin dlcheck --bin search --bin wasmtimespike -- -D warnings
       # S14-2 (spike): CI makes the signed .cwasm files itself, and they must be
       # the bytes committed (the boot embeds those); the tool also runs the
       # Pulley component here, traps included.
@@ -240,7 +251,7 @@ jobs:
     outputs:
       skip: ${{ steps.rule.outputs.skip }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - id: rule
@@ -277,19 +288,19 @@ jobs:
       QEMU_SHA256: 38a1a09f349660cb0e20b8fe5f224d6a53ec4235eb36f2e33a31e21bb6138147
     steps:
       - id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/qemu
           key: qemu-${{ env.QEMU_VERSION }}-ubuntu-24.04-v1
           lookup-only: true
       - if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build QEMU ${{ env.QEMU_VERSION }}
         if: steps.cache.outputs.cache-hit != 'true'
         run: bash .github/actions/qemu/build.sh
       - name: Save QEMU ${{ env.QEMU_VERSION }}
         if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/qemu
           key: qemu-${{ env.QEMU_VERSION }}-ubuntu-24.04-v1
@@ -318,13 +329,13 @@ jobs:
     outputs:
       sha: ${{ steps.build.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install pinned toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - name: Install the WebAssembly target for live components
         run: rustup target add wasm32-unknown-unknown
       # The shards' cache: this job now builds what they used to.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: qemu
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -333,7 +344,7 @@ jobs:
         run: |
           cargo xtask build --spikes --out "$RUNNER_TEMP/prebuilt"
           echo "sha=$(sha256sum "$RUNNER_TEMP/prebuilt/manifest.txt" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prebuilt
           path: ${{ runner.temp }}/prebuilt
@@ -360,7 +371,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(github.event_name == 'pull_request' && !startsWith(github.head_ref, 'batch/') && !contains(github.event.pull_request.labels.*.name, 'full-ci-all') && '[{"accel":"kvm","shard":1,"of":3},{"accel":"kvm","shard":2,"of":3},{"accel":"kvm","shard":3,"of":3}]' || '[{"accel":"kvm","shard":1,"of":3},{"accel":"kvm","shard":2,"of":3},{"accel":"kvm","shard":3,"of":3},{"accel":"tcg","shard":1,"of":4},{"accel":"tcg","shard":2,"of":4},{"accel":"tcg","shard":3,"of":4},{"accel":"tcg","shard":4,"of":4}]') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/qemu
       - name: Show the runner's CPU count, vector features, vendor and nested virtualisation
         run: |
@@ -385,7 +396,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Install the WebAssembly target for live components
         run: rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: qemu
           save-if: false
@@ -398,7 +409,7 @@ jobs:
       - name: Download the build job's artifacts
         if: needs.prebuild.outputs.sha != ''
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: prebuilt
           path: ${{ runner.temp }}/prebuilt
@@ -436,7 +447,7 @@ jobs:
     needs: qemu
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/qemu
       - name: Allow KVM for the runner user
         run: |
@@ -447,15 +458,18 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Install the WebAssembly target for live components
         run: rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: qemu-release
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # On the HPET, named: with no clock= word KVM boots try the TSC (#1628),
+      # and this is the baseline where every HPET read exits to the host.
       - name: Boot the release kernel and log the perf marks
         env:
           XTASK_CASE: shm
+          XTASK_CMDLINE: clock=hpet
         run: cargo xtask test --release --accel kvm --timeout 300
-      # The same with the TSC as the clock: every HPET read exits to the host.
+      # The same with the TSC as the clock, which reads no HPET.
       - name: The perf marks again with clock=tsc
         env:
           XTASK_CASE: shm
@@ -480,13 +494,13 @@ jobs:
     needs: qemu
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/qemu
       - name: Install pinned toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - name: Install the WebAssembly target for live components
         run: rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: qemu
           save-if: false
@@ -511,13 +525,13 @@ jobs:
       matrix:
         runner: [first, second]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/qemu
       - name: Install pinned toolchain from rust-toolchain.toml
         run: rustup show active-toolchain || rustup toolchain install
       - name: Install the WebAssembly target for live components
         run: rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: qemu
           save-if: false
@@ -527,7 +541,7 @@ jobs:
           cargo xtask tune observe --mix A --boots 2 --timeout 900 | tee observe.txt
           grep -o 'built the same summary [0-9a-f]*' observe.txt | awk '{print $5}' > summary-sha.txt
           test -s summary-sha.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: observe-${{ matrix.runner }}
           path: summary-sha.txt
@@ -539,7 +553,7 @@ jobs:
     needs: observe
     if: ${{ !cancelled() && needs.observe.result == 'success' }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       - name: Both runners built the same summary
         run: |
           cat observe-first/summary-sha.txt observe-second/summary-sha.txt

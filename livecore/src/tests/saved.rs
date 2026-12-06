@@ -1,10 +1,10 @@
 //! An app's state across a reboot: the kernel starts empty, and the host
 //! starts from the record comphost saved in the app's folder.
 
-use super::fake::{self, Fake};
-use super::{SETTINGS, V1, call, host, kernel, ledger};
+use super::fake::{self, Bug, Fake, Spec};
+use super::{SETTINGS, V1, call, host, host_with, kernel, ledger};
 use crate::Fault;
-use crate::host::{Env, Host, Report, Restored};
+use crate::host::{EXIT_NO_VERSION, Env, Host, Report, Restored};
 use crate::local::LocalEnv;
 use crate::saved::{self, Record};
 use crate::settings::Settings;
@@ -56,6 +56,10 @@ impl Env for WithDisk {
 
     fn now_ms(&self) -> u64 {
         self.inner.now_ms()
+    }
+
+    fn instance_seed(&mut self) -> u64 {
+        self.inner.instance_seed()
     }
 
     fn log(&mut self, text: &str) {
@@ -172,4 +176,50 @@ fn a_reset_replaces_the_refused_saved_state_so_the_next_boot_is_not_disabled() {
     let status = say(&mut host, "ctl status");
     assert!(!status.contains("disabled"), "{status}");
     assert_eq!(say(&mut host, "get"), "ok 0 schema 1");
+}
+
+/// A restore imports the state with the storage in view, after a reboot and
+/// after a host restart alike: a migration that reads storage must see it.
+#[test]
+fn a_restored_version_sees_the_stored_keys() {
+    let before = kernel(&[V1]);
+    let mut first = host(&before);
+    call(&mut first, "kadd");
+    call(&mut first, "kadd");
+    // A host restart: the kernel's ledger, STEADY.
+    let mut again = host_with(&before, 11, SETTINGS);
+    assert_eq!(call(&mut again, "viewed"), "ok viewed 2");
+    // A reboot: an empty kernel, and the disk's record.
+    let after = kernel(&[V1]);
+    let mut host = boot(&after, Some(saved_of(&before)));
+    assert_eq!(say(&mut host, "viewed"), "ok viewed 2");
+}
+
+/// A saved state that does not fit with its storage once restored is not
+/// started fresh over the same storage either, since init's state does not
+/// fit with it: the version fails to start, rather than the kernel refusing
+/// its RESTORED and ending the host at every start.
+#[test]
+fn a_fresh_start_that_would_not_fit_with_the_saved_storage_fails_to_start() {
+    let padded = Spec {
+        // 65,535 bytes alone; with the one stored key, 5 more.
+        bug: Bug::Pad(65_530),
+        ..Spec::new("1", 1)
+    };
+    let k = kernel(&[padded]);
+    let storage = [(String::from("k"), alloc::vec![1])].into_iter().collect();
+    let record = Record {
+        generation: 1,
+        schema: 1,
+        checkpoint: crate::state::join(&[0x82, 0x01, 0x05], &storage).unwrap(),
+    };
+    let env = WithDisk {
+        inner: k.env(20, Box::new(fake::load)),
+        disk: Rc::new(RefCell::new(Some(record))),
+    };
+    let Err(exit) = Host::start(env, "counter", Settings::parse(SETTINGS).unwrap()) else {
+        panic!("the version started");
+    };
+    assert_eq!(exit.code, EXIT_NO_VERSION, "{}", exit.why);
+    assert!(exit.why.contains("over 64 KiB"), "{}", exit.why);
 }

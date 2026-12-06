@@ -1,6 +1,7 @@
 //! A call's arguments, checked against its row and written as Rhai literals.
 
 use super::Arguments;
+use agentabi::consent::ITEM;
 use agentabi::{Action, ArgType};
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -63,6 +64,20 @@ pub(super) fn literal(ty: &ArgType, value: &Value) -> Option<(String, String)> {
             Some((s.clone(), quote(s)?))
         }
         (ArgType::Path | ArgType::Host, Value::String(s)) => Some((s.clone(), quote(s)?)),
+        // A list, as the decoder writes one: each item checked as its own
+        // type. Consent reads the items joined by `consent::ITEM`, a control
+        // character `quote` refuses in any item, and checks each on its own;
+        // the call takes a Rhai array of their literals.
+        (ArgType::List(inner, max), Value::Array(items)) if items.len() <= usize::from(*max) => {
+            let (texts, rhai): (Vec<String>, Vec<String>) = items
+                .iter()
+                .map(|item| literal(inner, item))
+                .collect::<Option<Vec<_>>>()?
+                .into_iter()
+                .unzip();
+            let text = texts.join(ITEM.encode_utf8(&mut [0; 4]));
+            Some((text, format!("[{}]", rhai.join(", "))))
+        }
         _ => None,
     }
 }
@@ -83,5 +98,51 @@ pub(crate) fn read_from(source: &str) -> String {
         "dns" => String::from("a name lookup"),
         agentabi::consent::consent_grant::SYSTEM => String::from("the system's own state"),
         app => format!("what {} answered", crate::apps::title(app)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(json: &str) -> Call {
+        llmproto::act::parse(json).unwrap()
+    }
+
+    fn query() -> &'static Action {
+        agentabi::find(&agentabi::ROWS, "query").unwrap()
+    }
+
+    #[test]
+    fn a_list_is_its_items_each_checked_as_their_type() {
+        let asked = call(
+            r#"{"name":"query","arguments":{"data":"I love it","question":"is it positive?","answers":["yes","no"]}}"#,
+        );
+        let args = arguments(query(), &asked).unwrap();
+        assert_eq!(
+            args.rhai,
+            ["\"I love it\"", "\"is it positive?\"", "[\"yes\", \"no\"]"]
+        );
+        assert_eq!(args.values[2], ("answers", alloc::format!("yes{ITEM}no")));
+    }
+
+    #[test]
+    fn a_list_too_long_or_with_an_item_its_type_refuses_is_not_valid() {
+        let with = |answers: Value| {
+            let asked = serde_json::json!({"name": "query", "arguments": {
+                "data": "d", "question": "q", "answers": answers}});
+            arguments(query(), &call(&asked.to_string())).map(|args| args.rhai[2].clone())
+        };
+        assert_eq!(with(serde_json::json!([])), Ok(String::from("[]")));
+        let nine: Vec<String> = (0..9).map(|n| format!("w{n}")).collect();
+        for bad in [
+            serde_json::json!(nine),
+            serde_json::json!([1, 2]),
+            serde_json::json!(["x".repeat(33)]),
+            serde_json::json!(["a\u{7}"]),
+            serde_json::json!("yes"),
+        ] {
+            assert!(with(bad.clone()).is_err(), "{bad}");
+        }
     }
 }

@@ -286,10 +286,13 @@ impl Shell {
             let host = Rc::clone(&self.host);
             call = match host.act_serving(&again, &mut |waiting| self.serve_waiting(waiting)) {
                 Ok(next) => {
-                    self.host.audit(&format!(
-                        "request {id}: then the model called {}",
-                        next.text()
-                    ));
+                    // A memory row's arguments may hold a memory's words.
+                    let called = match crate::memrows::scrubbed(&next.name) {
+                        Some(row) => String::from(row),
+                        None => next.text(),
+                    };
+                    self.host
+                        .audit(&format!("request {id}: then the model called {called}"));
                     next
                 }
                 Err(error @ (ActError::Local(_) | ActError::CutOff | ActError::NotACall)) => {

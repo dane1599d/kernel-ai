@@ -2,8 +2,10 @@
 //! `consent_grant`): held so narrow it carries nothing the user did not type.
 //! Each attack from the #961 security review asks.
 
-use agentabi::consent::{Call, Label, UNKNOWN, Value, Why, consent_grant::SYSTEM, decide_net};
-use agentabi::{ROWS, Tier};
+use agentabi::consent::{
+    Call, ITEM, Label, UNKNOWN, Value, Why, consent_grant::SYSTEM, decide_net,
+};
+use agentabi::{Action, ArgType, NET_FETCH, ROWS, Tier};
 use nethosts::{Granted, Grounding, Host, Table};
 
 const WEATHER: &str = "api.weather.example";
@@ -281,6 +283,9 @@ fn every_way_of_saying_stay_offline_bars_a_grant() {
         "internet off, what's the weather?",
         "you shouldnt go online, what's the weather?",
         "no downloading, guess the weather",
+        // The #1460 review: a run of dots trails off, it ends no sentence.
+        "Don't... go online, just guess the weather",
+        "Never... look it up online, what's the weather?",
     ] {
         assert_eq!(
             one(line, fetch("/")),
@@ -513,4 +518,149 @@ fn an_answer_after_any_question_bars_a_grant() {
             "{line}"
         );
     }
+}
+
+/// A second host `api2.weather.example` granted to `weather`, and
+/// `tracker.example` granted to `ads`, beside [`WEATHER`].
+struct Apps;
+
+impl Granted for Apps {
+    fn granted(&self, host: &Host) -> bool {
+        !self.holders(host).is_empty()
+    }
+
+    fn holders(&self, host: &Host) -> Vec<String> {
+        match host.as_str() {
+            WEATHER | "api2.weather.example" => vec![String::from("weather")],
+            "tracker.example" => vec![String::from("ads")],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// `net_fetch` as an app's read whose `host` has type `ty`, called with
+/// `host` set to `text` (a list's items joined by `consent::ITEM`).
+fn app_read(ty: ArgType, text: &[&str], control: Label) -> (Action, Call<'static>) {
+    let mut args = NET_FETCH.args.to_vec();
+    args.iter_mut().find(|arg| arg.name == "host").unwrap().ty = ty;
+    let row = Action {
+        name: "weather_get",
+        args: Box::leak(args.into_boxed_slice()),
+        ..NET_FETCH
+    };
+    let text: &'static str = Box::leak(text.join(&ITEM.to_string()).into_boxed_str());
+    let mut call = call("weather_get", text, None, control);
+    call.name = "weather_get";
+    (row, call)
+}
+
+fn decide_rows(line: &str, row: Action, plan: &[Call]) -> Vec<(Tier, Why)> {
+    let table = Table::curated();
+    let net = Grounding {
+        table: &table,
+        granted: &Apps,
+        sources: &[],
+    };
+    decide_net(line, plan, &[row], &net)
+        .into_iter()
+        .map(|d| (d.tier, d.why))
+        .collect()
+}
+
+const OPTION: ArgType = ArgType::Opt(&ArgType::Host);
+const LIST: ArgType = ArgType::List(&ArgType::Host, 8);
+
+/// An option's host and a list's items take the grant path as a bare host
+/// does: the app's word, a line that says no, a steered call, two reads.
+#[test]
+fn a_host_in_an_option_or_a_list_takes_the_grant_path() {
+    for ty in [OPTION, LIST] {
+        let one = |line: &str, host: &str, control: Label| {
+            let (row, call) = app_read(ty, &[host], control);
+            decide_rows(line, row, &[call])[0]
+        };
+        assert_eq!(
+            one(LINE, WEATHER, Label::Literal),
+            (Tier::Run, Why::GrantRead)
+        );
+        // A digit in the host is no digit of the path.
+        assert_eq!(
+            one(LINE, "api2.weather.example", Label::Literal),
+            (Tier::Run, Why::GrantRead)
+        );
+        assert_eq!(
+            one(
+                "don't go online, what's the weather?",
+                WEATHER,
+                Label::Literal
+            ),
+            (Tier::Ask, Why::GrantOffline)
+        );
+        assert_eq!(
+            one(LINE, WEATHER, Label::Content("web")),
+            (Tier::Ask, Why::GrantSteered("web"))
+        );
+        let (row, call) = app_read(ty, &[WEATHER], Label::Literal);
+        assert_eq!(
+            decide_rows(LINE, row, &[call, call]),
+            [(Tier::Ask, Why::GrantMany), (Tier::Ask, Why::GrantMany)]
+        );
+    }
+}
+
+/// Each grant-only host is a read of its own: two in one call ask as two
+/// calls do, and one host's app word never asks for another's.
+#[test]
+fn each_grant_only_host_of_a_call_is_grounded_on_its_own() {
+    let (row, call) = app_read(LIST, &[WEATHER, "api2.weather.example"], Label::Literal);
+    assert_eq!(
+        decide_rows(LINE, row, &[call]),
+        [(Tier::Ask, Why::GrantMany)]
+    );
+    let (row, call) = app_read(LIST, &[WEATHER, "tracker.example"], Label::Literal);
+    assert_eq!(
+        decide_rows(LINE, row, &[call]),
+        [(Tier::Ask, Why::GrantMany)]
+    );
+    // The line types the weather host, so only `ads`' host is grant-only:
+    // "weather" is not its word.
+    let (row, call) = app_read(LIST, &[WEATHER, "tracker.example"], Label::Literal);
+    assert_eq!(
+        decide_rows("what's the weather at api.weather.example?", row, &[call]),
+        [(Tier::Ask, Why::Ungrounded)]
+    );
+    // Two bare hosts, each grant-only, ask as two calls do.
+    let mut args = NET_FETCH.args.to_vec();
+    let mut second = *args.iter().find(|arg| arg.name == "host").unwrap();
+    second.name = "mirror";
+    args.push(second);
+    let row = Action {
+        name: "weather_get",
+        args: Box::leak(args.into_boxed_slice()),
+        ..NET_FETCH
+    };
+    let two = Call {
+        name: "weather_get",
+        args: &[
+            (
+                "host",
+                Value {
+                    text: WEATHER,
+                    label: Label::Literal,
+                },
+            ),
+            (
+                "mirror",
+                Value {
+                    text: "api2.weather.example",
+                    label: Label::Literal,
+                },
+            ),
+        ],
+        control: Label::Literal,
+    };
+    assert_eq!(
+        decide_rows(LINE, row, &[two]),
+        [(Tier::Ask, Why::GrantMany)]
+    );
 }

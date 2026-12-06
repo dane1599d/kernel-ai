@@ -23,7 +23,7 @@ plan; the figures come from the `wasmtime-nostd` boot case's log (KVM).
 - `user/src/bin/wasmtimespike.rs` and its `platform.rs`: the ring-3 program, with
   the glue Wasmtime's `custom` platform asks of an embedder: page size, mmap,
   remap, munmap, mprotect and two TLS slots. Memory is MEM_RESERVE plus
-  MEM_COMMIT; `mprotect` with EXEC calls the throwaway **MEM_EXEC** (167).
+  MEM_COMMIT; `mprotect` with EXEC calls the throwaway **MEM_EXEC** (168; it was 167 until main gave 167 to PROC_NAME).
 - Kernel: `MEM_EXEC` (`kernel/src/process/mem.rs`, `memory/user.rs`): makes the
   committed owned pages of a range read-execute (not writable). Throwaway, no
   capability check beyond the caller's own address space, never to be merged as is.

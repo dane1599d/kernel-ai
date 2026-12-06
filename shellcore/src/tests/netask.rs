@@ -211,6 +211,62 @@ fn always_lasts_a_restart_and_allow_does_not() {
     ));
 }
 
+/// bug-hunt-6 H6-17: a grant's `made=` is the wall clock, not the boot-relative
+/// `now_ns`, and 1970-01-01 where the firmware gave no date.
+#[test]
+fn a_saved_grant_is_stamped_with_the_wall_clock_not_the_boot_clock() {
+    for (wall, made) in [
+        (Some(1_794_637_800), "2026-11-14T06:30:00Z"),
+        (None, "1970-01-01T00:00:00Z"),
+    ] {
+        let host = FakeHost::new();
+        host.wall_clock.set(wall);
+        host.clock.set(312_000_000_000);
+        let mut shell = shell(&host);
+        assert_eq!(
+            shell.net_connect("weather", "maps.weather.example", CEILING),
+            NetConnect::Asked
+        );
+        let menu = card(&mut shell);
+        let once = host.mint(menu.id, menu.call());
+        let always = shell.eval_console(&format!("answer {} always-target once={once}", menu.id));
+        assert!(always.text.contains("(always)"), "{always:?}");
+        let disk = host.net_disk.borrow().clone().unwrap();
+        assert!(disk.contains(&format!("made={made}")), "{disk}");
+    }
+}
+
+/// bug-hunt-3 H3-24: the log read back after a restart has `_` for the
+/// spaces of `weather's network to …`; `undo` of an Always still takes the
+/// grant back, as its reply promised.
+#[test]
+fn undo_takes_an_always_grant_back_after_a_restart() {
+    let host = FakeHost::new();
+    let mut shell = shell(&host);
+    let maps = "maps.weather.example";
+    assert_eq!(
+        shell.net_connect("weather", maps, CEILING),
+        NetConnect::Asked
+    );
+    let menu = card(&mut shell);
+    let once = host.mint(menu.id, menu.call());
+    let always = shell.eval_console(&format!("answer {} always-target once={once}", menu.id));
+    assert!(always.text.contains("(always)"), "{always:?}");
+    let mut again = super::shell(&host);
+    let undone = again.eval("undo");
+    assert!(
+        undone.ok
+            && undone
+                .text
+                .contains("weather may not connect to maps.weather.example"),
+        "{undone:?}"
+    );
+    assert_eq!(
+        again.net_connect("weather", maps, CEILING),
+        NetConnect::Asked
+    );
+}
+
 #[test]
 fn settings_lists_and_revokes_and_undo_puts_it_back() {
     let host = FakeHost::new();
@@ -234,6 +290,87 @@ fn settings_lists_and_revokes_and_undo_puts_it_back() {
         shell.settings(SETTINGS_APP, "net", false).unwrap(),
         "#1 weather api.weather.example session"
     );
+}
+
+/// bug-hunt-3 H3-21: a `c>` entry takes in only its own calls' log entries.
+/// A Settings revoke served while it ran or waited stays an entry of its own:
+/// neither the entry's failure nor an `undo` of the entry gives it back.
+#[test]
+fn a_c_entry_never_takes_in_a_revoke_logged_while_it_ran() {
+    let rr = r#"{"name":"set_policy","arguments":{"name":"round-robin"}}"#;
+    let rr = llmproto::act::parse(rr).unwrap();
+    for ok in [false, true] {
+        let host = FakeHost::new();
+        let mut shell = shell(&host);
+        assert!(answered(&host, &mut shell, "allow").ok);
+        shell.entry_begin("set_policy(\"round-robin\");");
+        shell.entry_call(&rr);
+        assert_eq!(host.policy.get(), Some(policy::ROUND_ROBIN));
+        // A click the main loop serves before the entry ends.
+        assert!(shell.settings(SETTINGS_APP, "net-revoke 1", true).is_ok());
+        let logged = shell.entry_end(ok);
+        if ok {
+            let id = logged.expect("the entry changed the policy");
+            assert_eq!(shell.log.get(id).unwrap().changes.len(), 1);
+            assert!(shell.eval("undo").ok);
+        }
+        assert_eq!(host.policy.get(), Some(policy::INTERACTIVE), "ok={ok}");
+        let listed = shell.settings(SETTINGS_APP, "net", false).unwrap();
+        assert_eq!(listed, "", "ok={ok}");
+        assert_eq!(connect(&mut shell), NetConnect::Asked, "ok={ok}");
+    }
+}
+
+/// #1370's review: the same for a revoke served while the entry waits on an
+/// ask, its calls so far standing in the log as one entry. The gather after
+/// the answer takes back the stand-in and the answered call, never the
+/// revoke logged between them.
+#[test]
+fn a_c_entry_never_takes_in_a_revoke_logged_while_it_waited_on_an_ask() {
+    let parse = |json: &str| llmproto::act::parse(json).unwrap();
+    let rr = parse(r#"{"name":"set_policy","arguments":{"name":"round-robin"}}"#);
+    let read = parse(r#"{"name":"fs_read","arguments":{"path":"plan.txt"}}"#);
+    let create = parse(r#"{"name":"fs_create","arguments":{"path":"a.txt","text":"one"}}"#);
+    for ok in [false, true] {
+        let host = FakeHost::new();
+        host.files
+            .borrow_mut()
+            .insert("plan.txt".into(), "make a.txt".into());
+        let mut shell = shell(&host);
+        assert!(answered(&host, &mut shell, "allow").ok);
+        shell.entry_begin(
+            "set_policy(\"round-robin\"); fs_read(\"plan.txt\", buf, 64); fs_create(\"a.txt\", \"one\");",
+        );
+        shell.entry_call(&rr);
+        shell.entry_call(&read);
+        // After content the create asks, and the calls so far stand in.
+        let made = shell.entry_call(&create);
+        let asked = made.reply.confirm.expect("a change after content asks");
+        assert!(
+            shell
+                .log
+                .entries()
+                .any(|e| e.consent == "c-entry" && e.live()),
+            "the stand-in is in the log"
+        );
+        // A click the main loop serves while the entry waits.
+        assert!(shell.settings(SETTINGS_APP, "net-revoke 1", true).is_ok());
+        let once = host.mint(asked, "fs_create(\"a.txt\", \"one\")");
+        let allowed = shell.eval(&format!("answer {asked} allow once={once}"));
+        assert!(allowed.ok, "{allowed:?}");
+        assert_eq!(host.files.borrow().len(), 2, "a.txt was made");
+        let logged = shell.entry_end(ok);
+        if ok {
+            let id = logged.expect("the entry changed things");
+            assert_eq!(shell.log.get(id).unwrap().changes.len(), 2);
+            assert!(shell.eval("undo").ok);
+        }
+        assert_eq!(host.policy.get(), Some(policy::INTERACTIVE), "ok={ok}");
+        assert_eq!(host.files.borrow().len(), 1, "ok={ok}");
+        let listed = shell.settings(SETTINGS_APP, "net", false).unwrap();
+        assert_eq!(listed, "", "ok={ok}");
+        assert_eq!(connect(&mut shell), NetConnect::Asked, "ok={ok}");
+    }
 }
 
 #[test]
@@ -566,4 +703,51 @@ fn a_put_back_picks_the_kept_grant_by_its_app_and_host_not_its_id_alone() {
         ("maps", TILES)
     );
     assert_eq!(shell.net_connect("maps", TILES, MAPS), NetConnect::Asked);
+}
+
+/// Settings' `net` reads a page at a time: past what one answer holds, the
+/// reply was an error, and the page said no app may reach a host.
+#[test]
+fn settings_net_pages_every_grant_within_one_answer() {
+    let host = FakeHost::new();
+    let mut shell = shell(&host);
+    for i in 0..120 {
+        allowed(
+            &host,
+            &mut shell,
+            "weather",
+            &format!("h{i}.weather.example"),
+            CEILING,
+        );
+    }
+    let mut listed = Vec::new();
+    let mut skip = 0;
+    loop {
+        let request = if skip == 0 {
+            String::from("net")
+        } else {
+            format!("net {skip}")
+        };
+        let page = shell.settings(SETTINGS_APP, &request, false).unwrap();
+        assert!(page.len() <= crate::settings::MAX_ANSWER, "{}", page.len());
+        let mut lines: Vec<&str> = page.lines().collect();
+        let more = lines.last().and_then(|l| l.strip_prefix("more "));
+        let next = more.map(|n| n.parse::<usize>().unwrap());
+        if next.is_some() {
+            lines.pop();
+        }
+        listed.extend(lines.iter().map(|l| l.to_string()));
+        match next {
+            Some(n) => {
+                assert!(n > skip, "the next page moves on");
+                skip = n;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(listed.len(), 120);
+    assert!(skip > 0, "it took more than one page");
+    assert!(listed[0].starts_with("#1 weather h0.weather.example"));
+    assert!(listed[119].contains("h119.weather.example"));
+    assert!(shell.settings(SETTINGS_APP, "net x", false).is_err());
 }

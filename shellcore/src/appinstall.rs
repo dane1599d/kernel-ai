@@ -325,6 +325,9 @@ impl Shell {
             send: None,
             power: false,
             goal: None,
+            memory: None,
+            quota: None,
+            agent: None,
         });
         Reply::menu(
             id,

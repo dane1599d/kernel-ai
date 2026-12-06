@@ -297,11 +297,31 @@ impl Host for System {
         let _ = sys::call_route(llm(), request.as_bytes(), &mut reply, MEMORY_CALL_MS);
     }
 
-    fn forget(&self) {
+    fn agent_quota(&self, command: &str) -> Result<String, String> {
+        // llm takes `quota-*` from this route alone: its badge is `kai`'s.
+        let mut reply = vec![0u8; 1024];
+        let len = sys::call_route(llm(), command.as_bytes(), &mut reply, MEMORY_CALL_MS)
+            .map_err(|error| alloc::format!("llm did not answer ({error:?})"))?;
+        let text = String::from_utf8_lossy(&reply[..len.min(reply.len())]);
+        match text.strip_prefix("ok") {
+            Some(rest) => Ok(String::from(rest.trim_start_matches([' ', '\n']))),
+            None => Err(String::from(text.strip_prefix("err ").unwrap_or(&text))),
+        }
+    }
+
+    fn forget(&self) -> Result<(), String> {
         // `new` empties llm's conversation, so it fills its slots again.
         warmth::cooled();
         let mut reply = vec![0u8; 256];
-        let _ = sys::call_route(llm(), b"new", &mut reply, MEMORY_CALL_MS);
+        let len = sys::call_route(llm(), b"new", &mut reply, MEMORY_CALL_MS)
+            .map_err(|error| alloc::format!("llm did not answer ({error:?})"))?;
+        // Lossy: the busy refusal names the app's first line, which the buffer
+        // can cut inside a character.
+        let text = String::from_utf8_lossy(&reply[..len.min(reply.len())]);
+        if text.starts_with("ok") {
+            return Ok(());
+        }
+        Err(String::from(text.strip_prefix("err ").unwrap_or(&text)))
     }
 
     /// The kernel checks the proof: the menu's ONCE, or (badge 0) a rule node
@@ -392,6 +412,17 @@ impl Host for System {
         Ok(before)
     }
 
+    fn service_health(&self) -> Result<String, String> {
+        ask_supervisor_up_to(supervise::RECORDS, kabi::MAX_MESSAGE)
+    }
+
+    fn model_status(&self) -> Result<String, String> {
+        let mut reply = vec![0u8; kabi::MAX_MESSAGE];
+        let len = sys::call_route(llm(), b"status", &mut reply, MODEL_STATUS_MS)
+            .map_err(|error| format!("llm did not answer status: {error:?}"))?;
+        Ok(String::from_utf8_lossy(&reply[..len.min(reply.len())]).into_owned())
+    }
+
     fn services(&self) -> Result<Vec<Service>, String> {
         let text = ask_supervisor(supervise::SERVICES)?;
         let listed = supervise::parse_listing(&text)
@@ -431,10 +462,14 @@ impl Host for System {
             // Lost earlier in the line: this log would name its number,
             // which this very write would commit as.
             self.files.land()?;
-            return self
+            // Its own commit takes a number from the counter the files' share: one
+            // that was a Commit with no answer, dropped, is this one's now.
+            let wrote = self
                 .state
-                .write(files::LOG, text, self.files.next_action())
-                .map_err(LogFailed::Failed);
+                .write_committed(files::LOG, text, self.files.next_action())
+                .map_err(LogFailed::Failed)?;
+            self.files.heard_commit(wrote);
+            return self.files.land();
         }
         // `fs` may save a held write here and drop the action, before the
         // Commit: `land` hears that too.
@@ -464,8 +499,66 @@ impl Host for System {
         }
     }
 
-    fn restart_read(&self) -> Option<String> {
-        self.state.read(files::RESTART).ok().flatten()
+    fn memprefs_read(&self) -> Result<Option<String>, String> {
+        self.state.read(files::MEMPREFS)
+    }
+
+    fn memprefs_write(&self, text: &str) -> Result<(), String> {
+        match self.files.is_open() {
+            true => self.state.write_in(files::MEMPREFS, text),
+            false => self
+                .state
+                .write(files::MEMPREFS, text, self.files.next_action()),
+        }
+    }
+
+    fn quotas_read(&self) -> Result<Option<String>, String> {
+        self.state.read(files::QUOTAS)
+    }
+
+    /// As the keep-running list is: with the line's files, if it changed any.
+    fn quotas_write(&self, text: &str) -> Result<(), String> {
+        match self.files.is_open() {
+            true => self.state.write_in(files::QUOTAS, text),
+            false => self
+                .state
+                .write(files::QUOTAS, text, self.files.next_action()),
+        }
+    }
+
+    fn agent_pkg(&self, request: &str) -> Result<Result<String, String>, String> {
+        crate::agents::ask_pkg(request)
+    }
+
+    fn agent_llm(&self, request: &str) -> Result<String, String> {
+        crate::agents::ask_llm(request)
+    }
+
+    /// With no `/system/state` handle the file is not known to be absent:
+    /// unread, so reconcile removes nothing (r238).
+    fn agents_read(&self) -> Result<Option<String>, String> {
+        if !self.state.is_given() {
+            return Err(String::from("the shell has no /system/state"));
+        }
+        self.state.read(files::AGENTS)
+    }
+
+    /// As its own action: an install writes it before it mints, outside any
+    /// line's file changes.
+    fn agents_write(&self, text: &str) -> Result<(), String> {
+        self.state
+            .write(files::AGENTS, text, self.files.next_action())
+    }
+
+    /// At start, before any line; a later refused file replaces it.
+    fn agents_set_aside(&self, text: &str) -> Result<String, String> {
+        self.state
+            .write(files::AGENTS_REFUSED, text, self.files.next_action())
+            .map(|()| String::from(files::AGENTS_REFUSED))
+    }
+
+    fn restart_read(&self) -> Result<Option<String>, String> {
+        self.state.read(files::RESTART)
     }
 
     /// As the keep-running list is: with the line's files, if it changed any.
@@ -483,8 +576,8 @@ impl Host for System {
         supervise(&supervise::keep::encode(app, on))
     }
 
-    fn appearance_read(&self) -> Option<String> {
-        self.state.read(files::APPEARANCE).ok().flatten()
+    fn appearance_read(&self) -> Result<Option<String>, String> {
+        self.state.read(files::APPEARANCE)
     }
 
     /// Saved with the line's files, as the rules are; then `desktop` paints in
@@ -520,6 +613,68 @@ impl Host for System {
                 .state
                 .write(files::RULES, text, self.files.next_action()),
         }
+    }
+
+    /// At start, before any line: under the name that keeps the same text
+    /// already, else its own action under the first free name
+    /// ([`shellcore::refused_rules_name`]).
+    fn rules_set_aside(&self, text: &str) -> Result<String, String> {
+        let at = shellcore::refused_rules_name(text, |name| self.state.read(name))
+            .ok_or_else(shellcore::refused_rules_full)?;
+        match at {
+            shellcore::SetAside::Kept(name) => Ok(name),
+            shellcore::SetAside::Free(name) => self
+                .state
+                .write(&name, text, self.files.next_action())
+                .map(|()| name),
+        }
+    }
+
+    fn refused_rules_read(&self, name: &str) -> Result<Option<(String, u64)>, String> {
+        self.state.read_kept(name)
+    }
+
+    /// As its own action: only the person's `rules refused remove`, at start
+    /// of no line's file changes, calls it.
+    fn refused_rules_trash(&self, name: &str) -> Result<u64, String> {
+        self.state.trash(name, self.files.next_action())
+    }
+
+    /// As its own action, as the trash was: `undo` of the remove.
+    fn refused_rules_untrash(&self, name: &str) -> Result<(), shellcore::FsRefused> {
+        self.state.untrash(name, self.files.next_action())
+    }
+
+    fn memory_files(&self) -> Result<Vec<(String, String)>, String> {
+        self.state.memory().files()
+    }
+
+    /// As an action of its own, all or none: any action the line left open
+    /// lands first, as `cc build`'s artifact does.
+    fn memory_change(
+        &self,
+        ops: &[shellcore::MemoryOp<'_>],
+        check: &mut dyn FnMut(&str) -> Result<(), String>,
+    ) -> Result<Vec<Option<u64>>, String> {
+        self.files.commit().map_err(|e| e.to_string())?;
+        self.state
+            .memory()
+            .change(ops, check, self.files.next_action())
+    }
+
+    fn memory_trash_list(&self) -> Result<Vec<shellcore::MemoryTrashed>, String> {
+        self.state.memory().trash_list()
+    }
+
+    /// Outside any action, as `TrashDrop` must be: while the line's is open
+    /// it waits, and the next sweep drops it.
+    fn memory_drop(&self, trash: u64) -> Result<(), String> {
+        if self.files.is_open() {
+            return Err(String::from(
+                "the line's action is open; the next sweep drops it",
+            ));
+        }
+        self.state.memory().drop_item(trash)
     }
 
     fn net_grants_read(&self) -> Result<Option<String>, String> {
@@ -566,8 +721,8 @@ impl Host for System {
         self.files.change(change)
     }
 
-    fn fs_undo(&self, txn: u64, anyway: bool) -> Result<u64, shellcore::FsRefused> {
-        self.files.undo(txn, anyway)
+    fn fs_undo(&self, txn: u64) -> Result<shellcore::FsUndone, shellcore::FsRefused> {
+        self.files.undo(txn)
     }
 
     fn run_apart(&self, request: &str) -> Option<Result<String, String>> {

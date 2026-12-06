@@ -374,8 +374,19 @@ impl Session {
     /// service: an edit makes a copy of the file to undo it, so a file that could
     /// grow without bound would too.
     fn check_room(&self, added: usize) -> Result<(), String> {
-        let now: usize = self.files.iter().map(File::byte_len).sum();
-        if now.saturating_add(added) > MAX_BUNDLE {
+        // The bundle `to_bundle` makes: the `kai-source 1` line, and per file a
+        // `file <path> <len>` line before its bytes. `open` refuses one longer
+        // than MAX_BUNDLE, and `keep` stores exactly that bundle.
+        let current = self.current;
+        let now: usize = (self.files.iter().enumerate())
+            .map(|(i, f)| {
+                let len = f.byte_len() + if i == current { added } else { 0 };
+                let digits = len.checked_ilog10().map_or(1, |d| d as usize + 1);
+                "file ".len() + f.path.len() + 1 + digits + 1 + len
+            })
+            .sum::<usize>()
+            + "kai-source 1\n".len();
+        if now > MAX_BUNDLE {
             return Err(format!("the source would pass {} KiB", MAX_BUNDLE / 1024));
         }
         Ok(())
@@ -492,6 +503,16 @@ impl Session {
         let Some(at) = byte_at(&self.current().lines[n - 1].text, col) else {
             return Err(format!("line {n} has no column {col}"));
         };
+        // The new line has the indent and an ending of its own: the head's, or
+        // the file's when the line was the last and had none.
+        let file = self.current();
+        let line = &file.lines[n - 1];
+        let ending = if line.ending == Ending::None {
+            file.ending()
+        } else {
+            line.ending
+        };
+        self.check_room(indent + ending.bytes().len())?;
         self.edit(|file| {
             let last = n == file.len();
             let mut ending = file.lines[n - 1].ending;
@@ -590,10 +611,10 @@ impl Session {
         self.touched();
     }
 
-    /// Back to the version as opened.
-    pub fn reset(&mut self) {
-        let fresh = Self::open(&self.component, &self.label, &self.original)
-            .expect("the opened bundle opens again");
-        *self = fresh;
+    /// Back to the version as opened. Why not, if that bundle no longer opens
+    /// (the session is left as it is).
+    pub fn reset(&mut self) -> Result<(), String> {
+        *self = Self::open(&self.component, &self.label, &self.original)?;
+        Ok(())
     }
 }

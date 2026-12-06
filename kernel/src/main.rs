@@ -19,8 +19,14 @@ extern crate alloc;
 
 mod act_tests;
 mod agent_desk_tests;
+mod agent_mirror_tests;
+mod agent_net_budget_tests;
+mod agent_net_fetch_tests;
+mod agent_pkg_install_tests;
+mod agent_pkg_run_tests;
 mod allow;
 mod apic;
+mod app_build_tests;
 mod app_editor_build_tests;
 mod app_editor_files_tests;
 mod app_editor_tests;
@@ -59,6 +65,7 @@ mod console;
 mod cpu;
 mod default_tests;
 mod demand_tests;
+mod desk_many_tests;
 mod desk_perf_tests;
 mod desk_profile_tests;
 mod desk_sends_tests;
@@ -68,6 +75,7 @@ mod desk_wheel_app_tests;
 mod devhost;
 mod device_tests;
 mod devices;
+mod dispatch;
 mod display;
 mod display_tests;
 mod edit_mode;
@@ -85,9 +93,12 @@ mod files_tests;
 mod founder_walk_tests;
 mod fpu;
 mod fpu_tests;
+mod fs_busy_tests;
 mod gdt;
+mod goal_tests;
 mod handle;
 mod handle_tests;
+mod hda;
 mod hpet;
 mod https_tests;
 mod i8042;
@@ -95,6 +106,7 @@ mod icount_tests;
 mod idt;
 mod input;
 mod interrupt_tests;
+mod iommu;
 mod ipc;
 mod ipc_queued_tests;
 mod ipc_rtt_tests;
@@ -102,7 +114,9 @@ mod irq;
 mod keep_tests;
 mod keyboard;
 mod keys_tests;
+mod latency_agents;
 mod latency_tests;
+mod lease_tests;
 mod lines;
 mod live_commands;
 mod live_tests;
@@ -110,10 +124,14 @@ mod llm;
 mod llm_commands;
 mod local_tests;
 mod logbook;
+mod maint_tests;
 mod manifest_tests;
 mod many_tests;
+mod mem_settings_tests;
 mod mem_tests;
 mod memory;
+mod memory_rows_tests;
+mod memory_volume_tests;
 mod metrics;
 mod model;
 mod model_fill_tests;
@@ -128,6 +146,7 @@ mod net_download_tests;
 mod net_grant_tests;
 mod net_hold_tests;
 mod net_pf_tests;
+mod net_stream_tests;
 mod net_tests;
 mod net_throughput_tests;
 mod nvme;
@@ -141,21 +160,26 @@ mod pointer;
 mod port;
 mod power;
 mod power_tests;
+mod preempt_tests;
 mod process;
 mod profile_floor_tests;
 mod profile_tests;
 mod qemu;
+mod quota_tests;
 mod saved_tests;
 mod sched_control;
 mod sched_tests;
 mod script_tests;
 mod scriptrun_tests;
+mod search_files_tests;
+mod search_tests;
 mod selftest;
 mod serial;
 mod shell_tests;
 mod shm;
 mod shm_tests;
 mod show_tests;
+mod slot_volume;
 mod slots;
 mod smp;
 mod smp_tests;
@@ -183,6 +207,7 @@ mod virtio;
 mod wait_reads_tests;
 mod wake_tests;
 mod wasmtime_nostd_tests;
+mod watchdog;
 mod workload;
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -214,6 +239,13 @@ static CMDLINE: ExecutableCmdlineRequest = ExecutableCmdlineRequest::new();
 #[unsafe(link_section = ".requests")]
 pub(crate) static MODULES: ModulesRequest = ModulesRequest::new();
 
+/// The kernel's own file: the GPT GUID of the disk it came from
+/// (`slot_volume`).
+#[used]
+#[unsafe(link_section = ".requests")]
+pub(crate) static EXECUTABLE_FILE: limine::request::ExecutableFileRequest =
+    limine::request::ExecutableFileRequest::new();
+
 #[used]
 #[unsafe(link_section = ".requests")]
 static MEMMAP: MemmapRequest = MemmapRequest::new();
@@ -226,7 +258,7 @@ static HHDM: HhdmRequest = HhdmRequest::new();
 #[unsafe(link_section = ".requests")]
 static RSDP: RsdpRequest = RsdpRequest::new();
 
-/// Application processors, in xAPIC mode (flag 0: no x2APIC).
+/// Application processors (flag 0: Limine leaves the mode; `apic` picks it).
 #[used]
 #[unsafe(link_section = ".requests")]
 static MP: MpRequest = MpRequest::new(0);
@@ -334,6 +366,10 @@ extern "C" fn boot_continue() -> ! {
     if test == SelfTest::TuneAb {
         console::status::keep_off();
     }
+    if test == SelfTest::DisplayClaim {
+        // QEMU's GOP needs no shadow; this case runs the shadow path on it.
+        display::force_shadow();
+    }
     // Not in kmain: configuring allocates, and the heap is mapped only by init_memory.
     if let Some(cmdline) = CMDLINE.response() {
         net::setup::configure(cmdline.cmdline());
@@ -357,6 +393,13 @@ extern "C" fn boot_continue() -> ! {
         Err(message) => fail(message),
     }
     log!("{}", fpu::features_line());
+    // The nesting census (P6 row 1, ADR 0006): the VMX and SVM bits this guest
+    // sees, one grep-able line; nesting-census.yml tabulates it per runner.
+    log!(
+        "nesting: vendor={} {}",
+        core::str::from_utf8(&cpufeat::vendor()).unwrap_or("?"),
+        cpufeat::Nesting::detect()
+    );
     // Before the other CPUs start: SetVirtualAddressMap runs on a borrowed PML4.
     if let Err(message) = efi::init() {
         log!("{message}; no runtime services");
@@ -372,182 +415,7 @@ extern "C" fn boot_continue() -> ! {
     model::load(cmdline());
     start_user_space(test);
 
-    match test {
-        SelfTest::PageFault => {
-            faults::trigger_page_fault();
-            fail("page fault did not trap");
-        }
-        SelfTest::DoubleFault => faults::trigger_double_fault(),
-        SelfTest::WriteProtect => {
-            let result = memory::selftest::trigger_write_protect();
-            fail(result.err().unwrap_or("write-protect test returned"));
-        }
-        SelfTest::StackOverflow => {
-            let result = memory::selftest::trigger_stack_overflow();
-            fail(result.err().unwrap_or("stack-overflow test returned"));
-        }
-        SelfTest::Timer => run_case(timer::sixty_second_check),
-        SelfTest::Keyboard => run_case(keyboard::typing_check),
-        SelfTest::Pointer => run_case(pointer::self_test),
-        SelfTest::Display => run_case(display_tests::check),
-        SelfTest::Usb => run_case(usb::self_test),
-        SelfTest::Sched => run_case(sched_tests::latency_check),
-        SelfTest::Watchdog => run_case(sched_tests::watchdog_check),
-        SelfTest::Smp => run_case(smp_tests::all_cpus_check),
-        SelfTest::Tlb => run_case(smp_tests::tlb_check),
-        SelfTest::Storm(seconds) => run_case(|| smp_tests::storm_check(seconds)),
-        SelfTest::Net => run_case(llm::self_test),
-        SelfTest::Terminal => run_case(terminal::self_test),
-        SelfTest::Shell => run_case(shell_tests::check),
-        SelfTest::CPrompt => run_case(cc_tests::check),
-        SelfTest::CBuild => run_case(cc_build_tests::check),
-        SelfTest::Scripts => run_case(script_tests::check),
-        SelfTest::Act(which) => run_case(|| act_tests::check(which)),
-        SelfTest::Live => run_case(live_tests::check),
-        SelfTest::Edit => run_case(edit_tests::check),
-        SelfTest::Manifest => run_case(manifest_tests::check),
-        SelfTest::ManifestGood => run_case(manifest_tests::check_good),
-        SelfTest::Blk => run_case(|| blk_tests::check(cmdline())),
-        SelfTest::BlkWrite => run_case(|| blk_tests::check_write(cmdline())),
-        SelfTest::BlkFlush => run_case(|| blkflush_tests::check(cmdline())),
-        SelfTest::Part => run_case(part_tests::check),
-        SelfTest::ModelStore { bad } => run_case(|| model_tests::store(cmdline(), bad)),
-        SelfTest::Files { .. } => run_case(|| files_tests::check(cmdline())),
-        SelfTest::AppSaved { reread } => run_case(|| saved_tests::check(reread)),
-        SelfTest::FilesRestart => run_case(files_tests::restart),
-        SelfTest::FilesDeadClient => run_case(files_tests::dead_client),
-        SelfTest::FilesActions => run_case(files_tests::actions),
-        SelfTest::FilesChurn { boot, last } => run_case(|| files_tests::churn(boot, last)),
-        SelfTest::PkgStore(step) => run_case(|| pkg_tests::check(step)),
-        SelfTest::Model => run_case(|| model_tests::check(cmdline())),
-        SelfTest::LocalAsk => run_case(|| local_tests::check(cmdline())),
-        SelfTest::LocalScript => run_case(|| local_tests::check_script(cmdline())),
-        SelfTest::Latency => run_case(latency_tests::check),
-        SelfTest::ProcStop => run_case(stop_tests::check),
-        SelfTest::ProcUsage => run_case(usage_tests::check),
-        SelfTest::Shm => run_case(shm_tests::check),
-        SelfTest::Mem => run_case(mem_tests::check),
-        SelfTest::Profile => run_case(profile_tests::check),
-        SelfTest::ManyProcesses => run_case(many_tests::check),
-        SelfTest::DisplayClaim => run_case(claim_tests::check),
-        SelfTest::DeskWindows => run_case(desk_tests::check),
-        SelfTest::DeskRestart => run_case(desk_tests::restart),
-        SelfTest::DeskAsk => run_case(ask_tests::check),
-        SelfTest::AppSuspend => run_case(suspend_tests::check),
-        SelfTest::EventWake => run_case(wake_tests::check),
-        SelfTest::AppOnDemand => run_case(demand_tests::check),
-        SelfTest::DeskBoot => run_case(desk_tests::boot_check),
-        SelfTest::DeskPanel => run_case(desk_tests::panel_check),
-        SelfTest::DeskWheel => run_case(desk_tests::wheel_check),
-        SelfTest::DeskPanelShell => run_case(desk_tests::panel_shell_check),
-        SelfTest::DeskCardWake => run_case(card_wake_tests::check),
-        SelfTest::DeskCatalog => run_case(catalog_tests::check),
-        SelfTest::UiWindow => run_case(ui_tests::check),
-        SelfTest::DeskWheelApp => run_case(desk_wheel_app_tests::check),
-        SelfTest::UiWindowShow => run_case(show_tests::check),
-        SelfTest::AppEditor => run_case(app_editor_tests::check),
-        SelfTest::AppEditorFiles => run_case(app_editor_files_tests::check),
-        SelfTest::AppEditorBuild => run_case(app_editor_build_tests::check),
-        SelfTest::UiMonitor => run_case(app_window_tests::monitor_check),
-        SelfTest::UiFiles => run_case(app_window_tests::files_check),
-        SelfTest::UiModels => run_case(app_window_tests::models_check),
-        SelfTest::UiModelsUse => run_case(models_window_tests::check),
-        SelfTest::DeskNap => run_case(nap_tests::check),
-        SelfTest::DeskNapBusy => run_case(nap_busy_tests::check),
-        SelfTest::KeepRunning { reread } => run_case(|| keep_tests::check(reread)),
-        SelfTest::DeskAppearance => run_case(appearance_tests::check),
-        SelfTest::DeskCard => run_case(card_tests::check),
-        SelfTest::DeskStanding => run_case(standing_tests::check),
-        SelfTest::DeskStandingUndo => run_case(standing_tests::undo_check),
-        SelfTest::DeskStandingRefused => run_case(standing_tests::refused_check),
-        SelfTest::DeskSends => run_case(desk_sends_tests::check),
-        SelfTest::DeskPerf => run_case(desk_perf_tests::check),
-        SelfTest::DeskProfile => run_case(desk_profile_tests::check),
-        SelfTest::DeskProfileFloor => run_case(profile_floor_tests::check),
-        SelfTest::UiKeys { busy } => run_case(|| keys_tests::check(busy)),
-        SelfTest::DeskTerm => run_case(term_tests::check),
-        SelfTest::AppNotes { reread } => run_case(|| app_notes_tests::check(reread)),
-        SelfTest::DeskAgent => run_case(agent_desk_tests::agent_check),
-        SelfTest::DeskDefault => run_case(default_tests::check),
-        SelfTest::DeskNoMemory => run_case(default_tests::no_memory_check),
-        SelfTest::DeskWarming => run_case(default_tests::warming_check),
-        SelfTest::AppSettings => run_case(app_settings_tests::check),
-        SelfTest::DeskTour => run_case(desk_tour_tests::check),
-        SelfTest::FounderWalk => run_case(founder_walk_tests::check),
-        SelfTest::PaneStates => run_case(pane_states_tests::check),
-        SelfTest::DeskTakeover => run_case(agent_desk_tests::takeover_check),
-        SelfTest::DeskReopen => run_case(agent_desk_tests::reopen_check),
-        SelfTest::DeskStart => run_case(start_tests::check),
-        SelfTest::DeskStartEsc => run_case(start_tests::esc_check),
-        SelfTest::Scriptrun => run_case(scriptrun_tests::check),
-        SelfTest::Fpu => run_case(fpu_tests::fpu_check),
-        SelfTest::Probe => run_case(fpu_tests::probe_check),
-        SelfTest::WasmtimeNostd => run_case(wasmtime_nostd_tests::check),
-        SelfTest::AppBench => run_case(appbench_tests::check),
-        SelfTest::TufBench => run_case(tufbench_tests::check),
-        SelfTest::Handles => run_case(handle_tests::check),
-        SelfTest::IpcRtt => run_case(ipc_rtt_tests::check),
-        SelfTest::ShellInterrupt => run_case(interrupt_tests::check),
-        SelfTest::AsyncCall => run_case(async_tests::check),
-        SelfTest::Threads => run_case(thread_tests::check),
-        SelfTest::ThreadsKill => run_case(thread_tests::kill_check),
-        SelfTest::ThreadPin => run_case(thread_tests::pin_check),
-        SelfTest::RunawayStall => run_case(thread_tests::stall_check),
-        SelfTest::Matvec => run_case(compute_tests::matvec_check),
-        SelfTest::ComputeKeys => run_case(compute_tests::keys_check),
-        SelfTest::Bigmap => run_case(bigmap_tests::check),
-        SelfTest::IcountProbe => run_case(|| icount_tests::check(cmdline())),
-        SelfTest::Reboot => power::reboot(),
-        SelfTest::RebootMemory => run_case(power_tests::check),
-        // A fault resets the machine; with `panic=reset` even in test mode.
-        SelfTest::PanicReset => {
-            if cmdline().split_whitespace().any(|word| word == "what=fail") {
-                fail("panic-reset: a failed check, on purpose");
-            }
-            panic!("panic-reset: a panic, on purpose")
-        }
-        SelfTest::Efi => run_case(efi_tests::check),
-        SelfTest::EfiReset => efi::reset(),
-        SelfTest::PowerReboot => run_case(efi_tests::power_check),
-        SelfTest::PowerOff => run_case(efi_tests::power_off_check),
-        SelfTest::Devices => run_case(device_tests::check),
-        SelfTest::TuneRevert => run_case(tune_tests::revert_check),
-        SelfTest::TuneStall => run_case(tune_stall_tests::check),
-        SelfTest::Tune => run_case(tune_tests::shell_check),
-        SelfTest::TuneLocal => run_case(|| tune_local_tests::local_check(cmdline())),
-        SelfTest::TuneDemo => run_case(tune_local_tests::demo_check),
-        SelfTest::TuneAb => run_case(|| tune_ab_tests::check(cmdline())),
-        SelfTest::NetSetup => run_case(net_tests::setup_check),
-        SelfTest::NetFallback => run_case(net_tests::fallback_check),
-        SelfTest::NetStatic => run_case(net_tests::static_check),
-        SelfTest::NetDest => run_case(net_tests::dest_check),
-        SelfTest::NetStream => run_case(|| net_tests::stream_check(cmdline())),
-        SelfTest::NetThroughput => run_case(|| net_throughput_tests::check(cmdline())),
-        SelfTest::HttpsMock => run_case(https_tests::check),
-        SelfTest::NetDownload { again, .. } => run_case(|| net_download_tests::check(again)),
-        SelfTest::FetchService => run_case(https_tests::fetch_check),
-        SelfTest::NetGrant => run_case(net_grant_tests::check),
-        SelfTest::WaitReads => run_case(wait_reads_tests::check),
-        SelfTest::EntropyBoots => run_case(entropy_tests::check),
-        SelfTest::Slot => {
-            // A slot boot holds `updated`'s record calls until its lever has
-            // written: the guard is closed here, before the lever runs.
-            if slots::lever_done() {
-                fail("slots: a slot boot let updated at the record before its lever ran");
-            }
-            log!("slots: the record waits for this boot's lever");
-            slots::on_boot(true);
-            test_exit(ExitCode::Success)
-        }
-        // The model channel's steps restart into no slot (P4 task 10).
-        SelfTest::Update => match model_import_tests::step() {
-            Some(step) => run_case(|| model_import_tests::check(step)),
-            None => slots::update_case(),
-        },
-        SelfTest::Probation => slots::probation_case(),
-        SelfTest::None => slots::on_boot(false),
-        SelfTest::Boot => {}
-    }
+    dispatch::run(test);
 
     #[cfg(feature = "spikes")]
     if let Err(message) = spikes::run() {
@@ -589,12 +457,9 @@ fn init_devices() -> &'static acpitables::Platform {
         // First, so any later failure's reboot finds the register mapped.
         power::init(platform);
         let apic_id = apic::init_local(platform)?;
-        smp::set_boot_lapic(u32::from(apic_id));
-        let hpet = platform
-            .hpet
-            .ok_or("no HPET; a PIT fallback is not implemented yet")?;
-        hpet::init(hpet)?;
-        hpet::select_clock(cmdline());
+        smp::set_boot_lapic(apic_id);
+        hpet::init(platform)?;
+        hpet::select_clock(cmdline(), platform.virtualbox());
         if cmdline().split_whitespace().any(|word| word == "stamp=ms") {
             serial::stamp_lines(true);
             log!("serial: each line starts with [the kernel clock h the HPET], in seconds");

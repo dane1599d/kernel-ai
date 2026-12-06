@@ -1,0 +1,2 @@
+windows: [w1] settings (focused)  [w2] terminal "kai>"
+w1: [a1] tabs 0 items  text "What Kernel AI remembers"  [t2] textbox "New words"  [b3] button "Forget all"  text "2: My sister is Ana"  [b4] button "Change"  [b5] button "Forget"  text "1: I use metric units"  [b6] button "Change"  [b7] button "Forget"  [s8] switch "Kai may propose memories" = off
