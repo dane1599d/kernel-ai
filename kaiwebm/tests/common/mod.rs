@@ -223,3 +223,33 @@ pub fn sample() -> (Vec<u8>, [u64; 2]) {
     ]);
     (file(&[head, c1, c2, cue_el]), positions)
 }
+
+// ----- helpers the hostile tests share -----
+
+use kaiwebm::{Demuxer, Error, Limits};
+
+pub fn head() -> Vec<u8> {
+    [
+        info(1_000_000),
+        tracks(&[video_track(1), audio_track(2, None)]),
+    ]
+    .concat()
+}
+
+/// Open and drain; the first error, or the number of frames.
+pub fn run(bytes: &[u8]) -> Result<usize, Error> {
+    run_with(bytes, Limits::default())
+}
+
+pub fn run_with(bytes: &[u8], lim: Limits) -> Result<usize, Error> {
+    let mut d = Demuxer::with_limits(bytes, lim)?;
+    let mut n = 0;
+    while d.next_frame()?.is_some() {
+        n += 1;
+    }
+    Ok(n)
+}
+
+pub fn with_cluster(children: &[Vec<u8>]) -> Vec<u8> {
+    file(&[head(), cluster(0, children)])
+}
