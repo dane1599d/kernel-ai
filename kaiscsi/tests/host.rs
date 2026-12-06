@@ -3,10 +3,13 @@
 
 mod common;
 use common::*;
-use kaiscsi::bot::{self, Cbw, Csw, Direction, Recovery};
+use kaiscsi::bot::{self, Cbw, Csw, CswStatus, Direction, Recovery};
 use kaiscsi::cdb::{self, Cdb, Inquiry};
 use kaiscsi::sense::{Sense, key};
-use kaiscsi::{Error, disk::Disk};
+use kaiscsi::{
+    Error,
+    disk::{Disk, Protection},
+};
 
 #[test]
 fn a_cbw_for_inquiry_is_the_31_bytes_the_spec_shows() {
@@ -122,6 +125,11 @@ fn cdbs_are_the_bytes_the_specs_show() {
         cdb::read(0x1_0000_0002, 8).as_bytes(),
         [0x88, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 8, 0, 0]
     );
+    // A range that reaches LBA 2^32 is 16 bytes even when both numbers fit 10.
+    assert_eq!(cdb::read(0xFFFF_FFF0, 0x100).opcode(), 0x88);
+    assert_eq!(cdb::write(0xFFFF_FFFF, 2).opcode(), 0x8A);
+    assert_eq!(cdb::read(0xFFFF_FF00, 0x100).opcode(), 0x28);
+    assert_eq!(cdb::read(u64::MAX, 0xFFFF).opcode(), 0x88);
     assert_eq!(
         cdb::write(5, 0x1_0000).as_bytes(),
         [0x8A, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 1, 0, 0, 0, 0]
@@ -178,7 +186,7 @@ fn a_full_open_read_and_write() {
     f.not_ready = 2;
     let d = open(&mut t, &mut f).unwrap();
     assert_eq!((d.block_size(), d.blocks(), d.bytes()), (512, 64, 32768));
-    assert!(!d.write_protected() && d.inquiry().removable);
+    assert!(d.protection() == Protection::Writable && d.inquiry().removable);
     // INQUIRY, three tries at TEST UNIT READY (each failure then REQUEST SENSE),
     // READ CAPACITY(10), MODE SENSE.
     assert_eq!(f.opcodes, [0x12, 0, 3, 0, 3, 0, 0x25, 0x1A]);
@@ -187,8 +195,7 @@ fn a_full_open_read_and_write() {
     let expect = f.data[5 * 512..25 * 512].to_vec();
     let mut got = vec![];
     for c in d.plan(5, 20, 4096, false).unwrap() {
-        let r = run(&mut t, &mut f, &c.cdb(), Direction::In, c.bytes, &[]);
-        got.extend(r.unwrap().unwrap());
+        got.extend(chunk(&mut t, &mut f, &c, &[]).unwrap());
     }
     assert_eq!(got, expect);
 
@@ -197,8 +204,7 @@ fn a_full_open_read_and_write() {
     for c in d.plan(40, 17, 2048, true).unwrap() {
         let at = c.offset as usize;
         let out = &new[at..at + c.bytes as usize];
-        let r = run(&mut t, &mut f, &c.cdb(), Direction::Out, c.bytes, out);
-        assert_eq!(r.unwrap(), Ok(vec![]));
+        assert_eq!(chunk(&mut t, &mut f, &c, out), Ok(vec![]));
     }
     let sync = cdb::synchronize_cache();
     assert!(
@@ -211,14 +217,15 @@ fn a_full_open_read_and_write() {
 }
 
 #[test]
-fn a_big_disk_is_asked_the_16_byte_way_and_no_mode_sense_means_writable() {
+fn a_big_disk_is_asked_the_16_byte_way_and_no_mode_sense_means_unknown() {
     let (mut t, mut f) = (transport(), Fake::new(8));
     f.report_blocks = Some(1 << 33); // 4 TiB
     f.no_mode_sense = true;
     let d = open(&mut t, &mut f).unwrap();
     assert_eq!((d.blocks(), d.bytes()), (1 << 33, 1 << 42));
-    assert!(!d.write_protected());
-    assert_eq!(f.opcodes, [0x12, 0, 0x25, 0x9E, 0x1A, 3]);
+    assert_eq!(d.protection(), Protection::Unknown);
+    // MODE SENSE twice, page 0x3F then page 0, each failing with REQUEST SENSE.
+    assert_eq!(f.opcodes, [0x12, 0, 0x25, 0x9E, 0x1A, 3, 0x1A, 3]);
     // Up there the commands are 16 bytes.
     let c = d
         .plan((1 << 33) - 8, 8, 1 << 20, false)
@@ -233,14 +240,14 @@ fn a_write_protected_stick_is_never_written() {
     let (mut t, mut f) = (transport(), Fake::new(8));
     f.wp = true;
     let d = open(&mut t, &mut f).unwrap();
-    assert!(d.write_protected());
+    assert_eq!(d.protection(), Protection::Protected);
     assert_eq!(d.plan(0, 1, 4096, true).err(), Some(Error::WriteProtected));
     assert!(d.plan(0, 1, 4096, false).is_ok());
 }
 
 #[test]
 fn plans_split_by_the_ceiling() {
-    let d = Disk::new(inq(), 512, 100, false).unwrap();
+    let d = Disk::new(inq(), 512, 100, Protection::Writable).unwrap();
     let p = d.plan(10, 25, 4096, false).unwrap();
     assert_eq!(p.chunks_left(), 4);
     let v: Vec<_> = p.map(|c| (c.lba, c.blocks, c.offset, c.bytes)).collect();
@@ -318,4 +325,88 @@ fn a_good_command_after_recovery_clears_the_count() {
         rounds += 1;
     }
     assert!(!t.is_refused());
+}
+
+fn csw_for(cbw: &[u8; 31], residue: u32, status: u8) -> [u8; 13] {
+    let tag = Cbw::decode(cbw).unwrap().tag;
+    Csw {
+        tag,
+        residue,
+        status,
+    }
+    .encode()
+}
+
+#[test]
+fn a_padded_read_and_a_drained_failed_write_are_legal_answers() {
+    // Data-In: INQUIRY for 36 sends all 36 but says only 23 are real.
+    let mut t = transport();
+    let cbw = t.begin(0, &cdb::inquiry(36), Direction::In, 36).unwrap();
+    let c = t.complete(36, &csw_for(&cbw, 13, 0)).unwrap();
+    assert_eq!(
+        (c.status, c.residue, c.relevant),
+        (CswStatus::Passed, 13, 23)
+    );
+    assert_eq!(
+        Inquiry::parse(&inquiry_bytes(0, 0)[..c.relevant as usize]),
+        Err(Error::ShortData(23))
+    );
+    // A short answer that says so: 20 of 36 moved, residue 16.
+    let cbw = t.begin(0, &cdb::inquiry(36), Direction::In, 36).unwrap();
+    assert_eq!(t.complete(20, &csw_for(&cbw, 16, 0)).unwrap().relevant, 20);
+    // A device claiming a residue of 0 but sending less: only what came counts.
+    let cbw = t.begin(0, &cdb::inquiry(36), Direction::In, 36).unwrap();
+    assert_eq!(t.complete(10, &csw_for(&cbw, 0, 0)).unwrap().relevant, 10);
+    // Data-Out: a write-protected stick drains all 4096 bytes, then fails the
+    // command with the whole length as residue: a clean CHECK CONDITION.
+    let cbw = t.begin(0, &cdb::write(0, 8), Direction::Out, 4096).unwrap();
+    let c = t.complete(4096, &csw_for(&cbw, 4096, 1)).unwrap();
+    assert_eq!((c.status, c.relevant), (CswStatus::Failed, 0));
+    assert!(t.is_idle() && t.recovery().is_none());
+    // A write that took 2048 of 4096 and said so.
+    let cbw = t.begin(0, &cdb::write(0, 8), Direction::Out, 4096).unwrap();
+    assert_eq!(
+        t.complete(4096, &csw_for(&cbw, 2048, 0)).unwrap().relevant,
+        2048
+    );
+}
+
+#[test]
+fn a_short_good_transfer_is_a_short_transfer() {
+    let (mut t, mut f) = (transport(), Fake::new(16));
+    let d = open(&mut t, &mut f).unwrap();
+    let c = d.plan(0, 8, 4096, false).unwrap().next().unwrap();
+    // The device answers 512 of 4096 bytes with a good status and no residue.
+    let cbw = t.begin(0, &c.cdb(), Direction::In, c.bytes).unwrap();
+    let done = t.complete(512, &csw_for(&cbw, 0, 0)).unwrap();
+    assert_eq!(done.require(c.bytes), Err(Error::ShortTransfer));
+    // The same with the residue telling the truth.
+    let cbw = t.begin(0, &c.cdb(), Direction::In, c.bytes).unwrap();
+    let done = t.complete(512, &csw_for(&cbw, 3584, 0)).unwrap();
+    assert_eq!(done.require(c.bytes), Err(Error::ShortTransfer));
+    // Whole, and a failed status (which has its own sense), are not.
+    let cbw = t.begin(0, &c.cdb(), Direction::In, c.bytes).unwrap();
+    assert_eq!(
+        t.complete(4096, &csw_for(&cbw, 0, 0))
+            .unwrap()
+            .require(c.bytes),
+        Ok(())
+    );
+    let cbw = t.begin(0, &c.cdb(), Direction::In, c.bytes).unwrap();
+    assert_eq!(
+        t.complete(0, &csw_for(&cbw, 4096, 1))
+            .unwrap()
+            .require(c.bytes),
+        Ok(())
+    );
+}
+
+#[test]
+fn write_protect_is_asked_for_page_0_when_page_3f_is_refused() {
+    let (mut t, mut f) = (transport(), Fake::new(8));
+    f.mode_page0_only = true;
+    f.wp = true;
+    let d = open(&mut t, &mut f).unwrap();
+    assert_eq!(d.protection(), Protection::Protected);
+    assert_eq!(f.opcodes, [0x12, 0, 0x25, 0x1A, 3, 0x1A]);
 }

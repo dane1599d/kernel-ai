@@ -2,9 +2,9 @@
 #![allow(dead_code)]
 
 use kaiscsi::Error;
-use kaiscsi::bot::{Cbw, Csw, CswStatus, Direction, Transport};
+use kaiscsi::bot::{Cbw, Completion, Csw, CswStatus, Direction, Transport};
 use kaiscsi::cdb::{self, Cdb, Inquiry, op};
-use kaiscsi::disk::Disk;
+use kaiscsi::disk::{Chunk, Disk};
 use kaiscsi::open::{Limits, Open, Outcome};
 use kaiscsi::sense::Sense;
 
@@ -41,6 +41,8 @@ pub struct Fake {
     pub not_ready: u32,
     pub always_attention: bool,
     pub no_mode_sense: bool,
+    /// MODE SENSE refuses page 0x3F but answers page 0.
+    pub mode_page0_only: bool,
     pub report_blocks: Option<u64>,
     pub report_block_size: Option<u32>,
     pub inquiry: Vec<u8>,
@@ -59,6 +61,7 @@ impl Fake {
             not_ready: 0,
             always_attention: false,
             no_mode_sense: false,
+            mode_page0_only: false,
             report_blocks: None,
             report_block_size: None,
             inquiry: inquiry_bytes(0, 0),
@@ -108,6 +111,7 @@ impl Fake {
                 Some(v)
             }
             op::MODE_SENSE_6 if self.no_mode_sense => self.fail(5, 0x24, 0),
+            op::MODE_SENSE_6 if self.mode_page0_only && b[2] == 0x3F => self.fail(5, 0x24, 0),
             op::MODE_SENSE_6 => Some(vec![3, 0, if self.wp { 0x80 } else { 0 }, 0]),
             op::SYNCHRONIZE_CACHE_10 => {
                 self.syncs += 1;
@@ -166,7 +170,7 @@ pub fn exec(
     dir: Direction,
     len: u32,
     out: &[u8],
-) -> Result<(CswStatus, Vec<u8>), Error> {
+) -> Result<(Completion, Vec<u8>), Error> {
     let cbw = t.begin(0, cdb, dir, len)?;
     let (data, csw) = f.serve(&cbw, out);
     let moved = if dir == Direction::Out {
@@ -174,8 +178,10 @@ pub fn exec(
     } else {
         data.len()
     };
-    let (status, _) = t.complete(moved as u32, &csw)?;
-    Ok((status, data))
+    let c = t.complete(moved as u32, &csw)?;
+    // Only the relevant part of what came in counts.
+    let data = data[..(c.relevant as usize).min(data.len())].to_vec();
+    Ok((c, data))
 }
 
 /// A command with REQUEST SENSE after a failed status.
@@ -188,8 +194,8 @@ pub fn run(
     out: &[u8],
 ) -> Result<Result<Vec<u8>, Sense>, Error> {
     match exec(t, f, cdb, dir, len, out)? {
-        (CswStatus::Passed, d) => Ok(Ok(d)),
-        (CswStatus::Failed, _) => {
+        (c, d) if c.status == CswStatus::Passed => Ok(Ok(d)),
+        _ => {
             let (_, s) = exec(t, f, &cdb::request_sense(96), Direction::In, 96, &[])?;
             Ok(Err(Sense::parse(&s)?))
         }
@@ -222,4 +228,16 @@ pub fn inq() -> Inquiry {
 
 pub fn transport() -> Transport {
     Transport::new(Default::default())
+}
+
+/// One chunk of a transfer, which must move all its bytes; the data in.
+pub fn chunk(t: &mut Transport, f: &mut Fake, c: &Chunk, out: &[u8]) -> Result<Vec<u8>, Error> {
+    let dir = if c.write {
+        Direction::Out
+    } else {
+        Direction::In
+    };
+    let (done, data) = exec(t, f, &c.cdb(), dir, c.bytes, out)?;
+    done.require(c.bytes)?;
+    Ok(data)
 }

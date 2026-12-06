@@ -3,12 +3,12 @@
 
 mod common;
 use common::*;
+use kaiscsi::Error;
 use kaiscsi::bot::{Cbw, Csw, Direction, Limits, Recovery, Transport};
 use kaiscsi::cdb::{self, Cdb, Inquiry};
-use kaiscsi::disk::Disk;
+use kaiscsi::disk::{Disk, Protection};
 use kaiscsi::open::{Limits as OpenLimits, Open, Outcome};
 use kaiscsi::sense::{MAX_SENSE, Sense, key};
-use kaiscsi::{Error, disk};
 
 /// A transport with one command in flight; its tag.
 fn in_flight(len: u32) -> (Transport, u32) {
@@ -99,11 +99,6 @@ fn a_lying_csw_sends_the_transport_to_reset_recovery() {
             Box::new(|t| (513, csw(t, 0, 0))),
             Error::Overrun,
         ),
-        (
-            "moved and residue past it",
-            Box::new(|t| (300, csw(t, 300, 0))),
-            Error::Overrun,
-        ),
     ];
     for (what, make, want) in cases {
         let (mut t, tag) = in_flight(512);
@@ -144,7 +139,10 @@ fn a_csw_for_a_command_never_sent_is_refused() {
 fn a_short_answer_with_the_residue_to_match_is_not_a_lie() {
     // 36 of 512 asked for, residue saying so: a normal short answer.
     let (mut t, tag) = in_flight(512);
-    assert_eq!(t.complete(36, &csw(tag, 476, 0)).map(|r| r.1), Ok(476));
+    assert_eq!(
+        t.complete(36, &csw(tag, 476, 0)).map(|r| r.residue),
+        Ok(476)
+    );
     // A failed status with residue the whole request: a normal CHECK CONDITION.
     let (mut t, tag) = in_flight(512);
     assert!(t.complete(0, &csw(tag, 512, 1)).is_ok());
@@ -251,9 +249,12 @@ fn a_capacity_that_overflows_is_refused() {
     assert_eq!(mk(u64::MAX - 1, 512), Some(Error::CapacityOverflow));
     // Just under is fine.
     assert!(mk((1 << 55) - 2, 512).is_none());
-    assert_eq!(Disk::new(inq(), 512, 0, false), Err(Error::EmptyDisk));
     assert_eq!(
-        Disk::new(inq(), 512, 1 << 55, false),
+        Disk::new(inq(), 512, 0, Protection::Writable),
+        Err(Error::EmptyDisk)
+    );
+    assert_eq!(
+        Disk::new(inq(), 512, 1 << 55, Protection::Writable),
         Err(Error::CapacityOverflow)
     );
     // A last LBA of u64::MAX: `last + 1` would wrap to nothing.
@@ -386,7 +387,7 @@ fn open_stops_on_sense_it_cannot_retry_and_on_short_or_extra_answers() {
     // Every reply cut short, at every stage that has data.
     let cap10 = [0, 0, 0, 7, 0, 0, 2, 0];
     let stages: [&[u8]; 4] = [&ok, &[], &cap10, &[3, 0, 0, 0]];
-    for stage in [0, 2, 3] {
+    for stage in [0, 2] {
         for cut in 0..stages[stage].len() {
             let mut o = Open::new(OpenLimits::default());
             let mut r = Ok(None);
@@ -399,6 +400,27 @@ fn open_stops_on_sense_it_cannot_retry_and_on_short_or_extra_answers() {
             );
         }
     }
+    // A MODE SENSE reply cut short, or none at all, is not a reason to refuse the
+    // stick: the protection is unknown after page 0x3F and page 0 both fail.
+    for outcomes in [
+        [Outcome::Good(&[3, 0, 0]), Outcome::Good(&[])],
+        [Outcome::Failed, Outcome::Failed],
+        [bad(5, 0x24), bad(5, 0x24)],
+        [Outcome::Good(&[1, 0, 0x80, 0]), Outcome::Failed],
+    ] {
+        let mut o = Open::new(OpenLimits::default());
+        let up = [
+            Outcome::Good(&ok),
+            Outcome::Good(&[]),
+            Outcome::Good(&cap10),
+        ];
+        feed_all(&mut o, &up).unwrap();
+        let d = feed_all(&mut o, &outcomes).unwrap().unwrap();
+        assert_eq!(d.protection(), kaiscsi::disk::Protection::Unknown);
+    }
+    // A failed transfer of any other command ends the open.
+    let mut o = Open::new(OpenLimits::default());
+    assert_eq!(o.feed(Outcome::Failed), Err(Error::TransferFailed));
     // A check on MODE SENSE that is not "illegal request" is an error.
     let mut o = Open::new(OpenLimits::default());
     let good = [
@@ -415,7 +437,7 @@ fn open_stops_on_sense_it_cannot_retry_and_on_short_or_extra_answers() {
 
 #[test]
 fn a_range_of_a_hundred_million_blocks_is_planned_in_linear_chunks() {
-    let d = Disk::new(inq(), 512, 1 << 40, false).unwrap();
+    let d = Disk::new(inq(), 512, 1 << 40, Protection::Writable).unwrap();
     let ceiling = 1 << 20;
     let blocks = 100_000_000u64;
     let p = d.plan(3, blocks, ceiling, false).unwrap();
@@ -456,29 +478,52 @@ fn the_parsers_never_panic_on_noise() {
         x ^= x << 17;
         x
     };
+    let cbw = Cbw {
+        tag: 7,
+        data_len: 512,
+        dir: Direction::In,
+        lun: 0,
+        cdb: cdb::read(9, 1),
+    };
+    let mut desc = vec![0x72, 3, 0x11, 0, 0, 0, 0, 16];
+    desc.extend_from_slice(&[0x00, 0x0A, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0x02, 0x00]);
     let seeds = [
         fixed_sense(2, 4, 1),
         inquiry_bytes(0, 0),
         csw(9, 0, 0),
-        vec![0x72, 3, 1, 0, 0, 0, 0, 20],
+        desc,
+        cbw.encode().unwrap().to_vec(),
+        vec![0, 0, 0xFF, 0xFF, 0, 0, 2, 0, 0, 0, 0, 0],
+        vec![3, 0, 0x80, 0],
     ];
+    let mut got = [0u32; 5]; // sense, inquiry, csw, cbw, disk got through
     for round in 0..4000 {
         let mut b = seeds[round % seeds.len()].clone();
         for _ in 0..(next() % 4) {
             let i = next() as usize % b.len();
             b[i] = next() as u8;
         }
-        b.truncate(next() as usize % (b.len() + 1));
+        if next() % 4 == 0 {
+            b.truncate(next() as usize % (b.len() + 1));
+        }
         let mut w = 0;
-        let _ = Sense::parse_counted(&b, &mut w);
+        got[0] += Sense::parse_counted(&b, &mut w).is_ok() as u32;
         assert!(w <= 128);
-        let _ = Inquiry::parse(&b);
-        let _ = Csw::decode(&b);
-        let _ = Cbw::decode(&b);
+        got[1] += Inquiry::parse(&b).is_ok() as u32;
+        got[2] += Csw::decode(&b).is_ok() as u32;
+        got[3] += Cbw::decode(&b).is_ok() as u32;
         let _ = cdb::parse_capacity_10(&b);
         let _ = cdb::parse_capacity_16(&b);
         let _ = cdb::parse_write_protect(&b);
         let _ = Cdb::from_slice(&b);
-        let _ = disk::Disk::new(inq(), next() as u32, next(), false);
+        // Block sizes that are powers of two as well as noise.
+        let bs = if next() % 2 == 0 {
+            512 << (next() % 8)
+        } else {
+            next() as u32
+        };
+        got[4] += Disk::new(inq(), bs, next() >> (next() % 64), Protection::Unknown).is_ok() as u32;
     }
+    // The noise gets past each first check often enough to mean something.
+    assert!(got.iter().all(|n| *n > 100), "{got:?}");
 }

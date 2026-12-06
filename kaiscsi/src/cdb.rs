@@ -97,8 +97,13 @@ pub fn synchronize_cache() -> Cdb {
 }
 
 fn rw(write: bool, lba: u64, blocks: u32) -> Cdb {
-    // The 10-byte form when the LBA and the count fit it, as most sticks want.
-    if let (Ok(l), Ok(n)) = (u32::try_from(lba), u16::try_from(blocks)) {
+    // The 10-byte form when the whole range lies below LBA 2^32 and the count
+    // fits it, as most sticks want; a range that reaches 2^32 goes in 16 bytes,
+    // so no firmware works out its end in 32 bits and wraps to LBA 0.
+    let inside = lba
+        .checked_add(u64::from(blocks))
+        .is_some_and(|e| e <= 1 << 32);
+    if let (true, Ok(l), Ok(n)) = (inside, u32::try_from(lba), u16::try_from(blocks)) {
         let mut c = [0u8; 10];
         c[0] = if write { op::WRITE_10 } else { op::READ_10 };
         c[2..6].copy_from_slice(&l.to_be_bytes());
@@ -112,12 +117,12 @@ fn rw(write: bool, lba: u64, blocks: u32) -> Cdb {
     Cdb::new(&c)
 }
 
-/// READ(10), or READ(16) when the LBA or the count does not fit.
+/// READ(10), or READ(16) when the range or the count does not fit.
 pub fn read(lba: u64, blocks: u32) -> Cdb {
     rw(false, lba, blocks)
 }
 
-/// WRITE(10), or WRITE(16) when the LBA or the count does not fit.
+/// WRITE(10), or WRITE(16) when the range or the count does not fit.
 pub fn write(lba: u64, blocks: u32) -> Cdb {
     rw(true, lba, blocks)
 }

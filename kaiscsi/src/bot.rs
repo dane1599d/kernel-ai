@@ -85,6 +85,27 @@ pub enum CswStatus {
     Failed,
 }
 
+/// How a command ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Completion {
+    pub status: CswStatus,
+    pub residue: u32,
+    /// The data bytes that count: for Data-In, the bytes received but no more
+    /// than the command asked for less the residue; for Data-Out, the bytes the
+    /// device took, the length less the residue. Use only `data[..relevant]`.
+    pub relevant: u32,
+}
+
+impl Completion {
+    /// A good status that moved fewer than `n` bytes is [`Error::ShortTransfer`].
+    pub fn require(&self, n: u32) -> Result<(), Error> {
+        if self.status == CswStatus::Passed && self.relevant < n {
+            return Err(Error::ShortTransfer);
+        }
+        Ok(())
+    }
+}
+
 /// A Command Status Wrapper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Csw {
@@ -163,7 +184,7 @@ pub enum Recovery {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Idle,
-    InFlight { tag: u32, len: u32 },
+    InFlight { tag: u32, dir: Direction, len: u32 },
     Recover(Recovery),
     Refused,
 }
@@ -233,15 +254,27 @@ impl Transport {
             cdb: *cdb,
         }
         .encode()?;
-        self.state = State::InFlight { tag, len: data_len };
+        self.state = State::InFlight {
+            tag,
+            dir,
+            len: data_len,
+        };
         Ok(cbw)
     }
 
     /// Finish the command with the CSW bytes and how many data bytes moved.
-    /// Returns the status and residue. Every error that
-    /// [`needs_reset`](Error::needs_reset) has put the transport into recovery.
-    pub fn complete(&mut self, moved: u32, csw: &[u8]) -> Result<(CswStatus, u32), Error> {
-        let State::InFlight { tag, len, .. } = self.state else {
+    /// Every error that [`needs_reset`](Error::needs_reset) has put the transport
+    /// into recovery.
+    ///
+    /// The BOT spec lets a device pad a Data-In stage to the length asked for
+    /// and report what is real in the residue, and lets a device drain a
+    /// Data-Out stage and then fail it with the residue it left, so the sum of
+    /// `moved` and the residue is not checked: [`Completion::relevant`] is the
+    /// part of the data that counts. Known device quirks not tolerated here, each
+    /// safe but costing a reset: a CSW sent in place of the data stage, and a
+    /// zero-length packet before the CSW.
+    pub fn complete(&mut self, moved: u32, csw: &[u8]) -> Result<Completion, Error> {
+        let State::InFlight { tag, dir, len } = self.state else {
             // A CSW nobody asked for: out of step, whatever state we were in.
             return match self.state {
                 State::Idle => Err(self.fail(Error::Unexpected)),
@@ -259,17 +292,25 @@ impl Transport {
         if c.residue > len {
             return Err(self.fail(Error::ResidueTooBig));
         }
-        if moved > len || u64::from(moved) + u64::from(c.residue) > u64::from(len) {
+        if moved > len {
             return Err(self.fail(Error::Overrun));
         }
         self.state = State::Idle;
         self.failures = 0;
-        let status = if c.status == 0 {
-            CswStatus::Passed
-        } else {
-            CswStatus::Failed
-        };
-        Ok((status, c.residue))
+        let real = len - c.residue;
+        Ok(Completion {
+            status: if c.status == 0 {
+                CswStatus::Passed
+            } else {
+                CswStatus::Failed
+            },
+            residue: c.residue,
+            relevant: if dir == Direction::Out {
+                real
+            } else {
+                moved.min(real)
+            },
+        })
     }
 
     /// The caller's bulk transfer failed (a timeout, or a second stall on the
@@ -282,7 +323,7 @@ impl Transport {
         if self.state == State::Refused {
             return e;
         }
-        self.failures += 1;
+        self.failures = self.failures.saturating_add(1);
         self.state = if self.failures > self.lim.max_recoveries {
             State::Refused
         } else {

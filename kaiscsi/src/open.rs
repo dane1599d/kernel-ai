@@ -1,11 +1,12 @@
 //! Opening a device: INQUIRY, TEST UNIT READY, READ CAPACITY(10), falling back to
-//! (16) for a disk over 2 TiB, and MODE SENSE(6) for write protect. The caller
+//! (16) for a disk over 2 TiB, and MODE SENSE(6) for write protect (page 0x3F,
+//! then page 0, then unknown). The caller
 //! runs each [`Request`] (with REQUEST SENSE on a failed status) and feeds back
 //! an [`Outcome`].
 
 use crate::Error;
 use crate::cdb::{self, Cdb, Inquiry};
-use crate::disk::Disk;
+use crate::disk::{Disk, Protection};
 use crate::sense::{Sense, key};
 
 /// A command to run, all of which return at most `alloc` bytes to the host
@@ -23,6 +24,10 @@ pub enum Outcome<'a> {
     Good(&'a [u8]),
     /// CHECK CONDITION, with the sense data read for it.
     Check(Sense),
+    /// The command could not be completed at all (a stalled or failed transfer
+    /// that recovery then cleared). Only MODE SENSE may end this way; it leaves
+    /// the protection unknown. For any other command it ends the open.
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,10 +50,11 @@ enum State {
     Cap10,
     Cap16,
     Mode,
+    Mode0,
     Done,
 }
 
-/// The open sequence. It issues at most `retries + 5` commands.
+/// The open sequence. It issues at most `retries + 6` commands.
 #[derive(Clone, Debug)]
 pub struct Open {
     state: State,
@@ -79,6 +85,7 @@ impl Open {
             State::Cap10 => (cdb::read_capacity_10(), 8),
             State::Cap16 => (cdb::read_capacity_16(32), 32),
             State::Mode => (cdb::mode_sense_6(0x3F, 4), 4),
+            State::Mode0 => (cdb::mode_sense_6(0x00, 4), 4),
             State::Done => return None,
         };
         Some(Request { cdb, alloc })
@@ -107,7 +114,7 @@ impl Open {
         if !s.is_retryable() {
             return Err(Error::Check(s));
         }
-        self.tries += 1;
+        self.tries = self.tries.saturating_add(1);
         if self.tries > self.lim.retries {
             return Err(Error::NotReady);
         }
@@ -116,19 +123,23 @@ impl Open {
 
     fn geometry(&mut self, block_size: u32, blocks: u64) -> Result<(), Error> {
         let inq = self.inquiry.ok_or(Error::Sequence)?;
-        Disk::new(inq, block_size, blocks, false)?;
+        Disk::new(inq, block_size, blocks, Protection::Unknown)?;
         self.geometry = (block_size, blocks);
         self.state = State::Mode;
         Ok(())
     }
 
     fn step(&mut self, o: Outcome<'_>) -> Result<Option<Disk>, Error> {
+        let mode = matches!(self.state, State::Mode | State::Mode0);
         let data = match o {
             Outcome::Good(d) => d,
-            Outcome::Check(s) if self.state == State::Mode && s.key == key::ILLEGAL_REQUEST => {
-                // No MODE SENSE: take it as writable, as other stacks do.
-                return self.finish(false);
+            // MODE SENSE is only a hint: the stick enforces its own switch.
+            // Page 0x3F first, then page 0, then no answer.
+            Outcome::Failed if mode => return self.mode_next(),
+            Outcome::Check(s) if mode && s.key == key::ILLEGAL_REQUEST => {
+                return self.mode_next();
             }
+            Outcome::Failed => return Err(Error::TransferFailed),
             Outcome::Check(s) => return self.retry(s),
         };
         match self.state {
@@ -151,14 +162,28 @@ impl Open {
                 let blocks = last.checked_add(1).ok_or(Error::CapacityOverflow)?;
                 self.geometry(bs, blocks)?;
             }
-            State::Mode => return self.finish(cdb::parse_write_protect(data)?),
+            State::Mode | State::Mode0 => {
+                return match cdb::parse_write_protect(data) {
+                    Ok(true) => self.finish(Protection::Protected),
+                    Ok(false) => self.finish(Protection::Writable),
+                    Err(_) => self.mode_next(),
+                };
+            }
             State::Done => return Err(Error::Sequence),
         }
         Ok(None)
     }
 
-    fn finish(&mut self, wp: bool) -> Result<Option<Disk>, Error> {
+    fn mode_next(&mut self) -> Result<Option<Disk>, Error> {
+        if self.state == State::Mode {
+            self.state = State::Mode0;
+            return Ok(None);
+        }
+        self.finish(Protection::Unknown)
+    }
+
+    fn finish(&mut self, p: Protection) -> Result<Option<Disk>, Error> {
         let inq = self.inquiry.ok_or(Error::Sequence)?;
-        Disk::new(inq, self.geometry.0, self.geometry.1, wp).map(Some)
+        Disk::new(inq, self.geometry.0, self.geometry.1, p).map(Some)
     }
 }

@@ -7,13 +7,23 @@ use crate::cdb::{self, Cdb, Inquiry};
 pub const MIN_BLOCK: u32 = 512;
 pub const MAX_BLOCK: u32 = 65536;
 
+/// What the device said about write protection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protection {
+    Writable,
+    Protected,
+    /// MODE SENSE gave no usable answer. Writes are allowed by [`Disk::plan`];
+    /// a caller that wants to be careful treats this as read-only.
+    Unknown,
+}
+
 /// A device that passed INQUIRY and READ CAPACITY with sane numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Disk {
     inquiry: Inquiry,
     block_size: u32,
     blocks: u64,
-    write_protected: bool,
+    protection: Protection,
 }
 
 impl Disk {
@@ -23,7 +33,7 @@ impl Disk {
         inquiry: Inquiry,
         block_size: u32,
         blocks: u64,
-        write_protected: bool,
+        protection: Protection,
     ) -> Result<Disk, Error> {
         if !block_size.is_power_of_two() || !(MIN_BLOCK..=MAX_BLOCK).contains(&block_size) {
             return Err(Error::BadBlockSize(block_size));
@@ -38,7 +48,7 @@ impl Disk {
             inquiry,
             block_size,
             blocks,
-            write_protected,
+            protection,
         })
     }
 
@@ -59,15 +69,15 @@ impl Disk {
         self.blocks * u64::from(self.block_size)
     }
 
-    pub fn write_protected(&self) -> bool {
-        self.write_protected
+    pub fn protection(&self) -> Protection {
+        self.protection
     }
 
     /// Split `blocks` blocks from `lba` into commands of at most `ceiling` bytes.
     /// A write to a protected disk, a range past the end, and a ceiling under one
     /// block are refused here, before any command is built.
     pub fn plan(&self, lba: u64, blocks: u64, ceiling: u32, write: bool) -> Result<Plan, Error> {
-        if write && self.write_protected {
+        if write && self.protection == Protection::Protected {
             return Err(Error::WriteProtected);
         }
         match lba.checked_add(blocks) {
