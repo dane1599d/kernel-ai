@@ -8,6 +8,8 @@ use std::time::Duration;
 
 /// A check on the host after a case passed.
 pub type AfterCheck = fn(&BuildService) -> Result<(), String>;
+/// A check of the case's `kai-data` image on the host once the boot passed.
+pub type DataCheck = fn(&std::path::Path) -> Result<(), String>;
 /// Changes to the build service's repository before the boot.
 pub type Prepare = fn(&BuildService) -> Result<(), String>;
 
@@ -132,6 +134,12 @@ pub struct TestCase {
     pub data_mib: Option<u64>,
     /// A second boot, once this one has passed, on the same data disk.
     pub then: Option<&'static TestCase>,
+    /// The firmware's date this far past the host's (`-rtc base=`), so a
+    /// `then` boot comes that much later on its disk's clock.
+    pub rtc_ahead: Option<Duration>,
+    /// With `data`: a check of the data disk image on the host once the boot
+    /// has passed.
+    pub data_check: Option<DataCheck>,
     /// With `then`: the rest of the first console line containing this text
     /// must differ between the two boots (ENTROPY's sample).
     pub differs: Option<&'static str>,
@@ -316,6 +324,8 @@ pub(crate) const fn case(name: &'static str, cmdline: &'static str) -> TestCase 
         data: None,
         data_mib: None,
         then: None,
+        rtc_ahead: None,
+        data_check: None,
         differs: None,
         near_pct: None,
         rng: false,

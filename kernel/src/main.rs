@@ -131,6 +131,7 @@ mod mem_settings_tests;
 mod mem_tests;
 mod memory;
 mod memory_rows_tests;
+mod memory_volume_tests;
 mod metrics;
 mod model;
 mod model_fill_tests;

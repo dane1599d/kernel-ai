@@ -333,6 +333,11 @@ pub enum SelfTest {
     MemRemember,
     /// `test=mem-settings`: Settings' "What Kernel AI remembers" (agents M3).
     MemSettings,
+    /// `test=mem-volume`: a purged memory is in no snapshot after a reboot
+    /// (agents M1); `after` is the boot after it.
+    MemVolume {
+        after: bool,
+    },
     /// `test=agent-quota`: the person's quota on an agent (agents F5).
     AgentQuota,
     /// `goal-checkin` (G3): a goal with a minute to its deadline waits for the

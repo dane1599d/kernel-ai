@@ -98,6 +98,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::GoalRun
             | SelfTest::MemRemember
             | SelfTest::MemSettings
+            | SelfTest::MemVolume { .. }
             | SelfTest::AgentQuota
             | SelfTest::GoalCheckin
             | SelfTest::GoalAnswer

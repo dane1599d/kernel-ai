@@ -179,6 +179,9 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=goal-run" => Some(SelfTest::GoalRun),
             "test=mem-remember" => Some(SelfTest::MemRemember),
             "test=mem-settings" => Some(SelfTest::MemSettings),
+            "test=mem-volume" => Some(SelfTest::MemVolume {
+                after: cmdline.split_whitespace().any(|w| w == "after"),
+            }),
             "test=agent-quota" => Some(SelfTest::AgentQuota),
             "test=goal-checkin" => Some(SelfTest::GoalCheckin),
             "test=goal-answer" => Some(SelfTest::GoalAnswer),
