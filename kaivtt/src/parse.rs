@@ -67,7 +67,7 @@ impl<'a> Src<'a> {
 /// `REGION` or `STYLE` alone on a line, with trailing space or tab allowed.
 fn is_head(line: &str, word: &str) -> bool {
     line.strip_prefix(word)
-        .is_some_and(|r| r.trim_matches([' ', '\t']).is_empty())
+        .is_some_and(|r| r.trim_matches([' ', '\t', '\u{c}']).is_empty())
 }
 
 fn check(len: usize, max: usize, what: &'static str) -> Result<(), Error> {
@@ -85,10 +85,10 @@ pub(crate) fn run(input: &[u8], limits: &Limits) -> Result<Track, Error> {
     let src = Src(&norm);
     let (first, mut pos) = src.line(0);
     let rest = first.strip_prefix("WEBVTT").ok_or(Error::BadHeader)?;
-    if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+    if !(rest.is_empty() || rest.starts_with([' ', '\t', '\u{c}'])) {
         return Err(Error::BadHeader);
     }
-    let title = rest.trim_matches([' ', '\t']);
+    let title = rest.trim_matches([' ', '\t', '\u{c}']);
     check(title.len(), limits.max_block, "header")?;
     let mut track = Track {
         header: String::from(title),
@@ -109,6 +109,9 @@ pub(crate) fn run(input: &[u8], limits: &Limits) -> Result<Track, Error> {
         pos = next;
     }
     let mut blocks = 0;
+    // A timing line has parsed: no more regions or styles, though the cue
+    // may be dropped.
+    let mut seen_cue = false;
     while !src.done(pos) {
         let (first, next) = src.line(pos);
         if first.is_empty() {
@@ -118,7 +121,7 @@ pub(crate) fn run(input: &[u8], limits: &Limits) -> Result<Track, Error> {
         let second = (!src.done(next)).then(|| src.line(next));
         let arrow_second = second.is_some_and(|(l, _)| l.contains("-->"));
         let head = match () {
-            _ if !track.cues.is_empty() || arrow_second => None,
+            _ if seen_cue || arrow_second => None,
             _ if is_head(first, "REGION") => Some(true),
             _ if is_head(first, "STYLE") => Some(false),
             _ => None,
@@ -155,6 +158,7 @@ pub(crate) fn run(input: &[u8], limits: &Limits) -> Result<Track, Error> {
             pos = src.block(from).1;
             continue;
         };
+        seen_cue = true;
         let (last, after) = src.block(from);
         let payload = &norm[from.min(last)..last];
         pos = after;
@@ -173,7 +177,17 @@ pub(crate) fn run(input: &[u8], limits: &Limits) -> Result<Track, Error> {
                 track.skipped += 1;
                 continue;
             }
-            Err(Fail::Budget) => return Err(Error::TooBig("cue text nodes")),
+            Err(Fail::Budget) => {
+                // Out of nodes. A cue that nesting would drop anyway is
+                // dropped, not fatal: read it once more without a budget
+                // (one cue's text, so bounded) to see.
+                let mut unlimited = usize::MAX;
+                if matches!(text::parse(payload, depth, &mut unlimited), Err(Fail::Deep)) {
+                    track.skipped += 1;
+                    continue;
+                }
+                return Err(Error::TooBig("cue text nodes"));
+            }
         };
         track.cues.push(Cue {
             id: id.map(String::from),

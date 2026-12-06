@@ -60,7 +60,7 @@ pub(crate) fn timestamp(s: &str) -> Option<(u64, usize)> {
 /// `start --> end` and then the settings text, as the spec reads a timing
 /// line: white space is skipped, not required, around the arrow.
 pub(crate) fn timing(line: &str) -> Option<(u64, u64, &str)> {
-    let blank = |c: char| matches!(c, ' ' | '\t');
+    let blank = |c: char| matches!(c, ' ' | '\t' | '\u{c}');
     let s = line.trim_start_matches(blank);
     let (start, n) = timestamp(s)?;
     let s = s[n..].trim_start_matches(blank).strip_prefix("-->")?;

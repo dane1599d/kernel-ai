@@ -240,7 +240,8 @@ fn alignment_survives_a_later_setting_without_one() {
 
 #[test]
 fn percentage_edges() {
-    assert_eq!(settings("size:100.0005%").size, Percent(100_000));
+    assert_eq!(settings("size:50% size:100.0005%").size, Percent(50_000));
+    assert_eq!(settings("size:50% size:100.000%").size, Percent(100_000));
     assert_eq!(settings("size:100.0%").size, Percent(100_000));
     assert_eq!(settings("size:100.000000%").size, Percent(100_000));
     assert_eq!(settings("size:99.9999%").size, Percent(99_999));

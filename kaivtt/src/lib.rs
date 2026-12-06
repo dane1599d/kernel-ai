@@ -1,5 +1,7 @@
 //! kaivtt, WebVTT subtitles.
 //!
+//! White space is space, tab and form feed.
+//!
 //! `parse` reads a file as the spec's parser does, under ceilings:
 //! - the header: `WEBVTT`, then nothing or a space or tab and a title; the
 //!   lines after it up to an empty line are kept (unless one has `-->`, which
@@ -33,7 +35,8 @@
 //! Not read: `NOTE` blocks (dropped), line numbers with a fraction, cue text
 //! language and CSS (the style text is kept for the caller), regions' fields.
 //!
-//! Ceilings (`Limits`): input, cues, nodes in all the cues, header, region and
+//! Ceilings (`Limits`): input, cues, nodes in all the cues (an element, a text
+//! run, a timestamp and each class is one), header, region and
 //! style bytes, blocks. A cue past its own ceiling (text or id bytes, timing
 //! line bytes, element nesting, at most 256 whatever is asked) is dropped and
 //! counted in `skipped`, so one bad cue does not cost the rest; the others are

@@ -173,6 +173,8 @@ impl Builder {
                 .find(|c: char| c.is_ascii_whitespace() || c == '.')
                 .unwrap_or(r.len());
             if n > 0 {
+                // A class is a string of its own: it costs a node.
+                self.spend()?;
                 frame.classes.push(String::from(&r[..n]));
             }
             rest = &r[n..];

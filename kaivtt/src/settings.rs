@@ -127,7 +127,7 @@ fn number(v: &str) -> Option<i32> {
 
 pub(crate) fn parse(text: &str) -> Settings {
     let mut out = Settings::default();
-    for token in text.split([' ', '\t']).filter(|t| !t.is_empty()) {
+    for token in text.split([' ', '\t', '\u{c}']).filter(|t| !t.is_empty()) {
         let Some((name, value)) = token.split_once(':') else {
             continue;
         };

@@ -392,3 +392,56 @@ fn short_strings_of_the_syntax() {
     }
     assert!(oks > 15_000 && cues > 500, "{oks} {cues}");
 }
+
+#[test]
+fn a_dropped_cue_still_ends_the_regions_and_styles() {
+    let limits = Limits {
+        max_depth: 2,
+        ..Limits::default()
+    };
+    let t = Track::parse(
+        b"WEBVTT\n\nREGION\nid:a\n\n00:00.000 --> 00:01.000\n<i><i><i>x\n\nSTYLE\nlate\n\nREGION\nid:b\n\n00:01.000 --> 00:02.000\nok\n",
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(t.regions, ["id:a"]);
+    assert!(t.styles.is_empty());
+    assert_eq!(t.cues.len(), 1);
+    // The deep cue, the late style and the late region.
+    assert_eq!(t.skipped, 3);
+}
+
+#[test]
+fn a_deep_cue_is_dropped_even_when_the_nodes_run_out_first() {
+    let limits = Limits {
+        max_nodes: 4,
+        max_depth: 3,
+        ..Limits::default()
+    };
+    let file = "WEBVTT\n\n00:00.000 --> 00:01.000\n<b>x</b>\n\n\
+                00:01.000 --> 00:02.000\n<i><i><i><i>deep\n\n\
+                00:02.000 --> 00:03.000\n<b>y</b>\n";
+    let t = Track::parse(file.as_bytes(), &limits).unwrap();
+    assert_eq!((t.cues.len(), t.skipped), (2, 1));
+    // The same cue within budget but not deep is fatal, not dropped.
+    let flat = "WEBVTT\n\n00:00.000 --> 00:01.000\n<b>x</b>\n\n\
+                00:01.000 --> 00:02.000\n<b>a</b><b>b</b><b>c</b>\n";
+    assert_eq!(
+        Track::parse(flat.as_bytes(), &limits),
+        Err(Error::TooBig("cue text nodes"))
+    );
+}
+
+#[test]
+fn form_feed_is_white_space() {
+    let t = parse(
+        "WEBVTT\u{c}title\n\n00:00.000\u{c}-->\u{c}00:01.000\u{c}align:end\u{c}size:50%\nx\n",
+    )
+    .unwrap();
+    assert_eq!(t.header, "title");
+    assert_eq!(t.cues.len(), 1);
+    let s = &t.cues[0].settings;
+    assert_eq!((s.align, s.size), (Align::End, Percent(50_000)));
+    let t = parse("WEBVTT\n\nREGION\u{c}\nid:r\n").unwrap();
+    assert_eq!(t.regions, ["id:r"]);
+}

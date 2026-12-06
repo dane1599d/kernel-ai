@@ -220,3 +220,26 @@ fn the_node_ceiling_bounds_what_is_kept() {
     // 250,000 nodes at a few hundred bytes with their growth, and the copy.
     assert!(bytes < 100_000_000, "{bytes}");
 }
+
+/// A class is a string of its own, so it costs a node: classes do not get
+/// around `max_nodes`. At the default limits.
+#[test]
+fn classes_are_charged_to_the_node_ceiling() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let limits = Limits::default();
+    // Cues of about 60 KiB, 30,000 classes on one element each.
+    let cue = format!(
+        "00:00.000 --> 00:01.000\n<c{}>x</c>\n\n",
+        ".a".repeat(30_000)
+    );
+    let text = format!("WEBVTT\n\n{}", cue.repeat(300));
+    let before = ASKED.load(Ordering::Relaxed);
+    let out = Track::parse(text.as_bytes(), &limits);
+    let bytes = ASKED.load(Ordering::Relaxed) - before;
+    assert_eq!(out, Err(Error::TooBig("cue text nodes")));
+    // 250,000 classes of a few dozen bytes each, and the copy and the cue.
+    assert!(bytes < 60_000_000, "{bytes}");
+    // A few of them are fine.
+    let few = format!("WEBVTT\n\n{}", cue.repeat(4));
+    assert_eq!(Track::parse(few.as_bytes(), &limits).unwrap().cues.len(), 4);
+}
