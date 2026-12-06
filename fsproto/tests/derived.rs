@@ -1,15 +1,16 @@
 //! The hand-written `Reply` decoder against the derive it replaced: `OldReply`
 //! is the old enum, derived, with the same field numbers, and a seeded set of
 //! mutated and cut encodings of every kind of reply must be read the same by
-//! both: both fail or both give the same value.
+//! both: both fail or both give the same value. And the hand-written encoder
+//! against the derived one: the same bytes for every value both can hold.
 
 mod common;
 
 use common::{every_reply, number};
 use fsproto::*;
-use minicbor::Decode;
+use minicbor::{Decode, Encode};
 
-#[derive(Debug, Decode)]
+#[derive(Debug, Decode, Encode)]
 #[allow(dead_code)] // read through `Debug`, to compare
 enum OldReply {
     /// Done, and durable if it changed anything outside an action.
@@ -209,4 +210,51 @@ fn the_hand_written_decoder_reads_as_the_derive_did() {
         ok > 500,
         "{ok} mutated messages still decoded: the set is too hostile to say"
     );
+}
+
+/// The derived encoder's bytes for what `old` holds.
+fn old_bytes(old: &OldReply) -> Vec<u8> {
+    let mut out = Vec::new();
+    minicbor::encode(old, &mut out).unwrap();
+    out
+}
+
+#[test]
+fn the_hand_written_encoder_writes_what_the_derive_did() {
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut checked = 0;
+    for reply in every_reply() {
+        let mut bytes = Vec::new();
+        minicbor::encode(&reply, &mut bytes).unwrap();
+        // The derive's own reading of this wire, written again by the derive.
+        let old: OldReply = minicbor::decode(&bytes).unwrap();
+        assert_eq!(bytes, old_bytes(&old), "{reply:?}");
+        checked += 1;
+        // Values the mutated wire still holds: longer lists, other numbers, a
+        // missing option, whichever the derive reads.
+        for _ in 0..1000 {
+            let mut m = bytes.clone();
+            for _ in 0..1 + next() % 3 {
+                let at = next() as usize % m.len();
+                m[at] = next() as u8;
+            }
+            let (Ok(new), Ok(old)) = (
+                minicbor::decode::<Reply>(&m),
+                minicbor::decode::<OldReply>(&m),
+            ) else {
+                continue;
+            };
+            let mut out = Vec::new();
+            minicbor::encode(&new, &mut out).unwrap();
+            assert_eq!(out, old_bytes(&old), "{m:?}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 100, "{checked}");
 }
