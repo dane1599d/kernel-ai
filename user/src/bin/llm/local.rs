@@ -576,6 +576,7 @@ impl Local {
         whose: Whose,
         mut stop: impl FnMut() -> bool,
     ) -> Result<Call, ActError> {
+        let mut back = self.script_back_due();
         let none = History::new();
         let history = match whose {
             Whose::Person => &self.history,
@@ -608,12 +609,14 @@ impl Local {
             request,
             history,
             SLOTS,
+            |engine, slot| back.enter(engine, slot),
             |tokens| clock.borrow().room_for(tokens),
             |step| match stop() {
                 true => Next::Stop,
                 false => clock.borrow_mut().step(step),
             },
         );
+        self.agent.script_due &= !back.done;
         let clock = clock.into_inner();
         self.used = clock.used();
         self.prefill_rate = clock.rate().or(self.prefill_rate);

@@ -58,7 +58,8 @@ pub fn check() -> Result<(), &'static str> {
                 .map_err(|_| "latency: llm never cached both prompts")?;
             let waited = (crate::hpet::nanos() - started) / 1_000_000;
             log!("latency: both prompts cached {waited} ms after request 1");
-            crate::latency_agents::start(agents)?;
+            let max = kabi::model::latency_agent_max(crate::cmdline());
+            crate::latency_agents::start(agents, max)?;
         }
         let shown = terminal::replies_shown();
         log!("latency: ready for keys");
@@ -77,7 +78,9 @@ pub fn check() -> Result<(), &'static str> {
         );
         times.push(t);
     }
-    crate::latency_agents::stop(agents);
+    // The agents ran from request 2 on: the person waited for 2 to the last.
+    let busy_us = times.iter().skip(1).map(|t| t.done_us).sum();
+    crate::latency_agents::stop(agents, busy_us);
     report(&times);
     let health = llm::health().unwrap_or_default();
     log!("latency: health: {health}");

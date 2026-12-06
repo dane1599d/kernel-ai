@@ -46,6 +46,7 @@ use alloc::format;
 use alloc::string::String;
 
 mod gate;
+pub mod hold;
 mod kept;
 mod lease;
 mod packaged;

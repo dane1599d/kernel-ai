@@ -24,7 +24,7 @@ use infer::kvstore::{KvStore, Region, Unkept, request_key};
 use infer::segments::Refused;
 use kabi::model::{KV_IO_BYTES, KV_SECTOR, KV_SPILL_REGION};
 use llmproto::chat;
-use user::sys;
+use user::{println, sys};
 use zeroize::Zeroize;
 
 /// What every spill write is whole blocks of: 4 KiB, a whole block of a 4Kn
@@ -213,6 +213,14 @@ impl Local {
         self.engine.use_slot(SLOTS.script);
     }
 
+    /// What the person's `act` takes to its script stage, if it has one: the
+    /// script prompt's key when an agent's job took the slot it shares
+    /// ([`Self::script_later`]). `script_due` stays set until the restore runs.
+    pub fn script_back_due(&mut self) -> ScriptBack {
+        let key = self.agent.script_due.then(|| self.kv_key(SLOTS.script));
+        ScriptBack { key, done: false }
+    }
+
     /// The key job `ticket` of agent `badge` is kept under: the script slot's
     /// model and tier, the agent and the job.
     fn kept_key(&mut self, badge: u64, ticket: u64) -> infer::segments::Key {
@@ -304,5 +312,36 @@ fn kv_place(place: Place) -> infer::kvstore::Place {
         Place::Ram => infer::kvstore::Place::Ram,
         Place::Spill => infer::kvstore::Place::Spill,
         Place::Cold => infer::kvstore::Place::Cold,
+    }
+}
+
+/// The script prompt to restore at an `act`'s script stage
+/// (`llmproto::local::act::routed`'s `to_script`), as [`Local::script_back`]
+/// does for a `script` request: an agent's ask on the script slot it shares
+/// left the slot without it, and its file brings it back in about 0.4 s,
+/// where computing it again took 40 s on the 4B (S13-1, run 47641213990).
+pub struct ScriptBack {
+    key: Option<infer::segments::Key>,
+    /// Whether the restore ran: `script_due` is then cleared.
+    pub done: bool,
+}
+
+impl ScriptBack {
+    /// Moves `engine` to the script slot `slot`, its prompt restored first if
+    /// due, as `restore_slot` logs it; a file it refuses is prefilled by the
+    /// script as before.
+    pub fn enter(&mut self, engine: &mut infer::chat::Engine<'_>, slot: usize) {
+        engine.use_slot(slot);
+        if let Some(key) = self.key.take() {
+            let started = sys::time_ns();
+            let mut input = crate::kvfile::reader(slot as u64);
+            let got = llmproto::local::restore(engine, &key, &mut input);
+            let ms = (sys::time_ns() - started) / 1_000_000;
+            match got {
+                Ok(n) => println!("local: KV slot {slot} restored, {n} positions, in {ms} ms"),
+                Err(why) => println!("local: KV slot {slot} not restored ({why:?}) in {ms} ms"),
+            }
+            self.done = true;
+        }
     }
 }
