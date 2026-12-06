@@ -525,7 +525,9 @@ impl Shell {
             Ok(store) => kaimem::prompt::state(&store.list(Who::User), request, room),
             Err(_) => String::new(),
         };
-        // `try_act` asks for the State of the request it just took the id of.
+        // Its one caller, `try_act`, asks for the State of the request whose
+        // id `ask_for_script` took last; the tests in `tests::unlog` fail if
+        // that changes.
         let follows = &self.memory_book.follows;
         follows.set(follows.get() || !memories.is_empty());
         let mut in_view = self.memory_book.in_view.borrow_mut();

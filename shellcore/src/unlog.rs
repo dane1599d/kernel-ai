@@ -24,8 +24,9 @@
 //! What this cannot reach: serial output already written; a request that
 //! names the same words with no memory in the model's view, which
 //! `/system/log` keeps too; a memory row refused before it runs, which keeps
-//! no memory; and the terminal's scrollback, for a line that reached the
-//! screen.
+//! no memory; the line a left clarifying question writes (`the question
+//! about "…" was left`, `crate::eval`), which has no request's prefix; and
+//! the terminal's scrollback, for a line that reached the screen.
 
 use alloc::format;
 use alloc::string::String;
