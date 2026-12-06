@@ -113,6 +113,10 @@ fn write(slot: usize, ptr: u64, len: u64, flags: u64) -> Result<u64, Error> {
     if flags & !(call::WRITE_LOG_ONLY | WRITE_LOG_MASK | WRITE_LOG_MASK_KEPT) != 0 {
         return Err(Error::Invalid);
     }
+    // KEPT says which lines a mask hides: alone it asks for nothing.
+    if flags & (WRITE_LOG_MASK | WRITE_LOG_MASK_KEPT) == WRITE_LOG_MASK_KEPT {
+        return Err(Error::Invalid);
+    }
     let log_only = flags & call::WRITE_LOG_ONLY != 0;
     let len = usize::try_from(len).unwrap_or(usize::MAX).min(MAX_WRITE);
     let mut buf = [0u8; MAX_WRITE];
@@ -182,8 +186,17 @@ fn mask(pid: u64, name: &str, prefix: &[u8], keep: termcore::logbook::Keep) -> R
     // Formatted, and the live pids read, first: nothing allocates or takes
     // the process table under the line lock.
     let whole = alloc::format!("[{name}] {prefix}");
-    let live = crate::process::with_table(|table| table.map(|p| (p.live(), p.pid)));
-    let alive = |writer: u64| live.iter().any(|&(live, pid)| live && pid == writer);
+    // The pids only, read by reference: a copy of the table would not fit the
+    // syscall stack. A process started since is taken for dead when every
+    // place is taken, and may lose its masks: for the moment between the read
+    // and the lock, with 4 masks a writer, that is accepted.
+    let mut live = [0u64; crate::process::MAX_PROCESSES];
+    crate::process::with_table(|table| {
+        for (pid, process) in live.iter_mut().zip(table.iter()) {
+            *pid = if process.live() { process.pid } else { 0 };
+        }
+    });
+    let alive = |writer: u64| writer != 0 && live.contains(&writer);
     crate::serial::mask_quiet(pid, &whole, keep, alive).map_err(|_| Error::Invalid)?;
     Ok(prefix.len() as u64)
 }

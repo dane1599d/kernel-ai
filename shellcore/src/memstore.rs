@@ -91,9 +91,10 @@ pub(crate) struct MemoryBook {
     /// [`Self::in_view`]. The person's own `new` ends that, and keeps those
     /// in it for the next memory change.
     pub(crate) follows: core::cell::Cell<bool>,
-    /// The `new` that was to mask [`Self::in_view`] was refused; the host
-    /// sends it again, and once llm takes it they are masked.
-    pub(crate) in_view_owed: core::cell::Cell<bool>,
+    /// The `new` that was to mask [`Self::in_view`] was refused, before the
+    /// request with this id; the host sends it again, and once llm takes it
+    /// those before that request are masked.
+    pub(crate) in_view_owed: core::cell::Cell<Option<u64>>,
 }
 
 /// Requests [`MemoryBook::in_view`] keeps: as many as the kernel's log book

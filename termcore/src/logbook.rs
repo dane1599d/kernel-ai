@@ -50,9 +50,39 @@ pub enum Keep {
     ToCome,
 }
 
+/// What ties a line's later pieces to its head when the head has left the
+/// book: the head's `[name] word N` as a hash of `word` and `N`, no text.
+type Key = (u64, u64);
+
+/// The key of `text` that starts `[name] word N` and goes on with ` ` or
+/// `:`; with `whole`, only when nothing comes after that (a mask's prefix).
+fn key_of(text: &[u8], whole: bool) -> Option<Key> {
+    let rest = &text[text.iter().position(|&b| b == b']')? + 1..];
+    let rest = rest.strip_prefix(b" ")?;
+    let space = rest.iter().position(|&b| b == b' ')?;
+    let (word, rest) = (&rest[..space], &rest[space + 1..]);
+    if word.is_empty() || !word.iter().all(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    let number = core::str::from_utf8(&rest[..digits]).ok()?.parse().ok()?;
+    match rest.get(digits) {
+        Some(b' ' | b':') if !whole || rest.len() == digits + 1 => {}
+        None if !whole => {}
+        _ => return None,
+    }
+    // FNV-1a.
+    let hash = word.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    Some((hash, number))
+}
+
 #[derive(Clone, Copy)]
 struct Mask {
     writer: u64,
+    /// Its prefix's key, when it is a whole `[name] word N ` (or `:`).
+    key: Option<Key>,
     prefix: [u8; MASK_BYTES],
     len: usize,
     /// The writer's last line matched: its next pieces are hidden too.
@@ -63,6 +93,7 @@ struct Mask {
 
 const NO_MASK: Mask = Mask {
     writer: KERNEL,
+    key: None,
     prefix: [0; MASK_BYTES],
     len: 0,
     open: false,
@@ -82,6 +113,8 @@ pub struct Book {
     writer: [u64; LINES],
     /// Whether the slot goes on its writer's line before it.
     piece: [bool; LINES],
+    /// Each slot's head's key: its own, or for a later piece its head's.
+    key: [Option<Key>; LINES],
     /// Lines recorded so far; the newest is in slot `(count - 1) % LINES`.
     count: usize,
     masks: [Mask; MASKS],
@@ -101,6 +134,7 @@ impl Book {
             len: [0; LINES],
             writer: [KERNEL; LINES],
             piece: [false; LINES],
+            key: [None; LINES],
             count: 0,
             masks: [NO_MASK; MASKS],
             masks_made: 0,
@@ -121,16 +155,21 @@ impl Book {
         self.len[at] = slot.len;
         self.writer[at] = writer;
         self.piece[at] = piece;
+        self.key[at] = match piece {
+            false => key_of(&self.text[at][..self.len[at]], false),
+            true => self.head_key(writer),
+        };
         self.count += 1;
         if writer == KERNEL {
             return false;
         }
         let mut hide = None;
+        let key = self.key[at];
         for mask in self.masks.iter_mut().filter(|m| m.writer == writer) {
             if !piece {
                 mask.open = self.text[at][..self.len[at]].starts_with(mask.prefix());
             }
-            if mask.open {
+            if mask.open || (piece && mask.key.is_some() && mask.key == key) {
                 hide = Some(mask.len);
             }
         }
@@ -159,6 +198,7 @@ impl Book {
         mask.writer = writer;
         mask.prefix[..prefix.len()].copy_from_slice(prefix.as_bytes());
         mask.len = prefix.len();
+        mask.key = key_of(prefix.as_bytes(), true);
         let mut open = false;
         for index in self.count.saturating_sub(LINES)..self.count {
             let at = index % LINES;
@@ -168,7 +208,8 @@ impl Book {
             if !self.piece[at] {
                 open = self.text[at][..self.len[at]].starts_with(mask.prefix());
             }
-            if open {
+            let by_key = self.piece[at] && mask.key.is_some() && mask.key == self.key[at];
+            if open || by_key {
                 self.hide(at, if self.piece[at] { 0 } else { mask.len });
             }
         }
@@ -201,6 +242,16 @@ impl Book {
         (0..MASKS)
             .find(free)
             .or_else(|| (0..MASKS).find(|&at| !alive(self.masks[at].writer)))
+    }
+
+    /// The key of `writer`'s latest line before the one just taken: the head
+    /// a later piece goes on.
+    fn head_key(&self, writer: u64) -> Option<Key> {
+        (1..LINES)
+            .map(|back| (self.count + LINES - back) % LINES)
+            .take(self.count.min(LINES))
+            .find(|&at| self.writer[at] == writer)
+            .and_then(|at| self.key[at])
     }
 
     /// Slot `at` keeps its first `keep` bytes, the prefix a mask matched, and
@@ -471,6 +522,41 @@ mod tests {
         assert_eq!(book.line(LINES), Some("64"));
         assert!(!book.holds("Zephyrine"));
         assert!(book.text[0][2..].iter().all(|&b| b == 0));
+    }
+
+    /// A later piece whose head has left the book is still its head's: a
+    /// mask for the head's request hides it, and one for another request
+    /// does not.
+    #[test]
+    fn a_piece_whose_head_has_left_is_masked_by_its_heads_request() {
+        let mut book = Box::new(Book::new());
+        book.record(
+            SHELL,
+            false,
+            format_args!("[shell] request 7: the model called say"),
+        );
+        book.record(SHELL, true, format_args!("[shell] Your bike is Zephyrine."));
+        book.record(SHELL, false, format_args!("[shell] request 70: said"));
+        book.record(SHELL, true, format_args!("[shell] Zephyrine's twin"));
+        for n in 0..LINES - 3 {
+            book.record(KERNEL, false, format_args!("{n}"));
+        }
+        assert_eq!(book.line(0), None, "the head has left");
+        assert!(
+            book.mask(SHELL, "[shell] request 7:", Keep::Kept, live)
+                .is_ok()
+        );
+        assert_eq!(book.line(1), Some(""));
+        assert_eq!(book.line(3), Some("[shell] Zephyrine's twin"));
+        assert!(
+            book.mask(SHELL, "[shell] request 7: the", Keep::Kept, live)
+                .is_ok()
+        );
+        assert_eq!(
+            book.line(3),
+            Some("[shell] Zephyrine's twin"),
+            "no key: not whole"
+        );
     }
 
     /// No mask for the kernel, an empty prefix or one past the limit.

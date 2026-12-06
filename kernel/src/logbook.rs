@@ -39,7 +39,7 @@ pub fn record_from(
 
 /// Process `writer`'s lines that start with `prefix` show it alone: those
 /// kept, and with [`Keep::ToCome`] those to come. Under the serial line lock
-/// only ([`crate::serial::mask_quiet`]), so records never find the book taken.
+/// only ([`crate::serial::mask_quiet`]), as every use of the book is.
 /// A writer not `alive` gives its masks' places up.
 pub fn mask(
     writer: u64,
@@ -50,26 +50,32 @@ pub fn mask(
     BOOK.lock().mask(writer, prefix, keep, alive)
 }
 
+/// The book, under the serial line lock, as every record and mask takes it:
+/// so it is never held by a thread that can be switched out while another,
+/// with interrupts off, waits for it.
+fn with_book<R>(f: impl FnOnce(&Book) -> R) -> R {
+    crate::serial::with_line(|| f(&BOOK.lock()))
+}
+
 /// Lines recorded so far (a boot case's check that its lines are still kept).
 pub fn count() -> usize {
-    BOOK.lock().count()
+    with_book(Book::count)
 }
 
 const _: () = assert!(termcore::logbook::WRITERS >= crate::process::MAX_PROCESSES);
 
 /// Whether any kept line holds `word` (a boot case's check).
 pub fn holds(word: &str) -> bool {
-    BOOK.lock().holds(word)
+    with_book(|book| book.holds(word))
 }
 
 /// Prints the latest `n` lines, oldest first. Each is copied out before it is
 /// printed, so printing never holds the book; a hidden piece prints nothing.
 pub fn show(n: usize) {
-    let (first, end) = {
-        let book = BOOK.lock();
+    let (first, end) = with_book(|book| {
         let shown = n.min(book.count()).min(LINES);
         (book.count() - shown, book.count())
-    };
+    });
     if first == end {
         log!("log: nothing yet");
         return;
@@ -77,12 +83,11 @@ pub fn show(n: usize) {
     for index in first..end {
         let mut line = [0u8; LINE_BYTES];
         // A line overwritten since is skipped: its slot holds a newer one.
-        let len = {
-            let book = BOOK.lock();
+        let len = with_book(|book| {
             let text = book.line(index).unwrap_or("");
             line[..text.len()].copy_from_slice(text.as_bytes());
             text.len()
-        };
+        });
         if len > 0 {
             log!("{}", core::str::from_utf8(&line[..len]).unwrap_or(""));
         }

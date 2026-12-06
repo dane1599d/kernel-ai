@@ -4,6 +4,9 @@ use super::*;
 
 /// When the fake keeps a refused rules file: 2026-11-27 04:12 UTC.
 pub(super) const KEPT_NS: u64 = 1_795_752_720_000_000_000;
+/// A `forget_refused` that llm refuses until the next `act`, whose retry of
+/// the owed `new` (the shell's, in `act_with`) gets it taken.
+pub(super) const UNTIL_ACT: &str = "busy until the next act";
 
 impl Host for FakeHost {
     fn now_ns(&self) -> u64 {
@@ -580,6 +583,11 @@ impl Host for FakeHost {
     }
 
     fn act(&self, request: &ActRequest) -> Result<Call, ActError> {
+        // An owed `new` the act's retry gets taken (`UNTIL_ACT`).
+        let refused = self.forget_refused.borrow().clone();
+        if refused.as_deref() == Some(UNTIL_ACT) {
+            *self.forget_refused.borrow_mut() = None;
+        }
         self.act_lines.borrow_mut().push(request.line.clone());
         self.act_states.borrow_mut().push(request.state.clone());
         self.act_reads.borrow_mut().push(request.read.clone());

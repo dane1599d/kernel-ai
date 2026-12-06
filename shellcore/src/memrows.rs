@@ -149,9 +149,9 @@ impl Shell {
     /// them for the next.
     pub(crate) fn forget_conversation(&self) {
         match self.host.forget() {
-            Ok(()) => self.unlog_in_view(),
+            Ok(()) => self.unlog_in_view(u64::MAX),
             Err(why) => {
-                self.memory_book.in_view_owed.set(true);
+                self.memory_book.in_view_owed.set(Some(self.next_id));
                 self.host.audit(&format!(
                     "memory: llm kept its conversation after a memory changed: {why}"
                 ));
@@ -159,21 +159,32 @@ impl Shell {
         }
     }
 
-    /// Once the host's retry got llm to take an owed `new` (on its idle tick
-    /// or before an `act`), the requests it was to mask are masked.
+    /// Once the host's retry got llm to take an owed `new` (on its idle tick,
+    /// or inside a later request's `act`), the requests before the refusal
+    /// are masked. Those after it stay, and so does whether later ones join:
+    /// the retry may have come before such a request's answer, which a later
+    /// request's history then holds.
     pub(crate) fn settle_in_view(&self) {
-        if self.memory_book.in_view_owed.get() && !self.host.forget_owed() {
-            self.unlog_in_view();
+        if let Some(before) = self.memory_book.in_view_owed.get()
+            && !self.host.forget_owed()
+        {
+            self.unlog_in_view(before);
         }
     }
 
-    /// Masks every request in [`crate::memstore::MemoryBook::in_view`] and
-    /// empties it: llm took a `new`.
-    fn unlog_in_view(&self) {
-        self.memory_book.in_view_owed.set(false);
-        self.memory_book.follows.set(false);
-        let in_view = core::mem::take(&mut *self.memory_book.in_view.borrow_mut());
-        for id in in_view {
+    /// Masks each request in [`crate::memstore::MemoryBook::in_view`] before
+    /// request `before` and drops it; with none left after it (llm took the
+    /// `new` at once, `u64::MAX`), later requests join no more.
+    fn unlog_in_view(&self, before: u64) {
+        self.memory_book.in_view_owed.set(None);
+        if before == u64::MAX {
+            self.memory_book.follows.set(false);
+        }
+        let mut in_view = self.memory_book.in_view.borrow_mut();
+        let ids: alloc::vec::Vec<u64> = in_view.iter().copied().filter(|&id| id < before).collect();
+        in_view.retain(|&id| id >= before);
+        drop(in_view);
+        for id in ids {
             self.host.unlog(id, false);
         }
     }

@@ -169,3 +169,56 @@ fn after_the_persons_new_a_request_with_no_memory_in_view_is_not_masked() {
     assert!(masked(&host, 2), "{:?}", host.unlogged.borrow());
     assert!(!masked(&host, 3), "{:?}", host.unlogged.borrow());
 }
+
+/// An owed `new` the retry inside a later request's act gets taken: the
+/// requests before the refusal are masked, and that request's answer, which
+/// came after the `new`, still has the next request join, whose history
+/// holds it.
+#[test]
+fn a_new_taken_inside_an_act_leaves_later_requests_joining() {
+    let car = alloc::format!(r#"{{"name":"say","arguments":{{"text":"Your car is {WORD}."}}}}"#);
+    let (host, mut shell) = with_memory(&alloc::format!("my bike is called {WORD}"));
+    host.calls
+        .borrow_mut()
+        .push_back(remember(&alloc::format!("my car is {WORD}")));
+    assert!(
+        shell
+            .eval(&alloc::format!("remember that my car is {WORD}"))
+            .ok
+    );
+    let forget =
+        |id: u64| alloc::format!(r#"{{"name":"memory_forget","arguments":{{"id":{id}}}}}"#);
+    let calls = [car.clone(), forget(1), car.clone(), car.clone(), forget(2)];
+    host.calls
+        .borrow_mut()
+        .extend(calls.iter().map(|c| call(c)));
+    // 3: State holds the car; 4: forget memory 1, refused and owed.
+    assert!(shell.eval("tell me about my car").ok);
+    *host.forget_refused.borrow_mut() = Some(String::from("busy"));
+    assert!(shell.eval("forget memory 1").ok);
+    *host.forget_refused.borrow_mut() = Some(String::from(super::fake_host::UNTIL_ACT));
+    // 5: the act's retry takes the `new`; its answer echoes the car.
+    assert!(shell.eval("tell me about my car").ok);
+    assert!(
+        !masked(&host, 3),
+        "owed until 5's act: {:?}",
+        host.unlogged.borrow()
+    );
+    shell.sweep_memories();
+    assert!(masked(&host, 3), "{:?}", host.unlogged.borrow());
+    // 6: no State memory, but its history holds 5's answer.
+    assert!(shell.eval("what colour is it").ok);
+    assert!(
+        host.act_states
+            .borrow()
+            .last()
+            .is_some_and(String::is_empty)
+    );
+    assert!(shell.eval("forget memory 2").ok);
+    assert!(
+        masked(&host, 5) && masked(&host, 6),
+        "{:?}",
+        host.unlogged.borrow()
+    );
+    assert!(unmasked(&host).is_empty(), "{:?}", unmasked(&host));
+}
