@@ -110,24 +110,28 @@ plan; the figures come from the `wasmtime-nostd` boot case's log (KVM).
 |---|---|---|
 | It runs: a signed component from CI, native, read-execute | the boot case: `greet` over the canonical ABI, the host's `log`, four traps, a fresh store after them; the `.cwasm` files are byte for byte what CI made | passes |
 | `.text` added at most 8 MiB | 1.19 MiB debug, 0.73 MiB release: `wasmtimespike` minus `probe` on the same target (Wasmtime with the component model, both engines' paths, ed25519 and the program; the `.cwasm` files are in `.rodata`) | passes |
-| Start to first call at most 50 ms under KVM | 2.46 ms, from the kernel asking for the process (loading its debug ELF included) to `fib(20)`'s answer | passes |
+| Start to first call at most 50 ms under KVM | 2.52 ms on 51.0.1 (2.46 ms on 51.0.0), from the kernel asking for the process (loading its debug ELF included) to `fib(20)`'s answer | passes |
 
 Pulley on the host (aarch64 Mac, debug tool), for the shape only: verify 55 us,
 deserialize and link 150 us, instantiate 96 us, first call at 0.33 ms.
 
-## Component figures (boot case `wasmtime-nostd`, KVM shard 3, debug kernel and program; CI run 47622200191 at `2aea4ff9`, Wasmtime 51.0.0)
+## Component figures (boot case `wasmtime-nostd`, KVM shard 3, debug kernel and program)
 
-| | native component |
-|---|---|
-| `.cwasm` size | 13,568 B |
-| ed25519 verify | 154 us |
-| deserialize and link (engine, component, linker, `instantiate_pre`) | 258 us |
-| instantiate | 94 us |
-| start to first call (spawn to `fib(20)` returned) | 2,464 us |
-| traps | unreachable, out of bounds, divide by zero, stack overflow: each the right `Trap` |
+CI run 47626983455 at `09b89e22` (Wasmtime 51.0.1), and run 47622200191 at
+`2aea4ff9` (51.0.0). In 47626983455 the lint job also remade every `.cwasm`
+and its signature and found them byte for byte the committed ones.
 
-The module's figures in the same run: native verify 116 us, deserialize
-133 us, instantiate 32 us, `mix(20 M)` 32.2 ms; Pulley 209.3 ms (6x).
+| | native component, 51.0.1 | 51.0.0 |
+|---|---|---|
+| `.cwasm` size | 13,576 B | 13,568 B |
+| ed25519 verify | 137 us | 154 us |
+| deserialize and link (engine, component, linker, `instantiate_pre`) | 273 us | 258 us |
+| instantiate | 92 us | 94 us |
+| start to first call (spawn to `fib(20)` returned) | 2,524 us | 2,464 us |
+| traps | unreachable, out of bounds, divide by zero, stack overflow: each the right `Trap` | the same |
+
+The module's figures on 51.0.1: native verify 128 us, deserialize 132 us,
+instantiate 53 us, `mix(20 M)` 32.3 ms; Pulley 205.8 ms (6x).
 
 ## Module figures (boot case `wasmtime-nostd`, KVM runner, debug kernel and program; CI run of `ef91f803`)
 
