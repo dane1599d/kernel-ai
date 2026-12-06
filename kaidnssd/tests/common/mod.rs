@@ -57,7 +57,7 @@ pub fn response(answers: Vec<Record>, additional: Vec<Record>) -> Vec<u8> {
         additional,
         ..Message::default()
     };
-    m.encode(9000).unwrap()
+    m.encode(65535).unwrap()
 }
 
 pub const SVC: &str = "_ipp._tcp.local";

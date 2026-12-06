@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 /// of each suffix, so a later name can point at one.
 struct Writer {
     buf: Vec<u8>,
-    seen: Vec<(u16, Vec<Vec<u8>>)>,
+    seen: Vec<(u16, Vec<u8>)>,
     max: usize,
 }
 
@@ -40,13 +40,11 @@ impl Writer {
     }
 
     fn name(&mut self, n: &Name, compress: bool) {
-        let labels = n.labels();
-        for i in 0..labels.len() {
-            let suffix = &labels[i..];
-            let hit = self.seen.iter().find(|(_, s)| {
-                s.len() == suffix.len()
-                    && s.iter().zip(suffix).all(|(a, b)| a.eq_ignore_ascii_case(b))
-            });
+        for suffix in n.suffixes() {
+            let hit = self
+                .seen
+                .iter()
+                .find(|(_, s)| s.eq_ignore_ascii_case(suffix));
             if let (true, Some((off, _))) = (compress, hit) {
                 self.buf.extend_from_slice(&(0xC000 | off).to_be_bytes());
                 return;
@@ -54,8 +52,8 @@ impl Writer {
             if self.buf.len() < 0x4000 {
                 self.seen.push((self.buf.len() as u16, suffix.to_vec()));
             }
-            self.buf.push(labels[i].len() as u8);
-            self.buf.extend_from_slice(&labels[i]);
+            let first = usize::from(suffix[0]) + 1;
+            self.buf.extend_from_slice(&suffix[..first]);
         }
         self.buf.push(0);
     }
@@ -158,33 +156,61 @@ impl Message {
     }
 }
 
-/// An mDNS query for `questions`, with `known` answers for the responders to leave
-/// out (RFC 6762 7.1). If they do not fit in one packet of `max` bytes the rest
-/// follow in more packets, each but the last with the TC bit set (7.2).
-pub fn query_packets(
-    questions: &[Question],
-    known: &[Record],
-    max: usize,
-) -> Result<Vec<Vec<u8>>, Error> {
-    let mut out = Vec::new();
-    let mut w = Writer::new(max);
-    for q in questions {
-        w.question(q)?;
-    }
-    let (mut qd, mut an) = (questions.len(), 0);
-    for r in known {
-        if w.record(r).is_ok() {
-            an += 1;
+/// The packets of an mDNS query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Queries {
+    pub packets: Vec<Vec<u8>>,
+    /// Questions left out because they do not fit a packet of the size asked,
+    /// even alone.
+    pub skipped: usize,
+}
+
+/// Whether a known answer `r` is one for `q`.
+fn answers(q: &Question, r: &Record) -> bool {
+    r.class == q.class
+        && r.name.same(&q.name)
+        && (q.qtype == crate::msg::ANY || q.qtype == r.data.rtype())
+}
+
+/// mDNS queries for `questions`, with `known` answers for the responders to leave
+/// out (RFC 6762 7.1), in packets of at most `max` bytes. Questions go into a
+/// packet while they fit and the rest into the next; each packet lists the known
+/// answers for its own questions, and if they do not all fit the rest follow in
+/// more packets, each but the last with the TC bit set (7.2). A question or a
+/// known answer that cannot fit alone is left out.
+pub fn query_packets(questions: &[Question], known: &[Record], max: usize) -> Queries {
+    let mut out = Queries {
+        packets: Vec::new(),
+        skipped: 0,
+    };
+    let fits_alone = |r: &Record| Writer::new(max).record(r).is_ok();
+    let mut i = 0;
+    while i < questions.len() {
+        let (start, mut w) = (i, Writer::new(max));
+        while i < questions.len() && w.question(&questions[i]).is_ok() {
+            i += 1;
+        }
+        if i == start {
+            out.skipped += 1;
+            i += 1;
             continue;
         }
-        if qd == 0 && an == 0 {
-            return Err(Error::PacketTooBig); // not even alone in a packet
+        let group = &questions[start..i];
+        let (mut qd, mut an) = (group.len(), 0);
+        let mine = known
+            .iter()
+            .filter(|r| group.iter().any(|q| answers(q, r)) && fits_alone(r));
+        for r in mine {
+            if w.record(r).is_ok() {
+                an += 1;
+                continue;
+            }
+            out.packets
+                .push(core::mem::replace(&mut w, Writer::new(max)).finish(0, TC, [qd, an, 0, 0]));
+            qd = 0;
+            an = usize::from(w.record(r).is_ok());
         }
-        out.push(core::mem::replace(&mut w, Writer::new(max)).finish(0, TC, [qd, an, 0, 0]));
-        qd = 0;
-        w.record(r)?;
-        an = 1;
+        out.packets.push(w.finish(0, 0, [qd, an, 0, 0]));
     }
-    out.push(w.finish(0, 0, [qd, an, 0, 0]));
-    Ok(out)
+    out
 }

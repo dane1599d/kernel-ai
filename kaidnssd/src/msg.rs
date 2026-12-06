@@ -142,6 +142,8 @@ impl Message {
             flags: w(2) as u16,
             ..Message::default()
         };
+        // The counts were checked against the bytes left, so these are small.
+        m.questions.reserve_exact(counts[0]);
         let mut pos = 12;
         for _ in 0..counts[0] {
             let (name, p) = read_name(pkt, pos, lim.max_jumps, work)?;
@@ -161,6 +163,7 @@ impl Message {
                 1 => &mut m.authority,
                 _ => &mut m.additional,
             };
+            sec.reserve_exact(*n);
             for _ in 0..*n {
                 let (r, p) = read_record(pkt, pos, lim, work)?;
                 sec.push(r);
@@ -247,6 +250,10 @@ fn read_rdata(
                 }
                 strings.push(s.to_vec());
                 at += 1 + n;
+            }
+            // RFC 6763 6.1: no RDATA and one empty string are the same.
+            if strings.len() == 1 && strings[0].is_empty() {
+                strings.clear();
             }
             RData::Txt(strings)
         }

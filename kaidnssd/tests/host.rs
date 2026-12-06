@@ -24,14 +24,14 @@ fn a_ptr_query_for_ipp_is_the_bytes_the_rfc_shows() {
     want.extend_from_slice(b"\x04_ipp\x04_tcp\x05local\x00");
     want.extend_from_slice(&[0, 12, 0, 1]);
     assert_eq!(
-        query_packets(&[q(SVC, PTR, false)], &[], 1400).unwrap(),
+        query_packets(&[q(SVC, PTR, false)], &[], 1400).packets,
         vec![want.clone()]
     );
     // The QU bit is the top bit of the class.
     let at = want.len() - 2;
     want[at] = 0x80;
     assert_eq!(
-        query_packets(&[q(SVC, PTR, true)], &[], 1400).unwrap(),
+        query_packets(&[q(SVC, PTR, true)], &[], 1400).packets,
         vec![want.clone()]
     );
     let m = Message::parse(&want, &Limits::default()).unwrap();
@@ -42,7 +42,7 @@ fn a_ptr_query_for_ipp_is_the_bytes_the_rfc_shows() {
 fn a_known_answer_is_compressed_against_the_question() {
     let known = ptr(SVC, INST, 4500);
     let p = query_packets(&[q(SVC, PTR, false)], &[known], 1400)
-        .unwrap()
+        .packets
         .remove(0);
     let mut want = vec![0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0];
     want.extend_from_slice(b"\x04_ipp\x04_tcp\x05local\x00\x00\x0C\x00\x01");
@@ -86,7 +86,7 @@ fn every_type_survives_a_round_trip_with_its_bits() {
         &Limits::default(),
     )
     .unwrap();
-    assert_eq!(m.answers[0].data, RData::Txt(vec![vec![]]));
+    assert_eq!(m.answers[0].data, RData::Txt(vec![]));
 }
 
 #[test]
@@ -142,7 +142,7 @@ fn txt_is_read_under_rfc_6763_section_6() {
 fn the_browser_asks_for_what_it_is_missing() {
     let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
     let ask = |b: &mut Browser, now| -> Vec<(u16, String)> {
-        let ps = b.queries(now, false).unwrap();
+        let ps = b.queries(now, false);
         assert_eq!(ps.len(), 1);
         let m = Message::parse(&ps[0], &Limits::default()).unwrap();
         m.questions
@@ -161,7 +161,8 @@ fn the_browser_asks_for_what_it_is_missing() {
         got,
         [(12, SVC.into()), (33, INST.into()), (16, INST.into())]
     );
-    assert_eq!(b.next_query_at(), 3000);
+    // (The PTR that arrived at 10 started the backoff over.)
+    assert_eq!(b.next_query_at(), 2000);
     // With the SRV: the host's addresses.
     b.handle(
         1100,
@@ -183,10 +184,10 @@ fn the_browser_asks_for_what_it_is_missing() {
             (28, "printer.local".into())
         ]
     );
-    assert_eq!(b.next_query_at(), 7000);
+    assert_eq!(b.next_query_at(), 4000);
     // With everything: the PTR again, and it lists the PTR it holds.
     b.handle(3100, &printer_reply()).unwrap();
-    let ps = b.queries(3200, true).unwrap();
+    let ps = b.queries(3200, true);
     let m = Message::parse(&ps[0], &Limits::default()).unwrap();
     assert_eq!(m.questions.len(), 1);
     assert!(m.questions[0].unicast);
@@ -199,7 +200,7 @@ fn known_answers_that_do_not_fit_follow_in_more_packets_with_tc() {
     let known: Vec<_> = (0..40)
         .map(|i| ptr(SVC, &format!("Printer number {i}._ipp._tcp.local"), 4000))
         .collect();
-    let ps = query_packets(&[q(SVC, PTR, false)], &known, 300).unwrap();
+    let ps = query_packets(&[q(SVC, PTR, false)], &known, 300).packets;
     assert!(ps.len() > 2);
     let mut got = vec![];
     for (i, p) in ps.iter().enumerate() {
@@ -210,15 +211,28 @@ fn known_answers_that_do_not_fit_follow_in_more_packets_with_tc() {
         got.extend(m.answers);
     }
     assert_eq!(got, known);
-    // One record that cannot fit alone is an error, not a loop.
-    assert_eq!(
-        query_packets(&[], &known[..1], 20),
-        Err(Error::PacketTooBig)
-    );
-    assert_eq!(
-        query_packets(&[q(SVC, PTR, false)], &[], 20),
-        Err(Error::PacketTooBig)
-    );
+    // A known answer that cannot fit alone is left out, and so is a question; and
+    // a question that does not fit beside the others starts the next packet.
+    let tiny = query_packets(&[], &known[..1], 20);
+    assert_eq!((tiny.packets.len(), tiny.skipped), (0, 0));
+    let none = query_packets(&[q(SVC, PTR, false)], &[], 20);
+    assert_eq!((none.packets.len(), none.skipped), (0, 1));
+    let qs: Vec<_> = (0..6)
+        .map(|i| q(&format!("host{i}.local"), 1, false))
+        .collect();
+    let two = query_packets(&qs, &[], 40);
+    assert!(two.packets.len() >= 3 && two.skipped == 0);
+    let total: usize = two
+        .packets
+        .iter()
+        .map(|p| {
+            Message::parse(p, &Limits::default())
+                .unwrap()
+                .questions
+                .len()
+        })
+        .sum();
+    assert_eq!(total, 6);
 }
 
 #[test]
@@ -244,7 +258,7 @@ fn records_expire_and_are_refreshed_by_their_ttl() {
     let mut big = r.clone();
     big.ttl = u32::MAX >> 1;
     c.insert(0, &big).unwrap();
-    assert_eq!(c.get(0, &name, 1)[0].1, 86_400);
+    assert_eq!(c.get(0, &name, 1)[0].1, 4500);
 }
 
 #[test]
@@ -333,4 +347,129 @@ fn what_is_not_for_the_browser_is_left_out() {
     assert!(b.handle(0, &printer_reply()).is_ok());
     assert_eq!(b.cache().len(), 5);
     let _ = TXT;
+}
+
+#[test]
+fn a_subtype_is_browsed_by_its_own_ptr_and_resolved_under_the_base_type() {
+    let sub = "_universal._sub._ipp._tcp.local";
+    let mut b = Browser::new(&n(sub), Limits::default()).unwrap();
+    // The PTR is at the subtype name; the instance, its SRV and TXT at the base.
+    let reply = response(
+        vec![ptr(sub, INST, 4500)],
+        vec![
+            srv(INST, 631, "printer.local", 120, true),
+            a("printer.local", [10, 0, 0, 5], 120),
+        ],
+    );
+    assert_eq!(b.handle(0, &reply), Ok(3));
+    let v = b.instances(0);
+    assert_eq!((v.len(), v[0].port), (1, 631));
+    let m = Message::parse(&b.queries(0, false)[0], &Limits::default()).unwrap();
+    assert_eq!(m.questions[0].name.to_dotted(), sub);
+    // The base type's own PTRs are not this browser's.
+    let mut other = Browser::new(&n(sub), Limits::default()).unwrap();
+    assert_eq!(
+        other.handle(0, &response(vec![ptr(SVC, INST, 4500)], vec![])),
+        Ok(0)
+    );
+}
+
+#[test]
+fn an_srv_target_may_be_a_pointer_and_the_two_empty_txt_forms_are_one() {
+    // Two answers: an A for printer.local at offset 12, then an SRV whose target
+    // is a pointer to that name.
+    let owner = raw_name(&[b"printer", b"local"]);
+    let a_rr = raw_rr(&owner, 1, 60, &[1, 2, 3, 4]);
+    let srv = raw_rr(&raw_name(&[b"x"]), 33, 60, &[0, 1, 0, 2, 2, 119, 0xC0, 12]);
+    let m = Message::parse(
+        &[header(0x8400, 0, 2, 0, 0), a_rr, srv].concat(),
+        &Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        m.answers[1].data,
+        RData::Srv {
+            priority: 1,
+            weight: 2,
+            port: 631,
+            target: n("printer.local")
+        }
+    );
+    let t = |rdata: &[u8]| {
+        Message::parse(
+            &one_answer(&raw_rr(&raw_name(&[b"x"]), 16, 60, rdata)),
+            &Limits::default(),
+        )
+        .unwrap()
+        .answers
+        .remove(0)
+        .data
+    };
+    assert_eq!(t(&[]), t(&[0]));
+    assert_eq!(t(&[]), RData::Txt(vec![]));
+    assert_eq!(t(&[0, 0]), RData::Txt(vec![vec![], vec![]]));
+}
+
+#[test]
+fn a_new_instance_restarts_the_backoff_but_not_within_a_second_of_the_last_query() {
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    for t in [0, 1000, 3000, 7000] {
+        b.queries(t, false);
+    }
+    assert_eq!(b.next_query_at(), 15_000);
+    b.handle(7100, &response(vec![ptr(SVC, INST, 4500)], vec![]))
+        .unwrap();
+    assert_eq!(b.next_query_at(), 8000); // a second after the query at 7000
+    b.queries(8000, false);
+    assert_eq!(b.next_query_at(), 9000); // the interval started over
+    // Something already known changes nothing.
+    b.handle(8100, &response(vec![ptr(SVC, INST, 4500)], vec![]))
+        .unwrap();
+    assert_eq!(b.next_query_at(), 9000);
+}
+
+#[test]
+fn a_full_cache_drops_the_entry_nearest_expiry_for_one_that_outlives_it() {
+    let mut c = Cache::new(Limits {
+        max_cache: 3,
+        ..Limits::default()
+    });
+    for (i, ttl) in [(1u8, 50), (2, 20), (3, 80)] {
+        c.insert(0, &a(&format!("h{i}.local"), [i; 4], ttl))
+            .unwrap();
+    }
+    // 60 s outlives the 20 s entry: it goes. 10 s outlives nothing: refused.
+    assert_eq!(
+        c.insert(1000, &a("h4.local", [4; 4], 60)),
+        Ok(Insert::Stored)
+    );
+    assert!(c.get(1000, &n("h2.local"), 1).is_empty());
+    assert_eq!(
+        c.insert(1000, &a("h5.local", [5; 4], 10)),
+        Err(Error::CacheFull)
+    );
+    assert_eq!(c.len(), 3);
+    // Entries of one key that have expired are swept before the key is refused.
+    let mut c = Cache::new(Limits {
+        max_per_key: 2,
+        ..Limits::default()
+    });
+    c.insert(0, &a("h.local", [1; 4], 5)).unwrap();
+    c.insert(0, &a("h.local", [2; 4], 5)).unwrap();
+    assert_eq!(c.insert(6000, &a("h.local", [3; 4], 5)), Ok(Insert::Stored));
+    assert_eq!(c.len(), 1);
+}
+
+#[test]
+fn a_clock_that_goes_backwards_does_not_panic() {
+    let mut c = Cache::new(Limits::default());
+    c.insert(10_000, &ptr(SVC, INST, 100)).unwrap();
+    assert_eq!(c.known_answers(0, &q(SVC, PTR, false)).len(), 1);
+    assert_eq!(c.get(0, &n(SVC), PTR).len(), 1);
+    c.insert(5, &ptr(SVC, INST, 0)).unwrap();
+    c.expire(0);
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    b.handle(10_000, &printer_reply()).unwrap();
+    assert_eq!(b.instances(0).len(), 1);
+    b.queries(0, false);
 }

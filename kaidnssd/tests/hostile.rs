@@ -462,9 +462,10 @@ fn noise_never_panics_and_costs_in_proportion_to_its_length() {
         one_answer(&raw_rr(&raw_name(&[b"h"]), 16, 9, &[2, b'a', b'b'])),
     ];
     let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
-    let mut ok = 0;
+    let (mut ok, mut mutated) = (0, 0);
     for round in 0..6000u64 {
         let mut p = seeds[round as usize % seeds.len()].clone();
+        let seed = p.clone();
         for _ in 0..(next() % 5) {
             let i = next() as usize % p.len();
             p[i] = next() as u8;
@@ -473,18 +474,138 @@ fn noise_never_panics_and_costs_in_proportion_to_its_length() {
             p.truncate(next() as usize % (p.len() + 1));
         }
         let mut w = 0;
-        ok += Message::parse_counted(&p, &Limits::default(), &mut w).is_ok() as u32;
+        let parsed = Message::parse_counted(&p, &Limits::default(), &mut w).is_ok();
+        if p != seed {
+            mutated += 1;
+            ok += parsed as u32;
+        }
         assert!(
             w <= 30 * p.len() as u64 + 300,
             "{w} steps for {} bytes",
             p.len()
         );
+        let before = b.work();
         let _ = b.handle(round * 100, &p);
+        assert!(
+            b.work() - before <= 3 * p.len() as u64 + 600,
+            "handle took {} steps for {} bytes",
+            b.work() - before,
+            p.len()
+        );
         let _ = b.instances(round * 100);
         if round % 500 == 0 {
             b.expire(round * 100);
         }
     }
-    assert!(ok > 500, "{ok} of the noise parsed");
+    assert!(
+        mutated > 4000 && ok > 300,
+        "{ok} of {mutated} changed packets parsed"
+    );
     let _ = (PTR, Name::default());
+}
+
+/// 128 instances whose names share 59 bytes, so name compares are long.
+fn planted(max_cache: usize) -> Browser {
+    let lim = Limits {
+        max_cache,
+        ..Limits::default()
+    };
+    let mut b = Browser::new(&n(SVC), lim).unwrap();
+    let ptrs = (0..128)
+        .map(|i| {
+            ptr(
+                SVC,
+                &format!("{}{i:03}._ipp._tcp.local", "x".repeat(59)),
+                4500,
+            )
+        })
+        .collect();
+    b.handle(0, &response(ptrs, vec![])).unwrap();
+    b
+}
+
+fn tiny_txts(count: usize) -> Vec<u8> {
+    let recs = (0..count).map(|i| {
+        let owner = format!("{}{:03}._ipp._tcp.local", "x".repeat(59), i % 128);
+        txt(&owner, &[&format!("{i}")], 100 + i as u32)
+    });
+    response(vec![], recs.collect())
+}
+
+#[test]
+fn handle_costs_a_lookup_per_record_even_with_the_cache_full_of_instances() {
+    let pkt = tiny_txts(741);
+    assert!(pkt.len() > 9000);
+    // Room for every record: no eviction at all.
+    let mut b = planted(2048);
+    let (w0, c0) = (b.work(), b.cache().work());
+    assert!(b.handle(10, &pkt).is_ok());
+    assert_eq!(b.cache().len(), 128 + 741);
+    // The sets of instances (128) once, then each record looked at once a pass.
+    assert!(
+        b.work() - w0 <= 128 + 3 * 741 + 8,
+        "{} steps",
+        b.work() - w0
+    );
+    // A record scans the few under its own name twice (flush, sweep), at most 16.
+    assert!(
+        b.cache().work() - c0 <= 128 + 741 * 2 * 16,
+        "{} cache steps",
+        b.cache().work() - c0
+    );
+    // A full cache: every record that outlives the nearest to expiry evicts it, by
+    // a scan of the cache, so the cache's work is bounded by records times its size.
+    let mut b = planted(200);
+    let (w0, c0) = (b.work(), b.cache().work());
+    assert!(b.handle(10, &pkt).is_ok());
+    assert_eq!(b.cache().len(), 200);
+    assert!(b.work() - w0 <= 128 + 3 * 741 + 8);
+    let bound = 741 * (200 + 16) + 3 * 200;
+    assert!(
+        b.cache().work() - c0 <= bound as u64,
+        "{} cache steps",
+        b.cache().work() - c0
+    );
+}
+
+#[test]
+fn six_srvs_with_the_longest_hosts_do_not_stop_the_querying() {
+    let host = |c: char| {
+        let l = |n: usize| c.to_string().repeat(n);
+        format!("{}.{}.{}.{}", l(63), l(63), l(63), l(61))
+    };
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    let srvs = "abcdef"
+        .chars()
+        .map(|c| srv(INST, 631, &host(c), 120, true))
+        .collect();
+    let reply = response(
+        vec![ptr(SVC, INST, 4500)],
+        [srvs, vec![txt(INST, &[], 100)]].concat(),
+    );
+    assert_eq!(b.handle(0, &reply), Ok(8));
+    let packets = b.queries(5, false);
+    // The PTR question first, then the 12 address questions of about 260 bytes each
+    // in as many packets as it takes, none over 1,400 bytes.
+    assert!(packets.len() >= 2);
+    let mut qs = vec![];
+    for p in &packets {
+        assert!(p.len() <= 1400);
+        qs.extend(Message::parse(p, &Limits::default()).unwrap().questions);
+    }
+    assert_eq!(qs[0].qtype, PTR);
+    assert_eq!(qs.len(), 1 + 12);
+    assert_eq!(b.next_query_at(), 1005);
+    // A question that cannot fit alone is left out, and the rest still go.
+    let mut small = Browser::new(
+        &n(SVC),
+        Limits {
+            max_packet: 100,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    small.handle(0, &reply).unwrap();
+    let packets = small.queries(0, false);
+    assert!(!packets.is_empty() && small.next_query_at() == 1000);
 }

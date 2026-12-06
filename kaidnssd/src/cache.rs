@@ -28,14 +28,19 @@ struct Entry {
 
 type Key = (Vec<u8>, u16, u16);
 
-/// Records by name, type and class. Times are the caller's milliseconds. An
-/// operation costs the work of finding its key (logarithmic) and scanning the
-/// entries under it (at most `max_per_key`); [`Cache::expire`] scans them all.
+/// Records by name, type and class. Times are the caller's milliseconds and must
+/// not go backwards. An insert costs the work of finding its key (logarithmic)
+/// and scanning the entries under it (at most `max_per_key`); when the cache is
+/// full it also sweeps the expired entries (once for each `now`) and, to make room,
+/// scans for the entry nearest expiry (at most `max_cache`). [`Cache::work`]
+/// counts the entries looked at.
 #[derive(Clone, Debug)]
 pub struct Cache {
     map: BTreeMap<Key, Vec<Entry>>,
     count: usize,
     lim: Limits,
+    swept: Option<u64>,
+    work: u64,
 }
 
 fn key(name: &Name, rtype: u16, class: u16) -> Key {
@@ -48,6 +53,8 @@ impl Cache {
             map: BTreeMap::new(),
             count: 0,
             lim,
+            swept: None,
+            work: 0,
         }
     }
 
@@ -60,14 +67,22 @@ impl Cache {
         self.count == 0
     }
 
+    /// Entries looked at by inserts and sweeps so far.
+    pub fn work(&self) -> u64 {
+        self.work
+    }
+
     /// Take a record in. A record with the cache-flush bit first drops the others
     /// of its name, type and class that arrived more than a second ago (10.2).
+    /// When there is no room, the entry nearest expiry goes if it expires before
+    /// this one would, else this one is refused with [`Error::CacheFull`].
     pub fn insert(&mut self, now: u64, rec: &Record) -> Result<Insert, Error> {
         let k = key(&rec.name, rec.data.rtype(), rec.class);
         let ttl = u64::from(rec.ttl.min(self.lim.max_ttl));
         if let (true, Some(v)) = (rec.cache_flush, self.map.get_mut(&k)) {
             let before = v.len();
             v.retain(|e| e.received.saturating_add(1000) > now || e.rec.data.same(&rec.data));
+            self.work += before as u64;
             self.count -= before - v.len();
         }
         let same = |e: &Entry| e.rec.data.same(&rec.data);
@@ -90,31 +105,79 @@ impl Cache {
         if ttl == 0 {
             return Ok(Insert::Ignored);
         }
-        if self.count >= self.lim.max_cache {
-            self.expire(now);
+        let expires = now.saturating_add(ttl * 1000);
+        // Make room under this key, then in the cache.
+        if let Some(v) = self.map.get_mut(&k) {
+            let before = v.len();
+            v.retain(|e| e.expires > now);
+            self.work += before as u64;
+            self.count -= before - v.len();
         }
-        let per = self.map.get(&k).map_or(0, Vec::len);
-        if self.count >= self.lim.max_cache || per >= self.lim.max_per_key {
+        if self.map.get(&k).map_or(0, Vec::len) >= self.lim.max_per_key
+            && !self.evict(Some(&k), expires)
+        {
             return Err(Error::CacheFull);
+        }
+        if self.count >= self.lim.max_cache {
+            if self.swept != Some(now) {
+                self.expire(now);
+            }
+            if self.count >= self.lim.max_cache && !self.evict(None, expires) {
+                return Err(Error::CacheFull);
+            }
         }
         let e = Entry {
             rec: rec.clone(),
             received: now,
-            expires: now.saturating_add(ttl * 1000),
+            expires,
         };
         self.map.entry(k).or_default().push(e);
         self.count += 1;
         Ok(Insert::Stored)
     }
 
+    /// Drop the entry nearest expiry (of one key, or of all) if it expires before
+    /// `before`.
+    fn evict(&mut self, only: Option<&Key>, before: u64) -> bool {
+        let mut best: Option<(u64, &Key, usize)> = None;
+        let mut seen = 0u64;
+        for (k, v) in &self.map {
+            if only.is_some_and(|o| o != k) {
+                continue;
+            }
+            for (i, e) in v.iter().enumerate() {
+                seen += 1;
+                if best.is_none_or(|b| e.expires < b.0) {
+                    best = Some((e.expires, k, i));
+                }
+            }
+        }
+        self.work += seen;
+        let Some((exp, k, i)) = best.map(|(e, k, i)| (e, k.clone(), i)) else {
+            return false;
+        };
+        if exp >= before {
+            return false;
+        }
+        let v = self.map.get_mut(&k).expect("the key was just found");
+        v.remove(i);
+        if v.is_empty() {
+            self.map.remove(&k);
+        }
+        self.count -= 1;
+        true
+    }
+
     /// Drop what has expired; how many entries went.
     pub fn expire(&mut self, now: u64) -> usize {
         let before = self.count;
+        self.work += before as u64;
         self.map.retain(|_, v| {
             v.retain(|e| e.expires > now);
             !v.is_empty()
         });
         self.count = self.map.values().map(Vec::len).sum();
+        self.swept = Some(now);
         before - self.count
     }
 
@@ -144,8 +207,11 @@ impl Cache {
                 continue;
             };
             for e in v.iter().filter(|e| e.expires > now) {
-                let (left, whole) = (e.expires - now, e.expires - e.received);
-                if left * 2 > whole {
+                let (left, whole) = (
+                    e.expires.saturating_sub(now),
+                    e.expires.saturating_sub(e.received),
+                );
+                if left.saturating_mul(2) > whole {
                     out.push(Record {
                         ttl: left.div_ceil(1000) as u32,
                         ..e.rec.clone()

@@ -15,9 +15,14 @@
 //!   [`sd::Instance`]s with the TXT read under RFC 6763 section 6.
 //!
 //! Counts are checked against the packet's length before anything is allocated
-//! for them, and every cap is in [`Limits`]. Not done: re-querying at 80% of a
-//! TTL, probing and announcing (this is the querier's half only), and the
-//! responder's side.
+//! for them, and every cap is in [`Limits`].
+//!
+//! The caller's part: `now` must not go backwards (the arithmetic saturates, but
+//! the answers would be wrong); and the source of a packet is the caller's to
+//! check, since [`sd::Browser::handle`] sees only bytes: RFC 6762 6 wants port
+//! 5353 and 11 wants an on-link source. Not done: re-querying at 80% of a TTL,
+//! probing and announcing (this is the querier's half only), and the responder's
+//! side.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -80,7 +85,10 @@ pub struct Limits {
     pub max_per_key: usize,
     /// Instances of one service type.
     pub max_instances: usize,
-    /// The most a TTL counts for, in seconds.
+    /// Records of one name and type that are kept (more are refused); it bounds the
+    /// conflicting SRVs, TXTs and addresses of one instance or host.
+    pub max_rr_per_name: usize,
+    /// The most a TTL counts for, in seconds (RFC 6762 10 recommends 75 minutes).
     pub max_ttl: u32,
     /// The size of the packets this crate writes.
     pub max_packet: usize,
@@ -95,7 +103,8 @@ impl Default for Limits {
             max_cache: 2048,
             max_per_key: 256,
             max_instances: 128,
-            max_ttl: 86_400,
+            max_rr_per_name: 16,
+            max_ttl: 4500,
             max_packet: 1400,
         }
     }

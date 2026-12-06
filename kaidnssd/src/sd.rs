@@ -1,11 +1,12 @@
 //! DNS-SD browsing (RFC 6763): a service type's PTR records, each instance's
 //! SRV and TXT, each host's addresses.
 
-use crate::cache::Cache;
+use crate::cache::{Cache, Insert};
 use crate::enc::query_packets;
-use crate::msg::{A, AAAA, IN, Message, PTR, Question, RData, Record, SRV, TXT};
+use crate::msg::{A, AAAA, IN, Message, PTR, QR, Question, RData, Record, SRV, TXT};
 use crate::name::Name;
 use crate::{Error, Limits};
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::net::IpAddr;
@@ -58,32 +59,50 @@ impl Instance {
     }
 }
 
-/// Browses one service type, such as `_ipp._tcp.local`.
+/// Browses one service type, such as `_ipp._tcp.local`, or one of its subtypes,
+/// such as `_universal._sub._ipp._tcp.local`: the PTR query and answers use the
+/// name given, and the instances are always named under the base type.
 #[derive(Clone, Debug)]
 pub struct Browser {
     service: Name,
+    base: Name,
     cache: Cache,
     lim: Limits,
     next_at: u64,
     interval: u64,
+    last_query: u64,
     refused: u64,
+    work: u64,
 }
 
 const MAX_INTERVAL: u64 = 3_600_000;
-const QUESTIONS_PER_PACKET: usize = 16;
 
 impl Browser {
     pub fn new(service: &Name, lim: Limits) -> Result<Browser, Error> {
         if service.is_root() {
             return Err(Error::BadName);
         }
+        // `Sub._sub.Base`: the instances are `Name.Base`, not `Name.Sub._sub.Base`.
+        let is_sub = service.label_count() >= 3
+            && service
+                .labels()
+                .nth(1)
+                .is_some_and(|l| l.eq_ignore_ascii_case(b"_sub"));
+        let base = if is_sub {
+            service.skip(2)
+        } else {
+            service.clone()
+        };
         Ok(Browser {
             service: service.clone(),
+            base,
             cache: Cache::new(lim),
             lim,
             next_at: 0,
             interval: 1000,
+            last_query: 0,
             refused: 0,
+            work: 0,
         })
     }
 
@@ -96,16 +115,22 @@ impl Browser {
         self.refused
     }
 
-    fn is_instance(&self, n: &Name) -> bool {
-        n.labels().len() == self.service.labels().len() + 1 && n.ends_with(&self.service)
+    /// Records looked at and set entries built by [`Browser::handle`] so far (the
+    /// cache's own count is [`Cache::work`]).
+    pub fn work(&self) -> u64 {
+        self.work
     }
 
+    fn is_instance(&self, n: &Name) -> bool {
+        n.label_count() == self.base.label_count() + 1 && n.ends_with(&self.base)
+    }
+
+    /// The instances with a live PTR (the cache holds each only once).
     fn ptr_targets(&self, now: u64) -> Vec<&Name> {
-        let mut v: Vec<&Name> = Vec::new();
+        let mut v = Vec::new();
         for (r, _) in self.cache.get(now, &self.service, PTR) {
-            match &r.data {
-                RData::Ptr(t) if !v.iter().any(|o| o.same(t)) => v.push(t),
-                _ => {}
+            if let RData::Ptr(t) = &r.data {
+                v.push(t);
             }
         }
         v
@@ -121,72 +146,121 @@ impl Browser {
         v
     }
 
-    /// Take in a packet from the network. A query, or a response with an error, is
-    /// ignored. In a response only what answers this browser is kept, and only
-    /// what a PTR for an instance leads to: its SRV and TXT, then its host's
-    /// addresses. Returns how many records were kept; a cap that was full is
-    /// counted in [`Browser::refused`] and reported once everything else was
-    /// taken. A packet that does not parse changes nothing.
+    /// Whether there is room for `r` among the records of its name and type.
+    fn room(&self, now: u64, r: &Record) -> bool {
+        let held = self.cache.get(now, &r.name, r.data.rtype());
+        held.len() < self.lim.max_rr_per_name || held.iter().any(|(h, _)| h.data.same(&r.data))
+    }
+
+    /// Take in a packet from the network (its source is the caller's to check:
+    /// port 5353 and on-link). A query, or a response with an error, is ignored
+    /// before it is read. In a response only what answers this browser is kept,
+    /// and only what a PTR for an instance leads to: its SRV and TXT, then its
+    /// host's addresses. Returns how many records were kept; a cap that was
+    /// full is counted in [`Browser::refused`] and reported once everything else
+    /// was taken. A packet that does not parse changes nothing.
+    ///
+    /// The sets of instances and hosts are built once per packet, so a record
+    /// costs a lookup and a scan of the few records under its name.
     pub fn handle(&mut self, now: u64, pkt: &[u8]) -> Result<usize, Error> {
-        let msg = Message::parse(pkt, &self.lim)?;
-        if !msg.is_response() || msg.opcode() != 0 || msg.rcode() != 0 {
-            return Ok(0);
-        }
-        let recs: Vec<&Record> = msg
-            .answers
-            .iter()
-            .chain(&msg.additional)
-            .filter(|r| r.class == IN)
-            .collect();
-        let (mut taken, mut err) = (0, None);
-        for pass in 0..3 {
-            for r in &recs {
-                let mut r = (*r).clone();
-                let keep = match (pass, &r.data) {
-                    (0, RData::Ptr(t)) if r.name.same(&self.service) && self.is_instance(t) => {
-                        // PTR sets are shared: a flush bit on one must not clear the rest.
-                        r.cache_flush = false;
-                        let held = self.ptr_targets(now);
-                        if held.iter().any(|o| o.same(t)) || held.len() < self.lim.max_instances {
-                            Some(true)
-                        } else {
-                            Some(false) // a new instance past the cap
-                        }
-                    }
-                    (1, RData::Srv { .. } | RData::Txt(_)) => {
-                        let known = self.ptr_targets(now).iter().any(|o| o.same(&r.name));
-                        (self.is_instance(&r.name) && known).then_some(true)
-                    }
-                    (2, RData::A(_) | RData::Aaaa(_)) => {
-                        let hosted = |i: &Name| {
-                            self.srv_targets(now, i)
-                                .iter()
-                                .any(|(h, _)| h.same(&r.name))
-                        };
-                        self.ptr_targets(now)
-                            .into_iter()
-                            .any(hosted)
-                            .then_some(true)
-                    }
-                    _ => None,
-                };
-                match keep {
-                    None => continue,
-                    Some(false) => {
-                        self.refused += 1;
-                        err.get_or_insert(Error::TooMany);
-                        continue;
-                    }
-                    Some(true) => {}
-                }
-                match self.cache.insert(now, &r) {
-                    Ok(_) => taken += 1,
-                    Err(e) => {
-                        self.refused += 1;
-                        err.get_or_insert(e);
-                    }
-                }
+        if let [_, _, hi, lo, ..] = pkt {
+            let flags = u16::from_be_bytes([*hi, *lo]);
+            if flags & QR == 0 || flags >> 11 & 0xF != 0 || flags & 0xF != 0 {
+                return Ok(0);
             }
+        }
+        let msg = Message::parse(pkt, &self.lim)?;
+        self.cache.expire(now);
+        let recs = || {
+            msg.answers
+                .iter()
+                .chain(&msg.additional)
+                .filter(|r| r.class == IN)
+        };
+        let (mut taken, mut err, mut fresh) = (0, None, false);
+        let mut refuse = |this: &mut Browser, e: Error| {
+            this.refused += 1;
+            err.get_or_insert(e);
+        };
+        let mut insts: BTreeSet<Vec<u8>> =
+            self.ptr_targets(now).iter().map(|t| t.canon()).collect();
+        self.work += insts.len() as u64;
+        for r in recs() {
+            self.work += 1;
+            let RData::Ptr(t) = &r.data else { continue };
+            if !r.name.same(&self.service) || !self.is_instance(t) {
+                continue;
+            }
+            let c = t.canon();
+            if !insts.contains(&c) && insts.len() >= self.lim.max_instances {
+                refuse(self, Error::TooMany);
+                continue;
+            }
+            // PTR sets are shared: a flush bit on one must not clear the rest.
+            let done = if r.cache_flush {
+                self.cache.insert(
+                    now,
+                    &Record {
+                        cache_flush: false,
+                        ..r.clone()
+                    },
+                )
+            } else {
+                self.cache.insert(now, r)
+            };
+            match done {
+                Ok(Insert::Stored) => {
+                    (taken, fresh) = (taken + 1, true);
+                    insts.insert(c);
+                }
+                Ok(_) => taken += 1,
+                Err(e) => refuse(self, e),
+            }
+        }
+        for r in recs() {
+            self.work += 1;
+            if !matches!(r.data, RData::Srv { .. } | RData::Txt(_)) || !self.is_instance(&r.name) {
+                continue;
+            }
+            if !insts.contains(&r.name.canon()) {
+                continue;
+            }
+            if !self.room(now, r) {
+                refuse(self, Error::CacheFull);
+                continue;
+            }
+            match self.cache.insert(now, r) {
+                Ok(i) => {
+                    taken += 1;
+                    fresh |= i == Insert::Stored && r.data.rtype() == SRV;
+                }
+                Err(e) => refuse(self, e),
+            }
+        }
+        let mut hosts = BTreeSet::new();
+        for i in self.ptr_targets(now) {
+            hosts.extend(self.srv_targets(now, i).iter().map(|(h, _)| h.canon()));
+        }
+        self.work += hosts.len() as u64;
+        for r in recs() {
+            self.work += 1;
+            if !matches!(r.data, RData::A(_) | RData::Aaaa(_)) || !hosts.contains(&r.name.canon()) {
+                continue;
+            }
+            if !self.room(now, r) {
+                refuse(self, Error::CacheFull);
+                continue;
+            }
+            match self.cache.insert(now, r) {
+                Ok(_) => taken += 1,
+                Err(e) => refuse(self, e),
+            }
+        }
+        if fresh {
+            // Something new to ask about: start the backoff over, though no
+            // sooner than a second after the last query (RFC 6762 5.2).
+            self.interval = 1000;
+            self.next_at = self.next_at.min(self.last_query.saturating_add(1000));
         }
         err.map_or(Ok(taken), Err)
     }
@@ -253,7 +327,8 @@ impl Browser {
     }
 
     /// When to call [`Browser::queries`] next (1 s after the last, then 2 s, 4 s and
-    /// so on up to an hour, RFC 6762 5.2).
+    /// so on up to an hour, RFC 6762 5.2; sooner, but not within a second of the
+    /// last, when a new instance or SRV has come in).
     pub fn next_query_at(&self) -> u64 {
         self.next_at
     }
@@ -261,8 +336,10 @@ impl Browser {
     /// The query packets to send now: the PTR question, then the SRV and TXT
     /// questions of instances missing them and the address questions of hosts
     /// missing them, each with the known answers held (more than half their TTL
-    /// left). `unicast` sets the QU bit on the PTR question.
-    pub fn queries(&mut self, now: u64, unicast: bool) -> Result<Vec<Vec<u8>>, Error> {
+    /// left). `unicast` sets the QU bit on the PTR question. Questions fill a
+    /// packet and the rest go in the next; one that cannot fit a packet alone is
+    /// left out. The schedule always moves on.
+    pub fn queries(&mut self, now: u64, unicast: bool) -> Vec<Vec<u8>> {
         let q = |name: &Name, qtype, unicast| Question {
             name: name.clone(),
             qtype,
@@ -286,17 +363,15 @@ impl Browser {
                 }
             }
         }
-        let mut out = Vec::new();
-        for chunk in qs.chunks(QUESTIONS_PER_PACKET) {
-            let known: Vec<Record> = chunk
-                .iter()
-                .flat_map(|q| self.cache.known_answers(now, q))
-                .collect();
-            out.extend(query_packets(chunk, &known, self.lim.max_packet)?);
-        }
+        let known: Vec<Record> = qs
+            .iter()
+            .flat_map(|q| self.cache.known_answers(now, q))
+            .collect();
+        let out = query_packets(&qs, &known, self.lim.max_packet).packets;
+        self.last_query = now;
         self.next_at = now.saturating_add(self.interval);
         self.interval = (self.interval * 2).min(MAX_INTERVAL);
-        Ok(out)
+        out
     }
 
     /// Drop expired entries; how many went.
