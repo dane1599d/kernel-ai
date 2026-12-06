@@ -169,6 +169,18 @@ pub fn print_quiet_from(writer: u64, piece: bool, args: fmt::Arguments) {
     });
 }
 
+/// Masks process `writer`'s log lines that start with `prefix`
+/// ([`crate::logbook::mask`]) under the line lock, as every record is, so
+/// no record finds the book taken by a mask.
+pub fn mask_quiet(
+    writer: u64,
+    prefix: &str,
+    keep: termcore::logbook::Keep,
+    alive: impl Fn(u64) -> bool,
+) -> Result<(), termcore::logbook::Refused> {
+    with_line(|| crate::logbook::mask(writer, prefix, keep, alive))
+}
+
 /// How many times [`take_line_for_report`] tries for the line before it takes it
 /// anyway: a second or more of spinning, longer than any one line takes.
 const REPORT_LINE_TRIES: u32 = 20_000_000;

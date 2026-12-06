@@ -9,7 +9,7 @@
 use crate::log;
 use core::fmt;
 use spin::Mutex;
-use termcore::logbook::{Book, KERNEL, LINE_BYTES, LINES};
+use termcore::logbook::{Book, KERNEL, Keep, LINE_BYTES, LINES};
 
 static BOOK: Mutex<Book> = Mutex::new(Book::new());
 
@@ -37,11 +37,25 @@ pub fn record_from(
     Some((shown, line.len()))
 }
 
-/// Process `writer`'s lines that start with `prefix` show it alone from now
-/// on, those already kept included.
-pub fn mask(writer: u64, prefix: &str) -> Result<(), termcore::logbook::Refused> {
-    BOOK.lock().mask(writer, prefix)
+/// Process `writer`'s lines that start with `prefix` show it alone: those
+/// kept, and with [`Keep::ToCome`] those to come. Under the serial line lock
+/// only ([`crate::serial::mask_quiet`]), so records never find the book taken.
+/// A writer not `alive` gives its masks' places up.
+pub fn mask(
+    writer: u64,
+    prefix: &str,
+    keep: Keep,
+    alive: impl Fn(u64) -> bool,
+) -> Result<(), termcore::logbook::Refused> {
+    BOOK.lock().mask(writer, prefix, keep, alive)
 }
+
+/// Lines recorded so far (a boot case's check that its lines are still kept).
+pub fn count() -> usize {
+    BOOK.lock().count()
+}
+
+const _: () = assert!(termcore::logbook::WRITERS >= crate::process::MAX_PROCESSES);
 
 /// Whether any kept line holds `word` (a boot case's check).
 pub fn holds(word: &str) -> bool {

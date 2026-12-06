@@ -694,6 +694,8 @@ impl Shell {
         // The panel's question goes with the conversation.
         self.panel_clarifying = None;
         self.forgot = true;
+        // Later requests' history holds no memory's echo (M2).
+        self.memory_book.follows.set(false);
         Reply::ok("A new conversation: earlier turns are forgotten; `log` and `undo` still work")
     }
 

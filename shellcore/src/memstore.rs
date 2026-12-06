@@ -86,6 +86,11 @@ pub(crate) struct MemoryBook {
     /// log lines are masked once a `new` empties llm's conversation after a
     /// memory changed (`crate::unlog`).
     pub(crate) in_view: core::cell::RefCell<alloc::collections::VecDeque<u64>>,
+    /// A request's State carried a memory since llm's last `new`, so each
+    /// request's history may hold the model's answer to it: each joins
+    /// [`Self::in_view`]. The person's own `new` ends that, and keeps those
+    /// in it for the next memory change.
+    pub(crate) follows: core::cell::Cell<bool>,
     /// The `new` that was to mask [`Self::in_view`] was refused; the host
     /// sends it again, and once llm takes it they are masked.
     pub(crate) in_view_owed: core::cell::Cell<bool>,
@@ -521,8 +526,10 @@ impl Shell {
             Err(_) => String::new(),
         };
         // `try_act` asks for the State of the request it just took the id of.
+        let follows = &self.memory_book.follows;
+        follows.set(follows.get() || !memories.is_empty());
         let mut in_view = self.memory_book.in_view.borrow_mut();
-        if !memories.is_empty() || !in_view.is_empty() {
+        if follows.get() {
             in_view.push_back(self.next_id.saturating_sub(1));
             while in_view.len() > IN_VIEW_MAX {
                 in_view.pop_front();

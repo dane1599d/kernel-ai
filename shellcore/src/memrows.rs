@@ -171,9 +171,10 @@ impl Shell {
     /// empties it: llm took a `new`.
     fn unlog_in_view(&self) {
         self.memory_book.in_view_owed.set(false);
+        self.memory_book.follows.set(false);
         let in_view = core::mem::take(&mut *self.memory_book.in_view.borrow_mut());
         for id in in_view {
-            self.host.unlog(id);
+            self.host.unlog(id, false);
         }
     }
 
@@ -186,8 +187,9 @@ impl Shell {
         values: &[(&'static str, String)],
         decision: Decision,
     ) -> Reply {
-        // The request's console log lines may hold a memory's words (M2).
-        self.host.unlog(id);
+        // The request's console log lines may hold a memory's words (M2),
+        // those it writes later too (an Allow on its card, its outcome).
+        self.host.unlog(id, true);
         if let Some(caller) = self.agent_acting().map(|a| a.caller().clone()) {
             return self.agent_memory_call(id, &caller, row, values, decision);
         }

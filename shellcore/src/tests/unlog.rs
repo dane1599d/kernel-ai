@@ -19,7 +19,7 @@ fn unmasked(host: &FakeHost) -> Vec<String> {
         .iter()
         .filter(|line| line.contains(WORD))
         .filter(|line| {
-            !masked.iter().any(|&n| {
+            !masked.iter().any(|&(n, _)| {
                 crate::unlog::prefixes(n)
                     .iter()
                     .any(|p| line.starts_with(p.as_str()))
@@ -51,7 +51,7 @@ fn every_line_holding_a_memorys_words_is_masked() {
             .eval(&alloc::format!("forget that my boat is {WORD}"))
             .ok
     );
-    assert!((1..=3).all(|n| masked(&host, n)));
+    assert!((1..=3).all(|n| masked_to_come(&host, n)));
     let holding = host
         .audit
         .borrow()
@@ -71,13 +71,18 @@ fn every_line_holding_a_memorys_words_is_masked() {
     let once = host.mint(1, &alloc::format!("Remember \"your bike is {WORD}\""));
     assert!(shell.eval(&alloc::format!("answer 1 allow once={once}")).ok);
     assert!(on_disk(&host).contains(WORD));
-    assert!(masked(&host, 1));
+    assert!(masked_to_come(&host, 1));
     assert!(unmasked(&host).is_empty(), "{:?}", unmasked(&host));
 }
 
 /// Whether request `n`'s lines were masked.
 fn masked(host: &FakeHost, n: u64) -> bool {
-    host.unlogged.borrow().contains(&n)
+    host.unlogged.borrow().iter().any(|&(m, _)| m == n)
+}
+
+/// Whether request `n`'s lines were masked with its lines to come.
+fn masked_to_come(host: &FakeHost, n: u64) -> bool {
+    host.unlogged.borrow().contains(&(n, true))
 }
 
 /// A request whose State carries a memory, whose answer may repeat it, and
@@ -109,7 +114,9 @@ fn a_request_the_model_saw_a_memory_in_is_masked_when_it_is_forgotten() {
     let once = host.mint(4, "memory_forget_all()");
     let forgot = shell.eval(&alloc::format!("answer 4 allow once={once}"));
     assert!(forgot.ok, "{forgot:?}");
-    // 3's State held no memory, but its answer repeated 2's from history.
+    // 3's State held no memory, but its answer repeated 2's from history;
+    // they mask the lines kept, and keep no mask for lines to come.
+    assert!(!masked_to_come(&host, 2) && !masked_to_come(&host, 3));
     assert!(
         (2..=4).all(|n| masked(&host, n)),
         "{:?}",
@@ -139,4 +146,26 @@ fn a_refused_new_keeps_the_requests_until_the_owed_one_is_taken() {
     shell.sweep_memories();
     assert!(masked(&host, 2), "{:?}", host.unlogged.borrow());
     assert!(unmasked(&host).is_empty(), "{:?}", unmasked(&host));
+}
+
+/// After the person's own `new`, llm's history holds no echo: later requests
+/// whose State carries no memory join nothing, and those already kept are
+/// masked at the next memory change.
+#[test]
+fn after_the_persons_new_a_request_with_no_memory_in_view_is_not_masked() {
+    let say = alloc::format!(r#"{{"name":"say","arguments":{{"text":"Your bike is {WORD}."}}}}"#);
+    let (host, mut shell) = with_memory(&alloc::format!("my bike is called {WORD}"));
+    let forget = r#"{"name":"memory_forget","arguments":{"id":1}}"#;
+    let weather = r#"{"name":"say","arguments":{"text":"Sunny."}}"#;
+    host.calls
+        .borrow_mut()
+        .extend([&say, weather, forget].map(call));
+    assert!(shell.eval("tell me about my bike").ok);
+    assert!(shell.eval("new").ok);
+    assert!(shell.eval("what about the weather").ok);
+    assert!(shell.eval("forget memory 1").ok);
+    let asked = "script 3 requested: what about the weather";
+    assert!(host.audit.borrow().iter().any(|l| l == asked));
+    assert!(masked(&host, 2), "{:?}", host.unlogged.borrow());
+    assert!(!masked(&host, 3), "{:?}", host.unlogged.borrow());
 }

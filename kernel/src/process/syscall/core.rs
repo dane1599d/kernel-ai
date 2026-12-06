@@ -4,7 +4,7 @@
 use super::need;
 use crate::process::uaccess;
 use crate::{hpet, log, threads};
-use kabi::logbook::WRITE_LOG_MASK;
+use kabi::logbook::{WRITE_LOG_MASK, WRITE_LOG_MASK_KEPT};
 use kabi::{Error, MAX_ARGS, call, cap};
 
 /// Most bytes one `write` prints.
@@ -110,7 +110,7 @@ fn run(slot: usize, number: u64, a: &[u64; 6]) -> Result<u64, Error> {
 /// only, not the screen. With [`WRITE_LOG_MASK`] the text is a prefix instead:
 /// the process's log lines that start with it are masked ([`crate::logbook::mask`]).
 fn write(slot: usize, ptr: u64, len: u64, flags: u64) -> Result<u64, Error> {
-    if flags & !(call::WRITE_LOG_ONLY | WRITE_LOG_MASK) != 0 {
+    if flags & !(call::WRITE_LOG_ONLY | WRITE_LOG_MASK | WRITE_LOG_MASK_KEPT) != 0 {
         return Err(Error::Invalid);
     }
     let log_only = flags & call::WRITE_LOG_ONLY != 0;
@@ -120,7 +120,11 @@ fn write(slot: usize, ptr: u64, len: u64, flags: u64) -> Result<u64, Error> {
     let process = crate::process::identity(slot);
     let name = process.name.as_str();
     if flags & WRITE_LOG_MASK != 0 {
-        return mask(process.pid, name, &buf[..len]);
+        let keep = match flags & WRITE_LOG_MASK_KEPT != 0 {
+            true => termcore::logbook::Keep::Kept,
+            false => termcore::logbook::Keep::ToCome,
+        };
+        return mask(process.pid, name, &buf[..len], keep);
     }
     // Each piece is printed in one go (each print keeps interrupts off), and with
     // its `[name] ` fits one row, so ring-3 text never starts a row of its own.
@@ -134,6 +138,9 @@ fn write(slot: usize, ptr: u64, len: u64, flags: u64) -> Result<u64, Error> {
         Err(_) => "(not UTF-8)",
     };
     let clean = llmproto::text::printable(text, MAX_WRITE, 64);
+    // In the log book, every piece after the write's first goes on it, so a
+    // mask that hides the first hides the write whole.
+    let mut first = true;
     for line in clean.lines() {
         let mut rest = line;
         loop {
@@ -148,7 +155,8 @@ fn write(slot: usize, ptr: u64, len: u64, flags: u64) -> Result<u64, Error> {
             // It goes to the log, as WRITE_LOG_ONLY's does.
             if log_only || crate::terminal::awaiting_answer() {
                 let text = format_args!("[{name}] {}\n", &rest[..cut]);
-                crate::serial::print_quiet_from(process.pid, rest.len() < line.len(), text);
+                crate::serial::print_quiet_from(process.pid, !first, text);
+                first = false;
             } else {
                 log!("[{name}] {}", &rest[..cut]);
             }
@@ -164,14 +172,19 @@ fn write(slot: usize, ptr: u64, len: u64, flags: u64) -> Result<u64, Error> {
 }
 
 /// [`WRITE_LOG_MASK`]: `prefix`, after the process's `[name] `, masks its log
-/// lines; one printable line, refused when empty or too long for a mask.
-fn mask(pid: u64, name: &str, prefix: &[u8]) -> Result<u64, Error> {
+/// lines; one printable line, refused when empty or too long for a mask, or
+/// when no place is left for one to come.
+fn mask(pid: u64, name: &str, prefix: &[u8], keep: termcore::logbook::Keep) -> Result<u64, Error> {
     let prefix = core::str::from_utf8(prefix).map_err(|_| Error::Invalid)?;
     if prefix.is_empty() || prefix.chars().any(char::is_control) {
         return Err(Error::Invalid);
     }
+    // Formatted, and the live pids read, first: nothing allocates or takes
+    // the process table under the line lock.
     let whole = alloc::format!("[{name}] {prefix}");
-    crate::logbook::mask(pid, &whole).map_err(|_| Error::Invalid)?;
+    let live = crate::process::with_table(|table| table.map(|p| (p.live(), p.pid)));
+    let alive = |writer: u64| live.iter().any(|&(live, pid)| live && pid == writer);
+    crate::serial::mask_quiet(pid, &whole, keep, alive).map_err(|_| Error::Invalid)?;
     Ok(prefix.len() as u64)
 }
 

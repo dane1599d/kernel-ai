@@ -734,9 +734,9 @@ impl Host for System {
         logln!("{text}");
     }
 
-    fn unlog(&self, request: u64) {
+    fn unlog(&self, request: u64, to_come: bool) {
         for prefix in shellcore::unlog::prefixes(request) {
-            let _ = user::mask_log(&prefix);
+            let _ = user::mask_log(&prefix, to_come);
         }
     }
 

@@ -690,8 +690,8 @@ impl Host for FakeHost {
         self.audit.borrow_mut().push(String::from(text));
     }
 
-    fn unlog(&self, request: u64) {
-        self.unlogged.borrow_mut().push(request);
+    fn unlog(&self, request: u64, to_come: bool) {
+        self.unlogged.borrow_mut().push((request, to_come));
     }
 
     fn power_reboot(&self) -> Result<(), String> {

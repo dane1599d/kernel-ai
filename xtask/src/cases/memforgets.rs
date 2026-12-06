@@ -19,6 +19,7 @@ pub(super) const CASES: &[TestCase] = &[TestCase {
         "mem-forgets: with the memory kept, the model's answer was readable in the log book",
         "mem-forgets: after memory_forget, the model's next request held the word nowhere",
         "mem-forgets: after memory_forget, the log book held the word in no line",
+        "mem-forgets: the echo typed in the Terminal was answered",
         "mem-forgets: the card's Allow forgot both memories",
         "mem-forgets: after forget-all, the model's next request held the word nowhere",
         "mem-forgets: after forget-all, the log book held the word in no line",

@@ -173,8 +173,9 @@ struct FakeHost {
     /// Why llm refuses `new`, if it does.
     forget_refused: RefCell<Option<String>>,
     audit: RefCell<Vec<String>>,
-    /// The requests whose log lines were masked, in order.
-    unlogged: RefCell<Vec<u64>>,
+    /// The requests whose log lines were masked, in order, and whether for
+    /// their lines to come too.
+    unlogged: RefCell<Vec<(u64, bool)>>,
     /// What the supervisor was told to keep running, and the saved list.
     kept: RefCell<Vec<(String, bool)>>,
     keep_file: RefCell<Option<String>>,

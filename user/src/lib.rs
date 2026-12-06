@@ -109,10 +109,13 @@ pub fn _log(args: fmt::Arguments) {
 }
 
 /// Masks this process's log lines that start with `prefix` (after its
-/// `[name] `), those kept and those to come (`kabi::logbook`): the log book
-/// shows the prefix alone.
-pub fn mask_log(prefix: &str) -> Result<u64, kabi::Error> {
-    let flags = kabi::logbook::WRITE_LOG_MASK;
+/// `[name] `), those kept and, when `to_come`, those to come
+/// (`kabi::logbook`): the log book shows the prefix alone.
+pub fn mask_log(prefix: &str, to_come: bool) -> Result<u64, kabi::Error> {
+    let flags = match to_come {
+        true => kabi::logbook::WRITE_LOG_MASK,
+        false => kabi::logbook::WRITE_LOG_MASK | kabi::logbook::WRITE_LOG_MASK_KEPT,
+    };
     let a = [prefix.as_ptr() as u64, prefix.len() as u64, flags, 0, 0, 0];
     sys::call(kabi::call::WRITE, a)
 }
