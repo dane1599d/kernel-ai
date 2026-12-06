@@ -168,6 +168,7 @@ impl Host for Acting {
             // One slot here: the answers are the guest's whichever slot holds
             // which prompt; only the time differs.
             local::act::Slots::ONE,
+            |engine, slot| engine.use_slot(slot),
             |_| true,
             |_| Next::Continue,
         );

@@ -92,20 +92,64 @@ const AGENT_SCRIPT_TOKENS: u32 = 1024;
 /// prefill block about 350 ms), so it looks after every one, and the person
 /// waits for the quantum in flight. A look waits 1 ms for a request.
 const AGENT_POLL_NS: u64 = 50_000_000;
-/// How long agents' jobs wait after the person's last request (S13-1): the
-/// shell's calls that follow one (its script stage, its history) come within
-/// it, so they never wait for an agent's quantum or a slot's move.
-const HOLD_NS: u64 = 1_000_000_000;
-/// When the person's last request came or was answered, in ns of llm's clock.
+/// When the person's last request came or was answered, in ns of llm's clock:
+/// agents' jobs hold off for [`jobs::hold::HOLD_NS`] from it (S13-1).
 static PERSON_NS: AtomicU64 = AtomicU64::new(0);
+/// When the person's last request was answered, 0 before the first: the start
+/// of the gap [`person_came`] logs.
+static ANSWERED_NS: AtomicU64 = AtomicU64::new(0);
 /// Whether the request being served is the person's.
 static SERVING: AtomicBool = AtomicBool::new(false);
+/// Whether [`person_came`] logs follow-ups' gaps: a test boot's `hold_log=1`
+/// (`xtask latency`), never a person's boot.
+static HOLD_LOG: AtomicBool = AtomicBool::new(false);
+
+/// Turns [`person_came`]'s gap lines on, from llm's arguments.
+pub(super) fn log_holds(on: bool) {
+    HOLD_LOG.store(on, Ordering::Relaxed);
+}
+/// The longest gap [`person_came`] logs: past it, the call is the person's
+/// next request, typed, not the shell following up on the last one.
+const FOLLOW_UP_LOG_NS: u64 = 3_000_000_000;
+/// The commands whose name [`person_came`]'s line may carry: llm's own
+/// words, never a word of what the person typed.
+const COMMANDS: [&str; 14] = [
+    "act",
+    "app",
+    "app-start",
+    "app-stop",
+    "app-take",
+    "ask",
+    "explain",
+    "model",
+    "program",
+    "query",
+    "remember",
+    "script",
+    "tune",
+    "warm-lang",
+];
 
 /// A request that is not an agent's came: agents' jobs hold off for
-/// [`HOLD_NS`]. `warm`, `health` and `status` (the panel's, Monitor's and `maint`'s polls) do not count.
+/// [`jobs::hold::HOLD_NS`]. `warm`, `health` and `status` (the panel's, Monitor's and `maint`'s polls) do not count.
+/// With [`HOLD_LOG`] on, one that comes within [`FOLLOW_UP_LOG_NS`] of the
+/// person's last answer is logged with the gap, so a run shows how long the
+/// hold must be: in the log only (serial and `:log`), never on the screen.
 pub(super) fn person_came(command: Option<&str>) {
     if !matches!(command, Some("warm" | "health" | "status")) {
-        PERSON_NS.store(sys::time_ns(), Ordering::Relaxed);
+        let now = sys::time_ns();
+        let answered = ANSWERED_NS.load(Ordering::Relaxed);
+        let gap = now.saturating_sub(answered);
+        if HOLD_LOG.load(Ordering::Relaxed) && answered != 0 && gap < FOLLOW_UP_LOG_NS {
+            let name = command
+                .filter(|c| COMMANDS.contains(c))
+                .unwrap_or("another call");
+            user::logln!(
+                "hold: {name} came {} ms after the person's last answer",
+                gap / 1_000_000
+            );
+        }
+        PERSON_NS.store(now, Ordering::Relaxed);
         SERVING.store(true, Ordering::Relaxed);
     }
 }
@@ -114,7 +158,9 @@ pub(super) fn person_came(command: Option<&str>) {
 /// the hold runs from now.
 pub(super) fn turned() {
     if SERVING.swap(false, Ordering::Relaxed) {
-        PERSON_NS.store(sys::time_ns(), Ordering::Relaxed);
+        let now = sys::time_ns();
+        PERSON_NS.store(now, Ordering::Relaxed);
+        ANSWERED_NS.store(now, Ordering::Relaxed);
     }
 }
 
@@ -133,8 +179,9 @@ pub(super) fn run_agent_job(
     cold: &mut bool,
     stale: &mut bool,
 ) -> Option<usize> {
-    let since = sys::time_ns().saturating_sub(PERSON_NS.load(Ordering::Relaxed));
-    if since < HOLD_NS && backends.jobs.waiting() {
+    let person = PERSON_NS.load(Ordering::Relaxed);
+    if !jobs::hold::may_run(sys::time_ns(), person, jobs::hold::HOLD_NS) && backends.jobs.waiting()
+    {
         return None;
     }
     let (ticket, job) = backends.jobs.next_job(now())?;
