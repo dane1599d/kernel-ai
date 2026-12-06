@@ -330,7 +330,7 @@ None runs a model on the founder's PC. Real-model runs are on GitHub runners, as
 | P8 (v1.0) | Third-party agent publishers; fuzzing of `kai-memory 1`, the index and `kai:agent`; a security review of unattended agents | AG, L | – |
 
 **Lanes.**
-- **AG, new:** `agentsched/` (new), `memstore/` (new), `semindex/` (new), `goalcore/` (new), `user/src/bin/search/` (new), `user/src/bin/goals/` (new) and `user/src/bin/maint/` (new). It touches no running lane's files.
+- **AG, new:** `agentsched/` (new), `kaimem/` (new), `semindex/` (new), `goalcore/` (new), `user/src/bin/search/` (new), `user/src/bin/goals.rs` (new) and `user/src/bin/maint/` (new). It touches no running lane's files.
 - **Turns from the owning lanes:**
   - the model lane: the scheduler and pool in `user/src/bin/llm/`; pooling and the embedding model in `infer/`; the memory section of the pack in `llmproto/`;
   - A-core: the `agent_*`, `memory_*`, `search_files` and `goal_*` rows; `actlog 2`; per-agent consent;

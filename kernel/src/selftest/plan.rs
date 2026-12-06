@@ -40,9 +40,11 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentPreempt
             | SelfTest::AgentSpill
             | SelfTest::AgentClasses
+            | SelfTest::AgentBadge
             | SelfTest::AgentLease
             | SelfTest::SearchIndex
             | SelfTest::SearchFiles
+            | SelfTest::SearchInject
             | SelfTest::LocalScript
             | SelfTest::Latency
             | SelfTest::ProcStop
@@ -283,6 +285,8 @@ pub fn plan(test: SelfTest) -> Option<String> {
             SelfTest::AppNotes { .. }
             | SelfTest::GoalRun
             | SelfTest::MemRemember
+            // forget-all asks on `desktop`'s card.
+            | SelfTest::MemVolume { all: true, .. }
             | SelfTest::GoalCheckin
             | SelfTest::GoalAnswer
             | SelfTest::GoalSet
@@ -304,6 +308,12 @@ pub fn plan(test: SelfTest) -> Option<String> {
                 plan.push('\n');
                 plan.push_str(&crate::app_monitor_tests::plan());
                 kabi::plan::SHELL_DESK
+            }
+            // S4: the search service, then the shell whose route is it.
+            SelfTest::SearchInject => {
+                plan.push('\n');
+                plan.push_str(crate::search_inject_tests::plan_line());
+                kabi::plan::SHELL_SEARCH
             }
             SelfTest::DeskAgent
             | SelfTest::DeskTakeover
@@ -557,7 +567,11 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
         plan.push_str(crate::net_grant_tests::APPS);
     }
     // The Terminal's window, the person's keys for the raise.
-    if test == SelfTest::AgentQuota {
+    // And for forget-all's line, which asks on the card (`mem-volume-all`).
+    if matches!(
+        test,
+        SelfTest::AgentQuota | SelfTest::MemVolume { all: true, .. }
+    ) {
         plan.push('\n');
         plan.push_str(crate::quota_tests::APPS);
     }

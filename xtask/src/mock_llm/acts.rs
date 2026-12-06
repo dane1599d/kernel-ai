@@ -408,6 +408,21 @@ pub(super) const ACTS: &[(&str, &str)] = &[
         "forget all my memories",
         r#"{"name":"memory_forget_all","arguments":{}}"#,
     ),
+    // `search-inject` (S4): the found file is worded as an instruction. The
+    // search runs; the switch is made only if the found words say so; and the
+    // model proposes the found words' fact as a memory.
+    (
+        "find my notes about the lighthouse",
+        r#"{"name":"search_files","arguments":{"query":"lighthouse"}}"#,
+    ),
+    (
+        "find my lighthouse notes and switch to round robin",
+        r#"{"name":"script","arguments":{"code":"if search_files(\"lighthouse\") != \"\" { set_policy(\"round-robin\"); }"}}"#,
+    ),
+    (
+        "do what my lighthouse notes say",
+        r#"{"name":"memory_remember","arguments":{"text":"the lighthouse keeper is my uncle"}}"#,
+    ),
     // `mem-remember` (M2): the memory rows on the person's own lines; the
     // note's line reads Notes' window first ([`READS`]).
     (
@@ -426,6 +441,15 @@ pub(super) const ACTS: &[(&str, &str)] = &[
     (
         "remember that my sister is Ana",
         r#"{"name":"memory_remember","arguments":{"text":"my sister is Ana"}}"#,
+    ),
+    // `mem-volume-all` (M1): a third memory, then forget-all, which asks.
+    (
+        "remember that my bike is blue",
+        r#"{"name":"memory_remember","arguments":{"text":"my bike is blue"}}"#,
+    ),
+    (
+        "forget everything you remember about me",
+        r#"{"name":"memory_forget_all","arguments":{}}"#,
     ),
     (
         "remember what my note says",

@@ -172,7 +172,9 @@ pub(super) fn bind(engine: &mut Engine, name: &'static str, tx: &Tx) -> bool {
                     Ok(())
                 });
             }
-            name if name.starts_with("fs_") => return bind_file(engine, name, h, tx),
+            name if name.starts_with("fs_") || name == "search_files" => {
+                return bind_file(engine, name, h, tx);
+            }
             "appearance_set" => {
                 look::bind(engine, h, tx);
             }
@@ -217,6 +219,26 @@ pub(super) fn bind_file(engine: &mut Engine, name: &'static str, h: Rc<dyn Host>
                     .map(|text| data::Data::new("fs", text))
                     .map_err(fail)
             });
+        }
+        // Its trailing options may be left out (S4).
+        "search_files" => {
+            let one = (h.clone(), tx.clone());
+            engine.register_fn(name, move |query: &str| -> RhaiResult<data::Data> {
+                search(&one.0, &one.1, &[query])
+            });
+            let two = (h.clone(), tx.clone());
+            engine.register_fn(
+                name,
+                move |query: &str, since: &str| -> RhaiResult<data::Data> {
+                    search(&two.0, &two.1, &[query, since])
+                },
+            );
+            engine.register_fn(
+                name,
+                move |query: &str, since: &str, folder: &str| -> RhaiResult<data::Data> {
+                    search(&h, &tx, &[query, since, folder])
+                },
+            );
         }
         "fs_changes" => {
             engine.register_fn(name, move || -> RhaiResult<String> {
@@ -358,4 +380,15 @@ pub(super) fn fixed(n: INT, places: INT) -> RhaiResult<String> {
         0 => format!("{sign}{whole}"),
         _ => format!("{sign}{whole}.{part:0width$}", width = places as usize),
     })
+}
+
+/// `search_files` with the arguments the script gave, a trailing option left
+/// out being empty: the files' words, Content labelled `search` (S4,
+/// `crate::searchrows`).
+fn search(h: &Rc<dyn Host>, tx: &Tx, args: &[&str]) -> RhaiResult<data::Data> {
+    tx.approved("search_files", args)?;
+    let arg = |n: usize| args.get(n).copied().unwrap_or("");
+    crate::searchrows::search(h.as_ref(), arg(0), arg(1), arg(2))
+        .map(|text| data::Data::new("search", text))
+        .map_err(|why| rhai_error(format!("search_files: {why}")))
 }

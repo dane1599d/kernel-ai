@@ -18,6 +18,10 @@ impl Host for Stub {
     fn interrupted(&self) -> bool {
         self.0.interrupted()
     }
+    /// The real date, so a trial refuses a `since` the real run would.
+    fn unix_seconds(&self) -> Option<u64> {
+        self.0.unix_seconds()
+    }
     fn heap_bytes(&self) -> u64 {
         self.0.heap_bytes()
     }
@@ -60,6 +64,10 @@ impl Host for Stub {
     }
     fn fs_change(&self, _: FsChange) -> Result<u64, String> {
         Ok(0)
+    }
+    // A trial asks search nothing: it finds no file.
+    fn search_files(&self, _: &str) -> Result<String, String> {
+        Ok(searchcore::text::Reply::Hits(alloc::vec::Vec::new()).encode())
     }
     // A trial reaches no host: the network rows answer as an empty network.
     fn net_fetch(&self, _: &str, _: &str) -> Result<String, String> {

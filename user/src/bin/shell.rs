@@ -27,6 +27,8 @@ mod host;
 mod net;
 #[path = "shell/routes.rs"]
 mod routes;
+#[path = "shell/search.rs"]
+mod search;
 #[path = "shell/sends.rs"]
 mod sends;
 #[path = "shell/ui.rs"]

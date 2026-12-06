@@ -201,6 +201,9 @@ pub enum SelfTest {
     /// F4's follow-up: a background agent's ask stops embedding work's, runs
     /// first, and both answers are their answers alone.
     AgentClasses,
+    /// F2: llm counts a request under the badge its route carries, whatever
+    /// the text says.
+    AgentBadge,
     /// S3a: the search service's lease from llm, handed out, timed, taken
     /// back and ended, with no model.
     AgentLease,
@@ -210,6 +213,9 @@ pub enum SelfTest {
     /// `search-files` (S3c): queries ranked over the caller's own `Dir` and
     /// checked through it; a folder it has no route to never appears.
     SearchFiles,
+    /// `search-inject` (S4): a found file worded as an instruction raises no
+    /// tier and makes no memory, through the real shell and `search_files`.
+    SearchInject,
     /// L5: the model on the disk writes a script the shell checks, with no server.
     LocalScript,
     /// S02-2: Enter to the busy sign and to done, with the model on the disk.
@@ -334,9 +340,12 @@ pub enum SelfTest {
     /// `test=mem-settings`: Settings' "What Kernel AI remembers" (agents M3).
     MemSettings,
     /// `test=mem-volume`: a purged memory is in no snapshot after a reboot
-    /// (agents M1); `after` is the boot after it.
+    /// (agents M1); `after` is the boot after it, and `all` forgets every
+    /// memory with forget-all on the card's Allow, not one with
+    /// `memory_forget`.
     MemVolume {
         after: bool,
+        all: bool,
     },
     /// `test=agent-quota`: the person's quota on an agent (agents F5).
     AgentQuota,
