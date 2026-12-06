@@ -247,7 +247,7 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         expect: &[
             "term: opened its window",
             "desktop: the terminal window has the keys",
-            "term: shows ? ",
+            "term: shows a Question row of ",
             "desk-term: an ask typed in the terminal window was answered only on the console",
             "desktop: the panel queued a request",
             "desk-term: with the focus in the pane the keys went to desktop, and nothing asked",

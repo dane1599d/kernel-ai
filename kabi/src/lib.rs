@@ -24,6 +24,7 @@ pub mod input;
 mod ipc;
 pub mod layout;
 pub mod live;
+pub mod logbook;
 mod metrics;
 pub mod model;
 pub mod modelhint;

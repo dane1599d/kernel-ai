@@ -10,10 +10,16 @@
 //!    in history, as a model repeating its State line would; [`PROBE`]'s
 //!    request then holds it in its State and in history.
 //! 2. `forget memory 1`: the next [`PROBE`] holds it nowhere.
-//! 3. [`BIKE`] and [`BOAT`] kept again, and [`ECHO`]: [`PROBE`] holds the word
-//!    in both again.
+//! 3. [`BIKE`] and [`BOAT`] kept again, and [`ECHO`] typed in the Terminal,
+//!    which shows the answer: [`PROBE`] holds the word in both again.
 //! 4. [`FORGET_ALL`], typed in the Terminal, asks on desktop's card; its
 //!    harness's `y` forgets both, and the next [`PROBE`] holds it nowhere.
+//!
+//! The kernel's log book (`:log`, `shellcore::unlog`): once [`BIKE`] is
+//! kept it holds the word in no line, its row's request masked; after
+//! [`ECHO`] and [`PROBE`] it holds it, the model having repeated the memory;
+//! after `forget memory 1`, and after forget-all, it holds it in no line
+//! again. Serial keeps what it got.
 //!
 //! This is the server's half: what llm sends after `new`. With the mock, llm
 //! runs no engine, so the engine's half (each of the person's KV slots kept to
@@ -51,6 +57,32 @@ const MAX_YES: usize = 5;
 /// How long the card, and the forget after its yes, have.
 const CARD_MS: u64 = 60_000;
 const POLL_MS: u64 = 250;
+
+/// The word the memories hold, which no line of the log book may keep.
+const WORD: &str = "Zephyrine";
+
+/// The log book holds [`WORD`] nowhere, and shows masked lines in its place.
+fn log_book_clean(when: &str) -> Result<(), &'static str> {
+    if crate::logbook::holds(WORD) {
+        crate::logbook::show(termcore::logbook::LINES);
+        return Err("mem-forgets: the log book kept a memory's word");
+    }
+    if !crate::logbook::holds(termcore::logbook::HIDDEN) {
+        return Err("mem-forgets: the log book shows no masked line");
+    }
+    log!("{CASE}: {when}, the log book held the word in no line");
+    Ok(())
+}
+
+/// The log book holds [`WORD`]: a request in which the model saw a memory is
+/// readable while the memory is kept.
+fn log_book_readable() -> Result<(), &'static str> {
+    if !crate::logbook::holds(WORD) {
+        return Err("mem-forgets: the log book masked a request before any forget");
+    }
+    log!("{CASE}: with the memory kept, the model's answer was readable in the log book");
+    Ok(())
+}
 
 /// The shell's answer to `line`, which must start with `want`.
 fn expect(line: &str, want: &str) -> Result<String, &'static str> {
@@ -105,17 +137,20 @@ pub fn check() -> Result<(), &'static str> {
         claim::showing() && ask_box::alive() && !process::named("term").is_empty()
     })?;
     expect(BIKE, "ok Kai will remember that (memory 1)")?;
+    log_book_clean("with the memory kept")?;
     expect(ECHO, ECHOED)?;
     probe(SEEN)?;
     log!("{CASE}: a kept memory's word reached the model in the State line and history");
+    log_book_readable()?;
     expect("forget memory 1", "ok Memory 1 forgotten")?;
     probe(UNSEEN)?;
     log!("{CASE}: after memory_forget, the model's next request held the word nowhere");
+    log_book_clean("after memory_forget")?;
 
+    // From here on, the log book must still hold every line at the end.
+    let step_3 = crate::logbook::count();
     expect(BIKE, "ok Kai will remember that (memory ")?;
     expect(BOAT, "ok Kai will remember that (memory ")?;
-    expect(ECHO, ECHOED)?;
-    probe(SEEN)?;
     // term opens its window with its first call.
     threads::sleep_ms(3_000);
     let mut at = START;
@@ -125,6 +160,14 @@ pub fn check() -> Result<(), &'static str> {
         "desktop to lend the keys to the terminal",
         input::leased,
     )?;
+    // Typed, so the Terminal shows the answer that repeats the memory.
+    type_text(ECHO);
+    type_text("\n");
+    if !until(CARD_MS, || crate::logbook::holds(WORD)) {
+        return Err("mem-forgets: the echo typed in the Terminal was not answered");
+    }
+    log!("{CASE}: the echo typed in the Terminal was answered");
+    probe(SEEN)?;
     type_text(FORGET_ALL);
     type_text("\n");
     if !until(CARD_MS, ask_box::shown) {
@@ -145,6 +188,10 @@ pub fn check() -> Result<(), &'static str> {
     log!("{CASE}: the card's Allow forgot both memories");
     probe(UNSEEN)?;
     log!("{CASE}: after forget-all, the model's next request held the word nowhere");
+    log_book_clean("after forget-all")?;
+    if crate::logbook::count() - step_3 > termcore::logbook::LINES {
+        return Err("mem-forgets: the log book no longer holds the case's lines");
+    }
     log!(
         "mem-forgets: a forgotten memory's word reached the model in no later request, after memory_forget and after forget-all on the card"
     );

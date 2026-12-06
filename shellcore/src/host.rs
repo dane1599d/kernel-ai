@@ -651,6 +651,14 @@ pub trait Host {
     }
     /// Writes one line to the console log.
     fn audit(&self, text: &str);
+    /// Masks request `request`'s lines in the console log: those written,
+    /// and when `to_come` those it writes from now on ([`crate::unlog`]).
+    fn unlog(&self, _request: u64, _to_come: bool) {}
+    /// Whether a `new` [`Host::forget`] sent is still owed to llm, which the
+    /// host sends again until llm takes it.
+    fn forget_owed(&self) -> bool {
+        false
+    }
     /// The scheduler's numbers over `window_ms` (0: the trial's status only).
     fn sched_stats(&self, _window_ms: u64) -> Result<Box<SchedStats>, kabi::Error> {
         Err(kabi::Error::Unavailable)
