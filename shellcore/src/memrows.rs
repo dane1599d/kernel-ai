@@ -143,11 +143,49 @@ impl Shell {
     /// Empties llm's conversation after a memory changed, so words the model
     /// echoed from State do not outlive it there; a refusal (a busy llm) is
     /// audited, so it is seen.
+    ///
+    /// Once llm took it, the requests whose State carried a memory since the
+    /// last such `new` mask their console log lines; a refused one, owed, keeps
+    /// them for the next.
     pub(crate) fn forget_conversation(&self) {
-        if let Err(why) = self.host.forget() {
-            self.host.audit(&format!(
-                "memory: llm kept its conversation after a memory changed: {why}"
-            ));
+        match self.host.forget() {
+            Ok(()) => self.unlog_in_view(u64::MAX),
+            Err(why) => {
+                self.memory_book.in_view_owed.set(Some(self.next_id));
+                self.host.audit(&format!(
+                    "memory: llm kept its conversation after a memory changed: {why}"
+                ));
+            }
+        }
+    }
+
+    /// Once the host's retry got llm to take an owed `new` (on its idle tick,
+    /// or inside a later request's `act`), the requests before the refusal
+    /// are masked. Those after it stay, and so does whether later ones join:
+    /// the retry may have come before such a request's answer, which a later
+    /// request's history then holds.
+    pub(crate) fn settle_in_view(&self) {
+        if let Some(before) = self.memory_book.in_view_owed.get()
+            && !self.host.forget_owed()
+        {
+            self.unlog_in_view(before);
+        }
+    }
+
+    /// Masks each request in [`crate::memstore::MemoryBook::in_view`] before
+    /// request `before` and drops it; with none left after it (llm took the
+    /// `new` at once, `u64::MAX`), later requests join no more.
+    fn unlog_in_view(&self, before: u64) {
+        self.memory_book.in_view_owed.set(None);
+        if before == u64::MAX {
+            self.memory_book.follows.set(false);
+        }
+        let mut in_view = self.memory_book.in_view.borrow_mut();
+        let ids: alloc::vec::Vec<u64> = in_view.iter().copied().filter(|&id| id < before).collect();
+        in_view.retain(|&id| id >= before);
+        drop(in_view);
+        for id in ids {
+            self.host.unlog(id, false);
         }
     }
 
@@ -160,6 +198,9 @@ impl Shell {
         values: &[(&'static str, String)],
         decision: Decision,
     ) -> Reply {
+        // The request's console log lines may hold a memory's words (M2),
+        // those it writes later too (an Allow on its card, its outcome).
+        self.host.unlog(id, true);
         if let Some(caller) = self.agent_acting().map(|a| a.caller().clone()) {
             return self.agent_memory_call(id, &caller, row, values, decision);
         }

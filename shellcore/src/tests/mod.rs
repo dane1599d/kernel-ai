@@ -111,6 +111,7 @@ mod ui;
 mod undo_rows;
 mod unknown_saves;
 mod unknown_saves_more;
+mod unlog;
 mod waiting;
 
 /// A host whose clock moves `step_ns` on every reading.
@@ -172,6 +173,8 @@ struct FakeHost {
     /// Why llm refuses `new`, if it does.
     forget_refused: RefCell<Option<String>>,
     audit: RefCell<Vec<String>>,
+    /// The requests whose log lines were masked, and whether those to come.
+    unlogged: RefCell<Vec<(u64, bool)>>,
     /// What the supervisor was told to keep running, and the saved list.
     kept: RefCell<Vec<(String, bool)>>,
     keep_file: RefCell<Option<String>>,
@@ -492,6 +495,7 @@ impl FakeHost {
             forgot: Cell::new(0),
             forget_refused: RefCell::new(None),
             audit: RefCell::new(Vec::new()),
+            unlogged: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
             keep_file: RefCell::new(None),
             memprefs_file: RefCell::new(None),

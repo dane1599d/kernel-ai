@@ -29,7 +29,7 @@ unsafe fn syscall(number: u64, a: [u64; 6]) -> u64 {
     result
 }
 
-fn call(number: u64, a: [u64; 6]) -> Result<u64, Error> {
+pub(crate) fn call(number: u64, a: [u64; 6]) -> Result<u64, Error> {
     // SAFETY: every caller below passes pointers to live buffers of the stated size.
     Error::from_raw(unsafe { syscall(number, a) })
 }
