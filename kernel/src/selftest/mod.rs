@@ -201,6 +201,9 @@ pub enum SelfTest {
     /// F4's follow-up: a background agent's ask stops embedding work's, runs
     /// first, and both answers are their answers alone.
     AgentClasses,
+    /// F2: llm counts a request under the badge its route carries, whatever
+    /// the text says.
+    AgentBadge,
     /// S3a: the search service's lease from llm, handed out, timed, taken
     /// back and ended, with no model.
     AgentLease,
