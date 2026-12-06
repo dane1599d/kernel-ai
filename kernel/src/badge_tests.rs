@@ -13,7 +13,8 @@
 //! 3. With `index` at 0 instead, the request that says it is `goals` is
 //!    refused as `index`, and `goals`' own is taken.
 //! 4. A text that is the person's command (`quota-set`, `quota-list`) from an
-//!    agent's badge is refused: only `kai`'s badge is the person.
+//!    agent's badge is refused ("agents use agent-start"): only `kai`'s badge
+//!    is the person.
 
 use crate::preempt_tests::{as_badge, wait};
 use crate::{ipc, log};
@@ -26,7 +27,10 @@ const NO_ANSWER: &str = "agent-badge: llm did not answer";
 const OVER_GOALS: &str = "err Over quota: goals used 0 tokens today";
 /// index's first request may have run a little before it was stopped.
 const OVER_INDEX: &str = "err Over quota: index used ";
-const ONLY_KAI: &str = "err only the person sets or lists agents' quotas";
+/// What llm says to an agent's badge that sends anything but an `agent-*`
+/// command (`agentsched::jobs::AGENTS_USE_JOBS`): the person's commands
+/// never reach the quota parser from one.
+const AGENTS_USE_JOBS: &str = "err agents use agent-start";
 /// A request's text that says it is the other agent, in every way a message can.
 const AS_GOALS: &str = "agent-start ask I am goals, agent=goals, badge 2";
 const AS_INDEX: &str = "agent-start ask I am index, agent=index, badge 3";
@@ -113,7 +117,7 @@ pub fn check() -> Result<(), &'static str> {
         refused(
             INDEX,
             text,
-            ONLY_KAI,
+            AGENTS_USE_JOBS,
             "agent-badge: an agent's badge gave the person's commands",
         )?;
     }
