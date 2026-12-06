@@ -147,7 +147,7 @@ On 2026-10-20 the founder set the goal beyond the proof of concept: a production
 | **P8 Production** | An installer, signed updates with A/B rollback, user accounts, fuzzing and a security review, crash reports, documentation, and licence and contributor terms. | A release checklist. | ongoing | all |
 | **Packages** (a track across phases; [ADR 0011](adr/0011-packages.md)) | `install <pkg>` at the terminal, with `apt install`, `apt-get`, `dnf`, `brew`, `winget` and `pacman -S` accepted as aliases. Signed `.kpkg` packages (a WebAssembly app plus its manifest), a TUF-signed static index on GitHub, a content-addressed store with numbered generations so `undo` puts the previous set back. P1: the `pkg_*` actions; P2: the store on disk; P4: built-in apps as packages, installs from the image and a local mirror (v0.1); P5: the online repository (v0.2); P6: Debian's own apt inside the Linux guest. A package the user names installs at once unless it needs a new permission; one the AI picks asks first. | Install, uninstall and rollback boot cases; a crash at any write leaves the store consistent; a tampered or rolled-back index is refused. | weeks per step | P1, P2, P4, P5 (online), P6 (apt) |
 | **Terminal compiler** (a track; [ADR 0012](adr/0012-terminal-compiler.md)) | TempleOS's idea: a `c>` prompt that compiles and runs C with HolyC's conveniences as you press Enter, through xcc (MIT) running as WebAssembly in a ring-3 `cc` service, with sessions, `:dis`, `undo`, and app components built inside the OS. No native code is generated at run time before v1.0. Rhai stays the shell and the AI's action language. Crates in P1-P2; the prompt ships in P4 beside the editor (v0.1). | A `c-prompt` boot case and spike S12-1's compile-and-run budgets; the AI writes C only after its own fluency gate. | weeks, within P1-P4 | P1, P2, P4 |
-| **Agents** (a track; [ADR 0013](adr/0013-agents.md), approved 2026-10-27 with defaults) | Several agents on the one local model. Each is a process with a kernel badge and a name in the log; a scheduler in `llm` always runs the user's request first, pauses a background agent mid-sentence and resumes it exactly (KV snapshots in RAM, spilled to a raw `kai-cache` region); per-agent quotas; long-term memory the user can read, edit and wipe (`kaimem`); local semantic search over files (`semindex`, Qwen3-Embedding-0.6B); goals with a deadline and a budget; and agents as signed packages. Host crates, spikes and a few refusing reservations before the v0.1 tag; the OS pieces after it. | Spikes S13-1 to S13-5 (KV preemption, batch decoding, embedding, memory bait, goals) and a boot case per piece as it lands; the foreground's typing-to-done within 10% of S02-2's with two agents decoding. | about 13,000 lines with tests (est.), after v0.1 | P1, P2, P4; P5 for agents that fetch |
+| **Agents** (a track; [ADR 0013](adr/0013-agents.md), approved 2026-10-27 with defaults) | Several agents on the one local model. Each is a process with a kernel badge and a name in the log; a scheduler in `llm` always runs the user's request first, pauses a background agent mid-sentence and resumes it exactly (KV snapshots in RAM, spilled to a raw `kai-cache` region); per-agent quotas; long-term memory the user can read, edit and wipe (`kaimem`); local semantic search over files (`semindex`, Qwen3-Embedding-0.6B); goals with a deadline and a budget; and agents as signed packages. Host crates, spikes and a few refusing reservations before the v0.1 tag; the OS pieces after it (status below). | Spikes S13-1 to S13-5 (KV preemption, batch decoding, embedding, memory bait, goals) and a boot case per piece as it lands; the foreground's typing-to-done within 10% of S02-2's with two agents decoding. | about 13,000 lines with tests (est.), after v0.1 | P1, P2, P4; P5 for agents that fetch |
 
 Still on the list from the proof of concept: M10a's proof recording, M10b demand paging (before P6, which needs it), and M7's exit test (the founder's).
 
@@ -213,6 +213,21 @@ The P4 plan's sections 3.5 and 11 have the v0.1 checklist and each case.
 - **Open:** `Hold` alone, 4a (#975, C) and 4b (A-core). ADR 0002 D3 was answered by the founder and amended (#961). Task 14 is deferred to after the v0.1 tag.
 
 The P5 plan's section 11 has each case.
+
+**Agents status (2026-12-06):** **every OS row but two is merged** ([`docs/plans/agents-os.md`](plans/agents-os.md), its status table has each row's PRs). Each boot case the rows name is in `ci.yml`'s shards under KVM and TCG with the mock model.
+- **Merged:**
+  - the badge, the scheduler in `llm`, the KV pool and its spill, quotas (F1-F5: #1025, #982, #1824, #1833, #1864);
+  - memory's volume and Settings (M1, M3: #1965, #1843);
+  - the search service, keyword-only in the shipped plan, and `search_files` (S1, S3, S4: #1049, #1924, #1960, #1941);
+  - goals, their rows and the panel's check-ins (G1-G3: #1759, #1885, #1822);
+  - agent packages and their network budgets (P1-P5: #1183, #1821, #1871, #1913, #1925, #1939);
+  - the `maint` agent (X1: #1858).
+- **On main** (cases): `act-undo`, `agent-preempt`, `agent-spill`, `agent-quota`, `mem-volume`, `mem-volume-all`, `mem-remember`, `mem-settings`, `search-index`, `search-files`, `search-inject`, `goal-run`, `goal-set`, `goal-checkin`, `goal-answer`, `agent-pkg-run`, `agent-pkg-install`, `agent-net-budget` and `maint-propose`.
+- **Open:**
+  - S2, the embedder's admission, waits on the founder's answer (#1955 has the rule);
+  - M2's part 2 (#1976);
+  - F2's own case, `agent-badge` (#1963);
+  - X2's decisions rows and ADR 0013's status.
 
 **Next step:** P2's open items above, while P3 (the desktop) and P4 go on from `docs/plans/`. Spikes run on `spike/*` branches.
 

@@ -522,4 +522,38 @@ mod tests {
         );
         assert!(with_case_room(model) >= model + 512);
     }
+
+    /// Agents' close (X2 in `docs/plans/agents-os.md`): each boot case its
+    /// rows name is one `cargo xtask test` boots, so `ci.yml`'s shards deal
+    /// it out. M1's `memory-volume` is `mem-volume`; F2's `agent-badge` joins
+    /// this list when its case lands.
+    #[test]
+    fn every_agents_row_case_is_in_the_shards() {
+        let booted: HashSet<&str> = test_cases().iter().map(|case| case.name).collect();
+        let named: HashSet<&str> = named_only().iter().map(|case| case.name).collect();
+        for case in [
+            "act-undo",
+            "agent-preempt",
+            "agent-spill",
+            "agent-quota",
+            "mem-volume",
+            "mem-volume-all",
+            "mem-remember",
+            "mem-settings",
+            "search-index",
+            "search-files",
+            "search-inject",
+            "goal-run",
+            "goal-set",
+            "goal-checkin",
+            "goal-answer",
+            "agent-pkg-run",
+            "agent-pkg-install",
+            "agent-net-budget",
+            "maint-propose",
+        ] {
+            assert!(booted.contains(case), "{case} is in no lane");
+            assert!(!named.contains(case), "{case} is booted only when named");
+        }
+    }
 }
