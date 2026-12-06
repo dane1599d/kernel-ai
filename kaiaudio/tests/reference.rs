@@ -1,0 +1,120 @@
+//! The reference gate. `KAIAUDIO_CLIPS` names a directory the CI workflow made
+//! (`.github/workflows/kaiaudio-gate.yml`, with `ci/make_clips.py` and the
+//! reference encoders and decoder): for each `NAME.flac`, `NAME.pcm` is the
+//! source the encoder was given, and the decode must equal it bit for bit; for
+//! each `NAME.ogg`, `NAME.ref` is what `oggdec` (libvorbis) made of it, as
+//! little-endian i16, and ours must have the same length and stay within the
+//! bound below. Unset, the gate prints that it skipped and passes: nothing is
+//! committed and the clips are not made on a developer's PC.
+
+use kaiaudio::{Format, Limits, decode};
+use std::path::Path;
+
+/// The Vorbis bound, in units of one 16-bit step: the largest single difference
+/// from libvorbis, and the RMS difference. Both decoders are floating point
+/// (lewton's IMDCT and windows differ in rounding order from libvorbis's), so
+/// bit-exactness is not asked of Vorbis.
+const MAX_STEPS: i32 = 2;
+const RMS_STEPS: f64 = 0.5;
+
+fn i32s(path: &Path) -> Vec<i32> {
+    let b = std::fs::read(path).unwrap();
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| i32::from_le_bytes(*c))
+        .collect()
+}
+
+fn i16s(path: &Path) -> Vec<i32> {
+    let b = std::fs::read(path).unwrap();
+    b.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| i32::from(i16::from_le_bytes(*c)))
+        .collect()
+}
+
+#[test]
+fn against_the_reference_clips() {
+    let Some(dir) = std::env::var_os("KAIAUDIO_CLIPS") else {
+        eprintln!("KAIAUDIO_CLIPS is not set: the reference gate is skipped");
+        return;
+    };
+    let dir = Path::new(&dir);
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    names.sort();
+    let (mut flacs, mut oggs) = (0, 0);
+    let mut failed = Vec::new();
+    for path in names {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if ext != "flac" && ext != "ogg" {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let bytes = std::fs::read(&path).unwrap();
+        let audio = match decode(&bytes, &Limits::default()) {
+            Ok(a) => a,
+            Err(e) => {
+                failed.push(format!("{name}: refused: {e}"));
+                continue;
+            }
+        };
+        if ext == "flac" {
+            flacs += 1;
+            let want = i32s(&path.with_extension("pcm"));
+            assert_eq!(audio.format, Format::Flac);
+            if audio.samples != want {
+                let at = audio.samples.iter().zip(&want).position(|(a, b)| a != b);
+                failed.push(format!(
+                    "{name}: not bit-exact ({} vs {} samples, first difference at {at:?})",
+                    audio.samples.len(),
+                    want.len()
+                ));
+            } else {
+                println!(
+                    "{name}: bit-exact, {} frames at {} bits",
+                    audio.frames(),
+                    audio.bits
+                );
+            }
+        } else {
+            oggs += 1;
+            let want = i16s(&path.with_extension("ref"));
+            assert_eq!(audio.format, Format::Vorbis);
+            if audio.samples.len() != want.len() {
+                failed.push(format!(
+                    "{name}: {} samples, libvorbis made {}",
+                    audio.samples.len(),
+                    want.len()
+                ));
+                continue;
+            }
+            let mut worst = 0;
+            let mut sum = 0f64;
+            for (a, b) in audio.samples.iter().zip(&want) {
+                let d = (a - b).abs();
+                worst = worst.max(d);
+                sum += f64::from(d) * f64::from(d);
+            }
+            let rms = (sum / want.len().max(1) as f64).sqrt();
+            println!(
+                "{name}: {} frames, {} ch, {} Hz; largest difference {worst} steps (bound {MAX_STEPS}), rms {rms:.4} (bound {RMS_STEPS})",
+                audio.frames(),
+                audio.channels,
+                audio.rate
+            );
+            if worst > MAX_STEPS || rms > RMS_STEPS {
+                failed.push(format!("{name}: largest {worst}, rms {rms:.4}"));
+            }
+        }
+    }
+    assert!(
+        flacs >= 4 && oggs >= 4,
+        "only {flacs} FLAC and {oggs} Vorbis clips were found"
+    );
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
