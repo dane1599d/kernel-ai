@@ -63,6 +63,9 @@ const ASK_TIMEOUT_MS: u64 = 140_000;
 const SCRIPT_CALL_MS: u64 = SCRIPT_ROUND_MS + 5_000;
 /// How long `remember` and `new` wait for llm, which only stores the turn.
 const MEMORY_CALL_MS: u64 = 5_000;
+/// How often the idle tick tries an owed `new`, and how long it waits.
+const FORGET_RETRY_NS: u64 = 1_000_000_000;
+const FORGET_IDLE_MS: u64 = 200;
 /// llm's wait for an app job's `app-start`, `app-take` or `app-stop`, which it
 /// answers between the steps of the job's answer.
 const APP_JOB_CALL_MS: u64 = 10_000;
@@ -101,6 +104,11 @@ struct System {
     /// of it given back to `desktop` to keep: run after the line, before
     /// anything newer ([`waiting::run_held`]).
     held: core::cell::RefCell<waiting::HeldRequests>,
+    /// A `new` llm did not take after a memory was forgotten (M2), or the
+    /// one a shell owes from its start.
+    forget_owed: shellcore::forgetowed::ForgetOwed,
+    /// When the idle tick last tried it.
+    forget_tried_ns: core::cell::Cell<u64>,
 }
 
 /// How often an appearance `desktop` did not take is offered again.
@@ -456,6 +464,34 @@ fn ask_supervisor_up_to(request: &str, cap: usize) -> Result<String, String> {
 }
 
 impl System {
+    /// An owed `new` tried again on the idle tick, at most every
+    /// [`FORGET_RETRY_NS`] and waiting [`FORGET_IDLE_MS`] for it: an llm
+    /// held by a server's round answers nothing until it ends, and the shell
+    /// is not held that long.
+    fn settle_forget(&self) {
+        let now = sys::time_ns();
+        if now.saturating_sub(self.forget_tried_ns.get()) >= FORGET_RETRY_NS {
+            self.forget_tried_ns.set(now);
+            let _ = self.forget_owed.settle(|| self.send_new(FORGET_IDLE_MS));
+        }
+    }
+
+    /// `new` to llm, answered within `wait_ms`: its conversation goes, and
+    /// its slots keep their prefixes.
+    fn send_new(&self, wait_ms: u64) -> Result<(), String> {
+        let mut reply = vec![0u8; 256];
+        let len = sys::call_route(llm(), b"new", &mut reply, wait_ms)
+            .map_err(|error| alloc::format!("llm did not answer ({error:?})"))?;
+        // Lossy: the busy refusal names the app's first line, which the buffer
+        // can cut inside a character.
+        let text = String::from_utf8_lossy(&reply[..len.min(reply.len())]);
+        if text.starts_with("ok") {
+            warmth::cooled();
+            return Ok(());
+        }
+        Err(String::from(text.strip_prefix("err ").unwrap_or(&text)))
+    }
+
     /// One `act` request to llm. With a `poll`, the kernel holds the call
     /// while `poll` looks at what the apps ask ([`waiting::call_serving`]);
     /// without, the shell waits in it.
@@ -465,6 +501,9 @@ impl System {
         poll: Option<&mut dyn FnMut()>,
     ) -> Result<Call, ActError> {
         let unavailable = |why: &str| ActError::Unavailable(alloc::format!("llm service: {why}"));
+        // The conversation goes with the request: a forget's `new` comes first.
+        (self.forget_owed.settle(|| self.send_new(MEMORY_CALL_MS)))
+            .map_err(|why| unavailable(&why))?;
         let mut reply = vec![0u8; kabi::MAX_MESSAGE];
         let request = request.encode();
         let len = match poll {
@@ -560,6 +599,8 @@ fn main() -> i32 {
             desktop_looked_ns: core::cell::Cell::new(0),
             desktop_started: core::cell::Cell::new(false),
             held: core::cell::RefCell::default(),
+            forget_owed: shellcore::forgetowed::ForgetOwed::at_start(arg(&args, "restart")),
+            forget_tried_ns: core::cell::Cell::new(0),
         })
     };
     let mut shell = Shell::new(system.clone(), DEFAULT_CONFIG);
@@ -655,6 +696,7 @@ fn main() -> i32 {
         shell.retry_keep();
         // A forgotten memory is dropped 10 minutes on, line or no line.
         shell.sweep_memories();
+        system.settle_forget();
         shell.replay_quotas();
         // A held send is due within the wait: wake for it then.
         if let Some(left) = shell.next_send_ms(now_ms()) {
