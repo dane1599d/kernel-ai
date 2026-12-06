@@ -139,6 +139,11 @@ impl Host for FakeHost {
         self.forget_refused.borrow().clone().map_or(Ok(()), Err)
     }
 
+    /// While llm refuses `new`, the one refused stays owed.
+    fn forget_owed(&self) -> bool {
+        self.forget_refused.borrow().is_some()
+    }
+
     fn once_check(&self, badge: u64, digest: &[u8; 32]) -> Result<(), String> {
         let mut book = self.once.borrow_mut();
         let entry = book

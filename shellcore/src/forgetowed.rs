@@ -36,6 +36,11 @@ impl ForgetOwed {
         }
     }
 
+    /// Whether a `new` is still owed.
+    pub fn is_owed(&self) -> bool {
+        self.0.get()
+    }
+
     /// `new` was sent and `took` is llm's answer: owed until llm takes one.
     pub fn sent(&self, took: &Result<(), String>) {
         self.0.set(took.is_err());

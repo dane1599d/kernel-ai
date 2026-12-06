@@ -316,6 +316,10 @@ impl Host for System {
         took
     }
 
+    fn forget_owed(&self) -> bool {
+        self.forget_owed.is_owed()
+    }
+
     /// The kernel checks the proof: the menu's ONCE, or (badge 0) a rule node
     /// in this table that covers the call (P1 task 14).
     fn stop_process(&self, name: &str, proof: Proof) -> Result<u64, String> {

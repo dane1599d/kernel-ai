@@ -13,7 +13,8 @@
 //!   memory is kept; the shell keeps their ids (the last 64, as many as the
 //!   log book has lines) and masks them all once llm takes the `new` an
 //!   edit, a forget, forget-all, or a memory undo or redo sends. A `new` llm
-//!   refuses keeps them for the next it takes.
+//!   refuses stays owed and keeps them; once the host's retry gets it taken,
+//!   the shell's idle tick (or its next request) masks them.
 //!
 //! Every such line the shell writes starts with "script N " or "request N:",
 //! so both are masked: the kernel's log book keeps the prefix alone. A memory

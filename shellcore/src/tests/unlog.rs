@@ -120,23 +120,23 @@ fn a_request_the_model_saw_a_memory_in_is_masked_when_it_is_forgotten() {
     assert!(!masked(&host, 5), "{:?}", host.unlogged.borrow());
 }
 
-/// A forget whose `new` llm refused keeps the requests for the next one it
-/// takes: until then llm may still hold their words.
+/// A forget whose `new` llm refused keeps the requests while it is owed:
+/// llm may still hold their words. Once the host's retry gets it taken, the
+/// shell's idle tick masks them.
 #[test]
-fn a_refused_new_keeps_the_requests_for_the_next() {
+fn a_refused_new_keeps_the_requests_until_the_owed_one_is_taken() {
     let say = alloc::format!(r#"{{"name":"say","arguments":{{"text":"Your bike is {WORD}."}}}}"#);
     let (host, mut shell) = with_memory(&alloc::format!("my bike is called {WORD}"));
     let edit = r#"{"name":"memory_edit","arguments":{"id":1,"text":"my bike is red"}}"#;
-    let forget = r#"{"name":"memory_forget","arguments":{"id":1}}"#;
-    host.calls
-        .borrow_mut()
-        .extend([&say, edit, forget].map(call));
+    host.calls.borrow_mut().extend([&say, edit].map(call));
     assert!(shell.eval("tell me about my bike").ok);
     *host.forget_refused.borrow_mut() = Some(String::from("busy"));
     assert!(shell.eval("change memory 1 to my bike is red").ok);
-    assert!(!masked(&host, 2), "{:?}", host.unlogged.borrow());
+    shell.sweep_memories();
+    assert!(!masked(&host, 2), "owed: {:?}", host.unlogged.borrow());
+    // The host's retry got llm to take it.
     *host.forget_refused.borrow_mut() = None;
-    assert!(shell.eval("forget memory 1").ok);
+    shell.sweep_memories();
     assert!(masked(&host, 2), "{:?}", host.unlogged.borrow());
     assert!(unmasked(&host).is_empty(), "{:?}", unmasked(&host));
 }

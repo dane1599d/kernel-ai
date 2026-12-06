@@ -86,6 +86,9 @@ pub(crate) struct MemoryBook {
     /// log lines are masked once a `new` empties llm's conversation after a
     /// memory changed (`crate::unlog`).
     pub(crate) in_view: core::cell::RefCell<alloc::collections::VecDeque<u64>>,
+    /// The `new` that was to mask [`Self::in_view`] was refused; the host
+    /// sends it again, and once llm takes it they are masked.
+    pub(crate) in_view_owed: core::cell::Cell<bool>,
 }
 
 /// Requests [`MemoryBook::in_view`] keeps: as many as the kernel's log book
@@ -238,6 +241,7 @@ impl Shell {
     /// trash, so a memory forgotten before it is dropped after it too. Run on
     /// each pass of the shell as well as on each use of the store.
     pub fn sweep_memories(&mut self) {
+        self.settle_in_view();
         let now = self.host.now_ns();
         if let Some(at) = self.memory_book.swept_ns
             && now.saturating_sub(at) < SWEEP_EVERY_NS
@@ -508,6 +512,7 @@ impl Shell {
     /// run 41882026542 placed them). Data for the model only: consent never
     /// reads it.
     pub(crate) fn state_for(&mut self, request: &str) -> String {
+        self.settle_in_view();
         let state = self.state_line().unwrap_or_default();
         let gap = if state.is_empty() { 0 } else { 2 };
         let room = llmproto::act::STATE_MAX_BYTES.saturating_sub(state.len() + gap);

@@ -149,15 +149,31 @@ impl Shell {
     /// them for the next.
     pub(crate) fn forget_conversation(&self) {
         match self.host.forget() {
-            Ok(()) => {
-                let in_view = core::mem::take(&mut *self.memory_book.in_view.borrow_mut());
-                for id in in_view {
-                    self.host.unlog(id);
-                }
+            Ok(()) => self.unlog_in_view(),
+            Err(why) => {
+                self.memory_book.in_view_owed.set(true);
+                self.host.audit(&format!(
+                    "memory: llm kept its conversation after a memory changed: {why}"
+                ));
             }
-            Err(why) => self.host.audit(&format!(
-                "memory: llm kept its conversation after a memory changed: {why}"
-            )),
+        }
+    }
+
+    /// Once the host's retry got llm to take an owed `new` (on its idle tick
+    /// or before an `act`), the requests it was to mask are masked.
+    pub(crate) fn settle_in_view(&self) {
+        if self.memory_book.in_view_owed.get() && !self.host.forget_owed() {
+            self.unlog_in_view();
+        }
+    }
+
+    /// Masks every request in [`crate::memstore::MemoryBook::in_view`] and
+    /// empties it: llm took a `new`.
+    fn unlog_in_view(&self) {
+        self.memory_book.in_view_owed.set(false);
+        let in_view = core::mem::take(&mut *self.memory_book.in_view.borrow_mut());
+        for id in in_view {
+            self.host.unlog(id);
         }
     }
 
