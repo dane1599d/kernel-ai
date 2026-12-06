@@ -186,13 +186,15 @@ pub(super) fn turned() {
 /// answered next, and the job goes on in a later idle turn, exactly (ADR 0013
 /// section 2; [`jobs::while_job`]). A job of a higher class's that an agent
 /// starts meanwhile stops it too, and runs in the next idle turn. A job that runs out of its time stops too,
-/// and ends. `Some(len)` when such a request came.
+/// and ends. `Some(len)` when such a request came. `saved`: the script prompt
+/// comes back from its file, not prefilled at an idle turn.
 pub(super) fn run_agent_job(
     backends: &mut Backends,
     request: &mut [u8],
     caller: &mut RecvInfo,
     cold: &mut bool,
     stale: &mut bool,
+    saved: bool,
 ) -> Option<usize> {
     let person = PERSON_NS.load(Ordering::Relaxed);
     if !jobs::hold::may_run(sys::time_ns(), person, jobs::hold::HOLD_NS) && backends.jobs.waiting()
@@ -358,6 +360,16 @@ pub(super) fn run_agent_job(
     // An ask in agents' own slot leaves the script slot as it was.
     *cold |= local && !(own && kind == jobs::Kind::Ask);
     *stale |= local && kind == jobs::Kind::Act;
+    // The request that stopped the job is served before the idle turn that
+    // would mark the script prompt due: it is marked now, so a script stage of
+    // that request brings it back, whether the job finished or gave way.
+    if came.is_some()
+        && *cold
+        && saved
+        && let Some(Ok(local)) = &mut backends.local
+    {
+        local.script_later();
+    }
     // A finished ask's state in agents' own slot is wiped, as a snapshot is.
     if own
         && kind == jobs::Kind::Ask
