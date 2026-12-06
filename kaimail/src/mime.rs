@@ -231,6 +231,11 @@ fn parse_params(mut rest: &str) -> (Vec<(String, String)>, Vec<String>) {
         }
         out.push((base.clone(), resolve(base, &raw)));
     }
+    if !rest.is_empty() {
+        // The entries stopped at the cap with some left unread: one of them could
+        // be a second value of any name, so no name is certain.
+        ambiguous.extend(out.iter().map(|(n, _)| n.clone()));
+    }
     (out, ambiguous)
 }
 

@@ -345,14 +345,18 @@ pub fn decode_words(s: &str) -> String {
 /// read in time linear in its length, whatever the length of a word.
 fn parse_word(s: &str) -> Option<(String, usize)> {
     let b = s.as_bytes();
-    let q1 = 2 + b[2..].iter().position(|&c| c == b'?')?;
+    let first = b[2..].iter().position(|&c| c == b'?');
+    #[cfg(test)]
+    tests::steps(first.map_or(b.len() - 2, |i| i + 1));
+    let q1 = 2 + first?;
     let enc = *b.get(q1 + 1)?;
     if *b.get(q1 + 2)? != b'?' {
         return None;
     }
-    let q2 = q1 + 3 + b[q1 + 3..].iter().position(|&c| c == b'?')?;
+    let second = b[q1 + 3..].iter().position(|&c| c == b'?');
     #[cfg(test)]
-    tests::steps(q2);
+    tests::steps(second.map_or(b.len() - q1 - 3, |i| i + 1));
+    let q2 = q1 + 3 + second?;
     if b.get(q2 + 1) != Some(&b'=') {
         return None;
     }

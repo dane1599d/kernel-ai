@@ -782,3 +782,39 @@ fn text_with_control_characters_in_an_envelope_is_defused() {
     );
     assert_eq!(e.from[0].local, "a");
 }
+
+#[test]
+fn enabled_counts_only_for_an_enable_that_succeeds() {
+    // Unsolicited, before login: an error, and rev1 stays.
+    let mut c = dual_server();
+    assert!(c.feed(b"* ENABLED IMAP4rev2\r\n").is_err());
+    // After a refusal: nothing is enabled.
+    let mut c = dual_server();
+    let tag = c.login(&Credentials::new(b"u", b"p")).unwrap();
+    serve(
+        &mut c,
+        &format!("{tag} OK [CAPABILITY IMAP4rev1 IMAP4rev2 ENABLE] done\r\n"),
+    );
+    let en = c.enable(&["IMAP4rev2"]).unwrap();
+    serve(
+        &mut c,
+        &format!("* ENABLED IMAP4rev2\r\n{en} NO not that\r\n"),
+    );
+    assert!(matches!(
+        c.select("Entwürfe", false),
+        Err(Error::Unsupported(_))
+    ));
+    // Unsolicited later, with nothing pending: an error.
+    assert!(c.feed(b"* ENABLED IMAP4rev2\r\n").is_err());
+    // And a repeated one is a pair of flags, not a list that grows.
+    let mut c = dual_server();
+    let tag = c.login(&Credentials::new(b"u", b"p")).unwrap();
+    serve(&mut c, &format!("{tag} OK done\r\n"));
+    let en = c.enable(&["IMAP4rev2"]).unwrap();
+    let flood = "* ENABLED A A A A A A A A A A A A A A A A A A A A\r\n".repeat(300);
+    serve(
+        &mut c,
+        &format!("{flood}* ENABLED IMAP4rev2\r\n{en} OK ok\r\n"),
+    );
+    assert!(c.select("Entwürfe", false).is_ok());
+}

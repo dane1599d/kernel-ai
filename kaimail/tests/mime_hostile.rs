@@ -537,3 +537,48 @@ fn a_folded_header_never_has_a_line_of_white_space_alone() {
         );
     }
 }
+
+#[test]
+fn a_boundary_past_the_parameter_cap_is_not_missed() {
+    let params: String = (0..140).map(|i| format!("; p{i}=1")).collect();
+    for ct in [
+        format!("multipart/mixed; boundary=a{params}; boundary=b"),
+        format!("multipart/mixed{params}; boundary=a; boundary=b"),
+        format!("multipart/mixed; boundary=a{params}"),
+    ] {
+        let m = format!("Content-Type: {ct}\r\n\r\n--a\r\n\r\nx\r\n--a--\r\n");
+        assert_eq!(
+            parse(m.as_bytes(), &lim()).unwrap_err(),
+            Error::Malformed("multipart without a usable boundary"),
+            "{}",
+            &ct[..40]
+        );
+    }
+    // A long list that ends before the cap is fine.
+    let few: String = (0..20).map(|i| format!("; p{i}=1")).collect();
+    let m =
+        format!("Content-Type: multipart/mixed; boundary=a{few}\r\n\r\n--a\r\n\r\nx\r\n--a--\r\n");
+    assert!(parse(m.as_bytes(), &lim()).is_ok());
+}
+
+#[test]
+fn a_tab_in_a_date_does_not_leave_a_white_space_line() {
+    let to = Mailbox::new(None, "a@b.test").unwrap();
+    for date in [
+        format!("{} \t", "x".repeat(70)),
+        format!(
+            "Tue,\t1 Jul 2025 {}\t\t\t{}",
+            "1".repeat(60),
+            "2".repeat(30)
+        ),
+        format!("{}\t{}", "x".repeat(75), "\t".repeat(20)),
+    ] {
+        let mut d = draft("s", "b", to.clone());
+        d.date = &date;
+        let text = String::from_utf8(d.build().unwrap()).unwrap();
+        let head = text.split("\r\n\r\n").next().unwrap();
+        for line in head.split("\r\n") {
+            assert!(!line.trim_matches([' ', '\t']).is_empty(), "{line:?}");
+        }
+    }
+}

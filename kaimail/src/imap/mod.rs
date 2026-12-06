@@ -75,6 +75,7 @@ enum Kind {
     Login,
     Auth,
     Select,
+    Enable,
     Idle,
     Other,
     Logout,
@@ -113,8 +114,11 @@ pub struct Imap {
     /// The capabilities before a LOGIN or AUTHENTICATE: the server may announce
     /// new ones with its answer, and a refused one leaves these.
     saved_caps: Option<Vec<String>>,
-    /// What the server said it enabled (`* ENABLED`), upper-cased.
-    enabled: Vec<String>,
+    /// What an `ENABLE` the server accepted turned on: IMAP4rev2, UTF8=ACCEPT.
+    rev2: bool,
+    utf8_accept: bool,
+    /// What the answers to the `ENABLE` pending say, taken when it succeeds.
+    staged: (bool, bool),
     /// Bytes moved by compaction of the input, over the client's life.
     #[cfg(test)]
     moved: usize,
@@ -157,7 +161,9 @@ impl Imap {
             idle: IdleState::No,
             auth_line: None,
             saved_caps: None,
-            enabled: Vec::new(),
+            rev2: false,
+            utf8_accept: false,
+            staged: (false, false),
             #[cfg(test)]
             moved: 0,
             dead: false,
@@ -264,8 +270,18 @@ impl Imap {
             }
             Response::Untagged(Untagged::Capability(c)) => self.caps = c.clone(),
             Response::Untagged(Untagged::Enabled(e)) => {
-                self.enabled
-                    .extend(e.iter().map(|c| c.to_ascii_uppercase()));
+                // Only an ENABLE that is pending can be answered with it.
+                if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.kind == Kind::Enable)
+                {
+                    let has = |n: &str| e.iter().any(|c| c.eq_ignore_ascii_case(n));
+                    self.staged.0 |= has("IMAP4rev2");
+                    self.staged.1 |= has("UTF8=ACCEPT");
+                } else {
+                    return Err(Error::Protocol("ENABLED with no ENABLE pending"));
+                }
             }
             Response::Untagged(_) => {}
             Response::Continuation(_) => self.continuation()?,
@@ -283,6 +299,11 @@ impl Imap {
                 self.idle = IdleState::No;
                 self.auth_line = None;
                 let ok = *status == Status::Ok;
+                let staged = core::mem::take(&mut self.staged);
+                if p.kind == Kind::Enable && ok {
+                    self.rev2 |= staged.0;
+                    self.utf8_accept |= staged.1;
+                }
                 // The capabilities set aside when a credential went out: a
                 // refusal changes nothing, so they stand again.
                 if let Some(saved) = self.saved_caps.take() {
@@ -409,9 +430,8 @@ impl Imap {
     /// rev1 has modified UTF-7 where this has UTF-8, which this client does not
     /// read or write: it refuses.
     fn utf8(&self) -> bool {
-        let on = |c: &str| self.enabled.iter().any(|e| e == c);
-        on("IMAP4REV2")
-            || on("UTF8=ACCEPT")
+        self.rev2
+            || self.utf8_accept
             || (self.has_capability("IMAP4REV2") && !self.has_capability("IMAP4REV1"))
     }
 
@@ -512,7 +532,7 @@ impl Imap {
         if caps.is_empty() || caps.len() > 8 || !caps.iter().all(atom) {
             return Err(Error::Malformed("capability names"));
         }
-        self.command(&[State::Authenticated], Kind::Other, |v| {
+        self.command(&[State::Authenticated], Kind::Enable, |v| {
             v.extend_from_slice(b"ENABLE");
             for c in caps {
                 v.push(b' ');

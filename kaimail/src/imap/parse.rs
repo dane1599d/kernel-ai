@@ -38,11 +38,16 @@ impl Framer {
                 return Ok(None);
             }
             let from = self.scanned.max(self.pos);
-            let Some(i) = buf[from..]
+            let found = buf[from..]
                 .iter()
                 .position(|&c| c == b'\n')
-                .map(|i| i + from)
-            else {
+                .map(|i| i + from);
+            #[cfg(test)]
+            {
+                // What this search looked at: up to the line end, or all there is.
+                self.examined += found.map_or(buf.len(), |i| i + 1) - from;
+            }
+            let Some(i) = found else {
                 self.scanned = buf.len();
                 if buf.len() - self.pos > cfg.max_line {
                     return Err(Error::TooLarge("response line"));

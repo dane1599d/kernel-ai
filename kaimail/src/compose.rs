@@ -147,7 +147,7 @@ fn field(out: &mut String, name: &str, value: &str) -> Result<(), Error> {
             col = 0;
         }
         let mut rest = if first {
-            line.trim_start_matches(' ')
+            line.trim_start_matches([' ', '\t'])
         } else {
             line
         };
@@ -158,8 +158,10 @@ fn field(out: &mut String, name: &str, value: &str) -> Result<(), Error> {
         first = false;
         // Words, each with the spaces before it.
         while !rest.is_empty() {
-            let spaces = rest.len() - rest.trim_start_matches(' ').len();
-            let word = rest[spaces..].find(' ').map_or(rest.len(), |i| i + spaces);
+            let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+            let word = rest[spaces..]
+                .find([' ', '\t'])
+                .map_or(rest.len(), |i| i + spaces);
             let (token, tail) = rest.split_at(word);
             if col + token.len() > FOLD_AT && col > 1 && spaces > 0 && token.len() > spaces {
                 out.push_str("\r\n");
