@@ -3,7 +3,8 @@
 
 use super::need;
 use crate::process::uaccess;
-use crate::{hpet, log, quiet, threads};
+use crate::{hpet, log, threads};
+use kabi::logbook::WRITE_LOG_MASK;
 use kabi::{Error, MAX_ARGS, call, cap};
 
 /// Most bytes one `write` prints.
@@ -106,9 +107,10 @@ fn run(slot: usize, number: u64, a: &[u64; 6]) -> Result<u64, Error> {
 /// Prints the process's text, without control characters, one prefixed line at a
 /// time. Lines start with `[name] `, which no kernel line does, so a program can
 /// never imitate kernel output. With [`call::WRITE_LOG_ONLY`] they go to the log
-/// only, not the screen.
+/// only, not the screen. With [`WRITE_LOG_MASK`] the text is a prefix instead:
+/// the process's log lines that start with it are masked ([`crate::logbook::mask`]).
 fn write(slot: usize, ptr: u64, len: u64, flags: u64) -> Result<u64, Error> {
-    if flags & !call::WRITE_LOG_ONLY != 0 {
+    if flags & !(call::WRITE_LOG_ONLY | WRITE_LOG_MASK) != 0 {
         return Err(Error::Invalid);
     }
     let log_only = flags & call::WRITE_LOG_ONLY != 0;
@@ -117,6 +119,9 @@ fn write(slot: usize, ptr: u64, len: u64, flags: u64) -> Result<u64, Error> {
     uaccess::copy_from_user(slot, ptr, &mut buf[..len])?;
     let process = crate::process::identity(slot);
     let name = process.name.as_str();
+    if flags & WRITE_LOG_MASK != 0 {
+        return mask(process.pid, name, &buf[..len]);
+    }
     // Each piece is printed in one go (each print keeps interrupts off), and with
     // its `[name] ` fits one row, so ring-3 text never starts a row of its own.
     let piece = crate::terminal::PIECE_CHARS.saturating_sub(name.chars().count() + 3);
@@ -142,7 +147,8 @@ fn write(slot: usize, ptr: u64, len: u64, flags: u64) -> Result<u64, Error> {
             // menu would still take `y` (the console audit; #1126's review).
             // It goes to the log, as WRITE_LOG_ONLY's does.
             if log_only || crate::terminal::awaiting_answer() {
-                quiet!("[{name}] {}", &rest[..cut]);
+                let text = format_args!("[{name}] {}\n", &rest[..cut]);
+                crate::serial::print_quiet_from(process.pid, rest.len() < line.len(), text);
             } else {
                 log!("[{name}] {}", &rest[..cut]);
             }
@@ -155,6 +161,18 @@ fn write(slot: usize, ptr: u64, len: u64, flags: u64) -> Result<u64, Error> {
     // After the text is out, so whoever waits on it sees it printed.
     crate::process::mark_wrote(slot);
     Ok(len as u64)
+}
+
+/// [`WRITE_LOG_MASK`]: `prefix`, after the process's `[name] `, masks its log
+/// lines; one printable line, refused when empty or too long for a mask.
+fn mask(pid: u64, name: &str, prefix: &[u8]) -> Result<u64, Error> {
+    let prefix = core::str::from_utf8(prefix).map_err(|_| Error::Invalid)?;
+    if prefix.is_empty() || prefix.chars().any(char::is_control) {
+        return Err(Error::Invalid);
+    }
+    let whole = alloc::format!("[{name}] {prefix}");
+    crate::logbook::mask(pid, &whole).map_err(|_| Error::Invalid)?;
+    Ok(prefix.len() as u64)
 }
 
 fn sleep(slot: usize, ms: u64) -> Result<u64, Error> {

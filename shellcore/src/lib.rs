@@ -115,6 +115,7 @@ mod tune;
 pub mod ui;
 mod undo;
 mod undoing;
+pub mod unlog;
 pub mod waiting;
 
 use actions::Pending;

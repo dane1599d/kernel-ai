@@ -730,6 +730,12 @@ impl Host for System {
         logln!("{text}");
     }
 
+    fn unlog(&self, request: u64) {
+        for prefix in shellcore::unlog::prefixes(request) {
+            let _ = user::mask_log(&prefix);
+        }
+    }
+
     fn sched_stats(&self, window_ms: u64) -> Result<Box<SchedStats>, kabi::Error> {
         let mut stats = Box::new(SchedStats::empty());
         sys::sched_stats(&mut stats, window_ms)?;

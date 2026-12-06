@@ -154,6 +154,21 @@ pub fn _print_quiet(args: fmt::Arguments) {
     });
 }
 
+/// A process's line for the log only: as [`_print_quiet`], recorded as process
+/// `writer`'s (`piece` when it goes on that process's line before it), and
+/// what a mask left of it is what serial gets too.
+pub fn print_quiet_from(writer: u64, piece: bool, args: fmt::Arguments) {
+    with_line(|| match crate::logbook::record_from(writer, piece, args) {
+        Some((shown, len)) => {
+            let shown = core::str::from_utf8(&shown[..len]).unwrap_or("");
+            let _ = Serial.write_fmt(format_args!("{shown}\n"));
+        }
+        None => {
+            let _ = Serial.write_fmt(args);
+        }
+    });
+}
+
 /// How many times [`take_line_for_report`] tries for the line before it takes it
 /// anyway: a second or more of spinning, longer than any one line takes.
 const REPORT_LINE_TRIES: u32 = 20_000_000;

@@ -16,6 +16,7 @@ pub mod grid;
 pub mod hold;
 pub mod keys;
 pub mod line;
+pub mod logbook;
 pub mod menu;
 pub mod mirror;
 pub mod mouse;

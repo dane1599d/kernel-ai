@@ -15,6 +15,10 @@
 //! 4. [`FORGET_ALL`], typed in the Terminal, asks on desktop's card; its
 //!    harness's `y` forgets both, and the next [`PROBE`] holds it nowhere.
 //!
+//! After 1 and after 4, the kernel's log book (`:log`) holds the word in no
+//! line: the shell masked each request a memory row ran in, or in which the
+//! model could repeat one (`shellcore::unlog`); serial keeps what it got.
+//!
 //! This is the server's half: what llm sends after `new`. With the mock, llm
 //! runs no engine, so the engine's half (each of the person's KV slots kept to
 //! its prefix and zeroed past it) is host-tested alone
@@ -51,6 +55,22 @@ const MAX_YES: usize = 5;
 /// How long the card, and the forget after its yes, have.
 const CARD_MS: u64 = 60_000;
 const POLL_MS: u64 = 250;
+
+/// The word the memories hold, which no line of the log book may keep.
+const WORD: &str = "Zephyrine";
+
+/// The log book holds [`WORD`] nowhere, and shows masked lines in its place.
+fn log_book_clean(when: &str) -> Result<(), &'static str> {
+    if crate::logbook::holds(WORD) {
+        crate::logbook::show(termcore::logbook::LINES);
+        return Err("mem-forgets: the log book kept a memory's word");
+    }
+    if !crate::logbook::holds(termcore::logbook::HIDDEN) {
+        return Err("mem-forgets: the log book shows no masked line");
+    }
+    log!("{CASE}: {when}, the log book held the word in no line");
+    Ok(())
+}
 
 /// The shell's answer to `line`, which must start with `want`.
 fn expect(line: &str, want: &str) -> Result<String, &'static str> {
@@ -108,6 +128,7 @@ pub fn check() -> Result<(), &'static str> {
     expect(ECHO, ECHOED)?;
     probe(SEEN)?;
     log!("{CASE}: a kept memory's word reached the model in the State line and history");
+    log_book_clean("with the memory kept")?;
     expect("forget memory 1", "ok Memory 1 forgotten")?;
     probe(UNSEEN)?;
     log!("{CASE}: after memory_forget, the model's next request held the word nowhere");
@@ -145,6 +166,7 @@ pub fn check() -> Result<(), &'static str> {
     log!("{CASE}: the card's Allow forgot both memories");
     probe(UNSEEN)?;
     log!("{CASE}: after forget-all, the model's next request held the word nowhere");
+    log_book_clean("after forget-all")?;
     log!(
         "mem-forgets: a forgotten memory's word reached the model in no later request, after memory_forget and after forget-all on the card"
     );

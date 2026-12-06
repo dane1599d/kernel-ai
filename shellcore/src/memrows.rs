@@ -144,10 +144,11 @@ impl Shell {
     /// echoed from State do not outlive it there; a refusal (a busy llm) is
     /// audited, so it is seen.
     pub(crate) fn forget_conversation(&self) {
-        if let Err(why) = self.host.forget() {
-            self.host.audit(&format!(
+        match self.host.forget() {
+            Ok(()) => self.memory_book.echoes.set(false),
+            Err(why) => self.host.audit(&format!(
                 "memory: llm kept its conversation after a memory changed: {why}"
-            ));
+            )),
         }
     }
 
@@ -160,6 +161,8 @@ impl Shell {
         values: &[(&'static str, String)],
         decision: Decision,
     ) -> Reply {
+        // The request's console log lines may hold a memory's words (M2).
+        self.host.unlog(id);
         if let Some(caller) = self.agent_acting().map(|a| a.caller().clone()) {
             return self.agent_memory_call(id, &caller, row, values, decision);
         }

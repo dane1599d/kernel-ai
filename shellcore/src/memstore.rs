@@ -79,6 +79,10 @@ pub(crate) struct MemoryBook {
     pub(crate) sent: Option<Sent>,
     /// A Settings change waiting for the card (`crate::memsettings`).
     pub(crate) card: Option<crate::memsettings::MemoryCard>,
+    /// A request's State carried a memory since llm last took a `new`: the
+    /// model may repeat its words, from State or history, in any request
+    /// until then, so each masks its console log lines (`crate::unlog`).
+    pub(crate) echoes: core::cell::Cell<bool>,
 }
 
 /// What a request sent the model besides its line.
@@ -498,14 +502,18 @@ impl Shell {
     /// reads it.
     pub(crate) fn state_for(&mut self, request: &str) -> String {
         let state = self.state_line().unwrap_or_default();
-        let store = match self.memories() {
-            Ok(store) => store,
-            Err(_) => return state,
-        };
-        let kept = store.list(Who::User);
         let gap = if state.is_empty() { 0 } else { 2 };
         let room = llmproto::act::STATE_MAX_BYTES.saturating_sub(state.len() + gap);
-        let memories = kaimem::prompt::state(&kept, request, room);
+        let memories = match self.memories() {
+            Ok(store) => kaimem::prompt::state(&store.list(Who::User), request, room),
+            Err(_) => String::new(),
+        };
+        // `try_act` asks for the State of the request it just took the id of.
+        let echoes = &self.memory_book.echoes;
+        echoes.set(echoes.get() || !memories.is_empty());
+        if echoes.get() {
+            self.host.unlog(self.next_id.saturating_sub(1));
+        }
         match (state.is_empty(), memories.is_empty()) {
             (_, true) => state,
             (true, false) => memories,

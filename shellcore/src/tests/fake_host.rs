@@ -685,6 +685,10 @@ impl Host for FakeHost {
         self.audit.borrow_mut().push(String::from(text));
     }
 
+    fn unlog(&self, request: u64) {
+        self.unlogged.borrow_mut().push(request);
+    }
+
     fn power_reboot(&self) -> Result<(), String> {
         let log = self.log_disk.borrow().clone();
         self.reboots.borrow_mut().push(log);
