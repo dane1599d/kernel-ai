@@ -6,9 +6,11 @@ use crate::enc::query_packets;
 use crate::msg::{A, AAAA, IN, Message, PTR, QR, Question, RData, Record, SRV, TXT};
 use crate::name::Name;
 use crate::{Error, Limits};
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::net::IpAddr;
+use core::ops::Bound::{Excluded, Unbounded};
 
 /// One TXT attribute: a key and, if the string had an `=`, a value (possibly
 /// empty). A string with no `=` is a boolean attribute.
@@ -78,11 +80,12 @@ pub struct Browser {
     miss_int: u64,
     /// Nothing was missing when last looked.
     complete: bool,
-    rot: usize,
     last_query: Option<u64>,
     refused: u64,
     skipped: u64,
-    work: u64,
+    work: Cell<u64>,
+    /// Where the last round of missing questions ended, so the next starts after.
+    cursor: Option<(Vec<u8>, u16)>,
 }
 
 const MAX_INTERVAL: u64 = 3_600_000;
@@ -116,11 +119,11 @@ impl Browser {
             miss_at: 0,
             miss_int: 1000,
             complete: true,
-            rot: 0,
+            cursor: None,
             last_query: None,
             refused: 0,
             skipped: 0,
-            work: 0,
+            work: Cell::new(0),
         })
     }
 
@@ -142,7 +145,11 @@ impl Browser {
     /// Records looked at and set entries built by [`Browser::handle`] so far (the
     /// cache's own count is [`Cache::work`]).
     pub fn work(&self) -> u64 {
-        self.work
+        self.work.get()
+    }
+
+    fn tick(&self, n: u64) {
+        self.work.set(self.work.get() + n);
     }
 
     fn is_instance(&self, n: &Name) -> bool {
@@ -188,23 +195,24 @@ impl Browser {
             }
         }
         let msg = Message::parse(pkt, &self.lim)?;
-        self.work += self.cache.expire(now) as u64;
+        let swept = self.cache.expire(now) as u64;
+        self.tick(swept);
         let recs = || {
             msg.answers
                 .iter()
                 .chain(&msg.additional)
                 .filter(|r| r.class == IN)
         };
-        let (mut taken, mut err, mut stored) = (0, None, false);
+        let (mut taken, mut err) = (0, None);
         let mut refuse = |this: &mut Browser, e: Error| {
             this.refused += 1;
             err.get_or_insert(e);
         };
         let mut insts: BTreeSet<Vec<u8>> =
             self.ptr_targets(now).iter().map(|t| t.canon()).collect();
-        self.work += insts.len() as u64;
+        self.tick(insts.len() as u64);
         for r in recs() {
-            self.work += 1;
+            self.tick(1);
             let RData::Ptr(t) = &r.data else { continue };
             if !r.name.same(&self.service) || !self.is_instance(t) {
                 continue;
@@ -228,7 +236,7 @@ impl Browser {
             };
             match done {
                 Ok(Insert::Stored) => {
-                    (taken, stored) = (taken + 1, true);
+                    taken += 1;
                     insts.insert(c);
                 }
                 Ok(_) => taken += 1,
@@ -236,7 +244,7 @@ impl Browser {
             }
         }
         for r in recs() {
-            self.work += 1;
+            self.tick(1);
             if !matches!(r.data, RData::Srv { .. } | RData::Txt(_)) || !self.is_instance(&r.name) {
                 continue;
             }
@@ -244,10 +252,7 @@ impl Browser {
                 continue;
             }
             match self.cache.insert_capped(now, r, self.lim.max_rr_per_name) {
-                Ok(i) => {
-                    taken += 1;
-                    stored |= i == Insert::Stored;
-                }
+                Ok(_) => taken += 1,
                 Err(e) => refuse(self, e),
             }
         }
@@ -255,9 +260,9 @@ impl Browser {
         for i in self.ptr_targets(now) {
             hosts.extend(self.srv_targets(now, i).iter().map(|(h, _)| h.canon()));
         }
-        self.work += hosts.len() as u64;
+        self.tick(hosts.len() as u64);
         for r in recs() {
-            self.work += 1;
+            self.tick(1);
             if !matches!(r.data, RData::A(_) | RData::Aaaa(_)) || !hosts.contains(&r.name.canon()) {
                 continue;
             }
@@ -265,13 +270,6 @@ impl Browser {
                 Ok(_) => taken += 1,
                 Err(e) => refuse(self, e),
             }
-        }
-        // Something is missing that was not: ask about it soon, though no sooner than a
-        // second after the last query (RFC 6762 5.2), and then back off again.
-        if self.complete && stored && !self.missing(now).is_empty() {
-            self.complete = false;
-            self.miss_int = 1000;
-            self.miss_at = self.last_query.map_or(now, |l| l.saturating_add(1000));
         }
         err.map_or(Ok(taken), Err)
     }
@@ -338,27 +336,33 @@ impl Browser {
     }
 
     /// The questions about what is missing: the SRV and TXT of an instance without
-    /// them, the A and AAAA of a host without them.
-    fn missing(&self, now: u64) -> Vec<Question> {
-        let q = |name: &Name, qtype| Question {
-            name: name.clone(),
-            qtype,
-            class: IN,
-            unicast: false,
+    /// them, the A and AAAA of a host without them (once for a host that many
+    /// instances name). In a stable order, which is by name and type.
+    fn missing(&self, now: u64) -> BTreeMap<(Vec<u8>, u16), Question> {
+        let mut qs = BTreeMap::new();
+        let mut ask = |name: &Name, qtype| {
+            let q = Question {
+                name: name.clone(),
+                qtype,
+                class: IN,
+                unicast: false,
+            };
+            qs.insert((name.canon(), qtype), q);
         };
-        let mut qs = Vec::new();
-        for inst in self.ptr_targets(now) {
+        let insts = self.ptr_targets(now);
+        self.tick(insts.len() as u64);
+        for inst in insts {
             let srv = self.srv_targets(now, inst);
             if srv.is_empty() {
-                qs.push(q(inst, SRV));
+                ask(inst, SRV);
             }
             if self.cache.get(now, inst, TXT).is_empty() {
-                qs.push(q(inst, TXT));
+                ask(inst, TXT);
             }
             for (host, _) in srv {
                 for t in [A, AAAA] {
                     if self.cache.get(now, host, t).is_empty() {
-                        qs.push(q(host, t));
+                        ask(host, t);
                     }
                 }
             }
@@ -366,31 +370,75 @@ impl Browser {
         qs
     }
 
-    /// When to call [`Browser::queries`] next: when the PTR question is due (1 s
-    /// after the first, then 2 s, 4 s and so on up to an hour, RFC 6762 5.2), or
-    /// when the questions about what is missing are due, or, with nothing missing,
-    /// when the first entry held expires (it will be missing then). Not done: the
-    /// re-queries at 80% of a TTL, so an entry is asked about only once it is gone.
+    /// When the first record of interest (an instance's SRV or TXT, a host's
+    /// address) that is held now will expire, to the next second.
+    fn next_expiry(&self, now: u64) -> Option<u64> {
+        let mut first: Option<u64> = None;
+        let mut see = |left: u32| {
+            let at = now.saturating_add(u64::from(left) * 1000);
+            first = Some(first.map_or(at, |f| f.min(at)));
+        };
+        for inst in self.ptr_targets(now) {
+            for t in [SRV, TXT] {
+                self.cache
+                    .get(now, inst, t)
+                    .iter()
+                    .for_each(|(_, l)| see(*l));
+            }
+            for (host, _) in self.srv_targets(now, inst) {
+                for t in [A, AAAA] {
+                    self.cache
+                        .get(now, host, t)
+                        .iter()
+                        .for_each(|(_, l)| see(*l));
+                }
+            }
+        }
+        first
+    }
+
+    /// When the questions about what is missing are due, given that something is.
+    /// If nothing was missing at the last query this is a fresh start: a second
+    /// after the last query (RFC 6762 5.2), then backing off.
+    fn miss_due(&self) -> u64 {
+        if self.complete {
+            self.last_query.map_or(0, |l| l.saturating_add(1000))
+        } else {
+            self.miss_at
+        }
+    }
+
+    /// When to call [`Browser::queries`] next, and what it will give then is never
+    /// empty: when the PTR question is due (1 s after the first, then 2 s, 4 s and
+    /// so on up to an hour, RFC 6762 5.2), or when the questions about what is
+    /// missing are due, or, with nothing missing, when the first record of interest
+    /// held expires and becomes missing. Not done: the re-queries at 80% of a TTL,
+    /// so a record is asked about only once it is gone. A time that has passed
+    /// means call it now.
     pub fn next_query_at(&self, now: u64) -> u64 {
         if !self.missing(now).is_empty() {
-            return self.ptr_at.min(self.miss_at);
+            return self.ptr_at.min(self.miss_due());
         }
-        self.cache
-            .next_expiry()
+        self.next_expiry(now)
             .map_or(self.ptr_at, |e| e.min(self.ptr_at))
     }
 
     /// The query packets to send now, if anything is due (none if nothing is):
     /// the PTR question when its schedule says, and the questions about what is
-    /// missing when theirs does (at most 128 a round, the rest in the rounds
-    /// after), each with the known answers held (more than half their TTL left).
-    /// `unicast` sets the QU bit on the PTR question. Questions fill a packet and
-    /// the rest go in the next; one that cannot fit a packet alone is left out and
-    /// counted in [`Browser::skipped`].
+    /// missing when theirs does (at most 128 a round, each round starting after
+    /// where the last ended, in name order), each with the known answers held (more
+    /// than half their TTL left). `unicast` sets the QU bit on the PTR question.
+    /// Questions fill a packet and the rest go in the next; one that cannot fit a
+    /// packet alone is left out and counted in [`Browser::skipped`].
     pub fn queries(&mut self, now: u64, unicast: bool) -> Vec<Vec<u8>> {
+        self.work
+            .set(self.work.get() + self.cache.expire(now) as u64);
         let missing = self.missing(now);
         if self.complete && !missing.is_empty() {
-            (self.miss_int, self.miss_at) = (1000, now);
+            // Something is missing that was not: start the backoff over, but not
+            // within a second of the last query.
+            self.miss_int = 1000;
+            self.miss_at = self.last_query.map_or(now, |l| l.saturating_add(1000));
         }
         self.complete = missing.is_empty();
         let mut qs = Vec::new();
@@ -405,16 +453,15 @@ impl Browser {
             self.ptr_int = (self.ptr_int * 2).min(MAX_INTERVAL);
         }
         if !missing.is_empty() && now >= self.miss_at {
-            let n = missing.len();
-            let start = self.rot % n;
-            qs.extend(
-                missing
-                    .into_iter()
-                    .cycle()
-                    .skip(start)
-                    .take(n.min(MISSING_PER_ROUND)),
-            );
-            self.rot = self.rot.wrapping_add(MISSING_PER_ROUND);
+            let n = missing.len().min(MISSING_PER_ROUND);
+            let after = self
+                .cursor
+                .as_ref()
+                .map_or(Unbounded, |c| Excluded(c.clone()));
+            let ahead = missing.range((after, Unbounded));
+            let taken: Vec<_> = ahead.chain(missing.iter()).take(n).collect();
+            self.cursor = taken.last().map(|(k, _)| (*k).clone());
+            qs.extend(taken.into_iter().map(|(_, q)| q.clone()));
             self.miss_at = now.saturating_add(self.miss_int);
             self.miss_int = (self.miss_int * 2).min(MAX_MISS_INTERVAL);
         }

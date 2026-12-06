@@ -93,6 +93,7 @@ impl Cache {
 
     fn drop_entry(&mut self, k: &Key, seq: u64) {
         let Some(v) = self.map.get_mut(k) else { return };
+        self.work += v.len() as u64;
         if let Some(i) = v.iter().position(|e| e.seq == seq) {
             let e = v.remove(i);
             self.order.remove(&(e.expires, e.seq));
@@ -165,16 +166,15 @@ impl Cache {
         self.drop_where(&k, |e| e.expires <= now);
         if self.map.get(&k).map_or(0, Vec::len) >= cap {
             // Make room under this name by dropping what expires first.
-            let v = self.map.get(&k).expect("at the cap");
-            let nearest = v
-                .iter()
-                .min_by_key(|e| e.expires)
-                .map(|e| (e.expires, e.seq))
-                .expect("at the cap");
-            if nearest.0 >= expires {
-                return Err(Error::CacheFull);
+            let nearest = self
+                .map
+                .get(&k)
+                .and_then(|v| v.iter().min_by_key(|e| e.expires))
+                .map(|e| (e.expires, e.seq));
+            match nearest {
+                Some((exp, seq)) if exp < expires => self.drop_entry(&k, seq),
+                _ => return Err(Error::CacheFull), // (a cap of 0 has none to drop)
             }
-            self.drop_entry(&k, nearest.1);
         }
         self.expire(now);
         if self.count >= self.lim.max_cache {
@@ -183,6 +183,7 @@ impl Cache {
                 .first_key_value()
                 .filter(|((e, _), _)| *e < expires);
             let Some((seq, nk)) = nearest.map(|((_, s), k)| (*s, k.clone())) else {
+                self.work += 1;
                 return Err(Error::CacheFull);
             };
             self.drop_entry(&nk, seq);

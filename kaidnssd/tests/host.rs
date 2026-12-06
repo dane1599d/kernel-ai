@@ -159,7 +159,7 @@ fn the_browser_asks_for_what_it_is_missing() {
     let got = ask(&mut b, 1000);
     assert_eq!(
         got,
-        [(12, SVC.into()), (33, INST.into()), (16, INST.into())]
+        [(12, SVC.into()), (16, INST.into()), (33, INST.into())]
     );
     // The PTR question backs off on its own (next at 3000); the missing ones restarted
     // when the PTR came in and are next at 2000.
@@ -430,8 +430,8 @@ fn the_ptr_question_backs_off_on_its_own_and_missing_ones_start_when_something_i
     let m = Message::parse(&ps[0], &Limits::default()).unwrap();
     assert_eq!(
         m.questions.iter().map(|q| q.qtype).collect::<Vec<_>>(),
-        [SRV, TXT]
-    ); // no PTR
+        [TXT, SRV]
+    ); // no PTR, and in name and type order
     assert_eq!(b.next_query_at(8000), 9000);
     // Unanswered, they back off (2 s, 4 s) and the PTR question is unmoved.
     b.queries(9000, false);

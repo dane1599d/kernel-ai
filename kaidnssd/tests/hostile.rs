@@ -588,7 +588,12 @@ fn a_full_cache_refuses_what_cannot_outlive_it_without_a_scan() {
         let r = a(&format!("flood{i}.local"), [2; 4], 1);
         assert_eq!(c.insert(10, &r), Err(Error::CacheFull));
     }
-    assert!(c.work() - w0 <= 1000, "{} steps", c.work() - w0);
+    // Each refusal is counted (one step), so a scan put back would show.
+    assert!(
+        (1000..=2000).contains(&(c.work() - w0)),
+        "{} steps",
+        c.work() - w0
+    );
     // Records that outlive the nearest each take its place, again without a scan.
     for i in 0..1000 {
         let r = a(&format!("longer{i}.local"), [3; 4], 4500);
@@ -695,4 +700,191 @@ fn six_srvs_with_the_longest_hosts_do_not_stop_the_querying() {
     small.handle(0, &reply).unwrap();
     let packets = small.queries(0, false);
     assert!(!packets.is_empty() && small.next_query_at(0) == 1000);
+}
+
+/// Whether following `next_query_at` gives something to send every time.
+fn never_spins(b: &mut Browser, mut now: u64, rounds: usize) -> u64 {
+    for i in 0..rounds {
+        now = b.next_query_at(now).max(now);
+        assert!(
+            !b.queries(now, false).is_empty(),
+            "round {i}: nothing to send at {now}"
+        );
+    }
+    now
+}
+
+#[test]
+fn a_wake_up_is_never_for_nothing() {
+    // One PTR of a second, and nothing else.
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    b.handle(0, &response(vec![ptr(SVC, INST, 1)], vec![]))
+        .unwrap();
+    assert!(never_spins(&mut b, 0, 30) > 1000);
+    // The only printer says goodbye and goes.
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    b.handle(0, &printer_reply()).unwrap();
+    let t = never_spins(&mut b, 0, 3);
+    b.handle(t, &response(vec![ptr(SVC, INST, 0)], vec![]))
+        .unwrap();
+    assert!(never_spins(&mut b, t, 40) > t + 1000);
+    assert!(b.instances(t + 5000).is_empty());
+    // A record that expires with an instance still there wakes for it.
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    b.handle(0, &printer_reply()).unwrap();
+    assert_eq!(b.queries(0, false).len(), 1);
+    for t in [1000, 3000, 7000, 15_000, 31_000, 63_000] {
+        b.queries(t, false);
+    }
+    assert_eq!(b.next_query_at(63_000), 120_000); // the SRV and addresses
+    assert!(never_spins(&mut b, 63_000, 30) > 120_000);
+}
+
+/// A browser with 128 instances all on one host, every record held, and asked once.
+fn complete_cache() -> Browser {
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    let name = |i: usize| format!("{}{i:03}._ipp._tcp.local", "x".repeat(59));
+    let mut recs = vec![a("host.local", [10, 0, 0, 1], 4500)];
+    for i in 0..128 {
+        recs.push(srv(&name(i), 631, "host.local", 4500, true));
+        recs.push(txt(&name(i), &["a=b"], 4500));
+    }
+    b.handle(
+        0,
+        &response((0..128).map(|i| ptr(SVC, &name(i), 4500)).collect(), recs),
+    )
+    .unwrap();
+    assert!(!b.queries(0, false).is_empty() && b.pending(0).is_empty());
+    b
+}
+
+#[test]
+fn a_packet_into_a_complete_cache_costs_what_it_holds_and_not_a_scan_of_the_instances() {
+    let mut b = complete_cache();
+    let (w0, c0, v0) = (b.work(), b.cache().work(), b.cache().visits());
+    b.handle(
+        10,
+        &response(vec![], vec![a("host.local", [10, 0, 0, 2], 4500)]),
+    )
+    .unwrap();
+    // The instance set, the hosts of each instance's SRV, one record: no
+    // rebuilding of the questions (which was about 63,000 visits).
+    assert!(b.work() - w0 <= 2 * 128 + 8, "{} steps", b.work() - w0);
+    assert!(
+        b.cache().visits() - v0 <= 4 * 128 + 16,
+        "{} visits",
+        b.cache().visits() - v0
+    );
+    assert!(
+        b.cache().work() - c0 <= 16,
+        "{} cache steps",
+        b.cache().work() - c0
+    );
+    // Asking is what costs, once per call, counted and bounded by the instances.
+    let (w0, v0) = (b.work(), b.cache().visits());
+    let _ = b.next_query_at(20);
+    assert!(b.work() - w0 <= 128 && b.cache().visits() - v0 <= 24 * 128 + 16);
+}
+
+#[test]
+fn many_instances_on_one_host_ask_once_and_rounds_go_round_in_name_order() {
+    // 128 instances, none answered: SRV and TXT for each is 256 questions.
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    let name = |i: usize| format!("{}{i:03}._ipp._tcp.local", "x".repeat(59));
+    b.handle(
+        0,
+        &response((0..128).map(|i| ptr(SVC, &name(i), 4500)).collect(), vec![]),
+    )
+    .unwrap();
+    let mut asked = vec![];
+    let ask = |b: &mut Browser, t: u64| -> Vec<String> {
+        b.queries(t, false)
+            .iter()
+            .flat_map(|p| Message::parse(p, &Limits::default()).unwrap().questions)
+            .filter(|q| q.qtype != PTR)
+            .map(|q| format!("{}/{}", q.qtype, q.name.to_dotted()))
+            .collect()
+    };
+    for t in [1000, 3000] {
+        asked.push(ask(&mut b, t));
+    }
+    assert_eq!((asked[0].len(), asked[1].len()), (128, 128));
+    let mut all: Vec<_> = asked.concat();
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), 256); // the second round began where the first ended
+    // Instances that point at one host make one question for it, however many.
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    let srvs = (0..128)
+        .map(|i| srv(&name(i), 631, "host.local", 4500, true))
+        .collect();
+    b.handle(
+        0,
+        &response((0..128).map(|i| ptr(SVC, &name(i), 4500)).collect(), srvs),
+    )
+    .unwrap();
+    let qs = ask(&mut b, 1000);
+    assert_eq!(qs.iter().filter(|q| q.ends_with("host.local")).count(), 2);
+}
+
+#[test]
+fn a_restart_of_the_missing_questions_waits_a_second_after_the_last_query() {
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    assert_eq!(b.queries(0, false).len(), 1);
+    b.handle(100, &response(vec![ptr(SVC, INST, 4500)], vec![]))
+        .unwrap();
+    // The PTR question is not due until 1,000, and nor are the missing ones.
+    assert!(b.queries(100, false).is_empty());
+    assert_eq!(b.next_query_at(100), 1000);
+    assert_eq!(b.queries(1000, false).len(), 1);
+}
+
+#[test]
+fn caps_of_zero_refuse_and_do_not_panic() {
+    let reply = printer_reply();
+    for lim in [
+        Limits {
+            max_per_key: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_rr_per_name: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_cache: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_instances: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_records: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_packet: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_jumps: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_ttl: 0,
+            ..Limits::default()
+        },
+    ] {
+        let mut b = Browser::new(&n(SVC), lim).unwrap();
+        let _ = b.handle(0, &reply);
+        let _ = b.instances(0);
+        let _ = b.queries(0, true);
+        let _ = b.next_query_at(0);
+        let mut c = Cache::new(lim);
+        // (With a TTL cap of 0 every record is a goodbye, which is not an error.)
+        let r = c.insert_capped(0, &a("h.local", [1; 4], 5), 0);
+        assert!(r.is_err() || lim.max_ttl == 0);
+        let _ = c.insert(0, &a("h.local", [1; 4], 5));
+    }
 }

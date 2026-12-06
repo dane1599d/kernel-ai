@@ -17,6 +17,9 @@
 //! Counts are checked against the packet's length before anything is allocated
 //! for them, and every cap is in [`Limits`].
 //!
+//! [`cache::Cache`] and [`sd::Browser`] count their work in a `Cell`, so they are
+//! `Send` but not `Sync`. A cap of 0 in [`Limits`] refuses everything it covers.
+//!
 //! The caller's part: `now` must not go backwards (the arithmetic saturates, but
 //! the answers would be wrong); and the source of a packet is the caller's to
 //! check, since [`sd::Browser::handle`] sees only bytes: RFC 6762 6 wants port
