@@ -339,15 +339,19 @@ pub(super) fn slot_held(backends: &mut Backends) -> (bool, bool) {
     if let Some(Ok(local)) = &mut backends.local {
         tidying = tidy(local);
     }
+    (script_held(backends), tidying)
+}
+
+/// Whether the script slot holds an agent's answer kept nowhere else. With
+/// agents' own slot, it never does.
+pub(super) fn script_held(backends: &Backends) -> bool {
     let jobs = &backends.jobs;
-    // With agents' own slot, the script slot never holds an agent's answer.
     let shared = matches!(&backends.local, Some(Ok(local)) if local.agent.slot.is_none());
-    let held = shared
+    shared
         && backends
             .partways
             .keys()
-            .any(|ticket| jobs.kept_at(*ticket).is_none());
-    (held, tidying)
+            .any(|ticket| jobs.kept_at(*ticket).is_none())
 }
 
 /// A step of zeroing named files: whether more are left that it can zero now.

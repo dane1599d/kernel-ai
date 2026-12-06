@@ -14,6 +14,7 @@ mod devices;
 mod fourk;
 pub(crate) mod https;
 mod kernel;
+mod memforgets;
 mod memvol;
 mod modeldl;
 mod modelsuse;
@@ -174,6 +175,7 @@ const LANES: &[&[TestCase]] = &[
     desksends::CASES,
     search::CASES,
     memvol::CASES,
+    memforgets::CASES,
 ];
 
 /// The cases `cargo xtask test` boots.
@@ -307,6 +309,7 @@ mod tests {
             desksends::CASES,
             search::CASES,
             memvol::CASES,
+            memforgets::CASES,
         ];
         assert_eq!(
             cases.len(),

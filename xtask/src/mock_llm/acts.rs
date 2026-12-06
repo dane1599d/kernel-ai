@@ -414,6 +414,19 @@ pub(super) const ACTS: &[(&str, &str)] = &[
         "remember that my sister is Ana",
         r#"{"name":"memory_remember","arguments":{"text":"my sister is Ana"}}"#,
     ),
+    // `mem-forgets` (M2): two memories with `recall::WORD`, and forget-all.
+    (
+        "remember that my bike is called Zephyrine",
+        r#"{"name":"memory_remember","arguments":{"text":"my bike is called Zephyrine"}}"#,
+    ),
+    (
+        "remember that my boat is called Zephyrine",
+        r#"{"name":"memory_remember","arguments":{"text":"my boat is called Zephyrine"}}"#,
+    ),
+    (
+        "forget all my memories",
+        r#"{"name":"memory_forget_all","arguments":{}}"#,
+    ),
     (
         "remember what my note says",
         r#"{"name":"ui_view","arguments":{"window":"notes"}}"#,

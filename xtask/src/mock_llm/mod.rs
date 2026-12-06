@@ -8,6 +8,7 @@ mod act;
 mod acts;
 mod app;
 mod query;
+pub mod recall;
 mod sends;
 #[cfg(test)]
 mod tests;

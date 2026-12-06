@@ -127,6 +127,7 @@ mod logbook;
 mod maint_tests;
 mod manifest_tests;
 mod many_tests;
+mod mem_forgets_tests;
 mod mem_settings_tests;
 mod mem_tests;
 mod memory;

@@ -100,6 +100,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::MemSettings
             | SelfTest::MemVolume { .. }
             | SelfTest::AgentQuota
+            | SelfTest::MemForgets
             | SelfTest::GoalCheckin
             | SelfTest::GoalAnswer
             | SelfTest::GoalSet
@@ -286,6 +287,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::GoalAnswer
             | SelfTest::GoalSet
             | SelfTest::MaintPropose
+            | SelfTest::MemForgets
             | SelfTest::AgentQuota => {
                 plan.push('\n');
                 plan.push_str(crate::agent_desk_tests::DESK);
@@ -568,6 +570,11 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
     if test == SelfTest::WaitReads {
         plan.push('\n');
         plan.push_str(crate::wait_reads_tests::APPS);
+    }
+    // The Terminal's window, whose keys type forget-all.
+    if test == SelfTest::MemForgets {
+        plan.push('\n');
+        plan.push_str(crate::quota_tests::APPS);
     }
     Some(plan)
 }

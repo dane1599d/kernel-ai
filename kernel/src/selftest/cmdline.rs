@@ -183,6 +183,7 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
                 after: cmdline.split_whitespace().any(|w| w == "after"),
             }),
             "test=agent-quota" => Some(SelfTest::AgentQuota),
+            "test=mem-forgets" => Some(SelfTest::MemForgets),
             "test=goal-checkin" => Some(SelfTest::GoalCheckin),
             "test=goal-answer" => Some(SelfTest::GoalAnswer),
             "test=goal-set" => Some(SelfTest::GoalSet),

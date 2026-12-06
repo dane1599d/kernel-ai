@@ -13,6 +13,8 @@
 
 use crate::speed::Speed;
 
+#[path = "forget.rs"]
+mod forget;
 #[path = "pool.rs"]
 pub mod pool;
 use alloc::format;
@@ -654,11 +656,6 @@ impl Local {
     pub fn act_file_due(&mut self) -> bool {
         self.engine.use_slot(SLOTS.act);
         self.history.is_empty() && self.act_written != Some(self.engine.cached_len())
-    }
-
-    /// `new`: forgets the conversation.
-    pub fn forget(&mut self) {
-        self.history.clear();
     }
 
     /// Computes the `act` prefix (pack, MODE turn, history) into the cache while

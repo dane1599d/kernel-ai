@@ -346,7 +346,10 @@ fn main() -> i32 {
         cold |= match command {
             Some("script") => warm_lang != Lang::Rhai,
             Some("program") => warm_lang != Lang::C,
-            Some("ask" | "explain" | "model" | "tune" | "query" | "app" | "app-start") => true,
+            // `new` wiped the slot (`Local::forget`).
+            Some("ask" | "explain" | "model" | "tune" | "query" | "app" | "app-start" | "new") => {
+                true
+            }
             _ => false,
         };
         stale |= matches!(command, Some("remember" | "new"));
@@ -431,6 +434,7 @@ fn main() -> i32 {
                 }
                 None => {
                     stale = true;
+                    cold |= text == "new";
                     if let Err(error) = handle(&mut backends, &text, &mut response) {
                         let why = script::error_line(&error, MAX_ERROR_CHARS);
                         println!("after the app round: {why}");
@@ -649,8 +653,9 @@ fn handle(backends: &mut Backends, text: &str, response: &mut [u8]) -> Result<St
         }
         "new" if rest.is_empty() => {
             backends.history.clear();
+            let script = !kept::script_held(backends);
             if let Some(Ok(local)) = &mut backends.local {
-                local.forget();
+                local.forget(script);
             }
             Ok(String::from("conversation cleared"))
         }

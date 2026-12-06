@@ -340,6 +340,9 @@ pub enum SelfTest {
     },
     /// `test=agent-quota`: the person's quota on an agent (agents F5).
     AgentQuota,
+    /// `test=mem-forgets`: a forgotten memory reaches the model in no later
+    /// request (agents M2).
+    MemForgets,
     /// `goal-checkin` (G3): a goal with a minute to its deadline waits for the
     /// person, and at 75% of the time the panel posts its check-in line.
     GoalCheckin,
