@@ -5,6 +5,8 @@
 use crate::dec::{Ctx, Dec};
 use crate::{Error, Limits};
 
+/// The deepest nesting whatever `Limits` says.
+const MAX_DEPTH: usize = 256;
 /// The most digits in one literal.
 const MAX_LITERAL: usize = 1000;
 
@@ -32,7 +34,7 @@ pub(crate) fn run(input: &str, limits: &Limits, answer: &Dec, memory: &Dec) -> (
         src: input,
         pos: 0,
         depth: 0,
-        max_depth: limits.max_depth,
+        max_depth: limits.max_depth.min(MAX_DEPTH),
         ctx: Ctx {
             work: 0,
             limit: limits.max_work,

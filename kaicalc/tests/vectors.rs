@@ -169,7 +169,12 @@ fn rounding_at_the_precision_edge() {
     c.set_precision(100);
     let third = c.eval("1/3").unwrap();
     assert_eq!(c.show(&third), format!("0.{}", "3".repeat(100)));
-    // A working result is kept in 100 digits whatever is shown.
+    // The guard digits: at 100 shown, the work done past them cannot show.
+    assert_eq!(at(&mut c, 100, "1/3*3"), "1");
+    assert_eq!(at(&mut c, 100, "sqrt(2)*sqrt(2)"), "2");
+    assert_eq!(at(&mut c, 100, "1/7*7"), "1");
+    c.set_precision(100);
+    // A working result is kept in 128 digits whatever is shown.
     let big = c.eval("1.0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001").unwrap();
     assert_eq!(c.show(&big), "1");
     // The shown digits are a view; the value is not cut.

@@ -3,8 +3,8 @@
 
 use kaicalc::{Calc, Error, Limits};
 
-/// The dearest single step: a square root of 100 digits is about 212,000.
-const ONE_STEP: u64 = 300_000;
+/// The dearest single step: a square root is about 345,000.
+const ONE_STEP: u64 = 400_000;
 
 fn spent(input: &str) -> (Result<String, Error>, u64) {
     let mut c = Calc::new();
@@ -25,7 +25,7 @@ fn ordinary_sums_cost_little() {
     ] {
         let (r, work) = spent(input);
         assert!(r.is_ok(), "{input}");
-        assert!(work < 300_000, "{input}: {work}");
+        assert!(work < 400_000, "{input}: {work}");
     }
     assert_eq!(spent("1+2*3").1, 3);
 }

@@ -1,10 +1,13 @@
 //! kaicalc, the Calculator's engine.
 //!
 //! Expressions in exact decimal: `0.1 + 0.2` is `0.3`. Add, subtract and
-//! multiply are exact; a result past 100 significant digits, and every divide
-//! and square root, is rounded to 100, half away from zero. Results are shown
+//! multiply are exact; a result past 128 significant digits, and every divide
+//! and square root, is rounded to 128, half away from zero. Results are shown
 //! in the precision asked for (32 by default, at most 100), so `1/3*3` shows
-//! as `1`.
+//! as `1`: the 28 digits past the most shown are guard digits. A power is
+//! rounded at each of up to about 32 multiplies, so it can differ from the
+//! correctly rounded value in its last digits; shown in 100, only for a
+//! value within 10^-26 of a rounding tie.
 //!
 //! Grammar, tightest first:
 //! - a number (`12`, `.5`, `1.5e3`), `(expr)`, `sqrt(expr)`, `√x`, `ans`
@@ -21,9 +24,11 @@
 //! side of `+` or `-` it is that part of the left side (`50+10%` is 55,
 //! `100+10+10%` is 121).
 //!
-//! Ceilings (`Limits`): input bytes, nesting, work. Fixed: 1000 digits in a
+//! Ceilings (`Limits`): input bytes, nesting (at most 256
+//! whatever is asked: a level is a few stack frames), work. Fixed: 1000 digits in a
 //! literal, decimal exponents within ±10000 (above is `Overflow`, below is
-//! zero), a whole exponent up to 99999. Work is metered in digit steps and
+//! zero), a whole exponent up to 99999 (a power is checked
+//! against the range once, on its answer). Work is metered in digit steps and
 //! spent before each operation, so no input costs more than `max_work`.
 //! Errors are values; nothing panics.
 //!
@@ -37,7 +42,7 @@ mod dec;
 mod eval;
 mod nat;
 
-pub use dec::{Dec, MAX_EXP, MAX_POW, WORK};
+pub use dec::{Dec, MAX_EXP, MAX_POW, MAX_PRECISION, WORK};
 
 use core::fmt;
 
@@ -144,7 +149,7 @@ impl Calc {
 
     /// Digits results are shown in: 1 to 100, clamped.
     pub fn set_precision(&mut self, digits: usize) {
-        self.precision = digits.clamp(1, WORK);
+        self.precision = digits.clamp(1, MAX_PRECISION);
     }
 
     pub fn precision(&self) -> usize {
@@ -183,6 +188,9 @@ impl Calc {
     /// memory, `MC` clears it (each returns the memory); anything else is an
     /// expression.
     pub fn run(&mut self, line: &str) -> Result<Dec, Error> {
+        if line.len() > self.limits.max_input {
+            return Err(Error::TooLong);
+        }
         match line.trim().to_ascii_lowercase().as_str() {
             "m+" => self.memory_add(),
             "m-" => self.memory_sub(),

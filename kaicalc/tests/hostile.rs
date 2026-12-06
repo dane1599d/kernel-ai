@@ -68,7 +68,10 @@ fn exponents_past_the_ceiling() {
     assert_eq!(err("1^1e1000"), Error::ExponentTooBig);
     assert_eq!(err("2^99999"), Error::Overflow);
     assert_eq!(err("10^10001"), Error::Overflow);
-    assert_eq!(err("10^-99999"), Error::Overflow);
+    assert_eq!(err("0.1^-99999"), Error::Overflow);
+    assert_eq!(err("0.1^-10001"), Error::Overflow);
+    assert_eq!(err("0.5^-33230"), Error::Overflow);
+    assert_eq!(err("0^-1"), Error::DivideByZero);
     assert_eq!(err("1e99999999999"), Error::Overflow);
     assert_eq!(err("1e10001"), Error::Overflow);
     assert_eq!(err("1e10000*10"), Error::Overflow);
@@ -78,6 +81,22 @@ fn exponents_past_the_ceiling() {
     assert_eq!(show("1e-99999999999"), "0");
     assert_eq!(show("1e-10000/10"), "0");
     assert_eq!(show("10^-9999"), "1e-9999");
+    assert_eq!(show("10^-10000"), "1e-10000");
+    assert_eq!(show("10^-10001"), "0");
+    assert_eq!(show("10^-99999"), "0");
+    assert_eq!(show("0.1^-10000"), "1e+10000");
+    assert_eq!(show("0.1^10000"), "1e-10000");
+    assert_eq!(show("0.1^10001"), "0");
+    assert_eq!(show("0.1^99999"), "0");
+    // The range is the answer's: a power may pass through values outside it.
+    assert_eq!(show("0.5^-33220"), show("2^33220"));
+    assert_eq!(show("0.5^33220"), "0");
+    assert_eq!(show("0.5^33230"), "0");
+    assert_eq!(show("(1e-5000)^-2"), "1e+10000");
+    assert_eq!(show("(1e5000)^-2"), "1e-10000");
+    assert_eq!(err("(1e5000)^2.0000001"), Error::NotWhole);
+    assert_eq!(err("(1e-5001)^-2"), Error::Overflow);
+    assert_eq!(show("(1e5001)^-2"), "0");
     assert_eq!(show("1.0000001^99999"), "1.0100500655741364503810290217396");
 }
 
@@ -207,17 +226,41 @@ fn short_strings_of_tokens() {
         state ^= state << 17;
         state
     };
-    let mut c = Calc::new();
-    let mut oks = 0;
+    // A tight meter, so the walk reaches the ceiling as well as values.
+    let limits = Limits {
+        max_work: 400,
+        ..Limits::default()
+    };
+    let mut c = Calc::with_limits(limits);
+    let (mut oks, mut tripped) = (0, 0);
     for _ in 0..20_000 {
         let n = 1 + next() % 14;
         let text: String = (0..n)
             .map(|_| tokens[(next() % tokens.len() as u64) as usize])
             .collect();
-        if c.eval(&text).is_ok() {
-            oks += 1;
+        match c.eval(&text) {
+            Ok(_) => {
+                oks += 1;
+                assert!(c.last_work() <= limits.max_work, "{text}");
+            }
+            Err(Error::TooMuchWork) => {
+                tripped += 1;
+                assert!(c.last_work() > limits.max_work, "{text}");
+            }
+            Err(_) => {}
         }
-        assert!(c.last_work() <= Limits::default().max_work + 300_000);
     }
     assert!(oks > 100, "the walk should reach some values: {oks}");
+    assert!(tripped > 10, "the walk should reach the ceiling: {tripped}");
+}
+
+#[test]
+fn a_padded_line_is_too_long() {
+    let mut c = Calc::new();
+    let padded = format!("m+{}", " ".repeat(5000));
+    assert_eq!(c.run(&padded), Err(Error::TooLong));
+    assert_eq!(
+        c.run(&format!("{}m+", " ".repeat(4000))),
+        Ok(c.memory().clone())
+    );
 }

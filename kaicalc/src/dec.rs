@@ -10,8 +10,14 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 
-/// Significant digits kept in every value, and the most a result is shown in.
-pub const WORK: usize = 100;
+/// Significant digits kept in every value. A result is shown in at most
+/// `MAX_PRECISION` of them; the rest are guard digits.
+pub const WORK: usize = 128;
+/// The most digits a result is shown in.
+pub const MAX_PRECISION: usize = 100;
+/// The range a power's intermediates may reach before the answer is checked
+/// against `MAX_EXP`: `x^99999` of a value near `10^±10000` stays inside.
+const WIDE_EXP: i32 = 1_500_000_000;
 /// The largest decimal exponent a value may have; past it is `Overflow`. A
 /// value below the smallest is zero.
 pub const MAX_EXP: i32 = 10_000;
@@ -99,15 +105,21 @@ impl Dec {
     }
 
     /// Round to `WORK` digits and check the range.
-    fn settle(mut self) -> Result<Dec, Error> {
+    fn settle(self) -> Result<Dec, Error> {
+        self.settle_in(MAX_EXP)
+    }
+
+    /// Round to `WORK` digits; above `10^max` is `Overflow`, below `10^-max`
+    /// is zero.
+    fn settle_in(mut self, max: i32) -> Result<Dec, Error> {
         self.round(WORK);
         let d = self.norm();
         if d.is_zero() {
             return Ok(d);
         }
         match d.adjusted() {
-            a if a > MAX_EXP => Err(Error::Overflow),
-            a if a < -MAX_EXP => Ok(Dec::zero()),
+            a if a > max => Err(Error::Overflow),
+            a if a < -max => Ok(Dec::zero()),
             _ => Ok(d),
         }
     }
@@ -119,13 +131,8 @@ impl Dec {
         if digits.is_empty() {
             return Ok(Dec::zero());
         }
-        let adj = exp + digits.len() as i64 - 1;
-        if adj > MAX_EXP as i64 {
-            return Err(Error::Overflow);
-        }
-        if adj < -(MAX_EXP as i64) {
-            return Ok(Dec::zero());
-        }
+        // The reader clamps `exp`, so it fits; the range is checked after
+        // rounding, which can carry into a new digit.
         let mag: Nat = digits.iter().rev().copied().collect();
         Dec {
             neg: false,
@@ -192,6 +199,10 @@ impl Dec {
     }
 
     pub(crate) fn mul(&self, o: &Dec, ctx: &mut Ctx) -> Result<Dec, Error> {
+        self.mul_in(o, ctx, MAX_EXP)
+    }
+
+    fn mul_in(&self, o: &Dec, ctx: &mut Ctx, max: i32) -> Result<Dec, Error> {
         if self.is_zero() || o.is_zero() {
             return Ok(Dec::zero());
         }
@@ -202,10 +213,14 @@ impl Dec {
             mag,
             exp: self.exp + o.exp,
         }
-        .settle()
+        .settle_in(max)
     }
 
     pub(crate) fn div(&self, o: &Dec, ctx: &mut Ctx) -> Result<Dec, Error> {
+        self.div_in(o, ctx, MAX_EXP)
+    }
+
+    fn div_in(&self, o: &Dec, ctx: &mut Ctx, max: i32) -> Result<Dec, Error> {
         if o.is_zero() {
             return Err(Error::DivideByZero);
         }
@@ -215,7 +230,9 @@ impl Dec {
         // Enough digits in the quotient to round to `WORK`.
         let shift = (WORK + 2 + o.mag.len()).saturating_sub(self.mag.len());
         let top = nat::shl(&self.mag, shift);
-        ctx.spend(top.len() * (o.mag.len() + 1))?;
+        // Per digit of the dividend: a shift of the remainder and, for the
+        // digit it yields, about 4.5 compare-and-subtract passes.
+        ctx.spend(top.len() * (6 * o.mag.len() + 6))?;
         let mag = nat::div(&top, &o.mag);
         let exp = self.exp - shift as i32 - o.exp;
         Dec {
@@ -223,7 +240,7 @@ impl Dec {
             mag,
             exp,
         }
-        .settle()
+        .settle_in(max)
     }
 
     pub(crate) fn sqrt(&self, ctx: &mut Ctx) -> Result<Dec, Error> {
@@ -271,7 +288,9 @@ impl Dec {
         Ok(if self.neg { -n } else { n })
     }
 
-    /// `self^n`, by squaring, rounding as it goes.
+    /// `self^n`, by squaring, rounding as it goes. The range is checked once,
+    /// on the answer: `0.5^-33220` is `2^33220`, though `0.5^33220` alone is
+    /// below the range.
     pub(crate) fn pow(&self, n: i64, ctx: &mut Ctx) -> Result<Dec, Error> {
         let mut k = n.unsigned_abs();
         if k > MAX_POW {
@@ -289,27 +308,27 @@ impl Dec {
             if k & 1 == 1 {
                 acc = Some(match acc {
                     None => base.clone(),
-                    Some(a) => a.mul(&base, ctx)?,
+                    Some(a) => a.mul_in(&base, ctx, WIDE_EXP)?,
                 });
             }
             k >>= 1;
             if k > 0 {
-                base = base.mul(&base, ctx)?;
+                base = base.mul_in(&base, ctx, WIDE_EXP)?;
             }
         }
         let r = acc.unwrap_or_else(Dec::one);
         if n < 0 {
-            Dec::one().div(&r, ctx)
+            Dec::one().div_in(&r, ctx, MAX_EXP)
         } else {
-            Ok(r)
+            r.settle()
         }
     }
 
-    /// The value in at most `digits` significant digits (1 to `WORK`): plain
+    /// The value in at most `digits` significant digits (1 to `MAX_PRECISION`): plain
     /// when its leading digit is within `10^-6` and `10^digits`, else
     /// `d.ddde+N`. No trailing zeros.
     pub fn format(&self, digits: usize) -> String {
-        let digits = digits.clamp(1, WORK);
+        let digits = digits.clamp(1, MAX_PRECISION);
         let mut d = self.clone();
         d.round(digits);
         let d = d.norm();
