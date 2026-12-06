@@ -10,6 +10,6 @@ publish = false
 # fixed test seed, so the files are the same on every run.
 [dependencies]
 spike-wasmtime-nostd = { path = "../s14-2" }
-wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "all-arch", "std", "runtime", "pulley", "component-model"] }
+wasmtime = { version = "51.0.1", default-features = false, features = ["cranelift", "all-arch", "std", "runtime", "pulley", "component-model"] }
 wat = "1.262.0"
 ed25519-compact = { version = "2.6.0", default-features = false }

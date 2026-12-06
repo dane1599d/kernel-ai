@@ -152,7 +152,8 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
     // with its traps, then a module native and on Pulley.
     TestCase {
         expect: &[
-            "wasmtime-nostd: component: greet answered \"hello, Kai\" through the host's log, four traps were raised as traps, each trapped store refused the next call, and a fresh store answered fib(20) after them",
+            "wasmtime-nostd: component: greet answered \"hello, Kai\" through the host's log",
+            "wasmtime-nostd: component: four traps raised as traps; trapped stores refuse calls, a fresh store answers",
             "wasmtime-nostd: a bad signature is refused before the module loads",
             "wasmtime-nostd: both answers right, native from read-execute pages",
         ],

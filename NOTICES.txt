@@ -50,9 +50,9 @@ Parts
 - cpubits 0.1.1: MIT OR Apache-2.0.
 - cpufeatures 0.2.17: MIT OR Apache-2.0.
 - cpufeatures 0.3.1: MIT OR Apache-2.0.
-- cranelift-bforest 0.138.0: Apache-2.0 WITH LLVM-exception.
-- cranelift-bitset 0.138.0: Apache-2.0 WITH LLVM-exception.
-- cranelift-entity 0.138.0: Apache-2.0 WITH LLVM-exception.
+- cranelift-bforest 0.138.1: Apache-2.0 WITH LLVM-exception.
+- cranelift-bitset 0.138.1: Apache-2.0 WITH LLVM-exception.
+- cranelift-entity 0.138.1: Apache-2.0 WITH LLVM-exception.
 - crc32fast 1.5.2: MIT OR Apache-2.0.
 - crypto-bigint 0.7.10: Apache-2.0 OR MIT.
 - crypto-common 0.1.7: MIT OR Apache-2.0.
@@ -122,7 +122,7 @@ Parts
 - ppv-lite86 0.2.21: MIT OR Apache-2.0.
 - primefield 0.14.0: Apache-2.0 OR MIT.
 - primeorder 0.14.0: Apache-2.0 OR MIT.
-- pulley-interpreter 51.0.0: Apache-2.0 WITH LLVM-exception.
+- pulley-interpreter 51.0.1: Apache-2.0 WITH LLVM-exception.
 - rand 0.8.8: MIT OR Apache-2.0.
 - rand_chacha 0.10.0: MIT OR Apache-2.0.
 - rand_chacha 0.3.1: MIT OR Apache-2.0.
@@ -178,11 +178,11 @@ Parts
 - wasmi_ir 2.0.0: MIT OR Apache-2.0.
 - wasmparser 0.228.0: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT.
 - wasmparser 0.263.0: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT.
-- wasmtime 51.0.0: Apache-2.0 WITH LLVM-exception.
-- wasmtime-environ 51.0.0: Apache-2.0 WITH LLVM-exception.
-- wasmtime-internal-component-util 51.0.0: Apache-2.0 WITH LLVM-exception.
-- wasmtime-internal-core 51.0.0: Apache-2.0 WITH LLVM-exception.
-- wasmtime-internal-unwinder 51.0.0: Apache-2.0 WITH LLVM-exception.
+- wasmtime 51.0.1: Apache-2.0 WITH LLVM-exception.
+- wasmtime-environ 51.0.1: Apache-2.0 WITH LLVM-exception.
+- wasmtime-internal-component-util 51.0.1: Apache-2.0 WITH LLVM-exception.
+- wasmtime-internal-core 51.0.1: Apache-2.0 WITH LLVM-exception.
+- wasmtime-internal-unwinder 51.0.1: Apache-2.0 WITH LLVM-exception.
 - webpki-roots 1.0.11: CDLA-Permissive-2.0.
 - wit-bindgen 0.63.0: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT.
 - wnaf 0.14.1: Apache-2.0 OR MIT.
@@ -2394,7 +2394,7 @@ AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT
 OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 --------------------------------------------------------------------------------
-Apache-2.0: cranelift-bforest 0.138.0, cranelift-entity 0.138.0, target-lexicon 0.13.6, wasmtime 51.0.0, wasmtime-environ 51.0.0, wasmtime-internal-unwinder 51.0.0
+Apache-2.0: cranelift-bforest 0.138.1, cranelift-entity 0.138.1, target-lexicon 0.13.6, wasmtime 51.0.1, wasmtime-environ 51.0.1, wasmtime-internal-unwinder 51.0.1
 --------------------------------------------------------------------------------
 
 Apache License
@@ -2617,7 +2617,7 @@ the License, but only in their entirety and only with respect to the Combined
 Software.
 
 --------------------------------------------------------------------------------
-Apache-2.0: cranelift-bitset 0.138.0, pulley-interpreter 51.0.0, wasmtime-internal-component-util 51.0.0, wasmtime-internal-core 51.0.0
+Apache-2.0: cranelift-bitset 0.138.1, pulley-interpreter 51.0.1, wasmtime-internal-component-util 51.0.1, wasmtime-internal-core 51.0.1
 --------------------------------------------------------------------------------
 
 Apache License

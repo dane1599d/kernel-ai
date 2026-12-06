@@ -95,18 +95,41 @@ plan; the figures come from the `wasmtime-nostd` boot case's log (KVM).
 12. **Component text syntax:** wast 262 refuses the old `(memory $i "name")`
     canon option; it must be `(memory (core memory $i "name"))`.
 
+13. **Wasmtime 51.0.0 has 13 RustSec advisories, all fixed in 51.0.1**
+    (`cargo deny` in CI, 2026-12-06), among them memory corruption when a
+    component instantiates a module it does not export
+    (RUSTSEC-2026-0633), a guest overflowing the stack through a stale limit
+    on cross-thread re-entry, and missing Spectre guards on `memory.copy` and
+    `memory.fill`. The spike moved to 51.0.1 (the `.cwasm` files change: each
+    carries the version). F-1 should name 51.0.1 at least, not 51.0.0, and
+    keep `cargo deny`'s advisories on for it.
+
 ## The bars (ADR 0014, S14-2)
 
 | Bar | Figure | |
 |---|---|---|
-| It runs: a signed component from CI, native, read-execute | the boot case (see below) | |
+| It runs: a signed component from CI, native, read-execute | the boot case: `greet` over the canonical ABI, the host's `log`, four traps, a fresh store after them; the `.cwasm` files are byte for byte what CI made | passes |
 | `.text` added at most 8 MiB | 1.19 MiB debug, 0.73 MiB release: `wasmtimespike` minus `probe` on the same target (Wasmtime with the component model, both engines' paths, ed25519 and the program; the `.cwasm` files are in `.rodata`) | passes |
-| Start to first call at most 50 ms under KVM | from the boot log (below) | |
+| Start to first call at most 50 ms under KVM | 2.46 ms, from the kernel asking for the process (loading its debug ELF included) to `fib(20)`'s answer | passes |
 
 Pulley on the host (aarch64 Mac, debug tool), for the shape only: verify 55 us,
 deserialize and link 150 us, instantiate 96 us, first call at 0.33 ms.
 
-## Figures (boot case `wasmtime-nostd`, KVM runner, debug kernel and program; CI run of `ef91f803`)
+## Component figures (boot case `wasmtime-nostd`, KVM shard 3, debug kernel and program; CI run 47622200191 at `2aea4ff9`, Wasmtime 51.0.0)
+
+| | native component |
+|---|---|
+| `.cwasm` size | 13,568 B |
+| ed25519 verify | 154 us |
+| deserialize and link (engine, component, linker, `instantiate_pre`) | 258 us |
+| instantiate | 94 us |
+| start to first call (spawn to `fib(20)` returned) | 2,464 us |
+| traps | unreachable, out of bounds, divide by zero, stack overflow: each the right `Trap` |
+
+The module's figures in the same run: native verify 116 us, deserialize
+133 us, instantiate 32 us, `mix(20 M)` 32.2 ms; Pulley 209.3 ms (6x).
+
+## Module figures (boot case `wasmtime-nostd`, KVM runner, debug kernel and program; CI run of `ef91f803`)
 
 All three shards passed. Signature check: a flipped bit is refused before the
 module loads. `mix(20,000,000)` is a 20 M-round integer loop; its answer matched.

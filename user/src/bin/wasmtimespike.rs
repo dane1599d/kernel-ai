@@ -96,12 +96,16 @@ fn component(spawned: u64) -> Result<(), i32> {
         }
     };
     let first = r.first_call_at.saturating_sub(spawned);
+    // The console splits a line at about 160 characters, so each is short.
     println!(
-        "wasmtime-nostd: component: cwasm {} B, verify {} us, deserialize and link {} us, instantiate {} us; start to first call {} us ({} the 50 ms bar)",
+        "wasmtime-nostd: component: cwasm {} B, verify {} us, deserialize and link {} us, instantiate {} us",
         r.cwasm_bytes,
         r.verify_ns / 1000,
         r.deserialize_ns / 1000,
         r.instantiate_ns / 1000,
+    );
+    println!(
+        "wasmtime-nostd: component: start to first call {} us, {} the 50 ms bar",
         first / 1000,
         if first <= FIRST_CALL_BAR_NS {
             "within"
@@ -117,8 +121,11 @@ fn component(spawned: u64) -> Result<(), i32> {
         return Err(5);
     }
     println!(
-        "wasmtime-nostd: component: greet answered {:?} through the host's log, four traps were raised as traps, each trapped store refused the next call, and a fresh store answered fib(20) after them",
+        "wasmtime-nostd: component: greet answered {:?} through the host's log",
         r.greeting
+    );
+    println!(
+        "wasmtime-nostd: component: four traps raised as traps; trapped stores refuse calls, a fresh store answers"
     );
     Ok(())
 }
