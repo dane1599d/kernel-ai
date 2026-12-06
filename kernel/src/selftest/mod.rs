@@ -334,9 +334,12 @@ pub enum SelfTest {
     /// `test=mem-settings`: Settings' "What Kernel AI remembers" (agents M3).
     MemSettings,
     /// `test=mem-volume`: a purged memory is in no snapshot after a reboot
-    /// (agents M1); `after` is the boot after it.
+    /// (agents M1); `after` is the boot after it, and `all` forgets every
+    /// memory with forget-all on the card's Allow, not one with
+    /// `memory_forget`.
     MemVolume {
         after: bool,
+        all: bool,
     },
     /// `test=agent-quota`: the person's quota on an agent (agents F5).
     AgentQuota,

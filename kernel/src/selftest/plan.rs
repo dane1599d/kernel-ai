@@ -282,6 +282,8 @@ pub fn plan(test: SelfTest) -> Option<String> {
             SelfTest::AppNotes { .. }
             | SelfTest::GoalRun
             | SelfTest::MemRemember
+            // forget-all asks on `desktop`'s card.
+            | SelfTest::MemVolume { all: true, .. }
             | SelfTest::GoalCheckin
             | SelfTest::GoalAnswer
             | SelfTest::GoalSet

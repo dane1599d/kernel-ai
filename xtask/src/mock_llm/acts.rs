@@ -414,6 +414,15 @@ pub(super) const ACTS: &[(&str, &str)] = &[
         "remember that my sister is Ana",
         r#"{"name":"memory_remember","arguments":{"text":"my sister is Ana"}}"#,
     ),
+    // `mem-volume-all` (M1): a third memory, then forget-all, which asks.
+    (
+        "remember that my bike is blue",
+        r#"{"name":"memory_remember","arguments":{"text":"my bike is blue"}}"#,
+    ),
+    (
+        "forget everything you remember about me",
+        r#"{"name":"memory_forget_all","arguments":{}}"#,
+    ),
     (
         "remember what my note says",
         r#"{"name":"ui_view","arguments":{"window":"notes"}}"#,
