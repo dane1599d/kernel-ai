@@ -15,9 +15,11 @@
 //! 4. [`FORGET_ALL`], typed in the Terminal, asks on desktop's card; its
 //!    harness's `y` forgets both, and the next [`PROBE`] holds it nowhere.
 //!
-//! After 1 and after 4, the kernel's log book (`:log`) holds the word in no
-//! line: the shell masked each request a memory row ran in, or in which the
-//! model could repeat one (`shellcore::unlog`); serial keeps what it got.
+//! The kernel's log book (`:log`, `shellcore::unlog`): once [`BIKE`] is
+//! kept it holds the word in no line, its row's request masked; after
+//! [`ECHO`] and [`PROBE`] it holds it, the model having repeated the memory;
+//! after `forget memory 1`, and after forget-all, it holds it in no line
+//! again. Serial keeps what it got.
 //!
 //! This is the server's half: what llm sends after `new`. With the mock, llm
 //! runs no engine, so the engine's half (each of the person's KV slots kept to
@@ -69,6 +71,16 @@ fn log_book_clean(when: &str) -> Result<(), &'static str> {
         return Err("mem-forgets: the log book shows no masked line");
     }
     log!("{CASE}: {when}, the log book held the word in no line");
+    Ok(())
+}
+
+/// The log book holds [`WORD`]: a request in which the model saw a memory is
+/// readable while the memory is kept.
+fn log_book_readable() -> Result<(), &'static str> {
+    if !crate::logbook::holds(WORD) {
+        return Err("mem-forgets: the log book masked a request before any forget");
+    }
+    log!("{CASE}: with the memory kept, the model's answer was readable in the log book");
     Ok(())
 }
 
@@ -125,13 +137,15 @@ pub fn check() -> Result<(), &'static str> {
         claim::showing() && ask_box::alive() && !process::named("term").is_empty()
     })?;
     expect(BIKE, "ok Kai will remember that (memory 1)")?;
+    log_book_clean("with the memory kept")?;
     expect(ECHO, ECHOED)?;
     probe(SEEN)?;
     log!("{CASE}: a kept memory's word reached the model in the State line and history");
-    log_book_clean("with the memory kept")?;
+    log_book_readable()?;
     expect("forget memory 1", "ok Memory 1 forgotten")?;
     probe(UNSEEN)?;
     log!("{CASE}: after memory_forget, the model's next request held the word nowhere");
+    log_book_clean("after memory_forget")?;
 
     expect(BIKE, "ok Kai will remember that (memory ")?;
     expect(BOAT, "ok Kai will remember that (memory ")?;

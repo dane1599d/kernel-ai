@@ -79,11 +79,18 @@ pub(crate) struct MemoryBook {
     pub(crate) sent: Option<Sent>,
     /// A Settings change waiting for the card (`crate::memsettings`).
     pub(crate) card: Option<crate::memsettings::MemoryCard>,
-    /// A request's State carried a memory since llm last took a `new`: the
-    /// model may repeat its words, from State or history, in any request
-    /// until then, so each masks its console log lines (`crate::unlog`).
-    pub(crate) echoes: core::cell::Cell<bool>,
+    /// The requests in which the model saw a memory since llm last took a
+    /// `new`, newest last, at most [`IN_VIEW_MAX`]: the first whose State
+    /// carried one, and every request after it, whose history held that one's
+    /// answer. The model may have repeated the words in them, so their console
+    /// log lines are masked once a `new` empties llm's conversation after a
+    /// memory changed (`crate::unlog`).
+    pub(crate) in_view: core::cell::RefCell<alloc::collections::VecDeque<u64>>,
 }
+
+/// Requests [`MemoryBook::in_view`] keeps: as many as the kernel's log book
+/// keeps lines, since an older one's lines have left it.
+pub(crate) const IN_VIEW_MAX: usize = 64;
 
 /// What a request sent the model besides its line.
 #[derive(Clone, Debug, Default)]
@@ -509,11 +516,14 @@ impl Shell {
             Err(_) => String::new(),
         };
         // `try_act` asks for the State of the request it just took the id of.
-        let echoes = &self.memory_book.echoes;
-        echoes.set(echoes.get() || !memories.is_empty());
-        if echoes.get() {
-            self.host.unlog(self.next_id.saturating_sub(1));
+        let mut in_view = self.memory_book.in_view.borrow_mut();
+        if !memories.is_empty() || !in_view.is_empty() {
+            in_view.push_back(self.next_id.saturating_sub(1));
+            while in_view.len() > IN_VIEW_MAX {
+                in_view.pop_front();
+            }
         }
+        drop(in_view);
         match (state.is_empty(), memories.is_empty()) {
             (_, true) => state,
             (true, false) => memories,

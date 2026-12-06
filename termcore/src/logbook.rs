@@ -16,7 +16,10 @@ pub const LINES: usize = 64;
 /// Bytes kept of each line; the rest is cut at a character boundary.
 pub const LINE_BYTES: usize = 160;
 /// Masks kept, each a writer's prefix; a new one takes the oldest one's place.
-pub const MASKS: usize = 16;
+/// Room for two prefixes for each of [`LINES`] requests at once (a forget
+/// masks every request the model saw a memory in), and the forget's own
+/// request's two after them, which must hold for its lines still to come.
+pub const MASKS: usize = 2 * LINES + 32;
 /// Bytes of a mask's prefix, the writer's `[name] ` included.
 pub const MASK_BYTES: usize = 64;
 /// What a masked line shows after its prefix.
@@ -306,6 +309,30 @@ mod tests {
                 "[shell] script 4 Zephyrine",
             ]
         );
+    }
+
+    /// A forget's request masks its own lines to come, then every request
+    /// the model saw a memory in: its own mask outlasts all of theirs.
+    #[test]
+    fn a_forgets_own_mask_outlasts_a_mask_for_every_line_the_book_keeps() {
+        let mut book = Box::new(Book::new());
+        assert!(book.mask(SHELL, "[shell] script 99 ").is_ok());
+        for n in 0..LINES {
+            assert!(
+                book.mask(SHELL, &alloc::format!("[shell] script {n} "))
+                    .is_ok()
+            );
+            assert!(
+                book.mask(SHELL, &alloc::format!("[shell] request {n}:"))
+                    .is_ok()
+            );
+        }
+        assert!(book.record(
+            SHELL,
+            false,
+            format_args!("[shell] script 99 forgot Zephyrine")
+        ));
+        assert!(!book.holds("Zephyrine"));
     }
 
     /// No mask for the kernel, an empty prefix or one past the limit.

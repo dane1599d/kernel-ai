@@ -1,19 +1,24 @@
 //! The console log after a memory (agents M2, "forgetting really forgets"
 //! for `:log`). Two kinds of request may hold a memory's words in their
-//! console log lines, and each masks them ([`crate::Host::unlog`]):
+//! console log lines ([`crate::Host::unlog`] masks them):
 //!
 //! - one in which a memory row runs: the line the person typed ("script N
-//!   requested: …"), a refusal or outcome that quotes it;
-//! - one in which the model may repeat a memory: its State carried one, or
-//!   an earlier request's did since llm last took a `new`, so its history
-//!   may hold the model's answer to it. The model's call line ("request N:
-//!   the model called …") then quotes the words.
+//!   requested: …"), a refusal or outcome that quotes it. It is masked when
+//!   the row runs, with its lines still to come (an Allow on its card, its
+//!   outcome).
+//! - one in which the model saw a memory: its State carried one, or an
+//!   earlier request's did since llm last took a `new`, so its history held
+//!   the model's answer to it. The model's call line ("request N: the model
+//!   called …") may then repeat the words. These stay readable while the
+//!   memory is kept; the shell keeps their ids (the last 64, as many as the
+//!   log book has lines) and masks them all once llm takes the `new` an
+//!   edit, a forget, forget-all, or a memory undo or redo sends. A `new` llm
+//!   refuses keeps them for the next it takes.
 //!
 //! Every such line the shell writes starts with "script N " or "request N:",
-//! so both are masked: the kernel's log book keeps the prefix alone, for the
-//! lines written and those still to come in that request (an Allow on its
-//! card, its outcome). A memory row's call line already names the row alone,
-//! and llm writes no request's words to the log.
+//! so both are masked: the kernel's log book keeps the prefix alone. A memory
+//! row's call line already names the row alone, and llm writes no request's
+//! words to the log.
 //!
 //! What this cannot reach: serial output already written; a request that
 //! names the same words with no memory in the model's view, which

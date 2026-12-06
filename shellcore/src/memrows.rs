@@ -143,9 +143,18 @@ impl Shell {
     /// Empties llm's conversation after a memory changed, so words the model
     /// echoed from State do not outlive it there; a refusal (a busy llm) is
     /// audited, so it is seen.
+    ///
+    /// Once llm took it, the requests whose State carried a memory since the
+    /// last such `new` mask their console log lines; a refused one, owed, keeps
+    /// them for the next.
     pub(crate) fn forget_conversation(&self) {
         match self.host.forget() {
-            Ok(()) => self.memory_book.echoes.set(false),
+            Ok(()) => {
+                let in_view = core::mem::take(&mut *self.memory_book.in_view.borrow_mut());
+                for id in in_view {
+                    self.host.unlog(id);
+                }
+            }
             Err(why) => self.host.audit(&format!(
                 "memory: llm kept its conversation after a memory changed: {why}"
             )),

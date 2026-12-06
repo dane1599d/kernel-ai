@@ -80,12 +80,13 @@ fn masked(host: &FakeHost, n: u64) -> bool {
     host.unlogged.borrow().contains(&n)
 }
 
-/// A request whose State carries a memory masks its lines, the model's
-/// answer repeating the words included, and so does each later one while
-/// llm may still hold them; once a forget empties llm's conversation, a
-/// request masks nothing again. With no memory kept, nothing is masked.
+/// A request whose State carries a memory, whose answer may repeat it, and
+/// each one after it, whose history holds that answer, is readable in the
+/// log while the memory is kept, and masked once a forget's `new` empties
+/// llm's conversation; a later request masks nothing. With no memory kept,
+/// nothing is masked.
 #[test]
-fn a_request_in_which_the_model_may_repeat_a_memory_is_masked() {
+fn a_request_the_model_saw_a_memory_in_is_masked_when_it_is_forgotten() {
     let say = alloc::format!(r#"{{"name":"say","arguments":{{"text":"Your bike is {WORD}."}}}}"#);
     let (host, mut shell) = with_calls(vec![call(&say)]);
     assert!(shell.eval("tell me about my bike").ok);
@@ -94,35 +95,48 @@ fn a_request_in_which_the_model_may_repeat_a_memory_is_masked() {
     let calls = [
         &say,
         &say,
-        r#"{"name":"memory_forget","arguments":{"id":1}}"#,
+        r#"{"name":"memory_forget_all","arguments":{}}"#,
         &say,
     ];
     host.calls.borrow_mut().extend(calls.map(call));
-    // 2: State holds the memory; 3: history may.
-    for line in [
-        "tell me about my bike",
-        "and what is its name",
-        "forget memory 1",
-    ] {
-        assert!(shell.eval(line).ok, "{line}");
-    }
+    // 2: State holds the memory, and the model's answer its words.
+    assert!(shell.eval("tell me about my bike").ok);
+    assert!(!masked(&host, 2));
+    assert!(!unmasked(&host).is_empty(), "readable before the forget");
+    assert!(shell.eval("what about the weather").ok);
+    let all = shell.eval("forget all my memories");
+    assert_eq!(all.confirm, Some(4), "{all:?}");
+    let once = host.mint(4, "memory_forget_all()");
+    let forgot = shell.eval(&alloc::format!("answer 4 allow once={once}"));
+    assert!(forgot.ok, "{forgot:?}");
+    // 3's State held no memory, but its answer repeated 2's from history.
     assert!(
         (2..=4).all(|n| masked(&host, n)),
         "{:?}",
         host.unlogged.borrow()
     );
-    let holding = host
-        .audit
-        .borrow()
-        .iter()
-        .filter(|l| l.contains(WORD))
-        .count();
-    assert!(
-        holding >= 2,
-        "the lines hold the words: {:?}",
-        host.audit.borrow()
-    );
     assert!(unmasked(&host).is_empty(), "{:?}", unmasked(&host));
     assert!(shell.eval("what about my car").ok);
     assert!(!masked(&host, 5), "{:?}", host.unlogged.borrow());
+}
+
+/// A forget whose `new` llm refused keeps the requests for the next one it
+/// takes: until then llm may still hold their words.
+#[test]
+fn a_refused_new_keeps_the_requests_for_the_next() {
+    let say = alloc::format!(r#"{{"name":"say","arguments":{{"text":"Your bike is {WORD}."}}}}"#);
+    let (host, mut shell) = with_memory(&alloc::format!("my bike is called {WORD}"));
+    let edit = r#"{"name":"memory_edit","arguments":{"id":1,"text":"my bike is red"}}"#;
+    let forget = r#"{"name":"memory_forget","arguments":{"id":1}}"#;
+    host.calls
+        .borrow_mut()
+        .extend([&say, edit, forget].map(call));
+    assert!(shell.eval("tell me about my bike").ok);
+    *host.forget_refused.borrow_mut() = Some(String::from("busy"));
+    assert!(shell.eval("change memory 1 to my bike is red").ok);
+    assert!(!masked(&host, 2), "{:?}", host.unlogged.borrow());
+    *host.forget_refused.borrow_mut() = None;
+    assert!(shell.eval("forget memory 1").ok);
+    assert!(masked(&host, 2), "{:?}", host.unlogged.borrow());
+    assert!(unmasked(&host).is_empty(), "{:?}", unmasked(&host));
 }
