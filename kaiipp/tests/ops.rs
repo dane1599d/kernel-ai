@@ -368,6 +368,30 @@ fn a_reply_must_echo_the_id_and_open_with_the_two_attributes() {
         parse_reply(&build(vec![wrong, nl.clone()]), 5).unwrap_err(),
         Error::BadReply
     );
+    // The second attribute must be the language, named and typed so.
+    let other = Attribute::one("attributes-natural-languagE", Value::Language("en".into()));
+    assert_eq!(
+        parse_reply(&build(vec![cs.clone(), other]), 5).unwrap_err(),
+        Error::BadReply
+    );
+    let wrong = Attribute::one("attributes-natural-language", Value::Keyword("en".into()));
+    assert_eq!(
+        parse_reply(&build(vec![cs.clone(), wrong]), 5).unwrap_err(),
+        Error::BadReply
+    );
+    let text = Attribute::one("attributes-natural-language", Value::Text("en".into()));
+    assert_eq!(
+        parse_reply(&build(vec![cs.clone(), text]), 5).unwrap_err(),
+        Error::BadReply
+    );
+    // The first must be named attributes-charset, whatever its type.
+    let named = Attribute::one("charset", Value::Charset("utf-8".into()));
+    assert_eq!(
+        parse_reply(&build(vec![named, nl.clone()]), 5).unwrap_err(),
+        Error::BadReply
+    );
+    let other_lang = Attribute::one("attributes-natural-language", Value::Language("fr".into()));
+    assert!(parse_reply(&build(vec![cs.clone(), other_lang]), 5).is_ok());
     // No operation group at all.
     let mut m = Message::new((2, 0), 0, 5);
     m.groups.push(Group::new(GroupTag::PRINTER));

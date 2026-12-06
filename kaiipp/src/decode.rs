@@ -44,6 +44,9 @@ impl<'a> Reader<'a> {
         }
         let name = self.take(n)?;
         let n = self.u16()?;
+        if n > 0x7FFF {
+            return Err(Error::BadLength);
+        }
         let value = self.take(n)?;
         Ok((tag, name, value))
     }

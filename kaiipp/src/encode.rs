@@ -11,6 +11,7 @@ const TEXT_MAX: usize = 1023;
 const NAME_MAX: usize = 255;
 const URI_MAX: usize = 1023;
 const SHORT_MAX: usize = 63;
+const OCTETS_MAX: usize = 1023;
 const NAME_LEN_MAX: usize = 255;
 
 impl Message {
@@ -77,7 +78,8 @@ fn value(
         Value::Integer(n) => head(out, 0x21, name, &n.to_be_bytes()),
         Value::Enum(n) => head(out, 0x23, name, &n.to_be_bytes()),
         Value::Boolean(x) => head(out, 0x22, name, &[*x as u8]),
-        Value::Octets(o) => head(out, 0x30, name, o),
+        Value::Octets(o) if o.len() <= OCTETS_MAX => head(out, 0x30, name, o),
+        Value::Octets(_) => Err(Error::TooLong),
         Value::DateTime(d) if d.valid() => head(out, 0x31, name, &d.to_bytes()),
         Value::DateTime(_) => Err(Error::BadValue),
         Value::Resolution(r) => head(out, 0x32, name, &resolution(r)?),
@@ -97,7 +99,14 @@ fn value(
         Value::UriScheme(s) => string(out, 0x46, name, s, SHORT_MAX, true),
         Value::Charset(s) => string(out, 0x47, name, s, SHORT_MAX, true),
         Value::Language(s) => string(out, 0x48, name, s, SHORT_MAX, true),
-        Value::MimeType(s) => string(out, 0x49, name, s, NAME_MAX, true),
+        Value::MimeType(s) => {
+            // Parameters are allowed (`text/plain; charset=utf-8`): spaces
+            // too, but only printable ASCII.
+            if !s.bytes().all(|c| (0x20..=0x7E).contains(&c)) {
+                return Err(Error::Control);
+            }
+            string(out, 0x49, name, s, NAME_MAX, false)
+        }
         Value::OutOfBand(o) => head(out, o.tag(), name, &[]),
         Value::Collection(members) => {
             b.depth(depth + 1)?;
@@ -121,7 +130,7 @@ fn value(
 
 /// One tag, name and value as the wire has them.
 fn head(out: &mut Vec<u8>, tag: u8, name: &str, v: &[u8]) -> Result<(), Error> {
-    if name.len() > NAME_LEN_MAX || v.len() > u16::MAX as usize {
+    if name.len() > NAME_LEN_MAX || v.len() > 0x7FFF {
         return Err(Error::TooLong);
     }
     out.push(tag);

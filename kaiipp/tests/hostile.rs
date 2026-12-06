@@ -73,6 +73,10 @@ fn a_length_past_the_end_of_the_message_is_refused() {
     let mut w = vec![
         2, 0, 0, 0xB, 0, 0, 0, 1, 0x01, 0x47, 0, 1, b'x', 0xFF, 0xFF, 1, 2, 3, 0x03,
     ];
+    assert_eq!(decode(&w), Err(Error::BadLength)); // 0xFFFF is no signed short
+    w = vec![
+        2, 0, 0, 0xB, 0, 0, 0, 1, 0x01, 0x47, 0, 1, b'x', 0x7F, 0xFF, 1, 2, 3, 0x03,
+    ];
     assert_eq!(decode(&w), Err(Error::LengthPastEnd));
     // A name length past the end.
     w = vec![2, 0, 0, 0xB, 0, 0, 0, 1, 0x01, 0x47, 0x7F, 0xFF, b'x', 0x03];

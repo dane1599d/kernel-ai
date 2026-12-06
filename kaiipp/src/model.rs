@@ -81,7 +81,7 @@ impl DateTime {
             && self.minute < 60
             && self.second < 61
             && self.deci < 10
-            && self.utc_hour < 12
+            && self.utc_hour < 14
             && self.utc_minute < 60
     }
     pub(crate) fn to_bytes(self) -> [u8; 11] {

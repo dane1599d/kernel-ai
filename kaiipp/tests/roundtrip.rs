@@ -239,3 +239,77 @@ fn nesting_past_the_limit_is_refused_when_encoding() {
     // Nine deep: past the default of eight.
     assert_eq!(m.encode_head(), Err(Error::TooDeep));
 }
+
+fn put_one(v: Value) -> Result<Vec<u8>, Error> {
+    let mut m = Message::new((2, 0), 1, 1);
+    let mut g = Group::new(GroupTag::OPERATION);
+    g.push(Attribute::one("x", v));
+    m.groups.push(g);
+    m.encode_head()
+}
+
+#[test]
+fn octets_are_bounded_at_1023() {
+    assert!(put_one(Value::Octets(vec![7; 1023])).is_ok());
+    assert_eq!(put_one(Value::Octets(vec![7; 1024])), Err(Error::TooLong));
+}
+
+#[test]
+fn a_utc_offset_of_plus_12_and_13_round_trips() {
+    for (h, plus) in [(12u8, true), (13, true), (11, false)] {
+        let d = DateTime {
+            year: 2026,
+            month: 12,
+            day: 6,
+            hour: 9,
+            minute: 30,
+            second: 0,
+            deci: 0,
+            utc_plus: plus,
+            utc_hour: h,
+            utc_minute: 45,
+        };
+        let wire = put_one(Value::DateTime(d)).unwrap();
+        let (m, _) = Message::decode(&wire).unwrap();
+        assert_eq!(m.groups[0].attributes[0].first(), Some(&Value::DateTime(d)));
+    }
+    let d = DateTime {
+        year: 1,
+        month: 1,
+        day: 1,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        deci: 0,
+        utc_plus: true,
+        utc_hour: 14,
+        utc_minute: 0,
+    };
+    assert_eq!(put_one(Value::DateTime(d)), Err(Error::BadValue));
+}
+
+#[test]
+fn a_mime_type_may_carry_parameters_but_not_controls_or_non_ascii() {
+    let ok = "text/plain; charset=utf-8";
+    let wire = put_one(Value::MimeType(ok.into())).unwrap();
+    let (m, _) = Message::decode(&wire).unwrap();
+    assert_eq!(
+        m.groups[0].attributes[0].first(),
+        Some(&Value::MimeType(ok.into()))
+    );
+    for bad in [
+        "text/plain;\tcharset=x",
+        "text/plain\r\n",
+        "text/plän",
+        "a\0b",
+        "a\x7Fb",
+    ] {
+        assert_eq!(
+            put_one(Value::MimeType(bad.into())),
+            Err(Error::Control),
+            "{bad:?}"
+        );
+    }
+    // The other syntax types still take no space.
+    assert_eq!(put_one(Value::Keyword("a b".into())), Err(Error::Control));
+}
