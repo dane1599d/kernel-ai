@@ -21,6 +21,9 @@ use infer::chat::{Ending, Engine, Step};
 use infer::tagged::{Action, Arg, Kind, Tagged};
 use infer::{Next, Sampler};
 
+mod routed;
+pub use routed::{routed, script_stage};
+
 const fn text(chars: u16, lines: u8, line_chars: u16, empty: bool) -> Kind<'static> {
     Kind::Text {
         chars,
@@ -313,58 +316,6 @@ impl Slots {
     pub const ONE: Self = Self { act: 0, script: 0 };
     /// The llm service's two.
     pub const TWO: Self = Self { act: 0, script: 1 };
-}
-
-/// [`act`] in the act slot, with a `script` call's code written by today's
-/// script prompt in the script slot (see the module's note). Words in its
-/// envelope's summary instead of code become `say`. `on_step` keeps one time
-/// limit over both decodes. Before the script stage, `room` is told how many
-/// prompt tokens it would compute; if it says there is no time for them, the
-/// call fails at once instead of running out of time half way (S02-2's first
-/// request, while the script slot was still warming).
-pub fn routed(
-    engine: &mut Engine<'_>,
-    grammar: &Grammar,
-    request: &ActRequest,
-    history: &History,
-    slots: Slots,
-    mut room: impl FnMut(usize) -> bool,
-    mut on_step: impl FnMut(Step) -> Next,
-) -> Result<Call, ActError> {
-    engine.use_slot(slots.act);
-    let call = act(engine, grammar, request, history, &mut on_step)?;
-    if call.name != "script" {
-        return Ok(call);
-    }
-    engine.use_slot(slots.script);
-    let asked = script::ScriptRequest {
-        request: request.line.clone(),
-        repair: None,
-        timeout_ms: request.timeout_ms,
-        lang: script::Lang::Rhai,
-    };
-    let prompt = script::request_with(&asked.request, None, false);
-    if !room(engine.uncached_tokens(&super::turns(&prompt))) {
-        return Err(ActError::Local(String::from(
-            "the AI is still loading its script prompt; try again in a few seconds",
-        )));
-    }
-    let (name, key, value) = match super::script_with(engine, &asked, false, on_step) {
-        Ok(answer) => ("script", "code", answer.script),
-        Err(script::AnswerError::NoScript(words)) => ("say", "text", words),
-        // `ActError::Local` adds its own "local model: ".
-        Err(script::AnswerError::Local(why)) => return Err(ActError::Local(why)),
-        Err(error) => return Err(ActError::Local(error.describe())),
-    };
-    let mut arguments = serde_json::Map::new();
-    arguments.insert(key.into(), serde_json::Value::String(value));
-    if name == "script" {
-        arguments.insert("lang".into(), serde_json::Value::String(LANGS[0].into()));
-    }
-    Ok(Call {
-        name: name.into(),
-        arguments,
-    })
 }
 
 /// One call for `request` after `history`, under `grammar`. `on_step` stops it
@@ -763,6 +714,7 @@ mod tests {
                 &request,
                 &History::new(),
                 Slots::TWO,
+                |engine, slot| engine.use_slot(slot),
                 |_| true,
                 |_| Next::Continue,
             );
