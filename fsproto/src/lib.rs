@@ -15,6 +15,7 @@ extern crate alloc;
 pub mod busy;
 pub mod file;
 mod reply_decode;
+mod reply_encode;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -560,72 +561,48 @@ impl Error {
     }
 }
 
-/// The answer to one request.
-#[derive(Clone, Debug, PartialEq, Eq, Encode)]
+/// The answer to one request. Its wire form is written by hand, variant by
+/// variant (`reply_encode`, `reply_decode`): the variant's number, then its
+/// fields by number, in the order they are declared here, from 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
     /// Done, and durable if it changed anything outside an action.
-    #[n(0)]
     Done,
     /// [`Request::Open`]'s object and the badge of the handle that moves with
     /// this reply. The badge is `fs`'s own naming, of use only to the kernel,
     /// which takes no handles; it grants nothing.
-    #[n(1)]
-    Opened(#[n(0)] Stat, #[n(1)] u64),
-    #[n(2)]
-    Stat(#[n(0)] Stat),
+    Opened(Stat, u64),
+    Stat(Stat),
     /// Names, and where to go on if there are more.
-    #[n(3)]
     Listed {
-        #[n(0)]
         names: Vec<Listing>,
-        #[n(1)]
         more: Option<Cursor>,
     },
-    #[n(4)]
-    Data(
-        #[n(0)]
-        #[cbor(with = "minicbor::bytes")]
-        Vec<u8>,
-    ),
+    Data(Vec<u8>),
     /// The commit that made a change durable.
-    #[n(5)]
     Committed {
-        #[n(0)]
         generation: u64,
     },
     /// [`Request::Restore`]'s answer: what it did with each object, as many
     /// rows as fit ([`restored`]), and the commit that holds it.
-    #[n(6)]
     Restored {
-        #[n(0)]
         rows: Vec<(u64, Outcome)>,
-        #[n(1)]
         generation: u64,
     },
-    #[n(7)]
-    History(#[n(0)] Vec<Version>),
+    History(Vec<Version>),
     /// Changed objects in `(changed, object)` order, and whether there were
     /// more than fit.
-    #[n(8)]
     Changes {
-        #[n(0)]
         rows: Vec<Stat>,
-        #[n(1)]
         more: bool,
     },
-    #[n(9)]
     Space {
-        #[n(0)]
         free: u64,
-        #[n(1)]
         total: u64,
     },
-    #[n(10)]
-    Failed(#[n(0)] Error),
+    Failed(Error),
     /// [`Request::Generation`]'s answer.
-    #[n(11)]
     Generation {
-        #[n(0)]
         generation: u64,
     },
     /// Trashed items, whether more follow the last, and `fs`'s clock at the
@@ -633,43 +610,29 @@ pub enum Reply {
     /// deleted`, whatever the wall clock says. It never goes behind what `fs`
     /// last committed; a list commits nothing. `now` is new; a client built
     /// before it skips it, as minicbor skips a field it does not know.
-    #[n(12)]
     Trash {
-        #[n(0)]
         items: Vec<TrashItem>,
-        #[n(1)]
         more: bool,
-        #[n(2)]
         now: u64,
     },
     /// [`Request::EmptyTrash`]'s answer: how many items went for good; a
     /// [`Request::Purge`]'s, how many snapshots.
-    #[n(13)]
     Emptied {
-        #[n(0)]
         count: u64,
     },
     /// [`Request::UpdateSnapshot`]'s answer: the snapshot, and the commit that
     /// holds it.
-    #[n(14)]
     Snapshot {
-        #[n(0)]
         id: u64,
-        #[n(1)]
         generation: u64,
     },
     /// [`Request::ModelInfo`]'s answer.
-    #[n(15)]
     Model {
-        #[n(0)]
         len: u64,
-        #[n(1)]
         fnv: u64,
     },
     /// [`Request::ReadShm`]'s answer: how many bytes are in the `Shm`.
-    #[n(16)]
     Copied {
-        #[n(0)]
         len: u64,
     },
     /// A page of [`Request::ChangesSince`]: its rows, in object order, whether
@@ -679,23 +642,16 @@ pub enum Reply {
     /// update snapshot). When that count differs from the
     /// last one a reader saw, commits it read may have been undone, and it
     /// reads everything again from 0. Number 17: 16 is [`Reply::Copied`].
-    #[n(17)]
     ChangesPage {
-        #[n(0)]
         rows: Vec<Stat>,
-        #[n(1)]
         more: bool,
-        #[n(2)]
         upto: u64,
-        #[n(3)]
         fallbacks: u64,
     },
     /// [`Request::Within`]'s answer: the moved `Dir`'s path relative to the
     /// one it was asked on, `""` for that one itself, else names joined by `/`.
     /// Number 18: 17 is [`Reply::ChangesPage`].
-    #[n(18)]
     Within {
-        #[n(0)]
         path: String,
     },
 }
