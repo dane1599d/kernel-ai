@@ -41,16 +41,17 @@ jobs:
       - name: Encode, and decode with the reference
         working-directory: /tmp/clips
         run: |
-          for n in stereo44 mono22 stereo48 hot44 deep48; do
+          for n in stereo44 mono22 stereo48 hot44 deep48 tiny22; do
             flac --silent --best -o "$n.flac" "$n.wav"
             flac --silent --test "$n.flac"
           done
           # Vorbis: several rates and qualities, so short and long windows and
-          # the floor and residue variants are all met. (deep48 is FLAC only.)
+          # the floor and residue variants are all met. (deep48 is FLAC only; tiny22 has all its audio on one page.)
           oggenc --quiet -q 3 -o stereo44.ogg stereo44.wav
           oggenc --quiet -q -1 -o mono22.ogg mono22.wav
           oggenc --quiet -q 8 -o stereo48.ogg stereo48.wav
           oggenc --quiet -q 5 -o hot44.ogg hot44.wav
+          oggenc --quiet -q 3 -o tiny22.ogg tiny22.wav
           cp stereo44.wav low44.wav
           oggenc --quiet -q 0 -o low44.ogg low44.wav
           for f in *.ogg; do

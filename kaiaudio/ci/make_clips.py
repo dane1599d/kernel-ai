@@ -60,12 +60,14 @@ CLIPS = [
     ("stereo48", 2, 48000, 16, 3, "mix"),
     ("hot44", 2, 44100, 16, 3, "hot"),
     ("deep48", 2, 48000, 24, 3, "mix"),
+    # Short enough that all its audio is on the stream's one last page.
+    ("tiny22", 1, 22050, 16, 0.1, "mix"),
 ]
 
 out = Path(sys.argv[1])
 out.mkdir(parents=True, exist_ok=True)
 for n, (name, ch, rate, bits, secs, kind) in enumerate(CLIPS):
-    s = tones(secs * rate, ch, rate, bits, kind, 1000 + n)
+    s = tones(int(secs * rate), ch, rate, bits, kind, 1000 + n)
     write_wav(out / (name + ".wav"), s, ch, rate, bits)
     (out / (name + ".pcm")).write_bytes(struct.pack("<%di" % len(s), *s))
     print(name, ch, rate, bits, len(s) // ch, "frames")
