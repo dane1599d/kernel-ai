@@ -7,6 +7,8 @@
 #![no_std]
 extern crate alloc;
 
+pub mod component;
+
 use alloc::string::String;
 use wasmtime::{Config, Engine, Instance, Module, Store};
 
@@ -35,7 +37,22 @@ pub fn config(kind: Kind) -> wasmtime::Result<Config> {
     config.memory_guard_size(0);
     config.memory_reservation_for_growth(0);
     config.guard_before_linear_memory(false);
+    // The guest's stack, checked in each function's prologue (no guard page
+    // and no signal): the ring-3 program runs on a 4 MiB stack, the most a
+    // process may have, so 1 MiB leaves room for the host's own frames.
+    config.max_wasm_stack(MAX_WASM_STACK);
     Ok(config)
+}
+
+/// The guest stack Wasmtime allows before it raises a stack overflow trap.
+pub const MAX_WASM_STACK: usize = 1 << 20;
+
+/// Whether `signature` over `cwasm` verifies against `public_key` (ed25519).
+pub fn verify(cwasm: &[u8], signature: &[u8], public_key: &[u8]) -> Result<(), String> {
+    let key = ed25519_compact::PublicKey::from_slice(public_key).map_err(|_| "bad public key")?;
+    let sig = ed25519_compact::Signature::from_slice(signature).map_err(|_| "bad signature")?;
+    key.verify(cwasm, &sig)
+        .map_err(|_| String::from("the signature does not verify"))
 }
 
 /// What one load and run measured, in nanoseconds of `clock`.
@@ -67,10 +84,7 @@ pub fn run(
         ..Report::default()
     };
     let t = clock();
-    let key = ed25519_compact::PublicKey::from_slice(public_key).map_err(|_| "bad public key")?;
-    let sig = ed25519_compact::Signature::from_slice(signature).map_err(|_| "bad signature")?;
-    key.verify(cwasm, &sig)
-        .map_err(|_| "the signature does not verify")?;
+    verify(cwasm, signature, public_key)?;
     report.verify_ns = clock() - t;
 
     let t = clock();

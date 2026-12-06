@@ -2,6 +2,11 @@
 //! program `wasmtimespike` loads a Pulley `.cwasm` into Wasmtime's `no_std`
 //! runtime, calls two exports and checks the answers (see its source). The
 //! case checks it exited 0, and so that its line reached the console.
+//!
+//! The program is told when it was asked for (`spawned=`, the kernel's clock,
+//! which its TIME call reads), so it can time its first component call from
+//! there. It gets the largest stack a process may have: Wasmtime's guest
+//! stack runs on it, checked, not guarded.
 
 use crate::fpu_tests::wait_exit;
 use crate::log;
@@ -13,14 +18,15 @@ const LIMITS: Limits = Limits {
     max_pages: 16_384,
     max_burst_ms: 60_000,
     caps: 0,
-    stack_pages: 0,
+    stack_pages: kabi::layout::MAX_STACK_PAGES,
 };
 
 pub fn check() -> Result<(), &'static str> {
+    let args = alloc::format!("spawned={}", crate::hpet::nanos());
     let pid = process::spawn(&SpawnRequest {
         name: "wasmtimespike",
         program: "wasmtimespike",
-        args: b"",
+        args: args.as_bytes(),
         limits: LIMITS,
         spawner: 0,
         supervisor: false,

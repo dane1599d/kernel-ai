@@ -10,7 +10,7 @@ test = false
 
 # S14-2 (throwaway, spike/wasmtime-nostd, never merged): Wasmtime's runtime
 # alone, no_std, no compiler. It loads a `.cwasm` made ahead of time, after
-# checking its signature.
+# checking its signature: a core module and a component.
 [dependencies]
-wasmtime = { version = "51.0.0", default-features = false, features = ["runtime", "pulley", "custom-virtual-memory"] }
+wasmtime = { version = "51.0.0", default-features = false, features = ["runtime", "pulley", "custom-virtual-memory", "component-model"] }
 ed25519-compact = { version = "2.6.0", default-features = false, features = ["opt_size"] }

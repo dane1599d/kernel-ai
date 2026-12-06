@@ -4,6 +4,13 @@
 //! MEM_EXEC, and calls three exports; then the same with `pulley.cwasm`, the
 //! interpreter's code. `fib(20)` must be 6765, `sum` over the 8-byte data
 //! segment 36, and `mix` what `mix_expected` says. It prints the figures.
+//!
+//! First, while the process is cold, it does the same with a component
+//! (`native-component.cwasm`, see `spike_wasmtime_nostd::component`): a host
+//! import taking a string, exports passing strings both ways, and four traps,
+//! each on an instance of its own, after which a fresh instance still answers.
+//! Its first call is timed from `spawned=<ns>`, when the kernel asked for the
+//! process, against S14-2's 50 ms bar.
 
 #![no_std]
 #![no_main]
@@ -22,6 +29,11 @@ static NATIVE: &[u8] = include_bytes!("../../../spikes/s14-2/native.cwasm");
 static NATIVE_SIG: &[u8] = include_bytes!("../../../spikes/s14-2/native.cwasm.sig");
 static PULLEY: &[u8] = include_bytes!("../../../spikes/s14-2/pulley.cwasm");
 static PULLEY_SIG: &[u8] = include_bytes!("../../../spikes/s14-2/pulley.cwasm.sig");
+static COMPONENT: &[u8] = include_bytes!("../../../spikes/s14-2/native-component.cwasm");
+static COMPONENT_SIG: &[u8] = include_bytes!("../../../spikes/s14-2/native-component.cwasm.sig");
+
+/// S14-2's bar: from asking for the process to the first call's answer.
+const FIRST_CALL_BAR_NS: u64 = 50_000_000;
 
 /// Rounds of `mix`: about 20 ms native.
 const ROUNDS: u32 = 20_000_000;
@@ -68,7 +80,57 @@ fn one(kind: Kind, cwasm: &[u8], sig: &[u8]) -> Result<Report, i32> {
     }
 }
 
+/// The component, native, from a cold process.
+fn component(spawned: u64) -> Result<(), i32> {
+    let r = match spike_wasmtime_nostd::component::run(
+        Kind::Native,
+        COMPONENT,
+        COMPONENT_SIG,
+        PUBLIC_KEY,
+        &clock,
+    ) {
+        Ok(r) => r,
+        Err(why) => {
+            println!("wasmtime-nostd: component: failed: {why}");
+            return Err(4);
+        }
+    };
+    let first = r.first_call_at.saturating_sub(spawned);
+    println!(
+        "wasmtime-nostd: component: cwasm {} B, verify {} us, deserialize and link {} us, instantiate {} us; start to first call {} us ({} the 50 ms bar)",
+        r.cwasm_bytes,
+        r.verify_ns / 1000,
+        r.deserialize_ns / 1000,
+        r.instantiate_ns / 1000,
+        first / 1000,
+        if first <= FIRST_CALL_BAR_NS {
+            "within"
+        } else {
+            "over"
+        },
+    );
+    for (name, trap) in &r.traps {
+        println!("wasmtime-nostd: component: {name} raised {trap:?}");
+    }
+    if let Err(why) = spike_wasmtime_nostd::component::check(&r) {
+        println!("wasmtime-nostd: component: wrong: {why}");
+        return Err(5);
+    }
+    println!(
+        "wasmtime-nostd: component: greet answered {:?} through the host's log, four traps were raised as traps, each trapped store refused the next call, and a fresh store answered fib(20) after them",
+        r.greeting
+    );
+    Ok(())
+}
+
 fn main() -> i32 {
+    let args = user::args();
+    let spawned = user::arg(&args, "spawned")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    if let Err(code) = component(spawned) {
+        return code;
+    }
     // A signature that does not verify is refused before anything is loaded.
     let mut bad = [0u8; 64];
     bad.copy_from_slice(NATIVE_SIG);

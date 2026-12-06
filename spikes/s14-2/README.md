@@ -6,12 +6,20 @@ plan; the figures come from the `wasmtime-nostd` boot case's log (KVM).
 
 ## What is here
 
+- `src/component.rs`: the component half. A component (WIT world in its doc:
+  a `log(string)` import, `fib`, `greet(string) -> string` and four trap
+  exports), loaded with `Component::deserialize`, linked with a host `log`, and
+  run: first call, strings both ways, then each trap in a store of its own.
 - `src/lib.rs`: the engine configuration shared by both sides, and `run`, which
   verifies an ed25519 signature over the `.cwasm`, then deserializes, instantiates
   and calls it, timing each step.
 - `../s14-2-host`: compiles `WAT` for native x86-64 (baseline CPU, no host
   features inferred) and for Pulley, signs both with a fixed test seed, and writes
-  `native.cwasm`, `pulley.cwasm`, their `.sig` files and `public.key` here.
+  `native.cwasm`, `pulley.cwasm`, `native-component.cwasm`,
+  `pulley-component.cwasm`, their `.sig` files and `public.key` here. It then
+  runs the Pulley component on the host, so a wrong answer shows before a boot.
+  CI runs it too (`ci.yml`, lint job) and fails if the bytes differ from the
+  committed ones: the `.cwasm` files the boot embeds are the ones CI makes.
 - `user/src/bin/wasmtimespike.rs` and its `platform.rs`: the ring-3 program, with
   the glue Wasmtime's `custom` platform asks of an embedder: page size, mmap,
   remap, munmap, mprotect and two TLS slots. Memory is MEM_RESERVE plus
@@ -19,7 +27,9 @@ plan; the figures come from the `wasmtime-nostd` boot case's log (KVM).
 - Kernel: `MEM_EXEC` (`kernel/src/process/mem.rs`, `memory/user.rs`): makes the
   committed owned pages of a range read-execute (not writable). Throwaway, no
   capability check beyond the caller's own address space, never to be merged as is.
-- `test=wasmtime-nostd` (KVM only): spawns the program, expects exit 0.
+- `test=wasmtime-nostd` (KVM only): spawns the program with `spawned=<ns>` and
+  the largest stack a process may have (4 MiB), expects exit 0. The program runs
+  the component first, while cold, and times its first call from `spawned`.
 
 ## Findings
 
@@ -64,6 +74,37 @@ plan; the figures come from the `wasmtime-nostd` boot case's log (KVM).
    MEM_EXEC takes a flag: 1 read-execute, 0 read-write.
 8. The Pulley run needs `memory_init_cow(false)` for the same reason (first boot:
    "virtual memory disabled at compile time -- cannot enable CoW").
+
+9. **The component model needs nothing more of the platform.** Adding the
+   `component-model` feature to the `no_std` runtime asks for no new embedder
+   symbol; `Component::deserialize`, `Linker::func_wrap` and typed calls work as
+   on the host. Cargo.lock only gains crates (wit-parser, wit-component and the
+   component macro, all build-time; encoding_rs and simdutf8 at run time).
+10. **A trap poisons the whole `Store`** in Wasmtime 51 once it holds a
+    component: no wasm runs in it again (`CannotEnterComponent`), not even a new
+    instance. A host that survives a trap must drop the store and make another;
+    a fresh store answers. For F-1, one store per app (or per renderer) is the
+    unit a trap ends.
+11. **Stack overflow is a check, not a guard page**, with signal-free traps: the
+    prologue compares against `max_wasm_stack` (1 MiB here). So the process
+    stack must be larger than that plus the host's frames. Our default ring-3
+    stack is 64 KiB and the most a process may ask for is 4 MiB
+    (`MAX_STACK_PAGES`), which is short of the 8 MiB guest stack S14-1 asks for
+    the renderer: F-1 needs a larger stack limit, or Wasmtime's stack on
+    memory of its own.
+12. **Component text syntax:** wast 262 refuses the old `(memory $i "name")`
+    canon option; it must be `(memory (core memory $i "name"))`.
+
+## The bars (ADR 0014, S14-2)
+
+| Bar | Figure | |
+|---|---|---|
+| It runs: a signed component from CI, native, read-execute | the boot case (see below) | |
+| `.text` added at most 8 MiB | 1.19 MiB debug, 0.73 MiB release: `wasmtimespike` minus `probe` on the same target (Wasmtime with the component model, both engines' paths, ed25519 and the program; the `.cwasm` files are in `.rodata`) | passes |
+| Start to first call at most 50 ms under KVM | from the boot log (below) | |
+
+Pulley on the host (aarch64 Mac, debug tool), for the shape only: verify 55 us,
+deserialize and link 150 us, instantiate 96 us, first call at 0.33 ms.
 
 ## Figures (boot case `wasmtime-nostd`, KVM runner, debug kernel and program; CI run of `ef91f803`)
 

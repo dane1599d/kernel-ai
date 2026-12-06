@@ -41,9 +41,11 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
     case("storm", "test=storm"),
     case("fpu", "test=fpu"),
     case("probe", "test=probe"),
-    // S14-2 (spike): Wasmtime's no_std runtime in ring 3, running a Pulley module.
+    // S14-2 (spike): Wasmtime's no_std runtime in ring 3: a signed component, native,
+    // with its traps, then a module native and on Pulley.
     TestCase {
         expect: &[
+            "wasmtime-nostd: component: greet answered \"hello, Kai\" through the host's log, four traps were raised as traps, each trapped store refused the next call, and a fresh store answered fib(20) after them",
             "wasmtime-nostd: a bad signature is refused before the module loads",
             "wasmtime-nostd: both answers right, native from read-execute pages",
         ],

@@ -190,6 +190,12 @@ jobs:
           cargo build -p comp-models-window --target wasm32-unknown-unknown --profile component
           cargo build -p comp-editor-window --target wasm32-unknown-unknown --profile component
           cargo clippy -Zjson-target-spec -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem -p user --target user/x86_64-kai-none.json --lib --bin llm --bin desktop --bin probe --bin vecstress --bin workers --bin comphost --bin appbench --bin term --bin cc --bin pkg --bin updated --bin httpscheck --bin fetch --bin dlcheck --bin wasmtimespike -- -D warnings
+      # S14-2 (spike): CI makes the signed .cwasm files itself, and they must be
+      # the bytes committed (the boot embeds those); the tool also runs the
+      # Pulley component here, traps included.
+      - name: S14-2's .cwasm files, made in CI
+        if: steps.scope.outputs.code == 'true'
+        run: cargo run -p spike-wasmtime-nostd-host && git diff --exit-code -- spikes/s14-2
       # termcore and the Terminal app's model are no_std and build for wasm32 (P4 task 4; the model lane reviews).
       - if: steps.scope.outputs.code == 'true'
         run: cargo clippy -p compsdk -p comp-notes -p comp-notes-v1 -p comp-viewbench -p termcore -p comp-terminal --target wasm32-unknown-unknown -- -D warnings
