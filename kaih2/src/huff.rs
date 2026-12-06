@@ -36,6 +36,9 @@ const fn build() -> [[u16; 2]; 256] {
         }
         sym += 1;
     }
+    // A complete code has exactly 256 internal nodes; the zero sentinel in
+    // `TREE` (an unfilled child) relies on it.
+    assert!(next == 256);
     tree
 }
 

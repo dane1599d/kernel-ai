@@ -83,10 +83,14 @@ const C6: [&str; 3] = [
 ];
 
 fn decoder(max: usize) -> Decoder {
-    Decoder::new(Limits {
-        max_table_size: max,
+    let mut d = Decoder::new(Limits {
+        max_table_size: max.max(4096),
         ..Limits::default()
-    })
+    });
+    if max != 4096 {
+        d.set_max_table_size(max).unwrap();
+    }
+    d
 }
 
 fn sequence(
@@ -96,10 +100,16 @@ fn sequence(
     max: usize,
     h: Huffman,
 ) {
+    // Both ends start at 4096; the RFC's responses use 256, so the first
+    // block opens with the size update that says so (RFC 7541 4.2).
     let mut d = decoder(max);
-    let mut e = Encoder::new(max, h);
+    let mut e = Encoder::new(h);
+    e.set_max_table_size(max);
     for k in 0..3 {
-        let bytes = hex(hexes[k]);
+        let mut bytes = hex(hexes[k]);
+        if k == 0 && max != 4096 {
+            bytes = [size_update(max), bytes].concat();
+        }
         assert_eq!(
             fields(&mut d, &bytes).unwrap(),
             pairs(lists[k]),
@@ -118,7 +128,7 @@ fn c2_representations() {
     let l = [("custom-key", "custom-header")];
     assert_eq!(fields(&mut d, &b).unwrap(), pairs(&l));
     assert_eq!((d.table_len(), d.table_size()), (1, 55));
-    let mut e = Encoder::new(4096, Huffman::Never);
+    let mut e = Encoder::new(Huffman::Never);
     assert_eq!(enc(&mut e, &l, Indexing::Add), b);
     // C.2.2 literal without indexing, indexed name.
     let b = hex("040c 2f73 616d 706c 652f 7061 7468");
@@ -126,7 +136,7 @@ fn c2_representations() {
     let l = [(":path", "/sample/path")];
     assert_eq!(fields(&mut d, &b).unwrap(), pairs(&l));
     assert_eq!(d.table_len(), 0);
-    let mut e = Encoder::new(4096, Huffman::Never);
+    let mut e = Encoder::new(Huffman::Never);
     assert_eq!(enc(&mut e, &l, Indexing::Without), b);
     // C.2.3 literal never indexed, and the flag reaches the caller.
     let b = hex("1008 7061 7373 776f 7264 0673 6563 7265 74");
@@ -138,7 +148,7 @@ fn c2_representations() {
     .unwrap();
     assert_eq!(seen, vec![(b"password".to_vec(), b"secret".to_vec(), true)]);
     assert_eq!(d.table_len(), 0);
-    let mut e = Encoder::new(4096, Huffman::Never);
+    let mut e = Encoder::new(Huffman::Never);
     assert_eq!(enc(&mut e, &[("password", "secret")], Indexing::Never), b);
     // C.2.4 indexed.
     let mut d = decoder(4096);
@@ -146,7 +156,7 @@ fn c2_representations() {
         fields(&mut d, &[0x82]).unwrap(),
         pairs(&[(":method", "GET")])
     );
-    let mut e = Encoder::new(4096, Huffman::Never);
+    let mut e = Encoder::new(Huffman::Never);
     assert_eq!(enc(&mut e, &[(":method", "GET")], Indexing::Add), [0x82]);
 }
 
@@ -191,23 +201,29 @@ fn c1_integers_on_a_five_bit_prefix() {
         (u32::MAX, &[0x3F, 0xE0, 0xFF, 0xFF, 0xFF, 0x0F]),
     ];
     for (v, bytes) in vectors {
-        let lim = |n: usize| Limits {
-            max_table_size: n,
-            ..Limits::default()
+        // A decoder whose limit is n takes the update, one whose limit is
+        // n-1 refuses it.
+        let at = |n: usize| {
+            let mut d = Decoder::new(Limits {
+                max_table_size: u32::MAX as usize,
+                ..Limits::default()
+            });
+            d.set_max_table_size(n).unwrap();
+            d
         };
-        assert!(
-            Decoder::new(lim(v as usize)).decode(bytes, |_| {}).is_ok(),
-            "{v}"
-        );
+        assert!(at(v as usize).decode(bytes, |_| {}).is_ok(), "{v}");
         assert_eq!(
-            Decoder::new(lim(v as usize - 1)).decode(bytes, |_| {}),
+            at(v as usize - 1).decode(bytes, |_| {}),
             Err(kaih2::Error::SizeUpdateTooLarge),
             "{v}"
         );
-        // And the encoder writes the same octets.
-        let mut e = Encoder::new(4096, Huffman::Never);
-        e.set_max_table_size(v as usize).unwrap();
-        assert_eq!(enc(&mut e, &[], Indexing::Add), bytes, "{v}");
+        // And the encoder writes the same octets (up to its own cap, which is
+        // the starting size: no update then).
+        if v < 4096 {
+            let mut e = Encoder::new(Huffman::Never);
+            e.set_max_table_size(v as usize);
+            assert_eq!(enc(&mut e, &[], Indexing::Add), bytes, "{v}");
+        }
     }
     // The index prefix is 7 bits: 127 is 7F 00, 128 is 7F 01 (and past the
     // table, so refused by name).
@@ -258,15 +274,15 @@ fn the_tree_is_complete_and_the_code_is_prefix_free() {
 
 #[test]
 fn a_size_update_shrinks_the_table_and_the_encoder_tells_the_peer() {
-    let mut e = Encoder::new(4096, Huffman::Never);
+    let mut e = Encoder::new(Huffman::Never);
     let mut d = decoder(4096);
     let b = enc(&mut e, &[("a", "1"), ("b", "2")], Indexing::Add);
     d.decode(&b, |_| {}).unwrap();
     assert_eq!(d.table_len(), 2);
     // Down to 40 then up to 100 before the next block: both are sent, the
     // smaller first (RFC 7541 4.2), and the 34-octet entry that fits stays.
-    e.set_max_table_size(40).unwrap();
-    e.set_max_table_size(100).unwrap();
+    e.set_max_table_size(40);
+    e.set_max_table_size(100);
     assert_eq!(e.table_len(), 1);
     let b = enc(&mut e, &[("a", "1")], Indexing::Add);
     assert_eq!(b[..4], [0x3F, 0x09, 0x3F, 0x45]);
@@ -286,11 +302,8 @@ fn a_literal_name_index_reaches_each_prefix_width() {
     // 6-bit prefix (indexing), 4-bit (without, never): names past 14 and 62
     // need continuation octets. Static names go to 61, so use the dynamic
     // table: add 70 entries, then name the oldest by index.
-    let mut d = Decoder::new(Limits {
-        max_table_size: 1 << 16,
-        ..Limits::default()
-    });
-    let mut e = Encoder::new(1 << 16, Huffman::Never);
+    let mut d = Decoder::new(Limits::default());
+    let mut e = Encoder::new(Huffman::Never);
     let names: Vec<String> = (0..70).map(|i| format!("n{i:02}")).collect();
     let owned: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "v")).collect();
     let b = enc(&mut e, &owned, Indexing::Add);

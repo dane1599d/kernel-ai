@@ -12,6 +12,8 @@ pub struct Decoder {
     limits: Limits,
     /// The largest size update the peer may send: what we advertised.
     allowed: usize,
+    /// A shrink was made and the peer has not yet sent the update for it.
+    need_update: bool,
     broken: bool,
     name_buf: Vec<u8>,
     val_buf: Vec<u8>,
@@ -19,13 +21,16 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// A decoder whose table may grow to `limits.max_table_size`, which is
-    /// also what it starts at.
+    /// A decoder with the protocol's starting table of 4096 octets. Apply
+    /// `limits.max_table_size` (or any smaller value) with
+    /// [`set_max_table_size`](Self::set_max_table_size) when the peer has
+    /// acknowledged our SETTINGS.
     pub fn new(limits: Limits) -> Self {
         Decoder {
-            table: Table::new(limits.max_table_size),
+            table: Table::new(crate::DEFAULT_TABLE_SIZE),
             limits,
-            allowed: limits.max_table_size,
+            allowed: crate::DEFAULT_TABLE_SIZE,
+            need_update: false,
             broken: false,
             name_buf: Vec::new(),
             val_buf: Vec::new(),
@@ -50,10 +55,11 @@ impl Decoder {
         self.table.len()
     }
 
-    /// Change what the peer may send (our SETTINGS_HEADER_TABLE_SIZE once the
-    /// peer has it). The peer should then open its next block with a size
-    /// update; one that does not is not refused here, since it may have sent
-    /// its block before it saw the setting. A value above
+    /// Change what the peer may send: call it when the peer acknowledges our
+    /// SETTINGS_HEADER_TABLE_SIZE, so every later block was sent under it. If
+    /// the table shrinks, the next block must open with a size update (no
+    /// larger than `n`, as every update must be) or it is
+    /// [`Error::MissingSizeUpdate`], the rule nghttp2 applies. A value above
     /// `limits.max_table_size` is refused.
     pub fn set_max_table_size(&mut self, n: usize) -> Result<(), Error> {
         if n > self.limits.max_table_size {
@@ -62,6 +68,7 @@ impl Decoder {
         self.allowed = n;
         if n < self.table.max() {
             self.work += self.table.resize(n) as u64;
+            self.need_update = true;
         }
         Ok(())
     }
@@ -92,7 +99,11 @@ impl Decoder {
                     return Err(Error::SizeUpdateTooLarge);
                 }
                 self.work += self.table.resize(n) as u64;
+                self.need_update = false;
                 continue;
+            }
+            if self.need_update {
+                return Err(Error::MissingSizeUpdate);
             }
             first = false;
             // Every field costs 32 octets of overhead, then its name, then its

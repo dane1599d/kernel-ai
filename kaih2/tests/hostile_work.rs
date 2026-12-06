@@ -101,7 +101,7 @@ fn work_is_bounded_by_the_block_and_what_it_lists() {
     // steps an octet (a read, eight Huffman bits, a copy) plus two a listed
     // octet (a name copied from the table and into it).
     let mut seed = 0x1234_5678_9ABC_DEF1u64;
-    let mut e = Encoder::new(4096, Huffman::Smaller);
+    let mut e = Encoder::new(Huffman::Smaller);
     let mut d = Decoder::new(Limits::default());
     for round in 0..300 {
         let n = 1 + rng(&mut seed) % 12;
@@ -244,18 +244,17 @@ fn every_prefix_and_every_mutation_of_valid_blocks_ends_in_ok_or_an_error() {
 #[test]
 fn encoder_and_decoder_tables_stay_equal_under_size_changes() {
     let mut seed = 99u64;
-    let mut e = Encoder::new(512, Huffman::Smaller);
-    let mut d = Decoder::new(Limits {
-        max_table_size: 4096,
-        ..Limits::default()
-    });
+    // Both start at 4096; the peer's setting of 512 is applied on both ends.
+    let mut e = Encoder::new(Huffman::Smaller);
+    let mut d = Decoder::new(Limits::default());
+    e.set_max_table_size(512);
     d.set_max_table_size(512).unwrap();
     for round in 0..400 {
         if rng(&mut seed).is_multiple_of(5) {
             let n = (rng(&mut seed) % 600) as usize;
             // The decoder's allowed size follows the setting, and the
             // encoder's update at the next block tells it the table's.
-            e.set_max_table_size(n).unwrap();
+            e.set_max_table_size(n);
             d.set_max_table_size(n).unwrap();
         }
         let n = 1 + rng(&mut seed) % 6;

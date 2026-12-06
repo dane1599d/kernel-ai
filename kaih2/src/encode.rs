@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 
 use crate::table::Table;
-use crate::{Error, huff};
+use crate::{DEFAULT_TABLE_SIZE, ENCODER_TABLE_CAP, huff};
 
 /// How a field is entered in the dynamic table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,27 +35,30 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    /// An encoder whose table starts at `max_table_size` (the peer's
-    /// SETTINGS_HEADER_TABLE_SIZE, 4096 until it says otherwise).
-    pub fn new(max_table_size: usize, huffman: Huffman) -> Self {
+    /// An encoder with the protocol's starting table of 4096 octets (RFC 9113
+    /// 4.3.1). Apply the peer's SETTINGS_HEADER_TABLE_SIZE with
+    /// [`set_max_table_size`](Self::set_max_table_size).
+    pub fn new(huffman: Huffman) -> Self {
         Encoder {
-            table: Table::new(max_table_size),
+            table: Table::new(DEFAULT_TABLE_SIZE),
             huffman,
             pending: None,
         }
     }
 
-    /// Change the table size (RFC 7541 4.2): the next block opens with the
-    /// size update(s) that tell the peer, the smallest first if it went down
-    /// and up again. Values above 2^32-1 are refused.
-    pub fn set_max_table_size(&mut self, n: usize) -> Result<(), Error> {
-        if n > u32::MAX as usize {
-            return Err(Error::IntegerOverflow);
+    /// Apply the peer's SETTINGS_HEADER_TABLE_SIZE: the table becomes the
+    /// smaller of that and [`ENCODER_TABLE_CAP`], and the next block opens with
+    /// the size update(s) that tell the peer (RFC 7541 4.2), the smallest first
+    /// if it went down and up again. Nothing is signalled if the size does not
+    /// change.
+    pub fn set_max_table_size(&mut self, peer: usize) {
+        let n = peer.min(ENCODER_TABLE_CAP);
+        if n == self.table.max() {
+            return;
         }
         let low = self.pending.map_or(n, |(low, _)| low.min(n));
         self.pending = Some((low, n));
         self.table.resize(n);
-        Ok(())
     }
 
     /// Entries in the dynamic table now.

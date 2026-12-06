@@ -13,6 +13,24 @@ fn run(block: &[u8]) -> Result<(), Error> {
     dec().decode(block, |_| {})
 }
 
+/// A decoder whose limit is `n` (set as the peer acknowledges it), before the
+/// peer's size update.
+fn raw(n: usize) -> Decoder {
+    let mut d = Decoder::new(Limits {
+        max_table_size: n,
+        ..Limits::default()
+    });
+    d.set_max_table_size(n).unwrap();
+    d
+}
+
+/// The same, after the peer's update.
+fn capped(n: usize) -> Decoder {
+    let mut d = raw(n);
+    d.decode(&size_update(n), |_| {}).unwrap();
+    d
+}
+
 fn lim(f: impl FnOnce(&mut Limits)) -> Decoder {
     let mut l = Limits::default();
     f(&mut l);
@@ -202,32 +220,112 @@ fn eos_inside_a_string_is_refused() {
 
 #[test]
 fn a_size_update_over_the_limit_is_refused() {
-    let mut d = lim(|l| l.max_table_size = 100);
+    // Both ends start at 4096 (RFC 9113 4.3.1), whatever limits say.
+    assert!(dec().decode(&size_update(4096), |_| {}).is_ok());
     assert_eq!(
-        d.decode(&[0x3F, 0x46], |_| {}),
-        Err(Error::SizeUpdateTooLarge)
-    ); // 101
-    let mut d = lim(|l| l.max_table_size = 100);
-    assert!(d.decode(&[0x3F, 0x45], |_| {}).is_ok()); // 100
-    // After set_max_table_size it is the new limit, not the old.
-    let mut d = lim(|l| l.max_table_size = 100);
-    d.set_max_table_size(50).unwrap();
-    assert_eq!(
-        d.decode(&[0x3F, 0x15], |_| {}),
-        Err(Error::SizeUpdateTooLarge)
-    ); // 52
-    let mut d = lim(|l| l.max_table_size = 100);
-    d.set_max_table_size(50).unwrap();
-    assert!(d.decode(&[0x3F, 0x13], |_| {}).is_ok()); // 50
-    // A setting above the hard cap is refused at once.
-    let mut d = lim(|l| l.max_table_size = 100);
-    assert_eq!(d.set_max_table_size(101), Err(Error::SizeUpdateTooLarge));
-    // The largest value, against the smallest limit.
-    let mut d = lim(|l| l.max_table_size = 0);
-    assert_eq!(
-        d.decode(&[0x3F, 0xE0, 0xFF, 0xFF, 0xFF, 0x0F], |_| {}),
+        dec().decode(&size_update(4097), |_| {}),
         Err(Error::SizeUpdateTooLarge)
     );
+    let mut d = Decoder::new(Limits {
+        max_table_size: 0,
+        ..Limits::default()
+    });
+    assert!(d.decode(&size_update(4096), |_| {}).is_ok());
+    // After set_max_table_size it is the new limit, not the old.
+    assert_eq!(
+        raw(100).decode(&size_update(101), |_| {}),
+        Err(Error::SizeUpdateTooLarge)
+    );
+    assert!(raw(100).decode(&size_update(100), |_| {}).is_ok());
+    let mut d = raw(100);
+    d.set_max_table_size(50).unwrap();
+    assert_eq!(
+        d.decode(&size_update(52), |_| {}),
+        Err(Error::SizeUpdateTooLarge)
+    );
+    let mut d = raw(100);
+    d.set_max_table_size(50).unwrap();
+    assert!(d.decode(&size_update(50), |_| {}).is_ok());
+    // A setting above the ceiling is refused at once.
+    assert_eq!(
+        raw(100).set_max_table_size(101),
+        Err(Error::SizeUpdateTooLarge)
+    );
+    // The largest value, against the smallest limit.
+    assert_eq!(
+        raw(0).decode(&[0x3F, 0xE0, 0xFF, 0xFF, 0xFF, 0x0F], |_| {}),
+        Err(Error::SizeUpdateTooLarge)
+    );
+}
+
+#[test]
+fn after_a_shrink_the_next_block_must_open_with_a_size_update() {
+    // nghttp2's rule: the peer has had our SETTINGS acknowledged, so its next
+    // block must say the table is now at most what we allowed.
+    let field = [0x82];
+    let mut d = raw(512);
+    assert_eq!(d.decode(&field, |_| {}), Err(Error::MissingSizeUpdate));
+    assert_eq!(d.decode(&field, |_| {}), Err(Error::Broken));
+    let mut d = raw(512);
+    assert!(
+        d.decode(&[&size_update(512)[..], &field].concat(), |_| {})
+            .is_ok()
+    );
+    // Smaller than allowed is fine; larger is not.
+    let mut d = raw(512);
+    assert!(
+        d.decode(&[&size_update(100)[..], &field].concat(), |_| {})
+            .is_ok()
+    );
+    let mut d = raw(512);
+    assert_eq!(
+        d.decode(&[&size_update(600)[..], &field].concat(), |_| {}),
+        Err(Error::SizeUpdateTooLarge)
+    );
+    // An empty block does not satisfy it, and does not fail: the next one must.
+    let mut d = raw(512);
+    assert!(d.decode(&[], |_| {}).is_ok());
+    assert_eq!(d.decode(&field, |_| {}), Err(Error::MissingSizeUpdate));
+    // Once met, later blocks need none.
+    let mut d = capped(512);
+    assert!(d.decode(&field, |_| {}).is_ok());
+    assert!(d.decode(&field, |_| {}).is_ok());
+    // Growing needs none, and neither does a setting that is no smaller than
+    // the table.
+    let mut d = Decoder::new(Limits {
+        max_table_size: 8192,
+        ..Limits::default()
+    });
+    d.set_max_table_size(8192).unwrap();
+    assert!(d.decode(&field, |_| {}).is_ok());
+    let mut d = dec();
+    d.set_max_table_size(4096).unwrap();
+    assert!(d.decode(&field, |_| {}).is_ok());
+    // A block sent before the setting took hold may use the old table: the
+    // starting 4096 holds an entry until the shrink drops it.
+    let mut d = dec();
+    d.decode(&[0x40, 1, b'a', 1, b'b'], |_| {}).unwrap();
+    d.set_max_table_size(10).unwrap();
+    assert_eq!(d.table_len(), 0);
+}
+
+#[test]
+fn only_our_own_limits_are_not_malformed_input() {
+    for e in [Error::StringTooLong, Error::HeaderListTooLarge] {
+        assert!(e.is_own_limit());
+    }
+    for e in [
+        Error::Truncated,
+        Error::IntegerOverflow,
+        Error::HuffmanEos,
+        Error::InvalidIndex,
+        Error::SizeUpdateTooLarge,
+        Error::SizeUpdateNotFirst,
+        Error::MissingSizeUpdate,
+        Error::Broken,
+    ] {
+        assert!(!e.is_own_limit(), "{e:?}");
+    }
 }
 
 #[test]
@@ -271,7 +369,7 @@ fn an_index_past_the_table_is_refused() {
 
 #[test]
 fn a_field_larger_than_the_table_empties_it_and_is_not_kept() {
-    let mut d = lim(|l| l.max_table_size = 100);
+    let mut d = capped(100);
     d.decode(&[0x40, 1, b'a', 1, b'b'], |_| {}).unwrap();
     assert_eq!(d.table_len(), 1);
     let mut b = vec![0x40, 1, b'c', 70];
@@ -286,7 +384,7 @@ fn a_field_larger_than_the_table_empties_it_and_is_not_kept() {
 fn a_name_that_the_insert_evicts_is_still_read_whole() {
     // The table holds one 37-octet entry; adding a 46-octet field that names
     // it evicts it. The name was copied first, so the field is intact.
-    let mut d = lim(|l| l.max_table_size = 80);
+    let mut d = capped(80);
     d.decode(&[0x40, 4, b'a', b'a', b'a', b'a', 1, b'x'], |_| {})
         .unwrap();
     let mut b = vec![0x7E, 10];
@@ -367,20 +465,47 @@ fn zero_caps_are_refused_without_panics() {
         max_header_list: 1000,
         max_table_size: 0,
     });
+    d.set_max_table_size(0).unwrap();
     // Empty strings pass, and nothing is kept.
-    assert!(d.decode(&[0x40, 0, 0], |_| {}).is_ok());
+    assert!(d.decode(&[0x20, 0x40, 0, 0], |_| {}).is_ok());
     assert_eq!(d.table_len(), 0);
     assert!(d.decode(&[0x20], |_| {}).is_ok());
     assert!(d.set_max_table_size(0).is_ok());
 }
 
 #[test]
-fn the_encoder_refuses_a_table_size_it_cannot_write() {
-    let mut e = kaih2::Encoder::new(4096, kaih2::Huffman::Smaller);
-    assert!(e.set_max_table_size(u32::MAX as usize).is_ok());
-    #[cfg(target_pointer_width = "64")]
-    assert_eq!(
-        e.set_max_table_size(u32::MAX as usize + 1),
-        Err(Error::IntegerOverflow)
-    );
+fn the_encoder_keeps_its_own_cap_whatever_the_peer_allows() {
+    use kaih2::{ENCODER_TABLE_CAP, Encoder, Huffman, Indexing};
+    // A peer allowing 2^32-1 changes nothing: no update, and the table stays
+    // within 4096 however many fields go through it.
+    let mut e = Encoder::new(Huffman::Never);
+    e.set_max_table_size(u32::MAX as usize);
+    let mut d = dec();
+    let mut total = 0;
+    for i in 0..2000 {
+        let (n, v) = (format!("name-{i}"), format!("value-{i}"));
+        let mut out = vec![];
+        e.encode([(n.as_bytes(), v.as_bytes(), Indexing::Add)], &mut out);
+        assert_eq!(out[0], 0x40, "no size update opens block {i}");
+        d.decode(&out, |_| total += 1).unwrap();
+        assert!(e.table_len() <= ENCODER_TABLE_CAP / 32);
+        assert_eq!(e.table_len(), d.table_len());
+    }
+    assert_eq!(total, 2000);
+    // A smaller setting is signalled; a larger one afterwards goes back to the
+    // cap, again with the smaller first.
+    let mut e = Encoder::new(Huffman::Never);
+    e.set_max_table_size(0);
+    e.set_max_table_size(1 << 30);
+    let mut out = vec![];
+    e.encode([(&b"a"[..], &b"b"[..], Indexing::Add)], &mut out);
+    assert_eq!(out[..2], [0x20, 0x3F]);
+    assert!(dec().decode(&out, |_| {}).is_ok());
+    // The same setting again says nothing.
+    let mut e = Encoder::new(Huffman::Never);
+    e.set_max_table_size(4096);
+    e.set_max_table_size(8192);
+    let mut out = vec![];
+    e.encode([(&b"a"[..], &b"b"[..], Indexing::Add)], &mut out);
+    assert_eq!(out[0], 0x40);
 }

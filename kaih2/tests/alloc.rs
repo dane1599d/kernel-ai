@@ -46,7 +46,7 @@ fn allocation_follows_the_caps_not_the_input() {
     d.decode(&b, |_| {}).unwrap();
 
     // Indexed fields allocate nothing, however many: a megabyte of them is
-    // refused at the cap, and 15 of them fit first.
+    // refused at the cap, and 16 of them fit first.
     let bomb = vec![0xBE; 1 << 20];
     let (r, calls, bytes) = count(|| d.decode(&bomb, |_| {}));
     assert_eq!(r, Err(Error::HeaderListTooLarge));

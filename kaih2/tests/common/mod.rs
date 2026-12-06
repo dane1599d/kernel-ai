@@ -20,6 +20,21 @@ pub fn fields(d: &mut Decoder, block: &[u8]) -> Result<Vec<Pair>, Error> {
     Ok(v)
 }
 
+/// A dynamic table size update (RFC 7541 6.3): `001` and a 5-bit prefix.
+pub fn size_update(n: usize) -> Vec<u8> {
+    if n < 31 {
+        return vec![0x20 | n as u8];
+    }
+    let mut out = vec![0x3F];
+    let mut rest = n - 31;
+    while rest >= 128 {
+        out.push((rest % 128) as u8 | 0x80);
+        rest /= 128;
+    }
+    out.push(rest as u8);
+    out
+}
+
 pub fn pairs(list: &[(&str, &str)]) -> Vec<Pair> {
     list.iter()
         .map(|(n, v)| (n.as_bytes().to_vec(), v.as_bytes().to_vec()))
