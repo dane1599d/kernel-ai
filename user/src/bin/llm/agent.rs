@@ -20,6 +20,7 @@
 // `script` is the parent's function and, by its import, `llmproto::script`.
 use super::{Backends, MAX_ERROR_CHARS, handle, local, recv, script};
 use agentsched::Now;
+use agentsched::jobs::stepwait::{Seen, StepClock, StepKind};
 use agentsched::jobs::{self, Caller, Check, Gate, Jobs};
 use alloc::format;
 use alloc::string::String;
@@ -154,6 +155,20 @@ pub(super) fn person_came(command: Option<&str>) {
     }
 }
 
+/// With [`HOLD_LOG`] on, where a request that stopped job `ticket` waited:
+/// the step it was seen at the end of, and when the job had last looked and
+/// found none (S13-1). Kinds and times only, in the log alone.
+fn log_seen(ticket: u64, seen: Seen) {
+    if HOLD_LOG.load(Ordering::Relaxed) {
+        user::logln!(
+            "hold: a request stopped job {ticket} after a {} of {} ms; the job looked last {} ms before",
+            seen.kind.words(),
+            seen.step_ns / 1_000_000,
+            seen.since_look_ns / 1_000_000
+        );
+    }
+}
+
 /// llm's loop turned: the person's request, if it was one, is answered, and
 /// the hold runs from now.
 pub(super) fn turned() {
@@ -235,8 +250,13 @@ pub(super) fn run_agent_job(
     let mut timed_out = false;
     // A job of a higher class came: it runs next, and this run gives way.
     let mut outranked = false;
-    let mut stop = || {
-        match gate.check(sys::time_ns()) {
+    // The step in flight when a request was seen: what it waited for.
+    let mut clock = StepClock::new(sys::time_ns());
+    let mut seen = None;
+    let mut stop = |kind: StepKind| {
+        let now = sys::time_ns();
+        clock.ended(now, kind);
+        match gate.check(now) {
             Check::Cut => {
                 timed_out = true;
                 return true;
@@ -251,6 +271,10 @@ pub(super) fn run_agent_job(
                 };
                 job_poll(request, caller, &mut came, &mut jobs, &mut running, 1);
                 outranked |= came.is_none() && jobs.outranked(ticket);
+                match came {
+                    Some(_) => seen = Some(clock.seen(now)),
+                    None => clock.looked(now),
+                }
             }
             _ => {}
         }
@@ -262,7 +286,9 @@ pub(super) fn run_agent_job(
         local.forget_used();
     }
     let answer = match kind {
-        jobs::Kind::Script => agent_script(backends, &text, &mut response, &mut stop).into(),
+        jobs::Kind::Script => {
+            agent_script(backends, &text, &mut response, &mut || stop(StepKind::Step)).into()
+        }
         jobs::Kind::Ask => {
             // An ask that named its most tokens (`max=`, a packaged agent's,
             // row P3) ends there, as one the model cut off: never a stop that
@@ -270,7 +296,12 @@ pub(super) fn run_agent_job(
             let mut tokens = from.as_ref().map_or(0, |partway| partway.made());
             // A test boot's slower answer: each token waits, the prompt does not.
             let mut step = |step: &Step| {
-                if matches!(step, Step::Token(_)) {
+                let kind = match step {
+                    Step::Cached(_) => StepKind::Cache,
+                    Step::Prompt => StepKind::Prompt,
+                    Step::Token(_) => StepKind::Token,
+                };
+                if kind == StepKind::Token {
                     tokens += 1;
                     if jobs::answer_full(tokens, max) {
                         return true;
@@ -279,15 +310,20 @@ pub(super) fn run_agent_job(
                         sys::sleep_ms(quantum_ms);
                     }
                 }
-                stop()
+                stop(kind)
             };
             agent_ask(backends, ticket, &text, &mut response, from, &mut step)
         }
-        jobs::Kind::Act => agent_act(backends, &text, &mut response, &mut stop).into(),
+        jobs::Kind::Act => {
+            agent_act(backends, &text, &mut response, &mut || stop(StepKind::Step)).into()
+        }
         // Held by `lease::run` above, never decoded.
         jobs::Kind::Lease => Asked::Answer(Err(String::from("a lease has no answer"))),
     };
     backends.jobs = jobs;
+    if let Some(seen) = seen {
+        log_seen(ticket, seen);
+    }
     if outranked {
         println!("agent: job {ticket} gave way to a job of a higher class");
     }
