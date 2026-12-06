@@ -78,7 +78,7 @@ pub(crate) fn split(
                     return Err(Error::BadLace);
                 }
                 prev = size;
-                sizes.push(size as usize);
+                sizes.push(usize::try_from(size).map_err(|_| Error::BadLace)?);
             }
         }
         _ => {

@@ -137,8 +137,24 @@ pub(crate) fn float(b: &[u8]) -> Result<f64, Error> {
     }
 }
 
-/// Printable ASCII, not empty, not long: a codec id or a language.
+/// Without the zero bytes a tag editor may pad a string with (RFC 8794 13).
+fn trim_nul(b: &[u8]) -> &[u8] {
+    &b[..b.iter().rposition(|c| *c != 0).map_or(0, |i| i + 1)]
+}
+
+/// A Language: as `ascii`, but an empty one is the default, `eng`.
+pub(crate) fn language(b: &[u8]) -> Result<&str, Error> {
+    if trim_nul(b).is_empty() {
+        Ok("eng")
+    } else {
+        ascii(b)
+    }
+}
+
+/// Printable ASCII, not empty, not long: a codec id or a doctype. Trailing
+/// zero bytes are padding and are dropped.
 pub(crate) fn ascii(b: &[u8]) -> Result<&str, Error> {
+    let b = trim_nul(b);
     if b.is_empty() || b.len() > 64 || !b.iter().all(|c| (0x20..=0x7E).contains(c)) {
         return Err(Error::BadValue);
     }

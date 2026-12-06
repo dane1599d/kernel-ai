@@ -11,7 +11,8 @@
 //!
 //! Nothing is allocated from a size the file declares before it has been
 //! checked against the bytes that are there, the work is linear in the input
-//! ([`Demuxer::work`] counts it), nesting is by structure and never by
+//! (at most about three times its length; [`Demuxer::work`] counts it),
+//! nesting is by structure and never by
 //! recursion, and a hostile file is an [`Error`], never a panic. An unknown
 //! size is accepted for a Segment and a Cluster only.
 //!
@@ -74,7 +75,8 @@ pub enum Error {
     NoCues,
     /// More tracks, clusters, cues or frames than [`Limits`] allows.
     TooMany,
-    /// Compressed or encrypted frames, which WebM does not have.
+    /// Compressed or encrypted frames (ContentEncodings), which nothing here
+    /// undoes.
     Unsupported,
 }
 

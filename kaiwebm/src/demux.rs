@@ -195,8 +195,11 @@ impl<'a> Demuxer<'a> {
     pub fn cluster_count(&self) -> usize {
         self.spans.len()
     }
-    /// Element headers, lace bytes and frames handled so far: at most a small
-    /// multiple of the input's length, however hostile the input.
+    /// Element headers, lace bytes and frames handled so far: at most about
+    /// three times the input's length, however hostile the input. (A Xiph
+    /// block of 255 empty frames is 263 bytes and counts about 770; the
+    /// children of an unknown-size Cluster are looked at twice, once to find
+    /// its end and once to read them.)
     pub fn work(&self) -> u64 {
         self.work
     }
@@ -253,7 +256,8 @@ impl<'a> Demuxer<'a> {
     }
 
     /// The next frame, or `None` at the end. After an error there are no
-    /// more frames.
+    /// more frames, until [`Demuxer::seek`] or [`Demuxer::rewind`] starts
+    /// again.
     pub fn next_frame(&mut self) -> Result<Option<Frame<'a>>, Error> {
         match self.step() {
             Err(e) => {
@@ -374,11 +378,12 @@ impl<'a> Demuxer<'a> {
             .checked_add(rel as i64)
             .ok_or(Error::Overflow)?;
         let base = ticks.checked_mul(scale).ok_or(Error::Overflow)?;
-        let step = track
-            .default_duration_ns
-            .map(i64::try_from)
-            .transpose()
-            .map_err(|_| Error::Overflow)?;
+        // The default duration is converted only when a lace needs it to
+        // space its frames; a huge one does not trouble an unlaced block.
+        let step = match track.default_duration_ns {
+            Some(d) if lace.len() > 1 => Some(i64::try_from(d).map_err(|_| Error::Overflow)?),
+            _ => None,
+        };
         let own = match (lace.len(), duration) {
             (1, Some(d)) => Some(
                 d.checked_mul(self.info.timecode_scale)

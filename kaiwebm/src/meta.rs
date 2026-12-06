@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use crate::ebml::{Elem, Reader, ascii, float, id, uint};
+use crate::ebml::{Elem, Reader, ascii, float, id, language, uint};
 use crate::{Error, Limits};
 
 /// The Segment's Info.
@@ -50,7 +50,8 @@ pub enum TrackKind {
     Video,
     Audio,
     Subtitle,
-    Other(u8),
+    /// Any other TrackType, with its full value.
+    Other(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,8 +146,9 @@ fn parse_entry<'a>(data: &'a [u8], e: Elem, work: &mut u64) -> Result<Track<'a>,
             id::DEFAULT_DURATION => t.default_duration_ns = Some(uint(b)?),
             id::CODEC_DELAY => t.codec_delay_ns = Some(uint(b)?),
             id::SEEK_PRE_ROLL => t.seek_pre_roll_ns = Some(uint(b)?),
-            id::LANGUAGE => t.language = Some(ascii(b)?),
-            // Compression or encryption of the frames: not a WebM track.
+            id::LANGUAGE => t.language = Some(language(b)?),
+            // Compression or encryption of the frames (ContentEncodings):
+            // refused, since nothing here undoes either.
             id::CONTENT_ENCODINGS => return Err(Error::Unsupported),
             id::VIDEO => t.video = Some(parse_video(data, c, work)?),
             id::AUDIO => t.audio = Some(parse_audio(data, c, work)?),
@@ -160,12 +162,16 @@ fn parse_entry<'a>(data: &'a [u8], e: Elem, work: &mut u64) -> Result<Track<'a>,
         1 => TrackKind::Video,
         2 => TrackKind::Audio,
         0x11 => TrackKind::Subtitle,
-        n => TrackKind::Other(n as u8),
+        n => TrackKind::Other(n),
     };
-    match t.kind {
-        TrackKind::Video if t.video.is_none() => return Err(Error::BadTrack),
-        TrackKind::Audio if t.audio.is_none() => return Err(Error::BadTrack),
-        _ => {}
+    // The spec gives an audio track its defaults when it has no Audio; a
+    // video track has none for its size, so without a Video it has none.
+    if t.kind == TrackKind::Audio && t.audio.is_none() {
+        t.audio = Some(Audio {
+            sampling_frequency: 8000.0,
+            channels: 1,
+            bit_depth: None,
+        });
     }
     Ok(t)
 }
