@@ -79,7 +79,27 @@ pub(crate) struct MemoryBook {
     pub(crate) sent: Option<Sent>,
     /// A Settings change waiting for the card (`crate::memsettings`).
     pub(crate) card: Option<crate::memsettings::MemoryCard>,
+    /// The requests in which the model saw a memory since llm last took a
+    /// `new`, newest last, at most [`IN_VIEW_MAX`]: the first whose State
+    /// carried one, and every request after it, whose history held that one's
+    /// answer. The model may have repeated the words in them, so their console
+    /// log lines are masked once a `new` empties llm's conversation after a
+    /// memory changed (`crate::unlog`).
+    pub(crate) in_view: core::cell::RefCell<alloc::collections::VecDeque<u64>>,
+    /// A request's State carried a memory since llm's last `new`, so each
+    /// request's history may hold the model's answer to it: each joins
+    /// [`Self::in_view`]. The person's own `new` ends that, and keeps those
+    /// in it for the next memory change.
+    pub(crate) follows: core::cell::Cell<bool>,
+    /// The `new` that was to mask [`Self::in_view`] was refused, before the
+    /// request with this id; the host sends it again, and once llm takes it
+    /// those before that request are masked.
+    pub(crate) in_view_owed: core::cell::Cell<Option<u64>>,
 }
+
+/// Requests [`MemoryBook::in_view`] keeps: as many as the kernel's log book
+/// keeps lines, since an older one's lines have left it.
+pub(crate) const IN_VIEW_MAX: usize = 64;
 
 /// What a request sent the model besides its line.
 #[derive(Clone, Debug, Default)]
@@ -227,6 +247,7 @@ impl Shell {
     /// trash, so a memory forgotten before it is dropped after it too. Run on
     /// each pass of the shell as well as on each use of the store.
     pub fn sweep_memories(&mut self) {
+        self.settle_in_view();
         let now = self.host.now_ns();
         if let Some(at) = self.memory_book.swept_ns
             && now.saturating_sub(at) < SWEEP_EVERY_NS
@@ -497,15 +518,27 @@ impl Shell {
     /// run 41882026542 placed them). Data for the model only: consent never
     /// reads it.
     pub(crate) fn state_for(&mut self, request: &str) -> String {
+        self.settle_in_view();
         let state = self.state_line().unwrap_or_default();
-        let store = match self.memories() {
-            Ok(store) => store,
-            Err(_) => return state,
-        };
-        let kept = store.list(Who::User);
         let gap = if state.is_empty() { 0 } else { 2 };
         let room = llmproto::act::STATE_MAX_BYTES.saturating_sub(state.len() + gap);
-        let memories = kaimem::prompt::state(&kept, request, room);
+        let memories = match self.memories() {
+            Ok(store) => kaimem::prompt::state(&store.list(Who::User), request, room),
+            Err(_) => String::new(),
+        };
+        // Its one caller, `try_act`, asks for the State of the request whose
+        // id `ask_for_script` took last; the tests in `tests::unlog` fail if
+        // that changes.
+        let follows = &self.memory_book.follows;
+        follows.set(follows.get() || !memories.is_empty());
+        let mut in_view = self.memory_book.in_view.borrow_mut();
+        if follows.get() {
+            in_view.push_back(self.next_id.saturating_sub(1));
+            while in_view.len() > IN_VIEW_MAX {
+                in_view.pop_front();
+            }
+        }
+        drop(in_view);
         match (state.is_empty(), memories.is_empty()) {
             (_, true) => state,
             (true, false) => memories,

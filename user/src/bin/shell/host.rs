@@ -316,6 +316,10 @@ impl Host for System {
         took
     }
 
+    fn forget_owed(&self) -> bool {
+        self.forget_owed.is_owed()
+    }
+
     /// The kernel checks the proof: the menu's ONCE, or (badge 0) a rule node
     /// in this table that covers the call (P1 task 14).
     fn stop_process(&self, name: &str, proof: Proof) -> Result<u64, String> {
@@ -728,6 +732,12 @@ impl Host for System {
     /// The audit trail goes to the log, not the screen: the reply says what happened.
     fn audit(&self, text: &str) {
         logln!("{text}");
+    }
+
+    fn unlog(&self, request: u64, to_come: bool) {
+        for prefix in shellcore::unlog::prefixes(request) {
+            let _ = user::mask_log(&prefix, to_come);
+        }
     }
 
     fn sched_stats(&self, window_ms: u64) -> Result<Box<SchedStats>, kabi::Error> {

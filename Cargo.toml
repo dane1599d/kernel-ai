@@ -65,6 +65,7 @@ members = [
     "kaiaudio",
     "kaibundle",
     "kaical",
+    "kaicalc",
     "kaidoc",
     "kaifs",
     "kaigrants",
@@ -78,6 +79,7 @@ members = [
     "kaiprofile",
     "kainet",
     "kaituf",
+    "kaiwebm",
     "kaizip",
     "kernel",
     "linetable",
@@ -182,6 +184,7 @@ default-members = [
     "kaiaudio",
     "kaibundle",
     "kaical",
+    "kaicalc",
     "kaidoc",
     "kaifs",
     "kaigrants",
@@ -195,6 +198,7 @@ default-members = [
     "kaiprofile",
     "kainet",
     "kaituf",
+    "kaiwebm",
     "kaizip",
     "linetable",
     "livecore",
@@ -291,6 +295,10 @@ opt-level = 2
 
 # The damage test reads every byte value at every place of a few documents.
 [profile.dev.package.kaidoc]
+opt-level = 2
+
+# The work-bound tests run the full work ceiling in digit steps.
+[profile.dev.package.kaicalc]
 opt-level = 2
 
 # The TUF client: `pkg` and `updated` check a repository's metadata at boot, a
