@@ -309,19 +309,11 @@ impl Host for System {
         }
     }
 
+    /// `new`, owed to llm until it takes one (`shellcore::forgetowed`).
     fn forget(&self) -> Result<(), String> {
-        // `new` empties llm's conversation, so it fills its slots again.
-        warmth::cooled();
-        let mut reply = vec![0u8; 256];
-        let len = sys::call_route(llm(), b"new", &mut reply, MEMORY_CALL_MS)
-            .map_err(|error| alloc::format!("llm did not answer ({error:?})"))?;
-        // Lossy: the busy refusal names the app's first line, which the buffer
-        // can cut inside a character.
-        let text = String::from_utf8_lossy(&reply[..len.min(reply.len())]);
-        if text.starts_with("ok") {
-            return Ok(());
-        }
-        Err(String::from(text.strip_prefix("err ").unwrap_or(&text)))
+        let took = self.send_new();
+        self.forget_owed.sent(&took);
+        took
     }
 
     /// The kernel checks the proof: the menu's ONCE, or (badge 0) a rule node

@@ -273,6 +273,9 @@ pub struct Local {
     /// The tokens last written, or tried, to the act slot's `kai-kv 1` file,
     /// or restored from it; none before either.
     act_written: Option<usize>,
+    /// A `new` found an agent's answer in the script slot: the slot is zeroed
+    /// past its prompt once it no longer holds one (`Local::settle_script`).
+    script_owed: bool,
     last: Option<Speed>,
     /// The last prefill rate measured, tokens/s, for [`Clock::room_for`].
     prefill_rate: Option<f64>,
@@ -314,6 +317,7 @@ impl Local {
             apps: crate::apps::Apps::default(),
             history: History::new(),
             act_written: None,
+            script_owed: false,
             last: None,
             prefill_rate: None,
             bytes,

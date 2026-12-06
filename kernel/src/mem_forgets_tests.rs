@@ -5,17 +5,20 @@
 //! where the request it received held their word, never the word itself
 //! (`xtask/src/mock_llm/recall.rs`).
 //!
-//! 1. The person's line keeps memory 1, [`BIKE`]; [`PROBE`]'s request then
-//!    holds the word in its State and in history (the remember's turn).
+//! 1. The person's line keeps memory 1, [`BIKE`]. Its turn reaches llm
+//!    scrubbed, with no words (M2 part 1), so [`ECHO`]'s answer puts the word
+//!    in history, as a model repeating its State line would; [`PROBE`]'s
+//!    request then holds it in its State and in history.
 //! 2. `forget memory 1`: the next [`PROBE`] holds it nowhere.
-//! 3. [`BIKE`] and [`BOAT`] kept again; [`PROBE`] holds the word again.
+//! 3. [`BIKE`] and [`BOAT`] kept again, and [`ECHO`]: [`PROBE`] holds the word
+//!    in both again.
 //! 4. [`FORGET_ALL`], typed in the Terminal, asks on desktop's card; its
 //!    harness's `y` forgets both, and the next [`PROBE`] holds it nowhere.
 //!
-//! With the mock, llm runs no engine, so it restores nothing from a KV file or
-//! the spill region: the engine's half, the person's slots wiped at `new` and
-//! the act prefix's file holding no position of a request, is host-tested
-//! (`llmproto/src/local/forget.rs`).
+//! This is the server's half: what llm sends after `new`. With the mock, llm
+//! runs no engine, so the engine's half (each of the person's KV slots kept to
+//! its prefix and zeroed past it) is host-tested alone
+//! (`llmproto/src/local/forget.rs`, `infer/src/cache_tests.rs`).
 
 use crate::agent_desk_tests::{START, TERM_TITLE, click, wait};
 use crate::app_editor_files_tests::shell;
@@ -28,6 +31,9 @@ const CASE: &str = "mem-forgets";
 /// The mock's probe (`mock_llm::recall::PROBE`); both memories hold its
 /// watched word, "Zephyrine".
 const PROBE: &str = "what is my bike called";
+/// The mock's echo (`mock_llm::recall::ECHO`), answered with the word.
+const ECHO: &str = "tell me about my bike";
+const ECHOED: &str = "ok Your bike is called";
 const BIKE: &str = "remember that my bike is called Zephyrine";
 const BOAT: &str = "remember that my boat is called Zephyrine";
 const FORGET_ALL: &str = "forget all my memories";
@@ -46,7 +52,7 @@ const MAX_YES: usize = 5;
 const CARD_MS: u64 = 60_000;
 const POLL_MS: u64 = 250;
 
-/// The shell's answer to `line`, which must start with `want`; never the word.
+/// The shell's answer to `line`, which must start with `want`.
 fn expect(line: &str, want: &str) -> Result<String, &'static str> {
     let reply = shell(line)?;
     log!("{CASE}: {line:?} answered {:?}", reply.trim_end());
@@ -99,6 +105,7 @@ pub fn check() -> Result<(), &'static str> {
         claim::showing() && ask_box::alive() && !process::named("term").is_empty()
     })?;
     expect(BIKE, "ok Kai will remember that (memory 1)")?;
+    expect(ECHO, ECHOED)?;
     probe(SEEN)?;
     log!("{CASE}: a kept memory's word reached the model in the State line and history");
     expect("forget memory 1", "ok Memory 1 forgotten")?;
@@ -107,6 +114,7 @@ pub fn check() -> Result<(), &'static str> {
 
     expect(BIKE, "ok Kai will remember that (memory ")?;
     expect(BOAT, "ok Kai will remember that (memory ")?;
+    expect(ECHO, ECHOED)?;
     probe(SEEN)?;
     // term opens its window with its first call.
     threads::sleep_ms(3_000);

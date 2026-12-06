@@ -51,12 +51,32 @@ impl KvCache {
         self.len = 0;
     }
 
-    /// Forgets every position and zeroes every key and value, so a forgotten
-    /// state's numbers are gone from memory too.
-    pub fn wipe(&mut self) {
-        self.keys.fill(0);
-        self.values.fill(0);
-        self.len = 0;
+    /// Forgets the positions from `pos` on and zeroes their keys and values in
+    /// every layer, to the cache's end: a forgotten state's numbers are gone
+    /// from memory too, whatever length it had.
+    pub fn zero_from(&mut self, pos: usize) {
+        for layer in 0..self.shape().0 {
+            let tail = self.tail(layer, pos);
+            self.keys[tail.clone()].fill(0);
+            self.values[tail].fill(0);
+        }
+        self.len = self.len.min(pos);
+    }
+
+    /// Whether every key and value from position `pos` on is zero, in every
+    /// layer.
+    pub fn zero_past(&self, pos: usize) -> bool {
+        let zero = |half: &[u16]| half.iter().all(|&x| x == 0);
+        (0..self.shape().0).all(|layer| {
+            let tail = self.tail(layer, pos);
+            zero(&self.keys[tail.clone()]) && zero(&self.values[tail])
+        })
+    }
+
+    /// `layer`'s entries from position `pos` (at most the capacity) to its end.
+    fn tail(&self, layer: usize, pos: usize) -> core::ops::Range<usize> {
+        let start = (layer * self.capacity + pos.min(self.capacity)) * self.kv_dim;
+        start..(layer + 1) * self.capacity * self.kv_dim
     }
 
     /// Forgets the positions from `len` on and keeps those before it: the keys and

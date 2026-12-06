@@ -7,16 +7,21 @@ use super::{Local, SLOTS};
 use llmproto::local;
 
 impl Local {
-    /// Forgets the conversation and wipes the act slot, and the script slot
-    /// when `script` (no agent's answer waits there, kept nowhere else), their
-    /// keys, values and tokens zeroed. The act prefix comes back from its file
-    /// at once, which holds no turn; the script prompt comes back as at boot,
-    /// at the idle turn `llm.rs` gives a cold slot.
+    /// Forgets the conversation, its turns zeroed, and keeps the act slot's
+    /// prefix alone, every key, value and token after it zeroed; the script
+    /// slot too when `script`, else once no agent's answer waits there
+    /// ([`Local::settle_script`]).
     pub fn forget(&mut self, script: bool) {
         self.history.clear();
-        let both = [SLOTS.act, SLOTS.script];
-        local::forget::wipe(&mut self.engine, &both[..1 + usize::from(script)]);
-        self.act_written = None;
-        self.restore_slot(SLOTS.act);
+        local::forget::forget(&mut self.engine, &self.grammar, SLOTS, script);
+        self.script_owed = !script;
+    }
+
+    /// The script slot zeroed past its prompt, if a `new` left it to an
+    /// agent's answer that no longer waits there (`kept::slot_held`).
+    pub fn settle_script(&mut self) {
+        if core::mem::take(&mut self.script_owed) {
+            local::forget::forget_script(&mut self.engine, SLOTS.script);
+        }
     }
 }

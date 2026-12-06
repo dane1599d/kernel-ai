@@ -92,9 +92,16 @@ impl History {
         self.turns.iter().map(|(_, cost)| cost).sum()
     }
 
-    /// `new`: forget everything.
+    /// `new`: forget everything, each turn's text zeroed as it goes.
     pub fn clear(&mut self) {
-        self.turns.clear();
+        for (turn, _) in self.turns.drain(..) {
+            for text in [turn.line, turn.call, turn.result] {
+                let mut bytes = text.into_bytes();
+                bytes.fill(0);
+                // Kept from being dropped as a store to memory about to be freed.
+                core::hint::black_box(&bytes);
+            }
+        }
     }
 
     /// Keeps `turn`, which takes `cost` tokens, within `budget`: while it would

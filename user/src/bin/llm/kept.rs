@@ -339,7 +339,11 @@ pub(super) fn slot_held(backends: &mut Backends) -> (bool, bool) {
     if let Some(Ok(local)) = &mut backends.local {
         tidying = tidy(local);
     }
-    (script_held(backends), tidying)
+    let held = script_held(backends);
+    if let (false, Some(Ok(local))) = (held, &mut backends.local) {
+        local.settle_script();
+    }
+    (held, tidying)
 }
 
 /// Whether the script slot holds an agent's answer kept nowhere else. With

@@ -99,6 +99,8 @@ struct System {
     /// of it given back to `desktop` to keep: run after the line, before
     /// anything newer ([`waiting::run_held`]).
     held: core::cell::RefCell<waiting::HeldRequests>,
+    /// A `new` llm did not take after a memory was forgotten (M2).
+    forget_owed: shellcore::forgetowed::ForgetOwed,
 }
 
 /// How often an appearance `desktop` did not take is offered again.
@@ -454,6 +456,21 @@ fn ask_supervisor_up_to(request: &str, cap: usize) -> Result<String, String> {
 }
 
 impl System {
+    /// `new` to llm: its conversation goes, and its slots keep their prefixes.
+    fn send_new(&self) -> Result<(), String> {
+        warmth::cooled();
+        let mut reply = vec![0u8; 256];
+        let len = sys::call_route(llm(), b"new", &mut reply, MEMORY_CALL_MS)
+            .map_err(|error| alloc::format!("llm did not answer ({error:?})"))?;
+        // Lossy: the busy refusal names the app's first line, which the buffer
+        // can cut inside a character.
+        let text = String::from_utf8_lossy(&reply[..len.min(reply.len())]);
+        if text.starts_with("ok") {
+            return Ok(());
+        }
+        Err(String::from(text.strip_prefix("err ").unwrap_or(&text)))
+    }
+
     /// One `act` request to llm. With a `poll`, the kernel holds the call
     /// while `poll` looks at what the apps ask ([`waiting::call_serving`]);
     /// without, the shell waits in it.
@@ -463,6 +480,8 @@ impl System {
         poll: Option<&mut dyn FnMut()>,
     ) -> Result<Call, ActError> {
         let unavailable = |why: &str| ActError::Unavailable(alloc::format!("llm service: {why}"));
+        // The conversation goes with the request: a forget's `new` comes first.
+        (self.forget_owed.settle(|| self.send_new())).map_err(|why| unavailable(&why))?;
         let mut reply = vec![0u8; kabi::MAX_MESSAGE];
         let request = request.encode();
         let len = match poll {
@@ -558,6 +577,7 @@ fn main() -> i32 {
             desktop_looked_ns: core::cell::Cell::new(0),
             desktop_started: core::cell::Cell::new(false),
             held: core::cell::RefCell::default(),
+            forget_owed: shellcore::forgetowed::ForgetOwed::new(),
         })
     };
     let mut shell = Shell::new(system.clone(), DEFAULT_CONFIG);
