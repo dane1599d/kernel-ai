@@ -253,6 +253,7 @@ const PERMS: &[(&str, &str)] = &[
     ("file_move", "files.write"),
     ("fs_list", "files.read"),
     ("fs_find", "files.read"),
+    ("search_files", "files.read"),
     ("fs_read", "files.read"),
     ("fs_history", "files.read"),
     ("fs_changes", "files.read"),

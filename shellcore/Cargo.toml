@@ -11,6 +11,9 @@ agentid = { path = "../agentid" }
 kaiagent = { path = "../kaiagent" }
 goalcore = { path = "../goalcore" }
 kaimem = { path = "../kaimem" }
+# `search_files` (S4): the `search 1` text and `since`.
+searchcore = { path = "../searchcore" }
+semindex = { path = "../semindex" }
 agentabi = { path = "../agentabi" }
 appabi = { path = "../appabi" }
 bootslot = { path = "../bootslot" }

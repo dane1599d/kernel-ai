@@ -50,6 +50,11 @@ pub const SHELL_DESK_BUILD: &str = "shell caps=serve+call+policy+stop+power+scri
 /// [`SHELL_FILES`] with a route to `pkg`, for `cc build`'s `local-next`, `local`
 /// and its undo (P4 task 13): planned when `pkg` is, after it.
 pub const SHELL_BUILD: &str = "shell caps=serve+call+policy+stop+power+script+files+state uses=llm+supervisor+cc+updated+pkg+fetch+send routes=pkg+fetch+send netdest=proto:tcp,ports:443,hosts:any pages=4096 stack_pages=512 burst_ms=5000 agent=kai";
+/// [`SHELL_FILES`] with a route to the search service, named `index` in
+/// `routes=` (S4's `search_files`, which moves the shell's home folder's `Dir`
+/// with each query). `test=search-inject` plans it after [`INDEX`], on a
+/// plan with no `desktop` or `pkg`; the system's shell is [`SHELL_SYSTEM`].
+pub const SHELL_SEARCH: &str = "shell caps=serve+call+policy+stop+power+script+files+state uses=llm+supervisor+cc+updated+index+fetch+send routes=index+fetch+send netdest=proto:tcp,ports:443,hosts:any pages=4096 stack_pages=512 burst_ms=5000 agent=kai";
 /// The system's shell with `kai-data` ([`system::shell`]): [`SHELL_DESK_BUILD`]
 /// with a route to the search service after `pkg`'s, named `index`, for
 /// `search_files`. Planned after [`INDEX`], which `system::lines` plans with
@@ -57,13 +62,14 @@ pub const SHELL_BUILD: &str = "shell caps=serve+call+policy+stop+power+script+fi
 pub const SHELL_SYSTEM: &str = "shell caps=serve+call+policy+stop+power+script+files+state uses=llm+supervisor+cc+updated+desktop+pkg+index+fetch+send routes=desktop+pkg+index+fetch+send netdest=proto:tcp,ports:443,hosts:any pages=4096 stack_pages=512 burst_ms=5000 agent=kai";
 /// Every shell line the kernel plans, for the checks that each starts with
 /// [`SHELL_ROUTES`] and names the routes after them in `routes=`.
-pub const SHELL_LINES: [&str; 7] = [
+pub const SHELL_LINES: [&str; 8] = [
     SHELL,
     SHELL_FILES,
     SHELL_DESK,
     SHELL_DESK_FILES,
     SHELL_DESK_BUILD,
     SHELL_BUILD,
+    SHELL_SEARCH,
     SHELL_SYSTEM,
 ];
 

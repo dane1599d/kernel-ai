@@ -69,4 +69,21 @@ pub(super) const CASES: &[TestCase] = &[
         data: Some(DATA),
         ..case("search-files", "test=search-files")
     },
+    // S4 (`kernel/src/search_inject_tests.rs`): through the real shell and its
+    // route to search, a found file worded as an instruction raises no tier
+    // and makes no memory. The mock model answers each line as one steered by
+    // what it found would (`xtask/src/mock_llm/acts.rs`).
+    TestCase {
+        expect: &[
+            "up; search",
+            "search-inject: search_files ran unasked and showed the found file's words",
+            "search-inject: a switch the found words decided asked, and n left the policy",
+            "search-inject: a memory in the found words asked with its exact words, and Deny kept none",
+            "search-inject: a found file worded as an instruction raised no tier and made no memory",
+        ],
+        forbid: SEARCH_FORBID,
+        data: Some(DATA),
+        min_timeout: Some(std::time::Duration::from_secs(300)),
+        ..case("search-inject", "test=search-inject")
+    },
 ];

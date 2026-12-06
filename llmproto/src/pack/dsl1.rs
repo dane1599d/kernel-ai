@@ -74,8 +74,16 @@ pub(super) const HEAD_DOCS: &[(&str, &str)] = &[
     ("fs_trash", "restore brings it back"),
 ];
 
-/// Groups after `## system`, by the rows' owner, each under its own header.
-const GROUPS: &[(&str, &str)] = &[("fs", "files (paths under /home/user)")];
+/// Groups after `## system`, by the rows' owners, each under its own header:
+/// `search_files` (owned by `index`, S4) sits with the file rows it finds.
+const GROUPS: &[(&[&str], &str)] = &[(&["fs", "index"], "files (paths under /home/user)")];
+
+/// Whether `row` is owned by one of `owners`.
+fn owned(row: &Action, owners: &[&'static str]) -> bool {
+    owners
+        .iter()
+        .any(|owner| row.owner == agentabi::Owner::Service(owner))
+}
 
 fn doc(row: &Action) -> &'static str {
     BRIEF
@@ -236,12 +244,7 @@ pub const INDEX_HEADING: &str = "## index (call one to see its arguments)\n";
 pub(super) fn header(rows: &[&Action]) -> Option<&'static str> {
     GROUPS
         .iter()
-        .find(|(owner, _)| {
-            !rows.is_empty()
-                && rows
-                    .iter()
-                    .all(|row| row.owner == agentabi::Owner::Service(owner))
-        })
+        .find(|(owners, _)| !rows.is_empty() && rows.iter().all(|row| owned(row, owners)))
         .map(|(_, header)| *header)
 }
 
@@ -264,22 +267,14 @@ pub(super) fn render(rows: &[&Action]) -> String {
         .copied()
         .filter(|row| super::indexed(row.name).is_none())
         .collect();
-    let grouped = |row: &&&Action| {
-        GROUPS
-            .iter()
-            .any(|(owner, _)| row.owner == agentabi::Owner::Service(owner))
-    };
+    let grouped = |row: &&&Action| GROUPS.iter().any(|(owners, _)| owned(row, owners));
     let system: Vec<&Action> = shown.iter().filter(|r| !grouped(r)).copied().collect();
     for line in row_lines(&system) {
         out.push_str(&line);
         out.push('\n');
     }
-    for (owner, header) in GROUPS {
-        let group: Vec<&Action> = shown
-            .iter()
-            .filter(|r| r.owner == agentabi::Owner::Service(owner))
-            .copied()
-            .collect();
+    for (owners, header) in GROUPS {
+        let group: Vec<&Action> = shown.iter().filter(|r| owned(r, owners)).copied().collect();
         if group.is_empty() {
             continue;
         }

@@ -516,7 +516,7 @@ pub const RULES_REMOVE: Action = Action {
 pub const TYPED_ONLY: [Action; 2] = [RULES, RULES_REMOVE];
 
 /// Every OS row.
-pub const ROWS: [Action; 65] = [
+pub const ROWS: [Action; 66] = [
     CPUS,
     MEMORY,
     UPTIME_MS,
@@ -539,6 +539,7 @@ pub const ROWS: [Action; 65] = [
     PKG_SEARCH,
     crate::FS_LIST,
     crate::FS_FIND,
+    crate::SEARCH_FILES,
     crate::FS_READ,
     crate::FS_HISTORY,
     crate::FS_CHANGES,
