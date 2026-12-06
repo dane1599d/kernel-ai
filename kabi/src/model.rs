@@ -388,12 +388,25 @@ pub fn latency_agents(cmdline: &str) -> usize {
         .map_or(0, |n| n.min(LATENCY_MAX_AGENTS))
 }
 
+/// The most tokens each of `test=latency`'s agents asks for (S13-1's rig):
+/// `latency.agent_max=N` on the command line, a whole number above 0, passed
+/// as the ask's `max=` so its answers finish within a typed run and are
+/// counted; none without it (each ask then has the agents' own cap).
+pub fn latency_agent_max(cmdline: &str) -> Option<u32> {
+    cmdline
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("latency.agent_max=")?.parse::<u32>().ok())
+        .filter(|&n| n > 0)
+}
+
 /// The test words a boot's command line hands `llm`, as `llm.<name>=<n>`:
 /// `cold_ms` (`desk-warming`: llm says it is not warm for that long),
 /// `agent_quantum_ms` (`agent-preempt`: each token of an agent's answer waits that
-/// long) and `agent_pool_mib` (`agent-spill`: the RAM pool for agents' answers
-/// that give way, 0 to send them to the spill region).
-pub const LLM_TEST_WORDS: [&str; 3] = ["cold_ms", "agent_quantum_ms", "agent_pool_mib"];
+/// long), `agent_pool_mib` (`agent-spill`: the RAM pool for agents' answers
+/// that give way, 0 to send them to the spill region) and `hold_log` (`latency`:
+/// 1 logs each call that follows the person's answer with its gap, for S13-1's
+/// hold).
+pub const LLM_TEST_WORDS: [&str; 4] = ["cold_ms", "agent_quantum_ms", "agent_pool_mib", "hold_log"];
 
 /// What `llm` is given of `cmdline`'s [`LLM_TEST_WORDS`], each name and its
 /// milliseconds: none unless `test_boot`, so a person's boot command line can
@@ -421,18 +434,19 @@ pub fn llm_test_words(cmdline: &str, test_boot: bool) -> Vec<(&'static str, u64)
 mod tests {
     #[test]
     fn llm_test_words_are_a_test_boots_alone() {
-        let line =
-            "test=agent-spill llm.agent_quantum_ms=1000 llm.cold_ms=20000 llm.agent_pool_mib=0";
+        let line = "test=agent-spill llm.agent_quantum_ms=1000 llm.cold_ms=20000 llm.agent_pool_mib=0 llm.hold_log=1";
         assert_eq!(
             super::llm_test_words(line, true),
             [
                 ("cold_ms", 20_000),
                 ("agent_quantum_ms", 1_000),
-                ("agent_pool_mib", 0)
+                ("agent_pool_mib", 0),
+                ("hold_log", 1)
             ]
         );
         // A person's boot: the same words do nothing.
-        let plain = "llm.agent_quantum_ms=1000 llm.cold_ms=20000 llm.agent_pool_mib=0";
+        let plain =
+            "llm.agent_quantum_ms=1000 llm.cold_ms=20000 llm.agent_pool_mib=0 llm.hold_log=1";
         assert!(super::llm_test_words(plain, false).is_empty());
         for odd in [
             "llm.agent_quantum_ms=",
@@ -580,6 +594,25 @@ mod tests {
             "agents=2",
         ] {
             assert_eq!(latency_agents(odd), 0, "{odd}");
+        }
+    }
+
+    #[test]
+    fn latency_agent_max_is_one_whole_number_above_zero() {
+        use super::latency_agent_max;
+        assert_eq!(latency_agent_max("test=latency latency.agents=2"), None);
+        assert_eq!(
+            latency_agent_max("test=latency latency.agents=2 latency.agent_max=32"),
+            Some(32)
+        );
+        for odd in [
+            "latency.agent_max=",
+            "latency.agent_max=0",
+            "latency.agent_max=-1",
+            "latency.agent_max=lots",
+            "latency.agents_max=32",
+        ] {
+            assert_eq!(latency_agent_max(odd), None, "{odd}");
         }
     }
 

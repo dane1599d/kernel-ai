@@ -20,6 +20,7 @@
 // `script` is the parent's function and, by its import, `llmproto::script`.
 use super::{Backends, MAX_ERROR_CHARS, handle, local, recv, script};
 use agentsched::Now;
+use agentsched::jobs::stepwait::{Seen, StepClock, StepKind};
 use agentsched::jobs::{self, Caller, Check, Gate, Jobs};
 use alloc::format;
 use alloc::string::String;
@@ -92,21 +93,79 @@ const AGENT_SCRIPT_TOKENS: u32 = 1024;
 /// prefill block about 350 ms), so it looks after every one, and the person
 /// waits for the quantum in flight. A look waits 1 ms for a request.
 const AGENT_POLL_NS: u64 = 50_000_000;
-/// How long agents' jobs wait after the person's last request (S13-1): the
-/// shell's calls that follow one (its script stage, its history) come within
-/// it, so they never wait for an agent's quantum or a slot's move.
-const HOLD_NS: u64 = 1_000_000_000;
-/// When the person's last request came or was answered, in ns of llm's clock.
+/// When the person's last request came or was answered, in ns of llm's clock:
+/// agents' jobs hold off for [`jobs::hold::HOLD_NS`] from it (S13-1).
 static PERSON_NS: AtomicU64 = AtomicU64::new(0);
+/// When the person's last request was answered, 0 before the first: the start
+/// of the gap [`person_came`] logs.
+static ANSWERED_NS: AtomicU64 = AtomicU64::new(0);
 /// Whether the request being served is the person's.
 static SERVING: AtomicBool = AtomicBool::new(false);
+/// Whether [`person_came`] logs follow-ups' gaps: a test boot's `hold_log=1`
+/// (`xtask latency`), never a person's boot.
+static HOLD_LOG: AtomicBool = AtomicBool::new(false);
+
+/// Turns [`person_came`]'s gap lines on, from llm's arguments.
+pub(super) fn log_holds(on: bool) {
+    HOLD_LOG.store(on, Ordering::Relaxed);
+}
+/// The longest gap [`person_came`] logs: past it, the call is the person's
+/// next request, typed, not the shell following up on the last one.
+const FOLLOW_UP_LOG_NS: u64 = 3_000_000_000;
+/// The commands whose name [`person_came`]'s line may carry: llm's own
+/// words, never a word of what the person typed.
+const COMMANDS: [&str; 14] = [
+    "act",
+    "app",
+    "app-start",
+    "app-stop",
+    "app-take",
+    "ask",
+    "explain",
+    "model",
+    "program",
+    "query",
+    "remember",
+    "script",
+    "tune",
+    "warm-lang",
+];
 
 /// A request that is not an agent's came: agents' jobs hold off for
-/// [`HOLD_NS`]. `warm`, `health` and `status` (the panel's, Monitor's and `maint`'s polls) do not count.
+/// [`jobs::hold::HOLD_NS`]. `warm`, `health` and `status` (the panel's, Monitor's and `maint`'s polls) do not count.
+/// With [`HOLD_LOG`] on, one that comes within [`FOLLOW_UP_LOG_NS`] of the
+/// person's last answer is logged with the gap, so a run shows how long the
+/// hold must be: in the log only (serial and `:log`), never on the screen.
 pub(super) fn person_came(command: Option<&str>) {
     if !matches!(command, Some("warm" | "health" | "status")) {
-        PERSON_NS.store(sys::time_ns(), Ordering::Relaxed);
+        let now = sys::time_ns();
+        let answered = ANSWERED_NS.load(Ordering::Relaxed);
+        let gap = now.saturating_sub(answered);
+        if HOLD_LOG.load(Ordering::Relaxed) && answered != 0 && gap < FOLLOW_UP_LOG_NS {
+            let name = command
+                .filter(|c| COMMANDS.contains(c))
+                .unwrap_or("another call");
+            user::logln!(
+                "hold: {name} came {} ms after the person's last answer",
+                gap / 1_000_000
+            );
+        }
+        PERSON_NS.store(now, Ordering::Relaxed);
         SERVING.store(true, Ordering::Relaxed);
+    }
+}
+
+/// With [`HOLD_LOG`] on, where a request that stopped job `ticket` waited:
+/// the step it was seen at the end of, and when the job had last looked and
+/// found none (S13-1). Kinds and times only, in the log alone.
+fn log_seen(ticket: u64, seen: Seen) {
+    if HOLD_LOG.load(Ordering::Relaxed) {
+        user::logln!(
+            "hold: a request stopped job {ticket} after a {} of {} ms; the job looked last {} ms before",
+            seen.kind.words(),
+            seen.step_ns / 1_000_000,
+            seen.since_look_ns / 1_000_000
+        );
     }
 }
 
@@ -114,7 +173,9 @@ pub(super) fn person_came(command: Option<&str>) {
 /// the hold runs from now.
 pub(super) fn turned() {
     if SERVING.swap(false, Ordering::Relaxed) {
-        PERSON_NS.store(sys::time_ns(), Ordering::Relaxed);
+        let now = sys::time_ns();
+        PERSON_NS.store(now, Ordering::Relaxed);
+        ANSWERED_NS.store(now, Ordering::Relaxed);
     }
 }
 
@@ -133,8 +194,9 @@ pub(super) fn run_agent_job(
     cold: &mut bool,
     stale: &mut bool,
 ) -> Option<usize> {
-    let since = sys::time_ns().saturating_sub(PERSON_NS.load(Ordering::Relaxed));
-    if since < HOLD_NS && backends.jobs.waiting() {
+    let person = PERSON_NS.load(Ordering::Relaxed);
+    if !jobs::hold::may_run(sys::time_ns(), person, jobs::hold::HOLD_NS) && backends.jobs.waiting()
+    {
         return None;
     }
     let (ticket, job) = backends.jobs.next_job(now())?;
@@ -188,8 +250,13 @@ pub(super) fn run_agent_job(
     let mut timed_out = false;
     // A job of a higher class came: it runs next, and this run gives way.
     let mut outranked = false;
-    let mut stop = || {
-        match gate.check(sys::time_ns()) {
+    // The step in flight when a request was seen: what it waited for.
+    let mut clock = StepClock::new(sys::time_ns());
+    let mut seen = None;
+    let mut stop = |kind: StepKind| {
+        let now = sys::time_ns();
+        clock.ended(now, kind);
+        match gate.check(now) {
             Check::Cut => {
                 timed_out = true;
                 return true;
@@ -204,6 +271,10 @@ pub(super) fn run_agent_job(
                 };
                 job_poll(request, caller, &mut came, &mut jobs, &mut running, 1);
                 outranked |= came.is_none() && jobs.outranked(ticket);
+                match came {
+                    Some(_) => seen = Some(clock.seen(now)),
+                    None => clock.looked(now),
+                }
             }
             _ => {}
         }
@@ -215,7 +286,9 @@ pub(super) fn run_agent_job(
         local.forget_used();
     }
     let answer = match kind {
-        jobs::Kind::Script => agent_script(backends, &text, &mut response, &mut stop).into(),
+        jobs::Kind::Script => {
+            agent_script(backends, &text, &mut response, &mut || stop(StepKind::Step)).into()
+        }
         jobs::Kind::Ask => {
             // An ask that named its most tokens (`max=`, a packaged agent's,
             // row P3) ends there, as one the model cut off: never a stop that
@@ -223,7 +296,12 @@ pub(super) fn run_agent_job(
             let mut tokens = from.as_ref().map_or(0, |partway| partway.made());
             // A test boot's slower answer: each token waits, the prompt does not.
             let mut step = |step: &Step| {
-                if matches!(step, Step::Token(_)) {
+                let kind = match step {
+                    Step::Cached(_) => StepKind::Cache,
+                    Step::Prompt => StepKind::Prompt,
+                    Step::Token(_) => StepKind::Token,
+                };
+                if kind == StepKind::Token {
                     tokens += 1;
                     if jobs::answer_full(tokens, max) {
                         return true;
@@ -232,15 +310,20 @@ pub(super) fn run_agent_job(
                         sys::sleep_ms(quantum_ms);
                     }
                 }
-                stop()
+                stop(kind)
             };
             agent_ask(backends, ticket, &text, &mut response, from, &mut step)
         }
-        jobs::Kind::Act => agent_act(backends, &text, &mut response, &mut stop).into(),
+        jobs::Kind::Act => {
+            agent_act(backends, &text, &mut response, &mut || stop(StepKind::Step)).into()
+        }
         // Held by `lease::run` above, never decoded.
         jobs::Kind::Lease => Asked::Answer(Err(String::from("a lease has no answer"))),
     };
     backends.jobs = jobs;
+    if let Some(seen) = seen {
+        log_seen(ticket, seen);
+    }
     if outranked {
         println!("agent: job {ticket} gave way to a job of a higher class");
     }

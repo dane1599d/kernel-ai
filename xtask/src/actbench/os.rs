@@ -201,6 +201,7 @@ fn run_tasks(
             &request,
             &History::new(),
             Slots::ONE,
+            |engine, slot| engine.use_slot(slot),
             |_| true,
             |step| {
                 match step {

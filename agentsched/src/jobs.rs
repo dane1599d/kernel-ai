@@ -46,10 +46,12 @@ use alloc::format;
 use alloc::string::String;
 
 mod gate;
+pub mod hold;
 mod kept;
 mod lease;
 mod packaged;
 mod quota;
+pub mod stepwait;
 pub use gate::{Check, Gate};
 pub use kept::{KEEP_MS, KEPT_MS, Park, TURN_MS};
 pub use lease::{LEASE_UNUSED_MS, lease_tokens};

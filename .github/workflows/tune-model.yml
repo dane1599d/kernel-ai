@@ -16,7 +16,10 @@ name: tune with the real model
 # against the runner's own memory read rate and products. Mode `latency-agents`
 # is S13-1's foreground half (ADR 0013): S02-2's latency alone, then again with
 # two background agents decoding (`--agents 2`), both medians in the summary;
-# the bar is requests 2-5's done within 10% of the run alone.
+# the bar is requests 2-5's done within 10% of the run alone. Each agent's
+# answer is capped at 32 tokens (`--agent-max 32`) so answers finish within the
+# run, and the summary shows their tokens per idle second and llm's `hold:`
+# lines (the gap from the person's answer to the shell's next call).
 on:
   workflow_dispatch:
     inputs:
@@ -121,7 +124,7 @@ jobs:
         run: |
           set -o pipefail
           cargo xtask latency --local "${{ inputs.model }}" --store "$RUNNER_TEMP/models" --accel kvm 2>&1 | tee alone.txt
-          cargo xtask latency --local "${{ inputs.model }}" --store "$RUNNER_TEMP/models" --accel kvm --agents 2 2>&1 | tee agents.txt
+          cargo xtask latency --local "${{ inputs.model }}" --store "$RUNNER_TEMP/models" --accel kvm --agents 2 --agent-max 32 2>&1 | tee agents.txt
           cat alone.txt agents.txt > transcript.txt
           {
             echo "S13-1, ${{ inputs.model }}, commit $GITHUB_SHA, $(nproc) CPUs. Bar: done within 10% of alone."
@@ -132,7 +135,7 @@ jobs:
             echo '```'
             echo "With two agents decoding:"
             echo '```'
-            grep -E 'latency: |\[llm\] agent: ' agents.txt
+            grep -E 'latency: |\[llm\] (agent|hold): ' agents.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Convert the screendump
