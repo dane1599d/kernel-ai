@@ -1799,6 +1799,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaicalc"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaidoc"
 version = "0.1.0-dev"
 
@@ -1913,6 +1917,10 @@ name = "kaiprofile"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaiscsi"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaituf"
 version = "0.0.0"
 dependencies = [
@@ -1924,6 +1932,10 @@ dependencies = [
 
 [[package]]
 name = "kaivtt"
+version = "0.1.0-dev"
+
+[[package]]
+name = "kaiwebm"
 version = "0.1.0-dev"
 
 [[package]]

@@ -114,8 +114,8 @@ pub fn plan_line() -> String {
         }
     }
     // A test boot's `llm.cold_ms=N` (founder test 2's `desk-warming` case),
-    // `llm.agent_quantum_ms=N` (`agent-preempt`) and `llm.agent_pool_mib=N`
-    // (`agent-spill`); a person's boot passes none (`kabi::model::llm_test_words`).
+    // `llm.agent_quantum_ms=N` (`agent-preempt`), `llm.agent_pool_mib=N`
+    // (`agent-spill`) and `llm.hold_log=1` (`latency`); a person's boot passes none (`kabi::model::llm_test_words`).
     for (name, ms) in kabi::model::llm_test_words(crate::cmdline(), crate::test_boot()) {
         let word = format!(" {name}={ms}");
         if passed.len() + word.len() + RESTART_ROOM <= kabi::MAX_ARGS {
