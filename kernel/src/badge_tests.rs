@@ -121,6 +121,13 @@ pub fn check() -> Result<(), &'static str> {
             "agent-badge: an agent's badge gave the person's commands",
         )?;
     }
+    // The refused commands changed nothing: index is still over its quota.
+    refused(
+        INDEX,
+        "agent-start ask hi",
+        OVER_INDEX,
+        "agent-badge: a refused command lifted index's quota",
+    )?;
     person("quota-set index none")?;
     log!(
         "agent-badge: a request is counted under the badge its route carries, whatever its text names, and an agent's badge is not the person's"
