@@ -1,13 +1,13 @@
 //! The file: header, then blocks split on empty lines. Line ends are made LF
 //! and NUL is made U+FFFD first, as the spec's preprocessing has it; a block
-//! is read as a region, a style, or a cue, else dropped.
+//! is read as a region, a style, or a cue, else dropped. Lines are read by a
+//! byte position, so nothing is built per line.
 
 use crate::settings;
-use crate::text;
+use crate::text::{self, Fail};
 use crate::time::timing;
 use crate::{Cue, Error, Limits, Track};
 use alloc::string::String;
-use alloc::vec::Vec;
 
 /// The deepest nesting whatever `Limits` says.
 const MAX_DEPTH: usize = 256;
@@ -31,59 +31,36 @@ fn normalize(text: &str) -> String {
     out
 }
 
-struct Lines<'a> {
-    text: &'a str,
-    /// Start and end byte of each line.
-    at: Vec<(usize, usize)>,
-}
+struct Src<'a>(&'a str);
 
-impl<'a> Lines<'a> {
-    fn new(text: &'a str) -> Lines<'a> {
-        let mut at = Vec::new();
-        let mut start = 0;
-        for (i, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                at.push((start, i));
-                start = i + 1;
+impl<'a> Src<'a> {
+    /// The line at `pos`, and where the next starts.
+    fn line(&self, pos: usize) -> (&'a str, usize) {
+        let rest = &self.0[pos..];
+        match rest.find('\n') {
+            Some(i) => (&rest[..i], pos + i + 1),
+            None => (rest, self.0.len()),
+        }
+    }
+
+    fn done(&self, pos: usize) -> bool {
+        pos >= self.0.len()
+    }
+
+    /// Past the lines from `pos` up to an empty line or one with `-->`, which
+    /// is left for the next block. Returns where the lines end (the last one's
+    /// last byte) and where the next block starts.
+    fn block(&self, mut pos: usize) -> (usize, usize) {
+        let mut end = pos;
+        while !self.done(pos) {
+            let (l, next) = self.line(pos);
+            if l.is_empty() || l.contains("-->") {
+                break;
             }
+            end = pos + l.len();
+            pos = next;
         }
-        if start < text.len() {
-            at.push((start, text.len()));
-        }
-        Lines { text, at }
-    }
-
-    fn len(&self) -> usize {
-        self.at.len()
-    }
-
-    fn get(&self, i: usize) -> &'a str {
-        let (a, b) = self.at[i];
-        &self.text[a..b]
-    }
-
-    fn blank(&self, i: usize) -> bool {
-        self.at[i].0 == self.at[i].1
-    }
-
-    fn arrow(&self, i: usize) -> bool {
-        self.get(i).contains("-->")
-    }
-
-    /// Lines `from..to` as one text, line ends kept between them.
-    fn span(&self, from: usize, to: usize) -> &'a str {
-        if from >= to {
-            return "";
-        }
-        &self.text[self.at[from].0..self.at[to - 1].1]
-    }
-
-    /// The first blank line at or after `i`, or the end.
-    fn block_end(&self, mut i: usize) -> usize {
-        while i < self.len() && !self.blank(i) {
-            i += 1;
-        }
-        i
+        (end, pos)
     }
 }
 
@@ -105,64 +82,51 @@ pub(crate) fn run(input: &[u8], limits: &Limits) -> Result<Track, Error> {
     let text = core::str::from_utf8(input).map_err(|_| Error::BadUtf8)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let norm = normalize(text);
-    let lines = Lines::new(&norm);
-    if lines.len() == 0 {
-        return Err(Error::BadHeader);
-    }
-    let rest = lines
-        .get(0)
-        .strip_prefix("WEBVTT")
-        .ok_or(Error::BadHeader)?;
+    let src = Src(&norm);
+    let (first, mut pos) = src.line(0);
+    let rest = first.strip_prefix("WEBVTT").ok_or(Error::BadHeader)?;
     if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
         return Err(Error::BadHeader);
     }
+    let title = rest.trim_matches([' ', '\t']);
+    check(title.len(), limits.max_block, "header")?;
     let mut track = Track {
-        header: String::from(rest.trim_matches([' ', '\t'])),
-        header_lines: Vec::new(),
-        regions: Vec::new(),
-        styles: Vec::new(),
-        cues: Vec::new(),
-        skipped: 0,
+        header: String::from(title),
+        ..Track::default()
     };
     let depth = limits.max_depth.min(MAX_DEPTH);
-    let n = lines.len();
+    let mut nodes = limits.max_nodes;
     // The rest of the header block; a timing line there starts the cues.
-    let mut i = 1;
-    let mut bytes = 0;
-    while i < n && !lines.blank(i) && !lines.arrow(i) {
-        bytes += lines.get(i).len();
+    let mut bytes = title.len();
+    while !src.done(pos) {
+        let (l, next) = src.line(pos);
+        if l.is_empty() || l.contains("-->") {
+            break;
+        }
+        bytes += l.len();
         check(bytes, limits.max_block, "header")?;
-        track.header_lines.push(String::from(lines.get(i)));
-        i += 1;
+        track.header_lines.push(String::from(l));
+        pos = next;
     }
     let mut blocks = 0;
-    while i < n {
-        if lines.blank(i) {
-            i += 1;
+    while !src.done(pos) {
+        let (first, next) = src.line(pos);
+        if first.is_empty() {
+            pos = next;
             continue;
         }
-        let first = lines.get(i);
-        let head = if !track.cues.is_empty() {
-            None
-        } else if is_head(first, "REGION") {
-            Some(true)
-        } else if is_head(first, "STYLE") {
-            Some(false)
-        } else {
-            None
+        let second = (!src.done(next)).then(|| src.line(next));
+        let arrow_second = second.is_some_and(|(l, _)| l.contains("-->"));
+        let head = match () {
+            _ if !track.cues.is_empty() || arrow_second => None,
+            _ if is_head(first, "REGION") => Some(true),
+            _ if is_head(first, "STYLE") => Some(false),
+            _ => None,
         };
         if let Some(region) = head {
-            let mut j = i + 1;
-            while j < n && !lines.blank(j) && !lines.arrow(j) {
-                j += 1;
-            }
-            if j < n && !lines.blank(j) {
-                // A timing line inside: not a style, and the line starts a block.
-                track.skipped += 1;
-                i = j;
-                continue;
-            }
-            let body = lines.span(i + 1, j);
+            // The lines up to a blank or timing line, kept; that line is next.
+            let (end, after) = src.block(next);
+            let body = &norm[next.min(end)..end];
             blocks += 1;
             check(blocks, limits.max_blocks, "blocks")?;
             check(body.len(), limits.max_block, "block")?;
@@ -172,40 +136,52 @@ pub(crate) fn run(input: &[u8], limits: &Limits) -> Result<Track, Error> {
                 &mut track.styles
             };
             list.push(String::from(body));
-            i = j;
+            pos = after;
             continue;
         }
         // A cue: the timing line is this one, or the next with this an id.
-        let (id, at) = if lines.arrow(i) {
-            (None, i)
-        } else if i + 1 < n && !lines.blank(i + 1) && lines.arrow(i + 1) {
-            (Some(first), i + 1)
-        } else {
+        let (id, line, from) = match second {
+            _ if first.contains("-->") => (None, first, next),
+            Some((l, n)) if l.contains("-->") => (Some(first), l, n),
+            _ => {
+                // Not a cue: drop the block, to a blank or timing line.
+                track.skipped += 1;
+                pos = src.block(next).1;
+                continue;
+            }
+        };
+        let Some((start, end, tail)) = timing(line) else {
             track.skipped += 1;
-            i = lines.block_end(i + 1);
+            pos = src.block(from).1;
             continue;
         };
-        let Some((start, end, tail)) = timing(lines.get(at)) else {
+        let (last, after) = src.block(from);
+        let payload = &norm[from.min(last)..last];
+        pos = after;
+        // Past a per-cue ceiling, the cue is dropped and the rest read.
+        if payload.len() > limits.max_cue
+            || id.is_some_and(|i| i.len() > limits.max_cue)
+            || line.len() > limits.max_timing
+        {
             track.skipped += 1;
-            i = lines.block_end(at + 1);
             continue;
-        };
-        let mut j = at + 1;
-        while j < n && !lines.blank(j) && !lines.arrow(j) {
-            j += 1;
         }
-        let payload = lines.span(at + 1, j);
         check(track.cues.len() + 1, limits.max_cues, "cues")?;
-        check(payload.len(), limits.max_cue, "cue text")?;
-        check(id.map_or(0, str::len), limits.max_cue, "cue id")?;
+        let spans = match text::parse(payload, depth, &mut nodes) {
+            Ok(spans) => spans,
+            Err(Fail::Deep) => {
+                track.skipped += 1;
+                continue;
+            }
+            Err(Fail::Budget) => return Err(Error::TooBig("cue text nodes")),
+        };
         track.cues.push(Cue {
             id: id.map(String::from),
             start,
             end,
             settings: settings::parse(tail),
-            text: text::parse(payload, depth)?,
+            text: spans,
         });
-        i = j;
     }
     Ok(track)
 }

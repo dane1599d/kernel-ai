@@ -127,8 +127,35 @@ fn character_references() {
         nodes("&bogus; &amp &#; &#x; &#xZZ; &#123456789; & &; AT&T"),
         vec![t("&bogus; &amp &#; &#x; &#xZZ; &#123456789; & &; AT&T")]
     );
+    assert_eq!(nodes("&quot;&apos;"), vec![t("\"'")]);
+    // Signs and other non-digits are not digits.
+    assert_eq!(
+        nodes("&#+65; &#x+41; &#-1; &#x4G;"),
+        vec![t("&#+65; &#x+41; &#-1; &#x4G;")]
+    );
     // A reference is not a tag.
     assert_eq!(nodes("&lt;i&gt;x"), vec![t("<i>x")]);
+}
+
+#[test]
+fn references_in_annotations() {
+    assert_eq!(
+        nodes("<v Tom &amp; Jerry &#65;>x</v>"),
+        vec![el(Kind::Voice, &[], Some("Tom & Jerry A"), vec![t("x")])]
+    );
+    assert_eq!(
+        nodes("<lang en&bogus;>x</lang>"),
+        vec![el(Kind::Lang, &[], Some("en&bogus;"), vec![t("x")])]
+    );
+}
+
+#[test]
+fn end_tag_names_are_the_whole_text() {
+    // `</i >` and `</i.x>` do not close `<i>`.
+    assert_eq!(
+        nodes("<i>a</i >b</i.x>c</i>d"),
+        vec![el(Kind::Italic, &[], None, vec![t("abc")]), t("d")]
+    );
 }
 
 #[test]
@@ -194,10 +221,9 @@ fn nesting_to_the_cap_and_past_it() {
     };
     let file = |text: &str| format!("WEBVTT\n\n00:00.000 --> 00:01.000\n{text}\n");
     assert!(Track::parse(file("<i><b><u>x</u></b></i>").as_bytes(), &limits).is_ok());
-    assert_eq!(
-        Track::parse(file("<i><b><u><c>x</c></u></b></i>").as_bytes(), &limits),
-        Err(Error::TooDeep)
-    );
+    // Past the cap the cue is dropped and counted; the file is still read.
+    let t = Track::parse(file("<i><b><u><c>x</c></u></b></i>").as_bytes(), &limits).unwrap();
+    assert_eq!((t.cues.len(), t.skipped), (0, 1));
     // Siblings and closed elements do not add up.
     let many = "<i>x</i>".repeat(1000);
     assert!(Track::parse(file(&many).as_bytes(), &limits).is_ok());

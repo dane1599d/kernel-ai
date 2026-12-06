@@ -4,7 +4,6 @@
 //! element is dropped, and what is still open at the end is closed. The tree
 //! is built on an explicit stack, so depth costs no recursion.
 
-use crate::Error;
 use crate::time::timestamp;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -55,6 +54,14 @@ impl Node {
     }
 }
 
+/// Why cue text was refused.
+pub(crate) enum Fail {
+    /// Elements nested past the cap.
+    Deep,
+    /// More nodes than the file may hold.
+    Budget,
+}
+
 struct Frame {
     kind: Option<Kind>,
     classes: Vec<String>,
@@ -76,6 +83,8 @@ impl Frame {
 struct Builder {
     stack: Vec<Frame>,
     max_depth: usize,
+    /// Nodes this and later cues may still make.
+    budget: usize,
 }
 
 impl Builder {
@@ -84,19 +93,39 @@ impl Builder {
         &mut self.stack[last]
     }
 
-    fn text(&mut self, s: &str) {
+    /// Add a child, growing the first few slots one at a time: most elements
+    /// have one or two, and a vector's first growth would take four.
+    fn push(&mut self, node: Node) {
+        let children = &mut self.top().children;
+        if children.len() == children.capacity() && children.len() < 4 {
+            children.reserve_exact(1);
+        }
+        children.push(node);
+    }
+
+    fn spend(&mut self) -> Result<(), Fail> {
+        self.budget = self.budget.checked_sub(1).ok_or(Fail::Budget)?;
+        Ok(())
+    }
+
+    fn text(&mut self, s: &str) -> Result<(), Fail> {
         if s.is_empty() {
-            return;
+            return Ok(());
         }
-        match self.top().children.last_mut() {
-            Some(Node::Text(t)) => t.push_str(s),
-            _ => self.top().children.push(Node::Text(String::from(s))),
+        if let Some(Node::Text(t)) = self.top().children.last_mut() {
+            t.push_str(s);
+            return Ok(());
         }
+        self.spend()?;
+        self.push(Node::Text(String::from(s)));
+        Ok(())
     }
 
     fn pop(&mut self) {
         if self.stack.len() > 1 {
-            let f = self.stack.pop().unwrap_or_else(|| Frame::new(None));
+            let mut f = self.stack.pop().unwrap_or_else(|| Frame::new(None));
+            f.children.shrink_to_fit();
+            f.classes.shrink_to_fit();
             if let Some(kind) = f.kind {
                 let node = Node::Element {
                     kind,
@@ -104,20 +133,21 @@ impl Builder {
                     annotation: f.annotation,
                     children: f.children,
                 };
-                self.top().children.push(node);
+                self.push(node);
             }
         }
     }
 
-    fn tag(&mut self, body: &str) -> Result<(), Error> {
+    fn tag(&mut self, body: &str) -> Result<(), Fail> {
         if let Some(end) = body.strip_prefix('/') {
-            self.end(name_of(end).0);
+            // The whole of the text is the name: `</i >` is not `</i>`.
+            self.end(end);
             return Ok(());
         }
         if body.starts_with(|c: char| c.is_ascii_digit()) {
-            match timestamp(body) {
-                Some((ms, n)) if n == body.len() => self.top().children.push(Node::Timestamp(ms)),
-                _ => {}
+            if let Some((ms, _)) = timestamp(body).filter(|(_, n)| *n == body.len()) {
+                self.spend()?;
+                self.push(Node::Timestamp(ms));
             }
             return Ok(());
         }
@@ -134,8 +164,9 @@ impl Builder {
             _ => return Ok(()),
         };
         if self.stack.len() > self.max_depth {
-            return Err(Error::TooDeep);
+            return Err(Fail::Deep);
         }
+        self.spend()?;
         let mut frame = Frame::new(Some(kind));
         while let Some(r) = rest.strip_prefix('.') {
             let n = r
@@ -147,7 +178,7 @@ impl Builder {
             rest = &r[n..];
         }
         if matches!(kind, Kind::Voice | Kind::Lang) {
-            frame.annotation = collapse(rest);
+            frame.annotation = annotation(rest);
         }
         self.stack.push(frame);
         Ok(())
@@ -182,10 +213,25 @@ fn name_of(s: &str) -> (&str, &str) {
     (&s[..n], &s[n..])
 }
 
-/// White space collapsed to single spaces and trimmed; `None` if nothing is left.
-fn collapse(s: &str) -> Option<String> {
+/// An annotation: references decoded, white space collapsed to single spaces
+/// and trimmed; `None` if nothing is left.
+fn annotation(s: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(s.len());
+    let mut at = 0;
+    while let Some(i) = s[at..].find('&') {
+        decoded.push_str(&s[at..at + i]);
+        at += i + 1;
+        match reference(&s[at..]) {
+            Some((c, n)) => {
+                decoded.push(c);
+                at += n;
+            }
+            None => decoded.push('&'),
+        }
+    }
+    decoded.push_str(&s[at..]);
     let mut out = String::new();
-    for word in s
+    for word in decoded
         .split(|c: char| c.is_ascii_whitespace())
         .filter(|w| !w.is_empty())
     {
@@ -198,7 +244,7 @@ fn collapse(s: &str) -> Option<String> {
 }
 
 /// The character a reference at the start of `s` (after the `&`) stands for,
-/// and the bytes it took, with the `;`. The six named ones, and `#N`, `#xH`.
+/// and the bytes it took, with the `;`. Eight named ones, and `#N`, `#xH`.
 fn reference(s: &str) -> Option<(char, usize)> {
     let window = &s.as_bytes()[..s.len().min(12)];
     let semi = window.iter().position(|b| *b == b';')?;
@@ -210,13 +256,22 @@ fn reference(s: &str) -> Option<(char, usize)> {
         "lrm" => '\u{200e}',
         "rlm" => '\u{200f}',
         "nbsp" => '\u{a0}',
+        "quot" => '"',
+        "apos" => '\'',
         _ => {
             let num = name.strip_prefix('#')?;
             let (digits, radix) = match num.strip_prefix(['x', 'X']) {
                 Some(h) => (h, 16),
                 None => (num, 10),
             };
-            if digits.is_empty() || digits.len() > 8 {
+            let digit = |b: &u8| {
+                if radix == 16 {
+                    b.is_ascii_hexdigit()
+                } else {
+                    b.is_ascii_digit()
+                }
+            };
+            if digits.is_empty() || digits.len() > 8 || !digits.bytes().all(|b| digit(&b)) {
                 return None;
             }
             let value = u32::from_str_radix(digits, radix).ok()?;
@@ -229,18 +284,20 @@ fn reference(s: &str) -> Option<(char, usize)> {
     Some((c, semi + 1))
 }
 
-/// Cue text to a tree, `max_depth` elements deep at most.
-pub(crate) fn parse(text: &str, max_depth: usize) -> Result<Vec<Node>, Error> {
+/// Cue text to a tree, `max_depth` elements deep at most, and not more than
+/// `*budget` nodes, which is lowered by what it makes.
+pub(crate) fn parse(text: &str, max_depth: usize, budget: &mut usize) -> Result<Vec<Node>, Fail> {
     let mut b = Builder {
         stack: alloc::vec![Frame::new(None)],
         max_depth,
+        budget: *budget,
     };
     let bytes = text.as_bytes();
     let (mut at, mut run) = (0, 0);
     while at < bytes.len() {
         match bytes[at] {
             b'<' => {
-                b.text(&text[run..at]);
+                b.text(&text[run..at])?;
                 let rest = &text[at + 1..];
                 let end = rest.find('>').unwrap_or(rest.len());
                 b.tag(&rest[..end])?;
@@ -249,9 +306,9 @@ pub(crate) fn parse(text: &str, max_depth: usize) -> Result<Vec<Node>, Error> {
             }
             b'&' => match reference(&text[at + 1..]) {
                 Some((c, n)) => {
-                    b.text(&text[run..at]);
+                    b.text(&text[run..at])?;
                     let mut buf = [0u8; 4];
-                    b.text(c.encode_utf8(&mut buf));
+                    b.text(c.encode_utf8(&mut buf))?;
                     at += 1 + n;
                     run = at;
                 }
@@ -260,9 +317,12 @@ pub(crate) fn parse(text: &str, max_depth: usize) -> Result<Vec<Node>, Error> {
             _ => at += 1,
         }
     }
-    b.text(&text[run..]);
+    b.text(&text[run..])?;
     while b.stack.len() > 1 {
         b.pop();
     }
-    Ok(b.stack.pop().map(|f| f.children).unwrap_or_default())
+    *budget = b.budget;
+    let mut out = b.stack.pop().map(|f| f.children).unwrap_or_default();
+    out.shrink_to_fit();
+    Ok(out)
 }

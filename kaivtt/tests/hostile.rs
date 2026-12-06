@@ -49,27 +49,25 @@ fn cues(text: &str) -> (usize, usize) {
 #[test]
 fn malformed_timings_are_dropped_and_counted() {
     let bad = [
-        "00:00.000 --> 00:00.000\nx", // end not after start
-        "00:02.000 --> 00:01.000\nx", // end before start
-        "00:60.000 --> 01:01.000\nx", // minutes past 59
-        "00:00.000 --> 00:61.000\nx", // seconds past 59
+        "00:60.000 --> 01:01.000\nx", // seconds past 59
+        "00:00.000 --> 00:61.000\nx",
         "00:00:60.000 --> 00:01:00.000\nx",
-        "00:00.000 --> 60:00:00.00\nx", // milliseconds not three digits
+        "00:00:00.000 --> 00:60:00.000\nx", // minutes past 59 with hours
+        "00:00.000 --> 60:00:00.00\nx",     // milliseconds not three digits
         "00:00.00 --> 00:01.000\nx",
         "00:00.0000 --> 00:01.000\nx",
-        "0:00.000 --> 00:01.000\nx", // minutes not two digits
+        "100:00.000 --> 100:01.000\nx", // hours need minutes and seconds
+        "0:00.000 --> 00:01.000\nx",    // one digit first: hours, then no minutes
         "00:0.000 --> 00:01.000\nx",
-        "1:00:00.000 --> 2:00:00.000\nx", // hours of one digit
-        "00:00.000-->00:01.000\nx",       // no space around the arrow
-        "00:00.000 -->00:01.000\nx",
         "00:00.000 -> 00:01.000\nx",
         "00:00.000 --- 00:01.000\nx",
         "00:00.000 --> \nx",
         "--> 00:01.000\nx",
         "-->\nx",
         "00:00,000 --> 00:01,000\nx",
-        "00:00.000 --> 9999999999:00:00.000\nx", // ten digits of hours
+        "00:00.000 --> 9999999999:00:00.000\nx", // ten significant digits of hours
         "00:00.000 --> ::\nx",
+        "00:00.000 --> +0:00:01.000\nx",
         "garbage\nmore garbage\nx",
         "id\nnot a timing\nx",
     ];
@@ -77,12 +75,43 @@ fn malformed_timings_are_dropped_and_counted() {
         let (n, skipped) = cues(b);
         assert_eq!((n, skipped), (0, 1), "{b:?}");
     }
+    // The spec's parser takes these.
+    let good = [
+        ("1:00:00.000 --> 2:00:00.000", 3_600_000, 7_200_000),
+        ("00:00.000-->00:01.000", 0, 1000),
+        ("00:00.000 -->00:01.000", 0, 1000),
+        ("00:00.000--> 00:01.000", 0, 1000),
+        ("  \t00:00.000 --> 00:01.000", 0, 1000),
+        ("00:00.000\t-->\t00:01.000", 0, 1000),
+        ("00:00.000 --> 00:01.000x", 0, 1000),
+        (
+            "0000000000000000:00:00.000 --> 0000000000000000:00:01.000",
+            0,
+            1000,
+        ),
+        ("100:00:00.000 --> 100:00:01.000", 360_000_000, 360_001_000),
+    ];
+    for (line, start, end) in good {
+        let t = parse(&format!("WEBVTT\n\n{line}\nx\n")).unwrap();
+        assert_eq!((t.cues.len(), t.skipped), (1, 0), "{line:?}");
+        assert_eq!((t.cues[0].start, t.cues[0].end), (start, end), "{line:?}");
+    }
     // The good one after a bad one is still read.
-    let (n, skipped) = cues(&format!("00:02.000 --> 00:01.000\nbad\n\n{CUE}"));
+    let (n, skipped) = cues(&format!("00:0.000 --> 00:01.000\nbad\n\n{CUE}"));
     assert_eq!((n, skipped), (1, 1));
-    // Large but fine.
-    let t = parse("WEBVTT\n\n999999999:59:59.999 --> 999999999:59:59.999\nx\n\n999999999:00:00.000 --> 999999999:59:59.999\ny\n").unwrap();
+    // An end at or before the start is kept, as the spec has it, and never active.
+    let t = parse("WEBVTT\n\n00:01.000 --> 00:01.000\na\n00:02.000 --> 00:03.000\nb\n\n00:09.000 --> 00:08.000\nc\n").unwrap();
+    assert_eq!((t.cues.len(), t.skipped), (3, 0));
+    assert_eq!(t.cues[1].plain(), "b");
+    assert_eq!(t.active(1000).count(), 0);
+    assert_eq!(t.active(2500).count(), 1);
+    assert_eq!(t.active(8500).count(), 0);
+    // A bad timing line ends at the next timing line, not only at a blank one.
+    let t = parse("WEBVTT\n\n00:0.000 --> 00:01.000\na\n00:02.000 --> 00:03.000\nb\n").unwrap();
     assert_eq!((t.cues.len(), t.skipped), (1, 1));
+    assert_eq!(t.cues[0].plain(), "b");
+    // Large but fine.
+    let t = parse("WEBVTT\n\n999999999:59:59.999 --> 999999999:59:59.999\nx\n").unwrap();
     assert_eq!(
         t.cues[0].end,
         ((999_999_999u64 * 60 + 59) * 60 + 59) * 1000 + 999
@@ -90,25 +119,28 @@ fn malformed_timings_are_dropped_and_counted() {
 }
 
 #[test]
-fn nesting_past_the_cap_is_refused() {
+fn nesting_past_the_cap_drops_the_cue() {
     let file = |text: &str| format!("WEBVTT\n\n00:00.000 --> 00:01.000\n{text}\n");
     let d = Limits::default().max_depth;
     let open = |n: usize| "<i>".repeat(n);
-    assert!(kaivtt::parse(file(&open(d)).as_bytes()).is_ok());
-    assert_eq!(
-        kaivtt::parse(file(&open(d + 1)).as_bytes()),
-        Err(Error::TooDeep)
-    );
+    let one = |text: String, limits: &Limits| {
+        let t = Track::parse(file(&text).as_bytes(), limits).unwrap();
+        (t.cues.len(), t.skipped)
+    };
+    let limits = Limits::default();
+    assert_eq!(one(open(d), &limits), (1, 0));
+    assert_eq!(one(open(d + 1), &limits), (0, 1));
+    // The cue after it is still read.
+    let two = format!("{}\n\n00:02.000 --> 00:03.000\nok", open(d + 1));
+    let t = Track::parse(file(&two).as_bytes(), &limits).unwrap();
+    assert_eq!((t.cues.len(), t.skipped), (1, 1));
     // Whatever the caller asks, the cap is 256.
     let wide = Limits {
         max_depth: usize::MAX,
         ..Limits::default()
     };
-    assert!(Track::parse(file(&open(256)).as_bytes(), &wide).is_ok());
-    assert_eq!(
-        Track::parse(file(&open(257)).as_bytes(), &wide),
-        Err(Error::TooDeep)
-    );
+    assert_eq!(one(open(256), &wide), (1, 0));
+    assert_eq!(one(open(257), &wide), (0, 1));
     // Deep and then dropped: no stack, no panic.
     let deep = format!("{}{}", open(256), "</i>".repeat(256));
     let t = Track::parse(file(&deep).as_bytes(), &wide).unwrap();
@@ -140,9 +172,11 @@ fn ceilings_on_cues_and_lengths() {
         max_cue: 10,
         max_block: 20,
         max_blocks: 2,
+        max_timing: 40,
         ..Limits::default()
     };
     let parse = |t: &str| Track::parse(t.as_bytes(), &limits);
+    let counts = |t: &str| parse(t).map(|t| (t.cues.len(), t.skipped));
     let cue = |n: usize| format!("00:0{n}.000 --> 00:0{n}.500\nx\n\n");
     assert!(parse(&format!("WEBVTT\n\n{}{}{}", cue(1), cue(2), cue(3))).is_ok());
     assert_eq!(
@@ -155,25 +189,53 @@ fn ceilings_on_cues_and_lengths() {
         )),
         Err(Error::TooBig("cues"))
     );
-    assert!(parse("WEBVTT\n\n00:00.000 --> 00:01.000\n0123456789\n").is_ok());
+    // Per cue: dropped and counted, the rest read.
     assert_eq!(
-        parse("WEBVTT\n\n00:00.000 --> 00:01.000\n01234567890\n"),
-        Err(Error::TooBig("cue text"))
+        counts("WEBVTT\n\n00:00.000 --> 00:01.000\n0123456789\n"),
+        Ok((1, 0))
     );
     assert_eq!(
-        parse("WEBVTT\n\n00:00.000 --> 00:01.000\n12345\n12345\n"),
-        Err(Error::TooBig("cue text"))
+        counts("WEBVTT\n\n00:00.000 --> 00:01.000\n01234567890\n"),
+        Ok((0, 1))
     );
     assert_eq!(
-        parse("WEBVTT\n\n01234567890\n00:00.000 --> 00:01.000\nx\n"),
-        Err(Error::TooBig("cue id"))
+        counts("WEBVTT\n\n00:00.000 --> 00:01.000\n12345\n12345\n"),
+        Ok((0, 1))
     );
+    assert_eq!(
+        counts("WEBVTT\n\n01234567890\n00:00.000 --> 00:01.000\nx\n"),
+        Ok((0, 1))
+    );
+    assert_eq!(
+        counts(&format!(
+            "WEBVTT\n\n00:00.000 --> 00:01.000 {}\nx\n",
+            "a:b ".repeat(20)
+        )),
+        Ok((0, 1))
+    );
+    assert_eq!(
+        counts(&format!(
+            "WEBVTT\n\n00:00.000 --> 00:01.000 {}\nx\n\n{}",
+            "a:b ".repeat(20),
+            cue(1)
+        )),
+        Ok((1, 1))
+    );
+    // Whole file.
     assert_eq!(
         parse("WEBVTT\n\nSTYLE\n012345678901234567890\n"),
         Err(Error::TooBig("block"))
     );
     assert_eq!(
         parse("WEBVTT\n0123456789012345678\n01234\n\n"),
+        Err(Error::TooBig("header"))
+    );
+    assert_eq!(
+        parse(&format!("WEBVTT {}\n", "x".repeat(100))),
+        Err(Error::TooBig("header"))
+    );
+    assert_eq!(
+        parse(&format!("WEBVTT {}\nabc\n", "x".repeat(18))),
         Err(Error::TooBig("header"))
     );
     assert_eq!(
@@ -190,26 +252,65 @@ fn ceilings_on_cues_and_lengths() {
         ),
         Err(Error::TooBig("input"))
     );
+    // Nodes in all the cues together.
+    let few = Limits {
+        max_nodes: 5,
+        ..Limits::default()
+    };
+    let nodes = |n: usize| {
+        format!(
+            "WEBVTT\n\n00:00.000 --> 00:01.000\n{}\n",
+            "<b>x</b>".repeat(n)
+        )
+    };
+    assert!(Track::parse(nodes(2).as_bytes(), &few).is_ok());
+    assert_eq!(
+        Track::parse(nodes(3).as_bytes(), &few),
+        Err(Error::TooBig("cue text nodes"))
+    );
+    let two_cues = format!(
+        "{}\n{}",
+        nodes(2),
+        "00:02.000 --> 00:03.000\n<i>a</i><i>b</i>\n"
+    );
+    assert_eq!(
+        Track::parse(two_cues.as_bytes(), &few),
+        Err(Error::TooBig("cue text nodes"))
+    );
 }
 
 #[test]
 fn odd_blocks() {
-    // A cue's id may not hold the arrow; it starts its own block.
+    // A line with the arrow that is not a timing is dropped; the next arrow
+    // line starts the real cue.
     let t = parse("WEBVTT\n\nid --> id\n00:00.000 --> 00:01.000\nx\n").unwrap();
-    assert_eq!(t.cues.len(), 0);
-    assert_eq!(t.skipped, 1);
+    assert_eq!((t.cues.len(), t.skipped), (1, 1));
+    assert_eq!(t.cues[0].id, None);
     // Only blank lines, and lines that are only spaces.
     let t = parse("WEBVTT\n\n\n\n   \n\n").unwrap();
     assert_eq!((t.cues.len(), t.skipped), (0, 1));
-    // STYLE with a timing line inside is not a style.
-    let t = parse("WEBVTT\n\nSTYLE\n00:00.000 --> 00:01.000\nx\n").unwrap();
-    assert_eq!((t.styles.len(), t.cues.len()), (0, 1));
+    // STYLE or REGION straight before a timing line is a cue with that id.
+    let t = parse(
+        "WEBVTT\n\nSTYLE\n00:00.000 --> 00:01.000\nx\n\nREGION\n00:01.000 --> 00:02.000\ny\n",
+    )
+    .unwrap();
+    assert_eq!((t.styles.len(), t.regions.len(), t.cues.len()), (0, 0, 2));
+    assert_eq!(t.cues[0].id.as_deref(), Some("STYLE"));
+    assert_eq!(t.cues[1].id.as_deref(), Some("REGION"));
+    // A style with a timing line further in keeps the lines before it, and
+    // the timing line starts a cue.
+    let t = parse("WEBVTT\n\nSTYLE\na: b\nc: d\n00:00.000 --> 00:01.000\nx\n").unwrap();
+    assert_eq!(t.styles, ["a: b\nc: d"]);
+    assert_eq!((t.cues.len(), t.skipped), (1, 0));
     // REGION and STYLE words only count alone.
     let t = parse("WEBVTT\n\nREGIONS\nid:x\n\nSTYLE x\ny\n").unwrap();
     assert_eq!((t.regions.len(), t.styles.len(), t.skipped), (0, 0, 2));
-    // A huge setting list.
+    // A long setting list is past the timing line's ceiling: the cue is dropped.
     let many = " a:b".repeat(10_000);
     let t = parse(&format!("WEBVTT\n\n00:00.000 --> 00:01.000{many}\nx\n")).unwrap();
+    assert_eq!((t.cues.len(), t.skipped), (0, 1));
+    let some = " a:b".repeat(500);
+    let t = parse(&format!("WEBVTT\n\n00:00.000 --> 00:01.000{some}\nx\n")).unwrap();
     assert_eq!(t.cues[0].settings, Settings::default());
 }
 
@@ -287,9 +388,6 @@ fn short_strings_of_the_syntax() {
         if let Ok(t) = kaivtt::parse(text.as_bytes()) {
             oks += 1;
             cues += t.cues.len();
-            for c in &t.cues {
-                assert!(c.start < c.end);
-            }
         }
     }
     assert!(oks > 15_000 && cues > 500, "{oks} {cues}");

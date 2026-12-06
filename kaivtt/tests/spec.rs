@@ -223,3 +223,30 @@ fn empty_cue_text_and_a_file_with_no_cues() {
     assert_eq!(parse("WEBVTT\n").cues.len(), 0);
     assert_eq!(parse("WEBVTT \t title\n\n\n\n").header, "title");
 }
+
+#[test]
+fn alignment_survives_a_later_setting_without_one() {
+    assert_eq!(settings("line:1,end line:2").line_align, LineAlign::End);
+    assert_eq!(settings("line:1,end line:2").line, Line::Number(2));
+    assert_eq!(
+        settings("position:10%,center position:20%").position_align,
+        PositionAlign::Center
+    );
+    assert_eq!(
+        settings("line:1,end line:2,start").line_align,
+        LineAlign::Start
+    );
+}
+
+#[test]
+fn percentage_edges() {
+    assert_eq!(settings("size:100.0005%").size, Percent(100_000));
+    assert_eq!(settings("size:100.0%").size, Percent(100_000));
+    assert_eq!(settings("size:100.000000%").size, Percent(100_000));
+    assert_eq!(settings("size:99.9999%").size, Percent(99_999));
+    assert_eq!(settings("size:0050%").size, Percent(50_000));
+    assert_eq!(settings("size:000%").size, Percent(0));
+    assert_eq!(settings("size:1000%").size, Percent(100_000));
+    assert_eq!(settings("size:050.5%").size, Percent(50_500));
+    assert_eq!(settings("size:.5%").size, Percent(100_000));
+}

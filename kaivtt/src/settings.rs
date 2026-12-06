@@ -91,10 +91,16 @@ fn percent(v: &str) -> Option<Percent> {
         None => (body, None),
     };
     let all = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    if int.is_empty() || int.len() > 3 || !all(int) {
+    let significant = int.trim_start_matches('0');
+    if int.is_empty() || significant.len() > 3 || !all(int) {
         return None;
     }
-    let mut milli = int.parse::<u32>().ok()? * 1000;
+    let whole: u32 = if significant.is_empty() {
+        0
+    } else {
+        significant.parse().ok()?
+    };
+    let mut milli = whole * 1000;
     if let Some(f) = frac {
         if f.is_empty() || !all(f) {
             return None;
@@ -103,6 +109,10 @@ fn percent(v: &str) -> Option<Percent> {
         milli += kept
             .map(|(i, b)| (b - b'0') as u32 * [100, 10, 1][i])
             .sum::<u32>();
+        // Anything past 100 is out, however far down the digit is.
+        if whole == 100 && f.bytes().any(|b| b != b'0') {
+            return None;
+        }
     }
     (milli <= 100_000).then_some(Percent(milli))
 }
@@ -140,7 +150,7 @@ pub(crate) fn parse(text: &str) -> Settings {
                     None => number(main).map(Line::Number),
                 };
                 let align = match align {
-                    None => Some(LineAlign::Start),
+                    None => Some(out.line_align),
                     Some("start") => Some(LineAlign::Start),
                     Some("center") => Some(LineAlign::Center),
                     Some("end") => Some(LineAlign::End),
@@ -152,7 +162,7 @@ pub(crate) fn parse(text: &str) -> Settings {
             }
             "position" => {
                 let align = match align {
-                    None => Some(PositionAlign::Auto),
+                    None => Some(out.position_align),
                     Some("line-left") => Some(PositionAlign::LineLeft),
                     Some("center") => Some(PositionAlign::Center),
                     Some("line-right") => Some(PositionAlign::LineRight),
