@@ -32,7 +32,12 @@
 //! [`Encoder::set_max_table_size`] apply one. The encoder keeps at most
 //! [`ENCODER_TABLE_CAP`] whatever the peer allows.
 //!
-//! Not here: the frame layer, SETTINGS handling and sockets.
+//! The caller limits what this crate cannot: it queues no answers and counts
+//! nothing, so PING, SETTINGS and RST_STREAM floods (and rapid reset, the
+//! CVE-2023-44487 pattern of opening and cancelling streams in a loop) are
+//! the caller's to bound, with its write queue and a counter of peer resets.
+//!
+//! Not here: sockets, TLS, ALPN and anything that writes the answers.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -51,7 +56,7 @@ pub mod settings;
 mod stable;
 mod table;
 
-pub use conn::{Config, Connection, Event, Handling, Role, SendError, State};
+pub use conn::{Config, ConfigError, Connection, Event, Handling, Role, SendError, State};
 pub use decode::Decoder;
 pub use encode::{Encoder, Huffman, Indexing};
 pub use fail::{Code, Failure};

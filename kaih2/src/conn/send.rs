@@ -114,9 +114,12 @@ impl Connection {
     /// Reset a stream (RST_STREAM): it is closed at once, and frames of it
     /// already in flight are dropped quietly.
     pub fn send_rst(&mut self, id: u32) -> Result<(), SendError> {
+        if id == 0 {
+            return Err(SendError::BadState);
+        }
         match self.class(id) {
             Class::Idle => Err(SendError::BadState),
-            Class::Closed => Ok(()),
+            Class::Closed => Err(SendError::NoStream),
             Class::Active => {
                 self.finish(id);
                 self.remember_reset(id);

@@ -334,7 +334,8 @@ fn a_handshake_applies_settings_when_they_are_acknowledged() {
             local,
             ..Default::default()
         },
-    );
+    )
+    .unwrap();
     assert_eq!(s.max_recv_frame(), 16_384, "not yet acknowledged");
     let entries = s.initial_settings();
     assert!(entries.contains(&(4, 1000)));
@@ -500,7 +501,7 @@ fn a_ping_and_a_goaway_are_events() {
 
 #[test]
 fn a_push_reserves_a_stream_and_its_response_opens_it() {
-    let (mut s, mut c) = pair(defaults(), defaults());
+    let (mut s, mut c) = pair(defaults(), push_on());
     let _ = &mut s;
     let id = c.open(true).unwrap();
     let mut v = vec![];

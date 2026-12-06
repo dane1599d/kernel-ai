@@ -6,135 +6,19 @@
 //! error it is ([`Failure`]), and the caller writes the answers with the
 //! `write_*` functions of [`crate::frame`].
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
 use crate::Code;
 
 mod send;
+mod types;
 use crate::fail::{Failure, conn};
 use crate::flow::{Window, overflow};
 use crate::frame::Frame;
 use crate::settings::{self, Settings};
 pub use send::SendError;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role {
-    Client,
-    Server,
-}
-
-/// A stream's state (5.1). `Idle` and `Closed` are not stored: an identifier
-/// above the highest the initiator has used is idle, a lower one that is not
-/// stored is closed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State {
-    Idle,
-    ReservedRemote,
-    Open,
-    HalfClosedLocal,
-    HalfClosedRemote,
-    Closed,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Config {
-    /// What we tell the peer, applied when it acknowledges. Its
-    /// `max_concurrent_streams` bounds the streams the peer may open.
-    pub local: Settings,
-    /// The most octets of one field block (HEADERS or PUSH_PROMISE and its
-    /// CONTINUATIONs) held before it is decoded; past it, ENHANCE_YOUR_CALM.
-    pub max_header_block: usize,
-    /// The most frames of one field block, empty ones too.
-    pub max_header_frames: usize,
-    /// The most streams of either kind in the table, whatever the settings say.
-    pub max_streams: u32,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Config {
-            local: Settings {
-                max_concurrent_streams: Some(100),
-                ..Settings::default()
-            },
-            max_header_block: 64 * 1024,
-            max_header_frames: 32,
-            max_streams: 1000,
-        }
-    }
-}
-
-/// What to do with a field block that has arrived.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Handling {
-    /// Decode it and use it.
-    Deliver,
-    /// Decode it to keep the compression state, then drop it: the stream was
-    /// reset by us and the frame was already in flight (5.1, "closed").
-    Discard,
-    /// Decode it, drop it and send RST_STREAM with REFUSED_STREAM for the
-    /// stream (the new stream or the promise is over a limit).
-    Refuse,
-}
-
-/// What a frame did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Event {
-    /// DATA took `len` octets of the windows (padding counts). Give them back
-    /// with [`Connection::grant`] once the application has used them.
-    Data {
-        stream: u32,
-        len: u32,
-        end_stream: bool,
-        /// The stream was reset by us; drop the data.
-        discard: bool,
-    },
-    /// Part of a field block was held; more frames follow.
-    Continued,
-    /// A whole field block is in [`Connection::block`]: hand it to the HPACK
-    /// decoder, in the order they arrive.
-    Block {
-        stream: u32,
-        end_stream: bool,
-        /// For a PUSH_PROMISE, the stream it promises.
-        promised: Option<u32>,
-        how: Handling,
-    },
-    Priority {
-        stream: u32,
-    },
-    /// The peer reset the stream.
-    Reset {
-        stream: u32,
-        code: Code,
-    },
-    /// The peer's settings, now in [`Connection::peer`]: acknowledge them with
-    /// `write_settings_ack` and tell the HPACK encoder
-    /// `header_table_size`.
-    Settings,
-    /// The peer applied our oldest unacknowledged settings, which are now in
-    /// [`Connection::local`]: tell the HPACK decoder `header_table_size`.
-    SettingsAck(Settings),
-    /// Answer with `write_ping(data, true)`.
-    Ping {
-        data: [u8; 8],
-    },
-    PingAck {
-        data: [u8; 8],
-    },
-    GoAway {
-        last_stream: u32,
-        code: Code,
-    },
-    WindowUpdate {
-        stream: u32,
-        increment: u32,
-    },
-    /// A frame of an unknown type, or a WINDOW_UPDATE, PRIORITY or RST_STREAM
-    /// for a stream that is gone.
-    Ignored,
-}
+pub use types::{Config, ConfigError, Event, Handling, Role, State};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum S {
@@ -158,7 +42,7 @@ struct Cont {
     frames: usize,
 }
 
-const RESETS: usize = 64;
+const SKIPPED: usize = 16;
 const PENDING_SETTINGS: usize = 16;
 
 pub struct Connection {
@@ -178,7 +62,12 @@ pub struct Connection {
     conn_recv: Window,
     block: Vec<u8>,
     cont: Option<Cont>,
-    resets: VecDeque<u32>,
+    resets: BTreeSet<u32>,
+    reset_order: VecDeque<u32>,
+    /// Ranges of peer-initiated ids that were skipped (5.1.1), newest last.
+    skipped: VecDeque<(u32, u32)>,
+    /// Octets of DATA charged to the connection window and dropped.
+    unreturned: u32,
     goaway: Option<(u32, Code)>,
     work: u64,
 }
@@ -190,8 +79,9 @@ enum Class {
 }
 
 impl Connection {
-    pub fn new(role: Role, cfg: Config) -> Self {
-        Connection {
+    pub fn new(role: Role, cfg: Config) -> Result<Self, ConfigError> {
+        cfg.validate()?;
+        Ok(Connection {
             role,
             local: Settings::default(),
             peer: Settings::default(),
@@ -207,11 +97,14 @@ impl Connection {
             conn_recv: Window::new(65_535),
             block: Vec::new(),
             cont: None,
-            resets: VecDeque::new(),
+            resets: BTreeSet::new(),
+            reset_order: VecDeque::new(),
+            skipped: VecDeque::new(),
+            unreturned: 0,
             goaway: None,
             work: 0,
             cfg,
-        }
+        })
     }
 
     /// The settings to send first (the connection preface's SETTINGS, 3.4):
@@ -327,11 +220,62 @@ impl Connection {
         self.resets.contains(&id)
     }
 
+    /// Remember a stream we reset, so frames the peer had in flight are
+    /// dropped quietly. The memory holds twice the stream cap, more than can
+    /// be reset within a round trip.
     fn remember_reset(&mut self, id: u32) {
-        if self.resets.len() == RESETS {
-            self.resets.pop_front();
+        if self.resets.insert(id) {
+            self.reset_order.push_back(id);
+            while self.reset_order.len() > 2 * self.cfg.max_streams as usize + 1 {
+                if let Some(old) = self.reset_order.pop_front() {
+                    self.resets.remove(&old);
+                }
+            }
         }
-        self.resets.push_back(id);
+    }
+
+    /// Note the ids the peer skipped by opening `id` (5.1.1).
+    fn note_skipped(&mut self, id: u32) {
+        let expected = match self.last_peer {
+            0 if self.role == Role::Server => 1,
+            0 => 2,
+            n => n + 2,
+        };
+        if id > expected {
+            if self.skipped.len() == SKIPPED {
+                self.skipped.pop_front();
+            }
+            self.skipped.push_back((expected, id - 2));
+        }
+    }
+
+    fn was_skipped(&self, id: u32) -> bool {
+        self.skipped.iter().any(|&(lo, hi)| (lo..=hi).contains(&id))
+    }
+
+    /// The error for a frame that opens or uses a stream that is closed and
+    /// was not reset by us: a skipped identifier is an unexpected one
+    /// (PROTOCOL_ERROR, 5.1.1), a finished stream is STREAM_CLOSED (5.1).
+    fn closed_error<T>(&self, id: u32) -> Result<T, Failure> {
+        conn(if self.was_skipped(id) {
+            Code::ProtocolError
+        } else {
+            Code::StreamClosed
+        })
+    }
+
+    /// The octets of DATA that were charged to the connection window and then
+    /// dropped (frames on a stream we reset, or that caused a stream error):
+    /// the application will never use them, so give them back with
+    /// `grant(0, n)` and a WINDOW_UPDATE. Resets the count.
+    pub fn take_unreturned(&mut self) -> u32 {
+        core::mem::take(&mut self.unreturned)
+    }
+
+    /// The highest stream the peer has initiated, opened, reserved or had
+    /// refused: what a GOAWAY's last stream id says (6.8).
+    pub fn last_peer_stream(&self) -> u32 {
+        self.last_peer
     }
 
     /// Take a stream out of the table, keeping the counts.
@@ -444,7 +388,14 @@ impl Connection {
             }
             Frame::WindowUpdate { stream, increment } => self.on_window(stream, increment),
             Frame::Unknown { .. } => Ok(Event::Ignored),
-            Frame::Invalid { stream, code } => Err(Failure::Stream(stream, code)),
+            Frame::Invalid { ty, stream, code } => match self.class(stream) {
+                // No RST_STREAM may be sent on an idle stream (5.1): a
+                // WINDOW_UPDATE there is the connection's error, and a bad
+                // PRIORITY is no use to anyone.
+                Class::Idle if ty == crate::frame::WINDOW_UPDATE => conn(Code::ProtocolError),
+                Class::Idle => Ok(Event::Ignored),
+                _ => Err(Failure::Stream(stream, code)),
+            },
         }
     }
 
@@ -462,15 +413,22 @@ impl Connection {
         };
         match self.class(id) {
             Class::Idle => conn(Code::ProtocolError),
-            Class::Closed if self.was_reset(id) => Ok(ev(true)),
-            Class::Closed => conn(Code::StreamClosed),
+            Class::Closed if self.was_reset(id) => {
+                self.unreturned = self.unreturned.saturating_add(len);
+                Ok(ev(true))
+            }
+            Class::Closed => self.closed_error(id),
             Class::Active => {
                 let s = self.streams.get_mut(&id).unwrap();
                 match s.state {
                     S::ReservedRemote => conn(Code::ProtocolError),
-                    S::HalfRemote => Err(Failure::Stream(id, Code::StreamClosed)),
+                    S::HalfRemote => {
+                        self.unreturned = self.unreturned.saturating_add(len);
+                        Err(Failure::Stream(id, Code::StreamClosed))
+                    }
                     S::Open | S::HalfLocal => {
                         if !s.recv.consume(len) {
+                            self.unreturned = self.unreturned.saturating_add(len);
                             return Err(Failure::Stream(id, Code::FlowControlError));
                         }
                         if end_stream {
@@ -536,6 +494,7 @@ impl Connection {
                 if self.is_local(id) || self.role == Role::Client {
                     return conn(Code::ProtocolError);
                 }
+                self.note_skipped(id);
                 self.last_peer = id;
                 if self.open_peer >= self.cap_peer() {
                     how = Handling::Refuse;
@@ -550,7 +509,7 @@ impl Connection {
                 }
             }
             Class::Closed if self.was_reset(id) => how = Handling::Discard,
-            Class::Closed => return conn(Code::StreamClosed),
+            Class::Closed => return self.closed_error(id),
             Class::Active => {
                 let s = self.streams.get_mut(&id).unwrap();
                 match s.state {
@@ -603,13 +562,15 @@ impl Connection {
         match self.class(id) {
             Class::Idle => return conn(Code::ProtocolError),
             Class::Closed if self.was_reset(id) => how = Handling::Refuse,
-            Class::Closed => return conn(Code::StreamClosed),
+            // 6.6: only on an open or half-closed (local) stream of ours.
+            Class::Closed => return conn(Code::ProtocolError),
             Class::Active => match self.streams[&id].state {
                 S::Open | S::HalfLocal => {}
-                S::HalfRemote => return conn(Code::StreamClosed),
+                S::HalfRemote => return conn(Code::ProtocolError),
                 S::ReservedRemote => return conn(Code::ProtocolError),
             },
         }
+        self.note_skipped(promised);
         self.last_peer = promised;
         if how == Handling::Deliver && self.open_peer + self.reserved >= self.cap_peer() {
             how = Handling::Refuse;
@@ -679,7 +640,8 @@ impl Connection {
             for s in self.streams.values_mut() {
                 self.work += 1;
                 if !s.recv.shift(delta) {
-                    return overflow();
+                    // Our own window, not the peer's fault.
+                    return conn(Code::InternalError);
                 }
             }
         }

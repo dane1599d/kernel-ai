@@ -74,11 +74,15 @@ fn padding_at_or_past_the_payload_is_a_protocol_error() {
     // HEADERS and PUSH_PROMISE.
     assert_eq!(dec(&raw(1, 8 | 4, 1, &[4, 0x82, 0, 0])), Err(PROTO));
     assert_eq!(dec(&raw(5, 8 | 4, 1, &[9, 0, 0, 0, 2, 0x82])), Err(PROTO));
-    // HEADERS with a PRIORITY that the padding would eat: too small a payload.
+    // Padding that eats the priority fields or the promised id is the
+    // PROTOCOL_ERROR; a payload too short for them is a FRAME_SIZE_ERROR.
     assert_eq!(
         dec(&raw(1, 8 | 0x20, 1, &[4, 0, 0, 0, 3, 9, 0, 0])),
-        Err(SIZE)
+        Err(PROTO)
     );
+    assert_eq!(dec(&raw(5, 8 | 4, 1, &[2, 0, 0, 0, 2])), Err(PROTO));
+    assert_eq!(dec(&raw(1, 8 | 0x20, 1, &[0, 1, 2])), Err(SIZE));
+    assert_eq!(dec(&raw(5, 8 | 4, 1, &[0, 0, 0])), Err(SIZE));
     // The same padding in the very frame where it is fine.
     assert!(dec(&raw(1, 8 | 4, 1, &[2, 0x82, 0, 0])).unwrap().is_some());
 }
@@ -124,21 +128,26 @@ fn rst_stream_priority_and_window_update_with_bad_lengths() {
         assert_eq!(
             f,
             Frame::Invalid {
+                ty: 2,
                 stream: 3,
                 code: Code::FrameSizeError
             },
             "{n}"
         );
+        // On an idle stream no RST may follow: it is dropped. On a stream
+        // that exists it is the stream's error.
         let mut s = server();
+        assert_eq!(s.recv(&f), Ok(Event::Ignored));
+        feed(&mut s, &headers(3, false, true, b"\x82")).unwrap();
         assert_eq!(s.recv(&f), Err(Failure::Stream(3, Code::FrameSizeError)));
     }
     // A stream that depends on itself.
     let b = raw(2, 0, 3, &[0, 0, 0, 3, 7]);
     let (f, _) = dec(&b).unwrap().unwrap();
-    assert_eq!(
-        server().recv(&f),
-        Err(Failure::Stream(3, Code::ProtocolError))
-    );
+    let mut s = server();
+    assert_eq!(s.recv(&f), Ok(Event::Ignored), "idle: no RST may follow");
+    feed(&mut s, &headers(3, false, true, b"\x82")).unwrap();
+    assert_eq!(s.recv(&f), Err(Failure::Stream(3, Code::ProtocolError)));
     // PRIORITY on stream 0.
     assert_eq!(dec(&raw(2, 0, 0, &[0; 5])), Err(PROTO));
 }
@@ -184,9 +193,9 @@ fn settings_with_bad_values_or_shapes() {
     }
     assert_eq!(dec(&raw(4, 0, 1, &[])), Err(PROTO));
     // A client takes no ENABLE_PUSH of 1 from a server (and may from a client).
-    let mut c = Connection::new(Role::Client, Config::default());
+    let mut c = Connection::new(Role::Client, Config::default()).unwrap();
     assert_eq!(feed(&mut c, &st(2, 1)), Err(PROTO));
-    let mut s = Connection::new(Role::Server, Config::default());
+    let mut s = Connection::new(Role::Server, Config::default()).unwrap();
     assert_eq!(feed(&mut s, &st(2, 1)), Ok(Event::Settings));
     // An acknowledgement of nothing.
     let mut s = server();
@@ -203,7 +212,7 @@ fn the_first_frame_must_be_a_settings() {
         raw(6, 0, 0, &[0; 8]),
         raw(0x77, 0, 0, b"x"),
     ] {
-        let mut s = Connection::new(Role::Server, Config::default());
+        let mut s = Connection::new(Role::Server, Config::default()).unwrap();
         assert_eq!(feed(&mut s, &bytes), Err(PROTO));
     }
 }
@@ -265,7 +274,7 @@ fn an_initial_window_size_that_overflows_a_stream_window_is_a_connection_error()
         ..defaults()
     };
     let e = s.send_settings(small).unwrap();
-    assert_eq!(e, [(3, 100), (4, 100)]);
+    assert_eq!(e, [(2, 0), (3, 100), (4, 100)]);
     feed(&mut s, &ack_bytes()).unwrap();
     assert_eq!(s.recv_window(1), Some(100));
     // DATA beyond the shrunken window is the stream's flow control error.
@@ -340,13 +349,13 @@ fn frames_on_idle_streams() {
     assert_eq!(feed(&mut s, &data(2, b"x", false)), Err(PROTO));
     assert_eq!(feed(&mut s, &window_update(2, 1)), Err(PROTO));
     // A reserved stream takes only HEADERS, RST_STREAM and PRIORITY.
-    let (_, mut c) = pair(defaults(), defaults());
+    let (_, mut c) = pair(defaults(), push_on());
     let id = c.open(true).unwrap();
     let mut v = vec![];
     frame::write_push_promise(&mut v, id, 2, b"\x82", true, None);
     feed(&mut c, &v).unwrap();
     assert_eq!(feed(&mut c, &data(2, b"x", false)), Err(PROTO));
-    let (_, mut c) = pair(defaults(), defaults());
+    let (_, mut c) = pair(defaults(), push_on());
     let id = c.open(true).unwrap();
     feed(&mut c, &v_push(id)).unwrap();
     assert_eq!(feed(&mut c, &window_update(2, 1)), Err(PROTO));
@@ -403,9 +412,11 @@ fn frames_on_closed_streams() {
 fn stream_ids_going_backwards_and_parity() {
     let mut s = server();
     feed(&mut s, &headers(5, false, true, b"\x82")).unwrap();
-    // 3 was skipped, so it is closed (5.1.1): any frame for it is refused.
+    // 3 was skipped, so it is closed (5.1.1), and using it is an unexpected
+    // identifier: PROTOCOL_ERROR. A stream that really finished is
+    // STREAM_CLOSED (see frames_on_closed_streams).
     assert_eq!(s.state(3), State::Closed);
-    assert_eq!(feed(&mut s, &headers(3, false, true, b"\x82")), Err(CLOSED));
+    assert_eq!(feed(&mut s, &headers(3, false, true, b"\x82")), Err(PROTO));
     assert_eq!(
         feed(&mut s, &headers(5, false, true, b"\x82")),
         Ok(Event::Block {
@@ -426,7 +437,7 @@ fn stream_ids_going_backwards_and_parity() {
     assert_eq!(feed(&mut c, &headers(2, false, true, b"\x82")), Err(PROTO));
     assert_eq!(feed(&mut c, &headers(1, false, true, b"\x82")), Err(PROTO));
     // Promises: even, and above every one the server has used.
-    let mut c = client();
+    let mut c = client_push();
     let id = c.open(true).unwrap();
     let push = |assoc: u32, p: u32| {
         let mut v = vec![];
@@ -434,13 +445,13 @@ fn stream_ids_going_backwards_and_parity() {
         v
     };
     assert_eq!(feed(&mut c, &push(id, 3)), Err(PROTO), "odd");
-    let mut c = client();
+    let mut c = client_push();
     let id = c.open(true).unwrap();
     feed(&mut c, &push(id, 4)).unwrap();
     assert_eq!(feed(&mut c, &push(id, 2)), Err(PROTO), "backwards");
     assert_eq!(feed(&mut c, &push(id, 4)), Err(PROTO), "repeated");
     // A promise on a stream nobody opened, and from a server.
-    let mut c = client();
+    let mut c = client_push();
     assert_eq!(feed(&mut c, &push(1, 2)), Err(PROTO));
     let mut s = server();
     assert_eq!(feed(&mut s, &push(1, 2)), Err(PROTO));
@@ -464,11 +475,12 @@ fn a_stream_over_the_concurrent_limit_is_refused_after_its_block_is_read() {
             local,
             ..Config::default()
         },
-    );
+    )
+    .unwrap();
     let e = s.initial_settings();
     feed(&mut s, &settings_bytes(&[])).unwrap();
     feed(&mut s, &ack_bytes()).unwrap();
-    assert_eq!(e, [(3, 2)]);
+    assert_eq!(e, [(2, 0), (3, 2)]);
     feed(&mut s, &headers(1, false, true, b"\x82")).unwrap();
     feed(&mut s, &headers(3, false, true, b"\x82")).unwrap();
     // The third: the block is still handed over (to keep HPACK in step) with
@@ -512,7 +524,7 @@ fn a_continuation_flood_is_stopped_before_any_hpack_decoding() {
         max_header_frames: 10,
         ..Config::default()
     };
-    let mut s = Connection::new(Role::Server, cfg);
+    let mut s = Connection::new(Role::Server, cfg).unwrap();
     feed(&mut s, &settings_bytes(&[])).unwrap();
     // Bytes: a HEADERS and CONTINUATIONs of 300 until the cap.
     assert_eq!(
@@ -532,7 +544,7 @@ fn a_continuation_flood_is_stopped_before_any_hpack_decoding() {
     );
     assert!(s.block().len() <= 1000, "never held past the cap");
     // Exactly the cap is fine, and ends the block.
-    let mut s = Connection::new(Role::Server, cfg);
+    let mut s = Connection::new(Role::Server, cfg).unwrap();
     feed(&mut s, &settings_bytes(&[])).unwrap();
     feed(&mut s, &headers(1, false, false, &[0x82; 500])).unwrap();
     assert!(matches!(
@@ -541,14 +553,14 @@ fn a_continuation_flood_is_stopped_before_any_hpack_decoding() {
     ));
     assert_eq!(s.block().len(), 1000);
     // A HEADERS that is itself over the cap.
-    let mut s = Connection::new(Role::Server, cfg);
+    let mut s = Connection::new(Role::Server, cfg).unwrap();
     feed(&mut s, &settings_bytes(&[])).unwrap();
     assert_eq!(
         feed(&mut s, &headers(1, false, true, &[0x82; 1001])),
         Err(CALM)
     );
     // Frames: empty CONTINUATIONs cost nothing in bytes but are counted.
-    let mut s = Connection::new(Role::Server, cfg);
+    let mut s = Connection::new(Role::Server, cfg).unwrap();
     feed(&mut s, &settings_bytes(&[])).unwrap();
     feed(&mut s, &headers(1, false, false, &[])).unwrap();
     for i in 0..8 {
@@ -596,13 +608,13 @@ fn a_field_block_must_be_contiguous() {
     feed(&mut s, &headers(1, false, true, b"\x82")).unwrap();
     assert_eq!(feed(&mut s, &continuation(1, true, b"x")), Err(PROTO));
     // A PUSH_PROMISE's block likewise.
-    let mut c = client();
+    let mut c = client_push();
     let id = c.open(true).unwrap();
     let mut v = vec![];
     frame::write_push_promise(&mut v, id, 2, b"\x82", false, None);
     assert_eq!(feed(&mut c, &v), Ok(Event::Continued));
     assert_eq!(feed(&mut c, &data(id, b"x", false)), Err(PROTO));
-    let mut c = client();
+    let mut c = client_push();
     let id = c.open(true).unwrap();
     feed(&mut c, &v_push(id)).unwrap();
     let mut v = vec![];
@@ -649,7 +661,8 @@ fn our_own_sends_are_refused_in_the_wrong_state() {
     assert_eq!(c.grant(0, 0x7FFF_FFFF), Err(Window));
     assert_eq!(c.grant(99, 1), Err(NoStream));
     c.send_rst(id).unwrap();
-    assert_eq!(c.send_rst(id), Ok(()));
+    assert_eq!(c.send_rst(id), Err(NoStream), "already closed");
+    assert_eq!(c.send_rst(0), Err(BadState));
     assert_eq!(c.send_data(id, 1, false), Err(NoStream));
     assert_eq!(s.send_headers(2, false), Err(NoStream));
     for _ in 0..16 {

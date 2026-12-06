@@ -46,8 +46,8 @@ pub fn pair(server: Settings, client: Settings) -> (Connection, Connection) {
         local,
         ..Config::default()
     };
-    let mut s = Connection::new(Role::Server, cfg(server));
-    let mut c = Connection::new(Role::Client, cfg(client));
+    let mut s = Connection::new(Role::Server, cfg(server)).unwrap();
+    let mut c = Connection::new(Role::Client, cfg(client)).unwrap();
     let se = s.initial_settings();
     let ce = c.initial_settings();
     assert_eq!(feed(&mut c, &settings_bytes(&se)), Ok(Event::Settings));
@@ -69,14 +69,38 @@ pub fn defaults() -> Settings {
 
 /// A server that has received the client's SETTINGS (so frames may follow).
 pub fn server() -> Connection {
-    let mut s = Connection::new(Role::Server, Config::default());
+    let mut s = Connection::new(Role::Server, Config::default()).unwrap();
     assert_eq!(feed(&mut s, &settings_bytes(&[])), Ok(Event::Settings));
     s
 }
 
 /// A client that has received the server's SETTINGS.
+/// Settings that accept server push (the default refuses it).
+pub fn push_on() -> Settings {
+    Settings {
+        enable_push: true,
+        ..defaults()
+    }
+}
+
+/// A client that accepts push, with its own settings acknowledged.
+pub fn client_push() -> Connection {
+    let cfg = Config {
+        local: push_on(),
+        ..Config::default()
+    };
+    let mut c = Connection::new(Role::Client, cfg).unwrap();
+    c.initial_settings();
+    assert_eq!(feed(&mut c, &settings_bytes(&[])), Ok(Event::Settings));
+    assert!(matches!(
+        feed(&mut c, &ack_bytes()),
+        Ok(Event::SettingsAck(_))
+    ));
+    c
+}
+
 pub fn client() -> Connection {
-    let mut c = Connection::new(Role::Client, Config::default());
+    let mut c = Connection::new(Role::Client, Config::default()).unwrap();
     assert_eq!(feed(&mut c, &settings_bytes(&[])), Ok(Event::Settings));
     c
 }

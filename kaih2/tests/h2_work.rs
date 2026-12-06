@@ -81,7 +81,8 @@ fn the_stream_table_never_passes_its_cap_however_many_arrive() {
             local,
             ..Config::default()
         },
-    );
+    )
+    .unwrap();
     s.initial_settings();
     feed(&mut s, &settings_bytes(&[])).unwrap();
     feed(&mut s, &ack_bytes()).unwrap();
@@ -108,7 +109,7 @@ fn a_flood_of_tiny_continuations_ends_at_the_frame_cap() {
         max_header_frames: 32,
         ..Config::default()
     };
-    let mut s = Connection::new(Role::Server, cfg);
+    let mut s = Connection::new(Role::Server, cfg).unwrap();
     feed(&mut s, &settings_bytes(&[])).unwrap();
     let mut v = headers(1, false, false, b"\x82");
     for _ in 0..100_000 {
@@ -143,7 +144,7 @@ fn noise_never_panics_and_costs_a_step_a_frame() {
             i += 9 + (rng(&mut seed) % 16) as usize;
         }
         for role in [Role::Server, Role::Client] {
-            let mut c = Connection::new(role, Config::default());
+            let mut c = Connection::new(role, Config::default()).unwrap();
             // Start past the first-frame rule half the time.
             if round % 2 == 0 {
                 feed(&mut c, &settings_bytes(&[])).unwrap();

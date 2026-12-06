@@ -103,7 +103,7 @@ fn frames_allocate_nothing_and_floods_allocate_within_the_caps() {
         max_header_frames: 100_000,
         ..Config::default()
     };
-    let mut s = Connection::new(Role::Server, cfg);
+    let mut s = Connection::new(Role::Server, cfg).unwrap();
     feed(&mut s, &settings_bytes(&[])).unwrap();
     let mut flood = headers(1, false, false, &[0x82; 1000]);
     for _ in 0..10_000 {
@@ -128,7 +128,8 @@ fn frames_allocate_nothing_and_floods_allocate_within_the_caps() {
             local,
             ..Config::default()
         },
-    );
+    )
+    .unwrap();
     s.initial_settings();
     feed(&mut s, &settings_bytes(&[])).unwrap();
     feed(&mut s, &ack_bytes()).unwrap();
@@ -155,6 +156,11 @@ fn frames_allocate_nothing_and_floods_allocate_within_the_caps() {
         }
         assert_eq!(refused, 9994);
     });
-    // The reset memory is a small ring; its growth is a handful of calls.
-    assert!(calls <= 8, "{calls} allocations for 9994 refused streams");
+    // The memory of reset streams is a set of at most twice the stream cap
+    // (a tree node now and then), so under one allocation a refused stream and
+    // nothing for the block, which reuses its buffer.
+    assert!(
+        calls < 9994 / 2,
+        "{calls} allocations for 9994 refused streams"
+    );
 }

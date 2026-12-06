@@ -127,6 +127,8 @@ pub enum Frame<'a> {
     /// consumed whole; [`crate::Connection::recv`] turns it into the stream
     /// error.
     Invalid {
+        /// The frame type that was bad.
+        ty: u8,
         stream: u32,
         code: Code,
     },
@@ -174,16 +176,25 @@ pub fn peek(buf: &[u8], max_len: u32) -> Result<Option<Header>, Failure> {
     }))
 }
 
-/// Remove the padding of a padded frame, leaving what it carries.
-fn unpad(flags: u8, payload: &[u8]) -> Result<&[u8], Failure> {
+/// Remove the padding of a padded frame, leaving what it carries. `fixed` is
+/// how many octets of fields (priority, promised id) the frame must hold
+/// besides the padding: fewer than that in all is a FRAME_SIZE_ERROR, padding
+/// that eats into them is a PROTOCOL_ERROR (6.1, 6.2, 6.6).
+fn unpad(flags: u8, payload: &[u8], fixed: usize) -> Result<&[u8], Failure> {
     if flags & PADDED == 0 {
-        return Ok(payload);
+        return if payload.len() < fixed {
+            conn(Code::FrameSizeError)
+        } else {
+            Ok(payload)
+        };
     }
     let Some((&pad, rest)) = payload.split_first() else {
         return conn(Code::FrameSizeError);
     };
-    // 6.1: padding the length of the payload or more is a PROTOCOL_ERROR.
-    if pad as usize > rest.len() {
+    if rest.len() < fixed {
+        return conn(Code::FrameSizeError);
+    }
+    if pad as usize > rest.len() - fixed {
         return conn(Code::ProtocolError);
     }
     Ok(&rest[..rest.len() - pad as usize])
@@ -225,15 +236,13 @@ pub fn decode(buf: &[u8], max_len: u32) -> Result<Option<(Frame<'_>, usize)>, Fa
         DATA => Frame::Data {
             stream: s,
             end_stream: fl & END_STREAM != 0,
-            data: unpad(fl, p)?,
+            data: unpad(fl, p, 0)?,
             flow_len: h.len,
         },
         HEADERS => {
-            let inner = unpad(fl, p)?;
-            let (priority, fragment) = if fl & PRIORITY_FLAG != 0 {
-                if inner.len() < 5 {
-                    return conn(Code::FrameSizeError);
-                }
+            let has_priority = fl & PRIORITY_FLAG != 0;
+            let inner = unpad(fl, p, if has_priority { 5 } else { 0 })?;
+            let (priority, fragment) = if has_priority {
                 (Some(priority(inner)), &inner[5..])
             } else {
                 (None, inner)
@@ -247,6 +256,7 @@ pub fn decode(buf: &[u8], max_len: u32) -> Result<Option<(Frame<'_>, usize)>, Fa
             }
         }
         PRIORITY if p.len() != 5 => Frame::Invalid {
+            ty: PRIORITY,
             stream: s,
             code: Code::FrameSizeError,
         },
@@ -254,6 +264,7 @@ pub fn decode(buf: &[u8], max_len: u32) -> Result<Option<(Frame<'_>, usize)>, Fa
             let priority = priority(p);
             if priority.dependency == s {
                 Frame::Invalid {
+                    ty: PRIORITY,
                     stream: s,
                     code: Code::ProtocolError,
                 }
@@ -281,10 +292,7 @@ pub fn decode(buf: &[u8], max_len: u32) -> Result<Option<(Frame<'_>, usize)>, Fa
             Frame::Settings { ack, entries }
         }
         PUSH_PROMISE => {
-            let inner = unpad(fl, p)?;
-            if inner.len() < 4 {
-                return conn(Code::FrameSizeError);
-            }
+            let inner = unpad(fl, p, 4)?;
             let promised = be32(inner) & 0x7FFF_FFFF;
             if promised == 0 {
                 return conn(Code::ProtocolError);
@@ -313,6 +321,7 @@ pub fn decode(buf: &[u8], max_len: u32) -> Result<Option<(Frame<'_>, usize)>, Fa
             match (increment, s) {
                 (0, 0) => return conn(Code::ProtocolError),
                 (0, _) => Frame::Invalid {
+                    ty: WINDOW_UPDATE,
                     stream: s,
                     code: Code::ProtocolError,
                 },
