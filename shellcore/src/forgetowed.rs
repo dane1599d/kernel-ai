@@ -4,9 +4,10 @@
 //! time (a server's app round holds it until the server answers) is owed: it
 //! is sent again before the next `act` request, which would carry that
 //! conversation, and while llm still does not take it, that request is not
-//! sent; the shell also tries it again on its idle tick. A shell that starts
-//! owes one: it holds no conversation of its own, and llm may still hold the
-//! one from before a restart, with a `new` the old shell owed.
+//! sent; the shell also tries it again on its idle tick. A shell the
+//! supervisor restarted owes one: it holds no conversation of its own, and llm
+//! may still hold the one from before the restart, with a `new` the old shell
+//! owed. The boot's first shell owes none, since llm has taken no request yet.
 
 use alloc::format;
 use alloc::string::String;
@@ -24,6 +25,15 @@ impl ForgetOwed {
     /// One owed from the start: the shell's.
     pub const fn owed() -> Self {
         Self(Cell::new(true))
+    }
+
+    /// What a shell starting with the supervisor's `restart=` word owes: one
+    /// unless it is the boot's first start (`0`); without the word, one too.
+    pub fn at_start(restart: Option<&str>) -> Self {
+        match restart {
+            Some("0") => Self::new(),
+            _ => Self::owed(),
+        }
     }
 
     /// `new` was sent and `took` is llm's answer: owed until llm takes one.
@@ -74,6 +84,23 @@ mod tests {
         // A shell that starts owes one, sent before anything else.
         let start = ForgetOwed::owed();
         assert!(start.settle(|| send(Ok(()))).is_ok());
+        assert_eq!(sends.get(), 3);
+    }
+
+    /// The boot's first shell sends llm no `new` (the boot cases count llm's
+    /// replies); a restarted one, or one that cannot tell, sends one.
+    #[test]
+    fn only_a_restarted_shell_owes_a_new_at_its_start() {
+        let sends = Cell::new(0);
+        let send = || {
+            sends.set(sends.get() + 1);
+            Ok(())
+        };
+        assert!(ForgetOwed::at_start(Some("0")).settle(send).is_ok());
+        assert_eq!(sends.get(), 0, "first start: nothing owed");
+        for restart in [Some("1"), Some("12"), None] {
+            assert!(ForgetOwed::at_start(restart).settle(send).is_ok());
+        }
         assert_eq!(sends.get(), 3);
     }
 }

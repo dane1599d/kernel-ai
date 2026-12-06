@@ -597,7 +597,7 @@ fn main() -> i32 {
             desktop_looked_ns: core::cell::Cell::new(0),
             desktop_started: core::cell::Cell::new(false),
             held: core::cell::RefCell::default(),
-            forget_owed: shellcore::forgetowed::ForgetOwed::owed(),
+            forget_owed: shellcore::forgetowed::ForgetOwed::at_start(arg(&args, "restart")),
             forget_tried_ns: core::cell::Cell::new(0),
         })
     };
