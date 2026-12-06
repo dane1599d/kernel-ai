@@ -3,6 +3,9 @@
 //! that point nowhere, and the caps. Each is an `Error`, never a panic, and
 //! the work stays linear in the input.
 
+// The tests spell `0x80 | 0` and clone a track to say what each case is.
+#![allow(clippy::cloned_ref_to_slice_refs, clippy::identity_op)]
+
 mod common;
 use common::*;
 use kaiwebm::{Demuxer, Error, Limits};
