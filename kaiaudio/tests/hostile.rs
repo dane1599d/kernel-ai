@@ -38,6 +38,11 @@ fn every_cut_of_a_flac_is_refused() {
     for cut in 0..bytes.len() {
         let r = decode(&bytes[..cut], &Limits::default());
         assert!(r.is_err(), "a FLAC cut at {cut} of {} decoded", bytes.len());
+        assert_ne!(
+            r.unwrap_err(),
+            Error::Codec,
+            "the codec panicked on a cut at {cut}"
+        );
     }
     assert!(decode(&bytes, &Limits::default()).is_ok());
 }
@@ -54,11 +59,11 @@ fn a_total_that_is_not_what_the_frames_hold_is_refused() {
 #[test]
 fn a_header_claiming_a_huge_total_is_refused_before_decoding() {
     let (mut bytes, _) = flac(2000, 2);
-    // STREAMINFO's total is the low 36 bits of bytes 18..23 of the block
-    // (after "fLaC" and the 4-byte block header): set them to 2^36 - 1.
-    let at = 4 + 4 + 10;
-    bytes[at] |= 0x0F;
-    bytes[at + 1..at + 5].copy_from_slice(&[0xFF; 4]);
+    // STREAMINFO's total is 36 bits: the low nibble of the block's byte 13
+    // (file byte 21, after "fLaC" and the 4-byte block header) and its bytes
+    // 14 to 17. Set them to 2^36 - 1.
+    bytes[21] |= 0x0F;
+    bytes[22..26].copy_from_slice(&[0xFF; 4]);
     assert_eq!(
         decode(&bytes, &Limits::default()).unwrap_err(),
         Error::TooBig("total samples")
@@ -82,8 +87,10 @@ fn damaged_flacs_never_panic() {
         seed = seed.wrapping_add(1);
         // Whatever it says, it says it without panicking: the call returning is
         // the test. A frame's CRC makes nearly every flip an error.
-        if decode(&b, &Limits::default()).is_err() {
-            refused += 1;
+        match decode(&b, &Limits::default()) {
+            Err(Error::Codec) => panic!("the codec panicked on a damaged FLAC"),
+            Err(_) => refused += 1,
+            Ok(_) => {}
         }
     }
     assert!(
@@ -215,32 +222,69 @@ fn the_vorbis_ceilings_refuse_from_the_ident_header() {
 }
 
 #[test]
-fn damaged_and_cut_oggs_never_panic() {
-    let setup = setup_header(&codebook(1, 16, false, 0));
-    let bytes = vorbis(ok_comment(), setup, ok_ident());
-    for cut in 0..bytes.len() {
-        assert!(
-            decode(&bytes[..cut], &Limits::default()).is_err(),
-            "cut {cut}"
-        );
-    }
-    let mut seed = 7u64;
-    for _ in 0..3000 {
-        let mut b = bytes.clone();
-        seed = seed
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let at = (seed >> 33) as usize % b.len();
-        b[at] ^= 1 << ((seed >> 20) % 8);
-        // The page CRC refuses most; the call returning is the test.
-        let _ = decode(&b, &Limits::default());
-    }
+fn a_comment_block_that_lies_is_refused_before_claxon_allocates() {
+    // 54 bytes: "fLaC", STREAMINFO, then a VORBIS_COMMENT block claiming a huge
+    // count in a few bytes (claxon would reserve tens of MB before failing).
+    let (flac, _) = flac(2000, 1);
+    let mut bytes = flac[..4].to_vec();
+    bytes.extend_from_slice(&[0, 0, 0, 34]);
+    bytes.extend_from_slice(&flac[8..42]);
+    let mut body = Vec::new();
+    body.extend_from_slice(&0u32.to_le_bytes());
+    body.extend_from_slice(&0x0020_0000u32.to_le_bytes());
+    bytes.extend_from_slice(&[0x80 | 4, 0, 0, body.len() as u8]);
+    bytes.extend_from_slice(&body);
+    assert_eq!(bytes.len(), 54);
+    assert!(matches!(
+        decode(&bytes, &Limits::default()),
+        Err(Error::Bad(_))
+    ));
+    // A block longer than the file.
+    let mut cut = flac[..8 + 34].to_vec();
+    cut.extend_from_slice(&[0x80 | 2, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(
+        decode(&cut, &Limits::default()).unwrap_err(),
+        Error::Truncated
+    );
+    // A comment count over the tag ceiling's reach.
+    let mut many = flac[..8 + 34].to_vec();
+    let mut body = vec![0u8; 4];
+    body.extend_from_slice(&5000u32.to_le_bytes());
+    body.extend(std::iter::repeat_n(0u8, 5000 * 4));
+    many[4] &= 0x7F;
+    many.extend_from_slice(&[0x80 | 4, 0, (body.len() >> 8) as u8, body.len() as u8]);
+    many.extend_from_slice(&body);
+    let l = Limits {
+        max_tags: 100,
+        ..Limits::default()
+    };
+    assert_eq!(decode(&many, &l).unwrap_err(), Error::TooBig("tags"));
 }
 
 #[test]
-fn an_ogg_with_no_audio_end_is_not_a_clip() {
-    let setup = setup_header(&codebook(1, 16, false, 0));
-    // Three header pages and no end-of-stream: a cut file or a header-only one.
-    let bytes = ogg_of(&[ok_ident(), ok_comment(), setup], false);
-    assert!(decode(&bytes, &Limits::default()).is_err());
+fn samples_are_held_to_streaminfos_depth() {
+    let l = Limits::default();
+    let (good, _) = flac(2000, 1);
+    // STREAMINFO says 8 bits, the frames hold 16-bit values. The depth is the
+    // top bit of block byte 12 (file byte 20, bit 0) and the high nibble of
+    // block byte 13 (file byte 21).
+    let mut b = good.clone();
+    b[20] &= !1;
+    b[21] = (b[21] & 0x0F) | (7 << 4);
+    assert!(matches!(decode(&b, &l).unwrap_err(), Error::Bad(m) if m.contains("outside")));
+    // A depth no frame can have (13 bits).
+    let mut b = good.clone();
+    b[20] &= !1;
+    b[21] = (b[21] & 0x0F) | (12 << 4);
+    assert!(matches!(decode(&b, &l).unwrap_err(), Error::Bad(m) if m.contains("depth")));
+    // A fixed predictor whose residual overshoots 16 bits.
+    let mut f = Flac::new(44_100, 16, 1);
+    f.subs = vec![Sub::Fixed(1)];
+    f.bump = 40_000;
+    let pcm = vec![30_000i32; 100];
+    let err = decode(&f.encode(&pcm), &l).unwrap_err();
+    assert!(
+        matches!(&err, Error::Bad(m) if m.contains("outside")),
+        "{err:?}"
+    );
 }

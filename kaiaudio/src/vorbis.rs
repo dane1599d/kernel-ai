@@ -4,9 +4,9 @@
 //! Only the first logical stream is decoded; packets of any other stream in
 //! the file are skipped. Decoded to 16 bits.
 
-use crate::{Audio, Error, Format, Limits, keep_tag, vguard};
+use crate::{Audio, Error, Format, Limits, make_room, vguard};
 use lewton::audio::{PreviousWindowRight, read_audio_packet_generic};
-use lewton::header::{HeaderReadError, read_header_comment, read_header_ident, read_header_setup};
+use lewton::header::{HeaderReadError, read_header_ident, read_header_setup};
 use lewton::samples::{InterleavedSamples, Samples};
 use ogg::{OggReadError, PacketReader};
 use std::io::{Cursor, ErrorKind};
@@ -40,6 +40,10 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
     if ident.blocksize_1 >= 32 || 1u32 << ident.blocksize_1 > limits.max_frame {
         return Err(Error::TooBig("frame size"));
     }
+    // lewton's residue type 2 sizes a u16 as channels x window.
+    if u32::from(ident.audio_channels) << ident.blocksize_1 > u32::from(u16::MAX) {
+        return Err(Error::TooBig("channels at this window size"));
+    }
 
     let next = |rdr: &mut PacketReader<Cursor<&[u8]>>| loop {
         let p = rdr.read_packet_expected().map_err(ogg_err)?;
@@ -48,10 +52,9 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
         }
     };
     let comment_packet = next(&mut rdr)?;
-    vguard::comment(&comment_packet.data)?;
-    let comment = read_header_comment(&comment_packet.data).map_err(header_err)?;
+    let (vendor, tags) = vguard::comment(&comment_packet.data, limits)?;
     let setup_packet = next(&mut rdr)?;
-    vguard::setup(&setup_packet.data)?;
+    vguard::setup(&setup_packet.data, ident.audio_channels)?;
     let setup = read_header_setup(
         &setup_packet.data,
         ident.audio_channels,
@@ -60,11 +63,6 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
     .map_err(header_err)?;
 
     let channels = usize::from(ident.audio_channels);
-    let mut tags = Vec::new();
-    for (key, value) in &comment.comment_list {
-        keep_tag(&mut tags, key, value, limits);
-    }
-
     let mut pwr = PreviousWindowRight::new();
     let mut absgp: Option<u64> = None;
     let mut samples: Vec<i32> = Vec::new();
@@ -82,17 +80,25 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
             )?;
         // The last packet is cut to the last page's granule position, as the
         // spec and libvorbis do.
+        let granule = packet.absgp_page();
         if let (Some(at), true) = (absgp, packet.last_in_stream()) {
-            pcm.truncate(packet.absgp_page().saturating_sub(at) as usize);
+            let keep = granule.saturating_sub(at).min(pcm.num_samples() as u64);
+            pcm.truncate(keep as usize);
         }
         if packet.last_in_page() {
-            absgp = Some(packet.absgp_page());
+            // -1 says no packet ends on the page; a granule must not go back.
+            if granule != u64::MAX {
+                if absgp.is_some_and(|at| granule < at) {
+                    return Err(Error::Bad(
+                        "a page's granule position goes backwards".into(),
+                    ));
+                }
+                absgp = Some(granule);
+            }
         } else if let Some(at) = absgp.as_mut() {
-            *at += pcm.num_samples() as u64;
+            *at = at.saturating_add(pcm.num_samples() as u64);
         }
-        if (samples.len() + pcm.samples.len()) as u64 > limits.max_samples {
-            return Err(Error::TooBig("total samples"));
-        }
+        make_room(&mut samples, pcm.samples.len(), limits)?;
         samples.extend(pcm.samples.iter().map(|&s| i32::from(s)));
         if packet.last_in_stream() {
             ended = true;
@@ -109,7 +115,7 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
         rate: ident.audio_sample_rate,
         bits: 16,
         samples,
-        vendor: Some(comment.vendor),
+        vendor: Some(vendor),
         tags,
     })
 }

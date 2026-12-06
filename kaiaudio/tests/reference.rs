@@ -4,10 +4,13 @@
 //! source the encoder was given, and the decode must equal it bit for bit; for
 //! each `NAME.ogg`, `NAME.ref` is what `oggdec` (libvorbis) made of it, as
 //! little-endian i16, and ours must have the same length and stay within the
-//! bound below. Unset, the gate prints that it skipped and passes: nothing is
+//! bound below; and bit flips in the Ogg's pages, with their CRCs made again
+//! so that they reach the decoder, must never panic it. Unset, the gate prints that it skipped and passes: nothing is
 //! committed and the clips are not made on a developer's PC.
 
-use kaiaudio::{Format, Limits, decode};
+mod common;
+
+use kaiaudio::{Error, Format, Limits, decode};
 use std::path::Path;
 
 /// The Vorbis bound, in units of one 16-bit step: the largest single difference
@@ -112,6 +115,7 @@ fn against_the_reference_clips() {
             if worst > MAX_STEPS || rms > RMS_STEPS {
                 failed.push(format!("{name}: largest {worst}, rms {rms:.4}"));
             }
+            damaged(&name, &bytes, &mut failed);
         }
     }
     assert!(
@@ -119,4 +123,37 @@ fn against_the_reference_clips() {
         "only {flacs} FLAC and {oggs} Vorbis clips were found"
     );
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Flips bits in `bytes` (an Ogg Vorbis file from a real encoder), fixes the
+/// page CRCs, and decodes: any outcome but a codec panic is fine.
+fn damaged(name: &str, bytes: &[u8], failed: &mut Vec<String>) {
+    let mut seed = 0xDA3A_6ED0u64 ^ bytes.len() as u64;
+    let (mut ok, mut refused) = (0, 0);
+    for _ in 0..400 {
+        let mut b = bytes.to_vec();
+        for _ in 0..1 + seed % 3 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            // Half the flips land in the first pages, where the headers are.
+            let span = if (seed >> 60).is_multiple_of(2) {
+                b.len().min(8192)
+            } else {
+                b.len()
+            };
+            let at = (seed >> 20) as usize % span;
+            b[at] ^= 1 << ((seed >> 50) % 8);
+        }
+        common::vorbis::recrc(&mut b);
+        match decode(&b, &Limits::default()) {
+            Err(Error::Codec) => {
+                failed.push(format!("{name}: the codec panicked on a damaged copy"));
+                return;
+            }
+            Err(_) => refused += 1,
+            Ok(_) => ok += 1,
+        }
+    }
+    println!("{name}: 400 damaged copies: {ok} decoded, {refused} refused, none panicked");
 }

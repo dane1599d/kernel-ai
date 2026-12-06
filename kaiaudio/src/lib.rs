@@ -4,8 +4,16 @@
 //! [`decode`] sniffs the container (`OggS` or `fLaC`), checks the bytes and the
 //! header against [`Limits`] before any sample is made, and refuses a file that
 //! lies about itself: a header past a ceiling, a stream cut short, a FLAC whose
-//! `STREAMINFO` count is not what the frames hold. Nothing here panics on bad
-//! input; a panic inside a codec is caught and reported as [`Error::Codec`].
+//! `STREAMINFO` count is not what the frames hold. The header packets are
+//! walked first, field for field as the codec will read them, so that no length
+//! or count in a lying file reaches an allocation, a loop or a panic inside
+//! claxon or lewton.
+//!
+//! A codec panic is not meant to be reachable. The workspace builds with
+//! `panic = "abort"`, so outside tests a panic ends the process, and the sealed
+//! codec process treats that as a refusal of the file. [`Error::Codec`] is what
+//! a *test* build (which unwinds) sees, and the hostile tests assert it never
+//! comes back.
 //!
 //! Samples are `i32`, interleaved, at the stream's own depth ([`Audio::bits`]):
 //! a FLAC at 16 or 24 bits is bit-exact; Vorbis is decoded to 16 bits.
@@ -30,7 +38,11 @@ pub struct Limits {
     /// Frames per second.
     pub max_rate: u32,
     /// One codec frame (a FLAC block, a Vorbis long window), in samples per
-    /// channel.
+    /// channel. For Vorbis, `channels << log2(long window)` must also stay under
+    /// 65536 (lewton's residue type 2 sizes a `u16` from it), so 8 channels at
+    /// the largest window (8192) are refused. For FLAC the header's block size
+    /// is checked first, but a frame's own header is only checked once claxon
+    /// has made the block (at most 65535 x 8 samples, 2 MiB, whatever this is).
     pub max_frame: u32,
     /// Everything decoded, counted over all channels (frames x channels). Each
     /// is four bytes of output.
@@ -155,6 +167,24 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
     // The codecs are not meant to panic on bad input; a panic is a refusal, not
     // a crash.
     catch_unwind(AssertUnwindSafe(run)).unwrap_or(Err(Error::Codec))
+}
+
+/// Room for `add` more samples in `v`, within [`Limits::max_samples`]: growth is
+/// by doubling but never past the ceiling, and a failed allocation is a
+/// refusal, not an abort.
+pub(crate) fn make_room(v: &mut Vec<i32>, add: usize, limits: &Limits) -> Result<(), Error> {
+    let need = v.len().saturating_add(add);
+    if need as u64 > limits.max_samples {
+        return Err(Error::TooBig("total samples"));
+    }
+    if need > v.capacity() {
+        let target = need
+            .max(v.capacity().saturating_mul(2))
+            .min(limits.max_samples as usize);
+        v.try_reserve_exact(target - v.len())
+            .map_err(|_| Error::TooBig("total samples"))?;
+    }
+    Ok(())
 }
 
 /// Keeps `(key, value)` as a [`Tag`] if the ceilings allow.

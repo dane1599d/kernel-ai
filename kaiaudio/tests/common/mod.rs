@@ -3,6 +3,8 @@
 //! one partition) and an Ogg page writer for hand-built headers.
 #![allow(dead_code)]
 
+pub mod vorbis;
+
 pub struct Bits {
     pub out: Vec<u8>,
     acc: u64,
@@ -95,6 +97,8 @@ pub struct Flac {
     pub assign: Assign,
     /// The subframe kinds, taken in turn per frame and channel.
     pub subs: Vec<Sub>,
+    /// Added to the last residual of each fixed subframe, to overshoot.
+    pub bump: i64,
 }
 
 impl Flac {
@@ -108,6 +112,7 @@ impl Flac {
             tags: Vec::new(),
             assign: Assign::Independent,
             subs: vec![Sub::Verbatim],
+            bump: 0,
         }
     }
 
@@ -225,7 +230,7 @@ impl Flac {
         for (c, width) in cols.iter().zip(&widths) {
             let sub = self.subs[*turn % self.subs.len()];
             *turn += 1;
-            subframe(&mut body, c, *width, sub);
+            subframe(&mut body, c, *width, sub, self.bump);
         }
         body.align();
         let crc = crc16(&body.out);
@@ -234,7 +239,7 @@ impl Flac {
     }
 }
 
-fn subframe(b: &mut Bits, s: &[i64], width: u32, sub: Sub) {
+fn subframe(b: &mut Bits, s: &[i64], width: u32, sub: Sub, bump: i64) {
     b.put(0, 1);
     match sub {
         Sub::Constant => {
@@ -262,7 +267,7 @@ fn subframe(b: &mut Bits, s: &[i64], width: u32, sub: Sub) {
                 3 => &[3, -3, 1],
                 _ => &[4, -6, 4, -1],
             };
-            let res: Vec<i64> = (order..s.len())
+            let mut res: Vec<i64> = (order..s.len())
                 .map(|i| {
                     s[i] - coef
                         .iter()
@@ -271,6 +276,9 @@ fn subframe(b: &mut Bits, s: &[i64], width: u32, sub: Sub) {
                         .sum::<i64>()
                 })
                 .collect();
+            if let Some(last) = res.last_mut() {
+                *last += bump;
+            }
             b.put(0, 2); // Rice, 4-bit parameter
             b.put(0, 4); // one partition
             let fold = |r: i64| ((r << 1) ^ (r >> 63)) as u64;
@@ -330,7 +338,7 @@ pub fn signal(frames: usize, channels: usize, bits: u32) -> Vec<i32> {
 
 // ---- Ogg ----
 
-fn ogg_crc(data: &[u8]) -> u32 {
+pub fn ogg_crc(data: &[u8]) -> u32 {
     let mut c = 0u32;
     for &b in data {
         c ^= u32::from(b) << 24;

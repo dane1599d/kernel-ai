@@ -1,10 +1,75 @@
 //! FLAC over claxon, bit-exact at the stream's depth.
 
-use crate::{Audio, Error, Format, Limits, keep_tag};
+use crate::{Audio, Error, Format, Limits, keep_tag, make_room};
 use claxon::FlacReader;
 use claxon::FlacReaderOptions;
 
+/// The metadata blocks, walked before claxon reads them: claxon bounds a block's
+/// length by 10 MiB, not by the bytes there, and allocates from the vendor
+/// length and the comment count. A block longer than the file, or a comment
+/// block whose counts the block cannot hold, is refused here.
+fn walk(bytes: &[u8], limits: &Limits) -> Result<(), Error> {
+    let mut at = 4usize;
+    let mut first = true;
+    loop {
+        let h = bytes.get(at..at + 4).ok_or(Error::Truncated)?;
+        at += 4;
+        let (last, kind) = (h[0] & 0x80 != 0, h[0] & 0x7F);
+        let len = usize::from(h[1]) << 16 | usize::from(h[2]) << 8 | usize::from(h[3]);
+        if first && (kind != 0 || len != 34) {
+            return Err(Error::Bad("the first block is not STREAMINFO".into()));
+        }
+        if kind == 127 {
+            return Err(Error::Bad(
+                "a metadata block has the invalid type 127".into(),
+            ));
+        }
+        let body = bytes.get(at..at + len).ok_or(Error::Truncated)?;
+        if kind == 4 {
+            comments(body, limits)?;
+        }
+        at += len;
+        first = false;
+        if last {
+            return Ok(());
+        }
+    }
+}
+
+/// A VORBIS_COMMENT block's vendor length, count and each length, against its
+/// own bytes.
+fn comments(body: &[u8], limits: &Limits) -> Result<(), Error> {
+    let bad = || Error::Bad("a comment block's lengths run past the block".into());
+    let mut at = 0usize;
+    let word = |at: &mut usize| -> Result<usize, Error> {
+        let b = body.get(*at..*at + 4).ok_or_else(bad)?;
+        *at += 4;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    let vendor = word(&mut at)?;
+    if vendor > body.len() - at {
+        return Err(bad());
+    }
+    at += vendor;
+    let count = word(&mut at)?;
+    if count > (body.len() - at) / 4 {
+        return Err(bad());
+    }
+    if count > limits.max_tags.saturating_mul(16) {
+        return Err(Error::TooBig("tags"));
+    }
+    for _ in 0..count {
+        let len = word(&mut at)?;
+        if len > body.len() - at {
+            return Err(bad());
+        }
+        at += len;
+    }
+    Ok(())
+}
+
 pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
+    walk(bytes, limits)?;
     let mut reader = FlacReader::new_ext(
         bytes,
         FlacReaderOptions {
@@ -23,6 +88,18 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
     if u32::from(info.max_block_size) > limits.max_frame {
         return Err(Error::TooBig("frame size"));
     }
+    // The frame header's depth codes (8, 12, 16, 20, 24 bits) are all claxon
+    // can decode, so a STREAMINFO with any other depth cannot be honest.
+    if ![8, 12, 16, 20, 24].contains(&info.bits_per_sample) {
+        return Err(Error::Bad(format!(
+            "STREAMINFO's depth of {} bits is not one a frame can have",
+            info.bits_per_sample
+        )));
+    }
+    let (low, high) = (
+        -(1i64 << (info.bits_per_sample - 1)),
+        (1i64 << (info.bits_per_sample - 1)) - 1,
+    );
     let channels = info.channels as usize;
     // The header's count, when it gives one, is checked before anything is made.
     let declared = info.samples;
@@ -65,10 +142,15 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
         if total > limits.max_samples {
             return Err(Error::TooBig("total samples"));
         }
-        samples.reserve(duration as usize * channels);
+        make_room(&mut samples, duration as usize * channels, limits)?;
         for i in 0..duration as usize {
             for c in 0..channels as u32 {
-                samples.push(block.sample(c, i as u32));
+                let s = block.sample(c, i as u32);
+                // claxon decodes each frame at its own header's depth.
+                if !(low..=high).contains(&i64::from(s)) {
+                    return Err(Error::Bad("a sample is outside STREAMINFO's depth".into()));
+                }
+                samples.push(s);
             }
         }
         frames += u64::from(duration);
