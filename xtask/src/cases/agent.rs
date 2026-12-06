@@ -303,6 +303,18 @@ pub(super) const CASES: &[TestCase] = &[
             "test=agent-classes llm.agent_quantum_ms=1000",
         )
     },
+    // F2 (`kernel/src/badge_tests.rs`): llm counts a request under the badge
+    // its route carries, never the agent its text names, and an agent's badge
+    // is not the person's. A quota is the witness; no model.
+    TestCase {
+        server: false,
+        expect: &[
+            "agent-badge: each request was counted under its route's badge, whoever its text said it was",
+            "agent-badge: the refusal names the badge's agent, not the text's",
+            "agent-badge: a request is counted under the badge its route carries, whatever its text names, and an agent's badge is not the person's",
+        ],
+        ..case("agent-badge", "test=agent-badge")
+    },
     // S3a (`kernel/src/lease_tests.rs`): the search service's lease, on
     // index's badge with no model: refused to goals, handed out, its blocks'
     // tokens charged, health as outside it, its check timed, taken back by
