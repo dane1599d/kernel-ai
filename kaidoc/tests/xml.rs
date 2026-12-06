@@ -1,0 +1,192 @@
+use kaidoc::xml::{Event, Ns, Reader};
+use kaidoc::{Error, Limits};
+
+/// Every event as a line: `<local`, `@name=value`, `>local`, `"text`.
+fn dump(src: &str) -> Result<Vec<String>, Error> {
+    let mut xml = Reader::new(src.as_bytes(), Limits::default())?;
+    let mut out = Vec::new();
+    while let Some(event) = xml.event()? {
+        match event {
+            Event::Start(tag) => {
+                out.push(format!("<{:?}:{}", tag.ns, tag.local));
+                for a in &tag.attrs {
+                    out.push(format!("@{:?}:{}={}", a.ns, a.local, a.value));
+                }
+            }
+            Event::End(ns, local) => out.push(format!(">{ns:?}:{local}")),
+            Event::Text(t) => out.push(format!("\"{t}")),
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn elements_attributes_and_text() {
+    let got = dump(
+        "\u{FEFF}<?xml version='1.0' encoding='utf-8'?><!-- c --><a x='1' y=\"&lt;2&gt;\"><b/>t&amp;<![CDATA[<c>]]><?pi z?></a>\n",
+    )
+    .unwrap();
+    assert_eq!(
+        got,
+        [
+            "<None:a",
+            "@None:x=1",
+            "@None:y=<2>",
+            "<None:b",
+            ">None:b",
+            "\"t&",
+            "\"<c>",
+            ">None:a"
+        ]
+    );
+}
+
+#[test]
+fn namespaces_resolve_by_scope() {
+    let got = dump(
+        r#"<a xmlns="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:t="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+        <b t:k="1" k="2" xml:space="preserve"/><t:c xmlns:t="urn:other"><t:d/></t:c><t:e/></a>"#,
+    )
+    .unwrap();
+    let kinds: Vec<&str> = got
+        .iter()
+        .filter(|l| !l.starts_with('"'))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "<Text:a",
+            "<Text:b",
+            "@Table:k=1",
+            "@None:k=2",
+            "@Xml:space=preserve",
+            ">Text:b",
+            "<Other:c",
+            "<Other:d",
+            ">Other:d",
+            ">Other:c",
+            "<Table:e",
+            ">Table:e",
+            ">Text:a"
+        ]
+    );
+}
+
+#[test]
+fn entities_that_are_not_built_in_are_refused() {
+    for src in [
+        "<a>&foo;</a>",
+        "<a>&amp</a>",
+        "<a>&#0;</a>",
+        "<a>&#x110000;</a>",
+        "<a>&#xD800;</a>",
+        "<a>&#+65;</a>",
+        "<a>&;</a>",
+        "<a b='&nope;'/>",
+    ] {
+        assert_eq!(dump(src), Err(Error::BadEntity), "{src}");
+    }
+    // An entity's text is never read again: this is the text `&lt;!ENTITY`.
+    assert_eq!(dump("<a>&amp;lt;!ENTITY</a>").unwrap()[1], "\"&lt;!ENTITY");
+}
+
+#[test]
+fn a_doctype_is_refused_wherever_it_stands() {
+    let laughs = r#"<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;&lol;">]><lolz>&lol2;</lolz>"#;
+    assert_eq!(dump(laughs), Err(Error::Doctype));
+    assert_eq!(dump("<!doctype html><a/>"), Err(Error::Doctype));
+    assert_eq!(dump("<a><!DOCTYPE x></a>"), Err(Error::Doctype));
+    assert_eq!(
+        dump("<a><!ENTITY x 'y'></a>"),
+        Err(Error::Malformed("markup declaration"))
+    );
+}
+
+#[test]
+fn ill_formed_xml_has_names() {
+    let cases: [(&str, Error); 14] = [
+        ("<a>", Error::Truncated),
+        ("<a><b></b>", Error::Truncated),
+        ("<a", Error::Truncated),
+        ("<a b='1", Error::Truncated),
+        ("<a><!-- x </a>", Error::Truncated),
+        ("<a><![CDATA[x</a>", Error::Truncated),
+        ("", Error::Truncated),
+        ("<a></b>", Error::Mismatched),
+        ("</a>", Error::Mismatched),
+        ("<a><b></a></b>", Error::Mismatched),
+        ("<a:b></a:c>", Error::Malformed("unbound namespace prefix")),
+        ("<a/><b/>", Error::Malformed("a second root element")),
+        ("x<a/>", Error::Malformed("text outside the root element")),
+        ("<a x='1' x='2'/>", Error::Malformed("duplicate attribute")),
+    ];
+    for (src, want) in cases {
+        assert_eq!(dump(src), Err(want), "{src:?}");
+    }
+    for src in [
+        "<a b=1/>",
+        "<a b/>",
+        "<a b='<'/>",
+        "<a b='1'c='2'/>",
+        "<>",
+        "<1a/>",
+        "<a></a x>",
+        "<a/>junk",
+    ] {
+        assert!(
+            matches!(dump(src), Err(Error::Malformed(_))),
+            "{src:?}: {:?}",
+            dump(src)
+        );
+    }
+}
+
+#[test]
+fn encodings_and_bytes() {
+    assert_eq!(
+        Reader::new(b"<a>\xFF</a>", Limits::default()).err(),
+        Some(Error::BadUtf8)
+    );
+    assert_eq!(
+        Reader::new(b"\xFF\xFE<\0a\0/\0>\0", Limits::default()).err(),
+        Some(Error::BadUtf8)
+    );
+    let utf16 = r#"<?xml version="1.0" encoding="UTF-16"?><a/>"#;
+    assert_eq!(dump(utf16), Err(Error::Unsupported("encoding")));
+    assert!(dump(r#"<?xml version="1.0"?><a>é</a>"#).is_ok());
+}
+
+#[test]
+fn ceilings() {
+    let deep = "<a>".repeat(101);
+    assert_eq!(dump(&deep), Err(Error::TooBig("depth")));
+    let ok = format!("{}{}", "<a>".repeat(100), "</a>".repeat(100));
+    assert!(dump(&ok).is_ok());
+    let many: String = (0..65).map(|i| format!(" k{i}='v'")).collect();
+    assert_eq!(
+        dump(&format!("<a{many}/>")),
+        Err(Error::TooBig("attributes"))
+    );
+    assert_eq!(
+        dump(&format!("<{}/>", "n".repeat(300))),
+        Err(Error::TooBig("name"))
+    );
+    let binds: String = (0..300).map(|i| format!(" xmlns:p{i}='u'")).collect();
+    let limits = Limits {
+        max_attrs: 1000,
+        ..Limits::default()
+    };
+    let src = format!("<a{binds}/>");
+    let mut xml = Reader::new(src.as_bytes(), limits).unwrap();
+    assert_eq!(xml.event().err(), Some(Error::TooBig("namespaces")));
+    let small = Limits {
+        max_part: 10,
+        ..Limits::default()
+    };
+    assert_eq!(
+        Reader::new(b"<a>0123456789</a>", small).err(),
+        Some(Error::TooBig("part"))
+    );
+    let _ = Ns::None;
+}
