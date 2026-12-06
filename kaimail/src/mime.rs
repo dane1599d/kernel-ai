@@ -16,6 +16,10 @@ pub struct ContentType {
     pub media: String,
     /// Parameters in order, names in lower case, RFC 2231 forms joined and decoded.
     pub params: Vec<(String, String)>,
+    /// Names whose value did not come from one plain entry: given twice, or
+    /// written in an RFC 2231 form. Readers differ on what such a value is, so a
+    /// multipart whose `boundary` is one of these is refused.
+    pub ambiguous: Vec<String>,
 }
 
 impl ContentType {
@@ -23,6 +27,7 @@ impl ContentType {
         ContentType {
             media: String::from("text/plain"),
             params: Vec::new(),
+            ambiguous: Vec::new(),
         }
     }
 
@@ -60,9 +65,11 @@ pub fn parse_content_type(value: &str) -> ContentType {
     if !ok {
         return ContentType::text_plain();
     }
+    let (params, ambiguous) = parse_params(rest);
     ContentType {
         media,
-        params: parse_params(rest),
+        params,
+        ambiguous,
     }
 }
 
@@ -159,7 +166,7 @@ enum Slot {
 /// (read up to the first gap), else the extended form, else the first plain
 /// one; and in each case the first of repeated entries. So `boundary=a;
 /// boundary=b` is `a`, as it is for readers that stop at the first.
-fn parse_params(mut rest: &str) -> Vec<(String, String)> {
+fn parse_params(mut rest: &str) -> (Vec<(String, String)>, Vec<String>) {
     let mut raw: Vec<(String, Slot, String)> = Vec::new();
     while !rest.is_empty() && raw.len() < MAX_PARAMS * 4 {
         let (item, tail) = split_params(rest);
@@ -203,7 +210,9 @@ fn parse_params(mut rest: &str) -> Vec<(String, String)> {
                     None => (n, false),
                 };
                 match n.parse::<u32>() {
-                    Ok(i) if i < 64 => (String::from(b), Slot::Segment(i, ext)),
+                    Ok(i) if i < 64 && n.bytes().all(|c| c.is_ascii_digit()) => {
+                        (String::from(b), Slot::Segment(i, ext))
+                    }
                     _ => continue,
                 }
             }
@@ -211,13 +220,18 @@ fn parse_params(mut rest: &str) -> Vec<(String, String)> {
         raw.push((base, slot, value));
     }
     let mut out: Vec<(String, String)> = Vec::new();
+    let mut ambiguous: Vec<String> = Vec::new();
     for (base, _, _) in &raw {
         if out.len() >= MAX_PARAMS || out.iter().any(|(n, _)| n == base) {
             continue;
         }
+        let mine = || raw.iter().filter(|(n, _, _)| n == base);
+        if mine().count() > 1 || mine().any(|(_, slot, _)| *slot != Slot::Plain) {
+            ambiguous.push(base.clone());
+        }
         out.push((base.clone(), resolve(base, &raw)));
     }
-    out
+    (out, ambiguous)
 }
 
 fn resolve(base: &str, raw: &[(String, Slot, String)]) -> String {
@@ -232,15 +246,15 @@ fn resolve(base: &str, raw: &[(String, Slot, String)]) -> String {
             _ => None,
         })
     };
-    if let Some((first_ext, _)) = segment(0) {
+    if segment(0).is_some() {
         let mut bytes: Vec<u8> = Vec::new();
         let mut charset = String::new();
         let mut i = 0;
-        while let Some((_, v)) = segment(i) {
-            if first_ext {
+        while let Some((ext, v)) = segment(i) {
+            if ext {
                 let mut text = v;
                 if i == 0 {
-                    // charset'language'text
+                    // charset'language'text, in segment 0 only.
                     let mut it = v.splitn(3, '\'');
                     if let (Some(cs), Some(_), Some(t)) = (it.next(), it.next(), it.next()) {
                         charset = String::from(cs);
@@ -304,6 +318,8 @@ pub struct Part<'a> {
     pub headers: Headers,
     pub content_type: ContentType,
     pub body: Body<'a>,
+    /// The bytes after the headers, as they are on the wire.
+    pub raw: &'a [u8],
 }
 
 /// The entity tree of a whole message (or of one body part's bytes).
@@ -327,12 +343,13 @@ fn entity<'a>(
         return Err(Error::TooLarge("MIME parts"));
     }
     let (headers, at) = parse_block(raw, lim)?;
-    let body = &raw[at.min(raw.len())..];
+    let body_bytes = &raw[at.min(raw.len())..];
     let content_type = match headers.get("content-type") {
         Some(v) => parse_content_type(v),
         None if digest => ContentType {
             media: String::from("message/rfc822"),
             params: Vec::new(),
+            ambiguous: Vec::new(),
         },
         None => ContentType::text_plain(),
     };
@@ -341,23 +358,25 @@ fn entity<'a>(
         let boundary = content_type
             .param("boundary")
             .filter(|b| valid_boundary(b))
+            .filter(|_| !content_type.ambiguous.iter().any(|n| n == "boundary"))
             .ok_or(Error::Malformed("multipart without a usable boundary"))?;
         let digest = content_type.media == "multipart/digest";
         let mut children = Vec::new();
         let room = lim.max_parts.saturating_sub(*parts);
-        for piece in split_multipart(body, boundary, room)? {
+        for piece in split_multipart(body_bytes, boundary, room)? {
             children.push(entity(piece, depth + 1, parts, digest, lim)?);
         }
         Body::Multipart(children)
     } else if content_type.media == "message/rfc822" && encoding == Ok(Encoding::Identity) {
-        Body::Message(Box::new(entity(body, depth + 1, parts, false, lim)?))
+        Body::Message(Box::new(entity(body_bytes, depth + 1, parts, false, lim)?))
     } else {
-        Body::Leaf(body)
+        Body::Leaf(body_bytes)
     };
     Ok(Part {
         headers,
         content_type,
         body,
+        raw: body_bytes,
     })
 }
 
@@ -406,6 +425,8 @@ fn split_multipart<'a>(
             }
             None => (body.len(), body.len(), 0),
         };
+        #[cfg(test)]
+        LINES.with(|l| l.set(l.get() + 1));
         let line = &body[pos..end];
         let mut hit = None;
         if let Some(rest) = line.strip_prefix(delim.as_slice()) {
@@ -450,8 +471,14 @@ impl<'a> Part<'a> {
     /// has none: [`Error::Unsupported`]. More than `lim.max_decoded` bytes is
     /// [`Error::TooLarge`].
     pub fn decoded(&self, lim: &Limits) -> Result<Vec<u8>, Error> {
-        let Body::Leaf(raw) = &self.body else {
-            return Err(Error::Unsupported("a part that holds parts has no body"));
+        // A forwarded message is its own bytes (it is never encoded, or it
+        // would not have been read as one).
+        let raw = match &self.body {
+            Body::Leaf(raw) => raw,
+            Body::Message(_) => &self.raw,
+            Body::Multipart(_) => {
+                return Err(Error::Unsupported("a part that holds parts has no body"));
+            }
         };
         let max = lim.max_decoded;
         match transfer_encoding(&self.headers)? {
@@ -494,11 +521,9 @@ impl<'a> Part<'a> {
 
     /// Is this an attachment by its `Content-Disposition`?
     pub fn is_attachment(&self) -> bool {
-        self.headers.get("content-disposition").is_some_and(|d| {
-            d.trim_start()
-                .to_ascii_lowercase()
-                .starts_with("attachment")
-        })
+        self.headers
+            .get("content-disposition")
+            .is_some_and(|d| parse_content_type_like(d).media == "attachment")
     }
 
     /// The first `text/plain` part in a depth-first walk (this one included).
@@ -533,9 +558,11 @@ impl<'a> Part<'a> {
 fn parse_content_type_like(v: &str) -> ContentType {
     let v = strip_comments(v);
     let (head, rest) = split_params(&v);
+    let (params, ambiguous) = parse_params(rest);
     ContentType {
         media: head.trim().to_ascii_lowercase(),
-        params: parse_params(rest),
+        params,
+        ambiguous,
     }
 }
 
@@ -571,4 +598,36 @@ fn is_format(c: char) -> bool {
         | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
         | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x1BCA0..=0x1BCA3
         | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Lines `split_multipart` has looked at (tests count work, not time).
+    static LINES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split(body: &[u8], room: usize) -> (usize, Result<usize, Error>) {
+        LINES.with(|l| l.set(0));
+        let r = split_multipart(body, "b", room).map(|p| p.len());
+        (LINES.with(core::cell::Cell::get), r)
+    }
+
+    #[test]
+    fn splitting_stops_at_its_budget() {
+        let mut body = Vec::new();
+        for _ in 0..200_000 {
+            body.extend_from_slice(b"--b\r\n");
+        }
+        // The budget is the parts left: nine are allowed and the tenth is
+        // refused, and the rest of the body is never looked at.
+        let (lines, r) = split(&body, 9);
+        assert_eq!(r, Err(Error::TooLarge("MIME parts")));
+        assert!(lines <= 11, "{lines} lines looked at");
+        let (_, ok) = split(&body[..9 * 5], 9);
+        assert_eq!(ok, Ok(9));
+    }
 }

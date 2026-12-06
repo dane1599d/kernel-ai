@@ -109,20 +109,11 @@ fn a_multipart_boundary_must_be_usable() {
 }
 
 #[test]
-fn the_part_ceiling_is_met_while_splitting_not_after() {
+fn the_part_ceiling_is_exact() {
+    // (That splitting stops at the ceiling, not after, is counted in src.)
     let mut l = lim();
     l.max_parts = 10;
-    let mut m = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n".to_vec();
-    for _ in 0..200_000 {
-        m.extend_from_slice(b"--b\r\n");
-    }
-    // Refused without making a list of two hundred thousand parts first: the
-    // time is that of one pass.
-    let t = std::time::Instant::now();
-    assert_eq!(parse(&m, &l).unwrap_err(), Error::TooLarge("MIME parts"));
-    assert!(t.elapsed().as_secs_f64() < 2.0);
-    // Exactly at the ceiling is fine, one over is not.
-    let two = |n: usize| {
+    let n = |n: usize| {
         let mut m = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n".to_vec();
         for _ in 0..n {
             m.extend_from_slice(b"--b\r\n\r\nx\r\n");
@@ -130,42 +121,16 @@ fn the_part_ceiling_is_met_while_splitting_not_after() {
         m.extend_from_slice(b"--b--\r\n");
         m
     };
-    assert!(parse(&two(9), &l).is_ok());
+    assert!(parse(&n(9), &l).is_ok());
     assert_eq!(
-        parse(&two(10), &l).unwrap_err(),
+        parse(&n(10), &l).unwrap_err(),
         Error::TooLarge("MIME parts")
     );
-}
-
-fn seconds(f: impl FnOnce()) -> f64 {
-    let t = std::time::Instant::now();
-    f();
-    t.elapsed().as_secs_f64()
-}
-
-#[test]
-fn encoded_words_are_read_in_linear_time() {
-    let work = |n: usize| {
-        let s = "=?a".repeat(n);
-        seconds(|| {
-            for _ in 0..5 {
-                let _ = kaimail::text::decode_words(&s);
-            }
-        })
-    };
-    // 21,000 pieces is as long as a value may be (64 KiB); a tenth of that
-    // costs a tenth, not a hundredth.
-    let (small, big) = (work(2_100).max(0.001), work(21_000));
-    assert!(big < small * 40.0 && big < 3.0, "{small} s, then {big} s");
-    // Other shapes of the same: no closing, closing far off, many words.
-    for s in [
-        "=?".repeat(30_000),
-        format!("=?utf-8?Q?{}", "a".repeat(60_000)),
-        "=?utf-8?B?QQ==?=".repeat(4_000),
-        "=?a?B?".repeat(10_000),
-    ] {
-        assert!(seconds(|| drop(kaimail::text::decode_words(&s))) < 2.0);
+    let mut many = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n".to_vec();
+    for _ in 0..200_000 {
+        many.extend_from_slice(b"--b\r\n");
     }
+    assert_eq!(parse(&many, &l).unwrap_err(), Error::TooLarge("MIME parts"));
 }
 
 #[test]
@@ -511,4 +476,64 @@ fn a_draft_needs_a_recipient() {
     let mut d = draft("s", "b", Mailbox::new(None, "a@b.test").unwrap());
     d.to.clear();
     assert!(d.build().is_err());
+}
+
+#[test]
+fn quoted_printable_past_the_ceiling_is_refused_exactly() {
+    let mut l = lim();
+    l.max_decoded = 1000;
+    // One line, raw under twice the ceiling, decoded over it.
+    let m = format!(
+        "Content-Transfer-Encoding: quoted-printable\r\n\r\n{}",
+        "a".repeat(1500)
+    );
+    assert_eq!(
+        parse(m.as_bytes(), &l).unwrap().decoded(&l),
+        Err(Error::TooLarge("decoded body"))
+    );
+    let m = format!(
+        "Content-Transfer-Encoding: quoted-printable\r\n\r\n{}",
+        "a".repeat(1000)
+    );
+    assert_eq!(
+        parse(m.as_bytes(), &l).unwrap().decoded(&l).unwrap().len(),
+        1000
+    );
+    let m = format!(
+        "Content-Transfer-Encoding: base64\r\n\r\n{}",
+        "QUFB".repeat(500)
+    );
+    assert_eq!(
+        parse(m.as_bytes(), &l).unwrap().decoded(&l),
+        Err(Error::TooLarge("decoded body"))
+    );
+}
+
+#[test]
+fn a_folded_header_never_has_a_line_of_white_space_alone() {
+    let to = Mailbox::new(None, "a@b.test").unwrap();
+    for subject in [
+        format!("{} ", "x".repeat(69)),
+        format!("x{}", " ".repeat(100)),
+        format!("{} {}", "x".repeat(70), " ".repeat(30)),
+        format!("a{}b", " ".repeat(200)),
+        format!("{}  ", "word ".repeat(30)),
+        "  leading".to_string(),
+    ] {
+        let wire = draft(&subject, "b", to.clone()).build().unwrap();
+        let text = String::from_utf8(wire.clone()).unwrap();
+        let head = text.split("\r\n\r\n").next().unwrap();
+        for line in head.split("\r\n") {
+            assert!(
+                !line.trim_matches([' ', '\t']).is_empty(),
+                "{line:?} in {head:?}"
+            );
+        }
+        let p = parse(&wire, &lim()).unwrap();
+        // Trailing white space is dropped, and a fold is the space it stands on.
+        assert_eq!(
+            p.headers.get("subject").unwrap().replace("  ", " ").trim(),
+            subject.replace("  ", " ").trim()
+        );
+    }
 }

@@ -340,11 +340,12 @@ fn a_q_word_that_starts_with_an_encoded_byte_is_decoded() {
         "an invalid text stays as written"
     );
     assert_eq!(d("=?utf-8?Q??="), "");
-    // The text can be as long as RFC 2047 lets a word be, and no longer.
+    // The text can be as long as RFC 2047 lets a word be.
     let long = format!("=?utf-8?Q?{}?=", "a".repeat(60));
     assert_eq!(d(&long), "a".repeat(60));
-    let too_long = format!("=?utf-8?Q?{}?=", "a".repeat(400));
-    assert_eq!(d(&too_long), too_long);
+    // A long one is still one word: some senders write a whole name so.
+    let longer = format!("=?utf-8?Q?{}?=", "a".repeat(400));
+    assert_eq!(d(&longer), "a".repeat(400));
 }
 
 #[test]
@@ -459,4 +460,80 @@ fn invisible_and_reordering_characters_are_not_in_a_file_name() {
         parse(msg.as_bytes(), &lim()).unwrap().filename().as_deref(),
         Some("invoicefdp.exe")
     );
+}
+
+#[test]
+fn each_segment_uses_its_own_star() {
+    let ct = parse_content_type("x/y; filename*0*=utf-8''report%20; filename*1=\"100%25.pdf\"");
+    assert_eq!(ct.param("filename"), Some("report 100%25.pdf"));
+    let ct = parse_content_type("x/y; filename*0=\"report-\"; filename*1*=%E2%82%AC.pdf");
+    assert_eq!(ct.param("filename"), Some("report-€.pdf"));
+    // RFC 2231's own example mixes them.
+    let ct = parse_content_type(
+        "message/external-body; URL*0=\"ftp://\"; URL*1=\"cs.utk.edu/pub/moore/bulk-mailer/bulk-mailer.tar\"",
+    );
+    assert_eq!(
+        ct.param("url"),
+        Some("ftp://cs.utk.edu/pub/moore/bulk-mailer/bulk-mailer.tar")
+    );
+    // The charset prefix is read from segment 0 only.
+    let ct = parse_content_type("x/y; f*0*=utf-8''a; f*1*=utf-8''b");
+    assert_eq!(ct.param("f"), Some("autf-8''b"));
+}
+
+#[test]
+fn a_boundary_given_in_more_than_one_form_is_refused() {
+    let m = |ct: &str| format!("Content-Type: {ct}\r\n\r\n--a\r\n\r\nx\r\n--a--\r\n");
+    let refused = Error::Malformed("multipart without a usable boundary");
+    for ct in [
+        "multipart/mixed; boundary=a; boundary=b",
+        "multipart/mixed; boundary=a; boundary*=''b",
+        "multipart/mixed; boundary*=utf-8''a",
+        "multipart/mixed; boundary*0=a",
+        "multipart/mixed; boundary*0*=utf-8''a",
+        "multipart/mixed; boundary=a; boundary*1=b",
+        "multipart/mixed; boundary=\"a\"; boundary=\"a\"",
+    ] {
+        assert_eq!(
+            parse(m(ct).as_bytes(), &lim()).unwrap_err(),
+            refused,
+            "{ct}"
+        );
+    }
+    assert!(parse(m("multipart/mixed; boundary=a").as_bytes(), &lim()).is_ok());
+    // A segment index is ASCII digits and nothing else: `+1` is no index.
+    let ct = parse_content_type("x/y; n*+1=zz; n*0=ab");
+    assert_eq!(ct.param("n"), Some("ab"));
+    let ct = parse_content_type("x/y; n*+0=zz");
+    assert_eq!(ct.param("n"), None);
+}
+
+#[test]
+fn a_forwarded_message_can_be_saved_as_it_is() {
+    let inner = "Subject: fwd\r\n\r\ninner body\r\n";
+    let msg = format!(
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: message/rfc822\r\nContent-Disposition: attachment; filename=fwd.eml\r\n\r\n{inner}\r\n--b--\r\n"
+    );
+    let p = parse(msg.as_bytes(), &lim()).unwrap();
+    let att = p.attachments();
+    assert_eq!(att.len(), 1);
+    assert_eq!(att[0].decoded(&lim()).unwrap(), inner.as_bytes());
+    let mut small = lim();
+    small.max_decoded = 4;
+    assert!(matches!(att[0].decoded(&small), Err(Error::TooLarge(_))));
+}
+
+#[test]
+fn an_attachment_is_what_the_disposition_says() {
+    let part = |d: &str| {
+        let m = format!("Content-Type: application/x\r\nContent-Disposition: {d}\r\n\r\nx");
+        let p = parse(m.as_bytes(), &lim()).unwrap();
+        p.is_attachment()
+    };
+    assert!(part("attachment; filename=a.pdf"));
+    assert!(part("Attachment"));
+    assert!(part("(a comment) attachment; filename=a.pdf"));
+    assert!(!part("(fwd) inline; filename=a.pdf"));
+    assert!(!part("attachmentx"));
+    assert!(!part("inline"));
 }

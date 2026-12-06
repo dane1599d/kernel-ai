@@ -6,7 +6,7 @@ use super::Config;
 use super::types::*;
 use crate::Error;
 use crate::header::Mailbox;
-use crate::text::decode_words;
+use crate::text::{decode_words, defuse};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -20,6 +20,9 @@ pub(super) struct Framer {
     total: usize,
     /// No line end is before this offset.
     scanned: usize,
+    /// Bytes searched for a line end, over the framer's life (tests count).
+    #[cfg(test)]
+    pub(super) examined: usize,
 }
 
 impl Framer {
@@ -56,8 +59,13 @@ impl Framer {
             let line = &buf[self.pos..i - 1];
             let after = i + 1;
             self.total = self.total.saturating_add(len + 1);
-            match literal_header(line)? {
-                Some(n) if takes_literal(line) => {
+            let announced = if takes_literal(line) {
+                literal_header(line)?
+            } else {
+                None
+            };
+            match announced {
+                Some(n) => {
                     if n > cfg.max_literal {
                         return Err(Error::TooLarge("literal"));
                     }
@@ -72,7 +80,7 @@ impl Framer {
                     if self.total > cfg.max_response {
                         return Err(Error::TooLarge("response"));
                     }
-                    *self = Framer::default();
+                    (self.pos, self.total, self.scanned) = (0, 0, 0);
                     return Ok(Some(after));
                 }
             }
@@ -524,7 +532,7 @@ fn fetch_item(name: &str, value: Value) -> FetchItem {
         ("FLAGS", _) => FetchItem::Flags(strings(&value)),
         ("UID", Value::Number(n)) => FetchItem::Uid(*n),
         ("RFC822.SIZE", Value::Number(n)) => FetchItem::Size(*n),
-        ("INTERNALDATE", Value::Str(s)) => FetchItem::InternalDate(lossy(s)),
+        ("INTERNALDATE", Value::Str(s)) => FetchItem::InternalDate(defuse(&lossy(s))),
         ("ENVELOPE", Value::List(l)) => match envelope(l) {
             Some(e) => FetchItem::Envelope(e),
             None => FetchItem::Other(String::from(name), value),
@@ -551,10 +559,11 @@ fn fetch_item(name: &str, value: Value) -> FetchItem {
     }
 }
 
+/// A string of an envelope, with its control characters defused.
 fn text(v: &Value) -> Option<String> {
     match v {
-        Value::Str(s) => Some(lossy(s)),
-        Value::Atom(a) => Some(a.clone()),
+        Value::Str(s) => Some(defuse(&lossy(s))),
+        Value::Atom(a) => Some(defuse(a)),
         _ => None,
     }
 }
@@ -573,6 +582,10 @@ fn addresses(v: &Value) -> Vec<Mailbox> {
         let (Some(local), Some(domain)) = (text(mailbox), text(host)) else {
             continue;
         };
+        // An address with a control character in it was not an address.
+        if local.contains('\u{FFFD}') || domain.contains('\u{FFFD}') {
+            continue;
+        }
         out.push(Mailbox {
             name: text(name)
                 .map(|n| decode_words(&n))

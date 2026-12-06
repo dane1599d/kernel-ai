@@ -31,6 +31,11 @@ pub(super) struct ReplyReader {
     start: usize,
     /// No line end is between `start` and here.
     scanned: usize,
+    /// Bytes searched, and bytes moved by compaction (tests count).
+    #[cfg(test)]
+    examined: usize,
+    #[cfg(test)]
+    moved: usize,
     lines: Vec<String>,
     code: Option<u16>,
     bytes: usize,
@@ -44,6 +49,10 @@ impl ReplyReader {
             buf: Vec::new(),
             start: 0,
             scanned: 0,
+            #[cfg(test)]
+            examined: 0,
+            #[cfg(test)]
+            moved: 0,
             lines: Vec::new(),
             code: None,
             bytes: 0,
@@ -63,6 +72,10 @@ impl ReplyReader {
 
     /// Drop what has been read.
     pub(super) fn compact(&mut self) {
+        #[cfg(test)]
+        {
+            self.moved += self.buf.len() - self.start;
+        }
         self.buf.drain(..self.start);
         self.scanned -= self.start.min(self.scanned);
         self.start = 0;
@@ -73,11 +86,15 @@ impl ReplyReader {
     pub(super) fn next(&mut self) -> Result<Option<Reply>, Error> {
         loop {
             let from = self.scanned.max(self.start);
-            let Some(i) = self.buf[from..]
+            let found = self.buf[from..]
                 .iter()
                 .position(|&c| c == b'\n')
-                .map(|i| i + from)
-            else {
+                .map(|i| i + from);
+            #[cfg(test)]
+            {
+                self.examined += found.map_or(self.buf.len(), |i| i + 1) - from;
+            }
+            let Some(i) = found else {
                 self.scanned = self.buf.len();
                 if self.buf.len() - self.start > self.max_line {
                     return Err(Error::TooLarge("reply line"));
@@ -166,4 +183,52 @@ pub fn dot_stuff(message: &[u8]) -> Result<Vec<u8>, Error> {
     }
     out.extend_from_slice(b".\r\n");
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_pushed_a_byte_at_a_time_is_scanned_once() {
+        let mut r = ReplyReader::new(4096, 128);
+        let mut line = b"250-".to_vec();
+        line.extend(core::iter::repeat_n(b'a', 4000));
+        for b in &line {
+            r.push(&[*b]);
+            assert_eq!(r.next().unwrap(), None);
+        }
+        r.push(b"\r\n");
+        assert_eq!(
+            r.next().unwrap(),
+            None,
+            "a continuation line: the reply is not over"
+        );
+        assert!(r.examined <= 2 * line.len() + 8, "{}", r.examined);
+    }
+
+    #[test]
+    fn a_hundred_replies_in_one_push_are_read_once_and_moved_never() {
+        let mut r = ReplyReader::new(4096, 128);
+        let mut wire = Vec::new();
+        for i in 0..100 {
+            wire.extend_from_slice(alloc::format!("250 line {i}\r\n").as_bytes());
+        }
+        r.push(&wire);
+        let mut n = 0;
+        while let Some(reply) = r.next().unwrap() {
+            assert_eq!(reply.code, 250);
+            n += 1;
+        }
+        r.compact();
+        assert_eq!(n, 100);
+        assert!(r.examined <= 2 * wire.len(), "{}", r.examined);
+        assert_eq!(r.moved, 0);
+        // A tail that is half a line is the only thing that moves.
+        r.push(&wire);
+        r.push(b"250 hal");
+        while r.next().unwrap().is_some() {}
+        r.compact();
+        assert_eq!(r.moved, 7);
+    }
 }

@@ -122,7 +122,7 @@ fn atext(c: char) -> bool {
 }
 
 fn bad_char(c: char) -> bool {
-    c.is_ascii_control()
+    c.is_control()
 }
 
 impl Mailbox {

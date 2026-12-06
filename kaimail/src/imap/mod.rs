@@ -12,6 +12,8 @@
 
 mod cmd;
 mod parse;
+#[cfg(test)]
+mod tests;
 mod types;
 
 pub use types::*;
@@ -111,6 +113,11 @@ pub struct Imap {
     /// The capabilities before a LOGIN or AUTHENTICATE: the server may announce
     /// new ones with its answer, and a refused one leaves these.
     saved_caps: Option<Vec<String>>,
+    /// What the server said it enabled (`* ENABLED`), upper-cased.
+    enabled: Vec<String>,
+    /// Bytes moved by compaction of the input, over the client's life.
+    #[cfg(test)]
+    moved: usize,
     dead: bool,
     /// The server said BYE: it is closing, so an end of stream is expected.
     bye: bool,
@@ -150,6 +157,9 @@ impl Imap {
             idle: IdleState::No,
             auth_line: None,
             saved_caps: None,
+            enabled: Vec::new(),
+            #[cfg(test)]
+            moved: 0,
             dead: false,
             bye: false,
         }
@@ -219,7 +229,13 @@ impl Imap {
             start += n;
             self.apply(resp)?;
         }
-        self.input.drain(..start);
+        if start > 0 {
+            #[cfg(test)]
+            {
+                self.moved += self.input.len() - start;
+            }
+            self.input.drain(..start);
+        }
         Ok(())
     }
 
@@ -247,6 +263,10 @@ impl Imap {
                 return Err(Error::Protocol("no greeting"));
             }
             Response::Untagged(Untagged::Capability(c)) => self.caps = c.clone(),
+            Response::Untagged(Untagged::Enabled(e)) => {
+                self.enabled
+                    .extend(e.iter().map(|c| c.to_ascii_uppercase()));
+            }
             Response::Untagged(_) => {}
             Response::Continuation(_) => self.continuation()?,
             Response::Tagged {
@@ -300,9 +320,15 @@ impl Imap {
         let Some(p) = &self.pending else {
             return Err(Error::Protocol("a continuation with no command"));
         };
+        if self.bye {
+            // The server said it is closing: nothing more is written to it.
+            self.auth_line = None;
+            return Ok(());
+        }
         match p.kind {
             Kind::Auth => match self.auth_line.take() {
                 Some(line) => {
+                    self.out.reserve(line.expose().len() + 2);
                     self.out.extend_from_slice(line.expose());
                     self.out.extend_from_slice(b"\r\n");
                 }
@@ -376,11 +402,17 @@ impl Imap {
         }
     }
 
-    /// May a client send a quoted string holding UTF-8? IMAP4rev2 allows it
-    /// (RFC 9051 4.3); before it, a string was ASCII, and a name in it modified
-    /// UTF-7, which this client does not read or write.
+    /// May a client send a quoted string holding UTF-8? RFC 9051 4.3 allows
+    /// it once IMAP4rev2 is in effect: the server lists IMAP4rev2 and not
+    /// IMAP4rev1, or it has answered `ENABLE IMAP4rev2` (or `UTF8=ACCEPT`)
+    /// with `* ENABLED`. A server that lists both is in rev1 until then, and
+    /// rev1 has modified UTF-7 where this has UTF-8, which this client does not
+    /// read or write: it refuses.
     fn utf8(&self) -> bool {
-        self.has_capability("IMAP4REV2")
+        let on = |c: &str| self.enabled.iter().any(|e| e == c);
+        on("IMAP4REV2")
+            || on("UTF8=ACCEPT")
+            || (self.has_capability("IMAP4REV2") && !self.has_capability("IMAP4REV1"))
     }
 
     /// The capabilities are the server's to restate when a credential is
@@ -466,6 +498,30 @@ impl Imap {
         )
     }
 
+    /// `ENABLE capability...` (RFC 5161), in the authenticated state. What the
+    /// server enables comes back as `* ENABLED`, and is remembered:
+    /// `enable(&["IMAP4rev2"])` puts a dual-version server in rev2, after
+    /// which non-ASCII mailbox names can be sent as UTF-8.
+    pub fn enable(&mut self, caps: &[&str]) -> Result<String, Error> {
+        let atom = |c: &&str| {
+            !c.is_empty()
+                && c.len() <= 64
+                && c.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"=-.".contains(&b))
+        };
+        if caps.is_empty() || caps.len() > 8 || !caps.iter().all(atom) {
+            return Err(Error::Malformed("capability names"));
+        }
+        self.command(&[State::Authenticated], Kind::Other, |v| {
+            v.extend_from_slice(b"ENABLE");
+            for c in caps {
+                v.push(b' ');
+                v.extend_from_slice(c.as_bytes());
+            }
+            Ok(())
+        })
+    }
+
     pub fn noop(&mut self) -> Result<String, Error> {
         self.command(
             &[
@@ -530,7 +586,7 @@ impl Imap {
 
     /// `DONE`, after the server's `+ idling`.
     pub fn done(&mut self) -> Result<(), Error> {
-        if self.dead || self.idle != IdleState::Idling {
+        if self.dead || self.bye || self.idle != IdleState::Idling {
             return Err(Error::State("not idling"));
         }
         self.idle = IdleState::Done;

@@ -143,7 +143,10 @@ pub fn qp_decode_max(input: &[u8], max: usize) -> Result<Vec<u8>, Error> {
             Some(l) => (l, true),
             None => (line, false),
         };
-        qp_run(line, false, &mut out);
+        // Stops inside a line, as soon as the output would pass `max`.
+        if !qp_run(line, false, &mut out, max) {
+            return Err(Error::TooLarge("decoded body"));
+        }
         if !soft && had_nl {
             out.extend_from_slice(b"\r\n");
         }
@@ -157,13 +160,19 @@ pub fn qp_decode_max(input: &[u8], max: usize) -> Result<Vec<u8>, Error> {
 /// The `Q` encoding of an encoded word: `_` is a space.
 fn q_decode(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
-    qp_run(input, true, &mut out);
+    qp_run(input, true, &mut out, usize::MAX);
     out
 }
 
-fn qp_run(line: &[u8], underscore: bool, out: &mut Vec<u8>) {
+/// Decode one line's worth into `out`; `false` once `out` would pass `max`.
+fn qp_run(line: &[u8], underscore: bool, out: &mut Vec<u8>, max: usize) -> bool {
     let mut i = 0;
     while i < line.len() {
+        if out.len() >= max {
+            return false;
+        }
+        #[cfg(test)]
+        tests::steps(1);
         let c = line[i];
         if c == b'='
             && let (Some(h), Some(l)) = (
@@ -178,6 +187,7 @@ fn qp_run(line: &[u8], underscore: bool, out: &mut Vec<u8>) {
         out.push(if underscore && c == b'_' { b' ' } else { c });
         i += 1;
     }
+    true
 }
 
 /// Quoted-printable for a body of text: `=XX` for what is not plain, lines of
@@ -293,10 +303,6 @@ fn is_control_text(c: char) -> bool {
 /// as it came (with its control characters defused).
 const MAX_WORDS_INPUT: usize = 64 * 1024;
 
-/// How far past `=?` an encoded word may run. RFC 2047 caps a word at 75
-/// characters; this is generous, and keeps a hostile value linear.
-const WORD_WINDOW: usize = 256;
-
 /// A header's text with its RFC 2047 encoded words (`=?utf-8?B?...?=`) decoded.
 /// Plain text between words stays; white space between two encoded words goes.
 /// A word that does not parse, or names an unsupported charset, stays as it
@@ -333,23 +339,29 @@ pub fn decode_words(s: &str) -> String {
 }
 
 /// One encoded word at the start of `s`: its text and its length. The charset
-/// and the encoding are read first, and only then the `?=` that ends the text
-/// (so a Q text that begins with `=XX` is not cut short), within a window.
+/// and the encoding are read first, then the encoded text up to the next `?`,
+/// which `=` must follow (encoded text has no `?` in it, RFC 2047 2). Each
+/// candidate looks no further than the next `?` after its own, so a value is
+/// read in time linear in its length, whatever the length of a word.
 fn parse_word(s: &str) -> Option<(String, usize)> {
     let b = s.as_bytes();
-    let window = &b[2..b.len().min(WORD_WINDOW)];
-    let q1 = window.iter().position(|&c| c == b'?')?;
-    let charset = core::str::from_utf8(&window[..q1]).ok()?;
-    let enc = *window.get(q1 + 1)?;
-    if *window.get(q1 + 2)? != b'?' || charset.is_empty() {
+    let q1 = 2 + b[2..].iter().position(|&c| c == b'?')?;
+    let enc = *b.get(q1 + 1)?;
+    if *b.get(q1 + 2)? != b'?' {
         return None;
     }
-    let text_at = q1 + 3;
-    let end = window[text_at..].windows(2).position(|w| w == b"?=")? + text_at;
-    let text = &window[text_at..end];
-    if text
-        .iter()
-        .any(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+    let q2 = q1 + 3 + b[q1 + 3..].iter().position(|&c| c == b'?')?;
+    #[cfg(test)]
+    tests::steps(q2);
+    if b.get(q2 + 1) != Some(&b'=') {
+        return None;
+    }
+    let charset = core::str::from_utf8(&b[2..q1]).ok()?;
+    let text = &b[q1 + 3..q2];
+    if charset.is_empty()
+        || text
+            .iter()
+            .any(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
     {
         return None;
     }
@@ -359,7 +371,7 @@ fn parse_word(s: &str) -> Option<(String, usize)> {
         _ => return None,
     };
     let decoded = decode_charset(charset, &raw).ok()?;
-    Some((decoded, 2 + end + 2))
+    Some((decoded, q2 + 2))
 }
 
 /// `s` as RFC 2047 encoded words of at most 75 characters each, `B` encoded in
@@ -387,4 +399,80 @@ fn push_word(out: &mut String, chunk: &str) {
     out.push_str("=?utf-8?B?");
     out.push_str(&base64_encode(chunk.as_bytes()));
     out.push_str("?=");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::format;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static STEPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Work done by the code under test: bytes it looked at or produced.
+    pub(super) fn steps(n: usize) {
+        STEPS.with(|s| s.set(s.get() + n));
+    }
+
+    fn counted(f: impl FnOnce()) -> usize {
+        STEPS.with(|s| s.set(0));
+        f();
+        STEPS.with(Cell::get)
+    }
+
+    #[test]
+    fn encoded_words_are_examined_a_constant_number_of_times_per_byte() {
+        for s in [
+            "=?a".repeat(21_000),
+            "=?".repeat(30_000),
+            format!("=?utf-8?Q?{}", "a".repeat(60_000)),
+            format!("=?utf-8?Q?{}?=", "a".repeat(60_000)),
+            "=?utf-8?B?QQ==?=".repeat(4_000),
+            "=?a?B?".repeat(10_000),
+            "=?a?B?=?a?B?=?".repeat(5_000),
+            "?=?=?=?=".repeat(8_000),
+            "=?utf-8?Q?x".repeat(5_000),
+        ] {
+            let work = counted(|| drop(decode_words(&s)));
+            assert!(
+                work <= 5 * s.len(),
+                "{work} bytes examined for {} bytes",
+                s.len()
+            );
+        }
+    }
+
+    #[test]
+    fn an_encoded_word_can_be_long() {
+        let long = format!("=?utf-8?B?{}?=", base64_encode("é".repeat(140).as_bytes()));
+        assert!(long.len() > 256);
+        assert_eq!(decode_words(&long), "é".repeat(140));
+    }
+
+    #[test]
+    fn quoted_printable_stops_inside_a_line() {
+        // One line of 4 MiB with a 64 KiB ceiling: refused after about 64 KiB.
+        let line = "a".repeat(4 * 1024 * 1024);
+        let work = counted(|| {
+            assert_eq!(
+                qp_decode_max(line.as_bytes(), 64 * 1024),
+                Err(Error::TooLarge("decoded body"))
+            );
+        });
+        assert!(work <= 64 * 1024 + 1, "{work}");
+        // Raw under twice the ceiling, output over it, still one line.
+        assert_eq!(
+            qp_decode_max("=41".repeat(500).as_bytes(), 300),
+            Err(Error::TooLarge("decoded body"))
+        );
+        assert_eq!(
+            qp_decode_max("=41".repeat(500).as_bytes(), 500)
+                .unwrap()
+                .len(),
+            500
+        );
+        assert_eq!(qp_decode_max(b"a=\r\nb", 2).unwrap(), b"ab");
+    }
 }

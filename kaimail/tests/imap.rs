@@ -626,3 +626,159 @@ fn fetch_sets_are_numbers_the_server_can_take() {
     assert!(c.fetch("1", &[part(0)], false).is_err());
     assert!(c.fetch("1", &[part(1)], false).is_ok());
 }
+
+fn dual_server() -> Imap {
+    let mut c = imap(true);
+    serve(
+        &mut c,
+        "* OK [CAPABILITY IMAP4rev1 IMAP4rev2 AUTH=PLAIN ENABLE] ready\r\n",
+    );
+    c
+}
+
+#[test]
+fn a_server_that_lists_both_versions_is_in_rev1_until_it_enables_rev2() {
+    // Before authentication: no way to enable, so non-ASCII is refused.
+    let mut c = dual_server();
+    assert!(matches!(
+        c.login(&Credentials::new("jörg".as_bytes(), b"p")),
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(sent(&mut c), "");
+    let tag = c.login(&Credentials::new(b"u", b"p")).unwrap();
+    sent(&mut c);
+    serve(
+        &mut c,
+        &format!("{tag} OK [CAPABILITY IMAP4rev1 IMAP4rev2 ENABLE] done\r\n"),
+    );
+    // Authenticated but not enabled: still refused.
+    assert!(matches!(
+        c.select("Entwürfe", false),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(c.list("", "Entwürfe"), Err(Error::Unsupported(_))));
+    // ENABLE, and the server's answer.
+    let en = c.enable(&["IMAP4rev2"]).unwrap();
+    assert_eq!(sent(&mut c), format!("{en} ENABLE IMAP4rev2\r\n"));
+    assert!(
+        c.select("Entwürfe", false).is_err(),
+        "not yet, and one command at a time"
+    );
+    serve(
+        &mut c,
+        &format!("* ENABLED IMAP4rev2\r\n{en} OK ENABLE completed\r\n"),
+    );
+    c.select("Entwürfe", false).unwrap();
+    assert!(sent(&mut c).ends_with("SELECT \"Entwürfe\"\r\n"));
+    // A refusal enables nothing.
+    let mut c = dual_server();
+    let tag = c.login(&Credentials::new(b"u", b"p")).unwrap();
+    serve(
+        &mut c,
+        &format!("{tag} OK [CAPABILITY IMAP4rev1 IMAP4rev2 ENABLE] done\r\n"),
+    );
+    let en = c.enable(&["IMAP4rev2"]).unwrap();
+    serve(&mut c, &format!("{en} NO not that\r\n"));
+    assert!(matches!(
+        c.select("Entwürfe", false),
+        Err(Error::Unsupported(_))
+    ));
+    // `UTF8=ACCEPT` counts, and a rev2-only server needs no ENABLE.
+    let mut c = dual_server();
+    let tag = c.login(&Credentials::new(b"u", b"p")).unwrap();
+    serve(&mut c, &format!("{tag} OK done\r\n"));
+    let en = c.enable(&["UTF8=ACCEPT"]).unwrap();
+    serve(&mut c, &format!("* ENABLED UTF8=ACCEPT\r\n{en} OK\r\n"));
+    assert!(c.select("Entwürfe", false).is_ok());
+    let mut c = logged_in();
+    assert!(c.select("Entwürfe", false).is_ok());
+}
+
+#[test]
+fn enable_takes_names_and_only_when_authenticated() {
+    let mut c = dual_server();
+    assert!(matches!(c.enable(&["IMAP4rev2"]), Err(Error::State(_))));
+    let mut c = logged_in();
+    for bad in [&[][..], &[""], &["A B"], &["A\r\nB"], &["a\"b"]] {
+        assert!(c.enable(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(sent(&mut c), "");
+}
+
+#[test]
+fn a_status_or_continuation_line_may_end_in_braces() {
+    let mut c = imap(true);
+    c.feed(b"* OK hi\r\n").unwrap();
+    for wire in [
+        "* OK [ALERT] quota {1+1}\r\n",
+        "* NO trouble {+}\r\n",
+        "* BYE going {99999999999999999999}\r\n",
+    ] {
+        let mut c = imap(true);
+        c.feed(b"* OK hi\r\n").unwrap();
+        assert!(c.feed(wire.as_bytes()).is_ok(), "{wire:?}");
+    }
+    let mut c = logged_in();
+    let tag = c.noop().unwrap();
+    assert!(
+        c.feed(format!("{tag} NO no such mailbox a{{+}}\r\n").as_bytes())
+            .is_ok()
+    );
+    let mut c = logged_in();
+    let t = c.select("INBOX", false).unwrap();
+    serve(&mut c, &format!("{t} OK done\r\n"));
+    c.idle().unwrap();
+    assert!(c.feed(b"+ idling {+5++}\r\n").is_ok());
+}
+
+#[test]
+fn after_a_bye_nothing_more_is_written() {
+    let mut c = imap(true);
+    serve(&mut c, "* OK [CAPABILITY IMAP4rev2 AUTH=PLAIN] ready\r\n");
+    c.authenticate_plain(&Credentials::new(b"u", b"p")).unwrap();
+    sent(&mut c);
+    serve(&mut c, "* BYE closing\r\n+ \r\n");
+    assert_eq!(
+        sent(&mut c),
+        "",
+        "the credential is not written to a server that is closing"
+    );
+    let mut c = logged_in();
+    let t = c.select("INBOX", false).unwrap();
+    serve(&mut c, &format!("{t} OK done\r\n"));
+    c.idle().unwrap();
+    sent(&mut c);
+    serve(&mut c, "+ idling\r\n* BYE closing\r\n");
+    assert!(c.done().is_err());
+    assert_eq!(sent(&mut c), "");
+}
+
+#[test]
+fn text_with_control_characters_in_an_envelope_is_defused() {
+    let mut c = logged_in();
+    let t = c.select("INBOX", true).unwrap();
+    serve(&mut c, &format!("{t} OK done\r\n"));
+    let r = serve(
+        &mut c,
+        "* 1 FETCH (INTERNALDATE \"17-Jul\x1b[31m\" ENVELOPE (\"d\x07\" \"s\" ((\"n\" NIL \"lo\x1bcal\" \"x.test\") (\"ok\" NIL \"a\" \"b.test\") (NIL NIL \"a\" \"d\u{85}om\")) NIL NIL NIL NIL NIL \"<irt\x01>\" \"<id\x1b>\"))\r\n",
+    );
+    let Response::Untagged(Untagged::Fetch { items, .. }) = &r[0] else {
+        panic!("{r:?}")
+    };
+    assert_eq!(
+        items[0],
+        FetchItem::InternalDate("17-Jul\u{FFFD}[31m".into())
+    );
+    let FetchItem::Envelope(e) = &items[1] else {
+        panic!()
+    };
+    assert_eq!(e.date.as_deref(), Some("d\u{FFFD}"));
+    assert_eq!(e.in_reply_to.as_deref(), Some("<irt\u{FFFD}>"));
+    assert_eq!(e.message_id.as_deref(), Some("<id\u{FFFD}>"));
+    assert_eq!(
+        e.from.len(),
+        1,
+        "an address with a control character in it is dropped"
+    );
+    assert_eq!(e.from[0].local, "a");
+}

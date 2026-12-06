@@ -131,8 +131,12 @@ const FOLD_AT: usize = 78;
 /// lists) kept, the rest folded at white space once a line passes 78, and no
 /// other line break allowed in it. A line is at most 998 octets, the name
 /// counted: a word that cannot be broken and does not fit is `TooLarge`.
+/// A fold goes only before white space that a word follows, and trailing white
+/// space is dropped, so no line is white space alone (a relay that trims
+/// trailing white space would turn such a line into the end of the headers).
 fn field(out: &mut String, name: &str, value: &str) -> Result<(), Error> {
     check_value(&value.replace("\r\n ", ""))?;
+    let value = value.trim_end_matches([' ', '\t']);
     let mut first = true;
     out.push_str(name);
     out.push(':');
@@ -142,7 +146,6 @@ fn field(out: &mut String, name: &str, value: &str) -> Result<(), Error> {
             out.push_str("\r\n");
             col = 0;
         }
-        // The line's words; a fold goes before the white space that begins one.
         let mut rest = if first {
             line.trim_start_matches(' ')
         } else {
@@ -153,16 +156,17 @@ fn field(out: &mut String, name: &str, value: &str) -> Result<(), Error> {
             col += 1;
         }
         first = false;
+        // Words, each with the spaces before it.
         while !rest.is_empty() {
-            let lead = rest.chars().next().map_or(0, char::len_utf8);
-            let word_end = rest[lead..].find(' ').map_or(rest.len(), |i| i + lead);
-            let (word, tail) = rest.split_at(word_end);
-            if col + word.len() > FOLD_AT && col > 1 && word.starts_with(' ') {
+            let spaces = rest.len() - rest.trim_start_matches(' ').len();
+            let word = rest[spaces..].find(' ').map_or(rest.len(), |i| i + spaces);
+            let (token, tail) = rest.split_at(word);
+            if col + token.len() > FOLD_AT && col > 1 && spaces > 0 && token.len() > spaces {
                 out.push_str("\r\n");
                 col = 0;
             }
-            out.push_str(word);
-            col += word.len();
+            out.push_str(token);
+            col += token.len();
             if col > MAX_HEADER_LINE {
                 return Err(Error::TooLarge("header line"));
             }
