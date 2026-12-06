@@ -12,19 +12,24 @@
 //! The XML reader ([`xml`]) is this crate's own. A file with a `<!DOCTYPE`,
 //! and so any entity declaration, is [`Error::Doctype`]: only the five built-in
 //! entities and character references are ever expanded, so nothing grows.
-//! A part longer than [`Limits::max_part`], an attribute value longer than
-//! [`Limits::max_value`], nesting past [`Limits::max_depth`] (and tables nested
-//! past 32), more than [`Limits::max_paragraphs`] paragraphs, [`Limits::max_cells`]
-//! tables, rows and cells, or [`Limits::max_text`] bytes of text is
-//! [`Error::TooBig`]; a style name longer than 256 bytes is read as no name.
+//! A part longer than [`Limits::max_part`], nesting past
+//! [`Limits::max_depth`] (and tables nested past 32), more than
+//! [`Limits::max_paragraphs`] paragraphs, [`Limits::max_cells`] tables, rows
+//! and cells, or [`Limits::max_text`] bytes of text is [`Error::TooBig`]. An attribute value longer than `max_value` is read as
+//! absent and a style name longer than 256 bytes as no name, so a long path or
+//! alt text in a part that is skipped costs nothing and fails nothing.
 //! A cut or mismatched tag, a missing main part, a character XML does not
 //! allow and bad UTF-8 are named errors too; no input panics.
+//!
+//! A heading in a numbered style is both: its `heading` level and an `item`
+//! with its list level and kind.
 //!
 //! Not read: headers, footers, footnotes, comments, text boxes, tracked
 //! deletions, images and fields' instructions; merged cells (a covered ODF
 //! cell is dropped, a docx merge shows as the cells there are); a style's
 //! `basedOn` in a docx (a heading is found by its own style name or an
-//! outline level) and its `numStyleLink`; repeat counts such as `table:number-columns-repeated`.
+//! outline level) and its `numStyleLink`; repeat counts such as
+//! `table:number-columns-repeated`.
 //!
 //! `no_std` with `alloc`.
 
@@ -57,7 +62,7 @@ pub struct Limits {
     pub max_text: usize,
     /// Attributes on one element.
     pub max_attrs: usize,
-    /// Bytes in one attribute's value.
+    /// Bytes in one attribute's value; a longer one reads as absent.
     pub max_value: usize,
 }
 

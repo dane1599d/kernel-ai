@@ -5,7 +5,10 @@
 //! - any `<!DOCTYPE` (so any entity declaration) is [`Error::Doctype`]: nothing
 //!   is ever expanded but the five built-in entities and character references;
 //! - the nesting depth, name length, attributes per element and namespace
-//!   bindings are ceilings;
+//!   bindings are ceilings, and an attribute value over `max_value` is read as
+//!   absent (it is not unescaped, and the element still parses);
+//! - a character XML does not allow (NUL and the other C0 controls but tab, LF
+//!   and CR, U+FFFE, U+FFFF) is refused anywhere in the part;
 //! - tags must match, and the file must end with its root closed.
 //!
 //! It does not validate: names are checked only for the characters that would
@@ -255,7 +258,7 @@ impl<'a> Reader<'a> {
         }
         self.pos += 1;
         let qname = self.name()?;
-        let mut raw: Vec<(&'a str, Cow<'a, str>)> = Vec::new();
+        let mut raw: Vec<(&'a str, Option<Cow<'a, str>>)> = Vec::new();
         let empty = loop {
             let before = self.pos;
             self.skip_space();
@@ -300,13 +303,16 @@ impl<'a> Reader<'a> {
                 return Err(Error::Malformed("'<' in an attribute value"));
             }
             self.pos += end + 1;
-            if value.len() > self.limits.max_value {
-                return Err(Error::TooBig("attribute value"));
-            }
             if raw.iter().any(|(k, _)| *k == key) {
                 return Err(Error::Malformed("duplicate attribute"));
             }
-            raw.push((key, unescape(value, true, true)?));
+            // A value past the ceiling is read as absent, and not unescaped:
+            // long ones are in shapes and images, which are not read.
+            let value = match value.len() > self.limits.max_value {
+                true => None,
+                false => Some(unescape(value, true, true)?),
+            };
+            raw.push((key, value));
         };
         if self.open.len() >= self.limits.max_depth {
             return Err(Error::TooBig("depth"));
@@ -323,11 +329,13 @@ impl<'a> Reader<'a> {
             if self.binds.len() >= MAX_BINDS {
                 return Err(Error::TooBig("namespaces"));
             }
-            let ns = match (value.is_empty(), prefix.is_empty()) {
+            let ns = match (value.as_deref(), prefix.is_empty()) {
                 // `xmlns=""` takes the default namespace away.
-                (true, true) => Ns::None,
-                (true, false) => return Err(Error::Malformed("a prefix bound to nothing")),
-                _ => Ns::of(value),
+                (Some(""), true) => Ns::None,
+                (Some(""), false) => return Err(Error::Malformed("a prefix bound to nothing")),
+                (Some(uri), _) => Ns::of(uri),
+                // A URI too long to be one of ours.
+                (None, _) => Ns::Other,
             };
             self.binds.push((prefix, ns));
         }
@@ -343,11 +351,15 @@ impl<'a> Reader<'a> {
                 Some(p) => self.lookup(p, true)?,
                 None => Ns::None,
             };
-            // The same name under two prefixes of one namespace is a duplicate.
-            if attrs.iter().any(|a: &Attr| a.ns == ns && a.local == local) {
+            // The same name under two prefixes of one namespace is a
+            // duplicate; unknown namespaces are not told apart, so not checked.
+            let same = |a: &Attr| a.ns == ns && a.local == local;
+            if ns != Ns::Other && attrs.iter().any(same) {
                 return Err(Error::Malformed("duplicate attribute"));
             }
-            attrs.push(Attr { ns, local, value });
+            if let Some(value) = value {
+                attrs.push(Attr { ns, local, value });
+            }
         }
         if empty {
             self.binds.truncate(outer);

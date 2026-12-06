@@ -1,7 +1,8 @@
 //! Work grows with the input, not with what the input says: a counting
 //! allocator totals every byte asked for while a hostile part is read, and the
-//! total must stay within a small multiple of the part. One test, so nothing
-//! else allocates while it counts.
+//! total must stay within a small multiple of the part. One counting test, so
+//! nothing else allocates while it counts. (Allocation is what is counted: CPU
+//! work is bounded by the cases in `hostile.rs`, not measured here.)
 
 mod common;
 
@@ -53,7 +54,7 @@ fn odt_bounded(what: &str, xml: &str) -> Result<kaidoc::Doc, Error> {
 #[test]
 fn work_is_bounded_by_the_input() {
     // A long list-style name under many levels: once per level was a copy.
-    let name = "n".repeat(60_000);
+    let name = "n".repeat(4000);
     let levels: String = (1..=3000)
         .map(|i| format!(r#"<text:list-level-style-number text:level="{i}"/>"#))
         .collect();
@@ -63,7 +64,7 @@ fn work_is_bounded_by_the_input() {
     // A long name on the outer list, and many lists inside it.
     let nested = format!(
         "<text:list text:style-name=\"{}\">{}<text:p>x</text:p>{}",
-        "m".repeat(60_000),
+        "m".repeat(4000),
         "<text:list>".repeat(90),
         "</text:list>".repeat(91)
     );
@@ -78,7 +79,8 @@ fn work_is_bounded_by_the_input() {
     let body = format!(r#"<text:list text:style-name="{name}">{items}</text:list>"#);
     odt_bounded("long list name", &odt_xml(&styles, &body)).ok();
 
-    // The same for paragraph and span styles that point at a long parent.
+    // Paragraph and span styles that point at a long parent: the model's own
+    // size, in proportion to the part.
     let parent = "p".repeat(3000);
     let styles = format!(
         r#"<style:style style:name="{parent}"><style:text-properties fo:font-weight="bold"/></style:style>

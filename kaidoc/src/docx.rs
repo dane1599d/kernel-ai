@@ -116,8 +116,13 @@ impl Styles {
         let mut id: Option<String> = None;
         let mut level: Option<u8> = None;
         let (mut num_id, mut ilvl) = (None, 0);
+        // Inside a tracked change to a paragraph's properties: the old ones.
+        let mut skip = 0usize;
         while let Some(event) = xml.event()? {
             match event {
+                Event::Start(_) if skip > 0 => skip += 1,
+                Event::End(..) if skip > 0 => skip -= 1,
+                Event::Start(tag) if (tag.ns, tag.local) == (Ns::Word, "pPrChange") => skip = 1,
                 Event::Start(tag) if tag.ns == Ns::Word => match tag.local {
                     "style" => {
                         let named = tag.attr(Ns::Word, "styleId");
@@ -206,7 +211,8 @@ fn body(
                     }
                     (Ns::Word, "pPr") if b.in_para() => in_ppr = true,
                     (Ns::Word, "pStyle") if in_ppr => {
-                        props.style = tag.attr(Ns::Word, "val").map(String::from)
+                        let style = tag.attr(Ns::Word, "val");
+                        props.style = style.filter(|s| s.len() <= MAX_ID).map(String::from)
                     }
                     (Ns::Word, "outlineLvl") if in_ppr => {
                         props.outline = wide(&tag, "val").filter(|n| *n < 9).map(|n| n as u8 + 1)
@@ -239,9 +245,10 @@ fn body(
                     continue;
                 }
                 match (ns, local) {
-                    (Ns::Word, "p") => b.end_para()?,
-                    (Ns::Word, "pPr") if in_ppr => {
-                        in_ppr = false;
+                    (Ns::Word, "pPr") => in_ppr = false,
+                    (Ns::Word, "p") => {
+                        // What the paragraph is, decided once, from what its
+                        // properties said.
                         let heading = props
                             .outline
                             .or_else(|| props.style.as_deref().and_then(|s| styles.level(s)));
@@ -259,6 +266,7 @@ fn body(
                             ordered: numbering.is_ordered(n, level),
                         });
                         b.mark(heading, item);
+                        b.end_para()?;
                     }
                     (Ns::Word, "r") => in_run = false,
                     (Ns::Word, "rPr") => in_rpr = false,

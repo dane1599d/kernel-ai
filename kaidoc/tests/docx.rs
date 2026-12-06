@@ -222,3 +222,58 @@ fn a_style_can_carry_the_list() {
         ]
     );
 }
+
+#[test]
+fn a_heading_in_a_numbered_style_is_a_heading_and_an_item() {
+    let numbering = word_part(
+        "numbering",
+        r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl><w:lvl w:ilvl="1"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>
+        <w:num w:numId="3"><w:abstractNumId w:val="0"/></w:num>"#,
+    );
+    let styles = word_part(
+        "styles",
+        r#"<w:style w:styleId="Heading2"><w:name w:val="heading 2"/><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="3"/></w:numPr></w:pPr></w:style>"#,
+    );
+    let body =
+        r#"<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Intro</w:t></w:r></w:p>"#;
+    let doc = read_with(body, &numbering, &styles);
+    assert_eq!(
+        doc.blocks,
+        vec![kaidoc::Block::Para(kaidoc::Para {
+            heading: Some(2),
+            item: Some(kaidoc::Item {
+                level: 1,
+                ordered: true
+            }),
+            runs: vec![plain("Intro")],
+        })]
+    );
+}
+
+#[test]
+fn a_tracked_change_to_a_styles_numbering_does_not_win() {
+    let numbering = word_part(
+        "numbering",
+        r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/></w:lvl></w:abstractNum>
+        <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#,
+    );
+    let styles = word_part(
+        "styles",
+        r#"<w:style w:styleId="L"><w:name w:val="L"/><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr>
+        <w:pPrChange><w:pPr><w:numPr><w:numId w:val="0"/></w:numPr><w:outlineLvl w:val="2"/></w:pPr></w:pPrChange></w:pPr></w:style>"#,
+    );
+    let body = r#"<w:p><w:pPr><w:pStyle w:val="L"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>"#;
+    let doc = read_with(body, &numbering, &styles);
+    assert_eq!(doc.blocks, vec![item(0, false, "x")]);
+}
+
+#[test]
+fn a_long_style_id_names_no_style_and_costs_nothing_per_properties() {
+    let id = format!("heading{}1", " ".repeat(4088));
+    let xml = docx_xml(&format!(
+        r#"<w:p><w:pPr><w:pStyle w:val="{id}"/></w:pPr>{}<w:r><w:t>x</w:t></w:r></w:p>"#,
+        "<w:pPr/>".repeat(50_000)
+    ));
+    let doc = read_docx(&[("word/document.xml", xml.as_bytes())], &Limits::default()).unwrap();
+    assert_eq!(doc.blocks, vec![text("x")]);
+}

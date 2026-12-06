@@ -263,8 +263,27 @@ fn line_ends_and_attribute_spaces_are_normalised_and_references_are_not() {
 }
 
 #[test]
-fn an_attribute_value_has_a_ceiling() {
-    let long = |n: usize| format!("<a b='{}'/>", "v".repeat(n));
-    assert!(dump(&long(4096)).is_ok());
-    assert_eq!(dump(&long(4097)), Err(Error::TooBig("attribute value")));
+fn an_attribute_value_over_the_ceiling_reads_as_absent() {
+    let long = |n: usize| format!("<a b='{}' c='1'/>", "v".repeat(n));
+    assert_eq!(
+        dump(&long(4096)).unwrap()[1],
+        format!("@None:b={}", "v".repeat(4096))
+    );
+    // The element still parses, and the value is not there to be read.
+    assert_eq!(
+        dump(&long(4097)).unwrap(),
+        ["<None:a", "@None:c=1", ">None:a"]
+    );
+    // Not even unescaped: this entity is bad, and unread.
+    let bad = format!("<a b='{}&nope;' c='1'/>", "v".repeat(5000));
+    assert!(dump(&bad).is_ok());
+    // A namespace URI that long is no namespace of ours.
+    let uri = format!("<a xmlns:p='{}' p:x='1'/>", "u".repeat(5000));
+    assert_eq!(dump(&uri).unwrap(), ["<None:a", "@Other:x=1", ">None:a"]);
+}
+
+#[test]
+fn attributes_of_different_unknown_namespaces_are_not_duplicates() {
+    let ok = "<a xmlns:p='urn:one' xmlns:q='urn:two' p:x='1' q:x='2'/>";
+    assert_eq!(dump(ok).unwrap().len(), 4);
 }

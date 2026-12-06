@@ -229,3 +229,15 @@ fn a_name_over_the_cap_names_nothing() {
     );
     assert_eq!(doc.blocks, vec![text("t")]);
 }
+
+#[test]
+fn long_values_in_skipped_shapes_do_not_fail_the_document() {
+    let path = "M0,0 L1,1 ".repeat(1000);
+    let points = "0,0 1,1 ".repeat(1500);
+    let body = format!(
+        r#"<text:p>a<draw:custom-shape><draw:enhanced-geometry xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" svg:d="{path}" draw:points="{points}"/></draw:custom-shape>b</text:p>"#
+    );
+    assert!(path.len() > 4096 && points.len() > 4096);
+    let doc = read("", &body);
+    assert_eq!(doc.blocks, vec![text("ab")]);
+}
