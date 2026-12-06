@@ -209,6 +209,7 @@ mod version;
 mod virtio;
 mod wait_reads_tests;
 mod wake_tests;
+mod wasmtime_nostd_tests;
 mod watchdog;
 mod workload;
 

@@ -145,6 +145,7 @@ pub(crate) fn run(test: SelfTest) {
         SelfTest::Scriptrun => run_case(scriptrun_tests::check),
         SelfTest::Fpu => run_case(fpu_tests::fpu_check),
         SelfTest::Probe => run_case(fpu_tests::probe_check),
+        SelfTest::WasmtimeNostd => run_case(wasmtime_nostd_tests::check),
         SelfTest::AppBench => run_case(appbench_tests::check),
         SelfTest::TufBench => run_case(tufbench_tests::check),
         SelfTest::Handles => run_case(handle_tests::check),

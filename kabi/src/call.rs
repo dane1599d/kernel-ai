@@ -616,6 +616,11 @@ pub const PROC_ALIVE: u64 = 166;
 /// the kernel, has no name); TooBig when `cap` is under the name's length,
 /// at most [`super::MAX_NAME`]. Numbered at merge, M's block.
 pub const PROC_NAME: u64 = 167;
+/// S14-2 (spike, never merged): `mem_exec(addr, bytes) -> pages`: the committed
+/// pages of `[addr, addr + bytes)` in a reservation become read-execute (no longer
+/// writable). Invalid outside the reservation area or unaligned.
+pub const MEM_EXEC: u64 = 168;
+// `mem_exec(addr, bytes, exec)`: with `exec` 0 the pages become read-write again.
 
 // ---- U, 170-179 ----
 
