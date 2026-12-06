@@ -2,6 +2,37 @@
 
 mod common;
 use common::*;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+/// Counts the bytes the running thread asks for, so tests may run in parallel.
+struct Counting;
+thread_local! {
+    static ASKED: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        ASKED.with(|a| a.set(a.get() + l.size()));
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        ASKED.with(|a| a.set(a.get() + n.saturating_sub(l.size())));
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+fn asked<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = ASKED.with(Cell::get);
+    let out = f();
+    (out, ASKED.with(Cell::get) - before)
+}
 use kaibmp::{Ceiling, Error, Icon, Limits, decode_bmp, decode_icon};
 
 fn err(file: &[u8]) -> Error {
@@ -25,7 +56,7 @@ fn not_the_formats() {
 }
 
 #[test]
-fn sizes_past_the_ceilings_are_refused_before_any_allocation() {
+fn sizes_past_the_ceilings_are_refused() {
     let pix = [0u8; 16];
     let too = |w: i32, h: i32, want: Error| {
         assert_eq!(err(&bmp(&info(w, h, 24, 0, 0), &[], &pix)), want, "{w}x{h}");
@@ -103,12 +134,21 @@ fn offsets_and_sizes_past_the_file() {
             "{n}"
         );
     }
-    // A palette that runs past the file.
-    let pal = palette(&[[1, 2, 3]]);
-    assert_eq!(
-        err(&bmp(&info(1, 1, 8, 0, 200), &pal, &[0; 4])),
-        Error::Truncated
+    // An icon's palette that runs past the file.
+    let d = icon_dib(1, 1, 8, &palette(&[[1, 2, 3]]), &[0; 4], &[0; 4]);
+    let mut d = d;
+    d[32..36].copy_from_slice(&u32le(200));
+    let file = ico_file(
+        1,
+        &[Part {
+            w: 1,
+            h: 1,
+            a: 1,
+            b: 8,
+            data: &d,
+        }],
     );
+    assert_eq!(ico_err(&file), Error::Truncated);
     // A header size that is none of the known ones, or past the data.
     let mut h = info(1, 1, 24, 0, 0);
     h[0] = 41;
@@ -178,68 +218,100 @@ fn odd_headers() {
 }
 
 #[test]
-fn palettes_too_big_and_indices_past_them() {
+fn palette_counts_are_clamped_in_a_bmp_and_strict_in_an_icon() {
     let pix = [0u8; 8];
-    assert_eq!(
-        err(&bmp(&info(1, 1, 1, 0, 3), &palette(&[[0; 3]; 3]), &pix)),
-        Error::Palette
-    );
-    assert_eq!(err(&bmp(&info(1, 1, 8, 0, 257), &[], &pix)), Error::Palette);
-    assert_eq!(
-        err(&bmp(&info(1, 1, 24, 0, 1000), &[], &pix)),
-        Error::Palette
-    );
-    // 8 bits with 2 colours and an index of 2, bottom-up and top-down.
+    let ok = |f: Vec<u8>| decode_bmp(&f, &limits()).unwrap();
+    // Too many colours claimed: clamped to 2^bpp, or to what lies before the
+    // pixels. At 24 and 32 bits the count is ignored.
+    ok(bmp(&info(1, 1, 1, 0, 3), &palette(&[[0; 3]; 2]), &pix));
+    ok(bmp(&info(1, 1, 8, 0, 257), &palette(&[[0; 3]; 256]), &pix));
+    ok(bmp(&info(1, 1, 8, 0, 200), &palette(&[[9, 9, 9]]), &pix));
+    ok(bmp(&info(1, 1, 24, 0, 1000), &[], &pix));
+    ok(bmp(&info(1, 1, 32, 0, 5), &[], &pix));
+    // An icon's must be right.
+    let icon = |bpp: u16, used: u32| {
+        let mut d = icon_dib(1, 1, bpp, &[], &[0; 4], &[0; 4]);
+        d[32..36].copy_from_slice(&u32le(used));
+        ico_err(&ico_file(
+            1,
+            &[Part {
+                w: 1,
+                h: 1,
+                a: 1,
+                b: bpp,
+                data: &d,
+            }],
+        ))
+    };
+    assert_eq!(icon(1, 3), Error::Palette);
+    assert_eq!(icon(8, 257), Error::Palette);
+    assert_eq!(icon(24, 257), Error::Palette);
+}
+
+#[test]
+fn an_index_past_the_palette_is_black() {
     let pal = palette(&[[1, 1, 1], [2, 2, 2]]);
-    assert_eq!(
-        err(&bmp(&info(1, 1, 8, 0, 2), &pal, &[2, 0, 0, 0])),
-        Error::Palette
-    );
-    assert_eq!(
-        err(&bmp(&info(1, -1, 8, 0, 2), &pal, &[255, 0, 0, 0])),
-        Error::Palette
-    );
-    // 4 bits with 3 colours and a nibble of 3 in the low half.
+    let black = [0, 0, 0, 255];
+    let px = |f: Vec<u8>| decode_bmp(&f, &limits()).unwrap().rgba;
+    assert_eq!(px(bmp(&info(1, 1, 8, 0, 2), &pal, &[2, 0, 0, 0])), black);
+    assert_eq!(px(bmp(&info(1, -1, 8, 0, 2), &pal, &[255, 0, 0, 0])), black);
     let pal3 = palette(&[[1, 1, 1]; 3]);
     assert_eq!(
-        err(&bmp(&info(2, 1, 4, 0, 3), &pal3, &[0x03, 0, 0, 0])),
-        Error::Palette
+        px(bmp(&info(2, 1, 4, 0, 3), &pal3, &[0x03, 0, 0, 0]))[..4],
+        [1, 1, 1, 255]
+    );
+    assert_eq!(
+        px(bmp(&info(2, 1, 4, 0, 3), &pal3, &[0x03, 0, 0, 0]))[4..],
+        black
     );
     // The same in RLE.
+    assert_eq!(px(bmp(&info(1, 1, 8, 1, 2), &pal, &[1, 5, 0, 1])), black);
     assert_eq!(
-        err(&bmp(&info(2, 1, 8, 1, 2), &pal, &[2, 5, 0, 1])),
-        Error::Palette
-    );
-    assert_eq!(
-        err(&bmp(&info(2, 1, 4, 2, 3), &pal3, &[2, 0x33, 0, 1])),
-        Error::Palette
+        px(bmp(&info(1, 1, 4, 2, 3), &pal3, &[1, 0x33, 0, 1])),
+        black
     );
 }
 
 #[test]
-fn rle_codes_that_leave_the_row_or_the_image() {
+fn rle_codes_that_leave_the_image_or_the_row() {
     let pal = palette(&[[1, 1, 1], [2, 2, 2]]);
     let f = |w, h, data: &[u8]| err(&bmp(&info(w, h, 8, 1, 2), &pal, data));
-    assert_eq!(f(2, 2, &[3, 0, 0, 1]), Error::Rle); // run past the row
-    assert_eq!(f(2, 2, &[1, 0, 2, 0, 0, 1]), Error::Rle); // second run starts at x=1, ends past
     assert_eq!(f(2, 1, &[0, 0, 1, 0, 0, 1]), Error::Rle); // a run on the row past the last
     assert_eq!(f(2, 1, &[0, 0, 0, 0]), Error::Rle); // two line ends from a one-row image
     assert_eq!(f(4, 4, &[0, 2, 5, 0, 0, 1]), Error::Rle); // delta past the row
     assert_eq!(f(4, 4, &[0, 2, 0, 5, 0, 1]), Error::Rle); // delta past the image
     assert_eq!(f(4, 4, &[0, 2, 255, 255, 0, 1]), Error::Rle);
-    assert_eq!(f(2, 1, &[0, 3, 0, 0, 0, 0, 0, 1]), Error::Rle); // literal of 3 in 2
-    assert_eq!(f(4, 1, &[0, 2, 0, 1, 0, 3, 0, 0, 0, 0]), Error::Rle); // delta to the next row, then past the image
-    let nib = |data: &[u8]| err(&bmp(&info(3, 1, 4, 2, 2), &pal, data));
-    assert_eq!(nib(&[4, 0x11, 0, 1]), Error::Rle);
-    assert_eq!(nib(&[0, 4, 0x11, 0x11, 0, 1]), Error::Rle);
+    assert_eq!(f(4, 1, &[0, 2, 0, 1, 0, 3, 0, 0, 0, 0]), Error::Rle); // a literal on a row past the last
+    // Top-down RLE is not valid.
+    let top = bmp(&info(2, -1, 8, 1, 2), &pal, &[2, 1, 0, 1]);
+    assert!(matches!(err(&top), Error::Unsupported(_)));
     // A line end exactly at the image's end, then the end of the bitmap, is fine.
-    assert!(
-        decode_bmp(
-            &bmp(&info(2, 1, 8, 1, 2), &pal, &[2, 1, 0, 0, 0, 1]),
-            &limits()
-        )
-        .is_ok()
+    let end = bmp(&info(2, 1, 8, 1, 2), &pal, &[2, 1, 0, 0, 0, 1]);
+    assert!(decode_bmp(&end, &limits()).is_ok());
+}
+
+#[test]
+fn rle_runs_and_literals_past_the_row_are_clipped() {
+    let pal = palette(&[[1, 1, 1], [2, 2, 2]]);
+    let (a, b) = ([1, 1, 1, 255], [2, 2, 2, 255]);
+    let px = |w, h, bpp, comp, data: &[u8]| {
+        let p = decode_bmp(&bmp(&info(w, h, bpp, comp, 2), &pal, data), &limits()).unwrap();
+        p.rgba
+            .chunks(4)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .collect::<Vec<_>>()
+    };
+    // A run of 5 in a row of 2, then the next row.
+    assert_eq!(px(2, 2, 8, 1, &[5, 1, 0, 0, 2, 0, 0, 1]), [a, a, b, b]);
+    // The second run starts at x=1 and runs over.
+    assert_eq!(px(2, 1, 8, 1, &[1, 0, 3, 1, 0, 1]), [a, b]);
+    // A literal of 3 in a row of 2: the bytes are all consumed.
+    assert_eq!(
+        px(2, 2, 8, 1, &[0, 3, 1, 0, 1, 0, 0, 0, 2, 0, 0, 1]),
+        [a, a, b, a]
     );
+    // RLE4 too.
+    assert_eq!(px(3, 1, 4, 2, &[4, 0x01, 0, 1]), [a, b, a]);
 }
 
 #[test]
@@ -372,8 +444,58 @@ fn icon_images_that_lie() {
 }
 
 #[test]
+fn a_file_shorter_than_its_header_says_is_refused_before_the_output_is_allocated() {
+    let roomy = Limits {
+        max_pixels: 64_000_000,
+        ..limits()
+    };
+    // Each fits every ceiling; the file does not hold the pixels it claims.
+    for (w, h, bpp) in [
+        (4_000, 4_000, 32),
+        (16_000, 4_000, 8),
+        (16_384, 3_900, 24),
+        (4_000, 16_000, 1),
+    ] {
+        let file = bmp(&info(w, h, bpp, 0, 0), &[], &[0; 64]);
+        let (got, bytes) = asked(|| decode_bmp(&file, &roomy));
+        assert_eq!(got.unwrap_err(), Error::Truncated, "{w}x{h}x{bpp}");
+        assert!(bytes < 4096, "{w}x{h}x{bpp}: {bytes} bytes");
+    }
+    // An icon's DIB, and one missing only its mask.
+    let d = icon_dib(4_000, 4_000, 24, &[], &[0; 16], &[]);
+    let file = ico_file(
+        1,
+        &[Part {
+            w: 0,
+            h: 0,
+            a: 1,
+            b: 24,
+            data: &d,
+        }],
+    );
+    let (got, bytes) = asked(|| decode_icon(&file, 256, &roomy));
+    assert_eq!(got.unwrap_err(), Error::Truncated);
+    assert!(bytes < 4096, "{bytes} bytes");
+    // The control: a file that does hold its pixels does allocate them.
+    let ok = bmp(&info(100, 100, 24, 0, 0), &[], &vec![0; 300 * 100]);
+    let (got, bytes) = asked(|| decode_bmp(&ok, &limits()));
+    assert!(got.is_ok() && bytes >= 40_000);
+}
+
+#[test]
 fn every_prefix_and_every_byte_flip_of_a_few_files_is_an_error_or_an_image() {
     let pal = palette(&[[255, 0, 0], [0, 255, 0]]);
+    let png = [&b"\x89PNG\r\n\x1a\n"[..], &[7; 20]].concat();
+    let dib24 = icon_dib(2, 1, 24, &[], &[1, 2, 3, 4, 5, 6, 0, 0], &[0; 4]);
+    let dib1 = icon_dib(
+        2,
+        2,
+        1,
+        &pal,
+        &[0b1000_0000, 0, 0, 0, 0b0100_0000, 0, 0, 0],
+        &[0; 8],
+    );
+    let dib32 = icon_dib(2, 1, 32, &[], &[1; 8], &[0; 4]);
     let files = [
         bmp(&info(3, 2, 8, 0, 2), &pal, &[0, 1, 0, 0, 1, 0, 1, 0]),
         bmp(&info(3, 2, 8, 1, 2), &pal, &[3, 1, 0, 0, 3, 0, 0, 1]),
@@ -382,6 +504,16 @@ fn every_prefix_and_every_byte_flip_of_a_few_files_is_an_error_or_an_image() {
             &pal,
             &[3, 0x01, 0, 0, 0, 3, 0x10, 0x10, 0, 1],
         ),
+        bmp(&info(3, 1, 4, 0, 2), &pal, &[0x01, 0x10, 0, 0]),
+        bmp(&info(9, 1, 1, 0, 2), &pal, &[0xaa, 0x80, 0, 0]),
+        bmp(
+            &info(2, 1, 16, 0, 0),
+            &[],
+            &[0xff, 0x7f, 0x1f, 0, 0, 0, 0, 0],
+        ),
+        bmp(&info(2, 1, 24, 0, 0), &[], &[1, 2, 3, 4, 5, 6, 0, 0]),
+        bmp(&core(2, 1, 1), &[0, 0, 255, 0, 255, 0], &[0x40, 0, 0, 0]),
+        bmp(&core(1, 1, 24), &[], &[1, 2, 3, 0]),
         bmp(
             &v45(124, 2, 2, 32, 3, [0xff0000, 0xff00, 0xff, 0xff000000]),
             &[],
@@ -394,21 +526,98 @@ fn every_prefix_and_every_byte_flip_of_a_few_files_is_an_error_or_an_image() {
                 h: 1,
                 a: 1,
                 b: 32,
-                data: &icon_dib(2, 1, 32, &[], &[1; 8], &[0; 4]),
+                data: &dib32,
             }],
+        ),
+        ico_file(
+            1,
+            &[Part {
+                w: 2,
+                h: 1,
+                a: 1,
+                b: 24,
+                data: &dib24,
+            }],
+        ),
+        ico_file(
+            1,
+            &[Part {
+                w: 2,
+                h: 2,
+                a: 1,
+                b: 1,
+                data: &dib1,
+            }],
+        ),
+        ico_file(
+            2,
+            &[Part {
+                w: 2,
+                h: 1,
+                a: 3,
+                b: 4,
+                data: &dib32,
+            }],
+        ),
+        ico_file(
+            1,
+            &[Part {
+                w: 0,
+                h: 0,
+                a: 1,
+                b: 32,
+                data: &png,
+            }],
+        ),
+        ico_file(
+            1,
+            &[
+                Part {
+                    w: 2,
+                    h: 1,
+                    a: 1,
+                    b: 24,
+                    data: &dib24,
+                },
+                Part {
+                    w: 0,
+                    h: 0,
+                    a: 1,
+                    b: 32,
+                    data: &png,
+                },
+                Part {
+                    w: 2,
+                    h: 2,
+                    a: 1,
+                    b: 1,
+                    data: &dib1,
+                },
+                Part {
+                    w: 2,
+                    h: 1,
+                    a: 1,
+                    b: 32,
+                    data: &dib32,
+                },
+            ],
         ),
     ];
     for file in &files {
         for n in 0..file.len() {
             let _ = decode_bmp(&file[..n], &limits());
-            let _ = decode_icon(&file[..n], 16, &limits());
+            for want in [1, 256] {
+                let _ = decode_icon(&file[..n], want, &limits());
+            }
         }
         for at in 0..file.len() {
             for v in [0u8, 1, 0x7f, 0x80, 0xff] {
                 let mut f = file.clone();
                 f[at] = v;
                 let _ = decode_bmp(&f, &limits());
-                let _ = decode_icon(&f, 16, &limits());
+                for want in [1, 16, 256] {
+                    let _ = decode_icon(&f, want, &limits());
+                }
             }
         }
     }

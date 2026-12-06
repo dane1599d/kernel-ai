@@ -187,3 +187,39 @@ fn the_same_size_prefers_more_bits_then_the_first() {
     let icon = Icon::parse(&file, &limits()).unwrap();
     assert_eq!(icon.best(32), Some(1));
 }
+
+#[test]
+fn a_thirty_two_bit_icon_with_alpha_may_leave_the_mask_out() {
+    let colour = [0, 0, 255, 128, 255, 0, 0, 255];
+    let d = icon_dib(2, 1, 32, &[], &colour, &[]);
+    let file = ico_file(
+        1,
+        &[Part {
+            w: 2,
+            h: 1,
+            a: 1,
+            b: 32,
+            data: &d,
+        }],
+    );
+    assert_eq!(
+        pixels(decode_icon(&file, 2, &limits()).unwrap()),
+        [[255, 0, 0, 128], [0, 0, 255, 255]]
+    );
+    // Without any alpha it needs the mask.
+    let d = icon_dib(2, 1, 32, &[], &[1, 1, 1, 0, 1, 1, 1, 0], &[]);
+    let file = ico_file(
+        1,
+        &[Part {
+            w: 2,
+            h: 1,
+            a: 1,
+            b: 32,
+            data: &d,
+        }],
+    );
+    assert_eq!(
+        decode_icon(&file, 2, &limits()).unwrap_err(),
+        kaibmp::Error::Truncated
+    );
+}

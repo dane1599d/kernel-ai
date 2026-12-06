@@ -13,12 +13,11 @@ struct Canvas<'a> {
 }
 
 impl Canvas<'_> {
-    fn put(&mut self, x: usize, y: usize, index: u8) -> Result<(), Error> {
-        let color = self.pal.color(usize::from(index))?;
+    fn put(&mut self, x: usize, y: usize, index: u8) {
+        let color = self.pal.color(usize::from(index));
         let row = if self.top_down { y } else { self.h - 1 - y };
         let at = (row * self.w + x) * 4;
         self.out[at..at + 4].copy_from_slice(&color);
-        Ok(())
     }
 }
 
@@ -47,18 +46,19 @@ pub(crate) fn decode(
         i += 2;
         if n > 0 {
             // A run: `n` pixels of `v` (RLE4: its two nibbles in turn).
-            if y >= h || x + n > w {
+            if y >= h {
                 return Err(Error::Rle);
             }
-            for k in 0..n {
+            // A run past the row's end is clipped, as browsers do.
+            for k in 0..n.min(w - x) {
                 let index = match (nibbles, k % 2) {
                     (false, _) => v,
                     (true, 0) => v >> 4,
                     (true, _) => v & 15,
                 };
-                c.put(x + k, y, index)?;
+                c.put(x + k, y, index);
             }
-            x += n;
+            x = (x + n).min(w);
             continue;
         }
         match v {
@@ -85,19 +85,19 @@ pub(crate) fn decode(
                 let count = usize::from(v);
                 let bytes = if nibbles { count.div_ceil(2) } else { count };
                 let lit = data.get(i..i + bytes).ok_or(Error::Truncated)?;
-                if y >= h || x + count > w {
+                if y >= h {
                     return Err(Error::Rle);
                 }
-                for k in 0..count {
+                for k in 0..count.min(w - x) {
                     let b = lit[if nibbles { k / 2 } else { k }];
                     let index = match (nibbles, k % 2) {
                         (false, _) => b,
                         (true, 0) => b >> 4,
                         (true, _) => b & 15,
                     };
-                    c.put(x + k, y, index)?;
+                    c.put(x + k, y, index);
                 }
-                x += count;
+                x = (x + count).min(w);
                 i = (i + bytes + (bytes & 1)).min(data.len());
             }
         }

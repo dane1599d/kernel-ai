@@ -42,7 +42,7 @@ pub(crate) fn stride(w: usize, bits: usize) -> Result<usize, Error> {
     Ok(row.ok_or(Error::Stride)? / 32 * 4)
 }
 
-fn parse(dib: &[u8], ico: bool, limits: &Limits) -> Result<Header, Error> {
+fn parse(dib: &[u8], pixel_at: Option<usize>, ico: bool, limits: &Limits) -> Result<Header, Error> {
     let size = le32(dib, 0)? as usize;
     if !matches!(size, 12 | 40 | 52 | 56 | 108 | 124) {
         return Err(Error::Header);
@@ -90,6 +90,9 @@ fn parse(dib: &[u8], ico: bool, limits: &Limits) -> Result<Header, Error> {
         return Err(Error::TooBig(Ceiling::Pixels));
     }
     let bpp = usize::from(bpp);
+    if h < 0 && matches!(comp, RLE8 | RLE4) {
+        return Err(Error::Unsupported("top-down RLE"));
+    }
     let known = match comp {
         RGB => match size {
             12 => matches!(bpp, 1 | 4 | 8 | 24),
@@ -134,17 +137,29 @@ fn parse(dib: &[u8], ico: bool, limits: &Limits) -> Result<Header, Error> {
         masks[i] = chan.unwrap_or(Chan::NONE);
         seen |= m;
     }
-    // A palette: the table for 8 bits and fewer; for more, only skipped.
+    // A palette: the table for 8 bits and fewer; for more, only skipped. An
+    // icon must say it right; a BMP's count is clamped (and ignored past 8
+    // bits), as its pixel offset says where the pixels are.
     let most = if bpp <= 8 { 1usize << bpp } else { 256 };
-    let palette_len = if used == 0 && bpp <= 8 {
+    let mut palette_len = if used == 0 && bpp <= 8 {
         most
     } else {
         used as usize
     };
     if palette_len > most {
-        return Err(Error::Palette);
+        if ico {
+            return Err(Error::Palette);
+        }
+        palette_len = if bpp <= 8 { most } else { 0 };
+    }
+    if !ico && bpp > 8 {
+        palette_len = 0;
     }
     let palette_at = size + extra;
+    if let (false, Some(at)) = (ico, pixel_at) {
+        // The table ends where the pixels begin, if that is sooner.
+        palette_len = palette_len.min(at.saturating_sub(palette_at) / entry);
+    }
     let data_at = palette_at + palette_len * entry;
     if data_at > dib.len() {
         return Err(Error::Truncated);
@@ -172,7 +187,7 @@ pub(crate) fn decode(
     ico: bool,
     limits: &Limits,
 ) -> Result<Image, Error> {
-    let hdr = parse(dib, ico, limits)?;
+    let hdr = parse(dib, pixel_at, ico, limits)?;
     let at = pixel_at.unwrap_or(hdr.data_at);
     if at < hdr.data_at || at > dib.len() {
         return Err(Error::Offset);
@@ -191,7 +206,10 @@ pub(crate) fn decode(
     } else {
         0
     };
-    if data.len() < colour.checked_add(mask).ok_or(Error::Stride)? {
+    let both = colour.checked_add(mask).ok_or(Error::Stride)?;
+    // A 32-bit icon with an alpha channel may leave the mask out.
+    let maskless = ico && hdr.bpp == 32 && hdr.masks[3].is_some() && data.len() >= colour;
+    if data.len() < both && !maskless {
         return Err(Error::Truncated);
     }
     let bytes = w
@@ -210,7 +228,13 @@ pub(crate) fn decode(
         alpha = pixels::direct(data, &hdr, &pal, &mut rgba)?;
     }
     if ico && !(hdr.masks[3].is_some() && alpha) {
-        pixels::and_mask(&data[colour..], &hdr, &mut rgba)?;
+        let rows = data.get(colour..both).ok_or(Error::Truncated)?;
+        pixels::and_mask(rows, &hdr, &mut rgba)?;
+    } else if !ico && hdr.masks[3].is_some() && !alpha {
+        // An alpha mask that is zero everywhere is a file that has none.
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
     }
     Ok(Image {
         width: w as u32,

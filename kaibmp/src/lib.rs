@@ -15,9 +15,16 @@
 //!
 //! Every ceiling is checked before anything is allocated, and a file's
 //! claims are checked against the file before the output is: a header that
-//! claims more than the file holds is refused without the allocation. (An RLE
-//! file's size does not bound its image, so only the ceilings do.) A bad file
+//! claims more than the file holds is refused without the allocation. A bad file
 //! is an `Error`, never a panic.
+//!
+//! Callers should pass `Limits` as tight as their use: an RLE file of two bytes
+//! is a blank image the size its header says, so the ceilings alone decide what
+//! it costs (up to 128 MB at the defaults). A favicon wants a `max_side` of 256
+//! or less. Where browsers are lenient this is too: an RLE run past its row is
+//! clipped, a palette index past the table is black, a BMP's colour count is
+//! clamped or ignored, a zero alpha channel in a BMP is no alpha, and a 32-bit
+//! icon with alpha needs no mask. An icon's palette count is strict.
 
 #![no_std]
 #![forbid(unsafe_code)]

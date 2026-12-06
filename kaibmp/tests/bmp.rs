@@ -150,7 +150,8 @@ fn rle8_runs_literals_deltas_and_ends() {
     // A literal of 3 (padded), end of line, a run, end of bitmap.
     let data = [0, 3, 2, 0, 1, 0, 0, 0, 2, 2, 0, 1];
     let img = decode(&bmp(&info(3, 2, 8, 1, 3), &pal, &data));
-    // Bottom row: BLUE... literal 2,0,1 = blue, red, green; top row: two blue (index 2)? run 2 of idx 2.
+    // Bottom row: the literal 2, 0, 1 (blue, red, green). Top row: a run of 2 of
+    // index 2 (blue) and a pixel never written (clear).
     assert_eq!(&px(&img)[3..], [BLUE, RED, GREEN]);
     assert_eq!(&px(&img)[..3], [BLUE, BLUE, CLEAR]);
 }
@@ -169,4 +170,15 @@ fn rle_may_stop_between_codes() {
     let pal = palette(&[[255, 0, 0], [0, 255, 0]]);
     let img = decode(&bmp(&info(2, 1, 8, 1, 2), &pal, &[2, 1]));
     assert_eq!(px(&img), [GREEN, GREEN]);
+}
+
+#[test]
+fn zero_alpha_in_a_bitfields_bmp_means_no_alpha() {
+    let masks = [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000];
+    let h = v45(108, 2, 1, 32, 3, masks);
+    // Every alpha byte is 0: drawn opaque. One nonzero: all alphas are kept.
+    let img = decode(&bmp(&h, &[], &[0, 0, 255, 0, 255, 0, 0, 0]));
+    assert_eq!(px(&img), [RED, BLUE]);
+    let img = decode(&bmp(&h, &[], &[0, 0, 255, 0, 255, 0, 0, 9]));
+    assert_eq!(px(&img), [[255, 0, 0, 0], [0, 0, 255, 9]]);
 }

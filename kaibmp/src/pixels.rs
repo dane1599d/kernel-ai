@@ -58,11 +58,11 @@ impl<'a> Palette<'a> {
         Palette { table, entry }
     }
 
-    pub(crate) fn color(&self, index: usize) -> Result<[u8; 4], Error> {
-        let at = index * self.entry;
-        match self.table.get(at..at + 3) {
-            Some(c) => Ok([c[2], c[1], c[0], 255]),
-            None => Err(Error::Palette),
+    /// The colour at `index`; past the table it is black, as browsers paint it.
+    pub(crate) fn color(&self, index: usize) -> [u8; 4] {
+        match self.table.get(index * self.entry..index * self.entry + 3) {
+            Some(c) => [c[2], c[1], c[0], 255],
+            None => [0, 0, 0, 255],
         }
     }
 }
@@ -90,7 +90,7 @@ pub(crate) fn direct(
                 for (x, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let byte = usize::from(src[x / per]);
                     let slot = per - 1 - x % per;
-                    px.copy_from_slice(&pal.color((byte >> (slot * h.bpp)) & top)?);
+                    px.copy_from_slice(&pal.color((byte >> (slot * h.bpp)) & top));
                 }
             }
             24 => {

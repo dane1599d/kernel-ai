@@ -49,7 +49,7 @@ fn a_header_that_claims_much_costs_nothing_when_the_file_lacks_it() {
     for (w, h, bpp) in [
         (8_000, 8_000, 32),
         (16_384, 3_900, 24),
-        (64_000_000, 1, 8),
+        (16_000, 4_000, 8),
         (1, 16_384, 1),
     ] {
         let file = bmp(&info(w, h, bpp, 0, 0), &[], &[0; 64]);
