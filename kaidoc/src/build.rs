@@ -6,6 +6,10 @@ use crate::{Block, Cell, Doc, Error, Item, Limits, Para, Run, Table};
 use alloc::string::String;
 use alloc::vec::Vec;
 
+/// Tables inside tables: the model's drop, clone and compare recurse once for
+/// each, so this is not the caller's to raise.
+const MAX_TABLE_DEPTH: usize = 32;
+
 enum Frame {
     Body(Vec<Block>),
     Table(Vec<Vec<Cell>>),
@@ -92,6 +96,15 @@ impl Builder {
 
     pub(crate) fn begin_table(&mut self) -> Result<(), Error> {
         self.blocks()?;
+        self.count_cell()?;
+        let depth = self
+            .frames
+            .iter()
+            .filter(|f| matches!(f, Frame::Table(_)))
+            .count();
+        if depth >= MAX_TABLE_DEPTH {
+            return Err(Error::TooBig("table depth"));
+        }
         self.frames.push(Frame::Table(Vec::new()));
         Ok(())
     }

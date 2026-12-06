@@ -13,6 +13,9 @@ const CONTENT: &str = "content.xml";
 
 pub(crate) fn read<P: Parts + ?Sized>(parts: &P, limits: &Limits) -> Result<Doc, Error> {
     if let Some(kind) = parts.part("mimetype") {
+        if kind.len() > limits.max_part {
+            return Err(Error::TooBig("part"));
+        }
         let kind = core::str::from_utf8(kind)
             .map_err(|_| Error::BadUtf8)?
             .trim();
@@ -30,6 +33,7 @@ pub(crate) fn read<P: Parts + ?Sized>(parts: &P, limits: &Limits) -> Result<Doc,
         styles.collect(bytes, limits)?;
     }
     styles.collect(main, limits)?;
+    styles.resolve();
     body(main, limits, &styles)
 }
 
@@ -40,12 +44,49 @@ struct Marks {
     italic: Option<bool>,
 }
 
+impl Marks {
+    /// `self` with whatever `top` says on top.
+    fn over(self, top: Marks) -> Marks {
+        Marks {
+            bold: top.bold.or(self.bold),
+            italic: top.italic.or(self.italic),
+        }
+    }
+}
+
+/// The longest style name kept. A longer one is read as no name, so no name
+/// is copied or compared at a cost the file chooses.
+const MAX_NAME: usize = 256;
+
+fn name_of<'a>(tag: &'a Tag, ns: Ns, local: &str) -> Option<&'a str> {
+    tag.attr(ns, local).filter(|n| n.len() <= MAX_NAME)
+}
+
+/// A number written in digits, saturating: too large is the largest, not
+/// none. `None` for anything else.
+fn count(value: &str) -> Option<u64> {
+    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| value.parse().unwrap_or(u64::MAX))
+}
+
+struct Style {
+    parent: Option<String>,
+    own: Marks,
+    /// Its own with its parents' behind them, once [`Styles::resolve`] ran.
+    marks: Marks,
+}
+
+/// The levels 1 to 10 of a list style: which it names, which are numbered.
+#[derive(Clone, Copy, Default)]
+struct Levels {
+    seen: u16,
+    numbered: u16,
+}
+
 #[derive(Default)]
 struct Styles {
-    /// Name to its parent and its marks.
-    marks: BTreeMap<String, (Option<String>, Marks)>,
-    /// (list style, level from 1) to whether that level is numbered.
-    ordered: BTreeMap<(String, u32), bool>,
+    styles: BTreeMap<String, Style>,
+    lists: BTreeMap<String, Levels>,
 }
 
 /// `fo:font-weight`: bold from `bold` or 600 up.
@@ -64,24 +105,27 @@ impl Styles {
             match event {
                 Event::Start(tag) => match (tag.ns, tag.local) {
                     (Ns::Style, "style") => {
-                        style = tag.attr(Ns::Style, "name").map(String::from);
+                        style = name_of(&tag, Ns::Style, "name").map(String::from);
                         if let Some(name) = &style {
-                            let parent = tag.attr(Ns::Style, "parent-style-name");
-                            let entry = (parent.map(String::from), Marks::default());
-                            self.marks.insert(name.clone(), entry);
+                            let parent = name_of(&tag, Ns::Style, "parent-style-name");
+                            let entry = Style {
+                                parent: parent.map(String::from),
+                                own: Marks::default(),
+                                marks: Marks::default(),
+                            };
+                            self.styles.insert(name.clone(), entry);
                         }
                     }
                     (Ns::Style, "text-properties") => {
-                        if let Some((_, marks)) = style.as_ref().and_then(|n| self.marks.get_mut(n))
-                        {
-                            marks.bold = tag.attr(Ns::Fo, "font-weight").map(weight);
-                            marks.italic = tag
+                        if let Some(entry) = style.as_ref().and_then(|n| self.styles.get_mut(n)) {
+                            entry.own.bold = tag.attr(Ns::Fo, "font-weight").map(weight);
+                            entry.own.italic = tag
                                 .attr(Ns::Fo, "font-style")
                                 .map(|v| matches!(v, "italic" | "oblique"));
                         }
                     }
                     (Ns::Text, "list-style") => {
-                        list = tag.attr(Ns::Style, "name").map(String::from)
+                        list = name_of(&tag, Ns::Style, "name").map(String::from)
                     }
                     (
                         Ns::Text,
@@ -89,10 +133,21 @@ impl Styles {
                         | "list-level-style-bullet"
                         | "list-level-style-image"),
                     ) => {
-                        let level = tag.attr(Ns::Text, "level").and_then(|l| l.parse().ok());
-                        if let (Some(name), Some(level)) = (&list, level) {
-                            let ordered = kind == "list-level-style-number";
-                            self.ordered.entry((name.clone(), level)).or_insert(ordered);
+                        let level = tag.attr(Ns::Text, "level").and_then(count);
+                        if let (Some(name), Some(level @ 1..=10)) = (&list, level) {
+                            let bit = 1u16 << (level - 1);
+                            if !self.lists.contains_key(name) {
+                                self.lists.insert(name.clone(), Levels::default());
+                            }
+                            if let Some(levels) = self.lists.get_mut(name) {
+                                // The first word on a level stands.
+                                if levels.seen & bit == 0 {
+                                    levels.seen |= bit;
+                                    if kind == "list-level-style-number" {
+                                        levels.numbered |= bit;
+                                    }
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -105,48 +160,52 @@ impl Styles {
         Ok(())
     }
 
-    /// A style's marks with its parents' behind them (a few steps up).
-    fn marks_of(&self, name: &str) -> Marks {
-        let mut chain: Vec<Marks> = Vec::new();
-        let mut at = Some(name);
-        while let Some(n) = at.filter(|_| chain.len() < 8) {
-            match self.marks.get(n) {
-                Some((parent, marks)) => {
-                    chain.push(*marks);
-                    at = parent.as_deref();
+    /// Every style's marks with its parents' behind them (a few steps up),
+    /// once, so an element costs one lookup.
+    fn resolve(&mut self) {
+        let resolved: Vec<Marks> = self
+            .styles
+            .values()
+            .map(|first| {
+                let mut chain = alloc::vec![first.own];
+                let mut at = first.parent.as_deref();
+                while let Some(parent) = at.filter(|_| chain.len() < 8) {
+                    match self.styles.get(parent) {
+                        Some(next) => {
+                            chain.push(next.own);
+                            at = next.parent.as_deref();
+                        }
+                        None => break,
+                    }
                 }
-                None => break,
-            }
+                chain
+                    .iter()
+                    .rev()
+                    .fold(Marks::default(), |acc, m| acc.over(*m))
+            })
+            .collect();
+        for (style, marks) in self.styles.values_mut().zip(resolved) {
+            style.marks = marks;
         }
-        chain
-            .iter()
-            .rev()
-            .fold(Marks::default(), |acc, m| acc.over(*m))
     }
 
-    fn is_ordered(&self, list: Option<&str>, level: u32) -> bool {
-        list.is_some_and(|l| {
-            self.ordered
-                .get(&(String::from(l), level))
-                .copied()
-                .unwrap_or(false)
-        })
+    fn marks_of(&self, name: &str) -> Marks {
+        self.styles.get(name).map(|s| s.marks).unwrap_or_default()
     }
-}
 
-impl Marks {
-    /// `self` with whatever `top` says on top.
-    fn over(self, top: Marks) -> Marks {
-        Marks {
-            bold: top.bold.or(self.bold),
-            italic: top.italic.or(self.italic),
+    fn is_ordered(&self, list: Option<&str>, level: usize) -> bool {
+        let levels = list.and_then(|l| self.lists.get(l));
+        match (levels, level) {
+            (Some(levels), 1..=10) => levels.numbered & (1u16 << (level - 1)) != 0,
+            _ => false,
         }
     }
 }
 
 /// Where a paragraph is in lists: a table cell starts afresh.
 enum Scope {
-    Cell,
+    /// A table or a list header: paragraphs in it are not list items.
+    Barrier,
     /// A list, with its style name (its parent list's when it has none).
     List(Option<String>),
 }
@@ -198,15 +257,19 @@ fn body(bytes: &[u8], limits: &Limits, styles: &Styles) -> Result<Doc, Error> {
                     }
                     (Ns::Text, "note" | "tracked-changes")
                     | (Ns::Office, "annotation")
-                    | (Ns::Draw, "text-box")
+                    | (Ns::Draw, _)
                     | (Ns::Table, "covered-table-cell") => skip = 1,
+                    (Ns::Text, "list-header") => scopes.push(Scope::Barrier),
                     (Ns::Text, "list") => {
-                        let named = tag.attr(Ns::Text, "style-name").map(String::from);
-                        let inherited = match scopes.last() {
-                            Some(Scope::List(parent)) => parent.clone(),
-                            _ => None,
+                        // Its own style, else its parent list's: copied once, here.
+                        let style = match name_of(&tag, Ns::Text, "style-name") {
+                            Some(named) => Some(String::from(named)),
+                            None => match scopes.last() {
+                                Some(Scope::List(parent)) => parent.clone(),
+                                _ => None,
+                            },
                         };
-                        scopes.push(Scope::List(named.or(inherited)));
+                        scopes.push(Scope::List(style));
                     }
                     (Ns::Text, "p" | "h") => {
                         b.begin_para()?;
@@ -215,10 +278,7 @@ fn body(bytes: &[u8], limits: &Limits, styles: &Styles) -> Result<Doc, Error> {
                         base = element_marks(&tag, styles);
                         let heading = (tag.local == "h").then(|| {
                             let level = tag.attr(Ns::Text, "outline-level");
-                            level
-                                .and_then(|l| l.parse::<u8>().ok())
-                                .unwrap_or(1)
-                                .clamp(1, 10)
+                            level.and_then(count).unwrap_or(1).clamp(1, 10) as u8
                         });
                         let depth = scopes
                             .iter()
@@ -228,7 +288,7 @@ fn body(bytes: &[u8], limits: &Limits, styles: &Styles) -> Result<Doc, Error> {
                         let item = match (depth, scopes.last()) {
                             (d, Some(Scope::List(style))) if d > 0 => Some(Item {
                                 level: (d - 1).min(255) as u8,
-                                ordered: styles.is_ordered(style.as_deref(), d as u32),
+                                ordered: styles.is_ordered(style.as_deref(), d),
                             }),
                             _ => None,
                         };
@@ -238,12 +298,10 @@ fn body(bytes: &[u8], limits: &Limits, styles: &Styles) -> Result<Doc, Error> {
                         spans.push(element_marks(&tag, styles))
                     }
                     (Ns::Text, "s") if b.in_para() => {
-                        let count = tag
-                            .attr(Ns::Text, "c")
-                            .and_then(|c| c.parse::<usize>().ok());
+                        let spaces = tag.attr(Ns::Text, "c").and_then(count).unwrap_or(1);
                         let (bold, italic) = marks(&spans, base);
                         // Capped: the text ceiling bounds the rest.
-                        let spaces = " ".repeat(count.unwrap_or(1).min(4096));
+                        let spaces = " ".repeat(spaces.min(4096) as usize);
                         b.text(&spaces, bold, italic)?;
                         flow.after_space = false;
                     }
@@ -254,12 +312,12 @@ fn body(bytes: &[u8], limits: &Limits, styles: &Styles) -> Result<Doc, Error> {
                     }
                     (Ns::Table, "table") => {
                         b.begin_table()?;
-                        scopes.push(Scope::Cell);
+                        scopes.push(Scope::Barrier);
                     }
                     (Ns::Table, "table-row") => b.begin_row()?,
                     (Ns::Table, "table-cell") => {
                         b.begin_cell()?;
-                        scopes.push(Scope::Cell);
+                        scopes.push(Scope::Barrier);
                     }
                     _ => {}
                 }
@@ -270,7 +328,7 @@ fn body(bytes: &[u8], limits: &Limits, styles: &Styles) -> Result<Doc, Error> {
                     continue;
                 }
                 match (ns, local) {
-                    (Ns::Text, "list") => {
+                    (Ns::Text, "list" | "list-header") => {
                         scopes.pop();
                     }
                     (Ns::Text, "p" | "h") => b.end_para()?,

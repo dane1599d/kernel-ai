@@ -31,6 +31,16 @@ fn num(tag: &Tag, local: &str) -> Option<u32> {
     tag.attr(Ns::Word, local)?.parse().ok()
 }
 
+/// A level or count in digits, saturating: too large is the largest.
+fn wide(tag: &Tag, local: &str) -> Option<u32> {
+    let value = tag.attr(Ns::Word, local)?;
+    let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| value.parse().unwrap_or(u32::MAX))
+}
+
+/// The longest style id kept; a longer one names nothing.
+const MAX_ID: usize = 256;
+
 /// `word/numbering.xml`: which lists are numbered and which bulleted.
 #[derive(Default)]
 struct Numbering {
@@ -49,7 +59,7 @@ impl Numbering {
             match event {
                 Event::Start(tag) if tag.ns == Ns::Word => match tag.local {
                     "abstractNum" => abstract_id = num(&tag, "abstractNumId"),
-                    "lvl" => level = num(&tag, "ilvl"),
+                    "lvl" => level = wide(&tag, "ilvl"),
                     "num" => num_id = num(&tag, "numId"),
                     "numFmt" => {
                         if let (Some(a), Some(l)) = (abstract_id, level) {
@@ -84,6 +94,8 @@ impl Numbering {
 #[derive(Default)]
 struct Styles {
     heading: BTreeMap<String, u8>,
+    /// A style's own list: its `w:numId` and `w:ilvl`.
+    numbered: BTreeMap<String, (u32, u32)>,
 }
 
 /// "heading 3", in any case: 3.
@@ -103,24 +115,33 @@ impl Styles {
         let mut out = Styles::default();
         let mut id: Option<String> = None;
         let mut level: Option<u8> = None;
+        let (mut num_id, mut ilvl) = (None, 0);
         while let Some(event) = xml.event()? {
             match event {
                 Event::Start(tag) if tag.ns == Ns::Word => match tag.local {
                     "style" => {
-                        id = tag.attr(Ns::Word, "styleId").map(String::from);
-                        level = None;
+                        let named = tag.attr(Ns::Word, "styleId");
+                        id = named.filter(|n| n.len() <= MAX_ID).map(String::from);
+                        (level, num_id, ilvl) = (None, None, 0);
                     }
                     "name" if id.is_some() => {
                         level = tag.attr(Ns::Word, "val").and_then(heading_name).or(level);
                     }
                     "outlineLvl" if id.is_some() && level.is_none() => {
-                        level = num(&tag, "val").filter(|n| *n < 9).map(|n| n as u8 + 1);
+                        level = wide(&tag, "val").filter(|n| *n < 9).map(|n| n as u8 + 1);
                     }
+                    "numId" if id.is_some() => num_id = num(&tag, "val"),
+                    "ilvl" if id.is_some() => ilvl = wide(&tag, "val").unwrap_or(0),
                     _ => {}
                 },
                 Event::End(Ns::Word, "style") => {
-                    if let (Some(id), Some(level)) = (id.take(), level.take()) {
-                        out.heading.insert(id, level);
+                    if let Some(id) = id.take() {
+                        if let Some(level) = level.take() {
+                            out.heading.insert(id.clone(), level);
+                        }
+                        if let Some(n) = num_id.take().filter(|n| *n != 0) {
+                            out.numbered.insert(id, (n, ilvl));
+                        }
                     }
                 }
                 _ => {}
@@ -134,6 +155,11 @@ impl Styles {
     fn level(&self, id: &str) -> Option<u8> {
         self.heading.get(id).copied().or_else(|| heading_name(id))
     }
+
+    /// The list a style puts its paragraphs in, if any.
+    fn list(&self, id: &str) -> Option<(u32, u32)> {
+        self.numbered.get(id).copied()
+    }
 }
 
 /// What the open paragraph's `w:pPr` has said so far.
@@ -142,7 +168,7 @@ struct Props {
     style: Option<String>,
     outline: Option<u8>,
     num_id: Option<u32>,
-    level: u32,
+    level: Option<u32>,
 }
 
 fn body(
@@ -183,10 +209,10 @@ fn body(
                         props.style = tag.attr(Ns::Word, "val").map(String::from)
                     }
                     (Ns::Word, "outlineLvl") if in_ppr => {
-                        props.outline = num(&tag, "val").filter(|n| *n < 9).map(|n| n as u8 + 1)
+                        props.outline = wide(&tag, "val").filter(|n| *n < 9).map(|n| n as u8 + 1)
                     }
                     (Ns::Word, "numId") if in_ppr => props.num_id = num(&tag, "val"),
-                    (Ns::Word, "ilvl") if in_ppr => props.level = num(&tag, "val").unwrap_or(0),
+                    (Ns::Word, "ilvl") if in_ppr => props.level = wide(&tag, "val"),
                     (Ns::Word, "r") if b.in_para() => {
                         in_run = true;
                         (bold, italic) = (false, false);
@@ -219,9 +245,18 @@ fn body(
                         let heading = props
                             .outline
                             .or_else(|| props.style.as_deref().and_then(|s| styles.level(s)));
-                        let item = props.num_id.filter(|n| *n != 0).map(|n| Item {
-                            level: props.level.min(8) as u8,
-                            ordered: numbering.is_ordered(n, props.level),
+                        // The paragraph's own list, else its style's.
+                        let (num_id, own_level) = match props.num_id {
+                            Some(n) => (Some(n), 0),
+                            None => match props.style.as_deref().and_then(|s| styles.list(s)) {
+                                Some((n, level)) => (Some(n), level),
+                                None => (None, 0),
+                            },
+                        };
+                        let level = props.level.unwrap_or(own_level);
+                        let item = num_id.filter(|n| *n != 0).map(|n| Item {
+                            level: level.min(8) as u8,
+                            ordered: numbering.is_ordered(n, level),
                         });
                         b.mark(heading, item);
                     }

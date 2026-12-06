@@ -190,3 +190,81 @@ fn ceilings() {
     );
     let _ = Ns::None;
 }
+
+#[test]
+fn character_references_are_digits_and_nothing_else() {
+    for src in [
+        "<a>&#x+41;</a>",
+        "<a>&#+65;</a>",
+        "<a>&#x;</a>",
+        "<a>&#;</a>",
+        "<a>&#x4g;</a>",
+        "<a>&#-1;</a>",
+        "<a>&#x 41;</a>",
+        "<a>&#xFFFE;</a>",
+        "<a>&#1;</a>",
+    ] {
+        assert_eq!(dump(src), Err(Error::BadEntity), "{src}");
+    }
+    assert_eq!(dump("<a>&#x41;&#66;&#x9;&#10;</a>").unwrap()[1], "\"AB\t\n");
+}
+
+#[test]
+fn characters_xml_does_not_allow_are_refused_wherever_they_stand() {
+    for src in [
+        "<a>\0</a>",
+        "<a>\u{1}</a>",
+        "<a b='\u{8}'/>",
+        "<a><![CDATA[\u{1F}]]></a>",
+        "<a><!-- \u{2} --></a>",
+        "<a>\u{FFFE}</a>",
+        "<a b='\u{FFFF}'/>",
+        "<a\u{0}/>",
+    ] {
+        assert!(matches!(dump(src), Err(Error::Malformed(_))), "{src:?}");
+    }
+    assert!(dump("<a>\t\n\r \u{7F}\u{FFFD}</a>").is_ok());
+}
+
+#[test]
+fn the_same_attribute_under_two_prefixes_is_a_duplicate() {
+    let text = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
+    let dup = format!("<a xmlns:p='{text}' xmlns:q='{text}' p:x='1' q:x='2'/>");
+    assert_eq!(dump(&dup), Err(Error::Malformed("duplicate attribute")));
+    let table = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
+    let ok = format!("<a xmlns:p='{text}' xmlns:q='{table}' p:x='1' q:x='2' x='3'/>");
+    assert!(dump(&ok).is_ok());
+}
+
+#[test]
+fn xmlns_empty_removes_the_default_and_cannot_unbind_a_prefix() {
+    let text = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
+    let got = dump(&format!("<a xmlns='{text}'><b xmlns=''><c/></b></a>")).unwrap();
+    assert_eq!(
+        got,
+        [
+            "<Text:a", "<None:b", "<None:c", ">None:c", ">None:b", ">Text:a"
+        ]
+    );
+    assert_eq!(
+        dump("<a xmlns:p=''/>"),
+        Err(Error::Malformed("a prefix bound to nothing"))
+    );
+}
+
+#[test]
+fn line_ends_and_attribute_spaces_are_normalised_and_references_are_not() {
+    let got =
+        dump("<a b='1\t2\r\n3\n4\r5&#9;&#13;'>x\r\ny\rz\n<![CDATA[p\r\nq]]>&#13;</a>").unwrap();
+    assert_eq!(got[1], "@None:b=1 2 3 4 5\t\r");
+    assert_eq!(got[2], "\"x\ny\nz\n");
+    assert_eq!(got[3], "\"p\nq");
+    assert_eq!(got[4], "\"\r");
+}
+
+#[test]
+fn an_attribute_value_has_a_ceiling() {
+    let long = |n: usize| format!("<a b='{}'/>", "v".repeat(n));
+    assert!(dump(&long(4096)).is_ok());
+    assert_eq!(dump(&long(4097)), Err(Error::TooBig("attribute value")));
+}

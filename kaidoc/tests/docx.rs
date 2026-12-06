@@ -175,3 +175,50 @@ fn a_missing_main_part_or_the_wrong_root_is_named() {
     let err = read_docx(&[("word/document.xml", xml.as_bytes())], &Limits::default());
     assert!(matches!(err, Err(Error::Malformed(_))), "{err:?}");
 }
+
+#[test]
+fn a_style_can_carry_the_list() {
+    let numbering = word_part(
+        "numbering",
+        r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/></w:lvl><w:lvl w:ilvl="1"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum>
+        <w:num w:numId="5"><w:abstractNumId w:val="0"/></w:num>"#,
+    );
+    let styles = word_part(
+        "styles",
+        r#"<w:style w:styleId="ListBullet"><w:name w:val="List Bullet"/><w:pPr><w:numPr><w:numId w:val="5"/></w:numPr></w:pPr></w:style>
+        <w:style w:styleId="Deep"><w:name w:val="Deep"/><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="5"/></w:numPr></w:pPr></w:style>
+        <w:style w:styleId="Off"><w:name w:val="Off"/><w:pPr><w:numPr><w:numId w:val="0"/></w:numPr></w:pPr></w:style>"#,
+    );
+    let p = |style: &str, extra: &str, t: &str| {
+        format!(
+            r#"<w:p><w:pPr><w:pStyle w:val="{style}"/>{extra}</w:pPr><w:r><w:t>{t}</w:t></w:r></w:p>"#
+        )
+    };
+    let body = [
+        p("ListBullet", "", "a"),
+        p("Deep", "", "b"),
+        p(
+            "ListBullet",
+            r#"<w:numPr><w:ilvl w:val="1"/></w:numPr>"#,
+            "c",
+        ),
+        p(
+            "ListBullet",
+            r#"<w:numPr><w:ilvl w:val="99999999999"/><w:numId w:val="5"/></w:numPr>"#,
+            "d",
+        ),
+        p("Off", "", "e"),
+    ]
+    .concat();
+    let doc = read_with(&body, &numbering, &styles);
+    assert_eq!(
+        doc.blocks,
+        vec![
+            item(0, false, "a"),
+            item(1, true, "b"),
+            item(1, true, "c"),
+            item(8, false, "d"),
+            text("e"),
+        ]
+    );
+}

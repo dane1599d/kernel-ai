@@ -119,6 +119,7 @@ impl<'a> Reader<'a> {
         }
         let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
         let src = core::str::from_utf8(bytes).map_err(|_| Error::BadUtf8)?;
+        check_chars(src)?;
         let mut reader = Reader {
             src,
             pos: 0,
@@ -189,7 +190,7 @@ impl<'a> Reader<'a> {
                     }
                     return Err(Error::Malformed("text outside the root element"));
                 }
-                return Ok(Some(Event::Text(unescape(raw)?)));
+                return Ok(Some(Event::Text(unescape(raw, false, true)?)));
             }
             if let Some(body) = rest.strip_prefix("<!--") {
                 let end = body.find("-->").ok_or(Error::Truncated)?;
@@ -201,7 +202,7 @@ impl<'a> Reader<'a> {
                 let end = body.find("]]>").ok_or(Error::Truncated)?;
                 let text = &body[..end];
                 self.pos += 9 + end + 3;
-                return Ok(Some(Event::Text(Cow::Borrowed(text))));
+                return Ok(Some(Event::Text(unescape(text, false, false)?)));
             } else if rest.starts_with("<!") {
                 // `<!DOCTYPE`, and with it any `<!ENTITY`.
                 return Err(match rest.get(2..9) {
@@ -299,10 +300,13 @@ impl<'a> Reader<'a> {
                 return Err(Error::Malformed("'<' in an attribute value"));
             }
             self.pos += end + 1;
+            if value.len() > self.limits.max_value {
+                return Err(Error::TooBig("attribute value"));
+            }
             if raw.iter().any(|(k, _)| *k == key) {
                 return Err(Error::Malformed("duplicate attribute"));
             }
-            raw.push((key, unescape(value)?));
+            raw.push((key, unescape(value, true, true)?));
         };
         if self.open.len() >= self.limits.max_depth {
             return Err(Error::TooBig("depth"));
@@ -319,7 +323,13 @@ impl<'a> Reader<'a> {
             if self.binds.len() >= MAX_BINDS {
                 return Err(Error::TooBig("namespaces"));
             }
-            self.binds.push((prefix, Ns::of(value)));
+            let ns = match (value.is_empty(), prefix.is_empty()) {
+                // `xmlns=""` takes the default namespace away.
+                (true, true) => Ns::None,
+                (true, false) => return Err(Error::Malformed("a prefix bound to nothing")),
+                _ => Ns::of(value),
+            };
+            self.binds.push((prefix, ns));
         }
         let (prefix, local) = split(qname);
         let ns = self.lookup(prefix.unwrap_or(""), prefix.is_some())?;
@@ -333,6 +343,10 @@ impl<'a> Reader<'a> {
                 Some(p) => self.lookup(p, true)?,
                 None => Ns::None,
             };
+            // The same name under two prefixes of one namespace is a duplicate.
+            if attrs.iter().any(|a: &Attr| a.ns == ns && a.local == local) {
+                return Err(Error::Malformed("duplicate attribute"));
+            }
             attrs.push(Attr { ns, local, value });
         }
         if empty {
@@ -393,48 +407,74 @@ fn split(name: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// `raw` with its entity and character references replaced: the five
-/// built-in entities and `&#N;` / `&#xH;` only.
-fn unescape(raw: &str) -> Result<Cow<'_, str>, Error> {
-    if !raw.contains('&') {
+/// `raw` as the XML says to read it: line ends (CRLF, CR) are LF, in an
+/// attribute a tab or line end is a space, and with `refs` the five built-in
+/// entities and `&#N;` / `&#xH;` are replaced (a reference is kept as written).
+fn unescape(raw: &str, attr: bool, refs: bool) -> Result<Cow<'_, str>, Error> {
+    let plain = !raw
+        .bytes()
+        .any(|b| (refs && b == b'&') || b == b'\r' || (attr && matches!(b, b'\t' | b'\n')));
+    if plain {
         return Ok(Cow::Borrowed(raw));
     }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at + 1..];
-        let end = rest
-            .bytes()
-            .take(12)
-            .position(|b| b == b';')
-            .ok_or(Error::BadEntity)?;
-        let name = &rest[..end];
-        rest = &rest[end + 1..];
-        out.push(match name {
-            "lt" => '<',
-            "gt" => '>',
-            "amp" => '&',
-            "quot" => '"',
-            "apos" => '\'',
-            _ => reference(name)?,
-        });
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '&' if refs => {
+                let end = rest
+                    .bytes()
+                    .take(12)
+                    .position(|b| b == b';')
+                    .ok_or(Error::BadEntity)?;
+                let name = &rest[..end];
+                rest = &rest[end + 1..];
+                out.push(match name {
+                    "lt" => '<',
+                    "gt" => '>',
+                    "amp" => '&',
+                    "quot" => '"',
+                    "apos" => '\'',
+                    _ => reference(name)?,
+                });
+            }
+            '\r' => {
+                rest = rest.strip_prefix('\n').unwrap_or(rest);
+                out.push(if attr { ' ' } else { '\n' });
+            }
+            '\t' | '\n' if attr => out.push(' '),
+            c => out.push(c),
+        }
     }
-    out.push_str(rest);
     Ok(Cow::Owned(out))
+}
+
+/// No NUL, no other control but tab, LF and CR, and not U+FFFE or U+FFFF,
+/// anywhere in the part (XML's `Char`): the same as a reference may not name.
+fn check_chars(src: &str) -> Result<(), Error> {
+    let bad = src
+        .bytes()
+        .any(|b| b < b' ' && !matches!(b, b'\t' | b'\n' | b'\r'))
+        || src.contains(['\u{FFFE}', '\u{FFFF}']);
+    match bad {
+        true => Err(Error::Malformed("a character XML does not allow")),
+        false => Ok(()),
+    }
 }
 
 /// `#N` or `#xH`: one character XML allows.
 fn reference(name: &str) -> Result<char, Error> {
     let digits = name.strip_prefix('#').ok_or(Error::BadEntity)?;
-    if digits.starts_with('+') {
+    let (digits, radix) = match digits.strip_prefix('x') {
+        Some(hex) => (hex, 16),
+        None => (digits, 10),
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
         return Err(Error::BadEntity);
     }
-    let code = match digits.strip_prefix('x') {
-        Some(hex) => u32::from_str_radix(hex, 16),
-        None => digits.parse::<u32>(),
-    };
-    let c = code.ok().and_then(char::from_u32).ok_or(Error::BadEntity)?;
+    let code = u32::from_str_radix(digits, radix).map_err(|_| Error::BadEntity)?;
+    let c = char::from_u32(code).ok_or(Error::BadEntity)?;
     match c {
         '\t' | '\n' | '\r' => Ok(c),
         c if c < ' ' || matches!(c, '\u{FFFE}' | '\u{FFFF}') => Err(Error::BadEntity),

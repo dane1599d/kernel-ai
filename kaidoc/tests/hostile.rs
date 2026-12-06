@@ -68,7 +68,7 @@ fn nesting_is_capped_for_elements_and_for_tables() {
     );
     assert_eq!(
         docx_with(&docx_xml(&tables), &Limits::default()),
-        Err(Error::TooBig("depth"))
+        Err(Error::TooBig("table depth"))
     );
     let lists = format!(
         "{}{}",
@@ -78,6 +78,21 @@ fn nesting_is_capped_for_elements_and_for_tables() {
     assert_eq!(
         odt_with(&odt_xml("", &lists), &Limits::default()),
         Err(Error::TooBig("depth"))
+    );
+    // A caller who allows deeper elements still gets no deeper tables.
+    let wide = Limits {
+        max_depth: 100_000,
+        ..Limits::default()
+    };
+    let tables = |n: usize| {
+        let inner =
+            "<w:tbl><w:tr><w:tc>".repeat(n) + "<w:p/>" + &"</w:tc></w:tr></w:tbl>".repeat(n);
+        docx_xml(&inner)
+    };
+    assert!(docx_with(&tables(32), &wide).is_ok());
+    assert_eq!(
+        docx_with(&tables(33), &wide),
+        Err(Error::TooBig("table depth"))
     );
     // Within the ceiling it reads, and drops, without recursion trouble.
     let some = format!(
@@ -258,33 +273,110 @@ fn every_cut_of_a_document_is_an_error_and_never_a_panic() {
     }
 }
 
+/// Every part of a document that carries a name or a number.
+fn side_parts() -> (String, String, String) {
+    let numbering = word_part(
+        "numbering",
+        r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#,
+    );
+    let styles = word_part(
+        "styles",
+        r#"<w:style w:type="paragraph" w:styleId="H"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr></w:style>"#,
+    );
+    let odf_styles = r#"<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0"><office:styles><style:style style:name="S" style:parent-style-name="T"><style:text-properties fo:font-weight="bold"/></style:style><text:list-style style:name="L"><text:list-level-style-number text:level="1"/></text:list-style></office:styles></office:document-styles>"#;
+    (numbering, styles, odf_styles.into())
+}
+
 #[test]
 fn damaged_documents_never_panic() {
     let (docx, odt) = samples();
+    let (numbering, styles, odf_styles) = side_parts();
     let l = Limits {
         max_part: 1 << 16,
         ..Limits::default()
     };
-    let bytes = [
-        b'<', b'>', b'&', b'"', b'\'', b'/', b';', 0xFF, 0x00, b'-', b'!', b'?',
+    let read_all = |kind: usize, copy: &[u8]| {
+        // The damaged part among the sound ones.
+        let (d, o, n, s, os) = (
+            docx.as_bytes(),
+            odt.as_bytes(),
+            numbering.as_bytes(),
+            styles.as_bytes(),
+            odf_styles.as_bytes(),
+        );
+        let _ = match kind {
+            0 => read_docx(
+                &[
+                    ("word/document.xml", copy),
+                    ("word/numbering.xml", n),
+                    ("word/styles.xml", s),
+                ],
+                &l,
+            ),
+            1 => read_docx(
+                &[
+                    ("word/document.xml", d),
+                    ("word/numbering.xml", copy),
+                    ("word/styles.xml", s),
+                ],
+                &l,
+            ),
+            2 => read_docx(
+                &[
+                    ("word/document.xml", d),
+                    ("word/numbering.xml", n),
+                    ("word/styles.xml", copy),
+                ],
+                &l,
+            ),
+            3 => read_odt(
+                &[
+                    ("content.xml", copy),
+                    ("styles.xml", os),
+                    ("mimetype", b"application/vnd.oasis.opendocument.text"),
+                ],
+                &l,
+            ),
+            4 => read_odt(&[("content.xml", o), ("styles.xml", copy)], &l),
+            _ => read_odt(&[("content.xml", o), ("mimetype", copy)], &l),
+        };
+    };
+    let sources = [
+        docx.as_bytes(),
+        numbering.as_bytes(),
+        styles.as_bytes(),
+        odt.as_bytes(),
+        odf_styles.as_bytes(),
+        b"application/vnd.oasis.opendocument.text",
     ];
-    for (xml, is_docx) in [(docx.as_bytes(), true), (odt.as_bytes(), false)] {
+    for (kind, xml) in sources.into_iter().enumerate() {
         for at in 0..xml.len() {
-            for b in bytes {
-                let mut copy = xml.to_vec();
-                copy[at] = b;
-                let _ = match is_docx {
-                    true => read_docx(&[("word/document.xml", &copy[..])], &l),
-                    false => read_odt(&[("content.xml", &copy[..])], &l),
-                };
-            }
-            // And with the byte gone.
             let mut copy = xml.to_vec();
-            copy.remove(at);
-            let _ = match is_docx {
-                true => read_docx(&[("word/document.xml", &copy[..])], &l),
-                false => read_odt(&[("content.xml", &copy[..])], &l),
-            };
+            // Every byte value in every place.
+            for b in 0..=255u8 {
+                copy[at] = b;
+                read_all(kind, &copy);
+            }
+            // The byte gone, and the part cut here.
+            let mut gone = xml.to_vec();
+            gone.remove(at);
+            read_all(kind, &gone);
+            read_all(kind, &xml[..at]);
         }
     }
+}
+
+#[test]
+fn a_long_mimetype_is_held_to_the_part_ceiling() {
+    let content = odt_xml("", "");
+    let long = "t".repeat(300);
+    let limits = Limits {
+        max_part: 200,
+        ..Limits::default()
+    };
+    let parts: [(&str, &[u8]); 2] = [
+        ("content.xml", content.as_bytes()),
+        ("mimetype", long.as_bytes()),
+    ];
+    assert_eq!(read_odt(&parts, &limits), Err(Error::TooBig("part")));
 }

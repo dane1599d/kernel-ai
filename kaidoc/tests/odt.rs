@@ -169,3 +169,63 @@ fn other_kinds_of_file_and_a_missing_part_are_named() {
     let err = read_odt(&[("content.xml", wrong.as_bytes())], &Limits::default());
     assert!(matches!(err, Err(Error::Malformed(_))), "{err:?}");
 }
+
+#[test]
+fn a_drawing_shape_with_text_is_skipped_not_fatal() {
+    let doc = read(
+        "",
+        r#"<text:p>a<draw:custom-shape><text:p>in a shape</text:p></draw:custom-shape>b<draw:g><draw:rect><text:p>r</text:p></draw:rect></draw:g>c</text:p><text:p>d</text:p>"#,
+    );
+    assert_eq!(doc.blocks, vec![text("abc"), text("d")]);
+}
+
+#[test]
+fn out_of_range_numbers_saturate_instead_of_falling_back() {
+    let doc = read(
+        "",
+        r#"<text:h text:outline-level="99999999999999999999999">x</text:h><text:h text:outline-level="300">y</text:h><text:h text:outline-level="-3">z</text:h>
+        <text:p>a<text:s text:c="99999999999999999999999"/>b</text:p>"#,
+    );
+    assert_eq!(doc.blocks[0], heading(10, "x"));
+    assert_eq!(doc.blocks[1], heading(10, "y"));
+    assert_eq!(doc.blocks[2], heading(1, "z"));
+    assert_eq!(doc.text().lines().last().unwrap().len(), 4098);
+}
+
+#[test]
+fn a_list_header_is_not_an_item_and_levels_past_ten_are_not_numbered() {
+    let levels: String = (1..=12)
+        .map(|i| format!(r#"<text:list-level-style-number text:level="{i}"/>"#))
+        .collect();
+    let styles = format!(r#"<text:list-style style:name="N">{levels}</text:list-style>"#);
+    let nest = |n: usize, inner: &str| {
+        let open = r#"<text:list-item><text:list>"#.repeat(n - 1);
+        let close = "</text:list></text:list-item>".repeat(n - 1);
+        format!(
+            r#"<text:list text:style-name="N">{open}<text:list-item>{inner}</text:list-item>{close}</text:list>"#
+        )
+    };
+    let body = format!(
+        r#"<text:list text:style-name="N"><text:list-header><text:p>head</text:p></text:list-header><text:list-item><text:p>one</text:p></text:list-item></text:list>{}{}"#,
+        nest(10, "<text:p>ten</text:p>"),
+        nest(11, "<text:p>eleven</text:p>"),
+    );
+    let doc = read(&styles, &body);
+    assert_eq!(doc.blocks[0], text("head"));
+    assert_eq!(doc.blocks[1], item(0, true, "one"));
+    assert_eq!(doc.blocks[2], item(9, true, "ten"));
+    assert_eq!(doc.blocks[3], item(10, false, "eleven"));
+}
+
+#[test]
+fn a_name_over_the_cap_names_nothing() {
+    let long = "x".repeat(300);
+    let styles = format!(
+        r#"<style:style style:name="{long}"><style:text-properties fo:font-weight="bold"/></style:style>"#
+    );
+    let doc = read(
+        &styles,
+        &format!(r#"<text:p text:style-name="{long}">t</text:p>"#),
+    );
+    assert_eq!(doc.blocks, vec![text("t")]);
+}
