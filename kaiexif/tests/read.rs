@@ -208,10 +208,33 @@ fn the_transforms_move_the_corner_pixels_as_exif_describes() {
         7 => (h - 1, w - 1), // right bottom
         _ => (0, w - 1),     // left bottom
     };
+    // The stored bottom right (2, 1) is the second corner checked: it must
+    // land opposite the first, and the size must swap exactly when the
+    // transform says so.
+    let opposite = |code: u16, w: i32, h: i32| {
+        let (x, y) = want_top_left(code, w, h);
+        let (nw, nh) = if matches!(code, 5..=8) {
+            (h, w)
+        } else {
+            (w, h)
+        };
+        (nw - 1 - x, nh - 1 - y)
+    };
     for code in 1..=8u16 {
         let t = Orientation::from_code(code).unwrap().transform();
-        let (x, y, ..) = apply(t, 3, 2, 0, 0);
+        let (x, y, nw, nh) = apply(t, 3, 2, 0, 0);
         assert_eq!((x, y), want_top_left(code, 3, 2), "orientation {code}");
+        assert_eq!((nw, nh) == (2, 3), t.swaps_axes(), "orientation {code}");
+        assert_eq!(
+            (nw, nh),
+            if matches!(code, 5..=8) {
+                (2, 3)
+            } else {
+                (3, 2)
+            }
+        );
+        let (x, y, ..) = apply(t, 3, 2, 2, 1);
+        assert_eq!((x, y), opposite(code, 3, 2), "bottom right of {code}");
     }
 }
 

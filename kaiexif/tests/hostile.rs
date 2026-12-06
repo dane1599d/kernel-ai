@@ -109,7 +109,9 @@ fn loops_and_ifds_that_point_into_each_other_end() {
         // lies, never twice, never out of range.
         for off in 9..60u32 {
             let ifd0 = table(le, 2, &[o.clone(), ent(le, 0x8769, 4, 1, long(le, off))], 0);
-            let _ = parse(&raw(le, &ifd0));
+            // Whatever it points at, the photo keeps its orientation.
+            let x = parse(&raw(le, &ifd0)).unwrap();
+            assert_eq!(x.orientation, Some(Orientation::Rotate90), "pointer {off}");
         }
         // The GPS pointer to the Exif IFD that points back to the GPS IFD.
         let g = 8 + 2 + 12 * 2 + 4;
@@ -462,4 +464,197 @@ fn every_prefix_and_every_byte_flip_is_an_error_or_a_read() {
             }
         }
     }
+}
+
+#[test]
+fn a_damaged_pointer_to_an_optional_ifd_costs_only_that_ifd() {
+    for le in [true, false] {
+        let six = if le { [6, 0, 0, 0] } else { [0, 6, 0, 0] };
+        let o = ent(le, ORIENT, 3, 1, six);
+        // Exif and GPS pointers of 0 and 1 (which read the header as counts of
+        // 0x4949 and 0x4D4D), and into the end of the block.
+        for at in [0u32, 1, 2, 7, 8 + 2 + 12 * 2 + 4 - 1, 1 << 20, u32::MAX] {
+            for tag in [0x8769, 0x8825] {
+                let ifd0 = table(le, 2, &[o.clone(), ent(le, tag, 4, 1, long(le, at))], 0);
+                let x = parse(&raw(le, &ifd0)).unwrap();
+                assert_eq!(
+                    x.orientation,
+                    Some(Orientation::Rotate90),
+                    "{tag:x} at {at}"
+                );
+                assert!(x.skipped <= 1);
+            }
+        }
+        // The same for IFD1: next pointers of 1, into the header and the thumbnail.
+        for next in [1u32, 4, 8, 20] {
+            let b = raw(le, &table(le, 1, std::slice::from_ref(&o), next));
+            assert_eq!(
+                parse(&b).unwrap().orientation,
+                Some(Orientation::Rotate90),
+                "next {next}"
+            );
+        }
+        // A real count over the ceiling in an optional IFD that lies in the block
+        // is still the file's fault.
+        let ifd0 = table(
+            le,
+            2,
+            &[o.clone(), ent(le, 0x8769, 4, 1, long(le, 8 + 2 + 24 + 4))],
+            0,
+        );
+        let mut b = ifd0;
+        b.extend(table(le, 2000, &[], 0));
+        b.extend(vec![0; 12 * 2000]);
+        assert_eq!(parse(&raw(le, &b)), Err(Error::TooBig(Ceiling::Entries)));
+    }
+}
+
+#[test]
+fn ifd0s_next_pointer_at_the_exif_ifd_still_reads_the_exif_fields() {
+    let le = true;
+    let g = 8 + 2 + 12 + 4; // where the Exif IFD will be
+    let ifd0 = table(le, 1, &[ent(le, 0x8769, 4, 1, long(le, g))], g);
+    let exif = table(le, 1, &[ent(le, 0xa002, 3, 1, [7, 0, 0, 0])], 0);
+    let x = parse(&raw(le, &[ifd0, exif].concat())).unwrap();
+    assert_eq!(x.pixel_x, Some(7));
+}
+
+#[test]
+fn a_tag_that_failed_is_not_read_again() {
+    let le = true;
+    // 1,024 copies of a date that is not one: one skip, no more work.
+    let bad = |at: u32| ent(le, 0x0132, 2, 20, long(le, at));
+    let at = 8 + 2 + 12 * 1024 + 4;
+    let entries: Vec<Vec<u8>> = (0..1024).map(|_| bad(at as u32)).collect();
+    let mut b = raw(le, &table(le, 1024, &entries, 0));
+    b.extend(b"2024:13:45 99:99:99\0");
+    let x = parse(&b).unwrap();
+    assert_eq!((x.date_time, x.skipped), (None, 1));
+}
+
+#[test]
+fn gps_minutes_and_seconds_stay_under_sixty() {
+    let place = |dms: [(u32, u32); 3]| {
+        let p = Parts {
+            gps: vec![e(1, ascii("N")), e(2, V::Rational(dms.to_vec()))],
+            ..Parts::default()
+        };
+        read(&tiff(true, &p), &limits()).unwrap().unwrap().gps
+    };
+    assert_eq!(
+        place([(10, 1), (30, 1), (0, 1)]).unwrap().latitude_micro,
+        Some(10_500_000)
+    );
+    assert_eq!(place([(10, 1), (75, 1), (0, 1)]), None);
+    assert_eq!(place([(10, 1), (59, 1), (60, 1)]), None);
+    assert_eq!(place([(10, 1), (0, 1), (3600, 1)]), None);
+    assert_eq!(place([(10, 1), (0, 1), (0, 0)]), None); // zero denominator
+    assert!(place([(90, 1), (0, 1), (0, 1)]).is_some());
+    assert_eq!(place([(90, 1), (0, 1), (1, 1)]), None); // past the pole
+}
+
+#[test]
+fn altitude_refs_and_a_zero_denominator() {
+    let alt = |reference: Option<u8>, r: (u32, u32)| {
+        let mut gps = vec![e(6, V::Rational(vec![r]))];
+        if let Some(b) = reference {
+            gps.push(e(5, V::Byte(vec![b])));
+        }
+        let x = read(
+            &tiff(
+                true,
+                &Parts {
+                    gps,
+                    ..Parts::default()
+                },
+            ),
+            &limits(),
+        )
+        .unwrap()
+        .unwrap();
+        (x.gps.and_then(|g| g.altitude_milli), x.skipped)
+    };
+    assert_eq!(alt(None, (5, 2)), (Some(2500), 0));
+    assert_eq!(alt(Some(0), (5, 2)), (Some(2500), 0));
+    assert_eq!(alt(Some(1), (5, 2)), (Some(-2500), 0));
+    assert_eq!(alt(Some(2), (5, 2)), (Some(2500), 0));
+    assert_eq!(alt(Some(3), (5, 2)), (Some(-2500), 0));
+    // An unknown reference is skipped and the altitude read as above.
+    assert_eq!(alt(Some(9), (5, 2)), (Some(2500), 1));
+    assert_eq!(alt(Some(0), (5, 0)), (None, 0));
+}
+
+#[test]
+fn gps_off_does_not_parse_a_hostile_gps_ifd() {
+    let le = true;
+    let off = Limits {
+        gps: false,
+        ..limits()
+    };
+    let six = [6, 0, 0, 0];
+    let g = 8 + 2 + 24 + 4;
+    let ifd0 = table(
+        le,
+        2,
+        &[
+            ent(le, ORIENT, 3, 1, six),
+            ent(le, 0x8825, 4, 1, long(le, g)),
+        ],
+        0,
+    );
+    let mut b = ifd0;
+    b.extend(table(le, 2000, &[], 0)); // a count past the ceiling
+    b.extend(vec![0; 12 * 2000]);
+    assert_eq!(
+        parse_tiff(&raw(le, &b), &off).unwrap().orientation,
+        Some(Orientation::Rotate90)
+    );
+    assert_eq!(
+        parse_tiff(&raw(le, &b), &limits()),
+        Err(Error::TooBig(Ceiling::Entries))
+    );
+}
+
+#[test]
+fn webp_chunks_are_padded_and_xmp_may_come_first() {
+    let block = tiff(
+        true,
+        &Parts {
+            ifd0: vec![e(ORIENT, V::Short(vec![6]))],
+            ..Parts::default()
+        },
+    );
+    // A WebP whose chunk before the EXIF chunk has an odd size (9, padded to 10),
+    // and one whose EXIF chunk is itself odd.
+    for odd in [false, true] {
+        let mut b = block.clone();
+        if odd {
+            b.push(0);
+        }
+        let mut body = b"WEBPVP8X".to_vec();
+        body.extend(9u32.to_le_bytes());
+        body.extend([0; 9]);
+        body.push(0); // the pad
+        body.extend(b"EXIF");
+        body.extend((b.len() as u32).to_le_bytes());
+        body.extend(&b);
+        if b.len() % 2 == 1 {
+            body.push(0);
+        }
+        body.extend(b"JUNK");
+        body.extend(0u32.to_le_bytes());
+        let mut file = b"RIFF".to_vec();
+        file.extend((body.len() as u32).to_le_bytes());
+        file.extend(body);
+        let x = read(&file, &limits()).unwrap().unwrap();
+        assert_eq!(x.orientation, Some(Orientation::Rotate90), "odd={odd}");
+    }
+    // An XMP APP1 and then the Exif one.
+    let mut v = vec![0xff, 0xd8, 0xff, 0xe1];
+    let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";
+    v.extend(((xmp.len() + 2) as u16).to_be_bytes());
+    v.extend(xmp);
+    v.extend(&jpeg(&block)[2..]);
+    let x = read(&v, &limits()).unwrap().unwrap();
+    assert_eq!(x.orientation, Some(Orientation::Rotate90));
 }

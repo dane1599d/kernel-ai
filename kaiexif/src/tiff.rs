@@ -2,6 +2,7 @@
 
 use crate::fields::{micro_degrees, milli, parse_offset};
 use crate::{Ceiling, DateTime, Error, Exif, Gps, Limits, Orientation, Rational};
+use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -27,12 +28,14 @@ struct Walk<'a> {
     lim: &'a Limits,
     out: Exif,
     seen: Vec<usize>,
-    queue: Vec<(usize, Kind, u8)>,
+    queue: VecDeque<(usize, Kind, u8)>,
     thumb: (Option<u32>, Option<u32>),
     offset_fallback: Option<i16>,
     gps: GpsRaw,
     /// Whether this IFD's Exif and GPS pointers have been followed.
     followed: (bool, bool),
+    /// Which tags have been read once (see `fill!`).
+    tried: u32,
 }
 
 #[derive(Default)]
@@ -55,10 +58,12 @@ fn type_size(ty: u16) -> Option<u64> {
     }
 }
 
-/// Fills a slot once; a value that cannot be used counts as skipped.
+/// Reads a tag's value once, whether or not it could be used: a second copy of
+/// a tag is not looked at. A value that cannot be used counts as skipped.
 macro_rules! fill {
-    ($w:ident, $slot:expr, $v:expr) => {
-        if $slot.is_none() {
+    ($w:ident, $bit:literal, $slot:expr, $v:expr) => {
+        if $w.tried & (1 << $bit) == 0 {
+            $w.tried |= 1 << $bit;
             match $v {
                 Some(v) => $slot = Some(v),
                 None => $w.out.skipped += 1,
@@ -83,11 +88,12 @@ pub fn parse_tiff(block: &[u8], limits: &Limits) -> Result<Exif, Error> {
         lim: limits,
         out: Exif::default(),
         seen: Vec::new(),
-        queue: Vec::new(),
+        queue: VecDeque::new(),
         thumb: (None, None),
         offset_fallback: None,
         gps: GpsRaw::default(),
         followed: (false, false),
+        tried: 0,
     };
     if w.u16(2) != Some(42) {
         return Err(Error::Header);
@@ -96,9 +102,9 @@ pub fn parse_tiff(block: &[u8], limits: &Limits) -> Result<Exif, Error> {
     if first < 8 {
         return Err(Error::Offset);
     }
-    w.queue.push((first, Kind::Ifd0, 0));
+    w.queue.push_back((first, Kind::Ifd0, 0));
     // IFDs come off a queue, so nesting never costs stack.
-    while let Some((at, kind, depth)) = w.queue.pop() {
+    while let Some((at, kind, depth)) = w.queue.pop_front() {
         if w.seen.contains(&at) {
             w.out.skipped += 1;
             continue;
@@ -139,19 +145,29 @@ impl<'a> Walk<'a> {
 
     /// Reads one IFD; only IFD0's faults are the file's.
     fn ifd(&mut self, at: usize, kind: Kind, depth: u8) -> Result<(), Error> {
+        // An optional IFD that is not there (a pointer of 0 or 1 is common
+        // damage) is skipped, not the file's fault.
+        if kind != Kind::Ifd0 && at < 8 {
+            return self.fault(kind);
+        }
         let Some(count) = self.u16(at) else {
             return self.fault(kind);
         };
         let count = usize::from(count);
-        if count > self.lim.max_entries {
+        // IFD0's count is held to the ceiling first; another IFD's only if its
+        // table lies in the block.
+        if kind == Kind::Ifd0 && count > self.lim.max_entries {
             return Err(Error::TooBig(Ceiling::Entries));
         }
-        self.followed = (false, false);
         let table = at + 2;
         let end = table + 12 * count;
         if end > self.b.len() {
             return self.fault(kind);
         }
+        if count > self.lim.max_entries {
+            return Err(Error::TooBig(Ceiling::Entries));
+        }
+        self.followed = (false, false);
         for k in 0..count {
             let e = table + 12 * k;
             let entry = Entry {
@@ -167,7 +183,7 @@ impl<'a> Walk<'a> {
             match self.u32(end) {
                 Some(next) if next != 0 => {
                     self.queue
-                        .push((next as usize, Kind::Thumb, depth.saturating_add(1)))
+                        .push_back((next as usize, Kind::Thumb, depth.saturating_add(1)))
                 }
                 _ => {}
             }
@@ -250,7 +266,7 @@ impl<'a> Walk<'a> {
 
     /// ASCII: up to the first NUL (or all of it), no control bytes, UTF-8,
     /// within `max_text`, trimmed.
-    fn text(&self, e: &Entry<'a>) -> Option<String> {
+    fn text(&self, e: &Entry<'a>) -> Option<&'a str> {
         if e.ty != 2 || e.count as usize > self.lim.max_text {
             return None;
         }
@@ -260,7 +276,7 @@ impl<'a> Walk<'a> {
             return None;
         }
         let text = core::str::from_utf8(text).ok()?.trim();
-        (!text.is_empty()).then(|| String::from(text))
+        (!text.is_empty()).then_some(text)
     }
 
     /// One ASCII letter (a reference), such as `N`.
@@ -276,7 +292,7 @@ impl<'a> Walk<'a> {
                 Some(at) if e.ty == 4 && !self.followed.0 => {
                     self.followed.0 = true;
                     let next = depth.saturating_add(1);
-                    self.queue.push((at as usize, Kind::Exif, next));
+                    self.queue.push_back((at as usize, Kind::Exif, next));
                 }
                 _ => self.out.skipped += 1,
             },
@@ -284,7 +300,7 @@ impl<'a> Walk<'a> {
                 Some(at) if e.ty == 4 && !self.followed.1 => {
                     self.followed.1 = true;
                     let next = depth.saturating_add(1);
-                    self.queue.push((at as usize, Kind::Gps, next));
+                    self.queue.push_back((at as usize, Kind::Gps, next));
                 }
                 _ => self.out.skipped += 1,
             },
@@ -293,36 +309,38 @@ impl<'a> Walk<'a> {
                     .number(e)
                     .filter(|_| e.ty == 3)
                     .and_then(|c| Orientation::from_code(c as u16));
-                fill!(self, self.out.orientation, v);
+                fill!(self, 0, self.out.orientation, v);
             }
-            (Kind::Ifd0, 0x010f) => fill!(self, self.out.make, self.text(e)),
-            (Kind::Ifd0, 0x0110) => fill!(self, self.out.model, self.text(e)),
+            (Kind::Ifd0, 0x010f) => fill!(self, 1, self.out.make, self.text(e).map(String::from)),
+            (Kind::Ifd0, 0x0110) => fill!(self, 2, self.out.model, self.text(e).map(String::from)),
             (Kind::Ifd0, 0x0132) => {
-                let v = self.text(e).and_then(|s| DateTime::parse(&s));
-                fill!(self, self.out.date_time, v);
+                let v = self.text(e).and_then(DateTime::parse);
+                fill!(self, 3, self.out.date_time, v);
             }
             (Kind::Exif, 0x9003) => {
-                let v = self.text(e).and_then(|s| DateTime::parse(&s));
-                fill!(self, self.out.date_time_original, v);
+                let v = self.text(e).and_then(DateTime::parse);
+                fill!(self, 4, self.out.date_time_original, v);
             }
             (Kind::Exif, 0x9011) => {
-                let v = self.text(e).and_then(|s| parse_offset(&s));
-                fill!(self, self.out.offset_minutes, v);
+                let v = self.text(e).and_then(parse_offset);
+                fill!(self, 5, self.out.offset_minutes, v);
             }
             (Kind::Exif, 0x9010) => {
-                let v = self.text(e).and_then(|s| parse_offset(&s));
-                fill!(self, self.offset_fallback, v);
+                let v = self.text(e).and_then(parse_offset);
+                fill!(self, 6, self.offset_fallback, v);
             }
-            (Kind::Exif, 0xa002) => fill!(self, self.out.pixel_x, self.number(e)),
-            (Kind::Exif, 0xa003) => fill!(self, self.out.pixel_y, self.number(e)),
+            (Kind::Exif, 0xa002) => fill!(self, 7, self.out.pixel_x, self.number(e)),
+            (Kind::Exif, 0xa003) => fill!(self, 8, self.out.pixel_y, self.number(e)),
             (Kind::Exif, 0x829a) => fill!(
                 self,
+                9,
                 self.out.exposure.time,
                 self.rationals::<1>(e).map(|r| r[0])
             ),
             (Kind::Exif, 0x829d) => {
                 fill!(
                     self,
+                    10,
                     self.out.exposure.f_number,
                     self.rationals::<1>(e).map(|r| r[0])
                 )
@@ -330,28 +348,29 @@ impl<'a> Walk<'a> {
             (Kind::Exif, 0x920a) => {
                 fill!(
                     self,
+                    11,
                     self.out.exposure.focal_length,
                     self.rationals::<1>(e).map(|r| r[0])
                 )
             }
             (Kind::Exif, 0x8827) => {
                 let v = self.number(e).filter(|_| e.ty == 3);
-                fill!(self, self.out.exposure.iso, v);
+                fill!(self, 12, self.out.exposure.iso, v);
             }
-            (Kind::Gps, 1) => fill!(self, self.gps.lat_ref, self.letter(e)),
-            (Kind::Gps, 2) => fill!(self, self.gps.lat, self.rationals::<3>(e)),
-            (Kind::Gps, 3) => fill!(self, self.gps.lon_ref, self.letter(e)),
-            (Kind::Gps, 4) => fill!(self, self.gps.lon, self.rationals::<3>(e)),
+            (Kind::Gps, 1) => fill!(self, 13, self.gps.lat_ref, self.letter(e)),
+            (Kind::Gps, 2) => fill!(self, 14, self.gps.lat, self.rationals::<3>(e)),
+            (Kind::Gps, 3) => fill!(self, 15, self.gps.lon_ref, self.letter(e)),
+            (Kind::Gps, 4) => fill!(self, 16, self.gps.lon, self.rationals::<3>(e)),
             (Kind::Gps, 5) => {
                 let v = self
                     .data(e)
                     .and_then(|d| d.first().copied())
-                    .filter(|b| e.ty == 1 && *b <= 1);
-                fill!(self, self.gps.alt_ref, v);
+                    .filter(|b| e.ty == 1 && *b <= 3);
+                fill!(self, 17, self.gps.alt_ref, v);
             }
-            (Kind::Gps, 6) => fill!(self, self.gps.alt, self.rationals::<1>(e).map(|r| r[0])),
-            (Kind::Thumb, 0x0201) => fill!(self, self.thumb.0, self.number(e)),
-            (Kind::Thumb, 0x0202) => fill!(self, self.thumb.1, self.number(e)),
+            (Kind::Gps, 6) => fill!(self, 18, self.gps.alt, self.rationals::<1>(e).map(|r| r[0])),
+            (Kind::Thumb, 0x0201) => fill!(self, 19, self.thumb.0, self.number(e)),
+            (Kind::Thumb, 0x0202) => fill!(self, 20, self.thumb.1, self.number(e)),
             _ => {}
         }
     }
@@ -381,10 +400,13 @@ impl<'a> Walk<'a> {
         let gps = Gps {
             latitude_micro: place(g.lat, g.lat_ref, 90, b'S', b'N'),
             longitude_micro: place(g.lon, g.lon_ref, 180, b'W', b'E'),
-            altitude_milli: g
-                .alt
-                .and_then(milli)
-                .map(|m| if g.alt_ref == Some(1) { -m } else { m }),
+            altitude_milli: g.alt.and_then(milli).map(|m| {
+                if matches!(g.alt_ref, Some(1 | 3)) {
+                    -m
+                } else {
+                    m
+                }
+            }),
         };
         if gps != Gps::default() {
             self.out.gps = Some(gps);

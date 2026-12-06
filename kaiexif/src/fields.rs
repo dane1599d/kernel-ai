@@ -185,7 +185,8 @@ pub struct Gps {
 pub(crate) fn micro_degrees(dms: [Rational; 3], max: u32) -> Option<u32> {
     let mut total = 0u128;
     for (part, r) in dms.iter().zip([1u128, 60, 3600]) {
-        if part.den == 0 {
+        // Minutes and seconds are under 60.
+        if part.den == 0 || (r != 1 && u64::from(part.num) >= 60 * u64::from(part.den)) {
             return None;
         }
         total += u128::from(part.num) * 1_000_000 / (u128::from(part.den) * r);

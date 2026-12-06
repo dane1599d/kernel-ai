@@ -182,3 +182,21 @@ fn a_loop_of_ifds_and_a_full_walk_are_quick() {
     }
     assert!(start.elapsed().as_secs() < 30);
 }
+
+#[test]
+fn a_flood_of_well_formed_but_wrong_dates_allocates_nothing() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // 1,024 copies of a 1,000-byte string that is text but not a date: it is
+    // looked at once, borrowed, and nothing is kept.
+    let at = (8 + 2 + 12 * 1024 + 4) as u32;
+    let mut b = heavy(1, 1024, |_| ent(0x0132, 2, 1000, at));
+    b.extend(vec![b'1'; 1000]);
+    let lim = Limits {
+        max_text: 4096,
+        ..Limits::DEFAULT
+    };
+    let (got, bytes) = counted(|| parse_tiff(&b, &lim));
+    let x = got.unwrap();
+    assert_eq!((x.date_time, x.skipped), (None, 1));
+    assert!(bytes <= 1024, "{bytes}");
+}

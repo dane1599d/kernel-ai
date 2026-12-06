@@ -4,6 +4,8 @@
 //!   or a WebP (`EXIF`) file; a bare TIFF block is taken as it is. It reads
 //!   only chunk and segment headers, so the cost follows the headers, not the
 //!   pixels.
+//! - A bare TIFF block is taken whole, so a TIFF-based raw file (DNG, CR2, NEF)
+//!   is read only up to `max_block`; raw files are not otherwise claimed.
 //! - `parse_tiff` reads a block: the byte order (`II` or `MM`), IFD0, the Exif
 //!   and GPS IFDs it points to, and IFD1's thumbnail place. `read` is both.
 //!
@@ -20,10 +22,12 @@
 //! - A tag that cannot be used is skipped and counted in `Exif::skipped`: an
 //!   unknown type, a count times size that overflows or lies past the block,
 //!   text with control bytes or not UTF-8 or past `max_text`, a value out of
-//!   range. A second copy of a tag is ignored (the first wins).
+//!   range. A second copy of a tag is not read at all (the first wins, even if it failed).
 //! - An IFD offset already visited is skipped, so a loop or two IFDs
-//!   pointing at each other end at once; an IFD other than IFD0 that lies
-//!   outside the block is skipped too. IFDs are read from a queue, not by
+//!   pointing at each other end at once (IFDs are read in the order they are
+//!   found, so IFD0's Exif pointer wins over its next pointer); an IFD other
+//!   than IFD0 that lies outside the block, or at an offset under 8, is skipped
+//!   too, and its count is not held to the entries ceiling unless it fits. IFDs are read from a queue, not by
 //!   recursion, so depth costs nothing on the stack.
 //!
 //! Work is bounded by the ceilings (at most `max_ifds` IFDs of `max_entries`
