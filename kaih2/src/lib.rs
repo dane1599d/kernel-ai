@@ -1,6 +1,15 @@
-//! HTTP/2 groundwork. This change is HPACK (RFC 7541): integers and strings,
-//! the static and dynamic tables, and the Huffman code, as a [`Decoder`] and an
-//! [`Encoder`]. Sans-IO: bytes in, fields out. The peer is the adversary: every
+//! HTTP/2 groundwork, sans-IO: bytes in, events and fields out.
+//!
+//! - HPACK (RFC 7541): integers and strings, the static and dynamic tables and
+//!   the Huffman code, as a [`Decoder`] and an [`Encoder`].
+//! - Frames (RFC 9113): [`frame`] parses and writes all ten types, with the
+//!   preface, padding and SETTINGS ranges; [`Connection`] is the state machine
+//!   over them (stream states, identifiers, concurrency, flow-control windows,
+//!   SETTINGS synchronisation, field blocks assembled from CONTINUATIONs under
+//!   a cap before any HPACK decoding). It moves no bytes, opens no sockets and
+//!   knows nothing of TLS or ALPN.
+//!
+//! The peer is the adversary. In HPACK every
 //! failure is a named [`Error`], never a panic, and a block that fails leaves
 //! the [`Decoder`] unusable (RFC 9113 4.3 makes it a connection error), so no
 //! half-updated table is ever read again.
@@ -30,15 +39,23 @@
 
 extern crate alloc;
 
+pub mod conn;
 mod decode;
 mod encode;
+mod fail;
+pub mod flow;
+pub mod frame;
 mod hcodes;
 pub mod huff;
+pub mod settings;
 mod stable;
 mod table;
 
+pub use conn::{Config, Connection, Event, Handling, Role, SendError, State};
 pub use decode::Decoder;
 pub use encode::{Encoder, Huffman, Indexing};
+pub use fail::{Code, Failure};
+pub use settings::Settings;
 
 /// The table size both ends start with (RFC 9113 4.3.1).
 pub const DEFAULT_TABLE_SIZE: usize = 4096;
