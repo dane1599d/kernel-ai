@@ -4,7 +4,7 @@
 //! and a body is only decoded when asked.
 
 use crate::header::{Headers, parse_block};
-use crate::text::{base64_decode, decode_charset, decode_words, qp_decode};
+use crate::text::{base64_decode_max, decode_charset, decode_words, qp_decode_max};
 use crate::{Error, Limits};
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -48,7 +48,8 @@ const MAX_PARAM_LEN: usize = 4096;
 /// A `Content-Type` or `Content-Disposition` value. A value that is not a
 /// `type/subtype` is `text/plain`, as RFC 2045 5.2 has it for no header.
 pub fn parse_content_type(value: &str) -> ContentType {
-    let (head, rest) = split_params(value);
+    let value = strip_comments(value);
+    let (head, rest) = split_params(&value);
     let media = head.trim().to_ascii_lowercase();
     let ok = media.split_once('/').is_some_and(|(t, s)| {
         !t.is_empty()
@@ -63,6 +64,48 @@ pub fn parse_content_type(value: &str) -> ContentType {
         media,
         params: parse_params(rest),
     }
+}
+
+/// `s` without its RFC 5322 comments, `(...)` outside quoted strings (they
+/// nest, a backslash quotes). Nesting past 16 or a comment left open drops
+/// the rest of the value.
+fn strip_comments(s: &str) -> String {
+    if !s.contains('(') {
+        return String::from(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let (mut depth, mut quoted, mut esc) = (0u32, false, false);
+    for c in s.chars() {
+        if depth > 0 {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '(' {
+                depth += 1;
+                if depth > 16 {
+                    return out;
+                }
+            } else if c == ')' {
+                depth -= 1;
+            }
+        } else if quoted {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+        } else if c == '(' {
+            depth = 1;
+        } else {
+            quoted = c == '"';
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The text before the first `;` outside a quote, and the text after it.
@@ -101,11 +144,23 @@ fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
+/// How a parameter was written (RFC 2231): `n`, `n*` or `n*0`, `n*0*`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Plain,
+    Extended,
+    /// A continuation segment, and whether it is percent-encoded.
+    Segment(u32, bool),
+}
+
 /// `;`-separated `name=value` pairs, with RFC 2231 continuations (`name*0=`,
 /// `name*1=`) joined and the extended form (`name*=utf-8''%C3%A9`) decoded.
+/// A name given twice has one value: the continuations if they begin at 0
+/// (read up to the first gap), else the extended form, else the first plain
+/// one; and in each case the first of repeated entries. So `boundary=a;
+/// boundary=b` is `a`, as it is for readers that stop at the first.
 fn parse_params(mut rest: &str) -> Vec<(String, String)> {
-    // (base name, segment index, extended, value)
-    let mut raw: Vec<(String, u32, bool, String)> = Vec::new();
+    let mut raw: Vec<(String, Slot, String)> = Vec::new();
     while !rest.is_empty() && raw.len() < MAX_PARAMS * 4 {
         let (item, tail) = split_params(rest);
         rest = tail;
@@ -139,59 +194,89 @@ fn parse_params(mut rest: &str) -> Vec<(String, String)> {
         if value.len() > MAX_PARAM_LEN {
             continue;
         }
-        let (base, idx, ext) = match name.split_once('*') {
-            None => (name.clone(), 0, false),
-            Some((b, "")) => (String::from(b), 0, true),
+        let (base, slot) = match name.split_once('*') {
+            None => (name.clone(), Slot::Plain),
+            Some((b, "")) => (String::from(b), Slot::Extended),
             Some((b, n)) => {
                 let (n, ext) = match n.strip_suffix('*') {
                     Some(n) => (n, true),
                     None => (n, false),
                 };
                 match n.parse::<u32>() {
-                    Ok(i) => (String::from(b), i, ext),
-                    Err(_) => continue,
+                    Ok(i) if i < 64 => (String::from(b), Slot::Segment(i, ext)),
+                    _ => continue,
                 }
             }
         };
-        raw.push((base, idx, ext, value));
+        raw.push((base, slot, value));
     }
     let mut out: Vec<(String, String)> = Vec::new();
-    let mut done: Vec<String> = Vec::new();
-    for (base, _, _, _) in &raw {
-        if done.contains(base) || out.len() >= MAX_PARAMS {
+    for (base, _, _) in &raw {
+        if out.len() >= MAX_PARAMS || out.iter().any(|(n, _)| n == base) {
             continue;
         }
-        done.push(base.clone());
-        let mut segs: Vec<&(String, u32, bool, String)> =
-            raw.iter().filter(|r| &r.0 == base).collect();
-        segs.sort_by_key(|r| r.1);
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut charset = String::new();
-        for (n, seg) in segs.iter().enumerate() {
-            if seg.2 {
-                let mut v = seg.3.as_str();
-                if n == 0 {
-                    // charset'language'text
-                    let mut it = v.splitn(3, '\'');
-                    if let (Some(cs), Some(_), Some(text)) = (it.next(), it.next(), it.next()) {
-                        charset = String::from(cs);
-                        v = text;
-                    }
-                }
-                bytes.extend(percent_decode(v));
-            } else {
-                bytes.extend_from_slice(seg.3.as_bytes());
-            }
-        }
-        let value = if charset.is_empty() {
-            String::from_utf8_lossy(&bytes).into_owned()
-        } else {
-            decode_charset(&charset, &bytes)
-                .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned())
-        };
-        out.push((base.clone(), value));
+        out.push((base.clone(), resolve(base, &raw)));
     }
     out
+}
+
+fn resolve(base: &str, raw: &[(String, Slot, String)]) -> String {
+    let find = |want: Slot| {
+        raw.iter()
+            .find(|(n, slot, _)| n == base && same_slot(*slot, want))
+            .map(|(_, _, v)| v.as_str())
+    };
+    let segment = |i: u32| {
+        raw.iter().find_map(|(n, slot, v)| match slot {
+            Slot::Segment(j, ext) if n == base && *j == i => Some((*ext, v.as_str())),
+            _ => None,
+        })
+    };
+    if let Some((first_ext, _)) = segment(0) {
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut charset = String::new();
+        let mut i = 0;
+        while let Some((_, v)) = segment(i) {
+            if first_ext {
+                let mut text = v;
+                if i == 0 {
+                    // charset'language'text
+                    let mut it = v.splitn(3, '\'');
+                    if let (Some(cs), Some(_), Some(t)) = (it.next(), it.next(), it.next()) {
+                        charset = String::from(cs);
+                        text = t;
+                    }
+                }
+                bytes.extend(percent_decode(text));
+            } else {
+                bytes.extend_from_slice(v.as_bytes());
+            }
+            i += 1;
+        }
+        return text_of(&charset, &bytes);
+    }
+    if let Some(v) = find(Slot::Extended) {
+        let mut it = v.splitn(3, '\'');
+        return match (it.next(), it.next(), it.next()) {
+            (Some(cs), Some(_), Some(t)) => text_of(cs, &percent_decode(t)),
+            _ => text_of("", &percent_decode(v)),
+        };
+    }
+    String::from(find(Slot::Plain).unwrap_or(""))
+}
+
+fn same_slot(a: Slot, b: Slot) -> bool {
+    matches!(
+        (a, b),
+        (Slot::Plain, Slot::Plain) | (Slot::Extended, Slot::Extended)
+    )
+}
+
+fn text_of(charset: &str, bytes: &[u8]) -> String {
+    if charset.is_empty() {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    decode_charset(charset, bytes).unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// A `Content-Transfer-Encoding`.
@@ -259,7 +344,8 @@ fn entity<'a>(
             .ok_or(Error::Malformed("multipart without a usable boundary"))?;
         let digest = content_type.media == "multipart/digest";
         let mut children = Vec::new();
-        for piece in split_multipart(body, boundary)? {
+        let room = lim.max_parts.saturating_sub(*parts);
+        for piece in split_multipart(body, boundary, room)? {
             children.push(entity(piece, depth + 1, parts, digest, lim)?);
         }
         Body::Multipart(children)
@@ -278,7 +364,7 @@ fn entity<'a>(
 fn transfer_encoding(h: &Headers) -> Result<Encoding, Error> {
     let v = h
         .get("content-transfer-encoding")
-        .map(|v| v.trim().to_ascii_lowercase());
+        .map(|v| strip_comments(v).trim().to_ascii_lowercase());
     match v.as_deref() {
         None | Some("" | "7bit" | "8bit" | "binary") => Ok(Encoding::Identity),
         Some("base64") => Ok(Encoding::Base64),
@@ -298,7 +384,11 @@ fn valid_boundary(b: &str) -> bool {
 /// The parts between the delimiter lines `--boundary`, up to `--boundary--`.
 /// The preamble and epilogue are dropped; a message cut off before its closing
 /// delimiter keeps what it had.
-fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<&'a [u8]>, Error> {
+fn split_multipart<'a>(
+    body: &'a [u8],
+    boundary: &str,
+    room: usize,
+) -> Result<Vec<&'a [u8]>, Error> {
     let mut delim = Vec::with_capacity(boundary.len() + 2);
     delim.extend_from_slice(b"--");
     delim.extend_from_slice(boundary.as_bytes());
@@ -329,6 +419,9 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<&'a [u8]>, 
         }
         if let Some(last) = hit {
             if let Some(s) = start {
+                if out.len() >= room {
+                    return Err(Error::TooLarge("MIME parts"));
+                }
                 out.push(&body[s..pos.saturating_sub(prev_term).max(s)]);
             }
             start = Some(next);
@@ -341,6 +434,9 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Result<Vec<&'a [u8]>, 
         pos = next;
     }
     if let Some(s) = start {
+        if out.len() >= room {
+            return Err(Error::TooLarge("MIME parts"));
+        }
         out.push(&body[s.min(body.len())..]);
     }
     if out.is_empty() && !closed {
@@ -357,18 +453,15 @@ impl<'a> Part<'a> {
         let Body::Leaf(raw) = &self.body else {
             return Err(Error::Unsupported("a part that holds parts has no body"));
         };
-        if raw.len() > lim.max_decoded.saturating_mul(2) {
-            return Err(Error::TooLarge("body"));
+        let max = lim.max_decoded;
+        match transfer_encoding(&self.headers)? {
+            // Nothing is copied that is already too big, and the other two stop
+            // as soon as their output would be.
+            Encoding::Identity if raw.len() > max => Err(Error::TooLarge("decoded body")),
+            Encoding::Identity => Ok(raw.to_vec()),
+            Encoding::Base64 => base64_decode_max(raw, max),
+            Encoding::QuotedPrintable => qp_decode_max(raw, max),
         }
-        let out = match transfer_encoding(&self.headers)? {
-            Encoding::Identity => raw.to_vec(),
-            Encoding::Base64 => base64_decode(raw)?,
-            Encoding::QuotedPrintable => qp_decode(raw),
-        };
-        if out.len() > lim.max_decoded {
-            return Err(Error::TooLarge("decoded body"));
-        }
-        Ok(out)
     }
 
     /// A `text/*` part as UTF-8, in its `charset` (UTF-8 when it names none).
@@ -428,7 +521,7 @@ impl<'a> Part<'a> {
 
     fn collect_attachments<'s>(&'s self, out: &mut Vec<&'s Part<'a>>) {
         match &self.body {
-            Body::Leaf(_) if self.is_attachment() => out.push(self),
+            Body::Leaf(_) | Body::Message(_) if self.is_attachment() => out.push(self),
             Body::Multipart(parts) => parts.iter().for_each(|p| p.collect_attachments(out)),
             _ => {}
         }
@@ -438,7 +531,8 @@ impl<'a> Part<'a> {
 /// `Content-Disposition` has the shape of a `Content-Type`: a word and its
 /// parameters.
 fn parse_content_type_like(v: &str) -> ContentType {
-    let (head, rest) = split_params(v);
+    let v = strip_comments(v);
+    let (head, rest) = split_params(&v);
     ContentType {
         media: head.trim().to_ascii_lowercase(),
         params: parse_params(rest),
@@ -446,13 +540,17 @@ fn parse_content_type_like(v: &str) -> ContentType {
 }
 
 /// A name that is safe to create a file with: the last path component only
-/// (`/`, `\` and `:` split), no control characters, no leading dots, at most
+/// (`/`, `\` and `:` split), no control, bidirectional, zero-width or other
+/// invisible formatting characters (`invoice\u{202E}fdp.exe` would read as
+/// `invoiceexe.pdf`), no leading dots, at most
 /// 200 bytes; `attachment` when nothing is left.
 pub fn safe_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\', ':']).next().unwrap_or("");
     let mut out: String = base
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+        .filter(|c| {
+            !c.is_control() && !is_format(*c) && !matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+        })
         .collect();
     out = String::from(out.trim_matches(|c: char| c == '.' || c.is_whitespace()));
     while out.len() > 200 {
@@ -463,4 +561,14 @@ pub fn safe_filename(name: &str) -> String {
     } else {
         out
     }
+}
+
+/// Characters that draw nothing, or draw in another direction: Unicode's
+/// format characters (category Cf), and the line and paragraph separators.
+fn is_format(c: char) -> bool {
+    matches!(u32::from(c),
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2
+        | 0x180E | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
+        | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
 }

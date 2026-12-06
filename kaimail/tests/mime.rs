@@ -326,3 +326,137 @@ fn filenames_are_made_safe() {
     }
     assert!(safe_filename(&"x".repeat(1000)).len() <= 200);
 }
+
+#[test]
+fn a_q_word_that_starts_with_an_encoded_byte_is_decoded() {
+    let d = |s: &str| decode_words(s);
+    assert_eq!(d("=?ISO-8859-1?Q?=E9t=E9?="), "été");
+    assert_eq!(d("=?utf-8?Q?=C3=A9?= =?utf-8?Q?=C3=A8?="), "éè");
+    assert_eq!(d("=?utf-8?Q?=41?="), "A");
+    assert_eq!(d("x =?utf-8?Q?=41=42?= y"), "x AB y");
+    assert_eq!(
+        d("=?utf-8?B?!?="),
+        "=?utf-8?B?!?=",
+        "an invalid text stays as written"
+    );
+    assert_eq!(d("=?utf-8?Q??="), "");
+    // The text can be as long as RFC 2047 lets a word be, and no longer.
+    let long = format!("=?utf-8?Q?{}?=", "a".repeat(60));
+    assert_eq!(d(&long), "a".repeat(60));
+    let too_long = format!("=?utf-8?Q?{}?=", "a".repeat(400));
+    assert_eq!(d(&too_long), too_long);
+}
+
+#[test]
+fn control_characters_in_decoded_text_are_defused() {
+    assert_eq!(
+        decode_words("=?utf-8?Q?a=1B[31mb=00c=0D=0Ad?="),
+        "a\u{FFFD}[31mb\u{FFFD}c\u{FFFD}\u{FFFD}d"
+    );
+    assert_eq!(decode_words("tab\there"), "tab\there");
+    assert_eq!(
+        defuse("a\u{7}b\u{85}c\u{7F}"),
+        "a\u{FFFD}b\u{FFFD}c\u{FFFD}"
+    );
+    let m = parse_address_list("\"a\\\u{1B}b\" <x@y.test>", &lim()).unwrap();
+    assert_eq!(m[0].name.as_deref(), Some("a\u{FFFD}b"));
+}
+
+#[test]
+fn c1_bytes_and_undefined_bytes_are_not_passed_on() {
+    assert_eq!(
+        decode_charset("iso-8859-1", b"\x93q\x94").unwrap(),
+        "\u{201C}q\u{201D}",
+        "read as windows-1252"
+    );
+    assert_eq!(
+        decode_charset("windows-1252", b"\x81\x8D\x8F\x90\x9D").unwrap(),
+        "\u{FFFD}".repeat(5)
+    );
+    assert_eq!(
+        decode_charset("iso-8859-15", b"\x85\x9F\xA4").unwrap(),
+        "\u{FFFD}\u{FFFD}\u{20AC}"
+    );
+}
+
+#[test]
+fn duplicate_and_mixed_parameters_have_one_value() {
+    let ct = parse_content_type("multipart/mixed; boundary=a; boundary=b");
+    assert_eq!(ct.param("boundary"), Some("a"));
+    let ct = parse_content_type("application/pdf; name=\"a.pdf\"; name*=UTF-8''b%20c.pdf");
+    assert_eq!(
+        ct.param("name"),
+        Some("b c.pdf"),
+        "the extended form wins over the plain one"
+    );
+    let ct = parse_content_type("text/plain; charset=utf-8; charset=koi8-r");
+    assert_eq!(ct.param("charset"), Some("utf-8"));
+    // Continuations: from 0 up to a gap, the first of a repeated index.
+    let ct = parse_content_type("x/y; n*0=ab; n*1=cd; n*1=XX; n*3=zz");
+    assert_eq!(ct.param("n"), Some("abcd"));
+    let ct = parse_content_type("x/y; n*1=cd");
+    assert_eq!(ct.param("n"), Some(""), "no segment 0");
+    let ct = parse_content_type("x/y; n=plain; n*0=seg0; n*1=seg1");
+    assert_eq!(ct.param("n"), Some("seg0seg1"));
+    // The charset is read from segment 0 only.
+    let ct = parse_content_type("x/y; f*0*=utf-8''%E2%82; f*1*=%AC; f*2*=utf-8''%41");
+    assert_eq!(ct.param("f"), Some("€utf-8''A"));
+    assert_eq!(ct.params.len(), 1);
+}
+
+#[test]
+fn a_comment_in_a_content_type_is_not_part_of_it() {
+    let ct = parse_content_type("multipart/mixed (x (nested)); boundary=b");
+    assert_eq!(ct.media, "multipart/mixed");
+    assert_eq!(ct.param("boundary"), Some("b"));
+    let ct = parse_content_type("text/plain; charset=us-ascii (Plain text)");
+    assert_eq!(ct.param("charset"), Some("us-ascii"));
+    let ct = parse_content_type("text/plain; name=\"a (b).txt\" (c)");
+    assert_eq!(ct.param("name"), Some("a (b).txt"));
+    let ct = parse_content_type("text/plain (unclosed; charset=x");
+    assert_eq!(ct.media, "text/plain");
+    let msg = b"Content-Type: text/plain; charset=us-ascii (Plain text)\r\nContent-Transfer-Encoding: base64 (note)\r\n\r\nSGk=";
+    assert_eq!(parse(msg, &lim()).unwrap().text(&lim()).unwrap(), "Hi");
+}
+
+#[test]
+fn a_forwarded_message_is_an_attachment_whatever_its_encoding() {
+    let msg = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nbody\r\n--b\r\nContent-Type: message/rfc822\r\nContent-Disposition: attachment; filename=fwd.eml\r\nContent-Transfer-Encoding: 7bit\r\n\r\nSubject: fwd\r\n\r\ninner\r\n--b--\r\n";
+    let p = parse(msg, &lim()).unwrap();
+    let att = p.attachments();
+    assert_eq!(att.len(), 1);
+    assert_eq!(att[0].filename().as_deref(), Some("fwd.eml"));
+    assert!(matches!(att[0].body, Body::Message(_)));
+}
+
+#[test]
+fn invisible_and_reordering_characters_are_not_in_a_file_name() {
+    // `invoice` U+202E `fdp.exe` shows as `invoiceexe.pdf`.
+    assert_eq!(safe_filename("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+    for c in [
+        '\u{200B}',
+        '\u{200C}',
+        '\u{200D}',
+        '\u{FEFF}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{202A}',
+        '\u{061C}',
+        '\u{00AD}',
+        '\u{2028}',
+        '\u{E0041}',
+    ] {
+        assert_eq!(safe_filename(&format!("a{c}b.txt")), "ab.txt", "{c:?}");
+    }
+    // As an encoded word, and through RFC 2231.
+    let msg = "Content-Type: application/x\r\nContent-Disposition: attachment; filename=\"=?utf-8?B?aW52b2ljZeKArmZkcC5leGU=?=\"\r\n\r\n";
+    assert_eq!(
+        parse(msg.as_bytes(), &lim()).unwrap().filename().as_deref(),
+        Some("invoicefdp.exe")
+    );
+    let msg = "Content-Type: application/x\r\nContent-Disposition: attachment; filename*=utf-8''invoice%E2%80%AEfdp.exe\r\n\r\n";
+    assert_eq!(
+        parse(msg.as_bytes(), &lim()).unwrap().filename().as_deref(),
+        Some("invoicefdp.exe")
+    );
+}

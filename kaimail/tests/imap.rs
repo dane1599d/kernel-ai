@@ -105,7 +105,10 @@ fn a_credential_goes_only_over_a_protected_channel_and_never_when_login_is_disab
 #[test]
 fn authenticate_plain_rides_on_the_command_with_sasl_ir() {
     let mut c = imap(true);
-    serve(&mut c, "* OK [CAPABILITY IMAP4rev2 SASL-IR] ready\r\n");
+    serve(
+        &mut c,
+        "* OK [CAPABILITY IMAP4rev2 AUTH=PLAIN SASL-IR] ready\r\n",
+    );
     let tag = c.authenticate_plain(&Credentials::new(b"u", b"p")).unwrap();
     assert_eq!(
         sent(&mut c),
@@ -118,7 +121,7 @@ fn authenticate_plain_rides_on_the_command_with_sasl_ir() {
 #[test]
 fn authenticate_plain_answers_the_continuation_without_sasl_ir() {
     let mut c = imap(true);
-    serve(&mut c, "* OK ready\r\n");
+    serve(&mut c, "* OK [CAPABILITY IMAP4rev2 AUTH=PLAIN] ready\r\n");
     let tag = c.authenticate_plain(&Credentials::new(b"u", b"p")).unwrap();
     assert_eq!(sent(&mut c), format!("{tag} AUTHENTICATE PLAIN\r\n"));
     serve(&mut c, "+ \r\n");
@@ -496,4 +499,130 @@ fn any_split_of_a_transcript_reads_the_same() {
         got.extend(drain(&mut c));
     }
     assert_eq!(got, whole);
+}
+
+#[test]
+fn authenticate_plain_needs_what_login_needs_and_the_mechanism() {
+    for caps in [
+        "IMAP4rev2 AUTH=PLAIN SASL-IR LOGINDISABLED",
+        "IMAP4rev2 AUTH=PLAIN LOGINDISABLED",
+    ] {
+        let mut c = imap(true);
+        serve(&mut c, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+        assert_eq!(
+            c.authenticate_plain(&Credentials::new(b"u", b"p")),
+            Err(Error::InsecureChannel),
+            "{caps}"
+        );
+        assert_eq!(sent(&mut c), "");
+        assert!(c.noop().is_ok(), "nothing was left pending");
+    }
+    for caps in ["IMAP4rev2 SASL-IR", "IMAP4rev2 AUTH=XOAUTH2 SASL-IR"] {
+        let mut c = imap(true);
+        serve(&mut c, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
+        assert!(
+            matches!(
+                c.authenticate_plain(&Credentials::new(b"u", b"p")),
+                Err(Error::Unsupported(_))
+            ),
+            "{caps}"
+        );
+        assert_eq!(sent(&mut c), "");
+    }
+}
+
+#[test]
+fn a_capability_list_the_server_sent_during_login_survives_a_plain_ok() {
+    // Gmail's way: an untagged CAPABILITY, then a tagged OK with no code.
+    let mut c = imap(true);
+    serve(&mut c, "* OK [CAPABILITY IMAP4rev2 AUTH=PLAIN] ready\r\n");
+    let tag = c.login(&Credentials::new(b"u", b"p")).unwrap();
+    serve(
+        &mut c,
+        &format!("* CAPABILITY IMAP4rev2 IDLE MOVE\r\n{tag} OK logged in\r\n"),
+    );
+    assert_eq!(c.state(), State::Authenticated);
+    assert!(c.has_capability("IDLE") && c.has_capability("MOVE"));
+    // With a code, the code is the list.
+    let mut c = imap(true);
+    serve(&mut c, "* OK [CAPABILITY IMAP4rev2 AUTH=PLAIN] ready\r\n");
+    let tag = c.login(&Credentials::new(b"u", b"p")).unwrap();
+    serve(
+        &mut c,
+        &format!("{tag} OK [CAPABILITY IMAP4rev2 QUOTA] ok\r\n"),
+    );
+    assert!(c.has_capability("QUOTA") && !c.has_capability("AUTH=PLAIN"));
+    // A refused login changes nothing the server said before.
+    let mut c = imap(true);
+    serve(&mut c, "* OK [CAPABILITY IMAP4rev2 AUTH=PLAIN] ready\r\n");
+    let tag = c.login(&Credentials::new(b"u", b"p")).unwrap();
+    serve(&mut c, &format!("{tag} NO nope\r\n"));
+    assert!(c.has_capability("AUTH=PLAIN"));
+}
+
+#[test]
+fn nothing_moves_the_state_after_a_bye() {
+    let mut c = imap(true);
+    serve(&mut c, "* OK [CAPABILITY IMAP4rev2] ready\r\n");
+    let tag = c.login(&Credentials::new(b"u", b"p")).unwrap();
+    serve(&mut c, &format!("* BYE going away\r\n{tag} OK done\r\n"));
+    assert_eq!(c.state(), State::Closed);
+    assert!(c.noop().is_err());
+}
+
+#[test]
+fn non_ascii_text_needs_imap4rev2_and_utf8() {
+    let mut old = imap(true);
+    serve(&mut old, "* OK [CAPABILITY IMAP4rev1] ready\r\n");
+    assert!(matches!(
+        old.login(&Credentials::new("jörg".as_bytes(), b"p")),
+        Err(Error::Unsupported(_))
+    ));
+    assert_eq!(sent(&mut old), "");
+    let mut c = logged_in();
+    c.select("Entwürfe", false).unwrap();
+    assert!(sent(&mut c).ends_with("SELECT \"Entwürfe\"\r\n"));
+    let mut c = logged_in();
+    assert!(matches!(c.list("", "\u{0}"), Err(Error::Injection(_))));
+    let mut o = imap(true);
+    serve(&mut o, "* OK [CAPABILITY IMAP4rev1] ready\r\n");
+    let tag = o.login(&Credentials::new(b"u", b"p")).unwrap();
+    serve(&mut o, &format!("{tag} OK done\r\n"));
+    assert!(matches!(
+        o.select("Entwürfe", false),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(o.select("Drafts", false).is_ok());
+}
+
+#[test]
+fn fetch_sets_are_numbers_the_server_can_take() {
+    let mut c = logged_in();
+    let t = c.select("INBOX", true).unwrap();
+    serve(&mut c, &format!("{t} OK done\r\n"));
+    c.take_output();
+    for ok in ["1", "4294967295", "1:*", "*", "2:4,7,9:*"] {
+        c.fetch(ok, &[FetchAttr::Flags], false).unwrap();
+        let t = sent(&mut c);
+        let tag = t.split(' ').next().unwrap().to_string();
+        serve(&mut c, &format!("{tag} OK done\r\n"));
+    }
+    for bad in [
+        "4294967296",
+        "99999999999",
+        "01",
+        "1:007",
+        "0:5",
+        "-1",
+        "1:2:3",
+    ] {
+        assert!(c.fetch(bad, &[FetchAttr::Flags], false).is_err(), "{bad}");
+    }
+    let part = |n| FetchAttr::Body {
+        section: Section::Whole,
+        peek: true,
+        partial: Some((0, n)),
+    };
+    assert!(c.fetch("1", &[part(0)], false).is_err());
+    assert!(c.fetch("1", &[part(1)], false).is_ok());
 }

@@ -10,71 +10,102 @@ use crate::text::decode_words;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// The length of the first complete response in `buf`, `None` if more bytes
-/// are needed. A literal announced as `{n}` at the end of a line is `n` bytes
-/// that follow; `n` over `cfg.max_literal`, the sum over `cfg.max_response`, a
-/// line over `cfg.max_line`, or a line end that is not CRLF is refused at once.
-pub(super) fn frame(buf: &[u8], cfg: &Config) -> Result<Option<usize>, Error> {
-    let mut pos = 0;
-    let mut total = 0usize;
-    loop {
-        let Some(i) = buf[pos..].iter().position(|&c| c == b'\n') else {
-            if buf.len() - pos > cfg.max_line {
+/// Where the framer is in the bytes it was given, so that a response that
+/// arrives a byte at a time is scanned once, not once per piece.
+#[derive(Default)]
+pub(super) struct Framer {
+    /// The start of the line being read, or the end of the literal awaited.
+    pos: usize,
+    /// Bytes counted into the response so far, literals included.
+    total: usize,
+    /// No line end is before this offset.
+    scanned: usize,
+}
+
+impl Framer {
+    /// The length of the first complete response in `buf`, `None` if more
+    /// bytes are needed (call again with the same bytes and more). A literal
+    /// announced as `{n}` at the end of a line is `n` bytes that follow; `n`
+    /// over `cfg.max_literal`, the sum over `cfg.max_response`, a line over
+    /// `cfg.max_line`, a line end that is not CRLF, or a literal size that is
+    /// not plain digits is refused at once.
+    pub(super) fn frame(&mut self, buf: &[u8], cfg: &Config) -> Result<Option<usize>, Error> {
+        loop {
+            if buf.len() < self.pos {
+                return Ok(None);
+            }
+            let from = self.scanned.max(self.pos);
+            let Some(i) = buf[from..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .map(|i| i + from)
+            else {
+                self.scanned = buf.len();
+                if buf.len() - self.pos > cfg.max_line {
+                    return Err(Error::TooLarge("response line"));
+                }
+                return Ok(None);
+            };
+            let len = i - self.pos;
+            if len > cfg.max_line {
                 return Err(Error::TooLarge("response line"));
             }
-            return Ok(None);
-        };
-        if i > cfg.max_line {
-            return Err(Error::TooLarge("response line"));
-        }
-        if i == 0 || buf[pos + i - 1] != b'\r' {
-            return Err(Error::Malformed("line end is not CRLF"));
-        }
-        let line = &buf[pos..pos + i - 1];
-        let after = pos + i + 1;
-        total = total.saturating_add(i + 1);
-        match literal_size(line) {
-            Some(n) if takes_literal(line) => {
-                let n = n.ok_or(Error::TooLarge("literal"))?;
-                if n > cfg.max_literal {
-                    return Err(Error::TooLarge("literal"));
-                }
-                total = total.saturating_add(n);
-                if total > cfg.max_response {
-                    return Err(Error::TooLarge("response"));
-                }
-                if buf.len() < after + n {
-                    return Ok(None);
-                }
-                pos = after + n;
+            if len == 0 || buf[i - 1] != b'\r' {
+                return Err(Error::Malformed("line end is not CRLF"));
             }
-            _ => {
-                if total > cfg.max_response {
-                    return Err(Error::TooLarge("response"));
+            let line = &buf[self.pos..i - 1];
+            let after = i + 1;
+            self.total = self.total.saturating_add(len + 1);
+            match literal_header(line)? {
+                Some(n) if takes_literal(line) => {
+                    if n > cfg.max_literal {
+                        return Err(Error::TooLarge("literal"));
+                    }
+                    self.total = self.total.saturating_add(n);
+                    if self.total > cfg.max_response {
+                        return Err(Error::TooLarge("response"));
+                    }
+                    self.pos = after + n;
+                    self.scanned = self.pos;
                 }
-                return Ok(Some(after));
+                _ => {
+                    if self.total > cfg.max_response {
+                        return Err(Error::TooLarge("response"));
+                    }
+                    *self = Framer::default();
+                    return Ok(Some(after));
+                }
             }
         }
     }
 }
 
-/// `Some(n)` when the line ends in `{n}`; `Some(None)` when `n` does not fit.
-fn literal_size(line: &[u8]) -> Option<Option<usize>> {
-    let inner = line.strip_suffix(b"}")?;
-    let inner = inner.strip_suffix(b"+").unwrap_or(inner);
-    let digits = inner
-        .iter()
-        .rev()
-        .take_while(|c| c.is_ascii_digit())
-        .count();
-    if digits == 0 || inner.len() < digits + 1 || inner[inner.len() - digits - 1] != b'{' {
+/// The size in a literal's `{n}`, the one reading both the framer and the
+/// parser use: 1 to 12 digits and at most one `+` after them, nothing else.
+pub(super) fn literal_size(inner: &[u8]) -> Option<usize> {
+    let digits = inner.strip_suffix(b"+").unwrap_or(inner);
+    if digits.is_empty() || digits.len() > 12 || !digits.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let text = &inner[inner.len() - digits..];
-    if digits > 12 {
-        return Some(None);
+    core::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+/// `Some(n)` when `line` ends in a literal's `{n}`. A `{...}` of digits and
+/// `+` signs that is not a size (`{+5}`, `{5++}`) is an error, not text.
+fn literal_header(line: &[u8]) -> Result<Option<usize>, Error> {
+    let Some(inner) = line.strip_suffix(b"}") else {
+        return Ok(None);
+    };
+    let Some(open) = inner.iter().rposition(|&c| c == b'{') else {
+        return Ok(None);
+    };
+    let inner = &inner[open + 1..];
+    if inner.is_empty() || !inner.iter().all(|&c| c.is_ascii_digit() || c == b'+') {
+        return Ok(None);
     }
-    Some(core::str::from_utf8(text).ok()?.parse::<usize>().ok())
+    literal_size(inner)
+        .map(Some)
+        .ok_or(Error::Malformed("literal size"))
 }
 
 /// A status response or a continuation holds text, never a literal.
@@ -209,19 +240,23 @@ impl<'a> P<'a> {
             .iter()
             .position(|&c| c == b'}')
             .ok_or(Error::Malformed("literal"))?;
-        let n: usize = core::str::from_utf8(&self.b[start..start + close])
-            .ok()
-            .and_then(|t| t.trim_end_matches('+').parse().ok())
-            .ok_or(Error::Malformed("literal size"))?;
+        let n =
+            literal_size(&self.b[start..start + close]).ok_or(Error::Malformed("literal size"))?;
+        if n > self.cfg.max_literal {
+            return Err(Error::TooLarge("literal"));
+        }
         let body = start + close + 1;
         if self.b.get(body..body + 2) != Some(b"\r\n") {
             return Err(Error::Malformed("literal"));
         }
+        let end = (body + 2)
+            .checked_add(n)
+            .ok_or(Error::TooLarge("literal"))?;
         let data = self
             .b
-            .get(body + 2..body + 2 + n)
+            .get(body + 2..end)
             .ok_or(Error::Malformed("literal cut short"))?;
-        self.pos = body + 2 + n;
+        self.pos = end;
         Ok(data.to_vec())
     }
 

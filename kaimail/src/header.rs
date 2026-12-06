@@ -342,7 +342,9 @@ impl<'a> Cursor<'a> {
 /// The mailboxes of an address header (`To`, `From`, ...): `name <a@b>`, `a@b`,
 /// quoted names and local parts, comments, and groups (`list: a@b, c@d;`,
 /// whose members are returned and whose name is dropped). More than
-/// `lim.max_addresses`, a control character or a malformed address is refused.
+/// `lim.max_addresses`, a malformed address, or a control character in a local
+/// part or a domain is refused; a display name's control characters become
+/// U+FFFD (see [`crate::text::defuse`]).
 pub fn parse_address_list(s: &str, lim: &Limits) -> Result<Vec<Mailbox>, Error> {
     if s.len() > lim.max_header_bytes {
         return Err(Error::TooLarge("address header"));

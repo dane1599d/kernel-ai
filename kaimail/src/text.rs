@@ -20,7 +20,13 @@ fn sextet(c: u8) -> Option<u8> {
 /// Base64 (RFC 4648) to bytes. White space (line breaks included) is skipped,
 /// missing padding is accepted, anything else outside the alphabet is not.
 pub fn base64_decode(input: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::with_capacity(input.len() / 4 * 3 + 3);
+    base64_decode_max(input, usize::MAX)
+}
+
+/// [`base64_decode`], stopping with [`Error::TooLarge`] as soon as the output
+/// would pass `max` bytes.
+pub fn base64_decode_max(input: &[u8], max: usize) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::with_capacity((input.len() / 4 * 3 + 3).min(max.saturating_add(3)));
     let (mut acc, mut n) = (0u32, 0u8);
     let mut padding = 0usize;
     for &c in input {
@@ -40,6 +46,9 @@ pub fn base64_decode(input: &[u8]) -> Result<Vec<u8>, Error> {
         n += 1;
         if n == 4 {
             out.extend_from_slice(&[(acc >> 16) as u8, (acc >> 8) as u8, acc as u8]);
+            if out.len() > max {
+                return Err(Error::TooLarge("decoded body"));
+            }
             acc = 0;
             n = 0;
         }
@@ -52,6 +61,9 @@ pub fn base64_decode(input: &[u8]) -> Result<Vec<u8>, Error> {
     }
     if padding > 2 {
         return Err(Error::Malformed("base64 padding"));
+    }
+    if out.len() > max {
+        return Err(Error::TooLarge("decoded body"));
     }
     Ok(out)
 }
@@ -106,7 +118,14 @@ fn hex(c: u8) -> Option<u8> {
 /// Quoted-printable (RFC 2045 6.7) of a body: `=XX`, soft line breaks, and
 /// trailing white space of a line dropped. A malformed `=` stays as written.
 pub fn qp_decode(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len());
+    // The output is never longer than the input, so this cannot fail.
+    qp_decode_max(input, usize::MAX).unwrap_or_default()
+}
+
+/// [`qp_decode`], stopping with [`Error::TooLarge`] as soon as the output would
+/// pass `max` bytes.
+pub fn qp_decode_max(input: &[u8], max: usize) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::with_capacity(input.len().min(max.saturating_add(2)));
     let mut rest = input;
     while !rest.is_empty() {
         let (line, tail, had_nl) = match rest.iter().position(|&c| c == b'\n') {
@@ -128,8 +147,11 @@ pub fn qp_decode(input: &[u8]) -> Vec<u8> {
         if !soft && had_nl {
             out.extend_from_slice(b"\r\n");
         }
+        if out.len() > max {
+            return Err(Error::TooLarge("decoded body"));
+        }
     }
-    out
+    Ok(out)
 }
 
 /// The `Q` encoding of an encoded word: `_` is a space.
@@ -196,16 +218,29 @@ pub fn qp_encode(input: &[u8]) -> String {
     out
 }
 
+/// windows-1252 for 0x80..=0x9F; 0 is a byte it does not define.
 const WIN1252: [u16; 32] = [
-    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039,
-    0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
-    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+    0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039,
+    0x0152, 0, 0x017D, 0, 0, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC,
+    0x2122, 0x0161, 0x203A, 0x0153, 0, 0x017E, 0x0178,
 ];
 
+fn win1252(b: u8) -> char {
+    match b {
+        0x80..=0x9F => match WIN1252[usize::from(b - 0x80)] {
+            0 => '\u{FFFD}',
+            u => char::from_u32(u32::from(u)).unwrap_or('\u{FFFD}'),
+        },
+        _ => char::from(b),
+    }
+}
+
 /// `bytes` in the named charset as text. The charsets are US-ASCII, UTF-8,
-/// ISO-8859-1, ISO-8859-15 and windows-1252 (a few names each); another is
+/// ISO-8859-1 (read as windows-1252, which is what its label means on the
+/// web), ISO-8859-15 and windows-1252, a few names each; another is
 /// [`Error::Unsupported`], and the caller may keep the bytes. A byte that is
-/// not in the charset becomes U+FFFD.
+/// not in the charset, and every C1 control (0x80..=0x9F) of the ISO ones,
+/// becomes U+FFFD.
 pub fn decode_charset(charset: &str, bytes: &[u8]) -> Result<String, Error> {
     let name = charset.trim().to_ascii_lowercase();
     let name = name.split('*').next().unwrap_or("");
@@ -215,12 +250,13 @@ pub fn decode_charset(charset: &str, bytes: &[u8]) -> Result<String, Error> {
             .iter()
             .map(|&b| if b < 0x80 { char::from(b) } else { '\u{FFFD}' })
             .collect()),
-        "iso-8859-1" | "iso_8859-1" | "latin1" | "l1" => {
-            Ok(bytes.iter().map(|&b| char::from(b)).collect())
+        "iso-8859-1" | "iso_8859-1" | "latin1" | "l1" | "windows-1252" | "cp1252" => {
+            Ok(bytes.iter().map(|&b| win1252(b)).collect())
         }
         "iso-8859-15" | "latin-9" | "latin9" => Ok(bytes
             .iter()
             .map(|&b| match b {
+                0x80..=0x9F => '\u{FFFD}',
                 0xA4 => '\u{20AC}',
                 0xA6 => '\u{0160}',
                 0xA8 => '\u{0161}',
@@ -232,39 +268,52 @@ pub fn decode_charset(charset: &str, bytes: &[u8]) -> Result<String, Error> {
                 _ => char::from(b),
             })
             .collect()),
-        "windows-1252" | "cp1252" => Ok(bytes
-            .iter()
-            .map(|&b| match b {
-                0x80..=0x9F => {
-                    char::from_u32(u32::from(WIN1252[usize::from(b - 0x80)])).unwrap_or('\u{FFFD}')
-                }
-                _ => char::from(b),
-            })
-            .collect()),
         _ => Err(Error::Unsupported("charset")),
     }
 }
 
+/// Control characters of a header's decoded text (C0 but TAB, DEL, C1) become
+/// U+FFFD: a quoted-pair or an encoded word could carry ESC, BEL or NUL into
+/// something a program prints. Bidirectional and zero-width characters are
+/// left to the display layer to handle.
+pub fn defuse(s: &str) -> String {
+    if !s.chars().any(is_control_text) {
+        return String::from(s);
+    }
+    s.chars()
+        .map(|c| if is_control_text(c) { '\u{FFFD}' } else { c })
+        .collect()
+}
+
+fn is_control_text(c: char) -> bool {
+    c.is_control() && c != '\t'
+}
+
 /// The longest header value [`decode_words`] reads; a longer one is returned
-/// as it came.
+/// as it came (with its control characters defused).
 const MAX_WORDS_INPUT: usize = 64 * 1024;
+
+/// How far past `=?` an encoded word may run. RFC 2047 caps a word at 75
+/// characters; this is generous, and keeps a hostile value linear.
+const WORD_WINDOW: usize = 256;
 
 /// A header's text with its RFC 2047 encoded words (`=?utf-8?B?...?=`) decoded.
 /// Plain text between words stays; white space between two encoded words goes.
-/// A word that does not parse, or names an unsupported charset, stays as it was.
+/// A word that does not parse, or names an unsupported charset, stays as it
+/// was. Control characters are defused ([`defuse`]).
 pub fn decode_words(s: &str) -> String {
     if s.len() > MAX_WORDS_INPUT || !s.contains("=?") {
-        return String::from(s);
+        return defuse(s);
     }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     let mut after_word = false;
     while let Some(start) = rest.find("=?") {
         let (before, cand) = rest.split_at(start);
-        let skipped_gap = after_word && before.chars().all(|c| matches!(c, ' ' | '\t'));
         match parse_word(cand) {
             Some((text, used)) => {
-                if !(after_word && skipped_gap) {
+                let between_words = after_word && before.chars().all(|c| matches!(c, ' ' | '\t'));
+                if !between_words {
                     out.push_str(before);
                 }
                 out.push_str(&text);
@@ -280,25 +329,33 @@ pub fn decode_words(s: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    defuse(&out)
 }
 
-/// One encoded word at the start of `s`: its text and its length.
+/// One encoded word at the start of `s`: its text and its length. The charset
+/// and the encoding are read first, and only then the `?=` that ends the text
+/// (so a Q text that begins with `=XX` is not cut short), within a window.
 fn parse_word(s: &str) -> Option<(String, usize)> {
-    let body = s.strip_prefix("=?")?;
-    let end = body.find("?=")?;
-    // `?=` could close an empty text: `=?cs?B??=`.
-    let inner = &body[..end];
-    let mut it = inner.splitn(3, '?');
-    let charset = it.next()?;
-    let enc = it.next()?;
-    let text = it.next()?;
-    if charset.is_empty() || text.contains([' ', '\t', '\r', '\n']) {
+    let b = s.as_bytes();
+    let window = &b[2..b.len().min(WORD_WINDOW)];
+    let q1 = window.iter().position(|&c| c == b'?')?;
+    let charset = core::str::from_utf8(&window[..q1]).ok()?;
+    let enc = *window.get(q1 + 1)?;
+    if *window.get(q1 + 2)? != b'?' || charset.is_empty() {
+        return None;
+    }
+    let text_at = q1 + 3;
+    let end = window[text_at..].windows(2).position(|w| w == b"?=")? + text_at;
+    let text = &window[text_at..end];
+    if text
+        .iter()
+        .any(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+    {
         return None;
     }
     let raw = match enc {
-        "B" | "b" => base64_decode(text.as_bytes()).ok()?,
-        "Q" | "q" => q_decode(text.as_bytes()),
+        b'B' | b'b' => base64_decode(text).ok()?,
+        b'Q' | b'q' => q_decode(text),
         _ => return None,
     };
     let decoded = decode_charset(charset, &raw).ok()?;

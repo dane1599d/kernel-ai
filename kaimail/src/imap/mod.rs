@@ -98,6 +98,7 @@ pub struct Imap {
     cfg: Config,
     state: State,
     input: Vec<u8>,
+    framer: parse::Framer,
     out: Vec<u8>,
     events: VecDeque<Response>,
     pending: Option<Pending>,
@@ -107,6 +108,9 @@ pub struct Imap {
     /// The answer to the server's `+` of an AUTHENTICATE, when no initial
     /// response was sent with the command.
     auth_line: Option<Secret>,
+    /// The capabilities before a LOGIN or AUTHENTICATE: the server may announce
+    /// new ones with its answer, and a refused one leaves these.
+    saved_caps: Option<Vec<String>>,
     dead: bool,
     /// The server said BYE: it is closing, so an end of stream is expected.
     bye: bool,
@@ -137,6 +141,7 @@ impl Imap {
             cfg,
             state: State::Greeting,
             input: Vec::new(),
+            framer: parse::Framer::default(),
             out: Vec::new(),
             events: VecDeque::new(),
             pending: None,
@@ -144,6 +149,7 @@ impl Imap {
             caps: Vec::new(),
             idle: IdleState::No,
             auth_line: None,
+            saved_caps: None,
             dead: false,
             bye: false,
         }
@@ -201,14 +207,19 @@ impl Imap {
         self.input.clear();
         wipe(&mut self.out);
         self.auth_line = None;
+        self.saved_caps = None;
     }
 
     fn drain(&mut self) -> Result<(), Error> {
-        while let Some(n) = parse::frame(&self.input, &self.cfg)? {
-            let resp = parse::response(&self.input[..n], &self.cfg)?;
-            self.input.drain(..n);
+        // Responses are taken by advancing `start`; the bytes after them move
+        // once, at the end, not once per response.
+        let mut start = 0;
+        while let Some(n) = self.framer.frame(&self.input[start..], &self.cfg)? {
+            let resp = parse::response(&self.input[start..start + n], &self.cfg)?;
+            start += n;
             self.apply(resp)?;
         }
+        self.input.drain(..start);
         Ok(())
     }
 
@@ -252,28 +263,31 @@ impl Imap {
                 self.idle = IdleState::No;
                 self.auth_line = None;
                 let ok = *status == Status::Ok;
-                match p.kind {
-                    Kind::Login | Kind::Auth if ok => {
-                        // A new capability list is the server's to give.
-                        match code {
-                            Some(c) if c.name == "CAPABILITY" => {
-                                self.caps = c.arg.split_whitespace().map(String::from).collect();
-                            }
-                            _ => self.caps.clear(),
+                // The capabilities set aside when a credential went out: a
+                // refusal changes nothing, so they stand again.
+                if let Some(saved) = self.saved_caps.take() {
+                    if ok {
+                        if let Some(c) = code.as_ref().filter(|c| c.name == "CAPABILITY") {
+                            self.caps = c.arg.split_whitespace().map(String::from).collect();
                         }
-                        self.state = State::Authenticated;
+                    } else if self.caps.is_empty() {
+                        self.caps = saved;
                     }
-                    Kind::Select => {
-                        self.state = if ok {
-                            State::Selected
-                        } else {
-                            State::Authenticated
-                        };
+                }
+                // After a BYE nothing moves the state: the server is closing.
+                if self.state != State::Closed {
+                    match p.kind {
+                        Kind::Login | Kind::Auth if ok => self.state = State::Authenticated,
+                        Kind::Select => {
+                            self.state = if ok {
+                                State::Selected
+                            } else {
+                                State::Authenticated
+                            };
+                        }
+                        Kind::Logout => self.state = State::Closed,
+                        _ => {}
                     }
-                    Kind::Logout if self.state != State::Closed => {
-                        self.state = State::Closed;
-                    }
-                    _ => {}
                 }
             }
         }
@@ -328,8 +342,10 @@ impl Imap {
     }
 
     /// Send `tag SP rest CRLF`; `rest` was built by `cmd`, which refuses CR, LF
-    /// and NUL.
+    /// and NUL. The room is made first, so no older, smaller buffer of it is
+    /// left behind to be freed unwiped.
     fn send(&mut self, tag: &str, rest: &[u8]) {
+        self.out.reserve(tag.len() + rest.len() + 3);
         self.out.extend_from_slice(tag.as_bytes());
         self.out.push(b' ');
         self.out.extend_from_slice(rest);
@@ -337,18 +353,19 @@ impl Imap {
     }
 
     /// Build a command's arguments first, so a refused one leaves no command
-    /// pending.
+    /// pending. The buffer holds what may be a credential, and is wiped.
     fn command(
         &mut self,
         allowed: &[State],
         kind: Kind,
-        build: impl FnOnce() -> Result<Vec<u8>, Error>,
+        build: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>,
     ) -> Result<String, Error> {
-        let mut rest = build()?;
-        let r = self.begin(allowed, kind);
-        let out = r.inspect(|tag| self.send(tag, &rest));
+        let mut rest = Vec::new();
+        let r = build(&mut rest)
+            .and_then(|()| self.begin(allowed, kind))
+            .inspect(|tag| self.send(tag, &rest));
         wipe(&mut rest);
-        out
+        r
     }
 
     fn check_secure(&self) -> Result<(), Error> {
@@ -359,26 +376,53 @@ impl Imap {
         }
     }
 
+    /// May a client send a quoted string holding UTF-8? IMAP4rev2 allows it
+    /// (RFC 9051 4.3); before it, a string was ASCII, and a name in it modified
+    /// UTF-7, which this client does not read or write.
+    fn utf8(&self) -> bool {
+        self.has_capability("IMAP4REV2")
+    }
+
+    /// The capabilities are the server's to restate when a credential is
+    /// accepted; until then they are set aside, and come back if it is refused.
+    fn set_caps_aside(&mut self) {
+        self.saved_caps = Some(core::mem::take(&mut self.caps));
+    }
+
     /// `LOGIN user pass`. Refused unless the channel is protected, and when
-    /// the server lists `LOGINDISABLED`.
+    /// the server lists `LOGINDISABLED`. A non-ASCII user or password needs a
+    /// server that lists `IMAP4rev2`, and is UTF-8.
     pub fn login(&mut self, cred: &Credentials) -> Result<String, Error> {
         self.check_secure()?;
         if self.has_capability("LOGINDISABLED") {
             return Err(Error::InsecureChannel);
         }
-        self.command(&[State::NotAuthenticated], Kind::Login, || {
-            let mut v = b"LOGIN ".to_vec();
-            v.extend(cmd::quote(cred.user.expose())?);
+        let utf8 = self.utf8();
+        let tag = self.command(&[State::NotAuthenticated], Kind::Login, |v| {
+            let (user, pass) = (cred.user.expose(), cred.pass.expose());
+            v.reserve(cmd::quoted_len(user)? + cmd::quoted_len(pass)? + 7);
+            v.extend_from_slice(b"LOGIN ");
+            cmd::quote(user, utf8, v)?;
             v.push(b' ');
-            v.extend(cmd::quote(cred.pass.expose())?);
-            Ok(v)
-        })
+            cmd::quote(pass, utf8, v)
+        })?;
+        self.set_caps_aside();
+        Ok(tag)
     }
 
     /// `AUTHENTICATE PLAIN` (RFC 4616). With `SASL-IR` the credential rides on
-    /// the command; without it, it answers the server's `+`.
+    /// the command; without it, it answers the server's `+`. Refused unless
+    /// the channel is protected, when the server lists `LOGINDISABLED`, and
+    /// unless it lists `AUTH=PLAIN` (call [`Imap::capability`] first if the
+    /// greeting did not).
     pub fn authenticate_plain(&mut self, cred: &Credentials) -> Result<String, Error> {
         self.check_secure()?;
+        if self.has_capability("LOGINDISABLED") {
+            return Err(Error::InsecureChannel);
+        }
+        if !self.has_capability("AUTH=PLAIN") {
+            return Err(Error::Unsupported("the server does not offer AUTH=PLAIN"));
+        }
         let (user, pass) = (cred.user.expose(), cred.pass.expose());
         if user.contains(&0) || pass.contains(&0) {
             return Err(Error::Injection("NUL in a credential"));
@@ -391,17 +435,19 @@ impl Imap {
         let encoded = Secret::new(base64_encode(&raw).into_bytes());
         wipe(&mut raw);
         let inline = self.has_capability("SASL-IR");
-        let tag = self.command(&[State::NotAuthenticated], Kind::Auth, || {
-            let mut v = b"AUTHENTICATE PLAIN".to_vec();
+        let tag = self.command(&[State::NotAuthenticated], Kind::Auth, |v| {
+            v.reserve(19 + encoded.expose().len());
+            v.extend_from_slice(b"AUTHENTICATE PLAIN");
             if inline {
                 v.push(b' ');
                 v.extend_from_slice(encoded.expose());
             }
-            Ok(v)
+            Ok(())
         })?;
         if !inline {
             self.auth_line = Some(encoded);
         }
+        self.set_caps_aside();
         Ok(tag)
     }
 
@@ -413,7 +459,10 @@ impl Imap {
                 State::Selected,
             ],
             Kind::Other,
-            || Ok(b"CAPABILITY".to_vec()),
+            |v| {
+                v.extend_from_slice(b"CAPABILITY");
+                Ok(())
+            },
         )
     }
 
@@ -425,55 +474,45 @@ impl Imap {
                 State::Selected,
             ],
             Kind::Other,
-            || Ok(b"NOOP".to_vec()),
+            |v| {
+                v.extend_from_slice(b"NOOP");
+                Ok(())
+            },
         )
     }
 
     /// `LIST reference pattern`.
     pub fn list(&mut self, reference: &str, pattern: &str) -> Result<String, Error> {
-        self.command(
-            &[State::Authenticated, State::Selected],
-            Kind::Other,
-            || {
-                let mut v = b"LIST ".to_vec();
-                v.extend(cmd::quote(reference.as_bytes())?);
-                v.push(b' ');
-                v.extend(cmd::quote(pattern.as_bytes())?);
-                Ok(v)
-            },
-        )
+        let utf8 = self.utf8();
+        self.command(&[State::Authenticated, State::Selected], Kind::Other, |v| {
+            v.extend_from_slice(b"LIST ");
+            cmd::quote(reference.as_bytes(), utf8, v)?;
+            v.push(b' ');
+            cmd::quote(pattern.as_bytes(), utf8, v)
+        })
     }
 
     /// `SELECT mailbox`, or `EXAMINE` (read only) when `read_only`.
     pub fn select(&mut self, mailbox: &str, read_only: bool) -> Result<String, Error> {
+        let utf8 = self.utf8();
         self.command(
             &[State::Authenticated, State::Selected],
             Kind::Select,
-            || {
-                let mut v = if read_only {
-                    b"EXAMINE ".to_vec()
-                } else {
-                    b"SELECT ".to_vec()
-                };
-                v.extend(cmd::quote(mailbox.as_bytes())?);
-                Ok(v)
+            |v| {
+                v.extend_from_slice(if read_only { b"EXAMINE " } else { b"SELECT " });
+                cmd::quote(mailbox.as_bytes(), utf8, v)
             },
         )
     }
 
-    /// `FETCH set attrs`, or `UID FETCH` when `uid`. `set` is numbers, `*`,
-    /// `:` and `,` only.
+    /// `FETCH set attrs`, or `UID FETCH` when `uid`. `set` is numbers from 1 to
+    /// 2^32-1 (no leading zero) and `*`, joined by `:` and `,`.
     pub fn fetch(&mut self, set: &str, attrs: &[FetchAttr], uid: bool) -> Result<String, Error> {
-        self.command(&[State::Selected], Kind::Other, || {
-            let mut v = if uid {
-                b"UID FETCH ".to_vec()
-            } else {
-                b"FETCH ".to_vec()
-            };
-            v.extend(cmd::sequence_set(set)?);
+        self.command(&[State::Selected], Kind::Other, |v| {
+            v.extend_from_slice(if uid { b"UID FETCH " } else { b"FETCH " });
+            cmd::sequence_set(set, v)?;
             v.push(b' ');
-            v.extend(cmd::fetch_attrs(attrs)?);
-            Ok(v)
+            cmd::fetch_attrs(attrs, v)
         })
     }
 
@@ -481,8 +520,9 @@ impl Imap {
     /// [`Imap::done`]. The caller ends and restarts it well inside the
     /// server's 30-minute limit.
     pub fn idle(&mut self) -> Result<String, Error> {
-        let tag = self.command(&[State::Authenticated, State::Selected], Kind::Idle, || {
-            Ok(b"IDLE".to_vec())
+        let tag = self.command(&[State::Authenticated, State::Selected], Kind::Idle, |v| {
+            v.extend_from_slice(b"IDLE");
+            Ok(())
         })?;
         self.idle = IdleState::Sent;
         Ok(tag)
@@ -506,7 +546,10 @@ impl Imap {
                 State::Selected,
             ],
             Kind::Logout,
-            || Ok(b"LOGOUT".to_vec()),
+            |v| {
+                v.extend_from_slice(b"LOGOUT");
+                Ok(())
+            },
         )
     }
 }

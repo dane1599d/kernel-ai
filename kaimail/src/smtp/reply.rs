@@ -26,6 +26,11 @@ impl Reply {
 /// Reads replies a line at a time, under ceilings.
 pub(super) struct ReplyReader {
     buf: Vec<u8>,
+    /// The bytes before this are read; they are dropped once per call of
+    /// [`ReplyReader::compact`], not once per line.
+    start: usize,
+    /// No line end is between `start` and here.
+    scanned: usize,
     lines: Vec<String>,
     code: Option<u16>,
     bytes: usize,
@@ -37,6 +42,8 @@ impl ReplyReader {
     pub(super) fn new(max_line: usize, max_lines: usize) -> ReplyReader {
         ReplyReader {
             buf: Vec::new(),
+            start: 0,
+            scanned: 0,
             lines: Vec::new(),
             code: None,
             bytes: 0,
@@ -47,30 +54,45 @@ impl ReplyReader {
 
     /// Nothing is half read.
     pub(super) fn is_idle(&self) -> bool {
-        self.buf.is_empty() && self.lines.is_empty()
+        self.buf.len() == self.start && self.lines.is_empty()
     }
 
     pub(super) fn push(&mut self, data: &[u8]) {
         self.buf.extend_from_slice(data);
     }
 
-    /// The next complete reply, or `None` for more input.
+    /// Drop what has been read.
+    pub(super) fn compact(&mut self) {
+        self.buf.drain(..self.start);
+        self.scanned -= self.start.min(self.scanned);
+        self.start = 0;
+    }
+
+    /// The next complete reply, or `None` for more input. Each byte is looked
+    /// at once, however the input arrives.
     pub(super) fn next(&mut self) -> Result<Option<Reply>, Error> {
         loop {
-            let Some(i) = self.buf.iter().position(|&c| c == b'\n') else {
-                if self.buf.len() > self.max_line {
+            let from = self.scanned.max(self.start);
+            let Some(i) = self.buf[from..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .map(|i| i + from)
+            else {
+                self.scanned = self.buf.len();
+                if self.buf.len() - self.start > self.max_line {
                     return Err(Error::TooLarge("reply line"));
                 }
                 return Ok(None);
             };
-            if i > self.max_line {
+            if i - self.start > self.max_line {
                 return Err(Error::TooLarge("reply line"));
             }
-            if i == 0 || self.buf[i - 1] != b'\r' {
+            if i == self.start || self.buf[i - 1] != b'\r' {
                 return Err(Error::Malformed("reply line end is not CRLF"));
             }
-            let line: Vec<u8> = self.buf.drain(..=i).collect();
-            let line = &line[..line.len() - 2];
+            let line = &self.buf[self.start..i - 1];
+            self.start = i + 1;
+            self.scanned = self.start;
             if line.len() < 3
                 || !line[..3].iter().all(u8::is_ascii_digit)
                 || !(b'2'..=b'5').contains(&line[0])

@@ -28,7 +28,14 @@ fn a_huge_literal_is_refused_when_announced_not_after_buffering_it() {
         let err = c
             .feed(format!("* 1 FETCH (BODY[] {{{size}}}\r\n").as_bytes())
             .unwrap_err();
-        assert_eq!(err, Error::TooLarge("literal"), "{size}");
+        // Over the ceiling, or too many digits to be a size at all.
+        assert!(
+            matches!(
+                err,
+                Error::TooLarge("literal") | Error::Malformed("literal size")
+            ),
+            "{size}: {err:?}"
+        );
         assert_eq!(drain(&mut c).len(), 0);
         assert!(c.feed(b"x").is_err(), "the connection is dead");
     }
@@ -100,10 +107,110 @@ fn deep_nesting_is_refused_without_recursing_past_the_ceiling() {
 }
 
 #[test]
-fn a_flood_of_items_is_refused() {
-    let mut c = in_inbox();
-    let wire = format!("* FLAGS ({})\r\n", "a ".repeat(150_000));
-    assert!(matches!(c.feed(wire.as_bytes()), Err(Error::TooLarge(_))));
+fn a_flood_of_items_is_refused_at_its_own_ceiling() {
+    // Under the line and response ceilings, over the item ceiling.
+    let mut cfg = Config::new(true);
+    cfg.max_items = 100;
+    let mut c = Imap::new(cfg);
+    c.feed(b"* OK hi\r\n").unwrap();
+    assert!(
+        c.feed(format!("* FLAGS ({})\r\n", "a ".repeat(90).trim_end()).as_bytes())
+            .is_ok()
+    );
+    let wire = format!("* FLAGS ({})\r\n", "a ".repeat(150).trim_end());
+    assert!(wire.len() < 1000);
+    assert_eq!(
+        c.feed(wire.as_bytes()),
+        Err(Error::TooLarge("response items"))
+    );
+}
+
+#[test]
+fn a_literal_size_written_oddly_is_refused_by_the_framer_and_never_overflows() {
+    for size in [
+        "+18446744073709551615",
+        "+5",
+        "5++",
+        "++5",
+        "+",
+        "18446744073709551615+",
+        "0x10",
+        "-1",
+        "1 2",
+        "5+5",
+        "000000000000000005",
+    ] {
+        for wire in [
+            format!("* LIST () NIL {{{size}}}\r\nabcde\r\n"),
+            format!("* 1 FETCH (BODY[] {{{size}}}\r\nabcde)\r\n"),
+        ] {
+            let mut c = imap(true);
+            c.feed(b"* OK hi\r\n").unwrap();
+            let r = c.feed(wire.as_bytes());
+            // A size that is not plain digits is an error, or not a literal at
+            // all (a `{...}` with other characters in it is text), never a panic.
+            if size.bytes().all(|b| b.is_ascii_digit() || b == b'+') {
+                assert!(r.is_err(), "{size:?}");
+            }
+        }
+    }
+    // The exact forms: one `+` after the digits is the non-synchronizing form.
+    let mut c = imap(true);
+    c.feed(b"* OK hi\r\n* LIST () NIL {5+}\r\nabcde\r\n")
+        .unwrap();
+    assert_eq!(drain(&mut c).len(), 2);
+    // And a size the parser would read differently from the framer cannot be
+    // made: both are one function.
+    let mut c = imap(true);
+    c.feed(b"* OK hi\r\n").unwrap();
+    assert!(
+        c.feed(b"* LIST () NIL {+18446744073709551615}\r\n")
+            .is_err()
+    );
+}
+
+fn seconds(f: impl FnOnce()) -> f64 {
+    let t = std::time::Instant::now();
+    f();
+    t.elapsed().as_secs_f64()
+}
+
+/// A response of `lines` short lines, each continued by an empty literal, fed
+/// 16 bytes at a time and never finished.
+fn feed_a_long_response(lines: usize) -> f64 {
+    let mut cfg = Config::new(true);
+    cfg.max_response = 64 * 1024 * 1024;
+    let mut c = Imap::new(cfg);
+    c.feed(b"* OK hi\r\n").unwrap();
+    let mut wire = b"* 1 FETCH (".to_vec();
+    for _ in 0..lines {
+        wire.extend_from_slice(b"A {0}\r\n");
+    }
+    seconds(|| {
+        for piece in wire.chunks(16) {
+            c.feed(piece).unwrap();
+        }
+    })
+}
+
+#[test]
+fn the_work_grows_with_the_bytes_not_with_the_pieces_they_come_in() {
+    // Sixteen times the bytes: about sixteen times the work, not 256.
+    let small = feed_a_long_response(4_000).max(0.002);
+    let big = feed_a_long_response(64_000);
+    assert!(big < small * 80.0 && big < 5.0, "{small} s, then {big} s");
+}
+
+#[test]
+fn many_responses_in_one_read_are_not_a_quadratic_walk() {
+    let mut c = imap(true);
+    let mut wire = b"* OK hi\r\n".to_vec();
+    for i in 0..60_000 {
+        wire.extend_from_slice(format!("* {i} EXISTS\r\n").as_bytes());
+    }
+    let t = seconds(|| c.feed(&wire).unwrap());
+    assert_eq!(drain(&mut c).len(), 60_001);
+    assert!(t < 5.0, "{t}");
 }
 
 #[test]

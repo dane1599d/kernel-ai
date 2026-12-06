@@ -58,7 +58,11 @@ fn secret_and_credentials_print_nothing_of_the_bytes() {
 fn the_imap_client_does_not_print_a_credential_at_any_point() {
     for sasl_ir in [true, false] {
         let mut c = imap(true);
-        let caps = if sasl_ir { "SASL-IR" } else { "IMAP4rev2" };
+        let caps = if sasl_ir {
+            "IMAP4rev2 AUTH=PLAIN SASL-IR"
+        } else {
+            "IMAP4rev2 AUTH=PLAIN"
+        };
         serve(&mut c, &format!("* OK [CAPABILITY {caps}] ready\r\n"));
         clean(&format!("{c:?}"));
         let cred = Credentials::new(USER, PASS);

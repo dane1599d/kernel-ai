@@ -226,6 +226,10 @@ impl Smtp {
 
     fn drain(&mut self) -> Result<(), Error> {
         while let Some(reply) = self.reader.next()? {
+            // Once the session is over nothing more is expected, a 421 included.
+            if self.step == Step::Closed {
+                return Err(Error::Protocol("a reply after the session ended"));
+            }
             if reply.code == 421 && self.step != Step::Greeting {
                 self.step = Step::Closed;
                 self.events.push_back(Event::Closed(reply));
@@ -233,6 +237,7 @@ impl Smtp {
             }
             self.on_reply(reply)?;
         }
+        self.reader.compact();
         Ok(())
     }
 
@@ -420,6 +425,7 @@ impl Smtp {
         raw.extend_from_slice(pass);
         let mut enc = base64_encode(&raw).into_bytes();
         wipe(&mut raw);
+        self.out.reserve(enc.len() + 13);
         self.out.extend_from_slice(b"AUTH PLAIN ");
         self.out.extend_from_slice(&enc);
         self.out.extend_from_slice(b"\r\n");

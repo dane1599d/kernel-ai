@@ -8,31 +8,48 @@ use core::fmt::Write;
 
 const MAX_ARG: usize = 8192;
 
-/// A quoted string (RFC 9051 4.3): `"`, `\` escaped, and CR, LF or NUL refused,
-/// since any of them would end the line or the string and begin another
-/// command.
-pub(super) fn quote(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+/// The bytes [`quote`] writes for `bytes`, so the buffer can be made the right
+/// size at once: no smaller one is left behind holding a credential.
+pub(super) fn quoted_len(bytes: &[u8]) -> Result<usize, Error> {
     if bytes.len() > MAX_ARG {
         return Err(Error::TooLarge("command argument"));
     }
-    let mut out = Vec::with_capacity(bytes.len() + 2);
-    out.push(b'"');
-    for &c in bytes {
-        match c {
-            b'\r' | b'\n' | 0 => return Err(Error::Injection("CR, LF or NUL in a command")),
-            b'"' | b'\\' => {
-                out.push(b'\\');
-                out.push(c);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push(b'"');
-    Ok(out)
+    Ok(bytes.len() + 2 + bytes.iter().filter(|&&c| c == b'"' || c == b'\\').count())
 }
 
-/// A sequence set: numbers, `*`, `:` and `,`, in a shape that parses.
-pub(super) fn sequence_set(set: &str) -> Result<Vec<u8>, Error> {
+/// A quoted string (RFC 9051 4.3) appended to `out`: `"` and `\` escaped, and
+/// CR, LF or NUL refused, since any of them would end the line or the string
+/// and begin another command. A byte of 0x80 or more needs `utf8` (a server
+/// that speaks IMAP4rev2) and must make valid UTF-8.
+pub(super) fn quote(bytes: &[u8], utf8: bool, out: &mut Vec<u8>) -> Result<(), Error> {
+    quoted_len(bytes)?;
+    if !bytes.is_ascii() {
+        if !utf8 {
+            return Err(Error::Unsupported(
+                "non-ASCII text needs a server with IMAP4rev2",
+            ));
+        }
+        if core::str::from_utf8(bytes).is_err() {
+            return Err(Error::Malformed("text that is not UTF-8"));
+        }
+    }
+    if bytes.iter().any(|&c| matches!(c, b'\r' | b'\n' | 0)) {
+        return Err(Error::Injection("CR, LF or NUL in a command"));
+    }
+    out.push(b'"');
+    for &c in bytes {
+        if c == b'"' || c == b'\\' {
+            out.push(b'\\');
+        }
+        out.push(c);
+    }
+    out.push(b'"');
+    Ok(())
+}
+
+/// A sequence set: numbers from 1 to 2^32-1 with no leading zero, and `*`,
+/// joined by `:` and `,`.
+pub(super) fn sequence_set(set: &str, out: &mut Vec<u8>) -> Result<(), Error> {
     let ok = !set.is_empty()
         && set.len() <= 1024
         && set.split(',').all(|range| {
@@ -42,7 +59,8 @@ pub(super) fn sequence_set(set: &str) -> Result<Vec<u8>, Error> {
             ends.next().is_none() && num_or_star(a) && b.is_none_or(num_or_star)
         });
     if ok {
-        Ok(set.as_bytes().to_vec())
+        out.extend_from_slice(set.as_bytes());
+        Ok(())
     } else {
         Err(Error::Malformed("sequence set"))
     }
@@ -50,7 +68,9 @@ pub(super) fn sequence_set(set: &str) -> Result<Vec<u8>, Error> {
 
 fn num_or_star(s: &str) -> bool {
     s == "*"
-        || (!s.is_empty() && s.len() <= 10 && s.bytes().all(|c| c.is_ascii_digit()) && s != "0")
+        || (s.bytes().all(|c| c.is_ascii_digit())
+            && !s.starts_with('0')
+            && s.parse::<u32>().is_ok())
 }
 
 fn path(p: &[u32]) -> Result<String, Error> {
@@ -90,7 +110,7 @@ fn section(s: &Section) -> Result<String, Error> {
 }
 
 /// The fetch attributes: `(A B C)`.
-pub(super) fn fetch_attrs(attrs: &[FetchAttr]) -> Result<Vec<u8>, Error> {
+pub(super) fn fetch_attrs(attrs: &[FetchAttr], v: &mut Vec<u8>) -> Result<(), Error> {
     if attrs.is_empty() || attrs.len() > 32 {
         return Err(Error::Malformed("fetch attributes"));
     }
@@ -118,11 +138,15 @@ pub(super) fn fetch_attrs(attrs: &[FetchAttr]) -> Result<Vec<u8>, Error> {
                     section(s)?
                 );
                 if let Some((from, len)) = partial {
+                    if *len == 0 {
+                        return Err(Error::Malformed("a partial fetch of no bytes"));
+                    }
                     let _ = write!(out, "<{from}.{len}>");
                 }
             }
         }
     }
     out.push(')');
-    Ok(out.into_bytes())
+    v.extend_from_slice(out.as_bytes());
+    Ok(())
 }

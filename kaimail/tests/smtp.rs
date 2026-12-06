@@ -365,3 +365,49 @@ fn the_ehlo_name_cannot_carry_a_command() {
     assert!(Smtp::new(Config::new(false, "")).is_err());
     assert!(Smtp::new(Config::new(false, "[192.0.2.1]")).is_ok());
 }
+
+#[test]
+fn nothing_is_accepted_after_the_session_ended() {
+    let mut c = smtp_ready(false, &[]);
+    c.feed(b"421 4.3.2 shutting down\r\n").unwrap();
+    assert!(matches!(&smtp_events(&mut c)[0], Event::Closed(_)));
+    // Another 421 is no longer a reply anyone is owed.
+    assert!(c.feed(b"421 again\r\n").is_err());
+    let mut c = smtp_ready(false, &[]);
+    c.quit().unwrap();
+    c.feed(b"221 bye\r\n").unwrap();
+    assert!(c.feed(b"250 more\r\n").is_err());
+    // A flood of 421 lines in one read ends in an error, not in a long queue.
+    let mut c = smtp_ready(false, &[]);
+    let r = c.feed("421 x\r\n".repeat(100_000).as_bytes());
+    assert!(r.is_err());
+    assert!(smtp_events(&mut c).len() <= 1);
+}
+
+#[test]
+fn many_reply_lines_in_one_read_are_read_once() {
+    let mut c = smtp(false);
+    let mut wire = String::from("220-hello\r\n");
+    for _ in 0..100 {
+        wire.push_str("220-x\r\n");
+    }
+    wire.push_str("220 end\r\n");
+    c.feed(wire.as_bytes()).unwrap();
+    // 100 lines are within the ceiling of 128 lines; the long input is walked once.
+    let t = std::time::Instant::now();
+    let mut c = smtp_ready(false, &[]);
+    for _ in 0..20_000 {
+        c.send(&mb("a@x.test"), &[&mb("b@y.test")], b"x\r\n")
+            .unwrap();
+        smtp_sent(&mut c);
+        c.feed(b"552 no\r\n").unwrap();
+        smtp_events(&mut c);
+    }
+    assert!(t.elapsed().as_secs_f64() < 10.0);
+    // A byte at a time.
+    let mut c = smtp(false);
+    for b in b"220 hello there\r\n" {
+        c.feed(&[*b]).unwrap();
+    }
+    assert!(matches!(&smtp_events(&mut c)[0], Event::Greeted(_)));
+}

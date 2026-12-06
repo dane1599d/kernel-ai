@@ -59,22 +59,166 @@ fn a_part_bomb_is_refused() {
 }
 
 #[test]
-fn a_multipart_without_a_usable_boundary_is_refused() {
-    for ct in [
-        "multipart/mixed",
-        "multipart/mixed; boundary=",
-        "multipart/mixed; boundary=\"\"",
-        &format!("multipart/mixed; boundary={}", "x".repeat(71)),
-        "multipart/mixed; boundary=\"a\r\nb\"",
-        "multipart/mixed; boundary=\"a\u{0}b\"",
-    ] {
-        let m = format!("Content-Type: {ct}\r\n\r\n--x\r\n\r\nhi\r\n");
-        assert!(parse(m.as_bytes(), &lim()).is_err(), "{ct:?}");
+fn a_multipart_boundary_must_be_usable() {
+    // Each case has a delimiter that matches its boundary, so only the
+    // boundary's own rules can refuse it.
+    let cases: Vec<(String, String)> = vec![
+        ("multipart/mixed".into(), "x".into()),
+        ("multipart/mixed; boundary=".into(), "".into()),
+        ("multipart/mixed; boundary=\"\"".into(), "".into()),
+        (
+            format!("multipart/mixed; boundary={}", "x".repeat(71)),
+            "x".repeat(71),
+        ),
+        ("multipart/mixed; boundary=\"a b \"".into(), "a b ".into()),
+        (
+            "multipart/mixed; boundary*=utf-8''a%0D%0Ab".into(),
+            "a\r\nb".into(),
+        ),
+        (
+            "multipart/mixed; boundary*=utf-8''a%00b".into(),
+            "a\u{0}b".into(),
+        ),
+        (
+            "multipart/mixed; boundary=\"a\\\u{1}b\"".into(),
+            "a\u{1}b".into(),
+        ),
+        (
+            "multipart/mixed; boundary=\"a\u{e9}b\"".into(),
+            "a\u{e9}b".into(),
+        ),
+        ("multipart/mixed; boundary=\"a\\\"b\"".into(), "a\"b".into()),
+    ];
+    for (ct, boundary) in cases {
+        let boundary = boundary.replace(['\r', '\n'], "");
+        let m = format!("Content-Type: {ct}\r\n\r\n--{boundary}\r\n\r\nhi\r\n--{boundary}--\r\n");
+        assert_eq!(
+            parse(m.as_bytes(), &lim()).unwrap_err(),
+            Error::Malformed("multipart without a usable boundary"),
+            "{ct:?}"
+        );
     }
+    // And a good one is read, so the refusals above are the boundary's.
+    let m = "Content-Type: multipart/mixed; boundary=\"a b'()+_,-./:=?\"\r\n\r\n--a b'()+_,-./:=?\r\n\r\nhi\r\n--a b'()+_,-./:=?--\r\n";
+    assert!(parse(m.as_bytes(), &lim()).is_ok());
     let m = b"Content-Type: multipart/mixed; boundary=b\r\n\r\nno delimiter at all";
-    assert!(parse(m, &lim()).is_err());
+    assert_eq!(
+        parse(m, &lim()).unwrap_err(),
+        Error::Malformed("multipart without a delimiter")
+    );
 }
 
+#[test]
+fn the_part_ceiling_is_met_while_splitting_not_after() {
+    let mut l = lim();
+    l.max_parts = 10;
+    let mut m = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n".to_vec();
+    for _ in 0..200_000 {
+        m.extend_from_slice(b"--b\r\n");
+    }
+    // Refused without making a list of two hundred thousand parts first: the
+    // time is that of one pass.
+    let t = std::time::Instant::now();
+    assert_eq!(parse(&m, &l).unwrap_err(), Error::TooLarge("MIME parts"));
+    assert!(t.elapsed().as_secs_f64() < 2.0);
+    // Exactly at the ceiling is fine, one over is not.
+    let two = |n: usize| {
+        let mut m = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n".to_vec();
+        for _ in 0..n {
+            m.extend_from_slice(b"--b\r\n\r\nx\r\n");
+        }
+        m.extend_from_slice(b"--b--\r\n");
+        m
+    };
+    assert!(parse(&two(9), &l).is_ok());
+    assert_eq!(
+        parse(&two(10), &l).unwrap_err(),
+        Error::TooLarge("MIME parts")
+    );
+}
+
+fn seconds(f: impl FnOnce()) -> f64 {
+    let t = std::time::Instant::now();
+    f();
+    t.elapsed().as_secs_f64()
+}
+
+#[test]
+fn encoded_words_are_read_in_linear_time() {
+    let work = |n: usize| {
+        let s = "=?a".repeat(n);
+        seconds(|| {
+            for _ in 0..5 {
+                let _ = kaimail::text::decode_words(&s);
+            }
+        })
+    };
+    // 21,000 pieces is as long as a value may be (64 KiB); a tenth of that
+    // costs a tenth, not a hundredth.
+    let (small, big) = (work(2_100).max(0.001), work(21_000));
+    assert!(big < small * 40.0 && big < 3.0, "{small} s, then {big} s");
+    // Other shapes of the same: no closing, closing far off, many words.
+    for s in [
+        "=?".repeat(30_000),
+        format!("=?utf-8?Q?{}", "a".repeat(60_000)),
+        "=?utf-8?B?QQ==?=".repeat(4_000),
+        "=?a?B?".repeat(10_000),
+    ] {
+        assert!(seconds(|| drop(kaimail::text::decode_words(&s))) < 2.0);
+    }
+}
+
+#[test]
+fn a_hostile_body_does_not_allocate_past_the_ceiling_first() {
+    let mut l = lim();
+    l.max_decoded = 1000;
+    let b64 = format!(
+        "Content-Transfer-Encoding: base64\r\n\r\n{}",
+        "QUFB".repeat(5000)
+    );
+    assert!(matches!(
+        parse(b64.as_bytes(), &l).unwrap().decoded(&l),
+        Err(Error::TooLarge(_))
+    ));
+    let qp = format!(
+        "Content-Transfer-Encoding: quoted-printable\r\n\r\n{}",
+        "=41".repeat(5000)
+    );
+    assert!(matches!(
+        parse(qp.as_bytes(), &l).unwrap().decoded(&l),
+        Err(Error::TooLarge(_))
+    ));
+    let raw = format!("\r\n{}", "a".repeat(2000));
+    assert!(matches!(
+        parse(raw.as_bytes(), &l).unwrap().decoded(&l),
+        Err(Error::TooLarge(_))
+    ));
+    let ok = format!("\r\n{}", "a".repeat(1000));
+    assert_eq!(
+        parse(ok.as_bytes(), &l).unwrap().decoded(&l).unwrap().len(),
+        1000
+    );
+}
+
+#[test]
+fn a_header_line_counts_its_name_and_long_subjects_fold() {
+    let to = Mailbox::new(None, "a@b.test").unwrap();
+    // 998 octets with `Subject: ` is 1007: refused, not written.
+    let long_word = "x".repeat(998);
+    assert!(matches!(
+        draft(&long_word, "b", to.clone()).build(),
+        Err(Error::TooLarge(_))
+    ));
+    // Words fold at white space instead, and read back as they were.
+    let words = "word ".repeat(400);
+    let subject = words.trim_end();
+    let wire = draft(subject, "b", to).build().unwrap();
+    let text = String::from_utf8(wire.clone()).unwrap();
+    assert!(text.split("\r\n").all(|l| l.len() <= 998));
+    assert!(text.split("\r\n").all(|l| l.len() <= 80), "folded near 78");
+    let p = parse(&wire, &lim()).unwrap();
+    assert_eq!(p.headers.get("subject"), Some(subject));
+}
 #[test]
 fn oversize_and_malformed_headers_are_refused() {
     let long = format!("Subject: {}\r\n\r\n", "x".repeat(9000));

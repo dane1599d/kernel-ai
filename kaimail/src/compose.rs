@@ -124,19 +124,51 @@ fn normalize(s: &str) -> Result<String, Error> {
     Ok(out)
 }
 
+/// Longest line to aim for when folding at white space (RFC 5322 2.1.1).
+const FOLD_AT: usize = 78;
+
 /// `Name: value`, the value's own folds (`CRLF SP`, from encoded words and
-/// lists) kept and no other line break allowed in it.
+/// lists) kept, the rest folded at white space once a line passes 78, and no
+/// other line break allowed in it. A line is at most 998 octets, the name
+/// counted: a word that cannot be broken and does not fit is `TooLarge`.
 fn field(out: &mut String, name: &str, value: &str) -> Result<(), Error> {
-    let flat = value.replace("\r\n ", "");
-    check_value(&flat)?;
+    check_value(&value.replace("\r\n ", ""))?;
+    let mut first = true;
+    out.push_str(name);
+    out.push(':');
+    let mut col = name.len() + 1;
     for line in value.split("\r\n") {
-        if line.len() > MAX_HEADER_LINE {
-            return Err(Error::TooLarge("header line"));
+        if !first {
+            out.push_str("\r\n");
+            col = 0;
+        }
+        // The line's words; a fold goes before the white space that begins one.
+        let mut rest = if first {
+            line.trim_start_matches(' ')
+        } else {
+            line
+        };
+        if first {
+            out.push(' ');
+            col += 1;
+        }
+        first = false;
+        while !rest.is_empty() {
+            let lead = rest.chars().next().map_or(0, char::len_utf8);
+            let word_end = rest[lead..].find(' ').map_or(rest.len(), |i| i + lead);
+            let (word, tail) = rest.split_at(word_end);
+            if col + word.len() > FOLD_AT && col > 1 && word.starts_with(' ') {
+                out.push_str("\r\n");
+                col = 0;
+            }
+            out.push_str(word);
+            col += word.len();
+            if col > MAX_HEADER_LINE {
+                return Err(Error::TooLarge("header line"));
+            }
+            rest = tail;
         }
     }
-    out.push_str(name);
-    out.push_str(": ");
-    out.push_str(value);
     out.push_str("\r\n");
     Ok(())
 }
