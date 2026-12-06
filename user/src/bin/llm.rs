@@ -352,7 +352,7 @@ fn main() -> i32 {
         stale |= matches!(command, Some("remember" | "new"));
         backends.warming = local_warmable(&backends, stale, cold);
         let rest = text.split_once(' ').map_or("", |(_, rest)| rest);
-        let forgot = command == Some("new") && rest.is_empty();
+        let mut forgot = command == Some("new") && rest.is_empty();
         let mut job = None;
         let mut reply = match command {
             // A round is a job on the local engine, and on a server too, so the
@@ -407,12 +407,6 @@ fn main() -> i32 {
         if let Err(error) = sys::svc_reply(reply.as_bytes()) {
             println!("svc_reply failed: {error:?}");
         }
-        // `new` (M2): the last request's text, its State line too, goes from
-        // the buffers as well.
-        if forgot {
-            request.fill(0);
-            response.fill(0);
-        }
         if let Some((ticket, asked)) = job {
             match (&mut backends.local, &backends.server) {
                 (Some(Ok(local)), _) => run_job(local, &mut jobs, ticket, &asked, &mut request),
@@ -438,6 +432,7 @@ fn main() -> i32 {
                 }
                 None => {
                     stale = true;
+                    forgot |= text == "new";
                     if let Err(error) = handle(&mut backends, &text, &mut response) {
                         let why = script::error_line(&error, MAX_ERROR_CHARS);
                         println!("after the app round: {why}");
@@ -447,6 +442,12 @@ fn main() -> i32 {
         }
         if changed {
             backends.warming = local_warmable(&backends, stale, cold);
+        }
+        // `new` (M2), at once or after the round: the last request's text,
+        // its State line too, goes from the buffers as well.
+        if forgot {
+            request.fill(0);
+            response.fill(0);
         }
     }
 }

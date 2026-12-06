@@ -4,7 +4,9 @@
 //! time (a server's app round holds it until the server answers) is owed: it
 //! is sent again before the next `act` request, which would carry that
 //! conversation, and while llm still does not take it, that request is not
-//! sent.
+//! sent; the shell also tries it again on its idle tick. A shell that starts
+//! owes one: it holds no conversation of its own, and llm may still hold the
+//! one from before a restart, with a `new` the old shell owed.
 
 use alloc::format;
 use alloc::string::String;
@@ -17,6 +19,11 @@ pub struct ForgetOwed(Cell<bool>);
 impl ForgetOwed {
     pub const fn new() -> Self {
         Self(Cell::new(false))
+    }
+
+    /// One owed from the start: the shell's.
+    pub const fn owed() -> Self {
+        Self(Cell::new(true))
     }
 
     /// `new` was sent and `took` is llm's answer: owed until llm takes one.
@@ -64,5 +71,9 @@ mod tests {
         assert_eq!(sends.get(), 2, "taken: not sent again");
         owed.sent(&Ok(()));
         assert!(owed.settle(|| send(Err("x".to_string()))).is_ok());
+        // A shell that starts owes one, sent before anything else.
+        let start = ForgetOwed::owed();
+        assert!(start.settle(|| send(Ok(()))).is_ok());
+        assert_eq!(sends.get(), 3);
     }
 }

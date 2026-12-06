@@ -62,6 +62,17 @@ impl Turn {
     }
 }
 
+/// `turn` dropped with its text zeroed (agents M2): a turn that held a
+/// memory's words leaves none in the memory it is freed to.
+fn zeroed(turn: Turn) {
+    for text in [turn.line, turn.call, turn.result] {
+        let mut bytes = text.into_bytes();
+        bytes.fill(0);
+        // Kept from being dropped as a store to memory about to be freed.
+        core::hint::black_box(&bytes);
+    }
+}
+
 /// The turns kept, oldest first, with what each costs in tokens.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct History {
@@ -94,14 +105,7 @@ impl History {
 
     /// `new`: forget everything, each turn's text zeroed as it goes.
     pub fn clear(&mut self) {
-        for (turn, _) in self.turns.drain(..) {
-            for text in [turn.line, turn.call, turn.result] {
-                let mut bytes = text.into_bytes();
-                bytes.fill(0);
-                // Kept from being dropped as a store to memory about to be freed.
-                core::hint::black_box(&bytes);
-            }
-        }
+        self.turns.drain(..).for_each(|(turn, _)| zeroed(turn));
     }
 
     /// Keeps `turn`, which takes `cost` tokens, within `budget`: while it would
@@ -115,7 +119,7 @@ impl History {
         let mut dropped = false;
         while self.tokens() + cost > budget {
             let half = self.turns.len().div_ceil(2);
-            self.turns.drain(..half);
+            self.turns.drain(..half).for_each(|(turn, _)| zeroed(turn));
             dropped = true;
         }
         self.turns.push_back((turn, cost));

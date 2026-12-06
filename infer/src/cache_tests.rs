@@ -472,3 +472,35 @@ fn keeping_a_prefix_zeroes_everything_past_it_and_a_wipe_zeroes_all() {
     assert_eq!(engine.cached_len(), 0);
     assert!(engine.zeroed_past(0));
 }
+
+/// Agents M2: `zero_from` zeroes every position written past its start, as
+/// far as the furthest ever written (a prefill stopped partway included), and
+/// keeps those before it; zeroed, the cache counts nothing past it written.
+#[test]
+fn zeroing_from_a_position_reaches_every_one_ever_written_and_keeps_the_rest() {
+    let config = Config::from_gguf(
+        gguf::Gguf::parse(&fixture::build(&Spec::tiny()))
+            .unwrap()
+            .header(),
+    )
+    .unwrap();
+    let mut kv = KvCache::new(&config, 16).unwrap();
+    let layers = config.n_layer;
+    // Positions 0 to 3 counted, and 11 written but never counted.
+    for pos in [0, 1, 2, 3, 11] {
+        for layer in 0..layers {
+            let (k, v) = kv.slot_mut(layer, pos);
+            k.fill(1);
+            v.fill(2);
+        }
+    }
+    kv.advance(4);
+    assert!(!kv.zero_past(4));
+    kv.zero_from(2);
+    assert!(kv.zero_past(2));
+    assert_eq!(kv.len(), 2);
+    let (k, v) = kv.positions(0, 2);
+    assert!(k.iter().all(|&x| x == 1) && v.iter().all(|&x| x == 2));
+    kv.zero_from(0);
+    assert!(kv.zero_past(0));
+}

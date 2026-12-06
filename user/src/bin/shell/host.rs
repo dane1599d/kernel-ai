@@ -311,7 +311,7 @@ impl Host for System {
 
     /// `new`, owed to llm until it takes one (`shellcore::forgetowed`).
     fn forget(&self) -> Result<(), String> {
-        let took = self.send_new();
+        let took = self.send_new(MEMORY_CALL_MS);
         self.forget_owed.sent(&took);
         took
     }
