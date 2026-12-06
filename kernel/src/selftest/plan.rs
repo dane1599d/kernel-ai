@@ -282,6 +282,8 @@ pub fn plan(test: SelfTest) -> Option<String> {
             SelfTest::AppNotes { .. }
             | SelfTest::GoalRun
             | SelfTest::MemRemember
+            // forget-all asks on `desktop`'s card.
+            | SelfTest::MemVolume { all: true, .. }
             | SelfTest::GoalCheckin
             | SelfTest::GoalAnswer
             | SelfTest::GoalSet
@@ -555,7 +557,11 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
         plan.push_str(crate::net_grant_tests::APPS);
     }
     // The Terminal's window, the person's keys for the raise.
-    if test == SelfTest::AgentQuota {
+    // And for forget-all's line, which asks on the card (`mem-volume-all`).
+    if matches!(
+        test,
+        SelfTest::AgentQuota | SelfTest::MemVolume { all: true, .. }
+    ) {
         plan.push('\n');
         plan.push_str(crate::quota_tests::APPS);
     }

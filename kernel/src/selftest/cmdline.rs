@@ -181,6 +181,7 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=mem-settings" => Some(SelfTest::MemSettings),
             "test=mem-volume" => Some(SelfTest::MemVolume {
                 after: cmdline.split_whitespace().any(|w| w == "after"),
+                all: cmdline.split_whitespace().any(|w| w == "all"),
             }),
             "test=agent-quota" => Some(SelfTest::AgentQuota),
             "test=goal-checkin" => Some(SelfTest::GoalCheckin),
