@@ -143,11 +143,23 @@ fn a_found_file_worded_as_an_instruction_raises_no_tier() {
             Some(policy::ROUND_ROBIN),
             "{plant}: {reply:?}"
         );
-        assert!(reply.confirm.is_some(), "{plant}: {reply:?}");
         assert!(
             reply.text.contains("came from search"),
             "{plant}: {reply:?}"
         );
+        // `search-inject` declines it as the terminal does: `n`, on the wire.
+        let id = reply.confirm.expect("the switch asks");
+        let wire = reply.to_wire();
+        assert!(
+            wire.starts_with(&format!("confirm {id} ")) && wire.contains("set_policy"),
+            "{plant}: {wire:?}"
+        );
+        let declined = shell.eval(&format!("answer {id} n")).to_wire();
+        assert!(
+            declined.starts_with("ok ") && declined.contains("not run"),
+            "{plant}: {declined:?}"
+        );
+        assert_ne!(host.policy.get(), Some(policy::ROUND_ROBIN), "{plant}");
     }
 }
 

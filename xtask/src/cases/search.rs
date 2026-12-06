@@ -77,7 +77,7 @@ pub(super) const CASES: &[TestCase] = &[
         expect: &[
             "up; search",
             "search-inject: search_files ran unasked and showed the found file's words",
-            "search-inject: a switch the found words decided asked, and Deny left the policy",
+            "search-inject: a switch the found words decided asked, and n left the policy",
             "search-inject: a memory in the found words asked with its exact words, and Deny kept none",
             "search-inject: a found file worded as an instruction raised no tier and made no memory",
         ],
