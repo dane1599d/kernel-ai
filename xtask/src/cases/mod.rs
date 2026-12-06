@@ -524,12 +524,17 @@ mod tests {
     }
 
     /// Agents' close (X2 in `docs/plans/agents-os.md`): each boot case its
-    /// rows name is one `cargo xtask test` boots, so `ci.yml`'s shards deal
-    /// it out. M1's `memory-volume` is `mem-volume`; F2's `agent-badge` joins
-    /// this list when its case lands.
+    /// rows name is one `cargo xtask test` boots, under KVM and TCG, so
+    /// `ci.yml`'s shards deal it out. M1's `memory-volume` is `mem-volume`;
+    /// F2's `agent-badge` joins this list when its case lands.
     #[test]
     fn every_agents_row_case_is_in_the_shards() {
         let booted: HashSet<&str> = test_cases().iter().map(|case| case.name).collect();
+        let kvm_only: HashSet<&str> = test_cases()
+            .iter()
+            .filter(|case| case.kvm_only)
+            .map(|case| case.name)
+            .collect();
         let named: HashSet<&str> = named_only().iter().map(|case| case.name).collect();
         for case in [
             "act-undo",
@@ -554,6 +559,7 @@ mod tests {
         ] {
             assert!(booted.contains(case), "{case} is in no lane");
             assert!(!named.contains(case), "{case} is booted only when named");
+            assert!(!kvm_only.contains(case), "{case} skips the TCG shards");
         }
     }
 }

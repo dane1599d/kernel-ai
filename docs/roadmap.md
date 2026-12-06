@@ -214,7 +214,7 @@ The P4 plan's sections 3.5 and 11 have the v0.1 checklist and each case.
 
 The P5 plan's section 11 has each case.
 
-**Agents status (2026-12-06):** **every OS row but two is merged** ([`docs/plans/agents-os.md`](plans/agents-os.md), its status table has each row's PRs). Each boot case the rows name is in `ci.yml`'s shards under KVM and TCG with the mock model.
+**Agents status (2026-12-06):** **every OS row but S2, M2 and X2 is merged** ([`docs/plans/agents-os.md`](plans/agents-os.md), its status table has each row's PRs). Each boot case the rows name is in `ci.yml`'s shards under KVM and TCG with the mock model.
 - **Merged:**
   - the badge, the scheduler in `llm`, the KV pool and its spill, quotas (F1-F5: #1025, #982, #1824, #1833, #1864);
   - memory's volume and Settings (M1, M3: #1965, #1843);
