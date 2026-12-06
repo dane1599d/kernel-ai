@@ -402,9 +402,11 @@ pub fn latency_agent_max(cmdline: &str) -> Option<u32> {
 /// The test words a boot's command line hands `llm`, as `llm.<name>=<n>`:
 /// `cold_ms` (`desk-warming`: llm says it is not warm for that long),
 /// `agent_quantum_ms` (`agent-preempt`: each token of an agent's answer waits that
-/// long) and `agent_pool_mib` (`agent-spill`: the RAM pool for agents' answers
-/// that give way, 0 to send them to the spill region).
-pub const LLM_TEST_WORDS: [&str; 3] = ["cold_ms", "agent_quantum_ms", "agent_pool_mib"];
+/// long), `agent_pool_mib` (`agent-spill`: the RAM pool for agents' answers
+/// that give way, 0 to send them to the spill region) and `hold_log` (`latency`:
+/// 1 logs each call that follows the person's answer with its gap, for S13-1's
+/// hold).
+pub const LLM_TEST_WORDS: [&str; 4] = ["cold_ms", "agent_quantum_ms", "agent_pool_mib", "hold_log"];
 
 /// What `llm` is given of `cmdline`'s [`LLM_TEST_WORDS`], each name and its
 /// milliseconds: none unless `test_boot`, so a person's boot command line can
@@ -432,18 +434,19 @@ pub fn llm_test_words(cmdline: &str, test_boot: bool) -> Vec<(&'static str, u64)
 mod tests {
     #[test]
     fn llm_test_words_are_a_test_boots_alone() {
-        let line =
-            "test=agent-spill llm.agent_quantum_ms=1000 llm.cold_ms=20000 llm.agent_pool_mib=0";
+        let line = "test=agent-spill llm.agent_quantum_ms=1000 llm.cold_ms=20000 llm.agent_pool_mib=0 llm.hold_log=1";
         assert_eq!(
             super::llm_test_words(line, true),
             [
                 ("cold_ms", 20_000),
                 ("agent_quantum_ms", 1_000),
-                ("agent_pool_mib", 0)
+                ("agent_pool_mib", 0),
+                ("hold_log", 1)
             ]
         );
         // A person's boot: the same words do nothing.
-        let plain = "llm.agent_quantum_ms=1000 llm.cold_ms=20000 llm.agent_pool_mib=0";
+        let plain =
+            "llm.agent_quantum_ms=1000 llm.cold_ms=20000 llm.agent_pool_mib=0 llm.hold_log=1";
         assert!(super::llm_test_words(plain, false).is_empty());
         for odd in [
             "llm.agent_quantum_ms=",

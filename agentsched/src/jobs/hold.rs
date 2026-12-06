@@ -5,8 +5,18 @@
 //! The rule is here, not in llm, so the host tests below can run it on a clock
 //! of their own and show what the hold costs agents between typed requests.
 
-/// The hold after the person's last request or answer, in ns of llm's clock.
-pub const HOLD_NS: u64 = 1_000_000_000;
+/// The hold after the person's last request or answer, in ns of llm's clock:
+/// just above the longest gap the shell's follow-ups were measured at. In
+/// #1982's boots (run 47632220422, three KVM shards, `hold:` lines), every
+/// `script` stage came within 3 ms of the answer, `remember` within 129 ms
+/// (22 ms at the 90th percentile), and an `act` that chains a step within
+/// 283 ms. Every later call came from 330 ms on: a test's next line,
+/// typed or sent at about 1 s, or a `remember` after an action that took
+/// 1.5 to 2 s, which the 1 s hold this replaces missed too.
+pub const HOLD_NS: u64 = 300_000_000;
+/// The hold before it was measured (S13-1's run): what [`HOLD_NS`] saves.
+#[cfg(test)]
+const FLAT_HOLD_NS: u64 = 1_000_000_000;
 
 /// Whether an agent's job may run at `now_ns`, the person's last request
 /// having come or been answered at `person_ns`, with `hold_ns` of hold.
@@ -16,7 +26,7 @@ pub fn may_run(now_ns: u64, person_ns: u64, hold_ns: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{HOLD_NS, may_run};
+    use super::{FLAT_HOLD_NS, HOLD_NS, may_run};
 
     const MS: u64 = 1_000_000;
 
@@ -62,22 +72,35 @@ mod tests {
         // A follow-up 120 ms after the answer, then none: within every hold
         // here, so none waits; agents lose the hold, counted from it.
         let follow_ups = [120 * MS];
-        for hold in [250 * MS, HOLD_NS] {
+        for hold in [250 * MS, HOLD_NS, FLAT_HOLD_NS] {
             for w in WINDOWS_MS {
                 let (ran, waited) = window(w * MS, &follow_ups, hold);
                 assert!(!waited, "hold {hold}, window {w} ms");
                 assert_eq!(ran, w * MS - 120 * MS - hold, "hold {hold}, window {w} ms");
             }
         }
-        // Over S13-1's four windows a 250 ms hold leaves agents 3 s more than
-        // 1 s does: about 20% more of the 15.5 s typed.
+        // Over S13-1's four windows the measured hold leaves agents 2.8 s
+        // more than the flat 1 s did: about 18% more of the 15.5 s typed.
         let total = |hold| -> u64 {
             WINDOWS_MS
                 .iter()
                 .map(|&w| window(w * MS, &follow_ups, hold).0)
                 .sum()
         };
-        assert_eq!(total(250 * MS) - total(1_000 * MS), 3_000 * MS);
+        assert_eq!(total(HOLD_NS) - total(FLAT_HOLD_NS), 2_800 * MS);
+    }
+
+    #[test]
+    fn the_measured_hold_covers_every_follow_up_measured() {
+        // The longest of each kind in #1982's boots, each the only follow-up
+        // of its window: none waits for an agent.
+        for gap in [3, 22, 129, 283] {
+            let (_, waited) = window(3_400 * MS, &[gap * MS], HOLD_NS);
+            assert!(!waited, "a follow-up {gap} ms after the answer");
+        }
+        // A stage, then its `remember`, each restarting the hold.
+        let (_, waited) = window(3_400 * MS, &[3 * MS, 129 * MS], HOLD_NS);
+        assert!(!waited);
     }
 
     #[test]

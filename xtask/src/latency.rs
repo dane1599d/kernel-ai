@@ -56,7 +56,8 @@ fn memory_mib(model_mib: u64, asked: Option<u64>) -> u64 {
 
 /// The kernel's command line, and the line that says the agents run, for
 /// `agents` background agents (0 is S02-2's baseline), each answer at most
-/// `max` tokens if named.
+/// `max` tokens if named. Either way llm logs the gap from each answer to the
+/// shell's next call (`llm.hold_log=1`), in the log alone.
 fn latency_case(
     agents: &str,
     max: Option<&str>,
@@ -77,9 +78,9 @@ fn latency_case(
         ));
     }
     if n == 0 {
-        return Ok(("test=latency", &["latency: done"]));
+        return Ok(("test=latency llm.hold_log=1", &["latency: done"]));
     }
-    let cmdline = format!("test=latency latency.agents={n}{max}").leak();
+    let cmdline = format!("test=latency latency.agents={n}{max} llm.hold_log=1").leak();
     let decoding = format!("latency: {n} agents decoding while the requests are typed").leak();
     Ok((cmdline, vec![&*decoding, "latency: done"].leak()))
 }
@@ -199,9 +200,16 @@ mod tests {
 
     #[test]
     fn agents_go_on_the_command_line_and_are_at_most_two() {
-        assert_eq!(latency_case("0", None).unwrap().0, "test=latency");
+        assert_eq!(
+            latency_case("0", None).unwrap().0,
+            "test=latency llm.hold_log=1"
+        );
         let (cmdline, expect) = latency_case("2", None).unwrap();
-        assert_eq!(cmdline, "test=latency latency.agents=2");
+        assert_eq!(cmdline, "test=latency latency.agents=2 llm.hold_log=1");
+        assert_eq!(
+            kabi::model::llm_test_words(cmdline, true),
+            [("hold_log", 1)]
+        );
         assert_eq!(kabi::model::latency_agents(cmdline), 2);
         assert_eq!(kabi::model::latency_agent_max(cmdline), None);
         assert!(expect[0].contains("2 agents decoding"));
@@ -214,7 +222,7 @@ mod tests {
         let (cmdline, _) = latency_case("2", Some("32")).unwrap();
         assert_eq!(
             cmdline,
-            "test=latency latency.agents=2 latency.agent_max=32"
+            "test=latency latency.agents=2 latency.agent_max=32 llm.hold_log=1"
         );
         assert_eq!(kabi::model::latency_agents(cmdline), 2);
         assert_eq!(kabi::model::latency_agent_max(cmdline), Some(32));

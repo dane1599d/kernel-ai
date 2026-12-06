@@ -219,6 +219,7 @@ fn main() -> i32 {
         partways: Default::default(),
         quantum_ms: arg(&args, "agent_quantum_ms").map_or(0, |ms| ms.parse().unwrap_or(0)),
     };
+    agent::log_holds(arg(&args, "hold_log").is_some_and(|on| on == "1"));
     let mib = |name| arg(&args, name).and_then(|mib| mib.parse().ok());
     kept::set_up(
         &mut backends,

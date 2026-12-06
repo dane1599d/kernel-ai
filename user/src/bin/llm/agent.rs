@@ -100,6 +100,14 @@ static PERSON_NS: AtomicU64 = AtomicU64::new(0);
 static ANSWERED_NS: AtomicU64 = AtomicU64::new(0);
 /// Whether the request being served is the person's.
 static SERVING: AtomicBool = AtomicBool::new(false);
+/// Whether [`person_came`] logs follow-ups' gaps: a test boot's `hold_log=1`
+/// (`xtask latency`), never a person's boot.
+static HOLD_LOG: AtomicBool = AtomicBool::new(false);
+
+/// Turns [`person_came`]'s gap lines on, from llm's arguments.
+pub(super) fn log_holds(on: bool) {
+    HOLD_LOG.store(on, Ordering::Relaxed);
+}
 /// The longest gap [`person_came`] logs: past it, the call is the person's
 /// next request, typed, not the shell following up on the last one.
 const FOLLOW_UP_LOG_NS: u64 = 3_000_000_000;
@@ -124,18 +132,19 @@ const COMMANDS: [&str; 14] = [
 
 /// A request that is not an agent's came: agents' jobs hold off for
 /// [`jobs::hold::HOLD_NS`]. `warm`, `health` and `status` (the panel's, Monitor's and `maint`'s polls) do not count.
-/// One that comes within [`FOLLOW_UP_LOG_NS`] of the person's last answer is
-/// logged with the gap, so a run shows how long the hold must be.
+/// With [`HOLD_LOG`] on, one that comes within [`FOLLOW_UP_LOG_NS`] of the
+/// person's last answer is logged with the gap, so a run shows how long the
+/// hold must be: in the log only (serial and `:log`), never on the screen.
 pub(super) fn person_came(command: Option<&str>) {
     if !matches!(command, Some("warm" | "health" | "status")) {
         let now = sys::time_ns();
         let answered = ANSWERED_NS.load(Ordering::Relaxed);
         let gap = now.saturating_sub(answered);
-        if answered != 0 && gap < FOLLOW_UP_LOG_NS {
+        if HOLD_LOG.load(Ordering::Relaxed) && answered != 0 && gap < FOLLOW_UP_LOG_NS {
             let name = command
                 .filter(|c| COMMANDS.contains(c))
                 .unwrap_or("another call");
-            println!(
+            user::logln!(
                 "hold: {name} came {} ms after the person's last answer",
                 gap / 1_000_000
             );
