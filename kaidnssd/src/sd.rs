@@ -7,7 +7,6 @@ use crate::msg::{A, AAAA, IN, Message, PTR, QR, Question, RData, Record, SRV, TX
 use crate::name::Name;
 use crate::{Error, Limits};
 use alloc::collections::BTreeSet;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::net::IpAddr;
 
@@ -68,14 +67,28 @@ pub struct Browser {
     base: Name,
     cache: Cache,
     lim: Limits,
-    next_at: u64,
-    interval: u64,
-    last_query: u64,
+    /// The PTR question's own schedule: 1 s, 2 s, 4 s and so on up to an hour
+    /// (RFC 6762 5.2), never started over.
+    ptr_at: u64,
+    ptr_int: u64,
+    /// The schedule of the questions about what is missing (SRV, TXT, addresses):
+    /// it starts over when something becomes missing after nothing was, and backs
+    /// off to a minute.
+    miss_at: u64,
+    miss_int: u64,
+    /// Nothing was missing when last looked.
+    complete: bool,
+    rot: usize,
+    last_query: Option<u64>,
     refused: u64,
+    skipped: u64,
     work: u64,
 }
 
 const MAX_INTERVAL: u64 = 3_600_000;
+const MAX_MISS_INTERVAL: u64 = 60_000;
+/// Questions about what is missing in one round; the rest wait for the next.
+const MISSING_PER_ROUND: usize = 128;
 
 impl Browser {
     pub fn new(service: &Name, lim: Limits) -> Result<Browser, Error> {
@@ -98,10 +111,15 @@ impl Browser {
             base,
             cache: Cache::new(lim),
             lim,
-            next_at: 0,
-            interval: 1000,
-            last_query: 0,
+            ptr_at: 0,
+            ptr_int: 1000,
+            miss_at: 0,
+            miss_int: 1000,
+            complete: true,
+            rot: 0,
+            last_query: None,
             refused: 0,
+            skipped: 0,
             work: 0,
         })
     }
@@ -113,6 +131,12 @@ impl Browser {
     /// Records dropped because a cap was full.
     pub fn refused(&self) -> u64 {
         self.refused
+    }
+
+    /// Questions left out of queries because they cannot fit a packet even alone
+    /// (a question is at most 259 bytes, so `max_packet` of 271 or more has none).
+    pub fn skipped(&self) -> u64 {
+        self.skipped
     }
 
     /// Records looked at and set entries built by [`Browser::handle`] so far (the
@@ -146,12 +170,6 @@ impl Browser {
         v
     }
 
-    /// Whether there is room for `r` among the records of its name and type.
-    fn room(&self, now: u64, r: &Record) -> bool {
-        let held = self.cache.get(now, &r.name, r.data.rtype());
-        held.len() < self.lim.max_rr_per_name || held.iter().any(|(h, _)| h.data.same(&r.data))
-    }
-
     /// Take in a packet from the network (its source is the caller's to check:
     /// port 5353 and on-link). A query, or a response with an error, is ignored
     /// before it is read. In a response only what answers this browser is kept,
@@ -170,14 +188,14 @@ impl Browser {
             }
         }
         let msg = Message::parse(pkt, &self.lim)?;
-        self.cache.expire(now);
+        self.work += self.cache.expire(now) as u64;
         let recs = || {
             msg.answers
                 .iter()
                 .chain(&msg.additional)
                 .filter(|r| r.class == IN)
         };
-        let (mut taken, mut err, mut fresh) = (0, None, false);
+        let (mut taken, mut err, mut stored) = (0, None, false);
         let mut refuse = |this: &mut Browser, e: Error| {
             this.refused += 1;
             err.get_or_insert(e);
@@ -210,7 +228,7 @@ impl Browser {
             };
             match done {
                 Ok(Insert::Stored) => {
-                    (taken, fresh) = (taken + 1, true);
+                    (taken, stored) = (taken + 1, true);
                     insts.insert(c);
                 }
                 Ok(_) => taken += 1,
@@ -225,14 +243,10 @@ impl Browser {
             if !insts.contains(&r.name.canon()) {
                 continue;
             }
-            if !self.room(now, r) {
-                refuse(self, Error::CacheFull);
-                continue;
-            }
-            match self.cache.insert(now, r) {
+            match self.cache.insert_capped(now, r, self.lim.max_rr_per_name) {
                 Ok(i) => {
                     taken += 1;
-                    fresh |= i == Insert::Stored && r.data.rtype() == SRV;
+                    stored |= i == Insert::Stored;
                 }
                 Err(e) => refuse(self, e),
             }
@@ -247,20 +261,17 @@ impl Browser {
             if !matches!(r.data, RData::A(_) | RData::Aaaa(_)) || !hosts.contains(&r.name.canon()) {
                 continue;
             }
-            if !self.room(now, r) {
-                refuse(self, Error::CacheFull);
-                continue;
-            }
-            match self.cache.insert(now, r) {
+            match self.cache.insert_capped(now, r, self.lim.max_rr_per_name) {
                 Ok(_) => taken += 1,
                 Err(e) => refuse(self, e),
             }
         }
-        if fresh {
-            // Something new to ask about: start the backoff over, though no
-            // sooner than a second after the last query (RFC 6762 5.2).
-            self.interval = 1000;
-            self.next_at = self.next_at.min(self.last_query.saturating_add(1000));
+        // Something is missing that was not: ask about it soon, though no sooner than a
+        // second after the last query (RFC 6762 5.2), and then back off again.
+        if self.complete && stored && !self.missing(now).is_empty() {
+            self.complete = false;
+            self.miss_int = 1000;
+            self.miss_at = self.last_query.map_or(now, |l| l.saturating_add(1000));
         }
         err.map_or(Ok(taken), Err)
     }
@@ -326,52 +337,98 @@ impl Browser {
             .collect()
     }
 
-    /// When to call [`Browser::queries`] next (1 s after the last, then 2 s, 4 s and
-    /// so on up to an hour, RFC 6762 5.2; sooner, but not within a second of the
-    /// last, when a new instance or SRV has come in).
-    pub fn next_query_at(&self) -> u64 {
-        self.next_at
-    }
-
-    /// The query packets to send now: the PTR question, then the SRV and TXT
-    /// questions of instances missing them and the address questions of hosts
-    /// missing them, each with the known answers held (more than half their TTL
-    /// left). `unicast` sets the QU bit on the PTR question. Questions fill a
-    /// packet and the rest go in the next; one that cannot fit a packet alone is
-    /// left out. The schedule always moves on.
-    pub fn queries(&mut self, now: u64, unicast: bool) -> Vec<Vec<u8>> {
-        let q = |name: &Name, qtype, unicast| Question {
+    /// The questions about what is missing: the SRV and TXT of an instance without
+    /// them, the A and AAAA of a host without them.
+    fn missing(&self, now: u64) -> Vec<Question> {
+        let q = |name: &Name, qtype| Question {
             name: name.clone(),
             qtype,
             class: IN,
-            unicast,
+            unicast: false,
         };
-        let mut qs = vec![q(&self.service, PTR, unicast)];
+        let mut qs = Vec::new();
         for inst in self.ptr_targets(now) {
             let srv = self.srv_targets(now, inst);
             if srv.is_empty() {
-                qs.push(q(inst, SRV, false));
+                qs.push(q(inst, SRV));
             }
             if self.cache.get(now, inst, TXT).is_empty() {
-                qs.push(q(inst, TXT, false));
+                qs.push(q(inst, TXT));
             }
             for (host, _) in srv {
                 for t in [A, AAAA] {
                     if self.cache.get(now, host, t).is_empty() {
-                        qs.push(q(host, t, false));
+                        qs.push(q(host, t));
                     }
                 }
             }
+        }
+        qs
+    }
+
+    /// When to call [`Browser::queries`] next: when the PTR question is due (1 s
+    /// after the first, then 2 s, 4 s and so on up to an hour, RFC 6762 5.2), or
+    /// when the questions about what is missing are due, or, with nothing missing,
+    /// when the first entry held expires (it will be missing then). Not done: the
+    /// re-queries at 80% of a TTL, so an entry is asked about only once it is gone.
+    pub fn next_query_at(&self, now: u64) -> u64 {
+        if !self.missing(now).is_empty() {
+            return self.ptr_at.min(self.miss_at);
+        }
+        self.cache
+            .next_expiry()
+            .map_or(self.ptr_at, |e| e.min(self.ptr_at))
+    }
+
+    /// The query packets to send now, if anything is due (none if nothing is):
+    /// the PTR question when its schedule says, and the questions about what is
+    /// missing when theirs does (at most 128 a round, the rest in the rounds
+    /// after), each with the known answers held (more than half their TTL left).
+    /// `unicast` sets the QU bit on the PTR question. Questions fill a packet and
+    /// the rest go in the next; one that cannot fit a packet alone is left out and
+    /// counted in [`Browser::skipped`].
+    pub fn queries(&mut self, now: u64, unicast: bool) -> Vec<Vec<u8>> {
+        let missing = self.missing(now);
+        if self.complete && !missing.is_empty() {
+            (self.miss_int, self.miss_at) = (1000, now);
+        }
+        self.complete = missing.is_empty();
+        let mut qs = Vec::new();
+        if now >= self.ptr_at {
+            qs.push(Question {
+                name: self.service.clone(),
+                qtype: PTR,
+                class: IN,
+                unicast,
+            });
+            self.ptr_at = now.saturating_add(self.ptr_int);
+            self.ptr_int = (self.ptr_int * 2).min(MAX_INTERVAL);
+        }
+        if !missing.is_empty() && now >= self.miss_at {
+            let n = missing.len();
+            let start = self.rot % n;
+            qs.extend(
+                missing
+                    .into_iter()
+                    .cycle()
+                    .skip(start)
+                    .take(n.min(MISSING_PER_ROUND)),
+            );
+            self.rot = self.rot.wrapping_add(MISSING_PER_ROUND);
+            self.miss_at = now.saturating_add(self.miss_int);
+            self.miss_int = (self.miss_int * 2).min(MAX_MISS_INTERVAL);
+        }
+        if qs.is_empty() {
+            return Vec::new();
         }
         let known: Vec<Record> = qs
             .iter()
             .flat_map(|q| self.cache.known_answers(now, q))
             .collect();
-        let out = query_packets(&qs, &known, self.lim.max_packet).packets;
-        self.last_query = now;
-        self.next_at = now.saturating_add(self.interval);
-        self.interval = (self.interval * 2).min(MAX_INTERVAL);
-        out
+        let out = query_packets(&qs, &known, self.lim.max_packet);
+        self.skipped += out.skipped as u64;
+        self.last_query = Some(now);
+        out.packets
     }
 
     /// Drop expired entries; how many went.

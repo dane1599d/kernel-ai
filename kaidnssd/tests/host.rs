@@ -151,7 +151,7 @@ fn the_browser_asks_for_what_it_is_missing() {
             .collect()
     };
     assert_eq!(ask(&mut b, 0), [(12, SVC.to_string())]);
-    assert_eq!(b.next_query_at(), 1000);
+    assert_eq!(b.next_query_at(0), 1000);
     // A PTR alone: now SRV and TXT for the instance.
     b.handle(10, &response(vec![ptr(SVC, INST, 4500)], vec![]))
         .unwrap();
@@ -161,8 +161,9 @@ fn the_browser_asks_for_what_it_is_missing() {
         got,
         [(12, SVC.into()), (33, INST.into()), (16, INST.into())]
     );
-    // (The PTR that arrived at 10 started the backoff over.)
-    assert_eq!(b.next_query_at(), 2000);
+    // The PTR question backs off on its own (next at 3000); the missing ones restarted
+    // when the PTR came in and are next at 2000.
+    assert_eq!(b.next_query_at(1000), 2000);
     // With the SRV: the host's addresses.
     b.handle(
         1100,
@@ -184,10 +185,13 @@ fn the_browser_asks_for_what_it_is_missing() {
             (28, "printer.local".into())
         ]
     );
-    assert_eq!(b.next_query_at(), 4000);
-    // With everything: the PTR again, and it lists the PTR it holds.
+    assert_eq!(b.next_query_at(3000), 5000);
+    // With everything: only the PTR question is left, on its schedule, and it
+    // lists the PTR it holds.
     b.handle(3100, &printer_reply()).unwrap();
-    let ps = b.queries(3200, true);
+    assert_eq!(b.next_query_at(3100), 7000);
+    assert!(b.queries(3200, true).is_empty());
+    let ps = b.queries(7000, true);
     let m = Message::parse(&ps[0], &Limits::default()).unwrap();
     assert_eq!(m.questions.len(), 1);
     assert!(m.questions[0].unicast);
@@ -411,21 +415,65 @@ fn an_srv_target_may_be_a_pointer_and_the_two_empty_txt_forms_are_one() {
 }
 
 #[test]
-fn a_new_instance_restarts_the_backoff_but_not_within_a_second_of_the_last_query() {
+fn the_ptr_question_backs_off_on_its_own_and_missing_ones_start_when_something_is_missing() {
     let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    for t in [0, 1000, 3000, 7000] {
+        assert_eq!(b.queries(t, false).len(), 1);
+    }
+    assert_eq!(b.next_query_at(7000), 15_000);
+    // Nothing is due between.
+    assert!(b.queries(8000, false).is_empty());
+    b.handle(7100, &response(vec![ptr(SVC, INST, 4500)], vec![]))
+        .unwrap();
+    assert_eq!(b.next_query_at(7100), 8000); // a second after the query at 7000
+    let ps = b.queries(8000, false);
+    let m = Message::parse(&ps[0], &Limits::default()).unwrap();
+    assert_eq!(
+        m.questions.iter().map(|q| q.qtype).collect::<Vec<_>>(),
+        [SRV, TXT]
+    ); // no PTR
+    assert_eq!(b.next_query_at(8000), 9000);
+    // Unanswered, they back off (2 s, 4 s) and the PTR question is unmoved.
+    b.queries(9000, false);
+    assert_eq!(b.next_query_at(9000), 11_000);
+    // What is already known changes nothing.
+    b.handle(9100, &response(vec![ptr(SVC, INST, 4500)], vec![]))
+        .unwrap();
+    assert_eq!(b.next_query_at(9100), 11_000);
+}
+
+#[test]
+fn an_srv_that_expires_and_is_learned_again_does_not_start_the_backoff_over() {
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    b.handle(0, &printer_reply()).unwrap();
     for t in [0, 1000, 3000, 7000] {
         b.queries(t, false);
     }
-    assert_eq!(b.next_query_at(), 15_000);
-    b.handle(7100, &response(vec![ptr(SVC, INST, 4500)], vec![]))
-        .unwrap();
-    assert_eq!(b.next_query_at(), 8000); // a second after the query at 7000
-    b.queries(8000, false);
-    assert_eq!(b.next_query_at(), 9000); // the interval started over
-    // Something already known changes nothing.
-    b.handle(8100, &response(vec![ptr(SVC, INST, 4500)], vec![]))
-        .unwrap();
-    assert_eq!(b.next_query_at(), 9000);
+    // With nothing missing it wakes for the earlier of the PTR question and the
+    // first expiry (the SRV at 120 s).
+    assert_eq!(b.next_query_at(7000), 15_000);
+    assert!(b.instances(121_000).is_empty());
+    let ps = b.queries(121_000, false);
+    let m = Message::parse(&ps[0], &Limits::default()).unwrap();
+    assert!(m.questions.iter().any(|q| q.qtype == SRV));
+    // The printer answers; the next query is far off, not a second away.
+    b.handle(
+        121_100,
+        &response(
+            vec![],
+            vec![
+                srv(INST, 631, "printer.local", 120, true),
+                a("printer.local", [192, 168, 1, 20], 120),
+                aaaa("printer.local", [1; 16], 120),
+            ],
+        ),
+    )
+    .unwrap();
+    assert!(
+        b.next_query_at(121_100) > 125_000,
+        "{}",
+        b.next_query_at(121_100)
+    );
 }
 
 #[test]

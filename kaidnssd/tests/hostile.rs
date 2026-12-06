@@ -538,7 +538,7 @@ fn handle_costs_a_lookup_per_record_even_with_the_cache_full_of_instances() {
     assert!(pkt.len() > 9000);
     // Room for every record: no eviction at all.
     let mut b = planted(2048);
-    let (w0, c0) = (b.work(), b.cache().work());
+    let (w0, c0, v0) = (b.work(), b.cache().work(), b.cache().visits());
     assert!(b.handle(10, &pkt).is_ok());
     assert_eq!(b.cache().len(), 128 + 741);
     // The sets of instances (128) once, then each record looked at once a pass.
@@ -547,25 +547,112 @@ fn handle_costs_a_lookup_per_record_even_with_the_cache_full_of_instances() {
         "{} steps",
         b.work() - w0
     );
-    // A record scans the few under its own name twice (flush, sweep), at most 16.
+    // Reads: the instance set once and each instance's SRV once for the hosts, not
+    // a rebuild of the set for every record (which would be 741 x 128).
     assert!(
-        b.cache().work() - c0 <= 128 + 741 * 2 * 16,
+        b.cache().visits() - v0 <= 4 * 128 + 16,
+        "{} visits",
+        b.cache().visits() - v0
+    );
+    // An insert scans the few entries under its own name: about 6 here, twice.
+    assert!(
+        b.cache().work() - c0 <= 128 + 741 * 2 * 7,
         "{} cache steps",
         b.cache().work() - c0
     );
-    // A full cache: every record that outlives the nearest to expiry evicts it, by
-    // a scan of the cache, so the cache's work is bounded by records times its size.
+    // A full cache: each record that outlives the nearest to expiry takes its place
+    // by the index, with no scan of the cache (it would be 741 x 200).
     let mut b = planted(200);
-    let (w0, c0) = (b.work(), b.cache().work());
+    let (w0, c0, v0) = (b.work(), b.cache().work(), b.cache().visits());
     assert!(b.handle(10, &pkt).is_ok());
     assert_eq!(b.cache().len(), 200);
     assert!(b.work() - w0 <= 128 + 3 * 741 + 8);
-    let bound = 741 * (200 + 16) + 3 * 200;
+    assert!(b.cache().visits() - v0 <= 4 * 128 + 16);
     assert!(
-        b.cache().work() - c0 <= bound as u64,
+        b.cache().work() - c0 <= 741 * 2 * 7,
         "{} cache steps",
         b.cache().work() - c0
     );
+}
+
+#[test]
+fn a_full_cache_refuses_what_cannot_outlive_it_without_a_scan() {
+    let mut c = Cache::new(Limits::default());
+    for i in 0..2048 {
+        c.insert(0, &a(&format!("h{i}.local"), [1; 4], 4500))
+            .unwrap();
+    }
+    let w0 = c.work();
+    // A thousand records of a second each: each is refused at once.
+    for i in 0..1000 {
+        let r = a(&format!("flood{i}.local"), [2; 4], 1);
+        assert_eq!(c.insert(10, &r), Err(Error::CacheFull));
+    }
+    assert!(c.work() - w0 <= 1000, "{} steps", c.work() - w0);
+    // Records that outlive the nearest each take its place, again without a scan.
+    for i in 0..1000 {
+        let r = a(&format!("longer{i}.local"), [3; 4], 4500);
+        assert_eq!(c.insert(20 + i, &r), Ok(kaidnssd::cache::Insert::Stored));
+    }
+    assert_eq!(c.len(), 2048);
+    assert!(c.work() - w0 <= 2000, "{} steps", c.work() - w0);
+}
+
+#[test]
+fn sixteen_forged_records_do_not_lock_the_real_device_out() {
+    let forged_a = |n: u8| a("printer.local", [10, 0, 0, n], 4500);
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    b.handle(0, &printer_reply()).unwrap();
+    // 20 forged addresses, 20 forged SRVs and 20 forged TXTs in the same second.
+    let forged: Vec<_> = (1..=20)
+        .flat_map(|i| {
+            vec![
+                forged_a(i),
+                srv(INST, 1000 + i as u16, "printer.local", 4500, true),
+                txt(INST, &[&format!("x={i}")], 4500),
+            ]
+        })
+        .collect();
+    let _ = b.handle(100, &response(vec![], forged));
+    assert!(b.instances(100).is_empty());
+    assert_eq!(b.conflicts(100), [n(INST)]);
+    // The real device's next announcement replaces them all.
+    b.handle(
+        5000,
+        &response(
+            vec![],
+            vec![
+                srv(INST, 631, "printer.local", 120, true),
+                txt(INST, &["rp=ipp/print"], 4500),
+                a("printer.local", [192, 168, 1, 20], 120),
+            ],
+        ),
+    )
+    .unwrap();
+    assert!(b.conflicts(5000).is_empty());
+    let v = b.instances(5000);
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].port, 631);
+    assert_eq!(v[0].addrs.len(), 2); // the real A and the earlier real AAAA
+    assert_eq!(v[0].attr("rp"), Some(Some(&b"ipp/print"[..])));
+}
+
+#[test]
+fn forged_new_instances_every_second_do_not_hold_the_querying_at_one_round_a_second() {
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    let mut rounds = 0;
+    for t in (0..600_000u64).step_by(1000) {
+        let name = format!("Forged{}._ipp._tcp.local", (t / 1000) % 100);
+        b.handle(t, &response(vec![ptr(SVC, &name, 4500)], vec![]))
+            .unwrap();
+        if t >= b.next_query_at(t) {
+            assert!(!b.queries(t, false).is_empty());
+            rounds += 1;
+        }
+    }
+    // The PTR question doubles to 512 s (10 rounds), and the missing ones to a
+    // minute (about 6 more, then one a minute).
+    assert!(rounds <= 30, "{rounds} rounds in ten minutes");
 }
 
 #[test]
@@ -595,7 +682,7 @@ fn six_srvs_with_the_longest_hosts_do_not_stop_the_querying() {
     }
     assert_eq!(qs[0].qtype, PTR);
     assert_eq!(qs.len(), 1 + 12);
-    assert_eq!(b.next_query_at(), 1005);
+    assert_eq!(b.next_query_at(5), 1005);
     // A question that cannot fit alone is left out, and the rest still go.
     let mut small = Browser::new(
         &n(SVC),
@@ -607,5 +694,5 @@ fn six_srvs_with_the_longest_hosts_do_not_stop_the_querying() {
     .unwrap();
     small.handle(0, &reply).unwrap();
     let packets = small.queries(0, false);
-    assert!(!packets.is_empty() && small.next_query_at() == 1000);
+    assert!(!packets.is_empty() && small.next_query_at(0) == 1000);
 }
