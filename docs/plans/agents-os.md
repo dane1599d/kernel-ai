@@ -2,14 +2,14 @@
 
 Status: a work map, 2026-11-18. The founder lifted the v0.1-tag gate on agent features that day (v0.1 ships from `release/v0.1`), so the OS half of [ADR 0013](../adr/0013-agents.md) lands on main now. This plan adds no product decision. It cuts what ADR 0013 already approved (its "after the v0.1 tag" phase, about 11,000 lines est., plus P5 task 14's ~500) into one PR per row, in [p1-agent-core.md](p1-agent-core.md)'s format. Anything that needed a new product answer went to the manager as a founder question (section 6) and is not decided here.
 
-**Status, 2026-12-06 (X2 part 1).** Every row but S2, M2 and X2 is merged, and each boot case the rows name is in `xtask/src/cases/`'s tables, which `ci.yml`'s shards deal out. F2's own case, `agent-badge`, is in #1963 (open). M1's `memory-volume` is the `mem-volume` and `mem-volume-all` cases. X2's decisions rows and ADR 0013's status are still to come.
+**Status, 2026-12-06 (X2 part 1).** Every row but S2, M2 and X2 is merged, and each boot case the rows name is in `xtask/src/cases/`'s tables, which `ci.yml`'s shards deal out. M1's `memory-volume` is the `mem-volume` and `mem-volume-all` cases. X2's decisions rows and ADR 0013's status are still to come.
 
 | Row | Status | PRs |
 |---|---|---|
 | Q1-Q5 | merged | #974, #977, #980, #986, #988 |
 | T0, T1 | merged | #997, #1091; a trim for G2 in #1868 |
 | F1 | merged | #1025, #1274 |
-| F2 | merged; its boot case open | #982, #1047, #1059; `agent-badge` in #1963 |
+| F2 | merged | #982, #1047, #1059, #1963 (`agent-badge`) |
 | F3 | merged | #998, #1008, #1010, #1824 (`agent-preempt`) |
 | F4 | merged | #1046, #1076, #1833 (`agent-spill`), #1834, #1840; S13-1's unmeasured half #1835 |
 | F5 | merged | #1864 (`agent-quota`), #1865 |

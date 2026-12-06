@@ -216,17 +216,16 @@ The P5 plan's section 11 has each case.
 
 **Agents status (2026-12-06):** **every OS row but S2, M2 and X2 is merged** ([`docs/plans/agents-os.md`](plans/agents-os.md), its status table has each row's PRs). Each boot case the rows name is in `ci.yml`'s shards under KVM and TCG with the mock model.
 - **Merged:**
-  - the badge, the scheduler in `llm`, the KV pool and its spill, quotas (F1-F5: #1025, #982, #1824, #1833, #1864);
+  - the badge, the scheduler in `llm`, the KV pool and its spill, quotas (F1-F5: #1025, #982, #1963, #1824, #1833, #1864);
   - memory's volume and Settings (M1, M3: #1965, #1843);
   - the search service, keyword-only in the shipped plan, and `search_files` (S1, S3, S4: #1049, #1924, #1960, #1941);
   - goals, their rows and the panel's check-ins (G1-G3: #1759, #1885, #1822);
   - agent packages and their network budgets (P1-P5: #1183, #1821, #1871, #1913, #1925, #1939);
   - the `maint` agent (X1: #1858).
-- **On main** (cases): `act-undo`, `agent-preempt`, `agent-spill`, `agent-quota`, `mem-volume`, `mem-volume-all`, `mem-remember`, `mem-settings`, `search-index`, `search-files`, `search-inject`, `goal-run`, `goal-set`, `goal-checkin`, `goal-answer`, `agent-pkg-run`, `agent-pkg-install`, `agent-net-budget` and `maint-propose`.
+- **On main** (cases): `act-undo`, `agent-badge`, `agent-preempt`, `agent-spill`, `agent-quota`, `mem-volume`, `mem-volume-all`, `mem-remember`, `mem-settings`, `search-index`, `search-files`, `search-inject`, `goal-run`, `goal-set`, `goal-checkin`, `goal-answer`, `agent-pkg-run`, `agent-pkg-install`, `agent-net-budget` and `maint-propose`.
 - **Open:**
   - S2, the embedder's admission, waits on the founder's answer (#1955 has the rule);
   - M2's part 2 (#1976);
-  - F2's own case, `agent-badge` (#1963);
   - X2's decisions rows and ADR 0013's status.
 
 **Next step:** P2's open items above, while P3 (the desktop) and P4 go on from `docs/plans/`. Spikes run on `spike/*` branches.
