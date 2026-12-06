@@ -1,0 +1,147 @@
+//! SMTP replies (RFC 5321 4.2) and the DATA payload (4.5.2).
+
+use crate::Error;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// A reply: its code and the text of each of its lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub code: u16,
+    pub lines: Vec<String>,
+}
+
+impl Reply {
+    /// 2yz.
+    pub fn positive(&self) -> bool {
+        self.code / 100 == 2
+    }
+
+    /// 4yz.
+    pub fn transient(&self) -> bool {
+        self.code / 100 == 4
+    }
+}
+
+/// Reads replies a line at a time, under ceilings.
+pub(super) struct ReplyReader {
+    buf: Vec<u8>,
+    lines: Vec<String>,
+    code: Option<u16>,
+    bytes: usize,
+    max_line: usize,
+    max_lines: usize,
+}
+
+impl ReplyReader {
+    pub(super) fn new(max_line: usize, max_lines: usize) -> ReplyReader {
+        ReplyReader {
+            buf: Vec::new(),
+            lines: Vec::new(),
+            code: None,
+            bytes: 0,
+            max_line,
+            max_lines,
+        }
+    }
+
+    /// Nothing is half read.
+    pub(super) fn is_idle(&self) -> bool {
+        self.buf.is_empty() && self.lines.is_empty()
+    }
+
+    pub(super) fn push(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    /// The next complete reply, or `None` for more input.
+    pub(super) fn next(&mut self) -> Result<Option<Reply>, Error> {
+        loop {
+            let Some(i) = self.buf.iter().position(|&c| c == b'\n') else {
+                if self.buf.len() > self.max_line {
+                    return Err(Error::TooLarge("reply line"));
+                }
+                return Ok(None);
+            };
+            if i > self.max_line {
+                return Err(Error::TooLarge("reply line"));
+            }
+            if i == 0 || self.buf[i - 1] != b'\r' {
+                return Err(Error::Malformed("reply line end is not CRLF"));
+            }
+            let line: Vec<u8> = self.buf.drain(..=i).collect();
+            let line = &line[..line.len() - 2];
+            if line.len() < 3
+                || !line[..3].iter().all(u8::is_ascii_digit)
+                || !(b'2'..=b'5').contains(&line[0])
+            {
+                return Err(Error::Malformed("reply code"));
+            }
+            let code = u16::from(line[0] - b'0') * 100
+                + u16::from(line[1] - b'0') * 10
+                + u16::from(line[2] - b'0');
+            let (last, text) = match line.get(3) {
+                None => (true, &line[3..]),
+                Some(b' ') => (true, &line[4..]),
+                Some(b'-') => (false, &line[4..]),
+                Some(_) => return Err(Error::Malformed("reply separator")),
+            };
+            if text.contains(&0) || text.contains(&b'\r') {
+                return Err(Error::Malformed("control character in a reply"));
+            }
+            if *self.code.get_or_insert(code) != code {
+                return Err(Error::Malformed("reply codes differ between lines"));
+            }
+            self.bytes += text.len();
+            if self.lines.len() >= self.max_lines || self.bytes > self.max_line * 4 {
+                return Err(Error::TooLarge("reply"));
+            }
+            self.lines.push(String::from_utf8_lossy(text).into_owned());
+            if last {
+                self.code = None;
+                self.bytes = 0;
+                return Ok(Some(Reply {
+                    code,
+                    lines: core::mem::take(&mut self.lines),
+                }));
+            }
+        }
+    }
+}
+
+/// A message as the DATA payload: every line end CRLF (a lone LF or CR is
+/// made one, so no `.` after it can end the data early), a `.` at the start of
+/// a line doubled, the last line ended, and the closing `.` CRLF. NUL is refused.
+pub fn dot_stuff(message: &[u8]) -> Result<Vec<u8>, Error> {
+    if message.contains(&0) {
+        return Err(Error::Injection("NUL in a message"));
+    }
+    let mut out = Vec::with_capacity(message.len() + message.len() / 32 + 8);
+    let mut at_start = true;
+    let mut i = 0;
+    while i < message.len() {
+        let c = message[i];
+        match c {
+            b'\r' | b'\n' => {
+                if c == b'\r' && message.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+                out.extend_from_slice(b"\r\n");
+                at_start = true;
+            }
+            _ => {
+                if at_start && c == b'.' {
+                    out.push(b'.');
+                }
+                out.push(c);
+                at_start = false;
+            }
+        }
+        i += 1;
+    }
+    if !at_start {
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b".\r\n");
+    Ok(out)
+}
