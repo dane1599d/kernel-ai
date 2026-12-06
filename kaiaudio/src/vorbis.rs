@@ -81,7 +81,10 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
         // The last packet is cut to the last page's granule position, as the
         // spec and libvorbis do.
         let granule = packet.absgp_page();
-        if let (Some(at), true) = (absgp, packet.last_in_stream()) {
+        if packet.last_in_stream() {
+            // With no page ended yet (all the audio is on this page), what has
+            // been decoded so far is where this packet starts.
+            let at = absgp.unwrap_or((samples.len() / channels) as u64);
             let keep = granule.saturating_sub(at).min(pcm.num_samples() as u64);
             pcm.truncate(keep as usize);
         }

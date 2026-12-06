@@ -98,8 +98,47 @@ pub struct Mapping {
     pub residues: Vec<u32>,
 }
 
+/// Which floor and residue the base stream uses.
+#[derive(Clone, Copy, Debug)]
+pub struct Kind {
+    /// 0: floor 1 with no partitions; 1: floor 1 with a partition; 2: floor 0.
+    pub floor: u8,
+    /// The residue type, 0, 1 or 2.
+    pub residue: u32,
+}
+
+impl Kind {
+    pub const PLAIN: Kind = Kind {
+        floor: 0,
+        residue: 1,
+    };
+    pub const ALL: [Kind; 5] = [
+        Kind {
+            floor: 0,
+            residue: 1,
+        },
+        Kind {
+            floor: 1,
+            residue: 1,
+        },
+        Kind {
+            floor: 2,
+            residue: 1,
+        },
+        Kind {
+            floor: 0,
+            residue: 0,
+        },
+        Kind {
+            floor: 0,
+            residue: 2,
+        },
+    ];
+}
+
 #[derive(Clone)]
 pub struct Setup {
+    pub kind: Kind,
     pub books: Vec<Book>,
     pub floors: Vec<Floor>,
     pub residues: Vec<Residue>,
@@ -112,31 +151,72 @@ impl Setup {
     /// Mono or stereo (coupled): floor 1 with no partitions, one residue of
     /// four-sample partitions in two classes, a short and a long mode.
     pub fn base(channels: u8) -> Self {
+        Self::of(channels, Kind::PLAIN)
+    }
+
+    pub fn of(channels: u8, kind: Kind) -> Self {
         let coupling = if channels == 2 { vec![(0, 1)] } else { vec![] };
-        Setup {
-            books: vec![
-                Book {
-                    dims: 1,
-                    lengths: vec![1, 1],
-                    runs: None,
-                    lookup: None,
-                },
-                Book {
+        let mut books = vec![
+            Book {
+                dims: 1,
+                lengths: vec![1, 1],
+                runs: None,
+                lookup: None,
+            },
+            Book {
+                dims: 2,
+                lengths: vec![2; 4],
+                runs: None,
+                lookup: Some((1, 2, vec![0, 1])),
+            },
+        ];
+        let floor = match kind.floor {
+            1 => {
+                // Book 2 picks a partition's subclasses, book 3 gives its Ys.
+                for _ in 0..2 {
+                    books.push(Book {
+                        dims: 1,
+                        lengths: vec![2; 4],
+                        runs: None,
+                        lookup: None,
+                    });
+                }
+                let class = Class {
                     dims: 2,
-                    lengths: vec![2; 4],
-                    runs: None,
-                    lookup: Some((1, 2, vec![0, 1])),
-                },
-            ],
-            floors: vec![Floor::One {
+                    sub: 1,
+                    master: 2,
+                    books: vec![4, 0],
+                };
+                Floor::One {
+                    classes: vec![class],
+                    parts: vec![0],
+                    mult: 0,
+                    rangebits: 8,
+                    xs: vec![64, 128],
+                }
+            }
+            2 => Floor::Zero {
+                order: 4,
+                rate: 44_100,
+                bark: 32,
+                amp_bits: 6,
+                offset: 10,
+                books: vec![1],
+            },
+            _ => Floor::One {
                 classes: vec![],
                 parts: vec![],
                 mult: 0,
                 rangebits: 8,
                 xs: vec![],
-            }],
+            },
+        };
+        Setup {
+            kind,
+            books,
+            floors: vec![floor],
             residues: vec![Residue {
-                kind: 1,
+                kind: kind.residue,
                 begin: 0,
                 end: 16,
                 part: 4,
@@ -339,6 +419,7 @@ fn mapping_bits(b: &mut VBits, m: &Mapping, channels: u8) {
 /// One audio packet of the base stream, bits chosen from `seed`.
 pub fn audio_packet(
     channels: u8,
+    kind: Kind,
     long: bool,
     prev_long: bool,
     next_long: bool,
@@ -358,14 +439,38 @@ pub fn audio_packet(
         b.put(u64::from(next_long), 1);
     }
     for _ in 0..channels {
-        b.put(1, 1); // floor 1 present
-        b.put(next() % 256, 8);
-        b.put(next() % 256, 8);
+        match kind.floor {
+            2 => {
+                b.put(1 + next() % 63, 6); // amplitude, never zero
+                b.put(0, 1); // the only book
+                for _ in 0..2 {
+                    b.code(next() % 4, 2); // two vectors of two make the order 4
+                }
+            }
+            1 => {
+                b.put(1, 1);
+                b.put(next() % 256, 8);
+                b.put(next() % 256, 8);
+                let cval = next() % 4;
+                b.code(cval, 2); // the partition's subclasses
+                for j in 0..2 {
+                    if (cval >> j) & 1 == 0 {
+                        b.code(next() % 4, 2); // a Y
+                    }
+                }
+            }
+            _ => {
+                b.put(1, 1);
+                b.put(next() % 256, 8);
+                b.put(next() % 256, 8);
+            }
+        }
     }
-    // Residue: per partition, a class bit per channel, then (for class 1) two
-    // two-bit vectors.
+    // Residue: per partition, a class bit per decoded channel (type 2 decodes
+    // one interleaved vector), then (for class 1) two two-bit vectors each.
+    let decoded = if kind.residue == 2 { 1 } else { channels };
     for _ in 0..4 {
-        let classes: Vec<u64> = (0..channels).map(|_| next() % 2).collect();
+        let classes: Vec<u64> = (0..decoded).map(|_| next() % 2).collect();
         for &c in &classes {
             b.code(c, 1);
         }
@@ -404,7 +509,9 @@ pub fn base_stream(channels: u8, setup: &Setup) -> (Stream, u64) {
     for (i, &long) in modes.iter().enumerate() {
         let prev = i > 0 && modes[i - 1];
         let next = i + 1 < modes.len() && modes[i + 1];
-        packets.push(audio_packet(channels, long, prev, next, &mut seed));
+        packets.push(audio_packet(
+            channels, setup.kind, long, prev, next, &mut seed,
+        ));
         let n = |l: bool| if l { 256u64 } else { 64 };
         if i > 0 {
             total += n(modes[i - 1]) / 4 + n(long) / 4;
@@ -412,6 +519,30 @@ pub fn base_stream(channels: u8, setup: &Setup) -> (Stream, u64) {
         granules.push(total as i64);
     }
     (Stream { packets, granules }, total)
+}
+
+/// A page of several whole packets (each under 255 x 255 bytes).
+pub fn page_of(kind: u8, granule: i64, serial: u32, seq: u32, packets: &[&[u8]]) -> Vec<u8> {
+    let mut lacing = Vec::new();
+    for p in packets {
+        lacing.extend(std::iter::repeat_n(255u8, p.len() / 255));
+        lacing.push((p.len() % 255) as u8);
+    }
+    let mut p = b"OggS".to_vec();
+    p.push(0);
+    p.push(kind);
+    p.extend_from_slice(&granule.to_le_bytes());
+    p.extend_from_slice(&serial.to_le_bytes());
+    p.extend_from_slice(&seq.to_le_bytes());
+    p.extend_from_slice(&[0; 4]);
+    p.push(lacing.len() as u8);
+    p.extend_from_slice(&lacing);
+    for q in packets {
+        p.extend_from_slice(q);
+    }
+    let crc = ogg_crc(&p);
+    p[22..26].copy_from_slice(&crc.to_le_bytes());
+    p
 }
 
 /// The packets as pages (one each), CRCs made, the last page ending the stream.

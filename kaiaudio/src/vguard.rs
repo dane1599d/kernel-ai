@@ -99,6 +99,7 @@ impl Bits<'_> {
 /// What the rest of the setup needs to know of a codebook.
 struct Book {
     dims: u64,
+    entries: u64,
     used: u64,
     lookup: bool,
 }
@@ -206,6 +207,7 @@ fn codebook(b: &mut Bits, entries_all: &mut u64, lookup_all: &mut u64) -> Result
     }
     Ok(Book {
         dims,
+        entries,
         used,
         lookup: kind != 0,
     })
@@ -262,6 +264,7 @@ fn floor(b: &mut Bits, books: &[Book]) -> Result<(), Error> {
                 classes.push(class as usize);
             }
             let mut dims = Vec::new();
+            let mut sub_books = Vec::new();
             for _ in 0..=max {
                 dims.push(b.take(3)? + 1);
                 let sub = b.take(2)?;
@@ -273,10 +276,19 @@ fn floor(b: &mut Bits, books: &[Book]) -> Result<(), Error> {
                     let book = i32::try_from(b.take(8)?).unwrap_or(0) - 1;
                     if book >= 0 {
                         symbols(books, book as usize)?;
+                        sub_books.push(book as usize);
                     }
                 }
             }
-            b.take(2)?;
+            // A decoded Y must stay under the floor's range (256, 128, 86 or
+            // 64 for multipliers 1 to 4): lewton's curve arithmetic overflows
+            // on one at or above it, and a subclass book's entry number is a Y.
+            let range = [256u64, 128, 86, 64][b.take(2)? as usize];
+            if sub_books.iter().any(|&i| books[i].entries > range) {
+                return Err(bad(
+                    "a floor 1 subclass book has more entries than the floor's range",
+                ));
+            }
             let rangebits = b.take(4)?;
             let values = 2 + classes.iter().map(|&c| dims[c]).sum::<u32>();
             if values > 65 {

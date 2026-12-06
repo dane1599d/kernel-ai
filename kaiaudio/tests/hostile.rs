@@ -222,9 +222,10 @@ fn the_vorbis_ceilings_refuse_from_the_ident_header() {
 }
 
 #[test]
-fn a_comment_block_that_lies_is_refused_before_claxon_allocates() {
-    // 54 bytes: "fLaC", STREAMINFO, then a VORBIS_COMMENT block claiming a huge
-    // count in a few bytes (claxon would reserve tens of MB before failing).
+fn a_comment_block_whose_count_it_cannot_hold_is_refused() {
+    // A VORBIS_COMMENT block whose count its own bytes cannot hold: refused as
+    // malformed. (The declared-longer-than-the-file case, which claxon would
+    // reserve for, is in tests/alloc.rs.)
     let (flac, _) = flac(2000, 1);
     let mut bytes = flac[..4].to_vec();
     bytes.extend_from_slice(&[0, 0, 0, 34]);

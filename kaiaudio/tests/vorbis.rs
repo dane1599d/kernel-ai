@@ -45,15 +45,17 @@ fn passes_header(r: Result<Audio, Error>, what: &str) {
 
 #[test]
 fn the_base_stream_decodes() {
-    for channels in [1u8, 2] {
-        let (s, total) = base_stream(channels, &Setup::base(channels));
-        let a = run(&s).unwrap_or_else(|e| panic!("{channels} channels: {e}"));
-        assert_eq!(a.channels, u16::from(channels));
-        assert_eq!(a.frames(), total);
-        assert_eq!(a.bits, 16);
-        assert_eq!(a.vendor.as_deref(), Some("kai"));
-        assert_eq!(a.tag("a"), Some("bcdef"));
-        assert!(a.samples.iter().any(|&s| s != 0), "silence only");
+    for kind in Kind::ALL {
+        for channels in [1u8, 2] {
+            let (s, total) = base_stream(channels, &Setup::of(channels, kind));
+            let a = run(&s).unwrap_or_else(|e| panic!("{channels} ch {kind:?}: {e}"));
+            assert_eq!(a.channels, u16::from(channels));
+            assert_eq!(a.frames(), total, "{channels} ch {kind:?}");
+            assert_eq!(a.bits, 16);
+            assert_eq!(a.vendor.as_deref(), Some("kai"));
+            assert_eq!(a.tag("a"), Some("bcdef"));
+            assert!(a.samples.iter().any(|&s| s != 0), "silence only");
+        }
     }
 }
 
@@ -154,6 +156,46 @@ fn floor_1_values_lewton_cannot_decode_are_refused() {
 }
 
 #[test]
+fn a_floor_1_book_with_more_entries_than_the_range_is_refused() {
+    // A subclass book's entry number is a Y, which must stay under the
+    // floor's range: 256, 128, 86 or 64 for multipliers 1 to 4.
+    let go = |entries: usize, mult: u32| {
+        with(1, move |s| {
+            // A complete prefix code over `entries` words.
+            let k = 63 - (entries as u64).leading_zeros();
+            let short = (2usize << k) - entries;
+            let lengths = (0..entries)
+                .map(|i| if i < short { k } else { k + 1 })
+                .collect();
+            s.books.push(Book {
+                dims: 1,
+                lengths,
+                runs: None,
+                lookup: None,
+            });
+            let class = Class {
+                dims: 1,
+                sub: 1,
+                master: 0,
+                books: vec![3, 0],
+            };
+            s.floors[0] = Floor::One {
+                classes: vec![class],
+                parts: vec![0],
+                mult,
+                rangebits: 8,
+                xs: vec![10],
+            };
+        })
+    };
+    for (mult, range) in [(0, 256), (1, 128), (2, 86), (3, 64)] {
+        passes_header(go(range, mult), "a book as large as the range");
+        refused(go(range + 1, mult), "a book one over the range");
+    }
+    refused(go(256, 3), "256 entries under range 64");
+}
+
+#[test]
 fn residue_values_lewton_cannot_decode_are_refused() {
     let res = |f: fn(&mut Residue)| move |s: &mut Setup| f(&mut s.residues[0]);
     passes_header(with(1, res(|_| {})), "the base residue");
@@ -243,11 +285,44 @@ fn a_granule_that_goes_backwards_is_refused() {
     let (mut s, _) = base_stream(1, &Setup::base(1));
     s.granules[7] = 5;
     assert!(matches!(run(&s).unwrap_err(), Error::Bad(m) if m.contains("granule")));
-    // A hostile near-maximum granule does not overflow.
-    let (mut s, _) = base_stream(1, &Setup::base(1));
-    s.granules[5] = i64::MAX;
-    let r = run(&s);
-    assert!(!matches!(r, Err(Error::Codec)));
+}
+
+#[test]
+fn hostile_granules_do_not_overflow() {
+    let l = Limits::default();
+    let (s, _) = base_stream(2, &Setup::base(2));
+    // A page ending at a granule near u64::MAX, then a page of two packets: the
+    // first is not last in its page, so the position is advanced by it.
+    let mut out = Vec::new();
+    for (i, p) in s.packets[..5].iter().enumerate() {
+        let kind = if i == 0 { 2 } else { 0 };
+        out.extend_from_slice(&page(kind, s.granules[i], 7, i as u32, p));
+    }
+    out.extend_from_slice(&page(0, -2, 7, 5, &s.packets[5]));
+    out.extend_from_slice(&page_of(4, i64::MAX, 7, 6, &[&s.packets[6], &s.packets[7]]));
+    assert!(!matches!(decode(&out, &l), Err(Error::Codec)));
+    // A huge granule on the last page of a 2-channel stream: the cut to it is
+    // the whole packet, not a size lewton multiplies by the channel count.
+    let (mut s, total) = base_stream(2, &Setup::base(2));
+    let last = s.granules.len() - 1;
+    s.granules[last] = i64::MAX;
+    let a = run(&s).unwrap();
+    assert_eq!(a.frames(), total);
+}
+
+#[test]
+fn audio_that_is_all_on_the_last_page_is_cut_to_its_granule() {
+    for channels in [1u8, 2] {
+        let (s, total) = base_stream(channels, &Setup::base(channels));
+        let mut out = Vec::new();
+        for (i, p) in s.packets[..3].iter().enumerate() {
+            out.extend_from_slice(&page(if i == 0 { 2 } else { 0 }, 0, 7, i as u32, p));
+        }
+        let audio: Vec<&[u8]> = s.packets[3..].iter().map(|p| p.as_slice()).collect();
+        out.extend_from_slice(&page_of(4, total as i64 - 5, 7, 3, &audio));
+        let a = decode(&out, &Limits::default()).unwrap();
+        assert_eq!(a.frames(), total - 5, "{channels} channels");
+    }
 }
 
 #[test]
@@ -293,9 +368,12 @@ fn a_stream_with_no_end_page_is_truncated() {
 /// header readers or the audio decoder. Whatever comes back, it is not a panic.
 #[test]
 fn damaged_streams_never_panic_the_codec() {
-    for channels in [1u8, 2] {
-        let (base, _) = base_stream(channels, &Setup::base(channels));
-        let mut seed = 0xC0FFEEu64 + u64::from(channels);
+    for (kind, channels) in Kind::ALL.into_iter().flat_map(|k| [(k, 1u8), (k, 2)]) {
+        let (base, _) = base_stream(channels, &Setup::of(channels, kind));
+        let mut seed = 0xC0FFEEu64
+            + u64::from(channels) * 31
+            + u64::from(kind.floor) * 7
+            + u64::from(kind.residue);
         let (mut ok, mut refused) = (0, 0);
         for _ in 0..6000 {
             let mut s = Stream {
@@ -325,7 +403,7 @@ fn damaged_streams_never_panic_the_codec() {
                 Err(_) => refused += 1,
             }
         }
-        println!("{channels} channels: {ok} decoded, {refused} refused");
+        println!("{channels} ch {kind:?}: {ok} decoded, {refused} refused");
         assert!(ok > 0 && refused > 0);
     }
 }
