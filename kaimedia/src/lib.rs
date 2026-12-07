@@ -140,8 +140,9 @@ pub struct Image {
     /// At least one; more for an animation.
     pub frames: Vec<Frame>,
     /// How many times an animation plays, 0 for forever: read from an
-    /// animated PNG's `acTL`. `None` for every other image (a still one, and
-    /// a GIF or WebP, whose loop counts are not read yet).
+    /// animated PNG's `acTL`. `None` for every other image: a still one (an
+    /// animated PNG of one frame too), and a GIF or WebP, whose loop counts
+    /// are not read yet.
     pub loops: Option<u32>,
 }
 

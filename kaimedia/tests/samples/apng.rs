@@ -68,6 +68,8 @@ pub fn apng(w: u32, h: u32, plays: u32, default: Option<&[u8]>, frames: &[Fr]) -
             writer.write_image_data(rgba).unwrap();
         }
         for f in frames {
+            // The encoder checks each against the other's last value.
+            writer.reset_frame_position().unwrap();
             writer.set_frame_dimension(f.w, f.h).unwrap();
             writer.set_frame_position(f.x, f.y).unwrap();
             writer.set_frame_delay(f.delay.0, f.delay.1).unwrap();
@@ -147,4 +149,94 @@ pub fn put32(body: &mut [u8], at: usize, v: u32) {
 
 pub fn put16(body: &mut [u8], at: usize, v: u16) {
     body[at..at + 2].copy_from_slice(&v.to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &v in data {
+        a = (a + u32::from(v)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+/// `raw` as a zlib stream of stored (uncompressed) blocks.
+fn stored(raw: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut blocks = raw.chunks(65_535).peekable();
+    if blocks.peek().is_none() {
+        out.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
+    }
+    while let Some(block) = blocks.next() {
+        out.push(u8::from(blocks.peek().is_none()));
+        out.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    out.extend_from_slice(&adler32(raw).to_be_bytes());
+    out
+}
+
+/// `rgba` (`w` x `h`, RGBA8) as Adam7 passes of unfiltered rows.
+fn adam7(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+    const PASSES: [(u32, u32, u32, u32); 7] = [
+        (0, 0, 8, 8),
+        (4, 0, 8, 8),
+        (0, 4, 4, 8),
+        (2, 0, 4, 4),
+        (0, 2, 2, 4),
+        (1, 0, 2, 2),
+        (0, 1, 1, 2),
+    ];
+    let mut raw = Vec::new();
+    for (x0, y0, dx, dy) in PASSES {
+        if x0 >= w || y0 >= h {
+            continue;
+        }
+        for y in (y0..h).step_by(dy as usize) {
+            raw.push(0);
+            for x in (x0..w).step_by(dx as usize) {
+                raw.extend_from_slice(&rgba[((y * w + x) * 4) as usize..][..4]);
+            }
+        }
+    }
+    raw
+}
+
+/// An interlaced (Adam7) RGBA8 APNG on a `w` x `h` canvas, by hand: stored
+/// deflate blocks, no encoder (`png` does not write interlaced images). The
+/// first frame is the default image and must be the whole canvas.
+pub fn interlaced(w: u32, h: u32, frames: &[Fr]) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 1]);
+    super::png_chunk(&mut out, b"IHDR", &ihdr);
+    let mut actl = (frames.len() as u32).to_be_bytes().to_vec();
+    actl.extend_from_slice(&0u32.to_be_bytes());
+    super::png_chunk(&mut out, b"acTL", &actl);
+    let mut seq = 0u32;
+    for (n, f) in frames.iter().enumerate() {
+        let mut fctl = seq.to_be_bytes().to_vec();
+        seq += 1;
+        for v in [f.w, f.h, f.x, f.y] {
+            fctl.extend_from_slice(&v.to_be_bytes());
+        }
+        fctl.extend_from_slice(&f.delay.0.to_be_bytes());
+        fctl.extend_from_slice(&f.delay.1.to_be_bytes());
+        fctl.extend_from_slice(&[f.dispose as u8, f.blend as u8]);
+        super::png_chunk(&mut out, b"fcTL", &fctl);
+        let data = stored(&adam7(&f.rgba, f.w, f.h));
+        if n == 0 {
+            super::png_chunk(&mut out, b"IDAT", &data);
+        } else {
+            let mut fdat = seq.to_be_bytes().to_vec();
+            seq += 1;
+            fdat.extend_from_slice(&data);
+            super::png_chunk(&mut out, b"fdAT", &fdat);
+        }
+    }
+    super::png_chunk(&mut out, b"IEND", &[]);
+    out
 }

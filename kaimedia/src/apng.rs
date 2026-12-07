@@ -115,7 +115,13 @@ pub(crate) fn decode(
                 }
             }
         }
-        let line = out.line_size;
+        // `png` puts an interlaced frame's rows a canvas row apart, whatever
+        // the frame's width.
+        let line = if reader.info().interlaced {
+            width as usize * channels
+        } else {
+            out.line_size
+        };
         for (r, (at, len)) in rows(&fc, width).enumerate() {
             let src = raw[r * line..][..fc.width as usize * channels].chunks_exact(channels);
             for (src, dst) in src.zip(canvas[at..at + len].as_chunks_mut::<4>().0) {
@@ -146,7 +152,9 @@ pub(crate) fn decode(
             }
         }
     }
-    if frames.len() == 1 {
+    // One frame is a still.
+    let still = frames.len() == 1;
+    if still {
         frames[0].delay_ms = 0;
     }
     Ok(Image {
@@ -154,6 +162,6 @@ pub(crate) fn decode(
         width,
         height,
         frames,
-        loops: Some(anim.num_plays),
+        loops: (!still).then_some(anim.num_plays),
     })
 }

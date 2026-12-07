@@ -176,15 +176,7 @@ fn sequence_numbers_out_of_order_or_repeated_are_refused() {
         (1, 2),
         (1, 9),
     ] {
-        let bytes = fdat(n, seq);
-        let name = format!("fdAT {n} numbered {seq}");
-        // `png` may take or refuse a wrong `fdAT` number, but it must not take
-        // a frame it could not read: a decode is the whole animation.
-        match body(&name, &bytes) {
-            Ok(image) => assert_eq!(image.frames.len(), 3, "{name}"),
-            Err(Error::Bad(Format::Png, _)) => {}
-            Err(other) => panic!("{name}: {other:?}"),
-        }
+        is_bad_png(&format!("fdAT {n} numbered {seq}"), &fdat(n, seq));
     }
 }
 
@@ -422,13 +414,19 @@ fn an_animation_holds_its_frames_and_a_few_canvases_and_no_more() {
 
 #[test]
 fn a_lie_about_the_frame_count_costs_only_the_frames_that_are_there() {
-    // 16 claimed, 3 there: refused, with no more held than the three decoded
-    // and the canvases beside them.
-    let bytes = actl(&three(), 16, 0);
+    // 16 claimed, 3 there, on a canvas big enough that a canvas for each
+    // claimed frame would show: refused, with no more held than the three
+    // decoded and the canvases beside them.
+    let (w, h) = (128u32, 96u32);
+    let frames: Vec<Fr> = (0..3)
+        .map(|i| Fr::at(0, 0, w, h, move |x, y| [i, x as u8, y as u8, 255]))
+        .collect();
+    let bytes = actl(&apng(w, h, 0, None, &frames), 16, 0);
+    let canvas = (w * h * 4) as usize;
     let (got, held) = hostile::peak_alloc(|| decode(&bytes, &LIMITS));
     assert!(matches!(got, Err(Error::Bad(Format::Png, _))));
-    assert!(
-        held <= (3 + 3) * (W * H * 4) as usize + (64 << 10),
-        "{held}"
-    );
+    assert!(held >= 3 * canvas, "{held}");
+    // The three frames out, the raw frame and the canvas, and `png`'s own
+    // buffers; 16 frames' worth would be over 16 canvases.
+    assert!(held <= (3 + 2) * canvas + (192 << 10), "{held}");
 }

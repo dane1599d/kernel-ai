@@ -209,6 +209,8 @@ fn a_single_frame_is_a_still_with_no_delay() {
     let image = one(&bytes);
     assert_eq!(image.frames.len(), 1);
     assert_eq!(image.frames[0].delay_ms, 0);
+    // A still: no loop count either.
+    assert_eq!(image.loops, None);
 }
 
 #[test]
@@ -311,4 +313,120 @@ fn an_animation_in_gray_and_rgb_widens_to_rgba() {
             "{color:?}"
         );
     }
+}
+
+/// `png` counts a row of output for every frame it starts, against a limit
+/// sized for a still: a wide animation of many small frames and a narrow one
+/// of very many are inside the ceilings and must decode.
+#[test]
+fn many_frames_decode_under_the_default_ceilings() {
+    for (w, h, n) in [
+        (1024, 1, 13),
+        (1024, 1, 40),
+        (256, 2, 64),
+        (480, 3, 17),
+        (3, 3, 1000),
+    ] {
+        let frames: Vec<Fr> = (0..n)
+            .map(|i| {
+                Fr::at(0, 0, w, h, move |x, _| {
+                    [i as u8, x as u8, (i >> 8) as u8, 255]
+                })
+            })
+            .collect();
+        let bytes = apng(w, h, 0, None, &frames);
+        let image = one(&bytes);
+        assert_eq!(image.frames.len(), n, "{w}x{h} x {n}");
+        assert_eq!(
+            px(&image, n - 1, 1, 0)[..2],
+            [(n - 1) as u8, 1],
+            "{w}x{h} x {n}"
+        );
+        let info = probe(&bytes, &Limits::DEFAULT).unwrap();
+        assert_eq!(info.frames, Some(n as u32));
+        // With a default image beside the frames, one more.
+        let apart = apng(w, h, 0, Some(&vec![7u8; (w * h * 4) as usize]), &frames);
+        assert_eq!(one(&apart).frames.len(), n, "{w}x{h} x {n} apart");
+    }
+}
+
+/// An interlaced frame narrower than the canvas has its rows a canvas row
+/// apart in what `png` hands over; the result is the same as the same frames
+/// not interlaced.
+#[test]
+fn interlaced_frames_narrower_than_the_canvas_compose_as_plain_ones_do() {
+    let (w, h) = (11u32, 9u32);
+    let frames = [
+        Fr::at(0, 0, w, h, |x, y| [(x * 20) as u8, (y * 25) as u8, 90, 255]),
+        Fr::at(3, 2, 5, 4, |i, j| [(i * 50) as u8, 7, (j * 60) as u8, 140])
+            .ops(DisposeOp::Background, BlendOp::Over),
+        Fr::at(1, 5, 7, 3, |i, j| [3, (i * 30 + j) as u8, 200, 255])
+            .ops(DisposeOp::Previous, BlendOp::Source),
+        Fr::at(10, 8, 1, 1, |_, _| [250, 251, 252, 253]),
+        Fr::at(8, 0, 3, 9, |i, j| [(j * 20) as u8, (i * 80) as u8, 5, 90])
+            .ops(DisposeOp::None, BlendOp::Over),
+    ];
+    let hand = one(&samples::apng::interlaced(w, h, &frames));
+    let plain = one(&apng(w, h, 0, None, &frames));
+    assert_eq!(hand.frames.len(), 5);
+    for (n, (a, b)) in hand.frames.iter().zip(&plain.frames).enumerate() {
+        assert!(a.rgba == b.rgba, "frame {n} differs from the plain one");
+    }
+    // And the narrow frame is where it should be, not scrambled.
+    assert_eq!(px(&hand, 1, 7, 5)[..3], px(&plain, 1, 7, 5)[..3]);
+}
+
+/// Palette with `tRNS`, and 16-bit samples, in animations whose later frames
+/// are blended over.
+#[test]
+fn palette_and_sixteen_bit_animations_blend_as_rgba8() {
+    let mut out = Vec::new();
+    {
+        let mut e = png::Encoder::new(&mut out, 4, 2);
+        e.set_color(png::ColorType::Indexed);
+        e.set_depth(png::BitDepth::Eight);
+        e.set_palette(vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30]);
+        e.set_trns(vec![255, 128, 0, 255]);
+        e.set_animated(2, 1).unwrap();
+        let mut w = e.write_header().unwrap();
+        w.write_image_data(&[0; 8]).unwrap();
+        w.set_frame_dimension(2, 1).unwrap();
+        w.set_frame_position(1, 0).unwrap();
+        w.set_blend_op(BlendOp::Over).unwrap();
+        w.write_image_data(&[1, 2]).unwrap();
+        w.finish().unwrap();
+    }
+    let image = one(&out);
+    assert_eq!(px(&image, 0, 0, 0), [255, 0, 0, 255]);
+    // Green at 128 over red; blue at 0 leaves the red.
+    assert_eq!(px(&image, 1, 1, 0), [127, 128, 0, 255]);
+    assert_eq!(px(&image, 1, 2, 0), [255, 0, 0, 255]);
+    assert_eq!(px(&image, 1, 3, 0), [255, 0, 0, 255]);
+
+    let mut out = Vec::new();
+    {
+        let mut e = png::Encoder::new(&mut out, 2, 1);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Sixteen);
+        e.set_animated(2, 1).unwrap();
+        let mut w = e.write_header().unwrap();
+        let px16 = |r: u16, g: u16, b: u16, a: u16| {
+            [r, g, b, a]
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let mut first = px16(0x6400, 0, 0, 0xFFFF);
+        first.extend(px16(0x1234, 0x5678, 0x9ABC, 0xFFFF));
+        w.write_image_data(&first).unwrap();
+        w.set_frame_dimension(1, 1).unwrap();
+        w.set_blend_op(BlendOp::Over).unwrap();
+        w.write_image_data(&px16(0xC800, 0, 0, 0x8000)).unwrap();
+        w.finish().unwrap();
+    }
+    let image = one(&out);
+    assert_eq!(px(&image, 0, 0, 0), [100, 0, 0, 255]);
+    assert_eq!(px(&image, 0, 1, 0), [0x12, 0x56, 0x9A, 255]);
+    assert_eq!(px(&image, 1, 0, 0), [150, 0, 0, 255]);
+    assert_eq!(px(&image, 1, 1, 0), [0x12, 0x56, 0x9A, 255]);
 }
