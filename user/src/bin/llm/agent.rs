@@ -20,6 +20,7 @@
 // `script` is the parent's function and, by its import, `llmproto::script`.
 use super::{Backends, MAX_ERROR_CHARS, handle, local, recv, script};
 use agentsched::Now;
+use agentsched::jobs::drain::{self, Look};
 use agentsched::jobs::stepwait::{Seen, StepClock, StepKind};
 use agentsched::jobs::{self, Caller, Check, Gate, Jobs};
 use alloc::format;
@@ -540,9 +541,12 @@ struct Running<'a> {
     warm: &'static str,
 }
 
-/// One request, if any came within `wait_ms`, while agent job `running` runs:
-/// answered at once unless [`jobs::while_job`] says it stops the job, which then
-/// leaves it in `request` (its length in `came`) for the main loop (bug hunt #19).
+/// The requests queued while agent job `running` runs, the first within
+/// `wait_ms`: each answered at once, up to [`drain::MAX_DRAINED`], unless
+/// [`jobs::while_job`] says it stops the job, which then leaves it in
+/// `request` (its length in `came`) for the main loop (bug hunt #19). So the
+/// person's request waits only for the step in flight, not a step for each
+/// agent's poll queued before it (S13-1).
 fn job_poll(
     request: &mut [u8],
     caller: &mut RecvInfo,
@@ -551,13 +555,27 @@ fn job_poll(
     running: &mut Running<'_>,
     wait_ms: u64,
 ) {
+    drain::drain(wait_ms, |wait| {
+        look(request, caller, came, jobs, running, wait)
+    });
+}
+
+/// One request, if any came within `wait_ms`, answered unless it stops the job.
+fn look(
+    request: &mut [u8],
+    caller: &mut RecvInfo,
+    came: &mut Option<usize>,
+    jobs: &mut Jobs,
+    running: &mut Running<'_>,
+    wait_ms: u64,
+) -> Look {
     *came = recv(request, wait_ms, caller).ok();
     let Some(len) = *came else {
-        return;
+        return Look::Nothing;
     };
     let text = core::str::from_utf8(&request[..len.min(request.len())]).unwrap_or("");
     if jobs::while_job(caller.badge, text, running.ticket, running.owner) == jobs::WhileJob::Stop {
-        return;
+        return Look::Stops;
     }
     let from = Caller {
         pid: caller.caller_pid,
@@ -575,4 +593,5 @@ fn job_poll(
         println!("svc_reply failed: {error:?}");
     }
     *came = None;
+    Look::Answered
 }
