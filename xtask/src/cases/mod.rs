@@ -528,7 +528,7 @@ mod tests {
 
     /// Agents' close (X2 in `docs/plans/agents-os.md`): each boot case its
     /// rows name is one `cargo xtask test` boots, under KVM and TCG, so
-    /// `ci.yml`'s shards deal it out. M1's `memory-volume` is `mem-volume`.
+    /// `ci.yml`'s shards deal it out.
     #[test]
     fn every_agents_row_case_is_in_the_shards() {
         let booted: HashSet<&str> = test_cases().iter().map(|case| case.name).collect();
@@ -547,6 +547,7 @@ mod tests {
             "mem-volume",
             "mem-volume-all",
             "mem-remember",
+            "mem-forgets",
             "mem-settings",
             "search-index",
             "search-files",
