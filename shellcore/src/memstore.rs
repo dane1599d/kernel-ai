@@ -512,12 +512,13 @@ impl Shell {
         Reply::ok(lines.join("\n"))
     }
 
-    /// The State act's request carries for `request`: the OS's `#{...}` and,
+    /// The State act's request carries for request `id`, `request`: the OS's `#{...}` and,
     /// after it, at most 3 memories the request shares a word with, within
     /// the line's 64 tokens (ADR 0013 §3's S13-4 amendment, as actbench's M8
     /// run 41882026542 placed them). Data for the model only: consent never
-    /// reads it.
-    pub(crate) fn state_for(&mut self, request: &str) -> String {
+    /// reads it. `id` joins the requests a forget masks once a memory has
+    /// been in the model's view (`crate::unlog`).
+    pub(crate) fn state_for(&mut self, id: u64, request: &str) -> String {
         self.settle_in_view();
         let state = self.state_line().unwrap_or_default();
         let gap = if state.is_empty() { 0 } else { 2 };
@@ -526,14 +527,11 @@ impl Shell {
             Ok(store) => kaimem::prompt::state(&store.list(Who::User), request, room),
             Err(_) => String::new(),
         };
-        // Its one caller, `try_act`, asks for the State of the request whose
-        // id `ask_for_script` took last; the tests in `tests::unlog` fail if
-        // that changes.
         let follows = &self.memory_book.follows;
         follows.set(follows.get() || !memories.is_empty());
         let mut in_view = self.memory_book.in_view.borrow_mut();
         if follows.get() {
-            in_view.push_back(self.next_id.saturating_sub(1));
+            in_view.push_back(id);
             while in_view.len() > IN_VIEW_MAX {
                 in_view.pop_front();
             }

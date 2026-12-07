@@ -453,7 +453,7 @@ fn an_agents_which_one_goes_to_the_agent_not_the_persons_next_line() {
         "the console's own state is untouched"
     );
     // While the person's own "which one?" waits, an agent's step waits too.
-    shell.clarifying = Some(String::from("stop the build"));
+    shell.clarifying = Some((1, String::from("stop the build")));
     assert_eq!(
         step(&mut shell, badge, RR),
         format!("err {}", crate::agentstep::PERSON_ASKED)

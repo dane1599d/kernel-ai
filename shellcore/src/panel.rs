@@ -52,7 +52,7 @@ const C_LINE: &str = "C goes in the terminal";
 #[derive(Default)]
 pub(crate) struct Terminal {
     pub(crate) partial: Option<String>,
-    pub(crate) clarifying: Option<String>,
+    pub(crate) clarifying: Option<(u64, String)>,
     pub(crate) pending: Option<crate::actions::Pending>,
     pub(crate) undo_asking: Option<u64>,
     pub(crate) refused_asking: Option<(usize, u64)>,

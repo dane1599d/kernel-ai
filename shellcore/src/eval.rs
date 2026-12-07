@@ -64,15 +64,18 @@ impl Shell {
         }
         // The answer to a clarifying question joins the request it clarifies; a typed
         // command, a Rhai line or a request of its own instead leaves it.
-        if let Some(request) = self.clarifying.take()
+        if let Some((asked, request)) = self.clarifying.take()
             && reads_like_words(input)
             && split_command(input, |name| self.scope.contains(name)).is_none()
         {
             if clarify::answers(input) {
                 return self.ask_for_script(&format!("{request} {input}"));
             }
+            // Under the request's prefix, so a forget masks it as it does the
+            // request's other lines (`crate::unlog`). The line's own words are
+            // not quoted: they are logged under the request they start.
             self.host.audit(&format!(
-                "the question about \"{request}\" was left: \"{input}\" reads as a new request"
+                "request {asked}: the question about \"{request}\" was left: the next line reads as a new request"
             ));
             let note = format!(
                 "(Left the question about \"{}\".)",
