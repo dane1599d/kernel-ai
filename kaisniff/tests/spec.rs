@@ -95,9 +95,6 @@ fn audio_video_rows() {
 fn mp3_frames_are_checked() {
     let two = mp3_frames();
     assert_eq!(unknown(&two), "audio/mpeg");
-    // One frame, and the bytes stop before the next: taken as it is.
-    assert_eq!(unknown(&two[..420]), "audio/mpeg");
-    assert_eq!(unknown(&two[..4]), "audio/mpeg");
     // The next header is there and wrong.
     let mut bad = two.clone();
     bad[417] = 0;
@@ -326,10 +323,6 @@ fn nosniff() {
         sniff(b"%PDF-1.4 \x00", None, true, &l()).essence(),
         "application/octet-stream"
     );
-    assert_eq!(
-        sniff(b"%!PS-Adobe-3.0", None, true, &l()).essence(),
-        "text/plain"
-    );
     // The rest are safe and still sniffed.
     assert_eq!(sniff(&png(), None, true, &l()).essence(), "image/png");
     assert_eq!(
@@ -502,12 +495,6 @@ fn one_sample_of_each_merged_format() {
         ("mp4", mp4(), "video/mp4", None),
         ("mp3", mp3_id3(), "audio/mpeg", None),
         ("txt", b"hello".to_vec(), "text/plain", None),
-        (
-            "bin",
-            vec![0, 1, 2, 3, 0xff],
-            "application/octet-stream",
-            None,
-        ),
     ];
     for (ext, bytes, mime, reader) in cases {
         let got = unknown(&bytes);
@@ -515,10 +502,7 @@ fn one_sample_of_each_merged_format() {
         assert_eq!(reader_for(&got), reader, "{ext}");
         let name = format!("file.{ext}");
         let check = check_extension(&name, &got);
-        assert!(
-            matches!(check, ExtCheck::Agrees | ExtCheck::Unknown),
-            "{ext}: {check:?}"
-        );
+        assert_eq!(check, ExtCheck::Agrees, "{ext}");
     }
     // Every sample is a valid verdict of the right kind.
     assert!(matches!(
@@ -571,7 +555,54 @@ fn extensions_that_disagree() {
             },
         ),
         ("a.txt", "text/plain", Agrees),
-        ("a.html", "text/plain", Agrees),
+        (
+            "a.html",
+            "text/plain",
+            Disagrees {
+                expected: "text/html",
+            },
+        ),
+        ("a.htm", "text/html", Agrees),
+        (
+            "a.xhtml",
+            "text/plain",
+            Disagrees {
+                expected: "text/html",
+            },
+        ),
+        ("a.xhtml", "text/xml", Agrees),
+        ("a.xml", "text/xml", Agrees),
+        ("a.xml", "application/xml", Agrees),
+        (
+            "a.xml",
+            "text/plain",
+            Disagrees {
+                expected: "text/xml",
+            },
+        ),
+        (
+            "a.xml",
+            "application/octet-stream",
+            Disagrees {
+                expected: "text/xml",
+            },
+        ),
+        ("a.svg", "text/xml", Agrees),
+        ("a.svg", "image/svg+xml", Agrees),
+        (
+            "a.svg",
+            "text/plain",
+            Disagrees {
+                expected: "image/svg+xml",
+            },
+        ),
+        (
+            "a.svg",
+            "text/html",
+            Disagrees {
+                expected: "image/svg+xml",
+            },
+        ),
         ("a.html", "text/html", Agrees),
         (
             "a.html",
@@ -619,4 +650,98 @@ fn extensions_that_disagree() {
     for (name, essence, want) in cases {
         assert_eq!(check_extension(name, essence), *want, "{name} {essence}");
     }
+}
+
+#[test]
+fn beyond_the_standard() {
+    // Deliberate: under `nosniff` an unknown type skips PostScript with the
+    // other script-bearing patterns (the standard's list is shorter).
+    assert_eq!(
+        sniff(b"%!PS-Adobe-3.0", None, true, &l()).essence(),
+        "text/plain"
+    );
+    assert_eq!(unknown(b"%!PS-Adobe-3.0"), "application/postscript");
+    // A lone MPEG audio frame is MP3 when the bytes stop before the next one.
+    let two = mp3_frames();
+    assert_eq!(unknown(&two[..420]), "audio/mpeg");
+    assert_eq!(unknown(&two[..4]), "audio/mpeg");
+    // FLAC.
+    assert_eq!(unknown(&flac()), "audio/flac");
+    // A byte order mark counts in a header of four bytes or more.
+    for bom in [
+        [0xfe, 0xff, 0, 0],
+        [0xff, 0xfe, 0, 0],
+        [0xef, 0xbb, 0xbf, 0],
+    ] {
+        assert_eq!(unknown(&bom), "text/plain", "{bom:?}");
+        assert_eq!(
+            unknown(&bom[..3]).contains("octet"),
+            bom[0] != 0xef,
+            "{bom:?}"
+        );
+    }
+    assert_eq!(unknown(&[0xff, 0xfe]), "text/plain");
+    assert_eq!(unknown(&[0xff, 0xfe, 0x00]), "application/octet-stream");
+    assert_eq!(unknown(&[0xfe, 0xff, 0x00]), "application/octet-stream");
+    // Fonts, in the unknown path, need a byte that text lacks: a text file
+    // that begins `wOFF` or `OTTO` is text.
+    for text in [
+        &b"wOFF is a font format"[..],
+        b"OTTO is a name",
+        b"ttcf",
+        b"wOF2 notes",
+    ] {
+        assert_eq!(unknown(text), "text/plain", "{text:?}");
+    }
+    assert_eq!(unknown(&woff()), "font/woff");
+    assert_eq!(unknown(&otf()), "font/otf");
+    // `sniff_font` alone takes the bytes as they are.
+    assert_eq!(
+        sniff_font(b"wOFF is a font format", &l()),
+        Some("font/woff")
+    );
+}
+
+#[test]
+fn a_type_past_our_ceilings_is_not_a_way_to_script() {
+    let html = b"<html><script>alert(1)</script>";
+    let many: String = (0..65).map(|i| format!(";p{i}=v")).collect();
+    let pad = " ".repeat(5000);
+    let long_value = format!(";c={}", "v".repeat(5000));
+    let before_pad = format!("{pad}text/plain");
+    let cases = [
+        format!("text/plain{many}"),
+        format!("image/png{many}"),
+        format!("text/plain; charset=gbk{many}"),
+        format!("text/plain{pad}"),
+        format!("image/png{pad}"),
+        format!("text/plain{long_value}"),
+        format!("image/png{long_value}"),
+        format!("text/plain;{}", "x".repeat(5000)),
+        before_pad,
+        // An essence that is itself too long.
+        format!("text/{}", "p".repeat(5000)),
+        format!("{}/plain", "t".repeat(5000)),
+    ];
+    for ct in &cases {
+        for nosniff in [false, true] {
+            let v = sniff(html, Some(ct.as_bytes()), nosniff, &l());
+            assert_ne!(
+                v.essence(),
+                "text/html",
+                "{:?} {nosniff}",
+                &ct[..ct.len().min(40)]
+            );
+            assert_ne!(v.essence(), "text/xml", "{:?}", &ct[..ct.len().min(40)]);
+            let v = sniff(b"%PDF-1.7 \x00", Some(ct.as_bytes()), nosniff, &l());
+            assert_ne!(v.essence(), "application/pdf");
+        }
+    }
+    // Padded, the type is still the type, and the rules for it still apply.
+    assert!(is_supplied(html, &cases[0], false));
+    assert!(is_supplied(&png(), &cases[3], false));
+    assert_eq!(with(&jpeg(), &cases[1]), "image/jpeg");
+    // A value this long that does not parse at all (no type) is the
+    // standard's unknown, as any garbage is.
+    assert_eq!(with(html, "garbage"), "text/html");
 }

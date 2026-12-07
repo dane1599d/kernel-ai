@@ -55,8 +55,12 @@ pub fn scriptable(h: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// A UTF-16 or UTF-8 byte order mark.
+/// A UTF-16 or UTF-8 byte order mark, with at least a byte after it (a file
+/// of four bytes or more).
 pub fn bom(h: &[u8]) -> Option<&'static str> {
+    if h.len() < 4 {
+        return None;
+    }
     if h.starts_with(&[0xfe, 0xff])
         || h.starts_with(&[0xff, 0xfe])
         || h.starts_with(&[0xef, 0xbb, 0xbf])
@@ -267,15 +271,18 @@ pub fn font(h: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// A byte that text does not have.
+pub fn has_binary(h: &[u8]) -> bool {
+    h.iter()
+        .any(|&b| matches!(b, 0x00..=0x08 | 0x0b | 0x0e..=0x1a | 0x1c..=0x1f))
+}
+
 /// Text unless a byte that text does not have is there.
 pub fn text_or_binary(h: &[u8]) -> &'static str {
     if bom(h).is_some() {
         return "text/plain";
     }
-    let binary = h
-        .iter()
-        .any(|&b| matches!(b, 0x00..=0x08 | 0x0b | 0x0e..=0x1a | 0x1c..=0x1f));
-    if binary {
+    if has_binary(h) {
         "application/octet-stream"
     } else {
         "text/plain"

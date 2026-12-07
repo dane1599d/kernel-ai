@@ -5,10 +5,15 @@
 //!   parameter that cannot be kept (a bad name or value, a repeat of an
 //!   earlier name) is dropped and counted in `Mime::dropped`, as the standard
 //!   has it; a value in quotes may hold `\"` and `\\`. What fails is the
-//!   essence: `Empty`, `TooLong`, `NoSlash`, `BadType`, `BadSubtype`, and a
-//!   ceiling on the number of parameters.
+//!   essence: `Empty`, `TooLong`, `NoSlash`, `BadType`, `BadSubtype`. Our
+//!   ceilings never fail what the standard would parse: a value past
+//!   `max_mime` is read as far as that (`Mime::truncated`) and parameters past
+//!   `max_params` are counted in `dropped`; only an essence that does not fit
+//!   is `TooLong`.
 //! - `sniff` is the standard's algorithm, given the start of the resource and
-//!   its `Content-Type` (if any). An unknown type (none, `unknown/unknown`,
+//!   its `Content-Type` (if any: the last header's value as it came; a comma
+//!   list is not split). A value too long to read as a type is not sniffed up
+//!   to anything scriptable. An unknown type (none, `unknown/unknown`,
 //!   `application/unknown`, `*/*`, or one that does not parse) is identified
 //!   from the bytes: HTML and XML signatures, PDF, PostScript, byte order
 //!   marks (text), images, audio and video, archives, then text or binary.
@@ -19,9 +24,12 @@
 //!   the kind that sends it by mistake (the standard's four Apache headers),
 //!   so it never becomes HTML or script. `nosniff` (`parse_nosniff`) returns
 //!   the supplied type as it is, and for an unknown type it skips the
-//!   patterns that could run script (HTML, XML, PDF and PostScript).
+//!   patterns that could run script (HTML, XML, PDF and PostScript; skipping
+//!   PostScript is a deliberate deviation).
 //! - Beyond the standard: `audio/flac` (`fLaC`), fonts (TrueType, OpenType,
-//!   collections, WOFF, WOFF2, EOT; also `sniff_font` alone), and, when the
+//!   collections, WOFF, WOFF2, EOT; `sniff_font` alone, and in the unknown
+//!   path only when the header also has a byte that text lacks, since `wOFF`
+//!   and `OTTO` are text), a byte order mark only in a header of four bytes or more, a lone MPEG audio//!   frame as MP3, and, when the
 //!   result is `application/zip`, `refine_zip`: an ODF `mimetype` entry names
 //!   the document type, and a `[Content_Types].xml` entry followed by a
 //!   `word/`, `xl/` or `ppt/` entry names the OOXML one. `refine_zip` reads
@@ -90,7 +98,8 @@ impl Default for Limits {
 pub enum Error {
     /// Nothing but white space.
     Empty,
-    /// More than `Limits::max_mime` bytes.
+    /// A type and subtype that do not fit in `Limits::max_mime` bytes (the
+    /// rest of a longer value is read as far as it goes: `Mime::truncated`).
     TooLong,
     /// No `/`.
     NoSlash,
@@ -98,6 +107,4 @@ pub enum Error {
     BadType,
     /// A subtype that is empty or has such a byte.
     BadSubtype,
-    /// More than `Limits::max_params` parameters that would be kept.
-    TooManyParams,
 }

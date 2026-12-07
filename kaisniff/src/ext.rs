@@ -90,8 +90,11 @@ fn table(ext: &str) -> Option<(&'static str, &'static [&'static str])> {
         "otf" => ("font/otf", &[]),
         "woff" => ("font/woff", &[]),
         "woff2" => ("font/woff2", &[]),
-        "html" | "htm" => ("text/html", &["text/plain"]),
-        "xml" => ("text/xml", &["text/plain", "application/xml"]),
+        // A name that says script-bearing markup is not met by plain text.
+        "html" | "htm" => ("text/html", &[]),
+        "xhtml" => ("text/html", &["text/xml", "application/xhtml+xml"]),
+        "xml" => ("text/xml", &["application/xml"]),
+        "svg" => ("image/svg+xml", &["text/xml"]),
         "txt" | "text" | "log" => ("text/plain", &[]),
         _ => return None,
     })
@@ -112,8 +115,10 @@ fn extension(name: &str) -> Option<([u8; 8], usize)> {
 
 /// Compares a file name's extension with the sniffed `essence` of its
 /// content. A document extension agrees with a plain `application/zip` (the
-/// zip may be one that `refine_zip` could not read), and text types with
-/// `text/plain`.
+/// zip may be one that `refine_zip` could not read), and `.txt` with
+/// `text/plain`. An extension that names markup that can carry script (`html`,
+/// `htm`, `xhtml`, `xml`, `svg`) disagrees with any content that is not that
+/// markup, plain text included.
 pub fn check_extension(file_name: &str, essence: &str) -> ExtCheck {
     let Some((buf, n)) = extension(file_name) else {
         return ExtCheck::Unknown;

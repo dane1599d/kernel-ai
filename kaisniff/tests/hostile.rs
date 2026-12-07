@@ -115,6 +115,16 @@ fn rng(seed: u64) -> impl FnMut() -> u64 {
     }
 }
 
+fn ceiling_types() -> Vec<String> {
+    let many: String = (0..70).map(|i| format!(";p{i}=v")).collect();
+    vec![
+        format!("text/plain{many}"),
+        format!("image/png{many}"),
+        format!("text/plain{}", " ".repeat(5000)),
+        format!("image/png;c={}", "v".repeat(5000)),
+    ]
+}
+
 #[test]
 fn random_bytes_keep_the_rules() {
     let mut next = rng(0x9e37_79b9_7f4a_7c15);
@@ -167,6 +177,18 @@ fn random_bytes_keep_the_rules() {
             sniff(&b, Some(b"application/x-foo"), false, &l()),
             Verdict::Supplied(_)
         ));
+        // Our own ceilings are no way to script: the same types, padded past
+        // `max_mime` or with more parameters than `max_params`, and a
+        // scriptable header, are never HTML or XML.
+        let mut head = b"<html>".to_vec();
+        head.extend(&b);
+        for ct in ceiling_types().iter().filter(|_| i % 50 == 0) {
+            let e = sniff(&head, Some(ct.as_bytes()), false, &l()).essence();
+            assert!(
+                !matches!(e.as_str(), "text/html" | "text/xml"),
+                "{head:?} {e}"
+            );
+        }
         // And whatever it is is a type.
         assert!(sniff(&b, None, false, &l()).essence().contains('/'));
     }
@@ -260,10 +282,8 @@ fn over_long_essences_and_parameter_floods() {
         Mime::parse(&vec![b'/'; limit + 1], &l()),
         Err(Error::TooLong)
     );
-    assert_eq!(
-        Mime::parse(&vec![b' '; limit + 1], &l()),
-        Err(Error::TooLong)
-    );
+    // Padding is not an essence, but it is not a reason to fail either.
+    assert_eq!(Mime::parse(&vec![b' '; limit + 1], &l()), Err(Error::Empty));
     let huge = vec![b'a'; 10 << 20];
     assert_eq!(Mime::parse(&huge, &l()), Err(Error::TooLong));
     // A type that long is fine up to the cap; its sniffing is a plain lookup.
@@ -274,15 +294,13 @@ fn over_long_essences_and_parameter_floods() {
             .len(),
         limit - 2 + 2
     );
-    // A flood of `;` is dropped, not an error; of distinct names, an error.
+    // A flood of `;` is dropped, and so are distinct names past the cap.
     let flood = format!("a/b{}", ";".repeat(limit - 3));
     let m = Mime::parse(flood.as_bytes(), &l()).unwrap();
     assert!(m.params().is_empty());
     let many: String = (0..100).map(|i| format!(";p{i}=v")).collect();
-    assert_eq!(
-        Mime::parse(format!("a/b{many}").as_bytes(), &l()),
-        Err(Error::TooManyParams)
-    );
+    let m = Mime::parse(format!("a/b{many}").as_bytes(), &l()).unwrap();
+    assert_eq!((m.params().len(), m.dropped), (64, 36));
     // The same name over and over keeps one.
     let rep = format!("a/b{}", ";c=1".repeat(1000));
     let m = Mime::parse(rep.as_bytes(), &l()).unwrap();

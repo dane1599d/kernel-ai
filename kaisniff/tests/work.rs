@@ -87,7 +87,10 @@ fn a_supplied_type_costs_what_it_parses_to() {
     }
     ct.truncate(4090);
     let (m, asked) = counted(|| Mime::parse(ct.as_bytes(), &l()));
-    assert!(m.is_ok() || m == Err(Error::TooManyParams));
+    // The busiest is read, and what the cap leaves out is counted.
+    let m = m.unwrap();
+    assert_eq!(m.params().len(), 64);
+    assert!(m.dropped > 0);
     assert!(asked < 64 << 10, "{asked}");
     // One that is too long, or all `;`, costs nothing or the cap.
     let long = vec![b'a'; 8 << 20];

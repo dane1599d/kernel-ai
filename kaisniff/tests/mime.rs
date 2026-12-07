@@ -183,23 +183,29 @@ fn ceilings() {
         Mime::parse(b"aaaaaaaa/bbbbbbbbb", &tight),
         Err(Error::TooLong)
     );
-    // White space counts: the cap is on what was given.
-    assert_eq!(
-        Mime::parse(b"a/b                 ", &tight),
-        Err(Error::TooLong)
-    );
+    // A value past the cap is read as far as the cap: padding after the type
+    // does not stop it parsing, and what is cut is said so.
+    let m = Mime::parse(b"a/b                 ", &tight).unwrap();
+    assert_eq!((m.essence().as_str(), m.truncated), ("a/b", true));
+    assert!(!Mime::parse(b"a/b", &tight).unwrap().truncated);
+    let m = Mime::parse(b"a/b;c=1;d=2;e=3;ffffffff=4", &tight).unwrap();
+    assert!(m.truncated);
+    assert_eq!(m.param("c"), Some(&b"1"[..]));
+    // Leading white space is not counted against it.
+    let padded = format!("{}text/plain", " ".repeat(5000));
+    let m = Mime::parse(padded.as_bytes(), &l()).unwrap();
+    assert_eq!((m.essence().as_str(), m.truncated), ("text/plain", false));
+    // Only a type that does not fit is `TooLong`.
     let long = format!("{}/b", "a".repeat(4100));
     assert_eq!(Mime::parse(long.as_bytes(), &l()), Err(Error::TooLong));
-    // Parameters that would be kept, past the cap.
+    // Parameters past the cap are dropped and counted, not an error.
     let few = Limits {
         max_params: 3,
         ..l()
     };
-    assert!(Mime::parse(b"a/b;c=1;d=2;e=3", &few).is_ok());
-    assert_eq!(
-        Mime::parse(b"a/b;c=1;d=2;e=3;f=4", &few),
-        Err(Error::TooManyParams)
-    );
+    assert_eq!(Mime::parse(b"a/b;c=1;d=2;e=3", &few).unwrap().dropped, 0);
+    let m = Mime::parse(b"a/b;c=1;d=2;e=3;f=4;g=5", &few).unwrap();
+    assert_eq!((m.params().len(), m.dropped), (3, 2));
     // Repeats and bad ones do not count toward it.
     let m = Mime::parse(b"a/b;c=1;c=2;c=3;c=4;c=5;;;;", &few).unwrap();
     assert_eq!((m.params().len(), m.dropped), (1, 4));

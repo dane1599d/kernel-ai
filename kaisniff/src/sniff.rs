@@ -1,7 +1,7 @@
 //! The algorithm.
 
 use crate::mime::Mime;
-use crate::{Limits, patterns};
+use crate::{Error, Limits, patterns};
 
 /// What the content is taken to be.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,7 +71,9 @@ fn unknown(h: &[u8], scriptable: bool) -> &'static str {
         .or_else(|| patterns::image(h))
         .or_else(|| patterns::audio_video(h))
         .or_else(|| patterns::archive(h))
-        .or_else(|| patterns::font(h))
+        // A font begins with bytes that text may too (`wOFF`), so it takes a
+        // byte that text does not have.
+        .or_else(|| patterns::font(h).filter(|_| patterns::has_binary(h)))
         .unwrap_or_else(|| patterns::text_or_binary(h))
 }
 
@@ -80,10 +82,11 @@ pub fn sniff_font(content: &[u8], l: &Limits) -> Option<&'static str> {
     patterns::font(&content[..content.len().min(l.max_header)])
 }
 
-/// The type of a resource. `content` is its first bytes (the standard's
+/// The type of a resource. `content_type` is the value of the last
+/// `Content-Type` header, as it came (the caller does not split a comma
+/// list), and `content` is its first bytes (the standard's
 /// patterns read `Limits::max_header` of them; the zip refinement reads up
-/// to `Limits::max_zip`), `content_type` the raw `Content-Type` value if
-/// there is one, and `nosniff` whether `X-Content-Type-Options` said so.
+/// to `Limits::max_zip`), and `nosniff` whether `X-Content-Type-Options` said so.
 /// A `Content-Type` that does not parse is taken as unknown.
 pub fn sniff(content: &[u8], content_type: Option<&[u8]>, nosniff: bool, l: &Limits) -> Verdict {
     let h = &content[..content.len().min(l.max_header)];
@@ -98,9 +101,13 @@ pub fn sniff(content: &[u8], content_type: Option<&[u8]>, nosniff: bool, l: &Lim
 }
 
 fn classify(h: &[u8], content_type: Option<&[u8]>, nosniff: bool, l: &Limits) -> Verdict {
-    let supplied = content_type.and_then(|c| Mime::parse(c, l).ok());
-    let m = match supplied {
-        Some(m) if !is_unknown(&m) => m,
+    let m = match content_type.map(|c| Mime::parse(c, l)) {
+        Some(Ok(m)) if !is_unknown(&m) => m,
+        // A type too long to read at all may have been text/plain or an image
+        // under padding: not one to find script in.
+        Some(Err(Error::TooLong)) => return Verdict::Sniffed(unknown(h, false)),
+        // None, unknown, or a type that does not parse: the standard's
+        // unknown.
         _ => return Verdict::Sniffed(unknown(h, !nosniff)),
     };
     if nosniff {

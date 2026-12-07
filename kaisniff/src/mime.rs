@@ -18,8 +18,12 @@ pub struct Mime {
     type_: String,
     subtype: String,
     params: Vec<Param>,
-    /// Parameters that were not kept: malformed, or a name already seen.
+    /// Parameters that were not kept: malformed, a name already seen, or
+    /// past `Limits::max_params`.
     pub dropped: usize,
+    /// The value was longer than `Limits::max_mime`, so only that much was
+    /// read (the last parameter may be cut).
+    pub truncated: bool,
 }
 
 fn is_ws(b: u8) -> bool {
@@ -83,11 +87,34 @@ fn ascii_lower(b: &[u8]) -> String {
 }
 
 impl Mime {
-    /// Parses a `Content-Type` value.
+    /// Parses a `Content-Type` value. Our own ceilings do not make it fail
+    /// where the standard would not: a value past `max_mime` is read as far
+    /// as `max_mime` (`truncated`), and parameters past `max_params` are
+    /// counted in `dropped`. Only a type and subtype that do not fit are
+    /// `TooLong`, so a caller can tell that apart from a type that is
+    /// malformed.
     pub fn parse(input: &[u8], l: &Limits) -> Result<Mime, Error> {
-        if input.len() > l.max_mime {
-            return Err(Error::TooLong);
+        let mut start = 0;
+        while start < input.len() && is_ws(input[start]) {
+            start += 1;
         }
+        let input = &input[start..];
+        if input.len() > l.max_mime {
+            let cut = &input[..l.max_mime];
+            // The cut must fall after the subtype, or the essence is a prefix
+            // of another one.
+            let after = cut.iter().position(|&c| c == b'/').map_or(0, |i| i + 1);
+            if !cut[after..].iter().any(|&c| c == b';' || is_ws(c)) {
+                return Err(Error::TooLong);
+            }
+            let mut m = Mime::parse_in(cut, l).map_err(|_| Error::TooLong)?;
+            m.truncated = true;
+            return Ok(m);
+        }
+        Mime::parse_in(input, l)
+    }
+
+    fn parse_in(input: &[u8], l: &Limits) -> Result<Mime, Error> {
         let b = trim(input);
         if b.is_empty() {
             return Err(Error::Empty);
@@ -107,6 +134,7 @@ impl Mime {
             subtype: ascii_lower(sub),
             params: Vec::new(),
             dropped: 0,
+            truncated: false,
         };
         // `p` is at a `;` or at the end.
         let mut p = sub_end;
@@ -186,7 +214,8 @@ impl Mime {
             }
             let name = ascii_lower(name);
             if m.params.len() >= l.max_params {
-                return Err(Error::TooManyParams);
+                m.dropped += 1;
+                continue;
             }
             m.params.push(Param { name, value });
         }
