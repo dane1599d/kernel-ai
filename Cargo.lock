@@ -705,6 +705,7 @@ dependencies = [
  "kaimem",
  "livecore",
  "minicbor",
+ "textsafe",
  "uikit",
  "wasmhost",
  "wit-bindgen 0.63.0",
@@ -716,6 +717,7 @@ version = "0.1.0-dev"
 dependencies = [
  "minicbor",
  "termcore",
+ "textsafe",
 ]
 
 [[package]]
@@ -1813,6 +1815,7 @@ version = "0.1.0-dev"
 dependencies = [
  "kaiexif",
  "kaisniff",
+ "textsafe",
 ]
 
 [[package]]
@@ -1874,6 +1877,9 @@ dependencies = [
 [[package]]
 name = "kaimail"
 version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
+]
 
 [[package]]
 name = "kaimbr"
@@ -1894,6 +1900,7 @@ name = "kaimem"
 version = "0.1.0-dev"
 dependencies = [
  "agentabi",
+ "textsafe",
 ]
 
 [[package]]
@@ -1955,6 +1962,7 @@ dependencies = [
  "llmproto",
  "serde_json",
  "sha2 0.11.1",
+ "textsafe",
 ]
 
 [[package]]
@@ -2000,6 +2008,7 @@ name = "kaizip"
 version = "0.1.0-dev"
 dependencies = [
  "flate2",
+ "textsafe",
  "zip",
 ]
 
@@ -3365,6 +3374,10 @@ dependencies = [
  "look",
  "pc-keyboard",
 ]
+
+[[package]]
+name = "textsafe"
+version = "0.1.0-dev"
 
 [[package]]
 name = "thin-vec"

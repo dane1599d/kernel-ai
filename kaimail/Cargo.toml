@@ -11,3 +11,6 @@ publish = false
 # dependencies, no sockets, no TLS and no OS in it.
 [lib]
 doctest = false
+
+[dependencies]
+textsafe = { path = "../textsafe" }

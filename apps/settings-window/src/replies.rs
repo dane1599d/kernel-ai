@@ -249,14 +249,10 @@ pub fn change_note(answer: &[u8]) -> Option<String> {
     (!text.is_empty()).then(|| format!("settings: {text}"))
 }
 
-/// Characters that are not drawn as themselves: controls, the zero-width and
-/// direction marks, the line and paragraph separators, and the byte-order mark.
+/// Characters that are not drawn as themselves: controls, and those that draw
+/// nothing or reorder the text around them ([`textsafe::draws_nothing`]).
 fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
-        )
+    c.is_control() || textsafe::draws_nothing(c)
 }
 
 /// `text` as one line: hidden characters become spaces and it is cut.
@@ -522,6 +518,10 @@ mod tests {
         assert_eq!(s.nappable, ["files"]);
         let s = read(Read::Profiles, "qui\u{202e}et\nfocus");
         assert_eq!(s.profiles, ["focus"]);
+        // textsafe's list: the soft hyphen, the Arabic letter mark, a
+        // variation selector and the tag characters were drawn before.
+        let s = read(Read::Rules, "1 a\u{ad}b\u{61c}c\u{fe0f}d\u{e0041}e");
+        assert_eq!(s.rules[0].text, "a b c d e");
     }
 
     #[test]

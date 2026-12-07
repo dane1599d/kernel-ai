@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 doctest = false
 
 [dependencies]
+textsafe = { path = "../../textsafe" }
 comp-settings = { path = "../settings" }
 comp-settings-ui = { path = "../settings-ui" }
 comp-ui-bind = { path = "../ui-bind" }

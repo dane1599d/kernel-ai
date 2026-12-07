@@ -76,14 +76,39 @@ pub struct Memory {
     pub text: String,
 }
 
-/// Characters that show as nothing: the bidi controls and the zero-width ones
-/// (C on #650), the soft hyphen, the grapheme joiner, the Arabic letter mark,
-/// Khmer and Mongolian ignorables, the format characters, variation selectors
-/// and the tag characters. The directive check reads them as nothing
-/// (`directive::fold_char` calls this), and a memory holds one only where it
-/// is part of what shows ([`hidden_problem`]): anywhere else it could spell
-/// text the screen and the check skip and the model reads (bug hunt H2-5).
-pub(crate) fn shown_as_nothing(c: char) -> bool {
+/// Which list of characters that show as nothing a check reads a text by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Nothing {
+    /// textsafe's ([`textsafe::draws_nothing`]): what a memory made or edited
+    /// now is checked against.
+    Now,
+    /// The list as it stood before textsafe ([`shown_as_nothing_as_before`]):
+    /// a record read back from the file is checked against it, so a memory
+    /// kept then is not dropped now.
+    AsBefore,
+}
+
+impl Nothing {
+    /// Whether `c` shows as nothing by this list. The directive check reads
+    /// such a character as nothing (`directive::fold_char`), and a memory holds
+    /// one only where it is part of what shows ([`hidden_problem`]): anywhere
+    /// else it could spell text the screen and the check skip and the model
+    /// reads (bug hunt H2-5).
+    pub(crate) fn has(self, c: char) -> bool {
+        match self {
+            Nothing::Now => textsafe::draws_nothing(c),
+            Nothing::AsBefore => shown_as_nothing_as_before(c),
+        }
+    }
+}
+
+/// The list of characters that show as nothing before textsafe, unchanged:
+/// the bidi controls and the zero-width ones (C on #650), the soft hyphen, the
+/// grapheme joiner, the Arabic letter mark, Khmer and Mongolian ignorables, the
+/// format characters, variation selectors and the tag characters. Its only job
+/// is to read a record back as it was read when it was kept: do not "improve"
+/// it; textsafe is the list to improve.
+fn shown_as_nothing_as_before(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'
@@ -221,12 +246,17 @@ fn in_tag_flag(chars: &[char], at: usize) -> bool {
     TAG_FLAGS.contains(&letters.as_str())
 }
 
-/// Why `text` holds a character that shows as nothing where it is not part of
-/// what shows ([`part_of_what_shows`]), or `None`.
-fn hidden_problem(text: &str) -> Option<&'static str> {
+/// Why `text` holds a character that shows as nothing by `list` where it is
+/// not part of what shows ([`part_of_what_shows`]), or `None`. A prepended
+/// mark (the Arabic number sign U+0600 and its kin) draws a sign over the
+/// digits after it, so it is no hidden text: Arabic text with one is kept.
+fn hidden_problem(text: &str, list: Nothing) -> Option<&'static str> {
     let chars: Vec<char> = text.chars().collect();
-    let hides =
-        (0..chars.len()).any(|at| shown_as_nothing(chars[at]) && !part_of_what_shows(&chars, at));
+    let hides = (0..chars.len()).any(|at| {
+        list.has(chars[at])
+            && !textsafe::prepended_mark(chars[at])
+            && !part_of_what_shows(&chars, at)
+    });
     hides.then_some(
         "a memory cannot hold characters that do not show, but for those inside an emoji",
     )
@@ -237,6 +267,12 @@ fn hidden_problem(text: &str) -> Option<&'static str> {
 /// standing action ([`crate::directive`]). Every way a memory is made checks
 /// it: `remember`, `edit` and a file read back (C on #652).
 pub fn text_problem(text: &str) -> Option<&'static str> {
+    text_problem_by(text, Nothing::Now)
+}
+
+/// [`text_problem`], with the characters that show as nothing read by `list`:
+/// a record read back is read by the list it was kept under.
+pub(crate) fn text_problem_by(text: &str, list: Nothing) -> Option<&'static str> {
     if text.trim().is_empty() {
         return Some("a memory needs some text");
     }
@@ -250,7 +286,7 @@ pub fn text_problem(text: &str) -> Option<&'static str> {
     {
         return Some("a memory is one line of printable text");
     }
-    if let Some(why) = hidden_problem(text) {
+    if let Some(why) = hidden_problem(text, list) {
         return Some(why);
     }
     // The file finds its records by this start, so a text that had it would read
@@ -258,7 +294,7 @@ pub fn text_problem(text: &str) -> Option<&'static str> {
     if text.starts_with(RECORD_START) {
         return Some("a memory cannot start with id=");
     }
-    crate::directive::problem(text)
+    crate::directive::problem_by(text, list)
 }
 
 impl Memory {
@@ -279,7 +315,7 @@ impl Memory {
         let time = field("time")?.parse().ok()?;
         let source = field("source")?.parse().ok()?;
         let scope = Scope::parse(field("scope")?)?;
-        if words.next().is_some() || text_problem(text).is_some() {
+        if words.next().is_some() || text_problem_by(text, Nothing::AsBefore).is_some() {
             return None;
         }
         Some(Memory {

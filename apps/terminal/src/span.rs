@@ -126,18 +126,10 @@ pub struct Cleaned {
     pub cut: bool,
 }
 
-/// Characters that draw nothing or reorder what is drawn around them: the
-/// zero-width and bidirectional controls, the line and paragraph separators and
-/// the byte-order mark. A row never shows them.
+/// Characters that draw nothing or reorder what is drawn around them
+/// ([`textsafe::draws_nothing`]). A row never shows them.
 fn hidden(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
-            | '\u{FEFF}'
-    )
+    textsafe::draws_nothing(c)
 }
 
 /// `text` without control characters or [`hidden`] ones, blanks kept.
@@ -204,6 +196,11 @@ mod tests {
     fn clean_drops_characters_that_hide_or_reorder_text() {
         let c = clean("a\u{200B}b\u{202E}c\u{2066}d\u{FEFF}e\u{2028}f");
         assert_eq!(c.lines, ["abcdef"]);
+        // textsafe's list: the soft hyphen, the Arabic letter mark, the
+        // variation selectors, the Hangul filler and the tag characters too.
+        let c = clean("a\u{00AD}b\u{061C}c\u{FE0F}d\u{3164}e\u{E0041}f");
+        assert_eq!(c.lines, ["abcdef"]);
+        assert_eq!(visible("x\u{180E}y\u{E0100}z"), "xyz");
     }
 
     #[test]
