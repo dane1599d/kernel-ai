@@ -14,6 +14,7 @@ impl Shell {
         if request.is_empty() {
             return Reply::err("usage: ? <what you want done>");
         }
+        let came_ns = self.act_clock();
         let id = self.next_id;
         self.next_id += 1;
         self.host.audit(&format!(
@@ -40,7 +41,7 @@ impl Shell {
             return Reply::ok(text);
         }
         self.asked_model = true;
-        if let Some(reply) = self.try_act(id, request) {
+        if let Some(reply) = self.try_act(id, request, came_ns) {
             return reply;
         }
         let mut repair: Option<(String, String)> = None;

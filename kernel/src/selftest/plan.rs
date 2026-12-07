@@ -392,6 +392,12 @@ pub fn plan(test: SelfTest) -> Option<String> {
         // `updated`, the shell's model channel, comes just before it.
         plan.push('\n');
         plan.push_str(&kabi::plan::with_updated(shell, &updated_words(test)));
+        // The shell's line is the plan's last: the latency case's shell logs
+        // where each request's time goes before llm sees it.
+        if test == SelfTest::Latency {
+            plan.push(' ');
+            plan.push_str(kabi::plan::ACT_TIMES);
+        }
     }
     // `act-rule` stops processes the supervisor does not restart, and one
     // service it does.

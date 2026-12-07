@@ -394,6 +394,9 @@ pub struct Shell {
     /// it answered in words, and code's result line for what ran.
     asked_model: bool,
     worded: bool,
+    /// Whether requests to the model log where their time went before llm saw
+    /// them (`agentcore::gap`): the latency case's shell alone.
+    act_times: bool,
     done_line: Option<String>,
     /// The log entry the last panel line made, if it made one: what the
     /// panel's undo link undoes ([`Shell::take_panel_entry`]).
@@ -540,6 +543,7 @@ impl Shell {
             fronts: alloc::collections::BTreeMap::new(),
             asked_model: false,
             worded: false,
+            act_times: false,
             done_line: None,
             panel_entry: None,
             panel_said: None,

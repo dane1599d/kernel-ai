@@ -227,6 +227,9 @@ pub const EDITOR: &str = "editor program=comphost caps=serve+component+call+edit
 /// What starts a plan word only a test boot passes on: `test.agent=<file>`
 /// on the shell's line, `test.boot` on `pkg`'s (row P3).
 pub const TEST_WORD: &str = "test.";
+/// The latency case's word on the shell's line (S13-1): each request to the
+/// model logs where its time went in the shell before llm saw it.
+pub const ACT_TIMES: &str = "test.act_times";
 
 /// `args` as a service is started with them: its `test.` words only in a
 /// test boot. The kernel applies it at SPAWN, so a plan line alone cannot

@@ -36,6 +36,7 @@ use serde_json::Value;
 
 mod args;
 mod ask;
+mod gap;
 mod memory;
 mod target;
 
@@ -68,15 +69,25 @@ pub(crate) struct Arguments {
 impl Shell {
     /// Asks the model for one call for `request` and executes it; `None` when no
     /// call came back, so the caller falls back to today's script request.
-    pub(crate) fn try_act(&mut self, id: u64, request: &str) -> Option<Reply> {
+    /// `came_ns`: when `ask_for_script` took the line, on [`Shell::act_clock`].
+    pub(crate) fn try_act(&mut self, id: u64, request: &str, came_ns: u64) -> Option<Reply> {
+        let mut marks = gap::Marks {
+            came: came_ns,
+            began: self.act_clock(),
+            ..gap::Marks::default()
+        };
+        // Data, never consent (ADR 0010 §5): it reaches the model only.
+        // With at most 3 memories the line shares a word with (M2).
+        let state = self.state_for(request);
+        marks.state = self.act_clock();
+        let apps = crate::apps::wire(self.host.as_ref());
+        marks.apps = self.act_clock();
         let asked = ActRequest {
             line: request.to_string(),
-            // Data, never consent (ADR 0010 §5): it reaches the model only.
-            // With at most 3 memories the line shares a word with (M2).
-            state: self.state_for(request),
+            state,
             timeout_ms: SCRIPT_ROUND_MS,
             read: None,
-            apps: crate::apps::wire(self.host.as_ref()),
+            apps,
         };
         // What the model saw besides the line, which makes no memory.
         let shown = self.host.state();
@@ -90,7 +101,12 @@ impl Shell {
         });
         // The apps' reads are answered while the model thinks.
         let host = Rc::clone(&self.host);
+        marks.sent = self.act_clock();
         let answer = host.act_serving(&asked, &mut |waiting| self.serve_waiting(waiting));
+        // Logged once the call is back, so the log write is not in the gap.
+        if self.act_times {
+            self.host.audit(&marks.line(id));
+        }
         // The person's Stop ended the call, or came while a model that had
         // already taken it answered: the line stops here, with no call run and
         // no script request after it (#887's reviews).

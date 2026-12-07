@@ -604,6 +604,8 @@ fn main() -> i32 {
         })
     };
     let mut shell = Shell::new(system.clone(), DEFAULT_CONFIG);
+    // The latency case's word; SPAWN drops it in a person's boot.
+    shell.log_act_times(args.split(' ').any(|word| word == kabi::plan::ACT_TIMES));
     println!("up (restart {})", arg(&args, "restart").unwrap_or("0"));
     let mut line = vec![0u8; kabi::MAX_MESSAGE];
     let mut events = vec![0u8; kabi::event::READ_BYTES];
