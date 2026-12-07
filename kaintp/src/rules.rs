@@ -13,8 +13,9 @@ pub struct Rules {
     pub max_root_delay: Span,
     /// Largest root dispersion a server may claim (1 s).
     pub max_root_dispersion: Span,
-    /// Largest round-trip delay of one exchange (5 s); also how long a query
-    /// stays good.
+    /// Longest from sending to receipt (5 s): a later reply is
+    /// [`Error::TooSlow`](crate::Error::TooSlow), and a smaller delay than this
+    /// is all a sample may claim.
     pub max_delay: Span,
     /// The smallest error a sample is given, so honest servers with very
     /// short paths still overlap (10 ms).

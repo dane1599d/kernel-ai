@@ -209,7 +209,7 @@ fn server_order_and_delay() {
     let s = Srv::honest(nonce(1), t(T0 + 3, 0), t(T0 + 3, 1));
     assert_eq!(
         q.reply(&s.bytes(), t(T0 + 6, 0), &rules()),
-        Err(Error::BadDelay)
+        Err(Error::TooSlow)
     );
     // At the bound is fine.
     let mut q = Query::new(1, nonce(1), now()).unwrap();
@@ -367,4 +367,133 @@ fn decide_edges() {
         kaintp::decide(&v, 3, Time::unix(T0), &rules()),
         kaintp::Action::BelowFloor
     ));
+}
+
+fn liar(source: u32, theta_ms: i64) -> Sample {
+    // A liar that claims the largest root delay and dispersion, so its
+    // interval is as wide as it can be made.
+    let (mut q, b, got) = exchange(source, now(), theta_ms, 40, |s| {
+        s.root_delay = 0x0001_0000;
+        s.root_disp = 0x0001_0000;
+    });
+    q.reply(&b, got, &rules()).unwrap()
+}
+
+#[test]
+fn a_wide_liar_cannot_take_the_verdict() {
+    // H1 at 0 ms, H2 at 30 ms, a liar at -1550 ms whose interval reaches
+    // into the honest region: the liar's offset is outside it, so it is out.
+    let s = [sample(1, 0), sample(2, 30), liar(3, -1550)];
+    let v = select(&s, &rules()).unwrap();
+    assert!(
+        v.offset.as_nanos().abs() < 40_000_000,
+        "{}",
+        v.offset.as_nanos()
+    );
+    assert_eq!((v.agree, v.total), (2, 3));
+    assert!(matches!(
+        kaintp::decide(&v, 3, now(), &rules()),
+        kaintp::Action::Slew(_)
+    ));
+    // Five servers: honest at 0, 30 and 35 ms, two liars at -1550 ms.
+    let s = [
+        sample(1, 0),
+        sample(2, 30),
+        sample(3, 35),
+        liar(4, -1550),
+        liar(5, -1550),
+    ];
+    let v = select(&s, &rules()).unwrap();
+    assert!(
+        v.offset.as_nanos().abs() < 40_000_000,
+        "{}",
+        v.offset.as_nanos()
+    );
+    assert_eq!((v.agree, v.total), (3, 5));
+    // Every position of the liar among three, both signs, a range of lies.
+    for lie in [-3000, -1550, -400, 400, 1550, 3000] {
+        for pos in 0..3 {
+            let mut s = vec![sample(1, 0), sample(2, 30)];
+            s.insert(pos, liar(9, lie));
+            let v = select(&s, &rules()).unwrap();
+            assert!(v.offset.as_nanos().abs() < 40_000_000, "{lie} {pos}");
+        }
+    }
+}
+
+#[test]
+fn one_of_five_answering_cannot_step() {
+    let r = rules();
+    let v = select(&[sample(1, 999_000)], &r).unwrap();
+    assert!(matches!(
+        kaintp::decide(&v, 5, now(), &r),
+        kaintp::Action::NeedsPerson(_)
+    ));
+    // Nor a small step; a slew is still fine, a lone configured server steps.
+    let v = select(&[sample(1, 5_000)], &r).unwrap();
+    assert!(matches!(
+        kaintp::decide(&v, 5, now(), &r),
+        kaintp::Action::NeedsPerson(_)
+    ));
+    assert!(matches!(
+        kaintp::decide(&v, 1, now(), &r),
+        kaintp::Action::Step(_)
+    ));
+    let v = select(&[sample(1, 50)], &r).unwrap();
+    assert!(matches!(
+        kaintp::decide(&v, 5, now(), &r),
+        kaintp::Action::Slew(_)
+    ));
+}
+
+#[test]
+fn the_era_follows_the_floor_when_the_clock_is_wrong() {
+    // Local clock at 1970 (it lost its time), the floor in mid-2036, a server
+    // just past the 2036 wrap: read in the right era.
+    let wrap = (1i64 << 32) - 2_208_988_800;
+    let r = Rules::new(Time::unix(wrap - 1_000_000));
+    let srv = wrap + 100;
+    let mut q = Query::new(1, nonce(1), Time::unix(0)).unwrap();
+    let b = Srv::honest(nonce(1), Time::unix(srv), Time::unix(srv)).bytes();
+    let s = q.reply(&b, Time::unix(0), &r).unwrap();
+    assert_eq!(s.server_time, Time::unix(srv));
+    // The clock at 0 and the server in 2041: past 68 years, so a named
+    // overflow rather than a wrong era.
+    let r = Rules::new(Time::unix(2_300_000_000));
+    let mut q = Query::new(1, nonce(1), Time::unix(0)).unwrap();
+    let b = Srv::honest(
+        nonce(1),
+        Time::unix(2_300_000_100),
+        Time::unix(2_300_000_100),
+    )
+    .bytes();
+    assert_eq!(q.reply(&b, Time::unix(0), &r), Err(Error::Overflow));
+    // 70 years ahead of a good clock, with a floor that says so: overflow.
+    let far = T0 + 70 * 365 * 86_400;
+    let r = Rules::new(Time::unix(far - 10));
+    let mut q = Query::new(1, nonce(1), now()).unwrap();
+    let b = Srv::honest(nonce(1), Time::unix(far), Time::unix(far)).bytes();
+    assert_eq!(q.reply(&b, now(), &r), Err(Error::Overflow));
+}
+
+#[test]
+fn a_reply_after_max_delay_is_too_slow() {
+    let mut q = Query::new(1, nonce(1), now()).unwrap();
+    let b = Srv::honest(nonce(1), t(T0, 10), t(T0, 11)).bytes();
+    assert_eq!(q.reply(&b, t(T0 + 5, 1), &rules()), Err(Error::TooSlow));
+    // It was the answer: a second try is a replay.
+    assert_eq!(q.reply(&b, t(T0, 20), &rules()), Err(Error::Replayed));
+    // Exactly at the bound is read.
+    let mut q = Query::new(1, nonce(1), now()).unwrap();
+    assert!(q.reply(&b, t(T0 + 5, 0), &rules()).is_ok());
+}
+
+#[test]
+fn span_from_nanos_does_not_wrap() {
+    assert!(Span::from_nanos(1_000_000_000).is_some());
+    assert_eq!(Span::from_nanos(1_000_000_000).unwrap(), Span::from_secs(1));
+    assert!(Span::from_nanos(i64::MAX).is_none());
+    assert!(Span::from_nanos(i64::MIN).is_none());
+    assert!(Span::from_nanos(2_000_000_000 * 1_000_000_000).is_some());
+    assert!(Span::from_nanos(3_000_000_000 * 1_000_000_000).is_none());
 }

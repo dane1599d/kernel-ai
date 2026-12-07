@@ -82,8 +82,9 @@ impl Span {
     pub const fn from_millis(ms: i32) -> Span {
         Span(((ms as i64) << 32) / 1000)
     }
-    pub fn from_nanos(n: i64) -> Span {
-        Span(((i128::from(n) << 32) / 1_000_000_000) as i64)
+    /// `None` when the span does not fit (over 68 years).
+    pub fn from_nanos(n: i64) -> Option<Span> {
+        Span::from_q((i128::from(n) << 32) / 1_000_000_000)
     }
     pub(crate) fn from_q(q: i128) -> Option<Span> {
         i64::try_from(q).ok().map(Span)

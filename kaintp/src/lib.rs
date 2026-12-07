@@ -13,7 +13,7 @@
 //!   times, a server time no earlier than the floor, and a bounded round trip.
 //!   A query takes one answer: a replay is [`Error::Replayed`].
 //! * Era: the 32 bits of NTP seconds wrap in February 2036; the era is chosen
-//!   nearest the local clock's reading at receipt, so replies across the wrap
+//!   nearest the later of the local clock's reading at receipt and the floor, so replies across the wrap
 //!   read correctly.
 //! * [`select`] takes samples from several servers, keeps each server's best
 //!   once, and finds the offsets that agree; fewer than a majority is
@@ -24,7 +24,8 @@
 //!   floor is [`Action::BelowFloor`].
 //!
 //! Work and memory are bounded: a reply is read once in constant space;
-//! selection sorts at most [`MAX_SOURCES`] samples.
+//! selection keeps one sample per source in a table of at most
+//! [`MAX_SOURCES`] and sorts that.
 //!
 //! Not here: choosing servers, sockets, DNS (netcore), time zones (tzcore),
 //! random numbers (csprng) and setting the clock stay the caller's.

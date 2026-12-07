@@ -41,7 +41,10 @@ pub enum Error {
     ServerOrder,
     /// The local clock read earlier on receipt than on sending.
     ClockBackwards,
-    /// The round trip was longer than `max_delay` (or the delay is negative).
+    /// The reply came more than `max_delay` after the request was sent.
+    TooSlow,
+    /// The delay (round trip less the server's hold) is negative or over
+    /// `max_delay`.
     BadDelay,
     /// An offset or delay does not fit in 68 years.
     Overflow,
@@ -159,6 +162,13 @@ impl Query {
             return Err(Error::OriginMismatch);
         }
         self.done = true;
+        let rtt = received.checked_sub(self.sent).ok_or(Error::Overflow)?;
+        if rtt.is_negative() {
+            return Err(Error::ClockBackwards);
+        }
+        if rtt > rules.max_delay {
+            return Err(Error::TooSlow);
+        }
         self.read(buf, received, rules)
     }
 
@@ -195,8 +205,11 @@ impl Query {
         if rx == 0 || tx == 0 {
             return Err(Error::ZeroTimestamp);
         }
-        let t2 = from_ntp(rx, received).ok_or(Error::Overflow)?;
-        let t3 = from_ntp(tx, received).ok_or(Error::Overflow)?;
+        // The era is the one nearest the later of our clock and the floor, so
+        // a clock that is wrong by decades still reads the era right.
+        let pivot = received.max(rules.floor);
+        let t2 = from_ntp(rx, pivot).ok_or(Error::Overflow)?;
+        let t3 = from_ntp(tx, pivot).ok_or(Error::Overflow)?;
         if t2.secs() < 0 || t3.secs() < 0 {
             return Err(Error::BeforeEpoch);
         }
@@ -205,9 +218,6 @@ impl Query {
         }
         if t3 < t2 {
             return Err(Error::ServerOrder);
-        }
-        if received < self.sent {
-            return Err(Error::ClockBackwards);
         }
         let (q1, q2, q3, q4) = (self.sent.q(), t2.q(), t3.q(), received.q());
         let delay = (q4 - q1) - (q3 - q2);

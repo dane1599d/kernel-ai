@@ -99,7 +99,7 @@ fn selection_allocates_a_fixed_number_of_times() {
 }
 
 #[test]
-fn a_flood_of_samples_from_a_few_servers_is_one_copy_and_a_sort() {
+fn a_flood_of_samples_from_a_few_servers_stays_in_a_small_table() {
     let r = rules();
     let one = sample(1, 10);
     let two = sample(2, 12);
