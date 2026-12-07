@@ -74,7 +74,37 @@ pub(super) const CASES: &[TestCase] = &[
         forbid: START_FORBID,
         ..case("desk-start-esc", "test=desk-start-esc")
     },
+    // Kai Desk PR 8's taskbar by clicks, as `desktop` says it did each one
+    // (`kernel/src/taskbar_tests.rs`): the Notes pin sends `open notes` with
+    // no model; its item minimizes and restores; the Kai button opens Start;
+    // the Kai chip opens the pane, and Notes' maximize control moves its
+    // window to the work area's corner (`MAXIMIZED`; Notes' window service
+    // does not resize on a configure, so its frame keeps its size, and the
+    // width beside the pane is deskgeom's and deskcore's tests').
+    TestCase {
+        memory_mib: Some(1024),
+        expect: &[
+            "desk-taskbar: clicked the Notes pin",
+            "desktop: the taskbar sent \"open notes\"",
+            "desktop: window 2 \"Notes\" opened at ",
+            "desktop: window 2 minimized",
+            "desktop: window 2 restored",
+            "desktop: the Apps sheet lists ",
+            "desktop: the Kai pane opened",
+            MAXIMIZED,
+            "desktop: the Kai pane closed",
+            "desk-taskbar: the taskbar opened, minimized, restored, and moved to the corner by its maximize control",
+        ],
+        forbid: START_FORBID,
+        ..case("desk-taskbar", "test=desk-taskbar")
+    },
 ];
+
+/// Notes' frame once its maximize control is clicked with the pane open: moved
+/// to the work area's corner, still 642x454 (640x420 of content), since its
+/// window service takes no configure; the guest has no client that does, so the
+/// frame's width beside the pane is not seen on the console.
+const MAXIMIZED: &str = "desktop: window 2 moved to 0,0 size 642x454";
 
 /// [`FORBID`], and a request for the model: Start sends an app's line, never
 /// the text typed to find it.
@@ -112,3 +142,26 @@ const SHOW_FORBID: &[&str] = &[
     ROOM_WARNING,
     "reopened its windows after desktop restarted",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deskgeom::{Layout, UiState};
+
+    /// The case's expected frame is the layout's maximized corner at 1280x800,
+    /// with the pane open and closed, at Notes' size.
+    #[test]
+    fn the_taskbar_cases_frame_is_the_layouts_maximized_corner() {
+        let notes = Layout::for_screen(1280, 800, UiState { pane_open: true }).maximized;
+        let line = format!(
+            "desktop: window 2 moved to {},{} size 642x454",
+            notes.x, notes.y
+        );
+        assert_eq!(line, MAXIMIZED);
+        let closed = Layout::for_screen(1280, 800, UiState { pane_open: false }).maximized;
+        assert_eq!((closed.x, closed.y), (notes.x, notes.y));
+        // Left of the pane by the flyout margin.
+        let l = Layout::for_screen(1280, 800, UiState { pane_open: true });
+        assert_eq!(l.maximized.w, l.pane.x - deskgeom::FLYOUT_MARGIN);
+    }
+}

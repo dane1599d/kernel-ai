@@ -1,0 +1,31 @@
+# Source files over 800 lines, each with the count it may reach (`cargo xtask
+# filesize`). A file here may shrink; growing past its count fails CI's lint.
+# Split a file rather than raise its count; `cargo xtask filesize update`
+# rewrites this list from the tree.
+834 cpufeat/src/lib.rs
+833 deskcore/src/server.rs
+1463 fsserve/src/lib.rs
+1602 fsserve/src/tests.rs
+1324 goalcore/src/tests.rs
+891 infer/src/chat.rs
+853 kabi/src/call.rs
+832 kaiagent/src/tests.rs
+830 kaifs/src/allocator.rs
+974 kaifs/src/fs.rs
+1006 kaifs/tests/namespace.rs
+820 kaimail/tests/imap.rs
+910 kaimem/tests/memory_bait.rs
+870 kaipkg/src/local.rs
+985 kernel/src/ipc.rs
+1063 kernel/src/terminal.rs
+915 livecore/src/actions.rs
+826 llmproto/src/local/act.rs
+1161 modelchan/tests/trial.rs
+834 shellcore/src/tests/models.rs
+956 termcore/src/menu.rs
+867 user/src/bin/comphost/ui.rs
+955 user/src/bin/handles.rs
+1003 user/src/bin/pkg/main.rs
+1553 user/src/sys.rs
+815 wasmhost/src/tests.rs
+1048 xtask/src/actbench/tasks.rs

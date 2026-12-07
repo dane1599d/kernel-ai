@@ -192,6 +192,7 @@ mod standing_tests;
 mod start_tests;
 mod stop_tests;
 mod suspend_tests;
+mod taskbar_tests;
 mod term_tests;
 mod terminal;
 mod thread_tests;

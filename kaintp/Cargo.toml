@@ -1,0 +1,12 @@
+[package]
+name = "kaintp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# P6 groundwork (plan 6.6 L-1): an SNTP/NTPv4 client (RFC 4330, RFC 5905), the
+# clock's source of a correct UTC. `no_std` with `alloc`, sans-IO, no
+# dependencies; the server is the adversary.
+[lib]
+doctest = false

@@ -1808,6 +1808,14 @@ name = "kaicalc"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaicover"
+version = "0.1.0-dev"
+dependencies = [
+ "kaiexif",
+ "kaisniff",
+]
+
+[[package]]
 name = "kaidav"
 version = "0.1.0-dev"
 dependencies = [
@@ -1918,6 +1926,10 @@ dependencies = [
  "x25519-dalek",
  "zeroize",
 ]
+
+[[package]]
+name = "kaintp"
+version = "0.1.0-dev"
 
 [[package]]
 name = "kaipdf"
