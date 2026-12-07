@@ -4,7 +4,7 @@
 
 mod common;
 use common::*;
-use kaiws::{Config, Kind, Role, SendError, Session, frame};
+use kaiws::{Kind, Role, SendError};
 
 /// A deterministic xorshift.
 fn rng(seed: &mut u64) -> u64 {
@@ -251,23 +251,21 @@ fn what_cannot_be_sent() {
 }
 
 #[test]
-fn an_agreed_reserved_bit_is_let_through_and_the_others_are_not() {
-    let cfg = Config {
-        rsv_allowed: 0b100,
-        ..Config::default()
-    };
-    let mut c = Session::new(Role::Client, cfg);
-    let (evs, f) = run(&mut c, &hex("c1 02 68 69"), 1);
-    assert_eq!(
-        (evs, f),
-        (vec![Ev::Message(Kind::Text, b"hi".to_vec())], None)
-    );
-    let mut c = Session::new(Role::Client, cfg);
-    for b0 in [0xa1, 0x91] {
-        let mut c = Session::new(Role::Client, cfg);
-        assert_eq!(run(&mut c, &[b0, 0], 8).1.unwrap().why, kaiws::Why::Rsv);
+fn no_reserved_bit_is_ever_let_through() {
+    // No extension is agreed, so RSV1 (what permessage-deflate would use) and
+    // the others are protocol errors, on either role.
+    for b0 in [0xc1, 0xa1, 0x91, 0xf1] {
+        let mut c = client();
+        assert_eq!(
+            run(&mut c, &[b0, 2, 0x68, 0x69], 1).1.unwrap().why,
+            kaiws::Why::Rsv
+        );
+        let mut s = server();
+        assert_eq!(
+            run(&mut s, &[b0, 0x80, 0, 0, 0, 0], 1).1.unwrap().why,
+            kaiws::Why::Rsv
+        );
     }
-    let _ = &mut c;
 }
 
 #[test]
@@ -325,5 +323,4 @@ fn any_read_size_gives_the_same_events() {
         }
         assert_eq!(whole.1, None);
     }
-    let _ = frame::TEXT;
 }

@@ -27,16 +27,12 @@ pub struct Config {
     /// The most octets of one message, all fragments together. A frame that
     /// would pass it is refused from its header, before its payload is read.
     pub max_message: usize,
-    /// The reserved bits an agreed extension may use (RSV1 is 0b100); a frame
-    /// with any other is refused. None, unless the handshake agreed some.
-    pub rsv_allowed: u8,
 }
 
 impl Default for Config {
     fn default() -> Config {
         Config {
             max_message: 1 << 20,
-            rsv_allowed: 0,
         }
     }
 }
@@ -44,7 +40,7 @@ impl Default for Config {
 /// What the peer did wrong, besides the close code to answer with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
-    /// A reserved bit that no extension agreed.
+    /// A reserved bit: no extension is ever agreed.
     Rsv,
     /// An opcode that is not defined.
     Opcode,
@@ -79,7 +75,9 @@ pub enum Why {
 }
 
 /// A protocol failure: the close code to send (1002, 1007 or 1009) and why.
-/// The session refuses all later input.
+/// The session refuses all later input. If our close frame was sent already
+/// there is nothing more to send (RFC 6455 section 5.5.1: nothing follows a
+/// close): the failure then only means "drop the connection".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Failure {
     pub code: u16,
@@ -212,6 +210,12 @@ impl Session {
         self.rx_closed && self.tx_closed
     }
 
+    /// The unvalidated tail of a text message: octets held that wait for the
+    /// rest of a split character, never more than 3.
+    pub fn unchecked(&self) -> usize {
+        self.msg.len() - self.checked
+    }
+
     /// The peer's close frame arrived.
     pub fn close_received(&self) -> bool {
         self.rx_closed
@@ -312,7 +316,7 @@ impl Session {
             }
         };
         self.hdr_n = 0;
-        if h.rsv & !self.cfg.rsv_allowed != 0 {
+        if h.rsv != 0 {
             return Err(fail(Why::Rsv));
         }
         match (self.role, h.mask.is_some()) {
@@ -505,7 +509,8 @@ impl Session {
 
     /// The close frame, once: nothing may be sent after it. To answer a
     /// protocol [`Failure`] send its `code`; to answer the peer's close send
-    /// its code back.
+    /// its code back. After a failure that came when this was sent already,
+    /// there is no one to answer: drop the connection.
     pub fn close(
         &mut self,
         out: &mut Vec<u8>,

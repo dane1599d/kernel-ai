@@ -31,6 +31,19 @@ fn sha1_fips_180_vectors() {
 }
 
 #[test]
+fn sha1_digests_at_the_padding_boundaries() {
+    // From an independent implementation (Python hashlib): `n` times 'a'.
+    for (n, digest) in [
+        (55, "c1c8bbdc22796e28c0e15163d20899b65621d65a"),
+        (63, "03f09f5b158a7a8cdad920bddc29b81c18a551f5"),
+        (64, "0098ba824b5c16427bd7a1122a5a442a25ec644d"),
+        (119, "ee971065aaa017e0632a8ca6c77bb3bf8b1dfc56"),
+    ] {
+        assert_eq!(h(&sha1(&vec![b'a'; n])), digest, "{n} octets");
+    }
+}
+
+#[test]
 fn sha1_pieces_equal_whole_at_every_split() {
     let data: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
     let whole = sha1(&data);
@@ -87,12 +100,11 @@ fn rfc_6455_section_1_3_handshake() {
         &kaiws::accept_key(b"dGhlIHNhbXBsZSBub25jZQ==")[..],
         b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
     );
-    let (hs, req) = ClientHandshake::new(
+    let (mut hs, req) = ClientHandshake::new(
         "server.example.com",
         "/chat",
         *b"the sample nonce",
         &["chat", "superchat"],
-        &[],
     )
     .unwrap();
     assert_eq!(
@@ -106,7 +118,6 @@ fn rfc_6455_section_1_3_handshake() {
     let a = hs.check(reply.as_bytes()).unwrap().unwrap();
     assert_eq!(a.consumed, reply.len());
     assert_eq!(a.subprotocol.as_deref(), Some("chat"));
-    assert!(a.extensions.is_empty());
     // Frames that follow in the same read are not consumed.
     let mut more = reply.as_bytes().to_vec();
     more.extend_from_slice(&[0x81, 0x00]);

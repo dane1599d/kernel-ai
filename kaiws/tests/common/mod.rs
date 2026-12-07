@@ -57,13 +57,7 @@ pub fn server() -> Session {
 }
 
 pub fn with_cap(role: Role, max_message: usize) -> Session {
-    Session::new(
-        role,
-        Config {
-            max_message,
-            ..Config::default()
-        },
-    )
+    Session::new(role, Config { max_message })
 }
 
 /// The failure code of a stream, which must fail.

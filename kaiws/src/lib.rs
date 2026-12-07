@@ -5,10 +5,12 @@
 //! (1002, 1007 or 1009), never a panic.
 //!
 //! * [`ClientHandshake`] builds the upgrade request (the caller supplies the 16
-//!   octets of the key, the subprotocols and the extensions to offer) and
-//!   checks the 101 reply: the `Upgrade` and `Connection` tokens, the accept
-//!   value, a subprotocol that was offered and only extensions that were asked
-//!   for. permessage-deflate is neither offered nor accepted.
+//!   octets of the key and the subprotocols to offer) and checks the 101
+//!   reply: exactly one `Upgrade` header with the value `websocket`, the
+//!   `Connection` token, the accept value and a subprotocol that was offered.
+//!   No extension is asked for, so any `Sec-WebSocket-Extensions` in the reply
+//!   is refused (permessage-deflate by name). Extensions, and with them the
+//!   reserved bits, come later: any reserved bit is a protocol error now.
 //! * [`Session`] reads frames and sends them, for either [`Role`]: all three
 //!   length forms (in their shortest form only), masking with caller-supplied
 //!   keys, messages put back together from fragments with control frames
@@ -22,7 +24,9 @@
 //! looks again at no more than 3 octets of a split character.
 //!
 //! Not here: sockets, TLS, permessage-deflate and the wiring into a network
-//! stack. The caller limits ping floods and the time a close may take.
+//! stack. The caller limits ping floods and the time a close may take. A
+//! [`Failure`] after our own close frame was sent no longer has a code to
+//! answer with: it only means "drop the connection".
 
 #![no_std]
 #![forbid(unsafe_code)]

@@ -134,8 +134,7 @@ fn steady_state_messages_and_control_frames_allocate_nothing() {
         pieces
     });
     assert!(r > 20_000, "{r} events");
-    // The first message's tail may still grow the buffer once or twice.
-    assert!(calls <= 3, "{calls} allocations, {bytes} bytes");
+    assert_eq!((calls, bytes), (0, 0), "{calls} allocations");
 }
 
 #[test]
@@ -168,22 +167,30 @@ fn control_floods_and_trickled_headers_allocate_nothing() {
 }
 
 #[test]
-fn text_is_checked_once_over_not_again_at_each_fragment() {
-    // A message of 20 000 one-octet fragments stays linear: it ends well inside
-    // the time of a quadratic one only if each fragment checks a few octets.
-    // Counted, not timed: the unchecked tail never passes 3 octets, so the
-    // number of fragments does not change what a fragment costs.
+fn the_utf8_check_never_holds_more_than_a_split_character() {
+    // A message of 20 000 one-octet fragments of multi-octet characters, so
+    // characters are split across frames at every octet. Counted, not timed:
+    // after each read the octets not yet validated are at most 3, so a
+    // fragment costs the same whatever came before it.
     let mut sv = server();
     let mut w = vec![];
-    let n = 20_000;
-    for i in 0..n {
-        sv.fragment(&mut w, Kind::Text, i + 1 == n, b"a", K)
+    let text = "é€🦀".repeat(3000);
+    let bytes = text.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        sv.fragment(&mut w, Kind::Text, i + 1 == bytes.len(), &[*b], K)
             .unwrap();
     }
+    assert!(bytes.len() > 20_000);
     let mut c = with_cap(Role::Client, 1 << 20);
-    let start = std::time::Instant::now();
-    let (events, f) = drain(&mut c, &w);
-    assert_eq!((events, f), (1, None));
-    assert!(start.elapsed().as_secs() < 5);
-    assert_eq!(c.buffered(), n);
+    let (mut events, mut worst) = (0, 0);
+    // One frame (3 octets) per read, so each read ends at a fragment edge.
+    for frame in w.chunks(3) {
+        let (n, e) = c.recv(frame).unwrap();
+        assert_eq!(n, frame.len());
+        events += usize::from(e.is_some());
+        worst = worst.max(c.unchecked());
+    }
+    assert_eq!(events, 1);
+    assert!(worst > 0 && worst <= 3, "unchecked reached {worst}");
+    assert_eq!(c.buffered(), bytes.len());
 }
