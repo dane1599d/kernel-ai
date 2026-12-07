@@ -6,6 +6,8 @@
 
 #![allow(dead_code)]
 
+pub mod apng;
+
 /// The goldens' size: small, but not a multiple of 8 one way.
 pub const W: u32 = 64;
 pub const H: u32 = 48;

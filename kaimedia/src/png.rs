@@ -4,13 +4,13 @@
 //! keeps, its inflater, a row) is a fixed allowance charged to the budget
 //! first, so no pool of its own sits beside it. 16-bit
 //! samples are cut to 8, palettes and low bit depths widened, and every colour
-//! type made RGBA. An animated PNG gives its default image.
+//! type made RGBA. An animated PNG is composed by `apng`.
 
 use crate::{Budget, Error, Format, Frame, Image, Info, Limits, check_size, rgba_bytes, to_rgba};
 use png::{ColorType, Decoder, Transformations};
 use std::io::Cursor;
 
-fn bad(e: png::DecodingError) -> Error {
+pub(crate) fn bad(e: png::DecodingError) -> Error {
     match e {
         png::DecodingError::LimitsExceeded => Error::TooBig(crate::Ceiling::Bytes),
         e => Error::Bad(Format::Png, e.to_string()),
@@ -67,7 +67,7 @@ pub(crate) fn probe(bytes: &[u8], limits: &Limits) -> Result<Info, Error> {
         format: Format::Png,
         width: info.width,
         height: info.height,
-        frames: Some(1),
+        frames: Some(info.animation_control().map_or(1, |a| a.num_frames)),
     })
 }
 
@@ -94,6 +94,9 @@ pub(crate) fn decode(bytes: &[u8], budget: &mut Budget) -> Result<Image, Error> 
             ));
         }
     };
+    if reader.info().animation_control().is_some() {
+        return crate::apng::decode(reader, budget, channels);
+    }
     let size = reader
         .output_buffer_size()
         .ok_or(Error::TooBig(crate::Ceiling::Bytes))?;
@@ -125,5 +128,6 @@ pub(crate) fn decode(bytes: &[u8], budget: &mut Budget) -> Result<Image, Error> 
         width,
         height,
         frames: vec![Frame { rgba, delay_ms: 0 }],
+        loops: None,
     })
 }

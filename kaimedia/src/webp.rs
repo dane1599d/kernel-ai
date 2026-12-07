@@ -136,5 +136,6 @@ pub(crate) fn decode(bytes: &[u8], budget: &mut Budget) -> Result<Image, Error> 
         width,
         height,
         frames,
+        loops: None,
     })
 }

@@ -17,10 +17,16 @@
 //! Nothing here panics on any input (`tests/hostile.rs`, and the fuzz target
 //! `fuzz/fuzz_targets/media_decode.rs`).
 //!
-//! Not yet: colour profiles (ICC, gAMA) are ignored, so pixels are as stored.
-//! An animated PNG gives its default image only. Nothing in the OS uses this
-//! crate yet.
+//! An animated PNG (APNG) is composed like a GIF: each frame is the whole canvas
+//! with its `fcTL` placed, blended (source, over) and disposed (none,
+//! background, previous), and carries its delay. The saved "previous" canvas
+//! and the working canvas count toward [`Limits::max_bytes`] like any buffer.
+//!
+//! Not yet: colour profiles (ICC, gAMA) are ignored, so pixels are as stored,
+//! and only an APNG's loop count is read (see [`Image::loops`]). Nothing in the
+//! OS uses this crate yet.
 
+mod apng;
 mod gif;
 mod jpeg;
 mod png;
@@ -133,6 +139,10 @@ pub struct Image {
     pub height: u32,
     /// At least one; more for an animation.
     pub frames: Vec<Frame>,
+    /// How many times an animation plays, 0 for forever: read from an
+    /// animated PNG's `acTL`. `None` for every other image (a still one, and
+    /// a GIF or WebP, whose loop counts are not read yet).
+    pub loops: Option<u32>,
 }
 
 /// What a file's header says, without decoding its pixels.
@@ -141,7 +151,8 @@ pub struct Info {
     pub format: Format,
     pub width: u32,
     pub height: u32,
-    /// The frame count, when the header says it (GIF's does not).
+    /// The frame count, when the header says it (GIF's does not). An animated
+    /// PNG's is its `acTL`'s.
     pub frames: Option<u32>,
 }
 

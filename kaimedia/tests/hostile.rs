@@ -13,6 +13,8 @@ mod harness;
 mod samples;
 
 // Hand-built inputs: what they share, then a file for each format.
+#[path = "hostile/apng.rs"]
+mod apng;
 #[path = "hostile/ceilings.rs"]
 mod ceilings;
 #[path = "hostile/crafted.rs"]
@@ -29,6 +31,26 @@ mod webp;
 use harness::media_decode;
 use kaimedia::{Ceiling, Error, Format, Limits, decode, probe};
 
+/// An animated PNG with every dispose and blend op, its default image apart
+/// from the animation or the first frame.
+fn apng_sample(apart: bool) -> Vec<u8> {
+    use ::png::{
+        BlendOp::{Over, Source},
+        DisposeOp,
+    };
+    use DisposeOp::{Background, Previous};
+    use samples::apng::{Fr, apng};
+    let whole = |x: u32, y: u32| [(x * 7) as u8, (y * 9) as u8, 40, 255];
+    let default = samples::rgba(16, 12, true);
+    let frames = [
+        Fr::at(0, 0, 16, 12, whole),
+        Fr::at(3, 2, 8, 5, |i, j| [i as u8, j as u8, 9, 120]).ops(Background, Over),
+        Fr::at(1, 1, 5, 5, |i, j| [j as u8, i as u8, 200, 90]).ops(Previous, Over),
+        Fr::at(6, 6, 9, 6, |i, j| [i as u8, 50, j as u8, 255]).ops(DisposeOp::None, Source),
+    ];
+    apng(16, 12, 3, apart.then_some(&default[..]), &frames)
+}
+
 /// Every sample, by name.
 fn all() -> Vec<(String, Vec<u8>)> {
     let mut out: Vec<(String, Vec<u8>)> = samples::pngs()
@@ -43,6 +65,8 @@ fn all() -> Vec<(String, Vec<u8>)> {
         samples::webp(&rgba, samples::W, samples::H, true),
     ));
     let small = samples::rgba(16, 12, true);
+    out.push((String::from("apng"), apng_sample(false)));
+    out.push((String::from("apng-default-apart"), apng_sample(true)));
     out.push((
         String::from("webp-animated"),
         samples::webp_animated(16, 12, &[(small.clone(), 30), (small, 70)]),
