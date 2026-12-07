@@ -86,6 +86,14 @@ pub enum Told {
     /// The scale `desktop` prefers changed (`registry.scale`) while windows
     /// were open and no new `desktop` came: every window is drawn again at it.
     Scale,
+    /// `desktop` configured the app's `window` to this content size in
+    /// logical px (a maximize, a restore, an edge drag, the pane opening
+    /// beside a maximized window): the app's window takes it and draws again.
+    Resize {
+        window: u32,
+        width: u32,
+        height: u32,
+    },
 }
 
 struct Window {
@@ -109,6 +117,9 @@ struct Window {
     unsaved: bool,
     /// Whether `desktop` was last told it is kept from the agent.
     agent_private: bool,
+    /// The serial of the last configure not yet acknowledged: the next
+    /// picture's commit says `ack_configure` first.
+    ack: Option<u32>,
 }
 
 /// `logical` px at `scale` in buffer px, rounded to the nearest as
@@ -218,6 +229,13 @@ impl Desk {
             let back = 1 - win.front;
             win.front = back;
             let mut requests = Vec::new();
+            if let Some(serial) = win.ack.take() {
+                encode(
+                    &mut requests,
+                    win.toplevel,
+                    Request::AckConfigure { serial },
+                );
+            }
             encode(
                 &mut requests,
                 win.surface,
@@ -241,7 +259,17 @@ impl Desk {
                 calls: calls(&requests),
             });
         }
-        // New, or a new size: a window of its own from the start.
+        // The same window at a new size (a configure): its surface and
+        // toplevel stay, so it keeps its place, its state and the focus; it
+        // moves to a pool of the new size and the old one goes after.
+        if self
+            .windows
+            .iter()
+            .any(|win| win.app == app && win.scale == scale)
+        {
+            return Err(self.regrow(app, frame, (w, h), &tree));
+        }
+        // New: a window of its own from the start.
         let mut requests = self.forget(app);
         let seat = self.seat.is_none().then(|| self.id());
         if let Some(seat) = seat {
@@ -262,6 +290,7 @@ impl Desk {
             bound: Vec::new(),
             unsaved: false,
             agent_private: false,
+            ack: None,
         };
         let pool_bytes = PAGE as u32 + BUFFERS * win.buffer_bytes();
         encode(&mut requests, REGISTRY, bind(POOL, "pool", win.pool));
@@ -329,6 +358,79 @@ impl Desk {
             target,
             calls: calls(&requests),
         })
+    }
+
+    /// Moves the open window `app` to new buffers of `size` logical px.
+    fn regrow(&mut self, app: u32, frame: &Frame, size: (u32, u32), tree: &[u8]) -> Open {
+        let new_pool = self.id();
+        let new_buffers = [self.id(), self.id()];
+        let Some(at) = self.windows.iter().position(|w| w.app == app) else {
+            unreachable!("regrow is for an open window");
+        };
+        let win = &mut self.windows[at];
+        let (old_pool, old_buffers) = (win.pool, win.buffers);
+        win.pool = new_pool;
+        win.buffers = new_buffers;
+        (win.width, win.height, win.front) = (size.0, size.1, 0);
+        let pool_bytes = PAGE as u32 + BUFFERS * win.buffer_bytes();
+        let mut requests = Vec::new();
+        encode(&mut requests, REGISTRY, bind(POOL, "pool", win.pool));
+        encode(
+            &mut requests,
+            win.pool,
+            Request::PoolCreate { size: pool_bytes },
+        );
+        for (n, &buffer) in win.buffers.iter().enumerate() {
+            let t = win.target(n);
+            let made = Request::PoolBuffer {
+                id: buffer,
+                offset: t.offset,
+                width: t.width,
+                height: t.height,
+                stride: t.stride,
+                format: Format::Xrgb8888,
+            };
+            encode(&mut requests, win.pool, made);
+        }
+        if let Some(serial) = win.ack.take() {
+            encode(
+                &mut requests,
+                win.toplevel,
+                Request::AckConfigure { serial },
+            );
+        }
+        encode(
+            &mut requests,
+            win.surface,
+            Request::Attach {
+                buffer: win.buffers[0],
+            },
+        );
+        let (bw, bh) = win.buffer_size();
+        let all = Rect {
+            x: 0,
+            y: 0,
+            w: bw,
+            h: bh,
+        };
+        encode(&mut requests, win.surface, Request::DamageBuffer(all));
+        encode(&mut requests, win.surface, Request::Commit);
+        if !frame.title.is_empty() {
+            encode(&mut requests, win.toplevel, Request::SetTitle(&frame.title));
+        }
+        push_private(&mut requests, win, frame);
+        push_tree(&mut requests, win.a11y, tree);
+        push_state(&mut requests, win, frame);
+        for buffer in old_buffers {
+            encode(&mut requests, buffer, Request::BufferDestroy);
+        }
+        encode(&mut requests, old_pool, Request::PoolDestroy);
+        let target = win.target(0);
+        Open {
+            pool_bytes,
+            target,
+            calls: calls(&requests),
+        }
     }
 
     /// The app closed `app`: the requests that end its window, if it had one.
@@ -445,8 +547,25 @@ impl Desk {
             }
             let by_toplevel = self.windows.iter().find(|w| w.toplevel == header.object);
             if let Some(w) = by_toplevel {
-                if Event::decode(Interface::Toplevel, header.opcode, args) == Ok(Event::Close) {
-                    out.push(Told::Close(w.app));
+                let app = w.app;
+                match Event::decode(Interface::Toplevel, header.opcode, args) {
+                    Ok(Event::Close) => out.push(Told::Close(app)),
+                    Ok(Event::Configure {
+                        serial,
+                        width,
+                        height,
+                        ..
+                    }) => {
+                        if let Some(w) = self.window(app) {
+                            w.ack = Some(serial);
+                        }
+                        out.push(Told::Resize {
+                            window: app,
+                            width,
+                            height,
+                        });
+                    }
+                    _ => {}
                 }
                 continue;
             }

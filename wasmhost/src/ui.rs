@@ -384,6 +384,25 @@ impl CoreInstance {
         }
     }
 
+    /// `desktop` configured `window` to `width` by `height` logical px (a
+    /// maximize, a restore, an edge drag): the tree lays out again at that
+    /// size and its whole picture is kept for comphost. The app is not asked
+    /// anything: its tree is retained and uikit lays it out, so a layout of
+    /// `fill` nodes follows the window; only a code view's grid is told to the
+    /// app afterwards, as for any commit. A window the app has closed is
+    /// ignored; the size is as `view.open` bounds it.
+    pub fn ui_resize(&mut self, window: u32, width: u16, height: u16) {
+        let host = &mut self.store.data_mut().ui;
+        let Ok(w) = host.ui.window(window) else {
+            return;
+        };
+        w.resize(width.max(1), height.max(1));
+        if let Err(why) = host.commit(window) {
+            host.notes
+                .push(format!("window {window} could not be resized: {why:?}"));
+        }
+    }
+
     /// Lets the app keep its windows from the agent (`set-agent-private`), for
     /// an app the system image grants it, never from its own manifest. Without
     /// it, the call traps.
