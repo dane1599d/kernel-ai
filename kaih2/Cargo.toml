@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 # P6 groundwork (plan 4.1 B-16, milestone B5's HTTP/2), host-only: HPACK (RFC
-# 7541) now, the HTTP/2 frame codec (RFC 9113) in a second change. `no_std` with
+# 7541) and the HTTP/2 frame codec and connection state (RFC 9113). `no_std` with
 # `alloc`, sans-IO, no dependencies; the peer is treated as the adversary.
 [lib]
 doctest = false
