@@ -4,31 +4,44 @@
 //! [`process`] takes the URL as text and gives the MIME type and the body:
 //! leading and trailing C0 controls and spaces are stripped, tabs and newlines
 //! removed, the fragment dropped; the part before the first `,` is the type
-//! (white space trimmed), the rest is percent-decoded, and a type that ends in
-//! `;base64` (spaces allowed before `base64`, any case) says the decoded body is
-//! base64 text, which is decoded again, and fails if it is not valid. The type
-//! is read by kaisniff's `Mime::parse` (the WHATWG MIME Sniffing parser); one
-//! that is empty, starts with `;` (then `text/plain` is put before it) or does
-//! not parse is `text/plain;charset=US-ASCII`.
+//! (spaces trimmed, and only spaces: a form feed is a control, which the URL
+//! parser writes `%0C`, so it stays in the type), the rest is percent-decoded,
+//! and a type that ends in `;base64` (spaces allowed before `base64`, any case)
+//! says the decoded body is base64 text, which is decoded again, and fails if
+//! it is not valid. The type is read by kaisniff's `Mime::parse` (the WHATWG
+//! MIME Sniffing parser). A type that is empty or does not parse is
+//! `text/plain;charset=US-ASCII`; one that starts with `;` has `text/plain`
+//! put before it (`;charset=x` is `text/plain;charset=x`).
 //!
-//! Limits, on purpose:
+//! Limits and deviations, on purpose:
 //! - A URL longer than [`MAX_DATA_URL`] bytes is [`Error::TooLong`], before any
 //!   work; the body can never be longer than the URL. Browsers cap data URLs
 //!   too, and this one is a number the caller can read.
-//! - A type longer than kaisniff's `max_mime` (4096) is read as far as that and
-//!   its later parameters are lost, as `Mime::truncated` says.
+//! - The type is read by kaisniff within its limits: only the first 4096 bytes
+//!   (after `%XX` encoding), at most 64 parameters. A type whose essence does
+//!   not fit, or whose cut leaves no `;` or space after the `/`, is read as one
+//!   that does not parse: the default type. The work on a type is bounded by
+//!   those 4096 bytes, not by the length of the URL.
 //! - A control or non-ASCII byte in the type is read as the URL parser writes it,
-//!   `%XX` (`charset=é` is the value `%C3%A9`); the query and path sets that
-//!   also encode a space or a quote are not applied to it.
+//!   `%XX` (`charset=é` is the value `%C3%A9`). The other encode sets are not
+//!   applied: after a `?` in the type the query set would also encode a space,
+//!   `"`, `<` and `>`, and here they stay as they are.
 //! - A URL with `//` after `data:` has an authority, and the URL standard parses
-//!   it as a host and port; here the host is read as `origin::parse_url` reads
-//!   one, stricter than the standard: a host or port that is not valid is
-//!   [`Error::BadUrl`]. Nothing else of the URL standard is applied.
+//!   it as a host and port. Here it is read as `origin::parse_url` reads one,
+//!   which differs from the standard both ways. Stricter: a host with a byte
+//!   outside letters, digits and `-._~`, a port with leading zeros past five
+//!   digits or past 65535, and an authority longer than `MAX_URL` (8192) bytes
+//!   are [`Error::BadUrl`]. Laxer: a bracketed host is only checked for hex
+//!   digits, `:` and `.`, so `data://[:]/,X` is accepted. Nothing else of the URL
+//!   standard is applied.
+//! - `data:/` and `data://` followed by a path are read as the text they are,
+//!   not as a serialized URL: dot segments, an empty port or password are not
+//!   normalized, so `data:/,a/../b` has the body `a/../b`.
 //!
 //! Every pass over the input is one pass: nothing here is more than linear in
 //! the length of the URL, and no input makes a panic.
 
-use crate::origin::parse_url;
+use crate::origin::{MAX_URL, parse_url};
 use alloc::vec::Vec;
 use kaisniff::{Limits, Mime};
 
@@ -82,6 +95,9 @@ pub fn process(url: &str) -> Result<DataUrl, Error> {
             .iter()
             .position(|b| matches!(b, b'/' | b'?'))
             .unwrap_or(after.len());
+        if end > MAX_URL - 7 {
+            return Err(Error::BadUrl);
+        }
         // An empty host is allowed for a scheme that is not special (`data:///x`).
         let ok = end == 0 || {
             let mut probe = Vec::from(&b"data://"[..]);
@@ -96,14 +112,14 @@ pub fn process(url: &str) -> Result<DataUrl, Error> {
         }
     }
     let comma = rest.iter().position(|&b| b == b',').ok_or(Error::NoComma)?;
-    let mime_text = trim_ws(&rest[..comma]);
+    let mime_text = trim_spaces(&rest[..comma]);
     let mut body = percent_decode(&rest[comma + 1..]);
     let mut mime_text = mime_text;
     if let Some(head) = base64_flag(mime_text) {
         body = forgiving_base64(&body).ok_or(Error::BadBase64)?;
         mime_text = head;
     }
-    let mime = parse_type(&encode_c0(mime_text));
+    let mime = parse_type(mime_text);
     Ok(DataUrl { mime, body })
 }
 
@@ -137,17 +153,18 @@ fn encode_c0(t: &[u8]) -> Vec<u8> {
 }
 
 fn parse_type(t: &[u8]) -> Mime {
-    let default = || {
-        Mime::parse(DEFAULT_TYPE.as_bytes(), &Limits::default())
-            .expect("the default type is a valid type")
-    };
     let limits = Limits::default();
+    let default =
+        || Mime::parse(DEFAULT_TYPE.as_bytes(), &limits).expect("the default type is a valid type");
+    // Only the first `max_mime` bytes are read, and encoding keeps prefixes, so
+    // cutting before it gives the same type with work bounded by that.
+    let t = &t[..t.len().min(limits.max_mime + 1)];
+    let mut v = Vec::new();
     if t.first() == Some(&b';') {
-        let mut v = Vec::from(&b"text/plain"[..]);
-        v.extend_from_slice(t);
-        return Mime::parse(&v, &limits).unwrap_or_else(|_| default());
+        v.extend_from_slice(b"text/plain");
     }
-    Mime::parse(trim_ws(t), &limits).unwrap_or_else(|_| default())
+    v.extend_from_slice(&encode_c0(t));
+    Mime::parse(&v, &limits).unwrap_or_else(|_| default())
 }
 
 /// ASCII white space (Infra): tab, line feed, form feed, carriage return, space.
@@ -155,20 +172,14 @@ fn is_ws(b: u8) -> bool {
     matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' ')
 }
 
-fn trim_ws(mut b: &[u8]) -> &[u8] {
-    while let [f, r @ ..] = b {
-        if is_ws(*f) {
-            b = r;
-        } else {
-            break;
-        }
+/// Only U+0020: the other white space is gone (tab, line feed, carriage return)
+/// or a control the URL parser has turned into `%XX` (form feed).
+fn trim_spaces(mut b: &[u8]) -> &[u8] {
+    while let [b' ', r @ ..] = b {
+        b = r;
     }
-    while let [r @ .., l] = b {
-        if is_ws(*l) {
-            b = r;
-        } else {
-            break;
-        }
+    while let [r @ .., b' '] = b {
+        b = r;
     }
     b
 }

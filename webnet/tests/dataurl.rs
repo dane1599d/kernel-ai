@@ -41,7 +41,41 @@ fn data_urls_that_succeed() {
         ("data:;charset=x,X", "text/plain;charset=x", b"X"),
         ("data:;,X", "text/plain", b"X"),
         ("data:   text/html  ,X", "text/html", b"X"),
-        ("data:\u{c}text/html\u{c},X", "text/html", b"X"),
+        ("data:\u{c}text/html\u{c},X", "%0ctext/html%0c", b"X"),
+        ("data:text/plain\u{c},X", "text/plain%0c", b"X"),
+        ("data:x/x;base64\u{c},WA", "x/x", b"WA"),
+        ("data:x/x;base64\u{c};base64,WA", "x/x", b"X"),
+        ("data:text/plain%20,X", "text/plain%20", b"X"),
+        ("data:†/†,X", "%e2%80%a0/%e2%80%a0", b"X"),
+        ("data:\u{0},%FF", DEF, &[255]),
+        ("data:%00,%FF", DEF, &[255]),
+        ("data:x/x;base64;charset=x,WA", "x/x;charset=x", b"WA"),
+        ("data:;base64;,WA", "text/plain", b"WA"),
+        (
+            "data:  ;charset=x   ;  base64,WA",
+            "text/plain;charset=x",
+            b"X",
+        ),
+        ("data:text/plain;charset =x,X", "text/plain", b"X"),
+        (
+            "data:text/plain;charset=\"x\",X",
+            "text/plain;charset=x",
+            b"X",
+        ),
+        (
+            "data:text/plain;CHARSET=\"X\",X",
+            "text/plain;charset=X",
+            b"X",
+        ),
+        (
+            "data:text/plain;Charset=UTF-8,X",
+            "text/plain;charset=UTF-8",
+            b"X",
+        ),
+        // Read as text, not as a serialized URL (see the module doc).
+        ("data:/,a/../b", DEF, b"a/../b"),
+        ("data:/a,b/./c", DEF, b"b/./c"),
+        ("data://h:00080/,X", DEF, b"X"),
         (
             "data:text/html;charset=utf-8;base64 ,PGI+",
             "text/html;charset=utf-8",
@@ -142,6 +176,10 @@ fn forgiving_base64_vectors() {
     let t: &[(&str, Option<&[u8]>)] = &[
         ("", Some(b"")),
         ("abcd", Some(&[105, 183, 29])),
+        ("ab = =", Some(&[105])),
+        ("ab\u{1f600}", None),
+        ("/A", Some(&[252])),
+        ("AAA/", Some(&[0, 0, 63])),
         (" abcd", Some(&[105, 183, 29])),
         ("abcd ", Some(&[105, 183, 29])),
         (" abcd===", None),
@@ -295,54 +333,91 @@ fn big_and_odd_inputs_stay_linear_and_never_panic() {
     );
 }
 
-/// Random strings built from the pieces that matter: nothing panics and the body
-/// is never longer than the input.
+/// Random URLs built from the pieces that matter: nothing panics, the body is
+/// never longer than the input, and a base64 body is at most three quarters of
+/// its text. Most start with `data:`, and many carry `;base64,`.
 #[test]
 fn random_urls() {
-    let parts = [
-        "data:",
-        "DATA:",
+    let ty = [
         ";",
-        ",",
-        "base64",
-        "BASE64",
         " ",
-        "=",
-        "%",
-        "%4",
-        "%41",
-        "#",
-        "?",
-        "/",
-        "//",
         "text/plain",
+        "x/x",
         "charset=",
         "\"",
         "\\",
-        "\u{0}",
-        "\t",
-        "\n",
         "\u{c}",
         "é",
-        "+",
-        "A",
-        "WA",
+        "%",
+        "=",
+        "?",
+        "/",
+        "//",
         "[",
         ":",
         "@",
+        "BASE64",
+        "base64",
+        "\u{0}",
+        "\t",
+    ];
+    let body = [
+        "%", "%4", "%41", "%2B", "=", "==", "A", "WA", "ab", "+", "/", " ", "\n", "\u{c}", "é",
+        "#", "?", ",", "-",
     ];
     let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let (mut b64_ok, mut b64_bad, mut plain_ok) = (0, 0, 0);
     for _ in 0..50_000 {
-        let mut s = String::new();
-        for _ in 0..(1 + x % 12) {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            s.push_str(parts[(x % parts.len() as u64) as usize]);
+        let mut s = String::from(["data:", "DATA:", "data:", "da:", ""][(next() % 5) as usize]);
+        for _ in 0..(next() % 5) {
+            s.push_str(ty[(next() % ty.len() as u64) as usize]);
         }
-        if let Ok(d) = process(&s) {
-            assert!(d.body.len() <= s.len(), "{s:?}");
-            assert!(!d.mime.type_().is_empty() && !d.mime.subtype().is_empty());
+        let b64 = next() % 3 != 0;
+        if b64 {
+            s.push_str([";base64,", ";BASE64,", "; base64,"][(next() % 3) as usize]);
+        } else {
+            s.push(',');
+        }
+        let head = s.len();
+        for _ in 0..(next() % 10) {
+            s.push_str(body[(next() % body.len() as u64) as usize]);
+        }
+        match process(&s) {
+            Ok(d) => {
+                assert!(d.body.len() <= s.len(), "{s:?}");
+                assert!(!d.mime.type_().is_empty() && !d.mime.subtype().is_empty());
+                if b64 {
+                    assert!(d.body.len() <= (s.len() - head) * 3 / 4, "{s:?}");
+                    b64_ok += 1;
+                } else {
+                    plain_ok += 1;
+                }
+            }
+            Err(Error::BadBase64) => b64_bad += 1,
+            Err(_) => {}
         }
     }
+    assert!(b64_ok > 1000 && b64_bad > 1000 && plain_ok > 1000);
+}
+
+#[test]
+fn the_authority_and_the_type_are_bounded_before_they_are_copied() {
+    let host = |n: usize| format!("data://{}/,X", "a".repeat(n));
+    assert!(process(&host(webnet::origin::MAX_URL - 7)).is_ok());
+    assert_eq!(
+        process(&host(webnet::origin::MAX_URL - 6)).err(),
+        Some(Error::BadUrl)
+    );
+    // A type as long as the cap, of bytes that each become three: read, bounded.
+    let ty = "\u{e9}".repeat((MAX_DATA_URL - 8) / 2);
+    let d = process(&format!("data:{ty},X")).unwrap();
+    assert_eq!(d.mime.serialize(), DEF.as_bytes());
+    let d = process(&format!("data:;{ty},X")).unwrap();
+    assert_eq!(d.body, b"X");
 }
