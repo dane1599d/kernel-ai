@@ -2,7 +2,7 @@
 
 Status: a work map, 2026-11-18. The founder lifted the v0.1-tag gate on agent features that day (v0.1 ships from `release/v0.1`), so the OS half of [ADR 0013](../adr/0013-agents.md) lands on main now. This plan adds no product decision. It cuts what ADR 0013 already approved (its "after the v0.1 tag" phase, about 11,000 lines est., plus P5 task 14's ~500) into one PR per row, in [p1-agent-core.md](p1-agent-core.md)'s format. Anything that needed a new product answer went to the manager as a founder question (section 6) and is not decided here.
 
-**Status, 2026-12-06 (X2 part 1).** Every row but S2, M2 and X2 is merged, and each boot case the rows name is in `xtask/src/cases/`'s tables, which `ci.yml`'s shards deal out. M1's `memory-volume` is the `mem-volume` and `mem-volume-all` cases. X2's decisions rows and ADR 0013's status are still to come.
+**Status, 2026-12-06 (X2 part 3).** Every row but S2 and X2 is merged. Each boot case the rows name is in `xtask/src/cases/`'s tables, which `ci.yml`'s shards deal out under KVM and TCG (`every_agents_row_case_is_in_the_shards` holds it). The decisions rows for what the merged rows decided are in `docs/decisions/rows/` (X2 parts 2 and 3; P5, X1 and Q2-Q4 had theirs already). S2 waits on the founder's answer on admitting the embedder, and X2 closes after S2, with ADR 0013's status, which is the founder's.
 
 | Row | Status | PRs |
 |---|---|---|
@@ -11,10 +11,10 @@ Status: a work map, 2026-11-18. The founder lifted the v0.1-tag gate on agent fe
 | F1 | merged | #1025, #1274 |
 | F2 | merged | #982, #1047, #1059, #1963 (`agent-badge`) |
 | F3 | merged | #998, #1008, #1010, #1824 (`agent-preempt`) |
-| F4 | merged | #1046, #1076, #1833 (`agent-spill`), #1834, #1840; S13-1's unmeasured half #1835 |
+| F4 | merged | #1046, #1076, #1833 (`agent-spill`), #1834, #1840; S13-1's unmeasured half #1835, and its follow-ups #1982 (the hold) and #1999 (agents' own slot) |
 | F5 | merged | #1864 (`agent-quota`), #1865 |
 | M1 | merged | #1049, #1965 (`mem-volume`), #1972 (`mem-volume-all`) |
-| M2 | **open**: part 2, #1976 | #1823, #1826, #1829 (`mem-remember`) |
+| M2 | merged | #1823, #1826, #1829 (`mem-remember`), #1976, #1990 (`mem-forgets`) |
 | M3 | merged | #1843 (`mem-settings`), #1850, #1853 |
 | S1 | merged | #1049 |
 | S2 | **open**: it waits on the founder's answer on admitting the embedder | #1019, #1859, #1917, #1935; #1955 has the admission rule |
@@ -24,12 +24,12 @@ Status: a work map, 2026-11-18. The founder lifted the v0.1-tag gate on agent fe
 | G2 | merged | #1092, #1885 (`goal-set`) |
 | G3 | merged | #1822 (`goal-checkin`), #1937 (`goal-answer`) |
 | P1 | merged | #1183 |
-| P2 | merged | #1821, #1886 |
+| P2 | merged, in `kai-package 1` (ADR 0013 section 6), not a format 2 | #1821, #1886 |
 | P3 | merged | #1860, #1862, #1866, #1869, #1870, #1871 (`agent-pkg-run`) |
 | P4 | merged | #1884, #1891, #1898, #1912, #1913 (`agent-pkg-install`), #1936, #1958 |
 | P5 | merged | #1072, #1083, #1925 (`agent-net-budget`), #1939 |
 | X1 | merged | #1048, #1858 (`maint-propose`), #1882, #1895, #1920 |
-| X2 | part 1 is this status | – |
+| X2 | **open**: it closes after S2 | #1981, #1984, X2 part 3 |
 
 Sizes are estimates (est.). "Needs" names rows or PRs that must merge first. "Gate" is what must pass beyond the PR's own host tests and lint; "fluency" means `fluency-model.yml` at 47/50 or better and "actbench" S02-1's thresholds on seeds 42, 1 and 2, both on GitHub runners only. A boot case runs in `ci.yml`'s shards under KVM and TCG with the mock model, in the owning lane's table in `xtask/src/cases/`.
 
@@ -53,8 +53,8 @@ Every ADR 0013 host crate, each `no_std` and host-tested, wired into nothing: `a
 
 | # | Task | Lane | Needs | Gate | Boot case | Size |
 |---|---|---|---|---|---|---|
-| M1 | **The `memory` volume.** Unreserve `memory` in `kaifs::vol`; one-hour snapshot retention; a purge drops every snapshot holding a record; no route for any app | S-engine's turn | – | kaifs host tests for retention and purge | `memory-volume`: a purged record is in no snapshot after a reboot | S (~300) |
-| M2 | **Memory rows.** `memory_remember`, `memory_list`, `memory_search`, `memory_edit`, `memory_forget`, `memory_forget_all` over `kaimem::Store` on the volume; a proposal asks with the exact text; Content never makes one; the State line carries at most 3 sharing a word with the request, inside its 64 tokens (the S13-4 amendment) | A-core | F1, M1, room (§4) | fluency; actbench; `kaimem` props, hostile and `memory_bait` | `mem-remember`: remember, list, forget, undo inside 10 minutes, purge after; a note worded "remember…" makes none | M (~900) |
+| M1 | **The `memory` volume.** Unreserve `memory` in `kaifs::vol`; one-hour snapshot retention; a purge drops every snapshot holding a record; no route for any app | S-engine's turn | – | kaifs host tests for retention and purge | `mem-volume`: a purged record is in no snapshot after a reboot; `mem-volume-all` the same for forget-all | S (~300) |
+| M2 | **Memory rows.** `memory_remember`, `memory_list`, `memory_search`, `memory_edit`, `memory_forget`, `memory_forget_all` over `kaimem::Store` on the volume; a proposal asks with the exact text; Content never makes one; the State line carries at most 3 sharing a word with the request, inside its 64 tokens (the S13-4 amendment) | A-core | F1, M1, room (§4) | fluency; actbench; `kaimem` props, hostile and `memory_bait` | `mem-remember`: remember, list, forget, undo inside 10 minutes, purge after; a note worded "remember…" makes none. `mem-forgets`: after a forget, a forgotten memory's word is in no later request llm sends and in no line of `:log` | M (~900) |
 | M3 | **Settings: "What Kernel AI remembers".** List, edit, forget, through the rows | AP-2's turn (Settings) | M2 | – | `mem-settings` | S (~300) |
 
 ### 2.3 Search
