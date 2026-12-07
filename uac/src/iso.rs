@@ -30,6 +30,12 @@ pub fn period(interval: u8) -> Result<u64, Error> {
 
 /// Decodes an async feedback value to 16.16 frames per frame or microframe:
 /// 10.14 in three bytes at full speed, 16.16 in four at high speed.
+///
+/// Some full-speed devices send four bytes of 16.16 instead. Only the first
+/// three are read, as 10.14, which gives four times the true rate (the top
+/// byte is 0 below 256 frames a frame): far outside 1/8 of nominal, so
+/// [`Pacer::feedback`] refuses it and keeps the rate it had. Such a device
+/// is paced at nominal, never at a wrong rate.
 pub fn feedback(speed: Speed, bytes: &[u8]) -> Result<u32, Error> {
     match (speed, bytes) {
         (Speed::Full, [a, b, c, ..]) => Ok(u32::from_le_bytes([*a, *b, *c, 0]) << 2),

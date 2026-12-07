@@ -162,3 +162,13 @@ fn high_speed_feedback_is_per_microframe() {
     let sum: u32 = (0..8_000).map(|_| pacer.next_frames()).sum();
     assert!((44_099..=44_100).contains(&sum), "{sum}");
 }
+
+#[test]
+fn full_speed_feedback_sent_as_16_16_is_refused_safely() {
+    let mut pacer = Pacer::new(48_000, Speed::Full, &endpoint(4 * 60, 0, 1), 4).unwrap();
+    // 48.0 in 16.16 read as 10.14 is four times the rate.
+    let value = feedback(Speed::Full, &(48u32 << 16).to_le_bytes()).unwrap();
+    assert_eq!(value, 192 << 16);
+    assert!(matches!(pacer.feedback(value), Err(Error::Feedback { .. })));
+    assert_eq!(pacer.next_frames(), 48);
+}

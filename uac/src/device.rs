@@ -18,10 +18,51 @@ pub struct Device {
     pub control: Control,
     alts: [Option<AltSetting>; MAX_ALTS],
     count: usize,
+    /// Alt settings of the function left out: a bad format (subslot,
+    /// resolution, rates, no channels) or past [`MAX_ALTS`].
+    pub skipped: u32,
     /// The steps the parse took: one per descriptor, per reference checked
     /// and per step of the loop walk.
     pub work: u32,
 }
+
+/// Whether an alt setting's error costs only that alt setting.
+fn alt_only(error: Error) -> bool {
+    matches!(
+        error,
+        Error::BadSubslot(_)
+            | Error::BadResolution(_)
+            | Error::BadRate(_)
+            | Error::BadRange
+            | Error::TooMany(Cap::Rates)
+            | Error::ZeroChannels
+    )
+}
+
+/// Which interfaces are the first function's streams.
+#[derive(Clone, Copy)]
+struct Function {
+    /// The last Interface Association descriptor: first interface, count.
+    association: Option<(u8, u8)>,
+    /// The association's range when the AudioControl interface lies in it.
+    range: Option<(u8, u8)>,
+    /// A second AudioControl interface has begun another function.
+    ended: bool,
+}
+
+impl Function {
+    fn has(&self, control: &Control, number: u8) -> bool {
+        match (control.version, self.range) {
+            (Version::Uac1, _) => control.streams().contains(&number),
+            (Version::Uac2, Some((first, count))) => {
+                number >= first && u16::from(number) < u16::from(first) + u16::from(count)
+            }
+            (Version::Uac2, None) => !self.ended,
+        }
+    }
+}
+
+const INTERFACE_ASSOCIATION: u8 = 0x0B;
 
 /// Which interface the walk is in. In a streaming one, the alt setting
 /// being read is kept beside it.
@@ -42,31 +83,56 @@ impl Device {
             control: Control::empty(),
             alts: [None; MAX_ALTS],
             count: 0,
+            skipped: 0,
             work: 0,
         };
         let mut header = false;
         let mut place = In::Other;
         let mut pending: Option<Pending> = None;
+        // Whether the alt setting being read has had a bad format.
+        let mut bad = false;
+        let mut function = Function {
+            association: None,
+            range: None,
+            ended: false,
+        };
         for desc in Walk::new(bytes)? {
             let desc = desc?;
             device.work += 1;
             match desc.kind() {
                 INTERFACE => {
                     let body = desc.need(9)?;
-                    device.finish(pending.take())?;
+                    device.finish(pending.take(), core::mem::take(&mut bad));
+                    let number = body[2];
                     place = match (body[5], body[6]) {
                         (CLASS_AUDIO, AUDIOCONTROL) if !header && body[3] == 0 => {
-                            device.control.interface = body[2];
+                            device.control.interface = number;
+                            function.range = function.association.filter(|&(first, count)| {
+                                number >= first
+                                    && u16::from(number) < u16::from(first) + u16::from(count)
+                            });
                             In::Control
                         }
+                        (CLASS_AUDIO, AUDIOCONTROL) if header && body[3] == 0 => {
+                            function.ended = true;
+                            In::Other
+                        }
                         // Alt 0 of a streaming interface has no endpoints: it
-                        // is the one that frees the bus's time.
-                        (CLASS_AUDIO, AUDIOSTREAMING) => {
-                            pending = (body[3] != 0).then(|| Pending::new(body[2], body[3]));
+                        // is the one that frees the bus's time. Streams
+                        // before the header, or of another function, are
+                        // passed over.
+                        (CLASS_AUDIO, AUDIOSTREAMING)
+                            if header && function.has(&device.control, number) =>
+                        {
+                            pending = (body[3] != 0).then(|| Pending::new(number, body[3]));
                             In::Stream
                         }
                         _ => In::Other,
                     };
+                }
+                INTERFACE_ASSOCIATION => {
+                    let body = desc.need(4)?;
+                    function.association = Some((body[2], body[3]));
                 }
                 CS_INTERFACE => match (place, &mut pending) {
                     (In::Control, _) if !header => {
@@ -77,10 +143,12 @@ impl Device {
                         header = true;
                     }
                     (In::Control, _) => device.control.add(&desc)?,
-                    (In::Stream, Some(alt)) if header => {
-                        alt.class(&desc, device.control.version)?
+                    (In::Stream, Some(alt)) if !bad => {
+                        match alt.class(&desc, device.control.version) {
+                            Err(error) if alt_only(error) => bad = true,
+                            other => other?,
+                        }
                     }
-                    (In::Stream, Some(_)) => return Err(Error::NoControl),
                     _ => {}
                 },
                 ENDPOINT => {
@@ -91,7 +159,7 @@ impl Device {
                 _ => {}
             }
         }
-        device.finish(pending)?;
+        device.finish(pending, bad);
         if !header {
             return Err(Error::NoControl);
         }
@@ -108,17 +176,20 @@ impl Device {
         Ok(device)
     }
 
-    /// Keeps the alt setting just read, if it is a complete one.
-    fn finish(&mut self, pending: Option<Pending>) -> Result<(), Error> {
-        let Some(alt) = pending.map(Pending::done).transpose()?.flatten() else {
-            return Ok(());
+    /// Keeps the alt setting just read if it is a complete one, or counts
+    /// it as skipped if it is bad or there is no room for it.
+    fn finish(&mut self, pending: Option<Pending>, bad: bool) {
+        let Some(pending) = pending else {
+            return;
         };
-        if self.count == MAX_ALTS {
-            return Err(Error::TooMany(Cap::AltSettings));
+        match pending.done() {
+            Ok(None) if !bad => {}
+            Ok(Some(alt)) if !bad && self.count < MAX_ALTS => {
+                self.alts[self.count] = Some(alt);
+                self.count += 1;
+            }
+            _ => self.skipped += 1,
         }
-        self.alts[self.count] = Some(alt);
-        self.count += 1;
-        Ok(())
     }
 
     pub fn version(&self) -> Version {

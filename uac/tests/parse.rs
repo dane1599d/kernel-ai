@@ -256,3 +256,79 @@ fn other_formats_and_classes_are_passed_over() {
     let device = Device::parse(&config(&parts)).unwrap();
     assert_eq!(device.alts().map(|a| a.alt).collect::<Vec<_>>(), [2, 3]);
 }
+
+/// A second UAC2 function: its own control interface (3) with a clock and
+/// a terminal pair, and a streaming interface (4) with one good alt.
+fn second_uac2(association: bool) -> Vec<Vec<u8>> {
+    let mut parts = vec![];
+    if association {
+        parts.push(desc(0x0B, &[3, 2, 1, 0, 0x20, 0]));
+    }
+    parts.extend([
+        interface(3, 0, 0, 1, 0x20),
+        cs(&[1, 0x00, 0x02, 0x04, 0, 0, 0]),
+        clock_source(0x50),
+        uac2_input(0x51, 0x0101, 0x50, 2),
+        uac2_output(0x52, 0x0301, 0x51, 0x50),
+        interface(4, 0, 0, 2, 0x20),
+    ]);
+    parts.extend(uac2_alt(4, 1, 0x51, 2, (2, 16), 0x03, 0x40));
+    parts
+}
+
+#[test]
+fn only_the_first_uac2_function_s_streams_are_kept() {
+    let ours = [(1, 1), (1, 2), (1, 3), (2, 1)];
+    let alts = |device: &Device| -> Vec<(u8, u8)> {
+        device.alts().map(|a| (a.interface, a.alt)).collect()
+    };
+    // Bounded by the Interface Association descriptors.
+    let mut parts = headset();
+    parts.extend(second_uac2(true));
+    let device = Device::parse(&config(&parts)).unwrap();
+    assert_eq!(alts(&device), ours);
+    assert_eq!((device.skipped, device.control.entities().count()), (0, 7));
+    // Without them, the second control interface ends the first function.
+    let mut parts = headset();
+    parts.remove(0);
+    parts.extend(second_uac2(false));
+    assert_eq!(alts(&Device::parse(&config(&parts)).unwrap()), ours);
+    // An association that leaves out interface 2: its stream is passed over.
+    let mut parts = headset();
+    parts[0][3] = 2;
+    assert_eq!(
+        alts(&Device::parse(&config(&parts)).unwrap()),
+        [(1, 1), (1, 2), (1, 3)]
+    );
+}
+
+#[test]
+fn only_the_uac1_header_s_streams_are_kept() {
+    let good = |iface: u8| {
+        vec![
+            interface(iface, 1, 1, 2, 0),
+            uac1_general(1),
+            uac1_format(2, 2, 16, Some(&[48_000])),
+            endpoint(0x02, 0x09, 4 * 49, 1, Some(0)),
+        ]
+    };
+    // Interface 2 is a good stream the header does not list; then a second
+    // function lists interface 6 for itself.
+    let mut parts = dac();
+    parts.extend(good(2));
+    parts.extend([
+        interface(5, 0, 0, 1, 0),
+        cs(&[1, 0x00, 0x01, 0, 0, 1, 6]),
+        cs(&[2, 1, 0x01, 0x01, 0, 2, 3, 0, 0, 0]),
+    ]);
+    parts.extend(good(6));
+    let device = Device::parse(&config(&parts)).unwrap();
+    assert_eq!(device.control.streams(), &[1]);
+    let alts: Vec<_> = device.alts().map(|a| (a.interface, a.alt)).collect();
+    assert_eq!(alts, [(1, 1), (1, 2), (1, 3)]);
+    // Listed, interface 2 is kept.
+    parts[1] = cs(&[1, 0x00, 0x01, 0, 0, 2, 1, 2]);
+    let device = Device::parse(&config(&parts)).unwrap();
+    assert_eq!(device.control.streams(), &[1, 2]);
+    assert_eq!(device.alts().count(), 4);
+}

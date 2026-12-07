@@ -20,8 +20,16 @@
 //!
 //! Every bad input is a named [`Error`], never a panic or a loop: lengths are
 //! checked before every read, every table has a cap ([`MAX_ENTITIES`] and the
-//! rest), and the graph walks are bounded by the entity count. Each parse
+//! rest), and the graph walks are bounded by the entity count. A bad length
+//! or a bad AudioControl graph fails the parse; an alt setting with a bad
+//! format, or one past [`MAX_ALTS`], is skipped and counted in
+//! [`Device::skipped`], so one bad alt does not cost the device. Each parse
 //! counts its steps in [`Device::work`].
+//!
+//! Only the first audio function's streams are kept: for UAC1 the
+//! interfaces its header lists, for UAC2 those in its Interface Association
+//! descriptor's range, or without one those up to the next AudioControl
+//! interface.
 //!
 //! Written from the USB Device Class Definition for Audio Devices 1.0 and 2.0,
 //! their Audio Data Formats documents, and USB 2.0 chapters 5 and 9; no code
@@ -51,8 +59,11 @@ pub const MAX_ENTITIES: usize = 32;
 pub const MAX_PINS: usize = 8;
 /// Logical channels a feature unit may control, besides its master.
 pub const MAX_CHANNELS: usize = 31;
-/// AudioStreaming alt settings kept, over all streaming interfaces.
+/// AudioStreaming alt settings kept, over all streaming interfaces; more
+/// are skipped.
 pub const MAX_ALTS: usize = 16;
+/// Streaming interfaces a UAC1 header may list.
+pub const MAX_STREAMS: usize = 8;
 /// Discrete rates a UAC1 format may list, and subranges a RANGE reply may hold.
 pub const MAX_RATES: usize = 16;
 /// The highest sample rate taken, in Hz.
@@ -81,8 +92,8 @@ pub enum Cap {
     Entities,
     Pins,
     Channels,
-    AltSettings,
     Rates,
+    Streams,
 }
 
 /// Why a descriptor, a reply or a timing was refused.
@@ -114,7 +125,9 @@ pub enum Error {
     Loop(u8),
     /// More than a table holds.
     TooMany(Cap),
-    /// A format with no channels.
+    /// A format with no channels, or a packet of no bytes. [`Device::parse`]
+    /// skips an alt setting with this or a subslot, resolution or rate error
+    /// and counts it in [`Device::skipped`].
     ZeroChannels,
     /// A subslot (subframe) size other than 1 to 4 bytes.
     BadSubslot(u8),

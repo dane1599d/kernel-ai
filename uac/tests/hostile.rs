@@ -198,80 +198,105 @@ fn units_pins_channels_and_alts_past_their_caps() {
         })
         .is_ok()
     );
-    let error = headset_with(|p| {
-        for alt in 4..=MAX_ALTS as u8 {
+    // Alts past the cap are skipped and counted; the first sixteen stay.
+    let device = headset_with(|p| {
+        for alt in 4..=MAX_ALTS as u8 + 2 {
             p.extend(uac2_alt(1, alt, 1, 2, (2, 16), 0x01, 0x40));
         }
-    });
-    assert_eq!(error.unwrap_err(), Error::TooMany(Cap::AltSettings));
+    })
+    .unwrap();
+    assert_eq!(device.alts().count(), MAX_ALTS);
+    assert_eq!(device.skipped, 3);
+    // A UAC1 header listing more streams than the cap fails the parse.
+    let error = dac_with(|p| p[1] = cs(&[1, 0x00, 0x01, 0, 0, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+    assert_eq!(error.unwrap_err(), Error::TooMany(Cap::Streams));
 }
 
+/// The parse is Ok, with one alt skipped and the `kept` ones read.
+#[track_caller]
+fn skips_one(result: Result<Device, Error>, kept: &[(u8, u8)]) {
+    let device = result.expect("a bad alt costs only itself");
+    assert_eq!(device.skipped, 1);
+    let alts: Vec<_> = device.alts().map(|a| (a.interface, a.alt)).collect();
+    assert_eq!(alts, kept);
+}
+
+const HEADSET_REST: [(u8, u8); 3] = [(1, 2), (1, 3), (2, 1)];
+const DAC_REST: [(u8, u8); 2] = [(1, 2), (1, 3)];
+
 #[test]
-fn formats_with_no_channels_or_bad_sizes() {
-    let error = headset_with(|p| {
-        let at = find(p, &[CS_INTERFACE, 1, 1, 0, 1]);
-        p[at][10] = 0;
-    });
-    assert_eq!(error.unwrap_err(), Error::ZeroChannels);
-    let error = dac_with(|p| {
-        let at = find(p, &[CS_INTERFACE, 2, 1, 2]);
-        p[at][4] = 0;
-    });
-    assert_eq!(error.unwrap_err(), Error::ZeroChannels);
-    for subslot in [0, 5, 255] {
-        let error = headset_with(|p| {
+fn an_alt_with_no_channels_or_bad_sizes_is_skipped() {
+    skips_one(
+        headset_with(|p| {
+            let at = find(p, &[CS_INTERFACE, 1, 1, 0, 1]);
+            p[at][10] = 0;
+        }),
+        &HEADSET_REST,
+    );
+    skips_one(
+        dac_with(|p| {
             let at = find(p, &[CS_INTERFACE, 2, 1, 2]);
-            p[at][4] = subslot;
-        });
-        assert_eq!(error.unwrap_err(), Error::BadSubslot(subslot));
-        let error = dac_with(|p| {
-            let at = find(p, &[CS_INTERFACE, 2, 1, 2, 2]);
-            p[at][5] = subslot;
-        });
-        assert_eq!(error.unwrap_err(), Error::BadSubslot(subslot));
+            p[at][4] = 0;
+        }),
+        &DAC_REST,
+    );
+    for subslot in [0, 5, 255] {
+        skips_one(
+            headset_with(|p| {
+                let at = find(p, &[CS_INTERFACE, 2, 1, 2]);
+                p[at][4] = subslot;
+            }),
+            &HEADSET_REST,
+        );
+        skips_one(
+            dac_with(|p| {
+                let at = find(p, &[CS_INTERFACE, 2, 1, 2, 2]);
+                p[at][5] = subslot;
+            }),
+            &DAC_REST,
+        );
     }
     for bits in [0, 17, 255] {
-        let error = headset_with(|p| {
-            let at = find(p, &[CS_INTERFACE, 2, 1, 2]);
-            p[at][5] = bits;
-        });
-        assert_eq!(error.unwrap_err(), Error::BadResolution(bits));
+        skips_one(
+            headset_with(|p| {
+                let at = find(p, &[CS_INTERFACE, 2, 1, 2]);
+                p[at][5] = bits;
+            }),
+            &HEADSET_REST,
+        );
     }
+    // A feature unit's control size is AudioControl's: it fails the parse.
     let error = dac_with(|p| p[3][5] = 0);
     assert_eq!(error.unwrap_err(), Error::BadControlSize);
 }
 
 #[test]
-fn rate_tables_empty_upside_down_or_too_long() {
+fn an_alt_with_bad_rates_is_skipped() {
     let format = |p: &mut Vec<Vec<u8>>| find(p, &[CS_INTERFACE, 2, 1, 2, 2]);
-    let error = dac_with(|p| {
-        let at = format(p);
-        p[at] = uac1_format(2, 2, 16, Some(&[48_000; 17]));
-    });
-    assert_eq!(error.unwrap_err(), Error::TooMany(Cap::Rates));
-    let error = dac_with(|p| {
-        let at = format(p);
-        p[at] = uac1_format(2, 2, 16, Some(&[44_100, 0]));
-    });
-    assert_eq!(error.unwrap_err(), Error::BadRate(0));
-    let error = dac_with(|p| {
-        let at = format(p);
-        p[at] = uac1_format(2, 2, 16, Some(&[0xFF_FFFF]));
-    });
-    assert_eq!(error.unwrap_err(), Error::BadRate(0xFF_FFFF));
-    // A count of nine rates with three listed.
+    for rates in [&[48_000; 17][..], &[44_100, 0], &[0xFF_FFFF]] {
+        skips_one(
+            dac_with(|p| {
+                let at = format(p);
+                p[at] = uac1_format(2, 2, 16, Some(rates));
+            }),
+            &DAC_REST,
+        );
+    }
+    // A continuous range from 96 kHz down to 8, on alt 2.
+    skips_one(
+        dac_with(|p| {
+            let at = find(p, &[CS_INTERFACE, 2, 1, 2, 3]);
+            p[at][8..11].copy_from_slice(&[0x00, 0x77, 0x01]);
+            p[at][11..14].copy_from_slice(&[0x40, 0x1F, 0x00]);
+        }),
+        &[(1, 1), (1, 3)],
+    );
+    // A count of nine rates with three listed is a length: it fails.
     let error = dac_with(|p| {
         let at = format(p);
         p[at][7] = 9;
     });
     assert!(matches!(error, Err(Error::Short { .. })), "{error:?}");
-    // A continuous range from 96 kHz down to 8.
-    let error = dac_with(|p| {
-        let at = find(p, &[CS_INTERFACE, 2, 1, 2, 3]);
-        p[at][8..11].copy_from_slice(&[0x00, 0x77, 0x01]);
-        p[at][11..14].copy_from_slice(&[0x40, 0x1F, 0x00]);
-    });
-    assert_eq!(error.unwrap_err(), Error::BadRange);
     // An empty RANGE reply gives no rates to pick from.
     assert_eq!(rates_reply(&[0, 0]).unwrap_err(), Error::EmptyRange);
 }

@@ -2,7 +2,7 @@
 //! and the checks on the graph they make.
 
 use crate::walk::Desc;
-use crate::{Cap, Error, MAX_CHANNELS, MAX_ENTITIES, MAX_PINS, Version};
+use crate::{Cap, Error, MAX_CHANNELS, MAX_ENTITIES, MAX_PINS, MAX_STREAMS, Version};
 
 // Class-specific AudioControl subtypes (UAC1 A.5, UAC2 A.9).
 const HEADER: u8 = 1;
@@ -118,6 +118,9 @@ pub struct Control {
     pub interface: u8,
     entities: [Option<Entity>; MAX_ENTITIES],
     count: usize,
+    /// UAC1's streaming interfaces, from the header's baInterfaceNr.
+    streams: [u8; MAX_STREAMS],
+    stream_count: u8,
 }
 
 impl Control {
@@ -128,6 +131,8 @@ impl Control {
             interface: 0,
             entities: [None; MAX_ENTITIES],
             count: 0,
+            streams: [0; MAX_STREAMS],
+            stream_count: 0,
         }
     }
 
@@ -139,18 +144,30 @@ impl Control {
             0x0200 => Version::Uac2,
             other => return Err(Error::Version(other)),
         };
+        let mut control = Self {
+            version,
+            interface,
+            ..Self::empty()
+        };
         if version == Version::Uac1 {
             // bInCollection, then its interface numbers.
-            desc.need(8 + usize::from(desc.body[7]))?;
+            let count = usize::from(desc.body[7]);
+            if count > MAX_STREAMS {
+                return Err(Error::TooMany(Cap::Streams));
+            }
+            let body = desc.need(8 + count)?;
+            control.streams[..count].copy_from_slice(&body[8..8 + count]);
+            control.stream_count = count as u8;
         } else {
             desc.need(9)?;
         }
-        Ok(Self {
-            version,
-            interface,
-            entities: [None; MAX_ENTITIES],
-            count: 0,
-        })
+        Ok(control)
+    }
+
+    /// UAC1's streaming interfaces, as the header lists them; empty for
+    /// UAC2, whose function is bounded by its interface association.
+    pub fn streams(&self) -> &[u8] {
+        &self.streams[..usize::from(self.stream_count)]
     }
 
     pub fn entities(&self) -> impl Iterator<Item = &Entity> {
