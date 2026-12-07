@@ -9,6 +9,7 @@
 //! - [`hsts`]: an RFC 6797 store of known HSTS hosts, without the preload list.
 //! - [`cors`]: the Fetch standard's origin, tainting, CORS check, preflight and
 //!   response filtering. An opaque response is a type with no headers and no body.
+//! - [`referrer`]: the Referrer-Policy header and the `Referer` value it allows.
 //!
 //! Not here: cookies (they need the public-suffix list, a question for the
 //! founder), TLS, and Opaque Response Blocking.
@@ -29,5 +30,6 @@ pub mod date;
 pub mod headers;
 pub mod hsts;
 pub mod origin;
+pub mod referrer;
 
 pub use headers::{HeaderError, Headers};
