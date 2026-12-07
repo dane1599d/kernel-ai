@@ -1,0 +1,21 @@
+[package]
+name = "kaicover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaicover, embedded cover art and thumbnails for Music and Photos (P6 plan
+# M-5's library view, M-2's folder browsing): the pictures in a FLAC file's
+# PICTURE blocks, in a Vorbis or Opus file's METADATA_BLOCK_PICTURE comments
+# (base64, read through an Ogg page reader of its own that checks every CRC),
+# and an Exif thumbnail, each with its type, claimed and sniffed MIME,
+# description and bytes. A picture must sniff as PNG, JPEG, GIF, WebP or BMP
+# (through kaisniff); the link form is refused and never fetched. no_std with
+# alloc; host-tested.
+[lib]
+doctest = false
+
+[dependencies]
+kaiexif = { path = "../kaiexif" }
+kaisniff = { path = "../kaisniff" }
