@@ -124,9 +124,13 @@ impl Region for Spill {
 
 /// Positions of agents' own KV slot: an `ask`'s prompt and its 512 tokens.
 pub const AGENT_POSITIONS: usize = 1024;
-/// What the pool must still hold beside agents' slot for it to be carved:
-/// room for a few snapshots (an ask's is about 10 MB on the 4B, S13-1).
-pub const AGENT_ROOM: u64 = 32 << 20;
+/// The least the pool must still hold beside agents' slot for it to be
+/// carved: room for one or two snapshots (an ask's is 7-10 MB on the 4B,
+/// S13-1). Whatever the pool holds past the slot is that room: fewer kept
+/// asks fit in RAM on a smaller pool, and the rest spill to disk. Their own
+/// slot is worth more to the person than the room: without it, a script stage
+/// after an agent's ask restores the script prompt (about 0.5 s, S13-1).
+pub const AGENT_ROOM: u64 = 16 << 20;
 
 /// Agents' own KV slot (ADR 0013 section 2's rung 1, "if memory allows"),
 /// carved from llm's pool grant when it holds it and [`AGENT_ROOM`]: agents'
