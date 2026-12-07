@@ -78,9 +78,8 @@ pub(super) const CASES: &[TestCase] = &[
     // (`kernel/src/taskbar_tests.rs`): the Notes pin sends `open notes` with
     // no model; its item minimizes and restores; the Kai button opens Start;
     // the Kai chip opens the pane, and Notes' maximize control moves its
-    // window to the work area's corner (`MAXIMIZED`; Notes' window service
-    // does not resize on a configure, so its frame keeps its size, and the
-    // width beside the pane is deskgeom's and deskcore's tests').
+    // window to the work area's corner and, as comphost resizes it on the
+    // desktop's configure, to the layout's maximized size (`MAXIMIZED`).
     TestCase {
         memory_mib: Some(1024),
         expect: &[
@@ -100,11 +99,10 @@ pub(super) const CASES: &[TestCase] = &[
     },
 ];
 
-/// Notes' frame once its maximize control is clicked with the pane open: moved
-/// to the work area's corner, still 642x454 (640x420 of content), since its
-/// window service takes no configure; the guest has no client that does, so the
-/// frame's width beside the pane is not seen on the console.
-const MAXIMIZED: &str = "desktop: window 2 moved to 0,0 size 642x454";
+/// Notes' frame once its maximize control is clicked with the pane open: the
+/// layout's maximized rectangle at 1280x800, beside the pane (comphost
+/// resizes the window to it on the desktop's configure).
+const MAXIMIZED: &str = "desktop: window 2 moved to 0,0 size 896x752";
 
 /// [`FORBID`], and a request for the model: Start sends an app's line, never
 /// the text typed to find it.
@@ -149,13 +147,13 @@ mod tests {
     use deskgeom::{Layout, UiState};
 
     /// The case's expected frame is the layout's maximized corner at 1280x800,
-    /// with the pane open and closed, at Notes' size.
+    /// with the pane open and closed, at the layout's size.
     #[test]
     fn the_taskbar_cases_frame_is_the_layouts_maximized_corner() {
         let notes = Layout::for_screen(1280, 800, UiState { pane_open: true }).maximized;
         let line = format!(
-            "desktop: window 2 moved to {},{} size 642x454",
-            notes.x, notes.y
+            "desktop: window 2 moved to {},{} size {}x{}",
+            notes.x, notes.y, notes.w, notes.h
         );
         assert_eq!(line, MAXIMIZED);
         let closed = Layout::for_screen(1280, 800, UiState { pane_open: false }).maximized;
