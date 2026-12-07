@@ -341,7 +341,7 @@ impl Terminal {
                 // The text is shown whole, outside the card, before its question.
                 self.said(Kind::Notice, header);
                 let text: alloc::vec::Vec<String> =
-                    text.lines().map(termcore::menu::visible_spaces).collect();
+                    text.lines().map(termcore::spaces::visible_spaces).collect();
                 self.said(Kind::Reply, &text.join("\n"));
                 self.said(Kind::Question, menu.question());
                 self.asked(Ask {

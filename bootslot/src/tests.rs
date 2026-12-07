@@ -512,7 +512,7 @@ fn r_stores_the_record_even_when_the_one_shot_write_fails() {
         let got = arm_writes(
             armed,
             next,
-            || {
+            |_| {
                 order.set(order.get() * 10 + 1);
                 Err("refused")
             },
@@ -521,10 +521,107 @@ fn r_stores_the_record_even_when_the_one_shot_write_fails() {
                 Ok(())
             },
         );
-        assert_eq!(got, Err("refused"));
+        assert_eq!(got, Err(ArmFailed::OneShot("refused")));
         let want = if one_shot_first { 12 } else { 21 };
         assert_eq!(order.get(), want, "armed {armed:?}, next {next:?}");
     }
+}
+
+#[test]
+fn r_deletes_the_one_shot_again_when_the_record_fails_after_it() {
+    use core::cell::RefCell;
+    for (armed, next, want) in [
+        // The one-shot first: stored, the record refused, the one-shot gone.
+        (Some(Slot::B), Slot::B, &[Some(Slot::B), None][..]),
+        // The record first: refused, and no one-shot written.
+        (Some(Slot::B), Slot::A, &[][..]),
+    ] {
+        let one_shots = RefCell::new(([None; 2], 0));
+        let got = arm_writes(
+            armed,
+            next,
+            |one_shot| {
+                let (list, n) = &mut *one_shots.borrow_mut();
+                list[*n] = one_shot;
+                *n += 1;
+                Ok(())
+            },
+            || Err("refused"),
+        );
+        assert_eq!(got, Err(ArmFailed::Record("refused")));
+        let (list, n) = one_shots.into_inner();
+        assert_eq!(&list[..n], want, "armed {armed:?}, next {next:?}");
+    }
+}
+
+/// [`may_set`]'s refusals of a stage's records, and [`rebase`] after a Busy:
+/// the review's case, a probation commit during a stage from a fresh
+/// install's trial.
+#[test]
+fn a_stage_set_from_before_a_commit_is_refused_and_rebased_onto_it() {
+    let mut fresh = Nv::default();
+    install(&mut fresh, 1);
+    // `updated` in trial A reads the record and stages B.
+    let mut read = fresh;
+    up(&mut read, Slot::A);
+    let firmware = read.record;
+    let mut staging = read;
+    staging.one_shot = Some(Slot::A);
+    stage_begin(&mut staging, Slot::B);
+    // Probation commits A meanwhile.
+    let mut committed = Nv {
+        record: firmware,
+        one_shot: Some(Slot::A),
+    };
+    commit(&mut committed, Slot::A, 1);
+    let now = Some(&committed.record);
+    let set = |record: &Record, one_shot| may_set(now, record, one_shot, Some(Slot::A), false);
+    assert_eq!(
+        set(&staging.record, Some(Slot::A)),
+        Err(Refused::DropsCommit)
+    );
+    // Rebased, it keeps A's commit and floors and B Updating.
+    let mut mine = staging.record;
+    assert!(rebase(&mut mine, &committed.record, Slot::A));
+    assert!(mine.slot(Slot::A).successful);
+    assert_eq!(mine.slot(Slot::B).reason, Reason::Updating);
+    assert_eq!(mine.min_release_seq, committed.record.min_release_seq);
+    assert_eq!(mine.armed, staging.record.armed);
+    assert_eq!(set(&mine, Some(Slot::A)), Ok(()));
+    // Nothing to rebase onto from a record that already has the commit.
+    assert!(!rebase(&mut mine, &committed.record, Slot::A));
+    // A trial staging over the committed slot is refused.
+    let mut trial_b = committed;
+    stage_end(&mut trial_b, Slot::B, 2);
+    let mut over = trial_b;
+    stage_begin(&mut over, Slot::A);
+    assert_eq!(
+        may_set(
+            Some(&trial_b.record),
+            &over.record,
+            Some(Slot::B),
+            Some(Slot::B),
+            false
+        ),
+        Err(Refused::StagesCommitted)
+    );
+    // From a committed B, the same stage over a committed A is allowed.
+    let mut both = committed;
+    stage_end(&mut both, Slot::B, 1);
+    commit(&mut both, Slot::B, 1);
+    assert!(both.record.slot(Slot::A).successful);
+    let mut over_b = both;
+    stage_begin(&mut over_b, Slot::A);
+    assert_eq!(
+        may_set(
+            Some(&both.record),
+            &over_b.record,
+            Some(Slot::B),
+            Some(Slot::B),
+            false
+        ),
+        Ok(())
+    );
 }
 
 /// From `nv`, every boot lands in R because no one-shot is ever stored, while
@@ -561,4 +658,96 @@ fn a_store_that_refuses_every_one_shot_ends_in_r_staying_up() {
     install(&mut fresh, 1);
     let boots = boots_until_r_stays_up_with_no_one_shot_stored(fresh);
     assert!(boots.is_some(), "R reset for ever from an install");
+}
+
+/// H7-14: KaiBootState lost after B committed release 6 and A, at 4, was
+/// retired. R rebuilds from the slots' own records: B, the newer, is armed,
+/// and each slot keeps its own release, not R's.
+#[test]
+fn a_record_rebuilt_from_the_slots_arms_the_newest_with_its_own_release() {
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, Some(4), Some(6), 0), Some(Slot::B));
+    assert_eq!(nv.one_shot, Some(Slot::B));
+    let (a, b) = (*nv.record.slot(Slot::A), *nv.record.slot(Slot::B));
+    assert_eq!((a.release_seq, b.release_seq), (4, 6));
+    assert!(b.priority > a.priority);
+    assert_eq!((a.tries, b.tries), (TRIES, TRIES));
+    assert!(!a.successful && !b.successful);
+    assert_eq!(nv.record.min_release_seq, 0, "nothing committed yet");
+    // Every sequence of boots after it keeps the rule.
+    let mut path = [Event::Up; 8];
+    assert!(explore(nv, 6, &mut path, 0) > 0);
+
+    // A slot with no readable record is Unbootable, and the other armed.
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, Some(4), None, 0), Some(Slot::A));
+    assert_eq!(nv.record.slot(Slot::B).reason, Reason::Unbootable);
+    assert_eq!(nv.record.slot(Slot::B).tries, 0);
+    assert_eq!(nv.record.slot(Slot::A).release_seq, 4);
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, None, Some(6), 0), Some(Slot::B));
+    assert_eq!(nv.record.slot(Slot::A).reason, Reason::Unbootable);
+    // Neither: nothing armed, and R stays up.
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, None, None, 0), None);
+    assert_eq!(nv.one_shot, None);
+    // A tie is a fresh install: A above B, A armed.
+    let mut tie = Nv::default();
+    assert_eq!(rebuild(&mut tie, Some(5), Some(5), 5), Some(Slot::A));
+    let mut installed = Nv::default();
+    install(&mut installed, 5);
+    assert_eq!(tie, installed);
+    assert!(tie.record.slot(Slot::A).priority > tie.record.slot(Slot::B).priority);
+}
+
+/// R's own release is a floor on the one lost: B committed at 6, A retired at
+/// 4, R refreshed to 6, then kai-b's record is damaged and NVRAM lost. A is
+/// never armed, and R stays up.
+#[test]
+fn a_rebuild_never_arms_a_slot_below_rs_own_release() {
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, Some(4), None, 6), None);
+    assert_eq!(nv.one_shot, None);
+    assert_eq!(nv.record.slot(Slot::A).reason, Reason::Unbootable);
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, Some(4), Some(6), 6), Some(Slot::B));
+    assert_eq!(nv.record.slot(Slot::A).reason, Reason::Unbootable);
+    assert_eq!(nv.record.slot(Slot::B).release_seq, 6);
+}
+
+/// Round 148: B staged at 6 failed its tries and A stays committed at 5, then
+/// NVRAM is lost. The rebuild arms B, the newer; when B spends its tries, R
+/// arms A, though it is a trial now, since nothing committed since.
+#[test]
+fn a_rebuilt_newest_that_fails_falls_back_to_the_other_slot() {
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, Some(5), Some(6), 5), Some(Slot::B));
+    // B faults before its checks on each boot: R sees each one.
+    let armed = [(); TRIES as usize].map(|()| r_boots(&mut nv));
+    assert_eq!(
+        armed,
+        [InR::Arm(Slot::B), InR::Arm(Slot::B), InR::Arm(Slot::A)]
+    );
+    assert_eq!(nv.record.slot(Slot::B).reason, Reason::Unbootable);
+    assert_eq!(nv.one_shot, Some(Slot::A));
+    assert_eq!(nv.record.slot(Slot::A).tries, TRIES);
+    // A spends its own tries too: then nothing is left, and R stays up.
+    for _ in 0..TRIES {
+        if r_boots(&mut nv) == InR::Stay {
+            break;
+        }
+    }
+    assert_eq!(nv.record.slot(Slot::A).reason, Reason::Unbootable);
+    assert_eq!(r_boots(&mut nv), InR::Stay);
+    // Once a slot commits, a failed trial falls back only to a committed one.
+    let mut nv = Nv::default();
+    rebuild(&mut nv, Some(5), Some(6), 5);
+    commit(&mut nv, Slot::B, 1);
+    stage_begin(&mut nv, Slot::A);
+    stage_end(&mut nv, Slot::A, 7);
+    restart_into(&mut nv, Slot::A);
+    for _ in 0..TRIES {
+        r_boots(&mut nv);
+    }
+    assert_eq!(nv.one_shot, Some(Slot::B), "back to the committed B");
 }

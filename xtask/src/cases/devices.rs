@@ -1,6 +1,6 @@
 //! D and the display: input, disks, the boot image and the screen.
 
-use super::{KAI, TestCase, case};
+use super::{KAI, ROOM_WARNING, TestCase, case};
 use crate::disk::Fixture;
 
 /// One detent of the wheel toward the person (scroll down), through QMP: the
@@ -49,6 +49,91 @@ const USB_MOUSE: &[&str] = &[
     "!mouse_button 0",
 ];
 
+/// `test=usb-hotplug`: a USB mouse is plugged in while "hot" is typed on the
+/// USB keyboard, then moved and unplugged, and "one" typed; then the keyboard
+/// is unplugged, another plugged in on its port, and "two" typed on that.
+/// QEMU sends keys to the keyboard plugged in last, so the one typed on
+/// while a device is plugged in is the first, and the device a mouse.
+const USB_HOTPLUG: &[&str] = &[
+    r#"@{"execute":"device_add","arguments":{"driver":"usb-mouse","id":"mouse","bus":"xhci.0","port":"2"}}"#,
+    "h",
+    "o",
+    "t",
+    "ret",
+    "~3000",
+    "!mouse_move 10 20",
+    r#"@{"execute":"device_del","arguments":{"id":"mouse"}}"#,
+    "~3000",
+    "o",
+    "n",
+    "e",
+    "ret",
+    r#"@{"execute":"device_del","arguments":{"id":"kbd1"}}"#,
+    "~3000",
+    r#"@{"execute":"device_add","arguments":{"driver":"usb-kbd","id":"kbd2","bus":"xhci.0","port":"1"}}"#,
+    "~3000",
+    "t",
+    "w",
+    "o",
+    "ret",
+];
+
+/// `test=usb-hotplug` as [`USB_HOTPLUG`], every device behind the hub on
+/// QEMU's USB port 1: the mouse on its port 2, the keyboards on its port 1.
+const USB_HUB_HOTPLUG: &[&str] = &[
+    r#"@{"execute":"device_add","arguments":{"driver":"usb-mouse","id":"mouse","bus":"xhci.0","port":"1.2"}}"#,
+    "h",
+    "o",
+    "t",
+    "ret",
+    "~3000",
+    "!mouse_move 10 20",
+    r#"@{"execute":"device_del","arguments":{"id":"mouse"}}"#,
+    "~3000",
+    "o",
+    "n",
+    "e",
+    "ret",
+    r#"@{"execute":"device_del","arguments":{"id":"kbd1"}}"#,
+    "~3000",
+    r#"@{"execute":"device_add","arguments":{"driver":"usb-kbd","id":"kbd2","bus":"xhci.0","port":"1.1"}}"#,
+    "~3000",
+    "t",
+    "w",
+    "o",
+    "ret",
+];
+
+/// `test=usb-hotplug` as [`USB_HUB_HOTPLUG`], with a hub plugged into the
+/// first hub's port 3 and a mouse into the hub's port 2, two tiers down. Both
+/// are set up while "hot" is typed; the mouse is moved, then the inner hub is
+/// unplugged with the mouse still behind it. The keyboards go as before.
+const USB_HUB_NESTED_HOTPLUG: &[&str] = &[
+    r#"@{"execute":"device_add","arguments":{"driver":"usb-hub","id":"hub2","bus":"xhci.0","port":"1.3"}}"#,
+    r#"@{"execute":"device_add","arguments":{"driver":"usb-mouse","id":"mouse","bus":"xhci.0","port":"1.3.2"}}"#,
+    "~2000",
+    "h",
+    "o",
+    "t",
+    "ret",
+    "~3000",
+    "!mouse_move 10 20",
+    r#"@{"execute":"device_del","arguments":{"id":"hub2"}}"#,
+    "~3000",
+    "o",
+    "n",
+    "e",
+    "ret",
+    r#"@{"execute":"device_del","arguments":{"id":"kbd1"}}"#,
+    "~3000",
+    r#"@{"execute":"device_add","arguments":{"driver":"usb-kbd","id":"kbd2","bus":"xhci.0","port":"1.1"}}"#,
+    "~3000",
+    "t",
+    "w",
+    "o",
+    "ret",
+];
+
 pub(super) const CASES: &[TestCase] = &[
     TestCase {
         keys: &[KAI],
@@ -88,6 +173,11 @@ pub(super) const CASES: &[TestCase] = &[
         expect: &["power: rebooting through the 8042 reset line"],
         ..case("reboot-8042", "test=reboot reboot=8042")
     },
+    // Bug hunt 3 H3-2: a memory-space reset register is written without the memory lock.
+    TestCase {
+        expect: &["power: a memory reset register was written with the memory lock held"],
+        ..case("reboot-memory", "test=reboot-memory")
+    },
     // ADR 0008 "fault": a panic or a failed check resets the machine instead of
     // halting (`panic=reset` asks for that in test mode).
     TestCase {
@@ -105,6 +195,19 @@ pub(super) const CASES: &[TestCase] = &[
             "power: rebooting through the FADT reset register",
         ],
         ..case("fail-reset", "test=panic-reset what=fail panic=reset")
+    },
+    // Bug hunt 4 H4-10: the reset allocates nothing, so a fault inside the
+    // allocator, its lock held on this CPU, still resets the machine.
+    TestCase {
+        resets: true,
+        expect: &[
+            "fault: panic-reset: a panic with the heap locked, on purpose; resetting the machine",
+            "power: rebooting through the FADT reset register (write 0xf to I/O port 0xcf9)",
+        ],
+        ..case(
+            "heap-held-reset",
+            "test=panic-reset what=heap-held panic=reset",
+        )
     },
     // ADR 0008: UEFI runtime services, mapped and switched to virtual addresses.
     TestCase {
@@ -161,7 +264,7 @@ pub(super) const CASES: &[TestCase] = &[
             "power: the console has the screen back from the desktop",
             "power: it is now safe to switch off the computer",
         ],
-        forbid: &["efi: turning off through ResetSystem"],
+        forbid: FALLBACK_FORBID,
         ..case("power-off-fallback", "test=power-off poweroff=fallback")
     },
     // ADR 0007 section 3: a record per bound device, read by DEV_LIST from ring 3.
@@ -194,6 +297,40 @@ pub(super) const CASES: &[TestCase] = &[
         ],
         ..case("usb-tablet", "test=usb")
     },
+    // G56: a board with no 8042, as many AM5 boards are. QEMU's FADT says so,
+    // the kernel skips the 8042, and the USB keyboard still types.
+    TestCase {
+        usb: &["usb-kbd", "usb-tablet"],
+        keys: &[USB_TABLET],
+        no_8042: true,
+        expect: &[
+            "i8042: the FADT says this machine has no 8042; skipped",
+            ": keyboard 0627:0001, ",
+            "usb: received \"kai\" over USB",
+        ],
+        ..case("no-8042", "test=usb")
+    },
+    // v0.3: HD Audio on QEMU's intel-hda (ICH6) with its hda-duplex codec,
+    // recorded to target/hda.wav. The kernel opens the codec's output path,
+    // queues the tone, and passes once the stream's position in its buffer has
+    // moved and its buffer completions have interrupted on MSI. The node
+    // numbers are QEMU's to give, so only their shape is checked.
+    TestCase {
+        hda: true,
+        expect: &[
+            "pci: hda at ",
+            "(id 8086:2668), BAR0 ",
+            ": HD Audio 1.0, codecs 0x0001, interrupts on MSI vector 0x",
+            ": codec 0, vendor 1af4",
+            ": output path pin ",
+            ") -> DAC ",
+            ": a 375 Hz tone queued on output stream ",
+            ": 48000 Hz, 16-bit, 2 channels, a 8192-byte cyclic buffer",
+            "hda: the stream position moved: ",
+            " buffer interrupts on MSI",
+        ],
+        ..case("hda", "test=hda")
+    },
     // P7: a keyboard and a relative mouse (boot protocol) on xHCI.
     TestCase {
         usb: &["usb-kbd", "usb-mouse"],
@@ -206,6 +343,107 @@ pub(super) const CASES: &[TestCase] = &[
             "usb: received \"kai\" over USB",
         ],
         ..case("usb-mouse", "test=usb")
+    },
+    // P7 row 5: a keyboard and a tablet behind a hub (QEMU's usb-hub, full
+    // speed, eight ports) on QEMU's USB port 1. The hub is set up with hub
+    // class requests, each device gets a slot routed through the hub's ports,
+    // and QEMU's keys still reach the console over the keyboard. QEMU's USB
+    // port 1 is the xHCI's root port 5: qemu-xhci numbers its four USB 3 ports
+    // first, then its USB 2 ports, where a full-speed hub goes.
+    TestCase {
+        usb: &["usb-hub,port=1", "usb-kbd,port=1.1", "usb-tablet,port=1.2"],
+        keys: &[USB_TABLET],
+        expect: &[
+            "usb: port 5: hub 0409:55aa of 8 ports, full speed",
+            "usb: port 5.1: keyboard 0627:0001, full speed",
+            "usb: port 5.2: tablet 0627:0001, full speed",
+            "usb: USB tablet at 16384 8192 of 32767 32767, buttons 1",
+            "usb: received \"kai\" over USB",
+        ],
+        ..case("usb-hub", "test=usb")
+    },
+    // P7 row 5: hubs two tiers deep. An inner hub on the first hub's port 3
+    // holds a keyboard on its port 2, and a tablet sits on the first hub's
+    // port 1. Each device's slot is routed through both hubs' ports, and the
+    // route string is 3.2 below the root port.
+    TestCase {
+        usb: &[
+            "usb-hub,port=1",
+            "usb-hub,port=1.3",
+            "usb-kbd,port=1.3.2",
+            "usb-tablet,port=1.1",
+        ],
+        keys: &[USB_TABLET],
+        expect: &[
+            "usb: port 5: hub",
+            "usb: port 5.3: hub",
+            "usb: port 5.3.2: keyboard",
+            "usb: port 5.1: tablet",
+            "usb: USB tablet at 16384 8192 of 32767 32767, buttons 1",
+            "usb: received \"kai\" over USB",
+        ],
+        ..case("usb-hub-nested", "test=usb")
+    },
+    // P7 row 5: hot-plug. The usb-ports thread sets up a mouse plugged in
+    // while the keyboard types, detaches it and the keyboard when they are
+    // unplugged, and sets up a keyboard plugged in on the first one's port.
+    // Every key typed comes whole, over USB. QEMU's USB ports 1 and 2 are the
+    // xHCI's root ports 5 and 6: qemu-xhci numbers its USB 3 ports first.
+    // No 8042: QEMU then has no PS/2 keyboard to send a key to instead, so a
+    // key the USB path does not count fails the case rather than hiding.
+    TestCase {
+        usb: &["usb-kbd,id=kbd1,port=1"],
+        keys: &[USB_HOTPLUG],
+        no_8042: true,
+        expect: &[
+            "usb: hot-plug thread started",
+            "usb: port 6: mouse 0627:0001, ",
+            "usb: port 6: detached",
+            "usb: port 5: detached",
+            "usb: hot-plug: \"hot\" typed whole over USB",
+            "usb: hot-plug: \"one\" typed whole over USB",
+            "usb: hot-plug: \"two\" typed whole over USB",
+            "detached, and no key lost",
+        ],
+        ..case("usb-hotplug", "test=usb-hotplug")
+    },
+    // P7 row 5: the same behind a hub (QEMU's usb-hub on its USB port 1, the
+    // xHCI's root port 5). The hub's status-change endpoint reports each
+    // plug and unplug on its ports; the usb-ports thread resets the hub's
+    // port with hub class requests and sets up what is on it.
+    TestCase {
+        usb: &["usb-hub,port=1", "usb-kbd,id=kbd1,port=1.1"],
+        keys: &[USB_HUB_HOTPLUG],
+        no_8042: true,
+        expect: &[
+            "usb: port 5.2: detached",
+            "usb: port 5.1: detached",
+            "usb: hot-plug: \"hot\" typed whole over USB",
+            "usb: hot-plug: \"one\" typed whole over USB",
+            "usb: hot-plug: \"two\" typed whole over USB",
+            "detached, and no key lost",
+        ],
+        ..case("usb-hub-hotplug", "test=usb-hotplug")
+    },
+    // P7 row 5: hot-plug two tiers deep: an inner hub and a mouse behind it
+    // plugged in while "hot" is typed, then the inner hub unplugged with the
+    // mouse on it, which takes the mouse along: each is detached by its place.
+    TestCase {
+        usb: &["usb-hub,port=1", "usb-kbd,id=kbd1,port=1.1"],
+        keys: &[USB_HUB_NESTED_HOTPLUG],
+        no_8042: true,
+        expect: &[
+            "usb: port 5.3: hub",
+            "usb: port 5.3.2: mouse",
+            "usb: port 5.3: detached",
+            "usb: port 5.3.2: detached",
+            "usb: port 5.1: detached",
+            "usb: hot-plug: \"hot\" typed whole over USB",
+            "usb: hot-plug: \"one\" typed whole over USB",
+            "usb: hot-plug: \"two\" typed whole over USB",
+            "detached, and no key lost",
+        ],
+        ..case("usb-hub-nested-hotplug", "test=usb-hotplug")
     },
     TestCase {
         disk: Some(Fixture::Raw),
@@ -290,4 +528,16 @@ pub(super) const CASES: &[TestCase] = &[
         }),
         ..case("display-gop", "test=display")
     },
+];
+
+/// `power-off-fallback`'s forbid: the base list and the ResetSystem path it
+/// must not take.
+const FALLBACK_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    ROOM_WARNING,
+    "efi: turning off through ResetSystem",
 ];

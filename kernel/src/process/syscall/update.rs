@@ -19,7 +19,7 @@ use crate::handle::{self, grant::Kernel};
 use crate::process::uaccess::{copy_from_user, copy_to_user};
 use crate::slots;
 use alloc::vec::Vec;
-use bootslot::{Record, Slot};
+use bootslot::{Record, Refused, Slot};
 use kabi::handle::{Handle, Kind, Rights};
 use kabi::update::{self, MAX_IO, RECORD_BYTES, SECTOR};
 use kabi::{Error, call};
@@ -65,7 +65,7 @@ pub(super) fn handle(slot: usize, number: u64, a: &[u64; 6]) -> Option<Result<u6
         }
         call::SLOT_READ => {
             checked(slot, a[0], Rights::READ)?;
-            read_in(slot, kind_of(a[1])?, a[2], a[3], a[4])
+            read_in("slot read", slot, kind_of(a[1])?, a[2], a[3], a[4])
         }
         // The update and import disks are read-only, whatever the handle says.
         call::SLOT_WRITE if disk_serial(a[1]).is_some() => {
@@ -78,11 +78,11 @@ pub(super) fn handle(slot: usize, number: u64, a: &[u64; 6]) -> Option<Result<u6
             if !writable(target) {
                 return Err(Error::Permission);
             }
-            write_in(slot, kind_of(a[1])?, a[2], a[3], a[4])
+            write_in("slot write", slot, kind_of(a[1])?, a[2], a[3], a[4])
         }
         call::SLOT_FLUSH => {
             checked(slot, a[0], Rights::WRITE)?;
-            flush_in(kind_of(a[1])?)
+            flush_in("slot flush", kind_of(a[1])?)
         }
         call::BOOTREC_GET => get(slot, a[0], a[1]),
         call::BOOTREC_SET => set(slot, a[0], a[1], a[2], a[3]),
@@ -226,13 +226,23 @@ fn set(slot: usize, raw: u64, buf: u64, one_shot: u64, restart: u64) -> Result<u
         update::NONE => None,
         raw => Some(slot_of(raw)?),
     };
-    if one_shot.is_some_and(|next| !bootslot::may_boot(&record, next)) {
-        return Err(Error::Invalid);
-    }
     if restart > 1 {
         return Err(Error::Invalid);
     }
-    slots::set(record, one_shot).map_err(|_| Error::Unavailable)?;
+    // A one-shot the rule does not allow, or a trial staging over the
+    // committed slot, is Invalid; a record read before a commit that drops it
+    // is Busy, so the caller reads again (`bootslot::rebase`).
+    slots::set(record, one_shot).map_err(|error| match error {
+        slots::SetError::Refused(Refused::NotBootable | Refused::StagesCommitted) => Error::Invalid,
+        slots::SetError::Refused(Refused::DropsCommit) => Error::Busy,
+        slots::SetError::Refused(Refused::UpLost) | slots::SetError::Unreadable => {
+            Error::Unavailable
+        }
+        slots::SetError::Efi(error) => {
+            crate::log!("update: BOOTREC_SET: SetVariable failed: {error:?}");
+            Error::Unavailable
+        }
+    })?;
     if restart == 1 {
         crate::log!(
             "update: restarting into {}",

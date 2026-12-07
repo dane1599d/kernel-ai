@@ -8,6 +8,8 @@
 extern crate alloc;
 
 // A program's crate root sits in src/bin, so its modules are named by path.
+#[path = "shell/agents.rs"]
+mod agents;
 #[path = "shell/apart.rs"]
 mod apart;
 #[path = "shell/build.rs"]
@@ -17,12 +19,16 @@ mod takes;
 pub(crate) use takes::*;
 #[path = "shell/files.rs"]
 mod files;
+#[path = "shell/goalpanel.rs"]
+mod goalpanel;
 #[path = "shell/host.rs"]
 mod host;
 #[path = "shell/net.rs"]
 mod net;
 #[path = "shell/routes.rs"]
 mod routes;
+#[path = "shell/search.rs"]
+mod search;
 #[path = "shell/sends.rs"]
 mod sends;
 #[path = "shell/ui.rs"]
@@ -57,6 +63,9 @@ const ASK_TIMEOUT_MS: u64 = 140_000;
 const SCRIPT_CALL_MS: u64 = SCRIPT_ROUND_MS + 5_000;
 /// How long `remember` and `new` wait for llm, which only stores the turn.
 const MEMORY_CALL_MS: u64 = 5_000;
+/// How often the idle tick tries an owed `new`, and how long it waits.
+const FORGET_RETRY_NS: u64 = 1_000_000_000;
+const FORGET_IDLE_MS: u64 = 200;
 /// llm's wait for an app job's `app-start`, `app-take` or `app-stop`, which it
 /// answers between the steps of the job's answer.
 const APP_JOB_CALL_MS: u64 = 10_000;
@@ -88,10 +97,18 @@ struct System {
     desktop_pid: core::cell::Cell<u64>,
     /// When the shell last looked for a new `desktop`.
     desktop_looked_ns: core::cell::Cell<u64>,
+    /// A new `desktop` was seen and the goals agent's state is not yet given
+    /// it again ([`goalpanel`]'s state is told only when it changes).
+    desktop_started: core::cell::Cell<bool>,
     /// What the apps asked while the model thought that was not a read, most
     /// of it given back to `desktop` to keep: run after the line, before
     /// anything newer ([`waiting::run_held`]).
     held: core::cell::RefCell<waiting::HeldRequests>,
+    /// A `new` llm did not take after a memory was forgotten (M2), or the
+    /// one a shell owes from its start.
+    forget_owed: shellcore::forgetowed::ForgetOwed,
+    /// When the idle tick last tried it.
+    forget_tried_ns: core::cell::Cell<u64>,
 }
 
 /// How often an appearance `desktop` did not take is offered again.
@@ -115,6 +132,11 @@ fn desktop_pid() -> Option<u64> {
 // `uses=llm+supervisor+cc+updated` (`kabi::plan::SHELL_ROUTES`); those after
 // them by name (`shell/routes.rs`).
 use kabi::plan::shell_route;
+
+/// How long the shell waits for llm's `status` on `maint`'s behalf: llm answers
+/// it between requests, and a model that is loading does not, which is not a
+/// failure to report.
+const MODEL_STATUS_MS: u64 = 500;
 
 /// The route to the llm service.
 fn llm() -> kabi::handle::Handle {
@@ -188,6 +210,7 @@ fn give_appearance(system: &System) {
         system.desktop_looked_ns.set(now);
         if let Some(pid) = desktop_pid().filter(|&pid| pid != system.desktop_pid.get()) {
             system.desktop_pid.set(pid);
+            system.desktop_started.set(true);
             system.appearance_due.set(true);
             system.appearance_tried_ns.set(0);
         }
@@ -423,7 +446,12 @@ fn ask_app_once(app: &str, request: &str) -> Result<String, String> {
 
 /// Sends `request` to the supervisor over the route; its answer.
 fn ask_supervisor(request: &str) -> Result<String, String> {
-    let mut reply = vec![0u8; 2048];
+    ask_supervisor_up_to(request, 2048)
+}
+
+/// [`ask_supervisor`], for an answer of up to `cap` bytes.
+fn ask_supervisor_up_to(request: &str, cap: usize) -> Result<String, String> {
+    let mut reply = vec![0u8; cap];
     let len = sys::call_route(
         supervisor(),
         request.as_bytes(),
@@ -436,6 +464,34 @@ fn ask_supervisor(request: &str) -> Result<String, String> {
 }
 
 impl System {
+    /// An owed `new` tried again on the idle tick, at most every
+    /// [`FORGET_RETRY_NS`] and waiting [`FORGET_IDLE_MS`] for it: an llm
+    /// held by a server's round answers nothing until it ends, and the shell
+    /// is not held that long.
+    fn settle_forget(&self) {
+        let now = sys::time_ns();
+        if now.saturating_sub(self.forget_tried_ns.get()) >= FORGET_RETRY_NS {
+            self.forget_tried_ns.set(now);
+            let _ = self.forget_owed.settle(|| self.send_new(FORGET_IDLE_MS));
+        }
+    }
+
+    /// `new` to llm, answered within `wait_ms`: its conversation goes, and
+    /// its slots keep their prefixes.
+    fn send_new(&self, wait_ms: u64) -> Result<(), String> {
+        let mut reply = vec![0u8; 256];
+        let len = sys::call_route(llm(), b"new", &mut reply, wait_ms)
+            .map_err(|error| alloc::format!("llm did not answer ({error:?})"))?;
+        // Lossy: the busy refusal names the app's first line, which the buffer
+        // can cut inside a character.
+        let text = String::from_utf8_lossy(&reply[..len.min(reply.len())]);
+        if text.starts_with("ok") {
+            warmth::cooled();
+            return Ok(());
+        }
+        Err(String::from(text.strip_prefix("err ").unwrap_or(&text)))
+    }
+
     /// One `act` request to llm. With a `poll`, the kernel holds the call
     /// while `poll` looks at what the apps ask ([`waiting::call_serving`]);
     /// without, the shell waits in it.
@@ -445,6 +501,9 @@ impl System {
         poll: Option<&mut dyn FnMut()>,
     ) -> Result<Call, ActError> {
         let unavailable = |why: &str| ActError::Unavailable(alloc::format!("llm service: {why}"));
+        // The conversation goes with the request: a forget's `new` comes first.
+        (self.forget_owed.settle(|| self.send_new(MEMORY_CALL_MS)))
+            .map_err(|why| unavailable(&why))?;
         let mut reply = vec![0u8; kabi::MAX_MESSAGE];
         let request = request.encode();
         let len = match poll {
@@ -538,7 +597,10 @@ fn main() -> i32 {
             appearance_tried_ns: core::cell::Cell::new(0),
             desktop_pid: core::cell::Cell::new(0),
             desktop_looked_ns: core::cell::Cell::new(0),
+            desktop_started: core::cell::Cell::new(false),
             held: core::cell::RefCell::default(),
+            forget_owed: shellcore::forgetowed::ForgetOwed::at_start(arg(&args, "restart")),
+            forget_tried_ns: core::cell::Cell::new(0),
         })
     };
     let mut shell = Shell::new(system.clone(), DEFAULT_CONFIG);
@@ -569,6 +631,8 @@ fn main() -> i32 {
         take_events(&mut shell, &mut events);
         waiting::run_held(&mut shell, held);
         let mut took = take_panel(&mut shell, &mut warmth);
+        // What the goals agent posted for the panel since the last pass.
+        goalpanel::give(&mut shell);
         waiting::run_held(&mut shell, held);
         // A send falls due: a Terminal line that came meanwhile (an `undo`
         // typed as it did) is answered first, and a wake (a click on the
@@ -623,7 +687,17 @@ fn main() -> i32 {
             let _ = sys::card_ready();
         }
         give_appearance(&system);
+        if system.desktop_started.replace(false) {
+            shell.tell_agent_header_again();
+        }
+        agents::reconcile(&mut shell);
+        agents::test_install(&mut shell, &system.files);
+        agents::tell_restarted_llm(&mut shell);
         shell.retry_keep();
+        // A forgotten memory is dropped 10 minutes on, line or no line.
+        shell.sweep_memories();
+        system.settle_forget();
+        shell.replay_quotas();
         // A held send is due within the wait: wake for it then.
         if let Some(left) = shell.next_send_ms(now_ms()) {
             wait_ms = wait_ms.min(left.max(1));

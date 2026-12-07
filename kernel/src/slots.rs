@@ -3,7 +3,7 @@
 //! `LoaderEntryOneShot` through `efi.rs`.
 //!
 //! - In R: what `bootslot::r_boots` arms, after a fault or a lost boot; with no
-//!   record, a fresh install (`bootslot::install`) from R's own `kai-slot 1`.
+//!   record, `bootslot::rebuild` from kai-a's and kai-b's `boot/slot`.
 //! - In A or B: once the required checks pass (the supervisor running and the
 //!   shell serving), *up*. A fault from then on goes through [`on_fault`], which
 //!   records it and deletes the one-shot, so R boots next.
@@ -14,12 +14,25 @@
 //! The dev loop's directory ESP names no slot, and nothing here runs.
 //!
 //! `test=slot` drives the lever from the command line for the `slot-ab` case:
-//! `slot-do=commit`, `slot-do=stage` (the other slot, as `slot-seq=`) and
-//! `slot-do=panic` (before the checks), each ending the boot in a reset.
+//! `slot-do=commit`, `slot-do=stage` (the other slot, as `slot-seq=`),
+//! `slot-do=panic` (before the checks) and `slot-do=efi-fault` (a fault inside
+//! a firmware call, before the checks), each ending the boot in a reset;
+//! `slot-do=wait`, which stays up twice the watchdog's time before its reset;
+//! and the hangs only the watchdog ends, interrupts off for good:
+//! `slot-do=hang` (on the lever's CPU, before the checks), `slot-do=hang-cpu1`
+//! (on CPU 1, before the checks, so CPU 0 still ticks) and `slot-do=hang-up`
+//! (after *up*, before probation starts).
+//!
+//! A boot of A or B runs with the hardware watchdog armed
+//! ([`crate::watchdog`]) from the PCI bind. Once the lever has read the record
+//! it stays armed for a trial, until probation commits it, and is disarmed
+//! for a committed slot, no record or one that does not decode or fit. Any
+//! other failed read leaves it armed, petted, for the whole boot.
 
 use crate::efi::{self, Guid, KAI, NV_BS_RT};
-use crate::{bootfiles, ipc, log, threads};
-use bootslot::{InR, Nv, Reason, Record, Slot};
+use crate::{bootfiles, ipc, log, slot_volume, threads};
+use bootslot::glue::SetFailed;
+use bootslot::{ArmFailed, InR, Nv, Reason, Record, Refused, Slot, UpFailed};
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 
@@ -42,8 +55,10 @@ const FAULT_PANIC: u8 = 1;
 /// The record as this boot found it and the slot it runs in, once read: what the
 /// fault path writes from.
 static BOOTED: Mutex<Option<(Nv, Slot)>> = Mutex::new(None);
-/// Held across BOOTREC_SET's writes (the record, then the one-shot), so
-/// POWER_REBOOT's reset ([`reset_when_set`]) never lands between them.
+/// Held across BOOTREC_SET's read of the record and its writes (the record,
+/// then the one-shot), and across probation's commit from the record it reads,
+/// so POWER_REBOOT's reset ([`reset_when_set`]) never lands between the writes
+/// and each change is made to the record as the firmware holds it.
 static SETTING: Mutex<()> = Mutex::new(());
 
 /// The BLI entry id of a slot, as `limine.conf` names it.
@@ -78,16 +93,36 @@ pub fn this_slot() -> Option<Slot> {
 /// R stays up and writes nothing (ADR 0008), so the floors and the commits it
 /// held are never rebuilt from nothing, and a system slot boots without the
 /// lever and commits nothing.
-fn read_record() -> Result<Option<Record>, &'static str> {
+fn read_record() -> Result<Option<Record>, Unread> {
     let mut bytes = [0u8; 128];
     let found = match efi::get_variable(&KAI, RECORD, &mut bytes) {
         Ok(len) => Some(&bytes[..len]),
         Err(efi::Error::NotFound) => None,
-        Err(_) => return Err("slots: cannot read KaiBootState"),
+        // A record over 128 bytes never fits, so it is as good as undecodable.
+        Err(efi::Error::BufferTooSmall(_)) => return Err(Unread::Undecodable),
+        Err(_) => return Err(Unread::Firmware),
     };
-    bootslot::read(found).map_err(|bootslot::Undecodable| {
-        "slots: KaiBootState does not decode (a bad CRC or a newer version); R stays up"
-    })
+    bootslot::read(found).map_err(|bootslot::Undecodable| Unread::Undecodable)
+}
+
+/// Why [`read_record`] has no record to give.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unread {
+    /// GetVariable failed, other than for a record too large to read.
+    Firmware,
+    /// The bytes are there and do not decode, or are over 128 bytes.
+    Undecodable,
+}
+
+impl Unread {
+    fn message(self) -> &'static str {
+        match self {
+            Unread::Firmware => "slots: cannot read KaiBootState",
+            Unread::Undecodable => {
+                "slots: KaiBootState does not decode (a bad CRC or a newer version); R stays up"
+            }
+        }
+    }
 }
 
 /// Writes what `after` changed from `before`: the record, then the one-shot.
@@ -101,19 +136,12 @@ fn write(before: &Nv, after: &Nv) -> Result<(), efi::Error> {
 
 /// R's arm, in [`bootslot::arm_writes`]'s order: the one-shot first only to
 /// re-arm the slot it found armed (a cut between the writes spares its try),
-/// and the record stored even when the one-shot fails.
-fn write_arm(before: &Nv, after: &Nv, next: Slot) -> Result<(), efi::Error> {
-    bootslot::arm_writes(
-        before.record.armed,
-        next,
-        || {
-            if after.one_shot == before.one_shot {
-                return Ok(());
-            }
-            write_one_shot(after.one_shot)
-        },
-        || write_record(before, after),
-    )
+/// the record stored even when the one-shot fails, and the one-shot deleted
+/// again when the record fails after it.
+fn write_arm(before: &Nv, after: &Nv, next: Slot) -> Result<(), ArmFailed<efi::Error>> {
+    bootslot::arm_writes(before.record.armed, next, write_one_shot, || {
+        write_record(before, after)
+    })
 }
 
 /// Writes `after`'s record if it changed from `before`'s.
@@ -159,6 +187,22 @@ fn finish(after: &Nv, written: Result<(), efi::Error>) -> ! {
     efi::reset()
 }
 
+/// A hang has logged its line.
+static HUNG: AtomicBool = AtomicBool::new(false);
+
+/// The hangs' end: interrupts off on this CPU for good.
+fn hang() -> ! {
+    log!(
+        "slots: slot-do=hang: interrupts off on CPU {} for good",
+        crate::percpu::index()
+    );
+    HUNG.store(true, Ordering::Release);
+    loop {
+        x86_64::instructions::interrupts::disable();
+        x86_64::instructions::hlt();
+    }
+}
+
 fn describe(record: &Record, slot: Slot) -> &'static str {
     let state = record.slot(slot);
     match (state.successful, state.tries) {
@@ -182,6 +226,11 @@ pub enum Action {
     Commit,
     Stage(u32),
     Panic,
+    EfiFault,
+    Hang,
+    HangCpu1,
+    HangUp,
+    Wait,
 }
 
 fn action() -> Action {
@@ -190,6 +239,11 @@ fn action() -> Action {
         Some("commit") => Action::Commit,
         Some("stage") => Action::Stage(seq),
         Some("panic") => Action::Panic,
+        Some("efi-fault") => Action::EfiFault,
+        Some("hang") => Action::Hang,
+        Some("hang-cpu1") => Action::HangCpu1,
+        Some("hang-up") => Action::HangUp,
+        Some("wait") => Action::Wait,
         _ => Action::Restart,
     }
 }
@@ -215,6 +269,9 @@ pub fn lever_done() -> bool {
 static LEVER_DONE: AtomicBool = AtomicBool::new(false);
 /// Probation committed this boot's slot (and logged it).
 static COMMITTED: AtomicBool = AtomicBool::new(false);
+/// *Up*'s record write failed: the firmware still holds the try this boot
+/// spent, so [`set`] never arms this slot again while it is a trial.
+static UP_LOST: AtomicBool = AtomicBool::new(false);
 
 fn lever(test: bool) {
     let Some(slot) = this_slot() else {
@@ -222,8 +279,14 @@ fn lever(test: bool) {
     };
     let record = match read_record() {
         Ok(record) => record,
-        Err(message) => {
-            log!("{message}; booting without the lever");
+        Err(unread) => {
+            log!("{}; booting without the lever", unread.message());
+            // A record that does not decode (or fit) never will, and R stays
+            // up on it. Any other failed read stays armed for the whole boot,
+            // petted, so a trial that hangs still resets (#1632's review).
+            if unread == Unread::Undecodable {
+                crate::watchdog::disarm();
+            }
             return;
         }
     };
@@ -248,14 +311,52 @@ fn lever(test: bool) {
                 "slots: no record in {}; booting without the lever",
                 entry_id(slot)
             );
+            crate::watchdog::disarm();
             return;
         }
         bootslot::Start::Slot(_) => {}
     }
     *BOOTED.lock() = Some((before, slot));
+    // A trial that hangs with interrupts off resets, and R counts the lost
+    // boot (ADR 0008 §5). The bind armed it already; a committed slot needs
+    // none.
+    if before.record.slot(slot).successful {
+        crate::watchdog::disarm();
+    } else if !crate::watchdog::armed() && !crate::watchdog::arm(crate::watchdog::trial_s()) {
+        log!("slots: no hardware watchdog for this trial");
+    }
     let action = if test { action() } else { Action::Restart };
+    if action == Action::Hang {
+        hang();
+    }
+    if action == Action::HangCpu1 {
+        // Only CPU 1 stops: CPU 0's tick, which pets, goes on, as the line
+        // after a second shows, so only the rule that every online CPU ticks
+        // resets this boot.
+        let pinned = threads::pin_current(Some(0))
+            .and_then(|()| threads::spawn_pinned(1, "hang", |_| hang(), 0));
+        if let Err(why) = pinned {
+            crate::fail(&alloc::format!("slots: slot-do=hang-cpu1: {why}"));
+        }
+        while !HUNG.load(Ordering::Acquire) {
+            threads::sleep_ms(10);
+        }
+        // Past the first pet the every-CPU rule refuses, 1 to 2 s after the
+        // hang, and still over 2 s before the reset (#1648's review).
+        threads::sleep_ms(2_500);
+        log!(
+            "slots: slot-do=hang-cpu1: CPU {} still ticks 2.5 s after CPU 1 stopped",
+            crate::percpu::index()
+        );
+        loop {
+            threads::sleep_ms(60_000);
+        }
+    }
     if action == Action::Panic {
         panic!("slots: slot-do=panic before the required checks");
+    }
+    if action == Action::EfiFault {
+        efi::fault_in_call();
     }
     if !checks_pass() {
         crate::fail("slots: the required checks did not pass");
@@ -301,17 +402,56 @@ fn lever(test: bool) {
                 entry_id(other)
             );
         }
-        Action::Restart | Action::Panic => {}
+        Action::Restart
+        | Action::Panic
+        | Action::EfiFault
+        | Action::Hang
+        | Action::HangCpu1
+        | Action::HangUp
+        | Action::Wait => {}
+    }
+    // In [`bootslot::up_writes`]'s order: the fault path is told *up*'s
+    // record before it is written, as BOOTREC_SET tells it, so a fault after
+    // the write never puts the record before back (that would give the try
+    // back to a trial whose one-shot is still set). A lost record is kept in
+    // UP_LOST, so this boot never arms its slot again as a trial.
+    let written = bootslot::glue::up_step(
+        bootslot::up_writes,
+        || *BOOTED.lock() = Some((nv, slot)),
+        || write_record(&before, &nv),
+        || {
+            if nv.one_shot == before.one_shot {
+                return Ok(());
+            }
+            write_one_shot(nv.one_shot)
+        },
+        || UP_LOST.store(true, Ordering::SeqCst),
+    );
+    let written = written.map_err(|(UpFailed::Record(error) | UpFailed::OneShot(error))| error);
+    if action == Action::HangUp {
+        // While tries are left, the one-shot names this slot again: the
+        // watchdog's reset boots it, and that boot's *up* spends the next
+        // try. After the last, R boots next.
+        if let Err(error) = written {
+            log!("slots: SetVariable failed: {error:?}");
+        }
+        hang();
+    }
+    if action == Action::Wait {
+        // Up past twice the watchdog's time: a disarm that left the device
+        // counting would reset this boot first (#1632's review).
+        let seconds = 2 * u64::from(crate::watchdog::trial_s()) + 2;
+        threads::sleep_ms(seconds * 1000);
+        log!("slots: slot-do=wait: up {seconds} s past the lever, with no reset");
     }
     if test {
-        finish(&nv, write(&before, &nv));
+        finish(&nv, written);
     }
-    // A normal boot writes the one-shot that *up* armed and keeps running.
-    if let Err(error) = write(&before, &nv) {
+    // A normal boot keeps running.
+    if let Err(error) = written {
         log!("slots: SetVariable failed: {error:?}");
     }
     let trial = !nv.record.slot(slot).successful;
-    *BOOTED.lock() = Some((nv, slot));
     // A trial slot runs on probation until it commits (ADR 0008 §5).
     if trial && let Err(why) = threads::spawn("probation", probation, slot as usize) {
         log!(
@@ -381,20 +521,23 @@ fn probation(raw: usize) {
     }
 }
 
-/// *commit*: from the record as the firmware holds it now, so a change
-/// `updated` made since boot stays.
+/// *commit*: from the record as the firmware holds it now, read and written
+/// under SETTING, so a change `updated` made since boot stays and no
+/// BOOTREC_SET lands between the read and the write.
 fn commit(slot: Slot, calls: u64, elapsed_ms: u64) {
-    let Ok(Some(record)) = read_record() else {
+    let epoch = own_release().map_or(0, |(_, epoch)| epoch);
+    let committed = bootslot::glue::commit_step(
+        || SETTING.lock(),
+        || read_record().ok().flatten(),
+        slot,
+        epoch,
+        |nv| set_held(nv.record, nv.one_shot),
+    );
+    let Some(committed) = committed else {
         log!("slots: no record to commit {} in", entry_id(slot));
         return;
     };
-    let mut nv = Nv {
-        record,
-        one_shot: Some(slot),
-    };
-    let epoch = own_release().map_or(0, |(_, epoch)| epoch);
-    bootslot::commit(&mut nv, slot, epoch);
-    match set(nv.record, nv.one_shot) {
+    match committed {
         Ok(()) => {
             log!(
                 "slots: {} passed probation ({calls} requests, {} s) and is committed",
@@ -402,6 +545,7 @@ fn commit(slot: Slot, calls: u64, elapsed_ms: u64) {
                 elapsed_ms / 1000
             );
             COMMITTED.store(true, Ordering::SeqCst);
+            crate::watchdog::disarm();
         }
         Err(error) => log!("slots: cannot commit {}: {error:?}", entry_id(slot)),
     }
@@ -411,15 +555,21 @@ fn in_r(had_record: bool, before: Nv, mut nv: Nv) {
     let decision = if had_record {
         bootslot::r_boots(&mut nv)
     } else {
-        let Some((release_seq, _)) = own_release() else {
-            log!("slots: no record and no {SLOT_FILE}; R stays up");
+        // Each slot's own release, not R's: R's is the floor (ADR 0008 §4, H7-14).
+        let ((a, b), floor) = (slot_volume::releases(), own_release().map_or(0, |r| r.0));
+        let Some(armed) = bootslot::rebuild(&mut nv, a, b, floor) else {
+            log!("slots: no record; kai-a {a:?}, kai-b {b:?}, R's release {floor}; R stays up");
             return;
         };
-        bootslot::install(&mut nv, release_seq);
-        log!(
-            "slots: in R with no record: installed release {release_seq} in kai-a and kai-b as trials"
-        );
-        InR::Arm(Slot::A)
+        match (a, b) {
+            (Some(a), Some(b)) if a == b => log!(
+                "slots: in R with no record: installed release {a} in kai-a and kai-b as trials"
+            ),
+            _ => {
+                log!("slots: in R with no record: rebuilt from boot/slot: kai-a {a:?}, kai-b {b:?}")
+            }
+        }
+        InR::Arm(armed)
     };
     match decision {
         InR::Arm(slot) => {
@@ -428,7 +578,15 @@ fn in_r(had_record: bool, before: Nv, mut nv: Nv) {
                 entry_id(slot),
                 describe(&nv.record, slot)
             );
-            finish(&nv, write_arm(&before, &nv, slot))
+            match write_arm(&before, &nv, slot) {
+                // Nothing R writes sticks: a reset would only bring it back
+                // to the same record, so it stays up.
+                Err(ArmFailed::Record(error)) => {
+                    log!("slots: SetVariable failed: {error:?}; R stays up");
+                }
+                Err(ArmFailed::OneShot(error)) => finish(&nv, Err(error)),
+                Ok(()) => finish(&nv, Ok(())),
+            }
         }
         InR::Stay => {
             log!("slots: nothing bootable; R stays up");
@@ -494,7 +652,7 @@ const UPDATE_CASE_MS: u64 = 240_000;
 
 /// `KaiBootState` as the firmware holds it, for BOOTREC_GET.
 pub fn record() -> Result<Option<Record>, &'static str> {
-    read_record()
+    read_record().map_err(Unread::message)
 }
 
 /// Whether this boot's slot is committed, for SLOT_WRITE's rule on R.
@@ -505,17 +663,63 @@ pub fn active_committed() -> bool {
     }
 }
 
-/// BOOTREC_SET: writes `record` as given and the one-shot for `one_shot`, and
+/// Why BOOTREC_SET did not set the record.
+#[derive(Clone, Copy, Debug)]
+pub enum SetError {
+    /// [`bootslot::may_set`] refuses it.
+    Refused(Refused),
+    /// The record the firmware holds cannot be read.
+    Unreadable,
+    Efi(efi::Error),
+}
+
+/// BOOTREC_SET: writes `record` as given and the one-shot for `one_shot`, if
+/// [`bootslot::may_set`] allows them over the record the firmware holds, and
 /// keeps them as what the fault path writes from.
-pub fn set(record: Record, one_shot: Option<Slot>) -> Result<(), efi::Error> {
+pub fn set(record: Record, one_shot: Option<Slot>) -> Result<(), SetError> {
     let _setting = SETTING.lock();
-    efi::set_variable(&KAI, RECORD, NV_BS_RT, &record.encode())?;
-    // The record is the firmware's now: the fault path writes from it even if
-    // the one-shot fails next, never from the record before (a commit's
-    // floors would fall back). The fault path deletes the one-shot whatever
-    // BOOTED holds, so only the record is kept.
-    keep_booted(|nv| nv.record = record);
-    write_one_shot(one_shot)
+    set_held(record, one_shot)
+}
+
+/// [`set`], with SETTING held.
+fn set_held(record: Record, one_shot: Option<Slot>) -> Result<(), SetError> {
+    // In [`bootslot::glue::bootrec_set`]: checked against the record the
+    // firmware holds now and UP_LOST. In [`bootslot::set_writes`]'s order:
+    // the fault path is told the record before it is written, so a fault just
+    // after the write never writes the record before back (a commit's floors
+    // would fall), and told the old one again if the write fails. The fault
+    // path deletes the one-shot whatever BOOTED holds, so only the record is
+    // kept.
+    let mut old = None;
+    bootslot::glue::bootrec_set(
+        bootslot::may_set,
+        || read_record().map_err(|_| ()),
+        UP_LOST.load(Ordering::SeqCst),
+        this_slot(),
+        &record,
+        one_shot,
+        || {
+            bootslot::set_writes(
+                |told| match told {
+                    bootslot::Told::New => {
+                        old = keep_booted(|nv| core::mem::replace(&mut nv.record, record));
+                    }
+                    bootslot::Told::Old => {
+                        if let Some(old) = old.take() {
+                            keep_booted(|nv| nv.record = old);
+                        }
+                    }
+                },
+                || efi::set_variable(&KAI, RECORD, NV_BS_RT, &record.encode()),
+                || write_one_shot(one_shot),
+            )
+        },
+    )
+    .map_err(|failed| match failed {
+        SetFailed::Refused(refused) => SetError::Refused(refused),
+        SetFailed::Unreadable => SetError::Unreadable,
+        SetFailed::Write(error) => SetError::Efi(error),
+    })
 }
 
 /// POWER_REBOOT's reset: once a BOOTREC_SET under way has written both its
@@ -547,25 +751,43 @@ fn hold_setting() {
 }
 
 /// Changes what the fault path writes from, if this boot keeps it.
-fn keep_booted(change: impl FnOnce(&mut Nv)) {
-    if let Some((nv, _)) = BOOTED.lock().as_mut() {
-        change(nv);
-    }
+fn keep_booted<T>(change: impl FnOnce(&mut Nv) -> T) -> Option<T> {
+    BOOTED.lock().as_mut().map(|(nv, _)| change(nv))
 }
 
 /// From the fault path: records the fault in this boot's slot and deletes the
-/// one-shot, so R boots next. Does nothing off a slot image or in R.
+/// one-shot, so R boots next. Does nothing off a slot image or in R, and
+/// writes nothing when the firmware must not be entered: then `fault::reset`
+/// reboots without it.
 pub fn on_fault() {
     let Some((before, slot)) = BOOTED.try_lock().and_then(|mut b| b.take()) else {
         return;
     };
+    // The fault goes unrecorded. R boots next unless this boot had armed its
+    // own slot again; a trial's tries bound that loop (ADR 0008, "fault").
+    match efi::after_fault() {
+        Ok(()) => {}
+        Err(efi::Busy::InCall) => {
+            log!(
+                "slots: a fault inside a firmware call; not recorded in {}",
+                entry_id(slot)
+            );
+            return;
+        }
+        Err(efi::Busy::Held) => {
+            log!(
+                "slots: a firmware call did not end; the fault is not recorded in {}",
+                entry_id(slot)
+            );
+            return;
+        }
+    }
     let mut after = before;
     bootslot::fault(&mut after, slot, FAULT_PANIC, 0);
     // The one-shot is deleted whatever BOOTED remembers of it (a fault just
     // after set() wrote one may come before BOOTED was told), so R boots next.
-    let record = write_record(&before, &after);
-    let one_shot = write_one_shot(None);
-    match record.and(one_shot) {
+    let written = bootslot::fault_writes(|| write_record(&before, &after), || write_one_shot(None));
+    match written {
         Ok(()) => log!("slots: fault recorded in {}; R boots next", entry_id(slot)),
         Err(error) => log!("slots: cannot record the fault: {error:?}"),
     }

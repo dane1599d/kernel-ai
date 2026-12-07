@@ -13,10 +13,21 @@ pub mod profile;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use kabi::{Limits, cap};
+use kabi::Limits;
+#[cfg(test)]
+use kabi::cap;
 
+pub mod agentbadge;
+pub mod agentnet;
 pub mod appcall;
 pub mod budget;
+mod pkgrun;
+mod plan;
+mod state;
+
+pub use pkgrun::*;
+pub use plan::*;
+pub use state::*;
 
 /// Defaults for a service that does not set its own limits.
 pub const DEFAULT_PAGES: u64 = 1024;
@@ -47,6 +58,10 @@ pub struct ServiceSpec {
     /// From `agent=<name>`: the agent this line runs (ADR 0013 section 1), whose
     /// badge (`kabi::handle::agent`) the kernel puts on its route to `llm`.
     pub agent: Option<u64>,
+    /// From `agent=pkg` (row P3): a packaged agent, whose badge is not the
+    /// plan's but given at SPAWN, which the kernel holds to this line
+    /// ([`agentbadge`]).
+    pub agent_pkg: bool,
     /// From `net_mib=`: the MiB a day its `netdest=` may move, both ways
     /// (P5 task 14, an agent's manifest's `bytes/day`); the kernel counts them
     /// on the handle's record. None: not counted.
@@ -139,6 +154,12 @@ pub enum Folder {
     /// imports a signed model into it and points `kai-modelhint 1` at one
     /// (P4 task 10).
     Models,
+    /// The `index` volume's root, the search index (ADR 0013 §4): the `index`
+    /// agent's only.
+    Index,
+    /// The `models` volume's `/embedder`, the search index's embedding model,
+    /// read only: the `index` agent's only.
+    Embedder,
 }
 
 impl Folder {
@@ -151,6 +172,8 @@ impl Folder {
             "apps" => Some(Folder::Apps),
             "restart" => Some(Folder::Restart),
             "models" => Some(Folder::Models),
+            "index" => Some(Folder::Index),
+            "embedder" => Some(Folder::Embedder),
             _ => None,
         }
     }
@@ -165,23 +188,29 @@ impl Folder {
             Folder::Apps => kabi::fs::SYSTEM_APPS,
             Folder::Restart => kabi::fs::SYSTEM_RESTART,
             Folder::Models => kabi::fs::MODELS_ROOT,
+            Folder::Index => kabi::fs::INDEX_ROOT,
+            Folder::Embedder => kabi::fs::MODELS_EMBEDDER,
         }
     }
 
     /// Whether its `Dir` only reads: the kernel gives it READ and ENUMERATE, and
     /// `fs` refuses a change through it whatever the handle says.
     pub fn read_only(self) -> bool {
-        matches!(self, Folder::Settings | Folder::Restart)
+        matches!(self, Folder::Settings | Folder::Restart | Folder::Embedder)
     }
 
-    /// The one service, by name and by program, a line granting it must be, if
-    /// it has one: the trust store, the updates folder, the restart window and
-    /// the model store are `updated`'s alone (ADR 0008 §10), as the kernel's
-    /// UPDATE capability is.
-    pub fn only_for(self) -> Option<&'static str> {
+    /// The one line, by name and program, a line granting it must be, if it has
+    /// one: the trust store, the updates folder, the restart window and the
+    /// model store are `updated`'s alone (ADR 0008 §10), as the kernel's UPDATE
+    /// capability is; the search index is the `index` agent's line, which runs
+    /// `search`.
+    pub fn only_for(self) -> Option<(&'static str, &'static str)> {
         match self {
             Folder::Pkg | Folder::Settings | Folder::Apps => None,
-            Folder::Trust | Folder::Updates | Folder::Restart | Folder::Models => Some(UPDATED),
+            Folder::Trust | Folder::Updates | Folder::Restart | Folder::Models => {
+                Some((UPDATED, UPDATED))
+            }
+            Folder::Index | Folder::Embedder => Some(INDEX),
         }
     }
 }
@@ -189,6 +218,9 @@ impl Folder {
 /// The update service's program, the only one `dir=trust` and `dir=updates`
 /// may go to.
 pub const UPDATED: &str = "updated";
+/// The `index` agent's line and its program, `search` (ADR 0013 §4), the one
+/// [`Folder::Index`] goes to.
+pub const INDEX: (&str, &str) = ("index", "search");
 
 /// Boot files a plan line lets its service read with BOOT_READ, from `bootfiles=`
 /// (P4 task 1): one folder of the boot bundle, read-only. Like [`Folder`], the
@@ -253,114 +285,6 @@ pub enum Start {
     Demand,
 }
 
-/// `run <name> version=<label>`: the holder of `/system/pkg` asks for `start=pkg`
-/// service `name` on package version `label` (`p-` and 12 hex digits), which it
-/// added with COMP_ADD. The supervisor takes it from no one else ([`check_run`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Run<'a> {
-    pub name: &'a str,
-    pub version: &'a str,
-}
-
-impl<'a> Run<'a> {
-    pub fn parse(text: &'a str) -> Option<Self> {
-        Self::parse_verb(text, "run")
-    }
-
-    pub fn encode(self) -> String {
-        format!("run {} version={}", self.name, self.version)
-    }
-
-    /// `withdraw <name> version=<label>`: the holder of `/system/pkg` took
-    /// package version `label` of `start=pkg` service `name` back out of the
-    /// current generation (an undo), so the app ends if it runs that version,
-    /// and waits until `pkg` names one again. Gated as a `run` is
-    /// ([`check_run`]).
-    pub fn parse_withdraw(text: &'a str) -> Option<Self> {
-        Self::parse_verb(text, "withdraw")
-    }
-
-    pub fn encode_withdraw(self) -> String {
-        format!("withdraw {} version={}", self.name, self.version)
-    }
-
-    fn parse_verb(text: &'a str, verb: &str) -> Option<Self> {
-        let mut words = text.split_whitespace();
-        let (Some(said), Some(name), Some(version), None) =
-            (words.next(), words.next(), words.next(), words.next())
-        else {
-            return None;
-        };
-        let version = version.strip_prefix("version=")?;
-        (said == verb && valid_name(name) && kabi::live::is_package_label(version))
-            .then_some(Run { name, version })
-    }
-}
-
-/// The answer to a `run` for a service whose plan line is not `start=pkg`, as a
-/// local override's is: `pkg` shows it as shadowed, not as a failure.
-pub const NOT_FROM_PKG: &str = "err not a start=pkg service";
-/// The answer to a `run` for an app that already serves another version.
-pub const RUNS_ANOTHER: &str = "err it runs another version";
-/// The answer to a `run` for an app the plan has no line for: the image's
-/// repository holds it, but this system does not run it (the v0.1 system has
-/// no headless `notes` without a build service). `pkg` shows it, not a failure.
-pub const NOT_PLANNED: &str = "err unknown service";
-
-/// `may-run <name>`: whether `pkg` may start service `name` on a package version,
-/// asked before it adds one (COMP_ADD), so an app whose plan line runs the
-/// image's own version, as every built-in window does in v0.1, is never loaded
-/// a second time. Gated as a [`Run`] is ([`check_run_name`]), and it starts
-/// nothing: the answer is `ok`, [`NOT_FROM_PKG`] or why not.
-pub const MAY_RUN: &str = "may-run";
-
-pub fn parse_may_run(text: &str) -> Option<&str> {
-    let mut words = text.split_whitespace();
-    match (words.next(), words.next(), words.next()) {
-        (Some(MAY_RUN), Some(name), None) if valid_name(name) => Some(name),
-        _ => None,
-    }
-}
-
-pub fn encode_may_run(name: &str) -> String {
-    format!("{MAY_RUN} {name}")
-}
-
-/// [`check_run_name`] for the service `run` names.
-pub fn check_run(
-    run: Run,
-    services: &[(&ServiceSpec, Option<u64>)],
-    caller: u64,
-) -> Result<usize, &'static str> {
-    check_run_name(run.name, services, caller)
-}
-
-/// The index among `services` (each spec with its running pid) of service
-/// `name`, if `caller` may run a package version of it: the running instance of
-/// a service whose plan line grants `/system/pkg` (`dir=pkg`), and only for a
-/// `start=pkg` service. The kernel checks the holder's program when it spawns
-/// it.
-pub fn check_run_name(
-    name: &str,
-    services: &[(&ServiceSpec, Option<u64>)],
-    caller: u64,
-) -> Result<usize, &'static str> {
-    let holds = services
-        .iter()
-        .any(|(spec, pid)| *pid == Some(caller) && spec.dirs.contains(&Folder::Pkg));
-    if !holds {
-        return Err("err only the holder of /system/pkg may run a package");
-    }
-    let index = services
-        .iter()
-        .position(|(spec, _)| spec.name == name)
-        .ok_or(NOT_PLANNED)?;
-    match services[index].0.start {
-        Start::Pkg => Ok(index),
-        Start::Boot | Start::Demand => Err(NOT_FROM_PKG),
-    }
-}
-
 /// What a plan line grants its service besides capability bits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Grants {
@@ -376,6 +300,8 @@ pub struct Grants {
     pub llm_dest: bool,
     /// The badge on its route to `llm`, from `agent=`.
     pub agent: Option<u64>,
+    /// From `agent=pkg`: the badge comes at SPAWN ([`agentbadge`]).
+    pub agent_pkg: bool,
     /// The MiB a day its `netdest=` may move, from `net_mib=`.
     pub net_mib: Option<u32>,
     /// The routes of [`Grants::uses`] the process may call through but never
@@ -530,6 +456,100 @@ pub fn proof_fits(request: Request, proof: Proof) -> Result<(), &'static str> {
 /// tell a service from a plain process (`services`).
 pub const SERVICES: &str = "services";
 
+/// The request that lists what `maint` reads: each service's pid, whether it is
+/// stopped or given up, and when the policy last restarted it. `services` is
+/// unchanged for its readers.
+pub const RECORDS: &str = "service-records";
+
+/// A service as `service-records` lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Health {
+    pub name: String,
+    pub pid: u64,
+    pub stopped: bool,
+    /// The supervisor stopped restarting it: too many restarts too fast.
+    pub gave_up: bool,
+    /// When the restart policy last restarted it, boot-relative ms, oldest first.
+    /// Not a restart the person asked for, and not an update's.
+    pub restarts: Vec<u64>,
+}
+
+/// The most restart times one service gives in `service-records`: the newest.
+/// A reader asking twice a second can miss some of a burst of more than four
+/// restarts in half a second (the first backoffs are 50, 100 and 200 ms), but
+/// the times it does see are enough to tell a loop, and 64 services still fit
+/// one message.
+pub const HEALTH_TIMES: usize = 4;
+
+/// The answer to `service-records`: `ok`, then `name:pid:flags:times` for each
+/// service (`flags` is `-`, or `s` for stopped and `g` for given up; `times` is
+/// the newest [`HEALTH_TIMES`] restart times joined by `,`, or `-`). Protected
+/// names are left out, as in [`listing`].
+pub fn health_listing(records: &[Record]) -> String {
+    let mut text = String::from("ok");
+    for record in records
+        .iter()
+        .filter(|r| !PROTECTED.contains(&r.name.as_str()))
+    {
+        let mut flags = String::new();
+        if record.stopped {
+            flags.push('s');
+        }
+        if record.gave_up {
+            flags.push('g');
+        }
+        if flags.is_empty() {
+            flags.push('-');
+        }
+        let times = if record.recent.is_empty() {
+            String::from("-")
+        } else {
+            let from = record.recent.len().saturating_sub(HEALTH_TIMES);
+            let times: Vec<String> = record.recent[from..]
+                .iter()
+                .map(|t| format!("{t}"))
+                .collect();
+            times.join(",")
+        };
+        text.push_str(&format!(" {}:{}:{flags}:{times}", record.name, record.pid));
+    }
+    text
+}
+
+/// Reads a [`health_listing`]; `None` if it is not one.
+pub fn parse_health(text: &str) -> Option<Vec<Health>> {
+    let mut words = text.split_whitespace();
+    if words.next()? != "ok" {
+        return None;
+    }
+    words
+        .map(|word| {
+            let mut parts = word.split(':');
+            let name = parts.next()?.to_string();
+            let pid = parts.next()?.parse().ok()?;
+            let flags = parts.next()?;
+            let times = parts.next()?;
+            if parts.next().is_some() || !flags.bytes().all(|b| matches!(b, b'-' | b's' | b'g')) {
+                return None;
+            }
+            let restarts = match times {
+                "-" => Vec::new(),
+                times => times
+                    .split(',')
+                    .map(|t| t.parse().ok())
+                    .collect::<Option<Vec<u64>>>()?,
+            };
+            Some(Health {
+                name,
+                pid,
+                stopped: flags.contains('s'),
+                gave_up: flags.contains('g'),
+                restarts,
+            })
+        })
+        .collect()
+}
+
 /// A service as `services` lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listed {
@@ -609,704 +629,14 @@ pub fn check_for(
     }
 }
 
-/// A parsed plan: the services that parsed, and why any other line was skipped.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Plan {
-    pub services: Vec<ServiceSpec>,
-    pub errors: Vec<String>,
-}
-
-impl Plan {
-    /// The routes (`uses=`), folders (`dir=`) and boot files (`bootfiles=`) this plan
-    /// grants service `name` running `program`; none for a service it does not
-    /// list. A line's folders and boot files go only to its own program, its
-    /// `program=` or else its name: started with any other, the service is
-    /// refused, as PUBLISH is, so a spawn that keeps the name and swaps the
-    /// program never gets them (ADR 0011 §12).
-    pub fn grants(&self, name: &str, program: &str) -> Result<Grants, String> {
-        let Some(service) = self.services.iter().find(|s| s.name == name) else {
-            return Ok(Grants::default());
-        };
-        let bound = [
-            (!service.dirs.is_empty(), "dir="),
-            (service.boot.is_some(), "bootfiles="),
-            (service.netdest.is_some() || service.llm_dest, "netdest="),
-            (service.agent.is_some(), "agent="),
-        ];
-        if let Some((_, key)) = bound.iter().find(|(held, _)| *held)
-            && service.program != program
-        {
-            return Err(format!(
-                "{name}: its {key} is for program {}, not {program}",
-                service.program
-            ));
-        }
-        let pinned = service
-            .uses
-            .iter()
-            .filter(|used| {
-                (service.agent.is_some() && kabi::handle::agent::BADGED.contains(&used.as_str()))
-                    || sends(&self.services, used)
-            })
-            .cloned()
-            .collect();
-        Ok(Grants {
-            pinned,
-            uses: service.uses.clone(),
-            dirs: service.dirs.clone(),
-            boot: service.boot,
-            netdest: service.netdest.clone(),
-            llm_dest: service.llm_dest,
-            agent: service.agent,
-            net_mib: service.net_mib,
-        })
-    }
-}
-
-/// Reads the plan: one service per line, `name [program=P] [pages=N] [stack_pages=N]
-/// [burst_ms=N] [caps=serve+net+call+policy+component+publish+model+threads+stop+script]
-/// [uses=A+B] [dir=pkg] [bootfiles=pkgrepo] [netdest=proto:tcp,hosts:example.org|llm] [agent=kai] [start=pkg|demand] [backoff_max_ms=N] [max_restarts=N] [unsupervised] [other=args ...]`. The supervisor keys set limits,
-/// routes, folders and policy; everything else is passed to the program. A bad line skips only
-/// that service, so one typo cannot keep every other service down.
-pub fn parse_plan(text: &str) -> Plan {
-    let mut plan = Plan::default();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        match parse_line(line, &plan.services) {
-            Ok(spec) => plan.services.push(spec),
-            Err(error) => plan.errors.push(error),
-        }
-    }
-    plan
-}
-
-fn parse_line(line: &str, earlier: &[ServiceSpec]) -> Result<ServiceSpec, String> {
-    let mut words = line.split_whitespace();
-    let name = words.next().unwrap_or_default();
-    if !valid_name(name) {
-        return Err(format!("bad service name {name:?}"));
-    }
-    if earlier.iter().any(|s| s.name == name) {
-        return Err(format!("service {name} listed twice"));
-    }
-    let mut limits = Limits {
-        max_pages: DEFAULT_PAGES,
-        max_burst_ms: DEFAULT_BURST_MS,
-        caps: 0,
-        stack_pages: 0,
-    };
-    let mut policy = POLICY;
-    let mut args = Vec::new();
-    let mut program = name;
-    let mut uses = Vec::new();
-    let mut dirs: Option<Vec<Folder>> = None;
-    let mut boot: Option<BootFiles> = None;
-    let mut netdest: Option<netdest::Dest> = None;
-    let mut llm_dest = false;
-    // The agent= word, checked once the line's program is final: a later
-    // program= must not swap the binary its badge goes to.
-    let mut agent_word: Option<&str> = None;
-    let mut net_mib: Option<u32> = None;
-    let mut netdest_word = None;
-    let mut start: Option<Start> = None;
-    let mut unsupervised = false;
-    for word in words {
-        if word == "unsupervised" {
-            unsupervised = true;
-            continue;
-        }
-        match word.split_once('=') {
-            Some(("program", value)) => {
-                if !valid_name(value) {
-                    return Err(format!("{name}: bad program name {value:?}"));
-                }
-                // The supervisor runs only as the kernel starts it.
-                if value == "supervisor" {
-                    return Err(format!("{name}: the supervisor cannot run as a service"));
-                }
-                program = value;
-            }
-            Some(("pages", value)) => limits.max_pages = number(name, value)?,
-            Some(("stack_pages", value)) => {
-                limits.stack_pages = number(name, value)?;
-                if limits.stack_pages > kabi::layout::MAX_STACK_PAGES {
-                    return Err(format!(
-                        "{name}: stack_pages over {}",
-                        kabi::layout::MAX_STACK_PAGES
-                    ));
-                }
-            }
-            Some(("burst_ms", value)) => limits.max_burst_ms = number(name, value)?,
-            Some(("caps", value)) => limits.caps = caps(name, value)?,
-            Some(("uses", value)) => uses = routes(name, value, earlier)?,
-            Some(("dir", value)) => {
-                if dirs.is_some() {
-                    return Err(format!("{name}: dir= given twice"));
-                }
-                dirs = Some(folders(name, value)?);
-            }
-            Some(("bootfiles", value)) => {
-                if boot.is_some() {
-                    return Err(format!("{name}: bootfiles= given twice"));
-                }
-                let files = BootFiles::parse(value)
-                    .ok_or_else(|| format!("{name}: no boot files {value:?} for bootfiles="))?;
-                boot = Some(files);
-            }
-            Some(("netdest", value)) => {
-                if netdest.is_some() || llm_dest {
-                    return Err(format!("{name}: netdest= given twice"));
-                }
-                if value == LLM_DEST {
-                    llm_dest = true;
-                    continue;
-                }
-                let dest = netdest::Dest::parse(value)
-                    .map_err(|why| format!("{name}: netdest={value} is refused: {why}"))?;
-                netdest_word = Some(word);
-                netdest = Some(dest);
-            }
-            Some(("agent", value)) => {
-                if agent_word.is_some() {
-                    return Err(format!("{name}: agent= given twice"));
-                }
-                agent_word = Some(value);
-            }
-            Some(("net_mib", value)) => {
-                if net_mib.is_some() {
-                    return Err(format!("{name}: net_mib= given twice"));
-                }
-                let mib = value
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|mib| (1..=MAX_NET_MIB).contains(mib))
-                    .ok_or_else(|| {
-                        format!("{name}: net_mib={value} is not 1 to {MAX_NET_MIB} MiB a day")
-                    })?;
-                net_mib = Some(mib);
-            }
-            Some(("start", value)) => {
-                if start.is_some() {
-                    return Err(format!("{name}: start= given twice"));
-                }
-                start = Some(match value {
-                    "pkg" => Start::Pkg,
-                    "demand" => Start::Demand,
-                    _ => {
-                        return Err(format!(
-                            "{name}: start= is pkg, demand or not given, not {value:?}"
-                        ));
-                    }
-                });
-            }
-            Some(("backoff_max_ms", value)) => policy.max_backoff_ms = number(name, value)?,
-            Some(("max_restarts", value)) => policy.max_restarts = number(name, value)? as usize,
-            _ => args.push(word),
-        }
-    }
-    if !uses.is_empty() && limits.caps & cap::CALL == 0 {
-        return Err(format!("{name}: uses= needs the call capability"));
-    }
-    let dirs = dirs.unwrap_or_default();
-    if let Some(only) = dirs
-        .iter()
-        .find_map(|d| d.only_for().filter(|o| *o != name || *o != program))
-    {
-        return Err(format!(
-            "{name}: that dir= is for the service {only} running {only} only"
-        ));
-    }
-    // The kernel starts it with no supervisor to answer for it: no capabilities.
-    if unsupervised
-        && (limits.caps != 0
-            || !uses.is_empty()
-            || !dirs.is_empty()
-            || boot.is_some()
-            || netdest.is_some()
-            || llm_dest
-            || agent_word.is_some())
-    {
-        return Err(format!(
-            "{name}: an unsupervised process takes no caps=, uses=, dir=, bootfiles=, netdest= or agent="
-        ));
-    }
-    // An agent's badge rides on its route to `llm`: a line with none has
-    // nowhere to carry it.
-    let agent = agent_word
-        .map(|value| agent_badge(name, program, value))
-        .transpose()?;
-    if agent.is_none() && uses.iter().any(|used| used == AGENTS_CALL) {
-        return Err(format!("{name}: no route may go to {AGENTS_CALL}"));
-    }
-    if agent.is_some() && !uses.iter().any(|used| used == kabi::handle::agent::SERVICE) {
-        return Err(format!(
-            "{name}: agent= needs a route to {} in uses=",
-            kabi::handle::agent::SERVICE
-        ));
-    }
-    if let Some(dest) = &netdest {
-        any_host_line(name, program, dest)?;
-    }
-    // The bytes a day are counted on the line's own destination: with none,
-    // there is nothing to count them on.
-    if net_mib.is_some() && netdest.is_none() {
-        return Err(format!("{name}: net_mib= needs a netdest="));
-    }
-    if llm_dest {
-        llm_dest_line(name, program, limits.caps)?;
-    }
-    // comphost is told its line's destination too: it cannot read one back
-    // from the handle, and names it to the shell as the app's ceiling (P5
-    // task 13). The kernel holds it to the handle whatever it says. Other
-    // programs are not told: none reads it, and a long host list would take
-    // room their arguments need under `kabi::MAX_ARGS` (`dlcheck`'s did).
-    if program == NETDEST_ARG_PROGRAM {
-        args.extend(netdest_word);
-    }
-    let start = start.unwrap_or_default();
-    if unsupervised && start != Start::Boot {
-        return Err(format!("{name}: an unsupervised process takes no start="));
-    }
-    // A package's version comes from `pkg`'s request, never the plan.
-    if start == Start::Pkg && args.iter().any(|a| a.starts_with("version=")) {
-        return Err(format!("{name}: a start=pkg line names no version="));
-    }
-    // `fetch` in its send role makes POSTs: only the shell may reach it, its
-    // line named `shell` and running `shell`, as DESKTOP's and TERM's one
-    // holders are held to name and program.
-    if !(name == "shell" && program == "shell")
-        && let Some(sender) = uses.iter().find(|used| sends(earlier, used))
-    {
-        return Err(format!(
-            "{name}: only the shell may use {sender}, which sends"
-        ));
-    }
-    // POLICY is the person's: the scheduler's controls need it, and `fs` gives
-    // its holder the person's share of the space reserve (PART_PEER_CAPS). Only
-    // the shell's line holds it, named `shell` and running `shell`, so no
-    // other line, a package's app included, can pass for the person.
-    if limits.caps & cap::POLICY != 0 && !(name == "shell" && program == "shell") {
-        return Err(format!("{name}: only the shell may hold policy"));
-    }
-    let spec = ServiceSpec {
-        name: name.to_string(),
-        program: program.to_string(),
-        args: args.join(" "),
-        limits,
-        uses,
-        dirs,
-        boot,
-        netdest,
-        llm_dest,
-        agent,
-        net_mib,
-        start,
-        policy,
-        unsupervised,
-    };
-    let held = spec.startup_handles();
-    if held > kabi::handle::MAX_STARTUP {
-        return Err(format!(
-            "{name}: {held} startup handles, more than the {} a process is given",
-            kabi::handle::MAX_STARTUP
-        ));
-    }
-    Ok(spec)
-}
-
-/// The badge of `agent=value` on the line `name` running `program`: a built-in
-/// agent's (`kabi::handle::agent::BUILTIN`), on its own program only, and on
-/// the shell's line for `kai`. A packaged agent's badge is the roster's, minted
-/// when it is installed, and is not named in a plan.
-fn agent_badge(name: &str, program: &str, value: &str) -> Result<u64, String> {
-    let (badge, runs) = kabi::handle::agent::builtin(value)
-        .ok_or_else(|| format!("{name}: agent={value} is not a built-in agent"))?;
-    let named = match value {
-        "kai" => name == "shell",
-        _ => name == value,
-    };
-    if program != runs || !named {
-        return Err(format!(
-            "{name}: agent={value} is for the line {} running {runs}",
-            if value == "kai" { "shell" } else { value }
-        ));
-    }
-    Ok(badge)
-}
-
-/// Whether the service `name`, planned before, is `fetch` in its send role
-/// (`kabi::plan::SEND`).
-fn sends(earlier: &[ServiceSpec], name: &str) -> bool {
-    let role = format!("role={}", kabi::plan::SEND_ROLE);
-    earlier
-        .iter()
-        .any(|s| s.name == name && s.args.split(' ').any(|word| word == role))
-}
-
-impl ServiceSpec {
-    /// How many startup handles the kernel gives this line's process, in
-    /// STARTUP's order: its caps' (`kabi::cap::STARTUP_HANDLES`), FILES's and
-    /// SYSTEM_STATE's `Dir`s and one a `dir=` folder, a route a `uses=`
-    /// service (with CALL), and its `netdest=` and `netdest=llm` handles last.
-    /// STARTUP lists at most `kabi::handle::MAX_STARTUP`, so a line with more
-    /// is refused here and by the kernel: its last handles, its network
-    /// ceiling among them, would be lost without a word.
-    pub fn startup_handles(&self) -> usize {
-        let caps = self.limits.caps;
-        let dirs = usize::from(caps & cap::FILES != 0)
-            + usize::from(caps & cap::SYSTEM_STATE != 0)
-            + self.dirs.len();
-        let routes = match caps & cap::CALL != 0 {
-            true => self.uses.len(),
-            false => 0,
-        };
-        let llm = self.llm_dest && caps & cap::NET != 0;
-        cap::startup_handles(caps)
-            + dirs
-            + routes
-            + usize::from(self.netdest.is_some())
-            + usize::from(llm)
-    }
-}
-
-/// `netdest=llm`: the LLM server's destination, for the line that runs the
-/// model service's client of it (K, after #756: `caps=net` alone no longer
-/// carries it).
-pub const LLM_DEST: &str = "llm";
-
-/// The one plan line `netdest=llm` may sit on: the model service's own.
-pub const LLM_DEST_SERVICE: &str = "llm";
-
-/// `netdest=llm` only on the `llm` line running `llm`, and only with `net` in
-/// its ceiling, so NET bounds the LLM's handle as it bounds a moved-in `NetDest`
-/// (the manager's review of #779). Any other line with it fails.
-fn llm_dest_line(name: &str, program: &str, caps: u64) -> Result<(), String> {
-    if name != LLM_DEST_SERVICE || program != LLM_DEST_SERVICE {
-        return Err(format!(
-            "{name}: netdest={LLM_DEST} is for the {LLM_DEST_SERVICE} line alone"
-        ));
-    }
-    if caps & cap::NET == 0 {
-        return Err(format!("{name}: netdest={LLM_DEST} needs caps=net"));
-    }
-    Ok(())
-}
-
-/// The most MiB a day `net_mib=` may give: an agent manifest's most
-/// (`kaiagent::MAX_NET_MIB_PER_DAY`, which a test holds this to).
-pub const MAX_NET_MIB: u32 = 512;
-
-/// The one program told its line's `netdest=` as an argument.
-pub const NETDEST_ARG_PROGRAM: &str = "comphost";
-
-/// The one plan line `netdest=...,hosts:any` may sit on: the shell's (the
-/// founder, 2026-11-09: Kai may reach any website the user names).
-pub const ANY_HOST_SERVICE: &str = "shell";
-/// The one port a `hosts:any` destination names: HTTPS.
-pub const ANY_HOST_PORT: u16 = 443;
-
-/// `hosts:any` is a ceiling for the shell alone, which narrows it to the one
-/// host consent grounded on each call: on the `shell` line running `shell`,
-/// TCP to port 443 only, and no literal addresses. Any other line with it
-/// fails, so no app's or package's line can name every host.
-fn any_host_line(name: &str, program: &str, dest: &netdest::Dest) -> Result<(), String> {
-    if !dest.any_host {
-        return Ok(());
-    }
-    if name != ANY_HOST_SERVICE || program != ANY_HOST_SERVICE {
-        return Err(format!(
-            "{name}: hosts:any is for the {ANY_HOST_SERVICE} line alone"
-        ));
-    }
-    let https_only = dest.protocol == netdest::Protocol::Tcp
-        && dest.addrs == netdest::AddrRange::NoAddrs
-        && dest.ports == netdest::PortRange::Port(ANY_HOST_PORT);
-    match https_only {
-        true => Ok(()),
-        false => Err(format!(
-            "{name}: hosts:any is tcp to port {ANY_HOST_PORT} only, with no addrs"
-        )),
-    }
-}
-
-/// The folders in `dir=A+B`: each one [`Folder`] names, and each once. Any other
-/// name fails the line, so a typo grants nothing.
-fn folders(service: &str, value: &str) -> Result<Vec<Folder>, String> {
-    let mut dirs: Vec<Folder> = Vec::new();
-    for word in value.split('+') {
-        let folder =
-            Folder::parse(word).ok_or_else(|| format!("{service}: no folder {word:?} for dir="))?;
-        if dirs.contains(&folder) {
-            return Err(format!("{service}: dir={word} twice"));
-        }
-        dirs.push(folder);
-    }
-    Ok(dirs)
-}
-
-/// Services nobody may call: the shell takes only the terminal's lines, and the
-/// edit service only the kernel's (ADR 0001 D3). An agent's line is the one
-/// exception for the shell ([`AGENTS_CALL`]).
-pub const UNCALLABLE: &[&str] = &["shell", "edit"];
-
-/// The uncallable service an `agent=` line may route to: its route carries the
-/// agent's badge and is pinned, and the shell admits an agent's step by that
-/// badge alone (ADR 0013 section 5).
-pub const AGENTS_CALL: &str = "shell";
-
-/// The routes in `uses=A+B`: each a service listed before this one, so routes
-/// form no cycle, never itself or `edit`, `shell` only from an agent's line
-/// (checked once the line is read), and each once.
-fn routes(service: &str, value: &str, earlier: &[ServiceSpec]) -> Result<Vec<String>, String> {
-    let mut uses: Vec<String> = Vec::new();
-    for target in value.split('+') {
-        if (UNCALLABLE.contains(&target) && target != AGENTS_CALL) || target == service {
-            return Err(format!("{service}: no route may go to {target}"));
-        }
-        if target != SUPERVISOR && !earlier.iter().any(|s| s.name == target) {
-            return Err(format!(
-                "{service}: uses {target}, which is not listed before it"
-            ));
-        }
-        if uses.iter().any(|u| u == target) {
-            return Err(format!("{service}: uses {target} twice"));
-        }
-        uses.push(target.to_string());
-    }
-    Ok(uses)
-}
-
-/// A service or program name: letters, digits and '-', at most `MAX_NAME` bytes.
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= kabi::MAX_NAME
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-}
-
-fn number(service: &str, value: &str) -> Result<u64, String> {
-    value
-        .parse()
-        .ok()
-        .filter(|&n| n > 0)
-        .ok_or_else(|| format!("{service}: bad number {value:?}"))
-}
-
-fn caps(service: &str, value: &str) -> Result<u64, String> {
-    value.split('+').try_fold(0, |bits, name| match name {
-        "serve" => Ok(bits | cap::SERVE),
-        "net" => Ok(bits | cap::NET),
-        "call" => Ok(bits | cap::CALL),
-        "policy" => Ok(bits | cap::POLICY),
-        "component" => Ok(bits | cap::COMPONENT),
-        "publish" => Ok(bits | cap::PUBLISH),
-        "model" => Ok(bits | cap::MODEL),
-        "threads" => Ok(bits | cap::THREADS),
-        "stop" => Ok(bits | cap::STOP),
-        "script" => Ok(bits | cap::SCRIPT),
-        "partition" => Ok(bits | cap::PARTITION),
-        "files" => Ok(bits | cap::FILES),
-        "state" => Ok(bits | cap::SYSTEM_STATE),
-        "display" => Ok(bits | cap::DISPLAY),
-        "input" => Ok(bits | cap::INPUT),
-        "term" => Ok(bits | cap::TERM),
-        "update" => Ok(bits | cap::UPDATE),
-        "ask" => Ok(bits | cap::ASK),
-        "edit" => Ok(bits | cap::EDIT),
-        "power" => Ok(bits | cap::POWER),
-        other => Err(format!("{service}: unknown capability {other:?}")),
-    })
-}
-
-/// What a service's exit leads to before its restart policy is asked: the
-/// supervisor's own reasons for an exit, which neither restart it nor count
-/// as a failure, come first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ending {
-    /// pkg withdrew it: it waits for a version.
-    Withdrawn,
-    /// An undo of a start that found it waiting on demand ended it: it waits
-    /// on demand again, with no restart and none counted (#1181's review).
-    BackOnDemand,
-    /// A restart was asked for: it starts again at once.
-    RestartOnRequest,
-    /// It was stopped: it stays down.
-    Stopped,
-    /// None of those: its restart policy decides ([`Record::on_exit`]).
-    Policy,
-}
-
-/// [`Ending`] for an exit, from the supervisor's flags on the service.
-pub fn ending(
-    withdrawn: bool,
-    back_on_demand: bool,
-    restart_on_exit: bool,
-    stopped: bool,
-) -> Ending {
-    match (withdrawn, back_on_demand, restart_on_exit, stopped) {
-        (true, ..) => Ending::Withdrawn,
-        (_, true, ..) => Ending::BackOnDemand,
-        (_, _, true, _) => Ending::RestartOnRequest,
-        (_, _, _, true) => Ending::Stopped,
-        _ => Ending::Policy,
-    }
-}
-
-/// When to restart a service that ended, or whether to stop trying.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Decision {
-    RestartAfterMs(u64),
-    GiveUp,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Policy {
-    pub first_backoff_ms: u64,
-    pub max_backoff_ms: u64,
-    /// A run at least this long resets the backoff.
-    pub healthy_run_ms: u64,
-    /// More than `max_restarts` restarts within `window_ms` and the service is given up.
-    pub window_ms: u64,
-    pub max_restarts: usize,
-}
-
-pub const POLICY: Policy = Policy {
-    first_backoff_ms: 50,
-    max_backoff_ms: 1600,
-    healthy_run_ms: 5000,
-    window_ms: 60_000,
-    max_restarts: 30,
-};
-
-/// What the supervisor remembers about a service, saved across its own restarts.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Record {
-    pub name: String,
-    /// Restarts so far, ever.
-    pub restarts: u64,
-    /// Restarts in a row that ran shorter than `healthy_run_ms`.
-    pub quick_failures: u64,
-    /// Boot-relative times of recent restarts, in milliseconds, oldest first.
-    pub recent: Vec<u64>,
-    pub gave_up: bool,
-    /// Stopped by a `stop` request: not restarted, even by a new supervisor,
-    /// until `start`.
-    pub stopped: bool,
-    /// Kept running by the user's switch ([`keep`]): an app that never naps,
-    /// passed `keep=1` at each start.
-    pub keep: bool,
-    /// The running instance's pid, or 0. Lets a restarted supervisor match exit
-    /// records for instances started by its predecessor.
-    pub pid: u64,
-    /// When the running instance started (boot-relative ms), so a restarted
-    /// supervisor can tell how long it ran.
-    pub started_ms: u64,
-}
-
-impl Record {
-    pub fn new(name: &str) -> Self {
-        Self {
-            name: name.to_string(),
-            ..Self::default()
-        }
-    }
-
-    /// The service ended at `now_ms` after running `ran_ms`.
-    pub fn on_exit(&mut self, policy: &Policy, now_ms: u64, ran_ms: u64) -> Decision {
-        if self.gave_up {
-            return Decision::GiveUp;
-        }
-        self.recent
-            .retain(|&at| now_ms.saturating_sub(at) < policy.window_ms);
-        if self.recent.len() >= policy.max_restarts {
-            self.gave_up = true;
-            return Decision::GiveUp;
-        }
-        self.quick_failures = if ran_ms >= policy.healthy_run_ms {
-            0
-        } else {
-            self.quick_failures + 1
-        };
-        self.restarts += 1;
-        self.recent.push(now_ms);
-        let shift = self.quick_failures.saturating_sub(1).min(16);
-        let backoff = (policy.first_backoff_ms << shift).min(policy.max_backoff_ms);
-        Decision::RestartAfterMs(if self.quick_failures == 0 { 0 } else { backoff })
-    }
-}
-
-const STATE_MAGIC: &str = "supervisor-state 5";
-/// The state before `keep`, still read so an update keeps the counts.
-const STATE_MAGIC_4: &str = "supervisor-state 4";
-/// The state before `stopped`, still read too.
-const STATE_MAGIC_3: &str = "supervisor-state 3";
-
-/// Encodes records for the kernel-held state region.
-pub fn encode(records: &[Record]) -> String {
-    let mut text = String::from(STATE_MAGIC);
-    for record in records {
-        text.push('\n');
-        text.push_str(&format!(
-            "{} {} {} {} {} {} {} {}",
-            record.name,
-            record.restarts,
-            record.quick_failures,
-            u8::from(record.gave_up),
-            u8::from(record.stopped),
-            u8::from(record.keep),
-            record.pid,
-            record.started_ms
-        ));
-        for at in &record.recent {
-            text.push_str(&format!(" {at}"));
-        }
-    }
-    text
-}
-
-/// Decodes saved records. Anything unreadable yields no records rather than an error:
-/// a supervisor must still start when its saved state is damaged.
-pub fn decode(bytes: &[u8]) -> Vec<Record> {
-    let Ok(text) = core::str::from_utf8(bytes) else {
-        return Vec::new();
-    };
-    let mut lines = text.lines();
-    let (has_stopped, has_keep) = match lines.next() {
-        Some(STATE_MAGIC) => (true, true),
-        Some(STATE_MAGIC_4) => (true, false),
-        Some(STATE_MAGIC_3) => (false, false),
-        _ => return Vec::new(),
-    };
-    lines
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let name = words.next()?.to_string();
-            let restarts = words.next()?.parse().ok()?;
-            let quick_failures = words.next()?.parse().ok()?;
-            let gave_up = words.next()? == "1";
-            let stopped = has_stopped && words.next()? == "1";
-            let keep = has_keep && words.next()? == "1";
-            let pid = words.next()?.parse().ok()?;
-            let started_ms = words.next()?.parse().ok()?;
-            let recent = words
-                .map(str::parse)
-                .collect::<Result<Vec<u64>, _>>()
-                .ok()?;
-            Some(Record {
-                name,
-                restarts,
-                quick_failures,
-                recent,
-                gave_up,
-                stopped,
-                keep,
-                pid,
-                started_ms,
-            })
-        })
-        .collect()
-}
-
+#[cfg(test)]
+mod agent_fetch_tests;
 #[cfg(test)]
 mod agent_tests;
+#[cfg(test)]
+mod agentbadge_tests;
+#[cfg(test)]
+mod agentnet_tests;
 #[cfg(test)]
 mod net_mib_tests;
 #[cfg(test)]

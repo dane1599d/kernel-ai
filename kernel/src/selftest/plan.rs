@@ -20,6 +20,13 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::Shell
             | SelfTest::CPrompt
             | SelfTest::CBuild
+            | SelfTest::AgentPkgRun
+            | SelfTest::AgentNetBudget
+            | SelfTest::AgentNetWide
+            | SelfTest::AgentNetFetch
+            | SelfTest::AgentPkgInstall
+            | SelfTest::AgentMirrorInstall
+            | SelfTest::AppBuild { .. }
             | SelfTest::Scripts
             | SelfTest::Act(_)
             | SelfTest::Live
@@ -30,6 +37,14 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::Manifest
             | SelfTest::ManifestGood
             | SelfTest::LocalAsk
+            | SelfTest::AgentPreempt
+            | SelfTest::AgentSpill
+            | SelfTest::AgentClasses
+            | SelfTest::AgentBadge
+            | SelfTest::AgentLease
+            | SelfTest::SearchIndex
+            | SelfTest::SearchFiles
+            | SelfTest::SearchInject
             | SelfTest::LocalScript
             | SelfTest::Latency
             | SelfTest::ProcStop
@@ -68,6 +83,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::DeskNap
             | SelfTest::DeskNapBusy
             | SelfTest::KeepRunning { .. }
+            | SelfTest::DeskMany
             | SelfTest::DeskAppearance
             | SelfTest::DeskCard
             | SelfTest::DeskStanding
@@ -81,6 +97,16 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::DeskTerm
             | SelfTest::AppNotes { .. }
             | SelfTest::DeskAgent
+            | SelfTest::GoalRun
+            | SelfTest::MemRemember
+            | SelfTest::MemSettings
+            | SelfTest::MemVolume { .. }
+            | SelfTest::AgentQuota
+            | SelfTest::MemForgets
+            | SelfTest::GoalCheckin
+            | SelfTest::GoalAnswer
+            | SelfTest::GoalSet
+            | SelfTest::MaintPropose
             | SelfTest::DeskDefault
             | SelfTest::DeskNoMemory
             | SelfTest::DeskWarming
@@ -169,6 +195,13 @@ pub fn plan(test: SelfTest) -> Option<String> {
         SelfTest::NetDownload { again, small } => crate::net_download_tests::plan(again, small),
         SelfTest::DeskCatalog => crate::catalog_tests::plan(),
         SelfTest::CBuild => crate::cc_build_tests::plan(),
+        SelfTest::AgentPkgRun => crate::agent_pkg_run_tests::plan(),
+        SelfTest::AgentNetBudget => crate::agent_net_budget_tests::plan(),
+        SelfTest::AgentNetWide => crate::agent_net_budget_tests::wide_plan(),
+        SelfTest::AgentNetFetch => crate::agent_net_fetch_tests::plan(),
+        SelfTest::AgentPkgInstall => crate::agent_pkg_install_tests::plan(),
+        SelfTest::AgentMirrorInstall => crate::agent_mirror_tests::plan(),
+        SelfTest::AppBuild { .. } => crate::app_build_tests::plan(),
         SelfTest::AppEditorBuild => crate::app_editor_build_tests::plan(),
         SelfTest::Edit | SelfTest::Manifest | SelfTest::ManifestGood => {
             let mut plan = match test {
@@ -209,6 +242,13 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::NetDownload { .. }
             | SelfTest::DeskCatalog
             | SelfTest::CBuild
+            | SelfTest::AgentPkgRun
+            | SelfTest::AgentNetBudget
+            | SelfTest::AgentNetWide
+            | SelfTest::AgentNetFetch
+            | SelfTest::AgentPkgInstall
+            | SelfTest::AgentMirrorInstall
+            | SelfTest::AppBuild { .. }
             | SelfTest::AppEditorBuild
     ) {
         // The file system service starts before the shell, once there is a
@@ -240,8 +280,19 @@ pub fn plan(test: SelfTest) -> Option<String> {
                 plan.push_str(crate::app_terminal_tests::PLAN);
                 kabi::plan::SHELL_DESK
             }
-            // Notes saves its state through `fs`, so the shell has `files` too.
-            SelfTest::AppNotes { .. } => {
+            // The goal's steps act on the person's files, so the shell has
+            // `files` too.
+            SelfTest::AppNotes { .. }
+            | SelfTest::GoalRun
+            | SelfTest::MemRemember
+            // forget-all asks on `desktop`'s card.
+            | SelfTest::MemVolume { all: true, .. }
+            | SelfTest::GoalCheckin
+            | SelfTest::GoalAnswer
+            | SelfTest::GoalSet
+            | SelfTest::MaintPropose
+            | SelfTest::MemForgets
+            | SelfTest::AgentQuota => {
                 plan.push('\n');
                 plan.push_str(crate::agent_desk_tests::DESK);
                 kabi::plan::SHELL_DESK_FILES
@@ -257,6 +308,12 @@ pub fn plan(test: SelfTest) -> Option<String> {
                 plan.push('\n');
                 plan.push_str(&crate::app_monitor_tests::plan());
                 kabi::plan::SHELL_DESK
+            }
+            // S4: the search service, then the shell whose route is it.
+            SelfTest::SearchInject => {
+                plan.push('\n');
+                plan.push_str(crate::search_inject_tests::plan_line());
+                kabi::plan::SHELL_SEARCH
             }
             SelfTest::DeskAgent
             | SelfTest::DeskTakeover
@@ -283,6 +340,13 @@ pub fn plan(test: SelfTest) -> Option<String> {
                 plan.push_str(crate::agent_desk_tests::DESK);
                 crate::app_settings_tests::SHELL
             }
+            // The shell keeps the memories in `/system/state`'s `memory`
+            // volume, and asks about a Settings edit on `desktop`'s card.
+            SelfTest::MemSettings => {
+                plan.push('\n');
+                plan.push_str(crate::agent_desk_tests::DESK);
+                crate::mem_settings_tests::SHELL
+            }
             // The shell keeps the app's grants in `/system/state`, and asks
             // about each host on `desktop`'s card.
             SelfTest::NetGrant => {
@@ -301,6 +365,12 @@ pub fn plan(test: SelfTest) -> Option<String> {
                 plan.push('\n');
                 plan.push_str(crate::keep_tests::PLAN);
                 crate::keep_tests::SHELL
+            }
+            // `keep-running`'s stand-in, after more processes than METRICS lists.
+            SelfTest::DeskMany => {
+                plan.push('\n');
+                plan.push_str(&crate::desk_many_tests::plan());
+                crate::desk_many_tests::SHELL
             }
             // The window's switches reach the shell through `desktop`, so the
             // shell has its route to it; the window comes after the shell.
@@ -443,7 +513,7 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
         plan.push('\n');
         plan.push_str(crate::term_tests::PLAN);
     }
-    if matches!(test, SelfTest::AppNotes { .. }) {
+    if matches!(test, SelfTest::AppNotes { .. } | SelfTest::MemRemember) {
         plan.push('\n');
         plan.push_str(&crate::app_notes_tests::notes());
     }
@@ -457,6 +527,29 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
     ) {
         plan.push('\n');
         plan.push_str(crate::agent_desk_tests::APPS);
+    }
+    // The Terminal and the `goals` agent, after the shell, its route.
+    if matches!(
+        test,
+        SelfTest::GoalRun | SelfTest::GoalCheckin | SelfTest::GoalAnswer | SelfTest::GoalSet
+    ) {
+        plan.push('\n');
+        plan.push_str(crate::goal_tests::APPS);
+    }
+    // The search service, after llm and fs, its routes.
+    if test == SelfTest::SearchIndex {
+        plan.push('\n');
+        plan.push_str(&crate::search_tests::plan_line());
+    }
+    // The search service, then the caller whose route is it (S3c).
+    if test == SelfTest::SearchFiles {
+        plan.push('\n');
+        plan.push_str(&crate::search_files_tests::plan_lines());
+    }
+    // `crasher`, which the supervisor restarts, and `maint`, after the shell.
+    if test == SelfTest::MaintPropose {
+        plan.push('\n');
+        plan.push_str(crate::maint_tests::APPS);
     }
     if test == SelfTest::AppSettings {
         plan.push('\n');
@@ -473,10 +566,29 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
         plan.push('\n');
         plan.push_str(crate::net_grant_tests::APPS);
     }
+    // The Terminal's window, the person's keys for the raise.
+    // And for forget-all's line, which asks on the card (`mem-volume-all`).
+    if matches!(
+        test,
+        SelfTest::AgentQuota | SelfTest::MemVolume { all: true, .. }
+    ) {
+        plan.push('\n');
+        plan.push_str(crate::quota_tests::APPS);
+    }
+    // Settings, started on demand, whose route is `desktop`.
+    if test == SelfTest::MemSettings {
+        plan.push('\n');
+        plan.push_str(crate::mem_settings_tests::APPS);
+    }
     // The headless test app, whose route is `desktop`.
     if test == SelfTest::WaitReads {
         plan.push('\n');
         plan.push_str(crate::wait_reads_tests::APPS);
+    }
+    // The Terminal's window, whose keys type forget-all.
+    if test == SelfTest::MemForgets {
+        plan.push('\n');
+        plan.push_str(crate::quota_tests::APPS);
     }
     Some(plan)
 }

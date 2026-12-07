@@ -52,6 +52,7 @@ pub mod local;
 pub mod memvol;
 pub mod mirror;
 pub mod models;
+pub mod offers;
 #[cfg(feature = "online")]
 pub mod online;
 pub mod resolve;

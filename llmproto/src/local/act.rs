@@ -21,6 +21,9 @@ use infer::chat::{Ending, Engine, Step};
 use infer::tagged::{Action, Arg, Kind, Tagged};
 use infer::{Next, Sampler};
 
+mod routed;
+pub use routed::{routed, script_stage};
+
 const fn text(chars: u16, lines: u8, line_chars: u16, empty: bool) -> Kind<'static> {
     Kind::Text {
         chars,
@@ -83,6 +86,35 @@ fn kind(ty: &ArgType) -> Kind<'static> {
         ArgType::List(inner, n) => Kind::List(leak(kind(inner)), *n),
         ArgType::Opt(inner) => Kind::Opt(leak(kind(inner))),
     }
+}
+
+/// Whether `rows`, an app's, decode under the tagged grammar. The shell's
+/// loader takes kinds the decoder cannot steer (an int range with nothing in
+/// it, a text of no characters, a list of lists), and one such app must not
+/// keep every other app's rows from the model. Nothing is leaked but the inner
+/// kind of a list or option argument.
+pub fn decodable(rows: &[&'static agentabi::Action]) -> bool {
+    let args: Vec<Vec<Arg<'static>>> = rows
+        .iter()
+        .map(|row| {
+            row.args
+                .iter()
+                .map(|a| Arg {
+                    name: a.name,
+                    kind: kind(&a.ty),
+                })
+                .collect()
+        })
+        .collect();
+    let actions: Vec<Action<'_>> = rows
+        .iter()
+        .zip(&args)
+        .map(|(row, args)| Action {
+            name: row.name,
+            args,
+        })
+        .collect();
+    infer::tagged::check(&actions).is_ok()
 }
 
 /// The actions an `act` answer may name: the pack's rows, then `say`,
@@ -202,6 +234,15 @@ pub fn grammar_flat(groups: &[AppGroup]) -> Result<Grammar, infer::Error> {
     build(groups, None)
 }
 
+/// Spike S10-2's described arm: [`grammar_with`]'s grammars, on the index
+/// level, with the apps turn's index rows each followed by a short
+/// description from its doc (`pack::apps::described_turn`, the same budget
+/// by `apps::estimate`). What ships is [`grammar_with`].
+pub fn grammar_described(groups: &[AppGroup]) -> Result<Grammar, infer::Error> {
+    let turn = apps::described_turn(groups, apps::estimate);
+    build_from(groups, true, turn.text, &turn.left_out)
+}
+
 /// The grammars over the pack's rows and `groups`' rows, those on the index
 /// level when `count` is given (the apps turn counted with it), all in the
 /// flat apps turn (no budget, no count) when it is `None`.
@@ -209,11 +250,21 @@ fn build(
     groups: &[AppGroup],
     count: Option<&dyn Fn(&str) -> usize>,
 ) -> Result<Grammar, infer::Error> {
-    let apps_indexed = count.is_some();
     let (apps_turn, left_out) = match count {
         Some(count) => apps::turn_counted(groups, count),
         None => apps::flat_turn(groups),
     };
+    build_from(groups, count.is_some(), apps_turn, &left_out)
+}
+
+/// [`build`] for an apps turn already made: `groups` less `left_out`, their
+/// rows on the index level when `apps_indexed`.
+fn build_from(
+    groups: &[AppGroup],
+    apps_indexed: bool,
+    apps_turn: String,
+    left_out: &[String],
+) -> Result<Grammar, infer::Error> {
     let shown: Vec<AppGroup> = groups
         .iter()
         .filter(|group| !left_out.contains(&group.app))
@@ -265,58 +316,6 @@ impl Slots {
     pub const ONE: Self = Self { act: 0, script: 0 };
     /// The llm service's two.
     pub const TWO: Self = Self { act: 0, script: 1 };
-}
-
-/// [`act`] in the act slot, with a `script` call's code written by today's
-/// script prompt in the script slot (see the module's note). Words in its
-/// envelope's summary instead of code become `say`. `on_step` keeps one time
-/// limit over both decodes. Before the script stage, `room` is told how many
-/// prompt tokens it would compute; if it says there is no time for them, the
-/// call fails at once instead of running out of time half way (S02-2's first
-/// request, while the script slot was still warming).
-pub fn routed(
-    engine: &mut Engine<'_>,
-    grammar: &Grammar,
-    request: &ActRequest,
-    history: &History,
-    slots: Slots,
-    mut room: impl FnMut(usize) -> bool,
-    mut on_step: impl FnMut(Step) -> Next,
-) -> Result<Call, ActError> {
-    engine.use_slot(slots.act);
-    let call = act(engine, grammar, request, history, &mut on_step)?;
-    if call.name != "script" {
-        return Ok(call);
-    }
-    engine.use_slot(slots.script);
-    let asked = script::ScriptRequest {
-        request: request.line.clone(),
-        repair: None,
-        timeout_ms: request.timeout_ms,
-        lang: script::Lang::Rhai,
-    };
-    let prompt = script::request_with(&asked.request, None, false);
-    if !room(engine.uncached_tokens(&super::turns(&prompt))) {
-        return Err(ActError::Local(String::from(
-            "the AI is still loading its script prompt; try again in a few seconds",
-        )));
-    }
-    let (name, key, value) = match super::script_with(engine, &asked, false, on_step) {
-        Ok(answer) => ("script", "code", answer.script),
-        Err(script::AnswerError::NoScript(words)) => ("say", "text", words),
-        // `ActError::Local` adds its own "local model: ".
-        Err(script::AnswerError::Local(why)) => return Err(ActError::Local(why)),
-        Err(error) => return Err(ActError::Local(error.describe())),
-    };
-    let mut arguments = serde_json::Map::new();
-    arguments.insert(key.into(), serde_json::Value::String(value));
-    if name == "script" {
-        arguments.insert("lang".into(), serde_json::Value::String(LANGS[0].into()));
-    }
-    Ok(Call {
-        name: name.into(),
-        arguments,
-    })
 }
 
 /// One call for `request` after `history`, under `grammar`. `on_step` stops it
@@ -564,6 +563,36 @@ mod tests {
         assert!(grammar.second("set_policy").is_none());
     }
 
+    /// Audit (lane M, items 3 and 5): kinds the shell's loader takes and the
+    /// decoder refuses are found per app, so llm leaves that app out alone.
+    #[test]
+    fn an_apps_row_the_decoder_cannot_steer_is_not_decodable() {
+        let like = agentabi::find(&agentabi::ROWS, "fs_create").unwrap();
+        let with = |name: &'static str, ty: ArgType| -> &'static agentabi::Action {
+            let args: &'static [agentabi::Arg] =
+                Box::leak(Box::new([agentabi::Arg { ty, ..like.args[0] }]));
+            Box::leak(Box::new(agentabi::Action {
+                name,
+                args,
+                ..*like
+            }))
+        };
+        assert!(decodable(&[with(
+            "good_add",
+            ArgType::Int { min: 0, max: 9 }
+        )]));
+        for ty in [
+            ArgType::Int { min: 5, max: 3 },
+            ArgType::Text { max: 0 },
+            ArgType::List(&ArgType::List(&ArgType::Path, 4), 4),
+        ] {
+            let rows = [with("good_add", ArgType::Path), with("bad_add", ty)];
+            assert!(!decodable(&rows), "{ty:?}");
+            // The rows that do decode still build a grammar.
+            assert!(decodable(&rows[..1]));
+        }
+    }
+
     #[test]
     fn an_apps_row_is_named_first_then_written_from_its_full_lines() {
         let row = |name, like| {
@@ -678,13 +707,14 @@ mod tests {
         let mut first = None;
         for tier in quant::Tier::all() {
             let mut engine = Engine::load(&bytes, tier, 3072, budget).unwrap();
-            engine.add_slot().unwrap();
+            engine.add_slot(usize::MAX).unwrap();
             let answer = routed(
                 &mut engine,
                 &g,
                 &request,
                 &History::new(),
                 Slots::TWO,
+                |engine, slot| engine.use_slot(slot),
                 |_| true,
                 |_| Next::Continue,
             );

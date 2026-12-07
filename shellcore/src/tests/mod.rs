@@ -17,10 +17,19 @@ const TRIAL_REPORT: &str = "init, started, a key and a click ran; 1 window";
 
 mod act;
 mod actions;
+mod agentbadges;
 mod agentconsent;
+mod agentinstall;
+mod agentmem;
+mod agentremove;
+mod agentremove_r250;
+mod agentremove_r251;
+mod agentremove_start;
 mod agentstep;
 mod agentundo;
 mod apart;
+mod app_hosts;
+mod app_lists;
 mod appbuild;
 mod appcard;
 mod appgrants;
@@ -28,19 +37,34 @@ mod appinstall;
 mod appjob;
 mod appline;
 mod apps;
+mod apps_timeout;
 mod ccbuild;
 mod centry;
 mod cmode;
 mod cprogram;
+mod cretyped;
 mod csave;
 mod deskcard;
 mod door;
 mod door_build;
 mod effects;
+mod embedder_fetch;
+mod fake_agents;
+mod fake_files;
 mod fake_host;
+mod fake_memory;
+mod fake_search;
+mod fake_system;
 mod files;
 mod fuzz;
+mod goalanswer;
+mod goalextend;
+mod goalfixes;
+mod goalkeep;
+mod goalkeep_hunt;
+mod goalposts;
 mod goalreports;
+mod goalresume;
 mod goals;
 mod goalsteps;
 mod grantleaks;
@@ -49,6 +73,13 @@ mod guard;
 mod log;
 mod logdisk;
 mod look;
+mod maintevents;
+mod maintreads;
+mod maintsteps;
+mod memory;
+mod memory_review;
+mod memory_settings;
+mod memprefs;
 mod models;
 mod models_window;
 mod more;
@@ -56,12 +87,19 @@ mod netask;
 mod netgrant;
 mod netrows;
 mod notlanded;
+mod notlanded_begins;
+mod notlanded_drop;
+mod notlanded_save;
 mod outbox;
 mod packages;
 mod panel;
 mod power;
 mod profiles;
+mod quota;
+mod refused;
+mod rulecards;
 mod scripts;
+mod search_files;
 mod sendrow;
 mod settings;
 mod standing;
@@ -71,6 +109,9 @@ mod transaction;
 mod tune;
 mod ui;
 mod undo_rows;
+mod unknown_saves;
+mod unknown_saves_more;
+mod unlog;
 mod waiting;
 
 /// A host whose clock moves `step_ns` on every reading.
@@ -129,10 +170,33 @@ struct FakeHost {
     /// Turns sent to the conversation memory, and how often it was forgotten.
     remembered: RefCell<Vec<(String, String, String)>>,
     forgot: Cell<u32>,
+    /// Why llm refuses `new`, if it does.
+    forget_refused: RefCell<Option<String>>,
     audit: RefCell<Vec<String>>,
+    /// The requests whose log lines were masked, and whether those to come.
+    unlogged: RefCell<Vec<(u64, bool)>>,
     /// What the supervisor was told to keep running, and the saved list.
     kept: RefCell<Vec<(String, bool)>>,
     keep_file: RefCell<Option<String>>,
+    /// `/system/state/memprefs`: Settings' memory-proposals switch.
+    pub(crate) memprefs_file: RefCell<Option<String>>,
+    /// The `search 1` requests the shell sent (S4, `fake_search`).
+    pub(crate) search_asked: RefCell<Vec<String>>,
+    /// `/system/state/quotas` (F5), and whether writing it fails.
+    pub(crate) quotas_file: RefCell<Option<String>>,
+    pub(crate) quotas_write_fails: Cell<bool>,
+    pub(crate) quotas_read_fails: Cell<bool>,
+    /// `/system/state/agents`, the copy set aside, and whether a write fails.
+    agents_file: RefCell<Option<String>>,
+    agents_aside: RefCell<Option<String>>,
+    agents_write_fails: Cell<bool>,
+    /// `pkg`'s answers to the shell's agent requests, by request; `pkg_down`
+    /// answers none. Every agent request to `pkg` and llm, in order.
+    agent_pkg: RefCell<Vec<(String, Result<String, String>)>>,
+    /// Answers each given once, before `agent_pkg`'s, in order.
+    agent_pkg_once: RefCell<Vec<(String, Result<String, String>)>>,
+    pkg_down: Cell<bool>,
+    agent_asked: RefCell<Vec<String>>,
     /// How many `keep` requests the supervisor refuses next, as one for an app
     /// not serving yet.
     keep_fails: Cell<u32>,
@@ -162,6 +226,8 @@ struct FakeHost {
     /// Whether the supervisor lists its services, and metrics show the processes
     /// above (services from pid 20, plain processes from pid 30).
     lists_services: Cell<bool>,
+    /// What the supervisor says to `service-records`, when it answers.
+    health: RefCell<Option<String>>,
     /// What a `scriptrun` child does with a request; none runs scripts here.
     apart: RefCell<Option<Apart>>,
     /// Requests sent to a child.
@@ -215,6 +281,13 @@ struct FakeHost {
     log_writes: Cell<u32>,
     /// `/system/state/rules`.
     rules_disk: RefCell<Option<String>>,
+    /// The refused rules files kept under `/system/state`, by name, and
+    /// whether one can be written.
+    rules_aside: RefCell<Vec<(String, String)>>,
+    rules_aside_ok: Cell<bool>,
+    /// What `refused_rules_trash` moved, oldest first.
+    rules_trash: RefCell<Vec<(String, String)>>,
+    rules_trash_fails: Cell<bool>,
     pub withheld_disk: RefCell<Option<String>>,
     /// Why the withheld file cannot be read, when a test says it cannot.
     pub withheld_error: RefCell<Option<String>>,
@@ -227,6 +300,23 @@ struct FakeHost {
     /// `/system/state/standing`, and the event source and owners standing
     /// instructions run through, when `triggers_on` is set.
     standing_disk: RefCell<Option<String>>,
+    /// The `memory` volume: its root's files, its trash (trash id, name,
+    /// text, when trashed), how many trashed items were dropped, and how many
+    /// changes (actions) it took.
+    pub(crate) memory_files: RefCell<std::collections::BTreeMap<String, String>>,
+    /// The memory volume's files cannot be read (r250).
+    pub(crate) memory_unread: Cell<bool>,
+    pub(crate) memory_trash: RefCell<Vec<(u64, String, String, u64)>>,
+    pub(crate) memory_drops: Cell<u32>,
+    pub(crate) memory_changes: Cell<u32>,
+    /// Whether the trash cannot be listed, after a change commits too.
+    pub(crate) memory_list_fails: Cell<bool>,
+    /// A file whose Trash is refused.
+    pub(crate) memory_refused: RefCell<Option<String>>,
+    /// Each built-in agent's tokens a day, as llm holds them (F5).
+    pub(crate) quotas: RefCell<std::collections::BTreeMap<String, Option<u32>>>,
+    /// llm takes a `quota-set` but its answer comes too late.
+    pub(crate) quota_late: Cell<bool>,
     triggers_on: Cell<bool>,
     triggers: FakeTriggers,
     /// What the supervisor set each process to (class, page quota); a process
@@ -252,6 +342,16 @@ struct FakeHost {
     log_fails: Cell<u32>,
     /// The next log write's Commit of the open action is refused.
     commit_refused: Cell<bool>,
+    /// The next log write's Commit of the open action gets no answer.
+    commit_unknown: Cell<bool>,
+    /// With `commit_unknown`: `fs` really dropped that Commit.
+    unknown_dropped: Cell<bool>,
+    /// The shell's own ledger of its open action, as `Files` keeps it, so a
+    /// rollback or a drop reaches `log_write` as it does there.
+    ledger: Cell<crate::ledger::Ledger>,
+    /// The change this many changes on (1: the next) makes `fs` drop the
+    /// open action, as a write-out that finds no room does; 0: none.
+    fs_drop: Cell<u32>,
 }
 
 /// What standing instructions asked the desktop and the owners for.
@@ -393,9 +493,23 @@ impl FakeHost {
             state: RefCell::new(crate::state::State::default()),
             remembered: RefCell::new(Vec::new()),
             forgot: Cell::new(0),
+            forget_refused: RefCell::new(None),
             audit: RefCell::new(Vec::new()),
+            unlogged: RefCell::new(Vec::new()),
             kept: RefCell::new(Vec::new()),
             keep_file: RefCell::new(None),
+            memprefs_file: RefCell::new(None),
+            search_asked: RefCell::new(Vec::new()),
+            quotas_file: RefCell::new(None),
+            quotas_write_fails: Cell::new(false),
+            quotas_read_fails: Cell::new(false),
+            agents_file: RefCell::new(None),
+            agents_aside: RefCell::new(None),
+            agents_write_fails: Cell::new(false),
+            agent_pkg: RefCell::new(Vec::new()),
+            agent_pkg_once: RefCell::new(Vec::new()),
+            pkg_down: Cell::new(false),
+            agent_asked: RefCell::new(Vec::new()),
             keep_fails: Cell::new(0),
             keep_refusal: RefCell::new(None),
             restart_file: RefCell::new(None),
@@ -413,6 +527,7 @@ impl FakeHost {
             ]),
             services: RefCell::new(alloc::vec![(String::from("notes"), false)]),
             lists_services: Cell::new(false),
+            health: RefCell::new(None),
             apart: RefCell::new(None),
             apart_requests: RefCell::new(Vec::new()),
             proofs: RefCell::new(Vec::new()),
@@ -447,12 +562,29 @@ impl FakeHost {
             log_disk: RefCell::new(None),
             log_writes: Cell::new(0),
             rules_disk: RefCell::new(None),
+            rules_aside: RefCell::new(Vec::new()),
+            rules_aside_ok: Cell::new(false),
+            rules_trash: RefCell::new(Vec::new()),
+            rules_trash_fails: Cell::new(false),
             withheld_disk: RefCell::new(None),
             withheld_error: RefCell::new(None),
             read_errors: RefCell::new(Vec::new()),
             net_write_fails: Cell::new(0),
             net_disk: RefCell::new(None),
             standing_disk: RefCell::new(None),
+            memory_files: RefCell::new(std::collections::BTreeMap::new()),
+            memory_unread: Cell::new(false),
+            memory_trash: RefCell::new(Vec::new()),
+            memory_drops: Cell::new(0),
+            memory_changes: Cell::new(0),
+            memory_list_fails: Cell::new(false),
+            memory_refused: RefCell::new(None),
+            quota_late: Cell::new(false),
+            quotas: RefCell::new(
+                ["goals", "index", "maint"]
+                    .map(|a| (String::from(a), None))
+                    .into(),
+            ),
             triggers_on: Cell::new(false),
             triggers: FakeTriggers::default(),
             profile_state: RefCell::new(std::collections::BTreeMap::new()),
@@ -467,6 +599,10 @@ impl FakeHost {
             previews: RefCell::new(Vec::new()),
             log_fails: Cell::new(0),
             commit_refused: Cell::new(false),
+            commit_unknown: Cell::new(false),
+            unknown_dropped: Cell::new(false),
+            ledger: Cell::default(),
+            fs_drop: Cell::new(0),
         })
     }
 }

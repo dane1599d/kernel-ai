@@ -12,8 +12,11 @@
 //! `mkfs` still makes only system, home and models, so the format's golden
 //! images are unchanged: [`Fs::add_agent_volumes`] adds the two to any disk
 //! that lacks them, a new one or one an older slot wrote, and the `fs`
-//! service calls it at start. No app route reaches either (fsserve mints
-//! badges in system, home and models only).
+//! service calls it at start. Only the shell reaches `memory`: `fs` mints its
+//! root on a `kai-fs 1` `MemoryRoot` sent on the shell's `/system/state`
+//! `Dir`, and serves the volume to no other caller; its `Purge` request runs
+//! [`Fs::purge`]. Only the `index` agent reaches `index`: `fs` serves its root
+//! on the fixed `INDEX_ROOT` badge, which only that agent's `dir=index` grants.
 
 use crate::Error;
 use crate::dev::BlockDev;

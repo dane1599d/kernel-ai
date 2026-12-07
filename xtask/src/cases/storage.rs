@@ -1,7 +1,7 @@
 //! S, storage (ADR 0004, P2): block writes and flushes on the `kai-data` disk,
 //! and S04-3's raw case, replayed from QEMU's blklogwrites log.
 
-use super::{TestCase, case};
+use super::{ROOM_WARNING, TestCase, case};
 use crate::blklog::{Data, Expect};
 use crate::disk::Fixture;
 
@@ -19,6 +19,20 @@ const RAW: Data = Data {
     gpt: false,
     ..VIRTIO
 };
+
+/// `fs-powercut`'s forbid: the base list and any `filecheck: FAIL`. A churn
+/// request refused before the cut ends filecheck's churn, and the cut would
+/// then land on an idle disk that the next boot's check still finds whole.
+/// Forbidden lines are judged on cut boots too.
+const POWERCUT_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    ROOM_WARNING,
+    "filecheck: FAIL",
+];
 
 /// Boot 2 of `blk-write`: what boot 1 wrote and flushed reads back.
 const REREAD: TestCase = TestCase {
@@ -84,10 +98,13 @@ pub(super) const CASES: &[TestCase] = &[
         ..case("blk-write-nvme", "test=blk-write")
     },
     // P2 task 3: `fs` alone holds a Partition, for kai-data only; S04-2 re-run on
-    // the real calls.
+    // the real calls. Its plan is `fs` alone, so on the cases' 1 GiB the kernel
+    // gives fs's block cache ADR 0004's 64 MiB, and fs takes it (#1036).
     TestCase {
         expect: &[
+            "supervision: fs's block cache is 64 MiB (a quota of 80 MiB), leaving ",
             "fs: up; kai-data has ",
+            "; a 64 MiB block cache",
             "part: fs alone holds a Partition, for kai-data only, and its checks pass",
             "part: S04-2 on the real calls: ",
         ],
@@ -111,6 +128,8 @@ pub(super) const CASES: &[TestCase] = &[
             "fs: up; kai-data has ",
             "filecheck: boot 1 wrote notes/plan.txt and a 20 KiB file through its Dir handle",
             "files: boot 1: filecheck's step through its Dir handle passed",
+            "files: an agent's line gets the home folder to read and list only; Kai's to change",
+            "files: a Dir or File goes back to the service that minted it whatever its ceiling; routed elsewhere it does not",
             "files: ENDPOINT_MINT, the FILES ceiling and SYSTEM_STATE refuse what they must",
         ],
         server: false,
@@ -145,6 +164,7 @@ pub(super) const CASES: &[TestCase] = &[
     TestCase {
         expect: &[
             "filecheck: the File handle opened before fs restarted reads what was committed",
+            "filecheck: its first change after fs restarted was told its action is gone",
             "files: fs restarted mid-action: nothing half-done is on disk, and an open File handle works again",
         ],
         server: false,
@@ -178,9 +198,16 @@ pub(super) const CASES: &[TestCase] = &[
         ..case("fs-actions", "test=files-actions")
     },
     // P2 task 9: 20 power cuts while `filecheck` makes file actions, each boot
-    // first finding every file whole; the 21st boot ends the case.
+    // first finding every file whole; the 21st boot ends the case. The cut is
+    // armed only once filecheck has committed actions after the cut before
+    // (`cut_line`), and a churn error before the cut fails that boot, so no cut
+    // lands on an idle disk (bug hunt 5 H5-5).
     TestCase {
-        expect: &["files: boot 21: every file is whole after the cut"],
+        expect: &[
+            "files: boot 21: every file is whole after the cut",
+            "files: boot 21: filecheck is making actions",
+        ],
+        forbid: POWERCUT_FORBID,
         server: false,
         data: Some(VIRTIO),
         cuts: 20,
@@ -194,6 +221,16 @@ pub(super) const CASES: &[TestCase] = &[
         ],
         data: Some(VIRTIO),
         ..case("fs-act", "test=fs-act")
+    },
+    // A save while another caller's `fs` action is open (the kernel's, held
+    // 1.8 s): the shell says it waited, and the save lands with no Busy shown.
+    TestCase {
+        expect: &[
+            "[shell] fs was busy with another caller's action; waited",
+            "fs-busy: a save while another caller's action was open waited for it and landed",
+        ],
+        data: Some(VIRTIO),
+        ..case("fs-busy", "test=fs-busy")
     },
     TestCase {
         expect: &["fs-undo: undo restored the file's transaction, and undo again restored it back"],

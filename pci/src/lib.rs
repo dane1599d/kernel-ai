@@ -3,13 +3,19 @@
 //! firmware set. BARs stay as firmware assigned them; nothing here writes
 //! configuration space. The kernel supplies the configuration access (ECAM,
 //! mapping each bus as the walk first reads it); host tests use a fake one.
-//! [`msix`] reads capabilities and sets up MSI-X.
+//! [`msix`] reads capabilities and sets up MSI-X, and [`bar_range`] keeps an
+//! offset the device gives inside its BAR, and [`sizable_bar`] says which BARs
+//! may be sized. [`virtio`] checks a virtio function's structures.
+//! [`cfg::allow_write`] is the filter for a driver's writes to its own
+//! configuration space (DEV_CFG).
 
 #![no_std]
 
 extern crate alloc;
 
+pub mod cfg;
 pub mod msix;
+pub mod virtio;
 
 use alloc::vec::Vec;
 pub use pci_types::{ConfigRegionAccess, PciAddress};
@@ -82,6 +88,35 @@ pub fn walk(
 fn sorted(mut found: Vec<Function>) -> Vec<Function> {
     found.sort_by_key(|f| (f.address.bus(), f.address.device(), f.address.function()));
     found
+}
+
+/// The physical address of `len` bytes at `offset` into a memory BAR at `base`,
+/// `size` bytes long; `None` when they run past the BAR's end, or the BAR runs
+/// past 2^64. The device chooses the offset (and firmware the BAR), so a
+/// garbage one is refused here and nothing overflows.
+pub fn bar_range(base: u64, size: u64, offset: u64, len: u64) -> Option<u64> {
+    let end = offset.checked_add(len)?;
+    if end > size || base.checked_add(size).is_none() {
+        return None;
+    }
+    Some(base + offset)
+}
+
+/// Whether BAR `index` of an endpoint whose six BAR registers read `bars` may
+/// be sized: a BAR of its own, not the upper half of a 64-bit one, and not a
+/// 64-bit BAR at index 5, which has no upper half. virtio-drivers' `bar_info`
+/// turns decoding off and writes all-ones to the BAR before it finds a 64-bit
+/// one at 5, and returns then without putting either back (H7-5).
+pub fn sizable_bar(bars: &[u32; 6], index: u8) -> bool {
+    let mut at = 0;
+    while at < 6 {
+        let wide = bars[at] & 0b111 == 0b100;
+        if at == usize::from(index) {
+            return !(wide && at == 5);
+        }
+        at += if wide { 2 } else { 1 };
+    }
+    false
 }
 
 /// The function at `address`, if one answers there.
@@ -247,5 +282,75 @@ mod tests {
             unsafe fn write(&self, _: PciAddress, _: u16, _: u32) {}
         }
         assert_eq!(walk(&Everywhere, 0, 0, 255).len(), MAX_FUNCTIONS);
+    }
+
+    #[test]
+    fn a_range_must_lie_inside_its_bar() {
+        const BAR: u64 = 0xFEBF_0000;
+        assert_eq!(bar_range(BAR, 0x4000, 0x3000, 16), Some(BAR + 0x3000));
+        assert_eq!(
+            bar_range(BAR, 0x4000, 0x3FF0, 16),
+            Some(BAR + 0x3FF0),
+            "ends at the end"
+        );
+        assert_eq!(
+            bar_range(BAR, 0x4000, 0, 0x4000),
+            Some(BAR),
+            "the whole BAR"
+        );
+        assert_eq!(
+            bar_range(BAR, 0x4000, 0x3FF1, 16),
+            None,
+            "runs past the end"
+        );
+        assert_eq!(
+            bar_range(BAR, 0x4000, 0x4000, 0),
+            Some(BAR + 0x4000),
+            "empty, at the end"
+        );
+        assert_eq!(
+            bar_range(BAR, 0x4000, 0x4001, 0),
+            None,
+            "empty, past the end"
+        );
+        assert_eq!(
+            bar_range(BAR, 0x4000, u64::MAX, 16),
+            None,
+            "an offset that wraps"
+        );
+        assert_eq!(
+            bar_range(BAR, 0x4000, 16, u64::MAX),
+            None,
+            "a length that wraps"
+        );
+    }
+
+    #[test]
+    fn a_bar_past_2_64_is_refused() {
+        // A 64-bit BAR near the top: base plus offset would wrap.
+        let base = u64::MAX - 0xFFF;
+        assert_eq!(bar_range(base, 0x4000, 0x3000, 16), None);
+        assert_eq!(bar_range(base, 0x1000, 0, 16), None, "ends exactly at 2^64");
+        assert_eq!(bar_range(base, 0xFFF, 0, 16), Some(base), "ends just below");
+    }
+
+    #[test]
+    fn a_64_bit_bar_at_5_or_an_upper_half_is_never_sized() {
+        // H7-5: an MSI-X BIR of 5 on a BAR typed 64-bit.
+        let mut bars = [0xFEBF_0000, 0, 0x8000_000C, 0x1, 0, 0x0000_000C];
+        assert!(!sizable_bar(&bars, 5), "64-bit, with no upper half");
+        assert!(sizable_bar(&bars, 0), "32-bit memory");
+        assert!(sizable_bar(&bars, 2), "64-bit, its halves at 2 and 3");
+        assert!(!sizable_bar(&bars, 3), "the upper half of BAR 2");
+        assert!(sizable_bar(&bars, 4));
+        assert!(!sizable_bar(&bars, 6));
+        // An upper half that looks 64-bit itself is still an upper half.
+        bars[3] = 0x4;
+        assert!(!sizable_bar(&bars, 3));
+        assert!(sizable_bar(&bars, 4));
+        // QEMU's virtio-net: BAR 1 32-bit (MSI-X), BAR 4 64-bit.
+        let qemu = [0, 0xFEA0_0000, 0, 0, 0xFE00_000C, 0];
+        assert!(sizable_bar(&qemu, 1) && sizable_bar(&qemu, 4));
+        assert!(!sizable_bar(&qemu, 5));
     }
 }

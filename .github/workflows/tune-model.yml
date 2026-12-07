@@ -13,7 +13,13 @@ name: tune with the real model
 # busy sign and Enter to the reply, in the run's summary. Mode `bench` downloads
 # nothing: it runs `cargo xtask bench quant` on the runner itself (generated
 # weights with the catalog models' shapes), so a guest's decode rate can be read
-# against the runner's own memory read rate and products.
+# against the runner's own memory read rate and products. Mode `latency-agents`
+# is S13-1's foreground half (ADR 0013): S02-2's latency alone, then again with
+# two background agents decoding (`--agents 2`), both medians in the summary;
+# the bar is requests 2-5's done within 10% of the run alone. Each agent's
+# answer is capped at 32 tokens (`--agent-max 32`) so answers finish within the
+# run, and the summary shows their tokens per idle second and llm's `hold:`
+# lines (the gap from the person's answer to the shell's next call).
 on:
   workflow_dispatch:
     inputs:
@@ -21,7 +27,7 @@ on:
         description: Catalog id from xtask/models.json
         default: qwen3-4b-2507
       mode:
-        description: demo, record, latency, bench or bench-ab
+        description: demo, record, latency, latency-agents, bench or bench-ab
         default: demo
       mix:
         description: The workload mix a record is made on (A, or C, the bigger build)
@@ -33,9 +39,9 @@ permissions:
 jobs:
   tune:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: ${{ inputs.mode == 'latency-agents' && 180 || 90 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install QEMU and OVMF
         run: |
           sudo apt-get update
@@ -49,7 +55,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - name: Install the WebAssembly target for live components
         run: rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Bench — the engine's kernels and decode steps on the runner, no model
@@ -113,10 +119,29 @@ jobs:
             grep -E 'latency: |\[llm\] (local|act): ' transcript.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: S13-1 — the same requests alone, then with two agents decoding
+        if: inputs.mode == 'latency-agents'
+        run: |
+          set -o pipefail
+          cargo xtask latency --local "${{ inputs.model }}" --store "$RUNNER_TEMP/models" --accel kvm 2>&1 | tee alone.txt
+          cargo xtask latency --local "${{ inputs.model }}" --store "$RUNNER_TEMP/models" --accel kvm --agents 2 --agent-max 32 2>&1 | tee agents.txt
+          cat alone.txt agents.txt > transcript.txt
+          {
+            echo "S13-1, ${{ inputs.model }}, commit $GITHUB_SHA, $(nproc) CPUs. Bar: done within 10% of alone."
+            echo
+            echo "Alone (S02-2):"
+            echo '```'
+            grep -E 'latency: (first|median)' alone.txt
+            echo '```'
+            echo "With two agents decoding:"
+            echo '```'
+            grep -E 'latency: |\[llm\] (agent|hold): ' agents.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Convert the screendump
         if: always() && inputs.mode == 'demo'
         run: test -f target/tune-demo.ppm && pnmtopng target/tune-demo.ppm > tune-demo.png || true
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: tune-${{ inputs.mode }}-${{ inputs.model }}

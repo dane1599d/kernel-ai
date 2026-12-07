@@ -1,0 +1,15 @@
+[package]
+name = "kaiipp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# P6 groundwork (plan 6.5, W-5's network half), host-only: IPP/2.0 as plain
+# code with no I/O. An RFC 8010 message encoder and decoder (attribute groups,
+# value tags, collections, 1setOf) and the RFC 8011 requests and replies a
+# client needs (Get-Printer-Attributes, Print-Job, Get-Job-Attributes,
+# Cancel-Job) with the IPP Everywhere attributes. `no_std` + `alloc`, no
+# dependencies, no sockets, no discovery and no OS in it.
+[lib]
+doctest = false

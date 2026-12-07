@@ -39,6 +39,9 @@ pub trait Env {
     /// Compiles and instantiates a module; `quiet` drops its log lines.
     fn load(&mut self, module: &[u8], quiet: bool) -> Result<Self::Instance, Fault>;
     fn now_ms(&self) -> u64;
+    /// A number that differs between host instances, from the kernel's
+    /// entropy where there is some: this instance's undo ids start from it.
+    fn instance_seed(&mut self) -> u64;
     fn log(&mut self, text: &str);
 }
 
@@ -215,7 +218,8 @@ pub(crate) fn exit(code: i32, why: impl Into<String>) -> Exit {
 }
 
 impl<E: Env> Core<E> {
-    pub(crate) fn new(env: E, name: &str, settings: Settings) -> Self {
+    pub(crate) fn new(mut env: E, name: &str, settings: Settings) -> Self {
+        let history = History::new(env.instance_seed());
         Self {
             env,
             name: name.to_string(),
@@ -226,7 +230,7 @@ impl<E: Env> Core<E> {
             recent: VecDeque::new(),
             calls: 0,
             next_ticket: 1,
-            history: History::default(),
+            history,
         }
     }
 
@@ -361,17 +365,7 @@ impl<E: Env> Core<E> {
         if blob == self.checkpoint && storage == self.storage {
             return Ok(None);
         }
-        if crate::state::join(&blob, &storage)
-            .map_or(true, |saved| saved.len() > kabi::live::MAX_CHECKPOINT)
-        {
-            return Err(Stop::Fault(Fault::new(
-                Reason::Export,
-                format!(
-                    "its state and storage are over {} KiB",
-                    kabi::live::MAX_CHECKPOINT / 1024
-                ),
-            )));
-        }
+        crate::state::fits(&blob, &storage).map_err(Stop::Fault)?;
         self.report(&Report {
             schema: u64::from(version.schema),
             blob: &blob,
@@ -515,6 +509,10 @@ pub(crate) fn export_own<I: Instance>(version: &mut Version<I>) -> Result<Vec<u8
         .instance
         .export(0)?
         .ok_or_else(|| Fault::new(Reason::Export, "it cannot export its own state"))?;
+    if crate::cbor::item_len(&blob) != Ok(blob.len()) {
+        // What follows the body would be read back as the storage, or refuse to.
+        return Err(Fault::new(Reason::Export, "its state is not one CBOR item"));
+    }
     match crate::state::schema_of(&blob) {
         Some(schema) if schema == u64::from(version.schema) => Ok(blob),
         found => Err(Fault::new(
@@ -588,7 +586,9 @@ impl<E: Env> Host<E> {
                 (mode, Ok(_)) => (mode, format!("ok shown {name}")),
                 (mode, Err(why)) => (mode, why),
             },
-            Mode::Serving(mut version) => match self.core.reload(&version, true) {
+            // Not quiet: the new instance is the one that serves on, and logs
+            // as the serving version does.
+            Mode::Serving(mut version) => match self.core.reload(&version, false) {
                 Ok(instance) => {
                     version.instance = instance;
                     self.core

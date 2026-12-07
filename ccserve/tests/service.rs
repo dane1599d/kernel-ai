@@ -100,18 +100,52 @@ fn a_retyped_function_keeps_its_def_and_its_retyped_together_or_neither() {
             );
         }
         if let Some(name) = record.strip_prefix("retyped ") {
-            assert!(
-                reply[at - 1].starts_with(&format!("def fn {name} ")),
-                "{name}"
-            );
+            // A pair that did not fit leaves its `retyped` alone, which is
+            // safe: it cannot be taken for a def in place.
+            let paired = reply[at - 1].starts_with(&format!("def fn {name} "));
+            assert!(paired || !defs.contains(&name), "{name}");
         }
     }
-    assert_eq!(
-        reply.iter().filter(|r| r.starts_with("retyped ")).count(),
-        defs.len()
-    );
+    assert!(reply.iter().filter(|r| r.starts_with("retyped ")).count() >= defs.len());
     // The room did run out: some are left out, and some went in.
     assert!(!defs.is_empty() && defs.len() < N, "{} of {N}", defs.len());
+}
+
+/// An entry whose `def` could not go in for room still tells the reader it
+/// defined something: its `retyped` goes in alone when the pair does not fit,
+/// so cc's restart replays the entry (#1317's review).
+#[test]
+fn a_retyped_function_whose_pair_does_not_fit_still_says_it_was_defined() {
+    const N: usize = 12;
+    let mut cc = Cc::open();
+    let names: Vec<String> = (0..N).map(|i| format!("Fn{i:02}{:_<50}", "")).collect();
+    let entry = |ty: &str, body: &str| {
+        names
+            .iter()
+            .map(|n| format!("{ty} {n}() {{ return {body}; }}\n"))
+            .collect::<String>()
+    };
+    cc.ok(&entry("I64", "1"));
+    // Output that takes most of the reply's room, then the retyped functions.
+    let reply = cc.ok(&format!(
+        "I64 i;\nfor (i = 0; i < 900; i++) Print(\"0123456789\");\n{}",
+        entry("F64", "1.5")
+    ));
+    let defs = reply.iter().filter(|r| r.starts_with("def fn ")).count();
+    assert!(defs < N, "{defs} of {N} defs went in");
+    // Some went in whole, and some have their `retyped` alone: the entry
+    // still says it defined them. None has a def without its `retyped`.
+    let alone = names.iter().filter(|n| {
+        reply.contains(&format!("retyped {n}"))
+            && !reply.iter().any(|r| r.starts_with(&format!("def fn {n} ")))
+    });
+    assert!(alone.count() > 0, "{reply:?}");
+    for (at, record) in reply.iter().enumerate() {
+        if let Some(def) = record.strip_prefix("def fn ") {
+            let name = def.split(' ').next().unwrap();
+            assert_eq!(reply[at + 1], format!("retyped {name}"));
+        }
+    }
 }
 
 #[test]
@@ -226,6 +260,25 @@ fn output_stops_at_six_kib() {
     assert_eq!(records.len(), 2, "{records:?}");
     assert_eq!(records[0].len(), "out ".len() + 6 * 1024);
     assert_eq!(records[1], "out \n[output cut at 6 KiB]\n");
+}
+
+/// Bug-hunt-6 H6-9: a long value after a near-full output is shown; the
+/// reply ends in `done`, which needs far less than a `need`'s room.
+#[test]
+fn a_long_value_after_full_output_is_shown() {
+    let mut cc = Cc::open();
+    let xs = "x".repeat(1000);
+    cc.ok(&format!("char *s = \"{xs}\";"));
+    // Cut at 6 KiB, and just under it.
+    for times in [620, 609] {
+        let records = cc.ok(&format!(
+            "for (I64 i = 0; i < {times}; i++) Print(\"0123456789\"); s"
+        ));
+        assert!(
+            records.iter().any(|r| *r == format!("value str {xs}")),
+            "{times}: {records:?}"
+        );
+    }
 }
 
 #[test]
@@ -433,4 +486,78 @@ fn the_plan_line_covers_the_budget() {
         budget / 1024,
         pages * 4
     );
+}
+
+/// H2-12: a clock only `cc`'s own work moves, shared with effects that
+/// refuse every call at once, each refusal costing 10 ms of it.
+struct Refusing {
+    now: std::rc::Rc<std::cell::Cell<u64>>,
+    calls: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl ccserve::Effects for Refusing {
+    fn imports(&self) -> Vec<(String, kailink::FuncType)> {
+        common::Stand.imports()
+    }
+
+    fn call(&self, _: &str, _: &[u64], _: &[u8]) -> Result<String, i64> {
+        self.now.set(self.now.get() + 10_000_000);
+        self.calls.set(self.calls.get() + 1);
+        Err(-7)
+    }
+
+    fn answer(&self, _: &str, _: &[u64], _: bool, _: &str, _: &mut [u8]) -> i64 {
+        -1
+    }
+}
+
+struct Frozen {
+    now: std::rc::Rc<std::cell::Cell<u64>>,
+    calls: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+impl ccserve::Host for Frozen {
+    fn now_ns(&self) -> u64 {
+        self.now.get()
+    }
+
+    /// Stops a run that would never end otherwise.
+    fn interrupted(&self) -> bool {
+        self.calls.get() > 1000
+    }
+
+    fn line_ns(&self) -> u64 {
+        100_000_000
+    }
+}
+
+#[test]
+fn time_cc_spends_refusing_effects_counts_against_the_line() {
+    let now = std::rc::Rc::new(std::cell::Cell::new(0));
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let effects = Refusing {
+        now: now.clone(),
+        calls: calls.clone(),
+    };
+    let host = Frozen {
+        now,
+        calls: calls.clone(),
+    };
+    let mut service =
+        ccserve::Service::new(ccserve::CC_WASM, &ccserve::XCC_HEADERS, effects, &host)
+            .expect("cc.wasm loads");
+    let mut send = |message: &str| {
+        let reply = service.handle(message.as_bytes(), &host);
+        promptcore::wire::parse_reply(&reply)
+            .unwrap()
+            .iter()
+            .map(common::show)
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(send("open main origin=user"), ["ok"]);
+    assert_eq!(send(&format!("eval 1\n{DECLARE}")).last().unwrap(), "done");
+    let reply = send("eval 2\nfor (;;) note((const char *)8, 1);");
+    // 100 ms of line at 10 ms a refusal: about ten, never a thousand.
+    assert_eq!(reply, ["trap deadline"], "{} calls", calls.get());
+    assert!(calls.get() <= 11, "{} calls", calls.get());
 }

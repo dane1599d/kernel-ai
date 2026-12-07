@@ -105,19 +105,25 @@ pub(super) fn refresh_bar(state: &mut State) {
     }
 }
 
+/// Whether a client drawn at `at` is shown at the screen's scale, as its own
+/// px: the frame holds only its hole, and the overlay reads the shadows' light.
+/// At 1x there is no such client.
+fn sharp(scale: u32, at: u32) -> bool {
+    scale != deskcore::scale::ONE && at == scale
+}
+
 /// Repaints the damage into the frame, copies it to the screen and flushes it.
 pub(super) fn draw(state: &mut State, screen: &Screen) {
     taskbar::damage(state);
-    let mut damage = state.desk.take_damage();
-    damage.append(&mut state.extra);
+    let damage = deskcore::damage::for_frame(
+        state.desk.take_damage(),
+        &mut state.extra,
+        state.width,
+        state.height,
+    );
     if damage.is_empty() {
         return;
     }
-    let bounds = Rect::new(0, 0, state.width, state.height);
-    let damage: Vec<Rect> = damage
-        .iter()
-        .filter_map(|r| paint::reach(*r).intersect(&bounds))
-        .collect();
     // Timed only for `desk-perf`: no TIME calls on the normal path.
     let timed = state.perf.is_some();
     let started = if timed { sys::time_ns() } else { 0 };
@@ -139,6 +145,12 @@ pub(super) fn draw(state: &mut State, screen: &Screen) {
     let scale = state.scale;
     let (width, height, desk) = (state.width, state.height, &state.desk);
     let mask = &mut state.mask;
+    // Only a client drawn at the screen's scale reads the shadows' light.
+    state.painter.track_shade(
+        shown.iter().any(|(id, _, _, at)| {
+            sharp(scale, *at) && desk.window(*id).is_some_and(|w| !w.minimized)
+        }),
+    );
     for &clip in &damage {
         // What the painter writes of a window's content in this clip, the mask
         // says whose it is: a hole for a client drawn at the screen's scale (its
@@ -150,7 +162,7 @@ pub(super) fn draw(state: &mut State, screen: &Screen) {
                     .iter()
                     .find(|(w, ..)| *w == id)
                     .and_then(|(_, pid, buffer, drawn_at)| {
-                        let sharp = scale != deskcore::scale::ONE && *drawn_at == scale;
+                        let sharp = sharp(scale, *drawn_at);
                         source(pools, *pid, buffer).map(|source| (source, sharp))
                     });
             let mut pixels = Pixels {
@@ -180,7 +192,13 @@ pub(super) fn draw(state: &mut State, screen: &Screen) {
         // The Apps sheet is the scene's: under the ask card, never over it.
         state.painter.paint(&mut frame, clip, &scene, &mut content);
         if state.draws_cursor {
-            state.painter.cursor(&mut frame, clip, state.desk.pointer());
+            state.painter.cursor(&mut frame, clip, desk.pointer());
+        }
+        // The outline, taskbar, pane, Start, tooltip, card and arrow were
+        // drawn after every window: no window's px there, so `present` puts
+        // no client's own px on them, whatever colour they were drawn in.
+        for &r in state.painter.covered() {
+            deskcore::overlay::mark(mask, width, height, r, 0);
         }
     }
     let rendered = if timed { sys::time_ns() } else { 0 };
@@ -227,7 +245,8 @@ fn source<'a>(pools: &'a [Pool], pid: u64, buffer: &Buffer) -> Option<Source<'a>
     if end > pool.size as usize {
         return None;
     }
-    // SAFETY: the pool is mapped read-only at `address` for `size` bytes, and the
+    // SAFETY: the pool is mapped at `address` for `size` bytes (`MapPool` maps
+    // only an `Shm` that holds every page of it), and the
     // buffer lies inside it (checked above and at `pool.buffer`). The client may
     // write it while it is read: the frame may tear, nothing worse.
     let data = unsafe {
@@ -268,8 +287,10 @@ const BAND_WIDTH: usize = 88;
 pub(super) const WHEEL_PICTURES: usize = 4;
 
 /// What `draw` fills a window's content with while the client's own pixels
-/// are to go in it: the window colour with the blue bit flipped, which no
-/// token is (`deskcore::overlay::overlay` replaces only a px of exactly this).
+/// are to go in it: the window colour with the blue bit flipped
+/// (`deskcore::overlay::overlay` replaces only a px of exactly this). A
+/// theme may hold a token of this colour: what the painter draws over the
+/// windows is kept from clients by the mask, not by its colour.
 fn hole(state: &State) -> u32 {
     state.painter.content_fallback() ^ 1
 }
@@ -337,6 +358,7 @@ fn present(state: &State, screen: &Screen, damage: &[Rect]) -> Vec<Rect> {
                     mask: &state.mask,
                     id: window.id.0,
                     content,
+                    shade: state.painter.shade(),
                 };
                 let at = deskcore::overlay::Place {
                     scale: state.scale,

@@ -13,7 +13,7 @@
 //! alone (`agentabi::consent::decide`), so nothing a memory says can make an
 //! action run that the line did not ask for.
 
-use crate::record::Memory;
+use crate::record::{Memory, Scope};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -28,11 +28,14 @@ pub const LEAD: &str =
 /// The memories for `request`, most relevant first: only those that share a
 /// word with it, then the newest. One that permits or sets a standing action
 /// is left out however it got in: the store refuses them, and this keeps a
-/// prompt clean of one made some other way (C on #652).
+/// prompt clean of one made some other way (C on #652). Only the person's
+/// (scope `all`) go in: an agent's own memories (row P3) are its notes, not
+/// the user's earlier words, and never reach the person's prompt.
 fn relevant<'a>(memories: &[&'a Memory], request: &str) -> Vec<&'a Memory> {
     let words = words(request);
     let mut ranked: Vec<(usize, &Memory)> = memories
         .iter()
+        .filter(|m| m.scope == Scope::All)
         .filter(|m| crate::directive::problem(&m.text).is_none())
         .map(|m| (shared(&words, &m.text), *m))
         .collect();

@@ -1,0 +1,20 @@
+[package]
+name = "kaidav"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaidav, WebDAV for CalDAV and CardDAV (P6 plan W-3, ahead of the wiring):
+# the requests of RFC 4918, 4791, 6352 and 6578 (PROPFIND, the REPORTs, PUT and
+# DELETE with their preconditions), the 207 multistatus reply read under
+# ceilings, discovery of the principal and the home sets, and sync-token
+# state. Sans-IO: the caller sends the bytes. The XML reader is kaidoc's (it
+# refuses entities and caps depth); calendar and contact bodies go to kaical.
+# no_std with alloc; host-tested.
+[lib]
+doctest = false
+
+[dependencies]
+kaical = { path = "../kaical" }
+kaidoc = { path = "../kaidoc" }

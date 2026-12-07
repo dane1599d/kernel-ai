@@ -10,21 +10,17 @@
 //! Active --complete--> Done      any live goal --fail--> Failed     any --cancel--> Cancelled
 //! ```
 
+use crate::flight::ENDED_IN_FLIGHT;
 use crate::goal::{
     Ask, AskKind, Budget, Door, Goal, Pause, Posted, Presence, Proposal, Resource, Spec, State,
     Step, StepLog, StepStatus, Tier,
 };
 use crate::valid;
-use crate::{MAX_LOG, MAX_STEPS, MAX_TARGETS, MAX_TOKENS, MAX_WALL_MS};
+use crate::{MAX_LOG, MAX_STEPS, MAX_TARGETS};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// The note on a step the goal's end cut off while it ran: failed as far as the
-/// goal knows, until its late finish says how it came out.
-pub const ENDED_IN_FLIGHT: &str = "the goal ended while this step ran";
-/// The note on such a step once its late finish came.
-pub const FINISHED_AFTER_END: &str = "it finished after the goal ended";
 /// The note on a step the planner wrote again after the person said no to it:
 /// held, and the goal paused until they resume it.
 pub const REPEATED: &str = "you said no to this step before; resume the goal to let it ask again";
@@ -81,11 +77,14 @@ pub enum Refusal {
     NotAStep,
     /// What it waits on is a step to say yes or no to, not a question.
     NotAQuestion,
+    /// The answer has no words.
+    EmptyAnswer,
     /// Only a goal the planner finished has a "met" to record.
     NotDone(State),
     /// [`crate::MAX_ACTIVE`] goals are active: pause or finish one first.
     TooManyActive,
-    /// [`crate::MAX_GOALS`] are kept: forget a finished one first.
+    /// [`crate::MAX_GOALS`] unfinished goals are kept: a finished one would
+    /// have made room.
     TooManyGoals,
     NoSuchGoal(u64),
     /// The request is not one a goal can be made from.
@@ -122,11 +121,12 @@ impl Refusal {
                 crate::MAX_ACTIVE
             ),
             Self::TooManyGoals => format!(
-                "{} goals are kept; forget a finished one first",
+                "{} goals are unfinished; cancel one first",
                 crate::MAX_GOALS
             ),
             Self::NotAStep => String::from("the goal asks a question; answer it"),
             Self::NotAQuestion => String::from("the goal waits for a yes or no to a step"),
+            Self::EmptyAnswer => String::from("the answer has no words"),
             Self::NotDone(state) => format!("the goal is {}, not done", state.word()),
             Self::NoSuchGoal(id) => format!("there is no goal #{id}"),
             Self::BadSpec(why) => why.clone(),
@@ -200,6 +200,7 @@ impl Goal {
             tokens_spent: 0,
             met: None,
             waiting: None,
+            answer: None,
             flight: None,
             posted: Posted::default(),
             log: Vec::new(),
@@ -243,6 +244,25 @@ impl Goal {
         } else {
             None
         }
+    }
+
+    /// Everything that holds the goal back at `now`, each once, in one order:
+    /// its deadline, then its steps, tokens and time. What `goals` tells the
+    /// shell when the goal stops (`queue::stopped`), so a resume names each.
+    pub fn stops(&self, now: u64) -> Vec<Pause> {
+        let started = self.started_ms.unwrap_or(now);
+        [
+            self.by_ms
+                .is_some_and(|by| now >= by)
+                .then_some(Pause::Deadline),
+            (self.steps_run >= self.budget.steps).then_some(Pause::Budget(Resource::Steps)),
+            self.out_of_tokens(1),
+            (now.saturating_sub(started) >= self.budget.wall_ms)
+                .then_some(Pause::Budget(Resource::Wall)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Whether `est` more tokens would pass the token budget.
@@ -410,6 +430,34 @@ impl Goal {
         Ok(Verdict::Run)
     }
 
+    /// An ask the agent has no way to put to the person: a step outside the
+    /// scope, or one that waits for the person to be here, when the agent's
+    /// only answer path is the shell's card (H2-8). The step is held, never run;
+    /// the goal pauses as the person's own pause, with why as what comes next,
+    /// so their resume plans it again and the goal holds no active place
+    /// meanwhile. A planner's question is kept as the question. The line to
+    /// tell the person, or `None` if the goal waits on nothing.
+    pub fn park_ask(&mut self) -> Option<String> {
+        if self.state != State::Waiting {
+            return None;
+        }
+        let ask = self.waiting.take()?;
+        let next = match ask.proposal {
+            Some(_) => {
+                if let Some(step) = self.last_step() {
+                    step.status = StepStatus::Held;
+                    step.note = valid::clean(&ask.why);
+                }
+                format!("not run, so it paused: {}", ask.why)
+            }
+            None => format!("waits for your answer: {}", ask.why),
+        };
+        let planned = self.planned;
+        self.plan(planned, &next);
+        self.state = State::Paused(Pause::User);
+        Some(self.next.clone())
+    }
+
     /// The person said no to the step that waits: it is dropped, and the goal is
     /// free to propose another. Only the trusted path's answer may call it, as
     /// for [`Goal::approve`].
@@ -458,13 +506,33 @@ impl Goal {
         Ok(())
     }
 
-    /// The person answered the planner's question (the runner gives the answer to
-    /// the planner): the goal is free to plan its next step.
-    pub fn answered(&mut self) -> Result<(), Refusal> {
+    /// The person answered the planner's question: the goal is free to plan its
+    /// next step, and its line tells the planner the question and `text` (one
+    /// printable line of at most [`crate::MAX_ANSWER`] characters) until that plan
+    /// is made. An answer with no words is no answer.
+    pub fn answered(&mut self, text: &str) -> Result<(), Refusal> {
+        let words = crate::answer_words(text);
         match (&self.state, &self.waiting) {
-            (State::Waiting, Some(Ask { proposal: None, .. })) => {
+            (State::Waiting, Some(Ask { proposal: None, .. })) if words.is_none() => {
+                Err(Refusal::EmptyAnswer)
+            }
+            (
+                State::Waiting,
+                Some(Ask {
+                    proposal: None,
+                    why,
+                    ..
+                }),
+            ) => {
+                self.answer = Some(crate::goal::Answer {
+                    question: why.clone(),
+                    text: words.unwrap_or_default(),
+                });
                 self.waiting = None;
                 self.state = State::Active;
+                // The question's own plan is over: its "next" was said before
+                // the answer, and is not the planner's now.
+                self.next.clear();
                 Ok(())
             }
             (State::Waiting, Some(_)) => Err(Refusal::NotAQuestion),
@@ -479,92 +547,6 @@ impl Goal {
             return Err(Refusal::NotDone(self.state));
         }
         self.met = Some(met);
-        Ok(())
-    }
-
-    /// The running step ended: what it cost, the entry it made, and whether the
-    /// door answered ok. It counts against the budget either way.
-    ///
-    /// A step the goal's end cut off while it ran ([`ENDED_IN_FLIGHT`]) may still
-    /// finish once, after the end: its entry, its tokens and how it came out are
-    /// kept, so `undo goals` and cancel's offer find what it did (the door made the
-    /// entry whether or not the goal was still going).
-    pub fn finish_step(&mut self, done: StepDone) -> Result<(), Refusal> {
-        let Some(n) = self.flight.take() else {
-            return self.finish_after_end(done);
-        };
-        self.tokens_spent = self.tokens_spent.saturating_add(done.tokens);
-        self.steps_run += 1;
-        let (status, note) = match done.failed {
-            None => {
-                self.steps_ok += 1;
-                (StepStatus::Ran, None)
-            }
-            Some(why) => {
-                self.failed += 1;
-                // The door's words never read as the end's own mark.
-                let why = match valid::clean(&why) {
-                    why if why == ENDED_IN_FLIGHT => format!("failed: {why}"),
-                    why => why,
-                };
-                (StepStatus::Failed, Some(why))
-            }
-        };
-        if let Some(step) = self.log.iter_mut().rev().find(|s| s.n == n) {
-            step.status = status;
-            step.entry = done.entry;
-            step.tokens = done.tokens;
-            if let Some(note) = note {
-                step.note = note;
-            }
-        }
-        Ok(())
-    }
-
-    /// The late finish of the step the goal's end cut off: its last step, failed
-    /// with [`ENDED_IN_FLIGHT`] and no entry yet. Once only: the note changes, so a
-    /// second report finds no step.
-    fn finish_after_end(&mut self, done: StepDone) -> Result<(), Refusal> {
-        let ended = self.state.is_final();
-        let Some(step) = self.log.last_mut().filter(|step| {
-            ended
-                && step.status == StepStatus::Failed
-                && step.entry.is_none()
-                && step.note == ENDED_IN_FLIGHT
-        }) else {
-            return Err(Refusal::NoStepRunning);
-        };
-        step.entry = done.entry;
-        step.tokens = done.tokens;
-        match done.failed {
-            None => {
-                step.status = StepStatus::Ran;
-                step.note = String::from(FINISHED_AFTER_END);
-                self.failed -= 1;
-                self.steps_ok += 1;
-            }
-            Some(why) => {
-                step.note = valid::clean(&format!("{FINISHED_AFTER_END}, failed: {why}"));
-            }
-        }
-        self.tokens_spent = self.tokens_spent.saturating_add(done.tokens);
-        Ok(())
-    }
-
-    /// The running step was not run: the person said no on the card, where the one
-    /// door asked for it (the goals agent's one ask, after the step left goalcore as
-    /// one that runs). It is counted as asked and denied, not as run, as
-    /// [`Goal::deny`] counts a step goalcore itself held for a yes.
-    pub fn deny_running(&mut self, why: &str) -> Result<(), Refusal> {
-        let Some(n) = self.flight.take() else {
-            return Err(Refusal::NoStepRunning);
-        };
-        self.asked = self.asked.saturating_add(1);
-        self.denied = self.denied.saturating_add(1);
-        if let Some(step) = self.log.iter_mut().rev().find(|s| s.n == n) {
-            step.status = StepStatus::Denied;
-            step.note = valid::clean(why);
-        }
         Ok(())
     }
 
@@ -678,12 +660,16 @@ impl Goal {
     }
 
     /// The person pauses it. A step already running finishes; no other starts.
+    /// A goal its budget or its deadline stopped is now the person's pause:
+    /// their resume goes on with it, and it stops again if it still lacks room.
     pub fn pause(&mut self) -> Result<(), Refusal> {
-        if self.state != State::Active {
-            return Err(Refusal::NotActive(self.state));
+        match self.state {
+            State::Active | State::Paused(Pause::Budget(_) | Pause::Deadline) => {
+                self.state = State::Paused(Pause::User);
+                Ok(())
+            }
+            state => Err(Refusal::NotActive(state)),
         }
-        self.state = State::Paused(Pause::User);
-        Ok(())
     }
 
     /// The person resumes a goal they paused. A goal paused by its budget or its
@@ -709,19 +695,7 @@ impl Goal {
                 other => Refusal::NotPaused(other),
             });
         };
-        self.budget = Budget {
-            steps: self.budget.steps.saturating_add(more.steps).min(MAX_STEPS),
-            tokens: self
-                .budget
-                .tokens
-                .saturating_add(more.tokens)
-                .min(MAX_TOKENS),
-            wall_ms: self
-                .budget
-                .wall_ms
-                .saturating_add(more.wall_ms)
-                .min(MAX_WALL_MS),
-        };
+        self.budget = self.budget.plus(more);
         self.state = match self.over(now, 1) {
             Some(pause) => State::Paused(pause),
             None => State::Active,
@@ -748,6 +722,55 @@ impl Goal {
             Some(pause) => State::Paused(pause),
             None => State::Active,
         };
+        Ok(self.state)
+    }
+
+    /// `goal_extend`, approved: `more` added to each limit (each held to its
+    /// most) and, with `by_ms`, a later deadline. A goal its budget or its
+    /// deadline stopped goes on if it has room again; one the person paused stays
+    /// paused, and one running keeps running. All or nothing: a deadline not
+    /// later than now and the old one changes nothing.
+    pub(crate) fn give(
+        &mut self,
+        now: u64,
+        more: Budget,
+        by_ms: Option<u64>,
+    ) -> Result<State, Refusal> {
+        if !self.running() {
+            return Err(Refusal::Finished(self.state));
+        }
+        if more == Budget::NONE && by_ms.is_none() {
+            return Err(Refusal::BadSpec(String::from(
+                "say how much more: steps, tokens, time or a later deadline",
+            )));
+        }
+        if let Some(by) = by_ms
+            && (by <= now || self.by_ms.is_some_and(|old| by <= old))
+        {
+            return Err(Refusal::BadSpec(String::from(
+                "the new deadline is not later than now and the old one",
+            )));
+        }
+        // More time counts from now for a goal already past its time: what
+        // it was stopped for is behind it, as the card says ("from now").
+        let elapsed = now.saturating_sub(self.started_ms.unwrap_or(now));
+        let base = match more.wall_ms {
+            0 => self.budget,
+            _ => Budget {
+                wall_ms: self.budget.wall_ms.max(elapsed),
+                ..self.budget
+            },
+        };
+        self.budget = base.plus(more);
+        if by_ms.is_some() {
+            self.by_ms = by_ms;
+        }
+        if let State::Paused(Pause::Budget(_) | Pause::Deadline) = self.state {
+            self.state = match self.over(now, 1) {
+                Some(pause) => State::Paused(pause),
+                None => State::Active,
+            };
+        }
         Ok(self.state)
     }
 

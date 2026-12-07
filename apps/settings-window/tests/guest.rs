@@ -172,7 +172,8 @@ fn it_reads_everything_its_pages_show_when_it_starts_and_fills_them_from_the_ans
             "file appearance",
             "file apps",
             "file updates",
-            "net"
+            "net",
+            "memories"
         ]
     );
     assert!(asked.len() * 2 <= MAX_QUEUED, "room is left for more");
@@ -438,8 +439,16 @@ fn the_rows_of_many_apps_are_asked_for_as_answers_make_room() {
         !waiting.is_empty() && waiting.len() <= MAX_QUEUED,
         "{waiting:?}"
     );
+    // The memories' answer is followed by the proposals switch, read once.
+    let mut switch = 0;
     while let Some((ticket, kind, request)) = waiting.pop() {
         assert_eq!(kind, SettingsKind::Read);
+        if request == "file memory" {
+            switch += 1;
+            answer(&mut g, ticket, Ok("kai-memprefs 1\nproposals on\n"));
+            waiting.extend(sent(&mut g));
+            continue;
+        }
         let app = request.strip_prefix("grants ").unwrap().to_string();
         order.push(app.clone());
         answer(&mut g, ticket, Ok(&format!("{app}\tfs_list\tallowed\n")));
@@ -449,6 +458,7 @@ fn the_rows_of_many_apps_are_asked_for_as_answers_make_room() {
         waiting.extend(more);
         assert!(order.len() <= 40, "asked for more than were named");
     }
+    assert_eq!(switch, 1);
     // The first 32 were asked for, once each; no more are listed than that.
     assert_eq!(order.len(), 32);
     let mut unique = order.clone();

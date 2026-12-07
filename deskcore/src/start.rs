@@ -7,14 +7,16 @@
 //!   name starts with the text, else on Ask Kai: "notes" then Enter opens
 //!   Notes, a question then Enter asks Kai.
 //! - All apps, by the `apps` line, "All apps ›" or the taskbar's "more":
-//!   the Apps sheet's rows, in its order, with its keys ([`Sheet`]).
+//!   the Apps sheet's rows, in its order, with its keys ([`Sheet`]), then
+//!   the agents under their own heading, Agents.
 //!
 //! Rows are the catalog's data. Only typed text is ever sent to the model,
-//! as Ask Kai; an app row sends `open <name>` or `install <name>`, which the
-//! shell carries out without the model.
+//! as Ask Kai; an app row sends `open <name>` or `install <name>`, and an
+//! agent's `install <name>` or, installed, `remove <name>`, which the shell
+//! carries out without the model, as the same lines typed. An agent is
+//! never pinned.
 
-use crate::catalog::{App, Sheet, Source};
-use crate::desk::usage;
+use crate::catalog::{App, Sheet};
 use crate::keymap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -60,6 +62,8 @@ pub enum Pick {
     Open(String),
     /// `install <name>`: an offered one.
     Install(String),
+    /// `remove <name>`: an installed agent.
+    Remove(String),
     /// The typed text, to Kai: the panel queues it and the pane opens.
     Ask(String),
     /// Esc: Start closes.
@@ -75,8 +79,8 @@ pub struct Start {
     selected: usize,
     /// The selected pinned tile on Home, once an arrow moved there.
     home: Option<usize>,
-    shift: u8,
-    ctrl: u8,
+    /// Shift and Ctrl, as held.
+    held: keymap::Held,
     caps: bool,
 }
 
@@ -89,8 +93,7 @@ impl Start {
             all_apps,
             selected: 0,
             home: None,
-            shift: 0,
-            ctrl: 0,
+            held: keymap::Held::default(),
             caps: false,
         }
     }
@@ -163,7 +166,7 @@ impl Start {
         self.apps()
             .iter()
             .enumerate()
-            .filter(|(_, a)| matches!(a.source, Source::Installed | Source::BuiltIn))
+            .filter(|(_, a)| a.on_machine() && !a.is_agent())
             .map(|(i, _)| i)
             .take(PINNED)
             .collect()
@@ -180,13 +183,18 @@ impl Start {
     }
 
     /// The default selection: the first app whose name starts with the
-    /// text, else Ask Kai.
+    /// text, else Ask Kai. An installed agent's row is never the default:
+    /// "news" then Enter must not ask to remove news-digest (r265).
     fn default_row(&self) -> usize {
         let text = self.line.text().trim().to_ascii_lowercase();
         let rows = self.rows();
         rows.iter()
             .position(|row| match row {
-                Row::App(i) => self.apps()[*i].name.to_ascii_lowercase().starts_with(&text),
+                Row::App(i) => {
+                    let app = &self.apps()[*i];
+                    !(app.is_agent() && app.on_machine())
+                        && app.name.to_ascii_lowercase().starts_with(&text)
+                }
                 Row::Ask => false,
             })
             .filter(|_| !text.is_empty())
@@ -231,21 +239,12 @@ impl Start {
 
     /// A key, `down` or up: whether Start changed, and what was picked.
     pub fn key(&mut self, code: u16, down: bool) -> (bool, Option<Pick>) {
-        let held = |count: &mut u8| {
-            *count = match down {
-                true => count.saturating_add(1),
-                false => count.saturating_sub(1),
-            }
-        };
+        // A held key's repeats are more downs than ups: a count of them
+        // would stay held after the release (#23 of the bug hunt).
+        if self.held.key(code, down) {
+            return (false, None);
+        }
         match code {
-            usage::LEFT_SHIFT | usage::RIGHT_SHIFT => {
-                held(&mut self.shift);
-                return (false, None);
-            }
-            usage::LEFT_CTRL | usage::RIGHT_CTRL => {
-                held(&mut self.ctrl);
-                return (false, None);
-            }
             _ if !down => return (false, None),
             ESCAPE => return (false, Some(Pick::Close)),
             _ => {}
@@ -280,6 +279,7 @@ impl Start {
                 let pick = pick.map(|p| match p {
                     crate::catalog::Pick::Open(name) => Pick::Open(name),
                     crate::catalog::Pick::Install(name) => Pick::Install(name),
+                    crate::catalog::Pick::Remove(name) => Pick::Remove(name),
                     crate::catalog::Pick::Close => Pick::Close,
                 });
                 return (changed, pick);
@@ -298,7 +298,7 @@ impl Start {
             _ if matches!(code, UP | DOWN | ENTER | KEYPAD_ENTER) => return (false, None),
             _ => {}
         }
-        let Some(key) = keymap::key_of(code, self.shift > 0, self.ctrl > 0, self.caps) else {
+        let Some(key) = keymap::key_of(code, self.held.shift(), self.held.ctrl(), self.caps) else {
             return (false, None);
         };
         match self.line.apply(key) {
@@ -311,19 +311,23 @@ impl Start {
     }
 }
 
-/// What an app row opens: `open` for one on the machine, `install` for an
-/// offer.
+/// What a row asks for: `open` for an app on the machine, `remove` for an
+/// installed agent, `install` for an offer ([`App::pick`]).
 pub fn open(app: &App) -> Pick {
-    match app.source {
-        Source::Installed | Source::BuiltIn => Pick::Open(app.name.clone()),
-        _ => Pick::Install(app.name.clone()),
+    match app.pick() {
+        crate::catalog::Pick::Open(name) => Pick::Open(name),
+        crate::catalog::Pick::Install(name) => Pick::Install(name),
+        crate::catalog::Pick::Remove(name) => Pick::Remove(name),
+        crate::catalog::Pick::Close => Pick::Close,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::Source;
     use crate::catalog::tests::app;
+    use crate::desk::usage;
 
     fn apps() -> Vec<App> {
         alloc::vec![
@@ -348,6 +352,18 @@ mod tests {
             start.key(code, true);
             start.key(code, false);
         }
+    }
+
+    /// Shift's repeats while held, then its one release: not held after.
+    #[test]
+    fn a_repeating_shift_is_let_go_by_its_release() {
+        let mut start = Start::new(apps(), false);
+        for _ in 0..3 {
+            start.key(usage::LEFT_SHIFT, true);
+        }
+        start.key(usage::LEFT_SHIFT, false);
+        typed(&mut start, "a");
+        assert_eq!(start.text(), "a");
     }
 
     #[test]

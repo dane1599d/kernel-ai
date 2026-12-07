@@ -27,6 +27,10 @@ pub enum MirrorKind {
     UnknownKey,
     /// `big`'s index says 1.0.0; the bytes it serves say 9.9.9.
     HeaderDiffers,
+    /// As published, with the online catalogue's test agents
+    /// ([`super::mirror_agents`]), one of them served with a byte flipped.
+    /// The online repository's alone ([`with_agents`]).
+    Agents,
 }
 
 /// The package the cases install: a 300 KiB `data` package, two of the store's
@@ -153,5 +157,34 @@ pub fn build(
         MirrorKind::Newer => at_version(&signed(now)?, keys, 2, 2)?,
         MirrorKind::RolledBack => at_version(&signed(now)?, keys, 3, 1)?,
         MirrorKind::UnknownKey => tuf::build(&all, &Keys::generate()?, now)?,
+        MirrorKind::Agents => return Err("the agents' repository is built by with_agents".into()),
     })
+}
+
+/// [`MirrorKind::Agents`]'s repository: [`MirrorKind::Signed`]'s with
+/// `agents` too, and [`super::mirror_agents::FLIPPED`]'s target served with
+/// its last byte flipped under the metadata that signs it as it was.
+pub fn with_agents(
+    packages: &[Package],
+    agents: &[Package],
+    keys: &Keys,
+    now: Time,
+) -> Result<Repository, String> {
+    let mut all = packages.to_vec();
+    all.extend([extra(), big()]);
+    all.extend(agents.iter().cloned());
+    let signed = tuf::build(&all, keys, now)?;
+    let flipped = agents
+        .iter()
+        .find(|a| a.header.name == super::mirror_agents::FLIPPED)
+        .ok_or("no agent to flip")?;
+    let target = format!(
+        "targets/{}.{}",
+        crate::sha256_hex(&flipped.bytes),
+        flipped.target()
+    );
+    Ok(tampered(&signed, &target, |b| {
+        let last = b.len() - 1;
+        b[last] ^= 1;
+    }))
 }

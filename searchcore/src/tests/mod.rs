@@ -2,7 +2,11 @@
 //! an index file that a crash can tear, a model that counts its mappings, and a
 //! caller's `Dir` that reads only some folders.
 
+mod access;
+mod compact;
+mod leased;
 mod moves;
+mod pinning;
 mod text;
 mod walk;
 
@@ -35,6 +39,12 @@ pub struct Home {
     pub fail_always: Vec<String>,
     /// `fs`'s fallback count.
     pub fallbacks: u64,
+    /// Folders the home folder's listing did not reach (past its limit): their
+    /// rows have no path, and the answer says it was cut.
+    pub unlisted: Vec<String>,
+    /// Files the listing says are 1 byte, whatever they are when read: a file
+    /// that grew after it was listed.
+    pub listed_small: Vec<String>,
 }
 
 const HOME: &str = "/home/user";
@@ -52,6 +62,8 @@ impl Default for Home {
             fail_reads: Vec::new(),
             fail_always: Vec::new(),
             fallbacks: 0,
+            unlisted: Vec::new(),
+            listed_small: Vec::new(),
         }
     }
 }
@@ -104,6 +116,14 @@ impl Home {
         if self.files.remove(path).is_some() {
             self.touch(parent(path));
         }
+    }
+
+    /// Each file's path and object now, as `fs` would open it.
+    pub fn objects(&self) -> BTreeMap<String, u64> {
+        self.files
+            .iter()
+            .map(|(path, (object, ..))| (path.clone(), *object))
+            .collect()
     }
 
     /// Moves file `from` to `to`, keeping its object, as a rename does.
@@ -188,7 +208,15 @@ impl Home {
             .iter()
             .filter(|(path, (_, _, changed))| keep(path, *changed))
             .map(|(path, (object, bytes, changed))| Changed {
-                stat: stat(fsproto::Kind::File, *object, bytes.len() as u64, *changed),
+                stat: stat(
+                    fsproto::Kind::File,
+                    *object,
+                    match self.listed_small.contains(path) {
+                        true => 1,
+                        false => bytes.len() as u64,
+                    },
+                    *changed,
+                ),
                 path: Some(path.clone()),
             })
             .collect()
@@ -204,13 +232,14 @@ impl Files for Home {
                 .filter(|(_, (_, changed))| *changed > since)
                 .map(|(path, (object, changed))| Changed {
                     stat: stat(fsproto::Kind::Dir, *object, 0, *changed),
-                    path: Some(path.clone()),
+                    path: Some(path.clone()).filter(|p| !self.unlisted.contains(p)),
                 }),
         );
         Ok(Changes {
             rows,
             generation: self.generation,
             fallbacks: self.fallbacks,
+            truncated: !self.unlisted.is_empty(),
         })
     }
 
@@ -256,6 +285,10 @@ impl Files for Home {
 pub struct Disk {
     pub bytes: Vec<u8>,
     pub appends: usize,
+    /// Times the whole file was written anew.
+    pub replaces: usize,
+    /// Times the walk paused between two batches ([`Store::gap`]).
+    pub gaps: usize,
     pub tear: Option<(usize, usize)>,
 }
 
@@ -285,7 +318,12 @@ impl Store for Disk {
         }
     }
 
+    fn gap(&mut self) {
+        self.gaps += 1;
+    }
+
     fn replace(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.replaces += 1;
         self.bytes = bytes.to_vec();
         Ok(())
     }
@@ -310,6 +348,21 @@ pub fn topics_id() -> EmbedderId {
 /// The model, mapped: it says when it is unmapped.
 pub struct Topics {
     live: Rc<Cell<i32>>,
+    /// Texts its lease lets it embed before it is held back.
+    lease: Rc<Cell<u32>>,
+    held_back: bool,
+}
+
+impl Topics {
+    fn leased(&mut self, text: &str, out: &mut [f32]) -> Result<(), EmbedError> {
+        if self.held_back || self.lease.get() == 0 {
+            self.held_back = true;
+            return Err(EmbedError::HeldBack);
+        }
+        self.lease.set(self.lease.get() - 1);
+        topics(text, out);
+        Ok(())
+    }
 }
 
 impl Drop for Topics {
@@ -334,13 +387,19 @@ impl Embedder for Topics {
     }
 
     fn embed_document(&mut self, text: &str, out: &mut [f32]) -> Result<(), EmbedError> {
-        topics(text, out);
-        Ok(())
+        self.leased(text, out)
     }
 
     fn embed_query(&mut self, text: &str, out: &mut [f32]) -> Result<(), EmbedError> {
-        topics(text, out);
-        Ok(())
+        self.leased(text, out)
+    }
+
+    fn held_back(&self) -> bool {
+        self.held_back
+    }
+
+    fn resume(&mut self) {
+        self.held_back = false;
     }
 }
 
@@ -350,6 +409,8 @@ pub struct Model {
     pub room: bool,
     pub loads: Rc<Cell<u32>>,
     pub live: Rc<Cell<i32>>,
+    /// Texts the model's lease lets it embed, shared with the model mapped.
+    pub lease: Rc<Cell<u32>>,
 }
 
 impl Model {
@@ -366,6 +427,7 @@ impl Model {
             room: true,
             loads: Rc::default(),
             live: Rc::default(),
+            lease: Rc::new(Cell::new(u32::MAX)),
         }
     }
 }
@@ -384,6 +446,8 @@ impl Models for Model {
         self.live.set(self.live.get() + 1);
         Ok(Box::new(Topics {
             live: self.live.clone(),
+            lease: self.lease.clone(),
+            held_back: false,
         }))
     }
 }
@@ -396,6 +460,17 @@ impl Access for Dir {
         self.0
             .iter()
             .any(|folder| semindex::scope::within(path, folder))
+    }
+
+    // Every file it may read it reaches as indexed: the checks after ranking
+    // are `tests::access`'s.
+    fn reaches(&mut self, path: &str, _: u64) -> bool {
+        self.may_read(path)
+    }
+
+    // Rooted at the home folder, whatever folders it reads.
+    fn shown<'a>(&self, path: &'a str) -> Option<&'a str> {
+        path.strip_prefix("/home/user/")
     }
 }
 
@@ -412,7 +487,13 @@ pub fn open(home: Home, disk: Disk, model: Model) -> (Service, crate::Opened) {
 /// The paths a reply names, best first.
 pub fn paths(reply: &str) -> Vec<String> {
     match crate::text::Reply::parse(reply) {
-        Some(crate::text::Reply::Hits(hits)) => hits.into_iter().map(|hit| hit.path).collect(),
+        Some(found) if found.hits().is_some() => found
+            .hits()
+            .unwrap()
+            .iter()
+            // As absolute paths: these tests' `Dir`s are rooted at home.
+            .map(|hit| format!("/home/user/{}", hit.path))
+            .collect(),
         other => panic!("{reply:?} read as {other:?}"),
     }
 }

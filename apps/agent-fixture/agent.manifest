@@ -1,0 +1,9 @@
+kai-app 1
+id agentfix
+abi 1.0
+agent 1
+class background
+model tokens/day=1000 kv=256 pool=16m
+actions fs_list
+memory none
+net proto:tcp,ports:443,hosts:kai.test bytes/day=1m

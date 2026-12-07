@@ -20,6 +20,13 @@ const SURFACE: u32 = 2;
 const SEAT: u32 = 3;
 /// Buffers a window draws in turn.
 const BUFFERS: u32 = 2;
+/// The most px a buffer has on a side that `desktop` takes: deskcore's
+/// `server::MAX_BUFFER_PX`, which `desk_tests` checks this against.
+pub(crate) const MAX_BUFFER_PX: u32 = 16_384;
+/// The widest or tallest window an app may have, in logical px: at the
+/// largest scale its buffers are still within [`MAX_BUFFER_PX`] a side, and
+/// its pool's size within a u32 (bug hunt 2, H2-11).
+pub const MAX_WINDOW_PX: u16 = (MAX_BUFFER_PX * SCALE_ONE / SCALE_MAX) as u16;
 
 /// Where to draw a window's next picture: an offset into its pool, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,12 +186,6 @@ impl Desk {
         self.scale
     }
 
-    /// Whether `desktop`'s greeting has come: until it has, the scale is not
-    /// known.
-    pub fn greeted(&self) -> bool {
-        self.greeted
-    }
-
     fn id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
@@ -202,7 +203,11 @@ impl Desk {
 
     /// The first picture of the app's window `app`, or a new picture of it.
     pub fn frame(&mut self, app: u32, frame: &Frame) -> Result<Show, Open> {
-        let (w, h) = (frame.size.0.max(1) as u32, frame.size.1.max(1) as u32);
+        // Bounded as `view.open` bounds it: a size past it (a resize, or a
+        // window opened before the bound) is drawn cut to it, never
+        // overflowing the buffers' arithmetic.
+        let side = |px: i32| px.clamp(1, i32::from(MAX_WINDOW_PX)) as u32;
+        let (w, h) = (side(frame.size.0), side(frame.size.1));
         let scale = self.scale;
         let damage = surface::damage(frame, self.scale);
         let tree = surface::tree_update(frame).encode();
@@ -341,6 +346,12 @@ impl Desk {
         for buffer in win.buffers {
             encode(&mut out, buffer, Request::BufferDestroy);
         }
+        // Its a11y, its surface (its role gone first) and its pool too, so a
+        // window opened and closed for ever never fills the connection's
+        // table at `desktop` (H3-27).
+        encode(&mut out, win.a11y, Request::A11yDestroy);
+        encode(&mut out, win.surface, Request::SurfaceDestroy);
+        encode(&mut out, win.pool, Request::PoolDestroy);
         out
     }
 
@@ -349,6 +360,33 @@ impl Desk {
         self.windows.clear();
         self.seat = None;
         self.next_id = REGISTRY + 1;
+    }
+
+    /// Whether comphost must call `desktop` before it opens a window: no
+    /// greeting has come, or nothing of this connection is open there, so
+    /// comphost, which polls only while a window is open, would not have
+    /// heard that `desktop` forgot the connection meanwhile (the console
+    /// took the screen, it restarted, or `reap` dropped a hidden app's
+    /// unread events).
+    pub fn ask_before_open(&self) -> bool {
+        !self.greeted || self.windows.is_empty()
+    }
+
+    /// The events in the reply to that call. A new desktop's greeting is
+    /// acted on here, not told: nothing of this connection is open there, so
+    /// this side starts again and the next window opens once, on the
+    /// connection `desktop` has now. Left to the open's own reply, it made
+    /// comphost reopen the window it had just opened, as a second one that
+    /// could never close (H3-26). True in the second place when it started
+    /// again.
+    pub fn told_before_open(&mut self, reply: &[u8]) -> (Vec<Told>, bool) {
+        let mut told = self.told(reply);
+        let anew = told.contains(&Told::Restarted);
+        if anew {
+            told.retain(|t| *t != Told::Restarted);
+            self.reset();
+        }
+        (told, anew)
     }
 
     /// What one reply's events ask for. Events for objects this connection no

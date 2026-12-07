@@ -410,6 +410,46 @@ fn a_state_too_big_for_the_runtime_is_repaired_with_its_limit_named() {
     assert!(STATE_HINT.contains("4096 bytes"));
 }
 
+#[test]
+fn a_change_to_an_app_kai_wrote_sends_its_main_c_and_builds_the_next_version() {
+    let (host, mut shell) = asked(vec![app(SOURCE)]);
+    host.pkg_answers
+        .borrow_mut()
+        .push_back(Ok(String::from("0.0.1")));
+    host.cc_builds.borrow_mut().push_back(Ok(built()));
+    assert!(shell.eval("make me a countdown timer app").ok);
+    // The person asks for a change to the same app.
+    const BEEP: &str =
+        r#"{"name":"app_build","arguments":{"name":"timer","request":"make it beep"}}"#;
+    let changed = format!("{SOURCE}void beep(void);\n");
+    host.calls.borrow_mut().push_back(call(BEEP));
+    host.answers.borrow_mut().push_back(app(&changed));
+    host.pkg_answers
+        .borrow_mut()
+        .push_back(Ok(String::from("0.0.2")));
+    host.cc_builds.borrow_mut().push_back(Ok(built()));
+    let reply = shell.eval("build the timer app again so that it can make it beep");
+    assert!(reply.text.contains("Built timer 0.0.2"), "{reply:?}");
+    // The model got the app it wrote, and the words, to change it.
+    let asked = host.script_requests.borrow().clone();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1].request, "timer\nmake it beep");
+    assert_eq!(
+        asked[1].repair,
+        Some((String::from(SOURCE), llmproto::app::change("make it beep")))
+    );
+    // A first build sends nothing to change.
+    assert_eq!(asked[0].repair, None);
+    // Built, not installed: `install timer` asks before it replaces 0.0.1.
+    assert!(
+        !host
+            .pkg_sent
+            .borrow()
+            .iter()
+            .any(|s| s.starts_with("local "))
+    );
+}
+
 /// #1172's review: a `.c` or `.h` file beside main.c in the app's folder is
 /// refused once, before any model round, with what to do.
 #[test]
@@ -428,5 +468,87 @@ fn a_foreign_source_in_the_apps_folder_is_refused_before_any_round() {
     assert!(
         host.script_requests.borrow().is_empty(),
         "no model round spent"
+    );
+}
+
+fn too_long() -> Result<Answer, AnswerError> {
+    Err(AnswerError::Rejected(String::from(
+        "the script is 4116 bytes; the limit is 4096",
+    )))
+}
+
+/// A refused answer has no source of its own: the next round sends the one
+/// the refused round had, so a change is not lost and a repair keeps what it
+/// repairs.
+#[test]
+fn a_refused_change_is_asked_again_with_the_kept_source() {
+    let (host, mut shell) = asked(vec![app(SOURCE)]);
+    host.pkg_answers
+        .borrow_mut()
+        .push_back(Ok(String::from("0.0.1")));
+    host.cc_builds.borrow_mut().push_back(Ok(built()));
+    assert!(shell.eval("make me a countdown timer app").ok);
+    const BEEP: &str =
+        r#"{"name":"app_build","arguments":{"name":"timer","request":"make it beep"}}"#;
+    host.calls.borrow_mut().push_back(call(BEEP));
+    host.answers
+        .borrow_mut()
+        .extend([too_long(), app(&format!("{SOURCE}void beep(void);\n"))]);
+    host.pkg_answers
+        .borrow_mut()
+        .push_back(Ok(String::from("0.0.2")));
+    host.cc_builds.borrow_mut().push_back(Ok(built()));
+    let reply = shell.eval("build the timer app again so that it can make it beep");
+    assert!(reply.text.contains("Built timer 0.0.2"), "{reply:?}");
+    let asked = host.script_requests.borrow().clone();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[2].request, "timer\nmake it beep");
+    assert_eq!(
+        asked[2].repair,
+        Some((
+            String::from(SOURCE),
+            String::from("the script is 4116 bytes; the limit is 4096")
+        ))
+    );
+}
+
+#[test]
+fn a_refused_repair_is_asked_again_with_the_source_it_repairs() {
+    let (host, mut shell) = asked(vec![app(SOURCE), too_long(), app(SOURCE)]);
+    for _ in 0..2 {
+        host.pkg_answers
+            .borrow_mut()
+            .push_back(Ok(String::from("0.0.1")));
+    }
+    let mut builds = host.cc_builds.borrow_mut();
+    builds.push_back(Err(String::from("main.c:4: error: 'tick' undeclared")));
+    builds.push_back(Ok(built()));
+    drop(builds);
+    assert!(shell.eval("make me a countdown timer app").ok);
+    let asked = host.script_requests.borrow().clone();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(
+        asked[2].repair.clone().map(|r| r.0),
+        Some(String::from(SOURCE))
+    );
+    assert!(asked[2].repair.clone().unwrap().1.contains("4116 bytes"));
+}
+
+#[test]
+fn a_refused_first_answer_of_a_new_app_is_asked_again_with_no_source() {
+    let (host, mut shell) = asked(vec![too_long(), app(SOURCE)]);
+    host.pkg_answers
+        .borrow_mut()
+        .push_back(Ok(String::from("0.0.1")));
+    host.cc_builds.borrow_mut().push_back(Ok(built()));
+    assert!(shell.eval("make me a countdown timer app").ok);
+    let asked = host.script_requests.borrow().clone();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        asked[1].repair,
+        Some((
+            String::new(),
+            String::from("the script is 4116 bytes; the limit is 4096")
+        ))
     );
 }

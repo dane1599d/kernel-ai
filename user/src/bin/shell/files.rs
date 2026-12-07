@@ -15,12 +15,20 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use fsproto::{Error, How, Outcome, Reply, Request};
 use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, MAX_TRANSFER, Rights};
 use shellcore::ledger::{self, CommitAnswer, Ledger, Undo};
-use shellcore::{FsChange, FsRead, FsRefused, LogFailed};
+use shellcore::{FsChange, FsRead, FsRefused, FsUndone, LogFailed};
 use user::sys;
 
 #[path = "files/find.rs"]
 mod find;
+#[path = "files/memory.rs"]
+mod memory;
+#[path = "files/state.rs"]
+mod state;
 use find::find;
+pub use state::{
+    AGENTS, AGENTS_REFUSED, APPEARANCE, KEEP, LOG, MEMPREFS, NETGRANTS, QUOTAS, RESTART, RULES,
+    STANDING, State, WITHHELD,
+};
 
 const CALL_MS: u64 = 10_000;
 /// The most of a file `fs_read` hands a script: a few messages' worth.
@@ -53,9 +61,7 @@ impl Files {
             ledger: Cell::new(Ledger::default()),
             changed: Cell::new(false),
         };
-        let state = State {
-            dir: dirs.get(1).copied(),
-        };
+        let state = State::new(dirs.get(1).copied());
         (files, state)
     }
 
@@ -127,7 +133,10 @@ impl Files {
             return Err(why);
         }
         let committed = ask(home, Request::Commit).and_then(|(reply, _)| match reply {
-            Reply::Committed { .. } => Ok(file),
+            Reply::Committed { generation } => {
+                self.heard_commit(generation);
+                Ok(file)
+            }
             other => Err(unexpected(&other)),
         });
         match committed {
@@ -209,7 +218,11 @@ impl Files {
         self.heard_dropped(home);
         let generation = match self.ledger.get().open() {
             Some(generation) => generation,
-            None => self.begin(home)?,
+            // Not after the line lost an action: this one would get its number.
+            None => {
+                self.ledger.get().may_begin()?;
+                self.begin(home)?
+            }
         };
         // A refused change leaves the action open; one `fs` dropped (its
         // writes found no room, or the disk failed) ends it: the next change
@@ -240,6 +253,8 @@ impl Files {
     /// short) is aborted, so nothing of it commits without its log entry.
     fn save(&self, change: FsChange) -> Result<u64, String> {
         let home = self.home()?;
+        self.heard_dropped(home);
+        self.ledger.get().may_begin()?;
         self.commit().map_err(|e| e.to_string())?;
         let generation = self.begin(home)?;
         if let Err(why) = make(home, change) {
@@ -261,8 +276,23 @@ impl Files {
                 return Err(unexpected(&other));
             }
         };
+        // `fs` handed out the number of a Commit that got no answer: that one
+        // was dropped, and this action would carry the same number in the log.
+        if self.with_ledger(|l| l.reissued(generation)) {
+            let _ = ask(home, Request::Abort);
+            return Err(format!(
+                "{}: {generation}; the earlier one did not land, and this makes no change",
+                ledger::REISSUED_BEGIN
+            ));
+        }
         self.with_ledger(|l| l.begin(generation));
         Ok(generation)
+    }
+
+    /// Something of the shell's own (the log, alone) committed as `generation`:
+    /// see [`Ledger::committed`].
+    pub fn heard_commit(&self, generation: u64) {
+        self.with_ledger(|l| l.committed(generation));
     }
 
     /// Whether a line's changes wait for their log line.
@@ -295,6 +325,7 @@ impl Files {
         match &after {
             Ok(()) => self.with_ledger(|l| l.committed(generation)),
             Err(LogFailed::NotLanded { txn, .. }) => self.with_ledger(|l| l.commit_refused(*txn)),
+            Err(LogFailed::Unknown(_)) => self.with_ledger(|l| l.commit_unknown(generation)),
             Err(LogFailed::Failed(_)) => {}
         }
         after
@@ -303,25 +334,35 @@ impl Files {
     /// Commits the line's action, if one is open, for its log write:
     /// [`LogFailed::NotLanded`] for an action the line lost on any request
     /// since its last log write (a Commit refused, a held write `fs` dropped
-    /// on the log's own write before the Commit, an abort), not only the one
-    /// just refused.
+    /// on the log's own write before the Commit), not only the one just
+    /// refused. The shell's own abort (a failed run's rollback) is no loss.
     pub fn land(&self) -> Result<(), LogFailed> {
         let committed = self.commit();
         self.with_ledger(|l| l.landed(committed))
     }
 
-    pub fn undo(&self, txn: u64, anyway: bool) -> Result<u64, FsRefused> {
+    pub fn undo(&self, txn: u64) -> Result<FsUndone, FsRefused> {
         let home = self.home().map_err(FsRefused::Failed)?;
         self.heard_dropped(home);
         // A failed run's rollback: its own action is dropped, not restored.
         match self.with_ledger(|l| l.undo(txn)) {
             Undo::AbortOpen => {
                 let _ = ask(home, Request::Abort);
-                return Ok(txn);
+                return Ok(FsUndone {
+                    generation: txn,
+                    left: 0,
+                });
             }
-            Undo::Nothing => return Ok(txn),
+            Undo::Nothing => {
+                return Ok(FsUndone {
+                    generation: txn,
+                    left: 0,
+                });
+            }
             Undo::Restore => {}
         }
+        // Its restore would commit as the number the line lost.
+        self.ledger.get().may_begin().map_err(FsRefused::Failed)?;
         // Another line's action still open (its log was not written) lands first.
         self.commit()
             .map_err(|e| FsRefused::Failed(e.to_string()))?;
@@ -335,20 +376,10 @@ impl Files {
             Reply::Restored { rows, generation } => {
                 // The number is a real change now, even one a lost action had.
                 self.with_ledger(|l| l.committed(generation));
-                // `fs` never restores over a later change; it leaves those.
-                let left = rows.iter().filter(|(_, o)| *o == Outcome::Left).count();
-                if rows.iter().any(|(_, o)| *o != Outcome::Left) {
+                if rows.iter().any(|(_, o)| !matches!(o, Outcome::Left { .. })) {
                     self.changed.set(true);
                 }
-                match (left, anyway) {
-                    (0, _) => Ok(generation),
-                    (n, false) => Err(FsRefused::Later(format!(
-                        "{n} file(s) changed since; fs leaves them"
-                    ))),
-                    (n, true) => Err(failed(format!(
-                        "{n} file(s) changed since, and fs never restores over a later change"
-                    ))),
-                }
+                FsUndone::of(generation, &rows)
             }
             Reply::Failed(error) => Err(failed(describe(error))),
             other => Err(failed(unexpected(&other))),
@@ -454,127 +485,34 @@ fn startup_dirs() -> Vec<Handle> {
         .collect()
 }
 
-/// `/system/state`, where the shell keeps its action log and standing rules
-/// (P2 task 12). The AI's file rows never reach it: they go through `Files`'
-/// home `Dir` only.
-pub struct State {
-    dir: Option<Handle>,
-}
-
-/// The action log's file beneath `/system/state`.
-pub const LOG: &str = "log";
-/// The standing rules' file: rule lines only, never grants, until `powerbox`
-/// owns `/system/grants`.
-pub const RULES: &str = "rules";
-/// The standing instructions' store (`kai-standing 1`, P3 task 11).
-pub const STANDING: &str = "standing";
-/// The apps kept running, never napped (`kai-keep 1`, P4).
-pub const KEEP: &str = "keep";
-/// The user's appearance (`kai-appearance 1`, P4 task 8).
-pub const APPEARANCE: &str = "appearance";
-/// The rows withheld from apps' effects (`kai-withheld 1`, P4 task 7).
-pub const WITHHELD: &str = "withheld";
-/// The apps' network grants (`kai-grants 1` host lines, P5 task 13).
-pub const NETGRANTS: &str = "netgrants";
-/// The restart window (`kai-updates 1`), in the folder `updated`'s read-only
-/// `dir=restart` gives it alone.
-pub const RESTART: &str = "restart/window";
-const _: () = {
-    let (path, folder, file) = (
-        RESTART.as_bytes(),
-        bootslot::window::FOLDER.as_bytes(),
-        bootslot::window::FILE.as_bytes(),
-    );
-    assert!(path.len() == folder.len() + 1 + file.len());
-    let mut i = 0;
-    while i < folder.len() {
-        assert!(path[i] == folder[i]);
-        i += 1;
-    }
-    assert!(path[folder.len()] == b'/');
-    let mut j = 0;
-    while j < file.len() {
-        assert!(path[folder.len() + 1 + j] == file[j]);
-        j += 1;
-    }
-};
-
-impl State {
-    /// File `name` as `/system/state` holds it; `None` only with no such file
-    /// or no handle (nothing was ever written there), and why not for any other
-    /// failure: a full disk or an fs error is no proof the file is absent.
-    pub fn read(&self, name: &str) -> Result<Option<String>, String> {
-        let Some(dir) = self.dir else {
-            return Ok(None);
-        };
-        let request = Request::Open {
-            path: name.to_string(),
-            rights: Rights::READ.bits(),
-            how: How::Existing,
-        };
-        let file = match ask(dir, request)? {
-            (Reply::Opened(..), Some(handle)) => handle,
-            (Reply::Failed(Error::NotFound), _) => return Ok(None),
-            (other, _) => return Err(format!("{name}: {}", unexpected(&other))),
-        };
-        let text = read_all(file);
-        close(file);
-        text.map(Some)
-    }
-
-    /// Writes the whole of file `name` into the action now open, the one that
-    /// changed files.
-    pub fn write_in(&self, name: &str, text: &str) -> Result<(), String> {
-        let dir = self
-            .dir
-            .ok_or_else(|| String::from("no /system/state here"))?;
-        open(dir, name, How::Existing, Rights::WRITE)
-            .or_else(|_| open(dir, name, How::CreateFile, Rights::WRITE))
-            .and_then(|file| {
-                let wrote = expect_done(file, Request::Truncate { size: 0 })
-                    .and_then(|()| write_all(file, text.as_bytes()));
-                close(file);
-                wrote
-            })
-    }
-
-    /// Writes the whole of file `name`, as one action of its own: a line that
-    /// changed no files.
-    pub fn write(&self, name: &str, text: &str, action: u64) -> Result<(), String> {
-        let dir = self
-            .dir
-            .ok_or_else(|| String::from("no /system/state here"))?;
-        expect_done(dir, Request::Begin { action })?;
-        match self.write_in(name, text) {
-            Ok(()) => match ask(dir, Request::Commit)?.0 {
-                Reply::Committed { .. } => Ok(()),
-                other => Err(unexpected(&other)),
-            },
-            Err(why) => {
-                let _ = ask(dir, Request::Abort);
-                Err(why)
-            }
-        }
-    }
-}
-
 /// Set when an answer was [`Error::Dropped`]: the shell's open action, if
 /// any, is gone ([`Files::heard_dropped`]). The shell is one caller with one
 /// action, so whichever handle the answer came on, it is that action's.
 static DROPPED: AtomicBool = AtomicBool::new(false);
 
-/// One request on `on`; the reply and the handle it moved, if any.
+/// One request on `on`; the reply and the handle it moved, if any. Asked
+/// again while another caller's action (`index` committing a batch, say)
+/// keeps it Busy (`user::kaifs::unbusy`): a person's save waits a moment for
+/// it, never shows Busy for it.
 pub(crate) fn ask(on: Handle, request: Request) -> Result<(Reply, Option<Handle>), String> {
-    let bytes = fsproto::encode_request(&request);
+    let (reply, moved) = user::kaifs::unbusy(
+        || ask_once(on, &request),
+        |(reply, _)| fsproto::busy::is_busy(reply),
+    )?;
+    if matches!(&reply, Reply::Failed(e) if e.ends_action()) {
+        DROPPED.store(true, Ordering::Relaxed);
+    }
+    Ok((reply, moved))
+}
+
+fn ask_once(on: Handle, request: &Request) -> Result<(Reply, Option<Handle>), String> {
+    let bytes = fsproto::encode_request(request);
     let mut reply = vec![0u8; fsproto::MAX_MESSAGE];
     let mut moved = [Handle::NONE; MAX_TRANSFER];
     let (len, came) = sys::call_h(on, &bytes, &mut reply, CALL_MS, &[], &mut moved)
         .map_err(|e| format!("the fs service did not answer ({e:?})"))?;
     let reply = fsproto::decode_reply(&reply[..len.min(reply.len())])
         .map_err(|_| String::from("the fs service's answer was malformed"))?;
-    if matches!(&reply, Reply::Failed(e) if e.ends_action()) {
-        DROPPED.store(true, Ordering::Relaxed);
-    }
     Ok((reply, (came > 0).then_some(moved[0])))
 }
 

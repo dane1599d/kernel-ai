@@ -13,8 +13,10 @@ extern crate alloc;
 extern crate std;
 
 pub mod grid;
+pub mod hold;
 pub mod keys;
 pub mod line;
+pub mod logbook;
 pub mod menu;
 pub mod mirror;
 pub mod mouse;
@@ -22,4 +24,5 @@ pub mod once;
 pub mod plain;
 pub mod route;
 pub mod screenlog;
+pub mod spaces;
 pub mod style;

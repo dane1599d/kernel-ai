@@ -72,11 +72,14 @@ impl Shell {
                 job.rounds.name
             )));
         }
-        if let Err(why) = self.app_check_source(name) {
-            self.log_app_failed(id, request, name, wanted, how.clone(), &why);
-            return Some(Reply::err(why));
-        }
-        let mut rounds = Rounds::new(name, wanted);
+        let kept = match self.app_check_source(name) {
+            Ok(kept) => kept,
+            Err(why) => {
+                self.log_app_failed(id, request, name, wanted, how.clone(), &why);
+                return Some(Reply::err(why));
+            }
+        };
+        let mut rounds = Rounds::new(name, wanted).changing(kept);
         let ask = rounds.ask(APP_ROUND_MS);
         let ticket = match self.host.script_start(&ask) {
             Started::Inline => return None,
@@ -113,6 +116,8 @@ impl Shell {
             self.app_job = Some(job);
             return None;
         }
+        self.forget_unknown();
+        let after = self.log.last_id();
         let ended = match self.app_answer(&mut job.rounds, answer) {
             Next::Ask => {
                 let ask = job.rounds.ask(APP_ROUND_MS);
@@ -132,7 +137,14 @@ impl Shell {
             Next::Failed(why) => Some(self.app_finish(job, Err(why))),
         };
         self.save_log();
-        ended
+        // A build whose Commit `fs` gave no answer to is not told as done.
+        match (ended, self.unknown_since(after)) {
+            (Some(PanelResult::Done(text)), Some(why)) => Some(PanelResult::Done(format!(
+                "{text}; {}",
+                self.unknown_note(after, &why)
+            ))),
+            (ended, _) => ended,
+        }
     }
 
     /// Logs what came of a build in the background, and keeps its notice:
@@ -212,7 +224,10 @@ impl Shell {
     /// to the kernel's terminal (CARD_READY), which asks for it with
     /// [`termcore::menu::TAKE_CARD`] when it may.
     pub fn card_waiting(&self) -> bool {
-        self.card.is_some() || self.net_card_waiting() || self.desk_ask_waiting()
+        self.card.is_some()
+            || self.net_card_waiting()
+            || self.desk_ask_waiting()
+            || self.memory_card_waiting()
     }
 
     /// The terminal's [`termcore::menu::TAKE_CARD`]: the waiting install
@@ -225,6 +240,10 @@ impl Shell {
         }
         // A desktop line's question first: a person just asked it.
         if let Some(reply) = self.take_desk_ask() {
+            return reply;
+        }
+        // Then a change the person clicked in Settings (agents M3).
+        if let Some(reply) = self.take_memory_card() {
             return reply;
         }
         let Some(name) = self.card.take() else {

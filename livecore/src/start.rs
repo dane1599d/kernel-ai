@@ -47,14 +47,7 @@ impl<E: Env> Host<E> {
                 why: String::from("it was disabled before this host started"),
             }
         } else {
-            match crate::state::split(&restored.checkpoint) {
-                Ok((state, storage)) => {
-                    core.checkpoint = state;
-                    core.storage = storage;
-                }
-                Err(_) => core.checkpoint = restored.checkpoint,
-            }
-            match restore_into(&mut version, &core.checkpoint, restored.schema) {
+            match restore_saved(&mut core, &mut version, &restored) {
                 Ok(blob) => {
                     core.report(&Report {
                         label: &label,
@@ -133,16 +126,9 @@ impl<E: Env> Host<E> {
     /// refuses disables the app until `ctl reset`, never starting it empty over
     /// what was saved.
     fn from_saved(core: &mut Core<E>, saved: &Restored) -> Result<Mode<E::Instance>, Exit> {
-        match crate::state::split(&saved.checkpoint) {
-            Ok((state, storage)) => {
-                core.checkpoint = state;
-                core.storage = storage;
-            }
-            Err(_) => core.checkpoint = saved.checkpoint.clone(),
-        }
         let label = core.settings.version.clone();
         let mut version = load(core, &label)?;
-        match restore_into(&mut version, &core.checkpoint, saved.schema) {
+        match restore_saved(core, &mut version, saved) {
             Ok(blob) => {
                 let storage = core.storage.clone();
                 core.report(&Report {
@@ -202,12 +188,16 @@ impl<E: Env> Host<E> {
                 )));
             }
         }
-        let blob = export_own(&mut version).map_err(|fault| {
-            fail(format!(
-                "version {} failed to start: {}",
-                version.label, fault.detail
-            ))
-        })?;
+        // After a refused restore the storage is still the saved one, which a
+        // state that is small alone can still push over the kernel's limit.
+        let blob = export_own(&mut version)
+            .and_then(|blob| crate::state::fits(&blob, &core.storage).map(|()| blob))
+            .map_err(|fault| {
+                fail(format!(
+                    "version {} failed to start: {}",
+                    version.label, fault.detail
+                ))
+            })?;
         core.report(&Report {
             label: &version.label,
             schema: u64::from(version.schema),
@@ -233,6 +223,33 @@ fn load<E: Env>(core: &mut Core<E>, label: &str) -> Result<Version<E::Instance>,
             format!("cannot load version {label}: {}", fault.detail),
         )
     })
+}
+
+/// Splits what was saved into the state and the storage, imports the state into
+/// `version`, and re-exports it in the version's schema. What does not split
+/// back is never handed to `import` as if it were a state, and an export that
+/// does not fit with the storage is refused here, not by the kernel's `TooBig`
+/// on RESTORED, which would end the host at every start.
+fn restore_saved<E: Env>(
+    core: &mut Core<E>,
+    version: &mut Version<E::Instance>,
+    saved: &Restored,
+) -> Result<Vec<u8>, Fault> {
+    core.checkpoint = saved.checkpoint.clone();
+    let (state, storage) = crate::state::split(&saved.checkpoint).map_err(|why| {
+        Fault::new(
+            Reason::Migrate,
+            format!("the saved state does not read back: {why}"),
+        )
+    })?;
+    core.checkpoint = state;
+    core.storage = storage;
+    // The version was staged before the storage was read, and its view is a
+    // snapshot: its migration must see what was stored, not nothing.
+    version.instance.view(&core.storage);
+    let blob = restore_into(version, &core.checkpoint, saved.schema)?;
+    crate::state::fits(&blob, &core.storage)?;
+    Ok(blob)
 }
 
 /// Imports `checkpoint` into `version` and re-exports it in the version's schema.

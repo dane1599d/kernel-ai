@@ -244,7 +244,7 @@ fn a_rule_out_of_shape_is_refused_never_guessed_at() {
 const NOTES: &str = "on minimize(notes) -> app_suspend(notes) until restore(notes)";
 
 /// A shell whose host has an event source, with `NOTES` made through its card.
-fn shell_with_notes_rule() -> (alloc::rc::Rc<super::FakeHost>, crate::Shell) {
+pub(super) fn shell_with_notes_rule() -> (alloc::rc::Rc<super::FakeHost>, crate::Shell) {
     let host = super::FakeHost::new();
     host.triggers_on.set(true);
     let mut shell = super::shell(&host);
@@ -430,6 +430,42 @@ fn the_allows_rule_node_is_kept_and_rules_remove_revokes_it() {
     assert_eq!(shell.standing.rules()[0].grant, Some(9));
     assert!(shell.eval("rules_remove S1").ok);
     assert_eq!(*host.revoked.borrow(), [9]);
+}
+
+/// #1344's review: an Allow whose ONCE fails, or whose instruction the store
+/// refuses, kept the rule node the trusted path minted for it until a reboot.
+#[test]
+fn an_allow_that_makes_no_instruction_revokes_its_rule_node() {
+    let host = super::FakeHost::new();
+    host.triggers_on.set(true);
+    let mut shell = super::shell(&host);
+    shell.eval(&alloc::format!("rules_add {NOTES}"));
+    let once = host.mint(1, &alloc::format!("rules_add(\"{NOTES}\")"));
+    let wrong = once + 1;
+    let declined = shell.eval(&alloc::format!("answer 1 allow once={wrong} rule=9"));
+    assert!(
+        declined.text.starts_with("No standing instruction made: "),
+        "{declined:?}"
+    );
+    assert!(shell.standing.rules().is_empty());
+    assert_eq!(*host.revoked.borrow(), [9]);
+
+    // The store fills between the card and the Allow.
+    shell.eval(&alloc::format!("rules_add {NOTES}"));
+    let id = shell.pending.as_ref().map(|p| p.id).unwrap();
+    let once = host.mint(id, &alloc::format!("rules_add(\"{NOTES}\")"));
+    while shell.standing.rules().len() < crate::standing::MAX_RULES {
+        notes_rule(&mut shell.standing);
+    }
+    // A firing waits for another instruction with the same action and app.
+    *host.triggers.waiting.borrow_mut() = String::from("minimize notes\n");
+    let refused = shell.eval(&alloc::format!("answer {id} allow once={once} rule=11"));
+    assert!(!refused.ok, "{refused:?}");
+    assert_eq!(*host.revoked.borrow(), [9, 11]);
+    // #1595's review: the refusal comes before the events settle, so no
+    // firing ran while the Allow's node stood.
+    assert!(host.triggers.runs.borrow().is_empty());
+    assert_eq!(*host.triggers.waiting.borrow(), "minimize notes\n");
 }
 
 /// What `desk-standing-undo` (kernel/src/standing_tests.rs) waits for in

@@ -403,6 +403,11 @@ pub(crate) fn undo(
             Some(("changed", _)) => {
                 return Err(Refused::Moved(format!("{app} changed since")));
             }
+            // H8-16: the id is from an instance before the app restarted.
+            // Asking again would find the same, so it is not offered.
+            Some(("refused", why)) if why.ends_with(livecore::RESTARTED) => {
+                return Err(Refused::Kept(format!("{app}: {why}")));
+            }
             _ => return Err(Refused::Failed(format!("{app}: {line}"))),
         }
     }

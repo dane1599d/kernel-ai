@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use fsproto::{How, MAX_DATA, Reply, Request};
+use fsproto::{How, Reply, Request};
 use kabi::Error;
 use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, MAX_TRANSFER, Rights};
 use user::sys;
@@ -77,19 +77,13 @@ impl Folders {
     }
 }
 
-/// Another caller's open action makes a change Busy for a moment: try again
-/// for up to `BUSY_TRIES * BUSY_MS` before giving up.
-const BUSY_TRIES: u32 = 50;
-const BUSY_MS: u64 = 100;
-
+/// Another caller's open action makes a change Busy for a moment: asked again
+/// as every `fs` client does (`user::kaifs::unbusy`).
 pub(crate) fn ask(on: Handle, request: &Request) -> Result<(Reply, Option<Handle>), String> {
-    for _ in 1..BUSY_TRIES {
-        match ask_once(on, request)? {
-            (Reply::Failed(fsproto::Error::Busy), _) => sys::sleep_ms(BUSY_MS),
-            answer => return Ok(answer),
-        }
-    }
-    ask_once(on, request)
+    user::kaifs::unbusy(
+        || ask_once(on, request),
+        |(reply, _)| fsproto::busy::is_busy(reply),
+    )
 }
 
 /// Tries before a `Dir` with no server counts as none: an `fs` the supervisor
@@ -123,16 +117,18 @@ fn ask_once(on: Handle, request: &Request) -> Result<(Reply, Option<Handle>), St
     Ok((reply, (came > 0).then_some(moved[0])))
 }
 
-fn open(dir: Handle, name: &str, how: How, rights: Rights) -> Result<Option<Handle>, String> {
-    let request = Request::Open {
-        path: name.into(),
-        rights: rights.bits(),
-        how,
-    };
-    match ask(dir, &request)? {
-        (Reply::Opened(..), Some(file)) => Ok(Some(file)),
-        (Reply::Failed(fsproto::Error::NotFound), _) => Ok(None),
-        other => Err(format!("opening {name}: {other:?}")),
+/// `fs` over CALL_H, for [`fsproto::file`]'s whole-file reads and writes.
+struct Calls;
+
+impl fsproto::file::Link for Calls {
+    type Handle = Handle;
+
+    fn ask(&mut self, on: Handle, request: &Request) -> Result<(Reply, Option<Handle>), String> {
+        ask(on, request)
+    }
+
+    fn close(&mut self, handle: Handle) {
+        let _ = sys::handle_close(handle);
     }
 }
 
@@ -158,60 +154,14 @@ pub(crate) fn size(dir: Handle, name: &str) -> Result<Option<u64>, String> {
 /// The whole of `name` in `dir`, or `None` if there is no such file.
 pub fn read(dir: Handle, name: &str) -> Result<Option<Vec<u8>>, String> {
     // READ only: the restart folder's Dir gives nothing more.
-    let Some(file) = open(dir, name, How::Existing, Rights::READ)? else {
-        return Ok(None);
-    };
-    let mut out = Vec::new();
-    loop {
-        let request = Request::Read {
-            off: out.len() as u64,
-            len: MAX_DATA as u32,
-        };
-        match ask(file, &request)? {
-            (Reply::Data(bytes), _) if bytes.is_empty() => break,
-            (Reply::Data(bytes), _) => out.extend_from_slice(&bytes),
-            other => return Err(format!("reading {name}: {other:?}")),
-        }
-    }
-    let _ = sys::handle_close(file);
-    Ok(Some(out))
+    fsproto::file::read(&mut Calls, dir, name, Rights::READ.bits())
 }
 
 /// Replaces `name` in `dir` with `bytes`, in one `fs` action so a reader never
 /// sees half of it.
 pub fn write(dir: Handle, name: &str, bytes: &[u8]) -> Result<(), String> {
-    let done = |what: &str, reply: Result<(Reply, Option<Handle>), String>| match reply? {
-        (Reply::Done | Reply::Committed { .. }, _) => Ok(()),
-        other => Err(format!("{what} {name}: {other:?}")),
-    };
-    done("beginning", ask(dir, &Request::Begin { action: 0 }))?;
-    let result = (|| {
-        let rw = Rights::READ | Rights::WRITE;
-        let file = match open(dir, name, How::Existing, rw)? {
-            Some(file) => file,
-            None => open(dir, name, How::CreateFile, rw)?.ok_or_else(|| format!("no {name}"))?,
-        };
-        done("truncating", ask(file, &Request::Truncate { size: 0 }))?;
-        for (n, chunk) in bytes.chunks(MAX_DATA).enumerate() {
-            let request = Request::Write {
-                off: (n * MAX_DATA) as u64,
-                data: chunk.into(),
-            };
-            match ask(file, &request)? {
-                (Reply::Done, _) => {}
-                other => return Err(format!("writing {name}: {other:?}")),
-            }
-        }
-        let _ = sys::handle_close(file);
-        Ok(())
-    })();
-    match result {
-        Ok(()) => done("committing", ask(dir, &Request::Commit)),
-        Err(why) => {
-            let _ = ask(dir, &Request::Abort);
-            Err(why)
-        }
-    }
+    let rw = (Rights::READ | Rights::WRITE).bits();
+    fsproto::file::write(&mut Calls, dir, name, bytes, rw)
 }
 
 /// Makes `update` snapshot `id` the `system` volume's live tree again.

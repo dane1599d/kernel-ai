@@ -3,6 +3,47 @@
 use super::{KAI, TestCase, case};
 use crate::disk::Fixture;
 
+/// `boot-no-hpet`'s second boot (P6 G57): q35 with `hpet=off`, so the FADT's
+/// PM timer is the reference clock. Its APIC timer calibration must come
+/// within 3% of the first boot's, against the HPET: TCG's 10 ms calibration
+/// already varies by over 1% between two HPET boots (6 of 354 pairs, #1660's
+/// review).
+const NO_HPET_BOOT: TestCase = TestCase {
+    no_hpet: true,
+    expect: &[
+        "hpet: none; the ACPI PM timer at port 0x",
+        "counts/ms, PM timer 3579",
+        "boot-ok",
+    ],
+    differs: Some("timer: APIC "),
+    near_pct: Some(3),
+    ..case("boot-no-hpet (2: no HPET)", "test")
+};
+
+/// `iommu`'s second boot: the same IOMMU without `iommu=on`, so the kernel
+/// reads the IVRS and leaves the unit alone (the opt-in default until spike
+/// S07-2).
+const IOMMU_DEFAULT_BOOT: TestCase = TestCase {
+    iommu: true,
+    expect: &[
+        "iommu: 1 unit in the IVRS (0 entries not read)",
+        "iommu: left off until iommu=on (spike S07-2); DMA is not confined",
+        "boot-ok",
+    ],
+    forbid: &[
+        "pkg: FAIL",
+        "cannot ask yet",
+        "dropped a result",
+        "did not reach the app",
+        "supervision: supervisor died",
+        crate::cases::ROOM_WARNING,
+        "a completion wait came back",
+        "; left off",
+        "iommu-check:",
+    ],
+    ..case("iommu (2: off by default)", "test")
+};
+
 /// The second boot of `entropy-boots`.
 const ENTROPY_BOOT_2: TestCase = TestCase {
     expect: &["entropy: virtio-rng mixed in", "entropy-boots: sample "],
@@ -24,6 +65,53 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         ..case("entropy-boots", "test=entropy-boots")
     },
     case("boot", "test"),
+    // P6 G57: a board with no HPET still boots, on the PM timer.
+    TestCase {
+        expect: &["counts/ms, HPET "],
+        differs: Some("timer: APIC "),
+        near_pct: Some(3),
+        then: Some(&NO_HPET_BOOT),
+        ..case("boot-no-hpet", "test")
+    },
+    // ADR 0007 section 5, v0.3: with iommu=check (opt-in until spike S07-2),
+    // the kernel reads QEMU's IVRS, gives its one IOMMU a pass-through
+    // device table, a command buffer and an event log, and `iommu=check`
+    // proves amdvi's command and event-log formats against
+    // QEMU's amd-iommu: a store that lands, invalidations that log nothing,
+    // the Status bits, and a bad command decoded as ILLEGAL_COMMAND_ERROR.
+    TestCase {
+        iommu: true,
+        expect: &[
+            "iommu: 1 unit in the IVRS (0 entries not read)",
+            "iommu: 00:02.0 at 0xfed80000: a completion wait came back in ",
+            "iommu-check: status ok",
+            "iommu-check: completion wait store ok",
+            "iommu-check: invalidations ok",
+            "iommu-check: illegal command event ok",
+            "iommu-check: every check passed",
+            "boot-ok",
+        ],
+        forbid: &[
+            "pkg: FAIL",
+            "cannot ask yet",
+            "dropped a result",
+            "did not reach the app",
+            "supervision: supervisor died",
+            crate::cases::ROOM_WARNING,
+            "; left off",
+            "iommu: off on the command line",
+            "iommu: left off until iommu=on",
+            "FAILED",
+        ],
+        then: Some(&IOMMU_DEFAULT_BOOT),
+        ..case("iommu", "test iommu=check")
+    },
+    // P6 row 1 (ADR 0006): the nesting census. The kernel logs the VMX, SVM,
+    // NPT and NRIPS bits it sees; nesting-census.yml reads them per runner.
+    TestCase {
+        expect: &["nesting: vendor="],
+        ..case("nesting-census", "test")
+    },
     case("page-fault", "test=page-fault"),
     case("double-fault", "test=double-fault"),
     case("write-protect", "test=write-protect"),
@@ -38,6 +126,25 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
     case("watchdog", "test=watchdog"),
     case("smp", "test=smp"),
     case("tlb", "test=tlb"),
+    // x2APIC with more CPUs than xAPIC's old limit here (P6 G48): every CPU
+    // comes online, runs pinned threads and takes the shootdown's IPIs.
+    TestCase {
+        cpus: Some(12),
+        expect: &["apic: x2APIC (apic=x2apic)", "smp: 12 CPU(s) online"],
+        ..case("smp-x2apic", "test=smp apic=x2apic")
+    },
+    TestCase {
+        cpus: Some(12),
+        expect: &["apic: x2APIC (apic=x2apic)", "smp: 12 CPU(s) online"],
+        ..case("tlb-x2apic", "test=tlb apic=x2apic")
+    },
+    // And in xAPIC, the default: 9 to 16 CPUs came up as 8 before G48 (#1637's
+    // review).
+    TestCase {
+        cpus: Some(12),
+        expect: &["apic: xAPIC", "smp: 12 CPU(s) online"],
+        ..case("smp-xapic-12", "test=smp")
+    },
     case("storm", "test=storm"),
     case("fpu", "test=fpu"),
     case("probe", "test=probe"),
@@ -58,6 +165,7 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
             "ipc-queued: a call queued on a server that died ended Cancelled in ",
             "handles: a refused move's handle came back under its value with its rights, an insert meanwhile notwithstanding",
             "handles: revoking a grant ended a call in flight through it",
+            "handles: Allows left no ONCE handle or request behind, and a rule node went with its shell",
             "handles: M1: bit check ",
             "handles: M2: request node, 8 handles to 2 processes, revoke: ",
         ],
@@ -120,6 +228,7 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
     TestCase {
         expect: &[
             "console-race: a key reader whose wake came before it blocked looked again, in wait and in wait_unless",
+            "console-race: an armed reader whose slot was taken did not sleep out its poll",
         ],
         ..case("threads", "test=threads")
     },
@@ -138,6 +247,13 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         ],
         ..case("runaway-stall", "test=runaway-stall")
     },
+    // The TSC clock's fall back to the HPET, forced while every CPU reads the
+    // clock (#1680's review): on KVM, where the TSC is the clock.
+    TestCase {
+        kvm_only: true,
+        expect: &["clock-switch: no CPU's time went back or stood still across the switch"],
+        ..case("clock-switch", "test=clock-switch clock=tsc")
+    },
     case("matvec", "test=matvec"),
     // The graft: the model window past 4 GiB, with RAM above 4 GiB for its copies.
     TestCase {
@@ -149,6 +265,8 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
     // The graft: keys still echo while every vCPU computes in ring 3.
     TestCase {
         keys: &[KAI],
+        // The kernel reads the accel word to pick its TCG latency limit.
+        accel: true,
         ..case("compute-keys", "test=compute-keys")
     },
     // P1 tasks 14 and 15: PROC_STOP_ONCE, rules, and the supervisor's checks.
@@ -163,19 +281,13 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         expect: &["proc-usage: each process's pages and CPU time came through METRICS"],
         ..case("proc-usage", "test=proc-usage")
     },
-    // P3 task 4: the raised table limits hold 40 processes at once.
+    // P3 task 4: the raised table limits hold 40 processes at once. The base
+    // FORBID's "supervision: supervisor died" is what caught the supervisor
+    // killed as a runaway while it started this 45-service plan (#874, fixed by
+    // its START_SLICE_MS slicing): a restarted supervisor reattaches the 40
+    // and the case's own check still passes (bug hunt 5 H5-6).
     TestCase {
         expect: &["many-processes: 40 idle processes ran at once beside the shell and llm"],
-        // The supervisor is killed for running 2 s without blocking here
-        // (founder test 2's log); lane K is fixing it. Until then this case
-        // forbids the rest of the base list. Put FORBID back with K's fix.
-        forbid: &[
-            "pkg: FAIL",
-            "cannot ask yet",
-            "dropped a result",
-            "did not reach the app",
-            super::ROOM_WARNING,
-        ],
         ..case("many-processes", "test=many-processes")
     },
 ];

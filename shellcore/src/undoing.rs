@@ -2,6 +2,8 @@
 //!
 //! - `undo` reverts the newest live entry, its changes newest first. The undo is
 //!   an entry of its own, so `undo` again redoes.
+//! - An undo that stopped partway (a question, or a revert that failed) goes
+//!   on at the next `undo`, and its undo entry takes in the rest.
 //! - `undo N` reverts entry N, but only if no later live entry changed the same
 //!   resource; otherwise it names those entries.
 //! - `tune undo` is `undo` of the newest kept trial.
@@ -27,6 +29,8 @@ impl Shell {
             if let Some(why) = self
                 .bare_send_refusal()
                 .or_else(|| self.bare_unfetch_refusal())
+                .or_else(|| self.bare_untrash_refusal())
+                .or_else(|| self.bare_unremove_refusal())
             {
                 return Reply::err(why);
             }
@@ -36,7 +40,7 @@ impl Shell {
             if let Some(why) = self.bare_unknown_refusal() {
                 return Reply::err(why);
             }
-            return match self.log.newest_live() {
+            return match self.log.undo_target() {
                 Some(id) => self.revert_entry(id, false),
                 None => Reply::err("nothing to undo"),
             };
@@ -98,6 +102,27 @@ impl Shell {
         ))
     }
 
+    /// Why a bare `undo` stops: since the newest live entry, an undo moved a
+    /// refused rules file back, which has no redo. Going on to an older entry
+    /// would undo something the person did not mean.
+    fn bare_untrash_refusal(&self) -> Option<String> {
+        let back = self
+            .log
+            .entries()
+            .rev()
+            .take_while(|e| !e.live())
+            .filter(|e| e.of.is_some())
+            .find_map(|e| {
+                e.changes
+                    .iter()
+                    .find(|c| c.action == crate::refused::REMOVE_ACTION && c.inverse.is_none())
+            })?;
+        let name = back.res.rsplit('/').next().unwrap_or("it");
+        Some(format!(
+            "Can't redo bringing {name} back: rules refused remove takes it away again, and asks. To undo an older entry, name it: undo <number>"
+        ))
+    }
+
     /// `tune undo`: the newest trial the kernel kept.
     pub(crate) fn tune_undo(&mut self) -> Reply {
         match self.log.newest_live_of(Form::Tune) {
@@ -107,7 +132,7 @@ impl Shell {
     }
 
     /// Entry `id`, if it is live and nothing later changed what it changed.
-    fn undo_entry(&mut self, id: u64) -> Reply {
+    pub(crate) fn undo_entry(&mut self, id: u64) -> Reply {
         match self.log.get(id) {
             Some(entry) if entry.undoable_by_id() => {}
             Some(entry) => {
@@ -203,6 +228,12 @@ impl Shell {
         let Some(entry) = self.log.get(id).cloned() else {
             return Reply::err("nothing to undo");
         };
+        // A redo of an agent's install or remove is refused whole, before
+        // any of its memories is touched (r250).
+        if let Some(why) = self.agent_redo_refusal(&entry) {
+            self.host.audit(&format!("undo #{id} kept: {why}"));
+            return Reply::err(why);
+        }
         let mut said = Vec::new();
         let mut redo: Vec<Change> = Vec::new();
         let mut left = entry.changes.clone();
@@ -264,6 +295,38 @@ impl Shell {
                     }
                 }
             }
+            // A refused rules file comes back from the trash; its redo has no
+            // inverse, since only the person's `rules refused remove`, which
+            // asks, takes one away.
+            if let undo::Inverse::Refused { n } = inverse {
+                match self.refused_untrash(n) {
+                    Ok(text) => {
+                        said.push(text);
+                        redo.push(Change {
+                            before: change.after.clone(),
+                            after: change.before.clone(),
+                            inverse: None,
+                            ..change
+                        });
+                        continue;
+                    }
+                    Err(Refused::Kept(why)) => {
+                        self.host.audit(&format!("undo #{id} kept: {why}"));
+                        left.push(change);
+                        stopped = Some(Reply::err(format!("{}{why}", undone(&said))));
+                        break;
+                    }
+                    Err(Refused::Failed(why) | Refused::Moved(why)) => {
+                        self.host.audit(&format!("undo #{id} failed: {why}"));
+                        left.push(change);
+                        stopped = Some(Reply::err(format!(
+                            "{}{why}; try undo again",
+                            undone(&said)
+                        )));
+                        break;
+                    }
+                }
+            }
             // A held send is cancelled; undoing that never sends it, so its
             // redo has no inverse: a send always asks again.
             if let undo::Inverse::Unsend { entry: held } = inverse {
@@ -285,6 +348,27 @@ impl Shell {
                     }
                 }
             }
+            // An install undone takes the agent's memories for good: the
+            // person says so first, as for a model (r250).
+            // At the typed `y` it counts again, and asks again if the count
+            // grew since (r251).
+            if let Some((question, count)) = self.uninstall_asks(inverse)
+                && (!anyway
+                    || self
+                        .uninstall_asked
+                        .is_some_and(|(e, n)| e != id || count > n))
+            {
+                self.uninstall_asked = Some((id, count));
+                self.undo_asking = Some(id);
+                self.host.audit(&format!(
+                    "undo #{id} asks: it removes an agent's memories for good"
+                ));
+                let mut text = undone(&said);
+                text.push_str(&question);
+                left.push(change);
+                stopped = Some(Reply::ok(text));
+                break;
+            }
             let reverted = match inverse {
                 undo::Inverse::Generation { from, to } => self
                     .switch_generation(from, to, anyway)
@@ -297,10 +381,30 @@ impl Shell {
                     .revert_keep(app.as_str(), on)
                     .map(|text| (text, undo::reverse(inverse)))
                     .map_err(Refused::Failed),
+                undo::Inverse::MemoryProposals { on } => {
+                    let text = self.revert_memory_proposals(on);
+                    Ok((text, undo::reverse(inverse)))
+                }
                 undo::Inverse::Goal { id: goal, paused } => self
                     .revert_goal(goal, paused)
                     .map(|text| (text, undo::reverse(inverse)))
                     .map_err(Refused::Failed),
+                undo::Inverse::Memory { id: memory, how } => self
+                    .revert_memory(memory, how)
+                    .map(|(text, redo)| {
+                        (
+                            text,
+                            undo::Inverse::Memory {
+                                id: memory,
+                                how: redo,
+                            },
+                        )
+                    })
+                    .map_err(Refused::Failed),
+                undo::Inverse::Agent { .. } => self.revert_agent(inverse),
+                undo::Inverse::Quota { agent, tokens } => {
+                    self.revert_quota(agent.as_str(), tokens, &change.after, anyway)
+                }
                 undo::Inverse::Profile { key } => self
                     .revert_profile(key)
                     .map(|(text, redo)| (text, undo::Inverse::Profile { key: redo }))
@@ -367,6 +471,13 @@ impl Shell {
                     )));
                     break;
                 }
+                // Nothing was put back, and asking again would find the same.
+                Err(Refused::Kept(why)) => {
+                    self.host.audit(&format!("undo #{id} kept: {why}"));
+                    left.push(change);
+                    stopped = Some(Reply::err(format!("{}{why}", undone(&said))));
+                    break;
+                }
             }
         }
         if !redo.is_empty() {
@@ -378,14 +489,33 @@ impl Shell {
     /// The undo of `entry` as an entry: what it put back, and what of `entry` is
     /// still to undo.
     fn log_undo(&mut self, entry: &Entry, left: Vec<Change>, redo: Vec<Change>) {
-        let id = self.next_id;
-        self.next_id += 1;
+        // The undo an earlier `undo` of `entry` left partway, when it is the
+        // newest live entry: this one goes on with it (bug-hunt-3 H3-22). Only
+        // when all it put back can be put back again: a change with no inverse
+        // would make the joined undo entry not live, and its first half's redo
+        // would be lost, so that undo is an entry of its own, as before.
+        let redoable = redo.iter().all(|c| c.inverse.is_some_and(|i| i.is_read()));
+        let earlier = self
+            .log
+            .newest_live()
+            .filter(|_| redoable)
+            .filter(|&u| self.log.get(u).is_some_and(|e| e.of == Some(entry.id)));
         if let Some(original) = self.log.get_mut(entry.id) {
             original.changes = left;
             if original.changes.is_empty() {
                 original.state = State::Undone;
             }
         }
+        if let Some(earlier) = earlier {
+            self.host
+                .audit(&format!("undo #{earlier}: undid more of #{}", entry.id));
+            if let Some(undo) = self.log.get_mut(earlier) {
+                undo.changes.extend(redo);
+            }
+            return;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
         self.host.audit(&format!("undo #{id}: undid #{}", entry.id));
         self.log.push(Entry {
             agent: agentid::Name::kai(),
