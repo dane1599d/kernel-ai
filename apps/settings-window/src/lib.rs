@@ -215,7 +215,11 @@ impl SettingsWindow {
     fn unread(&mut self, read: Read) {
         self.settings
             .set_unread(read == Read::Net, read == Read::Rules);
-        self.settings.memories_unread |= read == Read::Memories;
+        // A list kept from an earlier read would show as the whole of it.
+        if read == Read::Memories {
+            self.settings.memories.clear();
+            self.settings.memories_unread = true;
+        }
     }
 
     fn wait_for(&mut self, ticket: u32, what: Pending) {
@@ -331,15 +335,17 @@ impl SettingsWindow {
     /// on the pages when the last one comes.
     fn page_of(&mut self, read: Read, mut have: Vec<u8>, answer: Vec<u8>) {
         let paged = matches!(read, Read::Net | Read::Rules | Read::Memories);
-        // The memories are read whole, up to all the shell can hold: no page
-        // past that is asked for.
+        // The memories are read whole, up to all the shell can hold: with
+        // that many already and more to come, no page past it is asked for,
+        // and the list is unread, never shown cut.
         let full = |have: &[u8]| {
-            read == Read::Memories && have.split(|&b| b == b'\n').count() > replies::MAX_MEMORIES
+            read == Read::Memories
+                && have.iter().filter(|&&b| b == b'\n').count() >= replies::MAX_MEMORIES
         };
-        if let Some((body, next)) = replies::split_more(&answer).filter(|_| paged && !full(&have)) {
+        if let Some((body, next)) = replies::split_more(&answer).filter(|_| paged) {
             have.extend_from_slice(body);
             have.push(b'\n');
-            if have.len() > read.limit() {
+            if have.len() > read.limit() || full(&have) {
                 self.unread(read);
                 log(&alloc::format!(
                     "settings: {}: the answer is too large",
@@ -623,9 +629,10 @@ mod tests {
     }
 
     /// Answers the waiting `memories` read in pages of 20 lines, as the shell
-    /// does, until no more page is asked for; how many pages were sent.
-    fn memories_in_pages(app: &mut SettingsWindow, all: usize) -> usize {
-        let line = |id: usize| alloc::format!("{id} {}", "w".repeat(180));
+    /// does, until no more page is asked for; how many pages were sent. Each
+    /// line's words are `words` bytes.
+    fn memories_in_pages(app: &mut SettingsWindow, all: usize, words: usize) -> usize {
+        let line = |id: usize| alloc::format!("{id} {}", "w".repeat(words));
         let mut from = 0;
         let mut pages = 0;
         while let Some(ticket) = app.pending.iter().rev().find_map(|(t, p)| {
@@ -653,14 +660,43 @@ mod tests {
     fn every_memory_is_read_page_by_page_up_to_all_the_shell_holds() {
         let mut app = SettingsWindow::new(0);
         app.pending.push((7, Pending::Read(Read::Memories)));
-        assert_eq!(memories_in_pages(&mut app, 300), 15);
+        assert_eq!(memories_in_pages(&mut app, 300, 180), 15);
         assert_eq!(app.settings.memories.len(), 300);
         assert_eq!(app.settings.memories[299].id, 300);
         assert!(!app.settings.memories_unread);
         let mut app = SettingsWindow::new(0);
         app.pending.push((7, Pending::Read(Read::Memories)));
-        assert!(memories_in_pages(&mut app, 600) <= 27);
-        assert_eq!(app.settings.memories.len(), replies::MAX_MEMORIES);
+        assert!(memories_in_pages(&mut app, 600, 180) <= 27);
+        assert!(app.settings.memories.is_empty() && app.settings.memories_unread);
+    }
+
+    /// A list cut short is never shown as the whole: one longer than the
+    /// shell holds, or over the bound, is unread, and the list an earlier
+    /// read gave is not kept in its place.
+    #[test]
+    fn a_memory_list_past_the_bound_is_unread_not_shown_cut() {
+        let read = |all: usize, words: usize| {
+            let mut app = SettingsWindow::new(0);
+            app.pending.push((7, Pending::Read(Read::Memories)));
+            memories_in_pages(&mut app, 300, 180);
+            assert_eq!(app.settings.memories.len(), 300);
+            // The test's tickets are not the host's: none may still wait.
+            app.pending.clear();
+            app.pending.push((8, Pending::Read(Read::Memories)));
+            memories_in_pages(&mut app, all, words);
+            app.settings
+        };
+        // Every memory at the widest line is taken whole.
+        let widest = replies::MAX_MEMORY_LINE - 21;
+        let all = read(replies::MAX_MEMORIES, widest);
+        assert_eq!(all.memories.len(), replies::MAX_MEMORIES);
+        assert_eq!(all.memories[0].text.len(), widest);
+        assert!(!all.memories_unread);
+        for (all, words) in [(replies::MAX_MEMORIES + 1, 10), (400, 400)] {
+            let settings = read(all, words);
+            assert!(settings.memories.is_empty(), "{all} of {words}");
+            assert!(settings.memories_unread, "{all} of {words}");
+        }
     }
 
     /// A refused read is not an empty list: the page says it could not be read.
