@@ -1808,6 +1808,14 @@ name = "kaicalc"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaidav"
+version = "0.1.0-dev"
+dependencies = [
+ "kaical",
+ "kaidoc",
+]
+
+[[package]]
 name = "kaidnssd"
 version = "0.1.0-dev"
 

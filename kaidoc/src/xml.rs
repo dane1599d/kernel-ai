@@ -33,6 +33,14 @@ pub enum Ns {
     Style,
     Fo,
     Draw,
+    /// WebDAV, `DAV:` (RFC 4918), read by kaidav.
+    Dav,
+    /// CalDAV, `urn:ietf:params:xml:ns:caldav` (RFC 4791).
+    CalDav,
+    /// CardDAV, `urn:ietf:params:xml:ns:carddav` (RFC 6352).
+    CardDav,
+    /// Apple's calendar server extensions (`getctag`).
+    CalServer,
     Other,
 }
 
@@ -44,6 +52,10 @@ impl Ns {
             "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
             | "http://purl.oclc.org/ooxml/wordprocessingml/main" => Ns::Word,
             "http://schemas.openxmlformats.org/markup-compatibility/2006" => Ns::Mc,
+            "DAV:" => Ns::Dav,
+            "urn:ietf:params:xml:ns:caldav" => Ns::CalDav,
+            "urn:ietf:params:xml:ns:carddav" => Ns::CardDav,
+            "http://calendarserver.org/ns/" => Ns::CalServer,
             _ => match uri.strip_prefix(ODF) {
                 Some("office:1.0") => Ns::Office,
                 Some("text:1.0") => Ns::Text,
