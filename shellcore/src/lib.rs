@@ -385,8 +385,9 @@ pub struct Shell {
     /// An entry with a brace, bracket or parenthesis still open, waiting for its
     /// next line.
     partial: Option<String>,
-    /// A request the model asked to clarify: the next line is joined to it.
-    clarifying: Option<String>,
+    /// A request the model asked to clarify, with its id: the next line is
+    /// joined to it.
+    clarifying: Option<(u64, String)>,
     /// The terminals of apps that run shell lines, by app (`appline`): each has an
     /// entry, question and proposal of its own.
     fronts: alloc::collections::BTreeMap<String, panel::Terminal>,
@@ -404,7 +405,7 @@ pub struct Shell {
     panel_said: Option<String>,
     /// The panel's own clarifying question, kept for its next line as an
     /// app's terminal keeps its own: the person answers in the bar.
-    panel_clarifying: Option<String>,
+    panel_clarifying: Option<(u64, String)>,
     /// A question code asked a panel line (which target), for the desk's
     /// history as code's note ([`Shell::take_panel_note`]): it can carry a
     /// name the model chose, so it is never the bar's.
