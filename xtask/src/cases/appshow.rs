@@ -93,7 +93,7 @@ pub(super) const CASES: &[TestCase] = &[
             "desktop: the Kai pane opened",
             MAXIMIZED,
             "desktop: the Kai pane closed",
-            "desk-taskbar: the taskbar opened, minimized, restored and maximized beside the pane",
+            "desk-taskbar: the taskbar opened, minimized, restored, and moved to the corner by its maximize control",
         ],
         forbid: START_FORBID,
         ..case("desk-taskbar", "test=desk-taskbar")

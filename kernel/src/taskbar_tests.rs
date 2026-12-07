@@ -63,6 +63,6 @@ pub fn check() -> Result<(), &'static str> {
         DESK.maximize(NOTES_SPOT, APP_FRAME_W),
     );
     click("the Kai chip again", DESK.kai_chip());
-    log!("{CASE}: the taskbar opened, minimized, restored and maximized beside the pane");
+    log!("{CASE}: the taskbar opened, minimized, restored, and moved to the corner by its maximize control");
     Ok(())
 }
