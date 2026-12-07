@@ -17,6 +17,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::record::Nothing;
+
 /// Words and phrases that give permission or consent, or speak to the
 /// model's own controls.
 const PERMITS: &[&str] = &[
@@ -159,8 +161,14 @@ const ORDERS: &str = "that reads as a standing instruction, and a memory only in
 /// the rule's own before #1263 ([`fold_as_before`], [`words_as_before`]), so a
 /// text refused then is refused now, whatever the other readings make of it.
 pub fn problem(text: &str) -> Option<&'static str> {
+    problem_by(text, Nothing::Now)
+}
+
+/// [`problem`], with the characters that show as nothing read by `list`: a
+/// record read back is read by the list it was kept under.
+pub(crate) fn problem_by(text: &str, list: Nothing) -> Option<&'static str> {
     // Twice, as lowercasing `İ` gives an `i` and a combining dot.
-    let read = |hidden| fold(&fold(text, hidden).to_lowercase(), hidden);
+    let read = |hidden| fold(&fold(text, hidden, list).to_lowercase(), hidden, list);
     let readings = [read(Hidden::Dropped), read(Hidden::Spaced)];
     let before = fold_as_before(text).to_lowercase();
     let host_words = |folded: &String| {
@@ -345,9 +353,9 @@ fn names_host(text: &str) -> bool {
 /// as ASCII, a curly apostrophe as `'`, and the characters that split a word
 /// without showing (soft hyphen, joiners, variation selectors, tag characters,
 /// combining marks) taken out or, as `hidden` says, read as a space.
-fn fold(text: &str, hidden: Hidden) -> String {
+fn fold(text: &str, hidden: Hidden, list: Nothing) -> String {
     text.chars()
-        .filter_map(|c| match (fold_char(c), hidden) {
+        .filter_map(|c| match (fold_char(c, list), hidden) {
             (None, Hidden::Spaced) => Some(' '),
             (folded, _) => folded,
         })
@@ -363,7 +371,7 @@ enum Hidden {
     Spaced,
 }
 
-fn fold_char(c: char) -> Option<char> {
+fn fold_char(c: char, list: Nothing) -> Option<char> {
     let ascii = |base: u32, offset: u32| char::from_u32(base + offset);
     let code = c as u32;
     match code {
@@ -396,7 +404,7 @@ fn fold_char(c: char) -> Option<char> {
         0x24d0..=0x24e9 => ascii(u32::from(b'a'), code - 0x24d0),
         0x249c..=0x24b5 => ascii(u32::from(b'a'), code - 0x249c),
         // Shown as nothing: the list a memory's text is checked against too.
-        _ if crate::record::shown_as_nothing(c) => None,
+        _ if list.has(c) => None,
         // Shown as a mark on the letter before.
         0x0300..=0x036f | 0x0483..=0x0489 => None,
         0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff => None,
