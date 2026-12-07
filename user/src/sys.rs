@@ -29,7 +29,7 @@ unsafe fn syscall(number: u64, a: [u64; 6]) -> u64 {
     result
 }
 
-fn call(number: u64, a: [u64; 6]) -> Result<u64, Error> {
+pub(crate) fn call(number: u64, a: [u64; 6]) -> Result<u64, Error> {
     // SAFETY: every caller below passes pointers to live buffers of the stated size.
     Error::from_raw(unsafe { syscall(number, a) })
 }
@@ -91,11 +91,11 @@ pub fn args(buf: &mut [u8]) -> Result<usize, Error> {
     read_into(call::ARGS, buf, 0)
 }
 
-pub fn spawn(request: &SpawnRequest) -> Result<u64, Error> {
-    call(
-        call::SPAWN,
-        [request as *const SpawnRequest as u64, 0, 0, 0, 0, 0],
-    )
+/// `agent`: a packaged agent's badge, or 0; `net`: its network, or "" ([`kabi::call::SPAWN`]).
+pub fn spawn(request: &SpawnRequest, agent: u64, net: &str) -> Result<u64, Error> {
+    let net = [net.as_ptr() as u64, net.len() as u64];
+    let request = request as *const SpawnRequest as u64;
+    call(call::SPAWN, [request, agent, net[0], net[1], 0, 0])
 }
 
 /// The next exit record, or `None` after `timeout_ms`.
@@ -510,6 +510,21 @@ pub fn proc_quota_lower(pid: u64, pages: u64) -> Result<u64, Error> {
     )
 }
 
+/// Whether a live process has `pid` (PROC_ALIVE): false once it has ended.
+pub fn proc_alive(pid: u64) -> Result<bool, Error> {
+    call(call::PROC_ALIVE, [pid, 0, 0, 0, 0, 0]).map(|alive| alive == 1)
+}
+
+/// Live process `pid`'s name (PROC_NAME, needs DISPLAY or SUPERVISE), into
+/// `out`; its length. NotFound once it has ended, and for the kernel's, 0.
+pub fn proc_name(pid: u64, out: &mut [u8]) -> Result<usize, Error> {
+    call(
+        call::PROC_NAME,
+        [pid, out.as_mut_ptr() as u64, out.len() as u64, 0, 0, 0],
+    )
+    .map(|n| n as usize)
+}
+
 /// Process `pid` runs `normal` (0) or `background` (1) (PROC_CLASS_SET, needs
 /// SUPERVISE).
 pub fn proc_class_set(pid: u64, class: u64) -> Result<u64, Error> {
@@ -535,10 +550,16 @@ pub fn shm_map_least(handle: Handle, write: bool, pages: u64) -> Result<u64, Err
     )
 }
 
-/// SHM_INFO: how many pages the `Shm` `handle` names holds. Needs INSPECT on
-/// the handle.
+/// SHM_INFO: how many pages the `Shm` `handle` names holds, whatever the
+/// handle's rights; BadHandle for a handle that is not an open `Shm`.
 pub fn shm_info(handle: Handle) -> Result<u64, Error> {
     call(call::SHM_INFO, [u64::from(handle.0), 0, 0, 0, 0, 0])
+}
+
+/// The bytes of the `Shm` that `handle` names: what a mapping of it may read
+/// ([`shm_info`]'s pages, in bytes).
+pub fn shm_size(handle: Handle) -> Result<u64, Error> {
+    shm_info(handle).map(|pages| pages * kabi::heap::PAGE)
 }
 
 /// Takes the screen (`desktop` only): its back buffer's `Shm`, and its shape.
@@ -632,9 +653,16 @@ pub fn entropy(buf: &mut [u8]) -> Result<usize, Error> {
     .map(|n| n as usize)
 }
 
+/// POWER_OFF: turns the machine off; returns only with why not.
+pub fn power_off() -> Error {
+    match call(call::POWER_OFF, [0; 6]) {
+        Ok(_) => Error::Invalid,
+        Err(error) => error,
+    }
+}
+
 /// Restarts the machine (POWER_REBOOT). Returns only with why it did not:
-/// Permission without a `Power` handle (`cap::POWER`). Commit what must be kept
-/// first.
+/// Permission without a `Power` handle (`cap::POWER`). Commit what must be kept first.
 pub fn power_reboot() -> Error {
     match call(call::POWER_REBOOT, [0; 6]) {
         Ok(_) => Error::Invalid,
@@ -1462,6 +1490,18 @@ pub fn part_peer_name(handle: Handle, pid: u64, out: &mut [u8]) -> Result<usize,
     .map(|n| n as usize)
 }
 
+/// Live process `pid`'s capability bits (PART_PEER_CAPS), for `fs`, which holds
+/// the `Partition` handle `handle`.
+pub fn part_peer_caps(handle: Handle, pid: u64) -> Result<u64, Error> {
+    call(call::PART_PEER_CAPS, [u64::from(handle.0), pid, 0, 0, 0, 0])
+}
+
+/// This process's own pid (PART_SELF), for `fs`, which holds the `Partition`
+/// handle `handle`.
+pub fn part_self(handle: Handle) -> Result<u64, Error> {
+    call(call::PART_SELF, [u64::from(handle.0), 0, 0, 0, 0, 0])
+}
+
 /// Hands the kernel the model store's model, `extents` (first block, blocks) of
 /// the partition from byte `offset` of the file (P2 task 10); the bytes filled.
 pub fn model_fill(partition: Handle, extents: &[(u64, u64)], offset: u64) -> Result<u64, Error> {
@@ -1498,4 +1538,16 @@ pub fn endpoint_mint(
         ],
     )
     .map(|raw| Handle(raw as u32))
+}
+
+/// The badge and rights of a `Dir` or `File` handle on this process's own
+/// endpoint (ENDPOINT_BADGE): one a client moved to it. Permission for any
+/// other handle.
+pub fn endpoint_badge(handle: Handle) -> Result<(u64, Rights), Error> {
+    let mut out = [0u64; 2];
+    call(
+        call::ENDPOINT_BADGE,
+        [u64::from(handle.0), out.as_mut_ptr() as u64, 0, 0, 0, 0],
+    )?;
+    Ok((out[0], Rights::from_bits_truncate(out[1] as u32)))
 }

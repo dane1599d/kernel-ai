@@ -77,6 +77,22 @@ impl File {
         })
     }
 
+    /// Whether the file's bytes are exactly `bytes`, compared line by line with
+    /// nothing copied: a whole file's copy costs a guest call far more than the
+    /// compare does, and a window asks every frame.
+    fn is(&self, bytes: &[u8]) -> bool {
+        let mut at = 0;
+        for line in &self.lines {
+            for part in [line.text.as_bytes(), line.ending.bytes()] {
+                match bytes.get(at..at + part.len()) {
+                    Some(same) if same == part => at += part.len(),
+                    _ => return false,
+                }
+            }
+        }
+        at == bytes.len()
+    }
+
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for line in &self.lines {
@@ -159,11 +175,29 @@ pub struct Session {
     undo: Vec<Snapshot>,
     /// The upload built from exactly this text; any edit clears it.
     pub built: Option<String>,
+    /// What [`Session::changed`] and [`Session::file_changed`] last found, kept
+    /// until the text changes: a window asks every frame, and each answer reads
+    /// the whole file, which in a guest costs far more than the call may spend.
+    compared: core::cell::RefCell<Option<Compared>>,
+}
+
+/// The files against the bundle as opened: whether any differs, and each.
+#[derive(Clone, Debug)]
+struct Compared {
+    changed: bool,
+    files: Vec<bool>,
 }
 
 impl Session {
     /// Opens the source bundle of `component` version `label`.
     pub fn open(component: &str, label: &str, bundle: &[u8]) -> Result<Self, String> {
+        Self::open_owned(component, label, bundle.to_vec())
+    }
+
+    /// [`Session::open`] of a bundle the caller made and gives up: it is kept as
+    /// the version opened, without a copy of a file that may be 60 KiB.
+    pub fn open_owned(component: &str, label: &str, owned: Vec<u8>) -> Result<Self, String> {
+        let bundle = owned.as_slice();
         if bundle.len() > MAX_BUNDLE {
             return Err(format!("the source is over {} KiB", MAX_BUNDLE / 1024));
         }
@@ -182,12 +216,13 @@ impl Session {
         Ok(Self {
             component: component.to_string(),
             label: label.to_string(),
-            original: bundle.to_vec(),
+            original: owned,
             files,
             current,
             line: 1,
             undo: Vec::new(),
             built: None,
+            compared: core::cell::RefCell::new(None),
         })
     }
 
@@ -230,16 +265,48 @@ impl Session {
         artifact::bundle(&parts)
     }
 
+    /// Whether the files differ from the bundle as opened: the same paths in the
+    /// same order, each with the bytes it had, checked without building the
+    /// bundle again (see [`File::is`]).
     pub fn changed(&self) -> bool {
-        self.to_bundle() != self.original
+        self.compared(|c| c.changed)
     }
 
     /// Whether file `index` differs from the opened version.
     pub fn file_changed(&self, index: usize) -> bool {
-        let original = artifact::source_files(&self.original).unwrap_or_default();
-        original
-            .get(index)
-            .is_none_or(|(_, bytes)| *bytes != self.files[index].bytes())
+        self.compared(|c| c.files.get(index).copied().unwrap_or(true))
+    }
+
+    /// `read` of the comparison with the bundle as opened, made once per text.
+    fn compared<R>(&self, read: impl FnOnce(&Compared) -> R) -> R {
+        let mut kept = self.compared.borrow_mut();
+        let found = kept.get_or_insert_with(|| {
+            let Ok(original) = artifact::source_files(&self.original) else {
+                return Compared {
+                    changed: true,
+                    files: alloc::vec![true; self.files.len()],
+                };
+            };
+            let files: Vec<bool> = self
+                .files
+                .iter()
+                .enumerate()
+                .map(|(i, file)| original.get(i).is_none_or(|(_, bytes)| !file.is(bytes)))
+                .collect();
+            let changed = original.len() != self.files.len()
+                || original
+                    .iter()
+                    .zip(&self.files)
+                    .any(|((path, _), file)| *path != file.path)
+                || files.iter().any(|&f| f);
+            Compared { changed, files }
+        });
+        read(found)
+    }
+
+    /// The text changed: what was compared with the opened version is stale.
+    fn touched(&mut self) {
+        *self.compared.get_mut() = None;
     }
 
     /// The file named `name`: its path, or a suffix of it after a `/` that only
@@ -307,8 +374,19 @@ impl Session {
     /// service: an edit makes a copy of the file to undo it, so a file that could
     /// grow without bound would too.
     fn check_room(&self, added: usize) -> Result<(), String> {
-        let now: usize = self.files.iter().map(File::byte_len).sum();
-        if now.saturating_add(added) > MAX_BUNDLE {
+        // The bundle `to_bundle` makes: the `kai-source 1` line, and per file a
+        // `file <path> <len>` line before its bytes. `open` refuses one longer
+        // than MAX_BUNDLE, and `keep` stores exactly that bundle.
+        let current = self.current;
+        let now: usize = (self.files.iter().enumerate())
+            .map(|(i, f)| {
+                let len = f.byte_len() + if i == current { added } else { 0 };
+                let digits = len.checked_ilog10().map_or(1, |d| d as usize + 1);
+                "file ".len() + f.path.len() + 1 + digits + 1 + len
+            })
+            .sum::<usize>()
+            + "kai-source 1\n".len();
+        if now > MAX_BUNDLE {
             return Err(format!("the source would pass {} KiB", MAX_BUNDLE / 1024));
         }
         Ok(())
@@ -327,6 +405,7 @@ impl Session {
         self.undo.push(snapshot);
         self.line = change(&mut self.files[self.current]);
         self.built = None;
+        self.touched();
     }
 
     /// Replaces the one occurrence of `old` in the current file, or in line `n`.
@@ -424,6 +503,16 @@ impl Session {
         let Some(at) = byte_at(&self.current().lines[n - 1].text, col) else {
             return Err(format!("line {n} has no column {col}"));
         };
+        // The new line has the indent and an ending of its own: the head's, or
+        // the file's when the line was the last and had none.
+        let file = self.current();
+        let line = &file.lines[n - 1];
+        let ending = if line.ending == Ending::None {
+            file.ending()
+        } else {
+            line.ending
+        };
+        self.check_room(indent + ending.bytes().len())?;
         self.edit(|file| {
             let last = n == file.len();
             let mut ending = file.lines[n - 1].ending;
@@ -482,6 +571,7 @@ impl Session {
         self.current = snapshot.file;
         self.line = snapshot.line;
         self.built = None;
+        self.touched();
         true
     }
 
@@ -510,12 +600,21 @@ impl Session {
     pub fn keep(&mut self) {
         self.original = self.to_bundle();
         self.undo.clear();
+        self.touched();
     }
 
-    /// Back to the version as opened.
-    pub fn reset(&mut self) {
-        let fresh = Self::open(&self.component, &self.label, &self.original)
-            .expect("the opened bundle opens again");
-        *self = fresh;
+    /// Takes `bundle` for the version as opened: what a save wrote when the
+    /// text moved on while the write was out. [`Session::changed`] and `reset`
+    /// compare against it, and the edits already made can still be undone.
+    pub fn keep_as(&mut self, bundle: Vec<u8>) {
+        self.original = bundle;
+        self.touched();
+    }
+
+    /// Back to the version as opened. Why not, if that bundle no longer opens
+    /// (the session is left as it is).
+    pub fn reset(&mut self) -> Result<(), String> {
+        *self = Self::open(&self.component, &self.label, &self.original)?;
+        Ok(())
     }
 }

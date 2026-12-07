@@ -446,7 +446,7 @@ fn ask(badge: u64, request: Request) -> Result<Reply, &'static str> {
     let extra = ipc::Extra {
         badge,
         rights: (Rights::READ | Rights::ENUMERATE).bits(),
-        handles: Vec::new(),
+        handles: crate::handle::Moving::none(),
     };
     let (reply, _, _) = ipc::call_with(SERVICE, &bytes, 0, deadline, || false, extra)
         .map_err(|_| "pkg: a call to fs failed")?;
@@ -478,6 +478,15 @@ fn read(path: &str) -> Result<Vec<u8>, &'static str> {
         }
     }
     Ok(out)
+}
+
+/// The store's current generation, `/system/pkg/current`.
+pub(crate) fn generation() -> Result<u64, &'static str> {
+    let current = read("current")?;
+    core::str::from_utf8(&current)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .ok_or("pkg: /system/pkg/current is not a number")
 }
 
 /// Waits until `/system/pkg/<path>` exists.

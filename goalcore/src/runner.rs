@@ -47,6 +47,13 @@ pub enum Outcome {
     Done(StepDone),
     /// The person said no where the door asked (the card), with why: not run.
     Denied(String),
+    /// The card lapsed unanswered: no no, and not run.
+    Lapsed,
+    /// Not answered yet: the step waits on the person's card. It stays in flight,
+    /// and the steps are asked about it again next turn (a poll, not a second
+    /// send), so a card the person leaves open holds no other goal, and their
+    /// pause or cancel still comes through.
+    Later,
 }
 
 /// Runs a step the door let run, and says what came of it.
@@ -65,6 +72,11 @@ pub enum Event {
     },
     /// The person said no to the step on the card: it did not run.
     Denied {
+        goal: u64,
+        step: u32,
+    },
+    /// The step's card was not answered in time: it did not run, and is no no.
+    Lapsed {
         goal: u64,
         step: u32,
     },
@@ -126,6 +138,10 @@ pub struct Runner<C> {
     asked: BTreeMap<u64, Step<C>>,
     bad: BTreeMap<u64, u32>,
     denied: BTreeMap<u64, Vec<Step<C>>>,
+    /// The step whose card lapsed last, for each goal: the same step lapsing
+    /// again, with nothing else between, pauses the goal. Not a no: it is not
+    /// among `denied`.
+    lapsed: BTreeMap<u64, Step<C>>,
 }
 
 impl<C> Default for Runner<C> {
@@ -134,6 +150,7 @@ impl<C> Default for Runner<C> {
             asked: BTreeMap::new(),
             bad: BTreeMap::new(),
             denied: BTreeMap::new(),
+            lapsed: BTreeMap::new(),
         }
     }
 }
@@ -157,6 +174,8 @@ impl<C: Clone + PartialEq> Runner<C> {
         let mut events = Vec::new();
         // A goal that ended or was forgotten has nothing left to ask.
         self.denied
+            .retain(|id, _| goals.get(*id).is_some_and(|goal| !goal.state.is_final()));
+        self.lapsed
             .retain(|id, _| goals.get(*id).is_some_and(|goal| !goal.state.is_final()));
         self.close_strays(goals, &mut events);
         if !self.run_answered(goals, parts, &mut events) {
@@ -191,9 +210,11 @@ impl<C: Clone + PartialEq> Runner<C> {
                 continue;
             };
             match (goal.flight, goal.state) {
+                // A step still on the card is polled and the next is looked at.
                 (Some(n), State::Active) => {
-                    self.run(goal, n, step, parts.steps, events);
-                    return true;
+                    if self.run(goal, n, step, parts.steps, events) {
+                        return true;
+                    }
                 }
                 // The person said no where goalcore asked (`Goal::deny`): the step
                 // that waited is the last one logged.
@@ -206,7 +227,8 @@ impl<C: Clone + PartialEq> Runner<C> {
 
     /// Runs step `n` of `goal`, in flight, and records what came of it: the entry is
     /// kept whatever came of the step (#980's rule), and a no on the card is
-    /// remembered.
+    /// remembered. Whether it came to an end: a step not answered yet is kept, in
+    /// flight, and asked about again next turn.
     fn run(
         &mut self,
         goal: &mut Goal,
@@ -214,9 +236,14 @@ impl<C: Clone + PartialEq> Runner<C> {
         step: Step<C>,
         steps: &mut dyn Steps<C>,
         events: &mut Vec<Event>,
-    ) {
+    ) -> bool {
         match steps.run(goal.id, &step) {
+            Outcome::Later => {
+                self.asked.insert(goal.id, step);
+                return false;
+            }
             Outcome::Done(done) => {
+                self.lapsed.remove(&goal.id);
                 let entry = done.entry;
                 let _ = goal.finish_step(done);
                 events.push(Event::Ran {
@@ -225,7 +252,36 @@ impl<C: Clone + PartialEq> Runner<C> {
                     entry,
                 });
             }
+            Outcome::Lapsed => {
+                if goal.lapse_running().is_ok() {
+                    events.push(Event::Lapsed {
+                        goal: goal.id,
+                        step: n,
+                    });
+                    // The same step lapsing twice in a row is a person who is
+                    // away: no third card; their resume asks it once more.
+                    let again = self
+                        .lapsed
+                        .get(&goal.id)
+                        .is_some_and(|last| same(last, &step));
+                    match again {
+                        true => {
+                            self.lapsed.remove(&goal.id);
+                            if goal.pause_lapsed().is_ok() {
+                                events.push(Event::Paused {
+                                    goal: goal.id,
+                                    pause: Pause::User,
+                                });
+                            }
+                        }
+                        false => {
+                            self.lapsed.insert(goal.id, step);
+                        }
+                    }
+                }
+            }
             Outcome::Denied(why) => {
+                self.lapsed.remove(&goal.id);
                 if goal.deny_running(&why).is_ok() {
                     events.push(Event::Denied {
                         goal: goal.id,
@@ -235,6 +291,7 @@ impl<C: Clone + PartialEq> Runner<C> {
                 }
             }
         }
+        true
     }
 
     fn remember_no(&mut self, goal: u64, step: Step<C>) {
@@ -309,6 +366,7 @@ impl<C: Clone + PartialEq> Runner<C> {
             .map(|goal| goal.id)
             .collect();
         for id in ids {
+            let logged = goals.logged();
             let Some(goal) = goals.get_mut(id) else {
                 continue;
             };
@@ -319,8 +377,17 @@ impl<C: Clone + PartialEq> Runner<C> {
                 hold(goal, pause, events);
                 continue;
             }
+            // All goals' logs are full: none is planned until one finishes.
+            if logged >= crate::MAX_LOG_ALL {
+                return;
+            }
             let (plan, tokens) = parts.planner.next(goal, now);
             goal.charge(tokens);
+            // The planner was given the person's answer in this line: it is
+            // kept only until then (llm busy, `Later`, asks again with it).
+            if !matches!(plan, Plan::Later) {
+                goal.answer = None;
+            }
             if let Some(pause) = goal.planning_over(now) {
                 hold(goal, pause, events);
                 continue;
@@ -367,10 +434,14 @@ impl<C: Clone + PartialEq> Runner<C> {
         // A step the person said no to is not asked again: the goal stops here, and
         // their resume is what lets it go on.
         if self.said_no_to(id, &step) {
-            self.forget_no(id, &step);
             let row = step.row.clone();
-            match goal.hold_repeat(now, step, parts.door) {
-                Ok(()) => events.push(Event::Repeated { goal: id, row }),
+            match goal.hold_repeat(now, step.clone(), parts.door) {
+                // Held and paused: the no to this one step is forgotten, so the
+                // person's resume lets it be asked once more.
+                Ok(()) => {
+                    self.forget_no(id, &step);
+                    events.push(Event::Repeated { goal: id, row });
+                }
                 Err(Refusal::LogFull) => {
                     if goal
                         .fail(now, "the goal has taken as many steps as its log holds")
@@ -379,6 +450,9 @@ impl<C: Clone + PartialEq> Runner<C> {
                         events.push(Event::Failed { goal: id });
                     }
                 }
+                // Not held (a goal this turn does not plan): the no is kept and the
+                // step is not asked, so nothing reaches the card without the
+                // person's act.
                 Err(_) => {}
             }
             return false;
@@ -390,8 +464,7 @@ impl<C: Clone + PartialEq> Runner<C> {
         match proposed {
             Ok(Verdict::Run) => {
                 let n = goal.flight.unwrap_or(0);
-                self.run(goal, n, step, parts.steps, events);
-                true
+                self.run(goal, n, step, parts.steps, events)
             }
             Ok(Verdict::Ask(_)) => {
                 self.asked.insert(id, step);

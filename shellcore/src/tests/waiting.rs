@@ -204,7 +204,7 @@ fn an_app_rows_change_and_an_unknown_name_wait() {
 fn a_read_leaves_the_lines_own_state_as_it_was() {
     let host = super::effects::host();
     let mut shell = shell(&host);
-    shell.clarifying = Some(String::from("which file?"));
+    shell.clarifying = Some((1, String::from("which file?")));
     shell.undo_asking = Some(7);
     shell.owner_once = Some(9);
     shell.asked_model = true;
@@ -215,7 +215,7 @@ fn a_read_leaves_the_lines_own_state_as_it_was() {
         user: true,
     });
     assert!(matches!(served, Some(Served::Effects(_))));
-    assert_eq!(shell.clarifying.as_deref(), Some("which file?"));
+    assert_eq!(shell.clarifying, Some((1, String::from("which file?"))));
     assert_eq!(shell.undo_asking, Some(7));
     assert_eq!(shell.owner_once, Some(9));
     assert!(shell.asked_model && shell.worded);

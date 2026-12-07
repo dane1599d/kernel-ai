@@ -1,0 +1,23 @@
+[package]
+name = "kaipdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaipdf, PDF's host half (P6 plan M-3): a wrapper over hayro 0.9 that applies
+# spike G13's findings. Host-only (`std`): the sealed PDF process wraps it
+# later. Pages render to RGBA under a memory ceiling, the standard-14 fonts
+# are the caller's, and a password-protected file is a plain error.
+[lib]
+doctest = false
+
+[dependencies]
+# No `embed-fonts`: the caller supplies the standard 14 (spike G13). The cmaps
+# stay embedded: they are data the CJK fonts need.
+hayro = { version = "=0.9.0", default-features = false, features = ["embed-cmaps"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+# The gate's fonts: hayro's embedded standard-14 substitutes, as spike G13 used.
+hayro = { version = "=0.9.0", features = ["embed-fonts"] }

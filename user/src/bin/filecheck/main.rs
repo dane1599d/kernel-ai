@@ -79,13 +79,15 @@ fn hold(home: Handle) -> Result<(), String> {
     }
     mark(home, "held")?;
     expect(home, Request::Begin { action: 1 }, Reply::Done)?;
+    // The line before half.txt: the kernel kills this process as soon as
+    // half.txt shows, so a line printed after it could be cut off.
+    println!("filecheck: holding an action; half.txt goes in it");
     let half = open(home, "half.txt", How::CreateFile, file_rights())?;
     let request = Request::Write {
         off: 0,
         data: b"half done".to_vec(),
     };
     expect(half, request, Reply::Done)?;
-    println!("filecheck: holding an action with half.txt in it");
     idle()
 }
 
@@ -313,6 +315,20 @@ fn restart(home: Handle) -> Result<(), String> {
         return Err(String::from("restart.txt is not what was committed"));
     }
     println!("filecheck: the File handle opened before fs restarted reads what was committed");
+    // This client ran before the restarted fs: its first change is told that
+    // any action it had is gone, and lands nothing; the next lands (H3-11).
+    let write = Request::Write {
+        off: 0,
+        data: b"v2".to_vec(),
+    };
+    match ask(file, write)? {
+        (Reply::Failed(Error::Dropped(_)), _) => {}
+        (other, _) => return Err(format!("the first change after the restart gave {other:?}")),
+    }
+    if read_all(file, 2)? != b"v1" {
+        return Err(String::from("the change refused after the restart landed"));
+    }
+    println!("filecheck: its first change after fs restarted was told its action is gone");
     mark(home, "restart.ok")?;
     Ok(())
 }

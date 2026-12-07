@@ -50,15 +50,27 @@ pub const SHELL_DESK_BUILD: &str = "shell caps=serve+call+policy+stop+power+scri
 /// [`SHELL_FILES`] with a route to `pkg`, for `cc build`'s `local-next`, `local`
 /// and its undo (P4 task 13): planned when `pkg` is, after it.
 pub const SHELL_BUILD: &str = "shell caps=serve+call+policy+stop+power+script+files+state uses=llm+supervisor+cc+updated+pkg+fetch+send routes=pkg+fetch+send netdest=proto:tcp,ports:443,hosts:any pages=4096 stack_pages=512 burst_ms=5000 agent=kai";
+/// [`SHELL_FILES`] with a route to the search service, named `index` in
+/// `routes=` (S4's `search_files`, which moves the shell's home folder's `Dir`
+/// with each query). `test=search-inject` plans it after [`INDEX`], on a
+/// plan with no `desktop` or `pkg`; the system's shell is [`SHELL_SYSTEM`].
+pub const SHELL_SEARCH: &str = "shell caps=serve+call+policy+stop+power+script+files+state uses=llm+supervisor+cc+updated+index+fetch+send routes=index+fetch+send netdest=proto:tcp,ports:443,hosts:any pages=4096 stack_pages=512 burst_ms=5000 agent=kai";
+/// The system's shell with `kai-data` ([`system::shell`]): [`SHELL_DESK_BUILD`]
+/// with a route to the search service after `pkg`'s, named `index`, for
+/// `search_files`. Planned after [`INDEX`], which `system::lines` plans with
+/// `kai-data`.
+pub const SHELL_SYSTEM: &str = "shell caps=serve+call+policy+stop+power+script+files+state uses=llm+supervisor+cc+updated+desktop+pkg+index+fetch+send routes=desktop+pkg+index+fetch+send netdest=proto:tcp,ports:443,hosts:any pages=4096 stack_pages=512 burst_ms=5000 agent=kai";
 /// Every shell line the kernel plans, for the checks that each starts with
 /// [`SHELL_ROUTES`] and names the routes after them in `routes=`.
-pub const SHELL_LINES: [&str; 6] = [
+pub const SHELL_LINES: [&str; 8] = [
     SHELL,
     SHELL_FILES,
     SHELL_DESK,
     SHELL_DESK_FILES,
     SHELL_DESK_BUILD,
     SHELL_BUILD,
+    SHELL_SEARCH,
+    SHELL_SYSTEM,
 ];
 
 /// The index of the route named `name` among a shell line's routes, where
@@ -98,10 +110,10 @@ pub const SHELL_NET: &str = "proto:tcp,ports:443,hosts:any";
 /// sessions, on wasmi, holding no authority. Planned before the shell, which
 /// calls it, and started on demand: the first `c>` entry's call starts it, so
 /// it holds no memory before then. Its pages cover `ccserve::budget`: the
-/// program, its stack, the compiler and one compile, two sessions (the user's,
+/// program, its stack, the compiler and one compile with its scratch tree, two sessions (the user's,
 /// set aside while a model's program runs: P4 task 14) and the modules they
 /// keep, and a `cc build` (P4 plan's 3,680 counted the heap alone).
-pub const CC: &str = "cc start=demand caps=serve pages=10240 stack_pages=512 burst_ms=5000";
+pub const CC: &str = "cc start=demand caps=serve pages=11008 stack_pages=512 burst_ms=5000";
 /// The `fetch` service (P5 task 12): apps' and the agent's HTTPS requests, each
 /// on the caller's own `NetDest` moved in with the call. NET so the kernel lets
 /// it receive one (it closes NET's own handle at once); room for a TLS client
@@ -119,10 +131,31 @@ pub const SEND: &str = "send program=fetch start=demand caps=serve+net pages=409
 pub const SEND_ROLE: &str = "post";
 /// The file system service (ADR 0004): the only holder of the `kai-data`
 /// partition. Planned before the shell, and only when the disk has `kai-data`.
-/// Its pages hold a 16 MiB block cache and kaifs's working state. `kai-fs 1`'s
+/// Its pages hold a 16 MiB block cache and kaifs's working state: the floor.
+/// The kernel sizes the cache from the admission budget when it starts the
+/// plan, to 16, 32 or 64 MiB, and sets `pages=` and `cache_mib=` to match
+/// (`supervise::budget::size_fs`, #1036). `kai-fs 1`'s
 /// minicbor decoder and the request paths outgrew the default 16-page stack,
 /// as filecheck's and `pkg`'s did.
 pub const FS: &str = "fs caps=serve+partition pages=8192 stack_pages=64 burst_ms=5000";
+
+/// The search service (ADR 0013 §4), run by the built-in agent `index`: the
+/// home folder (`files`), the `index` volume's root and the embedder's folder,
+/// read only (`dir=index+embedder`), and one route, to llm, which carries the
+/// `index` badge. No `netdest=` and no `state`, so it reaches neither the
+/// network nor the `memory` volume. It serves `status` and `search 1`
+/// queries, each with the caller's own `Dir` moved with it: only what that
+/// `Dir` reaches is ranked or returned (S3c).
+/// Its pages hold a keyword index, and only that in the shipped plan: mapping
+/// the 639 MB embedder needs more, which admission refuses until the line
+/// grants it, and indexing waits.
+/// 80 MiB: the program at boot (about 2.5 MiB, `test=search-files`), and
+/// searchcore's measured peak with a keyword index at its cap (#1949), about
+/// 55 MiB above that, 20 MiB of it the index held, and a margin of about
+/// 22 MiB, which covers the peaks searchcore's tests assert (`tests/peak.rs`).
+/// The system plans it with `kai-data`, after `fs` ([`system::lines`]), and
+/// the system's shell reaches it ([`SHELL_SYSTEM`]).
+pub const INDEX: &str = "index program=search caps=files+call+serve uses=llm agent=index dir=index+embedder pages=20480 stack_pages=128 burst_ms=10000";
 /// The update service (ADR 0008 §10): the only holder of the slots and the boot
 /// record. `kaituf`'s JSON and `kai-fs 1`'s CBOR decoders recurse, hence the
 /// larger stack, which counts within its pages with a 512 KiB root buffer and
@@ -186,10 +219,72 @@ pub const EDIT_BASE: &str = "edit caps=serve+publish pages=2048 burst_ms=10000";
 /// route to `desktop` for its window. The kernel gives `cap::EDIT` to the service
 /// of this name and no other, so the name is the grant of `kai:edit`, which sends
 /// the app's messages to the edit service (`EDIT_CALL`). Planned after `desktop`.
-pub const EDITOR: &str = "editor program=comphost caps=serve+component+call+edit uses=desktop pages=8192 stack_pages=512 burst_ms=20000 version=1";
+/// `fuel_call=20000000`: opening a file near the editor's 60 KiB limit takes about
+/// 7.5 million fuel in one call (the default is 5 million; `editcore` reads the
+/// file in a byte loop), with room for a longer one.
+pub const EDITOR: &str = "editor program=comphost caps=serve+component+call+edit uses=desktop pages=8192 stack_pages=512 burst_ms=20000 version=1 fuel_call=20000000";
+
+/// What starts a plan word only a test boot passes on: `test.agent=<file>`
+/// on the shell's line, `test.boot` on `pkg`'s (row P3).
+pub const TEST_WORD: &str = "test.";
+
+/// `args` as a service is started with them: its `test.` words only in a
+/// test boot. The kernel applies it at SPAWN, so a plan line alone cannot
+/// open a test path in a normal boot: the kernel's own test-boot flag must be
+/// set too.
+pub fn test_args(args: &str, test_boot: bool) -> String {
+    let mut kept = String::new();
+    for word in args
+        .split(' ')
+        .filter(|w| test_boot || !w.starts_with(TEST_WORD))
+    {
+        if !kept.is_empty() {
+            kept.push(' ');
+        }
+        kept.push_str(word);
+    }
+    kept
+}
 
 #[cfg(test)]
 mod tests {
+
+    /// The search service reaches no network and no memory: its line has no
+    /// `netdest=`, no `net` or `state` capability, and one route, to llm; its
+    /// folders are the index and the embedder's.
+    #[test]
+    fn the_search_line_holds_no_netdest_and_no_memory_route() {
+        let words: alloc::vec::Vec<&str> = INDEX.split_whitespace().collect();
+        assert_eq!(words[..2], ["index", "program=search"]);
+        assert!(
+            !INDEX.contains("netdest") && !INDEX.contains("routes="),
+            "{INDEX}"
+        );
+        let field = |key: &str| {
+            words
+                .iter()
+                .find_map(|w| w.strip_prefix(key))
+                .unwrap_or_default()
+        };
+        let caps: alloc::vec::Vec<&str> = field("caps=").split('+').collect();
+        assert_eq!(caps, ["files", "call", "serve"]);
+        assert_eq!(field("uses="), "llm");
+        assert_eq!(field("dir="), "index+embedder");
+        assert_eq!(field("agent="), "index");
+    }
+    /// Row P3: a `test.` word reaches a service only in a test boot, the rest
+    /// always, in order.
+    #[test]
+    fn test_words_reach_a_service_only_in_a_test_boot() {
+        let args = "restart=0 test.agent=agent-fixture.kaipkg routes=pkg test.boot";
+        assert_eq!(super::test_args(args, true), args);
+        assert_eq!(super::test_args(args, false), "restart=0 routes=pkg");
+        assert_eq!(super::test_args("", false), "");
+        assert_eq!(super::test_args("test.boot", false), "");
+        // Only the prefix: a word that merely holds it stays.
+        assert_eq!(super::test_args("x=test.y", false), "x=test.y");
+    }
+
     use super::*;
     use alloc::vec::Vec;
 
@@ -197,6 +292,65 @@ mod tests {
         line.split_whitespace()
             .find_map(|w| w.strip_prefix("uses="))
             .map_or_else(Vec::new, |u| u.split('+').collect())
+    }
+
+    /// `cap::POLICY` is the person's: the scheduler's controls need it, and
+    /// `fs` gives its holder the person's share of the space reserve
+    /// (`PART_PEER_CAPS`). Every line the system and its apps plan, test lines
+    /// included, carries it only if it is the shell's (named and running
+    /// `shell`); `supervise` refuses it on any other line, a package's too.
+    #[test]
+    fn only_the_shells_line_carries_policy() {
+        use alloc::string::String;
+        let mut lines: Vec<String> = Vec::new();
+        for files in [false, true] {
+            lines.extend(super::system::plan("llm", files).lines().map(String::from));
+            lines.extend(super::system::lines(files).into_iter().map(String::from));
+        }
+        lines.extend(SHELL_LINES.map(String::from));
+        lines.extend(super::system::APPS.map(String::from));
+        lines.extend(
+            [
+                CC,
+                FETCH,
+                SEND,
+                FS,
+                UPDATED,
+                FILES_WINDOW,
+                MONITOR_WINDOW,
+                MODELS_WINDOW,
+                NOTES_TEST,
+                NOTES_EDIT_TEST,
+                EDIT_BASE,
+                EDITOR,
+                super::system::DESKTOP,
+                super::system::DESKTOP_PKG,
+                super::system::PKG,
+                super::system::NOTES_SAVED,
+                super::system::EDITOR_APP,
+                super::system::MODELS_APP,
+            ]
+            .map(String::from),
+        );
+        lines.push(notes("2", Some("1")));
+        let mut shells = 0;
+        for line in &lines {
+            let mut words = line.split_whitespace();
+            let name = words.next().unwrap_or_default();
+            let program = line
+                .split_whitespace()
+                .find_map(|w| w.strip_prefix("program="))
+                .unwrap_or(name);
+            let policy = line
+                .split_whitespace()
+                .filter_map(|w| w.strip_prefix("caps="))
+                .flat_map(|caps| caps.split('+'))
+                .any(|cap| cap == "policy");
+            let shell = name == "shell" && program == "shell";
+            assert_eq!(policy, shell, "{line}");
+            shells += usize::from(shell);
+        }
+        assert!(shells >= SHELL_LINES.len(), "the walk missed shell lines");
     }
 
     /// The routes after the prefix are checked by name in `supervise`
@@ -263,6 +417,24 @@ mod tests {
         );
         assert_eq!(named_route("desktop+pkg", "desktop"), Some(4));
         assert_eq!(named_route("desktop+pkg", "pkg"), Some(5));
+    }
+
+    /// The system's shell is [`SHELL_DESK_BUILD`] with one route more, to
+    /// `index` after `pkg`'s, word for word.
+    #[test]
+    fn the_system_shell_is_the_build_shell_with_a_route_to_index() {
+        assert_eq!(
+            SHELL_SYSTEM,
+            SHELL_DESK_BUILD
+                .replacen("+pkg+fetch+send ", "+pkg+index+fetch+send ", 1)
+                .replacen(
+                    "routes=desktop+pkg+fetch+send ",
+                    "routes=desktop+pkg+index+fetch+send ",
+                    1
+                )
+                .as_str()
+        );
+        assert_eq!(named_route("desktop+pkg+index", "index"), Some(6));
     }
 
     #[test]

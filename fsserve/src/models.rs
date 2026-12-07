@@ -12,17 +12,32 @@
 //! - `fs` hashes the bytes as they come. A blob is kept only if their SHA-256
 //!   is the one its name gives, `<64 hex>.gguf`, and their FNV-1a64 is kept in
 //!   [`FNV_ATTR`]: nothing the caller says about the bytes is taken on trust.
+//! - A name `embedder/<64 hex>.gguf` is the same, in the root's `embedder`
+//!   folder (`dir=embedder`, [`MODELS_EMBEDDER`]), made by the action if it is
+//!   missing: `search`'s embedding model is never one of the root's blobs, so
+//!   no list of models, hint or removal sees it.
 //! - [`Request::ModelHint`] writes the hint, in `kai-data`'s first block, which
 //!   kaifs leaves outside the filesystem, for a sealed blob of the store only.
+//! - [`Request::SealedRemove`] removes a blob outside any action, with the
+//!   store's undo snapshots that hold it, in one commit, and a GC pass starts
+//!   to free its blocks (reusable two commits after it ends). The blob the
+//!   hint names, the model the next boot maps, is refused: `fs` alone reads
+//!   the hint, so it alone can tell.
 
+use crate::embedder::EMBEDDER;
 use crate::{Call, Server, Target, error};
-use fsproto::{Error, MAX_DATA, Reply};
+use fsproto::{Error, MAX_DATA, MAX_SHM_DATA, Reply};
 use kabi::fs::{MODELS, MODELS_ROOT};
 use kabi::handle::Rights;
 use kabi::model::Fnv1a;
 use kabi::modelhint::{FNV_ATTR, Hint};
 use kaifs::{BLOCK, BlockDev, ROOT, SealedWriter};
 use sha2::{Digest, Sha256};
+
+/// A `SealedBegin` name that starts with this is a file of `/embedder`
+/// (`embedder/<64 hex>.gguf`): the model `search` maps, held apart from the
+/// models the root's blobs are.
+const EMBEDDER_PREFIX: &str = "embedder/";
 
 /// A blob being written in the open action.
 pub(crate) struct Sealing {
@@ -51,6 +66,23 @@ pub fn blob_sha(name: &str) -> Option<[u8; 32]> {
     Some(sha)
 }
 
+/// What `fs` does with the caller's `Shm`: its size, and a copy of its first
+/// bytes. `[u8]` is the real one; a test's can count reads or change after one.
+pub(crate) trait ShmBytes {
+    fn size(&self) -> usize;
+    /// The first `len` bytes (`len <= size()`), copied out.
+    fn copy_out(&mut self, len: usize) -> alloc::vec::Vec<u8>;
+}
+
+impl ShmBytes for [u8] {
+    fn size(&self) -> usize {
+        self.len()
+    }
+    fn copy_out(&mut self, len: usize) -> alloc::vec::Vec<u8> {
+        self[..len].to_vec()
+    }
+}
+
 impl<D: BlockDev> Server<D> {
     /// Refuses a call not on the model store's `Dir` with WRITE.
     fn models_only(&self, call: &Call, target: &Target) -> Result<(), Error> {
@@ -73,10 +105,21 @@ impl<D: BlockDev> Server<D> {
         if self.sealing.is_some() {
             return Err(Error::Busy);
         }
-        let named = blob_sha(name).ok_or(Error::Invalid)?;
+        // `<64 hex>.gguf` in the root, or `embedder/<64 hex>.gguf` in
+        // `/embedder`, which the action makes if it is not there.
+        let (embedder, file) = match name.strip_prefix(EMBEDDER_PREFIX) {
+            Some(file) => (true, file),
+            None => (false, name),
+        };
+        let named = blob_sha(file).ok_or(Error::Invalid)?;
         let fs = self.fs();
         fs.set_volume(MODELS.into()).map_err(error)?;
-        let writer = fs.begin_sealed(ROOT, name, len).map_err(error)?;
+        let dir = match (embedder, fs.lookup(ROOT, EMBEDDER).map_err(error)?) {
+            (false, _) => ROOT,
+            (true, Some(entry)) => entry.ino,
+            (true, None) => fs.mkdir(ROOT, EMBEDDER).map_err(error)?,
+        };
+        let writer = fs.begin_sealed(dir, file, len).map_err(error)?;
         self.sealing = Some(Sealing {
             writer,
             named,
@@ -97,6 +140,37 @@ impl<D: BlockDev> Server<D> {
         if data.len() > MAX_DATA {
             return Err(Error::Invalid);
         }
+        self.push(data)
+    }
+
+    /// [`Request::SealedPushShm`]: the next `len` bytes from the start of
+    /// `shm`, copied out once first. The client can write its `Shm` while
+    /// `fs` reads it, and the bytes hashed must be the bytes kept.
+    pub(crate) fn sealed_push_shm<S: ShmBytes + ?Sized>(
+        &mut self,
+        call: &Call,
+        target: &Target,
+        len: u32,
+        shm: Option<&mut S>,
+    ) -> Result<Reply, Error> {
+        self.models_only(call, target)?;
+        self.owned(call.caller)?;
+        let shm = shm.ok_or(Error::Invalid)?;
+        let len = len as usize;
+        if len > MAX_SHM_DATA || len > shm.size() {
+            return Err(Error::Invalid);
+        }
+        // The one copy: `push` takes the bytes by slice and never sees `shm`
+        // again, so the bytes hashed are the bytes kept. Reading `shm` a second
+        // time (to hash, say, then to write) would let the client change them
+        // between. `sealed_shm_tests` pins it with an `Shm` that changes after
+        // its first read.
+        let data = shm.copy_out(len);
+        self.push(&data)
+    }
+
+    /// Pushes `data`, which `fs` alone holds, into the open blob and its hashes.
+    fn push(&mut self, data: &[u8]) -> Result<Reply, Error> {
         let mut sealing = self.sealing.take().ok_or(Error::Invalid)?;
         let fs = self.fs();
         let pushed = fs
@@ -131,10 +205,72 @@ impl<D: BlockDev> Server<D> {
         }
     }
 
+    /// Removes sealed blob `name` (see the module doc).
+    pub(crate) fn sealed_remove(
+        &mut self,
+        call: &Call,
+        target: &Target,
+        name: &str,
+    ) -> Result<Reply, Error> {
+        self.models_only(call, target)?;
+        match self.owner {
+            Some(owner) if owner == call.caller => return Err(Error::Invalid),
+            Some(_) => return Err(Error::Busy),
+            None => {}
+        }
+        let (embedder, file) = match name.strip_prefix(EMBEDDER_PREFIX) {
+            Some(file) => (true, file),
+            None => (false, name),
+        };
+        let named = blob_sha(file).ok_or(Error::Invalid)?;
+        let fs = self.fs();
+        fs.set_volume(MODELS.into()).map_err(error)?;
+        // An embedder is in `/embedder`, which the removal leaves in place;
+        // with no such folder there is nothing to remove.
+        let dir = match (embedder, fs.lookup(ROOT, EMBEDDER).map_err(error)?) {
+            (false, _) => ROOT,
+            (true, Some(entry)) => entry.ino,
+            (true, None) => return Err(Error::NotFound),
+        };
+        let entry = fs
+            .lookup(dir, file)
+            .map_err(error)?
+            .ok_or(Error::NotFound)?;
+        if !fs.is_sealed(entry.ino).map_err(error)? {
+            return Err(Error::Invalid);
+        }
+        // The hint names root blobs only: an embedder is never one.
+        if !embedder && self.hint_names(&named)? {
+            return Err(Error::Permission);
+        }
+        // A failure here is dropped whole by `answer`: a change outside an
+        // action leaves nothing half done.
+        let fs = self.fs();
+        fs.remove(dir, file).map_err(error)?;
+        fs.drop_undo_holding(MODELS.into(), entry.ino)
+            .map_err(error)?;
+        // Committed here, not by `answer`, so the GC pass can start after it.
+        self.commit()?;
+        // The blocks are free at the end of a pass begun after that commit. One
+        // already running began before it and still reaches them, and one may
+        // not start now: then idle starts the next one (H5-7).
+        let fs = self.fs();
+        let started = !fs.gc_running() && fs.gc_start().is_ok();
+        self.gc_again = !started;
+        Ok(Reply::Done)
+    }
+
+    /// Whether `kai-modelhint 1` names the blob with SHA-256 `sha256`.
+    fn hint_names(&mut self, sha256: &[u8; 32]) -> Result<bool, Error> {
+        let mut block = [0u8; BLOCK];
+        self.fs.io.dev.read(0, &mut block).map_err(|_| Error::Io)?;
+        Ok(Hint::decode(&block).is_some_and(|hint| hint.sha256 == *sha256))
+    }
+
     /// A blob that failed after its writer was taken aborts the whole action,
     /// so a later Commit cannot keep the half-written file it leaves.
     fn failed(&mut self, e: Error) -> Error {
-        self.drop_changes();
+        self.drop_changes(&e);
         e
     }
 

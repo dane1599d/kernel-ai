@@ -4,8 +4,12 @@
 //! or an error; it never panics, never reads past what memory returned, and
 //! allocates no more than a small multiple of the tables.
 
+#[path = "hostile/harness.rs"]
+mod harness;
 #[path = "../../testkit/hostile.rs"]
 mod hostile;
+#[path = "hostile/ivrs.rs"]
+mod ivrs_harness;
 
 use acpitables::{Error, MAX_TABLE_LEN, PhysMem, Platform, parse};
 use hostile::XorShift;
@@ -175,14 +179,15 @@ fn the_sample_parses() {
 #[test]
 fn every_prefix_of_memory() {
     let mem = machine(&tables());
-    let ends = [madt().len(), hpet().len(), mcfg().len()];
+    let ends = [madt().len(), hpet().len()];
     hostile::truncations(&mem, |cut, prefix| {
         let result = check(&flat(prefix.to_vec()));
-        // The MADT must be whole; a table whose signature is cut off is skipped,
-        // and one cut after its signature is unreadable.
+        // The MADT must be whole; an HPET whose signature is cut off is skipped,
+        // and one cut after its signature is unreadable. An MCFG cut anywhere is
+        // left out, as if absent.
         let whole = |i: usize| cut >= TABLES_AT[i] + ends[i];
         let skipped = |i: usize| cut < TABLES_AT[i] + 4;
-        let expected = whole(0) && (1..3).all(|i| whole(i) || skipped(i));
+        let expected = whole(0) && (whole(1) || skipped(1));
         assert_eq!(result.is_ok(), expected, "cut at {cut}: {result:?}");
     });
 }
@@ -356,4 +361,197 @@ fn mutated_fadts_with_good_checksums() {
         }
     }
     assert!(parsed > 1000, "{parsed} of 4000 parsed");
+}
+
+/// Bug hunt 3 H3-4: a damaged FADT or MCFG is left out, as if absent, and the
+/// other tables are kept. A damaged MADT or HPET still stops the parse.
+#[test]
+fn a_damaged_fadt_or_mcfg_is_left_out() {
+    let bad = Error::BadChecksum("system description table");
+    // Bodies changed after their checksums were set: the FADT, then the MCFG.
+    let mut mem = with_fadt(fadt());
+    mem[TABLES_AT[3] + 40] ^= 0xFF;
+    let platform = check(&flat(mem)).unwrap();
+    assert_eq!(platform.cpus, [0, 1]);
+    assert_eq!(platform.hpet, Some(0xFED0_0000));
+    assert_eq!(platform.ecam.len(), 2);
+    assert_eq!((platform.reset, platform.no_8042), (None, false));
+    assert_eq!(platform.ignored, [("FACP", bad)]);
+    let mut mem = machine(&tables());
+    mem[TABLES_AT[2] + 50] ^= 0xFF;
+    let platform = check(&flat(mem)).unwrap();
+    assert_eq!(platform.cpus, [0, 1]);
+    assert_eq!(platform.hpet, Some(0xFED0_0000));
+    assert!(platform.ecam.is_empty());
+    assert_eq!(platform.ignored, [("MCFG", bad)]);
+    // An MCFG longer than the limit, and a FADT shorter than a header.
+    let mut long_mcfg = mcfg();
+    long_mcfg[4..8].copy_from_slice(&(MAX_TABLE_LEN as u32 + 1).to_le_bytes());
+    let mut short_fadt = fadt();
+    short_fadt[4..8].copy_from_slice(&20u32.to_le_bytes());
+    let damaged = [madt(), hpet(), long_mcfg, short_fadt];
+    let platform = check(&flat(machine(&damaged))).unwrap();
+    let short = Error::BadChecksum("table length");
+    let ignored = [("MCFG", Error::TableTooLong), ("FACP", short)];
+    assert_eq!(platform.ignored, ignored);
+    for which in [0, 1] {
+        let mut mem = machine(&tables());
+        mem[TABLES_AT[which] + 40] ^= 0xFF;
+        assert_eq!(check(&flat(mem)), Err(bad), "table {which}");
+    }
+}
+
+// G34: the fuzz target's body (`harness.rs`), firmware memory as one window
+// at a fixed RSDP that refuses and counts every read outside it.
+
+/// The sample machine moved into the window: every address in it shifted by
+/// [`harness::BASE`], checksums fixed again.
+fn windowed(mem: &[u8]) -> Vec<u8> {
+    let mut mem = mem.to_vec();
+    let base = harness::BASE;
+    let shift = |mem: &mut Vec<u8>, at: usize, width: usize| {
+        let mut word = [0u8; 8];
+        word[..width].copy_from_slice(&mem[at..at + width]);
+        let moved = (u64::from_le_bytes(word) + base).to_le_bytes();
+        mem[at..at + width].copy_from_slice(&moved[..width]);
+    };
+    shift(&mut mem, 16, 4);
+    shift(&mut mem, 24, 8);
+    harness::fix(&mut mem[..20], 8);
+    harness::fix(&mut mem[..36], 32);
+    let len = u32::from_le_bytes(mem[XSDT_AT + 4..XSDT_AT + 8].try_into().unwrap()) as usize;
+    for at in (XSDT_AT + SDT_HEADER_LEN..XSDT_AT + len).step_by(8) {
+        shift(&mut mem, at, 8);
+    }
+    harness::fix(&mut mem[XSDT_AT..XSDT_AT + len], 9);
+    mem
+}
+
+#[test]
+fn the_windowed_sample_parses_with_no_read_refused() {
+    let mem = windowed(&with_fadt(fadt()));
+    let window = harness::Window::new(&mem);
+    let platform = parse(&window, harness::BASE).unwrap();
+    assert_eq!(platform.cpus, [0, 1]);
+    assert!(platform.reset.is_some());
+    assert_eq!(window.refused.get(), 0);
+    harness::acpi_tables(&mem);
+    // Unshifted, every table pointer lands below the window and is refused:
+    // no MADT, and nothing read outside.
+    let raw = with_fadt(fadt());
+    let window = harness::Window::new(&raw);
+    assert!(parse(&window, harness::BASE).is_err());
+}
+
+#[test]
+fn random_windows_never_read_outside() {
+    let mut rng = XorShift::new(0xac91);
+    for _ in 0..3_000 {
+        let len = rng.below(512);
+        let bytes: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+        harness::acpi_tables(&bytes);
+    }
+}
+
+#[test]
+fn mutated_windows_never_read_outside() {
+    let mem = windowed(&with_fadt(fadt()));
+    // The RSDP and the root table, then each table's header and start.
+    let mut ranges = vec![0..36, XSDT_AT..XSDT_AT + 68];
+    ranges.extend(TABLES_AT.iter().map(|&at| at..at + 48));
+    for (i, range) in ranges.into_iter().enumerate() {
+        hostile::fuzz(&mem[range.clone()], 0xac00 + i as u64, 500, |part| {
+            let mut whole = mem.clone();
+            let n = part.len().min(range.len());
+            whole[range.start..range.start + n].copy_from_slice(&part[..n]);
+            harness::acpi_tables(&whole);
+        });
+        hostile::sweep_fields(&mem, range, |_, mutated| harness::acpi_tables(mutated));
+    }
+}
+
+#[test]
+fn pointers_past_the_window_are_refused_and_counted() {
+    let mem = windowed(&with_fadt(fadt()));
+    for address in [
+        0,
+        harness::BASE - 1,
+        harness::BASE + MEM_LEN as u64 - 3,
+        u64::MAX - 1,
+    ] {
+        let mut mem = mem.clone();
+        // The HPET's pointer, the second in the root table.
+        let at = XSDT_AT + SDT_HEADER_LEN + 8;
+        mem[at..at + 8].copy_from_slice(&address.to_le_bytes());
+        harness::fix(&mut mem[XSDT_AT..XSDT_AT + SDT_HEADER_LEN + 32], 9);
+        let window = harness::Window::new(&mem);
+        let platform = parse(&window, harness::BASE).expect("an unreadable pointer is skipped");
+        assert_eq!(platform.hpet, None, "{address:#x}");
+        assert_eq!(window.refused.get(), 1, "{address:#x}");
+    }
+}
+
+#[test]
+fn refixed_tables_let_mutations_reach_the_readers() {
+    let mem = windowed(&with_fadt(fadt()));
+    let mut rng = XorShift::new(0xac5e);
+    let (mut parsed, mut fadt_read) = (0, 0);
+    for _ in 0..2_000 {
+        let mut whole = mem.clone();
+        // A mutation inside one listed table's body, past its header.
+        let at = TABLES_AT[rng.below(4)] + SDT_HEADER_LEN + rng.below(40);
+        whole[at] = rng.next() as u8;
+        // Its checksum is now wrong, as a fuzzer's mutation leaves it; the
+        // harness's re-fix mends the root and every listed table.
+        harness::refix_tables(&mut whole);
+        let platform = harness::check(&whole);
+        parsed += usize::from(platform.is_some());
+        fadt_read += usize::from(platform.is_some_and(|p| p.ignored.is_empty()));
+    }
+    assert_eq!(parsed, 2_000, "every re-fixed mutation parses");
+    assert!(fadt_read > 1_900, "{fadt_read} with no table left out");
+}
+
+/// Writes the `acpi_tables` and `ivrs_tables` targets' seeds, one file each,
+/// to `$FUZZ_SEED_DIR/<target>/`: the sample machine as a window, and QEMU's
+/// own IVRS tables.
+#[test]
+#[ignore = "writes the fuzz corpus; run by the fuzz workflow"]
+fn write_fuzz_seeds() {
+    let dir = std::env::var("FUZZ_SEED_DIR").expect("FUZZ_SEED_DIR names the corpus folder");
+    let write = |target: &str, seeds: &[(&str, &[u8])]| {
+        let folder = std::path::Path::new(&dir).join(target);
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, bytes) in seeds {
+            std::fs::write(folder.join(name), bytes).unwrap();
+        }
+    };
+    write("acpi_tables", &[("machine", &windowed(&with_fadt(fadt())))]);
+    write(
+        "ivrs_tables",
+        &[
+            ("q35", &include_bytes!("fixtures/ivrs/q35.bin")[..]),
+            (
+                "q35-devices",
+                &include_bytes!("fixtures/ivrs/q35-devices.bin")[..],
+            ),
+            (
+                "q35-xtsup",
+                &include_bytes!("fixtures/ivrs/q35-xtsup.bin")[..],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn the_fuzz_targets_body_reads_the_machine_and_the_captured_tables() {
+    harness::acpi_tables(&windowed(&with_fadt(fadt())));
+    for table in [
+        &include_bytes!("fixtures/ivrs/q35.bin")[..],
+        &include_bytes!("fixtures/ivrs/q35-devices.bin")[..],
+        &include_bytes!("fixtures/ivrs/q35-xtsup.bin")[..],
+    ] {
+        ivrs_harness::ivrs_tables(table);
+        harness::acpi_tables(table);
+    }
 }

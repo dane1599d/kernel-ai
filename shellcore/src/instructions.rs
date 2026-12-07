@@ -59,10 +59,14 @@ impl Shell {
     }
 
     /// The answer to a standing instruction's card: an Allow whose ONCE checks
-    /// makes it.
+    /// makes it. A rule node the answer carried that no instruction keeps, as
+    /// when its ONCE fails or the store refuses it, is revoked, so it holds no
+    /// kernel rule slot until a reboot (#1344's review).
     pub(crate) fn answer_instruction(&mut self, pending: Pending, text: &str) -> Reply {
         let id = pending.id;
+        let carried = read_answer(text.trim()).and_then(|(_, granted)| granted.rule);
         let Some(draft) = pending.standing.clone() else {
+            self.revoke_unkept(carried);
             return Reply::err("nothing to confirm");
         };
         let allowed = match (read_answer(text.trim()), &pending.menu) {
@@ -81,12 +85,26 @@ impl Shell {
             _ => Err(String::new()),
         };
         if let Err(why) = allowed {
+            self.revoke_unkept(carried);
             self.record(id, &pending.request, &pending.checked.script, "declined");
             let why = match why.is_empty() {
                 true => why,
                 false => format!(": {why}"),
             };
             return Reply::ok(format!("No standing instruction made{why}"));
+        }
+        // Refused before the events settle, so the Allow's node never covers
+        // a waiting firing of another instruction (#1595's review).
+        let checked = self.standing.check(
+            Origin::Line,
+            &draft.on,
+            &draft.action,
+            &draft.target,
+            draft.until.as_ref(),
+        );
+        if let Err(refused) = checked {
+            self.revoke_unkept(carried);
+            return Reply::err(refusal(&refused));
         }
         self.settle_events();
         let made = self.standing.create(
@@ -98,7 +116,10 @@ impl Shell {
         );
         let rule = match made {
             Ok(rule) => rule,
-            Err(refused) => return Reply::err(refusal(&refused)),
+            Err(refused) => {
+                self.revoke_unkept(carried);
+                return Reply::err(refusal(&refused));
+            }
         };
         if let Ok(Some(grant)) = allowed {
             self.standing.set_grant(rule, grant);
@@ -456,7 +477,8 @@ impl Shell {
     /// The instructions `/system/state/standing` holds; a store refused whole
     /// is set aside, and the shell starts with none.
     pub(crate) fn with_saved_standing(mut self) -> Self {
-        let Some(text) = self.host.standing_read() else {
+        let read = self.host.standing_read();
+        let Some(text) = self.read_at_start(crate::STANDING, read) else {
             return self;
         };
         match Standing::parse(&text) {
@@ -474,7 +496,10 @@ impl Shell {
     }
 
     fn save_standing(&self) {
-        if let Err(why) = self.host.standing_write(&self.standing.text()) {
+        let written = self
+            .not_unread(crate::STANDING)
+            .and_then(|()| self.host.standing_write(&self.standing.text()));
+        if let Err(why) = written {
             self.host.audit(&format!(
                 "the standing instructions were not written: {why}"
             ));

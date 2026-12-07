@@ -236,6 +236,20 @@ fn every_read_is_an_exact_line_and_nothing_else_is_a_read() {
     for read in ["grants notes", "grants files-window", "grants app2"] {
         assert_eq!(classify(read), Ok(Kind::Read), "{read}");
     }
+    // A later page of a long list.
+    for read in ["net 40", "rules 0", "net 999999999"] {
+        assert_eq!(classify(read), Ok(Kind::Read), "{read}");
+    }
+    for not in [
+        "net ",
+        "net x",
+        "net -1",
+        "rules 1 2",
+        "net 1234567890",
+        "rules  3",
+    ] {
+        assert!(classify(not).is_err(), "{not}");
+    }
     let not_reads = [
         "grants ",
         "grants  notes",
@@ -292,6 +306,11 @@ fn every_change_takes_its_own_arguments_and_nothing_looser() {
         "restart-window 1380 60",
         "restart-window off",
         "net-revoke 4",
+        "memory-edit 3 I use imperial units",
+        "memory-forget 3",
+        "memory-forget-all",
+        "memory-proposals on",
+        "memory-proposals off",
     ];
     for text in changes {
         assert_eq!(classify(text), Ok(Kind::Change), "{text}");
@@ -407,8 +426,11 @@ fn too_many_requests_before_comphost_takes_them_is_a_fault() {
     let fault = app.health().expect_err("one more traps");
     assert!(fault.detail.contains("waiting"), "{}", fault.detail);
     assert_eq!(app.take_settings().len(), MAX_QUEUED);
-    // The start's reads leave room for more.
-    assert!(READS.len() * 2 <= MAX_QUEUED);
+    // The start's reads leave room for more. `file memory` is not one of
+    // them: Settings asks it after the memories' answer (the window's
+    // `tests/guest.rs` counts what it asks at start).
+    let at_start = READS.iter().filter(|r| **r != "file memory").count();
+    assert!(at_start * 2 <= MAX_QUEUED);
 }
 
 #[test]
@@ -478,6 +500,49 @@ fn net_lists_the_grants_and_net_revoke_takes_a_grant_number() {
         "net-revoke 1 2",
         "net-revoke 1234567890",
         "net weather",
+    ] {
+        assert!(classify(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn memories_list_and_the_memory_rows_take_a_number_and_words() {
+    assert_eq!(classify("memories"), Ok(Kind::Read));
+    assert_eq!(classify("memories 64"), Ok(Kind::Read));
+    for good in [
+        "memory-forget 9999999999999999999",
+        "memory-edit 1 x",
+        "memory-edit 1 my sister is Ana, not Anna",
+    ] {
+        assert_eq!(classify(good), Ok(Kind::Change), "{good:?}");
+    }
+    let long = alloc::format!("memory-edit 1 {}", "x".repeat(65));
+    for bad in [
+        "memory-forget",
+        "memory-forget ",
+        "memory-forget #1",
+        "memory-forget -1",
+        "memory-forget 1 2",
+        "memory-forget 18446744073709551616",
+        "memory-edit 1",
+        "memory-edit 1 ",
+        "memory-edit one x",
+        "memory-edit 1  x",
+        "memory-edit 1 x ",
+        "memory-edit 1 Zo\u{eb}",
+        "memory-edit 1 say \"hi\"",
+        "memory-edit 1 a\\b",
+        long.as_str(),
+        "memory-forget-all ",
+        "memory-forget-all 1",
+        "memory-proposals",
+        "memory-proposals ",
+        "memory-proposals maybe",
+        "memory-proposals on ",
+        "memory-proposals ON",
+        "memory-proposals off notes",
+        "file memory ",
+        "memories everything",
     ] {
         assert!(classify(bad).is_err(), "{bad:?}");
     }

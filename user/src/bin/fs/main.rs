@@ -21,7 +21,7 @@ use kabi::part::stub;
 use kabi::{Error, MAX_MESSAGE};
 use user::{println, sys};
 
-/// The `Partition` handle, for [`alive`].
+/// The `Partition` handle, for [`alive`], [`name_of`] and [`caps_of`].
 static PARTITION: AtomicU32 = AtomicU32::new(0);
 
 /// Whether a caller still runs: only a definite NotFound counts as dead.
@@ -38,14 +38,33 @@ fn name_of(pid: u64, out: &mut [u8; kabi::MAX_NAME]) -> Option<usize> {
     sys::part_peer_name(part, pid, out).ok()
 }
 
+/// A caller's plan capability bits, from the kernel's table (PART_PEER_CAPS):
+/// `fs` gives the holder of `cap::POLICY`, the shell alone, the person's
+/// quarter of the space reserve (`Server::set_caps_of`). Any error, a pid gone
+/// or a kernel without the call, counts as no caps.
+fn caps_of(pid: u64) -> Option<u64> {
+    let part = Handle(PARTITION.load(Ordering::Relaxed));
+    sys::part_peer_caps(part, pid).ok()
+}
+
 user::entry!(main);
 
 /// How long a receive waits before a slice of the GC.
 const IDLE_MS: u64 = 100;
-/// The block cache in front of the disk: 16 MiB of 4 KiB blocks for now, under
-/// the memory the kernel sets aside for services beside the model; the plan's
-/// 64 MiB ([`kaifs::cache::DEFAULT_BLOCKS`]) waits for that budget to grow.
-const CACHE_BLOCKS: usize = 4096;
+/// The block cache in front of the disk, in MiB, when the plan line names none:
+/// the kernel names one from the admission budget (`cache_mib=`, #1036).
+const CACHE_MIB: usize = 16;
+/// The largest cache fs takes: ADR 0004's ([`kaifs::cache::DEFAULT_BLOCKS`]).
+const MAX_CACHE_MIB: usize = 64;
+
+/// The cache's size in MiB from fs's `cache_mib=` word, within 16 to 64.
+fn cache_mib(args: &str) -> usize {
+    args.split_whitespace()
+        .find_map(|word| word.strip_prefix("cache_mib="))
+        .and_then(|mib| mib.parse().ok())
+        .unwrap_or(CACHE_MIB)
+        .clamp(CACHE_MIB, MAX_CACHE_MIB)
+}
 /// The kernel's S04-2 file, in `system`.
 const BENCH_FILE: &str = "s04-2";
 
@@ -66,7 +85,8 @@ fn main() -> i32 {
     uuid[8..].copy_from_slice(&info.sectors.to_le_bytes());
     // kaifs, its block cache, then runs of up to 128 KiB a PART_* call.
     let runs = fsserve::batch::Batched::new(dev::PartDev::new(part, &info));
-    let disk = kaifs::cache::Cached::new(runs, CACHE_BLOCKS);
+    let cache_mib = cache_mib(&user::args());
+    let disk = kaifs::cache::Cached::new(runs, (cache_mib << 20) / kaifs::BLOCK);
     let mut server = match Server::start(disk, uuid) {
         Ok((server, started)) => {
             let how = match started {
@@ -74,7 +94,7 @@ fn main() -> i32 {
                 Started::Mounted { generation } => alloc::format!("generation {generation}"),
             };
             println!(
-                "fs: up; kai-data has {} sectors ({} MiB), {how}",
+                "fs: up; kai-data has {} sectors ({} MiB), {how}; a {cache_mib} MiB block cache",
                 info.sectors,
                 info.sectors / 2048
             );
@@ -88,6 +108,18 @@ fn main() -> i32 {
     PARTITION.store(part.0, Ordering::Relaxed);
     server.set_alive(alive);
     server.set_name_of(name_of);
+    server.set_caps_of(caps_of);
+    // A caller that ran before this fs may think an action the last one had
+    // open is still open: its first change is told it is gone (H3-11).
+    if let Ok(pid) = sys::part_self(part) {
+        server.set_own_pid(pid);
+    }
+    // Retention counts real time when the firmware gave a date; without one,
+    // kaifs's clock counts only the time `fs` has run.
+    if let Ok(seconds) = sys::clock_now() {
+        let wall = seconds.saturating_mul(1_000_000_000);
+        server.set_wall_clock(wall.saturating_sub(sys::time_ns()));
+    }
     fill_model(&mut server, part);
     let mut bench = Bench::default();
     let mut request = alloc::vec![0u8; MAX_MESSAGE];
@@ -103,23 +135,36 @@ fn main() -> i32 {
         };
         let moved = &from.handles[..(from.handle_count as usize).min(from.handles.len())];
         let request = &request[..len];
-        // A bulk request's one `Shm`, mapped for it; any other handle a
-        // request carried is dropped, and the `Shm` too once answered.
+        // A bulk request's one `Shm`, mapped for it; or a Rename's one `Dir`
+        // of this server's, read by its badge (ENDPOINT_BADGE). Every handle
+        // a request carried is dropped once it is answered.
         let mut mapped = match moved {
             [raw] if from.badge != 0 => shm::Mapped::of(request, Handle(*raw)),
             _ => None,
         };
+        // A handle that cannot be a destination is the Rename's error, never
+        // a rename within its own folder.
+        let into = match moved {
+            [] => None,
+            [_] if mapped.is_some() => None,
+            [raw] => Some(sys::endpoint_badge(Handle(*raw)).map_err(|e| match e {
+                Error::Permission => fsproto::Error::Permission,
+                _ => fsproto::Error::Invalid,
+            })),
+            _ => Some(Err(fsproto::Error::Invalid)),
+        };
         let answer = (from.badge != 0).then(|| {
-            server.call_shm(
-                &Call {
-                    caller: from.caller_pid,
-                    badge: from.badge,
-                    rights: Rights::from_bits_truncate(from.rights),
-                    request,
-                    now: sys::time_ns(),
-                },
-                mapped.as_mut().map(shm::Mapped::bytes),
-            )
+            let call = Call {
+                caller: from.caller_pid,
+                badge: from.badge,
+                rights: Rights::from_bits_truncate(from.rights),
+                request,
+                now: sys::time_ns(),
+            };
+            match into {
+                Some(into) => server.call_into(&call, into),
+                None => server.call_shm(&call, mapped.as_mut().map(shm::Mapped::bytes)),
+            }
         });
         drop(mapped);
         for &raw in moved {
@@ -142,7 +187,14 @@ fn main() -> i32 {
         });
         match minted {
             None => {
-                let _ = sys::reply_h(&answer.reply, &[]);
+                // No reply is built past one message (H3-7); one that were
+                // would reach its caller as if fs never answered.
+                if let Err(Error::TooBig) = sys::reply_h(&answer.reply, &[]) {
+                    println!(
+                        "fs: a {}-byte reply was too big to send",
+                        answer.reply.len()
+                    );
+                }
             }
             Some(Ok(handle)) => {
                 // A reply that fails left the handle here: close it.

@@ -73,6 +73,21 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         ],
         ..case("ui-window", "test=ui-window")
     },
+    // Lane G: the wheel over an app's list scrolls it. `desktop` posts the wheel
+    // to Notes' ring, and Notes' next picture (a list scrolls only if it
+    // overflows, and an unchanged window sends none) is logged after it, with
+    // how many rows of the list's band moved: a redraw that moved nothing (a
+    // hover, a caret) logs no `scrolled` line and fails the case.
+    TestCase {
+        expect: &[
+            "desk-wheel-app: Notes holds 30 notes",
+            "desktop: the wheel went to window 1",
+            "desktop: window 1 drew after the wheel",
+            "desktop: window 1 scrolled ",
+            "desk-wheel-app: the wheel was turned over Notes' list",
+        ],
+        ..case("desk-wheel-app", "test=desk-wheel-app")
+    },
     // P3 task 12b: an unused app naps, and a click wakes it with its state.
     TestCase {
         expect: &[
@@ -127,15 +142,18 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         ..case("desk-standing-undo", "test=desk-standing-undo")
     },
     // P3's exit case: S05-1's budgets on the real `desktop` at 1920x1080, a gate
-    // under KVM, best of two (a scene with a miss is measured once more, and a
-    // figure over budget in both runs fails it), unless the reference work says
-    // the runner is over 3.5 times its baseline; under TCG nothing is judged.
+    // under KVM, best of three (a scene with a miss is measured again, and a
+    // figure over budget in two runs a third time; one over in all fails it),
+    // each budget scaled by how many times its baseline the reference work took
+    // (at least 1), unless that is over 3.5; under TCG nothing is judged.
     TestCase {
         gpu: true,
         memory_mib: Some(2048),
         min_timeout: Some(std::time::Duration::from_secs(1_200)),
+        forbid: DESK_PERF_FORBID,
         expect: &[
             "desk-perf: reference p50 ",
+            "desk-perf: stream p50 ",
             "desk-perf: (a) full composite at 1920x1080: ",
             "desk-perf: (b) drag render: ",
             "desk-perf: (b) drag flush: ",
@@ -146,6 +164,27 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
             "desk-perf: the figures are in",
         ],
         ..case("desk-perf", "test=desk-perf display=1920x1080")
+    },
+    // The same scenes at 2560x1440 (1.25x: the desk is composed at 2048x1152 and
+    // resampled), judged against 1.8 times S05-1's budgets (the plan's section 5).
+    TestCase {
+        gpu: true,
+        memory_mib: Some(2048),
+        min_timeout: Some(std::time::Duration::from_secs(1_200)),
+        forbid: DESK_PERF_FORBID,
+        expect: &[
+            "desk-perf: reference p50 ",
+            "desk-perf: stream p50 ",
+            "desk-perf: (a) full composite at 2560x1440: ",
+            "desk-perf: (b) drag render: ",
+            "desk-perf: (b) drag flush: ",
+            "desk-perf: (c) text page ",
+            "desk-perf: (e) key to flush: ",
+            "desk-perf: (f) drag under load, render+flush: ",
+            "desk-perf: (g) full composite with Start and the pane open at 2560x1440: ",
+            "desk-perf: the figures are in",
+        ],
+        ..case("desk-perf-1440", "test=desk-perf display=2560x1440")
     },
     // P3's exit case: a profile applied exactly, switched by a real focus change
     // through the user's rule, and undone.
@@ -167,6 +206,7 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
             "desk-profile-floor: the supervisor, the shell and desktop were not made background, nor their quotas lowered",
             "desk-profile-floor: free / 2: a raise one page past the admission budget was refused, and one to it was taken",
             "desk-profile-floor: system services' CPU share: a service holding TERM was not made background, and an app was",
+            "desk-profile-floor: a trial's labels meet the same floors: desktop and a service holding TERM were refused, and an app was not",
             "desk-profile-floor: every floor held, whatever the shell asked",
         ],
         ..case("desk-profile-floor", "test=desk-profile-floor")
@@ -207,7 +247,7 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         expect: &[
             "term: opened its window",
             "desktop: the terminal window has the keys",
-            "term: shows ? ",
+            "term: shows a Question row of ",
             "desk-term: an ask typed in the terminal window was answered only on the console",
             "desktop: the panel queued a request",
             "desk-term: with the focus in the pane the keys went to desktop, and nothing asked",
@@ -466,6 +506,18 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         ],
         ..case("desk-takeover", "test=desk-takeover")
     },
+];
+
+/// The desk-perf cases' forbid: the base list, and a hog gone before (f) ended,
+/// which would leave the loaded drag measured with less load than it names.
+const DESK_PERF_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    crate::cases::ROOM_WARNING,
+    "desk-perf: (f) hog-",
 ];
 
 /// What changes while the desk is still (the tray's chip, memory and

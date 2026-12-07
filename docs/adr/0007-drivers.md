@@ -14,8 +14,8 @@ What the code does today:
 |---|---|---|
 | Drivers | virtio-net, read-only virtio-blk, read-only NVMe, PS/2, GOP console. All in ring 0, all polled except PS/2. NVMe masks every vector (INTMS all ones). | kernel/src/nvme/controller.rs:126-127 |
 | PCI | Segment 0 only, one bus mapped (`let buses = 1`), no bridges. Matching is hard-coded arms in `probe` and `Found`. #18 and #19 each add another arm. | kernel/src/virtio/pci.rs:62-71, :78-109 |
-| Interrupts | Seven fixed vectors. Any other vector above 31 is fatal. No MSI or MSI-X. xAPIC only: the kernel refuses x2APIC. At most 8 CPUs. | kernel/src/apic.rs:9-15, :62-63; kernel/src/idt.rs:122; kernel/src/percpu.rs:12 |
-| DMA | No IOMMU code. No way to ask for memory below 4 GiB (only a lower bound). Running out of bounce frames panics. Device mappings are permanent. | mm/src/frames.rs:115-119; kernel/src/virtio/hal.rs:95-96; kernel/src/memory/mod.rs:36 |
+| Interrupts | Seven fixed vectors. Any other vector above 31 is fatal. MSI-X only for virtio (`irq::allocate`), to the boot CPU. xAPIC by default; x2APIC when firmware hands over in it or `apic=x2apic` asks (P6 G48). At most 16 CPUs. | kernel/src/apic.rs:9-15, :62-63; kernel/src/idt.rs:122; kernel/src/percpu.rs:12 |
+| DMA | No IOMMU code. When this ADR was written there was no way to ask for memory below 4 GiB (only a lower bound); `Zone::Below4G` and an upper-bounded search have since come with 2cdb946d. Virtio bounces go through a fixed pool of 2 KiB slots that each virtio wrapper fills at init for its queues' depth, so `share` never allocates (P6 G66). Device mappings are permanent. | mm/src/frames.rs:114-119; kernel/src/devhost.rs:31; mm/src/bounce.rs; kernel/src/virtio/hal.rs; kernel/src/memory/mod.rs:36 |
 | Ring 3 | No port access (default TSS, IOPL 0 on return). No device calls (calls 0-36). Nine capability bits, none for devices. Copy IPC of at most 8 KiB. 16 processes. MODEL_MAP is the one precedent for physical memory in ring 3. | kernel/src/gdt.rs:78; kernel/src/process/mod.rs:293-294, :54; kabi/src/call.rs:86-92; kabi/src/lib.rs:82-108, :160 |
 | Restart | The supervisor restarts services with 50 ms to 1.6 s backoff and gives up after 30 restarts in 60 s. Kernel drivers have no restart path; panic is abort. | supervise/src/lib.rs:158-164; docs/decisions.md:54; kernel/src/main.rs:453-460 |
 | ACPI | Tables only (MADT, HPET, MCFG), "No AML". No power-off or reboot. The i8042 drain at boot has no bound. | acpitables/src/lib.rs:1-4; kernel/src/i8042.rs:92-95 |
@@ -111,7 +111,7 @@ pub trait Driver {
 
 ### 3. PCI, `devmatch` and the device record
 
-- A kernel `pci` module (kernel/src/pci/) on `pci_types` replaces the enumeration inside `virtio`. It walks every MCFG segment and bus range, maps each bus (1 MiB of ECAM) only when the walk reaches it, follows bridges through the secondary bus numbers firmware set, and leaves BARs as firmware assigned them. No BAR reassignment and no hot-plug before v1.0. Capability walks stop after 48 hops, as `split::common_cfg` does today (kernel/src/virtio/split.rs:38).
+- A kernel `pci` module (kernel/src/pci/) on `pci_types` replaces the enumeration inside `virtio`. It walks every MCFG segment and bus range, maps each bus (1 MiB of ECAM) only when the walk reaches it, follows bridges through the secondary bus numbers firmware set, and leaves BARs as firmware assigned them. No BAR reassignment and no hot-plug before v1.0. Capability walks stop after 48 hops, as `pci::msix::MAX_CAPABILITY_HOPS` does today (pci/src/msix.rs:12).
 - `devmatch`, a `no_std` host-tested crate, holds the compiled-in table that replaces the arms in `probe` and `Found`. The kernel stays a static binary (docs/decisions.md:14).
 
 ```rust
@@ -145,7 +145,7 @@ It feeds DEV_LIST and P1's `device_list` action. A driver whose device the IOMMU
 
 ### 5. DMA and the IOMMU
 
-- `mm` gains an upper-bounded search for `Zone::Below4G`, which ends #19's below-4 GiB leak (kernel/src/usb.rs:36-38 on the branch). Every DMA allocation returns an error instead of panicking, which removes the bounce `expect` (kernel/src/virtio/hal.rs:96).
+- `mm` gains an upper-bounded search for `Zone::Below4G`, which ends #19's below-4 GiB leak (kernel/src/usb.rs:36-38 on the branch). Every DMA allocation returns an error instead of panicking, which removes the bounce `expect` that `KernelHal::share` had then (kernel/src/virtio/hal.rs). The bounded search is done (2cdb946d, with host tests from G60). `virtio_drivers::Hal::share` cannot return an error, so its bounce `expect` went with P6 G66 instead: `share` takes a slot set aside at the wrapper's init (`mm::bounce`).
 - Each claim keeps a DMA ledger of every frame given to its device.
 - `amdvi`, a host-tested crate ported from FreeBSD `sys/x86/iommu/amd_*.c` against AMD doc 48882 rev 3.10, with IVRS parsing added to `acpitables`. One domain per ring-3 claim. Kernel drivers get pass-through until v1.0. Interrupt remapping is in its scope; until it lands, a device can still raise any vector, which is why stray vectors are dropped, not fatal.
 - `iommu=prefer` (default: confine when IVRS exists, else run unconfined and say so in the record) or `iommu=require` (a ring-3 driver whose device is not covered is not started). The founder's PC runs `require` from v0.3.

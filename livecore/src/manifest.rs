@@ -182,7 +182,11 @@ fn values<'a>(lines: &mut core::str::Lines<'a>, keys: &[&str]) -> Result<Vec<&'a
             let line = lines.next().ok_or_else(|| format!("no {key} line"))?;
             line.strip_prefix(key)
                 .and_then(|rest| rest.strip_prefix(' '))
-                .filter(|value| !value.is_empty() && (key == "licence" || !value.contains(' ')))
+                .filter(|value| {
+                    !value.is_empty()
+                        && (key == "licence" || !value.contains(' '))
+                        && !value.bytes().any(|b| b.is_ascii_control())
+                })
                 .ok_or_else(|| format!("expected {key}, got {line:?}"))
         })
         .collect()
@@ -196,7 +200,15 @@ fn world_of_interface(interface: &str) -> Result<String, String> {
         Some((name, major))
             if kebab(name) && !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()) =>
         {
-            Ok(format!("app:{name}/{name}@{major}.0.0"))
+            // Only a world kai-manifest 2 can say: its major is at most nine
+            // digits, so what reads here also formats back and reads there.
+            let world = format!("app:{name}/{name}@{major}.0.0");
+            match World::parse(&world) {
+                Some(_) => Ok(world),
+                None => Err(format!(
+                    "interface {interface:?} has a major past nine digits"
+                )),
+            }
         }
         _ => Err(format!("interface {interface:?} is not <name>@<major>")),
     }
@@ -302,6 +314,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_value_with_a_control_character_is_refused() {
+        let text = manifest().format();
+        for control in ['\r', '\t', '\0', '\x1b', '\x7f'] {
+            for key in ["component", "version", "engine", "licence", "source"] {
+                let line = text.lines().find(|l| l.starts_with(key)).unwrap();
+                let bad = text.replace(line, &format!("{line}{control}x"));
+                assert!(Manifest::parse(&bad).is_err(), "{key} {control:?}");
+            }
+        }
+        // A CR on the last line with no newline after it, which lines() keeps.
+        let bare = text.trim_end_matches('\n').to_string() + "\r";
+        assert!(Manifest::parse(&bare).is_err());
+        // A CRLF line ending is still a line ending.
+        assert_eq!(Manifest::parse(&text.replace('\n', "\r\n")), Ok(manifest()));
+    }
+
+    #[test]
     fn a_version_1_manifest_is_still_read() {
         let text = "kai-manifest 1\nlifecycle 1\ncomponent notes\nversion 2\ninterface notes@1\nfeatures -\nbuild ab12\nsource cd34\n";
         let read = Manifest::parse(text).unwrap();
@@ -381,5 +410,22 @@ pub(crate) mod tests {
         assert!(!compatible("app:notes/notes@1.0.0", "app:todo/notes@1.0.0"));
         assert!(compatible("odd", "odd"));
         assert!(!compatible("odd", "app:notes/notes@1.0.0"));
+    }
+    /// H8-19: a kai-manifest 1 interface major past nine digits is refused, so
+    /// whatever reads here formats back as kai-manifest 2 and reads there.
+    #[test]
+    fn every_manifest_read_formats_back() {
+        let text = |major: &str| {
+            format!(
+                "kai-manifest 1\nlifecycle 1\ncomponent notes\nversion 2\ninterface notes@{major}\nfeatures -\nbuild ab12\nsource cd34\n"
+            )
+        };
+        for major in ["1", "999999999", "1234567890", "99999999999999999999"] {
+            if let Ok(m) = Manifest::parse(&text(major)) {
+                assert_eq!(Manifest::parse(&m.format()), Ok(m), "{major}");
+            }
+        }
+        assert!(Manifest::parse(&text("999999999")).is_ok());
+        assert!(Manifest::parse(&text("1234567890")).is_err());
     }
 }

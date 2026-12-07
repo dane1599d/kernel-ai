@@ -199,18 +199,11 @@ impl Window {
                     })
                 });
                 if let Some(s) = scroll {
-                    let extent = self.places.get(&s).map_or(0, |p| p.extent);
-                    // A list's rows lie inside its 1 px frame.
-                    let list = matches!(
-                        self.tree.get(s).map(|n| &n.widget),
-                        Some(Widget::ItemList { .. })
-                    );
-                    let view = self
-                        .rect(s)
-                        .map_or(0, |r| if list { r.h - 2 } else { r.h.max(r.w) });
+                    // As far as layout let it go: along the view's own axis.
+                    let reach = self.places.get(&s).map_or(0, |p| p.reach);
                     let off = self.st.scroll.get(&s).copied().unwrap_or(0);
                     let step = dy.saturating_mul(metric::WHEEL_STEP);
-                    let new = off.saturating_add(step).clamp(0, (extent - view).max(0));
+                    let new = off.saturating_add(step).clamp(0, reach);
                     if new != off {
                         self.st.scroll.insert(s, new);
                         self.dirty = true;
@@ -277,7 +270,7 @@ impl Window {
         let raw = i64::from(*min) + span.max(0) * dx / w;
         let step = i64::from((*step).max(1));
         let snapped = i64::from(*min) + (raw - i64::from(*min) + step / 2) / step * step;
-        Some(snapped.clamp(i64::from(*min), i64::from(*max)) as i32)
+        Some(snapped.clamp(i64::from(*min), i64::from(*max).max(i64::from(*min))) as i32)
     }
 
     /// The byte offset in `text` nearest `x` px from its start.
@@ -345,7 +338,8 @@ impl Window {
                     Some(Widget::TextArea(_))
                 );
                 let b = field_box(m, &f, r, area);
-                let x = at.x - b.x - metric::CONTROL_PAD;
+                let x = at.x - b.x - metric::CONTROL_PAD
+                    + self.st.hscroll.get(&t).copied().unwrap_or(0);
                 let line_no = if area {
                     ((at.y - b.y - metric::AREA_PAD) / m.line(TypeStyle::Body)).max(0) as usize
                 } else {
@@ -388,14 +382,13 @@ impl Window {
                     out.extend(self.change(t, Value::Index(row)).ok().flatten());
                 }
             }
-            Widget::Tabs { labels, .. } => {
+            Widget::Tabs { labels, selected } => {
                 if at.y < r.y + metric::TAB_H {
-                    let mut x = r.x;
-                    for (i, w) in crate::layout::tab_widths(m, &labels)
-                        .into_iter()
-                        .enumerate()
-                    {
-                        if at.x >= x && at.x < x + w {
+                    let widths = crate::layout::tab_widths(m, &labels);
+                    let mut x = r.x - crate::layout::tab_offset(&widths, selected as usize, r.w);
+                    for (i, w) in widths.into_iter().enumerate() {
+                        // Only the part of a tab on the bar can be clicked.
+                        if at.x >= x.max(r.x) && at.x < (x + w).min(r.x + r.w) {
                             out.extend(self.change(t, Value::Index(i as u32)).ok().flatten());
                         }
                         x += w;
@@ -532,7 +525,7 @@ impl Window {
                     _ => return,
                 };
                 let i = (i64::from(selected) + step(back))
-                    .clamp(0, labels.len() as i64 - 1)
+                    .clamp(0, (labels.len() as i64 - 1).max(0))
                     .max(0) as u32;
                 out.extend(self.change(f, Value::Index(i)).ok().flatten());
             }
@@ -574,6 +567,11 @@ impl Window {
             .copied()
             .unwrap_or(value.len())
             .min(value.len());
+        // Never inside a character: a stored caret may predate the text.
+        let mut at = at;
+        while !value.is_char_boundary(at) {
+            at -= 1;
+        }
         let prev = value[..at].char_indices().last().map_or(0, |(i, _)| i);
         let next = value[at..].chars().next().map_or(at, |c| at + c.len_utf8());
         let line_start = value[..at].rfind('\n').map_or(0, |i| i + 1);
@@ -592,10 +590,14 @@ impl Window {
             ),
             _ => return None,
         };
-        let ev = match new {
-            Some(t) => self.change(f, Value::Text(t)).ok().flatten(),
-            None => None,
-        };
+        let mut ev = None;
+        if let Some(t) = new {
+            // A change the field refuses (it is full) leaves the caret where it was.
+            match self.change(f, Value::Text(t)) {
+                Ok(applied) => ev = applied,
+                Err(_) => return None,
+            }
+        }
         if ev.is_some() || new_caret_differs(self.st.caret.get(&f), caret) {
             self.st.caret.insert(f, caret);
             self.dirty = true;

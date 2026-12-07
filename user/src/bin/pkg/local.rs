@@ -14,10 +14,19 @@
 //!   install, back to `<from>`'s parent `<to>`, only while `<from>` is still
 //!   current, and each app it takes out ends (`withdraw`); `ok generation <n>`.
 //!
+//! - `agent-manifest`, `agent-install`, `agent-remove` and `agent-run`, from
+//!   the shell only: packaged agents from the image's signed repository
+//!   ([`agent`], P4b) or the online catalogue's ([`agent_mirror`]), and
+//!   `agent-list` (P4c-1); `install-agent`, a test
+//!   boot's from a file (P3).
+//!
 //! Anything that fails is `err <why>`. Every other holder of a `uses=pkg`
 //! route (the desktop's catalogue, say) reads, never installs or switches.
 
-use super::{BootRepo, Calls, KNOWN, NoLedger, now, start_apps, withdraw_apps};
+pub(crate) mod agent;
+pub(crate) mod agent_mirror;
+
+use super::{BootRepo, Calls, IMAGE_NAMES, KNOWN, NoLedger, now, start_apps, withdraw_apps};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -44,12 +53,21 @@ pub(crate) fn answer(
     handles: &[Handle],
     caller: u64,
 ) -> Option<String> {
-    let (verb, rest) = text.split_once(' ')?;
+    let (verb, rest) = text.split_once(' ').unwrap_or((text, ""));
     let answer = match verb {
         "local-next" => next(vol, rest),
-        "local" | "switch-back" if !from_shell(caller) => {
+        "local" | "switch-back" | "install-agent" | "agent-manifest" | "agent-install"
+        | "agent-remove" | "agent-run" | "agent-list"
+            if !from_shell(caller) =>
+        {
             Err(format!("only the shell may ask for {verb}"))
         }
+        "install-agent" => agent::install(vol, rest, handles),
+        "agent-manifest" => agent::manifest(vol, rest),
+        "agent-install" => agent::install_signed(vol, rest),
+        "agent-remove" => agent::remove(vol, rest),
+        "agent-run" => agent::run_installed(vol, rest),
+        "agent-list" => agent::list(vol),
         "local" => install(vol, rest, handles),
         "switch-back" => switch_back(vol, rest),
         _ => return None,
@@ -159,9 +177,10 @@ fn install(vol: &mut FsVolume<Calls>, rest: &str, handles: &[Handle]) -> Result<
 /// installed that `local` did not build (`local::foreign`). If the image's names cannot
 /// be read, nothing is published.
 fn taken(vol: &mut FsVolume<Calls>, key: &Key) -> Result<Vec<String>, String> {
-    let (image, mirror) = KNOWN.lock().clone();
+    let (_, mirror) = KNOWN.lock().clone();
+    let image = IMAGE_NAMES.lock().clone();
     let mut taken: Vec<String> = match image.is_empty() {
-        false => image.iter().map(|i| i.name.clone()).collect(),
+        false => image,
         true => image_names()?,
     };
     match mirror.is_empty() {
@@ -182,13 +201,7 @@ fn taken(vol: &mut FsVolume<Calls>, key: &Key) -> Result<Vec<String>, String> {
 fn image_names() -> Result<Vec<String>, String> {
     let checked = kaipkg::image::check(&mut BootRepo, kaipkg::PROVIDED)
         .map_err(|why| format!("the image's names cannot be read: {why}"))?;
-    let mut names: Vec<String> = checked.indexes.iter().map(|i| i.name.clone()).collect();
-    let refused = checked.refused.iter().filter_map(|(path, _)| {
-        let target = path.strip_suffix(".kpkg")?;
-        Some(target.rsplit_once('-')?.0.to_string())
-    });
-    names.extend(refused);
-    Ok(names)
+    Ok(kaipkg::image::names(&checked))
 }
 
 /// `switch-back <to> <from>`: compare-and-set on `current`, back to its parent

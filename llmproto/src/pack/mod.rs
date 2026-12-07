@@ -61,7 +61,14 @@ pub const INDEX: &[(&str, &[&str])] = &[
     ),
     (
         "files",
-        &["fs_list", "fs_find", "fs_read", "fs_history", "fs_changes"],
+        &[
+            "fs_list",
+            "fs_find",
+            "search_files",
+            "fs_read",
+            "fs_history",
+            "fs_changes",
+        ],
     ),
     (
         "file_edits",
@@ -89,6 +96,30 @@ pub const INDEX: &[(&str, &[&str])] = &[
     ("models", &["model_list", "model_fetch", "model_use"]),
     ("apps", &["app_build", "app_install"]),
     ("net", &["net_fetch", "net_lookup", "query", "net_send"]),
+    (
+        "goal",
+        &[
+            "goal_set",
+            "goal_list",
+            "goal_pause",
+            "goal_resume",
+            "goal_extend",
+            "goal_answer",
+            "goal_cancel",
+        ],
+    ),
+    (
+        "memory",
+        &[
+            "memory_remember",
+            "memory_list",
+            "memory_search",
+            "memory_edit",
+            "memory_forget",
+            "memory_forget_all",
+        ],
+    ),
+    ("agent", &["agent_list", "agent_quota_set"]),
 ];
 
 /// Each index group's gloss, at most [`GLOSS_TOKENS`] (ADR 0010 §6's
@@ -99,12 +130,15 @@ pub const GLOSS: &[(&str, &str)] = &[
     ("component", "roll back a component"),
     ("pkg", "install, remove or find packages"),
     ("files", "list, find or read files"),
-    ("file_edits", "write, rename, trash or restore files"),
-    ("ui", "open, close, switch to or type in apps"),
+    ("file_edits", "write, rename, trash, restore files"),
+    ("ui", "open, close, switch or type in apps"),
     ("appearance", "theme, text size or motion"),
-    ("models", "list, import or switch the AI model"),
+    ("models", "list, import or switch models"),
     ("apps", "build or install a new app"),
     ("net", "web, send"),
+    ("goal", "long tasks"),
+    ("memory", "what Kai remembers"),
+    ("agent", "quotas"),
 ];
 /// The longest a gloss may be, in estimated tokens.
 pub const GLOSS_TOKENS: usize = 12;

@@ -32,6 +32,9 @@ pub const MAX_CALL: usize = 1024;
 /// Room kept for the record that ends a reply: a `need` with its call, or a
 /// shorter one. Output (at most 6 KiB) and the rest fit in what is left.
 const END_ROOM: usize = MAX_CALL + 64;
+/// Room kept for a committed entry's `done`, its longest form with three
+/// 20-digit numbers: a reply that ends in `done` never needs [`END_ROOM`].
+const DONE_ROOM: usize = 96;
 /// The status an effect gets when its call is too long to ask about.
 pub const E2BIG: i64 = -7;
 /// Longest error text sent back.
@@ -215,6 +218,16 @@ impl<E: Effects> Service<E> {
                 seq,
                 entry,
                 Mode::Replay,
+                host,
+                reply,
+            ),
+            Request::Load { seq, entry } => eval(
+                &self.compiler,
+                effects,
+                open,
+                seq,
+                entry,
+                Mode::Load,
                 host,
                 reply,
             ),
@@ -458,7 +471,8 @@ fn finish(
                 });
                 return;
             }
-            Err(status) => step = open.session.resume(status, host),
+            // Answered by cc itself: its work counts against the line.
+            Err(status) => step = open.session.resume_at_once(status, host),
         }
     }
 }
@@ -506,13 +520,44 @@ fn committed(open: &mut Open, done: Done, prepared: Prepared, compile_us: u64, r
             name: &def.name,
         };
         // Definitions past the reply's room are still made; `:defs` lists them.
+        // A function whose type changed goes in with its `retyped` or not at
+        // all: a `def` alone reads as redefined in place, and every caller
+        // before it as following it. A name the reader never heard of is
+        // taken as unknown.
+        if def.kind == Kind::Func && done.retyped.contains(&def.name) {
+            let name = Record::Retyped(&def.name);
+            // The pair does not fit: the `retyped` alone, which cannot be
+            // taken for a def in place, still tells the reader the entry
+            // defined something, so it is replayed after a restart.
+            if reply.push_pair(&record, &name, END_ROOM).is_err() {
+                let _ = reply.push_leaving(&name, END_ROOM);
+            }
+            continue;
+        }
         let _ = reply.push_leaving(&record, END_ROOM);
     }
+    // A retyped name no definition above carries: with nothing before it to
+    // be taken for a def in place.
     for name in &done.retyped {
-        let _ = reply.push_leaving(&Record::Retyped(name), END_ROOM);
+        if !prepared
+            .defs
+            .iter()
+            .any(|d| d.kind == Kind::Func && &d.name == name)
+        {
+            let _ = reply.push_leaving(&Record::Retyped(name), END_ROOM);
+        }
     }
-    if let Some((ty, text)) = &done.value {
-        let _ = reply.push_leaving(&Record::Value { ty: *ty, text }, END_ROOM);
+    // The value goes after the output and definitions, and its reply ends in
+    // `done`: only that record's room is kept (bug-hunt-6 H6-9), so the room
+    // the definitions left holds any value up to `MAX_SHOWN`. One that still
+    // does not fit is said to be missing, never left out unseen.
+    if let Some((ty, text)) = &done.value
+        && reply
+            .push_leaving(&Record::Value { ty: *ty, text }, DONE_ROOM)
+            .is_err()
+    {
+        let note: &[u8] = b"\n[value not shown: the reply is full]\n";
+        let _ = reply.push_leaving(&Record::Out(note), DONE_ROOM);
     }
     open.defs
         .commit(prepared.seq, prepared.defs, &prepared.drops);

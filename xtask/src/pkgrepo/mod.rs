@@ -15,7 +15,9 @@
 //! `target/pkgrepo` and serves it as a mirror ([`serve`]; P4 task 2's host
 //! half) until stopped.
 
+mod agents;
 pub mod chunks;
+pub mod mirror_agents;
 pub mod mirrors;
 pub mod models;
 mod serve;
@@ -24,9 +26,13 @@ pub(crate) mod tuf;
 #[cfg(test)]
 mod image_tests;
 #[cfg(test)]
+mod mirror_agent_tests;
+#[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]
 mod model_tests;
+#[cfg(test)]
+mod offer_tests;
 #[cfg(test)]
 mod online_tests;
 #[cfg(test)]
@@ -34,6 +40,7 @@ mod tests;
 
 pub use tuf::{Keys, Repository};
 
+use crate::cases::TestCase;
 use crate::components;
 use crate::esp::Module;
 use kaipkg::bundle;
@@ -213,10 +220,15 @@ pub(crate) fn unix_now() -> Result<Time, String> {
 pub struct Image {
     /// Its files as boot modules under [`IMAGE_DIR`].
     pub modules: Vec<Module>,
+    /// The same repository with the test agents offered too, as files under
+    /// [`IMAGE_DIR`], for the case that installs one ([`for_case`]).
+    pub offering: Vec<Module>,
     /// The per-build keys that sign it, which sign the cases' mirrors too, so
     /// the root the image carries checks both.
     pub keys: Keys,
     pub packages: Vec<Package>,
+    /// The online catalogue's test agents, for [`mirrors::MirrorKind::Agents`].
+    pub mirrored: Vec<Package>,
     pub now: Time,
 }
 
@@ -229,18 +241,74 @@ pub fn image(root: &Path, versions: &[Module]) -> Result<Image, String> {
     let keys = Keys::generate()?;
     let now = unix_now()?;
     let repository = tuf::build_with_models(&packages, &models, &keys, now)?;
+    // A test image's agents, offered for an install that asks (P4d): in a
+    // second repository by the same keys, which only a case that
+    // `offers_agents` boots with, and never in `packages`, which the cases'
+    // mirrors are built from.
+    let mut signed = packages.clone();
+    signed.extend(agents::offers(versions)?);
+    let offering = tuf::build_with_models(&signed, &models, &keys, now)?;
     println!(
-        "xtask: the image's repository: {} packages and {} models signed by test root {}",
+        "xtask: the image's repository: {} packages ({} with the test agents) and {} models signed by test root {}",
         packages.len(),
+        signed.len(),
         models.len(),
         &keys.root.id()[..12]
     );
     Ok(Image {
         modules: as_modules(image_layout(repository)?)?,
+        offering: as_modules(image_layout(offering)?)?,
         keys,
         packages,
+        mirrored: mirror_agents::mirrored(versions)?,
         now,
     })
+}
+
+/// The image's repository among `modules` as `case` boots it: the one that
+/// also offers the test agents swapped in, and its `tampered` package's
+/// target flipped. Called again after the boot drive is made, it puts the
+/// shared repository back.
+pub fn for_case(
+    modules: &mut Vec<Module>,
+    image: &mut Image,
+    case: &TestCase,
+) -> Result<(), String> {
+    if !case.offers_agents {
+        return match case.tampered {
+            Some(package) => flip(modules, package),
+            None => Ok(()),
+        };
+    }
+    if case.tampered.is_some() {
+        return Err(format!(
+            "{}: a case that offers agents tampers with nothing",
+            case.name
+        ));
+    }
+    swap(modules, &mut image.offering)
+}
+
+/// Swaps the image's repository among `modules`, one run of files under
+/// [`IMAGE_DIR`], with `other`'s files; swapping again puts it back.
+fn swap(modules: &mut Vec<Module>, other: &mut Vec<Module>) -> Result<(), String> {
+    let prefix = format!("{IMAGE_DIR}/");
+    let ours = |m: &Module| m.path.starts_with(&prefix);
+    let start = modules
+        .iter()
+        .position(ours)
+        .ok_or("the drive has no repository")?;
+    let len = modules[start..].iter().take_while(|m| ours(m)).count();
+    if modules[start + len..].iter().any(ours) {
+        return Err(String::from(
+            "the drive's repository is not one run of files",
+        ));
+    }
+    let taken: Vec<Module> = modules
+        .splice(start..start + len, other.drain(..))
+        .collect();
+    *other = taken;
+    Ok(())
 }
 
 /// The repository `release-image --test-root` adds (P4 plan decision 3):
@@ -293,7 +361,12 @@ pub fn online_repository(
     image: &Image,
     kind: mirrors::MirrorKind,
 ) -> Result<crate::mock_https::Content, String> {
-    let repository = mirrors::build(kind, &image.packages, &image.keys, image.now)?;
+    let repository = match kind {
+        mirrors::MirrorKind::Agents => {
+            mirrors::with_agents(&image.packages, &image.mirrored, &image.keys, image.now)?
+        }
+        _ => mirrors::build(kind, &image.packages, &image.keys, image.now)?,
+    };
     Ok(online_content(&repository))
 }
 

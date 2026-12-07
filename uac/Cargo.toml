@@ -1,0 +1,18 @@
+[package]
+name = "uac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# uac, USB Audio Class 1 and 2 descriptors and requests (P6 groundwork for
+# P7's audiod, ADR 0007): the AudioControl unit and clock graph, the
+# AudioStreaming alt settings and picking one for a format, SET_CUR, GET_CUR
+# and RANGE for sample rate, volume and mute, and isochronous packet sizes
+# with async feedback. no_std, no alloc; host-tested. Isochronous transfers
+# in xhci and audiod itself are not in it.
+[lib]
+doctest = false
+
+[dependencies]
+xhci = { path = "../xhci" }

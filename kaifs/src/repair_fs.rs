@@ -13,22 +13,31 @@
 //! 7. **History.** A snapshot whose blocks or namespace do not check is
 //!    dropped, with the UNDO records it backs, and so is an UNDO record that
 //!    does not decode or hold. Those actions lose their undo; nothing else
-//!    changes. The blocks wait for the GC.
+//!    changes. The blocks wait for the GC. A snapshot whose root is newer than
+//!    it, that gives a block another birth than its volume's trees agree on, or
+//!    that reaches a block of another structure, does not check
+//!    ([`crate::repair_births`]): a writer trusts births to know what a
+//!    snapshot still reads.
 //!
-//! Then rules 1-6 run on each volume's live tree. It refuses what
-//! [`repair`] refuses.
+//! Before those, a volume table that does not check (its root newer than its
+//! commit, a pointer newer than the node holding it) is written again whole
+//! from its entries, its own commit; the old one's blocks wait for the GC.
+//! Then rules 1-6 run on each volume's live tree, in volume order. It refuses
+//! what [`repair`] refuses.
 
 use crate::Error;
 use crate::allocator::{Allocator, run_of};
 use crate::buddy::Run;
-use crate::check::Cache;
+use crate::check::{Cache, Held, Leaves, summarise, tree_runs};
 use crate::csum::Csum;
 use crate::dev::BlockDev;
 use crate::format::{self, BlockPtr};
 use crate::fs::{Faults, Fs, Io, Snap, record_of};
+use crate::io::Meta;
 use crate::ns_check::{check_tree, undo_holds};
 use crate::repair::repair;
-use crate::tree::{Child, Node};
+use crate::repair_births::{Others, chosen, live_runs};
+use crate::tree::{Child, Key, Node, Tree};
 use crate::vol::decode_undo;
 use alloc::collections::BTreeSet;
 use alloc::format;
@@ -64,6 +73,10 @@ fn all<D: BlockDev>(fs: &mut Fs<D>) -> Result<Vec<String>, Error> {
         ));
         fs.commit()?;
     }
+    if let Some(line) = volume_table(fs)? {
+        lines.push(line);
+        fs.commit()?;
+    }
     for (id, name) in fs.volumes() {
         fs.set_volume(id)?;
         let mut fixes = history(fs)?;
@@ -84,7 +97,11 @@ pub fn mount_to_repair<D: BlockDev>(mut dev: D) -> Result<(Fs<D>, Vec<String>), 
     let faults = Faults::default();
     let error = match Fs::newest(&mut dev) {
         Ok((sb, rules)) => match Fs::load(&mut dev, &sb, faults) {
-            Ok(loaded) => return Ok((Fs::assemble(dev, &sb, rules, loaded, faults), Vec::new())),
+            Ok(loaded) => {
+                let mut fs = Fs::assemble(dev, &sb, rules, loaded, faults);
+                fs.read_ring_history(&sb)?;
+                return Ok((fs, Vec::new()));
+            }
             Err(e) => e,
         },
         Err(e) => e,
@@ -118,6 +135,10 @@ pub fn mount_to_repair<D: BlockDev>(mut dev: D) -> Result<(Fs<D>, Vec<String>), 
     if !fs.writable() {
         return Err(Error::ReadOnly);
     }
+    // Its commit goes above every slot, so no later mount sees the newer ones
+    // it passed over: the count and the mark go up now, and that commit keeps
+    // them.
+    fs.read_ring_history(&sb)?;
     let used = fs.io.alloc.claim(&runs);
     // Above every commit on the rings, so a mount takes this one.
     let newest = format::read_rings(&mut fs.io.dev)?
@@ -131,6 +152,42 @@ pub fn mount_to_repair<D: BlockDev>(mut dev: D) -> Result<(Fs<D>, Vec<String>), 
         supers.len()
     );
     Ok((fs, alloc::vec![line]))
+}
+
+/// The volume table written again whole if it does not check; the line saying
+/// so. One whose entries do not read is left as it is.
+fn volume_table<D: BlockDev>(fs: &mut Fs<D>) -> Result<Option<String>, Error> {
+    let Some(root) = fs.volumes_root().filter(|r| !r.is_null()) else {
+        return Ok(None);
+    };
+    let why = match root.birth > fs.committed {
+        true => Some(String::from("its root is newer than its commit")),
+        false => summarise(&mut fs.io, &root, Leaves::Entries, &mut Cache::default()).err(),
+    };
+    let Some(why) = why else {
+        return Ok(None);
+    };
+    let mut items: Vec<(Key, Vec<u8>)> = Vec::new();
+    let from = Key::new(0, 0, 0);
+    let mut keep = |k: &Key, v: &[u8]| {
+        items.push((*k, v.to_vec()));
+        true
+    };
+    if fs
+        .volumes
+        .scan(&from, &mut Meta(&mut fs.io), &mut keep)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    let mut table = Tree::default();
+    for (key, raw) in items {
+        table.insert(key, raw, &mut Meta(&mut fs.io))?;
+    }
+    fs.volumes = table;
+    Ok(Some(format!(
+        "the volume table does not check ({why}): written again"
+    )))
 }
 
 /// Rule 0. Returns the blocks taken back.
@@ -162,7 +219,7 @@ fn reached<D: BlockDev>(fs: &mut Fs<D>, runs: &mut Vec<Run>, seen: &mut BTreeSet
 /// Every run the tree `ptr` names reaches, as far as its nodes read: its nodes
 /// and, in a tree of `values`, their records. Each pointer is followed once, so
 /// a hostile tree that names a node twice, or itself, ends.
-fn reach<D: BlockDev>(
+pub(crate) fn reach<D: BlockDev>(
     io: &mut Io<D>,
     ptr: &BlockPtr,
     values: bool,
@@ -195,10 +252,37 @@ fn history<D: BlockDev>(fs: &mut Fs<D>) -> Result<Vec<String>, Error> {
     let mut fixes = Vec::new();
     let mut cache = Cache::default();
     let (next_oid, committed) = (fs.next_oid(), fs.committed);
+    let others = Others::before(fs, fs.volume());
     let snaps: Vec<(u64, Snap)> = fs.snapshots().iter().map(|(id, s)| (*id, *s)).collect();
     let mut bad = BTreeSet::new();
+    let mut read: Vec<(u64, Vec<Held>)> = Vec::new();
     for (sid, snap) in &snaps {
-        if let Err(why) = check_tree(fs, &snap.root, snap.next_oid, snap.generation, &mut cache) {
+        let root = snap.root;
+        let runs = match root.birth > snap.generation {
+            true => Err(String::from("its root is newer than it")),
+            false => check_tree(fs, &root, snap.next_oid, snap.generation, &mut cache)
+                .and_then(|_| tree_runs(&mut fs.io, &root, &mut cache)),
+        };
+        let runs = runs.and_then(|runs| match others.clash(&runs) {
+            Some(why) => Err(why),
+            None => Ok(runs),
+        });
+        match runs {
+            Ok(runs) => read.push((*sid, runs)),
+            Err(why) => {
+                fixes.push(format!("snapshot {sid} does not check ({why}): dropped"));
+                bad.insert(*sid);
+            }
+        }
+    }
+    // The births the volume's trees agree on, the live tree's word too.
+    let root = fs.live_root().unwrap_or(BlockPtr::NULL);
+    let live = live_runs(fs, &root, &others, &mut cache).ok();
+    let lists: Vec<&[Held]> = read.iter().map(|(_, runs)| &runs[..]).collect();
+    let births = chosen(&lists, live.as_deref());
+    for (sid, runs) in &read {
+        if let Some(why) = births.disagree(runs) {
+            let why = format!("{why}, against its volume's other trees");
             fixes.push(format!("snapshot {sid} does not check ({why}): dropped"));
             bad.insert(*sid);
         }
@@ -233,11 +317,10 @@ mod tests {
     use super::*;
     use crate::check::check;
     use crate::fs::HOME;
-    use crate::io::Meta;
-    use crate::items::ROOT;
+    use crate::items::{K_DATA, ROOT};
     use crate::ns_check::check_namespace;
-    use crate::tree::Tree;
-    use crate::vol::{encode_undo, undo_key};
+    use crate::tree::{Key, Tree};
+    use crate::vol::{encode_snapshot, encode_undo, snap_key, undo_key};
     use crate::{BLOCK, MemDisk};
     use alloc::rc::Rc;
     use alloc::vec;
@@ -426,5 +509,101 @@ mod tests {
         assert!(lines[0].starts_with("home: the live tree does not check"));
         assert!(lines[0].ends_with("rebuilt from its items"));
         assert_eq!(digest(&mut fs), before);
+    }
+
+    /// The object id `name` names in the root.
+    fn ino(fs: &mut Fs<MemDisk>, name: &str) -> u64 {
+        fs.lookup(ROOT, name).unwrap().unwrap().ino
+    }
+
+    /// The first block of the record `ino`'s data item at 0 names.
+    fn record_at_0(fs: &mut Fs<MemDisk>, ino: u64) -> u64 {
+        let raw = fs.get_raw(&Key::new(ino, K_DATA, 0)).unwrap().unwrap();
+        record_of(&raw).unwrap().0.addr
+    }
+
+    /// `populated()`, with file 58's data item naming file 59's record, as an
+    /// allocator used twice can leave; the two files' object ids, and what
+    /// file 59 reads.
+    fn sharing() -> (Fs<MemDisk>, u64, u64, Vec<u8>) {
+        let mut fs = populated();
+        // Over what an item holds inline: both are records.
+        let (a, b) = (ino(&mut fs, "file 58"), ino(&mut fs, "file 59"));
+        let raw = fs.get_raw(&Key::new(b, K_DATA, 0)).unwrap().unwrap();
+        let bytes = fs.read_file(b).unwrap();
+        fs.set(Key::new(a, K_DATA, 0), raw).unwrap();
+        fs.commit().unwrap();
+        assert_eq!(record_at_0(&mut fs, a), record_at_0(&mut fs, b));
+        (fs, a, b, bytes)
+    }
+
+    /// Two files whose data items name one record (bug hunt 5, H5-14): the
+    /// rebuilt tree gives the second a copy in a record of its own, so each
+    /// block is named once, both read what they read before, and a second
+    /// repair finds nothing.
+    #[test]
+    fn two_items_naming_one_record_each_get_their_own() {
+        let (fs, a, b, bytes) = sharing();
+        let (mut fs, lines) = repaired(fs);
+        let copied = format!("home: file {b}: data at 0 given a record of its own");
+        assert!(lines.contains(&copied), "{lines:#?}");
+        assert_ne!(record_at_0(&mut fs, a), record_at_0(&mut fs, b));
+        assert_eq!(fs.read_file(a).unwrap(), bytes);
+        assert_eq!(fs.read_file(b).unwrap(), bytes);
+    }
+
+    /// The same on a disk filled to its reserve (bug hunt 5, H5-14): a copy
+    /// may not take what the rebuild and its commit need, so the second item
+    /// is dropped instead, and the repair still commits.
+    #[test]
+    fn an_item_sharing_a_record_is_dropped_when_a_copy_would_take_the_reserve() {
+        let (mut fs, a, b, bytes) = sharing();
+        // Blocks held by nothing, down to the reserve: the GC's. A commit
+        // gives back what the one before it freed, so fill until one does not.
+        fs.freeing(|fs| {
+            loop {
+                while fs.io.alloc.free_blocks() > fs.io.alloc.reserve() {
+                    fs.io.alloc.alloc(0).unwrap();
+                }
+                fs.commit().unwrap();
+                if fs.io.alloc.free_blocks() <= fs.io.alloc.reserve() {
+                    break;
+                }
+            }
+        });
+        let (mut fs, lines) = repaired(fs);
+        let what = "data in a record another item names (no room for a copy)";
+        let dropped = format!("home: file {b}: dropped {what} at 0");
+        assert!(lines.contains(&dropped), "{lines:#?}");
+        assert!(fs.get_raw(&Key::new(b, K_DATA, 0)).unwrap().is_none());
+        assert_eq!(fs.read_file(a).unwrap(), bytes);
+    }
+
+    /// A snapshot whose root names a node at the last address there is (bug
+    /// hunt 5, H5-15): check refuses it, and repair drops it without working
+    /// out where that node's run would end.
+    #[test]
+    fn a_snapshot_rooted_past_the_disk_is_dropped() {
+        let mut fs = populated();
+        let root = BlockPtr {
+            addr: u64::MAX,
+            birth: 1,
+            blocks: 1,
+            kind: format::KIND_NODE,
+            level: 0,
+            flags: 0,
+            csum: [0; 32],
+        };
+        let snap = Snap::named(root, fs.committed, fs.next_oid());
+        let key = snap_key(HOME, 1_000);
+        fs.volumes
+            .insert(key, encode_snapshot(&snap), &mut Meta(&mut fs.io))
+            .unwrap();
+        fs.commit().unwrap();
+        let (fs, lines) = repaired(fs);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        let dropped = "home: snapshot 1000 does not check";
+        assert!(lines[0].starts_with(dropped), "{lines:#?}");
+        assert!(!fs.snapshots().contains_key(&1_000));
     }
 }

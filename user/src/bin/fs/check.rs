@@ -41,6 +41,8 @@ fn checks(part: Handle) -> Result<String, String> {
     }
     refusals(part, n)?;
     narrowed(part)?;
+    peer_caps(part)?;
+    own_pid(part)?;
     Ok(format!("ok sectors={n} first={first}"))
 }
 
@@ -91,4 +93,31 @@ fn narrowed(part: Handle) -> Result<(), String> {
         return Err(format!("a read through a closed handle gave {got:?}"));
     }
     Ok(())
+}
+
+/// PART_PEER_CAPS through `user::sys`, the call `fs` makes for the person's
+/// share of the reserve: no process has pid 0 (the kernel, which asks for
+/// `check`) or `u64::MAX`, so both are NotFound. The kernel's half checks the
+/// answers for live processes.
+fn peer_caps(part: Handle) -> Result<(), String> {
+    for pid in [0, u64::MAX] {
+        match sys::part_peer_caps(part, pid) {
+            Err(Error::NotFound) => {}
+            other => return Err(format!("PART_PEER_CAPS for pid {pid:#x} gave {other:?}")),
+        }
+    }
+    Ok(())
+}
+
+/// PART_SELF through `user::sys`: the pid it gives is a live process named
+/// `fs`, this one.
+fn own_pid(part: Handle) -> Result<(), String> {
+    let pid = sys::part_self(part).map_err(|e| format!("PART_SELF: {e:?}"))?;
+    let mut name = [0u8; kabi::MAX_NAME];
+    let len = sys::part_peer_name(part, pid, &mut name)
+        .map_err(|e| format!("PART_PEER_NAME of PART_SELF's pid {pid}: {e:?}"))?;
+    match &name[..len] {
+        b"fs" => Ok(()),
+        other => Err(format!("PART_SELF gave pid {pid}, named {other:?}")),
+    }
 }

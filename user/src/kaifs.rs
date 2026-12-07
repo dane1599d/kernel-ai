@@ -31,9 +31,31 @@ pub fn home() -> Option<Handle> {
         .map(|h| Handle(h.handle))
 }
 
-/// One request on `on`: the reply, and the handle it moved, if any.
+/// `once` as [`fsproto::busy::retried`] asks it, while `busy` says its answer
+/// is Busy, with this process's sleep: the last answer. A wait is said on the
+/// console, so a boot case can see that one happened.
+pub fn unbusy<T>(
+    once: impl FnMut() -> Result<T, String>,
+    busy: impl Fn(&T) -> bool,
+) -> Result<T, String> {
+    let (answer, waited) = fsproto::busy::retried(once, busy, sys::sleep_ms);
+    if waited > 0 {
+        crate::println!("fs was busy with another caller's action; waited {waited} ms");
+    }
+    answer
+}
+
+/// One request on `on`: the reply, and the handle it moved, if any; asked
+/// again while another caller's action keeps it Busy ([`unbusy`]).
 pub fn ask(on: Handle, request: Request) -> Result<(Reply, Option<Handle>), String> {
-    let bytes = fsproto::encode_request(&request);
+    unbusy(
+        || ask_once(on, &request),
+        |(reply, _)| fsproto::busy::is_busy(reply),
+    )
+}
+
+fn ask_once(on: Handle, request: &Request) -> Result<(Reply, Option<Handle>), String> {
+    let bytes = fsproto::encode_request(request);
     let mut reply = alloc::vec![0u8; fsproto::MAX_MESSAGE];
     let mut moved = [Handle::NONE; MAX_TRANSFER];
     let (len, came) = sys::call_h(on, &bytes, &mut reply, CALL_MS, &[], &mut moved)
@@ -192,7 +214,17 @@ impl Kaifs {
         format!("{}.mark", self.name)
     }
 
+    /// A failed store request ends the open action: `fs` may have dropped it
+    /// ([`Error::Dropped`], which a read that writes out the pending run can
+    /// answer too), and a retry that wrote on with `open` still set would land
+    /// outside any action. Aborting is always safe, since the mark names only
+    /// what was committed: the resume fetches the rest again. A short read is
+    /// no failure of the store and leaves it.
     fn failed(&mut self, why: String, what: &'static str) -> DownloadError {
+        if self.open && what != SHORT_READ {
+            let _ = ask(self.dir, Request::Abort);
+            self.open = false;
+        }
         self.why = Some(why);
         DownloadError::Store(what)
     }

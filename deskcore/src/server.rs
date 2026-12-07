@@ -32,6 +32,13 @@ const MAX_DAMAGE_PX: u32 = 1 << 20;
 /// the desk keeps.
 pub const MAX_BUFFER_PX: u32 = 16_384;
 
+/// The pages a pool of `size` bytes, as its client states it, must hold:
+/// `desktop` maps the `Shm` only if it holds that many, so a buffer inside the
+/// stated size is never past the pages really mapped (#22 of the bug hunt).
+pub fn pool_pages(size: u32) -> u64 {
+    u64::from(size).div_ceil(surfabi::header::PAGE as u64)
+}
+
 /// The most detents one wheel event carries to a client.
 pub const MAX_DETENTS: i32 = 120;
 
@@ -197,6 +204,12 @@ impl Client {
     /// change (`surfabi`'s `Theme`).
     pub fn theme(&mut self, name: &str) {
         self.send(REGISTRY, Event::Theme(name));
+    }
+
+    /// Tells the client the desktop's whole appearance (`kai-appearance 1`
+    /// text), so it paints and lays out as the desktop does (`surfabi`'s `Look`).
+    pub fn look(&mut self, appearance: &str) {
+        self.send(REGISTRY, Event::Look(appearance));
     }
 
     fn send(&mut self, object: u32, event: Event) {
@@ -510,6 +523,23 @@ impl Client {
                         needs.push(Need::Closed { window });
                         self.apply(&effects);
                         self.share(&effects);
+                    }
+                }
+                // H3-27: a window's other objects end with it, so a window
+                // opened and closed for ever fills neither the connection's
+                // table nor the heap with the trees of windows gone. A surface
+                // still a toplevel's is refused: its role goes first, as in
+                // Wayland.
+                Request::SurfaceDestroy => {
+                    if self.surface(header.object)?.toplevel.is_some() {
+                        return Err(Error::BadArg);
+                    }
+                    self.surfaces.retain(|s| s.id != header.object);
+                }
+                Request::A11yDestroy => {
+                    if let Ok(surface) = self.surface_of_a11y(header.object) {
+                        surface.a11y = None;
+                        surface.pending.clear();
                     }
                 }
                 // The rest asks nothing of the desk yet (popups and the panel).

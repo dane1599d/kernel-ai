@@ -1,28 +1,36 @@
 //! Building QEMU command lines and running QEMU, interactively or as a test.
 
-use crate::cases::TestCase;
 use crate::disk::{BASE_MEMORY_MIB, ModelDisk};
 use crate::options::Sizing;
 use crate::{Accel, Firmware};
-use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
+use std::process::Command;
 use std::thread;
-use std::time::{Duration, Instant};
 
+mod boot;
 mod console;
 mod keys;
-mod net;
+pub mod net;
+mod retry;
+mod run;
+mod shutdown;
 
-use console::{CPU_LINE, ci_warning, forbidden_verdict};
+#[cfg(test)]
+pub use boot::boot_from_disk_on;
+pub use boot::{
+    BootDisk, boot_from_disk, boot_from_image, boot_from_slots, import_disk_args, update_disk_args,
+};
+#[cfg(test)]
+use console::ci_warning;
 pub use console::{from_programs, without_stamp};
+#[cfg(test)]
 use keys::Typist;
 #[cfg(test)]
 use net::command_word;
 use net::{NET_DEVICE, USER_NET};
-pub use net::{forward_https, input_args, net_behind_bridge};
+pub use net::{forward_https, input_args, net_behind_bridge, net_without_vectors, netdev_from_env};
+pub use run::{TestRun, run_test};
 
 /// QEMU exit status for `isa-debug-exit` value 0x10: (0x10 << 1) | 1.
 pub(crate) const QEMU_PASS: i32 = 33;
@@ -88,9 +96,24 @@ pub fn args(
     sizing: Sizing,
 ) -> Vec<String> {
     let memory = format!("{}M", vm_memory_mib(disk, sizing));
+    // G56: `--no-8042` takes the 8042 away, and QEMU's FADT then says so;
+    // G57: `--no-hpet` the HPET, and its ACPI table with it.
+    let machine = match (sizing.no_8042, sizing.no_hpet) {
+        (false, false) => "q35",
+        (true, false) => "q35,i8042=off",
+        (false, true) => "q35,hpet=off",
+        (true, true) => "q35,i8042=off,hpet=off",
+    };
+    // The IOMMU before every PCI device, so it takes the first free slot
+    // (00:02.0, as acpitables' IVRS fixtures were captured).
+    let iommu: &[&str] = if sizing.iommu {
+        &["-device", "amd-iommu"]
+    } else {
+        &[]
+    };
     let mut args: Vec<String> = [
         "-machine",
-        "q35",
+        machine,
         "-m",
         memory.as_str(),
         "-no-reboot",
@@ -98,6 +121,12 @@ pub fn args(
         "stdio",
         "-device",
         "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        // The hardware watchdog (ADR 0008 §5): the kernel arms it from the PCI
+        // bind on a boot of slot A or B whose lever runs, keeps it armed only
+        // for a trial, and its reset is QEMU's default action. At slot 0x1e,
+        // which q35 leaves free, so no other device's address moves.
+        "-device",
+        "i6300esb,addr=0x1e",
         "-netdev",
         USER_NET,
         "-device",
@@ -106,6 +135,9 @@ pub fn args(
     .iter()
     .map(|s| s.to_string())
     .collect();
+    for (at, word) in iommu.iter().enumerate() {
+        args.insert(2 + at, word.to_string());
+    }
     args.push("-smp".into());
     args.push(vm_cpus(accel, sizing).to_string());
     args.push("-drive".into());
@@ -121,12 +153,14 @@ pub fn args(
     if let Some(disk) = disk {
         args.extend(disk.qemu_args());
     }
-    let (accel_name, cpu) = match accel {
-        // -cpu max exposes SMEP, SMAP and UMIP wherever the accelerator can.
-        Accel::Kvm => ("kvm", "max"),
-        Accel::Whpx => ("whpx", "max"),
-        Accel::Tcg | Accel::Auto => ("tcg", "max"),
+    let accel_name = match accel {
+        Accel::Kvm => "kvm",
+        Accel::Whpx => "whpx",
+        Accel::Tcg | Accel::Auto => "tcg",
     };
+    // -cpu max exposes SMEP, SMAP and UMIP wherever the accelerator can;
+    // `--cpu-model` names a real core's set instead (G56).
+    let cpu = sizing.cpu_model.unwrap_or("max");
     args.extend([
         "-accel".into(),
         accel_name.into(),
@@ -139,89 +173,8 @@ pub fn args(
     args
 }
 
-/// The image case: builds the GPT disk image of `esp` as `target/boot.img` and
-/// boots from it in place of the directory ESP.
-pub fn boot_from_image(args: &mut [String], esp: &Path, target_dir: &Path) -> Result<(), String> {
-    let bytes = crate::image::build(esp, &target_dir.join(IMAGE))?;
-    println!("xtask: boot image {IMAGE}, {} MiB", bytes >> 20);
-    let drive = args
-        .iter_mut()
-        .find(|arg| *arg == ESP_DRIVE)
-        .ok_or("no directory ESP drive to replace")?;
-    *drive = format!("format=raw,file={IMAGE}");
-    Ok(())
-}
-
-/// The slot cases: builds the R/A/B disk of `esp` (ADR 0008) as
-/// `target/slots.img` and boots from it in place of the directory ESP. With
-/// `keep_b`, slot B keeps what the last boot left in it (a resumed download).
-pub fn boot_from_slots(
-    args: &mut Vec<String>,
-    esp: &Path,
-    target_dir: &Path,
-    cmdline: &str,
-    record: &str,
-    keep_b: bool,
-) -> Result<(), String> {
-    let out = target_dir.join(SLOTS_IMAGE);
-    let bytes = match keep_b {
-        true => crate::image::slots::build_keeping_b(esp, &out, cmdline, record)?,
-        false => crate::image::slots::build(esp, &out, cmdline, record)?,
-    };
-    println!("xtask: slot disk {SLOTS_IMAGE}, {} MiB", bytes >> 20);
-    boot_from_disk(args, SLOTS_IMAGE)
-}
-
-/// Boots from the disk image `name` (relative to `target/`, or absolute) in
-/// place of the directory ESP, on virtio-blk, so the kernel reaches the slots
-/// (`updated`'s SLOT_* calls) as an installed system reaches its one disk.
-pub fn boot_from_disk(args: &mut Vec<String>, name: &str) -> Result<(), String> {
-    let at = args
-        .iter()
-        .position(|arg| arg == ESP_DRIVE)
-        .ok_or("no directory ESP drive to replace")?;
-    args[at] = format!("if=none,id=slots,format=raw,file={name}");
-    args.splice(
-        at + 1..at + 1,
-        [
-            "-device".to_string(),
-            "virtio-blk-pci,drive=slots,serial=kai-boot,bootindex=0".to_string(),
-        ],
-    );
-    Ok(())
-}
-
-/// The update disk `name` in `target/`, read-only, found by its serial.
-pub fn update_disk_args(name: &str) -> [String; 4] {
-    [
-        "-drive".into(),
-        format!("if=none,id=update,format=raw,readonly=on,file={name}"),
-        "-device".into(),
-        "virtio-blk-pci,drive=update,serial=kai-update".into(),
-    ]
-}
-
-/// QEMU arguments attaching `name`, a file in `target/` as the update disk is,
-/// read-only as the import disk, by its serial (`kabi::update::IMPORT_SERIAL`).
-pub fn import_disk_args(name: &str) -> [String; 4] {
-    [
-        "-drive".into(),
-        format!("if=none,id=import,format=raw,readonly=on,file={name}"),
-        "-device".into(),
-        format!(
-            "virtio-blk-pci,drive=import,serial={}",
-            kabi::update::IMPORT_SERIAL
-        ),
-    ]
-}
-
-/// The slot cases' disk, in `target/`.
-const SLOTS_IMAGE: &str = "slots.img";
-
 /// The directory ESP, as QEMU's virtual FAT drive.
 const ESP_DRIVE: &str = "format=raw,file=fat:rw:esp";
-/// The image case's disk, in `target/`.
-const IMAGE: &str = "boot.img";
 
 /// Asks the OS for a free local port. QEMU binds it right after, so a clash is unlikely.
 pub fn free_port() -> Result<u16, String> {
@@ -241,231 +194,88 @@ pub fn run_interactive(qemu: &Path, args: &[String], target_dir: &Path) -> Resul
     Ok(())
 }
 
-pub struct TestRun<'a> {
-    pub case: &'a TestCase,
-    pub accel: Accel,
-    pub timeout: Duration,
-    /// TCP port of the QEMU human monitor, used to inject keystrokes.
-    pub monitor: u16,
-    /// TCP port of QMP, for the case's `@` lines.
-    pub qmp: Option<u16>,
-    /// Lines the console must show exactly, worked out on the host (the
-    /// `local-ask` case's golden answer).
-    pub exact: Vec<String>,
-    /// More text the console must contain, besides the case's own.
-    pub contains: Vec<String>,
-    /// A power cut: once a kernel line containing this text appears, QEMU is
-    /// killed this much later, and the boot counts as done.
-    pub cut: Option<(String, Duration)>,
-    /// The case's `differs` text, and where the rest of the first kernel line
-    /// containing it is put.
-    pub capture: Option<(&'static str, Arc<Mutex<Option<String>>>)>,
-}
-
-pub fn run_test(
-    qemu: &Path,
-    args: &[String],
-    target_dir: &Path,
-    run: &TestRun,
-) -> Result<(), String> {
-    let (accel, timeout, monitor, qmp) = (run.accel, run.timeout, run.monitor, run.qmp);
-    let (stages, keys_on, stops) = (run.case.keys, run.case.keys_on, run.case.stops);
-    let forbid = run.case.forbid;
-    let expect: Vec<String> = run
-        .case
-        .expect
-        .iter()
-        .map(|text| text.to_string())
-        .collect();
-    let expect = [expect, run.contains.clone()].concat();
-    let exact: Vec<String> = run
-        .exact
-        .iter()
-        .cloned()
-        .chain(run.case.exact.iter().map(|line| line.to_string()))
-        .collect();
-    let started = Instant::now();
-    let mut child = crate::wsl::command(qemu)
-        .current_dir(target_dir)
-        .args(args)
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start QEMU: {e}"))?;
-    let stdout = child.stdout.take().ok_or("QEMU stdout was not captured")?;
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let (cut_tx, cut_rx) = mpsc::channel();
-    let (seen_tx, seen_rx) = mpsc::channel();
-    let cut_at = run.cut.clone();
-    let capture = run.capture.clone();
-    let all = (expect.clone(), exact.clone(), None, Vec::new(), None);
-    // The echo runs apart from the reader, as in icount.rs: printing to a slow CI
-    // log must never stop QEMU's output being read. A full pipe makes QEMU hold
-    // the serial port busy, and the guest then waits for it with interrupts off,
-    // so its CPUs miss ticks (#46 measured stalls of 100-770 ms under KVM).
-    let (echo_tx, echo_rx) = mpsc::channel::<String>();
-    let echo = thread::spawn(move || {
-        for line in echo_rx {
-            println!("  | {line}");
-        }
-    });
-    let reader = thread::spawn(move || {
-        let mut measure_start = None;
-        let mut stage = 0;
-        let mut typist = Typist::new(monitor, qmp);
-        let (mut missing, mut unseen) = (expect, exact);
-        let mut cpu_line = None;
-        let mut warnings = Vec::new();
-        let mut forbidden: Option<String> = None;
-        for raw in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let _ = echo_tx.send(raw.clone());
-            let line = without_stamp(&raw).to_string();
-            // A forbidden text fails the case from any program's line too.
-            if forbidden.is_none() && forbid.iter().any(|text| line.contains(text)) {
-                forbidden = Some(line.trim_end().to_string());
-            }
-            missing.retain(|text| !line.contains(text.as_str()));
-            unseen.retain(|text| line.trim_end_matches('\r') != text);
-            if stops && missing.is_empty() && unseen.is_empty() {
-                let _ = seen_tx.send(());
-            }
-            // A named line sends the next stage, whoever printed it.
-            if let (Some(&on), Some(&keys)) = (keys_on.get(stage), stages.get(stage))
-                && line.contains(on)
-            {
-                stage += 1;
-                typist.send(keys);
-            }
-            if let Some(text) = ci_warning(&line) {
-                warnings.push(text.to_string());
-            }
-            if cpu_line.is_none() && !from_programs(&line) && line.contains(CPU_LINE) {
-                cpu_line = Some(line.trim_end_matches('\r').to_string());
-            }
-            // Text from ring 3 (`[name] ...`) or the shell (`= ...`, `! ...`, `? ...`) may
-            // say anything, and a `screen:` row copies whatever the screen shows, so
-            // none of them counts as a kernel marker.
-            if from_programs(&line) {
-                continue;
-            }
-            if let Some((text, slot)) = &capture
-                && let Some((_, rest)) = line.split_once(text)
-                && let Ok(mut slot) = slot.lock()
-                && slot.is_none()
-            {
-                *slot = Some(rest.trim_end_matches('\r').to_string());
-            }
-            if let Some((text, _)) = &cut_at
-                && line.contains(text.as_str())
-            {
-                let _ = cut_tx.send(Instant::now());
-            }
-            if line.contains("boot-ok") {
-                let _ = ready_tx.send(started.elapsed());
-            } else if line.contains("skip keys") {
-                stage += 1;
-            } else if keys_on.is_empty() && line.contains("ready for keys") {
-                if let Some(&keys) = stages.get(stage) {
-                    stage += 1;
-                    typist.send(keys);
-                }
-            } else if line.contains("measure-start") {
-                measure_start = Some(Instant::now());
-            } else if line.contains("measure-end")
-                && let Some(start) = measure_start
-            {
-                println!(
-                    "xtask: host wall time for the measurement: {} ms",
-                    start.elapsed().as_millis()
-                );
-            }
-        }
-        (missing, unseen, cpu_line, warnings, forbidden)
-    });
-    let mut cut_seen = None;
-    let mut stopped = false;
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|e| format!("waiting on QEMU: {e}"))?
-        {
-            break status;
-        }
-        if seen_rx.try_recv().is_ok() {
-            // Every expected line is in: nothing more is waited for.
-            let _ = child.kill();
-            stopped = true;
-            break child.wait().map_err(|e| format!("waiting on QEMU: {e}"))?;
-        }
-        cut_seen = cut_seen.or_else(|| cut_rx.try_recv().ok());
-        if let (Some(seen), Some((_, delay))) = (cut_seen, &run.cut)
-            && seen.elapsed() >= *delay
-        {
-            // The power goes: QEMU stops at once, mid-write.
-            let _ = child.kill();
-            let _ = child.wait();
-            let forbidden = reader.join().ok().and_then(|(.., forbidden)| forbidden);
-            let _ = echo.join();
-            println!("xtask: power cut {} ms after the line", delay.as_millis());
-            // A cut boot still fails on a forbidden line it printed first.
-            return forbidden_verdict(forbidden);
-        }
-        if started.elapsed() > timeout {
-            // Where every vCPU is, before QEMU goes: a silent hang shows its code.
-            crate::hang::dump(
-                monitor,
-                &target_dir.join("esp/boot").join(crate::esp::BUNDLE),
-            );
-            let _ = child.kill();
-            let _ = child.wait();
-            // A forbidden line before the hang is often why: say it too.
-            let forbidden = reader.join().ok().and_then(|(.., forbidden)| forbidden);
-            let _ = echo.join();
-            let seen = forbidden.map_or_else(String::new, |line| {
-                format!("; a forbidden line was on the console first: {line}")
-            });
-            return Err(format!("timed out after {} s{seen}", timeout.as_secs()));
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
-    let (missing, unseen, cpu_line, warnings, forbidden) = reader.join().unwrap_or(all);
-    // Every echoed line is out before the verdict.
-    let _ = echo.join();
-    for text in warnings {
-        println!("::warning::{text}");
-    }
-    if let Some(line) = cpu_line {
-        println!("xtask: guest {}", &line[line.find(CPU_LINE).unwrap_or(0)..]);
-    }
-    if let Ok(elapsed) = ready_rx.try_recv() {
-        println!(
-            "xtask: boot-to-ready {} ms (accel {:?}, includes firmware)",
-            elapsed.as_millis(),
-            accel
-        );
-    }
-    // Before QEMU's own verdict: a forbidden line is said however the run ended.
-    forbidden_verdict(forbidden)?;
-    let reset = run.case.resets && status.code() == Some(0);
-    if stopped {
-        println!("xtask: every expected line seen; QEMU stopped");
-    } else if status.code() != Some(QEMU_PASS) && !reset {
-        return Err(format!("FAIL: QEMU exited with {status}"));
-    }
-    if !missing.is_empty() {
-        return Err(format!("FAIL: never saw {missing:?} on the console"));
-    }
-    if !unseen.is_empty() {
-        return Err(format!("FAIL: never saw the exact lines {unseen:?}"));
-    }
-    println!("xtask: PASS");
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        Typist, ci_warning, command_word, forward_https, from_programs, model_sizing, without_stamp,
+        Typist, ci_warning, command_word, forward_https, from_programs, input_args, model_sizing,
+        without_stamp,
     };
+    use crate::Firmware;
+    use crate::cases::{TestCase, case};
+    use std::path::PathBuf;
+
+    /// A power-off or reset case gets a QMP socket for its verdict, and may not
+    /// share it with `@` lines.
+    #[test]
+    fn a_power_off_or_reset_case_gets_qmp_and_sends_no_at_lines() {
+        for (powers_off, resets) in [(true, false), (false, true)] {
+            let judged = TestCase {
+                powers_off,
+                resets,
+                ..case("judged", "test=power-off")
+            };
+            let (args, port) = input_args(&judged, false).unwrap();
+            assert!(port.is_some());
+            assert!(args.iter().any(|arg| arg == "-qmp"));
+            let typed = TestCase {
+                powers_off,
+                resets,
+                keys: &[&["@{\"execute\":\"stop\"}"]],
+                ..case("typed", "test=power-off")
+            };
+            let refused = input_args(&typed, false).unwrap_err();
+            assert!(refused.contains("cannot send @ lines"), "{refused}");
+        }
+        assert_eq!(input_args(&case("plain", "test=x"), false).unwrap().1, None);
+    }
+
+    /// G56: with no 8042, a case that types keys gets a USB keyboard; one that
+    /// types none, or brings its own, gets no other.
+    #[test]
+    fn with_no_8042_a_case_that_types_gets_a_usb_keyboard() {
+        let keyboards = |case: &TestCase, no_8042| {
+            let (args, _) = input_args(case, no_8042).unwrap();
+            args.iter()
+                .filter(|arg| arg.starts_with("usb-kbd,"))
+                .count()
+        };
+        let typed = TestCase {
+            keys: &[&["k", "a", "i", "ret"]],
+            ..case("typed", "test=sched")
+        };
+        assert_eq!(keyboards(&typed, true), 1);
+        assert_eq!(keyboards(&typed, false), 0);
+        assert_eq!(keyboards(&case("plain", "test=x"), true), 0);
+        // Its own keyboard, options and all, is the only one.
+        for usb in [&["usb-kbd", "usb-tablet"][..], &["usb-kbd,id=kbd1,port=1"]] {
+            assert_eq!(keyboards(&TestCase { usb, ..typed }, true), 1, "{usb:?}");
+        }
+    }
+
+    /// An `hda` case gets ICH6's HD Audio controller, QEMU's duplex codec on
+    /// its link, and a WAV backend for the codec's output.
+    #[test]
+    fn an_hda_case_gets_the_controller_codec_and_a_wav() {
+        let hda = TestCase {
+            hda: true,
+            ..case("hda", "test=hda")
+        };
+        let (args, port) = input_args(&hda, false).unwrap();
+        assert_eq!(port, None);
+        assert_eq!(
+            args,
+            [
+                "-audiodev",
+                "wav,id=kai-audio,path=hda.wav",
+                "-device",
+                "intel-hda,id=kai-hda",
+                "-device",
+                "hda-duplex,bus=kai-hda.0,audiodev=kai-audio",
+            ]
+        );
+        let (plain, _) = input_args(&case("plain", "test=x"), false).unwrap();
+        assert!(plain.is_empty());
+    }
 
     /// A stamped line matches as the same line without its stamp; a program's
     /// `[name] ` and anything stamp-like but not a stamp stay.
@@ -600,10 +410,7 @@ mod tests {
 
     #[test]
     fn a_model_gets_every_host_core_up_to_eight_under_acceleration() {
-        let none = Sizing {
-            cpus: None,
-            mem_mib: None,
-        };
+        let none = Sizing::default();
         let cpus = |accel, host| model_sizing(accel, none, host).cpus;
         assert_eq!(cpus(Accel::Kvm, 16), Some(8));
         assert_eq!(cpus(Accel::Whpx, 6), Some(6));
@@ -613,5 +420,125 @@ mod tests {
             ..none
         };
         assert_eq!(model_sizing(Accel::Kvm, asked, 16).cpus, Some(2));
+    }
+
+    #[test]
+    fn qemu_args_use_relative_drives_and_debug_exit() {
+        let firmware = Firmware {
+            code: PathBuf::from("code.fd"),
+            vars: PathBuf::from("target/ovmf-vars.fd"),
+        };
+        let list = super::args(&firmware, Accel::Tcg, true, None, Default::default());
+        assert!(list.contains(&"format=raw,file=fat:rw:esp".to_string()));
+        assert!(list.windows(2).any(|w| w[0] == "-m" && w[1] == "512M"));
+        let sized = Sizing {
+            cpus: Some(8),
+            mem_mib: Some(6144),
+            ..Sizing::default()
+        };
+        let big = super::args(&firmware, Accel::Kvm, true, None, sized);
+        assert!(big.windows(2).any(|w| w[0] == "-m" && w[1] == "6144M"));
+        assert!(big.windows(2).any(|w| w[0] == "-smp" && w[1] == "8"));
+        let small = Sizing {
+            mem_mib: Some(256),
+            ..Sizing::default()
+        };
+        // Never below what the base system (or a model disk) needs.
+        let floor = super::args(&firmware, Accel::Kvm, true, None, small);
+        assert!(floor.windows(2).any(|w| w[0] == "-m" && w[1] == "512M"));
+        assert!(!list.iter().any(|arg| arg == "-blockdev"));
+        assert!(list.contains(&"isa-debug-exit,iobase=0xf4,iosize=0x04".to_string()));
+        assert!(list.windows(2).any(|w| w[0] == "-accel" && w[1] == "tcg"));
+        assert!(
+            list.windows(2)
+                .any(|w| w[0] == "-display" && w[1] == "none")
+        );
+        assert!(list.windows(2).any(|w| w[0] == "-machine" && w[1] == "q35"));
+        assert!(list.windows(2).any(|w| w[0] == "-cpu" && w[1] == "max"));
+    }
+
+    #[test]
+    fn a_board_shape_names_the_cpu_model_and_drops_the_8042() {
+        let firmware = Firmware {
+            code: PathBuf::from("code.fd"),
+            vars: PathBuf::from("target/ovmf-vars.fd"),
+        };
+        let shaped = Sizing {
+            cpu_model: Some("EPYC-Genoa"),
+            no_8042: true,
+            no_hpet: true,
+            ..Sizing::default()
+        };
+        let list = super::args(&firmware, Accel::Kvm, true, None, shaped);
+        assert!(
+            list.windows(2)
+                .any(|w| w[0] == "-cpu" && w[1] == "EPYC-Genoa")
+        );
+        assert!(
+            list.windows(2)
+                .any(|w| w[0] == "-machine" && w[1] == "q35,i8042=off,hpet=off")
+        );
+    }
+
+    /// The IOMMU comes right after the machine, ahead of every device, and
+    /// only for a case that asks.
+    #[test]
+    fn an_iommu_case_gets_amd_iommu_ahead_of_the_devices() {
+        let firmware = Firmware {
+            code: PathBuf::from("code.fd"),
+            vars: PathBuf::from("target/ovmf-vars.fd"),
+        };
+        let sizing = Sizing {
+            iommu: true,
+            ..Sizing::default()
+        };
+        let list = super::args(&firmware, Accel::Kvm, true, None, sizing);
+        assert_eq!(list[..4], ["-machine", "q35", "-device", "amd-iommu"]);
+        let plain = super::args(&firmware, Accel::Kvm, true, None, Sizing::default());
+        assert!(!plain.iter().any(|w| w == "amd-iommu"));
+    }
+}
+
+/// `-rtc base=` the host's UTC time plus `ahead`, for a boot whose firmware
+/// date must be later than the boot before it on the same disk (`memvol`'s
+/// second boot); none without one, and QEMU's clock is the host's.
+pub fn rtc_args(ahead: Option<std::time::Duration>) -> Vec<String> {
+    let Some(ahead) = ahead else {
+        return Vec::new();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    vec![
+        "-rtc".into(),
+        format!("base={}", utc((now + ahead).as_secs())),
+    ]
+}
+
+/// `secs` since 1970 as QEMU's `YYYY-MM-DDTHH:MM:SS`, UTC (Howard Hinnant's
+/// days-to-civil).
+fn utc(secs: u64) -> String {
+    let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (h, m, s) = (rest / 3600, rest / 60 % 60, rest % 60);
+    format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}")
+}
+
+#[cfg(test)]
+mod rtc_tests {
+    #[test]
+    fn utc_writes_qemus_date() {
+        assert_eq!(super::utc(0), "1970-01-01T00:00:00");
+        assert_eq!(super::utc(951_782_400 + 3_661), "2000-02-29T01:01:01");
+        assert_eq!(super::utc(1_798_761_599), "2026-12-31T23:59:59");
+        assert!(super::rtc_args(None).is_empty());
     }
 }

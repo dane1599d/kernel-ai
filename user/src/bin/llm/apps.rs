@@ -14,25 +14,31 @@ use user::println;
 #[derive(Default)]
 pub struct Apps {
     rows: AppRows,
-    /// (app, its answer's `version` line) of the last request's apps.
+    /// (app, its answer's `version` line) of the last request's apps, sorted
+    /// by app (`apps::key`).
     key: Vec<(String, String)>,
 }
 
 impl Apps {
     /// A new grammar for `wire` (an `act` request's `apps`), or `None` when
-    /// its apps are those of the grammar in use.
-    pub fn update(&mut self, wire: &str) -> Option<local::act::Grammar> {
-        let Some(entries) = apps::entries(wire) else {
+    /// its apps are those of the grammar in use. `count` is the model's
+    /// tokenizer: the apps turn is held to its budget in real tokens.
+    pub fn update(
+        &mut self,
+        wire: &str,
+        count: &dyn Fn(&str) -> usize,
+    ) -> Option<local::act::Grammar> {
+        let Some(mut entries) = apps::entries(wire) else {
             println!("llm: the request's apps are malformed; keeping the last");
             return None;
         };
-        let key: Vec<(String, String)> = entries
-            .iter()
-            .map(|(app, answer)| {
-                let head = answer.lines().next().unwrap_or("");
-                (String::from(*app), String::from(head))
-            })
-            .collect();
+        // By name: the shell lists running apps first, so the same apps come in
+        // another order as one starts or stops. Sorted, the apps turn (and the
+        // act slot's cached prefix) is the same for the same apps however they
+        // came, and the apps past the budget are the last by name.
+        entries.sort_by_key(|(app, _)| *app);
+        // In any order: the same set of (app, version) keeps the grammar.
+        let key = apps::key(&entries);
         if key == self.key {
             return None;
         }
@@ -44,26 +50,37 @@ impl Apps {
                 println!("llm: {why}");
                 continue;
             }
+            let rows = self.rows.rows_of(app);
+            // One app's rows the decoder cannot steer leave that app out, not
+            // every app (audit, lane M items 3 and 5).
+            if !local::act::decodable(&rows) {
+                println!(
+                    "llm: {app}'s rows have an argument the model cannot be held to; left out"
+                );
+                continue;
+            }
             groups.push(AppGroup {
                 app: String::from(*app),
-                rows: self.rows.rows_of(app),
+                rows,
             });
         }
-        let grammar = match local::act::grammar_with(&groups) {
+        // These apps are tried once: a failure is not built, and leaked, again
+        // on every request.
+        self.key = key;
+        let grammar = match local::act::grammar_counted(&groups, count) {
             Ok(grammar) => grammar,
             Err(error) => {
                 println!("llm: the apps' rows do not decode ({error}); keeping the last");
                 return None;
             }
         };
-        let (_, left_out) = apps::turn(&groups);
+        let (_, left_out) = apps::turn_counted(&groups, count);
         if !left_out.is_empty() {
             println!(
                 "llm: past the apps budget, left out: {}",
                 left_out.join(" ")
             );
         }
-        self.key = key;
         println!("llm: {} apps in the act prompt", grammar.apps().len());
         Some(grammar)
     }

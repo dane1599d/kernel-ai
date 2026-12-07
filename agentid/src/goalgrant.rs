@@ -16,8 +16,10 @@
 //!   group that holds one, is refused whole ([`GrantRefused::SendsOrInstalls`]): a
 //!   change that reaches past the machine (`open_world` and not read-only) or that
 //!   installs, removes or switches code or a model (`INSTALL_ROWS`), or that changes
-//!   what apps may reach (`PERMISSION_ROWS`). The person can still do those with
+//!   what apps or goals may reach (`PERMISSION_ROWS`). The person can still do those with
 //!   their own line.
+//! - **It never covers a memory write** (`MEMORY_ROWS`): a scope that names one,
+//!   or a group that holds one, is refused whole ([`GrantRefused::Memory`]).
 //! - **It ends with the goal.** [`Roster::revoke_goal`] drops it, and a call that
 //!   waited (for a yes, in a queue) is refused when it is checked again.
 
@@ -45,9 +47,33 @@ pub const INSTALL_ROWS: &[&str] = &[
     "tune",
     "tune_undo",
 ];
-/// Rows that change what apps may reach (the person's site grants): never in a
-/// goal's ceiling, since a goal that could restore a grant could widen itself.
-pub const PERMISSION_ROWS: &[&str] = &["grant_revoke", "grant_restore"];
+/// Rows that change what apps or goals may reach (the person's site grants, and
+/// the goals themselves): never in a goal's ceiling, since a goal that could
+/// restore a grant, or set or resume a goal, could widen itself.
+pub const PERMISSION_ROWS: &[&str] = &[
+    "grant_revoke",
+    "grant_restore",
+    "goal_set",
+    "goal_pause",
+    "goal_resume",
+    "goal_extend",
+    "goal_answer",
+    "goal_cancel",
+    // An agent's tokens a day (F5): a goal that could raise them, the `goals`
+    // agent's own among them, could widen itself.
+    "agent_quota_set",
+];
+/// Rows that write the person's memories (ADR 0013 section 3: an agent writes
+/// only to its own scope, and only with `memory write` in its manifest; `goals`
+/// has neither): never in a goal's ceiling, since a goal that could remember or
+/// forget could shape the State lines of later requests. `memory_list` and
+/// `memory_search` are reads.
+pub const MEMORY_ROWS: &[&str] = &[
+    "memory_remember",
+    "memory_edit",
+    "memory_forget",
+    "memory_forget_all",
+];
 /// The most goals that hold a ceiling at once (goalcore keeps at most this many).
 pub const MAX_GOAL_GRANTS: usize = 16;
 
@@ -64,6 +90,8 @@ pub enum GrantRefused {
     SendsOrInstalls(String),
     /// A scope entry is, or covers, a row that changes what apps may reach.
     Permissions(String),
+    /// A scope entry is, or covers, a row that writes the person's memories.
+    Memory(String),
     /// A scope entry is a row that never runs.
     Never(String),
     /// The scope names no row.
@@ -84,7 +112,11 @@ impl fmt::Display for GrantRefused {
             ),
             Self::Permissions(r) => write!(
                 f,
-                "{r}: a goal may not change what apps may reach; do that with your own line"
+                "{r}: a goal may not change what apps or goals may reach; do that with your own line"
+            ),
+            Self::Memory(r) => write!(
+                f,
+                "{r}: a goal may not change your memories; do that with your own line"
             ),
             Self::Never(r) => write!(f, "{r}: that action never runs"),
             Self::Empty => f.write_str("a goal needs at least one action"),
@@ -141,6 +173,9 @@ impl Roster {
                 if PERMISSION_ROWS.contains(&action.name) {
                     return Err(GrantRefused::Permissions(action.name.to_string()));
                 }
+                if MEMORY_ROWS.contains(&action.name) {
+                    return Err(GrantRefused::Memory(action.name.to_string()));
+                }
                 if agentabi::derive(action) == Tier::Never {
                     return Err(GrantRefused::Never(action.name.to_string()));
                 }
@@ -160,7 +195,25 @@ impl Roster {
 
     /// Drops goal `goal`'s ceiling, when it ends, is cancelled or is forgotten.
     pub fn revoke_goal(&mut self, goal: u64) -> bool {
+        self.goal_folders.remove(&goal);
         self.goal_grants.remove(&goal).is_some()
+    }
+
+    /// Keeps the folders the person approved for goal `goal`, beside its
+    /// ceiling: only a goal that holds one keeps them, and they go with it.
+    pub fn keep_goal_folders(&mut self, goal: u64, folders: &[String]) -> bool {
+        if !self.goal_grants.contains_key(&goal) {
+            return false;
+        }
+        self.goal_folders.insert(goal, folders.to_vec());
+        true
+    }
+
+    /// The folders goal `goal` may act in, if it holds a ceiling: none kept
+    /// is no folder at all.
+    pub fn goal_folders(&self, goal: u64) -> Option<&[String]> {
+        self.goal_grants.get(&goal)?;
+        Some(self.goal_folders.get(&goal).map_or(&[][..], Vec::as_slice))
     }
 
     /// The rows goal `goal` may call, if it holds a ceiling.
@@ -205,6 +258,10 @@ impl Roster {
         // A send, install or permission row is refused even if a ceiling named it.
         let never = sends_or_installs(action) || PERMISSION_ROWS.contains(&action.name);
         if !(is_goals && held) || never {
+            return Err(Denied::OutsideGrants);
+        }
+        // So is a memory write.
+        if MEMORY_ROWS.contains(&action.name) {
             return Err(Denied::OutsideGrants);
         }
         Ok(Admission::for_goal(caller.clone(), action.name, goal))

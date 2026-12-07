@@ -75,6 +75,14 @@ pub enum Error {
     Revoked,
 }
 
+/// A refused [`Table::replace_raw`]: why, and the entry it closed anyway
+/// (`None` when the handle named nothing, so nothing was closed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub error: Error,
+    pub closed: Option<Entry>,
+}
+
 impl From<Error> for kabi::Error {
     fn from(error: Error) -> kabi::Error {
         match error {
@@ -91,6 +99,9 @@ impl From<Error> for kabi::Error {
 struct Slot {
     generation: u32,
     entry: Option<Entry>,
+    /// Emptied by [`Table::hold`] for a move still under way: off the free
+    /// list, so nothing else is put here until it is put back or released.
+    held: bool,
 }
 
 #[derive(Debug, Default)]
@@ -139,6 +150,7 @@ impl Table {
         self.slots.extend((0..more).map(|_| Slot {
             generation: 1,
             entry: None,
+            held: false,
         }));
         // Lower indexes come out first.
         self.free
@@ -242,7 +254,9 @@ impl Table {
 
     /// [`Table::dup`], under the grant node `grant` instead, so revoking it
     /// revokes the new handle (ADR 0001 D5, D6). The caller checks that it may
-    /// give handles under `grant`.
+    /// give handles under `grant`, and that `grant` is the source's own node or
+    /// below it ([`grant::Tree::may_give_under`]), so revoking that node still
+    /// revokes the copy.
     pub fn dup_under(
         &mut self,
         handle: Handle,
@@ -281,14 +295,36 @@ impl Table {
         rights: Rights,
         live: &dyn Live,
     ) -> Result<Handle, Error> {
-        let entry = self.close(handle)?;
+        self.replace_raw(handle, Some(rights), live)
+            .map_err(|refused| refused.error)
+    }
+
+    /// [`Table::replace`] for a rights word as a call gave it: `None` when it
+    /// has a bit no right has. The old handle is closed either way, and a
+    /// refusal hands back the entry it closed, so the caller lets go of what
+    /// it named as a close would: a `Stream`'s socket (bug hunt 2's H2-17).
+    pub fn replace_raw(
+        &mut self,
+        handle: Handle,
+        rights: Option<Rights>,
+        live: &dyn Live,
+    ) -> Result<Handle, Refused> {
+        let entry = self.close(handle).map_err(|error| Refused {
+            error,
+            closed: None,
+        })?;
+        let refuse = |error| Refused {
+            error,
+            closed: Some(entry),
+        };
+        let rights = rights.ok_or_else(|| refuse(Error::Invalid))?;
         if entry.grant.is_some_and(|grant| !live.alive(grant)) {
-            return Err(Error::Revoked);
+            return Err(refuse(Error::Revoked));
         }
         if !entry.rights.contains(rights) {
-            return Err(Error::Invalid);
+            return Err(refuse(Error::Invalid));
         }
-        self.insert(Entry { rights, ..entry })
+        self.insert(Entry { rights, ..entry }).map_err(refuse)
     }
 
     /// Closes `handle`; its entry, as it was.
@@ -304,29 +340,47 @@ impl Table {
         Ok(entry)
     }
 
-    /// Undoes [`Table::close`] of `handle`: puts `entry` back under the same
-    /// handle value when its slot has stayed empty since (its generation one
-    /// past the handle's, or retired at it), so a caller whose move was
-    /// refused keeps the handles it named. Otherwise the entry goes in as
-    /// [`Table::insert`] puts it; the handle it ends up under.
-    pub fn restore(&mut self, handle: Handle, entry: Entry) -> Result<Handle, Error> {
-        let index = handle.index();
-        let undone = self.slots.get(index).is_some_and(|slot| {
-            slot.entry.is_none()
-                && (slot.generation == handle.generation().wrapping_add(1)
-                    || (slot.generation == handle.generation()
-                        && slot.generation == MAX_GENERATION))
-        });
-        if !undone || handle == Handle::NONE {
-            return self.insert(entry);
-        }
-        if let Some(at) = self.free.iter().position(|&i| usize::from(i) == index) {
-            self.free.remove(at);
-        }
-        let slot = &mut self.slots[index];
-        slot.generation = handle.generation();
+    /// Takes `handle`'s entry out for a move that may yet be refused, keeping
+    /// its slot: `handle` names nothing meanwhile, and no insert takes the
+    /// slot, so [`Table::put_back`] always brings the entry back under the
+    /// same value (audit K #7). [`Table::release`] ends the hold once the
+    /// move is done.
+    pub fn hold(&mut self, handle: Handle) -> Result<Entry, Error> {
+        self.get(handle)?;
+        let slot = &mut self.slots[handle.index()];
+        let entry = slot.entry.take().ok_or(Error::BadHandle)?;
+        slot.held = true;
+        Ok(entry)
+    }
+
+    /// Undoes [`Table::hold`]: `entry` goes back under `handle`, as it was.
+    /// BadHandle when `handle`'s slot is not held for it.
+    pub fn put_back(&mut self, handle: Handle, entry: Entry) -> Result<Handle, Error> {
+        let slot = self.held_slot(handle)?;
+        slot.held = false;
         slot.entry = Some(entry);
         Ok(handle)
+    }
+
+    /// Ends [`Table::hold`] of `handle` for a move that went through: the
+    /// slot is closed as [`Table::close`] closes it. BadHandle when it is not
+    /// held for `handle`.
+    pub fn release(&mut self, handle: Handle) -> Result<(), Error> {
+        let index = handle.index();
+        let slot = self.held_slot(handle)?;
+        slot.held = false;
+        if slot.generation < MAX_GENERATION {
+            slot.generation += 1;
+            self.free.push(index as u16);
+        }
+        Ok(())
+    }
+
+    fn held_slot(&mut self, handle: Handle) -> Result<&mut Slot, Error> {
+        self.slots
+            .get_mut(handle.index())
+            .filter(|slot| slot.held && slot.generation == handle.generation())
+            .ok_or(Error::BadHandle)
     }
 
     /// Every open handle and its entry, by index.

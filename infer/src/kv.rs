@@ -14,6 +14,10 @@ pub struct KvCache {
     kv_dim: usize,
     capacity: usize,
     len: usize,
+    /// One past the furthest position ever written since the last
+    /// [`KvCache::zero_from`] at or below it: past it, every key and value is
+    /// still zero.
+    written: usize,
 }
 
 impl KvCache {
@@ -30,6 +34,7 @@ impl KvCache {
             kv_dim: config.kv_dim(),
             capacity,
             len: 0,
+            written: 0,
         })
     }
 
@@ -49,6 +54,40 @@ impl KvCache {
     /// Forgets every position, for a new conversation.
     pub fn clear(&mut self) {
         self.len = 0;
+    }
+
+    /// Forgets the positions from `pos` on and zeroes their keys and values in
+    /// every layer, as far as any was ever written: a forgotten state's
+    /// numbers are gone from memory too, whatever length it had, and a slot
+    /// written only partway costs only that much.
+    pub fn zero_from(&mut self, pos: usize) {
+        let pos = pos.min(self.capacity);
+        if pos < self.written {
+            for layer in 0..self.shape().0 {
+                let start = (layer * self.capacity) * self.kv_dim;
+                let span = start + pos * self.kv_dim..start + self.written * self.kv_dim;
+                self.keys[span.clone()].fill(0);
+                self.values[span].fill(0);
+            }
+        }
+        self.written = self.written.min(pos);
+        self.len = self.len.min(pos);
+    }
+
+    /// Whether every key and value from position `pos` on is zero, in every
+    /// layer.
+    pub fn zero_past(&self, pos: usize) -> bool {
+        let zero = |half: &[u16]| half.iter().all(|&x| x == 0);
+        (0..self.shape().0).all(|layer| {
+            let tail = self.tail(layer, pos);
+            zero(&self.keys[tail.clone()]) && zero(&self.values[tail])
+        })
+    }
+
+    /// `layer`'s entries from position `pos` (at most the capacity) to its end.
+    fn tail(&self, layer: usize, pos: usize) -> core::ops::Range<usize> {
+        let start = (layer * self.capacity + pos.min(self.capacity)) * self.kv_dim;
+        start..(layer + 1) * self.capacity * self.kv_dim
     }
 
     /// Forgets the positions from `len` on and keeps those before it: the keys and
@@ -80,6 +119,7 @@ impl KvCache {
 
     /// The key and value slots of `layer` at `pos`, to be filled.
     pub(crate) fn slot_mut(&mut self, layer: usize, pos: usize) -> (&mut [u16], &mut [u16]) {
+        self.written = self.written.max(pos + 1);
         let range = self.range(layer, pos);
         (&mut self.keys[range.clone()], &mut self.values[range])
     }
@@ -98,6 +138,7 @@ impl KvCache {
 
     /// The same, to be filled by a restore.
     pub(crate) fn positions_mut(&mut self, layer: usize, n: usize) -> (&mut [u16], &mut [u16]) {
+        self.written = self.written.max(n);
         let start = self.range(layer, 0).start;
         let end = start + n * self.kv_dim;
         (&mut self.keys[start..end], &mut self.values[start..end])

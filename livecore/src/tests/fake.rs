@@ -37,10 +37,16 @@ pub enum Bug {
     /// The candidate (the version that is not quiet) traps on `kadd` while
     /// [`INJECT`] is set.
     Injected,
+    /// Its export's body is this many bytes (below 65,536) instead of the count.
+    Pad(u16),
+    /// Its export has a byte after the body: not one CBOR item.
+    Trailing,
 }
 
 /// Makes every [`Bug::Injected`] candidate trap on its next `kadd`.
 pub static INJECT: AtomicBool = AtomicBool::new(false);
+/// Makes every quiet version's (a standby's) export trap while set.
+pub static INJECT_EXPORT: AtomicBool = AtomicBool::new(false);
 
 /// One version's behaviour.
 #[derive(Clone, Debug)]
@@ -135,6 +141,9 @@ pub struct Fake {
     storage: Storage,
     inputs: Inputs,
     txn: Txn,
+    /// Inside a call (`begin` .. `finish`): storage and effects work only then,
+    /// as wasmhost's do.
+    open: bool,
     /// The storage its lifecycle calls may read ([`Instance::view`]), if the
     /// host gave it one.
     view: Option<Storage>,
@@ -159,7 +168,9 @@ pub fn load(module: &[u8], quiet: bool) -> Result<Fake, Fault> {
         "ExportOlderTrap" => Bug::ExportOlderTrap,
         "Regress" => Bug::Regress,
         "Injected" => Bug::Injected,
+        "Trailing" => Bug::Trailing,
         other if other.starts_with("HealthAt(") => Bug::HealthAt(number_in(other)),
+        other if other.starts_with("Pad(") => Bug::Pad(number_in(other) as u16),
         other => Bug::TrapAt(number_in(other)),
     };
     LIVE.with(|live| live.set(live.get() + 1));
@@ -168,6 +179,7 @@ pub fn load(module: &[u8], quiet: bool) -> Result<Fake, Fault> {
         storage: Storage::new(),
         inputs: Inputs::default(),
         txn: Txn::default(),
+        open: false,
         view: None,
         schema: words[0].parse().unwrap(),
         reads: parse_list(words[1]),
@@ -242,11 +254,25 @@ impl Instance for Fake {
         if schema != self.schema && self.bug == Bug::ExportOlderTrap {
             return Err(trap("export"));
         }
+        if self.quiet && INJECT_EXPORT.load(Ordering::SeqCst) {
+            return Err(trap("export"));
+        }
         let claimed = if self.bug == Bug::Export {
             schema + 10
         } else {
             schema
         };
+        if self.bug == Bug::Trailing {
+            let mut trailing = state(claimed, self.count);
+            trailing.push(0x00);
+            return Ok(Some(trailing));
+        }
+        if let Bug::Pad(len) = self.bug {
+            let mut padded = Vec::from([0x82, claimed as u8, 0x59]);
+            padded.extend_from_slice(&len.to_be_bytes());
+            padded.resize(padded.len() + usize::from(len), 0);
+            return Ok(Some(padded));
+        }
         Ok(Some(state(claimed, self.count)))
     }
 
@@ -274,6 +300,9 @@ impl Instance for Fake {
             b"kadd" => {
                 if self.bug == Bug::Injected && !self.quiet && INJECT.load(Ordering::SeqCst) {
                     return Err(trap("kadd"));
+                }
+                if !self.open {
+                    return Err(trap("storage is only for action calls"));
                 }
                 self.count += 1;
                 let label = self.label.clone();
@@ -339,9 +368,11 @@ impl Instance for Fake {
         self.storage = storage.clone();
         self.inputs = inputs;
         self.txn = Txn::default();
+        self.open = true;
     }
 
     fn finish(&mut self) -> Txn {
+        self.open = false;
         core::mem::take(&mut self.txn)
     }
 

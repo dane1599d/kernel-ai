@@ -7,8 +7,16 @@
 //! caller's `allow` before it is reached, as the caller's `NetDest` will be
 //! by the kernel (task 1): GitHub's release redirect to its assets host is
 //! followed only because the caller names that host.
+//!
+//! The browser's exchanges (plan P6 F-4) are [`Fetch::exchange`]
+//! ([`exchange`]): any method, the caller's headers, request and response
+//! bodies of any size streamed, every response header, gzip and brotli, and
+//! kept connections, one exchange at a time. What is above is unchanged by
+//! it.
 
 mod body;
+pub mod coding;
+pub mod exchange;
 pub mod head;
 pub mod url;
 
@@ -16,7 +24,8 @@ use crate::tls::{Session, Side, TlsError, Transport};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-pub use head::{ContentRange, Framing, Head, Method, Range};
+pub use exchange::{Answer, Body, Request, Verb};
+pub use head::{Coding, ContentRange, Framing, Head, Method, Range};
 use rustls::ClientConfig;
 use rustls::client::UnbufferedClientConnection;
 use rustls::pki_types::ServerName;
@@ -53,6 +62,28 @@ pub enum HttpError {
     Cut,
 }
 
+impl HttpError {
+    /// The error in fixed words a person may read: a TLS failure as its kind
+    /// ([`crate::fetch::tls_kind`]), never rustls's own text, which can carry
+    /// the names on a certificate from a private network (audit K #17).
+    pub fn plain(&self) -> String {
+        match self {
+            HttpError::Url(why)
+            | HttpError::Connect(why)
+            | HttpError::Head(why)
+            | HttpError::Body(why) => String::from(*why),
+            HttpError::Tls(tls) => String::from(crate::fetch::tls_kind(tls)),
+            HttpError::Truncated => String::from("the answer was cut short"),
+            HttpError::TooLarge => String::from("the answer was too large"),
+            HttpError::TooManyRedirects => String::from("more than five redirects"),
+            HttpError::Refused(host) => alloc::format!("{host} is not a host this may reach"),
+            HttpError::Timeout => String::from("it timed out"),
+            HttpError::RangeIgnored => String::from("the server ignored the range"),
+            HttpError::Cut => String::from("the connection was cut; the server may have it"),
+        }
+    }
+}
+
 impl From<TlsError> for HttpError {
     fn from(error: TlsError) -> Self {
         match error {
@@ -69,6 +100,12 @@ impl From<TlsError> for HttpError {
 pub trait Stream {
     fn send(&mut self, bytes: &[u8]) -> Result<(), HttpError>;
     fn recv(&mut self, buf: &mut [u8]) -> Result<usize, HttpError>;
+    /// Whether bytes came in that no `recv` has taken: after a response read
+    /// whole, the connection is out of step, so a [`Keep`] does not keep it.
+    /// The default knows of none.
+    fn pending(&mut self) -> bool {
+        false
+    }
 }
 
 impl<C: Side, T: Transport> Stream for Session<C, T> {
@@ -78,6 +115,10 @@ impl<C: Side, T: Transport> Stream for Session<C, T> {
 
     fn recv(&mut self, buf: &mut [u8]) -> Result<usize, HttpError> {
         Ok(self.read(buf)?)
+    }
+
+    fn pending(&mut self) -> bool {
+        self.unread()
     }
 }
 
@@ -203,8 +244,13 @@ impl<C: Connect> Connect for Keep<C> {
         self.reused
     }
 
-    fn give_back(&mut self, url: &Url, stream: Self::Stream) {
+    fn give_back(&mut self, url: &Url, mut stream: Self::Stream) {
         drop(self.take(url));
+        // Bytes past the response would answer the next request (bug hunt 9,
+        // H9-7): the connection is out of step, so it goes.
+        if stream.pending() {
+            return;
+        }
         if self.kept.len() == MAX_KEPT {
             self.kept.remove(0);
         }
@@ -483,9 +529,9 @@ impl Fetch<'_> {
                 }
                 _ => {}
             }
-            let received = self.read_body(&mut stream, head.framing, buf, sink)?;
-            // Read whole and not closing: the connection may carry the next.
-            if connect.keeps() && !head.close && head.framing != Framing::Close {
+            let (received, over) = self.read_framed(&mut stream, head.framing, buf, sink)?;
+            // Read whole, in step and not closing: it may carry the next.
+            if connect.keeps() && !head.close && head.framing != Framing::Close && !over {
                 connect.give_back(&url, stream);
             }
             return Ok(Fetched {
@@ -526,8 +572,8 @@ impl Fetch<'_> {
             allow: self.allow,
             clock: self.clock,
         }
-        .read_body(&mut stream, head.framing, buf, &mut |_| Ok(()));
-        if drained.is_ok() {
+        .read_framed(&mut stream, head.framing, buf, &mut |_| Ok(()));
+        if drained.is_ok_and(|(_, over)| !over) {
             connect.give_back(url, stream);
         }
     }
@@ -611,13 +657,16 @@ impl Fetch<'_> {
         }
     }
 
-    fn read_body(
+    /// The body, passed to `sink`: how many bytes, and whether any byte came
+    /// past its framing (past its length, after a bodiless head, or after the
+    /// last chunk). Such a connection is out of step, so is never kept.
+    fn read_framed(
         &self,
         stream: &mut impl Stream,
         framing: Framing,
         first: Vec<u8>,
         sink: &mut dyn FnMut(&[u8]) -> Result<(), HttpError>,
-    ) -> Result<u64, HttpError> {
+    ) -> Result<(u64, bool), HttpError> {
         let max = self.limits.max_body;
         let mut received = 0u64;
         let mut pass = |bytes: &[u8], received: &mut u64| -> Result<(), HttpError> {
@@ -629,7 +678,7 @@ impl Fetch<'_> {
         };
         let mut chunk = alloc::vec![0u8; 16 * 1024];
         match framing {
-            Framing::Empty => Ok(0),
+            Framing::Empty => Ok((0, !first.is_empty())),
             Framing::Length(length) => {
                 if length > max {
                     return Err(HttpError::TooLarge);
@@ -649,15 +698,15 @@ impl Fetch<'_> {
                     }
                     pass(&chunk[..n], &mut received)?;
                 }
-                Ok(received)
+                Ok((received, first.len() > take))
             }
             Framing::Chunked => {
                 let mut chunked = body::Chunked::new();
                 let mut input = first;
                 loop {
-                    chunked.feed(&input, &mut |data| pass(data, &mut received))?;
+                    let used = chunked.feed(&input, &mut |data| pass(data, &mut received))?;
                     if chunked.done() {
-                        return Ok(received);
+                        return Ok((received, used < input.len()));
                     }
                     self.in_time()?;
                     let n = stream.recv(&mut chunk)?;
@@ -672,7 +721,7 @@ impl Fetch<'_> {
                 loop {
                     self.in_time()?;
                     match stream.recv(&mut chunk)? {
-                        0 => return Ok(received),
+                        0 => return Ok((received, false)),
                         n => pass(&chunk[..n], &mut received)?,
                     }
                 }

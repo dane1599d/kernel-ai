@@ -89,7 +89,16 @@ fn wait(what: &'static str, mut done: impl FnMut() -> bool) -> Result<(), &'stat
 /// The next card, which must name the app and `host`, answered by the
 /// harness's next keys (`allow` says which).
 fn card(host: &str, allow: bool) -> Result<(), &'static str> {
-    wait("a card for the app's next host", ask_box::shown)?;
+    if let Err(why) = wait("a card for the app's next host", ask_box::shown) {
+        // Which side stalled: the shell never said a card waits ("card
+        // waiting false"), or the terminal could not take it. Run
+        // 44386525169's re-ask after the revoke gave no word of which.
+        log!(
+            "net-grant: the card did not come: {}",
+            terminal::card_state()
+        );
+        return Err(why);
+    }
     let question = ask_box::question().unwrap_or_default();
     if !question.contains("net-fixture") || !question.contains(host) {
         log!("net-grant: the card asked {question:?}, not about net-fixture and {host}");
@@ -113,8 +122,14 @@ fn denied_once() -> Result<(), &'static str> {
         let said = ipc::call("shell", b"net denied", CARD_MS)
             .map_err(|_| "net-grant: the shell did not answer net denied")?;
         let said = alloc::string::String::from_utf8_lossy(&said);
-        // `elsewhere.kai.test`'s Deny may still hold too: its own line.
-        let line = said.lines().find(|line| line.starts_with(REFUSED_ONE));
+        // `elsewhere.kai.test`'s Deny may still hold too: its own line. The
+        // reply's first line carries the shell's `ok ` (the first line is this
+        // Deny's when nothing else holds, which is the TCG case where the
+        // other Deny has lapsed), so strip it before matching.
+        let line = said
+            .lines()
+            .map(|line| line.strip_prefix("ok ").unwrap_or(line))
+            .find(|line| line.starts_with(REFUSED_ONE));
         let count = line
             .and_then(|line| line[REFUSED_ONE.len()..].split(' ').next())
             .and_then(|n| n.parse::<u32>().ok());

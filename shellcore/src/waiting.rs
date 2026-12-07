@@ -353,7 +353,7 @@ struct LineState {
     owner_once: Option<u64>,
     pending: Option<crate::actions::Pending>,
     undo_asking: Option<u64>,
-    clarifying: Option<String>,
+    clarifying: Option<(u64, String)>,
     asked_model: bool,
     worded: bool,
 }

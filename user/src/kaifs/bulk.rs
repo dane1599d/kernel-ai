@@ -1,4 +1,4 @@
-//! Bulk reads and writes (`kai-fs 1`'s ReadShm and WriteShm): a process that
+//! Bulk reads and writes (`kai-fs 1`'s ReadShm, WriteShm and SealedPushShm): a process that
 //! calls [`reserve`] gets one `Shm` of up to [`fsproto::MAX_SHM_DATA`],
 //! kept for its life, and a duplicate of it moves with each request. One is
 //! made once, not per call, since SHM_CREATE counts its pages against the
@@ -106,15 +106,21 @@ impl Lease {
         unsafe { core::slice::from_raw_parts_mut(self.address as *mut u8, self.len) }
     }
 
-    /// `request` on `file` with a duplicate of the `Shm` moved in.
+    /// `request` on `file` with a duplicate of the `Shm` moved in, asked again
+    /// while another caller's action keeps it Busy (`super::unbusy`; a Busy
+    /// answer closes the copy it moved, so each try moves a fresh one).
     /// Refused once the `Shm` is poisoned ([`poisoned`]), so a caller that
     /// holds a lease can never send it again.
     pub fn ask(&self, file: Handle, request: Request) -> Result<Reply, String> {
+        super::unbusy(|| self.ask_once(file, &request), fsproto::busy::is_busy)
+    }
+
+    fn ask_once(&self, file: Handle, request: &Request) -> Result<Reply, String> {
         if poisoned() {
             return Err(String::from("the bulk Shm is poisoned"));
         }
         let copy = sys::handle_dup(self.handle, MOVED).map_err(|e| format!("HANDLE_DUP: {e:?}"))?;
-        let bytes = fsproto::encode_request(&request);
+        let bytes = fsproto::encode_request(request);
         let mut reply = alloc::vec![0u8; fsproto::MAX_MESSAGE];
         let mut moved = [Handle::NONE; MAX_TRANSFER];
         let call = sys::call_h(
@@ -191,6 +197,28 @@ pub fn write_at(file: Handle, off: u64, bytes: &[u8]) -> Result<bool, String> {
             Reply::Done => {}
             Reply::Failed(Error::BadRequest) if i == 0 => return Ok(false),
             other => return Err(format!("a bulk write at {at}: {other:?}")),
+        }
+    }
+    Ok(true)
+}
+
+/// Pushes `bytes` into the sealed blob open on the model store's `dir`
+/// (SealedPushShm), the `Shm`'s length a round trip; `false` when it could not
+/// go in bulk and pushed nothing, and the caller pushes in messages.
+pub fn sealed_push(dir: Handle, bytes: &[u8]) -> Result<bool, String> {
+    let Some(mut shm) = Lease::take() else {
+        return Ok(false);
+    };
+    let size = shm.len;
+    for (i, piece) in bytes.chunks(size).enumerate() {
+        shm.bytes()[..piece.len()].copy_from_slice(piece);
+        let request = Request::SealedPushShm {
+            len: piece.len() as u32,
+        };
+        match shm.ask(dir, request)? {
+            Reply::Done => {}
+            Reply::Failed(Error::BadRequest) if i == 0 => return Ok(false),
+            other => return Err(format!("a bulk sealed push: {other:?}")),
         }
     }
     Ok(true)

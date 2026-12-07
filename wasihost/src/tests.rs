@@ -447,3 +447,41 @@ fn clear_scratch_keeps_kai() {
     assert_eq!(tree.read("/w/entry.c"), Some(&b"z"[..]));
     assert_eq!(tree.scratch_used(), 1);
 }
+
+/// H8-21: an open that fails for want of an fd leaves the file as it was.
+#[test]
+fn a_truncating_open_that_finds_no_fd_leaves_the_file() {
+    let mut mem = vec![0u8; MEM];
+    let limits = Limits {
+        fds: 7,
+        output_bytes: 16,
+    };
+    let mut w = Wasi::new(Tree::default(), &["wcc"], limits).unwrap();
+    assert_eq!(open(&mut w, &mut mem, 4, "f", CREAT, RW), 0);
+    let fd = u32_at(&mem, OUT) as u64;
+    assert_eq!(write(&mut w, &mut mem, fd, b"hello"), 0);
+    assert_eq!(
+        open(&mut w, &mut mem, 4, "f", OFLAGS_TRUNC as u64, RW),
+        Errno::MFILE.0
+    );
+    assert_eq!(w.tree().read("/w/f"), Some(&b"hello"[..]));
+}
+
+/// H8-22: a write of no bytes past the end does not grow the file.
+#[test]
+fn an_empty_write_past_the_end_does_not_grow_the_file() {
+    let mut mem = vec![0u8; MEM];
+    let mut w = wasi();
+    assert_eq!(open(&mut w, &mut mem, 4, "a", CREAT, RW), 0);
+    let fd = u32_at(&mem, OUT) as u64;
+    assert_eq!(
+        w.call("fd_seek", &mut mem, &[fd, 100, 0, OUT as u64]),
+        Ok(0)
+    );
+    assert_eq!(
+        w.call("fd_write", &mut mem, &[fd, IOV as u64, 0, OUT as u64]),
+        Ok(0)
+    );
+    assert_eq!(w.tree().read("/w/a"), Some(&b""[..]));
+    assert_eq!(w.tree().scratch_used(), 0);
+}

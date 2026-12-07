@@ -85,10 +85,31 @@ fn state_holder() -> Result<(), &'static str> {
     }
     // With both bits, STARTUP lists the home Dir first, then the state Dir.
     let both = cap::FILES | cap::SYSTEM_STATE;
-    let order: Vec<u64> = handle::fs_dirs(both, 1).map(|e| e.badge).collect();
+    let order: Vec<u64> = handle::fs_dirs(both, 1, None).map(|e| e.badge).collect();
     if order != [kabi::fs::HOME_USER, kabi::fs::SYSTEM_STATE] {
         return Err("files: the startup Dirs are not home first, then state");
     }
+    // An agent's line reads and lists the home folder only; Kai's, the
+    // shell's, and a line with no agent keep every right (ADR 0013 §4).
+    let home = |agent| {
+        handle::fs_dirs(cap::FILES, 1, agent)
+            .map(|e| e.rights)
+            .next()
+    };
+    let writes = Rights::WRITE | Rights::CREATE | Rights::DELETE;
+    let agents = [
+        kabi::handle::agent::INDEX,
+        kabi::handle::agent::FIRST_PACKAGED,
+    ];
+    if agents.iter().any(|&badge| {
+        home(Some(badge)).is_none_or(|r| r.intersects(writes) || !r.contains(Rights::READ))
+    }) || [None, Some(kabi::handle::agent::KAI)]
+        .iter()
+        .any(|&agent| home(agent).is_none_or(|r| !r.contains(writes)))
+    {
+        return Err("files: an agent's home Dir is not read only, or Kai's is");
+    }
+    log!("files: an agent's line gets the home folder to read and list only; Kai's to change");
     let pid = process::named(CLIENT).first().map(|&(pid, _)| pid);
     let slot = pid
         .and_then(|pid| process::with_table(|t| t.iter().position(|p| p.live() && p.pid == pid)))
@@ -108,7 +129,7 @@ fn state_holder() -> Result<(), &'static str> {
 /// ENDPOINT_MINT and REPLY_H's ceiling, on `filecheck`'s table (it idles once
 /// its step is done): what ring 3 cannot reach to try.
 fn minting() -> Result<(), &'static str> {
-    use crate::process::syscall::fs::mint;
+    use crate::process::syscall::fs::{badge_of, mint};
     let pid = process::named(CLIENT).first().map(|&(pid, _)| pid);
     let fs = process::named(SERVICE).first().map(|&(pid, _)| pid);
     let (Some(pid), Some(fs)) = (pid, fs) else {
@@ -185,17 +206,99 @@ fn minting() -> Result<(), &'static str> {
     {
         return Err("files: a minted handle is not what was asked");
     }
+    // ENDPOINT_BADGE reads a handle on its own endpoint back as minted, and
+    // nothing else: a handle on another's endpoint (as one moved to it would
+    // be), a handle of another kind, or one that is closed.
+    if badge_of(slot, minted) != Ok((0xb0b, Rights::READ)) {
+        return Err("files: ENDPOINT_BADGE did not read back the minted handle");
+    }
+    let fs_route = handle::route_id(SERVICE).map_err(|_| "files: no route id")?;
+    let theirs = {
+        let mut entry = Entry::new(Kind::File, Rights::READ, fs_route);
+        entry.badge = 0xfee;
+        handle::with(slot, |h| h.table.insert(entry))
+            .ok()
+            .and_then(Result::ok)
+            .map(|h| u64::from(h.0))
+            .ok_or("files: a test handle cannot be put in filecheck's table")?
+    };
+    let closed = put(Kind::Dir, Rights::READ, route)?;
+    let _ = handle::with(slot, |t| t.table.close(Handle(closed as u32)));
+    for (what, got, want) in [
+        (
+            "another's endpoint",
+            badge_of(slot, theirs),
+            Error::Permission,
+        ),
+        ("an Endpoint", badge_of(slot, own), Error::Permission),
+        ("a closed handle", badge_of(slot, closed), Error::BadHandle),
+    ] {
+        if got != Err(want) {
+            log!("files: ENDPOINT_BADGE with {what} gave {got:?}, wanted {want:?}");
+            return Err("files: ENDPOINT_BADGE gave what it must refuse");
+        }
+    }
+    let _ = handle::with(slot, |t| t.table.close(Handle(theirs as u32)));
     // REPLY_H moves a Dir only to a process with FILES.
     let moving = put(Kind::Dir, Rights::READ | Rights::TRANSFER, 1)?;
     let moving = Handle(moving as u32);
-    if handle::take_for(slot, &[moving], cap::SERVE | cap::CALL) != Err(Error::Permission) {
+    if handle::take_for(slot, &[moving], cap::SERVE | cap::CALL).err() != Some(Error::Permission) {
         return Err("files: a Dir would move to a process without FILES");
     }
     handle::take_for(slot, &[moving], cap::FILES)
         .map_err(|_| "files: a Dir did not move to FILES")?;
+    back_to_issuer(slot, fs_route)?;
     for h in [others, own, not_endpoint, minted] {
         let _ = handle::with(slot, |t| t.table.close(Handle(h as u32)));
     }
+    Ok(())
+}
+
+/// CALL_H and REPLY_H move a `Dir` or `File` back to the service that minted
+/// it, routed to it, whatever that service's ceiling (`fs`'s line has no
+/// folders); routed to another service, it still needs the receiver's.
+fn back_to_issuer(slot: usize, fs_route: u64) -> Result<(), &'static str> {
+    let no_files = cap::SERVE | cap::PARTITION;
+    let other = handle::route_id(CLIENT).map_err(|_| "files: no route id")?;
+    for kind in [Kind::Dir, Kind::File] {
+        let put = |object| {
+            handle::with(slot, |h| {
+                h.table
+                    .insert(Entry::new(kind, Rights::READ | Rights::TRANSFER, object))
+            })
+            .ok()
+            .and_then(Result::ok)
+            .ok_or("files: a test handle cannot be put in filecheck's table")
+        };
+        // Routed to fs, to fs: it moves.
+        let home = put(fs_route)?;
+        handle::take_to(slot, &[home], no_files, Some(fs_route))
+            .map_err(|_| "files: a handle fs minted did not move back to fs")?;
+        // Routed to another service: refused to fs, and to nobody's route.
+        let away = put(other)?;
+        for to in [Some(fs_route), None] {
+            if handle::take_to(slot, &[away], no_files, to).err() != Some(Error::Permission) {
+                return Err("files: a handle routed elsewhere passed fs's ceiling");
+            }
+        }
+        let _ = handle::with(slot, |t| t.table.close(away));
+    }
+    // Another kind whose object happens to be fs's route still needs the
+    // ceiling.
+    let job = handle::with(slot, |h| {
+        h.table
+            .insert(Entry::new(Kind::Job, Rights::TRANSFER, fs_route))
+    })
+    .ok()
+    .and_then(Result::ok)
+    .ok_or("files: a test handle cannot be put in filecheck's table")?;
+    if handle::take_to(slot, &[job], no_files, Some(fs_route)).err() != Some(Error::Permission) {
+        return Err("files: a handle of another kind passed fs's ceiling by its object");
+    }
+    let _ = handle::with(slot, |t| t.table.close(job));
+    log!(
+        "files: a Dir or File goes back to the service that minted it whatever its ceiling; routed elsewhere it does not"
+    );
     Ok(())
 }
 
@@ -207,10 +310,13 @@ pub fn actions() -> Result<(), &'static str> {
 }
 
 /// One boot of `fs-powercut`: `filecheck` checks every file after the last cut
-/// and leaves `verified-<boot>`, then makes actions until the power goes. Only
-/// the last boot ends the case; the others wait for xtask to cut them. With no
-/// `boot=N` (`xtask vbox --powercut`) filecheck numbers the boot and xtask reads
-/// its lines, so this only waits for the power to go.
+/// and leaves `verified-<boot>`, then makes actions until the power goes, and
+/// leaves `churning-<boot>` once it has committed some. Only the second line,
+/// logged after that mark, arms xtask's cut, so the cut lands while actions
+/// are in flight, never on a disk filecheck stopped writing (bug hunt 5
+/// H5-5). Only the last boot ends the case; the others wait for xtask to cut
+/// them. With no `boot=N` (`xtask vbox --powercut`) filecheck numbers the
+/// boot and xtask reads its lines, so this only waits for the power to go.
 pub fn churn(boot: u64, last: bool) -> Result<(), &'static str> {
     if boot == 0 {
         loop {
@@ -220,6 +326,9 @@ pub fn churn(boot: u64, last: bool) -> Result<(), &'static str> {
     wait_for(&format!("verified-{boot}"))
         .map_err(|_| "files: filecheck did not get through the files after the cut")?;
     log!("files: boot {boot}: every file is whole after the cut");
+    wait_for(&format!("churning-{boot}"))
+        .map_err(|_| "files: filecheck committed no actions after the cut")?;
+    log!("files: boot {boot}: filecheck is making actions");
     if last {
         return Ok(());
     }
@@ -332,7 +441,7 @@ pub(crate) fn ask(badge: u64, request: Request) -> Result<Reply, &'static str> {
     let extra = ipc::Extra {
         badge,
         rights: RIGHTS.bits(),
-        handles: Vec::new(),
+        handles: crate::handle::Moving::none(),
     };
     let (reply, _, _) = ipc::call_with(SERVICE, &bytes, 0, deadline, || false, extra)
         .map_err(|_| "files: a call to fs failed")?;

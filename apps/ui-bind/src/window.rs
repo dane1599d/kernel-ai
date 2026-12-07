@@ -69,8 +69,9 @@ impl Shown {
     }
 
     /// Opens the window if it is closed, sends what changed to reach `tree` and
-    /// commits. On an error the last tree is kept, so the next call sends the
-    /// changes again.
+    /// commits. The host applies each change as it comes, so when one is refused
+    /// the tree kept is what the host holds: the changes before it, not the ones
+    /// after, and the next call sends what is still missing.
     pub fn present(
         &mut self,
         sink: &mut dyn Sink,
@@ -86,10 +87,11 @@ impl Shown {
                 (id, Vec::new())
             }
         };
-        let sent = send(sink, id, &diff(&shown, &tree))
+        let mut held = shown;
+        let sent = send_held(sink, id, &diff(&held, &tree), &mut held)
             .and_then(|()| self.tell_unsaved(sink, id))
             .and_then(|()| sink.commit(id));
-        self.window = Some((id, if sent.is_ok() { tree } else { shown }));
+        self.window = Some((id, if sent.is_ok() { tree } else { held }));
         sent
     }
 
@@ -121,4 +123,38 @@ pub fn send(sink: &mut dyn Sink, window: u32, changes: &[Change]) -> Result<(), 
         Change::Put(e) => sink.put(window, e),
         Change::Remove(node) => sink.remove(window, *node),
     })
+}
+
+/// Like [`send`], and `held` takes each change the host accepted, as the host's
+/// tree does: a put replaces the node or adds it last, a remove takes the node
+/// and what is under it. On a refusal `held` is the host's tree.
+fn send_held(
+    sink: &mut dyn Sink,
+    window: u32,
+    changes: &[Change],
+    held: &mut Vec<Entry>,
+) -> Result<(), UiError> {
+    for change in changes {
+        match change {
+            Change::Put(e) => {
+                sink.put(window, e)?;
+                match held.iter_mut().find(|h| h.id == e.id) {
+                    Some(at) => *at = e.clone(),
+                    None => held.push(e.clone()),
+                }
+            }
+            Change::Remove(node) => {
+                sink.remove(window, *node)?;
+                let mut gone = alloc::vec![*node];
+                let mut next = 0;
+                while next < gone.len() {
+                    let id = gone[next];
+                    gone.extend(held.iter().filter(|h| h.parent == id).map(|h| h.id));
+                    next += 1;
+                }
+                held.retain(|h| !gone.contains(&h.id));
+            }
+        }
+    }
+    Ok(())
 }

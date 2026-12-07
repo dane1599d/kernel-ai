@@ -308,6 +308,16 @@ fn a_canonical_module_with_imports_is_refused_for_now() {
     assert_eq!(reason(load_core(&wasm, LIMITS, None)), Reason::Link);
 }
 
+/// An artifact whose import section claims 2^32 - 1 imports is a compile
+/// fault, not an abort while its memory is moved (bug-hunt-4 H4-3).
+#[test]
+fn an_impossible_import_count_is_a_compile_fault() {
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+    wasm.extend_from_slice(&[2, 5, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F]);
+    wasm.extend_from_slice(&[5, 3, 1, 0, 1]);
+    assert_eq!(reason(load_core(&wasm, LIMITS, None)), Reason::Compile);
+}
+
 /// The view guest `appbench` runs (components/fixtures/viewbench), when it has been
 /// built for wasm32: 300 nodes come back, lifted by `appabi`.
 #[test]
@@ -381,6 +391,11 @@ fn the_view_guest_rebuilds_300_nodes() {
 /// 3 bytes "abc" (or none for schema 9); `migrate` fails with `bad-state` on empty
 /// state; `health` returns the clock's seed.
 fn lifecycle2(extra_imports: &str) -> Vec<u8> {
+    lifecycle2_with(extra_imports, "")
+}
+
+/// [`lifecycle2`] whose `cabi_realloc` first runs `realloc_first`.
+fn lifecycle2_with(extra_imports: &str, realloc_first: &str) -> Vec<u8> {
     let text = std::format!(
         r#"(module
   (import "kai:app/log@0.1.0" "write" (func $log (param i32 i32)))
@@ -392,6 +407,7 @@ fn lifecycle2(extra_imports: &str) -> Vec<u8> {
   (global $top (mut i32) (i32.const 4096))
   (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
     (local $at i32)
+    {realloc_first}
     global.get $top
     local.set $at
     global.get $top
@@ -691,4 +707,109 @@ args {}
         )
         .is_err()
     );
+}
+
+/// Audit item 3: a guest whose `cabi_realloc` calls `storage.get` again traps
+/// at the second `get`, instead of nesting host and guest frames until
+/// comphost's stack runs out.
+#[test]
+fn a_realloc_that_calls_storage_get_again_traps() {
+    use livecore::txn::{Inputs, Storage};
+    let module = lifecycle2_with(
+        STORAGE_PROBE,
+        "(call $get (i32.const 200) (i32.const 1) (i32.const 1000))",
+    );
+    let mut v = load_core(&module, LIMITS, None).unwrap();
+    let mut storage = Storage::new();
+    storage.insert(String::from("k"), b"w".to_vec());
+    let inputs = Inputs {
+        now_ms: 5,
+        seed: 6,
+        first_ticket: 1,
+    };
+    v.begin(&storage, inputs);
+    let read = probe("probe#read", Some(appabi::Ty::U32));
+    assert_eq!(reason(v.call(&read, &[])), Reason::Host);
+    v.finish();
+}
+
+/// Audit item 22: one call's writes are held to `effects::MAX_WRITES`; a
+/// guest that puts new keys in a loop traps instead of growing its host.
+#[test]
+fn a_call_that_writes_past_what_a_commit_could_keep_traps() {
+    use livecore::txn::{Inputs, Storage};
+    const FLOOD: &str = r#"
+  (import "kai:app/storage@0.1.0" "put" (func $put (param i32 i32 i32 i32)))
+  (data (i32.const 200) "k")
+  (func (export "probe#flood")
+    (local $n i32)
+    (loop $again
+      (i32.store8 (i32.const 201) (i32.add (i32.const 97) (local.get $n)))
+      (call $put (i32.const 200) (i32.const 2) (i32.const 1024) (i32.const 16384))
+      (local.set $n (i32.add (local.get $n) (i32.const 1)))
+      (br $again)))
+"#;
+    let mut v = load_core(&lifecycle2(FLOOD), LIMITS, None).unwrap();
+    let inputs = Inputs {
+        now_ms: 5,
+        seed: 6,
+        first_ticket: 1,
+    };
+    v.begin(&Storage::new(), inputs);
+    assert_eq!(
+        reason(v.call(&probe("probe#flood", None), &[])),
+        Reason::Host
+    );
+    let txn = v.finish();
+    let held: usize = txn
+        .writes
+        .iter()
+        .map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len))
+        .sum();
+    assert!(held <= crate::effects::MAX_WRITES, "{held}");
+}
+
+/// `probe#hoard` puts 16 KiB under `k` again and again, and `probe#reread`
+/// gets it again and again (its `cabi_realloc` hands back the same bytes at
+/// 4096 each time); both count their storage calls at 8.
+const HOARD: &str = r#"
+  (import "kai:app/storage@0.1.0" "get" (func $get (param i32 i32 i32)))
+  (import "kai:app/storage@0.1.0" "put" (func $put (param i32 i32 i32 i32)))
+  (data (i32.const 200) "k")
+  (func $tick
+    (i32.store (i32.const 8) (i32.add (i32.load (i32.const 8)) (i32.const 1))))
+  (func (export "probe#hoard")
+    (loop $again
+      (call $tick)
+      (call $put (i32.const 200) (i32.const 1) (i32.const 32768) (i32.const 16384))
+      (br $again)))
+  (func (export "probe#reread")
+    (loop $again
+      (call $tick)
+      (call $get (i32.const 200) (i32.const 1) (i32.const 1000))
+      (br $again)))
+"#;
+
+/// A loop over storage calls ends out of fuel after a couple of hundred: each
+/// copies 16 KiB, 1,024 fuel. While the host's work cost nothing, the loop
+/// made a call for every 15 fuel or so (bug-hunt-4 H4-2).
+#[test]
+fn a_loop_of_storage_calls_runs_out_of_fuel_after_a_few_hundred() {
+    use livecore::txn::{Inputs, Storage};
+    let limits = Limits {
+        fuel_call: 200_000,
+        ..LIMITS
+    };
+    let wasm = lifecycle2_with(HOARD, "(global.set $top (i32.const 4096))");
+    let mut storage = Storage::new();
+    storage.insert(String::from("k"), alloc::vec![0u8; 16 * 1024]);
+    for export in ["probe#hoard", "probe#reread"] {
+        let mut v = load_core(&wasm, limits, None).unwrap();
+        v.begin(&storage, Inputs::default());
+        let fault = v.call(&probe(export, None), &[]).unwrap_err();
+        assert_eq!(fault.reason, Reason::Fuel, "{export}: {fault:?}");
+        let b = appabi::Guest::read(&mut v, 8, 4).unwrap();
+        let calls = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        assert!((1..=256).contains(&calls), "{export}: {calls} calls");
+    }
 }

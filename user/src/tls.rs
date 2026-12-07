@@ -165,6 +165,7 @@ impl Transport for Tcp {
             match sys::net_send(self.stream, part) {
                 Ok(0) => self.wait(STREAM_WRITABLE)?,
                 Ok(n) => bytes = &bytes[n.min(bytes.len())..],
+                Err(Error::Permission) => return Err(kainet::tls::REFUSED),
                 Err(_) => return Err("send failed"),
             }
         }
@@ -177,9 +178,16 @@ impl Transport for Tcp {
             return Ok(0);
         }
         loop {
+            // Before every read, not only when one finds nothing: a peer that
+            // keeps the buffer full would otherwise never meet the deadline
+            // (audit K #16).
+            if wait_ms(1, self.deadline_ns).is_none() {
+                return Err("the call's time ran out");
+            }
             match sys::net_recv(self.stream, &mut buf[..cap]) {
                 Ok(n) => return Ok(n),
                 Err(Error::Busy) => self.wait(STREAM_READABLE | STREAM_CLOSED)?,
+                Err(Error::Permission) => return Err(kainet::tls::REFUSED),
                 Err(_) => return Err("receive failed"),
             }
         }

@@ -7,6 +7,8 @@
 //! and is written back as a file that reads back as the same memories, with nothing
 //! skipped.
 
+#[path = "../../fuzz/kaimem_harness.rs"]
+mod harness;
 #[path = "../../testkit/hostile.rs"]
 mod hostile;
 
@@ -198,5 +200,36 @@ fn a_record_that_cannot_be_the_stores_is_skipped_and_its_neighbours_are_read() {
         assert_eq!(read.skipped.len(), 1, "{file:?}");
         assert_eq!(read.skipped[0].why, why, "{file:?}");
         assert_eq!(read.skipped[0].first, 4, "{file:?}");
+    }
+}
+
+/// The fuzz target's body (`fuzz/kaimem_harness.rs`) over the sample and its
+/// mutations and prefixes.
+#[test]
+fn the_fuzz_target_returns_for_the_sample_and_its_mutations() {
+    let sample = sample();
+    harness::kaimem_text(sample.as_bytes());
+    hostile::truncations(sample.as_bytes(), |_, cut| harness::kaimem_text(cut));
+    hostile::fuzz(sample.as_bytes(), 0x4B4D, 20_000, harness::kaimem_text);
+}
+
+/// Writes the `kaimem_text` target's seeds to `$FUZZ_SEED_DIR/kaimem_text/`: the
+/// sample file, one with a skipped record, and one with only a header.
+#[test]
+#[ignore = "writes the fuzz corpus seeds; fuzz.yml runs it"]
+fn write_fuzz_seeds() {
+    let dir = std::env::var("FUZZ_SEED_DIR").expect("FUZZ_SEED_DIR names the corpus folder");
+    let folder = std::path::Path::new(&dir).join("kaimem_text");
+    std::fs::create_dir_all(&folder).unwrap();
+    let skipping = format!(
+        "{HEADER} next=9\nid=2 time=5 source=10 scope=all\nI use metric units\n\
+         id=2 time=6 source=11 scope=all\nsomething else\n"
+    );
+    for (name, file) in [
+        ("sample", sample()),
+        ("skipped", skipping),
+        ("header-only", format!("{HEADER} next=1\n")),
+    ] {
+        std::fs::write(folder.join(name), file).unwrap();
     }
 }

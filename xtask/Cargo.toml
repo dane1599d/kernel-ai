@@ -7,6 +7,9 @@ publish = false
 
 [dependencies]
 agentabi = { path = "../agentabi" }
+# actbench's goals arm runs the goals agent's own loop and door (row G1's gate).
+agentid = { path = "../agentid" }
+goalcore = { path = "../goalcore" }
 bpe = { path = "../bpe" }
 # Spike S12-2: the real `cc` service runs the model's C (fluency/c.rs).
 ccserve = { path = "../ccserve" }
@@ -17,10 +20,13 @@ deskcore = { path = "../deskcore", features = ["mock"] }
 deskgeom = { path = "../deskgeom" }
 gguf = { path = "../gguf" }
 infer = { path = "../infer" }
+semindex = { path = "../semindex" }
 diskmap = { path = "../diskmap" }
 kaifs = { path = "../kaifs" }
+installer = { path = "../installer" }
 kaimem = { path = "../kaimem" }
 kaipkg = { path = "../kaipkg", features = ["online"] }
+kaiagent = { path = "../kaiagent" }
 # `release-repo` checks the founder's signatures and reads their PEM keys with it
 # (P4 task 18); the update disk's test reads its metadata back.
 kaituf = { path = "../kaituf" }
@@ -65,4 +71,6 @@ comp-models = { path = "../apps/models" }
 updatenet = { path = "../updatenet" }
 # The slot disk's tests read its kai-slot 1 back.
 bootslot = { path = "../bootslot" }
+# The on-device ESP writer (row G43), checked against image/fat32.rs both ways.
+espfat = { path = "../espfat" }
 wat = "1.262.0"

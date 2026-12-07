@@ -59,8 +59,12 @@ extern crate alloc;
 extern crate std;
 
 mod checkin;
+mod flight;
 mod goal;
 mod goals;
+pub mod planner;
+pub mod queue;
+pub mod reply;
 pub mod report;
 mod run;
 pub mod runner;
@@ -69,14 +73,21 @@ mod valid;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_answer;
+#[cfg(test)]
+mod tests_give;
+#[cfg(test)]
+mod tests_state;
 
 pub use checkin::{CheckIn, CheckKind};
+pub use flight::{ENDED_IN_FLIGHT, FINISHED_AFTER_END, LAPSED, LAPSED_NEXT};
 pub use goal::{
-    Ask, AskKind, Budget, Door, Goal, Pause, Posted, Presence, Proposal, Resource, Scope, Spec,
-    State, Step, StepLog, StepStatus, Tier,
+    Answer, Ask, AskKind, Budget, Door, Goal, Pause, Posted, Presence, Proposal, Resource, Scope,
+    Spec, State, Step, StepLog, StepStatus, Tier,
 };
-pub use goals::Goals;
-pub use run::{ENDED_IN_FLIGHT, FINISHED_AFTER_END, REPEATED, Refusal, StepDone, Verdict};
+pub use goals::{AgentState, Goals};
+pub use run::{REPEATED, Refusal, StepDone, Verdict};
 pub use text::MAGIC;
 
 /// Longest text of a goal, a note or a step's note.
@@ -91,13 +102,47 @@ pub const ROW_CHARS: usize = 48;
 /// Most check-in times a goal sets.
 pub const MAX_CHECKINS: usize = 8;
 /// Most steps a goal's budget may allow.
-pub const MAX_STEPS: u32 = 64;
+pub const MAX_STEPS: u32 = 500;
 /// Most tokens a goal's budget may allow.
 pub const MAX_TOKENS: u64 = 10_000_000;
+/// Most tokens `goal_set` gives a goal (`agentabi::MAX_TOKENS`), and the most
+/// a give ([`Goals::give`]) raises its tokens to.
+pub const MAX_GOAL_TOKENS: u64 = 200_000;
 /// Longest a goal may take: 30 days.
 pub const MAX_WALL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+/// The time every goal time is counted in, in ms, from the boot clock's `ns`
+/// (`sys::time_ns`, the shell's `now_ns`): the shell stamps a goal's made,
+/// started and deadline times with it, and the goals agent runs the goal
+/// against it. Goals live in RAM only, so the boot's time is enough, and one
+/// base for both sides is what keeps a goal's wall budget and deadline in step
+/// (H2-7: the agent counted in wall-clock ms, so every goal set by the shell
+/// was over its budget at its first turn).
+pub fn now_ms(boot_ns: u64) -> u64 {
+    boot_ns / 1_000_000
+}
+
+/// Most characters of a person's answer to a goal's question
+/// (`agentabi::MAX_ANSWER`).
+pub const MAX_ANSWER: usize = 160;
+
+/// A person's answer as the goal keeps it: one printable line of at most
+/// [`MAX_ANSWER`] characters (anything else a `?`), or `None` if it has no words.
+pub fn answer_words(text: &str) -> Option<alloc::string::String> {
+    match text.trim().is_empty() {
+        true => None,
+        false => Some(valid::clean(text).chars().take(MAX_ANSWER).collect()),
+    }
+}
+
 /// Most steps one goal's log holds; a goal that reaches it takes no more.
-pub const MAX_LOG: usize = 128;
+/// It holds a goal of [`MAX_STEPS`] steps with room for 64 more held, said no
+/// to or asked.
+pub const MAX_LOG: usize = MAX_STEPS as usize + 64;
+/// Most step lines all goals' logs hold at once: at it no goal is planned until
+/// one finishes, so the goals agent's heap stays bounded (about 1.3 KiB a line
+/// at the longest, 150 bytes for a plain step). A finished goal sheds its log
+/// ([`Goals::shed_finished`]).
+pub const MAX_LOG_ALL: usize = 2048;
 /// Goals kept, finished ones included: forget one to make room.
 pub const MAX_GOALS: usize = 16;
 /// Goals active (approved and neither paused nor finished) at once: the storm

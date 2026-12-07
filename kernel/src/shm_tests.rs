@@ -12,6 +12,8 @@
 //!   tree and waking calls).
 //! - The timings are recorded, not judged (M6 proposes p99 at most 100 us under
 //!   KVM); the case fails only if a byte crosses after a revoke.
+//! - Bug hunt 5 H5-16: SHM_UNMAP gives back the page tables SHM_MAP added, and
+//!   SHM_MAP refuses tables that would take the holder past its quota.
 
 use crate::fpu_tests::wait_exit;
 use crate::handle::grant as grants;
@@ -50,7 +52,10 @@ pub fn check() -> Result<(), &'static str> {
         })
         .map_err(|_| "shm: cannot start a holder")?;
     }
-    let result = rounds(pids);
+    let result = rounds(pids)
+        .and_then(|()| refund_rule(pids[0]))
+        .and_then(|()| map_tables_counted(pids[0]))
+        .and_then(|()| failed_map_shoots_down(pids[0]));
     for name in HOLDERS {
         let _ = ipc::call(name, b"exit", 5_000);
     }
@@ -61,6 +66,7 @@ pub fn check() -> Result<(), &'static str> {
     }
     result?;
     shm::collect();
+    transit_and_pin()?;
     log!("shm: SHM_CREATE, MAP and UNMAP work, and a revoke leaves holders sharing nothing");
     Ok(())
 }
@@ -108,23 +114,15 @@ fn rounds(pids: [u64; 2]) -> Result<(), &'static str> {
         }
         let checked = round == 0 || round == ROUNDS - 1;
         if round == 0 {
-            // SHM_INFO: a holder learns the object's size only with INSPECT,
-            // which the mapping handle it was given lacks.
-            let inspect = give(a, Entry::new(Kind::Shm, Rights::INSPECT, object))?;
-            ask(
-                HOLDERS[0],
-                &alloc::format!("info {inspect}"),
-                &alloc::format!("ok {PAGES}"),
-            )?;
+            // SHM_INFO: a holder learns the object's size through any handle
+            // to it, the mapping one it was given (no INSPECT) included.
             let mapping = give(a, Entry::new(Kind::Shm, Rights::MAP | Rights::READ, object))?;
             ask(
                 HOLDERS[0],
                 &alloc::format!("info {mapping}"),
-                "err info Permission",
+                &alloc::format!("ok {PAGES}"),
             )?;
-            log!(
-                "shm: SHM_INFO gave the object's {PAGES} pages with INSPECT and refused a handle without it"
-            );
+            log!("shm: SHM_INFO gave the object's {PAGES} pages through a handle without INSPECT");
         }
         if checked {
             ask(HOLDERS[0], "fill 1", "ok")?;
@@ -239,4 +237,197 @@ fn ask(name: &str, line: &str, want: &str) -> Result<(), &'static str> {
     }
     threads::yield_now();
     Ok(())
+}
+
+/// #1155's review: a refund lands only on the pid it was charged to. A
+/// charge in a live holder's slot, refunded as another pid (the creator gone
+/// and the slot reused), leaves the slot's count; refunded as its own pid,
+/// it comes off by its pages.
+fn refund_rule(pid: u64) -> Result<(), &'static str> {
+    const PAGES: u64 = 4;
+    let slot = slot_of(pid).ok_or("shm: no slot for the holder")?;
+    let frames = || {
+        process::lock_space(slot)
+            .as_ref()
+            .map(|space| space.frames())
+    };
+    {
+        let mut space = process::lock_space(slot);
+        let space = space.as_mut().ok_or("shm: the holder has no space")?;
+        if !space.try_charge(PAGES, u64::MAX) {
+            return Err("shm: the holder could not be charged");
+        }
+    }
+    let charged = frames().ok_or("shm: the holder has no space")?;
+    // A pid never given out: NEXT_PID only counts up from the holder's.
+    shm::refund_as(u64::MAX, slot, PAGES);
+    if frames() != Some(charged) {
+        return Err("shm: a refund for another pid lowered a reused slot's count");
+    }
+    shm::refund_as(pid, slot, PAGES);
+    if frames() != Some(charged - PAGES) {
+        return Err("shm: a refund for its own pid did not come off the count");
+    }
+    log!(
+        "shm: a refund for another pid leaves a slot's count; one for its own pid comes off by its pages"
+    );
+    Ok(())
+}
+
+/// Bug hunt 5 H5-16: the page tables an SHM_MAP adds count against the
+/// holder's quota and go with SHM_UNMAP. A 513-page kernel object needs two
+/// leaf tables and a directory, and the directory-pointer table when nothing
+/// else is mapped there: after a map and an unmap the holder counts no more
+/// frames than before. Then, one frame under its quota, a map of it is refused
+/// with NoMemory and takes nothing.
+fn map_tables_counted(pid: u64) -> Result<(), &'static str> {
+    const PAGES: u64 = 513;
+    let slot = slot_of(pid).ok_or("shm: no slot for the holder")?;
+    let frames =
+        || process::with_space(slot, |space| space.frames()).ok_or("shm: the holder has no space");
+    let phys = memory::with(|m| m.allocate_contiguous(PAGES)).ok_or("shm: no frames")?;
+    let Ok(object) = shm::create_kernel_object(phys, PAGES) else {
+        let _ = memory::with(|m| m.free_contiguous(phys, PAGES));
+        return Err("shm: no object");
+    };
+    let base = shm::base((object & 0xFFFF_FFFF) as usize);
+    let entry = Entry::new(Kind::Shm, Rights::MAP | Rights::READ, object);
+    let mut filled = 0;
+    let result = (|| {
+        let before = frames()?;
+        shm::map_entry(slot, &entry, false).map_err(|_| "shm: cannot map the object")?;
+        let mapped = frames()?;
+        shm::unmap(slot, base).map_err(|_| "shm: cannot unmap the object")?;
+        let after = frames()?;
+        if after > before {
+            log!(
+                "shm: SHM_MAP added {} frames of tables and SHM_UNMAP left {} of them counted",
+                mapped - before,
+                after - before
+            );
+            return Err("shm: SHM_UNMAP left the mapping's page tables counted against the holder");
+        }
+        let max_pages = process::identity(slot).limits.max_pages;
+        filled = max_pages
+            .checked_sub(after + 1)
+            .ok_or("shm: the holder is at its quota already")?;
+        let charged = process::lock_space(slot)
+            .as_mut()
+            .is_some_and(|space| space.try_charge(filled, max_pages));
+        if !charged {
+            filled = 0;
+            return Err("shm: the holder could not be charged");
+        }
+        let again = shm::map_entry(slot, &entry, false);
+        let now = frames()?;
+        match again {
+            Err(kabi::Error::NoMemory) if now == max_pages - 1 => Ok(()),
+            Err(_) => Err("shm: a refused SHM_MAP took frames, or failed for another reason"),
+            Ok(_) => {
+                log!("shm: SHM_MAP took the holder to {now} frames, past its {max_pages}");
+                let _ = shm::unmap(slot, base);
+                Err("shm: SHM_MAP took the holder past its page quota")
+            }
+        }
+    })();
+    if filled > 0
+        && let Some(space) = process::lock_space(slot).as_mut()
+    {
+        space.refund(filled);
+    }
+    shm::settle(object);
+    shm::collect();
+    let _ = memory::with(|m| m.free_contiguous(phys, PAGES));
+    result?;
+    log!(
+        "shm: SHM_UNMAP gave back the page tables SHM_MAP added, and a map past the quota was refused"
+    );
+    Ok(())
+}
+
+/// Bug hunt 3 H3-6: an SHM_MAP that fails partway shoots down the pages it took
+/// back. A page planted where the object's second page goes makes the map fail
+/// after its first; the object is a kernel one over the test's own frames.
+fn failed_map_shoots_down(pid: u64) -> Result<(), &'static str> {
+    let slot = slot_of(pid).ok_or("shm: no slot for the holder")?;
+    let phys = memory::with(|m| m.allocate_contiguous(3)).ok_or("shm: no frames")?;
+    let Ok(object) = shm::create_kernel_object(phys, 2) else {
+        let _ = memory::with(|m| m.free_contiguous(phys, 3));
+        return Err("shm: no object");
+    };
+    let base = shm::base((object & 0xFFFF_FFFF) as usize);
+    let blocker = base + PAGE_SIZE;
+    let planted = match process::lock_space(slot).as_mut() {
+        Some(space) => {
+            let frame = phys + 2 * PAGE_SIZE;
+            memory::with(|m| m.map_shared_page(space, blocker, frame, false)).is_ok()
+        }
+        None => false,
+    };
+    let result = (|| {
+        if !planted {
+            return Err("shm: cannot plant a page in the object's way");
+        }
+        smp::watch_shootdowns(base);
+        let entry = Entry::new(Kind::Shm, Rights::MAP | Rights::READ, object);
+        let mapped = shm::map_entry(slot, &entry, false);
+        let shot = smp::watched_shootdowns();
+        smp::watch_shootdowns(0);
+        match mapped {
+            Err(kabi::Error::NoMemory) => {}
+            Ok(_) => {
+                let _ = shm::unmap(slot, base);
+                return Err("shm: a map over a planted page succeeded");
+            }
+            Err(_) => return Err("shm: the map failed for another reason"),
+        }
+        if shot == 0 {
+            return Err("shm: a failed SHM_MAP took its pages back with no TLB shootdown");
+        }
+        Ok(())
+    })();
+    if planted {
+        let cr3 = process::with_space(slot, |space| {
+            let _ = memory::with(|m| m.set_shared_page(space, blocker, None));
+            space.cr3()
+        });
+        if let Some(cr3) = cr3 {
+            smp::tlb_shootdown_range(&[cr3], blocker, 1);
+        }
+    }
+    shm::settle(object);
+    shm::collect();
+    let _ = memory::with(|m| m.free_contiguous(phys, 3));
+    result?;
+    log!("shm: a failed SHM_MAP took back the pages it had mapped and shot them down");
+    Ok(())
+}
+
+/// Audit K #5, #9, #12: an object is kept while it is pinned (made, its first
+/// handle not yet in a table) and while its only handle is moving between
+/// tables, and freed once neither holds. A kernel object over a frame of the
+/// test's own, so nothing else can free or reuse it meanwhile.
+fn transit_and_pin() -> Result<(), &'static str> {
+    let frame = memory::with(|m| m.allocate_zeroed_frame()).ok_or("shm: no frame")?;
+    let result = (|| {
+        let object = shm::create_kernel_object(frame, 1).map_err(|_| "shm: no object")?;
+        shm::collect();
+        if shm::frames_of(object).is_none() {
+            return Err("shm: a new object was freed before its first handle was in");
+        }
+        let moving = handle::Moving::from(alloc::vec![Entry::new(Kind::Shm, Rights::MAP, object)]);
+        shm::settle(object);
+        shm::collect();
+        if shm::frames_of(object).is_none() {
+            return Err("shm: an object whose only handle was moving was freed");
+        }
+        drop(moving);
+        shm::collect();
+        if shm::frames_of(object).is_some() {
+            return Err("shm: an object nothing names was kept");
+        }
+        Ok(())
+    })();
+    let _ = memory::with(|m| m.free_frame(frame));
+    result
 }

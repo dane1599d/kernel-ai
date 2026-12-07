@@ -1,0 +1,389 @@
+//! The server's origin and the hrefs it answers with. A server may say
+//! anything in an `href`; one that leaves the origin it was asked, or changes
+//! the scheme, is refused here and nowhere else, so every path this crate
+//! hands back is on the origin the caller trusts.
+
+use crate::Error;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+/// Why an href (or a base URL) was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// Empty, too long, or a character a URI may not have (space, control,
+    /// non-ASCII, backslash, quotes, angle brackets), or a bad `%` escape.
+    BadChar,
+    /// `%00`, `%0A` or `%0D`: an escape for a character that splits lines.
+    BadEscape,
+    /// A fragment (`#`): a server does not name one.
+    Fragment,
+    /// A scheme other than the base's (`http` for `https` is a downgrade).
+    Scheme,
+    /// Another host or port, a network-path reference to one, or user info.
+    Origin,
+    /// `..` past the root.
+    EscapesRoot,
+    /// The base URL itself is not `http(s)://host[:port]/path`.
+    BadBase,
+}
+
+/// The URL requests go to: scheme, authority and path of the collection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Base {
+    scheme: String,
+    /// Lowercase host, `:port` only when not the scheme's default.
+    authority: String,
+    path: String,
+}
+
+fn is_unreserved_or_sub(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@'
+                | b'/'
+                | b'?'
+                | b'%'
+                | b'['
+                | b']'
+        )
+}
+
+fn hex(b: u8) -> Option<u8> {
+    (b as char).to_digit(16).map(|d| d as u8)
+}
+
+/// Every character a URI reference may have, every `%` followed by two hex
+/// digits, none of them a NUL or a line end.
+fn check_chars(s: &str) -> Result<(), Fault> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' => {
+                let (Some(h), Some(l)) = (
+                    b.get(i + 1).and_then(|c| hex(*c)),
+                    b.get(i + 2).and_then(|c| hex(*c)),
+                ) else {
+                    return Err(Fault::BadChar);
+                };
+                if matches!(h * 16 + l, 0 | 0x0A | 0x0D) {
+                    return Err(Fault::BadEscape);
+                }
+                i += 3;
+            }
+            b'#' => return Err(Fault::Fragment),
+            c if is_unreserved_or_sub(c) => i += 1,
+            _ => return Err(Fault::BadChar),
+        }
+    }
+    Ok(())
+}
+
+/// `scheme:` at the start of a reference (before any `/`, `?` or `#`).
+fn scheme_of(s: &str) -> Option<&str> {
+    let end = s.find([':', '/', '?', '#'])?;
+    let head = &s[..end];
+    let ok = s.as_bytes()[end] == b':'
+        && head.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && head
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    ok.then_some(head)
+}
+
+/// `host[:port]` of an authority, in the form `Base` keeps: lowercase, and no
+/// port when it is the scheme's own.
+fn authority(raw: &str, scheme: &str) -> Result<String, Fault> {
+    if raw.contains('@') {
+        return Err(Fault::Origin);
+    }
+    let (host, port) = if raw.starts_with('[') {
+        let end = raw.find(']').ok_or(Fault::BadBase)?;
+        let port = match &raw[end + 1..] {
+            "" => None,
+            p => Some(p.strip_prefix(':').ok_or(Fault::BadBase)?),
+        };
+        (&raw[..=end], port)
+    } else {
+        match raw.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (raw, None),
+        }
+    };
+    let host_ok = !host.is_empty()
+        && host.len() <= 255
+        && host.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'[' | b']' | b':')
+        });
+    if !host_ok {
+        return Err(Fault::BadBase);
+    }
+    let mut out = host.to_ascii_lowercase();
+    if let Some(p) = port {
+        let n: u16 = match p {
+            "" => return Err(Fault::BadBase),
+            p if p.bytes().all(|b| b.is_ascii_digit()) => p.parse().map_err(|_| Fault::BadBase)?,
+            _ => return Err(Fault::BadBase),
+        };
+        let default = if scheme == "https" { 443 } else { 80 };
+        if n != default {
+            out.push(':');
+            out.push_str(&alloc::format!("{n}"));
+        }
+    }
+    Ok(out)
+}
+
+fn split_origin(s: &str) -> Result<(&str, &str), Fault> {
+    // `//host/path` -> (`host`, `/path`)
+    let rest = s.strip_prefix("//").ok_or(Fault::BadBase)?;
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    Ok((&rest[..end], &rest[end..]))
+}
+
+/// 1 for a segment that is `.`, 2 for `..` (either may spell its dots `%2e`),
+/// else 0.
+fn dot_count(seg: &str) -> u8 {
+    let mut n = 0;
+    let mut b = seg.as_bytes();
+    while !b.is_empty() {
+        if b[0] == b'.' {
+            n += 1;
+            b = &b[1..];
+        } else if b.len() >= 3 && b[0] == b'%' && b[1] == b'2' && (b[2] | 0x20) == b'e' {
+            n += 1;
+            b = &b[3..];
+        } else {
+            return 0;
+        }
+    }
+    n
+}
+
+/// Remove `.` and `..` segments (also as `%2e`); `..` past the root is refused.
+fn dots_raw(path: &str) -> Result<String, Fault> {
+    let (path, query) = match path.find('?') {
+        Some(i) => path.split_at(i),
+        None => (path, ""),
+    };
+    if !path.split('/').any(|seg| dot_count(seg) > 0) {
+        return Ok(alloc::format!("{path}{query}"));
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let mut trailing = false;
+    for seg in path.split('/').skip(1) {
+        trailing = false;
+        match dot_count(seg) {
+            1 => trailing = true,
+            2 => {
+                out.pop().ok_or(Fault::EscapesRoot)?;
+                trailing = true;
+            }
+            _ => out.push(seg),
+        }
+    }
+    let mut s = String::from("/");
+    s.push_str(&out.join("/"));
+    if trailing && !out.is_empty() {
+        s.push('/');
+    }
+    s.push_str(query);
+    Ok(s)
+}
+
+/// `dots_raw`, then a path that is a path: one that starts with `//` (as
+/// `/.//host/x` or `/a/..//host/x` do once the dots are gone) reads as a
+/// network-path reference to another host, so it is refused. Escapes are
+/// written with upper-case hex (`%2f`, `%2F` are one path).
+fn dots(path: &str) -> Result<String, Fault> {
+    let mut s = dots_raw(path)?;
+    if s.starts_with("//") {
+        return Err(Fault::Origin);
+    }
+    let lower = s
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && (w[1].is_ascii_lowercase() || w[2].is_ascii_lowercase()));
+    if lower {
+        let mut out = String::with_capacity(s.len());
+        let mut keep = 0;
+        for (i, c) in s.char_indices() {
+            if c == '%' {
+                out.push_str(&s[keep..=i]);
+                let hex = s.get(i + 1..i + 3).unwrap_or("");
+                out.push_str(&hex.to_ascii_uppercase());
+                keep = i + 1 + hex.len();
+            }
+        }
+        out.push_str(&s[keep..]);
+        s = out;
+    }
+    Ok(s)
+}
+
+impl Base {
+    /// `http://host[:port]/path` or `https://...`: no user info, no fragment.
+    pub fn parse(url: &str) -> Result<Base, Error> {
+        Self::parse_inner(url).map_err(Error::Href)
+    }
+
+    fn parse_inner(url: &str) -> Result<Base, Fault> {
+        check_chars(url).map_err(|f| {
+            if f == Fault::BadChar {
+                Fault::BadBase
+            } else {
+                f
+            }
+        })?;
+        let scheme = scheme_of(url).ok_or(Fault::BadBase)?.to_ascii_lowercase();
+        if !matches!(scheme.as_str(), "http" | "https") {
+            return Err(Fault::Scheme);
+        }
+        let (raw, path) = split_origin(&url[scheme.len() + 1..])?;
+        let authority = authority(raw, &scheme)?;
+        let path = if path.is_empty() || path.starts_with('?') {
+            alloc::format!("/{path}")
+        } else {
+            String::from(path)
+        };
+        Ok(Base {
+            scheme,
+            authority,
+            path: dots(&path)?,
+        })
+    }
+
+    pub fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
+    /// `host` or `host:port`, for the `Host` header.
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    /// The path (and query) requests go to.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The full URL of `path`, which `resolve` returned.
+    pub fn url(&self, path: &str) -> String {
+        alloc::format!("{}://{}{}", self.scheme, self.authority, path)
+    }
+
+    /// An absolute `https` URL on another origin, as `https://host[:port]/path`
+    /// (the form [`Base::parse`] takes): for a principal or home set that lives
+    /// on another host, as iCloud's do. No user info, no fragment, the same
+    /// character rules as any href; the caller decides whether to follow it.
+    pub fn external(href: &str, max: usize) -> Result<String, Error> {
+        if href.len() > max {
+            return Err(Error::TooLong { what: "href", max });
+        }
+        Self::external_inner(href).map_err(Error::Href)
+    }
+
+    fn external_inner(href: &str) -> Result<String, Fault> {
+        check_chars(href)?;
+        let scheme = scheme_of(href).ok_or(Fault::Origin)?;
+        if !scheme.eq_ignore_ascii_case("https") {
+            return Err(Fault::Scheme);
+        }
+        let (raw, path) = split_origin(&href[scheme.len() + 1..]).map_err(|_| Fault::Origin)?;
+        let authority = authority(raw, "https").map_err(|_| Fault::Origin)?;
+        let path = if path.is_empty() || path.starts_with('?') {
+            alloc::format!("/{path}")
+        } else {
+            String::from(path)
+        };
+        Ok(alloc::format!("https://{authority}{}", dots(&path)?))
+    }
+
+    /// This origin with `path`, which `resolve` returned.
+    pub(crate) fn with_path(&self, path: String) -> Base {
+        Base {
+            scheme: self.scheme.clone(),
+            authority: self.authority.clone(),
+            path,
+        }
+    }
+
+    /// The same origin with another path.
+    pub fn at(&self, path: &str) -> Result<Base, Error> {
+        Ok(Base {
+            scheme: self.scheme.clone(),
+            authority: self.authority.clone(),
+            path: self.resolve(path, usize::MAX)?,
+        })
+    }
+
+    /// Where `href` points, as a path (and query) on this origin. An absolute
+    /// URL must be this scheme and authority; a `//host` reference must be
+    /// this authority; a path or relative reference is resolved against the
+    /// base's path. `max` is the longest href accepted.
+    pub fn resolve(&self, href: &str, max: usize) -> Result<String, Error> {
+        if href.len() > max {
+            return Err(Error::TooLong { what: "href", max });
+        }
+        self.resolve_inner(href).map_err(Error::Href)
+    }
+
+    fn resolve_inner(&self, href: &str) -> Result<String, Fault> {
+        if href.is_empty() {
+            return Err(Fault::BadChar);
+        }
+        check_chars(href)?;
+        let rest = if let Some(scheme) = scheme_of(href) {
+            if !scheme.eq_ignore_ascii_case(&self.scheme) {
+                return Err(Fault::Scheme);
+            }
+            &href[scheme.len() + 1..]
+        } else {
+            href
+        };
+        if rest.starts_with("//") {
+            let (raw, path) = split_origin(rest)?;
+            if authority(raw, &self.scheme).map_err(|_| Fault::Origin)? != self.authority {
+                return Err(Fault::Origin);
+            }
+            let path = if path.is_empty() || path.starts_with('?') {
+                alloc::format!("/{path}")
+            } else {
+                String::from(path)
+            };
+            return dots(&path);
+        }
+        if scheme_of(href).is_some() {
+            // `https:foo`: a scheme and no authority.
+            return Err(Fault::Origin);
+        }
+        if rest.starts_with('/') {
+            return dots(rest);
+        }
+        let merged = if rest.starts_with('?') {
+            let base = self.path.split('?').next().unwrap_or("/");
+            alloc::format!("{base}{rest}")
+        } else {
+            let base = self.path.split('?').next().unwrap_or("/");
+            let dir = &base[..base.rfind('/').map_or(0, |i| i + 1)];
+            alloc::format!("{dir}{rest}")
+        };
+        dots(&merged)
+    }
+}

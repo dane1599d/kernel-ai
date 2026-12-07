@@ -1,0 +1,14 @@
+[package]
+name = "kaicalc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaicalc, the Calculator's engine (P6 plan W-1, the host half): expressions
+# in exact decimal (0.1 + 0.2 is 0.3), standard precedence, percent as Windows
+# 11's Calculator does it, square root, whole powers, memory and the last
+# answer, under ceilings on input, nesting, digits, exponent and work.
+# no_std with alloc; no dependencies; host-tested.
+[lib]
+doctest = false

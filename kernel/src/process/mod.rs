@@ -16,8 +16,12 @@
 //!
 //! Lock rules: the TABLE lock is held with preemption off and never across `wake`,
 //! a context switch or `memory::with`. A slot's SPACE lock is only taken by the
-//! process's own threads, with preemption on, before TABLE and MEMORY.
+//! process's own threads, with preemption on, before TABLE, MEMORY and the futex
+//! table's WAITING lock: FUTEX_WAIT reads and registers its word under SPACE, which
+//! MEM_RELEASE and SHM_UNMAP hold to unmap a page, so it never reads a freed frame
+//! (`futex.rs`).
 
+pub mod agent_net;
 pub mod async_call;
 pub mod burst;
 pub mod components;
@@ -183,6 +187,12 @@ impl Process {
 static TABLE: Mutex<[Process; MAX_PROCESSES]> = Mutex::new([Process::FREE; MAX_PROCESSES]);
 static SPACES: [Mutex<Option<UserSpace>>; MAX_PROCESSES] =
     [const { Mutex::new(None) }; MAX_PROCESSES];
+/// What each slot's space counts against its quota (`UserSpace::frames`), as
+/// the last lock of it left it (`space::SpaceGuard`'s drop). The admission
+/// rule counts a process at the larger of this and its quota
+/// ([`committed_in`]), so a quota lowered under what the process holds frees
+/// no budget until the pages go back (bug hunt 5 H5-17).
+static HELD: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
 
 /// The next pid: only ever counted up, so a pid is never reused, which `fs`
 /// relies on when it matches a caller to its own folder of `/system/apps`
@@ -214,6 +224,12 @@ pub fn slot_of_pid(pid: u64) -> Option<usize> {
     with_table(|table| table.iter().position(|p| p.live() && p.pid == pid))
 }
 
+/// Whether `pid` runs: the kernel (0) always, any other while a live process
+/// has it (PROC_ALIVE).
+pub fn alive(pid: u64) -> bool {
+    pid == 0 || slot_of_pid(pid).is_some()
+}
+
 /// Whether the live process `pid` has printed anything yet.
 pub fn has_written(pid: u64) -> bool {
     with_table(|table| table.iter().position(|p| p.live() && p.pid == pid))
@@ -226,6 +242,7 @@ pub fn has_written(pid: u64) -> bool {
 /// for the table while another holds it waiting for the heap can freeze them all
 /// (the `tune-revert` hang, 2026-10-27).
 pub fn with_table<R>(f: impl FnOnce(&mut [Process; MAX_PROCESSES]) -> R) -> R {
+    threads::ready::not_in_ready(&"the process table");
     threads::preempt_disable();
     let result = f(&mut TABLE.lock());
     threads::preempt_enable();
@@ -238,9 +255,38 @@ pub fn set_page_budget(pages: u64) {
 }
 
 /// The global admission rule's budget (free / 2 at boot): what every live
-/// process's quota adds up to at most.
+/// process's quota, or what it holds when that is more, adds up to at most.
 pub(crate) fn page_budget() -> u64 {
     PAGE_BUDGET.load(Ordering::Relaxed)
+}
+
+/// What the admission rule counts for the live processes in `table`: each
+/// one's quota, or what its space holds if that is more (a quota lowered
+/// under it).
+pub(crate) fn committed_in(table: &[Process; MAX_PROCESSES]) -> u64 {
+    committed_but(table, None)
+}
+
+/// [`committed_in`] with the process in slot `skip` left out: the raise
+/// check counts that one itself, from one read of what it holds.
+fn committed_but(table: &[Process; MAX_PROCESSES], skip: Option<usize>) -> u64 {
+    table
+        .iter()
+        .enumerate()
+        .filter(|&(slot, p)| p.live() && Some(slot) != skip)
+        .map(|(slot, p)| p.limits.max_pages.max(held(slot)))
+        .sum()
+}
+
+/// [`committed_in`] for the table as it is now, for the cases that fill the
+/// budget.
+pub(crate) fn committed_pages() -> u64 {
+    with_table(|table| committed_in(table))
+}
+
+/// What the space in `slot` counted against its quota when last unlocked.
+fn held(slot: usize) -> u64 {
+    HELD[slot].load(Ordering::Relaxed)
 }
 
 fn slot_of(tid: Tid) -> Option<usize> {
@@ -433,9 +479,9 @@ pub fn spawn(request: &SpawnRequest) -> Result<u64, kabi::Error> {
 /// exit going to its spawner (JOB_SPAWN). On a refusal `moved` comes back.
 pub fn spawn_with(
     request: &SpawnRequest,
-    moved: alloc::vec::Vec<captable::Entry>,
+    moved: impl Into<crate::handle::Moving>,
     job: bool,
-) -> Result<u64, (kabi::Error, alloc::vec::Vec<captable::Entry>)> {
+) -> Result<u64, (kabi::Error, crate::handle::Moving)> {
     spawn_in(request, moved, job, &supervise::Grants::default())
 }
 
@@ -445,10 +491,11 @@ pub fn spawn_with(
 /// routes are `request.uses`.
 pub fn spawn_in(
     request: &SpawnRequest,
-    moved: alloc::vec::Vec<captable::Entry>,
+    moved: impl Into<crate::handle::Moving>,
     job: bool,
     plan: &supervise::Grants,
-) -> Result<u64, (kabi::Error, alloc::vec::Vec<captable::Entry>)> {
+) -> Result<u64, (kabi::Error, crate::handle::Moving)> {
+    let moved = moved.into();
     let dirs = plan.dirs.as_slice();
     use kabi::Error;
     let checked = (|| {
@@ -473,12 +520,7 @@ pub fn spawn_in(
         if table.iter().any(|p| p.live() && p.name == name) {
             return Err(Error::Busy);
         }
-        let committed: u64 = table
-            .iter()
-            .filter(|p| p.live())
-            .map(|p| p.limits.max_pages)
-            .sum();
-        if committed + request.limits.max_pages > budget {
+        if committed_in(table) + request.limits.max_pages > budget {
             return Err(Error::NoMemory);
         }
         let slot = table.iter().position(|p| !p.live()).ok_or(Error::Busy)?;
@@ -519,6 +561,7 @@ pub fn spawn_in(
         request.uses,
         dirs,
         plan.agent,
+        &plan.pinned,
     ) {
         with_table(|table| table[slot] = Process::FREE);
         return Err((error, moved));
@@ -545,23 +588,24 @@ pub fn spawn_in(
         supervision::record_load_failure(pid, &name, request.supervisor, request.spawner);
         return Err((Error::Invalid, moved));
     }
-    crate::handle::give_at_start(slot, moved);
+    // Where the moved handles start in STARTUP, and whether all went in: a
+    // refusal from here on takes them back out for the spawner.
+    let moved_at = crate::handle::startup_len(slot);
+    let moved_len = moved.len();
+    let moved_in = crate::handle::give_at_start(slot, moved);
+    let take_back = || match moved_in {
+        true => crate::handle::take_at_start(slot, moved_at, moved_len),
+        false => crate::handle::Moving::none(),
+    };
     // A plan line's `netdest=`: a record of its own, made only now, so a
     // refused spawn never hands it to the spawner with what it moved.
     if let Some(dest) = &plan.netdest {
-        let live = |object| crate::handle::names(kabi::handle::Kind::NetDest, object);
-        // An agent's line: its day's bytes, `net_mib=` (P5 task 14).
-        let meter = plan.net_mib.map(crate::net::dest::meter);
-        let Some(object) = crate::net::dest::create_metered(dest.clone(), live, meter) else {
+        let Some(entry) = agent_net::record(request.name, dest, plan.net_mib, pid) else {
+            let moved = take_back();
             crate::handle::destroy(slot);
             with_table(|table| table[slot] = Process::FREE);
-            return Err((Error::NoMemory, alloc::vec::Vec::new()));
+            return Err((Error::NoMemory, moved));
         };
-        let entry = captable::Entry::new(
-            kabi::handle::Kind::NetDest,
-            crate::handle::NETDEST_RIGHTS,
-            object,
-        );
         crate::handle::give_at_start(slot, alloc::vec![entry]);
     }
     // `netdest=llm`: the LLM server's destination, CONNECT only, to the line
@@ -582,10 +626,13 @@ pub fn spawn_in(
         }
     }
     if threads::spawn("user", process_main, slot).is_err() {
+        let moved = take_back();
+        // An agent record's node, if one was made: it never ran to end.
+        crate::handle::grant::revoke_owned(pid);
         crate::handle::destroy(slot);
         with_table(|table| table[slot] = Process::FREE);
         supervision::record_load_failure(pid, &name, request.supervisor, request.spawner);
-        return Err((Error::NoMemory, alloc::vec::Vec::new()));
+        return Err((Error::NoMemory, moved));
     }
     Ok(pid)
 }
@@ -676,6 +723,16 @@ pub fn name_of(pid: u64) -> Option<(Name, bool)> {
             .iter()
             .find(|p| p.live() && p.pid == pid && p.state != State::Exiting)
             .map(|p| (p.name, p.supervisor))
+    })
+}
+
+/// Live process `pid`'s capability bits, from the table: PART_PEER_CAPS.
+pub fn caps_of(pid: u64) -> Option<u64> {
+    with_table(|table| {
+        table
+            .iter()
+            .find(|p| p.live() && p.pid == pid && p.state != State::Exiting)
+            .map(|p| p.limits.caps)
     })
 }
 

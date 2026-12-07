@@ -91,6 +91,9 @@ pub(crate) struct Rounds {
     pub(crate) round: usize,
     /// The source the next round repairs, and why.
     repair: Option<(String, String)>,
+    /// The source the last `ask` sent (empty for a first round with none): a
+    /// refused answer has no source of its own, so the next round sends this.
+    sent: String,
 }
 
 impl Rounds {
@@ -100,14 +103,30 @@ impl Rounds {
             wanted: wanted.to_string(),
             round: 0,
             repair: None,
+            sent: String::new(),
         }
+    }
+
+    /// A change to the app Kai wrote before (plan question 3): the first
+    /// round sends its kept `main.c` with the person's words, so the model
+    /// changes that app rather than writing another.
+    pub(crate) fn changing(mut self, kept: Option<String>) -> Self {
+        if let Some(source) = kept {
+            self.repair = Some((source, llmproto::app::change(&self.wanted)));
+        }
+        self
     }
 
     /// The model's request for this round, with what it repairs.
     pub(crate) fn ask(&mut self, timeout_ms: u64) -> ScriptRequest {
+        let repair = self.repair.take();
+        self.sent = repair
+            .as_ref()
+            .map(|(source, _)| source.clone())
+            .unwrap_or_default();
         ScriptRequest {
             request: format!("{}\n{}", self.name, self.wanted),
-            repair: self.repair.take(),
+            repair,
             timeout_ms,
             lang: Lang::App,
         }
@@ -247,8 +266,9 @@ impl Shell {
     }
 
     /// Refuses a `main.c` that `app_build` did not write: it is the person's,
-    /// never overwritten, since nothing would bring it back.
-    pub(crate) fn app_check_source(&self, name: &str) -> Result<(), String> {
+    /// never overwritten, since nothing would bring it back. One Kai wrote is
+    /// what a change starts from: its text.
+    pub(crate) fn app_check_source(&self, name: &str) -> Result<Option<String>, String> {
         let now = self
             .host
             .app_source_read(name)
@@ -257,7 +277,32 @@ impl Shell {
             Some(text) if !self.app_wrote(name, &sha256(&text)) => Err(format!(
                 "{APPS_DIR}/{name}/main.c was changed since Kai wrote it, so it is left as it is: give the app another name"
             )),
-            _ => Ok(()),
+            kept => self.app_folder_check(name).map(|()| kept),
+        }
+    }
+
+    /// Refuses a folder that holds a `.c` or `.h` file beside the `main.c`
+    /// Kai writes: the build would refuse it every round
+    /// (`ccbuild::sources_ok`), so it is said once, before any round.
+    fn app_folder_check(&self, name: &str) -> Result<(), String> {
+        let folder = format!("{}/{name}", APPS_DIR.trim_start_matches("/home/user/"));
+        let Ok(listed) = self.host.fs_read(crate::FsRead::List(&folder)) else {
+            return Ok(());
+        };
+        let names: alloc::vec::Vec<&str> = listed
+            .lines()
+            .map(|line| {
+                line.trim()
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+            })
+            .filter(|name| name.ends_with(".c") || name.ends_with(".h"))
+            .collect();
+        match names.is_empty() {
+            true => Ok(()),
+            false => crate::ccbuild::sources_ok(APPS_DIR, &names),
         }
     }
 
@@ -265,9 +310,9 @@ impl Shell {
     /// built, or why not. A host that builds in the background does not
     /// come here ([`Shell::app_start`]).
     fn app_build(&mut self, name: &str, wanted: &str) -> Result<Built, String> {
-        self.app_check_source(name)?;
+        let kept = self.app_check_source(name)?;
         let started = self.host.now_ns();
-        let mut rounds = Rounds::new(name, wanted);
+        let mut rounds = Rounds::new(name, wanted).changing(kept);
         loop {
             // A round is the model's answer, cc's build and its trial: each
             // starts only if all three fit in what is left of the terminal's
@@ -305,7 +350,9 @@ impl Shell {
                 return Next::Failed(format!("Kai wrote no app: {}", shown(&why)));
             }
             Err(error) if error.repairable() && !last => {
-                return rounds.again(String::new(), error.describe());
+                // No source came back: send again the one this round had.
+                let sent = rounds.sent.clone();
+                return rounds.again(sent, error.describe());
             }
             Err(error) => return Next::Failed(error.describe()),
         };
@@ -352,7 +399,7 @@ impl Shell {
     ) -> Result<(String, CcBuilt, String, Artifact), Unbuilt> {
         let fail = |why: String| Unbuilt::Final(why);
         // Between rounds in the background the person may have edited it.
-        self.app_check_source(name).map_err(fail)?;
+        let _ = self.app_check_source(name).map_err(fail)?;
         self.host
             .app_source(name, source)
             .map_err(|why| fail(format!("the app's source was not kept: {}", shown(&why))))?;
@@ -374,6 +421,8 @@ impl Shell {
                     "cc could not build Kai's app {name}: {}",
                     shown(why)
                 )),
+                // Files Kai did not write: no round of the model's mends it.
+                None if why.starts_with(crate::ccbuild::NOT_KAIS) => fail(why),
                 None => {
                     let hint = match why.contains(STATE_CHECK_NAME) {
                         true => STATE_HINT,

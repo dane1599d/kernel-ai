@@ -24,7 +24,7 @@ const MAX_RECORDS: usize = 32;
 /// gets its saved state cleared, in case the state is what kills it.
 const EARLY_DEATHS_BEFORE_RESET: u32 = 3;
 const SUPERVISOR_LIMITS: Limits = Limits {
-    max_pages: 2048,
+    max_pages: kabi::plan::system::SUPERVISOR_PAGES,
     max_burst_ms: 2000,
     // SERVE for the `stop` and `start` requests it takes between exits.
     caps: cap::SUPERVISE | cap::SERVE,
@@ -49,6 +49,9 @@ pub const TERM: &str = "term";
 pub const UPDATED: &str = "updated";
 /// The one service that may hold `cap::SCRIPT`.
 pub const SCRIPTER: &str = "shell";
+/// The one service, and program, that may hold `cap::POLICY`: `fs` takes it as
+/// the person's mark (`PART_PEER_CAPS`), so no other line may pass for them.
+pub const POLICY_HOLDER: &str = "shell";
 /// The one service, and program, that may hold `cap::PUBLISH`.
 pub const PUBLISHER: &str = "edit";
 /// The one service, and program, that may hold `cap::PARTITION`.
@@ -61,6 +64,12 @@ pub const POWER_HOLDER: &str = "shell";
 /// restarting the machine is the shell's alone.
 pub fn power_allowed(name: &str, program: &str, caps: u64) -> bool {
     caps & cap::POWER == 0 || (name == POWER_HOLDER && program == POWER_HOLDER)
+}
+/// Whether the service `name` running `program` may have `caps`' POLICY bit:
+/// the scheduler's controls and the person's share of the disk reserve are the
+/// shell's, since `fs` reads POLICY as the person (`PART_PEER_CAPS`).
+pub fn policy_allowed(name: &str, program: &str, caps: u64) -> bool {
+    caps & cap::POLICY == 0 || (name == POLICY_HOLDER && program == POLICY_HOLDER)
 }
 /// Whether the service `name` running `program` may have the storage bits in
 /// `caps`: the `kai-data` partition is the file system service's alone (ADR
@@ -223,6 +232,7 @@ pub fn kernel_child_exit(pid: u64) -> Option<(ExitReason, u64)> {
 }
 
 fn with_queue<R>(f: impl FnOnce(&mut ExitQueue) -> R) -> R {
+    crate::threads::ready::not_in_ready(&"the exit queue");
     threads::preempt_disable();
     let result = f(&mut QUEUE.lock());
     threads::preempt_enable();
@@ -292,8 +302,21 @@ pub fn supervisor_pid() -> u64 {
     SUPERVISOR_PID.load(Ordering::SeqCst)
 }
 
-/// The `spawn` system call: the supervisor starts a service.
-pub fn spawn_service(slot: usize, request_ptr: u64) -> Result<u64, Error> {
+/// The packaged agents' badges this boot bound, each to its plan line (row P3,
+/// `supervise::agentbadge`).
+static BADGES: Mutex<supervise::agentbadge::Bindings> =
+    Mutex::new(supervise::agentbadge::Bindings::new());
+
+/// The `spawn` system call: the supervisor starts a service. `agent` is a
+/// packaged agent's badge for a line whose own plan says `agent=pkg`, else 0
+/// (ABI 1.7), and `net` the address and length of its network (ABI 1.8;
+/// `kabi::call::SPAWN`).
+pub fn spawn_service(
+    slot: usize,
+    request_ptr: u64,
+    agent: u64,
+    net: (u64, u64),
+) -> Result<u64, Error> {
     let request: kabi::SpawnRequest = read_struct(slot, request_ptr)?;
     let name_len = usize::try_from(request.name_len).map_err(|_| Error::Invalid)?;
     let args_len = usize::try_from(request.args_len).map_err(|_| Error::Invalid)?;
@@ -329,6 +352,9 @@ pub fn spawn_service(slot: usize, request_ptr: u64) -> Result<u64, Error> {
     }
     // Starting `scriptrun` is for the agent core (ADR 0001 D6).
     if request.limits.caps & cap::SCRIPT != 0 && name != SCRIPTER {
+        return Err(Error::Permission);
+    }
+    if !policy_allowed(name, program, request.limits.caps) {
         return Err(Error::Permission);
     }
     // Uploading versions and reaching the build service are for the edit service.
@@ -390,21 +416,54 @@ pub fn spawn_service(slot: usize, request_ptr: u64) -> Result<u64, Error> {
     // Its routes, folders and boot files come from the kernel's own copy of the
     // plan, never the request: the plan line is the authority (ADR 0011 §12).
     // Its folders and boot files go only to the program the line names.
-    let grants = plan_grants(name, program).map_err(|why| {
+    let mut grants = plan_grants(name, program).map_err(|why| {
         log!("supervision: {why}");
         Error::Permission
     })?;
+    // Its `test.` words only in a test boot: a plan word alone opens no test
+    // path (row P3; `kabi::plan::test_args`). Read before a badge is bound,
+    // so a refusal here binds none.
+    let args = core::str::from_utf8(&args[..args_len]).map_err(|_| Error::Invalid)?;
+    let args = kabi::plan::test_args(args, crate::test_boot());
+    // A packaged agent's network, held to this line's own plan copy (ABI
+    // 1.8): also before a badge is bound.
+    super::agent_net::apply(slot, name, &mut grants, net.0, net.1)?;
+    // A packaged agent's badge, held to this line's own plan copy and bound
+    // to it for the boot: one holder per badge (`supervise::agentbadge`). The
+    // caller supervises: SPAWN needs SUPERVISE.
+    let fresh = {
+        let mut badges = BADGES.lock();
+        let packaged = badges
+            .check(name, grants.agent_pkg, agent, true)
+            .map_err(|why| {
+                log!("supervision: {name}: agent badge {agent} refused: {why:?}");
+                Error::Permission
+            })?;
+        match packaged {
+            Some(badge) => {
+                grants.agent = Some(badge);
+                badges.bind(badge, name).then_some(badge)
+            }
+            None => None,
+        }
+    };
     let uses: Vec<&str> = grants.uses.iter().map(String::as_str).collect();
     let request = SpawnRequest {
         name,
         program,
-        args: &args[..args_len],
+        args: args.as_bytes(),
         limits,
         spawner: me,
         supervisor: false,
         uses: &uses,
     };
-    let pid = super::spawn_in(&request, Vec::new(), false, &grants).map_err(|(error, _)| error)?;
+    let pid = super::spawn_in(&request, Vec::new(), false, &grants).map_err(|(error, _)| {
+        // A badge no process came to hold is free again.
+        if let Some(badge) = fresh {
+            BADGES.lock().release(badge);
+        }
+        error
+    })?;
     if program == name {
         log!("process {name} (pid {pid}) started by the supervisor");
     } else {
@@ -574,6 +633,7 @@ pub fn list(slot: usize, ptr: u64, cap: u64) -> Result<u64, Error> {
 
 /// Starts supervision: the init thread, which starts the supervisor with `plan`.
 pub fn start(plan: String) -> Result<(), &'static str> {
+    let plan = size_fs(plan);
     log!("supervision: plan:");
     for line in plan.lines() {
         log!("  {}", redacted(line));
@@ -583,6 +643,24 @@ pub fn start(plan: String) -> Result<(), &'static str> {
     start_unsupervised();
     threads::spawn("init", init_thread, 0)?;
     Ok(())
+}
+
+/// `plan` with fs's block cache sized from the admission budget (#1036):
+/// `supervise::budget::size_fs`, the largest of 64, 32 or 16 MiB that leaves
+/// the room `log_room` wants and the plan's largest demand service.
+fn size_fs(plan: String) -> String {
+    use supervise::budget::size_fs;
+    let budget = super::page_budget();
+    let (sized, chosen) = size_fs(&plan, SUPERVISOR_LIMITS.max_pages, budget);
+    if let Some(fs) = chosen {
+        log!(
+            "supervision: fs's block cache is {} MiB (a quota of {} MiB), leaving {} MiB of the admission budget beside the boot services",
+            fs.cache_mib,
+            fs.pages / supervise::budget::PAGES_PER_MIB,
+            fs.room_mib
+        );
+    }
+    sized
 }
 
 /// Logs what the plan's boot services commit to the admission budget, and
@@ -619,10 +697,12 @@ fn start_unsupervised() {
             caps: 0,
             ..service.limits
         };
+        // As SPAWN gives them: `test.` words in a test boot alone.
+        let args = kabi::plan::test_args(&service.args, crate::test_boot());
         match spawn(&SpawnRequest {
             name: &service.name,
             program: &service.program,
-            args: service.args.as_bytes(),
+            args: args.as_bytes(),
             limits,
             spawner: 0,
             supervisor: false,

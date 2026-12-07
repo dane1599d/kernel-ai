@@ -20,11 +20,14 @@
 //!   content read that asked labels the rest of the entry as one that ran
 //!   at once does (ADR 0002 D6).
 //! - `undo`, `:dis`, `:defs`, `:reset` and a restarted cc: `session.rs`.
+//! - `:save <name>` and `:load <name>`: `files.rs`.
 //! - `? <request>` and `:keep`, Kai's own C programs: `program.rs`.
 
 pub(crate) mod program;
 
 pub use program::MAX_REPAIRS as C_REPAIRS;
+mod files;
+mod saved;
 mod session;
 
 use crate::{CANCEL_ENTRY, Reply, Shell};
@@ -80,6 +83,12 @@ pub(crate) struct CMode {
     model: Option<ModelRun>,
     /// Kai's last program that defined something, for `:keep`.
     kept: Option<program::Kept>,
+    /// The running entry's [`session::Ran::included`].
+    included: Option<[u8; 32]>,
+    /// The names the running entry's text, files included, defines.
+    names: Option<Vec<String>>,
+    /// The running entry's [`session::Ran::rebinds`].
+    rebinds: Vec<String>,
 }
 
 /// What the shell says on `:c`.
@@ -97,7 +106,7 @@ impl Shell {
     }
 
     /// The line at `c>`, or a `:c` line at `kai>`; `None` for every other line
-    /// at `kai>`.
+    /// at `kai>`, and at either prompt for an open question's answer.
     pub(crate) fn c_line(&mut self, input: &str) -> Option<Reply> {
         if let Some(entry) = self.c.partial.take() {
             return Some(self.c_continue(entry, input));
@@ -108,6 +117,12 @@ impl Shell {
                 return Some(reply);
             }
             self.c_abandon("another line came first");
+        }
+        // The answer to a question the shell has open, from the question's
+        // own prompt or the desktop's card, is no C: it goes to the question,
+        // as at `kai>` (bug-hunt-5 H5-8).
+        if self.answers_open_question(line) {
+            return None;
         }
         // Not C at either prompt: `crate::ccbuild`.
         if let Some(name) = line.strip_prefix("cc build")
@@ -144,10 +159,12 @@ impl Shell {
             ":defs" => self.c_command(&Request::Defs),
             ":reset" => self.c_reset(),
             ":keep" => self.c_keep(),
+            _ if line.starts_with(":save ") => self.c_save(line[6..].trim()),
+            _ if line.starts_with(":load ") => self.c_load(line[6..].trim()),
             _ => match line.strip_prefix(":dis ") {
                 Some(name) => self.c_command(&Request::Dis(name.trim())),
                 None if line.starts_with(':') => Reply::err(
-                    "at c> the commands are ? <request>, :keep, :dis f, :defs, :reset, undo and :rhai",
+                    "at c> the commands are ? <request>, :keep, :dis f, :defs, :save name, :load name, :reset, undo and :rhai",
                 ),
                 None => match line.strip_prefix('?') {
                     Some(request) => self.c_program(request.trim()),
@@ -155,6 +172,25 @@ impl Shell {
                 },
             },
         })
+    }
+
+    /// Whether `line` is `answer <id> …` for a question the shell has open
+    /// under `id`, which `eval_line`'s `answer` branch takes: the card's (a
+    /// desktop line's, an app's network ask, Kai's install, an agent's or a
+    /// retired agent's), the console's, or a tune trial's. Only those ids
+    /// count, so any other line stays C; no C entry reads `answer 12 …`, and
+    /// a line that continues an open entry never gets here.
+    fn answers_open_question(&self, line: &str) -> bool {
+        let Some(id) = line
+            .strip_prefix("answer ")
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|id| id.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        self.pending.as_ref().is_some_and(|p| p.id == id)
+            || self.tuner.waiting(id)
+            || self.retired_card == Some(id)
     }
 
     fn c_continue(&mut self, mut entry: String, input: &str) -> Reply {
@@ -178,6 +214,25 @@ impl Shell {
             self.c.partial = Some(text.to_string());
             return Reply::more();
         }
+        // `#include "…"` lines at its top: the shell reads them (`files.rs`).
+        let expanded = match self.c_includes(text) {
+            Ok(expanded) => expanded,
+            Err(why) => return Reply::err(why),
+        };
+        if expanded.len() > promptcore::MAX_ENTRY {
+            return Reply::err(format!(
+                "dropped: with its #include files the entry is over {} KiB",
+                promptcore::MAX_ENTRY / 1024
+            ));
+        }
+        // The request, its consent and its log entry are what the person
+        // typed: a call in an included file was not asked for by them, so it
+        // counts as added and asks (ADR 0002). Only cc gets the files' text.
+        let typed = text;
+        self.c.included = files::included(typed, &expanded);
+        self.c.names = Some(saved::defines(&expanded));
+        self.c.rebinds.clear();
+        let text = expanded.as_str();
         let mut restored = match self.c_ensure_open() {
             Ok(note) => note,
             Err(why) => return Reply::err(why),
@@ -185,7 +240,7 @@ impl Shell {
         self.c.seq += 1;
         self.c.calls = 0;
         let seq = self.c.seq;
-        self.entry_begin(text);
+        self.entry_begin(typed);
         let request = Request::Eval { seq, entry: text }.text();
         let mut reply = self.host.cc(request.as_bytes());
         // A cc the supervisor restarted between entries has no session: open
@@ -199,7 +254,7 @@ impl Shell {
             reply = self.host.cc(request.as_bytes());
         }
         match reply {
-            Ok(reply) => self.c_drive(seq, text, reply, restored),
+            Ok(reply) => self.c_drive(seq, typed, reply, restored),
             Err(why) => {
                 self.c.open = false;
                 self.c_failed(&restored, &format!("cc did not answer: {why}"))
@@ -217,6 +272,7 @@ impl Shell {
             let mut defined = false;
             let mut value = String::new();
             let mut next = None;
+            self.c.rebinds.extend(session::rebound(&records));
             for record in &records {
                 match *record {
                     Record::Out(bytes) => shown.push_str(&String::from_utf8_lossy(bytes)),
@@ -226,9 +282,14 @@ impl Shell {
                             run.names.push(name.to_string());
                         }
                     }
-                    Record::Retyped(name) => shown.push_str(&format!(
-                        "{name} changed type; code that already called it keeps the old one\n"
-                    )),
+                    // A function's `def` may have been left out for room; its
+                    // `retyped` still says the entry defined something.
+                    Record::Retyped(name) => {
+                        defined = true;
+                        shown.push_str(&format!(
+                            "{name} changed type; code that already called it keeps the old one\n"
+                        ));
+                    }
                     Record::Value { ty, text } => {
                         let text = String::from_utf8_lossy(text);
                         value = match ty {
@@ -239,21 +300,32 @@ impl Shell {
                     Record::Need { id, call } => next = Some((id, call.to_vec())),
                     Record::Done { .. } => {
                         let logged = self.entry_end(true);
+                        let unknown = self.take_commit_unknown();
                         // Kai's program is in no session of the user's: `undo`
                         // reverts its log entry only, and `:keep` its definitions.
                         let model = self.c.model.is_some();
                         let defined = (defined && !model).then(|| text.to_string());
+                        let included = self.c.included.take();
                         self.c.ran.push(Ran {
                             seq,
                             defined,
                             logged,
                             cc: !model,
+                            included,
+                            names: self.c.names.take().unwrap_or_default(),
+                            rebinds: core::mem::take(&mut self.c.rebinds),
                         });
                         self.c_model_end(true);
                         if !value.is_empty() && !shown.is_empty() && !shown.ends_with('\n') {
                             shown.push('\n');
                         }
                         shown.push_str(&value);
+                        // The entry is not told "done" on a guess.
+                        if let (Some(why), Some(id)) = (unknown, logged) {
+                            let text = shown.trim_end_matches('\n');
+                            let note = Shell::unlanded_note(id, &why);
+                            return Reply::err(format!("{text}\n{note}"));
+                        }
                         return Reply::ok(shown.trim_end_matches('\n'));
                     }
                     Record::Err { text: why, .. } => {

@@ -79,7 +79,10 @@ pub const UPTIME_MS: Action = read(
 
 pub const PROCESSES: Action = read(
     "processes",
-    "running processes",
+    // "Services": the M8 tasks, and people, call these services; as
+    // "running processes" (807098c7), service reads went unanswered or
+    // filtered names for "service" (M8 43/50, run 44426055059).
+    "the running services",
     RetType::List(&RetType::Record(&[
         ("pid", RetType::Of(INT)),
         ("name", RetType::Of(STRING)),
@@ -371,7 +374,8 @@ pub const MODEL_USE: Action = Action {
 /// names it by length and SHA-256. `disk` copies the attached disk's model;
 /// `net` downloads the signed model `name` (P5 task 9), or with no name the
 /// one the role recommends for this machine. It asks once: it brings
-/// gigabytes of new bytes.
+/// gigabytes of new bytes. `updated` undoes it: it removes the blob, or stops
+/// the download and drops the part downloaded.
 pub const MODEL_FETCH: Action = Action {
     name: "model_fetch",
     doc: "imports a signed model from disk, or downloads one (net) by id",
@@ -383,13 +387,10 @@ pub const MODEL_FETCH: Action = Action {
             Role::Target,
         ),
     ],
-    // No undo yet: an imported model stays until a later row removes it, so
-    // it is marked destructive, and asks, as every row with no undo does.
-    facts: Facts {
-        destructive: true,
-        ..Facts::LOCAL_CHANGE
-    },
-    inverse: Inverse::None("an imported model stays in the store"),
+    // The owner puts back what was there before, as for model_use: no blob.
+    // It still asks first (`min_tier`), for the gigabytes it brings.
+    facts: Facts::LOCAL_CHANGE,
+    inverse: Inverse::Restore,
     cues: &["import", "fetch", "download"],
     min_tier: Tier::Ask,
     ..MODEL_USE
@@ -515,7 +516,7 @@ pub const RULES_REMOVE: Action = Action {
 pub const TYPED_ONLY: [Action; 2] = [RULES, RULES_REMOVE];
 
 /// Every OS row.
-pub const ROWS: [Action; 50] = [
+pub const ROWS: [Action; 66] = [
     CPUS,
     MEMORY,
     UPTIME_MS,
@@ -538,6 +539,7 @@ pub const ROWS: [Action; 50] = [
     PKG_SEARCH,
     crate::FS_LIST,
     crate::FS_FIND,
+    crate::SEARCH_FILES,
     crate::FS_READ,
     crate::FS_HISTORY,
     crate::FS_CHANGES,
@@ -566,4 +568,19 @@ pub const ROWS: [Action; 50] = [
     crate::QUERY,
     crate::POWER_REBOOT,
     crate::NET_SEND,
+    crate::GOAL_SET,
+    crate::GOAL_LIST,
+    crate::GOAL_PAUSE,
+    crate::GOAL_RESUME,
+    crate::GOAL_EXTEND,
+    crate::GOAL_ANSWER,
+    crate::GOAL_CANCEL,
+    crate::MEMORY_REMEMBER,
+    crate::MEMORY_LIST,
+    crate::MEMORY_SEARCH,
+    crate::MEMORY_EDIT,
+    crate::MEMORY_FORGET,
+    crate::MEMORY_FORGET_ALL,
+    crate::AGENT_LIST,
+    crate::AGENT_QUOTA_SET,
 ];

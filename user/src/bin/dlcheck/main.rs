@@ -28,6 +28,10 @@
 //! chunks 0-15 from kaifs, is cut at 80% and resumes again, and its whole hash
 //! checks out before it is moved in.
 //!
+//! It reserves a bulk `Shm` first (`user::kaifs::bulk`), as a download
+//! should, so the partial goes to `fs` and back 1 MiB a round trip, not 7 KiB;
+//! a line says which, for the split's kaifs figures.
+//!
 //! It prints a line for each, then leaves `net-download-<boot>.ok` (or
 //! `.fail`) in its home for the kernel, and idles: the supervisor would
 //! restart a service that exited.
@@ -46,7 +50,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use fsproto::How;
-use kabi::handle::{Handle, HandleInfo, Kind, Rights};
+use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, Rights};
 use kainet::chunks::Chunks;
 use kainet::download::{Answer, Direct, DownloadError, Report, download};
 use kainet::http::{Fetch, HttpError, Limits, Method, Range, TlsConnect, Url};
@@ -93,6 +97,10 @@ fn main() -> i32 {
         println!("dlcheck: FAIL no Dir handle at startup");
         idle();
     };
+    match store::bulk::reserve(BULK_BYTES) {
+        Ok(()) => println!("dlcheck: the partial moves over a 1 MiB bulk Shm"),
+        Err(e) => println!("dlcheck: no bulk Shm ({e:?}); the partial moves in 7 KiB messages"),
+    }
     let result = run(&args, home, boot);
     if let Err(why) = &result {
         println!("dlcheck: FAIL boot {boot}: {why}");
@@ -113,6 +121,14 @@ fn main() -> i32 {
     }
     idle();
 }
+
+/// The bulk `Shm` this run reserves: 1 MiB, 256 pages, counted against the
+/// process's quota for its life. The plan line (`net_download_tests::plan`)
+/// gives `dlcheck` 4,096 pages, so the reserve is a sixteenth of them and the
+/// heap keeps the other 3,840. Pinned so a change to either number is seen here.
+const BULK_BYTES: usize = fsproto::MAX_SHM_DATA;
+const _: () = assert!(BULK_BYTES / 4096 == 256);
+const _: () = assert!(BULK_BYTES / 4096 * 16 == 4096);
 
 fn idle() -> ! {
     loop {
@@ -151,7 +167,7 @@ fn run(args: &str, home: Handle, boot: u8) -> Result<(), String> {
 /// The `NetDest` handle the plan line gave: the one that may resolve (NET's
 /// own handle, for the LLM server, may only connect).
 fn dest() -> Option<Handle> {
-    let mut list = [HandleInfo::default(); 16];
+    let mut list = [HandleInfo::default(); MAX_STARTUP];
     let count = sys::startup(&mut list).ok()?.min(list.len());
     list[..count]
         .iter()

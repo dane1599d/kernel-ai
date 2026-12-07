@@ -2,7 +2,10 @@
 //! [`Request::TrashRestore`] and [`Request::EmptyTrash`]. kaifs keeps one trash
 //! a volume, at `/.trash/<txn>/<n>/`; a `Dir` reaches only the items that were
 //! beneath it, named by their paths relative to it, so the trash never shows a
-//! client more than its `Dir` already could.
+//! client more than its `Dir` already could. An item is matched by the path it
+//! had, and only for a `Dir` made before it was trashed, so a folder made since
+//! at that path sees none of it. One made before and renamed to that path still
+//! does: `info.cbor` names no folder by its id.
 //!
 //! [`Request::TrashList`]: fsproto::Request::TrashList
 //! [`Request::TrashRestore`]: fsproto::Request::TrashRestore
@@ -46,6 +49,8 @@ impl<D: BlockDev> Server<D> {
         Ok(Reply::Trash {
             items,
             more: rest.peek().is_some(),
+            // Moved to the call's time before any request is answered.
+            now: self.fs().clock,
         })
     }
 
@@ -86,7 +91,7 @@ impl<D: BlockDev> Server<D> {
 
     /// The trashed items that were beneath `dir`, oldest first, each with its
     /// path relative to `dir`.
-    fn beneath(&mut self, dir: u64) -> Result<Vec<(Trashed, String)>, Error> {
+    pub(crate) fn beneath(&mut self, dir: u64) -> Result<Vec<(Trashed, String)>, Error> {
         let fs = self.fs();
         let base = fs.path(None, dir).map_err(error)?.ok_or(Error::NotFound)?;
         let prefix = match base.as_str() {
@@ -98,6 +103,12 @@ impl<D: BlockDev> Server<D> {
             .map_err(error)?
             .into_iter()
             .filter_map(|t| {
+                // An item trashed before `dir` was made was never beneath it,
+                // whatever its path says (a new folder at an old one's path):
+                // object ids only grow, and its slot was made as it went.
+                if t.folder <= dir {
+                    return None;
+                }
                 let path = t.info.path.strip_prefix(prefix.as_str())?;
                 let path = String::from(path);
                 (!path.is_empty()).then_some((t, path))
@@ -110,7 +121,7 @@ impl<D: BlockDev> Server<D> {
 
     /// Removes the trash folder `/.trash/<txn>/<n>` (`folder`): with what is in
     /// it when `all`, else only once emptied; then `<txn>` if nothing is left.
-    fn drop_slot(&mut self, folder: u64, all: bool) -> Result<(), Error> {
+    pub(crate) fn drop_slot(&mut self, folder: u64, all: bool) -> Result<(), Error> {
         let fs = self.fs();
         let path = fs
             .path(None, folder)

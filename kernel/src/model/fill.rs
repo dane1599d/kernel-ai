@@ -63,6 +63,15 @@ pub fn pending() -> bool {
     PENDING.lock().is_some() || FINISHING.load(Ordering::SeqCst)
 }
 
+/// The first frame of each run reserved for the pending model, in order; none
+/// once it was published or refused (`model-fill`'s give-up case checks them).
+pub fn pending_runs() -> Vec<u32> {
+    PENDING
+        .lock()
+        .as_ref()
+        .map_or_else(Vec::new, |pending| pending.runs.clone())
+}
+
 /// The `kai-modelhint 1` record on `kai-data`, if the disk has one that verifies.
 pub fn hint() -> Option<Hint> {
     block::with_partition(diskmap::KAI_DATA_TYPE, |disk: &mut dyn Device| {
@@ -187,7 +196,8 @@ fn copy_extents(pending: &mut Pending, extents: &[(u64, u64)]) -> Result<(), Err
             if sectors == 0 || end > disk.sectors() {
                 return Err(Error::Invalid);
             }
-            // Runs of at most 512 KiB, page-aligned in the file, so a piece
+            // Pieces of at most 512 KiB, a power of two of sectors; every
+            // extent but the last starts on a 2 MiB file offset, so a piece
             // never crosses a 2 MiB run.
             let step = disk.max_sectors().clamp(8, 1024) / 8 * 8;
             let mut at = sector;

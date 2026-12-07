@@ -3,19 +3,25 @@
 
 use super::*;
 
+/// The answer to a request whose caller has no name: it ended before it was
+/// served, or it is the kernel.
+const NO_NAME: &str = "err the caller is not running";
+
 pub(super) fn effects_request(state: &mut State, bytes: &[u8], pid: u64) -> Option<String> {
     let text = core::str::from_utf8(bytes).ok()?;
     if !text.starts_with("effects ") {
         return None;
     }
-    let caller = name_of(pid);
+    let Some(caller) = name_of(pid) else {
+        return Some(String::from(NO_NAME));
+    };
     let shell = caller == "shell";
     let put = text
         .strip_prefix(effects::PUT_USER)
         .map(|lines| (lines, true))
         .or_else(|| text.strip_prefix(effects::PUT).map(|lines| (lines, false)));
     if let Some((lines, user)) = put {
-        if shell || caller.starts_with("pid ") {
+        if shell {
             return Some(String::from("err only an app queues effects"));
         }
         // The Terminal's Stop, on a person's key or click: the shell's line
@@ -126,7 +132,9 @@ pub(super) fn wire_request(
         return None;
     }
     let what = words.word.trim_end();
-    let caller = name_of(pid);
+    let Some(caller) = name_of(pid) else {
+        return Some(String::from(NO_NAME));
+    };
     if let Some(lines) = text.strip_prefix(words.put) {
         return Some(match queue.put_as(words, &caller, lines) {
             Ok(()) => {
@@ -187,7 +195,9 @@ pub(super) fn net_request(state: &mut State, bytes: &[u8], pid: u64) -> Option<S
     if !text.starts_with("net ") {
         return None;
     }
-    let caller = name_of(pid);
+    let Some(caller) = name_of(pid) else {
+        return Some(String::from(NO_NAME));
+    };
     if let Some(ask) = text.strip_prefix(wire::ASK) {
         let reply = state.net.ask(&caller, ask, now_ms());
         if reply == wire::WAIT {
@@ -224,10 +234,14 @@ pub(super) fn apply_need(
         Need::MapPool { pool, size } => {
             let Some(handle) = handle else { return false };
             // Writable when the client allowed it, for its input ring; read-only
-            // otherwise, as before.
-            let mapped = sys::shm_map(handle, true)
+            // otherwise, as before. Only an `Shm` that holds every page of the
+            // size the client stated: its buffers are read up to that size.
+            let pages = deskcore::server::pool_pages(size);
+            let mapped = sys::shm_map_least(handle, true, pages)
                 .map(|address| (address, true))
-                .or_else(|_| sys::shm_map(handle, false).map(|address| (address, false)));
+                .or_else(|_| {
+                    sys::shm_map_least(handle, false, pages).map(|address| (address, false))
+                });
             match mapped {
                 Ok((address, writable)) => {
                     state.pools.push(Pool {
@@ -241,7 +255,9 @@ pub(super) fn apply_need(
                     state.clients[at].pool_mapped(pool);
                     return true;
                 }
-                Err(error) => println!("desktop: cannot map pid {pid}'s pool: {error:?}"),
+                Err(error) => println!(
+                    "desktop: cannot map pid {pid}'s pool of {size} bytes ({pages} pages): {error:?}"
+                ),
             }
             false
         }
@@ -252,6 +268,41 @@ pub(super) fn apply_need(
         } => {
             state.shown.retain(|(w, ..)| *w != window);
             state.shown.push((window, pid, buffer, scale));
+            if let Some(at) = state.wheeled.iter().position(|(w, ..)| *w == window) {
+                let (_, before, left) = state.wheeled.remove(at);
+                if left == super::frame::WHEEL_PICTURES {
+                    println!("desktop: window {} drew after the wheel", window.0);
+                }
+                // Not just a redraw: did the content move? A hover or a caret
+                // redraws in place and says nothing here. A late redraw counts:
+                // each of the next pictures is compared with the one before the
+                // wheel, until one scrolled or `WHEEL_PICTURES` have not.
+                let after = super::frame::wheel_rows(state, window).unwrap_or_default();
+                match deskcore::scrolled::shift(&before, &after) {
+                    Some((rows, explained)) => println!(
+                        "desktop: window {} scrolled {rows} rows after the wheel ({explained} rows moved)",
+                        window.0
+                    ),
+                    // Each miss is said, so a case that fails here can be read:
+                    // one redraw that did not scroll leaves its line even when
+                    // a later picture does. No picture shows as 0 rows; a band
+                    // with no px in it (past the picture's width) as every
+                    // row, all with the one hash.
+                    None => {
+                        let seen = super::frame::WHEEL_PICTURES - left + 1;
+                        println!(
+                            "desktop: window {} did not scroll after the wheel (picture {seen} of {}; {} rows before, {} after)",
+                            window.0,
+                            super::frame::WHEEL_PICTURES,
+                            before.len(),
+                            after.len()
+                        );
+                        if left > 1 {
+                            state.wheeled.push((window, before, left - 1));
+                        }
+                    }
+                }
+            }
             false
         }
         Need::Closed { window } => {
@@ -261,6 +312,7 @@ pub(super) fn apply_need(
                 .find(|(w, ..)| *w == window)
                 .map(|(_, _, buffer, _)| buffer.pool);
             state.shown.retain(|(w, ..)| *w != window);
+            state.wheeled.retain(|(w, ..)| *w != window);
             state.agent.closed(window);
             pools::after_closed(state, at, pid, pool);
             false
@@ -268,16 +320,16 @@ pub(super) fn apply_need(
     }
 }
 
-/// The name a process runs under, which labels its windows and names its app
-/// in standing instructions' events. From the metrics' process list: LIST is
-/// the supervisor's alone.
-pub(super) fn name_of(pid: u64) -> alloc::string::String {
-    let named = sys::metrics().ok().and_then(|m| {
-        let listed = &m.processes[..(m.process_count as usize).min(m.processes.len())];
-        listed
-            .iter()
-            .find(|p| p.pid == pid)
-            .map(|p| alloc::string::String::from(p.name()))
-    });
-    named.unwrap_or_else(|| alloc::format!("pid {pid}"))
+/// The name a process runs under, which labels its windows, names its app
+/// in standing instructions' events, and is all any request is checked by:
+/// the kernel's table's (PROC_NAME, which DISPLAY allows), however many
+/// processes run. METRICS lists only the first 16, and a caller past them
+/// was `pid N`: refused as an app, and split in two on the network wire
+/// (H3-8). None for a pid that is not running, or the kernel's.
+pub(super) fn name_of(pid: u64) -> Option<alloc::string::String> {
+    let mut name = [0u8; kabi::MAX_NAME];
+    let len = sys::proc_name(pid, &mut name).ok()?;
+    core::str::from_utf8(name.get(..len)?)
+        .ok()
+        .map(alloc::string::String::from)
 }

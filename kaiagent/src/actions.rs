@@ -6,7 +6,7 @@
 //! when the package is installed, since this crate cannot see what is installed.
 
 use crate::{MAX_ACTIONS, Refusal};
-use agentabi::{Action, MAX_NAME, Tier};
+use agentabi::{Action, MAX_NAME, Owner, Tier};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -28,11 +28,30 @@ impl Pattern {
         }
     }
 
-    /// Whether the entry lets the agent call `row`.
+    /// Whether the entry names `row`, by its name alone. The door asks
+    /// [`Pattern::holds`], which also asks whose row it is.
     pub fn allows(&self, row: &str) -> bool {
         match self {
             Self::Row(name) => name == row,
             Self::Group(group) => in_group(row, group),
+        }
+    }
+
+    /// Whether the entry lets the agent call the row `row`, which `owner` runs. A
+    /// group is a package's or the OS's, not a prefix: `notes_*` holds the rows of
+    /// the package `notes` only, not those of `notes-vault` (`notes_vault_open`),
+    /// and an OS group (`fs_*`) holds no package's rows (`fs-vault`'s).
+    pub fn holds(&self, row: &str, owner: &Owner) -> bool {
+        match self {
+            Self::Row(name) => name == row,
+            Self::Group(group) => {
+                let os = agentabi::is_reserved(first_word(group));
+                in_group(row, group)
+                    && match owner {
+                        Owner::App(package) => !os && package.replace('-', "_") == *group,
+                        _ => os,
+                    }
+            }
         }
     }
 }
@@ -101,7 +120,9 @@ fn entry(word: &str, rows: &[Action]) -> Result<Pattern, Refusal> {
         if !plain(group) {
             return Err(shape());
         }
-        if !agentabi::is_reserved(group) {
+        // Its first word says whose it is, as a row's does: `process_stop_*` and
+        // `fs_nosuch_*` are OS groups, held to the registry, not a package's.
+        if !agentabi::is_reserved(first_word(group)) {
             // A package's group: its name's `-` is `_` in its rows (ADR 0011), and the
             // name rule is the package rules' own.
             kaipkg::header::valid_name(&group.replace('_', "-")).map_err(|_| shape())?;

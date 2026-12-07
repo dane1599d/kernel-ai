@@ -2,6 +2,12 @@
 
 use super::*;
 
+/// When the fake keeps a refused rules file: 2026-11-27 04:12 UTC.
+pub(super) const KEPT_NS: u64 = 1_795_752_720_000_000_000;
+/// A `forget_refused` that llm refuses until the next `act`, whose retry of
+/// the owed `new` (the shell's, in `act_with`) gets it taken.
+pub(super) const UNTIL_ACT: &str = "busy until the next act";
+
 impl Host for FakeHost {
     fn now_ns(&self) -> u64 {
         self.clock.set(self.clock.get() + self.step_ns.get());
@@ -31,37 +37,7 @@ impl Host for FakeHost {
     }
 
     fn metrics(&self) -> Result<Metrics, kabi::Error> {
-        let mut m = Metrics::empty();
-        m.cpus = 4;
-        m.free_frames = 256 * 100;
-        m.total_frames = 256 * 128;
-        m.process_count = 1;
-        m.processes[0].pid = 7;
-        m.processes[0].name[..3].copy_from_slice(b"llm");
-        m.processes[0].name_len = 3;
-        if self.lists_services.get() {
-            let services = self.services.borrow();
-            let running = services
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, running))| *running)
-                .map(|(i, (name, _))| (20 + i as u64, name.clone()));
-            let procs = self.procs.borrow();
-            let plain = procs
-                .iter()
-                .enumerate()
-                .map(|(i, name)| (30 + i as u64, name.clone()));
-            for (pid, name) in running.chain(plain) {
-                let slot = &mut m.processes[m.process_count as usize];
-                slot.pid = pid;
-                slot.name[..name.len()].copy_from_slice(name.as_bytes());
-                slot.name_len = name.len() as u64;
-                m.process_count += 1;
-            }
-        }
-        m.policy = self.policy.get().unwrap_or(policy::INTERACTIVE);
-        m.running_policy = m.policy;
-        Ok(m)
+        self.fake_metrics()
     }
 
     fn set_policy(&self, id: u64) -> Result<(), kabi::Error> {
@@ -127,14 +103,48 @@ impl Host for FakeHost {
         ))
     }
 
+    /// As llm keeps a turn: only one `decode_remember` takes.
     fn remember(&self, line: &str, call: &str, result: &str) {
-        self.remembered
-            .borrow_mut()
-            .push((line.into(), call.into(), result.into()));
+        let wire = format!(
+            "remember {} {} {}\n{line}{call}{result}",
+            line.len(),
+            call.len(),
+            result.len()
+        );
+        if llmproto::act::history::decode_remember(&wire).is_some() {
+            self.remembered
+                .borrow_mut()
+                .push((line.into(), call.into(), result.into()));
+        }
     }
 
-    fn forget(&self) {
+    fn agent_quota(&self, command: &str) -> Result<String, String> {
+        super::quota::fake_llm(self, command)
+    }
+
+    fn quotas_read(&self) -> Result<Option<String>, String> {
+        match self.quotas_read_fails.get() {
+            true => Err(String::from("fs did not answer")),
+            false => Ok(self.quotas_file.borrow().clone()),
+        }
+    }
+
+    fn quotas_write(&self, text: &str) -> Result<(), String> {
+        if self.quotas_write_fails.get() {
+            return Err(String::from("the disk is full"));
+        }
+        *self.quotas_file.borrow_mut() = Some(String::from(text));
+        Ok(())
+    }
+
+    fn forget(&self) -> Result<(), String> {
         self.forgot.set(self.forgot.get() + 1);
+        self.forget_refused.borrow().clone().map_or(Ok(()), Err)
+    }
+
+    /// While llm refuses `new`, the one refused stays owed.
+    fn forget_owed(&self) -> bool {
+        self.forget_refused.borrow().is_some()
     }
 
     fn once_check(&self, badge: u64, digest: &[u8; 32]) -> Result<(), String> {
@@ -215,24 +225,99 @@ impl Host for FakeHost {
         self.log_disk.borrow().clone()
     }
 
-    fn log_write(&self, text: &str) -> Result<(), String> {
-        if self.log_fails.get() > 0 {
-            self.log_fails.set(self.log_fails.get() - 1);
-            return Err(String::from("the disk is full"));
-        }
-        *self.log_disk.borrow_mut() = Some(text.into());
-        self.log_writes.set(self.log_writes.get() + 1);
-        self.open_txn.set(None);
+    fn log_write(&self, text: &str) -> Result<(), LogFailed> {
+        self.fake_log_write(text)
+    }
+
+    fn memprefs_read(&self) -> Result<Option<String>, String> {
+        self.state_read("memprefs_read", &self.memprefs_file)
+    }
+
+    fn memprefs_write(&self, text: &str) -> Result<(), String> {
+        *self.memprefs_file.borrow_mut() = Some(text.into());
         Ok(())
     }
 
-    fn standing_read(&self) -> Option<String> {
-        self.standing_disk.borrow().clone()
+    fn standing_read(&self) -> Result<Option<String>, String> {
+        self.state_read("standing_read", &self.standing_disk)
     }
 
     fn standing_write(&self, text: &str) -> Result<(), String> {
         *self.standing_disk.borrow_mut() = Some(text.into());
         Ok(())
+    }
+
+    fn memory_files(&self) -> Result<Vec<(String, String)>, String> {
+        if self.memory_unread.get() {
+            return Err(String::from("the memory volume is not mounted"));
+        }
+        Ok(self
+            .memory_files
+            .borrow()
+            .iter()
+            .map(|(name, text)| (name.clone(), text.clone()))
+            .collect())
+    }
+
+    /// As one kai-fs action: all of `ops` or none. A Write of a name the
+    /// root holds is refused (CreateFile), and a Restore is TrashRestore's of
+    /// the item's path, so one that is not the newest there is refused.
+    fn memory_change(
+        &self,
+        ops: &[crate::MemoryOp<'_>],
+        check: &mut dyn FnMut(&str) -> Result<(), String>,
+    ) -> Result<Vec<Option<u64>>, String> {
+        let files_before = self.memory_files.borrow().clone();
+        let trash_before = self.memory_trash.borrow().clone();
+        let mut trashed = Vec::new();
+        let mut done = Ok(());
+        for op in ops {
+            done = self.memory_op(*op, check).map(|id| trashed.extend(id));
+            if done.is_err() {
+                break;
+            }
+        }
+        if let Err(why) = done {
+            *self.memory_files.borrow_mut() = files_before;
+            *self.memory_trash.borrow_mut() = trash_before;
+            return Err(why);
+        }
+        self.memory_changes.set(self.memory_changes.get() + 1);
+        // A trash that cannot be read after the commit: the change stands.
+        if self.memory_list_fails.get() {
+            return Ok(trashed.iter().map(|_| None).collect());
+        }
+        Ok(trashed.into_iter().map(Some).collect())
+    }
+
+    fn memory_trash_list(&self) -> Result<Vec<crate::MemoryTrashed>, String> {
+        if self.memory_list_fails.get() {
+            return Err(String::from("the trash could not be listed"));
+        }
+        let now = self.clock.get();
+        Ok(self
+            .memory_trash
+            .borrow()
+            .iter()
+            .map(|(trash, name, _, at)| crate::MemoryTrashed {
+                trash: *trash,
+                name: name.clone(),
+                age_ns: now.saturating_sub(*at),
+            })
+            .collect())
+    }
+
+    fn memory_drop(&self, id: u64) -> Result<(), String> {
+        let mut trash = self.memory_trash.borrow_mut();
+        let before = trash.len();
+        trash.retain(|t| t.0 != id);
+        match trash.len() < before {
+            true => {
+                self.memory_drops.set(self.memory_drops.get() + 1);
+                Ok(())
+            }
+            false => Err(format!("no trash item {id}")),
+        }
     }
 
     /// As the supervisor does: with `cap` a `mem` only lowers, and only a quota
@@ -271,8 +356,8 @@ impl Host for FakeHost {
         }
     }
 
-    fn rules_read(&self) -> Option<String> {
-        self.rules_disk.borrow().clone()
+    fn rules_read(&self) -> Result<Option<String>, String> {
+        self.state_read("rules_read", &self.rules_disk)
     }
 
     fn rules_write(&self, text: &str) -> Result<(), String> {
@@ -280,17 +365,93 @@ impl Host for FakeHost {
         Ok(())
     }
 
-    fn net_grants_read(&self) -> Option<String> {
-        self.net_disk.borrow().clone()
+    fn rules_set_aside(&self, text: &str) -> Result<String, String> {
+        if !self.rules_aside_ok.get() {
+            return Err(String::from("the disk did not answer"));
+        }
+        let mut aside = self.rules_aside.borrow_mut();
+        let held = |name: &str| {
+            Ok(aside
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, kept)| kept.clone()))
+        };
+        match crate::refused_rules_name(text, held) {
+            Some(crate::SetAside::Kept(name)) => Ok(name),
+            Some(crate::SetAside::Free(name)) => {
+                aside.push((name.clone(), text.into()));
+                Ok(name)
+            }
+            None => Err(crate::refused_rules_full()),
+        }
+    }
+
+    fn refused_rules_read(&self, name: &str) -> Result<Option<(String, u64)>, String> {
+        Ok(self
+            .rules_aside
+            .borrow()
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, kept)| (kept.clone(), KEPT_NS)))
+    }
+
+    fn refused_rules_trash(&self, name: &str) -> Result<u64, String> {
+        if self.rules_trash_fails.get() {
+            return Err(String::from("the disk did not answer"));
+        }
+        let mut aside = self.rules_aside.borrow_mut();
+        let at = aside
+            .iter()
+            .position(|(n, _)| n == name)
+            .ok_or_else(|| format!("{name}: no such file"))?;
+        let mut trash = self.rules_trash.borrow_mut();
+        trash.push(aside.remove(at));
+        Ok(40 + trash.len() as u64)
+    }
+
+    /// The newest trashed copy of `name` back, unless the name is taken:
+    /// [`crate::untrash_on`] over a `/system/state` held in memory.
+    fn refused_rules_untrash(&self, name: &str) -> Result<(), crate::FsRefused> {
+        use fsproto::{Error, Reply, Request};
+        crate::untrash_on(name, 1, |request| {
+            Ok(match request {
+                Request::TrashRestore { path } => {
+                    let mut aside = self.rules_aside.borrow_mut();
+                    let mut trash = self.rules_trash.borrow_mut();
+                    if aside.iter().any(|(n, _)| *n == path) {
+                        Reply::Failed(Error::Exists)
+                    } else if let Some(at) = trash.iter().rposition(|(n, _)| *n == path) {
+                        aside.push(trash.remove(at));
+                        aside.sort();
+                        Reply::Done
+                    } else {
+                        Reply::Failed(Error::NotFound)
+                    }
+                }
+                Request::Commit => Reply::Committed { generation: 50 },
+                _ => Reply::Done,
+            })
+        })
+    }
+
+    fn net_grants_read(&self) -> Result<Option<String>, String> {
+        self.state_read("net_grants_read", &self.net_disk)
     }
 
     fn net_grants_write(&self, text: &str) -> Result<(), String> {
+        if self.net_write_fails.get() > 0 {
+            self.net_write_fails.set(self.net_write_fails.get() - 1);
+            return Err(String::from("the disk did not answer"));
+        }
         *self.net_disk.borrow_mut() = Some(text.into());
         Ok(())
     }
 
-    fn withheld_read(&self) -> Option<String> {
-        self.withheld_disk.borrow().clone()
+    fn withheld_read(&self) -> Result<Option<String>, String> {
+        match self.withheld_error.borrow().clone() {
+            Some(why) => Err(why),
+            None => Ok(self.withheld_disk.borrow().clone()),
+        }
     }
 
     fn withheld_write(&self, text: &str) -> Result<(), String> {
@@ -323,101 +484,24 @@ impl Host for FakeHost {
     }
 
     fn fs_read(&self, read: FsRead) -> Result<String, String> {
-        let files = self.files.borrow();
-        match read {
-            FsRead::List(dir) => Ok(files
-                .keys()
-                .filter(|path| path.starts_with(dir))
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(
-                    "
-",
-                )),
-            FsRead::Find(word) => Ok(files
-                .keys()
-                .filter(|path| {
-                    let last = path.rsplit('/').next().unwrap_or(path);
-                    last.to_lowercase().contains(&word.to_lowercase())
-                })
-                // As the shell's `find` answers: whole paths under home.
-                .map(|path| format!("/home/user/{path}"))
-                .collect::<Vec<_>>()
-                .join("\n")),
-            FsRead::Read(path) | FsRead::Whole(path) => files
-                .get(path)
-                .cloned()
-                .ok_or_else(|| String::from("NotFound")),
-            FsRead::History(path) => Ok(format!("{path}: {} versions", self.txns.borrow().len())),
-            FsRead::Changes => Ok(files.keys().cloned().collect::<Vec<_>>().join(
-                "
-",
-            )),
-        }
+        self.fake_fs_read(read)
     }
 
     fn fs_change(&self, change: FsChange) -> Result<u64, String> {
-        let before = self.files.borrow().clone();
-        let mut files = before.clone();
-        match change {
-            FsChange::Create { path, .. } if files.contains_key(path) => {
-                return Err(String::from("Exists: use fs_write"));
-            }
-            FsChange::Create { path, text } | FsChange::Write { path, text } => {
-                files.insert(path.into(), text.into());
-            }
-            FsChange::Move { from, to } => {
-                let text = files.remove(from).ok_or_else(|| String::from("NotFound"))?;
-                files.insert(to.into(), text);
-            }
-            FsChange::Trash(path) => {
-                let text = files.remove(path).ok_or_else(|| String::from("NotFound"))?;
-                files.insert(format!(".trash/{path}"), text);
-            }
-            FsChange::Restore(path) => {
-                let text = files
-                    .remove(&format!(".trash/{path}"))
-                    .ok_or_else(|| String::from("NotFound"))?;
-                files.insert(path.into(), text);
-            }
-            FsChange::EmptyTrash => files.retain(|path, _| !path.starts_with(".trash/")),
-        }
-        *self.files.borrow_mut() = files.clone();
-        let mut txns = self.txns.borrow_mut();
-        if let Some(open) = self.open_txn.get() {
-            txns[open].1 = files;
-            return Ok(open as u64 + 1);
-        }
-        txns.push((before, files));
-        if self.one_action.get() {
-            self.open_txn.set(Some(txns.len() - 1));
-        }
-        Ok(txns.len() as u64)
+        self.fake_fs_change(change)
     }
 
-    fn fs_undo(&self, txn: u64, anyway: bool) -> Result<u64, FsRefused> {
-        let (before, after) = self
-            .txns
-            .borrow()
-            .get(txn as usize - 1)
-            .cloned()
-            .ok_or_else(|| FsRefused::Failed(String::from("NotFound")))?;
-        let now = self.files.borrow().clone();
-        // The line's own open transaction is dropped, not restored.
-        if self.open_txn.get() == Some(txn as usize - 1) {
-            self.open_txn.set(None);
-            *self.files.borrow_mut() = before;
-            return Ok(txn);
-        }
-        if now != after && !anyway {
-            return Err(FsRefused::Later(String::from(
-                "a later change touched them",
-            )));
-        }
-        *self.files.borrow_mut() = before.clone();
-        let mut txns = self.txns.borrow_mut();
-        txns.push((now, before));
-        Ok(txns.len() as u64)
+    fn search_files(&self, request: &str) -> Result<String, String> {
+        self.fake_search(request)
+    }
+
+    /// Restores transaction `txn` as kaifs does, file by file: a file that a
+    /// later change touched is never restored over. One that existed before
+    /// keeps its old text beside it as `name (restored)`; one the transaction
+    /// made, or one a later change removed, is left. A restore that put any
+    /// file back is a transaction of its own; one that put none back is refused.
+    fn fs_undo(&self, txn: u64) -> Result<FsUndone, FsRefused> {
+        self.fake_fs_undo(txn)
     }
 
     fn restart_service(&self, name: &str, proof: Proof) -> Result<(), String> {
@@ -444,6 +528,13 @@ impl Host for FakeHost {
             .find(|(name, _)| name == package)
             .map(|(_, rows)| rows.clone())
             .ok_or_else(|| format!("{package} is not installed"))
+    }
+
+    fn service_health(&self) -> Result<String, String> {
+        self.health
+            .borrow()
+            .clone()
+            .ok_or_else(|| String::from("the services' records cannot be read here"))
     }
 
     fn services(&self) -> Result<Vec<crate::targets::Service>, String> {
@@ -492,6 +583,11 @@ impl Host for FakeHost {
     }
 
     fn act(&self, request: &ActRequest) -> Result<Call, ActError> {
+        // An owed `new` the act's retry gets taken (`UNTIL_ACT`).
+        let refused = self.forget_refused.borrow().clone();
+        if refused.as_deref() == Some(UNTIL_ACT) {
+            *self.forget_refused.borrow_mut() = None;
+        }
         self.act_lines.borrow_mut().push(request.line.clone());
         self.act_states.borrow_mut().push(request.state.clone());
         self.act_reads.borrow_mut().push(request.read.clone());
@@ -509,13 +605,38 @@ impl Host for FakeHost {
         Some(child(request))
     }
 
-    fn keep_read(&self) -> Option<String> {
-        self.keep_file.borrow().clone()
+    fn keep_read(&self) -> Result<Option<String>, String> {
+        self.state_read("keep_read", &self.keep_file)
     }
 
     fn keep_write(&self, text: &str) -> Result<(), String> {
         *self.keep_file.borrow_mut() = Some(String::from(text));
         Ok(())
+    }
+
+    fn agents_read(&self) -> Result<Option<String>, String> {
+        self.state_read("agents_read", &self.agents_file)
+    }
+
+    fn agents_write(&self, text: &str) -> Result<(), String> {
+        if self.agents_write_fails.get() {
+            return Err(String::from("the disk is full"));
+        }
+        *self.agents_file.borrow_mut() = Some(String::from(text));
+        Ok(())
+    }
+
+    fn agent_pkg(&self, request: &str) -> Result<Result<String, String>, String> {
+        self.fake_agent_pkg(request)
+    }
+
+    fn agent_llm(&self, request: &str) -> Result<String, String> {
+        self.fake_agent_llm(request)
+    }
+
+    fn agents_set_aside(&self, text: &str) -> Result<String, String> {
+        *self.agents_aside.borrow_mut() = Some(String::from(text));
+        Ok(String::from("agents.refused"))
     }
 
     fn keep_running(&self, app: &str, on: bool) -> Result<(), String> {
@@ -530,8 +651,8 @@ impl Host for FakeHost {
         Ok(())
     }
 
-    fn restart_read(&self) -> Option<String> {
-        self.restart_file.borrow().clone()
+    fn restart_read(&self) -> Result<Option<String>, String> {
+        self.state_read("restart_read", &self.restart_file)
     }
 
     fn restart_write(&self, text: &str) -> Result<(), String> {
@@ -550,6 +671,9 @@ impl Host for FakeHost {
         if self.not_apps.borrow().iter().any(|a| a == app) {
             return Err(String::from("no such app"));
         }
+        if let Some(error) = self.app_errors.borrow_mut().pop_front() {
+            return Err(error);
+        }
         self.app_replies
             .borrow_mut()
             .pop_front()
@@ -558,47 +682,11 @@ impl Host for FakeHost {
 
     /// `updated`'s answers, as `models.rs` there gives them.
     fn models(&self, request: &str) -> Result<String, String> {
-        self.model_requests.borrow_mut().push(String::from(request));
-        if let Some(answer) = self.model_answer.borrow().clone() {
-            return Ok(answer);
-        }
-        let mut m = self.models.borrow_mut();
-        let words: Vec<&str> = request.split(' ').collect();
-        Ok(match words.as_slice() {
-            ["models"] => modelchan::listing::encode(&m),
-            ["models", "import"] => String::from("ok importing fixture 4096"),
-            // P5 task 9: the fixture may be downloaded; the 4B is too large
-            // for this machine's memory.
-            ["models", "offers"] => String::from(
-                "kai-offers 1\nqwen3-4b-2507 0 stored 0 0\nfixture-dl 1 fits 0 0\nqwen3-8b 0 memory 6208 4096\n",
-            ),
-            ["models", "ask", "fixture-dl"] => {
-                String::from("ok Download 12.0 MiB from models.kai.test")
-            }
-            ["models", "ask", id] => format!("err the signed models role names no {id}"),
-            ["models", "download", "fixture-dl"] => {
-                String::from("ok downloading fixture-dl 12587009 models.kai.test")
-            }
-            ["models", "use", hex] => {
-                let sha = modelchan::listing::sha256(hex)?;
-                match (m.store.running == Some(sha), m.next() == Some(sha)) {
-                    (_, true) => String::from("ok already"),
-                    (true, false) => {
-                        m.store.next = None;
-                        String::from("ok cancelled")
-                    }
-                    (false, false) => {
-                        m.store.next = Some(sha);
-                        format!("ok next {hex}")
-                    }
-                }
-            }
-            _ => String::from("err unknown request"),
-        })
+        self.fake_models(request)
     }
 
-    fn appearance_read(&self) -> Option<String> {
-        self.appearance.borrow().clone()
+    fn appearance_read(&self) -> Result<Option<String>, String> {
+        self.state_read("appearance_read", &self.appearance)
     }
 
     fn appearance_write(&self, text: &str) -> Result<(), String> {
@@ -608,6 +696,10 @@ impl Host for FakeHost {
 
     fn audit(&self, text: &str) {
         self.audit.borrow_mut().push(String::from(text));
+    }
+
+    fn unlog(&self, request: u64, to_come: bool) {
+        self.unlogged.borrow_mut().push((request, to_come));
     }
 
     fn power_reboot(&self) -> Result<(), String> {

@@ -113,7 +113,8 @@ pub(super) const CASES: &[TestCase] = &[
     // image's repository with no `step=`, its seven apps, and loads none (each
     // app's plan line runs the image's version), the Apps sheet lists them,
     // and Enter on `notes` opens Notes' window through the shell and the model's
-    // `ui_open`.
+    // `ui_open`. The search service, `index`, answers `status` keyword only,
+    // and the shell's route to it can call it.
     // The whole system and an app fit the admission budget (free / 2) only with
     // more than the 512 MiB default: `desktop`, `fs` and each app's window are
     // 32 MiB each.
@@ -126,6 +127,7 @@ pub(super) const CASES: &[TestCase] = &[
             "pkg: notes 1.0.0 is installed and not started from generation 1: its plan line runs the image's version",
             "pkg: generation 1 starts no app from a package",
             "desktop: drew the desk at ",
+            "desk-default: index answers status, keyword only, and the shell's route to it has CALL",
             "desktop: the Apps sheet lists 7 apps, 7 installed",
             "desktop: the Apps sheet sent \"open notes\"",
             "process notes-window (pid ",
@@ -157,6 +159,8 @@ pub(super) const CASES: &[TestCase] = &[
             "desktop: painting in the light theme",
             "desk-appearance: the saved light theme painted the desk at once",
             "desk-appearance: the restarted desktop painted the saved light theme",
+            "comphost: laying out at text size 150% in the light theme",
+            "desk-appearance: Notes started at the saved text size",
         ],
         ..case("desk-appearance", "test=desk-appearance")
     },

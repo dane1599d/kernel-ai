@@ -18,33 +18,68 @@
 extern crate alloc;
 
 #[cfg(test)]
+mod abort_tests;
+#[cfg(test)]
 mod agentvol_tests;
+mod apps;
 pub mod batch;
 mod buffer;
 mod bulk;
 #[cfg(test)]
 mod bulk_tests;
+mod changes;
+#[cfg(test)]
+mod changes_tests;
+#[cfg(test)]
+mod clock_tests;
+#[cfg(test)]
+mod dropped_tests;
+#[cfg(test)]
+mod durable_tests;
+mod embedder;
 mod lookup;
+mod memory;
+mod moved;
+mod mutates;
+use mutates::changes;
+// The test modules take `How` through `super::*`.
+#[cfg(test)]
+use fsproto::How;
+#[cfg(test)]
+mod kept_tests;
 #[cfg(test)]
 mod model_tests;
 pub mod models;
 #[cfg(test)]
 mod oid_tests;
 #[cfg(test)]
+mod rename_tests;
+#[cfg(test)]
+mod reserve_tests;
+#[cfg(test)]
+mod sealed_remove_tests;
+#[cfg(test)]
+mod sealed_shm_tests;
+#[cfg(test)]
 mod tests;
 mod trash;
+#[cfg(test)]
+mod within_tests;
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use fsproto::{
-    Cursor, Error, How, Kind, Listing, MAX_DATA, MAX_LIST, MAX_ROWS, MAX_SHM_DATA, Outcome, Reply,
-    Request, Stat, Version,
+    Cursor, DropCause, Error, Kind, Listing, MAX_DATA, MAX_LIST, MAX_ROWS, MAX_SHM_DATA, Outcome,
+    Reply, Request, Stat, Version,
 };
 use kabi::fs::{
-    Badge, HOME, HOME_USER, MODELS, MODELS_ROOT, SYSTEM, SYSTEM_APPS, SYSTEM_PKG, SYSTEM_RESTART,
-    SYSTEM_SETTINGS, SYSTEM_STATE, SYSTEM_TRUST, SYSTEM_UPDATES,
+    Badge, HOME, HOME_USER, INDEX, INDEX_ROOT, MEMORY, MODELS, MODELS_EMBEDDER, MODELS_ROOT,
+    SYSTEM, SYSTEM_APPS, SYSTEM_PKG, SYSTEM_RESTART, SYSTEM_SETTINGS, SYSTEM_STATE, SYSTEM_TRUST,
+    SYSTEM_UPDATES,
 };
 use kabi::handle::Rights;
+use kaifs::allocator::Spend;
 use kaifs::ns::Listed;
 use kaifs::{BlockDev, FileType, Fs, Inode, ROOT};
 
@@ -64,16 +99,25 @@ const FOLDERS: [(u8, &str); 7] = [
 /// alone ([`SYSTEM_RESTART`]); made at mount, as [`FOLDERS`] are.
 const RESTART: &str = "restart";
 
-/// Whether `badge` is a fixed folder read only through it: `/system/settings`
-/// and `/system/state/restart`.
+/// Whether `badge` is a fixed folder read only through it: `/system/settings`,
+/// `/system/state/restart` and the `models` volume's `/embedder`.
 fn read_only(badge: u64) -> bool {
-    matches!(badge, SYSTEM_SETTINGS | SYSTEM_RESTART)
+    matches!(badge, SYSTEM_SETTINGS | SYSTEM_RESTART | MODELS_EMBEDDER)
 }
 
-/// How `fs` learns a caller's process name ([`Server::set_name_of`]): it writes
-/// the name into the buffer and gives its length, or `None` for a pid that is
-/// not running.
+/// How `fs` learns a caller's process name ([`Server::set_name_of`]): it writes the
+/// name into the buffer and gives its length, or `None` for a pid that is not running.
 pub type NameOf = fn(u64, &mut [u8; kabi::MAX_NAME]) -> Option<usize>;
+
+/// How `fs` learns a live caller's plan capability bits ([`Server::set_caps_of`],
+/// PART_PEER_CAPS), or `None` when the call fails: a pid not running, a kernel
+/// without the call, or any other error.
+pub type CapsOf = fn(u64) -> Option<u64>;
+
+/// The callers whose answer [`Server::is_person`] keeps: pids are never reused,
+/// so an answer stays true for the process's life, and a few cover the shell
+/// and the apps writing now.
+const PEOPLE_KEPT: usize = 16;
 
 /// The most a read-only folder's handle may use, however it was made.
 const SETTINGS_RIGHTS: Rights = Rights::READ.union(Rights::ENUMERATE).union(BASE);
@@ -141,8 +185,8 @@ pub enum Started {
 }
 
 /// `/system/state`'s files an update restore keeps ([`Server::kept`]): the
-/// standing rules (`shellcore::rules`).
-const KEPT_STATE: &[&str] = &["rules"];
+/// standing rules (`shellcore::rules`) and the agents' roster (P4c-1).
+const KEPT_STATE: &[&str] = &["rules", "agents"];
 /// Names listed at a time while keeping `/system/trust`.
 const KEPT_PAGE: usize = 64;
 
@@ -173,11 +217,32 @@ pub struct Server<D: BlockDev> {
     system_apps: u64,
     /// This disk's epoch, in every badge but the fixed ones ([`kabi::fs`]).
     epoch: u16,
-    /// The clock at mount: kaifs's times are this plus time since boot, so they
-    /// never go back across reboots (there is no wall clock yet).
+    /// What kaifs's clock counts from: its times are this plus time since
+    /// boot. The clock at mount, or the wall time at boot once
+    /// [`Server::set_wall_clock`] gives one past it, so retention counts the
+    /// time the machine was off and the clock never goes back across reboots.
     base: u64,
     /// Writes inside an action not yet given to kaifs ([`buffer`]).
     pending: Option<buffer::Pending>,
+    /// The callers whose action was dropped without their asking: each one's
+    /// changes are refused ([`Error::Dropped`]) until it sends Abort or Begin
+    /// itself. A commit or a drop of anyone else's leaves the marks alone.
+    dropped: BTreeMap<u64, DropCause>,
+    /// This `fs`'s own pid ([`Server::set_own_pid`]); 0 until set.
+    own_pid: u64,
+    /// The callers older than this `fs` that have sent it a change
+    /// ([`Server::predates`]).
+    told: BTreeSet<u64>,
+    /// The caller of the request being answered: a drop on its own request
+    /// is one it hears.
+    asking: u64,
+    /// The least of the open action's changes' claims on kaifs's reserve: what
+    /// its commit may spend ([`Server::spends_reserve`]).
+    action_spend: Spend,
+    /// The generation on disk when the last GC pass ended with nothing
+    /// dropped and nothing freed: until a commit moves it, low space alone
+    /// starts no other pass ([`Server::idle`]).
+    quiet: Option<u64>,
     /// The record last read.
     cache: Option<buffer::Cached>,
     /// Whether a caller (a pid) still runs: a dead owner's action is aborted
@@ -186,8 +251,22 @@ pub struct Server<D: BlockDev> {
     /// A caller's process name, for the one folder of `/system/apps` it may
     /// open ([`Server::set_name_of`]).
     name_of: NameOf,
+    /// A caller's plan caps, for the person's share of the reserve
+    /// ([`Server::set_caps_of`]).
+    caps_of: CapsOf,
+    /// Callers already asked whether they are the person, oldest first
+    /// ([`Server::is_person`]).
+    people: Vec<(u64, bool)>,
     /// The model store's blob being written in the open action ([`models`]).
     sealing: Option<models::Sealing>,
+    /// A model blob was removed while a GC pass that still reaches it ran, or
+    /// when no pass could start, or a pass's frees were lost with its commit:
+    /// idle starts the next one ([`Server::idle`]).
+    gc_again: bool,
+    /// What a Rename moved with it, as `fs` read it (ENDPOINT_BADGE): a `Dir`'s
+    /// badge and rights, or why the handle it moved cannot be one, for the one
+    /// call ([`Server::call_into`]).
+    into: Option<Result<(u64, Rights), Error>>,
 }
 
 /// The object a checked badge names.
@@ -210,8 +289,10 @@ impl<D: BlockDev> Server<D> {
         };
         // Past every id the run before could have handed out and never
         // committed (`kaifs::fs::OID_WINDOW`), before a volume is made. Then
-        // ADR 0013's `memory` and `index`, on a disk that lacks them; no badge
-        // names either (`Server::target`), so no client reaches them here.
+        // ADR 0013's `memory` and `index`, on a disk that lacks them: `memory`
+        // is reached only through the shell's `MemoryRoot`, and `index` only
+        // through `INDEX_ROOT`, which only the (`index`, `search`) line's
+        // `dir=index` grants (`Server::target`).
         // Until a commit saves the new counters no id goes out; a disk that
         // cannot commit now (full, or failing writes) still starts, and
         // `answer` tries again before the next change. A disk that needed
@@ -242,10 +323,20 @@ impl<D: BlockDev> Server<D> {
             epoch: 0,
             base,
             pending: None,
+            dropped: BTreeMap::new(),
+            own_pid: 0,
+            told: BTreeSet::new(),
+            asking: 0,
+            action_spend: Spend::All,
+            quiet: None,
             cache: None,
             alive: |_| true,
             name_of: |_, _| None,
+            caps_of: |_| None,
+            people: Vec::new(),
             sealing: None,
+            gc_again: false,
+            into: None,
         };
         let fixed = server.prepare(&uuid)?;
         (
@@ -273,6 +364,33 @@ impl<D: BlockDev> Server<D> {
         self.alive = alive;
     }
 
+    /// This `fs`'s own pid (PART_SELF). Pids only count up, so a caller below
+    /// it ran before this `fs` started, and may have had an action open in
+    /// the one before, which a restart dropped with everything in it: its
+    /// first change here, unless a Begin or an Abort, is answered
+    /// [`Error::Dropped`] and lands nothing, so a change it meant for that
+    /// action never commits on its own outside any (H3-11). Only the first:
+    /// a client that never begins an action is refused once, not until it
+    /// aborts. Until this is set, no caller is refused this way.
+    pub fn set_own_pid(&mut self, pid: u64) {
+        self.own_pid = pid;
+    }
+
+    /// Whether `caller` ran before this `fs` started and this is its first
+    /// change here; the kernel (0) never counts.
+    fn predates(&mut self, caller: u64) -> bool {
+        caller != 0 && caller < self.own_pid && self.told.insert(caller)
+    }
+
+    /// The wall time at boot, ns since 1970 (`CLOCK_NOW` less the time since
+    /// boot), when the firmware gave a date. kaifs's clock then runs from it,
+    /// so an undo snapshot expires 30 days (`memory`'s one hour) after it was
+    /// made however long the machine was off between. A wall time behind the
+    /// disk's clock changes nothing: the clock never goes back.
+    pub fn set_wall_clock(&mut self, boot_epoch_ns: u64) {
+        self.base = self.base.max(boot_epoch_ns);
+    }
+
     /// How `fs` learns a caller's process name. Through [`SYSTEM_APPS`] a
     /// caller may only open its own folder, the one named exactly as it is
     /// ([`Server::own_folder_only`]); until this is set, no name is known and
@@ -281,22 +399,37 @@ impl<D: BlockDev> Server<D> {
         self.name_of = name_of;
     }
 
-    /// `/system/apps` is every app's saved state, one folder an app, and the
-    /// plan line's `dir=apps` hands the root (its badge is fixed): through it
-    /// the one request allowed is an open of the caller's own folder, by its
-    /// exact process name. A sibling, `..`, a longer path, a listing or a
-    /// rename is refused, so the handle that open mints, beneath which `..`
-    /// stops, is all an app ever reaches.
-    fn own_folder_only(&self, caller: u64, request: &Request) -> Result<(), Error> {
-        let Request::Open { path, .. } = request else {
-            return Err(Error::Permission);
-        };
-        let mut name = [0; kabi::MAX_NAME];
-        let len = (self.name_of)(caller, &mut name).ok_or(Error::Permission)?;
-        match core::str::from_utf8(name.get(..len).ok_or(Error::Permission)?) {
-            Ok(name) if path == name && kaifs::items::valid_name(name) => Ok(()),
-            _ => Err(Error::Permission),
+    /// How `fs` learns a caller's plan capability bits (PART_PEER_CAPS). The
+    /// holder of `cap::POLICY`, which the kernel gives the shell's line alone,
+    /// is the person, and their trash and truncate may go a quarter further
+    /// into the reserve than any app's ([`Server::spends_reserve`]). Until
+    /// this is set, no caller is the person.
+    pub fn set_caps_of(&mut self, caps_of: CapsOf) {
+        self.caps_of = caps_of;
+        self.people.clear();
+    }
+
+    /// Whether `caller` is the person: it holds `cap::POLICY`. Asked of the
+    /// kernel once a caller, its answer kept for the [`PEOPLE_KEPT`] latest;
+    /// the kernel (pid 0) is not. A call that fails is not kept: that request
+    /// gets an app's tier and the next one asks again, so one passing failure
+    /// never makes the shell an app on the full disk that needs its quarter.
+    fn is_person(&mut self, caller: u64) -> bool {
+        if caller == 0 {
+            return false;
         }
+        if let Some(&(_, person)) = self.people.iter().find(|(pid, _)| *pid == caller) {
+            return person;
+        }
+        let Some(caps) = (self.caps_of)(caller) else {
+            return false;
+        };
+        let person = caps & kabi::cap::POLICY != 0;
+        if self.people.len() == PEOPLE_KEPT {
+            self.people.remove(0);
+        }
+        self.people.push((caller, person));
+        person
     }
 
     /// Aborts the open action if its owner is dead; the kernel (0) never dies.
@@ -305,7 +438,7 @@ impl<D: BlockDev> Server<D> {
             && owner != 0
             && !(self.alive)(owner)
         {
-            self.drop_changes();
+            self.drop_changes(&"the open action's owner died");
         }
     }
 
@@ -313,9 +446,8 @@ impl<D: BlockDev> Server<D> {
         &mut self.fs
     }
 
-    /// Makes the missing [`FOLDERS`], and the disk's epoch if it has none, in
-    /// one commit; `/home/user`'s, `/system/state`'s and `/system/pkg`'s ids and
-    /// the epoch.
+    /// Makes the missing [`FOLDERS`], and the disk's epoch if it has none, in one
+    /// commit; `/home/user`'s, `/system/state`'s and `/system/pkg`'s ids and the epoch.
     fn prepare(&mut self, uuid: &[u8; 16]) -> Result<(u64, u64, [u64; 6], u16), kaifs::Error> {
         let fs = self.fs();
         let writable = fs.writable();
@@ -428,6 +560,19 @@ impl<D: BlockDev> Server<D> {
         self.call_shm(call, None)
     }
 
+    /// [`Server::call`] for a request that moved a handle in with it: `into`
+    /// is the badge and rights of a `Dir` of this server's (ENDPOINT_BADGE),
+    /// the destination of [`Request::Rename`], or the error the handle gives
+    /// when it cannot be one (another's, closed, of another kind, more than
+    /// one): such a Rename fails with it, never falling back to its own
+    /// folder. Any other request answers as if nothing moved.
+    pub fn call_into(&mut self, call: &Call, into: Result<(u64, Rights), Error>) -> Answer {
+        self.into = Some(into);
+        let answer = self.call(call);
+        self.into = None;
+        answer
+    }
+
     /// [`Server::call`] with the `Shm` the request moved in, mapped read-write:
     /// what [`Request::ReadShm`] fills and [`Request::WriteShm`] takes from.
     pub fn call_shm(&mut self, call: &Call, shm: Option<&mut [u8]>) -> Answer {
@@ -449,21 +594,48 @@ impl<D: BlockDev> Server<D> {
     /// expired undo snapshots and, while space is low, up to [`DROP_PER_PASS`]
     /// of the oldest (kaifs's space rule), then the GC frees what they held: a
     /// slice of it, or while space is low the whole pass, since a writer that
-    /// never pauses would otherwise outrun it. `now` is the time in ns since
-    /// boot, as [`Call::now`]; expiry is on the filesystem's clock.
+    /// never pauses would otherwise outrun it. A model blob's removal that no
+    /// pass started after gets one here too (H5-7). `now` is the time in ns
+    /// since boot, as [`Call::now`]; expiry is on the filesystem's clock.
     pub fn idle(&mut self, now: u64) {
         self.reap();
         if self.owner.is_some() {
             return;
         }
         let now = self.base.saturating_add(now);
+        let again = self.gc_again;
+        // A pass that found nothing to free runs again for low space only once
+        // a commit has changed the disk (H3-9): on a disk that stays under a
+        // tenth free, every tick would mark everything and commit, forever.
+        let low = self.fs.space_low() && self.quiet != Some(self.fs.committed);
         let fs = self.fs();
-        if !fs.writable() || !(fs.gc_running() || fs.space_low() || fs.expiry_due(now)) {
+        // Under the reserve with freed blocks waiting: commits give them back.
+        let release = fs.reserve_waits_on_pending();
+        let due = fs.gc_running() || again || low || fs.expiry_due(now) || release;
+        if !fs.writable() || !due {
             return;
         }
+        // Retention, the GC and these commits free space: they may take the
+        // reserve, on a disk growth has filled.
+        let was = fs.io.alloc.spend_reserve(Spend::All);
+        self.retain_and_collect(now);
+        if release && self.fs.is_clean() {
+            let _ = self.commit();
+        }
+        self.fs.io.alloc.spend_reserve(was);
+    }
+
+    /// Retention, then a slice of the GC (see [`Server::idle`]). A pass that
+    /// ends with nothing dropped and nothing freed commits only to give back
+    /// blocks still waiting out their two commits, and leaves the disk
+    /// [`Server::quiet`] until the next commit.
+    fn retain_and_collect(&mut self, now: u64) {
+        let fs = self.fs();
+        let mut dropped = 0;
+        let mut started = false;
         let stepped = (|| {
             if !fs.gc_running() {
-                let mut dropped = fs.expire(now)?.len();
+                dropped = fs.expire(now)?.len();
                 for _ in 1..DROP_PER_PASS {
                     match fs.expire(now)?.len() {
                         0 => break,
@@ -474,17 +646,32 @@ impl<D: BlockDev> Server<D> {
                     fs.commit()?;
                 }
                 fs.gc_start()?;
+                started = true;
             }
             let budget = if fs.space_low() { u64::MAX } else { GC_BUDGET };
-            fs.gc_step(budget).map(|step| step.done)
+            fs.gc_step(budget)
         })();
+        // A pass begun now marks from after every removal so far.
+        if started {
+            self.gc_again = false;
+        }
         match stepped {
-            Ok(true) => {
-                let _ = self.commit();
+            Ok(step) if step.done => {
+                let idle = dropped == 0 && step.freed_blocks == 0;
+                let waiting = self.fs.io.alloc.has_pending() || !self.fs.is_clean();
+                // A commit that fails drops what the pass freed with it: the
+                // next idle runs another (H5-7).
+                if (!idle || waiting) && self.commit().is_err() {
+                    self.gc_again = true;
+                }
+                // Quiet only when this pass committed nothing: a commit (an
+                // allocator condense, a moved oid counter) can free blocks of
+                // its own, and the next pass gives them back.
+                self.quiet = (idle && !waiting).then_some(self.fs.committed);
             }
-            Ok(false) => {}
-            Err(_) => {
-                self.drop_changes();
+            Ok(_) => {}
+            Err(e) => {
+                self.drop_changes(&e);
             }
         }
     }
@@ -494,9 +681,11 @@ impl<D: BlockDev> Server<D> {
         call: &Call,
         shm: Option<&mut [u8]>,
     ) -> Result<(Reply, Option<Mint>), Error> {
-        // `/system/settings` and `/system/state/restart` are read only through
-        // their fixed badges, whatever rights the handle carries: nothing they
-        // open gets more than READ and ENUMERATE either.
+        self.asking = call.caller;
+        // `/system/settings`, `/system/state/restart` and the `models` volume's
+        // `/embedder` (`MODELS_EMBEDDER`) are read only through their fixed
+        // badges, whatever rights the handle carries: nothing they open gets
+        // more than READ and ENUMERATE either.
         let narrowed;
         let call = match read_only(call.badge) {
             true => {
@@ -509,10 +698,37 @@ impl<D: BlockDev> Server<D> {
             false => call,
         };
         let request = fsproto::decode_request(call.request)?;
+        self.memory_caller(call)?;
         if call.badge == SYSTEM_APPS {
             self.own_folder_only(call.caller, &request)?;
         }
         let changes = changes(&request);
+        // A restarted `fs` tells each older caller, on its first change, that
+        // any action it had open is gone (H3-11).
+        let fresh = matches!(request, Request::Begin { .. } | Request::Abort);
+        if changes && self.predates(call.caller) && !fresh {
+            return Err(Error::Dropped(DropCause::Io));
+        }
+        if let Some(&cause) = self.dropped.get(&call.caller).filter(|_| changes) {
+            match request {
+                // It knows now: an Abort is its acknowledgement, a Begin its
+                // next action.
+                Request::Abort => {
+                    self.dropped.remove(&call.caller);
+                    return Ok((Reply::Done, None));
+                }
+                Request::Begin { .. } => {
+                    self.dropped.remove(&call.caller);
+                }
+                // Its Commit is told the action is gone, which it hears: its
+                // next standalone change, such as an undo, goes through.
+                Request::Commit => {
+                    self.dropped.remove(&call.caller);
+                    return Err(Error::Dropped(cause));
+                }
+                _ => return Err(Error::Dropped(cause)),
+            }
+        }
         if changes && read_only(call.badge) {
             return Err(Error::Permission);
         }
@@ -537,15 +753,94 @@ impl<D: BlockDev> Server<D> {
         if changes && self.owner.is_none() && self.fs.oids_unsaved() && self.fs.is_clean() {
             let _ = self.commit();
         }
+        let spend = self.spends_reserve(call.caller, &request, changes);
+        let was = self.fs.io.alloc.spend_reserve(spend);
+        let answered = self.answer_change(call, &target, request, changes, shm);
+        self.fs.io.alloc.spend_reserve(was);
+        answered
+    }
+
+    /// A model blob's removal gets half of the reserve, as a trash does: its
+    /// space also comes back later.
+    ///
+    /// How far `request` may go into kaifs's reserved blocks, so a disk
+    /// growth filled can still be emptied, and no client can drain them: all
+    /// of it only for work that frees space at once and cannot be looped to
+    /// spend it (an emptied trash, a dropped update snapshot), half for a
+    /// trash or a truncate, whose space comes back later, down to a quarter
+    /// for the person's ([`Server::is_person`]), so no app's trashing keeps
+    /// them from deleting, none for growth. An action's Commit gets the least
+    /// of its changes'. Idle's retention and GC and `check --repair` take all
+    /// of it themselves.
+    pub(crate) fn spends_reserve(
+        &mut self,
+        caller: u64,
+        request: &Request,
+        changes: bool,
+    ) -> Spend {
+        if matches!(request, Request::Begin { .. }) && self.owner.is_none() {
+            self.action_spend = Spend::All;
+        }
+        let in_its_action = self.owner == Some(caller);
+        let spend = match request {
+            // What frees space at once, and cannot be looped to drain the
+            // reserve: an emptied trash, a dropped update snapshot. (Abort
+            // allocates nothing.)
+            Request::EmptyTrash | Request::UpdateDrop { .. } | Request::Abort => Spend::All,
+            // A forgotten memory's snapshots: it frees space, and forgetting
+            // must work on a full disk.
+            Request::Purge { .. } | Request::TrashDrop { .. } => Spend::All,
+            // Space that may come back only later, while its copy-on-write
+            // costs blocks now, so a loop of it could drain all of the
+            // reserve: half, as a trash. The person has their own quarter
+            // below the apps' half, so an app that trashes until refused still
+            // leaves them room to delete.
+            Request::Trash { .. } | Request::Truncate { .. } if self.is_person(caller) => {
+                Spend::Person
+            }
+            Request::Trash { .. } | Request::Truncate { .. } => Spend::Half,
+            // A model blob's removal, outside any action, frees the blob once
+            // the GC pass it starts has run, and costs copy-on-write now. Each
+            // needs a sealed blob, written above the reserve, and one refused
+            // writes nothing: half, as a trash, so the GC and an emptied
+            // trash keep the rest.
+            Request::SealedRemove { .. } => Spend::Half,
+            // The commit of an action, at the least tier of its changes. A
+            // Sync has none of an action's to write (its owner's is refused)
+            // and needs no reserve.
+            Request::Commit => self.action_spend,
+            _ => Spend::Keep,
+        };
+        // None of these is one of the action's changes.
+        let commits = matches!(request, Request::Commit | Request::Abort | Request::Sync);
+        if changes && in_its_action && !commits {
+            self.action_spend = self.action_spend.min(spend);
+        }
+        spend
+    }
+
+    /// [`Server::answer`]'s change, once the request is known to reach its
+    /// target.
+    fn answer_change(
+        &mut self,
+        call: &Call,
+        target: &Target,
+        request: Request,
+        changes: bool,
+        shm: Option<&mut [u8]>,
+    ) -> Result<(Reply, Option<Mint>), Error> {
         let in_action = self.owner.is_some();
         let done = match request {
             Request::ReadShm { off, len } => self
-                .read_shm(call, &target, off, len, shm)
+                .read_shm(call, target, off, len, shm)
                 .map(|r| (r, None)),
             Request::WriteShm { off, len } => self
-                .write_shm(call, &target, off, len, shm)
+                .write_shm(call, target, off, len, shm)
                 .map(|r| (r, None)),
-            request => self.dispatch(call, &target, request),
+            Request::SealedPushShm { len } => self
+                .sealed_push_shm(call, target, len, shm)
+                .map(|r| (r, None)),
+            request => self.dispatch(call, target, request),
         };
         match done {
             // A change outside an action is durable before it is answered.
@@ -558,9 +853,13 @@ impl<D: BlockDev> Server<D> {
             Ok(done) => Ok(done),
             Err(e) => {
                 // A failed change leaves nothing half done: outside an action
-                // there is nothing else pending, inside one the disk failed.
-                if changes && (!in_action || e == Error::Io) {
-                    self.drop_changes();
+                // there is nothing else pending, inside one the disk failed,
+                // and its owner (the caller) is told its action is gone.
+                if changes && !in_action {
+                    self.drop_changes(&e);
+                } else if changes && e == Error::Io {
+                    self.drop_changes(&e);
+                    return Err(Error::Dropped(DropCause::Io));
                 }
                 Err(e)
             }
@@ -568,41 +867,31 @@ impl<D: BlockDev> Server<D> {
     }
 
     /// The volume and object `badge` names, checked to exist with its kind.
-    fn target(&mut self, badge: u64) -> Result<Target, Error> {
+    pub(crate) fn target(&mut self, badge: u64) -> Result<Target, Error> {
         let Badge {
             volume,
             file,
             epoch,
             object,
         } = Badge::parse(badge);
-        let fixed = matches!(
-            badge,
-            HOME_USER
-                | SYSTEM_STATE
-                | SYSTEM_PKG
-                | SYSTEM_TRUST
-                | SYSTEM_UPDATES
-                | SYSTEM_SETTINGS
-                | SYSTEM_APPS
-                | SYSTEM_RESTART
-                | MODELS_ROOT
-        );
-        let ours = epoch == self.epoch || fixed;
-        if !matches!(volume, SYSTEM | HOME | MODELS) || !ours {
+        let fixed = match badge {
+            HOME_USER => Some(self.home_user),
+            SYSTEM_STATE => Some(self.system_state),
+            SYSTEM_PKG => Some(self.system_pkg),
+            SYSTEM_TRUST => Some(self.system_trust),
+            SYSTEM_UPDATES => Some(self.system_updates),
+            SYSTEM_SETTINGS => Some(self.system_settings),
+            SYSTEM_APPS => Some(self.system_apps),
+            SYSTEM_RESTART => Some(self.system_restart),
+            MODELS_ROOT | INDEX_ROOT => Some(ROOT),
+            MODELS_EMBEDDER => Some(self.models_embedder()),
+            _ => None,
+        };
+        let ours = epoch == self.epoch || fixed.is_some();
+        if !matches!(volume, SYSTEM | HOME | MODELS | MEMORY | INDEX) || !ours {
             return Err(Error::NotFound);
         }
-        let object = match badge {
-            HOME_USER => self.home_user,
-            SYSTEM_STATE => self.system_state,
-            SYSTEM_PKG => self.system_pkg,
-            SYSTEM_TRUST => self.system_trust,
-            SYSTEM_UPDATES => self.system_updates,
-            SYSTEM_SETTINGS => self.system_settings,
-            SYSTEM_APPS => self.system_apps,
-            SYSTEM_RESTART => self.system_restart,
-            MODELS_ROOT => ROOT,
-            _ => object,
-        };
+        let object = fixed.unwrap_or(object);
         let fs = self.fs();
         fs.set_volume(volume.into()).map_err(error)?;
         if object == 0 {
@@ -674,6 +963,14 @@ impl<D: BlockDev> Server<D> {
                 need(Rights::DELETE)?;
                 self.empty_trash(object)?
             }
+            Request::Purge { object } => self.purge(call, object)?,
+            Request::TrashDrop { id } => self.trash_drop(call, target, id)?,
+            Request::MemoryRoot => return self.memory_root(call),
+            Request::Within => {
+                dir()?;
+                need(Rights::READ | Rights::ENUMERATE)?;
+                self.within(call.badge, object)?
+            }
             Request::Read { off, len } => {
                 file()?;
                 need(Rights::READ)?;
@@ -697,9 +994,21 @@ impl<D: BlockDev> Server<D> {
             }
             Request::Rename { from, to } => {
                 dir()?;
-                need(Rights::DELETE | Rights::CREATE)?;
+                // Into the moved `Dir` when there is one: DELETE here, CREATE
+                // there. Else in this one, which needs both.
+                let into = match self.into.take() {
+                    Some(Ok((badge, rights))) => {
+                        need(Rights::DELETE)?;
+                        self.rename_into(call.badge, badge, rights)?
+                    }
+                    Some(Err(why)) => return Err(why),
+                    None => {
+                        need(Rights::DELETE | Rights::CREATE)?;
+                        object
+                    }
+                };
                 let fs = self.fs();
-                fs.rename(object, &from, object, &to).map_err(error)?;
+                fs.rename(object, &from, into, &to).map_err(error)?;
                 Reply::Done
             }
             Request::Trash { name } => {
@@ -732,7 +1041,7 @@ impl<D: BlockDev> Server<D> {
             }
             Request::Abort => {
                 self.owned(call.caller)?;
-                self.drop_changes();
+                self.drop_changes(&"Request::Abort");
                 Reply::Done
             }
             Request::Restore { txn, action } => {
@@ -754,15 +1063,27 @@ impl<D: BlockDev> Server<D> {
             }
             Request::Changes { since } => {
                 need(Rights::ENUMERATE)?;
-                let changed = self.fs().changes(since).map_err(error)?;
-                let more = changed.len() > MAX_ROWS as usize;
-                let rows = changed.iter().take(MAX_ROWS as usize);
-                Reply::Changes {
-                    rows: rows.map(|(ino, inode)| stat(*ino, inode)).collect(),
+                let (rows, more, _) = self.changed_since(object, since, None)?;
+                Reply::Changes { rows, more }
+            }
+            Request::ChangesSince { since, after } => {
+                need(Rights::ENUMERATE)?;
+                self.save_fallbacks()?;
+                let (rows, more, upto) = self.changed_since(object, since, after)?;
+                Reply::ChangesPage {
+                    rows,
                     more,
+                    upto,
+                    fallbacks: self.fs().fallbacks(),
                 }
             }
             Request::Sync => {
+                // In the caller's own action it would commit that action half
+                // done and leave `fs` holding the action's lock with no kaifs
+                // action under it: only Commit ends an action.
+                if self.owner == Some(call.caller) {
+                    return Err(Error::Invalid);
+                }
                 let generation = self.commit()?;
                 Reply::Committed { generation }
             }
@@ -810,7 +1131,7 @@ impl<D: BlockDev> Server<D> {
                     Ok(true) => {}
                     Ok(false) => return Err(Error::Invalid),
                     Err(e) => {
-                        self.drop_changes();
+                        self.drop_changes(&e);
                         return Err(error(e));
                     }
                 }
@@ -834,10 +1155,13 @@ impl<D: BlockDev> Server<D> {
             Request::SealedBegin { name, len } => self.sealed_begin(call, target, &name, len)?,
             Request::SealedPush { data } => self.sealed_push(call, target, &data)?,
             Request::SealedFinish => self.sealed_finish(call, target)?,
+            Request::SealedRemove { name } => self.sealed_remove(call, target, &name)?,
             Request::ModelHint { name } => self.model_hint(call, target, name.as_deref())?,
             Request::ModelInfo { name } => self.model_info(call, target, &name)?,
             // `answer` takes these with their `Shm` (`bulk.rs`).
-            Request::ReadShm { .. } | Request::WriteShm { .. } => return Err(Error::Invalid),
+            Request::ReadShm { .. } | Request::WriteShm { .. } | Request::SealedPushShm { .. } => {
+                return Err(Error::Invalid);
+            }
         };
         Ok((reply, None))
     }
@@ -987,39 +1311,70 @@ impl<D: BlockDev> Server<D> {
         let done = match done {
             Ok(Some(rows)) => self.commit().map(|generation| (rows, generation)),
             Ok(None) => {
-                self.drop_changes();
+                self.drop_changes(&"a restore that found nothing");
                 Err(Error::Permission)
             }
             Err(e) => {
-                self.drop_changes();
+                self.drop_changes(&e);
                 Err(error(e))
             }
         };
         let _ = self.fs.set_volume(volume);
         match done {
-            Ok((rows, generation)) => Ok(Reply::Restored {
-                rows: rows
-                    .into_iter()
-                    .take(MAX_ROWS as usize)
-                    .map(|(ino, o)| (ino, outcome(o)))
-                    .collect(),
+            // Committed before it answers: the answer must fit one message
+            // whatever the names, or the caller hears a failure (H3-7).
+            Ok((rows, generation)) => Ok(fsproto::restored(
+                rows.into_iter().map(|(ino, o)| (ino, outcome(o))).collect(),
                 generation,
-            }),
+            )),
             Err(e) => Err(e),
+        }
+    }
+
+    /// [`Server::drop_changes`] for an action whose pending run failed to
+    /// write out (`failed` says why); the error to answer. On another caller's
+    /// request the owner hears nothing, so its changes are refused
+    /// ([`Error::Dropped`]) until it sends Abort or Begin, and the caller gets
+    /// `failed`. On the owner's own request (its Write, its Commit) that answer
+    /// is [`Error::Dropped`], not why the run failed, so it knows its action
+    /// is gone and cannot write on as if inside it; it is not marked, so its
+    /// next standalone change, such as an undo, goes through. Callers that
+    /// have died since are forgotten first, so the marks stay few.
+    pub(crate) fn drop_unasked(&mut self, failed: Error) -> Error {
+        let owner = self.owner;
+        self.drop_changes(&failed);
+        let alive = self.alive;
+        self.dropped.retain(|&caller, _| alive(caller));
+        let cause = match failed {
+            Error::NoSpace => DropCause::NoSpace,
+            _ => DropCause::Io,
+        };
+        match owner {
+            Some(owner) if owner == self.asking => Error::Dropped(cause),
+            Some(owner) => {
+                self.dropped.insert(owner, cause);
+                failed
+            }
+            None => failed,
         }
     }
 
     /// Drops everything since the last commit, an open action with it; the
     /// generation now on the disk. That is the last commit, or one an error
-    /// interrupted after it had landed whole ([`Fs::abort`]).
-    fn drop_changes(&mut self) -> u64 {
+    /// interrupted after it had landed whole ([`Fs::abort`]). `first` is why the
+    /// changes are dropped: when the abort itself cannot read the disk, the
+    /// panic names both errors, the first one too.
+    fn drop_changes(&mut self, first: &dyn core::fmt::Debug) -> u64 {
         self.owner = None;
         self.pending = None;
         self.sealing = None;
         self.cache = None;
         // A disk that no longer mounts leaves nothing to serve: `fs` exits and
         // its supervisor starts it again.
-        self.fs.abort().expect("the last commit reads back")
+        match self.fs.abort() {
+            Ok(generation) => generation,
+            Err(again) => panic!("the last commit reads back: {again:?}, after {first:?}"),
+        }
     }
 
     /// Commits, or drops the changes if the commit fails; a commit that landed
@@ -1033,47 +1388,14 @@ impl<D: BlockDev> Server<D> {
         let before = self.fs.committed;
         match self.fs.commit() {
             Ok(generation) => Ok(generation),
-            Err(e) => match self.drop_changes() {
-                landed if landed > before => Ok(landed),
+            // Landed whole despite the error only if the disk says so after
+            // a flush that worked: the slot read back may still sit in the
+            // device's volatile cache, and a cache must never vouch for it.
+            Err(e) => match self.drop_changes(&e) {
+                landed if landed > before && self.fs.io.dev.flush().is_ok() => Ok(landed),
                 _ => Err(error(e)),
             },
         }
-    }
-}
-
-/// Whether a request changes the filesystem.
-fn changes(request: &Request) -> bool {
-    match request {
-        Request::Open { how, .. } => *how != How::Existing,
-        Request::Write { .. }
-        | Request::Truncate { .. }
-        | Request::Rename { .. }
-        | Request::Trash { .. }
-        | Request::Begin { .. }
-        | Request::Commit
-        | Request::Abort
-        | Request::Restore { .. }
-        | Request::TrashRestore { .. }
-        | Request::EmptyTrash
-        | Request::Sync
-        | Request::UpdateSnapshot
-        | Request::UpdateRestore { .. }
-        | Request::UpdateDrop { .. }
-        | Request::SealedBegin { .. }
-        | Request::SealedPush { .. }
-        | Request::SealedFinish
-        | Request::ModelHint { .. }
-        | Request::WriteShm { .. } => true,
-        Request::Stat
-        | Request::List { .. }
-        | Request::Read { .. }
-        | Request::History
-        | Request::Changes { .. }
-        | Request::Df
-        | Request::Generation
-        | Request::TrashList { .. }
-        | Request::ModelInfo { .. }
-        | Request::ReadShm { .. } => false,
     }
 }
 
@@ -1120,7 +1442,7 @@ fn outcome(outcome: kaifs::undo::Outcome) -> Outcome {
         O::Moved { name } => Outcome::Moved { name },
         O::Beside { ino, name } => Outcome::Beside { object: ino, name },
         O::Removed => Outcome::Removed,
-        O::Left => Outcome::Left,
+        O::Left { folder } => Outcome::Left { folder },
     }
 }
 

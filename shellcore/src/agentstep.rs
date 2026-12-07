@@ -15,7 +15,18 @@
 //!   read runs.
 //! - **Its log entry** is stamped with the agent's name (`actlog 2`).
 //! - **An ask** goes to the person's card, as a desktop line's does, and the
-//!   step waits: `agent-step wait <id>` says what it came to.
+//!   step waits: `agent-step wait <id>` says what it came to, and `err unknown
+//!   step` for an id it never asked.
+//! - **A goal's step** (the `goals` agent, G2): `agent-step goal=<id> <call>`
+//!   is admitted under that goal's ceiling (`agentid::Roster::
+//!   admit_for_goal_in`), never `goals`' own grants, and refused once the
+//!   goal ended or its ceiling was revoked; `agent-step goal=<id> end` drops
+//!   the ceiling when the goal ends.
+//! - **A packaged agent's effect** (row P3): `agent-step effect <row> <WAVE
+//!   arguments>`, a `kai:app` effect as its component made it. The door
+//!   admits the row by its name before the arguments are read, so a row
+//!   outside the manifest's `actions` is refused however they are written;
+//!   then the arguments become the row's call, and the step goes on as any.
 
 use crate::deskask::Asker;
 use crate::{Reply, Shell};
@@ -24,6 +35,8 @@ use alloc::string::{String, ToString};
 
 /// The one request an agent's route may send.
 pub const STEP: &str = "agent-step ";
+/// What a packaged agent's `kai:app` effect is stepped as, after [`STEP`].
+pub const EFFECT: &str = "effect ";
 /// What a card's answers to agents are kept for, every agent together.
 pub(crate) const MAX_TOLD: usize = 16;
 /// What an agent's step is told while the person's own question waits.
@@ -39,7 +52,21 @@ pub(crate) struct Told {
     pub(crate) agent: String,
     pub(crate) id: u64,
     pub(crate) ran: bool,
+    /// The person allowed it and the run failed: an error, not a no (H6-26).
+    pub(crate) failed: bool,
     pub(crate) line: String,
+}
+
+/// Each live packaged agent on `roster`, its badge and its manifest's text,
+/// in rising badge order: how an llm that restarted is told of them again,
+/// since llm refuses a badge below the highest it was given (row P3).
+pub fn packaged_in_order(roster: &agentid::Roster) -> alloc::vec::Vec<(u64, String)> {
+    let mut agents: alloc::vec::Vec<(u64, String)> = roster
+        .iter()
+        .filter_map(|agent| Some((u64::from(agent.id().badge()), agent.manifest()?.format())))
+        .collect();
+    agents.sort_by_key(|(badge, _)| *badge);
+    agents
 }
 
 impl Shell {
@@ -61,6 +88,42 @@ impl Shell {
         Some(reply.to_wire())
     }
 
+    /// A packaged agent's effect `<row> <WAVE arguments>` as the row's call:
+    /// the door first, by the row's name alone, then the arguments.
+    fn effect_call(
+        &mut self,
+        caller: &agentid::Caller,
+        name: &str,
+        effect: &str,
+    ) -> Result<llmproto::act::Call, Reply> {
+        let (row, args) = effect.split_once(' ').unwrap_or((effect, ""));
+        // Only a row's name in shape is named, in the audit too: a token that
+        // ran into its arguments holds no row, and its words stay out.
+        let shaped = !row.is_empty()
+            && row.len() <= agentabi::MAX_NAME
+            && row
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !shaped {
+            self.host
+                .audit(&format!("{name}'s step a malformed row refused"));
+            return Err(Reply::err("refused: no such action"));
+        }
+        let admission = match self.roster.admit(caller, row) {
+            Ok(admission) => admission,
+            Err(denied) => {
+                self.host
+                    .audit(&format!("{name}'s step {row} refused: {denied}"));
+                return Err(Reply::err(format!("refused: {denied}")));
+            }
+        };
+        // The registry's own name: a renamed row's old one admits as the new.
+        let action = agentabi::find(&agentabi::ROWS, admission.row())
+            .ok_or_else(|| Reply::err(format!("not a call: no row {row}")))?;
+        crate::effects::call_of(action, args.trim())
+            .map_err(|why| Reply::err(format!("not a call: {why}")))
+    }
+
     /// Agent `badge`'s step: `<call>` as the act model writes one, or
     /// `wait <id>` for an asked step's answer.
     pub fn agent_step(&mut self, badge: u64, text: &str) -> Reply {
@@ -70,14 +133,59 @@ impl Shell {
             _ => return Reply::err("that route is no agent's"),
         };
         let name = caller.name().as_str().to_string();
+        if let Some(reply) = self.maint_step(&caller, text) {
+            return reply;
+        }
+        if let Some(reply) = self.goal_queue_step(&caller, text) {
+            return reply;
+        }
         if let Some(id) = text.strip_prefix("wait ") {
             return self.agent_waits(&name, id.trim());
         }
-        let call = match llmproto::act::parse(text) {
-            Ok(call) => call,
-            Err(why) => return Reply::err(format!("not a call: {why:?}")),
+        let (goal, text) = match text.strip_prefix("goal=") {
+            Some(rest) => {
+                let (goal, call) = rest.split_once(' ').unwrap_or((rest, ""));
+                match goal.parse::<u64>() {
+                    Ok(goal) => (Some(goal), call.trim()),
+                    Err(_) => return Reply::err("usage: agent-step goal=<id> <call>|end"),
+                }
+            }
+            None => (None, text),
         };
-        let admission = match self.roster.admit(&caller, &call.name) {
+        if let (Some(goal), "end") = (goal, text) {
+            return self.goal_end(&caller, goal);
+        }
+        if let (Some(goal), Some(words)) = (goal, text.strip_prefix("stopped ")) {
+            return self.goal_stopped(&caller, goal, words);
+        }
+        let call = match (text.strip_prefix(EFFECT), goal) {
+            (Some(effect), None) => match self.effect_call(&caller, &name, effect) {
+                Ok(call) => call,
+                Err(reply) => return reply,
+            },
+            (Some(_), Some(_)) => return Reply::err("a goal's step is a call, not an effect"),
+            (None, _) => match llmproto::act::parse(text) {
+                Ok(call) => call,
+                Err(why) => return Reply::err(format!("not a call: {why:?}")),
+            },
+        };
+        let admitted = match goal {
+            Some(goal) => self
+                .roster
+                .admit_for_goal_in(&caller, goal, &call.name, &agentabi::ROWS),
+            None => self.roster.admit(&caller, &call.name),
+        };
+        // A goal's step acts only inside the folders the person approved.
+        if let Some(goal) = goal
+            && let Err(why) = self.goal_paths(goal, &call)
+        {
+            self.host.audit(&format!(
+                "{name}'s step {} for goal {goal} refused: {why}",
+                call.name
+            ));
+            return Reply::err(format!("refused: {why}"));
+        }
+        let admission = match admitted {
             Ok(admission) => admission,
             Err(denied) => {
                 self.host
@@ -96,6 +204,10 @@ impl Shell {
         }
         let stamp = admission.stamp();
         let id = self.take_id();
+        // What cancel offers to undo is this goal's own steps (`goalundo`).
+        if let Some(goal) = goal {
+            self.goal_book.stepped(goal, id);
+        }
         // The words the door gives an agent's line: none, so an agent
         // borrows no consent (ADR 0013 §1), and no rule of the person's
         // covers it while it runs (`agentconsent`). `acting` stays set for
@@ -106,12 +218,26 @@ impl Shell {
         self.acting_from = id;
         // `show` and `why` stay about the person's last script.
         let shown = self.shown.take();
+        // A memory row's line and call may hold a memory's words: its entry
+        // names the row alone, refused or not, as the person's does (M2).
+        self.memory_book.scrub = crate::memrows::scrubbed(&call.name).map(|row| (id, row));
         let reply = self.agent_runs(id, words, &call, name);
+        self.memory_book.scrub = None;
+        // Nor is the agent's entry the person's next memory turn.
+        self.memory_book.logged = None;
         self.shown = shown;
         self.acting = None;
         self.stamp_entries(id, id, stamp.name());
-        self.save_log();
-        reply
+        match self.save_log_told_from(id, self.log.last_id().max(id)) {
+            // A step that ran is not told it was saved on a guess. An ask, a
+            // refusal or an error says what it did already: its words stay.
+            Some(why) if reply.ok && !reply.text.starts_with("asked ") => Reply::ok(format!(
+                "{}; {}",
+                reply.text,
+                Shell::unlanded_note(id, &why)
+            )),
+            _ => reply,
+        }
     }
 
     /// The rest of an admitted step `id`, while `acting` holds its admission.
@@ -145,7 +271,13 @@ impl Shell {
                 }
             };
         }
-        let tier = outcome.tier.name();
+        // An agent's own memory row runs within its manifest's `memory`
+        // line, never on a card (`agentmem`).
+        let tier = match (crate::memrows::scrubbed(&call.name), outcome.reply.ok) {
+            (Some(_), true) => "run",
+            (Some(_), false) => "not run",
+            (None, _) => outcome.tier.name(),
+        };
         match outcome.reply.ok {
             true => Reply::ok(format!("{tier} #{id}: {}", outcome.reply.text)),
             false => Reply::err(format!("{tier} #{id}: {}", outcome.reply.text)),
@@ -171,6 +303,56 @@ impl Shell {
         }
     }
 
+    /// Every path argument of goal `goal`'s step `call` lies inside one of
+    /// the goal's approved folders.
+    fn goal_paths(&self, goal: u64, call: &llmproto::act::Call) -> Result<(), String> {
+        let folders = self.roster.goal_folders(goal).unwrap_or(&[]);
+        let Some(row) = self.row(&call.name) else {
+            return Ok(());
+        };
+        // A row that reaches past the folders is never a goal's, whatever a
+        // ceiling holds.
+        if crate::goalscope::reaches_past_folders(row) {
+            return Err(format!(
+                "{} reaches past the folders a goal may use",
+                row.name
+            ));
+        }
+        // Only a file row's `path`, `from` and `to` are home-folder paths: a
+        // net_fetch's `path` is a URL's (H6-27).
+        if !agentabi::FS_ROWS.iter().any(|r| r.name == row.name) {
+            return Ok(());
+        }
+        for arg in row
+            .args
+            .iter()
+            .filter(|arg| crate::goalscope::is_path(arg.name))
+        {
+            let Some(value) = call.arguments.get(arg.name).filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let path = value.as_str().unwrap_or("");
+            if !crate::goalscope::path_inside(folders, path) {
+                return Err(format!("{path} is outside the folders this goal may use"));
+            }
+        }
+        Ok(())
+    }
+
+    /// `agent-step goal=<id> end`: goal `goal` ended, so its ceiling goes.
+    /// Only `goals` ends a goal.
+    fn goal_end(&mut self, caller: &agentid::Caller, goal: u64) -> Reply {
+        if caller.name().as_str() != "goals" {
+            return Reply::err(crate::goalrows::GOALS_ONLY);
+        }
+        let held = self.roster.revoke_goal(goal);
+        self.goal_ended_by_goals(goal);
+        self.host.audit(&format!(
+            "goals ended goal {goal}; its ceiling went: {held}"
+        ));
+        Reply::ok(format!("ended goal {goal}"))
+    }
+
     /// What agent `name`'s asked step `id` came to on the card, once.
     fn agent_waits(&mut self, name: &str, id: &str) -> Reply {
         let Ok(id) = id.trim_start_matches('#').parse::<u64>() else {
@@ -183,17 +365,47 @@ impl Shell {
         match at {
             Some(at) => {
                 let told = self.agents_told.remove(at);
-                match told.ran {
-                    true => Reply::ok(format!("ran #{id}: {}", told.line)),
-                    false => Reply::err(format!("not run #{id}: {}", told.line)),
+                match (told.ran, told.failed) {
+                    (true, _) => Reply::ok(format!("ran #{id}: {}", told.line)),
+                    // Allowed, then failed: the goals agent reads it as a failed
+                    // step (billed, with its entry), not as the person's no.
+                    (false, true) => {
+                        // Billed as run and failed: not "it did not run".
+                        let why = match told.line == crate::panel::FAILED {
+                            true => String::from("it failed: `show` in the terminal says why"),
+                            false => told.line,
+                        };
+                        Reply::err(format!("failed #{id}: {why}"))
+                    }
+                    // A card nobody answered in two minutes is no no: the goals
+                    // agent keeps it apart from the person's Don't.
+                    (false, false) if crate::deskask::is_lapse(&told.line) => {
+                        Reply::err(format!("lapsed #{id}: {}", told.line))
+                    }
+                    (false, false) => Reply::err(format!("not run #{id}: {}", told.line)),
                 }
             }
-            None => Reply::ok(format!("waiting #{id}")),
+            // Still on the card, or waiting for its place there.
+            None if self.agent_asked(name, id) => Reply::ok(format!("waiting #{id}")),
+            None => Reply::err(format!("unknown step #{id}")),
         }
     }
 
+    /// Whether agent `name` asked step `id` and it waits for an answer.
+    fn agent_asked(&self, name: &str, id: u64) -> bool {
+        self.agent_admissions
+            .iter()
+            .any(|(entry, admission)| *entry == id && admission.caller().name().as_str() == name)
+    }
+
     /// The card's answer to agent `agent`'s step `id`, kept for its wait.
-    pub(crate) fn agent_told(&mut self, agent: String, id: u64, ran: bool, line: String) {
+    pub(crate) fn agent_told(
+        &mut self,
+        agent: String,
+        id: u64,
+        (ran, failed): (bool, bool),
+        line: String,
+    ) {
         self.close_agent_ask(id);
         if self.agents_told.len() >= MAX_TOLD {
             self.agents_told.remove(0);
@@ -202,6 +414,7 @@ impl Shell {
             agent,
             id,
             ran,
+            failed,
             line,
         });
     }

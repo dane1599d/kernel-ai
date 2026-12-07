@@ -83,6 +83,12 @@ pub enum Request<'a> {
         seq: u64,
         entry: &'a str,
     },
+    /// A saved entry's definitions and their initializers, no statement:
+    /// `:load` (D4).
+    Load {
+        seq: u64,
+        entry: &'a str,
+    },
     /// The answer to `need <id>`.
     Resume {
         id: u64,
@@ -134,6 +140,10 @@ impl<'a> Request<'a> {
                 seq: number(seq)?,
                 entry: entry_text(entry)?,
             },
+            (["load", seq], Some(entry)) => Request::Load {
+                seq: number(seq)?,
+                entry: entry_text(entry)?,
+            },
             (["resume", id, status], Some(result)) => Request::Resume {
                 id: number(id)?,
                 ok: match *status {
@@ -172,6 +182,7 @@ impl<'a> Request<'a> {
             }
             Request::Eval { seq, entry } => format!("eval {seq}\n{entry}"),
             Request::Replay { seq, entry } => format!("replay {seq}\n{entry}"),
+            Request::Load { seq, entry } => format!("load {seq}\n{entry}"),
             Request::Resume { id, ok, result } => {
                 let status = if *ok { "ok" } else { "err" };
                 format!("resume {id} {status}\n{result}")
@@ -418,6 +429,37 @@ impl Reply {
         self.bytes.extend_from_slice(&bytes);
         self.records += 1;
         self.ended = record.terminal();
+        Ok(())
+    }
+
+    /// Adds `first` and then `second`, or neither: each as [`Reply::push_leaving`]
+    /// would add it one after the other, but without copying the reply to
+    /// find out. Nothing changes if either is refused. `first` is not a
+    /// terminal record, which `second` could not follow.
+    pub fn push_pair(
+        &mut self,
+        first: &Record,
+        second: &Record,
+        keep: usize,
+    ) -> Result<(), Refused> {
+        let records = self.records + 1 + usize::from(!second.terminal());
+        if self.ended
+            || first.terminal()
+            || records >= MAX_RECORDS
+            || !first.valid()
+            || !second.valid()
+        {
+            return Err(Refused);
+        }
+        let mut bytes = Vec::new();
+        first.write(&mut bytes);
+        second.write(&mut bytes);
+        if bytes.len().saturating_add(keep) > self.room() {
+            return Err(Refused);
+        }
+        self.bytes.extend_from_slice(&bytes);
+        self.records += 2;
+        self.ended = second.terminal();
         Ok(())
     }
 

@@ -198,9 +198,16 @@ const _: () = assert!(size_of::<RawSuper>() == 408);
 /// which every superblock before it wrote as zeros under its checksum. So an
 /// older disk reads a mark of 0 (none), and an older build reads past it.
 const OID_MARK_AT: usize = size_of::<RawSuper>();
+/// Where [`Superblock::fallbacks`] sits: after the mark, zeros before it too.
+const FALLBACKS_AT: usize = OID_MARK_AT + 8;
 
 /// The superblock's own checksum sits in its last 32 bytes, over everything before.
 const SUPER_CSUM_AT: usize = BLOCK - 32;
+
+/// The highest generation a slot may hold. A slot past it is read as damaged:
+/// a writer counts transactions and frees from the generation up, and no real
+/// disk commits 2^63 times, so a slot this high was forged to overflow them.
+pub const MAX_GENERATION: u64 = u64::MAX / 2;
 
 /// One commit's root record. Slot `generation mod 8` of both rings holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,6 +239,10 @@ pub struct Superblock {
     /// superblocks not) still skips past every id they handed out. 0 on a
     /// disk written before it.
     pub oid_mark: u64,
+    /// How many mounts have fallen back past newer commits, carried by every
+    /// commit: a change in it tells a reader of `changes` that commits it may
+    /// have seen were undone. 0 on a disk written before it.
+    pub fallbacks: u64,
 }
 
 /// Why a slot holds no superblock this build can use.
@@ -265,6 +276,7 @@ impl Superblock {
             commit_time: 0,
             label: [0; 64],
             oid_mark: 0,
+            fallbacks: 0,
         }
     }
 
@@ -296,6 +308,7 @@ impl Superblock {
         let mut block = [0; BLOCK];
         block[..size_of::<RawSuper>()].copy_from_slice(raw.as_bytes());
         block[OID_MARK_AT..OID_MARK_AT + 8].copy_from_slice(&self.oid_mark.to_le_bytes());
+        block[FALLBACKS_AT..FALLBACKS_AT + 8].copy_from_slice(&self.fallbacks.to_le_bytes());
         let csum = self.csum_kind.sum(&block[..SUPER_CSUM_AT]);
         block[SUPER_CSUM_AT..].copy_from_slice(&csum);
         block
@@ -317,6 +330,9 @@ impl Superblock {
         }
         if raw.block_size.get() != BLOCK as u32 {
             return Err(Unreadable::Newer("a block size other than 4 KiB"));
+        }
+        if raw.generation.get() > MAX_GENERATION {
+            return Err(Unreadable::Damaged);
         }
         let ptr = |raw: &RawPtr| BlockPtr::decode_at(raw.as_bytes(), 0);
         let ptrs = (
@@ -355,6 +371,11 @@ impl Superblock {
             label: raw.label,
             oid_mark: u64::from_le_bytes(
                 block[OID_MARK_AT..OID_MARK_AT + 8]
+                    .try_into()
+                    .expect("eight bytes"),
+            ),
+            fallbacks: u64::from_le_bytes(
+                block[FALLBACKS_AT..FALLBACKS_AT + 8]
                     .try_into()
                     .expect("eight bytes"),
             ),
@@ -591,6 +612,28 @@ mod tests {
             Ok((true, false))
         );
         assert!(with(|s| s.format_minor = 9).is_ok());
+    }
+
+    /// A slot forged past [`MAX_GENERATION`] reads as damaged, so a mount
+    /// takes the newest real one and never counts transactions past `u64`.
+    #[test]
+    fn a_slot_past_the_highest_generation_reads_as_damaged() {
+        let mut disk = MemDisk::new(4096);
+        let sb = Superblock::new([1; 16], 4096, 3);
+        write_rings(&mut disk, &sb).unwrap();
+        for generation in [MAX_GENERATION + 1, u64::MAX] {
+            let forged = Superblock { generation, ..sb };
+            let read = Superblock::decode(&forged.encode());
+            assert!(matches!(read, Err(Unreadable::Damaged)));
+            write_rings(&mut disk, &forged).unwrap();
+        }
+        let found = read_rings(&mut disk).unwrap();
+        assert_eq!(found.iter().map(|s| s.generation).collect::<Vec<_>>(), [3]);
+        let highest = Superblock {
+            generation: MAX_GENERATION,
+            ..sb
+        };
+        assert!(Superblock::decode(&highest.encode()).is_ok());
     }
 
     #[test]

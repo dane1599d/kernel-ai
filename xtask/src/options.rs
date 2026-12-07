@@ -43,6 +43,9 @@ pub struct Options {
     pub edit: bool,
     /// `run --gpu`: a virtio-gpu in place of the VGA card, the display P3 builds on.
     pub gpu: bool,
+    /// `run --headless`: no display window, the serial log on stdout only (the
+    /// Windows Try-it job, try-it-windows.yml).
+    pub headless: bool,
     /// `run --model-disk PATH`: a raw file attached read-only as the `kai-model` disk.
     pub model_disk: Option<PathBuf>,
     /// `run --local ID`: the catalog model `ID`, from the model store, attached the
@@ -50,8 +53,9 @@ pub struct Options {
     pub local: Option<String>,
     /// `run --store DIR`: the model store `--local` reads, as `setup --store`.
     pub store: Option<String>,
-    /// `--cpus N` and `--mem SIZE`: the VM's vCPUs and memory, for `run`, `test`
-    /// and `soak`.
+    /// `--cpus N`, `--mem SIZE`, `--cpu-model NAME`, `--no-8042` and
+    /// `--no-hpet`: the VM's vCPUs, memory, CPU model, 8042 and HPET, for
+    /// `run`, `test` and `soak`.
     pub sizing: Sizing,
     /// `icount --shift N`: each guest instruction takes 2^N virtual nanoseconds.
     pub shift: u32,
@@ -72,6 +76,12 @@ pub struct Options {
     pub fresh_data: bool,
     /// `run --cache-mib N`: the size of a fresh data disk's `kai-cache`.
     pub cache_mib: u64,
+    /// `build --out DIR`: also write what a test run boots into DIR, with a
+    /// manifest of hashes (`prebuilt.rs`), for other runners to boot.
+    pub out: Option<PathBuf>,
+    /// `test --prebuilt DIR --prebuilt-sha SHA`: boot DIR's artifacts when its
+    /// manifest hashes to SHA and matches this run; build as usual otherwise.
+    pub prebuilt: Option<(PathBuf, String)>,
 }
 
 impl Options {
@@ -85,16 +95,32 @@ impl Options {
     }
 }
 
-/// The VM's size when given on the command line; xtask's defaults otherwise.
+/// The VM's size and shape when given on the command line; xtask's defaults
+/// otherwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sizing {
-    /// vCPUs, 1 to the kernel's MAX_CPUS (8).
+    /// vCPUs, 1 to [`MAX_VM_CPUS`].
     pub cpus: Option<usize>,
     /// Guest memory in MiB; a model disk's need is a floor under it.
     pub mem_mib: Option<u64>,
+    /// `--cpu-model NAME`: QEMU's `-cpu`, `max` without it. `EPYC-Genoa` is
+    /// Zen 4, the founder's 7700X's core (G56).
+    pub cpu_model: Option<&'static str>,
+    /// `--no-8042`: q35 with `i8042=off`, so the FADT says there is none, as on
+    /// boards without a legacy keyboard controller (G56).
+    pub no_8042: bool,
+    /// `--no-hpet`: q35 with `hpet=off`, so the kernel's reference clock is
+    /// the FADT's PM timer (G57).
+    pub no_hpet: bool,
+    /// `-device amd-iommu`, first among the devices: an AMD IOMMU and its
+    /// IVRS (ADR 0007 section 5). Set by a case, not by a flag.
+    pub iommu: bool,
 }
 
-/// The kernel brings up at most this many CPUs (`kernel/src/percpu.rs` MAX_CPUS).
+/// The most vCPUs `--cpus` and the host-sized runs give a VM, kept at 8 so
+/// model runs size as before. The kernel brings up 16
+/// (`kernel/src/percpu.rs` MAX_CPUS), and a case may ask for more than this
+/// (`TestCase::cpus`).
 pub const MAX_VM_CPUS: usize = 8;
 /// Guest memory bounds for `--mem`, in MiB.
 const MIN_MEM_MIB: u64 = 256;
@@ -129,6 +155,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         model: None,
         edit: false,
         gpu: false,
+        headless: false,
         model_disk: None,
         local: None,
         store: None,
@@ -141,7 +168,10 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         data_disk: None,
         fresh_data: false,
         cache_mib: crate::blklog::CACHE_MIB,
+        out: None,
+        prebuilt: None,
     };
+    let mut prebuilt_sha = None;
     let mut rest = args[1..].iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -194,6 +224,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 options.data_disk = Some(PathBuf::from(path));
             }
             "--gpu" if task == Task::Run => options.gpu = true,
+            "--headless" if task == Task::Run => options.headless = true,
             "--model-disk" if task == Task::Run => {
                 let path = rest
                     .next()
@@ -230,6 +261,21 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                     .ok_or(format!("--cpus expects 1 to {MAX_VM_CPUS}"))?;
                 options.sizing.cpus = Some(cpus);
             }
+            "--cpu-model" if task != Task::Build && task != Task::Smoke => {
+                let name = rest
+                    .next()
+                    .filter(|name| valid_cpu_model(name))
+                    .ok_or("--cpu-model expects a QEMU CPU model such as EPYC-Genoa")?;
+                // Parsed once per run: leaked so Sizing stays Copy.
+                let name: &'static str = name.clone().leak();
+                options.sizing.cpu_model = Some(name);
+            }
+            "--no-8042" if task != Task::Build && task != Task::Smoke => {
+                options.sizing.no_8042 = true;
+            }
+            "--no-hpet" if task != Task::Build && task != Task::Smoke => {
+                options.sizing.no_hpet = true;
+            }
             "--mem" if task != Task::Build && task != Task::Smoke => {
                 let size = rest
                     .next()
@@ -257,6 +303,18 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 let text = rest.next().ok_or("--shard expects K/N, such as 1/3")?;
                 options.shard = Some(parse_shard(text)?);
             }
+            "--out" if task == Task::Build => {
+                let dir = rest.next().ok_or("--out expects a directory")?;
+                options.out = Some(PathBuf::from(dir));
+            }
+            "--prebuilt" if task == Task::Test => {
+                let dir = rest.next().ok_or("--prebuilt expects a directory")?;
+                options.prebuilt = Some((PathBuf::from(dir), String::new()));
+            }
+            "--prebuilt-sha" if task == Task::Test => {
+                let sha = rest.next().filter(|s| is_sha256(s));
+                prebuilt_sha = Some(sha.ok_or("--prebuilt-sha expects 64 hex digits")?.clone());
+            }
             "--model" => {
                 let model = rest.next().ok_or("--model expects a model name")?;
                 if model.is_empty() || model.chars().any(char::is_whitespace) {
@@ -266,6 +324,11 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
             }
             other => return Err(format!("unknown option {other}")),
         }
+    }
+    match (&mut options.prebuilt, prebuilt_sha) {
+        (Some((_, sha)), Some(given)) => *sha = given,
+        (None, None) => {}
+        _ => return Err("--prebuilt and --prebuilt-sha go together".into()),
     }
     if options.local.is_some() && options.model_disk.is_some() {
         return Err("--local and --model-disk both name the model disk; give one".into());
@@ -282,6 +345,11 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         return Err("icount boots with no network card, so --llm and --model are refused".into());
     }
     Ok(options)
+}
+
+/// A SHA-256 in lowercase hex, as `sha256_hex` writes it.
+fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// `K/N` with 1 <= K <= N.
@@ -317,6 +385,16 @@ fn parse_mem(text: &str) -> Result<u64, String> {
 }
 
 /// IPv4 address and port, for example 192.168.1.50:8080. The kernel has no DNS.
+/// A QEMU CPU model's name alone: no `,` feature list, nothing QEMU's option
+/// parser or a shell would read otherwise.
+fn valid_cpu_model(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn valid_host_port(text: &str) -> bool {
     let Some((host, port)) = text.rsplit_once(':') else {
         return false;
@@ -400,9 +478,26 @@ mod tests {
     }
 
     #[test]
+    fn build_writes_out_and_test_boots_prebuilt_with_its_sha() {
+        let build = parse_args(&args(&["build", "--spikes", "--out", "o"])).unwrap();
+        assert_eq!(build.out, Some(PathBuf::from("o")));
+        let sha = "ab".repeat(32);
+        let test = parse_args(&args(&["test", "--prebuilt", "o", "--prebuilt-sha", &sha])).unwrap();
+        assert_eq!(test.prebuilt, Some((PathBuf::from("o"), sha.clone())));
+        assert!(parse_args(&args(&["test", "--prebuilt", "o"])).is_err());
+        assert!(parse_args(&args(&["test", "--prebuilt-sha", &sha])).is_err());
+        assert!(parse_args(&args(&["test", "--prebuilt", "o", "--prebuilt-sha", "ab"])).is_err());
+        assert!(parse_args(&args(&["test", "--out", "o"])).is_err());
+        assert!(parse_args(&args(&["build", "--prebuilt", "o"])).is_err());
+    }
+
+    #[test]
     fn edit_is_for_run_only() {
         assert!(parse_args(&args(&["run", "--edit"])).unwrap().edit);
         assert!(parse_args(&args(&["test", "--edit"])).is_err());
+        assert!(parse_args(&args(&["run", "--headless"])).unwrap().headless);
+        assert!(!parse_args(&args(&["run"])).unwrap().headless);
+        assert!(parse_args(&args(&["test", "--headless"])).is_err());
     }
 
     #[test]
@@ -452,8 +547,21 @@ mod tests {
             options.sizing,
             Sizing {
                 cpus: Some(8),
-                mem_mib: Some(6144)
+                mem_mib: Some(6144),
+                ..Sizing::default()
             }
+        );
+        let shaped = parse_args(&args(&["test", "--cpu-model", "EPYC-Genoa", "--no-8042"]));
+        let shaped = shaped.unwrap().sizing;
+        assert_eq!(
+            (shaped.cpu_model, shaped.no_8042),
+            (Some("EPYC-Genoa"), true)
+        );
+        assert!(
+            parse_args(&args(&["run", "--no-hpet"]))
+                .unwrap()
+                .sizing
+                .no_hpet
         );
         let run = parse_args(&args(&["run", "--mem", "2048"])).unwrap();
         assert_eq!(run.sizing.mem_mib, Some(2048));
@@ -467,6 +575,8 @@ mod tests {
             ["--cpus", "9"],
             ["--mem", "100M"],
             ["--mem", "x"],
+            ["--cpu-model", "max,+avx512f"],
+            ["--cpu-model", ""],
         ] {
             assert!(
                 parse_args(&args(&["run", bad[0], bad[1]])).is_err(),
@@ -474,6 +584,8 @@ mod tests {
             );
         }
         assert!(parse_args(&args(&["build", "--cpus", "2"])).is_err());
+        assert!(parse_args(&args(&["build", "--no-8042"])).is_err());
+        assert!(parse_args(&args(&["run", "--cpu-model"])).is_err());
         assert!(parse_args(&args(&["run", "--mem"])).is_err());
     }
 

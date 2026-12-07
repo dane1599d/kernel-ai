@@ -32,14 +32,15 @@ const RESULT: &str = "ran 1";
 /// Whether `checked` may run apart: its calls are all run-tier rows a child can
 /// make with the handles it is given. Ask-tier rows (the stops) stay in the shell
 /// until the child can show the kernel their ONCE (task 14, part B), and so do
-/// file rows: the child holds no `Dir`, and `fs` keys an open action by the
-/// caller's process (P2 task 11). So do the window rows: `desktop` answers the
+/// file rows, every one of `agentabi::FS_ROWS` by name (`search_files` too, which
+/// needs the shell's route to `index` and its home `Dir`): the child holds no
+/// `Dir`, and `fs` keys an open action by the caller's process (P2 task 11). So do the window rows: `desktop` answers the
 /// shell alone, over the shell's route (P3 task 10).
 pub fn may_run_apart(checked: &Checked) -> bool {
     !checked.script.is_empty()
         && checked.plan.names().iter().all(|name| {
             !agentabi::CALL_ONLY.iter().any(|row| row.name == *name)
-                && !name.starts_with("fs_")
+                && !agentabi::FS_ROWS.iter().any(|row| row.name == *name)
                 && !agentabi::UI_ROWS.iter().any(|row| row.name == *name)
                 // The network reads need the shell's route to `fetch` and
                 // its network handle; the child holds neither.
@@ -72,6 +73,7 @@ pub fn serve(request: &str, host: &Rc<dyn Host>, config: &Config) -> String {
             shown: Vec::new(),
             failed: None,
             withheld: false,
+            unanswered: None,
         })
     };
     let Some((head, source)) = request.split_once('\n') else {
@@ -97,8 +99,14 @@ pub fn serve(request: &str, host: &Rc<dyn Host>, config: &Config) -> String {
 
 /// What a run says, for the shell.
 pub fn encode(ran: &Ran) -> String {
+    // A row whose app call may have run, as one more word: an older shell
+    // reading this ignores it.
+    let unanswered = ran
+        .unanswered
+        .as_deref()
+        .map_or(String::new(), |row| format!(" unanswered={}", word(row)));
     let mut out = format!(
-        "{RESULT} ok={} {} {}\n{}\n",
+        "{RESULT} ok={} {} {}{unanswered}\n{}\n",
         u8::from(ran.ok),
         ran.done.len(),
         ran.text.len(),
@@ -132,6 +140,10 @@ pub fn decode(text: &str) -> Option<Ran> {
     };
     let count: usize = words.next()?.parse().ok()?;
     let len: usize = words.next()?.parse().ok()?;
+    let unanswered = words
+        .next()
+        .and_then(|w| w.strip_prefix("unanswered="))
+        .map(String::from);
     let printed = take(&mut rest, len)?;
     let mut done = Vec::new();
     for _ in 0..count.min(64) {
@@ -159,6 +171,7 @@ pub fn decode(text: &str) -> Option<Ran> {
         shown: Vec::new(),
         failed: None,
         withheld: false,
+        unanswered,
     })
 }
 
@@ -192,6 +205,7 @@ pub fn killed(why: &str, before: Option<(u64, u64)>, host: &dyn Host) -> Ran {
         shown: Vec::new(),
         failed: Some(why.to_string()),
         withheld: false,
+        unanswered: None,
     }
 }
 

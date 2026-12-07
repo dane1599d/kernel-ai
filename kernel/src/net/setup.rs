@@ -6,17 +6,18 @@
 //! starts again.
 
 use super::{NET, resolve};
-use crate::{log, threads};
+use crate::log;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use core::net::Ipv4Addr;
 use netcore::config::{FALLBACK, FALLBACK_DNS, Mode, NetConfig, Static};
+use netcore::lease::{Kind as LeaseKind, Lease, MAX_DNS, Was as LeaseWas};
 use smoltcp::iface::{Interface, SocketHandle, SocketSet};
 use smoltcp::socket::dhcpv4::{self, Event};
 use smoltcp::time::Duration;
-use smoltcp::wire::{DhcpPacket, DhcpRepr, IpAddress, IpCidr};
+use smoltcp::wire::{DhcpPacket, DhcpRepr};
 use spin::Once;
 
 /// How often the interface is polled while it has no address.
@@ -26,7 +27,6 @@ pub const UNCONFIGURED_POLL_MS: u64 = 10;
 const IDLE_POLL_MS: u64 = 100;
 /// Each DHCP packet received is copied here for its lease time.
 const DHCP_PACKET_BUFFER: usize = 1500;
-const MAX_DNS: usize = 3;
 
 static CONFIG: Once<NetConfig> = Once::new();
 
@@ -96,38 +96,28 @@ impl Status {
     }
 }
 
-/// What a DHCP lease says.
-struct Lease {
-    address: (Ipv4Addr, u8),
-    router: Option<Ipv4Addr>,
-    dns: [Option<Ipv4Addr>; MAX_DNS],
-    server: Ipv4Addr,
-    lease_s: Option<u32>,
-}
-
-impl Lease {
-    fn from(config: &dhcpv4::Config<'_>, cap_s: Option<u32>) -> Self {
-        let mut dns = [None; MAX_DNS];
-        for (slot, server) in dns.iter_mut().zip(config.dns_servers.iter()) {
-            *slot = Some(*server);
-        }
-        let granted = config
-            .packet
-            .as_ref()
-            .and_then(|packet: &DhcpPacket<&[u8]>| DhcpRepr::parse(packet).ok())
-            .and_then(|repr| repr.lease_duration);
-        let lease_s = match (granted, cap_s) {
-            (Some(granted), Some(cap)) => Some(granted.min(cap)),
-            (granted, None) => granted,
-            (None, cap) => cap,
-        };
-        Self {
-            address: (config.address.address(), config.address.prefix_len()),
-            router: config.router,
-            dns,
-            server: config.server.address,
-            lease_s,
-        }
+/// The lease smoltcp's client reports, its time capped by `cap_s`.
+fn lease_of(config: &dhcpv4::Config<'_>, cap_s: Option<u32>) -> Lease {
+    let mut dns = [None; MAX_DNS];
+    for (slot, server) in dns.iter_mut().zip(config.dns_servers.iter()) {
+        *slot = Some(*server);
+    }
+    let granted = config
+        .packet
+        .as_ref()
+        .and_then(|packet: &DhcpPacket<&[u8]>| DhcpRepr::parse(packet).ok())
+        .and_then(|repr| repr.lease_duration);
+    let lease_s = match (granted, cap_s) {
+        (Some(granted), Some(cap)) => Some(granted.min(cap)),
+        (granted, None) => granted,
+        (None, cap) => cap,
+    };
+    Lease {
+        address: (config.address.address(), config.address.prefix_len()),
+        router: config.router,
+        dns,
+        server: config.server.address,
+        lease_s,
     }
 }
 
@@ -220,7 +210,7 @@ impl Setup {
             let cap = config().dhcp_max_lease_s;
             let news = match sockets.get_mut::<dhcpv4::Socket>(handle).poll() {
                 None => None,
-                Some(Event::Configured(config)) => Some(Some(Lease::from(&config, cap))),
+                Some(Event::Configured(config)) => Some(Some(lease_of(&config, cap))),
                 Some(Event::Deconfigured) => Some(None),
             };
             match news {
@@ -253,6 +243,20 @@ impl Setup {
 
     fn take_lease(&mut self, iface: &mut Interface, lease: Lease, now_ns: u64) {
         let was = self.status.source;
+        let held = match was {
+            Source::Fallback => LeaseWas::Fallback,
+            Source::Dhcp {
+                server, lease_s, ..
+            } => LeaseWas::Lease(Lease {
+                server,
+                lease_s,
+                address: self.status.address.unwrap_or((Ipv4Addr::UNSPECIFIED, 0)),
+                router: self.status.gateway,
+                dns: self.status.dns,
+            }),
+            _ => LeaseWas::Else,
+        };
+        let kind = LeaseKind::of(held, &lease);
         let setting = Static {
             address: lease.address.0,
             prefix: lease.address.1,
@@ -268,7 +272,9 @@ impl Setup {
             return;
         }
         self.fallback_at_ns = None;
-        self.status.leases += 1;
+        if kind.counts() {
+            self.status.leases += 1;
+        }
         let lease_text = lease
             .lease_s
             .map_or_else(|| String::from("endless"), |s| netcore::duration(s.into()));
@@ -279,11 +285,7 @@ impl Setup {
             setting.prefix,
             via(setting.gateway),
             lease.server,
-            match was {
-                Source::Fallback => "; leaving the fallback",
-                Source::Dhcp { .. } => "; the lease changed",
-                _ => "",
-            }
+            kind.note()
         );
     }
 
@@ -310,20 +312,10 @@ impl Setup {
         dns: [Option<Ipv4Addr>; MAX_DNS],
         source: Source,
     ) -> Result<(), &'static str> {
-        let cidr = IpCidr::new(IpAddress::Ipv4(setting.address), setting.prefix);
-        let mut pushed = Ok(());
-        iface.update_ip_addrs(|addresses| {
-            addresses.clear();
-            pushed = addresses.push(cidr).map_err(|_| "net: address table full");
-        });
-        pushed?;
-        iface.routes_mut().remove_default_ipv4_route();
-        if let Some(gateway) = setting.gateway {
-            iface
-                .routes_mut()
-                .add_default_ipv4_route(gateway)
-                .map_err(|_| "net: route table full")?;
-        }
+        // A renewal that brings the same address must not touch it: that would
+        // empty the ARP cache while smoltcp still holds off asking again (see
+        // `netcore::address`).
+        netcore::address::put(iface, setting)?;
         if self.status.address != Some((setting.address, setting.prefix)) || self.status.dns != dns
         {
             resolve::forget();
@@ -345,6 +337,7 @@ fn via(gateway: Option<Ipv4Addr>) -> String {
 /// and ARP is answered when nobody is exchanging data.
 pub fn run(_: usize) {
     loop {
+        super::wake::net_thread_polling();
         let gap = {
             let mut guard = NET.lock();
             let Some(net) = guard.as_mut() else {
@@ -353,6 +346,7 @@ pub fn run(_: usize) {
             net.poll();
             net.setup.poll_gap_ms()
         };
-        threads::sleep_ms(gap);
+        super::wake::net_thread_polled();
+        super::wake::net_thread_sleep(gap);
     }
 }

@@ -63,7 +63,7 @@ const READ_ROWS: &str =
 const COUNT_NOTES: &str = "kai-call 1\nfunc app:notes/actions@1.0.0#count\nargs {}\n";
 
 /// The lines the walk types, which the mock model answers
-/// (`xtask/src/mock_llm.rs`), and what their answers show.
+/// (`xtask/src/mock_llm/`), and what their answers show.
 const CPUS_LINE: &str = "show me the cpus please";
 const ABILITIES_LINE: &str = "what can you do with the cpus";
 const CLARIFY_LINE: &str = "do more with the cpus";
@@ -405,7 +405,10 @@ fn desk() -> Result<deskgeom::Points, &'static str> {
 /// The desk's points at `surface`'s size.
 fn points_of(surface: &display::Surface) -> Result<deskgeom::Points, &'static str> {
     let px = |n: usize| i32::try_from(n).map_err(|_| "founder-walk: the screen is too big");
-    Ok(deskgeom::points(px(surface.width)?, px(surface.height)?))
+    // `desktop` lays out on the screen's logical size, as it scales it.
+    let (width_mm, _) = display::size_mm();
+    let (w, h) = deskgeom::scale::logical_size(px(surface.width)?, px(surface.height)?, width_mm);
+    Ok(deskgeom::points(w, h))
 }
 
 /// A click at `at`: the pointer pinned to deskgeom's corner, wherever it was,

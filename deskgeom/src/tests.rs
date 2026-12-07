@@ -289,6 +289,40 @@ fn start_is_where_the_adr_puts_it() {
     }
 }
 
+/// On a desk too short for Start's full height, only the rows that fit above
+/// its footer (Recent) and inside it (search, All apps) count.
+#[test]
+fn start_rows_that_do_not_fit_are_not_counted() {
+    for (w, h) in [(1280, 720), (800, 600), (1920, 1080)] {
+        let a = start::start(w, h);
+        let p = start::parts(a);
+        let (recent, search, all) = (
+            start::recent_rows(a),
+            start::search_rows(a),
+            start::all_rows(a),
+        );
+        assert!(recent <= start::RECENT_ROWS && recent > 0, "{h}");
+        for i in 0..recent {
+            assert!(start::recent_row(a, i).bottom() <= p.footer.y, "{h} {i}");
+        }
+        for i in 0..search {
+            assert!(inside(a, start::search_row(a, i)), "{h} {i}");
+        }
+        for i in 0..all {
+            assert!(inside(a, start::all_row(a, i)), "{h} {i}");
+        }
+        // One more would not fit.
+        if recent < start::RECENT_ROWS {
+            assert!(start::recent_row(a, recent).bottom() > p.footer.y);
+        }
+    }
+    // A full-height Start has them all.
+    let a = start::start(1920, 1080);
+    assert_eq!(start::recent_rows(a), start::RECENT_ROWS);
+    assert_eq!(start::search_rows(a), start::SEARCH_ROWS);
+    assert_eq!(start::all_rows(a), start::ALL_ROWS);
+}
+
 /// A tooltip's box sits 8 above the taskbar and on the screen, even over
 /// the first and last items.
 #[test]
@@ -304,4 +338,17 @@ fn a_tooltip_stays_on_the_screen() {
             assert_eq!(tip.bottom(), h - TASKBAR - 8);
         }
     }
+}
+
+/// The logical size a desk lays out on: the screen's over its scale, by the
+/// width alone when no size is known.
+#[test]
+fn the_logical_size_is_the_screens_over_its_scale() {
+    use crate::scale::logical_size;
+    assert_eq!(logical_size(1280, 800, 0), (1280, 800));
+    assert_eq!(logical_size(1024, 768, 0), (1024, 768));
+    assert_eq!(logical_size(1920, 1080, 0), (1920, 1080));
+    assert_eq!(logical_size(2560, 1440, 0), (2048, 1152));
+    assert_eq!(logical_size(3840, 2160, 0), (1920, 1080));
+    assert_eq!(logical_size(0, 0, 0), (1, 1));
 }

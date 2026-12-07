@@ -133,8 +133,8 @@ impl ModelPartial {
     /// The last error, with what `kaifs` said.
     fn why(&self, error: &DownloadError) -> String {
         match &self.0.why {
-            Some(why) => format!("{error:?}: {why}"),
-            None => format!("{error:?}"),
+            Some(why) => format!("{}: {why}", error.plain()),
+            None => error.plain(),
         }
     }
 }
@@ -172,7 +172,8 @@ pub struct Done {
     pub line: String,
 }
 
-/// `models download <id>`: the job planned against `machine`, its chunk list
+/// `models download <id>`: the job planned against `machine` (`embedder`: from
+/// the role's embedders, which land in the store's `embedder/` folder), its chunk list
 /// fetched and held to the role, and the run started from what `.partial/`
 /// holds. The list's target is the role's, from `lists` (`checked.chunks`).
 pub fn start(
@@ -182,8 +183,13 @@ pub fn start(
     machine: &Machine<'_>,
     id: &str,
     base: &str,
+    embedder: bool,
 ) -> Result<Running, String> {
-    let job = fetch::plan(signed, machine, id).map_err(|why| why.why())?;
+    let planned = match embedder {
+        true => fetch::plan_embedder(signed, machine, id),
+        false => fetch::plan(signed, machine, id),
+    };
+    let job = planned.map_err(|why| why.why())?;
     let (_, target) = lists_signed
         .iter()
         .find(|(sha, _)| *sha == job.sha256)
@@ -282,6 +288,11 @@ fn fetch_list(
 impl Running {
     pub fn id(&self) -> &str {
         &self.job.id
+    }
+
+    /// The model it fetches.
+    pub fn sha256(&self) -> Sha256 {
+        self.job.sha256
     }
 
     /// `ok downloading <bytes> <of>`, then `ok storing <bytes> <of>`.
@@ -409,10 +420,11 @@ impl Running {
             other => Err(format!("the store: {other:?}")),
         };
         done(Request::Begin { action: 0 })?;
-        let begin = Request::SealedBegin {
-            name: format!("{}.gguf", hex(&self.job.sha256)),
-            len: length,
+        let name = match self.job.embedder {
+            true => fetch::embedder_name(&self.job.sha256),
+            false => format!("{}.gguf", hex(&self.job.sha256)),
         };
+        let begin = Request::SealedBegin { name, len: length };
         if let Err(why) = done(begin) {
             let _ = folders::ask(store, &Request::Abort);
             return Err(why);
@@ -504,6 +516,17 @@ impl Running {
             self.report.fetched,
             self.report.kept
         )
+    }
+
+    /// Stops the run for good, the undo of its `model_fetch`: an open copy's
+    /// action is aborted, and what `.partial/` holds goes too, while its
+    /// handle is still open; only then is the handle closed, once.
+    pub fn cancel(&mut self, store: Handle) {
+        if matches!(self.phase, Phase::Copying(_)) {
+            let _ = folders::ask(store, &Request::Abort);
+        }
+        self.remove_partial();
+        self.partial.close();
     }
 
     /// Drops the run: an open copy's action is aborted; what `.partial/`

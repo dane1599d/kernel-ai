@@ -9,9 +9,10 @@
 //!    restores it;
 //! 3. a click on the Kai button opens Start (its sheet lists the apps), a
 //!    second closes it;
-//! 4. a click on the Kai chip opens the pane; with it open, Notes maximized
-//!    stops 12 px left of it, and a second click on the chip closes the pane
-//!    and the window fits the whole work area again.
+//! 4. a click on the Kai chip opens the pane; with it open, Notes' maximize
+//!    control moves its window to the work area's corner (its window service
+//!    takes no configure, so the frame keeps its size), and a second click on
+//!    the chip closes the pane.
 //!
 //! The taskbar's items are the Kai button and the pins of the image's five
 //! apps, terminal, files, notes, monitor and settings: Notes is item 3 of 6.

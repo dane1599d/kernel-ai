@@ -122,6 +122,7 @@ fn signed(r: &Release7) -> impl FnMut() -> Result<(TargetFile, TargetFile), Refu
     move || Ok(pair.clone())
 }
 
+mod blocks;
 mod recheck;
 mod stage;
 
@@ -151,7 +152,8 @@ fn a_release_is_planned_into_the_other_slot_with_its_files_under_the_tag() {
 
 #[test]
 fn a_boot_in_b_writes_a_and_a_boot_in_r_writes_the_slot_it_names() {
-    let record = record(SEQ - 1);
+    let mut record = record(SEQ - 1);
+    record.slots[Slot::B as usize].successful = true;
     let mut m = machine(&record);
     m.running = Slot::B;
     assert_eq!(m.slot(), Ok(Slot::A));
@@ -161,6 +163,21 @@ fn a_boot_in_b_writes_a_and_a_boot_in_r_writes_the_slot_it_names() {
     assert!(matches!(m.slot(), Err(Refused::Slot(_))));
     m.into = Some(Slot::B);
     assert_eq!(m.slot(), Ok(Slot::B));
+}
+
+/// A trial never stages over the committed slot it would fall back to; with
+/// neither committed (a fresh install), it may.
+#[test]
+fn a_trial_slot_never_stages_over_the_committed_one() {
+    let record = record(SEQ - 1);
+    let mut m = machine(&record);
+    m.running = Slot::B;
+    assert!(matches!(m.slot(), Err(Refused::Slot(_))));
+    let fresh = Record::default();
+    let mut m = machine(&fresh);
+    assert_eq!(m.slot(), Ok(Slot::B));
+    m.running = Slot::B;
+    assert_eq!(m.slot(), Ok(Slot::A));
 }
 
 #[test]
@@ -270,6 +287,18 @@ fn an_image_longer_than_the_slot_or_already_staged_is_refused() {
             room: bytes.len() as u64 - 1
         })
     );
+    // The last write is padded to a whole 4 KiB block, which must fit too.
+    m.room = bytes.len() as u64;
+    let refused = plan::plan(&target, &list, &m, &hosts()).unwrap_err();
+    assert!(matches!(refused, Refused::Room { .. }));
+    // Refused by its pad alone: the words say so.
+    assert!(
+        refused.why().contains("in whole 4 KiB blocks"),
+        "{}",
+        refused.why()
+    );
+    m.room = crate::blocks::padded(bytes.len() as u64).unwrap();
+    assert!(plan::plan(&target, &list, &m, &hosts()).is_ok());
     // The idle slot holds release 7 as a trial: staged already.
     let mut staged = record;
     staged.slots[Slot::B as usize] = SlotState {

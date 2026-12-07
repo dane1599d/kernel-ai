@@ -66,6 +66,68 @@ fn an_apps_row_runs_as_a_kai_call_and_undo_puts_its_state_back() {
     assert_eq!(host.app_requests.borrow()[1].1, "kai-undo 1\nid 4\n");
 }
 
+/// H8-16: the app restarted since, so its id is refused. The undo is not
+/// done, the entry stands, and trying it again is not offered.
+#[test]
+fn an_undo_the_app_refused_as_from_before_its_restart_is_not_done() {
+    let add = r#"{"name":"notes_add","arguments":{"text":"buy milk"}}"#;
+    let (host, mut shell) = with_notes(vec![call(add)]);
+    let why = format!("no undo 65537: {}", livecore::RESTARTED);
+    host.app_replies.borrow_mut().extend([
+        String::from("kai-reply 1\nresult ok(1)\nundo 65537\n"),
+        format!("kai-reply 1\nrefused {why}\n"),
+    ]);
+    assert!(shell.eval("add a note saying buy milk").ok);
+    let id = shell.log.last_id();
+    let reply = shell.eval("undo");
+    assert_eq!(reply, Reply::err(format!("notes: {why}")));
+    assert_eq!(shell.log.get(id).unwrap().state, crate::actlog::State::Done);
+}
+
+#[test]
+fn an_app_call_taken_and_not_answered_is_an_unknown_outcome_not_nothing() {
+    // Audit K #19: the app took the call and did not answer in time. It may
+    // have added the note, so the person, the log and the model are told the
+    // outcome is not known; "Nothing changed" would invite the same call again.
+    let add = r#"{"name":"notes_add","arguments":{"text":"buy milk"}}"#;
+    let (host, mut shell) = with_notes(vec![call(add)]);
+    host.app_errors.borrow_mut().push_back(String::from(
+        "unanswered notes took the call and did not answer; it may have run",
+    ));
+    let reply = shell.eval("add a note saying buy milk");
+    assert!(!reply.ok, "{reply:?}");
+    assert!(
+        reply
+            .text
+            .contains("Outcome unknown: notes_add may have run"),
+        "{reply:?}"
+    );
+    assert!(!reply.text.contains("Nothing changed"), "{reply:?}");
+    // Sent once: an unanswered call is never sent again.
+    assert_eq!(host.app_requests.borrow().len(), 1);
+    let entry = shell.log.get(shell.log.last_id()).expect("an entry");
+    assert_eq!(entry.state, crate::actlog::State::Unknown);
+    assert!(entry.outcome.contains("may have run"), "{}", entry.outcome);
+}
+
+#[test]
+fn a_row_inside_try_is_never_bound_so_a_caught_call_is_never_sent() {
+    // #1164's second review: a `try` around an app row must not hide a call
+    // that may have run, or send it again. Today the row is not bound inside a
+    // `try` at all (the plan does not count such a site), so nothing leaves
+    // and the run says nothing was done. Were that to change, the run's
+    // `unanswered` makes it an unknown outcome whatever `ok` says, and no
+    // later app call in the run is sent (script/apps.rs, actions.rs).
+    let script = r#"{"name":"script","arguments":{"code":"try { notes_add(\"buy milk\"); } catch {}\nprint(\"carried on\");"}}"#;
+    let (host, mut shell) = with_notes(vec![call(script)]);
+    host.app_errors.borrow_mut().push_back(String::from(
+        "unanswered notes took the call and did not answer; it may have run",
+    ));
+    let reply = shell.eval("? add a note saying buy milk");
+    assert_eq!(host.app_requests.borrow().len(), 0, "{reply:?}");
+    assert!(!reply.text.contains("Done"), "{reply:?}");
+}
+
 /// Notes' four that list and change notes, as its WIT declares them.
 const MANAGE: &str = "version 2
 kai-actions 1
@@ -604,4 +666,25 @@ fn the_same_rows_under_another_label_load_once() {
     let relabelled = NOTES.replacen("version 2", "version 1.0.0", 1);
     rows.load("notes", &relabelled).unwrap();
     assert_eq!(rows.apps().count(), 1);
+}
+
+/// An app's rows take any value (`Dynamic`) and refuse a wrong one themselves:
+/// inside a `try`, that refusal is one the script's `catch` may mean to catch.
+#[test]
+fn an_apps_row_refusing_inside_try_passes_the_check() {
+    let host = FakeHost::new();
+    host.apps.borrow_mut().rows.load("notes", NOTES).unwrap();
+    let row = host.apps.borrow().rows.find("notes_add").unwrap().row;
+    let dyn_host: Rc<dyn Host> = host;
+    let script = "try { notes_add(5); } catch (e) { print(e); }";
+    crate::script::check_against(
+        &llmproto::script::Answer {
+            summary: String::from("Adds a note."),
+            script: String::from(script),
+        },
+        &dyn_host,
+        &DEFAULT_CONFIG,
+        core::slice::from_ref(row),
+    )
+    .unwrap_or_else(|e| panic!("{e}: {script}"));
 }

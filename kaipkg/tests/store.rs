@@ -194,6 +194,52 @@ fn a_remove_keeps_what_others_need_and_fetches_nothing() {
     w.check();
 }
 
+/// H3-13: an install from an index that lists none of what is installed, as
+/// `local`'s lists only its own builds, keeps the installed packages'
+/// dependencies, read from their stored headers, and the store still checks.
+#[test]
+fn an_install_from_another_index_keeps_what_the_installed_packages_need() {
+    let mut w = World::new();
+    assert_eq!(w.install("notes"), Ok(2));
+    let (all, mut repo) = spoiled("camera", Tamper::None);
+    let only_camera: Vec<_> = all.into_iter().filter(|e| e.name == "camera").collect();
+    let store = w.store;
+    let want = [Want {
+        name: "camera",
+        range: None,
+    }];
+    let made = store.install(&mut w.cx(), &mut repo, &only_camera, OS, &want, false);
+    assert_eq!(made, Ok(3));
+    let mut names = w.names();
+    names.sort();
+    let want = [
+        ("camera", true),
+        ("notes", true),
+        ("spell-en", false),
+        ("ui-kit", false),
+    ];
+    assert_eq!(names, want.map(|(n, e)| (n.to_string(), e)));
+    w.check();
+}
+
+/// H3-13: a remove with such an index keeps what the rest still need.
+#[test]
+fn a_remove_with_another_index_keeps_what_the_rest_need() {
+    let mut w = World::new();
+    w.install("notes").unwrap();
+    w.install("camera").unwrap();
+    let only_camera: Vec<_> = index().into_iter().filter(|e| e.name == "camera").collect();
+    let store = w.store;
+    store
+        .remove(&mut w.cx(), &only_camera, OS, &[], "camera")
+        .unwrap();
+    let mut names = w.names();
+    names.sort();
+    let want = [("notes", true), ("spell-en", false), ("ui-kit", false)];
+    assert_eq!(names, want.map(|(n, e)| (n.to_string(), e)));
+    w.check();
+}
+
 #[test]
 fn a_pinned_app_is_not_removed_but_its_install_still_undoes() {
     let mut w = World::new();
@@ -226,6 +272,28 @@ fn tampered_downloads_are_refused_and_never_visible() {
     assert_eq!(s.store.current, 1);
     assert!(s.store.objects.is_empty());
     assert!(w.vol.list(store::PARTIAL).unwrap().is_empty());
+}
+
+/// An object already stored is checked against the entry that names it too: an
+/// entry for 9.9.9 carrying the 1.0.0 object's hash would record the wrong
+/// version in the generation.
+#[test]
+fn an_entry_that_names_a_stored_object_by_another_version_is_refused() {
+    let mut w = World::new();
+    w.install("camera").unwrap();
+    let (mut index, mut repo) = spoiled("camera", Tamper::None);
+    let entry = index.iter_mut().find(|e| e.name == "camera").unwrap();
+    entry.version = kaipkg::version::Version::new(9, 9, 9);
+    let store = w.store;
+    let want = [Want {
+        name: "camera",
+        range: Some(Range::parse(">=9.9.9").unwrap()),
+    }];
+    let result = store.install(&mut w.cx(), &mut repo, &index, OS, &want, false);
+    assert_eq!(refused(result), Refused::HeaderDiffers("camera".into()));
+    assert_eq!(repo.fetched, 0, "nothing was fetched: the object was there");
+    let names = w.names();
+    assert!(names.iter().any(|(n, _)| n == "camera"));
 }
 
 #[test]

@@ -162,13 +162,29 @@ impl Gpu {
         if !transport.get_status().contains(DeviceStatus::FEATURES_OK) {
             return Err("virtio-gpu: the device refused the features");
         }
+        // Requests and answers are in `commands`, used in place, so none is
+        // bounced today; the slots keep `share` safe if one ever is (P6 G66).
+        crate::virtio::hal::add_slots(2 * mm::bounce::queue_slots(QUEUE_SIZE as u64, 2, false))
+            .map_err(|_| "virtio-gpu: no bounce slots for its queues")?
+            .keep();
         let queue = |transport: &mut SplitTransport, index| {
             VirtQueue::new(transport, index, false, false)
                 .map_err(|_| "virtio-gpu: cannot set up a queue")
         };
-        let control = queue(&mut transport, CONTROL_QUEUE)?;
-        let cursor_queue = queue(&mut transport, CURSOR_QUEUE)?;
+        // Allocated before the queues: the device is never given it unless
+        // both are set up, and a queue set up is freed only once the transport
+        // has reset the device (it drops first below; a parameter drops after
+        // the locals).
         let commands = Frames::new(PAGE_SIZE)?;
+        let control = queue(&mut transport, CONTROL_QUEUE)?;
+        let cursor_queue = match queue(&mut transport, CURSOR_QUEUE) {
+            Ok(queue) => queue,
+            Err(error) => {
+                drop(transport);
+                drop(control);
+                return Err(error);
+            }
+        };
         transport.finish_init();
         Ok(Self {
             transport,

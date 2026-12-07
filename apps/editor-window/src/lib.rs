@@ -37,7 +37,7 @@ use alloc::vec::Vec;
 use comp_editor_ui as ui;
 use comp_ui_bind::{Shown, Sink};
 use compsdk::{Component, ImportError};
-use editcore::screen::{Input, Key, Screen};
+use editcore::screen::{Input, Key, Request, Screen};
 use files::{Files, Kept};
 use minicbor::{Decode, Encode};
 use uikit::widget::{UiError, UiEvent};
@@ -184,25 +184,41 @@ impl EditorWindow {
         self.present(host)
     }
 
-    /// The edit service's answer to `ticket`, or why there is none.
-    pub fn on_reply(
+    /// The OS's answer to the file request `ticket`, or why there is none. The
+    /// host numbers these apart from the edit service's, so they are told apart
+    /// by the call, never by the number.
+    pub fn on_file_reply(
         &mut self,
         host: &mut dyn Host,
         ticket: u32,
         outcome: Result<Vec<u8>, String>,
     ) -> Result<(), UiError> {
-        if self.files.owns(ticket) {
-            self.files
-                .reply(&mut self.screen, self.grid, host.now_ms(), outcome);
-            // Saved, so closed as asked; not saved, the window stays and says why.
-            if self.closing == Closing::Saving {
-                self.closing = Closing::No;
-                if !self.files.unsaved(&self.screen) {
-                    return self.close_window(host);
-                }
-            }
-            return self.settle(host);
+        if !self.files.owns(ticket) {
+            return Ok(());
         }
+        self.files
+            .reply(&mut self.screen, self.grid, host.now_ms(), outcome);
+        // A new screen has no requests out: the old ones' answers are not its.
+        if self.files.take_replaced() {
+            self.tickets.clear();
+        }
+        // Saved, so closed as asked; not saved, the window stays and says why.
+        if self.closing == Closing::Saving {
+            self.closing = Closing::No;
+            if !self.files.unsaved(&self.screen) {
+                return self.close_window(host);
+            }
+        }
+        self.settle(host)
+    }
+
+    /// The edit service's answer to `ticket`, or why there is none.
+    pub fn on_edit_reply(
+        &mut self,
+        host: &mut dyn Host,
+        ticket: u32,
+        outcome: Result<Vec<u8>, String>,
+    ) -> Result<(), UiError> {
         let Some(at) = self.tickets.iter().position(|(t, _)| *t == ticket) else {
             return Ok(());
         };
@@ -328,6 +344,7 @@ impl EditorWindow {
                 "The editor holds edits that are not saved or built; save or reset them first.",
             ));
         }
+        // A read still out would put its file over this source when it came.
         self.files.close(&mut self.screen, self.grid);
         self.screen.open(component, None, Some((path, line)));
         self.settle(host)
@@ -392,8 +409,9 @@ impl EditorWindow {
         self.closing = Closing::Saving;
         // Ctrl-S as typed: the screen lets go of the line it holds first.
         let asked = self.typed_key(host, "s", "", keys::CTRL);
-        if !self.files.busy() {
-            // The save was refused and the status says why: the window stays.
+        if !self.files.saving() {
+            // The save was refused (a file read or build still out counts) and
+            // the status says why: the window stays.
             self.closing = Closing::No;
             return asked.and(self.settle(host));
         }
@@ -403,6 +421,11 @@ impl EditorWindow {
     /// Discard: the changes go with the window, and a window opened again is an
     /// editor with no file open.
     fn discard_and_close(&mut self, host: &mut dyn Host) -> Result<(), UiError> {
+        // A component's source is edited in the edit service, which keeps what
+        // was typed until it is told to let go.
+        if !self.files.can_save() && self.files.unsaved(&self.screen) {
+            host.send(&Request::Cmd(String::from("reset")).encode());
+        }
         self.files = Files::default();
         self.tickets.clear();
         self.screen = Screen::new(self.grid.0, self.grid.1);
@@ -481,13 +504,24 @@ impl EditorWindow {
             self.screen
                 .note(format!("{path} was not opened again: {why}"), true);
         }
+        // The text kept may have been put on a new screen, with no request out.
+        if self.files.take_replaced() {
+            self.tickets.clear();
+        }
     }
 
     /// `editor_status`: the file and line, the edits made and how the last build
     /// went, from the screen alone (it asks nobody).
     pub fn status(&mut self, host: &mut dyn Host) -> String {
-        // A status poll for a running build is on the way after this call.
-        let _ = self.settle(host);
+        // A status poll for a running build is on the way after this call. A
+        // window the person closed stays closed: only a window shown is drawn.
+        if self.shown.id().is_some() {
+            let _ = self.settle(host);
+        } else {
+            self.resume(host);
+            self.screen.tick(host.now_ms());
+            self.pump(host);
+        }
         let view = self.screen.view();
         let (line, col) = self.screen.position();
         format!(

@@ -16,6 +16,11 @@ use rustls::unbuffered::{
 /// TLS's largest records (2^14 bytes of plaintext and 256 of overhead).
 pub const MAX_INCOMING: usize = 64 * 1024;
 
+/// A transport's word for the kernel refusing a send or a receive on a
+/// counted `NetDest`'s stream, its day's bytes spent: the fetch is refused by
+/// its host's name, not a broken connection (r268).
+pub const REFUSED: &str = "the network refused it";
+
 /// Why a connection stopped.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TlsError {
@@ -28,7 +33,16 @@ pub enum TlsError {
     Truncated,
     /// The peer sent more than [`MAX_INCOMING`] without a whole record.
     TooLarge,
+    /// The peer sent [`MAX_EMPTY_BYTES`] of records carrying no data to one
+    /// read: empty or padding-only records, which TLS allows any number of.
+    Stalled,
 }
+
+/// Record bytes one [`Session::read`] takes in with no plaintext before it
+/// gives up ([`TlsError::Stalled`]): otherwise a server streaming empty
+/// records would hold the read, and its caller's deadline, for as long as it
+/// kept sending (audit K #16). A whole record of data is at most 16 KiB.
+pub const MAX_EMPTY_BYTES: usize = 256 * 1024;
 
 impl From<rustls::Error> for TlsError {
     fn from(error: rustls::Error) -> Self {
@@ -322,6 +336,8 @@ pub struct Session<C, T> {
     tls: Tls<C>,
     io: T,
     buf: Vec<u8>,
+    /// [`MAX_EMPTY_BYTES`], unless a test set a smaller one.
+    empty_limit: usize,
 }
 
 /// What a session reads from the transport at a time.
@@ -339,11 +355,30 @@ impl<C: Side, T: Transport> Session<C, T> {
             tls: Tls::new(conn),
             io,
             buf: alloc::vec![0u8; RECV_CHUNK],
+            empty_limit: MAX_EMPTY_BYTES,
         }
     }
 
     pub fn tls(&self) -> &Tls<C> {
         &self.tls
+    }
+
+    /// Whether decrypted bytes wait that no read has taken, once what the
+    /// transport already gave is decrypted. It never waits on the transport,
+    /// so bytes still in it are not seen. A failure counts as bytes waiting.
+    pub fn unread(&mut self) -> bool {
+        if self.tls.plain().is_empty() && self.advance(None).is_err() {
+            return true;
+        }
+        !self.tls.plain().is_empty()
+    }
+
+    /// Gives up a read after `bytes` taken in with no plaintext, in place of
+    /// [`MAX_EMPTY_BYTES`]: for a test, which cannot make rustls send empty
+    /// records, to reach the limit with a real record fed a little at a time.
+    pub fn with_empty_limit(mut self, bytes: usize) -> Self {
+        self.empty_limit = bytes;
+        self
     }
 
     /// Runs the handshake to its end.
@@ -352,7 +387,9 @@ impl<C: Side, T: Transport> Session<C, T> {
             let progress = self.advance(None)?;
             match progress {
                 Progress::Ready | Progress::Wrote => return Ok(()),
-                Progress::NeedInput => self.fill()?,
+                Progress::NeedInput => {
+                    self.fill()?;
+                }
                 Progress::Closed => return Err(TlsError::Truncated),
             }
         }
@@ -365,7 +402,9 @@ impl<C: Side, T: Transport> Session<C, T> {
             match progress {
                 Progress::Wrote => return Ok(()),
                 Progress::Ready => {}
-                Progress::NeedInput => self.fill()?,
+                Progress::NeedInput => {
+                    self.fill()?;
+                }
                 Progress::Closed => return Err(TlsError::Truncated),
             }
         }
@@ -374,6 +413,7 @@ impl<C: Side, T: Transport> Session<C, T> {
     /// Reads decrypted data into `out`: how much, or 0 once the peer closed
     /// with a close_notify.
     pub fn read(&mut self, out: &mut [u8]) -> Result<usize, TlsError> {
+        let mut empty = 0usize;
         loop {
             let ready = self.tls.plain();
             if !ready.is_empty() {
@@ -388,7 +428,10 @@ impl<C: Side, T: Transport> Session<C, T> {
                 Progress::Closed => {}
                 Progress::Ready | Progress::Wrote | Progress::NeedInput => {
                     if self.tls.plain().is_empty() {
-                        self.fill()?;
+                        if empty >= self.empty_limit {
+                            return Err(TlsError::Stalled);
+                        }
+                        empty += self.fill()?;
                     }
                 }
             }
@@ -419,7 +462,8 @@ impl<C: Side, T: Transport> Session<C, T> {
         Ok(())
     }
 
-    fn fill(&mut self) -> Result<(), TlsError> {
+    /// Takes in what the transport has: how many bytes.
+    fn fill(&mut self) -> Result<usize, TlsError> {
         let room = self.tls.room().min(self.buf.len());
         if room == 0 {
             return Err(TlsError::TooLarge);
@@ -432,6 +476,6 @@ impl<C: Side, T: Transport> Session<C, T> {
             return Err(TlsError::Truncated);
         }
         self.tls.feed(&self.buf[..n]);
-        Ok(())
+        Ok(n)
     }
 }

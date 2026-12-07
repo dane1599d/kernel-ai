@@ -8,11 +8,29 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::fmt::Write;
 use kabi::policy;
+
+mod word;
+pub use word::{inverse_word, parse_inverse};
 
 /// How long to wait before trying a refused switch once more: the kernel takes a
 /// policy switch at most every 100 ms.
 const BUSY_RETRY_MS: u64 = 100;
+
+/// How a memory row's change is put back. The `memory` volume's trash holds
+/// what a forget or an edit put aside, for 10 minutes; then it is dropped
+/// for good (`Shell::sweep_memories`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryUndo {
+    /// Trash it: the undo of `memory_remember`.
+    Forget,
+    /// Bring trashed item `trash` back: a forget's undo.
+    Restore(u64),
+    /// Trash the memory's file and bring trashed item `trash`, its file
+    /// before an edit, back.
+    Edit(u64),
+}
 
 /// How to put one change back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +75,20 @@ pub enum Inverse {
     /// Keep app `app` running (`on`) or let it nap again, as it was before a
     /// Settings toggle. The shell's list does it (`Shell::revert_keep`).
     Keep { app: Name, on: bool },
+    /// Turn Kai's memory proposals on or off again, as they were before a
+    /// Settings toggle (`Shell::revert_memory_proposals`).
+    MemoryProposals { on: bool },
+    /// Pause goal `id` again (`paused`) or resume it, as it was before a
+    /// `goal_resume` or `goal_pause` (G2). The shell queues it for `goals`
+    /// (`Shell::revert_goal`).
+    Goal { id: u64, paused: bool },
+    /// Put memory `id` back as it was before a memory row (M2): `how` says
+    /// how. The shell's memory store does it (`Shell::revert_memory`).
+    Memory { id: u64, how: MemoryUndo },
+    /// Set agent `agent`'s tokens a day back to `tokens` (`None`: no quota),
+    /// as before an `agent_quota_set` (F5). llm holds it
+    /// (`Shell::revert_quota`).
+    Quota { agent: Name, tokens: Option<u32> },
     /// Put app `app`'s state back from before its call kept as `id` (ADR 0003
     /// §4's checkpoint undo, `kai-undo 1`): the app runs its own inverse.
     App { app: Name, id: u64 },
@@ -83,6 +115,24 @@ pub enum Inverse {
         back: Option<[u8; 32]>,
         from: [u8; 32],
     },
+    /// Remove model blob `sha` from the store, which `model_fetch` brought in,
+    /// or stop its download and drop the part downloaded. `updated` refuses
+    /// while that blob runs or is on trial. Its redo is none: fetching again
+    /// brings gigabytes, so it is a fresh `model_fetch`, which asks
+    /// (`Shell::revert_entry`).
+    Fetched { sha: [u8; 32] },
+    /// Put back packaged agent `name`'s install (`removed` false: retire its
+    /// `badge`) or its remove (`removed` true: package `sha` again, under a
+    /// new badge), with `pkg`'s `switch-back` from `from` to `to`. A redo is
+    /// a new line of its own (`Shell::revert_agent`, P4c-3).
+    Agent {
+        name: Name,
+        badge: u32,
+        sha: [u8; 32],
+        from: u64,
+        to: u64,
+        removed: bool,
+    },
     /// Withhold `row` from `app`'s effects again (`withheld`), or give it back:
     /// the undo of `grant_restore` and of `grant_revoke` (P4 task 7).
     Grant {
@@ -99,6 +149,11 @@ pub enum Inverse {
     /// a send read back from disk has no undo and never goes; its redo is
     /// none, since a send always asks again.
     Unsend { entry: u64 },
+    /// Move refused rules file `n` ([`crate::refused_rules_file`]) back out of
+    /// `/system/state`'s trash, where `rules refused remove` put it (#1655's
+    /// review). Its redo is none: only the person's `rules refused remove`,
+    /// which asks, takes a copy away (`Shell::revert_entry`).
+    Refused { n: u64 },
     /// An inverse this shell cannot read, as `/system/log` holds it: one a
     /// newer shell wrote, read back after a slot rollback. It has no undo
     /// here, and is written back word for word, so the newer shell finds it
@@ -171,6 +226,49 @@ impl Name {
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
     }
+
+    /// The name as one part of an inverse's word: `%`, `:`, `=`, spaces and
+    /// control characters as `%XX`, so a time zone's `+05:30`, or a name
+    /// with a space, reads back whole (bug-hunt-3 H3-24).
+    pub(crate) fn escaped(&self) -> String {
+        let mut out = String::new();
+        for c in self.as_str().chars() {
+            if matches!(c, '%' | ':' | '=') || c.is_whitespace() || c.is_control() {
+                let mut utf8 = [0u8; 4];
+                for b in c.encode_utf8(&mut utf8).bytes() {
+                    let _ = write!(out, "%{b:02X}");
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// [`Name::escaped`] read back. A `%` without two hex digits after it
+    /// stays as it is, as a shell before the escape wrote it.
+    pub(crate) fn from_word(word: &str) -> Option<Self> {
+        let bytes = word.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while let Some(&b) = bytes.get(at) {
+            let hex = bytes
+                .get(at + 1..at + 3)
+                .filter(|h| b == b'%' && h.iter().all(u8::is_ascii_hexdigit))
+                .and_then(|h| u8::from_str_radix(core::str::from_utf8(h).ok()?, 16).ok());
+            match hex {
+                Some(byte) => {
+                    out.push(byte);
+                    at += 3;
+                }
+                None => {
+                    out.push(b);
+                    at += 1;
+                }
+            }
+        }
+        Self::new(core::str::from_utf8(&out).ok()?)
+    }
 }
 
 /// Why a change was not put back.
@@ -181,6 +279,9 @@ pub enum Refused {
     Moved(String),
     /// It could not be put back yet.
     Failed(String),
+    /// It was not put back, and asking again would not change that: `fs`
+    /// keeps what a later change touched.
+    Kept(String),
 }
 
 /// One change a script made, as the action log records it.
@@ -217,6 +318,21 @@ pub fn target(inverse: Inverse) -> String {
         Inverse::Instruction { id, made: false } => format!("standing instruction S{id}"),
         Inverse::Profile { .. } => String::from("the profile before"),
         Inverse::Keep { app, .. } => format!("{} keep-running as before", app.as_str()),
+        Inverse::MemoryProposals { .. } => String::from("memory proposals as before"),
+        Inverse::Goal { id, paused: true } => format!("goal {id} paused again"),
+        Inverse::Goal { id, paused: false } => format!("goal {id} going again"),
+        Inverse::Memory {
+            id,
+            how: MemoryUndo::Forget,
+        } => format!("memory {id} forgotten"),
+        Inverse::Memory { id, .. } => format!("memory {id} as it was"),
+        Inverse::Quota { agent, .. } => format!("{}'s quota as it was", agent.as_str()),
+        Inverse::Agent {
+            name,
+            removed: true,
+            ..
+        } => format!("agent {} back", name.as_str()),
+        Inverse::Agent { name, .. } => format!("agent {} removed", name.as_str()),
         Inverse::App { app, .. } => format!("{} as it was", app.as_str()),
         Inverse::Appearance {
             setting, before, ..
@@ -228,9 +344,11 @@ pub fn target(inverse: Inverse) -> String {
         Inverse::Reclose { app, .. } => format!("{} closed", app.as_str()),
         Inverse::Grant { app, row, withheld } => grant_words(app, row, withheld),
         Inverse::Model { .. } => String::from("the model before, from the next restart"),
+        Inverse::Fetched { .. } => String::from("the fetched model removed"),
         Inverse::NetGrant { id, held: true } => format!("network grant #{id} taken back"),
         Inverse::NetGrant { id, held: false } => format!("network grant #{id}"),
         Inverse::Unsend { .. } => String::from("the send not sent"),
+        Inverse::Refused { n } => format!("refused rules file {n}"),
         Inverse::Unread(_) => String::from("what a newer shell recorded"),
     }
 }
@@ -252,13 +370,20 @@ pub fn revert(
 ) -> Result<(String, Inverse), Refused> {
     match inverse {
         // A restore is a transaction of its own, so its redo restores that one.
-        Inverse::Fs { txn } => match host.fs_undo(txn, anyway) {
-            Ok(redo) => Ok((
-                String::from("files back as they were"),
-                Inverse::Fs { txn: redo },
+        // One that left files a later change touched still landed: its redo
+        // puts back what it did restore (bug-hunt-6 H6-22).
+        Inverse::Fs { txn } => match host.fs_undo(txn) {
+            Ok(crate::FsUndone { generation, left }) => Ok((
+                match left {
+                    0 => String::from("files back as they were"),
+                    n => format!(
+                        "files back as they were, but {n} changed since stay as they are now"
+                    ),
+                },
+                Inverse::Fs { txn: generation },
             )),
-            Err(crate::FsRefused::Later(what)) => Err(Refused::Moved(what)),
             Err(crate::FsRefused::Failed(why)) => Err(Refused::Failed(why)),
+            Err(crate::FsRefused::Kept(why)) => Err(Refused::Kept(why)),
         },
         // An app's undo is kept as a call of its own, so its redo undoes that.
         Inverse::App { app, id } => {
@@ -360,9 +485,16 @@ fn revert_one(
         Inverse::Instruction { .. }
         | Inverse::Profile { .. }
         | Inverse::Keep { .. }
+        | Inverse::MemoryProposals { .. }
+        | Inverse::Goal { .. }
+        | Inverse::Memory { .. }
+        | Inverse::Quota { .. }
+        | Inverse::Agent { .. }
         | Inverse::NetGrant { .. }
         | Inverse::Unsend { .. }
-        | Inverse::Model { .. } => Err(Refused::Failed(String::from(
+        | Inverse::Refused { .. }
+        | Inverse::Model { .. }
+        | Inverse::Fetched { .. } => Err(Refused::Failed(String::from(
             "it is put back by the shell's own store",
         ))),
         Inverse::Unread(_) => Err(Refused::Failed(String::from(
@@ -412,10 +544,40 @@ pub fn reverse(inverse: Inverse) -> Inverse {
         },
         Inverse::Instruction { id, made } => Inverse::Instruction { id, made: !made },
         Inverse::Keep { app, on } => Inverse::Keep { app, on: !on },
+        Inverse::MemoryProposals { on } => Inverse::MemoryProposals { on: !on },
+        Inverse::Goal { id, paused } => Inverse::Goal {
+            id,
+            paused: !paused,
+        },
         Inverse::NetGrant { id, held } => Inverse::NetGrant { id, held: !held },
+        // Never used: the trash id a revert puts aside is new, so
+        // `Shell::revert_memory` gives its redo itself.
+        Inverse::Memory { id, how } => Inverse::Memory { id, how },
+        // Never used: `Shell::revert_quota` gives its redo, the quota it
+        // replaced.
+        Inverse::Quota { agent, tokens } => Inverse::Quota { agent, tokens },
+        Inverse::Agent {
+            name,
+            badge,
+            sha,
+            from,
+            to,
+            removed,
+        } => Inverse::Agent {
+            name,
+            badge,
+            sha,
+            from: to,
+            to: from,
+            removed,
+        },
         // Never used: the undo of a cancel is logged with no inverse
         // (`Shell::revert_entry`), so it never sends.
         Inverse::Unsend { entry } => Inverse::Unsend { entry },
+        // Never used either: a removed model's redo is logged with no inverse.
+        Inverse::Fetched { sha } => Inverse::Fetched { sha },
+        // Never used either: a restored copy's redo is logged with no inverse.
+        Inverse::Refused { n } => Inverse::Refused { n },
         Inverse::Unread(raw) => Inverse::Unread(raw),
         Inverse::Appearance {
             setting,
@@ -447,161 +609,5 @@ pub fn reverse(inverse: Inverse) -> Inverse {
             back: Some(from),
             from: back,
         },
-    }
-}
-
-/// An inverse as one word, for the log and the `scriptrun` wire: `spec:1:2:3:2`,
-/// `fs:12`, `none`. A held send's cancel is `none`: it lives in the shell's
-/// memory only, so no log read back can cancel, or send, anything.
-pub fn inverse_word(inverse: Option<Inverse>) -> String {
-    match inverse {
-        None | Some(Inverse::Unsend { .. }) => String::from("none"),
-        Some(Inverse::Unread(raw)) => String::from(raw.as_str()),
-        Some(Inverse::Spec {
-            policy,
-            preset,
-            after,
-        }) => format!("spec:{policy}:{preset}:{}:{}", after.0, after.1),
-        Some(Inverse::Started(name)) => format!("started:{}", name.as_str()),
-        Some(Inverse::Stopped(name)) => format!("stopped:{}", name.as_str()),
-        Some(Inverse::Generation { from, to }) => format!("generation:{from}:{to}"),
-        Some(Inverse::Local { from, to }) => format!("local:{from}:{to}"),
-        Some(Inverse::Fs { txn }) => format!("fs:{txn}"),
-        Some(Inverse::Fired {
-            rule,
-            action,
-            app,
-            undo,
-        }) => format!(
-            "fired:{rule}:{}:{}:{}",
-            action.as_str(),
-            app.as_str(),
-            u8::from(undo)
-        ),
-        Some(Inverse::Instruction { id, made }) => format!("instruction:{id}:{}", u8::from(made)),
-        Some(Inverse::Profile { key }) => format!("profile:{key}"),
-        Some(Inverse::Keep { app, on }) => format!("keep:{}:{}", app.as_str(), u8::from(on)),
-        Some(Inverse::App { app, id }) => format!("app:{}:{id}", app.as_str()),
-        Some(Inverse::Appearance {
-            setting,
-            before,
-            after,
-        }) => format!(
-            "appearance:{}:{}:{}",
-            setting.as_str(),
-            before.as_str(),
-            after.as_str()
-        ),
-        Some(Inverse::Refocus { to, from }) => {
-            format!("refocus:{}:{}", to.as_str(), from.as_str())
-        }
-        Some(Inverse::Reopen(app)) => format!("reopen:{}", app.as_str()),
-        Some(Inverse::Reclose { window, app }) => {
-            format!("reclose:{}:{}", window.as_str(), app.as_str())
-        }
-        Some(Inverse::Grant { app, row, withheld }) => format!(
-            "grant:{}:{}:{}",
-            app.as_str(),
-            row.as_str(),
-            u8::from(withheld)
-        ),
-        Some(Inverse::NetGrant { id, held }) => format!("netgrant:{id}:{}", u8::from(held)),
-        Some(Inverse::Model { back, from }) => format!(
-            "model:{}:{}",
-            back.map_or_else(|| String::from("none"), |b| comp_models::hex(&b)),
-            comp_models::hex(&from)
-        ),
-    }
-}
-
-/// [`inverse_word`] read back; `None` for a word it could not have written.
-pub fn parse_inverse(text: &str) -> Option<Option<Inverse>> {
-    let mut parts = text.split(':');
-    let number = |part: Option<&str>| part?.parse::<u64>().ok();
-    Some(Some(match parts.next()? {
-        "none" => return Some(None),
-        "spec" => Inverse::Spec {
-            policy: number(parts.next())?,
-            preset: number(parts.next())?,
-            after: (number(parts.next())?, number(parts.next())?),
-        },
-        "started" => Inverse::Started(Name::new(parts.next()?)?),
-        "stopped" => Inverse::Stopped(Name::new(parts.next()?)?),
-        "generation" => Inverse::Generation {
-            from: number(parts.next())?,
-            to: number(parts.next())?,
-        },
-        "local" => Inverse::Local {
-            from: number(parts.next())?,
-            to: number(parts.next())?,
-        },
-        "fs" => Inverse::Fs {
-            txn: number(parts.next())?,
-        },
-        "fired" => Inverse::Fired {
-            rule: number(parts.next())?,
-            action: Name::new(parts.next()?)?,
-            app: Name::new(parts.next()?)?,
-            undo: flag(parts.next())?,
-        },
-        "profile" => Inverse::Profile {
-            key: number(parts.next())?,
-        },
-        "keep" => Inverse::Keep {
-            app: Name::new(parts.next()?)?,
-            on: flag(parts.next())?,
-        },
-        "app" => Inverse::App {
-            app: Name::new(parts.next()?)?,
-            id: number(parts.next())?,
-        },
-        "appearance" => Inverse::Appearance {
-            setting: Name::new(parts.next()?)?,
-            before: Name::new(parts.next()?)?,
-            after: Name::new(parts.next()?)?,
-        },
-        "instruction" => Inverse::Instruction {
-            id: number(parts.next())?,
-            made: flag(parts.next())?,
-        },
-        "refocus" => Inverse::Refocus {
-            to: Name::new(parts.next()?)?,
-            from: Name::new(parts.next()?)?,
-        },
-        "reopen" => Inverse::Reopen(Name::new(parts.next()?)?),
-        "reclose" => Inverse::Reclose {
-            window: Name::new(parts.next()?)?,
-            app: Name::new(parts.next()?)?,
-        },
-        "grant" => Inverse::Grant {
-            app: Name::new(parts.next()?)?,
-            row: Name::new(parts.next()?)?,
-            withheld: flag(parts.next())?,
-        },
-        "netgrant" => Inverse::NetGrant {
-            id: u32::try_from(number(parts.next())?).ok()?,
-            held: flag(parts.next())?,
-        },
-        "model" => {
-            let sha = |part: Option<&str>| modelchan::listing::sha256(part?).ok();
-            let back = match parts.next()? {
-                "none" => None,
-                hex => Some(sha(Some(hex))?),
-            };
-            Inverse::Model {
-                back,
-                from: sha(parts.next())?,
-            }
-        }
-        _ => return None,
-    }))
-}
-
-/// `0` or `1`.
-fn flag(part: Option<&str>) -> Option<bool> {
-    match part? {
-        "0" => Some(false),
-        "1" => Some(true),
-        _ => None,
     }
 }

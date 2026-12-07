@@ -165,7 +165,8 @@ fn serve(app: &mut EditorWindow, os: &mut Os) {
         };
         os.sent.remove(0);
         let reply = service(&String::from_utf8(message).unwrap());
-        app.on_reply(os, ticket, Ok(reply.into_bytes())).unwrap();
+        app.on_edit_reply(os, ticket, Ok(reply.into_bytes()))
+            .unwrap();
     }
     panic!("the editor keeps asking");
 }
@@ -261,7 +262,7 @@ fn a_failed_exchange_is_said_in_the_status_and_the_file_stays() {
     let (mut app, mut os) = opened();
     app.on_key(&mut os, "b", "", keys::CTRL).unwrap();
     let (ticket, _) = os.sent.remove(0);
-    app.on_reply(&mut os, ticket, Err("the edit service is busy".into()))
+    app.on_edit_reply(&mut os, ticket, Err("the edit service is busy".into()))
         .unwrap();
     assert!(os.status().contains("busy"), "{}", os.status());
     assert_eq!(os.code_rows(), LINES);
@@ -271,7 +272,7 @@ fn a_failed_exchange_is_said_in_the_status_and_the_file_stays() {
 fn an_answer_for_no_request_is_ignored() {
     let (mut app, mut os) = opened();
     let (puts, commits) = (os.puts.clone(), os.commits);
-    app.on_reply(&mut os, 9_999, Ok(b"ok view x 1 y 1 1 -\n1:z".to_vec()))
+    app.on_edit_reply(&mut os, 9_999, Ok(b"ok view x 1 y 1 1 -\n1:z".to_vec()))
         .unwrap();
     assert_eq!(os.puts.len(), puts.len());
     assert_eq!(os.commits, commits);
@@ -423,4 +424,23 @@ fn a_checkpoint_the_first_version_saved_still_imports() {
     let kept: comp_editor_window::V1 =
         compsdk::state::decode(&old, comp_editor_window::SCHEMA).unwrap();
     assert_eq!(kept.path, None);
+}
+
+#[test]
+fn discarding_a_sources_edits_tells_the_service_to_let_go_of_them() {
+    let (mut app, mut os) = opened();
+    app.on_key(&mut os, "x", "x", 0).unwrap();
+    app.on_key(&mut os, "down", "", 0).unwrap();
+    serve(&mut app, &mut os);
+    app.ui_event(&mut os, 7, &UiEvent::CloseRequested).unwrap();
+    assert!(os.closed.is_empty());
+    app.on_key(&mut os, "d", "d", 0).unwrap();
+    assert_eq!(os.closed, [7]);
+    assert!(
+        os.log
+            .iter()
+            .any(|m| decode_ipc(m.as_bytes()) == Ok(Ipc::Cmd("reset"))),
+        "{:?}",
+        os.log
+    );
 }

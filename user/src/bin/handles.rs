@@ -22,7 +22,8 @@
 //!
 //! With `mode=grants` (task 13), started with SUPERVISE and POLICY, it makes a
 //! grant node under `system`, gives a handle under it, revokes it, and checks
-//! that the handle and the node's own handle answer Revoked from then on. With
+//! that the handle and the node's own handle answer Revoked from then on; a
+//! copy of that handle goes under a node below it, never beside it. With
 //! `mode=hold` and `mode=revoke` a pair checks that revoking a grant ends a call
 //! in flight through a route given under it: the server holds the call, the
 //! kernel revokes the client's node, and the client's CALL_H fails with Revoked
@@ -89,6 +90,7 @@ fn main() -> i32 {
         Some("mem") => mem::mem,
         Some("idle") => idle,
         Some("reboot") => power::reboot,
+        Some("poweroff") => power::power_off,
         Some("stop") => interrupt::stop,
         Some("slow") => async_call::slow,
         Some("quick") => async_call::quick,
@@ -358,10 +360,54 @@ fn region(address: u64, len: usize) -> &'static mut [u8] {
     unsafe { core::slice::from_raw_parts_mut(address as *mut u8, len) }
 }
 
+/// SHM_INFO on the 4-page `handle` (as bytes, `sys::shm_size`): also through
+/// a duplicate with no rights at all, INSPECT included; BadHandle for a handle
+/// of another kind, and for a closed one.
+fn shm_size_rules(handle: Handle) -> Result<(), &'static str> {
+    if sys::shm_size(handle) != Ok(4 * 4096) {
+        return Err("SHM_INFO did not give the object's 4 pages");
+    }
+    let bare = sys::handle_dup(handle, Rights::empty()).map_err(|_| "a rightless dup failed")?;
+    if sys::shm_size(bare) != Ok(4 * 4096) {
+        return Err("SHM_INFO refused a handle with no rights");
+    }
+    expect(
+        sys::shm_map(bare, false),
+        Error::Permission,
+        "a map without MAP",
+    )?;
+    sys::handle_close(bare).map_err(|_| "close failed")?;
+    expect(
+        sys::shm_size(bare),
+        Error::BadHandle,
+        "SHM_INFO of a closed dup",
+    )?;
+    let mut list = [HandleInfo::default(); 16];
+    let count = sys::startup(&mut list)
+        .map_err(|_| "no STARTUP")?
+        .min(list.len());
+    let other = list[..count]
+        .iter()
+        .find(|info| info.kind().is_some_and(|k| k != Kind::Shm))
+        .map(|info| Handle(info.handle))
+        .ok_or("no startup handle of another kind")?;
+    expect(
+        sys::shm_size(other),
+        Error::BadHandle,
+        "SHM_INFO of another kind",
+    )?;
+    expect(
+        sys::shm_size(Handle(u32::MAX)),
+        Error::BadHandle,
+        "SHM_INFO of a handle never made",
+    )
+}
+
 /// SHM_CREATE from ring 3: 4 pages, mapped twice is Busy, filled and read back,
 /// unmapped; then a map of a closed handle fails.
 fn own_shm() -> Result<(), &'static str> {
     let handle = sys::shm_create(4).map_err(|_| "create failed")?;
+    shm_size_rules(handle)?;
     let address = sys::shm_map(handle, true).map_err(|_| "map failed")?;
     expect(
         sys::shm_map(handle, false),
@@ -384,7 +430,62 @@ fn own_shm() -> Result<(), &'static str> {
         Error::BadHandle,
         "a closed handle",
     )?;
+    expect(
+        sys::shm_size(handle),
+        Error::BadHandle,
+        "SHM_INFO of a closed handle",
+    )?;
+    // PROC_ALIVE needs DISPLAY or SUPERVISE, which this process lacks.
+    expect(
+        sys::proc_alive(1),
+        Error::Permission,
+        "PROC_ALIVE with no right",
+    )?;
+    // PROC_NAME too (H3-8): a pid's name says it runs.
+    expect(
+        sys::proc_name(1, &mut [0; kabi::MAX_NAME]),
+        Error::Permission,
+        "PROC_NAME with no right",
+    )?;
+    quota_comes_back()?;
+    at_most_sixteen()
+}
+
+/// Audit K #2: an object freed gives its pages back to the creator's quota.
+/// 24 objects of 64 pages, each made, mapped, unmapped and closed in turn,
+/// are 1,536 pages: past the 1,024 the shm case gives, so this passes only
+/// if each one freed (at the next unmap) is refunded.
+fn quota_comes_back() -> Result<(), &'static str> {
+    for _ in 0..24 {
+        let handle = sys::shm_create(64).map_err(|_| "a freed Shm's pages did not come back")?;
+        let address = sys::shm_map(handle, true).map_err(|_| "map failed")?;
+        sys::shm_unmap(address).map_err(|_| "unmap failed")?;
+        sys::handle_close(handle).map_err(|_| "close failed")?;
+    }
     Ok(())
+}
+
+/// Audit K #14: a process makes at most 16 objects at once; the 17th is Busy,
+/// and once they are closed and collected it may make more. A closed object
+/// is freed at the next collection, which an unmap runs: the first object
+/// stays mapped so its unmap at the end collects all 16.
+fn at_most_sixteen() -> Result<(), &'static str> {
+    let first = sys::shm_create(1).map_err(|_| "the first of 16 objects was refused")?;
+    // An unmap now collects what the checks before closed, so all 16 are ours.
+    let address = sys::shm_map(first, false).map_err(|_| "map failed")?;
+    sys::shm_unmap(address).map_err(|_| "unmap failed")?;
+    let address = sys::shm_map(first, false).map_err(|_| "map failed")?;
+    let mut held = [Handle(0); 15];
+    for slot in held.iter_mut() {
+        *slot = sys::shm_create(1).map_err(|_| "one of 16 objects was refused")?;
+    }
+    expect(sys::shm_create(1), Error::Busy, "a 17th object")?;
+    for handle in held.into_iter().chain([first]) {
+        sys::handle_close(handle).map_err(|_| "close failed")?;
+    }
+    sys::shm_unmap(address).map_err(|_| "unmap failed")?;
+    let again = sys::shm_create(1).map_err(|_| "objects closed were not freed")?;
+    sys::handle_close(again).map_err(|_| "close failed")
 }
 
 /// The first startup handle of `kind`.
@@ -451,6 +552,25 @@ fn grants() -> Result<(), &'static str> {
         Error::Invalid,
         "a widening grant_dup",
     )?;
+    // A handle given under `node` goes again only under it or below it, so
+    // revoking `node` still reaches the copy (bug hunt 2's H2-18).
+    let other = sys::grant_new(root, 0, "other").map_err(|_| "grant_new failed")?;
+    expect(
+        sys::grant_dup(given, Rights::READ, other),
+        Error::Permission,
+        "a grant_dup out from under the handle's node",
+    )?;
+    let below = sys::grant_new(node, 0, "below").map_err(|_| "grant_new below failed")?;
+    let under = sys::grant_dup(given, Rights::READ, below)
+        .map_err(|_| "a grant_dup below the handle's node failed")?;
+    if sys::grant_revoke(below) != Ok(1) || sys::grant_revoke(other) != Ok(1) {
+        return Err("revoking the nodes beside and below did not revoke one each");
+    }
+    expect(
+        sys::handle_dup(under, Rights::READ),
+        Error::Revoked,
+        "the handle given below the node",
+    )?;
     if sys::grant_revoke(node) != Ok(1) {
         return Err("grant_revoke did not revoke exactly its node");
     }
@@ -488,6 +608,7 @@ fn grants() -> Result<(), &'static str> {
     let left = sys::grant_new(root, 0, "left").map_err(|_| "a node left live was refused")?;
     sys::grant_new(root, 0, "left 2").map_err(|_| "a node left live was refused")?;
     sys::grant_new(left, 0, "left 3").map_err(|_| "a node left live was refused")?;
+    proc_alive()?;
     Ok(())
 }
 
@@ -763,4 +884,72 @@ fn devlist() -> Result<(), &'static str> {
         return Err("DEV_LIST into a one-record buffer did not give the first record");
     }
     Ok(())
+}
+
+/// PROC_ALIVE: a running service's pid (from LIST) is alive, and so is the
+/// kernel's, 0; one never given out is not.
+fn proc_alive() -> Result<(), &'static str> {
+    let mut listing = [0u8; 1024];
+    let len = sys::list(&mut listing).map_err(|_| "LIST failed")?;
+    let text = core::str::from_utf8(&listing[..len.min(listing.len())]).unwrap_or("");
+    let pid: u64 = text
+        .lines()
+        .find_map(|line| line.split_whitespace().next()?.parse().ok())
+        .ok_or("LIST named no running process")?;
+    if sys::proc_alive(pid) != Ok(true) {
+        return Err("PROC_ALIVE said a running process had ended");
+    }
+    if sys::proc_alive(0) != Ok(true) {
+        return Err("PROC_ALIVE said the kernel, pid 0, had ended");
+    }
+    if sys::proc_alive(u64::MAX) != Ok(false) {
+        return Err("PROC_ALIVE said a pid never made was alive");
+    }
+    proc_name(text)
+}
+
+/// PROC_NAME (H3-8): a running service, by the name LIST gives it; nothing
+/// for the kernel's pid or one never made; TooBig into no room. LIST also
+/// names a process that is exiting, which PROC_NAME no longer does, so a
+/// line answered NotFound is passed over for the next.
+fn proc_name(listing: &str) -> Result<(), &'static str> {
+    let mut named = None;
+    for line in listing.lines() {
+        let Some((pid, name)) = line.trim().split_once(' ') else {
+            continue;
+        };
+        let Ok(pid) = pid.parse::<u64>() else {
+            continue;
+        };
+        let name = name.trim();
+        let mut out = [0u8; kabi::MAX_NAME];
+        match sys::proc_name(pid, &mut out) {
+            Err(Error::NotFound) => continue,
+            Ok(len) if out.get(..len) == Some(name.as_bytes()) => {
+                named = Some(pid);
+                break;
+            }
+            other => {
+                println!("handles: PROC_NAME of pid {pid} ({name}) gave {other:?}");
+                return Err("PROC_NAME did not give a running process its name");
+            }
+        }
+    }
+    let pid = named.ok_or("PROC_NAME named no process LIST named")?;
+    let mut none = [0u8; kabi::MAX_NAME];
+    expect(
+        sys::proc_name(0, &mut none),
+        Error::NotFound,
+        "PROC_NAME of the kernel",
+    )?;
+    expect(
+        sys::proc_name(u64::MAX, &mut none),
+        Error::NotFound,
+        "PROC_NAME of a pid never made",
+    )?;
+    expect(
+        sys::proc_name(pid, &mut []),
+        Error::TooBig,
+        "PROC_NAME into no room",
+    )
 }

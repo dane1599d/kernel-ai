@@ -7,8 +7,9 @@
 //!   twice. The four built-in agents come first (`kai`, `goals`, `index`, `maint`) with
 //!   the badges 1 to 4; a packaged agent gets the next number up when it is installed,
 //!   and the number is never handed out again, even after the agent is retired.
-//! - **The name is the durable identity.** Badges do not outlive a boot; the log does.
-//!   A name belongs to one live agent at a time.
+//! - **The name is the durable identity.** A name belongs to one live agent at a
+//!   time. A packaged agent's badge outlives a boot only through the shell's roster
+//!   file ([`crate::badgefile`], [`Roster::restore`]); the log keeps the name.
 //! - **A packaged agent is its manifest.** [`Roster::install`] takes a checked
 //!   [`kaiagent::Manifest`] and binds it to a badge; the agent's ceiling at the door
 //!   and its budgets are the manifest's, and an upgrade replaces them under the same
@@ -19,6 +20,7 @@
 //!   at the door.
 
 use crate::name::Name;
+use agentabi::Action;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -26,6 +28,8 @@ use kaiagent::{Budgets, Manifest};
 
 /// The most packaged agents installed at once.
 pub const MAX_PACKAGED: usize = 32;
+/// The first badge a packaged agent can have: the one after the built-ins'.
+pub const FIRST_PACKAGED: u32 = Builtin::ALL.len() as u32 + 1;
 
 /// The next roster's serial: a caller made by one roster is not live on another.
 static NEXT_SERIAL: AtomicU32 = AtomicU32::new(1);
@@ -117,13 +121,17 @@ impl Agent {
         self.manifest().map(|manifest| &manifest.budgets)
     }
 
-    /// Whether the agent's own grants let it call the row `row`. Whether it may in
-    /// fact is for the tiers to say, after this.
-    pub fn allows(&self, row: &str) -> bool {
+    /// Whether the agent's own grants let it call `action`, asked for as `name`
+    /// (its name, or an old one of a renamed row). A group grant is decided by
+    /// whose row it is, not its name's start ([`kaiagent::Pattern::holds`]).
+    /// Whether it may in fact is for the tiers to say, after this.
+    pub fn allows(&self, action: &Action, name: &str) -> bool {
         match &self.kind {
             Kind::Builtin(Builtin::Kai) => true,
             Kind::Builtin(_) => false,
-            Kind::Packaged(manifest) => manifest.allows(row),
+            Kind::Packaged(manifest) => [action.name, name]
+                .iter()
+                .any(|name| manifest.holds(name, &action.owner)),
         }
     }
 }
@@ -172,6 +180,9 @@ pub enum InstallError {
     NotPackaged,
     /// An upgrade keeps the name.
     NameChanged,
+    /// A restore's badge is not a packaged one this roster minted and no live
+    /// agent holds.
+    NotMinted,
 }
 
 impl fmt::Display for InstallError {
@@ -182,6 +193,7 @@ impl fmt::Display for InstallError {
             Self::BadName => write!(f, "the manifest's id is not an agent's name"),
             Self::NotPackaged => write!(f, "no installed agent has that badge"),
             Self::NameChanged => write!(f, "an upgrade keeps the agent's name"),
+            Self::NotMinted => write!(f, "that badge is not one this roster gave out"),
         }
     }
 }
@@ -206,6 +218,9 @@ pub struct Roster {
     next: u32,
     /// Each approved goal's ceiling for the `goals` agent (`crate::goalgrant`).
     pub(crate) goal_grants: alloc::collections::BTreeMap<u64, Vec<alloc::string::String>>,
+    /// Each goal's approved folders under home, beside its ceiling: a goal's
+    /// step may act on a path only inside one (`crate::goalgrant`).
+    pub(crate) goal_folders: alloc::collections::BTreeMap<u64, Vec<alloc::string::String>>,
 }
 
 impl Default for Roster {
@@ -228,8 +243,9 @@ impl Roster {
         Self {
             serial: NEXT_SERIAL.fetch_add(1, Ordering::Relaxed),
             agents,
-            next: Builtin::ALL.len() as u32 + 1,
+            next: FIRST_PACKAGED,
             goal_grants: alloc::collections::BTreeMap::new(),
+            goal_folders: alloc::collections::BTreeMap::new(),
         }
     }
 
@@ -276,8 +292,47 @@ impl Roster {
                 .is_some_and(|agent| agent.name == caller.name)
     }
 
+    /// The badge [`Roster::install`] mints next.
+    pub fn next_badge(&self) -> u32 {
+        self.next
+    }
+
+    /// Mints from `next` on, a badge an earlier roster saved before it minted
+    /// ([`crate::badgefile`]), so a shell that restarted hands out no badge
+    /// twice. Never goes back.
+    pub fn resume_at(&mut self, next: u32) {
+        self.next = self.next.max(next);
+    }
+
     /// Installs `manifest`'s agent under a new badge.
     pub fn install(&mut self, manifest: Manifest) -> Result<AgentId, InstallError> {
+        let id = AgentId(self.next);
+        self.put(id, manifest)?;
+        self.next = self.next.checked_add(1).ok_or(InstallError::Full)?;
+        Ok(id)
+    }
+
+    /// Gives `manifest`'s agent back `badge`, one an earlier roster of this
+    /// device minted for it ([`crate::badgefile`]): below the next badge, a
+    /// packaged one, and held by no live agent. Minting goes on from `next`.
+    pub fn restore(&mut self, badge: u32, manifest: Manifest) -> Result<AgentId, InstallError> {
+        let held = self.agents.iter().any(|agent| agent.id.0 == badge);
+        if !(FIRST_PACKAGED..self.next).contains(&badge) || held {
+            return Err(InstallError::NotMinted);
+        }
+        let id = AgentId(badge);
+        self.put(id, manifest)?;
+        Ok(id)
+    }
+
+    /// Why [`Roster::install`] would refuse `manifest` now, if it would: a
+    /// shell saves the badge before it mints, so it asks first (r238).
+    pub fn may_install(&self, manifest: &Manifest) -> Result<(), InstallError> {
+        self.may_put(AgentId(self.next), manifest).map(|_| ())
+    }
+
+    /// `manifest`'s agent's name, if it may go on the roster as `id`.
+    fn may_put(&self, id: AgentId, manifest: &Manifest) -> Result<Name, InstallError> {
         let name = Name::new(&manifest.id).map_err(|_| InstallError::BadName)?;
         if self.by_name(name.as_str()).is_some() {
             return Err(InstallError::Taken(name));
@@ -287,17 +342,21 @@ impl Roster {
             .iter()
             .filter(|agent| agent.manifest().is_some())
             .count();
-        if packaged >= MAX_PACKAGED {
+        if packaged >= MAX_PACKAGED || id.0 == u32::MAX {
             return Err(InstallError::Full);
         }
-        let id = AgentId(self.next);
-        self.next = self.next.checked_add(1).ok_or(InstallError::Full)?;
+        Ok(name)
+    }
+
+    /// Puts `manifest`'s agent on the roster as `id`.
+    fn put(&mut self, id: AgentId, manifest: Manifest) -> Result<(), InstallError> {
+        let name = self.may_put(id, &manifest)?;
         self.agents.push(Agent {
             id,
             name,
             kind: Kind::Packaged(manifest),
         });
-        Ok(id)
+        Ok(())
     }
 
     /// Replaces a packaged agent's manifest under the same badge and name: its

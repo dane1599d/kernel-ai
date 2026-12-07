@@ -24,6 +24,8 @@ pub type Loader<I> = Box<dyn FnMut(&[u8], bool) -> Result<I, Fault>>;
 pub struct Kernel {
     pub component: Rc<RefCell<Component>>,
     pub clock: Rc<Cell<u64>>,
+    /// The next host's instance seed: each host gets its own.
+    pub seeds: Rc<Cell<u64>>,
     /// The kernel's log lines and the hosts' own.
     pub log: Rc<RefCell<Vec<String>>>,
 }
@@ -33,6 +35,7 @@ impl Kernel {
         Self {
             component: Rc::new(RefCell::new(component)),
             clock: Rc::new(Cell::new(0)),
+            seeds: Rc::new(Cell::new(0)),
             log: Rc::new(RefCell::new(Vec::new())),
         }
     }
@@ -121,6 +124,12 @@ impl<I: Instance> Env for LocalEnv<I> {
 
     fn now_ms(&self) -> u64 {
         self.kernel.clock.get()
+    }
+
+    fn instance_seed(&mut self) -> u64 {
+        let seed = self.kernel.seeds.get();
+        self.kernel.seeds.set(seed + 1);
+        seed
     }
 
     fn log(&mut self, text: &str) {

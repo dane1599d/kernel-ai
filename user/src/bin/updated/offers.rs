@@ -79,8 +79,17 @@ pub fn offers(signed: &[Signed], machine: &Machine<'_>) -> String {
 
 /// `models ask <id>`: `ok <the menu's subject>` for a target that may be
 /// downloaded now, or why not.
-pub fn ask(signed: &[Signed], machine: &Machine<'_>, id: &str) -> Result<String, String> {
-    let job = fetch::plan(signed, machine, id).map_err(|why| why.why())?;
+pub fn ask(
+    signed: &[Signed],
+    machine: &Machine<'_>,
+    id: &str,
+    embedder: bool,
+) -> Result<String, String> {
+    let planned = match embedder {
+        true => fetch::plan_embedder(signed, machine, id),
+        false => fetch::plan(signed, machine, id),
+    };
+    let job = planned.map_err(|why| why.why())?;
     let target = signed
         .iter()
         .find(|t| t.id == job.id)

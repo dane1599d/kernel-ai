@@ -133,6 +133,43 @@ fn hostile_headers_are_refused() {
     }
 }
 
+/// A usable range over the other GPT copy is refused: a partition there would
+/// let writes to it spoil the copy the reader falls back to.
+#[test]
+fn a_usable_range_over_the_other_copy_is_refused() {
+    let header_crc = |h: &mut [u8]| {
+        h[16..20].fill(0);
+        let crc = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+    };
+    let backup = (SECTORS as usize - 1) * SECTOR;
+    // The primary's usable range, and kai-cache, to just before the backup
+    // header: over the backup's array.
+    let mut d = disk(&specs());
+    let array_at = 2 * SECTOR;
+    let array_len = (ENTRIES * ENTRY_BYTES) as usize;
+    let cache = &mut d.0[array_at + 128..array_at + 256];
+    cache[40..48].copy_from_slice(&(SECTORS - 2).to_le_bytes());
+    let crc = crc32(&d.0[array_at..array_at + array_len]);
+    let h = &mut d.0[SECTOR..2 * SECTOR];
+    h[48..56].copy_from_slice(&(SECTORS - 2).to_le_bytes());
+    h[88..92].copy_from_slice(&crc.to_le_bytes());
+    header_crc(h);
+    d.0[backup] = b'X';
+    assert_eq!(read(&mut d), Err(Error::NoTable));
+    // The backup's usable range from LBA 2: over the primary's array.
+    let mut d = disk(&specs());
+    let h = &mut d.0[backup..backup + SECTOR];
+    h[40..48].copy_from_slice(&2u64.to_le_bytes());
+    header_crc(h);
+    d.0[SECTOR] = b'X';
+    assert_eq!(read(&mut d), Err(Error::NoTable));
+    // Unedited, each copy alone still reads.
+    let mut d = disk(&specs());
+    d.0[SECTOR] = b'X';
+    assert!(read(&mut d).unwrap().from_backup);
+}
+
 #[test]
 fn hostile_partitions_are_refused() {
     let mut overlap = specs();
@@ -217,4 +254,133 @@ fn random_bytes_never_panic() {
             }
         }
     }
+}
+
+#[test]
+fn unique_guids_must_be_unique() {
+    // A partition with the disk's GUID, with another's, zero, or a type's.
+    let mut twin = specs();
+    twin[1].guid = twin[0].guid;
+    assert_eq!(layout(SECTORS, g(9), &twin), Err(Error::BadLayout));
+    let mut disks = specs();
+    disks[0].guid = g(9);
+    assert_eq!(layout(SECTORS, g(9), &disks), Err(Error::BadLayout));
+    for bad in [Guid::default(), KAI_DATA_TYPE, ESP_TYPE] {
+        let mut parts = specs();
+        parts[1].guid = bad;
+        assert_eq!(layout(SECTORS, g(9), &parts), Err(Error::BadLayout));
+        assert_eq!(layout(SECTORS, bad, &specs()), Err(Error::BadLayout));
+    }
+    assert!(layout(SECTORS, g(9), &specs()).is_ok());
+}
+
+#[test]
+fn the_type_guids_are_the_ones_shipped() {
+    // Fixed for good: an install's partitions are found by them. These are
+    // the bytes main had when per-image GUIDs came (G35), as GPT stores them:
+    // the first three fields little-endian, unlike the text forms in the doc
+    // comments.
+    let shipped: [&str; 6] = [
+        "28732ac11ff8d211ba4b00a0c93ec93b",
+        "b65d4aed458a434ba62c43439c248fac",
+        "cfe9e76cef038847a9427709c27665c2",
+        "8c26c2b9a517af4fbccb93b2fb9b8346",
+        "80fc0e56f3cf8745b5637ba5c7c187ca",
+        "cfce907b49862e45a7d443f38fadd561",
+    ];
+    for (kind, hex) in TYPES.iter().zip(shipped) {
+        let text: std::string::String = kind.0.iter().map(|b| std::format!("{b:02x}")).collect();
+        assert_eq!(text, hex);
+    }
+}
+
+/// `TYPES` is kept by hand, and `layout`'s unique-GUID check trusts it: every
+/// `pub const ..._TYPE: Guid` in this crate must be in it.
+#[test]
+fn every_type_constant_is_in_types() {
+    let source = include_str!("lib.rs");
+    let list = &source[source.find("pub const TYPES").unwrap()..];
+    let list = &list[..list.find("];").unwrap()];
+    let names: Vec<&str> = source
+        .lines()
+        .filter_map(|l| l.strip_prefix("pub const "))
+        .filter_map(|l| l.split_once(": Guid ="))
+        .map(|(name, _)| name)
+        .filter(|name| name.ends_with("_TYPE"))
+        .collect();
+    assert_eq!(names.len(), TYPES.len(), "{names:?}");
+    for name in names {
+        assert!(
+            list.contains(&std::format!("{name},")),
+            "{name} is not in TYPES"
+        );
+    }
+}
+
+/// A disk of `size`-byte sectors.
+struct SizedDisk(Vec<u8>, usize);
+
+impl Disk for SizedDisk {
+    fn sectors(&self) -> u64 {
+        (self.0.len() / self.1) as u64
+    }
+    fn read(&mut self, lba: u64, out: &mut [u8]) -> Result<(), Error> {
+        assert!(
+            out.len().is_multiple_of(self.1),
+            "a read of part of a sector"
+        );
+        let at = (lba as usize).checked_mul(self.1).ok_or(Error::Read)?;
+        let src = self.0.get(at..at + out.len()).ok_or(Error::Read)?;
+        out.copy_from_slice(src);
+        Ok(())
+    }
+    fn sector_size(&self) -> usize {
+        self.1
+    }
+}
+
+/// A 4Kn disk (G58): the header at byte 4096, a 4-sector array, partitions
+/// in 4 KiB LBAs on 1 MiB (256-LBA) boundaries; read back from either copy.
+#[test]
+fn a_4kn_table_reads_back_in_4k_lbas() {
+    const S4: usize = 4096;
+    let sectors: u64 = 64 * 256; // 64 MiB
+    assert_eq!(entry_sectors(S4), 4);
+    assert_eq!(first_usable(S4), 6);
+    assert_eq!(align_in(S4, first_usable(S4)), 256);
+    let parts = [Spec {
+        kind: KAI_DATA_TYPE,
+        guid: g(1),
+        first: 256,
+        last: last_usable_in(S4, sectors),
+        name: "kai-data",
+    }];
+    let mut bytes = vec![0u8; sectors as usize * S4];
+    for (lba, data) in layout_in(S4, sectors, g(9), &parts).unwrap() {
+        assert!(data.len().is_multiple_of(S4));
+        let at = lba as usize * S4;
+        bytes[at..at + data.len()].copy_from_slice(&data);
+    }
+    assert_eq!(&bytes[S4..S4 + 8], b"EFI PART");
+    assert_eq!(&bytes[510..512], &[0x55, 0xAA]);
+    let table = read(&mut SizedDisk(bytes.clone(), S4)).unwrap();
+    assert!(!table.from_backup);
+    let data = table.find(KAI_DATA_TYPE).unwrap();
+    assert_eq!((data.first, data.last), (256, sectors - 6));
+    // The primary gone: the backup, at the last 4 KiB LBA.
+    bytes[S4..2 * S4].fill(0);
+    let backup = read(&mut SizedDisk(bytes.clone(), S4)).unwrap();
+    assert!(backup.from_backup);
+    assert_eq!(backup.partitions, table.partitions);
+    // Read as 512-byte sectors, the 4Kn disk has no table.
+    assert!(read(&mut SizedDisk(bytes, SECTOR)).is_err());
+}
+
+#[test]
+fn other_sector_sizes_are_refused() {
+    assert_eq!(
+        read(&mut SizedDisk(vec![0; 2048 * 64], 2048)),
+        Err(Error::SectorSize)
+    );
+    assert_eq!(layout_in(1024, 1 << 16, g(9), &[]), Err(Error::SectorSize));
 }

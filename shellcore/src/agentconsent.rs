@@ -93,7 +93,14 @@ impl Shell {
             agentabi::Owner::App(_) => core::slice::from_ref(row),
             _ => &agentabi::ROWS,
         };
-        match self.roster.admit_in(admitted.caller(), row.name, rows) {
+        // A goal's step stays under its goal's ceiling.
+        let readmitted = match admitted.goal() {
+            Some(goal) => self
+                .roster
+                .admit_for_goal_in(admitted.caller(), goal, row.name, rows),
+            None => self.roster.admit_in(admitted.caller(), row.name, rows),
+        };
+        match readmitted {
             Ok(admission) => {
                 self.acting = Some(admission);
                 Ok(())
@@ -126,10 +133,24 @@ impl Shell {
     }
 
     /// Retires packaged agent `id`: its open questions are withdrawn and its
-    /// waiting ones leave the card's queue, logged and told, so they give
-    /// their places back at once.
+    /// waiting ones leave the card's queue, logged, so they give their places
+    /// back at once. What its steps came to is forgotten: it can no longer
+    /// wait, and a later agent installed under its name must not hear it.
+    /// Its memories go for good.
     pub fn retire_agent(&mut self, id: agentid::AgentId) -> Result<(), agentid::InstallError> {
+        let name = self.revoke_agent(id)?;
+        self.trash_agents_memories(&name);
+        Ok(())
+    }
+
+    /// [`Shell::retire_agent`] with its memories left as they are, for a
+    /// remove that trashes them undoably (`agentremove`): its name.
+    pub(crate) fn revoke_agent(
+        &mut self,
+        id: agentid::AgentId,
+    ) -> Result<String, agentid::InstallError> {
         let agent = self.roster.retire(id)?;
+        self.forget_badge(id.badge());
         let name = String::from(agent.name().as_str());
         self.agent_asks.withdraw_agent(id);
         let mut at = 0;
@@ -149,14 +170,15 @@ impl Shell {
             self.agent_told(
                 name.clone(),
                 pending.id,
-                false,
+                (false, false),
                 String::from("Not run: the agent was retired."),
             );
         }
         self.retire_card_question(&name);
         self.agent_admissions.retain(|(_, a)| a.caller().id() != id);
+        self.agents_told.retain(|told| told.agent != name);
         self.save_log();
-        Ok(())
+        Ok(name)
     }
 
     /// The retired agent `name`'s question already on the card goes too: it
@@ -188,7 +210,12 @@ impl Shell {
             "request {id}: on the card, dropped: {name} was retired"
         ));
         self.retired_card = Some(id);
-        self.agent_told(String::from(name), id, false, String::from(RETIRED));
+        self.agent_told(
+            String::from(name),
+            id,
+            (false, false),
+            String::from(RETIRED),
+        );
     }
 
     /// The card's answer to question `id`, whose agent was retired while it
@@ -326,7 +353,10 @@ impl Shell {
         }
         self.close_agent_ask(id);
         if let Some((_, asker)) = self.card_for_desk.take() {
-            self.desk_told(id, asker, false, true, format!("Not run: {why}."));
+            // A window's wait ends in an error; the agent's step is a no, not
+            // a run that failed.
+            let failed = !matches!(asker, crate::deskask::Asker::Agent(_));
+            self.desk_told(id, asker, false, failed, format!("Not run: {why}."));
         }
         Reply::err(format!("Not run: {why}."))
     }

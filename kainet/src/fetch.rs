@@ -142,6 +142,36 @@ pub enum Error {
     Cut,
 }
 
+/// What a TLS failure says to an app: a fixed kind, never rustls's own text,
+/// which can carry the names on a certificate from a private network (audit
+/// K #17).
+pub(crate) fn tls_kind(error: &crate::tls::TlsError) -> &'static str {
+    use crate::tls::TlsError;
+    use rustls::CertificateError as Cert;
+    match error {
+        TlsError::Tls(rustls::Error::InvalidCertificate(cert)) => match cert {
+            Cert::NotValidForName | Cert::NotValidForNameContext { .. } => TLS_NAME_MISMATCH,
+            Cert::UnknownIssuer => TLS_UNKNOWN_ISSUER,
+            Cert::Expired | Cert::ExpiredContext { .. } => TLS_EXPIRED,
+            _ => TLS_NOT_ACCEPTED,
+        },
+        TlsError::Tls(rustls::Error::AlertReceived(_)) => TLS_REFUSED,
+        TlsError::Tls(_) => TLS_FAILED,
+        TlsError::Transport(_) | TlsError::Truncated => TLS_BROKE,
+        _ => TLS_NOT_ALLOWED,
+    }
+}
+
+/// The fixed TLS kinds an app is told ([`tls_kind`]).
+pub const TLS_NAME_MISMATCH: &str = "the host's certificate is for another name";
+pub const TLS_UNKNOWN_ISSUER: &str = "the host's certificate is from an issuer not trusted";
+pub const TLS_EXPIRED: &str = "the host's certificate has expired";
+pub const TLS_NOT_ACCEPTED: &str = "the host's certificate was not accepted";
+pub const TLS_REFUSED: &str = "the host refused the secure connection";
+pub const TLS_FAILED: &str = "the secure connection failed";
+pub const TLS_BROKE: &str = "the connection broke";
+pub const TLS_NOT_ALLOWED: &str = "the host sent what TLS does not allow";
+
 /// What a cut POST says: whether the server got it is not known.
 pub const CUT_WHY: &str = "the server may have it";
 
@@ -150,7 +180,7 @@ impl From<HttpError> for Error {
         match error {
             HttpError::Refused(host) => Error::Refused(why(&host)),
             HttpError::Url(text) => Error::BadUrl(why(text)),
-            HttpError::Tls(tls) => Error::Tls(why(&format!("{tls:?}"))),
+            HttpError::Tls(tls) => Error::Tls(why(tls_kind(&tls))),
             HttpError::Connect(text) => Error::Tls(why(text)),
             HttpError::TooLarge => Error::TooLarge,
             HttpError::Timeout => Error::Timeout,
@@ -160,6 +190,19 @@ impl From<HttpError> for Error {
             HttpError::RangeIgnored => Error::Http(why("the server ignored the range")),
             HttpError::Cut => Error::Cut,
         }
+    }
+}
+
+/// `error`, with the kernel's refusal of a send or receive on a counted
+/// stream ([`crate::tls::REFUSED`]) made `host` refused: an agent past its
+/// day's bytes is told so by name, not that the connection broke (r268).
+fn refused_on(error: HttpError, host: &str) -> HttpError {
+    use crate::tls::TlsError;
+    match error {
+        HttpError::Tls(TlsError::Transport(text)) if text == crate::tls::REFUSED => {
+            HttpError::Refused(host.into())
+        }
+        error => error,
     }
 }
 
@@ -196,10 +239,12 @@ pub fn serve(
         clock,
     };
     let mut body = Vec::new();
-    let got = fetch.run(connect, request.method, &url, request.range, &mut |bytes| {
-        body.extend_from_slice(bytes);
-        Ok(())
-    })?;
+    let got = fetch
+        .run(connect, request.method, &url, request.range, &mut |bytes| {
+            body.extend_from_slice(bytes);
+            Ok(())
+        })
+        .map_err(|error| refused_on(error, &url.host))?;
     Ok(Response {
         status: got.head.status,
         url: format!("https://{}{}", got.url.authority(), got.url.path),
@@ -254,10 +299,12 @@ pub fn serve_within(
         clock,
     };
     let mut body = Vec::new();
-    let got = fetch.run_within(connect, request.method, &url, request.range, &mut |bytes| {
-        body.extend_from_slice(bytes);
-        Ok(())
-    })?;
+    let got = fetch
+        .run_within(connect, request.method, &url, request.range, &mut |bytes| {
+            body.extend_from_slice(bytes);
+            Ok(())
+        })
+        .map_err(|error| refused_on(error, &url.host))?;
     // Only a redirect the walk handed back has a Location here: a 304, or a
     // 300 with one, is a response like any other (C's review of #755).
     let location = got
@@ -351,8 +398,87 @@ impl Queue {
 }
 
 #[cfg(test)]
+mod tls_kind_tests {
+    use super::*;
+    use crate::tls::TlsError;
+    use alloc::format;
+    use alloc::vec;
+    use rustls::pki_types::ServerName;
+    use rustls::{AlertDescription, CertificateError};
+
+    #[test]
+    fn an_app_never_sees_a_certificates_names_or_rustlss_words() {
+        let expected = ServerName::try_from("api.example.test").unwrap();
+        let cases = [
+            (
+                rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+                    expected,
+                    presented: vec![String::from("printer.lan")],
+                }),
+                TLS_NAME_MISMATCH,
+            ),
+            (
+                rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer),
+                TLS_UNKNOWN_ISSUER,
+            ),
+            (
+                rustls::Error::InvalidCertificate(CertificateError::Expired),
+                TLS_EXPIRED,
+            ),
+            (
+                rustls::Error::AlertReceived(AlertDescription::HandshakeFailure),
+                TLS_REFUSED,
+            ),
+        ];
+        for (tls, kind) in cases {
+            // The same words reach a person through `plain`, as the store's
+            // and a download's failures carry them.
+            let http = HttpError::Tls(TlsError::Tls(tls.clone()));
+            let download =
+                crate::download::DownloadError::Fetch(HttpError::Tls(TlsError::Tls(tls.clone())));
+            assert_eq!(http.plain(), kind);
+            assert_eq!(download.plain(), kind);
+            let error = Error::from(HttpError::Tls(TlsError::Tls(tls)));
+            let Error::Tls(said) = &error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(said, kind);
+            let text = format!("{error:?}");
+            for leak in [
+                "printer.lan",
+                "api.example.test",
+                "NotValidFor",
+                "UnknownIssuer",
+                "Expired",
+                "AlertReceived",
+                "HandshakeFailure",
+            ] {
+                assert!(!text.contains(leak), "{leak} in {text}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// r268: the kernel's refusal of a counted stream's send or receive is
+    /// the host refused by name; any other broken transport stays one.
+    #[test]
+    fn a_spent_day_is_the_host_refused_not_a_broken_connection() {
+        use crate::tls::{REFUSED, TlsError};
+        let spent = HttpError::Tls(TlsError::Transport(REFUSED));
+        assert_eq!(
+            Error::from(refused_on(spent, "updates.kai.test")),
+            Error::Refused("updates.kai.test".into())
+        );
+        let broke = HttpError::Tls(TlsError::Transport("receive failed"));
+        assert_eq!(
+            Error::from(refused_on(broke, "updates.kai.test")),
+            Error::Tls(TLS_BROKE.into())
+        );
+    }
 
     #[test]
     fn a_grant_takes_names_and_refuses_shared_suffixes() {

@@ -135,7 +135,7 @@ impl FileEditor {
             ));
         }
         let bundle = artifact::bundle(&[(name.as_str(), bytes)]);
-        let session = Session::open(COMPONENT, LABEL, &bundle)?;
+        let session = Session::open_owned(COMPONENT, LABEL, bundle)?;
         let mut service = Service::new("", "");
         service.session = Some(session);
         Ok(Self {
@@ -198,6 +198,17 @@ impl FileEditor {
     pub fn saved(&mut self) {
         if let Some(session) = self.service.session.as_mut() {
             session.keep();
+        }
+    }
+
+    /// The OS has written `bytes`, which the text moved on from while the
+    /// write was out: they are the disk's now, so the text is changed against
+    /// them, `reset` comes back to them, and the edits made can still be undone.
+    pub fn saved_as(&mut self, bytes: &[u8]) {
+        let name = Self::name_of(&self.path);
+        let bundle = artifact::bundle(&[(name.as_str(), bytes)]);
+        if let Some(session) = self.service.session.as_mut() {
+            session.keep_as(bundle);
         }
     }
 

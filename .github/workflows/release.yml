@@ -2,7 +2,8 @@
 #
 # On a `v*` tag: build the release image twice on clean runners and require one
 # SHA-256, rebuild it from the source tarball with no network and require the
-# same, assemble the five assets, sign them as TUF targets of a throwaway test
+# same, assemble the six assets (the image, NOTICES.txt, the source tarball, the
+# CycloneDX SBOM, the release notes and SHA256SUMS over them), sign them as TUF targets of a throwaway test
 # repository and check a client accepts them and refuses a tampered copy, then,
 # in the protected `release` environment, attest the assets and draft the GitHub
 # Release. The founder publishes the draft by hand.
@@ -13,7 +14,9 @@
 # The `vm` job boots the slot disk in QEMU under KVM: `updated` takes release 2
 # from an update disk signed by a throwaway root and boots it, and refuses the
 # same disk with one byte of the image flipped (boot cases `update-disk` and
-# `update-tampered`, ADR 0008 §12).
+# `update-tampered`, ADR 0008 §12). The root rotation cases follow: a move to
+# root v2, a v1 disk refused after it, and a rotation v1 never signed refused
+# (`update-root-rotate`, `update-root-old`, `update-root-one-key`).
 #
 # Once `release/pkgrepo/` is committed (P4 task 18's interim key files,
 # `cargo xtask release-repo`), the image carries it as `pkgrepo/`, its `models`
@@ -34,6 +37,10 @@
 # With no repository committed, it builds the same image with `--test-root`
 # instead, whose `pkgrepo/` a throwaway root signs, checks that every other boot
 # module and part hashes as build-a's did, and boots that.
+# It needs all of `images`, not only build-a: a called workflow's jobs cannot
+# be needed one by one, so it starts after the offline rebuild too and is
+# skipped when that fails. Accepted: on a tag it lengthens the path to
+# `publish` by about the offline rebuild's run time.
 #
 # The `sign` job also uploads the committed `kai-chunks 1` lists in
 # xtask/models/chunks as `models-chunks-<version>`, before any build runs, for
@@ -45,7 +52,9 @@
 #
 # Stubbed until the YubiKey root (root-ceremony.md): the publish to
 # `dane1599d/kernel-ai-updates`. No LLM runs.
-# Every action is pinned by commit SHA.
+# Every action is pinned by commit SHA. On a tag nothing comes from the Actions
+# cache: `vm` and `release-boot` build QEMU from its checked tarball, and every
+# model is downloaded and checked. Caches are saved from main only.
 name: Release
 
 on:
@@ -54,6 +63,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - .github/workflows/release-images.yml
       - .github/release/**
       - xtask/src/release_image.rs
       - xtask/src/image/slots.rs
@@ -73,9 +83,6 @@ env:
   CARGO_TERM_COLOR: always
   # The version: the tag, or the dry run's throwaway one.
   VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0-rc.0' }}
-  # Where the release build reads its crates, and the offline rebuild mounts the
-  # vendored ones, so panic locations and line tables match (decisions.md, S09-1).
-  REGISTRY_SRC: /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f
   # ci.yml's QEMU, for the `vm` and `release-boot` jobs: bump with ci.yml's.
   QEMU_VERSION: "11.0.5"
   QEMU_SHA256: 38a1a09f349660cb0e20b8fe5f224d6a53ec4235eb36f2e33a31e21bb6138147
@@ -131,92 +138,15 @@ jobs:
             done
           done
 
-  build:
-    name: Build the release image (runner ${{ matrix.runner }})
-    runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        runner: [a, b]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      # Outputs go outside the checkout: an untracked file would mark the build
-      # -dirty and change the image.
-      - run: mkdir -p "$RUNNER_TEMP/out" && echo "OUT=$RUNNER_TEMP/out" >> "$GITHUB_ENV"
-      - run: rustup show active-toolchain || rustup toolchain install
-      - run: rustup target add wasm32-unknown-unknown
-      - run: cargo xtask release-image --out "$OUT/kernel-ai.img" | tee "$OUT/build.log"
-      # The image is gigabytes, most of them kai-data's free space: it travels
-      # compressed, and the same zstd on the same bytes writes the same file.
-      - run: zstd -19 --single-thread -q --rm "$OUT/kernel-ai.img" -o "$OUT/kernel-ai.img.zst"
-      - name: The build left the tree clean
-        run: test -z "$(git status --porcelain)"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: build-${{ matrix.runner }}
-          path: |
-            ${{ env.OUT }}/kernel-ai.img.zst
-            ${{ env.OUT }}/NOTICES.txt
-            ${{ env.OUT }}/build.log
-
-  source:
-    name: Source tarball
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: rustup show active-toolchain || rustup toolchain install
-      - run: rustup target add wasm32-unknown-unknown
-      - name: Sources, every crate vendored (build-std's too), Limine, and the commit
-        run: |
-          out="$RUNNER_TEMP/out" && mkdir -p "$out"
-          cargo xtask limine
-          git rev-parse --short=12 HEAD > COMMIT
-          sysroot=$(rustc --print sysroot)
-          mkdir -p .cargo-offline
-          cargo vendor --locked --versioned-dirs \
-            --sync "$sysroot/lib/rustlib/src/rust/library/Cargo.toml" vendor > .cargo-offline/config.toml
-          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-            --exclude=./target --exclude=./.git -cf - . target/limine-*/ \
-            | zstd -19 --single-thread -q -o "$out/kernel-ai-$VERSION-source.tar.zst"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: source
-          path: ${{ runner.temp }}/out/kernel-ai-${{ env.VERSION }}-source.tar.zst
-
-  offline:
-    name: Rebuild from the source tarball, offline
-    needs: source
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: source
-      - name: Unpack, and install the pinned toolchain for the container to borrow
-        run: |
-          mkdir src && zstd -dc "kernel-ai-$VERSION-source.tar.zst" | tar -xf - -C src
-          cd src && (rustup show active-toolchain || rustup toolchain install)
-          rustup target add wasm32-unknown-unknown
-      - name: Build with --network none, crates at the release build's registry path
-        run: |
-          ws=/home/runner/work/kernel-ai/kernel-ai
-          mkdir -p home/.cargo && cp -r ~/.cargo/bin home/.cargo/bin
-          sed "s|directory = \"vendor\"|directory = \"$REGISTRY_SRC\"|" src/.cargo-offline/config.toml > home/.cargo/config.toml
-          docker pull -q buildpack-deps:noble
-          docker run --rm --network none -u "$(id -u):$(id -g)" \
-            -e HOME=/home/runner -e CARGO_HOME=/home/runner/.cargo -e RUSTUP_HOME=/home/runner/.rustup \
-            -e PATH=/home/runner/.cargo/bin:/usr/bin:/bin -e CARGO_NET_OFFLINE=true \
-            -v "$PWD/home/.cargo:/home/runner/.cargo" -v "$HOME/.rustup:/home/runner/.rustup" \
-            -v "$PWD/src:$ws" -v "$PWD/src/vendor:$REGISTRY_SRC:ro" -w "$ws" buildpack-deps:noble \
-            cargo xtask release-image --out offline.img | tee offline.log
-          zstd -19 --single-thread -q --rm src/offline.img -o src/offline.img.zst
-          mkdir out && mv src/offline.img.zst src/NOTICES.txt offline.log out/
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: offline
-          path: out/
+  # The release image on runners a and b and offline from the source tarball,
+  # with the artifacts build-a, build-b, source and offline (release-images.yml,
+  # which repro.yml also calls).
+  images:
+    uses: ./.github/workflows/release-images.yml
 
   assemble:
-    name: One SHA-256, then the five assets
-    needs: [build, offline]
+    name: One SHA-256, then the six assets
+    needs: images
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -231,6 +161,8 @@ jobs:
           test "$(sort -u image-hashes.txt | wc -l)" -eq 1
           cmp build-a/NOTICES.txt build-b/NOTICES.txt
           cmp build-a/NOTICES.txt offline/NOTICES.txt
+          # The SBOM too: both runners made the same bytes.
+          cmp build-a/kernel-ai.cdx.json build-b/kernel-ai.cdx.json
       - name: The image carries the committed root as kai.root.json and as pkgrepo's root
         run: |
           root=release/pkgrepo/metadata/1.root.json
@@ -247,7 +179,8 @@ jobs:
           mkdir release-assets
           cp build-a/kernel-ai.img.zst "release-assets/kernel-ai-$VERSION-x86_64.img.zst"
           cp build-a/NOTICES.txt release-assets/NOTICES.txt
-          cp "source/kernel-ai-$VERSION-source.tar.zst" release-assets/
+          cp build-a/kernel-ai.cdx.json "release-assets/kernel-ai-$VERSION.cdx.json"
+          cp source/kernel-ai-source.tar.zst "release-assets/kernel-ai-$VERSION-source.tar.zst"
           python3 - "$VERSION" > release-assets/RELEASE-NOTES.md <<'EOF'
           import json, sys
           catalog = json.load(open("xtask/models.json"))
@@ -273,13 +206,18 @@ jobs:
       # QEMU as ci.yml's `qemu` job builds and caches it (.github/actions/qemu),
       # restored here with the cache action pinned by SHA. On a miss (GitHub
       # evicted it, and ci.yml may be rebuilding it now) this job builds its
-      # own the same way, about ten minutes, and saves nothing.
+      # own the same way, about ten minutes, and saves nothing. On a tag, where
+      # `publish` needs this job, nothing comes from the cache: any job on main
+      # can write that entry while it is absent, with actions not pinned by SHA,
+      # and a cache archive can write outside ~/qemu. A tag builds QEMU here
+      # from the SHA-256-checked tarball (bug hunt 5, H5-3).
       - id: qemu
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/qemu
           key: qemu-${{ env.QEMU_VERSION }}-ubuntu-24.04-v1
-      - name: Build QEMU ${{ env.QEMU_VERSION }} (the cache missed)
+      - name: Build QEMU ${{ env.QEMU_VERSION }} (a tag, or the cache missed)
         if: steps.qemu.outputs.cache-hit != 'true'
         run: bash .github/actions/qemu/build.sh
       - name: OVMF, QEMU's runtime libraries, and KVM for the runner user
@@ -290,31 +228,41 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      # A restored entry that holds another QEMU, or none, fails here.
+      - name: The QEMU is ${{ env.QEMU_VERSION }}
+        run: |
+          version=$("$HOME/qemu/bin/qemu-system-x86_64" --version | head -1)
+          echo "$version"
+          case "$version" in
+            "QEMU emulator version $QEMU_VERSION" | "QEMU emulator version $QEMU_VERSION "*) ;;
+            *) echo "~/qemu holds '$version', not QEMU $QEMU_VERSION"; exit 1 ;;
+          esac
       - run: rustup show active-toolchain || rustup toolchain install
       - run: rustup target add wasm32-unknown-unknown
-      - name: update-disk, then update-tampered
+      - name: update-disk, update-tampered, then the root rotation cases
         run: |
-          for case in update-disk update-tampered; do
+          for case in update-disk update-tampered update-root-rotate update-root-old update-root-one-key; do
             XTASK_CASE="$case" cargo xtask test --accel kvm --timeout 300
           done
 
   release-boot:
     name: The release boots and imports qwen3-0.6b under its models role
-    needs: build
+    needs: images
     runs-on: ubuntu-24.04
-    # 90, and up to 20 more for a QEMU build on a cache miss.
+    # 90, and up to 20 more for a QEMU build (a tag, or a cache miss).
     timeout-minutes: 110
     env:
       MODEL_ID: qwen3-0.6b
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      # QEMU as in `vm`: restored, or built here on a miss.
+      # QEMU as in `vm`: restored, or built here on a miss or a tag.
       - id: qemu
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/qemu
           key: qemu-${{ env.QEMU_VERSION }}-ubuntu-24.04-v1
-      - name: Build QEMU ${{ env.QEMU_VERSION }} (the cache missed)
+      - name: Build QEMU ${{ env.QEMU_VERSION }} (a tag, or the cache missed)
         if: steps.qemu.outputs.cache-hit != 'true'
         run: bash .github/actions/qemu/build.sh
       - name: OVMF, QEMU's runtime libraries, and KVM for the runner user
@@ -325,6 +273,14 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      - name: The QEMU is ${{ env.QEMU_VERSION }}
+        run: |
+          version=$("$HOME/qemu/bin/qemu-system-x86_64" --version | head -1)
+          echo "$version"
+          case "$version" in
+            "QEMU emulator version $QEMU_VERSION" | "QEMU emulator version $QEMU_VERSION "*) ;;
+            *) echo "~/qemu holds '$version', not QEMU $QEMU_VERSION"; exit 1 ;;
+          esac
       - run: rustup show active-toolchain || rustup toolchain install
       - run: rustup target add wasm32-unknown-unknown
       - name: Read the pinned file from the catalog
@@ -336,8 +292,13 @@ jobs:
             echo "sha256=$(jq -r .sha256 "$RUNNER_TEMP/entry.json")"
             echo "url=https://huggingface.co/$(jq -r .repo "$RUNNER_TEMP/entry.json")/resolve/$(jq -r .revision "$RUNNER_TEMP/entry.json")/$(jq -r .file "$RUNNER_TEMP/entry.json")"
           } >> "$GITHUB_OUTPUT"
+      # Restored anywhere but a tag (as QEMU above), and saved from main only, as
+      # token-count.yml's: a pull request's or a tag's entry serves only its
+      # own ref, and the store has a 10 GB cap (bug hunt 5, H5-1).
       - name: Reuse the model file from an earlier run
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: model-cache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/kai-models
           key: model-${{ steps.pin.outputs.sha256 }}
@@ -352,6 +313,12 @@ jobs:
             curl -fL --retry 3 -o "$RUNNER_TEMP/kai-models/$FILE" "$URL"
           fi
           echo "$SHA256  $RUNNER_TEMP/kai-models/$FILE" | sha256sum -c -
+      - name: Keep the model for later runs, saved from main only
+        if: github.ref == 'refs/heads/main' && steps.model-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/kai-models
+          key: model-${{ steps.pin.outputs.sha256 }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: build-a
@@ -511,25 +478,35 @@ jobs:
         with:
           name: models-chunks-${{ env.VERSION }}
           path: ${{ runner.temp }}/models-chunks
+      # model-chunks.yml's key; restored anywhere but a tag, saved from main only,
+      # as release-boot's model.
       - name: Reuse the pinned models from an earlier run
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: model-cache
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/kai-models
-          key: model-chunks-${{ hashFiles('xtask/models.json') }}
+          key: model-chunks-${{ hashFiles('xtask/models.json', '.github/release/fetch_models.py') }}
       - name: Download every pinned model and check its SHA-256 (hashed, never run)
         run: python3 -I .github/release/fetch_models.py "$RUNNER_TEMP/kai-models"
+      - name: Keep the models for later runs, saved from main only
+        if: github.ref == 'refs/heads/main' && steps.model-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/kai-models
+          key: model-chunks-${{ hashFiles('xtask/models.json', '.github/release/fetch_models.py') }}
       - run: rustup show active-toolchain || rustup toolchain install
       - name: The committed chunk lists are the pinned files' own, 2 MiB chunk by chunk
         run: cargo xtask pkgrepo chunks --models "$RUNNER_TEMP/kai-models"
-      - name: The uploaded lists are the commit's own blobs, one for each catalog model
+      - name: The uploaded lists are the commit's own blobs, one for each catalog model and embedder
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/models-chunks"
           committed=$(git ls-tree --name-only "$GITHUB_SHA" xtask/models/chunks/ | wc -l)
-          models=$(python3 -I -c 'import json; print(len(json.load(open("xtask/models.json"))["models"]))')
+          models=$(python3 -I -c 'import json; c = json.load(open("xtask/models.json")); print(len(c["models"]) + len(c.get("embedders", [])))')
           uploaded=$(ls "$dir" | wc -l)
           [ "$committed" = "$models" ] && [ "$uploaded" = "$models" ] || {
-            echo "$models models, $committed committed lists, $uploaded uploaded"; exit 1; }
+            echo "$models models and embedders, $committed committed lists, $uploaded uploaded"; exit 1; }
           for f in "$dir"/*.chunks; do
             git cat-file -p "$GITHUB_SHA:xtask/models/chunks/$(basename "$f")" | cmp - "$f"
           done
