@@ -1929,6 +1929,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaiplaylist"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaiprofile"
 version = "0.1.0-dev"
 
