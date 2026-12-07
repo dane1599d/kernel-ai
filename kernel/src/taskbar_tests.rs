@@ -10,9 +10,9 @@
 //! 3. a click on the Kai button opens Start (its sheet lists the apps), a
 //!    second closes it;
 //! 4. a click on the Kai chip opens the pane; with it open, Notes' maximize
-//!    control moves its window to the work area's corner (its window service
-//!    takes no configure, so the frame keeps its size), and a second click on
-//!    the chip closes the pane.
+//!    control moves its window to the work area's corner and comphost resizes
+//!    it to the layout's maximized size, and a second click on the chip closes
+//!    the pane.
 //!
 //! The taskbar's items are the Kai button and the pins of the image's five
 //! apps, terminal, files, notes, monitor and settings: Notes is item 3 of 6.
@@ -31,6 +31,9 @@ const NOTES_ITEM: i32 = 3;
 const NOTES_SPOT: i32 = 1;
 /// Time for `desktop` to take a click in and draw it.
 const SETTLE_MS: u64 = 1_500;
+/// Time for comphost to lay Notes out at the maximized size and commit it,
+/// before the pane closes and the window is configured to the closed-pane size.
+const RESIZE_MS: u64 = 4_000;
 
 pub fn check() -> Result<(), &'static str> {
     threads::spawn("terminal", terminal::run, 0)?;
@@ -62,6 +65,7 @@ pub fn check() -> Result<(), &'static str> {
         "Notes' maximize control, the pane open",
         DESK.maximize(NOTES_SPOT, APP_FRAME_W),
     );
+    threads::sleep_ms(RESIZE_MS);
     click("the Kai chip again", DESK.kai_chip());
     log!(
         "{CASE}: the taskbar opened, minimized, restored, and moved to the corner by its maximize control"
