@@ -38,51 +38,81 @@ field() { gh pr view "$1" --repo "$R" --json "$2" --jq ".$2"; }
 # Three hours: on 11-10 a full runner queue took a batch with nothing red past
 # the old 90-minute cap, and the batcher split it as if it had failed.
 # A run that ended in startup_failure (GitHub never started it, 12-07) is
-# "completed" with no jobs, so it is never the run to read. When ci.yml has only
-# such runs at the sha for $3 polls in a row (default 2) this returns 3: the
-# caller reopens the batch PR once (await_ci).
+# "completed" with no jobs, so it is never the run to read. This returns 3 when
+# GitHub did not start ci.yml: its runs at the sha are all startup_failure for
+# $3 polls in a row (default 2), or there is none at all for 10 polls while
+# other workflows have runs there (#2043 on 12-07: its opened event gave kaifs
+# and pkgrepo runs and no CI run; ci.yml has no path filter, so that is never a
+# skip). The caller reopens the batch PR once (await_ci).
 wait_ci() {  # $1 branch, $2 sha, $3 polls -> prints run id when completed
-  local i l c sf=0
+  local i l c sf=0 nr=0
   for i in $(seq 1 180); do
-    l=$(gh run list --repo "$R" --branch "$1" --workflow ci.yml --limit 8 --json headSha,status,databaseId,conclusion \
-        --jq ".[] | select(.headSha==\"$2\") | (.databaseId|tostring)+\" \"+.status+\" \"+(.conclusion // \"\")")
-    c=$(echo "$l" | awk 'NF && $3 != "startup_failure"' | head -1)
-    case "$c" in
-      *" completed"*) echo "${c%% *}"; return 0;;
-    esac
-    if [ -z "$c" ] && [ -n "$l" ]; then
-      sf=$((sf+1))
-      [ "$sf" -ge "${3:-2}" ] && return 3
-    else
-      sf=0
+    if l=$(gh run list --repo "$R" --branch "$1" --workflow ci.yml --limit 8 --json headSha,status,databaseId,conclusion \
+        --jq ".[] | select(.headSha==\"$2\") | (.databaseId|tostring)+\" \"+.status+\" \"+(.conclusion // \"\")"); then
+      c=$(echo "$l" | awk 'NF && $3 != "startup_failure"' | head -1)
+      case "$c" in
+        *" completed"*) echo "${c%% *}"; return 0;;
+      esac
+      if [ -n "$c" ]; then
+        sf=0; nr=0
+      elif [ -n "$l" ]; then
+        nr=0; sf=$((sf+1))
+        [ "$sf" -ge "${3:-2}" ] && return 3
+      else
+        sf=0
+        if [ -n "$(gh run list --repo "$R" --branch "$1" --limit 30 --json headSha \
+              --jq ".[] | select(.headSha==\"$2\") | .headSha" 2>/dev/null)" ]; then
+          nr=$((nr+1))
+          [ "$nr" -ge 10 ] && return 3
+        fi
+      fi
     fi
     sleep 60
   done
   return 1
 }
 
-# Closes and reopens the batch PR, once per batch (a `reopened` event runs the
-# pull_request workflows again; that is how the batch of 12-07 got its CI after
-# GitHub's startup_failure). Noted in the resume state, so a resume does not do
-# it twice. Returns 1 when it was done before or the PR could not be reopened.
+# Closes and reopens the batch PR, once per batch: the `reopened` event runs the
+# pull_request workflows again, which is how the batch of 12-07 got its CI after
+# GitHub's startup_failure. The resume state says `closing` until the reopen is
+# done and `1` after, so a resume reopens a PR a stop left closed, and never
+# closes it twice. Returns 1 when it was done before or the reopen failed.
 reopen_batch_pr() {  # $1 why
   [ -z "$reopened" ] && [ -n "$bpr" ] || return 1
   echo "    $1: closing and reopening batch PR #$bpr once"
-  reopened=1; save_state pushed
+  reopened=closing; save_state pushed
   gh pr close "$bpr" --repo "$R" >/dev/null 2>&1
-  gh pr reopen "$bpr" --repo "$R" >/dev/null 2>&1 || { sleep 30; gh pr reopen "$bpr" --repo "$R" >/dev/null 2>&1; } || return 1
+  if gh pr reopen "$bpr" --repo "$R" >/dev/null 2>&1 || { sleep 30; gh pr reopen "$bpr" --repo "$R" >/dev/null 2>&1; }; then
+    reopened=1; save_state pushed
+  else
+    echo "    could not reopen batch PR #$bpr"
+    return 1
+  fi
+}
+
+# Whether the batch changes a workflow file: GitHub also gives startup_failure
+# for a workflow file it cannot read, so then the batch is red, and batch-auto
+# splits it down to the PR, instead of a wait that ran out.
+changes_workflows() {
+  git -C "$G" diff --name-only "$base" "$c" -- .github/workflows | grep -q .
 }
 
 # Sets $id to the batch's CI run. Returns 0 with it, 1 when CI did not finish,
-# and 2 when GitHub did not start it (only startup_failure runs, before and
-# after one reopen).
+# 2 when GitHub did not start it (startup_failure or no run, before and after
+# one reopen), and 4 for that when the batch changes a workflow file.
 await_ci() {
-  id=$(wait_ci "$name" "$c" "${1:-2}"); rc=$?
-  if [ $rc = 3 ]; then
-    reopen_batch_pr "ci.yml has only startup_failure runs at ${c:0:7}" || return 2
+  local polls=2
+  # A resumed batch that was reopened gets the window after a reopen.
+  [ -n "$reopened" ] && polls=8
+  id=$(wait_ci "$name" "$c" $polls); rc=$?
+  if [ $rc = 3 ] && reopen_batch_pr "GitHub did not start ci.yml at ${c:0:7}"; then
     sleep 60
     id=$(wait_ci "$name" "$c" 8); rc=$?
-    [ $rc = 3 ] && { echo "    ci.yml did not start after the reopen (startup_failure)"; return 2; }
+  fi
+  if [ $rc = 3 ]; then
+    echo "    ci.yml=startup_failure (GitHub did not start it, after a reopen)"
+    changes_workflows && return 4
+    return 2
   fi
   return $rc
 }
@@ -129,25 +159,36 @@ observe_only() {  # $1 run id
 # startup_failure (GitHub never started it; gh lists newest first); its older
 # runs, a queued one a hand re-run left behind included, are ignored (12-07: a
 # green kaifs sat behind a startup_failure and in front of a queued run, and the
-# batch stopped). A workflow with only startup_failure runs gets the batch PR
-# reopened once, like ci.yml, and is not green if it still has none.
+# batch stopped). A failure in a run that started is read first, and decides.
+# A workflow with only startup_failure runs is run again once by its own
+# workflow_dispatch on the batch branch (not a reopen, which would re-run all of
+# ci.yml and cancel the other gates' runs), and is not green if it still has
+# none: red when the batch changes a workflow file, else unfinished.
 # Returns 1 when one failed, and 2 when one is still queued or running after
 # the wait, never started, or the listing itself failed: a no-boot batch gets
 # here after lint alone, so an unfinished gate must not read as green (#1108's
 # review). gh gives a queued or running run an empty conclusion, so its status
 # is shown then.
 others_ok() {  # $1 branch, $2 sha
-  local listed="" so_polls=0 all so="" done_re="=(success|skipped|neutral|failure|cancelled|timed_out|action_required)$"
+  local listed="" so_polls=0 all so="" wf red_re="=(failure|cancelled|timed_out|action_required)$" \
+    done_re="=(success|skipped|neutral|failure|cancelled|timed_out|action_required)$"
   for i in $(seq 1 60); do
     if all=$(gh run list --repo "$R" --branch "$1" --limit 30 --json headSha,workflowName,status,conclusion \
         --jq ".[] | select(.headSha==\"$2\" and .workflowName!=\"CI\" and (.workflowName|test(\"Fluency\")|not)) | .workflowName+\"=\"+(if (.conclusion // \"\") == \"\" then .status else .conclusion end)"); then
       listed=1
       o=$(echo "$all" | grep -v '=startup_failure$' | awk -F= 'NF && !seen[$1]++')
       so=$(echo "$all" | grep '=startup_failure$' | sed 's/=startup_failure$//' | sort -u | grep -vxFf <(echo "$o" | sed 's/=.*//') )
+      echo "$o" | grep -qE "$red_re" && break
       if [ -n "$so" ]; then
-        reopen_batch_pr "no run of $(echo "$so" | paste -sd, -) started (startup_failure)" && so_polls=0
-        # The reopen's new runs take a minute to appear.
-        so_polls=$((so_polls+1)); [ "$so_polls" -ge 6 ] && break
+        while IFS= read -r wf; do
+          case "$rerun_wfs" in *"|$wf|"*) continue;; esac
+          echo "    no run of $wf started (startup_failure): running it again on $1"
+          rerun_wfs="$rerun_wfs|$wf|"; save_state pushed
+          gh workflow run "$wf" --repo "$R" --ref "$1" >/dev/null 2>&1 || echo "    could not run $wf again"
+          so_polls=0
+        done <<< "$so"
+        # The new run takes a minute or more to appear.
+        so_polls=$((so_polls+1)); [ "$so_polls" -ge 8 ] && break
       elif { [ -z "$o" ] || ! echo "$o" | grep -qvE "$done_re"; }; then
         break
       fi
@@ -158,8 +199,13 @@ others_ok() {  # $1 branch, $2 sha
   done
   [ -n "$o" ] && echo "$o" | sed 's/^/    /'
   [ -n "$listed" ] || { echo "    the workflow listing failed"; return 2; }
-  echo "$o" | grep -qE "=(failure|cancelled|timed_out|action_required)$" && return 1
+  echo "$o" | grep -qE "$red_re" && return 1
   if [ -n "$so" ]; then
+    echo "$so" | sed 's/^/    /; s/$/=startup_failure/'
+    if changes_workflows; then
+      echo "    the batch changes .github/workflows/, and GitHub did not start $(echo "$so" | paste -sd, -)"
+      return 1
+    fi
     echo "    did not start (only startup_failure runs): $(echo "$so" | paste -sd, -)"
     return 2
   fi
@@ -218,7 +264,7 @@ save_state() {  # $1 phase: pushed (CI not yet passed) or green
     printf 'name=%q\nbase=%q\nc=%q\nbpr=%q\n' "$name" "$base" "$c" "$bpr"
     printf 'model=%q\nrerun=%q\nfluency=%q\n' "$model" "$rerun" "$fluency"
     printf 'prs=%q\nheads_s=%q\nbrs_s=%q\n' "${batch[*]}" "${heads[*]}" "${brs[*]}"
-    printf 'noboot=%q\nreopened=%q\n' "$noboot" "$reopened"
+    printf 'noboot=%q\nreopened=%q\nrerun_wfs=%q\n' "$noboot" "$reopened" "$rerun_wfs"
   } > "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"
 }
 
@@ -313,11 +359,22 @@ compile_errors() {  # $1 run id
     | sort -u | head -20 | sed 's/^/    compile error: /'
 }
 
+# Stops on await_ci's verdict unless it found the run. "CI did not finish" is
+# the text batch-auto counts: two in a row stop the batcher, so a ci.yml GitHub
+# never starts cannot have it compose the same batch forever.
+ci_stop() {  # $1 await_ci's status
+  case $1 in
+    0) ;;
+    2) stop "CI did not finish (GitHub did not start ci.yml: startup_failure); STOPPING";;
+    4) stop "batch NOT green: GitHub did not start ci.yml, and the batch changes .github/workflows/; STOPPING (fall back to merge-chain.sh)";;
+    *) stop "CI did not finish; STOPPING";;
+  esac
+}
+
 verify() {
   echo "  batch PR #$bpr, head ${c:0:7}, waiting for CI"
   await_ci; rc=$?
-  [ $rc = 2 ] && stop "CI did not start (startup_failure); STOPPING"
-  [ $rc = 0 ] || stop "CI did not finish; STOPPING"
+  ci_stop $rc
   echo "  run $id"
   gates_green "$id"; rc=$?
   [ $rc = 2 ] && stop "CI did not finish (the job listing failed); STOPPING"
@@ -330,8 +387,7 @@ verify() {
       gh run rerun "$id" --repo "$R" --failed >/dev/null 2>&1
       sleep 90
       await_ci; rc=$?
-      [ $rc = 2 ] && stop "CI did not start (startup_failure); STOPPING"
-      [ $rc = 0 ] || stop "CI did not finish; STOPPING"
+      ci_stop $rc
       echo "  re-run $id"
       gates_green "$id"; rc=$?
       [ $rc = 2 ] && stop "CI did not finish (the job listing failed); STOPPING"
@@ -413,6 +469,12 @@ resume() {
     [ "$(git -C "$G" ls-remote origin "refs/heads/$name" | cut -f1)" = "$c" ] || stop "the batch branch $name is gone; STOPPING"
     [ -n "$bpr" ] || bpr=$(gh pr list --repo "$R" --head "$name" --state open --json number --jq '.[0].number // empty' 2>/dev/null)
     [ -n "$bpr" ] || stop "batch PR could not be created; STOPPING"
+    # Stopped between the close and the reopen: the PR is still closed.
+    if [ "$reopened" = closing ] || [ "$(field "$bpr" state)" = CLOSED ]; then
+      echo "  batch PR #$bpr was left closed by a reopen that did not finish: reopening it"
+      gh pr reopen "$bpr" --repo "$R" >/dev/null 2>&1 || stop "batch PR #$bpr could not be reopened; STOPPING"
+      reopened=1; save_state pushed
+    fi
     verify
   fi
   land "$@"
@@ -529,7 +591,7 @@ main() {
   echo $$ > "$S/batch-ff.pid"
   trap 'rm -f "$S/batch-ff.pid"' EXIT
   batch=(); heads=(); brs=()
-  model=""; rerun=""; fluency=""; noboot=""; reopened=""
+  model=""; rerun=""; fluency=""; noboot=""; reopened=""; rerun_wfs=""
   [ "$1" = --resume ] && resume
   # `--noboot`: a batch of PRs the boot jobs cannot see, gated on lint alone.
   [ "$1" = --noboot ] && { noboot=1; shift; }
