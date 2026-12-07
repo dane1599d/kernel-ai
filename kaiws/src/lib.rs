@@ -1,0 +1,45 @@
+//! WebSocket groundwork (RFC 6455): the client's opening handshake and the
+//! frame layer. Sans-IO: bytes in, events out, bytes to send appended to a
+//! `Vec`. The peer is the adversary: every failure is a named
+//! [`HandshakeError`] or a [`Failure`] carrying the close code of the RFC
+//! (1002, 1007 or 1009), never a panic.
+//!
+//! * [`ClientHandshake`] builds the upgrade request (the caller supplies the 16
+//!   octets of the key and the subprotocols to offer) and checks the 101
+//!   reply: exactly one `Upgrade` header with the value `websocket`, the
+//!   `Connection` token, the accept value and a subprotocol that was offered.
+//!   No extension is asked for, so any `Sec-WebSocket-Extensions` in the reply
+//!   is refused (permessage-deflate by name). Extensions, and with them the
+//!   reserved bits, come later: any reserved bit is a protocol error now.
+//! * [`Session`] reads frames and sends them, for either [`Role`]: all three
+//!   length forms (in their shortest form only), masking with caller-supplied
+//!   keys, messages put back together from fragments with control frames
+//!   between, UTF-8 checked as the octets arrive, ping and pong, and the close
+//!   handshake.
+//!
+//! Memory is bounded: a message is held up to [`Config::max_message`] and a
+//! frame that would pass it is refused from its header, before its payload is
+//! read; the buffer grows with the octets that arrive and never past the cap.
+//! Work is linear in the input: each octet is read once, and the UTF-8 check
+//! looks again at no more than 3 octets of a split character.
+//!
+//! Not here: sockets, TLS, permessage-deflate and the wiring into a network
+//! stack. The caller limits ping floods and the time a close may take. A
+//! [`Failure`] after our own close frame was sent no longer has a code to
+//! answer with: it only means "drop the connection".
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod base64;
+pub mod frame;
+mod handshake;
+mod session;
+pub mod sha1;
+
+pub use handshake::{
+    Accepted, ClientHandshake, GUID, HandshakeError, MAX_HEAD, MAX_HEADERS, accept_key,
+};
+pub use session::{Config, Event, Failure, Kind, Role, SendError, Session, Why, valid_close_code};
