@@ -14,6 +14,8 @@ const K: [u32; 64] = [
 ];
 const S: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
 
+use zeroize::Zeroize;
+
 pub struct Md5 {
     state: [u32; 4],
     buf: [u8; 64],
@@ -41,14 +43,16 @@ impl Md5 {
             if self.fill < 64 {
                 return;
             }
-            let b = self.buf;
+            let mut b = self.buf;
             self.block(&b);
+            b.zeroize();
             self.fill = 0;
         }
         while data.len() >= 64 {
             let mut b = [0u8; 64];
             b.copy_from_slice(&data[..64]);
             self.block(&b);
+            b.zeroize();
             data = &data[64..];
         }
         self.buf[..data.len()].copy_from_slice(data);
@@ -97,6 +101,16 @@ impl Md5 {
         self.state[1] = self.state[1].wrapping_add(bb);
         self.state[2] = self.state[2].wrapping_add(c);
         self.state[3] = self.state[3].wrapping_add(d);
+        m.zeroize();
+    }
+}
+
+impl Drop for Md5 {
+    fn drop(&mut self) {
+        self.state.zeroize();
+        self.buf.zeroize();
+        self.len = 0;
+        self.fill = 0;
     }
 }
 

@@ -577,11 +577,15 @@ fn origins() {
         );
     }
     for (u, lb) in [
-        ("http://localhost", true),
+        ("http://localhost", false),
         ("http://127.0.0.1", true),
         ("http://127.255.0.9", true),
         ("http://[::1]", true),
-        ("http://foo.localhost", true),
+        ("http://foo.localhost", false),
+        ("http://127.0.0.01", false),
+        ("http://[0::0:1]", true),
+        ("http://[::ffff:127.0.0.1]", false),
+        ("http://[::]", false),
         ("http://127.0.0", false),
         ("http://127.0.0.256", false),
         ("http://128.0.0.1", false),
@@ -605,5 +609,35 @@ fn parameters_of_authentication_info() {
     assert_eq!(
         parse_params("a b", &l),
         Err(Error::Malformed("a parameter needs ="))
+    );
+}
+
+#[test]
+fn max_params_is_checked_before_the_first_parameter() {
+    let none = Limits {
+        max_params: 0,
+        ..Limits::default()
+    };
+    assert_eq!(
+        parse_challenges(&["Basic realm=a"], &none),
+        Err(Error::TooMany("parameters"))
+    );
+    assert_eq!(
+        parse_params("a=b", &none),
+        Err(Error::TooMany("parameters"))
+    );
+    assert_eq!(parse_challenges(&["Basic"], &none).map(|c| c.len()), Ok(1));
+    assert_eq!(
+        parse_challenges(&["Negotiate abc"], &none).map(|c| c.len()),
+        Ok(1)
+    );
+    let one = Limits {
+        max_params: 1,
+        ..Limits::default()
+    };
+    assert_eq!(parse_params("a=b", &one).map(|p| p.len()), Ok(1));
+    assert_eq!(
+        parse_params("a=b, c=\"unterminated", &one),
+        Err(Error::TooMany("parameters"))
     );
 }

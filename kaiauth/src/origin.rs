@@ -107,23 +107,17 @@ impl Origin {
         self.port
     }
 
-    /// `localhost`, `127.0.0.0/8` and `[::1]`.
+    /// A loopback address literal: `127.0.0.0/8` or `[::1]`. Names are not
+    /// trusted (`localhost` may resolve anywhere a resolver says), and a
+    /// zero-padded octet is not an address.
     pub fn is_loopback(&self) -> bool {
+        use core::net::{Ipv4Addr, Ipv6Addr};
+        use core::str::FromStr;
         let h = self.host.as_str();
-        if h == "localhost" || h == "[::1]" || h.ends_with(".localhost") {
-            return true;
+        match h.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            Some(v6) => Ipv6Addr::from_str(v6).is_ok_and(|a| a == Ipv6Addr::LOCALHOST),
+            None => Ipv4Addr::from_str(h).is_ok_and(|a| a.octets()[0] == 127),
         }
-        let mut parts = h.split('.');
-        let first = parts.next();
-        let rest: alloc::vec::Vec<&str> = parts.collect();
-        first == Some("127")
-            && rest.len() == 3
-            && rest.iter().all(|p| {
-                !p.is_empty()
-                    && p.len() <= 3
-                    && p.bytes().all(|b| b.is_ascii_digit())
-                    && p.parse::<u16>().is_ok_and(|n| n < 256)
-            })
     }
 
     /// May a request carrying credentials sent to `self` follow a redirect

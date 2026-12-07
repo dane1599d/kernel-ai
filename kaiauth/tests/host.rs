@@ -96,11 +96,11 @@ fn basic_needs_https_except_on_loopback() {
         );
     }
     for url in [
-        "http://localhost",
         "http://127.0.0.1:631",
         "http://127.9.9.9",
         "http://[::1]:8008",
-        "http://LOCALHOST/x",
+        "http://127.255.255.254",
+        "http://[0:0:0:0:0:0:0:1]",
     ] {
         let st = store_for(url, REALM);
         let basic = format!("Basic realm=\"{REALM}\"");
@@ -367,6 +367,10 @@ fn realm_text_is_cleaned_before_it_is_shown() {
     assert_eq!(c[0].realm_display().unwrap(), "Bankevilok");
     assert!(c[0].realm().unwrap().contains('\u{202e}'));
     assert_eq!(clean("a\u{7}b\u{85}c"), "abc");
+    assert_eq!(
+        clean("a\u{fff0}b\u{fff8}c\u{e0000}d\u{e0fff}e\u{e0100}f"),
+        "abcdef"
+    );
     assert_eq!(clean(&"x".repeat(500)).len(), 100);
     assert_eq!(
         clean("caf\u{e9} \u{65e5}\u{672c}"),
@@ -430,4 +434,101 @@ fn secret_basics() {
     assert_eq!((s.len(), s.is_empty()), (3, false));
     assert_eq!(s.clone().expose(), b"abc");
     let _ = Origin::parse("https://x").unwrap();
+}
+
+#[test]
+fn a_stale_retry_takes_the_challenge_of_our_algorithm() {
+    let o = origin(O);
+    let mut s = digest_session(O, &digest_header("SHA-256"));
+    s.authorize(&o, "GET", "/dir/index.html").unwrap();
+    // MD5 first, with a nonce we must not take; ours second.
+    let md5 = format!(
+        "Digest realm=\"{REALM}\", qop=auth, algorithm=MD5, nonce=\"md5nonce\", stale=true"
+    );
+    let sha = format!(
+        "Digest realm=\"{REALM}\", qop=auth, algorithm=SHA-256, nonce=\"newnonce123456\", stale=true"
+    );
+    assert_eq!(
+        s.next(401, &[&md5, &sha], "freshcnonce0001"),
+        Ok(Next::Retry)
+    );
+    let h = s.authorize(&o, "GET", "/dir/index.html").unwrap();
+    assert!(
+        h.value().contains("nonce=\"newnonce123456\"") && h.value().contains("algorithm=SHA-256")
+    );
+    assert_eq!(
+        response_of(h.value()),
+        "71459cdee470b704569772de828b59f3191923a060bdcc3fa7844c62a95739e6"
+    );
+    // Only the other algorithm offered: not ours.
+    let mut s = digest_session(O, &digest_header("SHA-256"));
+    assert_eq!(s.next(401, &[&md5], CNONCE), Ok(Next::Rejected));
+}
+
+#[test]
+fn the_count_restarts_only_for_a_new_nonce() {
+    let o = origin(O);
+    let mut s = digest_session(O, &digest_header("SHA-256"));
+    s.authorize(&o, "GET", "/").unwrap();
+    s.authorize(&o, "GET", "/").unwrap();
+    // The same nonce again (nextnonce or stale): the count goes on.
+    s.check_info(&format!("nextnonce=\"{NONCE}\"")).unwrap();
+    assert!(
+        s.authorize(&o, "GET", "/")
+            .unwrap()
+            .value()
+            .contains("nc=00000003")
+    );
+    let same = format!(
+        "Digest realm=\"{REALM}\", qop=auth, algorithm=SHA-256, nonce=\"{NONCE}\", stale=true"
+    );
+    assert_eq!(s.next(401, &[&same], "freshcnonce0001"), Ok(Next::Retry));
+    assert!(
+        s.authorize(&o, "GET", "/")
+            .unwrap()
+            .value()
+            .contains("nc=00000004")
+    );
+}
+
+#[test]
+fn nextnonce_keeps_the_sess_ha1() {
+    let o = origin(O);
+    let mut s = digest_session(O, &digest_header("SHA-256-sess"));
+    s.authorize(&o, "GET", "/dir/index.html").unwrap();
+    s.check_info("nextnonce=\"newnonce123456\"").unwrap();
+    let h = s.authorize(&o, "GET", "/dir/index.html").unwrap();
+    // H(HA1-of-the-first-nonce : newnonce : 1 : cnonce : auth : HA2).
+    assert!(h.value().contains("nc=00000001") && h.value().contains("nonce=\"newnonce123456\""));
+    assert_eq!(
+        response_of(h.value()),
+        "6e4b4a8f63c38499ac12e78b75db33d2dde36c6cd6197730b7bf3edeaf549696"
+    );
+}
+
+#[test]
+fn long_headers_grow_without_losing_the_value() {
+    let o = origin(O);
+    let mut s = digest_session(O, &digest_header("SHA-256"));
+    let target = format!("/{}", "a".repeat(3000));
+    let h = s.authorize(&o, "GET", &target).unwrap();
+    assert!(h.value().len() > 3000 && h.value().contains(&format!("uri=\"{target}\"")));
+    assert!(h.value().ends_with(&format!("opaque=\"{OPAQUE}\"")));
+    let mut st = Store::new();
+    st.add(
+        &o,
+        "r",
+        Cred::password("u".repeat(500).as_str(), "p".repeat(500).as_str()),
+    );
+    let mut b = Session::start(
+        &o,
+        Kind::Server,
+        &chals(&["Basic realm=\"r\""]),
+        &st,
+        CNONCE,
+        &lim(),
+    )
+    .unwrap();
+    let h = b.authorize(&o, "GET", "/").unwrap();
+    assert_eq!(h.value().len(), 6 + (1001usize).div_ceil(3) * 4);
 }

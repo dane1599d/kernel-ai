@@ -94,6 +94,38 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     d == 0
 }
 
+/// A growing buffer for something secret: when it must grow it copies into a
+/// new one and overwrites the old, so no stale copy is left behind.
+pub(crate) struct Out(Vec<u8>);
+
+impl Out {
+    pub(crate) fn with_capacity(n: usize) -> Out {
+        Out(Vec::with_capacity(n))
+    }
+    pub(crate) fn put(&mut self, data: &[u8]) {
+        if self.0.len() + data.len() > self.0.capacity() {
+            let want = (self.0.capacity() * 2).max(self.0.len() + data.len());
+            let mut bigger = Vec::with_capacity(want);
+            bigger.extend_from_slice(&self.0);
+            self.0.zeroize();
+            self.0 = bigger;
+        }
+        self.0.extend_from_slice(data);
+    }
+    pub(crate) fn byte(&mut self, b: u8) {
+        self.put(&[b]);
+    }
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        core::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) fn hex(bytes: &[u8]) -> Vec<u8> {
@@ -108,19 +140,19 @@ pub(crate) fn hex(bytes: &[u8]) -> Vec<u8> {
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Standard base64 with padding (RFC 4648), into `out`.
-pub(crate) fn base64(data: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn base64(data: &[u8], out: &mut Out) {
     for c in data.chunks(3) {
         let n = (u32::from(c[0]) << 16)
             | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
             | u32::from(*c.get(2).unwrap_or(&0));
-        out.push(B64[(n >> 18) as usize & 63]);
-        out.push(B64[(n >> 12) as usize & 63]);
-        out.push(if c.len() > 1 {
+        out.byte(B64[(n >> 18) as usize & 63]);
+        out.byte(B64[(n >> 12) as usize & 63]);
+        out.byte(if c.len() > 1 {
             B64[(n >> 6) as usize & 63]
         } else {
             b'='
         });
-        out.push(if c.len() > 2 {
+        out.byte(if c.len() > 2 {
             B64[n as usize & 63]
         } else {
             b'='

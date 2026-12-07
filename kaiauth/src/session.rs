@@ -8,7 +8,7 @@ use crate::chal::{Challenge, parse_challenges, parse_params};
 use crate::digest::Alg;
 use crate::error::{Error, Limits};
 use crate::origin::Origin;
-use crate::secret::{Header, Secret, base64, ct_eq, hex};
+use crate::secret::{Header, Out, Secret, base64, ct_eq, hex};
 use crate::store::{Cred, Store};
 
 /// Whose credentials: the origin server's (`401`, `Authorization`) or a
@@ -190,8 +190,10 @@ impl Session {
     /// Picks the strongest scheme the challenges offer and builds the
     /// session: Bearer (when a token is held), else Digest with SHA-256, else
     /// Digest with MD5, else Basic. Basic is never taken when a Digest
-    /// challenge is there. `cnonce` is 8 to 64 fresh random bytes from the
-    /// caller's CSPRNG (used by Digest).
+    /// challenge is there. `cnonce` is fresh random text from the caller's
+    /// CSPRNG, used as given by Digest: 8 to 128 printable ASCII characters,
+    /// none a space, quote or backslash (hex or base64 of 8 or more random
+    /// bytes will do).
     pub fn start(
         origin: &Origin,
         kind: Kind,
@@ -332,7 +334,7 @@ impl Session {
             return Err(Error::BadRequest);
         }
         let name = self.kind.header();
-        let mut v: Vec<u8> = Vec::with_capacity(256);
+        let mut v = Out::with_capacity(256);
         match &mut self.flavor {
             Flavor::Basic => {
                 if !(self.origin.is_https() || self.origin.is_loopback()) {
@@ -350,7 +352,7 @@ impl Session {
                 raw.push(b':');
                 raw.extend_from_slice(password.expose());
                 let raw = Secret::from_vec(raw);
-                v.extend_from_slice(b"Basic ");
+                v.put(b"Basic ");
                 base64(raw.expose(), &mut v);
             }
             Flavor::Bearer => {
@@ -361,8 +363,8 @@ impl Session {
                     return Err(Error::NoCredentials);
                 };
                 check_token68(t)?;
-                v.extend_from_slice(b"Bearer ");
-                v.extend_from_slice(t.expose());
+                v.put(b"Bearer ");
+                v.put(t.expose());
             }
             Flavor::Digest(d) => {
                 let Cred::Password { user, .. } = &self.cred else {
@@ -371,14 +373,14 @@ impl Session {
                 d.write(&mut v, &self.realm, user, method, target)?;
             }
         }
-        Ok(Header::new(name, v))
+        Ok(Header::new(name, v.finish()))
     }
 
     /// Reads a reply's status and challenges. A `401` (`407` for a proxy)
     /// with `stale=true` on a Digest challenge of this realm means the nonce
     /// went out of date, not that the password is wrong: [`Next::Retry`], once
     /// (until a reply that is not a challenge). Any other challenge means the
-    /// credentials were refused. `cnonce` is fresh bytes for the retry.
+    /// credentials were refused. `cnonce` is fresh text for the retry, as for [`Session::start`].
     pub fn next(
         &mut self,
         status: u16,
@@ -394,10 +396,13 @@ impl Session {
         };
         let alg = d.alg;
         let chals = parse_challenges(www_authenticate, &self.lim)?;
-        let Some(c) = chals
-            .iter()
-            .find(|c| c.scheme() == "digest" && c.realm() == Some(self.realm.as_str()))
-        else {
+        // The challenge for this realm with the algorithm we are using (a
+        // server may list several, and the first need not be ours).
+        let Some(c) = chals.iter().find(|c| {
+            c.scheme() == "digest"
+                && c.realm() == Some(self.realm.as_str())
+                && c.param("algorithm").map_or(Ok(Alg::Md5), Alg::parse) == Ok(alg)
+        }) else {
             return Ok(Next::Rejected);
         };
         let stale = c
@@ -407,17 +412,16 @@ impl Session {
             return Ok(Next::Rejected);
         }
         let p = digest_params(c, &self.lim)?;
-        if p.alg != alg {
-            return Ok(Next::Rejected);
-        }
         let cn = cnonce_text(cnonce)?;
         if let Flavor::Digest(d) = &mut self.flavor {
+            if d.nonce != p.nonce {
+                d.nc = 0;
+            }
             d.nonce = p.nonce;
             d.opaque = p.opaque;
             d.qop = p.qop;
             d.userhash = p.userhash;
             d.cnonce = cn;
-            d.nc = 0;
             d.last = None;
             d.refresh(&self.realm, &self.cred);
         }
@@ -469,10 +473,13 @@ impl Session {
             if n.is_empty() || n.len() > self.lim.max_nonce {
                 return Err(Error::BadInfo);
             }
-            d.nonce = n.into();
-            d.nc = 0;
+            // The count restarts only for a nonce that is new. HA1 of a -sess
+            // algorithm stays as the session began it (RFC 7616 section 3.4.2).
+            if d.nonce != n {
+                d.nonce = n.into();
+                d.nc = 0;
+            }
             d.last = None;
-            d.refresh(&self.realm, &self.cred);
         }
         Ok(())
     }
@@ -505,7 +512,7 @@ impl Dig {
 
     fn write(
         &mut self,
-        v: &mut Vec<u8>,
+        v: &mut Out,
         realm: &str,
         user: &Secret,
         method: &str,
@@ -539,47 +546,47 @@ impl Dig {
                 ha2.expose(),
             ])
         };
-        v.extend_from_slice(b"Digest ");
+        v.put(b"Digest ");
         if self.userhash {
             let uh = self.alg.h(&[u, b":", realm.as_bytes()]);
             quoted(v, b"username", uh.expose());
         } else if u.iter().all(|b| (0x20..0x7F).contains(b)) {
             quoted(v, b"username", u);
         } else {
-            v.extend_from_slice(b"username*=UTF-8''");
+            v.put(b"username*=UTF-8''");
             for &b in u {
                 if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
-                    v.push(b);
+                    v.byte(b);
                 } else {
-                    v.push(b'%');
-                    v.push(b"0123456789ABCDEF"[usize::from(b >> 4)]);
-                    v.push(b"0123456789ABCDEF"[usize::from(b & 15)]);
+                    v.byte(b'%');
+                    v.byte(b"0123456789ABCDEF"[usize::from(b >> 4)]);
+                    v.byte(b"0123456789ABCDEF"[usize::from(b & 15)]);
                 }
             }
         }
-        v.extend_from_slice(b", ");
+        v.put(b", ");
         quoted(v, b"realm", realm.as_bytes());
-        v.extend_from_slice(b", ");
+        v.put(b", ");
         quoted(v, b"uri", uri.as_bytes());
-        v.extend_from_slice(b", algorithm=");
-        v.extend_from_slice(self.alg.name().as_bytes());
-        v.extend_from_slice(b", ");
+        v.put(b", algorithm=");
+        v.put(self.alg.name().as_bytes());
+        v.put(b", ");
         quoted(v, b"nonce", self.nonce.as_bytes());
         if self.qop {
-            v.extend_from_slice(b", nc=");
-            v.extend_from_slice(nc8.as_bytes());
-            v.extend_from_slice(b", ");
+            v.put(b", nc=");
+            v.put(nc8.as_bytes());
+            v.put(b", ");
             quoted(v, b"cnonce", self.cnonce.as_bytes());
-            v.extend_from_slice(b", qop=auth");
+            v.put(b", qop=auth");
         }
-        v.extend_from_slice(b", ");
+        v.put(b", ");
         quoted(v, b"response", response.expose());
         if let Some(o) = &self.opaque {
-            v.extend_from_slice(b", ");
+            v.put(b", ");
             quoted(v, b"opaque", o.as_bytes());
         }
         if self.userhash {
-            v.extend_from_slice(b", userhash=true");
+            v.put(b", userhash=true");
         }
         self.nc = nc;
         self.last = Some((uri.into(), nc));
@@ -592,16 +599,16 @@ fn nc_hex(nc: u32) -> String {
 }
 
 /// `name="value"` with `"` and `\` escaped.
-fn quoted(v: &mut Vec<u8>, name: &[u8], value: &[u8]) {
-    v.extend_from_slice(name);
-    v.extend_from_slice(b"=\"");
+fn quoted(v: &mut Out, name: &[u8], value: &[u8]) {
+    v.put(name);
+    v.put(b"=\"");
     for &b in value {
         if b == b'"' || b == b'\\' {
-            v.push(b'\\');
+            v.byte(b'\\');
         }
-        v.push(b);
+        v.byte(b);
     }
-    v.push(b'"');
+    v.byte(b'"');
 }
 
 fn has_ctl(b: &[u8]) -> bool {

@@ -1,6 +1,7 @@
 //! The Digest hash (RFC 7616): MD5 and SHA-256, plain and `-sess`.
 
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 use crate::error::Error;
 use crate::md5::Md5;
@@ -49,13 +50,19 @@ impl Alg {
             for p in parts {
                 h.update(p);
             }
-            h.finalize().iter().copied().collect()
+            let mut d = h.finalize();
+            let v = d.iter().copied().collect();
+            d.as_mut_slice().zeroize();
+            v
         } else {
             let mut h = Md5::new();
             for p in parts {
                 h.update(p);
             }
-            h.finish().to_vec()
+            let mut d = h.finish();
+            let v = d.to_vec();
+            d.zeroize();
+            v
         });
         Secret::from_vec(hex(raw.expose()))
     }

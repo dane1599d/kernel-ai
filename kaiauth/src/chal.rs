@@ -83,10 +83,10 @@ pub fn parse_params(header: &str, limits: &Limits) -> Result<Vec<(String, String
         if p.eof() {
             return Ok(out);
         }
-        let (n, v) = p.param()?;
         if out.len() >= limits.max_params {
             return Err(Error::TooMany("parameters"));
         }
+        let (n, v) = p.param()?;
         if out.iter().any(|(k, _)| *k == n) {
             return Err(Error::DuplicateParam);
         }
@@ -237,15 +237,15 @@ impl P<'_> {
                 if !started {
                     return Err(Error::Malformed("a parameter before any scheme"));
                 }
+                if out[cur_start].token68.is_some() {
+                    return Err(Error::Malformed("parameters after a token68"));
+                }
+                if out[cur_start].params.len() >= self.lim.max_params {
+                    return Err(Error::TooMany("parameters"));
+                }
                 self.i = save;
                 let (n, v) = self.param()?;
                 let c = &mut out[cur_start];
-                if c.token68.is_some() {
-                    return Err(Error::Malformed("parameters after a token68"));
-                }
-                if c.params.len() >= self.lim.max_params {
-                    return Err(Error::TooMany("parameters"));
-                }
                 if c.params.iter().any(|(k, _)| *k == n) {
                     return Err(Error::DuplicateParam);
                 }
@@ -287,6 +287,9 @@ impl P<'_> {
                 out[cur_start].token68 =
                     Some(String::from_utf8_lossy(&self.s[t..end]).into_owned());
                 continue;
+            }
+            if self.lim.max_params == 0 {
+                return Err(Error::TooMany("parameters"));
             }
             self.i = t;
             let (n, v) = self.param()?;
