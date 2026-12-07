@@ -151,3 +151,26 @@ fn extreme_shapes_reduce_and_keep_a_flat_colour() {
         }
     }
 }
+
+/// Limits raised to mean "no limit" do not make the size arithmetic wrap: the
+/// buffer cannot be what the sides say.
+#[test]
+fn raised_limits_cannot_wrap_the_buffer_check() {
+    let open = Limits {
+        max_side: u32::MAX,
+        max_pixels: u64::MAX,
+        max_output: u64::MAX,
+    };
+    for (w, h) in [(1u32 << 31, 1u32 << 31), (u32::MAX, u32::MAX), (1 << 31, 2)] {
+        let s = Source {
+            width: w,
+            height: h,
+            rgba: &[],
+        };
+        assert_eq!(
+            thumbnail(&s, None, None, (8, 8), &open),
+            Err(Error::Buffer),
+            "{w}x{h}"
+        );
+    }
+}

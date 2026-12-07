@@ -17,7 +17,9 @@
 //!    and encoded back to sRGB (nearest of the 256 codes).
 //!
 //! A picture that already fits the box is not enlarged: it comes back turned
-//! and converted, at its own size. Work is bounded by the input's pixels, and
+//! and converted, at its own size (copied as it is when there is nothing to
+//! turn or convert). Each side is reduced by its own factor, so a thin
+//! picture is averaged along its long side. Work is bounded by the input's pixels, and
 //! memory by a few rows plus the output.
 //!
 //! Hostile input is refused by name, never a panic or an overflow: a side of 0
@@ -159,7 +161,7 @@ pub fn thumbnail(
     if pixels > limits.max_pixels {
         return Err(Error::TooBig(Ceiling::Pixels));
     }
-    if source.rgba.len() as u64 != pixels * 4 {
+    if pixels.checked_mul(4) != Some(source.rgba.len() as u64) {
         return Err(Error::Buffer);
     }
     let turn = orientation.map_or(
@@ -176,6 +178,16 @@ pub fn thumbnail(
     let (tw, th) = fit(ow, oh, box_size.0, box_size.1)?;
     if u64::from(tw) * u64::from(th) > limits.max_output {
         return Err(Error::TooBig(Ceiling::Output));
+    }
+    // Nothing to turn, convert or reduce: the pixels as they are, whatever
+    // their alpha (premultiplied 16-bit light cannot hold every dark code at
+    // an alpha of 1 to 12).
+    if (tw, th) == (w, h) && to_srgb.is_none() && turn.rotate == 0 && !turn.flip {
+        return Ok(Thumb {
+            width: w,
+            height: h,
+            rgba: source.rgba.to_vec(),
+        });
     }
     let rgba = scale::run(source, turn, to_srgb, (ow, oh), (tw, th));
     Ok(Thumb {

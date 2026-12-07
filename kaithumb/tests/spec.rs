@@ -169,3 +169,123 @@ fn a_profile_takes_the_colour_to_srgb() {
     }
     assert_eq!(Error::Box.to_string(), "a side of the box is 0");
 }
+
+/// The sRGB code of `mean` linear light, as the expectations are worked out.
+fn enc(l: f64) -> f64 {
+    let e = if l <= 0.0031308 {
+        12.92 * l
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
+    };
+    e * 255.0
+}
+
+/// A side that is not a whole number of blocks: a black column on the right
+/// edge is as dark as the same column on the left, and the same by rows. The
+/// output pixel next to it covers about a tenth black (101 px into 10).
+#[test]
+fn a_partial_last_block_is_placed_where_it_is() {
+    let n = 101usize;
+    let make = |black: &dyn Fn(usize, usize) -> bool| -> Vec<u8> {
+        (0..n * n)
+            .flat_map(|i| {
+                let v = if black(i % n, i / n) { 0 } else { 255 };
+                [v, v, v, 255]
+            })
+            .collect()
+    };
+    let at = |t: &Thumb, x: usize, y: usize| t.rgba[(y * t.width as usize + x) * 4];
+    let right = run(101, 101, &make(&|x, _| x == 100), None, (10, 10));
+    let left = run(101, 101, &make(&|x, _| x == 0), None, (10, 10));
+    let bottom = run(101, 101, &make(&|_, y| y == 100), None, (10, 10));
+    let top = run(101, 101, &make(&|_, y| y == 0), None, (10, 10));
+    assert_eq!((right.width, right.height), (10, 10));
+    let want = enc(1.0 - 1.0 / 10.1);
+    let (r, l) = (at(&right, 9, 4), at(&left, 0, 4));
+    let (b, t) = (at(&bottom, 4, 9), at(&top, 4, 0));
+    for (name, got) in [("right", r), ("left", l), ("bottom", b), ("top", t)] {
+        assert!(
+            (f64::from(got) - want).abs() <= 10.0,
+            "{name} {got} for {want}"
+        );
+    }
+    assert!(r.abs_diff(l) <= 6 && b.abs_diff(t) <= 6, "{r} {l} {b} {t}");
+    // Nothing else is touched by it.
+    assert_eq!(at(&right, 4, 4), 255);
+    assert_eq!(at(&left, 5, 4), 255);
+}
+
+/// Thin pictures are averaged along their long side. Two white columns in
+/// every 256 mean about 22 in sRGB, and every output pixel says so, where a
+/// single factor read two columns of each 256 and gave 255 or 0.
+#[test]
+fn a_thin_strip_is_averaged_along_its_length() {
+    let want = enc(2.0 / 256.0);
+    for phase in [0usize, 100, 127, 200] {
+        let strip: Vec<u8> = (0..16_384usize)
+            .flat_map(|x| {
+                let v = if (x + phase) % 256 < 2 { 255 } else { 0 };
+                [v, v, v, 255]
+            })
+            .collect();
+        let t = run(16_384, 1, &strip, None, (64, 64));
+        assert_eq!((t.width, t.height), (64, 1));
+        for p in t.rgba.chunks(4) {
+            assert!(
+                (f64::from(p[0]) - want).abs() <= 3.0,
+                "{} for {want} at {phase}",
+                p[0]
+            );
+        }
+        // The same strip standing up, and turned a quarter.
+        let t = run(1, 16_384, &strip, None, (64, 64));
+        assert_eq!((t.width, t.height), (1, 64));
+        for p in t.rgba.chunks(4) {
+            assert!((f64::from(p[0]) - want).abs() <= 3.0, "{}", p[0]);
+        }
+        let t = run(16_384, 1, &strip, Orientation::from_code(6), (64, 64));
+        assert_eq!((t.width, t.height), (1, 64));
+        for p in t.rgba.chunks(4) {
+            assert!((f64::from(p[0]) - want).abs() <= 3.0, "{}", p[0]);
+        }
+    }
+}
+
+/// Blocks of 7 over a width that is not a multiple of 7, each column a
+/// different grey: the output is the mean in light of the columns it covers,
+/// within 3 steps (the bilinear step blends neighbours).
+#[test]
+fn a_ramp_over_uneven_blocks_follows_the_mean_of_what_it_covers() {
+    let w = 100usize;
+    let ramp: Vec<u8> = (0..w)
+        .flat_map(|x| [(x * 2) as u8, (x * 2) as u8, (x * 2) as u8, 255])
+        .collect();
+    let t = run(100, 1, &ramp, None, (14, 1));
+    let lin = |c: f64| {
+        let c = c / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    for (i, p) in t.rgba.chunks(4).enumerate() {
+        let (lo, hi) = (i * w / 14, (i + 1) * w / 14);
+        let mean: f64 = (lo..hi).map(|x| lin((x * 2) as f64)).sum::<f64>() / (hi - lo) as f64;
+        assert!(
+            (f64::from(p[0]) - enc(mean)).abs() <= 4.0,
+            "{i}: {} for {}",
+            p[0],
+            enc(mean)
+        );
+    }
+}
+
+/// Nothing to turn, convert or reduce: every pixel comes back as it was, low
+/// alpha included.
+#[test]
+fn a_fitting_picture_with_low_alpha_is_copied_exactly() {
+    let src: Vec<u8> = (0..12u8).flat_map(|a| [9, 9, 9, a + 1]).collect();
+    let t = run(4, 3, &src, Orientation::from_code(1), (9, 9));
+    assert_eq!(t.rgba, src);
+}

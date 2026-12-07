@@ -42,14 +42,22 @@ impl View<'_> {
     }
 }
 
-/// Row `my` of the box-filtered picture: each pixel the mean of the `k` by `k`
-/// block (less at the right and bottom edges) it stands for.
-fn box_row(v: &View<'_>, size: (usize, usize), k: usize, my: usize, mw: usize) -> Vec<Px> {
+/// Where block `m` of `blocks` starts on a side of `n` pixels: the blocks
+/// share the side evenly, so none is a thin remainder and the first and the
+/// last are alike.
+fn bound(m: usize, blocks: usize, n: usize) -> usize {
+    (m as u128 * n as u128 / blocks as u128) as usize
+}
+
+/// Row `my` of the box-filtered picture, `mw` blocks wide: each pixel the mean
+/// of the block it stands for.
+fn box_row(v: &View<'_>, size: (usize, usize), grid: (usize, usize), my: usize) -> Vec<Px> {
     let (ow, oh) = size;
-    let (y0, y1) = (my * k, ((my + 1) * k).min(oh));
+    let (mw, mh) = grid;
+    let (y0, y1) = (bound(my, mh, oh), bound(my + 1, mh, oh));
     (0..mw)
         .map(|mx| {
-            let (x0, x1) = (mx * k, ((mx + 1) * k).min(ow));
+            let (x0, x1) = (bound(mx, mw, ow), bound(mx + 1, mw, ow));
             let mut sum = [0u64; 4];
             for y in y0..y1 {
                 for x in x0..x1 {
@@ -64,12 +72,27 @@ fn box_row(v: &View<'_>, size: (usize, usize), k: usize, my: usize, mw: usize) -
         .collect()
 }
 
-/// Where destination index `d` of `dn` falls on a grid of `n`, in 16.16, at
-/// pixel centres: the lower index and the weight of the upper.
-fn spot(d: usize, dn: usize, n: usize) -> (usize, u64) {
-    let pos = (((2 * d as i64 + 1) * n as i64) << 16) / (2 * dn as i64) - (1 << 15);
-    let pos = pos.max(0) as u64;
-    (((pos >> 16) as usize).min(n - 1), pos & 0xffff)
+/// For each of `dn` destination pixels across a side of `n` source pixels cut
+/// into `blocks`: the block below its centre and the weight of the next block,
+/// 16.16, by the distance between the blocks' own centres. Done in 128 bits,
+/// so no side a caller allows can wrap it.
+fn taps(dn: usize, n: usize, blocks: usize) -> Vec<(usize, u64)> {
+    // Twice each block's centre, so it is whole.
+    let centre: Vec<u128> = (0..blocks)
+        .map(|m| (bound(m, blocks, n) + bound(m + 1, blocks, n)) as u128)
+        .collect();
+    (0..dn)
+        .map(|d| {
+            // Twice the destination pixel's centre on the source, times `dn`.
+            let at = (2 * d as u128 + 1) * n as u128;
+            let above = centre.partition_point(|&c| c * dn as u128 <= at);
+            if above == 0 || above == blocks {
+                return (above.saturating_sub(1), 0);
+            }
+            let (lo, hi) = (centre[above - 1] * dn as u128, centre[above] * dn as u128);
+            (above - 1, (((at - lo) << 16) / (hi - lo)) as u64)
+        })
+        .collect()
 }
 
 fn mix(a: u32, b: u32, w: u64) -> u32 {
@@ -92,27 +115,27 @@ pub(crate) fn run(
     };
     let (ow, oh) = (upright.0 as usize, upright.1 as usize);
     let (tw, th) = (target.0 as usize, target.1 as usize);
-    // The whole factor the target allows: the box filter's block side.
-    let k = (ow / tw).min(oh / th).max(1);
-    let (mw, mh) = (ow.div_ceil(k), oh.div_ceil(k));
+    // The whole factor each side allows, on its own: a thin picture is reduced
+    // along its long side, not read two pixels in a block.
+    let (kx, ky) = ((ow / tw).max(1), (oh / th).max(1));
+    let (mw, mh) = (ow.div_ceil(kx), oh.div_ceil(ky));
+    let (xs, ys) = (taps(tw, ow, mw), taps(th, oh, mh));
     // The two box rows the bilinear step reads, kept while they are needed.
     let mut rows: Vec<(usize, Vec<Px>)> = Vec::with_capacity(2);
     let mut out = Vec::with_capacity(tw * th * 4);
-    for y in 0..th {
-        let (ya, wy) = spot(y, th, mh);
+    for &(ya, wy) in &ys {
         let yb = (ya + 1).min(mh - 1);
         rows.retain(|(r, _)| *r == ya || *r == yb);
         for r in [ya, yb] {
             if !rows.iter().any(|(n, _)| *n == r) {
-                rows.push((r, box_row(&view, (ow, oh), k, r, mw)));
+                rows.push((r, box_row(&view, (ow, oh), (mw, mh), r)));
             }
         }
         let find = |r: usize| rows.iter().find(|(n, _)| *n == r).map(|(_, v)| v);
         let (Some(top), Some(bottom)) = (find(ya), find(yb)) else {
             unreachable!("both rows were just kept");
         };
-        for x in 0..tw {
-            let (xa, wx) = spot(x, tw, mw);
+        for &(xa, wx) in &xs {
             let xb = (xa + 1).min(mw - 1);
             let mut px = [0u32; 4];
             for (c, p) in px.iter_mut().enumerate() {
