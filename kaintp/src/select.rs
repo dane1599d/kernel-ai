@@ -117,10 +117,12 @@ pub fn select(samples: &[Sample], rules: &Rules) -> Result<Verdict, SelectError>
     let Some((l, u)) = found else {
         return Err(SelectError::NoMajority);
     };
-    let mut keep: Vec<&Sample> = best
-        .iter()
-        .filter(|s| (l..=u).contains(&i128::from(s.offset.raw())))
-        .collect();
+    let mut keep: Vec<&Sample> = Vec::with_capacity(n);
+    for s in &best {
+        if (l..=u).contains(&i128::from(s.offset.raw())) {
+            keep.push(s);
+        }
+    }
     if keep.len() * 2 <= n {
         return Err(SelectError::NoMajority);
     }
