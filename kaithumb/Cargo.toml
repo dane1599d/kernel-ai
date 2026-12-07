@@ -1,0 +1,22 @@
+[package]
+name = "kaithumb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaithumb, picture thumbnails and fit-to-view scaling for Photos (P6 plan
+# M-2's folder browsing, M-1's "uipaint draws images as themselves"): decoded
+# RGBA8 (kaibmp's or kaimedia's) turned upright by its Exif orientation (all
+# eight), converted to sRGB through a kaiicc transform when it has a profile,
+# and reduced to fit a box with the aspect kept: a box filter, then a final
+# bilinear step, both in linear light with premultiplied alpha, so a
+# half-transparent edge keeps no dark fringe. It never enlarges. Under
+# ceilings on side, pixels in and pixels out; every refusal is named. no_std
+# with alloc; host-tested.
+[lib]
+doctest = false
+
+[dependencies]
+kaiexif = { path = "../kaiexif" }
+kaiicc = { path = "../kaiicc" }
