@@ -279,7 +279,8 @@ fn calendar_query_reply_rfc4791_7_8() {
     let b = &m.responses[1];
     assert_eq!(
         b.propstats.iter().map(|p| p.status).collect::<Vec<_>>(),
-        [200, 404]
+        // The `404` one named a property we do not keep, and is not stored.
+        [200]
     );
     assert!(b.calendar(&kaical::Limits::default()).unwrap().is_none());
 }
@@ -342,7 +343,7 @@ fn propfind_replies_for_discovery_rfc5397_and_rfc4791_6_2_1() {
     .unwrap();
     assert_eq!(
         kaidav::discovery::principal(&m).unwrap(),
-        "/dav/principals/bernard/"
+        kaidav::Place::Path("/dav/principals/bernard/".into())
     );
     let m = ms(
         r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:response>
@@ -353,7 +354,7 @@ fn propfind_replies_for_discovery_rfc5397_and_rfc4791_6_2_1() {
     .unwrap();
     assert_eq!(
         kaidav::discovery::homes(&m, false, &lim()).unwrap(),
-        ["/dav/bernard/"]
+        [kaidav::Place::Path("/dav/bernard/".into())]
     );
     assert!(kaidav::discovery::homes(&m, true, &lim()).is_err());
 }

@@ -4,7 +4,7 @@
 //! property this crate does not read is skipped with its subtree.
 
 use crate::request::check_etag;
-use crate::url::Base;
+use crate::url::{Base, Fault};
 use crate::{Error, Limits};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -30,6 +30,12 @@ pub struct Props {
     /// `calendar-home-set` and `addressbook-home-set`, as paths.
     pub calendar_home: Vec<String>,
     pub addressbook_home: Vec<String>,
+    /// The same three when the server puts them on another host (iCloud's
+    /// `pNN-caldav.icloud.com`), as `https://host[:port]/path` for the caller
+    /// to decide on: `https` only, no user info ([`Base::external`]).
+    pub principal_url: Option<String>,
+    pub calendar_home_urls: Vec<String>,
+    pub addressbook_home_urls: Vec<String>,
     /// `supported-calendar-component-set`: `VEVENT`, `VTODO`, ...
     pub components: Vec<String>,
     /// The body of an `.ics` or `.vcf`, for kaical ([`Response::calendar`]).
@@ -70,9 +76,17 @@ impl Response {
             .map(|p| &p.props)
     }
 
-    /// The first entity tag the server gave.
+    /// The first entity tag the server gave. A weak one (`W/"..."`) says the
+    /// content may differ in ways that do not matter; it is kept as written
+    /// and cannot go into an `If-Match` ([`Error::BadEtag`]): see
+    /// [`Response::etag_is_weak`].
     pub fn etag(&self) -> Option<&str> {
         self.found().find_map(|p| p.etag.as_deref())
+    }
+
+    /// The first entity tag is weak.
+    pub fn etag_is_weak(&self) -> bool {
+        self.etag().is_some_and(|e| e.starts_with("W/"))
     }
 
     /// The `calendar-data` read by kaical, if the reply has one.
@@ -93,6 +107,13 @@ impl Response {
                 .map_err(Error::Data),
             None => Ok(None),
         }
+    }
+}
+
+impl Props {
+    /// The entity tag is weak.
+    pub fn etag_is_weak(&self) -> bool {
+        self.etag.as_deref().is_some_and(|e| e.starts_with("W/"))
     }
 }
 
@@ -204,6 +225,9 @@ fn push_limited(v: &mut Vec<String>, item: String, limits: &Limits) -> Result<()
 }
 
 struct Resp {
+    /// `propstat`s read, whether or not they had a property we keep (one
+    /// with none is not stored, but it still counts against the cap).
+    seen: usize,
     href: Option<String>,
     status: Option<u16>,
     propstats: Vec<Propstat>,
@@ -267,6 +291,7 @@ pub fn parse(status: u16, body: &[u8], base: &Base, limits: &Limits) -> Result<M
                             });
                         }
                         resp = Some(Resp {
+                            seen: 0,
                             href: None,
                             status: None,
                             propstats: Vec::with_capacity(1),
@@ -274,7 +299,7 @@ pub fn parse(status: u16, body: &[u8], base: &Base, limits: &Limits) -> Result<M
                     }
                     [_, (Ns::Dav, "response"), (Ns::Dav, "propstat")] => {
                         let r = resp.as_ref().ok_or(Error::Malformed("propstat"))?;
-                        if r.propstats.len() >= limits.max_propstats {
+                        if r.seen >= limits.max_propstats {
                             return Err(Error::TooMany {
                                 what: "propstats",
                                 max: limits.max_propstats,
@@ -411,18 +436,32 @@ pub fn parse(status: u16, body: &[u8], base: &Base, limits: &Limits) -> Result<M
                                     }
                                     Target::CalData => put(&mut p.calendar_data, text)?,
                                     Target::AddrData => put(&mut p.address_data, text)?,
-                                    Target::Principal => put(
-                                        &mut p.principal,
-                                        &base.resolve(text, limits.max_href)?,
-                                    )?,
-                                    Target::CalHome => {
-                                        let h = base.resolve(text, limits.max_href)?;
-                                        push_limited(&mut p.calendar_home, h, limits)?
+                                    Target::Principal => {
+                                        match base.resolve(text, limits.max_href) {
+                                            Ok(h) => put(&mut p.principal, &h)?,
+                                            Err(Error::Href(Fault::Origin)) => {
+                                                let u = Base::external(text, limits.max_href)?;
+                                                put(&mut p.principal_url, &u)?
+                                            }
+                                            Err(e) => return Err(e),
+                                        }
                                     }
-                                    Target::AbHome => {
-                                        let h = base.resolve(text, limits.max_href)?;
-                                        push_limited(&mut p.addressbook_home, h, limits)?
-                                    }
+                                    Target::CalHome => match base.resolve(text, limits.max_href) {
+                                        Ok(h) => push_limited(&mut p.calendar_home, h, limits)?,
+                                        Err(Error::Href(Fault::Origin)) => {
+                                            let u = Base::external(text, limits.max_href)?;
+                                            push_limited(&mut p.calendar_home_urls, u, limits)?
+                                        }
+                                        Err(e) => return Err(e),
+                                    },
+                                    Target::AbHome => match base.resolve(text, limits.max_href) {
+                                        Ok(h) => push_limited(&mut p.addressbook_home, h, limits)?,
+                                        Err(Error::Href(Fault::Origin)) => {
+                                            let u = Base::external(text, limits.max_href)?;
+                                            push_limited(&mut p.addressbook_home_urls, u, limits)?
+                                        }
+                                        Err(e) => return Err(e),
+                                    },
                                     _ => {}
                                 }
                             }
@@ -433,17 +472,18 @@ pub fn parse(status: u16, body: &[u8], base: &Base, limits: &Limits) -> Result<M
                     let status = p
                         .status
                         .ok_or(Error::Malformed("a propstat with no status"))?;
-                    resp.as_mut()
-                        .ok_or(Error::Malformed("propstat"))?
-                        .propstats
-                        .push(Propstat {
+                    let r = resp.as_mut().ok_or(Error::Malformed("propstat"))?;
+                    r.seen += 1;
+                    if p.props != Props::default() {
+                        r.propstats.push(Propstat {
                             status,
                             props: p.props,
                         });
+                    }
                 } else if let [_, (Ns::Dav, "response")] = path.as_slice() {
                     let r = resp.take().ok_or(Error::Malformed("response"))?;
                     let href = r.href.ok_or(Error::Malformed("a response with no href"))?;
-                    if r.status.is_none() && r.propstats.is_empty() {
+                    if r.status.is_none() && r.seen == 0 {
                         return Err(Error::Malformed(
                             "a response with no status and no propstat",
                         ));

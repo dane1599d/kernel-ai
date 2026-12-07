@@ -1,8 +1,9 @@
 //! Finding the calendars and address books: the principal of the signed-in
 //! user, its `calendar-home-set` or `addressbook-home-set`, and the
 //! collections under a home. Each step is a PROPFIND and a reading of the
-//! multistatus that comes back; every href is already on the origin
-//! ([`Base::resolve`]).
+//! multistatus that comes back. Every member href is already on the origin
+//! ([`Base::resolve`]); a principal or home set may be a [`Place::Url`] on
+//! another host, which is for the caller to decide on.
 
 use crate::multistatus::Multistatus;
 use crate::request::{Depth, Prop, Request, propfind};
@@ -27,12 +28,28 @@ pub fn principal_request(base: &Base, path: &str, limits: &Limits) -> Result<Req
     )
 }
 
-/// The principal's path from step 1's reply.
-pub fn principal(ms: &Multistatus) -> Result<String, Error> {
-    ms.responses
-        .iter()
-        .flat_map(|r| r.found())
-        .find_map(|p| p.principal.clone())
+/// Where a principal or a home set is: on the server asked, or (iCloud puts
+/// them on `pNN-caldav.icloud.com`) at an `https` URL on another host, which
+/// this crate only reports: to use it the caller makes a [`Base`] of it
+/// ([`Base::parse`]) and decides whether it trusts that host. Member hrefs
+/// never leave the origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// A path on the origin the request went to.
+    Path(String),
+    /// `https://host[:port]/path` on another host.
+    Url(String),
+}
+
+/// The principal from step 1's reply.
+pub fn principal(ms: &Multistatus) -> Result<Place, Error> {
+    let mut found = ms.responses.iter().flat_map(|r| r.found());
+    found
+        .find_map(|p| match (&p.principal, &p.principal_url) {
+            (Some(path), _) => Some(Place::Path(path.clone())),
+            (None, Some(url)) => Some(Place::Url(url.clone())),
+            _ => None,
+        })
         .ok_or(Error::Malformed("no current-user-principal"))
 }
 
@@ -53,23 +70,26 @@ pub fn home_request(
 }
 
 /// The homes (usually one) from step 2's reply.
-pub fn homes(ms: &Multistatus, cards: bool, limits: &Limits) -> Result<Vec<String>, Error> {
-    let mut out: Vec<String> = Vec::new();
+pub fn homes(ms: &Multistatus, cards: bool, limits: &Limits) -> Result<Vec<Place>, Error> {
+    let mut out: Vec<Place> = Vec::new();
     for p in ms.responses.iter().flat_map(|r| r.found()) {
-        let set = if cards {
-            &p.addressbook_home
-        } else {
-            &p.calendar_home
+        let (paths, urls) = match cards {
+            true => (&p.addressbook_home, &p.addressbook_home_urls),
+            false => (&p.calendar_home, &p.calendar_home_urls),
         };
-        for h in set {
+        let all = paths
+            .iter()
+            .map(|h| Place::Path(h.clone()))
+            .chain(urls.iter().map(|h| Place::Url(h.clone())));
+        for h in all {
             if out.len() >= limits.max_set {
                 return Err(Error::TooMany {
                     what: "homes",
                     max: limits.max_set,
                 });
             }
-            if !out.contains(h) {
-                out.push(h.clone());
+            if !out.contains(&h) {
+                out.push(h);
             }
         }
     }

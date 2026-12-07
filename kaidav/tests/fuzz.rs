@@ -53,6 +53,7 @@ fn damaged_replies_never_panic_and_keep_their_invariants() {
                         h.starts_with('/') && !h.contains(['#', ' ', '\\', '\r', '\n', '\0']),
                         "{h:?}"
                     );
+                    assert!(!h.starts_with("//"), "{h:?}");
                     assert!(!h.contains("/../") && !h.ends_with("/.."), "{h:?}");
                 }
                 assert!(

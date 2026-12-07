@@ -36,6 +36,13 @@ fn hrefs_that_leave_the_origin() {
         ("/a/../../x", Fault::EscapesRoot),
         ("/a/%2e%2e/%2E%2e/x", Fault::EscapesRoot),
         ("../../../x", Fault::EscapesRoot),
+        // After the dots are gone these read as another host (`//host/x`).
+        ("https://cal.example.com//evil.example.com/x", Fault::Origin),
+        ("/.//evil.example.com/x", Fault::Origin),
+        ("/%2e//evil.example.com/x", Fault::Origin),
+        ("..//evil.example.com/x", Fault::Origin),
+        ("/a/..//evil.example.com/x", Fault::Origin),
+        ("//evil.example.com//x", Fault::Origin),
         ("/x#frag", Fault::Fragment),
         ("/a b", Fault::BadChar),
         ("/a\\b", Fault::BadChar),
@@ -76,20 +83,6 @@ fn hrefs_that_leave_the_origin() {
         ..lim()
     };
     assert!(ms_with(&base(), &l, &one(&long)).is_ok());
-}
-
-#[test]
-fn hrefs_in_principal_and_home_set_are_checked_too() {
-    for set in [
-        "D:current-user-principal",
-        "C:calendar-home-set",
-        "A:addressbook-home-set",
-    ] {
-        let m = wrap(&format!(
-            "<D:response><D:href>/</D:href><D:propstat><D:prop><{set}><D:href>https://evil.example.com/x</D:href></{set}></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
-        ));
-        is_href(ms(&m).unwrap_err(), Fault::Origin);
-    }
 }
 
 #[test]
@@ -488,7 +481,7 @@ fn writes_with_no_etag() {
     assert_eq!(ms(&m).unwrap().responses[0].etag(), Some("W/\"w\""));
     // A sync reply for a member that has no etag cannot be tracked.
     let m = ms(&wrap("<D:response><D:href>/dav/c/a.ics</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response><D:sync-token>t</D:sync-token>")).unwrap();
-    let mut st = SyncState::new("/dav/c/");
+    let mut st = SyncState::new(&base(), "/dav/c/", &lim()).unwrap();
     assert_eq!(st.apply(&m, &l).unwrap_err(), Error::NoEtag);
     assert!(st.token().is_none() && st.items().is_empty());
 }
@@ -523,7 +516,7 @@ fn a_sync_token_over_its_cap() {
     );
     assert_eq!(ms(&wrap(&prop)).unwrap_err(), Error::BadToken);
     // No token, no apply; and nothing changes.
-    let mut st = SyncState::new("/dav/c/");
+    let mut st = SyncState::new(&base(), "/dav/c/", &lim()).unwrap();
     assert_eq!(
         st.apply(&ms(&wrap(&member("/dav/c/a.ics", "1"))).unwrap(), &l)
             .unwrap_err(),
@@ -549,7 +542,7 @@ fn a_sync_token_over_its_cap() {
 #[test]
 fn a_sync_reply_cannot_reach_outside_its_collection_or_grow_without_end() {
     let l = lim();
-    let mut st = SyncState::new("/dav/c/");
+    let mut st = SyncState::new(&base(), "/dav/c/", &lim()).unwrap();
     for path in ["/dav/other/a.ics", "/dav/c2/a.ics", "/a.ics", "/dav/"] {
         let m = ms(&wrap(&format!(
             "{}<D:sync-token>t</D:sync-token>",

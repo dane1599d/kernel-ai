@@ -177,7 +177,7 @@ fn dot_count(seg: &str) -> u8 {
 }
 
 /// Remove `.` and `..` segments (also as `%2e`); `..` past the root is refused.
-fn dots(path: &str) -> Result<String, Fault> {
+fn dots_raw(path: &str) -> Result<String, Fault> {
     let (path, query) = match path.find('?') {
         Some(i) => path.split_at(i),
         None => (path, ""),
@@ -204,6 +204,36 @@ fn dots(path: &str) -> Result<String, Fault> {
         s.push('/');
     }
     s.push_str(query);
+    Ok(s)
+}
+
+/// `dots_raw`, then a path that is a path: one that starts with `//` (as
+/// `/.//host/x` or `/a/..//host/x` do once the dots are gone) reads as a
+/// network-path reference to another host, so it is refused. Escapes are
+/// written with upper-case hex (`%2f`, `%2F` are one path).
+fn dots(path: &str) -> Result<String, Fault> {
+    let mut s = dots_raw(path)?;
+    if s.starts_with("//") {
+        return Err(Fault::Origin);
+    }
+    let lower = s
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && (w[1].is_ascii_lowercase() || w[2].is_ascii_lowercase()));
+    if lower {
+        let mut out = String::with_capacity(s.len());
+        let mut keep = 0;
+        for (i, c) in s.char_indices() {
+            if c == '%' {
+                out.push_str(&s[keep..=i]);
+                let hex = s.get(i + 1..i + 3).unwrap_or("");
+                out.push_str(&hex.to_ascii_uppercase());
+                keep = i + 1 + hex.len();
+            }
+        }
+        out.push_str(&s[keep..]);
+        s = out;
+    }
     Ok(s)
 }
 
@@ -256,6 +286,42 @@ impl Base {
     /// The full URL of `path`, which `resolve` returned.
     pub fn url(&self, path: &str) -> String {
         alloc::format!("{}://{}{}", self.scheme, self.authority, path)
+    }
+
+    /// An absolute `https` URL on another origin, as `https://host[:port]/path`
+    /// (the form [`Base::parse`] takes): for a principal or home set that lives
+    /// on another host, as iCloud's do. No user info, no fragment, the same
+    /// character rules as any href; the caller decides whether to follow it.
+    pub fn external(href: &str, max: usize) -> Result<String, Error> {
+        if href.len() > max {
+            return Err(Error::TooLong { what: "href", max });
+        }
+        Self::external_inner(href).map_err(Error::Href)
+    }
+
+    fn external_inner(href: &str) -> Result<String, Fault> {
+        check_chars(href)?;
+        let scheme = scheme_of(href).ok_or(Fault::Origin)?;
+        if !scheme.eq_ignore_ascii_case("https") {
+            return Err(Fault::Scheme);
+        }
+        let (raw, path) = split_origin(&href[scheme.len() + 1..]).map_err(|_| Fault::Origin)?;
+        let authority = authority(raw, "https").map_err(|_| Fault::Origin)?;
+        let path = if path.is_empty() || path.starts_with('?') {
+            alloc::format!("/{path}")
+        } else {
+            String::from(path)
+        };
+        Ok(alloc::format!("https://{authority}{}", dots(&path)?))
+    }
+
+    /// This origin with `path`, which `resolve` returned.
+    pub(crate) fn with_path(&self, path: String) -> Base {
+        Base {
+            scheme: self.scheme.clone(),
+            authority: self.authority.clone(),
+            path,
+        }
     }
 
     /// The same origin with another path.

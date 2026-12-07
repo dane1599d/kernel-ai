@@ -177,7 +177,7 @@ fn a_sync_costs_what_it_changes() {
         .map(|i| member(&format!("/dav/c/{i}.ics"), "tag"))
         .collect();
     let first = ms(&wrap(&format!("{all}<D:sync-token>t1</D:sync-token>"))).unwrap();
-    let mut st = SyncState::new("/dav/c/");
+    let mut st = SyncState::new(&base(), "/dav/c/", &lim()).unwrap();
     let (ch, calls, _) = count(|| st.apply(&first, &l).unwrap());
     assert_eq!(ch.changed.len(), n);
     assert!(calls <= 6 * n, "{calls}");

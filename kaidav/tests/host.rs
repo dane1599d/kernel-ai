@@ -8,7 +8,7 @@ use kaidav::discovery::{
 };
 use kaidav::multistatus::status_line;
 use kaidav::request::{self, Prop};
-use kaidav::{Base, Error, Request, SyncState, parse_multistatus};
+use kaidav::{Base, Error, Place, Request, SyncState, parse_multistatus};
 
 #[test]
 fn hrefs_resolve_on_the_origin() {
@@ -193,20 +193,22 @@ fn discovery_then_sync_against_scripted_replies() {
     };
     let go = |r: Request, s: &mut Server| {
         let (st, text) = s.serve(&r);
-        parse_multistatus(st, text.as_bytes(), &b, &l).unwrap()
+        parse_multistatus(st, text.as_bytes(), &r.url, &l).unwrap()
     };
     // Discovery.
     let p = discovery::principal(&go(principal_request(&b, "/", &l).unwrap(), &mut s)).unwrap();
-    assert_eq!(p, "/principals/alice/");
+    assert_eq!(p, Place::Path("/principals/alice/".into()));
+    let Place::Path(p) = p else { panic!() };
     let hs = homes(
         &go(home_request(&b, &p, false, &l).unwrap(), &mut s),
         false,
         &l,
     )
     .unwrap();
-    assert_eq!(hs, ["/calendars/alice/"]);
+    assert_eq!(hs, [Place::Path("/calendars/alice/".into())]);
+    let Place::Path(home) = &hs[0] else { panic!() };
     let cs = collections(
-        &go(collections_request(&b, &hs[0], &l).unwrap(), &mut s),
+        &go(collections_request(&b, home, &l).unwrap(), &mut s),
         false,
     );
     assert_eq!(cs.len(), 1);
@@ -222,7 +224,7 @@ fn discovery_then_sync_against_scripted_replies() {
     assert_eq!(work.components, ["VEVENT", "VTODO"]);
     assert_eq!(work.sync_token.as_deref(), Some("tok-0"));
     // First sync: all three.
-    let mut st = SyncState::new(&work.path);
+    let mut st = SyncState::new(&base(), &work.path, &lim()).unwrap();
     let ch = st
         .apply(&go(st.request(&b, None, &l).unwrap(), &mut s), &l)
         .unwrap();
@@ -291,7 +293,7 @@ fn discovery_then_sync_against_scripted_replies() {
 
 #[test]
 fn a_truncated_sync_says_so() {
-    let mut st = SyncState::new("/dav/home");
+    let mut st = SyncState::new(&base(), "/dav/home", &lim()).unwrap();
     let m = ms(&wrap(&format!(
         "{}<D:response><D:href>/dav/home/</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response><D:sync-token>t1</D:sync-token>",
         member("/dav/home/a.ics", "1")

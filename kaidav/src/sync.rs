@@ -3,6 +3,7 @@
 //! (RFC 6578). A reply is applied whole or not at all.
 
 use crate::multistatus::Multistatus;
+use crate::precondition::{Failed, precondition};
 use crate::request::{self, Prop, Request, check_token};
 use crate::url::Base;
 use crate::{Error, Limits};
@@ -26,23 +27,28 @@ pub struct Changes {
     pub changed: Vec<String>,
     /// Members that are gone.
     pub removed: Vec<String>,
+    /// Members in `changed` whose entity tag is weak (`W/"..."`): they cannot
+    /// be used in an `If-Match`, so a write to one fetches it first.
+    pub weak: Vec<String>,
     /// The server stopped early (`507` on the collection): ask again with the
     /// new token.
     pub truncated: bool,
 }
 
 impl SyncState {
-    /// Nothing synced yet: the first request has no token.
-    pub fn new(collection: &str) -> SyncState {
-        let mut c = String::from(collection);
+    /// Nothing synced yet: the first request has no token. `collection` is
+    /// resolved against `base` like any href (so it is on the origin, and its
+    /// escapes are written as the replies' are, in upper case).
+    pub fn new(base: &Base, collection: &str, limits: &Limits) -> Result<SyncState, Error> {
+        let mut c = base.resolve(collection, limits.max_href)?;
         if !c.ends_with('/') {
             c.push('/');
         }
-        SyncState {
+        Ok(SyncState {
             collection: c,
             token: None,
             items: BTreeMap::new(),
-        }
+        })
     }
 
     pub fn collection(&self) -> &str {
@@ -77,9 +83,32 @@ impl SyncState {
             &self.collection,
             self.token(),
             limit,
-            &[Prop::GetEtag],
+            &[Prop::GetEtag, Prop::ResourceType],
             limits,
         )
+    }
+
+    /// The server refused a request made with this state's token. If it is
+    /// the `DAV:valid-sync-token` refusal (`403`, or `409` or `412` from a
+    /// server that differs), the state is reset (the next request has no
+    /// token and the reply lists everything) and this says `true`; any other
+    /// reply is `false` and nothing changes.
+    pub fn token_rejected(
+        &mut self,
+        status: u16,
+        body: &[u8],
+        limits: &Limits,
+    ) -> Result<bool, Error> {
+        if !matches!(status, 403 | 409 | 412) {
+            return Ok(false);
+        }
+        match precondition(body, limits)? {
+            Some(Failed::ValidSyncToken) => {
+                self.reset();
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Apply a `sync-collection` reply. The reply must carry a sync-token.
@@ -122,8 +151,11 @@ impl SyncState {
         for (path, etag) in &delta {
             match (etag, self.items.get(*path)) {
                 (Some(e), Some(old)) if old == e => {}
-                (Some(_), old) => {
+                (Some(e), old) => {
                     size += usize::from(old.is_none());
+                    if e.starts_with("W/") {
+                        changes.weak.push(String::from(*path));
+                    }
                     changes.changed.push(String::from(*path));
                 }
                 (None, Some(_)) => {

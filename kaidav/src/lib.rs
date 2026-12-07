@@ -11,7 +11,7 @@
 //!   [`Error::BadEtag`] before anything is built.
 //! - **207 multistatus** ([`multistatus`]): hrefs, each propstat with its
 //!   status, `getetag`, `getctag`, `sync-token`, `calendar-data` and
-//!   `address-data` (handed to [`kaical`] by [`Response::calendars`] and
+//!   `address-data` (handed to [`kaical`] by [`Response::calendar`] and
 //!   [`Response::contacts`]).
 //! - **Discovery** ([`discovery`]): `current-user-principal`,
 //!   `calendar-home-set`, `addressbook-home-set` and the collections under a
@@ -28,9 +28,20 @@
 //! value, and the sync-token. Every refusal is a named [`Error`]; nothing
 //! panics, and the work is one pass over the body.
 //!
+//! A reply is read whole or not at all: one bad href, status or value anywhere
+//! in a multistatus is an [`Error`] for the whole reply, and nothing from the
+//! part before it is returned ([`SyncState::apply`] likewise changes nothing
+//! on an error). A server with one odd member therefore fails the sync, which
+//! is the safe side. The one href that may leave the origin is a principal or
+//! home set, reported as a URL ([`discovery::Place::Url`], iCloud's shape).
+//! Entity tags are kept as written; a weak one (`W/"..."`) is flagged
+//! ([`Response::etag_is_weak`], [`Changes::weak`]) and is refused in
+//! `If-Match`. A refusal's `DAV:error` body is read by
+//! [`precondition::precondition`] (`valid-sync-token` resets a [`SyncState`]).
+//!
 //! Not here: sockets, TLS, authentication, redirects, `Depth: infinity`,
-//! locks, ACLs, scheduling (iTIP), free-busy, `expand`, and the retries after
-//! a `412` or an invalid sync-token (the caller sees the status).
+//! locks, ACLs, scheduling (iTIP), free-busy, `expand`, and the retry after
+//! a `412` (the caller sees the status).
 //!
 //! `no_std` with `alloc`.
 
@@ -42,13 +53,14 @@ extern crate std;
 
 pub mod discovery;
 pub mod multistatus;
+pub mod precondition;
 pub mod request;
 pub mod sync;
 mod time;
 pub mod url;
 mod xmlw;
 
-pub use discovery::Collection;
+pub use discovery::{Collection, Place};
 pub use multistatus::{Multistatus, Props, Propstat, Response, parse as parse_multistatus};
 pub use request::{Component, Condition, Depth, Match, Prop, Request};
 pub use sync::{Changes, SyncState};
@@ -72,13 +84,13 @@ pub struct Limits {
     pub max_propstats: usize,
     /// Hrefs in one set (`calendar-home-set`) or components in one list.
     pub max_set: usize,
-    /// One href's bytes.
+    /// One href's bytes (and a request path's).
     pub max_href: usize,
     /// One entity tag's bytes.
     pub max_etag: usize,
     /// A sync-token's bytes, in a request or a reply.
     pub max_token: usize,
-    /// A text value's bytes (a name, a status line), and a path's.
+    /// A text value's bytes (a name, a status line).
     pub max_text: usize,
     /// One `calendar-data` or `address-data` value's bytes.
     pub max_data: usize,

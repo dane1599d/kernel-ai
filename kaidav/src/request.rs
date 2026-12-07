@@ -15,6 +15,10 @@ pub struct Request {
     pub method: &'static str,
     /// Path and query, on the base's origin.
     pub path: String,
+    /// The URL this request goes to: what a reply's hrefs are resolved
+    /// against (pass it to [`crate::parse_multistatus`]), so a relative href
+    /// in the reply to a request for `/a/b/` is relative to `/a/b/`.
+    pub url: Base,
     pub headers: Vec<(&'static str, String)>,
     pub body: Vec<u8>,
 }
@@ -103,9 +107,11 @@ fn finish(
             max: limits.max_body,
         });
     }
+    let path = base.resolve(path, limits.max_href)?;
     Ok(Request {
         method,
-        path: base.resolve(path, limits.max_href)?,
+        url: base.with_path(path.clone()),
+        path,
         headers,
         body: body.into_bytes(),
     })
@@ -402,9 +408,11 @@ pub fn put(
     } else {
         "text/calendar; charset=utf-8"
     };
+    let path = base.resolve(path, limits.max_href)?;
     Ok(Request {
         method: "PUT",
-        path: base.resolve(path, limits.max_href)?,
+        url: base.with_path(path.clone()),
+        path,
         headers: alloc::vec![("Content-Type", String::from(kind)), (header.0, header.1)],
         body: body.to_vec(),
     })
@@ -413,9 +421,11 @@ pub fn put(
 /// DELETE of `path`, only if it still has entity tag `etag`.
 pub fn delete(base: &Base, path: &str, etag: &str, limits: &Limits) -> Result<Request, Error> {
     let header = condition(Condition::Replace(etag), limits)?;
+    let path = base.resolve(path, limits.max_href)?;
     Ok(Request {
         method: "DELETE",
-        path: base.resolve(path, limits.max_href)?,
+        url: base.with_path(path.clone()),
+        path,
         headers: alloc::vec![(header.0, header.1)],
         body: Vec::new(),
     })
