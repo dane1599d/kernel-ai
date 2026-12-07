@@ -150,11 +150,11 @@ pub fn rows(installed: &[Index], image: &[Index], mirror: &[Index]) -> Vec<Row> 
     out
 }
 
-/// Characters that reorder or hide the text around them: the bidirectional
-/// controls and the zero-width ones. A summary drawn as data loses them, so it
+/// Characters that reorder or hide the text around them
+/// ([`textsafe::draws_nothing`]). A summary drawn as data loses them, so it
 /// shows what it says.
 pub(crate) fn reorders(c: char) -> bool {
-    matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+    textsafe::draws_nothing(c)
 }
 
 /// `text` made safe to draw as one row's summary: printable ASCII and other
@@ -458,6 +458,9 @@ mod tests {
         assert!(!rows[0].summary.contains(['\t', '\n']));
         assert_eq!(summary_of("a\u{7}b\tc"), "ab c");
         assert_eq!(summary_of("safe \u{202E}txt.exe\u{200B}"), "safe txt.exe");
+        // textsafe's list: the soft hyphen, a variation selector, the Hangul
+        // filler and the tag characters too.
+        assert_eq!(summary_of("a\u{AD}b\u{FE0F}c\u{3164}d\u{E0041}e"), "abcde");
         assert_eq!(summary_of(&"é".repeat(60)).len(), 80);
     }
 

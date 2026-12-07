@@ -457,6 +457,18 @@ fn invisible_and_reordering_characters_are_not_in_a_file_name() {
         '\u{180B}',
         '\u{180D}',
         '\u{180F}',
+        // textsafe's list: the grapheme joiner, the Hangul fillers, the Khmer
+        // inherent vowels, the unassigned U+FFF0..U+FFF8 and the plane-14
+        // ignorables were missing here before.
+        '\u{034F}',
+        '\u{115F}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{17B4}',
+        '\u{FFF0}',
+        '\u{FFF8}',
+        '\u{E0000}',
+        '\u{E0FFF}',
     ] {
         assert_eq!(safe_filename(&format!("a{c}b.txt")), "ab.txt", "{c:?}");
     }

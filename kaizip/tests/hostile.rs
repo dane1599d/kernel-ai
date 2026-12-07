@@ -134,6 +134,16 @@ fn links_devices_and_encrypted_entries_are_refused_by_name() {
     let got = open(&kit::archive(&[entry]));
     let shown = r"a\u{2028}b\u{2029}c\u{61c}d\u{200b}e\u{feff}f\\n g";
     assert_eq!(got, Err(Error::Encrypted { name: shown.into() }));
+    // textsafe's list: the soft hyphen, a variation selector and the tag
+    // characters are escaped too, where they were shown as themselves.
+    let entry = Raw {
+        flags: 1,
+        name: "a\u{ad}b\u{fe0f}c\u{e0041}d".as_bytes().to_vec(),
+        ..Raw::stored("x", b"xxxxxxxxxxxx")
+    };
+    let got = open(&kit::archive(&[entry]));
+    let shown = r"a\u{ad}b\u{fe0f}c\u{e0041}d";
+    assert_eq!(got, Err(Error::Encrypted { name: shown.into() }));
     let link = Raw {
         mode: Some(0o120_777),
         name: b"a\x1b[2Jb".to_vec(),

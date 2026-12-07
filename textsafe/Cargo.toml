@@ -1,0 +1,13 @@
+[package]
+name = "textsafe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# textsafe, the one list of characters that draw nothing, which every display
+# filter uses (kaimail's file names, kaicover's picture descriptions, the
+# terminal's and Settings' rows, kaimem's memories, kaipkg's summaries and
+# kaizip's names). no_std, no alloc, no dependencies; host-tested.
+[lib]
+doctest = false

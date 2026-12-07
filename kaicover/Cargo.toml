@@ -17,5 +17,6 @@ publish = false
 doctest = false
 
 [dependencies]
+textsafe = { path = "../textsafe" }
 kaiexif = { path = "../kaiexif" }
 kaisniff = { path = "../kaisniff" }
