@@ -110,6 +110,7 @@ pub(crate) fn run(test: SelfTest) {
         SelfTest::DeskMany => run_case(desk_many_tests::check),
         SelfTest::DeskAppearance => run_case(appearance_tests::check),
         SelfTest::DeskCard => run_case(card_tests::check),
+        SelfTest::DeskTaskbar => run_case(taskbar_tests::check),
         SelfTest::DeskStanding => run_case(standing_tests::check),
         SelfTest::DeskStandingUndo => run_case(standing_tests::undo_check),
         SelfTest::DeskStandingRefused => run_case(standing_tests::refused_check),

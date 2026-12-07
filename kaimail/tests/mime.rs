@@ -446,6 +446,17 @@ fn invisible_and_reordering_characters_are_not_in_a_file_name() {
         '\u{00AD}',
         '\u{2028}',
         '\u{E0041}',
+        // Egyptian hieroglyph format controls, the variation selectors and
+        // the Mongolian free variation selectors draw nothing either.
+        '\u{13430}',
+        '\u{1343F}',
+        '\u{FE00}',
+        '\u{FE0F}',
+        '\u{E0100}',
+        '\u{E01EF}',
+        '\u{180B}',
+        '\u{180D}',
+        '\u{180F}',
     ] {
         assert_eq!(safe_filename(&format!("a{c}b.txt")), "ab.txt", "{c:?}");
     }
