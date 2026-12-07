@@ -134,6 +134,25 @@ fn descriptions_lose_what_cannot_be_seen_or_would_turn_the_text() {
         let c = read_flac(&flac(&[(6, p.block())]), &l()).unwrap();
         assert_eq!(c.pictures[0].description, want);
     }
+    // Selectors and format controls of the scripts that have them.
+    for c in [
+        '\u{180b}',
+        '\u{180c}',
+        '\u{180d}',
+        '\u{180f}',
+        '\u{fe00}',
+        '\u{fe0f}',
+        '\u{13430}',
+        '\u{1343f}',
+        '\u{e0100}',
+        '\u{e01ef}',
+    ] {
+        assert_eq!(clean_text(format!("a{c}b").as_bytes(), 1024), "ab", "{c:?}");
+    }
+    assert_eq!(
+        clean_text("a\u{1343f}\u{1fe}b\u{e01f0}".as_bytes(), 1024),
+        "a\u{1fe}b\u{e01f0}"
+    );
     // At most `max` bytes, on a character boundary, of what is kept.
     assert_eq!(
         clean_text("\u{202e}\u{202e}ab\u{e9}\u{e9}".as_bytes(), 4),
@@ -341,4 +360,20 @@ fn pictures_past_the_ceiling_are_counted_not_read() {
         .collect();
     let c = read_ogg(&vorbis_file(&comments, 255), &lim).unwrap();
     assert_eq!((c.pictures.len(), c.dropped), (4, 6));
+}
+
+#[test]
+fn a_big_photo_is_read_whole_by_default() {
+    let mut file = photo(&jpeg(300));
+    file.extend(vec![0u8; 70 << 20]);
+    assert_eq!(l().exif.max_input, l().max_input);
+    let c = read_exif(&file, &l()).unwrap();
+    assert_eq!(c.pictures.len(), 1);
+    assert_eq!(read(&file, &l()).unwrap(), c);
+    // The caller's own ceiling still holds.
+    let small = Limits {
+        max_input: 1 << 20,
+        ..l()
+    };
+    assert_eq!(read_exif(&file, &small), Err(Error::TooBig(Ceiling::Input)));
 }

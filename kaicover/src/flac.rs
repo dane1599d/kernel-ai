@@ -56,6 +56,7 @@ pub fn read_flac(file: &[u8], l: &Limits) -> Result<Covers, Error> {
             4 if len <= l.max_block => {
                 comments(block, Source::Flac, &mut candidates, &mut out, l)?;
             }
+            4 => out.skipped = out.skipped.saturating_add(1),
             _ => {}
         }
         if last {

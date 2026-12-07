@@ -397,24 +397,61 @@ fn a_comment_block_with_lies_in_it_is_an_error() {
         vec![mbp(&pic(3, "image/png", &png(9)).block())],
     ]
     .concat();
-    assert!(
-        read_ogg(&vorbis_file(&late, 255), &lim)
+    // What is past it is counted, not hidden.
+    let c = read_ogg(&vorbis_file(&late, 255), &lim).unwrap();
+    assert!(c.pictures.is_empty() && c.refused.is_empty());
+    assert_eq!(c.skipped, 5001 - 10);
+    let lim = Limits {
+        max_pages: 5000,
+        ..l()
+    };
+    let c = read_ogg(&vorbis_file(&late, 255), &lim).unwrap();
+    assert_eq!((c.pictures.len(), c.skipped), (0, 5001 - 4096));
+    // A comment block over `max_block` in a FLAC is counted too.
+    let block = vorbis_comments(&[mbp(&pic(3, "image/png", &png(900)).block())])[7..].to_vec();
+    let file = flac(&[streaminfo(), (4, block.clone())]);
+    let c = read_flac(&file, &l()).unwrap();
+    assert_eq!((c.pictures.len(), c.skipped), (1, 0));
+    let tight = Limits {
+        max_block: block.len() - 1,
+        ..l()
+    };
+    let c = read_flac(&file, &tight).unwrap();
+    assert_eq!((c.pictures.len(), c.skipped), (0, 1));
+}
+
+#[test]
+fn a_skeleton_or_other_stream_may_come_before_the_audio() {
+    let img = png(300);
+    let audio = vorbis_file(&[mbp(&pic(3, "image/png", &img).block())], 255);
+    let skel = page(2, 50, 0, &[16], b"fishead\0abcdefgh");
+    let eos = page(4, 50, 1, &[3], b"abc");
+    for file in [
+        [skel.clone(), audio.clone(), eos.clone()].concat(),
+        [
+            skel.clone(),
+            page(2, 60, 0, &[8], b"\x80theora?"),
+            audio.clone(),
+        ]
+        .concat(),
+    ] {
+        let c = read_ogg(&file, &l()).unwrap();
+        assert_eq!(c.pictures.len(), 1);
+        assert_eq!(c.pictures[0].data, Data::Bytes(img.clone()));
+    }
+    let opus = opus_file(&[mbp(&pic(3, "image/png", &img).block())], 255);
+    assert_eq!(
+        read_ogg(&[skel.clone(), opus].concat(), &l())
             .unwrap()
             .pictures
-            .is_empty()
+            .len(),
+        1
     );
+    // Only streams of other codecs: nothing to read, said so.
+    assert_eq!(read_ogg(&skel, &l()), Err(Error::Unsupported));
     assert_eq!(
-        read_ogg(
-            &vorbis_file(&late, 255),
-            &Limits {
-                max_pages: 5000,
-                ..l()
-            }
-        )
-        .unwrap()
-        .pictures
-        .len(),
-        0
+        read_ogg(&[skel.clone(), page(0, 50, 1, &[1], b"x")].concat(), &l()),
+        Err(Error::Unsupported)
     );
 }
 
@@ -618,6 +655,16 @@ fn a_thumbnail_outside_the_file_or_not_an_image_gives_no_picture() {
             "{t:?}"
         );
     }
+    // None are looked at when no picture is allowed.
+    let c = read_exif(
+        &photo(&jpeg(50)),
+        &Limits {
+            max_pictures: 0,
+            ..l()
+        },
+    )
+    .unwrap();
+    assert_eq!((c.pictures.len(), c.dropped), (0, 1));
     // One over the ceiling.
     let file = photo(&jpeg(500));
     let c = read_exif(

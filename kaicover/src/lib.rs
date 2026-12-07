@@ -76,7 +76,8 @@ pub struct Limits {
     pub max_text: usize,
     /// Handed to kaisniff.
     pub sniff: kaisniff::Limits,
-    /// Handed to kaiexif.
+    /// Handed to kaiexif (its `max_input` is `max_input` here by default, not
+    /// kaiexif's own 64 MiB: a photo is read whole).
     pub exif: kaiexif::Limits,
 }
 
@@ -96,7 +97,10 @@ impl Default for Limits {
             max_comments: 4096,
             max_text: 1024,
             sniff: kaisniff::Limits::default(),
-            exif: kaiexif::Limits::DEFAULT,
+            exif: kaiexif::Limits {
+                max_input: 1 << 30,
+                ..kaiexif::Limits::DEFAULT
+            },
         }
     }
 }
@@ -266,6 +270,10 @@ pub struct Covers {
     pub refused: Vec<Refused>,
     /// Candidates past `max_pictures`, not looked at.
     pub dropped: u32,
+    /// Comments not read: those past `max_comments` (as many as the packet's
+    /// count claims), and a comment block over `max_block` (one each). Pictures
+    /// may be among them.
+    pub skipped: u32,
 }
 
 impl Covers {

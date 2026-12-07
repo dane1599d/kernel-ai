@@ -77,18 +77,38 @@ fn page(file: &[u8], at: usize) -> Result<Page<'_>, Error> {
 fn comment_packet(file: &[u8], l: &Limits) -> Result<(Vec<u8>, Source), Error> {
     let (mut at, mut serial, mut seq) = (0usize, None, 0u32);
     let (mut open, mut idx, mut source) = (false, 0u8, Source::OggVorbis);
+    let mut seen_bos = false;
     let mut buf = Vec::new();
     for pages in 0.. {
         if pages == l.max_pages {
             return Err(Error::TooBig(Ceiling::Pages));
         }
         if at == file.len() {
-            return Err(Error::Truncated);
+            // Streams began and none was Vorbis or Opus.
+            return Err(if serial.is_none() && seen_bos {
+                Error::Unsupported
+            } else {
+                Error::Truncated
+            });
         }
         let p = page(file, at)?;
         at = p.end;
         match serial {
-            None if p.flags & 2 == 0 || p.seq != 0 => return Err(Error::Sequence),
+            // Streams begin together, each on a page of its own: the first
+            // that is Vorbis or Opus is the one (a Skeleton, `fishead`, may
+            // come first); the pages of the others are skipped.
+            None if p.flags & 2 == 0 => {
+                return Err(if seen_bos {
+                    Error::Unsupported
+                } else {
+                    Error::Sequence
+                });
+            }
+            None if !(p.body.starts_with(b"\x01vorbis") || p.body.starts_with(b"OpusHead")) => {
+                seen_bos = true;
+                continue;
+            }
+            None if p.seq != 0 => return Err(Error::Sequence),
             None => serial = Some(p.serial),
             Some(s) if s != p.serial => continue,
             Some(_) => {
@@ -172,7 +192,9 @@ pub(crate) fn comments(
     let mut at = skip(4, u32le(packet, 0)?)?;
     let count = u32le(packet, at)?;
     at += 4;
-    for _ in 0..count.min(u32::try_from(l.max_comments).unwrap_or(u32::MAX)) {
+    let walk = count.min(u32::try_from(l.max_comments).unwrap_or(u32::MAX));
+    out.skipped = out.skipped.saturating_add(count - walk);
+    for _ in 0..walk {
         let n = u32le(packet, at)?;
         let end = skip(at + 4, n)?;
         let c = &packet[at + 4..end];

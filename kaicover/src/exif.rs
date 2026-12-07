@@ -18,6 +18,10 @@ pub fn read_exif(file: &[u8], l: &Limits) -> Result<Covers, Error> {
     let Some(range) = exif.and_then(|e| e.thumbnail) else {
         return Ok(out);
     };
+    if l.max_pictures == 0 {
+        out.dropped = 1;
+        return Ok(out);
+    }
     if range.start >= range.end || range.end > file.len() {
         out.refused.push(Refused {
             index: 0,
