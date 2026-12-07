@@ -1,0 +1,16 @@
+[package]
+name = "kaisniff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaisniff, MIME types and content sniffing (P6 plan D-4 "Open with" and B-4
+# downloads), after the WHATWG MIME Sniffing standard: MIME type parsing and
+# serialising, the sniffing algorithm over its magic-number tables (images,
+# audio and video, fonts, archives, PDF, text or binary) with the nosniff and
+# no-HTML-from-text/plain rules, the zip refinements for ODT and DOCX, WebM,
+# FLAC, Ogg and ICO, an extension check, and which merged reader a type goes
+# to. no_std with alloc; no dependencies; host-tested.
+[lib]
+doctest = false
