@@ -19,7 +19,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 
 /// One request a connection, as the kernel's exchange sends it.
-struct Tcp(u16);
+pub(super) struct Tcp(pub(super) u16);
 
 impl Exchange for Tcp {
     fn exchange(&mut self, request: &[u8]) -> Result<Vec<u8>, String> {
@@ -50,7 +50,7 @@ fn file<'a>(repo: &'a Repository, path: &str) -> &'a [u8] {
     &found.unwrap_or_else(|| panic!("no {path}")).1
 }
 
-fn serve(repo: &Repository) -> u16 {
+pub(super) fn serve(repo: &Repository) -> u16 {
     let copy = Repository {
         files: repo.files.clone(),
     };
@@ -58,14 +58,18 @@ fn serve(repo: &Repository) -> u16 {
 }
 
 /// A device that trusts `repo`'s root, as the image's.
-fn device(repo: &Repository) -> MemVolume {
+pub(super) fn device(repo: &Repository) -> MemVolume {
     let mut vol = MemVolume::default();
     let root = file(repo, "metadata/1.root.json");
     vol.write(&format!("{TUF_DIR}/root.json"), root).unwrap();
     vol
 }
 
-fn listing(vol: &mut MemVolume, port: u16, now: Time) -> (Result<Listing, String>, usize) {
+pub(super) fn listing(
+    vol: &mut MemVolume,
+    port: u16,
+    now: Time,
+) -> (Result<Listing, String>, usize) {
     let mut mirror = Mirror::new(Tcp(port));
     let listing = mirror::index(&mut mirror, &mut TufCache { vol }, now.0);
     (listing, mirror.requests)
@@ -345,4 +349,39 @@ fn a_package_top_level_targets_names_too_is_read_from_packages() {
     assert_eq!(checked.refused, honest_image.refused);
     assert_eq!(checked.indexes, honest_image.indexes);
     assert!(checked.packages.iter().any(|(e, _)| e.name == "notes"));
+}
+
+/// A mirror target indexed as data, or as an app, whose bytes carry an
+/// agent's header is refused at install as a header that differs: only
+/// `pkg`'s agent path takes an agent's object (r237).
+#[test]
+fn an_agent_header_under_another_kind_is_refused_at_install() {
+    for (kind, extra) in [("data", ""), ("app", "world kai:app@0.1\n")] {
+        let indexed = format!(
+            "kai-package 1\nname helper\nversion 1.0.0\nkind {kind}\nsummary A test package\n\
+             licence MIT\n{extra}"
+        );
+        let agent = "kai-package 1\nname helper\nversion 1.0.0\nkind agent\n\
+            summary A test package\nlicence MIT\n";
+        let package = super::Package {
+            header: kaipkg::header::Header::parse(&indexed).unwrap(),
+            bytes: kaipkg::bundle::build(&[
+                (kaipkg::bundle::HEADER, agent.as_bytes()),
+                (kaipkg::bundle::AGENT, b"\0asm"),
+            ]),
+            header_text: indexed,
+            actions: Vec::new(),
+            grants: Vec::new(),
+            effects: Vec::new(),
+        };
+        let repo = tuf::build(&[notes(), package], &keys(1), NOW).unwrap();
+        let port = serve(&repo);
+        let mut vol = device(&repo);
+        let (got, _) = install(&mut vol, port, "helper");
+        assert_eq!(
+            refused(got),
+            Refused::HeaderDiffers("helper".into()),
+            "{kind}"
+        );
+    }
 }

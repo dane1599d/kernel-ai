@@ -81,7 +81,7 @@ impl Roster {
         let agent = self.get(caller.id()).ok_or(Denied::Retired)?;
         // The registry's own name, so a renamed row's old name is admitted as the new
         // one; the agent's grants may name either.
-        if !agent.allows(action.name) && !agent.allows(row) {
+        if !agent.allows(action, row) {
             return Err(Denied::OutsideGrants);
         }
         Ok(Admission {

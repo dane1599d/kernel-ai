@@ -166,8 +166,9 @@ fn end_if_due<E: Env>(
     if !served && !idle {
         return Ok((Mode::Probation(Box::new(probation)), false));
     }
-    let checked =
-        health(&mut probation.candidate).and_then(|()| export_own(&mut probation.candidate));
+    let checked = health(&mut probation.candidate)
+        .and_then(|()| export_own(&mut probation.candidate))
+        .and_then(|blob| crate::state::fits(&blob, &core.storage).map(|()| blob));
     match checked {
         Ok(blob) => {
             crate::swap::commit(

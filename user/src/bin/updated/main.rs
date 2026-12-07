@@ -12,10 +12,14 @@
 //! 2. SLOT_WRITE refused for the active slot, and for R while it is a trial;
 //! 3. BOOTREC_SET refused for a record whose CRC fails, and for a one-shot that
 //!    names a slot being written;
-//! 4. *stage*: the other slot marked Updating, the active slot copied into it
-//!    in 128 KiB writes, flushed, read back and compared, then a trial of
-//!    release 2;
+//! 4. *stage*: the other slot marked Updating, the active slot's image (its
+//!    FAT32 volume, not the whole partition) copied into it in 128 KiB writes,
+//!    flushed, read back and compared, then a trial of release 2;
 //! 5. *restart into* it: BOOTREC_SET with the restart flag.
+//!
+//! `step=rebase` holds a record read while the slot is a trial until
+//! probation commits it, then sets it, so BOOTREC_SET's Busy and `set`'s
+//! rebase run (the `slot-rebase` case).
 //!
 //! `step=models` exercises the model channel (`models.rs`) for the `models`
 //! case: the list, the import of the import disk's fixture, and `model_use`.
@@ -38,6 +42,7 @@ extern crate alloc;
 
 mod disk;
 mod download;
+mod embedder;
 mod folders;
 mod models;
 mod offers;
@@ -52,8 +57,9 @@ use alloc::vec;
 use bootslot::{Nv, Record, Slot};
 use kabi::Error;
 use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, MAX_TRANSFER, RecvInfo};
-use kabi::update::{DISK, IMPORT, MAX_IO, NONE, SECTOR, WRITABLE};
+use kabi::update::{BLOCK, DISK, IMPORT, MAX_IO, NONE, SECTOR, WRITABLE};
 use modelchan::asker::Asker;
+use updatenet::blocks;
 use user::{println, sys};
 
 user::entry!(main);
@@ -95,6 +101,9 @@ fn main() -> i32 {
             n * 100
         ),
     }
+    // `step=rebase` reads its record now, before reconcile and the model
+    // channel, which take long enough for an idle probation to commit first.
+    let stale = (step == Some("rebase")).then(|| rebase_read(handle));
     // Every start first settles an update left in flight (`restore.rs`).
     let reconciled = restore::reconcile(handle);
     if let Ok(outcome) = reconciled
@@ -103,21 +112,28 @@ fn main() -> i32 {
         println!("updated: reconciled: {outcome:?}");
     }
     // The model channel: a trial the last boot left is settled before anything
-    // waits on `llm` (`models.rs`). The plan line's one route is to `llm`.
+    // waits on `llm` (`models.rs`). The plan line's one route is to `llm`. A
+    // start again within the boot (the supervisor's `restart=N`, N > 0)
+    // judges a trial it finds by what `llm` says this boot runs.
     let folders = folders::Folders::from_startup().ok();
     let test = args.split_whitespace().any(|w| w == "fetch=test");
     let (hosts, lists) = (offers::hosts(test), download::lists(test));
     let mut channel = folders
         .as_ref()
         .and_then(|f| models::Channel::open(handle, f, user::route(0), hosts, lists));
+    let again = modelchan::trial::started_again(args);
     if let Some(channel) = &mut channel
-        && let Err(why) = channel.at_boot()
+        && let Err(why) = channel.at_boot(again)
     {
         println!("updated: model trial: {why}");
     }
     let result = match (step, reconciled) {
         (_, Err(why)) => Err(why),
         (Some("check"), _) => check(handle),
+        (Some("rebase"), _) => stale
+            .unwrap_or_else(|| Err(String::from("rebase: no record read")))
+            .and_then(|(running, stale)| rebase_check(handle, running, &stale))
+            .map(|()| restart_here(handle)),
         (Some("models"), _) => models_check(channel.as_mut()),
         (Some("download"), _) => download_check(channel.as_mut()),
         (Some("probation"), _) => probation_check(channel.as_mut()),
@@ -202,6 +218,81 @@ fn download_check(channel: Option<&mut models::Channel>) -> Result<(), String> {
         return Err(String::from("the store does not hold fixture-dl"));
     }
     println!("updated: the store holds {ID}, as the role signs it");
+    embedder_check(channel)
+}
+
+/// The rest of `model-download`: the role's `fixture-embedder`, which is asked
+/// for by name and never offered, and is stored apart from the models.
+fn embedder_check(channel: &mut models::Channel) -> Result<(), String> {
+    const ID: &str = "fixture-embedder";
+    let offers = channel.answer("models offers");
+    println!("updated: embedder offers none: {}", !offers.contains(ID));
+    println!(
+        "updated: models ask {ID}: {}",
+        channel.answer(&format!("models ask {ID}"))
+    );
+    let started = channel.answer(&format!("models download {ID}"));
+    println!("updated: {started}");
+    if !started.starts_with("ok downloading ") {
+        return Err(started);
+    }
+    while channel.downloading() {
+        channel.tick();
+        sys::sleep_ms(1);
+    }
+    let end = channel.answer("models progress");
+    println!("updated: models progress: {end}");
+    if end != format!("ok downloaded {ID}") {
+        return Err(end);
+    }
+    embedder::stored_apart(channel.store, &channel.answer("models"), ID)?;
+    println!("updated: the embedder is in embedder/ by its SHA-256 and in no list of models");
+    Ok(())
+}
+
+/// How long `step=rebase` waits for probation to commit this slot.
+const REBASE_WAIT_MS: u64 = 120_000;
+
+/// `step=rebase`, the `slot-rebase` case (#1567's review): the record read
+/// while this slot is a trial, as a stage's is, and set only once probation
+/// has committed the slot. BOOTREC_SET answers Busy, since the set would drop
+/// the commit, and [`set`] rebases it onto the commit and sets it again; the
+/// next boot finds the slot committed.
+///
+/// The read is [`rebase_read`], right after the boot lever: by the time the
+/// step runs, after reconcile and the model channel, probation may well have
+/// committed the slot (#1598's review).
+fn rebase_read(handle: Handle) -> Result<(Slot, Nv), String> {
+    let running = sys::slot_info(handle, 1)
+        .map_err(|e| format!("SLOT_INFO: {e:?}"))
+        .and_then(|info| slot_of(info.active))?;
+    let stale = Nv {
+        record: record(handle)?,
+        one_shot: Some(running),
+    };
+    if stale.record.slot(running).successful {
+        return Err(format!("rebase: {running:?} is committed already"));
+    }
+    println!("updated: rebase: read the record while {running:?} is a trial");
+    Ok((running, stale))
+}
+
+/// The rest of `step=rebase`: waits for the commit, then sets `stale`.
+fn rebase_check(handle: Handle, running: Slot, stale: &Nv) -> Result<(), String> {
+    let mut waited = 0;
+    while !record(handle)?.slot(running).successful {
+        if waited >= REBASE_WAIT_MS {
+            return Err(format!("rebase: {running:?} never committed"));
+        }
+        sys::sleep_ms(500);
+        waited += 500;
+    }
+    println!("updated: rebase: {running:?} is committed; setting the record read before");
+    set(handle, stale, false)?;
+    if !record(handle)?.slot(running).successful {
+        return Err(format!("rebase: the set dropped {running:?}'s commit"));
+    }
+    println!("updated: rebase: {running:?}'s commit stayed");
     Ok(())
 }
 
@@ -347,11 +438,24 @@ fn tick(channel: &mut Option<models::Channel>) {
 
 /// Restarts into the slot this boot runs in, with the record as it stands.
 fn restart_here(handle: Handle) {
-    let (Ok(record), Ok(info)) = (record(handle), sys::slot_info(handle, 1)) else {
-        return;
+    let active = sys::slot_info(handle, 1)
+        .map_err(|e| format!("SLOT_INFO: {e:?}"))
+        .and_then(|info| slot_of(info.active));
+    let (record, active) = match (record(handle), active) {
+        (Ok(record), Ok(active)) => (record, active),
+        (Err(why), _) | (_, Err(why)) => {
+            println!("updated: FAIL restart here: {why}");
+            return;
+        }
     };
     println!("updated: restarting into the running slot");
-    let _ = sys::bootrec_set(handle, &record.encode(), info.active, true);
+    let nv = Nv {
+        record,
+        one_shot: Some(active),
+    };
+    if let Err(why) = set(handle, &nv, true) {
+        println!("updated: FAIL {why}");
+    }
 }
 
 pub(crate) fn idle() -> ! {
@@ -395,10 +499,13 @@ fn check(handle: Handle) -> Result<(), String> {
     if sys::slot_write(handle, active as u64, 0, &sector) != Err(Error::Permission) {
         return Err(String::from("SLOT_WRITE took the active slot"));
     }
-    let committed = record(handle)?.slot(active).successful;
-    let r_write = sys::slot_write(handle, 0, 0, &sector);
-    if !committed && (r_write != Err(Error::Permission) || r.flags & WRITABLE != 0) {
-        return Err(String::from("SLOT_WRITE took R from a trial slot"));
+    // R is writable from a committed slot, so it is probed only from a trial:
+    // a write from a committed one would zero R's first sector.
+    if !record(handle)?.slot(active).successful {
+        let r_write = sys::slot_write(handle, 0, 0, &sector);
+        if r_write != Err(Error::Permission) || r.flags & WRITABLE != 0 {
+            return Err(String::from("SLOT_WRITE took R from a trial slot"));
+        }
     }
     println!("updated: SLOT_WRITE refuses the active slot, and R from a trial slot");
     import_disk(handle)?;
@@ -407,6 +514,21 @@ fn check(handle: Handle) -> Result<(), String> {
         record: record(handle)?,
         one_shot: Some(active),
     };
+    // As the update disk's stage: never over the committed slot from a trial.
+    if !bootslot::may_stage(&nv.record, active) {
+        return Err(format!(
+            "refused: {active:?} is a trial and {other:?} is committed; staging {other:?} would leave nothing to fall back to"
+        ));
+    }
+    // Before anything is staged: the running slot's image at its own size, as
+    // an update writes one. That is its FAT32 volume, not the whole partition,
+    // which is larger (ADR 0008 §1), rounded up to whole blocks ([`BLOCK`]);
+    // past the volume is the partition's. The room rule is the update's own.
+    let room = info(other as u64)?.sectors;
+    let sectors =
+        blocks::copy_sectors(image_sectors(handle, active as u64)?, room).map_err(|why| {
+            format!("refused: {active:?}'s image cannot be copied into {other:?}: {why}")
+        })?;
     let mut bad = nv.record.encode();
     bad[10] ^= 0xFF;
     if sys::bootrec_set(handle, &bad, NONE, false) != Err(Error::Invalid) {
@@ -419,14 +541,12 @@ fn check(handle: Handle) -> Result<(), String> {
     set(handle, &nv, false)?;
     println!("updated: BOOTREC_SET refuses a bad record and arming a slot being written");
 
-    let sectors = info(active as u64)?
-        .sectors
-        .min(info(other as u64)?.sectors);
     copy(handle, active as u64, other as u64, sectors)?;
     bootslot::stage_end(&mut nv, other, STAGED_RELEASE);
     bootslot::restart_into(&mut nv, other);
     println!(
         "updated: staged {other:?} as release {STAGED_RELEASE}: {} MiB written, flushed and read back",
+        // `copy_sectors` worked these out from bytes, so they fit `u64` bytes.
         (sectors * SECTOR) >> 20
     );
     println!("updated: restarting into {other:?}");
@@ -459,16 +579,52 @@ fn import_disk(handle: Handle) -> Result<(), String> {
     Ok(())
 }
 
+/// BOOTREC_SET of `nv`. A stage runs for minutes from the record it read,
+/// and probation may commit the running slot meanwhile: BOOTREC_SET then
+/// answers Busy rather than drop the commit, and the record is set again
+/// with that commit in it (`bootslot::rebase`), once, since a boot commits
+/// once.
 pub(crate) fn set(handle: Handle, nv: &Nv, restart: bool) -> Result<(), String> {
     let one_shot = nv.one_shot.map_or(NONE, |s| s as u64);
-    sys::bootrec_set(handle, &nv.record.encode(), one_shot, restart)
+    let mut result = sys::bootrec_set(handle, &nv.record.encode(), one_shot, restart);
+    if result == Err(Error::Busy) {
+        let running = sys::slot_info(handle, 1)
+            .map_err(|e| format!("SLOT_INFO: {e:?}"))
+            .and_then(|info| slot_of(info.active))?;
+        let firmware = record(handle)?;
+        let mut mine = nv.record;
+        if bootslot::rebase(&mut mine, &firmware, running) {
+            println!("updated: {running:?} committed meanwhile; setting the record again with it");
+            result = sys::bootrec_set(handle, &mine.encode(), one_shot, restart);
+        }
+    }
+    result
         .map(|_| ())
         .map_err(|e| format!("BOOTREC_SET: {e:?}"))
 }
 
+/// Sectors of the slot image in `slot`: its FAT32 volume's own size, from its
+/// boot sector. xtask writes each slot's image at its files' size at the start
+/// of a larger partition, as an update does.
+fn image_sectors(handle: Handle, slot: u64) -> Result<u64, String> {
+    let mut boot = [0u8; SECTOR as usize];
+    sys::slot_read(handle, slot, 0, &mut boot).map_err(|e| format!("SLOT_READ: {e:?}"))?;
+    let total = u32::from_le_bytes([boot[32], boot[33], boot[34], boot[35]]);
+    if boot[510..] != [0x55u8, 0xAA] || total == 0 {
+        return Err(format!("slot {slot} holds no FAT32 volume"));
+    }
+    Ok(u64::from(total))
+}
+
 /// Copies `sectors` sectors of slot `from` into slot `to`, flushes, and reads
-/// them back.
+/// them back. `sectors` must be whole blocks, so every write is: a count that
+/// is not is refused before anything is written.
 fn copy(handle: Handle, from: u64, to: u64, sectors: u64) -> Result<(), String> {
+    if !sectors.is_multiple_of(BLOCK / SECTOR) {
+        return Err(format!(
+            "a slot copy of {sectors} sectors is not whole blocks"
+        ));
+    }
     let step = MAX_IO / SECTOR;
     let mut buf = vec![0u8; MAX_IO as usize];
     let mut back = vec![0u8; MAX_IO as usize];

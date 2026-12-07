@@ -18,18 +18,41 @@ impl Shell {
 
     /// The log `/system/log` holds, so `undo` works across a reboot; a text that
     /// is not `actlog 1` is set aside, and the log starts again.
-    /// The rules `/system/state/rules` holds; a file refused whole is set aside,
-    /// and the shell starts with none.
+    /// The rules `/system/state/rules` holds. A file refused whole is kept
+    /// under its own name (`rules.refused`, then `rules.refused.2` ...), so
+    /// the rules made from now on save, and the refused copy is never lost
+    /// (#10, #1512's review). Only when it cannot be kept is `rules` left
+    /// unwritten this run. A rule whose action is not in the registry is set
+    /// aside alone, and audited.
     pub(crate) fn with_saved_rules(mut self) -> Self {
         let read = self.host.rules_read();
         let Some(text) = self.read_at_start(RULES, read) else {
             return self;
         };
         match rules::Rules::restore(&text) {
-            Ok(rules) => self.rules = rules,
-            Err(why) => self.host.audit(&format!(
-                "the rules on disk were refused ({why}); starting with none"
-            )),
+            Ok((rules, set_aside)) => {
+                self.rules = rules;
+                for why in set_aside {
+                    self.host
+                        .audit(&format!("a rule on disk was set aside: {why}"));
+                }
+            }
+            // Kept under another name, so the rules made from now on can be
+            // saved: refused once, a file would be refused at every start and no
+            // rule would ever save again.
+            Err(why) => match self.host.rules_set_aside(&text) {
+                Ok(name) => self.host.audit(&format!(
+                    "the rules on disk were refused ({why}); they are kept as \
+                     {name}, and the shell starts with none"
+                )),
+                Err(not) => {
+                    self.host.audit(&format!(
+                        "the rules on disk were refused ({why}) and could not be kept \
+                         aside ({not}); starting with none, and the file is not written over"
+                    ));
+                    self.unread.push(RULES);
+                }
+            },
         }
         self
     }
@@ -56,27 +79,35 @@ impl Shell {
         }
     }
 
-    /// Why `what`'s file may not be written: it could not be read at start.
+    /// Why `what`'s file may not be written: it could not be read at start,
+    /// or, for the rules alone, was refused and could not be kept aside.
     pub(crate) fn not_unread(&self, what: &str) -> Result<(), String> {
-        match self.unread.contains(&what) {
-            true => Err(format!(
-                "the {what} on disk could not be read at start, so it is not written over"
-            )),
-            false => Ok(()),
+        if !self.unread.contains(&what) {
+            return Ok(());
         }
+        let refused = match what == RULES {
+            true => ", or could not be kept aside once refused",
+            false => "",
+        };
+        Err(format!(
+            "the {what} on disk could not be read at start{refused}, so the file is not \
+             written over"
+        ))
     }
 
-    /// Writes the rules to `/system/state/rules`; a failure is audited, and the
-    /// rules hold in memory.
-    pub(crate) fn save_rules(&self) {
+    /// Writes the rules to `/system/state/rules`; a failure is audited, and
+    /// returned for a reply that would otherwise say the change holds across a
+    /// reboot. The rules hold in memory either way.
+    pub(crate) fn save_rules(&self) -> Result<(), String> {
         let written = self
             .not_unread(RULES)
             .and_then(|()| self.rules.text())
             .and_then(|text| self.host.rules_write(&text));
-        if let Err(why) = written {
+        if let Err(why) = &written {
             self.host
                 .audit(&format!("the rules were not written: {why}"));
         }
+        written
     }
 
     pub(crate) fn with_saved_log(mut self) -> Self {
@@ -127,6 +158,13 @@ impl Shell {
         }
     }
 
+    /// Writes the log even when it is as it was on the disk, so a loss the host
+    /// holds for the next log write ([`LogFailed::NotLanded`]) is told now.
+    pub(crate) fn settle_log(&mut self) {
+        self.saved_log = None;
+        self.save_log();
+    }
+
     /// [`Shell::save_log`], saying whether the log is on disk: a send goes
     /// only after its `sending` is.
     pub(crate) fn write_log(&mut self) -> Result<(), String> {
@@ -139,6 +177,11 @@ impl Shell {
             // The line's files are not on the disk, nor the log with them.
             Err(LogFailed::NotLanded { txn, why }) => return Err(self.not_landed(txn, &why)),
             Err(LogFailed::Failed(why)) => return Err(why),
+            // `fs` did not say whether it committed: an editor's save is told.
+            Err(LogFailed::Unknown(why)) => {
+                self.landing.set_unknown(why.clone());
+                return Err(why);
+            }
         }
         self.saved_log = Some(text);
         Ok(())

@@ -43,6 +43,10 @@ impl Stream for Conn {
         self.at += n;
         Ok(n)
     }
+
+    fn pending(&mut self) -> bool {
+        self.at < self.out.len()
+    }
 }
 
 /// Each new connection gets `per_connection` of the script's replies, in turn:
@@ -215,6 +219,17 @@ fn a_kept_connection_the_server_closed_is_asked_again_on_a_new_one() {
         [1, 1, 2],
         "asked on the kept one, then once on a new one"
     );
+}
+
+/// Bug hunt 9, H9-7: `Fetch::run` keeps a connection only in step, as
+/// `exchange` does: a byte past the body's length drops it.
+#[test]
+fn a_byte_past_the_body_drops_the_connection() {
+    let stray = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\n\r\n";
+    let mut keep = Keep::new(Server::new(&[stray], 1));
+    let (got, body) = get(&mut keep, "https://assets.kai.test/f", None);
+    assert_eq!((got, body.as_slice()), (Ok(200), &b"ok"[..]));
+    assert!(!keep.holds());
 }
 
 #[test]

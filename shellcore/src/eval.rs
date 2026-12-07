@@ -11,6 +11,14 @@ use rhai::{AST, EvalAltResult};
 
 impl Shell {
     pub(crate) fn eval_line(&mut self, input: &str) -> Reply {
+        // `rules refused remove`'s question takes only the very next line, a
+        // typed y or n: any other line leaves it, `:c` and an open entry's
+        // too, so no later `y` answers it (#1655's review).
+        if let Some(asked) = self.refused_asking.take()
+            && let Some(reply) = self.refused_answer(asked, input.trim())
+        {
+            return reply;
+        }
         // An open Rhai entry takes the next line first, `:c` included.
         if let Some(entry) = self.partial.take() {
             return self.continue_entry(entry, input);
@@ -56,15 +64,18 @@ impl Shell {
         }
         // The answer to a clarifying question joins the request it clarifies; a typed
         // command, a Rhai line or a request of its own instead leaves it.
-        if let Some(request) = self.clarifying.take()
+        if let Some((asked, request)) = self.clarifying.take()
             && reads_like_words(input)
             && split_command(input, |name| self.scope.contains(name)).is_none()
         {
             if clarify::answers(input) {
                 return self.ask_for_script(&format!("{request} {input}"));
             }
+            // Under the request's prefix, so a forget masks it as it does the
+            // request's other lines (`crate::unlog`). The line's own words are
+            // not quoted: they are logged under the request they start.
             self.host.audit(&format!(
-                "the question about \"{request}\" was left: \"{input}\" reads as a new request"
+                "request {asked}: the question about \"{request}\" was left: the next line reads as a new request"
             ));
             let note = format!(
                 "(Left the question about \"{}\".)",
@@ -94,6 +105,9 @@ impl Shell {
                 _ => {}
             }
         }
+        if let Some(reply) = self.refused_line(input) {
+            return reply;
+        }
         // `open <app>` alone opens it with no model (the Apps sheet's line).
         if let Some(reply) = self.open_line(input) {
             return reply;
@@ -105,6 +119,11 @@ impl Shell {
             && let Some(reply) = self.app_install_line(input)
         {
             return reply;
+        }
+        if !self.scope.contains("show")
+            && let Some(name) = input.strip_prefix("show agent ")
+        {
+            return self.show_agent(name.trim());
         }
         // Package lines come before Rhai, unless their first word is a variable.
         if let Some(word) = pkg::line::first_word(input)
@@ -165,6 +184,16 @@ impl Shell {
             let id = self.next_id;
             self.next_id += 1;
             return self.tuner.command(self.host.as_ref(), &input[4..], id);
+        }
+        // The person's own answer to a goal's question (`goalanswer`).
+        if let Some(rest) = input.strip_prefix("goal_answer ")
+            && !self.scope.contains("goal_answer")
+            && rest
+                .split(' ')
+                .next()
+                .is_some_and(|goal| goal.parse::<u64>().is_ok())
+        {
+            return self.goal_answer_typed(rest);
         }
         if let Some(request) = input.strip_prefix('?') {
             return self.ask_for_script(request.trim());

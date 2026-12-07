@@ -31,6 +31,8 @@ pub enum Kind {
     Data,
     Model,
     LinuxLayer,
+    /// Only where [`Header::parse_with`] is told agents are checked (ADR 0013 §6).
+    Agent,
 }
 
 impl Kind {
@@ -40,6 +42,7 @@ impl Kind {
             Kind::Data => "data",
             Kind::Model => "model",
             Kind::LinuxLayer => "linux-layer",
+            Kind::Agent => "agent",
         }
     }
 }
@@ -131,7 +134,17 @@ pub(crate) fn valid_licence(licence: &str) -> bool {
 }
 
 impl Header {
+    /// A header as the install paths take it: `kind agent` is refused by name,
+    /// as it is until the install checks an agent's manifest.
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_with(text, false)
+    }
+
+    /// [`Header::parse`], taking `kind agent` when `agents` is set. Only a caller
+    /// that goes on to check the agent's manifest (`kaiagent::package::check`)
+    /// may set it. An agent's header is `kai-package 1` with the keys of a data
+    /// package: its ABI is the manifest's own `abi` line, so it has no `world`.
+    pub fn parse_with(text: &str, agents: bool) -> Result<Self, String> {
         let mut lines = text
             .strip_suffix('\n')
             .ok_or("a header ends without a newline")?
@@ -158,6 +171,7 @@ impl Header {
             "model" => Kind::Model,
             "linux-layer" => Kind::LinuxLayer,
             "tool" => return Err("kind tool is reserved in format 1".into()),
+            "agent" if agents => Kind::Agent,
             "agent" => return Err("kind agent is reserved in format 1 (ADR 0013)".into()),
             other => return Err(alloc::format!("unknown kind {other:?}")),
         };
@@ -307,6 +321,37 @@ mod tests {
         for case in &cases {
             assert!(Header::parse(case).is_err(), "{case:?}");
         }
+    }
+
+    #[test]
+    fn an_agent_header_is_taken_only_where_its_manifest_is_checked() {
+        let agent =
+            NOTES
+                .replacen("kind app", "kind agent", 1)
+                .replacen("world kai:app@0.1\n", "", 1);
+        let h = Header::parse_with(&agent, true).unwrap();
+        assert_eq!(h.kind, Kind::Agent);
+        assert_eq!(h.kind.name(), "agent");
+        assert_eq!(h.world, None);
+        assert_eq!(h.depends.len(), 2);
+        // The install paths' parse still refuses it by name.
+        assert_eq!(
+            Header::parse(&agent).unwrap_err(),
+            "kind agent is reserved in format 1 (ADR 0013)"
+        );
+        // An agent has no world line, and no blob.
+        let with_world = agent.replacen(
+            "licence MPL-2.0\n",
+            "licence MPL-2.0\nworld kai:app@0.1\n",
+            1,
+        );
+        assert!(Header::parse_with(&with_world, true).is_err());
+        assert!(
+            Header::parse_with(&alloc::format!("{agent}blob {} 1\n", "0".repeat(64)), true)
+                .is_err()
+        );
+        // Flag or not, an app and the other kinds parse as they did.
+        assert_eq!(Header::parse_with(NOTES, true), Header::parse(NOTES));
     }
 
     #[test]

@@ -172,7 +172,8 @@ pub struct Done {
     pub line: String,
 }
 
-/// `models download <id>`: the job planned against `machine`, its chunk list
+/// `models download <id>`: the job planned against `machine` (`embedder`: from
+/// the role's embedders, which land in the store's `embedder/` folder), its chunk list
 /// fetched and held to the role, and the run started from what `.partial/`
 /// holds. The list's target is the role's, from `lists` (`checked.chunks`).
 pub fn start(
@@ -182,8 +183,13 @@ pub fn start(
     machine: &Machine<'_>,
     id: &str,
     base: &str,
+    embedder: bool,
 ) -> Result<Running, String> {
-    let job = fetch::plan(signed, machine, id).map_err(|why| why.why())?;
+    let planned = match embedder {
+        true => fetch::plan_embedder(signed, machine, id),
+        false => fetch::plan(signed, machine, id),
+    };
+    let job = planned.map_err(|why| why.why())?;
     let (_, target) = lists_signed
         .iter()
         .find(|(sha, _)| *sha == job.sha256)
@@ -414,10 +420,11 @@ impl Running {
             other => Err(format!("the store: {other:?}")),
         };
         done(Request::Begin { action: 0 })?;
-        let begin = Request::SealedBegin {
-            name: format!("{}.gguf", hex(&self.job.sha256)),
-            len: length,
+        let name = match self.job.embedder {
+            true => fetch::embedder_name(&self.job.sha256),
+            false => format!("{}.gguf", hex(&self.job.sha256)),
         };
+        let begin = Request::SealedBegin { name, len: length };
         if let Err(why) = done(begin) {
             let _ = folders::ask(store, &Request::Abort);
             return Err(why);

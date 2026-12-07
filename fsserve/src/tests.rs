@@ -710,7 +710,7 @@ fn a_restore_puts_nothing_in_the_volume_root() {
         panic!("{reply:?}");
     };
     assert!(
-        !rows.is_empty() && rows.iter().all(|(_, o)| *o == Outcome::Left),
+        !rows.is_empty() && rows.iter().all(|(_, o)| matches!(o, Outcome::Left { .. })),
         "{rows:?}"
     );
     let at_root = c.server.fs().lookup(ROOT, "planted").unwrap();
@@ -945,7 +945,7 @@ fn a_dead_owners_action_is_aborted_and_writes_go_on() {
 
 impl Client<'_> {
     /// Moves `name` in the folder `dir` names (its badge) to the trash.
-    fn trash(&mut self, dir: u64, name: &str) {
+    pub(crate) fn trash(&mut self, dir: u64, name: &str) {
         let request = Request::Trash { name: name.into() };
         assert_eq!(self.call(ALICE, dir, DIR_RIGHTS, request).0, Reply::Done);
     }
@@ -958,7 +958,7 @@ impl Client<'_> {
                 .call(ALICE, dir, DIR_RIGHTS, Request::TrashList { after })
                 .0
             {
-                Reply::Trash { items, more } => {
+                Reply::Trash { items, more, .. } => {
                     after = items.last().map(|i| i.id);
                     paths.extend(items.into_iter().map(|i| i.path));
                     if !more {
@@ -982,7 +982,7 @@ fn the_trash_lists_by_path_and_gives_back_by_name() {
     c.trash(notes.badge, "plan.txt");
     c.trash(HOME_USER, "old.txt");
     assert_eq!(c.trash_paths(HOME_USER), ["notes/plan.txt", "old.txt"]);
-    let Reply::Trash { items, more } = c.home(Request::TrashList { after: None }).0 else {
+    let Reply::Trash { items, more, .. } = c.home(Request::TrashList { after: None }).0 else {
         panic!("no trash");
     };
     assert!(!more);
@@ -1028,6 +1028,36 @@ fn a_file_named_info_cbor_goes_to_the_trash_and_back() {
     let file = c.open("info.cbor", How::Existing).unwrap();
     assert_eq!(c.read(&file), Ok(b"my own notes".to_vec()));
     assert!(c.trash_paths(HOME_USER).is_empty());
+}
+
+/// A restore from the trash refused inside an action leaves the action open:
+/// the caller's next Begin is Busy until it sends Abort, as the shell's
+/// `undo` of `rules refused remove` does on every failure (#1673's review).
+#[test]
+fn a_trash_restore_refused_in_an_action_holds_it_until_abort() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let (mut c, _) = Client::start(&mut disk);
+    let file = c.open("rules.refused", How::CreateFile).unwrap();
+    c.write(&file, 0, b"kai-grants 1");
+    c.trash(HOME_USER, "rules.refused");
+    c.open("rules.refused", How::CreateFile).unwrap();
+    for (path, refused) in [
+        ("rules.refused", Error::Exists),
+        ("rules.refused.2", Error::NotFound),
+    ] {
+        assert_eq!(c.home(Request::Begin { action: 7 }).0, Reply::Done);
+        let back = c.home(Request::TrashRestore { path: path.into() }).0;
+        assert_eq!(back, Reply::Failed(refused), "{path}");
+        assert_eq!(
+            c.home(Request::Begin { action: 8 }).0,
+            Reply::Failed(Error::Busy),
+            "{path}"
+        );
+        assert_eq!(c.home(Request::Abort).0, Reply::Done, "{path}");
+    }
+    assert_eq!(c.home(Request::Begin { action: 9 }).0, Reply::Done);
+    assert_eq!(c.home(Request::Abort).0, Reply::Done);
+    assert_eq!(c.trash_paths(HOME_USER), ["rules.refused"]);
 }
 
 #[test]
@@ -1132,7 +1162,7 @@ fn a_long_trash_comes_in_pages() {
         c.open(&name, How::CreateFile).unwrap();
         c.trash(HOME_USER, &name);
     }
-    let Reply::Trash { items, more } = c.home(Request::TrashList { after: None }).0 else {
+    let Reply::Trash { items, more, .. } = c.home(Request::TrashList { after: None }).0 else {
         panic!("no trash");
     };
     assert_eq!((items.len(), more), (fsproto::MAX_TRASH_ITEMS, true));
@@ -1511,4 +1541,62 @@ fn the_model_store_hands_over_a_sealed_models_runs() {
     assert!(extents.len() <= 3, "few runs: {extents:?}");
     // A plain file of that name is not the model.
     assert_eq!(c.server.model_extents(&[0x11; 32]), Ok(None));
+}
+
+/// H3-7, H3-10: a restore that keeps 40 long-named old versions beside their
+/// files has committed before it answers, so its answer fits one message:
+/// as many rows as fit, and every copy is on the disk.
+#[test]
+fn a_restore_with_long_names_still_answers_in_one_message() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let (mut c, _) = Client::start(&mut disk);
+    let names: Vec<String> = (0..40)
+        .map(|i| format!("{}{i:02}", "x".repeat(240)))
+        .collect();
+    let files: Vec<Mint> = names
+        .iter()
+        .map(|name| c.open(name, How::CreateFile).unwrap())
+        .collect();
+    // Action `txn` changes every file and a later one changes each again, so
+    // the restore keeps each old version beside it as `<name> (restored)`.
+    let act = |c: &mut Client<'_>, action: u64, data: &[u8]| {
+        assert_eq!(c.home(Request::Begin { action }).0, Reply::Done);
+        for file in &files {
+            assert_eq!(c.write(file, 0, data), Reply::Done);
+        }
+        match c.home(Request::Commit).0 {
+            Reply::Committed { generation } => generation,
+            other => panic!("{other:?}"),
+        }
+    };
+    let txn = act(&mut c, 1, b"one");
+    act(&mut c, 2, b"two");
+    let before = c.server.generation();
+    let request = encode_request(&Request::Restore { txn, action: 3 });
+    let answer = c.server.call(&Call {
+        caller: ALICE,
+        badge: HOME_USER,
+        rights: DIR_RIGHTS,
+        request: &request,
+        now: c.now + 1_000,
+    });
+    let len = answer.reply.len();
+    assert!(len <= fsproto::MAX_MESSAGE, "{len} bytes");
+    let Ok(Reply::Restored { rows, generation }) = decode_reply(&answer.reply) else {
+        panic!("not a Restored reply");
+    };
+    assert!(generation > before);
+    assert!(
+        !rows.is_empty() && rows.len() < names.len(),
+        "{}",
+        rows.len()
+    );
+    assert!(
+        rows.iter()
+            .all(|(_, o)| matches!(o, Outcome::Beside { .. }))
+    );
+    for name in &names {
+        let beside = format!("{name} (restored)");
+        assert!(c.open(&beside, How::Existing).is_ok(), "{beside}");
+    }
 }

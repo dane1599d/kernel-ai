@@ -101,6 +101,20 @@ static STREAMS: Mutex<Streams> = Mutex::new(Streams {
     closing: Vec::new(),
 });
 
+/// How many streams with a socket were connected on a `NetDest` given under
+/// `grant` (`agent-net-fetch`: none once the agent that owned it ended). A
+/// revoke aborts them at once ([`on_revoke`]), and a closed stream lingers
+/// with no meter, so nothing counts on that node after.
+pub fn open_under(grant: GrantRef) -> usize {
+    STREAMS
+        .lock()
+        .open
+        .iter()
+        .flatten()
+        .filter(|s| s.open() && s.grant == Some(grant))
+        .count()
+}
+
 /// A stream's object id: its index, plus 1.
 fn index(id: u64) -> Option<usize> {
     usize::try_from(id.checked_sub(1)?).ok()
@@ -184,26 +198,37 @@ fn start(
     port: u16,
 ) -> Result<SocketHandle, Error> {
     socket.set_nagle_enabled(false);
+    // Every ephemeral port held: as full as the stream limits (H5-19).
+    let local = next_port(&net.sockets).ok_or(Error::Busy)?;
     socket
-        .connect(
-            net.iface.context(),
-            (IpAddress::Ipv4(addr), port),
-            next_port(),
-        )
+        .connect(net.iface.context(), (IpAddress::Ipv4(addr), port), local)
         .map_err(|_| Error::Invalid)?;
     Ok(net.sockets.add(socket))
 }
 
-/// Runs `f` on `owner`'s stream `id` with the interface just polled; Revoked
-/// once its grant was ([`on_revoke`]).
+/// Runs `f` on `owner`'s stream `id` with the interface just polled, and
+/// polls it again after; Revoked once its grant was ([`on_revoke`]).
 fn with<R>(
     owner: u64,
     id: u64,
     f: impl FnOnce(&mut tcp::Socket, &mut bool) -> R,
 ) -> Result<R, Error> {
+    with_polls(owner, id, true, f)
+}
+
+/// [`with`], polling before `f` only when `before` says to.
+fn with_polls<R>(
+    owner: u64,
+    id: u64,
+    before: bool,
+    f: impl FnOnce(&mut tcp::Socket, &mut bool) -> R,
+) -> Result<R, Error> {
+    crate::threads::ready::not_in_ready(&"the network");
     let mut guard = NET.lock();
     let net = guard.as_mut().ok_or(Error::Unavailable)?;
-    net.poll();
+    if before {
+        net.poll();
+    }
     let mut streams = STREAMS.lock();
     let stream = index(id)
         .and_then(|at| streams.open.get_mut(at)?.as_mut())
@@ -252,6 +277,16 @@ pub fn meter_of(owner: u64, id: u64) -> Option<super::dest::Meter> {
     (stream.owner == owner).then(|| stream.meter.clone())?
 }
 
+/// The local port `owner`'s stream `id` was given: `test=net-stream`'s look
+/// at port reuse (bug hunt 5's H5-19).
+pub fn local_port(owner: u64, id: u64) -> Option<u16> {
+    with(owner, id, |socket, _| {
+        socket.local_endpoint().map(|end| end.port)
+    })
+    .ok()
+    .flatten()
+}
+
 /// NET_SEND: queues up to [`MAX_CALL`] bytes of `data`; how many it took,
 /// which is 0 while the send buffer is full. Dead once the stream can no
 /// longer send.
@@ -272,9 +307,26 @@ pub fn send(owner: u64, id: u64, data: &[u8]) -> Result<usize, Error> {
 
 /// NET_RECV: up to `out.len()` (at most [`MAX_CALL`]) bytes received; 0 once
 /// the peer closed and everything was read; Busy while none has come yet.
+///
+/// One poll, after the read: it sends the window the read opened and takes in
+/// the frames the next read gets. A poll before it too was a second smoltcp
+/// pass each call, with its clock reads, each a VM exit when the HPET is the
+/// clock (G67); the frames it would have taken in wait for that next read, or
+/// wake a NET_POLL.
 pub fn recv(owner: u64, id: u64, out: &mut [u8]) -> Result<usize, Error> {
+    recv_with(owner, id, false, out)
+}
+
+/// [`recv`], polling before the read as well: for a caller that answers from
+/// this one call, such as an over-budget receive into no room, which must
+/// see a FIN still in the card's ring to answer 0 (#1623's review).
+pub fn recv_polled(owner: u64, id: u64, out: &mut [u8]) -> Result<usize, Error> {
+    recv_with(owner, id, true, out)
+}
+
+fn recv_with(owner: u64, id: u64, before: bool, out: &mut [u8]) -> Result<usize, Error> {
     let cap = out.len().min(MAX_CALL);
-    with(owner, id, |socket, connected| {
+    with_polls(owner, id, before, |socket, connected| {
         match socket.recv_slice(&mut out[..cap]) {
             Ok(0) | Err(tcp::RecvError::InvalidState) if *connected && !socket.may_recv() => Ok(0),
             Ok(0) => Err(Error::Busy),

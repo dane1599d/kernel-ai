@@ -210,13 +210,18 @@ fn every_row_of_the_registry_is_a_read_a_send_an_install_or_a_reviewed_change() 
             !row.facts.read_only
                 && !sends_or_installs(row)
                 && !PERMISSION_ROWS.contains(&row.name)
+                && !MEMORY_ROWS.contains(&row.name)
                 && !REVIEWED_LOCAL_CHANGES.contains(&row.name)
         })
         .map(|row| row.name)
         .collect();
     assert!(unsorted.is_empty(), "rows to sort: {unsorted:?}");
     // Every listed install row is a row of the registry, so a renamed one is seen.
-    for row in INSTALL_ROWS.iter().chain(PERMISSION_ROWS) {
+    for row in INSTALL_ROWS
+        .iter()
+        .chain(PERMISSION_ROWS)
+        .chain(MEMORY_ROWS)
+    {
         assert!(agentabi::find(&ROWS, row).is_some(), "{row} is no row");
     }
 }
@@ -251,4 +256,40 @@ fn a_ceiling_never_covers_a_code_switch_or_a_permission_change() {
     let got = roster.grant_goal(&kai, person(), 1, &scope(&["grant_*"]), &ROWS);
     assert!(matches!(got, Err(GrantRefused::Permissions(_))), "{got:?}");
     assert!(roster.goal_rows(1).is_none());
+}
+
+#[test]
+fn a_ceiling_never_covers_a_memory_write() {
+    let mut roster = Roster::new();
+    let (kai, goals) = callers(&roster);
+    for row in MEMORY_ROWS {
+        let got = roster.grant_goal(&kai, person(), 1, &scope(&[row]), &ROWS);
+        assert_eq!(got, Err(GrantRefused::Memory(row.to_string())), "{row}");
+        // Beside a row a goal may hold, the scope is still refused whole.
+        let got = roster.grant_goal(&kai, person(), 1, &scope(&["fs_list", row]), &ROWS);
+        assert_eq!(got, Err(GrantRefused::Memory(row.to_string())), "{row}");
+    }
+    let got = roster.grant_goal(&kai, person(), 1, &scope(&["memory_*"]), &ROWS);
+    assert!(matches!(got, Err(GrantRefused::Memory(_))), "{got:?}");
+    assert!(roster.goal_rows(1).is_none());
+    // The reads stay a goal's to hold.
+    let got = roster.grant_goal(
+        &kai,
+        person(),
+        1,
+        &scope(&["memory_list", "memory_search"]),
+        &ROWS,
+    );
+    assert!(got.is_ok(), "{got:?}");
+    // And a ceiling that somehow named a write admits none of them.
+    roster
+        .goal_grants
+        .insert(2, MEMORY_ROWS.iter().map(|r| r.to_string()).collect());
+    for row in MEMORY_ROWS {
+        assert_eq!(
+            roster.admit_for_goal(&goals, 2, row).err(),
+            Some(Denied::OutsideGrants),
+            "{row}"
+        );
+    }
 }

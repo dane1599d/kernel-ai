@@ -4,7 +4,8 @@
 //!
 //! - `llm` (the kernel's own line, with its host and model);
 //! - with a `kai-data` partition, `fs`, then `pkg`, which seeds the image's
-//!   signed repository and serves the catalogue;
+//!   signed repository and serves the catalogue, then `index`, the search
+//!   service (ADR 0013 §4), which indexes the home folder;
 //! - `cc`, started on demand;
 //! - `desktop`, with a route to `pkg` when it runs (the Apps sheet);
 //! - the apps, each `start=demand` (the founder's decision of 2026-10-28):
@@ -13,14 +14,15 @@
 //! - `updated`, the model channel, started at boot, so a model trial the last
 //!   boot left is judged then ([`super::with_updated`]; P4 task 10);
 //! - the shell, with its routes to `updated`, `desktop` and, with `kai-data`,
-//!   `pkg`, where the editor's builds of a C component install;
+//!   `pkg`, where the editor's builds of a C component install, and `index`,
+//!   which `search_files` asks;
 //! - with `kai-data`, the model manager's window, on demand, after `updated`,
 //!   its second route (P4 task 10).
 //!
 //! With a build service (`build=`), the kernel adds the boot manifest's headless
 //! `notes` and the edit service after these; a boot without one runs neither.
 
-use super::{CC, FS};
+use super::{CC, FS, INDEX};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -30,11 +32,15 @@ pub const SUPERVISOR_PAGES: u64 = 2048;
 
 /// Pages the system plan's services other than `llm` commit at boot, the
 /// supervisor's included, with room to spare: with `kai-data`, the supervisor,
-/// `fs`, `pkg`, `desktop`, `updated` and the shell. The kernel keeps twice this
-/// free after copying a model (`kernel/src/model.rs`), as processes may hold
-/// half of what is free; supervise's tests check the plan fits under it. A boot
-/// with a build service adds `notes` and `edit` beyond it, as a developer's.
-pub const OTHER_SERVICES_PAGES: u64 = 32 * 1024;
+/// `fs`, `pkg`, `index`, `desktop`, `updated` and the shell. The kernel keeps
+/// twice this free after copying a model (`kernel/src/model.rs`), as processes
+/// may hold half of what is free; supervise's tests check the plan fits under
+/// it. A boot with a build service adds `notes` and `edit` beyond it, as a
+/// developer's.
+/// 208 MiB: the 128 MiB it was before `index` was planned and `index`'s whole
+/// line ([`super::INDEX`], 80 MiB), so the room beside the others is what it
+/// was.
+pub const OTHER_SERVICES_PAGES: u64 = 32 * 1024 + 20 * 1024;
 
 /// `desktop` with the ask card, and its route to `pkg` for the Apps sheet.
 pub const DESKTOP_PKG: &str =
@@ -113,12 +119,12 @@ pub const EDITOR_APP: &str = app!("editor", "desktop", "+edit", "", " fuel_call=
 pub const MODELS_APP: &str = app!("models-window", "desktop+updated");
 
 /// The system's lines after `llm`'s and before `updated`'s and the shell's, in
-/// plan order; `files` when the disk has a `kai-data` partition, so `fs` and
-/// `pkg` run.
+/// plan order; `files` when the disk has a `kai-data` partition, so `fs`, `pkg`
+/// and `index` run.
 pub fn lines(files: bool) -> Vec<&'static str> {
     let mut lines = Vec::new();
     if files {
-        lines.extend([FS, PKG]);
+        lines.extend([FS, PKG, INDEX]);
     }
     lines.push(CC);
     lines.push(if files { DESKTOP_PKG } else { DESKTOP });
@@ -135,7 +141,7 @@ pub fn lines(files: bool) -> Vec<&'static str> {
 /// The system's shell line.
 pub fn shell(files: bool) -> &'static str {
     match files {
-        true => SHELL_DESK_BUILD,
+        true => super::SHELL_SYSTEM,
         false => super::SHELL_DESK,
     }
 }
@@ -185,6 +191,28 @@ mod tests {
         assert_eq!(files_caps, files);
     }
 
+    /// Only the shell's lines hold the `state` capability: its `/system/state`
+    /// `Dir` is what `fs` mints the `memory` volume's root on (`kai-fs 1`'s
+    /// `MemoryRoot`, ADR 0013 §3), so a `state` on any other line would reach
+    /// the user's memories. This fails until such a line is weighed.
+    #[test]
+    fn only_the_shell_lines_hold_the_state_capability() {
+        let state = |line: &str| {
+            line.split_whitespace()
+                .filter_map(|word| word.strip_prefix("caps="))
+                .any(|caps| caps.split('+').any(|cap| cap == "state"))
+        };
+        for files in [false, true] {
+            for line in plan("llm", files).lines() {
+                let name = line.split(' ').next().unwrap_or_default();
+                assert!(!state(line) || name == "shell", "{line}");
+            }
+        }
+        for line in super::super::SHELL_LINES {
+            assert_eq!(state(line), line.contains("+files"), "{line}");
+        }
+    }
+
     /// No line of the plan the OS ships names a host in the `.test` zone (RFC
     /// 6761), as a destination or anywhere else: `kai.test` is the boot cases'
     /// DNS and HTTPS mock, which a shipping system must never reach (P5 close,
@@ -211,22 +239,27 @@ mod tests {
         }
     }
 
-    /// With `kai-data` the system's shell has the route to `pkg` that the editor's
-    /// builds need, and without it, which plans no `pkg`, none.
+    /// With `kai-data` the system's shell has the route to `pkg` that the
+    /// editor's builds need and the route to `index` that `search_files`
+    /// asks, and `index` is planned; without it, which plans neither `pkg` nor
+    /// `fs`, none.
     #[test]
-    fn the_system_shell_has_a_route_to_pkg_with_kai_data_and_only_then() {
-        assert_eq!(shell(true), SHELL_DESK_BUILD);
+    fn the_system_shell_has_routes_to_pkg_and_index_with_kai_data_and_only_then() {
+        assert_eq!(shell(true), super::super::SHELL_SYSTEM);
         assert_eq!(shell(false), super::super::SHELL_DESK);
-        assert!(shell(true).contains("routes=desktop+pkg+fetch+send "));
-        assert!(lines(true).iter().any(|line| line.starts_with("pkg ")));
-        assert!(!shell(false).contains("pkg"));
-        // `pkg` is planned before the shell, as its route needs.
+        assert!(shell(true).contains("routes=desktop+pkg+index+fetch+send "));
+        assert!(lines(true).contains(&super::super::INDEX));
+        assert!(!shell(false).contains("pkg") && !shell(false).contains("index"));
+        assert!(!lines(false).iter().any(|line| line.starts_with("index ")));
+        // `fs` before `index`, which reads the home folder through it, and
+        // `pkg` and `index` before the shell, as its routes need.
         let plan = plan("llm caps=serve", true);
         let order: Vec<&str> = plan
             .lines()
             .map(|l| l.split(' ').next().unwrap_or(""))
             .collect();
         let at = |name| order.iter().position(|n| *n == name).unwrap();
+        assert!(at("fs") < at("index") && at("index") < at("shell"));
         assert!(at("pkg") < at("shell") && at("desktop") < at("shell"));
     }
 

@@ -41,7 +41,7 @@
 pub(crate) mod blklog;
 mod disk;
 mod model;
-mod ops;
+pub(crate) mod ops;
 #[cfg(test)]
 mod tests;
 

@@ -12,6 +12,10 @@
 //! - `fs` hashes the bytes as they come. A blob is kept only if their SHA-256
 //!   is the one its name gives, `<64 hex>.gguf`, and their FNV-1a64 is kept in
 //!   [`FNV_ATTR`]: nothing the caller says about the bytes is taken on trust.
+//! - A name `embedder/<64 hex>.gguf` is the same, in the root's `embedder`
+//!   folder (`dir=embedder`, [`MODELS_EMBEDDER`]), made by the action if it is
+//!   missing: `search`'s embedding model is never one of the root's blobs, so
+//!   no list of models, hint or removal sees it.
 //! - [`Request::ModelHint`] writes the hint, in `kai-data`'s first block, which
 //!   kaifs leaves outside the filesystem, for a sealed blob of the store only.
 //! - [`Request::SealedRemove`] removes a blob outside any action, with the
@@ -20,6 +24,7 @@
 //!   hint names, the model the next boot maps, is refused: `fs` alone reads
 //!   the hint, so it alone can tell.
 
+use crate::embedder::EMBEDDER;
 use crate::{Call, Server, Target, error};
 use fsproto::{Error, MAX_DATA, MAX_SHM_DATA, Reply};
 use kabi::fs::{MODELS, MODELS_ROOT};
@@ -28,6 +33,11 @@ use kabi::model::Fnv1a;
 use kabi::modelhint::{FNV_ATTR, Hint};
 use kaifs::{BLOCK, BlockDev, ROOT, SealedWriter};
 use sha2::{Digest, Sha256};
+
+/// A `SealedBegin` name that starts with this is a file of `/embedder`
+/// (`embedder/<64 hex>.gguf`): the model `search` maps, held apart from the
+/// models the root's blobs are.
+const EMBEDDER_PREFIX: &str = "embedder/";
 
 /// A blob being written in the open action.
 pub(crate) struct Sealing {
@@ -95,10 +105,21 @@ impl<D: BlockDev> Server<D> {
         if self.sealing.is_some() {
             return Err(Error::Busy);
         }
-        let named = blob_sha(name).ok_or(Error::Invalid)?;
+        // `<64 hex>.gguf` in the root, or `embedder/<64 hex>.gguf` in
+        // `/embedder`, which the action makes if it is not there.
+        let (embedder, file) = match name.strip_prefix(EMBEDDER_PREFIX) {
+            Some(file) => (true, file),
+            None => (false, name),
+        };
+        let named = blob_sha(file).ok_or(Error::Invalid)?;
         let fs = self.fs();
         fs.set_volume(MODELS.into()).map_err(error)?;
-        let writer = fs.begin_sealed(ROOT, name, len).map_err(error)?;
+        let dir = match (embedder, fs.lookup(ROOT, EMBEDDER).map_err(error)?) {
+            (false, _) => ROOT,
+            (true, Some(entry)) => entry.ino,
+            (true, None) => fs.mkdir(ROOT, EMBEDDER).map_err(error)?,
+        };
+        let writer = fs.begin_sealed(dir, file, len).map_err(error)?;
         self.sealing = Some(Sealing {
             writer,
             named,
@@ -197,33 +218,45 @@ impl<D: BlockDev> Server<D> {
             Some(_) => return Err(Error::Busy),
             None => {}
         }
-        let named = blob_sha(name).ok_or(Error::Invalid)?;
+        let (embedder, file) = match name.strip_prefix(EMBEDDER_PREFIX) {
+            Some(file) => (true, file),
+            None => (false, name),
+        };
+        let named = blob_sha(file).ok_or(Error::Invalid)?;
         let fs = self.fs();
         fs.set_volume(MODELS.into()).map_err(error)?;
+        // An embedder is in `/embedder`, which the removal leaves in place;
+        // with no such folder there is nothing to remove.
+        let dir = match (embedder, fs.lookup(ROOT, EMBEDDER).map_err(error)?) {
+            (false, _) => ROOT,
+            (true, Some(entry)) => entry.ino,
+            (true, None) => return Err(Error::NotFound),
+        };
         let entry = fs
-            .lookup(ROOT, name)
+            .lookup(dir, file)
             .map_err(error)?
             .ok_or(Error::NotFound)?;
         if !fs.is_sealed(entry.ino).map_err(error)? {
             return Err(Error::Invalid);
         }
-        if self.hint_names(&named)? {
+        // The hint names root blobs only: an embedder is never one.
+        if !embedder && self.hint_names(&named)? {
             return Err(Error::Permission);
         }
         // A failure here is dropped whole by `answer`: a change outside an
         // action leaves nothing half done.
         let fs = self.fs();
-        fs.remove(ROOT, name).map_err(error)?;
+        fs.remove(dir, file).map_err(error)?;
         fs.drop_undo_holding(MODELS.into(), entry.ino)
             .map_err(error)?;
         // Committed here, not by `answer`, so the GC pass can start after it.
         self.commit()?;
+        // The blocks are free at the end of a pass begun after that commit. One
+        // already running began before it and still reaches them, and one may
+        // not start now: then idle starts the next one (H5-7).
         let fs = self.fs();
-        if !fs.gc_running() {
-            // The blocks are free at the pass's end; a pass that cannot start
-            // now leaves them to the next one.
-            let _ = fs.gc_start();
-        }
+        let started = !fs.gc_running() && fs.gc_start().is_ok();
+        self.gc_again = !started;
         Ok(Reply::Done)
     }
 
@@ -237,7 +270,7 @@ impl<D: BlockDev> Server<D> {
     /// A blob that failed after its writer was taken aborts the whole action,
     /// so a later Commit cannot keep the half-written file it leaves.
     fn failed(&mut self, e: Error) -> Error {
-        self.drop_changes();
+        self.drop_changes(&e);
         e
     }
 

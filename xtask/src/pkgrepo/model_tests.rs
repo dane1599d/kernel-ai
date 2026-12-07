@@ -30,6 +30,7 @@ fn as_signed(model: &Model) -> kaipkg::models::Model {
         sha256: kaipkg::unhex(&model.sha256).unwrap(),
         licence: model.licence.clone(),
         source: model.source.clone(),
+        embedder: model.embedder,
     }
 }
 
@@ -39,12 +40,41 @@ fn the_os_reads_every_model_the_role_signs() {
     let repo = tuf::build_with_models(&[notes()], &signed, &keys(1), NOW).unwrap();
     let checked = read(repo).unwrap();
     assert_eq!(checked.refused, []);
-    let want: Vec<_> = signed.iter().map(as_signed).collect();
-    let mut got = checked.models;
-    got.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut want = want;
-    want.sort_by(|a, b| a.id.cmp(&b.id));
-    assert_eq!(got, want);
+    // The embedder is read apart from the chat models, so nothing that lists,
+    // offers or switches models reaches it.
+    let sorted = |mut models: Vec<kaipkg::models::Model>| {
+        models.sort_by(|a, b| a.id.cmp(&b.id));
+        models
+    };
+    let side = |embedder: bool| -> Vec<_> {
+        let of = signed.iter().filter(|m| m.embedder == embedder);
+        sorted(of.map(as_signed).collect())
+    };
+    assert_eq!(sorted(checked.models), side(false));
+    assert_eq!(sorted(checked.embedders), side(true));
+}
+
+#[test]
+fn the_embedder_is_signed_as_one_with_the_catalogs_pin() {
+    let catalog = crate::models::catalog::Catalog::load().unwrap();
+    let [pin] = catalog.embedders.as_slice() else {
+        panic!("one embedder");
+    };
+    let signed = models::for_image().unwrap();
+    let repo = tuf::build_with_models(&[notes()], &signed, &keys(1), NOW).unwrap();
+    let checked = read(repo).unwrap();
+    // The catalog's, and the case's fixture, which is signed the same way.
+    let ids: Vec<&str> = checked.embedders.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let got = checked.embedders.iter().find(|m| m.id == pin.id).unwrap();
+    assert_eq!(got.id, pin.id);
+    assert_eq!(got.licence, pin.license);
+    assert_eq!(
+        (got.length, kaipkg::hex(&got.sha256)),
+        (pin.size, pin.sha256.clone())
+    );
+    assert!(got.source.contains(&pin.revision) && got.source.ends_with(&pin.file));
+    assert!(checked.models.iter().all(|m| m.id != pin.id));
 }
 
 #[test]
@@ -75,7 +105,7 @@ fn each_model_has_its_chunk_list_signed_beside_it() {
     // The OS still offers every model and refuses none.
     let checked = read(repo).unwrap();
     assert_eq!(checked.refused, []);
-    assert_eq!(checked.models.len(), signed.len());
+    assert_eq!(checked.models.len() + checked.embedders.len(), signed.len());
 }
 
 #[test]
@@ -241,7 +271,11 @@ fn a_malformed_target_is_refused_by_path_and_the_rest_kept() {
     assert_eq!(refused, ["fixture.gguf", list.as_str()]);
     assert_eq!(checked.refused[1].1, "it names no model the role signs");
     // The catalog and the other two fixtures are kept.
-    assert_eq!(checked.models.len(), models::catalog().unwrap().len() + 2);
+    let catalog = models::catalog().unwrap();
+    let embedders = catalog.iter().filter(|m| m.embedder).count();
+    // The catalog's, and the case's fixture embedder.
+    assert_eq!(checked.embedders.len(), embedders + 1);
+    assert_eq!(checked.models.len(), catalog.len() - embedders + 2);
 }
 
 #[test]

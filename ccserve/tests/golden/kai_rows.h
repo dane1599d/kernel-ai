@@ -43,6 +43,8 @@ __KAI_IMPORT("pkg_search") I64 pkg_search(const char *text, char *out, I64 cap);
 __KAI_IMPORT("fs_list") I64 fs_list(const char *path, char *out, I64 cap);
 /* files whose names hold a word, in every folder */
 __KAI_IMPORT("fs_find") I64 fs_find(const char *name, char *out, I64 cap);
+/* files about query, best first */
+__KAI_IMPORT("search_files") I64 search_files(const char *query, const char *since, const char *folder, char *out, I64 cap);
 /* a file's text */
 __KAI_IMPORT("fs_read") I64 fs_read(const char *path, char *out, I64 cap);
 /* a file's earlier versions */

@@ -1,9 +1,13 @@
 //! The tick from the local APIC timer in one-shot mode: 1 kHz, or the rate `hz=`
 //! on the command line gives (100 to 1000).
 //!
-//! Each tick re-arms the timer for an absolute deadline measured on the HPET, so
-//! interrupt latency never accumulates into drift. The same one-shot mechanism
-//! will later allow tickless idle. Under VirtualBox on Hyper-V every tick costs two
+//! Each tick re-arms the timer for an absolute deadline measured on the kernel
+//! clock (the TSC or the HPET, see `hpet`), so interrupt latency never
+//! accumulates into drift. The same one-shot mechanism
+//! will later allow tickless idle, but not as it stands: the hardware watchdog
+//! is petted only once every online CPU has ticked ([`crate::watchdog`]), so
+//! an idle CPU that stopped ticking would reset a healthy trial; tickless idle
+//! must have `watchdog::on_tick` skip idle CPUs first. Under VirtualBox on Hyper-V every tick costs two
 //! exits to VirtualBox's local APIC emulation, and 8 vCPUs ticking at 1 kHz leave
 //! the guest a few percent of its CPU time; `cargo xtask vbox` boots with `hz=250`.
 
@@ -23,7 +27,16 @@ pub fn rate_hz() -> u64 {
 fn period_ns() -> u64 {
     1_000_000_000 / rate_hz()
 }
-const CALIBRATION_NS: u64 = 10_000_000;
+/// The calibration: [`CALIBRATION_WINDOWS`] windows of [`CALIBRATION_WINDOW_NS`]
+/// (10 ms in all, as one window was before), whose median rate is kept
+/// ([`acpitables::hpet_counter::calibrated_rate`]). Each window's ends are the
+/// quickest of [`PAIR_SAMPLES`] APIC reads, each between two clock reads
+/// ([`acpitables::hpet_counter::best_pair`]): one 10 ms window read its APIC
+/// count 23% late under KVM once (#1688's run 46167786869), and every sleep
+/// and deadline of that boot ran 23% off.
+const CALIBRATION_WINDOWS: usize = 5;
+const CALIBRATION_WINDOW_NS: u64 = 2_000_000;
+const PAIR_SAMPLES: usize = 8;
 
 /// CPU 0's tick count: the system-wide clock the tests measure.
 static TICKS: AtomicU64 = AtomicU64::new(0);
@@ -39,7 +52,8 @@ pub fn init_ap() {
     arm(now + period_ns());
 }
 
-/// Calibrates the local APIC timer against the HPET and starts ticking.
+/// Calibrates the local APIC timer against the HPET (or the PM timer standing
+/// in for it) and starts ticking.
 /// Interrupts must still be disabled.
 pub fn init() -> Result<(), &'static str> {
     let asked = crate::cmdline()
@@ -50,13 +64,18 @@ pub fn init() -> Result<(), &'static str> {
     }
     apic::timer_configure();
     apic::timer_start(u32::MAX);
-    let start = hpet::nanos();
-    while hpet::nanos() - start < CALIBRATION_NS {
-        core::hint::spin_loop();
+    let mut points = [(0, 0); CALIBRATION_WINDOWS + 1];
+    points[0] = counted_at();
+    for at in 1..points.len() {
+        let from = points[at - 1].0;
+        while hpet::nanos().saturating_sub(from) < CALIBRATION_WINDOW_NS {
+            core::hint::spin_loop();
+        }
+        points[at] = counted_at();
     }
-    let counted = u64::from(u32::MAX - apic::timer_remaining());
     apic::timer_start(0);
-    let per_ms = counted * 1_000_000 / CALIBRATION_NS;
+    let (per_ms, low, high) =
+        acpitables::hpet_counter::calibrated_rate(&points).unwrap_or_default();
     if per_ms == 0 {
         return Err("timer: local APIC timer did not count during calibration");
     }
@@ -65,12 +84,29 @@ pub fn init() -> Result<(), &'static str> {
     percpu::this().tick_start_ns.store(now, Ordering::Relaxed);
     arm(now + period_ns());
     log!(
-        "timer: APIC {} counts/ms, HPET {} Hz, ticking at {} Hz",
+        "timer: APIC {} counts/ms, {} {} Hz, ticking at {} Hz",
         per_ms,
+        hpet::reference(),
         hpet::frequency_hz(),
         rate_hz()
     );
+    log!(
+        "timer: calibrated over {CALIBRATION_WINDOWS} windows of {} ms: {low} to {high} counts/ms",
+        CALIBRATION_WINDOW_NS / 1_000_000
+    );
     Ok(())
+}
+
+/// The clock's nanoseconds and the APIC timer's counts since it started at
+/// `u32::MAX`, at about the same moment: of [`PAIR_SAMPLES`] APIC reads, each
+/// between two clock reads, the quickest, at its middle.
+fn counted_at() -> (u64, u64) {
+    let samples = (0..PAIR_SAMPLES).map(|_| {
+        let before = hpet::nanos();
+        let counted = u64::from(u32::MAX - apic::timer_remaining());
+        (before, counted, hpet::nanos())
+    });
+    acpitables::hpet_counter::best_pair(samples).unwrap_or_default()
 }
 
 /// Called from the timer interrupt.
@@ -80,6 +116,7 @@ pub fn on_tick() {
     if percpu::index() == 0 {
         hpet::on_tick(TICKS.fetch_add(1, Ordering::Relaxed) + 1);
     }
+    crate::watchdog::on_tick(ticks);
     arm(cpu.tick_start_ns.load(Ordering::Relaxed) + (ticks + 1) * period_ns());
 }
 
@@ -126,7 +163,7 @@ pub fn align_to_second() -> u64 {
 }
 
 /// Sleeps (halting between interrupts) until `ticks` more ticks have passed or
-/// `timeout_ns` of HPET time has elapsed. Returns the HPET time it took.
+/// `timeout_ns` of kernel clock time has elapsed. Returns the clock time it took.
 pub fn wait_ticks(ticks: u64, timeout_ns: u64) -> Result<u64, &'static str> {
     let (target, start) = (self::ticks() + ticks, hpet::nanos());
     while self::ticks() < target {
@@ -138,7 +175,7 @@ pub fn wait_ticks(ticks: u64, timeout_ns: u64) -> Result<u64, &'static str> {
     Ok(hpet::nanos() - start)
 }
 
-/// Boot check: 100 ms of ticks take 100 ms of HPET time, within 20%.
+/// Boot check: 100 ms of ticks take 100 ms of kernel clock time, within 20%.
 pub fn boot_check() -> Result<(), &'static str> {
     let ticks = rate_hz() / 10;
     let elapsed = wait_ticks(ticks, 2_000_000_000)?;
@@ -146,25 +183,39 @@ pub fn boot_check() -> Result<(), &'static str> {
         return Err("timer: 100 ms of ticks did not take about 100 ms");
     }
     log!(
-        "self-test: {ticks} ticks in {} us of HPET time",
+        "self-test: {ticks} ticks in {} us of kernel clock time",
         elapsed / 1000
     );
     Ok(())
 }
 
-/// M3 exit test: 60 000 ticks must take 60 s of HPET time, within 2%.
+/// M3 exit test: 60 000 ticks must take 60 s of kernel clock time, within 2%,
+/// and on the TSC that clock must keep within 1000 ppm of the HPET's counter.
 pub fn sixty_second_check() -> Result<(), &'static str> {
     let ticks_60s = 60 * rate_hz();
     log!("timer: measure-start, counting {ticks_60s} ticks");
+    let counter = hpet::counter_nanos();
     let elapsed = wait_ticks(ticks_60s, 90_000_000_000)?;
+    let counted = hpet::counter_nanos().saturating_sub(counter);
     log!(
-        "timer: measure-end, {} ms of HPET time",
+        "timer: measure-end, {} ms of kernel clock time",
         elapsed / 1_000_000
     );
     let error_ppm = elapsed.abs_diff(60_000_000_000) / 60_000;
     log!("timer: error {} ppm (limit 20000)", error_ppm);
     if error_ppm > 20_000 {
         return Err("timer: 1 kHz tick drifted more than 2% over 60 s");
+    }
+    // On the TSC the ticks above measure the TSC against itself; this measures
+    // it against the HPET's own counter (#1628's review).
+    let clock_ppm = acpitables::hpet_counter::recheck_ppm((0, elapsed), (0, counted));
+    log!(
+        "timer: the clock is {clock_ppm} ppm from the HPET's counter (limit {}); the re-checks' largest {} ppm",
+        hpet::RECHECK_PPM,
+        hpet::recheck_max_ppm()
+    );
+    if hpet::tsc_clock() && clock_ppm > hpet::RECHECK_PPM {
+        return Err("timer: the TSC clock drifted from the HPET over 60 s");
     }
     Ok(())
 }

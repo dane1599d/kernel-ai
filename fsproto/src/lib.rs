@@ -12,6 +12,11 @@
 
 extern crate alloc;
 
+pub mod busy;
+pub mod file;
+mod reply_decode;
+mod reply_encode;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use minicbor::{Decode, Decoder, Encode, Encoder};
@@ -28,7 +33,9 @@ pub const MAX_SHM_DATA: usize = 1 << 20;
 /// The most names in one [`Reply::Listed`]: 24 of 255 bytes still fit.
 pub const MAX_LIST: u32 = 24;
 /// The most rows in one [`Reply::Changes`], [`Reply::History`] or
-/// [`Reply::Restored`]; a longer answer ends with `more`.
+/// [`Reply::Restored`]. A longer Changes answer says so with `more`; a
+/// Restored is also cut to one message ([`restored`]), and its restore has
+/// landed whole whatever rows it leaves out.
 pub const MAX_ROWS: u32 = 64;
 /// The most path text in one [`Reply::Trash`]: items stop before it is passed,
 /// and a single path longer than this is shown by its last this-many bytes.
@@ -321,6 +328,61 @@ pub enum Request {
         #[n(1)]
         after: Option<(u64, u64)>,
     },
+    /// Drops every snapshot of the `memory` volume whose tree still holds
+    /// object `object`, a forgotten record's, so no undo brings it back (ADR
+    /// 0013 §3), and commits: [`Reply::Emptied`] counts the snapshots. Invalid
+    /// for the root or an object still in the live tree, the trash included:
+    /// only one gone for good is purged. Only on
+    /// a handle in that volume (the [`Request::MemoryRoot`] handle or one opened
+    /// beneath it), with DELETE; Permission on any other volume. Never inside an
+    /// action: Invalid in the caller's own, Busy in another's. An `fs` older
+    /// than this request answers [`Error::BadRequest`].
+    #[n(33)]
+    Purge {
+        #[n(0)]
+        object: u64,
+    },
+    /// The `memory` volume's root (ADR 0013 §3) as a new `Dir` handle, in
+    /// [`Reply::Opened`], with the rights of the handle it was asked on as an
+    /// [`Request::Open`] gives a `Dir`'s: those a `Dir` can carry, and the base
+    /// ones (DUPLICATE, TRANSFER, INSPECT). Only on the
+    /// `/system/state` `Dir` a process gets with the `state` capability
+    /// ([`kabi::fs::SYSTEM_STATE`]), which only the shell's plan lines hold,
+    /// and only from the caller named `shell`: Permission otherwise. The
+    /// handle reaches that volume alone, and a call on it, or on any handle
+    /// opened beneath it, from a caller not named `shell` is NotFound, not
+    /// Permission, so no other process learns the volume is there. An older `fs` answers
+    /// [`Error::BadRequest`].
+    #[n(34)]
+    MemoryRoot,
+    /// On a `Dir` in the `memory` volume: removes for good the one trashed
+    /// file `id` ([`TrashItem::id`]; a folder is Invalid, as a purge takes only
+    /// the item's own object) from beneath it, then drops every
+    /// snapshot of the volume that holds that item's object, as
+    /// [`Request::Purge`] does, in one commit; [`Reply::Emptied`] counts the
+    /// snapshots. The rest of the trash is left as it is, so other forgotten
+    /// records keep their undo. NotFound for an id not in this `Dir`'s trash;
+    /// Permission on any other volume or without DELETE; never inside an
+    /// action, as for Purge. An older `fs` answers [`Error::BadRequest`].
+    #[n(35)]
+    TrashDrop {
+        #[n(0)]
+        id: u64,
+    },
+    /// On a `Dir`, with one `Dir` of this server's moved in (read by its badge,
+    /// as for [`Request::Rename`]): where the moved one is, as a path relative
+    /// to this one, in [`Reply::Within`] (`""` for this one itself), from its
+    /// live parents now. The `search` service asks it on its own home folder's
+    /// `Dir` about the one a caller sent with a query (S3c), so `fs`, not the
+    /// caller, says which folder that is. Needs READ and ENUMERATE here and on
+    /// the moved one (Permission). A moved handle `fs` did not issue is
+    /// Permission; a closed one, a `File`, more than one, or none is Invalid,
+    /// as is one on another volume; one from another disk's epoch, or not at
+    /// or beneath this one, is NotFound, never part of a path (one in the
+    /// trash is not beneath a folder, though it is beneath a volume's root).
+    /// An `fs` older than this request answers [`Error::BadRequest`].
+    #[n(36)]
+    Within,
 }
 
 /// Where a listing goes on: the last name it gave, with its hash.
@@ -390,8 +452,13 @@ pub enum Outcome {
     },
     #[n(3)]
     Removed,
+    /// Left as it is; `folder` says whether it is a folder, which a later
+    /// change that only added or removed a name in it leaves too.
     #[n(4)]
-    Left,
+    Left {
+        #[n(0)]
+        folder: bool,
+    },
 }
 
 /// One thing in the trash, as [`Request::TrashList`] tells it.
@@ -464,7 +531,9 @@ pub enum Error {
     /// On another caller's, which the owner never hears, every change of the
     /// owner's after it is refused this way until it sends Abort (answered
     /// Done) or Begin, so a change it meant for the action never lands
-    /// outside it.
+    /// outside it. A restarted `fs` answers it, with [`DropCause::Io`], to the
+    /// first change of each caller that ran before it started (unless that
+    /// change is a Begin or an Abort): the restart dropped any action it had.
     #[n(12)]
     Dropped(#[n(0)] DropCause),
 }
@@ -492,107 +561,78 @@ impl Error {
     }
 }
 
-/// The answer to one request.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+/// The answer to one request. Its wire form is written by hand, variant by
+/// variant (`reply_encode`, `reply_decode`): the variant's number, then its
+/// fields by number, in the order they are declared here, from 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
     /// Done, and durable if it changed anything outside an action.
-    #[n(0)]
     Done,
     /// [`Request::Open`]'s object and the badge of the handle that moves with
     /// this reply. The badge is `fs`'s own naming, of use only to the kernel,
     /// which takes no handles; it grants nothing.
-    #[n(1)]
-    Opened(#[n(0)] Stat, #[n(1)] u64),
-    #[n(2)]
-    Stat(#[n(0)] Stat),
+    Opened(Stat, u64),
+    Stat(Stat),
     /// Names, and where to go on if there are more.
-    #[n(3)]
     Listed {
-        #[n(0)]
         names: Vec<Listing>,
-        #[n(1)]
         more: Option<Cursor>,
     },
-    #[n(4)]
-    Data(
-        #[n(0)]
-        #[cbor(with = "minicbor::bytes")]
-        Vec<u8>,
-    ),
+    Data(Vec<u8>),
     /// The commit that made a change durable.
-    #[n(5)]
     Committed {
-        #[n(0)]
         generation: u64,
     },
-    #[n(6)]
+    /// [`Request::Restore`]'s answer: what it did with each object, as many
+    /// rows as fit ([`restored`]), and the commit that holds it.
     Restored {
-        #[n(0)]
         rows: Vec<(u64, Outcome)>,
-        #[n(1)]
         generation: u64,
     },
-    #[n(7)]
-    History(#[n(0)] Vec<Version>),
+    History(Vec<Version>),
     /// Changed objects in `(changed, object)` order, and whether there were
     /// more than fit.
-    #[n(8)]
     Changes {
-        #[n(0)]
         rows: Vec<Stat>,
-        #[n(1)]
         more: bool,
     },
-    #[n(9)]
     Space {
-        #[n(0)]
         free: u64,
-        #[n(1)]
         total: u64,
     },
-    #[n(10)]
-    Failed(#[n(0)] Error),
+    Failed(Error),
     /// [`Request::Generation`]'s answer.
-    #[n(11)]
     Generation {
-        #[n(0)]
         generation: u64,
     },
-    /// Trashed items, and whether more follow the last.
-    #[n(12)]
+    /// Trashed items, whether more follow the last, and `fs`'s clock at the
+    /// call, on [`TrashItem::deleted`]'s clock: an item's age is `now -
+    /// deleted`, whatever the wall clock says. It never goes behind what `fs`
+    /// last committed; a list commits nothing. `now` is new; a client built
+    /// before it skips it, as minicbor skips a field it does not know.
     Trash {
-        #[n(0)]
         items: Vec<TrashItem>,
-        #[n(1)]
         more: bool,
+        now: u64,
     },
-    /// [`Request::EmptyTrash`]'s answer: how many items went for good.
-    #[n(13)]
+    /// [`Request::EmptyTrash`]'s answer: how many items went for good; a
+    /// [`Request::Purge`]'s, how many snapshots.
     Emptied {
-        #[n(0)]
         count: u64,
     },
     /// [`Request::UpdateSnapshot`]'s answer: the snapshot, and the commit that
     /// holds it.
-    #[n(14)]
     Snapshot {
-        #[n(0)]
         id: u64,
-        #[n(1)]
         generation: u64,
     },
     /// [`Request::ModelInfo`]'s answer.
-    #[n(15)]
     Model {
-        #[n(0)]
         len: u64,
-        #[n(1)]
         fnv: u64,
     },
     /// [`Request::ReadShm`]'s answer: how many bytes are in the `Shm`.
-    #[n(16)]
     Copied {
-        #[n(0)]
         len: u64,
     },
     /// A page of [`Request::ChangesSince`]: its rows, in object order, whether
@@ -602,16 +642,17 @@ pub enum Reply {
     /// update snapshot). When that count differs from the
     /// last one a reader saw, commits it read may have been undone, and it
     /// reads everything again from 0. Number 17: 16 is [`Reply::Copied`].
-    #[n(17)]
     ChangesPage {
-        #[n(0)]
         rows: Vec<Stat>,
-        #[n(1)]
         more: bool,
-        #[n(2)]
         upto: u64,
-        #[n(3)]
         fallbacks: u64,
+    },
+    /// [`Request::Within`]'s answer: the moved `Dir`'s path relative to the
+    /// one it was asked on, `""` for that one itself, else names joined by `/`.
+    /// Number 18: 17 is [`Reply::ChangesPage`].
+    Within {
+        path: String,
     },
 }
 
@@ -659,6 +700,45 @@ pub fn encode_reply(reply: &Reply) -> Vec<u8> {
 
 pub fn decode_reply(bytes: &[u8]) -> Result<Reply, Error> {
     decode(bytes)
+}
+
+/// [`Reply::Restored`] cut to one message. A restore commits before it
+/// answers, so its answer must reach the caller whatever the names: rows go
+/// in, at most [`MAX_ROWS`], while the encoded reply stays within
+/// [`MAX_MESSAGE`]. A client counts the [`Outcome::Left`] rows to tell the
+/// person what was not undone, and they are the shortest, so they come
+/// first, after one row that is not Left, which shows something came back.
+pub fn restored(rows: Vec<(u64, Outcome)>, generation: u64) -> Reply {
+    let (left, mut rest): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .partition(|(_, o)| matches!(o, Outcome::Left { .. }));
+    let first = (!rest.is_empty()).then(|| rest.remove(0));
+    let empty = Reply::Restored {
+        rows: Vec::new(),
+        generation,
+    };
+    // The reply without rows, and a byte for the rows' length once it takes
+    // two (24 rows or more).
+    let mut size = encode(&empty).len() + 1;
+    let mut kept = Vec::new();
+    for row in first
+        .into_iter()
+        .chain(left)
+        .chain(rest)
+        .take(MAX_ROWS as usize)
+    {
+        let mut bytes = Vec::new();
+        let _ = Encoder::new(&mut bytes).encode(&row);
+        if size + bytes.len() > MAX_MESSAGE {
+            break;
+        }
+        size += bytes.len();
+        kept.push(row);
+    }
+    Reply::Restored {
+        rows: kept,
+        generation,
+    }
 }
 
 #[cfg(test)]

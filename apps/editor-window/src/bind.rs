@@ -239,13 +239,13 @@ impl actions::Guest for Bound {
 
 impl edit::Guest for Bound {
     fn on_reply(ticket: u32, outcome: Result<Vec<u8>, String>) {
-        run(|app, os| app.on_reply(os, ticket, outcome));
+        run(|app, os| app.on_edit_reply(os, ticket, outcome));
     }
 }
 
 impl files::Guest for Bound {
     fn on_done(ticket: u32, outcome: Result<Vec<u8>, String>) {
-        run(|app, os| app.on_reply(os, ticket, outcome));
+        run(|app, os| app.on_file_reply(os, ticket, outcome));
     }
 }
 

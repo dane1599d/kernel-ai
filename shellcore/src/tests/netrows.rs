@@ -412,7 +412,8 @@ fn the_fixed_line_is_cut_to_the_result_limit_on_a_character() {
         outcome: Some(format!("Done: {}", "é".repeat(400))),
         withheld: false,
     };
-    crate::agentcore::remember(host.as_ref(), "line", "call", "reply", &showed);
+    let call = r#"{"name":"say","arguments":{}}"#;
+    crate::agentcore::remember(host.as_ref(), "line", call, "reply", &showed);
     let remembered = last_remembered(&host);
     assert!(remembered.len() <= 300, "{}", remembered.len());
     assert!(remembered.starts_with(&format!("{SHOWED_PAGE}. Done: é")));
@@ -446,4 +447,19 @@ fn show_lists_a_fetch_as_a_read() {
     let shown = shell.eval("show").text;
     assert!(shown.contains("reads net_fetch"), "{shown}");
     assert!(!shown.contains("uses no OS functions"), "{shown}");
+}
+
+/// A tagged `query` with the answers to pick from, as the decoder writes
+/// `answers` (a JSON list): asked apart as a yes or no, and its answer shown.
+#[test]
+fn a_tagged_query_with_answers_is_asked_apart() {
+    let json = r#"{"name":"query","arguments":{"data":"I love it","question":"is it positive?","answers":["yes","no"]}}"#;
+    let (host, mut shell) = with_calls(vec![call(json)]);
+    let reply = shell.eval("is 'I love it' positive?");
+    assert!(reply.ok && reply.confirm.is_none(), "{reply:?}");
+    assert!(reply.text.contains("yes"), "{reply:?}");
+    let asked = host.queries.borrow();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].kind, llmproto::query::QueryKind::Bool);
+    assert_eq!(asked[0].data, "I love it");
 }

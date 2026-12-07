@@ -182,6 +182,7 @@ impl Window {
         }
         self.st.caret.retain(|n, _| tree.get(*n).is_some());
         self.st.scroll.retain(|n, _| tree.get(*n).is_some());
+        self.st.hscroll.retain(|n, _| tree.get(*n).is_some());
         self.dirty = true;
         Ok(())
     }
@@ -207,6 +208,7 @@ impl Window {
     /// Lays out, paints and diffs: the frame to show.
     pub fn commit(&mut self, m: &dyn Measure) -> Frame {
         self.places = layout::layout(&self.tree, m, self.size, &self.st.scroll);
+        paint::follow_carets(&self.tree, &self.places, &mut self.st, m);
         let list = paint::paint(&self.tree, &self.places, &self.st, m);
         let window = Rect::new(0, 0, self.size.0, self.size.1);
         let damage = match (&self.last, self.full) {

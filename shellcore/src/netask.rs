@@ -20,7 +20,7 @@
 //!   undo, so that undo works until the shell restarts, as a profile's does.
 
 use crate::actions::{How, Pending};
-use crate::actlog::{Change, Entry, Form, State};
+use crate::actlog::{Change, Entry, Form, State, same_res};
 use crate::netgrant::{Ask, Decision, NetGrants};
 use crate::script::Checked;
 use crate::tiers::Tier;
@@ -348,6 +348,9 @@ impl Shell {
             send: None,
             power: false,
             goal: None,
+            memory: None,
+            quota: None,
+            agent: None,
         });
         Reply::menu(id, encoded)
     }
@@ -414,7 +417,7 @@ impl Shell {
             outcome,
             changes: change.into_iter().collect(),
         });
-        self.save_log();
+        self.save_log_marking(id);
         reply
     }
 
@@ -494,7 +497,13 @@ impl Shell {
         let (app, name) = (&asking.ask.app, &asking.ask.host);
         let existed = grants.of(app).iter().any(|g| &g.object == name);
         let made = grants
-            .answer(&asking.ask, &asking.ceiling, answer, id, self.host.now_ns())
+            .answer(
+                &asking.ask,
+                &asking.ceiling,
+                answer,
+                id,
+                self.host.wall_ns(),
+            )
             .map_err(String::from)?
             .ok_or_else(|| String::from("declined"))?;
         self.net_write(&grants)?;
@@ -568,8 +577,11 @@ impl Shell {
                 inverse: Some(Inverse::NetGrant { id, held: false }),
             }],
         });
-        self.save_log();
-        Ok(words)
+        let text = words;
+        if let Some(why) = self.save_log_told(entry) {
+            return Ok(format!("{text}; {}", Shell::unlanded_note(entry, &why)));
+        }
+        Ok(text)
     }
 
     /// Removes grant `id` from the file and keeps it for its undo. With
@@ -580,7 +592,7 @@ impl Shell {
             .revoke(id)
             .ok_or_else(|| format!("there is no network grant #{id}"))?;
         if let Some(logged) = logged
-            && grant_res(&grant.app, &grant.object) != logged
+            && !same_res(&grant_res(&grant.app, &grant.object), logged)
         {
             return Err(format!("network grant #{id} is no longer {logged}"));
         }
@@ -601,8 +613,49 @@ impl Shell {
     /// Likewise a row Settings withheld from an app's effects: reverting an
     /// entry whose inverse gives the row back (a withhold undone, or an undo of
     /// a restore undone) is the person's, never Kai's.
+    ///
+    /// And an agent's quota (F5): reverting an entry whose inverse lifts the
+    /// quota or sets it above what the change left it at raises it, which
+    /// only the card's Allow or the person's typed `undo` may do.
+    ///
+    /// And a packaged agent's (P4c-3, r250): bringing a removed one back, or
+    /// undoing an install that takes its memories for good.
+    ///
+    /// And Settings' memory-proposals switch (`crate::memprefs`): reverting an
+    /// entry whose inverse turns proposals on is the person's, never Kai's.
     pub(crate) fn kai_undo_refusal(&self) -> Option<String> {
         let entry = self.log.get(self.log.undo_target()?)?;
+        if let Some(why) = self.agent_undo_refusal(entry) {
+            return Some(why);
+        }
+        let raises = entry.changes.iter().find_map(|c| match &c.inverse {
+            Some(Inverse::Quota { agent, tokens }) => {
+                let after = c.after.parse::<u32>().ok();
+                let up = match (tokens, after) {
+                    (None, _) => true,
+                    (Some(back), Some(after)) => *back > after,
+                    (Some(_), None) => false,
+                };
+                up.then(|| String::from(agent.as_str()))
+            }
+            _ => None,
+        });
+        if let Some(agent) = raises {
+            return Some(format!(
+                "#{} would raise {agent}'s quota, which only you may undo: type `undo`, or set it with its card",
+                entry.id
+            ));
+        }
+        if entry
+            .changes
+            .iter()
+            .any(|c| matches!(c.inverse, Some(Inverse::MemoryProposals { on: true })))
+        {
+            return Some(format!(
+                "#{} would turn memory proposals back on, which only you may undo: type `undo`, or turn them on in Settings",
+                entry.id
+            ));
+        }
         let widens = |inverse: &Option<Inverse>| match inverse {
             Some(Inverse::NetGrant { held: false, .. }) => Some("a network grant"),
             Some(Inverse::Grant {
@@ -634,7 +687,7 @@ impl Shell {
         let at = self
             .net_revoked
             .iter()
-            .rposition(|g| g.id == id && grant_res(&g.app, &g.object) == res)
+            .rposition(|g| g.id == id && same_res(&grant_res(&g.app, &g.object), res))
             .ok_or_else(|| format!("network grant #{id} ({res}) is no longer kept to put back"))?;
         let mut grants = self.net_store()?;
         let grant = self.net_revoked[at].clone();

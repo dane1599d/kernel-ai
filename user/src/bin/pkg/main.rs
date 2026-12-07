@@ -87,9 +87,7 @@ fn main() -> i32 {
         Some(step @ ("mirror" | "mirror-again" | "mirror-tampered" | "mirror-rollback")) => {
             mirror(&mut vol, step)
         }
-        Some(step @ ("online" | "online-again" | "online-tampered" | "online-rollback")) => {
-            online::run(&mut vol, step, args)
-        }
+        Some(step) if online::STEPS.contains(&step) => online::run(&mut vol, step, args),
         // The system's boot: the image's repository, no case file.
         None => image(&mut vol, None),
         Some(other) => Err(format!(
@@ -154,6 +152,9 @@ fn not_holder() -> ! {
 
 /// What the image's repository and the mirror listed at this boot, as index
 /// entries, for the catalogue.
+/// Every package name the image lists, kept or refused (`kaipkg::image::names`):
+/// what a local build may not take.
+static IMAGE_NAMES: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
 static KNOWN: spin::Mutex<(Vec<Index>, Vec<Index>)> = spin::Mutex::new((Vec::new(), Vec::new()));
 
 /// After its step, `pkg` answers on its endpoint with `answer`, given each
@@ -161,7 +162,8 @@ static KNOWN: spin::Mutex<(Vec<Index>, Vec<Index>)> = spin::Mutex::new((Vec::new
 /// Apps sheet's `catalog <offset>` (P4 task 3) and `cc build`'s `local`
 /// requests (P4 task 13, [`local`]). Every handle a request moved is closed
 /// once it is answered, and an answer is at most one message. With no `serve`
-/// in its plan line it idles.
+/// in its plan line it idles. Any other receive that fails is tried again a
+/// second later: the supervisor restarts a service that exited, never one that idles (H3-12).
 fn serve(mut answer: impl FnMut(&str, &[Handle], u64) -> String) -> ! {
     let mut request = [0u8; kaipkg::local::MAX_REQUEST];
     loop {
@@ -192,6 +194,12 @@ fn serve(mut answer: impl FnMut(&str, &[Handle], u64) -> String) -> ! {
                 }
             }
             Err(Error::TimedOut) => {}
+            // NoMemory copying a queued request, say: one receive gone
+            // wrong, not the end of serving.
+            Err(why) if kaipkg::local::serves_on(why) => {
+                println!("pkg: a receive failed: {why:?}");
+                sys::sleep_ms(1_000);
+            }
             Err(_) => idle(),
         }
     }
@@ -273,7 +281,7 @@ fn catalog_rows(vol: &mut dyn Volume) -> Result<Vec<catalog::Row>, String> {
                     .first()
                     .and_then(|(_, text)| core::str::from_utf8(text).ok())
                     .ok_or_else(|| format!("{}: no header", package.name))?;
-                let header = Header::parse(text)?;
+                let header = Header::parse_with(text, true)?;
                 let effects = kaipkg::effects::declared(&header, &object)?;
                 let size = object.len() as u64;
                 let grants = package.grants.clone();
@@ -438,6 +446,8 @@ fn image(vol: &mut FsVolume<Calls>, step: Option<&str>) -> Result<String, String
     let checked = kaipkg::image::check(&mut BootRepo, kaipkg::PROVIDED)
         .map_err(|why| format!("the image's repository is refused: {why}"))?;
     KNOWN.lock().0 = checked.indexes.clone();
+    local::agent::offer(&checked.agents);
+    *IMAGE_NAMES.lock() = kaipkg::image::names(&checked);
     for (path, why) in &checked.refused {
         println!("pkg: the image's {path} is refused: {why}");
     }
@@ -738,6 +748,7 @@ fn start_app(
     let run = supervise::Run {
         name: &service,
         version: &label,
+        agent: None,
     };
     let mut reply = [0u8; 256];
     let len = sys::call_route(supervisor(), run.encode().as_bytes(), &mut reply, CALL_MS)
@@ -761,9 +772,8 @@ fn start_app(
     }
 }
 
-/// The service package `name`, whose object is `sha`, runs as and its artifact,
-/// if it is an app: an artifact of another app's component is refused
-/// (`kaipkg::app::service`).
+/// The service package `name` (object `sha`) runs as and its artifact, if it is
+/// an app: an artifact of another app's component is refused (`kaipkg::app::service`).
 fn app_artifact(
     vol: &mut dyn Volume,
     name: &str,
@@ -777,7 +787,7 @@ fn app_artifact(
         .first()
         .and_then(|(_, text)| core::str::from_utf8(text).ok())
         .ok_or_else(|| format!("{name}: no header"))?;
-    let header = Header::parse(header)?;
+    let header = Header::parse_with(header, true)?;
     if header.kind != PackageKind::App {
         return Ok(None);
     }
@@ -792,9 +802,10 @@ fn app_artifact(
     Ok(Some((service, artifact)))
 }
 
-/// Each app generation `from` held that generation `to` does not, withdrawn
+/// Each app or agent generation `from` held that generation `to` does not, withdrawn
 /// from the supervisor (`withdraw`), so an undo ends the build it took out;
-/// `name as label` for each one that was running.
+/// `name as label` for each one that was running. A withdraw the supervisor
+/// could not save or end is sent again, up to `supervise::WITHDRAW_TRIES`.
 fn withdraw_apps(vol: &mut dyn Volume, from: u64, to: u64) -> Result<Vec<String>, String> {
     let kept = store::generation(vol, to)?.packages;
     let mut ended = Vec::new();
@@ -803,25 +814,41 @@ fn withdraw_apps(vol: &mut dyn Volume, from: u64, to: u64) -> Result<Vec<String>
             continue;
         }
         let name = &package.name;
-        let Some((service, artifact)) = app_artifact(vol, name, &package.sha)? else {
+        let Some((service, artifact)) = local::agent::service(vol, name, &package.sha)? else {
             continue;
         };
         let label = kabi::live::package_label(&kaipkg::sha256(&artifact));
         let withdraw = supervise::Run {
             name: &service,
             version: &label,
+            agent: None,
         };
+        // A failed save or kill leaves the supervisor's record as it was, so
+        // the same withdraw is sent again, a few times, before it is shown.
         let mut reply = [0u8; 256];
-        let len = sys::call_route(
-            supervisor(),
-            withdraw.encode_withdraw().as_bytes(),
-            &mut reply,
-            CALL_MS,
-        )
-        .map_err(|e| format!("the supervisor did not answer {name}'s withdraw: {e:?}"))?;
-        match core::str::from_utf8(&reply[..len.min(reply.len())]).unwrap_or("") {
-            "ok" => ended.push(format!("{name} as {label}")),
-            other => println!("pkg: {name} ({label}) is not withdrawn: {other}"),
+        for tries in 1..=supervise::WITHDRAW_TRIES {
+            let len = sys::call_route(
+                supervisor(),
+                withdraw.encode_withdraw().as_bytes(),
+                &mut reply,
+                CALL_MS,
+            )
+            .map_err(|e| format!("the supervisor did not answer {name}'s withdraw: {e:?}"))?;
+            match core::str::from_utf8(&reply[..len.min(reply.len())]).unwrap_or("") {
+                "ok" => ended.push(format!("{name} as {label}")),
+                other
+                    if supervise::withdraw_may_retry(other)
+                        && tries < supervise::WITHDRAW_TRIES =>
+                {
+                    println!(
+                        "pkg: {name} ({label}) is not withdrawn yet, sending it again: {other}"
+                    );
+                    sys::sleep_ms(supervise::WITHDRAW_RETRY_MS);
+                    continue;
+                }
+                other => println!("pkg: {name} ({label}) is not withdrawn: {other}"),
+            }
+            break;
         }
     }
     Ok(ended)
@@ -875,8 +902,7 @@ fn now(vol: &mut dyn Volume) -> Time {
 
 /// [`now`] for kaituf's expiry checks on the mirror, which needs the date:
 /// without one the time is near 1970, and metadata that expired long ago would
-/// pass (a freeze attack), so the mirror is refused, as `updated` stops without
-/// TRUST_TIME.
+/// pass (a freeze attack), so the mirror is refused, as `updated` stops without TRUST_TIME.
 fn dated(vol: &mut dyn Volume) -> Result<Time, String> {
     match sys::pkg_time() {
         Ok(_) => Ok(now(vol)),

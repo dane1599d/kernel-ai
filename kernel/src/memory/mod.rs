@@ -48,6 +48,13 @@ fn cpu_phys_limit() -> u64 {
     1 << bits
 }
 
+/// Whether `len` bytes at `phys` lie inside what the CPU can address, so
+/// [`map_physical`] would map them rather than refuse.
+pub fn addressable(phys: u64, len: u64) -> bool {
+    let limit = PHYS_LIMIT.load(core::sync::atomic::Ordering::Relaxed);
+    mm::physical_pages(phys, len, limit).is_some()
+}
+
 /// Maps `len` bytes of physical memory starting at `phys` into the device window and
 /// returns the virtual address of `phys`. Mappings are permanent.
 /// A range past what the CPU can address (or past 2^64) is refused, never mapped.
@@ -114,6 +121,7 @@ pub fn phys_end() -> u64 {
 /// waiting for a TLB shootdown that a CPU spinning here with interrupts off would
 /// never acknowledge.
 pub fn with<R>(f: impl FnOnce(&mut Memory) -> R) -> R {
+    crate::threads::ready::not_in_ready(&"the memory manager");
     debug_assert!(
         !crate::threads::running() || x86_64::instructions::interrupts::are_enabled(),
         "memory::with called with interrupts off"

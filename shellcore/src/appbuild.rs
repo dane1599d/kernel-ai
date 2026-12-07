@@ -91,6 +91,9 @@ pub(crate) struct Rounds {
     pub(crate) round: usize,
     /// The source the next round repairs, and why.
     repair: Option<(String, String)>,
+    /// The source the last `ask` sent (empty for a first round with none): a
+    /// refused answer has no source of its own, so the next round sends this.
+    sent: String,
 }
 
 impl Rounds {
@@ -100,6 +103,7 @@ impl Rounds {
             wanted: wanted.to_string(),
             round: 0,
             repair: None,
+            sent: String::new(),
         }
     }
 
@@ -115,9 +119,14 @@ impl Rounds {
 
     /// The model's request for this round, with what it repairs.
     pub(crate) fn ask(&mut self, timeout_ms: u64) -> ScriptRequest {
+        let repair = self.repair.take();
+        self.sent = repair
+            .as_ref()
+            .map(|(source, _)| source.clone())
+            .unwrap_or_default();
         ScriptRequest {
             request: format!("{}\n{}", self.name, self.wanted),
-            repair: self.repair.take(),
+            repair,
             timeout_ms,
             lang: Lang::App,
         }
@@ -341,7 +350,9 @@ impl Shell {
                 return Next::Failed(format!("Kai wrote no app: {}", shown(&why)));
             }
             Err(error) if error.repairable() && !last => {
-                return rounds.again(String::new(), error.describe());
+                // No source came back: send again the one this round had.
+                let sent = rounds.sent.clone();
+                return rounds.again(sent, error.describe());
             }
             Err(error) => return Next::Failed(error.describe()),
         };

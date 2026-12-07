@@ -111,7 +111,9 @@ pub(crate) fn swap<E: Env>(
             return Ok((Mode::Serving(active), step.1));
         }
     }
-    let candidate_blob = match verify(&mut candidate) {
+    let checked = verify(&mut candidate)
+        .and_then(|blob| crate::state::fits(&blob, &core.storage).map(|()| blob));
+    let candidate_blob = match checked {
         Ok(blob) => blob,
         Err(fault) => return refused(core, active, label, &fault, 0),
     };

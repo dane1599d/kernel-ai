@@ -15,7 +15,7 @@ pub mod files;
 use access::AppAccess;
 use alloc::string::String;
 use alloc::vec::Vec;
-use files::{Appearance, Apps, Updates};
+use files::{Appearance, Apps, Memory, Updates};
 
 /// The pages, in the order the tabs show them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,10 +32,12 @@ pub enum Page {
     /// The hosts each app may reach (P5 task 13).
     Network,
     About,
+    /// What Kernel AI remembers about the person (agents M3).
+    Memories,
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Page::Appearance,
         Page::Access,
         Page::Rules,
@@ -44,6 +46,7 @@ impl Page {
         Page::About,
         // Last, so the tabs before keep their places.
         Page::Network,
+        Page::Memories,
     ];
 
     pub fn title(self) -> &'static str {
@@ -55,6 +58,7 @@ impl Page {
             Page::Updates => "Updates",
             Page::Network => "Network",
             Page::About => "About",
+            Page::Memories => "What Kernel AI remembers",
         }
     }
 }
@@ -115,6 +119,31 @@ pub struct NetLine {
     pub text: String,
 }
 
+/// One line of `memories`: a memory by its number, and its words as the
+/// shell shows them (printable ASCII, as its cards do).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryLine {
+    pub id: u64,
+    pub text: String,
+}
+
+/// Longest new words an edit sends: the shell's card shows them whole, so it
+/// refuses more ([`Settings::edit_memory`] keeps under it).
+pub const MAX_MEMORY_WORDS: usize = 64;
+
+/// Whether `text` is new words for a memory as the host and the shell's card
+/// take them: 1 to [`MAX_MEMORY_WORDS`] bytes of printable ASCII, no space
+/// at either end, and no `"` or `\`, which the card cannot show as typed.
+pub fn memory_words_ok(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_MEMORY_WORDS
+        && text
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
+        && !text.starts_with(' ')
+        && !text.ends_with(' ')
+}
+
 /// What Settings asks the OS to do for a choice. Each is one of the agent's
 /// rows, so it is logged and undoable.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +164,15 @@ pub enum Intent {
     RestartWindow(Option<(u16, u16)>),
     /// Takes network grant `n` back (`net-revoke <n>`, P5 task 13).
     RevokeNet(u32),
+    /// Changes memory `id` to `text` (`memory-edit <id> <text>`): the shell
+    /// asks on its card with the exact words before it changes anything.
+    EditMemory { id: u64, text: String },
+    /// Forgets memory `id` (`memory-forget <id>`), with undo.
+    ForgetMemory(u64),
+    /// Forgets every memory (`memory-forget-all`): the shell asks on its card.
+    ForgetAllMemories,
+    /// Kai's memory proposals on or off (`memory-proposals on|off`), with undo.
+    MemoryProposals(bool),
 }
 
 /// Everything the pages show.
@@ -152,10 +190,26 @@ pub struct Settings {
     pub updates: Updates,
     /// The hosts each app may reach.
     pub net: Vec<NetLine>,
+    /// The last read of the hosts, or of the rules, failed: the page says so,
+    /// not that there are none.
+    pub net_unread: bool,
+    pub rules_unread: bool,
     pub about: About,
+    /// What Kernel AI remembers, by number.
+    pub memories: Vec<MemoryLine>,
+    /// The last read of the memories failed.
+    pub memories_unread: bool,
+    /// Whether Kai may propose memories.
+    pub memory: Memory,
 }
 
 impl Settings {
+    /// Marks the network grants' or the rules' last read as failed.
+    pub fn set_unread(&mut self, net: bool, rules: bool) {
+        self.net_unread |= net;
+        self.rules_unread |= rules;
+    }
+
     /// The theme after `name`, wrapping: the Appearance page's "Theme" button.
     pub fn next_theme(&self) -> Intent {
         let themes = look::THEMES;
@@ -208,6 +262,36 @@ impl Settings {
             .then_some(Intent::RevokeNet(id))
     }
 
+    /// Changing memory `id` to `text`, trimmed, if it is listed and `text`
+    /// fits the shell's card ([`memory_words_ok`]). Words the same as the
+    /// page shows are still sent: the page may be older than the memory.
+    pub fn edit_memory(&self, id: u64, text: &str) -> Option<Intent> {
+        let text = text.trim();
+        let listed = self.memories.iter().any(|m| m.id == id);
+        (listed && memory_words_ok(text)).then(|| Intent::EditMemory {
+            id,
+            text: String::from(text),
+        })
+    }
+
+    /// Forgetting memory `id`, if it is listed.
+    pub fn forget_memory(&self, id: u64) -> Option<Intent> {
+        self.memories
+            .iter()
+            .any(|m| m.id == id)
+            .then_some(Intent::ForgetMemory(id))
+    }
+
+    /// Turning Kai's memory proposals on or off, if that changes them.
+    pub fn memory_proposals(&self, on: bool) -> Option<Intent> {
+        (self.memory.proposals != on).then_some(Intent::MemoryProposals(on))
+    }
+
+    /// Forgetting every memory, if any is listed.
+    pub fn forget_all_memories(&self) -> Option<Intent> {
+        (!self.memories.is_empty()).then_some(Intent::ForgetAllMemories)
+    }
+
     /// Setting the restart window; `None` turns it off. Ends that are not
     /// minutes of a day, or the same minute, are refused.
     pub fn restart_window(&self, window: Option<(u16, u16)>) -> Option<Intent> {
@@ -243,6 +327,11 @@ impl Settings {
             }
             Intent::RestartWindow(w) => self.updates.restart_window = *w,
             Intent::RevokeNet(id) => self.net.retain(|n| n.id != *id),
+            Intent::ForgetMemory(id) => self.memories.retain(|m| m.id != *id),
+            Intent::MemoryProposals(on) => self.memory.proposals = *on,
+            // These ask on the shell's card: nothing changes until its yes,
+            // and the memories are read again.
+            Intent::EditMemory { .. } | Intent::ForgetAllMemories => {}
         }
     }
 }
