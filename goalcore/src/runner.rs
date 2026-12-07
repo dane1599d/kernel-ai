@@ -59,6 +59,10 @@ pub enum Outcome {
     /// after a wait that doubles each time ([`BUSY_FIRST_MS`] to
     /// [`BUSY_MAX_MS`]), once the goal's deadline and wall time still allow it.
     Busy,
+    /// The shell's ceiling refused the step (its grants went with a restart, or
+    /// the goal was revoked, as a cancel's yes does): failed, or, if it was
+    /// never taken ([`Outcome::Busy`] before), held as never sent.
+    Refused(String),
 }
 
 /// Runs a step the door let run, and says what came of it.
@@ -131,6 +135,9 @@ pub const BUSY_FIRST_MS: u64 = 2_000;
 pub const BUSY_MAX_MS: u64 = 60_000;
 /// Why a step that never reached the door was not run, when its goal ended.
 pub const UNSENT_ENDED: &str = "the goal ended before the step was sent";
+/// Why a step that never reached the door was not run, when the ceiling
+/// refused it as it was sent again; the shell's words follow.
+pub const UNSENT_REFUSED: &str = "refused before it was sent";
 /// Why a step in flight with no record of its call was closed.
 pub const RESTARTED: &str = "the agent restarted; the step was not run";
 
@@ -232,18 +239,19 @@ impl<C: Clone + PartialEq> Runner<C> {
             if matches!(goal.state, State::Waiting | State::Paused(_)) {
                 continue;
             }
-            // A step the shell was too busy to take waits its turn, and is
-            // never sent past the goal's deadline or wall time.
+            // A step the shell was too busy to take is never sent past the
+            // goal's deadline or wall time, which pause the goal as they pass,
+            // during the wait too; else it waits its turn.
             if let Some(unsent) = self.unsent.get(&id).copied() {
-                if now < unsent.at {
-                    continue;
-                }
                 if let Some(pause) = goal.out_of_time(now) {
                     self.asked.remove(&id);
                     self.unsent.remove(&id);
                     if goal.unsend(&crate::run::held_note(pause)).is_ok() {
                         hold(goal, pause, events);
                     }
+                    continue;
+                }
+                if now < unsent.at {
                     continue;
                 }
             }
@@ -280,10 +288,17 @@ impl<C: Clone + PartialEq> Runner<C> {
         events: &mut Vec<Event>,
     ) -> bool {
         let outcome = steps.run(goal.id, &step);
-        if outcome != Outcome::Busy {
-            self.unsent.remove(&goal.id);
-        }
+        let was_unsent = outcome != Outcome::Busy && self.unsent.remove(&goal.id).is_some();
         match outcome {
+            // Refused as it was sent again: it never reached the door, so it
+            // is held, neither run nor failed (a cancel's yes may revoke the
+            // ceiling before the agent reads the cancel).
+            Outcome::Refused(why) if was_unsent => {
+                let _ = goal.unsend(&alloc::format!("{UNSENT_REFUSED}: {why}"));
+            }
+            Outcome::Refused(why) => {
+                self.finish(goal, n, crate::reply::failed(None, why), events);
+            }
             Outcome::Later => {
                 self.asked.insert(goal.id, step);
                 return false;
@@ -298,16 +313,7 @@ impl<C: Clone + PartialEq> Runner<C> {
                 self.asked.insert(goal.id, step);
                 return false;
             }
-            Outcome::Done(done) => {
-                self.lapsed.remove(&goal.id);
-                let entry = done.entry;
-                let _ = goal.finish_step(done);
-                events.push(Event::Ran {
-                    goal: goal.id,
-                    step: n,
-                    entry,
-                });
-            }
+            Outcome::Done(done) => self.finish(goal, n, done, events),
             Outcome::Lapsed => {
                 if goal.lapse_running().is_ok() {
                     events.push(Event::Lapsed {
@@ -348,6 +354,18 @@ impl<C: Clone + PartialEq> Runner<C> {
             }
         }
         true
+    }
+
+    /// Step `n` of `goal` ran, or failed: its entry is kept.
+    fn finish(&mut self, goal: &mut Goal, n: u32, done: StepDone, events: &mut Vec<Event>) {
+        self.lapsed.remove(&goal.id);
+        let entry = done.entry;
+        let _ = goal.finish_step(done);
+        events.push(Event::Ran {
+            goal: goal.id,
+            step: n,
+            entry,
+        });
     }
 
     /// Before the person's cancel of `goal`: a step in flight that never reached

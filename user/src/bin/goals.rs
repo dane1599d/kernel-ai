@@ -652,7 +652,7 @@ impl Steps<String> for ShellSteps {
             // loop.
             Reply::Refused(why) => {
                 self.refused.push(goal);
-                Outcome::Done(reply::failed(None, why))
+                Outcome::Refused(why)
             }
             // A question is up at the console: the step did not reach the
             // door. It stays in flight, billed as nothing (H2-9), and is sent
