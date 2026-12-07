@@ -14,6 +14,7 @@ publish = false
 doctest = false
 
 [dependencies]
+textsafe = { path = "../textsafe" }
 # Stored and deflate only: no AES, bzip2, deflate64, LZMA, PPMd, xz or zstd,
 # and no zopfli. An entry in any other method is refused by name.
 zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2"] }

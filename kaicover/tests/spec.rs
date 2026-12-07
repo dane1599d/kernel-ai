@@ -146,12 +146,19 @@ fn descriptions_lose_what_cannot_be_seen_or_would_turn_the_text() {
         '\u{1343f}',
         '\u{e0100}',
         '\u{e01ef}',
+        // textsafe's list adds the unassigned ignorables.
+        '\u{fff0}',
+        '\u{fff8}',
+        '\u{e0000}',
+        '\u{e0fff}',
     ] {
         assert_eq!(clean_text(format!("a{c}b").as_bytes(), 1024), "ab", "{c:?}");
     }
+    // U+E01F0 is past the selectors but in the plane's ignorable block
+    // (textsafe), so it goes too; U+E1000 is past it and stays.
     assert_eq!(
-        clean_text("a\u{1343f}\u{1fe}b\u{e01f0}".as_bytes(), 1024),
-        "a\u{1fe}b\u{e01f0}"
+        clean_text("a\u{1343f}\u{1fe}b\u{e01f0}\u{e1000}".as_bytes(), 1024),
+        "a\u{1fe}b\u{e1000}"
     );
     // At most `max` bytes, on a character boundary, of what is kept.
     assert_eq!(
