@@ -57,9 +57,11 @@ pub struct Partition {
 }
 
 impl Partition {
-    /// The first sector after the partition.
+    /// The first sector after the partition. Holds for the partitions the
+    /// reader returns (it checked the sum); a `Partition` built by hand with
+    /// a start and length that overflow `u64` saturates.
     pub fn end(&self) -> u64 {
-        self.start + self.sectors
+        self.start.saturating_add(self.sectors)
     }
 }
 
@@ -157,7 +159,9 @@ pub enum Error {
     SectorLen,
     /// No 0x55AA at the end of sector 0.
     NoSignature,
-    /// A 0xEE entry that does not start at sector 1.
+    /// A 0xEE entry that does not start at sector 1. A 0xEE entry means a
+    /// GPT-aware tool wrote the disk, so the caller should still try the GPT
+    /// (diskmap) before giving up on it.
     OddProtective,
     /// The caller's read of this sector failed.
     ReadFailed(u64),

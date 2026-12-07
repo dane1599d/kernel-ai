@@ -116,7 +116,9 @@ fn ntfs(p: &Partition, s: &[u8], ss: usize) -> Result<Found, BpbFault> {
     if u16_at(s, 11) as usize != ss {
         return Err(BpbFault::SectorSize);
     }
-    if !s[13].is_power_of_two() {
+    // Sectors per cluster: a power of two to 0x80, or (0xF4 to 0xFF) the
+    // negative exponent Windows writes for clusters over 64 KiB.
+    if !(s[13].is_power_of_two() || s[13] >= 0xF4) {
         return Err(BpbFault::ClusterSize);
     }
     if u64_at(s, 40) > p.sectors {
