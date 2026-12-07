@@ -17,6 +17,7 @@ use crate::speed::Speed;
 mod forget;
 #[path = "pool.rs"]
 pub mod pool;
+use agentsched::jobs::Gate;
 use alloc::format;
 use alloc::string::String;
 use infer::Next;
@@ -38,8 +39,9 @@ const TEST_PROMPT: &str = "Say hello in one short sentence.";
 const TEST_TOKENS: u32 = 32;
 /// Compute between two 1 ms sleeps: far under llm's 10 s burst limit, a thousandth of the time.
 const SLEEP_EVERY_NS: u64 = 1_000_000_000;
-/// How often a request asks the kernel whether its caller pressed Stop.
-const STOP_CHECK_NS: u64 = 50_000_000;
+/// How often a request asks the kernel whether its caller pressed Stop, and the
+/// person's app round looks for requests ([`Local::script_until`]).
+pub const STOP_CHECK_NS: u64 = 50_000_000;
 
 /// Prompt tokens a request must have computed for its prefill rate to count.
 const MEASURED_TOKENS: usize = 32;
@@ -501,14 +503,17 @@ impl Local {
     /// A script for the shell's `request`, within the time the shell gives one
     /// round and at most its language's `service_timeout_ms`.
     pub fn script(&mut self, request: &ScriptRequest) -> Result<Answer, AnswerError> {
-        self.script_until(request, || false)
+        self.script_until(request, 0, || false)
     }
 
-    /// [`Self::script`], with `stop` asked at every step, layers too: an agent's
-    /// script job, whose `stop` looks for a request at most every 20 ms (S13-1).
+    /// [`Self::script`], with `stop` asked at a step's end at most every
+    /// `every_ns`: [`STOP_CHECK_NS`] for the person's app round, whose look waits
+    /// 1 ms; 0, every step and layer, for an agent's script job, whose `stop` has
+    /// its own 20 ms gate (S13-1).
     pub fn script_until(
         &mut self,
         request: &ScriptRequest,
+        every_ns: u64,
         mut stop: impl FnMut() -> bool,
     ) -> Result<Answer, AnswerError> {
         self.script_back();
@@ -516,7 +521,8 @@ impl Local {
             request.timeout_ms.min(request.lang.service_timeout_ms()),
             self.prefill_rate,
         );
-        let mut step = |step| match stop() {
+        let mut gate = Gate::new(u64::MAX, every_ns);
+        let mut step = |step| match gate.ask(sys::time_ns(), &mut stop) {
             true => Next::Stop,
             false => clock.step(step),
         };

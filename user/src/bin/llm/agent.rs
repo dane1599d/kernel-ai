@@ -458,7 +458,7 @@ fn agent_script(
     let request = ScriptRequest::decode(text).ok_or("malformed script request")?;
     match &mut backends.local {
         Some(Ok(local)) => local
-            .script_until(&request, stop)
+            .script_until(&request, 0, stop)
             .map(|answer| script::encode_answer(&answer))
             .map_err(|error| script::encode_error(&error)),
         _ => script(backends, text, response),
