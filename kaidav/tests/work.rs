@@ -1,0 +1,227 @@
+//! Work and memory bounds, counted and not timed: a counting global
+//! allocator, per thread (the test harness allocates on its own threads), so
+//! these tests may run in parallel. A reply is read in one pass, what it
+//! allocates is bounded by what it carries, and one that is refused early
+//! stops early.
+
+mod common;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use common::*;
+use kaidav::{Error, Limits, SyncState, parse_multistatus};
+
+struct Counting;
+
+thread_local! {
+    static CALLS: Cell<usize> = const { Cell::new(0) };
+    static BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+fn add(n: usize) {
+    let _ = CALLS.try_with(|c| c.set(c.get() + 1));
+    let _ = BYTES.try_with(|b| b.set(b.get() + n));
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        add(l.size());
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        add(n);
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+/// The allocations and bytes this thread made while `f` ran.
+fn count<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+    let (c, b) = (CALLS.get(), BYTES.get());
+    let r = f();
+    (r, CALLS.get() - c, BYTES.get() - b)
+}
+
+fn rows(n: usize) -> String {
+    wrap(
+        &(0..n)
+            .map(|i| member(&format!("/dav/c/{i}.ics"), "tag"))
+            .collect::<String>(),
+    )
+}
+
+#[test]
+fn allocations_grow_with_the_responses_and_no_faster() {
+    let (a, b) = (rows(10_000), rows(20_000));
+    let l = lim();
+    let (m, c1, y1) = count(|| ms_with(&base(), &l, &a).unwrap());
+    assert_eq!(m.responses.len(), 10_000);
+    let (m, c2, y2) = count(|| ms_with(&base(), &l, &b).unwrap());
+    assert_eq!(m.responses.len(), 20_000);
+    // A few allocations a response (href, propstats, etag, the vectors), and
+    // twice the input costs about twice: no pass over the earlier ones.
+    assert!(c1 <= 12 * 10_000, "{c1}");
+    assert!(c2 * 10 <= c1 * 21, "{c1} {c2}");
+    assert!(y2 * 10 <= y1 * 22, "{y1} {y2}");
+    assert!(y1 <= 600 * 10_000, "{y1}");
+}
+
+#[test]
+fn deep_nesting_is_refused_at_the_cap_with_a_constant_allocation() {
+    let l = lim();
+    let body = wrap(&format!(
+        "<D:response><D:href>/a</D:href><D:status>HTTP/1.1 200 OK</D:status>{}</D:response>",
+        "<x:a xmlns:x=\"u\">".repeat(200_000)
+    ));
+    let (r, calls, bytes) = count(|| ms_with(&base(), &l, &body));
+    assert_eq!(r.unwrap_err(), Error::Xml(kaidoc::Error::TooBig("depth")));
+    assert!(calls <= 150 && bytes <= 64 << 10, "{calls} {bytes}");
+}
+
+#[test]
+fn an_element_flood_stops_at_the_cap() {
+    let l = Limits {
+        max_elements: 50_000,
+        ..lim()
+    };
+    let body = wrap(&format!(
+        "<D:response><D:href>/a</D:href><D:status>HTTP/1.1 200 OK</D:status>{}</D:response>",
+        "<D:foo/>".repeat(400_000)
+    ));
+    let (r, calls, bytes) = count(|| ms_with(&base(), &l, &body));
+    assert_eq!(
+        r.unwrap_err(),
+        Error::TooMany {
+            what: "elements",
+            max: 50_000
+        }
+    );
+    // Unknown empty elements keep nothing: it is the same few buffers whether
+    // the flood is 50 000 elements or 400 000.
+    assert!(calls <= 150 && bytes <= 64 << 10, "{calls} {bytes}");
+}
+
+#[test]
+fn a_refused_href_stops_the_reading_at_once() {
+    let l = lim();
+    let evil: String = (0..20_000)
+        .map(|i| member(&format!("https://evil.example.com/{i}"), "t"))
+        .collect();
+    let (r, calls, bytes) = count(|| ms_with(&base(), &l, &wrap(&evil)));
+    assert_eq!(r.unwrap_err(), Error::Href(kaidav::Fault::Origin));
+    // `wrap` allocated the string once more, and that is counted: what the
+    // read did is the small remainder.
+    let (_, wrap_calls, wrap_bytes) = count(|| wrap(&evil));
+    assert!(
+        calls <= wrap_calls + 150 && bytes <= wrap_bytes + (64 << 10),
+        "{calls} {bytes}"
+    );
+}
+
+#[test]
+fn a_large_calendar_body_is_held_a_bounded_number_of_times() {
+    let l = lim();
+    let filler: String = (0..40_000)
+        .map(|i| format!("X-LINE-{i}:value {i} of the padding that makes this long\n"))
+        .collect();
+    let ics = format!(
+        "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//T//EN\nBEGIN:VEVENT\nUID:big\nDTSTAMP:20240101T000000Z\nDTSTART:20240102T090000Z\nSUMMARY:big\n{filler}END:VEVENT\nEND:VCALENDAR\n"
+    );
+    let body = wrap(&format!(
+        "<D:response><D:href>/a.ics</D:href><D:propstat><D:prop><C:calendar-data>{ics}</C:calendar-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+    ));
+    assert!(ics.len() > 1 << 20);
+    let (m, calls, bytes) = count(|| ms_with(&base(), &l, &body).unwrap());
+    assert_eq!(
+        m.responses[0]
+            .found()
+            .next()
+            .unwrap()
+            .calendar_data
+            .as_deref(),
+        Some(ics.as_str())
+    );
+    // The text buffer doubles up to its size, and the property keeps a copy.
+    assert!(calls <= 200, "{calls}");
+    assert!(
+        bytes <= 4 * ics.len() + (64 << 10),
+        "{bytes} for {}",
+        ics.len()
+    );
+    // And a body over the cap is not read.
+    let small = Limits {
+        max_data: 1 << 20,
+        ..lim()
+    };
+    let (r, calls, _) = count(|| ms_with(&base(), &small, &body));
+    assert_eq!(
+        r.unwrap_err(),
+        Error::TooLong {
+            what: "data",
+            max: 1 << 20
+        }
+    );
+    assert!(calls <= 100, "{calls}");
+}
+
+#[test]
+fn a_sync_costs_what_it_changes() {
+    let l = lim();
+    let n = 10_000;
+    let all: String = (0..n)
+        .map(|i| member(&format!("/dav/c/{i}.ics"), "tag"))
+        .collect();
+    let first = ms(&wrap(&format!("{all}<D:sync-token>t1</D:sync-token>"))).unwrap();
+    let mut st = SyncState::new("/dav/c/");
+    let (ch, calls, _) = count(|| st.apply(&first, &l).unwrap());
+    assert_eq!(ch.changed.len(), n);
+    assert!(calls <= 6 * n, "{calls}");
+    // The same reply again: nothing changed, and it costs the delta only.
+    let again = ms(&wrap(&format!("{all}<D:sync-token>t2</D:sync-token>"))).unwrap();
+    let (ch, calls, _) = count(|| st.apply(&again, &l).unwrap());
+    assert!(ch.changed.is_empty() && ch.removed.is_empty());
+    assert!(calls <= 2 * n, "{calls}");
+    // One change in ten thousand: the work is the reply's size.
+    let one = ms(&wrap(&format!(
+        "{}<D:sync-token>t3</D:sync-token>",
+        member("/dav/c/77.ics", "new")
+    )))
+    .unwrap();
+    let (ch, calls, _) = count(|| st.apply(&one, &l).unwrap());
+    assert_eq!(ch.changed, ["/dav/c/77.ics"]);
+    assert!(calls <= 20, "{calls}");
+    assert_eq!(st.items().len(), n);
+}
+
+#[test]
+fn a_status_flood_and_entity_text_cost_nothing_more() {
+    // 100 000 empty responses with a status each: refused at the cap of
+    // responses, not after.
+    let l = Limits {
+        max_responses: 1000,
+        ..lim()
+    };
+    let body = wrap(
+        &"<D:response><D:href>/a</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>"
+            .repeat(100_000),
+    );
+    let (r, calls, _) = count(|| ms_with(&base(), &l, &body));
+    assert_eq!(
+        r.unwrap_err(),
+        Error::TooMany {
+            what: "responses",
+            max: 1000
+        }
+    );
+    assert!(calls <= 1000 * 3 + 100, "{calls}");
+    // A declared entity is refused before one is expanded.
+    let bomb = "<!DOCTYPE m [<!ENTITY a \"aaaaaaaaaa\"><!ENTITY b \"&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;\">]><D:multistatus xmlns:D=\"DAV:\">&b;</D:multistatus>";
+    let (r, calls, bytes) = count(|| parse_multistatus(207, bomb.as_bytes(), &base(), &lim()));
+    assert_eq!(r.unwrap_err(), Error::Xml(kaidoc::Error::Doctype));
+    assert!(calls <= 20 && bytes <= 4096, "{calls} {bytes}");
+}
