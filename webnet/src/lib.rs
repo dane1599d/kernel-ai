@@ -25,6 +25,7 @@ extern crate std;
 
 pub mod cache;
 pub mod cors;
+pub mod dataurl;
 pub mod date;
 pub mod headers;
 pub mod hsts;

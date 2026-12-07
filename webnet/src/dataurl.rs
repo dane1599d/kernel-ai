@@ -1,0 +1,248 @@
+//! The Fetch standard's `data:` URL processor (section 3.2, "data: URL
+//! processor"), with the forgiving-base64 decode of the Infra standard.
+//!
+//! [`process`] takes the URL as text and gives the MIME type and the body:
+//! leading and trailing C0 controls and spaces are stripped, tabs and newlines
+//! removed, the fragment dropped; the part before the first `,` is the type
+//! (white space trimmed), the rest is percent-decoded, and a type that ends in
+//! `;base64` (spaces allowed before `base64`, any case) says the decoded body is
+//! base64 text, which is decoded again, and fails if it is not valid. The type
+//! is read by kaisniff's `Mime::parse` (the WHATWG MIME Sniffing parser); one
+//! that is empty, starts with `;` (then `text/plain` is put before it) or does
+//! not parse is `text/plain;charset=US-ASCII`.
+//!
+//! Limits, on purpose:
+//! - A URL longer than [`MAX_DATA_URL`] bytes is [`Error::TooLong`], before any
+//!   work; the body can never be longer than the URL. Browsers cap data URLs
+//!   too, and this one is a number the caller can read.
+//! - A type longer than kaisniff's `max_mime` (4096) is read as far as that and
+//!   its later parameters are lost, as `Mime::truncated` says.
+//! - A control or non-ASCII byte in the type is read as the URL parser writes it,
+//!   `%XX` (`charset=é` is the value `%C3%A9`); the query and path sets that
+//!   also encode a space or a quote are not applied to it.
+//! - A URL with `//` after `data:` has an authority, and the URL standard parses
+//!   it as a host and port; here the host is read as `origin::parse_url` reads
+//!   one, stricter than the standard: a host or port that is not valid is
+//!   [`Error::BadUrl`]. Nothing else of the URL standard is applied.
+//!
+//! Every pass over the input is one pass: nothing here is more than linear in
+//! the length of the URL, and no input makes a panic.
+
+use crate::origin::parse_url;
+use alloc::vec::Vec;
+use kaisniff::{Limits, Mime};
+
+/// Longest `data:` URL read, in bytes (16 MiB).
+pub const MAX_DATA_URL: usize = 16 << 20;
+
+/// Why a `data:` URL gave no resource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Longer than [`MAX_DATA_URL`].
+    TooLong,
+    /// The scheme is not `data`.
+    NotData,
+    /// An authority that is not a valid host and port.
+    BadUrl,
+    /// No `,` ends the type.
+    NoComma,
+    /// `;base64` and a body that is not forgiving-base64.
+    BadBase64,
+}
+
+/// A processed `data:` URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataUrl {
+    pub mime: Mime,
+    pub body: Vec<u8>,
+}
+
+/// The default type when none is given or it does not parse.
+pub const DEFAULT_TYPE: &str = "text/plain;charset=US-ASCII";
+
+/// Processes a `data:` URL.
+pub fn process(url: &str) -> Result<DataUrl, Error> {
+    if url.len() > MAX_DATA_URL {
+        return Err(Error::TooLong);
+    }
+    let url = url.trim_matches(|c: char| c <= ' ');
+    let mut input: Vec<u8> = url
+        .bytes()
+        .filter(|b| !matches!(b, b'\t' | b'\n' | b'\r'))
+        .collect();
+    if let Some(hash) = input.iter().position(|&b| b == b'#') {
+        input.truncate(hash);
+    }
+    let rest = match input.split_at_checked(5) {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case(b"data:") => rest,
+        _ => return Err(Error::NotData),
+    };
+    if let Some(after) = rest.strip_prefix(b"//") {
+        let end = after
+            .iter()
+            .position(|b| matches!(b, b'/' | b'?'))
+            .unwrap_or(after.len());
+        // An empty host is allowed for a scheme that is not special (`data:///x`).
+        let ok = end == 0 || {
+            let mut probe = Vec::from(&b"data://"[..]);
+            probe.extend_from_slice(&after[..end]);
+            core::str::from_utf8(&probe)
+                .ok()
+                .and_then(parse_url)
+                .is_some()
+        };
+        if !ok {
+            return Err(Error::BadUrl);
+        }
+    }
+    let comma = rest.iter().position(|&b| b == b',').ok_or(Error::NoComma)?;
+    let mime_text = trim_ws(&rest[..comma]);
+    let mut body = percent_decode(&rest[comma + 1..]);
+    let mut mime_text = mime_text;
+    if let Some(head) = base64_flag(mime_text) {
+        body = forgiving_base64(&body).ok_or(Error::BadBase64)?;
+        mime_text = head;
+    }
+    let mime = parse_type(&encode_c0(mime_text));
+    Ok(DataUrl { mime, body })
+}
+
+/// The type without a trailing `;` + spaces + `base64`, when it has one.
+fn base64_flag(t: &[u8]) -> Option<&[u8]> {
+    let n = t.len().checked_sub(6)?;
+    if !t[n..].eq_ignore_ascii_case(b"base64") {
+        return None;
+    }
+    let mut head = &t[..n];
+    while let [r @ .., b' '] = head {
+        head = r;
+    }
+    let [head @ .., b';'] = head else { return None };
+    Some(head)
+}
+
+/// What the URL parser does to the type before the processor sees it: a C0
+/// control, DEL or a byte of a non-ASCII character is written `%XX`.
+fn encode_c0(t: &[u8]) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(t.len());
+    for &b in t {
+        if !(0x20..=0x7e).contains(&b) {
+            out.extend_from_slice(&[b'%', HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]]);
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn parse_type(t: &[u8]) -> Mime {
+    let default = || {
+        Mime::parse(DEFAULT_TYPE.as_bytes(), &Limits::default())
+            .expect("the default type is a valid type")
+    };
+    let limits = Limits::default();
+    if t.first() == Some(&b';') {
+        let mut v = Vec::from(&b"text/plain"[..]);
+        v.extend_from_slice(t);
+        return Mime::parse(&v, &limits).unwrap_or_else(|_| default());
+    }
+    Mime::parse(trim_ws(t), &limits).unwrap_or_else(|_| default())
+}
+
+/// ASCII white space (Infra): tab, line feed, form feed, carriage return, space.
+fn is_ws(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | 0x0c | b'\r' | b' ')
+}
+
+fn trim_ws(mut b: &[u8]) -> &[u8] {
+    while let [f, r @ ..] = b {
+        if is_ws(*f) {
+            b = r;
+        } else {
+            break;
+        }
+    }
+    while let [r @ .., l] = b {
+        if is_ws(*l) {
+            b = r;
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode (URL standard): `%` and two hex digits make a byte, any other
+/// byte stays, so a `%` with no two digits after it is itself.
+pub fn percent_decode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let b = input[i];
+        if b == b'%'
+            && let (Some(h), Some(l)) = (
+                input.get(i + 1).and_then(|&c| hex(c)),
+                input.get(i + 2).and_then(|&c| hex(c)),
+            )
+        {
+            out.push(h << 4 | l);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn sextet(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// The forgiving-base64 decode (Infra standard): ASCII white space is removed;
+/// a length that is a multiple of four loses one or two trailing `=`; a length
+/// of one more than a multiple of four, a `=` anywhere else, or a byte that is
+/// not in the alphabet fails; the bits left over after the last whole byte are
+/// dropped, whatever they are.
+pub fn forgiving_base64(input: &[u8]) -> Option<Vec<u8>> {
+    let mut data: Vec<u8> = input.iter().copied().filter(|&b| !is_ws(b)).collect();
+    if data.len().is_multiple_of(4) {
+        for _ in 0..2 {
+            if data.last() == Some(&b'=') {
+                data.pop();
+            }
+        }
+    }
+    if data.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len() / 4 * 3 + 2);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &b in &data {
+        acc = acc << 6 | u32::from(sextet(b)?);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
