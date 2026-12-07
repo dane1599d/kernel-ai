@@ -1856,6 +1856,10 @@ name = "kaimail"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaimbr"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaimedia"
 version = "0.1.0-dev"
 dependencies = [
@@ -1930,6 +1934,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaiplaylist"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaiprofile"
 version = "0.1.0-dev"
 
@@ -1953,6 +1961,10 @@ version = "0.1.0-dev"
 
 [[package]]
 name = "kaiwebm"
+version = "0.1.0-dev"
+
+[[package]]
+name = "kaiws"
 version = "0.1.0-dev"
 
 [[package]]

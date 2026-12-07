@@ -1,6 +1,15 @@
-//! HTTP/2 groundwork. This change is HPACK (RFC 7541): integers and strings,
-//! the static and dynamic tables, and the Huffman code, as a [`Decoder`] and an
-//! [`Encoder`]. Sans-IO: bytes in, fields out. The peer is the adversary: every
+//! HTTP/2 groundwork, sans-IO: bytes in, events and fields out.
+//!
+//! - HPACK (RFC 7541): integers and strings, the static and dynamic tables and
+//!   the Huffman code, as a [`Decoder`] and an [`Encoder`].
+//! - Frames (RFC 9113): [`frame`] parses and writes all ten types, with the
+//!   preface, padding and SETTINGS ranges; [`Connection`] is the state machine
+//!   over them (stream states, identifiers, concurrency, flow-control windows,
+//!   SETTINGS synchronisation, field blocks assembled from CONTINUATIONs under
+//!   a cap before any HPACK decoding). It moves no bytes, opens no sockets and
+//!   knows nothing of TLS or ALPN.
+//!
+//! The peer is the adversary. In HPACK every
 //! failure is a named [`Error`], never a panic, and a block that fails leaves
 //! the [`Decoder`] unusable (RFC 9113 4.3 makes it a connection error), so no
 //! half-updated table is ever read again.
@@ -23,22 +32,35 @@
 //! [`Encoder::set_max_table_size`] apply one. The encoder keeps at most
 //! [`ENCODER_TABLE_CAP`] whatever the peer allows.
 //!
-//! Not here: the frame layer, SETTINGS handling and sockets.
+//! The caller limits what this crate cannot: it queues no answers and counts
+//! nothing, so PING, SETTINGS and RST_STREAM floods (and rapid reset, the
+//! CVE-2023-44487 pattern of opening and cancelling streams in a loop) are
+//! the caller's to bound, with its write queue and a counter of peer resets.
+//!
+//! Not here: sockets, TLS, ALPN and anything that writes the answers.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+pub mod conn;
 mod decode;
 mod encode;
+mod fail;
+pub mod flow;
+pub mod frame;
 mod hcodes;
 pub mod huff;
+pub mod settings;
 mod stable;
 mod table;
 
+pub use conn::{Config, ConfigError, Connection, Event, Handling, Role, SendError, State};
 pub use decode::Decoder;
 pub use encode::{Encoder, Huffman, Indexing};
+pub use fail::{Code, Failure};
+pub use settings::Settings;
 
 /// The table size both ends start with (RFC 9113 4.3.1).
 pub const DEFAULT_TABLE_SIZE: usize = 4096;
