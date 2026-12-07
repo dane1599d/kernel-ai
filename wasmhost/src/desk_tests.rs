@@ -162,25 +162,85 @@ fn a_late_modifiers_message_never_changes_the_keys_already_in_the_ring() {
 }
 
 #[test]
-fn a_new_size_is_a_new_window_and_a_restart_forgets_them() {
+fn a_new_size_keeps_the_window_and_a_restart_forgets_them() {
     let mut d = Desk::new();
     assert!(d.frame(1, &frame("a", 100, 100, "x")).is_err());
     assert!(d.frame(1, &frame("a", 100, 100, "y")).is_ok());
+    // Another size is the same window on a pool of the new size: nothing ends
+    // its toplevel.
     let Err(bigger) = d.frame(1, &frame("a", 200, 100, "y")) else {
-        panic!("a new size reopens");
+        panic!("a new size needs a new pool");
     };
-    let mut client = Client::new(7, "notes-window");
-    client.take_events(8192);
-    // The reopen first ends the old window, then makes the new one.
-    assert!(
-        client
-            .handle(&mut Screen::new(1280, 800), &bigger.calls[0], true)
-            .is_err(),
-        "the old objects are not this client's"
-    );
+    assert_eq!(bigger.pool_bytes, 4096 + 2 * 200 * 100 * 4);
+    let is_end = |r: &Request<'_>| matches!(r, Request::ToplevelDestroy);
+    assert_eq!(position(&bigger.calls.concat(), is_end), None);
+    assert_eq!(d.windows(), [1]);
     d.reset();
     assert!(d.windows().is_empty());
     assert!(d.frame(1, &frame("a", 100, 100, "x")).is_err());
+}
+
+/// The desk maximizes the window: it is configured, comphost hears the size,
+/// and the same window shows at it, acknowledged, still maximized.
+#[test]
+fn a_configure_resizes_the_open_window_in_place() {
+    let mut screen = Screen::new(1280, 800);
+    let mut client = Client::new(7, "notes-window");
+    let mut d = Desk::new();
+    assert_eq!(d.told(&client.take_events(8192)), []);
+    let Err(open) = d.frame(1, &frame("Notes", 320, 200, "Go")) else {
+        panic!("a first frame opens a window");
+    };
+    let needs = serve(&mut client, &mut screen, &open.calls, true);
+    let [Need::MapPool { pool, .. }, Need::Show { window, .. }] = needs[..] else {
+        panic!("{needs:?}");
+    };
+    client.pool_mapped(pool);
+    client.take_events(8192);
+    // As `Desk::toggle_maximize` tells it.
+    client.apply(&[Effect::Configure {
+        window,
+        size: deskcore::geom::Size { w: 896, h: 700 },
+        maximized: true,
+        activated: true,
+    }]);
+    assert_eq!(
+        d.told(&client.take_events(8192)),
+        [Told::Resize {
+            window: 1,
+            width: 896,
+            height: 700
+        }]
+    );
+    let Err(grown) = d.frame(1, &frame("Notes", 896, 700, "Go")) else {
+        panic!("a new size needs a new pool");
+    };
+    let all = grown.calls.concat();
+    let acked = |r: &Request<'_>| matches!(r, Request::AckConfigure { .. });
+    let committed = |r: &Request<'_>| matches!(r, Request::Commit);
+    assert!(position(&all, acked).unwrap() < position(&all, committed).unwrap());
+    let needs = serve(&mut client, &mut screen, &grown.calls, true);
+    let [
+        Need::MapPool { pool, .. },
+        Need::Show {
+            window: same,
+            buffer,
+            ..
+        },
+    ] = needs[..]
+    else {
+        panic!("{needs:?}");
+    };
+    client.pool_mapped(pool);
+    assert_eq!((same, buffer.width, buffer.height), (window, 896, 700));
+    assert_eq!(screen.windows().len(), 1);
+    let content = screen.window(window).unwrap().content();
+    assert_eq!((content.w, content.h), (896, 700));
+    // The next picture goes to the other buffer, and is not acknowledged twice.
+    let Ok(show) = d.frame(1, &frame("Notes", 896, 700, "Go on")) else {
+        panic!("an open window takes new pictures");
+    };
+    assert_eq!(position(&show.calls.concat(), acked), None);
 }
 
 #[test]
@@ -308,7 +368,7 @@ fn position(calls: &[u8], is: impl Fn(&Request<'_>) -> bool) -> Option<usize> {
     None
 }
 
-const INTERFACES: [Interface; 2] = [Interface::Toplevel, Interface::A11y];
+const INTERFACES: [Interface; 3] = [Interface::Toplevel, Interface::A11y, Interface::Surface];
 
 /// A client told 1.25x opens its window with buffers 1.25 times as big,
 /// declares the scale before the first buffer, and `desktop` lays out the

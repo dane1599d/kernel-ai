@@ -573,6 +573,11 @@ impl Ui {
                 Told::Theme(name) => self.set_theme(&name),
                 Told::Look(text) => self.set_look(host, &text),
                 Told::Scale => {}
+                Told::Resize {
+                    window,
+                    width,
+                    height,
+                } => self.resize(host, window, width, height),
                 // The person closed it: comphost hides it, and the app, not
                 // told, keeps its window and its state, as if minimized,
                 // until a show puts it back.
@@ -620,25 +625,6 @@ impl Ui {
         }
         self.pump(host);
         Ok(())
-    }
-
-    /// Paints in the desktop's theme `name` from now on: every open window
-    /// again, whole, from its last frame. A theme `look` does not ship keeps
-    /// the one in use. Only the colours and the type it paints in: the layout's
-    /// type is the appearance's ([`Ui::set_look`], which `desktop` sends too).
-    fn set_theme(&mut self, name: &str) {
-        if name == self.theme {
-            return;
-        }
-        let Some(theme) = look::theme::shipped().into_iter().find(|t| t.name == name) else {
-            println!("comphost: the desktop's theme {name:?} is not one it knows");
-            return;
-        };
-        self.palette = theme.palette();
-        self.text.set_theme(&theme);
-        self.theme = String::from(name);
-        self.redraw_all();
-        println!("comphost: painting in the {name} theme");
     }
 
     /// A new `desktop`: every window opens again from its last frame.

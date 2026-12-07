@@ -21,6 +21,25 @@ pub(super) fn type_theme() -> Theme {
 }
 
 impl Ui {
+    /// Paints in the desktop's theme `name` from now on: every open window
+    /// again, whole, from its last frame. A theme `look` does not ship keeps
+    /// the one in use. Only the colours and the type it paints in: the layout's
+    /// type is the appearance's ([`Ui::set_look`], which `desktop` sends too).
+    pub(super) fn set_theme(&mut self, name: &str) {
+        if name == self.theme {
+            return;
+        }
+        let Some(theme) = look::theme::shipped().into_iter().find(|t| t.name == name) else {
+            println!("comphost: the desktop's theme {name:?} is not one it knows");
+            return;
+        };
+        self.palette = theme.palette();
+        self.text.set_theme(&theme);
+        self.theme = String::from(name);
+        self.redraw_all();
+        println!("comphost: painting in the {name} theme");
+    }
+
     /// Paints in the desktop's appearance `text` from now on and lays every open
     /// window out in its type: the theme with its colours over it, and its text
     /// size and legible type. Text that does not resolve, or the one in use,

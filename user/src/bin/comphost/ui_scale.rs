@@ -46,4 +46,24 @@ impl Ui {
         }
         self.later.extend(told);
     }
+
+    /// `desktop` configured the app's `window` (a maximize, a restore, an
+    /// edge drag, the pane opening beside it): its tree lays out at that size
+    /// and its picture follows, in a pool of the new size on the same window.
+    /// The app is woken only for what the new layout asks of it (a code
+    /// view's grid), which `pump` serves.
+    pub(super) fn resize<E: Env<Instance = LiveInstance>>(
+        &mut self,
+        host: &mut Host<E>,
+        window: u32,
+        width: u32,
+        height: u32,
+    ) {
+        let side = |px: u32| px.clamp(1, u32::from(wasmhost::desk::MAX_WINDOW_PX)) as u16;
+        let (w, h) = (side(width), side(height));
+        serve_shown(host, |core| {
+            core.ui_resize(window, w, h);
+            Ok(())
+        });
+    }
 }
