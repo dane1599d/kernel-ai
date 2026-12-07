@@ -73,7 +73,7 @@ impl Shell {
             line: request.to_string(),
             // Data, never consent (ADR 0010 §5): it reaches the model only.
             // With at most 3 memories the line shares a word with (M2).
-            state: self.state_for(request),
+            state: self.state_for(id, request),
             timeout_ms: SCRIPT_ROUND_MS,
             read: None,
             apps: crate::apps::wire(self.host.as_ref()),
@@ -297,7 +297,7 @@ impl Shell {
             .filter(|option| crate::abilities::backed(option))
             .collect();
         self.record(id, request, "", "asked the user to clarify");
-        self.clarifying = Some(request.to_string());
+        self.clarifying = Some((id, request.to_string()));
         self.clarified_by_model = true;
         let text = match options.is_empty() {
             true => question,
@@ -327,7 +327,7 @@ impl Shell {
             row.name
         ));
         self.record(id, request, "", "asked which: a placeholder argument");
-        self.clarifying = Some(request.to_string());
+        self.clarifying = Some((id, request.to_string()));
         Some(Reply::ok(crate::guard::which(arg, value)))
     }
 

@@ -4,7 +4,7 @@
 //! [`crate::unlog::prefixes`] matches, those written after the row too.
 
 use super::act::with_calls;
-use super::memory::{call, on_disk, remember, with_memory};
+use super::memory::{call, forget, on_disk, remember, with_memory};
 use super::*;
 use alloc::vec;
 
@@ -220,5 +220,54 @@ fn a_new_taken_inside_an_act_leaves_later_requests_joining() {
         "{:?}",
         host.unlogged.borrow()
     );
+    assert!(unmasked(&host).is_empty(), "{:?}", unmasked(&host));
+}
+
+/// The line a left clarifying question writes is under the request it
+/// asked about, so a forget masks it with that request's other lines; it
+/// does not quote the line that left it, whose words are under the request
+/// that line starts, and go with it.
+#[test]
+fn a_left_question_is_masked_with_its_request_and_never_quotes_the_next_line() {
+    let clarify = r#"{"name":"clarify","arguments":{"question":"Which one?"}}"#;
+    let sunny = r#"{"name":"say","arguments":{"text":"Sunny."}}"#;
+    let left = |host: &FakeHost, n: u64| {
+        let prefix = alloc::format!("request {n}: the question about ");
+        let audit = host.audit.borrow();
+        let line = audit.iter().find(|l| l.contains("was left"));
+        assert!(line.is_some_and(|l| l.starts_with(&prefix)), "{audit:?}");
+        line.cloned().unwrap_or_default()
+    };
+    // N's words: 2's State carries the memory, and its question is left.
+    let (host, mut shell) = with_memory(&alloc::format!("my bike is called {WORD}"));
+    host.calls.borrow_mut().extend(
+        [
+            clarify,
+            sunny,
+            r#"{"name":"memory_forget","arguments":{"id":1}}"#,
+        ]
+        .map(call),
+    );
+    assert!(shell.eval(&alloc::format!("where did I leave {WORD}")).ok);
+    assert!(shell.eval("what about the weather today please").ok);
+    assert!(left(&host, 2).contains(WORD));
+    assert!(!unmasked(&host).is_empty(), "readable before the forget");
+    assert!(shell.eval("forget memory 1").ok);
+    assert!(masked(&host, 2), "{:?}", host.unlogged.borrow());
+    assert!(unmasked(&host).is_empty(), "{:?}", unmasked(&host));
+    // M's words: a memory row typed as the line that leaves 1's question is
+    // only under 2, which its row masks, and the forget masks again.
+    let (host, mut shell) = with_calls(vec![call(clarify)]);
+    let text = alloc::format!("my bike is called {WORD}");
+    host.calls.borrow_mut().extend([remember(&text), forget(1)]);
+    assert!(shell.eval("tell me about cpus").ok);
+    assert!(shell.eval(&alloc::format!("remember that {text}")).ok);
+    assert!(on_disk(&host).contains(WORD));
+    assert!(!left(&host, 1).contains(WORD));
+    assert!(masked_to_come(&host, 2), "{:?}", host.unlogged.borrow());
+    assert!(!masked(&host, 1), "{:?}", host.unlogged.borrow());
+    assert!(unmasked(&host).is_empty(), "{:?}", unmasked(&host));
+    assert!(shell.eval("forget memory 1").ok);
+    assert!(!on_disk(&host).contains(WORD));
     assert!(unmasked(&host).is_empty(), "{:?}", unmasked(&host));
 }

@@ -207,7 +207,7 @@ fn an_agents_memory_never_reaches_the_persons_prompt() {
         &remember("round robin is what notes-agent wants"),
     );
     assert!(wire.contains("Kai will remember that"), "{wire}");
-    let state = shell.state_for("switch to round robin");
+    let state = shell.state_for(1, "switch to round robin");
     assert!(state.contains("I prefer round robin"), "{state}");
     assert!(!state.contains("notes-agent wants"), "{state}");
 }

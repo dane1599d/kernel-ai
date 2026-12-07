@@ -53,7 +53,7 @@ impl Shell {
             }
             Err(Unresolved::Clarify(question)) => {
                 self.record(id, request, &call.text(), "asked the user to clarify");
-                self.clarifying = Some(request.to_string());
+                self.clarifying = Some((id, request.to_string()));
                 Err(outcome(Tier::Run, Why::Read, Reply::ok(question)))
             }
             Err(Unresolved::Say(text)) => {
