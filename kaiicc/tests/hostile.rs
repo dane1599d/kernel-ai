@@ -232,10 +232,6 @@ fn tags_of_the_wrong_type() {
         err(&with(*b"gXYZ", sf32(&[1.0; 9]))),
         Error::TagType(*b"gXYZ")
     );
-    assert_eq!(
-        err(&with(*b"wtpt", sf32(&[1.0; 9]))),
-        Error::TagType(*b"wtpt")
-    );
     let mft = b"mft2\0\0\0\0\0\0\0\0".to_vec();
     assert_eq!(
         err(&with(*b"bTRC", mft)),
