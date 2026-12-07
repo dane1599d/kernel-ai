@@ -299,6 +299,7 @@ fn main() -> i32 {
                 &mut caller,
                 &mut cold,
                 &mut stale,
+                !save_script && warm_lang == Lang::Rhai,
             ),
             came => came,
         };

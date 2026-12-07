@@ -48,9 +48,11 @@ pub(super) fn set_up(backends: &mut Backends, granted: u64, test: Option<u64>) {
     match carved {
         0 => println!("agent: no slot of their own for agents' asks; they share the script slot"),
         _ => println!(
-            "agent: a slot of their own for agents' asks ({} MiB of the pool's {})",
+            "agent: a slot of their own for agents' asks ({} MiB of the pool's {}; \
+             {} MiB of room for answers that give way)",
             carved >> 20,
-            pool >> 20
+            pool >> 20,
+            (pool - carved) >> 20
         ),
     }
     let spills = local.set_pool(bytes);
