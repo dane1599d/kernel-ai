@@ -68,11 +68,17 @@ fn a_big_profile_costs_what_the_tags_cost() {
 }
 
 #[test]
-fn a_long_curve_is_read_in_256_steps() {
+fn a_long_curve_costs_no_more_than_a_short_one() {
+    // The lookup is 256 reads however many entries the table has, so the
+    // 65,536-entry one asks for exactly what a 2-entry one does.
     let tab: Vec<u16> = (0..65536u32).map(|i| (i % 65536) as u16).collect();
-    let p = rgb_profile(&SRGB, &curv_table(&tab));
-    let (_, asked) = counted(|| Profile::parse(&p, &limits()).unwrap().to_srgb().unwrap());
-    assert!(asked < 16 << 10, "{asked}");
+    let long = rgb_profile(&SRGB, &curv_table(&tab));
+    let short = rgb_profile(&SRGB, &curv_table(&[0, 65535]));
+    let build_one = |p: &[u8]| Profile::parse(p, &limits()).unwrap().to_srgb().unwrap();
+    let (_, a_long) = counted(|| build_one(&long));
+    let (_, a_short) = counted(|| build_one(&short));
+    assert_eq!(a_long, a_short);
+    assert!(a_long < 16 << 10, "{a_long}");
 }
 
 #[test]

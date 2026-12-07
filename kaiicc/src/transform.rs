@@ -18,6 +18,10 @@ const SRGB_D50: M3 = [
 /// A determinant under this is a plane: s15Fixed16 rounding alone moves a
 /// singular matrix's by some 1e-5, and real colorants are above 0.01.
 const MIN_DET: f64 = 1e-3;
+// The transform multiplies by the colorants and never inverts them, so a
+// plane (or imaginary primaries, or a colorant with no luminance) is safe to
+// compute with; `Singular` refuses a profile that could not be right, and is not
+// needed for safety.
 
 fn det(m: &M3) -> f64 {
     m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
@@ -182,9 +186,6 @@ impl Profile<'_> {
             if v.iter().any(|&p| abs(p) > 2.0) {
                 return Err(Error::Matrix(MatrixFault::Range));
             }
-            if v[1] <= 0.0 {
-                return Err(Error::Matrix(MatrixFault::NoGamut));
-            }
             for i in 0..3 {
                 s[i][j] = v[i];
             }
@@ -220,6 +221,8 @@ impl Profile<'_> {
         let lab = match self.header.pcs {
             Space::Xyz => false,
             Space::Lab => true,
+            // Defensive: `parse` lets only XYZ and Lab through for any class
+            // that reaches here.
             p => return Err(Error::Unsupported(Unsupported::Pcs(p))),
         };
         let c = self.curve(k)?;

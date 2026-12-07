@@ -25,7 +25,11 @@
 //! the matrix, the table) is done once, when the transform is built, with a
 //! small `ln` and `exp` of its own since `core` has none. Rendering intent is
 //! relative colorimetric: the profile's white point and `chad` are read but not
-//! applied, and out-of-gamut colours are clipped.
+//! applied, and out-of-gamut colours are clipped. The colorants are taken as
+//! the PCS has them (D50): a v2 profile whose colorants are not adapted to D50
+//! gets a colour cast, as it does in lcms and skcms. A malformed `wtpt` or
+//! `chad` does not stop a profile from being read; `Profile::white_point` and
+//! `Profile::chad` report it.
 //!
 //! What is refused, by name:
 //! - `Unsupported(Cmyk)`, `Unsupported(Space(..))` for any other colour space,
@@ -37,8 +41,8 @@
 //!   cannot read.
 //! - A file that lies: `NotIcc`, `Truncated`, `Size`, `Version`, `Header`,
 //!   `TagRange`, `TagOverlap`, `TagDuplicate`, `TagShort`, `TagType`,
-//!   `Divide` (a `para` that divides by zero), `Matrix` (colorants that cannot
-//!   be inverted, have no luminance or are out of range), `Missing`, and the
+//!   `Divide` (a `para` that divides by zero), `Matrix` (colorants in a plane,
+//!   or a component outside -2 to 2), `Missing`, and the
 //!   ceilings (`TooBig`).
 //!
 //! The declared size bounds the profile: bytes after it are ignored, and a tag
@@ -114,10 +118,9 @@ pub enum Unsupported {
 /// Why a set of colorants cannot make a transform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatrixFault {
-    /// The three colorants lie in a plane: the matrix cannot be inverted.
+    /// The three colorants lie in a plane. Not needed for safety (the colorants
+    /// are multiplied by, never inverted); such a profile cannot be right.
     Singular,
-    /// A colorant has no luminance (Y of zero or less).
-    NoGamut,
     /// A colorant component is outside -2 to 2.
     Range,
 }

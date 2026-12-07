@@ -31,9 +31,9 @@ fn header_and_extras() {
     assert_eq!(h.class, Class::Display);
     assert_eq!((h.space, h.pcs), (Space::Rgb, Space::Xyz));
     assert_eq!(h.size as usize, bytes.len());
-    let w = p.white_point().unwrap();
+    let w = p.white_point().unwrap().unwrap();
     assert_eq!((w.x, w.y, w.z), (s15(0.9642), s15(1.0), s15(0.8249)));
-    let c = p.chad().unwrap();
+    let c = p.chad().unwrap().unwrap();
     assert_eq!(c[0], s15(1.0478));
     assert_eq!(c[8], s15(0.7518));
     assert_eq!(p.tags().count(), 8);
@@ -41,7 +41,7 @@ fn header_and_extras() {
     // A profile without them has none.
     let bare = build(&Hdr::default(), &rgb_tags(&SRGB, &srgb_trc())[2..]);
     let p = Profile::parse(&bare, &limits()).unwrap();
-    assert!(p.white_point().is_none() && p.chad().is_none());
+    assert_eq!((p.white_point(), p.chad()), (Ok(None), Ok(None)));
 }
 
 #[test]

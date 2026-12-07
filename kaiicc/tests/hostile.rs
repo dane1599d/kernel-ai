@@ -133,6 +133,8 @@ fn the_tag_count() {
 #[test]
 fn tags_outside_the_profile() {
     let h = Hdr::default();
+    // `parse` adds with `checked_add` in usize; on 64-bit the sum case is
+    // simply past the size, and the overflow branch is for 32-bit targets.
     let end = table_end(1) as u32;
     let body = vec![0u8; 64];
     let cases: [(u32, u32); 9] = [
@@ -141,7 +143,7 @@ fn tags_outside_the_profile() {
         (end + 100, 4),      // starts past
         (end, u32::MAX),     // a huge size
         (u32::MAX, 4),       // a huge offset
-        (0xffff_fff0, 0x20), // the sum wraps a u32
+        (0xffff_fff0, 0x20), // the sum is past u32::MAX (it wraps in u32 arithmetic)
         (0, 16),             // inside the header
         (131, 4),            // inside the table
         (end - 1, 4),        // one byte short of the data
@@ -206,9 +208,6 @@ fn tags_too_short_for_their_type() {
         (*b"gXYZ", b"XYZ ".to_vec()),
         (*b"bXYZ", vec![1, 2]),
         (*b"bXYZ", vec![]),
-        (*b"wtpt", x19),
-        (*b"chad", sf32(&[1.0; 9])[..43].to_vec()),
-        (*b"chad", b"sf".to_vec()),
         (*b"rTRC", vec![]),
         (*b"rTRC", b"curv\0\0\0".to_vec()),
         (*b"gTRC", b"curv\0\0\0\0".to_vec()),
@@ -236,10 +235,6 @@ fn tags_of_the_wrong_type() {
     assert_eq!(
         err(&with(*b"wtpt", sf32(&[1.0; 9]))),
         Error::TagType(*b"wtpt")
-    );
-    assert_eq!(
-        err(&with(*b"chad", xyz(1.0, 1.0, 1.0))),
-        Error::TagType(*b"chad")
     );
     let mft = b"mft2\0\0\0\0\0\0\0\0".to_vec();
     assert_eq!(
@@ -340,10 +335,8 @@ fn para_extremes_make_a_whole_transform() {
 fn colorants_that_cannot_make_a_matrix() {
     let z = [0.0; 3];
     let r = SRGB[0];
-    let cases: [(Cols, MatrixFault); 8] = [
-        ([z, z, z], MatrixFault::NoGamut),
-        ([r, [0.1, -0.5, 0.1], SRGB[2]], MatrixFault::NoGamut),
-        ([r, [0.1, 0.0, 0.1], SRGB[2]], MatrixFault::NoGamut),
+    let cases: [(Cols, MatrixFault); 6] = [
+        ([z, z, z], MatrixFault::Singular),
         ([r, r, r], MatrixFault::Singular),
         (
             [r, [r[0] * 2.0, r[1] * 2.0, r[2] * 2.0], SRGB[2]],
@@ -455,7 +448,7 @@ fn tags_that_are_missing() {
         ..Hdr::default()
     };
     assert_eq!(err(&build(&gray, &[])), Error::Missing(*b"kTRC"));
-    // A gray profile with a PCS that is neither.
+    // A gray device link: refused by class before its PCS is looked at.
     let odd = Hdr {
         space: *b"GRAY",
         class: *b"link",
@@ -496,4 +489,67 @@ fn damage_to_every_byte() {
             }
         }
     }
+}
+
+#[test]
+fn imaginary_primaries_are_safe_to_use() {
+    // The matrix is multiplied by, never inverted: a colorant with no or
+    // negative luminance, or outside the gamut of real light, still gives a
+    // finite, clipped answer.
+    let z = [0.0; 3];
+    for c in [
+        [SRGB[0], [0.1, -0.5, 0.1], SRGB[2]],
+        [SRGB[0], [0.1, 0.0, 0.1], SRGB[2]],
+        [SRGB[0], SRGB[1], [-1.5, -1.5, 1.9]],
+        [z, SRGB[1], SRGB[2]],
+    ] {
+        let t = run(&rgb_profile(&c, &srgb_trc()), &limits());
+        let Ok(t) = t else {
+            // A plane is the one thing refused.
+            assert_eq!(c[0], z);
+            continue;
+        };
+        let mut px: Vec<u8> = (0..=255u8)
+            .flat_map(|v| [v, 255 - v, v ^ 0x55, 7])
+            .collect();
+        t.apply(&mut px).unwrap();
+    }
+}
+
+#[test]
+fn a_bad_wtpt_or_chad_is_reported_not_fatal() {
+    let mut x19 = xyz(0.1, 0.2, 0.3);
+    x19.pop();
+    let cases: Vec<([u8; 4], Vec<u8>, bool)> = vec![
+        (*b"wtpt", x19, true),
+        (*b"wtpt", sf32(&[1.0; 9]), false),
+        (*b"chad", sf32(&[1.0; 9])[..43].to_vec(), true),
+        (*b"chad", b"sf".to_vec(), true),
+        (*b"chad", xyz(1.0, 1.0, 1.0), false),
+    ];
+    for (tag, data, short) in cases {
+        let p = with(tag, data);
+        // The profile is read and transforms as it should.
+        let t = run(&p, &limits()).unwrap();
+        assert!(near(t.pixel([30, 60, 90]), [30, 60, 90], 1));
+        let prof = Profile::parse(&p, &limits()).unwrap();
+        let e = if tag == *b"wtpt" {
+            prof.white_point().unwrap_err()
+        } else {
+            prof.chad().unwrap_err()
+        };
+        assert_eq!(
+            e,
+            if short {
+                Error::TagShort(tag)
+            } else {
+                Error::TagType(tag)
+            }
+        );
+    }
+    // Absent is not an error.
+    let tags = rgb_tags(&SRGB, &srgb_trc())[2..].to_vec();
+    let p = build(&Hdr::default(), &tags);
+    let prof = Profile::parse(&p, &limits()).unwrap();
+    assert_eq!((prof.white_point(), prof.chad()), (Ok(None), Ok(None)));
 }

@@ -80,8 +80,6 @@ pub struct Profile<'a> {
     pub(crate) bytes: &'a [u8],
     pub(crate) header: Header,
     tags: Vec<Entry>,
-    white: Option<Xyz>,
-    chad: Option<[i32; 9]>,
     pub(crate) limits: Limits,
 }
 
@@ -128,8 +126,7 @@ fn read_chad(s: Sig, d: &[u8]) -> Result<[i32; 9], Error> {
 }
 
 impl<'a> Profile<'a> {
-    /// Checks the header and the tag table of `bytes`. Reads `wtpt` and `chad`
-    /// when there. Allocates one small entry per tag, at most `max_tags`.
+    /// Checks the header and the tag table of `bytes`. Allocates one small entry per tag, at most `max_tags`.
     pub fn parse(bytes: &'a [u8], limits: &Limits) -> Result<Self, Error> {
         if bytes.len() > limits.max_input {
             return Err(Error::TooBig(Ceiling::Input));
@@ -227,20 +224,12 @@ impl<'a> Profile<'a> {
         }
         drop(spans);
 
-        let mut p = Profile {
+        let p = Profile {
             bytes,
             header,
             tags,
-            white: None,
-            chad: None,
             limits: *limits,
         };
-        if let Some(d) = p.tag(*b"wtpt") {
-            p.white = Some(read_xyz(*b"wtpt", d)?);
-        }
-        if let Some(d) = p.tag(*b"chad") {
-            p.chad = Some(read_chad(*b"chad", d)?);
-        }
         Ok(p)
     }
 
@@ -259,15 +248,24 @@ impl<'a> Profile<'a> {
         Some(&self.bytes[e.offset..e.offset + e.size])
     }
 
-    /// The media white point (`wtpt`), as stored.
-    pub fn white_point(&self) -> Option<Xyz> {
-        self.white
+    /// The media white point (`wtpt`), as stored: `Ok(None)` when there is
+    /// none, an error when it is there and malformed. The transform does not
+    /// use it, so a bad one never stops a profile from being read.
+    pub fn white_point(&self) -> Result<Option<Xyz>, Error> {
+        match self.tag(*b"wtpt") {
+            Some(d) => read_xyz(*b"wtpt", d).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// The chromatic adaptation matrix (`chad`), row by row, s15Fixed16 as
-    /// stored. Read, not applied: the colorants are already in the PCS.
-    pub fn chad(&self) -> Option<[i32; 9]> {
-        self.chad
+    /// stored, with the same `Ok(None)` and error as `white_point`. Read, not
+    /// applied: the colorants are already in the PCS.
+    pub fn chad(&self) -> Result<Option<[i32; 9]>, Error> {
+        match self.tag(*b"chad") {
+            Some(d) => read_chad(*b"chad", d).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// A colorant tag (`rXYZ` and the like).
