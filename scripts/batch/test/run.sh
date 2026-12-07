@@ -39,7 +39,7 @@ mkpr() {  # n branch base files...
 }
 
 setup() {
-  rm -rf "$T/origin.git" "$T/work" "$T/prs" "$T/state" "$T"/kill-* "$T/fluency-dispatches" "$T/list-fails" "$T/others" "$T/others-fail" "$T/fail-with" "$T/compile.log" "$T"/on-ci-wait-* "$T/ci-waits" "$T/on-fluency-wait" "$T/ready-hook" "$T/fluency-hook" "$T/on-ready" "$T/moved-head" "$T/edit-fails" "$T/jobs-empty" "$T/stop-on-sleep" "$T/ffpid"
+  rm -rf "$T/origin.git" "$T/work" "$T/prs" "$T/state" "$T"/kill-* "$T/fluency-dispatches" "$T/list-fails" "$T/others" "$T/others-fail" "$T/fail-with" "$T/compile.log" "$T"/on-ci-wait-* "$T/ci-waits" "$T/on-fluency-wait" "$T/ready-hook" "$T/fluency-hook" "$T/on-ready" "$T/moved-head" "$T/edit-fails" "$T/jobs-empty" "$T/ci-runs" "$T/ci-after-reopen" "$T/others-after-reopen" "$T/state-at-reopen" "$T/stop-on-sleep" "$T/ffpid"
   git init -q --bare "$T/origin.git"
   git -C "$T/origin.git" symbolic-ref HEAD refs/heads/main
   git clone -q "$T/origin.git" "$T/work" 2>/dev/null
@@ -786,6 +786,7 @@ CI_RESULT=neutral auto_wait "twice in a row"
 rm -f "$T/stop-on-sleep"
 check "second time in a row: unlabelled"      'grep -q "#1 failed alone: no failure could be read from the run, twice in a row" "$L" && [ ! -s "$T/prs/1/labels" ] && grep -q "pr comment 1 .*twice in a row" "$T/gh.log"'
 
+. "$HERE/startup.sh"
 . "$HERE/unlabel.sh"
 
 echo "branches left: $(branches)"

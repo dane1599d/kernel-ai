@@ -12,6 +12,10 @@
 # compile; two heads on a line are two PRs that clash only together). At the
 # Nth wait for a batch's CI, $T/on-ci-wait-N runs once (a lane acting while CI
 # runs); at the next wait for a fluency run, $T/on-fluency-wait runs once.
+# $T/ci-runs, when it exists, is the ci.yml run listing (`id status conclusion`
+# lines, newest first); `gh pr reopen` swaps in $T/ci-after-reopen and
+# $T/others-after-reopen for $T/ci-runs and $T/others, and keeps the resume
+# state it found in $T/state-at-reopen.
 # $T/prs/<n>/lagging-head is what headRefOid answers while GitHub lags a push;
 # $T/edit-fails fails `gh pr edit`; $T/jobs-empty makes a run's job listing empty.
 T=${STUB_T:?}
@@ -74,13 +78,17 @@ case "$1 $2" in
         for d in "$T"/prs/*; do n=$(basename "$d"); [ "$(st $n)" = OPEN ] && { pr $n base; pr $n branch; }; done; true;;
     esac;;
   "pr edit") [ -f "$T/edit-fails" ] && exit 1; case "$a" in *"--remove-label batch-ready"*) : > "$T/prs/$3/labels";; esac;;
+  "pr reopen")
+    cp "$T/state/current-batch" "$T/state-at-reopen" 2>/dev/null
+    [ -f "$T/ci-after-reopen" ] && mv "$T/ci-after-reopen" "$T/ci-runs"
+    [ -f "$T/others-after-reopen" ] && mv "$T/others-after-reopen" "$T/others"; :;;
   "pr ready"|"pr close"|"pr comment"|"run cancel"|"run rerun") :;;
   "run list")
     case "$a" in
       *ci.yml*)
         n=$(( $(cat "$T/ci-waits" 2>/dev/null || echo 0) + 1 )); echo $n > "$T/ci-waits"
         [ -f "$T/on-ci-wait-$n" ] && bash "$T/on-ci-wait-$n"
-        echo "123 completed";;
+        if [ -f "$T/ci-runs" ]; then cat "$T/ci-runs"; else echo "123 completed success"; fi;;
       *fluency-model*)
         # Moved aside first: a hook may leave one for the next fluency wait.
         [ -f "$T/on-fluency-wait" ] && { mv "$T/on-fluency-wait" "$T/fluency-hook"; bash "$T/fluency-hook"; }
