@@ -41,21 +41,20 @@ pub(crate) fn scope(
     listed: impl Fn(&str) -> Result<(), String>,
 ) -> Result<goalcore::Scope, String> {
     // A folder's path is where the goal works, not what it does: its words
-    // ("notes/q3") name no action.
-    let words: Vec<&str> = line
-        .split_whitespace()
-        .filter(|w| !w.contains('/'))
-        .collect();
-    let words = words.join(" ");
-    let plain_words = plain(&words);
+    // ("notes/q3") name no action: `outside_names` drops it.
     let mut rows: Vec<String> = Vec::new();
     for row in agentabi::ROWS.iter().filter(|row| considered(row)) {
         // Named by a whole cue ("go" is not in "good"); negated as consent
         // reads the line ("never move").
+        // A joined name ("do-not-delete") is the name's words, not the
+        // row's: its cue names no row and its "not" negates none, as consent
+        // reads it (bug-hunt-6 H6-3).
+        let row_words = outside_names(line, row);
+        let plain_words = plain(&row_words);
         let Some(cue) = row.cues.iter().find(|cue| names(&plain_words, cue)) else {
             continue;
         };
-        let negated = agentabi::consent::named_in(&words, row) == Some(true);
+        let negated = agentabi::consent::named_in(&row_words, row) == Some(true);
         if negated {
             return Err(format!(
                 "\"{cue}\" is said not to happen; say only what the goal does"
@@ -68,6 +67,11 @@ pub(crate) fn scope(
             ));
         }
         rows.push(row.name.to_string());
+    }
+    if let Some(path) = crate::goalkeep::kept_off(line, starts_order) {
+        return Err(format!(
+            "\"{path}\" is said not to be touched; name only the folders the goal works in"
+        ));
     }
     let folders = folders(line)?;
     for folder in &folders {
@@ -91,8 +95,34 @@ pub(crate) fn scope(
 
 /// Whether a word naming `row` counts at all: not a goal row, and not one of
 /// the shell's pure helpers.
+/// Whether `word` is a row's one-word cue, so after "and" it starts another
+/// order ("... and trash the drafts").
+pub(crate) fn starts_order(word: &str) -> bool {
+    agentabi::ROWS
+        .iter()
+        .filter(|row| ordered(row))
+        .flat_map(|row| row.cues.iter())
+        .any(|cue| !cue.contains(' ') && plain(cue).trim() == word)
+}
+
+/// Whether `row`'s cues start an order when goalkeep splits a line into its
+/// clauses: never a goal row, nor an agent row (F5: "tokens" and "quota" are a
+/// goal's words too, and a goal's ceiling never holds an agent's quota), nor a
+/// shell-owned read. The memory rows' cues do ("and remember never to touch
+/// it" is an order of its own), though a goal's scope never holds them.
+fn ordered(row: &Action) -> bool {
+    !row.name.starts_with("goal_")
+        && !row.name.starts_with("agent_")
+        && !(row.owner == Owner::Shell && row.facts.read_only)
+}
+
+/// Whether a goal's scope looks at `row` at all: a row whose cues start an
+/// order ([`ordered`]), but not a memory row: a goal never holds a memory
+/// (`agentid::goalgrant::MEMORY_ROWS`), so "remember" or "don't forget" in a
+/// goal's line is how it is said, not a row it asks for, and neither adds a
+/// memory row nor refuses the goal.
 fn considered(row: &Action) -> bool {
-    !row.name.starts_with("goal_") && !(row.owner == Owner::Shell && row.facts.read_only)
+    ordered(row) && !row.name.starts_with("memory_")
 }
 
 /// Whether a goal's ceiling may hold `row`: not a shell-owned change (a
@@ -132,6 +162,92 @@ fn plain(text: &str) -> String {
         out.push(' ');
     }
     out
+}
+
+/// Parts of a joined word that only negate ("do-not", "don't", "never-ever"
+/// as [`plain`] splits them): such a word is no name, so it stays.
+const NEGATING_PARTS: &[&str] = &[
+    "do", "does", "did", "don", "doesn", "didn", "t", "nt", "not", "never", "ever", "no", "dont",
+    "cannot", "can", "won", "wo", "shouldn", "mustn",
+];
+
+/// Words before a joined word that make it a name, not a verb: "my
+/// do-not-delete folder". So does any possessive ("Bob's").
+const NAME_LEADS: &[&str] = &[
+    "my", "the", "a", "an", "this", "that", "these", "those", "our", "your", "his", "her", "their",
+    "its",
+];
+
+/// `words` without the names joined by `-`, `.` or `_` that hold a word none
+/// of `row`'s cues has: "do-not-delete" goes for `fs_trash`, "re-sort" or a
+/// cue's own "round-robin" stays, and so does a word made only of negation
+/// ("do-not move anything" still says not to; #1467's round 20).
+///
+/// A word of negation and the row's own cues stays too, unless a determiner
+/// before it makes it a name: "dont-delete the finals" says not to, "my
+/// do-not-delete folder" is a folder. A word that goes leaves its punctuation,
+/// so "todo.txt," still ends its clause (#1467's round 21). A folder's path
+/// ("notes/q3") goes the same way, and is no determiner: "my notes/q3,
+/// dont-delete the finals" still says not to (#1556's review). A word that
+/// ends its clause leads nothing: "keep this: dont-delete the finals" says not
+/// to (#1577's review).
+///
+/// A determiner makes a joined word a name also where it describes: "trash
+/// all but the do-not-delete ones" reads "do-not-delete" as the files' name,
+/// so its "not" negates nothing and the goal holds `fs_trash`, which its card
+/// shows before it starts.
+fn outside_names(words: &str, row: &Action) -> String {
+    let own = |part: &str| {
+        part == "re"
+            || row.cues.iter().any(|cue| {
+                plain(cue)
+                    .split(' ')
+                    .any(|w| !w.is_empty() && part.starts_with(w))
+            })
+    };
+    let negating = |part: &str| NEGATING_PARTS.contains(&part);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut before = String::new();
+    for raw in words.split_whitespace() {
+        // A path goes whole, leaving only the clause or sentence mark after it.
+        if raw.contains('/') {
+            let ends = raw.trim_end_matches(|c: char| ",;:!?.)\"'".contains(c));
+            let mark = &raw[ends.len()..];
+            before = match mark.is_empty() {
+                true => raw.to_ascii_lowercase(),
+                false => String::new(),
+            };
+            if !mark.is_empty() {
+                kept.push(mark);
+            }
+            continue;
+        }
+        let word = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let plain = plain(word);
+        let parts: Vec<&str> = plain.split(' ').filter(|p| !p.is_empty()).collect();
+        let named = NAME_LEADS.contains(&before.as_str())
+            || before.ends_with("'s")
+            || before.ends_with("\u{2019}s");
+        let stays = !word.contains(['-', '.', '_'])
+            || parts.iter().all(|p| own(p))
+            || parts.iter().all(|p| negating(p))
+            || (!named
+                && parts.iter().any(|p| negating(p))
+                && parts.iter().all(|p| negating(p) || own(p)));
+        // A clause mark after the word ends what it could lead.
+        before = match raw.ends_with(|c: char| ",;:!?.".contains(c)) {
+            true => String::new(),
+            false => word.to_ascii_lowercase(),
+        };
+        if stays {
+            kept.push(raw);
+            continue;
+        }
+        let at = raw.find(word).unwrap_or(0);
+        let (lead, trail) = (&raw[..at], &raw[at + word.len()..]);
+        kept.extend([lead, trail].into_iter().filter(|p| !p.is_empty()));
+    }
+    kept.join(" ")
 }
 
 /// Whether cue `cue` is words of `words` ([`plain`]'s form), whole, or with a

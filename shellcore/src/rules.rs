@@ -8,7 +8,10 @@
 //!
 //! Since P2 they are kept in `/system/state/rules` as `kai-grants 1` rule lines
 //! (ADR 0001 D8), until `powerbox` owns `/system/grants`. The file is read as
-//! hostile and refused whole on any bad line. A rule read back is a record with
+//! hostile: a record for an action this shell does not have is set aside on its
+//! own, and any other bad line refuses the whole file, which the shell then
+//! keeps under its own name (`rules.refused`, then `rules.refused.2` ...) and
+//! starts with none. A rule read back is a record with
 //! no grant node: only the trusted path makes one, on the keystroke. So until
 //! "Always allow" is chosen again, it waives no ask whose owner checks the rule
 //! itself (the stops), and the shell's own asks only.
@@ -71,6 +74,17 @@ impl Rule {
     }
 }
 
+/// Whether `target` reads back as a `kai-grants 1` rule's target: one value of
+/// ASCII graphic bytes with no `=`, not `-` (which reads back as none), and
+/// short enough for its line. A rule on any other target could never be
+/// saved, and while it was held no rules save would land (#9, #15).
+pub fn keepable_target(target: &str) -> bool {
+    !target.is_empty()
+        && target != "-"
+        && target.len() <= kaigrants::MAX_LINE / 2
+        && target.bytes().all(|b| b.is_ascii_graphic() && b != b'=')
+}
+
 /// What a menu may offer for one ask: the action's rule, the target's, or both.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
@@ -108,15 +122,25 @@ impl Rules {
     /// Writes the rule an "Always allow" answer chose: for the whole action, or
     /// (`for_target`) for the offer's target only, made by menu `prompt` at
     /// `made_ns`. The same rule twice is one rule; chosen again, a rule read back
-    /// from disk takes the new node.
+    /// from disk takes the new node. With the rule's id, the new node when it was
+    /// not kept, which the caller revokes: a rule chosen again that has its node.
     pub fn add(
         &mut self,
         offer: &Offer,
         for_target: bool,
         grant: Option<u32>,
         (prompt, made_ns): (u64, u64),
-    ) -> Result<u64, &'static str> {
+    ) -> Result<(u64, Option<u32>), &'static str> {
+        // Only an OS row's rule is written, so every rule written reads back
+        // (`restore` keeps only those).
+        if agentabi::find(&agentabi::ROWS, offer.action).is_none_or(|row| row.name != offer.action)
+        {
+            return Err("a rule is kept only for an OS row");
+        }
         let target = match (for_target, &offer.target, offer.kind) {
+            (true, Some(target), _) if !keepable_target(target) => {
+                return Err("a rule cannot be kept for that target");
+            }
             (true, Some(target), _) => Some(target.clone()),
             (false, _, true) => None,
             _ => return Err("that rule was not offered"),
@@ -128,8 +152,9 @@ impl Rules {
         {
             if rule.restored {
                 (rule.grant, rule.restored) = (grant, false);
+                return Ok((rule.id, None));
             }
-            return Ok(rule.id);
+            return Ok((rule.id, grant.filter(|g| rule.grant != Some(*g))));
         }
         if self.list.len() >= MAX_RULES {
             return Err("there are too many rules; remove one with rules_remove");
@@ -144,7 +169,7 @@ impl Rules {
             made_ns,
             restored: false,
         });
-        Ok(self.next)
+        Ok((self.next, None))
     }
 
     /// The rules as `/system/state/rules` keeps them.
@@ -162,9 +187,11 @@ impl Rules {
     }
 
     /// The rules a `/system/state/rules` text holds, refused whole if any line is
-    /// out of shape, names an action the registry does not have, or is a grant:
-    /// grants are never reloaded from the shell's own files.
-    pub fn restore(text: &str) -> Result<Self, String> {
+    /// out of shape or is a grant: grants are never reloaded from the shell's
+    /// own files. A rule naming an action the registry does not have (an app's
+    /// row, its app gone or not yet loaded) is set aside alone, and named in
+    /// the second value, so one such rule never costs the rest (#10).
+    pub fn restore(text: &str) -> Result<(Self, Vec<String>), String> {
         let read = kaigrants::parse(text).map_err(|e| format!("line {}: {}", e.line, e.why))?;
         if !read.grants.is_empty() {
             return Err(String::from(
@@ -175,13 +202,18 @@ impl Rules {
             return Err(String::from("it holds too many rules"));
         }
         let mut rules = Self::default();
+        let mut set_aside = Vec::new();
         for rule in read.rules {
-            let action = agentabi::ROWS
+            // Its number stays used, so a new rule never takes it.
+            rules.next = rules.next.max(u64::from(rule.id));
+            let Some(action) = agentabi::ROWS
                 .iter()
                 .find(|row| row.name == rule.action)
                 .map(|row| row.name)
-                .ok_or_else(|| format!("rule {} names no action: {}", rule.id, rule.action))?;
-            rules.next = rules.next.max(u64::from(rule.id));
+            else {
+                set_aside.push(format!("rule {} names no action: {}", rule.id, rule.action));
+                continue;
+            };
             rules.list.push(Rule {
                 id: u64::from(rule.id),
                 action,
@@ -192,7 +224,7 @@ impl Rules {
                 restored: true,
             });
         }
-        Ok(rules)
+        Ok((rules, set_aside))
     }
 
     /// The rule that waives `offer`'s ask, if there is one: one for its target, or
@@ -256,16 +288,16 @@ mod tests {
         let mut rules = Rules::default();
         let build = offer(Some("build-3"), true);
         assert_eq!(rules.covering(&build), None);
-        assert_eq!(rules.add(&build, true, None, (0, 0)), Ok(1));
+        assert_eq!(rules.add(&build, true, None, (0, 0)), Ok((1, None)));
         assert_eq!(rules.covering(&build), Some(1));
         assert_eq!(rules.covering(&offer(Some("llm"), true)), None);
-        assert_eq!(rules.add(&build, false, None, (0, 0)), Ok(2));
+        assert_eq!(rules.add(&build, false, None, (0, 0)), Ok((2, None)));
         assert_eq!(rules.covering(&offer(Some("llm"), true)), Some(2));
         // A per-host ask is not waived by a rule for the whole action.
         assert_eq!(rules.covering(&offer(Some("llm"), false)), None);
         assert_eq!(
             rules.add(&build, true, None, (0, 0)),
-            Ok(1),
+            Ok((1, None)),
             "the same rule twice is one"
         );
         assert_eq!(rules.list(), "#1 service_stop \"build-3\"\n#2 service_stop");
@@ -328,7 +360,8 @@ rule 1 action=service_stop target=build-3 from=prompt:212 made=2026-10-21T21:40:
 rule 2 action=set_policy target=- from=prompt:213 made=1970-01-01T00:00:00Z
 "
         );
-        let mut back = Rules::restore(&text).unwrap();
+        let (mut back, set_aside) = Rules::restore(&text).unwrap();
+        assert!(set_aside.is_empty());
         assert!(back.list.iter().all(|r| r.restored && r.grant.is_none()));
         // A stop's owner checks the node, which a rule read back lacks.
         assert_eq!(back.covering(&build), None);
@@ -338,13 +371,13 @@ rule 2 action=set_policy target=- from=prompt:213 made=1970-01-01T00:00:00Z
                 .contains("#1 service_stop \"build-3\" (asks again")
         );
         // Chosen again, it takes the new node, under the same number.
-        assert_eq!(back.add(&build, true, Some(9), (300, 0)), Ok(1));
+        assert_eq!(back.add(&build, true, Some(9), (300, 0)), Ok((1, None)));
         assert_eq!(back.covering(&build), Some(1));
-        assert_eq!(back.add(&policy, false, None, (301, 0)), Ok(2));
+        assert_eq!(back.add(&policy, false, None, (301, 0)), Ok((2, None)));
     }
 
     #[test]
-    fn a_rules_file_with_a_grant_or_an_unknown_action_is_refused_whole() {
+    fn a_rules_file_with_a_grant_or_a_bad_line_is_refused_whole() {
         let rule = "rule 1 action=set_policy target=- from=prompt:3 made=2026-11-02T10:20:00Z
 ";
         assert!(
@@ -364,15 +397,91 @@ rule 2 action=set_policy target=- from=prompt:213 made=1970-01-01T00:00:00Z
             format!(
                 "kai-grants 1
 {}",
-                rule.replace("set_policy", "format_disk")
-            ),
-            format!(
-                "kai-grants 1
-{}",
                 rule.replace("target=-", "target=a target=b")
             ),
         ] {
             assert!(Rules::restore(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// #10: an "Always allow" rule for an installed app's row named an action
+    /// the registry does not hold at boot, and the whole file was refused, so
+    /// every other rule went with it.
+    #[test]
+    fn a_rule_for_an_action_the_registry_lacks_is_set_aside_alone() {
+        let text = "kai-grants 1
+rule 1 action=process_stop target=- from=prompt:3 made=2026-11-02T10:20:00Z
+rule 2 action=notes_clear target=- from=prompt:4 made=2026-11-02T10:21:00Z
+rule 3 action=set_policy target=- from=prompt:5 made=2026-11-02T10:22:00Z
+";
+        let (mut rules, set_aside) = Rules::restore(text).unwrap();
+        assert_eq!(set_aside, ["rule 2 names no action: notes_clear"]);
+        assert!(rules.list().contains("#1 process_stop"), "{}", rules.list());
+        assert!(rules.list().contains("#3 set_policy"), "{}", rules.list());
+        assert!(!rules.list().contains("notes_clear"));
+        // Its number is not given to a new rule.
+        let offer = Offer {
+            action: "service_stop",
+            target: None,
+            kind: true,
+        };
+        assert_eq!(rules.add(&offer, false, None, (6, 0)), Ok((4, None)));
+    }
+
+    /// #9, #15: a target with a space, an `=`, or that is `-` does not read
+    /// back as a rule's target. Such a rule is refused, so the rules always
+    /// save.
+    #[test]
+    fn a_rule_on_a_target_kai_grants_cannot_hold_is_refused() {
+        for target in ["text editor", "a=b", "-", ""] {
+            let mut rules = Rules::default();
+            let kind = Offer {
+                action: "set_policy",
+                target: None,
+                kind: true,
+            };
+            rules.add(&kind, false, None, (1, 0)).unwrap();
+            let odd = Offer {
+                action: "window_close",
+                target: Some(String::from(target)),
+                kind: true,
+            };
+            assert!(rules.add(&odd, true, None, (2, 0)).is_err(), "{target:?}");
+            assert!(rules.text().is_ok(), "{target:?}");
+            assert!(!keepable_target(target), "{target:?}");
+        }
+        assert!(keepable_target("build-3"));
+    }
+}
+
+#[cfg(test)]
+mod chosen_again {
+    use super::*;
+
+    /// #1344's review: the same rule chosen again, with its own node, dropped
+    /// the new node unrevoked; it is handed back for the caller to revoke.
+    #[test]
+    fn a_rule_chosen_again_hands_back_the_node_it_does_not_keep() {
+        let mut rules = Rules::default();
+        let stop = Offer {
+            action: "service_stop",
+            target: Some(String::from("build-3")),
+            kind: true,
+        };
+        assert_eq!(rules.add(&stop, false, Some(5), (1, 0)), Ok((1, None)));
+        assert_eq!(rules.add(&stop, false, Some(6), (2, 0)), Ok((1, Some(6))));
+        assert_eq!(rules.add(&stop, false, Some(5), (3, 0)), Ok((1, None)));
+    }
+
+    /// An app's row writes no rule: a rule written always reads back.
+    #[test]
+    fn a_rule_is_written_only_for_an_os_row() {
+        let mut rules = Rules::default();
+        let app = Offer {
+            action: "notes_clear",
+            target: None,
+            kind: true,
+        };
+        assert!(rules.add(&app, false, None, (1, 0)).is_err());
     }
 }

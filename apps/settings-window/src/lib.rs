@@ -31,7 +31,7 @@ use compsdk::{Component, ImportError};
 use minicbor::{Decode, Encode};
 use replies::Read;
 use requests::Applied;
-use uikit::widget::{UiError, UiEvent};
+use uikit::widget::{UiError, UiEvent, Value};
 
 /// The component's state schema.
 pub const SCHEMA: u32 = 1;
@@ -118,6 +118,8 @@ enum Pending {
     Read(Read),
     /// Put the answer on a page as the rows of this app.
     Rows(String),
+    /// A long list's later page: the answer so far, and the page to come.
+    More(Read, Vec<u8>),
     /// Show the change.
     Change(Applied),
 }
@@ -152,6 +154,7 @@ fn page_word(page: Page) -> &'static str {
         Page::Updates => "updates",
         Page::Network => "network",
         Page::About => "about",
+        Page::Memories => "memories",
     }
 }
 
@@ -163,6 +166,9 @@ pub struct SettingsWindow {
     pending: Vec<(u32, Pending)>,
     /// Apps whose rows are still to be asked for, next first.
     to_ask: Vec<String>,
+    /// An edit or Forget all went to the shell's card, whose answer Settings
+    /// is not told: the memories are read again on the window's next event.
+    memories_stale: bool,
 }
 
 impl SettingsWindow {
@@ -173,6 +179,7 @@ impl SettingsWindow {
             shown: Shown::default(),
             pending: Vec::new(),
             to_ask: Vec::new(),
+            memories_stale: false,
         }
     }
 
@@ -201,6 +208,18 @@ impl SettingsWindow {
     /// The page the window shows.
     pub fn page(&self) -> usize {
         self.view.page
+    }
+
+    /// Marks `read`'s list as not read, so its page says so and not that it
+    /// is empty.
+    fn unread(&mut self, read: Read) {
+        self.settings
+            .set_unread(read == Read::Net, read == Read::Rules);
+        // A list kept from an earlier read would show as the whole of it.
+        if read == Read::Memories {
+            self.settings.memories.clear();
+            self.settings.memories_unread = true;
+        }
     }
 
     fn wait_for(&mut self, ticket: u32, what: Pending) {
@@ -248,23 +267,15 @@ impl SettingsWindow {
         };
         let (_, what) = self.pending.remove(at);
         match (what, outcome) {
-            (_, Err(why)) => log(&alloc::format!("settings: refused: {why}")),
-            (Pending::Read(read), Ok(answer)) => match read.apply(&mut self.settings, &answer) {
-                Ok(apps) => {
-                    // What each page was given, for the log: the window is
-                    // private to the agent, so a case reads it here.
-                    log(&alloc::format!(
-                        "settings: {}",
-                        read.summary(&self.settings, apps.len())
-                    ));
-                    // Only `grants` names apps to ask for; another read's answer
-                    // must not empty the queue.
-                    if read == Read::Grants {
-                        self.to_ask = apps;
-                    }
+            (what, Err(why)) => {
+                // A list that could not be read is not an empty one.
+                if let Pending::Read(read) | Pending::More(read, _) = what {
+                    self.unread(read);
                 }
-                Err(why) => log(&alloc::format!("settings: {}: {why}", read.request())),
-            },
+                log(&alloc::format!("settings: refused: {why}"));
+            }
+            (Pending::More(read, have), Ok(answer)) => self.page_of(read, have, answer),
+            (Pending::Read(read), Ok(answer)) => self.page_of(read, Vec::new(), answer),
             (Pending::Rows(app), Ok(answer)) => {
                 match replies::apply_rows(&mut self.settings, &app, &answer) {
                     Ok(()) => log(&alloc::format!(
@@ -274,10 +285,21 @@ impl SettingsWindow {
                     Err(why) => log(&alloc::format!("settings: grants {app}: {why}")),
                 }
             }
-            (Pending::Change(then), Ok(_)) => {
+            (Pending::Change(then), Ok(answer)) => {
+                // Its ok text is kept (#1344's review): a removal the shell could
+                // not save holds for this boot only, and the log says so.
+                if let Some(note) = replies::change_note(&answer) {
+                    log(&note);
+                }
                 // What the shell kept is read again, so the page shows its word
                 // for it and not only what was asked.
                 let again = then.read_back();
+                // The card's answer comes later: the next event reads again.
+                if let Applied::Intent(Intent::EditMemory { .. } | Intent::ForgetAllMemories) =
+                    &then
+                {
+                    self.memories_stale = true;
+                }
                 // A row withheld or given back is read again for that app.
                 let rows = match &then {
                     Applied::Intent(Intent::Revoke { app, .. } | Intent::Restore { app, .. }) => {
@@ -308,14 +330,104 @@ impl SettingsWindow {
         self.present_logged();
     }
 
+    /// A read's answer, or one page of it: `net` and `rules` end in `more <n>`
+    /// when lines are left, and the next page is asked for; the whole is put
+    /// on the pages when the last one comes.
+    fn page_of(&mut self, read: Read, mut have: Vec<u8>, answer: Vec<u8>) {
+        let paged = matches!(read, Read::Net | Read::Rules | Read::Memories);
+        // The memories are read whole, up to all the shell can hold: with
+        // that many already and more to come, no page past it is asked for,
+        // and the list is unread, never shown cut.
+        let full = |have: &[u8]| {
+            read == Read::Memories
+                && have.iter().filter(|&&b| b == b'\n').count() >= replies::MAX_MEMORIES
+        };
+        if let Some((body, next)) = replies::split_more(&answer).filter(|_| paged) {
+            have.extend_from_slice(body);
+            have.push(b'\n');
+            if have.len() > read.limit() || full(&have) {
+                self.unread(read);
+                log(&alloc::format!(
+                    "settings: {}: the answer is too large",
+                    read.request()
+                ));
+                return;
+            }
+            let ticket = send(&alloc::format!("{} {next}", read.request()));
+            self.wait_for(ticket, Pending::More(read, have));
+            return;
+        }
+        have.extend_from_slice(&answer);
+        self.put(read, &have);
+    }
+
+    /// The read that follows `read`: the memory-proposals switch after the
+    /// memories, which its page shows above them.
+    fn after(&mut self, read: Read) {
+        if read == Read::Memories {
+            let ticket = send(Read::FileMemory.request());
+            self.wait_for(ticket, Pending::Read(Read::FileMemory));
+        }
+    }
+
+    /// Puts a read's whole answer on the pages.
+    fn put(&mut self, read: Read, answer: &[u8]) {
+        match read.apply(&mut self.settings, answer) {
+            Ok(apps) => {
+                // What each page was given, for the log: the window is
+                // private to the agent, so a case reads it here.
+                log(&alloc::format!(
+                    "settings: {}",
+                    read.summary(&self.settings, apps.len())
+                ));
+                // Only `grants` names apps to ask for; another read's answer
+                // must not empty the queue.
+                if read == Read::Grants {
+                    self.to_ask = apps;
+                }
+                self.after(read);
+            }
+            Err(why) => {
+                self.unread(read);
+                log(&alloc::format!("settings: {}: {why}", read.request()));
+            }
+        }
+    }
+
+    /// Reads the memories again before `event` is handled, if a card may have
+    /// changed them since the last read, or `event` turns to their page; not
+    /// while a read of them is waiting.
+    fn read_memories_for(&mut self, event: &UiEvent) {
+        let to_page = matches!(event, UiEvent::Changed(comp_settings_ui::TABS, Value::Index(i))
+            if Page::ALL.get(*i as usize) == Some(&Page::Memories));
+        let waiting = self.pending.iter().any(|(_, p)| {
+            matches!(
+                p,
+                Pending::Read(Read::Memories) | Pending::More(Read::Memories, _)
+            )
+        });
+        if (self.memories_stale || to_page) && !waiting {
+            self.memories_stale = false;
+            let ticket = send(Read::Memories.request());
+            self.wait_for(ticket, Pending::Read(Read::Memories));
+        }
+    }
+
     /// `settings_open`: shows a page, by the word the agent uses for it.
     pub fn act_open(&mut self, word: &str) -> Result<String, String> {
         let word = word.trim().to_ascii_lowercase();
+        // The agent never opens the memories' page: it would put Forget under
+        // the person's keys. Kai's `memory_list` shows them.
+        let opens = |page: &&Page| **page != Page::Memories;
         let at = Page::ALL
             .iter()
-            .position(|page| page_word(*page) == word)
+            .position(|page| opens(&page) && page_word(*page) == word)
             .ok_or_else(|| {
-                let words: Vec<&str> = Page::ALL.iter().map(|page| page_word(*page)).collect();
+                let words: Vec<&str> = Page::ALL
+                    .iter()
+                    .filter(opens)
+                    .map(|page| page_word(*page))
+                    .collect();
                 alloc::format!("Pages: {}.", words.join(", "))
             })?;
         self.view = View::page(at);
@@ -333,6 +445,7 @@ impl OnUi for SettingsWindow {
             self.shown.window = None;
             return sink.close(window);
         }
+        self.read_memories_for(event);
         let (redraw, intent) = comp_settings_ui::on_ui(&self.settings, &mut self.view, event);
         if let Some(intent) = intent {
             self.carry_out(&intent);
@@ -402,14 +515,199 @@ mod tests {
     #[test]
     fn every_page_opens_by_its_word_and_a_wrong_word_lists_them_all() {
         let mut app = SettingsWindow::new(0);
-        for page in Page::ALL {
+        let opened = Page::ALL.iter().filter(|p| **p != Page::Memories);
+        for &page in opened.clone() {
             let said = app.act_open(&page_word(page).to_ascii_uppercase());
             assert_eq!(said, Ok(format!("Showing {}.", page.title())), "{page:?}");
+            assert_eq!(Page::ALL[app.page()], page);
         }
         let why = app.act_open("everything").unwrap_err();
-        for page in Page::ALL {
+        for &page in opened {
             assert!(why.contains(page_word(page)), "{why}");
         }
         assert!(why.contains("network"), "{why}");
+    }
+
+    /// The agent's `settings_open` never shows the memories' page, where
+    /// Forget would sit under the person's keys.
+    #[test]
+    fn the_agent_cannot_open_the_memories_page() {
+        let mut app = SettingsWindow::new(0);
+        let why = app.act_open("memories").unwrap_err();
+        assert!(!why.contains("memories"), "{why}");
+        assert_eq!(app.page(), 0);
+    }
+
+    /// Each read of the memories is followed by the proposals switch, which
+    /// the page shows above them: off is shown off.
+    #[test]
+    fn the_memories_read_is_followed_by_the_proposals_switch() {
+        let mut app = SettingsWindow::new(0);
+        app.pending.push((7, Pending::Read(Read::Memories)));
+        app.on_reply(7, Ok(b"1 I use metric units".to_vec()));
+        let ticket = app
+            .pending
+            .iter()
+            .find(|(_, p)| matches!(p, Pending::Read(Read::FileMemory)))
+            .map(|(t, _)| *t)
+            .expect("the switch is read");
+        assert!(app.settings.memory.proposals);
+        app.on_reply(ticket, Ok(b"kai-memprefs 1\nproposals off\n".to_vec()));
+        assert!(!app.settings.memory.proposals);
+    }
+
+    /// An edit's card is answered outside Settings: the window's next event
+    /// reads the memories again, and the page shows the words the yes kept.
+    #[test]
+    fn after_an_edit_asks_on_the_card_the_next_event_shows_the_new_words() {
+        let mut app = SettingsWindow::new(0);
+        app.pending.push((7, Pending::Read(Read::Memories)));
+        app.on_reply(7, Ok(b"1 I use metric units".to_vec()));
+        let edit = Intent::EditMemory {
+            id: 1,
+            text: "I use imperial units".into(),
+        };
+        let then = requests::plan(&app.settings.appearance, &edit)
+            .remove(0)
+            .then;
+        app.pending.push((8, Pending::Change(then)));
+        app.on_reply(8, Ok(b"it asks first: answer it on the card".to_vec()));
+        // On the host every ticket is 0: the switch's reads that follow the
+        // memories' are let go, so each answer here is the memories'.
+        app.pending
+            .retain(|(_, p)| !matches!(p, Pending::Read(Read::FileMemory)));
+        // Its read-back, before the card's answer, still shows the old words.
+        let back = app.pending.last().unwrap().0;
+        app.on_reply(back, Ok(b"1 I use metric units".to_vec()));
+        assert_eq!(app.settings.memories[0].text, "I use metric units");
+        // The person answers y on the card, then presses a key in Settings.
+        // (On the host no window opens, so `on_ui`'s first step is called.)
+        app.read_memories_for(&UiEvent::Pressed(comp_settings_ui::THEME));
+        let again = app
+            .pending
+            .iter()
+            .rev()
+            .find(|(_, p)| matches!(p, Pending::Read(Read::Memories)))
+            .map(|(t, _)| *t)
+            .expect("the memories are read again");
+        app.pending
+            .retain(|(_, p)| !matches!(p, Pending::Read(Read::FileMemory)));
+        app.on_reply(again, Ok(b"1 I use imperial units".to_vec()));
+        assert_eq!(app.settings.memories[0].text, "I use imperial units");
+        assert!(!app.memories_stale);
+        // Turning to the page reads them too; one read waits at a time.
+        let to_page = UiEvent::Changed(comp_settings_ui::TABS, Value::Index(7));
+        app.read_memories_for(&to_page);
+        app.read_memories_for(&to_page);
+        let reads = app
+            .pending
+            .iter()
+            .filter(|(_, p)| matches!(p, Pending::Read(Read::Memories)))
+            .count();
+        assert_eq!(reads, 1);
+    }
+
+    /// The answer to `net` in pages: the second is asked for when the first
+    /// ends in `more`, and the lists of both are put on the page together.
+    #[test]
+    fn a_list_in_pages_is_asked_for_again_and_shown_whole() {
+        let mut app = SettingsWindow::new(0);
+        app.pending.push((7, Pending::Read(Read::Net)));
+        let first = b"#1 weather a.example always\n#2 weather b.example always\nmore 2".to_vec();
+        app.on_reply(7, Ok(first));
+        assert!(app.settings.net.is_empty(), "not shown until the last page");
+        assert!(matches!(
+            app.pending.last(),
+            Some((_, Pending::More(Read::Net, _)))
+        ));
+        let last = b"#3 weather c.example session".to_vec();
+        let ticket = app.pending.last().unwrap().0;
+        app.on_reply(ticket, Ok(last));
+        let ids: Vec<u32> = app.settings.net.iter().map(|n| n.id).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        assert!(!app.settings.net_unread);
+    }
+
+    /// Answers the waiting `memories` read in pages of 20 lines, as the shell
+    /// does, until no more page is asked for; how many pages were sent. Each
+    /// line's words are `words` bytes.
+    fn memories_in_pages(app: &mut SettingsWindow, all: usize, words: usize) -> usize {
+        let line = |id: usize| alloc::format!("{id} {}", "w".repeat(words));
+        let mut from = 0;
+        let mut pages = 0;
+        while let Some(ticket) = app.pending.iter().rev().find_map(|(t, p)| {
+            matches!(
+                p,
+                Pending::Read(Read::Memories) | Pending::More(Read::Memories, _)
+            )
+            .then_some(*t)
+        }) {
+            let to = (from + 20).min(all);
+            let mut page: Vec<String> = (from..to).map(|i| line(i + 1)).collect();
+            if to < all {
+                page.push(alloc::format!("more {to}"));
+            }
+            app.on_reply(ticket, Ok(page.join("\n").into_bytes()));
+            from = to;
+            pages += 1;
+        }
+        pages
+    }
+
+    /// Every memory the shell holds is read, page by page, past the 64 a
+    /// list keeps: the page reaches each of them. No page past 512 is asked.
+    #[test]
+    fn every_memory_is_read_page_by_page_up_to_all_the_shell_holds() {
+        let mut app = SettingsWindow::new(0);
+        app.pending.push((7, Pending::Read(Read::Memories)));
+        assert_eq!(memories_in_pages(&mut app, 300, 180), 15);
+        assert_eq!(app.settings.memories.len(), 300);
+        assert_eq!(app.settings.memories[299].id, 300);
+        assert!(!app.settings.memories_unread);
+        let mut app = SettingsWindow::new(0);
+        app.pending.push((7, Pending::Read(Read::Memories)));
+        assert!(memories_in_pages(&mut app, 600, 180) <= 27);
+        assert!(app.settings.memories.is_empty() && app.settings.memories_unread);
+    }
+
+    /// A list cut short is never shown as the whole: one longer than the
+    /// shell holds, or over the bound, is unread, and the list an earlier
+    /// read gave is not kept in its place.
+    #[test]
+    fn a_memory_list_past_the_bound_is_unread_not_shown_cut() {
+        let read = |all: usize, words: usize| {
+            let mut app = SettingsWindow::new(0);
+            app.pending.push((7, Pending::Read(Read::Memories)));
+            memories_in_pages(&mut app, 300, 180);
+            assert_eq!(app.settings.memories.len(), 300);
+            // The test's tickets are not the host's: none may still wait.
+            app.pending.clear();
+            app.pending.push((8, Pending::Read(Read::Memories)));
+            memories_in_pages(&mut app, all, words);
+            app.settings
+        };
+        // Every memory at the widest line is taken whole.
+        let widest = replies::MAX_MEMORY_LINE - 21;
+        let all = read(replies::MAX_MEMORIES, widest);
+        assert_eq!(all.memories.len(), replies::MAX_MEMORIES);
+        assert_eq!(all.memories[0].text.len(), widest);
+        assert!(!all.memories_unread);
+        for (all, words) in [(replies::MAX_MEMORIES + 1, 10), (400, 400)] {
+            let settings = read(all, words);
+            assert!(settings.memories.is_empty(), "{all} of {words}");
+            assert!(settings.memories_unread, "{all} of {words}");
+        }
+    }
+
+    /// A refused read is not an empty list: the page says it could not be read.
+    #[test]
+    fn a_refused_list_is_unread_not_empty() {
+        let mut app = SettingsWindow::new(0);
+        app.pending.push((7, Pending::Read(Read::Net)));
+        app.on_reply(7, Err(String::from("too long")));
+        assert!(app.settings.net_unread && !app.settings.rules_unread);
+        app.pending.push((8, Pending::Read(Read::Net)));
+        app.on_reply(8, Ok(b"#1 weather a.example always".to_vec()));
+        assert!(!app.settings.net_unread && app.settings.net.len() == 1);
     }
 }

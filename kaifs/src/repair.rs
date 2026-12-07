@@ -4,16 +4,23 @@
 //!
 //! 1. **Salvage.** Every item the live tree still yields is kept; a node that no
 //!    longer verifies loses the items below it, and the tree is rebuilt from the
-//!    rest, as is a tree whose nodes verify but do not hold together. The old
-//!    tree's blocks wait for the GC, so nothing a snapshot holds is touched.
+//!    rest, as is a tree whose nodes verify but do not hold together, or whose
+//!    births lie: a root newer than the commit, a pointer newer than its node,
+//!    a block given another birth than its snapshots agree on, or a block
+//!    another structure reaches ([`crate::repair_births`]). The old tree's
+//!    blocks wait for the GC, so nothing a snapshot holds is touched.
 //! 2. **Items.** An item of an unknown kind, of object 0, or of an object with no
 //!    inode is dropped, as are names in a file, data in a folder, data off a
 //!    128 KiB boundary, past 256 TiB or in a record that no longer verifies, and
 //!    an item that does not decode. A name or attribute filed under another hash is filed
 //!    again under its own. Data is made inline exactly when it fits. A sealed
 //!    file keeps the run of SEALED records from 0, each on its 2 MiB boundary,
-//!    and drops the rest; a SEALED record in another file is dropped. The object
-//!    id counter is raised past every object found.
+//!    and drops the rest; a SEALED record in another file is dropped. Two items
+//!    never name one block, nor an item a block another structure reaches: a
+//!    later one gets a copy of its bytes in a record of its own, or is dropped
+//!    if the copy would take the reserve. A record is given the birth the
+//!    volume's trees agree on, and one newer than the commit the commit's. The object id counter is raised past
+//!    every object found.
 //! 3. **The root.** If inode 1 is missing or not a folder, it becomes an empty
 //!    folder again.
 //! 4. **Names.** A name of an inode that is missing or of another type is
@@ -32,16 +39,19 @@
 //! transaction. Blocks held by nothing are the GC's (task 6).
 
 use crate::Error;
-use crate::check::{Cache, Leaves, summarise};
+use crate::allocator::{Spend, run_of};
+use crate::check::{Births, Cache, Held, tree_runs};
 use crate::dev::BlockDev;
-use crate::format::BlockPtr;
+use crate::format::{BlockPtr, FLAG_SEALED};
 use crate::fs::{
     Fs, MAX_INLINE, decode_value, inline_of, inline_raw, record_of, sealed_of, value_len,
 };
+use crate::io::record_raw;
 use crate::items::{
     CHUNK, Entry, FileType, Inode, K_DATA, K_DIRENT, K_INODE, K_XATTR, MAX_FILE, ROOT,
     SEALED_CHUNK, decode_attrs, decode_names, encode_attrs, encode_names, hash_name,
 };
+use crate::repair_births::{Others, chosen, live_runs};
 use crate::tree::{Child, Key, Node};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
@@ -74,6 +84,20 @@ struct Repair<'a, D> {
     mask: u64,
     /// `/lost+found`, once found or made.
     lost: Option<u64>,
+    /// The runs of the data records kept so far, first block to end: two items
+    /// of one tree never name one block.
+    kept: BTreeMap<u64, u64>,
+    /// Whether an item named a record another item keeps, and was given a copy
+    /// or dropped.
+    shared: bool,
+    /// Why a copy failed other than for room: the repair fails with it.
+    failed: Option<Error>,
+    /// The births the volume's trees agree on.
+    births: Births,
+    /// The blocks other structures reach.
+    others: Others,
+    /// The commit repair starts from: no record kept is newer.
+    committed: u64,
 }
 
 /// Every item under `ptr` that still verifies; notes each node that does not.
@@ -233,8 +257,11 @@ impl<D: BlockDev> Repair<'_, D> {
             Ok(value) => value.into_bytes(),
             Err(e) => return self.fix(dropped(&format!("data that does not verify ({e:?})"))),
         };
-        if let Some(next) = self.state.sealed.get_mut(&oid) {
-            *next = at + len as u64;
+        if self.state.sealed.contains_key(&oid) {
+            let Some(raw) = self.own(oid, at, raw, &bytes) else {
+                return;
+            };
+            self.state.sealed.insert(oid, at + len as u64);
             self.state.data.entry(oid).or_default().insert(at, raw);
             return;
         }
@@ -246,7 +273,85 @@ impl<D: BlockDev> Repair<'_, D> {
             (false, false) => return self.fix(dropped("inline data over what an item holds")),
             _ => raw,
         };
-        self.state.data.entry(oid).or_default().insert(at, raw);
+        if let Some(raw) = self.own(oid, at, raw, &bytes) {
+            self.state.data.entry(oid).or_default().insert(at, raw);
+        }
+    }
+
+    /// `raw`, if no item kept so far names a block of its record (inline data
+    /// is always its own). Else a copy of its verified `bytes` in a record of
+    /// its own, so the rebuilt tree names each block once (bug hunt 5, H5-14).
+    /// The copy may not take the reserve, which the rebuild and its commit
+    /// need: with no room for it, nothing, and the item is dropped.
+    fn own(&mut self, oid: u64, at: u64, raw: Vec<u8>, bytes: &[u8]) -> Option<Vec<u8>> {
+        let Some((ptr, _)) = record_of(&raw) else {
+            return Some(raw);
+        };
+        let (raw, ptr) = self.reborn(oid, at, raw, ptr, bytes.len());
+        if !self.shares(&ptr) {
+            self.keep(&ptr);
+            return Some(raw);
+        }
+        // Copied or dropped, the value that named the shared record goes.
+        self.shared = true;
+        let was = self.fs.io.alloc.spend_reserve(Spend::Keep);
+        let copy = self.fs.io.write_record_as(bytes, ptr.flags & FLAG_SEALED);
+        self.fs.io.alloc.spend_reserve(was);
+        match copy {
+            Ok(copy) => {
+                self.keep(&copy);
+                self.fix(format!(
+                    "file {oid}: data at {at} given a record of its own"
+                ));
+                Some(record_raw(&copy, bytes.len()))
+            }
+            Err(Error::NoSpace) => {
+                let what = "data in a record another item names (no room for a copy)";
+                self.fix(format!("file {oid}: dropped {what} at {at}"));
+                None
+            }
+            Err(e) => {
+                self.failed.get_or_insert(e);
+                None
+            }
+        }
+    }
+
+    /// `raw` with its record `ptr` given the birth a snapshot gives the record,
+    /// or, if none reaches it, at most the commit's: a writer frees a replaced
+    /// record on its birth's word, and the rebuilt leaf is newer than both.
+    fn reborn(
+        &mut self,
+        oid: u64,
+        at: u64,
+        raw: Vec<u8>,
+        ptr: BlockPtr,
+        len: usize,
+    ) -> (Vec<u8>, BlockPtr) {
+        let birth = self.births.of(&run_of(&ptr)).unwrap_or(ptr.birth);
+        let birth = birth.min(self.committed);
+        if birth == ptr.birth {
+            return (raw, ptr);
+        }
+        self.fix(format!(
+            "file {oid}: the record of its data at {at} given birth {birth}, not {}",
+            ptr.birth
+        ));
+        let ptr = BlockPtr { birth, ..ptr };
+        (record_raw(&ptr, len), ptr)
+    }
+
+    /// Whether a block of the record `ptr` names is in one kept so far.
+    fn shares(&self, ptr: &BlockPtr) -> bool {
+        let run = run_of(ptr);
+        let below = self.kept.range(..run.end()).next_back();
+        below.is_some_and(|(_, &end)| end > run.addr) || self.others.whose(&run).is_some()
+    }
+
+    /// Notes the record `ptr` names as kept.
+    fn keep(&mut self, ptr: &BlockPtr) {
+        let run = run_of(ptr);
+        self.kept.insert(run.addr, run.end());
     }
 
     /// Rule 3.
@@ -523,12 +628,30 @@ fn repair_with_reserve<D: BlockDev>(fs: &mut Fs<D>) -> Result<Vec<String>, Error
         salvage(fs, &root, &mut found, &mut fixes);
     }
     let lost_nodes = !fixes.is_empty();
+    let (committed, mut cache) = (fs.committed, Cache::default());
+    let others = Others::before(fs, fs.volume());
+    let mut snaps: Vec<Vec<Held>> = Vec::new();
+    for snap in fs.snapshots().values().copied().collect::<Vec<_>>() {
+        // `repair_fs` has dropped any that does not check.
+        if let Ok(runs) = tree_runs(&mut fs.io, &snap.root, &mut cache) {
+            snaps.push(runs);
+        }
+    }
+    let live = live_runs(fs, &root, &others, &mut cache);
+    let lists: Vec<&[Held]> = snaps.iter().map(|runs| &runs[..]).collect();
+    let births = chosen(&lists, live.as_deref().ok());
     // A tree whose nodes all verify but do not hold together (keys outside
     // their bounds, a level skipped, a node under a quarter full, a block
-    // reached twice) is rebuilt from its items too.
+    // reached twice), or whose births or blocks lie, is rebuilt from its items
+    // too.
     let unsound = match lost_nodes || root.is_null() {
         true => None,
-        false => summarise(&mut fs.io, &root, Leaves::Values, &mut Cache::default()).err(),
+        false => match &live {
+            Ok(runs) => births
+                .disagree(runs)
+                .map(|why| format!("{why}, against its snapshots")),
+            Err(why) => Some(why.clone()),
+        },
     };
     if let Some(why) = &unsound {
         fixes.push(format!(
@@ -544,9 +667,18 @@ fn repair_with_reserve<D: BlockDev>(fs: &mut Fs<D>) -> Result<Vec<String>, Error
         uuid,
         mask,
         lost: None,
+        kept: BTreeMap::new(),
+        shared: false,
+        failed: None,
+        births,
+        others,
+        committed,
     };
     for (key, raw) in found.iter().cloned() {
         repair.item(key, raw);
+    }
+    if let Some(e) = repair.failed {
+        return Err(e);
     }
     if let Some(&max) = repair.state.inodes.keys().next_back() {
         repair.fs.bump_oid(max);
@@ -559,6 +691,9 @@ fn repair_with_reserve<D: BlockDev>(fs: &mut Fs<D>) -> Result<Vec<String>, Error
     let named = repair.walk()?;
     repair.counts(&named);
     let want = repair.items();
+    // A record two items named stays with the one that keeps it: only a
+    // rebuild, which releases nothing, may replace or drop the other's value.
+    let rebuild = rebuild || repair.shared;
     let Repair { fs, fixes, .. } = repair;
     if want == found && !rebuild && fs.next_oid() == next_oid {
         return Ok(Vec::new());

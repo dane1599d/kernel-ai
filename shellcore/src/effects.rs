@@ -118,7 +118,7 @@ fn json_of(value: &Val) -> Option<Value> {
 
 /// The effect as the tagged call the door takes, its arguments checked by the
 /// same rules as a model's call.
-fn call_of(row: &'static Action, args: &str) -> Result<Call, String> {
+pub(crate) fn call_of(row: &'static Action, args: &str) -> Result<Call, String> {
     let Val::Record(values) = wave::parse(args, &args_ty(row))
         .map_err(|why| format!("{}'s arguments: {why}", row.name))?
     else {

@@ -1,14 +1,17 @@
 node 0 clip 0,0 640x460
   fill 0,0 640x460 window r0
 node 2 clip 0,0 640x460
-  text 12,7 label muted "Appearance"
-  text 116,7 label muted "What apps can do"
-  text 268,7 label muted "Rules and profiles"
-  text 436,7 label muted "Keep running"
-  text 556,7 label muted "Updates"
-  text 636,7 label text "About"
-  fill 624,30 64x2 accent r0
-  text 700,7 label muted "Network"
+  clip 0,0 640x32
+  text -60,7 label muted "Appearance"
+  text 44,7 label muted "What apps can do"
+  text 196,7 label muted "Rules and profiles"
+  text 364,7 label muted "Keep running"
+  text 484,7 label muted "Updates"
+  text 564,7 label text "About"
+  fill 552,30 64x2 accent r0
+  text 628,7 label muted "Network"
+  text 708,7 label muted "What Kernel AI remembers"
+  unclip
   fill 0,31 640x1 line r0
 node 4 clip 0,0 640x460
   text 12,44 heading text "About"

@@ -1,7 +1,7 @@
 //! `test=desk-agent` and `test=desk-takeover` (P3 task 10's exit cases, ADR
 //! 0005 §6): the agent opens an app and acts inside it, and the user takes
 //! over. Lines are typed in `term`'s window, where an ask shows on `desktop`'s
-//! card; the mock model answers each by its line (`xtask/src/mock_llm.rs`).
+//! card; the mock model answers each by its line (`xtask/src/mock_llm/`).
 //!
 //! `desk-agent`: "open notes" runs `ui_open`, which starts Notes' window
 //! service, `notes-window`, through the supervisor's `app-call` and waits for
@@ -36,7 +36,7 @@ const WAIT_MS: u64 = 60_000;
 pub(crate) const START: (i32, i32) = POINTS.screen_centre();
 /// The Terminal's title bar: it is the first window, and Notes' the second,
 /// below it.
-const TERM_TITLE: (i32, i32) = POINTS.window_title(0, 102);
+pub(crate) const TERM_TITLE: (i32, i32) = POINTS.window_title(0, 102);
 /// Time for comphost to start Notes and paint its first frame under TCG.
 pub(crate) const OPEN_MS: u64 = 20_000;
 /// Time for the harness's keys, and for the shell to take a line.

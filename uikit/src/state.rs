@@ -18,6 +18,9 @@ pub struct State {
     pub menu_hover: Option<usize>,
     /// The caret of each text field, as a byte offset into its value.
     pub caret: BTreeMap<NodeId, usize>,
+    /// How far each single-line text field is scrolled left, in logical px, so
+    /// its caret stays inside the box.
+    pub hscroll: BTreeMap<NodeId, i32>,
     /// The offset of each scroll view, in logical px.
     pub scroll: BTreeMap<NodeId, i32>,
 }

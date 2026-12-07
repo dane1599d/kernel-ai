@@ -137,7 +137,7 @@ fn another_agent_running_in_another_slot_in_between_changes_nothing() {
         let full = whole(&mut load(&bytes, tier), &saved(), &mut Sampler::greedy());
         for k in splits(full.1.len()) {
             let mut engine = load(&bytes, tier);
-            let theirs = engine.add_slot().unwrap();
+            let theirs = engine.add_slot(usize::MAX).unwrap();
             let mut sampler = Sampler::greedy();
             let head = first(&mut engine, &saved(), k, &mut sampler);
             // The foreground takes the model: its own slot, its own prompt, and the

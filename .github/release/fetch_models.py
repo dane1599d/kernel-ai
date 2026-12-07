@@ -1,4 +1,4 @@
-"""Downloads every pinned model of xtask/models.json into OUT and checks its
+"""Downloads every pinned model and embedder of xtask/models.json into OUT and checks its
 SHA-256: for the `models` role's chunk lists (model-chunks.yml and release.yml's
 sign job). The models are only hashed, never run, on GitHub's runners.
 
@@ -48,7 +48,7 @@ def main() -> None:
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
     catalog = json.loads(Path("xtask/models.json").read_text())
-    for model in map(checked, catalog["models"]):
+    for model in map(checked, catalog["models"] + catalog.get("embedders", [])):
         path = out / model["file"]
         url = f"https://huggingface.co/{model['repo']}/resolve/{model['revision']}/{model['file']}"
         if not path.exists():

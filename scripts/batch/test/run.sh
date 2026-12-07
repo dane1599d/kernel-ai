@@ -39,7 +39,7 @@ mkpr() {  # n branch base files...
 }
 
 setup() {
-  rm -rf "$T/origin.git" "$T/work" "$T/prs" "$T/state" "$T"/kill-* "$T/fluency-dispatches" "$T/list-fails" "$T/others" "$T/others-fail" "$T/fail-with" "$T/compile.log" "$T"/on-ci-wait-* "$T/ci-waits" "$T/on-fluency-wait" "$T/ready-hook" "$T/fluency-hook" "$T/on-ready" "$T/moved-head" "$T/edit-fails" "$T/ffpid"
+  rm -rf "$T/origin.git" "$T/work" "$T/prs" "$T/state" "$T"/kill-* "$T/fluency-dispatches" "$T/list-fails" "$T/others" "$T/others-fail" "$T/fail-with" "$T/compile.log" "$T"/on-ci-wait-* "$T/ci-waits" "$T/on-fluency-wait" "$T/ready-hook" "$T/fluency-hook" "$T/on-ready" "$T/moved-head" "$T/edit-fails" "$T/jobs-empty" "$T/stop-on-sleep" "$T/ffpid"
   git init -q --bare "$T/origin.git"
   git -C "$T/origin.git" symbolic-ref HEAD refs/heads/main
   git clone -q "$T/origin.git" "$T/work" 2>/dev/null
@@ -701,6 +701,45 @@ echo "git -C \"$T/work\" rev-parse HEAD > \"$T/prs/1/lagging-head\"" > "$T/on-re
 ff 1
 check "landed but still open is told despite the lag" 'has "#1 landed but GitHub still shows it open"'
 
+echo "== batch-ff.sh: a PR pushed to as it lands is not told as landed, though headRefOid still shows the old head"
+setup
+touch "$T/prs/1/stays-open"
+old=$(git -C "$T/origin.git" rev-parse feat/a)
+cat > "$T/on-ready" <<EOF
+echo $old > "$T/prs/1/lagging-head"
+git -C "$T/work" checkout -q feat/a && echo more >> "$T/work/a.txt" && git -C "$T/work" commit -qam more && git -C "$T/work" push -q origin feat/a
+EOF
+ff 1
+check "no landed-but-open line for a moved branch" '! has "#1 landed but GitHub still shows it open"'
+
+echo "== batch-ff.sh: the files split out of agentcore.rs count as the model's, as agentcore.rs does"
+setup
+mkpr 8 feat/ac1 main shellcore/src/agentcore/turn.rs
+mkpr 9 feat/ac2 main shellcore/src/agentcore.rs
+mkpr 10 feat/other main shellcore/src/other.rs
+git -C "$T/work" checkout -q --detach origin/main
+ff 8 9 10
+check "an agentcore/ file is a model change"   'has "  + #8 (feat/ac1)" && has "  - #9 changes what the model sees, and so does #8"'
+check "a neighbouring shellcore file is not"  'has "  + #10 (feat/other)"'
+
+echo "== config.sh: MODEL_PATHS names every file that feeds a model prompt"
+setup
+mp=$(env -u KAI_MODEL_PATHS bash -c 'source "$1/config.sh" && echo "$MODEL_PATHS"' _ "$B")
+for f in llmproto/src/act.rs infer/src/lib.rs quant/src/lib.rs gguf/src/lib.rs user/src/bin/llm.rs user/src/bin/llm/local.rs \
+  user/src/pool.rs agentabi/src/lib.rs shellcore/src/agentcore.rs shellcore/src/agentcore/turn.rs shellcore/src/state.rs \
+  goalcore/src/planner.rs user/src/bin/goals.rs user/src/bin/shell/ui.rs \
+  shellcore/src/ui.rs shellcore/src/apps.rs shellcore/src/apps/rows.rs shellcore/src/appbuild.rs shellcore/src/request.rs \
+  shellcore/src/guard.rs shellcore/src/tune.rs shellcore/src/cmode/program.rs \
+  shellcore/src/script.rs shellcore/src/script/known.rs shellcore/src/script/net.rs shellcore/src/actions.rs shellcore/src/answers.rs shellcore/src/engine.rs shellcore/src/eval.rs livecore/src/why.rs \
+  deskcore/src/agent.rs deskcore/src/view/mod.rs; do
+  check "$f is a model path" "echo '$f' | grep -qE '$mp'"
+done
+for f in shellcore/src/other.rs shellcore/src/cmode/saved.rs shellcore/src/uix.rs goalcore/src/goal.rs goalcore/src/planner/tests.rs \
+  user/src/bin/shell/host.rs user/src/bin/desktop/agent.rs deskcore/src/view/tests.rs deskcore/src/agent_tests.rs deskcore/src/files.rs \
+  shellcore/src/script/look.rs shellcore/src/script/bind.rs shellcore/src/script/stub.rs livecore/src/ledger.rs; do
+  check "$f is not" "! (echo '$f' | grep -qE '$mp')"
+done
+
 echo "== setup(): no stub hook is left behind for the next case"
 for f in ready-hook fluency-hook on-ready moved-head edit-fails; do : > "$T/$f"; done
 setup
@@ -713,7 +752,41 @@ for n in 2 3 4 5 7; do : > "$T/prs/$n/labels"; done
 auto_wait "removing batch-ready failed"
 check "the failure is logged"                 'grep -q "#8: removing batch-ready failed; no comment posted" "$L"'
 check "no comment says the label is gone"     '! grep -q "pr comment 8 " "$T/gh.log"'
+check "the log does not claim it was removed" '! grep -q "#8 left out: .*label removed" "$L"'
 rm -f "$T/edit-fails"
+
+echo "== batch-ff.sh: an empty job listing is a CI that did not finish, not a red batch"
+setup
+touch "$T/jobs-empty"; ff 1; rm -f "$T/jobs-empty"
+check "it stops without judging the batch"    'has "the job listing failed" && has "CI did not finish (the job listing failed)" && ! has "NOT green"'
+
+echo "== batch-auto.sh: an empty job listing keeps the label and counts as a wait that ran out"
+setup
+: > "$T/gh.log"; touch "$T/jobs-empty"
+auto_wait "ran out of time waiting for CI"
+rm -f "$T/jobs-empty"
+check "labels kept, no failure claimed"       'grep -q "ran out of time waiting for CI" "$L" && ! grep -q "failed alone" "$L" && [ -s "$T/prs/1/labels" ] && ! grep -q "pr comment 1 " "$T/gh.log"'
+
+echo "== batch-auto.sh: a lone PR whose job was cancelled is unlabelled with the job named"
+setup
+: > "$T/gh.log"
+CI_RESULT=cancelled auto_wait "failed alone"
+check "unlabelled, the cancelled job named"   'grep -q "#1 failed alone: .*Boot test.*=cancelled" "$L" && [ ! -s "$T/prs/1/labels" ] && grep -q "pr comment 1 .*=cancelled" "$T/gh.log"'
+
+echo "== batch-auto.sh: a failure with no readable reason keeps the label once, then unlabels"
+setup
+: > "$T/gh.log"
+# One pass only: with the sleeps instant, a second pass (the unlabel) could run
+# before the check below, depending on the machine's speed.
+touch "$T/stop-on-sleep"
+CI_RESULT=neutral auto_wait "failed alone"
+check "first time: label kept, no comment"    'grep -q "#1 failed alone, but no failure could be read from the run; label kept" "$L" && [ -s "$T/prs/1/labels" ] && ! grep -q "pr comment 1 " "$T/gh.log"'
+rm -f "$T/state/batch-auto.stop"; : > "$T/state/batch-auto.log"
+CI_RESULT=neutral auto_wait "twice in a row"
+rm -f "$T/stop-on-sleep"
+check "second time in a row: unlabelled"      'grep -q "#1 failed alone: no failure could be read from the run, twice in a row" "$L" && [ ! -s "$T/prs/1/labels" ] && grep -q "pr comment 1 .*twice in a row" "$T/gh.log"'
+
+. "$HERE/unlabel.sh"
 
 echo "branches left: $(branches)"
 [ $fails = 0 ] && echo "all batcher tests pass" || { echo "$fails batcher test(s) failed"; exit 1; }

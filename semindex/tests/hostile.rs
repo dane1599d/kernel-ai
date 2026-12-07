@@ -2,6 +2,8 @@
 //! mutated or bent at every byte, it is read or refused, never a panic, and
 //! what is read is no more than the file's bytes could hold.
 
+#[path = "../../fuzz/index_harness.rs"]
+mod harness;
 #[path = "../../testkit/hostile.rs"]
 mod hostile;
 
@@ -37,12 +39,9 @@ fn sample() -> Vec<u8> {
     bytes
 }
 
+/// The harness's `kai_index`, with its work held to the input's size.
 fn read(bytes: &[u8]) {
-    let (opened, peak) = hostile::peak_alloc(|| open(bytes, &Header::default()));
-    if let Ok(opened) = opened {
-        assert!(opened.committed <= bytes.len());
-        assert!(opened.index.chunks() <= bytes.len());
-    }
+    let ((), peak) = hostile::peak_alloc(|| harness::kai_index(bytes));
     assert!(
         peak <= 16 * 1024 + 16 * bytes.len(),
         "{peak} bytes for {} bytes",
@@ -63,4 +62,18 @@ fn mutated_files_are_read_or_refused() {
     let sample = sample();
     hostile::fuzz(&sample, 13, 30_000, read);
     hostile::truncations(&sample, |_, cut| read(cut));
+}
+
+/// Writes the `kai_index` target's seeds to `$FUZZ_SEED_DIR/kai_index/`: the
+/// sample, a fresh file with no batch, and the sample with a torn tail.
+#[test]
+#[ignore = "writes the fuzz corpus seeds; fuzz.yml runs it"]
+fn write_fuzz_seeds() {
+    let dir = std::env::var("FUZZ_SEED_DIR").expect("FUZZ_SEED_DIR names the corpus folder");
+    let folder = std::path::Path::new(&dir).join("kai_index");
+    std::fs::create_dir_all(&folder).unwrap();
+    let sample = sample();
+    std::fs::write(folder.join("fresh"), fresh(&Header::default()).unwrap()).unwrap();
+    std::fs::write(folder.join("torn"), &sample[..sample.len() - 3]).unwrap();
+    std::fs::write(folder.join("sample"), sample).unwrap();
 }

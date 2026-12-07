@@ -1,0 +1,14 @@
+[package]
+name = "kaivtt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaivtt, WebVTT subtitles (P6 plan M-6, and B-17's track half): the header,
+# cues with ids, timings and settings, REGION and STYLE blocks kept as text,
+# cue text markup as a span tree, and the cues active at a time. Under
+# ceilings on input, cues, cue length and nesting. no_std with alloc; no
+# dependencies; host-tested.
+[lib]
+doctest = false

@@ -1,0 +1,160 @@
+//! kaiicc, an ICC colour-profile reader with a transform to sRGB.
+//!
+//! The caller hands over the raw profile bytes: PNG's `iCCP` inflated, or
+//! JPEG's APP2 chunks joined. Nothing here inflates or joins.
+//!
+//! - `Profile::parse` reads the 128-byte header (size, class, colour space,
+//!   PCS, version, `acsp`) and the tag table, and refuses a table whose tags
+//!   lie outside the profile, repeat a signature or overlap one another (two
+//!   tags with the very same offset and size share their data, which is
+//!   allowed: `rTRC`, `gTRC` and `bTRC` often do). It also reads `wtpt` and
+//!   `chad` when they are there.
+//! - `Profile::curve` reads a tone curve tag: `curv` (identity, a gamma, or a
+//!   table read with linear interpolation) or `para` (function types 0 to 4).
+//! - `Profile::to_srgb` builds a `Transform` from a matrix-and-curve RGB
+//!   profile (`rXYZ`, `gXYZ`, `bXYZ` and the three `TRC`s) or a gray one
+//!   (`kTRC`), and `Transform::apply` runs it over an RGBA8 buffer. Alpha is
+//!   left as it is. A gray profile reads the red channel and writes the same
+//!   value to all three.
+//!
+//! The transform: each channel goes through a 256-entry lookup to linear light
+//! (16 bits), a 3x3 matrix in 16.16 fixed point takes it through the profile
+//! connection space (D50 XYZ, where the colorants already are) to linear sRGB,
+//! and a 4097-entry table with linear interpolation does the sRGB encode.
+//! Per pixel there is only integer arithmetic. The floating point (the curves,
+//! the matrix, the table) is done once, when the transform is built, with a
+//! small `ln` and `exp` of its own since `core` has none. Rendering intent is
+//! relative colorimetric: the profile's white point and `chad` are read but not
+//! applied, and out-of-gamut colours are clipped. The colorants are taken as
+//! the PCS has them (D50): a v2 profile whose colorants are not adapted to D50
+//! gets a colour cast, as it does in lcms and skcms. A malformed `wtpt` or
+//! `chad` does not stop a profile from being read; `Profile::white_point` and
+//! `Profile::chad` report it.
+//!
+//! What is refused, by name:
+//! - `Unsupported(Cmyk)`, `Unsupported(Space(..))` for any other colour space,
+//!   `Unsupported(Class(..))` for a link, abstract or named-colour profile,
+//!   `Unsupported(Lut)` for a profile that has `A2B0`, `A2B1` or `A2B2` but not
+//!   the matrix tags (a profile that has both is read by its matrix),
+//!   `Unsupported(Pcs(..))` for an RGB matrix profile whose PCS is not XYZ,
+//!   `Unsupported(CurveType(..))` and `Unsupported(Para(..))` for a curve it
+//!   cannot read.
+//! - A file that lies: `NotIcc`, `Truncated`, `Size`, `Version`, `Header`,
+//!   `TagRange`, `TagOverlap`, `TagDuplicate`, `TagShort`, `TagType`,
+//!   `Divide` (a `para` that divides by zero), `Matrix` (colorants in a plane,
+//!   or a component outside -2 to 2), `Missing`, and the
+//!   ceilings (`TooBig`).
+//!
+//! The declared size bounds the profile: bytes after it are ignored, and a tag
+//! that reaches past it is a `TagRange` even if the buffer holds more.
+//!
+//! Every ceiling is checked before anything is allocated, and what is
+//! allocated (the tag list) follows `Limits::max_tags`, not the file. A curve
+//! of any length costs a fixed 256 reads. No input makes a panic, an
+//! out-of-range read or a NaN.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+mod curve;
+mod mathf;
+mod profile;
+mod transform;
+
+pub use curve::Curve;
+pub use profile::{Class, Header, Profile, Sig, Space, Xyz};
+pub use transform::Transform;
+
+/// Ceilings on what a profile may ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Bytes of profile.
+    pub max_input: usize,
+    /// Entries in the tag table.
+    pub max_tags: usize,
+    /// Entries in one `curv` table.
+    pub max_curve: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_input: 16 << 20,
+            max_tags: 256,
+            max_curve: 65536,
+        }
+    }
+}
+
+/// Which ceiling was hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ceiling {
+    Input,
+    Tags,
+    Curve,
+}
+
+/// What is valid but not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsupported {
+    /// A CMYK profile.
+    Cmyk,
+    /// Some other colour space.
+    Space(Space),
+    /// A link, abstract or named-colour profile.
+    Class(Class),
+    /// A lookup-table profile (`A2B0` and the like) without matrix tags.
+    Lut,
+    /// A matrix profile whose PCS is not XYZ.
+    Pcs(Space),
+    /// A tone curve of some other type.
+    CurveType(Sig),
+    /// A `para` function type above 4.
+    Para(u16),
+}
+
+/// Why a set of colorants cannot make a transform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatrixFault {
+    /// The three colorants lie in a plane. Not needed for safety (the colorants
+    /// are multiplied by, never inverted); such a profile cannot be right.
+    Singular,
+    /// A colorant component is outside -2 to 2.
+    Range,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Fewer bytes than a header and a tag count, a declared size past the
+    /// buffer, or a tag table past the declared size.
+    Truncated,
+    /// No `acsp` where the header has it.
+    NotIcc,
+    /// A declared size smaller than the header and tag count.
+    Size,
+    /// A major version other than 2 and 4.
+    Version(u8),
+    /// A class or PCS that no profile has.
+    Header,
+    TooBig(Ceiling),
+    /// A tag whose offset and size are not inside the profile after the table.
+    TagRange(Sig),
+    /// A tag that overlaps another without being the same span.
+    TagOverlap(Sig),
+    /// A signature twice in the table.
+    TagDuplicate(Sig),
+    /// A tag shorter than its type needs.
+    TagShort(Sig),
+    /// A tag whose type is not the one its signature calls for.
+    TagType(Sig),
+    /// A tag the transform needs and the profile lacks.
+    Missing(Sig),
+    /// A `para` curve that divides by zero.
+    Divide(Sig),
+    Matrix(MatrixFault),
+    Unsupported(Unsupported),
+    /// A buffer that is not a whole number of RGBA pixels.
+    Buffer,
+}

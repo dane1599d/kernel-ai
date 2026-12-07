@@ -1,0 +1,66 @@
+name: kaiaudio gate
+
+# P6 plan M-5's host gate for `kaiaudio` (Ogg Vorbis and FLAC decoding): clips
+# made on the runner by kaiaudio/ci/make_clips.py, encoded by the reference
+# `flac` and `oggenc`, decoded by kaiaudio and, for Vorbis, by the reference
+# `oggdec`. FLAC must equal the source PCM bit for bit; Vorbis must be the same
+# length as libvorbis's and within the bound in kaiaudio/tests/reference.rs.
+# No clip is committed and nothing is uploaded: the numbers are in this job's
+# log. Runs on a GitHub runner, never on a developer's PC.
+
+on:
+  pull_request:
+    paths:
+      - kaiaudio/**
+      - .github/workflows/kaiaudio-gate.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: The reference encoders and decoder
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq flac vorbis-tools
+          flac --version
+          oggenc --version | head -1
+          oggdec --version | head -1
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Make the clips
+        run: python3 kaiaudio/ci/make_clips.py /tmp/clips
+      - name: Encode, and decode with the reference
+        working-directory: /tmp/clips
+        run: |
+          for n in stereo44 mono22 stereo48 hot44 deep48 tiny22; do
+            flac --silent --best -o "$n.flac" "$n.wav"
+            flac --silent --test "$n.flac"
+          done
+          # Vorbis: several rates and qualities, so short and long windows and
+          # the floor and residue variants are all met. (deep48 is FLAC only; tiny22 has all its audio on one page.)
+          oggenc --quiet -q 3 -o stereo44.ogg stereo44.wav
+          oggenc --quiet -q -1 -o mono22.ogg mono22.wav
+          oggenc --quiet -q 8 -o stereo48.ogg stereo48.wav
+          oggenc --quiet -q 5 -o hot44.ogg hot44.wav
+          oggenc --quiet -q 3 -o tiny22.ogg tiny22.wav
+          cp stereo44.wav low44.wav
+          oggenc --quiet -q 0 -o low44.ogg low44.wav
+          for f in *.ogg; do
+            oggdec --quiet -R -b 16 -e 0 -s 1 -o "${f%.ogg}.ref" "$f"
+          done
+          ls -l
+      - name: Run the gate
+        env:
+          KAIAUDIO_CLIPS: /tmp/clips
+        run: cargo test -p kaiaudio --release --test reference --locked -- --nocapture
+      - name: The rest of the crate's tests
+        run: cargo test -p kaiaudio --release --locked

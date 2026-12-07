@@ -157,6 +157,10 @@ fn request_of(args: &[Val]) -> Result<NetRequest, &'static str> {
         },
         Some(_) => return Err("the range is out of shape"),
     };
+    // A HEAD has no body to range over, and fetch's line takes a range on a
+    // GET only: kept, the request would fail as `bad-url` after the person
+    // was asked about its host (bug-hunt-6 H6-15).
+    let range = range.filter(|_| !head);
     // A longer URL is kept empty: comphost answers it `bad-url`, and the
     // queue never holds more than its bound in URLs.
     let url = match url.len() <= MAX_URL {
@@ -175,10 +179,10 @@ pub(crate) fn fetch(
 ) -> Result<(), Error> {
     let core = params.iter().map(core_of).collect::<Result<Vec<_>, _>>()?;
     let func = entry.func(String::new());
-    let mut guest = InCall {
-        caller: &mut caller,
-    };
+    let mut guest = InCall::new(&mut caller);
     let (args, _) = appabi::lift_args(&mut guest, &func, &core).map_err(|t| Error::new(t.0))?;
+    let lifted = guest.fuel;
+    crate::instance::charge(&mut caller, lifted)?;
     let request = request_of(&args).map_err(|why| Error::new(format!("{NET} fetch: {why}")))?;
     let ticket = caller.data_mut().net.push(request)?;
     let [result] = results else {
@@ -188,9 +192,11 @@ pub(crate) fn fetch(
     Ok(())
 }
 
-/// Whether `grants` lets an app import `kai:net/http`.
+/// Whether `grants` lets a component import `kai:net/http`: an app with the
+/// net grant, or an agent, whose world has it from `kai:agent@0.1.1` and
+/// whose network comphost holds to its own record (`crate::agent`).
 pub(crate) fn granted(grants: Grants) -> bool {
-    grants.net
+    grants.net || grants.agent
 }
 
 impl CoreInstance {

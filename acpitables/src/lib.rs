@@ -1,6 +1,8 @@
 //! Minimal ACPI reader: walks RSDP, then XSDT or RSDT, and extracts what the kernel
 //! needs from the MADT (local APIC, I/O APICs, ISA interrupt overrides, CPUs) and the
 //! HPET table, and from the FADT the reset register and the 8042 flag ([`fadt`]).
+//! [`ivrs`] reads an AMD IOMMU's IVRS table, which [`parse`] keeps in
+//! [`Platform::ivrs`] for `amdvi`.
 //! No AML. Host-tested against synthetic tables. [`hpet_counter`]
 //! reads the HPET's main counter so a device that splits the read never tears it.
 
@@ -10,10 +12,13 @@ extern crate alloc;
 
 pub mod fadt;
 pub mod hpet_counter;
+pub mod ivrs;
 
 use alloc::vec::Vec;
 
 /// Reads physical memory. The kernel maps pages on demand; tests use a fake.
+/// Tables may name any 64-bit address: `read` returns `None`, never panics, for
+/// a range it cannot map (past 2^64 or past the CPU's physical address width).
 pub trait PhysMem {
     fn read(&self, phys: u64, len: usize) -> Option<&[u8]>;
 }
@@ -80,6 +85,15 @@ pub struct Platform {
     pub reset: Option<fadt::Reset>,
     /// The FADT says the machine has no 8042 keyboard controller.
     pub no_8042: bool,
+    /// The FADT's ACPI PM timer: the reference clock when there is no HPET.
+    pub pm_timer: Option<fadt::PmTimer>,
+    /// The IVRS, if the firmware has one: the AMD IOMMUs ([`ivrs`]).
+    pub ivrs: Option<ivrs::Ivrs>,
+    /// Damaged optional tables (FADT, MCFG, IVRS) left out, as if absent, with why; at
+    /// most [`MAX_IGNORED`]. ACPICA too only warns about them.
+    pub ignored: Vec<(&'static str, Error)>,
+    /// The RSDP's OEM ID: who wrote the tables ("VBOX  " for VirtualBox).
+    pub oem_id: [u8; 6],
 }
 
 /// How an ISA IRQ reaches the I/O APIC.
@@ -91,6 +105,13 @@ pub struct Route {
 }
 
 impl Platform {
+    /// Whether VirtualBox wrote the tables: it can show KVM's CPUID signature
+    /// (`--paravirtprovider kvm`, its default for Linux guests) while its TSC
+    /// runs slow after power-on (#1628's review).
+    pub fn virtualbox(&self) -> bool {
+        &self.oem_id == b"VBOX  "
+    }
+
     /// ISA IRQs are edge-triggered and active-high unless the MADT overrides them.
     pub fn isa_route(&self, irq: u8) -> Route {
         match self.overrides.iter().find(|o| o.irq == irq) {
@@ -117,11 +138,14 @@ impl Platform {
     }
 }
 
-const SDT_HEADER_LEN: usize = 36;
+pub(crate) const SDT_HEADER_LEN: usize = 36;
 
 /// The longest table read. The MADT of a machine with a thousand CPUs is under
 /// 20 KiB; a table's length is a u32, so firmware could otherwise claim 4 GiB.
 pub const MAX_TABLE_LEN: usize = 1 << 20;
+
+/// The most damaged tables [`Platform::ignored`] lists.
+pub const MAX_IGNORED: usize = 8;
 
 /// The MADT's header, local APIC address and flags, before its entries.
 const MADT_ENTRIES: usize = SDT_HEADER_LEN + 8;
@@ -148,6 +172,7 @@ pub fn parse(mem: &impl PhysMem, rsdp: u64) -> Result<Platform, Error> {
     let root_table = table(mem, root)?;
     let entries = &root_table[SDT_HEADER_LEN..];
     let mut platform = Platform::default();
+    platform.oem_id.copy_from_slice(&head[9..15]);
     let mut found_madt = false;
     for chunk in entries.chunks_exact(entry_size) {
         let address = if entry_size == 8 {
@@ -169,8 +194,21 @@ pub fn parse(mem: &impl PhysMem, rsdp: u64) -> Result<Platform, Error> {
                     platform.hpet = Some(u64_at(hpet, 44));
                 }
             }
-            b"MCFG" => parse_mcfg(table(mem, address)?, &mut platform),
-            b"FACP" => fadt::apply(table(mem, address)?, &mut platform),
+            // Optional tables: a damaged one is left out, not fatal.
+            b"MCFG" => match table(mem, address) {
+                Ok(bytes) => parse_mcfg(bytes, &mut platform),
+                Err(error) => ignore(&mut platform, "MCFG", error),
+            },
+            b"FACP" => match table(mem, address) {
+                Ok(bytes) => fadt::apply(bytes, &mut platform),
+                Err(error) => ignore(&mut platform, "FACP", error),
+            },
+            b"IVRS" => match table(mem, address).map(ivrs::parse) {
+                Ok(Ok(read)) => platform.ivrs = Some(read),
+                // `table` checked the signature, length and checksum already.
+                Ok(Err(_)) => ignore(&mut platform, "IVRS", Error::BadChecksum("IVRS")),
+                Err(error) => ignore(&mut platform, "IVRS", error),
+            },
             _ => {}
         }
     }
@@ -196,6 +234,13 @@ fn table(mem: &impl PhysMem, address: u64) -> Result<&[u8], Error> {
         Ok(bytes)
     } else {
         Err(Error::BadChecksum("system description table"))
+    }
+}
+
+/// Notes that the optional table `signature` was left out, and why.
+fn ignore(platform: &mut Platform, signature: &'static str, error: Error) {
+    if platform.ignored.len() < MAX_IGNORED {
+        platform.ignored.push((signature, error));
     }
 }
 
@@ -351,6 +396,7 @@ mod tests {
         mem[0x600..0x600 + mcfg.len()].copy_from_slice(&mcfg);
         let mut rsdp = vec![0u8; 36];
         rsdp[..8].copy_from_slice(b"RSD PTR ");
+        rsdp[9..15].copy_from_slice(b"KAITST");
         rsdp[15] = 2;
         rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
         rsdp[24..32].copy_from_slice(&0x100u64.to_le_bytes());
@@ -369,6 +415,12 @@ mod tests {
         assert_eq!(platform.io_apics[0].address, 0xFEC0_0000);
         assert_eq!(platform.overrides.len(), 2);
         assert_eq!(platform.hpet, Some(0xFED0_0000));
+        assert_eq!(&platform.oem_id, b"KAITST");
+        let vbox = Platform {
+            oem_id: *b"VBOX  ",
+            ..Platform::default()
+        };
+        assert!(vbox.virtualbox() && !platform.virtualbox());
         assert_eq!(
             platform.ecam,
             vec![Ecam {

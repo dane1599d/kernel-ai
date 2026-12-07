@@ -1,8 +1,8 @@
 //! Build and run tool for Kernel AI.
 //!
 //! cargo xtask build [--release] [--spikes] [--out DIR]
-//! cargo xtask run   [--release] [--spikes] [--accel auto|kvm|whpx|tcg] [--cpus N] [--mem SIZE] [--llm IP:PORT] [--model NAME] [--edit] [--gpu] [--model-disk PATH | --local ID [--store DIR]] [--workload A|B|C [--seed N]]
-//! cargo xtask test  [--release] [--accel auto|kvm|whpx|tcg] [--timeout SECS] [--cpus N] [--mem SIZE] [--shard K/N] [--prebuilt DIR --prebuilt-sha SHA]
+//! cargo xtask run   [--release] [--spikes] [--accel auto|kvm|whpx|tcg] [--cpus N] [--mem SIZE] [--llm IP:PORT] [--model NAME] [--edit] [--gpu] [--headless] [--model-disk PATH | --local ID [--store DIR]] [--workload A|B|C [--seed N]]
+//! cargo xtask test  [--release] [--accel auto|kvm|whpx|tcg] [--timeout SECS] [--cpus N] [--mem SIZE] [--cpu-model NAME] [--no-8042] [--no-hpet] [--shard K/N] [--prebuilt DIR --prebuilt-sha SHA]
 //! cargo xtask soak  [--accel auto|kvm|whpx|tcg]   (10-minute storm, M5 exit test)
 //! (`--accel wsl` on Windows: QEMU with KVM inside WSL2; see wsl/launch.rs)
 //! cargo xtask smoke   (the live, edit and boot manifest scenarios on the host only, no QEMU)
@@ -27,9 +27,13 @@
 //! cargo xtask decisions [render | check [--base REV [--deny-new-rows]] | new <slug>]   (new decision rows, one file each in docs/decisions/rows/; see decisions.rs)
 //! cargo xtask fs mkfs|import|ls|cat|check|replay ...   (kaifs data disks on the host, no WSL; see fs/mod.rs)
 //! cargo xtask release-image [--test-root] [--out PATH]   (the release image and its NOTICES.txt; release.yml runs it)
+//! cargo xtask image-hashes list IMAGE | compare LABEL=LISTING...   (the release image's hashes by partition and file, for repro.yml; see image_hashes.rs)
 //! cargo xtask release-boot --image PATH --model PATH [--accel kvm|tcg] [--timeout SECS]   (boots a --test-root image and imports the model; see release_boot.rs)
 //! cargo xtask release-repo prepare|prepare-timestamp|assemble [--dir DIR] | check   (the founder-signed release/pkgrepo; see release_repo/mod.rs)
+//! cargo xtask release notes [REV]   (a Markdown draft of the release notes from the pins; see release_notes.rs)
+//! cargo xtask release check [REV]   (the v0.1 checklist lines a machine checks, each met, missing or the founder's; see release_check.rs)
 //! cargo xtask limine   (fetches and checks Limine's pinned files, for the release's source tarball)
+//! cargo xtask wpt commit | run --wpt DIR [--renderer stub] [--filter PREFIX]... [--limit N] [--out DIR]   (WPT reftests at a pinned commit, P6 G10; web-wpt.yml only; see wpt/mod.rs)
 //!
 //! `test` boots the kernel headless once per test case (boot and memory checks,
 //! page fault, double fault, write-protect, stack overflow, 60 s timer, keyboard,
@@ -45,6 +49,7 @@ mod appgate;
 mod blklog;
 mod boot_smoke;
 mod buildsvc;
+mod case_disks;
 mod cases;
 mod cc;
 mod components;
@@ -52,6 +57,7 @@ mod decisions;
 mod disk;
 mod doctor;
 mod edit_smoke;
+mod embed;
 mod esp;
 mod floatguard;
 mod fluency;
@@ -62,6 +68,7 @@ mod hang;
 mod httpd;
 mod icount;
 mod image;
+mod image_hashes;
 mod kai_actions;
 mod latency;
 mod licences;
@@ -80,34 +87,46 @@ mod pkgrepo;
 mod prebuilt;
 mod qemu;
 mod query_eval;
+#[cfg(test)]
+mod readme_lint;
 mod relay;
 mod release_boot;
+mod release_check;
 mod release_image;
+mod release_notes;
 mod release_repo;
 mod reuse;
 mod screen;
 mod smoke;
 mod strip;
 mod tokens;
+mod tools;
 mod tune;
 mod userbuild;
 mod vbox;
+#[allow(dead_code)] // The hypervisor run loop's case boots it (P6 row 3).
+mod vmguest;
 mod wit;
 mod wit_tables;
+#[cfg(test)]
+mod workflow_lint;
+mod wpt;
 mod wsl;
 
+use case_disks::{damage_hint, store_model, update_disk, update_image};
 use options::{Accel, Options, Task, parse_args};
-use sha2::{Digest, Sha256};
+pub(crate) use tools::{
+    Firmware, build_kernel, ensure_limine, find_firmware, find_qemu, resolve_accel, sha256_hex,
+    workspace_root,
+};
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use std::{env, fs};
+use std::env;
 
 pub(crate) const LIMINE_VERSION: &str = "12.9.3";
-const LIMINE_SHA256: &str = "9f42fe9ea2e84d71056529969b1d5c24ba9a2287ffcc01bcce58b0ef8aa98b1d";
 pub(crate) const KERNEL_TARGET: &str = "x86_64-unknown-none";
 
 fn main() -> ExitCode {
@@ -122,6 +141,7 @@ fn main() -> ExitCode {
         Some("actbench") => actbench::main(&args[1..], &workspace_root().join("target")),
         Some("groups") => groups::main(&args[1..], &workspace_root().join("target")),
         Some("latency") => latency::main(&args[1..]),
+        Some("embed") => embed::main(&args[1..]),
         Some("doctor") => doctor::main(&args[1..]),
         Some("vbox") => vbox::main(&args[1..]),
         Some("ccwasm") => cc::main(&args[1..], &workspace_root()),
@@ -133,10 +153,16 @@ fn main() -> ExitCode {
         Some("wit-check") => wit::main(&args[1..]),
         Some("wit-tables") => wit_tables::main(&args[1..]),
         Some("fs") => fs_tool::main(&args[1..]),
+        Some("wpt") => wpt::main(&args[1..]),
         Some("pkgrepo") => pkgrepo::main(&args[1..]),
         Some("release-image") => release_image::main(&args[1..]),
+        Some("image-hashes") => image_hashes::main(&args[1..]),
         Some("release-boot") => release_boot::main(&args[1..]),
         Some("release-repo") => release_repo::main(&args[1..]),
+        Some("release") => match args.get(1).map(String::as_str) {
+            Some("notes") => release_notes::main(&args[2..]),
+            _ => release_check::main(&args[1..]),
+        },
         // The release's source tarball carries Limine's pinned files (ADR 0009 D7).
         Some("limine") => ensure_limine(&workspace_root().join("target"))
             .map(|efi| println!("xtask: Limine {LIMINE_VERSION} at {}", efi.display())),
@@ -205,7 +231,12 @@ fn execute(options: &Options) -> Result<(), String> {
     modules = shared;
     // The built-in apps as the image's signed repository (ADR 0011 §8).
     let mut image = pkgrepo::image(&root, &versions)?;
-    modules.extend(versions);
+    // An offered test agent rides in the repository alone, not on the
+    // drive as well (r252).
+    let drive = versions
+        .into_iter()
+        .filter(|m| !components::agents::is_offer_file(&m.path));
+    modules.extend(drive);
     let repository = std::mem::take(&mut image.modules);
     let mut modules = crate::image::modules::image_modules(
         crate::image::modules::Image::Run,
@@ -256,7 +287,7 @@ fn execute(options: &Options) -> Result<(), String> {
         esp::make_esp(&esp, &kernel, &modules, &efi, &cmdline)?;
         let firmware = wsl::firmware(wsl.as_ref(), &qemu, &target_dir)?;
         let sizing = qemu::run_sizing(accel, options.sizing, disk.is_some());
-        let mut args = qemu::args(&firmware, accel, false, disk.as_ref(), sizing);
+        let mut args = qemu::args(&firmware, accel, options.headless, disk.as_ref(), sizing);
         let data = options
             .data_disk
             .clone()
@@ -422,7 +453,7 @@ fn execute(options: &Options) -> Result<(), String> {
                 case.name,
                 buildsvc::redact(&cmdline)
             );
-            let record = image::slots::slot_record(&root, SLOT_RELEASE_SEQ);
+            let record = image::slots::slot_record(&root, SLOT_RELEASE_SEQ)?;
             if case.slots {
                 modules.push(esp::Module {
                     // `kernel/src/slots.rs` finds it by this path.
@@ -490,13 +521,9 @@ fn execute(options: &Options) -> Result<(), String> {
                 }
                 _ => None,
             };
-            if let Some(package) = case.tampered {
-                pkgrepo::flip(&mut modules, package)?;
-            }
+            pkgrepo::for_case(&mut modules, &mut image, case)?;
             esp::make_esp(&esp, &kernel, &modules, &efi, &cmdline)?;
-            if let Some(package) = case.tampered {
-                pkgrepo::flip(&mut modules, package)?;
-            }
+            pkgrepo::for_case(&mut modules, &mut image, case)?;
             modules.truncate(shared);
             let firmware = wsl::firmware(wsl.as_ref(), &qemu, &target_dir)?;
             // A chained slot boot starts on the variables the last boot left.
@@ -518,6 +545,10 @@ fn execute(options: &Options) -> Result<(), String> {
                     .max(Some(cases::CASE_MEMORY_MIB))
                     .max(case.memory_mib)
                     .max(model_mib.map(cases::with_case_room)),
+                cpus: case.cpus.or(options.sizing.cpus),
+                no_8042: case.no_8042 || options.sizing.no_8042,
+                no_hpet: case.no_hpet || options.sizing.no_hpet,
+                iommu: case.iommu,
                 ..options.sizing
             };
             let mut args = qemu::args(&firmware, accel, true, disk.as_ref(), sizing);
@@ -527,7 +558,7 @@ fn execute(options: &Options) -> Result<(), String> {
             }
             if let Some(data) = case.data {
                 if fresh {
-                    blklog::prepare_sized(&target_dir, data, case.data_mib)?;
+                    blklog::prepare_sized(&target_dir, data, case.data_mib, case.four_k)?;
                     if let Some(model) = &store {
                         let image = target_dir.join(blklog::IMAGE);
                         store_model(&image, model.path())?;
@@ -536,7 +567,7 @@ fn execute(options: &Options) -> Result<(), String> {
                         }
                     }
                 }
-                args.extend(blklog::qemu_args(data));
+                args.extend(blklog::qemu_args_in(data, case.four_k));
             }
             if case.image {
                 qemu::boot_from_image(&mut args, &esp, &target_dir)?;
@@ -548,7 +579,14 @@ fn execute(options: &Options) -> Result<(), String> {
                     &target_dir,
                     &cmdline,
                     &record,
-                    case.keeps_slot_b,
+                    fresh,
+                    qemu::BootDisk {
+                        nvme: case.boot_nvme,
+                        four_k: case.four_k,
+                        data: case.boot_data,
+                        keep_b: case.keeps_slot_b,
+                        slot_b: case.slot_b,
+                    },
                 )?;
             }
             if let Some(name) = &update_disk {
@@ -568,8 +606,12 @@ fn execute(options: &Options) -> Result<(), String> {
             if case.gpu {
                 args.extend(screen::gpu_args());
             }
+            args.extend(qemu::rtc_args(case.rtc_ahead));
             if case.rng {
                 args.extend(["-device".to_string(), "virtio-rng-pci".to_string()]);
+            }
+            if case.iommu_platform {
+                qemu::net::confinable(&mut args)?;
             }
             if case.bridge {
                 qemu::net_behind_bridge(&mut args);
@@ -586,7 +628,7 @@ fn execute(options: &Options) -> Result<(), String> {
             }
             args.push("-monitor".into());
             args.push(format!("tcp:127.0.0.1:{monitor},server=on,wait=off"));
-            let (input, qmp) = qemu::input_args(case)?;
+            let (input, qmp) = qemu::input_args(case, sizing.no_8042)?;
             args.extend(input);
             let args = wsl::wrap(wsl.as_ref(), args)?;
             let run = qemu::TestRun {
@@ -603,7 +645,7 @@ fn execute(options: &Options) -> Result<(), String> {
                 contains: disk
                     .as_ref()
                     .map_or_else(Vec::new, disk::ModelDisk::console_text),
-                cut: cutting.then(|| (format!("files: boot {boot}:"), cut_delay(case.name, boot))),
+                cut: cutting.then(|| (cases::cut_line(boot), cut_delay(case.name, boot))),
                 capture: case.differs.map(|text| (text, Arc::new(Mutex::new(None)))),
             };
             let requests = mock.requests();
@@ -617,7 +659,7 @@ fn execute(options: &Options) -> Result<(), String> {
                 false => result,
             };
             let result = result
-                .and_then(|()| differs(&run, &mut sample))
+                .and_then(|()| differs(&run, &mut sample, case.near_pct))
                 .and_then(|()| after(&service))
                 .and_then(|()| match case.data {
                     Some(
@@ -627,8 +669,16 @@ fn execute(options: &Options) -> Result<(), String> {
                     ) => blklog::check_data(&target_dir, data, expect),
                     _ => Ok(()),
                 })
+                .and_then(|()| match case.data_check {
+                    Some(check) => check(&target_dir.join(blklog::IMAGE)),
+                    None => Ok(()),
+                })
                 .and_then(|()| match case.screen {
                     Some(expect) => screen::check(&target_dir, expect),
+                    None => Ok(()),
+                })
+                .and_then(|()| match &https_mock {
+                    Some(mock) => cases::check_posts(case.posts, &mock.served()),
                     None => Ok(()),
                 })
                 .and_then(|()| match mock.requests() - requests {
@@ -693,185 +743,19 @@ fn llm_cmdline(llm: Option<&str>, model: Option<&str>) -> String {
     args.join(" ")
 }
 
-pub(crate) fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("xtask lives one level below the workspace root")
-        .to_path_buf()
-}
-
-pub(crate) fn build_kernel(root: &Path, options: &Options) -> Result<PathBuf, String> {
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let mut command = Command::new(cargo);
-    command
-        .current_dir(root)
-        .env("KAI_COMMIT", esp::commit_id(root))
-        .args(["build", "-p", "kernel", "--target", KERNEL_TARGET]);
-    if options.release {
-        command.arg("--release");
-    }
-    if options.spikes {
-        command.args(["--features", "spikes"]);
-    }
-    let status = command
-        .status()
-        .map_err(|e| format!("cannot run cargo: {e}"))?;
-    if !status.success() {
-        return Err("kernel build failed".into());
-    }
-    let profile = if options.release { "release" } else { "debug" };
-    Ok(root
-        .join("target")
-        .join(KERNEL_TARGET)
-        .join(profile)
-        .join("kernel"))
-}
-
-/// Downloads Limine's prebuilt binaries once, verifies the pinned checksum, and returns BOOTX64.EFI.
-pub(crate) fn ensure_limine(target_dir: &Path) -> Result<PathBuf, String> {
-    let dir = target_dir.join(format!("limine-{LIMINE_VERSION}"));
-    let efi = dir.join("limine-binary").join("BOOTX64.EFI");
-    if efi.exists() {
-        return Ok(efi);
-    }
-    fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let archive = "limine-binary.tar.gz";
-    let url = format!(
-        "https://github.com/Limine-Bootloader/Limine/releases/download/v{LIMINE_VERSION}/{archive}"
-    );
-    println!("xtask: downloading {url}");
-    run_checked(
-        Command::new("curl")
-            .current_dir(&dir)
-            // GitHub refuses release downloads now and then (a 403 or a 5xx under
-            // CI load, 2026-11-14); the checksum below holds whatever arrives.
-            .args([
-                "-sSLf",
-                "--retry",
-                "5",
-                "--retry-all-errors",
-                "--retry-delay",
-                "5",
-                "-o",
-                archive,
-                &url,
-            ]),
-    )?;
-    let bytes = fs::read(dir.join(archive)).map_err(|e| format!("cannot read {archive}: {e}"))?;
-    let actual = sha256_hex(&bytes);
-    if actual != LIMINE_SHA256 {
-        let _ = fs::remove_file(dir.join(archive));
-        return Err(format!(
-            "Limine checksum mismatch: expected {LIMINE_SHA256}, got {actual}"
-        ));
-    }
-    run_checked(
-        Command::new(tar_program())
-            .current_dir(&dir)
-            .args(["-xzf", archive]),
-    )?;
-    if efi.exists() {
-        Ok(efi)
-    } else {
-        Err(format!("{} missing after extraction", efi.display()))
-    }
-}
-
-/// On Windows, use the system bsdtar; Git's GNU tar misreads drive-letter paths.
-fn tar_program() -> &'static str {
-    if cfg!(windows) {
-        "C:\\Windows\\System32\\tar.exe"
-    } else {
-        "tar"
-    }
-}
-
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-fn find_qemu() -> Result<PathBuf, String> {
-    if let Ok(path) = env::var("QEMU") {
-        return Ok(PathBuf::from(path));
-    }
-    let on_path = Command::new("qemu-system-x86_64")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if on_path {
-        return Ok(PathBuf::from("qemu-system-x86_64"));
-    }
-    let windows_default = PathBuf::from("C:\\Program Files\\qemu\\qemu-system-x86_64.exe");
-    if windows_default.exists() {
-        return Ok(windows_default);
-    }
-    Err("QEMU not found: install qemu-system-x86_64 or set QEMU to its path".into())
-}
-
-/// This build as a slot image of the next release, and that release's number:
-/// what an update disk carries, and what the HTTPS mock serves as the online
-/// repository's `slot.img`. The image's bundle carries its own `kai.slot`
-/// naming that release.
-fn update_image(
-    root: &Path,
-    target_dir: &Path,
-    kernel: &Path,
-    modules: &[esp::Module],
-    efi: &Path,
-) -> Result<(Vec<u8>, u32), String> {
-    let release = SLOT_RELEASE_SEQ + 1;
-    let record = image::slots::slot_record(root, release);
-    let mut files: Vec<&esp::Module> = modules.iter().filter(|m| m.path != "kai.slot").collect();
-    let slot_file = esp::Module {
-        path: "kai.slot".into(),
-        bytes: record.clone().into_bytes(),
-    };
-    files.push(&slot_file);
-    let staging = target_dir.join("esp-update");
-    esp::make_esp(&staging, kernel, &files, efi, "")?;
-    Ok((image::slots::slot_image(&staging, &record)?, release))
-}
-
-/// Builds `target/update.img` for a case: this build as a slot image of the
-/// next release, signed by the run's test root (`image/update_disk.rs`). The
-/// image's bundle carries its own `kai.slot` naming that release.
-fn update_disk(
-    root: &Path,
-    target_dir: &Path,
-    kernel: &Path,
-    modules: &[esp::Module],
-    efi: &Path,
-    update: cases::UpdateDisk,
-) -> Result<String, String> {
-    let (image, release) = update_image(root, target_dir, kernel, modules, efi)?;
-    let disk = image::update_disk::test_root()?.disk(&image, release, update.tampered)?;
-    let name = String::from("update.img");
-    fs::write(target_dir.join(&name), &disk).map_err(|e| format!("cannot write {name}: {e}"))?;
-    println!(
-        "xtask: update disk {name}: release {release}, {} MiB{}",
-        disk.len() >> 20,
-        if update.tampered {
-            ", one byte of the image flipped"
-        } else {
-            ""
-        }
-    );
-    Ok(name)
-}
-
 /// The release a test build's slots hold (ADR 0008 `release_seq`).
 const SLOT_RELEASE_SEQ: u32 = 1;
 /// Where a chained slot case keeps the variable store between its boots.
 const SLOT_VARS: &str = "slot-vars.fd";
 
 /// A case's `differs` line: kept from its first boot, and on the next boot it
-/// must not be the same (two boots' ENTROPY samples).
-fn differs(run: &qemu::TestRun, sample: &mut Option<String>) -> Result<(), String> {
+/// must not be the same (two boots' ENTROPY samples), or with `near_pct`, must
+/// start with a number that close to the first's.
+fn differs(
+    run: &qemu::TestRun,
+    sample: &mut Option<String>,
+    near_pct: Option<u64>,
+) -> Result<(), String> {
     let Some((text, slot)) = &run.capture else {
         return Ok(());
     };
@@ -883,6 +767,9 @@ fn differs(run: &qemu::TestRun, sample: &mut Option<String>) -> Result<(), Strin
         return Err(format!("FAIL: no kernel line contained {text:?}"));
     };
     match sample.replace(got.clone()) {
+        Some(previous) if near_pct.is_some() => {
+            cases::near(text, &previous, &got, near_pct.unwrap_or(0))
+        }
         Some(previous) if previous == got => Err(format!(
             "FAIL: both boots printed {text:?} with the same {got:?}"
         )),
@@ -894,126 +781,8 @@ fn differs(run: &qemu::TestRun, sample: &mut Option<String>) -> Result<(), Strin
     }
 }
 
-/// UEFI firmware: a read-only code image plus a fresh writable copy of the variable store.
-struct Firmware {
-    code: PathBuf,
-    vars: PathBuf,
-}
-
-fn find_firmware(qemu: &Path, target_dir: &Path) -> Result<Firmware, String> {
-    let qemu_share = qemu
-        .parent()
-        .map(|dir| dir.join("share"))
-        .unwrap_or_default();
-    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if let (Ok(code), Ok(vars)) = (env::var("OVMF_CODE"), env::var("OVMF_VARS")) {
-        candidates.push((code.into(), vars.into()));
-    }
-    for (code, vars) in wsl::probe::LINUX_OVMF {
-        candidates.push((code.into(), vars.into()));
-    }
-    candidates.push((
-        qemu_share.join("edk2-x86_64-code.fd"),
-        qemu_share.join("edk2-i386-vars.fd"),
-    ));
-    let (code, vars_template) = candidates
-        .into_iter()
-        .find(|(code, vars)| code.exists() && vars.exists())
-        .ok_or("UEFI firmware not found: install OVMF or set OVMF_CODE and OVMF_VARS")?;
-    let vars = target_dir.join("ovmf-vars.fd");
-    esp::copy(&vars_template, &vars)?;
-    Ok(Firmware { code, vars })
-}
-
-fn resolve_accel(requested: Accel) -> Accel {
-    if requested != Accel::Auto {
-        return requested;
-    }
-    let kvm_usable = cfg!(target_os = "linux")
-        && fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/kvm")
-            .is_ok();
-    if kvm_usable { Accel::Kvm } else { Accel::Tcg }
-}
-
-fn run_checked(command: &mut Command) -> Result<(), String> {
-    let status = command
-        .status()
-        .map_err(|e| format!("cannot run {command:?}: {e}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("{command:?} failed with {status}"))
-    }
-}
-
-/// Makes `image` a kaifs data disk holding `model` in its model store, named
-/// in `kai-modelhint 1`: `xtask fs mkfs`, then `import --model`.
-/// Flips one bit of the FNV-1a64 in `image`'s `kai-modelhint 1` and writes it
-/// back with a good CRC, so the hint still verifies but no longer matches the
-/// model (`xtask fs mkfs` puts `kai-data` at 2 MiB).
-fn damage_hint(image: &std::path::Path) -> Result<(), String> {
-    use std::io::{Read, Seek, SeekFrom, Write};
-    let shown = image.display();
-    let at = SeekFrom::Start(blklog::DATA_FIRST * 512);
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(image)
-        .map_err(|e| format!("{shown}: {e}"))?;
-    let mut sector = [0u8; 512];
-    file.seek(at)
-        .and_then(|_| file.read_exact(&mut sector))
-        .map_err(|e| format!("{shown}: {e}"))?;
-    let mut hint = kabi::modelhint::Hint::decode(&sector)
-        .ok_or_else(|| format!("{shown}: no kai-modelhint 1 at kai-data's start"))?;
-    hint.fnv ^= 1;
-    file.seek(at)
-        .and_then(|_| file.write_all(&hint.encode()))
-        .and_then(|_| file.sync_all())
-        .map_err(|e| format!("{shown}: {e}"))
-}
-
-fn store_model(image: &std::path::Path, model: &std::path::Path) -> Result<(), String> {
-    let image = image.display().to_string();
-    let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    fs_tool::main(&words(&["mkfs", &image, "--size", "64", "--force"]))?;
-    let model = model.display().to_string();
-    fs_tool::main(&words(&["import", "--model", &image, &model]))
-}
-
 #[cfg(test)]
 mod tests {
-
-    #[test]
-    fn a_damaged_hint_still_verifies_but_names_another_fnv() {
-        use std::io::{Read, Seek, SeekFrom};
-        let dir = std::env::temp_dir().join(format!("kai-hint-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (image, model) = (dir.join("kai-data.img"), dir.join("model.gguf"));
-        let mut bytes = b"GGUF\x03\0\0\0".to_vec();
-        bytes.resize(100_000, 7);
-        std::fs::write(&model, &bytes).unwrap();
-        super::store_model(&image, &model).unwrap();
-        let hint = || {
-            let mut file = std::fs::File::open(&image).unwrap();
-            let mut sector = [0u8; 512];
-            file.seek(SeekFrom::Start(super::blklog::DATA_FIRST * 512))
-                .unwrap();
-            file.read_exact(&mut sector).unwrap();
-            kabi::modelhint::Hint::decode(&sector).unwrap()
-        };
-        let good = hint();
-        assert_eq!(good.len, 100_000);
-        super::damage_hint(&image).unwrap();
-        let bad = hint();
-        assert_eq!(bad.fnv, good.fnv ^ 1);
-        assert_eq!((bad.len, bad.sha256), (good.len, good.sha256));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
     use super::*;
 
     #[test]
@@ -1024,45 +793,5 @@ mod tests {
         assert!(conf.contains("cmdline: test"));
         assert!(conf.contains("module_path: boot():/boot/kernel.lines\n"));
         assert!(conf.contains("module_path: boot():/boot/user/llm.elf\n"));
-    }
-
-    #[test]
-    fn sha256_matches_known_vector() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
-    fn qemu_args_use_relative_drives_and_debug_exit() {
-        let firmware = Firmware {
-            code: PathBuf::from("code.fd"),
-            vars: PathBuf::from("target/ovmf-vars.fd"),
-        };
-        let list = qemu::args(&firmware, Accel::Tcg, true, None, Default::default());
-        assert!(list.contains(&"format=raw,file=fat:rw:esp".to_string()));
-        assert!(list.windows(2).any(|w| w[0] == "-m" && w[1] == "512M"));
-        let sized = options::Sizing {
-            cpus: Some(8),
-            mem_mib: Some(6144),
-        };
-        let big = qemu::args(&firmware, Accel::Kvm, true, None, sized);
-        assert!(big.windows(2).any(|w| w[0] == "-m" && w[1] == "6144M"));
-        assert!(big.windows(2).any(|w| w[0] == "-smp" && w[1] == "8"));
-        let small = options::Sizing {
-            cpus: None,
-            mem_mib: Some(256),
-        };
-        // Never below what the base system (or a model disk) needs.
-        let floor = qemu::args(&firmware, Accel::Kvm, true, None, small);
-        assert!(floor.windows(2).any(|w| w[0] == "-m" && w[1] == "512M"));
-        assert!(!list.iter().any(|arg| arg == "-blockdev"));
-        assert!(list.contains(&"isa-debug-exit,iobase=0xf4,iosize=0x04".to_string()));
-        assert!(list.windows(2).any(|w| w[0] == "-accel" && w[1] == "tcg"));
-        assert!(
-            list.windows(2)
-                .any(|w| w[0] == "-display" && w[1] == "none")
-        );
     }
 }

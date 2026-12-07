@@ -287,3 +287,29 @@ fn the_diff_rebuilds_the_new_tree_from_any_old_one() {
     }
     assert!(diff(&trees[2], &trees[2]).is_empty());
 }
+
+/// The host takes each change as it comes: after a refused put, the removes
+/// before it are done, and the next present must not send them again.
+#[test]
+fn a_put_refused_after_a_remove_leaves_the_next_present_what_the_host_lacks() {
+    let mut host = Host::default();
+    let mut shown = Shown::new();
+    shown
+        .present(&mut host, "Demo", (200, 100), tree(2, "a"))
+        .unwrap();
+    // The last item goes (done on the host), and the title's put is refused.
+    host.refuse_put = true;
+    assert_eq!(
+        shown.present(&mut host, "Demo", (200, 100), tree(1, "b")),
+        Err(UiError::TooBig)
+    );
+    assert_eq!(host.removes, 1);
+    shown
+        .present(&mut host, "Demo", (200, 100), tree(1, "b"))
+        .unwrap();
+    let mut fresh = Host::default();
+    Shown::new()
+        .present(&mut fresh, "Demo", (200, 100), tree(1, "b"))
+        .unwrap();
+    assert_eq!(frame(&mut host).list, frame(&mut fresh).list);
+}

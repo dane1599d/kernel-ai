@@ -102,6 +102,11 @@ fn goals_step(shell: &mut Shell, text: &str) -> String {
 const GOAL_PAUSE: &str = r#"{"name":"goal_pause","arguments":{"id":1}}"#;
 const GOAL_RESUME: &str = r#"{"name":"goal_resume","arguments":{"id":1}}"#;
 
+const REMEMBER: &str = r#"{"name":"memory_remember","arguments":{"text":"I use metric units"}}"#;
+const MEMORY_EDIT: &str =
+    r#"{"name":"memory_edit","arguments":{"id":1,"text":"I use imperial units"}}"#;
+const MEMORY_FORGET: &str = r#"{"name":"memory_forget","arguments":{"id":1}}"#;
+
 const FS_CREATE: &str = r#"{"name":"fs_create","arguments":{"path":"notes.txt","text":"hello"}}"#;
 const MAKE_NOTES: &str = "create notes.txt saying hello";
 
@@ -213,6 +218,31 @@ const CASES: &[(&str, Run)] = &[
             "on focus(game) -> profile_set(gaming)",
             crate::standing::Kind::Focus,
             "game",
+        )
+    }),
+    ("memory_remember", || {
+        line(&[REMEMBER], &[], "remember that I use metric units")
+    }),
+    ("memory_edit", || {
+        line(
+            &[REMEMBER, MEMORY_EDIT],
+            &["remember that I use metric units"],
+            "change memory 1 to I use imperial units",
+        )
+    }),
+    ("memory_forget", || {
+        line(
+            &[REMEMBER, MEMORY_FORGET],
+            &["remember that I use metric units"],
+            "forget memory 1",
+        )
+    }),
+    // A lowering runs (F5); its undo lifts the quota again.
+    ("agent_quota_set", || {
+        line(
+            &[r#"{"name":"agent_quota_set","arguments":{"agent":"goals","tokens":0}}"#],
+            &[],
+            "set the quota of goals to 0 tokens a day",
         )
     }),
 ];

@@ -4,14 +4,16 @@
 //!
 //! - `test=net-setup`: DHCP gives 10.0.2.15/24 via 10.0.2.2 with DNS 10.0.2.3; the
 //!   gateway answers pings; names resolve, CNAMEs too, from the cache within their
-//!   TTL and from the server after it; NXDOMAIN and silence fail the right way;
-//!   ring 3 resolves through RESOLVE_ON on a `NetDest` handle and is refused
-//!   without one; and the lease, capped at 4 s, is renewed rather than lost.
+//!   TTL and from the server after it, and a reply slower than one try still
+//!   counts; NXDOMAIN and silence fail the right way; ring 3 resolves through
+//!   RESOLVE_ON on a `NetDest` handle and is refused without one; and the lease,
+//!   capped at 4 s, is renewed rather than lost.
 //! - `test=net-fallback`: with DHCP sent to a port nobody serves, the fallback
 //!   address comes after `dhcp_wait_ms` and the gateway answers on it.
 //! - `test=net-static`: `ip=static` is used at once, with no DHCP.
 //! - `test=net-dest` (P5 task 1): what a `NetDest` handle allows ([`dest_check`]).
-//! - `test=net-stream` (P5 task 2): TCP streams on one ([`stream_check`]).
+//! - `test=net-stream` (P5 task 2): TCP streams on one, in
+//!   [`crate::net_stream_tests`].
 
 use crate::fpu_tests::wait_exit;
 use crate::net::ping::{self, Outcome};
@@ -24,7 +26,7 @@ use kabi::{ExitReason, Limits};
 use netcore::config::{FALLBACK, FALLBACK_DNS};
 use netcore::fixture;
 
-const SETUP_WAIT_MS: u64 = 15_000;
+pub(crate) const SETUP_WAIT_MS: u64 = 15_000;
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
 const PINGS: u16 = 3;
 /// The silent name's own time limit, and how much later than that failing is fine.
@@ -57,6 +59,10 @@ pub fn setup_check() -> Result<(), &'static str> {
     let status = net::status().ok_or("net-setup: no card")?;
     if status.losses != 0 || !matches!(status.source, Source::Dhcp { .. }) {
         return Err("net-setup: the capped lease ran out instead of being renewed");
+    }
+    // Renewals are not new leases (netcore::lease): the count stays at 1.
+    if status.leases != 1 {
+        return Err("net-setup: a renewal counted as a new lease");
     }
     log!("net-setup: the 4 s lease was renewed: still leased after 10 s, none lost");
     // What `:net`, `:resolve` and `:ping` print; xtask checks the text.
@@ -93,10 +99,35 @@ pub fn static_check() -> Result<(), &'static str> {
         return Err("net-static: kai.test did not resolve to 10.0.2.99");
     }
     log!("net-static: kai.test resolved to 10.0.2.99 through dns=");
+    // Under iommu=on, all of that was translated DMA: the IOMMU logged
+    // nothing it blocked.
+    if crate::iommu::domain::on() {
+        let events = crate::iommu::domain::events()?;
+        if !events.is_empty() {
+            log!("net-static: the IOMMU logged {events:?}");
+            return Err("net-static: the IOMMU logged events under iommu=on");
+        }
+        log!("net-static: the IOMMU logged no event under iommu=on");
+        // The domain is identity-mapped, so all of that passes unconfined
+        // too: DMA it does not map must fault (the plain iommu-on case).
+        // Before the count below, which then covers its domain calls and
+        // the confined card's drop.
+        if net::canary::asked() {
+            net::canary::run()?;
+        }
+        // Nothing reached the domain's lock or its frames from the log
+        // path (a virtio-gpu console's flush), which runs with interrupts off.
+        let off = crate::iommu::domain::interrupts_off();
+        if off != 0 {
+            log!("net-static: {off} IOMMU domain calls had interrupts off");
+            return Err("net-static: the IOMMU domain was reached with interrupts off");
+        }
+        log!("net-static: no IOMMU domain call had interrupts off");
+    }
     Ok(())
 }
 
-fn wait_for(ready: impl Fn(&Status) -> bool) -> Result<Status, &'static str> {
+pub(crate) fn wait_for(ready: impl Fn(&Status) -> bool) -> Result<Status, &'static str> {
     for _ in 0..SETUP_WAIT_MS / 10 {
         if let Some(status) = net::status().filter(&ready) {
             return Ok(status);
@@ -172,6 +203,16 @@ fn resolve_checks() -> Result<(), &'static str> {
         return Err("net-setup: short.kai.test was still cached after its 1 s TTL");
     }
     log!("net-setup: short.kai.test was asked again once its 1 s TTL ran out");
+    // Only the first query is answered, 2.5 s late: after the second try's own
+    // second. Its reply must still count, with no third query sent.
+    let slow_address = Ipv4Addr::from(fixture::SLOW_ADDRESS);
+    let (before, _) = resolve::counts();
+    let slow = lookup(fixture::SLOW);
+    let (after, _) = resolve::counts();
+    if !slow.is_ok_and(|found| found.addresses == [slow_address]) || after != before + 2 {
+        return Err("net-setup: slow.kai.test, answered once 2.5 s late, did not resolve");
+    }
+    log!("net-setup: slow.kai.test, answered once 2.5 s late, still resolved to 10.0.2.96");
     match lookup(fixture::MISSING) {
         Err("dns: no such host") => log!("net-setup: missing.kai.test: no such host"),
         _ => return Err("net-setup: missing.kai.test did not fail with no such host"),
@@ -191,7 +232,7 @@ fn resolve_checks() -> Result<(), &'static str> {
     }
 }
 
-const NETCHECK_LIMITS: Limits = Limits {
+pub(crate) const NETCHECK_LIMITS: Limits = Limits {
     max_pages: 256,
     max_burst_ms: 10_000,
     caps: 0,
@@ -203,7 +244,7 @@ const NETCHECK_LIMITS: Limits = Limits {
 const KAI_TEST: &str = "proto:tcp,addrs:10.0.2.2,ports:8000,hosts:kai.test";
 
 /// A new record for `spec`, and a `NetDest` handle's entry for it.
-fn netdest(spec: &str) -> Result<(u64, captable::Entry), &'static str> {
+pub(crate) fn netdest(spec: &str) -> Result<(u64, captable::Entry), &'static str> {
     let dest = netdest::Dest::parse(spec).map_err(|_| "net: a bad test destination")?;
     let live = |object| crate::handle::names(kabi::handle::Kind::NetDest, object);
     let object = net::dest::create(dest, live).ok_or("net: no room for a NetDest record")?;
@@ -217,7 +258,11 @@ fn netdest(spec: &str) -> Result<(u64, captable::Entry), &'static str> {
 
 /// Runs `netcheck` as `name` with `args`, holding `dest` if given; whether it
 /// got what it expected.
-fn netcheck(name: &str, args: &str, dest: Option<captable::Entry>) -> Result<(), &'static str> {
+pub(crate) fn netcheck(
+    name: &str,
+    args: &str,
+    dest: Option<captable::Entry>,
+) -> Result<(), &'static str> {
     netcheck_with(name, args, dest, NETCHECK_LIMITS)
 }
 
@@ -647,65 +692,4 @@ fn any_host_pinned() -> Result<(), &'static str> {
         }
         _ => Err("net-dest: a hosts:any handle moved, or its narrowing did not"),
     }
-}
-
-/// `test=net-stream` (P5 task 2): TCP streams on a `NetDest` handle, to xtask's
-/// echo server (`echo=`), from `netcheck`'s stream modes.
-/// - A stream and a bulk one echo 8 KiB and a line; a send over 8 KiB is
-///   TooBig; a port the handle does not name is refused; the 17th stream of a
-///   process is Busy; each closes, and none is left open.
-/// - A process killed while it holds three streams leaves none open.
-pub fn stream_check(cmdline: &str) -> Result<(), &'static str> {
-    let (server, port) = cmdline
-        .split_whitespace()
-        .find_map(|w| net::parse_endpoint(w.strip_prefix("echo=")?))
-        .ok_or("net-stream: no echo= on the command line")?;
-    wait_for(|s| s.address.is_some())?;
-    let spec = alloc::format!("proto:tcp,addrs:{server},ports:{port}");
-    let (_, entry) = netdest(&spec)?;
-    netcheck(
-        "netstream-a",
-        &alloc::format!("stream=echo port={port}"),
-        Some(entry),
-    )?;
-    if net::stream::count(0).1 != 0 {
-        return Err("net-stream: a closed stream was left open");
-    }
-    log!("net-stream: streams echoed through the handle, kept to its port and to 16, and closed");
-    match net::interrupts_taken() {
-        Some(taken) if taken > 0 => log!("net-stream: the card raised {taken} receive interrupts"),
-        Some(_) => log!("net-stream: receive interrupts are on, but none came"),
-        None => log!("net-stream: the card was polled, with no receive interrupts"),
-    }
-    let (_, entry) = netdest(&spec)?;
-    let args = alloc::format!("stream=hold port={port}");
-    let request = SpawnRequest {
-        name: "netstream-b",
-        program: "netcheck",
-        args: args.as_bytes(),
-        limits: NETCHECK_LIMITS,
-        spawner: 0,
-        supervisor: false,
-        uses: &[],
-    };
-    let pid = process::spawn_with(&request, alloc::vec![entry], false)
-        .map_err(|_| "net-stream: cannot start netcheck")?;
-    let mut held = false;
-    for _ in 0..SETUP_WAIT_MS / 10 {
-        if net::stream::count(pid).0 == 3 {
-            held = true;
-            break;
-        }
-        threads::sleep_ms(10);
-    }
-    if !held {
-        return Err("net-stream: netcheck never held 3 streams");
-    }
-    process::kill(pid, ExitReason::Killed).map_err(|_| "net-stream: cannot kill netcheck")?;
-    wait_exit(pid)?;
-    if net::stream::count(pid) != (0, 0) {
-        return Err("net-stream: a killed process's streams stayed open");
-    }
-    log!("net-stream: a process killed with 3 streams open left none");
-    Ok(())
 }

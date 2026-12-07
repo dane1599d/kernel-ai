@@ -23,7 +23,7 @@ fn kabis_badges_are_the_rosters() {
 fn every_shell_line_is_the_agent_kai() {
     for line in kabi::plan::SHELL_LINES {
         let text = alloc::format!(
-            "llm caps=serve\ndesktop caps=serve\npkg caps=serve\n{}\n{}",
+            "llm caps=serve\ndesktop caps=serve\npkg caps=serve\nindex caps=serve\n{}\n{}",
             kabi::plan::CC,
             kabi::plan::with_updated(line, "")
         );
@@ -177,7 +177,11 @@ fn the_shells_badged_and_sending_routes_are_pinned() {
         assert_eq!(shell.pinned, ["llm", "send"]);
         for service in plan.services.iter().filter(|s| s.name != "shell") {
             let grants = plan.grants(&service.name, &service.program).unwrap();
-            assert!(grants.pinned.is_empty(), "{}", service.name);
+            // `index` is an agent too: its route to llm carries its badge.
+            match service.name.as_str() {
+                "index" => assert_eq!(grants.pinned, ["llm"]),
+                _ => assert!(grants.pinned.is_empty(), "{}", service.name),
+            }
         }
     }
     // A route to llm is pinned only for an agent.

@@ -87,6 +87,36 @@ pub const FS_FIND: Action = Action {
     )
 };
 
+/// The times `search_files`' `since` names, as `semindex::since` resolves them
+/// from the clock (ADR 0013 §4): never the model's arithmetic.
+pub const SINCE: [&str; 4] = ["today", "yesterday", "last week", "last month"];
+
+/// Files about something, found by meaning (S4; ADR 0013 §4): the `search`
+/// service's index, ranked over the shell's own home folder and checked through
+/// it. What it returns is the files' words, Content, labelled `search`.
+pub const SEARCH_FILES: Action = Action {
+    // Not "about", which a goal's "don't worry about notes/q3" says of no row.
+    cues: &["mention", "search"],
+    returns: Returns::Content("search"),
+    owner: Owner::Service("index"),
+    ..read(
+        "search_files",
+        "files about query, best first",
+        &[
+            arg("query", ArgType::Text { max: 100 }, Role::Option),
+            arg("since", ArgType::Opt(&ArgType::Enum(&SINCE)), Role::Option),
+            Arg {
+                from_request: true,
+                ..arg(
+                    "folder",
+                    ArgType::Opt(&ArgType::Text { max: 255 }),
+                    Role::Target,
+                )
+            },
+        ],
+    )
+};
+
 pub const FS_READ: Action = Action {
     cues: &["read", "cat"],
     ..read("fs_read", "a file's text", &[PATH])
@@ -161,9 +191,10 @@ pub const FS_EMPTY_TRASH: Action = Action {
 };
 
 /// Every file row, in the order the pack will list them.
-pub const FS_ROWS: [Action; 11] = [
+pub const FS_ROWS: [Action; 12] = [
     FS_LIST,
     FS_FIND,
+    SEARCH_FILES,
     FS_READ,
     FS_HISTORY,
     FS_CHANGES,

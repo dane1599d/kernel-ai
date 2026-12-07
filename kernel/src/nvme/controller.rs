@@ -6,17 +6,34 @@
 
 use super::dma::Page;
 use crate::hpet;
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicU32, Ordering, fence};
 use nvme::command::{self as cmd, Command, Completion};
 use nvme::identify::{self, IDENTIFY_BYTES};
+use nvme::namespaces::{self, Identify};
 use nvme::regs::{self, Capabilities};
 use nvme::{CompletionQueue, SubmissionQueue};
 
 /// Entries per queue: one page of 64-byte commands.
 const ENTRIES: u16 = 64;
+const FEW_ENTRIES: &str = "nvme: the controller's queues hold fewer than 2 entries";
 /// The one I/O queue pair's ID.
 const IO_QID: u16 = 1;
-/// How long one command may take.
-const COMMAND_TIMEOUT_NS: u64 = 5_000_000_000;
+/// How long one command may take. A timeout disables the controller until
+/// reboot, so this is long enough for a slow SSD under load (garbage collection,
+/// a deep flush) and short enough that a dead one does not hang a boot.
+const COMMAND_TIMEOUT_NS: u64 = 30_000_000_000;
+
+/// Anomalies logged so far (a refused command, a bad head): the first few, then
+/// each power of two, so a controller that does it on every command does not
+/// fill the log.
+static NOTED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether this anomaly is logged.
+fn noted() -> bool {
+    let count = NOTED.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    count <= 8 || count.is_power_of_two()
+}
 
 /// A queue pair's memory and bookkeeping.
 struct Pair {
@@ -48,9 +65,21 @@ pub struct Controller {
     next_cid: u16,
     /// The page Identify writes into.
     scratch: Page,
+    /// A command timed out: it may still be outstanding, so the device was
+    /// disabled and nothing more is submitted. The staging buffers its DMA
+    /// named are never reused while it could move data.
+    failed: bool,
+    /// Turns the function's PCI bus mastering off, for a controller that does
+    /// not stop when disabled.
+    bus_master_off: Box<dyn Fn() + Send>,
 }
 
 impl Controller {
+    /// A command timed out and the controller was disabled: nothing more runs.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
     fn read32(&self, offset: usize) -> u32 {
         // SAFETY: `regs` maps BAR0 uncached for at least caps.bar_bytes(2) bytes, and
         // every offset used is a register or doorbell inside that.
@@ -69,7 +98,11 @@ impl Controller {
 
     /// Resets and enables the controller at BAR0 `regs` (mapped for `mapped`
     /// bytes) with an admin queue pair.
-    pub fn start(regs: u64, mapped: usize) -> Result<Self, &'static str> {
+    pub fn start(
+        regs: u64,
+        mapped: usize,
+        bus_master_off: Box<dyn Fn() + Send>,
+    ) -> Result<Self, &'static str> {
         // SAFETY: the caller mapped at least the first page of BAR0 at `regs`.
         let cap = unsafe {
             let low = (regs as *const u32).read_volatile();
@@ -86,7 +119,7 @@ impl Controller {
         if caps.bar_bytes(IO_QID + 1) > mapped {
             return Err("nvme: the doorbells lie past the mapped registers");
         }
-        let entries = ENTRIES.min(caps.max_entries.min(u32::from(u16::MAX)) as u16);
+        let entries = caps.queue_entries(ENTRIES).ok_or(FEW_ENTRIES)?;
         let controller = Self {
             regs,
             caps,
@@ -94,6 +127,8 @@ impl Controller {
             io: None,
             next_cid: 0,
             scratch: Page::new()?,
+            failed: false,
+            bus_master_off,
         };
         controller.reset(u32::from(entries))?;
         Ok(controller)
@@ -150,13 +185,40 @@ impl Controller {
     /// Submits `command` on the admin queue (`io` false) or the I/O queue, and
     /// waits for its completion.
     fn run(&mut self, io: bool, command: Command) -> Result<Completion, &'static str> {
+        if self.failed {
+            return Err("nvme: the controller was disabled after a command timed out");
+        }
         let regs = self.regs;
         let caps = self.caps;
         let pair = match io {
-            true => self.io.as_mut().ok_or("nvme: no I/O queue")?,
+            true => match self.io.as_mut() {
+                Some(pair) => pair,
+                None => {
+                    if noted() {
+                        crate::log!(
+                            "nvme: opcode {:#04x} refused: no I/O queue",
+                            command.dwords[0] & 0xFF
+                        );
+                    }
+                    return Err("nvme: no I/O queue");
+                }
+            },
             false => &mut self.admin,
         };
-        let (slot, tail) = pair.sq.push().ok_or("nvme: the submission queue is full")?;
+        let Some((slot, tail)) = pair.sq.push() else {
+            // Commands run one at a time, so this is a head the controller
+            // reported that left the queue looking full ([`SubmissionQueue::advance_head`]).
+            if noted() {
+                crate::log!(
+                    "nvme: opcode {:#04x} refused: the submission queue {} is full (tail {}, head {})",
+                    command.dwords[0] & 0xFF,
+                    pair.qid,
+                    pair.sq.tail(),
+                    pair.sq.head()
+                );
+            }
+            return Err("nvme: the submission queue is full");
+        };
         let entry = pair.sq_mem.virt + u64::from(slot) * 64;
         for (i, dword) in command.dwords.iter().enumerate() {
             // SAFETY: slot < entries, so the 64-byte entry lies inside the queue's
@@ -171,16 +233,35 @@ impl Controller {
         let deadline = hpet::nanos() + COMMAND_TIMEOUT_NS;
         loop {
             let at = pair.cq_mem.virt + u64::from(pair.cq.head()) * 16;
-            let mut words = [0u32; 4];
-            for (i, word) in words.iter_mut().enumerate() {
-                // SAFETY: the head is below the entry count, so the 16-byte entry lies
-                // inside the completion queue's page.
-                *word = unsafe { ((at + 4 * i as u64) as *const u32).read_volatile() };
-            }
-            let done = Completion::parse(words);
-            if pair.cq.is_new(done.phase) {
+            // The phase is in dword 3, which the controller writes last: read it
+            // first, and the rest of the entry only once it says the entry is
+            // new. Read in order 0 to 3, an entry still being written could
+            // pair the new phase with the previous lap's head (0 on the first
+            // lap), and a head of 0 with the tail at 63 leaves the queue
+            // looking full for good.
+            // SAFETY: the head is below the entry count, so the 16-byte entry lies
+            // inside the completion queue's page.
+            let dword3 = unsafe { ((at + 12) as *const u32).read_volatile() };
+            if pair.cq.is_new(Completion::phase_of(dword3)) {
+                // Loads stay in order on x86; the fence also keeps the compiler
+                // from moving the reads above the phase check.
+                fence(Ordering::Acquire);
+                let mut words = [0u32, 0, 0, dword3];
+                for (i, word) in words.iter_mut().take(3).enumerate() {
+                    // SAFETY: as above.
+                    *word = unsafe { ((at + 4 * i as u64) as *const u32).read_volatile() };
+                }
+                let done = Completion::parse(words);
                 let head = pair.cq.pop();
-                pair.sq.advance_head(done.sq_head);
+                let (old_head, tail) = (pair.sq.head(), pair.sq.tail());
+                if !pair.sq.advance_head(done.sq_head) && noted() {
+                    crate::log!(
+                        "nvme: queue {} reported submission head {}, which the queue cannot \
+                         have (ignored; head {old_head}, tail {tail})",
+                        pair.qid,
+                        done.sq_head
+                    );
+                }
                 let doorbell = regs + caps.cq_head_doorbell(pair.qid) as u64;
                 // SAFETY: as for the tail doorbell.
                 unsafe { (doorbell as *mut u32).write_volatile(u32::from(head)) };
@@ -189,27 +270,39 @@ impl Controller {
                 }
                 if !done.ok() {
                     let (kind, code) = done.status_parts();
-                    crate::log!(
-                        "nvme: opcode {:#04x} failed with status type {kind} code {code:#04x}",
-                        command.dwords[0] & 0xFF
-                    );
+                    if noted() {
+                        crate::log!(
+                            "nvme: opcode {:#04x} failed with status type {kind} code {code:#04x}",
+                            command.dwords[0] & 0xFF
+                        );
+                    }
                     return Err("nvme: a command failed");
                 }
                 return Ok(done);
             }
             if hpet::nanos() > deadline {
-                return Err("nvme: a command timed out");
+                break;
             }
             core::hint::spin_loop();
         }
-    }
-
-    /// Identify with `cns` for `nsid`; the page stays in `scratch`.
-    fn identify(&mut self, cns: u32, nsid: u32) -> Result<&[u8], &'static str> {
-        let cid = self.cid();
-        let page = self.scratch.phys;
-        self.run(false, Command::identify(cid, cns, nsid, page))?;
-        Ok(self.scratch.bytes(IDENTIFY_BYTES))
+        // The command may still be outstanding, and its PRPs name the disk's
+        // staging pages, which the next request would fill or read. Disabling
+        // the controller (CC.EN = 0) aborts what it holds; after that nothing
+        // is submitted, so every later read, write and flush fails instead.
+        self.failed = true;
+        let cc = self.read32(regs::CC);
+        self.write32(regs::CC, cc & !regs::CC_ENABLE);
+        if self.wait_ready(false).is_ok() {
+            crate::log!("nvme: a command timed out; the controller is disabled");
+        } else {
+            // Still ready after CC.EN = 0: its DMA may go on. Stop it at the
+            // bus, so it cannot reach the staging pages again.
+            (self.bus_master_off)();
+            crate::log!(
+                "nvme: a command timed out and the controller did not stop when disabled; its bus mastering is turned off"
+            );
+        }
+        Err("nvme: a command timed out")
     }
 
     pub fn identify_controller(&mut self) -> Result<identify::Controller, &'static str> {
@@ -217,20 +310,26 @@ impl Controller {
         identify::Controller::parse(page).map_err(|_| "nvme: a bad Identify Controller page")
     }
 
-    /// The active namespace IDs, at most `max`.
-    pub fn namespaces(&mut self, max: usize) -> Result<alloc::vec::Vec<u32>, &'static str> {
-        let page = self.identify(cmd::CNS_ACTIVE_NAMESPACES, 0)?;
-        Ok(identify::active_namespaces(page).take(max).collect())
-    }
-
-    pub fn identify_namespace(&mut self, nsid: u32) -> Result<identify::Namespace, &'static str> {
-        let page = self.identify(cmd::CNS_NAMESPACE, nsid)?;
-        identify::Namespace::parse(page).map_err(|_| "nvme: a bad Identify Namespace page")
+    /// Hands `found` each active namespace, at most `MAX`, of a controller with
+    /// NN `count`, and its Identify Namespace data, identifying each once
+    /// ([`namespaces::each`]).
+    pub fn each_namespace<const MAX: usize>(
+        &mut self,
+        count: u32,
+        mut found: impl FnMut(u32, identify::Namespace),
+    ) -> Result<(), &'static str> {
+        let vs = self.read32(regs::VS);
+        namespaces::each::<MAX, _>(self, vs, count, |nsid, page| {
+            let ns = identify::Namespace::parse(page)
+                .map_err(|_| "nvme: a bad Identify Namespace page")?;
+            found(nsid, ns);
+            Ok(())
+        })
     }
 
     /// Creates the I/O queue pair.
     pub fn create_io_queues(&mut self) -> Result<(), &'static str> {
-        let entries = ENTRIES.min(self.caps.max_entries.min(u32::from(u16::MAX)) as u16);
+        let entries = self.caps.queue_entries(ENTRIES).ok_or(FEW_ENTRIES)?;
         let pair = Pair::new(IO_QID, entries)?;
         let (cq, sq) = (pair.cq_mem.phys, pair.sq_mem.phys);
         let cid = self.cid();
@@ -279,5 +378,17 @@ impl Controller {
     pub fn flush(&mut self, nsid: u32) -> Result<(), &'static str> {
         let cid = self.cid();
         self.run(true, Command::flush(cid, nsid)).map(|_| ())
+    }
+}
+
+impl Identify for Controller {
+    type Error = &'static str;
+
+    /// Identify with `cns` for `nsid`; the page stays in `scratch`.
+    fn identify(&mut self, cns: u32, nsid: u32) -> Result<&[u8], &'static str> {
+        let cid = self.cid();
+        let page = self.scratch.phys;
+        self.run(false, Command::identify(cid, cns, nsid, page))?;
+        Ok(self.scratch.bytes(IDENTIFY_BYTES))
     }
 }

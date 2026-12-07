@@ -20,18 +20,27 @@
 extern crate alloc;
 
 // A program's crate root sits in src/bin, so its modules are named by path.
+#[path = "llm/agent.rs"]
+mod agent;
 #[path = "llm/apps.rs"]
 mod apps;
+#[path = "llm/kept.rs"]
+mod kept;
 #[path = "llm/kvfile.rs"]
 mod kvfile;
 #[path = "llm/local.rs"]
 mod local;
+#[path = "llm/modelid.rs"]
+mod modelid;
 #[path = "llm/remote.rs"]
 mod remote;
+#[path = "llm/speed.rs"]
+mod speed;
+#[path = "llm/status.rs"]
+mod status;
 #[path = "llm/workers.rs"]
 mod workers;
 
-use agentsched::Now;
 use agentsched::jobs::{self, Caller, Jobs};
 use alloc::format;
 use alloc::string::String;
@@ -42,7 +51,6 @@ use kabi::model::Fnv1a;
 use llmproto::act::{ActError, ActRequest, History, history};
 use llmproto::chat::Completion;
 use llmproto::chat::{self, NO_MODEL};
-use llmproto::health::{State, Status};
 use llmproto::query::{self, QueryRequest};
 use llmproto::script::{self, AnswerError, Lang, ScriptRequest};
 use llmproto::text::printable;
@@ -140,6 +148,15 @@ struct Backends {
     /// Agents' requests (ADR 0013 section 2, F3 slice 2a): started by a route's
     /// badge, run in idle turns.
     jobs: Jobs,
+    /// The last `health` reply's words before its status, for a `health` that
+    /// comes while an agent's job runs (`health_while_job`).
+    health_said: Option<String>,
+    /// Agents' `ask`s that gave way, by ticket: each carries on from the script
+    /// slot, the pool or the spill region (F3, F4; `kept`).
+    partways: alloc::collections::BTreeMap<u64, llmproto::local::Partway>,
+    /// A test boot's `agent_quantum_ms=N` (`agent-preempt`): an agent's job waits
+    /// N ms at each step, so the person's line comes in the middle of its answer.
+    quantum_ms: u64,
 }
 
 /// What a turn costs a server's history: about four bytes a token, as no
@@ -198,7 +215,17 @@ fn main() -> i32 {
         history: History::new(),
         warming: false,
         jobs: Jobs::new(agentsched::Config::default(), restart.parse().unwrap_or(0)),
+        health_said: None,
+        partways: Default::default(),
+        quantum_ms: arg(&args, "agent_quantum_ms").map_or(0, |ms| ms.parse().unwrap_or(0)),
     };
+    agent::log_holds(arg(&args, "hold_log").is_some_and(|on| on == "1"));
+    let mib = |name| arg(&args, name).and_then(|mib| mib.parse().ok());
+    kept::set_up(
+        &mut backends,
+        mib("pool_mib").unwrap_or(0),
+        mib("agent_pool_mib"),
+    );
     let mut request = vec![0u8; kabi::MAX_MESSAGE];
     let mut response = vec![0u8; http::MAX_RESPONSE];
     // App rounds the shell starts and comes back for (`llmproto::appjob`).
@@ -221,15 +248,19 @@ fn main() -> i32 {
         _ => false,
     };
     loop {
+        agent::turned();
         let mut caller = RecvInfo::default();
+        let (held, tidying) = kept::slot_held(&mut backends);
         let local = match &mut backends.local {
             Some(Ok(local)) => Some(local),
             _ => None,
         };
         // Each slot is warmed on its own while no request waits: the act prefix
         // at first and when history changed, the script prompt at first and after
-        // another prompt took the script slot. A warm-up a request cut short is
-        // finished at the next idle turn.
+        // another prompt took the script slot, but not while an agent's answer
+        // that gave way waits in it, kept nowhere else. A warm-up a request cut
+        // short is finished at the next idle turn. Answers whose jobs no longer
+        // wait, or kept too long, are let go first (`kept::slot_held`).
         let waiting = match local {
             Some(local) if stale => {
                 let came = warm_act(local, &mut request, &mut caller);
@@ -239,8 +270,14 @@ fn main() -> i32 {
                 }
                 came
             }
-            Some(local) if cold => {
-                let came = warm(local, warm_lang, &mut request, &mut caller);
+            Some(local) if cold && !held => {
+                // The Rhai prompt comes back from its saved file at the person's
+                // script stage when there is one, else it is prefilled now.
+                let saved = !save_script && warm_lang == Lang::Rhai;
+                let came = match saved {
+                    true => local.script_later(),
+                    false => warm(local, warm_lang, &mut request, &mut caller),
+                };
                 cold = came.is_some();
                 // The saved prefix is the Rhai prompt's.
                 if !cold && warm_lang == Lang::Rhai && core::mem::take(&mut save_script) {
@@ -250,22 +287,30 @@ fn main() -> i32 {
             }
             _ => None,
         };
-        if waiting.is_none() && local_warmable(&backends, stale, cold) {
+        if waiting.is_none() && local_warmable(&backends, stale, cold && !held) {
             continue;
         }
         // Both slots are warm and no request waits: an agent's job may run, and gives
         // way to the next request that comes.
         let waiting = match waiting {
-            None => run_agent_job(
+            None => agent::run_agent_job(
                 &mut backends,
                 &mut request,
                 &mut caller,
                 &mut cold,
                 &mut stale,
+                !save_script && warm_lang == Lang::Rhai,
             ),
             came => came,
         };
-        let len = match waiting.map_or_else(|| recv(&mut request, 0, &mut caller), Ok) {
+        // Named spill files left to zero, or any agent's job waiting (the next
+        // runs at once, not when some request comes): look again in 1 ms, not 60 s.
+        let wait_ms = if tidying || backends.jobs.waiting() {
+            1
+        } else {
+            0
+        };
+        let len = match waiting.map_or_else(|| recv(&mut request, wait_ms, &mut caller), Ok) {
             Ok(len) => len.min(request.len()),
             Err(kabi::Error::TimedOut) => continue,
             Err(error) => {
@@ -285,18 +330,19 @@ fn main() -> i32 {
             continue;
         }
         // An agent's job: queued here, answered at once, run in an idle turn.
-        if command.is_some_and(|c| c.starts_with("agent-")) {
+        if command.is_some_and(|c| c.starts_with("agent-") || c.starts_with("quota-")) {
             let from = Caller {
                 pid: caller.caller_pid,
                 badge: caller.badge,
             };
-            let mut reply = agent_command(&mut backends, from, text);
+            let mut reply = agent::agent_command(&mut backends.jobs, from, text);
             reply.truncate(reply.floor_char_boundary(kabi::MAX_MESSAGE));
             if let Err(error) = sys::svc_reply(reply.as_bytes()) {
                 println!("svc_reply failed: {error:?}");
             }
             continue;
         }
+        agent::person_came(command);
         // A request with another prompt than the warm one takes the script
         // slot: a C program's card, unless `c>` keeps it warm, and every other.
         cold |= match command {
@@ -308,9 +354,13 @@ fn main() -> i32 {
         stale |= matches!(command, Some("remember" | "new"));
         backends.warming = local_warmable(&backends, stale, cold);
         let rest = text.split_once(' ').map_or("", |(_, rest)| rest);
+        let mut forgot = command == Some("new") && rest.is_empty();
         let mut job = None;
         let mut reply = match command {
-            Some("app-start") => match jobs.start(rest, matches!(backends.local, Some(Ok(_)))) {
+            // A round is a job on the local engine, and on a server too, so the
+            // build goes on in the background and its install card asks for
+            // itself, as on the shipped system.
+            Some("app-start") => match jobs.start(rest, runs_jobs(&backends)) {
                 appjob::Start::Run(ticket, asked) => {
                     job = Some((ticket, asked));
                     format!("ok {ticket}")
@@ -344,20 +394,87 @@ fn main() -> i32 {
                 true => String::from("ok no"),
                 false => String::from("ok yes"),
             },
+            // `status`: the model's state and speed, asked of nobody (`status.rs`).
+            Some("status") => status::reply(&backends),
             _ => match handle(&mut backends, text, &mut response) {
                 Ok(text) => format!("ok {text}"),
                 Err(error) => format!("err {}", script::error_line(&error, MAX_ERROR_CHARS)),
             },
         };
+        if command == Some("health") {
+            backends.health_said = Some(reply.clone());
+        }
         // The character cap can still exceed the kernel's message size in bytes.
         reply.truncate(reply.floor_char_boundary(kabi::MAX_MESSAGE));
         if let Err(error) = sys::svc_reply(reply.as_bytes()) {
             println!("svc_reply failed: {error:?}");
         }
-        if let (Some((ticket, asked)), Some(Ok(local))) = (job, &mut backends.local) {
-            run_job(local, &mut jobs, ticket, &asked, &mut request);
+        if let Some((ticket, asked)) = job {
+            match (&mut backends.local, &backends.server) {
+                (Some(Ok(local)), _) => run_job(local, &mut jobs, ticket, &asked, &mut request),
+                (_, Some(server)) => {
+                    run_server_job(server, &mut jobs, ticket, &asked, &mut response)
+                }
+                _ => {}
+            }
+        }
+        // What came during the round and changes only llm's state, applied now
+        // in the order it came (bug-hunt-4 H4-12).
+        let deferred = jobs.deferred();
+        let changed = !deferred.is_empty();
+        for text in deferred {
+            match text.strip_prefix("warm-lang ") {
+                Some(lang) => {
+                    let lang = match lang.trim() {
+                        "c" => Lang::C,
+                        _ => Lang::Rhai,
+                    };
+                    cold |= lang != warm_lang;
+                    warm_lang = lang;
+                }
+                None => {
+                    stale = true;
+                    forgot |= text == "new";
+                    if let Err(error) = handle(&mut backends, &text, &mut response) {
+                        let why = script::error_line(&error, MAX_ERROR_CHARS);
+                        println!("after the app round: {why}");
+                    }
+                }
+            }
+        }
+        if changed {
+            backends.warming = local_warmable(&backends, stale, cold);
+        }
+        // `new` (M2), at once or after the round: the last request's text,
+        // its State line too, goes from the buffers as well.
+        if forgot {
+            request.fill(0);
+            response.fill(0);
         }
     }
+}
+
+/// Whether `app-start` runs a round as a job here: on the local engine when
+/// it runs, else on a server, as [`script`] picks the backend.
+fn runs_jobs(backends: &Backends) -> bool {
+    matches!(backends.local, Some(Ok(_))) || backends.server.is_some()
+}
+
+/// App job `ticket`'s round on the server, kept for `app-take`. The request
+/// blocks llm until the server answers: the shell's `app-take` that comes
+/// meanwhile times out and asks again.
+fn run_server_job(
+    server: &remote::Server,
+    jobs: &mut appjob::Jobs,
+    ticket: u64,
+    asked: &ScriptRequest,
+    response: &mut [u8],
+) {
+    let reply = match server.script(asked, response) {
+        Ok(answer) => format!("ok {answer}"),
+        Err(error) => format!("err {}", printable(&error, MAX_ERROR_CHARS, 1)),
+    };
+    jobs.finish(ticket, reply);
 }
 
 /// The next request, with who sent it and its route's badge (`RECV_H`): the badge
@@ -370,152 +487,6 @@ fn recv(request: &mut [u8], timeout_ms: u64, info: &mut RecvInfo) -> Result<usiz
         let _ = sys::handle_close(Handle(handle));
     }
     Ok(len)
-}
-
-/// The time, as an agent's day counts it: the host's date when the firmware gave
-/// one (days since 1970 UTC), else day 0 for the whole boot.
-fn now() -> Now {
-    Now {
-        ms: sys::time_ns() / 1_000_000,
-        day: sys::clock_now().map_or(0, |secs| (secs / 86_400) as u32),
-    }
-}
-
-/// Answers an `agent-*` command from the route with `badge` (F3 slice 2a). Its
-/// prompt's tokens are estimated from its bytes, for the scheduler's checks; what
-/// it really took is charged when it has run.
-fn agent_command(backends: &mut Backends, caller: Caller, text: &str) -> String {
-    let command = match jobs::parse(text) {
-        Ok(Some(command)) => command,
-        Ok(None) => return format!("err unknown request {text:?}"),
-        Err(why) => return format!("err {}", printable(&why, MAX_ERROR_CHARS, 1)),
-    };
-    let (prompt, max_new) = match command {
-        jobs::Command::Start { kind, request } => (
-            u32::try_from(request.len() / 3 + 1).unwrap_or(u32::MAX),
-            match kind {
-                jobs::Kind::Act => AGENT_ACT_TOKENS,
-                jobs::Kind::Ask => AGENT_ASK_TOKENS,
-                jobs::Kind::Script => AGENT_SCRIPT_TOKENS,
-            },
-        ),
-        _ => (0, 0),
-    };
-    backends
-        .jobs
-        .handle(caller, command, prompt, max_new, now())
-}
-
-/// The most an agent's `act`, `ask` and `script` answers are counted at before they
-/// run.
-const AGENT_ACT_TOKENS: u32 = 256;
-const AGENT_ASK_TOKENS: u32 = 512;
-const AGENT_SCRIPT_TOKENS: u32 = 1024;
-/// How often an agent's job looks for a request that came: the person waits at
-/// most this, and the step in flight.
-const AGENT_POLL_NS: u64 = 50_000_000;
-
-/// Runs the next agent job, whole, while no request waits (F3 slice 2a). On the
-/// local model it asks every [`AGENT_POLL_NS`] whether a request came; one that did
-/// stops it, is answered next, and the job starts again from its prompt in a later
-/// idle turn, exactly (ADR 0013 section 2). `Some(len)` when a request came.
-fn run_agent_job(
-    backends: &mut Backends,
-    request: &mut [u8],
-    caller: &mut RecvInfo,
-    cold: &mut bool,
-    stale: &mut bool,
-) -> Option<usize> {
-    let (ticket, job) = backends.jobs.next_job()?;
-    let (kind, queued) = (job.kind, job.queued?);
-    let text = format!("{} {}", kind.word(), job.request);
-    let mut came = None;
-    let mut polled = 0;
-    let mut stop = || {
-        let at = sys::time_ns();
-        if came.is_none() && at.saturating_sub(polled) >= AGENT_POLL_NS {
-            polled = at;
-            request_came(request, caller, &mut came);
-        }
-        came.is_some()
-    };
-    let local = matches!(backends.local, Some(Ok(_)));
-    let mut response = vec![0u8; http::MAX_RESPONSE];
-    let answer = match kind {
-        jobs::Kind::Script => agent_script(backends, &text, &mut response, &mut stop),
-        jobs::Kind::Ask => agent_ask(backends, &text, &mut response, &mut stop),
-        jobs::Kind::Act => agent_act(backends, &text, &mut response, &mut stop),
-    };
-    // The script slot held the agent's prompt: it is warmed again first. An agent's
-    // call also took the act slot, with no conversation: the person's act prefix and
-    // history are computed again before their next request.
-    *cold |= local;
-    *stale |= local && kind == jobs::Kind::Act;
-    if came.is_some() {
-        return came;
-    }
-    let reply = match answer {
-        Ok(text) => format!("ok {text}"),
-        Err(error) => format!("err {}", printable(&error, MAX_ERROR_CHARS, 1)),
-    };
-    if let Some(Ok(local)) = &backends.local {
-        backends.jobs.charge(ticket, local.used(), now());
-    }
-    backends.jobs.finish(queued, reply);
-    None
-}
-
-/// An agent's `act` job: one tagged call, decoded with no conversation, never the
-/// person's (on a server too), with `stop` on the local model.
-fn agent_act(
-    backends: &mut Backends,
-    text: &str,
-    response: &mut [u8],
-    stop: &mut dyn FnMut() -> bool,
-) -> Result<String, String> {
-    let request = ActRequest::decode(text).ok_or("malformed act request")?;
-    let answer = match (&mut backends.local, &backends.server) {
-        (Some(Ok(local)), _) => local.act_until(&request, local::Whose::Agent, stop),
-        (_, Some(server)) => server.act(&request, &History::new(), response),
-        (Some(Err(why)), None) => Err(ActError::Unavailable(format!(
-            "the model cannot run ({why})"
-        ))),
-        (None, None) => Err(ActError::Unavailable(String::from(NO_MODEL))),
-    };
-    Ok(llmproto::act::encode_answer(&answer))
-}
-
-/// An agent's `script` job: [`script`], with `stop` on the local model.
-fn agent_script(
-    backends: &mut Backends,
-    text: &str,
-    response: &mut [u8],
-    stop: &mut dyn FnMut() -> bool,
-) -> Result<String, String> {
-    let request = ScriptRequest::decode(text).ok_or("malformed script request")?;
-    match &mut backends.local {
-        Some(Ok(local)) => local
-            .script_until(&request, stop)
-            .map(|answer| script::encode_answer(&answer))
-            .map_err(|error| script::encode_error(&error)),
-        _ => script(backends, text, response),
-    }
-}
-
-/// An agent's `ask` job: the answer, with `stop` on the local model.
-fn agent_ask(
-    backends: &mut Backends,
-    text: &str,
-    response: &mut [u8],
-    stop: &mut dyn FnMut() -> bool,
-) -> Result<String, String> {
-    let question = text.split_once(' ').map_or("", |(_, rest)| rest).trim();
-    match &mut backends.local {
-        Some(Ok(local)) => local
-            .complete_until(&chat::ask(question), stop)
-            .and_then(|done| chat::answer(&done)),
-        _ => handle(backends, text, response),
-    }
 }
 
 /// App job `ticket`'s round on the local engine, answering each request that
@@ -688,8 +659,9 @@ fn handle(backends: &mut Backends, text: &str, response: &mut [u8]) -> Result<St
         }
         "new" if rest.is_empty() => {
             backends.history.clear();
+            let script = !kept::script_held(backends);
             if let Some(Ok(local)) = &mut backends.local {
-                local.forget();
+                local.forget(script);
             }
             Ok(String::from("conversation cleared"))
         }
@@ -803,26 +775,10 @@ fn query(backends: &mut Backends, text: &str, response: &mut [u8]) -> Result<Str
 
 /// The server's health first, then the model's and the engine's; either side may
 /// be missing, not both. A reply ends with the model's state and speed for the
-/// Monitor app (`llmproto::health`).
+/// Monitor app, and for `updated`'s model trial, even when the server's health
+/// failed beside a local model (`llmproto::health::reply`).
 fn health(backends: &mut Backends, response: &mut [u8]) -> Result<String, String> {
-    let status = Status {
-        state: match (&backends.local, &backends.server) {
-            (Some(Ok(_)), _) if backends.warming => State::Warming,
-            (Some(Ok(_)), _) => State::Ready,
-            (Some(Err(_)), _) => State::Failed,
-            (None, Some(_)) => State::Remote,
-            (None, None) => State::NoModel,
-        },
-        tps10: match &backends.local {
-            Some(Ok(local)) => local.tps10(),
-            _ => 0,
-        },
-    };
-    described(backends, response).map(|text| format!("{text}; {}", status.line()))
-}
-
-/// [`health`]'s words, before the status.
-fn described(backends: &mut Backends, response: &mut [u8]) -> Result<String, String> {
+    let status = status::of(backends);
     let mut local: Vec<String> = Vec::new();
     if let Some(model) = &mut backends.model {
         local.push(model.describe());
@@ -833,13 +789,9 @@ fn described(backends: &mut Backends, response: &mut [u8]) -> Result<String, Str
         None => {}
     }
     let local = (!local.is_empty()).then(|| local.join("; "));
-    let Some(server) = &backends.server else {
-        return local.ok_or_else(|| String::from(NO_MODEL));
-    };
-    match (server.health(response), local) {
-        (Ok(server), Some(local)) => Ok(format!("{server}; {local}")),
-        (Ok(server), None) => Ok(server),
-        (Err(error), Some(local)) => Err(format!("{error}; {local}")),
-        (Err(error), None) => Err(error),
-    }
+    let server = backends
+        .server
+        .as_ref()
+        .map(|server| server.health(response));
+    llmproto::health::reply(server, local, status, MAX_ERROR_CHARS)
 }

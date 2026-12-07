@@ -1,0 +1,9 @@
+kai-app 1
+id agentask
+abi 1.0
+agent 1
+class background
+model tokens/day=1000 kv=256 pool=16m
+actions process_stop
+memory none
+net none

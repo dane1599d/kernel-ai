@@ -346,7 +346,9 @@ impl World {
 
     fn set(&mut self, rng: &mut Rng) {
         let (spec, breaks_a_rule) = spec(rng, self.now);
-        let full = self.goals.list().len() >= MAX_GOALS;
+        // A finished goal gives its place up to a new one.
+        let list = self.goals.list();
+        let full = list.len() >= MAX_GOALS && !list.iter().any(|g| g.state.is_final());
         match (self.goals.set(spec, self.now), breaks_a_rule) {
             (Err(Refusal::BadSpec(_)), true) => {}
             (Err(Refusal::TooManyGoals), false) => assert!(full),
@@ -512,7 +514,7 @@ impl World {
         let in_flight = goal.flight.is_some();
         match rng.below(9) {
             0 => drop(goal.clarify("Which folder holds the notes?")),
-            1 => drop(goal.answered()),
+            1 => drop(goal.answered("the reports folder")),
             2 => drop(goal.complete(now, "all done")),
             3 => drop(goal.fail(now, "gave up")),
             4 => drop(goal.cancel(now)),

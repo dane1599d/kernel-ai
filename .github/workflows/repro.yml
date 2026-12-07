@@ -1,0 +1,88 @@
+# Reproducibility, weekly (P6 G50, S09-1's bar kept): the release image built on
+# two fresh runners and rebuilt offline from the source tarball must be the
+# same bytes. release.yml checks that on a release; this checks it on main every
+# Monday, so drift shows within a week and not on the day of a tag. On a
+# difference `cargo xtask image-hashes compare` names each partition, file and
+# bundle module that differs, with each build's hash, and the two runners'
+# SBOMs must be one file. The three builds are release.yml's own
+# (release-images.yml, which both call).
+#
+# Scheduled and dispatched runs come from the default branch. A pull request
+# that changes this file or the lister runs it too.
+name: Reproducibility, weekly
+
+on:
+  schedule:
+    - cron: "43 3 * * 1"
+  pull_request:
+    paths:
+      - .github/workflows/repro.yml
+      - .github/workflows/release-images.yml
+      - xtask/src/image_hashes.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: repro-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # build-a, build-b and offline, as a release builds them.
+  images:
+    uses: ./.github/workflows/release-images.yml
+
+  compare:
+    name: Compare the three images by partition and file
+    needs: images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: Hashes of the compressed images
+        run: |
+          sha256sum build-a/kernel-ai.img.zst build-b/kernel-ai.img.zst offline/offline.img.zst | tee hashes.txt
+          if [ "$(cut -d' ' -f1 hashes.txt | sort -u | wc -l)" -eq 1 ]; then echo same=true; else echo same=false; fi >> "$RUNNER_TEMP/same"
+      # One image at a time: each is gigabytes, most of them kai-data's free space.
+      - name: List each image's partitions and files
+        run: |
+          for pair in a=build-a/kernel-ai.img.zst b=build-b/kernel-ai.img.zst offline=offline/offline.img.zst; do
+            label=${pair%%=*}; zst=${pair#*=}
+            zstd -d -q "$zst" -o "$RUNNER_TEMP/image.img"
+            cargo xtask image-hashes list "$RUNNER_TEMP/image.img" > "listing-$label.txt"
+            rm "$RUNNER_TEMP/image.img"
+          done
+          cat listing-a.txt
+      - name: Name what differs
+        run: |
+          cargo xtask image-hashes compare a=listing-a.txt b=listing-b.txt offline=listing-offline.txt
+      # The two runners' SBOMs must be the same file, as release.yml's assemble
+      # requires (the offline rebuild writes none).
+      - name: The two SBOMs are the same file
+        run: cmp build-a/kernel-ai.cdx.json build-b/kernel-ai.cdx.json
+      # The listings agree yet the .zst files differ: the image bytes are the
+      # same, so it is the compression. Say so, with each file's hash.
+      - name: The compressed images are the same file
+        run: |
+          if ! grep -qx 'same=true' "$RUNNER_TEMP/same"; then
+            echo "the three images list the same, but their compressed files differ:"
+            cat hashes.txt
+            exit 1
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: listings
+          path: |
+            hashes.txt
+            listing-*.txt

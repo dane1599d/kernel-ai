@@ -23,7 +23,9 @@ pub mod desk;
 pub mod effects;
 pub mod files;
 pub mod geom;
+pub mod kept;
 pub mod keymap;
+pub mod keymaps;
 pub mod lease;
 pub mod models_wire;
 mod monogram;
@@ -39,6 +41,7 @@ pub mod paint_start;
 pub mod paint_taskbar;
 pub mod paint_tray;
 pub mod panel;
+pub mod panel_agents;
 pub mod panel_wire;
 pub mod reap;
 pub mod running;
@@ -71,6 +74,8 @@ mod paint_sizes_tests;
 mod paint_tests;
 #[cfg(test)]
 mod pane_tests;
+#[cfg(test)]
+mod start_agents_tests;
 #[cfg(test)]
 mod start_tests;
 

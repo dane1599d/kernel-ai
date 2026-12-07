@@ -1,0 +1,15 @@
+[package]
+name = "kaiplaylist"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaiplaylist, playlists and cue sheets for Music (P6 plan M-5): M3U and
+# extended M3U (UTF-8 or Latin-1), PLS and CUE read to entries with paths
+# resolved against the playlist's folder and http(s) URLs marked remote, a cue
+# sheet's tracks turned into sample spans from a file's rate and length, and
+# an M3U8 writer. Under ceilings on input, lines, entries and output. no_std
+# with alloc; no dependencies; host-tested.
+[lib]
+doctest = false

@@ -47,6 +47,8 @@ pub enum Outcome {
     Done(StepDone),
     /// The person said no where the door asked (the card), with why: not run.
     Denied(String),
+    /// The card lapsed unanswered: no no, and not run.
+    Lapsed,
     /// Not answered yet: the step waits on the person's card. It stays in flight,
     /// and the steps are asked about it again next turn (a poll, not a second
     /// send), so a card the person leaves open holds no other goal, and their
@@ -75,6 +77,11 @@ pub enum Event {
     },
     /// The person said no to the step on the card: it did not run.
     Denied {
+        goal: u64,
+        step: u32,
+    },
+    /// The step's card was not answered in time: it did not run, and is no no.
+    Lapsed {
         goal: u64,
         step: u32,
     },
@@ -143,6 +150,10 @@ pub struct Runner<C> {
     asked: BTreeMap<u64, Step<C>>,
     bad: BTreeMap<u64, u32>,
     denied: BTreeMap<u64, Vec<Step<C>>>,
+    /// The step whose card lapsed last, for each goal: the same step lapsing
+    /// again, with nothing else between, pauses the goal. Not a no: it is not
+    /// among `denied`.
+    lapsed: BTreeMap<u64, Step<C>>,
     /// The steps in flight the shell was too busy to take ([`Outcome::Busy`]):
     /// when each may be sent again, and how long the last wait was.
     unsent: BTreeMap<u64, Unsent>,
@@ -161,6 +172,7 @@ impl<C> Default for Runner<C> {
             asked: BTreeMap::new(),
             bad: BTreeMap::new(),
             denied: BTreeMap::new(),
+            lapsed: BTreeMap::new(),
             unsent: BTreeMap::new(),
         }
     }
@@ -185,6 +197,8 @@ impl<C: Clone + PartialEq> Runner<C> {
         let mut events = Vec::new();
         // A goal that ended or was forgotten has nothing left to ask.
         self.denied
+            .retain(|id, _| goals.get(*id).is_some_and(|goal| !goal.state.is_final()));
+        self.lapsed
             .retain(|id, _| goals.get(*id).is_some_and(|goal| !goal.state.is_final()));
         self.unsent
             .retain(|id, _| goals.get(*id).is_some_and(|goal| goal.flight.is_some()));
@@ -285,6 +299,7 @@ impl<C: Clone + PartialEq> Runner<C> {
                 return false;
             }
             Outcome::Done(done) => {
+                self.lapsed.remove(&goal.id);
                 let entry = done.entry;
                 let _ = goal.finish_step(done);
                 events.push(Event::Ran {
@@ -293,7 +308,36 @@ impl<C: Clone + PartialEq> Runner<C> {
                     entry,
                 });
             }
+            Outcome::Lapsed => {
+                if goal.lapse_running().is_ok() {
+                    events.push(Event::Lapsed {
+                        goal: goal.id,
+                        step: n,
+                    });
+                    // The same step lapsing twice in a row is a person who is
+                    // away: no third card; their resume asks it once more.
+                    let again = self
+                        .lapsed
+                        .get(&goal.id)
+                        .is_some_and(|last| same(last, &step));
+                    match again {
+                        true => {
+                            self.lapsed.remove(&goal.id);
+                            if goal.pause_lapsed().is_ok() {
+                                events.push(Event::Paused {
+                                    goal: goal.id,
+                                    pause: Pause::User,
+                                });
+                            }
+                        }
+                        false => {
+                            self.lapsed.insert(goal.id, step);
+                        }
+                    }
+                }
+            }
             Outcome::Denied(why) => {
+                self.lapsed.remove(&goal.id);
                 if goal.deny_running(&why).is_ok() {
                     events.push(Event::Denied {
                         goal: goal.id,
@@ -389,6 +433,7 @@ impl<C: Clone + PartialEq> Runner<C> {
             .map(|goal| goal.id)
             .collect();
         for id in ids {
+            let logged = goals.logged();
             let Some(goal) = goals.get_mut(id) else {
                 continue;
             };
@@ -399,8 +444,17 @@ impl<C: Clone + PartialEq> Runner<C> {
                 hold(goal, pause, events);
                 continue;
             }
+            // All goals' logs are full: none is planned until one finishes.
+            if logged >= crate::MAX_LOG_ALL {
+                return;
+            }
             let (plan, tokens) = parts.planner.next(goal, now);
             goal.charge(tokens);
+            // The planner was given the person's answer in this line: it is
+            // kept only until then (llm busy, `Later`, asks again with it).
+            if !matches!(plan, Plan::Later) {
+                goal.answer = None;
+            }
             if let Some(pause) = goal.planning_over(now) {
                 hold(goal, pause, events);
                 continue;

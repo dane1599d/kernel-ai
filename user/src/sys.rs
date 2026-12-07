@@ -29,7 +29,7 @@ unsafe fn syscall(number: u64, a: [u64; 6]) -> u64 {
     result
 }
 
-fn call(number: u64, a: [u64; 6]) -> Result<u64, Error> {
+pub(crate) fn call(number: u64, a: [u64; 6]) -> Result<u64, Error> {
     // SAFETY: every caller below passes pointers to live buffers of the stated size.
     Error::from_raw(unsafe { syscall(number, a) })
 }
@@ -91,11 +91,11 @@ pub fn args(buf: &mut [u8]) -> Result<usize, Error> {
     read_into(call::ARGS, buf, 0)
 }
 
-pub fn spawn(request: &SpawnRequest) -> Result<u64, Error> {
-    call(
-        call::SPAWN,
-        [request as *const SpawnRequest as u64, 0, 0, 0, 0, 0],
-    )
+/// `agent`: a packaged agent's badge, or 0; `net`: its network, or "" ([`kabi::call::SPAWN`]).
+pub fn spawn(request: &SpawnRequest, agent: u64, net: &str) -> Result<u64, Error> {
+    let net = [net.as_ptr() as u64, net.len() as u64];
+    let request = request as *const SpawnRequest as u64;
+    call(call::SPAWN, [request, agent, net[0], net[1], 0, 0])
 }
 
 /// The next exit record, or `None` after `timeout_ms`.
@@ -515,6 +515,16 @@ pub fn proc_alive(pid: u64) -> Result<bool, Error> {
     call(call::PROC_ALIVE, [pid, 0, 0, 0, 0, 0]).map(|alive| alive == 1)
 }
 
+/// Live process `pid`'s name (PROC_NAME, needs DISPLAY or SUPERVISE), into
+/// `out`; its length. NotFound once it has ended, and for the kernel's, 0.
+pub fn proc_name(pid: u64, out: &mut [u8]) -> Result<usize, Error> {
+    call(
+        call::PROC_NAME,
+        [pid, out.as_mut_ptr() as u64, out.len() as u64, 0, 0, 0],
+    )
+    .map(|n| n as usize)
+}
+
 /// Process `pid` runs `normal` (0) or `background` (1) (PROC_CLASS_SET, needs
 /// SUPERVISE).
 pub fn proc_class_set(pid: u64, class: u64) -> Result<u64, Error> {
@@ -652,8 +662,7 @@ pub fn power_off() -> Error {
 }
 
 /// Restarts the machine (POWER_REBOOT). Returns only with why it did not:
-/// Permission without a `Power` handle (`cap::POWER`). Commit what must be kept
-/// first.
+/// Permission without a `Power` handle (`cap::POWER`). Commit what must be kept first.
 pub fn power_reboot() -> Error {
     match call(call::POWER_REBOOT, [0; 6]) {
         Ok(_) => Error::Invalid,
@@ -1485,6 +1494,12 @@ pub fn part_peer_name(handle: Handle, pid: u64, out: &mut [u8]) -> Result<usize,
 /// the `Partition` handle `handle`.
 pub fn part_peer_caps(handle: Handle, pid: u64) -> Result<u64, Error> {
     call(call::PART_PEER_CAPS, [u64::from(handle.0), pid, 0, 0, 0, 0])
+}
+
+/// This process's own pid (PART_SELF), for `fs`, which holds the `Partition`
+/// handle `handle`.
+pub fn part_self(handle: Handle) -> Result<u64, Error> {
+    call(call::PART_SELF, [u64::from(handle.0), 0, 0, 0, 0, 0])
 }
 
 /// Hands the kernel the model store's model, `extents` (first block, blocks) of

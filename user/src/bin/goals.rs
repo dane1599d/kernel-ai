@@ -7,28 +7,35 @@
 //! - **Goals come from the shell's queue** (A-core's G2, #1092). The shell runs
 //!   `goal_set`, takes the person's one yes, sets the goal's grant ceiling and
 //!   queues `goal-add <id>` with the goal's `kai-goals 1` file; the goal rows queue
-//!   `goal-pause`, `goal-resume`, `goal-cancel` and `goal-list`. This agent takes
-//!   each with `agent-step next` and says what came of it with `agent-step report
-//!   <n> <result>`, the result in `goalcore::report`'s one shape (#1124): `ok` with
-//!   the named goals' status lines, `gone <id>`, or `err <why>`.
+//!   `goal-pause`, `goal-resume`, `goal-extend` (`goalcore::queue`), `goal-cancel`
+//!   and `goal-list`. This agent takes each with `agent-step next` and says what
+//!   came of it with `agent-step report <n> <result>`, the result in
+//!   `goalcore::report`'s one shape (#1124): `ok` with the named goals' status
+//!   lines, `gone <id>`, or `err <why>`.
 //! - **The planner** asks llm for each goal's next step as an agent `act` job
 //!   (`agent-start act`, then `agent-take`), with the goal, what is done and what
 //!   is next as the line (S13-5's form). The call it answers is a step; `say` is
-//!   the goal met. A `clarify` has no answer path yet (`goal_answer` comes later):
-//!   the goal pauses with the question as what comes next, and the person's resume
-//!   plans it again.
+//!   the goal met. A `clarify` makes the goal wait for the person: the panel says
+//!   "Goal '...' is waiting for you: <the question>", and this agent tells the shell
+//!   the question (`agent-step asking`), so the person can answer it (`goal_answer
+//!   <goal> <words>`, typed, or Kai's call on a card). The shell queues `goal-answer`;
+//!   the goal goes on, and its next planning line tells the planner the question
+//!   and the person's words.
 //! - **The steps** go to the shell as `agent-step goal=<id> <call>` (#1134). The
 //!   shell admits them under that goal's ceiling only and decides the tier on the
 //!   empty line: it runs what may run and puts any ask on the person's card. The
 //!   step then stays in flight (`Outcome::Later`) and this agent asks `agent-step
-//!   wait <entry>` once a turn, about once a second, until `ok ran #n`, `err not run
-//!   #n` (a no) or `err unknown step #n` (a no). Meanwhile the other goals go on,
-//!   and the person's queued pause or cancel comes through: a card left open holds
-//!   nothing else. The person answers once, on the card; this agent answers no
-//!   question itself. A step the shell was too busy to take (`err busy`, a
-//!   question up at the console) never reached the door: it is sent again after
-//!   a wait that doubles up to a minute, not past the goal's deadline or wall
-//!   time, and a cancel meanwhile logs it as held, not as run.
+//!   wait <entry>` once a turn, about once a second, until `ok ran #n`, `err failed
+//!   #n` (the person allowed it and it failed: a failed step), `err not run #n` (a
+//!   no), `err lapsed #n` (not answered in time: held, no no; the same step
+//!   lapsing twice in a row pauses the goal) or `err unknown step #n` (a no).
+//!   Meanwhile the other goals go on, and the person's queued pause or cancel
+//!   comes through: a card left open holds nothing else. The person answers
+//!   once, on the card; this agent answers no question itself. A step the shell
+//!   was too busy to take (`err busy`, a question up at the console) never
+//!   reached the door: it is sent again after a wait that doubles up to a
+//!   minute, not past the goal's deadline or wall time, and a cancel meanwhile
+//!   logs it as held, not as run.
 //! - **A refusal at the ceiling** (`err refused`: the shell restarted and its
 //!   grants are gone, or the goal was revoked) pauses the goal: it is not tried
 //!   again until resumed.
@@ -50,9 +57,10 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use goalcore::planner::{self, JobPlanner, Llm, Taken};
 use goalcore::reply::{self, Reply};
 use goalcore::report::Report;
-use goalcore::runner::{Event, Outcome, Parts, Plan, Planner, Runner, Steps};
+use goalcore::runner::{Event, Outcome, Parts, Plan, Runner, Steps};
 use goalcore::{Door, Goal, Goals, Presence, State, Step, Tier};
 use llmproto::act::ActRequest;
 use user::{arg, args, println, route, sys};
@@ -95,6 +103,8 @@ fn main() -> i32 {
 fn run() -> i32 {
     println!("up; goals agent");
     let mut agent = Agent::default();
+    // How the panel was last told the agent stands; the shell starts with none.
+    let mut told: Option<goalcore::AgentState> = None;
     loop {
         agent.take_queued();
         let now = now_ms();
@@ -106,6 +116,8 @@ fn run() -> i32 {
         let events = agent
             .runner
             .turn(&mut agent.goals, now, Presence::Here, &mut parts);
+        // A goal that ended with its plan job in flight stops that job in llm.
+        agent.planner.drop_ended(&agent.goals);
         // A card whose goal ended (a cancel) is no longer polled.
         let goals = &agent.goals;
         agent
@@ -123,23 +135,114 @@ fn run() -> i32 {
         }
         for event in &events {
             report(event);
+            post(event);
             match event {
                 Event::Done { goal } | Event::Failed { goal } => end(*goal),
-                Event::Waiting { goal, .. } => agent.park_ask(*goal),
+                Event::Waiting { goal, .. } => agent.waits(*goal),
                 _ => {}
+            }
+        }
+        // What stopped a goal by itself, for the person's resume: a stop the
+        // turn made or the deadline's tick, told once each time it changes.
+        agent.tell_stops(now);
+        agent.tell_asks();
+        // A finished goal's log goes once its end is told: the heap stays bounded.
+        agent.goals.shed_finished();
+        // A step on the person's card waits for them as a question does, though
+        // goalcore sees the goal as active with a step in flight.
+        for goal in core::mem::take(&mut agent.steps.carded) {
+            if let Some(goal) = agent.goals.get(goal) {
+                let line = format!(
+                    "Goal '{}' is waiting for you: its next step is on your card",
+                    goal.text
+                );
+                println!("goals: {line}");
+                post_line(&line);
+            }
+        }
+        // How the agent stands, for the panel's header, when it changed.
+        let state = if agent.steps.on_card.is_empty() {
+            agent.goals.agent_state()
+        } else {
+            Some(goalcore::AgentState::Waiting)
+        };
+        if state != told {
+            let word = state.map_or("none", goalcore::AgentState::word);
+            match call_shell(&format!("agent-step state {word}")) {
+                Ok(reply) if reply.starts_with("ok") => told = state,
+                Ok(reply) => println!("goals: the panel's state was not set: {reply}"),
+                Err(why) => println!("goals: the panel's state was not set: {why}"),
             }
         }
         sys::sleep_ms(TURN_MS);
     }
 }
 
+/// A check-in and a goal that waits for the person are the panel's lines: the shell
+/// gives them to `desktop` (G3). The words are the goal's, shown, never run.
+fn post(event: &Event) {
+    let line = match event {
+        Event::CheckIn { check, .. } => &check.line,
+        Event::Waiting { line, .. } => line,
+        _ => return,
+    };
+    post_line(line);
+}
+
+/// One line for the panel's history, through the shell.
+fn post_line(line: &str) {
+    match call_shell(&format!("agent-step post {line}")) {
+        Ok(reply) if reply.starts_with("ok") => {}
+        Ok(reply) => println!("goals: the panel's line was not posted: {reply}"),
+        Err(why) => println!("goals: the panel's line was not posted: {why}"),
+    }
+}
+
 /// The goals, the planner's llm jobs, and the steps on the person's card.
-#[derive(Default)]
 struct Agent {
     goals: Goals,
-    planner: LlmPlanner,
+    planner: JobPlanner<RouteLlm, String>,
     steps: ShellSteps,
+    /// What the shell was told, or is being told, of each stopped goal.
+    told_stops: BTreeMap<u64, Told>,
+    /// The questions goals wait on, not yet told to the shell.
+    asks: BTreeMap<u64, Asked>,
     runner: Runner<String>,
+}
+
+/// Tries before goals stops telling the shell a goal's stop: the shell refused
+/// it (after its restart, say), and asking every second would never end.
+const STOP_TRIES: u32 = 4;
+
+/// A question not yet told to the shell, and how often it was tried.
+struct Asked {
+    question: String,
+    tries: u32,
+    /// Turns to wait before the next try, as for [`Told`].
+    wait: u32,
+}
+
+/// One goal's stop words, and how telling the shell went.
+#[derive(Clone, PartialEq, Eq)]
+struct Told {
+    words: String,
+    taken: bool,
+    tries: u32,
+    /// Turns to wait before the next try: 2, 4, 8 after each refusal.
+    wait: u32,
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Self {
+            goals: Goals::new(),
+            planner: JobPlanner::new(RouteLlm, plan_request, plan_of),
+            steps: ShellSteps::default(),
+            told_stops: BTreeMap::new(),
+            asks: BTreeMap::new(),
+            runner: Runner::new(),
+        }
+    }
 }
 
 impl Agent {
@@ -171,6 +274,66 @@ impl Agent {
         }
     }
 
+    /// Tells the shell what stopped each goal its budget or its deadline paused
+    /// (`goalcore::queue`'s closed set of words, every one that holds it back at
+    /// `now`), so the person's resume asks with the reason. Once per change: a
+    /// goal that goes on, or that the person paused, is forgotten here.
+    fn tell_stops(&mut self, now: u64) {
+        let mut stopped = BTreeMap::new();
+        for goal in self.goals.list() {
+            let goalcore::State::Paused(pause) = goal.state else {
+                continue;
+            };
+            if !goalcore::queue::STOPS.contains(&pause) {
+                continue;
+            }
+            let mut stops = goal.stops(now);
+            stops.push(pause);
+            stopped.insert(goal.id, goalcore::queue::stopped(&stops));
+        }
+        // Told once the shell took it. A refusal is tried again after 2, 4 and
+        // 8 turns, then no more, said once.
+        let mut told = core::mem::take(&mut self.told_stops);
+        for (goal, words) in stopped {
+            let mut now_told = match told.remove(&goal) {
+                Some(was) if was.words == words => was,
+                _ => Told {
+                    words,
+                    taken: false,
+                    tries: 0,
+                    wait: 0,
+                },
+            };
+            if now_told.taken || now_told.tries >= STOP_TRIES {
+                self.told_stops.insert(goal, now_told);
+                continue;
+            }
+            if now_told.wait > 0 {
+                now_told.wait -= 1;
+                self.told_stops.insert(goal, now_told);
+                continue;
+            }
+            let words = &now_told.words;
+            match call_shell(&format!("agent-step goal={goal} stopped {words}")) {
+                Ok(reply) if reply.starts_with("ok") => {
+                    println!("goals: goal {goal} stopped ({words})");
+                    now_told.taken = true;
+                }
+                answer => {
+                    now_told.tries += 1;
+                    now_told.wait = 1 << now_told.tries;
+                    if now_told.tries == STOP_TRIES {
+                        let why = answer.unwrap_or_else(|why| why);
+                        println!(
+                            "goals: goal {goal} stopped ({words}); the shell did not take it: {why}"
+                        );
+                    }
+                }
+            }
+            self.told_stops.insert(goal, now_told);
+        }
+    }
+
     /// One queued `goal-*` command, and what came of it.
     fn handle(&mut self, text: &str) -> Report {
         let (command, rest) = text.split_once([' ', '\n']).unwrap_or((text, ""));
@@ -193,6 +356,8 @@ impl Agent {
             ("goal-pause" | "goal-resume" | "goal-cancel", Err(_)) => {
                 Report::Err(format!("{command} takes a goal id"))
             }
+            ("goal-extend", _) => self.give(rest, now),
+            ("goal-answer", _) => self.answer(rest),
             _ => Report::Err(format!("unknown command {command:?}")),
         }
     }
@@ -213,6 +378,35 @@ impl Agent {
         let id = goal.id;
         match self.goals.adopt(goal.clone()) {
             Ok(()) => self.status(id),
+            Err(why) => Report::Err(why.words()),
+        }
+    }
+
+    /// `goal-answer <id> <words>`, as the shell wrote it from the person's answer
+    /// ([`goalcore::queue::answer`]): the goal's question answered, so it plans
+    /// again with the words.
+    fn answer(&mut self, rest: &str) -> Report {
+        let Some((id, text)) = goalcore::queue::parse_answer(rest) else {
+            return Report::Err(String::from("goal-answer takes <id> <words>"));
+        };
+        self.asks.remove(&id);
+        self.with(id, |goals| goals.get_mut(id)?.answered(text).ok())
+    }
+
+    /// `goal-extend <id> <steps> <tokens> <wall_ms> <by_ms|->`, the numbers the
+    /// shell wrote from the person's yes ([`goalcore::queue::extend`]): more
+    /// budget and/or a later deadline, all or nothing.
+    fn give(&mut self, rest: &str, now: u64) -> Report {
+        let Some((id, more, by)) = goalcore::queue::parse_extend(rest) else {
+            return Report::Err(String::from(
+                "goal-extend takes <id> <steps> <tokens> <wall_ms> <by_ms|->",
+            ));
+        };
+        if self.goals.get(id).is_none() {
+            return Report::Gone(id);
+        }
+        match self.goals.give(id, now, more, by) {
+            Ok(_) => self.status(id),
             Err(why) => Report::Err(why.words()),
         }
     }
@@ -240,8 +434,69 @@ impl Agent {
         }
     }
 
+    /// A goal goalcore made wait. The planner's question stays asked: the shell is
+    /// told it ([`Agent::tell_asks`]) so the person can answer it. Anything else
+    /// has no answer path here but the shell's card, and is parked ([`Agent::park_ask`]).
+    fn waits(&mut self, id: u64) {
+        let question = self
+            .goals
+            .get(id)
+            .and_then(|goal| goal.waiting.as_ref())
+            .filter(|ask| ask.kind == goalcore::AskKind::Question)
+            .map(|ask| ask.why.clone());
+        match question {
+            Some(question) => {
+                self.asks.insert(
+                    id,
+                    Asked {
+                        question,
+                        tries: 0,
+                        wait: 0,
+                    },
+                );
+            }
+            None => self.park_ask(id),
+        }
+    }
+
+    /// Tells the shell each question the person has not been asked yet, once it
+    /// takes it, as `tell_stops` does: a refusal is tried again after 2, 4 and 8
+    /// turns, then no more, said once. One whose goal no longer waits is dropped.
+    fn tell_asks(&mut self) {
+        let goals = &self.goals;
+        self.asks.retain(|goal, _| {
+            goals
+                .get(*goal)
+                .is_some_and(|goal| goal.state == State::Waiting)
+        });
+        let mut told = Vec::new();
+        for (goal, ask) in &mut self.asks {
+            if ask.tries >= STOP_TRIES {
+                continue;
+            }
+            if ask.wait > 0 {
+                ask.wait -= 1;
+                continue;
+            }
+            match call_shell(&format!("agent-step asking {goal} {}", ask.question)) {
+                Ok(reply) if reply.starts_with("ok") => told.push(*goal),
+                answer => {
+                    ask.tries += 1;
+                    ask.wait = 1 << ask.tries;
+                    if ask.tries == STOP_TRIES {
+                        let why = answer.unwrap_or_else(|why| why);
+                        println!("goals: goal {goal}'s question was not told: {why}");
+                    }
+                }
+            }
+        }
+        for goal in told {
+            self.asks.remove(&goal);
+        }
+    }
+
     /// A goal goalcore made wait has no answer path here but the shell's card:
-    /// the planner's question, or a step outside the scope (H2-8). It pauses,
+    /// a step outside the scope (H2-8). It pauses,
     /// with why as what comes next, the step never run, and the person's resume
     /// plans it again ([`Goal::park_ask`]).
     fn park_ask(&mut self, id: u64) {
@@ -272,73 +527,34 @@ impl Door<String> for InCeiling {
     }
 }
 
-/// Each goal's next step, from llm's agent `act` jobs: one job a goal at a time.
-#[derive(Default)]
-struct LlmPlanner {
-    /// The ticket of each goal's job in flight.
-    jobs: Vec<(u64, String)>,
-}
+/// llm on this agent's route, for the planner (`goalcore::planner`).
+struct RouteLlm;
 
-impl LlmPlanner {
-    fn forget(&mut self, goal: u64) {
-        self.jobs.retain(|(g, _)| *g != goal);
+impl Llm for RouteLlm {
+    fn call(&mut self, text: &str) -> Result<String, String> {
+        call_llm(text)
+    }
+
+    fn note(&mut self, line: &str) {
+        println!("goals: {line}");
     }
 }
 
-impl Planner<String> for LlmPlanner {
-    fn next(&mut self, goal: &Goal, _now: u64) -> (Plan<String>, u64) {
-        let Some(at) = self.jobs.iter().position(|(g, _)| *g == goal.id) else {
-            match start_plan(goal) {
-                Ok(ticket) => self.jobs.push((goal.id, ticket)),
-                Err(why) => println!("goals: goal {} not planned: {why}", goal.id),
-            }
-            return (Plan::Later, 0);
-        };
-        let taken = match call_llm(&format!("agent-take {}", self.jobs[at].1)) {
-            Ok(taken) => taken,
-            Err(why) => return (Plan::Fail(why), 0),
-        };
-        if taken == "pending" {
-            return (Plan::Later, 0);
-        }
-        self.jobs.remove(at);
-        (plan_of(&taken), 0)
-    }
-}
-
-/// Starts the llm job that plans `goal`'s next step: its ticket.
-fn start_plan(goal: &Goal) -> Result<String, String> {
-    let done: Vec<&str> = goal
-        .log
-        .iter()
-        .rev()
-        .take(4)
-        .map(|step| step.proposal.row.as_str())
-        .collect();
-    let done = match done.is_empty() {
-        true => String::from("nothing yet"),
-        false => done.join(", "),
-    };
-    let next = match goal.next.is_empty() {
-        true => "the first step",
-        false => goal.next.as_str(),
-    };
+/// The `agent-start act` request that plans `goal`'s next step, without its
+/// command word, which llm puts back from the kind.
+fn plan_request(goal: &Goal) -> Result<String, String> {
     let request = ActRequest {
-        line: format!("goal: {}\ndone: {done}\nnext: {next}", goal.text),
+        line: planner::plan_line(goal),
         state: String::new(),
         timeout_ms: STEP_MS,
         read: None,
         apps: String::new(),
     };
     let encoded = request.encode();
-    let body = encoded
+    encoded
         .strip_prefix("act ")
-        .ok_or("an act request without act")?;
-    let started = call_llm(&format!("agent-start act {body}"))?;
-    started
-        .strip_prefix("ok ")
-        .map(|ticket| ticket.trim().to_string())
-        .ok_or(started)
+        .map(String::from)
+        .ok_or_else(|| String::from("an act request without act"))
 }
 
 /// What llm's answer to a planning job says the goal does next.
@@ -397,6 +613,9 @@ fn targets(call: &llmproto::act::Call) -> Vec<String> {
 struct ShellSteps {
     refused: Vec<u64>,
     on_card: BTreeMap<u64, u64>,
+    /// Goals whose step went on the card since the last turn ended: the person is
+    /// waited on, which the panel says (G3).
+    carded: Vec<u64>,
 }
 
 impl Steps<String> for ShellSteps {
@@ -420,11 +639,14 @@ impl Steps<String> for ShellSteps {
         match read {
             Reply::Asked(entry) => {
                 self.on_card.insert(goal, entry);
+                self.carded.push(goal);
                 Outcome::Later
             }
             Reply::Waiting => Outcome::Later,
             // The person's no on the card: the step did not run.
             Reply::NotRun(why) => Outcome::Denied(why),
+            // Left unanswered: held, not refused, and free to be asked again.
+            Reply::Lapsed(_) => Outcome::Lapsed,
             // Refused at the ceiling: the shell restarted (its grants are not kept)
             // or the goal was revoked. The goal pauses; it is not tried again in a
             // loop.
@@ -441,7 +663,7 @@ impl Steps<String> for ShellSteps {
     }
 }
 
-/// One event, as the log says it; the panel's lines come with G3.
+/// One event, as the log says it ([`post`] gives the panel its lines).
 fn report(event: &Event) {
     match event {
         Event::Ran { goal, step, entry } => {
@@ -449,6 +671,9 @@ fn report(event: &Event) {
         }
         Event::Denied { goal, step } => {
             println!("goals: goal {goal} step {step}: the person said no");
+        }
+        Event::Lapsed { goal, step } => {
+            println!("goals: goal {goal} step {step}: its question was not answered in time");
         }
         Event::Repeated { goal, row } => {
             println!("goals: goal {goal} paused: {row} again, after the person said no to it");
@@ -496,11 +721,17 @@ fn job(kind: &str, request: &str) -> Result<String, String> {
     println!("goals: {kind} job {ticket} queued");
     let began = sys::time_ns();
     loop {
-        let taken = call_llm(&format!("agent-take {ticket}"))?;
-        if taken != "pending" {
+        let reply = call_llm(&format!("agent-take {ticket}"))?;
+        // The answer without llm's `used <n> ` count, as the planner reads it.
+        let answer = match planner::taken(Ok(&reply)) {
+            Taken::Wait => None,
+            Taken::Replan => Some(reply.as_str()),
+            Taken::Answer { text, .. } => Some(text),
+        };
+        if let Some(answer) = answer {
             let ms = (sys::time_ns() - began) / 1_000_000;
             println!("goals: {kind} job {ticket} answered in {ms} ms");
-            return Ok(taken);
+            return Ok(String::from(answer));
         }
         if sys::time_ns() - began > ANSWER_MS * 1_000_000 {
             return Err(format!(

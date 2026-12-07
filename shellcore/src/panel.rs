@@ -15,8 +15,9 @@
 //!   AI's, apart from the system's look (the founder, 2026-11-14);
 //! - C is the terminal's (P4 task 12): a panel line runs at `kai>` even when
 //!   the terminal is at `c>`, and `:c` and `:rhai` are refused. While a C
-//!   entry waits on its question, a panel line is refused: the entry's log
-//!   entry takes in what is logged after it began.
+//!   entry waits on its question, a panel line is refused: the shell is still
+//!   the entry's, so the line would be decided as one of its calls, and its
+//!   `undo` could put back the entry's calls so far.
 
 use crate::{Reply, Shell};
 use alloc::string::String;
@@ -51,9 +52,10 @@ const C_LINE: &str = "C goes in the terminal";
 #[derive(Default)]
 pub(crate) struct Terminal {
     pub(crate) partial: Option<String>,
-    pub(crate) clarifying: Option<String>,
+    pub(crate) clarifying: Option<(u64, String)>,
     pub(crate) pending: Option<crate::actions::Pending>,
     pub(crate) undo_asking: Option<u64>,
+    pub(crate) refused_asking: Option<(usize, u64)>,
     pub(crate) c: crate::cmode::CMode,
 }
 
@@ -71,6 +73,9 @@ impl Shell {
         if line.starts_with("answer ") {
             return PanelResult::Refused(String::from("answers go in the terminal"));
         }
+        if crate::refused::is_remove_line(line) {
+            return PanelResult::Refused(String::from(crate::refused::REMOVE_AT_TERMINAL));
+        }
         if self.c_waiting() {
             return PanelResult::Refused(String::from(C_WAITS));
         }
@@ -82,6 +87,7 @@ impl Shell {
             clarifying: self.clarifying.take(),
             pending: self.pending.take(),
             undo_asking: self.undo_asking.take(),
+            refused_asking: self.refused_asking.take(),
             c: core::mem::take(&mut self.c),
         };
         self.asked_model = false;
@@ -95,7 +101,9 @@ impl Shell {
         self.clarifying = self.panel_clarifying.take();
         self.forgot = false;
         let before = self.log.newest_live();
+        self.in_panel = true;
         let reply = self.eval(line);
+        self.in_panel = false;
         let after = self.log.newest_live();
         self.panel_entry = (after != before).then_some(after).flatten();
         // `new` typed here forgets the terminal's question too: one
@@ -123,6 +131,7 @@ impl Shell {
         self.clarifying = terminal.clarifying;
         self.pending = terminal.pending;
         self.undo_asking = terminal.undo_asking;
+        self.refused_asking = terminal.refused_asking;
         self.c = terminal.c;
         result
     }
@@ -154,17 +163,31 @@ impl Shell {
         if self.clarifying.is_some() && !self.clarified_by_model {
             return None;
         }
-        if !self.worded && self.clarifying.is_none() && !reply.ok {
+        // A line whose file changes did not land ran: its output is real.
+        if !self.worded && self.clarifying.is_none() && !reply.ok && !self.ran_but_did_not_land() {
             return None;
+        }
+        // The done line goes whole, so one that spans lines (a file name
+        // holding a line break) is not taken for the model's words.
+        let mut body = reply.text.clone();
+        if let Some(done) = self.done_line.as_deref()
+            && let Some(at) = body.rfind(done)
+        {
+            body.replace_range(at..at + done.len(), "");
         }
         let done = self.done_line.as_deref().map(without_undo);
         let ours = |line: &str| {
             line == crate::guard::NOTHING_CHANGED
                 || done.as_deref() == Some(without_undo(line).as_str())
+                || self.is_not_landed_note(line)
         };
         let mut kept: alloc::vec::Vec<&str> = match self.worded || self.clarified_by_model {
-            true => reply.text.lines().collect(),
-            false => reply.text.lines().filter(|line| !ours(line)).collect(),
+            true => reply
+                .text
+                .lines()
+                .filter(|line| !self.is_not_landed_note(line))
+                .collect(),
+            false => body.lines().filter(|line| !ours(line)).collect(),
         };
         // What the shell writes for a run that printed nothing ("Done.", or
         // "Done: " and the model's summary) is code's framing, not Kai's words.

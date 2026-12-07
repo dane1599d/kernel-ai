@@ -7,8 +7,10 @@
 //! name. Down four times, past `editor`, `files`, `models` and `monitor`, and Enter on
 //! `notes` sends `open notes` as a panel line, the shell takes it and opens
 //! it itself, a code-made `ui_open` with no model (#885), which starts
-//! `notes-window` on demand, and its window opens. The host checks
-//! `desktop`'s and the supervisor's lines.
+//! `notes-window` on demand, and its window opens. First, the search service
+//! the system plans with `kai-data` (`kabi::plan::INDEX`) answers `status`,
+//! keyword only, and the shell's startup route to it can call it. The host
+//! checks `desktop`'s and the supervisor's lines.
 //!
 //! `test=desk-no-memory`: the same system and the same steps, but first a
 //! process takes what is left of the admission budget (free / 2), so the
@@ -25,8 +27,9 @@
 
 use crate::display::claim;
 use crate::process::SpawnRequest;
-use crate::{desk_tests, ipc, log, process, threads};
+use crate::{desk_tests, handle, ipc, log, process, threads};
 use alloc::string::String;
+use kabi::handle::Rights;
 use kabi::{ExitReason, Limits};
 
 /// Time for `desktop` to take each step in.
@@ -95,8 +98,39 @@ fn open_notes_row() {
     crate::claim_tests::type_keys(&ENTER);
 }
 
+/// What `index` says to `status` with no embedder mapped (`test=search-index`).
+const KEYWORD_ONLY: &str = "ok keyword-only ";
+
+/// The search service up, keyword only, and the shell's route to it able to
+/// call it.
+fn index_up() -> Result<(), &'static str> {
+    let answer = ipc::call("index", b"status", CALL_MS)
+        .map_err(|_| "desk-default: index did not answer status")?;
+    let status = String::from_utf8_lossy(&answer);
+    if !status.starts_with(KEYWORD_ONLY) {
+        log!("desk-default: index's status is {status:?}");
+        return Err("desk-default: index is not keyword only");
+    }
+    let shell = match process::named("shell").as_slice() {
+        [(pid, _)] => *pid,
+        _ => return Err("desk-default: not one shell"),
+    };
+    let slot = process::slot_of_pid(shell).ok_or("desk-default: the shell is gone")?;
+    match handle::route_of(slot, "index") {
+        Some((_, rights)) if rights.contains(Rights::CALL) => {}
+        Some((_, rights)) => {
+            log!("desk-default: the shell's route to index has {rights:?}");
+            return Err("desk-default: the shell's route to index cannot call");
+        }
+        None => return Err("desk-default: the shell has no route to index"),
+    }
+    log!("desk-default: index answers status, keyword only, and the shell's route to it has CALL");
+    Ok(())
+}
+
 pub fn check() -> Result<(), &'static str> {
     system_up()?;
+    index_up()?;
     open_notes_row();
     desk_tests::wait("the app to start", || !process::named(APP).is_empty())?;
     // comphost starts the app and paints its first frame, slowly under TCG.
@@ -109,13 +143,8 @@ pub fn check() -> Result<(), &'static str> {
 
 /// What the admission budget still has room for.
 fn room() -> u64 {
-    let committed: u64 = process::with_table(|t| {
-        t.iter()
-            .filter(|p| p.live())
-            .map(|p| p.limits.max_pages)
-            .sum()
-    });
-    process::page_budget().saturating_sub(committed)
+    // As admission counts it (H5-17): a quota, or what is held past it.
+    process::page_budget().saturating_sub(process::committed_pages())
 }
 
 /// Names for the processes that hold the rest, one quota each at most

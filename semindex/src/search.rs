@@ -73,6 +73,30 @@ pub fn search(
     query: &Query<'_>,
     embedder: Option<&mut (dyn Embedder + '_)>,
 ) -> Result<Vec<Hit>, Skip> {
+    let mut hits = ranked(index, scope, query, embedder, &mut |_| true)?;
+    hits.truncate(limit(query));
+    Ok(hits)
+}
+
+/// How many results `query` asks for: its limit, at most [`MAX_HITS`].
+pub fn limit(query: &Query<'_>) -> usize {
+    match query.limit {
+        0 => MAX_HITS,
+        n => n.min(MAX_HITS),
+    }
+}
+
+/// Every file that answers `query`, best first, not cut to its limit, over
+/// the files `may_read` lets through and no others: one it refuses is never
+/// ranked and plays no part in any score (`search`'s caller's `Dir`, S3c). The
+/// index is not copied for it.
+pub fn ranked(
+    index: &Index,
+    scope: &Scope,
+    query: &Query<'_>,
+    embedder: Option<&mut (dyn Embedder + '_)>,
+    may_read: &mut dyn FnMut(&str) -> bool,
+) -> Result<Vec<Hit>, Skip> {
     if let Some(folder) = query.folder {
         if !scope::clean(folder) {
             return Err(Skip::Unclean);
@@ -81,10 +105,11 @@ pub fn search(
             return Err(Skip::Outside);
         }
     }
-    let wanted = |path: &str, modified_ns: u64| {
+    let mut wanted = |path: &str, modified_ns: u64| {
         scope.check(path).is_ok()
             && query.folder.is_none_or(|f| scope::within(path, f))
             && query.since_ns.is_none_or(|since| modified_ns >= since)
+            && may_read(path)
     };
     let files: Vec<_> = index
         .files()
@@ -106,34 +131,49 @@ pub fn search(
         .map(|c| c.term_count() as f32)
         .sum::<f32>()
         / chunks as f32;
-    // Each file's best chunk: its index in the file and its two scores.
-    let mut best: Vec<(usize, usize, f32, Option<f32>)> = Vec::new();
+    // Every chunk found, with its two scores: the file, its index in the file,
+    // its keyword weight and its cosine.
+    let mut found: Vec<(usize, usize, f32, Option<f32>)> = Vec::new();
     for (fi, file) in files.iter().enumerate() {
-        let mut top: Option<(usize, f32, Option<f32>)> = None;
         for (ci, chunk) in file.chunks.iter().enumerate() {
             let keyword = bm25(chunk, &asked.terms, chunks, average);
             let cosine = cosine(chunk, asked.vector.as_deref());
-            let found = keyword > 0.0 || cosine.is_some_and(|c| c >= MIN_COSINE);
-            let better = top.is_none_or(|(_, k, c)| (keyword, cosine) > (k, c));
-            if found && better {
-                top = Some((ci, keyword, cosine));
+            if keyword > 0.0 || cosine.is_some_and(|c| c >= MIN_COSINE) {
+                found.push((fi, ci, keyword, cosine));
             }
         }
-        if let Some((ci, keyword, cosine)) = top {
-            best.push((fi, ci, keyword, cosine));
+    }
+    let most = found.iter().map(|c| c.2).fold(0.0f32, f32::max);
+    // A chunk's score: the keyword weight against the best of any chunk, merged
+    // with the cosine when the index has vectors.
+    let score_of = |keyword: f32, cosine: Option<f32>| {
+        let keyword = if most > 0.0 { keyword / most } else { 0.0 };
+        match cosine {
+            Some(c) => KEYWORD_WEIGHT * keyword + (1.0 - KEYWORD_WEIGHT) * (c + 1.0) / 2.0,
+            None => keyword,
+        }
+    };
+    // Each file's hit is its chunk of the highest score, the one it is ranked
+    // by, so the snippet is the passage that earned it; a tie goes to the
+    // higher keyword weight, then the earlier chunk. With no vectors the score
+    // is the keyword weight, so the pick is the keyword's, as it always was.
+    let mut best: Vec<(usize, usize, f32, f32)> = Vec::new();
+    for (fi, ci, keyword, cosine) in found {
+        let score = score_of(keyword, cosine);
+        match best.last_mut() {
+            Some(top) if top.0 == fi => {
+                if (score, keyword) > (top.3, top.2) {
+                    *top = (fi, ci, keyword, score);
+                }
+            }
+            _ => best.push((fi, ci, keyword, score)),
         }
     }
-    let most = best.iter().map(|b| b.2).fold(0.0f32, f32::max);
     let mut hits: Vec<Hit> = best
         .into_iter()
-        .map(|(fi, ci, keyword, cosine)| {
+        .map(|(fi, ci, _, score)| {
             let file = files[fi];
             let chunk = &file.chunks[ci];
-            let keyword = if most > 0.0 { keyword / most } else { 0.0 };
-            let score = match cosine {
-                Some(c) => KEYWORD_WEIGHT * keyword + (1.0 - KEYWORD_WEIGHT) * (c + 1.0) / 2.0,
-                None => keyword,
-            };
             Hit {
                 object: file.object,
                 path: file.path.clone(),
@@ -149,11 +189,6 @@ pub fn search(
             .total_cmp(&a.score)
             .then_with(|| a.path.cmp(&b.path))
     });
-    let limit = match query.limit {
-        0 => MAX_HITS,
-        n => n.min(MAX_HITS),
-    };
-    hits.truncate(limit);
     Ok(hits)
 }
 

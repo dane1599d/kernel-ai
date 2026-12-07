@@ -6,20 +6,23 @@
 //! trial boot and commit, B staged, B failing all three of its tries through R,
 //! and A again, saying what happened to B.
 
-use super::{TestCase, UpdateDisk, case};
+use super::{SlotB, TestCase, UpdateDisk, case};
 use crate::blklog::Data;
 use crate::disk::Fixture;
 
+mod watchdog;
+use watchdog::{HC_HANGS, HU_COMMITS, WD_COMMITS};
+
 /// A `kai-data` disk for `fs`, so `updated` has `/system/trust` and
 /// `/system/updates`; one per chained case, kept across its boots.
-const DATA: Data = Data {
+pub(super) const DATA: Data = Data {
     nvme: false,
     log: None,
     gpt: true,
 };
 
 /// A slot boot: ends in a reset, which QEMU reports as status 0 under `-no-reboot`.
-const fn boot(
+pub(super) const fn boot(
     name: &'static str,
     cmdline: &'static str,
     expect: &'static [&'static str],
@@ -135,12 +138,43 @@ const A_COMMITS: TestCase = TestCase {
 };
 
 /// The first boot of a fresh slot disk: R installs and arms A.
-const INSTALL: &[&str] = &[
+pub(super) const INSTALL: &[&str] = &[
     "slots: booted recovery (record missing)",
     "slots: in R with no record: installed release 1 in kai-a and kai-b as trials",
     "slots: R arms kai-a (trial)",
     "slots: next boot kai-a",
 ];
+
+/// R with no record rebuilds it from each slot's `boot/slot` (ADR 0008 §4,
+/// bug hunt 7 H7-14): an installed disk's kai-b has none, so only kai-a,
+/// at its own release, is a trial.
+const REBUILD_B_CLEARED: TestCase = TestCase {
+    slot_b: SlotB::Cleared,
+    ..boot(
+        "slot-rebuild-b-cleared",
+        "test=slot panic=reset",
+        &[
+            "slots: booted recovery (record missing)",
+            "slots: in R with no record: rebuilt from boot/slot: kai-a Some(1), kai-b None",
+            "slots: R arms kai-a (trial)",
+            "slots: next boot kai-a",
+        ],
+    )
+};
+/// The same with kai-b at a newer release than kai-a: the newer is armed.
+const REBUILD_B_NEWER: TestCase = TestCase {
+    slot_b: SlotB::Release(2),
+    ..boot(
+        "slot-rebuild-b-newer",
+        "test=slot panic=reset",
+        &[
+            "slots: booted recovery (record missing)",
+            "slots: in R with no record: rebuilt from boot/slot: kai-a Some(1), kai-b Some(2)",
+            "slots: R arms kai-b (trial)",
+            "slots: next boot kai-b",
+        ],
+    )
+};
 
 /// `update-stage` boot 3: B, written by `updated`, boots as its trial.
 const B_UP: TestCase = boot(
@@ -210,7 +244,7 @@ const B_AGAIN: TestCase = TestCase {
 const B_FROM_DISK: TestCase = TestCase {
     then: Some(&B_AGAIN),
     data: Some(DATA),
-    update: Some(UpdateDisk { tampered: false }),
+    update: Some(UpdateDisk::ROOT1),
     ..boot(
         "update-disk (3: kai-b boots release 2)",
         "test=update updated=update panic=reset",
@@ -228,7 +262,7 @@ const B_FROM_DISK: TestCase = TestCase {
 const A_FROM_DISK: TestCase = TestCase {
     then: Some(&B_FROM_DISK),
     data: Some(DATA),
-    update: Some(UpdateDisk { tampered: false }),
+    update: Some(UpdateDisk::ROOT1),
     ..boot(
         "update-disk (2: updated writes kai-b from the disk)",
         "test=update updated=update panic=reset",
@@ -255,7 +289,7 @@ const A_AFTER_REFUSAL: TestCase = boot(
 /// `update-tampered` boot 2: the image on the disk is not the one signed.
 const A_REFUSES: TestCase = TestCase {
     then: Some(&A_AFTER_REFUSAL),
-    update: Some(UpdateDisk { tampered: true }),
+    update: Some(UpdateDisk::TAMPERED),
     ..boot(
         "update-tampered (2: updated refuses the image)",
         "test=update updated=update panic=reset",
@@ -289,15 +323,76 @@ const A_PROBATION: TestCase = TestCase {
     )
 };
 /// Probation's idle rule: no requests, so 4 times `probation_ms` and 2 checks.
+/// The trial runs about 24 s against a 10 s watchdog, so the petting is what
+/// keeps it up (#1571's review): a watchdog reset fails the boot. 10 s, not
+/// 5, rides out a few seconds' vCPU stall (#1632's review).
 const A_IDLE: TestCase = TestCase {
     resets: false,
     ..boot(
-        "slot-idle (2: an idle kai-a commits)",
-        "test=probation probation_calls=1000 probation_ms=1000 panic=reset",
+        "slot-idle (2: an idle kai-a commits, petted past a 10 s watchdog)",
+        "test=probation probation_calls=1000 probation_ms=6000 watchdog_s=10 panic=reset",
         &[
+            "watchdog: armed for 10 s",
             "probation: sent the shell 0 requests",
             "slots: kai-a passed probation (0 requests, ",
+            "watchdog: disarmed",
             "probation: kai-a is committed",
+        ],
+    )
+};
+
+/// `slot-rebase` boot 3: the commit a stale set would have dropped is there.
+const REBASE_KEPT: TestCase = boot(
+    "slot-rebase (3: kai-a committed)",
+    "test=slot panic=reset",
+    &["slots: up in kai-a (committed, 0 tries left)"],
+);
+/// `slot-rebase` boot 2 (#1567's review): `updated` reads the record while
+/// kai-a is a trial and sets it only after probation commits it, so
+/// BOOTREC_SET answers Busy and `updated`'s `set` rebases onto the commit.
+/// `probation_ms=15000` puts the idle commit about 60 s in, well after the
+/// read and inside `updated`'s 120 s wait.
+const REBASE_SETS: TestCase = TestCase {
+    then: Some(&REBASE_KEPT),
+    ..boot(
+        "slot-rebase (2: a set from before the commit is rebased)",
+        "test=update updated=rebase probation_calls=1000 probation_ms=15000 panic=reset",
+        &[
+            "slots: up in kai-a (trial, 2 tries left)",
+            "updated: rebase: read the record while A is a trial",
+            "slots: kai-a passed probation (0 requests, ",
+            "updated: rebase: A is committed; setting the record read before",
+            "updated: A committed meanwhile; setting the record again with it",
+            "updated: rebase: A's commit stayed",
+            "updated: restarting into the running slot",
+        ],
+    )
+};
+
+/// `slot-efi-fault` boot 3: R finds kai-a's boot lost, not faulted, and arms
+/// it again with a try spent.
+const R_AFTER_EFI_FAULT: TestCase = boot(
+    "slot-efi-fault (3: R arms kai-a again)",
+    "test=slot panic=reset",
+    &[
+        "slots: booted recovery (record read)",
+        "slots: R arms kai-a (trial)",
+        "slots: next boot kai-a",
+    ],
+);
+/// `slot-efi-fault` boot 2 (bug hunt 4, H4-11): kai-a faults inside a firmware
+/// call. The firmware is not entered again, so the fault is not recorded and
+/// the reset is the FADT's; before, the fault path spun on efi's lock.
+const A_EFI_FAULT: TestCase = TestCase {
+    then: Some(&R_AFTER_EFI_FAULT),
+    ..boot(
+        "slot-efi-fault (2: kai-a faults inside a firmware call)",
+        "test=slot slot-do=efi-fault panic=reset",
+        &[
+            "slots: booted kai-a (record read)",
+            "fault: unexpected CPU exception; resetting the machine",
+            "slots: a fault inside a firmware call; not recorded in kai-a",
+            "power: rebooting through the FADT reset register",
         ],
     )
 };
@@ -374,7 +469,7 @@ const RB_B1: TestCase = rb(
 /// `update-rollback` boot 3: committed A takes release 2 from the update disk
 /// into B, with the snapshot and `pending` recorded first.
 const RB_UPDATE: TestCase = TestCase {
-    update: Some(UpdateDisk { tampered: false }),
+    update: Some(UpdateDisk::ROOT1),
     ..rb(
         "update-rollback (3: kai-a writes kai-b from the disk)",
         "test=update updated=update panic=reset",
@@ -409,7 +504,7 @@ const W_B: TestCase = TestCase {
 const W_STAGE: TestCase = TestCase {
     then: Some(&W_B),
     data: Some(DATA),
-    update: Some(UpdateDisk { tampered: false }),
+    update: Some(UpdateDisk::ROOT1),
     ..boot(
         "update-window (2: updated waits for the restart window)",
         "test=update updated=update updated.restart=window updated.window=now updated.heads_up_s=2 panic=reset",
@@ -458,6 +553,21 @@ pub(super) const CASES: &[TestCase] = &[
         then: Some(&A_COMMITS),
         ..boot("slot-ab", "test=slot panic=reset", INSTALL)
     },
+    // A trial that hangs with interrupts off (ADR 0008 §5): the hardware
+    // watchdog resets it, and R counts each lost boot as a failed try.
+    TestCase {
+        then: Some(&WD_COMMITS),
+        ..boot("watchdog-hang", "test=slot panic=reset", INSTALL)
+    },
+    // The same on CPU 1 alone, and after *up* on probation (#1571's review).
+    TestCase {
+        then: Some(&HC_HANGS),
+        ..boot("watchdog-hang-cpu1", "test=slot panic=reset", INSTALL)
+    },
+    TestCase {
+        then: Some(&HU_COMMITS),
+        ..boot("watchdog-hang-up", "test=slot panic=reset", INSTALL)
+    },
     // The Update kind (ADR 0008 §10): `updated` alone reaches the slots and the
     // boot record, and stages the slot that is not running.
     TestCase {
@@ -473,6 +583,17 @@ pub(super) const CASES: &[TestCase] = &[
     TestCase {
         then: Some(&A_IDLE),
         ..boot("slot-idle", "test=slot panic=reset", INSTALL)
+    },
+    // A set from a record read before probation's commit: Busy, then rebased
+    // onto the commit, which the next boot still finds.
+    TestCase {
+        then: Some(&REBASE_SETS),
+        ..boot("slot-rebase", "test=slot panic=reset", INSTALL)
+    },
+    // A fault inside a firmware call still resets, and R boots next.
+    TestCase {
+        then: Some(&A_EFI_FAULT),
+        ..boot("slot-efi-fault", "test=slot panic=reset", INSTALL)
     },
     // An update from the update disk (ADR 0008 §12), checked by kaituf against
     // the slot's root, and the same disk with the image tampered after signing.
@@ -518,4 +639,6 @@ pub(super) const CASES: &[TestCase] = &[
         INSTALL,
         Some(&RB_COMMIT),
     ),
+    REBUILD_B_CLEARED,
+    REBUILD_B_NEWER,
 ];

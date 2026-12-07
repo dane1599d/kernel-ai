@@ -1,0 +1,15 @@
+[package]
+name = "kaiexif"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaiexif, an Exif metadata reader (P6 plan M-2, Photos): finds the Exif block
+# in a JPEG APP1, a PNG eXIf chunk or a WebP EXIF chunk, and reads the TIFF
+# structure under ceilings: orientation and its transform, dates, make and
+# model, pixel dimensions, exposure basics, the thumbnail's place, and GPS
+# kept apart so a caller may leave it out. no_std with alloc; no
+# dependencies; host-tested.
+[lib]
+doctest = false

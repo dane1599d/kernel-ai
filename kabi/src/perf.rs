@@ -2,9 +2,10 @@
 //! writes them, and the kernel, which judges them. A figure over its budget
 //! adds a line `OVER BUDGET <figure> <value> ms (budget <p99|max> <b> ms)`.
 //!
-//! Shared runners are noisy, so the gate is best of two: a scene with a miss
-//! is measured once more in the same boot, and only a figure over its budget
-//! in both runs fails the case ([`still_over`]).
+//! Shared runners are noisy, so the gate is best of three: a scene with a miss
+//! is measured again in the same boot, a figure over in two runs a third time,
+//! and only a figure over its budget in every run fails the case
+//! ([`still_over`], applied to each pair).
 //!
 //! Each budget is set for a runner of baseline speed. Under KVM a figure is a
 //! miss only when it is over its budget times the runner's measured slowness,
@@ -13,8 +14,10 @@
 //! of 14.8 ms. The scale is capped at the slow factor ([`SCALE_CAP_NS`]).
 //! Before a scene's second run the reference is measured again, and both runs
 //! are judged by the larger of the two medians ([`judging_reference`]), so
-//! a runner that slows within the boot is seen. `desktop` still writes its `OVER BUDGET` lines against the bare
-//! budgets, so the logs show both.
+//! a runner that slows within the boot is seen. `desktop` still writes its
+//! `OVER BUDGET` lines against the bare budgets, so the logs show both. After
+//! each such line it logs the figure's slowest frames, four to a line:
+//! `desk-perf: <name>: the 8 slowest frames (1/2): #<n> <ms>, ...`.
 //!
 //! A runner can be slow for a whole boot, not only noisy, and then no budget
 //! can be met. So under KVM the kernel first has `desktop` time a fixed
@@ -60,6 +63,35 @@ pub fn reference_work(words: &mut [u32], seed: u32) -> u32 {
         }
     }
     folded
+}
+
+/// Starts the second line of `desktop`'s reply to `perf reference`:
+/// `stream p50 <ns> ns: ...`, the memory-streaming work's median.
+pub const STREAM: &str = "stream p50 ";
+/// The streaming work's buffer, in 32-bit words: 16 MiB, past the caches and
+/// a little over one 2560x1440 frame (14.75 MB), which a composite sweeps.
+pub const STREAM_WORDS: usize = 4 * 1024 * 1024;
+
+/// The streaming work: `words` read, changed and written back in one sweep,
+/// then read again and folded. No arithmetic to speak of: it times the
+/// memory a composite streams, which [`reference_work`], at 2 MiB, mostly
+/// keeps in cache. Logged beside the reference so the runs show whether the
+/// two part ways on a CPU class; it judges nothing yet.
+pub fn stream_work(words: &mut [u32], seed: u32) -> u32 {
+    for word in words.iter_mut() {
+        *word = word.wrapping_add(seed) ^ 0x5A5A_5A5A;
+    }
+    let mut folded = seed;
+    for &word in words.iter() {
+        folded = folded.wrapping_add(word);
+    }
+    folded
+}
+
+/// The streaming median in `desktop`'s reply to `perf reference`, in ns.
+pub fn stream_ns(reply: &str) -> Option<u64> {
+    let rest = reply.lines().find_map(|l| l.strip_prefix(STREAM))?;
+    rest.split_once(" ns")?.0.parse().ok()
 }
 
 /// The median in `desktop`'s reply to `perf reference`, in ns.
@@ -119,6 +151,48 @@ pub const SCALE_CAP_NS: u64 = REFERENCE_BASELINE_NS * SLOW_FACTOR_TENTHS / 10;
 pub fn scaled_budget(budget: u64, reference_ns: u64) -> u64 {
     let ratio = reference_ns.clamp(REFERENCE_BASELINE_NS, SCALE_CAP_NS);
     budget.saturating_mul(ratio) / REFERENCE_BASELINE_NS
+}
+
+/// The figure judged against the composite as well as the reference: (g), the
+/// full composite with Start and the pane open.
+pub const COMPOSITE_FIGURE: &str = "(g) ";
+/// The figure whose p50 stands for the composite's cost in this boot: (a).
+pub const COMPOSITE_REFERENCE: &str = "(a) full composite";
+/// (g)'s p99 may reach this many hundredths of (a)'s p50 from the same boot.
+/// The reference work undersells the composite on some CPU classes (an EPYC
+/// 9V45 or a Xeon 8573C runs (a) about 20% slower than the reference says),
+/// while (g) over (a)'s p50 stays within 1.15 to 1.43 on every class main has
+/// run on. At 1.40 no main run's verdict changes, nor that of the same run
+/// 15%, 20% or 25% slower in (g)
+/// (`docs/decisions/rows/2026-11-23-desk-perf-scaled-budgets.md`).
+pub const COMPOSITE_TIMES_HUNDREDTHS: u64 = 140;
+/// The composite term never lifts (g)'s budget past this many hundredths of
+/// its [`scaled_budget`]: one slowed (a)-(c) run, or a whole-composite
+/// slowdown, moves it by at most 15%. Every budget the three failing PR runs
+/// and main's runs needed is under it (the closest, job 140284960282's 27.46
+/// ms, against 27.77).
+pub const COMPOSITE_CAP_HUNDREDTHS: u64 = 115;
+
+/// (g)'s budget in hundredths of a ms: the larger of its [`scaled_budget`] and
+/// [`COMPOSITE_TIMES_HUNDREDTHS`] of `composite_p50`, (a)'s p50 from the same
+/// boot, that second term never past [`COMPOSITE_CAP_HUNDREDTHS`] of the scaled
+/// budget. Only ever at least the scaled budget, so only (g)'s judging changes.
+pub fn composite_budget(budget: u64, reference_ns: u64, composite_p50: u64) -> u64 {
+    let scaled = scaled_budget(budget, reference_ns);
+    let composite = composite_p50.saturating_mul(COMPOSITE_TIMES_HUNDREDTHS) / 100;
+    let cap = scaled.saturating_mul(COMPOSITE_CAP_HUNDREDTHS) / 100;
+    scaled.max(composite.min(cap))
+}
+
+/// The p50 of the figure in `reply` whose name starts with `prefix`, in
+/// hundredths of a ms: 1864 for `(a) full composite at 2560x1440: n=300 p50
+/// 18.64 p95 ...`.
+pub fn p50(reply: &str, prefix: &str) -> Option<u64> {
+    let line = reply.lines().find(|l| l.starts_with(prefix))?;
+    let rest = line.split_once(": n=")?.1;
+    let mut words = rest.split(' ');
+    words.find(|&w| w == "p50")?;
+    hundredths(words.next()?)
 }
 
 /// The reference median a scene's two runs are judged by: the larger of the
@@ -185,16 +259,39 @@ pub fn hundredths_text(value: u64) -> alloc::string::String {
 /// does not parse is kept, so a line [`misses`] can name never passes a
 /// figure.
 pub fn misses_scaled(reply: &str, reference_ns: u64) -> Vec<&str> {
+    misses_judged(reply, reference_ns, None)
+}
+
+/// [`misses_scaled`], with (g) ([`COMPOSITE_FIGURE`]) judged against its
+/// [`composite_budget`] when `composite_p50`, (a)'s p50 from this boot, is
+/// known.
+pub fn misses_judged(reply: &str, reference_ns: u64, composite_p50: Option<u64>) -> Vec<&str> {
     reply
         .lines()
         .filter(|l| l.starts_with(OVER_BUDGET))
         .filter_map(|l| match over_line(l) {
             Some((name, value, budget)) => {
-                (value >= scaled_budget(budget, reference_ns)).then_some(name)
+                (value >= judged_budget(name, budget, reference_ns, composite_p50)).then_some(name)
             }
             None => misses(l).into_iter().next(),
         })
         .collect()
+}
+
+/// The budget figure `name` is judged against: [`composite_budget`] for (g)
+/// when (a)'s p50 is known, else [`scaled_budget`].
+pub fn judged_budget(
+    name: &str,
+    budget: u64,
+    reference_ns: u64,
+    composite_p50: Option<u64>,
+) -> u64 {
+    match composite_p50 {
+        Some(p50) if name.starts_with(COMPOSITE_FIGURE) => {
+            composite_budget(budget, reference_ns, p50)
+        }
+        _ => scaled_budget(budget, reference_ns),
+    }
 }
 
 /// How many times the baseline a reference median of `p50_ns` is, to a
@@ -204,7 +301,7 @@ pub fn times_baseline(p50_ns: u64) -> alloc::string::String {
     alloc::format!("{}.{}", tenths / 10, tenths % 10)
 }
 
-/// The figures over budget in both runs of one scene, by name.
+/// The figures over budget in both of two runs of one scene, by name.
 pub fn still_over<'a>(first: &[&'a str], second: &[&str]) -> Vec<&'a str> {
     first
         .iter()
@@ -245,6 +342,24 @@ mod tests {
         assert_eq!(a, b);
         assert!(a.iter().all(|&w| w != 0));
         assert_ne!(reference_work(&mut a, 7), reference_work(&mut b, 8));
+    }
+
+    #[test]
+    fn the_streaming_work_is_fixed_by_its_seed_and_touches_every_word() {
+        let mut a = alloc::vec![1u32; 4096];
+        let mut b = alloc::vec![1u32; 4096];
+        assert_eq!(stream_work(&mut a, 7), stream_work(&mut b, 7));
+        assert_eq!(a, b);
+        assert!(a.iter().all(|&w| w != 1));
+        assert_eq!(STREAM_WORDS * 4, 16 << 20);
+    }
+
+    #[test]
+    fn the_streaming_median_is_read_from_the_second_line() {
+        let reply = "reference p50 1234567 ns: n=21 p50 1.23 max 1.40 ms\nstream p50 7654321 ns: n=21 p50 7.65 max 9.00 ms";
+        assert_eq!(stream_ns(reply), Some(7_654_321));
+        assert_eq!(reference_ns(reply), Some(1_234_567));
+        assert_eq!(stream_ns("reference p50 1 ns"), None);
     }
 
     #[test]
@@ -397,6 +512,105 @@ mod tests {
         assert_eq!(misses_scaled(&g("22.00"), 21_318_740).len(), 1);
         // On a runner at the baseline the bare budget holds.
         assert_eq!(misses_scaled(&g("15.10"), REFERENCE_BASELINE_NS).len(), 1);
+    }
+
+    fn g1440(value: &str) -> alloc::string::String {
+        alloc::format!(
+            "OVER BUDGET (g) full composite with Start and the pane open at 2560x1440 {value} ms (budget p99 14.40 ms)"
+        )
+    }
+
+    #[test]
+    fn the_composites_p50_is_read_from_its_figure_line() {
+        let a = "(a) full composite at 2560x1440: n=300 p50 18.64 p95 19.68 p99 20.01 max 20.40 ms, budget p99 14.40 ms: OVER";
+        let reply = alloc::format!(
+            "{a}\n(b) drag render: n=10 p50 1.00 p95 1.00 p99 1.00 max 1.00 ms, budget p99 4.00 ms: within"
+        );
+        assert_eq!(p50(&reply, COMPOSITE_REFERENCE), Some(1864));
+        assert_eq!(
+            p50("(b) drag render: no samples", COMPOSITE_REFERENCE),
+            None
+        );
+    }
+
+    /// (g)'s budget is the larger of the reference's and 1.40 times (a)'s p50,
+    /// the second never past 1.15 times the first; other figures are as before.
+    #[test]
+    fn the_composite_budget_is_the_larger_of_the_two() {
+        // Main's 8573C run (job 139591500596): 1.73x, (a) p50 18.64 ms.
+        assert_eq!(scaled_budget(1440, 27_689_930), 2492);
+        assert_eq!(composite_budget(1440, 27_689_930, 1864), 2609);
+        // A 7763 at 2.51x: the reference's 36.13 ms is the larger.
+        assert_eq!(composite_budget(1440, 40_147_810, 1848), 3613);
+        // A fast runner, under the baseline: never under the bare budget.
+        assert_eq!(composite_budget(1440, 15_000_000, 900), 1440);
+        // A stalled (a) lifts (g) by at most 15%: 14.40 to 16.56 at the
+        // baseline, 24.92 to 28.65 on the 8573C run.
+        assert_eq!(composite_budget(1440, 16_000_000, 10_000), 1656);
+        assert_eq!(composite_budget(1440, 27_689_930, 10_000), 2865);
+        assert_eq!(
+            judged_budget("(f) drag under load", 1670, 21_467_770, Some(9999)),
+            2240
+        );
+        assert_eq!(judged_budget("(g) x", 1440, 27_689_930, None), 2492);
+    }
+
+    /// The three PR runs of 2026-11-27 that failed (g) with no desk change
+    /// pass, judged against (a) from their own boot; best of three, each run
+    /// at the reference it was judged by.
+    #[test]
+    fn the_runners_that_undersold_the_composite_pass() {
+        let g = "(g) full composite with Start and the pane open at 2560x1440";
+        let over = |value: &str, reference: u64, a: u64| {
+            misses_judged(&g1440(value), reference, Some(a)).contains(&g)
+        };
+        // Job 140323621715, EPYC 9V45 at 1.18x, (a) p50 13.28 ms.
+        assert!(!misses_scaled(&g1440("18.56"), 18_820_500).is_empty());
+        assert!(!over("17.40", 19_316_140, 1328));
+        // Job 140323631043, Xeon 6975P-C at 1.31x, (a) p50 14.61 ms.
+        assert!(!misses_scaled(&g1440("19.00"), 21_093_540).is_empty());
+        assert!(!over("19.00", 21_093_540, 1461));
+        // Job 140284960282, Xeon 8573C at 1.68x, (a) p50 19.62 ms.
+        assert!(!misses_scaled(&g1440("25.57"), 26_841_400).is_empty());
+        assert!(!over("25.57", 26_841_400, 1962));
+    }
+
+    /// What it still catches: on main's 8573C run (g) at 24.16 ms passes, and
+    /// 15% slower, 27.78 ms, fails; on main's usual 6975P-C (job 140190314306,
+    /// 1.35x, (a) p50 14.17 ms, (g) 17.55 ms) 15% slower, 20.18 ms, fails.
+    #[test]
+    fn a_slower_composite_with_start_still_fails() {
+        let g = "(g) full composite with Start and the pane open at 2560x1440";
+        assert!(misses_judged(&g1440("24.16"), 27_689_930, Some(1864)).is_empty());
+        assert_eq!(misses_judged(&g1440("27.78"), 27_689_930, Some(1864)), [g]);
+        assert!(misses_judged(&g1440("17.55"), 21_615_060, Some(1417)).is_empty());
+        assert_eq!(misses_judged(&g1440("20.18"), 21_615_060, Some(1417)), [g]);
+    }
+
+    /// A slowdown of the whole composite raises (a)'s p50 with (g), so the
+    /// (a) term would follow (g) up; the cap stops it. Main's usual 6975P-C
+    /// (job 140190314306: reference 21,615,060 ns, (a) p50 14.17 and p99
+    /// 14.91 ms, (g) p99 17.55 ms) with every figure 20% slower passes, and
+    /// 30% slower fails on (g) alone: (a) is still within its scaled 19.45 ms,
+    /// and uncapped, (g)'s budget would have been 25.78 ms.
+    #[test]
+    fn a_whole_composite_slowdown_fails_at_the_cap() {
+        let g = "(g) full composite with Start and the pane open at 2560x1440";
+        let a = |value: &str| {
+            alloc::format!(
+                "OVER BUDGET (a) full composite at 2560x1440 {value} ms (budget p99 14.40 ms)"
+            )
+        };
+        let reference = 21_615_060;
+        // +20%: (a) p99 17.89, p50 17.00; (g) p99 21.06, under 1.15 x 19.45.
+        let slower = alloc::format!("{}\n{}", a("17.89"), g1440("21.06"));
+        assert!(misses_judged(&slower, reference, Some(1700)).is_empty());
+        // +30%: (a) p99 19.38, p50 18.42; (g) p99 22.82, past the cap.
+        let slower = alloc::format!("{}\n{}", a("19.38"), g1440("22.82"));
+        assert_eq!(misses_judged(&slower, reference, Some(1842)), [g]);
+        assert_eq!(composite_budget(1440, reference, 1842), 2236);
+        // Uncapped, the (a) term alone would have been 25.78 ms, past (g).
+        assert_eq!(1842 * COMPOSITE_TIMES_HUNDREDTHS / 100, 2578);
     }
 
     #[test]
