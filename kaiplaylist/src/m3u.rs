@@ -123,6 +123,10 @@ pub fn write_m3u8(entries: &[Entry], l: &Limits) -> Result<String, Error> {
         let path = match &e.location {
             Location::Local(s) | Location::Remote(s) => s,
         };
+        // Reading trims a line, so a path may not begin or end in space.
+        if path.trim() != path.as_str() {
+            return Err(Error::Path(crate::Refusal::Unclean));
+        }
         // Must come back from `locate` as it is.
         match (locate(path, "", l), &e.location) {
             (Ok(Location::Local(p)), Location::Local(q)) if p == *q => {}
@@ -137,11 +141,14 @@ pub fn write_m3u8(entries: &[Entry], l: &Limits) -> Result<String, Error> {
             Some(_) => return Err(Error::Title),
             None => "",
         };
-        if out.len() + path.len() + title.len() + 32 > l.max_output {
+        if out.len() + path.len() + title.len() + 34 > l.max_output {
             return Err(Error::TooBig(Ceiling::Output));
         }
+        // A line that begins with `#` is a comment: `./` keeps it an entry,
+        // and reading drops the `./` again.
+        let dot = if path.starts_with('#') { "./" } else { "" };
         // Writing to a String cannot fail.
-        let _ = write!(out, "#EXTINF:{secs},{title}\n{path}\n");
+        let _ = write!(out, "#EXTINF:{secs},{title}\n{dot}{path}\n");
     }
     Ok(out)
 }

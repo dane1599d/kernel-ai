@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CueTrack {
-    /// 1 to 99.
+    /// 1 to 99. Every `TRACK` is taken as audio whatever its data type says.
     pub number: u8,
     pub title: Option<String>,
     pub performer: Option<String>,
@@ -72,6 +72,16 @@ impl CueSheet {
         }
         let total: usize = self.files.iter().map(|f| f.tracks.len()).sum();
         let mut out = Vec::with_capacity(total);
+        // The fields are public, so a sheet may not be what `read_cue` makes.
+        for f in &self.files {
+            let mut prev = 0;
+            for t in &f.tracks {
+                if t.start_frames < prev || t.pregap_frames.is_some_and(|g| g > t.start_frames) {
+                    return Err(Error::SpanBackwards(t.number));
+                }
+                prev = t.start_frames;
+            }
+        }
         for (fi, (f, m)) in self.files.iter().zip(media).enumerate() {
             let at = |frames: u64| samples(frames, m.sample_rate);
             for (i, t) in f.tracks.iter().enumerate() {
@@ -93,7 +103,13 @@ impl CueSheet {
                     number: t.number,
                     title: t.title.clone(),
                     performer: t.performer.clone(),
-                    pregap: t.pregap_frames.map(at).transpose()?,
+                    pregap: {
+                        let g = t.pregap_frames.map(at).transpose()?;
+                        if g.is_some_and(|g| g > m.frames) {
+                            return Err(Error::PastEnd(t.number));
+                        }
+                        g
+                    },
                     start,
                     end,
                 });
@@ -249,6 +265,15 @@ pub fn read_cue(bytes: &[u8], base: &str, enc: Encoding, l: &Limits) -> Result<C
                         return Err(Error::Duplicate(n));
                     }
                     if b.i1.is_some_and(|i1| at > i1) {
+                        return Err(Error::Backwards(n));
+                    }
+                    // The pregap begins after the track before it starts.
+                    let before = sheet
+                        .files
+                        .last()
+                        .and_then(|f| f.tracks.last())
+                        .map(|t| t.start_frames);
+                    if before.is_some_and(|p| at < p) {
                         return Err(Error::Backwards(n));
                     }
                 }

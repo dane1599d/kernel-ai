@@ -51,6 +51,11 @@ fn paths_that_escape_or_lie() {
         (b"http://?q", Refusal::Host),
         (b"http://h\\x", Refusal::Backslash),
         (b"http://h/\x07", Refusal::Control),
+        (b"http://user@host/x", Refusal::Host),
+        (b"https://user:pw@host/x", Refusal::Host),
+        (b"http://@host/x", Refusal::Host),
+        (b"http://host@/x", Refusal::Host),
+        (b"http://a@b@c/x", Refusal::Host),
         (b".", Refusal::Empty),
         (b"./", Refusal::Empty),
         (b"././.", Refusal::Empty),
@@ -410,6 +415,18 @@ fn cue_times_that_go_backwards() {
     assert_eq!(cue(&src).map(|_| ()), Ok(()), "equal is not backwards");
     let src = format!("{T}TRACK 02 AUDIO\nINDEX 01 03:00:00\nTRACK 03 AUDIO\nINDEX 01 02:59:74\n");
     assert_eq!(cue(&src).map(|_| ()), Err(Backwards(7)));
+    // A pregap before the previous track's start, in the same file.
+    let src = format!("{T}TRACK 02 AUDIO\nINDEX 01 03:00:00\nTRACK 03 AUDIO\nINDEX 00 02:59:74\n");
+    assert_eq!(cue(&src).map(|_| ()), Err(Backwards(7)));
+    // At it, or after it, is fine; another file starts again.
+    let src = format!(
+        "{T}TRACK 02 AUDIO\nINDEX 01 03:00:00\nTRACK 03 AUDIO\nINDEX 00 03:00:00\nINDEX 01 03:01:00\n"
+    );
+    assert!(cue(&src).is_ok());
+    let src = format!(
+        "{T}TRACK 02 AUDIO\nINDEX 01 03:00:00\nFILE b WAVE\nTRACK 03 AUDIO\nINDEX 00 00:00:00\nINDEX 01 00:02:00\n"
+    );
+    assert!(cue(&src).is_ok());
     // The pregap after the start, either order.
     let src = "FILE a WAVE\nTRACK 01 AUDIO\nINDEX 00 00:02:00\nINDEX 01 00:01:00\n";
     assert_eq!(cue(src).map(|_| ()), Err(Backwards(4)));
@@ -563,6 +580,32 @@ fn the_writer_refuses_what_reading_would_not_give_back() {
         w(e(Location::Remote("file:///x".into()), None)),
         Err(Error::Path(Refusal::Scheme))
     );
+    for p in [" a", "a ", "\ta", "a\t"] {
+        assert_eq!(
+            w(e(lo(p), None)),
+            Err(Error::Path(Refusal::Unclean)),
+            "{p:?}"
+        );
+    }
+    assert_eq!(
+        w(e(Location::Remote(" http://h/x".into()), None)),
+        Err(Error::Path(Refusal::Unclean))
+    );
+    // An `@` after the host is part of the path and is fine.
+    let at = Location::Remote("http://h/a@b".into());
+    let back = |s: &str| read_m3u(s.as_bytes(), "", Encoding::Utf8, &l()).unwrap();
+    assert_eq!(
+        back(&w(e(at.clone(), None)).unwrap()).entries[0].location,
+        at
+    );
+    // A name that starts with `#` would be a comment: written as `./#x`, and
+    // read back as `#x`.
+    let hash = w(e(lo("#x/y.mp3"), Some("t"))).unwrap();
+    assert_eq!(hash, "#EXTM3U\n#EXTINF:1,t\n./#x/y.mp3\n");
+    let p = back(&hash);
+    assert_eq!(p.entries.len(), 1);
+    assert_eq!(p.entries[0].location, lo("#x/y.mp3"));
+    assert_eq!(p.entries[0].title.as_deref(), Some("t"));
     assert_eq!(w(e(lo("a"), Some("two\nlines"))), Err(Error::Title));
     assert_eq!(w(e(lo("a"), Some("  padded "))), Err(Error::Title));
     assert_eq!(w(e(lo("a"), Some(""))), Err(Error::Title));
@@ -628,4 +671,69 @@ fn damage_to_every_byte() {
             }
         }
     }
+}
+
+#[test]
+fn spans_on_a_sheet_built_by_hand() {
+    let t = |number, pregap_frames, start_frames| CueTrack {
+        number,
+        title: None,
+        performer: None,
+        pregap_frames,
+        start_frames,
+    };
+    let sheet = |tracks| CueSheet {
+        files: vec![CueFile {
+            location: Location::Local("a".into()),
+            tracks,
+        }],
+        ..CueSheet::default()
+    };
+    let m = [Media {
+        sample_rate: 75,
+        frames: 10_000,
+    }];
+    // In order, and equal starts, are fine.
+    assert!(
+        sheet(vec![t(1, None, 0), t(2, Some(90), 100), t(3, None, 100)])
+            .spans(&m)
+            .is_ok()
+    );
+    // Starts out of order.
+    assert_eq!(
+        sheet(vec![t(1, None, 500), t(2, None, 400)])
+            .spans(&m)
+            .map(|_| ()),
+        Err(Error::SpanBackwards(2))
+    );
+    // A pregap after its own start.
+    assert_eq!(
+        sheet(vec![t(1, Some(10), 5)]).spans(&m).map(|_| ()),
+        Err(Error::SpanBackwards(1))
+    );
+    // A pregap past the end of the file (and the start is not).
+    let m2 = [Media {
+        sample_rate: 75,
+        frames: 100,
+    }];
+    assert_eq!(
+        sheet(vec![t(1, Some(200), 200)]).spans(&m2).map(|_| ()),
+        Err(Error::PastEnd(1))
+    );
+    // Starts are checked per file: the second file may begin at 0.
+    let two = CueSheet {
+        files: vec![
+            CueFile {
+                location: Location::Local("a".into()),
+                tracks: vec![t(1, None, 900)],
+            },
+            CueFile {
+                location: Location::Local("b".into()),
+                tracks: vec![t(2, None, 0)],
+            },
+        ],
+        ..CueSheet::default()
+    };
+    let m3 = [m[0], m[0]];
+    assert!(two.spans(&m3).is_ok());
 }

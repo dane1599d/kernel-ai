@@ -12,7 +12,8 @@
 //!   repeated, and `NumberOfEntries`, if there, must be N.
 //! - `read_cue`: `FILE`, `TRACK`, `INDEX 00` and `INDEX 01` (`mm:ss:ff`, 75
 //!   frames a second), `TITLE`, `PERFORMER` and `REM DATE`/`REM GENRE`; other
-//!   commands are ignored. `CueSheet::spans` turns the tracks into sample
+//!   commands are ignored, and every `TRACK` is taken as audio whatever data
+//!   type it names. `CueSheet::spans` turns the tracks into sample
 //!   ranges from each file's `Media`: a track starts at its `INDEX 01`,
 //!   ends where the next one in that file starts (so a pregap is the previous
 //!   track's tail; `pregap` says where it begins), and the last ends at the
@@ -28,9 +29,11 @@
 //! is empty, has a `..` segment, is absolute, starts with a drive letter, has
 //! a backslash or a control character (NUL among them), has a scheme other
 //! than `http` and `https` (`file:`, `javascript:`, ...) or an `http` URL
-//! without a host, or is longer than `Limits::max_path`. An M3U or PLS keeps
+//! without a host or with `user@` before it, or is longer than `Limits::max_path`. An M3U or PLS keeps
 //! going and lists the refused lines in `Playlist::refused`; a cue sheet's
-//! `FILE` that is refused is an `Error`, since its tracks need it. Percent
+//! `FILE` that is refused is an `Error`, since its tracks need it. A colon in a path's first segment makes
+//! it a scheme (or a drive), so a file named `a:b.mp3` is refused unless it is
+//! written `./a:b.mp3`. Percent
 //! escapes are not decoded, so `%2e%2e` is a name, not `..`.
 //!
 //! Every ceiling is checked before anything is allocated for it: input,
@@ -172,6 +175,9 @@ pub enum Error {
     Frame(usize),
     /// A cue time before the one it must follow.
     Backwards(usize),
+    /// `spans` on a sheet whose tracks start out of order or whose pregap is
+    /// after the start (one `read_cue` never makes): the track's number.
+    SpanBackwards(u8),
     /// A cue track with no `INDEX 01`.
     NoIndex(u8),
     /// `spans` given the wrong number of `Media`, or one with a rate of 0.

@@ -17,7 +17,7 @@ pub enum Refusal {
     Control,
     /// A scheme other than `http` and `https`.
     Scheme,
-    /// An `http` URL with no host.
+    /// An `http` URL with no host, or with `user@` in front of it.
     Host,
     /// Longer than `Limits::max_path` (resolved).
     TooLong,
@@ -100,7 +100,8 @@ pub fn locate(raw: &str, base: &str, l: &Limits) -> Result<Location, Refusal> {
         let rest = &raw[scheme.len() + 1..];
         let host = rest.strip_prefix("//").ok_or(Refusal::Host)?;
         let host = host.split(['/', '?', '#']).next().unwrap_or("");
-        if host.is_empty() {
+        // No user name or password in front of the host.
+        if host.is_empty() || host.contains('@') {
             return Err(Refusal::Host);
         }
         if raw.contains('\\') {
