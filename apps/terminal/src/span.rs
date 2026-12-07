@@ -196,11 +196,13 @@ mod tests {
     fn clean_drops_characters_that_hide_or_reorder_text() {
         let c = clean("a\u{200B}b\u{202E}c\u{2066}d\u{FEFF}e\u{2028}f");
         assert_eq!(c.lines, ["abcdef"]);
-        // textsafe's list: the soft hyphen, the Arabic letter mark, the
-        // variation selectors, the Hangul filler and the tag characters too.
-        let c = clean("a\u{00AD}b\u{061C}c\u{FE0F}d\u{3164}e\u{E0041}f");
+        // textsafe's list: the soft hyphen, the Arabic letter mark, a Khmer
+        // inherent vowel, the Hangul filler and U+FFF0 too.
+        let c = clean("a\u{00AD}b\u{061C}c\u{17B4}d\u{3164}e\u{FFF0}f");
         assert_eq!(c.lines, ["abcdef"]);
-        assert_eq!(visible("x\u{180E}y\u{E0100}z"), "xyz");
+        // `visible` has no emoji mapping, so a selector and a tag character
+        // go by textsafe's list alone.
+        assert_eq!(visible("x\u{180E}y\u{E0100}z\u{FE0F}w\u{E0041}v"), "xyzwv");
     }
 
     #[test]

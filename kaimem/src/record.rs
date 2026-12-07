@@ -265,7 +265,8 @@ fn hidden_problem(text: &str, list: Nothing) -> Option<&'static str> {
 /// Why a text cannot be a memory, or `None` when it can: not empty, at most
 /// [`MAX_TEXT`] bytes, one line of characters that show, and no permission or
 /// standing action ([`crate::directive`]). Every way a memory is made checks
-/// it: `remember`, `edit` and a file read back (C on #652).
+/// it: `remember` and `edit`; a file read back checks
+/// [`text_problem_by`] with [`Nothing::AsBefore`] (C on #652).
 pub fn text_problem(text: &str) -> Option<&'static str> {
     text_problem_by(text, Nothing::Now)
 }
@@ -352,7 +353,8 @@ pub enum Why {
     ExtraLines,
     /// Fields out of shape: a missing, unknown or extra field, or a bad value.
     BadFields,
-    /// A text that cannot be a memory ([`text_problem`]).
+    /// A text that cannot be a memory, as a record read back is checked
+    /// ([`text_problem_by`] with [`Nothing::AsBefore`]).
     BadText,
     /// An id an earlier record has.
     IdTwice(u64),

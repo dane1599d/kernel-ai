@@ -180,7 +180,9 @@ pub fn parse(target: &TargetFile) -> Result<Model, String> {
             .get(key)
             .and_then(Value::as_str)
             .ok_or_else(|| format!("custom.kai.{key} is not a string"))?;
-        let hidden = |c: char| c.is_control() || reorders(c);
+        // A prepended mark (an Arabic number sign) draws, so a field with
+        // one is still plain text.
+        let hidden = |c: char| c.is_control() || (reorders(c) && !textsafe::prepended_mark(c));
         if value.is_empty() || value.len() > MAX_TEXT || value.chars().any(hidden) {
             return Err(format!(
                 "custom.kai.{key} is not 1 to {MAX_TEXT} bytes of plain text"
@@ -322,7 +324,9 @@ mod tests {
         assert!(with("name", json!(7)).contains("not a string"));
         assert!(with("name", json!("")).contains("plain text"));
         assert!(with("source", json!("a\nb")).contains("plain text"));
-        for hidden in ['\u{202E}', '\u{200B}', '\u{2066}', '\u{FEFF}', '\u{061C}'] {
+        for hidden in [
+            '\u{202E}', '\u{200B}', '\u{2066}', '\u{FEFF}', '\u{061C}', '\u{FE0F}',
+        ] {
             let name = format!("Qwen{hidden}3");
             assert!(
                 with("name", json!(name)).contains("plain text"),
@@ -337,6 +341,13 @@ mod tests {
             kai
         }));
         assert_eq!(ok.unwrap().licence, "Apache-2.0 OR MIT");
+        // An Arabic number sign draws, so a field may hold one.
+        let ok = parse(&target("m.gguf", {
+            let mut kai = fields();
+            kai["name"] = json!("Qwen \u{0600}3");
+            kai
+        }));
+        assert_eq!(ok.unwrap().name, "Qwen \u{0600}3");
         let long = "x".repeat(MAX_TEXT + 1);
         assert!(with("licence", json!(long)).contains("plain text"));
         assert!(with("extra", json!("x")).contains("unknown field extra"));

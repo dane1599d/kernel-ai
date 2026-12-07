@@ -8,7 +8,7 @@ publish = false
 # P6 row W-2's network half, host-only: the protocol logic of mail as sans-IO
 # state machines over byte streams (an IMAP4rev2 client, an SMTP submission
 # client) and an RFC 5322 + MIME reader and writer. `no_std` + `alloc`, no
-# dependencies, no sockets, no TLS and no OS in it.
+# dependencies but textsafe, no sockets, no TLS and no OS in it.
 [lib]
 doctest = false
 

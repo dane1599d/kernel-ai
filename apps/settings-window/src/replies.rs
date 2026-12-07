@@ -250,15 +250,23 @@ pub fn change_note(answer: &[u8]) -> Option<String> {
 }
 
 /// Characters that are not drawn as themselves: controls, and those that draw
-/// nothing or reorder the text around them ([`textsafe::draws_nothing`]).
+/// nothing or reorder the text around them ([`textsafe::draws_nothing`]). A
+/// prepended mark (an Arabic number sign) draws a sign, so a name may hold one.
 fn hidden(c: char) -> bool {
-    c.is_control() || textsafe::draws_nothing(c)
+    c.is_control() || (textsafe::draws_nothing(c) && !textsafe::prepended_mark(c))
 }
 
-/// `text` as one line: hidden characters become spaces and it is cut.
+/// `text` as one line: a control character or a line or paragraph separator
+/// becomes a space, a character that draws nothing goes (so one inside a word
+/// does not split it), and it is cut.
 fn line(text: &str, max: usize) -> String {
     text.chars()
-        .map(|c| if hidden(c) { ' ' } else { c })
+        .filter_map(|c| match c {
+            '\u{2028}' | '\u{2029}' => Some(' '),
+            c if c.is_control() => Some(' '),
+            c if textsafe::draws_nothing(c) => None,
+            c => Some(c),
+        })
         .take(max)
         .collect::<String>()
         .trim()
@@ -512,16 +520,20 @@ mod tests {
             Read::Rules,
             "1 allow\u{202e}evil\u{200b}\u{2028}tail\n2 ok\u{feff}",
         );
-        assert_eq!(s.rules[0].text, "allow evil  tail");
+        assert_eq!(s.rules[0].text, "allowevil tail");
         assert_eq!(s.rules[1].text, "ok");
         let s = read(Read::Apps, "no\u{200b}tes\nfiles\n");
         assert_eq!(s.nappable, ["files"]);
         let s = read(Read::Profiles, "qui\u{202e}et\nfocus");
         assert_eq!(s.profiles, ["focus"]);
         // textsafe's list: the soft hyphen, the Arabic letter mark, a
-        // variation selector and the tag characters were drawn before.
+        // variation selector and the tag characters were drawn before; one
+        // inside a word goes and does not split it.
         let s = read(Read::Rules, "1 a\u{ad}b\u{61c}c\u{fe0f}d\u{e0041}e");
-        assert_eq!(s.rules[0].text, "a b c d e");
+        assert_eq!(s.rules[0].text, "abcde");
+        // A name may hold an Arabic number sign, which draws.
+        let s = read(Read::Apps, "files\u{600}2\nno\u{fe0f}tes\n");
+        assert_eq!(s.nappable, ["files\u{600}2"]);
     }
 
     #[test]
