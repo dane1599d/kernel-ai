@@ -5,7 +5,8 @@
 //! first, so no pool of its own sits beside it. `png` also counts a row of
 //! output against that allowance for every frame of an animation it starts and
 //! never gives it back, so an animation's allowance has a row for each frame it
-//! claims (up to `max_frames`), a number only, not charged. 16-bit
+//! claims (up to `max_frames`), charged too, since it also caps what `png`
+//! buffers. 16-bit
 //! samples are cut to 8, palettes and low bit depths widened, and every colour
 //! type made RGBA. An animated PNG is composed by `apng`.
 
@@ -63,13 +64,15 @@ fn scratch_for(bytes: &[u8]) -> (u64, u32) {
     (total, frames)
 }
 
-/// What `png` counts, and does not hold, for an animation: each frame it
+/// What `png` counts, and does not give back, for an animation: each frame it
 /// starts (and the default image beside them) reserves one output row against
-/// its limit and never gives it back, so the limit needs a row of the widest
-/// sample for each of `frames` (as many as the ceiling lets in) and one more.
-/// This is `png`'s count only, a number: the memory is one row, reused, so it
-/// is not charged to the budget. The width is held to the side ceiling, so a
-/// lie about it does not raise the limit past what a real canvas needs.
+/// its limit, so the limit needs a row of the widest output (RGBA8, and a
+/// filter byte) for each of `frames` (as many as the ceiling lets in) and one
+/// more. The limit also caps the chunk data `png` buffers (an `eXIf` anywhere,
+/// a buffer that doubles), so this room could be used for that: it is charged
+/// to the budget like the rest, though the rows themselves are one reused
+/// buffer. The width is held to the side ceiling, so a lie about it does not
+/// raise the limit past what a real canvas needs.
 fn rows_for(bytes: &[u8], frames: u32, limits: &Limits) -> u64 {
     if frames == 0 {
         return 0;
@@ -78,7 +81,9 @@ fn rows_for(bytes: &[u8], frames: u32, limits: &Limits) -> u64 {
         u64::from(u32::from_be_bytes([w[0], w[1], w[2], w[3]]))
     });
     let width = width.min(u64::from(limits.max_side));
-    (u64::from(frames.min(limits.max_frames)) + 1) * (width * 8 + 1)
+    u64::from(frames.min(limits.max_frames))
+        .saturating_add(1)
+        .saturating_mul(width.saturating_mul(4).saturating_add(1))
 }
 
 fn reader(bytes: &[u8], scratch: u64) -> Result<png::Reader<Cursor<&[u8]>>, Error> {
@@ -95,7 +100,9 @@ fn reader(bytes: &[u8], scratch: u64) -> Result<png::Reader<Cursor<&[u8]>>, Erro
 
 pub(crate) fn probe(bytes: &[u8], limits: &Limits) -> Result<Info, Error> {
     let (scratch, frames) = scratch_for(bytes);
-    let scratch = limits.max_bytes.min(scratch) + rows_for(bytes, frames, limits);
+    let scratch = limits
+        .max_bytes
+        .min(scratch.saturating_add(rows_for(bytes, frames, limits)));
     let reader = reader(bytes, scratch)?;
     let info = reader.info();
     Ok(Info {
@@ -111,6 +118,7 @@ pub(crate) fn decode(bytes: &[u8], budget: &mut Budget) -> Result<Image, Error> 
     let scratch = budget.left().min(fixed);
     budget.reserve(scratch)?;
     let rows = rows_for(bytes, frames, budget.limits);
+    budget.reserve(rows)?;
     let mut reader = reader(bytes, scratch.saturating_add(rows))?;
     let (width, height) = {
         let info = reader.info();

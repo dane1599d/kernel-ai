@@ -357,11 +357,13 @@ fn the_canvas_and_the_saved_copy_and_each_frame_count_toward_the_budget() {
     // A frame more costs a canvas, and so does the saved copy, once.
     let two = least(&tiles(2, DisposeOp::None));
     let three = least(&tiles(3, DisposeOp::None));
-    assert_eq!(three - two, canvas);
+    // (and the row `png` counts for it, 4 samples and a filter byte).
+    let row = 4 * 32 + 1;
+    assert_eq!(three - two, canvas + row);
     let saved = least(&tiles(3, DisposeOp::Previous));
     assert_eq!(saved - three, canvas);
     let more = least(&tiles(4, DisposeOp::Previous));
-    assert_eq!(more - saved, canvas, "the copy is made once");
+    assert_eq!(more - saved, canvas + row, "the copy is made once");
     // "Previous" on the first frame saves nothing: it is "background" there.
     let first_only = {
         let mut frames: Vec<Fr> = (0..3)
@@ -429,4 +431,40 @@ fn a_lie_about_the_frame_count_costs_only_the_frames_that_are_there() {
     // The three frames out, the raw frame and the canvas, and `png`'s own
     // buffers; 16 frames' worth would be over 16 canvases.
     assert!(held <= (3 + 2) * canvas + (192 << 10), "{held}");
+}
+
+/// `png` buffers an `eXIf` wherever it is, against the same limit that has a
+/// row for each claimed frame: that room is charged to the budget, so a big
+/// `eXIf` after the first frame is refused, and nothing is held past it.
+#[test]
+fn an_exif_between_frames_cannot_use_the_room_for_frame_rows() {
+    let (w, h) = (4096u32, 1u32);
+    let frames: Vec<Fr> = (0..2)
+        .map(|i| Fr::at(0, 0, w, h, move |x, _| [i, x as u8, 0, 255]))
+        .collect();
+    let good = apng(w, h, 0, None, &frames);
+    // 1000 frames claimed, two there, and 12 MiB of `eXIf` after the first.
+    let mut all = chunks(&good);
+    let at = all.iter().position(|c| &c.0 == b"IDAT").unwrap();
+    let mut last = at;
+    while &all[last + 1].0 == b"IDAT" {
+        last += 1;
+    }
+    all.insert(last + 1, (*b"eXIf", vec![7u8; 12 << 20]));
+    let bytes = actl(&join(&all), 1000, 0);
+    let limits = Limits {
+        max_input: 64 << 20,
+        max_side: 16_384,
+        max_pixels: 1 << 24,
+        max_frames: 1_000,
+        max_bytes: 10 << 20,
+    };
+    let (got, held) = hostile::peak_alloc(|| decode(&bytes, &limits));
+    assert!(got.is_err(), "decoded");
+    // The input's own 12 MiB is not the decoder's; what it made stays in the
+    // budget.
+    assert!(
+        held <= limits.max_bytes as usize + (1 << 20),
+        "{held} bytes held"
+    );
 }
