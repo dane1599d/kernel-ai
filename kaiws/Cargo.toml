@@ -1,0 +1,12 @@
+[package]
+name = "kaiws"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# P6 groundwork (plan 4.1 B-16, milestone B5's WebSocket), host-only: the
+# WebSocket protocol of RFC 6455, the opening handshake and the frame layer.
+# `no_std` with `alloc`, sans-IO, no dependencies; the peer is the adversary.
+[lib]
+doctest = false
