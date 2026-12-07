@@ -1,0 +1,15 @@
+[package]
+name = "kaibmp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaibmp, BMP and ICO/CUR decoding (P6 plan B-6 favicons, M-1/M-2 Photos): the
+# CORE, INFO, V4 and V5 headers at 1, 4, 8, 16, 24 and 32 bits, RGB,
+# BITFIELDS, RLE4 and RLE8, to RGBA8; the icon directory, the size closest to
+# a request, a DIB entry with its AND mask applied, and a PNG entry as raw
+# bytes. Under ceilings on input, side, pixels and directory entries. no_std
+# with alloc; no dependencies; host-tested.
+[lib]
+doctest = false

@@ -1,0 +1,15 @@
+[package]
+name = "kaidnssd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# P6 groundwork (plan 6.5 W-5, the discovery half of kaiipp), host-only: mDNS
+# (RFC 6762) and DNS-SD (RFC 6763). It has its own DNS wire codec for A, AAAA, PTR,
+# SRV and TXT (compression on write, bounded decompression on read), a TTL cache,
+# and a browser that turns a service type into instances with host, port, addresses
+# and TXT pairs. `no_std` + `alloc`, sans-IO (the caller owns the sockets and the
+# clock), no dependencies.
+[lib]
+doctest = false

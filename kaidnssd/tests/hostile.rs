@@ -1,0 +1,505 @@
+//! Hostile packets: each is refused with a named error, never a panic or a loop,
+//! and the work to read a name is bounded by the name.
+
+mod common;
+use common::*;
+use kaidnssd::cache::Cache;
+use kaidnssd::msg::{Message, PTR};
+use kaidnssd::name::Name;
+use kaidnssd::sd::Browser;
+use kaidnssd::{Error, Limits};
+
+fn parse(p: &[u8]) -> Result<Message, Error> {
+    Message::parse(p, &Limits::default())
+}
+
+/// A packet with one question whose name is these bytes.
+fn question(name: &[u8]) -> Vec<u8> {
+    [header(0, 1, 0, 0, 0), name.to_vec(), vec![0, 1, 0, 1]].concat()
+}
+
+#[test]
+fn pointer_loops_forward_pointers_and_pointers_into_the_header_are_refused() {
+    let cases: Vec<(&str, Vec<u8>, Error)> = vec![
+        ("a pointer to itself", vec![0xC0, 12], Error::BadPointer),
+        (
+            "labels then a pointer to their start",
+            vec![1, b'a', 0xC0, 12],
+            Error::BadPointer,
+        ),
+        (
+            "two pointers at each other",
+            vec![0xC0, 14, 0xC0, 12],
+            Error::BadPointer,
+        ),
+        ("a pointer forward", vec![0xC0, 40], Error::BadPointer),
+        ("a pointer to the header", vec![0xC0, 4], Error::BadPointer),
+        ("a pointer to byte 0", vec![0xC0, 0], Error::BadPointer),
+        ("a pointer to byte 11", vec![0xC0, 11], Error::BadPointer),
+        (
+            "a pointer to the biggest offset",
+            vec![0xFF, 0xFF],
+            Error::BadPointer,
+        ),
+        (
+            "a pointer cut short",
+            vec![1, b'a', 1, b'b', 0xC0],
+            Error::Truncated,
+        ),
+        (
+            "a reserved label type 01",
+            vec![0x40, 1, 2],
+            Error::BadLabel(0x40),
+        ),
+        (
+            "a reserved label type 10",
+            vec![0x80, 1],
+            Error::BadLabel(0x80),
+        ),
+        ("the last of them", vec![0xBF, 1], Error::BadLabel(0xBF)),
+        (
+            "a label past the end",
+            vec![9, b'a', b'b', b'c', b'd'],
+            Error::Truncated,
+        ),
+        ("no end", vec![1, b'a', 1, b'b', 1], Error::Truncated),
+    ];
+    for (what, name, want) in cases {
+        // No question type and class follow the name when it is cut off.
+        let p = if want == Error::Truncated {
+            [header(0, 1, 0, 0, 0), name].concat()
+        } else {
+            question(&name)
+        };
+        assert_eq!(parse(&p), Err(want), "{what}");
+    }
+}
+
+/// Records whose owners chain: the first points at the question's name, each
+/// next one at the owner before it, so the k-th owner takes k jumps.
+fn chain(k: usize) -> Vec<u8> {
+    let mut p = [
+        header(0x8400, 1, k as u16, 0, 0),
+        raw_name(&[b"a", b"local"]),
+        vec![0, 1, 0, 1],
+    ]
+    .concat();
+    let mut prev = 12u16;
+    for _ in 0..k {
+        let at = p.len() as u16;
+        p.extend(raw_rr(&(0xC000 | prev).to_be_bytes(), 1, 60, &[1, 2, 3, 4]));
+        prev = at;
+    }
+    p
+}
+
+#[test]
+fn a_chain_of_pointers_is_cut_off_at_the_limit() {
+    assert!(parse(&chain(16)).is_ok());
+    let mut work = 0;
+    assert_eq!(
+        Message::parse_counted(&chain(17), &Limits::default(), &mut work),
+        Err(Error::TooManyJumps)
+    );
+    // The question's name (3 steps), then record k: k pointers, the 3 steps of the
+    // name they lead to and one for the record, for 16 records; and the 17th
+    // record's 17 pointers, the last of which is refused.
+    let steps = 3 + (1..=16).map(|k| k + 4).sum::<u64>() + 17;
+    assert_eq!(work, steps);
+    let wider = Limits {
+        max_jumps: 32,
+        ..Limits::default()
+    };
+    assert!(Message::parse(&chain(17), &wider).is_ok());
+}
+
+#[test]
+fn the_work_to_read_a_name_is_bounded_by_the_name_not_the_pointers() {
+    // A question name of 127 one-byte labels (255 bytes on the wire), then a
+    // thousand records that each name it by one pointer.
+    let long: Vec<&[u8]> = vec![b"x"; 127];
+    let mut p = [
+        header(0x8400, 1, 1000, 0, 0),
+        raw_name(&long),
+        vec![0, 1, 0, 1],
+    ]
+    .concat();
+    for _ in 0..1000 {
+        p.extend(raw_rr(&[0xC0, 12], 1, 60, &[1, 2, 3, 4]));
+    }
+    let lim = Limits {
+        max_records: 2000,
+        ..Limits::default()
+    };
+    let mut one = 0;
+    let single = [&p[..12 + 255 + 4], &raw_rr(&[0xC0, 12], 1, 60, &[1; 4])[..]].concat();
+    let mut s = single.clone();
+    (s[6], s[7]) = (0, 1);
+    Message::parse_counted(&s, &lim, &mut one).unwrap();
+    let mut all = 0;
+    let m = Message::parse_counted(&p, &lim, &mut all).unwrap();
+    assert_eq!(m.answers.len(), 1000);
+    // Each owner: 127 labels, the end, and the pointer, and a step for the header.
+    let per_name = 255 + lim.max_jumps as u64;
+    assert!(all <= 1000 * (per_name + 4) + per_name, "{all} steps");
+    // The pointer, 127 labels and the end, and the record's own step: 130 for each
+    // further record, however long the packet.
+    assert_eq!((all - one) % 999, 0);
+    assert_eq!((all - one) / 999, 130);
+}
+
+#[test]
+fn names_are_cut_at_255_bytes_and_labels_at_63() {
+    let l = |n: usize| vec![b'x'; n];
+    let name = |sizes: &[usize]| -> Vec<u8> {
+        let mut v: Vec<u8> = sizes
+            .iter()
+            .flat_map(|n| [vec![*n as u8], l(*n)].concat())
+            .collect();
+        v.push(0);
+        v
+    };
+    // 1 + 64 + 64 + 64 + 62 = 255 is the longest.
+    assert!(parse(&question(&name(&[63, 63, 63, 61]))).is_ok());
+    assert_eq!(
+        parse(&question(&name(&[63, 63, 63, 62]))),
+        Err(Error::NameTooLong)
+    );
+    assert_eq!(
+        parse(&question(&name(&[63, 63, 63, 63, 63]))),
+        Err(Error::NameTooLong)
+    );
+    // A name made of labels and a pointer to a long name.
+    let mut p = [
+        header(0x8400, 1, 1, 0, 0),
+        name(&[63, 63, 63, 40]),
+        vec![0, 1, 0, 1],
+    ]
+    .concat();
+    let owner = [vec![60], l(60), vec![0xC0, 12]].concat();
+    p.extend(raw_rr(&owner, 1, 60, &[1, 2, 3, 4]));
+    assert_eq!(parse(&p), Err(Error::NameTooLong));
+    // As values.
+    assert_eq!(Name::parse(&"x".repeat(64)), Err(Error::LabelTooLong));
+    assert!(Name::parse(&"x".repeat(63)).is_ok());
+    for bad in ["a..b", ".a", "a. .b".replace(' ', "").as_str()] {
+        assert_eq!(Name::parse(bad), Err(Error::BadName), "{bad}");
+    }
+    let long = ["x".repeat(63).as_str(); 4].join(".");
+    assert_eq!(Name::parse(&long), Err(Error::NameTooLong));
+    assert_eq!(Name::from_labels(vec![vec![]]), Err(Error::LabelTooLong));
+}
+
+#[test]
+fn counts_that_disagree_with_the_packet_are_refused() {
+    let rr = raw_rr(&raw_name(&[b"h", b"local"]), 1, 60, &[1, 2, 3, 4]);
+    // Any cut of a header.
+    for n in 0..12 {
+        assert_eq!(parse(&header(0, 0, 0, 0, 0)[..n]), Err(Error::Truncated));
+    }
+    // Counts the bytes cannot hold.
+    assert_eq!(parse(&header(0, 1, 0, 0, 0)), Err(Error::CountMismatch));
+    assert_eq!(
+        parse(&[header(0x8400, 0, 3, 0, 0), rr.clone()].concat()),
+        Err(Error::CountMismatch)
+    );
+    // A record short by one: its name is read, and then the bytes run out.
+    assert_eq!(
+        parse(&[header(0x8400, 0, 2, 0, 0), rr.clone()].concat()),
+        Err(Error::Truncated)
+    );
+    // Counts the bytes could hold but do not: the second record is garbage.
+    let p = [
+        header(0x8400, 0, 2, 0, 0),
+        rr.clone(),
+        vec![0; rr.len() - 5],
+    ]
+    .concat();
+    assert!(parse(&p).is_err());
+    // Fewer than are there, and a stray byte.
+    assert_eq!(
+        parse(&[header(0x8400, 0, 1, 0, 0), rr.clone(), rr.clone()].concat()),
+        Err(Error::Trailing)
+    );
+    assert_eq!(
+        parse(&[header(0x8400, 0, 1, 0, 0), rr.clone(), vec![0]].concat()),
+        Err(Error::Trailing)
+    );
+    assert!(parse(&[header(0x8400, 0, 1, 0, 0), rr.clone()].concat()).is_ok());
+    // Counts in each section, and past the cap, before any allocation for them.
+    assert_eq!(
+        parse(&header(0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF)),
+        Err(Error::TooMany)
+    );
+    assert_eq!(parse(&header(0, 0, 0, 0, 1025)), Err(Error::TooMany));
+    assert_eq!(parse(&header(0, 0, 0, 0, 1024)), Err(Error::CountMismatch));
+    let two = [header(0x8400, 0, 0, 0, 2), rr.clone(), rr.clone()].concat();
+    assert!(
+        Message::parse(
+            &two,
+            &Limits {
+                max_records: 2,
+                ..Limits::default()
+            }
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        Message::parse(
+            &two,
+            &Limits {
+                max_records: 1,
+                ..Limits::default()
+            }
+        ),
+        Err(Error::TooMany)
+    );
+}
+
+#[test]
+fn rdata_that_does_not_fit_its_type_or_the_packet_is_refused() {
+    let owner = raw_name(&[b"h", b"local"]);
+    let one = |t: u16, rdata: &[u8]| parse(&one_answer(&raw_rr(&owner, t, 60, rdata)));
+    // A length past the packet.
+    let mut rr = raw_rr(&owner, 1, 60, &[1, 2, 3, 4]);
+    let at = rr.len() - 6;
+    rr[at..at + 2].copy_from_slice(&100u16.to_be_bytes());
+    assert_eq!(parse(&one_answer(&rr)), Err(Error::RdataPastEnd));
+    rr[at..at + 2].copy_from_slice(&5u16.to_be_bytes());
+    assert_eq!(parse(&one_answer(&rr)), Err(Error::RdataPastEnd));
+    // Addresses of the wrong size.
+    for len in [0, 1, 3, 5, 8, 16] {
+        assert_eq!(
+            one(1, &vec![7; len]).err(),
+            Some(Error::BadRdata),
+            "A {len}"
+        );
+    }
+    for len in [0, 4, 15, 17, 32] {
+        assert_eq!(
+            one(28, &vec![7; len]).err(),
+            Some(Error::BadRdata),
+            "AAAA {len}"
+        );
+    }
+    // A PTR name that runs past its RDATA, and RDATA that runs past its name.
+    let name = raw_name(&[b"abc"]);
+    assert!(one(12, &name).is_ok());
+    let mut cut = [
+        one_answer(&raw_rr(&owner, 12, 60, &name[..3])),
+        name[3..].to_vec(),
+    ]
+    .concat();
+    cut[4] = 0; // no questions; still one answer
+    assert_eq!(parse(&cut), Err(Error::BadRdata));
+    assert_eq!(
+        one(12, &[name.clone(), vec![0, 0]].concat()).err(),
+        Some(Error::BadRdata)
+    );
+    assert_eq!(one(12, &[]).err(), Some(Error::Truncated));
+    // A PTR whose name is a pointer that goes forward.
+    assert_eq!(one(12, &[0xC0, 0x7F]).err(), Some(Error::BadPointer));
+    // SRV: under 7 bytes, a name past the end, and the root as a target.
+    assert_eq!(one(33, &[0; 6]).err(), Some(Error::BadRdata));
+    let past = raw_rr(&owner, 33, 60, &[0, 0, 0, 0, 2, 119, 3, b'a', b'b']);
+    let more = [one_answer(&past), vec![b'c', 0]].concat();
+    assert_eq!(parse(&more), Err(Error::BadRdata));
+    assert!(one(33, &[0, 0, 0, 0, 2, 119, 0]).is_ok());
+    // TXT: a string past its record, and the string count.
+    assert_eq!(one(16, &[5, b'a']).err(), Some(Error::TxtOverrun));
+    assert_eq!(one(16, &[255, 1, 2, 3]).err(), Some(Error::TxtOverrun));
+    assert_eq!(one(16, &[3, 1, 2, 3, 1]).err(), Some(Error::TxtOverrun));
+    assert!(one(16, &vec![0; 256]).is_ok());
+    assert_eq!(one(16, &vec![0; 257]).err(), Some(Error::TooMany));
+    // Types this crate does not read are skipped by their length.
+    assert!(one(99, &[1, 2, 3]).is_ok());
+}
+
+fn reply_with(srvs: Vec<kaidnssd::msg::Record>) -> Vec<u8> {
+    response(vec![ptr(SVC, INST, 4500)], srvs)
+}
+
+#[test]
+fn duplicate_srvs_collapse_and_conflicting_ones_leave_the_instance_unresolved() {
+    let s = |port| srv(INST, port, "printer.local", 120, true);
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    b.handle(0, &reply_with(vec![s(631), s(631), s(631)]))
+        .unwrap();
+    assert_eq!(b.instances(0).len(), 1);
+    assert_eq!(b.cache().len(), 2);
+    // A different port in the same second: both stay, and neither is believed.
+    b.handle(100, &reply_with(vec![s(9999)])).unwrap();
+    assert!(b.instances(100).is_empty());
+    assert_eq!(b.conflicts(100), [n(INST)]);
+    // A different target conflicts too.
+    let mut b2 = Browser::new(&n(SVC), Limits::default()).unwrap();
+    b2.handle(
+        0,
+        &reply_with(vec![s(631), srv(INST, 631, "other.local", 120, true)]),
+    )
+    .unwrap();
+    assert_eq!(b2.conflicts(0), [n(INST)]);
+    // Two TXTs that differ.
+    let mut b3 = Browser::new(&n(SVC), Limits::default()).unwrap();
+    b3.handle(
+        0,
+        &reply_with(vec![
+            s(631),
+            txt(INST, &["a=1"], 100),
+            txt(INST, &["a=2"], 100),
+        ]),
+    )
+    .unwrap();
+    assert!(b3.instances(0).is_empty());
+    assert_eq!(b3.conflicts(0), [n(INST)]);
+    // The flush of a later, single answer settles it.
+    b.handle(2000, &reply_with(vec![s(631)])).unwrap();
+    assert!(b.conflicts(2000).is_empty());
+    assert_eq!(b.instances(2000)[0].port, 631);
+}
+
+#[test]
+fn a_ptr_with_the_flush_bit_does_not_clear_the_others() {
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    b.handle(
+        0,
+        &response(
+            vec![
+                ptr(SVC, INST, 4500),
+                ptr(SVC, "Other._ipp._tcp.local", 4500),
+            ],
+            vec![],
+        ),
+    )
+    .unwrap();
+    let mut evil = ptr(SVC, "Evil._ipp._tcp.local", 4500);
+    evil.cache_flush = true;
+    let pkt = kaidnssd::msg::Message {
+        flags: 0x8400,
+        answers: vec![evil],
+        ..Default::default()
+    }
+    .encode(1400)
+    .unwrap();
+    b.handle(5000, &pkt).unwrap();
+    assert_eq!(b.pending(5000).len(), 3);
+}
+
+#[test]
+fn caps_on_instances_and_cache_entries_are_held() {
+    // Instances.
+    let lim = Limits {
+        max_instances: 3,
+        ..Limits::default()
+    };
+    let mut b = Browser::new(&n(SVC), lim).unwrap();
+    let ptrs: Vec<_> = (0..5)
+        .map(|i| ptr(SVC, &format!("P{i}._ipp._tcp.local"), 100))
+        .collect();
+    assert_eq!(
+        b.handle(0, &response(ptrs.clone(), vec![])),
+        Err(Error::TooMany)
+    );
+    assert_eq!((b.pending(0).len(), b.refused()), (3, 2));
+    // One already held may be refreshed when full; an SRV for one not held is dropped.
+    assert_eq!(
+        b.handle(
+            10,
+            &response(
+                ptrs[..3].to_vec(),
+                vec![srv("P4._ipp._tcp.local", 1, "h.local", 9, true)]
+            )
+        ),
+        Ok(3)
+    );
+    // The cache.
+    let lim = Limits {
+        max_cache: 4,
+        ..Limits::default()
+    };
+    let mut b = Browser::new(&n(SVC), lim).unwrap();
+    assert_eq!(b.handle(0, &printer_reply()), Err(Error::CacheFull));
+    assert_eq!((b.cache().len(), b.refused()), (4, 1));
+    assert_eq!(b.handle(130_000, &printer_reply()), Err(Error::CacheFull));
+    assert_eq!(b.refused(), 2);
+    let mut c = Cache::new(Limits {
+        max_cache: 2,
+        max_per_key: 1,
+        ..Limits::default()
+    });
+    c.insert(0, &a("h.local", [1; 4], 10)).unwrap();
+    assert_eq!(
+        c.insert(0, &a("h.local", [2; 4], 10)),
+        Err(Error::CacheFull)
+    ); // per key
+    c.insert(0, &a("g.local", [1; 4], 10)).unwrap();
+    assert_eq!(
+        c.insert(0, &a("i.local", [1; 4], 10)),
+        Err(Error::CacheFull)
+    ); // total
+    assert!(c.insert(10_000, &a("i.local", [1; 4], 10)).is_ok()); // the rest expired
+    assert_eq!(c.len(), 1);
+    // The far end of time does not overflow.
+    c.insert(u64::MAX - 5, &a("j.local", [1; 4], 86_400))
+        .unwrap();
+    assert_eq!(c.get(u64::MAX - 5, &n("j.local"), 1).len(), 1);
+    c.insert(u64::MAX, &a("j.local", [1; 4], 0)).unwrap();
+}
+
+#[test]
+fn noise_never_panics_and_costs_in_proportion_to_its_length() {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let seeds = [
+        printer_reply(),
+        chain(10),
+        question(&raw_name(&[b"a", b"local"])),
+        one_answer(&raw_rr(&raw_name(&[b"h"]), 16, 9, &[2, b'a', b'b'])),
+    ];
+    let mut b = Browser::new(&n(SVC), Limits::default()).unwrap();
+    let (mut ok, mut mutated) = (0, 0);
+    for round in 0..6000u64 {
+        let mut p = seeds[round as usize % seeds.len()].clone();
+        let seed = p.clone();
+        for _ in 0..(next() % 5) {
+            let i = next() as usize % p.len();
+            p[i] = next() as u8;
+        }
+        if next() % 4 == 0 {
+            p.truncate(next() as usize % (p.len() + 1));
+        }
+        let mut w = 0;
+        let parsed = Message::parse_counted(&p, &Limits::default(), &mut w).is_ok();
+        if p != seed {
+            mutated += 1;
+            ok += parsed as u32;
+        }
+        assert!(
+            w <= 30 * p.len() as u64 + 300,
+            "{w} steps for {} bytes",
+            p.len()
+        );
+        let before = b.work();
+        let _ = b.handle(round * 100, &p);
+        assert!(
+            b.work() - before <= 3 * p.len() as u64 + 600,
+            "handle took {} steps for {} bytes",
+            b.work() - before,
+            p.len()
+        );
+        let _ = b.instances(round * 100);
+        if round % 500 == 0 {
+            b.expire(round * 100);
+        }
+    }
+    assert!(
+        mutated > 4000 && ok > 300,
+        "{ok} of {mutated} changed packets parsed"
+    );
+    let _ = (PTR, Name::default());
+}
