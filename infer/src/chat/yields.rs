@@ -30,6 +30,7 @@ impl Engine<'_> {
         may_yield: bool,
         on_step: &mut impl FnMut(Step) -> Next,
     ) -> Result<bool, Error> {
+        debug_assert!(!(self.yields && may_yield) || tokens.len() <= crate::PREFILL_TOKENS);
         let logits = logits.then_some(self.logits.as_mut_slice());
         let mut go = || on_step(Step::Layer) == Next::Continue;
         let layer: Option<&mut dyn FnMut() -> bool> = match self.yields && may_yield {
@@ -40,6 +41,26 @@ impl Engine<'_> {
             .model
             .forward_until(&mut self.kv, tokens, logits, layer)?;
         Ok(!ran)
+    }
+
+    /// Runs the tokens an answer step feeds (the token picked, and any a shape
+    /// forces after it) in blocks of at most [`crate::PREFILL_TOKENS`], each
+    /// added to the cache's tokens once whole, the logits for the last. True
+    /// when it gave way: the cache holds the blocks before the one in flight,
+    /// and the reply ends there as a stop does.
+    pub(super) fn run_all(
+        &mut self,
+        tokens: &[u32],
+        on_step: &mut impl FnMut(Step) -> Next,
+    ) -> Result<bool, Error> {
+        let blocks = tokens.chunks(crate::PREFILL_TOKENS).count();
+        for (b, block) in tokens.chunks(crate::PREFILL_TOKENS).enumerate() {
+            if self.run(block, b + 1 == blocks, true, on_step)? {
+                return Ok(true);
+            }
+            self.cached.extend_from_slice(block);
+        }
+        Ok(false)
     }
 }
 
@@ -151,6 +172,18 @@ mod tests {
             assert_eq!((stopped.ending, stopped.tokens), (Ending::Stopped, 1));
             assert_eq!(engine.cached_len(), whole.prompt_tokens);
             assert_eq!(engine.kv.len(), whole.prompt_tokens);
+            // Carried on, it gives way again on `pending` itself: nothing ran.
+            let held = engine.cached_len();
+            let none = engine
+                .continue_reply(pending, 2, &mut Sampler::greedy(), |step| {
+                    match step == Step::Layer {
+                        true => Next::Stop,
+                        false => Next::Continue,
+                    }
+                })
+                .unwrap();
+            assert_eq!((none.ending, none.tokens), (Ending::Stopped, 0));
+            assert_eq!((engine.cached_len(), engine.kv.len()), (held, held));
             let rest = engine
                 .continue_reply(pending, 2, &mut Sampler::greedy(), |_| Next::Continue)
                 .unwrap();

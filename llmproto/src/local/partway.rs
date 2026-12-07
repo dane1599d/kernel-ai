@@ -3,8 +3,8 @@
 //! person's request, goes on from where it was when it runs again, exactly as it
 //! would have gone on alone.
 //!
-//! A stop comes at a quantum's end: after a prefill block, or after a token of
-//! the answer. Stopped in its prompt, the answer starts again, and the prompt's
+//! A stop comes at a quantum's end: after a prefill block, a token of the
+//! answer, or, while the engine yields (S13-1), a layer of either. Stopped in its prompt, the answer starts again, and the prompt's
 //! cache is reused. Stopped after a token, the slot holds the prompt and every
 //! token but the last, which [`Partway`] keeps with the bytes so far, and
 //! `Engine::continue_reply` runs it through the model and picks on (the row
@@ -103,6 +103,9 @@ pub fn complete_from(
         on_step(step)
     };
     let held = from.filter(|partway| partway.held_by(engine, request));
+    // Stopped again before it made a token, a resumed answer's pending token
+    // still is: the engine gave way before running it.
+    let resumed = held.as_ref().and_then(|partway| partway.pending);
     let (reply, mut bytes, before) = match held {
         Some(
             mut partway @ Partway {
@@ -131,7 +134,7 @@ pub fn complete_from(
     if reply.ending == Ending::Stopped {
         return Ok(Run::Partway(Partway {
             cached: engine.cached_len(),
-            pending: last.filter(|_| reply.tokens > 0),
+            pending: last.filter(|_| reply.tokens > 0).or(resumed),
             made: before.unwrap_or(0) + reply.tokens,
             bytes,
         }));

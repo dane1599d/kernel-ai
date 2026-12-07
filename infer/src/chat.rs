@@ -419,8 +419,9 @@ impl<'a> Engine<'a> {
     /// counting one per byte (on the safe side); [`Error::NoRoom`] comes before
     /// anything runs when they are too few from the start. `on_step` gets
     /// [`Step::Cached`] once, then runs after each prompt token the cache did not
-    /// hold and each token of the answer; when it says stop, the answer ends
-    /// there. A prompt longer than the context is [`Error::ContextFull`].
+    /// hold, each token of the answer and (while [`Engine::set_yielding`]) each
+    /// layer; when it says stop, the answer ends there. A prompt longer than the
+    /// context is [`Error::ContextFull`].
     pub fn reply(
         &mut self,
         turns: &[Turn<'_>],
@@ -488,10 +489,9 @@ impl<'a> Engine<'a> {
                 reply.ending = ending;
                 return Ok(reply);
             }
-            if !block.is_empty() {
-                self.model
-                    .forward_batch(&mut self.kv, &block, Some(&mut self.logits))?;
-                self.cached.extend_from_slice(&block);
+            if !block.is_empty() && self.run_all(&block, &mut on_step)? {
+                reply.ending = Ending::Stopped;
+                return Ok(reply);
             }
         }
         let mut made = reply.tokens;
@@ -558,18 +558,16 @@ impl<'a> Engine<'a> {
                 reply.ending = Ending::ContextFull;
                 return Ok(reply);
             }
-            if self.run(&block, true, block.len() == 1, &mut on_step)? {
+            if self.run_all(&block, &mut on_step)? {
                 reply.ending = Ending::Stopped;
                 return Ok(reply);
             }
-            self.cached.extend_from_slice(&block);
         }
         Ok(reply)
     }
 
-    /// Carries on an answer that `on_step` stopped, or that ran out of `max_new`
-    /// (ADR 0013 section 2: a background agent is paused mid-sentence and resumed
-    /// exactly): the next tokens, picked as the stopped reply would have picked them.
+    /// Carries on an answer that `on_step` stopped, or that ran out of `max_new` (ADR 0013
+    /// section 2): the next tokens, picked as the stopped reply would have picked them.
     ///
     /// `pending` is the last token that reply picked and the caller saw as
     /// [`Step::Token`]: it is not in the cache yet, because a reply that stops (or
@@ -581,9 +579,9 @@ impl<'a> Engine<'a> {
     /// `sampler` carries the draw state on, so a seeded one continues its sequence.
     ///
     /// The tokens, the bytes and the ending are those of the new part only, and a
-    /// stop token ends it as in [`Engine::reply`]. A reply stopped during the prompt
-    /// is carried on by asking for the same reply again: the cache has what was run.
-    /// No shape: an answer under a grammar is not carried on here.
+    /// stop token ends it as in [`Engine::reply`]. A reply stopped in its prompt is asked
+    /// again (the cache has what ran); one that gave way on `pending` itself, with no
+    /// token, is carried on from `pending` again. No shape: not for an answer under a grammar.
     pub fn continue_reply(
         &mut self,
         pending: u32,
@@ -606,8 +604,10 @@ impl<'a> Engine<'a> {
             forced: 0,
             ending: Ending::MaxTokens,
         };
-        self.model
-            .forward(&mut self.kv, pending, Some(&mut self.logits))?;
+        if self.run(&[pending], true, true, &mut on_step)? {
+            reply.ending = Ending::Stopped;
+            return Ok(reply);
+        }
         self.cached.push(pending);
         let mut made = 0;
         while made < max_new {

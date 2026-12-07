@@ -1,8 +1,9 @@
 //! What llm does at the end of each step of an agent's job (ADR 0013 section 2;
 //! row F3): cut the run at the time the job has left, else ask whether the
 //! person's request came, at most every `every_ns`. A step is a quantum (a
-//! prefill block or a token), so with quanta at least `every_ns` long, every
-//! quantum's end asks, and the person waits for the quantum in flight alone.
+//! prefill block or a token, or while llm's engine yields, a layer of either),
+//! so with quanta at least `every_ns` long, every quantum's end asks, and the
+//! person waits for the quantum in flight alone.
 
 /// What to do at a step's end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
