@@ -702,6 +702,7 @@ dependencies = [
  "comp-settings-ui",
  "comp-ui-bind",
  "compsdk",
+ "kaimem",
  "livecore",
  "minicbor",
  "uikit",

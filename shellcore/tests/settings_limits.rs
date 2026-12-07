@@ -1,18 +1,15 @@
-//! The Settings app's page of memories holds what the shell keeps. The app
-//! cannot see `kaimem` (it is a wasm component with its own dependencies), so its
-//! limits are copies; this test, which can see both, keeps them equal.
+//! The Settings app's page of memories holds what the shell keeps: the app
+//! takes `kaimem`'s limits, and this test, which sees both, holds them equal.
+//! `tests::memory_settings` holds the fullest list to the window's bound.
 
 use comp_settings_window::replies;
 
 #[test]
 fn settings_window_reaches_every_memory_the_shell_keeps() {
     assert_eq!(replies::MAX_MEMORIES, kaimem::record::MAX_MEMORIES);
-    // A line the page keeps is as long as the longest memory's text.
-    assert_eq!(replies::MAX_LINE, kaimem::record::MAX_TEXT);
-    // The most the answer can come to is every memory at its longest: an id of
-    // at most 19 digits, a space, the text and a newline.
+    // A memory's words, after an agent's `(<agent>) `, are kept whole.
     assert_eq!(
-        replies::MAX_MEMORIES_ANSWER,
-        kaimem::record::MAX_MEMORIES * (19 + 1 + kaimem::record::MAX_TEXT + 1)
+        replies::MAX_MEMORY_WORDS,
+        kaimem::record::MAX_AGENT_NAME + 3 + kaimem::record::MAX_TEXT
     );
 }

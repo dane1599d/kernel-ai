@@ -51,10 +51,13 @@ impl Scope {
     }
 }
 
+/// The longest agent name a scope may hold, in bytes ([`is_agent_name`]).
+pub const MAX_AGENT_NAME: usize = 12;
+
 /// An agent's name, ADR 0011's rule: `[a-z][a-z0-9-]{1,11}`.
 pub fn is_agent_name(name: &str) -> bool {
     let bytes = name.as_bytes();
-    (2..=12).contains(&bytes.len())
+    (2..=MAX_AGENT_NAME).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()
         && bytes[1..]
             .iter()

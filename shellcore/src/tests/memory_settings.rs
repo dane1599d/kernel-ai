@@ -191,3 +191,67 @@ fn an_edits_words_are_trimmed_and_checked_before_the_card() {
         menu.question()
     );
 }
+
+/// The most `memories` can come to fits the Settings window's bound: kaimem's
+/// full count, agents' memories at their caps under 12-character names, every
+/// number 20 digits and every text 200 bytes. The window takes it whole.
+#[test]
+fn the_fullest_memory_list_fits_the_settings_windows_answer() {
+    use comp_settings_window::replies::{self, MAX_MEMORIES_ANSWER, Read};
+    use kaimem::record::{MAX_AGENT_NAME, MAX_MEMORIES, MAX_TEXT, Memory, Scope, encode};
+    use kaimem::store::{MAX_FOR_AGENTS, MAX_PER_AGENT};
+    let host = FakeHost::new();
+    let agents: Vec<String> = (0..MAX_FOR_AGENTS / MAX_PER_AGENT)
+        .map(|n| format!("agent-{n:0>w$}", w = MAX_AGENT_NAME - "agent-".len()))
+        .collect();
+    let first = 10_000_000_000_000_000_000u64;
+    for n in 0..MAX_MEMORIES {
+        let id = first + n as u64;
+        let scope = match agents.get(n / MAX_PER_AGENT) {
+            Some(agent) => Scope::Agent(agent.clone()),
+            None => Scope::All,
+        };
+        let words = format!("note {n} ");
+        let text = format!("{words}{}", "w".repeat(MAX_TEXT - words.len()));
+        let memory = Memory {
+            id,
+            time: 1,
+            source: 1,
+            scope,
+            text,
+        };
+        let file = encode(id + 1, &[memory]);
+        host.memory_files
+            .borrow_mut()
+            .insert(format!("m{id}-1"), file);
+    }
+    let mut shell = shell(&host);
+    // Page by page, as the window reads them: each page's lines, then a
+    // newline, until a page ends without `more <n>`.
+    let (mut have, mut skip) = (Vec::new(), 0);
+    loop {
+        let page = shell
+            .settings(SETTINGS_APP, &format!("memories {skip}"), false)
+            .unwrap();
+        match replies::split_more(page.as_bytes()) {
+            Some((body, next)) => {
+                have.extend_from_slice(body);
+                have.push(b'\n');
+                skip = next;
+            }
+            None => break have.extend_from_slice(page.as_bytes()),
+        }
+    }
+    let text = core::str::from_utf8(&have).unwrap();
+    let widest = text.lines().map(str::len).max().unwrap();
+    assert_eq!(widest, replies::MAX_MEMORY_LINE, "a line at the widest");
+    assert_eq!(text.lines().count(), MAX_MEMORIES);
+    assert!(have.len() <= MAX_MEMORIES_ANSWER, "{}", have.len());
+    let mut settings = Default::default();
+    Read::Memories.apply(&mut settings, &have).unwrap();
+    assert_eq!(settings.memories.len(), MAX_MEMORIES);
+    // Each line whole on the page, an agent's name and words uncut.
+    for (shown, line) in settings.memories.iter().zip(text.lines()) {
+        assert_eq!(format!("{} {}", shown.id, shown.text), line);
+    }
+}

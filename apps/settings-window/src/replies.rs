@@ -13,7 +13,7 @@
 //! | `apps` | the names of the apps that can nap, one a line |
 //! | `file appearance`, `file apps`, `file updates`, `file memory` | the settings file's bytes |
 //! | `net`, `net <from>` | one line a network grant: `#<n> <app> <host> <session or always>`, and `more <n>` as `rules` |
-//! | `memories`, `memories <from>` | one line a memory: `<n> <words>`, the words printable ASCII as the shell's cards show them, and `more <n>` as `rules` |
+//! | `memories`, `memories <from>` | one line a memory: `<n> <words>`, an agent's own `<n> (<agent>) <words>`, the words printable ASCII as the shell's cards show them, and `more <n>` as `rules` |
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -31,13 +31,24 @@ pub const MAX_LINE: usize = 200;
 pub const MAX_NAME: usize = 64;
 /// Largest answer read (the host gives no more: `wasmhost::settings::MAX_REPLY`).
 pub const MAX_ANSWER: usize = 64 << 10;
-/// Most memories kept: all the shell can hold (`kaimem::record::MAX_MEMORIES`),
-/// so the page reaches every one.
-pub const MAX_MEMORIES: usize = 512;
-/// The most `memories` can come to over all its pages, each line a number of
-/// at most 19 digits, a space, words of at most `kaimem::record::MAX_TEXT`
-/// (200) bytes and a newline. Each page of it is at most the host's reply.
-pub const MAX_MEMORIES_ANSWER: usize = MAX_MEMORIES * (19 + 1 + 200 + 1);
+/// Most memories kept: all the shell can hold, the person's and agents'
+/// together, so the page reaches every one. A list longer than this is not
+/// shown cut: the page says it could not be read.
+pub const MAX_MEMORIES: usize = kaimem::record::MAX_MEMORIES;
+/// A memory's number: at most a `u64`'s 20 digits.
+const MAX_MEMORY_ID: usize = 20;
+/// The most a `memories` line holds after its number and space: an agent's
+/// own memory's `(<agent>) ` and then its words (the shell's
+/// `shellcore::memsettings`), as many characters as bytes, since the shell
+/// lists the words in printable ASCII.
+pub const MAX_MEMORY_WORDS: usize =
+    "(".len() + kaimem::record::MAX_AGENT_NAME + ") ".len() + kaimem::record::MAX_TEXT;
+/// The widest `memories` line, without its newline.
+pub const MAX_MEMORY_LINE: usize = MAX_MEMORY_ID + " ".len() + MAX_MEMORY_WORDS;
+/// The most `memories` can come to over all its pages: every memory on the
+/// widest line, each with its newline. Each page of it is at most the host's
+/// reply.
+pub const MAX_MEMORIES_ANSWER: usize = MAX_MEMORIES * (MAX_MEMORY_LINE + 1);
 
 impl Read {
     /// The largest whole answer this read takes, over all its pages.
@@ -153,6 +164,9 @@ impl Read {
                         settings.net_unread = false;
                     }
                     Read::Memories => {
+                        if text.lines().count() > MAX_MEMORIES {
+                            return Err(format!("more than {MAX_MEMORIES} memories"));
+                        }
                         settings.memories = memories(text);
                         settings.memories_unread = false;
                     }
@@ -314,10 +328,11 @@ fn memories(text: &str) -> Vec<MemoryLine> {
         let Some((id, words)) = l.split_once(' ') else {
             continue;
         };
-        let id = (!id.is_empty() && id.len() <= 19 && id.bytes().all(|b| b.is_ascii_digit()))
+        let digits = id.len() <= MAX_MEMORY_ID && id.bytes().all(|b| b.is_ascii_digit());
+        let id = (!id.is_empty() && digits)
             .then(|| id.parse::<u64>().ok())
             .flatten();
-        let text = line(words, MAX_LINE);
+        let text = line(words, MAX_MEMORY_WORDS);
         if let (Some(id), false) = (id, text.is_empty())
             && out.len() < MAX_MEMORIES
             && !out.iter().any(|m| m.id == id)
