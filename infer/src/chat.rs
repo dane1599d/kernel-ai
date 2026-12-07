@@ -29,8 +29,8 @@ pub use bpe::chat::{Role, Turn};
 use gguf::Gguf;
 use quant::{Parallel, Tier};
 
-mod block;
 mod forget;
+mod yields;
 
 /// Pieces the shape's mask is split into over the workers: several each, so a
 /// slow worker does not hold the step.
@@ -104,9 +104,11 @@ pub struct About {
 pub enum Step {
     /// Once, first: this many prompt tokens were in the cache already.
     Cached(usize),
-    /// A prompt token went through the model; a block of them (the engine's,
-    /// [`Engine::set_prefill_block`]) runs at once, then one step comes per token.
+    /// A prompt token went through the model; a block of them (up to
+    /// [`crate::PREFILL_TOKENS`]) runs at once, then one step comes per token.
     Prompt,
+    /// Between layers, while [`Engine::set_yielding`]: stop gives way before the cache grows.
+    Layer,
     /// The model made this token of the answer.
     Token(u32),
 }
@@ -180,8 +182,8 @@ pub struct Engine<'a> {
     /// tokens behind it; `None` at the index in use, whose cache is `kv`.
     slots: Vec<Option<(KvCache, Vec<u32>)>>,
     slot: usize,
-    /// Tokens a prompt block runs at once: [`Engine::set_prefill_block`].
-    block: usize,
+    /// Whether a block gives way between layers: [`Engine::set_yielding`].
+    yields: bool,
     about: About,
 }
 
@@ -254,7 +256,7 @@ impl<'a> Engine<'a> {
             picking: 0,
             slots: alloc::vec![None],
             slot: 0,
-            block: crate::PREFILL_TOKENS,
+            yields: false,
             about,
         })
     }
@@ -556,13 +558,9 @@ impl<'a> Engine<'a> {
                 reply.ending = Ending::ContextFull;
                 return Ok(reply);
             }
-            match block[..] {
-                [one] => self
-                    .model
-                    .forward(&mut self.kv, one, Some(&mut self.logits))?,
-                _ => self
-                    .model
-                    .forward_batch(&mut self.kv, &block, Some(&mut self.logits))?,
+            if self.run(&block, true, block.len() == 1, &mut on_step)? {
+                reply.ending = Ending::Stopped;
+                return Ok(reply);
             }
             self.cached.extend_from_slice(&block);
         }
@@ -634,8 +632,10 @@ impl<'a> Engine<'a> {
                 reply.ending = Ending::ContextFull;
                 return Ok(reply);
             }
-            self.model
-                .forward(&mut self.kv, token, Some(&mut self.logits))?;
+            if self.run(&[token], true, true, &mut on_step)? {
+                reply.ending = Ending::Stopped;
+                return Ok(reply);
+            }
             self.cached.push(token);
         }
         Ok(reply)
@@ -694,11 +694,10 @@ impl<'a> Engine<'a> {
         grammar.is_done(state).then_some(Ending::EndToken)
     }
 
-    /// Runs `prompt` through the model after the longest start it shares with the
-    /// cache's tokens, which stay (the last runs anyway, for its logits), in the
-    /// engine's blocks, a [`Step::Prompt`] per token after each. Returns how many
-    /// came from the cache, and whether `on_step` said stop. `forward_batch`
-    /// checks all before the cache changes: the tokens behind it stay its own.
+    /// Runs `prompt` past the longest start it shares with the cache's tokens, which
+    /// stay (the last runs anyway, for its logits), a [`Step::Prompt`] per token after
+    /// each block; how many came from the cache, and whether `on_step` said stop. The
+    /// model checks all before the cache changes: the tokens behind it stay its own.
     fn feed(
         &mut self,
         prompt: &[u32],
@@ -712,10 +711,11 @@ impl<'a> Engine<'a> {
             return Ok((cached, true));
         }
         let rest = &prompt[cached..];
-        let blocks = rest.chunks(self.block).count();
-        for (b, block) in rest.chunks(self.block).enumerate() {
-            let logits = (b + 1 == blocks).then_some(self.logits.as_mut_slice());
-            self.model.forward_batch(&mut self.kv, block, logits)?;
+        let blocks = rest.chunks(crate::PREFILL_TOKENS).count();
+        for (b, block) in rest.chunks(crate::PREFILL_TOKENS).enumerate() {
+            if self.run(block, b + 1 == blocks, true, on_step)? {
+                return Ok((cached, true));
+            }
             self.cached.extend_from_slice(block);
             for _ in block {
                 if on_step(Step::Prompt) == Next::Stop {

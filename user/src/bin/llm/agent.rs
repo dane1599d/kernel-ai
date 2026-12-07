@@ -3,7 +3,7 @@
 //! answered as they come (ADR 0013 section 2).
 //!
 //! **Preemption.** The person's request stops the job at the end of the quantum in
-//! flight: a prefill block of [`AGENT_PREFILL_TOKENS`], or a token of the answer.
+//! flight: a layer of the model, in a prompt block or an answer token (S13-1).
 //! It is answered next, and the job goes on in a later idle turn. A free answer
 //! (`ask`) carries on from where it gave way: from the script slot while that
 //! still holds it, else from the RAM pool or the spill region it was kept in
@@ -90,18 +90,13 @@ const AGENT_ACT_TOKENS: u32 = 256;
 const AGENT_ASK_TOKENS: u32 = 512;
 const AGENT_SCRIPT_TOKENS: u32 = 1024;
 /// How often, at most, an agent's job looks for a request that came, at a
-/// step's end: under a quantum on the 4B model (a token takes 75 to 100 ms, an
-/// [`AGENT_PREFILL_TOKENS`] block 100 ms or more), so it looks at each one's
-/// end, and the person waits for the quantum in flight. A block's tokens come
-/// as steps together at its end: the first looks, the rest do not. A look
-/// waits 1 ms for a request.
+/// step's end. Its engine gives way between layers (`Step::Layer`: on the 4B
+/// model a layer of a prompt block takes about 15 ms, of an answer token about
+/// 3), so the person waits this long and a layer at most, not a block of up to
+/// a second (S13-1); a block's tokens come as steps together at its end, and
+/// only the first looks. A look waits 1 ms for a request: about 5% of the job's
+/// time when none comes.
 const AGENT_POLL_NS: u64 = 20_000_000;
-/// The prompt block an agent's job runs in, for llm's own engine: the person's
-/// request waits for the block in flight, and a full block
-/// (`infer::PREFILL_TOKENS`) took up to about 0.45 s on the 4B model, at about
-/// 1k positions, in S13-1's shared-slot rerun (run 47662578231). The person's
-/// requests run in full blocks.
-const AGENT_PREFILL_TOKENS: usize = 8;
 /// When the person's last request came or was answered, in ns of llm's clock:
 /// agents' jobs hold off for [`jobs::hold::HOLD_NS`] from it (S13-1).
 static PERSON_NS: AtomicU64 = AtomicU64::new(0);
@@ -295,7 +290,7 @@ pub(super) fn run_agent_job(
     // never the count left from the person's last request.
     if let Some(Ok(local)) = &mut backends.local {
         local.forget_used();
-        local.prefill_block(AGENT_PREFILL_TOKENS);
+        local.yielding(true);
     }
     let answer = match kind {
         jobs::Kind::Script => {
@@ -312,6 +307,7 @@ pub(super) fn run_agent_job(
                     Step::Cached(_) => StepKind::Cache,
                     Step::Prompt => StepKind::Prompt,
                     Step::Token(_) => StepKind::Token,
+                    Step::Layer => StepKind::Layer,
                 };
                 if kind == StepKind::Token {
                     tokens += 1;
@@ -334,7 +330,7 @@ pub(super) fn run_agent_job(
     };
     backends.jobs = jobs;
     if let Some(Ok(local)) = &mut backends.local {
-        local.prefill_block(infer::PREFILL_TOKENS);
+        local.yielding(false);
     }
     if let Some(seen) = seen {
         log_seen(ticket, seen);

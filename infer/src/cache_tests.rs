@@ -80,6 +80,7 @@ fn ask(engine: &mut Engine<'_>, asked: &Asked) -> Result<Reply, Error> {
             Step::Cached(n) => cached = Some(n),
             Step::Prompt => computed += 1,
             Step::Token(_) => made += 1,
+            Step::Layer => {}
         }
         match asked.stop_at == Some(made) && made > 0 {
             true => Next::Stop,

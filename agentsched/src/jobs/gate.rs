@@ -96,9 +96,9 @@ mod tests {
     }
 
     /// A prompt block's tokens come as steps together at its end. With
-    /// blocks of at least the interval (an agent's 8-token block on the 4B
-    /// model, against llm's 20 ms), each block's end asks, and its other
-    /// steps do not.
+    /// blocks (or, while llm's engine gives way between them, layers) of at
+    /// least the interval, each one's end asks, and the steps after it in the
+    /// same instant do not.
     #[test]
     fn each_prompt_block_end_asks_once() {
         let every = 20 * MS;

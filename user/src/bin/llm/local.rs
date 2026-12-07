@@ -36,8 +36,7 @@ const DEADLINE_MS: u64 = 120_000;
 /// The prompt `:model` times, and how many tokens it may take.
 const TEST_PROMPT: &str = "Say hello in one short sentence.";
 const TEST_TOKENS: u32 = 32;
-/// Compute between two 1 ms sleeps: far under llm's 10 s burst limit, and a
-/// thousandth of the time.
+/// Compute between two 1 ms sleeps: far under llm's 10 s burst limit, a thousandth of the time.
 const SLEEP_EVERY_NS: u64 = 1_000_000_000;
 /// How often a request asks the kernel whether its caller pressed Stop.
 const STOP_CHECK_NS: u64 = 50_000_000;
@@ -161,6 +160,7 @@ impl Clock {
                     phase.prefilled = now;
                 }
             }
+            Step::Layer => {}
             Step::Token(_) => {
                 self.first.get_or_insert(now);
                 self.last = now;
