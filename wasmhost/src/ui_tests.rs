@@ -166,6 +166,32 @@ fn an_app_builds_a_window_and_comphost_gets_its_frame() {
     assert_eq!(g.ui_windows(), vec![w]);
 }
 
+/// A configure resizes the window and its whole picture follows, at the size
+/// it was told; a window the app closed, or a size of 0, changes nothing wrong.
+#[test]
+fn a_configure_resizes_the_window_and_shows_it_whole_at_the_new_size() {
+    let mut g = guest();
+    let w = open(&mut g, "Notes");
+    put(&mut g, w, 1, button("Go")).unwrap();
+    commit(&mut g, w);
+    g.take_ui();
+    g.ui_resize(w, 896, 752);
+    let updates = g.take_ui();
+    let [Update::Frame { window, frame }] = updates.as_slice() else {
+        panic!("{updates:?}");
+    };
+    assert_eq!((*window, frame.size), (w, (896, 752)));
+    assert_eq!(frame.damage, [uikit::geom::Rect::new(0, 0, 896, 752)]);
+    // Back again, and a zero side is one px, never a window of nothing.
+    g.ui_resize(w, 200, 0);
+    let Some(Update::Frame { frame, .. }) = g.take_ui().pop() else {
+        panic!("a frame");
+    };
+    assert_eq!(frame.size, (200, 1));
+    g.ui_resize(w + 9, 300, 300);
+    assert!(g.take_ui().is_empty());
+}
+
 #[test]
 fn a_click_and_the_agent_reach_on_ui_as_the_same_event() {
     let mut g = guest();
