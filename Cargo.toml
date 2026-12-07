@@ -71,6 +71,7 @@ members = [
     "kaidoc",
     "kaifs",
     "kaigrants",
+    "kaiicc",
     "kaiipp",
     "kailink",
     "kaimail",
@@ -194,6 +195,7 @@ default-members = [
     "kaidoc",
     "kaifs",
     "kaigrants",
+    "kaiicc",
     "kaiipp",
     "kailink",
     "kaimail",
@@ -307,6 +309,11 @@ opt-level = 2
 
 # The work-bound tests run the full work ceiling in digit steps.
 [profile.dev.package.kaicalc]
+opt-level = 2
+
+# The damage test builds a transform (a few thousand powers) for every byte it
+# changes in a profile.
+[profile.dev.package.kaiicc]
 opt-level = 2
 
 # The TUF client: `pkg` and `updated` check a repository's metadata at boot, a

@@ -1830,6 +1830,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaiicc"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaiipp"
 version = "0.1.0-dev"
 
