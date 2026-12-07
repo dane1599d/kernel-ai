@@ -243,6 +243,11 @@ impl Rules {
             .map(|rule| rule.id)
     }
 
+    /// Whether a rule holds node `handle`.
+    pub fn holds_grant(&self, handle: u32) -> bool {
+        self.list.iter().any(|r| r.grant == Some(handle))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
     }
