@@ -1,29 +1,29 @@
 //! Work follows the ceilings, not what the file says: a counting allocator
-//! totals every byte asked for. The tests take turns so nothing else
-//! allocates while one counts.
+//! totals every byte the running thread asks for. It counts per thread, so
+//! the harness's own output thread cannot add to a test's total.
 
 mod common;
 use common::*;
 use kaiicc::{Ceiling, Error, Limits, Profile};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use std::time::Instant;
 
 struct Counting;
-static ASKED: AtomicUsize = AtomicUsize::new(0);
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+thread_local! {
+    static ASKED: Cell<usize> = const { Cell::new(0) };
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        ASKED.fetch_add(l.size(), Ordering::Relaxed);
+        ASKED.with(|a| a.set(a.get() + l.size()));
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        ASKED.fetch_add(n.saturating_sub(l.size()), Ordering::Relaxed);
+        ASKED.with(|a| a.set(a.get() + n.saturating_sub(l.size())));
         unsafe { System.realloc(p, l, n) }
     }
 }
@@ -32,9 +32,9 @@ unsafe impl GlobalAlloc for Counting {
 static A: Counting = Counting;
 
 fn counted<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    let before = ASKED.load(Ordering::Relaxed);
+    let before = ASKED.with(Cell::get);
     let out = f();
-    (out, ASKED.load(Ordering::Relaxed) - before)
+    (out, ASKED.with(Cell::get) - before)
 }
 
 /// A profile of the six matrix tags and `fill` filler tags of `each` bytes
@@ -56,7 +56,6 @@ fn fat(fill: usize, each: usize) -> Vec<u8> {
 
 #[test]
 fn a_big_profile_costs_what_the_tags_cost() {
-    let _g = ONE_AT_A_TIME.lock().unwrap();
     // 8 MB, 254 tags.
     let p = fat(248, 32768);
     assert!(p.len() > 8_000_000, "{}", p.len());
@@ -70,7 +69,6 @@ fn a_big_profile_costs_what_the_tags_cost() {
 
 #[test]
 fn a_long_curve_is_read_in_256_steps() {
-    let _g = ONE_AT_A_TIME.lock().unwrap();
     let tab: Vec<u16> = (0..65536u32).map(|i| (i % 65536) as u16).collect();
     let p = rgb_profile(&SRGB, &curv_table(&tab));
     let (_, asked) = counted(|| Profile::parse(&p, &limits()).unwrap().to_srgb().unwrap());
@@ -79,7 +77,6 @@ fn a_long_curve_is_read_in_256_steps() {
 
 #[test]
 fn a_ceiling_is_hit_before_anything_is_allocated() {
-    let _g = ONE_AT_A_TIME.lock().unwrap();
     let good = srgb_like();
     let mut count = good.clone();
     count[128..132].copy_from_slice(&u32::MAX.to_be_bytes());
@@ -121,7 +118,6 @@ fn a_ceiling_is_hit_before_anything_is_allocated() {
 
 #[test]
 fn applying_allocates_nothing() {
-    let _g = ONE_AT_A_TIME.lock().unwrap();
     let t = Profile::parse(&p3_like(), &limits())
         .unwrap()
         .to_srgb()
