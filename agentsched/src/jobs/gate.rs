@@ -94,4 +94,24 @@ mod tests {
             }
         }
     }
+
+    /// A prompt block's tokens come as steps together at its end. With
+    /// blocks of at least the interval (an agent's 8-token block on the 4B
+    /// model, against llm's 20 ms), each block's end asks, and its other
+    /// steps do not.
+    #[test]
+    fn each_prompt_block_end_asks_once() {
+        let every = 20 * MS;
+        for block_ns in [every, 25 * MS, 135 * MS, 400 * MS] {
+            let mut gate = Gate::new(u64::MAX, every);
+            let mut at = 0;
+            for _ in 0..50 {
+                at += block_ns;
+                let polls = (0..8)
+                    .filter(|&token| gate.check(at + token * 1_000) == Check::Poll)
+                    .count();
+                assert_eq!(polls, 1, "block {block_ns}");
+            }
+        }
+    }
 }

@@ -29,6 +29,7 @@ pub use bpe::chat::{Role, Turn};
 use gguf::Gguf;
 use quant::{Parallel, Tier};
 
+mod block;
 mod forget;
 
 /// Pieces the shape's mask is split into over the workers: several each, so a
@@ -103,8 +104,8 @@ pub struct About {
 pub enum Step {
     /// Once, first: this many prompt tokens were in the cache already.
     Cached(usize),
-    /// A prompt token went through the model; a block of them (up to
-    /// [`crate::PREFILL_TOKENS`]) runs at once, then one step comes per token.
+    /// A prompt token went through the model; a block of them (the engine's,
+    /// [`Engine::set_prefill_block`]) runs at once, then one step comes per token.
     Prompt,
     /// The model made this token of the answer.
     Token(u32),
@@ -172,14 +173,15 @@ pub struct Engine<'a> {
     /// Tokens jump-forward fed in the last reply.
     forced: usize,
     /// A counter the caller may set ([`Engine::set_clock`]), and its count spent
-    /// picking tokens (the shape's mask and the sampler) since
-    /// [`Engine::take_picking`].
+    /// picking tokens (mask and sampler) since [`Engine::take_picking`].
     clock: fn() -> u64,
     picking: u64,
     /// The other KV slots (see [`Engine::add_slot`]), each a cache with the
     /// tokens behind it; `None` at the index in use, whose cache is `kv`.
     slots: Vec<Option<(KvCache, Vec<u32>)>>,
     slot: usize,
+    /// Tokens a prompt block runs at once: [`Engine::set_prefill_block`].
+    block: usize,
     about: About,
 }
 
@@ -252,6 +254,7 @@ impl<'a> Engine<'a> {
             picking: 0,
             slots: alloc::vec![None],
             slot: 0,
+            block: crate::PREFILL_TOKENS,
             about,
         })
     }
@@ -692,12 +695,10 @@ impl<'a> Engine<'a> {
     }
 
     /// Runs `prompt` through the model after the longest start it shares with the
-    /// tokens the cache holds, which stay; the last token runs whatever is cached,
-    /// for its logits. The rest runs in blocks of [`crate::PREFILL_TOKENS`], with
-    /// a [`Step::Prompt`] per token after each block. Returns how many tokens came
-    /// from the cache, and whether `on_step` said stop. Every check in
-    /// `forward_batch` comes before the cache changes, so the tokens behind it
-    /// stay exactly those it holds.
+    /// cache's tokens, which stay (the last runs anyway, for its logits), in the
+    /// engine's blocks, a [`Step::Prompt`] per token after each. Returns how many
+    /// came from the cache, and whether `on_step` said stop. `forward_batch`
+    /// checks all before the cache changes: the tokens behind it stay its own.
     fn feed(
         &mut self,
         prompt: &[u32],
@@ -711,8 +712,8 @@ impl<'a> Engine<'a> {
             return Ok((cached, true));
         }
         let rest = &prompt[cached..];
-        let blocks = rest.chunks(crate::PREFILL_TOKENS).count();
-        for (b, block) in rest.chunks(crate::PREFILL_TOKENS).enumerate() {
+        let blocks = rest.chunks(self.block).count();
+        for (b, block) in rest.chunks(self.block).enumerate() {
             let logits = (b + 1 == blocks).then_some(self.logits.as_mut_slice());
             self.model.forward_batch(&mut self.kv, block, logits)?;
             self.cached.extend_from_slice(block);
@@ -797,8 +798,7 @@ impl<'a> Engine<'a> {
         self.clock = clock;
     }
 
-    /// What token picks (the shape's mask and the sampler) took by the clock
-    /// set since the last call, which starts the count again; 0 with no clock.
+    /// Token picks' time by the clock set, since the last call; 0 with no clock.
     pub fn take_picking(&mut self) -> u64 {
         core::mem::take(&mut self.picking)
     }
