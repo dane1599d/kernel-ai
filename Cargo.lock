@@ -3440,6 +3440,13 @@ name = "tzcore"
 version = "0.1.0-dev"
 
 [[package]]
+name = "uac"
+version = "0.1.0-dev"
+dependencies = [
+ "xhci",
+]
+
+[[package]]
 name = "uelf"
 version = "0.1.0-dev"
 
