@@ -7,8 +7,14 @@ publish = false
 
 # P6's web-facing network rules, host-only for now (B-3's first half): an
 # RFC 9111 HTTP cache, an RFC 6797 HSTS store and the Fetch standard's CORS and
-# opaque-response checks. `no_std` + `alloc`, no dependencies and no OS in it,
-# so the browser's network layer and the host tests share it. Cookies (they need
-# the public-suffix list) and TLS 1.2 are not here.
+# opaque-response checks, and the `data:` URL processor. `no_std` + `alloc`, no OS
+# in it and one dependency, the in-tree kaisniff, so the browser's network layer
+# and the host tests share it. Cookies (they need the public-suffix list) and
+# TLS 1.2 are not here.
 [lib]
 doctest = false
+
+# kaisniff is in this tree, `no_std` and without dependencies of its own: its MIME
+# type parser reads a `data:` URL's type, so there is one parser, not two.
+[dependencies]
+kaisniff = { path = "../kaisniff" }
