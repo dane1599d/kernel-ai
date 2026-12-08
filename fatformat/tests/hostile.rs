@@ -87,6 +87,7 @@ const OPTS: Options<'static> = Options {
     serial: 1,
     label: None,
     hidden: 0,
+    align_data: false,
 };
 
 #[test]
@@ -357,23 +358,58 @@ fn formatting_the_largest_volume_allocates_nothing_and_writes_inside_it() {
             calls, 0,
             "{ss} {sectors}: {calls} allocations of {bytes} bytes"
         );
-        // The writes: sectors 0 and 6 zeroed; every other reserved sector once;
-        // both FATs; the root cluster; the boot sector and its backup again.
-        let want = 2
-            + (u64::from(l.reserved) - 2)
+        // The writes: the last 256 KiB zeroed, every reserved sector zeroed,
+        // FSInfo, its backup and sectors 2 and 8, both FATs, the root cluster,
+        // then the boot sector and its backup.
+        let tail = 256 * 1024 / ss as u64;
+        let want = tail
+            + u64::from(l.reserved)
+            + 4
             + 2 * u64::from(l.fat_sectors)
             + u64::from(l.sectors_per_cluster)
             + 2;
         assert_eq!(d.writes, want, "{ss} {sectors}");
         assert_eq!(d.flushes, 4);
+        // The tail does not reach the root cluster or the FATs.
+        assert!(sectors - tail > l.data_start() + u64::from(l.sectors_per_cluster));
         assert!(!d.bad_len);
-        // The last sector written is the end of the root cluster, below the end.
-        assert_eq!(
-            d.max_lba,
-            l.data_start() + u64::from(l.sectors_per_cluster) - 1,
-            "{ss} {sectors}"
-        );
+        // The highest sector written is the last one of the partition (zeroed, for
+        // the end-of-device signatures), and none is past it.
+        assert_eq!(d.max_lba, sectors - 1, "{ss} {sectors}");
         assert!(d.max_lba < sectors);
         let _ = d.nonzero_fat;
     }
+}
+
+#[test]
+fn the_aligned_plan_refuses_what_the_plain_one_does_and_never_overflows() {
+    use fatformat::plan_aligned;
+    assert_eq!(plan_aligned(513, 1 << 20, 0), Err(Error::BadSectorSize));
+    assert_eq!(plan_aligned(512, 1000, 2048), Err(Error::TooSmall));
+    assert_eq!(plan_aligned(512, 1 << 33, 0), Err(Error::TooLarge));
+    assert_eq!(
+        plan_aligned(4096, u64::from(u32::MAX), 0),
+        Err(Error::TooLarge)
+    );
+    // Any hidden count, including the largest, gives an aligned layout that fits.
+    for hidden in [0u32, 1, 63, 2048, 1 << 20, u32::MAX] {
+        for sectors in [66_601u64, 131_072, 1 << 24, u64::from(u32::MAX)] {
+            let l = plan_aligned(512, sectors, hidden).unwrap();
+            let align = (u64::from(l.sectors_per_cluster) * 512).max(4096) / 512;
+            assert_eq!((u64::from(hidden) + l.data_start()) % align, 0);
+            assert!(l.data_start() < sectors);
+            assert!(l.reserved <= 32 + 1024);
+        }
+    }
+    // A format with the option never writes past the device either.
+    let mut d = Count::new(512, 66_601);
+    let o = Options {
+        align_data: true,
+        hidden: u32::MAX,
+        ..OPTS
+    };
+    let (calls0, _) = (CALLS.get(), BYTES.get());
+    format(&mut d, &o).unwrap();
+    assert_eq!(CALLS.get() - calls0, 0);
+    assert_eq!(d.max_lba, 66_600);
 }

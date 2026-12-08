@@ -1,6 +1,6 @@
 //! Writing the volume: the sectors, in the order the crate's docs give.
 
-use crate::layout::{FATS, Layout, plan};
+use crate::layout::{FATS, Layout, plan, plan_aligned};
 use crate::{BlockDev, Error, MAX_SECTOR};
 
 /// What the caller decides about the volume.
@@ -14,6 +14,11 @@ pub struct Options<'a> {
     pub label: Option<&'a str>,
     /// The partition's first sector on its disk (BPB_HiddSec).
     pub hidden: u32,
+    /// Round the reserved sectors up so that the data area starts on a multiple
+    /// of `max(cluster size, 4 KiB)` from the start of the disk
+    /// ([`plan_aligned`]), so clusters do not straddle a flash page. `false`
+    /// keeps fatgen103's 32 reserved sectors.
+    pub align_data: bool,
 }
 
 /// `label` as the 11 bytes of the boot sector and the root entry, or an error.
@@ -61,8 +66,36 @@ fn boot_sector(s: &mut [u8], l: &Layout, o: &Options<'_>, label: &[u8; 11]) {
     put_u32(s, 67, o.serial);
     s[71..82].copy_from_slice(label);
     s[82..90].copy_from_slice(b"FAT32   ");
+    s[0x5A..0x5A + STUB.len()].copy_from_slice(&STUB);
+    s[0x5A + STUB.len()..0x5A + STUB.len() + MESSAGE.len()].copy_from_slice(MESSAGE);
     sign(s);
 }
+
+/// The boot code at 0x5A (where the jump at 0 lands), 16-bit x86: print the
+/// message that follows it, wait for a key, and call int 18h (boot failure: the
+/// BIOS goes on to the next device). Without it a legacy BIOS would run the
+/// zeros of an unwritten boot area.
+const STUB: [u8; 29] = [
+    0x0E, // push cs
+    0x1F, // pop ds
+    0xBE, 0x77, 0x7C, // mov si, 0x7C77 (the message: 0x5A + 29)
+    0xAC, // lodsb
+    0x22, 0xC0, // and al, al
+    0x74, 0x0B, // jz key
+    0x56, // push si
+    0xB4, 0x0E, // mov ah, 0x0E
+    0xBB, 0x07, 0x00, // mov bx, 7
+    0xCD, 0x10, // int 10h
+    0x5E, // pop si
+    0xEB, 0xF0, // jmp lodsb
+    0x32, 0xE4, // key: xor ah, ah
+    0xCD, 0x16, // int 16h (wait for a key)
+    0xCD, 0x18, // int 18h (try the next boot device)
+    0xEB, 0xFE, // jmp $
+];
+
+/// What the stub prints (NUL-terminated).
+const MESSAGE: &[u8] = b"\r\nNot bootable. Press a key.\r\n\0";
 
 /// The 0xAA55 signature at bytes 510 and 511 (and at the end of a larger sector).
 fn sign(s: &mut [u8]) {
@@ -87,11 +120,23 @@ fn third_sector(s: &mut [u8]) {
     put_u32(s, 508, 0xAA55_0000);
 }
 
+/// Bytes zeroed at the end of the partition: NTFS keeps a backup boot sector
+/// in the last sector, md (0.90 and 1.0) its superblock in the last 64 to 128
+/// KiB, and ZFS two of its four labels in the last 512 KiB (the second of those
+/// two is within the last 256 KiB; the first, and the two at the start, are not
+/// cleared).
+pub const TAIL_BYTES: u64 = 256 * 1024;
+
 /// Formats the whole of `dev` as FAT32: see the crate's docs for the layout and
 /// for what a power cut leaves. The device's sector size and size decide the
-/// layout ([`plan`]); no write reaches past `dev.sectors()`.
+/// layout ([`plan`], or [`plan_aligned`] with `align_data`); no write reaches
+/// past `dev.sectors()`.
 pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error> {
-    let l = plan(dev.sector_size(), dev.sectors())?;
+    let l = if o.align_data {
+        plan_aligned(dev.sector_size(), dev.sectors(), o.hidden)?
+    } else {
+        plan(dev.sector_size(), dev.sectors())?
+    };
     // An empty label is none, as Windows has it.
     let label = o.label.filter(|l| !l.is_empty()).map(label11).transpose()?;
     if dev.sector_size() != l.sector_size as usize || dev.sectors() != u64::from(l.sectors) {
@@ -109,19 +154,26 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
         }
     };
 
-    // 1. No boot sector, and no stale backup, from here until step 3.
-    put(dev, 0, &buf[..ss])?;
-    put(dev, 6, &buf[..ss])?;
+    // 1. Nothing an older file system could be found by, from the end of the
+    //    partition first (so that no state has a backup boot sector without
+    //    its primary being whole), then every reserved sector (the boot sector
+    //    and its backup, exFAT's backup region, the ext superblock): zeros,
+    //    flushed.
+    let tail = TAIL_BYTES / ss as u64;
+    for lba in end - tail..end {
+        put(dev, lba, &buf[..ss])?;
+    }
+    for lba in 0..u64::from(l.reserved) {
+        put(dev, lba, &buf[..ss])?;
+    }
     dev.flush()?;
 
     // 2. Everything but the boot sector and its backup.
-    for lba in 1..u64::from(l.reserved) {
+    for lba in [1u64, 2, 7, 8] {
         buf[..ss].fill(0);
         match lba {
             1 | 7 => fs_info(&mut buf[..ss], &l),
-            2 | 8 => third_sector(&mut buf[..ss]),
-            6 => continue,
-            _ => {}
+            _ => third_sector(&mut buf[..ss]),
         }
         put(dev, lba, &buf[..ss])?;
     }

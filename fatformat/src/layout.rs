@@ -130,3 +130,28 @@ pub fn plan(sector_size: usize, sectors: u64) -> Result<Layout, Error> {
     let spc = (bytes / sector_size as u64).max(1);
     Layout::new(sector_size, sectors, spc as u32, RESERVED)
 }
+
+/// [`plan`], with the reserved sectors rounded up so that the data area starts
+/// on a multiple of `max(cluster size, 4 KiB)` counted from the start of the
+/// disk, `hidden` sectors before the partition: clusters then do not straddle
+/// the flash pages of a stick. Because the FATs' size depends on the reserved
+/// count, the count is searched for (32 and up, at most a few hundred tries);
+/// `reserved` is then more than 32 and the boot sector says so. `hidden` is the
+/// partition's first sector.
+pub fn plan_aligned(sector_size: usize, sectors: u64, hidden: u32) -> Result<Layout, Error> {
+    let base = plan(sector_size, sectors)?;
+    let align =
+        (u64::from(base.sectors_per_cluster) * sector_size as u64).max(4096) / sector_size as u64;
+    for extra in 0..1024u32 {
+        let l = Layout::new(
+            sector_size,
+            sectors,
+            base.sectors_per_cluster,
+            RESERVED + extra,
+        )?;
+        if (u64::from(hidden) + l.data_start()) % align == 0 {
+            return Ok(l);
+        }
+    }
+    Err(Error::Overflow)
+}

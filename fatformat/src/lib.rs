@@ -28,21 +28,37 @@
 //!   space) is in the boot sector and in the root as a volume-label entry, and
 //!   no label is `NO NAME    ` with no entry.
 //!
+//! What is written, exactly: sectors 0 to `reserved - 1` (all the reserved
+//! sectors), both FATs, the root cluster, and the last 256 KiB of the partition
+//! ([`TAIL_BYTES`]: the last 512 or 64 sectors). Nothing else: the rest of the
+//! data area is not touched.
+//!
 //! What a power cut leaves. The order is:
-//! 1. sector 0 and sector 6 (the boot sector and its backup) are overwritten with
-//!    zeros, and flushed. From here the volume has no boot sector: nothing
-//!    mounts it, and nothing finds a stale backup of an older file system.
-//! 2. everything else: the other reserved sectors, FSInfo and its backup, both
-//!    FATs, the root cluster; then a flush.
+//! 1. the last 256 KiB, then every reserved sector, are overwritten with zeros,
+//!    and flushed. That removes what an older file system is found by: its
+//!    boot sector and its backup at 6, exFAT's backup boot region, ext's
+//!    superblock, NTFS's backup boot sector in the last sector (which ntfs.sys
+//!    mounts the volume by when sector 0 is not NTFS), md 0.90 and 1.0
+//!    superblocks and the end labels of ZFS that fall in the last 256 KiB
+//!    (ZFS's labels at the start, 4 MiB in, and md 1.1 and 1.2 near the start are
+//!    not cleared, and the data area is not wiped). The tail is written first, so
+//!    no state has a backup of an older volume with its primary whole.
+//! 2. FSInfo and its backup, sectors 2 and 8, both FATs, the root cluster; then a
+//!    flush.
 //! 3. the boot sector, then a flush.
 //! 4. the backup boot sector, then a flush.
 //!
-//! A cut in steps 1 to 2 leaves a partition with no boot sector, unmountable
-//! rather than half valid. A cut in step 3 before the sector lands is the same;
-//! after it, the volume is whole, with a zeroed backup, and mounts. A cut in
-//! step 4 leaves a complete volume without its backup. A device that reorders
-//! writes inside one flush interval can land step 3 early: the boot sector is
-//! written only after a flush, so that cannot happen here.
+//! A cut in step 1 leaves the older volume (while its boot sector is whole) or
+//! a partition with nothing that names a file system; a cut in steps 2 and 3
+//! before the boot sector lands leaves one with no boot sector, nothing a
+//! file system finds, unmountable rather than half valid. After step 3 the volume
+//! is whole with a zeroed backup, and mounts; after step 4 it is complete. A
+//! device that reorders writes inside one flush interval cannot land the boot
+//! sector early: it is written only after a flush.
+//!
+//! The reserved sectors are 32 as fatgen103 recommends, so the data area does not
+//! usually start on a flash page; [`Options::align_data`] ([`plan_aligned`])
+//! rounds them up so that it does.
 //!
 //! Every write is checked against the partition's size by the one function that
 //! writes, so none reaches past the last sector.
@@ -53,8 +69,8 @@
 mod layout;
 mod write;
 
-pub use layout::{Layout, plan};
-pub use write::{Options, format};
+pub use layout::{Layout, plan, plan_aligned};
+pub use write::{Options, TAIL_BYTES, format};
 
 /// Largest sector the formatter handles.
 pub const MAX_SECTOR: usize = 4096;
