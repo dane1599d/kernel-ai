@@ -52,11 +52,11 @@ fn against_the_reference_clips() {
         .map(|e| e.unwrap().path())
         .collect();
     names.sort();
-    let (mut flacs, mut oggs) = (0, 0);
+    let (mut flacs, mut oggs, mut wavs) = (0, 0, 0);
     let mut failed = Vec::new();
     for path in names {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if ext != "flac" && ext != "ogg" {
+        if ext != "flac" && ext != "ogg" && ext != "wav" {
             continue;
         }
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -68,7 +68,26 @@ fn against_the_reference_clips() {
                 continue;
             }
         };
-        if ext == "flac" {
+        if ext == "wav" {
+            // The same WAV the encoders were given (Python's `wave`, or packed
+            // 24-bit by hand), so a file the PR's own writer did not make.
+            wavs += 1;
+            let want = i32s(&path.with_extension("pcm"));
+            assert_eq!(audio.format, Format::Wav);
+            if audio.samples != want {
+                failed.push(format!(
+                    "{name}: not bit-exact ({} vs {} samples)",
+                    audio.samples.len(),
+                    want.len()
+                ));
+            } else {
+                println!(
+                    "{name}: bit-exact, {} frames at {} bits",
+                    audio.frames(),
+                    audio.bits
+                );
+            }
+        } else if ext == "flac" {
             flacs += 1;
             let want = i32s(&path.with_extension("pcm"));
             assert_eq!(audio.format, Format::Flac);
@@ -119,8 +138,8 @@ fn against_the_reference_clips() {
         }
     }
     assert!(
-        flacs >= 4 && oggs >= 4,
-        "only {flacs} FLAC and {oggs} Vorbis clips were found"
+        flacs >= 4 && oggs >= 4 && wavs >= 4,
+        "only {flacs} FLAC, {oggs} Vorbis and {wavs} WAVE clips were found"
     );
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

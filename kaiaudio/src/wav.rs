@@ -3,29 +3,58 @@
 //! with its channel mask, and `LIST`/`INFO` tags.
 //!
 //! PCM is bit-exact: 8-bit WAVE is unsigned and is returned signed (minus 128),
-//! the rest are read as they are, and [`Audio::bits`] is the container's depth.
-//! An extensible file whose valid depth is below its container's (20 bits in 24)
-//! keeps its samples as stored, left-justified, as the format has them. Float
-//! is returned as 32-bit integers, `round(clamp(x, -1, 1) * 2^31)` (a NaN is 0),
-//! so a value with at most 24 significant bits is exact.
+//! the rest are read as they are, and [`Audio::bits`] is the depth. An
+//! extensible file whose valid depth is below its container's (20 bits in 24)
+//! stores samples left-justified, as the format has them; they are shifted
+//! down and `bits` is the valid depth, as for FLAC and AIFF. A valid depth of 0
+//! means the container's. Float is returned as 32-bit integers,
+//! `round(clamp(x, -1, 1) * 2^31)` (a NaN is 0), so a value with at most 24
+//! significant bits is exact.
+//!
+//! The channel mask is metadata: [`Audio::channel_mask`] has it only when it
+//! has exactly `channels` bits and none from bit 18 up (SPEAKER_ALL and the
+//! reserved bits), `None` otherwise, and the file is read either way.
 //!
 //! The file is checked before a sample is made: the form's size against the
 //! file, every chunk against the form, `fmt `'s block alignment against its
 //! channels and depth, the data against whole frames and [`Limits`], and, in
-//! RF64, `ds64`'s sizes against the chunks. Strict on purpose: a size that
-//! lies is refused, not repaired. A byte rate is informational and not checked.
+//! RF64, `ds64`'s sizes against the chunks (a table of at most 64 entries,
+//! looked at only for a chunk whose 32-bit size is 0xFFFFFFFF; a sample count
+//! of 0 is absent). Strict on purpose: a size that lies is refused, not
+//! repaired. In particular a data chunk that is not a whole number of frames (a
+//! recording cut by a crash) and the 0xFFFFFFFF placeholders of a streamed
+//! write (`ffmpeg -f wav pipe:`) are refused by name, `Bad` and `Truncated`;
+//! RF64 is the form for sizes past 4 GiB. A byte rate is informational and not
+//! checked. A damaged `LIST`/`INFO` costs the tags after the damage, not the
+//! file. INFO text is UTF-8, else Latin-1.
 
 use crate::chunk::{Walk, half, quad, text, word};
 use crate::{Audio, Error, Format, Limits, keep_tag, make_room};
 
 const MAX32: u32 = u32::MAX;
 
+/// The most entries a `ds64` table may hold: real writers list none or one.
+const MAX_TABLE: usize = 64;
+
 /// What `ds64` says (RF64 only).
-struct Ds64 {
+struct Ds64<'a> {
     data: u64,
     samples: u64,
-    /// Chunks other than `data` whose 32-bit size is 0xFFFFFFFF.
-    table: Vec<([u8; 4], u64)>,
+    /// The table's entries as they lie in the chunk, 12 bytes each: a chunk id
+    /// whose 32-bit size is 0xFFFFFFFF, and its 64-bit size.
+    table: &'a [u8],
+}
+
+impl Ds64<'_> {
+    /// The first table entry for `id`.
+    fn lookup(&self, id: &[u8; 4]) -> Option<u64> {
+        self.table
+            .as_chunks::<12>()
+            .0
+            .iter()
+            .find(|e| &e[..4] == id)
+            .map(|e| quad(e, 4, false))
+    }
 }
 
 struct Fmt {
@@ -34,6 +63,8 @@ struct Fmt {
     rate: u32,
     bits: u16,
     mask: Option<u32>,
+    /// Valid bits (the container's unless the file says less).
+    valid: u16,
 }
 
 fn bad(why: &str) -> Error {
@@ -44,7 +75,7 @@ fn bad(why: &str) -> Error {
 /// field (the format tag) aside: data2 0, data3 0x0010, data4 below.
 const GUID_TAIL: [u8; 8] = [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71];
 
-fn parse_ds64(body: &[u8], len: usize) -> Result<Ds64, Error> {
+fn parse_ds64(body: &[u8], len: usize) -> Result<Ds64<'_>, Error> {
     if body.len() < 28 {
         return Err(bad("the ds64 chunk is shorter than 28 bytes"));
     }
@@ -53,19 +84,15 @@ fn parse_ds64(body: &[u8], len: usize) -> Result<Ds64, Error> {
         return Err(Error::Truncated);
     }
     let count = word(body, 24, false) as usize;
-    // count x 12 cannot overflow a usize on 64 bits; it must fit the chunk.
-    if (body.len() - 28) / 12 < count {
-        return Err(bad("the ds64 table runs past its chunk"));
+    if count > MAX_TABLE {
+        return Err(Error::Bad(format!(
+            "the ds64 table has {count} entries, more than {MAX_TABLE}"
+        )));
     }
-    let table = (0..count)
-        .map(|i| {
-            let at = 28 + i * 12;
-            (
-                [body[at], body[at + 1], body[at + 2], body[at + 3]],
-                quad(body, at + 4, false),
-            )
-        })
-        .collect();
+    // At most 64 x 12: it must fit the chunk.
+    let table = body[28..]
+        .get(..count * 12)
+        .ok_or_else(|| bad("the ds64 table runs past its chunk"))?;
     Ok(Ds64 {
         data: quad(body, 8, false),
         samples: quad(body, 16, false),
@@ -83,6 +110,7 @@ fn parse_fmt(body: &[u8], big: bool, limits: &Limits) -> Result<Fmt, Error> {
     let align = half(body, 12, big);
     let bits = half(body, 14, big);
     let mut mask = None;
+    let mut valid_bits = bits;
     if tag == 0xFFFE {
         if body.len() < 40 || half(body, 16, big) < 22 {
             return Err(bad("an extensible fmt chunk is shorter than 40 bytes"));
@@ -101,13 +129,15 @@ fn parse_fmt(body: &[u8], big: bool, limits: &Limits) -> Result<Fmt, Error> {
             ));
         }
         tag = u16::try_from(d1).map_err(|_| bad("unsupported: subformat tag"))?;
-        if valid == 0 || valid > bits {
-            return Err(bad("the valid bits are 0 or past the container's"));
+        // Valid bits of 0 are the container's (as ffmpeg reads them).
+        if valid > bits {
+            return Err(bad("the valid bits are past the container's"));
         }
-        if m != 0 {
-            if m.count_ones() != u32::from(channels) {
-                return Err(bad("the channel mask names another number of channels"));
-            }
+        if valid != 0 {
+            valid_bits = valid;
+        }
+        // Metadata only: kept when it describes the channels, else `None`.
+        if m != 0 && m.count_ones() == u32::from(channels) && m >> 18 == 0 {
             mask = Some(m);
         }
     }
@@ -145,6 +175,7 @@ fn parse_fmt(body: &[u8], big: bool, limits: &Limits) -> Result<Fmt, Error> {
         rate,
         bits,
         mask,
+        valid: valid_bits,
     })
 }
 
@@ -155,18 +186,21 @@ fn info(
     tags: &mut Vec<crate::Tag>,
     vendor: &mut Option<String>,
     limits: &Limits,
-) -> Result<(), Error> {
+) {
     if body.len() < 4 || &body[..4] != b"INFO" {
-        return Ok(());
+        return;
     }
     let mut w = Walk::new(body, 4, body.len(), big);
-    while let Some((id, size)) = w.header()? {
-        let b = w.body(u64::from(size))?;
+    // A structural error ends the list; the tags read so far stay.
+    while let Ok(Some((id, size))) = w.header() {
+        let Ok(b) = w.body(u64::from(size)) else {
+            break;
+        };
         // Past the ceiling nothing more is kept, so nothing is made of it.
         if tags.len() >= limits.max_tags && &id != b"ISFT" {
             continue;
         }
-        let Some(value) = text(b, limits.max_tag_bytes) else {
+        let Some(value) = text(b, limits.max_tag_bytes, None) else {
             continue;
         };
         let other;
@@ -183,14 +217,16 @@ fn info(
                 vendor.get_or_insert(value);
                 continue;
             }
-            raw => {
+            // Another id is its own key if it is printable ASCII without `=`
+            // (a key with a NUL, a control or `=` in it is dropped).
+            raw if raw.iter().all(|b| (0x20..0x7F).contains(b) && *b != b'=') => {
                 other = String::from_utf8_lossy(raw);
                 &*other
             }
+            _ => continue,
         };
         keep_tag(tags, key, &value, limits);
     }
-    Ok(())
 }
 
 pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
@@ -211,7 +247,10 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
             return Err(bad("an RF64 file's first chunk is not ds64"));
         }
         let len = word(bytes, 16, false) as usize;
-        let body = bytes.get(20..20 + len).ok_or(Error::Truncated)?;
+        let body = 20usize
+            .checked_add(len)
+            .and_then(|end| bytes.get(20..end))
+            .ok_or(Error::Truncated)?;
         let d = parse_ds64(body, bytes.len())?;
         let end = quad(body, 0, false) + 8;
         ds64 = Some(d);
@@ -234,17 +273,15 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
     while let Some((id, size32)) = w.header()? {
         let mut size = u64::from(size32);
         if let Some(d) = &ds64 {
-            let given = if &id == b"data" {
-                Some(d.data)
-            } else {
-                d.table.iter().find(|(i, _)| *i == id).map(|(_, s)| *s)
-            };
             if size32 == MAX32 {
-                size = given.ok_or_else(|| bad("a 0xFFFFFFFF size that ds64 does not give"))?;
-            } else if let Some(g) = given
-                && &id == b"data"
-                && g != size
-            {
+                // The table is looked at only here, and only for this chunk.
+                size = if &id == b"data" {
+                    Some(d.data)
+                } else {
+                    d.lookup(&id)
+                }
+                .ok_or_else(|| bad("a 0xFFFFFFFF size that the ds64 table does not give"))?;
+            } else if &id == b"data" && d.data != size {
                 return Err(bad("ds64 and the data chunk give different sizes"));
             }
         }
@@ -265,7 +302,7 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
                     return Err(bad("two data chunks"));
                 }
             }
-            b"LIST" => info(body, big, &mut tags, &mut vendor, limits)?,
+            b"LIST" => info(body, big, &mut tags, &mut vendor, limits),
             _ => {}
         }
         first = false;
@@ -280,7 +317,9 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
         return Err(bad("the data is not a whole number of frames"));
     }
     let frames = (data.len() / frame) as u64;
+    // A sample count of 0 stands for the `fact` chunk PCM does not need: absent.
     if let Some(d) = &ds64
+        && d.samples != 0
         && d.samples != frames
     {
         return Err(Error::Bad(format!(
@@ -295,8 +334,10 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
     let mut samples = Vec::new();
     make_room(&mut samples, total as usize, limits)?;
     let float = fmt.tag == 3;
+    // Valid bits below the container's: left-justified, so shifted down.
+    let shift = if float { 0 } else { fmt.bits - fmt.valid };
     for s in data.chunks_exact(width) {
-        samples.push(match (float, width) {
+        let v = match (float, width) {
             (false, 1) => i32::from(s[0]) - 128,
             (false, 2) => i32::from(if big {
                 i16::from_be_bytes([s[0], s[1]])
@@ -337,13 +378,14 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
                 };
                 crate::float_to_i32(v)
             }
-        });
+        };
+        samples.push(v >> shift);
     }
     Ok(Audio {
         format: Format::Wav,
         channels: fmt.channels,
         rate: fmt.rate,
-        bits: if float { 32 } else { fmt.bits as u8 },
+        bits: if float { 32 } else { fmt.valid as u8 },
         samples,
         vendor,
         tags,

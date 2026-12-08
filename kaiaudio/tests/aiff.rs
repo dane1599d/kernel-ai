@@ -164,3 +164,35 @@ fn the_odd_pad_and_empty_files() {
     };
     assert_eq!(decode(&big, &l).unwrap_err(), Error::TooBig("channels"));
 }
+
+#[test]
+fn text_is_utf8_else_mac_roman() {
+    let s = signal(4, 1, 16);
+    let data = aiff_bytes(&s, 16, false);
+    let file = |name: &[u8], auth: &[u8]| {
+        aiff(
+            &[
+                chunk(b"NAME", name, true),
+                chunk(b"AUTH", auth, true),
+                chunk(b"COMM", &comm(1, 4, 16, ext80(44_100.0), None), true),
+                chunk(b"SSND", &ssnd(0, &data), true),
+            ],
+            false,
+        )
+    };
+    // 0x8E is e-acute in Mac Roman, 0xA5 a bullet, 0xC9 an ellipsis.
+    let a = decode(
+        &file(b"Caf\x8e \xa5 b\xc9", "Caf\u{e9}".as_bytes()),
+        &Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(a.tag("TITLE"), Some("Caf\u{e9} \u{2022} b\u{2026}"));
+    assert_eq!(a.tag("ARTIST"), Some("Caf\u{e9}"));
+    // The expanded text is capped: a bullet is 3 bytes as UTF-8.
+    let tight = Limits {
+        max_tag_bytes: 8,
+        ..Limits::default()
+    };
+    let a = decode(&file(&[0xA5; 4], b"ok"), &tight).unwrap();
+    assert_eq!((a.tag("TITLE"), a.tag("ARTIST")), (None, Some("ok")));
+}

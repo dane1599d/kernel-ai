@@ -8,19 +8,23 @@
 //! [`Audio::bits`] bits (a 12-bit sample in two bytes is shifted down 4).
 //! 8-bit AIFF is signed. Float is returned as 32-bit integers like WAVE's.
 //!
-//! `COMM`'s frame count must be what `SSND` holds, exactly. The sample rate must
-//! be a positive whole number within [`Limits::max_rate`]: zero, negative,
-//! infinite, NaN, fractional and huge values are each refused by name, and the
-//! 80-bit value is converted by integer shifts so none of them can overflow.
+//! `COMM`'s frame count is the file's length: `SSND` must hold at least that
+//! many frames ([`Error::Truncated`] if it is short), and bytes after them (the
+//! block-aligning pad AIFF 1.3 allows) are ignored. A `COMM` of 0 frames needs
+//! no `SSND`. The sample rate is rounded to the nearest whole Hz (22254.5454 is
+//! 22255) and must then be 1 or more and within [`Limits::max_rate`]: zero,
+//! negative, infinite, NaN, below 1 Hz and huge values are each refused by
+//! name, and the 80-bit value is converted by integer shifts so none of them
+//! can overflow. Text chunks are UTF-8, else Mac Roman.
 
-use crate::chunk::{Walk, half, text, word};
+use crate::chunk::{MAC_ROMAN, Walk, half, text, word};
 use crate::{Audio, Error, Format, Limits, keep_tag, make_room};
 
 fn bad(why: &str) -> Error {
     Error::Bad(why.into())
 }
 
-/// The 80-bit IEEE extended value at `b[..10]` as a whole number of Hz.
+/// The 80-bit IEEE extended value at `b[..10]` as a number of Hz, rounded.
 fn extended(b: &[u8], limits: &Limits) -> Result<u32, Error> {
     let se = u16::from_be_bytes([b[0], b[1]]);
     let (neg, exp) = (se & 0x8000 != 0, i32::from(se & 0x7FFF));
@@ -49,10 +53,9 @@ fn extended(b: &[u8], limits: &Limits) -> Result<u32, Error> {
         if right >= 64 {
             return Err(bad("the sample rate is below 1 Hz"));
         }
-        if mant & ((1u64 << right) - 1) != 0 {
-            return Err(bad("the sample rate is not a whole number"));
-        }
-        mant >> right
+        // To nearest: the bit just below the point adds one (right is 1..=63,
+        // and mant >> right is under 2^63, so nothing overflows).
+        (mant >> right) + ((mant >> (right - 1)) & 1)
     };
     if value == 0 {
         return Err(bad("the sample rate is below 1 Hz"));
@@ -96,7 +99,7 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
                 }
             }
             b"NAME" | b"AUTH" | b"(c) " | b"ANNO" if tags.len() < limits.max_tags => {
-                if let Some(v) = text(body, limits.max_tag_bytes) {
+                if let Some(v) = text(body, limits.max_tag_bytes, Some(&MAC_ROMAN)) {
                     let key = match &id {
                         b"NAME" => "TITLE",
                         b"AUTH" => "ARTIST",
@@ -110,7 +113,6 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
         }
     }
     let comm = comm.ok_or_else(|| bad("no COMM chunk"))?;
-    let ssnd = ssnd.ok_or_else(|| bad("no SSND chunk"))?;
 
     let need = if aifc { 22 } else { 18 };
     if comm.len() < need {
@@ -147,14 +149,21 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
         return Err(bad("an fl32 file whose sample size is not 32"));
     }
     let width = usize::from(size).div_ceil(8);
-    // SSND: offset, block size, then `offset` bytes to skip.
-    if ssnd.len() < 8 {
-        return Err(bad("the SSND chunk is shorter than 8 bytes"));
-    }
-    let offset = word(ssnd, 0, true) as usize;
-    let data = ssnd[8..]
-        .get(offset..)
-        .ok_or_else(|| bad("the SSND offset is past its chunk"))?;
+    // SSND: offset, block size, then `offset` bytes to skip. It is optional
+    // when there are no frames to hold.
+    let data = match ssnd {
+        Some(ssnd) => {
+            if ssnd.len() < 8 {
+                return Err(bad("the SSND chunk is shorter than 8 bytes"));
+            }
+            let offset = word(ssnd, 0, true) as usize;
+            ssnd[8..]
+                .get(offset..)
+                .ok_or_else(|| bad("the SSND offset is past its chunk"))?
+        }
+        None if frames == 0 => &[],
+        None => return Err(bad("no SSND chunk")),
+    };
     let frame = width * usize::from(channels);
     let total = frames
         .checked_mul(u64::from(channels))
@@ -166,12 +175,8 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
     if (data.len() as u64) < want {
         return Err(Error::Truncated);
     }
-    if data.len() as u64 > want {
-        return Err(Error::Bad(format!(
-            "COMM counts {frames} frames, SSND holds {}",
-            data.len() / frame
-        )));
-    }
+    // Bytes past the frames COMM counts are the block-aligning pad.
+    let data = &data[..want as usize];
     let mut samples = Vec::new();
     make_room(&mut samples, total as usize, limits)?;
     for s in data.chunks_exact(width) {

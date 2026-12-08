@@ -71,11 +71,13 @@ fn sizes_past_the_file_are_truncated() {
                 );
             }
         }
-        // A list item past its list.
+        // A list item past its list ends the list; the file still decodes, with
+        // the tags read before the damage (none here).
         let mut v = ok.clone();
         let at = find(&v, b"INAM");
         set32(&mut v, at + 4, 100, big);
-        assert_eq!(decode(&v, &l()).unwrap_err(), Error::Truncated);
+        let a = decode(&v, &l()).unwrap();
+        assert_eq!((a.frames(), a.tags.len()), (20, 0));
     }
 }
 
@@ -205,10 +207,23 @@ fn extensible_that_contradicts_itself() {
     };
     assert!(go(&mk(16, 3, 1)).is_ok());
     assert!(bad(go(&mk(17, 3, 1))).contains("valid bits"));
-    assert!(bad(go(&mk(0, 3, 1))).contains("valid bits"));
-    assert!(bad(go(&mk(16, 7, 1))).contains("mask"));
-    assert!(bad(go(&mk(16, 1, 1))).contains("mask"));
-    assert!(bad(go(&mk(16, u32::MAX, 1))).contains("mask"));
+    // Valid bits of 0 are the container's; a mask that does not describe the
+    // channels is metadata gone wrong, not a bad file: the file decodes, with
+    // no mask.
+    assert_eq!(go(&mk(0, 3, 1)).unwrap().bits, 16);
+    assert_eq!(go(&mk(16, 3, 1)).unwrap().channel_mask, Some(3));
+    for (mask, why) in [
+        (7u32, "three bits for two channels"),
+        (1, "one bit for two channels"),
+        (u32::MAX, "SPEAKER_ALL"),
+        (0x4_0003, "a bit past 17 and two channels' worth"),
+        (0x8000_0001, "the reserved top bit"),
+        (0, "no mask"),
+    ] {
+        let a = go(&mk(16, mask, 1)).unwrap_or_else(|e| panic!("{why}: {e}"));
+        assert_eq!(a.channel_mask, None, "{why}");
+        assert_eq!(a.samples.len(), 6, "{why}");
+    }
     assert!(bad(go(&mk(16, 3, 2))).contains("unsupported"));
     // A foreign GUID, and a body that stops short.
     let mut v = wave_of(&mk(16, 3, 1), &data, false);
@@ -218,7 +233,7 @@ fn extensible_that_contradicts_itself() {
     let mut v = wave_of(&mk(16, 3, 1), &data, false);
     let at = find(&v, b"fmt ") + 4;
     set32(&mut v, at, 20, false); // fmt claims 20 bytes: the data chunk's header is inside it
-    assert!(decode(&v, &l()).is_err());
+    assert!(bad(decode(&v, &l())).contains("fmt"));
     let short = wave(
         &[
             chunk(b"fmt ", &[1, 0, 1, 0], false),
@@ -272,7 +287,11 @@ fn rf64_sizes_that_disagree_with_the_chunks() {
         mk(&r(&|r| r.data = Some(u64::MAX))).unwrap_err(),
         Error::Truncated
     );
-    assert!(mk(&r(&|r| r.data = Some(data.len() as u64 - 4))).is_err());
+    // A data size 4 short of the chunk leaves 4 bytes, less than a header.
+    assert_eq!(
+        mk(&r(&|r| r.data = Some(data.len() as u64 - 4))).unwrap_err(),
+        Error::Truncated
+    );
     // A real size field that ds64 contradicts.
     let wrong = r(&|r| {
         r.data_field = data.len() as u32;
@@ -280,7 +299,7 @@ fn rf64_sizes_that_disagree_with_the_chunks() {
     });
     assert!(bad(mk(&wrong)).contains("different sizes"));
     // The sample count against the data.
-    for n in [0u64, 99, 101, u64::MAX] {
+    for n in [1u64, 99, 101, u64::MAX] {
         assert!(
             bad(mk(&r(&|r| r.samples = Some(n)))).contains("ds64 counts"),
             "{n}"
@@ -290,24 +309,73 @@ fn rf64_sizes_that_disagree_with_the_chunks() {
     let mut v = rf64(&f, &data, &ok);
     let at = find_last(&v, b"fmt ") + 4;
     set32(&mut v, at, u32::MAX, false);
-    assert!(bad(decode(&v, &l())).contains("ds64 does not give"));
+    assert!(bad(decode(&v, &l())).contains("table does not give"));
     // And one it lists, with a size past the file.
     let listed = r(&|r| r.table = vec![(*b"fmt ", 1 << 41)]);
     let mut v = rf64(&f, &data, &listed);
     let at = find_last(&v, b"fmt ") + 4;
     set32(&mut v, at, u32::MAX, false);
     assert_eq!(decode(&v, &l()).unwrap_err(), Error::Truncated);
-    // A table count the chunk cannot hold.
+    // A table count the chunk cannot hold, and one past the cap: refused at
+    // ds64, before the chunks are walked (a file of empty chunks costs nothing).
+    let mut v = rf64(&f, &data, &ok);
+    set32(&mut v, 12 + 8 + 24, 30, false);
+    assert!(bad(decode(&v, &l())).contains("runs past"));
     let mut v = rf64(&f, &data, &ok);
     set32(&mut v, 12 + 8 + 24, u32::MAX, false);
     assert!(bad(decode(&v, &l())).contains("table"));
+    let many = r(&|r| r.table = (0..65u32).map(|i| (i.to_le_bytes(), 8)).collect());
+    assert!(bad(mk(&many)).contains("more than 64"));
+    let cap = r(&|r| r.table = (0..64u32).map(|i| (i.to_le_bytes(), 8)).collect());
+    assert!(mk(&cap).is_ok());
+    // Entries are looked up only for a 0xFFFFFFFF size, and the first one wins.
+    let twice = r(&|r| r.table = vec![(*b"LIST", 4), (*b"LIST", 1 << 41)]);
+    let v = rf64(&f, &data, &twice);
+    let list = chunk(b"LIST", b"INFO", false);
+    let at = find_last(&v, b"data");
+    let mut w = v[..at].to_vec();
+    w.extend_from_slice(&list);
+    w.extend_from_slice(&v[at..]);
+    let riff = u64::from_le_bytes(w[20..28].try_into().unwrap()) + list.len() as u64;
+    w[20..28].copy_from_slice(&riff.to_le_bytes());
+    assert!(decode(&w, &l()).is_ok());
+    let at = find_last(&w, b"LIST") + 4;
+    set32(&mut w, at, u32::MAX, false);
+    // First match: 4 bytes, the real chunk.
+    assert!(decode(&w, &l()).is_ok());
+    // A file of 100,000 empty chunks and the full table is read in one pass,
+    // the walk never touching the table.
+    let mut flood = rf64(&f, &data, &cap);
+    let at = find_last(&flood, b"data");
+    let empties: Vec<u8> = (0..100_000)
+        .flat_map(|_| chunk(b"junk", &[], false))
+        .collect();
+    let mut w = flood[..at].to_vec();
+    w.extend_from_slice(&empties);
+    w.extend_from_slice(&flood[at..]);
+    let riff = u64::from_le_bytes(w[20..28].try_into().unwrap()) + empties.len() as u64;
+    w[20..28].copy_from_slice(&riff.to_le_bytes());
+    flood.clear();
+    let t = std::time::Instant::now();
+    assert!(decode(&w, &l()).is_ok());
+    assert!(t.elapsed().as_secs() < 5);
     // ds64 not first, missing, too short, or repeated.
     let mut v = rf64(&f, &data, &ok);
     v[12..16].copy_from_slice(b"junk");
     assert!(bad(decode(&v, &l())).contains("not ds64"));
     let mut v = rf64(&f, &data, &ok);
     set32(&mut v, 16, 16, false);
-    assert!(decode(&v, &l()).is_err());
+    assert!(bad(decode(&v, &l())).contains("shorter than 28"));
+    // A second ds64 after the first.
+    let one = rf64(&f, &data, &ok);
+    let at = 12;
+    let len = 8 + u32::from_le_bytes([one[16], one[17], one[18], one[19]]) as usize;
+    let mut two = one[..at + len].to_vec();
+    two.extend_from_slice(&one[at..at + len]);
+    two.extend_from_slice(&one[at + len..]);
+    let riff = u64::from_le_bytes(one[20..28].try_into().unwrap()) + len as u64;
+    two[20..28].copy_from_slice(&riff.to_le_bytes());
+    assert!(bad(decode(&two, &l())).contains("second ds64"));
     let mut v = rf64(&f, &data, &ok);
     set32(&mut v, 4, 100, false);
     assert!(bad(decode(&v, &l())).contains("0xFFFFFFFF"));
@@ -319,9 +387,10 @@ fn rf64_sizes_that_disagree_with_the_chunks() {
     let big = r(&|r| {
         r.data = Some(1 << 40);
         r.samples = Some(1 << 38);
-        r.riff = Some(1 << 41);
     });
-    assert!(mk(&big).is_err());
+    assert_eq!(mk(&big).unwrap_err(), Error::Truncated);
+    // A sample count of 0 is absent, not a mismatch.
+    assert!(mk(&r(&|r| r.samples = Some(0))).is_ok());
 }
 
 #[test]
@@ -349,7 +418,22 @@ fn aiff_rates_that_are_not_rates() {
     assert!(bad(go(ext(0x7FFF, 0))).contains("infinite"));
     assert!(bad(go(ext(0xFFFF, u64::MAX))).contains("infinite"));
     assert!(bad(go(ext(0xC00E, 0xAC44 << 48))).contains("negative"));
-    assert!(bad(go(ext(0x400E, (44_100u64 << 48) | 1))).contains("whole"));
+    // Fractional rates round to the nearest Hz: 22254.5454 and 11127.2727 (the
+    // Mac's), and a hair over 44100.
+    let rate = |hex: &str| {
+        let b: Vec<u8> = (0..10)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        go(b.try_into().unwrap()).unwrap().rate
+    };
+    assert_eq!(rate("400DADDD1745D1745D17"), 22_255);
+    assert_eq!(rate("400CADDD1745D1745D17"), 11_127);
+    assert_eq!(go(ext(0x400E, (44_100u64 << 48) | 1)).unwrap().rate, 44_100);
+    // Half a Hz rounds up; just under it down, to 0, which is refused.
+    assert_eq!(go(ext(0x3FFF, 3 << 62)).unwrap().rate, 2);
+    // Under half a Hz (and a whole 2^-1 is 64 bits below): refused.
+    assert!(bad(go(ext(0x3FFE, 1 << 63))).contains("below 1 Hz"));
+    assert!(bad(go(ext(0x3FFD, u64::MAX))).contains("below 1 Hz"));
     assert!(bad(go(ext(0x3FFE, 1 << 63))).contains("below 1 Hz"));
     assert!(bad(go(ext(0x0000, 1))).contains("below 1 Hz"));
     assert!(bad(go(ext(0x0000, u64::MAX))).contains("below 1 Hz"));
@@ -403,7 +487,8 @@ fn aiff_rates_that_are_not_rates() {
 
 #[test]
 fn aiff_structure_that_lies() {
-    let s = aiff_bytes(&signal(10, 2, 16), 16, false);
+    let pcm = signal(10, 2, 16);
+    let s = aiff_bytes(&pcm, 16, false);
     let comm_ok = comm(2, 10, 16, ext80(44_100.0), None);
     let with = |c: Vec<u8>, ss: Vec<u8>| {
         aiff(
@@ -418,11 +503,30 @@ fn aiff_structure_that_lies() {
         &l(),
     );
     assert_eq!(r.unwrap_err(), Error::Truncated);
+    // Bytes after the frames COMM counts are the block-aligning pad: ignored.
     let r = decode(
         &with(comm(2, 9, 16, ext80(44_100.0), None), ssnd(0, &s)),
         &l(),
+    )
+    .unwrap();
+    assert_eq!(r.frames(), 9);
+    assert_eq!(r.samples, pcm[..18]);
+    // Even a sub-frame surplus, and one byte short of the count is Truncated.
+    let mut plus = s.clone();
+    plus.push(7);
+    let r = decode(&with(comm_ok.clone(), ssnd(0, &plus)), &l()).unwrap();
+    assert_eq!(r.frames(), 10);
+    let r = decode(&with(comm_ok.clone(), ssnd(0, &s[..s.len() - 1])), &l());
+    assert_eq!(r.unwrap_err(), Error::Truncated);
+    // No frames and no SSND is a (silent, empty) file; frames and no SSND is not.
+    let none = aiff(
+        &[chunk(b"COMM", &comm(2, 0, 16, ext80(44_100.0), None), true)],
+        false,
     );
-    assert!(bad(r).contains("COMM counts 9"));
+    let a = decode(&none, &l()).unwrap();
+    assert_eq!((a.frames(), a.samples.len()), (0, 0));
+    let some = aiff(&[chunk(b"COMM", &comm_ok, true)], false);
+    assert!(bad(decode(&some, &l())).contains("no SSND"));
     // A frame count only a file of gigabytes could hold, with a small file, and
     // with the sample ceiling raised out of the way.
     let huge = comm(8, u32::MAX, 32, ext80(44_100.0), None);

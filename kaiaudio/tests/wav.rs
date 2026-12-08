@@ -107,7 +107,8 @@ fn extensible_gives_the_channel_mask_and_the_subformat() {
     let a = decode(&bytes, &Limits::default()).unwrap();
     assert_eq!(a.channel_mask, Some(0x3F));
     assert_eq!(a.samples, s);
-    // Valid bits below the container: samples as stored.
+    // Valid bits below the container: left-justified in the file, shifted down
+    // and reported as the valid depth.
     let mut g = Fmt::pcm(44_100, 24, 2);
     g.ext = Some((20, 3, 1));
     let s2 = signal(100, 2, 24);
@@ -116,7 +117,17 @@ fn extensible_gives_the_channel_mask_and_the_subformat() {
         &Limits::default(),
     )
     .unwrap();
-    assert_eq!((a.bits, a.samples), (24, s2));
+    assert_eq!(a.bits, 20);
+    assert_eq!(a.samples, s2.iter().map(|v| v >> 4).collect::<Vec<_>>());
+    // Valid bits of 0 are the container's.
+    let mut z = Fmt::pcm(44_100, 24, 2);
+    z.ext = Some((0, 3, 1));
+    let a = decode(
+        &wave_of(&z, &pcm_bytes(&s2, 24, false), false),
+        &Limits::default(),
+    )
+    .unwrap();
+    assert_eq!((a.bits, a.samples), (24, s2.clone()));
     // Float subformat, a zero mask (no mask), and big-endian.
     let mut h = Fmt::float(48_000, 32, 1);
     h.ext = Some((32, 0, 3));
@@ -287,5 +298,124 @@ fn duration_and_limits_apply() {
     assert_eq!(
         decode(&st, &l).unwrap_err(),
         kaiaudio::Error::TooBig("channels")
+    );
+}
+
+#[test]
+fn a_damaged_info_list_keeps_the_tags_before_the_damage() {
+    let f = Fmt::pcm(44_100, 16, 1);
+    for big in [false, true] {
+        let mut body = b"INFO".to_vec();
+        body.extend(chunk(b"INAM", b"kept\0", big));
+        // A header whose size runs past the list, then more that is never read.
+        body.extend_from_slice(b"IART");
+        body.extend_from_slice(&if big {
+            1000u32.to_be_bytes()
+        } else {
+            1000u32.to_le_bytes()
+        });
+        body.extend(chunk(b"IPRD", b"lost\0", big));
+        let v = wave(
+            &[
+                chunk(b"fmt ", &f.body(big), big),
+                chunk(b"LIST", &body, big),
+                chunk(b"data", &pcm_bytes(&[1, 2], 16, big), big),
+            ],
+            big,
+        );
+        let a = decode(&v, &Limits::default()).unwrap();
+        assert_eq!(a.samples, [1, 2]);
+        assert_eq!(a.tag("TITLE"), Some("kept"));
+        assert_eq!((a.tag("ARTIST"), a.tag("ALBUM")), (None, None));
+    }
+}
+
+#[test]
+fn text_is_utf8_else_latin1_and_unknown_ids_are_filtered() {
+    let f = Fmt::pcm(44_100, 16, 1);
+    let go = |items: &[(&[u8; 4], &[u8])], l: &Limits| {
+        let mut body = b"INFO".to_vec();
+        for (id, t) in items {
+            body.extend(chunk(id, t, false));
+        }
+        let v = wave(
+            &[
+                chunk(b"fmt ", &f.body(false), false),
+                chunk(b"LIST", &body, false),
+                chunk(b"data", &[0, 0], false),
+            ],
+            false,
+        );
+        decode(&v, l).unwrap()
+    };
+    let l = Limits::default();
+    let a = go(
+        &[
+            (b"INAM", b"Caf\xe9 \xfcber\0"),
+            (b"IART", "Caf\u{e9}".as_bytes()),
+            (b"IPRD", b"trailing   "),
+        ],
+        &l,
+    );
+    assert_eq!(a.tag("TITLE"), Some("Caf\u{e9} \u{fc}ber"));
+    assert_eq!(a.tag("ARTIST"), Some("Caf\u{e9}"));
+    assert_eq!(a.tag("ALBUM"), Some("trailing"));
+    // The expanded text is capped: 9 bytes of 0xE9 are 18 as UTF-8, over 16.
+    let tight = Limits {
+        max_tag_bytes: 16,
+        ..Limits::default()
+    };
+    let a = go(&[(b"INAM", &[0xE9; 9]), (b"IART", &[0xE9; 4])], &tight);
+    assert_eq!(
+        (a.tag("TITLE"), a.tag("ARTIST")),
+        (None, Some("\u{e9}\u{e9}\u{e9}\u{e9}"))
+    );
+    // Another id is its own key only if it is printable ASCII without `=`.
+    let a = go(
+        &[
+            (b"IXYZ", b"one"),
+            (b"I=XY", b"two"),
+            (b"I\0XY", b"three"),
+            (b"I\x01XY", b"four"),
+            (b"I\xffXY", b"five"),
+            (b"I XY", b"six"),
+        ],
+        &l,
+    );
+    let keys: Vec<&str> = a.tags.iter().map(|t| t.key.as_str()).collect();
+    assert_eq!(keys, ["IXYZ", "I XY"]);
+}
+
+#[test]
+fn extensible_samples_at_a_narrower_valid_depth_are_right_justified() {
+    // 12 valid bits in 16: the file holds them in the top 12.
+    let vals = [-2048, 2047, 0, 5, -5];
+    let stored: Vec<i32> = vals.iter().map(|v| v << 4).collect();
+    let mut f = Fmt::pcm(8_000, 16, 1);
+    f.ext = Some((12, 0, 1));
+    let a = decode(
+        &wave_of(&f, &pcm_bytes(&stored, 16, false), false),
+        &Limits::default(),
+    )
+    .unwrap();
+    assert_eq!((a.bits, a.samples), (12, vals.to_vec()));
+}
+
+#[test]
+fn rf64_with_a_sample_count_of_zero_has_none() {
+    let f = Fmt::pcm(48_000, 16, 2);
+    let data = pcm_bytes(&signal(10, 2, 16), 16, false);
+    let r = Rf64 {
+        riff: None,
+        data: None,
+        samples: Some(0),
+        table: vec![],
+        data_field: u32::MAX,
+    };
+    assert_eq!(
+        decode(&rf64(&f, &data, &r), &Limits::default())
+            .unwrap()
+            .frames(),
+        10
     );
 }

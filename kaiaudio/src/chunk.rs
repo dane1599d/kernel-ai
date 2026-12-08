@@ -95,13 +95,42 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// A text chunk's value: up to the first NUL, trailing spaces dropped, UTF-8 or
-/// else lossily. Dropped (`None`) if longer than `max` bytes.
-pub(crate) fn text(body: &[u8], max: usize) -> Option<String> {
+/// Mac OS Roman, 0x80 to 0xFF: AIFF text's usual encoding when it is not UTF-8.
+pub(crate) const MAC_ROMAN: [char; 128] = [
+    'Ä', 'Å', 'Ç', 'É', 'Ñ', 'Ö', 'Ü', 'á', 'à', 'â', 'ä', 'ã', 'å', 'ç', 'é', 'è', //
+    'ê', 'ë', 'í', 'ì', 'î', 'ï', 'ñ', 'ó', 'ò', 'ô', 'ö', 'õ', 'ú', 'ù', 'û', 'ü', //
+    '†', '°', '¢', '£', '§', '•', '¶', 'ß', '®', '©', '™', '´', '¨', '≠', 'Æ', 'Ø', //
+    '∞', '±', '≤', '≥', '¥', 'µ', '∂', '∑', '∏', 'π', '∫', 'ª', 'º', 'Ω', 'æ', 'ø', //
+    '¿', '¡', '¬', '√', 'ƒ', '≈', '∆', '«', '»', '…', '\u{a0}', 'À', 'Ã', 'Õ', 'Œ', 'œ', //
+    '–', '—', '“', '”', '‘', '’', '÷', '◊', 'ÿ', 'Ÿ', '⁄', '€', '‹', '›', 'ﬁ', 'ﬂ', //
+    '‡', '·', '‚', '„', '‰', 'Â', 'Ê', 'Á', 'Ë', 'È', 'Í', 'Î', 'Ï', 'Ì', 'Ó', 'Ô', //
+    '\u{f8ff}', 'Ò', 'Ú', 'Û', 'Ù', 'ı', 'ˆ', '˜', '¯', '˘', '˙', '˚', '¸', '˝', '˛', 'ˇ',
+];
+
+/// A text chunk's value: up to the first NUL, trailing spaces dropped. UTF-8 if
+/// it is, else each byte past 0x7F is a character of `legacy` (Mac Roman) or,
+/// with `None`, of Latin-1. Dropped (`None`) if longer than `max` bytes, as
+/// bytes and again as the string it makes (which Latin-1 can double and Mac
+/// Roman triple), the second counted as it is built.
+pub(crate) fn text(body: &[u8], max: usize, legacy: Option<&[char; 128]>) -> Option<String> {
+    let body = &body[..body.iter().position(|b| *b == 0).unwrap_or(body.len())];
     if body.len() > max {
         return None;
     }
-    let body = &body[..body.iter().position(|b| *b == 0).unwrap_or(body.len())];
-    let s = String::from_utf8_lossy(body);
-    Some(s.trim_end().to_owned())
+    if let Ok(s) = core::str::from_utf8(body) {
+        return Some(s.trim_end().to_owned());
+    }
+    let mut s = String::with_capacity(body.len() + body.len() / 4);
+    for b in body {
+        s.push(match (*b, legacy) {
+            (0..=0x7F, _) => char::from(*b),
+            (b, Some(t)) => t[usize::from(b - 0x80)],
+            (b, None) => char::from(b),
+        });
+        if s.len() > max {
+            return None;
+        }
+    }
+    s.truncate(s.trim_end().len());
+    Some(s)
 }
