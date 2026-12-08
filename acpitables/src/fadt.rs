@@ -1,7 +1,8 @@
 //! The FADT ("FACP"), for what P1 needs without AML (ADR 0007 section 8): the
 //! reset register that reboots the machine, whether it has an 8042 keyboard
-//! controller, and the ACPI PM timer, the reference clock on a machine with no
-//! HPET (P6 G57).
+//! controller, the ACPI PM timer, the reference clock on a machine with no
+//! HPET (P6 G57), and the CMOS RTC's century register and whether there is a
+//! CMOS RTC at all (plan 6.6 L-1).
 
 use crate::{Platform, u32_at, u64_at};
 
@@ -47,25 +48,39 @@ pub const PM_TIMER_HZ: u64 = 3_579_545;
 const PM_TMR_BLK: usize = 76;
 const PM_TMR_LEN: usize = 91;
 const X_PM_TMR_BLK: usize = 208;
+const CENTURY: usize = 108;
 const IAPC_BOOT_ARCH: usize = 109;
 const FLAGS: usize = 112;
 const RESET_REG: usize = 116;
 const RESET_VALUE: usize = 128;
 /// IAPC_BOOT_ARCH bit 1: the machine has an 8042 (or an equivalent).
 const BOOT_ARCH_8042: u16 = 1 << 1;
+/// IAPC_BOOT_ARCH bit 5: the machine has no CMOS RTC.
+const BOOT_ARCH_NO_CMOS_RTC: u16 = 1 << 5;
+/// The CMOS RAM a century register may be in: past the clock's own
+/// registers (0x00 to 0x0D), in the standard 128-byte bank.
+const CMOS_RAM: core::ops::RangeInclusive<u8> = 0x0E..=0x7F;
 /// Flags bit 10: the reset register is supported.
 const RESET_REG_SUP: u32 = 1 << 10;
 /// Flags bit 8: the PM timer's counter is 32 bits.
 const TMR_VAL_EXT: u32 = 1 << 8;
 
 /// Reads `fadt` (a whole, checked table) into `platform`. IAPC_BOOT_ARCH exists
-/// from revision 2 on; an older FADT, like none at all, leaves the 8042 assumed.
+/// from revision 2 on; an older FADT, like none at all, leaves the 8042 and the
+/// CMOS RTC assumed. CENTURY is kept only when it names a byte of CMOS RAM: 0
+/// says there is no century register, and a clock register or an index past
+/// the bank is no century register either.
 pub(crate) fn apply(fadt: &[u8], platform: &mut Platform) {
     let revision = fadt.get(8).copied().unwrap_or(0);
     if revision >= 2 && fadt.len() >= IAPC_BOOT_ARCH + 2 {
         let arch = u16::from_le_bytes([fadt[IAPC_BOOT_ARCH], fadt[IAPC_BOOT_ARCH + 1]]);
         platform.no_8042 = arch & BOOT_ARCH_8042 == 0;
+        platform.no_cmos_rtc = arch & BOOT_ARCH_NO_CMOS_RTC != 0;
     }
+    platform.rtc_century = fadt
+        .get(CENTURY)
+        .copied()
+        .filter(|at| CMOS_RAM.contains(at));
     platform.pm_timer = pm_timer(fadt);
     if fadt.len() > RESET_VALUE && u32_at(fadt, FLAGS) & RESET_REG_SUP != 0 {
         let register = Gas {
@@ -155,6 +170,43 @@ mod tests {
         let mut platform = Platform::default();
         apply(&fadt(1, 0, 0, 1, 0xCF9), &mut platform);
         assert!(!platform.no_8042, "ACPI 1.0 has no IAPC_BOOT_ARCH");
+    }
+
+    #[test]
+    fn no_cmos_rtc_is_read_from_revision_2() {
+        let mut platform = Platform::default();
+        apply(&fadt(5, BOOT_ARCH_NO_CMOS_RTC, 0, 1, 0), &mut platform);
+        assert!(platform.no_cmos_rtc);
+        let mut platform = Platform::default();
+        apply(&fadt(5, BOOT_ARCH_8042, 0, 1, 0), &mut platform);
+        assert!(!platform.no_cmos_rtc, "q35 has one");
+        let mut platform = Platform::default();
+        apply(&fadt(1, BOOT_ARCH_NO_CMOS_RTC, 0, 1, 0), &mut platform);
+        assert!(!platform.no_cmos_rtc, "ACPI 1.0 has no IAPC_BOOT_ARCH");
+    }
+
+    #[test]
+    fn the_century_register_is_kept_only_when_it_names_cmos_ram() {
+        // QEMU q35 names 0x32.
+        let at = |index: u8| {
+            let mut t = fadt(5, BOOT_ARCH_8042, 0, 1, 0);
+            t[CENTURY] = index;
+            let mut platform = Platform::default();
+            apply(&t, &mut platform);
+            platform.rtc_century
+        };
+        assert_eq!(at(0x32), Some(0x32));
+        assert_eq!(at(0x0E), Some(0x0E));
+        assert_eq!(at(0x7F), Some(0x7F));
+        assert_eq!(at(0), None, "0: no century register");
+        for clock in [0x00, 0x07, 0x09, 0x0B, 0x0D] {
+            assert_eq!(at(clock), None, "{clock:#x} is the clock's own");
+        }
+        assert_eq!(at(0x80), None, "past the standard bank");
+        assert_eq!(at(0xFF), None);
+        let mut platform = Platform::default();
+        apply(&fadt(5, 0, 0, 1, 0)[..CENTURY], &mut platform);
+        assert_eq!(platform.rtc_century, None, "a FADT too short for CENTURY");
     }
 
     #[test]
