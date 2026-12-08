@@ -267,6 +267,12 @@ impl<H: Hal> Controller<H> {
                 .decode_for(index, interface)
                 .map(|decode| (*interface, decode));
         }
+        // A stick's endpoints are configured on the host before the device
+        // is (xHCI 4.3.5).
+        let storage = match stick {
+            Some(found) => self.bind_storage(index, speed, &path, &found)?,
+            None => None,
+        };
         self.control(index, descriptor::set_configuration(config.value))?;
         let mut kinds = [None; MAX_HID];
         for (at, (interface, decode)) in chosen.iter().flatten().enumerate() {
@@ -281,10 +287,6 @@ impl<H: Hal> Controller<H> {
             kinds[at] = kind_of(decode);
         }
         self.configure_endpoints(index, speed, &path, &chosen)?;
-        let storage = match stick {
-            Some(found) => self.bind_storage(index, speed, &path, &found)?,
-            None => None,
-        };
         Ok(Attached {
             speed,
             vendor: device.vendor,

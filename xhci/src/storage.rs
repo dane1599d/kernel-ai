@@ -79,11 +79,14 @@ pub fn find(bytes: &[u8]) -> Option<Interface> {
             ENDPOINT if len >= 7 => {
                 last = None;
                 let address = body[2];
-                let bulk = body[3] & 0x3 == 2 && address & 0xF != 0;
+                // A max packet of 0 moves nothing: such an endpoint is no
+                // bulk endpoint to use.
+                let packet = u16::from_le_bytes([body[4], body[5]]) & 0x7FF;
+                let bulk = body[3] & 0x3 == 2 && address & 0xF != 0 && packet != 0;
                 if let Some((_, bulk_in, bulk_out)) = current.as_mut().filter(|_| bulk) {
                     let endpoint = BulkEndpoint {
                         address,
-                        max_packet: u16::from_le_bytes([body[4], body[5]]) & 0x7FF,
+                        max_packet: packet,
                         burst: 0,
                     };
                     let side = match address & 0x80 != 0 {
@@ -126,19 +129,22 @@ fn whole(found: Option<(u8, Option<BulkEndpoint>, Option<BulkEndpoint>)>) -> Opt
 }
 
 /// The packet size a bulk endpoint gets at `speed` (USB 2.0 5.8.3, USB 3.2
-/// 9.6.6): 8, 16, 32 or 64 at full speed, as described, or 64 for anything
-/// else; 512 at high speed and 1024 at SuperSpeed, whatever is described. A
-/// low-speed device has no bulk endpoints: None.
+/// 9.6.6): what it describes when that is a power of two from 8 up to the
+/// speed's size (64 at full speed, 512 at high speed, 1024 at SuperSpeed),
+/// else the speed's size. A smaller packet a device describes is the one it
+/// sends, so it is the one the controller must expect. A low-speed device
+/// has no bulk endpoints: None.
 pub fn packet_size(speed: u8, described: u16) -> Option<u16> {
-    match speed {
-        speed::LOW => None,
-        speed::FULL => Some(match described {
-            8 | 16 | 32 | 64 => described,
-            _ => 64,
-        }),
-        speed::HIGH => Some(512),
-        _ => Some(1024),
-    }
+    let most = match speed {
+        speed::LOW => return None,
+        speed::FULL => 64,
+        speed::HIGH => 512,
+        _ => 1024,
+    };
+    Some(match described {
+        8..=1024 if described.is_power_of_two() && described <= most => described,
+        _ => most,
+    })
 }
 
 /// The pieces a transfer of `len` bytes at `phys` is cut into: none crosses
@@ -184,8 +190,12 @@ pub struct Moved {
 }
 
 /// A Bulk-Only stick as a protocol layer drives it: bytes out, bytes in,
-/// the class requests, and clearing a halt. Each call waits for its transfer
-/// and gives up after the controller's bulk timeout.
+/// the class requests, and clearing a halt. Each call waits for what it
+/// moves. The bulk timeout (10 s, or the host's
+/// [`crate::Controller::set_bulk_timeout`]) bounds each TD: a send or receive
+/// longer than the driver's 256 KiB bounce buffer is several TDs, each with
+/// its own. A class request and the commands a recovery runs are bounded by
+/// the controller's command timeout (1 s each).
 ///
 /// Errors are named: [`Error::Timeout`] (the transfer was abandoned and the
 /// endpoint can be used again), [`Error::Completion`] (babble, a transaction
@@ -285,6 +295,8 @@ mod tests {
         let mut bytes = stick([0, 2], false);
         bytes[18] = 0; // a descriptor of length 0
         assert_eq!(find(&bytes), None);
+        // A bulk IN of max packet 0 is passed over.
+        assert_eq!(find(&stick([0, 0], false)), None);
         assert_eq!(find(&[9, 2, 9, 0, 0, 1, 0, 0, 0]), None);
         assert_eq!(find(&[]), None);
     }
@@ -294,8 +306,16 @@ mod tests {
         assert_eq!(packet_size(speed::FULL, 32), Some(32));
         assert_eq!(packet_size(speed::FULL, 512), Some(64));
         assert_eq!(packet_size(speed::FULL, 0), Some(64));
-        assert_eq!(packet_size(speed::HIGH, 64), Some(512));
-        assert_eq!(packet_size(speed::SUPER, 512), Some(1024));
+        assert_eq!(packet_size(speed::HIGH, 64), Some(64), "smaller and valid");
+        assert_eq!(
+            packet_size(speed::HIGH, 1024),
+            Some(512),
+            "past high speed's"
+        );
+        assert_eq!(packet_size(speed::HIGH, 500), Some(512), "no power of two");
+        assert_eq!(packet_size(speed::HIGH, 4), Some(512), "under 8");
+        assert_eq!(packet_size(speed::SUPER, 512), Some(512));
+        assert_eq!(packet_size(speed::SUPER, 1024), Some(1024));
         assert_eq!(packet_size(5, 0), Some(1024));
         assert_eq!(packet_size(speed::LOW, 8), None);
     }

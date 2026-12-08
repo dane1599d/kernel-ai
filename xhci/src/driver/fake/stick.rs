@@ -36,6 +36,8 @@ pub enum Fault {
     Stall { after: usize },
     /// NAKs every transfer from here until a Bulk-Only reset.
     Nak,
+    /// NAKs this one TD; the next is answered as if nothing happened.
+    NakOnce,
     /// Sends `bytes` of the data and ends the phase short.
     Short { bytes: usize },
     /// A CSW with a bad signature.
@@ -100,6 +102,8 @@ pub struct Stick {
     pub disk: Vec<u8>,
     /// What Get Max LUN answers.
     pub max_lun: u8,
+    /// Get Max LUN stalls, as a stick of one LUN may.
+    pub max_lun_stalls: bool,
     /// A Bulk-Only reset never finishes.
     pub reset_hangs: bool,
     /// The SCSI commands it ran, by opcode.
@@ -125,6 +129,7 @@ impl Stick {
                 .map(|i| (i * 7 + i / BLOCK) as u8)
                 .collect(),
             max_lun: 0,
+            max_lun_stalls: false,
             reset_hangs: false,
             ops: Vec::new(),
             resets: 0,
@@ -191,8 +196,20 @@ impl Stick {
             Some(Fault::Stall { after }) => {
                 self.halted_out = true;
                 let took = after.min(bytes.len());
-                if let Bot::Out { got, .. } = &mut self.state {
+                // Mid-data, the stick takes what came before the stall, fails
+                // the command, and has its CSW ready (BOT 6.7.3).
+                if let Bot::Out {
+                    tag, asked, got, ..
+                } = &mut self.state
+                {
                     got.extend_from_slice(&bytes[..took]);
+                    let csw = Csw {
+                        tag: *tag,
+                        residue: *asked - got.len() as u32,
+                        status: 1,
+                    }
+                    .encode();
+                    self.state = Bot::Status(csw);
                 }
                 return Answer::Stall(Vec::new(), took);
             }
@@ -231,6 +248,11 @@ impl Stick {
             return Answer::Nak;
         }
         let fault = self.fault();
+        if let Some(Fault::Nak | Fault::NakOnce) = fault {
+            return self
+                .misbehave(fault.unwrap_or(Fault::Nak), Vec::new())
+                .unwrap_or(Answer::Nak);
+        }
         let chunk = match &mut self.state {
             Bot::In {
                 data,
@@ -301,6 +323,7 @@ impl Stick {
                 self.naking = true;
                 Answer::Nak
             }
+            Fault::NakOnce => Answer::Nak,
             Fault::Babble => Answer::Fail(3),
             Fault::TransactionError => Answer::Fail(4),
             Fault::BigResidue => Answer::BigResidue(data),

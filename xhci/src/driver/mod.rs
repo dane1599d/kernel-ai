@@ -439,6 +439,10 @@ impl<H: Hal> Controller<H> {
     fn keep(&mut self, event: Event) {
         match event {
             Event::PortStatus { port } => self.mark(port),
+            // A stick's TD that was stopped, or one that ended short, may
+            // still report; no transfer waits for it, and it must not fill
+            // what is kept for the interrupt endpoints.
+            Event::Transfer { slot, dci, .. } if self.is_stick_pipe(slot, dci) => {}
             Event::Transfer { .. } | Event::Command { .. } => {
                 match self.deferred.iter_mut().find(|e| e.is_none()) {
                     Some(free) => *free = Some(event),

@@ -339,6 +339,33 @@ mod tests {
     }
 
     #[test]
+    fn bulk_trbs_chain_all_but_the_last_and_carry_their_td_size() {
+        let inner = Trb::bulk(0x1_0000_1000, 0x1_0000, 31, false);
+        assert_eq!(inner.kind(), NORMAL);
+        assert_eq!(inner.parameter(), 0x1_0000_1000);
+        assert_eq!(inner.0[2], 0x1_0000 | (31 << 17));
+        assert!(inner.chained());
+        assert_eq!(inner.0[3] & SHORT_PACKET_EVENT, SHORT_PACKET_EVENT);
+        assert_eq!(inner.0[3] & INTERRUPT_ON_COMPLETION, 0);
+        let last = Trb::bulk(0x2000, 13, 0, true);
+        assert!(!last.chained());
+        assert_eq!(last.0[3] & INTERRUPT_ON_COMPLETION, INTERRUPT_ON_COMPLETION);
+        assert_eq!(last.0[2], 13);
+        // Lengths and sizes past their fields are cut to them.
+        assert_eq!(Trb::bulk(0, 0x3_FFFF, 40, true).0[2], 0x1_FFFF | (8 << 17));
+        let link = Trb::link(0x3000).with_chain();
+        assert!(link.chained() && link.kind() == LINK);
+        assert_eq!(link.0[3] & TOGGLE_CYCLE, TOGGLE_CYCLE);
+    }
+
+    #[test]
+    fn stop_endpoint_names_its_slot_and_endpoint() {
+        let stop = Trb::stop_endpoint(5, 3);
+        assert_eq!(stop.kind(), STOP_ENDPOINT);
+        assert_eq!((stop.0[3] >> 24, (stop.0[3] >> 16) & 0x1F), (5, 3));
+    }
+
+    #[test]
     fn commands_carry_their_slot_and_input_context() {
         let address = Trb::address_device(0xABC0, 3);
         assert_eq!(address.kind(), ADDRESS_DEVICE);

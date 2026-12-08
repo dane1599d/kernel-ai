@@ -194,7 +194,10 @@ fn a_nak_for_good_times_out_and_the_td_is_stepped_over() {
         read(&mut t, &mut controller.stick(id), &disk, 0, 8),
         Err(Fail::Usb(Error::Timeout))
     );
-    assert_eq!(count(&fake, trb::STOP_ENDPOINT), stops + 1);
+    // The TD stopped, then each pipe stopped and renewed by the recovery.
+    assert_eq!(count(&fake, trb::STOP_ENDPOINT), stops + 3);
+    // The Stopped event the stop raised is not kept for the next poll.
+    assert_eq!(controller.poll(|_| {}), 0);
     // The reset ended the NAKs.
     reads_again(&fake, &mut controller, id, &mut t, &disk);
 }
@@ -233,4 +236,95 @@ fn a_stick_plugged_in_after_one_left_is_not_reached_by_the_old_handle() {
     assert_eq!(controller.stick(old).send(&[0; 31]), Err(Error::Detached));
     let mut t = transport();
     assert!(bulk_glue::open(&mut t, &mut controller.stick(new)).is_ok());
+}
+
+#[test]
+fn a_set_tr_dequeue_that_fails_in_recovery_is_got_past_and_reads_go_on() {
+    let (fake, mut controller, id, mut t, disk) = opened();
+    fake.stick(1, |stick| {
+        stick.script(Phase::Data, Fault::Stall { after: 512 })
+    });
+    fake.fail_next(trb::SET_DEQUEUE, 5);
+    assert_eq!(
+        read(&mut t, &mut controller.stick(id), &disk, 0, 8),
+        Err(Fail::Scsi(kaiscsi::Error::ShortTransfer))
+    );
+    // Reset Endpoint went, Set TR Dequeue failed, so the pipe was stopped
+    // and its context renewed.
+    assert!(count(&fake, trb::CONFIGURE_ENDPOINT) >= 2);
+    reads_again(&fake, &mut controller, id, &mut t, &disk);
+}
+
+#[test]
+fn a_recovery_that_fails_keeps_the_stall_s_code_and_is_owed() {
+    let (fake, mut controller, id, mut t, disk) = opened();
+    fake.stick(1, |stick| {
+        stick.script(Phase::Data, Fault::Stall { after: 0 })
+    });
+    fake.fail_next(trb::RESET_ENDPOINT, 5);
+    // The stall's code, not the failed command's; the glue's reset recovery
+    // then resets the pipe, which is still halted.
+    assert_eq!(
+        read(&mut t, &mut controller.stick(id), &disk, 0, 8),
+        Err(Fail::Usb(Error::Completion(trb::STALL)))
+    );
+    assert_ne!(
+        fake.bulk_state(1, context::dci(BULK_IN)),
+        Some(State::Halted)
+    );
+    reads_again(&fake, &mut controller, id, &mut t, &disk);
+}
+
+#[test]
+fn a_pipe_takes_the_next_transfer_right_after_a_timeout_or_a_bad_event() {
+    let (fake, mut controller, id) = start(Device::stick(speed::HIGH, 64));
+    controller.set_bulk_timeout(20_000_000);
+    let mut link = controller.stick(id);
+    // A READ's CBW, by hand, then its data NAKed once: the receive times out.
+    let mut t = transport();
+    let read8 = kaiscsi::cdb::read(0, 8);
+    let cbw = t
+        .begin(0, &read8, kaiscsi::bot::Direction::In, 4096)
+        .unwrap();
+    assert_eq!(link.send(&cbw).map(|m| m.bytes), Ok(31));
+    fake.stick(1, |stick| stick.script(Phase::Data, Fault::NakOnce));
+    let mut data = [0u8; 4096];
+    assert_eq!(link.receive(&mut data), Err(Error::Timeout));
+    // With no recovery at all, the next receive gets the data, then the CSW.
+    let moved = link.receive(&mut data).unwrap();
+    assert_eq!((moved.bytes, moved.stalled), (4096, false));
+    assert!(data[..] == disk_bytes(&fake, 0, 8)[..]);
+    let mut csw = [0u8; 13];
+    assert_eq!(link.receive(&mut csw).map(|m| m.bytes), Ok(13));
+    assert!(t.complete(4096, &csw).is_ok());
+    // A bad event, and the same.
+    let cbw = t
+        .begin(0, &read8, kaiscsi::bot::Direction::In, 4096)
+        .unwrap();
+    assert_eq!(link.send(&cbw).map(|m| m.bytes), Ok(31));
+    fake.stick(1, |stick| stick.script(Phase::Data, Fault::Stray));
+    assert_eq!(link.receive(&mut data), Err(Error::BadEvent));
+    let moved = link.receive(&mut csw).unwrap();
+    assert_eq!(
+        (moved.bytes, moved.stalled),
+        (13, false),
+        "the CSW comes next"
+    );
+}
+
+#[test]
+fn an_out_stall_mid_write_goes_on_to_the_csw() {
+    let (fake, mut controller, id, mut t, disk) = opened();
+    fake.stick(1, |stick| {
+        stick.script(Phase::Data, Fault::Stall { after: 4096 })
+    });
+    let data = std::vec![0x5A; 8 * 512];
+    assert_eq!(
+        bulk_glue::write(&mut t, &mut controller.stick(id), &disk, 0, &data),
+        Err(Fail::Failed)
+    );
+    assert!(t.is_idle(), "the CSW came, and it said failed");
+    assert!(fake.stick(1, |stick| stick.clears.contains(&super::fake::BULK_OUT)));
+    bulk_glue::write(&mut t, &mut controller.stick(id), &disk, 0, &data).expect("writes again");
+    assert_eq!(disk_bytes(&fake, 0, 8), data);
 }

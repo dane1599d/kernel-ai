@@ -99,6 +99,10 @@ struct Xhc {
     tds: Vec<Vec<(u64, u32)>>,
     /// Bulk TDs that went on past a ring's Link TRB.
     across_links: u32,
+    /// What a real controller would take amiss in the TRBs it was given.
+    violations: Vec<&'static str>,
+    /// The next command of this TRB type fails with this code.
+    fail: Option<(u8, u8)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -144,6 +148,8 @@ impl Fake {
                 commands: Vec::new(),
                 tds: Vec::new(),
                 across_links: 0,
+                violations: Vec::new(),
+                fail: None,
             })),
             clock: Rc::new(Cell::new(0)),
         }
@@ -196,6 +202,16 @@ impl Fake {
     /// Each bulk TD run so far: its TRBs' buffers and lengths.
     pub fn tds(&self) -> Vec<Vec<(u64, u32)>> {
         self.state.borrow().tds.clone()
+    }
+
+    /// What a real controller would take amiss in the TRBs it was given.
+    pub fn violations(&self) -> Vec<&'static str> {
+        self.state.borrow().violations.clone()
+    }
+
+    /// Fails the next command of TRB type `kind` with completion `code`.
+    pub fn fail_next(&self, kind: u8, code: u8) {
+        self.state.borrow_mut().fail = Some((kind, code));
     }
 
     /// Bulk TDs that went on past a ring's Link TRB.
@@ -377,6 +393,10 @@ impl Xhc {
             self.crcr += 16;
             self.commands.push(command.kind());
             let slot = (command.0[3] >> 24) as u8;
+            if let Some((_, code)) = self.fail.take_if(|(kind, _)| *kind == command.kind()) {
+                self.complete(at, code, slot);
+                continue;
+            }
             if let Some(code) = self.bulk_command(&command) {
                 self.complete(at, code, slot);
                 continue;
@@ -530,6 +550,8 @@ impl Xhc {
                         .device_at(record.root_port, record.route)
                         .is_some_and(|device| device.hangs(setup));
                     if hangs {
+                        // Stuck at the status stage, which stays queued.
+                        self.slots[index].ep0 = at;
                         return;
                     }
                     let answer = self

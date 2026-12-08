@@ -6,12 +6,18 @@
 //! and kept: a transfer longer than it is cut into TDs, and each TD into
 //! Normal TRBs that never cross 64 KiB.
 //!
-//! A stall halts the endpoint on the host: it is reset, pointed past the TD,
-//! and the device told to clear its halt (CLEAR_FEATURE(ENDPOINT_HALT)), the
-//! same three steps `poll`'s `clear_halt` takes for an interrupt endpoint,
-//! but waited for here. Babble and transaction errors halt it the same way
-//! and are recovered the same way, then named. A transfer that does not end
-//! within the bulk timeout is stopped and stepped over. An event that names a
+//! A stall halts the endpoint on the host. Recovery goes by the state the
+//! endpoint is really in: a halted one is reset (Reset Endpoint) and pointed
+//! past the TD (Set TR Dequeue), as `poll`'s `clear_halt` does for an
+//! interrupt endpoint; one that is not halted (Reset Endpoint answers Context
+//! State Error), or one a Set TR Dequeue failed for, is stopped and its
+//! context dropped and added again. Then the device is told to clear its halt
+//! (CLEAR_FEATURE(ENDPOINT_HALT)). Each step is waited for, and a recovery
+//! that fails is owed: the pipe's next transfer runs it first. Babble and
+//! transaction errors halt it the same way and are recovered the same way,
+//! then named, with their own code even when the recovery fails. A TD that
+//! does not end within the bulk timeout is stopped and stepped over; so is an
+//! EP0 request (a class request, CLEAR_FEATURE) that does not finish. An event that names a
 //! TRB the TD does not have, or a length past what a TRB asked, ends the
 //! transfer the same way. Nothing a device or the controller does here
 //! panics or waits for ever.
@@ -40,7 +46,9 @@ pub(super) const BULK_TIMEOUT_NS: u64 = 10_000_000_000;
 
 /// A bound stick, as the driver names it to its host. It stays valid until
 /// the stick is detached; a handle to a stick that is gone, or to a slot a
-/// later stick took, gets [`Error::Detached`].
+/// later stick took, gets [`Error::Detached`]. The serial that tells them
+/// apart counts this controller's sticks: an id names a stick of the
+/// controller that gave it, and means nothing to another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StorageId {
     at: u8,
@@ -55,8 +63,9 @@ struct BulkPipe {
     ring_mem: Dma,
     max_packet: u16,
     burst: u8,
-    /// Halted on the host and not reset yet.
-    halted: bool,
+    /// A recovery or an abandon failed: the pipe is reset
+    /// ([`Controller::reset_pipe`]) before its next transfer.
+    needs_reset: bool,
     /// The last TRB of the TD before, which ended short: a controller may
     /// still report that TRB's interrupt-on-completion, which is let pass
     /// until the next TD's own event comes or the ring reuses the TRB.
@@ -106,7 +115,9 @@ impl Td {
 impl<H: Hal> Controller<H> {
     /// Gives device `index`'s Bulk-Only interface its bulk endpoints, at
     /// `speed` and `path`. None when its endpoints cannot be used at that
-    /// speed (a low-speed device has no bulk).
+    /// speed (a low-speed device has no bulk), and for a stick behind a hub:
+    /// a transfer watches its root port for the unplug, and behind a hub that
+    /// port stays connected, so such a stick is not bound yet.
     pub(super) fn bind_storage(
         &mut self,
         index: usize,
@@ -114,6 +125,9 @@ impl<H: Hal> Controller<H> {
         path: &Path,
         found: &Interface,
     ) -> Result<Option<StorageId>, Error> {
+        if path.route != 0 {
+            return Ok(None);
+        }
         let (Some(in_packet), Some(out_packet)) = (
             storage::packet_size(speed, found.bulk_in.max_packet),
             storage::packet_size(speed, found.bulk_out.max_packet),
@@ -143,7 +157,7 @@ impl<H: Hal> Controller<H> {
             ring_mem: mem,
             max_packet: packet,
             burst: if super_speed { endpoint.burst } else { 0 },
-            halted: false,
+            needs_reset: false,
             stale: None,
         };
         let pipes = [
@@ -324,11 +338,11 @@ impl<H: Hal> Controller<H> {
     /// `at`'s `pipe`, rings it and waits for it.
     fn transfer(&mut self, at: usize, pipe: Pipe, len: usize) -> Result<Moved, Error> {
         let phys = self.bounce()?;
-        let halted = self.sticks[at]
+        let owed = self.sticks[at]
             .as_ref()
-            .is_some_and(|b| b.pipes[side(pipe)].halted);
-        if halted {
-            // A recovery that failed before: it is tried again first.
+            .is_some_and(|b| b.pipes[side(pipe)].needs_reset);
+        if owed {
+            // A recovery or an abandon that failed before: tried again first.
             self.recover_bulk(at, pipe)?;
         }
         let bound = self.sticks[at].as_mut().ok_or(Error::Detached)?;
@@ -365,9 +379,11 @@ impl<H: Hal> Controller<H> {
             });
         }
         let dci = bulk.dci;
+        // One deadline for the TD, however many events come before it ends.
+        let deadline = self.hal.now_ns().saturating_add(self.bulk_timeout_ns);
         self.ring_doorbell(slot, dci);
         loop {
-            let (trb, residue, code) = match self.wait_bulk(slot, dci, root_port) {
+            let (trb, residue, code) = match self.wait_bulk(slot, dci, root_port, deadline) {
                 Ok(waited) => waited,
                 Err(Error::Detached) => {
                     self.gone(at);
@@ -399,7 +415,9 @@ impl<H: Hal> Controller<H> {
             let bytes = td.before(index) + (asked - residue) as usize;
             let last = index + 1 == td.count;
             match code {
-                trb::SUCCESS if !last => continue,
+                // Success on a TRB inside the TD ends it there too: the
+                // controller moved on, and the last TRB's event, if it
+                // comes, is let pass.
                 trb::SUCCESS | trb::SHORT_PACKET => {
                     bulk.stale = (!last).then_some(td.trbs[td.count - 1].0);
                     return Ok(Moved {
@@ -407,16 +425,21 @@ impl<H: Hal> Controller<H> {
                         stalled: false,
                     });
                 }
+                // A stall is the device's word, once its halt is cleared; a
+                // recovery that fails leaves the stall's code, and the pipe
+                // owing a reset.
                 trb::STALL => {
-                    self.recover_bulk(at, pipe)?;
-                    return Ok(Moved {
-                        bytes,
-                        stalled: true,
-                    });
+                    return match self.recover_bulk(at, pipe) {
+                        Ok(()) => Ok(Moved {
+                            bytes,
+                            stalled: true,
+                        }),
+                        Err(_) => Err(Error::Completion(trb::STALL)),
+                    };
                 }
                 code => {
                     self.errors += 1;
-                    self.recover_bulk(at, pipe)?;
+                    let _ = self.recover_bulk(at, pipe);
                     return Err(Error::Completion(code));
                 }
             }
@@ -442,8 +465,13 @@ impl<H: Hal> Controller<H> {
     /// for the next poll. A change on `root_port` that leaves it with
     /// nothing connected ends the wait with [`Error::Detached`].
     /// Returns the event's TRB, residue and completion code.
-    fn wait_bulk(&mut self, slot: u8, dci: u8, root_port: u8) -> Result<(u64, u32, u8), Error> {
-        let start = self.hal.now_ns();
+    fn wait_bulk(
+        &mut self,
+        slot: u8,
+        dci: u8,
+        root_port: u8,
+        deadline: u64,
+    ) -> Result<(u64, u32, u8), Error> {
         loop {
             if let Some(event) = self.next_event() {
                 self.update_dequeue();
@@ -470,22 +498,32 @@ impl<H: Hal> Controller<H> {
             {
                 return Err(Error::Halted);
             }
-            if self.hal.now_ns().wrapping_sub(start) > self.bulk_timeout_ns {
+            if self.hal.now_ns() > deadline {
                 return Err(Error::Timeout);
             }
             core::hint::spin_loop();
         }
     }
 
+    /// Runs `command`: true when it completed, false on a Context State
+    /// Error (the endpoint was not in a state the command takes), any other
+    /// failure as itself.
+    fn state_command(&mut self, command: Trb) -> Result<bool, Error> {
+        match self.command(command) {
+            Ok(_) => Ok(true),
+            Err(Error::Completion(trb::CONTEXT_STATE_ERROR)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Gives up on what is queued on `slot`'s endpoint `dci`: stops it (or
-    /// resets it, if it halted meanwhile) and points it past the TD. A
-    /// failed command leaves it marked halted, for the next recovery.
+    /// resets it, if it halted meanwhile) and points it past the TD. False
+    /// when a command failed.
     fn abandon_endpoint(&mut self, slot: u8, dci: u8, dequeue: (u64, bool)) -> bool {
-        let stopped = match self.command(Trb::stop_endpoint(slot, dci)) {
-            Err(Error::Completion(trb::CONTEXT_STATE_ERROR)) => {
-                self.command(Trb::reset_endpoint(slot, dci))
-            }
-            other => other,
+        let stopped = match self.state_command(Trb::stop_endpoint(slot, dci)) {
+            Ok(false) => self.command(Trb::reset_endpoint(slot, dci)).map(drop_slot),
+            Ok(true) => Ok(()),
+            Err(error) => Err(error),
         };
         let moved =
             stopped.and_then(|_| self.command(Trb::set_dequeue(slot, dci, dequeue.0, dequeue.1)));
@@ -495,6 +533,8 @@ impl<H: Hal> Controller<H> {
         moved.is_ok()
     }
 
+    /// Gives up on stick `at`'s TD on `pipe`. If that fails, the pipe owes a
+    /// reset, which its next transfer runs first.
     fn abandon(&mut self, at: usize, pipe: Pipe) {
         let Some(bound) = self.sticks[at].as_mut() else {
             return;
@@ -505,65 +545,107 @@ impl<H: Hal> Controller<H> {
         bulk.stale = None;
         let done = self.abandon_endpoint(slot, dci, dequeue);
         if let Some(bound) = self.sticks[at].as_mut() {
-            bound.pipes[side(pipe)].halted = !done;
+            bound.pipes[side(pipe)].needs_reset |= !done;
         }
     }
 
-    /// A pipe that halted on the host: Reset Endpoint, Set TR Dequeue past
-    /// the TD, then CLEAR_FEATURE(ENDPOINT_HALT) on the device.
-    fn recover_bulk(&mut self, at: usize, pipe: Pipe) -> Result<(), Error> {
+    /// Gets stick `at`'s `pipe` going again on the host, from whatever state
+    /// it is in, with its next TRB at the ring's enqueue and its data toggle
+    /// at DATA0. Halted: Reset Endpoint, then Set TR Dequeue. Not halted
+    /// (Reset Endpoint answers Context State Error), or a Set TR Dequeue that
+    /// failed: Stop Endpoint (a Context State Error there says it is stopped
+    /// already), then its context dropped and added again. Owed until it
+    /// works.
+    fn reset_pipe(&mut self, at: usize, pipe: Pipe) -> Result<(), Error> {
         let bound = self.sticks[at].as_mut().ok_or(Error::Detached)?;
-        let (slot, device) = (bound.slot, bound.device);
+        let slot = bound.slot;
         let bulk = &mut bound.pipes[side(pipe)];
-        bulk.halted = true;
+        bulk.needs_reset = true;
         bulk.stale = None;
-        let (dci, address, dequeue) = (bulk.dci, bulk.address, bulk.ring.dequeue());
-        self.reset_and_skip(slot, dci, dequeue)?;
-        if let Some(bound) = self.sticks[at].as_mut() {
-            bound.pipes[side(pipe)].halted = false;
+        let (dci, dequeue) = (bulk.dci, bulk.ring.dequeue());
+        let mut done = false;
+        if self.state_command(Trb::reset_endpoint(slot, dci))? {
+            done = self
+                .command(Trb::set_dequeue(slot, dci, dequeue.0, dequeue.1))
+                .is_ok();
         }
-        self.control(device, descriptor::clear_endpoint_halt(address))
-            .map(drop_bytes)
+        if !done {
+            self.state_command(Trb::stop_endpoint(slot, dci))?;
+            self.renew_pipe(at, pipe)?;
+        }
+        if let Some(bound) = self.sticks[at].as_mut() {
+            bound.pipes[side(pipe)].needs_reset = false;
+        }
+        Ok(())
     }
 
-    /// Clears `pipe`'s halt for a protocol's reset recovery: on the host by
-    /// Reset Endpoint if it is halted, or else by dropping and adding its
-    /// context, which starts its data toggle over as the device's will; then
-    /// on the device.
-    fn clear_pipe(&mut self, id: StorageId, pipe: Pipe) -> Result<(), Error> {
-        let at = self.bound(id)?;
+    /// Drops stick `at`'s `pipe`'s endpoint context and adds it again, its
+    /// ring as it stands: a fresh context, its toggle at DATA0.
+    fn renew_pipe(&mut self, at: usize, pipe: Pipe) -> Result<(), Error> {
         let bound = self.sticks[at].as_ref().ok_or(Error::Detached)?;
-        if bound.pipes[side(pipe)].halted {
-            return self.recover_bulk(at, pipe);
-        }
         let (index, dci) = (bound.device, bound.pipes[side(pipe)].dci);
-        let address = bound.pipes[side(pipe)].address;
         let device = self.devices[index].as_ref().ok_or(Error::Detached)?;
         let (speed, path) = (device.speed, path_of(device));
-        // The context is taken out of the bound stick for the command and
-        // put back after it, whatever came of it.
-        let mut bound = self.sticks[at].take().ok_or(Error::Detached)?;
-        bound.pipes[side(pipe)].stale = None;
+        // The pipes are taken out of the bound stick for the command and put
+        // back after it, whatever came of it.
+        let bound = self.sticks[at].take().ok_or(Error::Detached)?;
         let done = self.configure_pipes(index, &path, speed, &bound.pipes, 1 << dci, 1 << dci);
         self.sticks[at] = Some(bound);
-        done?;
-        self.control(index, descriptor::clear_endpoint_halt(address))
+        done
+    }
+
+    /// A request on stick `at`'s device's EP0; one that does not finish in
+    /// time is stopped and stepped over, so EP0 takes the next.
+    fn ep0_request(&mut self, at: usize, setup: [u8; 8]) -> Result<usize, Error> {
+        let bound = self.sticks[at].as_ref().ok_or(Error::Detached)?;
+        let (index, slot) = (bound.device, bound.slot);
+        let result = self.control(index, setup);
+        if result == Err(Error::Timeout) {
+            let dequeue = self.devices[index]
+                .as_ref()
+                .ok_or(Error::Detached)?
+                .ep0
+                .dequeue();
+            self.abandon_endpoint(slot, 1, dequeue);
+        }
+        result
+    }
+
+    /// The host side ([`Self::reset_pipe`]), then the device's:
+    /// CLEAR_FEATURE(ENDPOINT_HALT), which ends a stall and puts its toggle
+    /// at DATA0 too.
+    fn recover_bulk(&mut self, at: usize, pipe: Pipe) -> Result<(), Error> {
+        self.reset_pipe(at, pipe)?;
+        let bound = self.sticks[at].as_ref().ok_or(Error::Detached)?;
+        let address = bound.pipes[side(pipe)].address;
+        self.ep0_request(at, descriptor::clear_endpoint_halt(address))
             .map(drop_bytes)
+    }
+
+    /// Clears `pipe`'s halt for a protocol's reset recovery, on the host and
+    /// on the device ([`Self::recover_bulk`]).
+    fn clear_pipe(&mut self, id: StorageId, pipe: Pipe) -> Result<(), Error> {
+        let at = self.bound(id)?;
+        self.recover_bulk(at, pipe)
     }
 
     /// A class request to stick `id`'s interface on its control endpoint. A
     /// stall comes back as one, the endpoint already reset; a request that
-    /// does not finish in time is stopped and stepped over.
+    /// does not finish in time is stopped and stepped over. An OUT request
+    /// with data is refused: nothing here sends the caller's bytes.
     fn class(&mut self, id: StorageId, setup: [u8; 8], data: &mut [u8]) -> Result<Moved, Error> {
         let at = self.bound(id)?;
         let bound = self.sticks[at].as_ref().ok_or(Error::Detached)?;
         let class_to_interface = setup[0] & 0x7F == 0x21;
-        if !class_to_interface || u16::from_le_bytes([setup[4], setup[5]]) != bound.interface.into()
+        let out_data = !descriptor::reads(&setup) && descriptor::length(&setup) > 0;
+        if !class_to_interface
+            || out_data
+            || u16::from_le_bytes([setup[4], setup[5]]) != bound.interface.into()
         {
             return Err(Error::Unsupported);
         }
-        let (index, slot) = (bound.device, bound.slot);
-        match self.control(index, setup) {
+        let index = bound.device;
+        match self.ep0_request(at, setup) {
             Ok(moved) => {
                 let moved = moved.min(data.len());
                 if let Some(device) = self.devices[index].as_ref() {
@@ -578,17 +660,17 @@ impl<H: Hal> Controller<H> {
                 bytes: 0,
                 stalled: true,
             }),
-            Err(Error::Timeout) => {
-                let dequeue = self.devices[index]
-                    .as_ref()
-                    .ok_or(Error::Detached)?
-                    .ep0
-                    .dequeue();
-                self.abandon_endpoint(slot, 1, dequeue);
-                Err(Error::Timeout)
-            }
             Err(error) => Err(error),
         }
+    }
+
+    /// Whether `slot`'s endpoint `dci` is a bound stick's pipe: its events
+    /// are its transfer's, and one no transfer waits for is not kept.
+    pub(super) fn is_stick_pipe(&self, slot: u8, dci: u8) -> bool {
+        self.sticks
+            .iter()
+            .flatten()
+            .any(|b| b.slot == slot && b.pipes.iter().any(|p| p.dci == dci))
     }
 }
 

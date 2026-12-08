@@ -27,6 +27,9 @@ pub struct Device {
     pub super_speed: bool,
     /// Resets of its port never finish.
     pub stuck: bool,
+    /// A stick's bulk endpoints describe this max packet size, not the
+    /// speed's.
+    pub stick_packet: Option<u16>,
     /// Its configuration repeats its HID interface twice more, at the same
     /// interrupt IN (0x81) and at 0x80, as a broken device's might.
     pub doubled: bool,
@@ -47,6 +50,7 @@ impl Device {
             speed,
             super_speed: false,
             stuck: false,
+            stick_packet: None,
             doubled: false,
             present: true,
             powered: false,
@@ -116,11 +120,11 @@ impl Device {
     /// endpoints at the speed's packet size, each with a companion giving a
     /// burst at SuperSpeed.
     fn stick_configuration(&self) -> Vec<u8> {
-        let packet: u16 = match self.speed {
+        let packet: u16 = self.stick_packet.unwrap_or(match self.speed {
             speed::FULL | speed::LOW => 64,
             speed::HIGH => 512,
             _ => 1024,
-        };
+        });
         let [p0, p1] = packet.to_le_bytes();
         let mut bytes = vec![9, 2, 0, 0, 1, 1, 0, 0x80, 50];
         bytes.extend([9, 4, 0, 0, 2, 8, 6, 0x50, 0]);
@@ -195,7 +199,13 @@ impl Device {
                 self.stick_mut()?.reset();
                 Vec::new()
             }
-            (0xA1, 0xFE) if index == 0 => vec![self.stick_mut()?.max_lun],
+            (0xA1, 0xFE) if index == 0 => {
+                let stick = self.stick_mut()?;
+                if stick.max_lun_stalls {
+                    return None;
+                }
+                vec![stick.max_lun]
+            }
             (0x02, 1) if value == 0 => {
                 self.stick_mut()?.clear_halt(index as u8);
                 Vec::new()

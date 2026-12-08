@@ -24,6 +24,8 @@ pub const CEILING: u32 = 1 << 20;
 pub enum Fail {
     Scsi(kaiscsi::Error),
     Usb(Usb),
+    /// A READ or WRITE whose CSW said it failed.
+    Failed,
 }
 
 /// One command; `data` is what goes out, or room for what comes in.
@@ -181,6 +183,9 @@ pub fn read(
         let at = chunk.offset as usize;
         let room = &mut out[at..at + chunk.bytes as usize];
         let done = exec(t, link, &chunk.cdb(), Direction::In, room)?;
+        if done.status != CswStatus::Passed {
+            return Err(Fail::Failed);
+        }
         done.require(chunk.bytes).map_err(Fail::Scsi)?;
     }
     Ok(out)
@@ -199,6 +204,9 @@ pub fn write(
         let at = chunk.offset as usize;
         let mut out = data[at..at + chunk.bytes as usize].to_vec();
         let done = exec(t, link, &chunk.cdb(), Direction::Out, &mut out)?;
+        if done.status != CswStatus::Passed {
+            return Err(Fail::Failed);
+        }
         done.require(chunk.bytes).map_err(Fail::Scsi)?;
     }
     Ok(())
