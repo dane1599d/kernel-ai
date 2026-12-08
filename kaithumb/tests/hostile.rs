@@ -160,6 +160,8 @@ fn raised_limits_cannot_wrap_the_buffer_check() {
         max_side: u32::MAX,
         max_pixels: u64::MAX,
         max_output: u64::MAX,
+        max_screens: usize::MAX,
+        max_wallpaper: u64::MAX,
     };
     for (w, h) in [(1u32 << 31, 1u32 << 31), (u32::MAX, u32::MAX), (1 << 31, 2)] {
         let s = Source {

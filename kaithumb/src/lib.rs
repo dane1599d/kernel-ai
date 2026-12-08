@@ -22,6 +22,10 @@
 //! picture is averaged along its long side. Work is bounded by the input's pixels, and
 //! memory by a few rows plus the output.
 //!
+//! [`wallpaper::wallpaper`] lays a picture on one or more screens (fill, fit,
+//! stretch, centre, tile, or one picture spanning them) at each screen's own
+//! physical size, by the same pipeline.
+//!
 //! Hostile input is refused by name, never a panic or an overflow: a side of 0
 //! or past [`Limits::max_side`], pixels past [`Limits::max_pixels`], a buffer
 //! that is not `width * height * 4` bytes, a box with a side of 0, and output
@@ -34,6 +38,7 @@ extern crate alloc;
 
 mod scale;
 mod tables;
+pub mod wallpaper;
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -50,6 +55,10 @@ pub struct Limits {
     pub max_pixels: u64,
     /// Pixels of output.
     pub max_output: u64,
+    /// Screens one wallpaper call may fill.
+    pub max_screens: usize,
+    /// Pixels of output over all the screens of one wallpaper call.
+    pub max_wallpaper: u64,
 }
 
 impl Default for Limits {
@@ -58,6 +67,9 @@ impl Default for Limits {
             max_side: 16_384,
             max_pixels: 1 << 27,
             max_output: 1 << 24,
+            max_screens: 8,
+            // Two 8K screens, or four 4K and a half.
+            max_wallpaper: 1 << 26,
         }
     }
 }
@@ -79,6 +91,13 @@ pub enum Error {
     Buffer,
     /// A side of the box is 0.
     Box,
+    /// A screen whose size is not positive, whose position or size is past
+    /// 2^20 logical px, or whose scale is 0 or past 10.0.
+    Screen,
+    /// No screens, or more than [`Limits::max_screens`].
+    Screens,
+    /// Two screens that overlap.
+    Overlap,
     /// Past a ceiling in [`Limits`].
     TooBig(Ceiling),
 }
@@ -89,6 +108,9 @@ impl fmt::Display for Error {
             Error::Dimensions => f.write_str("a side of the picture is 0"),
             Error::Buffer => f.write_str("the buffer is not width * height * 4 bytes"),
             Error::Box => f.write_str("a side of the box is 0"),
+            Error::Screen => f.write_str("a screen's size, place or scale is not valid"),
+            Error::Screens => f.write_str("no screens, or too many"),
+            Error::Overlap => f.write_str("two screens overlap"),
             Error::TooBig(c) => write!(f, "past the {c:?} ceiling"),
         }
     }
@@ -150,6 +172,40 @@ pub fn thumbnail(
     box_size: (u32, u32),
     limits: &Limits,
 ) -> Result<Thumb, Error> {
+    let (turn, (ow, oh)) = prepare(source, orientation, limits)?;
+    let (w, h) = (source.width, source.height);
+    let (tw, th) = fit(ow, oh, box_size.0, box_size.1)?;
+    if u64::from(tw) * u64::from(th) > limits.max_output {
+        return Err(Error::TooBig(Ceiling::Output));
+    }
+    // Nothing to turn, convert or reduce: the pixels as they are, whatever
+    // their alpha (premultiplied 16-bit light cannot hold every dark code at
+    // an alpha of 1 to 12).
+    if (tw, th) == (w, h) && to_srgb.is_none() && turn.rotate == 0 && !turn.flip {
+        return Ok(Thumb {
+            width: w,
+            height: h,
+            rgba: source.rgba.to_vec(),
+        });
+    }
+    let mut rgba = Vec::with_capacity(tw as usize * th as usize * 4);
+    let win = (scale::Axis::whole(ow), scale::Axis::whole(oh));
+    scale::run(source, turn, to_srgb, (ow, oh), win, (tw, th), |_, row| {
+        rgba.extend_from_slice(row);
+    });
+    Ok(Thumb {
+        width: tw,
+        height: th,
+        rgba,
+    })
+}
+
+/// Checks `source` against `limits` and gives its turn and its upright size.
+pub(crate) fn prepare(
+    source: &Source<'_>,
+    orientation: Option<Orientation>,
+    limits: &Limits,
+) -> Result<(kaiexif::Transform, (u32, u32)), Error> {
     let (w, h) = (source.width, source.height);
     if w == 0 || h == 0 {
         return Err(Error::Dimensions);
@@ -171,28 +227,9 @@ pub fn thumbnail(
         },
         Orientation::transform,
     );
-    let (ow, oh) = match turn.swaps_axes() {
+    let upright = match turn.swaps_axes() {
         true => (h, w),
         false => (w, h),
     };
-    let (tw, th) = fit(ow, oh, box_size.0, box_size.1)?;
-    if u64::from(tw) * u64::from(th) > limits.max_output {
-        return Err(Error::TooBig(Ceiling::Output));
-    }
-    // Nothing to turn, convert or reduce: the pixels as they are, whatever
-    // their alpha (premultiplied 16-bit light cannot hold every dark code at
-    // an alpha of 1 to 12).
-    if (tw, th) == (w, h) && to_srgb.is_none() && turn.rotate == 0 && !turn.flip {
-        return Ok(Thumb {
-            width: w,
-            height: h,
-            rgba: source.rgba.to_vec(),
-        });
-    }
-    let rgba = scale::run(source, turn, to_srgb, (ow, oh), (tw, th));
-    Ok(Thumb {
-        width: tw,
-        height: th,
-        rgba,
-    })
+    Ok((turn, upright))
 }

@@ -342,6 +342,10 @@ opt-level = 2
 [profile.dev.package.kaiicc]
 opt-level = 2
 
+# The wallpaper tests fill 8K screens, a few hundred ns a pixel unoptimised.
+[profile.dev.package.kaithumb]
+opt-level = 2
+
 # The TUF client: `pkg` and `updated` check a repository's metadata at boot, a
 # 1,000-target role of 400 KiB among it (spike S11-1's bench, `test=tuf-bench`).
 [profile.dev.package.kaituf]

@@ -12,8 +12,9 @@ publish = false
 # and reduced to fit a box with the aspect kept: a box filter, then a final
 # bilinear step, both in linear light with premultiplied alpha, so a
 # half-transparent edge keeps no dark fringe. It never enlarges. Under
-# ceilings on side, pixels in and pixels out; every refusal is named. no_std
-# with alloc; host-tested.
+# ceilings on side, pixels in and pixels out; every refusal is named. Also
+# wallpaper fit modes (fill, fit, stretch, centre, tile, span) onto several
+# screens, in `wallpaper`. no_std with alloc; host-tested.
 [lib]
 doctest = false
 
