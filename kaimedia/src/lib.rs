@@ -22,11 +22,15 @@
 //! background, previous), and carries its delay. The saved "previous" canvas
 //! and the working canvas count toward [`Limits::max_bytes`] like any buffer.
 //!
+//! [`encode::encode_png`] goes the other way for screenshots and saved pictures:
+//! RGBA8 or RGB8 to a deterministic PNG with an sRGB chunk and nothing else.
+//!
 //! Not yet: colour profiles (ICC, gAMA) are ignored, so pixels are as stored,
 //! and only an APNG's loop count is read (see [`Image::loops`]). Nothing in the
 //! OS uses this crate yet.
 
 mod apng;
+pub mod encode;
 mod gif;
 mod jpeg;
 mod png;
