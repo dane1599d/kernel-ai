@@ -9,8 +9,9 @@ publish = false
 # M-1 Photos): the v2 and v4 header and tag table, the colorant, white point,
 # adaptation and tone-curve tags (curv and para, types 0 to 4), and a
 # matrix-and-curve transform from an RGB or gray profile to sRGB, applied to an
-# RGBA8 buffer with 8-bit input lookups and fixed-point arithmetic. LUT
-# profiles and CMYK are refused by name. Under ceilings on input, tags and
+# RGBA8 buffer with 8-bit input lookups and fixed-point arithmetic. Lookup-table
+# profiles (lut8, lut16, v4 mAB, to the PCS) are read too; CMYK is refused by
+# name. Under ceilings on input, tags and
 # curve entries. no_std with alloc; no dependencies; host-tested.
 [lib]
 doctest = false

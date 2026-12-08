@@ -1,15 +1,17 @@
 //! The matrix-and-curve transform to sRGB.
 
+use crate::lut::{self, Lut};
 use crate::mathf::{abs, pow};
 use crate::profile::{Class, Profile, Space};
 use crate::{Error, MatrixFault, Unsupported};
+use alloc::boxed::Box;
 use core::fmt;
 
 type M3 = [[f64; 3]; 3];
 
 /// sRGB's colorants adapted to D50 (Bradford), one per column, as the ICC's
 /// own sRGB profiles have them.
-const SRGB_D50: M3 = [
+pub(crate) const SRGB_D50: M3 = [
     [0.4360747, 0.3850649, 0.1430804],
     [0.2225045, 0.7168786, 0.0606169],
     [0.0139322, 0.0971045, 0.7141733],
@@ -30,7 +32,7 @@ fn det(m: &M3) -> f64 {
 }
 
 /// The inverse, or none when the determinant is too small to trust.
-fn inverse(m: &M3) -> Option<M3> {
+pub(crate) fn inverse(m: &M3) -> Option<M3> {
     let d = det(m);
     if abs(d) < MIN_DET {
         return None;
@@ -81,6 +83,8 @@ pub struct Transform {
     m: [[i32; 3]; 3],
     /// Linear light (4096 steps and one) to the sRGB encoding, 16 bits.
     enc: [u16; 4097],
+    /// A lookup-table profile's pipeline, which then replaces `lut` and `m`.
+    pcs: Option<Box<Lut>>,
 }
 
 impl fmt::Debug for Transform {
@@ -115,6 +119,9 @@ impl Transform {
 
     /// One pixel's RGB.
     pub fn pixel(&self, rgb: [u8; 3]) -> [u8; 3] {
+        if let Some(l) = &self.pcs {
+            return l.linear(rgb).map(|v| self.encode(v));
+        }
         let l = [
             self.lut[0][rgb[0] as usize] as i64,
             self.lut[1][rgb[1] as usize] as i64,
@@ -160,6 +167,15 @@ impl Profile<'_> {
         }
     }
 
+    fn lut_transform(&self) -> Result<Transform, Error> {
+        Ok(Transform {
+            lut: [[0; 256]; 3],
+            m: [[0; 3]; 3],
+            enc: srgb_table(),
+            pcs: Some(Box::new(lut::build(self)?)),
+        })
+    }
+
     fn has_lut(&self) -> bool {
         [b"A2B0", b"A2B1", b"A2B2"]
             .iter()
@@ -170,11 +186,11 @@ impl Profile<'_> {
         const NEED: [[u8; 4]; 6] = [*b"rXYZ", *b"gXYZ", *b"bXYZ", *b"rTRC", *b"gTRC", *b"bTRC"];
         let missing = NEED.iter().find(|s| self.tag(**s).is_none());
         if let Some(s) = missing {
-            return Err(if self.has_lut() {
-                Error::Unsupported(Unsupported::Lut)
+            return if self.has_lut() {
+                self.lut_transform()
             } else {
-                Error::Missing(*s)
-            });
+                Err(Error::Missing(*s))
+            };
         }
         if self.header.pcs != Space::Xyz {
             return Err(Error::Unsupported(Unsupported::Pcs(self.header.pcs)));
@@ -206,17 +222,18 @@ impl Profile<'_> {
             lut,
             m: m.map(|r| r.map(q16)),
             enc: srgb_table(),
+            pcs: None,
         })
     }
 
     fn gray(&self) -> Result<Transform, Error> {
         let k = *b"kTRC";
         if self.tag(k).is_none() {
-            return Err(if self.has_lut() {
-                Error::Unsupported(Unsupported::Lut)
+            return if self.has_lut() {
+                self.lut_transform()
             } else {
-                Error::Missing(k)
-            });
+                Err(Error::Missing(k))
+            };
         }
         let lab = match self.header.pcs {
             Space::Xyz => false,
@@ -238,6 +255,7 @@ impl Profile<'_> {
             lut: [l, l, l],
             m: [[one, 0, 0]; 3],
             enc: srgb_table(),
+            pcs: None,
         })
     }
 }

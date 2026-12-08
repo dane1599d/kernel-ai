@@ -31,11 +31,15 @@
 //! `chad` does not stop a profile from being read; `Profile::white_point` and
 //! `Profile::chad` report it.
 //!
+//! A profile that has `A2B0`, `A2B1` or `A2B2` but not the matrix tags is read
+//! by its lookup table (`lut.rs`: `lut8`, `lut16` and `mAB`, with a trilinear
+//! CLUT) to the PCS and on to sRGB; a profile that has both is read by its
+//! matrix. A LUT profile's faults are `Lut(..)` ([`LutFault`]), `TagShort` and
+//! `TooBig(Clut)`; CMYK stays `Unsupported(Cmyk)`.
+//!
 //! What is refused, by name:
 //! - `Unsupported(Cmyk)`, `Unsupported(Space(..))` for any other colour space,
 //!   `Unsupported(Class(..))` for a link, abstract or named-colour profile,
-//!   `Unsupported(Lut)` for a profile that has `A2B0`, `A2B1` or `A2B2` but not
-//!   the matrix tags (a profile that has both is read by its matrix),
 //!   `Unsupported(Pcs(..))` for an RGB matrix profile whose PCS is not XYZ,
 //!   `Unsupported(CurveType(..))` and `Unsupported(Para(..))` for a curve it
 //!   cannot read.
@@ -59,11 +63,13 @@
 extern crate alloc;
 
 mod curve;
+mod lut;
 mod mathf;
 mod profile;
 mod transform;
 
 pub use curve::Curve;
+pub use lut::LutFault;
 pub use profile::{Class, Header, Profile, Sig, Space, Xyz};
 pub use transform::Transform;
 
@@ -76,6 +82,8 @@ pub struct Limits {
     pub max_tags: usize,
     /// Entries in one `curv` table.
     pub max_curve: usize,
+    /// Entries (all outputs counted, so 3 a grid point) in a LUT profile's CLUT.
+    pub max_clut: usize,
 }
 
 impl Default for Limits {
@@ -84,6 +92,7 @@ impl Default for Limits {
             max_input: 16 << 20,
             max_tags: 256,
             max_curve: 65536,
+            max_clut: 4 << 20,
         }
     }
 }
@@ -94,6 +103,8 @@ pub enum Ceiling {
     Input,
     Tags,
     Curve,
+    /// A LUT profile's CLUT.
+    Clut,
 }
 
 /// What is valid but not read.
@@ -105,8 +116,6 @@ pub enum Unsupported {
     Space(Space),
     /// A link, abstract or named-colour profile.
     Class(Class),
-    /// A lookup-table profile (`A2B0` and the like) without matrix tags.
-    Lut,
     /// A matrix profile whose PCS is not XYZ.
     Pcs(Space),
     /// A tone curve of some other type.
@@ -154,6 +163,8 @@ pub enum Error {
     /// A `para` curve that divides by zero.
     Divide(Sig),
     Matrix(MatrixFault),
+    /// A lookup-table (`A2B0`, `A2B1`, `A2B2`) profile that breaks its type.
+    Lut(LutFault),
     Unsupported(Unsupported),
     /// A buffer that is not a whole number of RGBA pixels.
     Buffer,
