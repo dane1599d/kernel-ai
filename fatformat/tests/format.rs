@@ -1,0 +1,341 @@
+//! fatformat against fatgen103 and against espfat: the layout by Microsoft's
+//! table and formula, the boot sector byte for byte, the volume read back, and
+//! what a power cut at each write leaves.
+
+use std::collections::BTreeMap;
+
+use espfat::{Disk, IoError as EspIo, Volume};
+use fatformat::{BlockDev, IoError, Options, format, plan};
+
+/// A sparse partition: sectors never written (or written zero) read as zero.
+#[derive(Clone)]
+struct Sparse {
+    ss: usize,
+    sectors: u64,
+    map: BTreeMap<u64, Vec<u8>>,
+    /// Every write and flush, in order (`None` is a flush).
+    log: Vec<Option<(u64, Vec<u8>)>>,
+    keep_log: bool,
+    fail_at: Option<usize>,
+    writes: usize,
+}
+
+impl Sparse {
+    fn new(ss: usize, sectors: u64) -> Sparse {
+        Sparse {
+            ss,
+            sectors,
+            map: BTreeMap::new(),
+            log: Vec::new(),
+            keep_log: false,
+            fail_at: None,
+            writes: 0,
+        }
+    }
+
+    fn get(&self, lba: u64) -> Vec<u8> {
+        self.map.get(&lba).cloned().unwrap_or(vec![0; self.ss])
+    }
+
+    fn store(&mut self, lba: u64, data: &[u8]) {
+        match data.iter().all(|&b| b == 0) {
+            true => self.map.remove(&lba),
+            false => self.map.insert(lba, data.to_vec()),
+        };
+    }
+}
+
+impl BlockDev for Sparse {
+    fn sector_size(&self) -> usize {
+        self.ss
+    }
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+    fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), IoError> {
+        assert_eq!(data.len(), self.ss, "a write is one sector");
+        assert!(lba < self.sectors, "a write past the device: {lba}");
+        if self.fail_at == Some(self.writes) {
+            return Err(IoError);
+        }
+        self.writes += 1;
+        if self.keep_log {
+            self.log.push(Some((lba, data.to_vec())));
+        }
+        self.store(lba, data);
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), IoError> {
+        if self.keep_log {
+            self.log.push(None);
+        }
+        Ok(())
+    }
+}
+
+impl Disk for Sparse {
+    fn read(&mut self, lba: u64, out: &mut [u8; 512]) -> Result<(), EspIo> {
+        if lba >= self.sectors || self.ss != 512 {
+            return Err(EspIo);
+        }
+        out.copy_from_slice(&self.get(lba));
+        Ok(())
+    }
+    fn write(&mut self, _: u64, _: &[u8; 512]) -> Result<(), EspIo> {
+        panic!("espfat wrote while reading back");
+    }
+    fn flush(&mut self) -> Result<(), EspIo> {
+        Ok(())
+    }
+}
+
+const OPTS: Options<'static> = Options {
+    serial: 0x1234_ABCD,
+    label: Some("KAI USB"),
+    hidden: 2048,
+};
+
+/// fatgen103's numbers for a FAT32 volume of `sectors` 512-byte sectors, worked
+/// out with the specification's own code: (sectors per cluster, FAT size).
+fn fatgen(sectors: u64) -> (u64, u64) {
+    let spc = match sectors {
+        0..=66_600 => panic!("too small"),
+        66_601..=532_480 => 1,
+        532_481..=16_777_216 => 8,
+        16_777_217..=33_554_432 => 16,
+        33_554_433..=67_108_864 => 32,
+        _ => 64,
+    };
+    let tmp1 = sectors - 32;
+    let tmp2 = (256 * spc + 2) / 2;
+    (spc, tmp1.div_ceil(tmp2))
+}
+
+#[test]
+fn the_layout_is_fatgen103s_at_64_mib_8_gib_and_two_tib() {
+    for sectors in [
+        131_072u64,
+        16_777_216,
+        16_777_217,
+        67_108_864,
+        67_108_865,
+        u64::from(u32::MAX),
+    ] {
+        let l = plan(512, sectors).unwrap();
+        let (spc, fat) = fatgen(sectors);
+        assert_eq!(u64::from(l.sectors_per_cluster), spc, "{sectors}");
+        assert_eq!(u64::from(l.fat_sectors), fat, "{sectors}");
+        assert_eq!(l.reserved, 32);
+        let clusters = (sectors - 32 - 2 * fat) / spc;
+        assert_eq!(u64::from(l.clusters), clusters);
+        // The FAT holds every entry, including the two for the media and the end.
+        assert!(fat * 128 >= clusters + 2);
+    }
+}
+
+/// The boot sector as fatgen103's table gives it, written out by hand.
+fn expected_boot(sectors: u32, spc: u8, fat: u32, ss: u16, hidden: u32, serial: u32) -> Vec<u8> {
+    let mut b = vec![0u8; ss as usize];
+    b[0] = 0xEB;
+    b[1] = 0x58;
+    b[2] = 0x90;
+    b[3..11].copy_from_slice(b"MSWIN4.1");
+    b[11..13].copy_from_slice(&ss.to_le_bytes());
+    b[13] = spc;
+    b[14..16].copy_from_slice(&32u16.to_le_bytes());
+    b[16] = 2;
+    // 17..19 RootEntCnt, 19..21 TotSec16: 0.
+    b[21] = 0xF8;
+    // 22..24 FATSz16: 0.
+    b[24..26].copy_from_slice(&63u16.to_le_bytes());
+    b[26..28].copy_from_slice(&255u16.to_le_bytes());
+    b[28..32].copy_from_slice(&hidden.to_le_bytes());
+    b[32..36].copy_from_slice(&sectors.to_le_bytes());
+    b[36..40].copy_from_slice(&fat.to_le_bytes());
+    // 40..42 ExtFlags 0, 42..44 FSVer 0.
+    b[44..48].copy_from_slice(&2u32.to_le_bytes());
+    b[48..50].copy_from_slice(&1u16.to_le_bytes());
+    b[50..52].copy_from_slice(&6u16.to_le_bytes());
+    // 52..64 reserved.
+    b[64] = 0x80;
+    b[66] = 0x29;
+    b[67..71].copy_from_slice(&serial.to_le_bytes());
+    b[71..82].copy_from_slice(b"KAI USB    ");
+    b[82..90].copy_from_slice(b"FAT32   ");
+    b[510] = 0x55;
+    b[511] = 0xAA;
+    let n = b.len();
+    b[n - 2] = 0x55;
+    b[n - 1] = 0xAA;
+    b
+}
+
+#[test]
+fn the_boot_sector_fsinfo_and_fats_are_byte_for_byte() {
+    let mut d = Sparse::new(512, 131_072);
+    let l = format(&mut d, &OPTS).unwrap();
+    let want = expected_boot(131_072, 1, 1016, 512, 2048, 0x1234_ABCD);
+    assert_eq!(l.fat_sectors, 1016);
+    assert_eq!(d.get(0), want);
+    // The backup, sector 6, is the same; its FSInfo, sector 7, is sector 1.
+    assert_eq!(d.get(6), want);
+    let mut info = vec![0u8; 512];
+    info[0..4].copy_from_slice(&0x4161_5252u32.to_le_bytes());
+    info[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes());
+    info[488..492].copy_from_slice(&(l.clusters - 1).to_le_bytes());
+    info[492..496].copy_from_slice(&3u32.to_le_bytes());
+    info[508..512].copy_from_slice(&0xAA55_0000u32.to_le_bytes());
+    assert_eq!(l.clusters, 129_008);
+    assert_eq!(d.get(1), info);
+    assert_eq!(d.get(7), info);
+    // Sectors 2 and 8: only the trailing signature.
+    let mut third = vec![0u8; 512];
+    third[508..512].copy_from_slice(&0xAA55_0000u32.to_le_bytes());
+    assert_eq!((d.get(2), d.get(8)), (third.clone(), third));
+    // The other reserved sectors are zero.
+    for lba in [3, 4, 5, 9, 10, 20, 31] {
+        assert_eq!(d.get(lba), vec![0u8; 512], "{lba}");
+    }
+    // Both FATs: media byte, end mark, root's end mark, then free.
+    let mut fat0 = vec![0u8; 512];
+    fat0[0..4].copy_from_slice(&0x0FFF_FFF8u32.to_le_bytes());
+    fat0[4..8].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+    fat0[8..12].copy_from_slice(&0x0FFF_FFFFu32.to_le_bytes());
+    for copy in 0..2u64 {
+        let start = 32 + copy * 1016;
+        assert_eq!(d.get(start), fat0);
+        assert!((1..1016).all(|n| d.get(start + n) == vec![0u8; 512]));
+    }
+    // The root cluster (cluster 2 at sector 32 + 2032): a volume label entry.
+    let root = d.get(32 + 2 * 1016);
+    assert_eq!(&root[..11], b"KAI USB    ");
+    assert_eq!(root[11], 0x08);
+    assert!(root[12..].iter().all(|&b| b == 0));
+    // Nothing past the root's one cluster: the data area is not touched.
+    assert!(d.map.keys().all(|&lba| lba <= 32 + 2 * 1016));
+}
+
+#[test]
+fn no_label_is_no_name_and_no_entry_and_a_4096_sector_has_its_signatures() {
+    let mut d = Sparse::new(512, 131_072);
+    let o = Options {
+        label: None,
+        ..OPTS
+    };
+    format(&mut d, &o).unwrap();
+    assert_eq!(&d.get(0)[71..82], b"NO NAME    ");
+    assert!(d.get(32 + 2 * 1016).iter().all(|&b| b == 0));
+    let mut e = Sparse::new(512, 131_072);
+    format(
+        &mut e,
+        &Options {
+            label: Some(""),
+            ..OPTS
+        },
+    )
+    .unwrap();
+    assert_eq!(e.map, d.map);
+    // 4096-byte sectors: 1 GiB of them.
+    let sectors = 262_144u64;
+    let mut d = Sparse::new(4096, sectors);
+    let l = format(&mut d, &OPTS).unwrap();
+    assert_eq!((l.sector_size, l.sectors_per_cluster), (4096, 1));
+    let want = expected_boot(sectors as u32, 1, l.fat_sectors, 4096, 2048, 0x1234_ABCD);
+    assert_eq!(d.get(0), want);
+    assert_eq!(d.get(6), want);
+    assert_eq!(&d.get(0)[510..512], &[0x55, 0xAA]);
+    assert_eq!(&d.get(0)[4094..], &[0x55, 0xAA]);
+    // The FAT has entries for every cluster: 1024 to a sector.
+    assert!(u64::from(l.fat_sectors) * 1024 >= u64::from(l.clusters) + 2);
+}
+
+#[test]
+fn espfat_reads_the_result_back_at_each_size() {
+    for sectors in [131_072u64, 16_777_216, u64::from(u32::MAX)] {
+        let mut d = Sparse::new(512, sectors);
+        let l = format(&mut d, &OPTS).unwrap();
+        let mut v = Volume::open(d.clone(), 0, sectors).unwrap();
+        let g = v.geometry();
+        assert_eq!(
+            (g.sectors, g.sectors_per_cluster, g.fat_sectors, g.clusters),
+            (l.sectors, l.sectors_per_cluster, l.fat_sectors, l.clusters)
+        );
+        assert_eq!((g.reserved_sectors, g.fats, g.root_cluster), (32, 2, 2));
+        assert_eq!(v.read_file("nothing", 10), Err(espfat::Error::NotFound));
+        assert_eq!(v.read_file("a/b", 10), Err(espfat::Error::NotFound));
+        if sectors <= 16_777_216 {
+            // The whole volume: the root is the one cluster named, nothing leaked.
+            let u = v.check().unwrap();
+            assert_eq!((u.named, u.leaked, u.bad), (1, 0, 0), "{sectors}");
+        }
+    }
+}
+
+#[test]
+fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
+    // An older volume on the partition, then a format over it with a log.
+    let sectors = 131_072u64;
+    let mut old = Sparse::new(512, sectors);
+    format(
+        &mut old,
+        &Options {
+            serial: 7,
+            label: Some("OLD"),
+            hidden: 0,
+        },
+    )
+    .unwrap();
+    for lba in [40u64, 2100, 5000] {
+        old.store(lba, &[0xA5; 512]);
+    }
+    let mut d = old.clone();
+    d.keep_log = true;
+    format(&mut d, &OPTS).unwrap();
+    let writes: Vec<(u64, Vec<u8>)> = d.log.iter().flatten().cloned().collect();
+    // The writes of sector 0: the zeros, then the boot sector, then (6) its backup.
+    let boot_at = writes
+        .iter()
+        .enumerate()
+        .filter(|(_, (lba, _))| *lba == 0)
+        .map(|(i, _)| i)
+        .nth(1)
+        .unwrap();
+    let backup_at = writes.iter().rposition(|(lba, _)| *lba == 6).unwrap();
+    assert!(boot_at < backup_at && backup_at == writes.len() - 1);
+    assert_eq!(
+        boot_at,
+        writes.len() - 2,
+        "the boot sector is the second to last"
+    );
+    for cut in 0..=writes.len() {
+        let mut disk = old.clone();
+        for (lba, data) in &writes[..cut] {
+            disk.store(*lba, data);
+        }
+        let opened = Volume::open(disk.clone(), 0, sectors);
+        match cut {
+            // Before the first write the old volume is still whole.
+            0 => assert!(opened.is_ok()),
+            // From the first write on, no boot sector: not a volume, not half of one.
+            c if c <= boot_at => {
+                assert!(matches!(opened, Err(espfat::Error::NotFat32(_))), "cut {c}");
+                assert_eq!(disk.get(0), vec![0u8; 512]);
+            }
+            // The boot sector in: a whole volume, and the old one is gone.
+            _ => {
+                let mut v = opened.unwrap();
+                assert_eq!(v.geometry().sectors, 131_072);
+                let u = v.check().unwrap();
+                assert_eq!((u.named, u.leaked), (1, 0), "cut {cut}");
+                // Its backup is zero until the last write.
+                let backup = disk.get(6);
+                assert_eq!(backup == vec![0u8; 512], cut <= backup_at, "cut {cut}");
+            }
+        }
+    }
+    // The flushes separate the steps: zeros, the rest, the boot sector, the backup.
+    let order: Vec<bool> = d.log.iter().map(Option::is_some).collect();
+    let flushes = order.iter().filter(|w| !**w).count();
+    assert_eq!(flushes, 4);
+    assert!(d.log.last().unwrap().is_none());
+}
