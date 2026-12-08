@@ -8,10 +8,12 @@ publish = false
 # P6 groundwork (plan 6.5 W-3 and W-5, 4.1 B-9): HTTP authentication for the
 # protocol crates, sans-IO. `no_std` with `alloc`. sha2 0.11.1 (as agentid and
 # kainet take it) and zeroize 1.9.1 (as kainet and llmproto), both already in
-# the lock; MD5 is written here.
+# the lock; textsafe for the characters a shown text drops. MD5 is written
+# here.
 [lib]
 doctest = false
 
 [dependencies]
+textsafe = { path = "../textsafe" }
 sha2 = { version = "0.11.1", default-features = false, features = ["zeroize"] }
 zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }

@@ -1794,6 +1794,7 @@ name = "kaiauth"
 version = "0.1.0-dev"
 dependencies = [
  "sha2 0.11.1",
+ "textsafe",
  "zeroize",
 ]
 

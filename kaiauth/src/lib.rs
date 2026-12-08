@@ -26,7 +26,8 @@
 //! * Secrets are [`Secret`]s: zeroed on drop, `Debug` redacted, never in an
 //!   [`Error`]. Realm text shown to a person goes through [`clean`].
 //!
-//! Dependencies: sha2 0.11.1 and zeroize 1.9.1 (both already in the lock); MD5
+//! Dependencies: sha2 0.11.1 and zeroize 1.9.1 (both already in the lock) and
+//! textsafe, the shared list of characters that draw nothing; MD5
 //! (RFC 1321) is written here. The caller gives the cnonce (a CSPRNG's text),
 //! the origin and the request target.
 //!
@@ -49,7 +50,7 @@ mod session;
 mod store;
 
 pub use chal::{Challenge, parse_challenges, parse_params};
-pub use clean::{MAX_SHOWN, clean, is_invisible};
+pub use clean::{MAX_SHOWN, clean};
 pub use error::{Error, Limits};
 pub use md5::{Md5, md5};
 pub use origin::{Origin, OriginError};
