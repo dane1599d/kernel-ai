@@ -141,7 +141,8 @@ pub fn board() -> Vec<u8> {
         ],
     ));
     // Type 9: PCIE slot 1, x16 PCIe 4, in use, at 0000:01:00.0.
-    let mut slot = vec![1, 0xB6, 0x0D, 3, 4];
+    // Usage 04h: in use.
+    let mut slot = vec![1, 0xB6, 0x0D, 4, 4];
     slot.extend(1u16.to_le_bytes());
     slot.extend([0x0C, 0x01]);
     slot.extend(0u16.to_le_bytes());

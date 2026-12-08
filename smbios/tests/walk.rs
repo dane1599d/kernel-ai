@@ -152,3 +152,88 @@ fn strings_are_cleaned_for_showing() {
     assert_eq!(board.manufacturer.raw(), raw);
     let _ = structure;
 }
+
+#[test]
+fn slot_usage_is_available_in_use_or_unavailable() {
+    use common::{end, structure};
+    for (usage, available, in_use) in [(3, true, false), (4, false, true), (5, false, false)] {
+        let mut t = structure(
+            9,
+            9,
+            &[1, 0xB6, 0x0D, usage, 4, 1, 0, 0x0C, 0x01, 0, 0, 0xFF, 0xFF],
+            &["PCI_E1"],
+        );
+        t.extend(end());
+        let s = table(&t).structures().next().unwrap().unwrap();
+        let slot = Slot::parse(&s).unwrap();
+        assert_eq!(
+            (slot.available(), slot.in_use()),
+            (available, in_use),
+            "usage {usage}"
+        );
+        // Bus and device/function all ones: no address, whatever the segment.
+        assert_eq!(slot.address, None);
+    }
+}
+
+#[test]
+fn sentinels_mean_not_given() {
+    use common::{end, structure};
+    let one = |kind: u8, body: &[u8]| {
+        let mut t = structure(kind, 1, body, &[]);
+        t.extend(end());
+        t
+    };
+    // BIOS: ROM byte FFh with no extended field is 16 MiB; extended in
+    // reserved units, or 0, is none; release FF/FF is none.
+    let mut bios = vec![0, 0, 0, 0, 0, 0xFF];
+    bios.extend([0u8; 8]);
+    let short = one(0, &bios);
+    let s = table(&short).structures().next().unwrap().unwrap();
+    assert_eq!(Bios::parse(&s).unwrap().rom_kib, Some(16 * 1024));
+    for (extended, kib) in [
+        (2u16 << 14 | 8, None),
+        (3 << 14 | 8, None),
+        (0, None),
+        (1 << 14 | 2, Some(2 * 1024 * 1024)),
+    ] {
+        let mut body = bios.clone();
+        body.extend([0, 0, 0xFF, 0xFF, 0, 0]);
+        body.extend(extended.to_le_bytes());
+        let t = one(0, &body);
+        let s = table(&t).structures().next().unwrap().unwrap();
+        let parsed = Bios::parse(&s).unwrap();
+        assert_eq!(parsed.rom_kib, kib, "{extended:#06x}");
+        assert_eq!(parsed.release, None, "FF/FF");
+    }
+    // Processor: speeds and counts of 0 are unknown.
+    let mut cpu = vec![0u8; 0x2A - 4];
+    cpu[0x14 - 4] = 0;
+    let t = one(4, &cpu);
+    let s = table(&t).structures().next().unwrap().unwrap();
+    let parsed = Processor::parse(&s).unwrap();
+    assert_eq!(
+        (
+            parsed.max_mhz,
+            parsed.current_mhz,
+            parsed.cores,
+            parsed.threads
+        ),
+        (None, None, None, None)
+    );
+    // Memory: speed 0 is unknown, FFFFh reads the extended speed (3.3).
+    let dimm = |speed: u16, extended: u32| {
+        let mut d = vec![0u8; 0x58 - 4];
+        d[0x15 - 4..0x17 - 4].copy_from_slice(&speed.to_le_bytes());
+        d[0x54 - 4..0x58 - 4].copy_from_slice(&extended.to_le_bytes());
+        one(17, &d)
+    };
+    let speed = |t: &[u8]| {
+        let s = table(t).structures().next().unwrap().unwrap();
+        MemoryDevice::parse(&s).unwrap().speed
+    };
+    assert_eq!(speed(&dimm(0, 0)), None);
+    assert_eq!(speed(&dimm(0xFFFF, 8800)), Some(8800));
+    assert_eq!(speed(&dimm(0xFFFF, 0)), None);
+    assert_eq!(speed(&dimm(4800, 0)), Some(4800));
+}

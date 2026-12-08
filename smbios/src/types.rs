@@ -31,33 +31,42 @@ pub struct Bios<'a> {
     pub vendor: Text<'a>,
     pub version: Text<'a>,
     pub release_date: Text<'a>,
-    /// The ROM size in KiB: 64 KiB times (byte + 1), or the extended size
-    /// (3.1) when the byte is 0xFF.
+    /// The ROM size in KiB: 64 KiB times (byte + 1); when the byte is 0xFF,
+    /// the extended size (3.1), or 16 MiB in a structure too short to have
+    /// it. `None` for reserved units or an extended size of 0.
     pub rom_kib: Option<u64>,
-    /// The system BIOS major and minor release (2.4).
+    /// The system BIOS major and minor release (2.4); `None` when both are
+    /// 0xFF (not given).
     pub release: Option<(u8, u8)>,
 }
 
 impl<'a> Bios<'a> {
     pub fn parse(s: &Structure<'a>) -> Result<Self, Error> {
         kind(s, BIOS, 0x12)?;
-        let rom_kib = match s.byte(0x09) {
-            Some(0xFF) => s.word(0x18).map(|extended| {
+        let rom_kib = match (s.byte(0x09), s.word(0x18)) {
+            (Some(0xFF), Some(extended)) => {
                 let size = u64::from(extended & 0x3FFF);
                 match extended >> 14 {
-                    0 => size * 1024,
-                    _ => size * 1024 * 1024,
+                    _ if size == 0 => None,
+                    0 => Some(size * 1024),
+                    1 => Some(size * 1024 * 1024),
+                    // Units 10b and 11b are reserved.
+                    _ => None,
                 }
-            }),
-            Some(blocks) => Some((u64::from(blocks) + 1) * 64),
-            None => None,
+            }
+            (Some(0xFF), None) => Some(16 * 1024),
+            (Some(blocks), _) => Some((u64::from(blocks) + 1) * 64),
+            (None, _) => None,
         };
         Ok(Bios {
             vendor: s.string_at(0x04)?,
             version: s.string_at(0x05)?,
             release_date: s.string_at(0x08)?,
             rom_kib,
-            release: s.byte(0x14).zip(s.byte(0x15)),
+            release: s
+                .byte(0x14)
+                .zip(s.byte(0x15))
+                .filter(|&release| release != (0xFF, 0xFF)),
         })
     }
 }
@@ -124,11 +133,13 @@ pub struct Processor<'a> {
     pub version: Text<'a>,
     /// The CPUID signature and feature flags as stored.
     pub id: u64,
+    /// `None` when 0 (unknown).
     pub max_mhz: Option<u16>,
     pub current_mhz: Option<u16>,
     /// Bit 6: the socket is populated.
     pub status: Option<u8>,
-    /// Cores and threads (2.5), from the 3.0 words when the byte says 0xFF.
+    /// Cores and threads (2.5), from the 3.0 words when the byte says 0xFF;
+    /// `None` when 0 (unknown).
     pub cores: Option<u16>,
     pub threads: Option<u16>,
 }
@@ -136,17 +147,21 @@ pub struct Processor<'a> {
 impl<'a> Processor<'a> {
     pub fn parse(s: &Structure<'a>) -> Result<Self, Error> {
         kind(s, PROCESSOR, 0x1A)?;
-        let count = |byte: usize, word: usize| match s.byte(byte) {
-            Some(0xFF) => s.word(word),
-            other => other.map(u16::from),
+        let count = |byte: usize, word: usize| {
+            match s.byte(byte) {
+                Some(0xFF) => s.word(word),
+                other => other.map(u16::from),
+            }
+            .filter(|&n| n != 0)
         };
+        let known = |mhz: Option<u16>| mhz.filter(|&mhz| mhz != 0);
         Ok(Processor {
             socket: s.string_at(0x04)?,
             manufacturer: s.string_at(0x07)?,
             version: s.string_at(0x10)?,
             id: s.qword(0x08).unwrap_or(0),
-            max_mhz: s.word(0x14),
-            current_mhz: s.word(0x16),
+            max_mhz: known(s.word(0x14)),
+            current_mhz: known(s.word(0x16)),
             status: s.byte(0x18),
             cores: count(0x23, 0x2A),
             threads: count(0x25, 0x2E),
@@ -169,8 +184,9 @@ pub struct PciAddress {
 
 fn pci(s: &Structure<'_>, at: usize) -> Option<PciAddress> {
     let (segment, bus, devfn) = (s.word(at)?, s.byte(at + 2)?, s.byte(at + 3)?);
-    // All ones: the firmware does not say.
-    if segment == 0xFFFF && bus == 0xFF && devfn == 0xFF {
+    // Bus and device/function all ones: the firmware does not say, whatever
+    // the segment.
+    if bus == 0xFF && devfn == 0xFF {
         return None;
     }
     Some(PciAddress {
@@ -185,10 +201,11 @@ fn pci(s: &Structure<'_>, at: usize) -> Option<PciAddress> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot<'a> {
     pub designation: Text<'a>,
-    /// The slot type (0xA5 onwards are PCI Express kinds).
+    /// The slot type: PCI Express kinds are 0xA5 onwards, and several
+    /// below it too (0x1F to 0x24 and others in 3.x).
     pub slot_type: u8,
     pub bus_width: u8,
-    /// 3 in use, 4 available.
+    /// Current usage: 3 available, 4 in use, 5 unavailable.
     pub usage: u8,
     pub length: u8,
     pub id: u16,
@@ -211,6 +228,10 @@ impl<'a> Slot<'a> {
     }
 
     pub fn in_use(&self) -> bool {
+        self.usage == 4
+    }
+
+    pub fn available(&self) -> bool {
         self.usage == 3
     }
 }
@@ -224,8 +245,9 @@ pub struct MemoryDevice<'a> {
     pub size_mib: Option<u64>,
     pub form_factor: u8,
     pub memory_type: u8,
-    /// MT/s (2.3).
-    pub speed: Option<u16>,
+    /// MT/s (2.3); the extended speed (3.3) when the word is 0xFFFF; `None`
+    /// when 0 (unknown).
+    pub speed: Option<u32>,
     pub manufacturer: Text<'a>,
     pub serial: Text<'a>,
     pub part_number: Text<'a>,
@@ -248,7 +270,11 @@ impl<'a> MemoryDevice<'a> {
             size_mib,
             form_factor: s.byte(0x0E).unwrap_or(0),
             memory_type: s.byte(0x12).unwrap_or(0),
-            speed: s.word(0x15),
+            speed: match s.word(0x15) {
+                Some(0xFFFF) => s.dword(0x54),
+                other => other.map(u32::from),
+            }
+            .filter(|&speed| speed != 0),
             manufacturer: s.string_at(0x17)?,
             serial: s.string_at(0x18)?,
             part_number: s.string_at(0x1A)?,
@@ -260,7 +286,8 @@ impl<'a> MemoryDevice<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OnboardDevice<'a> {
     pub designation: Text<'a>,
-    /// The device type: 3 video, 5 Ethernet, 7 sound, 8 SATA, and so on.
+    /// The device type: 03h video, 05h Ethernet, 07h sound, 08h PATA, 09h
+    /// SATA, 0Ah SAS, 0Bh wireless LAN, 0Fh NVMe, and so on.
     pub device_type: u8,
     pub enabled: bool,
     pub instance: u8,

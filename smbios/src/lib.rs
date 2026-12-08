@@ -6,16 +6,23 @@
 //!
 //! The firmware wrote these bytes and nothing here trusts them:
 //!
-//! - [`entry_point`] checks the anchor, the length, the checksum (and the 2.1
-//!   entry point's intermediate one), and that the version fits the entry
-//!   point: a 2.1 entry point naming a 3.x table is [`Error::VersionMismatch`].
-//! - [`Table::new`] takes the table as the caller mapped it, and refuses a
-//!   table longer than that ([`Error::PastMapped`]) or than [`MAX_TABLE`].
+//! - [`entry_point`] checks the anchor, the length (the 2.1 entry point is
+//!   31 bytes given, whatever its length byte says), the checksum (and the
+//!   2.1 entry point's intermediate one), and that the version fits the entry
+//!   point: 2 or more for "_SM_" (3.x tables behind it are common, EDK2 and
+//!   CSM machines among them), 3 or more for "_SM3_"
+//!   ([`Error::VersionMismatch`]).
+//! - [`Table::new`] takes the table as the caller mapped it. A 2.1 table's
+//!   length is exact, and one longer than what was mapped is refused
+//!   ([`Error::PastMapped`]); a 3.0 table's is a maximum, so the walk covers
+//!   the least of it, what was mapped and [`MAX_TABLE`].
 //! - [`Table::structures`] walks it: each structure's length is at least 4
 //!   and inside the table, its string set ends in a double NUL inside the
-//!   table, at most [`MAX_STRINGS`] strings, at most [`MAX_STRUCTURES`]
-//!   structures, and the walk must reach type 127. Each step moves forward by
-//!   at least six bytes, so it ends; the first error ends it.
+//!   table, at most [`MAX_STRINGS`] strings, and at most [`MAX_STRUCTURES`]
+//!   structures, type 127 counted. A 2.1 walk ends at type 127, its count or
+//!   its length; a 3.0 walk must reach type 127 ([`Error::MissingEnd`]).
+//!   Each step moves forward by at least six bytes, so it ends; the first
+//!   error ends it.
 //! - A structure's string index past its set is [`Error::BadStringIndex`],
 //!   and strings come out cleaned ([`Text`]).
 //!
@@ -37,7 +44,7 @@ pub use text::Text;
 /// The most bytes a structure table may have: far past any firmware's (a few
 /// tens of KiB), and a bound on the walk.
 pub const MAX_TABLE: usize = 1 << 20;
-/// The most structures a walk yields.
+/// The most structures a walk reads, type 127 among them.
 pub const MAX_STRUCTURES: usize = 4096;
 /// The most strings one structure's set may hold: a string index is a byte.
 pub const MAX_STRINGS: usize = 255;
@@ -58,12 +65,11 @@ pub enum Error {
     BadIntermediate,
     /// A 3.0 entry point revision other than 1.
     BadEntryRevision(u8),
-    /// A 2.1 entry point naming a 3.x table, or a 3.0 one naming a 2.x table.
+    /// A 2.1 entry point naming a version below 2, or a 3.0 one naming a
+    /// version below 3.
     VersionMismatch { major: u8, minor: u8 },
-    /// The table is longer than the bytes the caller mapped.
+    /// A 2.1 table is longer than the bytes the caller mapped.
     PastMapped { length: u64, mapped: usize },
-    /// The table claims more than [`MAX_TABLE`] bytes.
-    TableTooBig(u64),
     /// A structure header that does not fit in the table.
     ShortHeader { at: usize },
     /// A structure length under 4.
@@ -74,9 +80,9 @@ pub enum Error {
     Unterminated { at: usize },
     /// A string set of more than [`MAX_STRINGS`] strings.
     TooManyStrings { at: usize },
-    /// More than [`MAX_STRUCTURES`] structures.
+    /// More than [`MAX_STRUCTURES`] structures, type 127 counted.
     TooManyStructures,
-    /// The table ended before type 127.
+    /// A 3.0 table ended before type 127.
     MissingEnd,
     /// A string index past the structure's set.
     BadStringIndex { kind: u8, index: u8 },
@@ -97,7 +103,6 @@ impl Error {
             Error::BadEntryRevision(_) => "a 3.0 entry point of an unknown revision",
             Error::VersionMismatch { .. } => "a version its entry point cannot name",
             Error::PastMapped { .. } => "a table longer than what was mapped",
-            Error::TableTooBig(_) => "a table past the size limit",
             Error::ShortHeader { .. } => "a structure header past the table",
             Error::BadLength { .. } => "a structure length under 4",
             Error::PastTable { .. } => "a structure past the table",
@@ -178,7 +183,9 @@ pub fn entry_point(bytes: &[u8]) -> Result<Entry, Error> {
     }
     if bytes.starts_with(b"_SM_") {
         let length = *bytes.get(5).ok_or(Error::BadEntryLength(0))?;
-        if !(0x1E..=0x1F).contains(&length) || usize::from(length) > bytes.len() {
+        // The structure is 31 bytes whatever the length byte says (30 is a
+        // common firmware's mistake): the intermediate part runs to 0x1E.
+        if !(0x1E..=0x1F).contains(&length) || bytes.len() < 0x1F {
             return Err(Error::BadEntryLength(length));
         }
         if !sums_to_zero(&bytes[..usize::from(length)]) {
@@ -188,7 +195,7 @@ pub fn entry_point(bytes: &[u8]) -> Result<Entry, Error> {
             return Err(Error::BadIntermediate);
         }
         let (major, minor) = (bytes[6], bytes[7]);
-        if major != 2 {
+        if major < 2 {
             return Err(Error::VersionMismatch { major, minor });
         }
         return Ok(Entry {
@@ -213,21 +220,22 @@ pub struct Table<'a> {
 
 impl<'a> Table<'a> {
     /// The table `entry` names, in `mapped`: the bytes the caller mapped at
-    /// its address. A 2.1 table must fit whole; a 3.0 table's length is a
-    /// maximum, so only what was mapped of it is walked, and its end must be
-    /// among it.
+    /// its address. A 2.1 table's length is exact (at most 64 KiB), and it
+    /// must fit whole. A 3.0 table's length is a maximum: the walk covers the
+    /// least of it, what was mapped and [`MAX_TABLE`], and its end must be
+    /// among that.
     pub fn new(entry: &Entry, mapped: &'a [u8]) -> Result<Self, Error> {
-        let length = u64::from(entry.length);
-        if length > MAX_TABLE as u64 {
-            return Err(Error::TableTooBig(length));
-        }
-        let length = length as usize;
-        if length > mapped.len() {
-            return Err(Error::PastMapped {
-                length: length as u64,
-                mapped: mapped.len(),
-            });
-        }
+        let length = entry.length as usize;
+        let length = match entry.format {
+            Format::V21 { .. } if length > mapped.len() => {
+                return Err(Error::PastMapped {
+                    length: length as u64,
+                    mapped: mapped.len(),
+                });
+            }
+            Format::V21 { .. } => length,
+            Format::V30 => length.min(mapped.len()).min(MAX_TABLE),
+        };
         Ok(Table {
             bytes: &mapped[..length],
             entry: *entry,
@@ -245,9 +253,9 @@ impl<'a> Table<'a> {
             bytes: self.bytes,
             at: 0,
             seen: 0,
-            limit: match self.entry.format {
-                Format::V21 { count } => usize::from(count).min(MAX_STRUCTURES),
-                Format::V30 => MAX_STRUCTURES,
+            count: match self.entry.format {
+                Format::V21 { count } => Some(usize::from(count)),
+                Format::V30 => None,
             },
             done: false,
         }
@@ -346,25 +354,26 @@ pub struct Structures<'a> {
     bytes: &'a [u8],
     at: usize,
     seen: usize,
-    /// A 2.1 table's count, else [`MAX_STRUCTURES`].
-    limit: usize,
+    /// A 2.1 table's count: its walk ends there, or at its length.
+    count: Option<usize>,
     done: bool,
 }
 
 impl<'a> Structures<'a> {
     fn step(&mut self) -> Result<Option<Structure<'a>>, Error> {
         let at = self.at;
-        if self.seen >= self.limit {
-            return Err(match self.limit {
-                MAX_STRUCTURES => Error::TooManyStructures,
-                _ => Error::MissingEnd,
-            });
+        let ended = at >= self.bytes.len();
+        match self.count {
+            // A 2.1 table ends at its count or its length, type 127 or not.
+            Some(count) if self.seen >= count || ended => return Ok(None),
+            None if ended => return Err(Error::MissingEnd),
+            _ => {}
+        }
+        if self.seen >= MAX_STRUCTURES {
+            return Err(Error::TooManyStructures);
         }
         let Some(header) = self.bytes.get(at..at + 4) else {
-            return Err(match at >= self.bytes.len() {
-                true => Error::MissingEnd,
-                false => Error::ShortHeader { at },
-            });
+            return Err(Error::ShortHeader { at });
         };
         let (kind, length) = (header[0], header[1]);
         if length < 4 {

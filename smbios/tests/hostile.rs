@@ -57,10 +57,16 @@ fn entry_points_of_the_wrong_length_or_revision_are_refused() {
 }
 
 #[test]
-fn a_2_1_entry_point_with_a_3_0_table_is_refused() {
+fn a_2_1_entry_point_takes_2_x_and_3_x_tables_and_refuses_below() {
+    // "_SM_" in front of a 3.x table is legal and common (EDK2, CSM).
+    let three = entry_point(&entry21(3, 4, 100, 3, 0x1000)).unwrap();
     assert_eq!(
-        entry_point(&entry21(3, 0, 100, 3, 0x1000)),
-        Err(Error::VersionMismatch { major: 3, minor: 0 })
+        (three.format, three.major, three.minor),
+        (Format::V21 { count: 3 }, 3, 4)
+    );
+    assert_eq!(
+        entry_point(&entry21(1, 0, 100, 3, 0x1000)),
+        Err(Error::VersionMismatch { major: 1, minor: 0 })
     );
     assert_eq!(
         entry_point(&entry3(2, 8, 100, 0x1000)),
@@ -69,27 +75,61 @@ fn a_2_1_entry_point_with_a_3_0_table_is_refused() {
 }
 
 #[test]
-fn a_table_past_the_mapped_area_or_the_limit_is_refused() {
-    let bytes = board();
-    let too_long = entry(bytes.len() as u32 + 1);
+fn a_2_1_entry_point_must_be_31_bytes_whatever_its_length_byte() {
+    // Length byte 0x1E, the common mistake, checksummed over 30 bytes.
+    let mut e = entry21(2, 8, 100, 3, 0x1000);
+    e[5] = 0x1E;
+    e[4] = 0;
+    let sum = e[..0x1E].iter().fold(0u8, |s, b| s.wrapping_add(*b));
+    e[4] = 0u8.wrapping_sub(sum);
     assert_eq!(
-        Table::new(&too_long, &bytes).err(),
+        entry_point(&e[..30]),
+        Err(Error::BadEntryLength(0x1E)),
+        "30 bytes"
+    );
+    assert!(entry_point(&e[..31]).is_ok(), "31 bytes");
+    assert_eq!(
+        entry_point(&entry21(2, 8, 100, 3, 0x1000)[..30]),
+        Err(Error::BadEntryLength(31))
+    );
+}
+
+#[test]
+fn a_2_1_table_past_the_mapped_area_is_refused_and_a_3_0_one_walks_what_there_is() {
+    let bytes = board();
+    let two = entry_point(&entry21(2, 8, bytes.len() as u16 + 1, 9, 0xF_0000)).unwrap();
+    assert_eq!(
+        Table::new(&two, &bytes).err(),
         Some(Error::PastMapped {
             length: bytes.len() as u64 + 1,
             mapped: bytes.len()
         })
     );
-    // A 3.0 maximum of 4 GiB is no reason to walk 4 GiB.
-    let huge = entry(u32::MAX);
+    // A 3.0 length is a maximum: 4 GiB, a bit over, or 1 MiB + 1 walk the
+    // bytes mapped, to the end.
+    for length in [u32::MAX, bytes.len() as u32 + 1, MAX_TABLE as u32 + 1] {
+        let table = Table::new(&entry(length), &bytes).unwrap();
+        assert_eq!(table.structures().count(), 8, "{length}");
+        assert!(table.structures().all(|s| s.is_ok()));
+    }
+    // And the least of the three: a maximum shorter than the table cuts it.
+    let table = Table::new(&entry(40), &bytes).unwrap();
+    assert!(table.structures().any(|s| s.is_err()));
+    // Past MAX_TABLE nothing is walked: a string that runs past it is cut
+    // there, unterminated, though the table mapped goes on to its end.
+    let mut big = bytes.clone();
+    let at = bytes.len() - end().len();
+    big.truncate(at);
+    let long = "x".repeat(MAX_TABLE);
+    big.extend(structure(0x82, 0, &[], &[&long]));
+    big.extend(end());
+    let table = Table::new(&entry(u32::MAX), &big).unwrap();
     assert_eq!(
-        Table::new(&huge, &bytes).err(),
-        Some(Error::TableTooBig(u64::from(u32::MAX)))
+        table.structures().last(),
+        Some(Err(Error::Unterminated { at }))
     );
-    let at_limit = entry(MAX_TABLE as u32 + 1);
-    assert!(matches!(
-        Table::new(&at_limit, &bytes),
-        Err(Error::TableTooBig(_))
-    ));
+    let whole = Table::new(&entry(u32::MAX), &big[..at]).unwrap();
+    assert_eq!(whole.structures().last(), Some(Err(Error::MissingEnd)));
 }
 
 #[test]
@@ -172,52 +212,66 @@ fn too_many_strings_are_refused() {
 }
 
 #[test]
-fn a_table_without_type_127_is_refused() {
+fn a_3_0_table_without_type_127_is_refused_and_a_2_1_one_ends_at_its_count_or_length() {
     let mut t = board();
     t.truncate(t.len() - end().len());
     assert_eq!(walk(&t), Some(Error::MissingEnd));
-    // A 2.1 table whose count runs out before the end.
+    // 2.1: by its length, with no end.
+    let by_length = entry_point(&entry21(2, 8, t.len() as u16, 50, 0xF_0000)).unwrap();
+    let table = Table::new(&by_length, &t).unwrap();
+    assert_eq!(table.structures().count(), 8);
+    assert!(table.structures().all(|s| s.is_ok()));
+    // 2.1: by its count, before the end.
     let t = board();
-    let short = entry_point(&entry21(2, 8, t.len() as u16, 4, 0xF_0000)).unwrap();
-    let table = Table::new(&short, &t).unwrap();
-    assert_eq!(
-        table.structures().find_map(Result::err),
-        Some(Error::MissingEnd)
-    );
-    assert_eq!(table.structures().filter(Result::is_ok).count(), 4);
+    let by_count = entry_point(&entry21(2, 8, t.len() as u16, 4, 0xF_0000)).unwrap();
+    let table = Table::new(&by_count, &t).unwrap();
+    assert_eq!(table.structures().count(), 4);
+    assert!(table.structures().all(|s| s.is_ok()));
     let none = entry_point(&entry21(2, 8, t.len() as u16, 0, 0xF_0000)).unwrap();
-    assert_eq!(none.format, Format::V21 { count: 0 });
-    let table = Table::new(&none, &t).unwrap();
-    assert_eq!(table.structures().next(), Some(Err(Error::MissingEnd)));
+    assert_eq!(Table::new(&none, &t).unwrap().structures().next(), None);
 }
 
 #[test]
-fn structure_and_walk_counts_are_capped() {
-    // More minimal structures than the cap, with no end: refused at the cap,
-    // after exactly that many.
+fn the_structure_cap_counts_type_127() {
     let one = structure(0x80, 0, &[], &[]);
-    let t: Vec<u8> = one
-        .iter()
-        .copied()
-        .cycle()
-        .take(one.len() * (MAX_STRUCTURES + 10))
-        .collect();
-    let table = Table::new(&entry(t.len() as u32), &t).unwrap();
-    let mut seen = 0;
-    let mut last = None;
-    for item in table.structures() {
-        match item {
-            Ok(_) => seen += 1,
-            Err(error) => last = Some(error),
+    let table_of = |n: usize, with_end: bool| {
+        let mut t: Vec<u8> = one.iter().copied().cycle().take(one.len() * n).collect();
+        if with_end {
+            t.extend(end());
         }
-    }
+        t
+    };
+    // MAX_STRUCTURES - 1 and the end: the most a table may hold.
+    let t = table_of(MAX_STRUCTURES - 1, true);
+    assert_eq!(walk(&t), None);
+    // MAX_STRUCTURES and the end: one too many.
+    let t = table_of(MAX_STRUCTURES, true);
+    let table = Table::new(&entry(t.len() as u32), &t).unwrap();
+    let ok = table.structures().filter(Result::is_ok).count();
+    assert_eq!(ok, MAX_STRUCTURES);
     assert_eq!(
-        (seen, last),
-        (MAX_STRUCTURES, Some(Error::TooManyStructures))
+        table.structures().last(),
+        Some(Err(Error::TooManyStructures))
     );
-    // Every structure claiming the most it can, back to back: the walk moves
-    // past each and ends.
-    let mut big = structure(0x81, 0, &[0xAB; 251], &["x"]);
+    // A 2.1 count past the cap is capped too.
+    let t = table_of(MAX_STRUCTURES + 10, false);
+    let two = Entry {
+        format: Format::V21 { count: u16::MAX },
+        major: 2,
+        minor: 8,
+        address: 0,
+        length: t.len() as u32,
+    };
+    let table = Table::new(&two, &t).unwrap();
+    assert_eq!(
+        table.structures().last(),
+        Some(Err(Error::TooManyStructures))
+    );
+}
+
+#[test]
+fn structures_claiming_the_most_they_can_are_walked_to_the_end() {
+    let big = structure(0x81, 0, &[0xAB; 251], &["x"]);
     assert_eq!(big[1], 0xFF);
     let mut t = Vec::new();
     for _ in 0..200 {
@@ -227,7 +281,6 @@ fn structure_and_walk_counts_are_capped() {
     assert_eq!(walk(&t), None);
     let table = Table::new(&entry(t.len() as u32), &t).unwrap();
     assert_eq!(table.structures().count(), 200);
-    big.clear();
 }
 
 #[test]
