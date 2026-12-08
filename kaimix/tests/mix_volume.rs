@@ -5,6 +5,9 @@ use kaimix::volume::{MAX_GAIN, MIN_RAMP, Volume, db_to_gain};
 
 mod common;
 
+/// The shortest ramp is not a click: 5 ms at 48 kHz.
+const _: () = assert!(MIN_RAMP >= 240);
+
 #[test]
 fn streams_sum_with_the_headroom() {
     let a = common::sine(48_000, 440.0, 0.3, 0.0, 0, 4_800);
@@ -129,14 +132,14 @@ fn a_gain_ramp_is_monotonic_with_no_step_over_epsilon() {
 
 #[test]
 fn mute_ramps_to_zero_and_back_to_the_level_and_a_change_mid_ramp_does_not_jump() {
-    let ramp = 100;
+    let ramp = 300;
     let mut v = Volume::new(1, 0.8, ramp).unwrap();
-    let mut buf = vec![1.0f32; 300];
+    let mut buf = vec![1.0f32; 700];
     v.set_muted(true);
     v.apply(&mut buf).unwrap();
     assert!(buf.windows(2).all(|w| w[1] <= w[0]));
-    assert_eq!(buf[99], 0.0);
-    assert_eq!(buf[299], 0.0);
+    assert_eq!(buf[ramp as usize - 1], 0.0);
+    assert_eq!(buf[699], 0.0);
     // The level changes while muted: nothing is heard, unmute goes to the new one.
     v.set_gain(0.6).unwrap();
     assert!(v.muted());
@@ -144,22 +147,22 @@ fn mute_ramps_to_zero_and_back_to_the_level_and_a_change_mid_ramp_does_not_jump(
     v.apply(&mut quiet).unwrap();
     assert!(quiet.iter().all(|x| *x == 0.0));
     v.set_muted(false);
-    let mut up = vec![1.0f32; 200];
+    let mut up = vec![1.0f32; 500];
     v.apply(&mut up).unwrap();
     assert!(up.windows(2).all(|w| w[1] >= w[0]));
-    assert_eq!(up[199], 0.6);
+    assert_eq!(up[499], 0.6);
     // Turn round half way up: the next sample is within one step of the last.
     let mut v = Volume::new(1, 0.0, ramp).unwrap();
     v.set_gain(1.0).unwrap();
-    let mut a = vec![1.0f32; 40];
+    let mut a = vec![1.0f32; 100];
     v.apply(&mut a).unwrap();
     v.set_gain(0.0).unwrap();
-    let mut b = vec![1.0f32; 200];
+    let mut b = vec![1.0f32; 500];
     v.apply(&mut b).unwrap();
     let step = 1.0 / ramp as f32 * 1.001;
-    assert!((b[0] - a[39]).abs() <= step, "{} {}", b[0], a[39]);
+    assert!((b[0] - a[99]).abs() <= step, "{} {}", b[0], a[99]);
     assert!(b.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] <= step));
-    assert_eq!(b[199], 0.0);
+    assert_eq!(b[499], 0.0);
 }
 
 #[test]
@@ -168,13 +171,27 @@ fn gains_clamp_and_decibels_convert() {
     assert_eq!(v.current(), MAX_GAIN);
     v.set_gain(-3.0).unwrap();
     assert_eq!(v.target(), 0.0);
-    // A ramp of 0 is the shortest allowed.
+    // A ramp of 0 is held to the shortest allowed.
     let mut buf = vec![1.0f32; MIN_RAMP as usize + 1];
     v.apply(&mut buf).unwrap();
     assert_eq!(buf[MIN_RAMP as usize - 1], 0.0);
     assert!((db_to_gain(-6.0).unwrap() - 0.501_187).abs() < 1e-5);
     assert_eq!(db_to_gain(0.0).unwrap(), 1.0);
     assert_eq!(db_to_gain(f32::NEG_INFINITY).unwrap(), 0.0);
-    assert_eq!(db_to_gain(f32::INFINITY).unwrap(), MAX_GAIN);
+    // +inf is not a gain, as `set_gain(+inf)` is not: both are NotFinite.
+    assert_eq!(db_to_gain(f32::INFINITY), Err(kaimix::Error::NotFinite));
     assert_eq!(db_to_gain(60.0).unwrap(), MAX_GAIN);
+    // Gains too small to be audible are 0, so no product is subnormal.
+    assert_eq!(db_to_gain(-800.0).unwrap(), 0.0);
+    assert_eq!(db_to_gain(-700.0).unwrap(), 0.0);
+    assert!(db_to_gain(-120.0).unwrap() > 0.0);
+    let mut w = Volume::new(1, 1.0e-35, 256).unwrap();
+    assert_eq!(w.current(), 0.0);
+    w.set_gain(1.0e-31).unwrap();
+    assert_eq!(w.target(), 0.0);
+    assert_eq!(Mixer::new(1.0e-35).unwrap().headroom(), 0.0);
+    let mut s = [1.0e-30f32; 4];
+    Volume::new(1, 1.0e-20, 256).unwrap().apply(&mut s).unwrap();
+    assert!(s.iter().all(|v| *v == 0.0 || v.is_normal()));
+    // The shortest ramp is MIN_RAMP frames, 5 ms at 48 kHz, not a click.
 }

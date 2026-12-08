@@ -26,10 +26,15 @@
 //!
 //! The signal is not delayed: output frame n is the input at time
 //! n * in_rate / out_rate, with silence before the first frame; the first
-//! output waits for `taps / 2` input frames to be read, which is a delay of
+//! output waits for `taps / 2 + 1` input frames to be read, which is a delay of
 //! work, not of time. [`Resampler::flush`] reads silence after the last frame
 //! until every output frame at a time before the end of the input is made, so
 //! an input of N frames gives exactly ceil(N * out / in) frames.
+//!
+//! Equal rates (a ratio of 1, however it is given) are a copy: no filter, no
+//! ring, no table, nothing lost above 0.84 of Nyquist, `taps()` is 0, and the
+//! samples are read as the crate docs say. A 48 kHz stream on a 48 kHz device
+//! is therefore bit-exact.
 
 use crate::Error;
 use alloc::sync::Arc;
@@ -120,8 +125,11 @@ pub struct Resampler {
     /// Input frames per output frame as `step / den`.
     step: u64,
     den: u64,
-    /// Kernel stretch: 1 / c, as a multiplier of the table's x.
+    /// The cutoff scale c = min(1, out/in): the table is read at `c * u` for a
+    /// tap `u` input frames from the output's time.
     cut: f32,
+    /// Equal rates: a copy.
+    pass: bool,
     /// Half the taps: `ceil(HALF / c)`.
     half: usize,
     /// The last `2 * half` input frames, interleaved, a ring.
@@ -196,7 +204,10 @@ impl Resampler {
             return Err(Error::Ratio);
         }
         // c = den / step when the rate falls (step > den), else 1.
-        let (cut, half) = if step > den {
+        let pass = step == den;
+        let (cut, half) = if pass {
+            (1.0, 0)
+        } else if step > den {
             let c = den as f64 / step as f64;
             (c as f32, libm::ceil(HALF as f64 / c) as usize)
         } else {
@@ -208,6 +219,7 @@ impl Resampler {
             step,
             den,
             cut,
+            pass,
             half,
             ring: vec![0.0; 2 * half * channels],
             coef: vec![0.0; 2 * half],
@@ -232,7 +244,7 @@ impl Resampler {
     }
 
     /// Taps of the filter: the work per output frame is this many table
-    /// lookups and this many multiply-adds a channel.
+    /// lookups and this many multiply-adds a channel. 0 for equal rates.
     pub fn taps(&self) -> usize {
         2 * self.half
     }
@@ -277,7 +289,7 @@ impl Resampler {
                     slot = 0;
                 }
             }
-            *o = acc * g;
+            *o = crate::flush_tiny(acc * g);
         }
         self.num += self.step;
         self.whole += self.num / self.den;
@@ -296,7 +308,7 @@ impl Resampler {
     /// the frames read and written; if `read` is short of `input` the output
     /// is full, and the rest goes in the next call. Empty buffers are fine.
     /// [`Error::Misaligned`] if either is not whole frames, and
-    /// [`Error::Flushed`] after a flush.
+    /// [`Error::Flushed`] after a flush. Samples are read as the crate docs say.
     pub fn process(&mut self, input: &[f32], output: &mut [f32]) -> Result<Progress, Error> {
         let ch = self.channels;
         if !input.len().is_multiple_of(ch) || !output.len().is_multiple_of(ch) {
@@ -304,6 +316,16 @@ impl Resampler {
         }
         if self.flushing {
             return Err(Error::Flushed);
+        }
+        if self.pass {
+            let n = input.len().min(output.len());
+            for (o, s) in output[..n].iter_mut().zip(input) {
+                *o = crate::clean(*s);
+            }
+            return Ok(Progress {
+                read: n / ch,
+                written: n / ch,
+            });
         }
         let (mut read, mut written) = (0, 0);
         let (in_frames, out_frames) = (input.len() / ch, output.len() / ch);
@@ -326,10 +348,15 @@ impl Resampler {
     /// Make the output frames the input's end still owes, reading silence
     /// after it: returns `(frames written, done)`. Call again with more room
     /// until `done`. After it `process` is [`Error::Flushed`] until `reset`.
+    /// [`Error::Misaligned`] if `output` is not whole frames.
     pub fn flush(&mut self, output: &mut [f32]) -> Result<(usize, bool), Error> {
         let ch = self.channels;
         if !output.len().is_multiple_of(ch) {
             return Err(Error::Misaligned);
+        }
+        if self.pass {
+            self.flushing = true;
+            return Ok((0, true));
         }
         if !self.flushing {
             self.flushing = true;

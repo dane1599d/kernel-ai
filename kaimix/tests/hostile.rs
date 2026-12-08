@@ -2,12 +2,12 @@
 //! workspace builds with `panic = "abort"` outside tests, so a panic here is a
 //! failure of the test, not a caught one.
 
-use kaimix::Error;
 use kaimix::channels::*;
 use kaimix::convert::*;
 use kaimix::mix::{MAX_STREAMS, Mixer};
 use kaimix::resample::*;
 use kaimix::volume::*;
+use kaimix::{Error, SAMPLE_LIMIT};
 
 mod common;
 
@@ -103,6 +103,36 @@ fn samples_that_are_not_numbers_are_silence_and_nothing_spreads() {
     let huge = vec![f32::MAX; 500];
     let y = common::run(&k, 44_100, 48_000, 1, &huge);
     assert_eq!(y.len(), 545);
+    // Held to SAMPLE_LIMIT, the sum of 64 taps (which add to 1 within the
+    // table's ripple) cannot pass twice it; removing the clamp would give inf.
+    assert!(
+        y.iter()
+            .all(|v| v.is_finite() && v.abs() <= 2.0 * kaimix::SAMPLE_LIMIT)
+    );
+    // Subnormal samples are 0, so are the products of the tiniest gains.
+    let tiny = vec![1.0e-40f32; 300];
+    assert!(
+        common::run(&k, 44_100, 48_000, 1, &tiny)
+            .iter()
+            .all(|v| *v == 0.0)
+    );
+    // The converters and converters' neighbours read the same way.
+    let mut st = [9.0f32; 6];
+    mono_to_stereo(&[f32::NAN, f32::INFINITY, f32::MAX], &mut st).unwrap();
+    assert_eq!(st, [0.0, 0.0, 0.0, 0.0, SAMPLE_LIMIT, SAMPLE_LIMIT]);
+    mono_to_stereo(&[1.0e-40], &mut st[..2]).unwrap();
+    assert_eq!(st[..2], [0.0, 0.0]);
+    let mut mono = [9.0f32; 2];
+    stereo_to_mono(&[f32::MAX, f32::MAX, f32::NAN, 1.0e-40], &mut mono).unwrap();
+    assert_eq!(mono, [SAMPLE_LIMIT, 0.0]);
+    // Equal rates are a copy, read the same way.
+    let mut same = Resampler::new(&k, 48_000, 48_000, 1).unwrap();
+    let mut out = [9.0f32; 5];
+    let p = same
+        .process(&[0.5, f32::NAN, f32::INFINITY, 1.0e-40, -0.25], &mut out)
+        .unwrap();
+    assert_eq!((p.read, p.written), (5, 5));
+    assert_eq!(out, [0.5, 0.0, 0.0, 0.0, -0.25]);
 }
 
 #[test]
@@ -155,6 +185,11 @@ fn the_mixer_caps_streams_and_checks_lengths() {
 #[test]
 fn volume_refuses_nan_and_clamps_the_rest() {
     assert_eq!(Volume::new(0, 1.0, 100).err(), Some(Error::Channels));
+    assert_eq!(
+        Volume::new(MAX_CHANNELS + 1, 1.0, 100).err(),
+        Some(Error::Channels)
+    );
+    assert!(Volume::new(MAX_CHANNELS, 1.0, 100).is_ok());
     assert_eq!(Volume::new(2, f32::NAN, 100).err(), Some(Error::NotFinite));
     assert_eq!(
         Volume::new(2, f32::INFINITY, 100).err(),
@@ -204,7 +239,8 @@ fn conversions_clamp_and_count() {
         Err(Error::Length)
     );
     assert_eq!(i24_packed_to_f32(&[], &mut []), Ok(()));
-    // f32 down: NaN is 0, infinities and huge values hold at the ends.
+    // f32 down, read as every sample is: NaN and infinities are 0 (silence,
+    // not full scale), huge finite values hold at the ends.
     let x = [
         f32::NAN,
         f32::INFINITY,
@@ -217,20 +253,20 @@ fn conversions_clamp_and_count() {
     ];
     let mut o = [7i16; 8];
     let q = f32_to_i16(&x, &mut o, None).unwrap();
-    assert_eq!(o, [0, 32767, -32768, 32767, -32768, 32767, -32768, 32767]);
-    assert_eq!(q.clipped, 6);
+    assert_eq!(o, [0, 0, 0, 32767, -32768, 32767, -32768, 32767]);
+    // 1e30, -1e30, 1.0 (32768 does not fit) and 2.0.
+    assert_eq!(q.clipped, 4);
     let mut d = Dither::new(1);
     f32_to_i16(&x, &mut o, Some(&mut d)).unwrap();
-    assert_eq!(o[1..5], [32767, -32768, 32767, -32768]);
+    assert!(
+        o[1] != 32767 && o[2] != -32768,
+        "infinity is silence: {o:?}"
+    );
+    assert_eq!(o[3..5], [32767, -32768]);
     let mut o24 = [0i32; 8];
     let q = f32_to_i24(&x, &mut o24).unwrap();
-    assert_eq!(
-        o24,
-        [
-            0, I24_MAX, I24_MIN, I24_MAX, I24_MIN, I24_MAX, I24_MIN, I24_MAX
-        ]
-    );
-    assert_eq!(q.clipped, 6);
+    assert_eq!(o24, [0, 0, 0, I24_MAX, I24_MIN, I24_MAX, I24_MIN, I24_MAX]);
+    assert_eq!(q.clipped, 4);
 }
 
 #[test]
@@ -295,9 +331,19 @@ fn a_spray_of_strange_inputs_breaks_nothing() {
             let mut y = vec![0.0f32; (next() as usize % 400) * ch];
             let aligned = x.len().is_multiple_of(ch);
             match r.process(&x, &mut y) {
-                Ok(p) => assert!(y[..p.written * ch].iter().all(|s| s.is_finite())),
-                Err(e) => assert!(!aligned || e == Error::Misaligned),
+                Ok(p) => {
+                    assert!(aligned);
+                    assert!(y[..p.written * ch].iter().all(|s| s.is_finite()));
+                }
+                Err(e) => assert!(!aligned && e == Error::Misaligned),
             }
+            // The channel converters, too: finite out, whatever goes in.
+            let mut st = vec![0.0f32; 2 * x.len()];
+            mono_to_stereo(&x, &mut st).unwrap();
+            assert!(st.iter().all(|s| s.is_finite()));
+            let mut mo = vec![0.0f32; x.len() / 2];
+            let _ = stereo_to_mono(&x[..x.len() / 2 * 2], &mut mo);
+            assert!(mo.iter().all(|s| s.is_finite()));
             let mut z = x.clone();
             match v.apply(&mut z) {
                 Ok(()) => assert!(z.iter().all(|s| s.is_finite())),

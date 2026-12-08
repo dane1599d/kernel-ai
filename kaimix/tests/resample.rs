@@ -239,3 +239,39 @@ fn taps_follow_the_ratio() {
     assert_eq!(taps(96_000, 48_000), 128);
     assert_eq!(taps(16_000, 1_000), 1024);
 }
+
+#[test]
+fn equal_rates_are_a_bit_exact_copy() {
+    let k = kernel();
+    for rate in [44_100u32, 48_000, 96_000] {
+        for ch in [1usize, 2, 8] {
+            let x: Vec<f32> = (0..ch * 777)
+                .map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0)
+                .collect();
+            let y = run(&k, rate, rate, ch, &x);
+            assert_eq!(y, x, "{rate} {ch}");
+            let mut r = Resampler::new(&k, rate, rate, ch).unwrap();
+            assert_eq!(r.taps(), 0);
+            // In small pieces and a small output buffer: the same samples, and
+            // what does not fit stays unread.
+            let mut got = Vec::new();
+            let mut out = vec![0.0f32; 5 * ch];
+            let mut at = 0;
+            while at < x.len() {
+                let p = r.process(&x[at..], &mut out).unwrap();
+                assert_eq!(p.read, p.written);
+                assert!(p.read <= 5);
+                got.extend_from_slice(&out[..p.written * ch]);
+                at += p.read * ch;
+            }
+            assert_eq!(got, x);
+            assert_eq!(r.flush(&mut out).unwrap(), (0, true));
+        }
+    }
+    // A ratio of 1 any other way is the same.
+    let r = Resampler::with_ratio(&k, 1.0, 2).unwrap();
+    assert_eq!(r.taps(), 0);
+    // The passband that the filter would have cost is intact: 21 kHz at 48.
+    let x = sine(48_000, 21_000.0, 0.5, 0.0, 0, 4_800);
+    assert_eq!(run(&k, 48_000, 48_000, 1, &x), x);
+}

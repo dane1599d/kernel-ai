@@ -147,3 +147,63 @@ fn mono_and_stereo() {
     mono_to_stereo(&[], &mut []).unwrap();
     stereo_to_mono(&[], &mut []).unwrap();
 }
+
+#[test]
+fn an_i32_at_a_source_depth_goes_to_full_scale() {
+    // 8, 12, 16, 20 and 24 bits, as kaiaudio hands them over.
+    for bits in [8u8, 12, 16, 20, 24, 32] {
+        let max = (1i64 << (bits - 1)) - 1;
+        let min = -(1i64 << (bits - 1));
+        let v = [min as i32, -1, 0, 1, max as i32];
+        let mut f = [0.0f32; 5];
+        assert_eq!(i32_to_f32(&v, bits, &mut f), Ok(0));
+        assert_eq!(f[0], -1.0, "{bits}");
+        assert_eq!(f[2], 0.0);
+        assert!(f[4] > 0.99 && f[4] <= 1.0);
+        // Depth 16 is i16_to_f32's answer; 24 is i24_to_f32's.
+        if bits == 16 {
+            let mut g = [0.0f32; 5];
+            i16_to_f32(&v.map(|x| x as i16), &mut g).unwrap();
+            assert_eq!(f, g);
+        }
+        if bits == 24 {
+            let mut g = [0.0f32; 5];
+            i24_to_f32(&v, &mut g).unwrap();
+            assert_eq!(f, g);
+        }
+    }
+    // A 20-bit sample is not 24 dB quiet: full scale is 2^19.
+    let mut f = [0.0f32; 1];
+    i32_to_f32(&[1 << 18], 20, &mut f).unwrap();
+    assert_eq!(f[0], 0.5);
+    // Out of the depth's range: clamped and counted.
+    let mut f = [0.0f32; 4];
+    assert_eq!(i32_to_f32(&[128, -129, 127, -128], 8, &mut f), Ok(2));
+    assert_eq!(f, [127.0 / 128.0, -1.0, 127.0 / 128.0, -1.0]);
+    assert_eq!(i32_to_f32(&[i32::MAX, i32::MIN], 32, &mut f[..2]), Ok(0));
+    // Depths that are not.
+    assert_eq!(i32_to_f32(&[0], 0, &mut f[..1]), Err(kaimix::Error::Depth));
+    assert_eq!(i32_to_f32(&[0], 33, &mut f[..1]), Err(kaimix::Error::Depth));
+    assert_eq!(
+        i32_to_f32(&[0], 255, &mut f[..1]),
+        Err(kaimix::Error::Depth)
+    );
+    assert_eq!(
+        i32_to_f32(&[0, 0], 16, &mut f[..1]),
+        Err(kaimix::Error::Length)
+    );
+    assert_eq!(i32_to_f32(&[], 16, &mut []), Ok(0));
+    assert_eq!(i32_to_f32(&[0], 1, &mut f[..1]), Ok(1 - 1));
+}
+
+#[test]
+fn i24_to_i16_counts_its_clamped_input() {
+    let x = [0, I24_MAX + 1, I24_MIN - 1, i32::MAX, 5];
+    let mut o = [0i16; 5];
+    let q = i24_to_i16(&x, &mut o, None).unwrap();
+    assert_eq!(q.clamped_input, 3);
+    assert_eq!(o[3], 32767);
+    // An in-range input at the top is not clamped, though it clips going down.
+    let q = i24_to_i16(&[I24_MAX], &mut o[..1], None).unwrap();
+    assert_eq!((q.clamped_input, q.clipped), (0, 1));
+}

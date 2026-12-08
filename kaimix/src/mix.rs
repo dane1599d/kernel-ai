@@ -62,13 +62,14 @@ impl Default for Mixer {
 
 impl Mixer {
     /// A mixer whose headroom is `headroom`, linear: 0.5 is -6 dB. NaN or
-    /// infinite is [`Error::NotFinite`]; otherwise it is clamped to 0.0..=1.0.
+    /// infinite is [`Error::NotFinite`]; otherwise it is clamped to 0.0..=1.0 (and is 0 under 1e-30).
     pub fn new(headroom: f32) -> Result<Mixer, Error> {
         if !headroom.is_finite() {
             return Err(Error::NotFinite);
         }
+        let h = headroom.clamp(0.0, 1.0);
         Ok(Mixer {
-            headroom: headroom.clamp(0.0, 1.0),
+            headroom: if h < crate::MIN_GAIN { 0.0 } else { h },
         })
     }
 
@@ -103,7 +104,7 @@ impl Mixer {
             if v.abs() > KNEE {
                 m.bent += 1;
             }
-            *o = soft_clip(v);
+            *o = crate::flush_tiny(soft_clip(v));
         }
         Ok(m)
     }
