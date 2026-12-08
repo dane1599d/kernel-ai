@@ -718,7 +718,7 @@ fn shown_reply(reply: &[u8]) -> Option<Waiting> {
     for (lead, part) in [("=", shown.header), (" ", shown.text)] {
         for line in part.lines() {
             lines.extend(
-                wrap(line, width)
+                wrap(&termcore::spaces::visible_spaces(line), width)
                     .into_iter()
                     .map(|row| format!("{lead} {row}")),
             );

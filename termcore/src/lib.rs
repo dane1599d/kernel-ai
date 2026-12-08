@@ -24,4 +24,5 @@ pub mod once;
 pub mod plain;
 pub mod route;
 pub mod screenlog;
+pub mod spaces;
 pub mod style;
