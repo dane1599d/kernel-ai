@@ -89,9 +89,10 @@ fn ascii_lower(b: &[u8]) -> String {
 impl Mime {
     /// Parses a `Content-Type` value. Our own ceilings do not make it fail
     /// where the standard would not: a value past `max_mime` is read as far
-    /// as `max_mime` (`truncated`), and parameters past `max_params` are
-    /// counted in `dropped`. Only a type and subtype that do not fit are
-    /// `TooLong`, so a caller can tell that apart from a type that is
+    /// as `max_mime` (`truncated`) when a `;` after the subtype lies inside that
+    /// (or only white space follows), and parameters past `max_params` are
+    /// counted in `dropped`. A value whose subtype is not ended by a `;` inside
+    /// `max_mime` and is followed by more than white space is `TooLong`, so a caller can tell that apart from a type that is
     /// malformed.
     pub fn parse(input: &[u8], l: &Limits) -> Result<Mime, Error> {
         let mut start = 0;
@@ -101,10 +102,14 @@ impl Mime {
         let input = &input[start..];
         if input.len() > l.max_mime {
             let cut = &input[..l.max_mime];
-            // The cut must fall after the subtype, or the essence is a prefix
-            // of another one.
+            // The cut is read if a `;` after the `/` ends the subtype inside
+            // it, so type and subtype are whole, or if only white space
+            // follows it (the value is then the type with trailing space,
+            // which the standard trims). Otherwise the subtype of the whole
+            // value runs past the cut: `text/html`, 5000 spaces and `x` is not
+            // a type, and reading the cut would call it `text/html`.
             let after = cut.iter().position(|&c| c == b'/').map_or(0, |i| i + 1);
-            if !cut[after..].iter().any(|&c| c == b';' || is_ws(c)) {
+            if !cut[after..].contains(&b';') && !input[l.max_mime..].iter().all(|&c| is_ws(c)) {
                 return Err(Error::TooLong);
             }
             let mut m = Mime::parse_in(cut, l).map_err(|_| Error::TooLong)?;

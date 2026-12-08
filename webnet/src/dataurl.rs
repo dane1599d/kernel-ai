@@ -22,6 +22,9 @@
 //!   not fit, or whose cut leaves no `;` or space after the `/`, is read as one
 //!   that does not parse: the default type. The work on a type is bounded by
 //!   those 4096 bytes, not by the length of the URL.
+//!   A type longer than that is read only if a `;` ends its subtype within the
+//!   4096 bytes or nothing but spaces follows them (`text/html`, 5000 spaces
+//!   and `x` is the default type, not `text/html`).
 //! - A control or non-ASCII byte in the type is read as the URL parser writes it,
 //!   `%XX` (`charset=é` is the value `%C3%A9`). The other encode sets are not
 //!   applied: after a `?` in the type the query set would also encode a space,
@@ -157,13 +160,21 @@ fn parse_type(t: &[u8]) -> Mime {
     let default =
         || Mime::parse(DEFAULT_TYPE.as_bytes(), &limits).expect("the default type is a valid type");
     // Only the first `max_mime` bytes are read, and encoding keeps prefixes, so
-    // cutting before it gives the same type with work bounded by that.
-    let t = &t[..t.len().min(limits.max_mime + 1)];
+    // cutting before it gives the same type with work bounded by that. What is
+    // cut off still matters to kaisniff: a cut with no `;` is the type only if
+    // nothing but spaces follows, so a byte that is not a space is kept as a
+    // marker (`text/html`, 5000 spaces and `x` is not `text/html`).
+    let cut = limits.max_mime + 1;
+    let rest_is_spaces = t.get(cut..).is_none_or(|r| r.iter().all(|&b| b == b' '));
+    let t = &t[..t.len().min(cut)];
     let mut v = Vec::new();
     if t.first() == Some(&b';') {
         v.extend_from_slice(b"text/plain");
     }
     v.extend_from_slice(&encode_c0(t));
+    if !rest_is_spaces {
+        v.push(b'x');
+    }
     Mime::parse(&v, &limits).unwrap_or_else(|_| default())
 }
 
