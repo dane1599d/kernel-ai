@@ -12,6 +12,13 @@
 # compile; two heads on a line are two PRs that clash only together). At the
 # Nth wait for a batch's CI, $T/on-ci-wait-N runs once (a lane acting while CI
 # runs); at the next wait for a fluency run, $T/on-fluency-wait runs once.
+# $T/ci-runs, when it exists, is the ci.yml run listing (`id status conclusion`
+# lines, newest first). `gh pr reopen` swaps $T/ci-after-reopen in for it, but
+# only after a bare `gh pr close` (on GitHub, reopening an open PR sends no
+# event), and keeps the resume state it found in $T/state-at-reopen;
+# $T/reopen-fails fails it, and $T/kill-on-reopen kills the batch-ff.sh in
+# $T/ffpid there once. `gh workflow run` of a workflow other than the fluency
+# gate swaps $T/others-after-dispatch in for $T/others.
 # $T/prs/<n>/lagging-head is what headRefOid answers while GitHub lags a push;
 # $T/edit-fails fails `gh pr edit`; $T/jobs-empty makes a run's job listing empty.
 T=${STUB_T:?}
@@ -74,13 +81,22 @@ case "$1 $2" in
         for d in "$T"/prs/*; do n=$(basename "$d"); [ "$(st $n)" = OPEN ] && { pr $n base; pr $n branch; }; done; true;;
     esac;;
   "pr edit") [ -f "$T/edit-fails" ] && exit 1; case "$a" in *"--remove-label batch-ready"*) : > "$T/prs/$3/labels";; esac;;
-  "pr ready"|"pr close"|"pr comment"|"run cancel"|"run rerun") :;;
+  "pr close") case "$a" in *--comment*) ;; *) touch "$T/closed-bare";; esac;;
+  "pr reopen")
+    cp "$T/state/current-batch" "$T/state-at-reopen" 2>/dev/null
+    [ -f "$T/kill-on-reopen" ] && { rm -f "$T/kill-on-reopen"; kill -9 $(cat "$T/ffpid"); exit 1; }
+    [ -f "$T/reopen-fails" ] && exit 1
+    if [ -f "$T/closed-bare" ]; then
+      rm -f "$T/closed-bare"
+      [ -f "$T/ci-after-reopen" ] && mv "$T/ci-after-reopen" "$T/ci-runs"
+    fi; :;;
+  "pr ready"|"pr comment"|"run cancel"|"run rerun") :;;
   "run list")
     case "$a" in
       *ci.yml*)
         n=$(( $(cat "$T/ci-waits" 2>/dev/null || echo 0) + 1 )); echo $n > "$T/ci-waits"
         [ -f "$T/on-ci-wait-$n" ] && bash "$T/on-ci-wait-$n"
-        echo "123 completed";;
+        if [ -f "$T/ci-runs" ]; then cat "$T/ci-runs"; else echo "123 completed success"; fi;;
       *fluency-model*)
         # Moved aside first: a hook may leave one for the next fluency wait.
         [ -f "$T/on-fluency-wait" ] && { mv "$T/on-fluency-wait" "$T/fluency-hook"; bash "$T/fluency-hook"; }
@@ -101,6 +117,10 @@ case "$1 $2" in
          for j in "Format, lint" "Boot test (kvm, shard 1)" "Boot test (kvm, shard 2)" "Boot test (kvm, shard 3)" "Boot test (tcg, shard 1)" "Boot test (tcg, shard 2)" "Boot test (tcg, shard 3)" "Boot test (tcg, shard 4)" "Observe determinism 1" "Observe determinism 2" "Observe determinism 3"; do
            r=${CI_RESULT:-success}; [ -n "${CI_SKIP_BOOT:-}" ] && [ "$j" != "Format, lint" ] && r=skipped; echo "$j=$r"; done;;
     esac;;
-  "workflow run") echo dispatched >> "$T/fluency-dispatches";;
+  "workflow run")
+    case "$a" in
+      *fluency-model*) echo dispatched >> "$T/fluency-dispatches";;
+      *) [ -f "$T/others-after-dispatch" ] && mv "$T/others-after-dispatch" "$T/others"; :;;
+    esac;;
   *) echo "stub gh: unhandled $a" >&2; exit 1;;
 esac
