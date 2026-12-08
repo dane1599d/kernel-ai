@@ -64,6 +64,9 @@ const CMOS_RAM: core::ops::RangeInclusive<u8> = 0x0E..=0x7F;
 const RESET_REG_SUP: u32 = 1 << 10;
 /// Flags bit 8: the PM timer's counter is 32 bits.
 const TMR_VAL_EXT: u32 = 1 << 8;
+/// Flags bit 20: a hardware-reduced ACPI machine, whose fixed hardware
+/// fields (CENTURY among them) mean nothing.
+const HW_REDUCED_ACPI: u32 = 1 << 20;
 
 /// Reads `fadt` (a whole, checked table) into `platform`. IAPC_BOOT_ARCH exists
 /// from revision 2 on; an older FADT, like none at all, leaves the 8042 and the
@@ -77,10 +80,11 @@ pub(crate) fn apply(fadt: &[u8], platform: &mut Platform) {
         platform.no_8042 = arch & BOOT_ARCH_8042 == 0;
         platform.no_cmos_rtc = arch & BOOT_ARCH_NO_CMOS_RTC != 0;
     }
+    let reduced = fadt.len() >= FLAGS + 4 && u32_at(fadt, FLAGS) & HW_REDUCED_ACPI != 0;
     platform.rtc_century = fadt
         .get(CENTURY)
         .copied()
-        .filter(|at| CMOS_RAM.contains(at));
+        .filter(|at| CMOS_RAM.contains(at) && !reduced);
     platform.pm_timer = pm_timer(fadt);
     if fadt.len() > RESET_VALUE && u32_at(fadt, FLAGS) & RESET_REG_SUP != 0 {
         let register = Gas {
@@ -205,8 +209,28 @@ mod tests {
         assert_eq!(at(0x80), None, "past the standard bank");
         assert_eq!(at(0xFF), None);
         let mut platform = Platform::default();
-        apply(&fadt(5, 0, 0, 1, 0)[..CENTURY], &mut platform);
+        let mut short = fadt(5, 0, 0, 1, 0);
+        short[CENTURY] = 0x32;
+        apply(&short[..CENTURY], &mut platform);
         assert_eq!(platform.rtc_century, None, "a FADT too short for CENTURY");
+        // CENTURY is in ACPI 1.0's FADT too, unlike IAPC_BOOT_ARCH.
+        let mut first = fadt(1, 0, 0, 1, 0);
+        first[CENTURY] = 0x32;
+        let mut platform = Platform::default();
+        apply(&first, &mut platform);
+        assert_eq!(platform.rtc_century, Some(0x32));
+    }
+
+    #[test]
+    fn a_hardware_reduced_machine_has_no_century_register() {
+        let mut t = fadt(6, 0, HW_REDUCED_ACPI, 1, 0);
+        t[CENTURY] = 0x32;
+        let mut platform = Platform::default();
+        apply(&t, &mut platform);
+        assert_eq!(platform.rtc_century, None);
+        t[FLAGS..FLAGS + 4].copy_from_slice(&0u32.to_le_bytes());
+        apply(&t, &mut platform);
+        assert_eq!(platform.rtc_century, Some(0x32));
     }
 
     #[test]

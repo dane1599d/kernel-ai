@@ -12,7 +12,9 @@
 //! - The two-digit year needs a century, and nothing guesses one: either the
 //!   FADT names the CMOS byte that holds it ([`Century::Register`], checked
 //!   to be 19 to 21), or the caller states the window the year falls in
-//!   ([`Century::Window`]).
+//!   ([`Century::Window`]). A century register that reads 0 is taken for
+//!   none, and the window the caller stated with it is used
+//!   ([`Source::EmptyRegister`]).
 //! - The chip updates its registers once a second, with update-in-progress
 //!   (UIP) set in status register A meanwhile. Each read waits for UIP to
 //!   clear, a bounded number of polls, and the registers are read until two
@@ -23,6 +25,8 @@
 //! The registers are taken as UTC, as the firmware the kernel boots on keeps
 //! them (QEMU's `-rtc base=utc`); a machine that keeps local time reads
 //! wrong by its offset until a network clock corrects it.
+//!
+//! The kernel only logs the reading today; nothing keeps time from it yet.
 //!
 //! Written from the MC146818A data sheet and ACPI 6.5 table 5.9 (the FADT's
 //! CENTURY and IAPC_BOOT_ARCH).
@@ -63,7 +67,7 @@ pub const BINARY: u8 = 1 << 2;
 pub const PM: u8 = 1 << 7;
 
 /// Polls of UIP, [`POLL_US`] apart, before a read gives up: 20 ms in all,
-/// ten times the longest update the data sheet allows.
+/// ten times the longest update the data sheet allows (the tests pin it).
 pub const UIP_POLLS: u32 = 2_000;
 pub const POLL_US: u32 = 10;
 /// Reads before the registers must have read the same twice in a row.
@@ -81,8 +85,9 @@ pub trait Cmos {
 /// Where the century comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Century {
-    /// The CMOS byte the FADT's CENTURY names, in the clock's BCD or binary.
-    Register(u8),
+    /// The CMOS byte at `at` the FADT's CENTURY names, in the clock's BCD or
+    /// binary; `window` stands in when that byte reads 0.
+    Register { at: u8, window: u16 },
     /// No century register: the two-digit year is taken to fall in the
     /// hundred years from this one (2000 for 2000 to 2099).
     Window(u16),
@@ -90,13 +95,27 @@ pub enum Century {
 
 impl Century {
     /// The century the FADT's CENTURY index gives: its register when the
-    /// index names a byte of CMOS RAM, else `window`.
+    /// index names a byte of CMOS RAM, with `window` for when it reads 0;
+    /// else `window`.
     pub fn from_fadt(index: Option<u8>, window: u16) -> Self {
         match index {
-            Some(at) if (reg::FIRST_RAM..=reg::LAST_RAM).contains(&at) => Century::Register(at),
+            Some(at) if (reg::FIRST_RAM..=reg::LAST_RAM).contains(&at) => {
+                Century::Register { at, window }
+            }
             _ => Century::Window(window),
         }
     }
+}
+
+/// Where a reading's century came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The century register at this index.
+    Register(u8),
+    /// The stated window: no century register.
+    Window(u16),
+    /// The century register at `at` read 0, so the window `window`.
+    EmptyRegister { at: u8, window: u16 },
 }
 
 /// Why the clock was not read.
@@ -113,8 +132,12 @@ pub enum Error {
     BadMonth(u8),
     /// A two-digit year past 99 (a binary clock's).
     BadYear(u8),
-    /// A century register below 19 or above 21.
+    /// A century register whose decoded value is below 19 or above 21 (and
+    /// not 0, which means no century).
     BadCentury(u8),
+    /// [`decode`] given [`Century::Register`] and a [`Raw`] with no century
+    /// byte read: a caller's mistake, which [`read`] never makes.
+    MissingCentury(u8),
     /// A century register index that is not CMOS RAM (0x0E to 0x7F).
     BadCenturyIndex(u8),
     /// A window that does not start a hundred years from 1970 to 2100.
@@ -139,11 +162,36 @@ impl Error {
             Error::BadMonth(_) => "a month out of range",
             Error::BadYear(_) => "a year past 99",
             Error::BadCentury(_) => "a century register out of range",
+            Error::MissingCentury(_) => "no century byte was read for the register",
             Error::BadCenturyIndex(_) => "a century register that is not CMOS RAM",
             Error::BadWindow(_) => "a year window out of range",
             Error::BeforeEpoch(_) => "a date before 1970",
             Error::UpdateStuck => "update-in-progress never cleared",
             Error::Unsettled => "no two reads agreed",
+        }
+    }
+}
+
+impl core::fmt::Display for Error {
+    /// The text, and what was wrong: a raw byte in hex, a decoded field in
+    /// decimal.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let text = self.text();
+        match *self {
+            Error::BadBcd(byte) => write!(f, "{text} ({byte:#04x})"),
+            Error::BadSecond(n) => write!(f, "{text} (second {n})"),
+            Error::BadMinute(n) => write!(f, "{text} (minute {n})"),
+            Error::BadHour(n) => write!(f, "{text} (hour {n})"),
+            Error::BadDay(n) => write!(f, "{text} (day {n})"),
+            Error::BadMonth(n) => write!(f, "{text} (month {n})"),
+            Error::BadYear(n) => write!(f, "{text} (year {n})"),
+            Error::BadCentury(n) => write!(f, "{text} (century {n})"),
+            Error::BadCenturyIndex(at) | Error::MissingCentury(at) => {
+                write!(f, "{text} (CMOS {at:#04x})")
+            }
+            Error::BadWindow(first) => write!(f, "{text} (from {first})"),
+            Error::BeforeEpoch(year) => write!(f, "{text} ({year})"),
+            Error::UpdateStuck | Error::Unsettled => write!(f, "{text}"),
         }
     }
 }
@@ -173,7 +221,8 @@ pub struct Reading {
     pub binary: bool,
     /// The hours were 24-hour.
     pub hours_24: bool,
-    pub century: Century,
+    /// Where the century came from.
+    pub source: Source,
 }
 
 /// A BCD byte's value, or `byte` itself when the clock is binary.
@@ -209,7 +258,18 @@ fn hour(byte: u8, binary: bool, hours_24: bool) -> Result<u8, Error> {
     })
 }
 
-/// Decodes `raw`, with its century from `century`.
+/// The year `two` falls in within the hundred years from `first`.
+fn windowed(first: u16, two: u8) -> Result<u16, Error> {
+    if !(1970..=2100).contains(&first) {
+        return Err(Error::BadWindow(first));
+    }
+    let year = first - first % 100 + u16::from(two);
+    Ok(if year < first { year + 100 } else { year })
+}
+
+/// Decodes `raw`, with its century from `century`. With
+/// [`Century::Register`], `raw.century` must hold the byte read from it
+/// ([`Error::MissingCentury`] otherwise), as [`read`] reads it.
 pub fn decode(raw: &Raw, century: Century) -> Result<Reading, Error> {
     let binary = raw.status_b & BINARY != 0;
     let hours_24 = raw.status_b & HOURS_24 != 0;
@@ -218,25 +278,23 @@ pub fn decode(raw: &Raw, century: Century) -> Result<Reading, Error> {
     let hour = hour(raw.hour, binary, hours_24)?;
     let month = within(value(raw.month, binary)?, 1, 12, Error::BadMonth)?;
     let two = within(value(raw.year, binary)?, 0, 99, Error::BadYear)?;
-    let year = match century {
-        Century::Register(at) => {
+    let (year, source) = match century {
+        Century::Register { at, window } => {
             if !(reg::FIRST_RAM..=reg::LAST_RAM).contains(&at) {
                 return Err(Error::BadCenturyIndex(at));
             }
-            let byte = raw.century.ok_or(Error::BadCenturyIndex(at))?;
-            let hundreds = value(byte, binary)?;
-            if !(19..=21).contains(&hundreds) {
-                return Err(Error::BadCentury(byte));
+            let byte = raw.century.ok_or(Error::MissingCentury(at))?;
+            match value(byte, binary)? {
+                // A register the firmware never set: no century after all.
+                0 => (windowed(window, two)?, Source::EmptyRegister { at, window }),
+                hundreds @ 19..=21 => (
+                    u16::from(hundreds) * 100 + u16::from(two),
+                    Source::Register(at),
+                ),
+                hundreds => return Err(Error::BadCentury(hundreds)),
             }
-            u16::from(hundreds) * 100 + u16::from(two)
         }
-        Century::Window(first) => {
-            if !(1970..=2100).contains(&first) {
-                return Err(Error::BadWindow(first));
-            }
-            let year = first - first % 100 + u16::from(two);
-            if year < first { year + 100 } else { year }
-        }
+        Century::Window(first) => (windowed(first, two)?, Source::Window(first)),
     };
     if year < 1970 {
         return Err(Error::BeforeEpoch(year));
@@ -250,7 +308,7 @@ pub fn decode(raw: &Raw, century: Century) -> Result<Reading, Error> {
         unix: time.seconds() as u64,
         binary,
         hours_24,
-        century,
+        source,
     })
 }
 
@@ -276,7 +334,7 @@ fn snapshot(cmos: &mut impl Cmos, century: Century) -> Result<Raw, Error> {
         month: cmos.read(reg::MONTH),
         year: cmos.read(reg::YEAR),
         century: match century {
-            Century::Register(at) if (reg::FIRST_RAM..=reg::LAST_RAM).contains(&at) => {
+            Century::Register { at, .. } if (reg::FIRST_RAM..=reg::LAST_RAM).contains(&at) => {
                 Some(cmos.read(at))
             }
             _ => None,
@@ -289,7 +347,7 @@ fn snapshot(cmos: &mut impl Cmos, century: Century) -> Result<Raw, Error> {
 /// decoded. At most [`MAX_READS`] reads, each after at most [`UIP_POLLS`]
 /// polls of UIP.
 pub fn read(cmos: &mut impl Cmos, century: Century) -> Result<Reading, Error> {
-    if let Century::Register(at) = century
+    if let Century::Register { at, .. } = century
         && !(reg::FIRST_RAM..=reg::LAST_RAM).contains(&at)
     {
         return Err(Error::BadCenturyIndex(at));
