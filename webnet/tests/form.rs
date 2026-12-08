@@ -200,7 +200,10 @@ fn charset_is_utf_8_only() {
     assert_eq!(accept_charset(""), Ok(()));
     assert_eq!(accept_charset("   "), Ok(()));
     assert_eq!(accept_charset("utf-8"), Ok(()));
-    assert_eq!(accept_charset("iso-8859-1 utf-8"), Ok(()));
+    // The first label decides, as the first one HTML knows would: iso-8859-1 is
+    // windows-1252 there, so it is refused here, not read as UTF-8.
+    assert_eq!(accept_charset("iso-8859-1 utf-8"), Err(Error::Charset));
+    assert_eq!(accept_charset("x-bogus utf-8"), Err(Error::Charset));
     assert_eq!(accept_charset("UTF-8\tiso-8859-1\n"), Ok(()));
     assert_eq!(accept_charset("iso-8859-1"), Err(Error::Charset));
     assert_eq!(accept_charset("iso-8859-1 shift_jis"), Err(Error::Charset));

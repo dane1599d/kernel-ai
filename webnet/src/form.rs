@@ -12,7 +12,12 @@
 //!   type that has a byte outside U+0020 to U+007E is read as none.
 //! - [`submit_text_plain`] is `enctype="text/plain"`: `name=value` and CR LF.
 //! - [`check_charset`] and [`accept_charset`]: the form's encoding is UTF-8 and
-//!   nothing else; any other label is [`Error::Charset`].
+//!   nothing else; any other label is [`Error::Charset`]. `accept-charset` is
+//!   read more strictly than HTML does (only a first label that is UTF-8 passes).
+//!
+//! A file entry's value is its file name in every encoding but multipart: the
+//! urlencoded and `text/plain` functions take `(name, value)` strings, and a
+//! caller with a file input passes the file name as the value (HTML's rule).
 //!
 //! Lone surrogates. HTML turns every string of an entry into a scalar value
 //! string before it is encoded: a lone surrogate becomes U+FFFD. A Rust `&str`
@@ -93,26 +98,21 @@ pub fn check_charset(label: &str) -> Result<(), Error> {
 }
 
 /// The `accept-charset` attribute: labels separated by ASCII white space. An
-/// empty list is the default, UTF-8; otherwise one of them must be a UTF-8
-/// label, and a list with none is refused. This is stricter than HTML's
-/// "selecting a form submission encoding": a browser skips labels it does not
-/// know, takes the first it does (so `iso-8859-1 utf-8` is windows-1252 there),
-/// and submits UTF-16 labels and unknown ones as UTF-8. Here an encoding other
-/// than UTF-8 is refused by name (a list that names only others, or only
-/// unknown labels, is [`Error::Charset`]) rather than guessed at; the full label
-/// table is out of scope for this crate.
+/// empty list is the default, UTF-8; otherwise the **first** label must be a
+/// UTF-8 one, and anything else is [`Error::Charset`]. HTML's "selecting a form
+/// submission encoding" takes the first label it knows (so `iso-8859-1 utf-8`
+/// is windows-1252 there, and here it is refused), skips labels it does not
+/// know (here they are refused, since an unknown first label is not UTF-8), and
+/// submits UTF-16 labels as UTF-8 (here refused). It differs from HTML on those
+/// two, by being stricter: an encoding other than UTF-8 is refused by name
+/// rather than guessed at. The full label table is out of scope for this crate.
 pub fn accept_charset(list: &str) -> Result<(), Error> {
     let mut tokens = list
         .split([' ', '\t', '\n', '\x0c', '\r'])
-        .filter(|t| !t.is_empty())
-        .peekable();
-    if tokens.peek().is_none() {
-        return Ok(());
-    }
-    if tokens.any(|t| check_charset(t).is_ok()) {
-        Ok(())
-    } else {
-        Err(Error::Charset)
+        .filter(|t| !t.is_empty());
+    match tokens.next() {
+        None => Ok(()),
+        Some(first) => check_charset(first),
     }
 }
 
@@ -219,7 +219,8 @@ pub fn serialize(pairs: &[(&str, &str)], l: &Limits) -> Result<String, Error> {
 }
 
 /// The form submission's urlencoded body (or GET query): [`serialize`] with
-/// each lone CR or LF in a name or value made CR LF first. The newlines are
+/// each lone CR or LF in a name or value made CR LF first. For a file input the
+/// value is the file name (HTML's rule), which the caller passes. The newlines are
 /// written as they are encoded, so nothing is copied or normalized ahead of
 /// the cap.
 pub fn submit_urlencoded(pairs: &[(&str, &str)], l: &Limits) -> Result<String, Error> {
@@ -229,7 +230,8 @@ pub fn submit_urlencoded(pairs: &[(&str, &str)], l: &Limits) -> Result<String, E
 /// The form submission's `text/plain` body (HTML section 4.10.21.9, for
 /// `enctype="text/plain"`, which is not for machines to read back): each pair
 /// is `name=value` and CR LF, lone CR and LF in a name or value made CR LF, and
-/// nothing is escaped. Limits as [`serialize`].
+/// nothing is escaped. For a file input the value is the file name (HTML's
+/// rule), which the caller passes. Limits as [`serialize`].
 pub fn submit_text_plain(pairs: &[(&str, &str)], l: &Limits) -> Result<String, Error> {
     if pairs.len() > l.max_fields {
         return Err(Error::TooManyFields);
@@ -497,7 +499,10 @@ fn put_text(body: &mut Vec<u8>, s: &str, max: usize, f: &mut Finder<'_>) -> Resu
 /// every string value have lone CR and LF made CR LF, names and file names are
 /// escaped, and each part follows `--boundary` and a CR LF. The delimiter must not
 /// occur in any byte the caller supplied ([`Error::BoundaryInBody`]; the
-/// encoder's own header text is not searched). Every piece is counted against
+/// encoder's own header text is not searched; neither is the stream type that
+/// replaces an invalid one). The types of all the file entries together may not
+/// be longer than [`Limits::max_bytes`], even when they are replaced, as the look
+/// at each is charged to it. Every piece is counted against
 /// [`Limits::max_bytes`] before it is written, so the body is never held past
 /// the cap whatever the entries are, aliased or not.
 pub fn multipart_with_boundary(
@@ -514,6 +519,7 @@ pub fn multipart_with_boundary(
     let max = l.max_bytes;
     let mut finder = Finder::new(boundary.as_bytes());
     let mut body: Vec<u8> = Vec::new();
+    let mut scanned = 0usize;
     let delimiter = |body: &mut Vec<u8>| -> Result<(), Error> {
         put(body, b"--", max, None)?;
         put(body, boundary.as_bytes(), max, None)
@@ -544,15 +550,22 @@ pub fn multipart_with_boundary(
                 finder.restart();
                 put_escaped(&mut body, filename, false, max, &mut finder)?;
                 put(&mut body, b"\"\r\nContent-Type: ", max, None)?;
+                // The type is looked at once, and the look is charged to the cap
+                // (all the types together may not be longer than it), so a
+                // long type that is replaced costs what it says.
+                scanned = scanned.saturating_add(content_type.len());
+                if scanned > max {
+                    return Err(Error::TooLarge);
+                }
                 let ok = !content_type.is_empty()
                     && content_type.bytes().all(|b| (0x20..=0x7e).contains(&b));
                 finder.restart();
-                let ty = if ok {
-                    content_type.as_bytes()
+                if ok {
+                    put(&mut body, content_type.as_bytes(), max, Some(&mut finder))?;
                 } else {
-                    b"application/octet-stream"
-                };
-                put(&mut body, ty, max, Some(&mut finder))?;
+                    // Ours, not the caller's: not searched for the boundary.
+                    put(&mut body, b"application/octet-stream", max, None)?;
+                }
                 put(&mut body, b"\r\n\r\n", max, None)?;
                 finder.restart();
                 put(&mut body, data, max, Some(&mut finder))?;
