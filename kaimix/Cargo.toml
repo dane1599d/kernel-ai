@@ -1,0 +1,17 @@
+[package]
+name = "kaimix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaimix, Music's audio path between the decoder and the device (P6 plan §6.3
+# M-4, "mixing, a volume per app", and M-5): sample-rate conversion (44.1 kHz
+# music on a 48 kHz device), a mixer with headroom and a soft clip, per-stream
+# gain with click-free ramps, i16/i24/f32 conversion with TPDF dither, and
+# mono/stereo. no_std; wired into no app or driver yet (see the crate docs).
+[lib]
+doctest = false
+
+[dependencies]
+libm = "0.2.16"

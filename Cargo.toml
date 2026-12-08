@@ -83,6 +83,7 @@ members = [
     "kaimbr",
     "kaimedia",
     "kaimem",
+    "kaimix",
     "kaipdf",
     "kaiplaylist",
     "kaipkg",
@@ -220,6 +221,7 @@ default-members = [
     "kaimbr",
     "kaimedia",
     "kaimem",
+    "kaimix",
     "kaipdf",
     "kaiplaylist",
     "kaipkg",
@@ -340,6 +342,10 @@ opt-level = 2
 # The damage test builds a transform (a few thousand powers) for every byte it
 # changes in a profile.
 [profile.dev.package.kaiicc]
+opt-level = 2
+
+# The tests resample seconds of audio at 48 kHz, 64 taps an output sample.
+[profile.dev.package.kaimix]
 opt-level = 2
 
 # The TUF client: `pkg` and `updated` check a repository's metadata at boot, a
