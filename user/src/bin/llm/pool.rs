@@ -217,6 +217,12 @@ impl Local {
         self.engine.use_slot(SLOTS.script);
     }
 
+    /// Whether the engine gives way between layers (`infer::chat::Step::Layer`):
+    /// on for an agent's job, off for the person's requests (S13-1).
+    pub fn yielding(&mut self, on: bool) {
+        self.engine.set_yielding(on);
+    }
+
     /// What the person's `act` takes to its script stage, if it has one: the
     /// script prompt's key when an agent's job took the slot it shares
     /// ([`Self::script_later`]). `script_due` stays set until the restore runs.

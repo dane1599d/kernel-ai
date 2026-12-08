@@ -80,6 +80,7 @@ fn ask(engine: &mut Engine<'_>, asked: &Asked) -> Result<Reply, Error> {
             Step::Cached(n) => cached = Some(n),
             Step::Prompt => computed += 1,
             Step::Token(_) => made += 1,
+            Step::Layer => {}
         }
         match asked.stop_at == Some(made) && made > 0 {
             true => Next::Stop,
@@ -220,6 +221,48 @@ fn jump_forward_forces_the_opening_and_closing_literals() {
     let mut engine = Engine::load(&bytes, Tier::all().next().unwrap(), 256, ROOMY).unwrap();
     assert_eq!(ask(&mut engine, &SESSION[0]).unwrap().forced, 0);
     assert!(reply.forced > 0, "{reply:?}");
+}
+
+/// While yielding (an agent's job, S13-1), the forced blocks run in blocks of
+/// at most `PREFILL_TOKENS` that give way between layers: never stopped, the
+/// reply is the one without yielding; stopped at any layer after the answer
+/// began, the cache holds exactly the tokens behind it.
+#[test]
+fn jump_forward_blocks_give_way_between_layers_and_keep_the_cache_exact() {
+    let bytes = fixture::build(&Spec::tiny());
+    let asked = Asked {
+        jump: true,
+        ..SESSION[0]
+    };
+    for tier in Tier::all() {
+        let expected = ask(&mut Engine::load(&bytes, tier, 256, ROOMY).unwrap(), &asked);
+        let mut engine = Engine::load(&bytes, tier, 256, ROOMY).unwrap();
+        engine.set_yielding(true);
+        let got = ask(&mut engine, &asked);
+        assert!(same(&got, &expected), "{got:?} vs {expected:?}");
+        for at in 1..=6 {
+            let mut engine = Engine::load(&bytes, tier, 256, ROOMY).unwrap();
+            engine.set_yielding(true);
+            let (mut answering, mut layers) = (false, 0);
+            let mut sampler = Sampler::seeded(0.2, 42);
+            let reply = engine.reply(
+                &asked.turns(),
+                asked.max_new,
+                &mut sampler,
+                Some(&JUMP_SHAPE),
+                |step| {
+                    answering |= matches!(step, Step::Token(_));
+                    layers += usize::from(answering && step == Step::Layer);
+                    match layers == at {
+                        true => Next::Stop,
+                        false => Next::Continue,
+                    }
+                },
+            );
+            assert_eq!(reply.unwrap().ending, crate::chat::Ending::Stopped, "{at}");
+            assert_cache_holds_its_tokens(&bytes, tier, &engine);
+        }
+    }
 }
 
 /// Checks the cache holds a key and value per token behind it, the ones the model

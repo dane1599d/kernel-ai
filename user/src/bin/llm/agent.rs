@@ -3,7 +3,7 @@
 //! answered as they come (ADR 0013 section 2).
 //!
 //! **Preemption.** The person's request stops the job at the end of the quantum in
-//! flight: a prefill block of `infer::PREFILL_TOKENS`, or a token of the answer.
+//! flight: a layer of the model, in a prompt block or an answer token (S13-1).
 //! It is answered next, and the job goes on in a later idle turn. A free answer
 //! (`ask`) carries on from where it gave way: from the script slot while that
 //! still holds it, else from the RAM pool or the spill region it was kept in
@@ -20,6 +20,7 @@
 // `script` is the parent's function and, by its import, `llmproto::script`.
 use super::{Backends, MAX_ERROR_CHARS, handle, local, recv, script};
 use agentsched::Now;
+use agentsched::jobs::drain::{self, Look};
 use agentsched::jobs::stepwait::{Seen, StepClock, StepKind};
 use agentsched::jobs::{self, Caller, Check, Gate, Jobs};
 use alloc::format;
@@ -89,10 +90,13 @@ const AGENT_ACT_TOKENS: u32 = 256;
 const AGENT_ASK_TOKENS: u32 = 512;
 const AGENT_SCRIPT_TOKENS: u32 = 1024;
 /// How often, at most, an agent's job looks for a request that came, at a
-/// step's end: under a quantum on the 4B model (a token takes 75 to 100 ms, a
-/// prefill block about 350 ms), so it looks after every one, and the person
-/// waits for the quantum in flight. A look waits 1 ms for a request.
-const AGENT_POLL_NS: u64 = 50_000_000;
+/// step's end. Its engine gives way between layers (`Step::Layer`: on the 4B
+/// model a layer of a prompt block takes about 15 ms, of an answer token about
+/// 3), so the person waits this long and a layer at most, not a block of up to
+/// a second (S13-1); a block's tokens come as steps together at its end, and
+/// only the first looks. A look waits 1 ms for a request: about 5% of the job's
+/// time when none comes.
+const AGENT_POLL_NS: u64 = 20_000_000;
 /// When the person's last request came or was answered, in ns of llm's clock:
 /// agents' jobs hold off for [`jobs::hold::HOLD_NS`] from it (S13-1).
 static PERSON_NS: AtomicU64 = AtomicU64::new(0);
@@ -286,6 +290,7 @@ pub(super) fn run_agent_job(
     // never the count left from the person's last request.
     if let Some(Ok(local)) = &mut backends.local {
         local.forget_used();
+        local.yielding(true);
     }
     let answer = match kind {
         jobs::Kind::Script => {
@@ -302,6 +307,7 @@ pub(super) fn run_agent_job(
                     Step::Cached(_) => StepKind::Cache,
                     Step::Prompt => StepKind::Prompt,
                     Step::Token(_) => StepKind::Token,
+                    Step::Layer => StepKind::Layer,
                 };
                 if kind == StepKind::Token {
                     tokens += 1;
@@ -323,6 +329,9 @@ pub(super) fn run_agent_job(
         jobs::Kind::Lease => Asked::Answer(Err(String::from("a lease has no answer"))),
     };
     backends.jobs = jobs;
+    if let Some(Ok(local)) = &mut backends.local {
+        local.yielding(false);
+    }
     if let Some(seen) = seen {
         log_seen(ticket, seen);
     }
@@ -449,7 +458,7 @@ fn agent_script(
     let request = ScriptRequest::decode(text).ok_or("malformed script request")?;
     match &mut backends.local {
         Some(Ok(local)) => local
-            .script_until(&request, stop)
+            .script_until(&request, 0, stop)
             .map(|answer| script::encode_answer(&answer))
             .map_err(|error| script::encode_error(&error)),
         _ => script(backends, text, response),
@@ -528,9 +537,12 @@ struct Running<'a> {
     warm: &'static str,
 }
 
-/// One request, if any came within `wait_ms`, while agent job `running` runs:
-/// answered at once unless [`jobs::while_job`] says it stops the job, which then
-/// leaves it in `request` (its length in `came`) for the main loop (bug hunt #19).
+/// The requests queued while agent job `running` runs, the first within
+/// `wait_ms`: each answered at once, up to [`drain::MAX_DRAINED`], unless
+/// [`jobs::while_job`] says it stops the job, which then leaves it in
+/// `request` (its length in `came`) for the main loop (bug hunt #19). So the
+/// person's request waits only for the step in flight, not a step for each
+/// agent's poll queued before it (S13-1).
 fn job_poll(
     request: &mut [u8],
     caller: &mut RecvInfo,
@@ -539,13 +551,27 @@ fn job_poll(
     running: &mut Running<'_>,
     wait_ms: u64,
 ) {
+    drain::drain(wait_ms, |wait| {
+        look(request, caller, came, jobs, running, wait)
+    });
+}
+
+/// One request, if any came within `wait_ms`, answered unless it stops the job.
+fn look(
+    request: &mut [u8],
+    caller: &mut RecvInfo,
+    came: &mut Option<usize>,
+    jobs: &mut Jobs,
+    running: &mut Running<'_>,
+    wait_ms: u64,
+) -> Look {
     *came = recv(request, wait_ms, caller).ok();
     let Some(len) = *came else {
-        return;
+        return Look::Nothing;
     };
     let text = core::str::from_utf8(&request[..len.min(request.len())]).unwrap_or("");
     if jobs::while_job(caller.badge, text, running.ticket, running.owner) == jobs::WhileJob::Stop {
-        return;
+        return Look::Stops;
     }
     let from = Caller {
         pid: caller.caller_pid,
@@ -563,4 +589,5 @@ fn job_poll(
         println!("svc_reply failed: {error:?}");
     }
     *came = None;
+    Look::Answered
 }

@@ -1,8 +1,9 @@
 //! What llm does at the end of each step of an agent's job (ADR 0013 section 2;
 //! row F3): cut the run at the time the job has left, else ask whether the
 //! person's request came, at most every `every_ns`. A step is a quantum (a
-//! prefill block or a token), so with quanta at least `every_ns` long, every
-//! quantum's end asks, and the person waits for the quantum in flight alone.
+//! prefill block or a token, or while llm's engine yields, a layer of either),
+//! so with quanta at least `every_ns` long, every quantum's end asks, and the
+//! person waits for the quantum in flight alone.
 
 /// What to do at a step's end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +46,14 @@ impl Gate {
                 Check::Poll
             }
         }
+    }
+
+    /// Calls `stop` at a step that ended at `at_ns` when the gate asks there
+    /// (at most every `every_ns`; every step with 0), and says what it said;
+    /// false between asks and once cut. llm's `script_until`: the person's
+    /// app round asks every 50 ms, an agent's script job at every step.
+    pub fn ask(&mut self, at_ns: u64, stop: impl FnOnce() -> bool) -> bool {
+        self.check(at_ns) == Check::Poll && stop()
     }
 }
 
@@ -91,6 +100,49 @@ mod tests {
                 let waited = seen - came;
                 let most = if step >= EVERY { step } else { EVERY + step };
                 assert!(waited <= most, "step {step} came {came} waited {waited}");
+            }
+        }
+    }
+
+    /// `stop` is called at most once an interval, however many steps come,
+    /// and at every step with an interval of 0.
+    #[test]
+    fn ask_calls_stop_at_most_once_an_interval() {
+        for (every, step, most) in [(50 * MS, MS, 21), (50 * MS, 10 * MS, 21), (0, MS, 1_000)] {
+            let mut gate = Gate::new(u64::MAX, every);
+            let mut called = 0;
+            for k in 1..=1_000 / (step / MS) {
+                assert!(!gate.ask(k * step, || {
+                    called += 1;
+                    false
+                }));
+            }
+            assert!(called <= most, "every {every} step {step}: {called}");
+            if every == 0 {
+                assert_eq!(called, 1_000);
+            }
+        }
+        let mut gate = Gate::new(u64::MAX, 50 * MS);
+        assert!(gate.ask(MS, || true));
+        assert!(!gate.ask(2 * MS, || true), "not asked within the interval");
+    }
+
+    /// A prompt block's tokens come as steps together at its end. With
+    /// blocks (or, while llm's engine gives way between them, layers) of at
+    /// least the interval, each one's end asks, and the steps after it in the
+    /// same instant do not.
+    #[test]
+    fn each_prompt_block_end_asks_once() {
+        let every = 20 * MS;
+        for block_ns in [every, 25 * MS, 135 * MS, 400 * MS] {
+            let mut gate = Gate::new(u64::MAX, every);
+            let mut at = 0;
+            for _ in 0..50 {
+                at += block_ns;
+                let polls = (0..8)
+                    .filter(|&token| gate.check(at + token * 1_000) == Check::Poll)
+                    .count();
+                assert_eq!(polls, 1, "block {block_ns}");
             }
         }
     }

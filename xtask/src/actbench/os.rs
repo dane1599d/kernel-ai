@@ -207,6 +207,7 @@ fn run_tasks(
                 match step {
                     Step::Cached(_) => rounds.set(rounds.get() + 1),
                     Step::Prompt | Step::Token(_) => tokens.set(tokens.get() + 1),
+                    Step::Layer => {}
                 }
                 Next::Continue
             },

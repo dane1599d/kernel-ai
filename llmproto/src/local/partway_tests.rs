@@ -253,3 +253,44 @@ fn held_by_says_whether_it_carries_on() {
     assert!(again.held_by(&engine, &request));
     assert_eq!(finish(&mut engine, &request, again), Run::Resumed(5, whole));
 }
+
+/// While the engine yields (an agent's job, S13-1), a resumed answer that
+/// gives way between layers of its pending token, before it made one, keeps
+/// that token pending, and carries on to its answer alone.
+#[test]
+fn a_resumed_answer_that_gives_way_on_its_pending_token_keeps_it() {
+    let request = request("hi");
+    // The local-ask model has one layer: two, for a gap between them.
+    let two = fixture::build(&fixture::Spec {
+        n_layer: 2,
+        ..fixture::Spec::local_ask()
+    });
+    for bytes in [two] {
+        for tier in Tier::all() {
+            let whole = alone(&bytes, tier, &request);
+            let mut engine = engine(&bytes, tier);
+            engine.set_yielding(true);
+            let mut seen = 0;
+            let first = partway(run(&mut engine, &request, None, |step| {
+                seen += matches!(step, Step::Token(_)) as usize;
+                seen == 3
+            }));
+            let (pending, cached) = (first.pending, first.cached);
+            assert!(pending.is_some());
+            let again = partway(run(&mut engine, &request, Some(first), |step| {
+                *step == Step::Layer
+            }));
+            assert_eq!(
+                (again.pending, again.cached, again.made()),
+                (pending, cached, 3)
+            );
+            match finish(&mut engine, &request, again) {
+                Run::Resumed(made, done) => {
+                    assert_eq!(made, 3);
+                    assert_eq!(done, whole, "{}", tier.name());
+                }
+                other => panic!("it started again: {other:?}"),
+            }
+        }
+    }
+}

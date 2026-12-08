@@ -30,6 +30,7 @@ use gguf::Gguf;
 use quant::{Parallel, Tier};
 
 mod forget;
+mod yields;
 
 /// Pieces the shape's mask is split into over the workers: several each, so a
 /// slow worker does not hold the step.
@@ -106,6 +107,8 @@ pub enum Step {
     /// A prompt token went through the model; a block of them (up to
     /// [`crate::PREFILL_TOKENS`]) runs at once, then one step comes per token.
     Prompt,
+    /// Between layers, while [`Engine::set_yielding`]: stop gives way before the cache grows.
+    Layer,
     /// The model made this token of the answer.
     Token(u32),
 }
@@ -172,14 +175,15 @@ pub struct Engine<'a> {
     /// Tokens jump-forward fed in the last reply.
     forced: usize,
     /// A counter the caller may set ([`Engine::set_clock`]), and its count spent
-    /// picking tokens (the shape's mask and the sampler) since
-    /// [`Engine::take_picking`].
+    /// picking tokens (mask and sampler) since [`Engine::take_picking`].
     clock: fn() -> u64,
     picking: u64,
     /// The other KV slots (see [`Engine::add_slot`]), each a cache with the
     /// tokens behind it; `None` at the index in use, whose cache is `kv`.
     slots: Vec<Option<(KvCache, Vec<u32>)>>,
     slot: usize,
+    /// Whether a block gives way between layers: [`Engine::set_yielding`].
+    yields: bool,
     about: About,
 }
 
@@ -252,6 +256,7 @@ impl<'a> Engine<'a> {
             picking: 0,
             slots: alloc::vec![None],
             slot: 0,
+            yields: false,
             about,
         })
     }
@@ -414,8 +419,9 @@ impl<'a> Engine<'a> {
     /// counting one per byte (on the safe side); [`Error::NoRoom`] comes before
     /// anything runs when they are too few from the start. `on_step` gets
     /// [`Step::Cached`] once, then runs after each prompt token the cache did not
-    /// hold and each token of the answer; when it says stop, the answer ends
-    /// there. A prompt longer than the context is [`Error::ContextFull`].
+    /// hold, each token of the answer and (while [`Engine::set_yielding`]) each
+    /// layer; when it says stop, the answer ends there. A prompt longer than the
+    /// context is [`Error::ContextFull`].
     pub fn reply(
         &mut self,
         turns: &[Turn<'_>],
@@ -483,10 +489,9 @@ impl<'a> Engine<'a> {
                 reply.ending = ending;
                 return Ok(reply);
             }
-            if !block.is_empty() {
-                self.model
-                    .forward_batch(&mut self.kv, &block, Some(&mut self.logits))?;
-                self.cached.extend_from_slice(&block);
+            if !block.is_empty() && self.run_all(&block, &mut on_step)? {
+                reply.ending = Ending::Stopped;
+                return Ok(reply);
             }
         }
         let mut made = reply.tokens;
@@ -553,22 +558,16 @@ impl<'a> Engine<'a> {
                 reply.ending = Ending::ContextFull;
                 return Ok(reply);
             }
-            match block[..] {
-                [one] => self
-                    .model
-                    .forward(&mut self.kv, one, Some(&mut self.logits))?,
-                _ => self
-                    .model
-                    .forward_batch(&mut self.kv, &block, Some(&mut self.logits))?,
+            if self.run_all(&block, &mut on_step)? {
+                reply.ending = Ending::Stopped;
+                return Ok(reply);
             }
-            self.cached.extend_from_slice(&block);
         }
         Ok(reply)
     }
 
-    /// Carries on an answer that `on_step` stopped, or that ran out of `max_new`
-    /// (ADR 0013 section 2: a background agent is paused mid-sentence and resumed
-    /// exactly): the next tokens, picked as the stopped reply would have picked them.
+    /// Carries on an answer that `on_step` stopped, or that ran out of `max_new` (ADR 0013
+    /// section 2): the next tokens, picked as the stopped reply would have picked them.
     ///
     /// `pending` is the last token that reply picked and the caller saw as
     /// [`Step::Token`]: it is not in the cache yet, because a reply that stops (or
@@ -580,9 +579,9 @@ impl<'a> Engine<'a> {
     /// `sampler` carries the draw state on, so a seeded one continues its sequence.
     ///
     /// The tokens, the bytes and the ending are those of the new part only, and a
-    /// stop token ends it as in [`Engine::reply`]. A reply stopped during the prompt
-    /// is carried on by asking for the same reply again: the cache has what was run.
-    /// No shape: an answer under a grammar is not carried on here.
+    /// stop token ends it as in [`Engine::reply`]. A reply stopped in its prompt is asked
+    /// again (the cache has what ran); one that gave way on `pending` itself, with no
+    /// token, is carried on from `pending` again. No shape: not for an answer under a grammar.
     pub fn continue_reply(
         &mut self,
         pending: u32,
@@ -605,8 +604,10 @@ impl<'a> Engine<'a> {
             forced: 0,
             ending: Ending::MaxTokens,
         };
-        self.model
-            .forward(&mut self.kv, pending, Some(&mut self.logits))?;
+        if self.run(&[pending], true, true, &mut on_step)? {
+            reply.ending = Ending::Stopped;
+            return Ok(reply);
+        }
         self.cached.push(pending);
         let mut made = 0;
         while made < max_new {
@@ -631,8 +632,10 @@ impl<'a> Engine<'a> {
                 reply.ending = Ending::ContextFull;
                 return Ok(reply);
             }
-            self.model
-                .forward(&mut self.kv, token, Some(&mut self.logits))?;
+            if self.run(&[token], true, true, &mut on_step)? {
+                reply.ending = Ending::Stopped;
+                return Ok(reply);
+            }
             self.cached.push(token);
         }
         Ok(reply)
@@ -691,13 +694,10 @@ impl<'a> Engine<'a> {
         grammar.is_done(state).then_some(Ending::EndToken)
     }
 
-    /// Runs `prompt` through the model after the longest start it shares with the
-    /// tokens the cache holds, which stay; the last token runs whatever is cached,
-    /// for its logits. The rest runs in blocks of [`crate::PREFILL_TOKENS`], with
-    /// a [`Step::Prompt`] per token after each block. Returns how many tokens came
-    /// from the cache, and whether `on_step` said stop. Every check in
-    /// `forward_batch` comes before the cache changes, so the tokens behind it
-    /// stay exactly those it holds.
+    /// Runs `prompt` past the longest start it shares with the cache's tokens, which
+    /// stay (the last runs anyway, for its logits), a [`Step::Prompt`] per token after
+    /// each block; how many came from the cache, and whether `on_step` said stop. The
+    /// model checks all before the cache changes: the tokens behind it stay its own.
     fn feed(
         &mut self,
         prompt: &[u32],
@@ -713,8 +713,9 @@ impl<'a> Engine<'a> {
         let rest = &prompt[cached..];
         let blocks = rest.chunks(crate::PREFILL_TOKENS).count();
         for (b, block) in rest.chunks(crate::PREFILL_TOKENS).enumerate() {
-            let logits = (b + 1 == blocks).then_some(self.logits.as_mut_slice());
-            self.model.forward_batch(&mut self.kv, block, logits)?;
+            if self.run(block, b + 1 == blocks, true, on_step)? {
+                return Ok((cached, true));
+            }
             self.cached.extend_from_slice(block);
             for _ in block {
                 if on_step(Step::Prompt) == Next::Stop {
@@ -797,8 +798,7 @@ impl<'a> Engine<'a> {
         self.clock = clock;
     }
 
-    /// What token picks (the shape's mask and the sampler) took by the clock
-    /// set since the last call, which starts the count again; 0 with no clock.
+    /// Token picks' time by the clock set, since the last call; 0 with no clock.
     pub fn take_picking(&mut self) -> u64 {
         core::mem::take(&mut self.picking)
     }

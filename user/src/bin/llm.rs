@@ -502,7 +502,7 @@ fn run_job(
     let mut caller = RecvInfo::default();
     // 1 ms: a timeout of 0 is the kernel's longest wait (60 s), which held
     // the round at each check until a request came, so it never finished.
-    let answer = local.script_until(asked, || {
+    let answer = local.script_until(asked, local::STOP_CHECK_NS, || {
         let Ok(len) = recv(request, 1, &mut caller) else {
             return false;
         };

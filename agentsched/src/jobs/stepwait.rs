@@ -15,6 +15,11 @@ pub enum StepKind {
     Prompt,
     /// A token of its answer.
     Token,
+    /// A layer of a prompt block or answer token: llm's engine gives way
+    /// between layers while an agent's job runs, so the next layer's start is
+    /// a step's end too. A block's or token's own step then carries its last
+    /// layer's time.
+    Layer,
     /// A step of a job whose steps llm doesn't see one by one (`act`,
     /// `script`).
     Step,
@@ -27,6 +32,7 @@ impl StepKind {
             StepKind::Cache => "cache lookup",
             StepKind::Prompt => "prompt block",
             StepKind::Token => "answer token",
+            StepKind::Layer => "model layer",
             StepKind::Step => "step",
         }
     }
@@ -147,17 +153,42 @@ mod tests {
     }
 
     #[test]
+    fn a_request_seen_between_layers_waited_a_layer() {
+        let mut clock = StepClock::new(0);
+        clock.looked(0);
+        // A block's layers of 15 ms each, looked between as the gate lets.
+        for k in 1..=3 {
+            clock.ended(k * 15 * MS, StepKind::Layer);
+        }
+        assert_eq!(
+            clock.seen(45 * MS),
+            Seen {
+                kind: StepKind::Layer,
+                step_ns: 15 * MS,
+                since_look_ns: 45 * MS,
+            }
+        );
+    }
+
+    #[test]
     fn words_are_the_kinds_never_what_was_asked() {
         let words = [
             StepKind::Cache,
             StepKind::Prompt,
             StepKind::Token,
+            StepKind::Layer,
             StepKind::Step,
         ]
         .map(StepKind::words);
         assert_eq!(
             words,
-            ["cache lookup", "prompt block", "answer token", "step"]
+            [
+                "cache lookup",
+                "prompt block",
+                "answer token",
+                "model layer",
+                "step"
+            ]
         );
     }
 }
