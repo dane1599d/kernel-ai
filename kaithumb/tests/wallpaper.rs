@@ -56,8 +56,18 @@ fn src(w: u32, h: u32, rgba: &[u8]) -> Source<'_> {
     }
 }
 
+/// A screen whose physical size is the logical one at `scale`, rounded down.
 fn screen(x: i32, y: i32, w: i32, h: i32, scale: u32) -> Screen {
-    Screen { x, y, w, h, scale }
+    let p = |l: i32| (i64::from(l) * i64::from(scale) / 120).max(1) as u32;
+    Screen {
+        x,
+        y,
+        w,
+        h,
+        scale,
+        pw: p(w),
+        ph: p(h),
+    }
 }
 
 fn one(mode: Mode, w: i32, h: i32, pic: &[u8], pw: u32, ph: u32) -> Vec<u8> {
@@ -433,4 +443,264 @@ fn span_over_a_big_picture_and_across_a_gap() {
     assert!((i32::from(r(&out[0], 299)) - red_at(299.5)).abs() <= 3);
     assert!((i32::from(r(&out[1], 0)) - red_at(500.5)).abs() <= 3);
     assert!((i32::from(r(&out[1], 299)) - red_at(799.5)).abs() <= 3);
+}
+
+#[test]
+fn a_screens_buffer_is_its_physical_size_at_fractional_scales() {
+    // The desk's logical rectangle is floor(physical * 120 / scale); the buffer
+    // is the physical size the screen has, not floor(logical * scale / 120).
+    let pic = p6x4();
+    let mut rebuilt_short = 0;
+    for scale in [210u32, 270, 330] {
+        for (pw, ph) in [(3840i32, 2160i32), (2560, 1600), (3000, 2000)] {
+            let (w, h) = (
+                deskcore::upscale::logical(pw, scale),
+                deskcore::upscale::logical(ph, scale),
+            );
+            if i64::from(w) * i64::from(scale) / 120 != i64::from(pw) {
+                rebuilt_short += 1;
+            }
+            let sc = Screen {
+                x: 0,
+                y: 0,
+                w,
+                h,
+                scale,
+                pw: pw as u32,
+                ph: ph as u32,
+            };
+            for mode in [
+                Mode::Fill,
+                Mode::Stretch,
+                Mode::Fit(BG),
+                Mode::Center(BG),
+                Mode::Tile,
+                Mode::Span,
+            ] {
+                // Small screens would do; these are the real sizes, so cut them to
+                // the 1/16 scale of the same shape to keep the test quick.
+                let q = Screen {
+                    pw: sc.pw / 16,
+                    ph: sc.ph / 16,
+                    ..sc
+                };
+                let out = wallpaper(&src(6, 4, &pic), None, None, mode, &[q], &lim()).unwrap();
+                assert_eq!(
+                    (out[0].width, out[0].height),
+                    (q.pw, q.ph),
+                    "{mode:?} {scale}"
+                );
+            }
+            // And the full size once.
+            let out =
+                wallpaper(&src(6, 4, &pic), None, None, Mode::Stretch, &[sc], &lim()).unwrap();
+            assert_eq!(
+                (out[0].width, out[0].height),
+                (pw as u32, ph as u32),
+                "{scale}"
+            );
+        }
+    }
+    // The rule really does lose pixels, so the test bites (4K at 210 is 3839).
+    assert!(rebuilt_short >= 3, "{rebuilt_short}");
+    assert_eq!(deskcore::upscale::logical(3840, 210) * 210 / 120, 3839);
+}
+
+#[test]
+fn center_and_tile_keep_one_picture_pixel_to_a_logical_px() {
+    let pic = p6x4();
+    // 6 x 4 at scale 2.0 is 12 x 8 device px: the picture stretched to that,
+    // centred, on a 20 x 16 device (10 x 8 logical) screen.
+    let two = screen(0, 0, 10, 8, 240);
+    let got = wallpaper(
+        &src(6, 4, &pic),
+        None,
+        None,
+        Mode::Center(BG),
+        &[two],
+        &lim(),
+    )
+    .unwrap();
+    let t = &got[0];
+    assert_eq!((t.width, t.height), (20, 16));
+    let inner: Vec<u8> = (4..12)
+        .flat_map(|y| t.rgba[(y * 20 + 4) * 4..(y * 20 + 16) * 4].to_vec())
+        .collect();
+    near(
+        &inner,
+        &reference(&pic, 6, 4, [0.0, 0.0, 6.0, 4.0], 12, 8),
+        2,
+        "centred at 2.0",
+    );
+    for (x, y) in [(0, 0), (3, 8), (16, 8), (19, 15), (10, 3), (10, 12)] {
+        assert_eq!(px(&t.rgba, 20, x, y), BG, "({x},{y})");
+    }
+    // A mixed-scale desk: the same logical extent, whatever the scale.
+    let a = screen(0, 0, 10, 8, 120);
+    let got = wallpaper(
+        &src(6, 4, &pic),
+        None,
+        None,
+        Mode::Center(BG),
+        &[a, screen(10, 0, 10, 8, 240)],
+        &lim(),
+    )
+    .unwrap();
+    let extent = |t: &kaithumb::Thumb, scale: usize| {
+        let (mut lo, mut hi) = (usize::MAX, 0);
+        for x in 0..t.width as usize {
+            if px(&t.rgba, t.width as usize, x, t.height as usize / 2) != BG {
+                lo = lo.min(x);
+                hi = hi.max(x);
+            }
+        }
+        ((hi + 1 - lo) * 120 / scale, lo * 120 / scale)
+    };
+    assert_eq!(extent(&got[0], 120), (6, 2));
+    assert_eq!(extent(&got[1], 240), (6, 2));
+    // A picture bigger than the screen in logical px is cropped at the centre,
+    // at the scale: 6 logical px of picture on a 4 logical px screen at 1.5.
+    let got = wallpaper(
+        &src(6, 4, &pic),
+        None,
+        None,
+        Mode::Center(BG),
+        &[screen(0, 0, 4, 2, 180)],
+        &lim(),
+    )
+    .unwrap();
+    assert_eq!((got[0].width, got[0].height), (6, 3));
+    // Tile at 2.0: a 12 x 8 tile (the picture's logical size at that scale).
+    let tile = wallpaper(
+        &src(6, 4, &pic),
+        None,
+        None,
+        Mode::Tile,
+        &[screen(0, 0, 14, 9, 240)],
+        &lim(),
+    )
+    .unwrap();
+    let t = &tile[0];
+    let one = reference(&pic, 6, 4, [0.0, 0.0, 6.0, 4.0], 12, 8);
+    for y in 0..18usize {
+        for x in 0..28usize {
+            let at = ((y % 8) * 12 + (x % 12)) * 4;
+            let got = px(&t.rgba, 28, x, y);
+            let want = [one[at], one[at + 1], one[at + 2]];
+            assert!(
+                (0..3).all(|c| (i32::from(got[c]) - i32::from(want[c])).abs() <= 1),
+                "({x},{y}): {got:?} {want:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_tile_continues_across_screens_from_the_desks_origin() {
+    let pic = p6x4();
+    let tile_px = |x: usize, y: usize| {
+        let at = ((y % 4) * 6 + (x % 6)) * 4;
+        [pic[at], pic[at + 1], pic[at + 2], 255]
+    };
+    // Two 10 x 8 screens side by side at 1.0: the second starts at column 10 of
+    // the pattern, 4 into a tile (10 % 6).
+    let (a, b) = (screen(0, 0, 10, 8, 120), screen(10, 0, 10, 8, 120));
+    let t = wallpaper(&src(6, 4, &pic), None, None, Mode::Tile, &[a, b], &lim()).unwrap();
+    for y in 0..8 {
+        for x in 0..10 {
+            assert_eq!(px(&t[0].rgba, 10, x, y), tile_px(x, y));
+            assert_eq!(px(&t[1].rgba, 10, x, y), tile_px(x + 10, y), "({x},{y})");
+        }
+    }
+    // Below and to the right, and with negative places: the desk's origin is the
+    // smallest x and y (-7, -3), whichever order the screens are listed in.
+    let c = screen(-7, -3, 7, 3, 120);
+    let d = screen(0, 0, 7, 9, 120);
+    let t = wallpaper(&src(6, 4, &pic), None, None, Mode::Tile, &[d, c], &lim()).unwrap();
+    for y in 0..9 {
+        for x in 0..7 {
+            assert_eq!(
+                px(&t[0].rgba, 7, x, y),
+                tile_px(x + 7, y + 3),
+                "d ({x},{y})"
+            );
+        }
+    }
+    for y in 0..3 {
+        for x in 0..7 {
+            assert_eq!(px(&t[1].rgba, 7, x, y), tile_px(x, y), "c ({x},{y})");
+        }
+    }
+    // A mirror of the same rectangle has the same phase.
+    let t = wallpaper(&src(6, 4, &pic), None, None, Mode::Tile, &[a, a], &lim()).unwrap();
+    assert_eq!(t[0], t[1]);
+    // A tile wider than the screen wraps inside it: a 3 x 2 screen at x = 10 of a
+    // desk that starts at 0 sees columns 4, 5, 0 of the tile.
+    let narrow = screen(10, 0, 3, 2, 120);
+    let t = wallpaper(
+        &src(6, 4, &pic),
+        None,
+        None,
+        Mode::Tile,
+        &[screen(0, 0, 1, 1, 120), narrow],
+        &lim(),
+    )
+    .unwrap();
+    for y in 0..2 {
+        for x in 0..3 {
+            assert_eq!(px(&t[1].rgba, 3, x, y), tile_px(x + 10, y), "({x},{y})");
+        }
+    }
+}
+
+#[test]
+fn a_span_over_2_pow_21_logical_px_matches_the_continuous_map() {
+    // The rational window's numerators pass 64 bits here (2 * dn * a is about
+    // 2^70): a 16384 x 16 picture over two 2^19 logical px screens, one at each
+    // corner of a desk 2^21 square, each 4369 px (scale 1/120) a side. The
+    // picture covers the desk by its height, so 16 of its 16384 columns show,
+    // which ramp in red 15 a column.
+    let pic = picture(16_384, 16, &|x, _| {
+        [((x as i32 - 8_176) * 15).clamp(0, 255) as u8, 70, 200]
+    });
+    let a = screen(-(1 << 20), -(1 << 20), 1 << 19, 1 << 19, 1);
+    let b = screen(
+        (1 << 20) - (1 << 19),
+        (1 << 20) - (1 << 19),
+        1 << 19,
+        1 << 19,
+        1,
+    );
+    let t = wallpaper(
+        &src(16_384, 16, &pic),
+        None,
+        None,
+        Mode::Span,
+        &[a, b],
+        &lim(),
+    )
+    .unwrap();
+    let map = span_map(
+        16_384.0,
+        16.0,
+        [-1_048_576.0, -1_048_576.0, 2_097_152.0, 2_097_152.0],
+    );
+    for (t, s) in t.iter().zip([a, b]) {
+        assert_eq!((t.width, t.height), (4369, 4369));
+        let mut worst = 0i32;
+        for y in (0..4369usize).step_by(211) {
+            for x in (0..4369usize).step_by(97) {
+                let lx = f64::from(s.x) + (x as f64 + 0.5) * f64::from(s.w) / 4369.0;
+                let ly = f64::from(s.y) + (y as f64 + 0.5) * f64::from(s.h) / 4369.0;
+                let (sx, sy) = map(lx, ly);
+                let want = sample(&pic, 16_384, 16, sx, sy);
+                let got = px(&t.rgba, 4369, x, y);
+                worst = worst.max((i32::from(want[0]) - i32::from(got[0])).abs());
+            }
+        }
+        assert!(worst <= 2, "worst {worst}");
+    }
+    // The two screens show different parts of the ramp (A the left of the 16
+    // columns, B the right).
+    assert!(px(&t[0].rgba, 4369, 100, 100)[0] < px(&t[1].rgba, 4369, 100, 100)[0]);
 }

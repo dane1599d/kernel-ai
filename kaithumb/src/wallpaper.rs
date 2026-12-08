@@ -3,49 +3,63 @@
 //! linear light, and laid on each screen at that screen's physical size.
 //!
 //! A [`Screen`] is a rectangle of the desk in logical px (the layout's, as
-//! `deskgeom::Rect`; kaithumb takes plain numbers, not that crate) and a scale
-//! in 120ths (`deskgeom::scale`, 120 is 1.0). Its output is
-//! `w * scale / 120` by `h * scale / 120` physical px (at least 1), one RGBA8
-//! buffer a screen, in the order given.
+//! `deskgeom::Rect`; kaithumb takes plain numbers, not that crate), its scale in
+//! 120ths (`deskgeom::scale`, 120 is 1.0) and its **physical size** in px,
+//! which the caller already has (the mode's pixels): the output is exactly
+//! `pw` by `ph`. The size is carried, not derived, because the desk gets the
+//! logical rectangle by flooring `physical * 120 / scale`, which no formula
+//! inverts exactly (a 3840 x 2160 panel at 1.75 is 2194 x 1234 logical, and
+//! `2194 * 210 / 120` is 3839).
 //!
 //! | mode | what a screen gets |
 //! |---|---|
 //! | [`Mode::Fill`] | the picture scaled to cover the screen, centre-cropped |
 //! | [`Mode::Fit`] | scaled to fit inside it (up or down), centred, the rest the colour given |
 //! | [`Mode::Stretch`] | scaled to the screen's size, the aspect not kept |
-//! | [`Mode::Center`] | at its own size, centred, cropped if larger, the rest the colour given |
-//! | [`Mode::Tile`] | at its own size, repeated from the top left, wrapping at the right and bottom |
+//! | [`Mode::Center`] | at its logical size, centred, cropped if larger, the rest the colour given |
+//! | [`Mode::Tile`] | at its logical size, repeated, wrapping at the right and bottom |
 //! | [`Mode::Span`] | one picture across all the screens: it covers the smallest rectangle that holds them, centre-cropped, and each screen shows the part under its own rectangle at its own resolution |
 //!
-//! Every mode but `Span` treats a screen on its own, so position does not
-//! matter to it (but screens must still be valid and must not overlap). The
-//! picture's own size is in physical px for `Center` and `Tile`: a 100 px picture
-//! is 100 device px on any screen, not 100 logical. In `Span` the mapping is
-//! linear in logical px, so the picture is continuous across screens of different
-//! sizes and scales: a screen's edge samples the picture where its neighbour's
-//! begins (the picture is sampled at fractions of a pixel, never rounded to a
-//! source pixel, which would show as a seam when it is enlarged). A gap between
-//! screens simply hides the part of the picture behind it.
+//! For `Center` and `Tile`, **one picture pixel is one logical px**: the picture
+//! is scaled to `round(size * scale / 120)` device px, so on a desk of mixed
+//! scales it is the same apparent size on every screen, as everything else
+//! the desk draws is (ADR 0005 section 9). (A picture made for a HiDPI screen
+//! would want a density hint; there is none yet.) `Tile` repeats with a period
+//! of that size, and its phase is the desk's, not the screen's: the pattern
+//! starts at the desk's top-left (the smallest `x` and `y` of the screens, which
+//! may be negative) and is continuous across screens that touch.
+//!
+//! Only `Span` uses positions, so only `Span` checks them: its screens must not
+//! overlap (identical rectangles, a mirrored pair, are one screen shown twice and
+//! are fine). The other modes treat each screen on its own, and a mirrored
+//! layout gets its wallpaper in every mode. In `Span` the mapping is linear in
+//! logical px, so the picture is continuous across screens of different sizes and
+//! scales: a screen's edge samples the picture where its neighbour's begins (the
+//! picture is sampled at fractions of a pixel, never rounded to a source pixel,
+//! which would show as a seam when it is enlarged). A gap between screens
+//! simply hides the part of the picture behind it.
 //!
 //! Alpha is the picture's own and is not composited: `Fit` and `Center` fill
 //! with the colour given, alpha included (an opaque theme colour is the usual).
 //!
 //! Bounds, all checked before anything is made: [`Limits::max_screens`] screens;
-//! each screen 1 to 2^20 logical px a side at a scale of 1 to 1200 (0.01 to
-//! 10.0) and at most [`Limits::max_side`] physical px a side; at most
-//! [`Limits::max_wallpaper`] physical px over all the screens; the picture
-//! within the thumbnail's own ceilings. Memory is the outputs (4 bytes a
-//! pixel: two 4K screens are 66.4 MB) and, while one screen is made, one pair of
-//! box rows and the taps (about 40 bytes a column and a row, so under 1 MB at
-//! 8K); `Tile` also holds one tile, at most as large as that screen's output.
-//! Work is the output's pixels plus the part of the picture each screen reads.
+//! each screen 1 to 2^20 logical px a side, at a scale of 1 to 1200 (1/120 to
+//! 10.0), 1 to [`Limits::max_side`] physical px a side (the same ceiling the
+//! picture's sides have); at most [`Limits::max_wallpaper`] physical px over
+//! all the screens (2^26: eight 4K screens); the picture within the thumbnail's
+//! own ceilings. Memory is the outputs (4 bytes a pixel: two 4K screens are
+//! 66.4 MB) and, while one screen is made, one pair of box rows and the taps
+//! (about 93 bytes a column and 93 a row at 8K, under 1 MB); nothing else,
+//! `Tile` included, which renders its first period into the output and copies
+//! it within the output. Work is the output's pixels plus the part of the
+//! picture each screen reads.
 
 use crate::scale::{self, Axis};
 use crate::{Ceiling, ColorTransform, Error, Limits, Orientation, Source, Thumb, prepare};
 use alloc::vec::Vec;
 
 /// One screen: its rectangle on the desk in logical px (`x` and `y` may be
-/// negative) and its scale in 120ths.
+/// negative), its scale in 120ths, and its size in physical px.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Screen {
     pub x: i32,
@@ -53,6 +67,9 @@ pub struct Screen {
     pub w: i32,
     pub h: i32,
     pub scale: u32,
+    /// The physical size of the output, as the mode has it.
+    pub pw: u32,
+    pub ph: u32,
 }
 
 /// How the picture is laid on the screens. The colours are straight RGBA8.
@@ -62,7 +79,7 @@ pub enum Mode {
     /// Fit inside, the rest this colour (the theme's).
     Fit([u8; 4]),
     Stretch,
-    /// At its own size, the rest this colour.
+    /// At its logical size, the rest this colour.
     Center([u8; 4]),
     Tile,
     Span,
@@ -73,13 +90,9 @@ const MAX_COORD: i32 = 1 << 20;
 /// The largest scale, in 120ths: 10.0.
 const MAX_SCALE: u32 = 1200;
 
-/// The physical size of `s`, after the screen has been checked.
-fn physical(s: &Screen) -> (u32, u32) {
-    let p = |l: i32| (i64::from(l) * i64::from(s.scale) / 120).max(1) as u32;
-    (p(s.w), p(s.h))
-}
-
-fn check(screens: &[Screen], limits: &Limits) -> Result<Vec<(u32, u32)>, Error> {
+/// The screens' physical sizes, after checking them. Positions are checked for
+/// overlap only when `span` is.
+fn check(screens: &[Screen], limits: &Limits, span: bool) -> Result<Vec<(u32, u32)>, Error> {
     if screens.is_empty() || screens.len() > limits.max_screens {
         return Err(Error::Screens);
     }
@@ -90,27 +103,29 @@ fn check(screens: &[Screen], limits: &Limits) -> Result<Vec<(u32, u32)>, Error> 
         if s.w <= 0 || s.h <= 0 || s.w > MAX_COORD || s.h > MAX_COORD || !ok(s.x) || !ok(s.y) {
             return Err(Error::Screen);
         }
-        if s.scale == 0 || s.scale > MAX_SCALE {
+        if s.scale == 0 || s.scale > MAX_SCALE || s.pw == 0 || s.ph == 0 {
             return Err(Error::Screen);
         }
-        let (pw, ph) = physical(s);
-        if pw.max(ph) > limits.max_side {
+        if s.pw.max(s.ph) > limits.max_side {
             return Err(Error::TooBig(Ceiling::Side));
         }
-        total += u64::from(pw) * u64::from(ph);
-        if total > limits.max_wallpaper {
-            return Err(Error::TooBig(Ceiling::Output));
-        }
-        sizes.push((pw, ph));
+        total = total
+            .checked_add(u64::from(s.pw) * u64::from(s.ph))
+            .filter(|t| *t <= limits.max_wallpaper)
+            .ok_or(Error::TooBig(Ceiling::Output))?;
+        sizes.push((s.pw, s.ph));
     }
-    for (i, a) in screens.iter().enumerate() {
-        for b in &screens[i + 1..] {
-            let apart = i64::from(a.x) + i64::from(a.w) <= i64::from(b.x)
-                || i64::from(b.x) + i64::from(b.w) <= i64::from(a.x)
-                || i64::from(a.y) + i64::from(a.h) <= i64::from(b.y)
-                || i64::from(b.y) + i64::from(b.h) <= i64::from(a.y);
-            if !apart {
-                return Err(Error::Overlap);
+    if span {
+        for (i, a) in screens.iter().enumerate() {
+            for b in &screens[i + 1..] {
+                let same = (a.x, a.y, a.w, a.h) == (b.x, b.y, b.w, b.h);
+                let apart = i64::from(a.x) + i64::from(a.w) <= i64::from(b.x)
+                    || i64::from(b.x) + i64::from(b.w) <= i64::from(a.x)
+                    || i64::from(a.y) + i64::from(a.h) <= i64::from(b.y)
+                    || i64::from(b.y) + i64::from(b.h) <= i64::from(a.y);
+                if !same && !apart {
+                    return Err(Error::Overlap);
+                }
             }
         }
     }
@@ -169,6 +184,23 @@ fn contain(ow: u32, oh: u32, pw: u32, ph: u32) -> (u32, u32) {
     (w.clamp(1, pw) as u32, h.clamp(1, ph) as u32)
 }
 
+/// `n` scaled to a screen of `scale` (120ths), rounded, at least 1: a picture
+/// side in device px at one picture px to a logical px.
+fn device(n: u32, scale: u32) -> u64 {
+    ((u64::from(n) * u64::from(scale) + 60) / 120).max(1)
+}
+
+/// A span `[at, at + len)` of a side of `size` device px that stands for the
+/// whole `n`-pixel side of the picture, as source px: `at / size * n` long
+/// `len / size * n`.
+fn part(n: u32, size: u64, at: u64, len: u64) -> Axis {
+    Axis {
+        a: u128::from(at) * u128::from(n),
+        l: u128::from(len) * u128::from(n),
+        q: u128::from(size),
+    }
+}
+
 /// Lays `source` on `screens` by `mode`; one buffer a screen, in order. See the
 /// module docs. `orientation` and `to_srgb` are as for
 /// [`thumbnail`](crate::thumbnail).
@@ -181,11 +213,11 @@ pub fn wallpaper(
     limits: &Limits,
 ) -> Result<Vec<Thumb>, Error> {
     let (turn, (ow, oh)) = prepare(source, orientation, limits)?;
-    let sizes = check(screens, limits)?;
+    let sizes = check(screens, limits, mode == Mode::Span)?;
     let run = |win: (Axis, Axis), target: (u32, u32), put: &mut dyn FnMut(usize, &[u8])| {
         scale::run(source, turn, to_srgb, (ow, oh), win, target, put);
     };
-    // The union of the screens, for a span (in logical px, as 64-bit).
+    // The union of the screens, for a span and for a tile's phase (logical px).
     let (ux, uy) = screens.iter().fold((i64::MAX, i64::MAX), |m, s| {
         (m.0.min(i64::from(s.x)), m.1.min(i64::from(s.y)))
     });
@@ -209,14 +241,14 @@ pub fn wallpaper(
                     // The screen's part of the union's: the union's span is
                     // `l / q` source px over `uw` logical px.
                     _ => {
-                        let part = |u: &Axis, at: i64, len: i32, from: i64, whole: u64| Axis {
+                        let sub = |u: &Axis, at: i64, len: i32, from: i64, whole: u64| Axis {
                             a: u.a * u128::from(whole) + u128::from((at - from) as u64) * u.l,
                             l: u128::from(len as u32) * u.l,
                             q: u.q * u128::from(whole),
                         };
                         (
-                            part(&span.0, i64::from(s.x), s.w, ux, uw),
-                            part(&span.1, i64::from(s.y), s.h, uy, uh),
+                            sub(&span.0, i64::from(s.x), s.w, ux, uw),
+                            sub(&span.1, i64::from(s.y), s.h, uy, uh),
                         )
                     }
                 };
@@ -241,44 +273,68 @@ pub fn wallpaper(
                 buf
             }
             Mode::Center(colour) => {
-                let (cw, ch) = (ow.min(pw), oh.min(ph));
-                let part = |n: u32, c: u32| Axis {
-                    a: u128::from((n - c) / 2),
-                    l: u128::from(c),
-                    q: 1,
-                };
+                // The picture at one picture px to a logical px, `sw` by `sh`
+                // device px; the part of it that is on the screen, centred.
+                let (sw, sh) = (device(ow, s.scale), device(oh, s.scale));
+                let (cw, ch) = (sw.min(u64::from(pw)), sh.min(u64::from(ph)));
+                let win = (
+                    part(ow, sw, (sw - cw) / 2, cw),
+                    part(oh, sh, (sh - ch) / 2, ch),
+                );
                 let mut buf = solid(w * h, colour)?;
                 let (x0, y0) = ((w - cw as usize) / 2, (h - ch as usize) / 2);
-                run((part(ow, cw), part(oh, ch)), (cw, ch), &mut |y, row| {
+                run(win, (cw as u32, ch as u32), &mut |y, row| {
                     let at = ((y0 + y) * w + x0) * 4;
                     buf[at..at + row.len()].copy_from_slice(row);
                 });
                 buf
             }
             Mode::Tile => {
-                // The part of the picture the screen can show of one tile.
-                let (cw, ch) = (ow.min(pw) as usize, oh.min(ph) as usize);
-                let mut tile = blank(cw * ch)?;
-                let head = |c: usize| Axis {
-                    a: 0,
-                    l: c as u128,
-                    q: 1,
+                let (sw, sh) = (device(ow, s.scale), device(oh, s.scale));
+                // Where this screen's top left is in the pattern: its offset from
+                // the desk's, in device px, from the tile's origin.
+                let off = |at: i64, from: i64, period: u64| {
+                    let d = ((at - from) * i64::from(s.scale) / 120) as u64;
+                    d % period
                 };
-                run(
-                    (head(cw), head(ch)),
-                    (cw as u32, ch as u32),
-                    &mut |y, row| {
-                        tile[y * cw * 4..(y + 1) * cw * 4].copy_from_slice(row);
-                    },
-                );
+                let (px0, py0) = (off(i64::from(s.x), ux, sw), off(i64::from(s.y), uy, sh));
                 let mut buf = blank(w * h)?;
-                for y in 0..h {
-                    let src = &tile[(y % oh as usize) * cw * 4..][..cw * 4];
-                    let dst = &mut buf[y * w * 4..(y + 1) * w * 4];
-                    for (x, d) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let sx = x % ow as usize;
-                        d.copy_from_slice(&src[sx * 4..sx * 4 + 4]);
+                // The first period of the screen (or all of it, if smaller) is
+                // rendered into the output, in at most two runs a side where
+                // the pattern wraps; the rest is copied within the output.
+                let (lw, lh) = (sw.min(u64::from(pw)), sh.min(u64::from(ph)));
+                let runs = |p0: u64, len: u64, period: u64| {
+                    let first = len.min(period - p0);
+                    let mut v = alloc::vec![(0u64, p0, first)];
+                    if first < len {
+                        v.push((first, 0, len - first));
                     }
+                    v
+                };
+                for &(oy, ty, ry) in &runs(py0, lh, sh) {
+                    for &(ox, tx, rx) in &runs(px0, lw, sw) {
+                        let win = (part(ow, sw, tx, rx), part(oh, sh, ty, ry));
+                        run(win, (rx as u32, ry as u32), &mut |y, row| {
+                            let at = ((oy as usize + y) * w + ox as usize) * 4;
+                            buf[at..at + row.len()].copy_from_slice(row);
+                        });
+                    }
+                }
+                let period_w = sw as usize;
+                if period_w < w {
+                    for y in 0..lh as usize {
+                        let row = &mut buf[y * w * 4..(y + 1) * w * 4];
+                        for x in period_w..w {
+                            row.copy_within((x - period_w) * 4..(x - period_w) * 4 + 4, x * 4);
+                        }
+                    }
+                }
+                let period_h = sh as usize;
+                for y in period_h..h {
+                    buf.copy_within(
+                        (y - period_h) * w * 4..(y - period_h + 1) * w * 4,
+                        y * w * 4,
+                    );
                 }
                 buf
             }

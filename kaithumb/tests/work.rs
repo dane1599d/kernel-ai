@@ -81,8 +81,9 @@ fn a_big_picture_holds_its_thumbnail_and_a_few_rows_at_most() {
 /// Two 4K screens side by side: the outputs are 33,177,600 bytes each
 /// (66,355,200 together), and while they are made a mode holds, beyond the
 /// outputs, no more than a pair of box rows and the taps for one screen (about
-/// 40 bytes a column and a row: 0.2 MB at 4K); `Tile` also holds its tile, which
-/// is at most one screen's output. The counters are per thread.
+/// 93 bytes a column and a row at 8K: 0.2 MB at 4K); `Tile` renders its first
+/// period into the output and copies it there, so it holds no more. The
+/// counters are per thread.
 #[test]
 fn two_4k_screens_hold_their_outputs_and_little_else() {
     let (w, h) = (1920u32, 1080u32);
@@ -99,6 +100,8 @@ fn two_4k_screens_hold_their_outputs_and_little_else() {
             w: 3840,
             h: 2160,
             scale: 120,
+            pw: 3840,
+            ph: 2160,
         },
         Screen {
             x: 3840,
@@ -106,6 +109,8 @@ fn two_4k_screens_hold_their_outputs_and_little_else() {
             w: 3840,
             h: 2160,
             scale: 120,
+            pw: 3840,
+            ph: 2160,
         },
     ];
     let outputs = 2 * 3840 * 2160 * 4;
@@ -116,8 +121,8 @@ fn two_4k_screens_hold_their_outputs_and_little_else() {
         (Mode::Fit([1, 2, 3, 255]), 1 << 20),
         // 1920 x 1080 at its own size, centred: only that part is read.
         (Mode::Center([1, 2, 3, 255]), 1 << 20),
-        // The tile is the whole picture (1920 x 1080, 8.3 MB) before it is repeated.
-        (Mode::Tile, 3840 * 2160 * 4 / 2 + (1 << 20)),
+        // The first period is rendered into the output and copied within it.
+        (Mode::Tile, 1 << 20),
     ] {
         let live = LIVE.with(Cell::get);
         PEAK.with(|p| p.set(live));
@@ -152,6 +157,8 @@ fn a_refused_wallpaper_holds_nothing() {
         w: 16_384,
         h: 16_384,
         scale: 120,
+        pw: 16_384,
+        ph: 16_384,
     }];
     assert!(wallpaper(&s, None, None, Mode::Fill, &huge, &Limits::default()).is_err());
     let overlapping = [
@@ -161,6 +168,8 @@ fn a_refused_wallpaper_holds_nothing() {
             w: 1000,
             h: 1000,
             scale: 120,
+            pw: 1000,
+            ph: 1000,
         },
         Screen {
             x: 10,
@@ -168,8 +177,82 @@ fn a_refused_wallpaper_holds_nothing() {
             w: 1000,
             h: 1000,
             scale: 120,
+            pw: 1000,
+            ph: 1000,
         },
     ];
     assert!(wallpaper(&s, None, None, Mode::Span, &overlapping, &Limits::default()).is_err());
     assert!(PEAK.with(Cell::get) - live < 1024);
+}
+
+/// A valid 4K screen first and an over-cap one second: refused before a pixel
+/// of the first is made (the checks are over all the screens, then the work).
+#[test]
+fn a_valid_screen_first_does_not_make_an_over_cap_call_cost() {
+    let px = vec![90u8; 4 * 4 * 4];
+    let s = Source {
+        width: 4,
+        height: 4,
+        rgba: &px,
+    };
+    let four_k = Screen {
+        x: 0,
+        y: 0,
+        w: 3840,
+        h: 2160,
+        scale: 120,
+        pw: 3840,
+        ph: 2160,
+    };
+    let huge = Screen {
+        x: 3840,
+        y: 0,
+        w: 16_384,
+        h: 16_384,
+        scale: 120,
+        pw: 16_384,
+        ph: 16_384,
+    };
+    for mode in [Mode::Fill, Mode::Tile, Mode::Span, Mode::Center([0; 4])] {
+        let live = LIVE.with(Cell::get);
+        PEAK.with(|p| p.set(live));
+        let r = wallpaper(&s, None, None, mode, &[four_k, huge], &Limits::default());
+        assert!(r.is_err(), "{mode:?}");
+        assert!(
+            PEAK.with(Cell::get) - live < 1024,
+            "{mode:?} held something"
+        );
+    }
+}
+
+/// A crop of a wide picture reads only the part it shows (and one pixel each
+/// side): a 16384 x 4 picture cropped to a 1-pixel-wide band of a tall screen
+/// would, if it read the full width, hold a box row of 16384 pixels of 16 bytes
+/// (262 KB) twice.
+#[test]
+fn a_crop_reads_only_the_part_it_shows() {
+    let (w, h) = (16_384u32, 4u32);
+    let px = vec![120u8; (w * h * 4) as usize];
+    let s = Source {
+        width: w,
+        height: h,
+        rgba: &px,
+    };
+    // 16 x 256 screen: the picture covers it by its height, so a window 4 x 16 /
+    // 256 = 0.25 source px wide shows.
+    let tall = Screen {
+        x: 0,
+        y: 0,
+        w: 16,
+        h: 256,
+        scale: 120,
+        pw: 16,
+        ph: 256,
+    };
+    let live = LIVE.with(Cell::get);
+    PEAK.with(|p| p.set(live));
+    let t = wallpaper(&s, None, None, Mode::Fill, &[tall], &Limits::default()).unwrap();
+    let peak = PEAK.with(Cell::get) - live;
+    assert_eq!(t[0].rgba.len(), 16 * 256 * 4);
+    assert!(peak < t[0].rgba.len() + 8 * 1024, "{peak}");
 }

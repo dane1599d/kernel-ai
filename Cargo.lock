@@ -1996,6 +1996,7 @@ version = "0.1.0-dev"
 name = "kaithumb"
 version = "0.1.0-dev"
 dependencies = [
+ "deskcore",
  "kaiexif",
  "kaiicc",
 ]

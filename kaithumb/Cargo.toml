@@ -21,3 +21,8 @@ doctest = false
 [dependencies]
 kaiexif = { path = "../kaiexif" }
 kaiicc = { path = "../kaiicc" }
+
+# The wallpaper tests take a screen's logical size from the desk's own rule
+# (deskcore::upscale::logical), to check the buffers come out the physical size.
+[dev-dependencies]
+deskcore = { path = "../deskcore" }

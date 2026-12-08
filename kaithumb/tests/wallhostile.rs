@@ -4,8 +4,20 @@
 use kaithumb::wallpaper::{Mode, Screen, wallpaper};
 use kaithumb::{Ceiling, Error, Limits, Source, Thumb};
 
+/// A screen whose physical size is the logical one at `scale`, rounded down
+/// (held to a u32 and at least 1, however wild the numbers).
 fn s(x: i32, y: i32, w: i32, h: i32, scale: u32) -> Screen {
-    Screen { x, y, w, h, scale }
+    let p =
+        |l: i32| (i128::from(l) * i128::from(scale) / 120).clamp(1, i128::from(u32::MAX)) as u32;
+    Screen {
+        x,
+        y,
+        w,
+        h,
+        scale,
+        pw: p(w),
+        ph: p(h),
+    }
 }
 
 fn pic(w: u32, h: u32) -> Vec<u8> {
@@ -88,7 +100,13 @@ fn screens_over_a_cap() {
         Error::Screens
     );
     assert_eq!(go(Mode::Fill, &nine[..2], &two).unwrap().len(), 2);
-    // A cap of 0 takes nothing, and a huge cap does not make a list huge.
+    // A huge cap does not make a list huge: nine screens are nine buffers.
+    let open = Limits {
+        max_screens: usize::MAX,
+        ..l
+    };
+    assert_eq!(go(Mode::Fill, &nine, &open).unwrap().len(), 9);
+    // A cap of 0 takes nothing.
     let none = Limits {
         max_screens: 0,
         ..l
@@ -164,26 +182,47 @@ fn screens_over_the_pixel_or_side_cap() {
 }
 
 #[test]
-fn screens_that_overlap() {
+fn only_a_span_looks_at_overlap_and_a_mirror_is_one_screen_twice() {
     let l = Limits::default();
-    for mode in MODES {
-        for (a, b) in [
-            (s(0, 0, 10, 10, 120), s(5, 5, 10, 10, 120)),
-            (s(0, 0, 10, 10, 120), s(0, 0, 10, 10, 120)),
-            (s(0, 0, 10, 10, 120), s(9, 0, 10, 10, 120)),
-            (s(0, 0, 10, 10, 120), s(2, 2, 3, 3, 240)),
-            (s(-10, -10, 20, 20, 120), s(-1, -1, 2, 2, 120)),
-            (s(-5, 0, 10, 10, 120), s(0, 0, 10, 10, 120)),
-            (s(0, 0, 1 << 19, 1 << 19, 1), s(1 << 18, 1 << 18, 1, 1, 120)),
-        ] {
-            assert_eq!(
-                go(mode, &[a, b], &l).unwrap_err(),
-                Error::Overlap,
-                "{mode:?} {a:?} {b:?}"
-            );
-            assert_eq!(go(mode, &[b, a], &l).unwrap_err(), Error::Overlap);
+    let partial = [
+        (s(0, 0, 10, 10, 120), s(5, 5, 10, 10, 120)),
+        (s(0, 0, 10, 10, 120), s(9, 0, 10, 10, 120)),
+        (s(0, 0, 10, 10, 120), s(2, 2, 3, 3, 240)),
+        (s(-10, -10, 20, 20, 120), s(-1, -1, 2, 2, 120)),
+        (s(-5, 0, 10, 10, 120), s(0, 0, 10, 10, 120)),
+        (s(0, 0, 1 << 19, 1 << 19, 1), s(1 << 18, 1 << 18, 1, 1, 120)),
+        // Same place, different size: not a mirror.
+        (s(0, 0, 10, 10, 120), s(0, 0, 10, 12, 120)),
+    ];
+    for (a, b) in partial {
+        // A span refuses them, in either order.
+        assert_eq!(
+            go(Mode::Span, &[a, b], &l).unwrap_err(),
+            Error::Overlap,
+            "{a:?} {b:?}"
+        );
+        assert_eq!(go(Mode::Span, &[b, a], &l).unwrap_err(), Error::Overlap);
+        // Every other mode has no use for a position and does not look.
+        for mode in MODES.iter().filter(|m| **m != Mode::Span) {
+            let t = go(*mode, &[a, b], &l).unwrap();
+            assert_eq!(t.len(), 2, "{mode:?} {a:?} {b:?}");
         }
-        // Touching edges, negative places and corners are not overlap.
+    }
+    // A mirror (identical rectangles) is the same picture on two outputs, in
+    // every mode, a span included (the scale and size may differ).
+    for mode in MODES {
+        let t = go(mode, &[s(0, 0, 10, 10, 120), s(0, 0, 10, 10, 240)], &l).unwrap();
+        assert_eq!((t[0].width, t[1].width), (10, 20), "{mode:?}");
+    }
+    let t = go(
+        Mode::Span,
+        &[s(0, 0, 10, 10, 120), s(0, 0, 10, 10, 120)],
+        &l,
+    )
+    .unwrap();
+    assert_eq!(t[0], t[1]);
+    // Touching edges, negative places and corners are not overlap: all Ok.
+    for mode in MODES {
         for (a, b) in [
             (s(0, 0, 10, 10, 120), s(10, 0, 10, 10, 120)),
             (s(0, 0, 10, 10, 120), s(0, 10, 10, 10, 120)),
@@ -195,10 +234,7 @@ fn screens_that_overlap() {
             ),
         ] {
             let r = go(mode, &[a, b], &l);
-            assert!(
-                matches!(r, Ok(_) | Err(Error::Screen)),
-                "{mode:?} {a:?} {b:?}: {r:?}"
-            );
+            assert_eq!(r.map(|t| t.len()), Ok(2), "{mode:?} {a:?} {b:?}");
         }
     }
 }
