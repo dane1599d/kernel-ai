@@ -1,0 +1,18 @@
+[package]
+name = "kaitar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Tar and .tar.gz in Files, beside zip (plan P6 6.3 M-7): ustar, pax and GNU
+# long names read into a list and an extraction plan, behind kaizip's rules
+# (its name checks and its Unpack). gzip through miniz_oxide 0.9.1 and
+# crc32fast 1.5.2, as kainet takes them. A std host crate, as kaizip is.
+[lib]
+doctest = false
+
+[dependencies]
+kaizip = { path = "../kaizip" }
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }
+crc32fast = { version = "1.5.2", default-features = false }
