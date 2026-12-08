@@ -10,6 +10,7 @@
 //!   (the caller tries another nonce), names and file names are escaped as the
 //!   HTML Standard says (`"` is `%22`, CR is `%0D`, LF is `%0A`), and a file's
 //!   type that has a byte outside U+0020 to U+007E is read as none.
+//! - [`submit_text_plain`] is `enctype="text/plain"`: `name=value` and CR LF.
 //! - [`check_charset`] and [`accept_charset`]: the form's encoding is UTF-8 and
 //!   nothing else; any other label is [`Error::Charset`].
 //!
@@ -92,8 +93,14 @@ pub fn check_charset(label: &str) -> Result<(), Error> {
 }
 
 /// The `accept-charset` attribute: labels separated by ASCII white space. An
-/// empty list is the default, UTF-8; otherwise one of them must be UTF-8 (the
-/// HTML Standard takes the first it supports), and a list of others is refused.
+/// empty list is the default, UTF-8; otherwise one of them must be a UTF-8
+/// label, and a list with none is refused. This is stricter than HTML's
+/// "selecting a form submission encoding": a browser skips labels it does not
+/// know, takes the first it does (so `iso-8859-1 utf-8` is windows-1252 there),
+/// and submits UTF-16 labels and unknown ones as UTF-8. Here an encoding other
+/// than UTF-8 is refused by name (a list that names only others, or only
+/// unknown labels, is [`Error::Charset`]) rather than guessed at; the full label
+/// table is out of scope for this crate.
 pub fn accept_charset(list: &str) -> Result<(), Error> {
     let mut tokens = list
         .split([' ', '\t', '\n', '\x0c', '\r'])
@@ -136,19 +143,33 @@ pub fn normalize_newlines(s: &str) -> String {
     out
 }
 
-/// Appends `s` encoded; `false` once `out` would pass `max`.
-fn push_encoded(out: &mut String, s: &str, max: usize) -> bool {
+/// Appends `s` encoded; `false` once `out` would pass `max`. With `newlines`,
+/// each lone CR or LF, and each CR LF, is written `%0D%0A` (HTML's newline
+/// normalization, folded in so that no copy is made). A byte is counted before
+/// it is written, so `out` never passes `max`.
+fn push_encoded(out: &mut String, s: &str, max: usize, newlines: bool) -> bool {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &b in s.as_bytes() {
-        if out.len() + 3 > max {
-            // A byte may need three: the exact count decides.
-            let need = match b {
-                b' ' | b'*' | b'-' | b'.' | b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => 1,
-                _ => 3,
-            };
-            if out.len() + need > max {
-                return false;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        let (need, nl) = match b {
+            b'\r' | b'\n' if newlines => (6, true),
+            b' ' | b'*' | b'-' | b'.' | b'_' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => {
+                (1, false)
             }
+            _ => (3, false),
+        };
+        if out.len().saturating_add(need) > max {
+            return false;
+        }
+        if nl {
+            if b == b'\r' && bytes.get(i) == Some(&b'\n') {
+                i += 1;
+            }
+            out.push_str("%0D%0A");
+            continue;
         }
         match b {
             b' ' => out.push('+'),
@@ -165,45 +186,89 @@ fn push_encoded(out: &mut String, s: &str, max: usize) -> bool {
     true
 }
 
-/// The URL Standard's `application/x-www-form-urlencoded` serializer: `name=value`
-/// pairs joined by `&`, a space as `+`, and every byte but ASCII letters,
-/// digits and `*-._` as `%XX` of its UTF-8 form.
-pub fn serialize(pairs: &[(&str, &str)], l: &Limits) -> Result<String, Error> {
+fn encode_pairs(pairs: &[(&str, &str)], l: &Limits, newlines: bool) -> Result<String, Error> {
     if pairs.len() > l.max_fields {
         return Err(Error::TooManyFields);
     }
     let mut out = String::new();
     for (i, (n, v)) in pairs.iter().enumerate() {
         // The output is never shorter than the input: refuse before building.
-        if out.len().saturating_add(n.len()).saturating_add(v.len())
-            >= l.max_bytes.saturating_add(1)
-        {
+        if out.len().saturating_add(n.len()).saturating_add(v.len()) > l.max_bytes {
             return Err(Error::TooLarge);
         }
         if i > 0 {
             out.push('&');
         }
-        if !push_encoded(&mut out, n, l.max_bytes) {
+        if !push_encoded(&mut out, n, l.max_bytes, newlines) {
             return Err(Error::TooLarge);
         }
         out.push('=');
-        if !push_encoded(&mut out, v, l.max_bytes) || out.len() > l.max_bytes {
+        if !push_encoded(&mut out, v, l.max_bytes, newlines) || out.len() > l.max_bytes {
             return Err(Error::TooLarge);
         }
     }
     Ok(out)
 }
 
-/// The form submission's urlencoded body (or GET query): the pairs with each
-/// lone CR or LF made CR LF, then [`serialize`]d.
+/// The URL Standard's `application/x-www-form-urlencoded` serializer: `name=value`
+/// pairs joined by `&`, a space as `+`, and every byte but ASCII letters,
+/// digits and `*-._` as `%XX` of its UTF-8 form. The output is never held past
+/// [`Limits::max_bytes`].
+pub fn serialize(pairs: &[(&str, &str)], l: &Limits) -> Result<String, Error> {
+    encode_pairs(pairs, l, false)
+}
+
+/// The form submission's urlencoded body (or GET query): [`serialize`] with
+/// each lone CR or LF in a name or value made CR LF first. The newlines are
+/// written as they are encoded, so nothing is copied or normalized ahead of
+/// the cap.
 pub fn submit_urlencoded(pairs: &[(&str, &str)], l: &Limits) -> Result<String, Error> {
-    let owned: Vec<(String, String)> = pairs
-        .iter()
-        .take(l.max_fields.saturating_add(1))
-        .map(|(n, v)| (normalize_newlines(n), normalize_newlines(v)))
-        .collect();
-    let refs: Vec<(&str, &str)> = owned.iter().map(|(n, v)| (&**n, &**v)).collect();
-    serialize(&refs, l)
+    encode_pairs(pairs, l, true)
+}
+
+/// The form submission's `text/plain` body (HTML section 4.10.21.9, for
+/// `enctype="text/plain"`, which is not for machines to read back): each pair
+/// is `name=value` and CR LF, lone CR and LF in a name or value made CR LF, and
+/// nothing is escaped. Limits as [`serialize`].
+pub fn submit_text_plain(pairs: &[(&str, &str)], l: &Limits) -> Result<String, Error> {
+    if pairs.len() > l.max_fields {
+        return Err(Error::TooManyFields);
+    }
+    let mut out = String::new();
+    for (n, v) in pairs {
+        if out.len().saturating_add(n.len()).saturating_add(v.len()) > l.max_bytes {
+            return Err(Error::TooLarge);
+        }
+        for (i, part) in [n, v].into_iter().enumerate() {
+            if i == 1 {
+                out.push('=');
+            }
+            let mut it = part.chars().peekable();
+            while let Some(c) = it.next() {
+                let more = match c {
+                    '\r' | '\n' => 2,
+                    c => c.len_utf8(),
+                };
+                if out.len().saturating_add(more) > l.max_bytes {
+                    return Err(Error::TooLarge);
+                }
+                match c {
+                    '\r' | '\n' => {
+                        if c == '\r' && it.peek() == Some(&'\n') {
+                            it.next();
+                        }
+                        out.push_str("\r\n");
+                    }
+                    c => out.push(c),
+                }
+            }
+        }
+        if out.len().saturating_add(2) > l.max_bytes {
+            return Err(Error::TooLarge);
+        }
+        out.push_str("\r\n");
+    }
+    Ok(out)
 }
 
 /// The URL Standard's parser: split at `&`, skip empty sequences, split each
@@ -266,7 +331,19 @@ impl Multipart {
     /// The `Content-Type` header value for the request.
     pub fn content_type(&self) -> String {
         let mut s = String::from("multipart/form-data; boundary=");
-        s.push_str(&self.boundary);
+        // A boundary may hold bytes that are not token characters (a space,
+        // `(),/:=?`); the header then needs it in quotes.
+        let token = self
+            .boundary
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c));
+        if token {
+            s.push_str(&self.boundary);
+        } else {
+            s.push('"');
+            s.push_str(&self.boundary);
+            s.push('"');
+        }
         s
     }
 }
@@ -289,18 +366,6 @@ fn boundary_ok(b: &str) -> bool {
         && !b.ends_with(' ')
         && b.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"'()+_,-./:=? ".contains(&c))
-}
-
-/// HTML's escape of a name or file name in `Content-Disposition`.
-fn escape(s: &str, out: &mut Vec<u8>) {
-    for &b in s.as_bytes() {
-        match b {
-            b'\n' => out.extend_from_slice(b"%0A"),
-            b'\r' => out.extend_from_slice(b"%0D"),
-            b'"' => out.extend_from_slice(b"%22"),
-            b => out.push(b),
-        }
-    }
 }
 
 /// Finds a fixed pattern in a stream of pieces, one pass in all (KMP).
@@ -353,10 +418,88 @@ pub fn multipart(entries: &[Entry<'_>], nonce: &[u8; 16], l: &Limits) -> Result<
     multipart_with_boundary(entries, &boundary_from_nonce(nonce), l)
 }
 
+/// Writes `bytes` to `body` within `max`, after looking for the boundary in
+/// them when `finder` is given (those are the caller's bytes: a boundary has no
+/// `"`, `;`, CR or LF, so none can span from them into the fixed text).
+fn put(
+    body: &mut Vec<u8>,
+    bytes: &[u8],
+    max: usize,
+    finder: Option<&mut Finder<'_>>,
+) -> Result<(), Error> {
+    if body.len().saturating_add(bytes.len()) > max {
+        return Err(Error::TooLarge);
+    }
+    if finder.is_some_and(|f| f.feed(bytes)) {
+        return Err(Error::BoundaryInBody);
+    }
+    body.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Writes `s` as HTML escapes a name or file name in `Content-Disposition`
+/// (`"` is `%22`, CR `%0D`, LF `%0A`; with `newlines`, a lone CR or LF, and CR
+/// LF, are first CR LF, so `%0D%0A`), piece by piece, each counted before it is
+/// written.
+fn put_escaped(
+    body: &mut Vec<u8>,
+    s: &str,
+    newlines: bool,
+    max: usize,
+    f: &mut Finder<'_>,
+) -> Result<(), Error> {
+    let b = s.as_bytes();
+    let (mut run, mut i) = (0, 0);
+    while i < b.len() {
+        let rep: &[u8] = match (b[i], newlines) {
+            (b'"', _) => b"%22",
+            (b'\r', true) => b"%0D%0A",
+            (b'\n', true) => b"%0D%0A",
+            (b'\r', false) => b"%0D",
+            (b'\n', false) => b"%0A",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        put(body, &b[run..i], max, Some(f))?;
+        put(body, rep, max, Some(f))?;
+        if newlines && b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') {
+            i += 1;
+        }
+        i += 1;
+        run = i;
+    }
+    put(body, &b[run..], max, Some(f))
+}
+
+/// Writes a text value: lone CR and LF made CR LF, piece by piece.
+fn put_text(body: &mut Vec<u8>, s: &str, max: usize, f: &mut Finder<'_>) -> Result<(), Error> {
+    let b = s.as_bytes();
+    let (mut run, mut i) = (0, 0);
+    while i < b.len() {
+        if !matches!(b[i], b'\r' | b'\n') {
+            i += 1;
+            continue;
+        }
+        put(body, &b[run..i], max, Some(f))?;
+        put(body, b"\r\n", max, Some(f))?;
+        if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') {
+            i += 1;
+        }
+        i += 1;
+        run = i;
+    }
+    put(body, &b[run..], max, Some(f))
+}
+
 /// Encodes `entries` as `multipart/form-data` with `boundary`: the name and
 /// every string value have lone CR and LF made CR LF, names and file names are
 /// escaped, and each part follows `--boundary` and a CR LF. The delimiter must not
-/// occur in any part ([`Error::BoundaryInBody`]).
+/// occur in any byte the caller supplied ([`Error::BoundaryInBody`]; the
+/// encoder's own header text is not searched). Every piece is counted against
+/// [`Limits::max_bytes`] before it is written, so the body is never held past
+/// the cap whatever the entries are, aliased or not.
 pub fn multipart_with_boundary(
     entries: &[Entry<'_>],
     boundary: &str,
@@ -368,81 +511,57 @@ pub fn multipart_with_boundary(
     if entries.len() > l.max_fields {
         return Err(Error::TooManyFields);
     }
+    let max = l.max_bytes;
     let mut finder = Finder::new(boundary.as_bytes());
     let mut body: Vec<u8> = Vec::new();
-    let guard = |body: &Vec<u8>, extra: usize| {
-        if body.len().saturating_add(extra) > l.max_bytes {
-            Err(Error::TooLarge)
-        } else {
-            Ok(())
-        }
+    let delimiter = |body: &mut Vec<u8>| -> Result<(), Error> {
+        put(body, b"--", max, None)?;
+        put(body, boundary.as_bytes(), max, None)
     };
     for e in entries {
-        // Refuse by the sizes the caller gave before building anything.
-        let given = match e.value {
-            Value::Text(t) => t.len(),
-            Value::File {
-                filename,
-                content_type,
-                data,
-            } => filename.len() + content_type.len() + data.len(),
-        };
-        guard(&body, e.name.len().saturating_add(given))?;
-        // A part is its header lines, a blank line and the value.
-        let mut head: Vec<u8> = Vec::new();
-        head.extend_from_slice(b"--");
-        head.extend_from_slice(boundary.as_bytes());
-        head.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
-        escape(&normalize_newlines(e.name), &mut head);
-        head.push(b'"');
-        let text;
-        let data: &[u8] = match e.value {
+        delimiter(&mut body)?;
+        put(
+            &mut body,
+            b"\r\nContent-Disposition: form-data; name=\"",
+            max,
+            None,
+        )?;
+        finder.restart();
+        put_escaped(&mut body, e.name, true, max, &mut finder)?;
+        put(&mut body, b"\"", max, None)?;
+        match e.value {
             Value::Text(t) => {
-                text = normalize_newlines(t);
-                text.as_bytes()
+                put(&mut body, b"\r\n\r\n", max, None)?;
+                finder.restart();
+                put_text(&mut body, t, max, &mut finder)?;
             }
             Value::File {
                 filename,
                 content_type,
                 data,
             } => {
-                head.extend_from_slice(b"; filename=\"");
-                escape(filename, &mut head);
-                head.extend_from_slice(b"\"\r\nContent-Type: ");
+                put(&mut body, b"; filename=\"", max, None)?;
+                finder.restart();
+                put_escaped(&mut body, filename, false, max, &mut finder)?;
+                put(&mut body, b"\"\r\nContent-Type: ", max, None)?;
                 let ok = !content_type.is_empty()
                     && content_type.bytes().all(|b| (0x20..=0x7e).contains(&b));
-                head.extend_from_slice(if ok {
+                finder.restart();
+                let ty = if ok {
                     content_type.as_bytes()
                 } else {
                     b"application/octet-stream"
-                });
-                data
+                };
+                put(&mut body, ty, max, Some(&mut finder))?;
+                put(&mut body, b"\r\n\r\n", max, None)?;
+                finder.restart();
+                put(&mut body, data, max, Some(&mut finder))?;
             }
-        };
-        head.extend_from_slice(b"\r\n\r\n");
-        guard(
-            &body,
-            head.len().saturating_add(data.len()).saturating_add(2),
-        )?;
-        // The boundary may not be in what the caller supplied: the header is
-        // ours up to the delimiter at its start, so look after it.
-        let skip = 2 + boundary.len();
-        finder.restart();
-        if finder.feed(&head[skip..]) {
-            return Err(Error::BoundaryInBody);
         }
-        finder.restart();
-        if finder.feed(data) {
-            return Err(Error::BoundaryInBody);
-        }
-        body.extend_from_slice(&head);
-        body.extend_from_slice(data);
-        body.extend_from_slice(b"\r\n");
+        put(&mut body, b"\r\n", max, None)?;
     }
-    guard(&body, 2 + boundary.len() + 4)?;
-    body.extend_from_slice(b"--");
-    body.extend_from_slice(boundary.as_bytes());
-    body.extend_from_slice(b"--\r\n");
+    delimiter(&mut body)?;
+    put(&mut body, b"--\r\n", max, None)?;
     Ok(Multipart {
         boundary: boundary.into(),
         body,
