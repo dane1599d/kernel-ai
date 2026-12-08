@@ -39,8 +39,9 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        shrink(l.size());
+        // Old and new are both live while it copies: grow first.
         grow(n);
+        shrink(l.size());
         unsafe { System.realloc(p, l, n) }
     }
 }
@@ -76,7 +77,10 @@ fn frame_of(fin: bool, rsv: u8, op: u8, payload: &[u8]) -> Vec<u8> {
 
 /// The wire payload of `data` as a sync-flushed message.
 fn squeezed(data: &[u8]) -> Vec<u8> {
-    Compressor::new(false).piece(data, true).unwrap()
+    Compressor::new(false, 15)
+        .piece(data, true)
+        .unwrap()
+        .to_vec()
 }
 
 fn fails_with(s: &mut Session, stream: &[u8]) -> Failure {
@@ -97,7 +101,9 @@ fn a_bomb_stops_at_the_cap_and_memory_with_it() {
     let mut s = client(cfg(wire.len() + 1, 2000));
     let (f, bytes) = peak(|| fails_with(&mut s, &stream));
     assert_eq!((f.code, f.why), (1009, Why::MessageTooBig));
-    assert!(bytes < 4 * (wire.len() + 1) + (1 << 20), "peak {bytes}");
+    // The compressed message and the inflated one, each within the cap, the
+    // buffer's growth counted with the old and new both live, and a few KiB.
+    assert!(bytes < 3 * (wire.len() + 1) + 8 * 1024, "peak {bytes}");
     // A small message that would inflate to 1 MiB and more: refused at the cap.
     let small = squeezed(&vec![0u8; 8 << 20]);
     assert!(small.len() < 16 * 1024, "{}", small.len());
@@ -105,8 +111,9 @@ fn a_bomb_stops_at_the_cap_and_memory_with_it() {
     let mut s = client(cfg(1 << 20, 100_000));
     let (f, bytes) = peak(|| fails_with(&mut s, &stream));
     assert_eq!((f.code, f.why), (1009, Why::MessageTooBig));
-    // The output so far (1 MiB, doubling) and a few KiB, not 8 MiB.
-    assert!(bytes < 4 << 20, "peak {bytes}");
+    // The output so far (1 MiB, grown by what is needed), the 16 KiB of wire and
+    // a few KiB, not 8 MiB.
+    assert!(bytes < (3 << 19) + small.len() + 8 * 1024, "peak {bytes}");
     // The ratio: 400 KiB of zeros in about 400 octets, at a ratio of 10.
     let tiny = squeezed(&vec![0u8; 400 * 1024]);
     let stream = frame_of(true, 0b100, frame::BINARY, &tiny);
@@ -144,7 +151,7 @@ fn a_kilobyte_of_wire_cannot_reach_a_gigabyte() {
     let mut s = client(cfg(64 * 1024, 100_000));
     let (f, bytes) = peak(|| fails_with(&mut s, &stream));
     assert_eq!((f.code, f.why), (1009, Why::MessageTooBig));
-    assert!(bytes < 512 * 1024, "peak {bytes}");
+    assert!(bytes < 96 * 1024 + wire.len() + 8 * 1024, "peak {bytes}");
 }
 
 #[test]
@@ -273,5 +280,34 @@ fn the_compressed_side_is_capped_too() {
     let mut s = client(cfg(32 * 1024, 1100));
     let (f, bytes) = peak(|| fails_with(&mut s, &stream));
     assert_eq!((f.code, f.why), (1009, Why::MessageTooBig));
-    assert!(bytes < 256 * 1024, "peak {bytes}");
+    assert!(bytes < 48 * 1024 + 8 * 1024, "peak {bytes}");
+}
+
+#[test]
+fn forgotten_history_reads_zeros_even_after_more_than_32_kib() {
+    // miniz_oxide does not refuse a back-reference before the start of a stream
+    // (zlib does): it reads the zero-filled window. After a reset that must be
+    // all of the window, not only its first bytes: 40 KiB of history, then a
+    // message that points back at it, reads as NULs and never as the history.
+    let mut tx = Compressor::new(false, 15);
+    let first = vec![b'Z'; 40 * 1024];
+    let again = vec![b'Z'; 100];
+    let w1 = tx.piece(&first, true).unwrap().to_vec();
+    let w2 = tx.piece(&again, true).unwrap().to_vec();
+    let mut stream = frame_of(true, 0b100, frame::BINARY, &w1);
+    stream.extend(frame_of(true, 0b100, frame::BINARY, &w2));
+    let bin = |d: Vec<u8>| Ev::Message(kaiws::Kind::Binary, d);
+    // Kept: the second is the 100 Zs it says.
+    let (evs, f) = run(&mut client(Config::default()), &stream, 4096);
+    assert!(f.is_none());
+    assert_eq!(evs, [bin(first.clone()), bin(again)]);
+    // Forgotten after each message: 100 NULs.
+    let p = Params {
+        server_no_context_takeover: true,
+        ..Params::default()
+    };
+    let mut s = Session::with_deflate(Role::Client, Config::default(), p);
+    let (evs, f) = run(&mut s, &stream, 4096);
+    assert!(f.is_none());
+    assert_eq!(evs, [bin(first), bin(vec![0; 100])]);
 }

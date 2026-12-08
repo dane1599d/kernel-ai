@@ -217,8 +217,14 @@ impl Session {
                 params.client_no_context_takeover,
             ),
         };
+        // A server compresses within the window it told the client of; a client
+        // never offered one, so it uses the whole 32 KiB.
+        let window = match role {
+            Role::Server => params.server_max_window_bits.unwrap_or(15),
+            Role::Client => 15,
+        };
         let d = Deflate {
-            tx: Compressor::new(mine),
+            tx: Compressor::new(mine, window),
             rx: Decompressor::new(theirs),
             plain: Vec::new(),
         };
@@ -247,14 +253,18 @@ impl Session {
         }
     }
 
-    /// Octets of message held now, and the capacity behind them: never past
-    /// [`Config::max_message`].
+    /// Octets of message held now (the frames of the message as they came, and
+    /// with permessage-deflate the inflated message as well), and the capacity
+    /// behind them. Each is never past [`Config::max_message`], so the two
+    /// together are not past twice that. permessage-deflate also keeps state of
+    /// a fixed size for the session (a few hundred KiB: the compressor, and an
+    /// inflater and its copy for the truncation check).
     pub fn buffered(&self) -> usize {
-        self.msg.len()
+        self.msg.len() + self.deflate.as_ref().map_or(0, |d| d.plain.len())
     }
 
     pub fn capacity(&self) -> usize {
-        self.msg.capacity()
+        self.msg.capacity() + self.deflate.as_ref().map_or(0, |d| d.plain.capacity())
     }
 
     /// Both close frames have been sent and received.
@@ -263,9 +273,13 @@ impl Session {
     }
 
     /// The unvalidated tail of a text message: octets held that wait for the
-    /// rest of a split character, never more than 3.
+    /// rest of a split character, never more than 3. A compressed message is
+    /// checked once it is inflated, so it has none.
     pub fn unchecked(&self) -> usize {
-        self.msg.len() - self.checked
+        match self.compressed {
+            true => 0,
+            false => self.msg.len() - self.checked,
+        }
     }
 
     /// The peer's close frame arrived.
@@ -551,7 +565,7 @@ impl Session {
                 } else {
                     0b100
                 };
-                frame::write_rsv(out, fin, rsv, opcode, &piece, mask);
+                frame::write_rsv(out, fin, rsv, opcode, piece, mask);
             }
             None => frame::write(out, fin, opcode, payload, mask),
         }

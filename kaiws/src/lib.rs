@@ -22,8 +22,13 @@
 //! Memory is bounded: a message is held up to [`Config::max_message`] and a
 //! frame that would pass it is refused from its header, before its payload is
 //! read; the buffer grows with the octets that arrive and never past the cap.
-//! Work is linear in the input: each octet is read once, and the UTF-8 check
-//! looks again at no more than 3 octets of a split character.
+//! With permessage-deflate the inflated message is held up to the same cap as
+//! well (so up to twice it in all, [`Session::capacity`]), and the session
+//! keeps a few hundred KiB of codec state. Work is linear in the input: each
+//! octet is read once, and the UTF-8 check looks again at no more than 3 octets
+//! of a split character. With permessage-deflate a message also costs a fixed
+//! amount (copying or resetting codec state of 32 to 300 KB, see [`deflate`]),
+//! and it can inflate to 1100 times its size at most ([`Config::max_ratio`]).
 //!
 //! Not here: sockets, TLS and the wiring into a network
 //! stack. The caller limits ping floods and the time a close may take. A

@@ -359,10 +359,10 @@ impl ClientHandshake {
                     HandshakeError::ExtensionNotOffered
                 });
             }
-            (Some(e), Some(offer)) => Some(offer.accept(&e).map_err(|err| match err {
+            (Some(e), Some(offer)) => offer.accept(&e).map_err(|err| match err {
                 deflate::ParamError::Extensions => HandshakeError::ExtensionNotOffered,
                 _ => HandshakeError::BadDeflateParams,
-            })?),
+            })?,
         };
         Ok(Some(Accepted {
             consumed,

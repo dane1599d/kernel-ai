@@ -9,25 +9,41 @@
 //!   8 to 15 can be offered, because the inflater here always has the full
 //!   32 KiB window, which reads a stream made with any smaller one. A value
 //!   above what was offered, or outside 8..=15, is refused.
-//! - `client_max_window_bits` (our compressor window): never offered. miniz_oxide
-//!   compresses with a fixed 32 KiB window and cannot be held to less, so a
-//!   smaller one could not be honoured; a reply that carries the parameter
-//!   anyway (RFC 7692 7.1.2.2 forbids it unless offered) is refused.
+//! - `server_max_window_bits` as the sender: a [`Session`](crate::Session) in
+//!   the server role compresses with matches at distance 1 only (runs) when the
+//!   window is under 15 bits, which every window of 8 bits or more holds. That
+//!   is all miniz_oxide can promise: its `with_params` turns a smaller window
+//!   into level 1, whose fast path does not say how far back it reaches. So a
+//!   smaller window costs compression, not correctness.
+//! - `client_max_window_bits` (our compressor window as a client): never
+//!   offered, since nothing here needs it, so a reply that carries it (RFC 7692
+//!   7.1.2.2 forbids it unless offered) is refused.
 //! - `client_no_context_takeover` and `server_no_context_takeover`: both ways.
-//!   The RFC lets a server send either in its answer unasked, so an answer
-//!   with one the offer did not carry is accepted and honoured.
+//!   An offered `client_no_context_takeover` binds the client whether or not
+//!   the answer repeats it (7.1.1.2: it is the client's promise). The RFC lets
+//!   a server send either in its answer unasked, so an answer with one the
+//!   offer did not carry is accepted and honoured.
 //!
 //! Decompression is the hostile side: the output of one message is held to
 //! [`Limits::max_output`] and to `max_ratio` times the compressed size (plus a
-//! small allowance), and is read in small pieces, so the memory is the output
-//! so far and a few KiB, never the size a bomb claims. Deflate cannot go
-//! beyond about 1032:1, so the ratio cap is the format's own and the output cap
-//! is what bounds the memory.
+//! small allowance), and is read in 4 KiB pieces, each counted before it is
+//! added and the buffer grown by exactly what is needed (never past the cap),
+//! so the memory is the output so far and a few KiB, never the size a bomb
+//! claims. Deflate cannot go beyond about 1032:1, so the ratio cap is the
+//! format's own and the output cap is what bounds the memory.
+//!
+//! Each compressed message also has a fixed cost, whatever its size: the
+//! truncation probe copies the inflater (about 43 KB) unless the stream starts
+//! over after every message, and no context takeover resets the compressor
+//! (about 300 KB) or the inflater's window (32 KiB) each time. A session holds a
+//! compressor and two inflaters, a few hundred KiB, besides its message buffers.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use miniz_oxide::deflate::core::CompressorOxide;
+use miniz_oxide::deflate::core::{
+    CompressionStrategy, CompressorOxide, create_comp_flags_from_zip_params,
+};
 use miniz_oxide::deflate::stream::deflate;
 use miniz_oxide::inflate::stream::InflateState;
 use miniz_oxide::inflate::stream::inflate;
@@ -112,10 +128,19 @@ impl Offer {
     }
 
     /// Reads the server's answer: the values of all its
-    /// `Sec-WebSocket-Extensions` headers joined by commas.
-    pub fn accept(&self, value: &[u8]) -> Result<Params, ParamError> {
-        let mut elements = value.split(|&b| b == b',');
-        let first = elements.next().unwrap_or(&[]);
+    /// `Sec-WebSocket-Extensions` headers joined by commas. Empty list
+    /// elements are ignored (RFC 6455 section 9.1), so an answer with no
+    /// element is `Ok(None)`: the server declined. Parameters: what the server
+    /// said, except `client_no_context_takeover`, which holds if it was offered
+    /// whether or not the answer repeats it.
+    pub fn accept(&self, value: &[u8]) -> Result<Option<Params>, ParamError> {
+        let mut elements = value
+            .split(|&b| b == b',')
+            .map(trim)
+            .filter(|e| !e.is_empty());
+        let Some(first) = elements.next() else {
+            return Ok(None);
+        };
         if elements.next().is_some() {
             return Err(ParamError::Extensions);
         }
@@ -124,7 +149,10 @@ impl Offer {
         if !name.eq_ignore_ascii_case(NAME) {
             return Err(ParamError::Extensions);
         }
-        let mut p = Params::default();
+        let mut p = Params {
+            client_no_context_takeover: self.client_no_context_takeover,
+            ..Params::default()
+        };
         let (mut seen_c, mut seen_s, mut seen_w) = (false, false, false);
         for part in parts {
             let part = trim(part);
@@ -162,18 +190,36 @@ impl Offer {
                 return Err(ParamError::Syntax);
             }
         }
-        Ok(p)
+        Ok(Some(p))
     }
 }
 
 /// A window size: decimal digits with no leading zero, 8 to 15, in quotes or
-/// not.
+/// not (a quoted string may escape any character with a backslash).
 fn window_bits(v: &[u8]) -> Result<u8, ParamError> {
-    let v = match v {
-        [b'"', inner @ .., b'"'] => inner,
-        v => v,
+    let mut digits = [0u8; 4];
+    let mut n = 0;
+    let mut put = |b: u8| {
+        if n < digits.len() {
+            digits[n] = b;
+        }
+        n += 1;
     };
-    if v.is_empty() || v.len() > 2 || v[0] == b'0' || !v.iter().all(u8::is_ascii_digit) {
+    match v {
+        [b'"', inner @ .., b'"'] => {
+            let mut it = inner.iter();
+            while let Some(&b) = it.next() {
+                put(if b == b'\\' {
+                    *it.next().ok_or(ParamError::Syntax)?
+                } else {
+                    b
+                });
+            }
+        }
+        v => v.iter().for_each(|&b| put(b)),
+    }
+    let v = &digits[..n.min(digits.len())];
+    if v.is_empty() || n > 2 || v[0] == b'0' || !v.iter().all(u8::is_ascii_digit) {
         return Err(ParamError::Syntax);
     }
     let n = v.iter().fold(0u8, |a, &d| a * 10 + (d - b'0'));
@@ -185,48 +231,60 @@ fn window_bits(v: &[u8]) -> Result<u8, ParamError> {
 }
 
 /// The compressing half: one sync-flushed stream over the connection, or one
-/// per message.
+/// per message (which starts the compressor over: about 300 KB rewritten each
+/// time).
 pub struct Compressor {
     c: Box<CompressorOxide>,
     per_message: bool,
+    /// The compressed piece, kept for the next one.
+    out: Vec<u8>,
 }
 
 impl Compressor {
-    pub fn new(no_context_takeover: bool) -> Compressor {
-        let mut c = Box::<CompressorOxide>::default();
-        c.set_format_and_level(DataFormat::Raw, 6);
+    /// A compressor whose matches reach back no further than `window_bits`
+    /// (8 to 15) allow: with 15 the whole 32 KiB, with less runs only (matches
+    /// at distance 1).
+    pub fn new(no_context_takeover: bool, window_bits: u8) -> Compressor {
+        let strategy = match window_bits {
+            15.. => CompressionStrategy::Default,
+            _ => CompressionStrategy::RLE,
+        };
+        let flags = create_comp_flags_from_zip_params(6, -15, strategy as i32);
         Compressor {
-            c,
+            c: Box::new(CompressorOxide::new(flags)),
             per_message: no_context_takeover,
+            out: Vec::new(),
         }
     }
 
     /// Compresses `data` as the next piece of a message, ended by a sync flush.
     /// The last piece loses the tail `00 00 ff ff`, and a compressor with no
-    /// context takeover starts over after it. `None` if the compressor failed.
-    pub fn piece(&mut self, data: &[u8], last: bool) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
+    /// context takeover starts over after it. The result is held until the next
+    /// call; `None` if the compressor failed.
+    pub fn piece(&mut self, data: &[u8], last: bool) -> Option<&[u8]> {
+        self.out.clear();
         let mut rest = data;
         loop {
-            let r = deflate(&mut self.c, rest, &mut buf, MZFlush::Sync);
+            let at = self.out.len();
+            self.out.resize(at + 4096, 0);
+            let r = deflate(&mut self.c, rest, &mut self.out[at..], MZFlush::Sync);
+            self.out.truncate(at + r.bytes_written);
             r.status.ok()?;
             rest = &rest[r.bytes_consumed..];
-            out.extend_from_slice(&buf[..r.bytes_written]);
-            if rest.is_empty() && r.bytes_written < buf.len() {
+            if rest.is_empty() && r.bytes_written < 4096 {
                 break;
             }
         }
         if last {
-            if !out.ends_with(&TAIL) {
+            if !self.out.ends_with(&TAIL) {
                 return None;
             }
-            out.truncate(out.len() - TAIL.len());
+            self.out.truncate(self.out.len() - TAIL.len());
             if self.per_message {
                 self.c.reset();
             }
         }
-        Some(out)
+        Some(&self.out)
     }
 }
 
@@ -250,11 +308,30 @@ pub struct Limits {
     pub max_ratio: usize,
 }
 
+/// The cap one message's output is held to, and why it is that one.
+#[derive(Clone, Copy)]
+struct Cap {
+    max: usize,
+    by_ratio: bool,
+}
+
+impl Cap {
+    fn check(&self, n: usize) -> Result<(), InflateError> {
+        match (n <= self.max, self.by_ratio) {
+            (true, _) => Ok(()),
+            (false, true) => Err(InflateError::Ratio),
+            (false, false) => Err(InflateError::TooBig),
+        }
+    }
+}
+
 /// The decompressing half.
 pub struct Decompressor {
     s: Box<InflateState>,
-    probe: Box<InflateState>,
+    /// A copy of `s` for the truncation probe, made when first needed.
+    probe: Option<Box<InflateState>>,
     per_message: bool,
+    buf: Box<[u8; 4096]>,
 }
 
 enum Run {
@@ -266,57 +343,76 @@ impl Decompressor {
     pub fn new(no_context_takeover: bool) -> Decompressor {
         Decompressor {
             s: InflateState::new_boxed(DataFormat::Raw),
-            probe: InflateState::new_boxed(DataFormat::Raw),
+            probe: None,
             per_message: no_context_takeover,
+            buf: Box::new([0; 4096]),
         }
     }
 
     /// Inflates one whole message (its payload, the tail not yet put back) onto
-    /// `out`, which must be empty.
+    /// `out`, which must be empty. A final block (BFINAL) in the middle of the
+    /// payload does not end it: the blocks after it are read, and the window
+    /// is kept (RFC 7692 7.2.2) unless the stream starts over after every
+    /// message. A payload that ends with a final block and nothing after needs
+    /// no tail.
     pub fn message(
         &mut self,
         payload: &[u8],
         out: &mut Vec<u8>,
         l: &Limits,
     ) -> Result<(), InflateError> {
-        let cap = l.max_output.min(
+        let max = l.max_output.min(
             payload
                 .len()
                 .saturating_mul(l.max_ratio)
                 .saturating_add(ALLOWANCE),
         );
-        let by_ratio = cap < l.max_output;
-        let limit = |n: usize| {
-            if n <= cap {
-                Ok(())
-            } else if by_ratio {
-                Err(InflateError::Ratio)
-            } else {
-                Err(InflateError::TooBig)
-            }
+        let cap = Cap {
+            max,
+            by_ratio: max < l.max_output,
         };
-        let mut ended = matches!(self.run(payload, out, &limit)?, Run::Ended);
-        if !ended {
-            ended = matches!(self.run(&TAIL, out, &limit)?, Run::Ended);
+        let mut input = payload;
+        let mut finished = false;
+        loop {
+            match self.run(&mut input, out, cap)? {
+                Run::More => break,
+                Run::Ended => {
+                    // A final block ends a stream, not the window: the next
+                    // block starts a stream that sees what came before.
+                    self.s.decompressor().init();
+                    if input.is_empty() {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
         }
-        if ended {
-            // BFINAL: that stream is over, and the next message starts a new one.
-            self.s.reset(DataFormat::Raw);
-            return Ok(());
-        }
-        // After the tail the stream must stand between blocks: a final empty
-        // block, tried on a copy, ends it with no output. Mid-block (a
-        // truncated message) it does not.
-        self.probe.clone_from(&self.s);
-        let mut none = [0u8; 8];
-        let r = inflate(
-            &mut self.probe,
-            &[1, 0, 0, 0xff, 0xff],
-            &mut none,
-            MZFlush::None,
-        );
-        if !(r.status == Ok(MZStatus::StreamEnd) && r.bytes_written == 0) {
-            return Err(InflateError::Bad);
+        if !finished {
+            let mut tail: &[u8] = &TAIL;
+            while let Run::Ended = self.run(&mut tail, out, cap)? {
+                self.s.decompressor().init();
+                if tail.is_empty() {
+                    break;
+                }
+            }
+            // After the tail the stream must stand between blocks: a final
+            // empty block, tried on a copy of the state (or on the state itself
+            // when it starts over next), ends it with no output. Mid-block (a
+            // truncated message) it does not.
+            let mut none = [0u8; 8];
+            let final_empty = [1, 0, 0, 0xff, 0xff];
+            let r = if self.per_message {
+                inflate(&mut self.s, &final_empty, &mut none, MZFlush::None)
+            } else {
+                let probe = self
+                    .probe
+                    .get_or_insert_with(|| InflateState::new_boxed(DataFormat::Raw));
+                probe.clone_from(&self.s);
+                inflate(probe, &final_empty, &mut none, MZFlush::None)
+            };
+            if !(r.status == Ok(MZStatus::StreamEnd) && r.bytes_written == 0) {
+                return Err(InflateError::Bad);
+            }
         }
         if self.per_message {
             self.s.reset(DataFormat::Raw);
@@ -324,18 +420,22 @@ impl Decompressor {
         Ok(())
     }
 
-    fn run(
-        &mut self,
-        mut input: &[u8],
-        out: &mut Vec<u8>,
-        limit: &dyn Fn(usize) -> Result<(), InflateError>,
-    ) -> Result<Run, InflateError> {
-        let mut buf = [0u8; 4096];
+    /// Inflates `input` onto `out`, leaving what the stream did not take.
+    fn run(&mut self, input: &mut &[u8], out: &mut Vec<u8>, cap: Cap) -> Result<Run, InflateError> {
         loop {
-            let r = inflate(&mut self.s, input, &mut buf, MZFlush::None);
-            input = &input[r.bytes_consumed..];
-            out.extend_from_slice(&buf[..r.bytes_written]);
-            limit(out.len())?;
+            let r = inflate(&mut self.s, input, &mut self.buf[..], MZFlush::None);
+            *input = &input[r.bytes_consumed..];
+            let n = r.bytes_written;
+            // Count before it is added, and grow by what is needed.
+            cap.check(out.len().saturating_add(n))?;
+            if out.len() + n > out.capacity() {
+                let want = (out.len() + n)
+                    .max(2 * out.capacity())
+                    .max(256)
+                    .min(cap.max);
+                out.reserve_exact(want - out.len());
+            }
+            out.extend_from_slice(&self.buf[..n]);
             match r.status {
                 Ok(MZStatus::StreamEnd) => return Ok(Run::Ended),
                 Ok(_) => {}
@@ -343,7 +443,7 @@ impl Decompressor {
                 Err(MZError::Buf) => return Ok(Run::More),
                 Err(_) => return Err(InflateError::Bad),
             }
-            if input.is_empty() && r.bytes_written == 0 {
+            if input.is_empty() && n == 0 {
                 return Ok(Run::More);
             }
         }
