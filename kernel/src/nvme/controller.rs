@@ -69,6 +69,9 @@ pub struct Controller {
     /// disabled and nothing more is submitted. The staging buffers its DMA
     /// named are never reused while it could move data.
     failed: bool,
+    /// Shut down before power-off or reboot: nothing more is submitted, and
+    /// the registers are not touched again.
+    shut: bool,
     /// Turns the function's PCI bus mastering off, for a controller that does
     /// not stop when disabled.
     bus_master_off: Box<dyn Fn() + Send>,
@@ -128,6 +131,7 @@ impl Controller {
             next_cid: 0,
             scratch: Page::new()?,
             failed: false,
+            shut: false,
             bus_master_off,
         };
         controller.reset(u32::from(entries))?;
@@ -185,6 +189,9 @@ impl Controller {
     /// Submits `command` on the admin queue (`io` false) or the I/O queue, and
     /// waits for its completion.
     fn run(&mut self, io: bool, command: Command) -> Result<Completion, &'static str> {
+        if self.shut {
+            return Err("nvme: the controller is shut down");
+        }
         if self.failed {
             return Err("nvme: the controller was disabled after a command timed out");
         }
@@ -378,6 +385,63 @@ impl Controller {
     pub fn flush(&mut self, nsid: u32) -> Result<(), &'static str> {
         let cid = self.cid();
         self.run(true, Command::flush(cid, nsid)).map(|_| ())
+    }
+}
+
+/// BAR0 for [`nvme::shutdown`], with the HPET's clock.
+struct Bar(u64);
+
+impl nvme::shutdown::Registers for Bar {
+    fn read32(&mut self, offset: usize) -> u32 {
+        // SAFETY: CC and CSTS lie in the first page of BAR0, which `start`
+        // mapped uncached.
+        unsafe { ((self.0 + offset as u64) as *const u32).read_volatile() }
+    }
+
+    fn write32(&mut self, offset: usize, value: u32) {
+        // SAFETY: as in read32.
+        unsafe { ((self.0 + offset as u64) as *mut u32).write_volatile(value) }
+    }
+
+    fn now_us(&mut self) -> u64 {
+        hpet::nanos() / 1_000
+    }
+
+    fn pause(&mut self) {
+        let until = hpet::nanos() + 100_000;
+        while hpet::nanos() < until {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+impl Controller {
+    /// The orderly shutdown before power-off or reboot ([`nvme::shutdown`]):
+    /// FLUSH of each namespace in `flush` (those of a controller with a
+    /// volatile write cache), then CC.SHN, waited for by `rtd3e_us`. After
+    /// it nothing is submitted and the registers are not touched again,
+    /// whatever came of it. A second call does nothing.
+    pub fn shut_down(
+        &mut self,
+        flush: &[u32],
+        rtd3e_us: u32,
+    ) -> Option<nvme::shutdown::Report<&'static str>> {
+        if self.shut {
+            return None;
+        }
+        let mut bar = Bar(self.regs);
+        let flushes = (!flush.is_empty()).then_some(|| {
+            let mut first = Ok(());
+            for &nsid in flush {
+                if let Err(error) = self.flush(nsid) {
+                    first = first.and(Err(error));
+                }
+            }
+            first
+        });
+        let report = nvme::shutdown::shut_down(&mut bar, rtd3e_us, flushes);
+        self.shut = true;
+        Some(report)
     }
 }
 

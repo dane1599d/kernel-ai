@@ -414,12 +414,14 @@ pub fn power_off_fallback() -> bool {
 }
 
 /// Turns the machine off through ResetSystem (EfiResetShutdown) once no
-/// firmware call is under way, as [`reset_after_calls`] does. Without runtime
+/// firmware call is under way, as [`reset_after_calls`] does, with the NVMe
+/// controllers shut down first ([`crate::nvme::shutdown`]). Without runtime
 /// services, or if the firmware returns, the console says it is safe to switch
 /// off and the CPU halts ([`crate::power::safe_to_switch_off`]).
 pub fn power_off_after_calls() -> ! {
     interrupts::disable();
     core::mem::forget(CALL.lock());
+    crate::nvme::shutdown();
     if let Some(services) = SERVICES.get().filter(|_| !power_off_fallback()) {
         log!("efi: turning off through ResetSystem");
         in_firmware(|| (services.reset)(RESET_SHUTDOWN, 0, 0, core::ptr::null()));
@@ -428,8 +430,10 @@ pub fn power_off_after_calls() -> ! {
     crate::power::safe_to_switch_off()
 }
 
-/// With interrupts off.
+/// With interrupts off. The NVMe controllers are shut down first; the
+/// fault path's [`crate::power::reboot`] does not come here, and leaves them.
 fn reset_now() -> ! {
+    crate::nvme::shutdown();
     if let Some(services) = SERVICES.get() {
         log!("efi: resetting through ResetSystem");
         in_firmware(|| (services.reset)(0, 0, 0, core::ptr::null()));
