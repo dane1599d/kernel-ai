@@ -10,7 +10,14 @@
 //! tables, the CLUT and the output tables (the matrix those carry applies only
 //! to an XYZ input and is not read). The PCS is then decoded by its encoding
 //! (XYZ as u1Fixed15; Lab as v4 for `mAB` and `lut8`, as the legacy 16-bit one
-//! for `lut16`) and taken from D50 XYZ to linear sRGB.
+//! for `lut16`) and taken from D50 XYZ to linear sRGB. In a version 4 profile
+//! an `A2B0` or `A2B2` (perceptual, saturation) maps device black to the
+//! reference medium's black, XYZ (0.00336, 0.0034731, 0.00287); the XYZ is
+//! scaled per component, `W (X - K) / (W - K)` with W the D50 white, so that
+//! black is 0 and white is white. That is a matrix and an offset, folded into
+//! the XYZ-to-sRGB step. `A2B1` (colorimetric) and any version 2 table need
+//! none. Elements of an `mAB` may share bytes: the offsets and extents are
+//! each checked against the tag and nothing is written.
 //!
 //! What is done once, when the transform is built: the input curves (or tables)
 //! are sampled at the 256 values of an 8-bit channel into a grid cell and a
@@ -18,9 +25,12 @@
 //! curves are tabulated at 4097 points (a `lut16`'s output tables are kept as
 //! they are); the CLUT is copied as `u16`. A pixel is then up to 21 integer
 //! lerps (a CLUT cell's eight corners, three channels), two small table lookups
-//! a channel and one 3x3 product, with no allocation.
+//! a channel and one 3x3 product with an offset, with no allocation. The CLUT
+//! lerps are integers; the curve tables, the PCS decode and the 3x3 are `f32`
+//! (add, multiply and divide only: no library call a pixel).
 //!
-//! Memory and work are bounded before anything is allocated: every element's
+//! Memory and work are bounded before anything is allocated (an `mAB` is read
+//! and checked whole first, and only then are its tables made): every element's
 //! offset and extent against the tag, the CLUT's size (a checked product of the
 //! grid points and outputs, against the tag and against
 //! [`Limits::max_clut`](crate::Limits::max_clut) entries), curve lengths against
@@ -59,8 +69,6 @@ pub enum LutFault {
     /// inside the 32-byte header, or whose element runs past the tag; an
     /// element present without the one it needs.
     Offset,
-    /// Two elements that overlap.
-    Overlap,
     /// A PCS the table type cannot have (`lut8` with XYZ).
     Pcs,
 }
@@ -124,7 +132,7 @@ pub(crate) struct Lut {
     b: [Tab; 3],
     pcs: Pcs,
     /// D50 XYZ to linear sRGB.
-    to_srgb: [[f32; 3]; 3],
+    out: ([[f32; 3]; 3], [f32; 3]),
 }
 
 fn lerp(a: i64, b: i64, f: i64) -> i64 {
@@ -154,9 +162,9 @@ impl Lut {
                 v[2] * (65535.0 / 256.0) - 128.0,
             ),
         };
-        let s = &self.to_srgb;
+        let (s, off) = &self.out;
         [0, 1, 2].map(|i| {
-            let l = s[i][0] * xyz[0] + s[i][1] * xyz[1] + s[i][2] * xyz[2];
+            let l = s[i][0] * xyz[0] + s[i][1] * xyz[1] + s[i][2] * xyz[2] + off[i];
             ((l * 65535.0 + 0.5) as i64).clamp(0, 65535)
         })
     }
@@ -232,9 +240,33 @@ fn load(d: &[u8], elem: usize, n: usize) -> Result<Vec<u16>, Error> {
     Ok(v)
 }
 
-fn to_srgb_matrix() -> Result<[[f32; 3]; 3], Error> {
+/// The PCS reference medium's black: where a v4 perceptual or saturation table
+/// puts device black (the ICC's perceptual reference medium, XYZ).
+const REF_BLACK: [f64; 3] = [0.00336, 0.0034731, 0.00287];
+/// D50, the PCS white.
+const D50: [f64; 3] = [0.9642, 1.0, 0.8249];
+
+/// D50 XYZ to linear sRGB, as a matrix and an offset. With `bpc` the XYZ is
+/// first scaled so that the reference black is 0 and the white stays: per
+/// component `W (X - K) / (W - K)`, which is a matrix and an offset too, so
+/// a pixel pays nothing for it.
+fn out_matrix(bpc: bool) -> Result<([[f32; 3]; 3], [f32; 3]), Error> {
     let m = inverse(&SRGB_D50).ok_or(Error::Matrix(crate::MatrixFault::Singular))?;
-    Ok(m.map(|r| r.map(|v| v as f32)))
+    let s = if bpc {
+        [0, 1, 2].map(|i| D50[i] / (D50[i] - REF_BLACK[i]))
+    } else {
+        [1.0; 3]
+    };
+    let k = if bpc { REF_BLACK } else { [0.0; 3] };
+    let mut mat = [[0.0f32; 3]; 3];
+    let mut off = [0.0f32; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            mat[i][j] = (m[i][j] * s[j]) as f32;
+        }
+        off[i] = -((0..3).map(|j| m[i][j] * s[j] * k[j]).sum::<f64>()) as f32;
+    }
+    Ok((mat, off))
 }
 
 /// Builds the pipeline from `p`'s `A2B0` (else `A2B1`, `A2B2`).
@@ -256,10 +288,13 @@ pub(crate) fn build(p: &Profile<'_>) -> Result<Lut, Error> {
     if d.len() < 8 {
         return Err(Error::TagShort(sig));
     }
+    // A v4 perceptual or saturation table maps device black to the reference
+    // medium's black, not to 0: scale it back, as lcms does.
+    let bpc = p.header.major >= 4 && (&sig == b"A2B0" || &sig == b"A2B2");
     match &d[..4] {
-        b"mft1" => tables(sig, d, 1, inputs, lab, &p.limits),
-        b"mft2" => tables(sig, d, 2, inputs, lab, &p.limits),
-        b"mAB " => mab(sig, d, inputs, lab, &p.limits),
+        b"mft1" => tables(sig, d, 1, inputs, lab, bpc, &p.limits),
+        b"mft2" => tables(sig, d, 2, inputs, lab, bpc, &p.limits),
+        b"mAB " => mab(sig, d, inputs, lab, bpc, &p.limits),
         _ => Err(Error::TagType(sig)),
     }
 }
@@ -278,6 +313,7 @@ fn tables(
     elem: usize,
     inputs: usize,
     lab: bool,
+    bpc: bool,
     limits: &Limits,
 ) -> Result<Lut, Error> {
     if d.len() < 48 + 4 * (elem - 1) {
@@ -355,7 +391,7 @@ fn tables(
         matrix: None,
         b: [b0, b1, b2],
         pcs,
-        to_srgb: to_srgb_matrix()?,
+        out: out_matrix(bpc)?,
     })
 }
 
@@ -399,23 +435,23 @@ fn curve_at<'a>(
     Ok((c, (len + 3) & !3))
 }
 
-/// `count` curves from `at`, as an extent; each is returned.
+/// `count` curves one after another from `at`, as views of the tag.
 fn curves<'a>(
     sig: Sig,
     d: &'a [u8],
     at: usize,
     count: usize,
     limits: &Limits,
-) -> Result<(Vec<Curve<'a>>, (usize, usize)), Error> {
+) -> Result<Vec<Curve<'a>>, Error> {
     let mut cur = at;
     let mut v = Vec::with_capacity(count);
     for _ in 0..count {
         let (c, len) = curve_at(sig, d, cur, limits)?;
         v.push(c);
-        cur += len;
+        // The last pad may be missing at the very end of the tag.
+        cur = cur.saturating_add(len);
     }
-    // The last pad may be missing at the very end of the tag.
-    Ok((v, (at, cur.min(d.len()))))
+    Ok(v)
 }
 
 fn tab_of(c: &Curve<'_>) -> Tab {
@@ -436,7 +472,14 @@ fn offset(d: &[u8], at: usize) -> Result<Option<usize>, Error> {
 }
 
 /// `lutAToBType`.
-fn mab(sig: Sig, d: &[u8], inputs: usize, lab: bool, limits: &Limits) -> Result<Lut, Error> {
+fn mab(
+    sig: Sig,
+    d: &[u8],
+    inputs: usize,
+    lab: bool,
+    bpc: bool,
+    limits: &Limits,
+) -> Result<Lut, Error> {
     if d.len() < 32 {
         return Err(Error::TagShort(sig));
     }
@@ -459,29 +502,28 @@ fn mab(sig: Sig, d: &[u8], inputs: usize, lab: bool, limits: &Limits) -> Result<
     if oclut.is_none() && inputs != 3 {
         return Err(fault(LutFault::Channels));
     }
-    let mut extents: Vec<(usize, usize)> = Vec::with_capacity(5);
-    let (bc, e) = curves(sig, d, ob, 3, limits)?;
-    extents.push(e);
-    let mut lut_m = None;
+    // First everything is read and checked, against the tag and the ceilings
+    // (a few small vectors of curve views are all this takes); then, and only
+    // then, the tables are made.
+    let bc = curves(sig, d, ob, 3, limits)?;
+    let mut m_curves = None;
     let mut matrix = None;
     if let (Some(om), Some(omat)) = (om, omat) {
-        let (mc, e) = curves(sig, d, om, 3, limits)?;
-        extents.push(e);
-        lut_m = Some([tab_of(&mc[0]), tab_of(&mc[1]), tab_of(&mc[2])]);
+        let mc = curves(sig, d, om, 3, limits)?;
         if omat + 48 > d.len() {
             return Err(fault(LutFault::Offset));
         }
-        extents.push((omat, omat + 48));
         let f = |k: usize| be32(d, omat + 4 * k) as i32 as f32 / 65536.0;
         matrix = Some((
             [[f(0), f(1), f(2)], [f(3), f(4), f(5)], [f(6), f(7), f(8)]],
             [f(9), f(10), f(11)],
         ));
+        m_curves = Some(mc);
     }
-    let mut clut = None;
+    // The CLUT: its curves, grid, precision and size, not yet read.
+    let mut clut_plan = None;
     if let (Some(oclut), Some(oa)) = (oclut, oa) {
-        let (ac, e) = curves(sig, d, oa, inputs, limits)?;
-        extents.push(e);
+        let ac = curves(sig, d, oa, inputs, limits)?;
         if oclut + 20 > d.len() {
             return Err(fault(LutFault::Offset));
         }
@@ -497,48 +539,49 @@ fn mab(sig: Sig, d: &[u8], inputs: usize, lab: bool, limits: &Limits) -> Result<
         let bytes = entries
             .checked_mul(prec as u64)
             .ok_or(fault(LutFault::ClutSize))?;
-        let end = (oclut as u64 + 20).saturating_add(bytes);
-        if end > d.len() as u64 {
+        if (oclut as u64 + 20).saturating_add(bytes) > d.len() as u64 {
             return Err(Error::TagShort(sig));
         }
         if entries > limits.max_clut as u64 {
             return Err(Error::TooBig(Ceiling::Clut));
         }
-        extents.push((oclut, ((end as usize + 3) & !3).min(d.len())));
-        let mut stride = [0usize; 3];
-        let mut s = 3;
-        for c in (0..inputs).rev() {
-            stride[c] = s;
-            s *= usize::from(grid[c]);
-        }
-        let mut cell = Vec::new();
-        cell.try_reserve_exact(inputs * 256)
-            .map_err(|_| Error::TooBig(Ceiling::Clut))?;
-        for (c, curve) in ac.iter().enumerate() {
-            for b in 0..256 {
-                let t = curve.eval(b as f64 / 255.0) as f32;
-                cell.push(locate(t, usize::from(grid[c]), stride[c]));
+        clut_plan = Some((oclut, ac, grid, prec, entries as usize));
+    }
+    // Elements may share bytes (one curve set as both M and B is a well-formed
+    // tag); every one has been bounded by the tag, and reads change nothing.
+    let clut = match clut_plan {
+        Some((oclut, ac, grid, prec, entries)) => {
+            let mut stride = [0usize; 3];
+            let mut s = 3;
+            for c in (0..inputs).rev() {
+                stride[c] = s;
+                s *= usize::from(grid[c]);
             }
+            let mut cell = Vec::new();
+            cell.try_reserve_exact(inputs * 256)
+                .map_err(|_| Error::TooBig(Ceiling::Clut))?;
+            for (c, curve) in ac.iter().enumerate() {
+                for b in 0..256 {
+                    let t = curve.eval(b as f64 / 255.0) as f32;
+                    cell.push(locate(t, usize::from(grid[c]), stride[c]));
+                }
+            }
+            Some(Clut {
+                inputs,
+                data: load(&d[oclut + 20..], prec, entries)?,
+                stride,
+                cell,
+            })
         }
-        clut = Some(Clut {
-            inputs,
-            data: load(&d[oclut + 20..], prec, entries as usize)?,
-            stride,
-            cell,
-        });
-    }
-    // No two elements share a byte.
-    extents.sort_unstable();
-    if extents.windows(2).any(|w| w[1].0 < w[0].1) {
-        return Err(fault(LutFault::Overlap));
-    }
+        None => None,
+    };
     Ok(Lut {
         clut,
-        m: lut_m,
+        m: m_curves.map(|mc| [tab_of(&mc[0]), tab_of(&mc[1]), tab_of(&mc[2])]),
         matrix,
         b: [tab_of(&bc[0]), tab_of(&bc[1]), tab_of(&bc[2])],
         pcs: if lab { Pcs::LabV4 } else { Pcs::Xyz },
-        to_srgb: to_srgb_matrix()?,
+        out: out_matrix(bpc)?,
     })
 }
 

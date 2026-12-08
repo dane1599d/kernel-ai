@@ -92,17 +92,20 @@ fn clut_sizes_that_overflow_or_pass_the_tag_or_the_ceiling() {
     // 255 points a side: 49 million entries claimed, a few hundred bytes held.
     let mut d = good16(5);
     d[10] = 255;
-    assert_eq!(lut16_err(d), Error::TagShort(*b"A2B0"));
+    assert_eq!(lut16_err(d), Error::TagShort(*b"A2B1"));
     let m = Mab {
         clut: mab_clut(&[255, 255, 255], 2, &[0; 8]),
         ..good_mab()
     };
-    assert_eq!(mab_err(&m), Error::TagShort(*b"A2B0"));
-    // A CLUT cut short by one entry, in the tag's last bytes.
-    let p = rgb_lut(good16(5), *b"XYZ ");
-    let cut = &good16(5)[..good16(5).len() - 7];
-    assert_eq!(lut16_err(cut.to_vec()), Error::TagShort(*b"A2B0"));
-    let _ = p;
+    assert_eq!(mab_err(&m), Error::TagShort(*b"A2B1"));
+    // The output tables (3 x 2 entries of 2 bytes) and one CLUT entry cut off.
+    let whole = good16(5);
+    let cut = &whole[..whole.len() - 12 - 2];
+    assert_eq!(lut16_err(cut.to_vec()), Error::TagShort(*b"A2B1"));
+    // The output tables alone cut: the CLUT is whole and the tag is still short.
+    let cut = &whole[..whole.len() - 12];
+    assert_eq!(lut16_err(cut.to_vec()), Error::TagShort(*b"A2B1"));
+    assert!(run(&rgb_lut(whole.clone(), *b"XYZ "), &limits()).is_ok());
     // One that fits the tag and not the ceiling (tested on `mAB` and `lut16`).
     let tight = Limits {
         max_clut: 5 * 5 * 5 * 3 - 1,
@@ -228,10 +231,7 @@ fn mab_offsets_that_leave_the_tag_or_overlap() {
         m.over[slot] = Some(o);
         let e = mab_err(&m);
         assert!(
-            matches!(
-                e,
-                Error::Lut(LutFault::Offset | LutFault::Overlap | LutFault::Channels)
-            ),
+            matches!(e, Error::Lut(LutFault::Offset | LutFault::Channels)),
             "slot {slot} offset {o}: {e:?}"
         );
     }
@@ -261,39 +261,60 @@ fn mab_offsets_that_leave_the_tag_or_overlap() {
         ..base.clone()
     };
     assert_eq!(mab_err(&no_clut), fault(LutFault::Offset));
-    // Overlaps: the A curves placed on the B curves, the CLUT on A, the matrix on M.
+    // Elements that share bytes are a well-formed tag (one curve set used twice,
+    // say) and are read: the A curves on the B curves, the M curves on them, the
+    // matrix inside them (nonsense numbers, still bounded).
     let b_at = 32u32;
     let mut m = base.clone();
     m.over[4] = Some(b_at);
-    assert_eq!(mab_err(&m), fault(LutFault::Overlap));
+    assert!(run(&rgb_lut(m.bytes(), *b"XYZ "), &limits()).is_ok());
     let full = Mab {
         m: three(curv_identity()),
         matrix: mab_matrix(k, [0.0; 3]),
         ..base.clone()
     };
     assert!(run(&rgb_lut(full.bytes(), *b"XYZ "), &limits()).is_ok());
-    // M curves on the B curves (the same bytes, so they parse); the matrix inside them.
     let mut m = full.clone();
     m.over[2] = Some(32);
-    assert_eq!(mab_err(&m), fault(LutFault::Overlap));
+    exercise(&rgb_lut(m.bytes(), *b"XYZ "));
+    assert!(run(&rgb_lut(m.bytes(), *b"XYZ "), &limits()).is_ok());
     let mut m = full.clone();
     m.over[1] = Some(36);
-    assert_eq!(mab_err(&m), fault(LutFault::Overlap));
-    // The CLUT on the A curves: whatever it reads there, it is named.
+    exercise(&rgb_lut(m.bytes(), *b"XYZ "));
+    assert!(run(&rgb_lut(m.bytes(), *b"XYZ "), &limits()).is_ok());
+    // The CLUT on the A curves reads what is there as a CLUT: whatever that is
+    // is named, not a panic.
     let a_at = 32 + (full.b.len() + full.matrix.len() + full.m.len() + full.clut.len()) as u32;
     let mut m = full.clone();
     m.over[3] = Some(a_at);
     assert!(matches!(
         mab_err(&m),
-        Error::Lut(LutFault::Overlap | LutFault::Precision | LutFault::Grid) | Error::TagShort(_)
+        Error::Lut(LutFault::Precision | LutFault::Grid) | Error::TagShort(_)
     ));
-    // All the same place.
     let mut m = full.clone();
     m.over = [Some(32); 5];
-    assert!(matches!(
-        mab_err(&m),
-        Error::Lut(LutFault::Overlap | LutFault::Precision | LutFault::Grid) | Error::TagShort(_)
-    ));
+    exercise(&rgb_lut(m.bytes(), *b"XYZ "));
+    // The matrix and the CLUT need 48 and 20 bytes: placed with less than that
+    // left in the tag (the whole tag is `len` bytes), each is `Offset`.
+    let len = full.bytes().len() as u32;
+    for back in [4, 20, 44] {
+        let mut m = full.clone();
+        m.over[1] = Some(len - back);
+        assert_eq!(
+            mab_err(&m),
+            fault(LutFault::Offset),
+            "matrix {back} from the end"
+        );
+    }
+    for back in [4, 8, 12, 16] {
+        let mut m = full.clone();
+        m.over[3] = Some(len - back);
+        assert_eq!(
+            mab_err(&m),
+            fault(LutFault::Offset),
+            "CLUT {back} from the end"
+        );
+    }
     // A curve whose own length runs past the tag.
     let mut m = base.clone();
     m.b = curves(&[curv_lying(1_000, 2), curv_identity(), curv_identity()]);
@@ -339,10 +360,10 @@ fn types_and_pcs_that_do_not_go_together() {
     // A tag of another type, and lut8 with an XYZ PCS.
     assert_eq!(
         lut16_err(b"para\0\0\0\0xxxxxxxx".to_vec()),
-        Error::TagType(*b"A2B0")
+        Error::TagType(*b"A2B1")
     );
-    assert_eq!(lut16_err(vec![]), Error::TagShort(*b"A2B0"));
-    assert_eq!(lut16_err(vec![b'm'; 7]), Error::TagShort(*b"A2B0"));
+    assert_eq!(lut16_err(vec![]), Error::TagShort(*b"A2B1"));
+    assert_eq!(lut16_err(vec![b'm'; 7]), Error::TagShort(*b"A2B1"));
     let id = vec![ramp8(), ramp8(), ramp8()];
     let d = mft1(3, 2, &id, &[0u8; 24], &id);
     assert_eq!(err(&rgb_lut(d, *b"XYZ ")), fault(LutFault::Pcs));

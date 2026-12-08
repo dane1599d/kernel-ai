@@ -289,7 +289,7 @@ fn lut16_lab_round_trips_exactly_to_within_a_step() {
         &clut,
         &[id.clone(), id.clone(), id],
     );
-    let t = tf(&lut_profile(*b"A2B0", data, *b"RGB ", *b"Lab ", 4));
+    let t = tf(&lut_profile(*b"A2B1", data, *b"RGB ", *b"Lab ", 4));
     for p in cube() {
         let a = t.pixel(p);
         let edge = p.iter().any(|v| *v < 16);
@@ -395,4 +395,141 @@ fn limits_apply_to_the_clut() {
         ..limits()
     };
     assert!(Profile::parse(&p, &exact).unwrap().to_srgb().is_ok());
+}
+
+/// D50 and the reference medium's black, in XYZ.
+const W: [f64; 3] = [0.9642, 1.0, 0.8249];
+const K: [f64; 3] = [0.00336, 0.0034731, 0.00287];
+
+/// What a version 4 perceptual table does to the sRGB-like pipeline: black goes
+/// to the reference medium's black, white stays: `K + X (W - K) / W`.
+fn perceptual(xyz: [f64; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|i| K[i] + xyz[i] * (W[i] - K[i]) / W[i])
+}
+
+/// `srgb_as_mab` with the perceptual lift: the matrix scaled by `(W - K) / W` and
+/// the black as the offset.
+fn perceptual_mab() -> Mab {
+    let k = 32768.0 / 65535.0;
+    let mut m = [[0.0; 3]; 3];
+    for (j, col) in SRGB.iter().enumerate() {
+        for i in 0..3 {
+            m[i][j] = col[i] * k * (W[i] - K[i]) / W[i];
+        }
+    }
+    Mab {
+        matrix: mab_matrix(m, K.map(|v| v * k)),
+        ..srgb_as_mab(2, 2)
+    }
+}
+
+#[test]
+fn a_v4_perceptual_table_renders_black_as_black() {
+    let reference = tf(&srgb_like());
+    // Read as A2B0 of a version 4 profile, the reference black is scaled back
+    // to 0: black is (0, 0, 0), and the whole cube is the matrix profile's.
+    let a2b0 = lut_profile(*b"A2B0", perceptual_mab().bytes(), *b"RGB ", *b"XYZ ", 4);
+    let t = tf(&a2b0);
+    assert_eq!(t.pixel([0, 0, 0]), [0, 0, 0]);
+    assert_eq!(t.pixel([255, 255, 255]), [255, 255, 255]);
+    assert!(worst(&t, &reference) <= 1, "{}", worst(&t, &reference));
+    // So is A2B2 (saturation), and a gray 5 does not lift.
+    let a2b2 = lut_profile(*b"A2B2", perceptual_mab().bytes(), *b"RGB ", *b"XYZ ", 4);
+    assert_eq!(tf(&a2b2).pixel([0, 0, 0]), [0, 0, 0]);
+    assert!(near(t.pixel([5, 5, 5]), reference.pixel([5, 5, 5]), 1));
+    // A colorimetric table (A2B1) and a version 2 profile are not corrected: they
+    // say what they mean, and a table that puts black at K shows it (11, 11, 11).
+    for p in [
+        lut_profile(*b"A2B1", perceptual_mab().bytes(), *b"RGB ", *b"XYZ ", 4),
+        lut_profile(*b"A2B0", perceptual_mab().bytes(), *b"RGB ", *b"XYZ ", 2),
+    ] {
+        let black = tf(&p).pixel([0, 0, 0]);
+        assert!(black.iter().all(|v| (9..=13).contains(v)), "{black:?}");
+    }
+}
+
+#[test]
+fn a_v4_perceptual_lab_table_renders_black_as_black() {
+    // lut16 with a Lab PCS (legacy encoding), a 33-point CLUT of the lifted pipeline.
+    let grid = 33usize;
+    let clut = clut_of(grid, &|c| {
+        let lab = xyz_to_lab(perceptual(srgb_to_xyz(c)));
+        [
+            (lab[0] / 100.0 * 65280.0).round() as u16,
+            ((lab[1] + 128.0) * 256.0).round().clamp(0.0, 65535.0) as u16,
+            ((lab[2] + 128.0) * 256.0).round().clamp(0.0, 65535.0) as u16,
+        ]
+    });
+    let id = ramp16(2);
+    let data = mft2(
+        3,
+        grid as u8,
+        &[id.clone(), id.clone(), id.clone()],
+        &clut,
+        &[id.clone(), id.clone(), id],
+    );
+    let t = tf(&lut_profile(*b"A2B0", data.clone(), *b"RGB ", *b"Lab ", 4));
+    assert_eq!(t.pixel([0, 0, 0]), [0, 0, 0]);
+    assert_eq!(t.pixel([255, 255, 255]), [255, 255, 255]);
+    for p in cube() {
+        let a = t.pixel(p);
+        let edge = p.iter().any(|v| *v < 16);
+        assert!(near(a, p, if edge { 4 } else { 2 }), "{p:?}: {a:?}");
+    }
+    // The same table as A2B1 keeps the lift.
+    let lifted = tf(&lut_profile(*b"A2B1", data, *b"RGB ", *b"Lab ", 4));
+    assert!(lifted.pixel([0, 0, 0]).iter().all(|v| (9..=13).contains(v)));
+}
+
+#[test]
+fn a_lab_pcs_profile_with_matrix_tags_is_read_by_its_table() {
+    // Scanner and camera profiles: colorant and curve tags (which cannot say Lab)
+    // beside a table that can.
+    let grid = 17usize;
+    let clut = clut_of(grid, &|c| {
+        let lab = xyz_to_lab(srgb_to_xyz(c));
+        [
+            (lab[0] / 100.0 * 65280.0).round() as u16,
+            ((lab[1] + 128.0) * 256.0).round().clamp(0.0, 65535.0) as u16,
+            ((lab[2] + 128.0) * 256.0).round().clamp(0.0, 65535.0) as u16,
+        ]
+    });
+    let id = ramp16(2);
+    let data = mft2(
+        3,
+        grid as u8,
+        &[id.clone(), id.clone(), id.clone()],
+        &clut,
+        &[id.clone(), id.clone(), id],
+    );
+    let mut tags = rgb_tags(&SRGB, &srgb_trc());
+    tags.push((*b"A2B1", data));
+    let h = Hdr {
+        pcs: *b"Lab ",
+        ..Hdr::default()
+    };
+    let t = tf(&build(&h, &tags));
+    for p in [[0, 0, 0], [255, 255, 255], [200, 100, 50], [30, 160, 90]] {
+        assert!(near(t.pixel(p), p, 4), "{p:?}: {:?}", t.pixel(p));
+    }
+    // With no table it is still the matrix path's refusal.
+    let r = Profile::parse(&build(&h, &rgb_tags(&SRGB, &srgb_trc())), &limits())
+        .unwrap()
+        .to_srgb();
+    assert_eq!(
+        r.unwrap_err(),
+        Error::Unsupported(kaiicc::Unsupported::Pcs(kaiicc::Space::Lab))
+    );
+}
+
+#[test]
+fn a_profile_with_matrix_tags_and_an_xyz_pcs_is_still_read_by_its_matrix() {
+    // ICC 8.10 would take the table; the matrix is the colorimetric intent and
+    // needs no black correction (see lib.rs). A lifted perceptual A2B0 beside
+    // the matrix tags changes nothing.
+    let mut tags = rgb_tags(&SRGB, &srgb_trc());
+    tags.push((*b"A2B0", perceptual_mab().bytes()));
+    let both = tf(&build(&Hdr::default(), &tags));
+    let matrix = tf(&srgb_like());
+    assert_eq!(worst(&both, &matrix), 0);
 }

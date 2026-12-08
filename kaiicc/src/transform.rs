@@ -193,7 +193,13 @@ impl Profile<'_> {
             };
         }
         if self.header.pcs != Space::Xyz {
-            return Err(Error::Unsupported(Unsupported::Pcs(self.header.pcs)));
+            // Matrix tags cannot say a Lab PCS (scanner and camera profiles
+            // have them beside a table); the table can.
+            return if self.has_lut() {
+                self.lut_transform()
+            } else {
+                Err(Error::Unsupported(Unsupported::Pcs(self.header.pcs)))
+            };
         }
         let cols = [self.xyz(NEED[0])?, self.xyz(NEED[1])?, self.xyz(NEED[2])?];
         let mut s = [[0.0; 3]; 3];

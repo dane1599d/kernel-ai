@@ -125,3 +125,58 @@ fn what_a_file_claims_costs_nothing_until_it_is_held() {
     assert_eq!(r, Err(Error::TooBig(kaiicc::Ceiling::Clut)));
     assert!(asked < 1024, "{asked}");
 }
+
+#[test]
+fn an_mab_is_checked_whole_before_anything_is_made() {
+    let g = 9usize;
+    let id = clut_of(g, &|c| c.map(|v| (v * 65535.0).round() as u16));
+    let k = [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]];
+    let full = Mab {
+        inputs: 3,
+        outputs: 3,
+        b: three(srgb_trc()),
+        matrix: mab_matrix(k, [0.0; 3]),
+        m: three(srgb_trc()),
+        clut: mab_clut(&[g as u8; 3], 2, &id),
+        a: three(srgb_trc()),
+        ..Mab::default()
+    };
+    let len = full.bytes().len() as u32;
+    let parse = |m: &Mab, l: &kaiicc::Limits| {
+        let p = rgb_lut(m.bytes(), *b"XYZ ");
+        counted(|| Profile::parse(&p, l).unwrap().to_srgb().map(|_| ()))
+    };
+    // M curves and a matrix that would be tabulated, then a CLUT over the
+    // ceiling, one claimed past the tag, one of a precision that is not, and a
+    // matrix offset past the end: refused, and none of it paid for.
+    let tight = kaiicc::Limits {
+        max_clut: 100,
+        ..limits()
+    };
+    let (r, asked) = parse(&full, &tight);
+    assert_eq!(r, Err(Error::TooBig(kaiicc::Ceiling::Clut)));
+    assert!(asked < 1024, "ceiling: {asked}");
+    let huge = Mab {
+        clut: mab_clut(&[255, 255, 255], 2, &[0; 8]),
+        ..full.clone()
+    };
+    let (r, asked) = parse(&huge, &limits());
+    assert!(matches!(r, Err(Error::TagShort(_))));
+    assert!(asked < 1024, "past the tag: {asked}");
+    let prec = Mab {
+        clut: mab_clut(&[g as u8; 3], 3, &id),
+        ..full.clone()
+    };
+    let (r, asked) = parse(&prec, &limits());
+    assert_eq!(r, Err(Error::Lut(kaiicc::LutFault::Precision)));
+    assert!(asked < 1024, "precision: {asked}");
+    let mut late = full.clone();
+    late.over[1] = Some(len - 4);
+    let (r, asked) = parse(&late, &limits());
+    assert_eq!(r, Err(Error::Lut(kaiicc::LutFault::Offset)));
+    assert!(asked < 1024, "matrix offset: {asked}");
+    // And the good one pays for its tables, the CLUT included.
+    let (r, asked) = parse(&full, &limits());
+    assert_eq!(r, Ok(()));
+    assert!(asked > g * g * g * 3 * 2 + 2 * 3 * 4097 * 2);
+}

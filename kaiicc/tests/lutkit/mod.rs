@@ -161,7 +161,9 @@ pub fn lut_profile(
 }
 
 pub fn rgb_lut(data: Vec<u8>, pcs: [u8; 4]) -> Vec<u8> {
-    lut_profile(*b"A2B0", data, *b"RGB ", pcs, 4)
+    // A2B1, the colorimetric table: the tests that mean the perceptual one
+    // (version 4 A2B0, with its black correction) say so.
+    lut_profile(*b"A2B1", data, *b"RGB ", pcs, 4)
 }
 
 /// sRGB (D50-adapted) device value to XYZ, f64.
