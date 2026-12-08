@@ -348,6 +348,9 @@ impl ClientHandshake {
         };
         let deflate = match (ext, &self.offer) {
             (None, _) => None,
+            // An answer with no element at all (empty, or only commas and white
+            // space) is no extension, offered or not.
+            (Some(e), _) if e.split(|&b| b == b',').all(|x| trim(x).is_empty()) => None,
             (Some(e), None) => {
                 let named = e.split(|&b| b == b',').any(|x| {
                     let n = x.iter().position(|&b| b == b';').unwrap_or(x.len());

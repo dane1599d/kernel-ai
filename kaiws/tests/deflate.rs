@@ -87,7 +87,9 @@ fn a_final_block_ends_a_stream_not_the_message_or_the_window() {
     // "He" in a final block, then "llo": one message, "Hello" (zlib gives it).
     let evs = gets(Params::default(), "c1 09 f3 48 05 00 ca c9 c9 07 00");
     assert_eq!(evs, [text("Hello")]);
-    // A final block that ends the payload needs no tail: the same.
+    // A final block with one more octet after it (the 00 of a stored block
+    // header, left by the RFC 7692 7.2.3.4 example): that octet and the tail
+    // are read after it.
     let evs = gets(Params::default(), "c1 08 f3 48 cd c9 c9 07 00 00");
     assert_eq!(evs, [text("Hello")]);
     // And the window it built is still there: the next message points back.
@@ -96,9 +98,12 @@ fn a_final_block_ends_a_stream_not_the_message_or_the_window() {
         "c1 08 f3 48 cd c9 c9 07 00 00 c1 05 f2 00 11 00 00",
     );
     assert_eq!(evs, [text("Hello"), text("Hello")]);
-    // Several final blocks in one message.
-    let evs = gets(Params::default(), "c1 0b f3 48 05 00 f3 ca c9 c9 07 00 00");
-    assert_eq!(evs.len(), 1, "{evs:?}");
+    // Several final blocks in one message: "He" and "llo" in two, then "Hello".
+    let evs = gets(Params::default(), "c1 09 f3 48 05 00 cb c9 c9 07 00");
+    assert_eq!(evs, [text("Hello")]);
+    // And an empty final block (03 00) after the last, twice.
+    let evs = gets(Params::default(), "c1 0b f3 48 cd c9 c9 07 00 03 00 03 00");
+    assert_eq!(evs, [text("Hello")]);
     // With no context takeover agreed, the window is gone after each message.
     let p = Params {
         server_no_context_takeover: true,
@@ -108,6 +113,41 @@ fn a_final_block_ends_a_stream_not_the_message_or_the_window() {
     let (evs, _) = run(&mut cl(p), &f, f.len());
     assert_eq!(evs[0], text("Hello"));
     assert_eq!(evs[1], Ev::Message(Kind::Text, b"H\0\0\0\0".to_vec()));
+}
+
+#[test]
+fn a_payload_that_ends_in_a_final_block_needs_no_tail() {
+    // The no-tail path: nothing follows the final block.
+    let one = "c1 07 f3 48 cd c9 c9 07 00";
+    assert_eq!(gets(Params::default(), one), [text("Hello")]);
+    // The window is kept for the next message, which points back at it.
+    let two = format!("{one} c1 05 f2 00 11 00 00");
+    assert_eq!(
+        gets(Params::default(), &two),
+        [text("Hello"), text("Hello")]
+    );
+    // Under no context takeover the window is gone: the same pair reads the
+    // second as H and zeros.
+    let p = Params {
+        server_no_context_takeover: true,
+        ..Params::default()
+    };
+    let f = hex(&two);
+    let (evs, fail) = run(&mut cl(p), &f, f.len());
+    assert!(fail.is_none());
+    assert_eq!(
+        evs,
+        [
+            text("Hello"),
+            Ev::Message(Kind::Text, b"H\0\0\0\0".to_vec())
+        ]
+    );
+    // An octet that is not a block after the final one: not valid deflate (1007).
+    let f = hex("c1 08 f3 48 cd c9 c9 07 00 ff");
+    let (evs, fail) = run(&mut cl(Params::default()), &f, f.len());
+    assert!(evs.is_empty());
+    let fail = fail.unwrap();
+    assert_eq!((fail.code, fail.why), (1007, kaiws::Why::BadDeflate));
 }
 
 #[test]
@@ -522,6 +562,13 @@ fn an_answer_may_have_empty_list_elements_and_quoted_pairs() {
     // An answer with no element at all is no extension: the server declined.
     assert_eq!(ok(&[""]), Ok(None));
     assert_eq!(ok(&[",", " "]), Ok(None));
+    assert_eq!(ok(&[", "]), Ok(None));
+    // The same when nothing was offered: no extension at all, not one not offered.
+    for lines in [&[""][..], &[", "], &[",", " "]] {
+        let (mut h, _) = ClientHandshake::new("h", "/", *b"the sample nonce", &[]).unwrap();
+        let a = h.check(&reply(lines)).unwrap().unwrap();
+        assert_eq!(a.deflate, None, "{lines:?}");
+    }
     // A quoted string may escape any character.
     let bits = |v: &str| {
         answer(

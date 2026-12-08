@@ -263,6 +263,8 @@ impl Compressor {
     /// call; `None` if the compressor failed.
     pub fn piece(&mut self, data: &[u8], last: bool) -> Option<&[u8]> {
         self.out.clear();
+        // The scratch keeps what a big message grew it to only up to 64 KiB.
+        self.out.shrink_to(64 * 1024);
         let mut rest = data;
         loop {
             let at = self.out.len();
