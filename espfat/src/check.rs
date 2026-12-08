@@ -53,6 +53,14 @@ impl Named {
 }
 
 impl<D: Disk> Volume<D> {
+    /// The whole-volume check reads FAT32's 32-bit FATs only.
+    fn fat32_only(&self) -> Result<(), Error> {
+        match self.geometry.kind {
+            crate::bpb::FatKind::Fat32 => Ok(()),
+            _ => Err(Error::ReadOnly),
+        }
+    }
+
     /// The chain `walk` finds through the first FAT copy in use, refused unless
     /// every other copy in use gives the same one.
     fn agreed(
@@ -154,6 +162,7 @@ impl<D: Disk> Volume<D> {
     /// Checks the whole volume as [`Volume::replace`] does before it writes,
     /// and counts the clusters a cut left leaked. It writes nothing.
     pub fn check(&mut self) -> Result<Usage, Error> {
+        self.fat32_only()?;
         let named = self.named()?;
         let (leaked, bad) = self.leaked(&named)?;
         Ok(Usage {
@@ -168,6 +177,7 @@ impl<D: Disk> Volume<D> {
     /// anywhere loses nothing; FSInfo's count is "unknown" until the frees
     /// are durable, and right again after. Clusters marked bad or reserved stay marked.
     pub fn reclaim(&mut self) -> Result<u32, Error> {
+        self.writable()?;
         let named = self.named()?;
         let (leaked, bad) = self.leaked(&named)?;
         if !leaked.is_empty() {

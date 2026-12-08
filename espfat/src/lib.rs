@@ -8,11 +8,18 @@
 //! nightly (decision row `2026-11-26-espfat-own-fat32`).
 //!
 //! What it does, and nothing more:
-//! - It mounts FAT32 volumes with 512-byte sectors. It refuses FAT12, FAT16,
-//!   exFAT and other sector sizes.
+//! - [`Volume::open`] mounts FAT32 volumes with 512-byte sectors, for reading
+//!   and replacing. [`Volume::open_read_only`] also mounts FAT12 and FAT16 (SD
+//!   cards and small sticks), which are only ever read: the type comes from the
+//!   cluster count, as the FAT specification says, the fixed-size root
+//!   directory and 12- and 16-bit entries are read, and a path is found as on
+//!   FAT32, long names included. exFAT and other sector sizes are refused.
 //! - It finds a file by path, matching long names and 8.3 names without regard
 //!   to ASCII case, and reads it.
-//! - It replaces an existing file's contents ([`Volume::replace`]). It never
+//! - It replaces an existing file's contents ([`Volume::replace`]), on a FAT32
+//!   volume opened with [`Volume::open`] and nowhere else: a FAT12 or FAT16
+//!   volume, or any volume opened read-only, is [`Error::ReadOnly`], and the
+//!   crash-safe write path below is FAT32's alone. It never
 //!   creates, renames or deletes a file, writes no name and never formats a
 //!   volume, so it writes no long names at all.
 //!
@@ -42,9 +49,10 @@ mod bpb;
 mod check;
 mod dir;
 mod fat;
+mod legacy;
 mod volume;
 
-pub use bpb::Geometry;
+pub use bpb::{FatKind, Geometry};
 pub use check::Usage;
 pub use volume::Volume;
 
@@ -84,7 +92,9 @@ pub struct IoError;
 pub enum Error {
     /// The device failed.
     Io,
-    /// The boot sector does not describe a FAT32 volume that espfat mounts.
+    /// The boot sector does not describe a volume that espfat mounts (FAT32
+    /// for [`Volume::open`], FAT12, FAT16 or FAT32 for
+    /// [`Volume::open_read_only`]).
     NotFat32(&'static str),
     /// The volume's FAT or directories are not consistent.
     Corrupt(&'static str),
@@ -100,6 +110,9 @@ pub enum Error {
     TooLarge,
     /// Too few clusters are free in every FAT copy for the new contents.
     NoSpace,
+    /// A write, or the whole-volume check, on a volume that is FAT12 or FAT16
+    /// or was opened read-only.
+    ReadOnly,
 }
 
 impl From<IoError> for Error {

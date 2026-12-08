@@ -1,7 +1,10 @@
 //! Directory entries: 8.3 names, and the long-name entries before them.
 
+use crate::bpb::FatKind;
 use crate::volume::Volume;
 use crate::{Disk, Error, SECTOR, u16_at, u32_at};
+use alloc::vec;
+use alloc::vec::Vec;
 
 pub(crate) const ATTR_DIR: u8 = 0x10;
 const ATTR_VOLUME: u8 = 0x08;
@@ -148,11 +151,32 @@ impl<D: Disk> Volume<D> {
     ) -> Result<Option<T>, Error> {
         let g = self.geometry;
         let mut long = Long::new();
-        for cluster in self.dir_chain(copy, first)? {
-            for n in 0..g.sectors_per_cluster {
-                let lba = g.cluster_lba(cluster, n);
+        // The areas to read, each as its first sector and its sector count:
+        // the fixed root of FAT12 and FAT16 (no cluster, `first` is 0, and only
+        // `root_entries` entries count), or a chain of clusters.
+        let (areas, mut left): (Vec<(u64, u32)>, usize) = if first == 0 && g.kind != FatKind::Fat32
+        {
+            let root = g.start
+                + u64::from(g.reserved_sectors)
+                + u64::from(g.fats) * u64::from(g.fat_sectors);
+            (vec![(root, g.root_sectors)], g.root_entries as usize)
+        } else {
+            let chain = self.dir_chain(copy, first)?;
+            let areas = chain
+                .into_iter()
+                .map(|c| (g.cluster_lba(c, 0), g.sectors_per_cluster))
+                .collect();
+            (areas, usize::MAX)
+        };
+        for (base, count) in areas {
+            for n in 0..count {
+                let lba = base + u64::from(n);
                 let sector = *self.sector(lba)?;
                 for at in (0..SECTOR).step_by(32) {
+                    if left == 0 {
+                        return Ok(None);
+                    }
+                    left -= 1;
                     let e = &sector[at..at + 32];
                     match (e[0], e[11]) {
                         (0x00, _) => return Ok(None),
