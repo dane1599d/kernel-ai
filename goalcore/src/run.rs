@@ -134,7 +134,7 @@ impl Refusal {
     }
 }
 
-fn held_note(pause: Pause) -> String {
+pub(crate) fn held_note(pause: Pause) -> String {
     match pause {
         Pause::Deadline => String::from("the deadline passed"),
         Pause::Budget(resource) => format!("the {} budget is used up", resource.word()),
@@ -235,7 +235,7 @@ impl Goal {
         self.out_of_time(now).or_else(|| self.out_of_tokens(0))
     }
 
-    fn out_of_time(&self, now: u64) -> Option<Pause> {
+    pub(crate) fn out_of_time(&self, now: u64) -> Option<Pause> {
         let started = self.started_ms.unwrap_or(now);
         if self.by_ms.is_some_and(|by| now >= by) {
             Some(Pause::Deadline)

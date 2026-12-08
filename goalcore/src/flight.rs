@@ -1,5 +1,6 @@
 //! The step that is in flight, and how it comes out: it finished (ran or failed),
-//! the person said no on the card, or the card lapsed unanswered.
+//! the person said no on the card, the card lapsed unanswered, or it never
+//! reached the door and is taken back.
 
 use crate::goal::{Goal, Pause, State, StepStatus};
 use crate::run::{Refusal, StepDone};
@@ -116,6 +117,21 @@ impl Goal {
         if let Some(step) = self.log.iter_mut().rev().find(|s| s.n == n) {
             step.status = StepStatus::Held;
             step.note = String::from(LAPSED);
+        }
+        Ok(())
+    }
+
+    /// The step in flight never reached the door: the shell would not take it
+    /// yet (a question waited for the person) and the goal then stopped, or its
+    /// time ran out, before it was sent again. It is logged as held with `note`
+    /// and counts as neither run nor failed.
+    pub fn unsend(&mut self, note: &str) -> Result<(), Refusal> {
+        let Some(n) = self.flight.take() else {
+            return Err(Refusal::NoStepRunning);
+        };
+        if let Some(step) = self.log.iter_mut().rev().find(|s| s.n == n) {
+            step.status = StepStatus::Held;
+            step.note = valid::clean(note);
         }
         Ok(())
     }
