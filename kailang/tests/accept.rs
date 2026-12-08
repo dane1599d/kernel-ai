@@ -169,21 +169,77 @@ fn best_match_looks_up_by_priority_and_never_returns_a_refused_tag() {
         h("de-CH-1996;q=0, de-CH;q=0.1, en-US;q=0.2").best_match(&avail),
         Some(&avail[0])
     );
-    assert_eq!(h("en-US, en;q=0").best_match(&avail), None);
+    assert_eq!(h("en-US, en;q=0").best_match(&avail), Some(&avail[0]));
+    assert_eq!(h("en-US;q=0, en;q=0.5").best_match(&avail), None);
     // The wildcard does not pick a tag, as RFC 4647 §3.4 says.
     assert_eq!(h("*").best_match(&avail), None);
+}
+
+#[test]
+fn a_tag_takes_the_weight_of_the_longest_range_that_matches_it() {
+    // HTTP: `*` covers only the tags no other range matches, and a longer range
+    // beats a shorter one, whatever the order they were given in.
+    let en = [tag("en")];
+    let h = |s: &str| AcceptLanguage::parse(s).unwrap();
+    assert_eq!(h("en, *;q=0").best_match(&en), Some(&en[0]));
+    assert_eq!(h("*;q=0, en").best_match(&en), Some(&en[0]));
+    let us = [tag("en-US")];
+    assert_eq!(h("en-US, en;q=0").best_match(&us), Some(&us[0]));
+    assert_eq!(h("en;q=0, en-US").best_match(&us), Some(&us[0]));
+    let ch = [tag("de-CH")];
+    assert_eq!(h("de-CH, de;q=0").best_match(&ch), Some(&ch[0]));
+    assert_eq!(h("de;q=0, de-CH").best_match(&ch), Some(&ch[0]));
+    // And the other way: the longer range is the refusal.
+    assert_eq!(h("de, de-CH;q=0").best_match(&ch), None);
+    assert_eq!(h("en-US;q=0, en").best_match(&us), None);
+    // `*;q=0` refuses a tag nothing else matches.
+    let fr = [tag("fr")];
+    assert_eq!(h("en, *;q=0").best_match(&fr), None);
+    // The weights themselves.
+    let l = h("en;q=0.4, en-US;q=0.9, *;q=0.1, de;q=0");
+    assert_eq!(l.weight_of(&tag("en-US")), Some(900));
+    assert_eq!(l.weight_of(&tag("en-GB")), Some(400));
+    assert_eq!(l.weight_of(&tag("de-CH")), Some(0));
+    assert_eq!(l.weight_of(&tag("fr")), Some(100));
+    assert_eq!(h("en").weight_of(&tag("fr")), None);
+    // A tag no range matches stays a candidate: lookup reaches it by cutting
+    // a longer range, as RFC 4647 has it.
+    assert_eq!(h("en-US-x-a").best_match(&en), Some(&en[0]));
+}
+
+#[test]
+fn a_range_cannot_carry_a_header_line_of_its_own() {
+    // The only ways to make a range check its text; there is no other.
+    for evil in [
+        "en\r\nX-Evil: 1",
+        "en\nX-Evil: 1",
+        "en, x",
+        "en;q=1",
+        "en\u{0}",
+    ] {
+        assert!(Range::parse(evil).is_err(), "{evil:?}");
+    }
+    let h = AcceptLanguage::from_tags(&[tag("en-US"), tag("de")]).unwrap();
+    assert!(!h.to_header().contains(['\r', '\n']));
 }
 
 #[test]
 fn a_list_is_built_from_a_persons_tags_and_read_back_in_order() {
     let tags = [tag("de-CH"), tag("en-US"), tag("fr")];
     let h = AcceptLanguage::from_tags(&tags).unwrap();
-    assert_eq!(h.to_header(), "de-ch, en-us;q=0.9, fr;q=0.8");
+    assert_eq!(h.to_header(), "de-ch, en-us;q=0.97, fr;q=0.94");
     let back = AcceptLanguage::parse(&h.to_header()).unwrap();
     assert_eq!(back, h);
-    // Past ten the weight stays at 0.1 and the order is still kept.
-    let many: Vec<_> = (0..12)
-        .map(|i| tag(&format!("a{}", (b'a' + i as u8) as char)))
+    // Every weight is lower than the one before, to the 32nd, so the order is
+    // the weights' own and no reader needs the order of equal ones.
+    let many: Vec<_> = (0..32)
+        .map(|i| {
+            tag(&format!(
+                "{}{}",
+                (b'a' + (i / 26) as u8) as char,
+                (b'a' + (i % 26) as u8) as char
+            ))
+        })
         .collect();
     let h = AcceptLanguage::from_tags(&many).unwrap();
     let order: Vec<_> = h
@@ -197,11 +253,37 @@ fn a_list_is_built_from_a_persons_tags_and_read_back_in_order() {
             .map(|t| t.as_str().to_string())
             .collect::<Vec<_>>()
     );
+    let qs: Vec<u16> = h.preferences().iter().map(|p| p.q).collect();
+    assert_eq!(qs[0], 1000);
+    assert!(qs.windows(2).all(|w| w[0] > w[1]), "{qs:?}");
+    assert!(*qs.last().unwrap() > 0, "the 32nd is still acceptable");
     let too_many: Vec<_> = (0..33).map(|_| tag("en")).collect();
     assert_eq!(
         AcceptLanguage::from_tags(&too_many),
         Err(Error::TooManyRanges)
     );
+}
+
+#[test]
+fn a_list_that_parse_would_refuse_is_not_built() {
+    // 32 tags of 58 bytes make a header past MAX_HEADER_LEN.
+    let long = tag("en-x-abcdefgh-abcdefgh-abcdefgh-abcdefgh-abcdefgh-abcdefgh");
+    assert_eq!(long.as_str().len(), 58);
+    let tags = vec![long; 32];
+    assert_eq!(AcceptLanguage::from_tags(&tags), Err(Error::HeaderTooLong));
+    let prefs = tags
+        .iter()
+        .map(|t| Preference {
+            range: Range::of(t),
+            q: 1000,
+        })
+        .collect();
+    assert_eq!(AcceptLanguage::new(prefs), Err(Error::HeaderTooLong));
+    // A list at the limit builds, and parse reads it back.
+    let some = vec![tag("en-x-abcdefgh-abcdefgh-abcdefgh-abcdefgh-abcdefgh-abcdefgh"); 15];
+    let h = AcceptLanguage::from_tags(&some).unwrap();
+    assert!(h.to_header().len() <= kailang::MAX_HEADER_LEN);
+    assert_eq!(AcceptLanguage::parse(&h.to_header()).unwrap(), h);
 }
 
 #[test]

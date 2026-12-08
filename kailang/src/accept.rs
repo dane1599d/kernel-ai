@@ -87,8 +87,9 @@ impl AcceptLanguage {
         Ok(AcceptLanguage { prefs })
     }
 
-    /// A list from preferences the caller made; at most [`MAX_RANGES`], each q
-    /// at most 1000.
+    /// A list from preferences the caller made: at most [`MAX_RANGES`], each q
+    /// at most 1000, and a header of at most [`MAX_HEADER_LEN`] bytes, so what
+    /// is built is what [`AcceptLanguage::parse`] reads back.
     pub fn new(prefs: Vec<Preference>) -> Result<AcceptLanguage, Error> {
         if prefs.len() > MAX_RANGES {
             return Err(Error::TooManyRanges);
@@ -96,18 +97,23 @@ impl AcceptLanguage {
         if prefs.iter().any(|p| p.q > 1000) {
             return Err(Error::BadQuality);
         }
-        Ok(AcceptLanguage { prefs })
+        let list = AcceptLanguage { prefs };
+        if list.to_header().len() > MAX_HEADER_LEN {
+            return Err(Error::HeaderTooLong);
+        }
+        Ok(list)
     }
 
-    /// The person's tags, most wanted first, as a list: `q` 1, 0.9, 0.8, down
-    /// to 0.1 for the rest, so the order holds under any reader.
+    /// The person's tags, most wanted first, as a list: `q` 1, 0.97, 0.94, ...
+    /// (1000 less 30 for each place), strictly falling to 0.07 at the 32nd, so
+    /// the order holds under any reader.
     pub fn from_tags(tags: &[LanguageTag]) -> Result<AcceptLanguage, Error> {
         let prefs = tags
             .iter()
             .enumerate()
             .map(|(i, t)| Preference {
                 range: Range::of(t),
-                q: 1000u16.saturating_sub(100 * i.min(9) as u16).max(100),
+                q: 1000u16.saturating_sub(30 * i.min(31) as u16),
             })
             .collect();
         AcceptLanguage::new(prefs)
@@ -135,13 +141,34 @@ impl AcceptLanguage {
             .collect()
     }
 
+    /// The weight the list gives `tag`: that of the longest range that matches
+    /// it (`*` the shortest), as HTTP has it, so `en, *;q=0` accepts `en` and
+    /// `en-US, en;q=0` accepts `en-US`. `None` when no range matches.
+    pub fn weight_of(&self, tag: &LanguageTag) -> Option<u16> {
+        self.prefs
+            .iter()
+            .filter(|p| crate::matching::matches(&p.range, tag))
+            .fold(None::<(usize, u16)>, |best, p| {
+                let len = match &p.range {
+                    Range::Wildcard => 0,
+                    Range::Tags(t) => t.as_str().len() + 1,
+                };
+                match best {
+                    Some((l, _)) if l >= len => best,
+                    _ => Some((len, p.q)),
+                }
+            })
+            .map(|(_, q)| q)
+    }
+
     /// The tag of `available` for the person: RFC 4647 lookup over
-    /// [`AcceptLanguage::priority`], less any tag a `q=0` range matches.
+    /// [`AcceptLanguage::priority`], among the tags the list does not refuse
+    /// (those whose [`AcceptLanguage::weight_of`] is not 0). A tag no range
+    /// matches stays, since lookup reaches it by cutting a longer range.
     pub fn best_match<'a>(&self, available: &'a [LanguageTag]) -> Option<&'a LanguageTag> {
-        let refused = self.refused();
         let allowed: Vec<LanguageTag> = available
             .iter()
-            .filter(|t| !refused.iter().any(|r| crate::matching::matches(r, t)))
+            .filter(|t| self.weight_of(t) != Some(0))
             .cloned()
             .collect();
         let chosen = lookup(&self.priority(), &allowed)?;

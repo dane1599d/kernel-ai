@@ -48,6 +48,44 @@ fn a_subtag_over_eight_characters_and_the_length_caps() {
 }
 
 #[test]
+fn the_length_and_subtag_edges_are_exact() {
+    // Exactly MAX_TAG_LEN bytes parses; one more is TooLong.
+    let mut at = String::from("en-x");
+    while at.len() + 9 <= MAX_TAG_LEN {
+        at.push_str("-abcdefgh");
+    }
+    let rest = MAX_TAG_LEN - at.len();
+    if rest >= 2 {
+        at.push('-');
+        at.push_str(&"a".repeat(rest - 1));
+    }
+    assert_eq!(at.len(), MAX_TAG_LEN, "{at}");
+    assert!(LanguageTag::parse(&at).is_ok());
+    assert_eq!(bad(&format!("{at}a")), Error::TooLong);
+    assert_eq!(Range::parse(&at).map(|_| ()), Ok(()));
+    assert_eq!(Range::parse(&format!("{at}a")), Err(Error::TooLong));
+    // Exactly MAX_SUBTAGS subtags parses; one more is TooManySubtags.
+    let with = |n: usize| {
+        ["en", "x"]
+            .into_iter()
+            .chain(vec!["a"; n - 2])
+            .collect::<Vec<_>>()
+            .join("-")
+    };
+    assert_eq!(with(MAX_SUBTAGS).split('-').count(), MAX_SUBTAGS);
+    assert!(LanguageTag::parse(&with(MAX_SUBTAGS)).is_ok());
+    assert_eq!(bad(&with(MAX_SUBTAGS + 1)), Error::TooManySubtags);
+    assert!(Range::parse(&with(MAX_SUBTAGS)).is_ok());
+    assert_eq!(
+        Range::parse(&with(MAX_SUBTAGS + 1)),
+        Err(Error::TooManySubtags)
+    );
+    // A subtag of exactly 8 characters parses; 9 does not (above).
+    assert!(LanguageTag::parse("en-x-12345678").is_ok());
+    assert!(LanguageTag::parse("en-12345678").is_ok());
+}
+
+#[test]
 fn repeated_variants_and_extension_singletons() {
     assert_eq!(bad("sl-rozaj-rozaj"), Error::DuplicateVariant);
     assert_eq!(bad("sl-rozaj-ROZAJ"), Error::DuplicateVariant);

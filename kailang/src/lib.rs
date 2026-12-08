@@ -39,7 +39,7 @@ pub mod matching;
 mod tag;
 
 pub use accept::{AcceptLanguage, Preference};
-pub use matching::Range;
+pub use matching::{Range, RangeText};
 pub use tag::{Extension, Kind, LanguageTag};
 
 use core::fmt;

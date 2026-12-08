@@ -1,5 +1,6 @@
-//! RFC 5646 Appendix A's examples, the grandfathered tags, canonical case, and
-//! RFC 4647's lookup and basic filtering.
+//! Tags of the kinds RFC 5646 Appendix A lists (simple, script, extlang, region,
+//! variant, private use, extensions, and its invalid ones), the grandfathered
+//! tags, canonical case, and lookup and basic filtering by RFC 4647's rules.
 
 use kailang::matching::{fallback_chain, filter, lookup, matches};
 use kailang::{Error, Kind, LanguageTag, Range};
@@ -19,7 +20,8 @@ fn names(v: &[&LanguageTag]) -> Vec<String> {
 
 #[test]
 fn appendix_a_valid_tags_parse() {
-    // RFC 5646 Appendix A, "Simple language subtag" to "Tags that use extensions".
+    // The kinds of Appendix A, "Simple language subtag" to "Tags that use
+    // extensions", with its examples as we have them written out.
     for ok in [
         "de",
         "fr",
@@ -167,7 +169,8 @@ fn the_subtags_come_in_order() {
 
 #[test]
 fn rfc_4647_lookup_cuts_a_range_back_a_subtag_at_a_time() {
-    // §3.4: "zh-Hant-CN-x-private1-private2" is tried as itself, then
+    // In the manner of RFC 4647 §3.4's walk (the RFC's own list differs): the
+    // range "zh-Hant-CN-x-private1-private2" is tried as itself, then
     // zh-Hant-CN-x-private1, zh-Hant-CN (the dangling "x" is cut with it),
     // zh-Hant, zh.
     let r = [range("zh-Hant-CN-x-private1-private2")];
@@ -226,7 +229,8 @@ fn a_singleton_is_not_a_lookup_candidate_and_i_klingon_does_not_fall_to_i() {
 
 #[test]
 fn rfc_4647_basic_filtering() {
-    // §3.3.1: the range "de-de" matches de-DE, de-DE-1996 (and the same in other
+    // By RFC 4647 §3.3.1's rule (these tags are ours, not the RFC's list): the
+    // range "de-de" matches de-DE, de-DE-1996 (and the same in other
     // case) but not de-Deva, de-Latn-DE, de-Latn-DE-1996, de-Deva-DE.
     let a = tags(&[
         "de-DE",
@@ -279,6 +283,15 @@ fn the_fallback_chain_goes_from_the_tag_to_its_language() {
         ["en-US-u-islamcal", "en-US", "en"]
     );
     assert_eq!(chain("de-CH-x-phonebk"), ["de-CH-x-phonebk", "de-CH", "de"]);
+    // An extension goes in one step, never with a piece of it left on.
+    assert_eq!(
+        chain("zh-Hant-TW-u-ca-chinese"),
+        ["zh-Hant-TW-u-ca-chinese", "zh-Hant-TW", "zh-Hant", "zh"]
+    );
+    assert_eq!(
+        chain("en-US-u-ca-gregory-t-fr-x-priv"),
+        ["en-US-u-ca-gregory-t-fr-x-priv", "en-US", "en"]
+    );
     // Grandfathered and private use.
     assert_eq!(chain("en-GB-oed"), ["en-GB-oed", "en-GB", "en"]);
     assert_eq!(chain("i-klingon"), ["i-klingon"]);

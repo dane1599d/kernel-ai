@@ -91,7 +91,9 @@ fn the_worst_accepted_tag_and_header_are_bounded() {
     assert!(over.len() < MAX_HEADER_LEN);
     let (r, allocs2, _) = cost(|| AcceptLanguage::parse(&over));
     assert!(r.is_err());
-    assert!(allocs2 <= allocs + 10, "{allocs2} against {allocs}");
+    // The same 32 ranges are read and the 33rd refused unread: no more work than
+    // the list at the cap.
+    assert!(allocs2 <= allocs, "{allocs2} against {allocs}");
 }
 
 #[test]

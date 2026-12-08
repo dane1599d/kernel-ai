@@ -12,7 +12,19 @@ use alloc::vec::Vec;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Range {
     Wildcard,
-    Tags(String),
+    Tags(RangeText),
+}
+
+/// The checked text of a [`Range::Tags`]: only [`Range::parse`] and
+/// [`Range::of`] make one, so it holds letters, digits and hyphens and nothing
+/// that could end a header line.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RangeText(String);
+
+impl RangeText {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl Range {
@@ -25,18 +37,18 @@ impl Range {
         if !parts[0].bytes().all(|b| b.is_ascii_alphabetic()) {
             return Err(Error::BadRange);
         }
-        Ok(Range::Tags(input.to_ascii_lowercase()))
+        Ok(Range::Tags(RangeText(input.to_ascii_lowercase())))
     }
 
     /// The range of a tag: its own text, in lower case.
     pub fn of(tag: &LanguageTag) -> Range {
-        Range::Tags(tag.as_str().to_ascii_lowercase())
+        Range::Tags(RangeText(tag.as_str().to_ascii_lowercase()))
     }
 
     pub fn as_str(&self) -> &str {
         match self {
             Range::Wildcard => "*",
-            Range::Tags(s) => s,
+            Range::Tags(s) => s.as_str(),
         }
     }
 }
@@ -73,7 +85,7 @@ fn prefixes(text: &str) -> Vec<&str> {
 pub fn lookup<'a>(ranges: &[Range], available: &'a [LanguageTag]) -> Option<&'a LanguageTag> {
     for range in ranges {
         let Range::Tags(text) = range else { continue };
-        for candidate in prefixes(text) {
+        for candidate in prefixes(text.as_str()) {
             if let Some(tag) = available
                 .iter()
                 .find(|t| t.as_str().eq_ignore_ascii_case(candidate))
@@ -93,7 +105,7 @@ pub fn matches(range: &Range, tag: &LanguageTag) -> bool {
         return true;
     };
     let t = tag.as_str().as_bytes();
-    let r = text.as_bytes();
+    let r = text.as_str().as_bytes();
     t.len() >= r.len()
         && t[..r.len()].eq_ignore_ascii_case(r)
         && (t.len() == r.len() || t[r.len()] == b'-')
@@ -116,17 +128,30 @@ pub fn filter<'a>(ranges: &[Range], available: &'a [LanguageTag]) -> Vec<&'a Lan
 }
 
 /// A tag and its fallbacks, most specific first: `zh-Hant-TW`, `zh-Hant`, `zh`.
+/// An extension or private use goes in one step, never a piece at a time
+/// (`zh-Hant-TW-u-ca-chinese` goes to `zh-Hant-TW`, not `zh-Hant-TW-u-ca`).
 /// A private-use tag has none; a grandfathered tag is cut like any other
 /// (`en-GB-oed`, `en-GB`, `en`; `i-klingon` alone).
 pub fn fallback_chain(tag: &LanguageTag) -> Vec<LanguageTag> {
     if tag.kind() == Kind::PrivateUse {
         return alloc::vec![tag.clone()];
     }
+    let text = tag.as_str();
+    // The first singleton after the first subtag opens the extensions.
+    let base = text
+        .match_indices('-')
+        .find(|(at, _)| {
+            text[at + 1..]
+                .split('-')
+                .next()
+                .is_some_and(|s| s.len() == 1)
+        })
+        .map_or(text, |(at, _)| &text[..at]);
     let mut out = alloc::vec![tag.clone()];
     out.extend(
-        prefixes(tag.as_str())
+        prefixes(base)
             .into_iter()
-            .skip(1)
+            .filter(|p| p.len() < text.len())
             .filter_map(|p| LanguageTag::parse(p).ok()),
     );
     out
