@@ -328,3 +328,29 @@ fn an_out_stall_mid_write_goes_on_to_the_csw() {
     bulk_glue::write(&mut t, &mut controller.stick(id), &disk, 0, &data).expect("writes again");
     assert_eq!(disk_bytes(&fake, 0, 8), data);
 }
+
+#[test]
+fn an_abandon_that_fails_is_owed_and_a_bare_receive_runs_it_first() {
+    let (fake, mut controller, id) = start(Device::stick(speed::HIGH, 64));
+    controller.set_bulk_timeout(20_000_000);
+    let mut t = transport();
+    let mut link = controller.stick(id);
+    let read8 = kaiscsi::cdb::read(0, 8);
+    let cbw = t
+        .begin(0, &read8, kaiscsi::bot::Direction::In, 4096)
+        .unwrap();
+    assert_eq!(link.send(&cbw).map(|m| m.bytes), Ok(31));
+    // The data NAKed once: the receive times out, and the abandon's Set TR
+    // Dequeue fails, so the pipe owes its recovery.
+    fake.stick(1, |stick| stick.script(Phase::Data, Fault::NakOnce));
+    fake.fail_next(trb::SET_DEQUEUE, 5);
+    let mut data = [0u8; 4096];
+    assert_eq!(link.receive(&mut data), Err(Error::Timeout));
+    let clears = fake.stick(1, |stick| stick.clears.len());
+    // A bare receive, no protocol recovery: the owed recovery runs first
+    // (CLEAR_FEATURE included), then the data comes.
+    let moved = link.receive(&mut data).unwrap();
+    assert_eq!((moved.bytes, moved.stalled), (4096, false));
+    assert!(data[..] == disk_bytes(&fake, 0, 8)[..]);
+    assert_eq!(fake.stick(1, |stick| stick.clears.len()), clears + 1);
+}

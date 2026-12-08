@@ -30,6 +30,8 @@ pub struct Device {
     /// A stick's bulk endpoints describe this max packet size, not the
     /// speed's.
     pub stick_packet: Option<u16>,
+    /// SET_CONFIGURATION stalls.
+    pub refuses_configuration: bool,
     /// Its configuration repeats its HID interface twice more, at the same
     /// interrupt IN (0x81) and at 0x80, as a broken device's might.
     pub doubled: bool,
@@ -51,6 +53,7 @@ impl Device {
             super_speed: false,
             stuck: false,
             stick_packet: None,
+            refuses_configuration: false,
             doubled: false,
             present: true,
             powered: false,
@@ -192,6 +195,7 @@ impl Device {
                 2 => self.configuration(),
                 _ => return None,
             },
+            (0x00, 9) if self.refuses_configuration => return None,
             (0x00, 9) | (0x21, 0x0A) | (0x21, 0x0B) => Vec::new(),
             // A stick's Bulk-Only reset, Get Max LUN, and an endpoint's halt
             // cleared, on its interface 0.

@@ -335,3 +335,18 @@ fn a_double_short_on_a_one_trb_td_is_one_event() {
     );
     assert_eq!(controller.errors(), 0);
 }
+
+#[test]
+fn a_stick_whose_configuration_fails_is_not_bound() {
+    let mut device = Device::stick(speed::HIGH, 64);
+    device.refuses_configuration = true;
+    let fake = super::fake::Fake::new(std::vec![Some(device)]);
+    let mut controller = super::Controller::start(fake.clone()).unwrap();
+    let mut reports = Vec::new();
+    controller.enumerate(|report| reports.push(report));
+    assert_eq!(
+        reports[0].outcome,
+        Err(crate::Error::Completion(trb::STALL))
+    );
+    assert_eq!(controller.sticks().count(), 0);
+}

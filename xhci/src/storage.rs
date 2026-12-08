@@ -82,7 +82,11 @@ pub fn find(bytes: &[u8]) -> Option<Interface> {
                 // A max packet of 0 moves nothing: such an endpoint is no
                 // bulk endpoint to use.
                 let packet = u16::from_le_bytes([body[4], body[5]]) & 0x7FF;
-                let bulk = body[3] & 0x3 == 2 && address & 0xF != 0 && packet != 0;
+                // Bits 6:4 of an endpoint address are reserved: an address
+                // with them set is no endpoint (and would reach
+                // CLEAR_FEATURE's wIndex).
+                let bulk =
+                    body[3] & 0x3 == 2 && address & 0xF != 0 && address & 0x70 == 0 && packet != 0;
                 if let Some((_, bulk_in, bulk_out)) = current.as_mut().filter(|_| bulk) {
                     let endpoint = BulkEndpoint {
                         address,
@@ -297,6 +301,10 @@ mod tests {
         assert_eq!(find(&bytes), None);
         // A bulk IN of max packet 0 is passed over.
         assert_eq!(find(&stick([0, 0], false)), None);
+        // So is an address with its reserved bits set.
+        let mut bytes = stick([0, 2], false);
+        bytes[20] = 0x91;
+        assert_eq!(find(&bytes), None);
         assert_eq!(find(&[9, 2, 9, 0, 0, 1, 0, 0, 0]), None);
         assert_eq!(find(&[]), None);
     }

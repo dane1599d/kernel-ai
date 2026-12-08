@@ -273,7 +273,13 @@ impl<H: Hal> Controller<H> {
             Some(found) => self.bind_storage(index, speed, &path, &found)?,
             None => None,
         };
-        self.control(index, descriptor::set_configuration(config.value))?;
+        if let Err(error) = self.control(index, descriptor::set_configuration(config.value)) {
+            // The device did not take its configuration: no stick to hand out.
+            if let Some(id) = storage {
+                self.forget_stick(id);
+            }
+            return Err(error);
+        }
         let mut kinds = [None; MAX_HID];
         for (at, (interface, decode)) in chosen.iter().flatten().enumerate() {
             // Both are optional for a device: a stall or another error code

@@ -517,20 +517,24 @@ impl<H: Hal> Controller<H> {
     }
 
     /// Gives up on what is queued on `slot`'s endpoint `dci`: stops it (or
-    /// resets it, if it halted meanwhile) and points it past the TD. False
-    /// when a command failed.
+    /// resets it, if it halted meanwhile) and points it past the TD. True
+    /// when that is all it needs: false when a command failed, or when the
+    /// endpoint had halted, since then the device's halt is still to clear.
     fn abandon_endpoint(&mut self, slot: u8, dci: u8, dequeue: (u64, bool)) -> bool {
-        let stopped = match self.state_command(Trb::stop_endpoint(slot, dci)) {
-            Ok(false) => self.command(Trb::reset_endpoint(slot, dci)).map(drop_slot),
-            Ok(true) => Ok(()),
-            Err(error) => Err(error),
+        let (stopped, halted) = match self.state_command(Trb::stop_endpoint(slot, dci)) {
+            Ok(false) => (
+                self.command(Trb::reset_endpoint(slot, dci)).map(drop_slot),
+                true,
+            ),
+            Ok(true) => (Ok(()), false),
+            Err(error) => (Err(error), false),
         };
         let moved =
             stopped.and_then(|_| self.command(Trb::set_dequeue(slot, dci, dequeue.0, dequeue.1)));
         if moved.is_err() {
             self.errors += 1;
         }
-        moved.is_ok()
+        moved.is_ok() && !halted
     }
 
     /// Gives up on stick `at`'s TD on `pipe`. If that fails, the pipe owes a
@@ -554,13 +558,11 @@ impl<H: Hal> Controller<H> {
     /// at DATA0. Halted: Reset Endpoint, then Set TR Dequeue. Not halted
     /// (Reset Endpoint answers Context State Error), or a Set TR Dequeue that
     /// failed: Stop Endpoint (a Context State Error there says it is stopped
-    /// already), then its context dropped and added again. Owed until it
-    /// works.
+    /// already), then its context dropped and added again.
     fn reset_pipe(&mut self, at: usize, pipe: Pipe) -> Result<(), Error> {
         let bound = self.sticks[at].as_mut().ok_or(Error::Detached)?;
         let slot = bound.slot;
         let bulk = &mut bound.pipes[side(pipe)];
-        bulk.needs_reset = true;
         bulk.stale = None;
         let (dci, dequeue) = (bulk.dci, bulk.ring.dequeue());
         let mut done = false;
@@ -572,9 +574,6 @@ impl<H: Hal> Controller<H> {
         if !done {
             self.state_command(Trb::stop_endpoint(slot, dci))?;
             self.renew_pipe(at, pipe)?;
-        }
-        if let Some(bound) = self.sticks[at].as_mut() {
-            bound.pipes[side(pipe)].needs_reset = false;
         }
         Ok(())
     }
@@ -613,13 +612,31 @@ impl<H: Hal> Controller<H> {
 
     /// The host side ([`Self::reset_pipe`]), then the device's:
     /// CLEAR_FEATURE(ENDPOINT_HALT), which ends a stall and puts its toggle
-    /// at DATA0 too.
+    /// at DATA0 too. The whole of it is owed until it all works: the pipe's
+    /// next transfer runs it first.
     fn recover_bulk(&mut self, at: usize, pipe: Pipe) -> Result<(), Error> {
-        self.reset_pipe(at, pipe)?;
-        let bound = self.sticks[at].as_ref().ok_or(Error::Detached)?;
+        let bound = self.sticks[at].as_mut().ok_or(Error::Detached)?;
+        bound.pipes[side(pipe)].needs_reset = true;
         let address = bound.pipes[side(pipe)].address;
-        self.ep0_request(at, descriptor::clear_endpoint_halt(address))
-            .map(drop_bytes)
+        self.reset_pipe(at, pipe)?;
+        self.ep0_request(at, descriptor::clear_endpoint_halt(address))?;
+        if let Some(bound) = self.sticks[at].as_mut() {
+            bound.pipes[side(pipe)].needs_reset = false;
+        }
+        Ok(())
+    }
+
+    /// Forgets stick `id`, whose device was not configured after all. Its
+    /// rings stay the controller's, in the slot's contexts, until the slot
+    /// is disabled, so they are not given back.
+    pub(super) fn forget_stick(&mut self, id: StorageId) {
+        let at = usize::from(id.at);
+        if self.sticks[at]
+            .as_ref()
+            .is_some_and(|b| b.serial == id.serial)
+        {
+            self.sticks[at] = None;
+        }
     }
 
     /// Clears `pipe`'s halt for a protocol's reset recovery, on the host and
@@ -684,8 +701,6 @@ fn path_of(device: &Device) -> Path {
 }
 
 fn drop_slot(_: u8) {}
-
-fn drop_bytes(_: usize) {}
 
 /// A bound stick, borrowed from its controller to move bytes. See
 /// [`BulkOnly`] for what each call does and how it fails.
