@@ -1,0 +1,16 @@
+[package]
+name = "kaimbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaimbox: mbox import for Mail (P6 §6.5 row W-2): an mbox file split into
+# messages (mboxo, mboxrd, mboxcl, mboxcl2), each handed to kaimail's MIME
+# reader, and Maildir file names for writing them. Sans-IO, no_std + alloc,
+# no dependency but kaimail; host-tested.
+[lib]
+doctest = false
+
+[dependencies]
+kaimail = { path = "../kaimail" }
