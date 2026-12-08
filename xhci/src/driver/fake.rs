@@ -2,13 +2,18 @@
 //! driver's `Hal`: it keeps the registers, runs the command ring and each slot's
 //! control endpoint when a doorbell is rung, and writes the completion events,
 //! so `Controller::start` and `enumerate` run over it as over hardware. The
-//! devices are keyboards, mice and USB 2 hubs, with the ports and requests a hub
-//! has (USB 2.0 11.24). It checks nothing itself: it records what the driver put
-//! in each slot context, for the tests to read.
+//! devices are keyboards, mice, USB 2 hubs, with the ports and requests a hub
+//! has (USB 2.0 11.24), and mass storage sticks, whose bulk rings it runs
+//! (`bulk`). It checks little itself: it records what the driver put in each
+//! slot context, for the tests to read.
 
+mod bulk;
 mod devices;
+mod stick;
 
+pub use bulk::State;
 pub use devices::Device;
+pub use stick::{BULK_IN, BULK_OUT, Fault, Phase, Stick};
 
 use crate::hal::{Dma, Hal};
 use crate::regs::{self, port};
@@ -55,6 +60,10 @@ struct Slot {
     enabled: bool,
     /// Interrupt endpoints' transfer rings, by DCI: where the next TRB is.
     rings: BTreeMap<u8, (u64, bool)>,
+    /// Bulk endpoints' rings and states, by DCI.
+    bulk: BTreeMap<u8, bulk::BulkRing>,
+    /// The first five dwords of each bulk endpoint's context, as configured.
+    contexts: BTreeMap<u8, [u32; 5]>,
 }
 
 impl Slot {
@@ -65,6 +74,8 @@ impl Slot {
             cycle: true,
             enabled: true,
             rings: BTreeMap::new(),
+            bulk: BTreeMap::new(),
+            contexts: BTreeMap::new(),
         }
     }
 }
@@ -84,6 +95,10 @@ struct Xhc {
     slots: Vec<Slot>,
     /// Each command the controller ran, by its TRB type.
     commands: Vec<u8>,
+    /// Each bulk TD run: its TRBs' buffers and lengths.
+    tds: Vec<Vec<(u64, u32)>>,
+    /// Bulk TDs that went on past a ring's Link TRB.
+    across_links: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -127,6 +142,8 @@ impl Fake {
                 event_cycle: true,
                 slots: Vec::new(),
                 commands: Vec::new(),
+                tds: Vec::new(),
+                across_links: 0,
             })),
             clock: Rc::new(Cell::new(0)),
         }
@@ -165,12 +182,41 @@ impl Fake {
     /// enabled, the connect change is set, and a Port Status Change event
     /// written.
     pub fn unplug(&self, port: u8) {
+        self.state.borrow_mut().unplug_port(port);
+    }
+
+    /// The stick on root port `port`, to script or read.
+    pub fn stick<T>(&self, port: u8, look: impl FnOnce(&mut Stick) -> T) -> T {
         let mut state = self.state.borrow_mut();
         let number = usize::from(port) - 1;
-        state.ports[number] = None;
-        state.root[number].enabled = false;
-        state.root[number].change |= port::CONNECT_CHANGE;
-        state.port_event(port);
+        let device = state.ports[number].as_mut().expect("a device there");
+        look(device.stick_mut().expect("a stick there"))
+    }
+
+    /// Each bulk TD run so far: its TRBs' buffers and lengths.
+    pub fn tds(&self) -> Vec<Vec<(u64, u32)>> {
+        self.state.borrow().tds.clone()
+    }
+
+    /// Bulk TDs that went on past a ring's Link TRB.
+    pub fn across_links(&self) -> u32 {
+        self.state.borrow().across_links
+    }
+
+    /// The first five dwords of `slot`'s bulk endpoint `dci`'s context.
+    pub fn endpoint(&self, slot: u8, dci: u8) -> Option<[u32; 5]> {
+        let state = self.state.borrow();
+        state.slots[usize::from(slot) - 1]
+            .contexts
+            .get(&dci)
+            .copied()
+    }
+
+    /// The state of `slot`'s bulk endpoint `dci`.
+    pub fn bulk_state(&self, slot: u8, dci: u8) -> Option<State> {
+        let state = self.state.borrow();
+        let ring = state.slots[usize::from(slot) - 1].bulk.get(&dci)?;
+        Some(ring.state)
     }
 
     /// Puts `device` on root port `port`, which is then connected but not
@@ -240,6 +286,14 @@ impl Fake {
 }
 
 impl Xhc {
+    fn unplug_port(&mut self, port: u8) {
+        let number = usize::from(port) - 1;
+        self.ports[number] = None;
+        self.root[number].enabled = false;
+        self.root[number].change |= port::CONNECT_CHANGE;
+        self.port_event(port);
+    }
+
     /// The device at `root_port` and `route`, if its root port is enabled.
     fn device_at(&mut self, root_port: u8, route: u32) -> Option<&mut Device> {
         let number = usize::from(root_port).checked_sub(1)?;
@@ -323,6 +377,10 @@ impl Xhc {
             self.crcr += 16;
             self.commands.push(command.kind());
             let slot = (command.0[3] >> 24) as u8;
+            if let Some(code) = self.bulk_command(&command) {
+                self.complete(at, code, slot);
+                continue;
+            }
             let (code, slot) = match command.kind() {
                 trb::ENABLE_SLOT => {
                     // A disabled slot is given out again first, as hardware may.
@@ -350,9 +408,15 @@ impl Xhc {
                 trb::CONFIGURE_ENDPOINT => (self.configure(command.parameter(), slot), slot),
                 trb::SET_DEQUEUE => {
                     let pointer = command.parameter();
+                    let dci = ((command.0[3] >> 16) & 0x1F) as u8;
                     if let Some(entry) = self.slots.get_mut(usize::from(slot) - 1) {
-                        entry.ep0 = pointer & !0xF;
-                        entry.cycle = pointer & 1 != 0;
+                        let to = (pointer & !0xF, pointer & 1 != 0);
+                        match dci {
+                            1 => (entry.ep0, entry.cycle) = to,
+                            dci => {
+                                entry.rings.insert(dci, to);
+                            }
+                        }
                     }
                     (trb::SUCCESS, slot)
                 }
@@ -400,12 +464,20 @@ impl Xhc {
     }
 
     fn configure(&mut self, input: u64, slot: u8) -> u8 {
-        let add = self.read32(input + 4);
+        let (drop, add) = (self.read32(input), self.read32(input + 4));
         let record = self.slot_context(input);
+        for dci in 2..32u8 {
+            if drop & (1 << dci) != 0 {
+                let entry = &mut self.slots[usize::from(slot) - 1];
+                entry.rings.remove(&dci);
+                entry.bulk.remove(&dci);
+                entry.contexts.remove(&dci);
+            }
+        }
         // Each interrupt endpoint added: its context's TR Dequeue Pointer.
         let mut rings = Vec::new();
         for dci in 2..32u8 {
-            if add & (1 << dci) != 0 {
+            if add & (1 << dci) != 0 && !self.configure_bulk(input, slot, dci) {
                 let at = input + 32 * (u64::from(dci) + 1) + 8;
                 let pointer = u64::from(self.read32(at)) | (u64::from(self.read32(at + 4)) << 32);
                 rings.push((dci, (pointer & !0xF, pointer & 1 != 0)));
@@ -454,6 +526,12 @@ impl Xhc {
                 trb::DATA => data = Some((entry.parameter(), entry.0[2] & 0xFFFF, at)),
                 trb::STATUS => {
                     let record = self.slots[index].record;
+                    let hangs = self
+                        .device_at(record.root_port, record.route)
+                        .is_some_and(|device| device.hangs(setup));
+                    if hangs {
+                        return;
+                    }
                     let answer = self
                         .device_at(record.root_port, record.route)
                         .and_then(|device| device.control(setup));
@@ -481,16 +559,25 @@ impl Xhc {
 
 impl Hal for Fake {
     fn dma(&mut self, pages: usize, _below_4g: bool) -> Option<Dma> {
-        assert_eq!(pages, 1, "the driver asks for one page at a time");
-        let page = Box::leak(Box::new(Page([0; 4096])));
+        let block: &mut [Page] = Box::leak(
+            (0..pages)
+                .map(|_| Page([0; 4096]))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
         let mut state = self.state.borrow_mut();
         let phys = state.next_page;
-        state.next_page += 4096;
-        let virt = page.0.as_mut_ptr();
-        state.pages.insert(phys, virt);
-        // SAFETY: a zeroed page, leaked so it outlives the controller, used by
-        // nothing else but the fake, which reads it between the driver's calls.
-        Some(unsafe { Dma::new(phys, core::ptr::NonNull::new(virt)?, 4096) })
+        state.next_page += 4096 * pages as u64;
+        for (at, page) in block.iter_mut().enumerate() {
+            state
+                .pages
+                .insert(phys + 4096 * at as u64, page.0.as_mut_ptr());
+        }
+        let virt = block.first_mut()?.0.as_mut_ptr();
+        // SAFETY: zeroed pages, contiguous, leaked so they outlive the
+        // controller, used by nothing else but the fake, which reads them
+        // between the driver's calls.
+        Some(unsafe { Dma::new(phys, core::ptr::NonNull::new(virt)?, 4096 * pages) })
     }
 
     fn read32(&self, offset: usize) -> u32 {
@@ -581,7 +668,7 @@ impl Hal for Fake {
                 match slot {
                     0 => state.run_commands(),
                     slot if value == 1 => state.run_control(slot),
-                    _ => {}
+                    slot => state.run_bulk(slot, value as u8),
                 }
             }
             _ => {}

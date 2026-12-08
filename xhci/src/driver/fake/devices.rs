@@ -1,7 +1,9 @@
-//! The fake controller's USB devices: keyboards, mice and USB 2 hubs, with
-//! the ports and requests a hub has (USB 2.0 11.24).
+//! The fake controller's USB devices: keyboards, mice, USB 2 hubs, with the
+//! ports and requests a hub has (USB 2.0 11.24), and mass storage sticks.
 
+use super::stick::{BULK_IN, BULK_OUT, Stick};
 use crate::regs::speed;
+use std::boxed::Box;
 use std::vec;
 use std::vec::Vec;
 
@@ -12,6 +14,8 @@ pub enum Kind {
     Mouse,
     /// A USB 2 hub, with what is on each of its ports.
     Hub(Vec<Option<Device>>),
+    /// A Bulk-Only mass storage stick.
+    Stick(Box<Stick>),
 }
 
 /// One fake device, and the hub port state that goes with it when it sits on one.
@@ -70,6 +74,28 @@ impl Device {
         Self::new(Kind::Hub(ports), speed::FULL)
     }
 
+    /// A stick of `blocks` 512-byte blocks at `speed`; SuperSpeed and up
+    /// describe a burst for each bulk endpoint.
+    pub fn stick(speed: u8, blocks: usize) -> Self {
+        let mut stick = Self::new(Kind::Stick(Box::new(Stick::new(blocks))), speed);
+        stick.super_speed = speed >= speed::SUPER;
+        stick
+    }
+
+    pub fn stick_mut(&mut self) -> Option<&mut Stick> {
+        match &mut self.kind {
+            Kind::Stick(stick) => Some(stick),
+            _ => None,
+        }
+    }
+
+    /// Whether the request never finishes (a stick's Bulk-Only reset, when
+    /// scripted to hang).
+    pub(super) fn hangs(&mut self, setup: [u8; 8]) -> bool {
+        let reset = setup[0] == 0x21 && setup[1] == 0xFF;
+        reset && self.stick_mut().is_some_and(|stick| stick.reset_hangs)
+    }
+
     pub fn super_hub(ports: Vec<Option<Device>>) -> Self {
         let mut hub = Self::new(Kind::Hub(ports), speed::SUPER);
         hub.super_speed = true;
@@ -86,11 +112,35 @@ impl Device {
         ]
     }
 
+    /// A stick's configuration: one Bulk-Only interface, its bulk IN and OUT
+    /// endpoints at the speed's packet size, each with a companion giving a
+    /// burst at SuperSpeed.
+    fn stick_configuration(&self) -> Vec<u8> {
+        let packet: u16 = match self.speed {
+            speed::FULL | speed::LOW => 64,
+            speed::HIGH => 512,
+            _ => 1024,
+        };
+        let [p0, p1] = packet.to_le_bytes();
+        let mut bytes = vec![9, 2, 0, 0, 1, 1, 0, 0x80, 50];
+        bytes.extend([9, 4, 0, 0, 2, 8, 6, 0x50, 0]);
+        for (address, burst) in [(BULK_IN, 3), (BULK_OUT, 1)] {
+            bytes.extend([7, 5, address, 2, p0, p1, 0]);
+            if self.super_speed {
+                bytes.extend([6, 0x30, burst, 0, 0, 0]);
+            }
+        }
+        let total = bytes.len() as u16;
+        bytes[2..4].copy_from_slice(&total.to_le_bytes());
+        bytes
+    }
+
     fn configuration(&self) -> Vec<u8> {
         let (class, subclass, protocol, extra): (u8, u8, u8, &[u8]) = match self.kind {
             Kind::Keyboard => (3, 1, 1, &[9, 0x21, 0x11, 1, 0, 1, 0x22, 63, 0]),
             Kind::Mouse => (3, 1, 2, &[9, 0x21, 0x11, 1, 0, 1, 0x22, 0, 0]),
             Kind::Hub(_) => (9, 0, 0, &[]),
+            Kind::Stick(_) => return self.stick_configuration(),
         };
         let mut bytes = vec![9, 2, 0, 0, 1, 1, 0, 0xA0, 50];
         let endpoints: &[u8] = if self.doubled {
@@ -139,6 +189,17 @@ impl Device {
                 _ => return None,
             },
             (0x00, 9) | (0x21, 0x0A) | (0x21, 0x0B) => Vec::new(),
+            // A stick's Bulk-Only reset, Get Max LUN, and an endpoint's halt
+            // cleared, on its interface 0.
+            (0x21, 0xFF) if index == 0 => {
+                self.stick_mut()?.reset();
+                Vec::new()
+            }
+            (0xA1, 0xFE) if index == 0 => vec![self.stick_mut()?.max_lun],
+            (0x02, 1) if value == 0 => {
+                self.stick_mut()?.clear_halt(index as u8);
+                Vec::new()
+            }
             (0xA0, 0) if matches!(self.kind, Kind::Hub(_)) => {
                 let [c0, c1] = self.hub_change.to_le_bytes();
                 vec![0, 0, c0, c1]
