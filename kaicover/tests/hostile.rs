@@ -754,9 +754,9 @@ fn random_damage_never_panics_and_no_range_strays() {
 #[test]
 fn a_padded_claim_is_text_and_never_read_as_a_content_type() {
     // kaicover reads the claim as printable ASCII of at most `max_text` and
-    // sniffs the bytes with no Content-Type, so a long padded claim (the shape
-    // kaisniff's `Mime::parse` now refuses past its cap) changes nothing: the
-    // picture is found by its bytes and the claim is kept as written.
+    // sniffs the bytes with no Content-Type, so a padded claim is never parsed
+    // as a type: the picture is found by its bytes, the claim is kept as
+    // written, and it only counts as disagreeing with the type found.
     let img = png(10);
     let claim = format!("image/png{}x", " ".repeat(900));
     let p = pic(3, &claim, &img);
@@ -764,4 +764,5 @@ fn a_padded_claim_is_text_and_never_read_as_a_content_type() {
     assert_eq!(c.pictures.len(), 1);
     assert_eq!(c.pictures[0].mime, "image/png");
     assert_eq!(c.pictures[0].claimed, claim);
+    assert_eq!(c.pictures[0].claim, Claim::Disagrees);
 }

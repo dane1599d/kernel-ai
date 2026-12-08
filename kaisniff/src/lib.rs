@@ -8,8 +8,9 @@
 //!   essence: `Empty`, `TooLong`, `NoSlash`, `BadType`, `BadSubtype`. Our
 //!   ceilings never fail what the standard would parse: a value past
 //!   `max_mime` is read as far as that (`Mime::truncated`) and parameters past
-//!   `max_params` are counted in `dropped`; only an essence that does not fit
-//!   is `TooLong`.
+//!   `max_params` are counted in `dropped`; only an essence that does not fit,
+//!   or whose subtype runs past the cut (white space then a byte other than
+//!   `;`), is `TooLong`.
 //! - `sniff` is the standard's algorithm, given the start of the resource and
 //!   its `Content-Type` (if any: the last header's value as it came; a comma
 //!   list is not split). A value too long to read as a type is not sniffed up
@@ -98,8 +99,10 @@ impl Default for Limits {
 pub enum Error {
     /// Nothing but white space.
     Empty,
-    /// A type and subtype that do not fit in `Limits::max_mime` bytes (the
-    /// rest of a longer value is read as far as it goes: `Mime::truncated`).
+    /// A type and subtype that do not fit in `Limits::max_mime` bytes, or a
+    /// subtype that runs past them: white space and then a byte other than `;`
+    /// follow the cut (the rest of a longer value is read as far as it goes:
+    /// `Mime::truncated`).
     TooLong,
     /// No `/`.
     NoSlash,

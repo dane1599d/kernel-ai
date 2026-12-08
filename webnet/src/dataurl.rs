@@ -19,12 +19,14 @@
 //!   too, and this one is a number the caller can read.
 //! - The type is read by kaisniff within its limits: only the first 4096 bytes
 //!   (after `%XX` encoding), at most 64 parameters. A type whose essence does
-//!   not fit, or whose cut leaves no `;` or space after the `/`, is read as one
-//!   that does not parse: the default type. The work on a type is bounded by
-//!   those 4096 bytes, not by the length of the URL.
-//!   A type longer than that is read only if a `;` ends its subtype within the
-//!   4096 bytes or nothing but spaces follows them (`text/html`, 5000 spaces
-//!   and `x` is the default type, not `text/html`).
+//!   not fit is read as one that does not parse: the default type. A type
+//!   longer than that is also the default type unless a `;` ends its subtype
+//!   within the 4096 bytes, or the first byte past them that is not a space is
+//!   a `;` or there is none (`text/html`, 5000 spaces and `x` is the default
+//!   type, not `text/html`; with `;charset=x` instead of `x` it is `text/html`,
+//!   the parameters being past what is read). The work on a type is bounded by those 4096 bytes
+//!   and one scan of the spaces that follow them, which may be as long as the
+//!   URL.
 //! - A control or non-ASCII byte in the type is read as the URL parser writes it,
 //!   `%XX` (`charset=é` is the value `%C3%A9`). The other encode sets are not
 //!   applied: after a `?` in the type the query set would also encode a space,
@@ -160,21 +162,24 @@ fn parse_type(t: &[u8]) -> Mime {
     let default =
         || Mime::parse(DEFAULT_TYPE.as_bytes(), &limits).expect("the default type is a valid type");
     // Only the first `max_mime` bytes are read, and encoding keeps prefixes, so
-    // cutting before it gives the same type with work bounded by that. What is
-    // cut off still matters to kaisniff: a cut with no `;` is the type only if
-    // nothing but spaces follows, so a byte that is not a space is kept as a
-    // marker (`text/html`, 5000 spaces and `x` is not `text/html`).
+    // cutting before it gives the same type with work bounded by that and one
+    // scan of the spaces after the cut. What is cut off still matters to
+    // kaisniff, which looks at the first byte past its cut that is not white
+    // space: a `;` there is kept as a `;` marker, any other byte as an `x`, and
+    // nothing as no marker (`text/html`, 5000 spaces and `x` is not `text/html`,
+    // and with `;charset=x` it is).
     let cut = limits.max_mime + 1;
-    let rest_is_spaces = t.get(cut..).is_none_or(|r| r.iter().all(|&b| b == b' '));
+    let marker = t
+        .get(cut..)
+        .and_then(|r| r.iter().find(|&&b| b != b' '))
+        .map(|&b| if b == b';' { b';' } else { b'x' });
     let t = &t[..t.len().min(cut)];
     let mut v = Vec::new();
     if t.first() == Some(&b';') {
         v.extend_from_slice(b"text/plain");
     }
     v.extend_from_slice(&encode_c0(t));
-    if !rest_is_spaces {
-        v.push(b'x');
-    }
+    v.extend(marker);
     Mime::parse(&v, &limits).unwrap_or_else(|_| default())
 }
 

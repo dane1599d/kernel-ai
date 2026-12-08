@@ -423,31 +423,41 @@ fn the_authority_and_the_type_are_bounded_before_they_are_copied() {
 }
 
 #[test]
-fn a_type_cut_at_the_mime_cap_is_read_only_when_a_semicolon_ends_the_subtype() {
+fn a_type_cut_at_the_mime_cap_is_read_unless_its_subtype_runs_past_it() {
     let max = kaisniff::Limits::default().max_mime;
-    // Padding then more, no `;`: the whole type does not parse, so it is the
-    // default (it used to be text/html, read from the cut).
+    // Padding then another byte, no `;`: the whole type does not parse, so it
+    // is the default (it used to be text/html, read from the cut).
     let u = format!("data:text/html{}x,B", " ".repeat(5000));
     assert_eq!(ok(&u), (DEF.into(), b"B".to_vec()));
-    // The `;` at the last byte the type reads keeps the type; one byte later it
-    // is not seen, and the type is the default. (`data:` is not in the type.)
-    for (at, kept) in [(max - 1, true), (max, false), (max + 1, false)] {
+    // Padding then a `;` is the standard's type (its parameters are past what
+    // is read), and so is padding alone.
+    let u = format!("data:text/html{};charset=x,B", " ".repeat(5000));
+    assert_eq!(ok(&u), ("text/html".into(), b"B".to_vec()));
+    let u = format!("data:text/html{},B", " ".repeat(5000));
+    assert_eq!(ok(&u), ("text/html".into(), b"B".to_vec()));
+    // A `;` before, at and after the end of the cut (`data:` is not in the
+    // type) keeps the type.
+    for at in [max - 2, max - 1, max, max + 1, max + 100] {
         let mut t = String::from("text/html");
         t.push_str(&" ".repeat(at - t.len()));
         t.push_str(";charset=x");
         let (m, b) = ok(&format!("data:{t},B"));
         assert_eq!(b, b"B");
-        // Spaces inside the type are encoded `%20`? No: a space is kept, and
-        // kaisniff trims it before the `;`.
-        assert_eq!(m == "text/html", kept, "; at byte {at}: {m}");
-        if !kept {
-            assert_eq!(m, DEF);
-        }
+        assert!(m.starts_with("text/html"), "; at byte {at}: {m}");
+    }
+    // Any other byte first past the cut is the default, a control one too.
+    for tail in ["x", "x;a=b", "/", "\u{e9}", "\u{c}"] {
+        let u = format!("data:text/html{}{tail},B", " ".repeat(5000));
+        assert_eq!(ok(&u).0, DEF, "{tail:?}");
     }
     // A long parameter tail after an early `;` keeps the type and the
     // parameters that fit.
     let u = format!("data:text/html;charset=x;y={},B", "a".repeat(9000));
     let m = ok(&u).0;
-    assert!(m.starts_with("text/html;charset=x;y=aaaa"), "{}", &m[..40]);
+    assert!(
+        m.starts_with("text/html;charset=x;y=aaaa"),
+        "{}",
+        &m[..m.len().min(40)]
+    );
     assert!(m.len() <= 4096);
 }
