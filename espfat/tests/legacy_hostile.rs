@@ -50,6 +50,24 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static A: Counting = Counting;
 
+/// A disk whose reads of the listed sectors fail.
+struct FailAt(Mem, Vec<u64>);
+
+impl espfat::Disk for FailAt {
+    fn read(&mut self, lba: u64, out: &mut [u8; SECTOR]) -> Result<(), espfat::IoError> {
+        match self.1.contains(&lba) {
+            true => Err(espfat::IoError),
+            false => self.0.read(lba, out),
+        }
+    }
+    fn write(&mut self, lba: u64, d: &[u8; SECTOR]) -> Result<(), espfat::IoError> {
+        self.0.write(lba, d)
+    }
+    fn flush(&mut self) -> Result<(), espfat::IoError> {
+        self.0.flush()
+    }
+}
+
 const BOTH: [(Kind, u32); 2] = [(Kind::Fat12, 3000), (Kind::Fat16, 9000)];
 
 fn open(d: Mem) -> Result<Volume<Mem>, Error> {
@@ -338,17 +356,30 @@ fn fat12_entries_at_the_edges_of_the_fat() {
     // The second copy of the FAT says the same.
     v.read_through(1).unwrap();
     assert_eq!(v.read_file("f.bin", 1 << 22).unwrap(), body);
-    // A disk that ends inside the FAT: cluster 341's entry begins on the last byte of
-    // the first sector and its second byte is in the second, which is not there.
-    for keep in [1u64, 2, 3] {
-        let mut cut = img.disk.clone();
-        cut.size = 1 + keep;
-        let mut v = Volume::open_read_only(cut, 0, 1030).unwrap();
-        let r = v.read_file("f.bin", 1 << 22);
-        // Entries reach sector `keep` of the FAT only past cluster 340 * keep: the
-        // read fails on the disk, by name, before or at that entry.
-        assert_eq!(r, Err(Error::Io), "keep {keep}");
-    }
+    // A disk that fails the second sector of the FAT, and only that: cluster
+    // 341's entry begins on the last byte of the first sector and its second
+    // byte is in the failing one. The root and the data read; the chain does not.
+    let fat1 = u64::from(img.reserved) + 1;
+    let broken = FailAt(img.disk.clone(), vec![fat1]);
+    let mut v = Volume::open_read_only(broken, 0, 1030).unwrap();
+    assert_eq!(v.read_file("f.bin", 1 << 22), Err(Error::Io));
+    // A file whose chain stays inside the first sector of the FAT still reads.
+    let mut small = Img::new(Kind::Fat12, 1, 1030, 16);
+    small.chain(&[2, 3, 4], &pattern(1500, 1));
+    small
+        .disk
+        .patch(small.root_at(), &entry(*b"S       BIN", 0x20, 2, 1500));
+    let mut v = Volume::open_read_only(FailAt(small.disk, vec![fat1]), 0, 1030).unwrap();
+    assert_eq!(v.read_file("s.bin", 1 << 22).unwrap(), pattern(1500, 1));
+    // The second copy of the FAT is another sector: it reads.
+    let fat1_copy = u64::from(img.reserved + img.fat_sectors) + 1;
+    let mut v = Volume::open_read_only(FailAt(img.disk.clone(), vec![fat1]), 0, 1030).unwrap();
+    v.read_through(1).unwrap();
+    assert_eq!(v.read_file("f.bin", 1 << 22).unwrap(), body);
+    let mut v = Volume::open_read_only(FailAt(img.disk.clone(), vec![fat1_copy]), 0, 1030).unwrap();
+    assert_eq!(v.read_file("f.bin", 1 << 22).unwrap(), body);
+    v.read_through(1).unwrap();
+    assert_eq!(v.read_file("f.bin", 1 << 22), Err(Error::Io));
     // A chain through 341 and 682, where entries straddle sectors, links right.
     let mut img = Img::new(Kind::Fat12, 1, 2400, 16);
     let body = pattern(700 * 512, 6);
@@ -420,16 +451,73 @@ fn random_damage_never_panics_or_hangs() {
 
 #[test]
 fn the_largest_root_is_scanned_in_bounded_memory() {
-    // 65535 entries: 4096 sectors. Looking up a name that is not there reads
-    // every one, keeping one sector and the entry in hand.
+    // 65535 entries: 4096 sectors, every slot a deleted entry, so the scan
+    // goes through all of them: a name that is not there reads every sector,
+    // keeping one in hand.
     let mut img = Img::new(Kind::Fat16, 1, 20_000, 65_535);
     img.fill(&[file("A.TXT", None, b"x")]);
+    let first = img.root_at() / SECTOR as u64;
+    for n in 0..4096 {
+        img.disk.set(first + n, [0xE5; SECTOR]);
+    }
     let mut v = open(img.disk).unwrap();
     let (calls0, live0) = (CALLS.get(), LIVE.get());
     PEAK.set(live0);
     assert_eq!(v.read_file("nothere.txt", 10), Err(Error::NotFound));
     let (calls, peak) = (CALLS.get() - calls0, PEAK.get() - live0);
     assert!(peak < 32 * 1024, "peak {peak}");
-    // One buffer for each sector read: linear in the root, no more.
+    // One buffer for each sector read: linear in the root, no more, and no
+    // fewer (a scan that stopped early would not be this one).
+    assert!(calls >= 4096, "{calls} allocations: the scan stopped early");
     assert!(calls <= 2 * 4096 + 64, "{calls} allocations");
+}
+
+#[test]
+fn an_exfat_boot_sector_is_refused_by_name() {
+    // exFAT: "EXFAT   " where the BPB's OEM name and then 53 zero bytes (the
+    // BIOS parameter block's place) are; its sector size is a power of two at
+    // byte 108, not the 16 bits at byte 11.
+    let mut b = [0u8; SECTOR];
+    b[..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+    b[3..11].copy_from_slice(b"EXFAT   ");
+    b[108] = 9; // 512-byte sectors
+    b[109] = 3; // 8 sectors per cluster
+    b[510] = 0x55;
+    b[511] = 0xAA;
+    let mut d = Mem {
+        size: 4096,
+        ..Mem::default()
+    };
+    d.set(0, b);
+    for r in [open(d.clone()), Volume::open(d, 0, 4096)] {
+        assert!(matches!(r, Err(Error::NotFat32(_))), "{:?}", r.map(|_| ()));
+    }
+}
+
+#[test]
+fn dot_and_dot_dot_are_skipped_and_the_root_as_dot_dot_is_zero() {
+    // The subdirectory holds real "." and ".." entries, and its ".." is cluster
+    // 0 (the root of FAT12 and FAT16 has no cluster): looking through it works,
+    // and neither is a name to find.
+    for (kind, sectors) in BOTH {
+        let d = build(
+            kind,
+            1,
+            sectors,
+            64,
+            &[dir(
+                "SUB",
+                Some("A Sub"),
+                vec![file("IN.TXT", Some("in.txt"), b"in")],
+            )],
+        );
+        let mut v = open(d).unwrap();
+        assert_eq!(v.read_file("a sub/in.txt", 10).unwrap(), b"in", "{kind:?}");
+        assert_eq!(v.read_file("sub/in.txt", 10).unwrap(), b"in");
+        assert_eq!(v.read_file("sub/..", 10), Err(Error::BadPath));
+        assert_eq!(v.read_file("sub/.", 10), Err(Error::BadPath));
+        // The entries are there on the disk, and are not found as names.
+        assert_eq!(v.read_file("sub/. ", 10), Err(Error::NotFound));
+        assert_eq!(v.read_file("sub/...", 10), Err(Error::NotFound));
+    }
 }

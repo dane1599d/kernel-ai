@@ -62,6 +62,10 @@ pub fn dir<'a>(short: &'a str, long: Option<&'a str>, kids: Vec<Node<'a>>) -> No
 
 fn name11(name: &str) -> [u8; 11] {
     let mut out = [b' '; 11];
+    if name == "." || name == ".." {
+        out[..name.len()].copy_from_slice(name.as_bytes());
+        return out;
+    }
     let (base, ext) = name.split_once('.').unwrap_or((name, ""));
     out[..base.len()].copy_from_slice(base.as_bytes());
     out[8..8 + ext.len()].copy_from_slice(ext.as_bytes());

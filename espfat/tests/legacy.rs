@@ -6,6 +6,7 @@ mod legacy_img;
 use espfat::{Disk, Error, FatKind, Geometry, SECTOR, Volume};
 use legacy_img::*;
 
+const BOTH: [(Kind, u32); 2] = [(Kind::Fat12, 3000), (Kind::Fat16, 9000)];
 const HELLO: &[u8] = b"hello, small volume\n";
 
 fn open(d: Mem) -> Volume<Mem> {
@@ -140,15 +141,76 @@ fn clusters_of_many_sectors_and_a_second_fat() {
 #[test]
 fn a_root_that_is_not_a_whole_number_of_sectors() {
     // 20 entries: two sectors of the root hold them; slots past the 20th are
-    // not entries even if they look like one.
+    // not entries even if they look like one. Slots 1 to 18 are deleted ones
+    // (so a scan that stops early never reaches slot 19), slot 19, the last
+    // entry, is live, and slot 20 is a ghost that must not be read.
     let mut img = Img::new(Kind::Fat12, 1, 2000, 20);
-    img.fill(&[file("ONE.TXT", None, b"1")]);
-    let slot21 = img.root_at() + 20 * 32;
+    img.fill(&[file("ONE.TXT", None, b"1"), file("LAST.TXT", None, b"last")]);
+    let base = img.root_at();
+    let at = |slot: u64| base + slot * 32;
+    let mut last = [0u8; 32];
+    let live = img.disk.get(at(1) / 512);
+    let off = (at(1) % 512) as usize;
+    last.copy_from_slice(&live[off..off + 32]);
+    for slot in 1..19 {
+        img.disk.patch(at(slot), &[0xE5; 32]);
+    }
+    img.disk.patch(at(19), &last);
     let ghost = entry(*b"GHOST   TXT", 0x20, 0, 0);
-    img.disk.patch(slot21, &ghost);
+    img.disk.patch(at(20), &ghost);
     let mut v = open(img.disk);
     assert_eq!(read(&mut v, "one.txt").unwrap(), b"1");
+    assert_eq!(read(&mut v, "last.txt").unwrap(), b"last");
     assert_eq!(read(&mut v, "ghost.txt"), Err(Error::NotFound));
+}
+
+#[test]
+fn the_high_cluster_bytes_are_fat32s_alone() {
+    // On FAT12 and FAT16 bytes 20 and 21 of an entry are an extended-attribute
+    // handle, never part of the first cluster: a file, an empty file and a
+    // subdirectory with them set read as if they were not.
+    let data = pattern(1500, 2);
+    for (kind, sectors) in BOTH {
+        let mut img = Img::new(kind, 1, sectors, 64);
+        img.fill(&[
+            file("A.BIN", None, &data),
+            file("EMPTY.BIN", None, b""),
+            dir("SUB", None, vec![file("IN.BIN", None, b"inner")]),
+        ]);
+        let root = img.root_at();
+        let sub_first = {
+            let e = img.disk.get(root / 512);
+            u32::from(u16::from_le_bytes([e[2 * 32 + 26], e[2 * 32 + 27]]))
+        };
+        for slot in 0..3u64 {
+            img.disk.patch(root + slot * 32 + 20, &[0xEF, 0xBE]);
+        }
+        // The file inside the subdirectory: its third entry (after . and ..).
+        let inner = img.cluster_at(sub_first) + 2 * 32 + 20;
+        img.disk.patch(inner, &[0xAD, 0xDE]);
+        let mut v = open(img.disk);
+        assert_eq!(read(&mut v, "a.bin").unwrap(), data, "{kind:?}");
+        assert_eq!(read(&mut v, "empty.bin").unwrap(), b"", "{kind:?}");
+        assert_eq!(read(&mut v, "sub/in.bin").unwrap(), b"inner", "{kind:?}");
+    }
+    // FAT32 still takes them as the high half.
+    let d = image(&[Fat32Node::File("A.TXT", b"abc".to_vec())]);
+    let mut d = d;
+    d.patch(cluster_of_root_entry(), &[1, 0]);
+    let room = d.size;
+    let mut v = Volume::open_read_only(d, 0, room).unwrap();
+    assert!(matches!(v.read_file("a.txt", 10), Err(Error::Corrupt(_))));
+}
+
+/// The byte offset of bytes 20 and 21 of the first root entry of `image`'s
+/// FAT32 volume (its root is cluster 2, one sector per cluster).
+fn cluster_of_root_entry() -> u64 {
+    let data = 32 + 2 * espfat_fat_sectors();
+    (u64::from(data) * 512) + 20
+}
+
+fn espfat_fat_sectors() -> u32 {
+    (70_000u32 - 32).div_ceil(129)
 }
 
 #[test]

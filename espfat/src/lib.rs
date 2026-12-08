@@ -110,8 +110,10 @@ pub enum Error {
     TooLarge,
     /// Too few clusters are free in every FAT copy for the new contents.
     NoSpace,
-    /// A write, or the whole-volume check, on a volume that is FAT12 or FAT16
-    /// or was opened read-only.
+    /// A write ([`Volume::replace`], [`Volume::reclaim`]) on a volume that is
+    /// FAT12 or FAT16 or was opened read-only, or the whole-volume check
+    /// ([`Volume::check`]) on a FAT12 or FAT16 volume (its walk reads 32-bit
+    /// FATs only; a FAT32 volume opened read-only can be checked).
     ReadOnly,
 }
 

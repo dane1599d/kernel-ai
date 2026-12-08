@@ -121,10 +121,14 @@ fn short_matches(e: &[u8], name: &str) -> bool {
 }
 
 impl Found {
-    fn at(e: &[u8], lba: u64, at: usize) -> Self {
+    /// The entry at `e`. Bytes 20 and 21 are the high 16 bits of the first
+    /// cluster on FAT32 only; on FAT12 and FAT16 they are an extended-attribute
+    /// handle (as Linux and Windows read them), so `fat32` off leaves them out.
+    fn at(e: &[u8], lba: u64, at: usize, fat32: bool) -> Self {
+        let high = if fat32 { u32::from(u16_at(e, 20)) } else { 0 };
         Self {
             attr: e[11],
-            first: (u32::from(u16_at(e, 20)) << 16) | u32::from(u16_at(e, 26)),
+            first: (high << 16) | u32::from(u16_at(e, 26)),
             size: u32_at(e, 28),
             lba,
             at,
@@ -185,7 +189,11 @@ impl<D: Disk> Volume<D> {
                         (_, attr) if attr & ATTR_VOLUME != 0 => long.active = false,
                         _ if Found::is_dot(e) => long.active = false,
                         _ => {
-                            let got = each(e, long.name(e), Found::at(e, lba, at));
+                            let got = each(
+                                e,
+                                long.name(e),
+                                Found::at(e, lba, at, g.kind == FatKind::Fat32),
+                            );
                             long.active = false;
                             if got.is_some() {
                                 return Ok(got);
