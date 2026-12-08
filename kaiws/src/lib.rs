@@ -8,9 +8,11 @@
 //!   octets of the key and the subprotocols to offer) and checks the 101
 //!   reply: exactly one `Upgrade` header with the value `websocket`, the
 //!   `Connection` token, the accept value and a subprotocol that was offered.
-//!   No extension is asked for, so any `Sec-WebSocket-Extensions` in the reply
-//!   is refused (permessage-deflate by name). Extensions, and with them the
-//!   reserved bits, come later: any reserved bit is a protocol error now.
+//!   No extension is asked for unless the caller offers permessage-deflate
+//!   ([`ClientHandshake::with_deflate`], RFC 7692, module [`deflate`]); any
+//!   other `Sec-WebSocket-Extensions` in the reply, or one that was not offered,
+//!   is refused. Without it any reserved bit is a protocol error; with it RSV1
+//!   marks a compressed text or binary message, and on any other frame it is one.
 //! * [`Session`] reads frames and sends them, for either [`Role`]: all three
 //!   length forms (in their shortest form only), masking with caller-supplied
 //!   keys, messages put back together from fragments with control frames
@@ -23,7 +25,7 @@
 //! Work is linear in the input: each octet is read once, and the UTF-8 check
 //! looks again at no more than 3 octets of a split character.
 //!
-//! Not here: sockets, TLS, permessage-deflate and the wiring into a network
+//! Not here: sockets, TLS and the wiring into a network
 //! stack. The caller limits ping floods and the time a close may take. A
 //! [`Failure`] after our own close frame was sent no longer has a code to
 //! answer with: it only means "drop the connection".
@@ -34,6 +36,7 @@
 extern crate alloc;
 
 pub mod base64;
+pub mod deflate;
 pub mod frame;
 mod handshake;
 mod session;

@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::base64;
+use crate::deflate::{self, Offer, Params};
 use crate::sha1::Sha1;
 
 /// The GUID that RFC 6455 section 1.3 appends to the key.
@@ -38,9 +39,14 @@ pub enum HandshakeError {
     BadPath,
     /// A subprotocol that is not an HTTP token.
     BadProtocol,
-    /// The server picked permessage-deflate, which is not supported (and not
-    /// offered).
+    /// The server picked permessage-deflate, which was not offered.
     ExtensionRefused,
+    /// The permessage-deflate offer has a window of bits outside 8..=15.
+    BadOffer,
+    /// The server's permessage-deflate answer is malformed, repeats or adds a
+    /// parameter, has a window outside 8..=15 or above the one offered, or
+    /// has `client_max_window_bits` (not offered, and not honoured).
+    BadDeflateParams,
     /// No end of head within [`MAX_HEAD`] octets.
     TooLarge,
     /// More than [`MAX_HEADERS`] header lines.
@@ -65,7 +71,7 @@ pub enum HandshakeError {
     DuplicateProtocol,
     /// A subprotocol that was not offered (or a list of them).
     ProtocolNotOffered,
-    /// An extension in the reply: none is ever asked for.
+    /// An extension in the reply that was not offered.
     ExtensionNotOffered,
 }
 
@@ -76,6 +82,9 @@ pub struct Accepted {
     pub consumed: usize,
     /// The subprotocol chosen from those offered, if any.
     pub subprotocol: Option<String>,
+    /// What the server agreed to of permessage-deflate: `None` if it was not
+    /// offered or the server declined it.
+    pub deflate: Option<Params>,
 }
 
 /// A client handshake in progress: the request is built, the reply awaits.
@@ -83,6 +92,7 @@ pub struct Accepted {
 pub struct ClientHandshake {
     accept: [u8; 28],
     protocols: Vec<String>,
+    offer: Option<Offer>,
     /// How far the head scan has got: octets before it hold no end of head.
     scanned: usize,
 }
@@ -135,13 +145,38 @@ fn next_line<'a>(rest: &mut &'a [u8]) -> &'a [u8] {
 impl ClientHandshake {
     /// The request for `path` on `host`, with `nonce` as the key (16 octets,
     /// from the caller's random source) and the `protocols` to offer (distinct
-    /// tokens). No extension is asked for: they come later. Returns the
-    /// handshake and the request octets.
+    /// tokens). No extension is asked for. Returns the handshake and the
+    /// request octets.
     pub fn new(
         host: &str,
         path: &str,
         nonce: [u8; 16],
         protocols: &[&str],
+    ) -> Result<(ClientHandshake, Vec<u8>), HandshakeError> {
+        Self::build(host, path, nonce, protocols, None)
+    }
+
+    /// [`new`](Self::new) offering permessage-deflate (RFC 7692) as `offer`
+    /// says.
+    pub fn with_deflate(
+        host: &str,
+        path: &str,
+        nonce: [u8; 16],
+        protocols: &[&str],
+        offer: Offer,
+    ) -> Result<(ClientHandshake, Vec<u8>), HandshakeError> {
+        if !offer.is_valid() {
+            return Err(HandshakeError::BadOffer);
+        }
+        Self::build(host, path, nonce, protocols, Some(offer))
+    }
+
+    fn build(
+        host: &str,
+        path: &str,
+        nonce: [u8; 16],
+        protocols: &[&str],
+        offer: Option<Offer>,
     ) -> Result<(ClientHandshake, Vec<u8>), HandshakeError> {
         let vis = |b: u8| (0x21..0x7f).contains(&b);
         if host.is_empty() || !host.bytes().all(|b| vis(b) && !b"/\\?#@".contains(&b)) {
@@ -179,10 +214,16 @@ impl ClientHandshake {
             }
             put(b"\r\n");
         }
+        if let Some(o) = &offer {
+            put(b"Sec-WebSocket-Extensions: ");
+            put(&o.header());
+            put(b"\r\n");
+        }
         put(b"\r\n");
         let h = ClientHandshake {
             accept: accept_key(&key),
             protocols: protocols.iter().map(|&p| p.into()).collect(),
+            offer,
             scanned: 0,
         };
         Ok((h, r))
@@ -232,7 +273,8 @@ impl ClientHandshake {
         if code != 101 {
             return Err(HandshakeError::Status(code));
         }
-        let (mut upgrade, mut connection, mut deflate, mut any_ext) = (false, false, false, false);
+        let (mut upgrade, mut connection) = (false, false);
+        let mut ext: Option<Vec<u8>> = None;
         let (mut accept, mut proto): (Option<&[u8]>, Option<&[u8]>) = (None, None);
         let mut count = 0;
         while !rest.is_empty() {
@@ -275,11 +317,12 @@ impl ClientHandshake {
                     return Err(HandshakeError::DuplicateProtocol);
                 }
             } else if is("sec-websocket-extensions") {
-                any_ext = true;
-                deflate |= value.split(|&b| b == b',').any(|e| {
-                    let n = e.iter().position(|&b| b == b';').unwrap_or(e.len());
-                    trim(&e[..n]).eq_ignore_ascii_case(b"permessage-deflate")
-                });
+                // All such headers are one list.
+                let e = ext.get_or_insert_with(Vec::new);
+                if !e.is_empty() {
+                    e.push(b',');
+                }
+                e.extend_from_slice(value);
             }
         }
         if !upgrade {
@@ -303,15 +346,28 @@ impl ClientHandshake {
                     .clone(),
             ),
         };
-        if deflate {
-            return Err(HandshakeError::ExtensionRefused);
-        }
-        if any_ext {
-            return Err(HandshakeError::ExtensionNotOffered);
-        }
+        let deflate = match (ext, &self.offer) {
+            (None, _) => None,
+            (Some(e), None) => {
+                let named = e.split(|&b| b == b',').any(|x| {
+                    let n = x.iter().position(|&b| b == b';').unwrap_or(x.len());
+                    trim(&x[..n]).eq_ignore_ascii_case(deflate::NAME)
+                });
+                return Err(if named {
+                    HandshakeError::ExtensionRefused
+                } else {
+                    HandshakeError::ExtensionNotOffered
+                });
+            }
+            (Some(e), Some(offer)) => Some(offer.accept(&e).map_err(|err| match err {
+                deflate::ParamError::Extensions => HandshakeError::ExtensionNotOffered,
+                _ => HandshakeError::BadDeflateParams,
+            })?),
+        };
         Ok(Some(Accepted {
             consumed,
             subprotocol,
+            deflate,
         }))
     }
 }
