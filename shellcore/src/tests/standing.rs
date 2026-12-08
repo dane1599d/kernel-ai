@@ -489,3 +489,27 @@ fn the_log_keeps_the_change_an_undo_or_rules_remove_took_away() {
     assert!(log.contains(&removed), "{log}");
     assert!(!log.contains("Removed standing instruction S1"), "{log}");
 }
+
+/// An answer line names its rule node, which may be any: one for a card no
+/// longer waiting never revokes the node a kept instruction holds.
+#[test]
+fn a_stale_answer_never_revokes_a_kept_instructions_node() {
+    let host = super::FakeHost::new();
+    host.triggers_on.set(true);
+    let mut shell = super::shell(&host);
+    shell.eval(&alloc::format!("rules_add {NOTES}"));
+    let once = host.mint(1, &alloc::format!("rules_add(\"{NOTES}\")"));
+    assert!(
+        shell
+            .eval(&alloc::format!("answer 1 allow once={once} rule=9"))
+            .ok
+    );
+    let stale = shell.eval("answer 4 always-kind once=1 rule=9");
+    assert!(!stale.ok, "{stale:?}");
+    assert!(
+        host.revoked.borrow().is_empty(),
+        "{:?}",
+        host.revoked.borrow()
+    );
+    assert_eq!(shell.standing.rules()[0].grant, Some(9));
+}

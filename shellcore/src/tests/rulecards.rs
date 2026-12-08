@@ -323,3 +323,25 @@ fn an_always_for_a_question_not_waiting_revokes_its_node() {
     assert!(answered.text.contains("nothing to confirm"), "{answered:?}");
     assert_eq!(*host.revoked.borrow(), [6]);
 }
+
+/// An answer line names its rule node, which may be any: one for a question no
+/// longer waiting never revokes the node a kept "Always allow" rule holds.
+#[test]
+fn a_stale_answer_never_revokes_a_kept_rules_node() {
+    let (host, mut shell) = with_calls(vec![call(STOP_BUILD3)]);
+    host.procs.borrow_mut().push(String::from("build-3"));
+    shell.eval("stop build-3");
+    let once = host.mint(1, "process_stop(\"build-3\")");
+    let added = shell.eval(&format!("answer 1 always-kind once={once} rule=9"));
+    assert!(added.text.starts_with("Rule #1 added"), "{added:?}");
+    let stale = shell.eval("answer 4 always-kind once=1 rule=9");
+    assert!(stale.text.contains("nothing to confirm"), "{stale:?}");
+    assert!(
+        host.revoked.borrow().is_empty(),
+        "{:?}",
+        host.revoked.borrow()
+    );
+    // The rule still holds it: its removal is what revokes it.
+    assert!(shell.eval("rules_remove 1").ok);
+    assert_eq!(*host.revoked.borrow(), [9]);
+}
