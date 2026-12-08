@@ -1,7 +1,9 @@
 //! The reference gate. `KAIAUDIO_CLIPS` names a directory the CI workflow made
 //! (`.github/workflows/kaiaudio-gate.yml`, with `ci/make_clips.py` and the
-//! reference encoders and decoder): for each `NAME.flac`, `NAME.pcm` is the
-//! source the encoder was given, and the decode must equal it bit for bit; for
+//! reference encoders and decoder): for each `NAME.flac` and each `NAME.wav`,
+//! `NAME.pcm` is the source the encoder was given (the WAV is the file the
+//! clip maker wrote with Python's `wave` module or by hand), and the decode
+//! must equal it bit for bit; for
 //! each `NAME.ogg`, `NAME.ref` is what `oggdec` (libvorbis) made of it, as
 //! little-endian i16, and ours must have the same length and stay within the
 //! bound below; and bit flips in the Ogg's pages, with their CRCs made again

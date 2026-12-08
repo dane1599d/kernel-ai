@@ -13,7 +13,7 @@
 //! block-aligning pad AIFF 1.3 allows) are ignored. A `COMM` of 0 frames needs
 //! no `SSND`. The sample rate is rounded to the nearest whole Hz (22254.5454 is
 //! 22255) and must then be 1 or more and within [`Limits::max_rate`]: zero,
-//! negative, infinite, NaN, below 1 Hz and huge values are each refused by
+//! negative, infinite, NaN, under half a Hz and huge values are each refused by
 //! name, and the 80-bit value is converted by integer shifts so none of them
 //! can overflow. Text chunks are UTF-8, else Mac Roman.
 
@@ -50,12 +50,14 @@ fn extended(b: &[u8], limits: &Limits) -> Result<u32, Error> {
         mant << shift
     } else {
         let right = -shift;
-        if right >= 64 {
+        if right > 64 {
             return Err(bad("the sample rate is below 1 Hz"));
         }
-        // To nearest: the bit just below the point adds one (right is 1..=63,
-        // and mant >> right is under 2^63, so nothing overflows).
-        (mant >> right) + ((mant >> (right - 1)) & 1)
+        // To nearest: the bit just below the point adds one (right is 1..=64;
+        // at 64 the whole part is 0, and mant >> right is under 2^63, so
+        // nothing overflows). Half a Hz is 1 Hz, as it is when unnormalised.
+        let whole = if right == 64 { 0 } else { mant >> right };
+        whole + ((mant >> (right - 1)) & 1)
     };
     if value == 0 {
         return Err(bad("the sample rate is below 1 Hz"));

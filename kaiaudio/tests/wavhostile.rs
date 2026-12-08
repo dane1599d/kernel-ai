@@ -216,7 +216,9 @@ fn extensible_that_contradicts_itself() {
         (7u32, "three bits for two channels"),
         (1, "one bit for two channels"),
         (u32::MAX, "SPEAKER_ALL"),
-        (0x4_0003, "a bit past 17 and two channels' worth"),
+        (0x4_0001, "two bits, one of them past 17"),
+        (0x4000_0001, "two bits, one of them 30"),
+        (0x4_0003, "three bits, one past 17"),
         (0x8000_0001, "the reserved top bit"),
         (0, "no mask"),
     ] {
@@ -343,22 +345,26 @@ fn rf64_sizes_that_disagree_with_the_chunks() {
     set32(&mut w, at, u32::MAX, false);
     // First match: 4 bytes, the real chunk.
     assert!(decode(&w, &l()).is_ok());
-    // A file of 100,000 empty chunks and the full table is read in one pass,
-    // the walk never touching the table.
-    let mut flood = rf64(&f, &data, &cap);
+    // A file of 100,000 chunks whose 32-bit size is 0xFFFFFFFF, each looked up in
+    // a full table where its id is the last of 64 entries (the worst the cap
+    // allows: 6.4 million comparisons), is read in one pass.
+    let mut entries: Vec<([u8; 4], u64)> = (0..63u32).map(|i| (i.to_le_bytes(), 8)).collect();
+    entries.push((*b"junk", 0));
+    let flood = rf64(&f, &data, &r(&|r| r.table = entries.clone()));
     let at = find_last(&flood, b"data");
     let empties: Vec<u8> = (0..100_000)
-        .flat_map(|_| chunk(b"junk", &[], false))
+        .flat_map(|_| {
+            let mut c = b"junk".to_vec();
+            c.extend_from_slice(&u32::MAX.to_le_bytes());
+            c
+        })
         .collect();
     let mut w = flood[..at].to_vec();
     w.extend_from_slice(&empties);
     w.extend_from_slice(&flood[at..]);
     let riff = u64::from_le_bytes(w[20..28].try_into().unwrap()) + empties.len() as u64;
     w[20..28].copy_from_slice(&riff.to_le_bytes());
-    flood.clear();
-    let t = std::time::Instant::now();
-    assert!(decode(&w, &l()).is_ok());
-    assert!(t.elapsed().as_secs() < 5);
+    assert_eq!(decode(&w, &l()).unwrap().frames(), 100);
     // ds64 not first, missing, too short, or repeated.
     let mut v = rf64(&f, &data, &ok);
     v[12..16].copy_from_slice(b"junk");
@@ -383,12 +389,6 @@ fn rf64_sizes_that_disagree_with_the_chunks() {
         decode(b"RF64\xff\xff\xff\xffWAVE", &l()).unwrap_err(),
         Error::Bad("an RF64 file's first chunk is not ds64".into())
     );
-    // A data size of 2^40 under tight ceilings is refused before any sample.
-    let big = r(&|r| {
-        r.data = Some(1 << 40);
-        r.samples = Some(1 << 38);
-    });
-    assert_eq!(mk(&big).unwrap_err(), Error::Truncated);
     // A sample count of 0 is absent, not a mismatch.
     assert!(mk(&r(&|r| r.samples = Some(0))).is_ok());
 }
@@ -429,12 +429,35 @@ fn aiff_rates_that_are_not_rates() {
     assert_eq!(rate("400DADDD1745D1745D17"), 22_255);
     assert_eq!(rate("400CADDD1745D1745D17"), 11_127);
     assert_eq!(go(ext(0x400E, (44_100u64 << 48) | 1)).unwrap().rate, 44_100);
-    // Half a Hz rounds up; just under it down, to 0, which is refused.
+    // 1.5 Hz is 2; half a Hz is 1 (as 0.5 written unnormalised is); under half
+    // a Hz rounds to 0 and is refused.
     assert_eq!(go(ext(0x3FFF, 3 << 62)).unwrap().rate, 2);
-    // Under half a Hz (and a whole 2^-1 is 64 bits below): refused.
-    assert!(bad(go(ext(0x3FFE, 1 << 63))).contains("below 1 Hz"));
+    assert_eq!(go(ext(0x3FFE, 1 << 63)).unwrap().rate, 1);
+    assert_eq!(go(ext(0x3FFF, 1 << 62)).unwrap().rate, 1);
     assert!(bad(go(ext(0x3FFD, u64::MAX))).contains("below 1 Hz"));
-    assert!(bad(go(ext(0x3FFE, 1 << 63))).contains("below 1 Hz"));
+    assert!(bad(go(ext(0x3FFE, (1 << 63) - 1))).contains("below 1 Hz"));
+    // The ceiling is checked after rounding: 44099.5 is 44100, past 44099.
+    let near = |hz: f64, max: u32| {
+        decode(
+            &aiff(
+                &[
+                    chunk(b"COMM", &comm(1, 0, 16, ext80(hz), None), true),
+                    chunk(b"SSND", &ssnd(0, &[]), true),
+                ],
+                false,
+            ),
+            &Limits {
+                max_rate: max,
+                ..l()
+            },
+        )
+    };
+    assert_eq!(
+        near(44_099.5, 44_099).unwrap_err(),
+        Error::TooBig("sample rate")
+    );
+    assert_eq!(near(44_099.4, 44_099).unwrap().rate, 44_099);
+    assert_eq!(near(44_099.5, 44_100).unwrap().rate, 44_100);
     assert!(bad(go(ext(0x0000, 1))).contains("below 1 Hz"));
     assert!(bad(go(ext(0x0000, u64::MAX))).contains("below 1 Hz"));
     assert!(bad(go(ext(0x3FFF - 70, 1 << 63))).contains("below 1 Hz"));

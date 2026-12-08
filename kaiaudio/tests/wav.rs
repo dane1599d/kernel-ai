@@ -370,6 +370,13 @@ fn text_is_utf8_else_latin1_and_unknown_ids_are_filtered() {
         (a.tag("TITLE"), a.tag("ARTIST")),
         (None, Some("\u{e9}\u{e9}\u{e9}\u{e9}"))
     );
+    // `keep_tag` drops a long tag first; the software line (the vendor) skips it,
+    // so it sees `text()`'s own cap on the expanded string: eight bytes of 0xE9
+    // are 16 as UTF-8 (kept), nine are 18 (dropped).
+    let a = go(&[(b"ISFT", &[0xE9; 8])], &tight);
+    assert_eq!(a.vendor.as_deref(), Some("\u{e9}".repeat(8).as_str()));
+    let a = go(&[(b"ISFT", &[0xE9; 9])], &tight);
+    assert_eq!(a.vendor, None);
     // Another id is its own key only if it is printable ASCII without `=`.
     let a = go(
         &[
