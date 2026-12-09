@@ -8,26 +8,26 @@
 
 use super::look::{Look, PAGE_LOOK};
 use super::{Ns, Reader};
-use crate::names::{CLOSES_P, TABLE_PARTS, TABLE_SCOPE, has, heading};
+use crate::doctype::Mode;
+use crate::names::{CLOSES_P, IMPLIED, SCOPE, TABLE_PARTS, TABLE_SCOPE, has, heading};
 
-/// What the document's doctype says of quirks mode.
+/// Whether the document is in quirks mode, where a table takes the body's
+/// colour and a medium font, and does not close an open `p`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Quirks {
-    /// `<!DOCTYPE html>`: tables inherit as anything else.
+    /// No quirks, or limited quirks: tables inherit as anything else.
     No,
-    /// No doctype before the first tag or text: quirks mode.
+    /// No doctype before the first tag or text, or one the standard maps
+    /// to quirks mode.
     Yes,
-    /// Another doctype, whose mode is not read here.
-    Unknown,
 }
 
 impl Quirks {
     /// The mode a tokenizer's leading doctype sets.
-    pub(super) fn of(doctype: Option<bool>) -> Quirks {
+    pub(super) fn of(doctype: Option<Mode>) -> Quirks {
         match doctype {
-            None => Quirks::Yes,
-            Some(true) => Quirks::No,
-            Some(false) => Quirks::Unknown,
+            None | Some(Mode::Quirks) => Quirks::Yes,
+            Some(Mode::NoQuirks | Mode::LimitedQuirks) => Quirks::No,
         }
     }
 }
@@ -75,12 +75,33 @@ impl Reader<'_> {
         }
     }
 
+    /// Pops the implied elements on top of the stack ([`IMPLIED`]) but those
+    /// in `except`, as "generate implied end tags" does.
+    pub(super) fn generate_implied(&mut self, except: &[&str]) {
+        while self.stack.last().is_some_and(|o| {
+            o.ns == Ns::Html && has(IMPLIED, &o.name) && !except.contains(&&*o.name)
+        }) {
+            self.pop();
+        }
+    }
+
     /// What a start tag named `name` closes first: an open `p`, a heading,
-    /// a list item, a caption, cells, rows, an option, or an earlier `a`.
-    /// The parse errors among them are flagged.
+    /// a list item, a caption, cells, rows, ruby parts, an option, or an
+    /// earlier `a`. The parse errors among them are flagged, but none
+    /// inside a template, whose content is no page's.
     pub(super) fn implied_closes(&mut self, name: &str) {
+        let template = self.in_template();
+        let flagged = self.page.unverified;
+        self.implied(name);
+        if template {
+            self.page.unverified = flagged;
+        }
+    }
+
+    fn implied(&mut self, name: &str) {
         self.table_shapes(name);
-        if has(CLOSES_P, name) {
+        // A table closes an open `p`, but in quirks mode.
+        if has(CLOSES_P, name) || (name == "table" && self.quirks == Quirks::No) {
             self.close_p();
         }
         if heading(name).is_some()
@@ -100,7 +121,7 @@ impl Reader<'_> {
                 self.close_in_table_scope(&["td", "th"]);
                 self.table_context(&["tr", "tbody", "thead", "tfoot", "table"]);
                 // A cell outside a row: a browser makes the row, a parse
-                // error.
+                // error (in a template, see above).
                 self.page.unverified |= !self.top_is(&["tr"]);
             }
             "tr" => {
@@ -109,6 +130,8 @@ impl Reader<'_> {
                 self.close_in_table_scope(&["tr"]);
                 self.table_context(&["tbody", "thead", "tfoot", "table"]);
             }
+            // In a column group, a column is its own.
+            "col" if self.top_is(&["colgroup"]) => {}
             "tbody" | "thead" | "tfoot" | "caption" | "colgroup" | "col" => {
                 self.close_caption();
                 self.close_in_table_scope(&["td", "th"]);
@@ -127,6 +150,24 @@ impl Reader<'_> {
                 {
                     self.pop();
                 }
+            }
+            // Ruby parts close the implied elements in a ruby, `rp` and `rt`
+            // but an `rtc`; then the current one must be the ruby (or rtc).
+            "rb" | "rtc" | "rp" | "rt" => {
+                let keep: &[&str] = if matches!(name, "rp" | "rt") {
+                    &["rtc"]
+                } else {
+                    &[]
+                };
+                if self.in_scope(&["ruby"], SCOPE).is_some() {
+                    self.generate_implied(keep);
+                }
+                let parent: &[&str] = if keep.is_empty() {
+                    &["ruby"]
+                } else {
+                    &["ruby", "rtc"]
+                };
+                self.page.unverified |= !self.top_is(parent);
             }
             "a" => self.close_open_a(),
             _ => {}
@@ -177,16 +218,14 @@ impl Reader<'_> {
     }
 
     /// The look a `table` opens under in quirks mode, where a browser gives
-    /// it the body's colour and a medium font, and whether it differs from
-    /// `parent`, the look it would inherit otherwise.
-    pub(super) fn quirks_table(&self, parent: Look) -> (Look, bool) {
-        let quirk = Look {
+    /// it the body's colour and a medium font, from `parent`, the look it
+    /// would inherit otherwise.
+    pub(super) fn quirks_table(&self, parent: Look) -> Look {
+        Look {
             fg: self.root.fg,
             font_px: PAGE_LOOK.font_px,
             ..parent
-        };
-        let differs = quirk.fg != parent.fg || quirk.font_px != parent.font_px;
-        (quirk, differs)
+        }
     }
 
     /// Table shapes a browser builds otherwise than this keeps them open,
@@ -198,10 +237,14 @@ impl Reader<'_> {
         let top = self.stack.last().filter(|o| o.ns == Ns::Html);
         let on_part = top.is_some_and(|o| PARTS.contains(&&*o.name));
         let in_colgroup = top.is_some_and(|o| o.name == "colgroup");
+        // In a column group, what the table reads as its own closes it.
+        const COLGROUP_OK: &[&str] = &[
+            "caption", "col", "colgroup", "script", "style", "tbody", "td", "template", "tfoot",
+            "th", "thead", "tr",
+        ];
         let flagged = match name {
             "form" => on_part,
-            "table" => on_part || self.in_button_scope("p").is_some(),
-            "tr" | "td" | "th" => self.in_scope(&["caption"], TABLE_SCOPE).is_some(),
+            "table" => on_part,
             "caption" => {
                 self.charge(self.stack.len() as u64);
                 let table = self
@@ -219,7 +262,7 @@ impl Reader<'_> {
             }
             _ => false,
         };
-        if flagged || (in_colgroup && name != "col") {
+        if flagged || (in_colgroup && !COLGROUP_OK.contains(&name)) {
             self.page.unverified = true;
         }
     }

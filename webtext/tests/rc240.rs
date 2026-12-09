@@ -174,14 +174,19 @@ fn table_shapes_kept_open_otherwise_are_flagged() {
     for html in [
         "<table><tr><form><td>x</td></form></tr></table>",
         "<table><colgroup><span>x</span></colgroup></table>",
-        "<table><caption>c<tr><td>x</td></tr></table>",
         "<table><tr><table><tr><td>x</td></tr></table></tr></table>",
-        "<p><table><tr><td>x</td></tr></table>",
         "<table style='background:#000'><caption>x</caption></table>",
     ] {
         assert!(unverified(html), "{html}");
     }
-    assert!(!unverified(
-        "<table><caption>c</caption><tr><td>x</td></tr></table>"
-    ));
+    // rc264 MEDIUM 5: a row closes the caption, and a table nests in a `p`
+    // in quirks mode (closing it otherwise), as a browser builds them.
+    for html in [
+        "<table><caption>c</caption><tr><td>x</td></tr></table>",
+        "<table><caption>c<tr><td>x</td></tr></table>",
+        "<p><table><tr><td>x</td></tr></table>",
+        "<!DOCTYPE html><p><table><tr><td>x</td></tr></table>",
+    ] {
+        assert!(!unverified(html), "{html}");
+    }
 }

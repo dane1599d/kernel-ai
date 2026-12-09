@@ -50,6 +50,7 @@
 extern crate alloc;
 
 pub mod color;
+pub mod doctype;
 pub mod entity;
 pub mod extract;
 pub mod links;
@@ -140,20 +141,23 @@ pub struct Page {
     ///   another order (`bdo`, a bidi override);
     /// - a `link` or `meta` with attributes past the cap, and a refresh to
     ///   another page within a second;
-    /// - every tree-construction parse error the HTML Standard names, on
-    ///   top of what the reader does there: an ignored start or end tag
-    ///   (a table part outside a table, a second `form`, an end tag that
-    ///   finds nothing), an end tag that closes past elements it should
-    ///   not, the adoption agency on misnested formatting, foster parenting
-    ///   out of a table (elements and text), a cell outside a row, a
-    ///   breakout from `svg` or `math`, a second `body` or `html` or one
-    ///   after the body began, a start tag in a select other than its own,
-    ///   and nested `a`, `button`, `nobr` and headings. Not flagged, as the
-    ///   tree is the same: elements left open at the end, a self-closing
-    ///   non-void tag, and a missing doctype, except where it changes how
-    ///   a table looks;
-    /// - a table under a doctype whose mode is not read (quirks mode gives
-    ///   a table the body's colour), where it would look otherwise;
+    /// - the tree-construction parse errors the HTML Standard names that
+    ///   can change what is drawn, on top of what the reader does there: an
+    ///   ignored start or end tag (a table part outside a table, a second
+    ///   `form`, an end tag that finds nothing), an end tag that closes
+    ///   past elements it should not (after the implied end tags), the
+    ///   adoption agency on misnested formatting, foster parenting out of a
+    ///   table (elements and text), a cell outside a row, ruby parts out of
+    ///   place, a breakout from `svg` or `math`, a second `body` or `html`
+    ///   or a `body` after the body began, a start tag in a select other
+    ///   than its own, and nested `a`, `button`, `nobr` and headings. None
+    ///   in a template's content, which is no page's. Left unflagged, as
+    ///   the tree is the same: an `html` start tag after text (`x<html>`),
+    ///   a `head` after the head's content (`<title>t</title><head>`), text
+    ///   or tags after `</body>` or `</html>`, a void element fostered out
+    ///   of a table, a doctype after the first tag or text, a self-closing
+    ///   non-void tag, elements left open at the end, and a missing
+    ///   doctype (quirks mode is modelled where it changes a table's look);
     /// - presentational drawing not read: a `background` image attribute
     ///   (body, tables, rows, cells, columns), a marquee's size over 1px,
     ///   a column's or column group's background, a `background` shorthand

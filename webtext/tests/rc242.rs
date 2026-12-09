@@ -163,9 +163,18 @@ fn a_quirks_mode_table_takes_the_bodys_colour() {
     // Under the standard doctype it inherits the red.
     let page = shown(&format!("{STANDARD}{PAGE}"));
     assert!(!page.unverified, "{page:?}");
-    // Under a doctype whose mode is not read: flagged, hidden if either.
-    let legacy = "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">";
-    assert!(hidden(&format!("{legacy}{PAGE}")).unverified);
+    // rc264 MEDIUM 7: doctypes by the standard's rules. HTML 4.01
+    // Transitional without a system id is quirks; HTML 4.01 Strict and
+    // XHTML Transitional (limited quirks) inherit.
+    hidden(&format!(
+        "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">{PAGE}"
+    ));
+    for doctype in [
+        "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">",
+        "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">",
+    ] {
+        assert!(!shown(&format!("{doctype}{PAGE}")).unverified, "{doctype}");
+    }
 }
 
 // HIGH 8: a background image attribute, and a marquee's size.
@@ -396,4 +405,70 @@ fn parse_errors_are_unverified() {
     ] {
         assert!(!unverified(&format!("{STANDARD}{page}")), "{page}");
     }
+}
+
+// rc264 HIGH 1: ruby parts close what a browser closes, and flag the rest.
+#[test]
+fn ruby_parts_close_as_a_browser_closes_them() {
+    hidden("<ruby><rp><rt hidden></rp>{}");
+    hidden("<ruby><p><rt hidden><p>{}</p><div>x</div>");
+    hidden("<ruby><rtc><rb hidden></rtc>{}");
+    for page in ["<ruby><span><rt>a</rt></span></ruby>", "<rt>a</rt>"] {
+        assert!(unverified(&format!("{STANDARD}{page}")), "{page}");
+    }
+    for page in [
+        "<ruby>a<rp>(</rp><rt>b</rt><rp>)</rp></ruby>",
+        "<ruby>a<rt>b<rt>c</ruby>",
+        "<ruby><rb>a<rb>b<rtc><rt>c<rt>d</rtc></ruby>",
+    ] {
+        assert!(!unverified(&format!("{STANDARD}{page}")), "{page}");
+    }
+}
+
+// rc264 HIGH 2: a byte order mark goes before the doctype is read.
+#[test]
+fn a_byte_order_mark_is_not_the_pages() {
+    let page = "<div style='color:#fff;background:#000'>Hi<table bgcolor=#fff><tr><td>{}";
+    hidden(&format!("\u{FEFF}{STANDARD}{page}"));
+    let html = format!(
+        "\u{FEFF}{STANDARD}<html><head><title>t</title></head><body><p>a</p></body></html>"
+    );
+    assert!(!unverified(&html));
+}
+
+/// rc264 MEDIUMs 1-5: conforming pages are not flagged, and the closes they
+/// make are a browser's.
+#[test]
+fn conforming_pages_are_not_flagged() {
+    for page in [
+        // MEDIUM 1: columns in a column group, and its end tag left out.
+        "<table><colgroup><col><col></colgroup><tr><td>a</table>",
+        "<table><colgroup><col><tr><td>a</table>",
+        // MEDIUM 2: `</form>` closes the implied elements first.
+        "<form><p>Name: <input></form>",
+        // MEDIUM 3: template content is no page's.
+        "<html><head><template><p>a</p></template></head><body><p>b</p></body></html>",
+        "<template><td>a</td></template>",
+        "<template><tr><td>a</template>",
+        "<table><tr><td><template><td>a</template></td></tr></table>",
+        // MEDIUM 4: `</dialog>` closes as a block does.
+        "<dialog open><p>Sure?</dialog><p>rest",
+        // MEDIUM 5: a table closes the `p` under no quirks.
+        "<p>Intro<table><tr><td>a</table>",
+    ] {
+        assert!(!unverified(&format!("{STANDARD}{page}")), "{page}");
+    }
+    // A table left open in a template is a parse error.
+    assert!(unverified(&format!(
+        "{STANDARD}<template><table><tr><td>a</template>"
+    )));
+    shown(&format!("{STANDARD}<form><p hidden>a</form>{{}}"));
+    shown(&format!(
+        "{STANDARD}<dialog open><p hidden>Sure?</dialog>{{}}"
+    ));
+    shown(&format!(
+        "{STANDARD}<p hidden>Intro<table><tr><td>{{}}</table>"
+    ));
+    // In quirks mode the table stays in the `p`.
+    hidden("<p hidden>Intro<table><tr><td>{}</table>");
 }

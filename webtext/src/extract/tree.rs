@@ -285,18 +285,32 @@ impl Reader<'_> {
             }
             // `</form>` takes the form off the stack and leaves what is open
             // inside it open.
+            // The implied elements above it close first.
             "form" => match self.in_scope(&["form"], SCOPE) {
                 Some(at) => {
+                    self.generate_implied(&[]);
                     self.page.unverified |= at + 1 != self.stack.len();
                     self.remove_at(at);
                 }
                 None => self.page.unverified = true,
             },
             _ if has(FORMATTING, name) => self.end_formatting(name),
-            _ if has(SPECIAL, name) && !has(FOREIGN_ONLY, name) => {
-                let at = self.in_scope(&[name], SCOPE);
+            _ if (has(SPECIAL, name) && !has(FOREIGN_ONLY, name)) || name == "dialog" => {
+                // `</template>` finds its template anywhere on the stack.
+                let at = match name {
+                    "template" => {
+                        self.charge(self.stack.len() as u64);
+                        self.stack
+                            .iter()
+                            .rposition(|o| o.ns == Ns::Html && o.name == "template")
+                    }
+                    _ => self.in_scope(&[name], SCOPE),
+                };
                 let found = at.is_some();
-                self.close_found(at, &[]);
+                // `</template>` closes cells and table parts in it first, no
+                // error ("thoroughly").
+                let extra = if name == "template" { TABLE_PARTS } else { &[] };
+                self.close_found(at, extra);
                 // Their own end tags clear the formatting list to its last
                 // marker, as a cell's close does.
                 if found && matches!(name, "applet" | "marquee" | "object" | "template") {

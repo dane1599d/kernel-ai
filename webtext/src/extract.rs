@@ -60,6 +60,8 @@ pub fn read(html: &str, limits: &Limits) -> Result<Page, Error> {
             max: limits.max_input,
         });
     }
+    // A byte order mark is the encoding's, not the page's.
+    let html = html.strip_prefix('\u{FEFF}').unwrap_or(html);
     let budget = WORK_BASE + WORK_PER_BYTE * html.len() as u64;
     let mut reader = Reader::new(limits, budget);
     let mut tokens = Tokenizer::new(html);
@@ -402,8 +404,12 @@ impl<'l> Reader<'l> {
         // In a select, a start tag other than these is a parse error.
         let in_select = !matches!(name, "option" | "optgroup" | "hr" | "script" | "template")
             && self.in_select();
-        self.page.unverified |= error || in_select;
-        self.in_body |= !HEAD.contains(&name);
+        // Template content is no page's: it starts no body and makes no
+        // error of the page's.
+        if !self.in_template() {
+            self.page.unverified |= error || in_select;
+            self.in_body |= !HEAD.contains(&name);
+        }
     }
 
     /// Opens `tag`'s element, which sets `own`; its id.
@@ -428,19 +434,9 @@ impl<'l> Reader<'l> {
         let (mut parent_look, mut parent_hidden, table_look) = self.parent_of(name, html);
         // Fostered out of a table: a parse error.
         self.page.unverified |= table_look.is_some();
-        // In quirks mode a table takes the body's colour and a medium font;
-        // under a doctype not read, whichever: flagged, and it hides if
-        // unreadable under either.
-        let mut quirk_look = None;
-        if html && name == "table" && self.quirks != Quirks::No {
-            let (quirk, differs) = self.quirks_table(parent_look);
-            match self.quirks {
-                Quirks::Yes => parent_look = quirk,
-                _ => {
-                    self.page.unverified |= differs;
-                    quirk_look = differs.then_some(quirk);
-                }
-            }
+        // In quirks mode a table takes the body's colour and a medium font.
+        if html && name == "table" && self.quirks == Quirks::Yes {
+            parent_look = self.quirks_table(parent_look);
         }
         // The first `summary` of a closed `details` shows, unless the
         // details hides by its own attributes or is inside hidden content.
@@ -471,7 +467,6 @@ impl<'l> Reader<'l> {
             || option_hidden
             || look.unreadable()
             || table_look.is_some_and(|t| t.inside(tag, own, link).unreadable())
-            || quirk_look.is_some_and(|q| q.inside(tag, own, link).unreadable())
             || (html && name == "a" && tag.attr("href").is_some() && visited_unreadable);
         let hidden = own_hidden || closed_details || parent_hidden;
         if (own_hidden || closed_details) && !parent_hidden {
@@ -531,7 +526,7 @@ impl<'l> Reader<'l> {
             "iframe", "noembed", "noframes", "noscript", "script", "style", "textarea", "xmp",
         ];
         let words = !text.chars().all(is_ws);
-        if words && !self.top_is(RAW) {
+        if words && !self.top_is(RAW) && !self.in_template() {
             self.seen_text = true;
             self.in_body = true;
         }

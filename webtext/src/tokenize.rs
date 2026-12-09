@@ -104,30 +104,11 @@ pub struct Tokenizer<'a> {
     /// Set by the reader while the current element is an `svg` or `math`
     /// one, integration points too: there `<![CDATA[` starts text.
     pub cdata: bool,
-    /// The doctype before any tag or text, if there was one: whether it is
-    /// the standard `<!DOCTYPE html>` (no quirks), or another, whose mode
-    /// is not read here.
-    pub doctype: Option<bool>,
+    /// The mode the doctype before any tag or text sets, if there was one.
+    pub doctype: Option<crate::doctype::Mode>,
     /// A tag or text other than whitespace has been returned: a doctype
     /// after it is ignored, as a browser ignores it.
     content: bool,
-}
-
-/// Whether the doctype `decl` (past `<!doctype`, to its `>`) is the
-/// standard one, ASCII case aside: `html`, or `html` with the legacy
-/// system identifier.
-fn standard_doctype(decl: &[u8]) -> bool {
-    let decl = text(decl).trim_end_matches('>').to_ascii_lowercase();
-    let words: Vec<&str> = decl.split_ascii_whitespace().collect();
-    matches!(
-        words[..],
-        ["html"]
-            | [
-                "html",
-                "system",
-                "\"about:legacy-compat\"" | "'about:legacy-compat'"
-            ]
-    )
 }
 
 fn is_ws(b: u8) -> bool {
@@ -609,11 +590,16 @@ impl Tokenizer<'_> {
                                 .src
                                 .get(i + 2..i + 9)
                                 .is_some_and(|d| d.eq_ignore_ascii_case(b"doctype"));
-                            let before = out.bytes().chain(self.src[from..i].iter().copied());
                             if doctype && !self.content && self.doctype.is_none() {
-                                let mut before = before;
+                                // Text before it ends the doctype's turn: once
+                                // found, it is not looked for again.
+                                let mut before =
+                                    out.bytes().chain(self.src[from..i].iter().copied());
                                 if before.all(is_ws) {
-                                    self.doctype = Some(standard_doctype(&self.src[i + 9..end]));
+                                    self.doctype =
+                                        Some(crate::doctype::mode(&self.src[i + 9..end]));
+                                } else {
+                                    self.content = true;
                                 }
                             }
                             Some(end)
@@ -641,6 +627,19 @@ impl Tokenizer<'_> {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    /// rc264 MEDIUM 6: text before a doctype ends the search for one, so
+    /// later doctypes are not scanned against it again.
+    #[test]
+    fn text_before_a_doctype_ends_its_turn() {
+        let mut t = Tokenizer::new("  x<!doctype html><!doctype html>");
+        while t.next().is_some() {}
+        assert_eq!(t.doctype, None);
+        assert!(t.content);
+        let mut t = Tokenizer::new(" <!-- c --> <!DOCTYPE html><p>");
+        t.next();
+        assert_eq!(t.doctype, Some(crate::doctype::Mode::NoQuirks));
+    }
 
     fn tokens(s: &str) -> Vec<Token> {
         Tokenizer::new(s).collect()
