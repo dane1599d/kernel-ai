@@ -210,9 +210,12 @@ fn ami_s_s3_is_conditional_whatever_its_flag() {
 }
 
 #[test]
-fn a_flag_is_not_evaluated_once_aml_may_have_changed_it() {
+fn aml_that_may_run_a_method_leaves_a_later_name_walked() {
     // A predicate the walk cannot evaluate, or an OperationRegion offset
-    // that is not a constant, may call a method that stores to SS3_.
+    // that is not a constant, may call a method that stores to SS3_. The
+    // walk evaluates no flag, so If (SS3_) is conditional whatever comes
+    // before it; \_S5_ after it is under no condition, and is the walk's
+    // unless a branch the walk could not follow came before.
     let mut equal = vec![0x93];
     equal.extend(b"OSYS");
     equal.extend([0x0B, 0xDC, 0x07]);
@@ -225,6 +228,11 @@ fn a_flag_is_not_evaluated_once_aml_may_have_changed_it() {
             (How::Conditional, 1, Some(sleep(5, 0))),
             "{ahead:x?}"
         );
+        assert_eq!(
+            values(&ami(Some(0x00), &ahead), S5),
+            (How::Walk, 1, Some(sleep(7, 0))),
+            "{ahead:x?}"
+        );
     }
     // A branch the walk could not follow may have too: here an If (One)
     // that stores. SS3_ Zero would drop the If (SS3_); not evaluated, the
@@ -234,6 +242,11 @@ fn a_flag_is_not_evaluated_once_aml_may_have_changed_it() {
     assert_eq!(
         values(&stores, S3),
         (How::Conditional, 1, Some(sleep(5, 0)))
+    );
+    // It may have defined \_S5_ too.
+    assert_eq!(
+        values(&stores, S5),
+        (How::Conditional, 1, Some(sleep(7, 0)))
     );
     // An OperationRegion of constants, or of a flag, calls nothing, but the
     // walk does not evaluate If (SS3_) either way.
@@ -247,6 +260,11 @@ fn a_flag_is_not_evaluated_once_aml_may_have_changed_it() {
         assert_eq!(
             values(&ami(Some(0x00), &ahead), S3),
             (How::Conditional, 1, Some(sleep(5, 0))),
+            "{ahead:x?}"
+        );
+        assert_eq!(
+            values(&ami(Some(0x00), &ahead), S5),
+            (How::Walk, 1, Some(sleep(7, 0))),
             "{ahead:x?}"
         );
     }
@@ -289,7 +307,7 @@ fn no_root_name_is_a_flag() {
 }
 
 #[test]
-fn no_flag_is_kept_however_few_names_come_before() {
+fn however_many_names_come_before_a_constant_if_is_evaluated() {
     // 31 or 32 Names before Name (SS3_, Zero): the walk keeps no flag, so
     // cannot tell whether If (SS3_) holds.
     for (before, want) in [
@@ -304,6 +322,23 @@ fn no_flag_is_kept_however_few_names_come_before() {
         aml.extend(name(b"SS3_", &[0x00]));
         aml.extend(if_(b"SS3_", &s3()));
         assert_eq!(values(&aml, S3), want, "{before} before");
+    }
+    // If (Zero) {Name (_S5_, {7, 7})} Else {Name (_S5_, {5, 5})} after 31,
+    // 64, 65 or 2000 Names: the walk keeps no names, so none is past what
+    // it keeps, and the constant is evaluated.
+    for before in [31, 64, 65, 2000] {
+        let mut aml = Vec::new();
+        for n in 0..before {
+            let seg = format!("N{n:03X}");
+            aml.extend(name(seg.as_bytes(), &[0x01]));
+        }
+        aml.extend(if_(&[0x00], &s5(7, 7)));
+        aml.extend(else_(&s5(5, 5)));
+        assert_eq!(
+            values(&aml, S5),
+            (How::Walk, 1, Some(sleep(5, 5))),
+            "{before} before"
+        );
     }
 }
 
@@ -341,9 +376,10 @@ fn revised(aml: &[u8], revision: u8) -> Vec<u8> {
 }
 
 #[test]
-fn a_table_of_revision_below_2_reads_a_predicate_as_32_bits() {
+fn a_constant_whose_truth_depends_on_the_width_is_not_evaluated() {
     // QWordConst 0x1_0000_0000: Zero as 32 bits, as ACPICA reads it in a
-    // table of revision 0 or 1.
+    // table of revision 0 or 1, and maybe in every table after a DSDT of
+    // revision 1; One as 64. So the walk evaluates it in no table.
     let big = [0x0E, 0, 0, 0, 0, 1, 0, 0, 0];
     // If (0x100000000) {Name (_S5_, {7, 7})} Else {Name (_S5_, {5, 5})},
     // and If (0x100000000) {Noop} Else {Name (_S5_, {5, 5})}.
@@ -351,11 +387,12 @@ fn a_table_of_revision_below_2_reads_a_predicate_as_32_bits() {
     both.extend(else_(&s5(5, 5)));
     let mut no_if = if_(&big, &[0xA3]);
     no_if.extend(else_(&s5(5, 5)));
-    let fails = (How::Walk, 1, Some(sleep(5, 5)));
+    let both_ways = (How::Conditional, 2, Some(sleep(7, 7)));
+    let else_only = (How::Conditional, 1, Some(sleep(5, 5)));
     for (revision, both_want, no_if_want) in [
-        (0, fails, fails),
-        (1, fails, fails),
-        (2, (How::Walk, 1, Some(sleep(7, 7))), (How::Walk, 0, None)),
+        (0, both_ways, else_only),
+        (1, both_ways, else_only),
+        (2, both_ways, else_only),
     ] {
         assert_eq!(
             values_in(&revised(&both, revision), S5),
@@ -390,6 +427,54 @@ fn a_table_of_revision_below_2_reads_a_predicate_as_32_bits() {
             conditional(7, 7)
         );
     }
+    // 0x1_0000_0001 holds, and a QWordConst of zero fails, at either width.
+    let mut odd = if_(&[0x0E, 1, 0, 0, 0, 1, 0, 0, 0], &s5(7, 7));
+    odd.extend(else_(&s5(5, 5)));
+    let mut zero = if_(&[0x0E, 0, 0, 0, 0, 0, 0, 0, 0], &s5(7, 7));
+    zero.extend(else_(&s5(5, 5)));
+    for revision in [1, 2] {
+        assert_eq!(
+            values_in(&revised(&odd, revision), S5),
+            (How::Walk, 1, Some(sleep(7, 7))),
+            "revision {revision}"
+        );
+        assert_eq!(
+            values_in(&revised(&zero, revision), S5),
+            (How::Walk, 1, Some(sleep(5, 5))),
+            "revision {revision}"
+        );
+    }
+    // A DSDT of revision 1, then an SSDT of revision 2 holding `both`.
+    let mut ssdt = table(b"SSDT", &both);
+    ssdt[8] = 2;
+    assert_eq!(
+        sleep_type(&[&revised(&[0xA3], 1), &ssdt], S5),
+        conditional(7, 7)
+    );
+}
+
+#[test]
+fn an_else_pairs_with_the_if_just_before_it_in_its_term_list() {
+    // If (One) {} Scope (\) {If (Zero) {}} Else {Name (_S5_, {7, 7})} Name
+    // (_S5_, {5, 5}): the Else comes after a Scope, so the walk does not
+    // tell whether it runs. The firmware's here is (7, 7).
+    let mut across = if_(&[0x01], &[]);
+    across.extend(scope(b"\\\x00", &if_(&[0x00], &[])));
+    across.extend(else_(&s5(7, 7)));
+    across.extend(s5(5, 5));
+    assert_eq!(
+        values(&across, S5),
+        (How::Conditional, 2, Some(sleep(7, 7)))
+    );
+    // If (One) {} While (Zero) {} Else {Name (_S5_, {5, 5})}: a While is no
+    // If, and the Else may not run (the firmware's has no \_S5_).
+    let mut looped = if_(&[0x01], &[]);
+    looped.extend(branch(0xA2, &[0x00], &[]));
+    looped.extend(else_(&s5(5, 5)));
+    assert_eq!(
+        values(&looped, S5),
+        (How::Conditional, 1, Some(sleep(5, 5)))
+    );
 }
 
 #[test]

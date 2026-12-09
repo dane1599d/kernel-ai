@@ -6,7 +6,7 @@ mod hostile;
 
 mod build;
 
-use amlscan::{HEADER, How, S5};
+use amlscan::{HEADER, How, Refused, S5};
 use build::*;
 use std::time::{Duration, Instant};
 
@@ -125,13 +125,19 @@ fn the_scan_steps_over_a_method_a_package_and_a_field_whole() {
         only_the_root_s_after(what, &ahead);
     }
     // The field unit _S5_ is the root's first \_S5_, so the Name after it
-    // repeats it: the walk's answer is conditional. The scan's is the same.
+    // repeats it: to the walk, the unit is the first definition, with no
+    // values. The scan counts the Name alone.
     let mut aml = field.clone();
     aml.extend(root_s5());
     let at = HEADER + field.len();
+    let unit = at - 5;
     assert_eq!(
         said(found(&dsdt(&aml), S5)),
-        (How::Conditional, 1, Some((at, sleep(5, 0)))),
+        (
+            How::Conditional,
+            2,
+            Some((unit, Err(Refused::NeedsInterpreter)))
+        ),
         "Field: the walk"
     );
     assert_eq!(
@@ -145,7 +151,8 @@ fn the_scan_steps_over_a_method_a_package_and_a_field_whole() {
 fn processor_and_power_resource_fixed_bytes_are_stepped_over() {
     // Processor (CPU0, 1, 0, 10) and PowerResource (PWR0, 0, 0x0A00), each
     // holding Name (\_S5_, ...): a fixed byte of 0x0A read as an opcode
-    // would take the NameOp after it as a ByteConst's byte.
+    // would take the NameOp after it as a ByteConst's byte. Each may repeat
+    // one already there, so to the walk what it holds is conditional.
     for (what, object) in [
         (
             "Processor",
@@ -164,7 +171,7 @@ fn processor_and_power_resource_fixed_bytes_are_stepped_over() {
         let at = HEADER + object.len() - root_s5().len();
         assert_eq!(
             said(found(&dsdt(&object), S5)),
-            (How::Walk, 1, Some((at, sleep(5, 0)))),
+            (How::Conditional, 1, Some((at, sleep(5, 0)))),
             "{what}: the walk"
         );
         assert_eq!(

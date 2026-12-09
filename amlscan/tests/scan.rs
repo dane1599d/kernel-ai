@@ -219,8 +219,10 @@ fn the_dsdt_then_each_ssdt() {
         &name_package(b"_S5_", 2, &[0x0A, 0x07, 0x0A, 0x07]),
     );
     let method_only = dsdt(&method(b"_S5_", &[0xA4, 0x00]));
+    // The Method is \_S5_ once its table loads, and the SSDT's Name fails.
+    assert_eq!(sleep_type(&[&none, &method_only, &ssdt], S5), None);
     assert_eq!(
-        sleep_type(&[&none, &method_only, &ssdt], S5),
+        sleep_type(&[&none, &ssdt], S5),
         Some((Sleep { typ_a: 7, typ_b: 7 }, How::Walk))
     );
     assert_eq!(sleep_type(&[&none], S5), None);
