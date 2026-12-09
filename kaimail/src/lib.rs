@@ -13,6 +13,8 @@
 //!   charsets, encoded words).
 //! - [`compose`]: a message writer that refuses a CR or LF in anything it puts
 //!   in a header.
+//! - [`thread`]: conversation threading (JWZ's algorithm) over `Message-ID`,
+//!   `In-Reply-To`, `References` and the base subject.
 //!
 //! Credentials are bytes the caller passes in, as a [`Secret`]: it has no
 //! `Clone`, `Display` or `PartialEq`, its `Debug` prints nothing of it, and it
@@ -36,6 +38,7 @@ pub mod mime;
 pub mod secret;
 pub mod smtp;
 pub mod text;
+pub mod thread;
 
 pub use secret::{Credentials, Secret};
 

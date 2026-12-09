@@ -4,7 +4,7 @@
 mod common;
 use common::*;
 use kaidav::request::{self, Prop};
-use kaidav::{Condition, parse_multistatus};
+use kaidav::{Condition, Local, SyncState, parse_multistatus};
 
 fn mutate(rng: &mut Rng, src: &[u8]) -> Vec<u8> {
     let mut v = src.to_vec();
@@ -114,6 +114,56 @@ fn whatever_a_request_is_built_from_it_cannot_split_the_request() {
         }
     }
     assert!(built > 1000);
+}
+
+/// Whatever `resolve` writes under the collection is spelled as replies are:
+/// as a local href it never refuses a plan, and what `spelled` writes of the
+/// same href is a spelling of it. A segment of three dots or more is a name,
+/// not `..`.
+#[test]
+fn whatever_resolve_writes_under_the_collection_a_plan_takes() {
+    let parts = [
+        "/", "a", "Z9", ".", "..", "...", "%2e", "%2E", "%40", "@", ":", "%3a", "~", "%7e", "%2f",
+        "%25", "+", "%2B", ";", "?", "%c3%a9", "-_", "//",
+    ];
+    let (b, l) = (base(), lim());
+    let reply = |token: &str| {
+        let body = wrap(&format!("<D:sync-token>{token}</D:sync-token>"));
+        parse_multistatus(207, body.as_bytes(), &b, &l).unwrap()
+    };
+    let mut st = SyncState::new(&b, "/dav/c/", &l).unwrap();
+    let first = st.plan(&[], &reply("T1"), &l).unwrap();
+    assert!(st.advance(&first));
+    let empty = reply("T2");
+    let mut rng = Rng(0x2129_0286_5EED_0001);
+    let (mut checked, mut dots) = (0, 0);
+    for _ in 0..40_000 {
+        let tail: String = (0..1 + rng.below(8))
+            .map(|_| parts[rng.below(parts.len())])
+            .collect();
+        let href = format!("/dav/c/{tail}");
+        let (Ok(normal), Ok(spelled)) = (b.resolve(&href, 2048), b.spelled(&href, 2048)) else {
+            continue;
+        };
+        if !normal.starts_with("/dav/c/") || normal.len() == "/dav/c/".len() {
+            continue;
+        }
+        assert_eq!(b.resolve(&spelled, 2048).as_deref(), Ok(normal.as_str()));
+        let local = [Local {
+            href: &normal,
+            spelled: Some(&spelled),
+            etag: Some("\"1\""),
+            dirty: false,
+            deleted: false,
+        }];
+        let r = st.plan(&local, &empty, &l);
+        assert!(r.is_ok(), "{href} is {normal} ({spelled}): {r:?}");
+        checked += 1;
+        let path = normal.split('?').next().unwrap();
+        let many = |s: &str| s.len() >= 3 && s.bytes().all(|c| c == b'.');
+        dots += usize::from(path.split('/').any(many));
+    }
+    assert!(checked > 30_000 && dots > 500, "{checked} {dots}");
 }
 
 fn body_of(r: &kaidav::Request) -> &str {

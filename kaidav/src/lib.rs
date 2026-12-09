@@ -17,11 +17,17 @@
 //!   `calendar-home-set`, `addressbook-home-set` and the collections under a
 //!   home, by PROPFIND.
 //! - **Sync** ([`sync`]): the sync-token and the etags last seen, and what a
-//!   `sync-collection` reply changed.
+//!   `sync-collection` reply changed; and the sync plan ([`sync::Plan`]):
+//!   against the device's members, what to fetch, delete locally, upload
+//!   (`If-Match`) and what is in conflict (the server's copy kept, the local
+//!   one saved as a copy), with the new token kept only after every step
+//!   succeeded.
 //!
 //! The server is the adversary. Every `href` is resolved against the request
 //! URL ([`Base::resolve`]) and one that leaves the origin, changes the scheme,
-//! climbs past the root or is not a URI is [`Error::Href`]. The XML is read by
+//! climbs past the root or is not a URI is [`Error::Href`]. Each is kept in
+//! its normal form, to compare, and as the server spelled it, to send back
+//! ([`Response::spelled`]). The XML is read by
 //! `kaidoc::xml`, which refuses a DOCTYPE (so any entity), caps nesting and
 //! checks that tags match; on top of that [`Limits`] caps the body, the
 //! responses, the properties in one, the hrefs in one set, the text of a
@@ -63,9 +69,10 @@ mod xmlw;
 pub use discovery::{Collection, Place};
 pub use multistatus::{Multistatus, Props, Propstat, Response, parse as parse_multistatus};
 pub use request::{Component, Condition, Depth, Match, Prop, Request};
-pub use sync::{Changes, SyncState};
+pub use sync::{Changes, Local, Plan, Step, SyncState};
 pub use url::{Base, Fault};
 
+use alloc::string::String;
 use core::fmt;
 
 /// What one reply, or one request, may take. The defaults hold a large real
@@ -147,6 +154,13 @@ pub enum Error {
     BadRange,
     /// A name, header value or text that cannot go into a request.
     BadValue(&'static str),
+    /// In a full listing, a member deleted or changed here (`local`) that the
+    /// listing leaves out but lists under another spelling (`listed`: the
+    /// same bytes once every escape is decoded, `a+b.ics` and `a%2Bb.ics`).
+    /// Taken for gone, the change here would be lost and `listed` fetched as
+    /// a new member. A server that decodes paths (Radicale) keeps the two as
+    /// one member: move the device's member to `listed` and plan again.
+    Twin { local: String, listed: String },
     /// A `calendar-data` or `address-data` body kaical refused.
     Data(kaical::Error),
 }
@@ -173,6 +187,9 @@ impl fmt::Display for Error {
             Error::BadToken => f.write_str("a sync-token that cannot be used"),
             Error::BadRange => f.write_str("a time range that is empty or out of range"),
             Error::BadValue(what) => write!(f, "{what} cannot go into a request"),
+            Error::Twin { local, listed } => {
+                write!(f, "{local}, changed or deleted here, is listed as {listed}")
+            }
             Error::Data(e) => write!(f, "calendar or contact data: {e}"),
         }
     }

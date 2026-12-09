@@ -225,3 +225,224 @@ fn a_status_flood_and_entity_text_cost_nothing_more() {
     assert_eq!(r.unwrap_err(), Error::Xml(kaidoc::Error::Doctype));
     assert!(calls <= 20 && bytes <= 4096, "{calls} {bytes}");
 }
+
+/// The sync plan allocates in proportion to the members it is given and the
+/// steps it makes: twice the members, about twice the allocations.
+#[test]
+fn the_plan_allocates_with_its_members_and_no_faster() {
+    use kaidav::Local;
+    let run = |n: usize| {
+        let hrefs: Vec<String> = (0..n).map(|i| format!("/dav/c/{i}.ics")).collect();
+        let local: Vec<Local<'_>> = hrefs
+            .iter()
+            .map(|h| Local {
+                href: h,
+                spelled: None,
+                etag: Some("\"old\""),
+                dirty: false,
+                deleted: false,
+            })
+            .collect();
+        let reply = parse_multistatus(
+            207,
+            wrap(&format!(
+                "{}<D:sync-token>t</D:sync-token>",
+                (0..n)
+                    .map(|i| member(&format!("/dav/c/{i}.ics"), "tag"))
+                    .collect::<String>()
+            ))
+            .as_bytes(),
+            &base(),
+            &Limits::default(),
+        )
+        .unwrap();
+        let st = SyncState::new(&base(), "/dav/c/", &Limits::default()).unwrap();
+        let (plan, calls, bytes) = count(|| st.plan(&local, &reply, &Limits::default()));
+        assert_eq!(plan.unwrap().steps().len(), n);
+        (calls, bytes)
+    };
+    let (c1, b1) = run(5_000);
+    let (c2, b2) = run(10_000);
+    assert!(c2 <= c1 * 2 + 64, "{c1} then {c2} allocations");
+    assert!(b2 <= b1 * 2 + 4096, "{b1} then {b2} bytes");
+    // A step, its href and the map's share each: a few per member.
+    assert!(c2 <= 10_000 * 4, "{c2} allocations for 10,000 members");
+}
+
+/// Past the item cap the plan is refused before it builds anything.
+#[test]
+fn a_plan_over_the_cap_is_refused_before_any_work() {
+    use kaidav::Local;
+    let hrefs: Vec<String> = (0..100_001).map(|i| format!("/dav/c/{i}.ics")).collect();
+    let local: Vec<Local<'_>> = hrefs
+        .iter()
+        .map(|h| Local {
+            href: h,
+            spelled: None,
+            etag: Some("\"1\""),
+            dirty: false,
+            deleted: false,
+        })
+        .collect();
+    let reply = parse_multistatus(
+        207,
+        wrap("<D:sync-token>t</D:sync-token>").as_bytes(),
+        &base(),
+        &Limits::default(),
+    )
+    .unwrap();
+    let st = SyncState::new(&base(), "/dav/c/", &Limits::default()).unwrap();
+    let (r, calls, _) = count(|| st.plan(&local, &reply, &Limits::default()));
+    assert!(matches!(r, Err(Error::TooMany { .. })));
+    assert!(calls <= 4, "{calls} allocations to refuse");
+}
+
+/// A page of a full listing cut short keeps the hrefs it listed, and
+/// `advance` adds them to the listing: both grow with the page, and a page on
+/// a listing already holding as many costs about what the first did.
+#[test]
+fn a_listing_in_pages_allocates_with_each_page() {
+    let page = |from: usize, n: usize, token: &str| {
+        let members: String = (from..from + n)
+            .map(|i| member(&format!("/dav/c/{i}.ics"), "tag"))
+            .collect();
+        parse_multistatus(
+            207,
+            wrap(&format!(
+                "{members}<D:response><D:href>/dav/c/</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response><D:sync-token>{token}</D:sync-token>"
+            ))
+            .as_bytes(),
+            &base(),
+            &Limits::default(),
+        )
+        .unwrap()
+    };
+    let run = |n: usize| {
+        let mut st = SyncState::new(&base(), "/dav/c/", &Limits::default()).unwrap();
+        let mut costs = Vec::new();
+        for (i, token) in ["t1", "t2"].into_iter().enumerate() {
+            let reply = page(i * n, n, token);
+            let (p, plan, _) = count(|| st.plan(&[], &reply, &Limits::default()));
+            let mut p = p.unwrap();
+            assert!(p.truncated && p.steps().len() == n);
+            for s in 0..n {
+                p.report(s, 207).unwrap();
+            }
+            let (kept, advance, _) = count(|| st.advance(&p));
+            assert!(kept);
+            costs.push((plan, advance));
+        }
+        costs
+    };
+    let small = run(5_000);
+    let large = run(10_000);
+    for ((p1, a1), (p2, a2)) in small.iter().zip(&large) {
+        // Twice the page, about twice the allocations.
+        assert!(p2 <= &(p1 * 2 + 64), "{p1} then {p2} to plan");
+        assert!(a2 <= &(a1 * 2 + 64), "{a1} then {a2} to advance");
+        // The plan: a step and a listed href each, and the map's share. The
+        // advance: a copy of each href, and the set's share.
+        assert!(*p2 <= 10_000 * 4 && *a2 <= 10_000 * 2, "{p2} {a2}");
+    }
+    // The second page, on a listing of n already, costs about the first's.
+    let ((p1, a1), (p2, a2)) = (large[0], large[1]);
+    assert!(
+        p2 <= p1 + p1 / 4 && a2 <= a1 + a1 / 4,
+        "{p1} {a1} then {p2} {a2}"
+    );
+}
+
+/// A reply the server spells otherwise keeps the second spelling at a few
+/// allocations more a response (the spelling, its normal form and a box),
+/// and a plan against it grows with it and no faster: a full listing that
+/// leaves every local member out, each deleted here, so each escaped href is
+/// decoded for the twin check, and each fetch keeps its spelling.
+#[test]
+fn spellings_cost_a_few_allocations_a_member() {
+    use kaidav::Local;
+    let l = lim();
+    let reply = |n: usize, href: &dyn Fn(usize) -> String| {
+        let members: String = (0..n).map(|i| member(&href(i), "tag")).collect();
+        wrap(&format!("{members}<D:sync-token>t</D:sync-token>"))
+    };
+    let plain = reply(10_000, &|i| format!("/dav/c/a{i}.ics"));
+    let spelled = reply(10_000, &|i| format!("/dav/c/a%2b{i}.ics"));
+    let (_, c_plain, _) = count(|| ms_with(&base(), &l, &plain).unwrap());
+    let (m, c_spelled, _) = count(|| ms_with(&base(), &l, &spelled).unwrap());
+    assert_eq!(m.responses[9].spelled(), "/dav/c/a%2b9.ics");
+    assert!(
+        c_spelled <= c_plain + 3 * 10_000 + 100,
+        "{c_plain} {c_spelled}"
+    );
+    let run = |n: usize| {
+        let hrefs: Vec<String> = (0..n).map(|i| format!("/dav/c/k{i}.ics")).collect();
+        let local: Vec<Local<'_>> = hrefs
+            .iter()
+            .map(|h| Local {
+                href: h,
+                spelled: None,
+                etag: Some("\"1\""),
+                dirty: false,
+                deleted: true,
+            })
+            .collect();
+        let m = ms_with(&base(), &l, &reply(n, &|i| format!("/dav/c/a%2b{i}.ics"))).unwrap();
+        let st = SyncState::new(&base(), "/dav/c/", &l).unwrap();
+        let (p, calls, bytes) = count(|| st.plan(&local, &m, &l));
+        let p = p.unwrap();
+        // Every local member gone, every listed one fetched at its spelling.
+        assert_eq!(p.steps().len(), 2 * n);
+        assert_eq!(p.spelled(n), Some("/dav/c/a%2b0.ics"));
+        (calls, bytes)
+    };
+    let (c1, b1) = run(5_000);
+    let (c2, b2) = run(10_000);
+    assert!(
+        c2 * 10 <= c1 * 21 && b2 * 10 <= b1 * 21,
+        "{c1} {b1} then {c2} {b2}"
+    );
+    // Two steps, a spelling, a decoded href and the maps' share: a few per
+    // member.
+    assert!(
+        c2 <= 10_000 * 7,
+        "{c2} allocations for 10,000 members a side"
+    );
+}
+
+/// The twin check decodes each escaped href, listed or left out, into a
+/// buffer sized for it at once: a long href costs the plan no more
+/// allocations than a short one.
+#[test]
+fn the_twin_check_decodes_an_href_in_one_allocation() {
+    use kaidav::Local;
+    let l = lim();
+    let n = 2_000;
+    let run = |pad: usize| {
+        let pad = "x".repeat(pad);
+        let hrefs: Vec<String> = (0..n).map(|i| format!("/dav/c/k%2B{i}{pad}.ics")).collect();
+        let local: Vec<Local<'_>> = hrefs
+            .iter()
+            .map(|h| Local {
+                href: h,
+                spelled: None,
+                etag: Some("\"1\""),
+                dirty: false,
+                deleted: true,
+            })
+            .collect();
+        let members: String = (0..n)
+            .map(|i| member(&format!("/dav/c/a%2b{i}{pad}.ics"), "tag"))
+            .collect();
+        let body = wrap(&format!("{members}<D:sync-token>t</D:sync-token>"));
+        let m = ms_with(&base(), &l, &body).unwrap();
+        let st = SyncState::new(&base(), "/dav/c/", &l).unwrap();
+        let (p, calls, _) = count(|| st.plan(&local, &m, &l));
+        // Every local member gone (none is a twin), every listed one fetched.
+        assert_eq!(p.unwrap().steps().len(), 2 * n);
+        calls
+    };
+    let (short, long) = (run(0), run(1_000));
+    // 2n hrefs decoded: a buffer grown as it fills would take several
+    // allocations more for each long one than for a short one.
+    assert!(long <= short + 64, "{short} then {long} allocations");
+}

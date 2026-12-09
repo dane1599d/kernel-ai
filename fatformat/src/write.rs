@@ -22,7 +22,7 @@ pub struct Options<'a> {
 }
 
 /// `label` as the 11 bytes of the boot sector and the root entry, or an error.
-fn label11(label: &str) -> Result<[u8; 11], Error> {
+pub(crate) fn label11(label: &str) -> Result<[u8; 11], Error> {
     let b = label.as_bytes();
     let ok =
         |c: u8| c.is_ascii_uppercase() || c.is_ascii_digit() || b" !#$%&'()-@^_`{}~".contains(&c);
@@ -34,11 +34,11 @@ fn label11(label: &str) -> Result<[u8; 11], Error> {
     Ok(out)
 }
 
-fn put_u16(s: &mut [u8], at: usize, v: u16) {
+pub(crate) fn put_u16(s: &mut [u8], at: usize, v: u16) {
     s[at..at + 2].copy_from_slice(&v.to_le_bytes());
 }
 
-fn put_u32(s: &mut [u8], at: usize, v: u32) {
+pub(crate) fn put_u32(s: &mut [u8], at: usize, v: u32) {
     s[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
@@ -66,12 +66,22 @@ fn boot_sector(s: &mut [u8], l: &Layout, o: &Options<'_>, label: &[u8; 11]) {
     put_u32(s, 67, o.serial);
     s[71..82].copy_from_slice(label);
     s[82..90].copy_from_slice(b"FAT32   ");
-    s[0x5A..0x5A + STUB.len()].copy_from_slice(&STUB);
-    s[0x5A + STUB.len()..0x5A + STUB.len() + MESSAGE.len()].copy_from_slice(MESSAGE);
+    boot_code(s, 0x5A);
     sign(s);
 }
 
-/// The boot code at 0x5A (where the jump at 0 lands), 16-bit x86, for a boot
+/// [`STUB`] at `at` (where the jump at 0 lands: 0x5A on FAT32, 0x3E on FAT16)
+/// with its SI pointing at [`MESSAGE`], which follows it, as loaded at
+/// 0000:7C00.
+pub(crate) fn boot_code(s: &mut [u8], at: usize) {
+    let msg = at + STUB.len();
+    s[at..msg].copy_from_slice(&STUB);
+    s[at + 6..at + 8].copy_from_slice(&(0x7C00 + msg as u16).to_le_bytes());
+    s[msg..msg + MESSAGE.len()].copy_from_slice(MESSAGE);
+}
+
+/// The boot code, which [`boot_code`] places where the jump at 0 lands (0x5A
+/// on FAT32, 0x3E on FAT16) and points at its message; 16-bit x86, for a boot
 /// sector loaded at 0000:7C00 (the BIOS's address; DS and DF are set here, not
 /// assumed): print the
 /// message that follows it, wait for a key, and call int 18h (boot failure: the
@@ -81,7 +91,7 @@ const STUB: [u8; 32] = [
     0xFC, // cld
     0x31, 0xC0, // xor ax, ax
     0x8E, 0xD8, // mov ds, ax
-    0xBE, 0x7A, 0x7C, // mov si, 0x7C7A (the message: 0x5A + 32, loaded at 0000:7C00)
+    0xBE, 0x7A, 0x7C, // mov si, 0x7C7A (the message: 0x5A + 32 on FAT32; boot_code sets it)
     0xAC, // lodsb
     0x22, 0xC0, // and al, al
     0x74, 0x0B, // jz key
@@ -101,7 +111,7 @@ const STUB: [u8; 32] = [
 const MESSAGE: &[u8] = b"\r\nNot bootable. Press a key.\r\n\0";
 
 /// The 0xAA55 signature at bytes 510 and 511 (and at the end of a larger sector).
-fn sign(s: &mut [u8]) {
+pub(crate) fn sign(s: &mut [u8]) {
     s[510] = 0x55;
     s[511] = 0xAA;
     let n = s.len();
@@ -157,12 +167,29 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
         }
     };
 
-    // 1. What an older file system is found by other than the primary boot
-    //    sector, zeroed: the end of the partition (NTFS's backup boot sector,
-    //    md and ZFS labels) and reserved sectors 1 and up (the backup boot
-    //    sector, exFAT's backup region, the ext superblock); flushed.
+    // 1. The last sector zeroed, on its own and durable before sector 0's
+    //    zeros: NTFS keeps its backup boot sector there, which ntfs.sys mounts
+    //    the volume by when sector 0 is not NTFS, so it must be gone before
+    //    sector 0 is. No FAT12, FAT16, FAT32, exFAT or ext volume keeps
+    //    anything it is found by there.
+    put(dev, end - 1, &buf[..ss])?;
+    dev.flush()?;
+
+    // 2. The primary boot sector zeroed, on its own and durable before any
+    //    other write but the last sector's: an older FAT12 or FAT16 volume's
+    //    first FAT is in reserved sectors 1 and up, and its boot sector must
+    //    be gone before they change.
+    put(dev, 0, &buf[..ss])?;
+    dev.flush()?;
+
+    // 3. The rest of what an older file system is found by other than the
+    //    primary boot sector, zeroed: the rest of the end of the partition (md
+    //    and ZFS labels) and reserved sectors 1 and up (the backup boot
+    //    sector, exFAT's backup region, the ext superblock); flushed before
+    //    step 4, so that nothing of the new volume lands beside a backup that a
+    //    driver would use in the primary's place.
     let tail = TAIL_BYTES / ss as u64;
-    for lba in end - tail..end {
+    for lba in end - tail..end - 1 {
         put(dev, lba, &buf[..ss])?;
     }
     for lba in 1..u64::from(l.reserved) {
@@ -170,12 +197,7 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
     }
     dev.flush()?;
 
-    // 2. Then the primary boot sector, so it is never zeroed while a backup
-    //    that a driver would use in its place may still be on the device.
-    put(dev, 0, &buf[..ss])?;
-    dev.flush()?;
-
-    // 3. Everything but the boot sector and its backup.
+    // 4. Everything but the boot sector and its backup.
     for lba in [1u64, 2, 7, 8] {
         buf[..ss].fill(0);
         match lba {
@@ -210,13 +232,13 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
     }
     dev.flush()?;
 
-    // 4. The boot sector.
+    // 5. The boot sector.
     buf[..ss].fill(0);
     boot_sector(&mut buf[..ss], &l, o, &label.unwrap_or(*b"NO NAME    "));
     put(dev, 0, &buf[..ss])?;
     dev.flush()?;
 
-    // 5. Its backup.
+    // 6. Its backup.
     put(dev, 6, &buf[..ss])?;
     dev.flush()?;
     Ok(l)

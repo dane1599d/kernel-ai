@@ -13,50 +13,14 @@ mod fake;
 
 use fake::*;
 use hda::jack::{self, Event, MAX_PINS, Role, Route};
-use hda::regs::{GCTL, GCTL_UNSOL};
+use hda::regs::{CORBCTL, GCTL, GCTL_CRST, GCTL_UNSOL, RING_RUN};
 use hda::verb::{EAPD, PIN_HP_ENABLE, PIN_OUT_ENABLE, Response, Verb, param};
 use hda::{Codec, Controller, Error, FunctionGroup, Regs};
 
-/// Pin caps: presence detect, and a sense measurement needed first.
-const PRESENCE: u32 = 1 << 2;
-const TRIGGER: u32 = 1 << 1;
-/// Widget caps: unsolicited responses.
-const UNSOL: u32 = 1 << 7;
 /// A headphone jack's configuration default with nothing wired to it, and
 /// one whose board overrides presence detect (misc bit 8).
 const HP_UNWIRED: u32 = 0x4221_4020;
 const HP_OVERRIDE: u32 = 0x0221_4120;
-
-const SPEAKER_PIN: u8 = 0x14;
-const HP_PIN: u8 = 0x15;
-
-/// A laptop's codec: DAC 2 feeding an internal speaker (0x14, EAPD, an
-/// output amplifier) and a headphone jack (0x15, presence detect,
-/// unsolicited responses, EAPD, an output amplifier), nothing plugged in.
-fn laptop() -> FakeCodec {
-    let mut c = FakeCodec::default();
-    c.node(0).params.extend([
-        (param::VENDOR_ID, 0x10EC_0269),
-        (param::NODE_COUNT, 0x0001_0001),
-    ]);
-    c.node(1).params.extend([
-        (param::FUNCTION_GROUP_TYPE, 0x01),
-        (param::NODE_COUNT, 0x0002_0016),
-        (param::OUT_AMP_CAP, 0x8005_4040),
-    ]);
-    c.widget(0x02, DAC | STEREO | OUT_AMP);
-    let speaker = c.widget(SPEAKER_PIN, PIN | STEREO | OUT_AMP | CONN_LIST);
-    speaker.params.insert(param::PIN_CAP, PIN_OUT | PIN_EAPD);
-    speaker.config = SPEAKER;
-    speaker.conns = vec![0x02];
-    let hp = c.widget(HP_PIN, PIN | STEREO | OUT_AMP | CONN_LIST | UNSOL);
-    hp.params
-        .insert(param::PIN_CAP, PIN_OUT | PIN_HP | PIN_EAPD | PRESENCE);
-    hp.config = HEADPHONES;
-    hp.conns = vec![0x02];
-    hp.sense = vec![false];
-    c
-}
 
 /// From the next read on, `nid` reads `sense` in turn, the last one after.
 fn plug(regs: &FakeRegs, nid: u8, sense: &[bool]) {
@@ -450,6 +414,53 @@ fn a_codec_that_stops_answering_is_an_error() {
         hda.service_jacks(&mut jacks),
         Err(Error::Unsupported(_))
     ));
+}
+
+#[test]
+fn a_codec_that_misses_a_round_is_read_again_once_the_rings_restart() {
+    let regs = FakeRegs::new(laptop());
+    let (mut hda, opened) = open_on(&regs);
+    let (mut jacks, _) = hda.jacks(&opened).unwrap();
+    assert_eq!(hda.restart_rings(), Ok(()), "running: nothing to do");
+    regs.state().codec.silent = true;
+    assert!(matches!(
+        hda.service_jacks(&mut jacks),
+        Err(Error::NoResponse { nid: HP_PIN, .. })
+    ));
+    // Back (after a power transition, say): the rings run again, and the
+    // headphones plugged meanwhile are confirmed as ever.
+    regs.state().codec.silent = false;
+    plug(&regs, HP_PIN, &[true]);
+    assert_eq!(hda.restart_rings(), Ok(()));
+    assert_ne!(regs.read8(CORBCTL) & RING_RUN, 0);
+    assert_eq!(hda.service_jacks(&mut jacks), Ok(None));
+    assert!(unsolicited(&regs, 0, 2), "GCTL.UNSOL is kept");
+    assert_eq!(hda.service_jacks(&mut jacks), Ok(Some(Route::Headphones)));
+    // A stop is for good: the rings are not started again after it.
+    regs.state().codec.silent = true;
+    assert!(hda.service_jacks(&mut jacks).is_err());
+    hda.stop().unwrap();
+    regs.state().codec.silent = false;
+    assert_eq!(hda.restart_rings(), Ok(()));
+    assert_eq!(regs.read8(CORBCTL) & RING_RUN, 0);
+    assert!(matches!(
+        hda.service_jacks(&mut jacks),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn unsolicited_responses_are_turned_off_again_when_nothing_switches() {
+    let mut codec = laptop();
+    codec.nodes.remove(&HP_PIN);
+    let regs = FakeRegs::new(codec);
+    let (mut hda, opened) = open_on(&regs);
+    let (jacks, _) = hda.jacks(&opened).unwrap();
+    assert!(!jacks.switches());
+    hda.disable_unsolicited();
+    assert_eq!(regs.read32(GCTL) & GCTL_UNSOL, 0);
+    assert_ne!(regs.read32(GCTL) & GCTL_CRST, 0, "still out of reset");
+    assert!(!unsolicited(&regs, 0, 1), "the controller drops them");
 }
 
 /// A codec that holds nothing on the heap, so what allocates is the jack

@@ -31,6 +31,22 @@ fn the_sync_request_asks_for_resourcetype_so_children_can_be_told() {
     assert_eq!(st.items().len(), 1);
 }
 
+/// A limit of no members is refused before anything is built: the only
+/// answer to it is a `507` at the token it was asked from, which makes no
+/// progress.
+#[test]
+fn a_sync_limit_of_zero_is_refused() {
+    let st = state("/dav/c/");
+    let zero = Err(Error::BadValue("a limit of no members"));
+    assert_eq!(st.request(&base(), Some(0), &lim()), zero.clone());
+    let ask = |token, limit| {
+        request::sync_collection(&base(), "/dav/c/", token, limit, &[Prop::GetEtag], &lim())
+    };
+    assert_eq!(ask(Some("t"), Some(0)), zero);
+    assert!(ask(Some("t"), Some(1)).is_ok() && ask(None, None).is_ok());
+    assert!(st.request(&base(), Some(1), &lim()).is_ok());
+}
+
 #[test]
 fn weak_tags_are_flagged_where_they_come_out() {
     let weak = "<D:response><D:href>/dav/c/w.ics</D:href><D:propstat><D:prop><D:getetag>W/\"w1\"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>";

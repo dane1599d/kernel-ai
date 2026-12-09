@@ -7,8 +7,9 @@ publish = false
 
 # A FAT32 formatter for USB sticks and drives (P6 §6.4 H-3): it lays out the
 # boot sector and its backup, FSInfo and its backup, both FATs and an empty root
-# directory on a partition's sectors, and writes nothing outside them. `no_std`,
-# no allocation and no dependencies. espfat is a dev-dependency only, to read the
+# directory on a partition's sectors, and writes nothing outside them; and a
+# FAT16 one (`fat16`) for SD cards and sticks too small for FAT32. `no_std`, no
+# allocation and no dependencies. espfat is a dev-dependency only, to read the
 # result back.
 [lib]
 doctest = false

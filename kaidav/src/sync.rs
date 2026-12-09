@@ -1,13 +1,34 @@
 //! What a collection looked like at the last sync: its sync-token and the
 //! entity tag of each member, and what a `sync-collection` reply changed
-//! (RFC 6578). A reply is applied whole or not at all.
+//! (RFC 6578). A reply is applied whole or not at all. With the device's own
+//! members, a reply gives a [`Plan`] of steps, and the token is kept only once
+//! every step succeeded.
+//!
+//! A state is used in one of two modes, not both:
+//! - **apply** ([`SyncState::apply`], [`SyncState::items`]): the state keeps
+//!   each member's entity tag and says what a reply changed. It never infers
+//!   a member gone from a reply leaving it out.
+//! - **plan** ([`SyncState::plan`], [`SyncState::advance`]): the device holds
+//!   the members and their tags, and the state keeps only the token and, while
+//!   a full listing comes in pages, what its pages listed. `advance` does not
+//!   change `items`.
+//!
+//! `apply` ends a listing `plan` began, so a later reply is read as a delta.
+//!
+//! Hrefs are compared in the normal form [`crate::Base::resolve`] writes
+//! (`uid%40h.ics` and `uid@h.ics` are one member; see there for what that
+//! relies on), and requests go to the server's own spelling
+//! ([`Changes::spelled`], [`Plan::spelled`]).
+
+mod plan;
+pub use plan::{Local, Outcome, Plan, Server, Step};
 
 use crate::multistatus::Multistatus;
 use crate::precondition::{Failed, precondition};
 use crate::request::{self, Prop, Request, check_token};
 use crate::url::Base;
 use crate::{Error, Limits};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -18,6 +39,9 @@ pub struct SyncState {
     collection: String,
     token: Option<String>,
     items: BTreeMap<String, String>,
+    /// While a full listing (the first sync, or after a reset) comes in
+    /// pages cut short by `507`: the members its pages so far listed.
+    listing: Option<BTreeSet<String>>,
 }
 
 /// What one reply changed.
@@ -25,6 +49,14 @@ pub struct SyncState {
 pub struct Changes {
     /// Members new or with a new entity tag (fetch these with a multiget).
     pub changed: Vec<String>,
+    /// For each member in `changed` that the reply spells otherwise than its
+    /// href: the href and the server's own spelling, which the multiget sends
+    /// ([`crate::Response::spelled`]). The state keeps no spelling
+    /// ([`SyncState::items`] is keyed by the href): a caller that later PUTs
+    /// or DELETEs the member keeps this, or the multiget reply's
+    /// [`crate::Response::spelled`], and sends that. Sent to the href, the
+    /// request goes to a path a server keying by its own bytes does not know.
+    pub spelled: Vec<(String, String)>,
     /// Members that are gone.
     pub removed: Vec<String>,
     /// Members in `changed` whose entity tag is weak (`W/"..."`): they cannot
@@ -48,6 +80,7 @@ impl SyncState {
             collection: c,
             token: None,
             items: BTreeMap::new(),
+            listing: None,
         })
     }
 
@@ -59,7 +92,9 @@ impl SyncState {
         self.token.as_deref()
     }
 
-    /// Path to entity tag of each member known.
+    /// Path to entity tag of each member known. The path is the normal form,
+    /// not the server's spelling: a write to a member goes to the spelling the
+    /// caller kept from [`Changes::spelled`] or [`crate::Response::spelled`].
     pub fn items(&self) -> &BTreeMap<String, String> {
         &self.items
     }
@@ -69,6 +104,7 @@ impl SyncState {
     pub fn reset(&mut self) {
         self.token = None;
         self.items.clear();
+        self.listing = None;
     }
 
     /// The next REPORT.
@@ -111,15 +147,20 @@ impl SyncState {
         }
     }
 
-    /// Apply a `sync-collection` reply. The reply must carry a sync-token.
+    /// Apply a `sync-collection` reply. The reply must carry a sync-token. A
+    /// reply cut short (`507`) at the token it was asked from makes no
+    /// progress, and is refused. It ends any full listing in pages that
+    /// [`SyncState::plan`] began (the modes do not mix; see the module doc).
     pub fn apply(&mut self, ms: &Multistatus, limits: &Limits) -> Result<Changes, Error> {
         let token = ms
             .sync_token
             .as_deref()
             .ok_or(Error::Malformed("no sync-token"))?;
         check_token(token, limits)?;
-        // Path to Some(etag), or None for gone, as this reply left it.
+        // Path to Some(etag), or None for gone, as this reply left it; and
+        // the server's spelling of those it spells otherwise.
         let mut delta: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+        let mut spelled: BTreeMap<&str, &str> = BTreeMap::new();
         let mut truncated = false;
         for r in &ms.responses {
             if r.href.trim_end_matches('/') == self.collection.trim_end_matches('/') {
@@ -142,6 +183,13 @@ impl SyncState {
             }
             let etag = r.etag().ok_or(Error::NoEtag)?;
             delta.insert(&r.href, Some(etag));
+            match r.spelling() {
+                Some(s) => spelled.insert(&r.href, s),
+                None => spelled.remove(r.href.as_str()),
+            };
+        }
+        if truncated && self.token.as_deref() == Some(token) {
+            return Err(Error::Malformed("cut short at the token it was asked from"));
         }
         let mut changes = Changes {
             truncated,
@@ -155,6 +203,11 @@ impl SyncState {
                     size += usize::from(old.is_none());
                     if e.starts_with("W/") {
                         changes.weak.push(String::from(*path));
+                    }
+                    if let Some(s) = spelled.get(path) {
+                        changes
+                            .spelled
+                            .push((String::from(*path), String::from(*s)));
                     }
                     changes.changed.push(String::from(*path));
                 }
@@ -183,6 +236,7 @@ impl SyncState {
             }
         }
         self.token = Some(String::from(token));
+        self.listing = None;
         Ok(changes)
     }
 }

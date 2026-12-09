@@ -207,34 +207,114 @@ fn dots_raw(path: &str) -> Result<String, Fault> {
     Ok(s)
 }
 
+/// A byte a path segment may hold as itself and that means nothing in one
+/// (RFC 3986 unreserved, `:` and `@`): in a path its escape is written as
+/// the byte, so `%40` and `@` are one path.
+fn plain_in_path(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'@')
+}
+
+/// The byte the escape at `s[i..]` (`%XX`) stands for, if well formed.
+fn escaped(s: &[u8], i: usize) -> Option<u8> {
+    let (h, l) = (hex(*s.get(i + 1)?)?, hex(*s.get(i + 2)?)?);
+    Some(h * 16 + l)
+}
+
+/// Whether every escape in `s` is as `dots` writes it: upper-case hex, and
+/// none for a byte [`plain_in_path`] before the query.
+fn escapes_normal(s: &str) -> bool {
+    let query = s.find('?').unwrap_or(s.len());
+    let b = s.as_bytes();
+    (0..b.len()).filter(|&i| b[i] == b'%').all(|i| {
+        let upper = !b[i + 1..b.len().min(i + 3)]
+            .iter()
+            .any(u8::is_ascii_lowercase);
+        upper && !(i < query && escaped(b, i).is_some_and(plain_in_path))
+    })
+}
+
 /// `dots_raw`, then a path that is a path: one that starts with `//` (as
 /// `/.//host/x` or `/a/..//host/x` do once the dots are gone) reads as a
-/// network-path reference to another host, so it is refused. Escapes are
-/// written with upper-case hex (`%2f`, `%2F` are one path).
-fn dots(path: &str) -> Result<String, Fault> {
-    let mut s = dots_raw(path)?;
+/// network-path reference to another host, so it is refused. The escapes
+/// stay as written: this is the server's own spelling ([`Base::spelled`]).
+fn dots_spelled(path: &str) -> Result<String, Fault> {
+    let s = dots_raw(path)?;
     if s.starts_with("//") {
         return Err(Fault::Origin);
     }
-    let lower = s
-        .as_bytes()
-        .windows(3)
-        .any(|w| w[0] == b'%' && (w[1].is_ascii_lowercase() || w[2].is_ascii_lowercase()));
-    if lower {
-        let mut out = String::with_capacity(s.len());
-        let mut keep = 0;
-        for (i, c) in s.char_indices() {
-            if c == '%' {
-                out.push_str(&s[keep..=i]);
-                let hex = s.get(i + 1..i + 3).unwrap_or("");
-                out.push_str(&hex.to_ascii_uppercase());
-                keep = i + 1 + hex.len();
-            }
-        }
-        out.push_str(&s[keep..]);
-        s = out;
-    }
     Ok(s)
+}
+
+/// `s` with its escapes written one way, if they are not already: upper-case
+/// hex (`%2f`, `%2F` are one path), and in the path (not the query) one for a
+/// byte [`plain_in_path`] written as the byte (`%40`, `@` are one path).
+fn respelled(s: &str) -> Option<String> {
+    if escapes_normal(s) {
+        return None;
+    }
+    let query = s.find('?').unwrap_or(s.len());
+    let mut out = String::with_capacity(s.len());
+    let mut keep = 0;
+    for (i, c) in s.char_indices() {
+        if c == '%' {
+            out.push_str(&s[keep..i]);
+            let hex = s.get(i + 1..i + 3).unwrap_or("");
+            match escaped(s.as_bytes(), i) {
+                Some(b) if i < query && plain_in_path(b) => out.push(char::from(b)),
+                _ => {
+                    out.push('%');
+                    out.push_str(&hex.to_ascii_uppercase());
+                }
+            }
+            keep = i + 1 + hex.len();
+        }
+    }
+    out.push_str(&s[keep..]);
+    Some(out)
+}
+
+/// `dots_spelled`, then the escapes as `respelled` writes them.
+fn dots(path: &str) -> Result<String, Fault> {
+    let s = dots_spelled(path)?;
+    Ok(respelled(&s).unwrap_or(s))
+}
+
+/// Absolute, URI characters only, no `.` or `..` segment, not `//` first.
+fn is_dotless_path(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or("");
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && check_chars(path).is_ok()
+        && !p.split('/').any(|seg| matches!(dot_count(seg), 1 | 2))
+}
+
+/// Whether `path` is written as [`Base::resolve`] writes a path (so `dots`
+/// would leave it as it is): absolute, URI characters only, no `.` or `..`
+/// segment, not `//` first, and escapes as `dots` writes them. Allocates
+/// nothing.
+pub(crate) fn is_normal_path(path: &str) -> bool {
+    is_dotless_path(path) && escapes_normal(path)
+}
+
+/// Whether `spelled` is a spelling of the normal path `normal`, as
+/// [`Base::spelled`] writes one: absolute, URI characters only, no `.` or
+/// `..` segment, not `//` first, and `normal` once its escapes are written
+/// as [`Base::resolve`] writes them.
+pub(crate) fn spells(spelled: &str, normal: &str) -> bool {
+    is_dotless_path(spelled) && respelled(spelled).as_deref().unwrap_or(spelled) == normal
+}
+
+/// The bytes `s` stands for, every escape decoded: `a+b` and `a%2Bb` are the
+/// same bytes, though not the same path in the normal form.
+pub(crate) fn decoded(s: &str) -> impl Iterator<Item = u8> + '_ {
+    let b = s.as_bytes();
+    let mut i = 0;
+    core::iter::from_fn(move || {
+        let c = *b.get(i)?;
+        let v = if c == b'%' { escaped(b, i) } else { None };
+        i += if v.is_some() { 3 } else { 1 };
+        Some(v.unwrap_or(c))
+    })
 }
 
 impl Base {
@@ -337,14 +417,43 @@ impl Base {
     /// URL must be this scheme and authority; a `//host` reference must be
     /// this authority; a path or relative reference is resolved against the
     /// base's path. `max` is the longest href accepted.
+    ///
+    /// The path is in its normal form, the one to compare: escapes in upper
+    /// case, and in the path one for a letter, digit, `-._~`, `:` or `@` is
+    /// written as the character. Decoding `%40` and `%3A` goes past RFC 3986
+    /// section 6.2.2 (`@` and `:` are delimiters there): it is the
+    /// protocol-based normalisation of section 6.2.4, which holds on a server
+    /// that decodes a path before it looks it up, as every one checked does.
+    /// A request sends the server's own spelling instead ([`Base::spelled`]).
     pub fn resolve(&self, href: &str, max: usize) -> Result<String, Error> {
+        self.resolve_both(href, max).map(|(normal, _)| normal)
+    }
+
+    /// Where `href` points, as [`Base::resolve`] says, with its escapes as
+    /// written (the dot segments still go): the server's own spelling, to send
+    /// back to it. A server that keys by the bytes of a path, not what they
+    /// decode to, knows a member only by those.
+    pub fn spelled(&self, href: &str, max: usize) -> Result<String, Error> {
         if href.len() > max {
             return Err(Error::TooLong { what: "href", max });
         }
-        self.resolve_inner(href).map_err(Error::Href)
+        self.locate(href).map_err(Error::Href)
     }
 
-    fn resolve_inner(&self, href: &str) -> Result<String, Fault> {
+    /// [`Base::resolve`], and [`Base::spelled`] when it is not the same.
+    pub(crate) fn resolve_both(
+        &self,
+        href: &str,
+        max: usize,
+    ) -> Result<(String, Option<String>), Error> {
+        let spelled = self.spelled(href, max)?;
+        Ok(match respelled(&spelled) {
+            Some(normal) => (normal, Some(spelled)),
+            None => (spelled, None),
+        })
+    }
+
+    fn locate(&self, href: &str) -> Result<String, Fault> {
         if href.is_empty() {
             return Err(Fault::BadChar);
         }
@@ -367,14 +476,14 @@ impl Base {
             } else {
                 String::from(path)
             };
-            return dots(&path);
+            return dots_spelled(&path);
         }
         if scheme_of(href).is_some() {
             // `https:foo`: a scheme and no authority.
             return Err(Fault::Origin);
         }
         if rest.starts_with('/') {
-            return dots(rest);
+            return dots_spelled(rest);
         }
         let merged = if rest.starts_with('?') {
             let base = self.path.split('?').next().unwrap_or("/");
@@ -384,6 +493,6 @@ impl Base {
             let dir = &base[..base.rfind('/').map_or(0, |i| i + 1)];
             alloc::format!("{dir}{rest}")
         };
-        dots(&merged)
+        dots_spelled(&merged)
     }
 }

@@ -158,6 +158,10 @@ name = "amdvi"
 version = "0.1.0-dev"
 
 [[package]]
+name = "amlscan"
+version = "0.1.0-dev"
+
+[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1870,6 +1874,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaicsp"
+version = "0.1.0-dev"
+dependencies = [
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "kaidav"
 version = "0.1.0-dev"
 dependencies = [
@@ -1924,6 +1935,10 @@ version = "0.1.0-dev"
 
 [[package]]
 name = "kaiicc"
+version = "0.1.0-dev"
+
+[[package]]
+name = "kaiidbkey"
 version = "0.1.0-dev"
 
 [[package]]
@@ -2091,11 +2106,37 @@ name = "kaiscsi"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaisession"
+version = "0.1.0-dev"
+
+[[package]]
+name = "kaisheet"
+version = "0.1.0-dev"
+dependencies = [
+ "kaidoc",
+]
+
+[[package]]
+name = "kaishot"
+version = "0.1.0-dev"
+dependencies = [
+ "kaimedia",
+]
+
+[[package]]
 name = "kaisniff"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaisrcset"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaisse"
+version = "0.1.0-dev"
+
+[[package]]
+name = "kaistorage"
 version = "0.1.0-dev"
 
 [[package]]
