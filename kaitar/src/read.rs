@@ -6,7 +6,7 @@ use kaizip::names::{self, Names};
 use kaizip::{Kind, Unpack};
 use std::collections::BTreeSet;
 
-use crate::header::{self, BLOCK, Format, Header, Pax};
+use crate::header::{self, BLOCK, Header, Pax};
 use crate::source::Source;
 use crate::{Error, Limits};
 
@@ -53,8 +53,7 @@ fn special(kind: u8) -> Option<&'static str> {
         b'S' => "a sparse file",
         b'D' => "a GNU directory dump",
         b'M' => "part of a multi-volume archive",
-        b'V' => "a volume label",
-        b'0' | b'\0' | b'7' | b'5' | b'L' | b'K' | b'x' | b'g' => return None,
+        b'0' | b'\0' | b'7' | b'5' | b'L' | b'K' | b'x' | b'X' | b'g' | b'V' => return None,
         _ => "an entry of an unknown type",
     })
 }
@@ -77,6 +76,18 @@ fn walk(
     let mut pending = Pending::default();
     let (mut count, mut total) = (0usize, 0u64);
     let mut names = Names::default();
+    let mut folders = BTreeSet::new();
+    let mut global_mtime = None;
+    let counted = |count: &mut usize| {
+        *count += 1;
+        match *count > limits.max_entries {
+            true => Err(Error::TooManyEntries {
+                count: *count,
+                max: limits.max_entries,
+            }),
+            false => Ok(()),
+        }
+    };
     loop {
         if !src.fill(&mut block)? {
             return Err(Error::Truncated);
@@ -87,7 +98,7 @@ fn walk(
                     why: "a long name or pax header has no entry after it",
                 });
             }
-            return src.finish();
+            return end(&mut src, at);
         }
         let head = Header::parse(&block, at)?;
         at += BLOCK as u64;
@@ -102,11 +113,6 @@ fn walk(
         }
         match head.kind {
             b'L' | b'K' => {
-                if head.format != Format::Gnu {
-                    return Err(Error::Chain {
-                        why: "a GNU long name is in a header that is not GNU's",
-                    });
-                }
                 if head.size > names::MAX_NAME as u64 + 1 {
                     return Err(Error::Name {
                         name: String::from("a long name"),
@@ -134,7 +140,14 @@ fn walk(
                 }
                 continue;
             }
-            b'x' | b'g' => {
+            b'V' => {
+                // A volume label names the archive, not an entry: skipped,
+                // and counted so labels cannot repeat without end.
+                counted(&mut count)?;
+                skip(&mut src, padded)?;
+                continue;
+            }
+            b'x' | b'X' | b'g' => {
                 if head.size > limits.max_pax {
                     return Err(Error::Pax {
                         why: "it is too long",
@@ -147,7 +160,7 @@ fn walk(
                 })?;
                 skip(&mut src, padded - head.size)?;
                 let pax = header::pax(&data)?;
-                if head.kind == b'x' {
+                if head.kind != b'g' {
                     if pending.pax.replace(pax).is_some() {
                         return Err(Error::Chain {
                             why: "two pax headers in a row",
@@ -159,13 +172,8 @@ fn walk(
                             why: "a global header sets a name or a size",
                         });
                     }
-                    count += 1;
-                    if count > limits.max_entries {
-                        return Err(Error::TooManyEntries {
-                            count,
-                            max: limits.max_entries,
-                        });
-                    }
+                    global_mtime = pax.mtime.or(global_mtime);
+                    counted(&mut count)?;
                 }
                 continue;
             }
@@ -201,7 +209,20 @@ fn walk(
                 name: names::shown(raw.as_bytes()),
             });
         }
-        let (path, dir) = names::check(&raw, &zip_limits)?;
+        let name = strip_dot(&raw);
+        if name.is_empty() && !raw.is_empty() && (head.kind == b'5' || raw.ends_with('/')) {
+            // The archive's own root, `./` (`tar -C dir -czf x.tgz .`): not
+            // an entry, but counted.
+            if head.size != 0 {
+                return Err(Error::Damaged {
+                    name: raw,
+                    why: "a folder says it holds data",
+                });
+            }
+            counted(&mut count)?;
+            continue;
+        }
+        let (path, dir) = names::check(if name.is_empty() { &raw } else { name }, &zip_limits)?;
         let dir = dir || head.kind == b'5';
         if dir && head.size != 0 {
             return Err(Error::Damaged {
@@ -209,13 +230,7 @@ fn walk(
                 why: "a folder says it holds data",
             });
         }
-        count += 1;
-        if count > limits.max_entries {
-            return Err(Error::TooManyEntries {
-                count,
-                max: limits.max_entries,
-            });
-        }
+        counted(&mut count)?;
         if head.size > limits.max_entry {
             return Err(Error::TooLarge {
                 name: path,
@@ -232,11 +247,22 @@ fn walk(
             });
         }
         names.take(&path, dir)?;
+        // The folders a name implies are made too, so they are counted: deep
+        // names could otherwise make far more folders than entries.
+        for (i, _) in path.match_indices('/') {
+            if !folders.contains(&path[..i]) {
+                folders.insert(String::from(&path[..i]));
+                counted(&mut count)?;
+            }
+        }
+        if dir {
+            folders.insert(path.clone());
+        }
         let entry = Entry {
             path,
             kind: if dir { Kind::Folder } else { Kind::File },
             size: head.size,
-            mtime: pax.mtime.unwrap_or(head.mtime),
+            mtime: pax.mtime.or(global_mtime).unwrap_or(head.mtime),
         };
         let mut data = Data {
             src: &mut src,
@@ -260,6 +286,47 @@ impl Data<'_, '_> {
         self.left -= n;
         self.src.take(n, each)
     }
+}
+
+/// `raw` without its leading `./` parts (`./a`, `././a`), and `.` as nothing:
+/// how `tar -C dir -cf x.tar .` names entries. `.` and `..` anywhere else
+/// are still refused by the name check.
+fn strip_dot(raw: &str) -> &str {
+    let mut name = raw;
+    while let Some(rest) = name.strip_prefix("./") {
+        name = rest;
+    }
+    if name == "." { "" } else { name }
+}
+
+/// The record size tar writes in (20 blocks): what follows two zero blocks
+/// up to its end is ignored.
+const RECORD: u64 = 10240;
+
+/// The archive's end, at the zero block at `at`. One zero block, then
+/// nothing, is taken. Two are its end proper, and the rest of the record
+/// they end is ignored (some writers leave junk there). Past that, or after
+/// one zero block, only zeros may follow, so no entry can hide after the end.
+fn end(src: &mut Source, at: u64) -> Result<(), Error> {
+    let mut block = [0u8; BLOCK];
+    if !src.fill(&mut block)? {
+        return src.finish();
+    }
+    if !header::is_zero(&block) {
+        return Err(Error::NotTar("there is data after its end"));
+    }
+    let after = at + 2 * BLOCK as u64;
+    let record_end = after.div_ceil(RECORD) * RECORD;
+    let mut left = record_end - after;
+    while left > 0 {
+        let want = left.min(BLOCK as u64) as usize;
+        let n = src.read(&mut block[..want])?;
+        if n == 0 {
+            break;
+        }
+        left -= n as u64;
+    }
+    src.finish()
 }
 
 fn utf8(name: Vec<u8>) -> Result<String, Error> {

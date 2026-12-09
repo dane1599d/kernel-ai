@@ -8,6 +8,9 @@ use crate::{Error, Limits};
 
 /// Inflated bytes held at a time.
 const OUT: usize = 64 * 1024;
+/// The most NULs taken after a gzip member (padding to a block or record by
+/// whatever wrote it).
+const MAX_GZIP_PAD: usize = 64 * 1024;
 
 /// RFC 1952's flag bits.
 const FHCRC: u8 = 0x02;
@@ -192,7 +195,8 @@ impl Gzip<'_> {
             return Err(Error::Gzip("its size is wrong"));
         }
         self.at += 8;
-        if self.at != self.input.len() {
+        let after = &self.input[self.at..];
+        if after.len() > MAX_GZIP_PAD || after.iter().any(|&b| b != 0) {
             return Err(Error::Gzip("there are bytes after its stream"));
         }
         self.done = true;

@@ -7,7 +7,7 @@ pub(crate) const BLOCK: usize = 512;
 
 /// A header's format, from its magic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Format {
+enum Format {
     /// POSIX ustar (`ustar\0` `00`), which pax extends: the prefix field is
     /// the front of the name.
     Ustar,
@@ -18,7 +18,6 @@ pub(crate) enum Format {
 /// A header, checked: its checksum, magic and size.
 #[derive(Debug, Clone)]
 pub(crate) struct Header {
-    pub(crate) format: Format,
     /// The name as the header has it (ustar: prefix, `/`, name), as bytes.
     pub(crate) name: Vec<u8>,
     pub(crate) size: u64,
@@ -121,9 +120,11 @@ impl Header {
         if stored != unsigned && i64::try_from(stored).ok() != Some(signed) {
             return Err(Error::Checksum { at });
         }
-        let format = match (&block[257..263], &block[263..265]) {
-            (b"ustar\0", b"00") => Format::Ustar,
-            (b"ustar ", b" \0") => Format::Gnu,
+        // The version is not checked: writers put `00`, ` \0`, `0\0` (Ant)
+        // and others there.
+        let format = match &block[257..263] {
+            b"ustar\0" => Format::Ustar,
+            b"ustar " => Format::Gnu,
             _ => return Err(Error::NotTar("a header is not ustar, pax or GNU")),
         };
         let mut name = Vec::new();
@@ -142,7 +143,6 @@ impl Header {
         let size = octal(&block[124..136]).map_err(|b| number("size", b))?;
         let mtime = mtime(&block[136..148]).map_err(|b| number("time", b))?;
         Ok(Header {
-            format,
             size,
             mtime,
             kind: block[156],
@@ -236,5 +236,7 @@ fn seconds(v: &[u8]) -> Result<i64, Error> {
         .ok()
         .and_then(|s| s.parse().ok())
         .ok_or(bad)?;
-    Ok(if neg { -n } else { n })
+    // Whole seconds, rounded down: -1.5 is -2.
+    let below = neg && frac.iter().skip(1).any(|&d| d != b'0');
+    Ok(if neg { -n - i64::from(below) } else { n })
 }

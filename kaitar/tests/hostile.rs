@@ -25,7 +25,10 @@ fn every_escape_is_refused_in_every_place_a_name_comes_from() {
         "c:x",
         "a\\..\\x",
         "a//b",
-        "./a",
+        "a/./b",
+        "./../x",
+        "./a/../../x",
+        ".//a",
         "a\nb",
         "..",
         "",
@@ -76,7 +79,6 @@ fn links_devices_and_other_kinds_are_refused() {
         (b'6', "a FIFO"),
         (b'S', "a sparse file"),
         (b'D', "a GNU directory dump"),
-        (b'V', "a volume label"),
         (b'M', "part of a multi-volume archive"),
         (b'Z', "an entry of an unknown type"),
     ] {
@@ -178,6 +180,20 @@ fn bad_pax_records_are_refused() {
 }
 
 #[test]
+fn global_headers_that_set_a_size_or_link_are_refused() {
+    for key in ["path", "size", "linkpath"] {
+        let bytes = tar(&[pax(b'g', &[(key, "1")]), file("f", b"")]);
+        assert_eq!(
+            refused(&bytes),
+            Error::Pax {
+                why: "a global header sets a name or a size"
+            },
+            "{key}"
+        );
+    }
+}
+
+#[test]
 fn long_name_chains_are_refused() {
     let looped = tar(&[
         gnu_long(b'L', "a"),
@@ -220,11 +236,19 @@ fn long_name_chains_are_refused() {
             why: "a long name or pax header has no entry after it"
         }
     );
+    // A long name is read whatever the header's magic (Perl's Archive::Tar
+    // writes them in ustar headers), and chained the same.
     let ustar_long = tar(&[
         with_data(header(b"././@LongLink", b'L', 2, false), b"a\0"),
+        with_data(header(b"././@LongLink", b'L', 2, false), b"b\0"),
         file("f", b""),
     ]);
-    assert!(matches!(refused(&ustar_long), Error::Chain { .. }));
+    assert_eq!(
+        refused(&ustar_long),
+        Error::Chain {
+            why: "two long names in a row"
+        }
+    );
     let too_long = tar(&[gnu_long(b'L', &"n".repeat(5000)), gnu_file("f", b"")]);
     assert!(matches!(
         refused(&too_long),
@@ -254,10 +278,25 @@ fn damaged_headers_and_truncated_blocks_are_refused() {
             "gzip cut at {cut}"
         );
     }
-    let mut after = tar(&[file("a", b"1")]);
-    after.extend_from_slice(&file("hidden", b"2"));
+    // After one zero block, an entry would be hidden from a reader that
+    // stops there.
+    let mut after_one = [file("a", b"1"), vec![0; BLOCK]].concat();
+    after_one.extend_from_slice(&file("hidden", b"2"));
     assert_eq!(
-        refused(&after),
+        refused(&after_one),
+        Error::NotTar("there is data after its end")
+    );
+    // After two, the rest of their 10 KiB record is ignored, as tar does; past
+    // the record, only zeros.
+    let mut in_record = tar(&[file("a", b"1")]);
+    in_record.extend_from_slice(&file("junk", b"2"));
+    in_record.resize(10240, 0);
+    assert!(Archive::open(&in_record, Limits::default()).is_ok());
+    let mut past_record = tar(&[file("a", b"1")]);
+    past_record.resize(10240, 0);
+    past_record.extend_from_slice(&file("hidden", b"2"));
+    assert_eq!(
+        refused(&past_record),
         Error::NotTar("there is data after its end")
     );
     let folder_data = tar(&[with_data(header(b"d", b'5', 3, false), b"abc")]);
@@ -344,8 +383,18 @@ fn gzip_bombs_and_damage_are_refused() {
     let mut size = good.clone();
     size[n - 4] ^= 1;
     assert_eq!(refused(&size), Error::Gzip("its size is wrong"));
+    // NULs after the member are padding, up to 64 KiB; anything else is not.
+    let mut nuls = good.clone();
+    nuls.resize(n + 10_000, 0);
+    assert!(Archive::open(&nuls, Limits::default()).is_ok());
+    let mut too_many = good.clone();
+    too_many.resize(n + (64 << 10) + 1, 0);
+    assert_eq!(
+        refused(&too_many),
+        Error::Gzip("there are bytes after its stream")
+    );
     let mut trailing = good.clone();
-    trailing.push(0);
+    trailing.push(1);
     assert_eq!(
         refused(&trailing),
         Error::Gzip("there are bytes after its stream")

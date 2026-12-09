@@ -153,3 +153,91 @@ fn checksums_summed_as_signed_bytes_are_taken() {
     put(&mut h, 148, format!("{signed:06o}\0 ").as_bytes());
     assert!(open(&tar(&[h.to_vec()])).is_ok());
 }
+
+#[test]
+fn dot_slash_names_and_the_root_entry_are_taken() {
+    // `tar -C dir -czf x.tgz .`, as GNU tar, bsdtar and Python write it.
+    let bytes = tar(&[
+        folder("./"),
+        folder("./sub/"),
+        file("./sub/a.txt", b"a"),
+        file("././b.txt", b"b"),
+        gnu_long(b'L', "./c.txt"),
+        gnu_file("x", b"c"),
+        pax(b'x', &[("path", "./d.txt")]),
+        file("y", b"d"),
+        of_kind(".", b'5'),
+    ]);
+    let archive = Archive::open(&bytes, Limits::default()).unwrap();
+    let paths: Vec<_> = archive.entries().iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, ["sub", "sub/a.txt", "b.txt", "c.txt", "d.txt"]);
+    let tree = open(&gzip(&bytes)).unwrap();
+    assert_eq!(tree.files["sub/a.txt"], b"a");
+    // A file named `.` is not a root.
+    assert!(matches!(
+        Archive::open(&tar(&[file(".", b"x")]), Limits::default()),
+        Err(kaitar::Error::Name { .. })
+    ));
+}
+
+#[test]
+fn old_magics_volume_labels_and_solaris_pax_are_read() {
+    // ustar with Ant's `0\0` version, and GNU's magic with another version.
+    let mut ant = header(b"ant.txt", b'0', 1, false);
+    set(&mut ant, 263, b"0\0");
+    let mut gnu = header(b"gnu.txt", b'0', 1, true);
+    set(&mut gnu, 263, b"00");
+    let bytes = tar(&[
+        with_data(header(b"VOLUME 1", b'V', 0, true), b""),
+        with_data(ant, b"a"),
+        with_data(gnu, b"g"),
+        pax(b'X', &[("path", "solaris.txt")]),
+        file("s", b"s"),
+    ]);
+    let tree = open(&bytes).unwrap();
+    assert_eq!(
+        tree.files.keys().collect::<Vec<_>>(),
+        ["ant.txt", "gnu.txt", "solaris.txt"]
+    );
+}
+
+#[test]
+fn a_global_mtime_applies_and_negative_fractions_round_down() {
+    let bytes = tar(&[
+        pax(b'g', &[("mtime", "1000")]),
+        file("a", b""),
+        pax(b'x', &[("mtime", "-1.5")]),
+        file("b", b""),
+        pax(b'x', &[("mtime", "-2.0")]),
+        file("c", b""),
+        pax(b'x', &[("mtime", "7.9")]),
+        file("d", b""),
+    ]);
+    let archive = Archive::open(&bytes, Limits::default()).unwrap();
+    let times: Vec<_> = archive.entries().iter().map(|e| e.mtime).collect();
+    assert_eq!(times, [1000, -2, -2, 7]);
+}
+
+#[test]
+fn implied_folders_count_against_the_entries() {
+    let limits = Limits {
+        max_entries: 9,
+        ..Limits::default()
+    };
+    // 3 files and 6 implied folders (a, a/b, a/b/c, a/b/d, e, e/g): 9.
+    let ok = tar(&[
+        file("a/b/c/f1", b""),
+        file("a/b/d/f2", b""),
+        file("e/g/f3", b""),
+    ]);
+    assert_eq!(Archive::open(&ok, limits).unwrap().plan().len(), 9);
+    let over = tar(&[
+        file("a/b/c/f1", b""),
+        file("a/b/d/f2", b""),
+        file("e/g/h/f3", b""),
+    ]);
+    assert!(matches!(
+        Archive::open(&over, limits),
+        Err(kaitar::Error::TooManyEntries { count: 10, max: 9 })
+    ));
+}

@@ -69,7 +69,8 @@ fn long_names_and_pax_headers_that_are_really_long_are_never_held() {
 
 #[test]
 fn many_entries_cost_in_proportion_to_their_count() {
-    let n = 10_000;
+    // 9,950 files and the 50 folders they imply: the cap.
+    let n = 9_950;
     let parts: Vec<_> = (0..n)
         .map(|i| file(&format!("dir{}/file{i}", i % 50), b"x"))
         .collect();
@@ -80,4 +81,39 @@ fn many_entries_cost_in_proportion_to_their_count() {
     // An entry in the list and its name in the duplicate check: about 200
     // bytes each, with their names.
     assert!(peak < FIXED + 300 * n, "{peak} bytes for {n} entries");
+}
+
+#[test]
+fn deep_names_cannot_imply_more_folders_than_the_cap() {
+    // Each file 31 folders deep, none shared: 32 steps a file.
+    let deep = |i: usize| {
+        let dirs: Vec<String> = (0..31).map(|d| format!("d{i}x{d}")).collect();
+        [
+            gnu_long(b'L', &format!("{}/f", dirs.join("/"))),
+            gnu_file("f", b""),
+        ]
+        .concat()
+    };
+    let fits: Vec<_> = (0..300).map(deep).collect();
+    let bytes = gzip(&tar(&fits));
+    let archive = Archive::open(&bytes, Limits::default()).unwrap();
+    let (plan, peak) = hostile::peak_alloc(|| archive.plan());
+    assert_eq!(plan.len(), 300 * 32);
+    assert!(
+        peak < 2000 * plan.len(),
+        "{peak} bytes for {} steps",
+        plan.len()
+    );
+    let (r, peak) = hostile::peak_alloc(|| {
+        let mut tree = kaitar::Tree::default();
+        archive.extract(&mut tree).map(|_| tree.folders.len())
+    });
+    assert_eq!(r, Ok(300 * 31));
+    assert!(peak < FIXED + 2000 * plan.len(), "{peak} bytes extracting");
+    // 400 such files would be 12,800 steps: refused, before the plan exists.
+    let over: Vec<_> = (0..400).map(deep).collect();
+    let bytes = gzip(&tar(&over));
+    let (r, peak) = hostile::peak_alloc(|| Archive::open(&bytes, Limits::default()).err());
+    assert!(matches!(r, Some(Error::TooManyEntries { .. })));
+    assert!(peak < FIXED + 2000 * 10_000, "{peak} bytes");
 }
