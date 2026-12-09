@@ -54,11 +54,11 @@ type KernelController = Controller<KernelHost, Mmio>;
 pub const JACK_ROUND_MS: u64 = 250;
 /// How long [`shutdown`] waits for the running controllers, which a round of
 /// jack service holds while it services each in turn. For each, after a
-/// command went unanswered, the rings are started again first: their waits
-/// and the vendor's read back, up to about 300 ms when they time out. Then
-/// come a few dozen commands, each answered within 10 ms or the round ends
-/// (its rings' stop waited up to 100 ms). Past the wait, [`shutdown`] says
-/// so and stops none.
+/// command went unanswered, the rings are started again first: their waits,
+/// the vendor's read back and the 10 ms after it for a late answer, up to
+/// about 320 ms when they time out. Then come a few dozen commands, each
+/// answered within 10 ms or the round ends (its rings' stop waited up to
+/// 100 ms). Past the wait, [`shutdown`] says so and stops none.
 const SHUTDOWN_WAIT_NS: u64 = 1_000_000_000;
 
 /// A controller left running: the one playing the tone, and each one whose
@@ -70,6 +70,27 @@ struct Running {
     tone: Option<Tone>,
     /// Its jacks, while they are serviced, and the rounds failed in a row.
     jacks: Option<JackService>,
+}
+
+impl Running {
+    /// `controller`, left running for its tone or its jacks or both. Its
+    /// jack service learns whether a tone plays from `tone` itself, here
+    /// alone: giving up stops a controller kept for its jacks alone, and
+    /// leaves one playing the tone running.
+    fn new(
+        name: &str,
+        controller: KernelController,
+        tone: Option<Tone>,
+        jacks: Option<Jacks>,
+    ) -> Running {
+        let jacks = jacks.map(|jacks| JackService::new(jacks, tone.is_some()));
+        Running {
+            name: String::from(name),
+            controller,
+            tone,
+            jacks,
+        }
+    }
 }
 
 static RUNNING: Mutex<Vec<Running>> = Mutex::new(Vec::new());
@@ -237,12 +258,8 @@ fn start(function: &Function, tone: bool) -> Result<Option<Running>, hda::Error>
         );
         if let Some(jacks) = jacks {
             // Kept running for its jacks: the rings only, no stream.
-            return Ok(Some(Running {
-                name: function.name.clone(),
-                controller,
-                tone: None,
-                jacks: Some(JackService::new(jacks, false)),
-            }));
+            let running = Running::new(&function.name, controller, None, Some(jacks));
+            return Ok(Some(running));
         }
         // Stopped, no DMA left pointed at memory; the controller is dropped.
         if let Err(why) = controller.stop() {
@@ -275,12 +292,8 @@ fn start(function: &Function, tone: bool) -> Result<Option<Running>, hda::Error>
     // After the tone is queued, so the tone's path is as it was; the jacks
     // then move it between headphones and speakers like any other.
     let jacks = jacks(&function.name, &mut controller, &opened);
-    Ok(Some(Running {
-        name: function.name.clone(),
-        controller,
-        tone: Some(tone),
-        jacks: jacks.map(|jacks| JackService::new(jacks, true)),
-    }))
+    let running = Running::new(&function.name, controller, Some(tone), jacks);
+    Ok(Some(running))
 }
 
 /// The controller, the codec and the output path, one line each.

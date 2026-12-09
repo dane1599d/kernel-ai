@@ -444,12 +444,75 @@ mod tests {
 
     /// The body of the kernel function whose line starts `signature`, to its
     /// closing brace at the start of a line.
-    fn body_of(source: &'static str, signature: &str) -> &'static str {
+    fn body_of<'a>(source: &'a str, signature: &str) -> &'a str {
         let start = source
             .find(&format!("\n{signature}"))
             .unwrap_or_else(|| panic!("no {signature:?} in the kernel"));
         let body = &source[start + 1..];
         &body[..body.find("\n}\n").expect("the function ends")]
+    }
+
+    /// `body`'s lines of code, trimmed, after its signature: blank lines and
+    /// comments left out, so a call commented out is no call.
+    fn code_lines(body: &str) -> Vec<&str> {
+        let lines = body.lines().skip(1).map(str::trim);
+        lines
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .collect()
+    }
+
+    /// Whether each orderly way down in `efi` (the source of efi.rs) stops
+    /// HD Audio, on every path, before it turns interrupts off: the call a
+    /// whole line of its own, and only plain statements before it, none of
+    /// them a way out (no block, no reset). Neither the fault path nor the
+    /// reset it ends in stops it.
+    fn orderly_resets_stop_hd_audio(efi: &str) -> Result<(), String> {
+        for name in ["reset", "reset_after_calls", "power_off_after_calls"] {
+            let lines = code_lines(body_of(efi, &format!("pub fn {name}() -> ! {{")));
+            let stopped = lines.iter().position(|&l| l == "crate::hda::shutdown();");
+            let off = lines.iter().position(|&l| l == "interrupts::disable();");
+            let Some(stopped) = stopped.filter(|&s| off.is_some_and(|o| s < o)) else {
+                return Err(format!(
+                    "efi::{name} does not stop HD Audio before interrupts go off"
+                ));
+            };
+            let out = lines[..stopped]
+                .iter()
+                .find(|l| !l.ends_with(';') || l.contains("reset_now"));
+            if let Some(line) = out {
+                return Err(format!(
+                    "efi::{name} may go down before it stops HD Audio: {line:?}"
+                ));
+            }
+        }
+        let fault = code_lines(body_of(efi, "pub fn reset_after_fault() -> ! {"));
+        if !fault.contains(&"interrupts::disable();") {
+            return Err("efi::reset_after_fault leaves interrupts on".into());
+        }
+        for name in ["pub fn reset_after_fault", "fn reset_now"] {
+            let body = code_lines(body_of(efi, &format!("{name}() -> ! {{")));
+            if body.iter().any(|l| l.contains("hda::shutdown")) {
+                return Err(format!("efi::reset_after_fault stops HD Audio ({name})"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `hda::shutdown` in `hda` (the source of the kernel's hda.rs)
+    /// turns a controller's unsolicited responses off, a whole line of its
+    /// own, with only plain statements between it and the stop.
+    fn hd_audio_shutdown_turns_unsolicited_off(hda: &str) -> Result<(), String> {
+        let lines = code_lines(body_of(hda, "pub fn shutdown() {"));
+        let off = lines
+            .iter()
+            .position(|&l| l == "r.controller.disable_unsolicited();");
+        let stop = lines.iter().position(|l| l.contains("r.controller.stop()"));
+        match (off, stop) {
+            (Some(o), Some(s)) if o < s && lines[o + 1..s].iter().all(|l| l.ends_with(';')) => {
+                Ok(())
+            }
+            _ => Err("hda::shutdown stops a controller with unsolicited responses on".into()),
+        }
     }
 
     /// Each orderly way down stops the HD Audio controllers before it turns
@@ -460,21 +523,7 @@ mod tests {
     #[test]
     fn every_orderly_reset_stops_hd_audio_before_interrupts_go_off() {
         let efi = include_str!("../../../kernel/src/efi.rs");
-        for name in ["reset", "reset_after_calls", "power_off_after_calls"] {
-            let body = body_of(efi, &format!("pub fn {name}() -> ! {{"));
-            let stopped = body.find("crate::hda::shutdown();");
-            let off = body.find("interrupts::disable();");
-            assert!(
-                matches!((stopped, off), (Some(s), Some(o)) if s < o),
-                "efi::{name} does not stop HD Audio before interrupts go off"
-            );
-        }
-        let fault = body_of(efi, "pub fn reset_after_fault() -> ! {");
-        assert!(fault.contains("interrupts::disable();"));
-        assert!(
-            !fault.contains("hda::shutdown"),
-            "efi::reset_after_fault stops HD Audio"
-        );
+        orderly_resets_stop_hd_audio(efi).unwrap_or_else(|why| panic!("{why}"));
     }
 
     /// `hda::shutdown` turns each controller's unsolicited responses off
@@ -484,12 +533,97 @@ mod tests {
     #[test]
     fn hd_audio_shutdown_turns_unsolicited_responses_off_before_each_stop() {
         let hda = include_str!("../../../kernel/src/hda.rs");
-        let body = body_of(hda, "pub fn shutdown() {");
-        let off = body.find("r.controller.disable_unsolicited();");
-        let stop = body.find("r.controller.stop()");
+        hd_audio_shutdown_turns_unsolicited_off(hda).unwrap_or_else(|why| panic!("{why}"));
+    }
+
+    /// The two checks above over edited copies of the kernel's source: each
+    /// way PR 2148's review (r431) found to pass them with HD Audio left
+    /// running (the call commented out, behind `if false`, after an early
+    /// reset, and the unsolicited responses' turning off commented out)
+    /// fails them now, as does a stop of HD Audio in the fault path's reset.
+    #[test]
+    fn the_hd_audio_shutdown_checks_fail_on_each_way_around_them() {
+        let efi = include_str!("../../../kernel/src/efi.rs");
+        let call = "    crate::hda::shutdown();\n    crate::nvme::shutdown();\n";
+        let in_reset = |with: &str| {
+            efi.replacen(
+                call,
+                &call.replacen("    crate::hda::shutdown();", with, 1),
+                1,
+            )
+        };
+        let early =
+            "pub fn reset() -> ! {\n    if crate::test_boot() {\n        reset_now()\n    }\n";
+        let efis = [
+            ("commented out", in_reset("    // crate::hda::shutdown();")),
+            (
+                "behind if false",
+                in_reset("    if false { crate::hda::shutdown(); }"),
+            ),
+            (
+                "in a block",
+                in_reset("    if false {\n        crate::hda::shutdown();\n    }"),
+            ),
+            (
+                "an early reset",
+                efi.replacen("pub fn reset() -> ! {\n", early, 1),
+            ),
+            (
+                "stopped in the fault path's reset",
+                efi.replacen(
+                    "fn reset_now() -> ! {\n",
+                    "fn reset_now() -> ! {\n    crate::hda::shutdown();\n",
+                    1,
+                ),
+            ),
+        ];
+        assert_eq!(orderly_resets_stop_hd_audio(efi), Ok(()));
+        for (how, edited) in &efis {
+            assert_ne!(edited, efi, "{how}: the edit does not apply");
+            assert!(
+                orderly_resets_stop_hd_audio(edited).is_err(),
+                "{how}: passes"
+            );
+        }
+        let hda = include_str!("../../../kernel/src/hda.rs");
+        let off = "        r.controller.disable_unsolicited();\n";
+        let hdas = [
+            (
+                "commented out",
+                "        // r.controller.disable_unsolicited();\n",
+            ),
+            (
+                "in a block",
+                "        if false {\n            r.controller.disable_unsolicited();\n        }\n",
+            ),
+        ];
+        assert_eq!(hd_audio_shutdown_turns_unsolicited_off(hda), Ok(()));
+        for (how, with) in hdas {
+            let edited = hda.replacen(off, with, 1);
+            assert_ne!(edited, hda, "{how}: the edit does not apply");
+            let checked = hd_audio_shutdown_turns_unsolicited_off(&edited);
+            assert!(checked.is_err(), "{how}: passes");
+        }
+    }
+
+    /// The kernel tells a controller's jack service whether a tone plays from
+    /// the controller's own tone, in one place: two literals once could be
+    /// swapped and pass every test, leaving a controller kept for its jacks
+    /// alone running past shutdown, or the tone stopped (PR 2148's review,
+    /// r431).
+    #[test]
+    fn the_jack_service_knows_the_tone_from_the_controllers_own() {
+        let hda = include_str!("../../../kernel/src/hda.rs");
+        let lines = code_lines(hda);
+        let made: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.contains("JackService::new("))
+            .collect();
+        assert_eq!(made.len(), 1, "JackService made in {} places", made.len());
         assert!(
-            matches!((off, stop), (Some(o), Some(s)) if o < s),
-            "hda::shutdown stops a controller with unsolicited responses on"
+            made[0].contains("JackService::new(jacks, tone.is_some())"),
+            "{:?}",
+            made[0]
         );
     }
 

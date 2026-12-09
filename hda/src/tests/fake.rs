@@ -1,10 +1,14 @@
 //! The fake controller and codec the driver's tests run over: a register
-//! file that runs the CORB into a codec when CORBWP moves, writes the RIRB,
-//! and reads a running stream's BDL as a device would. Included by `tests.rs`
-//! and by the `hda_codec` fuzz target (`fuzz/fuzz_targets/hda_codec.rs`), so
-//! it names the driver by `hda::` only.
+//! file that runs the CORB into a codec when CORBWP moves, writes the RIRB
+//! (each answer at once, or after the link's delay: `link.rs`), and reads a
+//! running stream's BDL as a device would. Included by `tests.rs` and by the
+//! `hda_codec` fuzz target (`fuzz/fuzz_targets/hda_codec.rs`), so it names
+//! the driver by `hda::` only.
 
 #![allow(dead_code)]
+
+#[path = "link.rs"]
+mod link;
 
 use core::cell::{Cell, RefCell};
 use core::ptr::NonNull;
@@ -245,8 +249,10 @@ pub struct State {
     /// writes it to the RIRB before the next answer, across a stop and start
     /// of the rings, instead of dropping it.
     pub holds_late: bool,
-    /// The late answer kept.
-    pub late: Option<u32>,
+    /// The late answer kept: (command, value).
+    pub late: Option<(usize, u32)>,
+    /// Link time, answers on their way, and which answer each command took.
+    pub link: link::Link,
     /// What a running stream played: (format, tag, the BDL's buffers' bytes).
     pub played: Option<(u16, u8, Vec<u8>)>,
     pub corb_size: u8,
@@ -308,6 +314,7 @@ impl FakeRegs {
             sticky_rp_reset: true,
             holds_late: false,
             late: None,
+            link: link::Link::default(),
             played: None,
             corb_size: 0x42,
             commands: 0,
@@ -394,6 +401,7 @@ impl State {
             at.add(1).write(high);
         }
         self.put(RIRBWP, 2, wp);
+        self.link.unread.push_back((unsolicited, 0));
         self.responses = self.responses.saturating_add(1);
         if self.count_reached() && self.get(RIRBCTL, 1) as u8 & RIRBCTL_RINTCTL != 0 {
             let sts = self.get(RIRBSTS, 1) | u64::from(RIRBSTS_RINTFL);
@@ -446,14 +454,17 @@ impl State {
                 cmd >> 28
             );
             self.commands += 1;
+            let command = self.command_at(rp);
+            self.link.words.insert(command, cmd);
             if self.codec.silent {
                 if self.holds_late {
-                    self.late = Some(self.codec.answer((cmd >> 20) as u8, cmd & 0xF_FFFF));
+                    let value = self.codec.answer((cmd >> 20) as u8, cmd & 0xF_FFFF);
+                    self.late = Some((command, value));
                 }
                 continue;
             }
-            if let Some(late) = self.late.take() {
-                self.respond(late, false);
+            if let Some((late, value)) = self.late.take() {
+                self.write_answer(late, value);
             }
             if self.unsolicited {
                 self.respond(0xDEAD_BEEF, true);
@@ -467,7 +478,7 @@ impl State {
             let garbage = self.hostile_rirb.is_some() && !self.chaos().is_multiple_of(3);
             match garbage {
                 true => self.garbage(),
-                false => self.respond(value, false),
+                false => self.send_answer(command, value),
             }
         }
         self.put(CORBRP, 2, u64::from(rp));
@@ -501,6 +512,7 @@ impl State {
 impl FakeRegs {
     pub fn write(&self, at: u64, n: usize, value: u64) {
         let mut s = self.state();
+        s.tick();
         s.writes.push((at, value));
         let stream_ctl = at >= SD_BASE && (at - SD_BASE) % SD_STRIDE == SD_CTL0;
         let value = match (s.stuck, at) {
@@ -527,6 +539,7 @@ impl FakeRegs {
                 }
             }
             RIRBSTS => {
+                s.entry_read();
                 let old = s.get(at, n);
                 s.put(at, n, old & !value);
                 if old & value & u64::from(RIRBSTS_RINTFL) != 0 {
@@ -545,6 +558,14 @@ impl FakeRegs {
             RIRBWP => {
                 if value & u64::from(RIRBWP_RST) != 0 {
                     s.put(RIRBWP, 2, 0);
+                    s.rirb_reset();
+                }
+            }
+            RIRBCTL => {
+                let ran = s.get(RIRBCTL, 1) as u8 & RING_RUN != 0;
+                s.put(at, n, value);
+                if !ran && value as u8 & RING_RUN != 0 {
+                    s.rirb_runs();
                 }
             }
             CORBSIZE | RIRBSIZE => {
@@ -553,6 +574,7 @@ impl FakeRegs {
             }
             CORBWP => {
                 s.put(CORBWP, 2, value);
+                s.command_written(value as u16 & 0xFF);
                 s.run_corb();
             }
             at if at >= SD_BASE && (at - SD_BASE) % SD_STRIDE == SD_STS => {
@@ -573,7 +595,8 @@ impl FakeRegs {
 
 impl Regs for FakeRegs {
     fn read8(&self, offset: u64) -> u8 {
-        let s = self.state();
+        let mut s = self.state();
+        s.tick();
         match offset {
             // The size registers' capability nibble is the controller's.
             CORBSIZE | RIRBSIZE => (s.corb_size & 0xF0) | (s.get(offset, 1) as u8 & 3),
@@ -582,6 +605,7 @@ impl Regs for FakeRegs {
     }
     fn read16(&self, offset: u64) -> u16 {
         let mut s = self.state();
+        s.tick();
         if offset == STATESTS && s.wake_reads > 0 {
             s.wake_reads -= 1;
             return 0;
@@ -589,7 +613,9 @@ impl Regs for FakeRegs {
         s.get(offset, 2) as u16
     }
     fn read32(&self, offset: u64) -> u32 {
-        self.state().get(offset, 4) as u32
+        let mut s = self.state();
+        s.tick();
+        s.get(offset, 4) as u32
     }
     fn write8(&self, offset: u64, value: u8) {
         self.write(offset, 1, value.into());
