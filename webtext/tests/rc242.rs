@@ -73,6 +73,11 @@ fn markers_clear_only_on_their_own_closes() {
     // An object's own end tag clears it: the `b` is gone, as in a browser.
     let page = shown(&format!("{STANDARD}<object><b hidden>x</object>{{}}"));
     assert!(page.unverified, "the b was misnested");
+    // A cell's close clears its formatting, by its end tag or by `</table>`.
+    shown(&format!(
+        "{STANDARD}<table><tr><td><b hidden>x</td></tr></table>{{}}"
+    ));
+    shown(&format!("{STANDARD}<table><tr><td><b hidden>x</table>{{}}"));
     // A cell closed by the next cell's start tag clears its formatting.
     shown(&format!(
         "{STANDARD}<table><tr><td><b hidden>x<td>{{}}</td></tr></table>"
@@ -82,7 +87,16 @@ fn markers_clear_only_on_their_own_closes() {
 // HIGH 3: HTML elements named as MathML or SVG special ones are ordinary.
 #[test]
 fn foreign_special_names_are_ordinary_in_html() {
-    for name in ["mi", "mo", "mn", "ms", "mtext", "annotation-xml", "desc", "foreignobject"] {
+    for name in [
+        "mi",
+        "mo",
+        "mn",
+        "ms",
+        "mtext",
+        "annotation-xml",
+        "desc",
+        "foreignobject",
+    ] {
         let page = hidden(&format!("<{name} hidden><p>A</{name}>{{}}"));
         assert!(page.unverified, "{name}");
     }
@@ -118,9 +132,7 @@ fn cut_values_hide_or_flag() {
     hidden(&format!(
         "{STANDARD}<body bgcolor=#000 text=#fff><font color=\"{refs}\">{{}}</font>"
     ));
-    hidden(&format!(
-        "{STANDARD}<table><tr><td bgcolor=\"{refs}\">{{}}"
-    ));
+    hidden(&format!("{STANDARD}<table><tr><td bgcolor=\"{refs}\">{{}}"));
     let padded = format!("#fff{}", "f".repeat(3000));
     hidden(&format!(
         "{STANDARD}<body bgcolor=#000 text=#fff><font color=\"{padded}\">{{}}</font>"
@@ -169,8 +181,16 @@ fn background_attributes_and_marquee_sizes() {
         };
         assert!(unverified(&html), "{tag}");
     }
-    assert!(!unverified(&format!("{STANDARD}<table background=\" \"><tr><td>x</table>")));
-    for size in ["width=1", "height=0", "width=0.5", "height=\"1px\"", "width=0%"] {
+    assert!(!unverified(&format!(
+        "{STANDARD}<table background=\" \"><tr><td>x</table>"
+    )));
+    for size in [
+        "width=1",
+        "height=0",
+        "width=0.5",
+        "height=\"1px\"",
+        "width=0%",
+    ] {
         hidden(&format!("{STANDARD}<marquee {size}>{{}}</marquee>"));
     }
     let page = shown(&format!("{STANDARD}<marquee width=300>{{}}</marquee>"));
@@ -262,7 +282,10 @@ fn column_backgrounds_flag() {
         "<col background=a.gif>",
         "<colgroup bgcolor=#000></colgroup>",
         &format!("<col style='{}'>", "x".repeat(3000)),
-        &format!("<col{}>", (0..70).map(|i| format!(" a{i}=x")).collect::<String>()),
+        &format!(
+            "<col{}>",
+            (0..70).map(|i| format!(" a{i}=x")).collect::<String>()
+        ),
     ] {
         assert!(
             unverified(&format!("{STANDARD}<table>{col}<tr><td>x</table>")),
@@ -279,6 +302,7 @@ fn column_backgrounds_flag() {
 fn opacity_is_clamped_before_it_multiplies() {
     hidden("<div style='opacity:.3'><p style='opacity:.3;filter:opacity(10)'>{}</p></div>");
     hidden("<p style='opacity:20;filter:opacity(.05)'>{}</p>");
+    hidden("<div style='opacity:.5'><p style='opacity:20;filter:opacity(.15)'>{}</p></div>");
     hidden("<p style='filter:opacity(-1)'>{}</p>");
 }
 
@@ -287,7 +311,9 @@ fn opacity_is_clamped_before_it_multiplies() {
 fn dead_links_name_no_host() {
     for base in ["mailto:a@b.example", "about:blank", "blob:x", "tel:123"] {
         assert_eq!(
-            hosts(&format!("<base href=\"{base}\"><a href=//evil.example/>x</a>")),
+            hosts(&format!(
+                "<base href=\"{base}\"><a href=//evil.example/>x</a>"
+            )),
             [],
             "{base}"
         );
@@ -334,6 +360,7 @@ fn parse_errors_are_unverified() {
     for page in [
         "<p>a</div>",
         "<b><i>a</b></i>",
+        "<b><i>a</b>c",
         "<b><p>a</b>b",
         "<div><span>a</div>",
         "<p>a</br>",

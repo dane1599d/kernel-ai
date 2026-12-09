@@ -125,9 +125,11 @@ pub(super) fn own(tag: &Tag) -> Own {
     // An image over the colour (`background`), or a marquee's box: a size
     // of 1px or less clips its text away, and any other is not read.
     let background = BACKGROUND.contains(&name)
-        && tag
-            .attr("background")
-            .is_some_and(|a| !a.value.trim_matches(|c: char| c.is_ascii_whitespace()).is_empty());
+        && tag.attr("background").is_some_and(|a| {
+            !a.value
+                .trim_matches(|c: char| c.is_ascii_whitespace())
+                .is_empty()
+        });
     let mut marquee_hides = false;
     let mut marquee_sized = false;
     if name == "marquee" {

@@ -196,7 +196,8 @@ fn functional(args: &str, hsl: bool) -> Option<Paint> {
     // place in the comma form.
     let comma = args.contains(',');
     if comma {
-        let fields: alloc::vec::Vec<&str> = args.split(',').map(|f| f.trim_matches(css_ws)).collect();
+        let fields: alloc::vec::Vec<&str> =
+            args.split(',').map(|f| f.trim_matches(css_ws)).collect();
         if !(3..=4).contains(&fields.len())
             || args.contains('/')
             || fields.iter().any(|f| f.is_empty() || f.contains(css_ws))

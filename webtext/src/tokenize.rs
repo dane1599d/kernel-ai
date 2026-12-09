@@ -121,7 +121,12 @@ fn standard_doctype(decl: &[u8]) -> bool {
     let words: Vec<&str> = decl.split_ascii_whitespace().collect();
     matches!(
         words[..],
-        ["html"] | ["html", "system", "\"about:legacy-compat\"" | "'about:legacy-compat'"]
+        ["html"]
+            | [
+                "html",
+                "system",
+                "\"about:legacy-compat\"" | "'about:legacy-compat'"
+            ]
     )
 }
 

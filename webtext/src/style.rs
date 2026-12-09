@@ -193,7 +193,12 @@ pub fn read(style: &str) -> Style {
                         let paint = token.and_then(color::parse);
                         let valid = keyword || (shape.colours <= 1 && !shape.unread);
                         let unread_colour = shape.colours == 1 && paint.is_none();
-                        (paint, token, valid && !unread_colour, shape.image || shape.layers || unread_colour)
+                        (
+                            paint,
+                            token,
+                            valid && !unread_colour,
+                            shape.image || shape.layers || unread_colour,
+                        )
                     }
                 };
                 out.unverified |= !valid || odd || token.is_some_and(color::translucent);
@@ -358,7 +363,11 @@ pub(crate) fn css_ws(c: char) -> bool {
 
 /// Counts the shorthand token `word` (or the function `function`), then
 /// clears both.
-fn end(out: &mut Shorthand, word: &mut alloc::string::String, function: &mut alloc::string::String) {
+fn end(
+    out: &mut Shorthand,
+    word: &mut alloc::string::String,
+    function: &mut alloc::string::String,
+) {
     const KEYWORDS: &[&str] = &[
         "auto",
         "border-box",
@@ -384,8 +393,18 @@ fn end(out: &mut Shorthand, word: &mut alloc::string::String, function: &mut all
         "top",
     ];
     const COLOUR_FUNCTIONS: &[&str] = &[
-        "color", "color-mix", "hsl", "hsla", "hwb", "lab", "lch", "light-dark", "oklab",
-        "oklch", "rgb", "rgba",
+        "color",
+        "color-mix",
+        "hsl",
+        "hsla",
+        "hwb",
+        "lab",
+        "lch",
+        "light-dark",
+        "oklab",
+        "oklch",
+        "rgb",
+        "rgba",
     ];
     let name = core::mem::take(function);
     let word = core::mem::take(word);

@@ -185,9 +185,9 @@ impl Reader<'_> {
     /// active formatting elements to its last marker.
     pub(super) fn close_at(&mut self, at: usize, extra: &[&str]) {
         self.charge((self.stack.len() - at) as u64);
-        let misnested = self.stack[at + 1..].iter().any(|o| {
-            o.ns != Ns::Html || !(has(IMPLIED, &o.name) || extra.contains(&&*o.name))
-        });
+        let misnested = self.stack[at + 1..]
+            .iter()
+            .any(|o| o.ns != Ns::Html || !(has(IMPLIED, &o.name) || extra.contains(&&*o.name)));
         self.page.unverified |= misnested;
         while self.stack.len() > at {
             let top = &self.stack[self.stack.len() - 1];
