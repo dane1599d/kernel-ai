@@ -174,14 +174,37 @@ pub fn output_path(codec: &mut dyn Codec, group: &FunctionGroup) -> Result<Path,
         if best.as_ref().is_some_and(|(d, _)| *d <= device) {
             continue;
         }
-        if let Some(path) = to_dac(codec, group, nid, caps, pin_caps, device)? {
+        if let Some(path) = to_dac(codec, group, nid, caps, pin_caps, device, None)? {
             best = Some((device, path));
         }
     }
     best.map(|(_, path)| path).ok_or(Error::NoOutputPath)
 }
 
-/// Breadth first from `pin` to the nearest analogue DAC, or None.
+/// The shortest path from output pin `pin` to the analogue DAC `dac`, the
+/// same walk as [`output_path`]'s; None when the pin is not an analogue
+/// output pin with a connection list or does not reach that DAC.
+pub fn path_to(
+    codec: &mut dyn Codec,
+    group: &FunctionGroup,
+    pin: u8,
+    dac: u8,
+) -> Result<Option<Path>, Error> {
+    let caps = WidgetCaps(codec.verb(pin, Verb::get_parameter(param::AUDIO_WIDGET_CAP))?);
+    if caps.kind() != Kind::Pin || caps.digital() || !caps.connection_list() {
+        return Ok(None);
+    }
+    let pin_caps = PinCaps(codec.verb(pin, Verb::get_parameter(param::PIN_CAP))?);
+    let device = Config(codec.verb(pin, Verb::get_config_default())?).device();
+    if !pin_caps.output() {
+        return Ok(None);
+    }
+    to_dac(codec, group, pin, caps, pin_caps, device, Some(dac))
+}
+
+/// Breadth first from `pin` to the nearest analogue DAC (`target` when
+/// given), or None.
+#[allow(clippy::too_many_arguments)]
 fn to_dac(
     codec: &mut dyn Codec,
     group: &FunctionGroup,
@@ -189,6 +212,7 @@ fn to_dac(
     pin_widget: WidgetCaps,
     pin_caps: PinCaps,
     device: Device,
+    target: Option<u8>,
 ) -> Result<Option<Path>, Error> {
     // parent[n] is the node that reached n, and at which index of its list;
     // depth[n] is how many hops from the pin. The queue holds each node once.
@@ -207,7 +231,7 @@ fn to_dac(
         head += 1;
         let caps = caps_of[usize::from(nid)];
         let kind = caps.kind();
-        if kind == Kind::Output && !caps.digital() {
+        if kind == Kind::Output && !caps.digital() && target.is_none_or(|t| t == nid) {
             return Ok(Some(walk_back(
                 codec, pin, nid, &parent, &depth, &caps_of, pin_caps, device,
             )?));

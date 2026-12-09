@@ -54,6 +54,17 @@ impl Verb {
         Verb::long(0x70C, value)
     }
 
+    /// The pin control set last: [`PIN_OUT_ENABLE`], [`PIN_HP_ENABLE`], and
+    /// In Enable and VRef, which a change of the first two keeps.
+    pub const fn get_pin_control() -> Verb {
+        Verb::long(0xF07, 0)
+    }
+
+    /// EAPD/BTL as set last: BTL, [`EAPD`] and L/R swap.
+    pub const fn get_eapd() -> Verb {
+        Verb::long(0xF0C, 0)
+    }
+
     /// Unsolicited responses from this node carry `tag` (6 bits); 0 turns
     /// them off.
     pub const fn set_unsolicited_enable(tag: u8) -> Verb {
@@ -311,14 +322,14 @@ pub struct Response {
 }
 
 impl Response {
-    /// From the entry's two 32-bit halves: the response, then the codec
-    /// address (bits 3:0) and the unsolicited flag (bit 4).
     /// An unsolicited response's tag, bits 31:26: the one its node was
     /// given with SET_UNSOLICITED_ENABLE.
     pub fn tag(self) -> u8 {
         (self.value >> 26) as u8
     }
 
+    /// From the entry's two 32-bit halves: the response, then the codec
+    /// address (bits 3:0) and the unsolicited flag (bit 4).
     pub fn from_entry(low: u32, high: u32) -> Response {
         Response {
             value: low,

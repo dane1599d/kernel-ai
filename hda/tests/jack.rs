@@ -206,24 +206,27 @@ fn a_jack_with_no_unsolicited_responses_is_polled() {
         .iter()
         .filter(|&&s| s == (HP_PIN, Verb::execute_pin_sense().bits()))
         .count();
-    assert_eq!(measured, 4, "two at the start and one each round");
+    assert_eq!(measured, 3, "one at the start and one each round");
 }
 
 #[test]
-fn headphones_in_at_start_play_at_once() {
+fn headphones_in_at_start_play_from_the_first_round() {
+    // The start's read is confirmed by the first round's, a round apart.
     let mut codec = laptop();
     codec.node(HP_PIN).sense = vec![true];
     let regs = FakeRegs::new(codec);
     let (mut hda, opened) = open_on(&regs);
-    let (_, route) = hda.jacks(&opened).unwrap();
-    assert_eq!(route, Some(Route::Headphones));
-    // Two first reads that disagree are absent until confirmed.
+    let (mut jacks, route) = hda.jacks(&opened).unwrap();
+    assert_eq!(route, Some(Route::Speakers));
+    assert_eq!(hda.service_jacks(&mut jacks), Ok(Some(Route::Headphones)));
+    // A bounce at the start is not confirmed.
     let mut codec = laptop();
     codec.node(HP_PIN).sense = vec![true, false, false];
     let regs = FakeRegs::new(codec);
     let (mut hda, opened) = open_on(&regs);
     let (mut jacks, route) = hda.jacks(&opened).unwrap();
     assert_eq!(route, Some(Route::Speakers));
+    assert_eq!(hda.service_jacks(&mut jacks), Ok(None));
     assert_eq!(hda.service_jacks(&mut jacks), Ok(None), "absent and agreed");
 }
 
@@ -378,15 +381,17 @@ fn jack_pins_are_capped() {
     assert_eq!(jacks.skipped, 200 - MAX_PINS as u16);
     let tags: Vec<u8> = jacks.pins().iter().map(|p| p.tag).collect();
     assert_eq!(tags, (1..=MAX_PINS as u8).collect::<Vec<_>>());
-    assert_eq!(jacks.start(&mut codec), Ok(Some(Route::Headphones)));
+    assert_eq!(jacks.start(&mut codec), Ok(Some(Route::Speakers)));
     assert_eq!(codec.sense_reads.len(), MAX_PINS, "only kept pins are read");
+    assert_eq!(jacks.poll(&mut codec), Ok(Some(Route::Headphones)));
     // Over the controller, each round within the verb budget.
     let (mut hda, opened) = open_on(&regs);
     let (mut jacks, route) = hda.jacks(&opened).unwrap();
     assert_eq!(
         (jacks.pins().len(), route),
-        (MAX_PINS, Some(Route::Headphones))
+        (MAX_PINS, Some(Route::Speakers))
     );
+    assert_eq!(hda.service_jacks(&mut jacks), Ok(Some(Route::Headphones)));
     for _ in 0..3 {
         assert_eq!(hda.service_jacks(&mut jacks), Ok(None));
     }
@@ -409,12 +414,15 @@ fn a_flood_of_unsolicited_responses_is_held_to_a_bound() {
     let commands = regs.state().commands - before;
     assert_eq!(hda.unsolicited_dropped(), 200 - 16);
     assert_eq!(jacks.ignored.unowned_tag, 8);
-    // Eight events read the pin; the second switched, and the poll did not
-    // read it again.
-    assert_eq!(moved, Some(Route::Headphones));
-    assert_eq!(sense_reads(&regs, HP_PIN), 8);
-    assert!(commands <= 8 + 6, "{commands} commands");
+    // Eight events for the pin: one read it, seven were coalesced, the poll
+    // left it, and nothing switched on one read.
+    assert_eq!(jacks.ignored.coalesced, 7);
+    assert_eq!(moved, None);
+    assert_eq!(sense_reads(&regs, HP_PIN), 1);
+    assert_eq!(commands, 1);
     assert_eq!(hda.next_unsolicited(), None);
+    // The next round's read confirms it.
+    assert_eq!(hda.service_jacks(&mut jacks), Ok(Some(Route::Headphones)));
 }
 
 #[test]
@@ -498,4 +506,133 @@ fn the_jack_code_allocates_nothing() {
         });
         assert_eq!(peak, 0, "{count} pins flapping every {flap}");
     }
+}
+
+#[test]
+fn two_events_for_one_pin_in_a_round_are_one_read() {
+    let regs = FakeRegs::new(laptop());
+    let (mut hda, opened) = open_on(&regs);
+    let (mut jacks, _) = hda.jacks(&opened).unwrap();
+    // A jack bouncing with two responses a round: one read a round, so
+    // t then f in turn, and nothing is confirmed.
+    plug(&regs, HP_PIN, &[true, false, true, false, true, false]);
+    for round in 0..6 {
+        assert!(unsolicited(&regs, 0, 2));
+        assert!(unsolicited(&regs, 0, 2));
+        assert_eq!(hda.service_jacks(&mut jacks), Ok(None), "round {round}");
+    }
+    assert_eq!(sense_reads(&regs, HP_PIN), 6);
+    assert_eq!(jacks.ignored.coalesced, 6);
+    assert_eq!(jacks.route(), Some(Route::Speakers));
+}
+
+#[test]
+fn a_round_handles_only_what_was_held_when_it_began() {
+    // The codec sends the headphones' tag before every answer, so each
+    // command in a round brings another response.
+    let regs = FakeRegs::new(laptop());
+    let (mut hda, opened) = open_on(&regs);
+    let (mut jacks, _) = hda.jacks(&opened).unwrap();
+    regs.state().chatter = Some(2 << 26);
+    assert!(unsolicited(&regs, 0, 2));
+    plug(&regs, HP_PIN, &[true]);
+    for round in 0..20 {
+        let before = regs.state().commands;
+        let moved = hda.service_jacks(&mut jacks);
+        let commands = regs.state().commands - before;
+        assert!(moved.is_ok(), "round {round}: {moved:?}");
+        // One read, and a switch's six commands at most.
+        assert!(commands <= 7, "round {round}: {commands} commands");
+    }
+    assert_eq!(jacks.route(), Some(Route::Headphones));
+    // Every round read the pin once: none was left marked read.
+    assert_eq!(sense_reads(&regs, HP_PIN), 20);
+}
+
+/// Speaker on DAC 2; headphones whose list is `hp_conns`, with DAC 3.
+fn two_dacs(hp_conns: Vec<u16>) -> FakeCodec {
+    let mut c = laptop();
+    c.widget(0x03, DAC | STEREO | POWER);
+    let hp = c.widget(HP_PIN, PIN | STEREO | OUT_AMP | CONN_LIST | UNSOL | POWER);
+    hp.conns = hp_conns;
+    c
+}
+
+#[test]
+fn headphones_on_a_dac_of_their_own_are_not_switched_to() {
+    let regs = FakeRegs::new(two_dacs(vec![0x03]));
+    let (mut hda, opened) = open_on(&regs);
+    assert_eq!(opened.path.dac(), 0x02);
+    let (mut jacks, route) = hda.jacks(&opened).unwrap();
+    assert_eq!((route, jacks.unreachable), (None, 1));
+    assert!(!jacks.pins()[1].sensed);
+    assert_eq!(jacks.pins()[1].tag, 0);
+    plug(&regs, HP_PIN, &[true]);
+    for _ in 0..3 {
+        assert_eq!(hda.service_jacks(&mut jacks), Ok(None));
+    }
+    assert_eq!(sense_reads(&regs, HP_PIN), 0);
+}
+
+#[test]
+fn headphones_get_their_path_to_the_streaming_dac_opened() {
+    // DAC 3 comes first in the pin's list; the stream plays on DAC 2.
+    let regs = FakeRegs::new(two_dacs(vec![0x03, 0x02]));
+    let (mut hda, opened) = open_on(&regs);
+    let (mut jacks, route) = hda.jacks(&opened).unwrap();
+    assert_eq!(route, Some(Route::Speakers));
+    let s = regs.state();
+    assert!(s.codec.sent(HP_PIN, Verb::set_connection_select(1)));
+    assert!(s.codec.sent(HP_PIN, Verb::set_power_state(0)));
+    assert!(!s.codec.sets.iter().any(|&(n, _)| n == 0x03), "DAC 3 left");
+    drop(s);
+    plug(&regs, HP_PIN, &[true]);
+    hda.service_jacks(&mut jacks).unwrap();
+    assert_eq!(hda.service_jacks(&mut jacks), Ok(Some(Route::Headphones)));
+}
+
+#[test]
+fn only_the_output_and_eapd_bits_change() {
+    let mut codec = laptop();
+    // BTL with EAPD on the speaker; In Enable and VRef 80% on the jack.
+    codec.node(SPEAKER_PIN).gets.insert(0xF0C, 0x03);
+    codec.node(HP_PIN).gets.insert(0xF07, 0x24);
+    codec.node(HP_PIN).gets.insert(0xF0C, 0x01);
+    let regs = FakeRegs::new(codec);
+    let (mut hda, opened) = open_on(&regs);
+    let (mut jacks, _) = hda.jacks(&opened).unwrap();
+    assert_eq!(
+        driven(&regs, SPEAKER_PIN),
+        (Some(PIN_OUT_ENABLE), Some(0x03))
+    );
+    assert_eq!(driven(&regs, HP_PIN), (Some(0x24), Some(0x01)));
+    plug(&regs, HP_PIN, &[true]);
+    hda.service_jacks(&mut jacks).unwrap();
+    hda.service_jacks(&mut jacks).unwrap();
+    assert_eq!(driven(&regs, SPEAKER_PIN), (Some(0), Some(0x01)));
+    assert_eq!(
+        driven(&regs, HP_PIN),
+        (Some(0x24 | PIN_OUT_ENABLE | PIN_HP_ENABLE), Some(0x03))
+    );
+}
+
+#[test]
+fn sensed_jacks_are_kept_before_other_pins() {
+    // Ten speakers at the lowest nodes, then the one headphone jack.
+    let mut c = laptop();
+    c.nodes.remove(&SPEAKER_PIN);
+    for nid in 0x04..0x0E {
+        let speaker = c.widget(nid, PIN | STEREO | CONN_LIST);
+        speaker.params.insert(param::PIN_CAP, PIN_OUT);
+        speaker.config = SPEAKER;
+        speaker.conns = vec![0x02];
+    }
+    let regs = FakeRegs::new(c);
+    let (mut hda, opened) = open_on(&regs);
+    let (jacks, route) = hda.jacks(&opened).unwrap();
+    assert_eq!(jacks.pins().len(), MAX_PINS);
+    assert_eq!(jacks.skipped, 3);
+    let hp = jacks.pins().iter().find(|p| p.nid == HP_PIN).unwrap();
+    assert!(hp.sensed && hp.tag != 0);
+    assert_eq!(route, Some(Route::Speakers));
 }
