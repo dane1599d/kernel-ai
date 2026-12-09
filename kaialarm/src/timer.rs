@@ -6,9 +6,12 @@ use crate::Error;
 pub const MAX_TIMER_MS: u64 = 100 * 86_400 * 1000;
 
 /// A timer: a length, and what is left of it. Every method takes the clock's
-/// `now` in ms; a `now` before the moment the timer last ran from counts as
-/// no time passed, so a clock that steps back neither extends the timer nor
-/// panics.
+/// `now` in ms. The timer keeps the latest `now` it was shown (`tick`, `pause`
+/// and `resume` record it; `remaining` and `done` only read it), and counts
+/// from the later of that and the `now` it is asked about, so a clock that
+/// steps back neither gives time back nor loses what had passed, as long as
+/// the caller has ticked or paused since: a step back no tick saw may run
+/// the timer long by the time stepped back. It never panics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timer {
     length: u64,
@@ -16,6 +19,8 @@ pub struct Timer {
     left: u64,
     /// The clock when it last started, while it runs.
     since: Option<i64>,
+    /// The latest `now` shown while it ran.
+    seen: i64,
 }
 
 impl Timer {
@@ -31,6 +36,7 @@ impl Timer {
             length: length_ms,
             left: length_ms,
             since: Some(now),
+            seen: now,
         })
     }
 
@@ -46,7 +52,7 @@ impl Timer {
     pub fn remaining(&self, now: i64) -> u64 {
         match self.since {
             None => self.left,
-            Some(since) => self.left.saturating_sub(passed(since, now)),
+            Some(since) => self.left.saturating_sub(passed(since, now.max(self.seen))),
         }
     }
 
@@ -60,8 +66,17 @@ impl Timer {
         since.checked_add(i64::try_from(self.left).ok()?)
     }
 
+    /// Records `now` as the latest moment seen: a caller ticks with each
+    /// reading of the clock, so a later step back loses nothing.
+    pub fn tick(&mut self, now: i64) {
+        if self.since.is_some() {
+            self.seen = self.seen.max(now);
+        }
+    }
+
     /// Holds what is left at `now`. A timer already paused stays so.
     pub fn pause(&mut self, now: i64) {
+        self.tick(now);
         self.left = self.remaining(now);
         self.since = None;
     }
@@ -71,6 +86,7 @@ impl Timer {
     pub fn resume(&mut self, now: i64) {
         if self.since.is_none() && self.left > 0 {
             self.since = Some(now);
+            self.seen = now;
         }
     }
 

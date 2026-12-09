@@ -82,8 +82,8 @@ impl Alarm {
 /// on its own date at the instant the clocks jumped (the first instant after
 /// the gap), and a time in the repeated hour of a fall-back night fires at
 /// its first coming, once: the second coming is never a candidate. Every
-/// answer is found within nine local dates of `after`, since a non-empty set
-/// holds a day in any seven.
+/// answer is found within the ten local dates from the day before `after`'s,
+/// since a non-empty set holds a day in any seven.
 pub fn next_fire(alarm: &Alarm, zone: &Zone, after: i64) -> Option<i64> {
     if !(-REACH..=REACH).contains(&after) {
         return None;
@@ -126,16 +126,35 @@ pub fn snooze(now: i64, minutes: u32, done: u8, max: u8) -> Result<i64, Error> {
 /// clock moves. The watch keeps the latest moment it was shown, so a clock
 /// that steps back never rings an alarm twice, and a clock that jumps forward
 /// (a suspend) rings once for the days it slept through, not once for each.
+/// A one-shot alarm (no weekdays) rings once and then never again, except
+/// through a snooze.
+///
+/// A `now` that is wrong and ahead (a clock read before it was set) is kept
+/// as the latest moment, and the alarm cannot ring until the clock passes it
+/// again: when the clock is corrected, the caller says so with
+/// [`resync`](Self::resync).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlarmClock {
     alarm: Alarm,
     seen: i64,
+    /// A one-shot has rung.
+    spent: bool,
+    /// When a snooze rings again.
+    snoozed_until: Option<i64>,
+    /// Snoozes taken since the alarm last rang by itself.
+    snoozes: u8,
 }
 
 impl AlarmClock {
     /// Watches `alarm` from `now` on: a time already past is not rung.
     pub const fn new(alarm: Alarm, now: i64) -> AlarmClock {
-        AlarmClock { alarm, seen: now }
+        AlarmClock {
+            alarm,
+            seen: now,
+            spent: false,
+            snoozed_until: None,
+            snoozes: 0,
+        }
     }
 
     pub const fn alarm(&self) -> &Alarm {
@@ -147,15 +166,59 @@ impl AlarmClock {
         self.seen
     }
 
-    /// Shows the watch `now`: the moment the alarm came due since the last
-    /// look (the first, if it was due more than once: one ring for a sleep,
-    /// not one a day), or none.
+    /// A one-shot that has rung (a snooze may still be pending).
+    pub const fn is_spent(&self) -> bool {
+        self.spent
+    }
+
+    /// When the pending snooze rings, if there is one.
+    pub const fn snoozed_until(&self) -> Option<i64> {
+        self.snoozed_until
+    }
+
+    /// The clock was set: the watch takes `now` as the latest moment, later
+    /// or earlier than what it had seen, and rings from there on. A spent
+    /// one-shot stays spent, and a pending snooze stays.
+    pub fn resync(&mut self, now: i64) {
+        self.seen = now;
+    }
+
+    /// Snoozes the ring at `now` for `minutes`, at most `max` times between
+    /// rings of the alarm itself; gives the moment it rings again.
+    pub fn snooze(&mut self, now: i64, minutes: u32, max: u8) -> Result<i64, Error> {
+        let until = snooze(now, minutes, self.snoozes, max)?;
+        self.snoozes += 1;
+        self.snoozed_until = Some(until);
+        Ok(until)
+    }
+
+    /// Shows the watch `now`: the moment the alarm (or its snooze) came due
+    /// since the last look (the first, if it was due more than once: one ring
+    /// for a sleep, not one a day), or none.
     pub fn poll(&mut self, zone: &Zone, now: i64) -> Option<i64> {
         if now <= self.seen {
             return None;
         }
         let from = self.seen;
         self.seen = now;
-        next_fire(&self.alarm, zone, from).filter(|&t| t <= now)
+        let natural = if self.spent {
+            None
+        } else {
+            next_fire(&self.alarm, zone, from).filter(|&t| t <= now)
+        };
+        let snoozed = self.snoozed_until.filter(|&t| t <= now && t > from);
+        let ring = match (natural, snoozed) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if ring.is_some() {
+            if natural.is_some() {
+                // The alarm itself rang: a new run of snoozes.
+                self.snoozes = 0;
+                self.spent = self.alarm.days.is_empty();
+            }
+            self.snoozed_until = None;
+        }
+        ring
     }
 }

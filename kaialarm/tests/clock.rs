@@ -149,3 +149,34 @@ fn the_stopwatch_survives_a_clock_at_either_end_or_going_back() {
     s.stop(500);
     assert_eq!(s.elapsed(500), 0);
 }
+
+#[test]
+fn a_step_back_a_tick_saw_loses_no_time_and_pause_keeps_it() {
+    let mut t = Timer::start(10_000, 1_000).unwrap();
+    t.tick(5_000);
+    // The clock steps back to 2,000: the 4 s that passed are kept.
+    assert_eq!(t.remaining(2_000), 6_000);
+    t.pause(2_000);
+    assert_eq!(t.remaining(2_000), 6_000);
+    t.resume(2_500);
+    assert_eq!(t.remaining(3_500), 5_000);
+    // Without a tick the step back is not seen, and the timer may run long
+    // by what was stepped back (documented): at most the length, no panic.
+    let mut u = Timer::start(10_000, 1_000).unwrap();
+    u.pause(500);
+    assert_eq!(u.remaining(0), 10_000);
+}
+
+#[test]
+fn the_stopwatch_keeps_what_a_tick_a_stop_or_a_lap_saw() {
+    let mut s = Stopwatch::new();
+    s.start(1_000);
+    s.tick(5_000);
+    assert_eq!(s.elapsed(2_000), 4_000);
+    s.stop(2_000);
+    assert_eq!(s.elapsed(2_000), 4_000, "stop keeps the 4 s");
+    s.start(2_000);
+    let lap = s.lap(9_000).unwrap();
+    assert_eq!(lap.total, 11_000);
+    assert_eq!(s.elapsed(3_000), 11_000, "a lap saw 9,000");
+}

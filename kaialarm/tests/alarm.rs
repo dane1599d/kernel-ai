@@ -303,3 +303,68 @@ fn snooze_is_capped() {
     assert_eq!(snooze(i64::MAX, 1, 0, 3), Err(Error::OutOfRange));
     assert_eq!(snooze(i64::MAX - 60, 1, 0, 3), Ok(i64::MAX));
 }
+
+#[test]
+fn a_one_shot_rings_once_and_not_again_the_next_day() {
+    let z = Zone::from_rule("UTC0").unwrap();
+    let mut w = AlarmClock::new(alarm(8, 0, Days::NONE), utc(2024, 3, 8, 7, 0));
+    assert!(!w.is_spent());
+    assert_eq!(
+        w.poll(&z, utc(2024, 3, 8, 8, 1)),
+        Some(utc(2024, 3, 8, 8, 0))
+    );
+    assert!(w.is_spent());
+    for d in 9..=20 {
+        assert_eq!(w.poll(&z, utc(2024, 3, d, 8, 1)), None, "day {d}");
+    }
+    // A repeating alarm is never spent.
+    let mut r = AlarmClock::new(alarm(8, 0, Days::EVERY_DAY), utc(2024, 3, 8, 7, 0));
+    assert!(r.poll(&z, utc(2024, 3, 8, 8, 1)).is_some() && !r.is_spent());
+    assert!(r.poll(&z, utc(2024, 3, 9, 8, 1)).is_some());
+}
+
+#[test]
+fn a_snooze_keeps_a_spent_one_shot_ringing_until_it_is_used_up() {
+    let z = Zone::from_rule("UTC0").unwrap();
+    let ring = utc(2024, 3, 8, 8, 0);
+    let mut w = AlarmClock::new(alarm(8, 0, Days::NONE), ring - 60);
+    assert_eq!(w.poll(&z, ring + 1), Some(ring));
+    assert_eq!(w.snooze(ring + 1, 9, 2), Ok(ring + 1 + 540));
+    assert_eq!(w.snoozed_until(), Some(ring + 541));
+    assert_eq!(w.poll(&z, ring + 540), None);
+    assert_eq!(w.poll(&z, ring + 541), Some(ring + 541));
+    assert_eq!(w.snoozed_until(), None);
+    assert_eq!(w.snooze(ring + 541, 9, 2), Ok(ring + 541 + 540));
+    assert_eq!(w.snooze(ring + 542, 9, 2), Err(Error::TooManySnoozes));
+    assert_eq!(w.poll(&z, ring + 1_081), Some(ring + 1_081));
+    // Spent: nothing after, a day on included.
+    assert_eq!(w.poll(&z, ring + 86_400 * 3), None);
+    assert!(w.is_spent());
+    // A snooze after a repeating alarm's ring, and the alarm ringing by
+    // itself again gives the snoozes back.
+    let mut r = AlarmClock::new(alarm(8, 0, Days::EVERY_DAY), ring - 60);
+    assert_eq!(r.poll(&z, ring + 1), Some(ring));
+    assert!(r.snooze(ring + 1, 9, 1).is_ok());
+    assert_eq!(r.snooze(ring + 2, 9, 1), Err(Error::TooManySnoozes));
+    assert_eq!(r.poll(&z, ring + 600), Some(ring + 541));
+    assert_eq!(r.poll(&z, ring + 86_401), Some(ring + 86_400));
+    assert!(r.snooze(ring + 86_401, 9, 1).is_ok());
+}
+
+#[test]
+fn a_bogus_future_now_is_undone_by_resync() {
+    let z = Zone::from_rule("UTC0").unwrap();
+    let mut w = AlarmClock::new(alarm(8, 0, Days::EVERY_DAY), utc(2024, 3, 8, 7, 0));
+    // The clock read the year 2030 before it was set, then was corrected.
+    assert_eq!(
+        w.poll(&z, utc(2030, 1, 1, 0, 0)),
+        Some(utc(2024, 3, 8, 8, 0))
+    );
+    assert_eq!(w.poll(&z, utc(2024, 3, 9, 8, 1)), None, "dead until 2030");
+    w.resync(utc(2024, 3, 9, 7, 0));
+    assert_eq!(w.seen(), utc(2024, 3, 9, 7, 0));
+    assert_eq!(
+        w.poll(&z, utc(2024, 3, 9, 8, 1)),
+        Some(utc(2024, 3, 9, 8, 0))
+    );
+}

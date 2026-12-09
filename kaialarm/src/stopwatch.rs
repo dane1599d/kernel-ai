@@ -15,12 +15,19 @@ pub struct Lap {
     pub total: u64,
 }
 
-/// A stopwatch. A `now` before the moment it last started counts as no time
-/// passed, and its time never passes `u64::MAX` ms.
+/// A stopwatch. It keeps the latest `now` it was shown (`tick`, `stop` and
+/// `lap` record it; `elapsed` only reads it) and counts to the later of that
+/// and the `now` it is asked about, so a clock that steps back loses nothing
+/// the caller had ticked, stopped or lapped at; a step back that no call saw
+/// is lost, and the watch holds the time it had seen. A `now` before the
+/// moment it started counts as no time passed, and the time never passes
+/// `u64::MAX` ms.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stopwatch {
     before: u64,
     since: Option<i64>,
+    /// The latest `now` shown while it ran.
+    seen: i64,
     laps: Vec<Lap>,
 }
 
@@ -37,7 +44,9 @@ impl Stopwatch {
     pub fn elapsed(&self, now: i64) -> u64 {
         match self.since {
             None => self.before,
-            Some(since) => self.before.saturating_add(passed(since, now)),
+            Some(since) => self
+                .before
+                .saturating_add(passed(since, now.max(self.seen))),
         }
     }
 
@@ -45,11 +54,20 @@ impl Stopwatch {
     pub fn start(&mut self, now: i64) {
         if self.since.is_none() {
             self.since = Some(now);
+            self.seen = now;
+        }
+    }
+
+    /// Records `now` as the latest moment seen while it runs.
+    pub fn tick(&mut self, now: i64) {
+        if self.since.is_some() {
+            self.seen = self.seen.max(now);
         }
     }
 
     /// Stops it, holding the time.
     pub fn stop(&mut self, now: i64) {
+        self.tick(now);
         self.before = self.elapsed(now);
         self.since = None;
     }
@@ -59,6 +77,7 @@ impl Stopwatch {
         if self.laps.len() >= MAX_LAPS {
             return Err(Error::TooManyLaps);
         }
+        self.tick(now);
         let total = self.elapsed(now);
         let last = self.laps.last().map_or(0, |l| l.total);
         let lap = Lap {
@@ -74,7 +93,8 @@ impl Stopwatch {
         &self.laps
     }
 
-    /// The shortest and the longest lap by number, once there are two.
+    /// The numbers of the shortest and the longest lap, once there are two.
+    /// A tie goes to the first lap (the lowest number), for both.
     pub fn best_and_worst(&self) -> Option<(u32, u32)> {
         if self.laps.len() < 2 {
             return None;
