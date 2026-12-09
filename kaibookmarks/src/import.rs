@@ -53,6 +53,11 @@ fn next(input: &[u8], pos: usize) -> (Token<'_>, usize) {
         None => (false, after),
     };
     if !body.first().is_some_and(u8::is_ascii_alphabetic) {
+        if end {
+            // `</` and no letter: HTML reads a bogus comment, up to `>`.
+            let gt = body.iter().position(|b| *b == b'>');
+            return (Token::Text(b""), gt.map_or(input.len(), |i| pos + 3 + i));
+        }
         // A `<` that starts no tag (a tag name starts with a letter) is text.
         return (Token::Text(b"<"), pos + 1);
     }
@@ -104,34 +109,47 @@ fn comment_end(body: &[u8]) -> Option<usize> {
     None
 }
 
-/// Where a tag's attributes end: the first `>` outside a quoted value. A
-/// quote opens a value only as the first byte after `=` and any white space,
-/// as HTML (and [`attr`]) reads it, so a stray quote elsewhere is part of a
-/// name or a bare value. `None` if the tag runs to the end.
+/// Where a tag's attributes end: the first `>` outside a quoted value,
+/// read with HTML's attribute states. A quote opens a value only as the first
+/// byte, after white space, of a value; a value starts only at an `=` that
+/// follows an attribute name (white space between allowed). An `=` that comes
+/// where a name would start (after the tag name, white space after a value,
+/// `/` or a closing quote) starts a name instead, as `="` does in
+/// `<A HREF="x" =">`. `None` if the tag runs to the end.
 fn tag_end(attrs: &[u8]) -> Option<usize> {
     enum At {
-        Out,
-        AfterEq,
+        /// Where an attribute name may start.
+        BeforeName,
+        Name,
+        /// White space after a name: an `=` here still gives it a value.
+        AfterName,
+        /// After a name's `=`, before its value.
+        BeforeValue,
         Bare,
     }
-    let mut at = At::Out;
+    let mut at = At::BeforeName;
     let mut i = 0;
     while let Some(&b) = attrs.get(i) {
-        match at {
-            At::AfterEq if b.is_ascii_whitespace() => {}
-            At::AfterEq if matches!(b, b'"' | b'\'') => {
+        let space = b.is_ascii_whitespace();
+        at = match at {
+            _ if b == b'>' => return Some(i),
+            At::BeforeValue if space => At::BeforeValue,
+            At::BeforeValue if matches!(b, b'"' | b'\'') => {
                 let close = attrs[i + 1..].iter().position(|c| *c == b)?;
                 i += close + 2;
-                at = At::Out;
+                at = At::BeforeName;
                 continue;
             }
-            _ if b == b'>' => return Some(i),
-            At::Out if b == b'=' => at = At::AfterEq,
-            At::Out => {}
-            At::AfterEq => at = At::Bare,
-            At::Bare if b.is_ascii_whitespace() => at = At::Out,
-            At::Bare => {}
-        }
+            At::BeforeValue => At::Bare,
+            At::Bare if space => At::BeforeName,
+            At::Bare => At::Bare,
+            At::BeforeName if space || b == b'/' => At::BeforeName,
+            At::BeforeName => At::Name,
+            At::Name | At::AfterName if b == b'=' => At::BeforeValue,
+            At::Name | At::AfterName if b == b'/' => At::BeforeName,
+            At::Name | At::AfterName if space => At::AfterName,
+            At::Name | At::AfterName => At::Name,
+        };
         i += 1;
     }
     None
@@ -210,11 +228,12 @@ struct Builder {
     report: Report,
     /// The open folders, the root first. Never deeper than max_depth + 1.
     stack: Vec<Folder>,
-    /// Every `DL` open, innermost last: whether it opened a folder. One that
-    /// didn't (the root's own, one past the depth cap, one with no `H3`
-    /// before it) closes nothing when its `</DL>` comes, and a folder opened
-    /// inside one still closes at its own.
-    lists: Vec<bool>,
+    /// For each open folder (the root first), the `DL`s opened inside it that
+    /// opened no folder: the root's own, one past the depth cap, one with no
+    /// `H3` before it. Their `</DL>`s close nothing; a `</DL>` with none left
+    /// closes the folder, so a folder opened inside one still closes at its
+    /// own end. A count, so unmatched `<DL>`s cost nothing.
+    lists: Vec<usize>,
     /// An `H3` whose `DL` has not come yet.
     pending: Option<Folder>,
     capture: Option<Capture>,
@@ -281,28 +300,41 @@ impl Builder {
         }
     }
 
+    /// A `DL` that opens no folder.
+    fn phantom(&mut self) {
+        if let Some(n) = self.lists.last_mut() {
+            *n = n.saturating_add(1);
+        }
+    }
+
     fn open_list(&mut self) {
         self.finish();
         let Some(folder) = self.pending.take() else {
-            self.lists.push(false);
+            self.phantom();
             return;
         };
         let deep = self.stack.len() > self.limits.max_depth.min(MAX_DEPTH);
         if deep || self.items() >= self.limits.max_items {
             self.report.too_deep += usize::from(deep);
             self.add(Item::Folder(folder));
-            self.lists.push(false);
+            self.phantom();
             return;
         }
         self.report.folders += 1;
         self.stack.push(folder);
-        self.lists.push(true);
+        self.lists.push(0);
     }
 
     fn close_list(&mut self) {
         self.flush();
-        if self.lists.pop() == Some(true) {
-            self.pop();
+        let depth = self.lists.len();
+        match self.lists.last_mut() {
+            Some(n) if *n > 0 => *n -= 1,
+            Some(_) if depth > 1 => {
+                self.lists.pop();
+                self.pop();
+            }
+            _ => {}
         }
     }
 
@@ -380,7 +412,7 @@ pub fn import(html: &[u8], limits: Limits) -> Result<(Folder, Report), Error> {
         limits,
         report: Report::default(),
         stack: alloc::vec![Folder::default()],
-        lists: Vec::new(),
+        lists: alloc::vec![0],
         pending: None,
         capture: None,
     };

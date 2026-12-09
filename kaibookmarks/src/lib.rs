@@ -15,7 +15,7 @@
 //! - **Titles** are plain text: references decoded, tags inside dropped,
 //!   controls and every character textsafe says draws nothing (zero-width
 //!   characters, bidi controls, tag characters ...) dropped, white space
-//!   collapsed, and length capped.
+//!   (U+2028 and U+2029 among it) collapsed to one space, and length capped.
 //! - **Limits:** nesting deeper than [`Limits::max_depth`] is flattened into
 //!   the deepest folder allowed, and items past [`Limits::max_items`] are
 //!   dropped, both counted. No attribute is copied unless it is read, and

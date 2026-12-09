@@ -122,3 +122,11 @@ fn history_at_its_defaults_holds_one_copy_of_each_url_within_its_byte_budget() {
     // trees' nodes: a second copy of every URL would be 16 MiB more.
     assert!(peak < limits.max_bytes + (4 << 20), "{peak} bytes");
 }
+
+#[test]
+fn unmatched_lists_cost_nothing() {
+    let html = "<DL>".repeat(4 << 20);
+    let (r, peak) = hostile::peak_alloc(|| import(html.as_bytes(), Limits::default()));
+    assert!(r.unwrap().0.children.is_empty());
+    assert!(peak < 4 << 10, "{peak} bytes");
+}

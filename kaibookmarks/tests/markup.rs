@@ -212,3 +212,47 @@ fn a_bare_value_ends_at_white_space_and_a_quote_after_it_opens_one() {
     let (root, _) = imp("<DT><A HREF=https://a.example/ TITLE=\"x>y\">t</A>");
     assert_eq!(outline(&root), ["0 t <https://a.example/>"]);
 }
+
+#[test]
+fn an_equals_where_a_name_starts_is_a_name() {
+    let html = r#"<DT><A HREF="https://a.example/" =">a</A><DT><A HREF="https://b.example/">b</A>"#;
+    let (root, report) = imp(html);
+    assert_eq!(
+        outline(&root),
+        ["0 a <https://a.example/>", "0 b <https://b.example/>"]
+    );
+    assert_eq!(report.cut_off, 0);
+    // Also after the tag name, `/` and a bare value's white space.
+    let html = r#"<DT><A =" HREF="https://a.example/">a</A><DT><A/=" HREF="https://b.example/">b</A>
+                  <DT><A X=y =" HREF="https://c.example/">c</A><DT><A HREF="https://d.example/">d</A>"#;
+    let (root, _) = imp(html);
+    assert_eq!(
+        outline(&root),
+        [
+            "0 a <https://a.example/>",
+            "0 b <https://b.example/>",
+            "0 c <https://c.example/>",
+            "0 d <https://d.example/>"
+        ]
+    );
+    // White space between a name and its `=` still gives it a value.
+    let (root, _) = imp("<DT><A HREF\n= \"https://a.example/?x>y\">a</A>");
+    assert_eq!(outline(&root), ["0 a <https://a.example/?x>y>"]);
+}
+
+#[test]
+fn an_end_tag_with_no_letter_is_a_bogus_comment() {
+    let after = "<DT><A HREF='https://a.example/'>a</A>";
+    for bogus in ["</ <DT>", "</\"<A>", "</3>", "</>", "</-- x>"] {
+        let (root, _) = imp(&format!("{bogus}{after}"));
+        assert_eq!(outline(&root), ["0 a <https://a.example/>"], "{bogus}");
+    }
+    let (root, _) = imp("</ x<A HREF='https://a.example/'>a</A>");
+    assert!(root.children.is_empty(), "runs to the first `>`");
+}
+
+#[test]
+fn line_and_paragraph_separators_are_white_space() {
+    let (root, _) = imp("<DT><A HREF='https://a.example/'>a\u{2028}b\u{2029}\u{2028}c</A>");
+    assert_eq!(outline(&root), ["0 a b c <https://a.example/>"]);
+}

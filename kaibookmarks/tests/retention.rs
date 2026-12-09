@@ -190,3 +190,88 @@ fn a_stepped_back_visit_moves_the_oldest_counted_time() {
     h.delete_range(0, 10);
     assert_eq!(h.get("https://a.example/").unwrap().count(), 2);
 }
+
+#[test]
+fn what_could_never_fit_evicts_nothing() {
+    let url = |i: usize| format!("https://h{i}.example/");
+    let mut h = with(HistoryLimits {
+        max_bytes: 100,
+        ..HistoryLimits::default()
+    });
+    h.visit(&url(1), "", NOW).unwrap();
+    h.visit(&url(2), "", NOW).unwrap();
+    let long = format!("https://a.example/{}", "p".repeat(100));
+    assert_eq!(h.visit(&long, "", NOW), Err(Refused::Invalid));
+    assert_eq!(h.len(), 2);
+    // A title that wouldn't fit beside its URL is dropped, and the URL kept.
+    let near = format!("https://a.example/{}", "p".repeat(70));
+    h.visit(&near, &"t".repeat(40), NOW).unwrap();
+    assert_eq!(h.get(&near).unwrap().title, "");
+    assert!(h.bytes() <= 100);
+}
+
+#[test]
+fn titles_are_kept_without_slack() {
+    let mut h = with(HistoryLimits::default());
+    h.visit(
+        "https://a.example/",
+        "  a   title  built  from  pieces  ",
+        NOW,
+    )
+    .unwrap();
+    let t = &h.get("https://a.example/").unwrap().title;
+    assert_eq!(t, "a title built from pieces");
+    assert_eq!(t.capacity(), t.len());
+}
+
+#[test]
+fn a_cleared_title_takes_the_next_one_whatever_its_time() {
+    let mut h = with(HistoryLimits::default());
+    h.visit("https://a.example/", "Old", NOW - DAY).unwrap();
+    h.visit("https://a.example/", "Secret", NOW).unwrap();
+    h.delete_range(NOW, NOW + 1);
+    // A visit older than the deleted title's may give one again.
+    h.visit("https://a.example/", "Back", NOW - 2 * DAY)
+        .unwrap();
+    assert_eq!(h.get("https://a.example/").unwrap().title, "Back");
+}
+
+#[test]
+fn numeric_hosts_userinfo_and_ports_have_one_spelling() {
+    let mut h = with(HistoryLimits::default());
+    let refused = [
+        "http://0x7f.1/",
+        "http://2130706433/",
+        "http://127.1/",
+        "http://127.000.0.1/",
+        "http://127.0.0.256/",
+        "http://1.2.3.4./",
+        "http://example.123/",
+        "http://example.0x1/",
+        "https://@a.example/",
+        "https://:@a.example/",
+        "https://user:@a.example/",
+        "https://a.example:443/",
+        "http://a.example:80/",
+        "https://a.example:/",
+        "https://a.example:0444/",
+        "https://a.example:4x/",
+    ];
+    for url in refused {
+        assert_eq!(h.visit(url, "", NOW), Err(Refused::Invalid), "{url}");
+    }
+    for url in [
+        "http://127.0.0.1/",
+        "http://0.0.0.0/",
+        "https://user@a.example/",
+        "https://user:pw@a.example/",
+        "https://a.example:8443/",
+        "http://a.example:443/",
+        "https://a.example./",
+        "https://1a.example/",
+        "https://[::1]:8443/",
+    ] {
+        h.visit(url, "", NOW)
+            .unwrap_or_else(|e| panic!("{url}: {e:?}"));
+    }
+}

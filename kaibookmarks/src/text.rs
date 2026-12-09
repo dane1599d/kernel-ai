@@ -126,7 +126,9 @@ fn hidden(c: char) -> bool {
 }
 
 /// A title as it is built: plain text, with runs of white space (and line
-/// breaks) as one space, trimmed, and at most `max` characters.
+/// breaks) as one space, trimmed, and at most `max` characters. White space
+/// is read first, so U+2028 and U+2029, which textsafe lists, become a space
+/// as a line break does, not nothing.
 pub(crate) struct Title {
     text: String,
     chars: usize,
@@ -293,14 +295,25 @@ pub(crate) fn host(url: &str) -> Option<String> {
 
 /// Whether `url` (already cleaned, with its scheme lowercased) is an http
 /// or https URL as a URL parser serializes it: `//` and a host, ASCII only,
-/// no `\`, space or control anywhere, and in the host no `%` and no
-/// capital letter. Spellings a parser would map to another host
-/// (`https:/x`, `https:\\x`, `https:///x`, `%65`, U+3002, `İ`) are not.
+/// no `\`, space or control anywhere. In the authority:
+///
+/// - the host has no `%` and no capital letter, and isn't empty;
+/// - a host whose last label is a number (`1.2.3.4`, `0x7f.1`, `2130706433`,
+///   `example.123`) is an IPv4 address to a parser, so it must be the four
+///   dotted decimal parts it serializes to, with no leading zeros;
+/// - user info, when there is an `@`, isn't empty and doesn't end in `:`;
+/// - a port, when there is a `:`, is digits with no leading zero and not the
+///   scheme's default (80, 443).
+///
+/// Spellings a parser would map to another (`https:/x`, `https:\\x`,
+/// `https:///x`, `%65`, U+3002, `İ`, `0x7f.1`, `@x`, `x:443`) are not. IPv6
+/// hosts are taken as written.
 pub(crate) fn serialized(url: &str) -> bool {
-    let Some(rest) = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-    else {
+    let (rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
+        (r, "443")
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (r, "80")
+    } else {
         return false;
     };
     if !url.is_ascii() || url.bytes().any(|b| b <= b' ' || b == b'\\' || b == 0x7F) {
@@ -308,11 +321,59 @@ pub(crate) fn serialized(url: &str) -> bool {
     }
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let hostport = match authority.rsplit_once('@') {
+        Some((user, h)) if !user.is_empty() && !user.ends_with(':') => h,
+        Some(_) => return false,
+        None => authority,
+    };
+    let (host, port) = match hostport.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((_, after)) => (
+                &hostport[..hostport.len() - after.len()],
+                after.strip_prefix(':'),
+            ),
+            None => return false,
+        },
+        None => match hostport.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (hostport, None),
+        },
+    };
+    if let Some(p) = port {
+        let digits = !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+        if !digits || p.starts_with('0') || p == default_port {
+            return false;
+        }
+    }
     !host.is_empty()
-        && !host.starts_with(':')
         && !host.contains('%')
         && !host.bytes().any(|b| b.is_ascii_uppercase())
+        && (host.starts_with('[') || canonical_if_numeric(host))
+}
+
+/// Whether `host`, if its last label is a number as a URL parser reads one
+/// (decimal digits, or `0x` and hex), is the dotted-decimal IPv4 address it
+/// serializes to. A host whose last label isn't a number passes.
+fn canonical_if_numeric(host: &str) -> bool {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    let last = trimmed.rsplit('.').next().unwrap_or("");
+    let numeric = !last.is_empty()
+        && (last.bytes().all(|b| b.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit())));
+    if !numeric {
+        return true;
+    }
+    let parts: alloc::vec::Vec<&str> = host.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.len() <= 3
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (p.len() == 1 || !p.starts_with('0'))
+                && p.parse::<u16>().is_ok_and(|n| n <= 255)
+        })
 }
 
 /// Whether `host` is `site` or under it.

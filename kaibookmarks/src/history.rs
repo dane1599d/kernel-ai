@@ -214,12 +214,23 @@ impl History {
     /// lowercase scheme and host, `//` and a host, ASCII only (the host in
     /// punycode, the rest percent-encoded), and no `\`, `%` in the host,
     /// space or control. Anything else is refused and nothing is recorded,
-    /// so one page never has two entries that `delete_site` sees apart.
+    /// so one page never has two entries that `delete_site` sees apart. So
+    /// is a URL longer than [`HistoryLimits::max_bytes`] alone; a title that
+    /// wouldn't fit beside its URL is dropped.
     pub fn visit(&mut self, url: &str, title: &str, at: u64) -> Result<(), Refused> {
         let at = at.min(MAX_TIME);
         let url = self.key(url)?;
-        let title = text::clean_title(title, self.limits.max_title);
         let limits = self.limits;
+        if url.len() > limits.max_bytes {
+            // It could never fit, so nothing is evicted for it.
+            return Err(Refused::Invalid);
+        }
+        let mut title = text::clean_title(title, limits.max_title);
+        if url.len() + title.len() > limits.max_bytes {
+            title = String::new();
+        }
+        // Kept for years, so without the slack it was built with.
+        title.shrink_to_fit();
         if limits.max_entries == 0 {
             return Ok(());
         }
@@ -298,6 +309,7 @@ impl History {
             if (from..to).contains(&e.title_at) && !e.title.is_empty() {
                 *bytes = bytes.saturating_sub(e.title.len());
                 e.title = String::new();
+                e.title_at = 0;
             }
             let keep = !e.visits.is_empty() || e.older > 0;
             if !keep {
