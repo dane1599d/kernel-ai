@@ -44,6 +44,13 @@
 //! - A buffer of the wrong length or not a whole number of frames is an
 //!   [`Error`] and nothing is written.
 //!
+//! # Channel order
+//!
+//! A frame's channels are in the WAVE, SMPTE and FLAC order: channels 0 and 1
+//! are front left and front right (a stereo stream is left, right). Nothing
+//! here reads a channel's meaning except [`balance::Balance`], which acts on
+//! those two.
+//!
 //! # Memory and work
 //!
 //! Per stream: a [`resample::Resampler`] holds a ring of `taps` frames and a
