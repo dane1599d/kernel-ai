@@ -347,3 +347,27 @@ fn a_dsdt_shaped_like_a_pc_s_is_walked() {
     assert_eq!(values(&[body.clone(), s5()].concat()), walked());
     assert_eq!(values(&[s5(), body].concat()), walked());
 }
+
+#[test]
+fn past_a_stop_the_walk_s_count_stands_when_the_scan_counts_fewer() {
+    // Name (\_S5_, {5, 5}) Device (DEV0) {} Scope (\_SB) {Scope (DEV0)
+    // {Name (^_S5_, {7, 7})}} Store (One, Local0): Scope (DEV0) may find
+    // \DEV0 by the search rules, so ^_S5_ may be \_S5_, a second Name. The
+    // walk counts it; the scan past the stop, which keeps the depth it
+    // reads, does not. So the count is the walk's two, and conditional.
+    let inner = scope(
+        b"DEV0",
+        &name_package(b"^_S5_", 2, &[0x0A, 0x07, 0x0A, 0x07]),
+    );
+    let aml = [
+        name_package(b"\\_S5_", 2, &[0x0A, 0x05, 0x0A, 0x05]),
+        device(b"DEV0", &[]),
+        scope(b"\\_SB_", &inner),
+        STORE.to_vec(),
+    ]
+    .concat();
+    assert_eq!(
+        said(found(&dsdt(&aml), S5)),
+        (How::Conditional, 2, Some((HEADER, sleep(5, 5))))
+    );
+}

@@ -7,7 +7,7 @@ mod hostile;
 
 mod build;
 
-use amlscan::{How, S5, Sleep, sleep_type};
+use amlscan::{How, Refused, S5, Sleep, sleep_answer, sleep_type};
 use build::*;
 use hostile::peak_alloc;
 
@@ -25,6 +25,23 @@ fn across(tables: &[&[u8]]) -> Option<(Sleep, How)> {
 
 fn answer(a: u8, b: u8, how: How) -> Option<(Sleep, How)> {
     Some((Sleep { typ_a: a, typ_b: b }, how))
+}
+
+/// sleep_answer() of \_S5_ over `tables`, checked to allocate nothing on
+/// this thread, and to give the values sleep_type() gives.
+fn answer_of(tables: &[&[u8]]) -> (Option<Result<Sleep, Refused>>, How) {
+    let (said, peak) = peak_alloc(|| sleep_answer(tables, S5));
+    assert_eq!(peak, 0, "sleep_answer allocated");
+    let values = match said {
+        (Some(Ok(sleep)), how) => Some((sleep, how)),
+        _ => None,
+    };
+    assert_eq!(across(tables), values);
+    said
+}
+
+fn refused(refusal: Refused, how: How) -> (Option<Result<Sleep, Refused>>, How) {
+    (Some(Err(refusal)), how)
 }
 
 #[test]
@@ -82,4 +99,59 @@ fn a_device_a_later_table_repeats_holds_nothing_the_firmware_takes() {
         &name_package(b"\\_S5_", 2, &[0x0A, 0x05, 0x0A, 0x04]),
     ));
     assert_eq!(across(&[&first, &second]), answer(5, 4, How::Conditional));
+}
+
+#[test]
+fn sleep_answer_gives_a_refusal_and_an_absence_their_how() {
+    let too_big = name_package(b"\\_S5_", 2, &[0x0A, 0x08, 0x00]);
+    let a_method = method(b"_S5_", &[0xA4, 0x00]);
+    // The walk's refusals, where sleep_type() says only None: the
+    // firmware's \_S5_ is a method, or a package with a sleep type past 7.
+    assert_eq!(
+        answer_of(&[&dsdt(&a_method)]),
+        refused(Refused::NeedsInterpreter, How::Walk)
+    );
+    assert_eq!(
+        answer_of(&[&dsdt(&too_big)]),
+        refused(Refused::TooBig(8), How::Walk)
+    );
+    // Under If (OSFL), the refusal may not be the firmware's; past a stop,
+    // it is the scan's; and in an SSDT after a DSDT not walked whole, the
+    // DSDT may define the name where the walk did not see.
+    let under = dsdt(&branch(0xA0, b"OSFL", &too_big));
+    assert_eq!(
+        answer_of(&[&under]),
+        refused(Refused::TooBig(8), How::Conditional)
+    );
+    assert_eq!(
+        answer_of(&[&stopped(&too_big)]),
+        refused(Refused::TooBig(8), How::Scan)
+    );
+    let stops = stopped(&[]);
+    assert_eq!(
+        answer_of(&[&stops, &ssdt(&a_method)]),
+        refused(Refused::NeedsInterpreter, How::Conditional)
+    );
+    // No table defines it: the walk's answer when each was walked whole (a
+    // table that is not AML aside), the scan's when one was not.
+    let none = board(&[]);
+    assert_eq!(answer_of(&[&none, &ssdt(&[])]), (None, How::Walk));
+    assert_eq!(answer_of(&[b"FACP", &none]), (None, How::Walk));
+    assert_eq!(answer_of(&[]), (None, How::Walk));
+    assert_eq!(answer_of(&[&none, &stops]), (None, How::Scan));
+    assert_eq!(answer_of(&[&stops, &none]), (None, How::Scan));
+    // Values carry their How as sleep_type() gives it, ranked: the walk's
+    // in a later table become Conditional after one not walked whole, but
+    // the scan's stay the scan's, the least certain.
+    let later = ssdt(&name_package(b"_S5_", 2, &[0x0A, 0x07, 0x0A, 0x07]));
+    assert_eq!(answer_of(&[&none, &later]), (Some(sleep(7, 7)), How::Walk));
+    assert_eq!(
+        answer_of(&[&stops, &later]),
+        (Some(sleep(7, 7)), How::Conditional)
+    );
+    let scanned = stopped(&name_package(b"\\_S5_", 2, &[0x0A, 0x05, 0x00]));
+    assert_eq!(
+        answer_of(&[&stops, &scanned]),
+        (Some(sleep(5, 0)), How::Scan)
+    );
 }

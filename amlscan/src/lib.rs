@@ -6,15 +6,17 @@
 //!
 //! The scan walks the table's namespace level as AML lays it out: Scope,
 //! Device, Processor, PowerResource and ThermalZone are entered; If, Else
-//! and While are entered past their predicate; Name's data is skipped by its
-//! own encoding; Method, Field, Buffer and Package are skipped whole by their
-//! PkgLength. So while the walk can follow the table, a "_S5_" inside a
-//! string, a buffer or a method body is never taken for the object. Only the
-//! root's name counts: `\_S5_`, or `_S5_` where the scope is the root, never
-//! a device's own. Any object the root defines of the name is a definition:
-//! a Method, a field unit, a Mutex or a Device made first is what the name
-//! is, and a Name after it fails. An Alias is made only if what it names is
-//! there, so one of the name is under a condition.
+//! and While are entered past their predicate; Name's data, and the
+//! operands of CreateField and its kin (CreateBitField to CreateQWordField),
+//! are skipped by their own encoding; Method, Field, Buffer and Package are
+//! skipped whole by their PkgLength. So while the walk can follow the table,
+//! a "_S5_" inside a string, a buffer or a method body is never taken for
+//! the object. Only the root's name counts: `\_S5_`, or `_S5_` where the
+//! scope is the root, never a device's own. Any object the root defines of
+//! the name is a definition: a Method, a field unit, a buffer field, a Mutex
+//! or a Device made first is what the name is, and a Name after it fails.
+//! An Alias is made only if what it names is there, so one of the name is
+//! under a condition.
 //!
 //! A definition under a condition may not be the firmware's. An If whose
 //! predicate is an integer constant that holds, or fails, alike as 32 bits
@@ -50,6 +52,7 @@
 #![forbid(unsafe_code)]
 
 mod scan;
+mod terms;
 
 /// Bytes of the table header before the AML.
 pub const HEADER: usize = 36;
@@ -93,18 +96,23 @@ pub enum Refused {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
     /// By the walk of the namespace level, and the firmware's as the table
-    /// loads: it is the only definition and no Alias, no branch was stepped
-    /// over unseen, and it is in no Device or its kin, in no Scope but of
-    /// the root or of \_SB_, \_PR_, \_GPE, \_TZ_ or \_SI_, and under no If,
-    /// Else or While but an If whose integer constant holds, or the Else
-    /// after one whose constant fails, as 32 bits and as 64 alike. The walk
-    /// may have stopped after it. The walk runs no AML, so this does not
-    /// cover AML that stores to the name later (a method that a Buffer's
-    /// size or an OperationRegion's offset calls, say), nor AML after the
-    /// definition, in this table or a later one, that retypes the name or
-    /// ends the table's load, which deletes what the table made: a Scope of
-    /// the name past where the walk stopped or in a later table, or a Scope
-    /// of a Method, which ACPICA may take as the table's failure.
+    /// loads: it is the only definition and no Alias, the walk stepped over
+    /// no branch it could not follow and no field list it could not read
+    /// where a unit may be the root's, and it is in no Device or its kin, in
+    /// no Scope but of the root or of \_SB_, \_PR_, \_GPE, \_TZ_ or \_SI_,
+    /// and under no If, Else or While but an If whose integer constant
+    /// holds, or the Else after one whose constant fails, as 32 bits and as
+    /// 64 alike. The walk may have stopped after it. The walk runs no AML,
+    /// so this does not cover AML that stores to the name later (a method
+    /// that a Buffer's size or an OperationRegion's offset calls, say), nor
+    /// AML anywhere in the table, before the definition as well as after
+    /// it, that ends the table's load, which deletes what the table made (a
+    /// Scope of a Method or of any object that cannot hold terms, or a
+    /// CreateField or its kin that cannot be made, of a Package or past its
+    /// Buffer's end, say, which ACPICA may take as the table's failure), nor
+    /// AML after the definition, in this table or a later one, that retypes
+    /// the name (a Scope of the name past where the walk stopped or in a
+    /// later table).
     Walk,
     /// By the walk, but the firmware may give other values or none: the
     /// first definition is under a condition the walk did not evaluate (a
@@ -195,14 +203,37 @@ pub fn find(table: &[u8], name: [u8; 4]) -> Result<Found, Error> {
 
 /// The values of `name` from the first table that defines it, the DSDT then
 /// each SSDT in order, and how they were found; None when that definition
-/// gives no values, or no table defines it. The firmware keeps the first
-/// object of a name, so a later table's Name of one an earlier table made
-/// fails. Values the scan found ([`How::Scan`]) were not checked by the
-/// walk, and values under a condition ([`How::Conditional`]) may not be the
-/// firmware's; nor may a later table's once a table before it was not
-/// walked whole, as it may define the name where the walk did not see. A
-/// caller that takes only checked values takes [`How::Walk`] alone.
+/// gives no values, or no table defines it, which [`sleep_answer`] tells
+/// apart. The firmware keeps the first object of a name, so a later
+/// table's Name of one an earlier table made fails.
+///
+/// The How ranks the values, the most certain first: [`How::Walk`], the
+/// firmware's as the walk checked them; then [`How::Conditional`], found by
+/// the walk but maybe not the firmware's, as under a condition, or in a
+/// later table once a table before it was not walked whole (it may define
+/// the name where the walk did not see); then [`How::Scan`], found by the
+/// scan and not checked at all. A caller that takes only checked values
+/// takes How::Walk alone.
 pub fn sleep_type(tables: &[&[u8]], name: [u8; 4]) -> Option<(Sleep, How)> {
+    match sleep_answer(tables, name) {
+        (Some(Ok(sleep)), how) => Some((sleep, how)),
+        _ => None,
+    }
+}
+
+/// As [`sleep_type`], but a refusal and an absence carry their How too: the
+/// first defining table's values or why it gave none, or None when no table
+/// defines it, and how that was found, ranked as sleep_type ranks values.
+///
+/// So a caller reads a refusal or a None as it reads values. With
+/// [`How::Walk`] it is the firmware's: its first object of the name gives
+/// no values but through an interpreter ([`Refused::NeedsInterpreter`]) or
+/// none at all (the other [`Refused`]), or, for None, no table makes one,
+/// each walked whole. With any other How the firmware may have values: a
+/// refusal may not be the firmware's, as values may not, and a None is
+/// [`How::Scan`]'s when the walk could not follow a table and the scan
+/// found nothing in it.
+pub fn sleep_answer(tables: &[&[u8]], name: [u8; 4]) -> (Option<Result<Sleep, Refused>>, How) {
     // Each table before was walked whole and defines nothing of the name.
     let mut sure = true;
     for found in tables.iter().filter_map(|table| find(table, name).ok()) {
@@ -214,9 +245,11 @@ pub fn sleep_type(tables: &[&[u8]], name: [u8; 4]) -> Option<(Sleep, How)> {
             How::Walk if !sure => How::Conditional,
             how => how,
         };
-        return values.ok().map(|sleep| (sleep, how));
+        return (Some(values), how);
     }
-    None
+    // No table defines it: certain only when each was walked whole; else
+    // the scan found nothing in one the walk could not follow.
+    (None, if sure { How::Walk } else { How::Scan })
 }
 
 /// The walk stopped: what it met is not something it knows at this level.
@@ -332,91 +365,6 @@ impl<'a> Walk<'a> {
             at = next;
         }
         (at == close).then_some(())
-    }
-
-    /// A term list from `at` to `end`, in a scope `scope` deep.
-    fn terms(&mut self, mut at: usize, end: usize, depth: usize, scope: usize) -> Result<(), Stop> {
-        if depth > MAX_DEPTH {
-            return Err(Stop);
-        }
-        // Whether an If just before held, for an Else after it; None when
-        // there was none or the walk could not tell.
-        let mut held = None;
-        while at < end {
-            let prior = held.take();
-            at = match self.byte(at)? {
-                // Zero and Noop: padding between objects.
-                0x00 | 0xA3 => at + 1,
-                // Name: NameString, DataRefObject. A definition counts once
-                // the walk has stepped over it.
-                0x08 => {
-                    let (path, after) = name_string(self.aml, at + 1).ok_or(Stop)?;
-                    let next = skip_data(self.aml, after, end)?;
-                    if self.may_be(path, scope) {
-                        let values = values(self.aml, after, end);
-                        self.saw(at, values);
-                    }
-                    next
-                }
-                // Scope: PkgLength, NameString, terms.
-                0x10 => self.enter(at, end, 0, depth, scope)?,
-                // Method: skipped whole; one of the name is a definition.
-                0x14 => {
-                    let (body, close) = pkg_length(self.aml, at + 1, end).map_err(|_| Stop)?;
-                    self.named(at, body, scope)?;
-                    close
-                }
-                // Buffer, Package, VarPackage: skipped whole.
-                0x11..=0x13 => pkg_length(self.aml, at + 1, end).map_err(|_| Stop)?.1,
-                // If, Else, While: entered past the predicate.
-                op @ 0xA0..=0xA2 => {
-                    let (close, truth) = self.branch(at, end, depth, scope, prior)?;
-                    if op == 0xA0 {
-                        held = truth;
-                    }
-                    close
-                }
-                // Alias: the NameString of what it names, then its own. It
-                // is made only if what it names is there, which the walk
-                // cannot tell, so one of the name is under a condition.
-                0x06 => {
-                    let (_, after) = name_string(self.aml, at + 1).ok_or(Stop)?;
-                    let under = core::mem::replace(&mut self.under, true);
-                    let next = self.named(at, after, scope);
-                    self.under = under;
-                    next?
-                }
-                // External: NameString, ObjectType, ArgumentCount.
-                0x15 => name_string(self.aml, at + 1).ok_or(Stop)?.1 + 2,
-                0x5B => match self.byte(at + 1)? {
-                    // Device, ThermalZone: PkgLength, NameString, terms.
-                    0x82 | 0x85 => self.enter(at, end, 0, depth, scope)?,
-                    // Processor: ProcID, PblkAddr, PblkLen before its terms.
-                    0x83 => self.enter(at, end, 6, depth, scope)?,
-                    // PowerResource: SystemLevel, ResourceOrder.
-                    0x84 => self.enter(at, end, 3, depth, scope)?,
-                    // Field, IndexField, BankField: skipped whole, but where
-                    // the scope may be the root, a unit of the name counts.
-                    kind @ (0x81 | 0x86 | 0x87) if scope == 0 || self.loose => {
-                        self.units(kind, at + 1, end)?
-                    }
-                    0x81 | 0x86 | 0x87 => pkg_length(self.aml, at + 2, end).map_err(|_| Stop)?.1,
-                    // Mutex: NameString, SyncFlags. Event: NameString.
-                    0x01 => self.named(at, at + 2, scope)? + 1,
-                    0x02 => self.named(at, at + 2, scope)?,
-                    // OperationRegion: NameString, space, offset, length.
-                    0x80 => {
-                        let after = self.named(at, at + 2, scope)?;
-                        let offset = skip_data(self.aml, after + 1, end)?;
-                        skip_data(self.aml, offset, end)?
-                    }
-                    _ => return Err(Stop),
-                },
-                _ => return Err(Stop),
-            };
-        }
-        // An object that ran past its scope is not one the walk can follow.
-        if at > end { Err(Stop) } else { Ok(()) }
     }
 
     /// Scope (0x10), or Device or its kin (0x5B and a second byte), at `at`:
