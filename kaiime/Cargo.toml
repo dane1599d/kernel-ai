@@ -1,0 +1,19 @@
+[package]
+name = "kaiime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaiime, the Korean part of L-5's input methods (P6 plan): a Hangul 2-set
+# (Dubeolsik) keyboard. Keys become compatibility jamo, jamo are composed into
+# precomposed syllables by Unicode's arithmetic (U+AC00 + (L * 21 + V) * 28 + T),
+# with the compound vowels and double finals, and a final consonant moves to the
+# next syllable when a vowel follows. Backspace takes one jamo off at a time. The
+# caller is given the committed text and the preedit after every key. No
+# dictionary, so no Chinese or Japanese here. no_std, no alloc, no dependencies;
+# host-tested only, no desktop code uses it yet.
+[lib]
+doctest = false
+
+[dependencies]
