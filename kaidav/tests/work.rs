@@ -237,6 +237,7 @@ fn the_plan_allocates_with_its_members_and_no_faster() {
             .iter()
             .map(|h| Local {
                 href: h,
+                spelled: None,
                 etag: Some("\"old\""),
                 dirty: false,
                 deleted: false,
@@ -277,6 +278,7 @@ fn a_plan_over_the_cap_is_refused_before_any_work() {
         .iter()
         .map(|h| Local {
             href: h,
+            spelled: None,
             etag: Some("\"1\""),
             dirty: false,
             deleted: false,
@@ -348,4 +350,99 @@ fn a_listing_in_pages_allocates_with_each_page() {
         p2 <= p1 + p1 / 4 && a2 <= a1 + a1 / 4,
         "{p1} {a1} then {p2} {a2}"
     );
+}
+
+/// A reply the server spells otherwise keeps the second spelling at a few
+/// allocations more a response (the spelling, its normal form and a box),
+/// and a plan against it grows with it and no faster: a full listing that
+/// leaves every local member out, each deleted here, so each escaped href is
+/// decoded for the twin check, and each fetch keeps its spelling.
+#[test]
+fn spellings_cost_a_few_allocations_a_member() {
+    use kaidav::Local;
+    let l = lim();
+    let reply = |n: usize, href: &dyn Fn(usize) -> String| {
+        let members: String = (0..n).map(|i| member(&href(i), "tag")).collect();
+        wrap(&format!("{members}<D:sync-token>t</D:sync-token>"))
+    };
+    let plain = reply(10_000, &|i| format!("/dav/c/a{i}.ics"));
+    let spelled = reply(10_000, &|i| format!("/dav/c/a%2b{i}.ics"));
+    let (_, c_plain, _) = count(|| ms_with(&base(), &l, &plain).unwrap());
+    let (m, c_spelled, _) = count(|| ms_with(&base(), &l, &spelled).unwrap());
+    assert_eq!(m.responses[9].spelled(), "/dav/c/a%2b9.ics");
+    assert!(
+        c_spelled <= c_plain + 3 * 10_000 + 100,
+        "{c_plain} {c_spelled}"
+    );
+    let run = |n: usize| {
+        let hrefs: Vec<String> = (0..n).map(|i| format!("/dav/c/k{i}.ics")).collect();
+        let local: Vec<Local<'_>> = hrefs
+            .iter()
+            .map(|h| Local {
+                href: h,
+                spelled: None,
+                etag: Some("\"1\""),
+                dirty: false,
+                deleted: true,
+            })
+            .collect();
+        let m = ms_with(&base(), &l, &reply(n, &|i| format!("/dav/c/a%2b{i}.ics"))).unwrap();
+        let st = SyncState::new(&base(), "/dav/c/", &l).unwrap();
+        let (p, calls, bytes) = count(|| st.plan(&local, &m, &l));
+        let p = p.unwrap();
+        // Every local member gone, every listed one fetched at its spelling.
+        assert_eq!(p.steps().len(), 2 * n);
+        assert_eq!(p.spelled(n), Some("/dav/c/a%2b0.ics"));
+        (calls, bytes)
+    };
+    let (c1, b1) = run(5_000);
+    let (c2, b2) = run(10_000);
+    assert!(
+        c2 * 10 <= c1 * 21 && b2 * 10 <= b1 * 21,
+        "{c1} {b1} then {c2} {b2}"
+    );
+    // Two steps, a spelling, a decoded href and the maps' share: a few per
+    // member.
+    assert!(
+        c2 <= 10_000 * 7,
+        "{c2} allocations for 10,000 members a side"
+    );
+}
+
+/// The twin check decodes each escaped href, listed or left out, into a
+/// buffer sized for it at once: a long href costs the plan no more
+/// allocations than a short one.
+#[test]
+fn the_twin_check_decodes_an_href_in_one_allocation() {
+    use kaidav::Local;
+    let l = lim();
+    let n = 2_000;
+    let run = |pad: usize| {
+        let pad = "x".repeat(pad);
+        let hrefs: Vec<String> = (0..n).map(|i| format!("/dav/c/k%2B{i}{pad}.ics")).collect();
+        let local: Vec<Local<'_>> = hrefs
+            .iter()
+            .map(|h| Local {
+                href: h,
+                spelled: None,
+                etag: Some("\"1\""),
+                dirty: false,
+                deleted: true,
+            })
+            .collect();
+        let members: String = (0..n)
+            .map(|i| member(&format!("/dav/c/a%2b{i}{pad}.ics"), "tag"))
+            .collect();
+        let body = wrap(&format!("{members}<D:sync-token>t</D:sync-token>"));
+        let m = ms_with(&base(), &l, &body).unwrap();
+        let st = SyncState::new(&base(), "/dav/c/", &l).unwrap();
+        let (p, calls, _) = count(|| st.plan(&local, &m, &l));
+        // Every local member gone (none is a twin), every listed one fetched.
+        assert_eq!(p.unwrap().steps().len(), 2 * n);
+        calls
+    };
+    let (short, long) = (run(0), run(1_000));
+    // 2n hrefs decoded: a buffer grown as it fills would take several
+    // allocations more for each long one than for a short one.
+    assert!(long <= short + 64, "{short} then {long} allocations");
 }

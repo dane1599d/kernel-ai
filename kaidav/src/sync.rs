@@ -14,6 +14,11 @@
 //!   change `items`.
 //!
 //! `apply` ends a listing `plan` began, so a later reply is read as a delta.
+//!
+//! Hrefs are compared in the normal form [`crate::Base::resolve`] writes
+//! (`uid%40h.ics` and `uid@h.ics` are one member; see there for what that
+//! relies on), and requests go to the server's own spelling
+//! ([`Changes::spelled`], [`Plan::spelled`]).
 
 mod plan;
 pub use plan::{Local, Outcome, Plan, Server, Step};
@@ -44,6 +49,14 @@ pub struct SyncState {
 pub struct Changes {
     /// Members new or with a new entity tag (fetch these with a multiget).
     pub changed: Vec<String>,
+    /// For each member in `changed` that the reply spells otherwise than its
+    /// href: the href and the server's own spelling, which the multiget sends
+    /// ([`crate::Response::spelled`]). The state keeps no spelling
+    /// ([`SyncState::items`] is keyed by the href): a caller that later PUTs
+    /// or DELETEs the member keeps this, or the multiget reply's
+    /// [`crate::Response::spelled`], and sends that. Sent to the href, the
+    /// request goes to a path a server keying by its own bytes does not know.
+    pub spelled: Vec<(String, String)>,
     /// Members that are gone.
     pub removed: Vec<String>,
     /// Members in `changed` whose entity tag is weak (`W/"..."`): they cannot
@@ -79,7 +92,9 @@ impl SyncState {
         self.token.as_deref()
     }
 
-    /// Path to entity tag of each member known.
+    /// Path to entity tag of each member known. The path is the normal form,
+    /// not the server's spelling: a write to a member goes to the spelling the
+    /// caller kept from [`Changes::spelled`] or [`crate::Response::spelled`].
     pub fn items(&self) -> &BTreeMap<String, String> {
         &self.items
     }
@@ -142,8 +157,10 @@ impl SyncState {
             .as_deref()
             .ok_or(Error::Malformed("no sync-token"))?;
         check_token(token, limits)?;
-        // Path to Some(etag), or None for gone, as this reply left it.
+        // Path to Some(etag), or None for gone, as this reply left it; and
+        // the server's spelling of those it spells otherwise.
         let mut delta: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+        let mut spelled: BTreeMap<&str, &str> = BTreeMap::new();
         let mut truncated = false;
         for r in &ms.responses {
             if r.href.trim_end_matches('/') == self.collection.trim_end_matches('/') {
@@ -166,6 +183,10 @@ impl SyncState {
             }
             let etag = r.etag().ok_or(Error::NoEtag)?;
             delta.insert(&r.href, Some(etag));
+            match r.spelling() {
+                Some(s) => spelled.insert(&r.href, s),
+                None => spelled.remove(r.href.as_str()),
+            };
         }
         if truncated && self.token.as_deref() == Some(token) {
             return Err(Error::Malformed("cut short at the token it was asked from"));
@@ -182,6 +203,11 @@ impl SyncState {
                     size += usize::from(old.is_none());
                     if e.starts_with("W/") {
                         changes.weak.push(String::from(*path));
+                    }
+                    if let Some(s) = spelled.get(path) {
+                        changes
+                            .spelled
+                            .push((String::from(*path), String::from(*s)));
                     }
                     changes.changed.push(String::from(*path));
                 }

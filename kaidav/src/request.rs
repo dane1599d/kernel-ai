@@ -258,7 +258,9 @@ pub fn addressbook_query(
 }
 
 /// REPORT `calendar-multiget` or `addressbook-multiget` (`cards`): the named
-/// resources, each href resolved against `base` first.
+/// resources, each href resolved against `base` first and sent as spelled
+/// ([`Base::spelled`]): pass the server's own spelling
+/// ([`crate::Response::spelled`], [`crate::Plan::spelled`]).
 pub fn multiget(
     base: &Base,
     path: &str,
@@ -291,7 +293,7 @@ pub fn multiget(
     props(&mut b, list, limits)?;
     for h in hrefs {
         b.push_str("<D:href>");
-        esc(&mut b, &base.resolve(h, limits.max_href)?);
+        esc(&mut b, &base.spelled(h, limits.max_href)?);
         b.push_str("</D:href>");
     }
     b.push_str("</");
@@ -311,7 +313,8 @@ pub(crate) fn check_token(token: &str, limits: &Limits) -> Result<(), Error> {
 
 /// REPORT `sync-collection` (RFC 6578): what changed under `path` since
 /// `token` (`None` for the first sync), with `list` for each member, at most
-/// `limit` members.
+/// `limit` members. A limit of 0 is refused: the server could only answer
+/// `507` at the token it was asked from, which makes no progress.
 pub fn sync_collection(
     base: &Base,
     path: &str,
@@ -320,6 +323,9 @@ pub fn sync_collection(
     list: &[Prop],
     limits: &Limits,
 ) -> Result<Request, Error> {
+    if limit == Some(0) {
+        return Err(Error::BadValue("a limit of no members"));
+    }
     let mut b = String::from(PROLOG);
     b.push_str("<D:sync-collection");
     b.push_str(NS);
@@ -379,6 +385,8 @@ fn condition(cond: Condition, limits: &Limits) -> Result<(&'static str, String),
 
 /// PUT of an iCalendar (`cards` false) or vCard body at `path`, under
 /// `cond`. The body must read as what it says it is (kaical's limits).
+/// `path` is sent as spelled ([`Base::spelled`]): pass the server's own
+/// spelling ([`crate::Plan::spelled`]).
 pub fn put(
     base: &Base,
     path: &str,
@@ -408,7 +416,7 @@ pub fn put(
     } else {
         "text/calendar; charset=utf-8"
     };
-    let path = base.resolve(path, limits.max_href)?;
+    let path = base.spelled(path, limits.max_href)?;
     Ok(Request {
         method: "PUT",
         url: base.with_path(path.clone()),
@@ -418,10 +426,12 @@ pub fn put(
     })
 }
 
-/// DELETE of `path`, only if it still has entity tag `etag`.
+/// DELETE of `path`, only if it still has entity tag `etag`. `path` is sent
+/// as spelled ([`Base::spelled`]): pass the server's own spelling
+/// ([`crate::Plan::spelled`]).
 pub fn delete(base: &Base, path: &str, etag: &str, limits: &Limits) -> Result<Request, Error> {
     let header = condition(Condition::Replace(etag), limits)?;
-    let path = base.resolve(path, limits.max_href)?;
+    let path = base.spelled(path, limits.max_href)?;
     Ok(Request {
         method: "DELETE",
         url: base.with_path(path.clone()),
