@@ -19,7 +19,7 @@
 //!
 //! The path and query are sent as written only when the URL standard would
 //! serialize them unchanged. A URL with a dot segment (`..`, `%2e`), a byte its
-//! percent-encode set would encode (`<`, `>`, `"`, a back tick, `{`, `}` in a
+//! percent-encode set would encode (`<`, `>`, `"`, `^`, a back tick, `{`, `}` in a
 //! path, `'` in a query, anything not ASCII) sends its origin only: this crate
 //! does not rewrite a URL, and the length cut needs the serialized length.
 //!
@@ -176,10 +176,12 @@ fn full_url(raw: &str, u: &ParsedUrl) -> Option<String> {
         None => (tail, None),
     };
     // Path percent-encode set (URL standard): C0 controls, space, `"`, `#`, `<`,
-    // `>`, `?`, a back tick, `{`, `}`, and everything above `~`. The query set
+    // `>`, `?`, `^`, a back tick, `{`, `}`, and everything above `~` (the current
+    // Standard; `weburl` has `^` in its path set too). The query set
     // is the C0 set with space, `"`, `#`, `<`, `>`, and `'` for a special scheme.
     // Controls, space, `#` and `?` cannot reach here.
-    let bad_path = |b: u8| !b.is_ascii() || matches!(b, b'"' | b'<' | b'>' | b'`' | b'{' | b'}');
+    let bad_path =
+        |b: u8| !b.is_ascii() || matches!(b, b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'}');
     let bad_query = |b: u8| !b.is_ascii() || matches!(b, b'"' | b'<' | b'>' | b'\'');
     if path.bytes().any(bad_path)
         || query.is_some_and(|q| q.bytes().any(bad_query))
