@@ -180,3 +180,27 @@ fn an_mab_is_checked_whole_before_anything_is_made() {
     assert_eq!(r, Ok(()));
     assert!(asked > g * g * g * 3 * 2 + 2 * 3 * 4097 * 2);
 }
+
+#[test]
+fn a_lut8_with_an_xyz_pcs_is_refused_from_its_header() {
+    // A lut8 holds no XYZ: refused before its cell and table vectors (about
+    // 15 KB) are built, however big its CLUT is.
+    let id = vec![ramp8(), ramp8(), ramp8()];
+    for grid in [2usize, 17, 33, 65] {
+        let clut = vec![0u8; grid * grid * grid * 3];
+        let d = rgb_lut(mft1(3, grid as u8, &id, &clut, &id), *b"XYZ ");
+        let (r, asked) = counted(|| Profile::parse(&d, &limits()).map(|p| p.to_srgb().map(|_| ())));
+        assert_eq!(
+            r.unwrap(),
+            Err(Error::Lut(kaiicc::LutFault::Pcs)),
+            "grid {grid}"
+        );
+        assert!(asked < 1024, "grid {grid}: {asked}");
+    }
+    // The same table with a Lab PCS is read, and does build them.
+    let clut = vec![0u8; 17 * 17 * 17 * 3];
+    let d = rgb_lut(mft1(3, 17, &id, &clut, &id), *b"Lab ");
+    let (r, asked) = counted(|| Profile::parse(&d, &limits()).unwrap().to_srgb().map(|_| ()));
+    assert_eq!(r, Ok(()));
+    assert!(asked >= clut.len() + 12 * 1024, "{asked}");
+}

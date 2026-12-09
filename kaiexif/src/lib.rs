@@ -16,6 +16,9 @@
 //! not show or share it passes `Limits { gps: false, .. }` (nothing of it is
 //! read then) or calls `Exif::without_gps`.
 //!
+//! `show` formats the parsed values for an info panel (`1/250 s`, `f/2.8`,
+//! `51°30′26″ N`), without parsing anything.
+//!
 //! What is refused and what is skipped:
 //! - A block that is not TIFF, or whose IFD0 does not lie in it, is an
 //!   `Error`; so is a ceiling (input, block, IFDs, entries per IFD, depth).
@@ -40,6 +43,7 @@ extern crate alloc;
 
 mod container;
 mod fields;
+pub mod show;
 mod tiff;
 
 pub use container::find;

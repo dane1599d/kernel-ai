@@ -326,6 +326,14 @@ fn tables(
     if g < 2 {
         return Err(fault(LutFault::Grid));
     }
+    // From the header alone, before any table is read or made: a `lut8` is
+    // Lab only (an XYZ PCS needs the 16-bit encoding).
+    let pcs = match (lab, elem) {
+        (false, 2) => Pcs::Xyz,
+        (false, _) => return Err(fault(LutFault::Pcs)),
+        (true, 1) => Pcs::LabV4,
+        (true, _) => Pcs::LabLegacy,
+    };
     let (n, m, start) = if elem == 2 {
         (usize::from(be16(d, 48)), usize::from(be16(d, 50)), 52)
     } else {
@@ -374,12 +382,6 @@ fn tables(
         outs.push(Tab(load(&d[out_at + c * m * elem..], elem, m)?));
     }
     let [b0, b1, b2]: [Tab; 3] = outs.try_into().map_err(|_| fault(LutFault::Table))?;
-    let pcs = match (lab, elem) {
-        (false, 2) => Pcs::Xyz,
-        (false, _) => return Err(fault(LutFault::Pcs)),
-        (true, 1) => Pcs::LabV4,
-        (true, _) => Pcs::LabLegacy,
-    };
     Ok(Lut {
         clut: Some(Clut {
             inputs,

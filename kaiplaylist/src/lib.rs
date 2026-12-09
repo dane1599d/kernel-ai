@@ -23,6 +23,11 @@
 //!
 //! Writing: `write_m3u8` writes UTF-8 extended M3U.
 //!
+//! Playing: `Queue` is Music's play queue over track ids (`queue.rs`): play
+//! next, add to the end, remove, move, clear, repeat off, all or one, a seeded
+//! shuffle that plays every track once a round, and Back through a capped
+//! history.
+//!
 //! What comes back: an `Entry` is a `Location` (a path inside the playlist's
 //! folder, `/`-separated, or a remote `http`/`https` URL, which nothing here
 //! fetches), a title and a duration. A path is refused, not repaired, when it
@@ -49,12 +54,14 @@ mod cue;
 mod m3u;
 mod path;
 mod pls;
+mod queue;
 mod text;
 
 pub use cue::{CueFile, CueSheet, CueTrack, Media, TrackSpan, read_cue};
 pub use m3u::{read_m3u, write_m3u8};
 pub use path::{Location, Refusal};
 pub use pls::read_pls;
+pub use queue::{Back, MAX_HISTORY, MAX_TRACKS, Queue, QueueError, Removed, Repeat, TrackId};
 
 use alloc::string::String;
 use alloc::vec::Vec;

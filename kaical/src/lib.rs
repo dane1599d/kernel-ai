@@ -1,6 +1,7 @@
-//! kaical, `.ics` and `.vcf` reading (P6 plan W-3, the host half): an RFC 5545
-//! iCalendar reader with RRULE expanded over a window, and an RFC 6350 vCard
-//! reader. Both unfold lines and unescape text, and both read a file only
+//! kaical, `.ics` and `.vcf` reading and writing (P6 plan W-3, the host half):
+//! an RFC 5545 iCalendar reader with RRULE expanded over a window, an RFC 6350
+//! vCard reader, and a writer for both ([`write`]) whose files the readers
+//! read back. Both unfold lines and unescape text, and both read a file only
 //! under [`Limits`]: an oversized file, too many properties, events or cards,
 //! nesting too deep, a bad escape, or a recurrence that would expand without
 //! end is an [`Error`], never a panic or a hang.
@@ -30,10 +31,12 @@ pub mod lines;
 pub mod rrule;
 pub mod vcard;
 mod when;
+pub mod write;
 
 pub use ical::{Calendar, Event, Expansion, Instance, Window};
 pub use vcard::{Address, Contact, Labeled};
 pub use when::{When, Zones};
+pub use write::{WriteError, Writer, ics, vcf};
 
 use alloc::string::String;
 use core::fmt;

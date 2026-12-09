@@ -9,7 +9,10 @@ publish = false
 # in a JPEG APP1, a PNG eXIf chunk or a WebP EXIF chunk, and reads the TIFF
 # structure under ceilings: orientation and its transform, dates, make and
 # model, pixel dimensions, exposure basics, the thumbnail's place, and GPS
-# kept apart so a caller may leave it out. no_std with alloc; no
-# dependencies; host-tested.
+# kept apart so a caller may leave it out. no_std with alloc; the one
+# dependency is the in-tree textsafe; host-tested.
 [lib]
 doctest = false
+
+[dependencies]
+textsafe = { path = "../textsafe" }

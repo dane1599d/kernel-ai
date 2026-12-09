@@ -54,6 +54,37 @@ impl Verb {
         Verb::long(0x70C, value)
     }
 
+    /// The pin control set last: [`PIN_OUT_ENABLE`], [`PIN_HP_ENABLE`], and
+    /// In Enable and VRef, which a change of the first two keeps.
+    pub const fn get_pin_control() -> Verb {
+        Verb::long(0xF07, 0)
+    }
+
+    /// EAPD/BTL as set last: BTL, [`EAPD`] and L/R swap.
+    pub const fn get_eapd() -> Verb {
+        Verb::long(0xF0C, 0)
+    }
+
+    /// Unsolicited responses from this node carry `tag` (6 bits); 0 turns
+    /// them off.
+    pub const fn set_unsolicited_enable(tag: u8) -> Verb {
+        match tag & 0x3F {
+            0 => Verb::long(0x708, 0),
+            tag => Verb::long(0x708, UNSOL_ENABLE | tag),
+        }
+    }
+
+    /// Presence detect, bit 31 of the answer ([`PIN_SENSE_PRESENT`]).
+    pub const fn get_pin_sense() -> Verb {
+        Verb::long(0xF09, 0)
+    }
+
+    /// Starts a sense measurement, which a pin whose caps say
+    /// [`PinCaps::trigger_required`] needs before its sense is read.
+    pub const fn execute_pin_sense() -> Verb {
+        Verb::long(0x709, 0)
+    }
+
     pub const fn get_config_default() -> Verb {
         Verb::long(0xF1C, 0)
     }
@@ -160,6 +191,11 @@ impl WidgetCaps {
         self.0 & (1 << 9) != 0
     }
 
+    /// The widget can send unsolicited responses.
+    pub fn unsolicited(self) -> bool {
+        self.0 & (1 << 7) != 0
+    }
+
     pub fn power_control(self) -> bool {
         self.0 & (1 << 10) != 0
     }
@@ -185,7 +221,22 @@ impl PinCaps {
     pub fn eapd(self) -> bool {
         self.0 & (1 << 16) != 0
     }
+
+    /// GET_PIN_SENSE reports whether something is plugged in.
+    pub fn presence_detect(self) -> bool {
+        self.0 & (1 << 2) != 0
+    }
+
+    /// A sense is read only after [`Verb::execute_pin_sense`].
+    pub fn trigger_required(self) -> bool {
+        self.0 & (1 << 1) != 0
+    }
 }
+
+/// SET_UNSOLICITED_ENABLE: responses on, with the tag in bits 5:0.
+pub const UNSOL_ENABLE: u8 = 1 << 7;
+/// GET_PIN_SENSE: something is plugged in.
+pub const PIN_SENSE_PRESENT: u32 = 1 << 31;
 
 /// SET_PIN_CONTROL: the output is driven.
 pub const PIN_OUT_ENABLE: u8 = 1 << 6;
@@ -198,6 +249,19 @@ pub const EAPD: u8 = 1 << 1;
 /// the pin is wired to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config(pub u32);
+
+/// What a pin's port is, bits 31:30 of its configuration default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Port {
+    /// A jack, which may be plugged or not.
+    Jack,
+    /// Nothing is wired to it.
+    None,
+    /// A fixed device, such as a built-in speaker.
+    Fixed,
+    /// A jack and a fixed device both.
+    Both,
+}
 
 /// A pin's default device, bits 23:20 of its configuration default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -212,6 +276,20 @@ impl Config {
     /// Bits 31:30: 1 is nothing connected.
     pub fn connected(self) -> bool {
         (self.0 >> 30) != 0b01
+    }
+
+    pub fn port(self) -> Port {
+        match self.0 >> 30 {
+            0b00 => Port::Jack,
+            0b01 => Port::None,
+            0b10 => Port::Fixed,
+            _ => Port::Both,
+        }
+    }
+
+    /// Misc bit 8: the board says presence detect is not to be used.
+    pub fn jack_detect_override(self) -> bool {
+        self.0 & (1 << 8) != 0
     }
 
     pub fn device(self) -> Device {
@@ -244,6 +322,12 @@ pub struct Response {
 }
 
 impl Response {
+    /// An unsolicited response's tag, bits 31:26: the one its node was
+    /// given with SET_UNSOLICITED_ENABLE.
+    pub fn tag(self) -> u8 {
+        (self.value >> 26) as u8
+    }
+
     /// From the entry's two 32-bit halves: the response, then the codec
     /// address (bits 3:0) and the unsolicited flag (bit 4).
     pub fn from_entry(low: u32, high: u32) -> Response {
@@ -298,5 +382,27 @@ mod tests {
         assert_eq!(Config(0x0121_4010).device(), Device::HeadphoneOut);
         assert_eq!(Config(0x9017_0110).device(), Device::Speaker);
         assert_eq!(amp_offset(0x8005_2727), 0x27);
+    }
+
+    #[test]
+    fn jack_verbs_and_fields_decode() {
+        assert_eq!(
+            command(0, 0x16, Verb::set_unsolicited_enable(3)),
+            0x0167_0883
+        );
+        assert_eq!(Verb::set_unsolicited_enable(0x40).bits(), 0x70800);
+        assert_eq!(command(0, 0x16, Verb::get_pin_sense()), 0x016F_0900);
+        assert_eq!(Verb::execute_pin_sense().bits(), 0x70900);
+        assert!(WidgetCaps(0x0040_0181).unsolicited());
+        assert!(PinCaps(0x0000_0014).presence_detect());
+        assert!(PinCaps(0x0000_0006).trigger_required());
+        assert_eq!(Config(0x0221_4020).port(), Port::Jack);
+        assert_eq!(Config(0x4000_00F0).port(), Port::None);
+        assert_eq!(Config(0x9017_0110).port(), Port::Fixed);
+        assert_eq!(Config(0xC000_0000).port(), Port::Both);
+        assert!(Config(0x0221_4120).jack_detect_override());
+        assert!(!Config(0x0221_4020).jack_detect_override());
+        let r = Response::from_entry(0x0C00_0000 | 0x1234, 0x10);
+        assert_eq!(r.tag(), 3);
     }
 }

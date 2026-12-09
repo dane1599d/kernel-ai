@@ -1062,6 +1062,7 @@ dependencies = [
  "sha2 0.11.1",
  "surfabi",
  "termcore",
+ "textsafe",
 ]
 
 [[package]]
@@ -1645,6 +1646,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hidreport"
+version = "0.1.0-dev"
+
+[[package]]
 name = "hkdf"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1788,6 +1793,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaialarm"
+version = "0.1.0-dev"
+dependencies = [
+ "tzcore",
+]
+
+[[package]]
+name = "kaiassoc"
+version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
+]
+
+[[package]]
 name = "kaiaudio"
 version = "0.1.0-dev"
 dependencies = [
@@ -1806,8 +1825,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaibackup"
+version = "0.1.0-dev"
+dependencies = [
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "kaibmp"
 version = "0.1.0-dev"
+
+[[package]]
+name = "kaibookmarks"
+version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
+]
 
 [[package]]
 name = "kaibundle"
@@ -1845,6 +1878,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaidnd"
+version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
+]
+
+[[package]]
 name = "kaidnssd"
 version = "0.1.0-dev"
 
@@ -1854,6 +1894,13 @@ version = "0.1.0-dev"
 
 [[package]]
 name = "kaiexif"
+version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
+]
+
+[[package]]
+name = "kaifind"
 version = "0.1.0-dev"
 
 [[package]]
@@ -1880,6 +1927,10 @@ name = "kaiicc"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaiime"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaiipp"
 version = "0.1.0-dev"
 
@@ -1897,10 +1948,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kailock"
+version = "0.1.0-dev"
+
+[[package]]
+name = "kaimagnify"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaimail"
 version = "0.1.0-dev"
 dependencies = [
  "textsafe",
+]
+
+[[package]]
+name = "kaimbox"
+version = "0.1.0-dev"
+dependencies = [
+ "kaimail",
 ]
 
 [[package]]
@@ -1964,8 +2030,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kainotify"
+version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
+]
+
+[[package]]
 name = "kaintp"
 version = "0.1.0-dev"
+
+[[package]]
+name = "kaiomnibox"
+version = "0.1.0-dev"
+dependencies = [
+ "weburl",
+]
 
 [[package]]
 name = "kaipdf"
@@ -1974,6 +2054,10 @@ dependencies = [
  "hayro",
  "image",
 ]
+
+[[package]]
+name = "kaiphotoview"
+version = "0.1.0-dev"
 
 [[package]]
 name = "kaipkg"
@@ -2018,6 +2102,10 @@ name = "kaisniff"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaisse"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaitar"
 version = "0.1.0-dev"
 dependencies = [
@@ -2030,6 +2118,7 @@ dependencies = [
 name = "kaithumb"
 version = "0.1.0-dev"
 dependencies = [
+ "deskcore",
  "kaiexif",
  "kaiicc",
 ]
@@ -3954,6 +4043,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5f280bbb2b287bc8e7de7e3852945a0ff50d1bbcb5ed42b6c7a568c546df171"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "webtext"
+version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
 ]
 
 [[package]]

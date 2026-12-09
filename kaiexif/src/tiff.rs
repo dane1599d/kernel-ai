@@ -279,6 +279,20 @@ impl<'a> Walk<'a> {
         (!text.is_empty()).then_some(text)
     }
 
+    /// Text for display (a make, a model): the characters that draw nothing
+    /// or reorder what is around them (bidi overrides and isolates, zero-width
+    /// and joiner characters, the byte-order mark, line and paragraph
+    /// separators, C1 controls) are dropped, then it is trimmed; empty is none.
+    fn shown_text(&self, e: &Entry<'a>) -> Option<String> {
+        let t: String = self
+            .text(e)?
+            .chars()
+            .filter(|&c| !c.is_control() && !textsafe::draws_nothing(c))
+            .collect();
+        let t = t.trim();
+        (!t.is_empty()).then(|| String::from(t))
+    }
+
     /// One ASCII letter (a reference), such as `N`.
     fn letter(&self, e: &Entry<'a>) -> Option<u8> {
         let d = self.data(e)?;
@@ -311,8 +325,8 @@ impl<'a> Walk<'a> {
                     .and_then(|c| Orientation::from_code(c as u16));
                 fill!(self, 0, self.out.orientation, v);
             }
-            (Kind::Ifd0, 0x010f) => fill!(self, 1, self.out.make, self.text(e).map(String::from)),
-            (Kind::Ifd0, 0x0110) => fill!(self, 2, self.out.model, self.text(e).map(String::from)),
+            (Kind::Ifd0, 0x010f) => fill!(self, 1, self.out.make, self.shown_text(e)),
+            (Kind::Ifd0, 0x0110) => fill!(self, 2, self.out.model, self.shown_text(e)),
             (Kind::Ifd0, 0x0132) => {
                 let v = self.text(e).and_then(DateTime::parse);
                 fill!(self, 3, self.out.date_time, v);
