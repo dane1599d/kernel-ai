@@ -2,6 +2,7 @@
 //! construction asks for is what the docs say. The counter is per thread (a
 //! `thread_local`), so the harness's other threads cannot add to a test.
 
+use kaimix::balance::{Balance, PanLaw};
 use kaimix::channels::*;
 use kaimix::convert::*;
 use kaimix::mix::{Mixer, soft_clip};
@@ -192,5 +193,24 @@ fn work_is_taps_a_frame_whatever_the_stream_says() {
         let exact = (1_000u64 * u64::from(b)).div_ceil(u64::from(a)) as usize;
         assert_eq!(counts[0], exact);
         assert!(r.max_output(1_000) >= exact && r.max_output(1_000) <= exact + 2);
+    }
+}
+
+#[test]
+fn balance_never_allocates() {
+    for ch in [1usize, 2, 8] {
+        let (mut b, bytes, _) =
+            counted(|| Balance::new(ch, -100, PanLaw::ConstantPower, 480).unwrap());
+        assert_eq!(bytes, 0);
+        let mut buf = vec![0.5f32; ch * 1_000];
+        let (_, bytes, calls) = counted(|| {
+            b.set_position(100);
+            b.apply(&mut buf).unwrap();
+            b.set_position(-101);
+            b.apply(&mut buf[..ch]).unwrap();
+            b.set_position(7);
+            b.apply(&mut buf).unwrap();
+        });
+        assert_eq!((bytes, calls), (0, 0), "{ch} channels");
     }
 }
