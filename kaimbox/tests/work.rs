@@ -124,8 +124,9 @@ fn reading_costs_in_proportion_to_messages_not_the_file() {
             "{shape}: {messages} messages, {allocs} allocations, {peak} bytes held at most, {} read",
             file.len()
         );
-        // A growing message doubles its buffer, so long ones cost a few more.
-        assert!(allocs <= 8 * messages + file.len() / 4096, "{shape}");
+        // A growing message doubles its buffer, so long ones cost a few more,
+        // and the pieces a length joins are copied into the hold and out.
+        assert!(allocs <= 16 * messages + file.len() / 4096, "{shape}");
         assert!(peak < 3 * limits.max_message, "{shape}");
     }
 }

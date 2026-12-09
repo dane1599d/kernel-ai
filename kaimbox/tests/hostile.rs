@@ -20,14 +20,19 @@ fn texts(messages: &[Message]) -> Vec<String> {
 }
 
 /// `From ` in a body that follows no blank line, or that reads as prose,
-/// splits nothing: the forged headers after it stay body.
+/// splits nothing: the forged headers after it stay body. (In mboxrd, whose
+/// writers quote every body `From `, an envelope line is a separator: the
+/// defined split.)
 #[test]
 fn an_unquoted_from_in_a_body_splits_nothing() {
     let file = format!(
         "{ENV_A}\nSubject: one\n\nHello\n{ENV_B}\nX-Injected: yes\n\n\
-         From the start, we knew.\nFrom here on out\n"
+         From the start, we knew.\nFrom here on out\n\n\
+         From 9:00 to 17:00 on 12 May 2025 the office is shut.\n"
     );
-    for format in ALL {
+    let messages = read(file.as_bytes(), Format::Mboxrd, Limits::default()).unwrap();
+    assert_eq!(texts(&messages)[0], "Subject: one\n\nHello\n");
+    for format in [Format::Mboxo, Format::Mboxcl, Format::Mboxcl2] {
         let messages = read(file.as_bytes(), format, Limits::default()).unwrap();
         assert_eq!(messages.len(), 1, "{format:?}");
         let part = messages[0].mime(&kaimail::Limits::default()).unwrap();
@@ -110,10 +115,11 @@ fn a_two_gib_line_is_refused_at_the_cap() {
                 Ok(()) => pushed += 1,
                 Err(error) => break error,
             }
-            assert!(pushed < 2048, "2 GiB went in");
+            // Checked as it goes: a regression fails at the cap's next
+            // chunk, not after 2 GiB.
+            assert!(pushed <= 1, "a chunk past the line cap was taken");
         };
         assert_eq!(error, Error::LineTooLong { line });
-        assert!(pushed <= 1);
         // The error stays: nothing more is read.
         assert_eq!(reader.push(b"\n"), Err(error));
         assert_eq!(reader.finish(), Err(error));

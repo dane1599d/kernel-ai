@@ -17,26 +17,33 @@
 //! How a file is split ([`split`]), the part a hostile file aims at:
 //!
 //! - A `From ` line separates messages only at the start of the file (after
-//!   any blank lines) or right after a blank line, and only when it reads as
-//!   an envelope: `From <sender> <date>`, the date holding a time
-//!   (`12:08` or `12:08:34`) and a four-digit year. So `From ` in a body that
-//!   follows no blank line, or reads as prose ("From the start, …"), splits
-//!   nothing and brings no headers in.
+//!   any blank lines) or right after a blank line, and only when it is an
+//!   envelope ([`envelope`]): `From`, a sender, and a date in asctime or
+//!   RFC 2822 order. So `From ` in a body that follows no blank line, or
+//!   reads as prose ("From 9:00 to 17:00 on 12 May 2025 …"), splits nothing
+//!   and brings no headers in. In mboxrd, whose writers quote every body
+//!   `From ` line, an envelope line separates without a blank line before it
+//!   too; elsewhere such a line is body, so files joined without a blank
+//!   line read as one message.
 //! - A `Content-Length` is used (mboxcl and mboxcl2 only) only when it agrees
 //!   with the next `From ` line: when the pieces the rule above split a body
 //!   into join back to exactly that length, ending at a separator or at the
-//!   end of the file. A length that points past the file or into the middle
-//!   of a message changes nothing.
+//!   end of the file, within the message cap. A length that points past the
+//!   file or into the middle of a message changes nothing for its message,
+//!   and each later message is judged by its own length. An envelope line
+//!   right at the top of a body is held to the length too.
 //! - CRLF and LF line ends may be mixed; each CRLF is read as LF.
-//! - A line, a message and the count of messages are capped ([`Limits`]); a
-//!   file past a cap ends in a named [`Error`], never a panic, and a line
-//!   past its cap is refused before it is held whole.
+//! - A line, a message, the count of messages and the memory pieces held for
+//!   a length are capped ([`Limits`]); a file past a cap ends in a named
+//!   [`Error`], never a panic, and a line past its cap is refused before it
+//!   is held whole. The work is linear in the file ([`Reader::steps`]).
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+pub mod envelope;
 pub mod maildir;
 pub mod split;
 

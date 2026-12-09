@@ -4,25 +4,33 @@
 //!    and refused once it passes [`Limits::max_line`], so a line is never
 //!    held whole past its cap. A CRLF is read as LF.
 //! 2. **The `From ` rule.** A line separates messages when it is the first
-//!    that is not blank, or follows a blank line, and reads as an envelope
-//!    ([`envelope`]). The blank line before it belongs to the separator.
+//!    that is not blank, or follows a blank line, and is an envelope
+//!    ([`envelope`]). In mboxrd, whose writers quote every `From ` line in a
+//!    body, an envelope line separates without a blank line before it too;
+//!    in the other formats it does not, so files joined without one read as
+//!    one message there. The blank line before a separator belongs to it.
 //!    What lies between two separators is a piece.
-//! 3. **`Content-Length`** (mboxcl, mboxcl2). A piece whose header says it
-//!    is longer than its body is held, and the pieces after it are joined
-//!    on while the sum stays below the length. If it lands exactly on the
-//!    length, at the end of a piece (so at a separator or the end of the
-//!    file), the pieces are one message. If it passes the length, or the
-//!    held pieces' memory passes the message cap, or the file ends first,
-//!    the length disagrees and every piece is a message as the `From ` rule
-//!    split it.
+//! 3. **`Content-Length`** (mboxcl, mboxcl2; [`hold`]). A piece whose header
+//!    says its body is longer than the rule found is held, with the pieces
+//!    after it, until the length is reached. If it lands exactly at the end
+//!    of a piece (so at a separator or the end of the file), those pieces are
+//!    one message. If it falls inside a piece, or the joined text would pass
+//!    [`Limits::max_message`], or the file ends first, the length disagrees:
+//!    the first piece is a message as the rule split it, and each piece
+//!    after it is checked against its own length in turn.
 //! 4. **Unquoting.** Body lines are unquoted for the format.
 //!
 //! Lengths are counted in bytes as read, with CRLF line ends as two bytes, as
-//! the writer that counted them saw them.
+//! the writer that counted them saw them. A header's own blank line is no
+//! part of the body a length counts, even when an envelope line follows it.
 
+mod hold;
+
+use crate::envelope::envelope;
 use crate::{Error, Format, Limits, Message};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use hold::Hold;
 
 /// A message as the `From ` rule split it.
 struct Piece {
@@ -37,6 +45,10 @@ struct Piece {
     data_raw: u64,
     /// The separator before it as read: the blank line and the `From ` line.
     sep_raw: u64,
+    /// The header's own blank line, as read, when the separator after it
+    /// took it: the body (empty here) starts after it, and a length counts
+    /// from there.
+    header_blank: u64,
     /// Its header's `Content-Length`.
     length: Option<u64>,
     /// The last line was blank, of this many bytes as read.
@@ -52,64 +64,32 @@ impl Piece {
             body_raw: 0,
             data_raw: 0,
             sep_raw,
+            header_blank: 0,
             length: None,
             last_blank: None,
         }
     }
 
     /// Takes off the last line, a blank one of `raw` bytes, which belongs to
-    /// the separator that follows (or ends the file).
-    fn drop_blank(&mut self, raw: u64) {
+    /// the separator that follows (or ends the file). Whether it was the
+    /// header's own blank line, which no body length counts.
+    fn drop_blank(&mut self, raw: u64) -> bool {
         self.data.pop();
         self.data_raw = self.data_raw.saturating_sub(raw);
+        self.last_blank = None;
         match self.body_start {
             // The blank line was the header's own end: the body is empty.
-            Some(start) if start > self.data.len() => self.body_start = Some(self.data.len()),
-            Some(_) => self.body_raw = self.body_raw.saturating_sub(raw),
-            None => {}
+            Some(start) if start > self.data.len() => {
+                self.body_start = Some(self.data.len());
+                true
+            }
+            Some(_) => {
+                self.body_raw = self.body_raw.saturating_sub(raw);
+                false
+            }
+            None => false,
         }
-        self.last_blank = None;
     }
-}
-
-/// Whether `line` reads as an envelope line: `From `, a sender, and a date
-/// that holds a time and a four-digit year (`From a@b Fri Jul  8 12:08:34
-/// 2011`). A NUL in it makes it no envelope.
-pub fn envelope(line: &[u8]) -> bool {
-    let Some(rest) = line.strip_prefix(b"From ") else {
-        return false;
-    };
-    if rest.contains(&0) {
-        return false;
-    }
-    let mut tokens = rest
-        .split(|b| matches!(b, b' ' | b'\t'))
-        .filter(|t| !t.is_empty());
-    if tokens.next().is_none() {
-        return false;
-    }
-    let (mut time, mut year) = (false, false);
-    for token in tokens {
-        time |= is_time(token);
-        year |= token.len() == 4 && token.iter().all(u8::is_ascii_digit);
-    }
-    time && year
-}
-
-/// `h:mm`, `hh:mm`, or either with `:ss`.
-fn is_time(token: &[u8]) -> bool {
-    let digits = |s: &[u8], n: core::ops::RangeInclusive<usize>| {
-        n.contains(&s.len()) && s.iter().all(u8::is_ascii_digit)
-    };
-    let mut parts = token.split(|&b| b == b':');
-    let (Some(h), Some(m)) = (parts.next(), parts.next()) else {
-        return false;
-    };
-    let s = parts.next();
-    parts.next().is_none()
-        && digits(h, 1..=2)
-        && digits(m, 2..=2)
-        && s.is_none_or(|s| digits(s, 2..=2))
 }
 
 /// A header line's `Content-Length`, if that is what it is: decimal digits,
@@ -167,11 +147,7 @@ pub struct Reader {
     lines: u64,
     piece: Option<Piece>,
     /// Pieces held while a `Content-Length` may join them.
-    held: Vec<Piece>,
-    /// Their bytes as read since the first one's body began, and the length
-    /// the first one's header gives.
-    have: u64,
-    want: u64,
+    hold: Hold,
     ready: VecDeque<Message>,
     /// Messages made so far.
     count: usize,
@@ -187,9 +163,7 @@ impl Reader {
             line: Vec::new(),
             lines: 0,
             piece: None,
-            held: Vec::new(),
-            have: 0,
-            want: 0,
+            hold: Hold::default(),
             ready: VecDeque::new(),
             count: 0,
             failed: None,
@@ -198,12 +172,15 @@ impl Reader {
 
     /// Reads the next chunk of the file.
     pub fn push(&mut self, chunk: &[u8]) -> Result<(), Error> {
+        self.failed.map_or(Ok(()), Err)?;
         let result = self.lines(chunk);
         self.keep(result)
     }
 
-    /// Ends the file: its last line and message are read.
+    /// Ends the file: its last line and message are read. After an error,
+    /// that error, and nothing more is read.
     pub fn finish(&mut self) -> Result<(), Error> {
+        self.failed.map_or(Ok(()), Err)?;
         let result = self.end();
         self.keep(result)
     }
@@ -213,10 +190,14 @@ impl Reader {
         self.ready.pop_front()
     }
 
+    /// The work the `Content-Length` hold has done: each piece pushed and
+    /// taken once, and each search's comparisons (logarithmic in what is
+    /// held). For tests: it stays near linear in the pieces.
+    pub fn steps(&self) -> u64 {
+        self.hold.steps
+    }
+
     fn keep(&mut self, result: Result<(), Error>) -> Result<(), Error> {
-        if let Some(error) = self.failed {
-            return Err(error);
-        }
         if let Err(error) = result {
             self.failed = Some(error);
         }
@@ -224,9 +205,6 @@ impl Reader {
     }
 
     fn lines(&mut self, mut chunk: &[u8]) -> Result<(), Error> {
-        if self.failed.is_some() {
-            return Ok(());
-        }
         while !chunk.is_empty() {
             let end = chunk.iter().position(|&b| b == b'\n');
             let part = &chunk[..end.unwrap_or(chunk.len())];
@@ -275,7 +253,7 @@ impl Reader {
             }
             self.split(piece)?;
         }
-        self.release()
+        self.resolve(true)
     }
 
     /// One line, its end taken off, of `raw` bytes as read.
@@ -291,15 +269,29 @@ impl Reader {
             self.piece = Some(Piece::new(line, raw));
             return Ok(());
         };
-        if let Some(blank) = piece.last_blank.filter(|_| envelope(line)) {
-            piece.drop_blank(blank);
-            let next = Piece::new(line, blank + raw);
-            let done = core::mem::replace(piece, next);
+        let separates = match piece.last_blank {
+            Some(_) => envelope(line),
+            // mboxrd quotes every body `From `: an envelope there separates.
+            None => self.format == Format::Mboxrd && envelope(line),
+        };
+        if separates {
+            // The blank line before is the separator's. If it was the
+            // header's own end, the body starts after it, as a length counts.
+            let sep_raw = match piece.last_blank {
+                Some(blank) => {
+                    if piece.drop_blank(blank) {
+                        piece.header_blank = blank;
+                    }
+                    blank + raw
+                }
+                None => raw,
+            };
+            let done = core::mem::replace(piece, Piece::new(line, sep_raw));
             return self.split(done);
         }
         if piece.data.len() + line.len() + 1 > self.limits.max_message {
             return Err(Error::MessageTooLarge {
-                message: self.count + self.held.len() + 1,
+                message: self.count + self.hold.len() + 1,
             });
         }
         piece.data.extend_from_slice(line);
@@ -318,70 +310,47 @@ impl Reader {
         Ok(())
     }
 
-    /// A piece the `From ` rule ended: a message, or held while its
-    /// `Content-Length` may join the pieces after it.
+    /// A piece the `From ` rule ended: a message, or held while a
+    /// `Content-Length` may join it to the pieces after it.
     fn split(&mut self, piece: Piece) -> Result<(), Error> {
-        if !self.format.counts() {
-            return self.emit(alloc::vec![piece], false);
+        let window = piece
+            .length
+            .is_some_and(|length| piece.body_start.is_some() && piece.body_raw < length);
+        // Nothing held and no length to wait on: a message as it is.
+        if !self.format.counts() || (self.hold.len() == 0 && !window) {
+            let Piece {
+                envelope,
+                data,
+                body_start,
+                ..
+            } = piece;
+            return self.emit(envelope, data, body_start, false);
         }
-        if self.held.is_empty() {
-            return match piece.length {
-                Some(want) if piece.body_start.is_some() && piece.body_raw < want => {
-                    self.have = piece.body_raw;
-                    self.want = want;
-                    self.held.push(piece);
-                    Ok(())
-                }
-                _ => self.emit(alloc::vec![piece], false),
-            };
-        }
-        let have = self.have + piece.sep_raw + piece.data_raw;
-        // What the held pieces take, as memory, not only as text: so a
-        // length that lies holds no more than a message's worth.
-        let bytes: usize = self
-            .held
-            .iter()
-            .chain([&piece])
-            .map(|p| p.data.capacity() + p.envelope.capacity() + core::mem::size_of::<Piece>())
-            .sum();
-        if have <= self.want && bytes <= self.limits.max_message {
-            self.held.push(piece);
-            self.have = have;
-            if have == self.want {
-                let held = core::mem::take(&mut self.held);
-                return self.emit(held, true);
-            }
-            return Ok(());
-        }
-        // The length disagrees: each held piece is its own message.
-        self.release()?;
-        self.split(piece)
+        self.hold.push(piece);
+        self.resolve(false)
     }
 
-    /// Each held piece, as its own message.
-    fn release(&mut self) -> Result<(), Error> {
-        for piece in core::mem::take(&mut self.held) {
-            self.emit(alloc::vec![piece], false)?;
+    /// Emits what the held pieces settle: at the end of the file, all.
+    fn resolve(&mut self, at_end: bool) -> Result<(), Error> {
+        while let Some((envelope, bytes, body_start, joined)) =
+            self.hold.next(at_end, self.limits.max_message)
+        {
+            self.emit(envelope, bytes, body_start, joined)?;
         }
         Ok(())
     }
 
-    /// `pieces` as one message, the later ones' separators put back as body.
-    fn emit(&mut self, pieces: Vec<Piece>, by_length: bool) -> Result<(), Error> {
+    /// A message, its body unquoted for the format.
+    fn emit(
+        &mut self,
+        envelope: Vec<u8>,
+        mut bytes: Vec<u8>,
+        body_start: Option<usize>,
+        by_length: bool,
+    ) -> Result<(), Error> {
         self.count += 1;
         if self.count > self.limits.max_messages {
             return Err(Error::TooManyMessages);
-        }
-        let mut pieces = pieces.into_iter();
-        let Some(first) = pieces.next() else {
-            return Ok(());
-        };
-        let (envelope, mut bytes, body_start) = (first.envelope, first.data, first.body_start);
-        for piece in pieces {
-            bytes.extend_from_slice(b"\nFrom ");
-            bytes.extend_from_slice(&piece.envelope);
-            bytes.push(b'\n');
-            bytes.extend_from_slice(&piece.data);
         }
         if let Some(start) = body_start {
             unquote(&mut bytes, start, self.format);
@@ -406,30 +375,6 @@ pub fn read(file: &[u8], format: Format, limits: Limits) -> Result<Vec<Message>,
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn envelopes_need_a_sender_a_time_and_a_year() {
-        for line in [
-            &b"From MAILER-DAEMON Fri Jul  8 12:08:34 2011"[..],
-            b"From a@b.example Mon Jan 1 0:00 1999",
-            b"From a@b Sat, 3 Feb 2024 09:15:00 +0000",
-        ] {
-            assert!(envelope(line), "{line:?}");
-        }
-        for line in [
-            &b"From the start, we knew"[..],
-            b"From: a@b",
-            b"From  ",
-            b"From a@b Fri Jul 8 2011",
-            b"From a@b Fri Jul 8 12:08",
-            b"From a@b Fri Jul 8 12:8 2011",
-            b"From a@b Fri Jul 8 12:08:34 2011\0",
-            b">From a@b Fri Jul 8 12:08 2011",
-            b"from a@b Fri Jul 8 12:08 2011",
-        ] {
-            assert!(!envelope(line), "{line:?}");
-        }
-    }
 
     #[test]
     fn content_length_reads_only_digits() {
