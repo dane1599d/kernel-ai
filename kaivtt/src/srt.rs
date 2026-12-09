@@ -7,7 +7,7 @@
 //! number is not kept (the cue has no id), and one that is a number is the
 //! cue's `id`; a block with no index is fine. The timing line is
 //! `H:MM:SS,mmm --> H:MM:SS,mmm` with `,` or `.` before the milliseconds
-//! (always three digits); the hours are one or two digits, so 0 to 99, minutes
+//! (one to three digits); the hours are one or two digits, so 0 to 99, minutes
 //! and seconds one or two digits and at most 59; anything after the end time
 //! on the line (the old `X1:` coordinates) is ignored. An end before the start
 //! is kept, as the WebVTT reader keeps it: the cue is never active. A UTF-8
@@ -17,8 +17,10 @@
 //! `Bold`, `Italic` and `Underline` with no class, no annotation and the text
 //! inside as children, nested as written, closed at the end of the cue if left
 //! open; an end tag for what is not open is dropped. Every other tag
-//! (`<font ...>`, `</font>`, `<br>`) is dropped and the text between kept, and
-//! a `<` that does not start a tag stays text. Nothing else is interpreted
+//! (`<font ...>`, `</font>`) is dropped and the text between kept; a tag's
+//! name is read up to white space or `/`, so `<b class=x>` is bold, and `<br>`
+//! or `<br/>` is a line feed. A `<` that does not start a tag stays text,
+//! and a tag must end on its line with no `<` inside. Nothing else is interpreted
 //! (no entities, no `{\an8}` positioning): the text is as written. Lines are
 //! joined with LF.
 //!
@@ -310,11 +312,14 @@ fn markup(text: &str, lim: &Limits, nodes: &mut usize) -> Result<Vec<Node>, Erro
         };
         run.push_str(&rest[..i]);
         rest = &rest[i..];
-        // A tag: `<` then a letter or `/`, up to `>`.
+        // A tag: `<` then a letter or `/`, up to the first `>`, with no
+        // other `<` and no line end before it (so an unmatched `<word` does
+        // not swallow text up to a later `>`).
         let tag = rest[1..]
             .starts_with(|c: char| c.is_ascii_alphabetic() || c == '/')
             .then(|| rest.find('>'))
-            .flatten();
+            .flatten()
+            .filter(|&j| !rest[1..j].contains(['<', '\n']));
         let Some(j) = tag else {
             run.push('<');
             rest = &rest[1..];
@@ -326,6 +331,12 @@ fn markup(text: &str, lim: &Limits, nodes: &mut usize) -> Result<Vec<Node>, Erro
             Some(n) => (true, n.trim_matches([' ', '\t'])),
             None => (false, inner),
         };
+        // The name is up to white space or `/`: `<b class=x>`, `<br/>`.
+        let name = name.split([' ', '\t', '/']).next().unwrap_or("");
+        if !closing && name.eq_ignore_ascii_case("br") {
+            run.push('\n');
+            continue;
+        }
         let Some(kind) = kind_of(name) else { continue };
         flush!();
         if closing {

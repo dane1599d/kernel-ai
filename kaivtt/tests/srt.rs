@@ -238,7 +238,7 @@ fn other_tags_are_dropped_and_what_is_not_a_tag_stays() {
         "red text"
     );
     assert_eq!(markup("<font color=\"red\"><i>x</i></font>"), "[i:x]");
-    assert_eq!(markup("a<br>b<br/>c"), "abc");
+    assert_eq!(markup("a<br>b<br/>c<BR />d"), "a\nb\nc\nd");
     assert_eq!(markup("<c.yellow>x</c><v Bob>y</v><ruby>z</ruby>"), "xyz");
     assert_eq!(markup("1 < 2 and 3 > 2"), "1 < 2 and 3 > 2");
     assert_eq!(markup("<3 you"), "<3 you");
@@ -246,9 +246,18 @@ fn other_tags_are_dropped_and_what_is_not_a_tag_stays() {
     assert_eq!(markup("a <b without end"), "a <b without end");
     assert_eq!(
         markup("<i x>italic?</i>"),
-        "italic?",
-        "an <i> with an attribute is not one"
+        "[i:italic?]",
+        "an attribute does not stop <i> being one"
     );
+    assert_eq!(markup("<b class=x>y</b >z"), "[b:y]z");
+    assert_eq!(markup("<u\tid=1>y</u>"), "[u:y]");
+    assert_eq!(markup("<ix>no</ix>"), "no", "ix is not i");
+    assert_eq!(
+        markup("a <b without end\nand 3 > 2"),
+        "a <b without end\nand 3 > 2",
+        "no swallowing across a line end"
+    );
+    assert_eq!(markup("<b <i>x</i>"), "<b [i:x]", "nor across a `<`");
     assert_eq!(
         markup("&amp; {\\an8}text"),
         "&amp; {\\an8}text",
