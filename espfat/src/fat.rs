@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 
-use crate::bpb::PER_SECTOR;
+use crate::bpb::{FatKind, PER_SECTOR};
 use crate::volume::Volume;
 use crate::{Disk, Error, SECTOR, u32_at};
 
@@ -33,6 +33,9 @@ pub(crate) enum Link {
 impl<D: Disk> Volume<D> {
     /// The entry for `cluster` in FAT copy `copy`.
     pub(crate) fn link(&mut self, copy: u32, cluster: u32) -> Result<Link, Error> {
+        if self.geometry.kind != FatKind::Fat32 {
+            return self.legacy_link(copy, cluster);
+        }
         let (lba, at) = self.geometry.fat_lba(copy, cluster);
         let raw = u32_at(self.sector(lba)?, at) & MASK;
         match raw {
