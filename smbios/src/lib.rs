@@ -27,8 +27,8 @@
 //!   and strings come out cleaned ([`Text`]).
 //!
 //! The work is linear in the table: the walk reads each byte a bounded number
-//! of times, and nothing allocates. Where the kernel finds the entry point
-//! (the UEFI configuration table) is a later step.
+//! of times, and nothing allocates. [`find`] finds the entry point: in the
+//! EFI configuration table, or by the legacy scan of 0xF0000 to 0xFFFFF.
 //!
 //! Written from DMTF DSP0134 (SMBIOS 3.7); no code was taken from another
 //! parser.
@@ -36,6 +36,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod find;
 mod text;
 pub mod types;
 
