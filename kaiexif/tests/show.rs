@@ -42,8 +42,15 @@ fn exposure_times() {
         (1, u32::MAX, "1/4294967295 s"),
         (u32::MAX, 1, "4294967295 s"),
         (u32::MAX, u32::MAX, "1 s"),
-        (u32::MAX - 1, u32::MAX, "1 s"),
+        (u32::MAX - 1, u32::MAX, "0.999 s"),
         (1, 3000, "1/3000 s"),
+        (333, 1000, "1/3 s"),
+        (334, 1000, "1/3 s"),
+        (999, 1000, "0.999 s"),
+        (9999, 10000, "0.999 s"),
+        (995, 1000, "0.995 s"),
+        (66, 100, "0.66 s"),
+        (2, 3, "0.67 s"),
     ] {
         assert_eq!(exposure_time(r(n, d)).as_deref(), Some(want), "{n}/{d}");
     }
@@ -58,6 +65,9 @@ fn aperture_focal_length_and_iso() {
     assert_eq!(f_number(r(28, 10)).as_deref(), Some("f/2.8"));
     assert_eq!(f_number(r(8, 1)).as_deref(), Some("f/8"));
     assert_eq!(f_number(r(14, 10)).as_deref(), Some("f/1.4"));
+    assert_eq!(f_number(r(95, 100)).as_deref(), Some("f/0.95"));
+    assert_eq!(f_number(r(7, 10)).as_deref(), Some("f/0.7"));
+    assert_eq!(f_number(r(1, 1)).as_deref(), Some("f/1"));
     assert_eq!(f_number(r(22, 1)).as_deref(), Some("f/22"));
     assert_eq!(f_number(r(5, 3)).as_deref(), Some("f/1.7"));
     assert_eq!(f_number(r(0, 1)), None);
@@ -69,13 +79,18 @@ fn aperture_focal_length_and_iso() {
         Some("4.2 mm (26 mm equivalent)")
     );
     assert_eq!(
-        focal_length(r(35, 1), Some(35)).as_deref(),
-        Some("35 mm (35 mm equivalent)")
+        focal_length(r(35, 1), Some(36)).as_deref(),
+        Some("35 mm (36 mm equivalent)")
     );
     assert_eq!(
         focal_length(r(35, 1), Some(0)).as_deref(),
         Some("35 mm"),
         "a 35 mm equivalent of 0 is none"
+    );
+    assert_eq!(
+        focal_length(r(50, 1), Some(50)).as_deref(),
+        Some("50 mm"),
+        "the same as the focal length adds nothing"
     );
     assert_eq!(focal_length(r(35, 0), Some(50)), None);
     assert_eq!(focal_length(r(0, 1), Some(50)), None);
@@ -187,7 +202,15 @@ fn seconds_round_and_carry() {
     );
     assert_eq!(latitude(89_999_999).as_deref(), Some("90°0′0″ N"));
     assert_eq!(latitude(1).as_deref(), Some("0°0′0″ N"));
-    assert_eq!(latitude(-1).as_deref(), Some("0°0′0″ S"));
+    assert_eq!(
+        latitude(-1).as_deref(),
+        Some("0°0′0″ N"),
+        "zero is N or E, from either side"
+    );
+    assert_eq!(longitude(-1).as_deref(), Some("0°0′0″ E"));
+    assert_eq!(longitude(-138).as_deref(), Some("0°0′0″ E"));
+    assert_eq!(latitude(-138).as_deref(), Some("0°0′0″ N"));
+    assert_eq!(latitude(-139).as_deref(), Some("0°0′1″ S"));
     assert_eq!(latitude(1_000_000).as_deref(), Some("1°0′0″ N"));
     assert_eq!(latitude(500_000).as_deref(), Some("0°30′0″ N"));
     assert_eq!(longitude(-7_000_000).as_deref(), Some("7°0′0″ W"));
@@ -235,7 +258,28 @@ fn camera_and_size() {
     );
     assert_eq!(
         camera(Some("Canon"), Some("Canonet")).as_deref(),
-        Some("Canonet")
+        Some("Canon Canonet"),
+        "a word boundary, not a prefix"
+    );
+    assert_eq!(
+        camera(Some("NIKON CORPORATION"), Some("NIKON D850")).as_deref(),
+        Some("NIKON D850")
+    );
+    assert_eq!(
+        camera(Some("OLYMPUS IMAGING CORP."), Some("OLYMPUS E-M1")).as_deref(),
+        Some("OLYMPUS E-M1")
+    );
+    assert_eq!(
+        camera(Some("Canon"), Some("Canon")).as_deref(),
+        Some("Canon")
+    );
+    assert_eq!(
+        camera(Some("Canon"), Some("Canon-EOS")).as_deref(),
+        Some("Canon-EOS")
+    );
+    assert_eq!(
+        camera(Some("RICOH IMAGING COMPANY, LTD."), Some("PENTAX K-1")).as_deref(),
+        Some("RICOH IMAGING COMPANY, LTD. PENTAX K-1")
     );
     assert_eq!(camera(Some("Nikon"), None).as_deref(), Some("Nikon"));
     assert_eq!(camera(None, Some("X100V")).as_deref(), Some("X100V"));
@@ -278,7 +322,7 @@ fn the_panel_lists_what_there_is_in_order() {
         ("Exposure", "1/250 s"),
         ("Aperture", "f/2.8"),
         ("ISO", "ISO 400"),
-        ("Focal length", "35 mm (35 mm equivalent)"),
+        ("Focal length", "35 mm"),
         ("Location", "51°30′26″ N, 0°7′39″ W"),
         ("Coordinates", "51.507222, -0.127500"),
         ("Altitude", "-12.5 m"),

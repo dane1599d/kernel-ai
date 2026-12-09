@@ -12,6 +12,13 @@
 //!   when there is one.
 //! - GPS as `51°30′26″ N, 0°7′39″ W` and as decimals `51.507222, -0.127500`,
 //!   the altitude in metres, `120 m` or `-12.5 m`.
+//!
+//! What the strings inherit from the reader: GPS parts are cut, not rounded,
+//! when read (each part up to two millionths of a degree low), so the decimals
+//! can be a micro-degree under the exact value (`0°7′39″ W` is `-0.127499` read
+//! from the parts); an offset of `+00:00` is shown as that, and the reader does
+//! not tell an unknown offset (`-00:00`) from UTC; and `Taken` is
+//! `DateTimeOriginal` only (`DateTime`, the file's last change, is not shown).
 
 use crate::{DateTime, Exif, Gps, Rational};
 use alloc::format;
@@ -48,15 +55,26 @@ pub fn exposure_time(t: Rational) -> Option<String> {
         return Some(format!("{} s", decimal(n, d, 2)));
     }
     // Under a second: one over a whole number when it is one (1/250, 1/3),
-    // else a decimal from a quarter of a second up (0.4 s), else one over the
-    // nearest whole number (13/100 is 1/8).
+    // or within about 1% of one (333/1000 is 1/3 s); else a decimal from a
+    // quarter of a second up (0.4 s, 0.75 s), and under that one over the
+    // nearest whole number (13/100 is 1/8 s).
     if d % n == 0 {
         return Some(format!("1/{} s", d / n));
     }
-    if n * 4 >= d {
-        return Some(format!("{} s", decimal(n, d, 2)));
+    let nearest = (d * 2 + n) / (2 * n);
+    if nearest >= 2 && (n * nearest).abs_diff(d) * 100 <= d {
+        return Some(format!("1/{nearest} s"));
     }
-    Some(format!("1/{} s", (d * 2 + n) / (2 * n)))
+    if n * 4 >= d {
+        let two = decimal(n, d, 2);
+        // 999/1000 is not a second: cut to 0.999 rather than round up to 1.
+        return Some(if two == "1" {
+            format!("0.{:03} s", n * 1000 / d)
+        } else {
+            format!("{two} s")
+        });
+    }
+    Some(format!("1/{nearest} s"))
 }
 
 /// The aperture: `f/2.8`, `f/8`. None for a zero denominator or 0.
@@ -64,10 +82,9 @@ pub fn f_number(f: Rational) -> Option<String> {
     if f.den == 0 || f.num == 0 {
         return None;
     }
-    Some(format!(
-        "f/{}",
-        decimal(u128::from(f.num), u128::from(f.den), 1)
-    ))
+    let (n, d) = (u128::from(f.num), u128::from(f.den));
+    // Two decimals under f/1 (f/0.95), one from there.
+    Some(format!("f/{}", decimal(n, d, if n < d { 2 } else { 1 })))
 }
 
 /// The focal length in millimetres, with the 35 mm equivalent after it when
@@ -77,7 +94,9 @@ pub fn focal_length(f: Rational, equivalent_35mm: Option<u32>) -> Option<String>
         return None;
     }
     let mm = decimal(u128::from(f.num), u128::from(f.den), 1);
-    Some(match equivalent_35mm.filter(|&e| e > 0) {
+    // An equivalent that is the same number (a full-frame camera) adds nothing.
+    let different = |e: &u32| format!("{e}") != mm;
+    Some(match equivalent_35mm.filter(|&e| e > 0).filter(different) {
         Some(e) => format!("{mm} mm ({e} mm equivalent)"),
         None => format!("{mm} mm"),
     })
@@ -108,24 +127,34 @@ pub fn date_time(dt: DateTime, offset_minutes: Option<i16>) -> String {
 }
 
 /// An angle in millionths of a degree as `51°30′26″` (seconds rounded to the
-/// nearest, carried into the minute and the degree).
-fn dms(micro: u64) -> String {
+/// nearest, carried into the minute and the degree), and whether that reads
+/// as zero.
+fn dms(micro: u64) -> (String, bool) {
     let secs = (micro * 3600 + 500_000) / 1_000_000;
-    format!("{}°{}′{}″", secs / 3600, secs % 3600 / 60, secs % 60)
+    (
+        format!("{}°{}′{}″", secs / 3600, secs % 3600 / 60, secs % 60),
+        secs == 0,
+    )
 }
 
 /// A latitude in millionths of a degree, north positive: `51°30′26″ N`. None
-/// past 90 degrees. 0 is `0°0′0″ N`.
+/// past 90 degrees. A value that shows as `0°0′0″` is N whichever side it was.
 pub fn latitude(micro: i32) -> Option<String> {
     let a = i64::from(micro).unsigned_abs();
-    (a <= 90_000_000).then(|| format!("{} {}", dms(a), if micro < 0 { 'S' } else { 'N' }))
+    (a <= 90_000_000).then(|| {
+        let (text, zero) = dms(a);
+        format!("{text} {}", if micro < 0 && !zero { 'S' } else { 'N' })
+    })
 }
 
 /// A longitude in millionths of a degree, east positive: `0°7′39″ W`. None
-/// past 180 degrees. 0 is `0°0′0″ E`.
+/// past 180 degrees. A value that shows as `0°0′0″` is E whichever side it was.
 pub fn longitude(micro: i32) -> Option<String> {
     let a = i64::from(micro).unsigned_abs();
-    (a <= 180_000_000).then(|| format!("{} {}", dms(a), if micro < 0 { 'W' } else { 'E' }))
+    (a <= 180_000_000).then(|| {
+        let (text, zero) = dms(a);
+        format!("{text} {}", if micro < 0 && !zero { 'W' } else { 'E' })
+    })
 }
 
 /// Millionths of a degree as a signed decimal with six places: `-0.127500`.
@@ -168,16 +197,20 @@ pub fn dimensions(x: u32, y: u32) -> String {
 }
 
 /// The camera: make and model, the make left out when the model starts with
-/// it (`Canon` and `Canon EOS R5` is `Canon EOS R5`).
+/// its first word at a word boundary (`Canon` and `Canon EOS R5`, `NIKON
+/// CORPORATION` and `NIKON D850`, but not `Canon` and `Canonet`).
 pub fn camera(make: Option<&str>, model: Option<&str>) -> Option<String> {
     let make = make.map(str::trim).filter(|s| !s.is_empty());
     let model = model.map(str::trim).filter(|s| !s.is_empty());
     match (make, model) {
         (Some(a), Some(b)) => {
-            let starts = b.len() >= a.len()
-                && b.is_char_boundary(a.len())
-                && b[..a.len()].eq_ignore_ascii_case(a);
-            Some(if starts { b.into() } else { format!("{a} {b}") })
+            let first = a.split_whitespace().next().unwrap_or(a);
+            let n = first.len();
+            let prefix = b.len() >= n
+                && b.is_char_boundary(n)
+                && b[..n].eq_ignore_ascii_case(first)
+                && !b[n..].chars().next().is_some_and(char::is_alphanumeric);
+            Some(if prefix { b.into() } else { format!("{a} {b}") })
         }
         (Some(s), None) | (None, Some(s)) => Some(s.into()),
         (None, None) => None,
