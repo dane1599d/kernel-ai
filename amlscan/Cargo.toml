@@ -1,0 +1,13 @@
+[package]
+name = "amlscan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# amlscan (P6 H-2, "power off through ACPI's \_S5"): a small bounded scan of
+# DSDT and SSDT AML for the \_S5_ and \_S3_ packages, the sleep type values
+# PM1 SLP_TYP takes. Not an interpreter. no_std, no alloc, no dependencies;
+# host-tested.
+[lib]
+doctest = false
