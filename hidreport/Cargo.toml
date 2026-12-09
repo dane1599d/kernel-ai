@@ -1,0 +1,13 @@
+[package]
+name = "hidreport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# hidreport (P6 H-5 and USB's HID): a general HID report-descriptor parser
+# and field extractor, with decoders for the consumer page (media keys) and
+# a non-boot keyboard (NKRO bitmaps). no_std, no alloc, no dependencies;
+# host-tested.
+[lib]
+doctest = false
