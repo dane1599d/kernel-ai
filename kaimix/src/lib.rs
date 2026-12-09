@@ -12,8 +12,9 @@
 //!    1:16 and 16:1, exact for rates given as integers (44100 to 48000 is the
 //!    160/147 ratio, kept as that fraction, so it never drifts).
 //! 4. [`volume`]: a gain per stream, changed by a linear ramp, and mute.
-//! 5. [`mix`]: the streams summed with headroom and a soft clip.
-//! 6. [`convert`] again, to the device's format, with TPDF dither going down
+//! 5. [`balance`]: a stereo balance, -100 to +100, after the volume.
+//! 6. [`mix`]: the streams summed with headroom and a soft clip.
+//! 7. [`convert`] again, to the device's format, with TPDF dither going down
 //!    to 16 bits.
 //!
 //! # Where it plugs in
@@ -22,7 +23,7 @@
 //! (kaiaudio's decoded `i32` samples, at the source's own depth: 8, 12, 16, 20
 //! or 24 bits, `Audio::bits`) goes through `convert::i32_to_f32` with that
 //! depth, `channels`, a `Resampler` to the stream's rate (48000 or 44100; the
-//! same rate is a copy), a `Volume`, and with the system sounds into
+//! same rate is a copy), a `Volume`, a `balance::Balance`, and with the system sounds into
 //! `mix::Mixer`, whose f32 goes to `convert::f32_to_i16` for the buffer the
 //! controller reads. The mixer's service or driver owns the state; this crate
 //! has none global.
@@ -49,8 +50,8 @@
 //! coefficient scratch of `taps` f32, `taps` = 64 when the rate does not fall
 //! (44.1 to 48) and up to 1024 at 16:1 down. Stereo at 44.1 to 48 is
 //! 64*2*4 + 64*4 = 768 bytes; the worst, 8 channels at 16:1 down, is 36 KiB.
-//! All share one 32 KiB [`resample::Kernel`]. A [`volume::Volume`] is 40 bytes
-//! and a [`mix::Mixer`] 4. Per output frame the resampler does `taps` table
+//! All share one 32 KiB [`resample::Kernel`]. A [`volume::Volume`] is 40 bytes,
+//! a [`balance::Balance`] 48 and a [`mix::Mixer`] 4. Per output frame the resampler does `taps` table
 //! lookups and `taps * channels` multiply-adds (64 and 128 for stereo at 44.1
 //! to 48); equal rates are a copy with no ring or table at all. The mixer, the
 //! volume and the conversions do a few operations per sample.
@@ -61,6 +62,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod balance;
 pub mod channels;
 pub mod convert;
 pub mod mix;
