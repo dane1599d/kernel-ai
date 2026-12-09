@@ -53,6 +53,7 @@ mod boot_manifest;
 mod bootfiles;
 mod build_job;
 mod build_service;
+mod button;
 mod card_tests;
 mod card_wake_tests;
 mod catalog_tests;
@@ -413,6 +414,7 @@ extern "C" fn boot_continue() -> ! {
         fail(message);
     }
     start_other_cpus();
+    button::init(platform);
     virtio::init(platform, cmdline());
     // Before start_user_space sets the page budget, so the model's frames are
     // outside every quota.

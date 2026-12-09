@@ -50,6 +50,7 @@ mod check;
 mod dir;
 mod fat;
 mod legacy;
+pub mod shortname;
 mod volume;
 
 pub use bpb::{FatKind, Geometry};

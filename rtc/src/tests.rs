@@ -3,7 +3,7 @@
 use super::*;
 use std::vec::Vec;
 
-const CENTURY_AT: u8 = 0x32;
+pub(crate) const CENTURY_AT: u8 = 0x32;
 const REGISTER: Century = Century::Register {
     at: CENTURY_AT,
     window: 2000,
@@ -11,21 +11,25 @@ const REGISTER: Century = Century::Register {
 
 /// CMOS registers: `uip` reads of status A that show an update first (all of
 /// them when `stuck`), and `ticks`, register writes applied one at a time
-/// after each read of status A.
-struct Fake {
-    regs: [u8; 128],
-    uip: u32,
-    stuck: bool,
+/// after each read of status A. Writes are kept in order (`set`'s tests); a
+/// chip that `ignores_set` keeps running, so SET does not stick and the
+/// time it is given is lost to its next update.
+pub(crate) struct Fake {
+    pub(crate) regs: [u8; 128],
+    pub(crate) uip: u32,
+    pub(crate) stuck: bool,
     ticks: Vec<(u8, u8)>,
     /// Register writes applied when the fake has served this many reads.
     at_read: Vec<(u32, u8, u8)>,
     reads: u32,
-    waited_us: u64,
+    pub(crate) waited_us: u64,
+    pub(crate) writes: Vec<(u8, u8)>,
+    pub(crate) ignores_set: bool,
 }
 
 impl Fake {
     /// 2026-12-08 23:10:05 in BCD, 24-hour, century 20 at 0x32.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut regs = [0u8; 128];
         regs[usize::from(reg::SECONDS)] = 0x05;
         regs[usize::from(reg::MINUTES)] = 0x10;
@@ -43,16 +47,33 @@ impl Fake {
             at_read: Vec::new(),
             reads: 0,
             waited_us: 0,
+            writes: Vec::new(),
+            ignores_set: false,
         }
     }
 
-    fn set(mut self, index: u8, value: u8) -> Self {
+    pub(crate) fn set(mut self, index: u8, value: u8) -> Self {
         self.regs[usize::from(index)] = value;
         self
     }
 
     fn read(&mut self, century: Century) -> Result<Reading, Error> {
         read(self, century)
+    }
+}
+
+impl set::CmosWrite for Fake {
+    fn write(&mut self, index: u8, value: u8) {
+        self.writes.push((index, value));
+        let time = matches!(
+            index,
+            reg::SECONDS | reg::MINUTES | reg::HOURS | reg::DAY | reg::MONTH | reg::YEAR
+        );
+        match (self.ignores_set, index) {
+            (true, reg::STATUS_B) => self.regs[usize::from(index)] = value & !set::SET,
+            (true, _) if time => {}
+            _ => self.regs[usize::from(index)] = value,
+        }
     }
 }
 

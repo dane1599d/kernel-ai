@@ -12,7 +12,11 @@
 //! Timers and the stopwatch count milliseconds from whatever clock the
 //! caller reads (the stopwatch laps need the sub-second).
 //!
-//! `no_std` with `alloc` (the stopwatch keeps its laps).
+//! [`WorldClocks`] is the Clock app's list of world clocks: zones with labels,
+//! each read as the local time, the offset from the person's zone and the
+//! day.
+//!
+//! `no_std` with `alloc` (the stopwatch keeps its laps, the list its names).
 
 #![no_std]
 
@@ -23,10 +27,12 @@ extern crate std;
 mod alarm;
 mod stopwatch;
 mod timer;
+mod world;
 
 pub use alarm::{Alarm, AlarmClock, Days, MAX_SNOOZE_MINUTES, next_fire, snooze};
 pub use stopwatch::{Lap, MAX_LAPS, Stopwatch};
 pub use timer::{MAX_TIMER_MS, Timer};
+pub use world::{Day, MAX_CLOCKS, MAX_LABEL, Row, WorldClocks, WorldError, offset_text};
 
 /// Why a request was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

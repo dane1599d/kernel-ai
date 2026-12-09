@@ -1,0 +1,20 @@
+[package]
+name = "kaiomnibox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaiomnibox, what the address bar does with what was typed (P6 plan B-6): a URL
+# or a search. A scheme given, host.tld or host.tld/path, localhost and IP
+# literals go to the URL side (a bare host gets https, and the caller is told it
+# was a guess, for HTTPS-first); spaces, a leading "?" and everything else go to
+# search, built from the caller's template with the query percent-encoded.
+# javascript:, data:, file:, view-source: and their kin typed in the bar are
+# refused, never navigated. Parsing is weburl's. no_std with alloc; host-tested
+# only, no browser code uses it yet.
+[lib]
+doctest = false
+
+[dependencies]
+weburl = { path = "../weburl" }

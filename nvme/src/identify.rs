@@ -25,6 +25,9 @@ pub struct Controller {
     /// RTD3 Entry Latency: how long a normal shutdown typically takes, in
     /// microseconds; 0 when the controller does not say.
     pub rtd3e_us: u32,
+    /// AERL: Asynchronous Event Requests the controller takes at once, less
+    /// one.
+    pub aer_limit: u8,
 }
 
 /// Why an Identify page cannot be used.
@@ -70,6 +73,7 @@ impl Controller {
             volatile_cache: page[525] & 1 == 1,
             atomic_blocks: u32::from(u16::from_le_bytes([page[528], page[529]])) + 1,
             rtd3e_us: u32_at(page, 88),
+            aer_limit: page[259],
         })
     }
 
@@ -189,6 +193,14 @@ mod tests {
         let mut timed = id;
         timed[88..92].copy_from_slice(&2_000_000u32.to_le_bytes());
         assert_eq!(Controller::parse(&timed).unwrap().rtd3e_us, 2_000_000);
+        assert_eq!(controller.aer_limit, 0);
+        let mut aerl = id;
+        aerl[259] = 3;
+        assert_eq!(
+            Controller::parse(&aerl).unwrap().aer_limit,
+            3,
+            "AERL, byte 259"
+        );
         let mut cached = id;
         cached[525] = 1;
         cached[528..530].copy_from_slice(&7u16.to_le_bytes());

@@ -24,6 +24,9 @@ mod hunt7;
 mod poll;
 mod ports;
 #[cfg(test)]
+mod ss_hubs;
+mod ss_ports;
+#[cfg(test)]
 mod tests;
 
 use crate::hal::{Dma, Hal};

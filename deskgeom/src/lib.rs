@@ -17,6 +17,7 @@ pub mod pane;
 pub mod points;
 mod rect;
 pub mod scale;
+pub mod screens;
 pub mod snap;
 pub mod start;
 pub mod taskbar;
@@ -178,6 +179,8 @@ const fn control_x(bar: Rect, n: i32) -> i32 {
     bar.right() - (n + 1) * CONTROL_W
 }
 
+#[cfg(test)]
+mod screens_tests;
 #[cfg(test)]
 mod snap_tests;
 #[cfg(test)]

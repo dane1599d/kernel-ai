@@ -221,7 +221,14 @@ impl Centre {
     /// Counts a post against the app's window; a refused one is not counted.
     fn rate(&mut self, app: &str, now_ms: u64) -> Result<(), Error> {
         if !self.rates.contains_key(app) {
-            // A new app: forget those whose window has passed, then make room.
+            // A new app: hold every entry to now (a clock that stepped back left
+            // times in the future, and those would never pass), forget those
+            // whose window has passed, then make room.
+            for r in self.rates.values_mut() {
+                for t in &mut r.times {
+                    *t = (*t).min(now_ms);
+                }
+            }
             self.rates.retain(|_, r| {
                 r.times
                     .last()
@@ -247,6 +254,11 @@ impl Centre {
 
     /// Switches `app` on or off. Off drops what it has in the centre, and its
     /// posts are refused until it is on.
+    ///
+    /// The caller is the person's own settings surface, acting on the person's
+    /// click; an app's own call (or a message that reaches here from an app) must
+    /// never be passed on, or an app could turn itself back on after the person
+    /// turned it off, or turn another app off. The id is checked for shape only.
     pub fn set_enabled(&mut self, app: &str, on: bool) -> Result<(), Error> {
         if !is_app_id(app) {
             return Err(Error::Badge);

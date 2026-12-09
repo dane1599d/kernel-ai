@@ -43,12 +43,12 @@ fn a_badge_that_is_not_an_app_id_is_refused() {
 }
 
 #[test]
-fn bidi_controls_and_newlines_are_stripped_from_a_title() {
+fn bidi_controls_are_stripped_and_breaks_become_spaces_in_a_title() {
     let mut c = Centre::new();
     let evil = "pay\u{202E}fdp.exe\u{202C} \u{2066}x\u{2069}\u{200F}\u{061C}\nline\r2\u{2028}3\u{0085}\u{0}end";
     c.post(b("a"), post(evil, "b\u{202E}ody"), 0).unwrap();
     let e = &c.held()[0];
-    assert_eq!(e.title, "payfdp.exe xline23end");
+    assert_eq!(e.title, "payfdp.exe x line 2 3 end");
     assert_eq!(e.body, "body");
 }
 
@@ -130,6 +130,20 @@ fn a_clock_that_steps_back_does_not_lift_the_limit() {
     assert!(c.post(b("a"), post("x", ""), RATE_MS).is_ok());
     // And time at the very end of the range does not overflow.
     assert!(c.post(b("b"), post("x", ""), u64::MAX).is_ok());
+}
+
+#[test]
+fn a_clock_step_back_does_not_pin_other_apps_in_the_table() {
+    let mut c = Centre::new();
+    // The table fills at a time far ahead; the clock then steps back to 0.
+    for i in 0..MAX_APPS {
+        c.post(b(&format!("app{i}")), post("x", ""), 1 << 40)
+            .unwrap();
+    }
+    assert_eq!(c.post(b("new"), post("x", ""), 0), Err(Error::Apps));
+    // Held to the new now, their windows pass with the clock; they do not wait
+    // for it to come back to 2^40.
+    assert!(c.post(b("new"), post("x", ""), RATE_MS).is_ok());
 }
 
 #[test]

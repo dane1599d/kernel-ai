@@ -94,7 +94,7 @@ fn a_copy_after_the_grant_voids_it() {
 }
 
 #[test]
-fn a_copy_leaves_other_grants_standing_for_their_own_content() {
+fn a_refused_copy_changes_nothing_so_the_grant_still_reads() {
     let mut c = Clip::new();
     c.copy("a", text("one"), false).unwrap();
     let g = c.grant(Some(A)).unwrap();
@@ -168,6 +168,10 @@ fn a_read_of_another_kind_finds_nothing_and_spends_the_grant() {
     let g = c.grant(Some(A)).unwrap();
     assert_eq!(c.read(A, Some(A), g, Kind::Image), Err(Error::NoContent));
     assert_eq!(c.read(A, Some(A), g, Kind::Text), Err(Error::NoGrant));
+    // An empty clipboard has nothing of any kind.
+    let mut empty = Clip::new();
+    let g = empty.grant(Some(A)).unwrap();
+    assert_eq!(empty.read(A, Some(A), g, Kind::Text), Err(Error::NoContent));
 }
 
 #[test]
@@ -268,6 +272,11 @@ fn a_picture_past_a_cap_is_refused_before_its_size_is_multiplied() {
         false,
     );
     assert_eq!(r, Err(Error::TooBig));
+    // A padded stride counts toward the cap: 2048 rows of 8192 + MAX_PAD bytes.
+    assert_eq!(
+        c.copy("a", image(2048, 2048, 8192 + MAX_PAD, 4), false),
+        Err(Error::TooBig)
+    );
 }
 
 #[test]
@@ -277,6 +286,16 @@ fn files_are_plain_paths_under_home() {
     assert!(
         c.copy("a", files(&["/home/user/a.txt", "/home/user/d/b"]), false)
             .is_ok()
+    );
+    // A prepended mark (Arabic number sign) is part of an Arabic name; a
+    // reversing mark is not.
+    assert!(
+        c.copy("a", files(&["/home/user/\u{0600}1.txt"]), false)
+            .is_ok()
+    );
+    assert_eq!(
+        c.copy("a", files(&["/home/user/gnp\u{202E}.exe"]), false),
+        Err(Error::Path)
     );
     for bad in [
         "/home/user/../etc/passwd",
