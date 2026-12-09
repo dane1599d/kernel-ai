@@ -102,13 +102,24 @@ pub fn read(style: &str) -> Style {
         return out;
     }
     let (mut small_box, mut sized, mut clips) = (false, false, false);
+    let (mut opacity, mut filter_opacity): (Option<f32>, f32) = (None, 1.0);
     let cleaned = uncomment(style);
     for decl in cleaned.split(';') {
         let Some((prop, value)) = decl.split_once(':') else {
             continue;
         };
         let prop = prop.trim();
-        let value = unimportant(value.trim());
+        let raw = value.trim();
+        let value = unimportant(raw);
+        // `!important` reorders what wins: not read, so flagged.
+        out.unverified |= value.len() != raw.len();
+        // The `-webkit-` aliases read as the properties they alias.
+        let prop = match prop {
+            "-webkit-filter" => "filter",
+            "-webkit-transform" => "transform",
+            "-webkit-clip-path" => "clip-path",
+            other => other,
+        };
         let computed = ["var(", "calc(", "env(", "attr(", "clamp(", "min(", "max("]
             .iter()
             .any(|f| value.contains(f));
@@ -117,8 +128,9 @@ pub fn read(style: &str) -> Style {
             "visibility" => matches!(value, "hidden" | "collapse") || computed,
             "content-visibility" => value == "hidden" || computed,
             "opacity" => {
-                out.opacity = share(value);
-                computed || out.opacity.is_none_or(|o| o <= MIN_OPACITY)
+                // The last `opacity` stands; a filter's multiplies it at the end.
+                opacity = share(value);
+                computed || opacity.is_none_or(|o| o <= MIN_OPACITY)
             }
             "font-size" | "font" => {
                 let font = match prop {
@@ -152,12 +164,50 @@ pub fn read(style: &str) -> Style {
                 paint == Some(Paint::Clear)
             }
             "background" | "background-color" => {
-                out.background = color::find(value);
-                out.background_reset |= matches!(out.background, None | Some(Paint::Clear))
-                    && !matches!(value, "inherit" | "unset" | "revert");
-                out.unverified |= out.background.is_none() && background_unread(value);
+                let keyword = matches!(value, "inherit" | "unset" | "initial" | "revert");
+                // `background-color` is one colour or a keyword; the shorthand
+                // may carry one among its words. A value a browser drops
+                // leaves the background as it was, and is flagged.
+                let (paint, token, valid) = match prop {
+                    "background-color" => {
+                        let paint = color::parse(value);
+                        let valid = paint.is_some() || keyword || value == "currentcolor";
+                        (paint, Some(value), valid)
+                    }
+                    _ => {
+                        let token = color::find_token(value);
+                        let paint = token.and_then(color::parse);
+                        (
+                            paint,
+                            token,
+                            paint.is_some() || keyword || !background_unread(value),
+                        )
+                    }
+                };
+                out.unverified |= !valid || token.is_some_and(color::translucent);
+                if valid {
+                    out.background = paint;
+                    // Last one wins: a colourless, clear or inherited
+                    // background shows the backdrop (`revert` keeps a
+                    // browser's own).
+                    out.background_reset =
+                        matches!(paint, None | Some(Paint::Clear)) && value != "revert";
+                }
                 // Its background is its text's own colour: nothing shows.
                 value.split_whitespace().any(|v| v == "currentcolor")
+            }
+            "background-image" => {
+                // Text over an image or gradient: its colours are not read.
+                out.unverified |= value != "none";
+                false
+            }
+            "backdrop-filter"
+            | "-webkit-backdrop-filter"
+            | "-webkit-text-security"
+            | "line-clamp"
+            | "-webkit-line-clamp" => {
+                out.unverified |= !matches!(value, "none" | "normal");
+                false
             }
             "width" | "height" | "max-width" | "max-height" => {
                 let size = px(value, None);
@@ -183,6 +233,7 @@ pub fn read(style: &str) -> Style {
             "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" => value != "none",
             "transform" => {
                 let read = transform(value);
+                out.unverified |= read.unverified;
                 let hides = read.hides;
                 out.scale = Some(out.scale.unwrap_or(1.0) * read.scale);
                 out.unverified |= ["matrix3d(", "rotate3d(", "perspective("]
@@ -191,8 +242,9 @@ pub fn read(style: &str) -> Style {
                 computed || hides
             }
             "scale" => {
-                out.scale = Some(out.scale.unwrap_or(1.0) * smallest(lengths(value)));
-                computed || lengths(value).any(tiny_factor)
+                let factors = || value.split_whitespace().filter_map(factor);
+                out.scale = Some(out.scale.unwrap_or(1.0) * smallest(factors()));
+                computed || factors().any(tiny_factor)
             }
             "zoom" => {
                 let zoom = share(value);
@@ -213,8 +265,7 @@ pub fn read(style: &str) -> Style {
                     let arg = &rest[open + 1..close.min(rest.len())];
                     match name {
                         "opacity" => {
-                            let o = share(arg).unwrap_or(1.0);
-                            out.opacity = Some(out.opacity.unwrap_or(1.0) * o);
+                            filter_opacity *= share(arg).unwrap_or(1.0);
                         }
                         _ => other = true,
                     }
@@ -223,7 +274,7 @@ pub fn read(style: &str) -> Style {
                 // Any filter but opacity (invert, brightness) may draw text
                 // in its background's colour.
                 out.unverified |= other || (value != "none" && !value.contains('('));
-                computed || out.opacity.is_some_and(|o| o <= MIN_OPACITY)
+                computed || filter_opacity <= MIN_OPACITY
             }
             "mix-blend-mode" => {
                 out.unverified |= value != "normal";
@@ -258,6 +309,10 @@ pub fn read(style: &str) -> Style {
             _ => false,
         };
         out.hides |= hidden;
+    }
+    if opacity.is_some() || filter_opacity < 1.0 {
+        out.opacity = Some(opacity.unwrap_or(1.0) * filter_opacity);
+        out.hides |= out.opacity.is_some_and(|o| o <= MIN_OPACITY);
     }
     out.hides |= small_box && clips;
     out.unverified |= sized && clips;
@@ -560,10 +615,21 @@ fn quarter_turn(args: &str) -> bool {
         "turn" => n,
         _ => return false,
     };
+    // Within a twentieth of a quarter of an odd number of quarter turns:
+    // edge-on enough to hide (fail-closed near the edge).
     let quarters = turns * 4.0;
-    let whole = quarters as i64;
-    let frac = quarters - whole as f32;
-    whole % 2 != 0 && (-0.01..0.01).contains(&frac)
+    let nearest = (quarters + if quarters < 0.0 { -0.5 } else { 0.5 }) as i64;
+    let off = quarters - nearest as f32;
+    nearest % 2 != 0 && (-0.05..0.05).contains(&off)
+}
+
+/// A scale factor: a number, or a percentage of one.
+fn factor(token: &str) -> Option<f32> {
+    match number(token)? {
+        (n, "") => Some(n),
+        (n, "%") => Some(n / 100.0),
+        _ => None,
+    }
 }
 
 /// A scale factor that leaves text too small to read: under a tenth.
@@ -581,6 +647,8 @@ pub struct Transform {
     pub scale: f32,
     /// Bytes looked at: one pass, each function's arguments read once.
     pub steps: usize,
+    /// It draws in a way not measured (a skew).
+    pub unverified: bool,
 }
 
 /// What `value`, a `transform`, does, in one pass over it.
@@ -589,6 +657,7 @@ pub fn transform(value: &str) -> Transform {
         hides: false,
         scale: 1.0,
         steps: 0,
+        unverified: false,
     };
     let mut rest = value;
     while let Some(open) = rest.find('(') {
@@ -606,9 +675,15 @@ pub fn transform(value: &str) -> Transform {
             .collect();
         match name {
             "scale" | "scalex" | "scaley" | "scale3d" => {
-                out.hides |= numbers.iter().copied().any(tiny_factor);
-                out.scale *= smallest(numbers.iter().copied());
+                let factors = || {
+                    args.split(|c: char| c.is_whitespace() || c == ',')
+                        .filter_map(factor)
+                };
+                out.hides |= factors().any(tiny_factor);
+                out.scale *= smallest(factors());
             }
+            // A skew narrows text in a way not measured here.
+            "skew" | "skewx" | "skewy" => out.unverified = true,
             "matrix" if numbers.len() >= 4 => {
                 // The shorter column: how small the text is drawn.
                 let column = |a: f32, b: f32| sqrt(a * a + b * b);

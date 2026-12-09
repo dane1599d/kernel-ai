@@ -38,6 +38,12 @@ pub fn parse(value: &str) -> Option<Paint> {
 /// The first colour in a `background` shorthand: a function, a `#` value or
 /// a name among its words. A gradient or image is not read.
 pub fn find(value: &str) -> Option<Paint> {
+    find_token(value).and_then(parse)
+}
+
+/// The colour token in a `background` shorthand, as written: a function, a
+/// `#` value or a name among its words. None in a gradient or image.
+pub fn find_token(value: &str) -> Option<&str> {
     let lower = value.to_ascii_lowercase();
     if lower.contains("gradient(") {
         return None;
@@ -45,10 +51,10 @@ pub fn find(value: &str) -> Option<Paint> {
     for f in ["rgba(", "rgb(", "hsla(", "hsl("] {
         if let Some(at) = lower.find(f) {
             let end = lower[at..].find(')')?;
-            return parse(&lower[at..=at + end]);
+            return Some(&value[at..=at + end]);
         }
     }
-    lower.split_whitespace().find_map(parse)
+    value.split_whitespace().find(|w| parse(w).is_some())
 }
 
 /// Whether `value` is a colour drawn partly see-through: an alpha over 0.1
@@ -182,6 +188,37 @@ fn amount(arg: &str, full: f32) -> Option<f32> {
 }
 
 fn functional(args: &str, hsl: bool) -> Option<Paint> {
+    // One strict form: commas between all values, or spaces with an
+    // optional `/ alpha`; channels all percentages or all numbers.
+    let comma = args.contains(',');
+    if comma {
+        let fields: alloc::vec::Vec<&str> = args.split(',').map(str::trim).collect();
+        if !(3..=4).contains(&fields.len())
+            || fields.iter().any(|f| f.is_empty() || f.contains(' '))
+        {
+            return None;
+        }
+        if !hsl
+            && fields[..3]
+                .iter()
+                .map(|f| f.ends_with('%'))
+                .collect::<alloc::vec::Vec<_>>()
+                .windows(2)
+                .any(|w| w[0] != w[1])
+        {
+            return None;
+        }
+    } else {
+        let (channels, alpha) = match args.split_once('/') {
+            Some((c, a)) => (c, Some(a)),
+            None => (args, None),
+        };
+        if channels.split_whitespace().count() != 3
+            || alpha.is_some_and(|a| a.split_whitespace().count() != 1)
+        {
+            return None;
+        }
+    }
     let parts: alloc::vec::Vec<&str> = args
         .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
         .filter(|p| !p.is_empty())
@@ -339,6 +376,10 @@ mod tests {
         assert_eq!(parse("hsl(0 0 1)"), Some(Paint::Rgb(3, 3, 3)));
         assert_eq!(parse("hsl(0, 0, 100)"), None);
         assert!(translucent("rgba(0,0,0,.5)") && translucent("#0008") && !translucent("#000"));
+        // Forms browsers reject are not read.
+        for v in ["rgb(0 0 0 1)", "rgb(0%, 0, 0)", "rgb(0, 0 0)"] {
+            assert_eq!(parse(v), None, "{v}");
+        }
         for v in ["#ggg", "#12345", "var(--x)", "currentcolor", "rgb(1,2)", ""] {
             assert_eq!(parse(v), None, "{v}");
         }

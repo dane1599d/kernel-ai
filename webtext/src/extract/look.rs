@@ -68,9 +68,17 @@ pub(super) fn own(tag: &Tag) -> Own {
         }
         None => Style::default(),
     };
+    // Chromium trims more whitespace from a legacy colour than the
+    // standard (U+3000, U+2000-U+200A, U+205F, U+1680): which is read is
+    // not known.
+    let mut odd_space = false;
     let mut legacy = |name: &str| {
         let a = tag.attr(name)?;
         bytes += a.value.len() as u64;
+        odd_space |= a
+            .value
+            .chars()
+            .any(|c| matches!(u32::from(c), 0x3000 | 0x2000..=0x200A | 0x205F | 0x1680));
         color::legacy(&a.value)
     };
     let fg = match &*tag.name {
@@ -90,6 +98,8 @@ pub(super) fn own(tag: &Tag) -> Own {
             .attr("aria-hidden")
             .is_some_and(|a| a.value.trim().eq_ignore_ascii_case("true"))
         || style.hides;
+    let mut style = style;
+    style.unverified |= odd_space;
     Own {
         style,
         hidden,

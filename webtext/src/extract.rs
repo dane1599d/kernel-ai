@@ -168,8 +168,12 @@ struct Reader<'l> {
     base: Option<(String, bool)>,
     /// The names of exclusive accordions with a `details` open.
     accordions: Vec<String>,
-    /// The body's `link` and `vlink` colours, if set.
-    link_colors: Vec<(u8, u8, u8)>,
+    /// The first body's `link` and `vlink` colours, if it set them.
+    link_fg: Option<(u8, u8, u8)>,
+    vlink_fg: Option<(u8, u8, u8)>,
+    /// An `html` and a `body` start tag were read.
+    seen_html: bool,
+    seen_body: bool,
     /// Some text has been read, shown or not.
     seen_text: bool,
     /// Tree work done, and the most allowed.
@@ -212,7 +216,10 @@ impl<'l> Reader<'l> {
             root: PAGE_LOOK,
             base: None,
             accordions: Vec::new(),
-            link_colors: Vec::new(),
+            link_fg: None,
+            vlink_fg: None,
+            seen_html: false,
+            seen_body: false,
             seen_text: false,
             work: Cell::new(0),
             budget,
@@ -258,6 +265,9 @@ impl<'l> Reader<'l> {
     fn start(&mut self, tag: Tag) -> Result<(), Error> {
         self.charge(1);
         if self.foreign_for(&tag.name) {
+            // Past the attribute cap, what decides a breakout (a font's
+            // colour, an annotation's encoding) may be lost: unverified.
+            self.page.unverified |= tag.attrs_cut;
             if !foreign::breakout(&tag) {
                 return self.push_foreign(tag);
             }
@@ -295,6 +305,15 @@ impl<'l> Reader<'l> {
         if has(BLOCK, name) {
             self.flush();
         }
+        // A column's background is drawn behind its cells: not read.
+        if matches!(name, "col" | "colgroup")
+            && (tag.attr("bgcolor").is_some()
+                || tag
+                    .attr("style")
+                    .is_some_and(|a| a.value.contains("background")))
+        {
+            self.page.unverified = true;
+        }
         if has(VOID, name) {
             if name == "input"
                 && !self.hidden()
@@ -329,9 +348,19 @@ impl<'l> Reader<'l> {
         Ok(())
     }
 
+    /// Closes elements back to the nearest of `context` in table scope,
+    /// as a browser clears the stack back to a table, body or row context:
+    /// a fostered element left open is closed so.
+    fn table_context(&mut self, context: &[&str]) {
+        if let Some(at) = self.in_scope(context, crate::names::TABLE_SCOPE) {
+            self.pop_to(at + 1);
+        }
+    }
+
     /// What a start tag named `name` closes first: an open `p`, a heading,
     /// a list item, table parts, an option, or an earlier `a`.
     fn implied_closes(&mut self, name: &str) {
+        self.table_shapes(name);
         if has(CLOSES_P, name) {
             self.close_p();
         }
@@ -346,15 +375,20 @@ impl<'l> Reader<'l> {
         match name {
             "li" => self.close_list_item(&["li"]),
             "dd" | "dt" => self.close_list_item(&["dd", "dt"]),
-            "td" | "th" => self.close_in_table_scope(&["td", "th"]),
+            "td" | "th" => {
+                self.close_in_table_scope(&["td", "th"]);
+                self.table_context(&["tr", "tbody", "thead", "tfoot", "table"]);
+            }
             "tr" => {
                 self.close_in_table_scope(&["td", "th"]);
                 self.close_in_table_scope(&["tr"]);
+                self.table_context(&["tbody", "thead", "tfoot", "table"]);
             }
-            "tbody" | "thead" | "tfoot" => {
+            "tbody" | "thead" | "tfoot" | "caption" | "colgroup" => {
                 self.close_in_table_scope(&["td", "th"]);
                 self.close_in_table_scope(&["tr"]);
                 self.close_in_table_scope(&["tbody", "thead", "tfoot"]);
+                self.table_context(&["table"]);
             }
             "option" if self.top_is(&["option"]) => self.pop(),
             "optgroup" => {
@@ -400,13 +434,12 @@ impl<'l> Reader<'l> {
                 parent_hidden = details.own || grandparent_hidden;
             }
         }
-        let link = self.link_colors.first().copied();
+        let link = self.link_fg;
         let look = parent_look.inside(tag, own, link);
         // A link is drawn in `vlink` once visited: unreadable in either hides.
         let visited_unreadable = self
-            .link_colors
-            .get(1)
-            .is_some_and(|&v| parent_look.inside(tag, own, Some(v)).unreadable());
+            .vlink_fg
+            .is_some_and(|v| parent_look.inside(tag, own, Some(v)).unreadable());
         let bdo_rtl = name == "bdo"
             && tag
                 .attr("dir")
