@@ -5,7 +5,7 @@ use alloc::string::String;
 use kaidoc::xml::{Event, Ns};
 
 /// `_xHHHH_` read as the UTF-16 unit it says (`_x005F_` is `_`, `_x000D_` a
-/// carriage return), pairs of surrogates joined and a half alone U+FFFD. The
+/// carriage return), a control character other than TAB, LF and CR U+FFFD, pairs of surrogates joined and a half alone U+FFFD. The
 /// escapes only shrink the text. Excel writes one for each control character
 /// and for a literal `_xHHHH_`.
 pub(crate) fn xstring(s: &str) -> Cow<'_, str> {
@@ -21,17 +21,15 @@ pub(crate) fn xstring(s: &str) -> Cow<'_, str> {
     };
     let mut rest = s;
     while !rest.is_empty() {
-        let unit = rest
-            .strip_prefix("_x")
-            .and_then(|r| r.get(..5).map(|h| (h, &r[5..])))
-            .and_then(|(h, after)| {
-                let (digits, close) = h.split_at(4);
-                let hex = digits.bytes().all(|b| b.is_ascii_hexdigit());
-                (close == "_" && hex)
-                    .then(|| u16::from_str_radix(digits, 16).ok())
-                    .flatten()
-                    .map(|u| (u, after))
-            });
+        let unit = rest.strip_prefix("_x").and_then(|r| {
+            // Bytes, not `str` slices: a multi-byte character may straddle
+            // any of these offsets.
+            let b = r.as_bytes();
+            let digits = b.get(..4).filter(|d| d.iter().all(u8::is_ascii_hexdigit))?;
+            (b.get(4) == Some(&b'_')).then_some(())?;
+            let text = core::str::from_utf8(digits).ok()?;
+            Some((u16::from_str_radix(text, 16).ok()?, &r[5..]))
+        });
         match unit {
             Some((u, after)) => {
                 rest = after;
@@ -47,9 +45,15 @@ pub(crate) fn xstring(s: &str) -> Cow<'_, str> {
                     }
                     _ => {
                         flush(&mut high, &mut out);
-                        out.push(
-                            char::from_u32(u32::from(u)).unwrap_or(char::REPLACEMENT_CHARACTER),
-                        );
+                        // NUL and the other C0 controls would reach a terminal
+                        // as themselves; TAB, LF and CR are text.
+                        let c = match u {
+                            0..=8 | 0x0B | 0x0C | 0x0E..=0x1F => char::REPLACEMENT_CHARACTER,
+                            _ => {
+                                char::from_u32(u32::from(u)).unwrap_or(char::REPLACEMENT_CHARACTER)
+                            }
+                        };
+                        out.push(c);
                     }
                 }
             }

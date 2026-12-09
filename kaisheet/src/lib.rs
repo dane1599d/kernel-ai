@@ -46,7 +46,8 @@
 //!   General and `applyNumberFormat` is not looked at, as in Excel.
 //! - **A1.** A cell's `r` is `A` to `XFD`, then 1 to 1048576, upper case, no
 //!   leading zeros ([`parse_ref`]); a cell with no `r` follows the one before,
-//!   but one whose `r` (or a row's, or a cell's `s` or `t`) is too long to
+//!   but one whose `r` (or a row's, or a cell's `s` or `t`, or a sheet's
+//!   `r:id`, or a relationship's `Id`, `Type` or `Target`) is too long to
 //!   read is refused, not taken as absent. Rows are strictly increasing and so
 //!   are the cells in a row ([`Error::RowOrder`], [`Error::CellOrder`]), so
 //!   [`Sheet::cells`] is in order and [`Sheet::get`] is a search. A cell's `r`

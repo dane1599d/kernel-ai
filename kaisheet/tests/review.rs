@@ -358,3 +358,101 @@ fn a_backwards_merge_a_bad_boolean_and_such_are_refused_as_documented() {
         assert!(read(&f, &Limits::default()).is_err(), "{xml}{tail}");
     }
 }
+
+#[test]
+fn xstring_with_non_ascii_after_the_x_does_not_panic_and_keeps_the_text() {
+    // A multi-byte character at each offset of the four digits and the close.
+    for raw in [
+        "_x000é",
+        "_x00é0",
+        "_x0é00",
+        "_xé000",
+        "_x000é_",
+        "_xabcé",
+        "_x0😀",
+        "_x00日",
+        "_x000日_x0041_",
+        "_x日",
+        "_xé",
+        "_x000_é",
+        "_x0041é",
+    ] {
+        let f = one(&format!(
+            r#"<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>{raw}</t></is></c><c r="C1" t="str"><v>{raw}</v></c></row>"#
+        ))
+        .add("xl/sharedStrings.xml", &strings(&[raw]));
+        let want = raw.replace("_x0041_", "A");
+        for v in values(&f) {
+            assert_eq!(v, Value::Text(want.clone()), "{raw:?}");
+        }
+    }
+}
+
+#[test]
+fn xstring_maps_control_characters_to_the_replacement_character() {
+    for (raw, want) in [
+        ("_x0000_", "\u{FFFD}"),
+        ("_x001B_[31m", "\u{FFFD}[31m"),
+        ("_x001b_", "\u{FFFD}"),
+        ("_x0008_", "\u{FFFD}"),
+        ("_x000B_", "\u{FFFD}"),
+        ("_x000C_", "\u{FFFD}"),
+        ("_x000E_", "\u{FFFD}"),
+        ("_x001F_", "\u{FFFD}"),
+        ("a_x0009_b", "a\tb"),
+        ("a_x000A_b", "a\nb"),
+        ("a_x000D_b", "a\rb"),
+        ("_x0020_", " "),
+    ] {
+        let f = one(&format!(
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>{raw}</t></is></c></row>"#
+        ));
+        assert_eq!(values(&f), [Value::Text(want.into())], "{raw:?}");
+    }
+}
+
+#[test]
+fn a_workbook_or_relationship_attribute_too_long_to_read_is_refused() {
+    let l = Limits {
+        max_value: 80,
+        ..Limits::default()
+    };
+    let long = "r".repeat(100);
+    let refuses = |f: &Files| matches!(read(f, &l), Err(Error::Workbook(_)));
+    let sheet_xml = sheet(r#"<row r="1"><c r="A1"><v>1</v></c></row>"#, "");
+    let wb = |rid: &str| {
+        format!(
+            r#"<workbook xmlns="{NS}" xmlns:r="{RNS}"><sheets><sheet name="S" sheetId="1" r:id="{rid}"/></sheets></workbook>"#
+        )
+    };
+    let with = |rid: &str, rel: &str| {
+        Files::default()
+            .add("xl/workbook.xml", &wb(rid))
+            .add("xl/worksheets/sheet1.xml", &sheet_xml)
+            .add(
+                "xl/_rels/workbook.xml.rels",
+                &format!(r#"<Relationships xmlns="{PKG}">{rel}</Relationships>"#),
+            )
+    };
+    let good = format!(
+        r#"<Relationship Id="rId1" Type="{OD}/worksheet" Target="worksheets/sheet1.xml"/>"#
+    );
+    assert!(read(&with("rId1", &good), &l).is_ok());
+    // r:id on the sheet.
+    assert!(refuses(&with(&long, &good)));
+    // Id, Type and Target on a relationship.
+    for rel in [
+        format!(
+            r#"<Relationship Id="{long}" Type="{OD}/worksheet" Target="worksheets/sheet1.xml"/>"#
+        ),
+        format!(
+            r#"<Relationship Id="rId1" Type="{OD}/worksheet/{long}" Target="worksheets/sheet1.xml"/>"#
+        ),
+        format!(
+            r#"<Relationship Id="rId1" Type="{OD}/worksheet" Target="worksheets/{long}.xml"/>"#
+        ),
+        format!(r#"{good}<Relationship Id="rId2" Type="{OD}/styles" Target="{long}.xml"/>"#),
+    ] {
+        assert!(refuses(&with("rId1", &rel)), "{rel}");
+    }
+}

@@ -111,6 +111,9 @@ fn workbook(bytes: &[u8], limits: &Limits) -> Result<(Vec<Listed>, bool), Error>
                 if listed.iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
                     return Err(Error::Workbook("two sheets have one name"));
                 }
+                if tag.was_dropped(Ns::DocRels, "id") {
+                    return Err(Error::Workbook("a sheet's relationship id is too long"));
+                }
                 let rid = tag.attr(Ns::DocRels, "id").map(String::from);
                 if rid.is_some() && listed.iter().any(|s| s.rid == rid) {
                     return Err(Error::Workbook("two sheets have one relationship"));
@@ -180,6 +183,9 @@ fn relationships(bytes: &[u8], listed: &[Listed], limits: &Limits) -> Result<Rel
         if tag.ns != Ns::PkgRels || tag.local != "Relationship" {
             continue;
         }
+        if ["Id", "Type"].iter().any(|a| tag.was_dropped(Ns::None, a)) {
+            return Err(Error::Workbook("a relationship's Id or Type is too long"));
+        }
         if tag.attr(Ns::None, "TargetMode") == Some("External") {
             continue;
         }
@@ -189,6 +195,9 @@ fn relationships(bytes: &[u8], listed: &[Listed], limits: &Limits) -> Result<Rel
         let wanted = |suffix: &str| kind.ends_with(suffix);
         if !is_sheet && !wanted("/sharedStrings") && !wanted("/styles") {
             continue;
+        }
+        if tag.was_dropped(Ns::None, "Target") {
+            return Err(Error::Workbook("a relationship's Target is too long"));
         }
         let target = tag
             .attr(Ns::None, "Target")
