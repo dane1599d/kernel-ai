@@ -2075,6 +2075,7 @@ dependencies = [
  "noto-sans-mono-bitmap",
  "nvme",
  "pci",
+ "rtc",
  "sched",
  "serde",
  "serde_json",
@@ -2890,6 +2891,13 @@ dependencies = [
  "spki 0.7.3",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "rtc"
+version = "0.1.0-dev"
+dependencies = [
+ "tzcore",
 ]
 
 [[package]]
