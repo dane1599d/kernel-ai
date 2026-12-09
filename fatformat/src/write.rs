@@ -167,21 +167,29 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
         }
     };
 
-    // 1. The primary boot sector zeroed, on its own and durable before any
-    //    other write: an older FAT12 or FAT16 volume's first FAT is in
-    //    reserved sectors 1 and up, and its boot sector must be gone before
-    //    they change.
+    // 1. The last sector zeroed, on its own and durable before sector 0's
+    //    zeros: NTFS keeps its backup boot sector there, which ntfs.sys mounts
+    //    the volume by when sector 0 is not NTFS, so it must be gone before
+    //    sector 0 is. No FAT12, FAT16, FAT32, exFAT or ext volume keeps
+    //    anything it is found by there.
+    put(dev, end - 1, &buf[..ss])?;
+    dev.flush()?;
+
+    // 2. The primary boot sector zeroed, on its own and durable before any
+    //    other write but the last sector's: an older FAT12 or FAT16 volume's
+    //    first FAT is in reserved sectors 1 and up, and its boot sector must
+    //    be gone before they change.
     put(dev, 0, &buf[..ss])?;
     dev.flush()?;
 
-    // 2. What an older file system is found by other than the primary boot
-    //    sector, zeroed: the end of the partition (NTFS's backup boot sector,
-    //    md and ZFS labels) and reserved sectors 1 and up (the backup boot
+    // 3. The rest of what an older file system is found by other than the
+    //    primary boot sector, zeroed: the rest of the end of the partition (md
+    //    and ZFS labels) and reserved sectors 1 and up (the backup boot
     //    sector, exFAT's backup region, the ext superblock); flushed before
-    //    step 3, so that nothing of the new volume lands beside a backup that a
+    //    step 4, so that nothing of the new volume lands beside a backup that a
     //    driver would use in the primary's place.
     let tail = TAIL_BYTES / ss as u64;
-    for lba in end - tail..end {
+    for lba in end - tail..end - 1 {
         put(dev, lba, &buf[..ss])?;
     }
     for lba in 1..u64::from(l.reserved) {
@@ -189,7 +197,7 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
     }
     dev.flush()?;
 
-    // 3. Everything but the boot sector and its backup.
+    // 4. Everything but the boot sector and its backup.
     for lba in [1u64, 2, 7, 8] {
         buf[..ss].fill(0);
         match lba {
@@ -224,13 +232,13 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
     }
     dev.flush()?;
 
-    // 4. The boot sector.
+    // 5. The boot sector.
     buf[..ss].fill(0);
     boot_sector(&mut buf[..ss], &l, o, &label.unwrap_or(*b"NO NAME    "));
     put(dev, 0, &buf[..ss])?;
     dev.flush()?;
 
-    // 5. Its backup.
+    // 6. Its backup.
     put(dev, 6, &buf[..ss])?;
     dev.flush()?;
     Ok(l)

@@ -124,8 +124,9 @@ fn sizes_outside_what_fat32_can_be() {
 #[test]
 fn fat32_starts_at_65526_clusters_where_fatfs_stops_counting_fat16() {
     // fatgen103 makes 65,525 clusters FAT32, but FatFs counts 65,525 and under
-    // as FAT16 (MAX_FAT16, 0xFFF5) and would read a FAT32 volume of 65,525 as
-    // FAT16: refused, and 65,526 taken. 66,589 sectors of 512 with 1-sector
+    // as FAT16 (MAX_FAT16, 0xFFF5) and so refuses to mount a FAT32 volume of
+    // 65,525 (its BPB_RootEntCnt is 0, which FatFs does not take for FAT16):
+    // refused here, and 65,526 taken. 66,589 sectors of 512 with 1-sector
     // clusters: 66,557 after the reserved, a FAT of 516 sectors, 65,525.
     assert_eq!(Layout::new(512, 66_589, 1, 32), Err(Error::TooSmall));
     let l = Layout::new(512, 66_590, 1, 32).unwrap();
@@ -394,7 +395,9 @@ fn formatting_the_largest_volume_allocates_nothing_and_writes_inside_it() {
             + u64::from(l.sectors_per_cluster)
             + 2;
         assert_eq!(d.writes, want, "{ss} {sectors}");
-        assert_eq!(d.flushes, 5);
+        // A flush after the last sector's zeros, sector 0's, the rest of the
+        // zeros, the FATs and root, the boot sector and its backup.
+        assert_eq!(d.flushes, 6);
         // The tail does not reach the root cluster or the FATs.
         assert!(sectors - tail > l.data_start() + u64::from(l.sectors_per_cluster));
         assert!(!d.bad_len);

@@ -35,37 +35,44 @@
 //! data area is not touched.
 //!
 //! What a power cut leaves. The order is:
-//! 1. sector 0 is overwritten with zeros, and flushed, before anything else is
-//!    written. An older FAT12 or FAT16 volume has one reserved sector and its
-//!    first FAT right after it, in the sectors step 2 zeroes: with its boot
-//!    sector whole, it would mount with its two FATs disagreeing, and its first
-//!    write would cross-link files.
-//! 2. the last 768 KiB and the reserved sectors 1 and up are overwritten with
-//!    zeros, and flushed. That removes what an older file system is found by
-//!    other than its first sector: the backup boot sector at 6, exFAT's backup
-//!    boot region, ext's superblock, md 1.2's superblock (4 KiB in), NTFS's
-//!    backup boot sector in the last sector (which ntfs.sys mounts the volume by
-//!    when sector 0 is not NTFS), md 0.90 and 1.0 superblocks, and the two ZFS
+//! 1. the last sector is overwritten with zeros, and flushed, before anything
+//!    else is written. NTFS keeps its backup boot sector there, which ntfs.sys
+//!    mounts the volume by when sector 0 is not NTFS: it is gone before sector 0
+//!    is, so a zero sector 0 is never beside it. No FAT12, FAT16, FAT32, exFAT
+//!    or ext volume keeps anything it is found by in the last sector.
+//! 2. sector 0 is overwritten with zeros, and flushed, before anything but the
+//!    last sector is written. An older FAT12 or FAT16 volume has one reserved
+//!    sector and its first FAT right after it, in the sectors step 3 zeroes:
+//!    with its boot sector whole, it would mount with its two FATs disagreeing,
+//!    and its first write would cross-link files.
+//! 3. the rest of the last 768 KiB and the reserved sectors 1 and up are
+//!    overwritten with zeros, and flushed. That removes the rest of what an
+//!    older file system is found by other than its first sector: the backup
+//!    boot sector at 6, exFAT's backup boot region, ext's superblock, md 1.2's
+//!    superblock (4 KiB in), md 0.90 and 1.0 superblocks, and the two ZFS
 //!    labels at the end (within 768 KiB of the end, whatever the size). The two
 //!    ZFS labels at the start (the first 512 KiB, of which this clears the first
-//!    16 KiB or so) and the data area are not wiped. It is flushed before step 3
+//!    16 KiB or so) and the data area are not wiped. It is flushed before step 4
 //!    so that a device that reorders writes inside a flush interval cannot land
-//!    anything of the new volume beside a backup of an older one (NTFS's, in the
-//!    last sector) that a driver would fall back to.
-//! 3. FSInfo and its backup, sectors 2 and 8, both FATs, the root cluster; then a
+//!    anything of the new volume beside a backup of an older one that a driver
+//!    would fall back to.
+//! 4. FSInfo and its backup, sectors 2 and 8, both FATs, the root cluster; then a
 //!    flush.
-//! 4. the boot sector, then a flush.
-//! 5. the backup boot sector, then a flush.
+//! 5. the boot sector, then a flush.
+//! 6. the backup boot sector, then a flush.
 //!
-//! A cut in step 1 leaves the older volume as it was: nothing else is written
-//! before sector 0's zeros are durable. A cut in steps 2 to 4 before the boot
-//! sector lands leaves a partition with no boot sector and nothing a FAT driver
-//! finds: unmountable rather than half valid. A driver that mounts an older
-//! volume by a backup (ntfs.sys, by the last sector) can find it in steps 1 and
-//! 2, with nothing but zeros landed on it, and not after. After step 4 the
-//! volume is whole with a zeroed backup, and mounts; after step 5 it is
-//! complete. A device that reorders writes inside one flush interval cannot
-//! land the boot sector early: it is written only after a flush.
+//! A cut before sector 0's zeros land leaves the older volume as it was, its
+//! last sector zeroed or not (on an older FAT volume that is free space or the
+//! end of a file's data, never what the volume is found by). From sector
+//! 0's zeros until the boot sector lands, a cut leaves a partition with no boot
+//! sector and nothing a FAT driver finds: unmountable rather than half valid.
+//! A driver that finds an older volume by something other than sector 0
+//! (exFAT's backup boot region, ext's superblock) can find it in steps 2 and 3,
+//! with nothing but zeros landed on it, and not after; NTFS's backup in the
+//! last sector is zero before sector 0 is. After step 5 the volume is whole
+//! with a zeroed backup, and mounts; after step 6 it is complete. A device that
+//! reorders writes inside one flush interval cannot land the boot sector early:
+//! it is written only after a flush.
 //!
 //! The reserved sectors are 32 as fatgen103 recommends, so the data area does not
 //! usually start on a flash page; [`Options::align_data`] ([`plan_aligned`])
@@ -78,8 +85,9 @@
 //! small for FAT32: fatgen103's FAT16 table and formula, one reserved sector, a
 //! root directory of 512 entries, two FATs, and 4,087 to 65,524 clusters (fewer
 //! is [`Error::TooSmall`], since Windows takes 4,085 and 4,086 for FAT12; more
-//! [`Error::UseFat32`]). It writes in the same order, without FSInfo or a
-//! backup boot sector, which FAT16 does not have.
+//! [`Error::UseFat32`]). It writes in the same order (the last sector's zeros,
+//! sector 0's, the rest of the zeros, the FATs and root, the boot sector, each
+//! flushed), without FSInfo or a backup boot sector, which FAT16 does not have.
 
 #![no_std]
 #![forbid(unsafe_code)]

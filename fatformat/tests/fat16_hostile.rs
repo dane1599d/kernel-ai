@@ -120,16 +120,16 @@ fn format_and_read_back(ss: usize, sectors: u64, o: &Options<'_>) -> Layout {
     let got = format(&mut d, o).unwrap();
     assert_eq!(CALLS.get() - calls0, 0, "{ss} {sectors}: format allocated");
     assert_eq!(got, l);
-    // The last 768 KiB, sectors 1 to 31, sector 0's zeros, both FATs, the
-    // root, the boot sector; four flushes; the last sector written is the
-    // partition's last.
+    // The last 768 KiB (its last sector first, on its own), sector 0's zeros,
+    // sectors 1 to 31, both FATs, the root, the boot sector; five flushes; the
+    // last sector written is the partition's last.
     let want = 768 * 1024 / ss as u64
         + 31
         + 1
         + 2 * u64::from(l.fat_sectors)
         + u64::from(l.root_sectors)
         + 1;
-    assert_eq!((d.writes, d.flushes), (want, 4), "{ss} {sectors}");
+    assert_eq!((d.writes, d.flushes), (want, 5), "{ss} {sectors}");
     assert_eq!(d.max_lba, sectors - 1);
     read_back(&d.image(), &l);
     l

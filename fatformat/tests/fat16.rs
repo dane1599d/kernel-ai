@@ -370,6 +370,13 @@ fn only_zeros_landed(d: &Sparse, old: &Sparse) -> bool {
     d.map.iter().all(|(lba, s)| old.map.get(lba) == Some(s))
 }
 
+/// `old` with its last sector zeroed: what the format's first step leaves.
+fn with_last_zeroed(old: &Sparse) -> Sparse {
+    let mut d = old.clone();
+    d.store(d.sectors - 1, &vec![0; d.ss]);
+    d
+}
+
 /// A 64 MiB partition holding a FAT32 volume and other marks, and the log of a
 /// FAT16 format over it.
 fn old_and_log() -> (Sparse, Sparse) {
@@ -399,16 +406,18 @@ fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
     let (old, d) = old_and_log();
     let l = plan(512, old.sectors).unwrap();
     let writes: Vec<(u64, Vec<u8>)> = d.log.iter().flatten().cloned().collect();
-    // Sector 0's zeros, then the tail (1,536 sectors) and sectors 1 to 31,
-    // then both FATs and the root, then the boot sector, last.
+    // The last sector's zeros, then sector 0's, then the rest of the tail
+    // (1,535 sectors) and sectors 1 to 31, then both FATs and the root, then
+    // the boot sector, last.
+    assert_eq!(writes[0], (old.sectors - 1, vec![0u8; 512]));
     let zero0_at = writes.iter().position(|(lba, _)| *lba == 0).unwrap();
-    assert_eq!(zero0_at, 0);
+    assert_eq!(zero0_at, 1);
     let boot_at = writes.iter().rposition(|(lba, _)| *lba == 0).unwrap();
     assert_eq!(boot_at, writes.len() - 1);
-    assert_eq!(writes.len(), 1 + 1536 + 31 + 2 * 128 + 32 + 1);
+    assert_eq!(writes.len(), 2 + 1535 + 31 + 2 * 128 + 32 + 1);
     // The first write of the new volume itself (its first FAT's first sector):
     // every write before it is zeros.
-    let new_at = 1 + 1536 + 31;
+    let new_at = 2 + 1535 + 31;
     assert_eq!(writes[new_at].0, l.fat_start(0));
     assert!(
         writes[..new_at]
@@ -422,11 +431,21 @@ fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
         .filter(|(_, w)| w.is_none())
         .map(|(i, _)| i)
         .collect();
-    assert_eq!(flushes, [1, 1569, 1858, 1860]);
+    assert_eq!(flushes, [1, 3, 1570, 1859, 1861]);
+    let old_last = with_last_zeroed(&old);
     let mut disk = old.clone();
     for cut in 0..=writes.len() {
         if let Some((lba, data)) = cut.checked_sub(1).map(|i| &writes[i]) {
             disk.store(*lba, data);
+        }
+        // Where sector 0 is zero, the last sector is zero too: NTFS's backup
+        // boot sector there, which ntfs.sys mounts by when sector 0 is not
+        // NTFS, is never left beside a zero sector 0.
+        if disk.is_zero(0) {
+            assert!(
+                disk.is_zero(old.sectors - 1),
+                "cut {cut}: sector 0 is zero, the last sector is not"
+            );
         }
         // While anything an older volume is found by other than sector 0 is
         // left (the tail, the backup boot sector, exFAT's backup, ext's),
@@ -446,10 +465,11 @@ fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
         let opened = Volume::open_read_only(&mut disk, 0, old.sectors);
         match cut {
             // Until sector 0 is zeroed the older volume is whole, and nothing
-            // else has been written.
+            // else has been written but the last sector's zeros.
             c if c <= zero0_at => {
                 assert_eq!(opened.unwrap().geometry().kind, FatKind::Fat32);
-                assert!(disk.map == old.map, "cut {c}");
+                let want = if c == 0 { &old } else { &old_last };
+                assert!(disk.map == want.map, "cut {c}");
             }
             // Then no boot sector: not a volume, not half of one.
             c if c <= boot_at => {
@@ -482,7 +502,8 @@ fn a_device_that_reorders_inside_a_flush_interval_leaves_nothing_half_valid() {
         }
     }
     intervals.retain(|i| !i.is_empty());
-    assert_eq!(intervals.len(), 4);
+    assert_eq!(intervals.len(), 5);
+    let old_last = with_last_zeroed(&old);
     let mut done = old.clone();
     let mut checked = 0;
     for (n, interval) in intervals.iter().enumerate() {
@@ -491,17 +512,28 @@ fn a_device_that_reorders_inside_a_flush_interval_leaves_nothing_half_valid() {
             for (lba, data) in interval.iter().rev().take(k) {
                 disk.store(*lba, data);
             }
-            // The older boot sector only over the older volume as it was, and
-            // beside what it is found by other than sector 0 nothing but zeros.
+            // The older boot sector only over the older volume as it was (its
+            // last sector zeroed or not), and beside what it is found by other
+            // than sector 0 nothing but zeros.
             if disk.get(0) == old.get(0) {
-                assert!(disk.map == old.map, "interval {n}, last {k}");
+                assert!(
+                    disk.map == old.map || disk.map == old_last.map,
+                    "interval {n}, last {k}"
+                );
+            }
+            // Sector 0 is zero only where the last sector is.
+            if disk.is_zero(0) {
+                assert!(
+                    disk.is_zero(old.sectors - 1),
+                    "interval {n}, last {k}: sector 0 is zero, the last sector is not"
+                );
             }
             if a_backup_is_left(&disk, &old) {
                 assert!(only_zeros_landed(&disk, &old), "interval {n}, last {k}");
             }
             // The new boot sector is there only when the volume it names is whole.
             if disk.get(0)[39..43] == 0x1234_ABCDu32.to_le_bytes() {
-                assert_eq!(n, 3, "interval {n}, last {k}: a boot sector too early");
+                assert_eq!(n, 4, "interval {n}, last {k}: a boot sector too early");
                 read_back(&disk, &l);
             } else {
                 assert_ne!(

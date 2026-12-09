@@ -47,28 +47,36 @@
 //!
 //! What a power cut leaves. FAT16 has no FSInfo and no backup boot sector, so
 //! the order is the FAT32 path's without them:
-//! 1. sector 0 is overwritten with zeros, and flushed, before anything else is
-//!    written. An older FAT12 or FAT16 volume has its first FAT in sectors 1
-//!    and up (on a small one its second FAT and root too), so zeroing them
-//!    under its whole boot sector would leave a volume that mounts with its
-//!    two FATs disagreeing, whose first write cross-links files;
-//! 2. the last 768 KiB and sectors 1 to 31 are overwritten with zeros, and
-//!    flushed: that removes what an older file system is found by other than
-//!    its first sector (a FAT32 backup boot sector at 6, exFAT's backup boot
-//!    region, ext's and md's superblocks, NTFS's backup in the last sector and
-//!    ZFS's labels at the end; the crate's docs list them);
-//! 3. both FATs and the root directory, then a flush;
-//! 4. the boot sector, then a flush.
+//! 1. the last sector is overwritten with zeros, and flushed, before anything
+//!    else is written: NTFS keeps its backup boot sector there, which ntfs.sys
+//!    mounts the volume by when sector 0 is not NTFS, so it is gone before
+//!    sector 0 is. No FAT12, FAT16, FAT32, exFAT or ext volume keeps anything
+//!    it is found by there;
+//! 2. sector 0 is overwritten with zeros, and flushed, before anything but the
+//!    last sector is written. An older FAT12 or FAT16 volume has its first FAT
+//!    in sectors 1 and up (on a small one its second FAT and root too), so
+//!    zeroing them under its whole boot sector would leave a volume that mounts
+//!    with its two FATs disagreeing, whose first write cross-links files;
+//! 3. the rest of the last 768 KiB and sectors 1 to 31 are overwritten with
+//!    zeros, and flushed: that removes the rest of what an older file system is
+//!    found by other than its first sector (a FAT32 backup boot sector at 6,
+//!    exFAT's backup boot region, ext's and md's superblocks and ZFS's labels
+//!    at the end; the crate's docs list them);
+//! 4. both FATs and the root directory, then a flush;
+//! 5. the boot sector, then a flush.
 //!
-//! A cut in step 1 leaves the older volume as it was, nothing else written; a
-//! cut in steps 2 and 3, or in 4 before the boot sector lands, leaves a
-//! partition with no boot sector and nothing a FAT driver finds; after step 4
-//! the volume is whole. A driver that mounts an older volume by a backup when
-//! sector 0 is not its own (ntfs.sys, by the last sector) can find it in steps
-//! 1 and 2 with nothing but zeros landed on it; step 2 is flushed before step
-//! 3 so that a device that reorders writes inside one flush interval cannot
-//! land a FAT or the root beside such a backup. The boot sector is written
-//! only after a flush, so the same device cannot land it early either.
+//! A cut before sector 0's zeros land leaves the older volume as it was, its
+//! last sector zeroed or not (on an older FAT volume that is free space or the
+//! end of a file's data, never what the volume is found by); from sector 0's
+//! zeros until the boot sector lands, a cut leaves a partition with no boot
+//! sector and nothing a FAT driver finds; after step 5 the volume is whole. A
+//! driver that finds an older volume by something other than sector 0 (exFAT's
+//! backup boot region, ext's superblock) can find it in steps 2 and 3 with
+//! nothing but zeros landed on it, and NTFS's backup in the last sector is
+//! zero before sector 0 is; step 3 is flushed before step 4 so that a device
+//! that reorders writes inside one flush interval cannot land a FAT or the
+//! root beside such a backup. The boot sector is written only after a flush,
+//! so the same device cannot land it early either.
 //!
 //! Every write is checked against the partition's size by the one function that
 //! writes, so none reaches past the last sector.
@@ -89,8 +97,8 @@ pub const MIN_CLUSTERS: u32 = 4_087;
 pub const MAX_CLUSTERS: u32 = 65_524;
 /// The largest cluster fatgen103 allows, in bytes.
 const MAX_CLUSTER_BYTES: u64 = 32 * 1024;
-/// Sectors at the start of the partition zeroed: sector 0 in step 1, the rest
-/// in step 2; as many as the FAT32 path's reserved sectors, so the same marks
+/// Sectors at the start of the partition zeroed: sector 0 in step 2, the rest
+/// in step 3; as many as the FAT32 path's reserved sectors, so the same marks
 /// go.
 const HEAD: u64 = 32;
 /// The FAT16 end-of-chain mark, which entry 1 holds.
@@ -292,16 +300,25 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
         }
     };
 
-    // 1. The boot sector's zeros, on their own and durable before any other
-    //    write: an older FAT12 or FAT16 volume's first FAT is in sectors 1 and
-    //    up, and its boot sector must be gone before they change.
+    // 1. The last sector's zeros, on their own and durable before sector 0's:
+    //    NTFS keeps its backup boot sector there, which ntfs.sys mounts the
+    //    volume by when sector 0 is not NTFS. No FAT12, FAT16, FAT32, exFAT
+    //    or ext volume keeps anything it is found by there.
+    put(dev, end - 1, &buf[..ss])?;
+    dev.flush()?;
+
+    // 2. The boot sector's zeros, on their own and durable before any other
+    //    write but the last sector's: an older FAT12 or FAT16 volume's first
+    //    FAT is in sectors 1 and up, and its boot sector must be gone before
+    //    they change.
     put(dev, 0, &buf[..ss])?;
     dev.flush()?;
 
-    // 2. The end of the partition and sectors 1 to 31 zeroed, then flushed, so
-    //    that no FAT or root of step 3 lands beside a backup they remove.
+    // 3. The rest of the end of the partition and sectors 1 to 31 zeroed, then
+    //    flushed, so that no FAT or root of step 4 lands beside a backup they
+    //    remove.
     let tail = TAIL_BYTES / ss as u64;
-    for lba in end.saturating_sub(tail)..end {
+    for lba in end.saturating_sub(tail)..end - 1 {
         put(dev, lba, &buf[..ss])?;
     }
     for lba in 1..HEAD {
@@ -309,7 +326,7 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
     }
     dev.flush()?;
 
-    // 3. Both FATs and the root directory.
+    // 4. Both FATs and the root directory.
     for copy in 0..FATS {
         let start = l.fat_start(copy);
         for n in 0..u64::from(l.fat_sectors) {
@@ -335,7 +352,7 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
     }
     dev.flush()?;
 
-    // 4. The boot sector.
+    // 5. The boot sector.
     buf[..ss].fill(0);
     boot_sector(&mut buf[..ss], &l, o, &label.unwrap_or(*b"NO NAME    "));
     put(dev, 0, &buf[..ss])?;

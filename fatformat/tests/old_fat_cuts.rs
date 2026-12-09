@@ -2,11 +2,17 @@
 //! FAT32 path, cut at every write and with the writes of each flush interval
 //! landing in other orders. Such a volume has one reserved sector and its first
 //! FAT right after it, in the sectors a format zeroes, so every state must be
-//! one of three: the older volume exactly as it was, no volume (a zero sector
-//! 0, which nothing mounts: FAT12 and FAT16 have no backup boot sector), or the
-//! new volume whole. Never the older boot sector over sectors a format has
-//! begun to change, which mounts with its two FATs disagreeing and cross-links
-//! files at its first write.
+//! one of three: the older volume exactly as it was (its last sector, outside
+//! it, zeroed or not), no volume (a zero sector 0, which nothing mounts: FAT12
+//! and FAT16 have no backup boot sector), or the new volume whole. Never the
+//! older boot sector over sectors a format has begun to change, which mounts
+//! with its two FATs disagreeing and cross-links files at its first write.
+//!
+//! And the same over an older FAT16 or FAT32 volume whose last sector still
+//! holds the boot sector of an NTFS that was there before it (a format that
+//! leaves the last sector alone made the FAT volume): ntfs.sys mounts NTFS by
+//! that backup when sector 0 is not NTFS, so no state may have sector 0 zero,
+//! or the new volume, beside it.
 
 mod common;
 
@@ -157,6 +163,56 @@ fn old_fat12() -> Sparse {
     old_volume(12, 64, &[2, 3, 341, 1_000, 2_048])
 }
 
+/// An NTFS boot sector as the last sector holds NTFS's backup of it: the OEM
+/// name `NTFS    ` and 0xAA55, which is what ntfs.sys checks.
+fn ntfs_boot() -> Vec<u8> {
+    let mut s = vec![0u8; 512];
+    s[..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
+    s[3..11].copy_from_slice(b"NTFS    ");
+    s[11..13].copy_from_slice(&512u16.to_le_bytes());
+    s[13] = 8;
+    s[21] = 0xF8;
+    s[40..48].copy_from_slice(&(SECTORS - 1).to_le_bytes());
+    s[510] = 0x55;
+    s[511] = 0xAA;
+    s
+}
+
+/// `old` with an older NTFS's backup boot sector still in its last sector,
+/// which the FAT volume on it does not use (free space: past its last cluster,
+/// or in a free one).
+fn stale_ntfs(mut old: Sparse) -> Sparse {
+    assert!(old.is_zero(SECTORS - 1), "the last sector is the volume's");
+    let ntfs = ntfs_boot();
+    assert_eq!(
+        (&ntfs[3..11], &ntfs[510..]),
+        (&b"NTFS    "[..], &[0x55, 0xAA][..])
+    );
+    old.store(SECTORS - 1, &ntfs);
+    old
+}
+
+/// An older FAT32 volume on the whole partition, as the FAT32 path lays one
+/// out, with a label and a serial of its own. Its last sector is in its last
+/// cluster, which is free: only the root (cluster 2) is in use.
+fn old_fat32() -> Sparse {
+    let mut d = Sparse::new(512, SECTORS);
+    let o = fatformat::Options {
+        serial: 0x0BAD_F00D,
+        label: Some("OLD VOLUME"),
+        hidden: 0,
+        align_data: false,
+    };
+    let l = fatformat::format(&mut d, &o).unwrap();
+    let end = l.data_start() + u64::from(l.clusters) * u64::from(l.sectors_per_cluster);
+    assert_eq!(end, SECTORS);
+    {
+        let mut v = Volume::open_read_only(View::raw(&d), 0, SECTORS).unwrap();
+        assert_eq!(v.check().unwrap().named, 1);
+    }
+    d
+}
+
 /// What a state of the partition is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Found {
@@ -175,19 +231,33 @@ fn changed(a: &Sparse, b: &Sparse) -> Vec<u64> {
 }
 
 /// Which of the three `disk` is, failing on anything else: the older boot
-/// sector only over the older volume as it was, every sector of it; a zero
-/// sector 0, which espfat does not mount; otherwise the new volume, which
-/// `whole` reads back whole.
+/// sector only over the older volume as it was, every sector of it but the
+/// last, which may be zeroed; a zero sector 0, which espfat does not mount;
+/// otherwise the new volume, which `whole` reads back whole. Once sector 0 is
+/// not the older one's, the last sector is zero.
 fn found(disk: &Sparse, old: &Sparse, whole: &dyn Fn(&Sparse), at: &str) -> Found {
     let boot = disk.get(0);
     if boot == old.get(0) {
-        let changed = changed(disk, old);
+        // The last sector sorts last, so `changed` names it only when it
+        // names nothing else, or along with what it does.
+        let changed: Vec<u64> = changed(disk, old)
+            .into_iter()
+            .filter(|&lba| lba != SECTORS - 1 || !disk.is_zero(lba))
+            .collect();
         assert!(
             changed.is_empty(),
             "{at}: the older boot sector over changed sectors {changed:?}"
         );
         return Found::Old;
     }
+    // An older NTFS's backup boot sector in the last sector, which ntfs.sys
+    // mounts by when sector 0 is not NTFS, is never beside a zero sector 0 or
+    // the new volume.
+    assert!(
+        disk.is_zero(SECTORS - 1),
+        "{at}: sector 0 is not the older one's, the last sector is not zero ({:?})",
+        &disk.get(SECTORS - 1)[3..11]
+    );
     if boot.iter().all(|&b| b == 0) {
         let opened = Volume::open_read_only(View::raw(disk), 0, SECTORS);
         assert!(
@@ -286,7 +356,8 @@ fn every_cut_and_reordering(old: &Sparse, path: Path) {
     let mut check = |disk: &Sparse, n: usize, at: String| {
         let f = found(disk, old, &*whole, &at);
         match f {
-            Found::Old => assert_eq!(n, 0, "{at}"),
+            // Interval 1 is sector 0's zeros alone: before them only.
+            Found::Old => assert!(n <= 1, "{at}"),
             Found::Nothing => {}
             Found::New => assert!(n >= boot, "{at}: a boot sector too early"),
         }
@@ -317,14 +388,16 @@ fn every_cut_and_reordering(old: &Sparse, path: Path) {
         }
     }
     whole(&done);
-    // Each of the three was seen, sector 0's zeros alone in the first interval.
+    // Each of the three was seen; the last sector's zeros alone in the first
+    // interval, sector 0's alone in the second.
     assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
-    assert_eq!(intervals[0], [(0, vec![0u8; 512])]);
+    assert_eq!(intervals[0], [(SECTORS - 1, vec![0u8; 512])]);
+    assert_eq!(intervals[1], [(0, vec![0u8; 512])]);
     assert_eq!(
         (boot, intervals.len()),
         match path {
-            Path::Fat16 => (3, 4),
-            Path::Fat32 => (3, 5),
+            Path::Fat16 => (4, 5),
+            Path::Fat32 => (4, 6),
         }
     );
 }
@@ -347,4 +420,24 @@ fn an_older_fat12_volume_formatted_as_fat16_is_whole_or_gone_at_every_cut() {
 #[test]
 fn an_older_fat12_volume_formatted_as_fat32_is_whole_or_gone_at_every_cut() {
     every_cut_and_reordering(&old_fat12(), Path::Fat32);
+}
+
+#[test]
+fn a_stale_ntfs_record_under_an_older_fat16_volume_formatted_as_fat16_is_never_exposed() {
+    every_cut_and_reordering(&stale_ntfs(old_fat16()), Path::Fat16);
+}
+
+#[test]
+fn a_stale_ntfs_record_under_an_older_fat16_volume_formatted_as_fat32_is_never_exposed() {
+    every_cut_and_reordering(&stale_ntfs(old_fat16()), Path::Fat32);
+}
+
+#[test]
+fn a_stale_ntfs_record_under_an_older_fat32_volume_formatted_as_fat16_is_never_exposed() {
+    every_cut_and_reordering(&stale_ntfs(old_fat32()), Path::Fat16);
+}
+
+#[test]
+fn a_stale_ntfs_record_under_an_older_fat32_volume_formatted_as_fat32_is_never_exposed() {
+    every_cut_and_reordering(&stale_ntfs(old_fat32()), Path::Fat32);
 }
