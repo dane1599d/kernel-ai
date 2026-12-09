@@ -51,7 +51,11 @@ pub struct Changes {
     pub changed: Vec<String>,
     /// For each member in `changed` that the reply spells otherwise than its
     /// href: the href and the server's own spelling, which the multiget sends
-    /// ([`crate::Response::spelled`]).
+    /// ([`crate::Response::spelled`]). The state keeps no spelling
+    /// ([`SyncState::items`] is keyed by the href): a caller that later PUTs
+    /// or DELETEs the member keeps this, or the multiget reply's
+    /// [`crate::Response::spelled`], and sends that. Sent to the href, the
+    /// request goes to a path a server keying by its own bytes does not know.
     pub spelled: Vec<(String, String)>,
     /// Members that are gone.
     pub removed: Vec<String>,
@@ -88,7 +92,9 @@ impl SyncState {
         self.token.as_deref()
     }
 
-    /// Path to entity tag of each member known.
+    /// Path to entity tag of each member known. The path is the normal form,
+    /// not the server's spelling: a write to a member goes to the spelling the
+    /// caller kept from [`Changes::spelled`] or [`crate::Response::spelled`].
     pub fn items(&self) -> &BTreeMap<String, String> {
         &self.items
     }

@@ -152,25 +152,38 @@ enum Said<'r> {
 /// Href to the reply's word on it and its own spelling (if not the href).
 type Words<'r> = BTreeMap<&'r str, (Said<'r>, Option<&'r str>)>;
 
-/// Whether a member in `left_out` is the same bytes, every escape decoded, as
-/// one that `said` lists at a tag (`a+b.ics` and `a%2Bb.ics`).
-fn twinned(left_out: &[&str], said: &Words<'_>) -> bool {
+/// `s` with every escape decoded, in one allocation.
+fn bytes(s: &str) -> Vec<u8> {
+    let mut d = Vec::with_capacity(s.len());
+    d.extend(decoded(s));
+    d
+}
+
+/// A member in `left_out` that is the same bytes, every escape decoded, as
+/// one that `said` lists at a tag (`a+b.ics` and `a%2Bb.ics`): the two.
+fn twinned<'l, 'r>(left_out: &[&'l str], said: &Words<'r>) -> Option<(&'l str, &'r str)> {
     if left_out.is_empty() {
-        return false;
+        return None;
     }
-    let listed = |h: &str| matches!(said.get(h), Some((Said::At(_), _)));
+    let listed = |h: &str| match said.get_key_value(h) {
+        Some((k, (Said::At(_), _))) => Some(*k),
+        _ => None,
+    };
     // A listed href with no escape is its own bytes.
-    let escaped: BTreeSet<Vec<u8>> = said
+    let escaped: BTreeMap<Vec<u8>, &'r str> = said
         .iter()
         .filter(|(h, (w, _))| matches!(w, Said::At(_)) && h.contains('%'))
-        .map(|(h, _)| decoded(h).collect())
+        .map(|(h, _)| (bytes(h), *h))
         .collect();
-    left_out.iter().any(|l| {
-        if !l.contains('%') {
-            return escaped.contains(l.as_bytes());
-        }
-        let d: Vec<u8> = decoded(l).collect();
-        escaped.contains(&d) || core::str::from_utf8(&d).is_ok_and(listed)
+    left_out.iter().find_map(|l| {
+        let twin = if l.contains('%') {
+            let d = bytes(l);
+            let plain = || core::str::from_utf8(&d).ok().and_then(listed);
+            escaped.get(&d).copied().or_else(plain)
+        } else {
+            escaped.get(l.as_bytes()).copied()
+        };
+        twin.map(|t| (*l, t))
     })
 }
 
@@ -191,9 +204,12 @@ impl SyncState {
     /// (or of both together) than [`Limits::max_items`]; on a page of a full
     /// listing cut short, more members listed by its pages so far (less those
     /// since gone) than [`Limits::max_items`]; and, in a full listing, a local
-    /// member it leaves out that it lists under another spelling (the same
-    /// bytes once every escape is decoded), which would be taken for gone
-    /// and fetched again as a new one, undoing a delete made here.
+    /// member deleted or changed here that it leaves out but lists under
+    /// another spelling (the same bytes once every escape is decoded), which
+    /// would be taken for gone, losing the change, and fetched again as a new
+    /// one ([`Error::Twin`] names both). A clean one has nothing to lose: it
+    /// is gone and the listed one fetched, so a member uploaded here and
+    /// listed back under the server's spelling heals.
     pub fn plan(
         &self,
         local: &[Local<'_>],
@@ -273,7 +289,8 @@ impl SyncState {
             spellings: Vec::new(),
         };
         let mut seen: BTreeMap<&str, ()> = BTreeMap::new();
-        // Members held at a tag that this full listing leaves out.
+        // Members held at a tag, deleted or changed here, that this full
+        // listing leaves out: taken for gone, the change would be lost.
         let mut left_out = Vec::new();
         for item in local {
             if !item.href.starts_with(&self.collection) || item.href.len() == self.collection.len()
@@ -293,7 +310,9 @@ impl SyncState {
                 Some((word, spelled)) => (Some(word), spelled),
                 // Left out of a full listing: gone, or on a page still to come.
                 None if full && item.etag.is_some() && !listed_before(item.href) => {
-                    left_out.push(item.href);
+                    if item.deleted || item.dirty {
+                        left_out.push(item.href);
+                    }
                     if truncated {
                         continue;
                     }
@@ -309,10 +328,9 @@ impl SyncState {
         if local.len() + said.len() > limits.max_items {
             return Err(too_many);
         }
-        if twinned(&left_out, &said) {
-            return Err(Error::BadValue(
-                "a local member listed under another spelling",
-            ));
+        if let Some((local, listed)) = twinned(&left_out, &said) {
+            let (local, listed) = (String::from(local), String::from(listed));
+            return Err(Error::Twin { local, listed });
         }
         for (href, (word, spelled)) in said {
             if let Said::At(etag) = word {

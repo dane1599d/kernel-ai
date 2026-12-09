@@ -1,14 +1,16 @@
 //! Two spellings of one href: hrefs are compared in the normal form, and
 //! requests go to the server's own spelling, so a server that keys by the
 //! raw path gets its own bytes back (PUT, DELETE, multiget). And in a full
-//! listing, a member made here under another spelling of a listed one
-//! (`a+b.ics`, listed `a%2Bb.ics`) is refused, not taken for gone.
+//! listing, a member deleted or changed here under another spelling of a
+//! listed one (`a+b.ics`, listed `a%2Bb.ics`) is refused, not taken for gone;
+//! a clean one is gone, and the listed one fetched.
 
 mod common;
 use common::*;
 use kaidav::request::{self, Prop};
 use kaidav::sync::Server;
 use kaidav::{Condition, Error, Fault, Local, Plan, Step, SyncState};
+use std::collections::BTreeMap;
 
 fn state() -> SyncState {
     SyncState::new(&base(), "/dav/c/", &lim()).unwrap()
@@ -41,6 +43,13 @@ fn held<'a>(href: &'a str, spelled: Option<&'a str>) -> Local<'a> {
         etag: Some("\"1\""),
         dirty: false,
         deleted: false,
+    }
+}
+
+fn fetched(href: &str) -> Step {
+    Step::Fetch {
+        href: href.into(),
+        weak: false,
     }
 }
 
@@ -260,31 +269,58 @@ fn a_local_spelling_of_another_href_is_refused() {
 
 /// Radicale lists a member made here as `a+b.ics` under `a%2Bb.ics`. In a
 /// full listing, `a+b.ics` would be taken for gone and `a%2Bb.ics` fetched
-/// as new: a delete made here undone, or the member renamed. Refused,
-/// either way round, and on a page cut short too.
+/// as new: a delete or a change made here lost. Refused for one deleted or
+/// changed here, either way round, and on a page cut short too, naming both
+/// hrefs. A clean one has nothing to lose: it is gone (on a page cut short,
+/// it waits for the pages after it) and the listed one is fetched.
 #[test]
 fn a_full_listing_of_another_spelling_of_a_local_member_is_refused() {
-    let twin = Err(Error::BadValue(
-        "a local member listed under another spelling",
-    ));
     let mut deleted = held("/dav/c/a+b.ics", None);
     deleted.deleted = true;
-    for (local, listed) in [
-        (deleted, "/dav/c/a%2Bb.ics"),
-        (held("/dav/c/a+b.ics", None), "/dav/c/a%2bb.ics"),
-        (held("/dav/c/a%2Bb.ics", None), "/dav/c/a+b.ics"),
-        (held("/dav/c/a%2B%3Bb.ics", None), "/dav/c/a+%3bb.ics"),
-        (held("/dav/c/x/y.ics", None), "/dav/c/x%2Fy.ics"),
+    // The device's href, the listing's spelling of its twin, and the
+    // twin's normal form.
+    for (href, listed, normal) in [
+        ("/dav/c/a+b.ics", "/dav/c/a%2Bb.ics", "/dav/c/a%2Bb.ics"),
+        ("/dav/c/a+b.ics", "/dav/c/a%2bb.ics", "/dav/c/a%2Bb.ics"),
+        ("/dav/c/a%2Bb.ics", "/dav/c/a+b.ics", "/dav/c/a+b.ics"),
+        (
+            "/dav/c/a%2B%3Bb.ics",
+            "/dav/c/a+%3bb.ics",
+            "/dav/c/a+%3Bb.ics",
+        ),
+        ("/dav/c/x/y.ics", "/dav/c/x%2Fy.ics", "/dav/c/x%2Fy.ics"),
     ] {
         let others = member("/dav/c/k.ics", "1");
+        let twin = Err(Error::Twin {
+            local: href.into(),
+            listed: normal.into(),
+        });
+        let mut changed = held(href, None);
+        changed.dirty = true;
+        let mut gone = held(href, None);
+        gone.deleted = true;
         for cut in [false, true] {
             let body = page(&format!("{}{others}", member(listed, "1")), "T1", cut);
-            assert_eq!(
-                state().plan(&[local], &ms(&body).unwrap(), &lim()),
-                twin,
-                "{} {listed} {cut}",
-                local.href
-            );
+            let reply = ms(&body).unwrap();
+            for local in [gone, changed] {
+                assert_eq!(
+                    state().plan(&[local], &reply, &lim()),
+                    twin,
+                    "{href} {listed} {cut} {local:?}"
+                );
+            }
+            // Clean: gone, or waiting, and the twin fetched at its spelling.
+            let p = state().plan(&[held(href, None)], &reply, &lim()).unwrap();
+            let mut fetch = [(normal, listed), ("/dav/c/k.ics", "/dav/c/k.ics")];
+            fetch.sort();
+            let mut want: Vec<(Step, &str)> =
+                fetch.iter().map(|(h, sp)| (fetched(h), *sp)).collect();
+            if !cut {
+                let gone = Step::DeleteLocal { href: href.into() };
+                want.insert(0, (gone, href));
+            }
+            let got: Vec<(Step, &str)> = p.steps().iter().cloned().zip(spellings(&p)).collect();
+            assert_eq!(got, want, "{href} {listed} {cut}");
         }
     }
     // A member simply gone is still gone, and one the device matched
@@ -316,4 +352,148 @@ fn a_full_listing_of_another_spelling_of_a_local_member_is_refused() {
             }
         ]
     );
+}
+
+/// The twin is looked for among what the listing has that the device does
+/// not: a member the device holds under the listed spelling is matched
+/// first, and one beside it under another spelling is simply gone, whatever
+/// was done to it here.
+#[test]
+fn a_twin_is_looked_for_after_the_matched_members() {
+    let body = page(&member("/dav/c/a%2Bb.ics", "1"), "T1", false);
+    let reply = ms(&body).unwrap();
+    let href = "/dav/c/a+b.ics";
+    let (mut deleted, mut changed) = (held(href, None), held(href, None));
+    deleted.deleted = true;
+    changed.dirty = true;
+    let conflict = Step::Conflict {
+        href: href.into(),
+        server: Server::Gone,
+        local_deleted: false,
+    };
+    let gone = Step::DeleteLocal { href: href.into() };
+    for (local, step) in [
+        (held(href, None), gone.clone()),
+        (deleted, gone),
+        (changed, conflict),
+    ] {
+        let both = [local, held("/dav/c/a%2Bb.ics", None)];
+        let p = state().plan(&both, &reply, &lim()).unwrap();
+        assert_eq!(p.steps(), [step], "{local:?}");
+    }
+}
+
+/// A reply that lists a member twice is read by its last word, spelling and
+/// all: spelled first and plain last, the multiget goes to the plain href.
+/// The state keeps the last tag under the href, and no spelling.
+#[test]
+fn apply_takes_the_last_spelling_of_a_member_listed_twice() {
+    let href = "/dav/c/uid@h.ics";
+    for (first, last, spelled) in [
+        ("/dav/c/uid%40h.ics", href, None),
+        (href, "/dav/c/uid%40h.ics", Some("/dav/c/uid%40h.ics")),
+    ] {
+        let both = format!("{}{}", member(first, "1"), member(last, "2"));
+        let mut st = state();
+        let ch = st
+            .apply(&ms(&page(&both, "T1", false)).unwrap(), &lim())
+            .unwrap();
+        assert_eq!(ch.changed, [href]);
+        let want: Vec<(String, String)> = spelled
+            .map(|s| (href.into(), s.into()))
+            .into_iter()
+            .collect();
+        assert_eq!(ch.spelled, want, "{first} then {last}");
+        let items: Vec<(&str, &str)> = st
+            .items()
+            .iter()
+            .map(|(h, e)| (h.as_str(), e.as_str()))
+            .collect();
+        assert_eq!(items, [(href, "\"2\"")]);
+    }
+}
+
+/// The wedge the review found: a device's first sync comes in pages, and it
+/// holds `a+b.ics`, made offline. Page 1 PUTs it, and the server (Radicale)
+/// lists it as `a%2Bb.ics` from then on. Page 2 fetches that while `a+b.ics`
+/// waits, and the last page has `a+b.ics` gone: the device ends with the
+/// server's members under the server's names, and the next delta is quiet.
+#[test]
+fn a_member_uploaded_on_a_first_page_and_listed_respelled_heals() {
+    // The server once the upload is in, by href.
+    let server: BTreeMap<&str, &str> = [
+        ("/dav/c/a%2Bb.ics", "\"5\""),
+        ("/dav/c/k1.ics", "\"1\""),
+        ("/dav/c/k2.ics", "\"1\""),
+        ("/dav/c/k3.ics", "\"1\""),
+        ("/dav/c/k4.ics", "\"1\""),
+    ]
+    .into();
+    // The device: href to the tag held, `None` for never uploaded.
+    let mut device: BTreeMap<String, Option<String>> = BTreeMap::new();
+    device.insert("/dav/c/a+b.ics".into(), None);
+    let mut st = state();
+    let mut sync = |body: String| {
+        let local: Vec<Local<'_>> = device
+            .iter()
+            .map(|(href, etag)| Local {
+                href,
+                spelled: None,
+                etag: etag.as_deref(),
+                dirty: etag.is_none(),
+                deleted: false,
+            })
+            .collect();
+        let mut p = st.plan(&local, &ms(&body).unwrap(), &lim()).unwrap();
+        let steps = p.steps().to_vec();
+        for (i, step) in steps.iter().enumerate() {
+            match step {
+                // The server keeps it, and answers with its tag.
+                Step::Put { href, .. } => {
+                    assert_eq!(p.spelled(i), Some(href.as_str()));
+                    device.insert(href.clone(), Some("\"5\"".into()));
+                }
+                Step::Fetch { href, .. } => {
+                    device.insert(href.clone(), Some(server[href.as_str()].into()));
+                }
+                Step::DeleteLocal { href } => {
+                    device.remove(href);
+                }
+                other => panic!("{other:?}"),
+            }
+            p.report(i, 200).unwrap();
+        }
+        assert!(st.advance(&p));
+        steps
+    };
+    let k = |i: usize| member(&format!("/dav/c/k{i}.ics"), "1");
+    let put = Step::Put {
+        href: "/dav/c/a+b.ics".into(),
+        if_match: None,
+    };
+    let k12 = format!("{}{}", k(1), k(2));
+    let steps = sync(page(&k12, "L1", true));
+    assert_eq!(
+        steps,
+        [put, fetched("/dav/c/k1.ics"), fetched("/dav/c/k2.ics")]
+    );
+    // Page 2 has k3, and the upload since page 1, under its spelling.
+    let k3 = format!("{}{}", k(3), member("/dav/c/a%2Bb.ics", "5"));
+    let steps = sync(page(&k3, "L2", true));
+    assert_eq!(
+        steps,
+        [fetched("/dav/c/a%2Bb.ics"), fetched("/dav/c/k3.ics")]
+    );
+    let steps = sync(page(&k(4), "D6", false));
+    let gone = Step::DeleteLocal {
+        href: "/dav/c/a+b.ics".into(),
+    };
+    assert_eq!(steps, [gone, fetched("/dav/c/k4.ics")]);
+    assert!(sync(page("", "D6", false)).is_empty());
+    let have: Vec<(&str, Option<&str>)> = device
+        .iter()
+        .map(|(h, e)| (h.as_str(), e.as_deref()))
+        .collect();
+    let want: Vec<(&str, Option<&str>)> = server.iter().map(|(h, e)| (*h, Some(*e))).collect();
+    assert_eq!(have, want);
 }

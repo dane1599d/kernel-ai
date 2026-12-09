@@ -72,6 +72,7 @@ pub use request::{Component, Condition, Depth, Match, Prop, Request};
 pub use sync::{Changes, Local, Plan, Step, SyncState};
 pub use url::{Base, Fault};
 
+use alloc::string::String;
 use core::fmt;
 
 /// What one reply, or one request, may take. The defaults hold a large real
@@ -153,6 +154,13 @@ pub enum Error {
     BadRange,
     /// A name, header value or text that cannot go into a request.
     BadValue(&'static str),
+    /// In a full listing, a member deleted or changed here (`local`) that the
+    /// listing leaves out but lists under another spelling (`listed`: the
+    /// same bytes once every escape is decoded, `a+b.ics` and `a%2Bb.ics`).
+    /// Taken for gone, the change here would be lost and `listed` fetched as
+    /// a new member. A server that decodes paths (Radicale) keeps the two as
+    /// one member: move the device's member to `listed` and plan again.
+    Twin { local: String, listed: String },
     /// A `calendar-data` or `address-data` body kaical refused.
     Data(kaical::Error),
 }
@@ -179,6 +187,9 @@ impl fmt::Display for Error {
             Error::BadToken => f.write_str("a sync-token that cannot be used"),
             Error::BadRange => f.write_str("a time range that is empty or out of range"),
             Error::BadValue(what) => write!(f, "{what} cannot go into a request"),
+            Error::Twin { local, listed } => {
+                write!(f, "{local}, changed or deleted here, is listed as {listed}")
+            }
             Error::Data(e) => write!(f, "calendar or contact data: {e}"),
         }
     }
