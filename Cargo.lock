@@ -2007,6 +2007,13 @@ name = "kaiscsi"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaishot"
+version = "0.1.0-dev"
+dependencies = [
+ "kaimedia",
+]
+
+[[package]]
 name = "kaisniff"
 version = "0.1.0-dev"
 
