@@ -79,7 +79,7 @@ pub fn modes(edid: &[u8]) -> Vec<Mode> {
 }
 
 /// The base block, when it has its header and its checksum holds.
-fn base(edid: &[u8]) -> Option<&[u8]> {
+pub(crate) fn base(edid: &[u8]) -> Option<&[u8]> {
     let block = edid.get(..BLOCK)?;
     let checksum = block.iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
     (block[..8] == HEADER && checksum == 0).then_some(block)
