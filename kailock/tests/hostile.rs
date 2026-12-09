@@ -381,3 +381,106 @@ impl Store for Mem {
         true
     }
 }
+
+/// What `begin` and `cancel` queue are the bytes the store should hold, in the
+/// order of the tries: replayed in order, the store never goes back.
+#[test]
+fn queued_persists_follow_the_tries_in_order() {
+    let mut l = Lock::new(cfg(Kind::Pin), Start::FirstSetup, 0);
+    l.lock(Why::WinL, 0);
+    l.take_effects();
+    let p = l.begin("1234", 0).unwrap();
+    let bytes = p.bytes().to_vec();
+    let fx = l.take_effects();
+    assert_eq!(fx, [Effect::Persist(bytes.clone())]);
+    assert_eq!(decode(&bytes).unwrap().fails, 1);
+    l.cancel(p);
+    let fx = l.take_effects();
+    let last = match fx.last() {
+        Some(Effect::Persist(b)) => decode(b).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(last.fails, 0);
+    // Several tries: the counts queued only ever rise.
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let t = l.begin("1234", 0).unwrap().saved();
+        l.finish(t, false, 0).unwrap();
+        l.lock(Why::WinL, 0);
+        for e in l.take_effects() {
+            if let Effect::Persist(b) = e {
+                seen.push(decode(&b).unwrap().fails);
+            }
+        }
+        // Time passes so the next try is allowed.
+        let _ = l.remaining_wait(0);
+        l = {
+            let blob = encode(Saved {
+                locked: true,
+                fails: l.fails(),
+            });
+            Lock::new(cfg(Kind::Pin), Start::Saved(&blob), 0)
+        };
+        l.take_effects();
+        if l.remaining_wait(0) > 0 {
+            break;
+        }
+    }
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+}
+
+/// A late yes made for one lock is stale in another.
+#[test]
+fn tickets_do_not_cross_between_locks() {
+    let mut a = Lock::new(cfg(Kind::Pin), Start::FirstSetup, 0);
+    let mut b = Lock::new(cfg(Kind::Pin), Start::FirstSetup, 0);
+    a.lock(Why::WinL, 0);
+    b.lock(Why::WinL, 0);
+    let ta = a.begin("1234", 0).unwrap().saved();
+    let _tb = b.begin("1234", 0).unwrap().saved();
+    assert_eq!(b.finish(ta, true, 0), Err(Refused::Stale));
+    assert_eq!(b.state(), State::Unlocking);
+    for _ in 0..100 {
+        let x = Lock::new(cfg(Kind::Pin), Start::FirstSetup, 0);
+        let y = Lock::new(cfg(Kind::Pin), Start::FirstSetup, 0);
+        let (mut x, mut y) = (x, y);
+        x.lock(Why::WinL, 0);
+        y.lock(Why::WinL, 0);
+        let tx = x.begin("1234", 0).unwrap().saved();
+        y.begin("1234", 0).unwrap().saved();
+        assert_eq!(y.finish(tx, true, 0), Err(Refused::Stale));
+    }
+}
+
+#[test]
+fn the_idle_time_can_be_set_and_is_clamped() {
+    let mut l = Lock::new(cfg(Kind::Pin), Start::FirstSetup, 0);
+    l.set_idle_ms(1);
+    l.tick(IDLE_MIN_MS - 1);
+    assert_eq!(l.state(), State::Unlocked);
+    l.tick(IDLE_MIN_MS);
+    assert_eq!(l.state(), State::Locked);
+    let mut l = Lock::new(cfg(Kind::Pin), Start::FirstSetup, 0);
+    l.set_idle_ms(u64::MAX);
+    l.tick(IDLE_MAX_MS - 1);
+    assert_eq!(l.state(), State::Unlocked);
+    l.tick(IDLE_MAX_MS);
+    assert_eq!(l.state(), State::Locked);
+}
+
+/// From a saved count of 3 (no wait yet), the try that makes it 4 and is then
+/// given up by a lock leaves the wait of 4 running from the lock.
+#[test]
+fn locking_recomputes_the_wait_from_the_count() {
+    let blob = encode(Saved {
+        locked: true,
+        fails: 3,
+    });
+    let mut l = Lock::new(cfg(Kind::Pin), Start::Saved(&blob), 10);
+    assert_eq!(l.remaining_wait(10), 0);
+    let _t = l.begin("1234", 10).unwrap().saved();
+    assert_eq!(l.fails(), 4);
+    l.lock(Why::Resume, 100);
+    assert_eq!(l.remaining_wait(100), wait_after(4));
+    assert_eq!(l.remaining_wait(100 + wait_after(4)), 0);
+}

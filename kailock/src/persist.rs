@@ -1,9 +1,9 @@
 //! The byte form of what must survive a restart: whether the screen was
 //! locked and how many tries have failed. 13 bytes: `KLK` and a version, a
-//! flags byte, the count (u32, little endian), and a CRC-32 of the first nine. The checksum is unkeyed: it catches
-//! corruption, not tampering or rollback, since whoever can write the bytes can
-//! write a good checksum or put back an older form. Where they are kept is the
-//! caller's to protect.
+//! flags byte, the count (u32, little endian), and a CRC-32 of the first nine.
+//! The checksum is unkeyed: it catches corruption, not tampering or rollback,
+//! since whoever can write the bytes can write a good checksum or put back an
+//! older form. Where they are kept is the caller's to protect.
 
 use alloc::vec::Vec;
 

@@ -33,6 +33,7 @@ extern crate std;
 mod persist;
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 pub use persist::{LEN as SAVED_LEN, Saved, decode, encode};
 
@@ -99,6 +100,8 @@ pub trait Store {
 #[derive(Clone, Copy, Debug)]
 pub enum Start<'a> {
     /// No secret was ever set: nothing to lock.
+    /// Only for a machine whose secret has just been set, never for
+    /// re-creating a lock whose state was lost: that is [`Start::Missing`].
     FirstSetup,
     /// What the store held. Whatever it says, the screen starts locked.
     Saved(&'a [u8]),
@@ -128,6 +131,9 @@ pub enum Effect {
     /// Clear the clipboard.
     ClearClipboard,
     /// Keep these bytes ([`encode`]d) where [`Lock::new`] will read them.
+    /// Keep these bytes. Every `Persist` goes to the one store, in the order
+    /// the effects come; a host that writes them late or out of order can roll
+    /// the count back.
     Persist(Vec<u8>),
     Locked,
     Unlocked,
@@ -207,6 +213,13 @@ pub fn wait_after(fails: u32) -> u64 {
     (FIRST_WAIT_MS << doublings).min(MAX_WAIT_MS)
 }
 
+/// Where the next lock's tickets start: each instance takes a range of its own,
+/// so a late yes made for one is stale in another.
+static NEXT_RANGE: AtomicU64 = AtomicU64::new(0);
+
+/// Tickets an instance can hand out before its range meets the next.
+const RANGE: u64 = 1 << 32;
+
 pub struct Lock {
     cfg: Config,
     state: State,
@@ -245,7 +258,9 @@ impl Lock {
             wait_from: now_ms,
             wait_ms: if locked { wait_after(fails) } else { 0 },
             last_activity: now_ms,
-            ticket: 0,
+            ticket: NEXT_RANGE
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_mul(RANGE),
             fx: Vec::new(),
         };
         if locked {
@@ -254,6 +269,12 @@ impl Lock {
         }
         lock.persist();
         lock
+    }
+
+    /// The idle time before the screen locks, held between [`IDLE_MIN_MS`] and
+    /// [`IDLE_MAX_MS`].
+    pub fn set_idle_ms(&mut self, idle_ms: u64) {
+        self.cfg.idle_ms = idle_ms.clamp(IDLE_MIN_MS, IDLE_MAX_MS);
     }
 
     pub fn state(&self) -> State {
@@ -342,10 +363,17 @@ impl Lock {
         self.persist();
     }
 
-    /// Starts a try with `secret`. The count goes up here, and the [`Pending`]
-    /// holds the bytes that must be durable before the try is checked: nothing
-    /// can check it until [`Pending::saved`]. A try whose bytes cannot be
-    /// written is given back with [`cancel`](Self::cancel).
+    /// Starts a try with `secret`; callers should use [`attempt`](Self::attempt),
+    /// which keeps the order below. The count goes up here, and the [`Pending`]
+    /// holds the bytes that must be durable before the verifier is called, and
+    /// the same bytes are queued as an [`Effect::Persist`] so that an earlier
+    /// one cannot overwrite them. The order is the caller's promise: write
+    /// [`Pending::bytes`], then [`Pending::saved`], then verify, then
+    /// [`finish`](Self::finish) (which records an answer, and is no check). A
+    /// try whose bytes cannot be written is given back with
+    /// [`cancel`](Self::cancel), and only before the verifier has been called.
+    /// A store that keeps failing keeps the screen locked: keep its slot
+    /// preallocated, so that writing it does not itself need memory.
     pub fn begin(&mut self, secret: &str, now_ms: u64) -> Result<Pending, Refused> {
         match self.state {
             State::Unlocked => return Err(Refused::NotLocked),
@@ -364,18 +392,24 @@ impl Lock {
         // Each try has a ticket of its own: a late answer to an earlier one
         // is stale.
         self.ticket = self.ticket.wrapping_add(1);
+        let bytes = self.saved_form();
+        self.fx.push(Effect::Persist(bytes.clone()));
         Ok(Pending {
-            bytes: self.saved_form(),
+            bytes,
             ticket: self.ticket,
         })
     }
 
-    /// The store would not take `pending`: the try is refused and not counted.
+    /// The store would not take `pending`: the try is refused and not counted,
+    /// and the count before it is queued to be kept. Only before the verifier
+    /// has been called.
     pub fn cancel(&mut self, pending: Pending) {
         if self.state == State::Unlocking && pending.ticket == self.ticket {
             self.state = State::Locked;
             self.fails = self.fails.saturating_sub(1);
             self.ticket = self.ticket.wrapping_add(1);
+            // The count is back where it was, for the store too.
+            self.persist();
         }
     }
 
