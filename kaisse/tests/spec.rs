@@ -272,6 +272,29 @@ fn the_standards_example_streams() {
 }
 
 #[test]
+fn a_joined_content_type_is_read_as_fetch_does() {
+    let ok = |v: &str| check_response(200, Some(v));
+    // A repeated header, joined by the HTTP layer.
+    assert_eq!(ok("text/event-stream, text/event-stream"), Ok(()));
+    assert_eq!(
+        ok("text/event-stream;charset=utf-8,text/event-stream"),
+        Ok(())
+    );
+    // The last entry that is a type decides.
+    assert_eq!(ok("text/html, text/event-stream"), Ok(()));
+    assert_eq!(
+        ok("text/event-stream, text/html"),
+        Err(Refusal::ContentType)
+    );
+    assert_eq!(ok("text/event-stream, garbage"), Ok(()));
+    assert_eq!(ok("text/event-stream, */*"), Ok(()));
+    assert_eq!(ok("text/event-stream,"), Ok(()));
+    assert_eq!(ok(",text/event-stream"), Ok(()));
+    assert_eq!(ok("garbage, more garbage"), Err(Refusal::ContentType));
+    assert_eq!(ok(","), Err(Refusal::ContentType));
+}
+
+#[test]
 fn a_reply_is_checked_as_the_standard_says() {
     let ok = Some("text/event-stream");
     assert_eq!(check_response(200, ok), Ok(()));

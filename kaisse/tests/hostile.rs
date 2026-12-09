@@ -52,7 +52,7 @@ fn the_error_sticks_until_a_reset() {
 
 #[test]
 fn the_data_of_an_event_is_capped_with_its_joining_lfs() {
-    // 20 bytes: "123456789\n" twice (the last LF is counted while building).
+    // 19 bytes dispatched: "123456789\n123456789"; the cap is 20.
     let mut p = Parser::new(small());
     let ok = b"data: 123456789\ndata: 123456789\n\n";
     assert_eq!(
@@ -60,8 +60,29 @@ fn the_data_of_an_event_is_capped_with_its_joining_lfs() {
         [ev("message", "123456789\n123456789", "")]
     );
     let mut p = Parser::new(small());
-    let bad = b"data: 123456789\ndata: 1234567890\n\n";
+    let bad = b"data: 1234567890\ndata: 1234567890\n\n";
     assert_eq!(run(&mut p, bad, 5), (vec![], Some(Error::DataTooLong)));
+    // Exactly the cap is read, one more is not.
+    let mut p = Parser::new(small());
+    let at = [
+        b"data: ".as_slice(),
+        &[b'x'; 10],
+        b"\ndata: ",
+        &[b'y'; 9],
+        b"\n\n",
+    ]
+    .concat();
+    assert_eq!(run(&mut p, &at, 4).0[0].1.len(), 20);
+    let mut p = Parser::new(small());
+    let over = [
+        b"data: ".as_slice(),
+        &[b'x'; 10],
+        b"\ndata: ",
+        &[b'y'; 10],
+        b"\n\n",
+    ]
+    .concat();
+    assert_eq!(run(&mut p, &over, 4).1, Some(Error::DataTooLong));
     // Many tiny lines add up too.
     let mut p = Parser::new(small());
     let many = b"data\n".repeat(100);
@@ -73,7 +94,7 @@ fn the_data_of_an_event_is_capped_with_its_joining_lfs() {
 }
 
 #[test]
-fn memory_stays_within_the_caps() {
+fn a_flood_of_long_data_lines_ends_at_the_data_cap() {
     let l = Limits {
         max_line: 1000,
         max_data: 5000,
@@ -117,6 +138,27 @@ fn retry_with_signs_spaces_or_30_digits() {
 }
 
 #[test]
+fn an_id_over_its_cap_is_an_error() {
+    let l = Limits {
+        max_id: 8,
+        ..Limits::default()
+    };
+    let mut p = Parser::new(l);
+    assert_eq!(run(&mut p, b"id: 12345678\ndata: x\n\n", 3).0.len(), 1);
+    let mut p = Parser::new(l);
+    assert_eq!(
+        run(&mut p, b"id: 123456789\ndata: x\n\n", 3),
+        (vec![], Some(Error::IdTooLong))
+    );
+    // The cap is on the decoded bytes: three bad bytes are nine.
+    let mut p = Parser::new(l);
+    assert_eq!(
+        run(&mut p, b"id: \xFF\xFF\xFF\n", 99).1,
+        Some(Error::IdTooLong)
+    );
+}
+
+#[test]
 fn a_nul_in_an_id_is_refused_wherever_it_is() {
     for id in [&b"\0"[..], b"\0a", b"a\0", b"a\0b", b"\0\0\0"] {
         let mut s = b"id: keep\nid: ".to_vec();
@@ -127,7 +169,13 @@ fn a_nul_in_an_id_is_refused_wherever_it_is() {
 }
 
 #[test]
-fn bad_utf8_everywhere_never_fails_and_never_makes_a_line_end() {
+fn bad_utf8_in_values_and_names_never_fails_and_never_makes_a_line_end() {
+    // A bad name is an unknown field; the line after it is read as usual.
+    assert_eq!(parse(b"\xFFdata: x\n\xC0:\n\n"), []);
+    assert_eq!(
+        parse(b"\xFFdata: x\n\xC0:\ndata: y\n\n"),
+        [ev("message", "y", "")]
+    );
     // Every byte value in a value and in a name; the line ends only at CR/LF.
     let mut s = b"data: ".to_vec();
     s.extend((0..=255u8).filter(|b| *b != b'\r' && *b != b'\n'));
@@ -171,7 +219,11 @@ fn a_million_empty_events() {
         }
     }
     assert_eq!(n, 1_000_000);
-    // And with CR only, and CRLF, and an id on each.
+    // CR only.
+    let mut p = Parser::new(Limits::default());
+    let cr = b"data\r\r".repeat(1_000_000);
+    assert_eq!(run(&mut p, &cr, 65536).0.len(), 1_000_000);
+    // CRLF, with an id on each.
     let mut p = Parser::new(Limits::default());
     let crlf = b"id: 1\r\ndata\r\n\r\n".repeat(100_000);
     assert_eq!(run(&mut p, &crlf, 65536).0.len(), 100_000);
@@ -179,7 +231,7 @@ fn a_million_empty_events() {
 
 #[test]
 fn a_cr_at_the_end_of_a_chunk_in_every_place() {
-    // Each cut of "data:a\r\ndata:b\r\r\n\n" gives the same events.
+    // Each cut of this stream gives the same events.
     let s = b"data:a\r\ndata:b\r\r\ndata:c\n\r\n\r";
     let want = parse(s);
     assert_eq!(want, [ev("message", "a\nb", ""), ev("message", "c", "")]);
@@ -189,9 +241,14 @@ fn a_cr_at_the_end_of_a_chunk_in_every_place() {
     }
     // A CR alone as a chunk, then an LF alone: one line end, not two.
     let mut p = Parser::new(Limits::default());
-    for piece in [&b"data:a"[..], b"\r", b"\n", b"\r", b"\n"] {
-        assert_eq!(p.feed(piece).map(|r| r.0), Ok(piece.len()));
-    }
+    assert_eq!(p.feed(b"data:a").unwrap(), (6, None));
+    assert_eq!(p.feed(b"\r").unwrap(), (1, None));
+    // The LF is the second half of that line end: no blank line, no event.
+    assert_eq!(p.feed(b"\n").unwrap(), (1, None));
+    // This CR is the blank line.
+    let (n, e) = p.feed(b"\r").unwrap();
+    assert_eq!((n, e.map(|e| e.data)), (1, Some("a")));
+    assert_eq!(p.feed(b"\n").unwrap(), (1, None));
     assert_eq!(p.comments(), 0);
 }
 

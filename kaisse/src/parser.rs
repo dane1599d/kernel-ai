@@ -28,6 +28,8 @@ pub struct Parser {
     /// The id buffer: carries from event to event and from stream to stream.
     id: String,
     last_id: String,
+    /// The id buffer was set since it was last copied to `last_id`.
+    id_dirty: bool,
     retry: u64,
     comments: u64,
     bom: u8,
@@ -46,6 +48,7 @@ impl Parser {
             event: String::new(),
             id: String::new(),
             last_id: String::new(),
+            id_dirty: false,
             comments: 0,
             bom: 0,
             skip_lf: false,
@@ -78,6 +81,7 @@ impl Parser {
         self.event.clear();
         self.id.clear();
         self.id.push_str(&self.last_id);
+        self.id_dirty = false;
         self.bom = 0;
         self.skip_lf = false;
         self.emitted = false;
@@ -174,7 +178,9 @@ impl Parser {
         match name {
             b"data" => {
                 let v = String::from_utf8_lossy(value);
-                if self.data.len() + v.len() + 1 > self.limits.max_data {
+                // The LF added here is dropped at dispatch: the cap is on the
+                // data as dispatched.
+                if self.data.len() + v.len() > self.limits.max_data + 1 {
                     return Err(Error::DataTooLong);
                 }
                 self.data.push_str(&v);
@@ -185,8 +191,13 @@ impl Parser {
                 self.event.push_str(&String::from_utf8_lossy(value));
             }
             b"id" if !value.contains(&0) => {
+                let v = String::from_utf8_lossy(value);
+                if v.len() > self.limits.max_id {
+                    return Err(Error::IdTooLong);
+                }
                 self.id.clear();
-                self.id.push_str(&String::from_utf8_lossy(value));
+                self.id.push_str(&v);
+                self.id_dirty = true;
             }
             b"retry" if !value.is_empty() && value.iter().all(u8::is_ascii_digit) => {
                 let mut n: u64 = 0;
@@ -201,8 +212,14 @@ impl Parser {
     }
 
     fn dispatch(&mut self) -> bool {
-        self.last_id.clear();
-        self.last_id.push_str(&self.id);
+        // Only a changed id is copied: a blank line costs nothing else.
+        if self.id_dirty {
+            self.id_dirty = false;
+            self.last_id.clear();
+            self.last_id.push_str(&self.id);
+            #[cfg(test)]
+            crate::tests::COPIED.with(|c| c.set(c.get() + self.id.len() as u64));
+        }
         if self.data.is_empty() {
             self.event.clear();
             return false;

@@ -25,12 +25,14 @@
 //!   server's `retry`, at most [`Limits::max_delay_ms`]) and [`Parser::reset`]
 //!   starts the next stream, keeping both. [`check_response`] applies the
 //!   standard's rules to the reply: only a 200 with the essence
-//!   `text/event-stream` opens; 204, any other status (redirects are for the
+//!   `text/event-stream` opens (a comma-joined value, as a repeated header
+//!   gives, is read as Fetch does: the last entry that is a type); 204, any other status (redirects are for the
 //!   HTTP layer to follow) and a wrong or missing type end it for good. A
 //!   stream that closes, or a connection that fails, reconnects.
 //!
-//! Limits: a line is at most [`Limits::max_line`] bytes and the `data` of an
-//! event at most [`Limits::max_data`]; past either, [`Error`] and the parser
+//! Limits: a line is at most [`Limits::max_line`] bytes, the `data` of an
+//! event at most [`Limits::max_data`] and an `id` at most [`Limits::max_id`];
+//! past any, [`Error`] and the parser
 //! stays failed until [`Parser::reset`]. Work is linear in the input.
 //!
 //! Not here: sockets, TLS, redirects, the backoff and floor on the wait (the
@@ -40,9 +42,13 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 mod parser;
 mod reconnect;
+#[cfg(test)]
+mod tests;
 
 pub use parser::{Event, Parser};
 pub use reconnect::{Refusal, check_response};
@@ -52,8 +58,11 @@ pub use reconnect::{Refusal, check_response};
 pub struct Limits {
     /// Bytes in one line, without its terminator.
     pub max_line: usize,
-    /// Bytes of `data` in one event, joining LFs included.
+    /// Bytes of `data` in one event as dispatched (joining LFs included, the
+    /// last one dropped).
     pub max_data: usize,
+    /// Bytes of an `id` (decoded). It is sent back on every reconnect.
+    pub max_id: usize,
     /// The wait before reconnecting is never more than this (ms); also what
     /// a huge `retry` becomes.
     pub max_delay_ms: u64,
@@ -66,6 +75,7 @@ impl Default for Limits {
         Limits {
             max_line: 1 << 20,
             max_data: 4 << 20,
+            max_id: 4096,
             max_delay_ms: 60_000,
             default_delay_ms: 3_000,
         }
@@ -79,4 +89,6 @@ pub enum Error {
     LineTooLong,
     /// The `data` of one event passed [`Limits::max_data`].
     DataTooLong,
+    /// An `id` passed [`Limits::max_id`].
+    IdTooLong,
 }
