@@ -2099,6 +2099,10 @@ name = "kaisse"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaistorage"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaitar"
 version = "0.1.0-dev"
 dependencies = [
