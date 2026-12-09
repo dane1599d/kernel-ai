@@ -158,6 +158,10 @@ name = "amdvi"
 version = "0.1.0-dev"
 
 [[package]]
+name = "amlscan"
+version = "0.1.0-dev"
+
+[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
