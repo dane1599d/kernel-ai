@@ -1870,6 +1870,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaicsp"
+version = "0.1.0-dev"
+dependencies = [
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "kaidav"
 version = "0.1.0-dev"
 dependencies = [
