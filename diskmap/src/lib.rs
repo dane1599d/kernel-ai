@@ -6,13 +6,19 @@
 //! (signature, sizes, CRC-32s, LBAs inside the disk, partitions inside the usable
 //! range and not overlapping) before any of it is used, and a bad primary header
 //! falls back to the backup at the disk's last sector.
+//!
+//! An [`Editor`] (`edit.rs`) changes a table read here in memory and writes it
+//! back through the same writer.
 
 #![no_std]
 
 extern crate alloc;
 
+mod edit;
 #[cfg(test)]
 mod tests;
+
+pub use edit::{Add, EditError, Editor, Extent, Place};
 
 use alloc::string::String;
 use alloc::vec;
