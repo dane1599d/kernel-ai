@@ -655,8 +655,8 @@ fn a_tile_continues_across_screens_from_the_desks_origin() {
 
 #[test]
 fn a_span_over_2_pow_21_logical_px_matches_the_continuous_map() {
-    // The rational window's numerators pass 64 bits here (2 * dn * a is about
-    // 2^70): a 16384 x 16 picture over two 2^19 logical px screens, one at each
+    // The rational window's numerators pass 64 bits here (the taps' `(at - lo)
+    // << 16` is about 2^72): a 16384 x 16 picture over two 2^19 logical px screens, one at each
     // corner of a desk 2^21 square, each 4369 px (scale 1/120) a side. The
     // picture covers the desk by its height, so 16 of its 16384 columns show,
     // which ramp in red 15 a column.
@@ -703,4 +703,130 @@ fn a_span_over_2_pow_21_logical_px_matches_the_continuous_map() {
     // The two screens show different parts of the ramp (A the left of the 16
     // columns, B the right).
     assert!(px(&t[0].rgba, 4369, 100, 100)[0] < px(&t[1].rgba, 4369, 100, 100)[0]);
+}
+
+#[test]
+fn center_crops_at_the_scale_to_the_reference_window() {
+    // 6 x 4 at 1.5 on a 4 x 2 logical (6 x 3 device) screen: the picture is 9 x 6
+    // device px, the screen shows 6 x 3 of it from (1, 1), which is the source
+    // window [2/3, 14/3] x [2/3, 8/3].
+    let pic = p6x4();
+    let sc = screen(0, 0, 4, 2, 180);
+    let got = wallpaper(
+        &src(6, 4, &pic),
+        None,
+        None,
+        Mode::Center(BG),
+        &[sc],
+        &lim(),
+    )
+    .unwrap();
+    assert_eq!((got[0].width, got[0].height), (6, 3));
+    let want = reference(&pic, 6, 4, [2.0 / 3.0, 2.0 / 3.0, 4.0, 2.0], 6, 3);
+    near(&got[0].rgba, &want, 2, "the cropped window");
+    // Wider than the screen one way only: 6 x 4 at 1.5 is 9 x 6 on a 12 x 4 device
+    // screen: all 9 columns, centred at 1 (3 over 2 rounds down), the middle 4 rows.
+    let sc = Screen {
+        pw: 12,
+        ph: 4,
+        ..screen(0, 0, 8, 3, 180)
+    };
+    let got = wallpaper(
+        &src(6, 4, &pic),
+        None,
+        None,
+        Mode::Center(BG),
+        &[sc],
+        &lim(),
+    )
+    .unwrap();
+    let t = &got[0];
+    assert_eq!(px(&t.rgba, 12, 0, 0), BG);
+    assert_eq!(px(&t.rgba, 12, 11, 3), BG);
+    let inner: Vec<u8> = (0..4)
+        .flat_map(|y| t.rgba[(y * 12 + 1) * 4..(y * 12 + 10) * 4].to_vec())
+        .collect();
+    near(
+        &inner,
+        &reference(&pic, 6, 4, [0.0, 2.0 / 3.0, 6.0, 8.0 / 3.0], 9, 4),
+        2,
+        "9 x 4",
+    );
+}
+
+#[test]
+fn a_tile_across_screens_of_different_scales_starts_at_its_own_rounded_phase() {
+    // The behaviour, pinned: a 3 x 1 picture; A 10 x 1 at 1.0 (period 3) and B
+    // 4 x 1 logical at 1.5 (6 device px, period round(4.5) = 5), touching at
+    // x = 10. B's offset in the pattern is round(10 * 1.5) = 15, which is 0 mod 5,
+    // so B starts a fresh tile: its first column is the tile's first, where an
+    // exact fractional period would have put it 1 in. Continuity holds between
+    // screens of the same scale only.
+    let pic = picture(3, 1, &|x, _| [(x * 100 + 20) as u8, 60, 90]);
+    let a = Screen {
+        pw: 10,
+        ph: 1,
+        ..screen(0, 0, 10, 1, 120)
+    };
+    let b = Screen {
+        pw: 6,
+        ph: 1,
+        ..screen(10, 0, 4, 1, 180)
+    };
+    let t = wallpaper(&src(3, 1, &pic), None, None, Mode::Tile, &[a, b], &lim()).unwrap();
+    // A: period 3.
+    for x in 0..10 {
+        assert_eq!(
+            px(&t[0].rgba, 10, x, 0)[0],
+            (x % 3 * 100 + 20) as u8,
+            "A {x}"
+        );
+    }
+    // B: the picture scaled to 5 x 1 device px, repeated from column 15 % 5 = 0.
+    let one = reference(&pic, 3, 1, [0.0, 0.0, 3.0, 1.0], 5, 1);
+    for x in 0..6usize {
+        let at = (x % 5) * 4;
+        let got = px(&t[1].rgba, 6, x, 0);
+        assert!(
+            (i32::from(got[0]) - i32::from(one[at])).abs() <= 1,
+            "B {x}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn a_tile_across_touching_screens_of_one_fractional_scale_repeats_no_column() {
+    // 3840 x 2160 panels at 1.75 have a logical width of 2194 and a physical
+    // width of 3840 (2194 * 210 / 120 is 3839): the second panel starts at
+    // logical 2194, device round(2194 * 1.75) = 3840, where the first ended.
+    let pic = picture(5, 1, &|x, _| [(x * 50 + 10) as u8, 80, 80]);
+    let w = 2194;
+    let mk = |x: i32| Screen {
+        x,
+        y: 0,
+        w,
+        h: 1,
+        scale: 210,
+        pw: 3840,
+        ph: 1,
+    };
+    let t = wallpaper(
+        &src(5, 1, &pic),
+        None,
+        None,
+        Mode::Tile,
+        &[mk(0), mk(w)],
+        &lim(),
+    )
+    .unwrap();
+    // The period is round(5 * 1.75) = 9 device px: column 3840 of the desk is the
+    // pattern's 3840 % 9 = 3 and the last of the first panel is 3839 % 9 = 2.
+    let a_last = px(&t[0].rgba, 3840, 3839, 0);
+    let b_first = px(&t[1].rgba, 3840, 0, 0);
+    let b_second = px(&t[1].rgba, 3840, 1, 0);
+    let col = |c: usize| px(&t[0].rgba, 3840, c, 0);
+    assert_eq!(a_last, col(3839 % 9));
+    assert_eq!(b_first, col(3840 % 9));
+    assert_eq!(b_second, col(3841 % 9));
+    assert_ne!(a_last, b_first);
 }

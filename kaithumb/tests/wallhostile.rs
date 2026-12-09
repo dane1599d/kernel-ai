@@ -202,7 +202,8 @@ fn only_a_span_looks_at_overlap_and_a_mirror_is_one_screen_twice() {
             "{a:?} {b:?}"
         );
         assert_eq!(go(Mode::Span, &[b, a], &l).unwrap_err(), Error::Overlap);
-        // Every other mode has no use for a position and does not look.
+        // The modes but Span look at no overlap (Tile uses a position only for its
+        // phase).
         for mode in MODES.iter().filter(|m| **m != Mode::Span) {
             let t = go(*mode, &[a, b], &l).unwrap();
             assert_eq!(t.len(), 2, "{mode:?} {a:?} {b:?}");
@@ -388,5 +389,52 @@ fn a_sweep_of_modes_pictures_and_screens() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_physical_size_of_zero_and_totals_past_a_u64_are_refused() {
+    let l = Limits::default();
+    for mode in MODES {
+        let ok = s(0, 0, 8, 8, 120);
+        assert_eq!(
+            go(mode, &[Screen { pw: 0, ..ok }], &l).unwrap_err(),
+            Error::Screen,
+            "{mode:?} pw 0"
+        );
+        assert_eq!(
+            go(mode, &[Screen { ph: 0, ..ok }], &l).unwrap_err(),
+            Error::Screen,
+            "{mode:?} ph 0"
+        );
+        assert_eq!(
+            go(mode, &[ok, Screen { pw: 0, ph: 0, ..ok }], &l).unwrap_err(),
+            Error::Screen
+        );
+        // Raised ceilings and two screens of u32::MAX a side: the total is past a
+        // u64 and is refused, not wrapped, before anything is made.
+        let wild = Limits {
+            max_side: u32::MAX,
+            max_wallpaper: u64::MAX,
+            ..l
+        };
+        let huge = Screen {
+            pw: u32::MAX,
+            ph: u32::MAX,
+            ..ok
+        };
+        assert_eq!(
+            go(mode, &[huge, Screen { x: 8, ..huge }], &wild).unwrap_err(),
+            Error::TooBig(Ceiling::Output),
+            "{mode:?}"
+        );
+        // One of them alone fits a u64 and not a usize allocation: refused too,
+        // never a panic on `* 4`.
+        let r = go(mode, &[huge], &wild);
+        assert_eq!(
+            r.unwrap_err(),
+            Error::TooBig(Ceiling::Output),
+            "{mode:?} alone"
+        );
     }
 }

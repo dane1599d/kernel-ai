@@ -81,7 +81,7 @@ fn a_big_picture_holds_its_thumbnail_and_a_few_rows_at_most() {
 /// Two 4K screens side by side: the outputs are 33,177,600 bytes each
 /// (66,355,200 together), and while they are made a mode holds, beyond the
 /// outputs, no more than a pair of box rows and the taps for one screen (about
-/// 93 bytes a column and a row at 8K: 0.2 MB at 4K); `Tile` renders its first
+/// 93 bytes a column and a row: 0.56 MB at 4K); `Tile` renders its first
 /// period into the output and copies it there, so it holds no more. The
 /// counters are per thread.
 #[test]

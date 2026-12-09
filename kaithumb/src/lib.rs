@@ -68,7 +68,7 @@ impl Default for Limits {
             max_pixels: 1 << 27,
             max_output: 1 << 24,
             max_screens: 8,
-            // Two 8K screens, or four 4K and a half.
+            // Two 8K screens, or eight 4K.
             max_wallpaper: 1 << 26,
         }
     }
@@ -91,8 +91,9 @@ pub enum Error {
     Buffer,
     /// A side of the box is 0.
     Box,
-    /// A screen whose size is not positive, whose position or size is past
-    /// 2^20 logical px, or whose scale is 0 or past 10.0.
+    /// A screen whose logical size is not positive, whose position or size is
+    /// past 2^20 logical px, whose scale is 0 or past 10.0, or whose physical
+    /// size is 0 on a side.
     Screen,
     /// No screens, or more than [`Limits::max_screens`].
     Screens,
@@ -108,7 +109,9 @@ impl fmt::Display for Error {
             Error::Dimensions => f.write_str("a side of the picture is 0"),
             Error::Buffer => f.write_str("the buffer is not width * height * 4 bytes"),
             Error::Box => f.write_str("a side of the box is 0"),
-            Error::Screen => f.write_str("a screen's size, place or scale is not valid"),
+            Error::Screen => {
+                f.write_str("a screen's size, place, scale or physical size is not valid")
+            }
             Error::Screens => f.write_str("no screens, or too many"),
             Error::Overlap => f.write_str("two screens overlap"),
             Error::TooBig(c) => write!(f, "past the {c:?} ceiling"),

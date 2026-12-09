@@ -27,12 +27,20 @@
 //! would want a density hint; there is none yet.) `Tile` repeats with a period
 //! of that size, and its phase is the desk's, not the screen's: the pattern
 //! starts at the desk's top-left (the smallest `x` and `y` of the screens, which
-//! may be negative) and is continuous across screens that touch.
+//! may be negative), each screen's offset in it rounded to a device px, so it is
+//! continuous between touching screens of the **same scale** (to the pixel: a
+//! screen's physical size is often a pixel more than its rectangle says, and the
+//! rounding of the offset takes that up). Between screens of different scales it
+//! is not: the period is a whole number of device px (`round(size * scale / 120)`),
+//! its rounding error is different on each side, and the next screen starts at
+//! the phase its own offset gives, which need not be where its neighbour's
+//! pattern ends.
 //!
-//! Only `Span` uses positions, so only `Span` checks them: its screens must not
-//! overlap (identical rectangles, a mirrored pair, are one screen shown twice and
-//! are fine). The other modes treat each screen on its own, and a mirrored
-//! layout gets its wallpaper in every mode. In `Span` the mapping is linear in
+//! Only `Span` and `Tile` use positions: `Tile` for its phase, `Span` for its
+//! mapping, and only `Span` checks them: its screens must not overlap
+//! (identical rectangles, a mirrored pair, are one screen shown twice and are
+//! fine). `Fill`, `Fit`, `Stretch` and `Center` treat each screen on its own,
+//! and a mirrored layout gets its wallpaper in every mode. In `Span` the mapping is linear in
 //! logical px, so the picture is continuous across screens of different sizes and
 //! scales: a screen's edge samples the picture where its neighbour's begins (the
 //! picture is sampled at fractions of a pixel, never rounded to a source pixel,
@@ -159,7 +167,8 @@ fn cover(ow: u32, oh: u32, tw: u64, th: u64) -> (Axis, Axis) {
 /// `n` bytes of RGBA, all `colour`.
 fn solid(px: usize, colour: [u8; 4]) -> Result<Vec<u8>, Error> {
     let mut v = Vec::new();
-    v.try_reserve_exact(px * 4)
+    // Raised limits cannot make this wrap: it is a refusal.
+    v.try_reserve_exact(px.checked_mul(4).ok_or(Error::TooBig(Ceiling::Output))?)
         .map_err(|_| Error::TooBig(Ceiling::Output))?;
     for _ in 0..px {
         v.extend_from_slice(&colour);
@@ -252,7 +261,7 @@ pub fn wallpaper(
                         )
                     }
                 };
-                let mut buf = blank(w * h)?;
+                let mut buf = blank(w.checked_mul(h).ok_or(Error::TooBig(Ceiling::Output))?)?;
                 run(win, (pw, ph), &mut |y, row| {
                     buf[y * w * 4..(y + 1) * w * 4].copy_from_slice(row);
                 });
@@ -260,7 +269,10 @@ pub fn wallpaper(
             }
             Mode::Fit(colour) => {
                 let (fw, fh) = contain(ow, oh, pw, ph);
-                let mut buf = solid(w * h, colour)?;
+                let mut buf = solid(
+                    w.checked_mul(h).ok_or(Error::TooBig(Ceiling::Output))?,
+                    colour,
+                )?;
                 let (x0, y0) = ((w - fw as usize) / 2, (h - fh as usize) / 2);
                 run(
                     (Axis::whole(ow), Axis::whole(oh)),
@@ -281,7 +293,10 @@ pub fn wallpaper(
                     part(ow, sw, (sw - cw) / 2, cw),
                     part(oh, sh, (sh - ch) / 2, ch),
                 );
-                let mut buf = solid(w * h, colour)?;
+                let mut buf = solid(
+                    w.checked_mul(h).ok_or(Error::TooBig(Ceiling::Output))?,
+                    colour,
+                )?;
                 let (x0, y0) = ((w - cw as usize) / 2, (h - ch as usize) / 2);
                 run(win, (cw as u32, ch as u32), &mut |y, row| {
                     let at = ((y0 + y) * w + x0) * 4;
@@ -294,11 +309,13 @@ pub fn wallpaper(
                 // Where this screen's top left is in the pattern: its offset from
                 // the desk's, in device px, from the tile's origin.
                 let off = |at: i64, from: i64, period: u64| {
-                    let d = ((at - from) * i64::from(s.scale) / 120) as u64;
+                    // Rounded, so a screen whose neighbour's buffer is a pixel more
+                    // than its logical rectangle says starts where that one ends.
+                    let d = (((at - from) * i64::from(s.scale) + 60) / 120) as u64;
                     d % period
                 };
                 let (px0, py0) = (off(i64::from(s.x), ux, sw), off(i64::from(s.y), uy, sh));
-                let mut buf = blank(w * h)?;
+                let mut buf = blank(w.checked_mul(h).ok_or(Error::TooBig(Ceiling::Output))?)?;
                 // The first period of the screen (or all of it, if smaller) is
                 // rendered into the output, in at most two runs a side where
                 // the pattern wraps; the rest is copied within the output.
