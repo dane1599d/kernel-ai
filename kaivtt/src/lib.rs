@@ -44,6 +44,9 @@
 //! read by position, cue text in one pass, and at most `max_nodes` nodes are
 //! kept, each about 100 to 400 bytes.
 //!
+//! `parse_srt` and `Track::parse_srt` read SubRip (`.srt`) into the same
+//! `Track` (see `srt.rs`).
+//!
 //! no_std with alloc; no dependencies.
 
 #![no_std]
@@ -52,10 +55,12 @@ extern crate alloc;
 
 mod parse;
 mod settings;
+mod srt;
 mod text;
 mod time;
 
 pub use settings::{Align, Line, LineAlign, Percent, Position, PositionAlign, Settings, Vertical};
+pub use srt::parse_srt;
 pub use text::{Kind, Node};
 
 use alloc::string::String;
