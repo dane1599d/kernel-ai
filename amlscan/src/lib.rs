@@ -14,10 +14,16 @@
 //! a device's own.
 //!
 //! A definition under a condition may not be the firmware's. An If whose
-//! predicate is an integer constant, or a root Name the walk saw holding one,
-//! is evaluated with its Else, and a branch that fails is skipped; any other
-//! condition, a second definition, or a branch the walk could not follow
-//! makes the answer [`How::Conditional`].
+//! predicate is an integer constant is evaluated with its Else (as 32 bits
+//! in a table of revision below 2, as ACPICA reads it), and a branch that
+//! fails is skipped; any other condition, a second definition, or a branch
+//! the walk could not follow makes the answer [`How::Conditional`]. So does
+//! a name the root defines twice, or past [`ROOT_NAMES`] of them: the table
+//! skips a repeated object with all it holds, and the walk does not. A
+//! Device, Processor, PowerResource or ThermalZone outside the root may
+//! repeat one the walk kept no name of (Scope (\_SB) reopens what an
+//! earlier Scope (\_SB) held), so what it holds is taken as under a
+//! condition.
 //!
 //! If the walk meets an opcode it does not know at that level before it has
 //! found a definition, or finds nothing after stepping over a condition whose
@@ -45,8 +51,9 @@ mod scan;
 pub const HEADER: usize = 36;
 /// How deep Scope and its kin nest before the walk gives up.
 pub const MAX_DEPTH: usize = 64;
-/// How many root Names the walk keeps for predicates that name them.
-const KNOWN: usize = 32;
+/// How many names the root defines that the walk keeps, to tell one
+/// defined twice; past them, it cannot.
+pub const ROOT_NAMES: usize = 64;
 
 pub const S5: [u8; 4] = *b"_S5_";
 pub const S3: [u8; 4] = *b"_S3_";
@@ -79,16 +86,22 @@ pub enum Refused {
 /// How the definition was found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
-    /// By the walk of the namespace level, and the firmware's: it is the
-    /// only definition, no branch was stepped over unseen, and it is under no
-    /// If, Else or While but an If (or the Else after one) whose predicate
-    /// the walk evaluated and found to hold. The walk may have stopped after
-    /// it.
+    /// By the walk of the namespace level, and the firmware's as the table
+    /// loads: it is the only definition, no branch was stepped over unseen,
+    /// the root defined no name twice and at most [`ROOT_NAMES`], and it is
+    /// in no Device or its kin outside the root, and under no If, Else or
+    /// While but an If whose integer constant holds, or the Else after one
+    /// whose constant fails. The walk may have stopped after it. The walk
+    /// runs no AML, so this does not cover AML that stores to the name
+    /// later (a method that a Buffer's size or an OperationRegion's offset
+    /// calls, say).
     Walk,
     /// By the walk, but the firmware may give other values or none: the
     /// first definition is under a condition the walk did not evaluate (a
-    /// While is never taken to hold), the name is defined more than once, or
-    /// the walk stepped over a branch it could not follow.
+    /// While is never taken to hold) or in a Device or its kin outside the
+    /// root, the name is defined more than once, or the walk stepped over a
+    /// branch it could not follow or met a name the root defines twice, or
+    /// past [`ROOT_NAMES`] of them.
     Conditional,
     /// By the fallback scan for NameOp and the name: the walk could not
     /// follow the table, so the values are not checked.
@@ -108,10 +121,13 @@ pub struct Found {
     /// The first definition: its offset in the table and its values, or why
     /// it gave none.
     pub first: Option<(usize, Result<Sleep, Refused>)>,
-    /// Definitions of the name seen, but for those in a branch the walk
-    /// found to fail. An If and its Else may each hold one, so more than one
-    /// is not by itself the firmware's mistake, but which the firmware takes
-    /// is not known here: the first is kept, as [`How::Conditional`].
+    /// Definitions of the name seen. The walk leaves out those in a branch
+    /// it found to fail, but when it stopped, the count is the scan's if
+    /// that is more, and the scan counts every one, in any branch: then the
+    /// count may be more than the firmware's. An If and its Else may each
+    /// hold one, so more than one is not by itself the firmware's mistake,
+    /// but which the firmware takes is not known here: the first is kept,
+    /// as [`How::Conditional`].
     pub definitions: u32,
     pub how: How,
 }
@@ -130,7 +146,8 @@ pub fn find(table: &[u8], name: [u8; 4]) -> Result<Found, Error> {
         });
     }
     let aml = &table[..claimed as usize];
-    let mut walk = Walk::new(aml, name);
+    // A table of revision below 2 has 32-bit integers.
+    let mut walk = Walk::new(aml, name, table[8] >= 2);
     let walked = walk.terms(HEADER, aml.len(), 0, 0).is_ok();
     let Some(first) = walk.first else {
         // Nothing found: the walk answers unless it stopped, or could not
@@ -185,40 +202,38 @@ struct Stop;
 struct Walk<'a> {
     aml: &'a [u8],
     name: [u8; 4],
+    /// Integers are 64 bits: the table's revision is 2 or more.
+    wide: bool,
     first: Option<(usize, Result<Sleep, Refused>)>,
     definitions: u32,
-    /// A condition the walk could not follow was stepped over whole.
+    /// A condition the walk could not follow was stepped over whole, or the
+    /// root defined a name twice (the table skips the second and all it
+    /// holds) or past [`ROOT_NAMES`] of them.
     unseen: bool,
     /// The terms being walked are under a condition the walk did not
-    /// evaluate, or a While.
+    /// evaluate, a While, or in a Device or its kin the walk cannot tell is
+    /// the first of its name.
     under: bool,
     /// The first definition was.
     first_under: bool,
-    /// The root's Names the walk saw, in order, and the integer constant
-    /// each holds: None for other data, or for one under a condition the
-    /// walk did not evaluate. `known` of them.
-    names: [([u8; 4], Option<u64>); KNOWN],
-    known: usize,
-    /// AML the walk did not evaluate may have run as the table loaded (a
-    /// predicate or an OperationRegion operand that may call a method, or a
-    /// branch it could not follow), so a Name may no longer hold what it
-    /// did, and none is evaluated.
-    ran: bool,
+    /// The names the root defines, as the walk saw them: `rooted` of them.
+    roots: [[u8; 4]; ROOT_NAMES],
+    rooted: usize,
 }
 
 impl<'a> Walk<'a> {
-    fn new(aml: &'a [u8], name: [u8; 4]) -> Self {
+    fn new(aml: &'a [u8], name: [u8; 4], wide: bool) -> Self {
         Walk {
             aml,
             name,
+            wide,
             first: None,
             definitions: 0,
             unseen: false,
             under: false,
             first_under: false,
-            names: [([0; 4], None); KNOWN],
-            known: 0,
-            ran: false,
+            roots: [[0; 4]; ROOT_NAMES],
+            rooted: 0,
         }
     }
 
@@ -234,50 +249,84 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Keeps a Name of the root, and the constant its data at `data` holds,
-    /// for the predicates that name it. Only the first Name of a name counts
-    /// (a second fails as the table loads), and one under a condition the
-    /// walk did not evaluate may not have been made, so holds no known value.
-    fn note(&mut self, path: Path, data: usize, end: usize, scope: usize) {
-        let Some(seg) = path.last else { return };
-        if self.known == KNOWN || path.depth(Some(scope)) != Some(1) {
-            return;
+    /// Notes the object `path` defines from a scope `scope` deep, and
+    /// returns whether the walk can tell it is the first of its name: only
+    /// in the root, whose names it keeps (see [`Walk::root_name`]).
+    fn define(&mut self, path: Path, scope: usize) -> bool {
+        match path.last {
+            Some(seg) if path.depth(Some(scope)) == Some(1) => self.root_name(seg),
+            _ => false,
         }
-        let value = if self.under {
-            None
-        } else {
-            integer(self.aml, data, end).map(|(value, _)| value)
-        };
-        self.names[self.known] = (seg, value);
-        self.known += 1;
     }
 
-    /// The integer at `at`, ending by `end`, and where it ends: a constant,
-    /// or a name of the root whose first Name the walk saw holding one,
-    /// while no AML it did not evaluate has run since. None for anything
-    /// else.
-    fn constant(&self, at: usize, end: usize, scope: usize) -> Option<(u64, usize)> {
-        if let Some(constant) = integer(self.aml, at, end) {
-            return Some(constant);
+    /// Keeps `seg`, a name the root defines. One it defined before, or one
+    /// past [`ROOT_NAMES`], marks the rest unseen and gives false.
+    fn root_name(&mut self, seg: [u8; 4]) -> bool {
+        if self.rooted == ROOT_NAMES || self.roots[..self.rooted].contains(&seg) {
+            self.unseen = true;
+            return false;
         }
-        let (path, next) = name_string(self.aml, at)?;
-        let seg = path.last?;
-        if self.ran || next > end || !path.names_root(seg, Some(scope)) {
-            return None;
+        self.roots[self.rooted] = seg;
+        self.rooted += 1;
+        true
+    }
+
+    /// The NameString at `at` of an object defined in a scope `scope` deep:
+    /// noted, and where it ends.
+    fn named(&mut self, at: usize, scope: usize) -> Result<usize, Stop> {
+        let (path, after) = name_string(self.aml, at).ok_or(Stop)?;
+        self.define(path, scope);
+        Ok(after)
+    }
+
+    /// A Field, IndexField or BankField (`kind`) in the root, whose opcode
+    /// ends at `op`: each unit it lists is a name the root defines. One
+    /// whose list the walk cannot read marks the rest unseen. Returns where
+    /// it ends.
+    fn units(&mut self, kind: u8, op: usize, end: usize) -> Result<usize, Stop> {
+        let (body, close) = pkg_length(self.aml, op + 1, end).map_err(|_| Stop)?;
+        if self.listed(kind, body, close).is_none() {
+            self.unseen = true;
         }
-        let &(_, value) = self.names[..self.known]
-            .iter()
-            .find(|&&(name, _)| name == seg)?;
-        Some((value?, next))
+        Ok(close)
+    }
+
+    /// The units of a field whose contents run from `body` to `close`: the
+    /// region's NameString (an IndexField's index and data, a BankField's
+    /// region and bank, then its value), the flags, then the field list.
+    fn listed(&mut self, kind: u8, body: usize, close: usize) -> Option<()> {
+        let mut at = name_string(self.aml, body)?.1;
+        if kind != 0x81 {
+            at = name_string(self.aml, at)?.1;
+        }
+        if kind == 0x87 {
+            at = skip_data(self.aml, at, close).ok()?;
+        }
+        // FieldFlags.
+        at += 1;
+        while at < close {
+            let (name, next) = field_element(self.aml, at, close)?;
+            if let Some(seg) = name {
+                self.root_name(seg);
+            }
+            at = next;
+        }
+        (at == close).then_some(())
     }
 
     /// Whether the predicate from `at` to `terms` holds, when the walk can
-    /// tell: when it is an integer constant, or names a root Name holding
-    /// one (see [`Walk::constant`]). The walk evaluates nothing else, and
-    /// does not look inside a Buffer's size or a BankField's value, TermArgs
-    /// that also run as the table loads.
-    fn truth(&self, at: usize, terms: usize, scope: usize) -> Option<bool> {
-        self.constant(at, terms, scope).map(|(value, _)| value != 0)
+    /// tell: when it is an integer constant, read as 32 bits in a table of
+    /// revision below 2. The walk evaluates nothing else: a name may not be
+    /// the Name it looks like (a Method, a field unit or an Alias may have
+    /// been first, or another table's), and AML may store to it as the
+    /// table loads (a method that a Buffer's size calls, say).
+    fn truth(&self, at: usize, terms: usize) -> Option<bool> {
+        let mask = if self.wide {
+            u64::MAX
+        } else {
+            u64::from(u32::MAX)
+        };
+        integer(self.aml, at, terms).map(|(value, _)| value & mask != 0)
     }
 
     /// A term list from `at` to `end`, in a scope `scope` deep.
@@ -302,7 +351,7 @@ impl<'a> Walk<'a> {
                         let values = values(self.aml, after, end);
                         self.saw(at, values);
                     }
-                    self.note(path, after, next, scope);
+                    self.define(path, scope);
                     next
                 }
                 // Scope: PkgLength, NameString, terms.
@@ -314,6 +363,7 @@ impl<'a> Walk<'a> {
                     if path.names_root(self.name, Some(scope)) {
                         self.saw(at, Err(Refused::NeedsInterpreter));
                     }
+                    self.define(path, scope);
                     close
                 }
                 // Buffer, Package, VarPackage: skipped whole.
@@ -326,10 +376,10 @@ impl<'a> Walk<'a> {
                     }
                     close
                 }
-                // Alias: two NameStrings.
+                // Alias: the NameString of what it names, then its own.
                 0x06 => {
                     let (_, after) = name_string(self.aml, at + 1).ok_or(Stop)?;
-                    name_string(self.aml, after).ok_or(Stop)?.1
+                    self.named(after, scope)?
                 }
                 // External: NameString, ObjectType, ArgumentCount.
                 0x15 => name_string(self.aml, at + 1).ok_or(Stop)?.1 + 2,
@@ -340,24 +390,18 @@ impl<'a> Walk<'a> {
                     0x83 => self.enter(at + 1, end, 6, depth, scope)?,
                     // PowerResource: SystemLevel, ResourceOrder.
                     0x84 => self.enter(at + 1, end, 3, depth, scope)?,
-                    // Field, IndexField, BankField: skipped whole.
+                    // Field, IndexField, BankField: skipped whole, but in
+                    // the root, the names of their units are kept.
+                    kind @ (0x81 | 0x86 | 0x87) if scope == 0 => self.units(kind, at + 1, end)?,
                     0x81 | 0x86 | 0x87 => pkg_length(self.aml, at + 2, end).map_err(|_| Stop)?.1,
                     // Mutex: NameString, SyncFlags. Event: NameString.
-                    0x01 => name_string(self.aml, at + 2).ok_or(Stop)?.1 + 1,
-                    0x02 => name_string(self.aml, at + 2).ok_or(Stop)?.1,
+                    0x01 => self.named(at + 2, scope)? + 1,
+                    0x02 => self.named(at + 2, scope)?,
                     // OperationRegion: NameString, space, offset, length.
-                    // The offset and length run as the table loads: one
-                    // that is not a constant may call a method.
                     0x80 => {
-                        let (_, after) = name_string(self.aml, at + 2).ok_or(Stop)?;
+                        let after = self.named(at + 2, scope)?;
                         let offset = skip_data(self.aml, after + 1, end)?;
-                        let length = skip_data(self.aml, offset, end)?;
-                        if self.constant(after + 1, offset, scope).is_none()
-                            || self.constant(offset, length, scope).is_none()
-                        {
-                            self.ran = true;
-                        }
-                        length
+                        skip_data(self.aml, offset, end)?
                     }
                     _ => return Err(Stop),
                 },
@@ -369,8 +413,11 @@ impl<'a> Walk<'a> {
     }
 
     /// An object whose opcode ends at `op`: PkgLength, NameString, `fixed`
-    /// bytes, then its terms, walked in the scope it names. Returns where it
-    /// ends.
+    /// bytes, then its terms, walked in the scope it names. A Scope names
+    /// one that is there; the others define one, and if it repeats one, the
+    /// table skips its terms. So the terms of one the walk cannot tell is
+    /// the first of its name (see [`Walk::define`]) are under a condition.
+    /// Returns where it ends.
     fn enter(
         &mut self,
         op: usize,
@@ -382,8 +429,13 @@ impl<'a> Walk<'a> {
         let (body, close) = pkg_length(self.aml, op + 1, end).map_err(|_| Stop)?;
         let (path, after) = name_string(self.aml, body).ok_or(Stop)?;
         let inner = path.depth(Some(scope)).ok_or(Stop)?;
-        self.terms(after + fixed, close, depth + 1, inner)?;
-        Ok(close)
+        let outer = self.under;
+        if self.byte(op)? != 0x10 && !self.define(path, scope) {
+            self.under = true;
+        }
+        let walked = self.terms(after + fixed, close, depth + 1, inner);
+        self.under = outer;
+        walked.map(|()| close)
     }
 
     /// If, Else or While at `at`: PkgLength, a predicate (not for Else),
@@ -410,9 +462,7 @@ impl<'a> Walk<'a> {
                 let truth = terms
                     .as_ref()
                     .ok()
-                    .and_then(|&terms| self.truth(body, terms, scope));
-                // A predicate the walk could not evaluate may call a method.
-                self.ran |= truth.is_none();
+                    .and_then(|&terms| self.truth(body, terms));
                 (terms, truth)
             }
         };
@@ -428,7 +478,6 @@ impl<'a> Walk<'a> {
         if walked.is_err() {
             (self.first, self.definitions, self.first_under) = kept;
             self.unseen = true;
-            self.ran = true;
         }
         Ok((close, held))
     }
@@ -467,6 +516,31 @@ fn target(aml: &[u8], at: usize) -> Result<usize, Stop> {
         0x5B if aml.get(at + 1) == Some(&0x31) => Ok(at + 2),
         _ => Ok(name_string(aml, at).ok_or(Stop)?.1),
     }
+}
+
+/// One element of a field list at `at`, in a field ending at `end`: the
+/// name of a NamedField (None for the others), and where it ends.
+fn field_element(aml: &[u8], at: usize, end: usize) -> Option<(Option<[u8; 4]>, usize)> {
+    // A width: a PkgLength that counts bits, not its own bytes.
+    let width = |at: usize| Some(at + 1 + usize::from(*aml.get(at)? >> 6));
+    let (name, next) = match *aml.get(at)? {
+        // ReservedField: a width.
+        0x00 => (None, width(at + 1)?),
+        // AccessField: AccessType, AccessAttrib.
+        0x01 => (None, at + 3),
+        // ConnectField: a Buffer or a NameString.
+        0x02 if aml.get(at + 1) == Some(&0x11) => (None, pkg_length(aml, at + 2, end).ok()?.1),
+        0x02 => (None, name_string(aml, at + 1)?.1),
+        // ExtendedAccessField: AccessType, ExtendedAccessAttrib, AccessLength.
+        0x03 => (None, at + 4),
+        // NamedField: a NameSeg and a width.
+        byte if lead_char(byte) => {
+            let (path, after) = name_string(aml, at)?;
+            (path.last, width(after)?)
+        }
+        _ => return None,
+    };
+    (next <= end).then_some((name, next))
 }
 
 /// A PkgLength at `at`, inside an object ending at `end`: where its contents

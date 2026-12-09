@@ -1,5 +1,5 @@
-//! Definitions under If, Else and While: what the walk evaluates, and what
-//! it reports as conditional.
+//! Definitions under If, Else and While: what the walk evaluates (an
+//! integer constant, never a name), and what it reports as conditional.
 
 #[path = "../../testkit/hostile.rs"]
 mod hostile;
@@ -37,12 +37,21 @@ fn osi() -> Vec<u8> {
 
 /// What `name` is in a DSDT of `aml`, the first definition's values only.
 fn values(aml: &[u8], name: [u8; 4]) -> (How, u32, Option<Result<Sleep, amlscan::Refused>>) {
-    let (how, definitions, first) = said(found(&dsdt(aml), name));
+    values_in(&dsdt(aml), name)
+}
+
+/// What `name` is in `table`, the first definition's values only.
+fn values_in(table: &[u8], name: [u8; 4]) -> (How, u32, Option<Result<Sleep, amlscan::Refused>>) {
+    let (how, definitions, first) = said(found(table, name));
     (how, definitions, first.map(|(_, values)| values))
 }
 
 fn walk(a: u8, b: u8) -> Option<(Sleep, How)> {
     Some((Sleep { typ_a: a, typ_b: b }, How::Walk))
+}
+
+fn conditional(a: u8, b: u8) -> Option<(Sleep, How)> {
+    Some((Sleep { typ_a: a, typ_b: b }, How::Conditional))
 }
 
 #[test]
@@ -59,21 +68,26 @@ fn an_if_and_its_else_each_defining_it_are_conditional() {
         sleep_type(&[&dsdt(&either)], S5),
         Some((Sleep { typ_a: 5, typ_b: 5 }, How::Conditional))
     );
-    // Name (OSFL, Zero) or One before it, or If (Zero) or If (One): the
-    // walk evaluates the If, and takes the Else when it fails.
+    // If (Zero), If (One) or If (Ones): the walk evaluates the If, and
+    // takes the Else when it fails. Name (OSFL, Zero) or One before If
+    // (OSFL) is not evaluated: it is conditional.
     for (flag, want) in [(0x00, (7, 7)), (0x01, (5, 5)), (0xFF, (5, 5))] {
         let mut named = name(b"OSFL", &[flag]);
         named.extend(&either);
+        assert_eq!(
+            values(&named, S5),
+            (How::Conditional, 2, Some(sleep(5, 5))),
+            "{named:x?}"
+        );
+        assert_eq!(sleep_type(&[&dsdt(&named)], S5), conditional(5, 5));
         let mut constant = if_(&[flag], &s5(5, 5));
         constant.extend(else_(&s5(7, 7)));
-        for aml in [named, constant] {
-            assert_eq!(
-                values(&aml, S5),
-                (How::Walk, 1, Some(sleep(want.0, want.1))),
-                "{aml:x?}"
-            );
-            assert_eq!(sleep_type(&[&dsdt(&aml)], S5), walk(want.0, want.1));
-        }
+        assert_eq!(
+            values(&constant, S5),
+            (How::Walk, 1, Some(sleep(want.0, want.1))),
+            "{constant:x?}"
+        );
+        assert_eq!(sleep_type(&[&dsdt(&constant)], S5), walk(want.0, want.1));
     }
     // An Else after anything but an If the walk evaluated is conditional.
     let mut apart = name(b"OSFL", &[0x00]);
@@ -175,15 +189,16 @@ fn ami(ss3: Option<u8>, ahead: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn ami_s_s3_is_there_when_its_flag_is_set() {
-    // SS3_ Zero: no \_S3_ at all; One: \_S3_, by the walk.
+fn ami_s_s3_is_conditional_whatever_its_flag() {
+    // SS3_ Zero or One: the walk does not evaluate If (SS3_), so \_S3_ is
+    // conditional either way.
     let off = ami(Some(0x00), &[]);
-    assert_eq!(values(&off, S3), (How::Walk, 0, None));
-    assert_eq!(sleep_type(&[&dsdt(&off)], S3), None);
+    assert_eq!(values(&off, S3), (How::Conditional, 1, Some(sleep(5, 0))));
+    assert_eq!(sleep_type(&[&dsdt(&off)], S3), conditional(5, 0));
     let on = ami(Some(0x01), &[]);
-    assert_eq!(values(&on, S3), (How::Walk, 1, Some(sleep(5, 0))));
-    assert_eq!(sleep_type(&[&dsdt(&on)], S3), walk(5, 0));
-    // No SS3_ in the table: the walk cannot tell.
+    assert_eq!(values(&on, S3), (How::Conditional, 1, Some(sleep(5, 0))));
+    assert_eq!(sleep_type(&[&dsdt(&on)], S3), conditional(5, 0));
+    // No SS3_ in the table: the same.
     assert_eq!(
         values(&ami(None, &[]), S3),
         (How::Conditional, 1, Some(sleep(5, 0)))
@@ -220,8 +235,8 @@ fn a_flag_is_not_evaluated_once_aml_may_have_changed_it() {
         values(&stores, S3),
         (How::Conditional, 1, Some(sleep(5, 0)))
     );
-    // An OperationRegion of constants, or of a flag the walk knows, is no
-    // call.
+    // An OperationRegion of constants, or of a flag, calls nothing, but the
+    // walk does not evaluate If (SS3_) either way.
     let mut constants = vec![0x5B, 0x80];
     constants.extend(b"GNVS\x00");
     constants.extend([0x0C, 0x00, 0xA0, 0xE3, 0x7A, 0x0A, 0x10]);
@@ -231,14 +246,14 @@ fn a_flag_is_not_evaluated_once_aml_may_have_changed_it() {
     for ahead in [constants, known] {
         assert_eq!(
             values(&ami(Some(0x00), &ahead), S3),
-            (How::Walk, 0, None),
+            (How::Conditional, 1, Some(sleep(5, 0))),
             "{ahead:x?}"
         );
     }
 }
 
 #[test]
-fn only_the_first_root_name_under_no_condition_is_a_flag() {
+fn no_root_name_is_a_flag() {
     let unknown = (How::Conditional, 1, Some(sleep(5, 0)));
     // Name (SS3_, Zero) in a While, or in Scope (\_SB) (\_SB.SS3_), or
     // holding a package: not a flag the walk knows.
@@ -251,11 +266,11 @@ fn only_the_first_root_name_under_no_condition_is_a_flag() {
     for aml in [looped, scoped, package] {
         assert_eq!(values(&aml, S3), unknown, "{aml:x?}");
     }
-    // Name (SS3_, Zero) then Name (SS3_, One): the first holds.
+    // Name (SS3_, Zero) then Name (SS3_, One): not evaluated either.
     let mut twice = name(b"SS3_", &[0x00]);
     twice.extend(name(b"SS3_", &[0x01]));
     twice.extend(if_(b"SS3_", &s3()));
-    assert_eq!(values(&twice, S3), (How::Walk, 0, None));
+    assert_eq!(values(&twice, S3), unknown);
     // While (One) {Name (SS3_, One)} then Name (SS3_, Zero): the first may
     // have been made, so the second is not known to hold.
     let mut first_looped = branch(0xA2, &[0x01], &name(b"SS3_", &[0x01]));
@@ -263,22 +278,22 @@ fn only_the_first_root_name_under_no_condition_is_a_flag() {
     first_looped.extend(if_(b"SS3_", &s3()));
     assert_eq!(values(&first_looped, S3), unknown);
     // If (SS3_) in Scope (\_SB) may name \_SB.SS3_; If (\SS3_) names the
-    // root's. Each holds Name (\_S3_, ...).
+    // root's, but is not evaluated either. Each holds Name (\_S3_, ...).
     let root_s3 = name_package(b"\\_S3_", 4, &[0x0A, 0x05, 0x00, 0x00, 0x00]);
     let mut relative = name(b"SS3_", &[0x00]);
     relative.extend(scope(b"\\_SB_", &if_(b"SS3_", &root_s3)));
     assert_eq!(values(&relative, S3), unknown);
     let mut anchored = name(b"SS3_", &[0x00]);
     anchored.extend(scope(b"\\_SB_", &if_(b"\\SS3_", &root_s3)));
-    assert_eq!(values(&anchored, S3), (How::Walk, 0, None));
+    assert_eq!(values(&anchored, S3), unknown);
 }
 
 #[test]
-fn the_walk_keeps_32_flags() {
-    // 31 Names before Name (SS3_, Zero): it is kept, and the If (SS3_)
-    // fails. 32 before it: it is not, and the walk cannot tell.
+fn no_flag_is_kept_however_few_names_come_before() {
+    // 31 or 32 Names before Name (SS3_, Zero): the walk keeps no flag, so
+    // cannot tell whether If (SS3_) holds.
     for (before, want) in [
-        (31, (How::Walk, 0, None)),
+        (31, (How::Conditional, 1, Some(sleep(5, 0)))),
         (32, (How::Conditional, 1, Some(sleep(5, 0)))),
     ] {
         let mut aml = Vec::new();
@@ -309,4 +324,176 @@ fn a_definition_the_walk_stepped_over_before_it_stopped_stands() {
         said(found(&dsdt(&aml), S5)),
         (How::Conditional, 2, Some((HEADER, sleep(5, 0))))
     );
+}
+
+/// If (OSFL) {Name (_S5_, {7, 7, 0, 0})} Else {Name (_S5_, {5, 5, 0, 0})}.
+fn either() -> Vec<u8> {
+    let mut aml = if_(b"OSFL", &s5(7, 7));
+    aml.extend(else_(&s5(5, 5)));
+    aml
+}
+
+/// A DSDT of `aml` whose header gives revision `revision`.
+fn revised(aml: &[u8], revision: u8) -> Vec<u8> {
+    let mut table = dsdt(aml);
+    table[8] = revision;
+    table
+}
+
+#[test]
+fn a_table_of_revision_below_2_reads_a_predicate_as_32_bits() {
+    // QWordConst 0x1_0000_0000: Zero as 32 bits, as ACPICA reads it in a
+    // table of revision 0 or 1.
+    let big = [0x0E, 0, 0, 0, 0, 1, 0, 0, 0];
+    // If (0x100000000) {Name (_S5_, {7, 7})} Else {Name (_S5_, {5, 5})},
+    // and If (0x100000000) {Noop} Else {Name (_S5_, {5, 5})}.
+    let mut both = if_(&big, &s5(7, 7));
+    both.extend(else_(&s5(5, 5)));
+    let mut no_if = if_(&big, &[0xA3]);
+    no_if.extend(else_(&s5(5, 5)));
+    let fails = (How::Walk, 1, Some(sleep(5, 5)));
+    for (revision, both_want, no_if_want) in [
+        (0, fails, fails),
+        (1, fails, fails),
+        (2, (How::Walk, 1, Some(sleep(7, 7))), (How::Walk, 0, None)),
+    ] {
+        assert_eq!(
+            values_in(&revised(&both, revision), S5),
+            both_want,
+            "revision {revision}"
+        );
+        assert_eq!(
+            values_in(&revised(&no_if, revision), S5),
+            no_if_want,
+            "revision {revision}"
+        );
+    }
+    // Ones is 0xFFFF_FFFF in a table of revision 1, and holds. Name (OSFL,
+    // 0x100000000) before If (OSFL) is evaluated in neither.
+    let mut ones = if_(&[0xFF], &s5(7, 7));
+    ones.extend(else_(&s5(5, 5)));
+    let mut named = name(b"OSFL", &big);
+    named.extend(either());
+    for revision in [1, 2] {
+        assert_eq!(
+            values_in(&revised(&ones, revision), S5),
+            (How::Walk, 1, Some(sleep(7, 7))),
+            "revision {revision}"
+        );
+        assert_eq!(
+            values_in(&revised(&named, revision), S5),
+            (How::Conditional, 2, Some(sleep(7, 7))),
+            "revision {revision}"
+        );
+        assert_eq!(
+            sleep_type(&[&revised(&named, revision)], S5),
+            conditional(7, 7)
+        );
+    }
+}
+
+#[test]
+fn a_name_may_not_be_the_first_object_of_its_name() {
+    // A Method, a field unit or an Alias named OSFL before Name (OSFL,
+    // One): the Name fails as the table loads. Or Scope (OSFL) after it,
+    // which ACPICA retypes. Then either: If (OSFL) is not the Name's One,
+    // and the walk evaluates no name.
+    // OperationRegion (GNVS, SystemMemory, 0xBFEBE000, 0x10) and Field
+    // (GNVS, ByteAcc, NoLock, Preserve) {OSFL, 8}.
+    let mut field = vec![0x5B, 0x80];
+    field.extend(b"GNVS\x00");
+    field.extend([0x0C, 0x00, 0xE0, 0xEB, 0xBF, 0x0A, 0x10]);
+    field.extend([0x5B, 0x81]);
+    field.extend(pkg(b"GNVS\x01OSFL\x08"));
+    let one = name(b"OSFL", &[0x01]);
+    for (what, ahead) in [
+        (
+            "Method (OSFL) {Return (Zero)}",
+            [method(b"OSFL", &[0xA4, 0x00]), one.clone()].concat(),
+        ),
+        ("Field (GNVS) {OSFL, 8}", [field, one.clone()].concat()),
+        (
+            "Name (FOO_, Zero) Alias (FOO_, OSFL)",
+            [
+                name(b"FOO_", &[0x00]),
+                op(&[0x06], b"FOO_OSFL", &[]),
+                one.clone(),
+            ]
+            .concat(),
+        ),
+        (
+            "Scope (OSFL) {}",
+            [one.clone(), scope(b"OSFL", &[])].concat(),
+        ),
+    ] {
+        let aml = [ahead, either()].concat();
+        assert_eq!(
+            values(&aml, S5),
+            (How::Conditional, 2, Some(sleep(7, 7))),
+            "{what}"
+        );
+    }
+    // Name (OSFL, Zero) in the DSDT, and Name (OSFL, One) then either in an
+    // SSDT: the SSDT loads after the DSDT, so its Name fails.
+    let first = dsdt(&name(b"OSFL", &[0x00]));
+    let second = table(b"SSDT", &[one, either()].concat());
+    assert_eq!(sleep_type(&[&first, &second], S5), conditional(7, 7));
+}
+
+#[test]
+fn a_method_that_runs_as_the_table_loads_is_not_followed() {
+    // Name (OSFL, One), Method (MTHA) {Store (Zero, \OSFL) Return (4)},
+    // then a Buffer's size, a VarPackage's count or a BankField's value
+    // that calls MTHA, then either: OSFL is Zero by If (OSFL).
+    let mut code = vec![0x70, 0x00];
+    code.extend(b"\\OSFL");
+    code.extend([0xA4, 0x0A, 0x04]);
+    let runs = [name(b"OSFL", &[0x01]), method(b"MTHA", &code)].concat();
+    // Name (BUF0, Buffer (MTHA) {}), Name (PKG0, VarPackage (MTHA) {}).
+    let buffer = name(b"BUF0", &[&[0x11][..], &pkg(b"MTHA")].concat());
+    let package = name(b"PKG0", &[&[0x13][..], &pkg(b"MTHA")].concat());
+    // OperationRegion (REG0, SystemIO, 0x80, 0x10), Field (REG0, ByteAcc,
+    // NoLock, Preserve) {BNK0, 8} and BankField (REG0, BNK0, MTHA, ByteAcc,
+    // NoLock, Preserve) {FLD0, 8}.
+    let mut bank = vec![0x5B, 0x80];
+    bank.extend(b"REG0\x01\x0A\x80\x0A\x10");
+    bank.extend([0x5B, 0x81]);
+    bank.extend(pkg(b"REG0\x01BNK0\x08"));
+    bank.extend([0x5B, 0x87]);
+    bank.extend(pkg(b"REG0BNK0MTHA\x01FLD0\x08"));
+    for (what, call) in [
+        ("Buffer", buffer),
+        ("VarPackage", package),
+        ("BankField", bank),
+    ] {
+        let aml = [runs.clone(), call, either()].concat();
+        assert_eq!(
+            values(&aml, S5),
+            (How::Conditional, 2, Some(sleep(7, 7))),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn an_if_the_walk_evaluates_inside_one_it_does_not_is_conditional() {
+    // If (LEqual (OSYS, 0x07DC)) {If (One) {Name (_S5_, {7, 7})}}: the
+    // outer If may fail. So may a While (One) around If (One), and the
+    // outer If around If (Zero) {Noop} Else {Name (_S5_, {7, 7})}.
+    let mut equal = vec![0x93];
+    equal.extend(b"OSYS");
+    equal.extend([0x0B, 0xDC, 0x07]);
+    let mut zero_else = if_(&[0x00], &[0xA3]);
+    zero_else.extend(else_(&s5(7, 7)));
+    for aml in [
+        if_(&equal, &if_(&[0x01], &s5(7, 7))),
+        branch(0xA2, &[0x01], &if_(&[0x01], &s5(7, 7))),
+        if_(&equal, &zero_else),
+    ] {
+        assert_eq!(
+            values(&aml, S5),
+            (How::Conditional, 1, Some(sleep(7, 7))),
+            "{aml:x?}"
+        );
+    }
 }

@@ -121,9 +121,24 @@ fn the_scan_steps_over_a_method_a_package_and_a_field_whole() {
     units.push(0x12);
     let mut field = vec![0x5B, 0x81];
     field.extend(pkg(&units));
-    for (what, ahead) in [("Method", method), ("Package", package), ("Field", field)] {
+    for (what, ahead) in [("Method", method), ("Package", package)] {
         only_the_root_s_after(what, &ahead);
     }
+    // The field unit _S5_ is the root's first \_S5_, so the Name after it
+    // repeats it: the walk's answer is conditional. The scan's is the same.
+    let mut aml = field.clone();
+    aml.extend(root_s5());
+    let at = HEADER + field.len();
+    assert_eq!(
+        said(found(&dsdt(&aml), S5)),
+        (How::Conditional, 1, Some((at, sleep(5, 0)))),
+        "Field: the walk"
+    );
+    assert_eq!(
+        said(found(&stopped(&aml), S5)),
+        (How::Scan, 1, Some((at + STORE.len(), sleep(5, 0)))),
+        "Field: the scan"
+    );
 }
 
 #[test]
