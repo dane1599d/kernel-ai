@@ -6,7 +6,12 @@
 //! A reply to a request with no token (the first sync, or after a reset) is
 //! a full listing: a member the device holds at a tag that it leaves out is
 //! gone from the server. Cut short (`507`), the listing goes on in the pages
-//! after it, and what none of them listed is gone once the last is in.
+//! after it, and what none of them listed is gone once the last is in. Each
+//! page is asked from the token of the one before, so it also carries what
+//! changed since (RFC 6578 section 3.6): a member uploaded while the listing
+//! is in pages is on none of the pages before, and the server must list it
+//! on a later one, which is what keeps it from being taken for gone. A
+//! member a later page answers `404` leaves the listing.
 //!
 //! A conflict (changed on both sides) keeps the server's copy and has the
 //! caller save the local one as a copy first: nothing local is lost without
@@ -16,6 +21,7 @@
 use super::SyncState;
 use crate::multistatus::Multistatus;
 use crate::request::check_token;
+use crate::url::is_normal_path;
 use crate::{Error, Limits};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -24,7 +30,11 @@ use alloc::vec::Vec;
 /// A member as the device holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Local<'a> {
-    /// Its path, as the server's replies write it (in the collection).
+    /// Its path in the collection, spelled as [`crate::Base::resolve`]
+    /// writes one, and so as the replies' hrefs are: no `.` or `..` segment,
+    /// escapes in upper case, and letters, digits, `-._~`, `:` and `@`
+    /// unescaped (`uid@h.ics`, not `uid%40h.ics`). Pass a stored href
+    /// through `resolve` first: one spelled otherwise refuses the plan.
     pub href: &'a str,
     /// The server's entity tag it was last fetched or written at; `None` if
     /// it was made here and never uploaded (a change, whatever `dirty` says).
@@ -102,11 +112,15 @@ pub struct Plan {
     /// On a page of a full listing cut short: the members it listed that no
     /// page before it did, for [`SyncState::advance`] to keep.
     listed: Vec<String>,
+    /// On a page of a full listing cut short: the members a page before
+    /// listed that it says are gone, for [`SyncState::advance`] to drop.
+    unlisted: Vec<String>,
     /// The server stopped early (`507` on the collection): more to fetch.
     /// Once the token is kept, ask again from it at once (RFC 6578 section
     /// 3.6).
     pub truncated: bool,
-    /// Members of the reply outside the collection, left out.
+    /// Members of a delta outside the collection, left out (in a full
+    /// listing, one refuses the plan).
     pub dropped: usize,
 }
 
@@ -122,12 +136,17 @@ impl SyncState {
     ///
     /// With no token held (or a full listing cut short before), `reply` is a
     /// full listing: a member held at a tag that it leaves out is gone, or,
-    /// on a page cut short, waits for the pages after it.
+    /// on a page cut short, waits for the pages after it. This is the plan
+    /// mode (see [`crate::sync`]): [`SyncState::apply`] ends a listing.
     ///
     /// Refused whole: a reply with no token or an unusable one, a member
     /// twice, a member status other than `2xx` or `404`, a member with no
-    /// entity tag; local members twice, outside the collection, or more of
-    /// them (or of both together) than [`Limits::max_items`].
+    /// entity tag, a member outside the collection in a full listing, a page
+    /// cut short at the token it was asked from; local members twice, outside
+    /// the collection or not spelled as the replies are ([`Local::href`]), or
+    /// more of them (or of both together) than [`Limits::max_items`]; and, on
+    /// a page of a full listing cut short, more members listed by its pages
+    /// so far (less those since gone) than [`Limits::max_items`].
     pub fn plan(
         &self,
         local: &[Local<'_>],
@@ -146,6 +165,7 @@ impl SyncState {
         if local.len() > limits.max_items {
             return Err(too_many);
         }
+        let full = self.token.is_none() || self.listing.is_some();
         let collection = self.collection.trim_end_matches('/');
         let mut said: BTreeMap<&str, Said<'_>> = BTreeMap::new();
         let (mut truncated, mut dropped) = (false, 0);
@@ -155,6 +175,10 @@ impl SyncState {
                 continue;
             }
             if !r.href.starts_with(&self.collection) {
+                // What a full listing drops it would take for gone.
+                if full {
+                    return Err(Error::Malformed("a member outside the collection"));
+                }
                 dropped += 1;
                 continue;
             }
@@ -168,20 +192,24 @@ impl SyncState {
                 return Err(Error::Malformed("the same member twice"));
             }
         }
-        let full = self.token.is_none() || self.listing.is_some();
+        // A server that cuts a reply short at the token it was asked from
+        // would be asked the same again, for ever.
+        if truncated && self.token.as_deref() == Some(token) {
+            return Err(Error::Malformed("cut short at the token it was asked from"));
+        }
         let listed_before = |href: &str| self.listing.as_ref().is_some_and(|l| l.contains(href));
-        let mut listed = Vec::new();
+        let (mut listed, mut unlisted) = (Vec::new(), Vec::new());
         if full && truncated {
             let new = |(h, w): &(&&str, &Said<'_>)| matches!(w, Said::At(_)) && !listed_before(h);
+            let left = |(h, w): &(&&str, &Said<'_>)| matches!(w, Said::Gone) && listed_before(h);
             let before = self.listing.as_ref().map_or(0, BTreeSet::len);
-            if before + said.iter().filter(new).count() > limits.max_items {
+            let after = before.saturating_sub(said.iter().filter(left).count());
+            if after + said.iter().filter(new).count() > limits.max_items {
                 return Err(too_many);
             }
-            listed = said
-                .iter()
-                .filter(new)
-                .map(|(h, _)| String::from(*h))
-                .collect();
+            let href = |(h, _): (&&str, &Said<'_>)| String::from(*h);
+            listed = said.iter().filter(new).map(href).collect();
+            unlisted = said.iter().filter(left).map(href).collect();
         }
         let mut plan = Plan {
             steps: Vec::new(),
@@ -189,6 +217,7 @@ impl SyncState {
             token: String::from(token),
             full,
             listed,
+            unlisted,
             truncated,
             dropped,
         };
@@ -197,6 +226,9 @@ impl SyncState {
             if !item.href.starts_with(&self.collection) || item.href.len() == self.collection.len()
             {
                 return Err(Error::BadValue("a local member outside the collection"));
+            }
+            if !is_normal_path(item.href) {
+                return Err(Error::BadValue("a local href not spelled as replies are"));
             }
             if seen.insert(item.href, ()).is_some() {
                 return Err(Error::Malformed("the same local member twice"));
@@ -233,7 +265,8 @@ impl SyncState {
 
     /// Keep `plan`'s sync-token: only once every step is done. Says whether
     /// it was kept. A page cut short (`507`) is kept too, and the next REPORT
-    /// goes from it (RFC 6578 section 3.6).
+    /// goes from it (RFC 6578 section 3.6); on a full listing, the members it
+    /// listed join the listing, and those it said are gone leave it.
     pub fn advance(&mut self, plan: &Plan) -> bool {
         let Some(token) = plan.token() else {
             return false;
@@ -242,6 +275,9 @@ impl SyncState {
         if plan.full && plan.truncated {
             let listing = self.listing.get_or_insert_with(BTreeSet::new);
             listing.extend(plan.listed.iter().cloned());
+            for href in &plan.unlisted {
+                listing.remove(href);
+            }
         } else {
             self.listing = None;
         }

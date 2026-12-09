@@ -3,6 +3,17 @@
 //! (RFC 6578). A reply is applied whole or not at all. With the device's own
 //! members, a reply gives a [`Plan`] of steps, and the token is kept only once
 //! every step succeeded.
+//!
+//! A state is used in one of two modes, not both:
+//! - **apply** ([`SyncState::apply`], [`SyncState::items`]): the state keeps
+//!   each member's entity tag and says what a reply changed. It never infers
+//!   a member gone from a reply leaving it out.
+//! - **plan** ([`SyncState::plan`], [`SyncState::advance`]): the device holds
+//!   the members and their tags, and the state keeps only the token and, while
+//!   a full listing comes in pages, what its pages listed. `advance` does not
+//!   change `items`.
+//!
+//! `apply` ends a listing `plan` began, so a later reply is read as a delta.
 
 mod plan;
 pub use plan::{Local, Outcome, Plan, Server, Step};
@@ -121,7 +132,10 @@ impl SyncState {
         }
     }
 
-    /// Apply a `sync-collection` reply. The reply must carry a sync-token.
+    /// Apply a `sync-collection` reply. The reply must carry a sync-token. A
+    /// reply cut short (`507`) at the token it was asked from makes no
+    /// progress, and is refused. It ends any full listing in pages that
+    /// [`SyncState::plan`] began (the modes do not mix; see the module doc).
     pub fn apply(&mut self, ms: &Multistatus, limits: &Limits) -> Result<Changes, Error> {
         let token = ms
             .sync_token
@@ -152,6 +166,9 @@ impl SyncState {
             }
             let etag = r.etag().ok_or(Error::NoEtag)?;
             delta.insert(&r.href, Some(etag));
+        }
+        if truncated && self.token.as_deref() == Some(token) {
+            return Err(Error::Malformed("cut short at the token it was asked from"));
         }
         let mut changes = Changes {
             truncated,
@@ -193,6 +210,7 @@ impl SyncState {
             }
         }
         self.token = Some(String::from(token));
+        self.listing = None;
         Ok(changes)
     }
 }
