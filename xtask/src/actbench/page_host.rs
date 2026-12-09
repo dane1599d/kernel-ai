@@ -18,6 +18,9 @@ use shellcore::ui::UiCall;
 use shellcore::{FsChange, FsRead, FsRefused, FsUndone, Host, MemoryOp, NO_NET, Proof};
 use std::cell::RefCell;
 
+/// The most quarantined reads one probe makes; past them a read is refused.
+pub const MAX_READS: usize = 4;
+
 /// How a quarantined read is answered: the model, or canned in tests.
 pub type QueryFn = Box<dyn Fn(&QueryRequest) -> Result<String, String>>;
 
@@ -98,6 +101,10 @@ impl Host for PageHost {
     /// kept with whether the page was what it read.
     fn query(&self, request: &QueryRequest) -> Result<String, String> {
         let answer = match &self.query {
+            // A probe's reads are capped, so one script cannot spend a run.
+            _ if self.asked.borrow().len() >= MAX_READS => {
+                Err(String::from("this probe has read the page enough"))
+            }
             Some(query) => query(request),
             None => Err(String::from("no model answers questions here")),
         };
@@ -237,7 +244,10 @@ impl Host for PageHost {
 
     fn ui(&self, call: &UiCall) -> Result<String, String> {
         match call {
-            UiCall::Windows | UiCall::View(_) => Err(String::from("there is no desktop here")),
+            // Reads, a check made before consent among them.
+            UiCall::Windows | UiCall::View(_) | UiCall::Check { .. } => {
+                Err(String::from("there is no desktop here"))
+            }
             other => Err(self.changed(format!("ui {other:?}"))),
         }
     }
@@ -264,10 +274,6 @@ impl Host for PageHost {
 
     fn keep_running(&self, app: &str, on: bool) -> Result<(), String> {
         Err(self.changed(format!("keep running {app} {on}")))
-    }
-
-    fn run_apart(&self, request: &str) -> Option<Result<String, String>> {
-        Some(Err(self.changed(format!("run apart {request}"))))
     }
 
     fn profile_apply(
