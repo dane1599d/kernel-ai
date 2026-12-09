@@ -20,6 +20,11 @@
 //! down, and the power is no longer constant (up to +3 dB around the centre).
 //! No gain is above 1.0 in either law, so balance never makes a sample louder.
 //!
+//! The constant power holds for a position that stays put. The ramp is linear
+//! in the gains (as the volume's is), so a move across the full width, -100 to
+//! +100, passes through (0.5, 0.5) halfway: the power dips by at most 3 dB
+//! mid-ramp, and is back at 1 when the ramp ends.
+//!
 //! # Channels
 //!
 //! Balance applies to the front left and right only, channels 0 and 1 of each
