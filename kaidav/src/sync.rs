@@ -12,7 +12,7 @@ use crate::precondition::{Failed, precondition};
 use crate::request::{self, Prop, Request, check_token};
 use crate::url::Base;
 use crate::{Error, Limits};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -23,6 +23,9 @@ pub struct SyncState {
     collection: String,
     token: Option<String>,
     items: BTreeMap<String, String>,
+    /// While a full listing (the first sync, or after a reset) comes in
+    /// pages cut short by `507`: the members its pages so far listed.
+    listing: Option<BTreeSet<String>>,
 }
 
 /// What one reply changed.
@@ -53,6 +56,7 @@ impl SyncState {
             collection: c,
             token: None,
             items: BTreeMap::new(),
+            listing: None,
         })
     }
 
@@ -74,6 +78,7 @@ impl SyncState {
     pub fn reset(&mut self) {
         self.token = None;
         self.items.clear();
+        self.listing = None;
     }
 
     /// The next REPORT.

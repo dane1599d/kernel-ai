@@ -3,6 +3,11 @@
 //! and what is in conflict; then, step by step, how each went. The new
 //! sync-token is kept only once every step succeeded ([`SyncState::advance`]).
 //!
+//! A reply to a request with no token (the first sync, or after a reset) is
+//! a full listing: a member the device holds at a tag that it leaves out is
+//! gone from the server. Cut short (`507`), the listing goes on in the pages
+//! after it, and what none of them listed is gone once the last is in.
+//!
 //! A conflict (changed on both sides) keeps the server's copy and has the
 //! caller save the local one as a copy first: nothing local is lost without
 //! the caller having been told to keep it. An upload the server refuses as a
@@ -12,7 +17,7 @@ use super::SyncState;
 use crate::multistatus::Multistatus;
 use crate::request::check_token;
 use crate::{Error, Limits};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -22,7 +27,7 @@ pub struct Local<'a> {
     /// Its path, as the server's replies write it (in the collection).
     pub href: &'a str,
     /// The server's entity tag it was last fetched or written at; `None` if
-    /// it was made here and never uploaded.
+    /// it was made here and never uploaded (a change, whatever `dirty` says).
     pub etag: Option<&'a str>,
     /// Changed here since that tag.
     pub dirty: bool,
@@ -92,8 +97,14 @@ pub struct Plan {
     steps: Vec<Step>,
     outcomes: Vec<Outcome>,
     token: String,
-    /// The server stopped early (`507` on the collection): more to fetch, and
-    /// the token is not kept.
+    /// The reply is a full listing, or a page of one.
+    full: bool,
+    /// On a page of a full listing cut short: the members it listed that no
+    /// page before it did, for [`SyncState::advance`] to keep.
+    listed: Vec<String>,
+    /// The server stopped early (`507` on the collection): more to fetch.
+    /// Once the token is kept, ask again from it at once (RFC 6578 section
+    /// 3.6).
     pub truncated: bool,
     /// Members of the reply outside the collection, left out.
     pub dropped: usize,
@@ -108,6 +119,10 @@ enum Said<'r> {
 
 impl SyncState {
     /// The plan for `reply` against the device's members `local`.
+    ///
+    /// With no token held (or a full listing cut short before), `reply` is a
+    /// full listing: a member held at a tag that it leaves out is gone, or,
+    /// on a page cut short, waits for the pages after it.
     ///
     /// Refused whole: a reply with no token or an unusable one, a member
     /// twice, a member status other than `2xx` or `404`, a member with no
@@ -153,10 +168,27 @@ impl SyncState {
                 return Err(Error::Malformed("the same member twice"));
             }
         }
+        let full = self.token.is_none() || self.listing.is_some();
+        let listed_before = |href: &str| self.listing.as_ref().is_some_and(|l| l.contains(href));
+        let mut listed = Vec::new();
+        if full && truncated {
+            let new = |(h, w): &(&&str, &Said<'_>)| matches!(w, Said::At(_)) && !listed_before(h);
+            let before = self.listing.as_ref().map_or(0, BTreeSet::len);
+            if before + said.iter().filter(new).count() > limits.max_items {
+                return Err(too_many);
+            }
+            listed = said
+                .iter()
+                .filter(new)
+                .map(|(h, _)| String::from(*h))
+                .collect();
+        }
         let mut plan = Plan {
             steps: Vec::new(),
             outcomes: Vec::new(),
             token: String::from(token),
+            full,
+            listed,
             truncated,
             dropped,
         };
@@ -169,7 +201,17 @@ impl SyncState {
             if seen.insert(item.href, ()).is_some() {
                 return Err(Error::Malformed("the same local member twice"));
             }
-            if let Some(step) = decide(item, said.remove(item.href)) {
+            let word = match said.remove(item.href) {
+                // Left out of a full listing: gone, or on a page still to come.
+                None if full && item.etag.is_some() && !listed_before(item.href) => {
+                    if truncated {
+                        continue;
+                    }
+                    Some(Said::Gone)
+                }
+                word => word,
+            };
+            if let Some(step) = decide(item, word) {
                 plan.steps.push(step);
             }
         }
@@ -189,16 +231,21 @@ impl SyncState {
         Ok(plan)
     }
 
-    /// Keep `plan`'s sync-token: only once every step is done and the reply
-    /// was whole. Says whether it was kept.
+    /// Keep `plan`'s sync-token: only once every step is done. Says whether
+    /// it was kept. A page cut short (`507`) is kept too, and the next REPORT
+    /// goes from it (RFC 6578 section 3.6).
     pub fn advance(&mut self, plan: &Plan) -> bool {
-        match plan.token() {
-            Some(token) => {
-                self.token = Some(String::from(token));
-                true
-            }
-            None => false,
+        let Some(token) = plan.token() else {
+            return false;
+        };
+        self.token = Some(String::from(token));
+        if plan.full && plan.truncated {
+            let listing = self.listing.get_or_insert_with(BTreeSet::new);
+            listing.extend(plan.listed.iter().cloned());
+        } else {
+            self.listing = None;
         }
+        true
     }
 }
 
@@ -231,12 +278,14 @@ fn decide(item: &Local<'_>, said: Option<Said<'_>>) -> Option<Step> {
             }),
         };
     }
-    if item.dirty {
+    // Never uploaded is a change here, whatever `dirty` says.
+    if item.dirty || local_tag.is_none() {
         return match (changed, gone) {
             (Some(e), _) => Some(conflict(Server::Changed(String::from(e)))),
-            (None, true) => Some(conflict(Server::Gone)),
+            (None, true) if local_tag.is_some() => Some(conflict(Server::Gone)),
             (None, false) if weak => Some(conflict(Server::Unknown)),
-            (None, false) => Some(Step::Put {
+            // Never uploaded, against a tombstone: nothing there to lose.
+            (None, _) => Some(Step::Put {
                 href,
                 if_match: local_tag.map(String::from),
             }),
@@ -261,11 +310,11 @@ impl Plan {
         &self.outcomes
     }
 
-    /// The reply's sync-token, once every step is done and the reply was
-    /// whole; `None` before.
+    /// The reply's sync-token, once every step is done; `None` before. A
+    /// reply cut short has one too: the next REPORT goes from it.
     pub fn token(&self) -> Option<&str> {
         let done = self.outcomes.iter().all(|o| *o == Outcome::Done);
-        (done && !self.truncated).then_some(self.token.as_str())
+        done.then_some(self.token.as_str())
     }
 
     /// How step `step` went: the HTTP status of its request (a fetch's
@@ -274,16 +323,18 @@ impl Plan {
     ///
     /// A PUT or DELETE refused with `403`, `409` or `412` changed on the
     /// server meanwhile: the step becomes a [`Step::Conflict`], pending again,
-    /// and this returns it. Anything else that is not `2xx` fails the step
-    /// (and so the token). A step already reported is [`Error::BadValue`].
+    /// and this returns it. A DELETE answered `404` is done: the member is
+    /// gone, as asked. Anything else that is not `2xx` fails the step (and so
+    /// the token). A step already reported is [`Error::BadValue`].
     pub fn report(&mut self, step: usize, status: u16) -> Result<Option<&Step>, Error> {
         let (Some(s), Some(Outcome::Pending)) = (self.steps.get(step), self.outcomes.get(step))
         else {
             return Err(Error::BadValue("a step not pending"));
         };
-        let upload = matches!(s, Step::Put { .. } | Step::Delete { .. });
+        let delete = matches!(s, Step::Delete { .. });
+        let upload = delete || matches!(s, Step::Put { .. });
         if upload && matches!(status, 403 | 409 | 412) {
-            let local_deleted = matches!(s, Step::Delete { .. });
+            let local_deleted = delete;
             let href = String::from(s.href());
             self.steps[step] = Step::Conflict {
                 href,
@@ -294,6 +345,7 @@ impl Plan {
         }
         self.outcomes[step] = match status {
             200..=299 => Outcome::Done,
+            404 if delete => Outcome::Done,
             _ => Outcome::Failed,
         };
         Ok(None)

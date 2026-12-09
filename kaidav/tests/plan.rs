@@ -21,8 +21,47 @@ fn reply(inner: &str) -> String {
     wrap(&format!("{inner}<D:sync-token>tok-2</D:sync-token>"))
 }
 
+/// A reply carrying `token`, cut short (`507` on the collection) if `cut`.
+fn page(inner: &str, token: &str, cut: bool) -> String {
+    let cut = if cut {
+        "<D:response><D:href>/dav/c/</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response>"
+    } else {
+        ""
+    };
+    wrap(&format!("{inner}{cut}<D:sync-token>{token}</D:sync-token>"))
+}
+
+/// A state that has synced once, at `token`: a reply to it is a delta.
+fn at(token: &str) -> SyncState {
+    let mut st = state();
+    let p = st
+        .plan(&[], &ms(&page("", token, false)).unwrap(), &lim())
+        .unwrap();
+    assert!(st.advance(&p));
+    st
+}
+
+/// A delta: what the reply leaves out is unchanged on the server.
 fn plan(local: &[Local<'_>], body: &str) -> Result<Plan, Error> {
-    state().plan(local, &ms(body).unwrap(), &lim())
+    at("tok-1").plan(local, &ms(body).unwrap(), &lim())
+}
+
+/// Every step reported done.
+fn finish(p: &mut Plan) {
+    for i in 0..p.steps().len() {
+        assert_eq!(p.report(i, 200).unwrap(), None);
+    }
+}
+
+fn put(href: &str, if_match: Option<&str>) -> Step {
+    Step::Put {
+        href: href.into(),
+        if_match: if_match.map(Into::into),
+    }
+}
+
+fn delete_local(href: &str) -> Step {
+    Step::DeleteLocal { href: href.into() }
 }
 
 fn clean<'a>(href: &'a str, etag: &'a str) -> Local<'a> {
@@ -281,7 +320,8 @@ fn hostile_replies() {
     );
     let p = plan(&[deleted("/dav/c/v.ics", Some("W/\"v\""))], &reply("")).unwrap();
     assert_eq!(p.steps(), [conflict("/dav/c/v.ics", Server::Unknown, true)]);
-    // 507 on the collection: more to fetch, the token not kept.
+    // 507 on the collection: more to fetch, and the token is kept once every
+    // step is done, for the next REPORT to go from (RFC 6578 section 3.6).
     let cut = reply(&format!(
         "{}<D:response><D:href>/dav/c/</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response>",
         member("/dav/c/a.ics", "1")
@@ -290,8 +330,8 @@ fn hostile_replies() {
     let mut p = st.plan(&[], &ms(&cut).unwrap(), &lim()).unwrap();
     assert!(p.truncated);
     p.report(0, 207).unwrap();
-    assert_eq!(p.token(), None);
-    assert!(!st.advance(&p));
+    assert_eq!(p.token(), Some("tok-2"));
+    assert!(st.advance(&p));
     // A member status other than 2xx or 404.
     let odd = reply(
         "<D:response><D:href>/dav/c/a.ics</D:href><D:status>HTTP/1.1 500 Oops</D:status></D:response>",
@@ -347,4 +387,198 @@ fn the_item_cap_holds() {
         state().plan(&local, &empty, &lim()),
         Err(Error::TooMany { .. })
     ));
+}
+
+/// With no token (the first sync, or after a reset) the reply lists every
+/// member: one held at a tag that it leaves out is gone from the server.
+#[test]
+fn a_full_listing_after_a_reset_says_what_is_gone() {
+    let mut st = at("tok-1");
+    let local = [
+        clean("/dav/c/kept.ics", "\"1\""),
+        clean("/dav/c/clean.ics", "\"1\""),
+        dirty("/dav/c/edited.ics", Some("\"1\"")),
+        deleted("/dav/c/binned.ics", Some("\"1\"")),
+        dirty("/dav/c/made.ics", None),
+    ];
+    let listing = ms(&page(&member("/dav/c/kept.ics", "1"), "tok-3", false)).unwrap();
+    // As a delta, what the reply leaves out is unchanged.
+    let p = st.plan(&local, &listing, &lim()).unwrap();
+    assert_eq!(
+        p.steps(),
+        [
+            put("/dav/c/edited.ics", Some("\"1\"")),
+            Step::Delete {
+                href: "/dav/c/binned.ics".into(),
+                if_match: "\"1\"".into()
+            },
+            put("/dav/c/made.ics", None),
+        ]
+    );
+    // After a reset the same reply is the whole collection.
+    st.reset();
+    assert_eq!(st.token(), None);
+    let p = st.plan(&local, &listing, &lim()).unwrap();
+    assert_eq!(
+        p.steps(),
+        [
+            delete_local("/dav/c/clean.ics"),
+            conflict("/dav/c/edited.ics", Server::Gone, false),
+            delete_local("/dav/c/binned.ics"),
+            put("/dav/c/made.ics", None),
+        ]
+    );
+    // And so is the first sync's.
+    assert_eq!(state().plan(&local, &listing, &lim()).unwrap(), p);
+}
+
+/// A full listing cut short goes on in the next pages: a member is gone only
+/// if no page listed it, and only once the last page is in.
+#[test]
+fn a_full_listing_in_pages_is_reconciled_after_the_last() {
+    let mut st = state();
+    let local = [
+        clean("/dav/c/a.ics", "\"1\""),
+        dirty("/dav/c/b.ics", Some("\"1\"")),
+        clean("/dav/c/z.ics", "\"1\""),
+    ];
+    // The first page lists a: b and z may be on the next, so they wait.
+    let one = page(&member("/dav/c/a.ics", "1"), "tok-1", true);
+    let p = st.plan(&local, &ms(&one).unwrap(), &lim()).unwrap();
+    assert!(p.truncated);
+    assert_eq!(p.steps(), []);
+    assert!(st.advance(&p));
+    assert_eq!(st.token(), Some("tok-1"));
+    // The last lists b: a was on the first page, and z on none, so it is gone.
+    let two = page(&member("/dav/c/b.ics", "1"), "tok-2", false);
+    let mut p = st.plan(&local, &ms(&two).unwrap(), &lim()).unwrap();
+    assert_eq!(
+        p.steps(),
+        [
+            put("/dav/c/b.ics", Some("\"1\"")),
+            delete_local("/dav/c/z.ics")
+        ]
+    );
+    finish(&mut p);
+    assert!(st.advance(&p));
+    // From here a reply is a delta again: what it leaves out is unchanged.
+    let now = [
+        clean("/dav/c/a.ics", "\"1\""),
+        clean("/dav/c/b.ics", "\"2\""),
+    ];
+    let p = st
+        .plan(&now, &ms(&page("", "tok-3", false)).unwrap(), &lim())
+        .unwrap();
+    assert_eq!(p.steps(), []);
+    // The members a listing's pages keep count against the item cap.
+    let small = Limits {
+        max_items: 2,
+        ..lim()
+    };
+    let mut st = state();
+    let two_new = format!(
+        "{}{}",
+        member("/dav/c/x.ics", "1"),
+        member("/dav/c/y.ics", "1")
+    );
+    let mut p = st
+        .plan(&[], &ms(&page(&two_new, "tok-1", true)).unwrap(), &small)
+        .unwrap();
+    finish(&mut p);
+    assert!(st.advance(&p));
+    let third = page(&member("/dav/c/w.ics", "1"), "tok-2", true);
+    assert_eq!(
+        st.plan(&[], &ms(&third).unwrap(), &small),
+        Err(Error::TooMany {
+            what: "synced items",
+            max: 2
+        })
+    );
+}
+
+/// A page cut short (507) keeps its token once every step is done, and the
+/// next REPORT goes from it: T0, then T1 cut short, then T2.
+#[test]
+fn a_page_cut_short_keeps_its_token_and_the_next_goes_from_it() {
+    let mut st = at("T0");
+    let local = [clean("/dav/c/a.ics", "\"1\"")];
+    let one = page(
+        &format!(
+            "{}{}",
+            member("/dav/c/a.ics", "2"),
+            member("/dav/c/b.ics", "1")
+        ),
+        "T1",
+        true,
+    );
+    let mut p = st.plan(&local, &ms(&one).unwrap(), &lim()).unwrap();
+    assert!(p.truncated);
+    assert_eq!(p.steps(), [fetch("/dav/c/a.ics"), fetch("/dav/c/b.ics")]);
+    p.report(0, 207).unwrap();
+    assert_eq!(p.token(), None);
+    p.report(1, 207).unwrap();
+    assert_eq!(p.token(), Some("T1"));
+    assert!(st.advance(&p));
+    assert_eq!(st.token(), Some("T1"));
+    let next = st.request(&base(), None, &lim()).unwrap();
+    assert!(
+        body(&next).contains(">T1</D:sync-token>"),
+        "{}",
+        body(&next)
+    );
+    // The second page, from T1, is whole.
+    let local = [
+        clean("/dav/c/a.ics", "\"2\""),
+        clean("/dav/c/b.ics", "\"1\""),
+    ];
+    let two = page(&member("/dav/c/c.ics", "1"), "T2", false);
+    let mut p = st.plan(&local, &ms(&two).unwrap(), &lim()).unwrap();
+    assert!(!p.truncated);
+    assert_eq!(p.steps(), [fetch("/dav/c/c.ics")]);
+    p.report(0, 207).unwrap();
+    assert!(st.advance(&p));
+    assert_eq!(st.token(), Some("T2"));
+}
+
+/// A member with no tag was never uploaded: a change, even if not marked
+/// dirty, so it is uploaded and never fetched over.
+#[test]
+fn a_member_never_uploaded_is_a_change_whatever_dirty_says() {
+    let made = Local {
+        href: "/dav/c/m.ics",
+        etag: None,
+        dirty: false,
+        deleted: false,
+    };
+    let p = plan(&[made], &reply("")).unwrap();
+    assert_eq!(p.steps(), [put("/dav/c/m.ics", None)]);
+    let p = plan(&[made], &reply(&member("/dav/c/m.ics", "1"))).unwrap();
+    assert_eq!(
+        p.steps(),
+        [conflict(
+            "/dav/c/m.ics",
+            Server::Changed("\"1\"".into()),
+            false
+        )]
+    );
+}
+
+/// A DELETE answered 404 did what it was for; a member never uploaded meets
+/// a tombstone with a plain upload, not a conflict.
+#[test]
+fn a_delete_answered_404_is_done_and_a_tombstone_takes_a_new_upload() {
+    let mut p = plan(&[deleted("/dav/c/b.ics", Some("\"1\""))], &reply("")).unwrap();
+    assert_eq!(p.report(0, 404).unwrap(), None);
+    assert_eq!(p.outcomes(), [Outcome::Done]);
+    assert_eq!(p.token(), Some("tok-2"));
+    // A PUT answered 404 still fails.
+    let mut p = plan(&[dirty("/dav/c/a.ics", Some("\"1\""))], &reply("")).unwrap();
+    assert_eq!(p.report(0, 404).unwrap(), None);
+    assert_eq!(p.outcomes(), [Outcome::Failed]);
+    let p = plan(
+        &[dirty("/dav/c/n.ics", None)],
+        &reply(&gone("/dav/c/n.ics")),
+    )
+    .unwrap();
+    assert_eq!(p.steps(), [put("/dav/c/n.ics", None)]);
 }
