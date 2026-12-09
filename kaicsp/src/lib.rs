@@ -127,6 +127,12 @@ pub enum Kind {
     /// A dedicated, shared or service worker's script (`worker-src`,
     /// `child-src`, `script-src`, `default-src`). As for [`Kind::Script`], a
     /// nonce counts, and under `'strict-dynamic'` only a nonce allows it.
+    /// HTML gives a worker's request no nonce, so under `'strict-dynamic'`
+    /// (`script-src 'nonce-abc' 'strict-dynamic' https:`) every worker is
+    /// blocked, where CSP3 allows it, as a worker's request is never
+    /// parser-inserted. That is stricter for compatibility, not security: as
+    /// for a script that a script inserts, that trust is the caller's to
+    /// grant.
     Worker,
     /// An `<object>` or `<embed>` (`object-src`, `default-src`).
     Object,
@@ -243,9 +249,9 @@ impl PolicyList {
     }
 
     /// A `<meta http-equiv="Content-Security-Policy">` element's content: one
-    /// policy, enforced, with `frame-ancestors` dropped. (The caller checks the
-    /// element is in `<head>`; a report-only `<meta>` is ignored by the
-    /// standard and has no method here.)
+    /// policy, enforced, with `frame-ancestors` and `sandbox` dropped. (The
+    /// caller checks the element is in `<head>`; a report-only `<meta>` is
+    /// ignored by the standard and has no method here.)
     pub fn add_meta(&mut self, content: &str) -> Result<(), Error> {
         self.add(content, Disposition::Enforce, true)
     }
@@ -343,7 +349,10 @@ impl PolicyList {
     /// blocks everything, or a policy does), as it might have held one. The
     /// caller applies it, as HTML's sandboxing does; no check here does.
     /// Its `allow-` keywords are not read: a caller that does not read them
-    /// from the header itself sets every sandboxing flag.
+    /// from the header itself sets every sandboxing flag. Read it once the
+    /// headers are added and before any `<meta>` is: HTML sets a document's
+    /// sandboxing from its response's headers, and a `<meta>` that cannot be
+    /// read sets this too, though a `<meta>` never sandboxes.
     pub fn sandbox(&self) -> bool {
         self.blocked
             || self.policies.iter().any(|p| {
