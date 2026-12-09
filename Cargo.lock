@@ -1872,6 +1872,10 @@ name = "kaiexif"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaifind"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaifs"
 version = "0.1.0-dev"
 dependencies = [
