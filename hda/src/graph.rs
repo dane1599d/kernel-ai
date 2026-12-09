@@ -236,7 +236,9 @@ fn to_dac(
                 codec, pin, nid, &parent, &depth, &caps_of, pin_caps, device,
             )?));
         }
-        let passes = matches!(kind, Kind::Pin | Kind::Mixer | Kind::Selector);
+        // Only the start pin is passed through: another pin in a mixer's
+        // or selector's list carries that pin's input, not its output.
+        let passes = matches!(kind, Kind::Mixer | Kind::Selector) || nid == pin;
         if !passes
             || !caps.connection_list()
             || usize::from(depth[usize::from(nid)]) + 1 >= MAX_PATH

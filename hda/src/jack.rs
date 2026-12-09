@@ -410,7 +410,15 @@ impl<H: Host, R: Regs> Controller<H, R> {
             if pin.role != Role::Headphones || !pin.sensed {
                 continue;
             }
-            match graph::path_to(self, &opened.group, pin.nid, dac)? {
+            // A pin whose graph the codec describes badly (a list too long, a
+            // range with no start) is as unreachable as one with no way to
+            // the DAC; a codec that stops answering, or the budget, is not.
+            let path = match graph::path_to(self, &opened.group, pin.nid, dac) {
+                Ok(path) => path,
+                Err(Error::Codec(why)) if why != SETUP_OVER => None,
+                Err(e) => return Err(e),
+            };
+            match path {
                 Some(path) => self.open_hops(&opened.group, &path)?,
                 None => {
                     jacks.pins[i].sensed = false;
