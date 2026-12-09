@@ -15,9 +15,14 @@
 //!
 //! Every number is little-endian. Keys come in strictly rising code-unit
 //! order, as [`Area::export`] writes them, so a duplicate key is seen at once.
+//!
+//! The CRC-32 catches damage (a torn write, a flipped bit), not tampering:
+//! anyone who can write the blob can sign it again. Keep blobs where only the
+//! browser writes, or put them under a MAC. Either way, `restore` checks every
+//! limit, so a forged blob is still held to them.
 
-use crate::Area;
 use crate::area::{Partition, Units};
+use crate::{Area, StorageKey};
 use alloc::vec::Vec;
 
 const MAGIC: &[u8; 4] = b"KSTO";
@@ -40,7 +45,8 @@ pub enum BlobError {
     Checksum,
     /// More entries than [`Limits::max_entries`](crate::Limits::max_entries).
     Count,
-    /// More code units than the quota, or a new partition past the cap.
+    /// More code units than the quota, or more than the site's or the area's
+    /// budget takes.
     Quota,
     /// The same key twice.
     Duplicate,
@@ -116,7 +122,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-impl<K: Ord + Clone> Area<K> {
+impl<K: StorageKey> Area<K> {
     /// `partition` in the byte form above. An empty or absent partition is a
     /// blob with no entries.
     pub fn export(&self, partition: &K) -> Vec<u8> {
@@ -150,15 +156,17 @@ impl<K: Ord + Clone> Area<K> {
         if blob.len() < HEAD + TAIL {
             return Err(BlobError::Truncated);
         }
+        // The checksum first, so a damaged header reads as damage, not as a
+        // blob from another build.
+        let (body, sum) = blob.split_at(blob.len() - TAIL);
+        if crc32(body).to_le_bytes() != sum {
+            return Err(BlobError::Checksum);
+        }
         if &blob[..4] != MAGIC {
             return Err(BlobError::Magic);
         }
         if u16::from_le_bytes([blob[4], blob[5]]) != VERSION {
             return Err(BlobError::Version);
-        }
-        let (body, sum) = blob.split_at(blob.len() - TAIL);
-        if crc32(body).to_le_bytes() != sum {
-            return Err(BlobError::Checksum);
         }
         let mut r = Reader { bytes: &body[6..] };
         let count = r.u32()?;
@@ -186,13 +194,16 @@ impl<K: Ord + Clone> Area<K> {
         if !r.bytes.is_empty() {
             return Err(BlobError::Trailing);
         }
-        if part.map.is_empty() {
-            self.parts.remove(&partition);
-        } else {
-            if !self.parts.contains_key(&partition) && self.parts.len() >= limits.max_partitions {
-                return Err(BlobError::Quota);
-            }
+        let before = self.parts.get(&partition).map(|p| p.units);
+        let after = (!part.map.is_empty()).then_some(part.units);
+        if !self.budget.fits(&limits, &partition, before, after) {
+            return Err(BlobError::Quota);
+        }
+        self.budget.apply(&partition, before, after);
+        if after.is_some() {
             self.parts.insert(partition, part);
+        } else {
+            self.parts.remove(&partition);
         }
         Ok(())
     }

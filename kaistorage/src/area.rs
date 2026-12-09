@@ -1,7 +1,8 @@
 //! An [`Area`]: the partitions of one kind of storage, the documents attached
 //! to them, and the events queued for those documents.
 
-use crate::{Doc, Error, Limits};
+use crate::budget::Budget;
+use crate::{Doc, Error, Limits, StorageKey};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -58,6 +59,19 @@ pub struct Event {
     pub key: Option<Arc<[u16]>>,
     pub old: Option<Arc<[u16]>>,
     pub new: Option<Arc<[u16]>>,
+    /// The writer's URL when it wrote, as the caller tagged the write: the
+    /// StorageEvent's `url`, which can't be rebuilt when the event is drained.
+    pub url: Arc<str>,
+}
+
+impl Event {
+    /// The code units the event keeps alive.
+    fn units(&self) -> usize {
+        [&self.key, &self.old, &self.new]
+            .iter()
+            .map(|u| u.as_ref().map_or(0, |u| u.len()))
+            .sum()
+    }
 }
 
 /// What [`Area::drain`] hands a document.
@@ -72,20 +86,24 @@ pub struct Drained {
 struct Attached<K> {
     partition: K,
     queued: Drained,
+    /// The code units the queued events keep alive, held to twice the quota.
+    units: usize,
 }
 
 /// One kind of storage (localStorage or sessionStorage): its partitions, keyed
 /// by the caller's `K`, and the documents that use them.
-pub struct Area<K> {
+pub struct Area<K: StorageKey> {
     limits: Limits,
     pub(crate) parts: BTreeMap<K, Partition>,
+    /// What each site and the whole area hold.
+    pub(crate) budget: Budget<K::Site>,
     docs: BTreeMap<Doc, Attached<K>>,
     /// The documents attached to each partition, so an event costs one step
     /// per document that gets it, not one per document attached anywhere.
     watchers: BTreeMap<K, Vec<Doc>>,
 }
 
-impl<K: Ord + Clone> Area<K> {
+impl<K: StorageKey> Area<K> {
     /// An empty area. The quota and the entry cap are held to `u32::MAX`, as
     /// the byte form counts in `u32`.
     pub fn new(mut limits: Limits) -> Self {
@@ -94,6 +112,7 @@ impl<K: Ord + Clone> Area<K> {
         Area {
             limits,
             parts: BTreeMap::new(),
+            budget: Budget::default(),
             docs: BTreeMap::new(),
             watchers: BTreeMap::new(),
         }
@@ -104,10 +123,15 @@ impl<K: Ord + Clone> Area<K> {
     }
 
     /// Attaches `doc` to `partition`. A document already attached elsewhere
-    /// is moved, and its queued events are dropped.
+    /// is moved, and its queued events are dropped. Attaching it again to its
+    /// own partition changes nothing.
     pub fn attach(&mut self, doc: Doc, partition: K) -> Result<(), Error> {
-        if !self.docs.contains_key(&doc) && self.docs.len() >= self.limits.max_documents {
-            return Err(Error::TooManyDocuments);
+        match self.docs.get(&doc) {
+            Some(a) if a.partition == partition => return Ok(()),
+            None if self.docs.len() >= self.limits.max_documents => {
+                return Err(Error::TooManyDocuments);
+            }
+            _ => {}
         }
         self.detach(doc);
         self.watchers
@@ -115,7 +139,14 @@ impl<K: Ord + Clone> Area<K> {
             .or_default()
             .push(doc);
         let queued = Drained::default();
-        self.docs.insert(doc, Attached { partition, queued });
+        self.docs.insert(
+            doc,
+            Attached {
+                partition,
+                queued,
+                units: 0,
+            },
+        );
         Ok(())
     }
 
@@ -164,15 +195,23 @@ impl<K: Ord + Clone> Area<K> {
         self.parts.get(partition).map_or(0, |p| p.units)
     }
 
-    /// `setItem`. Setting the value a key already has changes nothing and
-    /// sends no event.
-    pub fn set(&mut self, doc: Doc, key: &[u16], value: &[u16]) -> Result<(), Error> {
+    /// The code units the whole area holds, of [`Limits::area_quota`].
+    pub fn used_total(&self) -> usize {
+        self.budget.units()
+    }
+
+    /// `setItem`, from `doc` at `url`. Setting the value a key already has
+    /// changes nothing and sends no event.
+    pub fn set(
+        &mut self,
+        doc: Doc,
+        url: &Arc<str>,
+        key: &[u16],
+        value: &[u16],
+    ) -> Result<(), Error> {
         let partition = self.partition_of(doc)?.clone();
         let limits = self.limits;
         let part = self.parts.get(&partition);
-        if part.is_none() && self.parts.len() >= limits.max_partitions {
-            return Err(Error::QuotaExceeded);
-        }
         let found = part.and_then(|p| p.map.get_key_value(key));
         if found.is_some_and(|(_, old)| **old == *value) {
             return Ok(());
@@ -188,7 +227,11 @@ impl<K: Ord + Clone> Area<K> {
             .and_then(|n| n.checked_add(value.len()))
             .filter(|n| *n <= limits.quota);
         let counted = found.is_some() || entries < limits.max_entries;
-        let Some(units) = units.filter(|_| counted) else {
+        let before = part.map(|p| p.units);
+        let Some(units) = units
+            .filter(|_| counted)
+            .filter(|n| self.budget.fits(&limits, &partition, before, Some(*n)))
+        else {
             return Err(Error::QuotaExceeded);
         };
         let (key, old) = match found {
@@ -196,6 +239,7 @@ impl<K: Ord + Clone> Area<K> {
             None => (Units::from(key), None),
         };
         let value = Units::from(value);
+        self.budget.apply(&partition, before, Some(units));
         let part = self.parts.entry(partition.clone()).or_default();
         part.units = units;
         part.map.insert(key.clone(), value.clone());
@@ -207,13 +251,15 @@ impl<K: Ord + Clone> Area<K> {
             key: Some(key),
             old,
             new: Some(value),
+            url: url.clone(),
         };
         self.send(&partition, doc, event);
         Ok(())
     }
 
-    /// `removeItem`. Removing a key that is not there sends no event.
-    pub fn remove(&mut self, doc: Doc, key: &[u16]) -> Result<(), Error> {
+    /// `removeItem`, from `doc` at `url`. Removing a key that is not there
+    /// sends no event.
+    pub fn remove(&mut self, doc: Doc, url: &Arc<str>, key: &[u16]) -> Result<(), Error> {
         let partition = self.partition_of(doc)?.clone();
         let Some(part) = self.parts.get_mut(&partition) else {
             return Ok(());
@@ -221,28 +267,35 @@ impl<K: Ord + Clone> Area<K> {
         let Some((key, old)) = part.map.remove_entry(key) else {
             return Ok(());
         };
+        let before = part.units;
         part.units -= key.len() + old.len();
         part.cursor = RefCell::new(None);
-        if part.map.is_empty() {
+        let after = (!part.map.is_empty()).then_some(part.units);
+        if after.is_none() {
             self.parts.remove(&partition);
         }
+        self.budget.apply(&partition, Some(before), after);
         let event = Event {
             key: Some(key),
             old: Some(old),
             new: None,
+            url: url.clone(),
         };
         self.send(&partition, doc, event);
         Ok(())
     }
 
-    /// `clear`. Clearing an empty partition sends no event.
-    pub fn clear(&mut self, doc: Doc) -> Result<(), Error> {
+    /// `clear`, from `doc` at `url`. Clearing an empty partition sends no
+    /// event.
+    pub fn clear(&mut self, doc: Doc, url: &Arc<str>) -> Result<(), Error> {
         let partition = self.partition_of(doc)?.clone();
-        if self.parts.remove(&partition).is_some() {
+        if let Some(gone) = self.parts.remove(&partition) {
+            self.budget.apply(&partition, Some(gone.units), None);
             let event = Event {
                 key: None,
                 old: None,
                 new: None,
+                url: url.clone(),
             };
             self.send(&partition, doc, event);
         }
@@ -255,25 +308,34 @@ impl<K: Ord + Clone> Area<K> {
             return;
         };
         let cap = self.limits.max_queued;
+        // An event holds at most a key and a value that fit the quota, and the
+        // old value, which did too: twice the quota always takes the newest.
+        let cap_units = self.limits.quota.saturating_mul(2);
+        let units = event.units();
         for doc in list.iter().filter(|d| **d != writer) {
             let Some(attached) = self.docs.get_mut(doc) else {
                 continue;
             };
-            let q = &mut attached.queued;
-            if q.events.len() >= cap {
-                q.missed = q.missed.saturating_add(1);
-                if q.events.pop_front().is_none() {
-                    // A cap of 0: nothing is ever queued.
-                    continue;
-                }
+            if cap == 0 {
+                attached.queued.missed = attached.queued.missed.saturating_add(1);
+                continue;
             }
-            q.events.push_back(event.clone());
+            while attached.queued.events.len() >= cap || attached.units + units > cap_units {
+                let Some(oldest) = attached.queued.events.pop_front() else {
+                    break;
+                };
+                attached.units -= oldest.units();
+                attached.queued.missed = attached.queued.missed.saturating_add(1);
+            }
+            attached.units += units;
+            attached.queued.events.push_back(event.clone());
         }
     }
 
     /// The events queued for `doc`, which are then forgotten.
     pub fn drain(&mut self, doc: Doc) -> Result<Drained, Error> {
         let attached = self.docs.get_mut(&doc).ok_or(Error::NoDocument)?;
+        attached.units = 0;
         Ok(core::mem::take(&mut attached.queued))
     }
 
@@ -281,12 +343,29 @@ impl<K: Ord + Clone> Area<K> {
     /// every partition `matches` picks, and the events queued about them, as
     /// those carry their values. Documents stay attached, and no event is sent.
     /// The number of partitions that held anything.
+    ///
+    /// What to match is the caller's, as only it knows its key:
+    ///
+    /// - The `Clear-Site-Data` header clears the response's origin within the
+    ///   partition it was fetched in: an origin's storage as a third party
+    ///   under other top-level sites is left alone.
+    /// - The user's "clear this site" takes every key where either the
+    ///   top-level site or the origin's site is that site, so the site's
+    ///   storage as a third party goes too.
     pub fn clear_site_data(&mut self, mut matches: impl FnMut(&K) -> bool) -> usize {
         let before = self.parts.len();
-        self.parts.retain(|k, _| !matches(k));
+        let budget = &mut self.budget;
+        self.parts.retain(|k, p| {
+            let keep = !matches(k);
+            if !keep {
+                budget.apply(k, Some(p.units), None);
+            }
+            keep
+        });
         for attached in self.docs.values_mut() {
             if matches(&attached.partition) {
                 attached.queued = Drained::default();
+                attached.units = 0;
             }
         }
         before - self.parts.len()
@@ -314,15 +393,19 @@ impl<K: Ord + Clone> Area<K> {
     /// values are shared, not copied, until either side changes them. No
     /// event is sent.
     pub fn copy(&mut self, from: &K, to: K) -> Result<(), Error> {
+        let before = self.parts.get(&to).map(|p| p.units);
         let Some(part) = self.parts.get(from) else {
             self.parts.remove(&to);
+            self.budget.apply(&to, before, None);
             return Ok(());
         };
-        if !self.parts.contains_key(&to) && self.parts.len() >= self.limits.max_partitions {
+        let after = Some(part.units);
+        if !self.budget.fits(&self.limits, &to, before, after) {
             return Err(Error::QuotaExceeded);
         }
         let mut copy = part.clone();
         copy.cursor = RefCell::new(None);
+        self.budget.apply(&to, before, after);
         self.parts.insert(to, copy);
         Ok(())
     }

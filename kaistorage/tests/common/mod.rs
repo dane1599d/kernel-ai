@@ -3,6 +3,15 @@
 #![allow(dead_code)]
 
 use kaistorage::{Area, Doc, Limits};
+use std::sync::{Arc, LazyLock};
+
+static URL: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("https://example.com/page"));
+
+/// The URL every test write is tagged with. Made once, so a clone of it
+/// allocates nothing.
+pub fn url() -> Arc<str> {
+    URL.clone()
+}
 
 /// `s` as UTF-16 code units.
 pub fn u(s: &str) -> Vec<u16> {
@@ -21,6 +30,7 @@ pub const D3: Doc = Doc(3);
 
 /// An area with `limits`, D1 and D2 attached to A, and D3 to B.
 pub fn area_with(limits: Limits) -> Area<Key> {
+    url();
     let mut area = Area::new(limits);
     area.attach(D1, A).unwrap();
     area.attach(D2, A).unwrap();

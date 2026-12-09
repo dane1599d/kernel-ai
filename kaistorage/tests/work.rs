@@ -16,7 +16,7 @@ const MIB: usize = 1 << 20;
 fn full() -> Area<Key> {
     let mut a = area();
     for unit in 0..=u16::MAX {
-        a.set(D1, &[unit], &[]).unwrap();
+        a.set(D1, &url(), &[unit], &[]).unwrap();
     }
     a
 }
@@ -46,29 +46,29 @@ fn a_write_costs_its_units_once_however_many_documents_hear_it() {
         a.attach(Doc(d), A).unwrap();
     }
     let value = vec![b'v' as u16; MIB / 2];
-    let ((), peak) = hostile::peak_alloc(|| a.set(D1, &u("k"), &value).unwrap());
+    let ((), peak) = hostile::peak_alloc(|| a.set(D1, &url(), &u("k"), &value).unwrap());
     // The value once (1 MiB), the key, a map node, and for each of the 1,001
-    // other documents a first queue of four events of three slice pointers.
-    assert!(peak < MIB + 1_001 * 4 * 48 + 4096, "{peak} bytes");
+    // other documents a first queue of four events of four slice pointers.
+    assert!(peak < MIB + 1_001 * 4 * 64 + 4096, "{peak} bytes");
     assert_eq!(a.drain(Doc(500)).unwrap().events.len(), 1);
 }
 
 #[test]
 fn a_refused_write_copies_nothing() {
     let mut a = area();
-    a.set(D1, &u("k"), &u("v")).unwrap();
+    a.set(D1, &url(), &u("k"), &u("v")).unwrap();
     let over = vec![1u16; Limits::default().quota + 1];
     for (key, value) in [
         (&over[..], &[][..]),
         (&[2], &over[..]),
         (&u("k")[..], &over[..]),
     ] {
-        let (r, peak) = hostile::peak_alloc(|| a.set(D1, key, value));
+        let (r, peak) = hostile::peak_alloc(|| a.set(D1, &url(), key, value));
         assert_eq!(r, Err(Error::QuotaExceeded));
         assert_eq!(peak, 0);
     }
     // A partition the refused write would have started is not left behind.
-    let (r, peak) = hostile::peak_alloc(|| a.set(D3, &over, &[]));
+    let (r, peak) = hostile::peak_alloc(|| a.set(D3, &url(), &over, &[]));
     assert_eq!(r, Err(Error::QuotaExceeded));
     assert_eq!(peak, 0);
     assert_eq!(a.export(&B), area().export(&B));
@@ -79,7 +79,8 @@ fn a_flood_holds_at_most_the_queue_cap_of_events() {
     let mut a = area();
     let ((), peak) = hostile::peak_alloc(|| {
         for i in 0..100_000u32 {
-            a.set(D1, &u("key"), &u(&format!("{i:08}"))).unwrap();
+            a.set(D1, &url(), &u("key"), &u(&format!("{i:08}")))
+                .unwrap();
         }
     });
     // Each queued event keeps its old and new values (8 units and a count
@@ -93,8 +94,8 @@ fn a_flood_holds_at_most_the_queue_cap_of_events() {
 fn copy_shares_keys_and_values() {
     let mut a = area();
     let value = vec![1u16; MIB];
-    a.set(D1, &u("a"), &value).unwrap();
-    a.set(D1, &u("b"), &value).unwrap();
+    a.set(D1, &url(), &u("a"), &value).unwrap();
+    a.set(D1, &url(), &u("b"), &value).unwrap();
     let (r, peak) = hostile::peak_alloc(|| a.copy(&A, B));
     r.unwrap();
     assert!(peak < 4096, "{peak} bytes");
@@ -148,4 +149,24 @@ fn claimed_counts_and_lengths_are_never_allocated() {
         assert!(r.is_err());
         assert!(peak < 256, "{peak} bytes for {r:?}");
     }
+}
+
+#[test]
+fn a_document_that_never_drains_pins_no_more_than_twice_the_quota() {
+    let quota = 1 << 20;
+    let mut a = area_with(Limits {
+        quota,
+        ..Limits::default()
+    });
+    let values = [vec![1u16; quota - 1], vec![2u16; quota - 1]];
+    let ((), peak) = hostile::peak_alloc(|| {
+        for i in 0..200 {
+            a.set(D1, &url(), &[0], &values[i % 2]).unwrap();
+        }
+    });
+    // The partition's value, the queue's old and new ones (up to twice the
+    // quota), and the next value being copied: four values of 2 MiB, not
+    // the two hundred a count cap alone would keep.
+    assert!(peak < 4 * 2 * quota + (64 << 10), "{peak} bytes");
+    assert_eq!(a.drain(D2).unwrap().missed, 199);
 }

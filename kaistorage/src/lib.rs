@@ -3,8 +3,15 @@
 //! The browser app holds one [`Area`] for localStorage and one for
 //! sessionStorage. Each is a set of partitions, and a partition is a sorted map
 //! of keys to values. The partition key is a type the caller picks, so this
-//! crate never looks inside a URL. For localStorage it is the storage key (site
-//! and origin), and for sessionStorage it also names the browsing session.
+//! crate never looks inside a URL. For localStorage it is the storage key (the
+//! top-level site and the origin), and for sessionStorage it also names the
+//! browsing session. The key gives its site through [`StorageKey`], and each
+//! site has its own budget of partitions and code units, so one site can't
+//! use up, or measure, what other sites can store.
+//!
+//! An opaque origin (a sandboxed frame, a `data:` document) has no storage:
+//! the HTML standard throws a `SecurityError` there, and the caller must never
+//! make a key for one.
 //!
 //! Keys and values are DOM strings, so they are sequences of UTF-16 code units
 //! (`&[u16]`). A lone surrogate is kept as it is, and never replaced or
@@ -22,14 +29,17 @@
 //! [`Area::export`] writes a partition as a versioned, checksummed byte form for
 //! the caller to keep on disk, and [`Area::restore`] reads it back. Every
 //! limit is checked as it reads, so a damaged or hostile blob is refused whole,
-//! and the partition keeps what it held before.
+//! and the partition keeps what it held before. The checksum catches damage,
+//! not tampering: keep blobs where only the browser writes.
 //!
 //! What the HTML standard leaves to the user agent:
 //!
 //! - `key(n)` walks keys in code-unit order. The order stays fixed while no key
 //!   is added or removed, as the standard asks.
 //! - The defaults in [`Limits`] are 5 Mi code units per partition (10 MiB of
-//!   UTF-16), 65,536 entries per partition and 4,096 partitions.
+//!   UTF-16), 65,536 entries per partition, 256 partitions and 20 Mi code
+//!   units per site, and 4,096 partitions and 256 Mi code units (512 MiB) for
+//!   the whole area.
 
 #![no_std]
 
@@ -41,8 +51,28 @@ mod blob;
 pub use area::{Area, Drained, Event};
 pub use blob::BlobError;
 
-/// A document, as the caller numbers them: one per window or worker global
-/// that can see storage.
+mod budget;
+
+/// A partition key, and the site it belongs to: each site's partitions and
+/// code units are counted against its own budget.
+pub trait StorageKey: Ord + Clone {
+    type Site: Ord + Clone;
+    /// The site whose budget this partition uses. For a key of top-level
+    /// site and origin, the top-level site: a third-party frame's storage
+    /// counts against the page that embeds it.
+    fn site(&self) -> &Self::Site;
+}
+
+/// A `(site, origin)` key: the first field is the site.
+impl<S: Ord + Clone, O: Ord + Clone> StorageKey for (S, O) {
+    type Site = S;
+    fn site(&self) -> &S {
+        &self.0
+    }
+}
+
+/// A document, as the caller numbers them: one per window that can see
+/// storage. Storage is on Window only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Doc(pub u64);
 
@@ -54,12 +84,22 @@ pub struct Limits {
     /// The entries in one partition, so a quota spent on one-unit keys cannot
     /// hold millions of map nodes.
     pub max_entries: usize,
-    /// The partitions that hold anything. A write that would start one more
-    /// is refused, so the partitions can't grow without bound.
+    /// The partitions of one site that hold anything. A write that would
+    /// start one more is refused.
+    pub max_site_partitions: usize,
+    /// The code units of all of one site's partitions, so a site can't spread
+    /// itself over many origins (a1.example, a2.example ...) to pass the quota.
+    pub site_quota: usize,
+    /// The partitions that hold anything, over every site. A memory bound
+    /// only: it is shared, so it sits well above what any site reaches.
     pub max_partitions: usize,
+    /// The code units of the whole area. A memory bound, shared as
+    /// `max_partitions` is.
+    pub area_quota: usize,
     /// The documents attached at once.
     pub max_documents: usize,
-    /// The events queued for one document. Past it the oldest is dropped and
+    /// The events queued for one document. Past it, or past twice the quota
+    /// in code units the queued events keep alive, the oldest is dropped and
     /// counted in [`Drained::missed`].
     pub max_queued: usize,
 }
@@ -69,7 +109,10 @@ impl Default for Limits {
         Limits {
             quota: 5 << 20,
             max_entries: 1 << 16,
+            max_site_partitions: 1 << 8,
+            site_quota: 20 << 20,
             max_partitions: 1 << 12,
+            area_quota: 256 << 20,
             max_documents: 1 << 12,
             max_queued: 1 << 10,
         }
@@ -79,8 +122,8 @@ impl Default for Limits {
 /// Why a call on an [`Area`] was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The write would cross the quota, the entry cap or the partition cap.
-    /// Nothing was changed.
+    /// The write would cross the quota, the entry cap, or the site's or the
+    /// area's budget. Nothing was changed.
     QuotaExceeded,
     /// The document is not attached.
     NoDocument,

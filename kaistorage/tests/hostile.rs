@@ -16,9 +16,9 @@ fn lone_surrogates_are_kept_as_code_units() {
     let high: &[u16] = &[0xD800];
     let pair: &[u16] = &[0xD800, 0xDC00];
     let low_then_high: &[u16] = &[0xDC00, 0xD800];
-    a.set(D1, high, low_then_high).unwrap();
-    a.set(D1, pair, high).unwrap();
-    a.set(D1, &[0xDC00], &[]).unwrap();
+    a.set(D1, &url(), high, low_then_high).unwrap();
+    a.set(D1, &url(), pair, high).unwrap();
+    a.set(D1, &url(), &[0xDC00], &[]).unwrap();
     assert_eq!(a.length(D1), Ok(3));
     assert_eq!(a.get(D1, high), Ok(Some(low_then_high)));
     assert_eq!(a.get(D1, pair), Ok(Some(high)));
@@ -26,7 +26,7 @@ fn lone_surrogates_are_kept_as_code_units() {
     assert_eq!(a.get(D1, &[0xFFFD]), Ok(None));
     assert_eq!(a.used(&A), 1 + 2 + 2 + 1 + 1);
     let bytes = a.export(&A);
-    a.clear(D1).unwrap();
+    a.clear(D1, &url()).unwrap();
     a.restore(A, &bytes).unwrap();
     assert_eq!(a.get(D1, pair), Ok(Some(high)));
     assert_eq!(a.export(&A), bytes);
@@ -37,20 +37,20 @@ fn one_key_at_the_quota() {
     let quota = Limits::default().quota;
     let mut a = area();
     let key = vec![b'k' as u16; quota];
-    a.set(D1, &key, &[]).unwrap();
+    a.set(D1, &url(), &key, &[]).unwrap();
     assert_eq!(a.used(&A), quota);
-    assert_eq!(a.set(D1, &key, &[1]), Err(Error::QuotaExceeded));
-    assert_eq!(a.set(D1, &[1], &[]), Err(Error::QuotaExceeded));
+    assert_eq!(a.set(D1, &url(), &key, &[1]), Err(Error::QuotaExceeded));
+    assert_eq!(a.set(D1, &url(), &[1], &[]), Err(Error::QuotaExceeded));
     assert_eq!(a.get(D1, &key), Ok(Some(&[][..])));
-    a.remove(D1, &key).unwrap();
+    a.remove(D1, &url(), &key).unwrap();
     let over = vec![b'k' as u16; quota + 1];
-    assert_eq!(a.set(D1, &over, &[]), Err(Error::QuotaExceeded));
-    assert_eq!(a.set(D1, &[], &over), Err(Error::QuotaExceeded));
+    assert_eq!(a.set(D1, &url(), &over, &[]), Err(Error::QuotaExceeded));
+    assert_eq!(a.set(D1, &url(), &[], &over), Err(Error::QuotaExceeded));
     assert_eq!(a.length(D1), Ok(0));
     // A blob of that one key restores, and one unit more does not.
-    a.set(D1, &key, &[]).unwrap();
+    a.set(D1, &url(), &key, &[]).unwrap();
     let bytes = a.export(&A);
-    a.clear(D1).unwrap();
+    a.clear(D1, &url()).unwrap();
     a.restore(A, &bytes).unwrap();
     assert_eq!(a.used(&A), quota);
     let more = blob(1, 1, &[(&over, &[])]);
@@ -65,7 +65,7 @@ fn quota_sums_that_would_overflow_are_refused() {
     });
     // Area::new holds the quota to u32, so a blob's lengths never sum past it.
     assert_eq!(a.limits().quota, u32::MAX as usize);
-    a.set(D1, &[1], &[2]).unwrap();
+    a.set(D1, &url(), &[1], &[2]).unwrap();
 }
 
 #[test]
@@ -74,13 +74,13 @@ fn every_one_unit_key_meets_the_entry_cap() {
     let cap = Limits::default().max_entries;
     assert_eq!(cap, 1 << 16);
     for unit in 0..=u16::MAX {
-        a.set(D1, &[unit], &[]).unwrap();
+        a.set(D1, &url(), &[unit], &[]).unwrap();
     }
     assert_eq!(a.length(D1), Ok(cap));
-    assert_eq!(a.set(D1, &[0, 0], &[]), Err(Error::QuotaExceeded));
-    assert_eq!(a.set(D1, &[], &[]), Err(Error::QuotaExceeded));
+    assert_eq!(a.set(D1, &url(), &[0, 0], &[]), Err(Error::QuotaExceeded));
+    assert_eq!(a.set(D1, &url(), &[], &[]), Err(Error::QuotaExceeded));
     // Values of keys there are still written.
-    a.set(D1, &[7], &[7]).unwrap();
+    a.set(D1, &url(), &[7], &[7]).unwrap();
     for n in 0..cap {
         assert_eq!(a.key(D1, n), Ok(Some(&[n as u16][..])));
     }
@@ -95,16 +95,16 @@ fn key_n_past_the_length() {
     for n in [0, 1, usize::MAX] {
         assert_eq!(a.key(D1, n), Ok(None));
     }
-    a.set(D1, &u("k"), &u("v")).unwrap();
+    a.set(D1, &url(), &u("k"), &u("v")).unwrap();
     assert_eq!(a.key(D1, 0), Ok(Some(&u("k")[..])));
     for n in [1, 2, usize::MAX - 1, usize::MAX] {
         assert_eq!(a.key(D1, n), Ok(None));
     }
     // The walk's cursor at usize::MAX - 1 or MAX never wraps to 0.
-    a.set(D1, &u("j"), &u("v")).unwrap();
+    a.set(D1, &url(), &u("j"), &u("v")).unwrap();
     assert_eq!(a.key(D1, 1), Ok(Some(&u("k")[..])));
     assert_eq!(a.key(D1, 0), Ok(Some(&u("j")[..])));
-    a.remove(D1, &u("j")).unwrap();
+    a.remove(D1, &url(), &u("j")).unwrap();
     assert_eq!(a.key(D1, 1), Ok(None));
 }
 
@@ -113,7 +113,7 @@ fn a_flood_from_one_document_is_capped_per_reader() {
     let limits = Limits::default();
     let mut a = area();
     for i in 0..100_000u32 {
-        a.set(D1, &u("k"), &u(&i.to_string())).unwrap();
+        a.set(D1, &url(), &u("k"), &u(&i.to_string())).unwrap();
     }
     let drained = a.drain(D2).unwrap();
     assert_eq!(drained.events.len(), limits.max_queued);
@@ -129,26 +129,32 @@ fn a_flood_from_one_document_is_capped_per_reader() {
 #[test]
 fn many_documents_and_partitions_meet_their_caps() {
     let limits = Limits::default();
-    let mut a: Area<u32> = Area::new(limits);
+    let mut a: Area<(u32, u32)> = Area::new(limits);
     for d in 0..limits.max_documents as u64 {
-        a.attach(Doc(d), d as u32).unwrap();
+        a.attach(Doc(d), (d as u32, 0)).unwrap();
     }
-    assert_eq!(a.attach(Doc(u64::MAX), 0), Err(Error::TooManyDocuments));
+    assert_eq!(
+        a.attach(Doc(u64::MAX), (0, 0)),
+        Err(Error::TooManyDocuments)
+    );
     for d in 0..limits.max_partitions as u64 {
-        a.set(Doc(d), &[1], &[]).unwrap();
+        a.set(Doc(d), &url(), &[1], &[]).unwrap();
     }
     a.detach(Doc(0));
-    a.attach(Doc(u64::MAX), u32::MAX).unwrap();
-    assert_eq!(a.set(Doc(u64::MAX), &[1], &[]), Err(Error::QuotaExceeded));
+    a.attach(Doc(u64::MAX), (u32::MAX, 0)).unwrap();
+    assert_eq!(
+        a.set(Doc(u64::MAX), &url(), &[1], &[]),
+        Err(Error::QuotaExceeded)
+    );
     assert_eq!(a.length(Doc(u64::MAX)), Ok(0));
 }
 
 /// A blob of a few entries to cut, grow, mutate and sweep.
 fn sample() -> Vec<u8> {
     let mut a = area();
-    a.set(D1, &u("theme"), &u("dark")).unwrap();
-    a.set(D1, &u("cart"), &u("[1,2,3]")).unwrap();
-    a.set(D1, &[0xD800], &[0xDFFF]).unwrap();
+    a.set(D1, &url(), &u("theme"), &u("dark")).unwrap();
+    a.set(D1, &url(), &u("cart"), &u("[1,2,3]")).unwrap();
+    a.set(D1, &url(), &[0xD800], &[0xDFFF]).unwrap();
     a.export(&A)
 }
 
@@ -156,7 +162,7 @@ fn sample() -> Vec<u8> {
 /// and the entry is still there, or it is taken and exports as it came.
 fn check(bytes: &[u8]) -> Result<(), BlobError> {
     let mut a = area();
-    a.set(D1, &u("keep"), &u("me")).unwrap();
+    a.set(D1, &url(), &u("keep"), &u("me")).unwrap();
     let before = a.export(&A);
     match a.restore(A, bytes) {
         Ok(()) => assert_eq!(a.export(&A), bytes),

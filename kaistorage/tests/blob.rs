@@ -15,8 +15,8 @@ fn an_empty_partition_is_a_header_and_a_checksum() {
 #[test]
 fn export_writes_the_layout_byte_for_byte() {
     let mut a = area();
-    a.set(D1, &u("b"), &u("é")).unwrap();
-    a.set(D1, &u("a"), &u("")).unwrap();
+    a.set(D1, &url(), &u("b"), &u("é")).unwrap();
+    a.set(D1, &url(), &u("a"), &u("")).unwrap();
     let mut want = b"KSTO\x01\x00\x02\x00\x00\x00".to_vec();
     want.extend_from_slice(b"\x01\x00\x00\x00a\x00\x00\x00\x00\x00");
     want.extend_from_slice(b"\x01\x00\x00\x00b\x00\x01\x00\x00\x00\xe9\x00");
@@ -27,10 +27,10 @@ fn export_writes_the_layout_byte_for_byte() {
 fn restore_reads_back_what_export_wrote() {
     let mut a = area();
     let units: Vec<u16> = (0..=u16::MAX).collect();
-    a.set(D1, &u("k"), &u("v")).unwrap();
-    a.set(D1, &u("every unit"), &units).unwrap();
-    a.set(D1, &u(""), &u("empty key")).unwrap();
-    a.set(D1, &[0xD800], &[0xDC00, 0xD800]).unwrap();
+    a.set(D1, &url(), &u("k"), &u("v")).unwrap();
+    a.set(D1, &url(), &u("every unit"), &units).unwrap();
+    a.set(D1, &url(), &u(""), &u("empty key")).unwrap();
+    a.set(D1, &url(), &[0xD800], &[0xDC00, 0xD800]).unwrap();
     let bytes = a.export(&A);
     let mut b: Area<Key> = Area::new(Limits::default());
     b.attach(D3, B).unwrap();
@@ -45,7 +45,7 @@ fn restore_reads_back_what_export_wrote() {
 #[test]
 fn restore_replaces_the_map_and_sends_no_event() {
     let mut a = area();
-    a.set(D1, &u("old"), &u("x")).unwrap();
+    a.set(D1, &url(), &u("old"), &u("x")).unwrap();
     a.drain(D2).unwrap();
     a.restore(A, &blob(1, 1, &[(&u("new"), &u("y"))])).unwrap();
     assert_eq!(a.get(D1, &u("old")), Ok(None));
@@ -59,7 +59,7 @@ fn restore_replaces_the_map_and_sends_no_event() {
 #[test]
 fn a_refused_blob_leaves_the_partition_as_it_was() {
     let mut a = area();
-    a.set(D1, &u("k"), &u("v")).unwrap();
+    a.set(D1, &url(), &u("k"), &u("v")).unwrap();
     let before = a.export(&A);
     let mut bad = a.export(&A);
     bad[12] ^= 1;
@@ -73,9 +73,16 @@ fn a_refused_blob_leaves_the_partition_as_it_was() {
 fn header_errors_are_named() {
     let a_blob = blob(1, 0, &[]);
     let mut a = area();
-    let mut magic = a_blob.clone();
+    let mut magic = a_blob[..a_blob.len() - 4].to_vec();
     magic[0] = b'k';
-    assert_eq!(a.restore(A, &magic), Err(BlobError::Magic));
+    assert_eq!(a.restore(A, &sign(magic.clone())), Err(BlobError::Magic));
+    // The checksum is read first: a damaged header is damage, not another
+    // format or a newer build's version.
+    magic.extend_from_slice(&a_blob[a_blob.len() - 4..]);
+    assert_eq!(a.restore(A, &magic), Err(BlobError::Checksum));
+    let mut version = a_blob.clone();
+    version[4] = 2;
+    assert_eq!(a.restore(A, &version), Err(BlobError::Checksum));
     assert_eq!(a.restore(A, &blob(2, 0, &[])), Err(BlobError::Version));
     assert_eq!(a.restore(A, &blob(0, 0, &[])), Err(BlobError::Version));
     assert_eq!(a.restore(A, &a_blob[..13]), Err(BlobError::Truncated));
