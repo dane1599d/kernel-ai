@@ -95,10 +95,32 @@ fn an_extension_kaisniff_does_not_know_does_not_beat_a_strong_sniff() {
     // (No default is set for sh.)
     assert_eq!(res.action, Action::Ask);
     assert_eq!(res.apps, ["runner"]);
-    // An extension nobody opens has nothing to mismatch with.
+    // An extension nobody opens does not vouch for the content either: asked,
+    // marked, with the browser as the suggestion.
     let res = r.resolve("a.zzz", facts("text/html", Unknown)).unwrap();
+    assert!(res.mismatch);
+    assert_eq!(res.action, Action::Ask);
+    assert_eq!(res.suggested.as_deref(), Some("browser"));
+    // No extension at all is not an unknown one.
+    let res = r.resolve("README", facts("text/html", Unknown)).unwrap();
     assert!(!res.mismatch);
     assert_eq!(res.action, Action::Open("browser".into()));
+}
+
+/// The extension's default is an app that does not itself open the content's
+/// type, though another app of the extension does: it asks.
+#[test]
+fn an_extension_default_that_does_not_open_the_content_asks() {
+    let mut r = reg();
+    r.add("viewer", &["htm"], &[]).unwrap();
+    r.set_default(k("htm"), "viewer").unwrap();
+    let res = r.resolve("a.htm", facts("text/html", Unknown)).unwrap();
+    assert!(res.mismatch);
+    assert_eq!(res.action, Action::Ask);
+    assert_eq!(res.apps, ["browser"]);
+    // With kaisniff vouching for the extension, the default stands.
+    let res = r.resolve("a.htm", facts("text/html", Agrees)).unwrap();
+    assert_eq!(res.action, Action::Open("viewer".into()));
 }
 
 #[test]

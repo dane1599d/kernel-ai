@@ -13,7 +13,9 @@
 //! [`Resolution::suggested`]. An extension kaisniff does not know
 //! ([`ExtVerdict::Unknown`]: `exe`, `sh`, `epub`...) is held to the same
 //! rule: if the content is a strong type and none of the extension's apps
-//! declare it, that is a mismatch too.
+//! declare it (none installed at all included), that is a mismatch too, and an
+//! extension's default that does not itself declare the content's type is not
+//! opened without asking.
 //!
 //! **Weak sniffs.** `text/plain`, `application/zip` and `text/xml` say little:
 //! every text file, every unrefined zip. When the extension does not
@@ -23,9 +25,9 @@
 //! **Names.** The extension is the text after the last `.`, in any case, and
 //! only that: `a.jpg.exe` is `exe`. A name whose end is not a plain extension
 //! has none, never an earlier one. A name dressed as another type (a trailing
-//! dot, space or invisible character, a look-alike dot, look-alike letters)
-//! is [`Resolution::spoofed`] and always asks; one with a bidirectional
-//! control is flagged [`Resolution::bidi`] for the shell to warn.
+//! dot, space or invisible character, a look-alike dot, look-alike letters,
+//! alone or together) is [`Resolution::spoofed`], and one with a bidirectional
+//! control is [`Resolution::bidi`]: both always ask, and the shell is to warn.
 //!
 //! **Defaults** are checked against the installed packages, not the list: a
 //! default is used only if its app is installed and declares the key. One
@@ -190,7 +192,7 @@ pub struct Resolution {
     pub mismatch: bool,
     /// The name is dressed as another type, and always asks.
     pub spoofed: bool,
-    /// The name has a bidirectional control.
+    /// The name has a bidirectional control, and always asks.
     pub bidi: bool,
     /// A default was set for the type and could not be used.
     pub stale_default: bool,
@@ -221,6 +223,11 @@ impl Registry {
     /// Installs (or replaces) `app` with what it opens. Claims that are not
     /// plain, or repeat, or pass the cap of a kind are dropped and counted. A
     /// package offering more than [`MAX_OFFERED`] of a kind is refused whole.
+    ///
+    /// There is no install identity here: an id names whatever was added under
+    /// it last, and its defaults stay. The host must [`remove`](Self::remove)
+    /// before it installs a *different* package under an id that is taken, and
+    /// call `add` over it only for an update of the same one.
     pub fn add(&mut self, app: &str, exts: &[&str], mimes: &[&str]) -> Result<Added, Error> {
         if !is_app_id(app) {
             return Err(Error::App);
@@ -342,9 +349,9 @@ impl Registry {
                         && let Some(e) = ext
                     {
                         // kaisniff does not know this extension: it is a
-                        // mismatch if its apps do not open this content.
-                        let mut apps = self.declaring(e).peekable();
-                        if apps.peek().is_some() && !apps.any(|a| self.declares(a, s)) {
+                        // mismatch if none of its apps (none at all, too)
+                        // open this content.
+                        if !self.declaring(e).any(|a| self.declares(a, s)) {
                             mismatch = true;
                         }
                     }
@@ -374,6 +381,17 @@ impl Registry {
                 list_key = Some(key);
             }
         }
+        // An extension's default kaisniff cannot vouch for must open the
+        // content's type too, or it asks.
+        if !mismatch
+            && facts.ext == ExtVerdict::Unknown
+            && let (Some((key, app)), Some(s)) = (chosen, &sniffed)
+            && key.is_ext()
+            && !weak(s)
+            && !self.declares(app, s)
+        {
+            mismatch = true;
+        }
         let shown = if mismatch {
             sniffed.as_ref().or(list_key)
         } else {
@@ -393,12 +411,12 @@ impl Registry {
                 }
             }
         }
-        let spoofed = info.spoofed;
+        let force = info.spoofed || info.bidi;
         let default = chosen
             .filter(|(k, _)| Some(*k) == shown)
             .map(|(_, a)| a.clone());
         let (action, suggested) = match default {
-            Some(app) if !mismatch && !spoofed => (Action::Open(app), None),
+            Some(app) if !mismatch && !force => (Action::Open(app), None),
             other => (Action::Ask, other),
         };
         Ok(Resolution {
@@ -406,7 +424,7 @@ impl Registry {
             apps,
             suggested,
             mismatch,
-            spoofed,
+            spoofed: info.spoofed,
             bidi: info.bidi,
             stale_default: stale,
             key: shown.cloned(),

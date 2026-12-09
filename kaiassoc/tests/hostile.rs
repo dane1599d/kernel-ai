@@ -224,6 +224,17 @@ fn a_spoofed_tail_is_marked_and_forces_ask() {
         "photo.jpg\u{200B}",
         "photo.jpg\u{FEFF}",
         "photo.jpg \u{200B}.",
+        "photo.jpg\u{2800}",
+        "photo.jpg\u{3164}",
+        "photo.jpg\u{2800} .",
+        "photo\u{2024}jpg\u{200B}",
+        "photo\u{2024}jpg ",
+        "photo\u{FF0E}jpg.",
+        "photo\u{3002}jpg\u{2800}",
+        "photo.\u{FF4A}\u{FF50}\u{FF47} ",
+        "photo.\u{FF4A}\u{FF50}\u{FF47}.",
+        "photo.\u{FF4A}\u{FF50}\u{FF47}\u{200B}",
+        "photo.\u{FF4A}\u{FF50}\u{FF47}\u{2800}",
         "photo\u{2024}jpg",
         "photo\u{FF0E}jpg",
         "photo\u{3002}jpg",
@@ -267,8 +278,10 @@ fn a_bidi_control_in_a_name_is_flagged() {
     ] {
         let res = r.resolve(name, Facts::default()).unwrap();
         assert!(res.bidi, "{name:?}");
-        // The real extension is what the resolver uses.
+        // The real extension is what the resolver uses; the shell is to ask.
         assert_eq!(res.apps, ["browser"]);
+        assert_eq!(res.action, Action::Ask, "{name:?}");
+        assert_eq!(res.suggested.as_deref(), Some("browser"));
     }
     assert!(!r.resolve("a.html", Facts::default()).unwrap().bidi);
 }

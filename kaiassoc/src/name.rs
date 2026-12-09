@@ -70,7 +70,7 @@ pub struct NameInfo {
     /// is whatever `ext` says (never an earlier one), and the shell is to ask.
     pub spoofed: bool,
     /// The name has a bidirectional control, which can reorder what is shown
-    /// (`pic<RLO>gpj.html` is drawn as `pichtml.jpg`).
+    /// (`pic<RLO>gpj.html` is drawn as `pichtml.jpg`). The answer asks.
     pub bidi: bool,
 }
 
@@ -114,44 +114,49 @@ pub fn inspect(name: &str) -> Result<NameInfo, BadName> {
         return Err(BadName::Bad);
     }
     let ext = plain_ext(name);
-    let bidi_in = name.chars().any(bidi);
-    let mut spoofed = false;
-    // A tail after the extension: `photo.jpg `, `photo.jpg.`, `photo.jpg<ZWSP>`.
-    let trimmed = name
-        .trim_end_matches(|c: char| c == '.' || c.is_whitespace() || textsafe::draws_nothing(c));
-    if trimmed.len() != name.len() && plain_ext(trimmed).is_some() {
-        spoofed = true;
-    }
-    // A look-alike dot where the full stop would be: `photo<ONE DOT LEADER>jpg`.
-    if ext.is_none() && name.chars().any(lookalike_dot) {
+    // The tail a name can carry unseen, cut off before the other checks so
+    // that they combine with it: `photo<ONE DOT LEADER>jpg<ZWSP>` is drawn as
+    // `photo.jpg`.
+    let trimmed = name.trim_end_matches(blank);
+    let mut spoofed = trimmed.len() != name.len() && plain_ext(trimmed).is_some();
+    spoofed |= plain_ext(trimmed).is_none() && looks_like_ext(trimmed);
+    Ok(NameInfo {
+        ext,
+        spoofed,
+        bidi: name.chars().any(bidi),
+    })
+}
+
+/// A character that ends a name without showing: a dot, white space, what
+/// draws nothing, the braille blank.
+fn blank(c: char) -> bool {
+    c == '.' || c.is_whitespace() || textsafe::draws_nothing(c) || c == '\u{2800}'
+}
+
+/// Whether `name` (with no unseen tail), which has no plain extension, is drawn
+/// as if it had one: a look-alike dot before a plain run, or a tail after the
+/// last dot of letters that only look like ASCII ones (full-width).
+fn looks_like_ext(name: &str) -> bool {
+    if name.chars().any(lookalike_dot) {
         let swapped: String = name
             .chars()
             .map(|c| if lookalike_dot(c) { '.' } else { c })
             .collect();
-        if plain_ext(&swapped).is_some() {
-            spoofed = true;
+        if plain_ext(swapped.trim_end_matches(blank)).is_some() {
+            return true;
         }
     }
-    // An extension of letters that only look like ASCII ones (full-width).
-    if ext.is_none()
-        && let Some(dot) = name.rfind('.')
-    {
-        let tail = &name[dot + 1..];
-        if dot > 0
-            && !tail.is_empty()
-            && !tail.is_ascii()
-            && tail
-                .chars()
-                .all(|c| c.is_alphanumeric() || textsafe::draws_nothing(c))
-        {
-            spoofed = true;
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => {
+            let tail = &name[dot + 1..];
+            !tail.is_empty()
+                && !tail.is_ascii()
+                && tail
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || textsafe::draws_nothing(c))
         }
+        _ => false,
     }
-    Ok(NameInfo {
-        ext,
-        spoofed,
-        bidi: bidi_in,
-    })
 }
 
 /// The extension of `name`: what follows its last `.`, lower case, if that is
