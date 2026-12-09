@@ -89,10 +89,12 @@ fn ascii_lower(b: &[u8]) -> String {
 impl Mime {
     /// Parses a `Content-Type` value. Our own ceilings do not make it fail
     /// where the standard would not: a value past `max_mime` is read as far
-    /// as `max_mime` (`truncated`), and parameters past `max_params` are
-    /// counted in `dropped`. Only a type and subtype that do not fit are
-    /// `TooLong`, so a caller can tell that apart from a type that is
-    /// malformed.
+    /// as that (`truncated`), and parameters past `max_params` are counted in
+    /// `dropped`. The cut is read when a `;` after the `/` lies inside it, or
+    /// when the first byte past it that is not white space is a `;` or there
+    /// is none; otherwise the subtype of the whole value runs past the cut (it
+    /// would hold white space and more) and the value is `TooLong`, so a
+    /// caller can tell that apart from a type that is malformed.
     pub fn parse(input: &[u8], l: &Limits) -> Result<Mime, Error> {
         let mut start = 0;
         while start < input.len() && is_ws(input[start]) {
@@ -101,10 +103,15 @@ impl Mime {
         let input = &input[start..];
         if input.len() > l.max_mime {
             let cut = &input[..l.max_mime];
-            // The cut must fall after the subtype, or the essence is a prefix
-            // of another one.
+            // The cut is read if a `;` after the `/` ends the subtype inside
+            // it, or if what follows the cut is white space and then a `;`
+            // or nothing (the subtype is then whole, with white space the
+            // standard trims). Otherwise the subtype of the whole value runs
+            // past the cut: `text/html`, 5000 spaces and `x` is not a type,
+            // and reading the cut would call it `text/html`.
             let after = cut.iter().position(|&c| c == b'/').map_or(0, |i| i + 1);
-            if !cut[after..].iter().any(|&c| c == b';' || is_ws(c)) {
+            let next = input[l.max_mime..].iter().find(|&&c| !is_ws(c));
+            if !cut[after..].contains(&b';') && next.is_some_and(|&c| c != b';') {
                 return Err(Error::TooLong);
             }
             let mut m = Mime::parse_in(cut, l).map_err(|_| Error::TooLong)?;

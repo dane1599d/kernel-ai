@@ -111,6 +111,23 @@ pub fn espfat_read(data: &[u8]) {
             assert!(total <= u64::from(clusters), "{usage:?} of {clusters}");
         }
     }
+    // The read-only mount reads FAT12, FAT16 and FAT32, and refuses to write.
+    if let Ok(mut volume) = Volume::open_read_only(&mut logged, 0, room) {
+        for _ in 0..2 {
+            let first = reads(&mut volume);
+            assert_eq!(first, reads(&mut volume), "a read changed the volume");
+        }
+        for copy in 0..3 {
+            let _ = volume.read_through(copy);
+            let _ = volume.read_file("boot/slot", 4096);
+        }
+        let _ = volume.check();
+        assert_eq!(
+            volume.replace("boot/slot", b"x"),
+            Err(espfat::Error::ReadOnly)
+        );
+        assert_eq!(volume.reclaim(), Err(espfat::Error::ReadOnly));
+    }
     assert_eq!(logged.writes(), 0, "reading wrote");
 }
 

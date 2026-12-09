@@ -183,9 +183,16 @@ fn ceilings() {
         Mime::parse(b"aaaaaaaa/bbbbbbbbb", &tight),
         Err(Error::TooLong)
     );
-    // A value past the cap is read as far as the cap: padding after the type
-    // does not stop it parsing, and what is cut is said so.
+    // A value past the cap is read as far as the cap when a `;` ends the
+    // subtype inside it, or only white space follows, and what is cut is said
+    // so. Padding and then more, with no `;`, does not parse as a whole.
     let m = Mime::parse(b"a/b                 ", &tight).unwrap();
+    assert_eq!((m.essence().as_str(), m.truncated), ("a/b", true));
+    assert_eq!(
+        Mime::parse(b"a/b                 x", &tight),
+        Err(Error::TooLong)
+    );
+    let m = Mime::parse(b"a/b;                ", &tight).unwrap();
     assert_eq!((m.essence().as_str(), m.truncated), ("a/b", true));
     assert!(!Mime::parse(b"a/b", &tight).unwrap().truncated);
     let m = Mime::parse(b"a/b;c=1;d=2;e=3;ffffffff=4", &tight).unwrap();
@@ -195,7 +202,8 @@ fn ceilings() {
     let padded = format!("{}text/plain", " ".repeat(5000));
     let m = Mime::parse(padded.as_bytes(), &l()).unwrap();
     assert_eq!((m.essence().as_str(), m.truncated), ("text/plain", false));
-    // Only a type that does not fit is `TooLong`.
+    // Only a type that does not fit, or whose subtype runs past the cut, is
+    // `TooLong`.
     let long = format!("{}/b", "a".repeat(4100));
     assert_eq!(Mime::parse(long.as_bytes(), &l()), Err(Error::TooLong));
     // Parameters past the cap are dropped and counted, not an error.
@@ -232,6 +240,76 @@ fn predicates() {
             (m.is_xml(), m.is_html(), m.is_image(), m.is_audio_or_video()),
             (xml, html, image, av),
             "{s}"
+        );
+    }
+}
+
+#[test]
+fn a_cut_is_refused_only_when_the_subtype_runs_past_it() {
+    let max = l().max_mime;
+    let pad = |n: usize| " ".repeat(n);
+    // The case: padding then another byte, no `;` inside the cut. The whole
+    // value fails (the subtype would hold spaces), so the cut must not succeed.
+    let v = format!("text/html{}x", pad(5000));
+    assert_eq!(Mime::parse(v.as_bytes(), &l()), Err(Error::TooLong));
+    // Without the `x`, only white space follows: the type, cut.
+    let m = Mime::parse(v.trim_end_matches('x').as_bytes(), &l()).unwrap();
+    assert_eq!((m.essence().as_str(), m.truncated), ("text/html", true));
+    // White space and then a `;` is the standard's type and parameters.
+    let v = format!("text/html{};charset=utf-8", pad(5000));
+    let m = Mime::parse(v.as_bytes(), &l()).unwrap();
+    assert_eq!((m.essence().as_str(), m.truncated), ("text/html", true));
+    // The `;` before, at and after the end of the cut: the type is kept.
+    for at in [max - 2, max - 1, max, max + 1, max + 100] {
+        let mut v = String::from("text/html");
+        v.push_str(&pad(at - v.len()));
+        v.push(';');
+        v.push_str(&pad(10));
+        v.push_str("x=y");
+        let m = Mime::parse(v.as_bytes(), &l()).unwrap();
+        assert_eq!(
+            (m.essence().as_str(), m.truncated),
+            ("text/html", true),
+            "{at}"
+        );
+    }
+    // Any other byte first past the cut, tab, CR and LF padding too, refuses.
+    for w in [' ', '\t', '\r', '\n'] {
+        for tail in ["x", "x;a=b", "/", "="] {
+            let v = format!("text/html{}{tail}", w.to_string().repeat(5000));
+            assert_eq!(
+                Mime::parse(v.as_bytes(), &l()),
+                Err(Error::TooLong),
+                "{w:?} {tail}"
+            );
+        }
+    }
+    // A long parameter tail after an early `;` still keeps the type.
+    let v = format!("text/html;charset=utf-8;x={}", "a".repeat(9000));
+    let m = Mime::parse(v.as_bytes(), &l()).unwrap();
+    assert_eq!(m.essence().as_str(), "text/html");
+    assert_eq!(m.param("charset"), Some(&b"utf-8"[..]));
+    assert!(m.truncated);
+    // And a short one is not touched.
+    let m = Mime::parse(format!("text/html{}", pad(100)).as_bytes(), &l()).unwrap();
+    assert_eq!((m.essence().as_str(), m.truncated), ("text/html", false));
+}
+
+#[test]
+fn a_too_long_content_type_is_not_scriptable_in_sniff() {
+    use kaisniff::{Verdict, sniff};
+    let html = b"<!DOCTYPE html><script>alert(1)</script>";
+    let ct = format!("text/html{}x", " ".repeat(5000));
+    // The value is `TooLong` (its subtype runs past the cut), which `classify`
+    // answers with an unknown type that is not searched for script. (A value
+    // that merely does not parse is another arm, and is scriptable.)
+    let plain = sniff(html, Some(b"text/html"), false, &l());
+    assert!(matches!(&plain, Verdict::Supplied(m) if m.essence() == "text/html"));
+    for nosniff in [false, true] {
+        let v = sniff(html, Some(ct.as_bytes()), nosniff, &l());
+        assert!(
+            matches!(v, Verdict::Sniffed(t) if t != "text/html"),
+            "{nosniff} {v:?}"
         );
     }
 }

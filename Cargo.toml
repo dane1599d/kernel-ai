@@ -51,6 +51,7 @@ members = [
     "diskmap",
     "editcore",
     "espfat",
+    "fatformat",
     "fsproto",
     "fsserve",
     "gfx2d",
@@ -78,11 +79,13 @@ members = [
     "kaiicc",
     "kaih2",
     "kaiipp",
+    "kailang",
     "kailink",
     "kaimail",
     "kaimbr",
     "kaimedia",
     "kaimem",
+    "kaimix",
     "kaipdf",
     "kaiplaylist",
     "kaipkg",
@@ -92,6 +95,7 @@ members = [
     "kainet",
     "kaiauth",
     "kaintp",
+    "kaitar",
     "kaituf",
     "kaivtt",
     "kaiws",
@@ -112,10 +116,12 @@ members = [
     "pci",
     "promptcore",
     "quant",
+    "rtc",
     "sched",
     "searchcore",
     "semindex",
     "shellcore",
+    "smbios",
     "spikes/rhai",
     "spikes/wasmi",
     "supervise",
@@ -135,6 +141,7 @@ members = [
     "wasihost",
     "wasmhost",
     "webnet",
+    "weburl",
     "xhci",
     "xtask",
 ]
@@ -188,6 +195,7 @@ default-members = [
     "diskmap",
     "editcore",
     "espfat",
+    "fatformat",
     "fsproto",
     "fsserve",
     "gfx2d",
@@ -215,11 +223,13 @@ default-members = [
     "kaiicc",
     "kaih2",
     "kaiipp",
+    "kailang",
     "kailink",
     "kaimail",
     "kaimbr",
     "kaimedia",
     "kaimem",
+    "kaimix",
     "kaipdf",
     "kaiplaylist",
     "kaipkg",
@@ -229,6 +239,7 @@ default-members = [
     "kainet",
     "kaiauth",
     "kaintp",
+    "kaitar",
     "kaituf",
     "kaivtt",
     "kaiws",
@@ -248,10 +259,12 @@ default-members = [
     "pci",
     "promptcore",
     "quant",
+    "rtc",
     "sched",
     "searchcore",
     "semindex",
     "shellcore",
+    "smbios",
     "supervise",
     "surfabi",
     "svm",
@@ -268,6 +281,7 @@ default-members = [
     "wasihost",
     "wasmhost",
     "webnet",
+    "weburl",
     "xhci",
     "xtask",
 ]
@@ -344,6 +358,10 @@ opt-level = 2
 
 # The wallpaper tests fill 8K screens, a few hundred ns a pixel unoptimised.
 [profile.dev.package.kaithumb]
+opt-level = 2
+
+# The tests resample seconds of audio at 48 kHz, 64 taps an output sample.
+[profile.dev.package.kaimix]
 opt-level = 2
 
 # The TUF client: `pkg` and `updated` check a repository's metadata at boot, a

@@ -20,7 +20,7 @@ fn flac(declared: u64, channels: usize) -> (Vec<u8>, Vec<i32>) {
 fn nothing_and_other_formats_are_unsupported() {
     let l = Limits::default();
     assert_eq!(decode(b"", &l).unwrap_err(), Error::Unsupported);
-    assert_eq!(decode(b"RIFF....WAVE", &l).unwrap_err(), Error::Unsupported);
+    assert_eq!(decode(b"RIFF....AVI ", &l).unwrap_err(), Error::Unsupported);
     assert_eq!(decode(b"ID3\x03\x00", &l).unwrap_err(), Error::Unsupported);
     // Opus in Ogg.
     let head = {

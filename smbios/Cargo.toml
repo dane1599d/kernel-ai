@@ -1,0 +1,16 @@
+[package]
+name = "smbios"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# SMBIOS (ADR 0007, P7's driver list): the 2.1 and 3.0 entry points, a
+# bounded walk of the structure table, and typed views of the board, its
+# slots, memory and onboard devices. no_std, no alloc; textsafe's list of
+# characters that draw nothing cleans its strings. Host-tested.
+[lib]
+doctest = false
+
+[dependencies]
+textsafe = { path = "../textsafe" }
