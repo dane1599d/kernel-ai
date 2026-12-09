@@ -392,15 +392,16 @@ pub fn set_variable(vendor: &Guid, name: &str, attributes: u32, data: &[u8]) -> 
 /// `power::reboot` without runtime services or if the firmware returns.
 pub fn reset() -> ! {
     crate::power::going_down();
+    crate::hda::shutdown();
     crate::nvme::shutdown();
     interrupts::disable();
     reset_now()
 }
 
 /// [`reset`] from the fault path (`slots::on_fault`): the NVMe controllers
-/// are not shut down. The fault may have come in their driver, or with its
-/// locks held, and nothing more is risked on the way out; a write the fault
-/// cut short is no more lost than a power cut's.
+/// are not shut down, nor the HD Audio ones stopped. The fault may have come
+/// in their driver, or with its locks held, and nothing more is risked on the
+/// way out; a write the fault cut short is no more lost than a power cut's.
 pub fn reset_after_fault() -> ! {
     interrupts::disable();
     reset_now()
@@ -411,6 +412,7 @@ pub fn reset_after_fault() -> ! {
 /// with interrupts off, so none is on this CPU.
 pub fn reset_after_calls() -> ! {
     crate::power::going_down();
+    crate::hda::shutdown();
     crate::nvme::shutdown();
     interrupts::disable();
     core::mem::forget(CALL.lock());
@@ -427,8 +429,9 @@ pub fn power_off_fallback() -> bool {
 }
 
 /// Turns the machine off through ResetSystem (EfiResetShutdown) once no
-/// firmware call is under way, as [`reset_after_calls`] does, with the NVMe
-/// controllers shut down first ([`crate::nvme::shutdown`]). Without runtime
+/// firmware call is under way, as [`reset_after_calls`] does, with the HD
+/// Audio controllers stopped and the NVMe ones shut down first
+/// ([`crate::hda::shutdown`], [`crate::nvme::shutdown`]). Without runtime
 /// services, or if the firmware returns, the console says it is safe to switch
 /// off and the CPU halts ([`crate::power::safe_to_switch_off`]).
 pub fn power_off_after_calls() -> ! {
@@ -438,6 +441,7 @@ pub fn power_off_after_calls() -> ! {
     // turning it off, so it is disarmed first, before the disks' shutdown.
     crate::watchdog::disarm();
     crate::power::going_down();
+    crate::hda::shutdown();
     crate::nvme::shutdown();
     interrupts::disable();
     core::mem::forget(CALL.lock());

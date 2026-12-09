@@ -5,17 +5,30 @@
 //! real PC it would sound from the speakers at every boot. A controller with
 //! MSI interrupts at each buffer's end (ADR 0007 section 4: the handler only
 //! acknowledges and counts); one without is polled.
+//!
+//! Jack detection (plan 6 M-4): each codec's headphone jacks are found once
+//! the output is open ([`hda::Jacks`]). A controller with a jack that
+//! switches stays running, silent, and a kernel thread services its jacks
+//! every [`JACK_ROUND_MS`]: a plug moves the sound to the headphones and
+//! quiets the speakers, an unplug moves it back, each logged once. One with
+//! none is stopped, as before, and only a controller whose jacks are
+//! serviced passes on unsolicited responses. A round that fails is tried
+//! again, its rings started again if a command went unanswered; after
+//! [`JACK_TRIES`] in a row that controller's jacks are left as they are,
+//! logged once, and one kept for its jacks alone is stopped and let go. The
+//! stream, if it plays, goes on. Before power-off and reset, [`shutdown`]
+//! stops every controller left running.
 
 use crate::devhost::KernelHost;
 use crate::{hpet, log};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use devkit::{Host, Mmio};
 use hda::regs::{SD_STS, SD_STS_CLEAR, sd};
 use hda::verb::{Device, Kind};
-use hda::{Controller, Opened, Tone};
+use hda::{Controller, Jacks, Opened, Route, Tone};
 use spin::{Mutex, Once};
 
 /// An HD Audio controller the PCI probe found, BAR0 assigned by firmware.
@@ -35,8 +48,34 @@ const BAR_MAP_BYTES: u64 = 0x4000;
 
 type KernelController = Controller<KernelHost, Mmio>;
 
-/// The controller playing the tone, and its buffer's length.
-static PLAYING: Mutex<Option<(KernelController, Tone)>> = Mutex::new(None);
+/// How often the jacks are serviced: the debounce confirms a plug on the
+/// round after the one that first read it, so within half a second.
+pub const JACK_ROUND_MS: u64 = 250;
+/// Rounds of jack service in a row that may fail before a controller's jacks
+/// are given up: a codec that missed a command across a power transition
+/// answers a later round's.
+pub const JACK_TRIES: u8 = 3;
+/// How long [`shutdown`] waits for the running controllers: a round of jack
+/// service holds them for a few dozen commands, each answered within 10 ms or
+/// the round ends.
+const SHUTDOWN_WAIT_NS: u64 = 1_000_000_000;
+
+/// A controller left running: the one playing the tone, and each one whose
+/// jacks switch.
+struct Running {
+    name: String,
+    controller: KernelController,
+    /// The tone it plays, and its buffer's length.
+    tone: Option<Tone>,
+    /// Its jacks, while they are serviced.
+    jacks: Option<Jacks>,
+    /// Rounds of jack service failed in a row.
+    failed: u8,
+}
+
+static RUNNING: Mutex<Vec<Running>> = Mutex::new(Vec::new());
+/// Set by [`shutdown`]: the jack service ends at its next round.
+static STOPPING: AtomicBool = AtomicBool::new(false);
 /// Where the playing stream's status register is, for the interrupt handler
 /// to acknowledge a buffer completion: set once, before the stream starts,
 /// and read by the handler without a lock.
@@ -60,16 +99,146 @@ pub fn init(functions: Vec<Function>, cmdline: &str) {
         .split_whitespace()
         .any(|w| w == "test=hda" || w == "hda=tone");
     for function in functions {
-        let wanted = tone && PLAYING.lock().is_none();
+        let wanted = tone && !RUNNING.lock().iter().any(|r| r.tone.is_some());
         match start(&function, wanted) {
-            Ok(Some(playing)) => *PLAYING.lock() = Some(playing),
+            Ok(Some(running)) => RUNNING.lock().push(running),
             Ok(None) => {}
             Err(why) => log!("hda: {}: {why:?}", function.name),
         }
     }
+    if RUNNING.lock().iter().any(|r| r.jacks.is_some())
+        && let Err(why) = crate::threads::spawn("hda-jacks", service, 0)
+    {
+        log!("hda: the jack service did not start: {why}");
+    }
 }
 
-fn start(function: &Function, tone: bool) -> Result<Option<(KernelController, Tone)>, hda::Error> {
+/// The jacks of each running controller, a round every [`JACK_ROUND_MS`],
+/// until none is left to service or [`shutdown`] begins.
+fn service(_: usize) {
+    loop {
+        crate::threads::sleep_ms(JACK_ROUND_MS);
+        let mut running = RUNNING.lock();
+        if STOPPING.load(Ordering::Relaxed) {
+            return;
+        }
+        for r in running.iter_mut() {
+            let Some(jacks) = r.jacks.as_mut() else {
+                continue;
+            };
+            // After a round whose command went unanswered, the rings first.
+            let round = r
+                .controller
+                .restart_rings()
+                .and_then(|()| r.controller.service_jacks(jacks));
+            let why = match round {
+                Ok(moved) => {
+                    r.failed = 0;
+                    match moved {
+                        Some(Route::Headphones) => log!(
+                            "hda: {}: headphones plugged in; the sound goes to them",
+                            r.name
+                        ),
+                        Some(Route::Speakers) => log!(
+                            "hda: {}: headphones unplugged; the sound goes to the speakers",
+                            r.name
+                        ),
+                        None => {}
+                    }
+                    continue;
+                }
+                Err(why) => why,
+            };
+            r.failed = r.failed.saturating_add(1);
+            if r.failed < JACK_TRIES {
+                continue;
+            }
+            log!(
+                "hda: {}: jack service stopped after {JACK_TRIES} failed rounds in a row: {why:?}",
+                r.name
+            );
+            r.jacks = None;
+            match r.tone {
+                // The tone plays on; nothing reads the RIRB any more.
+                Some(_) => r.controller.disable_unsolicited(),
+                // Kept for its jacks alone: stopped, as one with none is.
+                None => {
+                    if let Err(why) = r.controller.stop() {
+                        log!("hda: {}: stopping: {why:?}", r.name);
+                    }
+                }
+            }
+        }
+        // One kept for its jacks alone, stopped above, is let go.
+        running.retain(|r| r.tone.is_some() || r.jacks.is_some());
+        if running.iter().all(|r| r.jacks.is_none()) {
+            return;
+        }
+    }
+}
+
+/// Stops every controller left running before the machine is turned off or
+/// reset (`efi::power_off_after_calls`, `efi::reset`, `efi::reset_after_calls`,
+/// each before it turns interrupts off; not the fault path's
+/// `efi::reset_after_fault`): its stream and its rings, so no buffer read or
+/// RIRB entry (a plug between ResetSystem and the firmware's reset of the
+/// controller) reaches memory that is no longer the kernel's. The jack service
+/// ends at its next round. One line each: "hda: shutdown of <controller>:
+/// ...". A second call finds nothing left.
+pub fn shutdown() {
+    STOPPING.store(true, Ordering::Relaxed);
+    // Taken with interrupts on, so a round preempted on this CPU runs on and
+    // lets go.
+    let until = hpet::nanos() + SHUTDOWN_WAIT_NS;
+    let mut running = loop {
+        if let Some(held) = RUNNING.try_lock() {
+            break held;
+        }
+        if hpet::nanos() > until {
+            log!("hda: shutdown: the controllers are held elsewhere; not stopped");
+            return;
+        }
+        core::hint::spin_loop();
+    };
+    for mut r in running.drain(..) {
+        match r.controller.stop() {
+            Ok(()) => log!("hda: shutdown of {}: stopped, no DMA left running", r.name),
+            Err(why) => log!("hda: shutdown of {}: {why:?}", r.name),
+        }
+    }
+}
+
+/// Finds the open codec's jacks, logs them, and keeps them if any switch.
+fn jacks(name: &str, controller: &mut KernelController, opened: &Opened) -> Option<Jacks> {
+    let (jacks, _) = match controller.jacks(opened) {
+        Ok(found) => found,
+        Err(why) => {
+            log!("hda: {name}: jacks: {why:?}");
+            controller.disable_unsolicited();
+            return None;
+        }
+    };
+    let sensed = jacks.pins().iter().filter(|p| p.sensed).count();
+    log!(
+        "hda: {name}: jacks: {} pins kept, {sensed} sensed, {} unreachable, {} skipped",
+        jacks.pins().len(),
+        jacks.unreachable,
+        jacks.skipped
+    );
+    if !jacks.switches() {
+        log!("hda: {name}: no headphone jack switches; the output stays where it is");
+        // Nothing to service: the codec's unsolicited responses are not
+        // passed on.
+        controller.disable_unsolicited();
+        return None;
+    }
+    log!(
+        "hda: {name}: jacks serviced every {JACK_ROUND_MS} ms; the sound goes to the speakers until headphones are plugged in"
+    );
+    Some(jacks)
+}
+
+fn start(function: &Function, tone: bool) -> Result<Option<Running>, hda::Error> {
     let mut host = KernelHost::new((function.bar, function.bar_len), function.vector);
     let regs = host
         .mmio(0, 0, function.bar_len.min(BAR_MAP_BYTES))
@@ -78,10 +247,21 @@ fn start(function: &Function, tone: bool) -> Result<Option<(KernelController, To
     let opened = controller.open()?;
     describe(&function.name, function.vector, &opened);
     if !tone {
+        let jacks = jacks(&function.name, &mut controller, &opened);
         log!(
             "hda: {}: the output is open and silent (test=hda or hda=tone plays a tone)",
             function.name
         );
+        if jacks.is_some() {
+            // Kept running for its jacks: the rings only, no stream.
+            return Ok(Some(Running {
+                name: function.name.clone(),
+                controller,
+                tone: None,
+                jacks,
+                failed: 0,
+            }));
+        }
         // Stopped, no DMA left pointed at memory; the controller is dropped.
         if let Err(why) = controller.stop() {
             log!("hda: {}: stopping: {why:?}", function.name);
@@ -110,7 +290,16 @@ fn start(function: &Function, tone: bool) -> Result<Option<(KernelController, To
         tone.format.channels,
         tone.buffer
     );
-    Ok(Some((controller, tone)))
+    // After the tone is queued, so the tone's path is as it was; the jacks
+    // then move it between headphones and speakers like any other.
+    let jacks = jacks(&function.name, &mut controller, &opened);
+    Ok(Some(Running {
+        name: function.name.clone(),
+        controller,
+        tone: Some(tone),
+        jacks,
+        failed: 0,
+    }))
 }
 
 /// The controller, the codec and the output path, one line each.
@@ -179,8 +368,11 @@ pub fn self_test() -> Result<(), &'static str> {
     let msi = STATUS.get().is_some();
     let buffer = loop {
         let (position, buffer) = {
-            let playing = PLAYING.lock();
-            let (controller, tone) = playing.as_ref().ok_or("hda: no tone is playing")?;
+            let running = RUNNING.lock();
+            let (controller, tone) = running
+                .iter()
+                .find_map(|r| Some((&r.controller, r.tone.as_ref()?)))
+                .ok_or("hda: no tone is playing")?;
             (
                 controller.position().ok_or("hda: no stream is running")?,
                 tone.buffer,
