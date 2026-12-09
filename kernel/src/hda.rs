@@ -55,10 +55,11 @@ pub const JACK_ROUND_MS: u64 = 250;
 /// How long [`shutdown`] waits for the running controllers, which a round of
 /// jack service holds while it services each in turn. For each, after a
 /// command went unanswered, the rings are started again first: their waits,
-/// the vendor's read back and the 10 ms after it for a late answer, up to
-/// about 320 ms when they time out. Then come a few dozen commands, each
-/// answered within 10 ms or the round ends (its rings' stop waited up to
-/// 100 ms). Past the wait, [`shutdown`] says so and stops none.
+/// the 10 ms before the vendor's read back for an answer held, the read back
+/// and the 10 ms after it for a late answer, up to about 330 ms when they
+/// time out. Then come a few dozen commands, each answered within 10 ms or
+/// the round ends (its rings' stop waited up to 100 ms). Past the wait,
+/// [`shutdown`] says so and stops none.
 const SHUTDOWN_WAIT_NS: u64 = 1_000_000_000;
 
 /// A controller left running: the one playing the tone, and each one whose

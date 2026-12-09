@@ -245,12 +245,15 @@ fn rounds(keeps: Option<u64>, modes: &[Answers]) -> Vec<(Round, bool)> {
 /// every pin read a command late. No round that runs takes another's
 /// answer now, over every three rounds of a codec answering in time, too
 /// late, never or late, whether the controller writes a kept answer as the
-/// RIRB runs again (H1) or drops it.
+/// RIRB runs again (H1), 20 µs after (H1+20), or drops it. With the
+/// laptop's one sensed pin, H1+20 once ran a round a command late: the kept
+/// answer came 20 µs into the restart, after its first poll of the RIRB, and
+/// was taken for the vendor's.
 #[test]
 fn no_round_that_runs_takes_another_commands_answer() {
     use Answers::*;
     let modes = [InTime, TooLate, Never, Late];
-    for keeps in [Some(0), None] {
+    for keeps in [Some(0), Some(20), None] {
         for length in 1..=3 {
             for n in 0..4usize.pow(length) {
                 let seq: Vec<Answers> = (0..length).map(|i| modes[n / 4usize.pow(i) % 4]).collect();
@@ -271,6 +274,21 @@ fn no_round_that_runs_takes_another_commands_answer() {
         (Round::Failed(Error::NoResponse { nid: HP_PIN, .. }), false)
     ));
     assert_eq!(out[1..], [(Round::Ran(None), false); 2]);
+    // H1+20's shortest: the vendor's answer kept from the second round comes
+    // in the wait before the read back and is passed over, so the read back,
+    // too late itself, fails the round (the third in a row) where it once ran
+    // it a command late.
+    let out = rounds(Some(20), &[Never, TooLate, TooLate]);
+    assert!(matches!(
+        out[2],
+        (
+            Round::GaveUp {
+                why: Error::NoResponse { nid: 0, .. },
+                ..
+            },
+            false
+        )
+    ));
 }
 
 /// A codec too late every other round runs every other round, as it did

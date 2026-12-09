@@ -545,11 +545,13 @@ impl<H: Host, R: Regs> Controller<H, R> {
     /// controller; one that held it, and wrote it once the RIRB ran again,
     /// would hand it to the next command, and each later answer a command
     /// late for one round, with no tag to tell. So what the RIRB holds once
-    /// the rings run is passed over, then the codec is asked its vendor
+    /// the rings run is passed over, and what comes in one answer's wait
+    /// (10 ms) after, the rings running: a controller may write what it held
+    /// some microseconds on, not at once. Then the codec is asked its vendor
     /// (VENDOR_ID on node 0), and the rings run on through one more answer's
-    /// wait (10 ms), what came in it passed over too: an answer the codec
-    /// gave late, the vendor's own if another was taken for it, comes there
-    /// and not in the round. A vendor other than the one [`Controller::open`]
+    /// wait, what came in it passed over too: an answer the codec gave late,
+    /// the vendor's own if another was taken for it, comes there and not in
+    /// the round. A vendor other than the one [`Controller::open`]
     /// read is an error, and the rings are left running: a stop would have
     /// the controller hold one more late answer. It does nothing while the
     /// rings run, and nothing after [`Controller::stop`] or a failed
@@ -565,21 +567,29 @@ impl<H: Host, R: Regs> Controller<H, R> {
         }
         self.unanswered = false;
         self.renew_budget(RESTART_OVER);
-        // What a controller that held answers wrote as the RIRB ran.
+        // What a controller that held answers wrote as the RIRB ran, and
+        // what it writes in the answer's wait after.
         self.poll_responses()?;
+        self.pass_over_a_wait()?;
         // Unanswered, the command stops the rings and leaves them to restart.
         let vendor = self.command(0, Verb::get_parameter(param::VENDOR_ID))?;
         // One more answer's wait, the rings running: a late answer comes here.
+        self.pass_over_a_wait()?;
+        if vendor != self.vendor {
+            return Err(Error::Codec(NOT_THE_VENDOR));
+        }
+        Ok(())
+    }
+
+    /// Polls the RIRB through one answer's wait (10 ms), then once more:
+    /// what comes is passed over, and unsolicited responses held.
+    fn pass_over_a_wait(&mut self) -> Result<(), Error> {
         let start = self.host.now_ns();
         while self.host.now_ns().wrapping_sub(start) <= RESPONSE_NS {
             self.poll_responses()?;
             core::hint::spin_loop();
         }
-        self.poll_responses()?;
-        if vendor != self.vendor {
-            return Err(Error::Codec(NOT_THE_VENDOR));
-        }
-        Ok(())
+        self.poll_responses()
     }
 
     /// Reads what the RIRB holds with no command waiting: unsolicited
