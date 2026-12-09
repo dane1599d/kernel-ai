@@ -1,0 +1,227 @@
+//! A table read from the primary whose backup copy is bad (review rc297,
+//! MEDIUM, the mirror of rc290's): a write puts the backup back over
+//! whatever holds its sectors now, so the table is taken only when asked
+//! (`Allow::repair`), and the bad copy is written first, so a write cut short
+//! after any sector reads as the old table or the new.
+
+mod common;
+
+use common::*;
+use diskmap::{
+    Allow, EditError, Editor, KAI_CACHE_TYPE, KAI_DATA_TYPE, Place, entry_sectors, last_usable_in,
+    read,
+};
+
+const SIZES: [usize; 2] = [512, 4096];
+
+const BOTH: Allow = Allow {
+    grown: true,
+    repair: true,
+};
+
+/// Two partitions: data over 1 to 32 MiB, cache from there to the end.
+fn two(sector: usize, sectors: u64) -> Sparse {
+    let m = mib(sector);
+    let lu = last_usable_in(sector, sectors);
+    made(
+        sector,
+        sectors,
+        &[
+            (KAI_DATA_TYPE, g(1), m, 32 * m - 1, "data"),
+            (KAI_CACHE_TYPE, g(2), 32 * m, lu, "cache"),
+        ],
+    )
+}
+
+/// The LBAs `ed` writes, in order.
+fn lbas(ed: &Editor) -> Vec<u64> {
+    ed.write().unwrap().iter().map(|(lba, _)| *lba).collect()
+}
+
+/// Every prefix of what `ed` writes to `disk`, one sector at a time, reads
+/// as the table on `disk` or the one `ed` holds. Returns how many prefixes
+/// read as each.
+fn every_prefix(disk: &Sparse, ed: &Editor) -> (usize, usize) {
+    let old = read(&mut disk.clone()).unwrap().partitions;
+    let new = &ed.table().partitions;
+    assert_ne!(&old, new, "an edit to tell apart");
+    let (mut olds, mut news) = (0, 0);
+    let mut cut = disk.clone();
+    let mut n = 0;
+    let mut check = |cut: &Sparse, n: usize| match read(&mut cut.clone()) {
+        Ok(t) if t.partitions == old => olds += 1,
+        Ok(t) if t.partitions == *new => news += 1,
+        other => panic!("{n} sectors in: {other:?}"),
+    };
+    check(&cut, n);
+    for (lba, bytes) in ed.write().unwrap() {
+        for (i, s) in bytes.chunks(disk.sector).enumerate() {
+            cut.put(&[(lba + i as u64, s.to_vec())]);
+            n += 1;
+            check(&cut, n);
+        }
+    }
+    (olds, news)
+}
+
+/// `mdadm --metadata=1.0` run over a whole GPT disk (it warns that the
+/// partition table will be lost, and the user goes on) puts its superblock
+/// at (sectors - 16) & !7, inside the backup's array, and leaves LBA 0 and
+/// the primary as they were. The table reads from the primary, but a write
+/// puts the backup's array over the superblock: refused unless asked,
+/// whatever else is allowed. Asked, the backup is written first, so every
+/// prefix reads.
+#[test]
+fn an_md_superblock_in_the_backup_is_written_over_only_when_asked() {
+    let sector = 512;
+    let m = mib(sector);
+    let es = entry_sectors(sector);
+    for sectors in [64 * m, 1_953_525_168] {
+        let disk = two(sector, sectors);
+        let last = sectors - 1;
+        let sb = (sectors - 16) & !7;
+        assert!(last - es < sb && sb < last, "in the backup's array");
+        let mut superblock = vec![0u8; sector];
+        superblock[..4].copy_from_slice(&0xA92B_4EFCu32.to_le_bytes());
+        superblock[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let mut md = disk.clone();
+        md.put(&[(sb, superblock.clone())]);
+        let table = read(&mut md.clone()).unwrap();
+        assert!(!table.from_backup && !table.backup_ok);
+        let lba0 = mbr(&md);
+        let take = |allow| Editor::allowing(table.clone(), &lba0, sector, sectors, allow);
+        let new = Editor::new(table.clone(), &lba0, sector, sectors);
+        assert_eq!(new, Err(EditError::BadBackup));
+        assert_eq!(take(GROWN), Err(EditError::BadBackup));
+        assert!(take(BOTH).is_ok());
+        let mut ed = take(REPAIR).unwrap();
+        assert!(!ed.table().backup_ok, "kept");
+        // The backup first, then the primary; LBA 0 is left as it is.
+        assert_eq!(lbas(&ed), [last - es, last, 1, 2]);
+        // Unedited, the write puts back the disk diskmap made.
+        assert_eq!(written(&md, &ed), disk);
+        ed.delete(g(2)).unwrap();
+        assert!(!ed.table().backup_ok, "kept through edits");
+        // Old until the new backup is whole and the primary header lands.
+        let (olds, news) = every_prefix(&md, &ed);
+        assert_eq!((olds, news), (es as usize + 2, 1 + es as usize));
+        let out = written(&md, &ed);
+        assert_ne!(out.sector_at(sb), superblock);
+        assert_eq!(check_both(&out).partitions.len(), 1);
+    }
+}
+
+/// Swap on a 4Kn GPT disk, made by `mkswap` without `-f`: the GPT copies
+/// stay whole until swap uses its last pages, over the backup. Its header is
+/// in LBA 0, past the MBR's 512 bytes, so LBA 0 is not GPT's and nothing is
+/// taken (review rc297, LOW 1). With LBA 0 a protective MBR alone, the
+/// backup gone is refused unless asked, as the md superblock is.
+#[test]
+fn swap_pages_over_a_4kn_backup() {
+    let sector = 4096;
+    let m = mib(sector);
+    let es = entry_sectors(sector);
+    let sectors = 64 * m;
+    let last = sectors - 1;
+    let disk = two(sector, sectors);
+    let mut swap = disk.clone();
+    let mut lba0 = disk.sector_at(0);
+    lba0[1024..1028].copy_from_slice(&1u32.to_le_bytes());
+    lba0[1028..1032].copy_from_slice(&u32::try_from(last).unwrap().to_le_bytes());
+    lba0[4086..].copy_from_slice(b"SWAPSPACE2");
+    swap.put(&[
+        (0, lba0),
+        (last - es, vec![0xC3; (es as usize + 1) * sector]),
+    ]);
+    let table = read(&mut swap.clone()).unwrap();
+    assert!(!table.from_backup && !table.backup_ok);
+    for allow in [Allow::default(), GROWN, REPAIR, BOTH] {
+        let ed = Editor::allowing(table.clone(), &mbr(&swap), sector, sectors, allow);
+        assert_eq!(ed, Err(EditError::ForeignMbr), "{allow:?}");
+    }
+    let mut gone = swap.clone();
+    gone.put(&[(0, disk.sector_at(0))]);
+    let table = read(&mut gone.clone()).unwrap();
+    let lba0 = mbr(&gone);
+    let new = Editor::new(table.clone(), &lba0, sector, sectors);
+    assert_eq!(new, Err(EditError::BadBackup));
+    let mut ed = Editor::allowing(table, &lba0, sector, sectors, REPAIR).unwrap();
+    let n = units("n");
+    ed.delete(g(2)).unwrap();
+    ed.add(part(g(3), &n, Place::Largest, Some(m))).unwrap();
+    assert_eq!(lbas(&ed), [last - es, last, 1, 2]);
+    let (olds, news) = every_prefix(&gone, &ed);
+    assert_eq!((olds, news), (es as usize + 2, 1 + es as usize));
+    let out = written(&gone, &ed);
+    assert_ne!(out.sector_at(last), vec![0xC3; sector], "the backup header");
+    assert_eq!(check_both(&out).partitions.len(), 2);
+}
+
+/// A backup that reads whole but is another table's (an older one a tool
+/// left, with one partition fewer): a write puts this table's backup over
+/// it, so it is refused unless asked, as a bad one is.
+#[test]
+fn a_backup_of_another_table_is_bad() {
+    for sector in SIZES {
+        let m = mib(sector);
+        let es = entry_sectors(sector);
+        let sectors = 64 * m;
+        let disk = two(sector, sectors);
+        let older = made(sector, sectors, &[(KAI_DATA_TYPE, g(1), m, 2 * m - 1, "d")]);
+        let at = sectors - 1 - es;
+        let mut mixed = disk.clone();
+        mixed.put(&[(at, older.run(at, es + 1))]);
+        let table = read(&mut mixed.clone()).unwrap();
+        assert!(!table.from_backup && !table.backup_ok);
+        assert_eq!(
+            table.partitions,
+            read(&mut disk.clone()).unwrap().partitions
+        );
+        let lba0 = mbr(&mixed);
+        let new = Editor::new(table.clone(), &lba0, sector, sectors);
+        assert_eq!(new, Err(EditError::BadBackup));
+        let ed = Editor::allowing(table, &lba0, sector, sectors, REPAIR).unwrap();
+        assert_eq!(written(&mixed, &ed), disk);
+    }
+}
+
+/// On a grown disk the backup checked is the one the primary names, at the
+/// old end, not the disk's last LBA. Whole, the disk is taken with
+/// `Allow::grown` alone (`edit_grown.rs`); bad, `Allow::repair` is needed
+/// too, since the write zeroes that old backup header.
+#[test]
+fn a_grown_disk_s_old_backup_is_the_one_checked() {
+    for sector in SIZES {
+        let m = mib(sector);
+        let es = entry_sectors(sector);
+        let small = made(
+            sector,
+            16 * m,
+            &[
+                (KAI_DATA_TYPE, g(1), m, 2 * m - 1, "data"),
+                (KAI_CACHE_TYPE, g(2), 3 * m, 4 * m - 1, "cache"),
+            ],
+        );
+        let mut disk = Sparse::new(sector, 32 * m);
+        disk.data = small.data;
+        let table = read(&mut disk.clone()).unwrap();
+        assert!(table.backup_ok, "the old backup, at {}", table.alternate);
+        assert_eq!(disk.sector_at(32 * m - 1), vec![0; sector]);
+        // One sector of the old backup's array is something else's now.
+        disk.put(&[(16 * m - 1 - es, vec![0xC3; sector])]);
+        let table = read(&mut disk.clone()).unwrap();
+        assert!(!table.from_backup && !table.backup_ok);
+        let lba0 = mbr(&disk);
+        let take = |allow| Editor::allowing(table.clone(), &lba0, sector, disk.sectors, allow);
+        assert_eq!(take(Allow::default()), Err(EditError::Grown));
+        assert_eq!(take(REPAIR), Err(EditError::Grown));
+        assert_eq!(take(GROWN), Err(EditError::BadBackup));
+        let mut ed = take(BOTH).unwrap();
+        ed.delete(g(2)).unwrap();
+        let last = disk.sectors - 1;
+        assert_eq!(lbas(&ed), [last - es, last, 1, 2, 16 * m - 1]);
+        let (olds, news) = every_prefix(&disk, &ed);
+        assert!(olds > 1 && news > 1);
+        assert_eq!(check_both(&written(&disk, &ed)).partitions.len(), 1);
+    }
+}

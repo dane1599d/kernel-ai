@@ -97,6 +97,73 @@ fn a_bad_primary_falls_back_to_the_backup() {
     assert_eq!(read(&mut d), Err(Error::NoTable));
 }
 
+/// A table read from the primary says whether its backup is whole and holds
+/// the same table (review rc297, MEDIUM); read from the backup, it is.
+#[test]
+fn a_primary_says_whether_its_backup_is_whole() {
+    let recrc = |h: &mut [u8]| {
+        h[16..20].fill(0);
+        let crc = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+    };
+    let last = (SECTORS as usize - 1) * SECTOR;
+    let array = (SECTORS as usize - 33) * SECTOR;
+    let whole = read(&mut disk(&specs())).unwrap();
+    assert!(whole.backup_ok && !whole.from_backup);
+    // `mdadm --metadata=1.0` on the whole disk: its superblock at (sectors -
+    // 16) & !7, in the backup's array. The primary reads as it was.
+    let mut d = disk(&specs());
+    let sb = ((SECTORS - 16) & !7) as usize * SECTOR;
+    assert!(array < sb && sb < last);
+    d.0[sb..sb + 4].copy_from_slice(&0xA92B_4EFCu32.to_le_bytes());
+    let table = read(&mut d).unwrap();
+    assert_eq!(
+        table,
+        Table {
+            backup_ok: false,
+            ..whole.clone()
+        }
+    );
+    let bad = |d: &mut Mem| !read(d).unwrap().backup_ok;
+    // The backup header gone.
+    let mut d = disk(&specs());
+    d.0[last] = b'X';
+    assert!(bad(&mut d));
+    // A whole backup of another table: one partition fewer, or another disk
+    // GUID over the same entries.
+    for other in [disk(&specs()[..1]), {
+        let mut o = Mem(vec![0u8; SECTORS as usize * SECTOR]);
+        for (lba, data) in layout(SECTORS, g(8), &specs()).unwrap() {
+            let at = lba as usize * SECTOR;
+            o.0[at..at + data.len()].copy_from_slice(&data);
+        }
+        o
+    }] {
+        let mut d = disk(&specs());
+        d.0[array..].copy_from_slice(&other.0[array..]);
+        assert!(bad(&mut d));
+        assert!(read(&mut Mem(other.0.clone())).unwrap().backup_ok);
+    }
+    // The backup's AlternateLBA not LBA 1.
+    let mut d = disk(&specs());
+    d.0[last + 32..last + 40].copy_from_slice(&2u64.to_le_bytes());
+    recrc(&mut d.0[last..last + SECTOR]);
+    assert!(bad(&mut d));
+    // The primary's AlternateLBA naming itself, or past the disk.
+    for alternate in [1, SECTORS] {
+        let mut d = disk(&specs());
+        let h = &mut d.0[SECTOR..2 * SECTOR];
+        h[32..40].copy_from_slice(&alternate.to_le_bytes());
+        recrc(h);
+        assert!(bad(&mut d), "{alternate}");
+    }
+    // Read from the backup: that is the copy read, so it is whole.
+    let mut d = disk(&specs());
+    d.0[SECTOR] = b'X';
+    let table = read(&mut d).unwrap();
+    assert!(table.from_backup && table.backup_ok);
+}
+
 /// Rewrites the primary header with `edit` applied and a fresh CRC, and kills the
 /// backup, so only the edited header is read.
 fn edited(edit: impl Fn(&mut [u8])) -> Result<Table, Error> {

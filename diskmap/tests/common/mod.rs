@@ -222,6 +222,7 @@ pub fn check_both(disk: &Sparse) -> Table {
     );
     let table = read(&mut disk.clone()).expect("the primary reads");
     assert!(!table.from_backup);
+    assert!(table.backup_ok, "the backup holds the same table");
     assert_eq!((table.alternate, table.entries_at), (last, 2));
     assert_eq!((table.entries, table.entry_bytes), (128, 128));
     let mut only = disk.clone();

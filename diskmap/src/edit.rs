@@ -15,10 +15,11 @@
 //! it, the backup's array just before its header at the disk's last LBA
 //! (Windows, Linux's tools and macOS lay a table out the same way). So a
 //! write-back covers only sectors the table's own copies held, and LBA 0 when
-//! every byte of it is zero. Two tables are taken only when the caller asks
+//! every byte of it is zero. Three tables are taken only when the caller asks
 //! ([`Allow`]), since writing them back covers sectors that may be another
-//! system's now: one on a disk grown since it was written, and one read from
-//! the backup, whose write puts the primary copy back. A write-back keeps
+//! system's now: one on a disk grown since it was written, one read from the
+//! backup, whose write puts the primary copy back, and one whose backup is
+//! bad, whose write puts the backup back. A write-back keeps
 //! each partition's entry (its number: a new partition takes the lowest free
 //! one, and a deleted one leaves a hole), its attribute bits, and a
 //! protective or hybrid MBR as it is. A hybrid MBR's other entries stay
@@ -53,7 +54,12 @@ impl Extent {
 /// Where a partition is added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// The largest free extent, the first of equals.
+    /// The largest free extent ([`Editor::free`]), the first of equals. It is
+    /// picked before a hybrid MBR's other entries are looked at: when it
+    /// touches the sectors one covers ([`Editor::hybrid`]), the add is
+    /// refused ([`EditError::Hybrid`]) even if another extent has room. For
+    /// an extent clear of them, give [`Place::In`] one from [`Editor::free`]
+    /// less [`Editor::hybrid`].
     Largest,
     /// Inside this extent, which must lie in the usable LBAs and over no
     /// partition. The partition starts at its first 1 MiB boundary.
@@ -96,10 +102,20 @@ pub struct Allow {
     /// A table read from the backup ([`EditError::FromBackup`]): its primary
     /// copy is bad, and [`Editor::write`] puts it back over LBA 1 to the end
     /// of its array, whatever holds those sectors now. `mkswap` run over a
-    /// GPT disk keeps LBA 0 and 1 and puts its own header over the primary's
-    /// array, so that write takes away a swap area's signature and any
-    /// hibernation image in it. LBA 0 must still say the disk is GPT's
-    /// ([`EditError::BackupOnly`]).
+    /// GPT disk of 512-byte sectors keeps LBA 0 and 1 and puts its own header
+    /// over the primary's array, so that write takes away a swap area's
+    /// signature and any hibernation image in it. LBA 0 must still say the
+    /// disk is GPT's ([`EditError::BackupOnly`]); on 4Kn, `mkswap`'s header
+    /// starts in LBA 0, past the MBR's 512 bytes ([`EditError::ForeignMbr`]).
+    ///
+    /// Also a table read from the primary whose backup is bad
+    /// ([`EditError::BadBackup`]): [`Editor::write`] puts the backup back
+    /// over its array and header at the disk's end, whatever holds those
+    /// sectors now; on a grown disk ([`Allow::grown`] too), whose backup is
+    /// checked at the old end, it zeroes the old backup header there. `mdadm
+    /// --metadata=1.0` over a whole GPT disk puts its superblock in the
+    /// backup's array and leaves LBA 0 and the primary as they were until
+    /// the array is written to, so that write takes the superblock away.
     pub repair: bool,
 }
 
@@ -133,11 +149,21 @@ pub enum EditError {
     /// holds its sectors now. [`Editor::new`] refuses it;
     /// [`Editor::allowing`] takes it with [`Allow::repair`].
     FromBackup,
+    /// The table was read from the primary, but its backup copy is bad
+    /// ([`Table::backup_ok`]: it does not read, or is another table): its
+    /// sectors may be another system's now (an md metadata 1.0 superblock),
+    /// and a write would put the backup back over them, as one read from
+    /// the backup puts the primary back ([`EditError::FromBackup`]).
+    /// [`Editor::new`] refuses it; [`Editor::allowing`] takes it with
+    /// [`Allow::repair`], as parted asks before it fixes a corrupt backup.
+    BadBackup,
     /// LBA 0 is not GPT's: an MBR (0x55AA) with no 0xEE entry, or one that
     /// does not start at LBA 1 or is empty (an MBR disk with an old GPT left
-    /// on it is the MBR's); or, with no 0x55AA, anything but zeros in the
-    /// whole sector (a Sun label, a file system's superblock, boot code, a
-    /// 4Kn sector's bytes past the MBR's 512). A write would take it away.
+    /// on it is the MBR's), or on 4Kn one with anything but zeros past its
+    /// 512 bytes, which UEFI reserves as zero (`mkswap`'s header); or, with
+    /// no 0x55AA, anything but zeros in the whole sector (a Sun label, a file
+    /// system's superblock, boot code, a 4Kn sector's bytes past the MBR's
+    /// 512). A write would take it away.
     ForeignMbr,
     /// The table was read from the backup and LBA 0 has no MBR signature, so
     /// nothing on the disk but the backup says it is GPT's: the sectors the
@@ -211,9 +237,10 @@ impl Editor {
     /// as diskmap writes one on this disk ([`EditError::Layout`]); unless LBA
     /// 0 is a protective or hybrid MBR (left as it is) or, for a table read
     /// from the primary, all zeros (a protective MBR is written there); and
-    /// when the disk has grown ([`EditError::Grown`]) or the table was read
-    /// from the backup ([`EditError::FromBackup`]), which
-    /// [`Editor::allowing`] takes when asked.
+    /// when the disk has grown ([`EditError::Grown`]), the table was read
+    /// from the backup ([`EditError::FromBackup`]) or its backup is bad
+    /// ([`EditError::BadBackup`]), which [`Editor::allowing`] takes when
+    /// asked.
     pub fn new(
         table: Table,
         lba0: &[u8],
@@ -226,7 +253,8 @@ impl Editor {
     /// As [`Editor::new`], and takes too what `allow` allows; it refuses
     /// everything else [`Editor::new`] does. A table read from the backup
     /// keeps [`Table::from_backup`] through every edit, and its write puts
-    /// the primary copy back.
+    /// the primary copy back; one whose backup is bad keeps
+    /// [`Table::backup_ok`], and its write puts the backup back first.
     pub fn allowing(
         mut table: Table,
         lba0: &[u8],
@@ -280,6 +308,9 @@ impl Editor {
         if table.from_backup && !allow.repair {
             return Err(EditError::FromBackup);
         }
+        if !table.backup_ok && !allow.repair {
+            return Err(EditError::BadBackup);
+        }
         // The writer took the entries, so they are unique and below 128; in
         // entry order, the lowest free one is the first out of place.
         table.partitions.sort_unstable_by_key(|p| p.index);
@@ -301,9 +332,20 @@ impl Editor {
         &self.table
     }
 
+    /// The sectors a hybrid MBR's other entries cover, in the MBR's entry
+    /// order, as its entries give them (they may reach past the usable
+    /// LBAs). No edit touches them ([`EditError::Hybrid`]); none, for a
+    /// protective MBR or a table given a new one.
+    pub fn hybrid(&self) -> impl Iterator<Item = Extent> + '_ {
+        self.hybrid.iter().flatten().copied()
+    }
+
     /// The free extents in LBA order: each run of usable sectors no partition
     /// holds, from its first 1 MiB boundary ([`align_in`]) to its end. A run
-    /// with no boundary in it is not listed.
+    /// with no boundary in it is not listed. The sectors a hybrid MBR's
+    /// other entries cover are not taken out: an extent may lie partly or
+    /// wholly over them ([`Editor::hybrid`]), and an add there is refused
+    /// ([`EditError::Hybrid`]).
     pub fn free(&self) -> Vec<Extent> {
         let mut used: Vec<(u64, u64)> = self
             .table
@@ -448,6 +490,8 @@ impl Editor {
     /// - the primary header and array, then the backup's array and header.
     ///   With a flush between the two copies, a write cut short leaves one
     ///   whole copy for [`read`](crate::read) to find, old or new;
+    /// - when the backup is bad ([`EditError::BadBackup`]), the other way
+    ///   round, so the old primary stays whole until the new backup is;
     /// - on a grown disk ([`Allow::grown`]), the other way round, since the
     ///   old backup is not where the reader looks for one: the new backup's
     ///   array and header at the disk's end, a flush, then the primary header
@@ -466,7 +510,7 @@ impl Editor {
         if self.mbr {
             writes.push(mbr);
         }
-        match self.grown {
+        match self.grown || !self.table.backup_ok {
             false => writes.extend([primary, array, backup_array, backup]),
             true => writes.extend([backup_array, backup, primary, array]),
         }
@@ -520,13 +564,14 @@ impl Editor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lba0 {
     /// A protective or hybrid MBR: 0x55AA, and 0xEE entries, each starting
-    /// at LBA 1 and not empty.
+    /// at LBA 1 and not empty; on 4Kn, nothing but zeros past it.
     Gpt,
     /// No 0x55AA, and every byte of the sector zero: nothing there yet.
     Zero,
     /// No 0x55AA, but not all zeros: something else's.
     Unsigned,
-    /// Another MBR: no 0xEE entry, or one elsewhere or empty.
+    /// Another MBR: no 0xEE entry, or one elsewhere or empty; or on 4Kn,
+    /// any MBR with bytes past its 512 that are not zero.
     Foreign,
 }
 
@@ -537,6 +582,11 @@ fn holds(s: &[u8]) -> Lba0 {
             true => Lba0::Zero,
             false => Lba0::Unsigned,
         };
+    }
+    // UEFI reserves the rest of a protective MBR's sector as zero: anything
+    // there is another format's (`mkswap`'s header on 4Kn).
+    if s[SECTOR..].iter().any(|&b| b != 0) {
+        return Lba0::Foreign;
     }
     let entries = s[446..510].as_chunks::<16>().0;
     let mut gpt = entries.iter().filter(|e| e[4] == 0xEE).peekable();
