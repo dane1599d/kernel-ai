@@ -2011,6 +2011,15 @@ name = "kaisniff"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaitar"
+version = "0.1.0-dev"
+dependencies = [
+ "crc32fast",
+ "kaizip",
+ "miniz_oxide 0.9.1",
+]
+
+[[package]]
 name = "kaithumb"
 version = "0.1.0-dev"
 dependencies = [
