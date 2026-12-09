@@ -8,13 +8,13 @@ use alloc::vec::Vec;
 
 pub(crate) const ATTR_DIR: u8 = 0x10;
 const ATTR_VOLUME: u8 = 0x08;
-const ATTR_LFN: u8 = 0x0F;
+pub(crate) const ATTR_LFN: u8 = 0x0F;
 /// UTF-16 units one long-name entry holds.
-const LFN_UNITS: usize = 13;
+pub(crate) const LFN_UNITS: usize = 13;
 /// The most long-name entries one name takes: 255 units.
-const LFN_PARTS: usize = 20;
+pub(crate) const LFN_PARTS: usize = 20;
 /// Where a long-name entry's 13 units sit.
-const LFN_AT: [usize; LFN_UNITS] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+pub(crate) const LFN_AT: [usize; LFN_UNITS] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
 
 /// A directory entry found by name, and where its 8.3 entry lies.
 #[derive(Clone, Copy, Debug)]
@@ -28,7 +28,7 @@ pub(crate) struct Found {
 }
 
 /// A long name being gathered, last part first, as the entries come.
-struct Long {
+pub(crate) struct Long {
     units: [u16; LFN_UNITS * LFN_PARTS],
     /// The part expected next. Zero once every part has come.
     expect: u8,
@@ -37,7 +37,7 @@ struct Long {
 }
 
 impl Long {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             units: [0xFFFF; LFN_UNITS * LFN_PARTS],
             expect: 0,
@@ -46,7 +46,7 @@ impl Long {
         }
     }
 
-    fn take(&mut self, e: &[u8]) {
+    pub(crate) fn take(&mut self, e: &[u8]) {
         let part = e[0] & 0x1F;
         if e[0] & 0x40 != 0 {
             self.units.fill(0xFFFF);
@@ -66,7 +66,7 @@ impl Long {
     }
 
     /// The name, if every part came and they belong to `short`.
-    fn name(&self, short: &[u8]) -> Option<&[u16]> {
+    pub(crate) fn name(&self, short: &[u8]) -> Option<&[u16]> {
         if !self.active || self.expect != 0 || checksum(short) != self.sum {
             return None;
         }
@@ -79,7 +79,8 @@ impl Long {
     }
 }
 
-fn checksum(short: &[u8]) -> u8 {
+/// The checksum of an 8.3 name that its long-name entries carry.
+pub(crate) fn checksum(short: &[u8]) -> u8 {
     short[..11]
         .iter()
         .fold(0u8, |sum, &b| sum.rotate_right(1).wrapping_add(b))

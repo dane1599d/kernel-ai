@@ -301,6 +301,10 @@ impl Plan {
             if n == 0 || n > self.lim.max_chunk || u64::from(n) > left {
                 return Err(ReadError::Backup(Error::Changed));
             }
+            // Before allocating: the chunk and its hash must be in the source.
+            if pos + 4 + u64::from(n) + 32 > src.len() {
+                return Err(ReadError::Backup(Error::Source));
+            }
             buf.resize(n as usize, 0);
             let mut h = [0; 32];
             if !src.read_at(pos + 4, buf) || !src.read_at(pos + 4 + u64::from(n), &mut h) {

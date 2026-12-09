@@ -34,7 +34,10 @@
 //! `chad` does not stop a profile from being read; `Profile::white_point` and
 //! `Profile::chad` report it.
 //!
-//! A profile that has `A2B0`, `A2B1` or `A2B2` but not the matrix tags, or
+//! A gray profile is read by its `kTRC` whenever it has one, even if it also has
+//! a table; its table is read only when there is no `kTRC`.
+//!
+//! An RGB profile that has `A2B0`, `A2B1` or `A2B2` but not the matrix tags, or
 //! whose PCS is Lab, is read by its lookup table (`lut.rs`: `lut8`, `lut16` and
 //! `mAB`, with a trilinear CLUT) to the PCS and on to sRGB. The table is
 //! `A2B0` (perceptual) if there is one, else `A2B1`, else `A2B2`; to sRGB it is

@@ -1,0 +1,16 @@
+[package]
+name = "kaiphotoview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaiphotoview, the Photos viewer's view model (P6 plan M-2): fit and 100%,
+# zoom steps anchored at the pointer, a clamped pan, rotation composed with an
+# Exif orientation passed in as a number, and next and previous through a
+# sorted folder list. Pure integer arithmetic, no pixels. no_std, no alloc, no
+# dependencies; host-tested.
+[lib]
+doctest = false
+
+[dependencies]

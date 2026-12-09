@@ -26,7 +26,9 @@
 //! them (QEMU's `-rtc base=utc`); a machine that keeps local time reads
 //! wrong by its offset until a network clock corrects it.
 //!
-//! The kernel only logs the reading today; nothing keeps time from it yet.
+//! [`set`] writes the clock: SET on, the fields in the chip's own mode, a
+//! read-back compare, SET off. The kernel only logs the reading today and
+//! writes nothing yet.
 //!
 //! Written from the MC146818A data sheet and ACPI 6.5 table 5.9 (the FADT's
 //! CENTURY and IAPC_BOOT_ARCH).
@@ -36,6 +38,8 @@
 
 #[cfg(test)]
 extern crate std;
+
+pub mod set;
 
 pub use tzcore::civil::DateTime;
 use tzcore::civil::month_days;
@@ -313,7 +317,7 @@ pub fn decode(raw: &Raw, century: Century) -> Result<Reading, Error> {
 }
 
 /// Waits for UIP to clear.
-fn settle(cmos: &mut impl Cmos) -> Result<(), Error> {
+pub(crate) fn settle(cmos: &mut impl Cmos) -> Result<(), Error> {
     for _ in 0..UIP_POLLS {
         if cmos.read(reg::STATUS_A) & UIP == 0 {
             return Ok(());

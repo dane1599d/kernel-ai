@@ -95,7 +95,10 @@ pub struct Limits {
     pub max_total: u64,
     /// Refuse a path that equals an earlier one when ASCII letters are folded
     /// (as [`Error::Duplicate`]). On by default. It does not cover other
-    /// folding or Unicode normalization: see "Restoring safely".
+    /// folding or Unicode normalization: see "Restoring safely". The encoder
+    /// and the reader must agree: `README` and `readme` in one directory are
+    /// two names only with `fold_case: false` on both sides (a stream the
+    /// encoder wrote that way is a `Duplicate` to a reader that folds).
     pub fold_case: bool,
 }
 

@@ -1,0 +1,21 @@
+[package]
+name = "kaidnd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaidnd, the host half of drag and drop (P6 plan D-5): the state machine the
+# desktop will hold. A drag starts past 4 px of movement and carries an offer of
+# text or a list of files under /home/user; a target window says what it
+# accepts; a drop counts only for a button release the desktop saw over that
+# window; Esc, the source window closing or the pointer leaving every window
+# cancels. The target reads the data once, on the drop; the source learns only
+# "dropped" or "cancelled"; a hover shows a target the offer's kind and nothing
+# else. No deskcore dependency: windows are plain numbers. no_std with alloc;
+# host-tested only, no desktop code uses it yet.
+[lib]
+doctest = false
+
+[dependencies]
+textsafe = { path = "../textsafe" }

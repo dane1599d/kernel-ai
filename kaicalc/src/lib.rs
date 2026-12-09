@@ -32,6 +32,9 @@
 //! spent before each operation, so no input costs more than `max_work`.
 //! Errors are values; nothing panics.
 //!
+//! [`radix`] is programmer mode, beside the decimal engine: hex, decimal,
+//! octal and binary whole numbers of 8 to 64 bits, signed or not.
+//!
 //! no_std with alloc; no dependencies.
 
 #![no_std]
@@ -41,6 +44,7 @@ extern crate alloc;
 mod dec;
 mod eval;
 mod nat;
+pub mod radix;
 
 pub use dec::{Dec, MAX_EXP, MAX_POW, MAX_PRECISION, WORK};
 
