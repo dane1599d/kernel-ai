@@ -121,6 +121,10 @@ pub struct Controller<H: Host, R: Regs> {
     interrupts: bool,
     /// The rings' bases are written and their DMA may run.
     rings_on: bool,
+    /// A command went unanswered and stopped the rings, which
+    /// [`Controller::restart_rings`] may start again; a teardown's stop is
+    /// for good.
+    unanswered: bool,
     /// Commands sent since the bring-up or the round began, against
     /// [`VERB_BUDGET`].
     verbs: u32,
@@ -148,6 +152,7 @@ impl<H: Host, R: Regs> Controller<H, R> {
             stream: None,
             interrupts: false,
             rings_on: false,
+            unanswered: false,
             verbs: 0,
             over_budget: BRING_UP_OVER,
             unsolicited: [Response::from_entry(0, 0); UNSOLICITED_HELD],
@@ -285,6 +290,7 @@ impl<H: Host, R: Regs> Controller<H, R> {
         if self.rings_on {
             note(self.stop_rings());
         }
+        self.unanswered = false;
         first.map_or(Ok(()), Err)
     }
 
@@ -464,6 +470,7 @@ impl<H: Host, R: Regs> Controller<H, R> {
             }
             if self.host.now_ns().wrapping_sub(start) > RESPONSE_NS {
                 let _ = self.stop_rings();
+                self.unanswered = true;
                 return Err(Error::NoResponse {
                     nid,
                     verb: verb.bits(),
@@ -507,6 +514,39 @@ impl<H: Host, R: Regs> Controller<H, R> {
     pub fn enable_unsolicited(&mut self) {
         let gctl = self.regs.read32(GCTL);
         self.regs.write32(GCTL, gctl | GCTL_UNSOL);
+    }
+
+    /// Turns GCTL.UNSOL off again, for a codec whose jacks are not serviced:
+    /// the controller then drops unsolicited responses, where they would
+    /// otherwise fill a RIRB nobody reads.
+    pub fn disable_unsolicited(&mut self) {
+        let gctl = self.regs.read32(GCTL);
+        self.regs.write32(GCTL, gctl & !GCTL_UNSOL);
+    }
+
+    /// Starts the rings again once a command went unanswered and stopped
+    /// them ([`Controller::command`]), for a caller that services the jacks
+    /// on: a codec that missed a command (across a power transition, say)
+    /// may answer the next round's. An answer that came while they were
+    /// stopped was dropped by the controller, so none is taken for a later
+    /// command; the unsolicited responses held are let go too, as the
+    /// round's reads find each pin's state. It does nothing while the rings
+    /// run, and nothing after [`Controller::stop`] or a failed bring-up:
+    /// that stop is for good. If they do not start, they are stopped again.
+    pub fn restart_rings(&mut self) -> Result<(), Error> {
+        if !self.unanswered || self.rings_on {
+            return Ok(());
+        }
+        match self.start_rings() {
+            Ok(()) => {
+                self.unanswered = false;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.stop_rings();
+                Err(e)
+            }
+        }
     }
 
     /// Reads what the RIRB holds with no command waiting: unsolicited

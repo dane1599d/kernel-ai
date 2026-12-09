@@ -331,6 +331,19 @@ pub(super) const CASES: &[TestCase] = &[
         ],
         ..case("hda", "test=hda")
     },
+    // Plan 6 M-4: a controller left running, here the tone's, is stopped
+    // before ResetSystem (`hda::shutdown`, from `efi::reset`), so no stream
+    // or RIRB DMA outlives the kernel.
+    TestCase {
+        hda: true,
+        resets: true,
+        expect: &[
+            ": a 375 Hz tone queued on output stream ",
+            ": stopped, no DMA left running",
+            "efi: resetting through ResetSystem",
+        ],
+        ..case("hda-shutdown", "test=efi-reset hda=tone")
+    },
     // P7: a keyboard and a relative mouse (boot protocol) on xHCI.
     TestCase {
         usb: &["usb-kbd", "usb-mouse"],
