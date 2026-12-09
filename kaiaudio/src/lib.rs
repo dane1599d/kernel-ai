@@ -23,12 +23,15 @@
 //! rest of [`Limits`] does, and each chunk size is checked against the file
 //! before anything is made. See `wav.rs` and `aiff.rs` for what is accepted.
 //!
+//! [`gain`] turns the ReplayGain and R128 tags into a linear factor.
+//!
 //! Opus is not here: no Opus decoder under the free licence class (MIT,
 //! Apache, BSD, ISC, zlib) exists yet.
 
 mod aiff;
 mod chunk;
 mod flac;
+pub mod gain;
 mod vguard;
 mod vorbis;
 mod wav;

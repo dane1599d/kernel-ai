@@ -128,6 +128,11 @@ pub struct Node {
     pub long: bool,
     /// CONNECTION_LIST_LENGTH as given, whatever `conns` holds.
     pub length: Option<u32>,
+    /// GET_PIN_SENSE's presence, read by read; the last one holds after.
+    pub sense: Vec<bool>,
+    /// GET_PIN_CONTROL's and GET_EAPD's answers (by verb) before anything
+    /// is set; after, the value set last.
+    pub gets: BTreeMap<u32, u32>,
 }
 
 /// A codec: its nodes, and every set verb it was sent, in order.
@@ -142,6 +147,8 @@ pub struct FakeCodec {
     pub chaos: Option<u64>,
     /// GET_CONNECTION_LIST queries answered.
     pub list_reads: usize,
+    /// GET_PIN_SENSE queries answered, by node.
+    pub sense_reads: BTreeMap<u8, usize>,
 }
 
 impl FakeCodec {
@@ -192,6 +199,22 @@ impl FakeCodec {
                     .fold(0, |w, (i, e)| w | (u32::from(e) << (width * i)))
             }
             0xF1C => node.config,
+            0xF07 | 0xF0C => self
+                .sets
+                .iter()
+                .rev()
+                .find(|&&(n, b)| n == nid && b >> 8 == verb12 - 0x800)
+                .map(|&(_, b)| b & 0xFF)
+                .unwrap_or_else(|| node.gets.get(&verb12).copied().unwrap_or(0)),
+            0xF09 => {
+                let read = self.sense_reads.entry(nid).or_default();
+                let at = (*read).min(node.sense.len().saturating_sub(1));
+                *read += 1;
+                match node.sense.get(at) {
+                    Some(true) => 1 << 31,
+                    _ => 0,
+                }
+            }
             _ => {
                 self.sets.push((nid, bits));
                 0
@@ -214,6 +237,8 @@ pub struct State {
     pub address: u8,
     /// An unsolicited response goes before each answer.
     pub unsolicited: bool,
+    /// This one, from the codec itself, goes before each answer too.
+    pub chatter: Option<u32>,
     /// CORBRP's reset bit reads back set until cleared (else it clears at once).
     pub sticky_rp_reset: bool,
     /// What a running stream played: (format, tag, the BDL's buffers' bytes).
@@ -273,6 +298,7 @@ impl FakeRegs {
             present: 1,
             address: 0,
             unsolicited: false,
+            chatter: None,
             sticky_rp_reset: true,
             played: None,
             corb_size: 0x42,
@@ -367,6 +393,18 @@ impl State {
         }
     }
 
+    /// An unsolicited response from the codec at `codec`, as the link
+    /// brings it: the controller drops it while GCTL.UNSOL is off.
+    pub fn unsolicited_from(&mut self, codec: u8, value: u32) -> bool {
+        if self.get(GCTL, 4) as u32 & GCTL_UNSOL == 0 {
+            return false;
+        }
+        let address = core::mem::replace(&mut self.address, codec);
+        self.respond(value, true);
+        self.address = address;
+        true
+    }
+
     /// Whether RINTCNT's responses have come since RINTFL was cleared.
     fn count_reached(&self) -> bool {
         let count = match self.get(RINTCNT, 2) as u16 & 0xFF {
@@ -405,6 +443,11 @@ impl State {
             }
             if self.unsolicited {
                 self.respond(0xDEAD_BEEF, true);
+            }
+            if let Some(value) = self.chatter
+                && self.get(GCTL, 4) as u32 & GCTL_UNSOL != 0
+            {
+                self.respond(value, true);
             }
             let value = self.codec.answer((cmd >> 20) as u8, cmd & 0xF_FFFF);
             let garbage = self.hostile_rirb.is_some() && !self.chaos().is_multiple_of(3);

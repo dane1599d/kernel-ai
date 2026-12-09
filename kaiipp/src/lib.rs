@@ -10,6 +10,8 @@
 //! - [`ops`]: the RFC 8011 requests a client sends (Get-Printer-Attributes,
 //!   Print-Job with a PDF body, Get-Job-Attributes, Cancel-Job), with the IPP
 //!   Everywhere attributes (PWG 5100.14) a client sets and asks for.
+//! - [`ranges`]: the print dialog's page ranges (`1-3, 5, 8-` against a page
+//!   count, merged, as `page-ranges`), copies and collation as attributes.
 //! - [`reply`]: reading the replies: the status, the echoed request id, and
 //!   the printer's and the job's attributes as plain structs.
 //!
@@ -28,6 +30,7 @@ mod decode;
 mod encode;
 mod model;
 pub mod ops;
+pub mod ranges;
 pub mod reply;
 
 pub use code::{JobState, Operation, PrinterState, Status};

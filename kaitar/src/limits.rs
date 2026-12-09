@@ -85,7 +85,19 @@ pub enum Error {
     Special { name: String, kind: &'static str },
     /// A folder that says it holds data.
     Damaged { name: String, why: &'static str },
-    /// Where it was being extracted to failed.
+    /// A mode, time or link target given to the writer that cannot be
+    /// stored ([`Maker`](crate::Maker)).
+    Field {
+        name: String,
+        field: &'static str,
+        why: &'static str,
+    },
+    /// The writer's data ended before the size it was told: `got` bytes
+    /// came.
+    DataShort { name: String, size: u64, got: u64 },
+    /// The writer's data went on past the size it was told.
+    DataLong { name: String, size: u64 },
+    /// Where it was being extracted to, or written to, failed.
     Io(String),
 }
 
@@ -119,6 +131,18 @@ impl fmt::Display for Error {
             Error::Duplicate { name } => write!(f, "{name} is in it twice"),
             Error::Special { name, kind } => write!(f, "{name} is {kind}, which is not opened"),
             Error::Damaged { name, why } => write!(f, "{name} is damaged: {why}"),
+            Error::Field { name, field, why } => {
+                write!(f, "{name}'s {field} cannot be written: {why}")
+            }
+            Error::DataShort { name, size, got } => {
+                write!(
+                    f,
+                    "{name} was to be {size} bytes but its data ended at {got}"
+                )
+            }
+            Error::DataLong { name, size } => {
+                write!(f, "{name} was to be {size} bytes but its data goes on")
+            }
             Error::Io(why) => write!(f, "{why}"),
         }
     }

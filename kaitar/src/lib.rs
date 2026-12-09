@@ -44,14 +44,25 @@
 //! carries it out to kaizip's [`Unpack`](kaizip::Unpack), walking the archive
 //! again with the same checks. Every failure is a named [`Error`], never a
 //! panic.
+//!
+//! **Writing.** [`Maker`] writes a .tar from entries given one at a time
+//! (folder, file, symbolic link, with mode, time and size), and with a
+//! [`GzipWriter`] under it a .tar.gz, both streamed in a fixed amount of
+//! memory for the data (the names are held, up to [`Limits::max_entries`]). It holds the reader's rules and [`Limits`], so what it writes is
+//! what [`Archive::open`] takes; see [`Maker`] for the format.
 
 #![forbid(unsafe_code)]
 
+mod gzwrite;
 mod header;
 mod limits;
+mod make;
+mod mkhead;
 mod read;
 mod source;
 
+pub use gzwrite::GzipWriter;
 pub use kaizip::{Kind, Tree, Unpack};
 pub use limits::{Error, Limits};
+pub use make::Maker;
 pub use read::{Archive, Entry, Step};

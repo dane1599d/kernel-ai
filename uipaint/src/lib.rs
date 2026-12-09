@@ -5,14 +5,18 @@
 //! fonts' advances, so the layout and the pixels agree.
 //!
 //! Icons are `gfx2d`'s Kai glyphs, by name, tinted by their token; a name the
-//! set does not have is a 1 px frame in its token. Images are not yet drawn as
-//! themselves: they are a `raised` box.
+//! set does not have is a 1 px frame in its token. Images are drawn as
+//! themselves by [`Painter::paint_with`], from the pictures an [`image::Images`]
+//! gives for each `Op::Image`'s source (see [`image`]); with none, or for a
+//! source it has no picture for, an image is a `raised` box.
 
 #![no_std]
 
 extern crate alloc;
 #[cfg(test)]
 extern crate std;
+
+pub mod image;
 
 #[cfg(test)]
 mod tests;
@@ -250,6 +254,17 @@ impl Painter<'_> {
     /// Draws `list` into `c`, as far as `damage` (buffer px) reaches: the
     /// window's background first, then each group in its clip.
     pub fn paint(&mut self, c: &mut Canvas<'_>, list: &DisplayList, damage: Rect) {
+        self.paint_with(c, list, damage, &image::NoImages);
+    }
+
+    /// [`Painter::paint`], with `images` asked for each `Op::Image`.
+    pub fn paint_with(
+        &mut self,
+        c: &mut Canvas<'_>,
+        list: &DisplayList,
+        damage: Rect,
+        images: &dyn image::Images,
+    ) {
         let area = damage.intersect(&c.bounds());
         c.fill(area, self.color(Token::Window));
         for g in &list.groups {
@@ -266,13 +281,13 @@ impl Painter<'_> {
                             clips.pop();
                         }
                     }
-                    _ => self.op(c, op, clip),
+                    _ => self.op(c, op, clip, images),
                 }
             }
         }
     }
 
-    fn op(&mut self, c: &mut Canvas<'_>, op: &Op, clip: Rect) {
+    fn op(&mut self, c: &mut Canvas<'_>, op: &Op, clip: Rect, images: &dyn image::Images) {
         let s = self.scale;
         match op {
             Op::Fill {
@@ -318,8 +333,14 @@ impl Painter<'_> {
             Op::Icon { rect, name, token } => {
                 icon(c, s.rect(*rect), name, self.color(*token), clip)
             }
-            Op::Image { rect, .. } => {
-                c.fill(s.rect(*rect).intersect(&clip), self.color(Token::Raised))
+            Op::Image { rect, source } => {
+                let r = s.rect(*rect);
+                let drawn = images
+                    .image(source)
+                    .is_some_and(|img| image::draw(c, r, clip, &img).is_ok());
+                if !drawn {
+                    c.fill(r.intersect(&clip), self.color(Token::Raised));
+                }
             }
             Op::PushClip(_) | Op::PopClip => {}
         }

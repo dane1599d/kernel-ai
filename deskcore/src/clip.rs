@@ -320,8 +320,10 @@ fn check(content: Content) -> Result<Content, Error> {
             }
             for p in &list {
                 // Nothing that draws nothing (a reversing mark makes `gnp.exe`
-                // read as `exe.png`): the display filters' one list.
-                if files::check_path(p).is_err() || p.chars().any(textsafe::draws_nothing) {
+                // read as `exe.png`): the display filters' one list, less the
+                // prepended marks, which Arabic and Syriac names carry.
+                let hidden = |c: char| textsafe::draws_nothing(c) && !textsafe::prepended_mark(c);
+                if files::check_path(p).is_err() || p.chars().any(hidden) {
                     return Err(Error::Path);
                 }
             }

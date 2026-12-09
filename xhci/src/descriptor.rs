@@ -27,8 +27,8 @@ pub const CONFIGURATION_BYTES: u16 = 9;
 
 pub const CLASS_HID: u8 = 3;
 pub const CLASS_HUB: u8 = 9;
-/// The hub descriptor (USB 2.0 11.23.2.1). A SuperSpeed hub's is 0x2A, which the
-/// driver does not read: it leaves such hubs alone.
+/// The hub descriptor (USB 2.0 11.23.2.1). A SuperSpeed hub's is 0x2A
+/// ([`crate::ss_hub`]).
 pub const HUB: u8 = 0x29;
 
 /// Hub class features (USB 2.0 table 11-17) and the change bits that go with them.

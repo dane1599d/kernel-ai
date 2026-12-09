@@ -28,6 +28,10 @@ const FADT_ARCH: usize = 109;
 const FADT_FLAGS: usize = 112;
 const FADT_RESET: usize = 116;
 const FADT_RESET_VALUE: usize = 128;
+/// SCI_INT, PM1a_EVT_BLK and PM1_EVT_LEN: the fixed power button's.
+const FADT_SCI: usize = 46;
+const FADT_PM1A: usize = 56;
+const FADT_PM1_LEN: usize = 88;
 
 /// Fake physical memory from address 0, which may hand back fewer bytes than
 /// asked for, as a buggy mapper might.
@@ -107,8 +111,9 @@ fn mcfg() -> Vec<u8> {
     sdt(b"MCFG", &b)
 }
 
-/// QEMU q35's FADT, as far as it is read: revision 5, an 8042, and the reset
-/// register at I/O port 0xCF9 taking 0x0F.
+/// QEMU q35's FADT, as far as it is read: revision 5, an 8042, the reset
+/// register at I/O port 0xCF9 taking 0x0F, and the power button's PM1a block
+/// at port 0x600 (4 bytes) on SCI 9.
 fn fadt() -> Vec<u8> {
     let mut b = vec![0u8; 276 - SDT_HEADER_LEN];
     let body = |at: usize| at - SDT_HEADER_LEN;
@@ -118,6 +123,9 @@ fn fadt() -> Vec<u8> {
     b[body(FADT_RESET) + 1] = 8;
     b[body(FADT_RESET) + 4..body(FADT_RESET) + 12].copy_from_slice(&0xCF9u64.to_le_bytes());
     b[body(FADT_RESET_VALUE)] = 0x0F;
+    b[body(FADT_SCI)] = 9;
+    b[body(FADT_PM1A)..body(FADT_PM1A) + 4].copy_from_slice(&0x600u32.to_le_bytes());
+    b[body(FADT_PM1_LEN)] = 4;
     let mut t = sdt(b"FACP", &b);
     t[8] = 5;
     t
@@ -325,6 +333,13 @@ fn the_fadt_sample_parses() {
     let reset = platform.reset.expect("q35's reset register");
     assert_eq!((reset.register.address, reset.value), (0xCF9, 0x0F));
     assert!(!platform.no_8042);
+    let acpitables::fadt::Button::Fixed(button) = platform.power_button else {
+        panic!("q35's fixed power button")
+    };
+    assert_eq!(
+        (button.events.a, button.events.len, button.sci),
+        (0x600, 4, 9)
+    );
 }
 
 #[test]
