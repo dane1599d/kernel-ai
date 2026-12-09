@@ -159,6 +159,12 @@ pub fn check(data: &[u8]) -> Option<Platform> {
     assert!(16 * platform.ecam.len() <= given);
     assert!(platform.ignored.len() <= MAX_IGNORED);
     assert!(platform.reset.is_none_or(|r| r.register.address != 0));
+    // A century register is a byte of CMOS RAM, past the clock's own.
+    assert!(
+        platform
+            .rtc_century
+            .is_none_or(|at| (0x0E..=0x7F).contains(&at))
+    );
     // An answer that came back is one of the window's.
     assert!(mem.reads.get() > mem.refused.get());
     Some(platform)

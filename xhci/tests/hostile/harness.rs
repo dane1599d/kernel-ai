@@ -91,6 +91,18 @@ pub fn configuration(bytes: &[u8]) {
     if let Ok(config) = Configuration::parse(bytes) {
         assert!(config.interfaces().count() <= MAX_HID);
     }
+    // The same bytes as a stick's: a Bulk-Only interface found has a bulk IN
+    // and a bulk OUT of endpoint numbers 1 to 15, packets of 1 to 2047 bytes,
+    // and a burst the endpoint context takes.
+    if let Some(stick) = xhci::storage::find(bytes) {
+        let (bulk_in, bulk_out) = (stick.bulk_in, stick.bulk_out);
+        assert!(bulk_in.address & 0x80 != 0 && bulk_out.address & 0x80 == 0);
+        for endpoint in [bulk_in, bulk_out] {
+            assert!(endpoint.address & 0xF != 0 && endpoint.address & 0x70 == 0);
+            assert!((1..=0x7FF).contains(&endpoint.max_packet));
+            assert!(endpoint.burst <= xhci::storage::MAX_BURST);
+        }
+    }
 }
 
 pub fn device(bytes: &[u8]) {

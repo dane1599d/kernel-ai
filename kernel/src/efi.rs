@@ -391,6 +391,17 @@ pub fn set_variable(vendor: &Guid, name: &str, attributes: u32, data: &[u8]) -> 
 /// Resets the machine through ResetSystem (a cold reset), or through
 /// `power::reboot` without runtime services or if the firmware returns.
 pub fn reset() -> ! {
+    crate::power::going_down();
+    crate::nvme::shutdown();
+    interrupts::disable();
+    reset_now()
+}
+
+/// [`reset`] from the fault path (`slots::on_fault`): the NVMe controllers
+/// are not shut down. The fault may have come in their driver, or with its
+/// locks held, and nothing more is risked on the way out; a write the fault
+/// cut short is no more lost than a power cut's.
+pub fn reset_after_fault() -> ! {
     interrupts::disable();
     reset_now()
 }
@@ -399,6 +410,8 @@ pub fn reset() -> ! {
 /// (a SetVariable, say) finishes first, and none starts after. Its holders run
 /// with interrupts off, so none is on this CPU.
 pub fn reset_after_calls() -> ! {
+    crate::power::going_down();
+    crate::nvme::shutdown();
     interrupts::disable();
     core::mem::forget(CALL.lock());
     reset_now()
@@ -414,10 +427,18 @@ pub fn power_off_fallback() -> bool {
 }
 
 /// Turns the machine off through ResetSystem (EfiResetShutdown) once no
-/// firmware call is under way, as [`reset_after_calls`] does. Without runtime
+/// firmware call is under way, as [`reset_after_calls`] does, with the NVMe
+/// controllers shut down first ([`crate::nvme::shutdown`]). Without runtime
 /// services, or if the firmware returns, the console says it is safe to switch
 /// off and the CPU halts ([`crate::power::safe_to_switch_off`]).
 pub fn power_off_after_calls() -> ! {
+    // A trial slot's watchdog resets the machine once a CPU stops ticking.
+    // From here on CPUs wind down (and ResetSystem may take its time with
+    // interrupts off): a reset then would boot the machine again instead of
+    // turning it off, so it is disarmed first, before the disks' shutdown.
+    crate::watchdog::disarm();
+    crate::power::going_down();
+    crate::nvme::shutdown();
     interrupts::disable();
     core::mem::forget(CALL.lock());
     if let Some(services) = SERVICES.get().filter(|_| !power_off_fallback()) {
@@ -428,7 +449,8 @@ pub fn power_off_after_calls() -> ! {
     crate::power::safe_to_switch_off()
 }
 
-/// With interrupts off.
+/// With interrupts off, the NVMe controllers shut down already by the
+/// orderly paths ([`reset`], [`reset_after_calls`]) and left by the fault's.
 fn reset_now() -> ! {
     if let Some(services) = SERVICES.get() {
         log!("efi: resetting through ResetSystem");

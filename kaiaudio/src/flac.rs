@@ -175,6 +175,7 @@ pub(crate) fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
         samples,
         vendor,
         tags,
+        channel_mask: None,
     })
 }
 

@@ -22,6 +22,9 @@ pub struct Controller {
     pub volatile_cache: bool,
     /// Logical blocks a write lands whole across a power failure (AWUPF + 1).
     pub atomic_blocks: u32,
+    /// RTD3 Entry Latency: how long a normal shutdown typically takes, in
+    /// microseconds; 0 when the controller does not say.
+    pub rtd3e_us: u32,
 }
 
 /// Why an Identify page cannot be used.
@@ -66,6 +69,7 @@ impl Controller {
             namespaces: u32_at(page, 516),
             volatile_cache: page[525] & 1 == 1,
             atomic_blocks: u32::from(u16::from_le_bytes([page[528], page[529]])) + 1,
+            rtd3e_us: u32_at(page, 88),
         })
     }
 
@@ -181,6 +185,10 @@ mod tests {
         assert_eq!(controller.namespaces, 256);
         assert!(!controller.volatile_cache);
         assert_eq!(controller.atomic_blocks, 1);
+        assert_eq!(controller.rtd3e_us, 0, "no RTD3E given");
+        let mut timed = id;
+        timed[88..92].copy_from_slice(&2_000_000u32.to_le_bytes());
+        assert_eq!(Controller::parse(&timed).unwrap().rtd3e_us, 2_000_000);
         let mut cached = id;
         cached[525] = 1;
         cached[528..530].copy_from_slice(&7u16.to_le_bytes());

@@ -64,7 +64,12 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         then: Some(&ENTROPY_BOOT_2),
         ..case("entropy-boots", "test=entropy-boots")
     },
-    case("boot", "test"),
+    // The plain q35 boot: its CMOS RTC is read (plan 6.6 L-1), BCD and
+    // 24-hour, with the century register the FADT names.
+    TestCase {
+        expect: &["as UTC (unix ", "BCD, 24-hour, century from CMOS 0x32"],
+        ..case("boot", "test")
+    },
     // P6 G57: a board with no HPET still boots, on the PM timer.
     TestCase {
         expect: &["counts/ms, HPET "],

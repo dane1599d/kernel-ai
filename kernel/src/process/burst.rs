@@ -119,7 +119,9 @@ fn charge(tid: Tid, decide: bool) {
     CPU_NS[slot].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
     let limit = LIMIT_NS[slot].load(Ordering::Relaxed);
     let (_, runaway) = BURSTS.charge(tid, since, now, serving_until(slot), limit);
-    if decide && runaway {
+    // Once the machine is going down, the thread taking it down (and its
+    // disks' shutdown) runs as long as that takes.
+    if decide && runaway && !crate::power::is_going_down() {
         request_kill(slot, ExitReason::Runaway, limit / 1_000_000);
     }
 }

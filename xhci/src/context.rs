@@ -7,8 +7,12 @@
 pub type Dwords = [u32; 8];
 
 /// Endpoint types in an endpoint context.
+pub const BULK_OUT: u8 = 2;
 pub const CONTROL: u8 = 4;
+pub const BULK_IN: u8 = 6;
 pub const INTERRUPT_IN: u8 = 7;
+/// The Average TRB Length xHCI 4.14.1.1 suggests for a bulk endpoint.
+const BULK_AVERAGE: u32 = 3072;
 
 /// Byte offset of the context for device context index `dci` (0 is the slot)
 /// inside an input context, which starts with the input control context.
@@ -109,6 +113,8 @@ pub struct Endpoint {
     pub ring: u64,
     /// The ring's first cycle state.
     pub cycle: bool,
+    /// For a SuperSpeed bulk endpoint, the packets in a burst less one.
+    pub burst: u8,
 }
 
 impl Endpoint {
@@ -119,6 +125,19 @@ impl Endpoint {
             interval: 0,
             ring,
             cycle: true,
+            burst: 0,
+        }
+    }
+
+    /// A bulk endpoint, IN or OUT, with its ring at `ring`.
+    pub fn bulk(input: bool, max_packet: u16, burst: u8, ring: u64) -> Self {
+        Self {
+            kind: if input { BULK_IN } else { BULK_OUT },
+            max_packet,
+            interval: 0,
+            ring,
+            cycle: true,
+            burst,
         }
     }
 
@@ -129,6 +148,7 @@ impl Endpoint {
             interval,
             ring,
             cycle: true,
+            burst: 0,
         }
     }
 
@@ -136,7 +156,7 @@ impl Endpoint {
         // Three retries on errors (CErr), as every driver does.
         const ERROR_COUNT: u32 = 3 << 1;
         let mut ep = [0; 8];
-        let periodic = self.kind != CONTROL;
+        let periodic = self.kind == INTERRUPT_IN;
         // Max ESIT Payload: one packet per interval for an interrupt endpoint.
         let esit = if periodic {
             u32::from(self.max_packet)
@@ -144,12 +164,20 @@ impl Endpoint {
             0
         };
         ep[0] = u32::from(self.interval) << 16;
-        ep[1] = ERROR_COUNT | (u32::from(self.kind) << 3) | (u32::from(self.max_packet) << 16);
+        ep[1] = ERROR_COUNT
+            | (u32::from(self.kind) << 3)
+            | (u32::from(self.burst) << 8)
+            | (u32::from(self.max_packet) << 16);
         let pointer = self.ring | u64::from(self.cycle);
         ep[2] = pointer as u32;
         ep[3] = (pointer >> 32) as u32;
-        // Average TRB length: 8 bytes for control, a packet for interrupt.
-        let average = if periodic { esit } else { 8 };
+        // Average TRB length: 8 bytes for control, a packet for interrupt,
+        // 3 KiB for bulk.
+        let average = match self.kind {
+            CONTROL => 8,
+            BULK_IN | BULK_OUT => BULK_AVERAGE,
+            _ => esit,
+        };
         ep[4] = average | (esit << 16);
         ep
     }

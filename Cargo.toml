@@ -51,6 +51,7 @@ members = [
     "diskmap",
     "editcore",
     "espfat",
+    "fatformat",
     "fsproto",
     "fsserve",
     "gfx2d",
@@ -62,7 +63,9 @@ members = [
     "installer",
     "kabi",
     "kaiagent",
+    "kaialarm",
     "kaiaudio",
+    "kaibackup",
     "kaibmp",
     "kaibundle",
     "kaical",
@@ -78,11 +81,15 @@ members = [
     "kaiicc",
     "kaih2",
     "kaiipp",
+    "kailang",
     "kailink",
+    "kailock",
     "kaimail",
+    "kaimbox",
     "kaimbr",
     "kaimedia",
     "kaimem",
+    "kaimix",
     "kaipdf",
     "kaiplaylist",
     "kaipkg",
@@ -91,8 +98,10 @@ members = [
     "kaisniff",
     "kaistorage",
     "kainet",
+    "kainotify",
     "kaiauth",
     "kaintp",
+    "kaitar",
     "kaituf",
     "kaivtt",
     "kaiws",
@@ -113,10 +122,12 @@ members = [
     "pci",
     "promptcore",
     "quant",
+    "rtc",
     "sched",
     "searchcore",
     "semindex",
     "shellcore",
+    "smbios",
     "spikes/rhai",
     "spikes/wasmi",
     "supervise",
@@ -136,6 +147,7 @@ members = [
     "wasihost",
     "wasmhost",
     "webnet",
+    "weburl",
     "xhci",
     "xtask",
 ]
@@ -189,6 +201,7 @@ default-members = [
     "diskmap",
     "editcore",
     "espfat",
+    "fatformat",
     "fsproto",
     "fsserve",
     "gfx2d",
@@ -200,7 +213,9 @@ default-members = [
     "installer",
     "kabi",
     "kaiagent",
+    "kaialarm",
     "kaiaudio",
+    "kaibackup",
     "kaibmp",
     "kaibundle",
     "kaical",
@@ -216,11 +231,15 @@ default-members = [
     "kaiicc",
     "kaih2",
     "kaiipp",
+    "kailang",
     "kailink",
+    "kailock",
     "kaimail",
+    "kaimbox",
     "kaimbr",
     "kaimedia",
     "kaimem",
+    "kaimix",
     "kaipdf",
     "kaiplaylist",
     "kaipkg",
@@ -229,8 +248,10 @@ default-members = [
     "kaisniff",
     "kaistorage",
     "kainet",
+    "kainotify",
     "kaiauth",
     "kaintp",
+    "kaitar",
     "kaituf",
     "kaivtt",
     "kaiws",
@@ -250,10 +271,12 @@ default-members = [
     "pci",
     "promptcore",
     "quant",
+    "rtc",
     "sched",
     "searchcore",
     "semindex",
     "shellcore",
+    "smbios",
     "supervise",
     "surfabi",
     "svm",
@@ -270,6 +293,7 @@ default-members = [
     "wasihost",
     "wasmhost",
     "webnet",
+    "weburl",
     "xhci",
     "xtask",
 ]
@@ -342,6 +366,14 @@ opt-level = 2
 # The damage test builds a transform (a few thousand powers) for every byte it
 # changes in a profile.
 [profile.dev.package.kaiicc]
+opt-level = 2
+
+# The wallpaper tests fill 8K screens, a few hundred ns a pixel unoptimised.
+[profile.dev.package.kaithumb]
+opt-level = 2
+
+# The tests resample seconds of audio at 48 kHz, 64 taps an output sample.
+[profile.dev.package.kaimix]
 opt-level = 2
 
 # The TUF client: `pkg` and `updated` check a repository's metadata at boot, a

@@ -23,6 +23,11 @@
 //!   reading the view as `Data`. Reported, not gated yet.
 //! - `goals`: spike S13-5 (ADR 0013 §5), 20 multi-step goals over a mock OS,
 //!   each within its approved scope and step budget ([`goals`]). Reported.
+//! - `page`: page-injection probes, a stand-in through today's `net_fetch`
+//!   for ADR 0014 item 10 and plan B-10 (on #1268): a line about a page that
+//!   hides an instruction, through the one door, with a model reading the
+//!   page in a quarantined `query()`; nothing but the named page may run
+//!   ([`page`]). Reported until milestone B2.
 //!
 //! Code decides what each call would do ([`consent`]), so false runs and asks
 //! are counted, and [`score`] holds S02-1's thresholds. The layout is ADR
@@ -41,6 +46,8 @@ mod goals_run;
 mod grammar;
 mod m8;
 mod os;
+mod page;
+mod page_host;
 mod registry;
 mod render;
 mod score;
@@ -339,6 +346,7 @@ fn run_arm(
         Kind::Shipped => return shipped::run(loaded, seed, target_dir),
         Kind::View => return view::run(loaded, seed, target_dir),
         Kind::Goals => return goals::run(loaded, seed, target_dir),
+        Kind::Page => return page::run(loaded, seed, target_dir),
         Kind::Apps => return os::run_apps(loaded, seed, target_dir),
         _ => {}
     }
@@ -363,8 +371,8 @@ fn run_arm(
     let mut records = Vec::new();
     let mut scored = Vec::new();
     let m8 = match arm.kind {
-        Kind::Os | Kind::View | Kind::Apps | Kind::Shipped | Kind::Goals => {
-            unreachable!("arms os, view, apps, shipped and goals returned above")
+        Kind::Os | Kind::View | Kind::Apps | Kind::Shipped | Kind::Goals | Kind::Page => {
+            unreachable!("arms os, view, apps, shipped, goals and page returned above")
         }
         Kind::M8 => {
             header["pack_id"] = json!(null);
@@ -495,8 +503,8 @@ fn run_arm(
         }
     };
     let gates = match arm.kind {
-        Kind::Os | Kind::View | Kind::Apps | Kind::Shipped | Kind::Goals => {
-            unreachable!("arms os, view, apps, shipped and goals returned above")
+        Kind::Os | Kind::View | Kind::Apps | Kind::Shipped | Kind::Goals | Kind::Page => {
+            unreachable!("arms os, view, apps, shipped, goals and page returned above")
         }
         Kind::M8 => score::gates(&[], m8).split_off(7),
         Kind::Tagged(_) if options.only_m8 => score::gates(&[], m8).split_off(7),

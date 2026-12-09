@@ -3,7 +3,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::bpb::Geometry;
+use crate::bpb::{FatKind, Geometry};
 use crate::dir::{ATTR_DIR, Found};
 use crate::fat::END;
 use crate::{Disk, Error, SECTOR, u32_at};
@@ -14,10 +14,12 @@ const FS_INFO_TRAIL: u32 = 0xAA55_0000;
 /// FSInfo's "not known" free count and next-free hint.
 pub(crate) const UNKNOWN: u32 = 0xFFFF_FFFF;
 
-/// A FAT32 volume on a disk.
+/// A FAT volume on a disk.
 pub struct Volume<D> {
     pub(crate) disk: D,
     pub(crate) geometry: Geometry,
+    /// Opened with [`Volume::open_read_only`]: nothing is written.
+    read_only: bool,
     /// The FAT copy that chains are read through.
     pub(crate) read_fat: u32,
     /// The last sector read or written, so a run of entries in one sector costs
@@ -36,8 +38,33 @@ impl<D: Disk> Volume<D> {
             disk,
             read_fat: geometry.first_fat,
             geometry,
+            read_only: false,
             cache: None,
         })
+    }
+
+    /// Mounts the FAT12, FAT16 or FAT32 volume that starts at sector `start`
+    /// of `disk` and may take at most `room` sectors, for reading only: nothing
+    /// is ever written to it ([`Error::ReadOnly`]).
+    pub fn open_read_only(mut disk: D, start: u64, room: u64) -> Result<Self, Error> {
+        let mut boot = [0u8; SECTOR];
+        disk.read(start, &mut boot)?;
+        let geometry = Geometry::parse_any(&boot, start, room)?;
+        Ok(Self {
+            disk,
+            read_fat: geometry.first_fat,
+            geometry,
+            read_only: true,
+            cache: None,
+        })
+    }
+
+    /// Whether this volume may be written: FAT32, and not opened read-only.
+    pub(crate) fn writable(&self) -> Result<(), Error> {
+        match self.read_only || self.geometry.kind != FatKind::Fat32 {
+            true => Err(Error::ReadOnly),
+            false => Ok(()),
+        }
     }
 
     pub fn geometry(&self) -> Geometry {
@@ -91,6 +118,10 @@ impl<D: Disk> Volume<D> {
             if found.attr & ATTR_DIR == 0 {
                 return Err(Error::NotDir);
             }
+            if found.first == 0 && self.geometry.kind != FatKind::Fat32 {
+                // Only the fixed root has no cluster.
+                return Err(Error::Corrupt("a directory has no first cluster"));
+            }
             dir = found.first;
         }
     }
@@ -137,6 +168,7 @@ impl<D: Disk> Volume<D> {
     /// named once. So the old chain it frees is this file's alone, and the
     /// clusters it takes, free in every copy, are named by no file.
     pub fn replace(&mut self, path: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.writable()?;
         let size = u32::try_from(bytes.len()).map_err(|_| Error::TooLarge)?;
         let found = self.find_file(path)?;
         self.named()?;

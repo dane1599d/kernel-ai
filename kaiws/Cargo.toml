@@ -7,6 +7,11 @@ publish = false
 
 # P6 groundwork (plan 4.1 B-16, milestone B5's WebSocket), host-only: the
 # WebSocket protocol of RFC 6455, the opening handshake and the frame layer.
-# `no_std` with `alloc`, sans-IO, no dependencies; the peer is the adversary.
+# `no_std` with `alloc`, sans-IO; the peer is the adversary. permessage-deflate
+# (RFC 7692) is miniz_oxide (MIT OR Zlib OR Apache-2.0), the one dependency, with
+# the version and features kainet already has: no std, no new crate.
 [lib]
 doctest = false
+
+[dependencies]
+miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"] }

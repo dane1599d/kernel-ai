@@ -1,0 +1,16 @@
+[package]
+name = "kailock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The lock screen's state machine (U-1, the host half): when the screen locks,
+# where input goes while it is locked, how failed tries back off, and the
+# checksummed byte form that keeps the backoff across a restart. The check of
+# a passphrase or PIN is the caller's (`Verifier`), so no key derivation lives
+# here. no_std with alloc, no dependencies; host-tested.
+[lib]
+doctest = false
+
+[dependencies]
