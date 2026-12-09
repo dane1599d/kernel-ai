@@ -4,131 +4,11 @@
 #[path = "../../testkit/hostile.rs"]
 mod hostile;
 
-use amlscan::{Error, Found, HEADER, How, MAX_DEPTH, Refused, S3, S5, Sleep, find, sleep_type};
+mod build;
+
+use amlscan::{Error, HEADER, How, MAX_DEPTH, Refused, S3, S5, Sleep, find, sleep_type};
+use build::*;
 use hostile::{fuzz, peak_alloc, truncations};
-
-/// `body` behind its PkgLength, whose count includes its own bytes.
-fn pkg(body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for follow in 0..=3usize {
-        let total = body.len() + 1 + follow;
-        let fits = match follow {
-            0 => total < 0x40,
-            n => total < 1 << (4 + 8 * n),
-        };
-        if !fits {
-            continue;
-        }
-        if follow == 0 {
-            out.push(total as u8);
-        } else {
-            out.push((follow as u8) << 6 | (total & 0xF) as u8);
-            for i in 0..follow {
-                out.push((total >> (4 + 8 * i)) as u8);
-            }
-        }
-        break;
-    }
-    out.extend(body);
-    out
-}
-
-/// Name(`name`, Package(n){elements}): `elements` already encoded.
-fn name_package(name: &[u8], count: u8, elements: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x08];
-    out.extend(name);
-    out.push(0x12);
-    let mut body = vec![count];
-    body.extend(elements);
-    out.extend(pkg(&body));
-    out
-}
-
-/// Scope(name){terms}.
-fn scope(name: &[u8], terms: &[u8]) -> Vec<u8> {
-    let mut body = name.to_vec();
-    body.extend(terms);
-    let mut out = vec![0x10];
-    out.extend(pkg(&body));
-    out
-}
-
-/// Device(name){terms}.
-fn device(name: &[u8], terms: &[u8]) -> Vec<u8> {
-    let mut body = name.to_vec();
-    body.extend(terms);
-    let mut out = vec![0x5B, 0x82];
-    out.extend(pkg(&body));
-    out
-}
-
-/// Method(name, 0){body}.
-fn method(name: &[u8], code: &[u8]) -> Vec<u8> {
-    let mut body = name.to_vec();
-    body.push(0);
-    body.extend(code);
-    let mut out = vec![0x14];
-    out.extend(pkg(&body));
-    out
-}
-
-/// If (`op` 0xA0), Else (0xA1, no predicate) or While (0xA2):
-/// `op`(predicate){terms}.
-fn branch(op: u8, predicate: &[u8], terms: &[u8]) -> Vec<u8> {
-    let mut body = predicate.to_vec();
-    body.extend(terms);
-    let mut out = vec![op];
-    out.extend(pkg(&body));
-    out
-}
-
-/// A DSDT (or `signature`) of `aml`, its length right.
-fn table(signature: &[u8; 4], aml: &[u8]) -> Vec<u8> {
-    let mut t = vec![0u8; HEADER];
-    t[..4].copy_from_slice(signature);
-    t.extend(aml);
-    let len = t.len() as u32;
-    t[4..8].copy_from_slice(&len.to_le_bytes());
-    t
-}
-
-fn dsdt(aml: &[u8]) -> Vec<u8> {
-    table(b"DSDT", aml)
-}
-
-/// A board's DSDT: a device with an operation region, a field and a method
-/// whose body names "_S5_" in a string, then \_S5_ as Package(4){5, 0, 0, 0}.
-fn board(s5: &[u8]) -> Vec<u8> {
-    let mut lpc = vec![0x5B, 0x80];
-    lpc.extend(b"PIRQ");
-    lpc.extend([0x02, 0x0A, 0x60, 0x0A, 0x04]);
-    lpc.extend([0x5B, 0x81]);
-    lpc.extend(pkg(&[
-        b'P', b'I', b'R', b'Q', 0x01, b'P', b'R', b'Q', b'A', 0x08,
-    ]));
-    lpc.extend(method(
-        b"_STA",
-        &[
-            0x70, 0x0D, b'_', b'S', b'5', b'_', 0x00, 0x60, 0xA4, 0x0A, 0x0F,
-        ],
-    ));
-    let mut sb = device(b"LPCB", &lpc);
-    sb.extend([0x08]);
-    sb.extend(b"_HID");
-    sb.extend([0x0C, 0x41, 0xD0, 0x0A, 0x03]);
-    let mut aml = scope(b"\\_SB_", &sb);
-    aml.extend(s5);
-    aml.extend(name_package(b"_S4_", 4, &[0x0A, 0x04, 0x00, 0x00, 0x00]));
-    dsdt(&aml)
-}
-
-fn s5_of(table: &[u8]) -> Found {
-    find(table, S5).expect("a table")
-}
-
-fn sleep(a: u8, b: u8) -> Result<Sleep, Refused> {
-    Ok(Sleep { typ_a: a, typ_b: b })
-}
 
 #[test]
 fn a_board_s_s5_is_found_by_the_walk() {
@@ -257,6 +137,10 @@ fn a_pkg_length_past_the_table_or_with_reserved_bits_is_refused() {
         Err(Refused::ReservedBits)
     );
     // A scope whose PkgLength runs past the table: the scan still finds it.
+    // 0x7F is a 2-byte PkgLength with its reserved bits 5:4 set, so neither
+    // the walk nor the scan can enter the scope, and the scan takes the
+    // `_S5_` inside it for the root's. That is a guess: if the scope were
+    // whole, the name would be \_SB_._S5_.
     let mut aml = vec![0x10, 0x7F];
     aml.extend(b"_SB_");
     aml.extend(name_package(b"_S5_", 2, &[0x0A, 0x05, 0x00]));
@@ -387,11 +271,11 @@ fn s5_inside_an_if_an_else_or_a_while_is_found_by_the_walk() {
     let s5 = name_package(b"_S5_", 4, &[0x0A, 0x05, 0x0A, 0x05, 0x00, 0x00]);
     let t = dsdt(&branch(0xA0, b"SS3_", &s5));
     let found = s5_of(&t);
-    assert_eq!((found.how, found.definitions), (How::Walk, 1));
+    assert_eq!((found.how, found.definitions), (How::Conditional, 1));
     assert_eq!(found.first.unwrap(), (HEADER + 6, sleep(5, 5)));
     assert_eq!(
         sleep_type(&[&t], S5),
-        Some((Sleep { typ_a: 5, typ_b: 5 }, How::Walk))
+        Some((Sleep { typ_a: 5, typ_b: 5 }, How::Conditional))
     );
     // Scope (\) { If (LEqual (OSYS, 0x07DC)) { Noop } Else { If (LAnd
     // (CondRefOf (\_OSI), LNot (And (PWRS, 2, Zero)))) { Name (_S5_, ...) } } }
@@ -407,7 +291,7 @@ fn s5_inside_an_if_an_else_or_a_while_is_found_by_the_walk() {
     let mut terms = branch(0xA0, &equal, &[0xA3]);
     terms.extend(branch(0xA1, &[], &inner));
     let found = s5_of(&dsdt(&scope(b"\\\x00", &terms)));
-    assert_eq!((found.how, found.definitions), (How::Walk, 1));
+    assert_eq!((found.how, found.definitions), (How::Conditional, 1));
     assert_eq!(found.first.unwrap().1, sleep(7, 0));
     // While (One) { Name (_S5_, ...) }: entered the same way.
     let looped = branch(
@@ -418,7 +302,7 @@ fn s5_inside_an_if_an_else_or_a_while_is_found_by_the_walk() {
     let found = s5_of(&dsdt(&looped));
     assert_eq!(
         (found.how, found.first.unwrap().1),
-        (How::Walk, sleep(3, 0))
+        (How::Conditional, sleep(3, 0))
     );
 }
 
@@ -512,7 +396,7 @@ fn only_the_root_s_s5_counts() {
         &name_package(b"\\_S5_", 2, &[0x0A, 0x04, 0x00]),
     ));
     let found = s5_of(&dsdt(&aml));
-    assert_eq!((found.how, found.definitions), (How::Walk, 2));
+    assert_eq!((found.how, found.definitions), (How::Conditional, 2));
     assert_eq!(found.first.unwrap().1, sleep(3, 0));
     // Past the depth the scan keeps, an unanchored _S5_ is not taken.
     let mut aml = own;
