@@ -16,6 +16,7 @@ pub mod askcard;
 pub mod catalog;
 pub mod chat;
 pub mod chrome;
+pub mod clip;
 pub mod clock;
 pub mod compose;
 pub mod damage;
@@ -62,6 +63,9 @@ pub mod watch;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod clip_tests;
 
 #[cfg(test)]
 mod server_tests;

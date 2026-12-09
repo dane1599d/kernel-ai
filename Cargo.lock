@@ -1062,6 +1062,7 @@ dependencies = [
  "sha2 0.11.1",
  "surfabi",
  "termcore",
+ "textsafe",
 ]
 
 [[package]]
