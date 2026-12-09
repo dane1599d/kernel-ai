@@ -80,9 +80,9 @@ fn a_copy_makes_one_copy_and_a_read_none() {
     assert!(asked() - before < 256, "{}", asked() - before);
     clip.copy("app", Content::Text(src.clone()), false).unwrap();
     let w = WindowId(7);
-    clip.grant(Some(w), 1).unwrap();
+    let g = clip.grant(Some(w)).unwrap();
     let before = asked();
-    let got = clip.read(w, Some(w), 1, Kind::Text).unwrap();
+    let got = clip.read(w, Some(w), g, Kind::Text).unwrap();
     assert!(matches!(got, Content::Text(t) if t.len() == n / 6 * 5));
     assert!(asked() - before < 256, "{}", asked() - before);
 }
@@ -94,11 +94,11 @@ fn a_flood_of_grants_and_reads_holds_a_bounded_few() {
     clip.copy("app", Content::Text("x".into()), false).unwrap();
     // Warm the vector up to its cap.
     for i in 0..16u32 {
-        clip.grant(Some(WindowId(i)), u64::from(i) + 1).unwrap();
+        clip.grant(Some(WindowId(i))).unwrap();
     }
     let before = asked();
     for i in 16..20_000u32 {
-        clip.grant(Some(WindowId(i)), u64::from(i) + 1).unwrap();
+        clip.grant(Some(WindowId(i))).unwrap();
         let _ = clip.read(WindowId(i + 1), Some(WindowId(i)), 1, Kind::Text);
     }
     assert!(asked() - before < 4096, "{}", asked() - before);
