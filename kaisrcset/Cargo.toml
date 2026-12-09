@@ -1,0 +1,19 @@
+[package]
+name = "kaisrcset"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaisrcset, images in pages (P6 plan B-7): the HTML Standard's srcset and
+# sizes. Parses a srcset into candidates with w and x descriptors (the spec's
+# splitting, URL and descriptor tokenizer, and its error rules), parses sizes
+# into a list of media conditions and lengths (px, em, vw; a width condition is
+# evaluated by the caller's numbers), and picks the candidate for a slot width
+# and a device pixel ratio, with the density it gives. URLs stay strings,
+# borrowed from the attribute, to be resolved through weburl. no_std with alloc,
+# no dependencies; host-tested only, no browser code uses it yet.
+[lib]
+doctest = false
+
+[dependencies]
