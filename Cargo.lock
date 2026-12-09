@@ -1781,6 +1781,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaiassoc"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaiaudio"
 version = "0.1.0-dev"
 dependencies = [
