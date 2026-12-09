@@ -1915,6 +1915,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaimix"
+version = "0.1.0-dev"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "kainet"
 version = "0.1.0-dev"
 dependencies = [
