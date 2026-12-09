@@ -4185,6 +4185,7 @@ name = "xhci"
 version = "0.1.0-dev"
 dependencies = [
  "devkit",
+ "kaiscsi",
 ]
 
 [[package]]

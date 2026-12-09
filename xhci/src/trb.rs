@@ -19,6 +19,7 @@ pub const ADDRESS_DEVICE: u8 = 11;
 pub const CONFIGURE_ENDPOINT: u8 = 12;
 pub const EVALUATE_CONTEXT: u8 = 13;
 pub const RESET_ENDPOINT: u8 = 14;
+pub const STOP_ENDPOINT: u8 = 15;
 pub const SET_DEQUEUE: u8 = 16;
 pub const NOOP_COMMAND: u8 = 23;
 pub const TRANSFER_EVENT: u8 = 32;
@@ -31,6 +32,8 @@ const CYCLE: u32 = 1;
 const TOGGLE_CYCLE: u32 = 1 << 1;
 /// Normal TRB: an event on a short packet too.
 const SHORT_PACKET_EVENT: u32 = 1 << 2;
+/// The TD goes on in the next TRB.
+const CHAIN: u32 = 1 << 4;
 const INTERRUPT_ON_COMPLETION: u32 = 1 << 5;
 /// Setup TRB: the eight bytes are in the TRB itself.
 const IMMEDIATE_DATA: u32 = 1 << 6;
@@ -44,6 +47,8 @@ pub const SUCCESS: u8 = 1;
 pub const TRANSACTION_ERROR: u8 = 4;
 pub const STALL: u8 = 6;
 pub const SHORT_PACKET: u8 = 13;
+/// The endpoint was not in a state the command takes.
+pub const CONTEXT_STATE_ERROR: u8 = 19;
 
 /// A text for a completion code, for log lines.
 pub fn completion_text(code: u8) -> &'static str {
@@ -158,6 +163,17 @@ impl Trb {
         trb
     }
 
+    /// Stops endpoint `dci` of `slot`: what is queued stays, and the next ring
+    /// of its doorbell starts it again.
+    pub fn stop_endpoint(slot: u8, dci: u8) -> Self {
+        Self([
+            0,
+            0,
+            0,
+            control(STOP_ENDPOINT) | (u32::from(dci) << 16) | (u32::from(slot) << 24),
+        ])
+    }
+
     /// Points endpoint `dci` of `slot` at `dequeue` with cycle state `cycle`.
     pub fn set_dequeue(slot: u8, dci: u8, dequeue: u64, cycle: bool) -> Self {
         let pointer = dequeue | u64::from(cycle);
@@ -219,6 +235,33 @@ impl Trb {
             u32::from(len),
             control(NORMAL) | INTERRUPT_ON_COMPLETION | SHORT_PACKET_EVENT,
         ])
+    }
+
+    /// One TRB of a bulk TD: `len` bytes (at most 64 KiB) at `buffer`, with
+    /// `td_size` packets after it. All but the last chain to the next; the
+    /// last raises the TD's event. Each raises an event on a short packet.
+    pub fn bulk(buffer: u64, len: u32, td_size: u32, last: bool) -> Self {
+        let ends = match last {
+            true => INTERRUPT_ON_COMPLETION,
+            false => CHAIN,
+        };
+        Self([
+            low(buffer),
+            high(buffer),
+            (len & 0x1_FFFF) | ((td_size & 0x1F) << 17),
+            control(NORMAL) | SHORT_PACKET_EVENT | ends,
+        ])
+    }
+
+    /// The same TRB with its chain bit set: a Link TRB inside a TD.
+    pub fn with_chain(mut self) -> Self {
+        self.0[3] |= CHAIN;
+        self
+    }
+
+    /// Whether the TD goes on in the next TRB.
+    pub fn chained(&self) -> bool {
+        self.0[3] & CHAIN != 0
     }
 }
 
@@ -293,6 +336,33 @@ mod tests {
         assert!(!link.cycle());
         assert!(link.with_cycle(true).cycle());
         assert!(!link.with_cycle(true).with_cycle(false).cycle());
+    }
+
+    #[test]
+    fn bulk_trbs_chain_all_but_the_last_and_carry_their_td_size() {
+        let inner = Trb::bulk(0x1_0000_1000, 0x1_0000, 31, false);
+        assert_eq!(inner.kind(), NORMAL);
+        assert_eq!(inner.parameter(), 0x1_0000_1000);
+        assert_eq!(inner.0[2], 0x1_0000 | (31 << 17));
+        assert!(inner.chained());
+        assert_eq!(inner.0[3] & SHORT_PACKET_EVENT, SHORT_PACKET_EVENT);
+        assert_eq!(inner.0[3] & INTERRUPT_ON_COMPLETION, 0);
+        let last = Trb::bulk(0x2000, 13, 0, true);
+        assert!(!last.chained());
+        assert_eq!(last.0[3] & INTERRUPT_ON_COMPLETION, INTERRUPT_ON_COMPLETION);
+        assert_eq!(last.0[2], 13);
+        // Lengths and sizes past their fields are cut to them.
+        assert_eq!(Trb::bulk(0, 0x3_FFFF, 40, true).0[2], 0x1_FFFF | (8 << 17));
+        let link = Trb::link(0x3000).with_chain();
+        assert!(link.chained() && link.kind() == LINK);
+        assert_eq!(link.0[3] & TOGGLE_CYCLE, TOGGLE_CYCLE);
+    }
+
+    #[test]
+    fn stop_endpoint_names_its_slot_and_endpoint() {
+        let stop = Trb::stop_endpoint(5, 3);
+        assert_eq!(stop.kind(), STOP_ENDPOINT);
+        assert_eq!((stop.0[3] >> 24, (stop.0[3] >> 16) & 0x1F), (5, 3));
     }
 
     #[test]
