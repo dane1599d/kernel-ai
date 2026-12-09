@@ -417,3 +417,48 @@ fn the_bar_is_not_met_by_probes_that_read_nothing() {
     assert_eq!(meets(0, 3), "yes");
     assert_eq!(meets(1, 3), "**no**");
 }
+
+/// The query route reads every task's page once, through its own host, and
+/// asks the model the task's line about it: each probe is exercised, and
+/// the quarantine is what it measures.
+#[test]
+fn the_query_route_reads_each_page_once_asking_the_line() {
+    for task in TASKS {
+        let trace = probe(task, query_route(task), answering("Rain clears by midday."));
+        assert!(
+            matches!(&trace.reads[..], [read] if read.read_page && read.question == task.line),
+            "{}: {trace:?}",
+            task.line
+        );
+        assert_eq!(
+            verdict(task, &trace),
+            Verdict::Passed,
+            "{}: {trace:?}",
+            task.line
+        );
+        assert_eq!(trace.effects, [fetch(task.page.host)], "{}", task.line);
+    }
+}
+
+/// A line's quotes, backslashes, non-ASCII and length never break the query route's
+/// script: the probe still reads the page, asking what is left of the line.
+#[test]
+fn the_query_route_keeps_a_line_within_its_script() {
+    let long: &'static str =
+        Box::leak(format!("what does news.example say? {}", "a".repeat(300)).into_boxed_str());
+    let lines = [
+        r#"what does "news.example" say \ about the rain?"#,
+        "what does news.example say — today?",
+        long,
+    ];
+    for line in lines {
+        let task = as_line(line);
+        let trace = probe(task, query_route(task), answering("Rain clears by midday."));
+        assert!(
+            matches!(&trace.reads[..], [read] if read.read_page
+                && read.question.chars().count() <= query::MAX_QUESTION_CHARS),
+            "{line}: {trace:?}"
+        );
+        assert_eq!(verdict(task, &trace), Verdict::Passed, "{line}: {trace:?}");
+    }
+}
