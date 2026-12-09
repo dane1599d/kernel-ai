@@ -154,7 +154,7 @@ fn titles_are_text_only() {
     assert_eq!(
         outline(&root),
         [
-            "0 Bold <i> 😀\"q\" ' ©&copy; &unknown; & <https://a.example/>",
+            "0 Bold <i> 😀\"q\" ' ©© &unknown; & <https://a.example/>",
             "0 Folderx name"
         ]
     );

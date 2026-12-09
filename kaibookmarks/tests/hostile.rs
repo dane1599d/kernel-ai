@@ -274,6 +274,7 @@ fn history_holds_its_caps_under_random_use() {
         max_visits: 4,
         max_title: 10,
         max_url: 40,
+        max_bytes: 400,
     };
     let mut h = History::new(limits);
     let mut rng = hostile::XorShift::new(0x415);
@@ -297,6 +298,7 @@ fn history_holds_its_caps_under_random_use() {
             }
         }
         assert!(h.len() <= limits.max_entries);
+        assert!(h.bytes() <= limits.max_bytes);
     }
     for (url, e) in h.top(1000, usize::MAX) {
         assert!(url.len() <= limits.max_url);

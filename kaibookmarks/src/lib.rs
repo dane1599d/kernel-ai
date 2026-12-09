@@ -13,7 +13,9 @@
 //!   local path. Tabs and line breaks inside a URL are dropped first, as a URL
 //!   parser drops them, so `java\nscript:` is still `javascript:`.
 //! - **Titles** are plain text: references decoded, tags inside dropped,
-//!   controls and bidi marks dropped, white space collapsed, and length capped.
+//!   controls and every character textsafe says draws nothing (zero-width
+//!   characters, bidi controls, tag characters ...) dropped, white space
+//!   collapsed, and length capped.
 //! - **Limits:** nesting deeper than [`Limits::max_depth`] is flattened into
 //!   the deepest folder allowed, and items past [`Limits::max_items`] are
 //!   dropped, both counted. No attribute is copied unless it is read, and
@@ -33,14 +35,18 @@ mod import;
 mod text;
 
 pub use export::export;
-pub use history::{Entry, History, HistoryLimits};
-pub use import::import;
+pub use history::{Entry, History, HistoryLimits, MAX_TIME};
+pub use import::{MAX_DEPTH, import};
 pub use text::{Refused, clean_title, clean_url};
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 /// A folder: the root, or an `H3` and the `DL` after it.
+///
+/// Its derived `Drop`, `Clone` and `PartialEq` recurse, one frame per level:
+/// [`import`] never makes a tree deeper than [`MAX_DEPTH`], and a caller that
+/// builds one by hand should stay within it too.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Folder {
     pub title: String,
@@ -74,7 +80,8 @@ pub struct Limits {
     /// The bytes of the file. A longer one is refused whole.
     pub max_input: usize,
     /// Folders inside folders. Deeper folders are kept as empty folders, and
-    /// what they held goes into the folder at this depth.
+    /// what they held goes into the folder at this depth. Held to
+    /// [`MAX_DEPTH`].
     pub max_depth: usize,
     /// Folders and links together.
     pub max_items: usize,
@@ -116,6 +123,9 @@ pub struct Report {
     pub too_deep: usize,
     /// Items past [`Limits::max_items`], dropped.
     pub over_cap: usize,
+    /// Tags cut off by the end of the file (a `>` that never came, often
+    /// after an unclosed quote), which mean nothing.
+    pub cut_off: usize,
 }
 
 /// Why an import was refused whole.

@@ -34,51 +34,95 @@ pub(crate) fn decode(bytes: &[u8], out: &mut impl FnMut(char)) {
 
 /// The reference at the start of `s` (just after its `&`), and the bytes it
 /// took.
+///
+/// Numeric references are read as HTML reads them: leading zeros skipped,
+/// the C1 range mapped through windows-1252, `&#0;`, surrogates and values
+/// past U+10FFFF as U+FFFD. Named references are the few a bookmark file
+/// uses, each with its `;`; any other name is kept as written.
 fn reference(s: &str) -> Option<(char, usize)> {
     if let Some(num) = s.strip_prefix('#') {
         let (digits, radix, skip) = match num.strip_prefix(['x', 'X']) {
             Some(hex) => (hex, 16, 2),
             None => (num, 10, 1),
         };
-        let len = digits
+        let zeros = digits.bytes().take_while(|b| *b == b'0').count();
+        let rest = &digits[zeros..];
+        let len = rest
             .bytes()
             .take_while(|b| (*b as char).is_digit(radix))
             .count();
-        if len == 0 {
+        if zeros + len == 0 {
             return None;
         }
-        // Past eight digits the value is out of range however it goes on, so
-        // the digits are counted, not added up.
+        // Past eight significant digits the value is out of range however it
+        // goes on, so the digits are counted, not added up.
         let value = match len {
-            ..=8 => u32::from_str_radix(&digits[..len], radix).ok()?,
+            0 => 0,
+            1..=8 => u32::from_str_radix(&rest[..len], radix).ok()?,
             _ => u32::MAX,
         };
-        let c = match value {
-            0 => char::REPLACEMENT_CHARACTER,
-            v => char::from_u32(v).unwrap_or(char::REPLACEMENT_CHARACTER),
-        };
-        let semi = usize::from(digits[len..].starts_with(';'));
-        return Some((c, skip + len + semi));
+        let semi = usize::from(rest[len..].starts_with(';'));
+        return Some((numeric(value), skip + zeros + len + semi));
     }
-    const NAMED: [(&str, char); 6] = [
-        ("amp;", '&'),
-        ("lt;", '<'),
-        ("gt;", '>'),
-        ("quot;", '"'),
-        ("apos;", '\''),
-        ("nbsp;", '\u{A0}'),
-    ];
     NAMED
         .iter()
         .find(|(name, _)| s.starts_with(name))
         .map(|(name, c)| (*c, name.len()))
 }
 
-/// Characters a title drops: controls, and the marks that reorder text
-/// around them (bidi embeddings, overrides and isolates, LRM, RLM, ALM).
+/// The named references read: the legacy ones in both cases, and those a
+/// bookmark title is likely to hold.
+const NAMED: [(&str, char); 26] = [
+    ("amp;", '&'),
+    ("AMP;", '&'),
+    ("lt;", '<'),
+    ("LT;", '<'),
+    ("gt;", '>'),
+    ("GT;", '>'),
+    ("quot;", '"'),
+    ("QUOT;", '"'),
+    ("apos;", '\''),
+    ("nbsp;", '\u{A0}'),
+    ("copy;", '\u{A9}'),
+    ("COPY;", '\u{A9}'),
+    ("reg;", '\u{AE}'),
+    ("REG;", '\u{AE}'),
+    ("trade;", '\u{2122}'),
+    ("hellip;", '\u{2026}'),
+    ("mdash;", '\u{2014}'),
+    ("ndash;", '\u{2013}'),
+    ("lsquo;", '\u{2018}'),
+    ("rsquo;", '\u{2019}'),
+    ("ldquo;", '\u{201C}'),
+    ("rdquo;", '\u{201D}'),
+    ("laquo;", '\u{AB}'),
+    ("raquo;", '\u{BB}'),
+    ("middot;", '\u{B7}'),
+    ("euro;", '\u{20AC}'),
+];
+
+/// A numeric reference's character, as HTML maps it.
+fn numeric(value: u32) -> char {
+    // HTML's table for 0x80..0x9F: what windows-1252 puts there. The five
+    // it leaves undefined stay as the C1 controls.
+    const C1: [u16; 32] = [
+        0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
+        0x2039, 0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013,
+        0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+    ];
+    match value {
+        0 => char::REPLACEMENT_CHARACTER,
+        0x80..=0x9F => char::from_u32(u32::from(C1[(value - 0x80) as usize]))
+            .unwrap_or(char::REPLACEMENT_CHARACTER),
+        v => char::from_u32(v).unwrap_or(char::REPLACEMENT_CHARACTER),
+    }
+}
+
+/// Characters a title drops: controls, and every character textsafe says
+/// draws nothing or reorders the text around it (zero-width characters,
+/// bidi controls and marks, the tag characters, U+FEFF, the soft hyphen ...).
 fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    c.is_control() || textsafe::draws_nothing(c)
 }
 
 /// A title as it is built: plain text, with runs of white space (and line
@@ -245,6 +289,30 @@ pub(crate) fn host(url: &str) -> Option<String> {
     let mut host = String::from(host.trim_end_matches('.'));
     host.make_ascii_lowercase();
     Some(host)
+}
+
+/// Whether `url` (already cleaned, with its scheme lowercased) is an http
+/// or https URL as a URL parser serializes it: `//` and a host, ASCII only,
+/// no `\`, space or control anywhere, and in the host no `%` and no
+/// capital letter. Spellings a parser would map to another host
+/// (`https:/x`, `https:\\x`, `https:///x`, `%65`, U+3002, `İ`) are not.
+pub(crate) fn serialized(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if !url.is_ascii() || url.bytes().any(|b| b <= b' ' || b == b'\\' || b == 0x7F) {
+        return false;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    !host.is_empty()
+        && !host.starts_with(':')
+        && !host.contains('%')
+        && !host.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 /// Whether `host` is `site` or under it.

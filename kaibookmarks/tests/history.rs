@@ -201,7 +201,7 @@ fn delete_by_site_takes_the_site_and_its_subdomains() {
     let urls = [
         "https://example.com/",
         "https://www.example.com/a",
-        "http://user:pw@deep.www.EXAMPLE.com.:8080/x",
+        "http://user:pw@deep.www.example.com.:8080/x",
         "https://example.com.evil.test/",
         "https://notexample.com/",
         "https://[::1]:8080/",

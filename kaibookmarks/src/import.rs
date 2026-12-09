@@ -6,6 +6,11 @@ use crate::text::{self, Refused, Title, Url};
 use crate::{Error, Folder, Item, Limits, Link, Report};
 use alloc::vec::Vec;
 
+/// The deepest [`Limits::max_depth`] can go: a tree deeper than this would
+/// make the derived `Drop`, `Clone` and `PartialEq` of [`Folder`], which
+/// recurse, a risk to the stack.
+pub const MAX_DEPTH: usize = 256;
+
 /// A tag, as slices of the input.
 struct Tag<'a> {
     name: &'a [u8],
@@ -32,8 +37,8 @@ fn next(input: &[u8], pos: usize) -> (Token<'_>, usize) {
         return (Token::Text(&rest[..lt]), pos + lt);
     }
     let after = &rest[1..];
-    if after.starts_with(b"!--") {
-        let end = find(&after[3..], b"-->").map_or(input.len(), |i| pos + 1 + 3 + i + 3);
+    if let Some(body) = after.strip_prefix(b"!--") {
+        let end = comment_end(body).map_or(input.len(), |n| pos + 4 + n);
         return (Token::Text(b""), end);
     }
     if after.starts_with(b"!") || after.starts_with(b"?") {
@@ -47,30 +52,19 @@ fn next(input: &[u8], pos: usize) -> (Token<'_>, usize) {
         Some(b) => (true, b),
         None => (false, after),
     };
-    let len = body
-        .iter()
-        .take_while(|b| b.is_ascii_alphanumeric())
-        .count();
     if !body.first().is_some_and(u8::is_ascii_alphabetic) {
         // A `<` that starts no tag (a tag name starts with a letter) is text.
         return (Token::Text(b"<"), pos + 1);
     }
+    // As HTML reads a tag name: up to white space, `/` or `>`, so `<dl-x>`
+    // is no DL.
+    let len = body
+        .iter()
+        .take_while(|b| !b.is_ascii_whitespace() && !matches!(b, b'/' | b'>'))
+        .count();
     let name = &body[..len];
     let attrs_from = &body[len..];
-    // The tag ends at the first `>` outside quotes, or at the end of input.
-    let mut quote = None;
-    let mut close = attrs_from.len();
-    for (i, b) in attrs_from.iter().enumerate() {
-        match (quote, *b) {
-            (None, b'"' | b'\'') => quote = Some(*b),
-            (Some(q), c) if c == q => quote = None,
-            (None, b'>') => {
-                close = i;
-                break;
-            }
-            _ => {}
-        }
-    }
+    let close = tag_end(attrs_from).unwrap_or(attrs_from.len());
     let attrs = &attrs_from[..close];
     let consumed = attrs_from.len().min(close + 1);
     let next = pos + (rest.len() - attrs_from.len()) + consumed;
@@ -86,8 +80,61 @@ fn next(input: &[u8], pos: usize) -> (Token<'_>, usize) {
     )
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
+/// Where a comment ends, as the bytes after `<!--` that it takes: at `-->`
+/// or `--!>`, or at once for `<!-->` and `<!--->`, as HTML ends them. `None`
+/// if it runs to the end.
+fn comment_end(body: &[u8]) -> Option<usize> {
+    if body.starts_with(b">") {
+        return Some(1);
+    }
+    if body.starts_with(b"->") {
+        return Some(2);
+    }
+    let mut i = 0;
+    while let Some(at) = body[i..].windows(2).position(|w| w == b"--") {
+        let after = &body[i + at + 2..];
+        if after.starts_with(b">") {
+            return Some(i + at + 3);
+        }
+        if after.starts_with(b"!>") {
+            return Some(i + at + 4);
+        }
+        i += at + 1;
+    }
+    None
+}
+
+/// Where a tag's attributes end: the first `>` outside a quoted value. A
+/// quote opens a value only as the first byte after `=` and any white space,
+/// as HTML (and [`attr`]) reads it, so a stray quote elsewhere is part of a
+/// name or a bare value. `None` if the tag runs to the end.
+fn tag_end(attrs: &[u8]) -> Option<usize> {
+    enum At {
+        Out,
+        AfterEq,
+        Bare,
+    }
+    let mut at = At::Out;
+    let mut i = 0;
+    while let Some(&b) = attrs.get(i) {
+        match at {
+            At::AfterEq if b.is_ascii_whitespace() => {}
+            At::AfterEq if matches!(b, b'"' | b'\'') => {
+                let close = attrs[i + 1..].iter().position(|c| *c == b)?;
+                i += close + 2;
+                at = At::Out;
+                continue;
+            }
+            _ if b == b'>' => return Some(i),
+            At::Out if b == b'=' => at = At::AfterEq,
+            At::Out => {}
+            At::AfterEq => at = At::Bare,
+            At::Bare if b.is_ascii_whitespace() => at = At::Out,
+            At::Bare => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The raw value of attribute `want` in `attrs`, if it is there.
@@ -163,11 +210,11 @@ struct Builder {
     report: Report,
     /// The open folders, the root first. Never deeper than max_depth + 1.
     stack: Vec<Folder>,
-    /// Whether the root's own `DL` has been seen.
-    root_open: bool,
-    /// `DL`s opened that open no folder (past the depth cap, or with no `H3`
-    /// before them), so their `</DL>`s close nothing.
-    phantom: usize,
+    /// Every `DL` open, innermost last: whether it opened a folder. One that
+    /// didn't (the root's own, one past the depth cap, one with no `H3`
+    /// before it) closes nothing when its `</DL>` comes, and a folder opened
+    /// inside one still closes at its own.
+    lists: Vec<bool>,
     /// An `H3` whose `DL` has not come yet.
     pending: Option<Folder>,
     capture: Option<Capture>,
@@ -237,29 +284,24 @@ impl Builder {
     fn open_list(&mut self) {
         self.finish();
         let Some(folder) = self.pending.take() else {
-            if !self.root_open && self.stack.len() == 1 {
-                self.root_open = true;
-            } else {
-                self.phantom += 1;
-            }
+            self.lists.push(false);
             return;
         };
-        let deep = self.stack.len() > self.limits.max_depth;
+        let deep = self.stack.len() > self.limits.max_depth.min(MAX_DEPTH);
         if deep || self.items() >= self.limits.max_items {
             self.report.too_deep += usize::from(deep);
             self.add(Item::Folder(folder));
-            self.phantom += 1;
+            self.lists.push(false);
             return;
         }
         self.report.folders += 1;
         self.stack.push(folder);
+        self.lists.push(true);
     }
 
     fn close_list(&mut self) {
         self.flush();
-        if self.phantom > 0 {
-            self.phantom -= 1;
-        } else if self.stack.len() > 1 {
+        if self.lists.pop() == Some(true) {
             self.pop();
         }
     }
@@ -273,6 +315,7 @@ impl Builder {
 
     fn tag(&mut self, tag: &Tag<'_>) {
         if !tag.closed {
+            self.report.cut_off += 1;
             return;
         }
         let is = |n: &str| tag.name.eq_ignore_ascii_case(n.as_bytes());
@@ -337,8 +380,7 @@ pub fn import(html: &[u8], limits: Limits) -> Result<(Folder, Report), Error> {
         limits,
         report: Report::default(),
         stack: alloc::vec![Folder::default()],
-        root_open: false,
-        phantom: 0,
+        lists: Vec::new(),
         pending: None,
         capture: None,
     };

@@ -104,3 +104,21 @@ fn history_stays_within_its_caps_under_a_flood() {
     // times, and the trees' nodes.
     assert!(peak < 1_000 * 512, "{peak} bytes");
 }
+
+#[test]
+fn history_at_its_defaults_holds_one_copy_of_each_url_within_its_byte_budget() {
+    let limits = HistoryLimits::default();
+    let mut h = History::new(limits);
+    let path = "p".repeat(8_000);
+    let ((), peak) = hostile::peak_alloc(|| {
+        for i in 0..20_000u64 {
+            let url = format!("https://h{i}.example/{path}");
+            h.visit(&url, &"t".repeat(limits.max_title), i).unwrap();
+        }
+    });
+    assert!(h.bytes() <= limits.max_bytes);
+    assert!(h.len() < 2_100);
+    // The budget's 16 MiB once, plus each entry's visit times and the two
+    // trees' nodes: a second copy of every URL would be 16 MiB more.
+    assert!(peak < limits.max_bytes + (4 << 20), "{peak} bytes");
+}
