@@ -31,7 +31,7 @@ const BLOCK: usize = 128;
 pub const MAX_EXTENSIONS: usize = 16;
 /// Timings kept at most from one EDID.
 pub const MAX_TIMINGS: usize = 256;
-/// VICs kept at most.
+/// VICs kept at most; SVDs past it are counted.
 pub const MAX_VICS: usize = 64;
 const DTD: usize = 18;
 const CTA_TAG: u8 = 0x02;
@@ -103,9 +103,14 @@ pub struct Skipped {
     /// DisplayID sections whose length runs past the block, or whose
     /// checksum fails.
     pub bad_section: u16,
-    /// Timings that describe nothing (an empty area or no clock), or past
-    /// [`MAX_TIMINGS`].
+    /// Timings that describe nothing (an empty area, no clock, or a refresh
+    /// under 1 mHz), or past [`MAX_TIMINGS`].
     pub bad_timing: u16,
+    /// DisplayID timing blocks whose payload is not whole 20-byte
+    /// descriptors (the whole ones are read).
+    pub partial_descriptor: u16,
+    /// SVDs past [`MAX_VICS`], neither kept nor typed.
+    pub past_vic_cap: u16,
 }
 
 /// One display's EDID, base block and extensions.
@@ -211,17 +216,23 @@ fn is_timing(d: &[u8]) -> bool {
     d[0] != 0 || d[1] != 0
 }
 
-/// The refresh rate in mHz of `clock_hz` over a `total` of pixels a frame.
-fn refresh(clock_hz: u64, h_total: u32, v_total: u32) -> Option<u32> {
+/// The refresh rate in mHz, rounded to nearest, of `clock_hz` over a
+/// `h_total` by `v_total` frame shown in `fields` (2 when interlaced: the
+/// field rate). None when there is none, or it is under 1 mHz.
+fn refresh(clock_hz: u64, h_total: u32, v_total: u32, fields: u64) -> Option<u32> {
     let pixels = u64::from(h_total) * u64::from(v_total);
     if pixels == 0 || clock_hz == 0 {
         return None;
     }
-    u32::try_from(clock_hz * 1000 / pixels).ok()
+    let rate = (clock_hz * 1000 * fields + pixels / 2) / pixels;
+    u32::try_from(rate).ok().filter(|&r| r > 0)
 }
 
 /// A detailed timing descriptor (E-EDID section 3.10.2): the clock in
-/// 10 kHz units, the active and blanking pixels with their high nibbles.
+/// 10 kHz units, the active and blanking pixels with their high nibbles. An
+/// interlaced one gives its vertical lines per field: its frame is twice the
+/// active lines tall, and twice the field's lines plus one long, shown at
+/// twice the frame rate (the field rate).
 fn dtd(d: &[u8], source: Source) -> Option<Timing> {
     let clock_hz = u64::from(u16::from_le_bytes([d[0], d[1]])) * 10_000;
     let width = u32::from(d[2]) | (u32::from(d[4] & 0xF0) << 4);
@@ -231,11 +242,16 @@ fn dtd(d: &[u8], source: Source) -> Option<Timing> {
     if width == 0 || height == 0 {
         return None;
     }
+    let interlaced = d[17] & 0x80 != 0;
+    let (height, v_total, fields) = match interlaced {
+        true => (2 * height, 2 * (height + v_blank) + 1, 2),
+        false => (height, height + v_blank, 1),
+    };
     Some(Timing {
         width,
         height,
-        refresh_mhz: refresh(clock_hz, width + h_blank, height + v_blank)?,
-        interlaced: d[17] & 0x80 != 0,
+        refresh_mhz: refresh(clock_hz, width + h_blank, v_total, fields)?,
+        interlaced,
         source,
     })
 }
@@ -301,9 +317,11 @@ fn svd_timing(svd: u8, display: &mut Display) -> Option<Timing> {
         129..=192 => (svd & 0x7F, true),
         _ => (svd, false),
     };
-    if display.vics.len() < MAX_VICS {
-        display.vics.push(Vic { number, native });
+    if display.vics.len() == MAX_VICS {
+        bump(&mut display.skipped.past_vic_cap);
+        return None;
     }
+    display.vics.push(Vic { number, native });
     let Some(timing) = vic(number) else {
         bump(&mut display.skipped.untyped_vic);
         return None;
@@ -345,7 +363,11 @@ fn display_id(block: &[u8], display: &mut Display) -> Option<Timing> {
             _ => None,
         };
         if let Some(kind) = kind {
-            for d in payload.as_chunks::<20>().0 {
+            let (whole, rest) = payload.as_chunks::<20>();
+            if !rest.is_empty() {
+                bump(&mut display.skipped.partial_descriptor);
+            }
+            for d in whole {
                 let marked = d[3] & 0x80 != 0;
                 if let Some(timing) = display.add(displayid_timing(d, kind))
                     && marked
@@ -373,7 +395,7 @@ fn displayid_timing(d: &[u8], kind: Source) -> Option<Timing> {
     Some(Timing {
         width,
         height,
-        refresh_mhz: refresh(clock_hz, width + h_blank, height + v_blank)?,
+        refresh_mhz: refresh(clock_hz, width + h_blank, height + v_blank, 1)?,
         interlaced: d[3] & 0x10 != 0,
         source: kind,
     })

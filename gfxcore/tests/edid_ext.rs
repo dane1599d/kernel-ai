@@ -399,46 +399,183 @@ fn sample() -> Vec<u8> {
     ])
 }
 
+/// `block` with its checksums made good: a DisplayID section's own (when
+/// its length keeps it in the block), then the block's.
+fn resummed(block: &mut [u8]) {
+    if block[0] == 0x70 {
+        let end = 5 + usize::from(block[2]);
+        if end < BLOCK - 1 {
+            let sum = block[1..end].iter().fold(0u8, |s, &x| s.wrapping_add(x));
+            block[end] = 0u8.wrapping_sub(sum);
+        }
+    }
+    let fixed = summed(block.to_vec());
+    block.copy_from_slice(&fixed);
+}
+
+/// Checks `edid`, and says whether its DisplayID section was walked.
+fn walked(edid: &[u8]) -> bool {
+    check(edid);
+    read(edid).is_some_and(|d| d.read == 2 && d.skipped.bad_section == 0)
+}
+
 #[test]
 fn every_field_of_every_extension_at_every_extreme() {
     let edid = sample();
+    let mut sections = 0;
     hostile::sweep_fields(&edid, BLOCK..edid.len(), |_, mutated| {
         let mut m = mutated.to_vec();
         for block in m.chunks_mut(BLOCK).skip(1) {
-            let fixed = summed(block.to_vec());
-            block.copy_from_slice(&fixed);
+            resummed(block);
         }
-        check(&m);
+        sections += usize::from(walked(&m));
     });
+    assert!(sections > 100, "{sections} sections walked");
 }
 
 #[test]
 fn seeded_mutations_with_good_checksums() {
     let edid = sample();
     let mut rng = hostile::XorShift::new(0x00ED_1DE8);
+    let mut sections = 0;
     for _ in 0..4_000 {
         let mut m = hostile::mutate(&mut rng, &edid);
         let whole = m.len() / BLOCK * BLOCK;
         for block in m[..whole].chunks_mut(BLOCK) {
-            let fixed = summed(block.to_vec());
-            block.copy_from_slice(&fixed);
+            resummed(block);
         }
-        check(&m);
+        sections += usize::from(walked(&m));
     }
+    // The section checksum is repaired, so mutations reach the walker.
+    assert!(sections > 1_000, "{sections} of 4000 sections walked");
     hostile::truncations(&edid, |_, cut| check(cut));
 }
 
 #[test]
 fn every_byte_value_in_the_extensions() {
     let edid = sample();
+    let mut sections = 0;
     for at in BLOCK..edid.len() - 1 {
         for value in [0u8, 1, 3, 4, 0x1F, 0x20, 0x7F, 0x80, 0xFE, 0xFF] {
             let mut m = edid.clone();
             m[at] = value;
             let start = at / BLOCK * BLOCK;
-            let fixed = summed(m[start..start + BLOCK].to_vec());
-            m[start..start + BLOCK].copy_from_slice(&fixed);
-            check(&m);
+            resummed(&mut m[start..start + BLOCK]);
+            sections += usize::from(walked(&m));
         }
     }
+    assert!(sections > 500, "{sections} sections walked");
+}
+
+/// 1080i60, 576i50 and 480i59.94 as DTDs: each gives its vertical lines per
+/// field.
+const DTD_1080I: [u8; 18] = [
+    0x01, 0x1D, 0x80, 0x18, 0x71, 0x1C, 0x16, 0x20, 0x58, 0x2C, 0x25, 0x00, 0, 0, 0, 0, 0, 0x9E,
+];
+const DTD_576I: [u8; 18] = [
+    0x8C, 0x0A, 0xA0, 0x20, 0x51, 0x20, 0x18, 0x10, 0x18, 0x7E, 0x23, 0x00, 0, 0, 0, 0, 0, 0x9E,
+];
+const DTD_480I: [u8; 18] = [
+    0x8C, 0x0A, 0xA0, 0x14, 0x51, 0xF0, 0x16, 0x00, 0x26, 0x7C, 0x43, 0x00, 0, 0, 0, 0, 0, 0x9E,
+];
+
+#[test]
+fn interlaced_dtds_are_whole_frames_at_the_field_rate() {
+    let edid = joined(&[base(1, Some(DTD_1080I)), tv_cta()]);
+    let display = read(&edid).unwrap();
+    let preferred = display.preferred.unwrap();
+    assert_eq!(
+        (
+            preferred.width,
+            preferred.height,
+            preferred.refresh_mhz,
+            preferred.interlaced
+        ),
+        (1920, 1080, 60_000, true)
+    );
+    // VIC 5 is the same timing, kept once.
+    let interlaced: Vec<_> = display.timings.iter().filter(|t| t.interlaced).collect();
+    assert_eq!(interlaced.len(), 1);
+    assert_eq!(interlaced[0].source, Source::Base);
+    let cta = cta(&[], &[DTD_576I, DTD_480I]);
+    let display = read(&joined(&[base(1, None), cta])).unwrap();
+    assert_eq!(
+        modes(&display),
+        [(1440, 576, 50_000, true), (1440, 480, 59_940, true)]
+    );
+}
+
+#[test]
+fn a_refresh_under_1_mhz_is_no_timing() {
+    // A type VII clock of 0 is 1 kHz: 0.1 mHz over 4400 by 2250.
+    let mut slow = did_timing(1, true);
+    slow[..3].fill(0);
+    let display = read(&joined(&[
+        base(1, None),
+        displayid(0x20, &[(0x22, slow.to_vec())]),
+    ]));
+    let display = display.unwrap();
+    assert!(display.timings.is_empty());
+    assert_eq!(display.preferred, None);
+    assert_eq!(display.skipped.bad_timing, 1);
+}
+
+#[test]
+fn a_partial_descriptor_and_svds_past_the_cap_are_counted() {
+    let mut payload = did_timing(10, false).to_vec();
+    payload.extend_from_slice(&[0xAA; 5]);
+    let display = read(&joined(&[
+        base(1, None),
+        displayid(0x13, &[(0x03, payload)]),
+    ]))
+    .unwrap();
+    assert_eq!(display.skipped.partial_descriptor, 1);
+    assert_eq!(display.timings.len(), 1);
+    // 75 SVDs in three video blocks: 64 kept, 11 counted, none typed past.
+    let mut data = Vec::new();
+    for first in [1u8, 26, 51] {
+        let svds: Vec<u8> = (first..first + 25).collect();
+        data.extend(data_block(2, &svds));
+    }
+    let display = read(&joined(&[base(1, None), cta(&data, &[])])).unwrap();
+    assert_eq!(display.vics.len(), MAX_VICS);
+    assert_eq!(display.skipped.past_vic_cap, 11);
+    assert!(display.timings.iter().all(|t| t.source != Source::Vic(65)));
+}
+
+#[test]
+fn svds_193_to_253_are_kept_and_not_native() {
+    let block = cta(&data_block(2, &[193, 200, 253]), &[]);
+    let display = read(&joined(&[base(1, None), block])).unwrap();
+    let kept: Vec<_> = display.vics.iter().map(|v| (v.number, v.native)).collect();
+    assert_eq!(kept, [(193, false), (200, false), (253, false)]);
+    assert_eq!(display.skipped.untyped_vic, 3);
+    assert_eq!(display.preferred, None);
+}
+
+#[test]
+fn the_hdmi_oui_in_the_wrong_order_is_not_hdmi() {
+    let block = cta(&data_block(3, &[0x00, 0x0C, 0x03, 0x10, 0x00]), &[]);
+    assert!(!read(&joined(&[base(1, None), block])).unwrap().hdmi);
+}
+
+#[test]
+fn the_longest_section_is_read() {
+    // A type I block of 100 bytes and a vendor block of 15: 121 bytes.
+    let mut five = Vec::new();
+    for _ in 0..5 {
+        five.extend_from_slice(&did_timing(10, true));
+    }
+    let did = displayid(0x13, &[(0x03, five), (0x7F, vec![0x55; 15])]);
+    assert_eq!(did[2], 121);
+    let display = read(&joined(&[base(1, None), did])).unwrap();
+    assert_eq!(display.skipped, Default::default());
+    assert_eq!(display.preferred.unwrap().source, Source::DisplayIdI);
+}
+
+#[test]
+fn dtds_end_at_a_zero_clock() {
+    let block = cta(&[], &[DTD_720P, [0; 18], DTD_1080P]);
+    let display = read(&joined(&[base(1, None), block])).unwrap();
+    assert_eq!(modes(&display), [(1280, 720, 60_000, false)]);
 }
