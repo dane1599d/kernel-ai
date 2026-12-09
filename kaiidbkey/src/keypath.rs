@@ -17,11 +17,12 @@ pub enum KeyPath {
 /// One valid key path string: `""` (the value itself), an identifier, or
 /// identifiers joined by `.` (`a.b.c`). An identifier is ECMAScript's
 /// IdentifierName (reserved words such as `if` and `class` are allowed): `$`,
-/// `_` or a letter, then those, digits, combining marks, connectors, ZWNJ and
-/// ZWJ, read on code points (a pair of surrogates is one), so `1a`, `a b`,
-/// `a-b` and a lone surrogate are refused. The escape form `a` is
-/// refused too, as browsers do. ASCII is exact; past it the rule is close to
-/// ID_Start and ID_Continue but not equal (`ident.rs` says where).
+/// `_` or an ID_Start character (a letter), then those, ZWNJ, ZWJ and the rest
+/// of ID_Continue (digits, combining marks, connectors), read on code points
+/// (a pair of surrogates is one), so `1a`, `a b`, `a-b` and a lone surrogate
+/// are refused. The escape form `\u0061` for `a` is refused too, as browsers
+/// do. ID_Start and ID_Continue are Unicode's, exactly (`ident.rs` says from
+/// which table).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Path(String);
 

@@ -1,6 +1,5 @@
 //! "Convert a value to a key" over the caller's heap.
 
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use crate::codec::{DOUBLE_LEN, binary_len, string_len};
@@ -55,8 +54,10 @@ impl<E> From<KeyError> for ConvertError<E> {
 }
 
 /// The spec's "convert a value to a key", under `limits`: the first problem
-/// met ends it. An array in the heap is read once, element by element, and
-/// an array met again (it contains itself, or appears twice) is invalid.
+/// met ends it. An array is read element by element each time it is met. One
+/// met again while it is still being read contains itself and is invalid; one
+/// met again after it was read (`[a, a]`, `[a, [a]]`) is read again, as
+/// browsers do, where the spec's `seen` set, never emptied, would refuse it.
 pub fn convert<H: Heap>(
     heap: &H,
     value: Value<'_, H::Ref>,
@@ -64,7 +65,8 @@ pub fn convert<H: Heap>(
 ) -> Result<Key, ConvertError<H::Error>> {
     let mut c = Converter {
         heap,
-        seen: BTreeSet::new(),
+        open: Vec::new(),
+        arrays: 0,
         size: 0,
         limits: *limits,
         max_depth: limits.depth(),
@@ -74,7 +76,10 @@ pub fn convert<H: Heap>(
 
 struct Converter<'h, H: Heap> {
     heap: &'h H,
-    seen: BTreeSet<H::Ref>,
+    /// The arrays being read, outermost first: at most `max_depth`.
+    open: Vec<H::Ref>,
+    /// Arrays met so far, a shared one each time it is met.
+    arrays: usize,
     /// Bytes the key's encoding has so far.
     size: usize,
     limits: Limits,
@@ -124,15 +129,19 @@ impl<H: Heap> Converter<'_, H> {
 
     /// The array `r`, which is `depth` arrays deep.
     fn array(&mut self, r: H::Ref, depth: usize) -> Result<Key, ConvertError<H::Error>> {
-        if self.seen.contains(&r) {
+        // Among its own ancestors: it contains itself.
+        if self.open.contains(&r) {
             return Err(KeyError::Repeated.into());
         }
         if depth > self.max_depth {
             return Err(KeyError::TooDeep.into());
         }
-        if self.seen.len() >= self.limits.max_arrays {
+        // Every array met counts, so a shared array that doubles at every
+        // level stops here rather than after 2^depth reads.
+        if self.arrays >= self.limits.max_arrays {
             return Err(KeyError::TooManyArrays.into());
         }
+        self.arrays += 1;
         let heap = self.heap;
         let len = heap.length(r).map_err(ConvertError::Thrown)?;
         self.grow(2)?;
@@ -142,13 +151,14 @@ impl<H: Heap> Converter<'_, H> {
         if len > room as u64 {
             return Err(KeyError::TooLarge.into());
         }
-        self.seen.insert(r);
+        self.open.push(r);
         let mut items = Vec::new();
         for i in 0..len {
             let v = heap.element(r, i).map_err(ConvertError::Thrown)?;
             let v = v.ok_or(KeyError::Hole)?;
             items.push(self.value(v, depth)?);
         }
+        self.open.pop();
         Ok(Key::array(items)?)
     }
 }

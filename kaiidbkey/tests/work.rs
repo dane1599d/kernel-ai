@@ -1,8 +1,11 @@
 //! Work and memory, counted per thread (the harness runs tests on threads of
 //! its own, so this file's tests may run in parallel): comparing allocates
 //! nothing, encoding allocates once at the exact size, decoding once per
-//! string or binary and a growing vector per array, and every refusal at a
-//! cap is made before anything is allocated.
+//! string or binary and a growing vector per array. Input past the size cap,
+//! a claimed length that cannot fit, a string past the cap, a bad unit and a
+//! run of nested arrays past the depth cap are refused before anything is
+//! allocated; a refusal met after elements were read (the array cap, the size
+//! cap reached element by element) frees what was built, and keeps nothing.
 
 mod common;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -119,7 +122,7 @@ fn decoding_allocates_once_per_string_and_a_growing_vector_per_array() {
 }
 
 #[test]
-fn refusals_at_a_cap_allocate_nothing() {
+fn the_up_front_refusals_allocate_nothing() {
     // Input past the cap, nesting past the depth cap, a bad unit late in a
     // long string (it is checked before the string is copied).
     let input = vec![0x30u8; (1 << 20) + 1];
@@ -165,15 +168,45 @@ fn refusals_at_a_cap_allocate_nothing() {
     let (r, calls, _) = count(|| Path::parse("a.b.c.d.e"));
     assert!(r.is_ok());
     assert_eq!(calls, 1);
+
+    // A refusal at the array cap comes after the arrays before it were read:
+    // what was built is freed.
+    let mut h = TestHeap::default();
+    h.add((1..=10_000).map(El::Arr).collect());
+    for _ in 0..10_000 {
+        h.add(vec![El::Num(1.0)]);
+    }
+    let live = LIVE.get();
+    let (r, calls, _) = count(|| convert(&h, Value::Array(0), &Limits::default()));
+    assert_eq!(
+        r,
+        Err(kaiidbkey::ConvertError::Invalid(KeyError::TooManyArrays))
+    );
+    assert!(calls > 9_000, "{calls}");
+    assert_eq!(LIVE.get(), live);
 }
 
 #[test]
-fn converting_allocates_the_key_and_one_id_per_array() {
+fn converting_allocates_the_key_and_a_stack_of_the_open_arrays() {
     let mut h = TestHeap::default();
     h.add((0..100_000).map(|i| El::Num(f64::from(i))).collect());
     let (k, calls, peak) = count(|| convert(&h, Value::Array(0), &Limits::default()).unwrap());
     assert_eq!(k.encoded_len(), 2 + 9 * 100_000);
-    // The vector's doublings and the one node of the id set.
+    // The vector's doublings and the stack of the arrays being read.
     assert!(calls <= 26, "{calls}");
     assert!(peak <= 3 * 100_000 * size_of::<Key>() + 1024, "{peak}");
+
+    // One array met 5,000 times: a vector for each meeting, as the key has
+    // them, and a stack no deeper than the nesting.
+    let mut h = TestHeap::default();
+    h.add(vec![El::Arr(1); 5_000]);
+    h.add(vec![El::Num(1.0)]);
+    let (k, calls, peak) = count(|| convert(&h, Value::Array(0), &Limits::default()).unwrap());
+    assert_eq!(k.encoded_len(), 2 + 5_000 * (2 + 9));
+    assert!(calls <= 5_000 + 26, "{calls}");
+    let inner = 4 * size_of::<Key>();
+    assert!(
+        peak <= 5_000 * inner + 3 * 8192 * size_of::<Key>() + 1024,
+        "{peak}"
+    );
 }
