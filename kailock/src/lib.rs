@@ -2,9 +2,24 @@
 //! idle, on Win+L and on resume; while it is locked, input reaches only the
 //! lock field ([`Lock::route`]); an unlock needs the caller's [`Verifier`] to
 //! say yes; and every wrong try makes the next wait longer, up to a cap. The
-//! count of failed tries is saved ([`Effect::Persist`]) before a try is
-//! checked, and read back by [`Lock::new`]: a restart never gives tries back,
-//! and a saved state that cannot be read leaves the screen locked at the cap.
+//! count of failed tries is written to the caller's [`Store`] and the write
+//! must succeed *before* the verifier is called ([`Lock::attempt`], or
+//! [`Lock::begin`] and [`Pending::saved`]): a power cut during the check gives
+//! no try back. [`Lock::new`] reads the bytes back: a restart always starts
+//! locked, and a saved state that is missing or cannot be read starts at the
+//! cap.
+//!
+//! **Time.** Every `now_ms` is one monotonic clock that counts the time the
+//! machine is suspended; a wall clock would let a step forward end a wait.
+//!
+//! **What the saved bytes are.** A checksum catches corruption, not tampering:
+//! anyone who can write the file can reset the count or put back an older one.
+//! The bytes must be kept where only the trusted path writes them, with
+//! tamper protection from the disk's encryption or trusted storage (U-3).
+//!
+//! **Input.** [`Lock::route`] is binding: while it says
+//! [`Route::LockField`], nothing else sees a key or a pointer event, and a
+//! paste into the lock field is refused ([`PASTE_INTO_FIELD`]).
 //!
 //! Clearing the clipboard is an [`Effect`] the caller carries out, so this
 //! crate takes no part in what holds it.
@@ -20,6 +35,9 @@ mod persist;
 use alloc::vec::Vec;
 
 pub use persist::{LEN as SAVED_LEN, Saved, decode, encode};
+
+/// A paste into the lock field is refused: a secret is typed.
+pub const PASTE_INTO_FIELD: bool = false;
 
 /// Fewest and most digits of a PIN.
 pub const PIN_MIN: usize = 4;
@@ -68,6 +86,25 @@ impl Kind {
 /// The caller's check of a secret (its key derivation is not this crate's).
 pub trait Verifier {
     fn verify(&mut self, secret: &[u8]) -> bool;
+}
+
+/// Where the saved bytes live: the caller's durable, trusted store.
+pub trait Store {
+    /// Writes `bytes` so that a power cut after this returns keeps them.
+    /// `false` if it could not.
+    fn save(&mut self, bytes: &[u8]) -> bool;
+}
+
+/// How [`Lock::new`] starts.
+#[derive(Clone, Copy, Debug)]
+pub enum Start<'a> {
+    /// No secret was ever set: nothing to lock.
+    FirstSetup,
+    /// What the store held. Whatever it says, the screen starts locked.
+    Saved(&'a [u8]),
+    /// A secret was set and the store has nothing (a missing file, a read
+    /// that failed): the cap, as an empty or damaged one.
+    Missing,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -119,6 +156,8 @@ pub enum Refused {
     NotLocked,
     /// A try is already being checked.
     Busy,
+    /// The store would not take the count: the try is refused and not counted.
+    Store,
     /// Too soon after a wrong one.
     Wait { remaining_ms: u64 },
     /// Not a secret of the kind in use. Not a try: nothing is counted.
@@ -127,7 +166,27 @@ pub enum Refused {
     Stale,
 }
 
-/// A try being checked.
+/// A try begun: its count is not yet saved, so nothing can check it.
+#[derive(Debug)]
+pub struct Pending {
+    bytes: Vec<u8>,
+    ticket: u64,
+}
+
+impl Pending {
+    /// What the store must hold before the check.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The caller has written [`bytes`](Self::bytes) and it is durable: the
+    /// ticket [`Lock::finish`] takes.
+    pub fn saved(self) -> Ticket {
+        Ticket(self.ticket)
+    }
+}
+
+/// A try whose count is saved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ticket(u64);
 
@@ -161,19 +220,19 @@ pub struct Lock {
 }
 
 impl Lock {
-    /// A lock at `now_ms` (the caller's monotonic clock). `saved` is what was
-    /// kept: `None` the first time, else the bytes [`Effect::Persist`] gave. A
-    /// state that cannot be read starts locked at the longest wait. A restart
-    /// starts any wait in full: the time the machine was off is not trusted.
-    pub fn new(cfg: Config, saved: Option<&[u8]>, now_ms: u64) -> Self {
+    /// A lock at `now_ms`. Any saved state starts locked, at the wait the count
+    /// says, in full: the time the machine was off is not trusted, and nor is a
+    /// saved "unlocked" (a machine suspended unlocked and cut off boots here).
+    pub fn new(cfg: Config, start: Start<'_>, now_ms: u64) -> Self {
         let mut cfg = cfg;
         cfg.idle_ms = cfg.idle_ms.clamp(IDLE_MIN_MS, IDLE_MAX_MS);
-        let (locked, fails) = match saved {
-            None => (false, 0),
-            Some(bytes) => match decode(bytes) {
-                Some(s) => (s.locked, s.fails),
+        let (locked, fails) = match start {
+            Start::FirstSetup => (false, 0),
+            Start::Saved(bytes) => match decode(bytes) {
+                Some(s) => (true, s.fails),
                 None => (true, CAPPED_FAILS),
             },
+            Start::Missing => (true, CAPPED_FAILS),
         };
         let mut lock = Self {
             cfg,
@@ -205,7 +264,9 @@ impl Lock {
         self.fails
     }
 
-    /// Where input goes now: while locked or checking, to the lock field alone.
+    /// Where input goes now, and it is binding: while locked or checking, the
+    /// lock field alone takes keys and pointer events, and a paste into it is
+    /// refused ([`PASTE_INTO_FIELD`]).
     pub fn route(&self) -> Route {
         match self.state {
             State::Unlocked => Route::Desktop,
@@ -218,11 +279,16 @@ impl Lock {
         core::mem::take(&mut self.fx)
     }
 
-    fn persist(&mut self) {
-        self.fx.push(Effect::Persist(encode(Saved {
+    fn saved_form(&self) -> Vec<u8> {
+        encode(Saved {
             locked: self.state != State::Unlocked,
             fails: self.fails,
-        })));
+        })
+    }
+
+    fn persist(&mut self) {
+        let bytes = self.saved_form();
+        self.fx.push(Effect::Persist(bytes));
     }
 
     /// The wait still to run at `now_ms`. A clock that stepped back starts the
@@ -256,30 +322,31 @@ impl Lock {
         }
     }
 
-    /// Locks the screen. Locked already is no change; a try being checked is
-    /// given up, whatever its answer will be, and the clipboard is cleared.
+    /// Locks the screen. Locked already is no change. A try being checked is
+    /// given up, whatever its answer will be, and stays counted; that is no new
+    /// lock, so nothing is announced again. From unlocked the clipboard is
+    /// cleared. The wait is the count's.
     pub fn lock(&mut self, _why: Why, now_ms: u64) {
-        match self.state {
-            State::Locked => {}
-            State::Unlocked | State::Unlocking => {
-                let checking = self.state == State::Unlocking;
-                self.state = State::Locked;
-                self.ticket += 1;
-                if checking {
-                    // The try in flight stays counted.
-                    self.wait_from = now_ms;
-                    self.wait_ms = wait_after(self.fails);
-                }
-                self.fx.push(Effect::ClearClipboard);
-                self.fx.push(Effect::Locked);
-                self.persist();
-            }
+        let was = self.state;
+        if was == State::Locked {
+            return;
         }
+        self.state = State::Locked;
+        self.ticket = self.ticket.wrapping_add(1);
+        self.wait_from = now_ms;
+        self.wait_ms = wait_after(self.fails);
+        if was == State::Unlocked {
+            self.fx.push(Effect::ClearClipboard);
+            self.fx.push(Effect::Locked);
+        }
+        self.persist();
     }
 
-    /// Starts a try with `secret`. The count goes up and is saved before the
-    /// check, so a restart in the middle gives nothing back.
-    pub fn begin(&mut self, secret: &str, now_ms: u64) -> Result<Ticket, Refused> {
+    /// Starts a try with `secret`. The count goes up here, and the [`Pending`]
+    /// holds the bytes that must be durable before the try is checked: nothing
+    /// can check it until [`Pending::saved`]. A try whose bytes cannot be
+    /// written is given back with [`cancel`](Self::cancel).
+    pub fn begin(&mut self, secret: &str, now_ms: u64) -> Result<Pending, Refused> {
         match self.state {
             State::Unlocked => return Err(Refused::NotLocked),
             State::Unlocking => return Err(Refused::Busy),
@@ -294,8 +361,22 @@ impl Lock {
         }
         self.state = State::Unlocking;
         self.fails = self.fails.saturating_add(1);
-        self.persist();
-        Ok(Ticket(self.ticket))
+        // Each try has a ticket of its own: a late answer to an earlier one
+        // is stale.
+        self.ticket = self.ticket.wrapping_add(1);
+        Ok(Pending {
+            bytes: self.saved_form(),
+            ticket: self.ticket,
+        })
+    }
+
+    /// The store would not take `pending`: the try is refused and not counted.
+    pub fn cancel(&mut self, pending: Pending) {
+        if self.state == State::Unlocking && pending.ticket == self.ticket {
+            self.state = State::Locked;
+            self.fails = self.fails.saturating_sub(1);
+            self.ticket = self.ticket.wrapping_add(1);
+        }
     }
 
     /// The caller's answer for `ticket`.
@@ -322,14 +403,24 @@ impl Lock {
         }
     }
 
-    /// [`begin`](Self::begin), the verifier, and [`finish`](Self::finish) in one.
+    /// [`begin`](Self::begin), the write to `store`, the verifier and
+    /// [`finish`](Self::finish) in one. The store takes the count first: if it
+    /// cannot, the verifier is not called and the try is refused uncounted
+    /// ([`Refused::Store`]); if power is cut during the verifier, the count is
+    /// already durable.
     pub fn attempt(
         &mut self,
         secret: &str,
         now_ms: u64,
+        store: &mut dyn Store,
         verifier: &mut dyn Verifier,
     ) -> Result<Outcome, Refused> {
-        let ticket = self.begin(secret, now_ms)?;
+        let pending = self.begin(secret, now_ms)?;
+        if !store.save(pending.bytes()) {
+            self.cancel(pending);
+            return Err(Refused::Store);
+        }
+        let ticket = pending.saved();
         let ok = verifier.verify(secret.as_bytes());
         self.finish(ticket, ok, now_ms)
     }

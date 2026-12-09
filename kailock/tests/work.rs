@@ -46,7 +46,7 @@ fn a_huge_secret_costs_nothing() {
             kind: Kind::Passphrase,
             idle_ms: 60_000,
         },
-        None,
+        Start::FirstSetup,
         0,
     );
     l.lock(Why::WinL, 0);
@@ -54,7 +54,10 @@ fn a_huge_secret_costs_nothing() {
     let huge = "x".repeat(1 << 20);
     let before = asked();
     for _ in 0..1000 {
-        assert_eq!(l.attempt(&huge, 0, &mut No), Err(Refused::Malformed));
+        assert_eq!(
+            l.attempt(&huge, 0, &mut Mem::default(), &mut No),
+            Err(Refused::Malformed)
+        );
     }
     assert_eq!(asked() - before, 0);
 }
@@ -68,7 +71,7 @@ fn a_flood_of_tries_costs_a_few_bytes_each() {
             kind: Kind::Pin,
             idle_ms: 60_000,
         },
-        None,
+        Start::FirstSetup,
         0,
     );
     l.lock(Why::WinL, 0);
@@ -77,7 +80,7 @@ fn a_flood_of_tries_costs_a_few_bytes_each() {
     let before = asked();
     for _ in 0..100_000 {
         now += MAX_WAIT_MS;
-        let _ = l.attempt("0000", now, &mut No);
+        let _ = l.attempt("0000", now, &mut Mem::default(), &mut No);
         drop(l.take_effects());
     }
     let per_try = (asked() - before) / 100_000;
@@ -85,7 +88,23 @@ fn a_flood_of_tries_costs_a_few_bytes_each() {
     // Refused tries (inside the wait) cost nothing.
     let before = asked();
     for _ in 0..100_000 {
-        let _ = l.attempt("0000", now, &mut No);
+        let _ = l.attempt("0000", now, &mut Mem::default(), &mut No);
     }
     assert_eq!(asked() - before, 0);
+}
+
+#[derive(Default)]
+struct Mem {
+    bytes: Vec<u8>,
+    fail: bool,
+}
+
+impl Store for Mem {
+    fn save(&mut self, bytes: &[u8]) -> bool {
+        if self.fail {
+            return false;
+        }
+        self.bytes = bytes.to_vec();
+        true
+    }
 }
