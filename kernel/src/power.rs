@@ -61,8 +61,10 @@ pub fn safe_to_switch_off() -> ! {
     crate::watchdog::disarm();
     x86_64::instructions::interrupts::disable();
     // Every other CPU stops too, so neither `fs` nor an app runs on while the
-    // screen says it is safe. Nothing is half written: POWER_OFF was refused
-    // as Busy while `fs` held a call, and `fs` commits before it answers.
+    // screen says it is safe. After POWER_OFF nothing is half written: it
+    // was refused as Busy while `fs` held a call, and `fs` commits before it
+    // answers. After the power button's 10 s wait ran out, a call `fs` still
+    // held is cut short as on a power cut, and the log said so (`button`).
     crate::smp::halt_others();
     let (halted, others) = crate::smp::others_halted(HALT_WAIT_NS);
     let had_desktop = crate::console::suspended();

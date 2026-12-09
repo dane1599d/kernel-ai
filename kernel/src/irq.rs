@@ -30,6 +30,15 @@ pub fn allocate(handler: Handler) -> Option<u8> {
     Some(FIRST + index as u8)
 }
 
+/// Gives back a vector from [`allocate`] that was never routed.
+pub fn release(vector: u8) {
+    if let Some(index) = vector.checked_sub(FIRST).map(usize::from)
+        && index < COUNT
+    {
+        HANDLERS[index].store(0, Ordering::Release);
+    }
+}
+
 /// Called from `trap_dispatch` for a vector in `FIRST..=LAST`.
 pub fn on_interrupt(vector: u8) {
     let index = usize::from(vector.saturating_sub(FIRST)).min(COUNT - 1);
