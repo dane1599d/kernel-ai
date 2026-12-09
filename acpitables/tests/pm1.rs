@@ -151,3 +151,68 @@ fn the_sci_is_level_and_active_low_unless_overridden() {
     let wide = Override { irq: 0x2C, ..q35 };
     assert_eq!(with(&[wide]).sci_route(0x12C), low_level(0x12C));
 }
+
+#[test]
+fn the_firmware_owns_the_events_in_legacy_mode() {
+    use acpitables::pm1::{Owner, SCI_EN, owner};
+    // No SMI_CMD: no legacy mode, whatever SCI_EN says or whether it is read.
+    assert_eq!(owner(0, None), Owner::Os);
+    assert_eq!(owner(0, Some(0)), Owner::Os);
+    assert_eq!(owner(0, Some(SCI_EN)), Owner::Os);
+    // SMI_CMD set (q35's 0xB2): ACPI mode only with SCI_EN set.
+    assert_eq!(owner(0xB2, Some(SCI_EN)), Owner::Os);
+    assert_eq!(owner(0xB2, Some(SCI_EN | 0xFF00)), Owner::Os);
+    assert_eq!(owner(0xB2, Some(0)), Owner::Firmware);
+    assert_eq!(owner(0xB2, Some(!SCI_EN)), Owner::Firmware);
+    // SCI_EN that cannot be read is not taken as set.
+    assert_eq!(owner(0xB2, None), Owner::Firmware);
+    assert_eq!(owner(u32::MAX, None), Owner::Firmware);
+}
+
+#[test]
+fn an_sci_on_the_8042s_gsi_is_refused() {
+    let route = |gsi| Route {
+        gsi,
+        active_low: true,
+        level_triggered: true,
+    };
+    let plain = with(&[]);
+    assert_eq!(plain.sci_conflict(route(9)), None);
+    assert_eq!(
+        plain.sci_conflict(route(1)),
+        Some("its GSI is the keyboard's")
+    );
+    assert_eq!(
+        plain.sci_conflict(route(12)),
+        Some("its GSI is the mouse's")
+    );
+    // A hostile SCI_INT of 1 or 12 lands there.
+    assert!(plain.sci_conflict(plain.sci_route(1)).is_some());
+    assert!(plain.sci_conflict(plain.sci_route(12)).is_some());
+    // An override moving the SCI onto the keyboard's GSI, or the keyboard
+    // onto the SCI's, is refused too; the keyboard's own old GSI is free.
+    let sci_moved = Override {
+        irq: 9,
+        gsi: 1,
+        flags: 0,
+    };
+    let p = with(&[sci_moved]);
+    assert!(p.sci_conflict(p.sci_route(9)).is_some());
+    let keyboard_moved = Override {
+        irq: 1,
+        gsi: 9,
+        flags: 0,
+    };
+    let p = with(&[keyboard_moved]);
+    assert_eq!(
+        p.sci_conflict(p.sci_route(9)),
+        Some("its GSI is the keyboard's")
+    );
+    assert_eq!(p.sci_conflict(route(1)), None);
+    // With no 8042, nothing of its is routed.
+    let none = Platform {
+        no_8042: true,
+        ..Platform::default()
+    };
+    assert_eq!(none.sci_conflict(route(1)), None);
+}

@@ -158,6 +158,22 @@ impl Platform {
         }
     }
 
+    /// Why the SCI may not have `route`'s GSI, if it may not: the 8042's
+    /// keyboard or mouse already has it (their IRQs 1 and 12, as routed). An
+    /// SCI there would take over their I/O APIC entry.
+    pub fn sci_conflict(&self, route: Route) -> Option<&'static str> {
+        if self.no_8042 {
+            return None;
+        }
+        if route.gsi == self.isa_route(1).gsi {
+            return Some("its GSI is the keyboard's");
+        }
+        if route.gsi == self.isa_route(12).gsi {
+            return Some("its GSI is the mouse's");
+        }
+        None
+    }
+
     /// The I/O APIC that owns a global system interrupt.
     pub fn io_apic_for(&self, gsi: u32) -> Option<IoApic> {
         self.io_apics

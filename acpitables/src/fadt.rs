@@ -51,6 +51,18 @@ pub struct FixedButton {
     pub events: pm1::Events,
     /// SCI_INT: an ISA IRQ, routed as the MADT says ([`crate::Platform::sci_route`]).
     pub sci: u16,
+    /// SMI_CMD: the port that switches to ACPI mode; 0 where there is no
+    /// legacy mode ([`pm1::owner`]).
+    pub smi_cmd: u32,
+    /// ACPI_ENABLE: what SMI_CMD would take to enter ACPI mode; read, not
+    /// written.
+    pub acpi_enable: u8,
+    /// PM1a/PM1b_CNT_BLK, where SCI_EN is; None when the FADT names no
+    /// usable one (PM1_CNT_LEN under 2, outside I/O space, past 0xFFFF).
+    pub control: Option<pm1::Control>,
+    /// GPE0_BLK and GPE1_BLK, whose enables are zeroed; None for a block that
+    /// is absent or unusable (an odd or 0 length, outside I/O space).
+    pub gpe: [Option<pm1::Gpe>; 2],
 }
 
 /// Why the FADT gives no fixed power button.
@@ -82,6 +94,19 @@ pub enum Button {
 
 /// Byte offsets in the FADT (ACPI 6.5 table 5.9).
 const SCI_INT: usize = 46;
+const SMI_CMD: usize = 48;
+const ACPI_ENABLE: usize = 52;
+const PM1A_CNT_BLK: usize = 64;
+const PM1B_CNT_BLK: usize = 68;
+const GPE0_BLK: usize = 80;
+const GPE1_BLK: usize = 84;
+const PM1_CNT_LEN: usize = 89;
+const GPE0_BLK_LEN: usize = 92;
+const GPE1_BLK_LEN: usize = 93;
+const X_PM1A_CNT_BLK: usize = 172;
+const X_PM1B_CNT_BLK: usize = 184;
+const X_GPE0_BLK: usize = 220;
+const X_GPE1_BLK: usize = 232;
 const PM1A_EVT_BLK: usize = 56;
 const PM1B_EVT_BLK: usize = 60;
 const PM1_EVT_LEN: usize = 88;
@@ -204,10 +229,41 @@ fn power_button(fadt: &[u8]) -> Result<FixedButton, NoButton> {
     Ok(FixedButton {
         events: pm1::Events { a, b, len },
         sci,
+        smi_cmd: u32_at(fadt, SMI_CMD),
+        acpi_enable: fadt[ACPI_ENABLE],
+        control: control(fadt),
+        gpe: [
+            gpe(fadt, X_GPE0_BLK, GPE0_BLK, GPE0_BLK_LEN),
+            gpe(fadt, X_GPE1_BLK, GPE1_BLK, GPE1_BLK_LEN),
+        ],
     })
 }
 
-/// An event block's port: the X_ form when it names one, which must be in
+/// The PM1 control blocks: PM1_CNT_LEN at least 2, and PM1a's block, with
+/// PM1b's if it is usable.
+fn control(fadt: &[u8]) -> Option<pm1::Control> {
+    let len = fadt[PM1_CNT_LEN];
+    if len < 2 {
+        return None;
+    }
+    let a = event_block(fadt, X_PM1A_CNT_BLK, PM1A_CNT_BLK, len).ok()??;
+    let b = event_block(fadt, X_PM1B_CNT_BLK, PM1B_CNT_BLK, len)
+        .ok()
+        .flatten();
+    Some(pm1::Control { a, b })
+}
+
+/// A GPE block, when its length is even and not 0 and the block is usable.
+fn gpe(fadt: &[u8], extended: usize, legacy: usize, length: usize) -> Option<pm1::Gpe> {
+    let len = fadt[length];
+    if len == 0 || !len.is_multiple_of(2) {
+        return None;
+    }
+    let block = event_block(fadt, extended, legacy, len).ok()??;
+    Some(pm1::Gpe { block, len })
+}
+
+/// A PM1 or GPE block's port: the X_ form when it names one, which must be in
 /// I/O space, else the 32-bit form; None when neither does. The whole block,
 /// `len` bytes, is below port 0x10000.
 fn event_block(
@@ -402,7 +458,21 @@ mod tests {
         t[SCI_INT..SCI_INT + 2].copy_from_slice(&9u16.to_le_bytes());
         t[PM1A_EVT_BLK..PM1A_EVT_BLK + 4].copy_from_slice(&0x600u32.to_le_bytes());
         t[PM1_EVT_LEN] = 4;
+        // SMI_CMD 0xB2 taking 2, PM1a_CNT at 0x604, GPE0 at 0x620 (16 bytes).
+        t[SMI_CMD..SMI_CMD + 4].copy_from_slice(&0xB2u32.to_le_bytes());
+        t[ACPI_ENABLE] = 2;
+        t[PM1A_CNT_BLK..PM1A_CNT_BLK + 4].copy_from_slice(&0x604u32.to_le_bytes());
+        t[PM1_CNT_LEN] = 2;
+        t[GPE0_BLK..GPE0_BLK + 4].copy_from_slice(&0x620u32.to_le_bytes());
+        t[GPE0_BLK_LEN] = 16;
         t
+    }
+
+    fn fixed(t: &[u8]) -> FixedButton {
+        match button(t) {
+            Button::Fixed(button) => button,
+            other => panic!("no fixed button: {other:?}"),
+        }
     }
 
     fn button(t: &[u8]) -> Button {
@@ -426,6 +496,16 @@ mod tests {
                 len: 4,
             },
             sci: 9,
+            smi_cmd: 0xB2,
+            acpi_enable: 2,
+            control: Some(pm1::Control { a: 0x604, b: None }),
+            gpe: [
+                Some(pm1::Gpe {
+                    block: 0x620,
+                    len: 16,
+                }),
+                None,
+            ],
         };
         assert_eq!(button(&q35()), Button::Fixed(fixed));
         assert_eq!(fixed.events.enable(0x600), 0x602);
@@ -525,5 +605,88 @@ mod tests {
             button(&q35()[..X_PM1A_EVT_BLK + 11]),
             Button::Fixed(_)
         ));
+    }
+
+    #[test]
+    fn the_control_blocks_are_read_from_their_x_or_32_bit_forms() {
+        let mut t = q35();
+        x_block(&mut t, X_PM1A_CNT_BLK, 1, 0x1604);
+        x_block(&mut t, X_PM1B_CNT_BLK, 1, 0x1704);
+        let control = fixed(&t).control.unwrap();
+        assert_eq!((control.a, control.b), (0x1604, Some(0x1704)));
+        assert_eq!(control.blocks().collect::<Vec<_>>(), [0x1604, 0x1704]);
+        let mut t = q35();
+        t[PM1B_CNT_BLK..PM1B_CNT_BLK + 4].copy_from_slice(&0x684u32.to_le_bytes());
+        assert_eq!(fixed(&t).control.unwrap().b, Some(0x684));
+    }
+
+    #[test]
+    fn an_unusable_control_block_is_none_and_keeps_the_button() {
+        // Then SMI_CMD alone decides (pm1::owner).
+        for len in [0u8, 1] {
+            let mut t = q35();
+            t[PM1_CNT_LEN] = len;
+            assert_eq!(fixed(&t).control, None, "{len}");
+        }
+        let mut t = q35();
+        t[PM1A_CNT_BLK..PM1A_CNT_BLK + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(fixed(&t).control, None, "no PM1a_CNT");
+        let mut t = q35();
+        x_block(&mut t, X_PM1A_CNT_BLK, 0, 0xFED0_0000);
+        assert_eq!(fixed(&t).control, None, "memory space");
+        let mut t = q35();
+        t[PM1A_CNT_BLK..PM1A_CNT_BLK + 4].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        assert_eq!(fixed(&t).control, None, "past 0xFFFF");
+        // A bad PM1b is left out; PM1a stays.
+        let mut t = q35();
+        x_block(&mut t, X_PM1B_CNT_BLK, 2, 0x10);
+        assert_eq!(fixed(&t).control, Some(pm1::Control { a: 0x604, b: None }));
+        // No SMI_CMD: a machine with no legacy mode.
+        let mut t = q35();
+        t[SMI_CMD..SMI_CMD + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(fixed(&t).smi_cmd, 0);
+    }
+
+    #[test]
+    fn gpe_blocks_need_an_even_length_and_io_space() {
+        let gpe = |t: &[u8]| fixed(t).gpe;
+        let mut t = q35();
+        t[GPE1_BLK..GPE1_BLK + 4].copy_from_slice(&0x630u32.to_le_bytes());
+        t[GPE1_BLK_LEN] = 4;
+        assert_eq!(
+            gpe(&t),
+            [
+                Some(pm1::Gpe {
+                    block: 0x620,
+                    len: 16
+                }),
+                Some(pm1::Gpe {
+                    block: 0x630,
+                    len: 4
+                })
+            ]
+        );
+        let ports: Vec<u16> = gpe(&t)[0].unwrap().enables().collect();
+        assert_eq!(
+            ports,
+            (0x628..0x630).collect::<Vec<u16>>(),
+            "the second half"
+        );
+        x_block(&mut t, X_GPE0_BLK, 1, 0x1620);
+        x_block(&mut t, X_GPE1_BLK, 0, 0xFED0_0000);
+        assert_eq!(gpe(&t)[0].unwrap().block, 0x1620, "the X_ form wins");
+        assert_eq!(gpe(&t)[1], None, "memory space");
+        for len in [0u8, 1, 3, 255] {
+            let mut t = q35();
+            t[GPE0_BLK_LEN] = len;
+            assert_eq!(gpe(&t)[0], None, "{len}");
+        }
+        // A block that ends at 0x10000 fits, and its last port is 0xFFFF.
+        let mut t = q35();
+        t[GPE0_BLK..GPE0_BLK + 4].copy_from_slice(&0xFFF0u32.to_le_bytes());
+        let last = gpe(&t)[0].unwrap().enables().last();
+        assert_eq!(last, Some(0xFFFF));
+        t[GPE0_BLK..GPE0_BLK + 4].copy_from_slice(&0xFFF2u32.to_le_bytes());
+        assert_eq!(gpe(&t)[0], None, "past 0xFFFF");
     }
 }

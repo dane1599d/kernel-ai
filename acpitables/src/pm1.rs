@@ -57,6 +57,67 @@ impl Events {
     }
 }
 
+/// PM1 control bit 0: the PM1 events raise an SCI (ACPI mode); clear, the
+/// firmware's SMI handler has them (legacy mode).
+pub const SCI_EN: u16 = 1 << 0;
+
+/// The PM1 control blocks, where SCI_EN is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Control {
+    pub a: u16,
+    pub b: Option<u16>,
+}
+
+impl Control {
+    /// The blocks: PM1a, then PM1b if there is one.
+    pub fn blocks(&self) -> impl Iterator<Item = u16> {
+        [Some(self.a), self.b].into_iter().flatten()
+    }
+}
+
+/// Who has the PM1 events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// ACPI mode: a press raises the SCI.
+    Os,
+    /// Legacy mode: a press raises an SMI, whose handler may cut the power
+    /// at once. PM1 is left alone; entering ACPI mode (ACPI_ENABLE written to
+    /// SMI_CMD) is not done here.
+    Firmware,
+}
+
+/// Who has the events, from the FADT's SMI_CMD and PM1_CNT as read (the
+/// blocks OR-ed; None when the FADT names no usable control block). SMI_CMD
+/// 0 is a machine with no legacy mode, always in ACPI mode; otherwise it is
+/// in ACPI mode only with SCI_EN set.
+pub fn owner(smi_cmd: u32, control: Option<u16>) -> Owner {
+    match (smi_cmd, control) {
+        (0, _) => Owner::Os,
+        (_, Some(control)) if control & SCI_EN != 0 => Owner::Os,
+        _ => Owner::Firmware,
+    }
+}
+
+/// A general-purpose event block (ACPI 6.5 section 4.8.4.1): `len` bytes at
+/// `block`, the status bytes first, the enable bytes in its second half.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gpe {
+    pub block: u16,
+    /// GPEx_BLK_LEN: even and not 0, and the block below 0x10000.
+    pub len: u8,
+}
+
+impl Gpe {
+    /// The enable bytes' ports, which start zeroed: a GPE the firmware left
+    /// enabled with its status set would keep the shared SCI asserted.
+    pub fn enables(&self) -> impl Iterator<Item = u16> {
+        let half = u32::from(self.len / 2);
+        let start = u32::from(self.block) + half;
+        // The block ends at or below 0x10000, so each port fits.
+        (start..start + half).map(|port| port as u16)
+    }
+}
+
 /// What to write to the enable registers at start: PWRBTN_EN and nothing else
 /// that raises an SCI (a timer, global lock or RTC event nobody serves would
 /// keep the interrupt asserted), PCIEXP_WAKE_DIS as it was.
