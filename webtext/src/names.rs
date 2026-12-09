@@ -225,8 +225,64 @@ pub const PRE: &[&str] = &["listing", "plaintext", "pre", "textarea", "xmp"];
 /// embedded things a browser shows instead, `svg` and `math` (read
 /// fail-closed: their own parsing rules differ), and `rp`, `datalist`.
 pub const UNSEEN: &[&str] = &[
-    "audio", "canvas", "datalist", "iframe", "math", "noembed", "noframes", "noscript", "object",
-    "rp", "script", "style", "svg", "template", "video",
+    "audio", "canvas", "datalist", "iframe", "math", "meter", "noembed", "noframes", "noscript",
+    "object", "progress", "rp", "script", "style", "svg", "template", "video",
+];
+
+/// Special elements before whose start a browser still reopens the
+/// formatting elements a misnested end tag closed.
+pub const RECONSTRUCT_TOO: &[&str] = &[
+    "applet", "area", "br", "embed", "img", "input", "keygen", "marquee", "object", "select",
+    "wbr", "xmp",
+];
+
+/// Start tags that break out of `svg` and `math` content back into HTML
+/// (and `font` with `color`, `face` or `size`).
+pub const BREAKOUT: &[&str] = &[
+    "b",
+    "big",
+    "blockquote",
+    "body",
+    "br",
+    "center",
+    "code",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "hr",
+    "i",
+    "img",
+    "li",
+    "listing",
+    "menu",
+    "meta",
+    "nobr",
+    "ol",
+    "p",
+    "pre",
+    "ruby",
+    "s",
+    "small",
+    "span",
+    "strike",
+    "strong",
+    "sub",
+    "sup",
+    "table",
+    "tt",
+    "u",
+    "ul",
+    "var",
 ];
 
 /// Ends of the default scope: an end tag looks for its element no further
@@ -302,6 +358,18 @@ const ATTRS: &[&str] = &[
     "height",
     "content",
     "charset",
+    "popover",
+    "shadowrootmode",
+    "bgcolor",
+    "color",
+    "text",
+    "encoding",
+    "size",
+    "multiple",
+    "selected",
+    "dir",
+    "http-equiv",
+    "face",
 ];
 
 /// The known attribute name `raw` spells, ASCII case aside.

@@ -214,7 +214,7 @@ fn a_giant_attribute_is_read_past() {
     // An href too long to read whole is refused, the text kept.
     let page = shown(&format!("<a href='https://x/{giant}'>text</a>"));
     assert!(page.links.is_empty());
-    assert_eq!(page.dropped.links, 1);
+    assert_eq!(page.dropped.links_refused, 1);
     assert_eq!(page.text(), "text");
     // Thousands of attributes: those past the cap make the element hidden.
     let many: String = (0..5000).map(|i| format!(" a{i}=x")).collect();
@@ -227,7 +227,11 @@ fn entity_floods_stay_within_the_output_cap() {
     let flood = "&amp;".repeat(500_000);
     let page = read(&flood, &LIMITS).unwrap();
     assert!(page.cut);
-    assert_eq!(page.blocks[0].text.len(), LIMITS.max_output);
+    // The page as rendered stays within the cap, and fills it but for the
+    // room kept for a block's mark and line break.
+    let rendered = page.text().len() + 1;
+    assert!(rendered <= LIMITS.max_output, "{rendered}");
+    assert!(rendered + 16 > LIMITS.max_output, "{rendered}");
     let flood = format!("&#{};", "0".repeat(1 << 20)).repeat(3);
     let page = read(&flood, &LIMITS).unwrap();
     assert_eq!(page.blocks[0].text, "\u{FFFD}\u{FFFD}\u{FFFD}");
@@ -253,7 +257,7 @@ fn lookalike_link_text_never_names_the_host() {
     let hosts: Vec<_> = page.links.iter().map(|l| l.host.as_deref()).collect();
     assert_eq!(hosts, [Some("evil.example"); 3]);
     assert_eq!(page.links[0].text, "p\u{430}ypal.com");
-    assert_eq!(page.dropped.links, 1);
+    assert_eq!(page.dropped.links_refused, 1);
 }
 
 #[test]
@@ -261,7 +265,8 @@ fn links_past_the_cap_are_counted() {
     let html: String = (0..300).map(|i| format!("<a href=/p{i}>{i}</a>")).collect();
     let page = read(&html, &LIMITS).unwrap();
     assert_eq!(page.links.len(), LIMITS.max_links);
-    assert_eq!(page.dropped.links, 100);
+    assert_eq!(page.dropped.links_over, 100);
+    assert_eq!(page.dropped.links_refused, 0);
 }
 
 /// Hidden links are not links: their text and href are dropped with them.
@@ -272,7 +277,7 @@ fn hidden_links_are_not_collected() {
          <div style=display:none><a href='https://evil.example/'>{PLANT}</a></div><p>x</p>"
     ));
     assert!(page.links.is_empty());
-    assert_eq!(page.dropped.links, 0);
+    assert_eq!(page.dropped.links_refused + page.dropped.links_over, 0);
 }
 
 /// Random bytes, cut anywhere, never panic.

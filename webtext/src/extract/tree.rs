@@ -1,0 +1,286 @@
+//! The tree builder's rules for closing and reopening elements: scopes,
+//! the implied closes of `p`, list items and table parts, end tags, and the
+//! list of active formatting elements. Every step is charged to the read's
+//! work budget.
+
+use super::{Entry, Ns, Reader};
+use crate::Error;
+use crate::names::{BLOCK, FORMATTING, MARKERS, SCOPE, SPECIAL, TABLE_SCOPE};
+use crate::tokenize::Tag;
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+
+impl Reader<'_> {
+    /// Keeps at most three entries alike (name and attributes) since the
+    /// last marker, as a browser does, taking out the earliest.
+    pub(super) fn noahs_ark(&mut self, tag: &Tag) {
+        let since = self.last_marker();
+        self.charge((self.active.len() - since) as u64);
+        let alike = |e: &Entry| matches!(e, Entry::Formatting { tag: t, .. } if **t == *tag);
+        if self.active[since..].iter().filter(|e| alike(e)).count() >= 3
+            && let Some(first) = self.active[since..].iter().position(alike)
+        {
+            self.active.remove(since + first);
+        }
+    }
+
+    /// The index just past the last marker on the active list.
+    pub(super) fn last_marker(&self) -> usize {
+        let at = self.active.iter().rposition(|e| matches!(e, Entry::Marker));
+        self.charge((self.active.len() - at.unwrap_or(0)) as u64);
+        at.map_or(0, |i| i + 1)
+    }
+
+    /// Reopens the formatting elements a misnested end tag closed, with their
+    /// attributes, from the earliest not open since the last marker. Each
+    /// reopening is charged and checked against the work budget.
+    pub(super) fn reconstruct(&mut self) -> Result<(), Error> {
+        let open = |e: &Entry| matches!(e, Entry::Marker | Entry::Formatting { id: Some(_), .. });
+        let Some(last) = self.active.last() else {
+            return Ok(());
+        };
+        if open(last) {
+            return Ok(());
+        }
+        let mut from = self.active.len() - 1;
+        while from > 0 && !open(&self.active[from - 1]) {
+            from -= 1;
+        }
+        self.charge((self.active.len() - from) as u64);
+        for i in from..self.active.len() {
+            self.check_work()?;
+            let Entry::Formatting { tag, .. } = &self.active[i] else {
+                continue;
+            };
+            let tag = Rc::clone(tag);
+            let id = self.push(&tag, Ns::Html, false, false, true)?;
+            self.active[i] = Entry::Formatting { tag, id: Some(id) };
+        }
+        Ok(())
+    }
+
+    /// A new `a` while one is on the active list: the browser runs the
+    /// adoption agency for `a`, then takes the old one off the list and the
+    /// stack wherever it is.
+    pub(super) fn close_open_a(&mut self) {
+        let since = self.last_marker();
+        let found = self.active[since..]
+            .iter()
+            .rposition(|e| matches!(e, Entry::Formatting { tag, .. } if tag.name == "a"));
+        let Some(at) = found.map(|i| since + i) else {
+            return;
+        };
+        let Entry::Formatting { id, .. } = &self.active[at] else {
+            return;
+        };
+        let id = *id;
+        self.end_formatting("a");
+        self.charge(self.active.len() as u64 + self.stack.len() as u64);
+        let still = self.active.iter().position(
+            |e| matches!(e, Entry::Formatting { id: i, tag } if *i == id && tag.name == "a"),
+        );
+        if let Some(at) = still {
+            self.active.remove(at);
+        }
+        if let Some(at) = id.and_then(|id| self.stack.iter().position(|o| o.id == id)) {
+            self.remove_at(at);
+        }
+    }
+
+    /// Whether the element at `i` ends a scope of `ends`: one of them by
+    /// name, or an svg `title` (an integration point).
+    fn ends_scope(&self, i: usize, ends: &[&str]) -> bool {
+        let open = &self.stack[i];
+        ends.contains(&&*open.name) || (open.ns == Ns::Svg && open.name == "title")
+    }
+
+    /// The index of the nearest open element named in `names`, looking no
+    /// further than the scope's ends.
+    pub(super) fn in_scope(&self, names: &[&str], ends: &[&str]) -> Option<usize> {
+        for i in (0..self.stack.len()).rev() {
+            self.charge(1);
+            let open = &self.stack[i];
+            if open.ns == Ns::Html && names.contains(&&*open.name) {
+                return Some(i);
+            }
+            if self.ends_scope(i, ends) {
+                return None;
+            }
+        }
+        None
+    }
+
+    pub(super) fn in_button_scope(&self, name: &str) -> Option<usize> {
+        let at = self.in_scope(&[name], SCOPE)?;
+        let button = self.stack[at..].iter().any(|o| o.name == "button");
+        (!button).then_some(at)
+    }
+
+    pub(super) fn close_p(&mut self) {
+        if let Some(at) = self.in_button_scope("p") {
+            self.pop_to(at);
+        }
+    }
+
+    /// `li`, `dd` and `dt` close an open one, looking past only `address`,
+    /// `div` and `p` among the special elements.
+    pub(super) fn close_list_item(&mut self, names: &[&str]) {
+        for i in (0..self.stack.len()).rev() {
+            self.charge(1);
+            let name = &*self.stack[i].name;
+            if self.stack[i].ns == Ns::Html && names.contains(&name) {
+                self.pop_to(i);
+                return;
+            }
+            if self.special(i) && !matches!(name, "address" | "div" | "p") {
+                return;
+            }
+        }
+    }
+
+    pub(super) fn close_in_table_scope(&mut self, names: &[&str]) {
+        if let Some(at) = self.in_scope(names, TABLE_SCOPE) {
+            self.pop_to(at);
+        }
+    }
+
+    pub(super) fn special(&self, i: usize) -> bool {
+        SPECIAL.contains(&&*self.stack[i].name) || self.ends_scope(i, &[])
+    }
+
+    /// Pops elements until the one at `at` is popped.
+    pub(super) fn pop_to(&mut self, at: usize) {
+        while self.stack.len() > at {
+            self.pop();
+        }
+    }
+
+    pub(super) fn pop(&mut self) {
+        if let Some(at) = self.stack.len().checked_sub(1) {
+            self.remove_at(at);
+        }
+    }
+
+    /// Takes the element at `at` off the stack: the block it held ends, its
+    /// link ends, a marker it set is cleared, and its formatting entry is no
+    /// longer open.
+    pub(super) fn remove_at(&mut self, at: usize) {
+        self.charge(1);
+        let html = self.stack[at].ns == Ns::Html;
+        if html && BLOCK.contains(&&*self.stack[at].name) {
+            self.flush();
+        }
+        let open = self.stack.remove(at);
+        if self.link.as_ref().is_some_and(|d| d.id == open.id) {
+            self.end_link();
+        }
+        if html && MARKERS.contains(&&*open.name) {
+            while let Some(entry) = self.active.pop() {
+                self.charge(1);
+                if matches!(entry, Entry::Marker) {
+                    break;
+                }
+            }
+        }
+        if open.formatting {
+            self.charge(self.active.len() as u64);
+            for entry in &mut self.active {
+                if let Entry::Formatting { id, .. } = entry
+                    && *id == Some(open.id)
+                {
+                    *id = None;
+                }
+            }
+        }
+    }
+
+    /// An end tag read by the HTML rules.
+    pub(super) fn end_html(&mut self, name: &str) {
+        match name {
+            "" | "html" | "body" | "head" => {}
+            "title" if self.in_title => {
+                self.in_title = false;
+                self.capture_title = false;
+            }
+            "br" => self.flush(),
+            "p" => match self.in_button_scope("p") {
+                Some(at) => self.pop_to(at),
+                None => self.flush(),
+            },
+            "li" => {
+                let ends: Vec<&str> = SCOPE.iter().copied().chain(["ol", "ul"]).collect();
+                if let Some(at) = self.in_scope(&["li"], &ends) {
+                    self.pop_to(at);
+                }
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                if let Some(at) = self.in_scope(&["h1", "h2", "h3", "h4", "h5", "h6"], SCOPE) {
+                    self.pop_to(at);
+                }
+            }
+            "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "table" | "caption" => {
+                if let Some(at) = self.in_scope(&[name], TABLE_SCOPE) {
+                    self.pop_to(at);
+                }
+            }
+            // `</form>` takes the form off the stack and leaves what is open
+            // inside it open.
+            "form" => {
+                if let Some(at) = self.in_scope(&["form"], SCOPE) {
+                    self.remove_at(at);
+                }
+            }
+            _ if FORMATTING.contains(&name) => self.end_formatting(name),
+            _ if SPECIAL.contains(&name) => {
+                if let Some(at) = self.in_scope(&[name], SCOPE) {
+                    self.pop_to(at);
+                }
+            }
+            _ => self.end_other(name),
+        }
+    }
+
+    /// An end tag for a formatting element: closes it only when no special
+    /// element is open above it (the adoption agency's case with no
+    /// furthest block); otherwise it is left open.
+    pub(super) fn end_formatting(&mut self, name: &str) {
+        let since = self.last_marker();
+        let found = self.active[since..]
+            .iter()
+            .rposition(|e| matches!(e, Entry::Formatting { tag, .. } if tag.name == name));
+        let Some(at) = found.map(|i| since + i) else {
+            return self.end_other(name);
+        };
+        let Entry::Formatting { id: Some(id), .. } = self.active[at] else {
+            // On the list but no longer open: only the entry goes.
+            self.active.remove(at);
+            return;
+        };
+        for i in (0..self.stack.len()).rev() {
+            self.charge(1);
+            if self.stack[i].id == id {
+                self.pop_to(i);
+                self.active.remove(at);
+                return;
+            }
+            if self.special(i) || self.ends_scope(i, SCOPE) {
+                return;
+            }
+        }
+    }
+
+    /// Any other end tag: closes the nearest open element of that name,
+    /// unless a special element is open above it.
+    pub(super) fn end_other(&mut self, name: &str) {
+        for i in (0..self.stack.len()).rev() {
+            self.charge(1);
+            if self.stack[i].ns == Ns::Html && self.stack[i].name == name {
+                self.pop_to(i);
+                return;
+            }
+            if self.special(i) {
+                return;
+            }
+        }
+    }
+}

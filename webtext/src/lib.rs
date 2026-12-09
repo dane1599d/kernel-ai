@@ -10,37 +10,44 @@
 //! counted in [`Dropped`], never passed on, so a page cannot hand the model
 //! words its reader never saw:
 //!
-//! - the content of `script`, `style`, `template`, `noscript` and the other
-//!   [`names::UNSEEN`] elements;
-//! - elements with the `hidden` attribute, `aria-hidden="true"`, a closed
-//!   `dialog`, a closed `details` past its `summary`, and `input
-//!   type=hidden`;
-//! - elements whose inline `style` hides them ([`style::hides`]):
-//!   `display:none`, `visibility:hidden`, `font-size:0`, `opacity:0`, a box
-//!   of no size, a place off the screen, and the like;
+//! - the content of `script`, `style`, `template`, `noscript`, `svg`,
+//!   `math` and the other [`names::UNSEEN`] elements;
+//! - elements with the `hidden` attribute, `aria-hidden="true"`, `popover`,
+//!   a closed `dialog`, a closed `details` past its first `summary`, the
+//!   light DOM of a declarative shadow host, the options of a one-line
+//!   `select` but the first or `selected`, and `input type=hidden`;
+//! - elements whose inline `style` hides them ([`style`]): `display:none`,
+//!   `visibility:hidden`, a box of no size, a place off the screen, and the
+//!   like; and text whose opacity or font size, compounded down the tree,
+//!   is too small, or whose colour is near its background's (inline styles,
+//!   `<font color>`, `<body text bgcolor>`);
 //! - characters that draw nothing (`textsafe::draws_nothing`, the one shared
 //!   list) and control characters.
 //!
 //! It reads fail-closed. Its tokenizer ([`tokenize`]) reads raw text and
 //! script escapes as a browser does, and its tree ([`extract`]) closes an
-//! element only where a browser's tree builder would, so hidden text cannot
-//! pass for page text by misnesting. Where it cannot tell (a style it does
-//! not know, `svg` and `math`, an end tag a browser would read by its
-//! adoption agency) it keeps the element open and hidden.
+//! element only where a browser's tree builder would, foreign content
+//! (`svg`, `math`) included, so hidden text cannot pass for page text by
+//! misnesting. Where it cannot tell (an end tag a browser would read by its
+//! adoption agency, a reference it does not know in an attribute) it keeps
+//! the element open and hidden, or refuses the value.
 //!
 //! What it cannot see: the page's style sheets, and styles set by script. A
 //! class a style sheet hides reads as shown, so what this returns is still
 //! the page's data, which the shell labels as such and never runs as an
-//! instruction; this crate narrows what such a page can carry.
+//! instruction; this crate narrows what such a page can carry, and says
+//! when the page has style sheets or drawing it does not check
+//! ([`Page::unverified`]).
 //!
-//! Output bytes, links, nesting depth and the input are capped
-//! ([`Limits`]); a page past them ends in a cut [`Page`] or a named
-//! [`Error`], never a panic.
+//! Output bytes, links, nesting depth, the input and the work a read does
+//! are capped ([`Limits`]); a page past them ends in a cut [`Page`] or a
+//! named [`Error`], never a panic.
 
 #![no_std]
 
 extern crate alloc;
 
+pub mod color;
 pub mod entity;
 pub mod extract;
 pub mod links;
@@ -84,7 +91,8 @@ pub struct Block {
     pub text: String,
 }
 
-/// What was left out, so a caller can say so.
+/// What was left out, so a caller can say so. Once a page is cut, what
+/// follows is not counted: the counts are then of the part read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Dropped {
     /// Elements whose content was hidden, counting each hidden subtree once
@@ -95,21 +103,31 @@ pub struct Dropped {
     /// Characters that draw nothing, and control characters, taken out of
     /// shown text.
     pub invisible: usize,
-    /// Links not kept: past [`Limits::max_links`], or refused
-    /// ([`links::Refused`]).
-    pub links: usize,
+    /// Links refused ([`links::Refused`]).
+    pub links_refused: usize,
+    /// Links past [`Limits::max_links`].
+    pub links_over: usize,
 }
 
 /// A page as a person reads it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Page {
-    /// The first `title`, filtered as the text is.
+    /// The document's title, its first `title` (hidden or not), filtered as
+    /// the text is.
     pub title: String,
+    /// The title was longer than is kept.
+    pub title_cut: bool,
     pub blocks: Vec<Block>,
     pub links: Vec<Link>,
     pub dropped: Dropped,
     /// Reading stopped at [`Limits::max_output`]: the page goes on.
     pub cut: bool,
+    /// The page draws in ways this does not check: a style sheet (`<link
+    /// rel=stylesheet>`, or a `<style>` with a rule that hides), a clipped
+    /// box of set size, text drawn in another order (`bdo`, a bidi
+    /// override), or a refresh to another page within a second. Its text may
+    /// hold what a person does not see.
+    pub unverified: bool,
 }
 
 impl Page {
@@ -147,7 +165,7 @@ pub struct Limits {
     /// (marks and line breaks too), and the links' text, hrefs and hosts.
     /// Past it the [`Page`] is `cut`.
     pub max_output: usize,
-    /// The most links returned; more are counted in [`Dropped::links`].
+    /// The most links returned; more are counted in [`Dropped::links_over`].
     pub max_links: usize,
     /// The most elements open at once; deeper is [`Error::TooDeep`].
     pub max_depth: usize,
@@ -169,6 +187,9 @@ pub enum Error {
     TooLarge { bytes: usize, max: usize },
     /// More than [`Limits::max_depth`] elements were open at once.
     TooDeep { max: usize },
+    /// The page took more tree work than its size allows: 64 steps a byte,
+    /// and a million more (misnesting that reopens elements over and over).
+    TooComplex,
 }
 
 impl core::fmt::Display for Error {
@@ -180,6 +201,7 @@ impl core::fmt::Display for Error {
             Error::TooDeep { max } => {
                 write!(f, "the page nests elements more than {max} deep")
             }
+            Error::TooComplex => write!(f, "the page's markup takes too much work to read"),
         }
     }
 }

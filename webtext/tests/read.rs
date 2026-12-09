@@ -14,6 +14,7 @@ fn link(text: &str, href: &str, host: Option<&str>) -> Link {
         text: String::from(text),
         href: String::from(href),
         host: host.map(String::from),
+        cut: false,
     }
 }
 
@@ -90,7 +91,7 @@ fn links_carry_the_host_their_href_names() {
             link("next", "page2.html", None),
         ]
     );
-    assert_eq!(page.dropped.links, 1);
+    assert_eq!(page.dropped.links_refused, 1);
     assert_eq!(
         page.blocks,
         [block(

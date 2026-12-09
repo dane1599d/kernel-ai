@@ -90,6 +90,15 @@ fn hostile_pages_cost_in_proportion_to_their_size() {
         ("closed blocks", "<div><p>x</p></div>".repeat(55_000)),
         ("misnested", "<p><b>x</p>".repeat(90_000)),
         ("links", "<a href=/x>y</a>".repeat(60_000)),
+        // 255 formatting elements a browser reopens at every `<p> `: ends in
+        // TooComplex once its work passes 64 steps a byte.
+        ("reopened formatting", {
+            let mut html = String::from("<p>");
+            for i in 0..255 {
+                html.push_str(&format!("<b class={i}>"));
+            }
+            html + &"<p> ".repeat(250_000)
+        }),
     ];
     for (shape, html) in pages {
         let (allocs, peak) = counted(|| {

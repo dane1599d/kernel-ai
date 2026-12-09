@@ -1,65 +1,138 @@
-//! Whether an element's inline `style` keeps its text from being seen.
+//! What an element's inline `style` does to whether its text is seen.
 //!
-//! Read fail-closed: a declaration that might hide is taken to hide. So a
-//! style with a CSS escape (`d\isplay`), or a value the page computes
-//! (`var(…)`, `calc(…)`) for `display`, `visibility`, `opacity` or
-//! `font-size`, hides; a later declaration that would show again is not
-//! read as undoing an earlier one that hides. The page's style sheets are
-//! not read (see the crate's notes).
+//! [`read`] gives a [`Style`]: whether the declarations hide the element on
+//! their own, and the opacity, font size, colour and background it sets,
+//! which the reader carries down to its children, so nested opacity and em
+//! font sizes compound and text drawn in its background's colour is caught
+//! wherever either colour was set.
+//!
+//! What is checked:
+//!
+//! - `display: none`; `visibility: hidden` or `collapse`;
+//!   `content-visibility: hidden`;
+//! - `opacity` and `filter: opacity()` at most 0.1; `font-size` and the
+//!   `font` shorthand (keywords, em, %, rem, vw) under 4px;
+//! - `color` and `-webkit-text-fill-color` transparent, or near the
+//!   `background` or `background-color` colour;
+//! - a box at most 1px wide or high that clips what overflows; `clip`;
+//!   `clip-path` (`inset` of 50% or more on a side, `circle(0)`, `ellipse`
+//!   with a zero radius, an empty `xywh`); `mask` and `mask-image` other
+//!   than `none` (fail-closed);
+//! - `transform` (`scale` with a zero, a `matrix` that flattens, a quarter
+//!   turn about X or Y, a translation 1000px or more off), `scale` with a
+//!   zero, and `zoom` under 0.1;
+//! - positions, margins, insets (logical ones too) and `text-indent` 1000px
+//!   or more off, vw and % read at a 1000px page.
+//!
+//! Fail-closed: a CSS escape (`d\isplay`) hides, and a computed value
+//! (`var()`, `calc()`, `env()`, `attr()`, `clamp()`, `min()`, `max()`) for
+//! any of these but positions, margins and colours hides. A later
+//! declaration that would show again is not read as undoing an earlier one
+//! that hides. Marked unverified for the caller, and read as shown: a box
+//! of set size that clips, a `clip-path` polygon or path, and `unicode-bidi`
+//! overrides (drawn in another order). Not read: the page's style sheets
+//! (see the crate's notes), and colours or offsets that are computed.
+
+use crate::color::{self, Paint};
 
 /// A distance at least this far, in CSS pixels, moves text off the screen.
 const FAR_PX: f32 = 1000.0;
+/// A vw, vh or % of an unknown box, read at a 1000px page.
+const PERCENT_PX: f32 = 10.0;
+/// Text smaller than this, in CSS pixels, cannot be read.
+pub const MIN_FONT_PX: f32 = 4.0;
+/// Text at this opacity or less cannot be read.
+pub const MIN_OPACITY: f32 = 0.1;
 
-/// Whether `style` hides its element: `display: none`, `visibility: hidden`
-/// or `collapse`, `content-visibility: hidden`, `opacity` at most 0.1, a
-/// `font-size` under 1px, `color: transparent`, a colour the same as its
-/// background, a box at most 1px wide or high that clips what overflows, a
-/// `clip` or `clip-path` that leaves nothing, `scale(0)`, or a position,
-/// margin, indent or translation 1000px or more off.
+/// A font size an element sets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Font {
+    Px(f32),
+    /// A share of the parent's size (`em`, `%`, `smaller`).
+    Scale(f32),
+}
+
+/// What an inline style does.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Style {
+    /// Hidden on its own declarations.
+    pub hides: bool,
+    pub opacity: Option<f32>,
+    pub font: Option<Font>,
+    pub color: Option<Paint>,
+    pub background: Option<Paint>,
+    /// Something here is drawn in a way not checked.
+    pub unverified: bool,
+}
+
+impl Style {
+    /// A style that cannot be read whole: it hides.
+    pub const UNREADABLE: Style = Style {
+        hides: true,
+        opacity: None,
+        font: None,
+        color: None,
+        background: None,
+        unverified: false,
+    };
+}
+
+/// Whether `style` hides its element on its own.
 pub fn hides(style: &str) -> bool {
+    read(style).hides
+}
+
+/// What `style` does.
+pub fn read(style: &str) -> Style {
+    let mut out = Style::default();
     if style.contains('\\') {
-        return true;
+        out.hides = true;
+        return out;
     }
-    let mut small_box = false;
-    let mut clips = false;
-    let mut color: Option<&str> = None;
-    let mut background: Option<&str> = None;
+    let (mut small_box, mut sized, mut clips) = (false, false, false);
     let cleaned = uncomment(style);
     for decl in cleaned.split(';') {
         let Some((prop, value)) = decl.split_once(':') else {
             continue;
         };
         let prop = prop.trim();
-        let value = value.trim();
-        let value = value.strip_suffix("!important").unwrap_or(value).trim();
+        let value = unimportant(value.trim());
         let computed = ["var(", "calc(", "env(", "attr(", "clamp(", "min(", "max("]
             .iter()
             .any(|f| value.contains(f));
         let hidden = match prop {
             "display" => value == "none" || computed,
             "visibility" => matches!(value, "hidden" | "collapse") || computed,
-            "content-visibility" => value == "hidden",
+            "content-visibility" => value == "hidden" || computed,
             "opacity" => {
-                computed
-                    || number(value).is_none_or(
-                        |(n, unit)| {
-                            if unit == "%" { n <= 10.0 } else { n <= 0.1 }
-                        },
-                    )
+                out.opacity = share(value);
+                computed || out.opacity.is_none_or(|o| o <= MIN_OPACITY)
             }
-            "font-size" => computed || px(value).is_some_and(|n| n < 1.0),
+            "font-size" | "font" => {
+                let font = match prop {
+                    "font" => value
+                        .split_whitespace()
+                        .find_map(|t| font_size(t.split('/').next().unwrap_or(""))),
+                    _ => font_size(value),
+                };
+                out.font = font.or(out.font);
+                computed || font.is_some_and(tiny)
+            }
             "color" | "-webkit-text-fill-color" => {
+                let paint = color::parse(value);
                 if prop == "color" {
-                    color = Some(value);
+                    out.color = paint;
                 }
-                transparent(value)
+                paint == Some(Paint::Clear)
             }
             "background" | "background-color" => {
-                background = Some(value);
+                out.background = color::find(value);
                 false
             }
             "width" | "height" | "max-width" | "max-height" => {
-                small_box |= px(value).is_some_and(|n| n <= 1.0);
+                let size = px(value, None);
+                small_box |= size.is_some_and(|n| n <= 1.0);
+                sized |= size.is_some();
                 false
             }
             "overflow" | "overflow-x" | "overflow-y" => {
@@ -68,43 +141,110 @@ pub fn hides(style: &str) -> bool {
                     .any(|v| matches!(v, "hidden" | "clip"));
                 false
             }
-            "clip" => value.starts_with("rect(") && lengths(&value[5..]).all(|n| n <= 1.0),
-            "clip-path" => clip_path_hides(value),
-            "transform" => transform_hides(value),
-            "filter" => value.split("opacity(").skip(1).any(|a| {
-                number(a.trim_start())
-                    .is_some_and(|(n, unit)| if unit == "%" { n <= 10.0 } else { n <= 0.1 })
-            }),
-            "left" | "top" | "right" | "bottom" | "inset" | "margin" | "margin-left"
-            | "margin-top" | "margin-right" | "text-indent" | "translate" => {
-                lengths(value).any(far)
+            "clip" => {
+                computed || (value.starts_with("rect(") && lengths(&value[5..]).all(|n| n <= 1.0))
             }
+            "clip-path" => {
+                out.unverified |= value.starts_with("polygon(") || value.starts_with("path(");
+                computed || clip_path_hides(value)
+            }
+            "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" => value != "none",
+            "transform" => computed || transform_hides(value),
+            "scale" => computed || lengths(value).any(|n| n == 0.0),
+            "zoom" => computed || share(value).is_some_and(|z| z < MIN_OPACITY),
+            "filter" => {
+                computed
+                    || value.split("opacity(").skip(1).any(|a| {
+                        share(a.split(')').next().unwrap_or("")).is_some_and(|o| o <= MIN_OPACITY)
+                    })
+            }
+            "unicode-bidi" => {
+                out.unverified |= value.contains("override");
+                false
+            }
+            "left"
+            | "top"
+            | "right"
+            | "bottom"
+            | "inset"
+            | "margin"
+            | "margin-left"
+            | "margin-top"
+            | "margin-right"
+            | "text-indent"
+            | "translate"
+            | "inset-inline"
+            | "inset-block"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "margin-inline"
+            | "margin-block"
+            | "margin-inline-start"
+            | "margin-inline-end"
+            | "margin-block-start" => lengths(value).any(far),
             _ => false,
         };
-        if hidden {
-            return true;
-        }
+        out.hides |= hidden;
     }
-    if small_box && clips {
-        return true;
+    out.hides |= small_box && clips;
+    out.unverified |= sized && clips;
+    if let (Some(Paint::Rgb(r, g, b)), Some(Paint::Rgb(br, bg, bb))) = (out.color, out.background) {
+        out.hides |= color::near((r, g, b), (br, bg, bb));
     }
-    matches!((color, background), (Some(c), Some(b)) if c == b)
+    out
+}
+
+/// Whether a font size is too small to read on its own.
+fn tiny(font: Font) -> bool {
+    match font {
+        Font::Px(px) => px < MIN_FONT_PX,
+        Font::Scale(share) => share <= 0.0,
+    }
+}
+
+/// `value` without a trailing `!important` (`! important` too).
+fn unimportant(value: &str) -> &str {
+    match value.rfind('!') {
+        Some(at) if value[at + 1..].trim() == "important" => value[..at].trim(),
+        _ => value,
+    }
 }
 
 /// `s` ASCII-lowercased, with `/* … */` comments taken out (an unclosed one
-/// runs to the end), as CSS reads `display:/**/none`.
+/// runs to the end), as CSS reads `display:/**/none`; a comment opener
+/// inside a quoted string is the string's.
 fn uncomment(s: &str) -> alloc::string::String {
     let mut out = alloc::string::String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        out.push(' ');
-        rest = match rest[start + 2..].find("*/") {
-            Some(end) => &rest[start + 2 + end + 2..],
-            None => "",
-        };
+    let mut chars = s.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                out.push(c);
+            }
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            None if c == '/' && chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+                out.push(' ');
+            }
+            None => out.push(c),
+        }
     }
-    out.push_str(rest);
     out.make_ascii_lowercase();
     out
 }
@@ -113,51 +253,51 @@ fn far(n: f32) -> bool {
     n >= FAR_PX || n <= -FAR_PX
 }
 
-/// A number and its unit from the start of `s`: `-12.5px` is (-12.5, "px").
+/// A number and its unit from the start of `s`: `-12.5px` is (-12.5,
+/// "px"), `1e-9` is (1e-9, "").
 fn number(s: &str) -> Option<(f32, &str)> {
     let b = s.as_bytes();
-    let mut i = 0;
-    let negative = match b.first() {
-        Some(b'-') => {
-            i = 1;
-            true
-        }
-        Some(b'+') => {
-            i = 1;
-            false
-        }
-        _ => false,
-    };
-    let mut value: f32 = 0.0;
-    let mut digits = 0;
-    while let Some(d) = b.get(i).filter(|c| c.is_ascii_digit()) {
-        value = value * 10.0 + f32::from(d - b'0');
+    let mut i = usize::from(matches!(b.first(), Some(b'-' | b'+')));
+    let digits_from = i;
+    while b.get(i).is_some_and(|c| c.is_ascii_digit() || *c == b'.') {
         i += 1;
-        digits += 1;
     }
-    if b.get(i) == Some(&b'.') {
-        i += 1;
-        let mut scale = 0.1;
-        while let Some(d) = b.get(i).filter(|c| c.is_ascii_digit()) {
-            value += f32::from(d - b'0') * scale;
-            scale /= 10.0;
-            i += 1;
-            digits += 1;
-        }
-    }
-    if digits == 0 {
+    if !b[digits_from..i].iter().any(u8::is_ascii_digit) {
         return None;
     }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(b'-' | b'+')) {
+            j += 1;
+        }
+        if b.get(j).is_some_and(u8::is_ascii_digit) {
+            while b.get(j).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    let value: f32 = s[..i].parse().ok()?;
     let unit_len = b[i..]
         .iter()
         .take_while(|c| c.is_ascii_alphabetic() || **c == b'%')
         .count();
-    Some((if negative { -value } else { value }, &s[i..i + unit_len]))
+    Some((value, &s[i..i + unit_len]))
 }
 
-/// A length in CSS pixels, taking `em` and `rem` as 16px; `None` for a
-/// keyword or a unit with no fixed size here (`vw`, `%` of an unknown box).
-fn px(s: &str) -> Option<f32> {
+/// A share from 0 to 1: a number, or a percentage.
+fn share(value: &str) -> Option<f32> {
+    let (n, unit) = number(value.trim())?;
+    match unit {
+        "%" => Some(n / 100.0),
+        "" => Some(n),
+        _ => None,
+    }
+}
+
+/// A length in CSS pixels, taking `em` and `rem` as 16px, vw and vh at a
+/// 1000px page, and `%` at `percent` pixels each (`None`: not a length).
+fn px(s: &str, percent: Option<f32>) -> Option<f32> {
     let (n, unit) = number(s)?;
     let scale = match unit {
         "" | "px" => 1.0,
@@ -169,6 +309,8 @@ fn px(s: &str) -> Option<f32> {
         "q" => 96.0 / 101.6,
         "em" | "rem" => 16.0,
         "ex" | "ch" => 8.0,
+        "vw" | "vh" | "vmin" | "vmax" | "svw" | "svh" | "dvw" | "dvh" | "lvw" | "lvh" => PERCENT_PX,
+        "%" => percent?,
         // Zero of any unit is zero.
         _ if n == 0.0 => 0.0,
         _ => return None,
@@ -176,59 +318,96 @@ fn px(s: &str) -> Option<f32> {
     Some(n * scale)
 }
 
+/// A `font-size`: a length, a share of the parent's, or a keyword.
+fn font_size(value: &str) -> Option<Font> {
+    let px_size = match value {
+        "xx-small" => 9.0,
+        "x-small" => 10.0,
+        "small" => 13.0,
+        "medium" => 16.0,
+        "large" => 18.0,
+        "x-large" => 24.0,
+        "xx-large" => 32.0,
+        "xxx-large" => 48.0,
+        "smaller" => return Some(Font::Scale(0.83)),
+        "larger" => return Some(Font::Scale(1.2)),
+        _ => {
+            let (n, unit) = number(value)?;
+            return match unit {
+                "em" => Some(Font::Scale(n)),
+                "%" => Some(Font::Scale(n / 100.0)),
+                _ => px(value, None).map(Font::Px),
+            };
+        }
+    };
+    Some(Font::Px(px_size))
+}
+
 /// The lengths in a value, read from each run that starts with a digit or a
 /// sign: `rect(0 0 0 0)` gives four, `translate(-9999px, 0)` two.
 fn lengths(value: &str) -> impl Iterator<Item = f32> + '_ {
     value
         .split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | '/'))
-        .filter_map(px)
+        .filter_map(|v| px(v, Some(PERCENT_PX)))
 }
 
-/// A colour that draws nothing: `transparent`, or an `rgb`/`hsl` form whose
-/// alpha is zero.
-fn transparent(value: &str) -> bool {
-    if value == "transparent" {
-        return true;
-    }
-    let functional = [
-        "rgb(", "rgba(", "hsl(", "hsla(", "hwb(", "lab(", "lch(", "oklab(", "oklch(",
-    ];
-    if !functional.iter().any(|f| value.starts_with(f)) {
-        return false;
-    }
-    let inner = value.trim_end_matches(')');
-    let alpha = match inner.rsplit_once('/') {
-        Some((_, a)) => a,
-        None if value.starts_with("rgba(") || value.starts_with("hsla(") => {
-            inner.rsplit_once(',').map_or("", |(_, a)| a)
-        }
-        None => return false,
-    };
-    number(alpha.trim()).is_some_and(|(n, _)| n == 0.0)
-}
-
-/// `inset(50%)` or more, or `circle(0)`/`ellipse(0 0)`: nothing is left.
+/// Nothing is left: `inset()` of 50% or more on a side, `circle(0)`,
+/// `ellipse()` with a zero radius, or an `xywh()` of no width or height.
 fn clip_path_hides(value: &str) -> bool {
-    if let Some(args) = value.strip_prefix("inset(") {
+    let args = |prefix: &str| {
+        value
+            .strip_prefix(prefix)
+            .map(|a| a.split(')').next().unwrap_or(""))
+    };
+    if let Some(args) = args("inset(") {
         return args
             .split_whitespace()
-            .next()
-            .and_then(number)
-            .is_some_and(|(n, unit)| unit == "%" && n >= 50.0);
+            .take(4)
+            .filter_map(number)
+            .any(|(n, unit)| unit == "%" && n >= 50.0);
     }
-    for shape in ["circle(", "ellipse("] {
-        if let Some(args) = value.strip_prefix(shape) {
-            return args
-                .split_whitespace()
-                .next()
-                .and_then(px)
-                .is_some_and(|n| n == 0.0);
-        }
+    if let Some(args) = args("circle(") {
+        return args.split_whitespace().next().and_then(|r| px(r, None)) == Some(0.0);
+    }
+    if let Some(args) = args("ellipse(") {
+        return args
+            .split_whitespace()
+            .take(2)
+            .filter_map(|r| px(r, None))
+            .any(|r| r == 0.0);
+    }
+    if let Some(args) = args("xywh(") {
+        return args
+            .split_whitespace()
+            .skip(2)
+            .take(2)
+            .filter_map(|r| px(r, Some(1.0)))
+            .any(|r| r == 0.0);
     }
     false
 }
 
-/// `scale(0)` in any of its forms, or a translation 1000px or more off.
+/// Whether `args` of a rotation is an odd number of quarter turns, which
+/// turns a plane edge-on.
+fn quarter_turn(args: &str) -> bool {
+    let Some((n, unit)) = number(args.trim()) else {
+        return false;
+    };
+    let turns = match unit {
+        "deg" => n / 360.0,
+        "rad" => n / core::f32::consts::TAU,
+        "grad" => n / 400.0,
+        "turn" => n,
+        _ => return false,
+    };
+    let quarters = turns * 4.0;
+    let whole = quarters as i64;
+    let frac = quarters - whole as f32;
+    whole % 2 != 0 && (-0.01..0.01).contains(&frac)
+}
+
+/// `scale` with a zero, a `matrix` that flattens, a quarter turn about X or
+/// Y, or a translation 1000px or more off.
 fn transform_hides(value: &str) -> bool {
     let mut rest = value;
     while let Some(open) = rest.find('(') {
@@ -238,13 +417,16 @@ fn transform_hides(value: &str) -> bool {
             .unwrap_or("");
         let args = &rest[open + 1..];
         let args = &args[..args.find(')').unwrap_or(args.len())];
-        let first = args
+        let numbers: alloc::vec::Vec<f32> = args
             .split(|c: char| c.is_whitespace() || c == ',')
-            .find(|a| !a.is_empty());
+            .filter_map(|a| number(a).map(|(n, _)| n))
+            .collect();
         let hides = match name {
-            "scale" | "scalex" | "scaley" | "scale3d" => {
-                first.and_then(number).is_some_and(|(n, _)| n == 0.0)
+            "scale" | "scalex" | "scaley" | "scale3d" => numbers.contains(&0.0),
+            "matrix" => {
+                numbers.len() >= 4 && numbers[0] * numbers[3] - numbers[1] * numbers[2] == 0.0
             }
+            "rotatex" | "rotatey" => quarter_turn(args),
             "translate" | "translatex" | "translatey" | "translate3d" => lengths(args).any(far),
             _ => false,
         };
@@ -257,75 +439,4 @@ fn transform_hides(value: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::hides;
-
-    #[test]
-    fn every_hiding_form_hides() {
-        for style in [
-            "display:none",
-            "DISPLAY : NONE !important",
-            "display:/* x */none",
-            "color:red; display: none",
-            "d\\isplay:none",
-            "display: var(--d)",
-            "visibility:hidden",
-            "visibility: collapse",
-            "content-visibility: hidden",
-            "opacity:0",
-            "opacity: .05",
-            "opacity: 5%",
-            "opacity: calc(0)",
-            "font-size:0",
-            "font-size: 0px",
-            "font-size:0.01em",
-            "font-size: var(--x)",
-            "color: transparent",
-            "color: rgba(0,0,0,0)",
-            "color: rgb(0 0 0 / 0)",
-            "color:#fff;background:#fff",
-            "width:0;height:0;overflow:hidden",
-            "position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)",
-            "clip: rect(0, 0, 0, 0)",
-            "clip-path: inset(50%)",
-            "clip-path: circle(0)",
-            "transform: scale(0)",
-            "transform: rotate(0) scaleX(0)",
-            "transform: translateX(-9999px)",
-            "position:absolute; left:-9999px",
-            "position:absolute; top: -10000px",
-            "text-indent:-9999em",
-            "margin-left: -2000px",
-            "filter: opacity(0)",
-            "filter: blur(1px) opacity(5%)",
-        ] {
-            assert!(hides(style), "{style}");
-        }
-    }
-
-    #[test]
-    fn ordinary_styles_show() {
-        for style in [
-            "",
-            "color:red",
-            "display:block",
-            "display: inline-flex",
-            "font-size:12px",
-            "font-size: small",
-            "opacity: 0.9",
-            "width:0",
-            "overflow:hidden",
-            "height:200px; overflow:hidden",
-            "margin-left: 20px",
-            "left: 50%",
-            "transform: translateX(10px) scale(1.5)",
-            "color: rgba(0,0,0,0.8)",
-            "color:#000;background:#fff",
-            "background: url(a.png)",
-            "filter: opacity(0.5)",
-            "transform: matrix(0, 1, -1, 0, 0, 0)",
-        ] {
-            assert!(!hides(style), "{style}");
-        }
-    }
-}
+mod tests;

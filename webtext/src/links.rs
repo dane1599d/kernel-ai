@@ -17,9 +17,12 @@ pub struct Link {
     pub text: String,
     /// The `href`, with the tabs and newlines a URL parser takes out removed.
     pub href: String,
-    /// The host the `href` names, ASCII-lowercased; `None` when it is
-    /// relative, so on the page's own host.
+    /// The host the `href` names, ASCII-lowercased; for a relative one,
+    /// the host of the page's `<base href>` if it names one, else `None`:
+    /// the page's own host.
     pub host: Option<String>,
+    /// The text was longer than is kept, and is its start.
+    pub cut: bool,
 }
 
 /// Why a link was not kept.
@@ -71,8 +74,9 @@ fn host_of(href: &str) -> Result<Option<String>, Refused> {
             let scheme = url[..at].to_ascii_lowercase();
             let rest = &url[at + 1..];
             match scheme.as_str() {
-                // `https:x` on an `https:` page is the path `x` there.
-                "https" if !rest.starts_with('/') => return Ok(None),
+                // On an `https:` page, `https:x` and `https:/x` are paths
+                // there: only two slashes start an authority.
+                "https" if !rest.starts_with("//") => return Ok(None),
                 "http" | "https" => rest.trim_start_matches('/'),
                 _ => return Err(Refused::Scheme),
             }
@@ -150,6 +154,9 @@ mod tests {
         assert_eq!(host("https:///\\evil.example/"), named("evil.example"));
         assert_eq!(host("//evil.example/x"), named("evil.example"));
         assert_eq!(host("http:evil.example"), named("evil.example"));
+        assert_eq!(host("https:/bank.example/login"), Ok(None));
+        assert_eq!(host("https:\\bank.example/login"), Ok(None));
+        assert_eq!(host("https:\\\\evil.example/"), named("evil.example"));
         assert_eq!(host("  https://ex\tam\nple.com/ "), named("example.com"));
         assert_eq!(
             host("https://evil.example?@paypal.com"),

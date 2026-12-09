@@ -14,7 +14,8 @@ use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::{entity, names};
+use crate::entity::{self, Decoded};
+use crate::names;
 
 /// A tag or attribute name: a known one borrowed, so most take no
 /// allocation.
@@ -22,7 +23,7 @@ pub type Name = Cow<'static, str>;
 
 /// A tag name longer than this names no element read here: it is kept as
 /// the empty name, which matches no end tag.
-pub const MAX_NAME: usize = 32;
+pub const MAX_NAME: usize = 128;
 /// An attribute whose name is longer than this is dropped.
 pub const MAX_ATTR_NAME: usize = 64;
 /// An attribute value is kept to this many bytes; the rest is read past and
@@ -96,9 +97,13 @@ pub struct Tokenizer<'a> {
     src: &'a [u8],
     pos: usize,
     mode: Mode,
-    /// Set by the reader while an `svg` or `math` element is open: there
-    /// `<![CDATA[` starts text, and a self-closing tag switches no mode.
+    /// Set by the reader while the tree builder would read the next tag as
+    /// foreign content (inside `svg` or `math`, not at an integration
+    /// point): there no tag switches the tokenizer out of data.
     pub foreign: bool,
+    /// Set by the reader while the current element is an `svg` or `math`
+    /// one, integration points too: there `<![CDATA[` starts text.
+    pub cdata: bool,
 }
 
 fn is_ws(b: u8) -> bool {
@@ -133,6 +138,7 @@ impl<'a> Tokenizer<'a> {
             pos: 0,
             mode: Mode::Data,
             foreign: false,
+            cdata: false,
         }
     }
 
@@ -189,11 +195,11 @@ impl<'a> Tokenizer<'a> {
                 Mode::RcData(_) if b == b'&' => {
                     flush(out, from, i, self.src);
                     match entity::decode(&self.src[i + 1..], false) {
-                        Some((c, used)) => {
+                        Decoded::Char(c, used) => {
                             out.push(c);
                             i += used;
                         }
-                        None => {
+                        Decoded::Unknown | Decoded::Literal => {
                             out.push('&');
                             i += 1;
                         }
@@ -404,8 +410,14 @@ impl<'a> Tokenizer<'a> {
                 cut |= push_capped(out, text(&self.src[from..i]), cap);
                 let mut buf = [0u8; 4];
                 let (piece, used): (&str, usize) = match entity::decode(&self.src[i + 1..], true) {
-                    Some((c, used)) => (c.encode_utf8(&mut buf), used),
-                    None => ("&", 1),
+                    Decoded::Char(c, used) => (c.encode_utf8(&mut buf), used),
+                    // A name this does not know may be one a browser decodes:
+                    // the value cannot be read as a browser reads it.
+                    Decoded::Unknown => {
+                        cut = true;
+                        ("&", 1)
+                    }
+                    Decoded::Literal => ("&", 1),
                 };
                 cut |= push_capped(out, piece, cap);
                 i += used;
@@ -418,7 +430,7 @@ impl<'a> Tokenizer<'a> {
 
     /// The mode a start tag switches to, as a browser's tree builder sets it.
     fn mode_after(&self, tag: &Tag) -> Mode {
-        if self.foreign && tag.self_closing {
+        if self.foreign {
             return Mode::Data;
         }
         match &*tag.name {
@@ -494,11 +506,11 @@ impl Iterator for Tokenizer<'_> {
                 b'&' => {
                     out.push_str(text(&self.src[from..i]));
                     match entity::decode(&self.src[i + 1..], false) {
-                        Some((c, used)) => {
+                        Decoded::Char(c, used) => {
                             out.push(c);
                             i += used;
                         }
-                        None => {
+                        Decoded::Unknown | Decoded::Literal => {
                             out.push('&');
                             i += 1;
                         }
@@ -543,7 +555,7 @@ impl Iterator for Tokenizer<'_> {
                         Some(b'!') if self.src[i..].starts_with(b"<!--") => {
                             Some(self.past_comment(i))
                         }
-                        Some(b'!') if self.foreign && self.src[i..].starts_with(b"<![CDATA[") => {
+                        Some(b'!') if self.cdata && self.src[i..].starts_with(b"<![CDATA[") => {
                             out.push_str(text(&self.src[from..i]));
                             let body = i + 9;
                             let end = self.src[body..].windows(3).position(|w| w == b"]]>");
@@ -687,7 +699,7 @@ mod tests {
     fn cdata_is_text_only_in_foreign_content() {
         assert_eq!(names("a<![CDATA[x>y]]>b"), ["ay]]>b"]);
         let mut tok = Tokenizer::new("<![CDATA[x>y]]>b");
-        tok.foreign = true;
+        tok.cdata = true;
         assert_eq!(tok.collect::<Vec<_>>(), vec![t("x>yb")]);
     }
 
