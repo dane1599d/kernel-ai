@@ -32,12 +32,13 @@
 //! part of the body a length counts, even when an envelope line follows it.
 
 mod hold;
+mod ready;
 
 use crate::envelope::envelope;
 use crate::{Error, Format, Limits, Message};
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use hold::Hold;
+use ready::Ready;
 
 /// A message as the `From ` rule split it.
 struct Piece {
@@ -159,17 +160,13 @@ pub struct Reader {
     piece: Option<Piece>,
     /// Pieces held while a `Content-Length` may join them.
     hold: Hold,
-    ready: VecDeque<Message>,
+    /// Messages settled, waiting to be taken.
+    ready: Ready,
     /// Messages made so far.
     count: usize,
     /// A read ends at its first error, which every later call returns.
     failed: Option<Error>,
-    /// The file has ended: the hold settles everything.
-    ended: bool,
 }
-
-/// The most messages made ready at once; the rest wait in the hold.
-const READY: usize = 64;
 
 impl Reader {
     /// A reader of `format` within `limits`; a message cap past 4 GiB is
@@ -186,10 +183,9 @@ impl Reader {
             piece: None,
             hold: Hold::new(limits.max_message, format == Format::Mboxcl2),
             limits,
-            ready: VecDeque::new(),
+            ready: Ready::default(),
             count: 0,
             failed: None,
-            ended: false,
         }
     }
 
@@ -210,13 +206,9 @@ impl Reader {
 
     /// The next message read, if any.
     pub fn take_message(&mut self) -> Option<Message> {
-        if self.ready.is_empty() && self.failed.is_none() {
-            // Settled pieces wait in the hold, compact, until taken.
-            if let Err(error) = self.resolve(self.ended) {
-                self.failed = Some(error);
-            }
-        }
-        self.ready.pop_front()
+        // Each piece was judged as it came, so taking finds no error: what
+        // settled before an error is still handed out.
+        self.ready.pop()
     }
 
     /// The work the `Content-Length` hold has done: each piece pushed and
@@ -288,7 +280,6 @@ impl Reader {
             }
             self.split(piece)?;
         }
-        self.ended = true;
         self.resolve(true)
     }
 
@@ -371,13 +362,10 @@ impl Reader {
         self.resolve(false)
     }
 
-    /// Emits what the held pieces settle, a few at a time: the rest wait in
-    /// the hold until taken, so a length let go floods nothing.
+    /// Settles what the held pieces can, as each arrives: judged at once,
+    /// so an error is found where it lies, whatever the chunks.
     fn resolve(&mut self, at_end: bool) -> Result<(), Error> {
-        while self.ready.len() < READY {
-            let Some(settled) = self.hold.next(at_end) else {
-                break;
-            };
+        while let Some(settled) = self.hold.next(at_end) {
             let Ok((envelope, bytes, body_start, joined)) = settled else {
                 return Err(Error::MessageTooLarge {
                     message: self.count + 1,
@@ -403,11 +391,7 @@ impl Reader {
         if let Some(start) = body_start {
             unquote(&mut bytes, start, self.format);
         }
-        self.ready.push_back(Message {
-            envelope,
-            bytes,
-            by_length,
-        });
+        self.ready.push(&envelope, &bytes, by_length);
         Ok(())
     }
 }

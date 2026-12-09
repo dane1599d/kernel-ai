@@ -243,3 +243,108 @@ fn a_message_of_exactly_the_cap_reads() {
         Err(Error::MessageTooLarge { message: 1 })
     );
 }
+
+/// Reads `file` in chunks of `size`, taking messages as they come: the
+/// count, or the first error.
+fn streamed(file: &str, format: Format, limits: &Limits, size: usize) -> Result<usize, Error> {
+    let mut reader = Reader::new(format, limits.clone());
+    let mut count = 0;
+    for chunk in file.as_bytes().chunks(size) {
+        reader.push(chunk)?;
+        count += std::iter::from_fn(|| reader.take_message()).count();
+    }
+    reader.finish()?;
+    Ok(count + std::iter::from_fn(|| reader.take_message()).count())
+}
+
+fn plain(n: usize) -> String {
+    format!("{ENV_A}\n\nx\n\n").repeat(n)
+}
+
+/// rc241 HIGH 1: an error is returned wherever it is found, after 63, 64 or
+/// 70 messages, by read() and by a stream alike.
+#[test]
+fn errors_surface_however_many_messages_come_first() {
+    let cap = Limits {
+        max_message: 120,
+        ..Limits::default()
+    };
+    let body = format!("a\n\n{ENV_B}\n{}\n", "b".repeat(100));
+    let over = format!("{ENV_A}\nContent-Length: {}\n\n{body}\n", body.len());
+    for n in [63, 64, 70] {
+        let file = plain(n) + &over + &plain(5);
+        let want = Err(Error::MessageTooLarge { message: n + 1 });
+        assert_eq!(
+            read(file.as_bytes(), Format::Mboxcl2, cap.clone()).map(|m| m.len()),
+            want,
+            "{n}"
+        );
+        assert_eq!(
+            streamed(&file, Format::Mboxcl2, &cap, 64 << 10),
+            want,
+            "{n}"
+        );
+    }
+    // Past the count cap, with a joined message among them.
+    let count = Limits {
+        max_messages: 100,
+        ..Limits::default()
+    };
+    let joined_body = format!("a\n\n{ENV_B}\nb\n");
+    let joined = format!(
+        "{ENV_A}\nContent-Length: {}\n\n{joined_body}\n",
+        joined_body.len()
+    );
+    let file = plain(70) + &joined + &plain(40);
+    assert_eq!(
+        read(file.as_bytes(), Format::Mboxcl2, count).map(|m| m.len()),
+        Err(Error::TooManyMessages)
+    );
+}
+
+/// rc241 LOW 2: in mboxcl2 a stale length with more than the cap of mail
+/// after it fails the whole file: a body past the cap is too large, and
+/// which pieces it would have been is not known.
+#[test]
+fn a_stale_length_before_more_than_the_cap_fails_in_mboxcl2() {
+    let cap = Limits {
+        max_message: 120,
+        ..Limits::default()
+    };
+    let file = format!("{ENV_A}\nContent-Length: 999999999\n\nx\n\n") + &plain(100);
+    for n in [0, 63, 70] {
+        let file = plain(n) + &file;
+        assert_eq!(
+            read(file.as_bytes(), Format::Mboxcl2, cap.clone()).map(|m| m.len()),
+            Err(Error::MessageTooLarge { message: n + 1 }),
+            "{n}"
+        );
+    }
+    // In mboxcl the split stands.
+    let file = format!("{ENV_A}\nContent-Length: 999999999\n\nx\n\n") + &plain(100);
+    assert_eq!(
+        read(file.as_bytes(), Format::Mboxcl, cap).map(|m| m.len()),
+        Ok(101)
+    );
+}
+
+/// rc241 MEDIUM: the same file gives the same result whatever the chunks.
+#[test]
+fn chunk_size_changes_nothing() {
+    let cap = Limits {
+        max_message: 1000,
+        ..Limits::default()
+    };
+    let later = plain(100);
+    // A length that points into the 90th message after it.
+    let into = plain(89).len() + 5;
+    let file = plain(70) + &format!("{ENV_A}\nContent-Length: {into}\n\nx\n\n") + &later;
+    let whole = read(file.as_bytes(), Format::Mboxcl2, cap.clone()).map(|m| m.len());
+    for size in [64 << 10, 4096, 512, 64] {
+        assert_eq!(
+            streamed(&file, Format::Mboxcl2, &cap, size),
+            whole,
+            "{size}"
+        );
+    }
+}

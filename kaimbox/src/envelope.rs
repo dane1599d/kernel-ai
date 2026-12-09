@@ -88,8 +88,14 @@ fn zone(token: &[u8]) -> bool {
 }
 
 /// A zone before the year, where a word of prose could stand: a numeric
-/// offset, or a name of 3 to 5 letters.
+/// offset, `UT`, `Z`, or a name of 3 to 5 letters. The trade-off, said:
+/// prose with a 3-5 letter word before the year, or any 1-5 letter word
+/// after it, still reads as an envelope (`From a Mon Jan 1 00:00:00 and
+/// 2024`); a body `From ` line only splits after a blank line anyway.
 fn zone_before_year(token: &[u8]) -> bool {
+    if token.eq_ignore_ascii_case(b"ut") || token.eq_ignore_ascii_case(b"z") {
+        return true;
+    }
     match token.split_first() {
         Some((b'+' | b'-', rest)) => digits(rest, 4..=4),
         _ => (3..=5).contains(&token.len()) && token.iter().all(u8::is_ascii_alphabetic),
@@ -141,6 +147,8 @@ mod tests {
             b"From  Mon Jan  1 00:00:00 2024",
             b"From 123@xxx Mon Jan 01 00:00:00 +0000 2024",
             b"From a@b Mon Jan 01 00:00:00 2024 UTC",
+            b"From a@b Mon Jan 01 00:00:00 UT 2024",
+            b"From a@b Mon Jan 01 00:00:00 Z 2024",
             b"From a@b Mon Jan 01 00:00:00 CEST 2024",
             b"From a@b Mon Jan 01 00:00:00 2024 CEST",
             b"From a@b Mon, 1 Jan 2024 00:00:00 CEST",

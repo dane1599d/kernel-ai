@@ -14,6 +14,8 @@ thread_local! {
     /// Bytes held now, and the most held since the last reset.
     static LIVE: Cell<usize> = const { Cell::new(0) };
     static PEAK: Cell<usize> = const { Cell::new(0) };
+    /// Bytes a realloc had to carry over: the old block's size.
+    static MOVED: Cell<usize> = const { Cell::new(0) };
 }
 
 fn grow(by: usize) {
@@ -43,6 +45,7 @@ unsafe impl GlobalAlloc for Counting {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let _ = ALLOCS.try_with(|n| n.set(n.get() + 1));
+        let _ = MOVED.try_with(|n| n.set(n.get() + layout.size().min(new_size)));
         shrink(layout.size());
         grow(new_size);
         // SAFETY: as for `alloc` and `dealloc`.
@@ -230,4 +233,84 @@ fn a_large_held_message_gives_its_room_back() {
 fn small_body_first(messages: &str) -> String {
     let second = messages[1..].find(ENV).map_or(messages.len(), |at| at + 1);
     messages[..second].to_string()
+}
+
+/// The memory bound by its terms (split/hold.rs): records about 2.43 times
+/// the cap, the buffer up to the cap and a piece, a joined copy up to the
+/// cap, the message being read up to twice it, and the line twice
+/// `max_line`. The review's worst shape stays under their sum.
+#[test]
+fn the_worst_shape_stays_within_the_bound_by_its_terms() {
+    let cap = 2 << 20;
+    let limits = Limits {
+        max_message: cap,
+        ..Limits::default()
+    };
+    let full = format!("{}\n", "x".repeat(998)).repeat(cap / 999);
+    let file = format!("{ENV}\nContent-Length: 999999999\n\nx\n\n")
+        + &"From  Jan 1 1:00 2011\n\n".repeat(91_179)
+        + &format!("{ENV}\n\n{full}\n{ENV}\n\nend\n");
+    let (messages, peak) = peak_of(&file, Format::Mboxcl, &limits);
+    let bound = (243 * cap) / 100 + cap + cap + 2 * cap + 2 * limits.max_line;
+    eprintln!(
+        "worst shape: {messages} messages, {peak} bytes held at most ({:.2}x)",
+        peak as f64 / cap as f64
+    );
+    assert!(peak < bound, "{peak} over {bound}");
+}
+
+/// Growth is geometric: on a lying length over many tiny pieces, the bytes
+/// reallocs carry over stay a small multiple of the file, read whole or in
+/// large chunks (rc241 HIGH 2).
+#[test]
+fn growth_moves_little() {
+    let file = format!("{ENV}\nContent-Length: 999999999\n\nx\n\n")
+        + &"From  Jan 1 1:00 2011\n\n".repeat(400_000);
+    let limits = Limits {
+        max_message: 2 << 20,
+        ..Limits::default()
+    };
+    for chunk in [file.len(), 1 << 20] {
+        let moved = MOVED.with(Cell::get);
+        let mut reader = Reader::new(Format::Mboxcl, limits.clone());
+        for piece in file.as_bytes().chunks(chunk) {
+            reader.push(piece).unwrap();
+        }
+        reader.finish().unwrap();
+        while reader.take_message().is_some() {}
+        let moved = MOVED.with(Cell::get) - moved;
+        eprintln!(
+            "chunks of {chunk}: {moved} bytes moved by reallocs for {}",
+            file.len()
+        );
+        assert!(moved < 8 * file.len(), "{moved}");
+    }
+}
+
+/// After a length is let go over many pieces, the hold gives its records
+/// back: small pages after it hold little (rc241 LOW 6).
+#[test]
+fn a_released_hold_gives_its_records_back() {
+    let limits = Limits {
+        max_message: 2 << 20,
+        ..Limits::default()
+    };
+    let lying = format!("{ENV}\nContent-Length: 999999999\n\nx\n\n")
+        + &"From  Jan 1 1:00 2011\n\n".repeat(91_000);
+    let body = format!("a\n\n{ENV}\nb\n");
+    let small = format!("{ENV}\nContent-Length: {}\n\n{body}\n", body.len()).repeat(5_000);
+    let base = LIVE.with(Cell::get);
+    let mut reader = Reader::new(Format::Mboxcl, limits);
+    for chunk in lying.as_bytes().chunks(64 << 10) {
+        reader.push(chunk).unwrap();
+        while reader.take_message().is_some() {}
+    }
+    let mut most = 0;
+    for chunk in small.as_bytes().chunks(64 << 10) {
+        reader.push(chunk).unwrap();
+        while reader.take_message().is_some() {}
+        most = most.max(LIVE.with(Cell::get) - base);
+    }
+    eprintln!("after a release: {most} bytes held at most");
+    assert!(most < 1 << 20, "{most}");
 }

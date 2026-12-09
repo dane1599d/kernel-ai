@@ -29,17 +29,21 @@
 //!   with the next `From ` line: when the pieces the rule above split a body
 //!   into join back to exactly that length, ending at a separator or at the
 //!   end of the file (the file's last blank line counted, or not). A length
-//!   that points past the file or into the middle of a message changes
-//!   nothing for its message, and each later message is judged by its own
-//!   length. An envelope line right at the top of a body is held to the
-//!   length too. A length whose joined text passes the message cap is, in
-//!   mboxcl2, a message too large; in mboxcl the split stands.
+//!   that points into the middle of a message, or past a file whose rest
+//!   is within the cap, changes nothing for its message, and each later
+//!   message is judged by its own length. An envelope line right at the
+//!   top of a body is held to the length too. A length whose joined text
+//!   passes the message cap is, in mboxcl2, a message too large, so a
+//!   stale length with more than the cap of mail after it fails the file;
+//!   in mboxcl the split stands. Each piece is judged as it arrives, so an
+//!   error is found and returned where it lies, whatever the chunks.
 //! - CRLF and LF line ends may be mixed; each CRLF is read as LF.
 //! - A line, a message and the count of messages are capped ([`Limits`]); a
 //!   file past a cap ends in a named [`Error`], never a panic, and a line
 //!   past its cap is refused before it is held whole. Pieces held for a
-//!   length are judged by their text against the message cap, and the
-//!   memory that takes stays under five times the cap (`split/hold.rs`). A
+//!   length are judged by their text against the message cap; the memory a
+//!   read holds is bounded by terms of the cap and the line cap, stated in
+//!   `split/hold.rs` (the worst shape found peaks at 6.4 times the cap). A
 //!   message cap past 4 GiB is read as 4 GiB. The work is linear in the
 //!   file ([`Reader::steps`]).
 

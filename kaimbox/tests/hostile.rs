@@ -56,8 +56,9 @@ fn an_unquoted_envelope_after_a_blank_line_is_the_defined_split() {
     assert_eq!(first.headers.get("x-injected"), None);
 }
 
-/// A length past the file, into the middle of a message, short of the body,
-/// or past the message cap: the `From ` rule's split stands.
+/// A length into the middle of a message, short of the body, or past a
+/// file whose rest is within the cap: the `From ` rule's split stands. (Past
+/// the cap in mboxcl2, a message too large: see below.)
 #[test]
 fn a_content_length_that_disagrees_changes_nothing() {
     for length in ["99999", "3", "20", "18446744073709551615", "-1", "0x10"] {

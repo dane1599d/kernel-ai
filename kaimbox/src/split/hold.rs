@@ -6,9 +6,10 @@
 //! ends `length` bytes (as read) after it starts, and a binary search over
 //! the held pieces' running ends finds whether a piece ends exactly there.
 //! If one does, and the joined text is within the message cap, the pieces
-//! to it are one message. If the length falls inside a piece, or the joined
-//! text would pass the cap, or the file ends first, the first piece is a
-//! message alone, and the next one settles the same way by its own length.
+//! to it are one message. If the length falls inside a piece, or the file
+//! ends first, the first piece is a message alone, and the next one
+//! settles the same way by its own length. If the joined text would pass
+//! the cap: in mboxcl a message alone; in mboxcl2 a message too large.
 //! While the length reaches past the pieces read so far, they wait. At the
 //! end of the file, a length may also end with the last line, a blank one
 //! the `From ` rule took as a separator's: a body that ends in a blank line.
@@ -17,19 +18,27 @@
 //! work is linear in the pieces (each search logarithmic), never a re-sum of
 //! what is held.
 //!
-//! What is held is judged only by its text: a waiting length is let go only
-//! once the joined text passes the message cap. The memory that takes is
-//! bounded by the cap: the buffer holds the held text, and grows by
-//! doubling but never past the cap and the piece being added; a joined
-//! message is built once, at its exact size, so at most one cap more; and
-//! each piece holds a [`Slot`] of [`size_of::<Slot>()`](Slot) bytes while
-//! being at least 23 bytes of text, so the records, which double but never
-//! past `cap / 23 + 1` and shrink as they drain, take at most about 2.5
-//! times the cap. In all, under five times the cap. Settled messages are
-//! handed out a few at a time (the reader keeps at most 64 ready), so a
-//! length let go over many pieces floods nothing. The buffer gives its room
-//! back as its front frees, and all of it, past 64 KiB, once nothing is
-//! held.
+//! Each piece is judged as it arrives, so the hold only ever keeps the
+//! pieces under one waiting length, and those it lets go settle at once
+//! into the reader's compact store of messages not yet taken.
+//!
+//! What is held is judged only by its text: a waiting length is let go
+//! once the joined text passes the message cap (in mboxcl2 that is a
+//! message too large: a stale length with more than the cap of mail after
+//! it fails the file, since which pieces it would have been cannot be told
+//! in bounded memory without reading a body's envelope lines as messages).
+//! The memory a read holds is bounded by these terms, with `cap` the
+//! message cap: the records, a [`Slot`] of [`size_of::<Slot>()`](Slot)
+//! bytes for each piece of at least 23 bytes, so about 2.43 times `cap`;
+//! the buffer, the held text, up to `cap` and the piece being added; a
+//! joined message, built once at its exact size, up to `cap`; the message
+//! being read, whose bytes grow by doubling, up to twice `cap`; the line
+//! being read, up to twice `max_line`; and the messages settled and not
+//! yet taken, which a caller taking them as they come keeps small. The
+//! review's worst shape (a lying length over tiny pieces, then a message
+//! of the cap) peaks at 6.4 times `cap`. The buffer and the records give
+//! their room back as they drain, and the buffer all of it, past 64 KiB,
+//! once nothing is held.
 
 use super::Piece;
 use alloc::collections::VecDeque;
@@ -241,10 +250,11 @@ impl Hold {
             bytes.push(b'\n');
         }
         self.slots.drain(..count);
-        // Records go back as they drain.
+        // Records go back as they drain: a release settles many at once.
         if self.slots.capacity() > 64 && self.slots.len() < self.slots.capacity() / 4 {
             self.slots.shrink_to(self.slots.len() * 2);
         }
+
         match self.slots.front() {
             // Nothing held: a large buffer goes back whole, a small one is
             // kept for the next.
@@ -253,9 +263,6 @@ impl Hold {
                 self.buf.clear();
                 if self.buf.capacity() > 1 << 16 {
                     self.buf = Vec::new();
-                }
-                if self.slots.capacity() > 1 << 10 {
-                    self.slots = VecDeque::new();
                 }
             }
             // The buffer gives back what no held piece needs, once that is
