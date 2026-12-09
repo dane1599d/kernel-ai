@@ -55,15 +55,21 @@ pub fn parse_srt(input: &[u8]) -> Result<Track, Error> {
     Track::parse_srt(input, &Limits::default())
 }
 
-/// A line of `s` at `pos`, and where the next starts: CRLF, CR and LF end it.
+/// A line of `s` at `pos`, and where the next starts: CRLF, CR and LF end it,
+/// and so does `CR CR LF` (a file converted twice).
 fn line_at(s: &str, pos: usize) -> (&str, usize) {
     let rest = &s[pos..];
     match rest.find(['\n', '\r']) {
         None => (rest, s.len()),
         Some(i) => {
             let mut next = pos + i + 1;
-            if rest.as_bytes()[i] == b'\r' && rest.as_bytes().get(i + 1) == Some(&b'\n') {
-                next += 1;
+            if rest.as_bytes()[i] == b'\r' {
+                let tail = &rest.as_bytes()[i + 1..];
+                if tail.starts_with(b"\r\n") {
+                    next += 2;
+                } else if tail.starts_with(b"\n") {
+                    next += 1;
+                }
             }
             (&rest[..i], next)
         }
@@ -90,11 +96,12 @@ fn timestamp(s: &str) -> Option<(u64, &str)> {
     let (sec, s) = small(s.strip_prefix(':')?)?;
     let s = s.strip_prefix([',', '.'])?;
     let n = s.bytes().take_while(u8::is_ascii_digit).count();
-    if n != 3 || m > 59 || sec > 59 {
+    if !(1..=3).contains(&n) || m > 59 || sec > 59 {
         return None;
     }
-    let ms: u64 = s[..3].parse().ok()?;
-    Some((((h * 60 + m) * 60 + sec) * 1000 + ms, &s[3..]))
+    // One to three digits, a fraction of a second: `5` is 500 ms.
+    let ms = s[..n].parse::<u64>().ok()? * [100, 10, 1][n - 1];
+    Some((((h * 60 + m) * 60 + sec) * 1000 + ms, &s[n..]))
 }
 
 /// `start --> end` with anything after the end ignored.
@@ -209,7 +216,9 @@ impl<'l> Reader<'l> {
                         if !p.text.is_empty() {
                             p.text.push('\n');
                         }
-                        p.text.push_str(l);
+                        // As the WebVTT reader does: NUL is U+FFFD.
+                        p.text
+                            .extend(l.chars().map(|c| if c == '\0' { '\u{fffd}' } else { c }));
                     }
                 }
             }

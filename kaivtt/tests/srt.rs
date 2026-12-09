@@ -106,12 +106,12 @@ fn timing_lines() {
         Some((359_999_999, 359_999_999))
     );
     // Refused: hours past 99, minutes or seconds past 59, milliseconds not
-    // three digits, a missing part, the wrong arrow, a sign.
+    // one to three digits, a missing part, the wrong arrow, a sign.
     for bad in [
         "100:00:00,000 --> 100:00:01,000",
         "00:60:00,000 --> 00:61:00,000",
         "00:00:60,000 --> 00:00:61,000",
-        "00:00:01,00 --> 00:00:02,00",
+        "00:00:01, --> 00:00:02,",
         "00:00:01,0000 --> 00:00:02,0000",
         "00:00:01 --> 00:00:02",
         "00:01,000 --> 00:02,000",
@@ -134,6 +134,35 @@ fn timing_lines() {
         "1\n{long}\nText\n\n2\n00:00:03,000 --> 00:00:04,000\nB\n"
     ));
     assert_eq!(plain(&t), ["B"]);
+}
+
+#[test]
+fn one_to_three_digits_of_milliseconds_are_a_fraction_of_a_second() {
+    let one = |s: &str| {
+        srt(&format!("{s}\nText\n"))
+            .cues
+            .first()
+            .map(|c| (c.start, c.end))
+    };
+    assert_eq!(one("00:01:02,5 --> 00:01:04,05"), Some((62_500, 64_050)));
+    assert_eq!(one("00:01:02,50 --> 00:01:04.5"), Some((62_500, 64_500)));
+    assert_eq!(one("00:01:02,500 --> 00:01:04,005"), Some((62_500, 64_005)));
+    assert_eq!(one("00:00:01,9 --> 00:00:02,99"), Some((1900, 2990)));
+    assert_eq!(one("00:00:01,0000 --> 00:00:02,000"), None);
+    assert_eq!(one("00:00:01, --> 00:00:02,000"), None);
+}
+
+#[test]
+fn a_cr_cr_lf_is_one_line_end() {
+    let t = srt(&TWO.replace('\n', "\r\r\n"));
+    assert_eq!(plain(&t), ["Hello\nthere", "Bye"]);
+    assert_eq!(t.skipped, 0);
+}
+
+#[test]
+fn nul_in_cue_text_is_the_replacement_character() {
+    let t = srt("1\n00:00:01,000 --> 00:00:02,000\nab\0cd\n\0\n");
+    assert_eq!(plain(&t), ["ab\u{fffd}cd\n\u{fffd}"]);
 }
 
 #[test]
