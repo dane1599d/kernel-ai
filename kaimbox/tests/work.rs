@@ -70,7 +70,7 @@ const ENV: &str = "From a@b.example Fri Jul  8 12:08:34 2011";
 
 /// About 4 MiB of each shape, read in 64 KiB chunks with each message taken
 /// as it comes: allocations stay a few per message, and the memory held at
-/// once stays under three times the message cap, not the file's size, even
+/// once stays under five times the message cap, not the file's size, even
 /// when a lying `Content-Length` holds pieces back.
 #[test]
 fn reading_costs_in_proportion_to_messages_not_the_file() {
@@ -127,6 +127,8 @@ fn reading_costs_in_proportion_to_messages_not_the_file() {
         // A growing message doubles its buffer, so long ones cost a few more,
         // and the pieces a length joins are copied into the hold and out.
         assert!(allocs <= 16 * messages + file.len() / 4096, "{shape}");
-        assert!(peak < 3 * limits.max_message, "{shape}");
+        // The hold's bound (split/hold.rs): its buffer about twice the cap,
+        // and its records at most about 2.5 times it.
+        assert!(peak < 5 * limits.max_message, "{shape}");
     }
 }

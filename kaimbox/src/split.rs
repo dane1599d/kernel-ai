@@ -8,7 +8,9 @@
 //!    ([`envelope`]). In mboxrd, whose writers quote every `From ` line in a
 //!    body, an envelope line separates without a blank line before it too;
 //!    in the other formats it does not, so files joined without one read as
-//!    one message there. The blank line before a separator belongs to it.
+//!    one message there. Reading mboxrd so assumes its writer quoted every
+//!    body `From ` line, as the format asks; a file from a writer that did
+//!    not, read as mboxrd, splits at an unquoted envelope line in a body. The blank line before a separator belongs to it.
 //!    What lies between two separators is a piece.
 //! 3. **`Content-Length`** (mboxcl, mboxcl2; [`hold`]). A piece whose header
 //!    says its body is longer than the rule found is held, with the pieces
@@ -49,6 +51,9 @@ struct Piece {
     /// took it: the body (empty here) starts after it, and a length counts
     /// from there.
     header_blank: u64,
+    /// A last blank line the end of the file took, as read: a length may
+    /// count it, a body that ends in a blank line.
+    tail_blank: u64,
     /// Its header's `Content-Length`.
     length: Option<u64>,
     /// The last line was blank, of this many bytes as read.
@@ -65,6 +70,7 @@ impl Piece {
             data_raw: 0,
             sep_raw,
             header_blank: 0,
+            tail_blank: 0,
             length: None,
             last_blank: None,
         }
@@ -248,8 +254,14 @@ impl Reader {
             self.read_line(&line, line.len() as u64)?;
         }
         if let Some(mut piece) = self.piece.take() {
+            // The file's last blank line: a separator's, or a body's last
+            // line a length counts. (A later piece's first blank line looks
+            // like a header end; joined as body, it is the body's.)
             if let Some(blank) = piece.last_blank {
-                piece.drop_blank(blank);
+                if piece.drop_blank(blank) {
+                    piece.header_blank = blank;
+                }
+                piece.tail_blank = blank;
             }
             self.split(piece)?;
         }

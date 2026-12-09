@@ -127,3 +127,57 @@ fn finish_after_an_error_gives_the_error_and_no_cut_message() {
     assert_eq!(reader.finish(), Err(error));
     assert!(reader.take_message().is_none());
 }
+
+/// rc233 HIGH: an honest length over many tiny pieces, well under the cap,
+/// joins them: the hold judges what waits by its text, not its memory.
+#[test]
+fn an_honest_length_over_many_tiny_pieces_is_used() {
+    let limits = Limits {
+        max_message: 2 << 20,
+        ..Limits::default()
+    };
+    let pieces = limits.max_message / 30;
+    let body = "From  Jan 1 1:00 2011\n\n".repeat(pieces);
+    let file = format!(
+        "{ENV_A}\nContent-Length: {}\n\n{body}\n{ENV_B}\nX-Injected: no\n\nnext\n",
+        body.len()
+    );
+    let messages = read(file.as_bytes(), Format::Mboxcl2, limits).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0].by_length);
+}
+
+/// rc233 MEDIUM 1: after a large message, a waiting length still joins.
+#[test]
+fn a_large_message_leaves_room_for_the_next_length() {
+    let limits = Limits {
+        max_message: 1 << 20,
+        ..Limits::default()
+    };
+    let big = "x".repeat(900_000);
+    let body = format!("a\n\n{ENV_X}\nX-Injected: yes\n");
+    let file = format!(
+        "{ENV_A}\nContent-Length: {}\n\n{big}\n\n{ENV_B}\nContent-Length: {}\n\n{body}\n{ENV_A}\n\nlast\n",
+        big.len() + 1,
+        body.len()
+    );
+    let messages = read(file.as_bytes(), Format::Mboxcl2, limits).unwrap();
+    assert_eq!(messages.len(), 3, "{}", messages.len());
+    assert!(messages[1].by_length);
+}
+
+/// rc233 MEDIUM 2: a body that ends in a blank line, at the end of a file
+/// with no separator blank after it, keeps that line.
+#[test]
+fn a_last_body_ending_in_a_blank_line_keeps_it() {
+    let body = format!("a\n\n{ENV_X}\nb\n\n");
+    let file = format!("{ENV_A}\nContent-Length: {}\n\n{body}", body.len());
+    let messages = read(file.as_bytes(), Format::Mboxcl2, Limits::default()).unwrap();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].by_length);
+    assert!(
+        text(&messages[0].bytes).ends_with(&body),
+        "{:?}",
+        text(&messages[0].bytes)
+    );
+}

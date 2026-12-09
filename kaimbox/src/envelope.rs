@@ -67,15 +67,22 @@ fn time(token: &[u8]) -> bool {
         && s.is_none_or(|s| digits(s, 2..=2))
 }
 
-/// A zone: `+0000`, `-0500`, or a name of letters (`UTC`, `PST`).
+/// The zone names an envelope may carry.
+const ZONES: [&[u8]; 14] = [
+    b"ut", b"utc", b"gmt", b"z", b"est", b"edt", b"cst", b"cdt", b"mst", b"mdt", b"pst", b"pdt",
+    b"bst", b"cet",
+];
+
+/// A zone: `+0000`, `-0500`, or a known name (`UTC`, `PST`).
 fn zone(token: &[u8]) -> bool {
     match token.split_first() {
         Some((b'+' | b'-', rest)) => digits(rest, 4..=4),
-        _ => (1..=5).contains(&token.len()) && token.iter().all(u8::is_ascii_alphabetic),
+        _ => word_in(token, &ZONES),
     }
 }
 
-/// `[Www] Mmm d hh:mm[:ss] [zone] yyyy [zone]`.
+/// `[Www] Mmm d hh:mm[:ss] [zone] yyyy [zone]`: at most one zone before
+/// the year.
 fn asctime(t: &[&[u8]]) -> bool {
     let mut i = usize::from(t.first().is_some_and(|w| weekday(w)));
     for check in [month, day, time] {
@@ -84,9 +91,7 @@ fn asctime(t: &[&[u8]]) -> bool {
         }
         i += 1;
     }
-    while t.get(i).is_some_and(|w| zone(w) && !year(w)) {
-        i += 1;
-    }
+    i += usize::from(t.get(i).is_some_and(|w| zone(w)));
     if !t.get(i).is_some_and(|w| year(w)) {
         return false;
     }
@@ -137,6 +142,9 @@ mod tests {
             b"From a@b Fri Jul 8 12:8 2011",
             b"From a@b Fri Jul 8 12:08:34 2011\0",
             b"From a@b Fri Foo 8 12:08:34 2011",
+            b"From a@b Mon Jan 1 12:00 MEET ME 2024",
+            b"From a@b Mon Jan 1 12:00 UTC UTC 2024",
+            b"From a@b Mon Jan 1 12:00 ON 2024",
             b">From a@b Fri Jul 8 12:08 2011",
             b"from a@b Fri Jul 8 12:08 2011",
         ] {
