@@ -132,3 +132,102 @@ fn reading_costs_in_proportion_to_messages_not_the_file() {
         assert!(peak < 5 * limits.max_message, "{shape}");
     }
 }
+
+/// Reads `file` in 64 KiB chunks, taking each message as it comes: the
+/// messages, and the most bytes held at once.
+fn peak_of(file: &str, format: Format, limits: &Limits) -> (usize, usize) {
+    let mut messages = 0;
+    let (_, peak) = counted(|| {
+        let mut reader = Reader::new(format, limits.clone());
+        for chunk in file.as_bytes().chunks(64 << 10) {
+            let _ = reader.push(chunk);
+            while reader.take_message().is_some() {
+                messages += 1;
+            }
+        }
+        let _ = reader.finish();
+        while reader.take_message().is_some() {
+            messages += 1;
+        }
+    });
+    (messages, peak)
+}
+
+/// Tiny pieces held under a length (rc239 MEDIUM 1): what is held stays
+/// within the bound split/hold.rs states (under 4.5 times the cap: the
+/// held text, a joined copy, and a record per piece), at a round cap and an
+/// unlucky one.
+#[test]
+fn tiny_held_pieces_stay_within_the_stated_bound() {
+    const TINY: &str = "From  Jan 1 1:00 2011\n\n";
+    for cap in [2 << 20, 3_015_000] {
+        let limits = Limits {
+            max_message: cap,
+            ..Limits::default()
+        };
+        let honest = TINY.repeat(cap / 30);
+        let shapes = [
+            (
+                "honest length over tiny pieces",
+                format!(
+                    "{ENV}\nContent-Length: {}\n\n{honest}\n{ENV}\n\nx\n",
+                    honest.len()
+                ),
+            ),
+            (
+                "lying length over tiny pieces",
+                format!("{ENV}\nContent-Length: 999999999\n\nx\n\n") + &TINY.repeat(182_361),
+            ),
+        ];
+        for (shape, file) in shapes {
+            let (messages, peak) = peak_of(&file, Format::Mboxcl, &limits);
+            eprintln!(
+                "{shape} at {cap}: {messages} messages, {peak} bytes held at most ({:.2}x)",
+                peak as f64 / cap as f64
+            );
+            assert!(peak * 2 < 9 * cap, "{shape} at {cap}: {peak}");
+        }
+    }
+}
+
+/// After a large held message, the hold gives its room back (rc233
+/// MEDIUM 1): small held pages after it hold little.
+#[test]
+fn a_large_held_message_gives_its_room_back() {
+    let limits = Limits {
+        max_message: 2 << 20,
+        ..Limits::default()
+    };
+    let big_body = format!(
+        "{}\n{ENV}\nmore\n",
+        format!("{}\n", "x".repeat(999)).repeat(1500)
+    );
+    let big = format!("{ENV}\nContent-Length: {}\n\n{big_body}\n", big_body.len());
+    let small_body = format!("a\n\n{ENV}\nb\n");
+    let small = format!(
+        "{ENV}\nContent-Length: {}\n\n{small_body}\n",
+        small_body.len()
+    )
+    .repeat(20_000);
+    // What the reader holds, from before it was made.
+    let base = LIVE.with(Cell::get);
+    let mut reader = Reader::new(Format::Mboxcl2, limits);
+    // The large message settles once the next one starts.
+    reader.push(big.as_bytes()).unwrap();
+    reader.push(small_body_first(&small).as_bytes()).unwrap();
+    while reader.take_message().is_some() {}
+    let mut most = 0;
+    for chunk in small.as_bytes().chunks(64 << 10) {
+        reader.push(chunk).unwrap();
+        while reader.take_message().is_some() {}
+        most = most.max(LIVE.with(Cell::get) - base);
+    }
+    eprintln!("after a large message: {most} bytes held at most");
+    assert!(most < 1 << 20, "{most}");
+}
+
+/// The first message of `messages`, which ends the one before it.
+fn small_body_first(messages: &str) -> String {
+    let second = messages[1..].find(ENV).map_or(messages.len(), |at| at + 1);
+    messages[..second].to_string()
+}

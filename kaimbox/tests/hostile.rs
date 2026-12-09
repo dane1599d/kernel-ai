@@ -72,15 +72,21 @@ fn a_content_length_that_disagrees_changes_nothing() {
             assert!(texts(&messages)[0].ends_with("\n\nHello there\n"));
         }
     }
-    // A length that would join pieces past the message cap does not.
+    // A length that would join pieces past the message cap: in mboxcl, whose
+    // writers quote body `From ` lines, the From rule's split stands; in
+    // mboxcl2, whose bodies are not quoted, the message is too large.
     let body = format!("a\n\n{ENV_B}\n{}\n", "b".repeat(100));
     let file = format!("{ENV_A}\nContent-Length: {}\n\n{body}", body.len());
     let small = Limits {
         max_message: 120,
         ..Limits::default()
     };
-    let messages = read(file.as_bytes(), Format::Mboxcl2, small).unwrap();
+    let messages = read(file.as_bytes(), Format::Mboxcl, small.clone()).unwrap();
     assert_eq!(messages.len(), 2);
+    assert_eq!(
+        read(file.as_bytes(), Format::Mboxcl2, small),
+        Err(Error::MessageTooLarge { message: 1 })
+    );
 }
 
 /// A length its pieces pass is let go at once: the message comes before

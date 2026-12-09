@@ -10,16 +10,21 @@
 //!    in the other formats it does not, so files joined without one read as
 //!    one message there. Reading mboxrd so assumes its writer quoted every
 //!    body `From ` line, as the format asks; a file from a writer that did
-//!    not, read as mboxrd, splits at an unquoted envelope line in a body. The blank line before a separator belongs to it.
-//!    What lies between two separators is a piece.
+//!    not, read as mboxrd, splits at an unquoted envelope line in a body.
+//!    The blank line before a separator belongs to it. What lies between
+//!    two separators is a piece.
 //! 3. **`Content-Length`** (mboxcl, mboxcl2; [`hold`]). A piece whose header
 //!    says its body is longer than the rule found is held, with the pieces
 //!    after it, until the length is reached. If it lands exactly at the end
-//!    of a piece (so at a separator or the end of the file), those pieces are
-//!    one message. If it falls inside a piece, or the joined text would pass
-//!    [`Limits::max_message`], or the file ends first, the length disagrees:
-//!    the first piece is a message as the rule split it, and each piece
-//!    after it is checked against its own length in turn.
+//!    of a piece (so at a separator, or at the end of the file, with the
+//!    file's last blank line or without it), those pieces are one message.
+//!    If it falls inside a piece, or the file ends first, the length
+//!    disagrees: the first piece is a message as the rule split it, and each
+//!    piece after it is checked against its own length in turn. If the
+//!    joined text would pass [`Limits::max_message`]: in mboxcl2, whose
+//!    bodies are not quoted, the message is too large (an error, never a
+//!    split that would read a body's envelope lines as messages); in mboxcl,
+//!    whose writers quote body `From ` lines, the rule's split stands.
 //! 4. **Unquoting.** Body lines are unquoted for the format.
 //!
 //! Lengths are counted in bytes as read, with CRLF line ends as two bytes, as
@@ -159,20 +164,32 @@ pub struct Reader {
     count: usize,
     /// A read ends at its first error, which every later call returns.
     failed: Option<Error>,
+    /// The file has ended: the hold settles everything.
+    ended: bool,
 }
 
+/// The most messages made ready at once; the rest wait in the hold.
+const READY: usize = 64;
+
 impl Reader {
+    /// A reader of `format` within `limits`; a message cap past 4 GiB is
+    /// read as 4 GiB, what the hold's records count.
     pub fn new(format: Format, limits: Limits) -> Self {
+        let limits = Limits {
+            max_message: limits.max_message.min(u32::MAX as usize),
+            ..limits
+        };
         Reader {
             format,
-            limits,
             line: Vec::new(),
             lines: 0,
             piece: None,
-            hold: Hold::default(),
+            hold: Hold::new(limits.max_message, format == Format::Mboxcl2),
+            limits,
             ready: VecDeque::new(),
             count: 0,
             failed: None,
+            ended: false,
         }
     }
 
@@ -193,6 +210,12 @@ impl Reader {
 
     /// The next message read, if any.
     pub fn take_message(&mut self) -> Option<Message> {
+        if self.ready.is_empty() && self.failed.is_none() {
+            // Settled pieces wait in the hold, compact, until taken.
+            if let Err(error) = self.resolve(self.ended) {
+                self.failed = Some(error);
+            }
+        }
         self.ready.pop_front()
     }
 
@@ -265,6 +288,7 @@ impl Reader {
             }
             self.split(piece)?;
         }
+        self.ended = true;
         self.resolve(true)
     }
 
@@ -301,7 +325,12 @@ impl Reader {
             let done = core::mem::replace(piece, Piece::new(line, sep_raw));
             return self.split(done);
         }
-        if piece.data.len() + line.len() + 1 > self.limits.max_message {
+        // A blank line may be the next separator's, dropped then: it may
+        // take a message one byte past the cap until that is known.
+        let room = self.limits.max_message + usize::from(line.is_empty());
+        if piece.data.len() + line.len() + 1 > room
+            || (piece.last_blank.is_some() && piece.data.len() > self.limits.max_message)
+        {
             return Err(Error::MessageTooLarge {
                 message: self.count + self.hold.len() + 1,
             });
@@ -342,11 +371,18 @@ impl Reader {
         self.resolve(false)
     }
 
-    /// Emits what the held pieces settle: at the end of the file, all.
+    /// Emits what the held pieces settle, a few at a time: the rest wait in
+    /// the hold until taken, so a length let go floods nothing.
     fn resolve(&mut self, at_end: bool) -> Result<(), Error> {
-        while let Some((envelope, bytes, body_start, joined)) =
-            self.hold.next(at_end, self.limits.max_message)
-        {
+        while self.ready.len() < READY {
+            let Some(settled) = self.hold.next(at_end) else {
+                break;
+            };
+            let Ok((envelope, bytes, body_start, joined)) = settled else {
+                return Err(Error::MessageTooLarge {
+                    message: self.count + 1,
+                });
+            };
             self.emit(envelope, bytes, body_start, joined)?;
         }
         Ok(())

@@ -19,12 +19,17 @@
 //!
 //! What is held is judged only by its text: a waiting length is let go only
 //! once the joined text passes the message cap. The memory that takes is
-//! bounded by the text: the buffer holds at most the joined text and as
-//! much again freed or spare (it gives back its front once half is free, and
-//! all of it, past 64 KiB, once nothing is held), so about twice the cap; and each piece
-//! holds a [`Slot`] of [`size_of::<Slot>()`](Slot) bytes, and is at least
-//! 23 bytes of text (an envelope line and a line end), so the records take
-//! at most about 2.5 times the cap.
+//! bounded by the cap: the buffer holds the held text, and grows by
+//! doubling but never past the cap and the piece being added; a joined
+//! message is built once, at its exact size, so at most one cap more; and
+//! each piece holds a [`Slot`] of [`size_of::<Slot>()`](Slot) bytes while
+//! being at least 23 bytes of text, so the records, which double but never
+//! past `cap / 23 + 1` and shrink as they drain, take at most about 2.5
+//! times the cap. In all, under five times the cap. Settled messages are
+//! handed out a few at a time (the reader keeps at most 64 ready), so a
+//! length let go over many pieces floods nothing. The buffer gives its room
+//! back as its front frees, and all of it, past 64 KiB, once nothing is
+//! held.
 
 use super::Piece;
 use alloc::collections::VecDeque;
@@ -72,8 +77,14 @@ impl Slot {
 /// and whether a length joined it.
 pub(super) type Settled = (Vec<u8>, Vec<u8>, Option<usize>, bool);
 
-#[derive(Default)]
 pub(super) struct Hold {
+    /// The message cap, and the most records the hold ever needs: a piece is
+    /// at least 23 bytes of text, so no more than `cap / 23 + 1` fit.
+    max_text: usize,
+    max_slots: usize,
+    /// A length whose joined text passes the cap is an error, not a split
+    /// (mboxcl2, whose bodies are not quoted).
+    refuse_over: bool,
     buf: Vec<u8>,
     /// Bytes taken off the buffer's front.
     drained: u64,
@@ -88,7 +99,23 @@ fn narrow(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(NONE32 - 1)
 }
 
+/// Why the hold refused a file: a length that joins past the cap.
+pub(super) struct TooLarge;
+
 impl Hold {
+    pub(super) fn new(max_text: usize, refuse_over: bool) -> Self {
+        Hold {
+            max_text,
+            max_slots: max_text / 23 + 1,
+            refuse_over,
+            buf: Vec::new(),
+            drained: 0,
+            slots: VecDeque::new(),
+            raw: 0,
+            steps: 0,
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         self.slots.len()
     }
@@ -100,9 +127,25 @@ impl Hold {
     pub(super) fn push(&mut self, piece: Piece) {
         self.steps += 1;
         let envelope = self.at();
+        // The buffer doubles as it grows, but never past the cap and the
+        // piece being added: what it holds is judged against the cap.
+        let need = piece.envelope.len() + piece.data.len();
+        if self.buf.len() + need > self.buf.capacity() {
+            let cap = self.buf.capacity();
+            let want = (cap * 2)
+                .min(self.max_text + need)
+                .max(self.buf.len() + need);
+            self.buf.reserve_exact(want - self.buf.len());
+        }
         self.buf.extend_from_slice(&piece.envelope);
         self.buf.extend_from_slice(&piece.data);
         self.raw += piece.sep_raw + piece.data_raw;
+        // Records double as they grow, but never past what the cap can hold.
+        if self.slots.len() == self.slots.capacity() {
+            let len = self.slots.len();
+            let want = (len * 2).max(16).min(self.max_slots).max(len + 1);
+            self.slots.reserve_exact(want - len);
+        }
         self.slots.push_back(Slot {
             envelope,
             envelope_len: narrow(piece.envelope.len()),
@@ -128,14 +171,16 @@ impl Hold {
 
     /// The next message the held pieces settle, if one is settled: at the
     /// end of the file, every one is.
-    pub(super) fn next(&mut self, at_end: bool, max_text: usize) -> Option<Settled> {
+    pub(super) fn next(&mut self, at_end: bool) -> Option<Result<Settled, TooLarge>> {
+        let max_text = self.max_text;
+        let refuse = self.refuse_over;
         let first = self.slots.front()?;
         let target = (first.length != NONE64)
             .then_some(first.length)
             .filter(|&length| first.body_start != NONE32 && u64::from(first.body_raw) < length)
             .and_then(|length| first.raw_body.checked_add(length));
         let Some(target) = target else {
-            return Some(self.take(1, false));
+            return Some(Ok(self.take(1, false)));
         };
         let last = self.slots.len() - 1;
         let end = &self.slots[last];
@@ -144,16 +189,23 @@ impl Hold {
             if at_end && end.raw_end + u64::from(end.tail) == target {
                 let joined = self.joined(last) + 1;
                 return Some(match joined <= max_text {
-                    true => self.take(last + 1, true),
-                    false => self.take(1, false),
+                    true => Ok(self.take(last + 1, true)),
+                    false if refuse => Err(TooLarge),
+                    false => Ok(self.take(1, false)),
                 });
             }
+            let over = self.joined(last) > max_text;
             // It reaches past what is read: wait, unless the file ended or
             // the joined text is past the cap.
-            if !at_end && self.joined(last) <= max_text {
+            if !at_end && !over {
                 return None;
             }
-            return Some(self.take(1, false));
+            // In mboxcl2 a body past the cap is a message too large, not
+            // pieces to split it into.
+            if over && refuse {
+                return Some(Err(TooLarge));
+            }
+            return Some(Ok(self.take(1, false)));
         }
         let mut compared = 0;
         let found = self.slots.binary_search_by(|s| {
@@ -162,9 +214,10 @@ impl Hold {
         });
         self.steps += compared;
         Some(match found {
-            Ok(at) if self.joined(at) <= max_text => self.take(at + 1, false),
+            Ok(at) if self.joined(at) <= max_text => Ok(self.take(at + 1, false)),
+            Ok(_) if refuse => Err(TooLarge),
             // Too long, or the length falls inside a piece.
-            _ => self.take(1, false),
+            _ => Ok(self.take(1, false)),
         })
     }
 
@@ -172,9 +225,11 @@ impl Hold {
     /// file's last blank line put back when `tail`.
     fn take(&mut self, count: usize, tail: bool) -> Settled {
         self.steps += count as u64;
+        let size = self.joined(count - 1) + usize::from(tail);
         let first = &self.slots[0];
         let envelope = self.bytes(first.envelope, first.data()).to_vec();
-        let mut bytes = self.bytes(first.data(), first.end()).to_vec();
+        let mut bytes = Vec::with_capacity(size);
+        bytes.extend_from_slice(self.bytes(first.data(), first.end()));
         let body_start = first.body_start();
         for slot in self.slots.range(1..count) {
             bytes.extend_from_slice(b"\nFrom ");
@@ -186,6 +241,10 @@ impl Hold {
             bytes.push(b'\n');
         }
         self.slots.drain(..count);
+        // Records go back as they drain.
+        if self.slots.capacity() > 64 && self.slots.len() < self.slots.capacity() / 4 {
+            self.slots.shrink_to(self.slots.len() * 2);
+        }
         match self.slots.front() {
             // Nothing held: a large buffer goes back whole, a small one is
             // kept for the next.

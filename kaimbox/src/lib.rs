@@ -28,15 +28,20 @@
 //! - A `Content-Length` is used (mboxcl and mboxcl2 only) only when it agrees
 //!   with the next `From ` line: when the pieces the rule above split a body
 //!   into join back to exactly that length, ending at a separator or at the
-//!   end of the file, within the message cap. A length that points past the
-//!   file or into the middle of a message changes nothing for its message,
-//!   and each later message is judged by its own length. An envelope line
-//!   right at the top of a body is held to the length too.
+//!   end of the file (the file's last blank line counted, or not). A length
+//!   that points past the file or into the middle of a message changes
+//!   nothing for its message, and each later message is judged by its own
+//!   length. An envelope line right at the top of a body is held to the
+//!   length too. A length whose joined text passes the message cap is, in
+//!   mboxcl2, a message too large; in mboxcl the split stands.
 //! - CRLF and LF line ends may be mixed; each CRLF is read as LF.
-//! - A line, a message, the count of messages and the memory pieces held for
-//!   a length are capped ([`Limits`]); a file past a cap ends in a named
-//!   [`Error`], never a panic, and a line past its cap is refused before it
-//!   is held whole. The work is linear in the file ([`Reader::steps`]).
+//! - A line, a message and the count of messages are capped ([`Limits`]); a
+//!   file past a cap ends in a named [`Error`], never a panic, and a line
+//!   past its cap is refused before it is held whole. Pieces held for a
+//!   length are judged by their text against the message cap, and the
+//!   memory that takes stays under five times the cap (`split/hold.rs`). A
+//!   message cap past 4 GiB is read as 4 GiB. The work is linear in the
+//!   file ([`Reader::steps`]).
 
 #![no_std]
 #![forbid(unsafe_code)]

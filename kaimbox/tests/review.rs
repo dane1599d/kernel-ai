@@ -181,3 +181,65 @@ fn a_last_body_ending_in_a_blank_line_keeps_it() {
         text(&messages[0].bytes)
     );
 }
+
+/// rc239 MEDIUM 3: in mboxcl2 an honest length just past the cap, over
+/// inner envelopes, is a message too large, never a split that injects.
+#[test]
+fn an_honest_length_past_the_cap_is_too_large_in_mboxcl2() {
+    let limits = Limits {
+        max_message: 2 << 20,
+        ..Limits::default()
+    };
+    // 23 bytes a piece: 91,180 fit under 2 MiB; these pass it.
+    for pieces in [91_200, 100_000] {
+        let body = "From  Jan 1 1:00 2011\n\n".repeat(pieces) + "X-Injected: yes\n";
+        let file = format!(
+            "{ENV_A}\nContent-Length: {}\n\n{body}\n{ENV_B}\n\nnext\n",
+            body.len()
+        );
+        let read = read(file.as_bytes(), Format::Mboxcl2, limits.clone()).map(|m| m.len());
+        assert_eq!(read, Err(Error::MessageTooLarge { message: 1 }), "{pieces}");
+    }
+}
+
+/// rc239 MEDIUM 2: zones of any region, before or after the year and in
+/// RFC 2822 order, read; a file of CET then CEST envelopes is 3 messages.
+#[test]
+fn every_regions_zones_read() {
+    let file = "From a@b Mon Jan  1 00:00:00 CET 2024\nContent-Length: 2\n\nx\n\n\
+        From a@b Mon Jul  1 00:00:00 CEST 2024\nContent-Length: 2\n\ny\n\n\
+        From a@b Mon Jul  1 00:00:00 CEST 2024\nContent-Length: 2\n\nz\n";
+    for format in [
+        Format::Mboxo,
+        Format::Mboxrd,
+        Format::Mboxcl,
+        Format::Mboxcl2,
+    ] {
+        assert_eq!(
+            read(file.as_bytes(), format, Limits::default()).map(|m| m.len()),
+            Ok(3),
+            "{format:?}"
+        );
+    }
+}
+
+/// rc239 LOW 4: a message of exactly the cap before a separator reads.
+#[test]
+fn a_message_of_exactly_the_cap_reads() {
+    let head = format!("{ENV_A}\n");
+    let data = format!("{}\n", "x".repeat(199));
+    let file = format!("{head}{data}\n{ENV_B}\n\nnext\n");
+    let limits = Limits {
+        max_message: 200,
+        ..Limits::default()
+    };
+    assert_eq!(
+        read(file.as_bytes(), Format::Mboxo, limits.clone()).map(|m| m.len()),
+        Ok(2)
+    );
+    let over = format!("{head}{}\n\n{ENV_B}\n\nnext\n", "x".repeat(200));
+    assert_eq!(
+        read(over.as_bytes(), Format::Mboxo, limits),
+        Err(Error::MessageTooLarge { message: 1 })
+    );
+}

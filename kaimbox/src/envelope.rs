@@ -18,13 +18,24 @@ pub fn envelope(line: &[u8]) -> bool {
     if rest.contains(&0) {
         return false;
     }
-    let tokens: alloc::vec::Vec<&[u8]> = rest
+    // The longest envelope is a sender and 8 date tokens: more is no
+    // envelope, and is not read further.
+    let mut tokens: [&[u8]; 10] = [&[]; 10];
+    let mut count = 0;
+    for token in rest
         .split(|b| matches!(b, b' ' | b'\t'))
         .filter(|t| !t.is_empty())
-        .collect();
+    {
+        if count == tokens.len() {
+            return false;
+        }
+        tokens[count] = token;
+        count += 1;
+    }
+    let tokens = &tokens[..count];
     // `From  Mon …`: an empty sender, so the date starts at once.
     let date = match rest.first() {
-        Some(b' ' | b'\t') => &tokens[..],
+        Some(b' ' | b'\t') => tokens,
         _ => tokens.get(1..).unwrap_or(&[]),
     };
     asctime(date) || rfc2822(date)
@@ -67,17 +78,21 @@ fn time(token: &[u8]) -> bool {
         && s.is_none_or(|s| digits(s, 2..=2))
 }
 
-/// The zone names an envelope may carry.
-const ZONES: [&[u8]; 14] = [
-    b"ut", b"utc", b"gmt", b"z", b"est", b"edt", b"cst", b"cdt", b"mst", b"mdt", b"pst", b"pdt",
-    b"bst", b"cet",
-];
-
-/// A zone: `+0000`, `-0500`, or a known name (`UTC`, `PST`).
+/// A zone: `+0000`, `-0500`, or a name of 1 to 5 letters (`Z`, `UTC`,
+/// `CEST`, `AEST`).
 fn zone(token: &[u8]) -> bool {
     match token.split_first() {
         Some((b'+' | b'-', rest)) => digits(rest, 4..=4),
-        _ => word_in(token, &ZONES),
+        _ => (1..=5).contains(&token.len()) && token.iter().all(u8::is_ascii_alphabetic),
+    }
+}
+
+/// A zone before the year, where a word of prose could stand: a numeric
+/// offset, or a name of 3 to 5 letters.
+fn zone_before_year(token: &[u8]) -> bool {
+    match token.split_first() {
+        Some((b'+' | b'-', rest)) => digits(rest, 4..=4),
+        _ => (3..=5).contains(&token.len()) && token.iter().all(u8::is_ascii_alphabetic),
     }
 }
 
@@ -91,7 +106,7 @@ fn asctime(t: &[&[u8]]) -> bool {
         }
         i += 1;
     }
-    i += usize::from(t.get(i).is_some_and(|w| zone(w)));
+    i += usize::from(t.get(i).is_some_and(|w| zone_before_year(w)));
     if !t.get(i).is_some_and(|w| year(w)) {
         return false;
     }
@@ -126,6 +141,18 @@ mod tests {
             b"From  Mon Jan  1 00:00:00 2024",
             b"From 123@xxx Mon Jan 01 00:00:00 +0000 2024",
             b"From a@b Mon Jan 01 00:00:00 2024 UTC",
+            b"From a@b Mon Jan 01 00:00:00 CEST 2024",
+            b"From a@b Mon Jan 01 00:00:00 2024 CEST",
+            b"From a@b Mon, 1 Jan 2024 00:00:00 CEST",
+            b"From a@b Mon Jan 01 00:00:00 JST 2024",
+            b"From a@b Mon Jan 01 00:00:00 2024 JST",
+            b"From a@b Mon, 1 Jan 2024 00:00:00 JST",
+            b"From a@b Mon Jan 01 00:00:00 AEST 2024",
+            b"From a@b Mon Jan 01 00:00:00 2024 AEST",
+            b"From a@b Mon, 1 Jan 2024 00:00:00 AEST",
+            b"From a@b Mon Jan 01 00:00:00 MSK 2024",
+            b"From a@b Mon Jan 01 00:00:00 2024 MSK",
+            b"From a@b Mon, 1 Jan 2024 00:00:00 MSK",
             b"From a@b Sat, 3 Feb 2024 09:15:00 +0000",
             b"From a@b 3 Feb 2024 09:15",
         ] {
@@ -144,7 +171,8 @@ mod tests {
             b"From a@b Fri Foo 8 12:08:34 2011",
             b"From a@b Mon Jan 1 12:00 MEET ME 2024",
             b"From a@b Mon Jan 1 12:00 UTC UTC 2024",
-            b"From a@b Mon Jan 1 12:00 ON 2024",
+            b"From a@b Mon Jan 1 12:00 on 2024",
+            b"From a b c d e f g h i j k l",
             b">From a@b Fri Jul 8 12:08 2011",
             b"from a@b Fri Jul 8 12:08 2011",
         ] {
