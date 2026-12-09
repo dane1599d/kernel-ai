@@ -6,6 +6,7 @@
 use crate::request::check_etag;
 use crate::url::{Base, Fault};
 use crate::{Error, Limits};
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use kaidoc::xml::{Event, Ns, Reader};
@@ -52,12 +53,21 @@ pub struct Propstat {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Response {
-    /// The resource, as a path on the base's origin.
+    /// The resource, as a path on the base's origin, in the normal form
+    /// [`Base::resolve`] writes: the one to compare. Requests go to
+    /// [`Response::spelled`].
     pub href: String,
     /// The status of the whole resource, as a sync-collection says `404` for a
     /// member that is gone.
     pub status: Option<u16>,
     pub propstats: Vec<Propstat>,
+    /// The same path as the server spelled it ([`Base::spelled`]), when that
+    /// is not `href`.
+    #[allow(
+        clippy::box_collection,
+        reason = "one word when absent, as it is in most of a reply's many responses"
+    )]
+    spelling: Option<Box<String>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -68,6 +78,18 @@ pub struct Multistatus {
 }
 
 impl Response {
+    /// The path a request for this resource goes to (a PUT, a DELETE, an
+    /// href in a multiget): the server's own spelling of `href`, so a server
+    /// that keys by the bytes it wrote gets them back.
+    pub fn spelled(&self) -> &str {
+        self.spelling().unwrap_or(&self.href)
+    }
+
+    /// [`Response::spelled`], when it is not `href`.
+    pub(crate) fn spelling(&self) -> Option<&str> {
+        self.spelling.as_deref().map(String::as_str)
+    }
+
     /// The properties the server found (`2xx` propstats), in order.
     pub fn found(&self) -> impl Iterator<Item = &Props> {
         self.propstats
@@ -228,7 +250,8 @@ struct Resp {
     /// `propstat`s read, whether or not they had a property we keep (one
     /// with none is not stored, but it still counts against the cap).
     seen: usize,
-    href: Option<String>,
+    /// The normal form and the server's spelling ([`Base::resolve_both`]).
+    href: Option<(String, Option<String>)>,
     status: Option<u16>,
     propstats: Vec<Propstat>,
 }
@@ -387,7 +410,7 @@ pub fn parse(status: u16, body: &[u8], base: &Base, limits: &Limits) -> Result<M
                         let r = resp.as_mut();
                         match t {
                             Target::Href => {
-                                let h = base.resolve(text, limits.max_href)?;
+                                let h = base.resolve_both(text, limits.max_href)?;
                                 match r.ok_or(Error::Malformed("href"))? {
                                     Resp {
                                         href: slot @ None, ..
@@ -482,7 +505,8 @@ pub fn parse(status: u16, body: &[u8], base: &Base, limits: &Limits) -> Result<M
                     }
                 } else if let [_, (Ns::Dav, "response")] = path.as_slice() {
                     let r = resp.take().ok_or(Error::Malformed("response"))?;
-                    let href = r.href.ok_or(Error::Malformed("a response with no href"))?;
+                    let (href, spelling) =
+                        r.href.ok_or(Error::Malformed("a response with no href"))?;
                     if r.status.is_none() && r.seen == 0 {
                         return Err(Error::Malformed(
                             "a response with no status and no propstat",
@@ -492,6 +516,7 @@ pub fn parse(status: u16, body: &[u8], base: &Base, limits: &Limits) -> Result<M
                         href,
                         status: r.status,
                         propstats: r.propstats,
+                        spelling: spelling.map(Box::new),
                     });
                 }
                 path.pop();

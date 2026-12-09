@@ -56,6 +56,7 @@ fn sync(st: &mut SyncState, local: &[Local<'_>], body: &str) -> Vec<Step> {
 fn clean<'a>(href: &'a str, etag: &'a str) -> Local<'a> {
     Local {
         href,
+        spelled: None,
         etag: Some(etag),
         dirty: false,
         deleted: false,
@@ -222,6 +223,37 @@ fn a_member_since_gone_leaves_the_listing_and_its_count() {
     // The listing holds w and v: one more is over the cap.
     assert_eq!(
         go(&mut st, &page(&member("/dav/c/u.ics", "1"), "T5", true)),
+        Err(Error::TooMany {
+            what: "synced items",
+            max: 2
+        })
+    );
+}
+
+/// A `404` for a member no page listed frees no room: only what the listing
+/// holds can leave it.
+#[test]
+fn a_404_for_a_member_never_listed_frees_no_room() {
+    let small = Limits {
+        max_items: 2,
+        ..lim()
+    };
+    let mut st = state();
+    let two = format!(
+        "{}{}",
+        member("/dav/c/x.ics", "1"),
+        member("/dav/c/y.ics", "1")
+    );
+    let mut p = st
+        .plan(&[], &ms(&page(&two, "T1", true)).unwrap(), &small)
+        .unwrap();
+    finish(&mut p);
+    assert!(st.advance(&p));
+    // Page 2: a 404 for z, which no page listed, and a new member u. The
+    // listing would hold x, y and u.
+    let next = format!("{}{}", gone("/dav/c/z.ics"), member("/dav/c/u.ics", "1"));
+    assert_eq!(
+        st.plan(&[], &ms(&page(&next, "T2", true)).unwrap(), &small),
         Err(Error::TooMany {
             what: "synced items",
             max: 2

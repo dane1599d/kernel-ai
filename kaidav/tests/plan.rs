@@ -67,6 +67,7 @@ fn delete_local(href: &str) -> Step {
 fn clean<'a>(href: &'a str, etag: &'a str) -> Local<'a> {
     Local {
         href,
+        spelled: None,
         etag: Some(etag),
         dirty: false,
         deleted: false,
@@ -76,6 +77,7 @@ fn clean<'a>(href: &'a str, etag: &'a str) -> Local<'a> {
 fn dirty<'a>(href: &'a str, etag: Option<&'a str>) -> Local<'a> {
     Local {
         href,
+        spelled: None,
         etag,
         dirty: true,
         deleted: false,
@@ -85,6 +87,7 @@ fn dirty<'a>(href: &'a str, etag: Option<&'a str>) -> Local<'a> {
 fn deleted<'a>(href: &'a str, etag: Option<&'a str>) -> Local<'a> {
     Local {
         href,
+        spelled: None,
         etag,
         dirty: false,
         deleted: true,
@@ -546,6 +549,7 @@ fn a_page_cut_short_keeps_its_token_and_the_next_goes_from_it() {
 fn a_member_never_uploaded_is_a_change_whatever_dirty_says() {
     let made = Local {
         href: "/dav/c/m.ics",
+        spelled: None,
         etag: None,
         dirty: false,
         deleted: false,

@@ -25,7 +25,9 @@
 //!
 //! The server is the adversary. Every `href` is resolved against the request
 //! URL ([`Base::resolve`]) and one that leaves the origin, changes the scheme,
-//! climbs past the root or is not a URI is [`Error::Href`]. The XML is read by
+//! climbs past the root or is not a URI is [`Error::Href`]. Each is kept in
+//! its normal form, to compare, and as the server spelled it, to send back
+//! ([`Response::spelled`]). The XML is read by
 //! `kaidoc::xml`, which refuses a DOCTYPE (so any entity), caps nesting and
 //! checks that tags match; on top of that [`Limits`] caps the body, the
 //! responses, the properties in one, the hrefs in one set, the text of a
