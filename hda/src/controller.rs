@@ -56,6 +56,12 @@ const CODEC_WAKE_NS: u64 = 100_000_000;
 /// hundred, and a hostile one's would otherwise run to millions.
 pub const VERB_BUDGET: u32 = 4096;
 
+const BRING_UP_OVER: &str = "over 4096 commands in one bring-up";
+
+/// Unsolicited responses held for [`Controller::next_unsolicited`]; later
+/// ones are counted in [`Controller::unsolicited_dropped`] and lost.
+pub const UNSOLICITED_HELD: usize = 16;
+
 /// The stream tag the output stream and its DAC share (1 to 15).
 pub const STREAM_TAG: u8 = 1;
 /// The tone's buffer: two pages, one BDL entry each, played round and round.
@@ -115,8 +121,16 @@ pub struct Controller<H: Host, R: Regs> {
     interrupts: bool,
     /// The rings' bases are written and their DMA may run.
     rings_on: bool,
-    /// Commands sent since the bring-up began, against [`VERB_BUDGET`].
+    /// Commands sent since the bring-up or the round began, against
+    /// [`VERB_BUDGET`].
     verbs: u32,
+    /// The error when [`VERB_BUDGET`] runs out: which work it was.
+    over_budget: &'static str,
+    /// Unsolicited responses read from the RIRB and not yet taken, oldest
+    /// first, from any codec.
+    unsolicited: [Response; UNSOLICITED_HELD],
+    held: usize,
+    dropped: u32,
 }
 
 impl<H: Host, R: Regs> Controller<H, R> {
@@ -135,6 +149,10 @@ impl<H: Host, R: Regs> Controller<H, R> {
             interrupts: false,
             rings_on: false,
             verbs: 0,
+            over_budget: BRING_UP_OVER,
+            unsolicited: [Response::from_entry(0, 0); UNSOLICITED_HELD],
+            held: 0,
+            dropped: 0,
         }
     }
 
@@ -162,7 +180,7 @@ impl<H: Host, R: Regs> Controller<H, R> {
     /// silent: no stream runs yet. Its commands count against
     /// [`VERB_BUDGET`]; on any error the rings are torn down.
     pub fn open(&mut self) -> Result<Opened, Error> {
-        self.verbs = 0;
+        self.renew_budget(BRING_UP_OVER);
         let opened = self.bring_up();
         if opened.is_err() {
             let _ = self.teardown();
@@ -395,6 +413,7 @@ impl<H: Host, R: Regs> Controller<H, R> {
         self.rirb_entries = rirb_entries;
         self.corb_wp = 0;
         self.rirb_rp = 0;
+        self.held = 0;
         self.rings = Some(rings);
         self.regs.write8(RIRBCTL, RING_RUN | RIRBCTL_RINTCTL);
         self.regs.write8(CORBCTL, RING_RUN);
@@ -418,7 +437,7 @@ impl<H: Host, R: Regs> Controller<H, R> {
         let rings = self.rings_ptr()?;
         self.verbs += 1;
         if self.verbs > VERB_BUDGET {
-            return Err(Error::Codec("over 4096 commands in one bring-up"));
+            return Err(Error::Codec(self.over_budget));
         }
         let entry = verb::command(self.codec, nid, verb);
         self.corb_wp = (self.corb_wp + 1) % self.corb_entries;
@@ -438,20 +457,7 @@ impl<H: Host, R: Regs> Controller<H, R> {
         loop {
             let wp = self.regs.read16(RIRBWP) & 0xFF;
             while self.rirb_rp != wp % self.rirb_entries {
-                self.rirb_rp = (self.rirb_rp + 1) % self.rirb_entries;
-                let at = RIRB_AT + 8 * usize::from(self.rirb_rp);
-                // SAFETY: the RIRB lies in the rings' page (256 entries of 8
-                // bytes from 1024), and the controller wrote this entry before
-                // moving RIRBWP past it.
-                let (low, high) = unsafe {
-                    let p = rings.as_ptr().add(at).cast::<u32>();
-                    (
-                        u32::from_le(p.read_volatile()),
-                        u32::from_le(p.add(1).read_volatile()),
-                    )
-                };
-                self.regs.write8(RIRBSTS, RIRBSTS_RINTFL | RIRBSTS_OIS);
-                let response = Response::from_entry(low, high);
+                let response = self.next_entry(rings);
                 if !response.unsolicited && response.codec == self.codec {
                     return Ok(response.value);
                 }
@@ -467,6 +473,95 @@ impl<H: Host, R: Regs> Controller<H, R> {
         }
     }
 
+    /// Reads the RIRB entry after the read pointer and moves past it. An
+    /// unsolicited one is held for [`Controller::next_unsolicited`].
+    fn next_entry(&mut self, rings: NonNull<u8>) -> Response {
+        self.rirb_rp = (self.rirb_rp + 1) % self.rirb_entries;
+        let at = RIRB_AT + 8 * usize::from(self.rirb_rp);
+        // SAFETY: the RIRB lies in the rings' page (256 entries of 8 bytes
+        // from 1024), and the controller wrote this entry before moving
+        // RIRBWP past it.
+        let (low, high) = unsafe {
+            let p = rings.as_ptr().add(at).cast::<u32>();
+            (
+                u32::from_le(p.read_volatile()),
+                u32::from_le(p.add(1).read_volatile()),
+            )
+        };
+        self.regs.write8(RIRBSTS, RIRBSTS_RINTFL | RIRBSTS_OIS);
+        let response = Response::from_entry(low, high);
+        if response.unsolicited {
+            match self.unsolicited.get_mut(self.held) {
+                Some(slot) => {
+                    *slot = response;
+                    self.held += 1;
+                }
+                None => self.dropped = self.dropped.saturating_add(1),
+            }
+        }
+        response
+    }
+
+    /// Has the controller pass on the codecs' unsolicited responses
+    /// (GCTL.UNSOL; section 4.4.2.2), which a reset turns off.
+    pub fn enable_unsolicited(&mut self) {
+        let gctl = self.regs.read32(GCTL);
+        self.regs.write32(GCTL, gctl | GCTL_UNSOL);
+    }
+
+    /// Reads what the RIRB holds with no command waiting: unsolicited
+    /// responses are held, and anything else is stale and passed over.
+    pub fn poll_responses(&mut self) -> Result<(), Error> {
+        let rings = self.rings_ptr()?;
+        let wp = self.regs.read16(RIRBWP) & 0xFF;
+        // At most one ring's worth: the write pointer is the device's word.
+        for _ in 0..self.rirb_entries {
+            if self.rirb_rp == wp % self.rirb_entries {
+                break;
+            }
+            self.next_entry(rings);
+        }
+        Ok(())
+    }
+
+    /// The oldest unsolicited response held, from whichever codec sent it.
+    pub fn next_unsolicited(&mut self) -> Option<Response> {
+        if self.held == 0 {
+            return None;
+        }
+        let first = self.unsolicited[0];
+        self.unsolicited.copy_within(1..self.held, 0);
+        self.held -= 1;
+        Some(first)
+    }
+
+    /// Unsolicited responses lost because [`UNSOLICITED_HELD`] were held.
+    /// Those lost to a RIRB that lapped between two reads (256 or more
+    /// responses with none read) cannot be told from the write pointer, so
+    /// they are not counted; jack state still settles, as every round of
+    /// jack service reads each sensed pin.
+    pub fn unsolicited_dropped(&self) -> u32 {
+        self.dropped
+    }
+
+    /// Unsolicited responses held now.
+    pub fn unsolicited_held(&self) -> usize {
+        self.held
+    }
+
+    /// The codec address the controller talks to.
+    pub fn codec(&self) -> u8 {
+        self.codec
+    }
+
+    /// Starts a new count against [`VERB_BUDGET`] for a piece of work after
+    /// the bring-up (each round of jack service is one), whose error names
+    /// it as `over`.
+    pub fn renew_budget(&mut self, over: &'static str) {
+        self.verbs = 0;
+        self.over_budget = over;
+    }
+
     /// Powers the path, drives the pin, picks each selector's input, unmutes
     /// every amplifier on the way at 0 dB, and points the DAC at the stream.
     fn open_path(
@@ -475,6 +570,30 @@ impl<H: Host, R: Regs> Controller<H, R> {
         path: &Path,
         format: Format,
     ) -> Result<(), Error> {
+        self.open_hops(group, path)?;
+        let headphones = path.device == Device::HeadphoneOut && path.pin_caps.headphone();
+        let control = PIN_OUT_ENABLE | if headphones { PIN_HP_ENABLE } else { 0 };
+        // The pin control's other bits (In Enable, VRef) and EAPD/BTL's (BTL,
+        // L/R swap) stay as they were.
+        let was = self.verb(path.pin(), Verb::get_pin_control())? as u8;
+        let kept = was & !(PIN_OUT_ENABLE | PIN_HP_ENABLE);
+        self.verb(path.pin(), Verb::set_pin_control(kept | control))?;
+        if path.pin_caps.eapd() {
+            let was = self.verb(path.pin(), Verb::get_eapd())? as u8;
+            self.verb(path.pin(), Verb::set_eapd(was | verb::EAPD))?;
+        }
+        let bits = format
+            .encode()
+            .ok_or(Error::Unsupported("the stream format"))?;
+        self.verb(path.dac(), Verb::set_converter_format(bits))?;
+        self.verb(path.dac(), Verb::set_stream_channel(STREAM_TAG, 0))?;
+        Ok(())
+    }
+
+    /// Powers `path`'s widgets, picks each selector's (and the pin's) input,
+    /// and unmutes every amplifier on the way at 0 dB; its pin is not
+    /// driven and its DAC not pointed at a stream.
+    pub(crate) fn open_hops(&mut self, group: &FunctionGroup, path: &Path) -> Result<(), Error> {
         self.verb(group.nid, Verb::set_power_state(0))?;
         let out_amp = self.verb(group.nid, Verb::get_parameter(param::OUT_AMP_CAP))?;
         let in_amp = self.verb(group.nid, Verb::get_parameter(param::IN_AMP_CAP))?;
@@ -502,17 +621,6 @@ impl<H: Host, R: Regs> Controller<H, R> {
                 self.verb(hop.nid, Verb::set_amp(false, hop.input, false, gain))?;
             }
         }
-        let headphones = path.device == Device::HeadphoneOut && path.pin_caps.headphone();
-        let control = PIN_OUT_ENABLE | if headphones { PIN_HP_ENABLE } else { 0 };
-        self.verb(path.pin(), Verb::set_pin_control(control))?;
-        if path.pin_caps.eapd() {
-            self.verb(path.pin(), Verb::set_eapd(verb::EAPD))?;
-        }
-        let bits = format
-            .encode()
-            .ok_or(Error::Unsupported("the stream format"))?;
-        self.verb(path.dac(), Verb::set_converter_format(bits))?;
-        self.verb(path.dac(), Verb::set_stream_channel(STREAM_TAG, 0))?;
         Ok(())
     }
 
