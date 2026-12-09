@@ -128,6 +128,8 @@ pub struct Node {
     pub long: bool,
     /// CONNECTION_LIST_LENGTH as given, whatever `conns` holds.
     pub length: Option<u32>,
+    /// GET_PIN_SENSE's presence, read by read; the last one holds after.
+    pub sense: Vec<bool>,
 }
 
 /// A codec: its nodes, and every set verb it was sent, in order.
@@ -142,6 +144,8 @@ pub struct FakeCodec {
     pub chaos: Option<u64>,
     /// GET_CONNECTION_LIST queries answered.
     pub list_reads: usize,
+    /// GET_PIN_SENSE queries answered, by node.
+    pub sense_reads: BTreeMap<u8, usize>,
 }
 
 impl FakeCodec {
@@ -192,6 +196,15 @@ impl FakeCodec {
                     .fold(0, |w, (i, e)| w | (u32::from(e) << (width * i)))
             }
             0xF1C => node.config,
+            0xF09 => {
+                let read = self.sense_reads.entry(nid).or_default();
+                let at = (*read).min(node.sense.len().saturating_sub(1));
+                *read += 1;
+                match node.sense.get(at) {
+                    Some(true) => 1 << 31,
+                    _ => 0,
+                }
+            }
             _ => {
                 self.sets.push((nid, bits));
                 0
@@ -365,6 +378,18 @@ impl State {
             let sts = self.get(RIRBSTS, 1) | u64::from(RIRBSTS_RINTFL);
             self.put(RIRBSTS, 1, sts);
         }
+    }
+
+    /// An unsolicited response from the codec at `codec`, as the link
+    /// brings it: the controller drops it while GCTL.UNSOL is off.
+    pub fn unsolicited_from(&mut self, codec: u8, value: u32) -> bool {
+        if self.get(GCTL, 4) as u32 & GCTL_UNSOL == 0 {
+            return false;
+        }
+        let address = core::mem::replace(&mut self.address, codec);
+        self.respond(value, true);
+        self.address = address;
+        true
     }
 
     /// Whether RINTCNT's responses have come since RINTFL was cleared.
