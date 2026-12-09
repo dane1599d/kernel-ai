@@ -374,6 +374,9 @@ fn a_malformed_directive_name_blocks_everything() {
         "img_src *",
         "'self'",
         "https://a.test",
+        // A common typo, and fail-closed by design where browsers ignore the
+        // piece: the comma starts a policy named https://cdn.test.
+        "script-src 'self', https://cdn.test",
     ] {
         let l = list(p);
         assert!(blocks_all(&l), "{p:?}");
@@ -465,6 +468,27 @@ fn paths_the_url_parser_never_leaves_match_nothing() {
         "/img/%2e%2e%2fa.js",
     ] {
         assert!(allows(&l, Kind::Script, &at(p)), "{p:?}");
+    }
+    // Only %2e is a dot: another %2 escape is a segment's own text.
+    for p in ["/%2f/", "/%2a%2a/", "/%2F./"] {
+        assert!(allows(&l, Kind::Image, &at(p)), "{p:?}");
+    }
+    // The same for every special scheme with a host, not only http(s).
+    for s in ["ws", "wss", "ftp"] {
+        let l = list(&format!("connect-src {s}://chat.test/rooms/; img-src {s}:"));
+        let at = |p| Url::new(s, "chat.test", "", p);
+        for p in [
+            "/rooms/../admin",
+            "/rooms/%2e%2e/admin",
+            "/rooms/./a",
+            "/rooms/..\\admin",
+            "/rooms/a?x",
+        ] {
+            assert!(!allows(&l, Kind::Connect, &at(p)), "{s} {p:?}");
+            assert!(!allows(&l, Kind::Image, &at(p)), "{s} {p:?}");
+        }
+        assert!(allows(&l, Kind::Connect, &at("/rooms/a")), "{s}");
+        assert!(allows(&l, Kind::Image, &at("/rooms/a")), "{s}");
     }
     // An opaque URL's path is its scheme's own.
     let l = list("img-src data:");
@@ -558,6 +582,12 @@ fn sandbox_is_a_flag_the_caller_must_honour() {
     assert!(l.policies().is_empty() && !l.sandbox());
     l.add_report_only_header("sandbox").unwrap();
     assert!(l.policies()[0].sandbox() && !l.sandbox());
+    // Beside a directive it reads, a <meta> keeps its policy, less sandbox.
+    let mut l = PolicyList::new(&PAGE);
+    l.add_meta("img-src 'none'; sandbox").unwrap();
+    let p = &l.policies()[0];
+    assert!(!p.sandbox() && p.directive(Directive::Sandbox).is_none());
+    assert!(!l.sandbox() && !allows(&l, Kind::Image, &IMG));
     // An enforced value that cannot be read might have held one.
     let mut l = PolicyList::new(&PAGE);
     let long = format!("sandbox{}", " ".repeat(MAX_VALUE));
@@ -568,6 +598,14 @@ fn sandbox_is_a_flag_the_caller_must_honour() {
     l.add_report_only_header("script-src: 'self'; sandbox")
         .unwrap();
     assert!(!l.sandbox());
+    // A <meta> that cannot be read sets it too, though a <meta> never
+    // sandboxes: the caller reads it after the headers and before any <meta>.
+    for meta in [long.as_str(), "script-src: 'self'"] {
+        let mut l = list("img-src *");
+        assert!(!l.sandbox());
+        let _ = l.add_meta(meta);
+        assert!(l.sandbox(), "{meta:.16}");
+    }
 }
 
 #[test]

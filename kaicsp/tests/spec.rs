@@ -165,6 +165,8 @@ const MORE_KINDS: &[Row] = &[
     ("6.8.3 frame-src is not for workers", "frame-src 'none'", Worker, "https://cdn.test/w.js", true),
     ("6.8.3 worker-src is not for scripts", "worker-src 'none'", Script, "https://cdn.test/a.js", true),
     ("6.8.3 worker-src is not for frames", "worker-src 'none'", Frame, "https://cdn.test/", true),
+    ("6.7.1.1 stricter: under 'strict-dynamic' no worker, as HTML gives it no nonce (CSP3 allows it: never parser-inserted)", "script-src 'nonce-abc' 'strict-dynamic' https:", Worker, "https://cdn.test/w.js", false),
+    ("6.7.1.1 stricter: under 'strict-dynamic' not the page's own worker either", "script-src 'nonce-abc' 'strict-dynamic' https: 'self'", Worker, "https://example.com/w.js", false),
     // object-src, media-src, font-src and manifest-src, then default-src.
     ("6.8.3 object-src", "default-src *; object-src 'none'", Object, "https://cdn.test/a.swf", false),
     ("6.8.3 object-src before default-src", "default-src 'none'; object-src https:", Object, "https://cdn.test/a.swf", true),
