@@ -1874,6 +1874,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaidnd"
+version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
+]
+
+[[package]]
 name = "kaidnssd"
 version = "0.1.0-dev"
 
