@@ -178,9 +178,9 @@ impl Parser {
         match name {
             b"data" => {
                 let v = String::from_utf8_lossy(value);
-                // The LF added here is dropped at dispatch: the cap is on the
-                // data as dispatched.
-                if self.data.len() + v.len() > self.limits.max_data + 1 {
+                // The buffer ends in an LF and so will it after this line;
+                // dispatch drops that one, so this is the dispatched size.
+                if self.data.len() + v.len() > self.limits.max_data {
                     return Err(Error::DataTooLong);
                 }
                 self.data.push_str(&v);
