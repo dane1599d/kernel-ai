@@ -418,13 +418,17 @@ impl nvme::shutdown::Registers for Bar {
 impl Controller {
     /// The orderly shutdown before power-off or reboot ([`nvme::shutdown`]):
     /// FLUSH of each namespace in `flush` (those of a controller with a
-    /// volatile write cache), then CC.SHN, waited for by `rtd3e_us`. After
-    /// it nothing is submitted and the registers are not touched again,
-    /// whatever came of it. A second call does nothing.
+    /// volatile write cache), then CC.SHN, waited for by `rtd3e_us`, all by
+    /// `until_ns` on the HPET's clock: a FLUSH not started by then is
+    /// skipped, and each wait cut to the time left (never below
+    /// [`nvme::shutdown::FLOOR_WAIT_US`]). After it nothing is submitted and
+    /// the registers are not touched again, whatever came of it. A second
+    /// call does nothing.
     pub fn shut_down(
         &mut self,
         flush: &[u32],
         rtd3e_us: u32,
+        until_ns: u64,
     ) -> Option<nvme::shutdown::Report<&'static str>> {
         if self.shut {
             return None;
@@ -433,13 +437,18 @@ impl Controller {
         let flushes = (!flush.is_empty()).then_some(|| {
             let mut first = Ok(());
             for &nsid in flush {
+                if hpet::nanos() > until_ns {
+                    first = first.and(Err("nvme: out of time, FLUSH skipped"));
+                    break;
+                }
                 if let Err(error) = self.flush(nsid) {
                     first = first.and(Err(error));
                 }
             }
             first
         });
-        let report = nvme::shutdown::shut_down(&mut bar, rtd3e_us, flushes);
+        let until_us = until_ns / 1_000;
+        let report = nvme::shutdown::shut_down(&mut bar, rtd3e_us, until_us, flushes);
         self.shut = true;
         Some(report)
     }

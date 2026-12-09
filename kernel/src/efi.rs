@@ -391,6 +391,7 @@ pub fn set_variable(vendor: &Guid, name: &str, attributes: u32, data: &[u8]) -> 
 /// Resets the machine through ResetSystem (a cold reset), or through
 /// `power::reboot` without runtime services or if the firmware returns.
 pub fn reset() -> ! {
+    crate::power::going_down();
     crate::nvme::shutdown();
     interrupts::disable();
     reset_now()
@@ -409,6 +410,7 @@ pub fn reset_after_fault() -> ! {
 /// (a SetVariable, say) finishes first, and none starts after. Its holders run
 /// with interrupts off, so none is on this CPU.
 pub fn reset_after_calls() -> ! {
+    crate::power::going_down();
     crate::nvme::shutdown();
     interrupts::disable();
     core::mem::forget(CALL.lock());
@@ -430,8 +432,12 @@ pub fn power_off_fallback() -> bool {
 /// services, or if the firmware returns, the console says it is safe to switch
 /// off and the CPU halts ([`crate::power::safe_to_switch_off`]).
 pub fn power_off_after_calls() -> ! {
-    // A trial's watchdog would reset the machine while the disks shut down.
+    // A trial slot's watchdog resets the machine once a CPU stops ticking.
+    // From here on CPUs wind down (and ResetSystem may take its time with
+    // interrupts off): a reset then would boot the machine again instead of
+    // turning it off, so it is disarmed first, before the disks' shutdown.
     crate::watchdog::disarm();
+    crate::power::going_down();
     crate::nvme::shutdown();
     interrupts::disable();
     core::mem::forget(CALL.lock());

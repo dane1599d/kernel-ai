@@ -35,6 +35,9 @@ pub const MIN_WAIT_US: u64 = 5_000_000;
 pub const MAX_WAIT_US: u64 = 60_000_000;
 /// The wait for an abrupt shutdown.
 pub const ABRUPT_WAIT_US: u64 = 2_000_000;
+/// The least a wait is cut to by the caller's deadline: a controller is
+/// still given that long to answer.
+pub const FLOOR_WAIT_US: u64 = 500_000;
 
 /// BAR0 and a clock, as the host reaches them.
 pub trait Registers {
@@ -71,7 +74,8 @@ pub enum Outcome {
     NotEnabled,
     /// SHST already said complete: left as it is.
     AlreadyShutDown,
-    /// CSTS.CFS was set before anything was asked of it: left alone.
+    /// CSTS.CFS was set before CC.SHN was written (before the FLUSH, or
+    /// after it): left alone.
     FatalBefore,
     /// A normal shutdown completed after this long.
     Normal { waited_us: u64 },
@@ -105,10 +109,17 @@ impl<E> Report<E> {
 
 impl<E: fmt::Display> fmt::Display for Report<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shut = matches!(
+            self.outcome,
+            Outcome::Normal { .. } | Outcome::Abrupt { .. }
+        );
         match &self.flush {
             Flush::NotNeeded => {}
             Flush::Done => write!(f, "flushed; ")?,
-            Flush::Failed(error) => write!(f, "FLUSH failed ({error}), shutting down anyway; ")?,
+            Flush::Failed(error) if shut => {
+                write!(f, "FLUSH failed ({error}), shutting down anyway; ")?
+            }
+            Flush::Failed(error) => write!(f, "FLUSH failed ({error}); ")?,
         }
         match self.outcome {
             Outcome::NotEnabled => write!(f, "not enabled, so not shut down"),
@@ -175,12 +186,22 @@ fn left_alone(regs: &mut impl Registers) -> Option<Outcome> {
     None
 }
 
+/// How long a wait of `wait_us` may take with `until_us` (on the
+/// registers' clock) the caller's deadline: no longer than the time left,
+/// and no shorter than [`FLOOR_WAIT_US`].
+fn within(regs: &mut impl Registers, wait_us: u64, until_us: u64) -> u64 {
+    let left = until_us.saturating_sub(regs.now_us());
+    wait_us.min(left).max(FLOOR_WAIT_US.min(wait_us))
+}
+
 /// Shuts the controller down in the order the module describes. `flush` is
 /// called (once) when there is a volatile write cache to empty; `None` when
-/// there is none.
+/// there is none. Each wait ends by `until_us` on the registers' clock, or
+/// after [`FLOOR_WAIT_US`] when that is past (`u64::MAX`: no deadline).
 pub fn shut_down<E>(
     regs: &mut impl Registers,
     rtd3e_us: u32,
+    until_us: u64,
     flush: Option<impl FnOnce() -> Result<(), E>>,
 ) -> Report<E> {
     if let Some(outcome) = left_alone(regs) {
@@ -202,7 +223,8 @@ pub fn shut_down<E>(
     let cc = regs.read32(regs::CC);
     let without = cc & !regs::CC_SHN_MASK;
     regs.write32(regs::CC, without | regs::CC_SHN_NORMAL);
-    let (waited_us, fatal) = match poll(regs, normal_wait_us(rtd3e_us)) {
+    let wait = within(regs, normal_wait_us(rtd3e_us), until_us);
+    let (waited_us, fatal) = match poll(regs, wait) {
         Polled::Complete(waited_us) => {
             return Report {
                 flush,
@@ -213,7 +235,8 @@ pub fn shut_down<E>(
         Polled::TimedOut(waited) => (waited, false),
     };
     regs.write32(regs::CC, without | regs::CC_SHN_ABRUPT);
-    let completed = matches!(poll(regs, ABRUPT_WAIT_US), Polled::Complete(_));
+    let wait = within(regs, ABRUPT_WAIT_US, until_us);
+    let completed = matches!(poll(regs, wait), Polled::Complete(_));
     Report {
         flush,
         outcome: Outcome::Abrupt {

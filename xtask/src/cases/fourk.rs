@@ -6,7 +6,7 @@
 //! the whole system there: `kai-data` on the boot disk, and `updated`
 //! writing a slot of it.
 
-use super::{TestCase, UpdateDisk, case};
+use super::{FORBID, ROOM_WARNING, TestCase, UpdateDisk, case};
 use crate::blklog::Data;
 use crate::disk::Fixture;
 
@@ -89,14 +89,29 @@ const fn slot(
         slots: true,
         four_k: true,
         boot_nvme: nvme,
+        forbid: if nvme { NVME_FORBID } else { FORBID },
         ..case(name, cmdline)
     }
 }
 
 /// What a boot whose disks are NVMe logs as it resets (`nvme::shutdown`,
 /// plan 6.4 H-2): QEMU's controller finishes a normal shutdown at once.
-const NVME_DOWN_LINE: &str = "nvme: shutdown of ";
 const NVME_DOWN: &str = "shut down normally in ";
+/// The NVMe cases' forbid: the base list, and every way a shutdown can fall
+/// short of a clean one.
+const NVME_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    ROOM_WARNING,
+    "a command holds it",
+    "out of time; not shut down",
+    "held elsewhere",
+    "FLUSH failed",
+    "abrupt shutdown",
+];
 
 /// R's first boot of a fresh slot disk.
 const INSTALL: &[&str] = &[
@@ -111,7 +126,6 @@ const INSTALL_NVME: &[&str] = &[
     "slots: in R with no record: installed release 1 in kai-a and kai-b as trials",
     "slots: R arms kai-a (trial)",
     "slots: next boot kai-a",
-    NVME_DOWN_LINE,
     NVME_DOWN,
 ];
 /// A's first boot, which commits it.
@@ -129,7 +143,6 @@ const A_COMMITS_NVME: &[&str] = &[
     "slots: up in kai-a (trial, 2 tries left)",
     "slots: committed kai-a",
     "slots: next boot kai-a",
-    NVME_DOWN_LINE,
     NVME_DOWN,
 ];
 const SLOT_A: TestCase = slot(
@@ -245,7 +258,6 @@ const B_UP_NVME: &[&str] = &[
     "slots: booted kai-b (record read)",
     "slots: up in kai-b (trial, 2 tries left)",
     "slots: next boot kai-b",
-    NVME_DOWN_LINE,
     NVME_DOWN,
 ];
 const UPDATE_3: TestCase = TestCase {
@@ -290,7 +302,6 @@ const STAGE_2: TestCase = TestCase {
             "updated: SLOT_WRITE refuses the active slot, and R from a trial slot",
             "updated: staged B as release 2: ",
             "update: restarting into kai-b",
-            NVME_DOWN_LINE,
             NVME_DOWN,
         ],
     )

@@ -107,7 +107,7 @@ fn no_flush() -> Flushed {
 #[test]
 fn a_normal_shutdown_keeps_cc_s_other_bits_and_completes() {
     let mut fake = Fake::new();
-    let report = shut_down(&mut fake, 0, no_flush());
+    let report = shut_down(&mut fake, 0, u64::MAX, no_flush());
     assert_eq!(report.outcome, Outcome::Normal { waited_us: 3_000 });
     assert_eq!(report.flush, Flush::NotNeeded);
     assert!(report.clean());
@@ -125,7 +125,7 @@ fn flush_goes_first_then_the_shutdown() {
             order.push("flush");
             Ok(())
         });
-        shut_down(&mut fake, 0, flush)
+        shut_down(&mut fake, 0, u64::MAX, flush)
     };
     assert_eq!(order, ["flush"]);
     assert_eq!(report.flush, Flush::Done);
@@ -142,7 +142,12 @@ fn flush_goes_first_then_the_shutdown() {
 #[test]
 fn a_flush_that_fails_is_reported_and_the_shutdown_goes_ahead() {
     let mut fake = Fake::new();
-    let report = shut_down(&mut fake, 0, Some(|| Err("nvme: a command failed")));
+    let report = shut_down(
+        &mut fake,
+        0,
+        u64::MAX,
+        Some(|| Err("nvme: a command failed")),
+    );
     assert_eq!(report.flush, Flush::Failed("nvme: a command failed"));
     assert_eq!(report.outcome, Outcome::Normal { waited_us: 3_000 });
     assert!(!report.clean());
@@ -159,7 +164,7 @@ fn shst_never_completing_ends_in_an_abrupt_shutdown_in_bounded_time() {
         let mut fake = Fake::new();
         fake.normal_us = None;
         fake.abrupt_us = abrupt;
-        let report = shut_down(&mut fake, 0, no_flush());
+        let report = shut_down(&mut fake, 0, u64::MAX, no_flush());
         let Outcome::Abrupt {
             waited_us,
             fatal: false,
@@ -185,7 +190,7 @@ fn cfs_during_the_shutdown_ends_it_abruptly() {
     let mut fake = Fake::new();
     fake.normal_us = None;
     fake.fatal_us = Some(500);
-    let report = shut_down(&mut fake, 0, no_flush());
+    let report = shut_down(&mut fake, 0, u64::MAX, no_flush());
     assert_eq!(
         report.outcome,
         Outcome::Abrupt {
@@ -218,7 +223,7 @@ fn rtd3e_huge_or_0_or_tiny_bounds_the_wait() {
     // the cap, then shut down abruptly.
     let mut fake = Fake::new();
     fake.normal_us = None;
-    let report = shut_down(&mut fake, u32::MAX, no_flush());
+    let report = shut_down(&mut fake, u32::MAX, u64::MAX, no_flush());
     assert!(matches!(
         report.outcome,
         Outcome::Abrupt {
@@ -229,7 +234,7 @@ fn rtd3e_huge_or_0_or_tiny_bounds_the_wait() {
     assert!(fake.now <= MAX_WAIT_US + ABRUPT_WAIT_US + 200);
     // One that says 2 s finishes in 3 ms all the same.
     let mut fake = Fake::new();
-    let report = shut_down(&mut fake, 2_000_000, no_flush());
+    let report = shut_down(&mut fake, 2_000_000, u64::MAX, no_flush());
     assert_eq!(report.outcome, Outcome::Normal { waited_us: 3_000 });
 }
 
@@ -241,6 +246,7 @@ fn a_controller_already_shut_down_or_disabled_or_fatal_is_left_alone() {
     let report = shut_down(
         &mut done,
         0,
+        u64::MAX,
         Some(|| -> Result<(), &str> {
             flushed = true;
             Ok(())
@@ -253,14 +259,14 @@ fn a_controller_already_shut_down_or_disabled_or_fatal_is_left_alone() {
     let mut off = Fake::new();
     off.cc.set(0);
     assert_eq!(
-        shut_down(&mut off, 0, no_flush()).outcome,
+        shut_down(&mut off, 0, u64::MAX, no_flush()).outcome,
         Outcome::NotEnabled
     );
     assert!(off.writes().is_empty());
     let mut fatal = Fake::new();
     fatal.csts |= regs::CSTS_FATAL;
     assert_eq!(
-        shut_down(&mut fatal, 0, no_flush()).outcome,
+        shut_down(&mut fatal, 0, u64::MAX, no_flush()).outcome,
         Outcome::FatalBefore
     );
     assert!(fatal.writes().is_empty());
@@ -271,7 +277,7 @@ fn nothing_is_touched_once_the_report_is_made() {
     // The report is made at the last access: the fake's log ends with the
     // poll that saw SHST complete.
     let mut fake = Fake::new();
-    shut_down(&mut fake, 0, no_flush());
+    shut_down(&mut fake, 0, u64::MAX, no_flush());
     let last = *fake.log.last().unwrap();
     assert_eq!((last.0, last.1), ('r', regs::CSTS));
     assert_eq!(last.2 & regs::CSTS_SHST_MASK, regs::CSTS_SHST_COMPLETE);
@@ -281,13 +287,13 @@ fn nothing_is_touched_once_the_report_is_made() {
 fn shn_bits_already_set_are_replaced_not_ored() {
     let mut fake = Fake::new();
     fake.cc.set(ENABLED | regs::CC_SHN_ABRUPT);
-    let report = shut_down(&mut fake, 0, no_flush());
+    let report = shut_down(&mut fake, 0, u64::MAX, no_flush());
     assert_eq!(report.outcome, Outcome::Normal { waited_us: 3_000 });
     assert_eq!(fake.writes(), [ENABLED | regs::CC_SHN_NORMAL]);
     let mut fake = Fake::new();
     fake.cc.set(ENABLED | regs::CC_SHN_MASK);
     fake.normal_us = None;
-    shut_down(&mut fake, 0, no_flush());
+    shut_down(&mut fake, 0, u64::MAX, no_flush());
     assert_eq!(
         fake.writes(),
         [ENABLED | regs::CC_SHN_NORMAL, ENABLED | regs::CC_SHN_ABRUPT]
@@ -303,6 +309,7 @@ fn a_flush_that_disables_the_controller_leaves_it_disabled() {
     let report = shut_down(
         &mut fake,
         0,
+        u64::MAX,
         Some(move || {
             cc.set(cc.get() & !regs::CC_ENABLE);
             Err("nvme: a command timed out")
@@ -310,6 +317,11 @@ fn a_flush_that_disables_the_controller_leaves_it_disabled() {
     );
     assert_eq!(report.flush, Flush::Failed("nvme: a command timed out"));
     assert_eq!(report.outcome, Outcome::NotEnabled);
+    assert_eq!(
+        std::format!("{report}"),
+        "FLUSH failed (nvme: a command timed out); not enabled, so not shut down",
+        "no shutdown followed, so none is claimed"
+    );
     assert!(fake.writes().is_empty(), "EN is not set again");
     assert_eq!(fake.cc.get() & regs::CC_ENABLE, 0);
 }
@@ -321,6 +333,7 @@ fn cfs_during_the_flush_leaves_the_controller_alone() {
     let report = shut_down(
         &mut fake,
         0,
+        u64::MAX,
         Some(move || -> Result<(), &str> {
             raised.set(regs::CSTS_FATAL);
             Ok(())
@@ -334,7 +347,12 @@ fn cfs_during_the_flush_leaves_the_controller_alone() {
     // Fatal before anything: no FLUSH either.
     let mut fake = Fake::new();
     fake.csts |= regs::CSTS_FATAL;
-    let report = shut_down(&mut fake, 0, Some(|| -> Result<(), &str> { Ok(()) }));
+    let report = shut_down(
+        &mut fake,
+        0,
+        u64::MAX,
+        Some(|| -> Result<(), &str> { Ok(()) }),
+    );
     assert_eq!(report.outcome, Outcome::FatalBefore);
     assert_eq!(
         report.flush,
@@ -347,9 +365,38 @@ fn cfs_during_the_flush_leaves_the_controller_alone() {
 fn complete_and_cfs_read_together_count_as_complete() {
     let mut fake = Fake::new();
     fake.fatal_us = Some(3_000);
-    let report = shut_down(&mut fake, 0, no_flush());
+    let report = shut_down(&mut fake, 0, u64::MAX, no_flush());
     assert_eq!(report.outcome, Outcome::Normal { waited_us: 3_000 });
     let last = fake.log.last().unwrap().2;
     assert_eq!(last & regs::CSTS_SHST_MASK, regs::CSTS_SHST_COMPLETE);
     assert_ne!(last & regs::CSTS_FATAL, 0, "CFS was read with it");
+}
+
+#[test]
+fn the_caller_s_deadline_cuts_each_wait_to_the_time_left_but_the_floor() {
+    // 1 s left: the normal wait is cut to it, the abrupt one to the floor.
+    let mut fake = Fake::new();
+    fake.normal_us = None;
+    fake.abrupt_us = None;
+    let report = shut_down(&mut fake, 0, 1_000_000, no_flush());
+    let Outcome::Abrupt { waited_us, .. } = report.outcome else {
+        panic!("{report:?}");
+    };
+    assert_eq!(waited_us, 1_000_000);
+    assert!(
+        fake.now <= 1_000_000 + FLOOR_WAIT_US + 200,
+        "waited {}",
+        fake.now
+    );
+    // A deadline already past: each wait is the floor.
+    let mut fake = Fake::new();
+    fake.now = 50_000_000;
+    fake.normal_us = None;
+    fake.abrupt_us = None;
+    shut_down(&mut fake, 0, 10, no_flush());
+    assert!(fake.now - 50_000_000 <= 2 * FLOOR_WAIT_US + 200);
+    // Time enough: a controller that finishes in 3 ms is not hurried.
+    let mut fake = Fake::new();
+    let report = shut_down(&mut fake, 0, 4_000, no_flush());
+    assert_eq!(report.outcome, Outcome::Normal { waited_us: 3_000 });
 }

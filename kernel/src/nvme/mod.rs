@@ -46,10 +46,13 @@ struct Started {
 static STARTED: Mutex<Vec<Started>> = Mutex::new(Vec::new());
 
 /// Takes `lock`, waiting at most [`LOCK_WAIT_NS`] and never past `until`.
-/// The callers take it with interrupts on, so a holder preempted on this CPU
-/// runs on and lets go.
 fn lock_within<T>(lock: &Mutex<T>, until: u64) -> Option<spin::MutexGuard<'_, T>> {
-    let deadline = (hpet::nanos() + LOCK_WAIT_NS).min(until);
+    lock_until(lock, (hpet::nanos() + LOCK_WAIT_NS).min(until))
+}
+
+/// Takes `lock`, waiting until `deadline` at most. The callers take it with
+/// interrupts on, so a holder preempted on this CPU runs on and lets go.
+fn lock_until<T>(lock: &Mutex<T>, deadline: u64) -> Option<spin::MutexGuard<'_, T>> {
     loop {
         if let Some(held) = lock.try_lock() {
             return Some(held);
@@ -71,7 +74,9 @@ fn lock_within<T>(lock: &Mutex<T>, until: u64) -> Option<spin::MutexGuard<'_, T>
 /// after it, and a second call does nothing.
 pub fn shutdown() {
     let until = hpet::nanos() + SHUTDOWN_NS;
-    let Some(started) = lock_within(&STARTED, until) else {
+    // A second caller (POWER_OFF while an update resets, say) waits for the
+    // first's shutdown, to the same deadline, and then finds nothing left.
+    let Some(started) = lock_until(&STARTED, until) else {
         log!("nvme: shutdown: the controller list is held elsewhere; not shut down");
         return;
     };
@@ -90,7 +95,7 @@ pub fn shutdown() {
             );
             continue;
         };
-        if let Some(report) = controller.shut_down(&each.flush, each.rtd3e_us) {
+        if let Some(report) = controller.shut_down(&each.flush, each.rtd3e_us, until) {
             log!("nvme: shutdown of {}: {report}", each.name);
         }
     }
