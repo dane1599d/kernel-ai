@@ -13,9 +13,10 @@
 //! 3. Threads at the top with the same base subject (`Re:`, `Fwd:`, `Fw:`,
 //!    `Aw:`, `Sv:`, `Wg:` and `[list]` tags stripped, repeated and with
 //!    counts like `Re[2]:`) are put together, as long as no thread gets two
-//!    originals: messages whose subject has no reply or forward mark. The
-//!    others join the earliest original (by date, then `Message-ID`), not
-//!    the first one the input gives.
+//!    originals of its subject: messages with that base subject and no
+//!    reply or forward mark. The others join the earliest original (by
+//!    date, then `Message-ID`, then the other headers), not the first one
+//!    the input gives.
 //! 4. Siblings are sorted by date, then by their place in the input, so the
 //!    order is stable.
 //!
@@ -563,24 +564,30 @@ fn top_subject(b: &Builder, mails: &[Mail<'_>], top: u32) -> Option<(String, boo
             }
             c = b.nodes[c as usize].next;
         }
-        first?.2
+        first?.5
     };
     let (base, reply) = base_subject(mails.get(m as usize)?.subject);
     (!base.is_empty()).then(|| (base.to_lowercase(), reply))
 }
 
-/// Where an original stands among others with its subject: by date, then
-/// by `Message-ID`, then by place in the input (only for two at one moment
-/// with one ID, or none), so the input's order doesn't choose between them.
-/// A missing or malformed `Message-ID` ranks as "", ahead of every ID at
-/// the same date.
-type Rank<'a> = (i64, &'a str, u32);
+/// Where a message stands among others: by date, then by `Message-ID`,
+/// then by its `Subject`, `References` and `In-Reply-To` as given, and
+/// only then by place in the input, so the input's order doesn't choose
+/// between them. A missing or malformed `Message-ID` ranks as "", ahead of
+/// every ID at the same date. Only two messages the same in every one of
+/// these can still tie, and the input order decides: threading can't tell
+/// them apart, and that is accepted. A comparison reads the headers where
+/// they are, and allocates nothing.
+type Rank<'a> = (i64, &'a str, &'a str, &'a str, &'a str, u32);
 
 fn rank<'a>(mails: &[Mail<'a>], m: u32) -> Rank<'a> {
     let mail = &mails[m as usize];
     (
         mail.date,
         header::message_id(mail.message_id).unwrap_or(""),
+        mail.subject,
+        mail.references,
+        mail.in_reply_to,
         m,
     )
 }
@@ -616,10 +623,10 @@ fn first_original<'a>(
 }
 
 /// JWZ's step 5: tops with the same base subject are put together, as long
-/// as no thread gets two originals (see [`first_original`]). Unrelated mail
-/// shares subjects ("Invoice", "Weekly digest"), and only a reply says two
-/// threads are one conversation, so where JWZ and RFC 5256 put two
-/// originals under a new empty container, here they stay apart.
+/// as no thread gets two originals of its subject (see [`first_original`]).
+/// Unrelated mail shares subjects ("Invoice", "Weekly digest"), and only a
+/// reply says two threads are one conversation, so where JWZ and RFC 5256
+/// put two originals under a new empty container, here they stay apart.
 fn group(b: &mut Builder, mails: &[Mail<'_>]) {
     let tops = b.tops();
     let empty = |b: &Builder, t: u32| b.nodes[t as usize].message == NONE;

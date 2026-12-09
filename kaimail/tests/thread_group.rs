@@ -106,6 +106,21 @@ fn same(mails: &[Mail<'_>]) -> (Vec<Vec<String>>, Vec<String>) {
     every_order(mails, &ThreadLimits::default())
 }
 
+/// The message that the one with Message-ID `id` goes under, if any.
+fn parent_of(mails: &[Mail<'static>], id: &str) -> Option<Mail<'static>> {
+    let t = thread(mails, &ThreadLimits::default()).unwrap();
+    let mut path: Vec<Option<usize>> = Vec::new();
+    let mut parent = None;
+    for (depth, n) in t.walk() {
+        path.truncate(depth);
+        if n.message().is_some_and(|i| mails[i].message_id == id) {
+            parent = path.last().copied().flatten();
+        }
+        path.push(n.message());
+    }
+    parent.map(|i| mails[i])
+}
+
 /// rc284: two originals, two replies with no references.
 const TWO_ORIGINALS: [Mail<'static>; 4] = [
     mail("<a@x>", "", "Invoice", 1),
@@ -243,6 +258,59 @@ const NO_ID: [Mail<'static>; 3] = [
     mail("<r@x>", "", "Re: Invoice", 2),
 ];
 
+/// rc291's MEDIUM: Other and Re: Invoice, with no Message-ID, are at one
+/// moment under `gone`.
+const NO_ID_CHILDREN: [Mail<'static>; 3] = [
+    mail("<m0@x>", "", "Invoice", 1),
+    mail("", "<gone@x>", "Other", 5),
+    mail("", "<gone@x>", "Re: Invoice", 5),
+];
+
+/// rc291's MEDIUM, with one Message-ID used twice.
+const DUPLICATE_ID_CHILDREN: [Mail<'static>; 3] = [
+    mail("<m0@x>", "", "Invoice", 1),
+    mail("<d@x>", "<gone@x>", "Other", 5),
+    mail("<d@x>", "<gone@x>", "Re: Invoice", 5),
+];
+
+/// rc291's MEDIUM: two originals at one moment with no Message-ID, and
+/// one base subject.
+const NO_ID_TAGGED: [Mail<'static>; 3] = [
+    mail("", "", "Invoice", 1),
+    mail("", "", "[list] Invoice", 1),
+    mail("<r@x>", "", "Re: Invoice", 2),
+];
+
+/// rc291 LOW 2: B and A are at one moment under `gone`.
+const SAME_DATE_CHILDREN: [Mail<'static>; 3] = [
+    mail("<m0@x>", "", "Invoice", 1),
+    mail("<b@x>", "<gone@x>", "Other", 1),
+    mail("<a@x>", "<gone@x>", "Re: Invoice", 1),
+];
+
+/// rc291 LOW 2: a branch three deep (C1, D1, E1) under `gone`, and Y's
+/// references put M0, which names no parent, under C2, the next child.
+const DEEP_BRANCH_FIRST: [Mail<'static>; 7] = [
+    mail("<a@x>", "", "Invoice", 1),
+    mail("<c1@x>", "<gone@x>", "Re: Invoice", 3),
+    mail("<d1@x>", "<gone@x> <c1@x>", "Re: Invoice", 4),
+    mail("<e1@x>", "<gone@x> <c1@x> <d1@x>", "Re: Invoice", 5),
+    mail("<c2@x>", "<gone@x>", "Re: Invoice", 6),
+    mail("<m0@x>", "", "Invoice", 2),
+    mail("<y@x>", "<gone@x> <c2@x> <m0@x>", "Re: Invoice", 7),
+];
+
+/// rc291 LOW 2: Y's references put M0, which names no parent, under D1,
+/// under C1, under `gone`.
+const THREE_DOWN: [Mail<'static>; 6] = [
+    mail("<a@x>", "", "Invoice", 1),
+    mail("<m0@x>", "", "Invoice", 2),
+    mail("<c1@x>", "<gone@x>", "Re: Invoice", 3),
+    mail("<c2@x>", "<gone@x>", "Re: Invoice", 4),
+    mail("<d1@x>", "<gone@x> <c1@x>", "Re: Invoice", 5),
+    mail("<y@x>", "<gone@x> <c1@x> <d1@x> <m0@x>", "Re: Invoice", 6),
+];
+
 #[test]
 fn an_empty_top_takes_the_subject_of_its_earliest_child() {
     // Other is the earliest child under `gone`, whichever was linked first:
@@ -250,6 +318,11 @@ fn an_empty_top_takes_the_subject_of_its_earliest_child() {
     let (members, places) = same(&OTHER_EARLIEST);
     assert_eq!(members, [vec!["m0@x"], vec!["m1@x", "m2@x"]]);
     assert_eq!(places, ["m0@x", "m1@x in -", "m2@x in -"]);
+    // B and A are at one moment: A's lower Message-ID makes `gone` about
+    // Invoice, whichever was linked first, and M0 joins it.
+    let (members, places) = same(&SAME_DATE_CHILDREN);
+    assert_eq!(members, [vec!["a@x", "b@x", "m0@x"]]);
+    assert_eq!(places, ["a@x in -", "b@x in -", "m0@x in -"]);
 }
 
 #[test]
@@ -304,6 +377,45 @@ fn an_original_anywhere_below_a_top_keeps_its_thread_apart() {
             "y@x in m0@x"
         ]
     );
+    // Three levels below an empty container.
+    let (members, places) = same(&THREE_DOWN);
+    assert_eq!(
+        members,
+        [vec!["a@x"], vec!["c1@x", "c2@x", "d1@x", "m0@x", "y@x"]]
+    );
+    assert_eq!(
+        places,
+        [
+            "a@x",
+            "c1@x in -",
+            "c2@x in -",
+            "d1@x in c1@x",
+            "m0@x in d1@x",
+            "y@x in m0@x"
+        ]
+    );
+    // Under the child after a branch three deep: the walk climbs back up
+    // from E1 to `gone` to reach C2.
+    let (members, places) = same(&DEEP_BRANCH_FIRST);
+    assert_eq!(
+        members,
+        [
+            vec!["a@x"],
+            vec!["c1@x", "c2@x", "d1@x", "e1@x", "m0@x", "y@x"]
+        ]
+    );
+    assert_eq!(
+        places,
+        [
+            "a@x",
+            "c1@x in -",
+            "c2@x in -",
+            "d1@x in c1@x",
+            "e1@x in d1@x",
+            "m0@x in c2@x",
+            "y@x in m0@x"
+        ]
+    );
 }
 
 #[test]
@@ -330,12 +442,39 @@ fn a_missing_message_id_ranks_ahead_of_every_id_at_its_date() {
 }
 
 #[test]
+fn a_tie_at_one_moment_goes_by_the_headers_not_the_input_order() {
+    // Neither original has a Message-ID: the Subject as given decides.
+    let (members, places) = same(&NO_ID_TAGGED);
+    assert_eq!(
+        members,
+        [vec!["Invoice@1", "r@x"], vec!["[list] Invoice@1"]]
+    );
+    assert_eq!(
+        places,
+        ["Invoice@1", "[list] Invoice@1", "r@x in Invoice@1"]
+    );
+    // One Subject too: References with no ID decide, and then an
+    // In-Reply-To with none.
+    let plain = mail("", "", "Invoice", 1);
+    let r = mail("<r@x>", "", "Re: Invoice", 2);
+    let others = [
+        mail("", "(none)", "Invoice", 1),
+        replying(mail("", "", "Invoice", 1), "unknown"),
+    ];
+    for other in others {
+        for order in orders(&[plain, other, r]) {
+            assert_eq!(parent_of(&order, "<r@x>"), Some(plain), "{order:?}");
+        }
+    }
+}
+
+#[test]
 fn every_case_threads_the_same_in_every_order() {
     let cut = ThreadLimits {
         max_references: 0,
         ..ThreadLimits::default()
     };
-    let cases: [&[Mail<'_>]; 16] = [
+    let cases: [&[Mail<'_>]; 22] = [
         &TWO_ORIGINALS,
         &MADE_FIRST,
         &ONE_MOMENT,
@@ -352,6 +491,12 @@ fn every_case_threads_the_same_in_every_order() {
         &IN_REPLY_TO_NAMES_A_PARENT,
         &MARKED_UNDER_EMPTY,
         &NO_ID,
+        &NO_ID_CHILDREN,
+        &DUPLICATE_ID_CHILDREN,
+        &NO_ID_TAGGED,
+        &SAME_DATE_CHILDREN,
+        &DEEP_BRANCH_FIRST,
+        &THREE_DOWN,
     ];
     for mails in cases {
         same(mails);
