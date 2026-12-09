@@ -100,7 +100,7 @@ fn sizes_outside_what_fat32_can_be() {
     let l = plan(512, 66_601).unwrap();
     assert_eq!((l.sectors_per_cluster, l.clusters), (1, 65_535));
     // 4096-byte sectors: the table's row passes at 8,326 sectors, the clusters
-    // (one sector each) do not: under 65,525 of them.
+    // (one sector each) do not: under 65,526 of them.
     for sectors in [0u64, 1, 8_326, 8_327, 20_000, 65_524] {
         assert_eq!(plan(4096, sectors), Err(Error::TooSmall), "{sectors}");
     }
@@ -119,6 +119,32 @@ fn sizes_outside_what_fat32_can_be() {
     // 268,435,445 of them is 8 TiB.
     assert!(plan(4096, 2_147_483_647).is_ok());
     assert_eq!(plan(4096, 2_200_000_000), Err(Error::TooLarge));
+}
+
+#[test]
+fn fat32_starts_at_65526_clusters_where_fatfs_stops_counting_fat16() {
+    // fatgen103 makes 65,525 clusters FAT32, but FatFs counts 65,525 and under
+    // as FAT16 (MAX_FAT16, 0xFFF5) and so refuses to mount a FAT32 volume of
+    // 65,525 (its BPB_RootEntCnt is 0, which FatFs does not take for FAT16):
+    // refused here, and 65,526 taken. 66,589 sectors of 512 with 1-sector
+    // clusters: 66,557 after the reserved, a FAT of 516 sectors, 65,525.
+    assert_eq!(Layout::new(512, 66_589, 1, 32), Err(Error::TooSmall));
+    let l = Layout::new(512, 66_590, 1, 32).unwrap();
+    assert_eq!((l.fat_sectors, l.clusters), (516, 65_526));
+    // 4096-byte sectors, through plan: 65,687 sectors are 65,655 after the
+    // reserved, a FAT of 65 sectors, 65,525 clusters; one more is 65,526.
+    assert_eq!(plan(4096, 65_687), Err(Error::TooSmall));
+    let l = plan(4096, 65_688).unwrap();
+    assert_eq!(
+        (l.sectors_per_cluster, l.fat_sectors, l.clusters),
+        (1, 65, 65_526)
+    );
+    // A format refuses it before a write.
+    let mut d = Count::new(4096, 65_687);
+    assert_eq!(format(&mut d, &OPTS), Err(Error::TooSmall));
+    assert_eq!((d.writes, d.flushes), (0, 0));
+    let mut d = Count::new(4096, 65_688);
+    assert_eq!(format(&mut d, &OPTS).unwrap().clusters, 65_526);
 }
 
 #[test]
@@ -369,7 +395,9 @@ fn formatting_the_largest_volume_allocates_nothing_and_writes_inside_it() {
             + u64::from(l.sectors_per_cluster)
             + 2;
         assert_eq!(d.writes, want, "{ss} {sectors}");
-        assert_eq!(d.flushes, 5);
+        // A flush after the last sector's zeros, sector 0's, the rest of the
+        // zeros, the FATs and root, the boot sector and its backup.
+        assert_eq!(d.flushes, 6);
         // The tail does not reach the root cluster or the FATs.
         assert!(sectors - tail > l.data_start() + u64::from(l.sectors_per_cluster));
         assert!(!d.bad_len);
