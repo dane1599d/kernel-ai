@@ -1,0 +1,17 @@
+[package]
+name = "kaimagnify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaimagnify, the magnifier's geometry (P6 plan A-3): full-screen and lens
+# modes, zoom from 1x to 16x in steps, a view that follows the pointer, the
+# text caret or keyboard focus (whichever moved last), the source rectangle
+# clamped to the screen, a lens that stays on the screen, and the map from a
+# point in the zoomed view back to the screen pixel. Pure integer arithmetic,
+# no pixels. no_std, no alloc, no dependencies; host-tested.
+[lib]
+doctest = false
+
+[dependencies]
