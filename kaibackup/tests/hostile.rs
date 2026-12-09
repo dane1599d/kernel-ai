@@ -301,7 +301,8 @@ fn a_source_rewritten_after_verifying_is_refused_when_read() {
     // The length field changed (a chunk cut in two keeps its bytes).
     let mut t = s.clone();
     t[c1] = 4;
-    assert!(read(&t, 1).0.is_err());
+    // "hell" against the hash of "hello".
+    assert_eq!(read(&t, 1).0, Err(ReadError::Backup(Error::ChunkHash)));
 }
 
 #[test]
@@ -413,6 +414,79 @@ fn lengths_that_do_not_fit_their_fields_are_refused_not_cut() {
     let mut r = Raw::new();
     r.dir("d");
     assert!(verify(&r.end()[..], &l).is_ok());
+}
+
+#[test]
+fn paths_and_targets_of_exactly_65535_bytes_are_accepted() {
+    let l = Limits {
+        max_path: 65_535,
+        max_path_bytes: u64::MAX,
+        ..lim()
+    };
+    // 256 names of 255 bytes: 65,535 with the slashes between.
+    let names: Vec<String> = (0..256)
+        .map(|i| format!("{i:03}{}", "n".repeat(252)))
+        .collect();
+    let long = names.join("/");
+    assert_eq!(long.len(), 65_535);
+    let mut out = vec![];
+    let mut e = kaibackup::Encoder::new(l, |b| out.extend_from_slice(b));
+    for i in 1..256 {
+        e.dir(&names[..i].join("/"), 0o755, 0).unwrap();
+    }
+    e.file(&long, 0o644, 0, 3).unwrap();
+    e.data(b"abc").unwrap();
+    e.symlink("l", &long, 0o777, 0).unwrap();
+    // One byte more is refused, as path and as target.
+    assert_eq!(e.dir(&format!("{long}x"), 0, 0), Err(Error::BadPath));
+    assert_eq!(
+        e.symlink("m", &format!("{long}x"), 0, 0),
+        Err(Error::BadTarget)
+    );
+    let (count, _) = e.finish().unwrap();
+    assert_eq!(count, 257);
+    let p = verify(&out[..], &l).unwrap();
+    assert_eq!(p.entries.len(), 257);
+    assert_eq!(p.entries[255].path, long);
+    assert_eq!(p.entries[256].path, "l");
+    // The default limits refuse them.
+    assert!(verify(&out[..], &lim()).is_err());
+}
+
+#[test]
+fn a_source_cut_short_after_verifying_allocates_nothing_for_the_chunk() {
+    let l = Limits {
+        max_chunk: 4 << 20,
+        ..lim()
+    };
+    let mut out = vec![];
+    let mut e = kaibackup::Encoder::new(l, |b| out.extend_from_slice(b));
+    e.file("f", 0o644, 0, 3 << 20).unwrap();
+    e.data(&vec![7; 3 << 20]).unwrap();
+    e.finish().unwrap();
+    let p = verify(&out[..], &l).unwrap();
+    let mut buf = Vec::new();
+    let r = p.read_file(&out[..200], 0, &mut buf, |_| -> Result<(), ()> { panic!() });
+    assert_eq!(r, Err(ReadError::Backup(Error::Source)));
+    assert_eq!(buf.capacity(), 0);
+}
+
+#[test]
+fn readme_and_readme_in_one_directory_need_fold_case_off_on_both_sides() {
+    let off = Limits {
+        fold_case: false,
+        ..lim()
+    };
+    let mut out = vec![];
+    let mut e = kaibackup::Encoder::new(off, |b| out.extend_from_slice(b));
+    e.file("README", 0o644, 0, 0).unwrap();
+    e.file("readme", 0o644, 0, 0).unwrap();
+    e.finish().unwrap();
+    assert!(verify(&out[..], &off).is_ok());
+    assert_eq!(verify(&out[..], &lim()).unwrap_err(), Error::Duplicate);
+    let mut e = kaibackup::Encoder::new(lim(), |_| {});
+    e.file("README", 0o644, 0, 0).unwrap();
+    assert_eq!(e.file("readme", 0o644, 0, 0), Err(Error::Duplicate));
 }
 
 #[test]
