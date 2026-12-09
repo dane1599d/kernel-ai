@@ -1,0 +1,14 @@
+[package]
+name = "kaistorage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Web storage's model (plan P6 B-13): localStorage and sessionStorage for the
+# browser app, the host half. Partitions are keyed by an opaque type the caller
+# gives (site and origin, and for sessionStorage the browsing session too), so
+# this crate builds on neither webnet nor weburl. no_std with alloc, no
+# dependencies; host-tested.
+[lib]
+doctest = false

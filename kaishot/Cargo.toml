@@ -1,0 +1,18 @@
+[package]
+name = "kaishot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaishot, the host half of screenshots (P6 plan D-3): the pick of a region, a
+# window or the screen as a small state machine over pointer events in physical
+# pixels, the crop of a framebuffer (with a stride) to RGBA, its PNG through
+# kaimedia, and the file name "Screenshot YYYY-MM-DD HHMMSS.png" from caller UTC
+# seconds, with " (2)" to " (99)" on a collision and then a refusal. Rectangles
+# are plain data (no deskgeom). Host-tested only; no app uses it yet.
+[lib]
+doctest = false
+
+[dependencies]
+kaimedia = { path = "../kaimedia" }
