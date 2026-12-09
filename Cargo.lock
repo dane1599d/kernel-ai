@@ -2001,6 +2001,13 @@ name = "kaintp"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaiomnibox"
+version = "0.1.0-dev"
+dependencies = [
+ "weburl",
+]
+
+[[package]]
 name = "kaipdf"
 version = "0.1.0-dev"
 dependencies = [

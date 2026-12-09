@@ -1,0 +1,78 @@
+//! Memory follows the text: a refused or blocked input asks for nothing, and a
+//! decision asks for a small multiple of the input.
+
+use kaiomnibox::{SearchTemplate, decide};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+struct Counting;
+thread_local! {
+    static ASKED: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        ASKED.with(|a| a.set(a.get() + l.size()));
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        ASKED.with(|a| a.set(a.get() + n));
+        unsafe { System.realloc(p, l, n) }
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+fn asked(f: impl FnOnce()) -> usize {
+    ASKED.with(|a| a.set(0));
+    f();
+    ASKED.with(Cell::get)
+}
+
+#[test]
+fn refusals_ask_for_nothing() {
+    let tpl = SearchTemplate::new("https://s.test/?q=%s").unwrap();
+    let huge = "a".repeat(64 * 1024);
+    let js = format!("javascript:{}", "x".repeat(30_000));
+    let tabbed = format!("{}java\tscript:alert(1)", " ".repeat(10_000));
+    let ftp = "ftp://example.com/x".to_string();
+    for s in [
+        huge,
+        js,
+        tabbed,
+        ftp,
+        String::new(),
+        "   ".into(),
+        "?".into(),
+    ] {
+        assert_eq!(asked(|| assert!(decide(&s, &tpl).is_err())), 0, "{:.20}", s);
+    }
+}
+
+#[test]
+fn a_decision_asks_for_memory_linear_in_the_input() {
+    let tpl = SearchTemplate::new("https://s.test/?q=%s").unwrap();
+    // A search of N bytes: encoded (up to 3x), built, and parsed into a URL,
+    // each a pass with a few copies; what matters is that it is linear, with
+    // a bounded constant, not what the constant is.
+    let cost = |n: usize| {
+        let q = "ab cd ".repeat(n / 6);
+        asked(|| assert!(decide(&q, &tpl).is_ok()))
+    };
+    let (small, big) = (cost(7_500), cost(30_000));
+    assert!(big < 4 * small + 8192, "{small} {big}");
+    assert!(big < 40 * 30_000, "{big}");
+    let url = |n: usize| {
+        let u = format!("https://example.com/{}", "a".repeat(n));
+        asked(|| assert!(decide(&u, &tpl).is_ok()))
+    };
+    let (small, big) = (url(7_500), url(30_000));
+    assert!(big < 4 * small + 8192, "{small} {big}");
+    assert!(big < 16 * 30_000, "{big}");
+    // A short one is small.
+    assert!(asked(|| assert!(decide("example.com", &tpl).is_ok())) < 1024);
+}
