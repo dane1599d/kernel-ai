@@ -1,0 +1,13 @@
+[package]
+name = "weburl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# P6 groundwork (plan 4.1 B-13): a WHATWG URL Standard parser, serializer and
+# the URL API's setters, sans-IO, for the crates that need a full URL (B-3,
+# B-6, B-9). `no_std` with `alloc`, no dependencies; host-tested. UTS 46
+# mapping is a later row: a non-ASCII domain is refused as needing it.
+[lib]
+doctest = false

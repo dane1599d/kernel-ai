@@ -6,7 +6,7 @@
 //! the whole system there: `kai-data` on the boot disk, and `updated`
 //! writing a slot of it.
 
-use super::{TestCase, UpdateDisk, case};
+use super::{FORBID, ROOM_WARNING, TestCase, UpdateDisk, case};
 use crate::blklog::Data;
 use crate::disk::Fixture;
 
@@ -89,9 +89,29 @@ const fn slot(
         slots: true,
         four_k: true,
         boot_nvme: nvme,
+        forbid: if nvme { NVME_FORBID } else { FORBID },
         ..case(name, cmdline)
     }
 }
+
+/// What a boot whose disks are NVMe logs as it resets (`nvme::shutdown`,
+/// plan 6.4 H-2): QEMU's controller finishes a normal shutdown at once.
+const NVME_DOWN: &str = "shut down normally in ";
+/// The NVMe cases' forbid: the base list, and every way a shutdown can fall
+/// short of a clean one.
+const NVME_FORBID: &[&str] = &[
+    "pkg: FAIL",
+    "cannot ask yet",
+    "dropped a result",
+    "did not reach the app",
+    "supervision: supervisor died",
+    ROOM_WARNING,
+    "a command holds it",
+    "out of time; not shut down",
+    "held elsewhere",
+    "FLUSH failed",
+    "abrupt shutdown",
+];
 
 /// R's first boot of a fresh slot disk.
 const INSTALL: &[&str] = &[
@@ -100,6 +120,14 @@ const INSTALL: &[&str] = &[
     "slots: R arms kai-a (trial)",
     "slots: next boot kai-a",
 ];
+/// [`INSTALL`] on NVMe, whose reset shuts the controllers down first.
+const INSTALL_NVME: &[&str] = &[
+    "slots: booted recovery (record missing)",
+    "slots: in R with no record: installed release 1 in kai-a and kai-b as trials",
+    "slots: R arms kai-a (trial)",
+    "slots: next boot kai-a",
+    NVME_DOWN,
+];
 /// A's first boot, which commits it.
 const A_COMMITS: &[&str] = &[
     "block: kai-a is ",
@@ -107,6 +135,15 @@ const A_COMMITS: &[&str] = &[
     "slots: up in kai-a (trial, 2 tries left)",
     "slots: committed kai-a",
     "slots: next boot kai-a",
+];
+/// [`A_COMMITS`] on NVMe, whose reset shuts the controllers down first.
+const A_COMMITS_NVME: &[&str] = &[
+    "block: kai-a is ",
+    "slots: booted kai-a (record read)",
+    "slots: up in kai-a (trial, 2 tries left)",
+    "slots: committed kai-a",
+    "slots: next boot kai-a",
+    NVME_DOWN,
 ];
 const SLOT_A: TestCase = slot(
     "slot-4k (2: kai-a commits)",
@@ -118,7 +155,7 @@ const SLOT_A_NVME: TestCase = slot(
     "slot-4k-nvme (2: kai-a commits)",
     "test=slot slot-do=commit panic=reset",
     true,
-    A_COMMITS,
+    A_COMMITS_NVME,
 );
 
 /// Part C: the whole system on disks of 4 KiB blocks. The boot disk holds
@@ -201,7 +238,7 @@ const OS_NVME_2: TestCase = TestCase {
         "os-4k-nvme (2: kai-a commits)",
         SLOT_A.cmdline,
         true,
-        A_COMMITS,
+        A_COMMITS_NVME,
     )
 };
 
@@ -215,6 +252,13 @@ const B_UP: &[&str] = &[
     "slots: booted kai-b (record read)",
     "slots: up in kai-b (trial, 2 tries left)",
     "slots: next boot kai-b",
+];
+/// [`B_UP`] on NVMe, whose reset shuts the controllers down first.
+const B_UP_NVME: &[&str] = &[
+    "slots: booted kai-b (record read)",
+    "slots: up in kai-b (trial, 2 tries left)",
+    "slots: next boot kai-b",
+    NVME_DOWN,
 ];
 const UPDATE_3: TestCase = TestCase {
     data: Some(VIRTIO),
@@ -245,7 +289,7 @@ const STAGE_3: TestCase = slot(
     "stage-4k-nvme (3: kai-b boots its trial)",
     "test=slot panic=reset",
     true,
-    B_UP,
+    B_UP_NVME,
 );
 const STAGE_2: TestCase = TestCase {
     then: Some(&STAGE_3),
@@ -258,6 +302,7 @@ const STAGE_2: TestCase = TestCase {
             "updated: SLOT_WRITE refuses the active slot, and R from a trial slot",
             "updated: staged B as release 2: ",
             "update: restarting into kai-b",
+            NVME_DOWN,
         ],
     )
 };
@@ -271,7 +316,7 @@ pub(super) const CASES: &[TestCase] = &[
     TestCase {
         then: Some(&OS_NVME_2),
         resets: true,
-        ..os("os-4k-nvme", "test=slot panic=reset", true, INSTALL)
+        ..os("os-4k-nvme", "test=slot panic=reset", true, INSTALL_NVME)
     },
     TestCase {
         then: Some(&UPDATE_2),
@@ -280,7 +325,7 @@ pub(super) const CASES: &[TestCase] = &[
     },
     TestCase {
         then: Some(&STAGE_2),
-        ..slot("stage-4k-nvme", "test=slot panic=reset", true, INSTALL)
+        ..slot("stage-4k-nvme", "test=slot panic=reset", true, INSTALL_NVME)
     },
     TestCase {
         then: Some(&SLOT_A),
@@ -288,7 +333,7 @@ pub(super) const CASES: &[TestCase] = &[
     },
     TestCase {
         then: Some(&SLOT_A_NVME),
-        ..slot("slot-4k-nvme", "test=slot panic=reset", true, INSTALL)
+        ..slot("slot-4k-nvme", "test=slot panic=reset", true, INSTALL_NVME)
     },
     TestCase {
         then: Some(&NVME_2),

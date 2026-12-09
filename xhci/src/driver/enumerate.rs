@@ -5,14 +5,16 @@
 //! powered and reset with hub class requests, and what is behind it is set up in
 //! turn, down to [`MAX_TIERS`] hubs deep.
 
-use super::{Controller, Decode, Device, DeviceKind, Endpoint, RESET_TIMEOUT_NS, Recovery};
+use super::{
+    Controller, Decode, Device, DeviceKind, Endpoint, RESET_TIMEOUT_NS, Recovery, StorageId,
+};
 use crate::context::{self, Endpoint as EndpointContext, Hub, Path};
 use crate::descriptor::{self, Configuration, HidInterface, MAX_HID, PortStatus};
 use crate::hal::{Dma, Hal};
 use crate::regs::{port, speed};
 use crate::ring::{self, Producer};
 use crate::trb::Trb;
-use crate::{Error, PAGE, hid};
+use crate::{Error, PAGE, hid, storage};
 
 /// Settle time after power-up or a connect (USB 2.0 TATTDB, 100 ms) and after
 /// a reset (TRSTRCY, 10 ms).
@@ -44,6 +46,8 @@ pub struct Attached {
     pub kinds: [Option<DeviceKind>; MAX_HID],
     /// For a hub, its number of ports.
     pub hub_ports: Option<u8>,
+    /// For a Bulk-Only mass storage stick, its handle.
+    pub storage: Option<StorageId>,
 }
 
 /// What happened on one connected root port.
@@ -159,7 +163,7 @@ impl<H: Hal> Controller<H> {
     }
 
     /// A zeroed page: a detached device's, or a new one.
-    fn page(&mut self) -> Result<Dma, Error> {
+    pub(super) fn page(&mut self) -> Result<Dma, Error> {
         if let Some(mut page) = self.spare.iter_mut().find_map(Option::take) {
             let len = page.len();
             page.zero(0, len);
@@ -246,10 +250,14 @@ impl<H: Hal> Controller<H> {
             ),
         )?;
         let total = descriptor::configuration_length(&head)?.min(READ_BYTES as u16);
-        let config = Configuration::parse(&self.read(
+        let bytes = self.read(
             index,
             descriptor::get_descriptor(descriptor::CONFIGURATION, 0, total),
-        )?)?;
+        )?;
+        let config = Configuration::parse(&bytes)?;
+        // A stick is bound only when it has no HID interface the driver keeps:
+        // one configuration's endpoints are added by one Configure Endpoint.
+        let stick = storage::find(&bytes).filter(|_| config.interfaces().next().is_none());
         if device.class == descriptor::CLASS_HUB {
             return self.attach_hub(index, speed, path, tier, &device, &config, report);
         }
@@ -259,7 +267,19 @@ impl<H: Hal> Controller<H> {
                 .decode_for(index, interface)
                 .map(|decode| (*interface, decode));
         }
-        self.control(index, descriptor::set_configuration(config.value))?;
+        // A stick's endpoints are configured on the host before the device
+        // is (xHCI 4.3.5).
+        let storage = match stick {
+            Some(found) => self.bind_storage(index, speed, &path, &found)?,
+            None => None,
+        };
+        if let Err(error) = self.control(index, descriptor::set_configuration(config.value)) {
+            // The device did not take its configuration: no stick to hand out.
+            if let Some(id) = storage {
+                self.forget_stick(id);
+            }
+            return Err(error);
+        }
         let mut kinds = [None; MAX_HID];
         for (at, (interface, decode)) in chosen.iter().flatten().enumerate() {
             // Both are optional for a device: a stall or another error code
@@ -279,6 +299,7 @@ impl<H: Hal> Controller<H> {
             product: device.product,
             kinds,
             hub_ports: None,
+            storage,
         })
     }
 
@@ -365,6 +386,7 @@ impl<H: Hal> Controller<H> {
             product: device.product,
             kinds: [None; MAX_HID],
             hub_ports: Some(hub.ports),
+            storage: None,
         };
         let ports = hub.ports.min(descriptor::MAX_HUB_PORTS);
         if let Some(device) = self.devices[index].as_mut() {

@@ -1,9 +1,10 @@
 name: kaiaudio gate
 
-# P6 plan M-5's host gate for `kaiaudio` (Ogg Vorbis and FLAC decoding): clips
-# made on the runner by kaiaudio/ci/make_clips.py, encoded by the reference
-# `flac` and `oggenc`, decoded by kaiaudio and, for Vorbis, by the reference
-# `oggdec`. FLAC must equal the source PCM bit for bit; Vorbis must be the same
+# P6 plan M-5's host gate for `kaiaudio` (Ogg Vorbis, FLAC and WAVE decoding):
+# clips made on the runner by kaiaudio/ci/make_clips.py (WAVs from Python's
+# `wave` module, with their source PCM), encoded by the reference `flac` and
+# `oggenc`, decoded by kaiaudio and, for Vorbis, by the reference `oggdec`.
+# FLAC and WAVE must equal the source PCM bit for bit; Vorbis must be the same
 # length as libvorbis's and within the bound in kaiaudio/tests/reference.rs.
 # No clip is committed and nothing is uploaded: the numbers are in this job's
 # log. Runs on a GitHub runner, never on a developer's PC.
@@ -52,8 +53,7 @@ jobs:
           oggenc --quiet -q 8 -o stereo48.ogg stereo48.wav
           oggenc --quiet -q 5 -o hot44.ogg hot44.wav
           oggenc --quiet -q 3 -o tiny22.ogg tiny22.wav
-          cp stereo44.wav low44.wav
-          oggenc --quiet -q 0 -o low44.ogg low44.wav
+          oggenc --quiet -q 0 -o low44.ogg stereo44.wav
           for f in *.ogg; do
             oggdec --quiet -R -b 16 -e 0 -s 1 -o "${f%.ogg}.ref" "$f"
           done

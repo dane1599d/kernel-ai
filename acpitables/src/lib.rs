@@ -85,6 +85,11 @@ pub struct Platform {
     pub reset: Option<fadt::Reset>,
     /// The FADT says the machine has no 8042 keyboard controller.
     pub no_8042: bool,
+    /// The FADT says the machine has no CMOS RTC (IAPC_BOOT_ARCH bit 5).
+    pub no_cmos_rtc: bool,
+    /// The CMOS byte the FADT names as the RTC's century register, when it
+    /// names a byte of CMOS RAM (0x0E to 0x7F).
+    pub rtc_century: Option<u8>,
     /// The FADT's ACPI PM timer: the reference clock when there is no HPET.
     pub pm_timer: Option<fadt::PmTimer>,
     /// The IVRS, if the firmware has one: the AMD IOMMUs ([`ivrs`]).

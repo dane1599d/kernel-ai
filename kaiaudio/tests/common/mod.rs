@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod vorbis;
+pub mod wav;
 
 pub struct Bits {
     pub out: Vec<u8>,

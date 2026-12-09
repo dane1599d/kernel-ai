@@ -97,7 +97,19 @@ pub fn apply_mask(data: &mut [u8], mask: [u8; 4], pos: usize) {
 /// Appends one frame (no reserved bits) with the shortest length form, masked
 /// when `mask` is given.
 pub fn write(out: &mut Vec<u8>, fin: bool, opcode: u8, payload: &[u8], mask: Option<[u8; 4]>) {
-    out.push(u8::from(fin) << 7 | (opcode & 0x0f));
+    write_rsv(out, fin, 0, opcode, payload, mask);
+}
+
+/// [`write`] with the reserved bits `rsv` (RSV1 is 0b100) set.
+pub fn write_rsv(
+    out: &mut Vec<u8>,
+    fin: bool,
+    rsv: u8,
+    opcode: u8,
+    payload: &[u8],
+    mask: Option<[u8; 4]>,
+) {
+    out.push(u8::from(fin) << 7 | (rsv & 7) << 4 | (opcode & 0x0f));
     let m = if mask.is_some() { 0x80 } else { 0 };
     let n = payload.len();
     if n < 126 {

@@ -42,6 +42,7 @@ netcore = { path = "../netcore" }
 netdest = { path = "../netdest" }
 nvme = { path = "../nvme" }
 pci = { path = "../pci" }
+rtc = { path = "../rtc" }
 sched = { path = "../sched" }
 supervise = { path = "../supervise" }
 termcore = { path = "../termcore" }

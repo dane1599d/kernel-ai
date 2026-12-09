@@ -280,6 +280,16 @@ impl<H: Hal> Controller<H> {
                 self.give_back(endpoint.ring_mem);
             }
         }
+        for at in 0..self.sticks.len() {
+            if self.sticks[at].as_ref().is_some_and(|s| s.device == index)
+                && let Some(stick) = self.sticks[at].take()
+                && freed
+            {
+                for page in stick.into_pages() {
+                    self.give_back(page);
+                }
+            }
+        }
         if freed {
             for page in [
                 device.output,

@@ -25,6 +25,8 @@ diskmap = { path = "../diskmap" }
 kaifs = { path = "../kaifs" }
 installer = { path = "../installer" }
 kaimem = { path = "../kaimem" }
+# The page probes' stand-in OS keeps a profile apply as a change (actbench/page_host.rs).
+kaiprofile = { path = "../kaiprofile" }
 kaipkg = { path = "../kaipkg", features = ["online"] }
 kaiagent = { path = "../kaiagent" }
 # `release-repo` checks the founder's signatures and reads their PEM keys with it
