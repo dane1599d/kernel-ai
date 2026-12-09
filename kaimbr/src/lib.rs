@@ -1,4 +1,5 @@
-//! MBR partition tables, read without the standard library. Sans-IO: a
+//! MBR partition tables, read without the standard library (and, in `write`,
+//! a one-partition table written). Sans-IO: a
 //! [`Reader`] says which sector it wants next (LBA 0, then each EBR of an
 //! extended partition) and the caller reads it and passes it in; [`read_table`]
 //! does that loop for a caller with a read function. Read-only: nothing here
@@ -29,10 +30,12 @@ extern crate alloc;
 mod kind;
 mod probe;
 mod reader;
+mod write;
 
 pub use kind::{Kind, kind_of};
 pub use probe::{BpbFault, Found, Probe, probe};
 pub use reader::{Reader, Step, read_table};
+pub use write::{DEFAULT_ALIGNMENT, MAX_DISK_BYTES, Mbr, Spec, WriteError, write_mbr};
 
 use alloc::vec::Vec;
 
