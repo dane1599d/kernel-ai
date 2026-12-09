@@ -50,8 +50,9 @@ pub fn crop(f: &Frame<'_>, r: Rect) -> Result<Vec<u8>, Error> {
     if x + u64::from(r.w) > u64::from(f.width) || y + u64::from(r.h) > u64::from(f.height) {
         return Err(Error::Outside);
     }
-    let row = r.w as usize * 4;
-    let mut out = Vec::with_capacity(row * r.h as usize);
+    let row = (r.w as usize).checked_mul(4).ok_or(Error::TooBig)?;
+    let total = row.checked_mul(r.h as usize).ok_or(Error::TooBig)?;
+    let mut out = Vec::with_capacity(total);
     for line in 0..r.h as usize {
         // In the buffer: `check` proved the last row's end, this row is inside.
         let at = (y as usize + line) * f.stride + x as usize * 4;
@@ -60,10 +61,27 @@ pub fn crop(f: &Frame<'_>, r: Rect) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// `r` of the frame as a PNG.
+/// What a screenshot may be: one 8K screen (7680 x 4320 is 33.2 million pixels,
+/// past kaimedia's default of 32 million) and a little more, and a PNG of up to
+/// 128 MiB. Past it is [`Error::TooBig`], said before any pixel is copied.
+pub const LIMITS: EncodeLimits = EncodeLimits {
+    max_side: 16_384,
+    max_pixels: 40_000_000,
+    max_output: 128 << 20,
+};
+
+/// `r` of the frame as a PNG, within [`LIMITS`].
 pub fn png(f: &Frame<'_>, r: Rect) -> Result<Vec<u8>, Error> {
+    // The sizes are the rectangle's own, so they are checked first: a refusal
+    // must not cost the copy.
+    if r.w > LIMITS.max_side
+        || r.h > LIMITS.max_side
+        || u64::from(r.w) * u64::from(r.h) > LIMITS.max_pixels
+    {
+        return Err(Error::TooBig);
+    }
     let px = crop(f, r)?;
-    encode_png(r.w, r.h, Layout::Rgba8, &px, &EncodeLimits::default()).map_err(|e| match e {
+    encode_png(r.w, r.h, Layout::Rgba8, &px, &LIMITS).map_err(|e| match e {
         EncodeError::Empty => Error::Empty,
         EncodeError::TooBig(_) | EncodeError::Output(_) => Error::TooBig,
         _ => Error::Encode,

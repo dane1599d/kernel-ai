@@ -92,6 +92,19 @@ fn a_refused_crop_asks_for_nothing() {
     ] {
         assert!(crop(&f, rc).is_err());
     }
+    // Too big for a PNG: refused before the copy, though the frame has the room.
+    assert!(
+        kaishot::frame::png(
+            &f,
+            Rect {
+                x: 0,
+                y: 0,
+                w: u32::MAX,
+                h: 2
+            }
+        )
+        .is_err()
+    );
     let short = Frame {
         rgba: &px[..7],
         ..f

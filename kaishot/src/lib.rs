@@ -75,12 +75,12 @@ pub enum Step {
     /// A rectangle to outline now (a drag in progress, or the window under the
     /// pointer); always inside the screen and not empty.
     Preview(Rect),
-    /// The pick is made. Inside the screen, not empty. Further events change
-    /// nothing.
+    /// The pick is made, once. Inside the screen, not empty.
     Done(Rect),
-    /// Esc. Further events change nothing.
+    /// Esc, once.
     Cancelled,
-    /// A drag ended with nothing in it (no distance, or all off the screen).
+    /// A drag ended with nothing in it (a click with no drag, or all off the
+    /// screen).
     /// The picker is ready for another.
     Empty,
 }
@@ -138,7 +138,6 @@ pub struct Picker<'a> {
     mode: Mode,
     windows: &'a [Rect],
     state: State,
-    last: Step,
 }
 
 impl<'a> Picker<'a> {
@@ -158,7 +157,6 @@ impl<'a> Picker<'a> {
             mode,
             windows,
             state: State::Idle,
-            last: Step::Idle,
         })
     }
 
@@ -178,32 +176,46 @@ impl<'a> Picker<'a> {
         self.windows.iter().rev().find(on)?.clip(self.screen)
     }
 
-    /// The rectangle between two corners, either way round, cut to the screen.
+    /// The rectangle a drag from `a` to `b` covers, either way round: both
+    /// corner pixels are in it (a drag from 0 to 799 is 800 wide, all of an
+    /// 800-pixel screen, and a pointer that clamps at the last pixel can
+    /// reach it). A press and release at one point is a click, not a drag, and
+    /// is nothing. A drag with both ends off the same side covers nothing; one
+    /// end off the screen is cut at the edge.
     fn between(&self, a: (i32, i32), b: (i32, i32)) -> Option<Rect> {
-        let c = |v: i32, max: u32| i64::from(v).clamp(0, i64::from(max));
-        let (x0, x1) = (c(a.0, self.screen.0), c(b.0, self.screen.0));
-        let (y0, y1) = (c(a.1, self.screen.1), c(b.1, self.screen.1));
-        let (w, h) = ((x0 - x1).unsigned_abs(), (y0 - y1).unsigned_abs());
-        if w == 0 || h == 0 {
+        if a == b {
             return None;
         }
-        // Inside 0..=screen, and `new` kept the screen inside i32.
+        // One axis: the first pixel and the count, or none.
+        let span = |p: i32, q: i32, side: u32| -> Option<(i64, u32)> {
+            let (p, q) = (i64::from(p), i64::from(q));
+            let side = i64::from(side);
+            let (lo, hi) = (p.min(q), p.max(q));
+            if hi < 0 || lo >= side {
+                return None;
+            }
+            let (lo, hi) = (lo.max(0), hi.min(side - 1));
+            Some((lo, (hi - lo + 1) as u32))
+        };
+        let (x, w) = span(a.0, b.0, self.screen.0)?;
+        let (y, h) = span(a.1, b.1, self.screen.1)?;
+        // Inside the screen, and `new` kept the screen inside i32.
         Some(Rect {
-            x: x0.min(x1) as i32,
-            y: y0.min(y1) as i32,
-            w: w as u32,
-            h: h as u32,
+            x: x as i32,
+            y: y as i32,
+            w,
+            h,
         })
     }
 
-    /// Takes one event.
+    /// Takes one event. After a pick (`Done`) or a `Cancelled` the picker is
+    /// over and every event is `Idle`, so a caller that acts on each `Done` acts
+    /// once.
     pub fn event(&mut self, ev: Event) -> Step {
-        if matches!(self.last, Step::Done(_) | Step::Cancelled) {
-            return self.last;
+        if matches!(self.state, State::Over) {
+            return Step::Idle;
         }
-        let step = self.next(ev);
-        self.last = step;
-        step
+        self.next(ev)
     }
 
     fn next(&mut self, ev: Event) -> Step {

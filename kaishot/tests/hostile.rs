@@ -24,11 +24,9 @@ fn drag(p: &mut Picker, a: (i32, i32), b: (i32, i32)) -> Step {
 fn a_drag_of_no_distance_is_empty_and_the_picker_goes_on() {
     let mut p = region();
     assert_eq!(drag(&mut p, (10, 10), (10, 10)), Step::Empty);
-    assert_eq!(drag(&mut p, (10, 10), (10, 90)), Step::Empty);
-    assert_eq!(drag(&mut p, (10, 10), (90, 10)), Step::Empty);
     assert_eq!(
         drag(&mut p, (10, 10), (20, 20)),
-        Step::Done(r(10, 10, 10, 10))
+        Step::Done(r(10, 10, 11, 11))
     );
 }
 
@@ -42,7 +40,7 @@ fn a_drag_past_the_screen_is_cut_to_it_or_empty() {
     let mut p = region();
     assert_eq!(
         drag(&mut p, (i32::MIN, i32::MAX), (700, 100)),
-        Step::Done(r(0, 100, 700, 500))
+        Step::Done(r(0, 100, 701, 500))
     );
     // Wholly off one side: no area left.
     for (a, b) in [
@@ -54,6 +52,8 @@ fn a_drag_past_the_screen_is_cut_to_it_or_empty() {
         let mut p = region();
         let got = drag(&mut p, a, b);
         assert!(matches!(got, Step::Empty | Step::Done(_)), "{got:?}");
+        // The last one spans the whole screen both ways, the others miss it.
+        assert_eq!(got == Step::Empty, a.0 != i32::MAX, "{got:?}");
         if let Step::Done(d) = got {
             assert!(d.x >= 0 && d.y >= 0 && d.x as u32 + d.w <= 800 && d.y as u32 + d.h <= 600);
         }
@@ -61,6 +61,10 @@ fn a_drag_past_the_screen_is_cut_to_it_or_empty() {
     let mut p = region();
     assert_eq!(drag(&mut p, (-100, 10), (-10, 90)), Step::Empty);
     assert_eq!(drag(&mut p, (900, 10), (1200, 90)), Step::Empty);
+    assert_eq!(drag(&mut p, (10, 600), (90, 9000)), Step::Empty);
+    // A corner on the last pixel is on the screen; one past it is not.
+    assert_eq!(drag(&mut p, (799, 599), (799, 599)), Step::Empty);
+    assert_eq!(drag(&mut p, (800, 600), (900, 700)), Step::Empty);
 }
 
 #[test]
@@ -68,7 +72,7 @@ fn a_negative_drag_is_the_positive_one() {
     let mut p = region();
     assert_eq!(
         drag(&mut p, (300, 400), (100, 100)),
-        Step::Done(r(100, 100, 200, 300))
+        Step::Done(r(100, 100, 201, 301))
     );
 }
 
@@ -215,4 +219,26 @@ fn a_hundred_collisions_are_refused_and_asked_about_only_99_times() {
     assert!(got.ends_with(" (99).png"), "{got}");
     assert_eq!(seen[0], "Screenshot 2023-11-14 221320.png");
     assert_eq!(seen[1], "Screenshot 2023-11-14 221320 (2).png");
+}
+
+#[test]
+fn a_picture_past_the_limits_is_refused_before_the_copy() {
+    // The frame is a few bytes: the sizes are checked before it is looked at.
+    let px = [0u8; 16];
+    let f = Frame {
+        width: 2,
+        height: 2,
+        stride: 8,
+        rgba: &px,
+    };
+    for rc in [
+        r(0, 0, 16_385, 1),
+        r(0, 0, 1, 16_385),
+        r(0, 0, 8192, 5000),
+        r(0, 0, u32::MAX, u32::MAX),
+    ] {
+        assert_eq!(png(&f, rc), Err(Error::TooBig), "{rc:?}");
+    }
+    // Inside the limits, a rectangle outside the frame is still refused.
+    assert_eq!(png(&f, r(0, 0, 7680, 4320)), Err(Error::Outside));
 }

@@ -18,7 +18,7 @@ fn drag(p: &mut Picker, a: (i32, i32), b: (i32, i32)) -> Step {
 
 #[test]
 fn a_drag_is_the_same_rectangle_in_every_direction() {
-    let want = Step::Done(r(100, 200, 300, 50));
+    let want = Step::Done(r(100, 200, 301, 51));
     for (a, b) in [
         ((100, 200), (400, 250)),
         ((400, 250), (100, 200)),
@@ -37,12 +37,13 @@ fn a_drag_shows_its_outline_and_esc_cancels_it() {
     p.event(Event::Down(10, 10));
     assert_eq!(
         p.event(Event::Move(30, 50)),
-        Step::Preview(r(10, 10, 20, 40))
+        Step::Preview(r(10, 10, 21, 41))
     );
     assert_eq!(p.event(Event::Esc), Step::Cancelled);
-    // Over: nothing more is taken.
-    assert_eq!(p.event(Event::Up(30, 50)), Step::Cancelled);
-    assert_eq!(p.event(Event::Down(0, 0)), Step::Cancelled);
+    // Over: nothing more is taken, and nothing is said twice.
+    assert_eq!(p.event(Event::Up(30, 50)), Step::Idle);
+    assert_eq!(p.event(Event::Down(0, 0)), Step::Idle);
+    assert_eq!(p.event(Event::Esc), Step::Idle);
 }
 
 #[test]
@@ -170,4 +171,48 @@ fn a_taken_name_gets_a_number() {
     // Only the last is free.
     let last = "Screenshot 2026-12-08 221500 (99).png";
     assert_eq!(free_name(t, 0, |n| n != last).unwrap(), last);
+}
+
+#[test]
+fn a_drag_reaches_the_last_column_and_row() {
+    // A pointer clamps at 799 and 599 on an 800 x 600 screen.
+    let mut p = Picker::new((800, 600), Mode::Region, &[]).unwrap();
+    assert_eq!(
+        drag(&mut p, (0, 0), (799, 599)),
+        Step::Done(r(0, 0, 800, 600))
+    );
+    let mut p = Picker::new((800, 600), Mode::Region, &[]).unwrap();
+    assert_eq!(
+        drag(&mut p, (799, 599), (798, 598)),
+        Step::Done(r(798, 598, 2, 2))
+    );
+    // A drag in one line is one pixel thick; a click is not a drag.
+    let mut p = Picker::new((800, 600), Mode::Region, &[]).unwrap();
+    assert_eq!(drag(&mut p, (5, 5), (5, 9)), Step::Done(r(5, 5, 1, 5)));
+    let mut p = Picker::new((800, 600), Mode::Region, &[]).unwrap();
+    assert_eq!(drag(&mut p, (5, 5), (5, 5)), Step::Empty);
+}
+
+#[test]
+fn a_pick_is_reported_once() {
+    let w = [r(0, 0, 100, 100)];
+    let mut p = Picker::new(SCREEN, Mode::Window, &w).unwrap();
+    assert_eq!(p.event(Event::Down(5, 5)), Step::Done(w[0]));
+    for ev in [
+        Event::Down(5, 5),
+        Event::Move(5, 5),
+        Event::Up(5, 5),
+        Event::Esc,
+    ] {
+        assert_eq!(p.event(ev), Step::Idle);
+    }
+    let mut p = Picker::new(SCREEN, Mode::Screen, &[]).unwrap();
+    assert!(matches!(p.event(Event::Down(1, 1)), Step::Done(_)));
+    assert_eq!(p.event(Event::Down(1, 1)), Step::Idle);
+}
+
+#[test]
+fn an_8k_screen_is_within_the_limits() {
+    let l = kaishot::frame::LIMITS;
+    assert!(7680u64 * 4320 <= l.max_pixels && 7680 <= l.max_side);
 }
