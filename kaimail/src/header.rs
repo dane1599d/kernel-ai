@@ -441,3 +441,64 @@ pub fn parse_address_list(s: &str, lim: &Limits) -> Result<Vec<Mailbox>, Error> 
     }
     Ok(out)
 }
+
+/// The longest message ID taken, between its angle brackets. RFC 5322 puts
+/// no smaller bound than a line's 998 octets.
+pub const MAX_MSG_ID: usize = 998;
+
+/// Whether `id` (what is between `<` and `>`) can be a message ID: not empty,
+/// within [`MAX_MSG_ID`], and with no white space, control, `<` or `>`.
+fn msg_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_MSG_ID
+        && !id
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || b == b'<' || b == b'>')
+}
+
+/// The `<id>`s in a `References` or `In-Reply-To` value, in order, as written
+/// between the brackets: comments, phrases and malformed IDs between them
+/// are skipped. Only the last `max` are kept, the nearest ancestors, and
+/// how many were left out before them is returned too. Nothing is copied:
+/// the IDs are counted in one pass and taken in a second.
+pub fn msg_ids(value: &str, max: usize) -> (Vec<&str>, usize) {
+    fn each<'a>(value: &'a str, mut f: impl FnMut(&'a str)) {
+        let mut rest = value;
+        while let Some(open) = rest.find('<') {
+            let after = &rest[open + 1..];
+            let Some(close) = after.find(['>', '<']) else {
+                return;
+            };
+            if after.as_bytes()[close] == b'>' && msg_id_ok(&after[..close]) {
+                f(&after[..close]);
+            }
+            rest = &after[close..];
+            if let Some(next) = rest.strip_prefix('>') {
+                rest = next;
+            }
+        }
+    }
+    let mut total: usize = 0;
+    each(value, |_| total += 1);
+    let cut = total.saturating_sub(max);
+    let mut ids = Vec::with_capacity(total - cut);
+    let mut seen = 0;
+    each(value, |id| {
+        if seen >= cut {
+            ids.push(id);
+        }
+        seen += 1;
+    });
+    (ids, cut)
+}
+
+/// A `Message-ID` value's ID: the first `<id>`, or, when there are no
+/// brackets, the whole value if it is one token with an `@` (as some
+/// software writes it). `None` if it is missing or malformed.
+pub fn message_id(value: &str) -> Option<&str> {
+    if let Some(&id) = msg_ids(value, usize::MAX).0.first() {
+        return Some(id);
+    }
+    let bare = value.trim();
+    (msg_id_ok(bare) && bare.contains('@')).then_some(bare)
+}
