@@ -314,12 +314,14 @@ fn markup(text: &str, lim: &Limits, nodes: &mut usize) -> Result<Vec<Node>, Erro
         rest = &rest[i..];
         // A tag: `<` then a letter or `/`, up to the first `>`, with no
         // other `<` and no line end before it (so an unmatched `<word` does
-        // not swallow text up to a later `>`).
+        // not swallow text up to a later `>`). One scan to the first of `<`,
+        // `>` or a line feed, so each `<` costs only the span to the next
+        // `<` and a cue is read in linear time.
         let tag = rest[1..]
             .starts_with(|c: char| c.is_ascii_alphabetic() || c == '/')
-            .then(|| rest.find('>'))
+            .then(|| rest[1..].find(['<', '>', '\n']).map(|k| k + 1))
             .flatten()
-            .filter(|&j| !rest[1..j].contains(['<', '\n']));
+            .filter(|&j| rest.as_bytes()[j] == b'>');
         let Some(j) = tag else {
             run.push('<');
             rest = &rest[1..];

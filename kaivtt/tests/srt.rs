@@ -401,3 +401,27 @@ fn the_ceilings_of_kaivtt_hold() {
     let t = parse_srt(flood.as_bytes()).unwrap();
     assert_eq!((t.cues.len(), t.skipped), (0, 1));
 }
+
+#[test]
+fn unclosed_tags_are_read_in_linear_time() {
+    // A cue of `<a` (no `>`), and of `<a<a...<a>`. The old tag scan read to
+    // the end of the cue for every `<`: at the 64 KiB default `max_cue` that
+    // is only ~60 ms (memchr is fast), so the cue is raised to 1 MiB, where
+    // the old scan is ~250G byte steps. Linear, it is well under a second.
+    let lim = Limits {
+        max_cue: 2 << 20,
+        max_input: 4 << 20,
+        ..Limits::default()
+    };
+    for n in [32_000, 512 * 1024] {
+        for body in ["<a".repeat(n), format!("{}>", "<a".repeat(n))] {
+            let s = format!("1\n00:00:01,000 --> 00:00:02,000\n{body}\n");
+            let t0 = std::time::Instant::now();
+            let t = Track::parse_srt(s.as_bytes(), &lim).unwrap();
+            let took = t0.elapsed();
+            assert_eq!(t.cues.len(), 1);
+            assert!(took.as_secs_f64() < 1.0, "{n}: took {took:?}");
+            eprintln!("{n} x <a took {took:?}");
+        }
+    }
+}
