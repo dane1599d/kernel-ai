@@ -1948,6 +1948,9 @@ dependencies = [
 [[package]]
 name = "kainotify"
 version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
+]
 
 [[package]]
 name = "kaintp"

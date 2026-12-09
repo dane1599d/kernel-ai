@@ -1,7 +1,7 @@
 //! Memory follows the caps, not the input: a counting allocator totals what
 //! the running thread asks for.
 
-use kainotify::{Centre, Error, MAX_BODY, MAX_TITLE, Post};
+use kainotify::{Badge, Centre, Error, MAX_BODY, MAX_TITLE, Post};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -40,7 +40,7 @@ fn a_huge_post_costs_its_caps() {
     let mut c = Centre::new();
     let before = asked();
     c.post(
-        "app",
+        b("app"),
         Post {
             title: &title,
             body: &body,
@@ -61,7 +61,7 @@ fn a_refused_post_costs_nothing_much() {
     let before = asked();
     assert_eq!(
         c.post(
-            "off",
+            b("off"),
             Post {
                 title: "x",
                 body: &body
@@ -70,20 +70,10 @@ fn a_refused_post_costs_nothing_much() {
         ),
         Err(Error::Off)
     );
+    assert_eq!(Badge::new("BAD").err(), Some(Error::Badge));
     assert_eq!(
         c.post(
-            "BAD",
-            Post {
-                title: "x",
-                body: &body
-            },
-            0
-        ),
-        Err(Error::Badge)
-    );
-    assert_eq!(
-        c.post(
-            "a",
+            b("a"),
             Post {
                 title: "\n",
                 body: &body
@@ -96,7 +86,7 @@ fn a_refused_post_costs_nothing_much() {
     // A post past the rate does not build its body either.
     for i in 0..5 {
         c.post(
-            "a",
+            b("a"),
             Post {
                 title: "x",
                 body: "",
@@ -108,7 +98,7 @@ fn a_refused_post_costs_nothing_much() {
     let before = asked();
     assert_eq!(
         c.post(
-            "a",
+            b("a"),
             Post {
                 title: "x",
                 body: &body
@@ -128,7 +118,7 @@ fn a_flood_holds_the_caps() {
     let before = asked();
     for i in 0..50_000u64 {
         let _ = c.post(
-            "spam",
+            b("spam"),
             Post {
                 title: "title",
                 body: "body body",
@@ -136,7 +126,7 @@ fn a_flood_holds_the_caps() {
             i / 10,
         );
         let _ = c.post(
-            "mail",
+            b("mail"),
             Post {
                 title: "title",
                 body: "body body",
@@ -147,4 +137,8 @@ fn a_flood_holds_the_caps() {
     assert!(c.held().len() <= kainotify::TOTAL);
     // Each accepted post is a title, a body and an app id of a few dozen bytes.
     assert!(asked() - before < 100_000 * 512, "{}", asked() - before);
+}
+
+fn b(app: &str) -> Badge<'_> {
+    Badge::new(app).unwrap()
 }
