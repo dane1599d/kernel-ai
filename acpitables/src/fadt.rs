@@ -4,7 +4,7 @@
 //! HPET (P6 G57), and the CMOS RTC's century register and whether there is a
 //! CMOS RTC at all (plan 6.6 L-1).
 
-use crate::{Platform, u32_at, u64_at};
+use crate::{Platform, pm1, u32_at, u64_at};
 
 /// Where a register lives: an ACPI Generic Address Structure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +44,49 @@ pub struct PmTimer {
 /// The PM timer's rate, fixed by the ACPI spec.
 pub const PM_TIMER_HZ: u64 = 3_579_545;
 
+/// The fixed power button (ACPI 6.5 section 4.8.2.2.1): its PM1 event blocks
+/// and the SCI it raises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedButton {
+    pub events: pm1::Events,
+    /// SCI_INT: an ISA IRQ, routed as the MADT says ([`crate::Platform::sci_route`]).
+    pub sci: u16,
+}
+
+/// Why the FADT gives no fixed power button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoButton {
+    /// HW_REDUCED_ACPI: no fixed hardware; a button is a GPIO's or AML's.
+    HardwareReduced,
+    /// PWR_BUTTON set: the button is a control-method device, which needs AML.
+    ControlMethod,
+    /// Neither PM1a_EVT_BLK nor X_PM1a_EVT_BLK names a block.
+    NoEventBlock,
+    /// A block outside I/O space, or past port 0xFFFF.
+    NotIo,
+    /// PM1_EVT_LEN is under 4 or odd: no status and enable register pair.
+    BadLength(u8),
+    /// SCI_INT is 0, the timer's IRQ: no SCI.
+    NoSci,
+}
+
+/// The FADT's power button, as read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Button {
+    /// No FADT was read, or one that ends before its flags.
+    #[default]
+    NoFadt,
+    Fixed(FixedButton),
+    None(NoButton),
+}
+
 /// Byte offsets in the FADT (ACPI 6.5 table 5.9).
+const SCI_INT: usize = 46;
+const PM1A_EVT_BLK: usize = 56;
+const PM1B_EVT_BLK: usize = 60;
+const PM1_EVT_LEN: usize = 88;
+const X_PM1A_EVT_BLK: usize = 148;
+const X_PM1B_EVT_BLK: usize = 160;
 const PM_TMR_BLK: usize = 76;
 const PM_TMR_LEN: usize = 91;
 const X_PM_TMR_BLK: usize = 208;
@@ -64,6 +106,8 @@ const CMOS_RAM: core::ops::RangeInclusive<u8> = 0x0E..=0x7F;
 const RESET_REG_SUP: u32 = 1 << 10;
 /// Flags bit 8: the PM timer's counter is 32 bits.
 const TMR_VAL_EXT: u32 = 1 << 8;
+/// Flags bit 4: the power button is a control-method device, not fixed.
+const PWR_BUTTON: u32 = 1 << 4;
 /// Flags bit 20: a hardware-reduced ACPI machine, whose fixed hardware
 /// fields (CENTURY among them) mean nothing.
 const HW_REDUCED_ACPI: u32 = 1 << 20;
@@ -86,6 +130,12 @@ pub(crate) fn apply(fadt: &[u8], platform: &mut Platform) {
         .copied()
         .filter(|at| CMOS_RAM.contains(at) && !reduced);
     platform.pm_timer = pm_timer(fadt);
+    if fadt.len() >= FLAGS + 4 {
+        platform.power_button = match power_button(fadt) {
+            Ok(button) => Button::Fixed(button),
+            Err(why) => Button::None(why),
+        };
+    }
     if fadt.len() > RESET_VALUE && u32_at(fadt, FLAGS) & RESET_REG_SUP != 0 {
         let register = Gas {
             space: match fadt[RESET_REG] {
@@ -126,6 +176,61 @@ fn pm_timer(fadt: &[u8]) -> Option<PmTimer> {
         port,
         bits32: u32_at(fadt, FLAGS) & TMR_VAL_EXT != 0,
     })
+}
+
+/// The fixed power button: not on a hardware-reduced machine nor where
+/// PWR_BUTTON makes it a control-method device; else SCI_INT, PM1_EVT_LEN
+/// (even, at least 4) and PM1a's block, with PM1b's if it has one. `fadt`
+/// reaches its flags.
+fn power_button(fadt: &[u8]) -> Result<FixedButton, NoButton> {
+    let flags = u32_at(fadt, FLAGS);
+    if flags & HW_REDUCED_ACPI != 0 {
+        return Err(NoButton::HardwareReduced);
+    }
+    if flags & PWR_BUTTON != 0 {
+        return Err(NoButton::ControlMethod);
+    }
+    let sci = u16::from_le_bytes([fadt[SCI_INT], fadt[SCI_INT + 1]]);
+    if sci == 0 {
+        return Err(NoButton::NoSci);
+    }
+    let len = fadt[PM1_EVT_LEN];
+    if len < 4 || !len.is_multiple_of(2) {
+        return Err(NoButton::BadLength(len));
+    }
+    let a = event_block(fadt, X_PM1A_EVT_BLK, PM1A_EVT_BLK, len)?;
+    let b = event_block(fadt, X_PM1B_EVT_BLK, PM1B_EVT_BLK, len)?;
+    let a = a.ok_or(NoButton::NoEventBlock)?;
+    Ok(FixedButton {
+        events: pm1::Events { a, b, len },
+        sci,
+    })
+}
+
+/// An event block's port: the X_ form when it names one, which must be in
+/// I/O space, else the 32-bit form; None when neither does. The whole block,
+/// `len` bytes, is below port 0x10000.
+fn event_block(
+    fadt: &[u8],
+    extended: usize,
+    legacy: usize,
+    len: u8,
+) -> Result<Option<u16>, NoButton> {
+    let x = (fadt.len() >= extended + 12)
+        .then(|| (fadt[extended], u64_at(fadt, extended + 4)))
+        .filter(|&(_, address)| address != 0);
+    let address = match x {
+        Some((1, address)) => address,
+        Some(_) => return Err(NoButton::NotIo),
+        None => u64::from(u32_at(fadt, legacy)),
+    };
+    if address == 0 {
+        return Ok(None);
+    }
+    if address.saturating_add(u64::from(len)) > 0x1_0000 {
+        return Err(NoButton::NotIo);
+    }
+    Ok(Some(address as u16))
 }
 
 #[cfg(test)]
@@ -289,5 +394,136 @@ mod tests {
             Platform::default(),
             "a short FADT changes nothing"
         );
+    }
+
+    /// q35's FADT with its power button: PM1a at port 0x600, 4 bytes, SCI 9.
+    fn q35() -> Vec<u8> {
+        let mut t = fadt(5, BOOT_ARCH_8042, RESET_REG_SUP, 1, 0xCF9);
+        t[SCI_INT..SCI_INT + 2].copy_from_slice(&9u16.to_le_bytes());
+        t[PM1A_EVT_BLK..PM1A_EVT_BLK + 4].copy_from_slice(&0x600u32.to_le_bytes());
+        t[PM1_EVT_LEN] = 4;
+        t
+    }
+
+    fn button(t: &[u8]) -> Button {
+        let mut platform = Platform::default();
+        apply(t, &mut platform);
+        platform.power_button
+    }
+
+    fn x_block(t: &mut [u8], at: usize, space: u8, address: u64) {
+        t[at] = space;
+        t[at + 1] = 32;
+        t[at + 4..at + 12].copy_from_slice(&address.to_le_bytes());
+    }
+
+    #[test]
+    fn q35s_fixed_power_button_is_read() {
+        let fixed = FixedButton {
+            events: pm1::Events {
+                a: 0x600,
+                b: None,
+                len: 4,
+            },
+            sci: 9,
+        };
+        assert_eq!(button(&q35()), Button::Fixed(fixed));
+        assert_eq!(fixed.events.enable(0x600), 0x602);
+        assert_eq!(pm1::Events::status(0x600), 0x600);
+        // The X_ form in I/O space wins over the 32-bit one.
+        let mut t = q35();
+        x_block(&mut t, X_PM1A_EVT_BLK, 1, 0x1600);
+        x_block(&mut t, X_PM1B_EVT_BLK, 1, 0x1700);
+        let Button::Fixed(found) = button(&t) else {
+            panic!("no button")
+        };
+        assert_eq!((found.events.a, found.events.b), (0x1600, Some(0x1700)));
+        assert_eq!(found.events.blocks().collect::<Vec<_>>(), [0x1600, 0x1700]);
+        // A 32-bit PM1b alone.
+        let mut t = q35();
+        t[PM1B_EVT_BLK..PM1B_EVT_BLK + 4].copy_from_slice(&0x680u32.to_le_bytes());
+        let Button::Fixed(found) = button(&t) else {
+            panic!("no button")
+        };
+        assert_eq!(found.events.b, Some(0x680));
+    }
+
+    #[test]
+    fn no_pm1b_is_one_block() {
+        let Button::Fixed(found) = button(&q35()) else {
+            panic!("no button")
+        };
+        assert_eq!(found.events.b, None);
+        assert_eq!(found.events.blocks().collect::<Vec<_>>(), [0x600]);
+    }
+
+    #[test]
+    fn no_fixed_button_where_the_flags_say_so() {
+        let mut t = q35();
+        let flags = |t: &mut Vec<u8>, f: u32| t[FLAGS..FLAGS + 4].copy_from_slice(&f.to_le_bytes());
+        flags(&mut t, HW_REDUCED_ACPI);
+        assert_eq!(button(&t), Button::None(NoButton::HardwareReduced));
+        flags(&mut t, PWR_BUTTON);
+        assert_eq!(button(&t), Button::None(NoButton::ControlMethod));
+        flags(&mut t, PWR_BUTTON | HW_REDUCED_ACPI);
+        assert_eq!(button(&t), Button::None(NoButton::HardwareReduced));
+        assert_eq!(
+            button(&q35()[..FLAGS + 3]),
+            Button::NoFadt,
+            "too short for its flags"
+        );
+    }
+
+    #[test]
+    fn an_event_block_length_of_0_odd_or_under_4_is_refused() {
+        for len in [0u8, 1, 2, 3, 5, 7, 255] {
+            let mut t = q35();
+            t[PM1_EVT_LEN] = len;
+            assert_eq!(button(&t), Button::None(NoButton::BadLength(len)), "{len}");
+        }
+        for len in [4u8, 6, 8, 254] {
+            let mut t = q35();
+            t[PM1_EVT_LEN] = len;
+            assert!(matches!(button(&t), Button::Fixed(_)), "{len}");
+        }
+    }
+
+    #[test]
+    fn an_sci_int_of_0_is_no_sci() {
+        let mut t = q35();
+        t[SCI_INT..SCI_INT + 2].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(button(&t), Button::None(NoButton::NoSci));
+        // A large one is read; whether an I/O APIC has the pin is the kernel's.
+        t[SCI_INT..SCI_INT + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        assert!(matches!(button(&t), Button::Fixed(f) if f.sci == 0xFFFF));
+    }
+
+    #[test]
+    fn blocks_outside_io_space_or_past_its_end_are_refused() {
+        let mut t = q35();
+        t[PM1A_EVT_BLK..PM1A_EVT_BLK + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(button(&t), Button::None(NoButton::NoEventBlock));
+        // PM1b alone is no PM1a.
+        t[PM1B_EVT_BLK..PM1B_EVT_BLK + 4].copy_from_slice(&0x680u32.to_le_bytes());
+        assert_eq!(button(&t), Button::None(NoButton::NoEventBlock));
+        let mut t = q35();
+        x_block(&mut t, X_PM1A_EVT_BLK, 0, 0xFED0_0000);
+        assert_eq!(button(&t), Button::None(NoButton::NotIo), "memory space");
+        let mut t = q35();
+        x_block(&mut t, X_PM1B_EVT_BLK, 2, 0x10);
+        assert_eq!(button(&t), Button::None(NoButton::NotIo), "PCI space");
+        for (address, fits) in [(0xFFFC, true), (0xFFFD, false), (u64::MAX, false)] {
+            let mut t = q35();
+            x_block(&mut t, X_PM1A_EVT_BLK, 1, address);
+            assert_eq!(matches!(button(&t), Button::Fixed(_)), fits, "{address:#x}");
+        }
+        let mut t = q35();
+        t[PM1A_EVT_BLK..PM1A_EVT_BLK + 4].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        assert_eq!(button(&t), Button::None(NoButton::NotIo));
+        // A FADT that ends before the X_ blocks uses the 32-bit ones.
+        assert!(matches!(
+            button(&q35()[..X_PM1A_EVT_BLK + 11]),
+            Button::Fixed(_)
+        ));
     }
 }

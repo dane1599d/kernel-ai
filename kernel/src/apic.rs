@@ -86,7 +86,7 @@ fn lapic_write(offset: u64, value: u32) {
 
 /// This CPU's local APIC ID: 32 bits in x2APIC mode, the top byte of the
 /// register in xAPIC mode.
-fn local_id() -> u32 {
+pub fn local_id() -> u32 {
     match x2apic() {
         true => lapic_read(ID),
         false => lapic_read(ID) >> 24,
@@ -161,29 +161,93 @@ pub fn route_isa_irq(
     vector: u8,
     apic_id: u32,
 ) -> Result<(), &'static str> {
-    let apic_id = u8::try_from(apic_id)
-        .ok()
-        .filter(|&id| id != 0xff)
-        .ok_or("APIC: the I/O APIC cannot reach an APIC ID above 254")?;
     let route = platform.isa_route(irq);
     let io_apic = platform
         .io_apic_for(route.gsi)
         .ok_or("APIC: no I/O APIC handles this interrupt")?;
     let base = memory::map_physical(io_apic.address, 0x20, DEVICE)?;
-    let register = 0x10 + 2 * (route.gsi - io_apic.gsi_base);
+    let pin = Pin {
+        base,
+        register: 0x10 + 2 * (route.gsi - io_apic.gsi_base),
+    };
+    program(pin, route, vector, apic_id)
+}
+
+/// One I/O APIC input: its mapped registers and its redirection entry's low
+/// register.
+#[derive(Clone, Copy)]
+pub struct Pin {
+    base: u64,
+    register: u32,
+}
+
+/// Routes `route` to `vector` on the CPU with `apic_id`, as [`route_isa_irq`]
+/// does, once the I/O APIC that owns its GSI is seen to have that pin (its
+/// version register's highest redirection entry). The pin, to mask it later.
+pub fn route_checked(
+    platform: &Platform,
+    route: acpitables::Route,
+    vector: u8,
+    apic_id: u32,
+) -> Result<Pin, &'static str> {
+    let io_apic = platform
+        .io_apic_for(route.gsi)
+        .ok_or("no I/O APIC handles its GSI")?;
+    let base = memory::map_physical(io_apic.address, 0x20, DEVICE)?;
+    let highest = (io_read(base, IOAPIC_VERSION) >> 16) & 0xFF;
+    if route.gsi - io_apic.gsi_base > highest {
+        return Err("its GSI is past the I/O APIC's pins");
+    }
+    let pin = Pin {
+        base,
+        register: 0x10 + 2 * (route.gsi - io_apic.gsi_base),
+    };
+    program(pin, route, vector, apic_id)?;
+    Ok(pin)
+}
+
+/// Masks `pin`'s redirection entry, keeping the rest of it. From an interrupt
+/// handler: no lock, no mapping.
+pub fn mask(pin: Pin) {
+    let low = io_read(pin.base, pin.register);
+    io_write(pin.base, pin.register, low | REDIRECT_MASKED);
+}
+
+const IOAPIC_VERSION: u32 = 1;
+const REDIRECT_MASKED: u32 = 1 << 16;
+
+fn program(
+    pin: Pin,
+    route: acpitables::Route,
+    vector: u8,
+    apic_id: u32,
+) -> Result<(), &'static str> {
+    let apic_id = u8::try_from(apic_id)
+        .ok()
+        .filter(|&id| id != 0xff)
+        .ok_or("APIC: the I/O APIC cannot reach an APIC ID above 254")?;
     let low = u32::from(vector)
         | (u32::from(route.active_low) << 13)
         | (u32::from(route.level_triggered) << 15);
-    let write = |reg: u32, value: u32| {
-        // SAFETY: IOREGSEL at base and IOWIN at base + 0x10 of a mapped I/O APIC.
-        unsafe {
-            (base as *mut u32).write_volatile(reg);
-            ((base + 0x10) as *mut u32).write_volatile(value);
-        }
-    };
-    write(register + 1, u32::from(apic_id) << 24);
-    write(register, low);
+    io_write(pin.base, pin.register + 1, u32::from(apic_id) << 24);
+    io_write(pin.base, pin.register, low);
     Ok(())
+}
+
+fn io_write(base: u64, register: u32, value: u32) {
+    // SAFETY: IOREGSEL at base and IOWIN at base + 0x10 of a mapped I/O APIC.
+    unsafe {
+        (base as *mut u32).write_volatile(register);
+        ((base + 0x10) as *mut u32).write_volatile(value);
+    }
+}
+
+fn io_read(base: u64, register: u32) -> u32 {
+    // SAFETY: as in io_write.
+    unsafe {
+        (base as *mut u32).write_volatile(register);
+        ((base + 0x10) as *const u32).read_volatile()
+    }
 }
 
 /// Enables an application processor's local APIC in the boot CPU's mode. In

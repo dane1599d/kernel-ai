@@ -13,6 +13,7 @@ extern crate alloc;
 pub mod fadt;
 pub mod hpet_counter;
 pub mod ivrs;
+pub mod pm1;
 
 use alloc::vec::Vec;
 
@@ -92,6 +93,8 @@ pub struct Platform {
     pub rtc_century: Option<u8>,
     /// The FADT's ACPI PM timer: the reference clock when there is no HPET.
     pub pm_timer: Option<fadt::PmTimer>,
+    /// The FADT's fixed power button, or why there is none.
+    pub power_button: fadt::Button,
     /// The IVRS, if the firmware has one: the AMD IOMMUs ([`ivrs`]).
     pub ivrs: Option<ivrs::Ivrs>,
     /// Damaged optional tables (FADT, MCFG, IVRS) left out, as if absent, with why; at
@@ -130,6 +133,28 @@ impl Platform {
                 active_low: false,
                 level_triggered: false,
             },
+        }
+    }
+
+    /// How the SCI on ISA IRQ `sci` (the FADT's SCI_INT) reaches the I/O APIC.
+    /// The SCI is level-triggered and active low unless the MADT overrides
+    /// it: in an override's flags, 00 ("conforms to the bus") means the
+    /// SCI's own level and low (ACPI 6.5 section 5.2.12.5).
+    pub fn sci_route(&self, sci: u16) -> Route {
+        let found = u8::try_from(sci)
+            .ok()
+            .and_then(|irq| self.overrides.iter().find(|o| o.irq == irq));
+        let Some(o) = found else {
+            return Route {
+                gsi: u32::from(sci),
+                active_low: true,
+                level_triggered: true,
+            };
+        };
+        Route {
+            gsi: o.gsi,
+            active_low: o.flags & 0b11 != 0b01,
+            level_triggered: (o.flags >> 2) & 0b11 != 0b01,
         }
     }
 

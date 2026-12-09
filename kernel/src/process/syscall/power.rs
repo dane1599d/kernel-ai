@@ -37,7 +37,7 @@ enum Kind {
 
 fn power(slot: usize, kind: Kind) -> Result<u64, Error> {
     need(slot, cap::POWER)?;
-    if !crate::slots::lever_done() || fs_serving() {
+    if !settled() {
         return Err(Error::Busy);
     }
     let process = crate::process::identity(slot);
@@ -54,6 +54,13 @@ fn power(slot: usize, kind: Kind) -> Result<u64, Error> {
         Kind::Restart => crate::slots::reset_when_set(),
         Kind::Off => crate::slots::power_off_when_set(),
     }
+}
+
+/// Whether a power-off or restart may go now: this boot's lever has written
+/// its boot record and `fs` holds no call. The power button waits for it too
+/// (`crate::button`).
+pub(crate) fn settled() -> bool {
+    crate::slots::lever_done() && !fs_serving()
 }
 
 /// Whether the file system service holds a call now.
