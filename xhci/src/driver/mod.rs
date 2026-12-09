@@ -2,6 +2,13 @@
 //! ring, all waited on synchronously while devices are set up; afterwards
 //! [`Controller::poll`] turns interrupt-IN completions into [`Input`].
 
+mod bulk;
+#[cfg(test)]
+mod bulk_glue;
+#[cfg(test)]
+mod bulk_hostile;
+#[cfg(test)]
+mod bulk_tests;
 mod enumerate;
 #[cfg(test)]
 mod fake;
@@ -26,6 +33,7 @@ use crate::ring::{self, Consumer, Producer};
 use crate::trb::{self, Direction, Event, Trb};
 use crate::{Error, PAGE};
 
+pub use bulk::{Stick, StorageId};
 pub use enumerate::{Attached, Place, PortReport};
 pub use ports::Change;
 
@@ -44,12 +52,13 @@ const MAX_FAILURES: u8 = 8;
 /// Pages a detached device gives back, for the next one: a device's five and
 /// an endpoint ring each. `Dma` is never freed, so without them every
 /// re-attach would take new pages.
-const SPARE_PAGES: usize = 5 * MAX_DEVICES + MAX_ENDPOINTS;
+const SPARE_PAGES: usize = 5 * MAX_DEVICES + MAX_ENDPOINTS + 2 * bulk::MAX_STICKS;
 /// Events [`Controller::wait_event`] keeps for the next poll. Each endpoint
 /// has at most one transfer, one recovery command or one halt being cleared
 /// (two EP0 events) in flight, and a detached device's last transfer may
-/// still come in: three per endpoint covers them all.
-const DEFERRED: usize = 3 * MAX_ENDPOINTS;
+/// still come in: three per endpoint covers them all. A stick's pipe adds
+/// the event of a TD it stopped, and the late one of a TD that ended short.
+const DEFERRED: usize = 3 * MAX_ENDPOINTS + 4 * bulk::MAX_STICKS;
 
 /// What a HID interface turned out to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,6 +196,13 @@ pub struct Controller<H: Hal> {
     spare: [Option<Dma>; SPARE_PAGES],
     /// Where servicing the root ports stands.
     service: ports::Service,
+    /// Bound mass storage sticks.
+    sticks: [Option<bulk::Bound>; bulk::MAX_STICKS],
+    /// Bulk data's bounce buffer, taken on the first bulk transfer.
+    bulk_buffer: Option<Dma>,
+    bulk_timeout_ns: u64,
+    /// Counts sticks bound, so a handle to one that left names no other.
+    serial: u32,
 }
 
 impl<H: Hal> Controller<H> {
@@ -220,6 +236,10 @@ impl<H: Hal> Controller<H> {
             deferred: [None; DEFERRED],
             spare: [const { None }; SPARE_PAGES],
             service: ports::Service::Idle,
+            sticks: [const { None }; bulk::MAX_STICKS],
+            bulk_buffer: None,
+            bulk_timeout_ns: bulk::BULK_TIMEOUT_NS,
+            serial: 0,
         };
         controller.take_from_firmware();
         controller.reset()?;
@@ -419,6 +439,10 @@ impl<H: Hal> Controller<H> {
     fn keep(&mut self, event: Event) {
         match event {
             Event::PortStatus { port } => self.mark(port),
+            // A stick's TD that was stopped, or one that ended short, may
+            // still report; no transfer waits for it, and it must not fill
+            // what is kept for the interrupt endpoints.
+            Event::Transfer { slot, dci, .. } if self.is_stick_pipe(slot, dci) => {}
             Event::Transfer { .. } | Event::Command { .. } => {
                 match self.deferred.iter_mut().find(|e| e.is_none()) {
                     Some(free) => *free = Some(event),
@@ -506,9 +530,15 @@ impl<H: Hal> Controller<H> {
     /// pointer past what was queued.
     fn recover_ep0(&mut self, index: usize) -> Result<(), Error> {
         let device = self.devices[index].as_ref().ok_or(Error::TooMany)?;
-        let (slot, (dequeue, cycle)) = (device.slot, device.ep0.dequeue());
-        self.command(Trb::reset_endpoint(slot, 1))?;
-        self.command(Trb::set_dequeue(slot, 1, dequeue, cycle))?;
+        let (slot, dequeue) = (device.slot, device.ep0.dequeue());
+        self.reset_and_skip(slot, 1, dequeue)
+    }
+
+    /// Resets `slot`'s halted endpoint `dci` and points it at `dequeue`
+    /// (with its cycle state), past what was queued.
+    fn reset_and_skip(&mut self, slot: u8, dci: u8, dequeue: (u64, bool)) -> Result<(), Error> {
+        self.command(Trb::reset_endpoint(slot, dci))?;
+        self.command(Trb::set_dequeue(slot, dci, dequeue.0, dequeue.1))?;
         Ok(())
     }
 

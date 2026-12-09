@@ -61,6 +61,7 @@ mod cc_tests;
 mod cc_trial_tests;
 mod claim_tests;
 mod clock;
+mod cmos;
 mod compute_tests;
 mod console;
 mod cpu;
@@ -469,6 +470,7 @@ fn init_devices() -> &'static acpitables::Platform {
         }
         timer::init()?;
         entropy::init();
+        cmos::init(platform);
         // ADR 0007 section 8: no 8042 when the FADT says the machine has none.
         if platform.no_8042 {
             log!("i8042: the FADT says this machine has no 8042; skipped");

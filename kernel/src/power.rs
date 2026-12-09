@@ -5,12 +5,29 @@
 
 use crate::{cmdline, hpet, log, memory, platform, port};
 use acpitables::fadt::{Reset, Space};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// How long one way gets to reset the machine before the next is tried.
 const SETTLE_NS: u64 = 100_000_000;
 /// How long the other CPUs get to stop before it is said safe to switch off.
 const HALT_WAIT_NS: u64 = 100_000_000;
+
+/// Set once the machine has started turning off or resetting: from then on
+/// the caller's slow work (the disks' shutdown) is not a runaway burst.
+static GOING_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// The power-off and reset paths call this first ([`crate::efi`]): the
+/// thread that runs them, the shell's or `updated`'s, may spend longer than
+/// its burst in [`crate::nvme::shutdown`], and must not be killed as
+/// Runaway half-way (`process::burst`).
+pub fn going_down() {
+    GOING_DOWN.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`going_down`] was called.
+pub fn is_going_down() -> bool {
+    GOING_DOWN.load(Ordering::Relaxed)
+}
 
 /// The memory-space reset register mapped at boot: its physical address (0:
 /// none) and where. A reboot runs with interrupts off and may not map.

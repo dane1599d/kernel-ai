@@ -4,6 +4,7 @@
 
 use alloc::vec::Vec;
 
+use crate::deflate::{self, Compressor, Decompressor, InflateError};
 use crate::frame::{self, BadLength};
 
 /// Which end this is. A client masks what it sends and refuses masked frames;
@@ -27,12 +28,18 @@ pub struct Config {
     /// The most octets of one message, all fragments together. A frame that
     /// would pass it is refused from its header, before its payload is read.
     pub max_message: usize,
+    /// With permessage-deflate: the most octets per octet of compressed
+    /// message that it may inflate to (plus a small allowance). The most a
+    /// message may inflate to is [`Config::max_message`] too.
+    pub max_ratio: usize,
 }
 
 impl Default for Config {
     fn default() -> Config {
         Config {
             max_message: 1 << 20,
+            // Deflate itself cannot pass about 1032 to 1.
+            max_ratio: 1100,
         }
     }
 }
@@ -40,7 +47,8 @@ impl Default for Config {
 /// What the peer did wrong, besides the close code to answer with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Why {
-    /// A reserved bit: no extension is ever agreed.
+    /// A reserved bit that was not agreed: any without permessage-deflate;
+    /// with it RSV2 and RSV3, and RSV1 on a control or continuation frame.
     Rsv,
     /// An opcode that is not defined.
     Opcode,
@@ -60,8 +68,13 @@ pub enum Why {
     ContinuationWithoutStart,
     /// A text or binary frame while a fragmented message is open.
     StartDuringMessage,
-    /// A message over [`Config::max_message`].
+    /// A message over [`Config::max_message`], compressed or inflated.
     MessageTooBig,
+    /// A compressed message that inflates to more than [`Config::max_ratio`]
+    /// times its size.
+    InflateRatio,
+    /// A compressed message that is not valid deflate, or is cut short.
+    BadDeflate,
     /// Text that is not UTF-8.
     BadUtf8,
     /// A close frame of one octet.
@@ -86,8 +99,8 @@ pub struct Failure {
 
 fn fail(why: Why) -> Failure {
     let code = match why {
-        Why::BadUtf8 | Why::CloseReasonUtf8 => 1007,
-        Why::MessageTooBig => 1009,
+        Why::BadUtf8 | Why::CloseReasonUtf8 | Why::BadDeflate => 1007,
+        Why::MessageTooBig | Why::InflateRatio => 1009,
         _ => 1002,
     };
     Failure { code, why }
@@ -124,6 +137,8 @@ pub enum SendError {
     /// A text or binary message start while a fragmented one is open, or a
     /// continuation of another kind.
     MessageOpen,
+    /// The compressor failed (it should not).
+    Deflate,
 }
 
 /// A close code that may be sent or received (RFC 6455 section 7.4).
@@ -155,6 +170,14 @@ enum Out {
     Control,
 }
 
+/// The permessage-deflate state of a session.
+struct Deflate {
+    tx: Compressor,
+    rx: Decompressor,
+    /// The inflated message, while it is the event's data.
+    plain: Vec<u8>,
+}
+
 /// One end of a WebSocket connection, after the handshake.
 pub struct Session {
     role: Role,
@@ -163,6 +186,9 @@ pub struct Session {
     hdr_n: usize,
     cur: Option<Cur>,
     msg: Vec<u8>,
+    deflate: Option<Deflate>,
+    /// The message in progress is compressed (RSV1 on its first frame).
+    compressed: bool,
     kind: Option<Kind>,
     checked: usize,
     ctl: [u8; 125],
@@ -176,6 +202,36 @@ pub struct Session {
 
 impl Session {
     pub fn new(role: Role, cfg: Config) -> Session {
+        Session::build(role, cfg, None)
+    }
+
+    /// A session with permessage-deflate agreed as `params`.
+    pub fn with_deflate(role: Role, cfg: Config, params: deflate::Params) -> Session {
+        let (mine, theirs) = match role {
+            Role::Client => (
+                params.client_no_context_takeover,
+                params.server_no_context_takeover,
+            ),
+            Role::Server => (
+                params.server_no_context_takeover,
+                params.client_no_context_takeover,
+            ),
+        };
+        // A server compresses within the window it told the client of; a client
+        // never offered one, so it uses the whole 32 KiB.
+        let window = match role {
+            Role::Server => params.server_max_window_bits.unwrap_or(15),
+            Role::Client => 15,
+        };
+        let d = Deflate {
+            tx: Compressor::new(mine, window),
+            rx: Decompressor::new(theirs),
+            plain: Vec::new(),
+        };
+        Session::build(role, cfg, Some(d))
+    }
+
+    fn build(role: Role, cfg: Config, deflate: Option<Deflate>) -> Session {
         Session {
             role,
             cfg,
@@ -183,6 +239,8 @@ impl Session {
             hdr_n: 0,
             cur: None,
             msg: Vec::new(),
+            deflate,
+            compressed: false,
             kind: None,
             checked: 0,
             ctl: [0; 125],
@@ -195,14 +253,18 @@ impl Session {
         }
     }
 
-    /// Octets of message held now, and the capacity behind them: never past
-    /// [`Config::max_message`].
+    /// Octets of message held now (the frames of the message as they came, and
+    /// with permessage-deflate the inflated message as well), and the capacity
+    /// behind them. Each is never past [`Config::max_message`], so the two
+    /// together are not past twice that. permessage-deflate also keeps state of
+    /// a fixed size for the session (a few hundred KiB: the compressor, and an
+    /// inflater and its copy for the truncation check).
     pub fn buffered(&self) -> usize {
-        self.msg.len()
+        self.msg.len() + self.deflate.as_ref().map_or(0, |d| d.plain.len())
     }
 
     pub fn capacity(&self) -> usize {
-        self.msg.capacity()
+        self.msg.capacity() + self.deflate.as_ref().map_or(0, |d| d.plain.capacity())
     }
 
     /// Both close frames have been sent and received.
@@ -211,9 +273,13 @@ impl Session {
     }
 
     /// The unvalidated tail of a text message: octets held that wait for the
-    /// rest of a split character, never more than 3.
+    /// rest of a split character, never more than 3. A compressed message is
+    /// checked once it is inflated, so it has none.
     pub fn unchecked(&self) -> usize {
-        self.msg.len() - self.checked
+        match self.compressed {
+            true => 0,
+            false => self.msg.len() - self.checked,
+        }
     }
 
     /// The peer's close frame arrived.
@@ -231,6 +297,10 @@ impl Session {
         match self.out {
             Out::Message => {
                 self.msg.clear();
+                if let Some(d) = &mut self.deflate {
+                    d.plain.clear();
+                }
+                self.compressed = false;
                 self.kind = None;
                 self.checked = 0;
             }
@@ -252,10 +322,11 @@ impl Session {
                 Step::Need => continue,
                 Step::Message(kind) => {
                     self.out = Out::Message;
-                    Event::Message {
-                        kind,
-                        data: &self.msg,
-                    }
+                    let data = match &self.deflate {
+                        Some(d) if self.compressed => &d.plain,
+                        _ => &self.msg,
+                    };
+                    Event::Message { kind, data }
                 }
                 Step::Ping => {
                     self.out = Out::Control;
@@ -316,7 +387,11 @@ impl Session {
             }
         };
         self.hdr_n = 0;
-        if h.rsv != 0 {
+        // RSV1 marks a compressed message on its first frame, when
+        // permessage-deflate was agreed; every other reserved bit is an error.
+        let rsv1 = h.rsv & 0b100 != 0;
+        let may = self.deflate.is_some() && matches!(h.opcode, frame::TEXT | frame::BINARY);
+        if h.rsv & 0b011 != 0 || (rsv1 && !may) {
             return Err(fail(Why::Rsv));
         }
         match (self.role, h.mask.is_some()) {
@@ -335,6 +410,7 @@ impl Session {
                     Kind::Binary
                 };
                 self.kind = Some(k);
+                self.compressed = rsv1;
             }
             frame::CONTINUATION => {
                 if self.kind.is_none() {
@@ -389,7 +465,7 @@ impl Session {
         if let Some(k) = cur.mask {
             frame::apply_mask(buf, k, cur.pos);
         }
-        if cur.opcode < 8 && self.kind == Some(Kind::Text) {
+        if cur.opcode < 8 && self.kind == Some(Kind::Text) && !self.compressed {
             // Validate as it arrives; at most 3 octets of a split character
             // wait for the next piece.
             match core::str::from_utf8(&self.msg[self.checked..]) {
@@ -426,7 +502,25 @@ impl Session {
             _ if !cur.fin => Ok(Step::Need),
             _ => {
                 let kind = self.kind.unwrap_or(Kind::Binary);
-                if kind == Kind::Text && self.checked != self.msg.len() {
+                if self.compressed {
+                    let l = deflate::Limits {
+                        max_output: self.cfg.max_message,
+                        max_ratio: self.cfg.max_ratio,
+                    };
+                    let Some(d) = &mut self.deflate else {
+                        return Err(fail(Why::Rsv));
+                    };
+                    d.plain.clear();
+                    d.rx.message(&self.msg, &mut d.plain, &l)
+                        .map_err(|e| match e {
+                            InflateError::TooBig => fail(Why::MessageTooBig),
+                            InflateError::Ratio => fail(Why::InflateRatio),
+                            InflateError::Bad => fail(Why::BadDeflate),
+                        })?;
+                    if kind == Kind::Text && core::str::from_utf8(&d.plain).is_err() {
+                        return Err(fail(Why::BadUtf8));
+                    }
+                } else if kind == Kind::Text && self.checked != self.msg.len() {
                     return Err(fail(Why::BadUtf8));
                 }
                 Ok(Step::Message(kind))
@@ -460,7 +554,21 @@ impl Session {
             (Some(k), _) if k == kind => frame::CONTINUATION,
             _ => return Err(SendError::MessageOpen),
         };
-        frame::write(out, fin, opcode, payload, self.mask_for(mask));
+        let mask = self.mask_for(mask);
+        match &mut self.deflate {
+            // RSV1 on the first frame of a message; each piece is a sync-flushed
+            // part of one stream, and the last loses its tail.
+            Some(d) => {
+                let piece = d.tx.piece(payload, fin).ok_or(SendError::Deflate)?;
+                let rsv = if opcode == frame::CONTINUATION {
+                    0
+                } else {
+                    0b100
+                };
+                frame::write_rsv(out, fin, rsv, opcode, piece, mask);
+            }
+            None => frame::write(out, fin, opcode, payload, mask),
+        }
         self.tx_open = if fin { None } else { Some(kind) };
         Ok(())
     }

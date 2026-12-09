@@ -401,10 +401,12 @@ fn profiles_that_are_valid_and_not_read() {
             "{class:?}"
         );
     }
-    // A lookup-table profile, by tag: A2B0, A2B1 or A2B2 and no matrix tags.
+    // A lookup-table profile, by tag: A2B0, A2B1 or A2B2 and no matrix tags, is
+    // read by its table (see tests/luthostile.rs); a table of only a type
+    // signature is a tag too short for it.
     for lut in [b"A2B0", b"A2B1", b"A2B2"] {
         let p = build(&Hdr::default(), &[(*lut, b"mAB \0\0\0\0".to_vec())]);
-        assert_eq!(err(&p), Error::Unsupported(Unsupported::Lut), "{lut:?}");
+        assert_eq!(err(&p), Error::TagShort(*lut), "{lut:?}");
         let p = build(
             &Hdr {
                 space: *b"GRAY",
@@ -412,14 +414,14 @@ fn profiles_that_are_valid_and_not_read() {
             },
             &[(*lut, b"mft2\0\0\0\0".to_vec())],
         );
-        assert_eq!(err(&p), Error::Unsupported(Unsupported::Lut));
+        assert_eq!(err(&p), Error::TagShort(*lut));
     }
     // Some of the matrix tags and a LUT is still a LUT profile.
     let mut half = tags[2..5].to_vec();
     half.push((*b"A2B0", b"mAB \0\0\0\0".to_vec()));
     assert_eq!(
         err(&build(&Hdr::default(), &half)),
-        Error::Unsupported(Unsupported::Lut)
+        Error::TagShort(*b"A2B0")
     );
 }
 

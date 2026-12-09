@@ -791,5 +791,5 @@ pub fn on_fault() {
         Ok(()) => log!("slots: fault recorded in {}; R boots next", entry_id(slot)),
         Err(error) => log!("slots: cannot record the fault: {error:?}"),
     }
-    efi::reset()
+    efi::reset_after_fault()
 }

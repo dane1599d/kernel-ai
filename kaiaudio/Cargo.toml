@@ -6,7 +6,8 @@ license.workspace = true
 publish = false
 
 # kaiaudio, Music's decoders (P6 plan M-5, the host half): Ogg Vorbis (lewton
-# over ogg) and FLAC (claxon) to interleaved PCM, with tags and duration,
+# over ogg) and FLAC (claxon), and WAVE and AIFF (read here, no dependency), to
+# interleaved PCM, with tags and duration,
 # under ceilings on bytes, channels, sample rate, frame size and total
 # samples. Host-only (`std`): the sealed codec process wraps it later. Opus is
 # not here: no decoder under the free licence class exists yet.

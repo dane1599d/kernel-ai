@@ -84,6 +84,38 @@ printf '%s\n' "124 completed startup_failure" > "$T/ci-runs"
 ff 8
 check "it changes a workflow file: red, not a wait" 'has "batch NOT green: GitHub did not start ci.yml, and the batch changes .github/workflows/" && ! has "CI did not finish"'
 
+echo "== startup_failure: a gate that already failed is not given a second chance by the reopen"
+setup
+printf '%s\n' "124 completed startup_failure" > "$T/ci-runs"
+printf '%s\n' "125 completed success" > "$T/ci-after-reopen"
+printf '%s\n' kaifs=failure DCO=success > "$T/others"
+printf '%s\n' kaifs=success DCO=success > "$T/others-after-dispatch"
+: > "$T/gh.log"; ff 1
+check "ci.yml unstarted, kaifs failed: red, no reopen, no dispatch" 'has "batch NOT green: GitHub did not start ci.yml, and kaifs=failure already failed" && ! has "#1: MERGED" && [ "$(reopens)" = 0 ] && [ "$(dispatches kaifs)" = 0 ] && ! has "CI did not finish"'
+setup
+printf '%s\n' "124 completed startup_failure" > "$T/ci-runs"
+printf '%s\n' "125 completed success" > "$T/ci-after-reopen"
+printf '%s\n' kaifs=startup_failure kaifs=failure pkgrepo=cancelled > "$T/others"
+: > "$T/gh.log"; ff 1
+check "the deciding run counts: an older failure behind a startup_failure is red, a cancelled one too" 'has "kaifs=failure" && has "pkgrepo=cancelled" && has "batch NOT green" && [ "$(reopens)" = 0 ]'
+setup
+printf '%s\n' "124 completed startup_failure" > "$T/ci-runs"
+printf '%s\n' "125 completed success" > "$T/ci-after-reopen"
+printf '%s\n' kaifs=success kaifs=failure pkgrepo=in_progress DCO=queued > "$T/others"
+: > "$T/gh.log"; ff 1
+check "the others green or in progress: reopened as before" 'has "closing and reopening batch PR #999" && [ "$(reopens)" = 1 ] && closed_first && has "  run 125"'
+setup
+: > "$T/ci-runs"
+printf '%s\n' "125 completed success" > "$T/ci-after-reopen"
+printf '%s\n' kaifs=failure > "$T/others"
+: > "$T/gh.log"; ff 1
+check "no ci.yml run at all and a failed gate: red, no reopen" 'has "batch NOT green: GitHub did not start ci.yml, and kaifs=failure already failed" && [ "$(reopens)" = 0 ]'
+setup
+printf '%s\n' "124 completed startup_failure" > "$T/ci-runs"
+printf '%s\n' kaifs=failure > "$T/others"
+auto_wait "failed alone"
+check "batch-auto splits it down to a PR, no reopen" 'grep -q "#1 failed alone: .*kaifs=failure" "$L" && [ ! -s "$T/prs/1/labels" ] && [ "$(reopens)" = 0 ] && ! grep -q "in a row" "$L"'
+
 echo "== startup_failure: a stop mid-reopen, then a resume"
 setup
 printf '%s\n' "124 completed startup_failure" > "$T/ci-runs"
@@ -97,7 +129,7 @@ setup
 printf '%s\n' "124 completed startup_failure" > "$T/ci-runs"
 touch "$T/kill-on-reopen"
 ff 1
-sed -i 's/^reopened=closing$/reopened=1/' "$T/state/current-batch"
+sed 's/^reopened=closing$/reopened=1/' "$T/state/current-batch" > "$T/state/cb.tmp" && mv "$T/state/cb.tmp" "$T/state/current-batch"
 : > "$T/gh.log"; ff --resume
 check "a resume after a reopen does not reopen again" 'has "CI did not finish (GitHub did not start ci.yml" && [ "$(reopens)" = 0 ] && ! grep -q "^gh pr close 999 --repo [^ ]*$" "$T/gh.log"'
 

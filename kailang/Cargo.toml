@@ -1,0 +1,16 @@
+[package]
+name = "kailang"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kailang, language tags and matching (P6 plan §6.6 L-6: Kai answers in the
+# person's language; Accept-Language for webnet later): an RFC 5646 (BCP 47)
+# tag parser, RFC 4647 lookup and basic filtering, fallback chains, and
+# Accept-Language lists under a cap. Structural validation only: no IANA
+# registry. no_std with alloc; no dependencies; host-tested.
+[lib]
+doctest = false
+
+[dependencies]

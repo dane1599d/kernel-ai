@@ -99,12 +99,20 @@ changes_workflows() {
 
 # Sets $id to the batch's CI run. Returns 0 with it, 1 when CI did not finish,
 # 2 when GitHub did not start it (startup_failure or no run, before and after
-# one reopen), and 4 for that when the batch changes a workflow file.
+# one reopen), 4 for that when the batch changes a workflow file, and 5 when it
+# did not start and another workflow already failed ($red_wfs), with no reopen.
 await_ci() {
   local polls=2
   # A resumed batch that was reopened gets the window after a reopen.
   [ -n "$reopened" ] && polls=8
   id=$(wait_ci "$name" "$c" $polls); rc=$?
+  # The reopen re-runs the path-filtered gates too, so one that already failed
+  # at the sha would get a second chance, and a passing re-run would hide it:
+  # read them first, by others_ok's rule, and stop red (5) without reopening.
+  if [ $rc = 3 ] && [ -z "$reopened" ]; then
+    red_wfs=$(others_red "$name" "$c")
+    [ -n "$red_wfs" ] && return 5
+  fi
   if [ $rc = 3 ] && reopen_batch_pr "GitHub did not start ci.yml at ${c:0:7}"; then
     sleep 60
     id=$(wait_ci "$name" "$c" 8); rc=$?
@@ -155,6 +163,27 @@ observe_only() {  # $1 run id
 # The path-filtered workflows (kaifs, kaituf, pkgrepo, Release, DCO, Token
 # counts) run on the batch head too: every one must finish without a failure.
 # #256 merged on 2026-10-27 with pkgrepo red, since only ci.yml was checked.
+# The other workflows' runs at the sha, newest first, as `name=state` lines
+# (CI and the fluency gate left out).
+others_listing() {  # $1 branch, $2 sha
+  gh run list --repo "$R" --branch "$1" --limit 30 --json headSha,workflowName,status,conclusion \
+    --jq ".[] | select(.headSha==\"$2\" and .workflowName!=\"CI\" and (.workflowName|test(\"Fluency\")|not)) | .workflowName+\"=\"+(if (.conclusion // \"\") == \"\" then .status else .conclusion end)"
+}
+
+# Each workflow's deciding run: its newest at the sha that did not end in
+# startup_failure (stdin: others_listing's lines).
+others_decided() {
+  grep -v '=startup_failure$' | awk -F= 'NF && !seen[$1]++'
+}
+
+RED_RE="=(failure|cancelled|timed_out|action_required)$"
+
+# The other workflows that already failed at the sha, by the rule others_ok
+# judges them with. Nothing is printed when none did, or the listing failed.
+others_red() {  # $1 branch, $2 sha
+  others_listing "$1" "$2" 2>/dev/null | others_decided | grep -E "$RED_RE"
+}
+
 # Each workflow is judged by its newest run at the sha that did not end in
 # startup_failure (GitHub never started it; gh lists newest first); its older
 # runs, a queued one a hand re-run left behind included, are ignored (12-07: a
@@ -170,13 +199,12 @@ observe_only() {  # $1 run id
 # review). gh gives a queued or running run an empty conclusion, so its status
 # is shown then.
 others_ok() {  # $1 branch, $2 sha
-  local listed="" so_polls=0 all so="" wf red_re="=(failure|cancelled|timed_out|action_required)$" \
+  local listed="" so_polls=0 all so="" wf red_re="$RED_RE" \
     done_re="=(success|skipped|neutral|failure|cancelled|timed_out|action_required)$"
   for i in $(seq 1 60); do
-    if all=$(gh run list --repo "$R" --branch "$1" --limit 30 --json headSha,workflowName,status,conclusion \
-        --jq ".[] | select(.headSha==\"$2\" and .workflowName!=\"CI\" and (.workflowName|test(\"Fluency\")|not)) | .workflowName+\"=\"+(if (.conclusion // \"\") == \"\" then .status else .conclusion end)"); then
+    if all=$(others_listing "$1" "$2"); then
       listed=1
-      o=$(echo "$all" | grep -v '=startup_failure$' | awk -F= 'NF && !seen[$1]++')
+      o=$(echo "$all" | others_decided)
       so=$(echo "$all" | grep '=startup_failure$' | sed 's/=startup_failure$//' | sort -u | grep -vxFf <(echo "$o" | sed 's/=.*//') )
       echo "$o" | grep -qE "$red_re" && break
       if [ -n "$so" ]; then
@@ -366,6 +394,8 @@ ci_stop() {  # $1 await_ci's status
   case $1 in
     0) ;;
     2) stop "CI did not finish (GitHub did not start ci.yml: startup_failure); STOPPING";;
+    5) echo "$red_wfs" | sed 's/^/    /'
+       stop "batch NOT green: GitHub did not start ci.yml, and $(echo "$red_wfs" | paste -sd, -) already failed; STOPPING (fall back to merge-chain.sh)";;
     4) stop "batch NOT green: GitHub did not start ci.yml, and the batch changes .github/workflows/; STOPPING (fall back to merge-chain.sh)";;
     *) stop "CI did not finish; STOPPING";;
   esac
@@ -591,7 +621,7 @@ main() {
   echo $$ > "$S/batch-ff.pid"
   trap 'rm -f "$S/batch-ff.pid"' EXIT
   batch=(); heads=(); brs=()
-  model=""; rerun=""; fluency=""; noboot=""; reopened=""; rerun_wfs=""
+  model=""; rerun=""; fluency=""; noboot=""; reopened=""; rerun_wfs=""; red_wfs=""
   [ "$1" = --resume ] && resume
   # `--noboot`: a batch of PRs the boot jobs cannot see, gated on lint alone.
   [ "$1" = --noboot ] && { noboot=1; shift; }
