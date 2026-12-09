@@ -4182,6 +4182,7 @@ dependencies = [
  "kaimem",
  "kainet",
  "kaipkg",
+ "kaiprofile",
  "kaituf",
  "linetable",
  "livecore",
