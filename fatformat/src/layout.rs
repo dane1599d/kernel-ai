@@ -8,8 +8,10 @@ use crate::Error;
 pub const RESERVED: u32 = 32;
 /// FAT copies.
 pub const FATS: u32 = 2;
-/// FAT32's fewest clusters (a volume with fewer is FAT16).
-pub const MIN_CLUSTERS: u64 = 65_525;
+/// FAT32's fewest clusters: fatgen103 makes 65,525 FAT32, but FatFs counts
+/// 65,525 and under as FAT16 (its `MAX_FAT16`, 0xFFF5), so a volume with
+/// fewer than 65,526 is refused.
+pub const MIN_CLUSTERS: u64 = 65_526;
 /// The highest cluster number FAT32 allows is `0x0FFF_FFF6`: there are at most
 /// this many clusters, numbered from 2.
 pub const MAX_CLUSTERS: u64 = 0x0FFF_FFF5;

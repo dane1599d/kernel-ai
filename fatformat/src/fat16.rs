@@ -23,8 +23,12 @@
 //!   then one sector larger, so every cluster has its entry;
 //! - the cluster count exactly as the specification computes it: the sectors
 //!   after the reserved sector, both FATs and the root, divided by the cluster
-//!   size, rounded down. Under 4,085 is FAT12 ([`Error::TooSmall`]: this crate
-//!   writes no FAT12), over 65,524 is FAT32 ([`Error::UseFat32`]);
+//!   size, rounded down. Under 4,087 is [`Error::TooSmall`] (this crate writes
+//!   no FAT12): fatgen103 and Linux call 4,085 and 4,086 FAT16, but Windows'
+//!   fastfat counts under 4,087 as FAT12 and FatFs 4,085 and under (its
+//!   `MAX_FAT12`, 0xFF5), and a FAT16 volume one of them takes for FAT12 is
+//!   corrupted by its first write (dosfstools has the same floor). Over 65,524
+//!   is FAT32 ([`Error::UseFat32`]);
 //! - the boot sector has the BPB's FAT16 fields: RootEntCnt 512, TotSec16 when
 //!   the count is under 0x10000 and TotSec32 otherwise (the other one 0),
 //!   FATSz16, drive 0x80, the extended signature 0x29, the caller's serial, the
@@ -43,20 +47,28 @@
 //!
 //! What a power cut leaves. FAT16 has no FSInfo and no backup boot sector, so
 //! the order is the FAT32 path's without them:
-//! 1. the last 768 KiB and sectors 1 to 31 are overwritten with zeros, and
+//! 1. sector 0 is overwritten with zeros, and flushed, before anything else is
+//!    written. An older FAT12 or FAT16 volume has its first FAT in sectors 1
+//!    and up (on a small one its second FAT and root too), so zeroing them
+//!    under its whole boot sector would leave a volume that mounts with its
+//!    two FATs disagreeing, whose first write cross-links files;
+//! 2. the last 768 KiB and sectors 1 to 31 are overwritten with zeros, and
 //!    flushed: that removes what an older file system is found by other than
 //!    its first sector (a FAT32 backup boot sector at 6, exFAT's backup boot
 //!    region, ext's and md's superblocks, NTFS's backup in the last sector and
 //!    ZFS's labels at the end; the crate's docs list them);
-//! 2. sector 0 is overwritten with zeros, and flushed;
 //! 3. both FATs and the root directory, then a flush;
 //! 4. the boot sector, then a flush.
 //!
-//! A cut in step 1 leaves the older volume; a cut in steps 2 and 3, or in 4
-//! before the boot sector lands, leaves a partition with no boot sector and
-//! nothing a file system finds; after step 4 the volume is whole. The boot
-//! sector is written only after a flush, so a device that reorders writes
-//! inside one flush interval cannot land it early.
+//! A cut in step 1 leaves the older volume as it was, nothing else written; a
+//! cut in steps 2 and 3, or in 4 before the boot sector lands, leaves a
+//! partition with no boot sector and nothing a FAT driver finds; after step 4
+//! the volume is whole. A driver that mounts an older volume by a backup when
+//! sector 0 is not its own (ntfs.sys, by the last sector) can find it in steps
+//! 1 and 2 with nothing but zeros landed on it; step 2 is flushed before step
+//! 3 so that a device that reorders writes inside one flush interval cannot
+//! land a FAT or the root beside such a backup. The boot sector is written
+//! only after a flush, so the same device cannot land it early either.
 //!
 //! Every write is checked against the partition's size by the one function that
 //! writes, so none reaches past the last sector.
@@ -69,14 +81,17 @@ use crate::{BlockDev, Error, MAX_SECTOR};
 pub const RESERVED: u32 = 1;
 /// Entries in the fixed root directory, fatgen103's value for FAT16.
 pub const ROOT_ENTRIES: u32 = 512;
-/// FAT16's fewest clusters: a volume with fewer is FAT12.
-pub const MIN_CLUSTERS: u32 = 4_085;
+/// FAT16's fewest clusters, as Windows counts them: fatgen103 and Linux make
+/// 4,085 and 4,086 FAT16 too, but Windows' fastfat takes under 4,087 for FAT12
+/// and FatFs 4,085 and under, so a volume with fewer is refused.
+pub const MIN_CLUSTERS: u32 = 4_087;
 /// FAT16's most clusters: a volume with more is FAT32.
 pub const MAX_CLUSTERS: u32 = 65_524;
 /// The largest cluster fatgen103 allows, in bytes.
 const MAX_CLUSTER_BYTES: u64 = 32 * 1024;
-/// Sectors at the start of the partition zeroed in step 1 (sector 0 in step 2):
-/// as many as the FAT32 path's reserved sectors, so the same marks go.
+/// Sectors at the start of the partition zeroed: sector 0 in step 1, the rest
+/// in step 2; as many as the FAT32 path's reserved sectors, so the same marks
+/// go.
 const HEAD: u64 = 32;
 /// The FAT16 end-of-chain mark, which entry 1 holds.
 const END: u16 = 0xFFFF;
@@ -103,9 +118,9 @@ impl Layout {
     /// with clusters of `sectors_per_cluster` sectors, the FATs sized by
     /// fatgen103's formula (one sector more where that is short). A cluster
     /// size that is not a power of two of at most 32 KiB is
-    /// [`Error::Overflow`]; under 4,085 clusters is [`Error::TooSmall`], over
-    /// 65,524 [`Error::UseFat32`], and over 2^32 - 1 sectors
-    /// [`Error::TooLarge`].
+    /// [`Error::Overflow`]; under 4,087 clusters ([`MIN_CLUSTERS`]) is
+    /// [`Error::TooSmall`], over 65,524 [`Error::UseFat32`], and over 2^32 - 1
+    /// sectors [`Error::TooLarge`].
     pub fn new(
         sector_size: usize,
         sectors: u64,
@@ -277,7 +292,14 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
         }
     };
 
-    // 1. The end of the partition and sectors 1 to 31 zeroed, then flushed.
+    // 1. The boot sector's zeros, on their own and durable before any other
+    //    write: an older FAT12 or FAT16 volume's first FAT is in sectors 1 and
+    //    up, and its boot sector must be gone before they change.
+    put(dev, 0, &buf[..ss])?;
+    dev.flush()?;
+
+    // 2. The end of the partition and sectors 1 to 31 zeroed, then flushed, so
+    //    that no FAT or root of step 3 lands beside a backup they remove.
     let tail = TAIL_BYTES / ss as u64;
     for lba in end.saturating_sub(tail)..end {
         put(dev, lba, &buf[..ss])?;
@@ -285,10 +307,6 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
     for lba in 1..HEAD {
         put(dev, lba, &buf[..ss])?;
     }
-    dev.flush()?;
-
-    // 2. Then the boot sector's zeros, on their own.
-    put(dev, 0, &buf[..ss])?;
     dev.flush()?;
 
     // 3. Both FATs and the root directory.

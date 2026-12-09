@@ -24,11 +24,36 @@ fn formatted(ss: usize, sectors: u64, o: &Options<'_>) -> (Sparse, Layout) {
     (d, l)
 }
 
+/// The layout at sizes where fatgen103's formula leaves the FAT one entry
+/// short (8,769 and 4,104) or two (8,771), worked out by hand from its steps
+/// rather than by the rule the test below shares with the layout: (sectors
+/// per cluster, FAT sectors, clusters).
+fn by_hand(ss: usize, sectors: u64) -> Option<(u32, u32, u32)> {
+    match (ss, sectors) {
+        // 1 KiB clusters (2 sectors), root 32. TmpVal1 = 8,769 - 33 = 8,736,
+        // TmpVal2 = 256 * 2 + 2 = 514, FATSz = ceil(8,736 / 514) = 17, of 4,352
+        // entries, for (8,736 - 34) / 2 = 4,351 clusters and entries 0 and 1:
+        // 4,353, one short. 18 sectors leave (8,736 - 36) / 2 = 4,350.
+        (512, 8_769) => Some((2, 18, 4_350)),
+        // The same with 8,738: 17 sectors, 4,352 entries, for 4,352 clusters
+        // and two: two short. 18 sectors leave (8,738 - 36) / 2 = 4,351.
+        (512, 8_771) => Some((2, 18, 4_351)),
+        // 2 KiB clusters, so one 4 KiB sector; root 4. TmpVal1 = 4,104 - 5 =
+        // 4,099, TmpVal2 = 2,048 + 2 = 2,050, FATSz = ceil(4,099 / 2,050) = 2,
+        // of 4,096 entries, for 4,099 - 4 = 4,095 clusters and two: 4,097, one
+        // short. 3 sectors leave 4,099 - 6 = 4,093.
+        (4096, 4_104) => Some((1, 3, 4_093)),
+        _ => None,
+    }
+}
+
 #[test]
 fn the_layout_is_fatgen103s_at_each_end_of_each_row_of_its_table() {
     let mut grown = 0;
+    let mut worked = 0;
     for (ss, sectors) in [
         (512usize, 8_401u64),
+        (512, 8_769),
         (512, 8_771),
         (512, 32_680),
         (512, 32_681),
@@ -41,9 +66,11 @@ fn the_layout_is_fatgen103s_at_each_end_of_each_row_of_its_table() {
         (512, 2_097_152),
         (512, 2_097_153),
         (512, 4_194_144),
-        (4096, 4_094),
+        (4096, 4_096),
+        (4096, 4_104),
         (4096, 4_105),
         (4096, 32_768),
+        (4096, 32_769),
         (4096, 65_535),
         (4096, 65_536),
         (4096, 131_072),
@@ -53,6 +80,15 @@ fn the_layout_is_fatgen103s_at_each_end_of_each_row_of_its_table() {
         let l = plan(ss, sectors).unwrap();
         let (spc, formula, _) = fatgen16(ss as u64, sectors).unwrap();
         assert_eq!(u64::from(l.sectors_per_cluster), spc, "{ss} {sectors}");
+        if let Some(want) = by_hand(ss, sectors) {
+            assert_eq!(
+                (l.sectors_per_cluster, l.fat_sectors, l.clusters),
+                want,
+                "{ss} {sectors}: by hand"
+            );
+            assert_eq!(formula + 1, u64::from(want.1), "{ss} {sectors}");
+            worked += 1;
+        }
         // The formula's FAT, or one sector more where it cannot hold an entry
         // for every cluster and entries 0 and 1.
         let root = 16_384 / ss as u64;
@@ -69,7 +105,7 @@ fn the_layout_is_fatgen103s_at_each_end_of_each_row_of_its_table() {
         assert_eq!(u64::from(l.clusters), count(fat), "{ss} {sectors}");
         assert_eq!(u64::from(l.root_sectors), root);
         assert_eq!(l.data_start(), 1 + 2 * fat + root);
-        assert!((4_085..=65_524).contains(&l.clusters));
+        assert!((4_087..=65_524).contains(&l.clusters));
         // The cluster is the table's, never under a sector, never over 32 KiB.
         assert!(u64::from(l.sectors_per_cluster) * ss as u64 <= 32_768);
         // Formatted and read back, with a file in cluster 2 and in the last
@@ -87,6 +123,7 @@ fn the_layout_is_fatgen103s_at_each_end_of_each_row_of_its_table() {
     }
     // The formula is short at some of these sizes (8,771 sectors of 512 bytes).
     assert!(grown >= 1);
+    assert_eq!(worked, 3);
 }
 
 /// The boot sector as fatgen103 gives it, written out by hand at its offsets.
@@ -246,7 +283,7 @@ fn no_label_is_no_name_and_no_entry_and_4096_byte_sectors_sign_both_ends() {
     );
     assert_eq!(e.map, d.map);
     // A 4096-byte boot sector: 0xAA55 at 510, and at the end of the sector.
-    let (d, _) = formatted(4096, 4_094, &OPTS);
+    let (d, _) = formatted(4096, 4_096, &OPTS);
     let s = d.get(0);
     assert_eq!(
         (&s[510..512], &s[4094..]),
@@ -316,6 +353,23 @@ fn tail_is_zero(d: &Sparse) -> bool {
     (d.sectors - 1536..d.sectors).all(|lba| d.is_zero(lba))
 }
 
+/// Whether something the older volume is found by other than its first sector
+/// is still there as it was: in the last 768 KiB, the backup boot sector (6),
+/// exFAT's backup (12) or ext's superblock (2).
+fn a_backup_is_left(d: &Sparse, old: &Sparse) -> bool {
+    let tail = old.map.range(d.sectors - 1536..);
+    let start = [2u64, 6, 12]
+        .into_iter()
+        .filter_map(|lba| old.map.get_key_value(&lba));
+    tail.chain(start).any(|(lba, s)| d.map.get(lba) == Some(s))
+}
+
+/// Whether every sector of `d` that holds anything is the older volume's own:
+/// nothing has landed on it but zeros.
+fn only_zeros_landed(d: &Sparse, old: &Sparse) -> bool {
+    d.map.iter().all(|(lba, s)| old.map.get(lba) == Some(s))
+}
+
 /// A 64 MiB partition holding a FAT32 volume and other marks, and the log of a
 /// FAT16 format over it.
 fn old_and_log() -> (Sparse, Sparse) {
@@ -345,13 +399,22 @@ fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
     let (old, d) = old_and_log();
     let l = plan(512, old.sectors).unwrap();
     let writes: Vec<(u64, Vec<u8>)> = d.log.iter().flatten().cloned().collect();
-    // The tail (1,536 sectors) and sectors 1 to 31, then sector 0's zeros, then
-    // both FATs and the root, then the boot sector, last.
+    // Sector 0's zeros, then the tail (1,536 sectors) and sectors 1 to 31,
+    // then both FATs and the root, then the boot sector, last.
     let zero0_at = writes.iter().position(|(lba, _)| *lba == 0).unwrap();
-    assert_eq!(zero0_at, 1536 + 31);
+    assert_eq!(zero0_at, 0);
     let boot_at = writes.iter().rposition(|(lba, _)| *lba == 0).unwrap();
     assert_eq!(boot_at, writes.len() - 1);
-    assert_eq!(writes.len(), 1536 + 31 + 1 + 2 * 128 + 32 + 1);
+    assert_eq!(writes.len(), 1 + 1536 + 31 + 2 * 128 + 32 + 1);
+    // The first write of the new volume itself (its first FAT's first sector):
+    // every write before it is zeros.
+    let new_at = 1 + 1536 + 31;
+    assert_eq!(writes[new_at].0, l.fat_start(0));
+    assert!(
+        writes[..new_at]
+            .iter()
+            .all(|(_, s)| s.iter().all(|&b| b == 0))
+    );
     let flushes: Vec<usize> = d
         .log
         .iter()
@@ -359,15 +422,20 @@ fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
         .filter(|(_, w)| w.is_none())
         .map(|(i, _)| i)
         .collect();
-    assert_eq!(flushes, [1567, 1569, 1858, 1860]);
+    assert_eq!(flushes, [1, 1569, 1858, 1860]);
     let mut disk = old.clone();
     for cut in 0..=writes.len() {
         if let Some((lba, data)) = cut.checked_sub(1).map(|i| &writes[i]) {
             disk.store(*lba, data);
         }
-        // Where sector 0 is zero, so is everything else an older volume is
-        // found by: the tail, the backup boot sector, exFAT's backup, ext's.
-        if disk.is_zero(0) {
+        // While anything an older volume is found by other than sector 0 is
+        // left (the tail, the backup boot sector, exFAT's backup, ext's),
+        // nothing but zeros has landed; from the new volume's first write on,
+        // all of it is zero.
+        if a_backup_is_left(&disk, &old) {
+            assert!(only_zeros_landed(&disk, &old), "cut {cut}");
+        }
+        if cut > new_at {
             assert!(tail_is_zero(&disk), "cut {cut}");
             assert!(
                 (1..32).all(|lba| disk.get(lba)[..2] != [0x53, 0xEF]),
@@ -377,8 +445,12 @@ fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
         }
         let opened = Volume::open_read_only(&mut disk, 0, old.sectors);
         match cut {
-            // Until sector 0 is zeroed the older volume is whole.
-            c if c <= zero0_at => assert_eq!(opened.unwrap().geometry().kind, FatKind::Fat32),
+            // Until sector 0 is zeroed the older volume is whole, and nothing
+            // else has been written.
+            c if c <= zero0_at => {
+                assert_eq!(opened.unwrap().geometry().kind, FatKind::Fat32);
+                assert!(disk.map == old.map, "cut {c}");
+            }
             // Then no boot sector: not a volume, not half of one.
             c if c <= boot_at => {
                 assert!(matches!(opened, Err(espfat::Error::NotFat32(_))), "cut {c}");
@@ -419,8 +491,13 @@ fn a_device_that_reorders_inside_a_flush_interval_leaves_nothing_half_valid() {
             for (lba, data) in interval.iter().rev().take(k) {
                 disk.store(*lba, data);
             }
-            if disk.is_zero(0) {
-                assert!(tail_is_zero(&disk), "interval {n}, last {k}");
+            // The older boot sector only over the older volume as it was, and
+            // beside what it is found by other than sector 0 nothing but zeros.
+            if disk.get(0) == old.get(0) {
+                assert!(disk.map == old.map, "interval {n}, last {k}");
+            }
+            if a_backup_is_left(&disk, &old) {
+                assert!(only_zeros_landed(&disk, &old), "interval {n}, last {k}");
             }
             // The new boot sector is there only when the volume it names is whole.
             if disk.get(0)[39..43] == 0x1234_ABCDu32.to_le_bytes() {

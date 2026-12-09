@@ -80,7 +80,8 @@ pub(crate) fn boot_code(s: &mut [u8], at: usize) {
     s[msg..msg + MESSAGE.len()].copy_from_slice(MESSAGE);
 }
 
-/// The boot code at 0x5A (where the jump at 0 lands), 16-bit x86, for a boot
+/// The boot code, which [`boot_code`] places where the jump at 0 lands (0x5A
+/// on FAT32, 0x3E on FAT16) and points at its message; 16-bit x86, for a boot
 /// sector loaded at 0000:7C00 (the BIOS's address; DS and DF are set here, not
 /// assumed): print the
 /// message that follows it, wait for a key, and call int 18h (boot failure: the
@@ -166,10 +167,19 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
         }
     };
 
-    // 1. What an older file system is found by other than the primary boot
+    // 1. The primary boot sector zeroed, on its own and durable before any
+    //    other write: an older FAT12 or FAT16 volume's first FAT is in
+    //    reserved sectors 1 and up, and its boot sector must be gone before
+    //    they change.
+    put(dev, 0, &buf[..ss])?;
+    dev.flush()?;
+
+    // 2. What an older file system is found by other than the primary boot
     //    sector, zeroed: the end of the partition (NTFS's backup boot sector,
     //    md and ZFS labels) and reserved sectors 1 and up (the backup boot
-    //    sector, exFAT's backup region, the ext superblock); flushed.
+    //    sector, exFAT's backup region, the ext superblock); flushed before
+    //    step 3, so that nothing of the new volume lands beside a backup that a
+    //    driver would use in the primary's place.
     let tail = TAIL_BYTES / ss as u64;
     for lba in end - tail..end {
         put(dev, lba, &buf[..ss])?;
@@ -177,11 +187,6 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
     for lba in 1..u64::from(l.reserved) {
         put(dev, lba, &buf[..ss])?;
     }
-    dev.flush()?;
-
-    // 2. Then the primary boot sector, so it is never zeroed while a backup
-    //    that a driver would use in its place may still be on the device.
-    put(dev, 0, &buf[..ss])?;
     dev.flush()?;
 
     // 3. Everything but the boot sector and its backup.

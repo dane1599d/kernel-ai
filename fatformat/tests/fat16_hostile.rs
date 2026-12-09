@@ -1,6 +1,6 @@
 //! fatformat's FAT16 path against the sizes, sector sizes, labels and devices
 //! it must refuse, each by name and before any write, and the edges it must
-//! take: exactly 4,085 and 65,524 clusters. Every image made is read back with
+//! take: exactly 4,087 and 65,524 clusters. Every image made is read back with
 //! espfat's `open_read_only`. A counting allocator (per thread) shows that
 //! formatting allocates nothing.
 
@@ -10,7 +10,7 @@ use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 use std::cell::Cell;
 
 use common::{Sparse, read_back};
-use fatformat::fat16::{Layout, Options, format, plan};
+use fatformat::fat16::{self, Layout, Options, format, plan};
 use fatformat::{BlockDev, Error, IoError};
 
 struct Counting;
@@ -150,17 +150,28 @@ fn refused(ss: usize, sectors: u64, o: &Options<'_>, want: Error) {
 }
 
 #[test]
-fn exactly_4085_and_65524_clusters_are_taken_one_past_is_refused_by_name() {
-    // 4096-byte sectors, where a cluster is one sector up to 256 MB: 4,094
-    // sectors are 1 + 2 * 2 + 4 + 4,085.
-    let l = format_and_read_back(4096, 4_094, &OPTS);
+fn exactly_4087_and_65524_clusters_are_taken_one_past_is_refused_by_name() {
+    assert_eq!(fat16::MIN_CLUSTERS, 4_087);
+    // 4096-byte sectors, where a cluster is one sector up to 256 MB: 4,096
+    // sectors are 1 + 2 * 2 + 4 + 4,087.
+    let l = format_and_read_back(4096, 4_096, &OPTS);
     assert_eq!(
         (l.sectors_per_cluster, l.fat_sectors, l.clusters),
-        (1, 2, 4_085)
+        (1, 2, 4_087)
     );
-    refused(4096, 4_093, &OPTS, Error::TooSmall);
-    // 512-byte sectors reach 4,085 only with a cluster under the table's 1 KiB.
-    assert_eq!(Layout::new(512, 4_150, 1).unwrap().clusters, 4_085);
+    // 4,095 and 4,094 sectors are 4,086 and 4,085 clusters: FAT16 to fatgen103
+    // and Linux, FAT12 to Windows' fastfat (under 4,087) and, at 4,085, to
+    // FatFs (0xFF5 and under), so refused like any FAT12 size.
+    for sectors in [4_095u64, 4_094, 4_093] {
+        refused(4096, sectors, &OPTS, Error::TooSmall);
+        assert_eq!(Layout::new(4096, sectors, 1), Err(Error::TooSmall));
+    }
+    // 512-byte sectors reach 4,087 only with a cluster under the table's 1 KiB,
+    // through the public Layout::new: 4,151 and 4,150 sectors are 4,086 and
+    // 4,085 clusters, refused there too.
+    assert_eq!(Layout::new(512, 4_152, 1).unwrap().clusters, 4_087);
+    assert_eq!(Layout::new(512, 4_151, 1), Err(Error::TooSmall));
+    assert_eq!(Layout::new(512, 4_150, 1), Err(Error::TooSmall));
     assert_eq!(Layout::new(512, 4_149, 1), Err(Error::TooSmall));
     // The top: 32 KiB clusters, 65,524 of them, and one more is FAT32's.
     let l = format_and_read_back(512, 4_194_144, &OPTS);
@@ -188,8 +199,8 @@ fn a_disk_too_small_is_refused_by_name() {
     let l = format_and_read_back(512, 8_401, &OPTS);
     assert_eq!((l.sectors_per_cluster, l.clusters), (2, 4_167));
     // 4096-byte sectors: the table's row passes at 1,051, the clusters (one
-    // sector each) not until 4,094.
-    for sectors in [0u64, 1, 4, 5, 6, 1_050, 1_051, 2_000, 4_093] {
+    // sector each) not until 4,096.
+    for sectors in [0u64, 1, 4, 5, 6, 1_050, 1_051, 2_000, 4_093, 4_094, 4_095] {
         refused(4096, sectors, &OPTS, Error::TooSmall);
     }
     // No room for the boot sector and the root, or for a FAT after them.
@@ -208,9 +219,9 @@ fn four_kib_sectors_at_every_row_and_other_sector_sizes_refused() {
     // Each row of the table with 4096-byte sectors: a cluster of the table's
     // size, never less than one sector; a root of 4 sectors.
     for (sectors, spc) in [
-        (4_094u64, 1u32),
-        (4_096, 1),
+        (4_096u64, 1u32),
         (32_768, 1),
+        (32_769, 1),
         (65_536, 1),
         (65_537, 2),
         (131_072, 2),

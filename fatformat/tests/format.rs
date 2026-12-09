@@ -309,6 +309,23 @@ fn tail_is_zero(d: &Sparse) -> bool {
     (d.sectors - 1536..d.sectors).all(|lba| d.get(lba).iter().all(|&b| b == 0))
 }
 
+/// Whether something the older volume is found by other than its first sector
+/// is still there as it was: in the last 768 KiB, the backup boot sector (6),
+/// exFAT's backup (12) or ext's superblock (2).
+fn a_backup_is_left(d: &Sparse, old: &Sparse) -> bool {
+    let tail = old.map.range(d.sectors - 1536..);
+    let start = [2u64, 6, 12]
+        .into_iter()
+        .filter_map(|lba| old.map.get_key_value(&lba));
+    tail.chain(start).any(|(lba, s)| d.map.get(lba) == Some(s))
+}
+
+/// Whether every sector of `d` that holds anything is the older volume's own:
+/// nothing has landed on it but zeros.
+fn only_zeros_landed(d: &Sparse, old: &Sparse) -> bool {
+    d.map.iter().all(|(lba, s)| old.map.get(lba) == Some(s))
+}
+
 #[test]
 fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
     // An older volume on the partition, with the marks of other file systems,
@@ -346,28 +363,36 @@ fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
         writes.len() - 2,
         "the boot sector is the second to last"
     );
-    // The tail (1536 sectors) and reserved sectors 1..31 first, a flush, then
-    // sector 0 on its own.
-    assert_eq!(zero0_at, 1536 + 31);
-    // The first flush ends step 1; the second follows sector 0's zeros.
-    let step1 = d.log.iter().position(Option::is_none).unwrap();
-    assert_eq!(step1, 1536 + 31);
-    assert!(d.log[step1 + 1].is_some() && d.log[step1 + 2].is_none());
+    // Sector 0's zeros first, on their own and flushed; then the tail (1536
+    // sectors) and reserved sectors 1..31, and a flush.
+    assert_eq!(zero0_at, 0);
+    assert!(d.log[0].is_some() && d.log[1].is_none());
+    // The second flush ends step 2, after sector 0's zeros, the first flush and
+    // the 1,567 zeros of the tail and reserved sectors 1..31.
+    let step2 = d.log.iter().enumerate().filter(|(_, w)| w.is_none()).nth(1);
+    assert_eq!(step2.unwrap().0, 1 + 1 + 1536 + 31);
+    let zeros_end = 1 + 1536 + 31;
+    assert!(
+        writes[..zeros_end]
+            .iter()
+            .all(|(_, s)| s.iter().all(|&b| b == 0))
+    );
     for cut in 0..=writes.len() {
         let mut disk = old.clone();
         for (lba, data) in &writes[..cut] {
             disk.store(*lba, data);
         }
-        // At no cut is there a boot sector that is not whole beside a backup of
-        // an older volume: where sector 0 is zero, the last sector is zero too.
-        if disk.get(0).iter().all(|&b| b == 0) {
+        // At no cut is anything but zeros beside a backup of an older volume
+        // (NTFS's in the last sector, the backup boot sector, exFAT's), which a
+        // driver could mount in place of a zero sector 0.
+        if a_backup_is_left(&disk, &old) {
             assert!(
-                tail_is_zero(&disk),
-                "cut {cut}: sector 0 is zero, a backup is not"
+                only_zeros_landed(&disk, &old),
+                "cut {cut}: a backup is left beside the new volume"
             );
         }
-        // From the end of step 1 on, nothing of the older file systems is left.
-        if cut >= step1 {
+        // From the end of step 2 on, nothing of the older file systems is left.
+        if cut >= zeros_end {
             assert!(tail_is_zero(&disk), "cut {cut}");
             assert!(
                 disk.get(12).iter().all(|&b| b == 0),
@@ -381,8 +406,12 @@ fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
         }
         let opened = Volume::open(disk.clone(), 0, sectors);
         match cut {
-            // Until sector 0 is zeroed the older volume is still whole.
-            c if c <= zero0_at => assert!(opened.is_ok(), "cut {c}"),
+            // Until sector 0 is zeroed the older volume is still whole, and
+            // nothing else has been written.
+            c if c <= zero0_at => {
+                assert!(opened.is_ok(), "cut {c}");
+                assert!(disk.map == old.map, "cut {c}");
+            }
             // From then on no boot sector: not a volume, not half of one.
             c if c <= boot_at => {
                 assert!(matches!(opened, Err(espfat::Error::NotFat32(_))), "cut {c}");
@@ -400,8 +429,8 @@ fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
             }
         }
     }
-    // The flushes separate the steps: the tail and reserved zeros, sector 0's zeros,
-    // the rest, the boot sector, the backup.
+    // The flushes separate the steps: sector 0's zeros, the tail and reserved
+    // zeros, the rest, the boot sector, the backup.
     let flushes = d.log.iter().filter(|w| w.is_none()).count();
     assert_eq!(flushes, 5);
     assert!(d.log.last().unwrap().is_none());
@@ -438,17 +467,21 @@ fn a_device_that_reorders_inside_a_flush_interval_leaves_nothing_half_valid() {
     let mut done = old.clone();
     let mut checked = 0;
     for (n, interval) in intervals.iter().enumerate() {
-        // The step numbers of the docs: 1 tail and reserved, 2 sector 0, 3 the
+        // The step numbers of the docs: 1 sector 0, 2 tail and reserved, 3 the
         // rest, 4 the boot sector, 5 its backup.
         for k in (0..=interval.len()).step_by(if interval.len() > 100 { 7 } else { 1 }) {
             let mut disk = done.clone();
             for (lba, data) in interval.iter().rev().take(k) {
                 disk.store(*lba, data);
             }
-            // The primary boot sector is zero only where the tail is.
-            if disk.get(0).iter().all(|&b| b == 0) {
+            // The older boot sector only over the older volume as it was, and
+            // beside a backup of it nothing but zeros.
+            if disk.get(0) == old.get(0) {
+                assert!(disk.map == old.map, "interval {n}, last {k}");
+            }
+            if a_backup_is_left(&disk, &old) {
                 assert!(
-                    tail_is_zero(&disk),
+                    only_zeros_landed(&disk, &old),
                     "interval {n}, last {k}: a backup is left"
                 );
             }

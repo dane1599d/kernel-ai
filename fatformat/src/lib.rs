@@ -14,9 +14,10 @@
 //! - the cluster size comes from its table for FAT32 by the volume's size in
 //!   512-byte units (up to 260 MB 512 bytes, up to 8 GB 4 KB, up to 16 GB 8 KB,
 //!   up to 32 GB 16 KB, above that 32 KB), and never less than a sector; a
-//!   volume of 66,600 units or less, or one that ends up with fewer than 65,525
-//!   clusters, is [`Error::TooSmall`]; one over 2^32 - 1 sectors, or with more
-//!   than 268,435,445 clusters, is [`Error::TooLarge`];
+//!   volume of 66,600 units or less, or one that ends up with fewer than 65,526
+//!   clusters, is [`Error::TooSmall`] (fatgen103 makes 65,525 FAT32, but FatFs
+//!   counts it as FAT16); one over 2^32 - 1 sectors, or with more than
+//!   268,435,445 clusters, is [`Error::TooLarge`];
 //! - 32 reserved sectors, two FATs of the size its formula gives, the root
 //!   directory in cluster 2, FSInfo in sector 1 (its backup in 7) and the boot
 //!   sector's backup in sector 6;
@@ -34,7 +35,12 @@
 //! data area is not touched.
 //!
 //! What a power cut leaves. The order is:
-//! 1. the last 768 KiB and the reserved sectors 1 and up are overwritten with
+//! 1. sector 0 is overwritten with zeros, and flushed, before anything else is
+//!    written. An older FAT12 or FAT16 volume has one reserved sector and its
+//!    first FAT right after it, in the sectors step 2 zeroes: with its boot
+//!    sector whole, it would mount with its two FATs disagreeing, and its first
+//!    write would cross-link files.
+//! 2. the last 768 KiB and the reserved sectors 1 and up are overwritten with
 //!    zeros, and flushed. That removes what an older file system is found by
 //!    other than its first sector: the backup boot sector at 6, exFAT's backup
 //!    boot region, ext's superblock, md 1.2's superblock (4 KiB in), NTFS's
@@ -42,24 +48,24 @@
 //!    when sector 0 is not NTFS), md 0.90 and 1.0 superblocks, and the two ZFS
 //!    labels at the end (within 768 KiB of the end, whatever the size). The two
 //!    ZFS labels at the start (the first 512 KiB, of which this clears the first
-//!    16 KiB or so) and the data area are not wiped.
-//! 2. sector 0 is overwritten with zeros, and flushed. It is its own step so
-//!    that it is zeroed only after everything in step 1 is durable: a device
-//!    that reorders writes inside a flush interval cannot leave a zeroed primary
-//!    beside a backup of an older volume (NTFS's, in the last sector) that a
-//!    driver would fall back to.
+//!    16 KiB or so) and the data area are not wiped. It is flushed before step 3
+//!    so that a device that reorders writes inside a flush interval cannot land
+//!    anything of the new volume beside a backup of an older one (NTFS's, in the
+//!    last sector) that a driver would fall back to.
 //! 3. FSInfo and its backup, sectors 2 and 8, both FATs, the root cluster; then a
 //!    flush.
 //! 4. the boot sector, then a flush.
 //! 5. the backup boot sector, then a flush.
 //!
-//! A cut in step 1 leaves the older volume (its first sector is whole, and the
-//! backups it may have are going or gone); a cut in steps 2 to 4 before the boot
-//! sector lands leaves a partition with no boot sector and nothing a file system
-//! finds: unmountable rather than half valid. After step 4 the volume is whole
-//! with a zeroed backup, and mounts; after step 5 it is complete. A device that
-//! reorders writes inside one flush interval cannot land the boot sector early:
-//! it is written only after a flush.
+//! A cut in step 1 leaves the older volume as it was: nothing else is written
+//! before sector 0's zeros are durable. A cut in steps 2 to 4 before the boot
+//! sector lands leaves a partition with no boot sector and nothing a FAT driver
+//! finds: unmountable rather than half valid. A driver that mounts an older
+//! volume by a backup (ntfs.sys, by the last sector) can find it in steps 1 and
+//! 2, with nothing but zeros landed on it, and not after. After step 4 the
+//! volume is whole with a zeroed backup, and mounts; after step 5 it is
+//! complete. A device that reorders writes inside one flush interval cannot
+//! land the boot sector early: it is written only after a flush.
 //!
 //! The reserved sectors are 32 as fatgen103 recommends, so the data area does not
 //! usually start on a flash page; [`Options::align_data`] ([`plan_aligned`])
@@ -70,9 +76,10 @@
 //!
 //! [`fat16`] formats a partition as FAT16 instead, for SD cards and sticks too
 //! small for FAT32: fatgen103's FAT16 table and formula, one reserved sector, a
-//! root directory of 512 entries, two FATs, and 4,085 to 65,524 clusters (fewer
-//! is [`Error::TooSmall`], more [`Error::UseFat32`]). It writes in the same
-//! order, without FSInfo or a backup boot sector, which FAT16 does not have.
+//! root directory of 512 entries, two FATs, and 4,087 to 65,524 clusters (fewer
+//! is [`Error::TooSmall`], since Windows takes 4,085 and 4,086 for FAT12; more
+//! [`Error::UseFat32`]). It writes in the same order, without FSInfo or a
+//! backup boot sector, which FAT16 does not have.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -109,8 +116,9 @@ pub enum Error {
     /// The sector size is not 512 or 4096.
     BadSectorSize,
     /// Too small for FAT32: 66,600 units of 512 bytes or fewer, or under
-    /// 65,525 clusters. For [`fat16`]: 8,400 units or fewer, or under 4,085
-    /// clusters (which is FAT12, which this crate does not write).
+    /// 65,526 clusters (FatFs counts 65,525 as FAT16). For [`fat16`]: 8,400
+    /// units or fewer, or under 4,087 clusters (which Windows reads as FAT12,
+    /// and this crate writes no FAT12).
     TooSmall,
     /// More than 2^32 - 1 sectors, or more clusters than FAT32 can number.
     TooLarge,
