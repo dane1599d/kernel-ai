@@ -421,7 +421,7 @@ fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
                 "cut {cut}: a backup is left beside the new volume"
             );
         }
-        // From the end of step 2 on, nothing of the older file systems is left.
+        // From the end of step 3 on, nothing of the older file systems is left.
         if cut >= zeros_end {
             assert!(tail_is_zero(&disk), "cut {cut}");
             assert!(

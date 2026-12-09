@@ -62,8 +62,9 @@
 //! 6. the backup boot sector, then a flush.
 //!
 //! A cut before sector 0's zeros land leaves the older volume as it was, its
-//! last sector zeroed or not (on an older FAT volume that is free space or the
-//! end of a file's data, never what the volume is found by). From sector
+//! last sector zeroed or not (on an older FAT volume that is free space, or one
+//! sector of the file or directory in its last cluster (zeros only; its FATs are
+//! untouched), never what the volume is found by). From sector
 //! 0's zeros until the boot sector lands, a cut leaves a partition with no boot
 //! sector and nothing a FAT driver finds: unmountable rather than half valid.
 //! A driver that finds an older volume by something other than sector 0
