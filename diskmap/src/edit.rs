@@ -15,12 +15,15 @@
 //! it, the backup's array just before its header at the disk's last LBA
 //! (Windows, Linux's tools and macOS lay a table out the same way). So a
 //! write-back covers only sectors the table's own copies held, and LBA 0 when
-//! it holds no MBR at all. A disk grown since its table was written is taken
-//! only when asked ([`Editor::grown`]). A write-back keeps each partition's
-//! entry (its number: a new partition takes the lowest free one, and a
-//! deleted one leaves a hole), its attribute bits, and a protective or hybrid
-//! MBR. It does not keep a name's lone surrogate (read, and written, as
-//! U+FFFD).
+//! every byte of it is zero. Two tables are taken only when the caller asks
+//! ([`Allow`]), since writing them back covers sectors that may be another
+//! system's now: one on a disk grown since it was written, and one read from
+//! the backup, whose write puts the primary copy back. A write-back keeps
+//! each partition's entry (its number: a new partition takes the lowest free
+//! one, and a deleted one leaves a hole), its attribute bits, and a
+//! protective or hybrid MBR as it is. A hybrid MBR's other entries stay
+//! true: an edit over the sectors one of them covers is refused. A write-back
+//! does not keep a name's lone surrogate (read, and written, as U+FFFD).
 
 use alloc::string::String;
 use alloc::vec;
@@ -74,10 +77,37 @@ pub struct Add<'a> {
     pub sectors: Option<u64>,
 }
 
+/// What [`Editor::allowing`] takes beyond a table written back as it is:
+/// each writes sectors the table's copies did not hold when it was read,
+/// which may be another system's now, so the caller asks the user first, as
+/// parted does. [`Editor::new`] allows neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Allow {
+    /// A disk grown since its table was written ([`EditError::Grown`]), as
+    /// parted takes one when told to fix the GPT to use all the space. The
+    /// partitions keep to the table's usable range until it has been written
+    /// and read again, and [`Editor::write`] moves the backup copy to the
+    /// disk's end, over sectors past the old end that the table never held:
+    /// another system may keep data at a disk's end (a fake-RAID member's
+    /// metadata). LBA 0 is left as it is, so a protective MBR's size field
+    /// still gives the old size; diskmap and kaimbr take an MBR as GPT's by
+    /// its 0xEE entry at LBA 1, whatever its size.
+    pub grown: bool,
+    /// A table read from the backup ([`EditError::FromBackup`]): its primary
+    /// copy is bad, and [`Editor::write`] puts it back over LBA 1 to the end
+    /// of its array, whatever holds those sectors now. `mkswap` run over a
+    /// GPT disk keeps LBA 0 and 1 and puts its own header over the primary's
+    /// array, so that write takes away a swap area's signature and any
+    /// hibernation image in it. LBA 0 must still say the disk is GPT's
+    /// ([`EditError::BackupOnly`]).
+    pub repair: bool,
+}
+
 /// Why an edit, or a table to edit, is refused. A refused edit changes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditError {
-    /// The disk's sectors are neither 512 bytes nor 4 KiB.
+    /// The disk's sectors are neither 512 bytes nor 4 KiB, or the LBA 0
+    /// given is not one whole sector.
     SectorSize,
     /// The table is not one of a disk of this many sectors: the disk cannot
     /// hold two copies or overflows a byte count, or the table's usable range
@@ -95,16 +125,25 @@ pub enum EditError {
     Layout,
     /// The disk has grown since the table was written: its backup header is
     /// where the disk used to end, and its last usable LBA is below the
-    /// writer's. [`Editor::new`] refuses it; [`Editor::grown`] takes it.
+    /// writer's. [`Editor::new`] refuses it; [`Editor::allowing`] takes it
+    /// with [`Allow::grown`].
     Grown,
-    /// LBA 0 holds an MBR (0x55AA) that is not GPT's: no 0xEE entry, or one
-    /// that does not start at LBA 1 or is empty. An MBR disk with an old GPT
-    /// left on it is the MBR's, and a write would take it away.
+    /// The table was read from the backup ([`Table::from_backup`]): its
+    /// primary copy is bad, and a write would put it back over whatever
+    /// holds its sectors now. [`Editor::new`] refuses it;
+    /// [`Editor::allowing`] takes it with [`Allow::repair`].
+    FromBackup,
+    /// LBA 0 is not GPT's: an MBR (0x55AA) with no 0xEE entry, or one that
+    /// does not start at LBA 1 or is empty (an MBR disk with an old GPT left
+    /// on it is the MBR's); or, with no 0x55AA, anything but zeros in the
+    /// whole sector (a Sun label, a file system's superblock, boot code, a
+    /// 4Kn sector's bytes past the MBR's 512). A write would take it away.
     ForeignMbr,
-    /// The table was read from the backup and LBA 0 has no MBR signature. The
-    /// sectors the primary copy takes may be another format's now (a whole
-    /// disk LVM physical volume's label, a LUKS header), with an old GPT's
-    /// backup left at the end.
+    /// The table was read from the backup and LBA 0 has no MBR signature, so
+    /// nothing on the disk but the backup says it is GPT's: the sectors the
+    /// primary copy takes may be another format's now (a whole disk LVM
+    /// physical volume's label, a LUKS header), with an old GPT's backup left
+    /// at the end. Refused even with [`Allow::repair`].
     BackupOnly,
     /// diskmap's writer refuses the table as it is (more than 128 partitions,
     /// two in one entry, overlaps, GUIDs that are not unique, a partition
@@ -123,7 +162,9 @@ pub enum EditError {
     /// A name with a NUL or a lone surrogate.
     BadName,
     /// Sectors outside the usable LBAs, or an extent that ends before it
-    /// starts.
+    /// starts. An extent both over a partition and outside the usable LBAs
+    /// is this when it starts before the first usable LBA (or ends before it
+    /// starts), and [`EditError::Overlap`] when it ends past the last one.
     OutsideUsable,
     /// Sectors over a partition.
     Overlap,
@@ -135,6 +176,13 @@ pub enum EditError {
     Shrink,
     /// No partition has that unique GUID.
     NoPartition,
+    /// The edit touches sectors one of a hybrid MBR's other entries covers
+    /// (gdisk makes one for a disk a BIOS boots too, with a FAT partition
+    /// in it): an add or a grow into them, or a delete or grow of a
+    /// partition over them. The MBR is kept as it is, so its entry would go
+    /// on naming sectors the GPT then gives to another partition, or a
+    /// partition that has changed. Checked after every other refusal.
+    Hybrid,
 }
 
 /// A table being edited, on a disk of `sectors` sectors of `sector` bytes.
@@ -143,60 +191,50 @@ pub struct Editor {
     table: Table,
     sector: usize,
     sectors: u64,
-    /// LBA 0 holds no MBR, so a protective one is written there.
+    /// LBA 0 is all zeros, so a protective MBR is written there.
     mbr: bool,
     /// The disk has grown: the backup copy moves to its end, written first.
     grown: bool,
     /// The old backup header, zeroed last once the copy has moved, unless the
     /// new backup array covers it.
     stale: Option<u64>,
+    /// The sectors a hybrid MBR's other entries cover, which no edit touches.
+    hybrid: [Option<Extent>; 4],
 }
 
 impl Editor {
     /// Takes `table`, read from a disk of `sectors` sectors of `sector` bytes
     /// (the disk's own [`Disk::sectors`](crate::Disk::sectors) and
     /// [`Disk::sector_size`](crate::Disk::sector_size): the backup is written
-    /// at its last sector) whose LBA 0 starts with `mbr`, the 512 bytes an MBR
-    /// takes at any sector size. Refused unless the table can be written back
-    /// as it is and is laid out as diskmap writes one on this disk
-    /// ([`EditError::Layout`], [`EditError::Grown`]), and unless LBA 0 is a
-    /// protective or hybrid MBR (left as it is) or, for a table read from the
-    /// primary, holds no MBR signature (a protective MBR is written there).
-    /// [`Table::from_backup`] is kept: it says the primary copy was bad, and
-    /// a write replaces it.
+    /// at its last sector) whose LBA 0 is `lba0`, all `sector` bytes of it.
+    /// Refused unless the table can be written back as it is and is laid out
+    /// as diskmap writes one on this disk ([`EditError::Layout`]); unless LBA
+    /// 0 is a protective or hybrid MBR (left as it is) or, for a table read
+    /// from the primary, all zeros (a protective MBR is written there); and
+    /// when the disk has grown ([`EditError::Grown`]) or the table was read
+    /// from the backup ([`EditError::FromBackup`]), which
+    /// [`Editor::allowing`] takes when asked.
     pub fn new(
         table: Table,
-        mbr: &[u8; SECTOR],
+        lba0: &[u8],
         sector: usize,
         sectors: u64,
     ) -> Result<Editor, EditError> {
-        Editor::taken(table, mbr, sector, sectors, false)
+        Editor::allowing(table, lba0, sector, sectors, Allow::default())
     }
 
-    /// As [`Editor::new`], and takes too a table on a disk grown since it was
-    /// written (as parted does when told to fix the GPT to use all the
-    /// space): the partitions keep to the table's usable range until it has
-    /// been written and read again, and [`Editor::write`] moves the backup
-    /// copy to the disk's end. That write covers sectors past the old end that
-    /// the table never held, so ask first: another system may keep data at a
-    /// disk's end (a fake-RAID member's metadata).
-    pub fn grown(
-        table: Table,
-        mbr: &[u8; SECTOR],
-        sector: usize,
-        sectors: u64,
-    ) -> Result<Editor, EditError> {
-        Editor::taken(table, mbr, sector, sectors, true)
-    }
-
-    fn taken(
+    /// As [`Editor::new`], and takes too what `allow` allows; it refuses
+    /// everything else [`Editor::new`] does. A table read from the backup
+    /// keeps [`Table::from_backup`] through every edit, and its write puts
+    /// the primary copy back.
+    pub fn allowing(
         mut table: Table,
-        mbr: &[u8; SECTOR],
+        lba0: &[u8],
         sector: usize,
         sectors: u64,
-        may_grow: bool,
+        allow: Allow,
     ) -> Result<Editor, EditError> {
-        if !sector_ok(sector) {
+        if !sector_ok(sector) || lba0.len() != sector {
             return Err(EditError::SectorSize);
         }
         if sectors < 2 * (1 + entry_sectors(sector)) + 2
@@ -215,11 +253,15 @@ impl Editor {
         if first > last {
             return Err(EditError::Geometry);
         }
-        let write_mbr = match lba0(mbr) {
-            Lba0::Gpt => false,
+        let (write_mbr, hybrid) = match holds(lba0) {
+            Lba0::Gpt => (false, others(lba0)),
             Lba0::Foreign => return Err(EditError::ForeignMbr),
-            Lba0::Unsigned if table.from_backup => return Err(EditError::BackupOnly),
-            Lba0::Unsigned => true,
+            // No 0x55AA: nothing but the backup says the disk is GPT's.
+            Lba0::Zero | Lba0::Unsigned if table.from_backup => {
+                return Err(EditError::BackupOnly);
+            }
+            Lba0::Unsigned => return Err(EditError::ForeignMbr),
+            Lba0::Zero => (true, [None; 4]),
         };
         layout_in(sector, sectors, table.disk_guid, &specs(&table.partitions))
             .map_err(EditError::Unwritable)?;
@@ -232,8 +274,11 @@ impl Editor {
             }
         }
         let grown = laid_out(&table, sector, sectors)?;
-        if grown && !may_grow {
+        if grown && !allow.grown {
             return Err(EditError::Grown);
+        }
+        if table.from_backup && !allow.repair {
+            return Err(EditError::FromBackup);
         }
         // The writer took the entries, so they are unique and below 128; in
         // entry order, the lowest free one is the first out of place.
@@ -247,6 +292,7 @@ impl Editor {
             mbr: write_mbr,
             grown,
             stale,
+            hybrid,
         })
     }
 
@@ -286,7 +332,8 @@ impl Editor {
 
     /// Adds a partition and returns it. It starts on a 1 MiB boundary, lies
     /// wholly inside the place asked, and takes the lowest free entry; the
-    /// table must have fewer than 128 partitions.
+    /// table must have fewer than 128 partitions, and the partition no
+    /// sector a hybrid MBR's other entries cover.
     pub fn add(&mut self, add: Add<'_>) -> Result<&Partition, EditError> {
         if self.table.partitions.len() >= ENTRIES as usize {
             return Err(EditError::Full);
@@ -328,6 +375,7 @@ impl Editor {
         if first > room.last || last > room.last {
             return Err(EditError::NoSpace);
         }
+        self.clear_of_hybrid(first, last)?;
         let at = (0u32..)
             .zip(&self.table.partitions)
             .position(|(i, p)| p.index != i)
@@ -349,15 +397,20 @@ impl Editor {
     }
 
     /// Deletes the partition with unique GUID `guid` and returns it. Its
-    /// entry is left empty; no other moves.
+    /// entry is left empty; no other moves. Refused for a partition over any
+    /// sector a hybrid MBR's other entries cover.
     pub fn delete(&mut self, guid: Guid) -> Result<Partition, EditError> {
         let at = self.position(guid)?;
+        let p = &self.table.partitions[at];
+        self.clear_of_hybrid(p.first, p.last)?;
         Ok(self.table.partitions.remove(at))
     }
 
     /// Grows the partition with unique GUID `guid` into the free space right
     /// after it, to `sectors` in all or, given `None`, to the next partition
     /// or the last usable LBA. Its first LBA, entry and attributes stay.
+    /// Refused for a partition over any sector a hybrid MBR's other entries
+    /// cover, or a grow into one.
     pub fn grow(&mut self, guid: Guid, sectors: Option<u64>) -> Result<&Partition, EditError> {
         let at = self.position(guid)?;
         let p = &self.table.partitions[at];
@@ -381,17 +434,21 @@ impl Editor {
         if new_last > last {
             self.unused(last + 1, new_last)?;
         }
+        self.clear_of_hybrid(first, new_last)?;
         self.table.partitions[at].last = new_last;
         Ok(&self.table.partitions[at])
     }
 
     /// The sectors to write, as `(LBA, bytes)` in whole sectors from diskmap's
     /// writer, to be written in this order:
-    /// - a protective MBR at LBA 0, only when LBA 0 held no MBR;
+    /// - a protective MBR at LBA 0, only when LBA 0 was all zeros. An MBR
+    ///   there is left as it is, a hybrid's other entries and a protective
+    ///   one's size field with it: on a grown disk ([`Allow::grown`]) that
+    ///   field still gives the old size;
     /// - the primary header and array, then the backup's array and header.
     ///   With a flush between the two copies, a write cut short leaves one
     ///   whole copy for [`read`](crate::read) to find, old or new;
-    /// - on a grown disk ([`Editor::grown`]), the other way round, since the
+    /// - on a grown disk ([`Allow::grown`]), the other way round, since the
     ///   old backup is not where the reader looks for one: the new backup's
     ///   array and header at the disk's end, a flush, then the primary header
     ///   and array, a flush, then zeros over the old backup header (unless
@@ -434,6 +491,15 @@ impl Editor {
             .ok_or(EditError::NoPartition)
     }
 
+    /// Refused when a hybrid MBR's other entry covers any of `first..=last`.
+    fn clear_of_hybrid(&self, first: u64, last: u64) -> Result<(), EditError> {
+        let touches = |h: &Extent| first <= h.last && h.first <= last;
+        match self.hybrid.iter().flatten().any(touches) {
+            true => Err(EditError::Hybrid),
+            false => Ok(()),
+        }
+    }
+
     /// Whether `first..=last` is usable and over no partition.
     fn unused(&self, first: u64, last: u64) -> Result<(), EditError> {
         if first > last || first < self.table.first_usable {
@@ -450,21 +516,27 @@ impl Editor {
     }
 }
 
-/// What LBA 0 holds, by kaimbr's rule.
+/// What LBA 0 holds: an MBR by kaimbr's rule, or none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lba0 {
     /// A protective or hybrid MBR: 0x55AA, and 0xEE entries, each starting
     /// at LBA 1 and not empty.
     Gpt,
-    /// No 0x55AA: no MBR at all.
+    /// No 0x55AA, and every byte of the sector zero: nothing there yet.
+    Zero,
+    /// No 0x55AA, but not all zeros: something else's.
     Unsigned,
     /// Another MBR: no 0xEE entry, or one elsewhere or empty.
     Foreign,
 }
 
-fn lba0(s: &[u8; SECTOR]) -> Lba0 {
-    if s[510..] != [0x55, 0xAA] {
-        return Lba0::Unsigned;
+/// What `s`, a whole LBA 0 of at least an MBR's 512 bytes, holds.
+fn holds(s: &[u8]) -> Lba0 {
+    if s[510..SECTOR] != [0x55, 0xAA] {
+        return match s.iter().all(|&b| b == 0) {
+            true => Lba0::Zero,
+            false => Lba0::Unsigned,
+        };
     }
     let entries = s[446..510].as_chunks::<16>().0;
     let mut gpt = entries.iter().filter(|e| e[4] == 0xEE).peekable();
@@ -473,6 +545,24 @@ fn lba0(s: &[u8; SECTOR]) -> Lba0 {
         true => Lba0::Gpt,
         false => Lba0::Foreign,
     }
+}
+
+/// The sectors an MBR's entries other than GPT's cover: each entry that is
+/// neither empty (type 0, as kaimbr counts them) nor GPT's (0xEE), and not
+/// 0 sectors long. Its LBAs are the disk's, as GPT's are.
+fn others(s: &[u8]) -> [Option<Extent>; 4] {
+    let mut out = [None; 4];
+    for (o, e) in out.iter_mut().zip(s[446..510].as_chunks::<16>().0) {
+        let (first, len) = (u64::from(u32_at(e, 8)), u64::from(u32_at(e, 12)));
+        if e[4] != 0 && e[4] != 0xEE && len != 0 {
+            // Both fit 32 bits, so this cannot overflow.
+            *o = Some(Extent {
+                first,
+                last: first + len - 1,
+            });
+        }
+    }
+    out
 }
 
 /// Whether `t` is laid out as diskmap writes one on a disk of `sectors`

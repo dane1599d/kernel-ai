@@ -147,9 +147,10 @@ fn four_k_sectors() {
     assert_eq!((p.first, p.last), (768, lu));
     let back = check_both(&written(&disk, &ed));
     assert_eq!(back.last_usable, lu);
-    // The same table is no 512-byte disk's.
+    // The same table is no 512-byte disk's (whose LBA 0 is this one's first
+    // 512 bytes).
     let table = read(&mut disk.clone()).unwrap();
-    let why = Editor::new(table, &mbr(&disk), 512, sectors * 8).unwrap_err();
+    let why = Editor::new(table, &mbr(&disk)[..512], 512, sectors * 8).unwrap_err();
     assert_eq!(why, EditError::Unwritable(Error::BadLayout));
 }
 
@@ -317,10 +318,11 @@ fn a_duplicate_unique_guid() {
     );
     assert_eq!(written(&disk, &ed), disk);
     // A table that already has two partitions of one GUID cannot be written
-    // back, so it is not edited.
+    // back, so it is not edited. The twin has an entry of its own, so the
+    // GUID is what is refused (review rc290, LOW 3).
     let mut table = read(&mut disk.clone()).unwrap();
     let mut twin = table.partitions[0].clone();
-    (twin.first, twin.last) = (3 * m, 4 * m - 1);
+    (twin.index, twin.first, twin.last) = (1, 3 * m, 4 * m - 1);
     table.partitions.push(twin);
     let why = Editor::new(table, &mbr(&disk), sector, disk.sectors).unwrap_err();
     assert_eq!(why, EditError::Unwritable(Error::BadLayout));
@@ -340,7 +342,12 @@ fn a_table_read_from_the_backup() {
             }
             let table = read(&mut bad.clone()).unwrap();
             assert!(table.from_backup);
-            let mut ed = Editor::new(table, &mbr(&bad), sector, disk.sectors).unwrap();
+            // Repaired only when asked (review rc290, MEDIUM).
+            assert_eq!(
+                Editor::new(table.clone(), &mbr(&bad), sector, disk.sectors),
+                Err(EditError::FromBackup)
+            );
+            let mut ed = Editor::allowing(table, &mbr(&bad), sector, disk.sectors, REPAIR).unwrap();
             assert!(ed.table().from_backup, "kept");
             // Unedited, the write puts back the primary copy byte for byte.
             assert_eq!(written(&bad, &ed), disk);
@@ -389,6 +396,10 @@ fn overlaps_and_sectors_outside_the_usable_lbas_are_refused() {
             (at(u64::MAX - 1, u64::MAX), None, EditError::OutsideUsable),
             (at(2 * m, 3 * m), Some(0), EditError::NoSpace),
             (at(2 * m, 3 * m), Some(u64::MAX), EditError::NoSpace),
+            // Over a partition and past the last usable LBA too: the overlap
+            // is what is given (review rc290, LOW 3).
+            (at(4 * m, lu + 1), None, EditError::Overlap),
+            (at(5 * m - 1, sectors + 5), None, EditError::Overlap),
         ] {
             let add = part(g(3), &n, place, size);
             assert_eq!(
@@ -399,6 +410,7 @@ fn overlaps_and_sectors_outside_the_usable_lbas_are_refused() {
         }
         for (guid, size, why) in [
             (g(1), Some(3 * m + 1), EditError::Overlap),
+            (g(1), Some(lu), EditError::Overlap),
             (g(1), Some(m - 1), EditError::Shrink),
             (g(2), Some(lu - 4 * m + 2), EditError::OutsideUsable),
             (g(2), Some(u64::MAX), EditError::OutsideUsable),
@@ -518,7 +530,7 @@ fn tables_the_writer_cannot_rewrite_are_not_edited() {
 }
 
 /// A disk grown since its table was written: refused unless asked for
-/// (`Editor::grown`); then the old range is edited, and once written and
+/// (`Allow::grown`); then the old range is edited, and once written and
 /// read again the new end is offered.
 #[test]
 fn a_grown_disk_offers_its_new_end_after_a_write() {
@@ -533,7 +545,7 @@ fn a_grown_disk_offers_its_new_end_after_a_write() {
             Editor::new(table.clone(), &mbr(&disk), sector, disk.sectors),
             Err(EditError::Grown)
         );
-        let mut ed = Editor::grown(table, &mbr(&disk), sector, disk.sectors).unwrap();
+        let mut ed = Editor::allowing(table, &mbr(&disk), sector, disk.sectors, GROWN).unwrap();
         assert_eq!(ed.table().last_usable, old);
         assert_eq!(
             refused(&mut ed, |e| e.grow(g(2), None).map(|_| ())),

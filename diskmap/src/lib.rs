@@ -18,7 +18,7 @@ mod edit;
 #[cfg(test)]
 mod tests;
 
-pub use edit::{Add, EditError, Editor, Extent, Place};
+pub use edit::{Add, Allow, EditError, Editor, Extent, Place};
 
 use alloc::string::String;
 use alloc::vec;

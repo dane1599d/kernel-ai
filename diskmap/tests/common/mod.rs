@@ -10,7 +10,7 @@ pub mod foreign;
 use std::collections::BTreeMap;
 
 use diskmap::{
-    Add, Disk, EditError, Editor, Error, Guid, KAI_DATA_TYPE, Place, SECTOR, Spec, Table, crc32,
+    Add, Allow, Disk, EditError, Editor, Error, Guid, KAI_DATA_TYPE, Place, Spec, Table, crc32,
     entry_sectors, layout_in, read,
 };
 
@@ -114,10 +114,22 @@ pub fn made(sector: usize, sectors: u64, parts: &[(Guid, Guid, u64, u64, &str)])
     disk
 }
 
-/// The MBR's 512 bytes at the start of `disk`'s LBA 0.
-pub fn mbr(disk: &Sparse) -> [u8; SECTOR] {
-    disk.sector_at(0)[..SECTOR].try_into().unwrap()
+/// `disk`'s LBA 0, all of its sector: what an editor is given. The MBR is
+/// its first 512 bytes.
+pub fn mbr(disk: &Sparse) -> Vec<u8> {
+    disk.sector_at(0)
 }
+
+/// What an editor is let take beyond a table written back as it is: a disk
+/// grown since its table was written, or a table read from the backup.
+pub const GROWN: Allow = Allow {
+    grown: true,
+    repair: false,
+};
+pub const REPAIR: Allow = Allow {
+    grown: false,
+    repair: true,
+};
 
 /// An editor of the table diskmap reads from `disk`.
 pub fn editor(disk: &Sparse) -> Editor {
@@ -152,14 +164,14 @@ pub fn part(guid: Guid, name: &[u16], place: Place, sectors: Option<u64>) -> Add
 }
 
 /// `disk` with what `ed` writes written, which must read back, from either
-/// copy, as the table `ed` holds. An MBR at LBA 0 is left alone; with none
-/// there, a protective MBR is written first.
+/// copy, as the table `ed` holds. An MBR at LBA 0 is left alone; over an LBA
+/// 0 of zeros, a protective MBR is written first.
 pub fn written(disk: &Sparse, ed: &Editor) -> Sparse {
     let writes = ed.write().expect("an edited table writes");
-    let signed = disk.sector_at(0)[510..512] == [0x55, 0xAA];
+    let zeros = disk.sector_at(0).iter().all(|&b| b == 0);
     let mut out = disk.clone();
     out.put(&writes);
-    if signed {
+    if !zeros {
         assert!(
             writes.iter().all(|(lba, _)| *lba != 0),
             "LBA 0 is left alone"

@@ -108,9 +108,12 @@ impl Oracle {
         }
         let (lo, hi) = match a.place {
             Place::Largest => {
+                // Each extent's length worked out here, not by `Extent`'s
+                // own `sectors` (review rc290, LOW 3).
+                let len = |e: &Extent| e.last - e.first + 1;
                 let mut best: Option<Extent> = None;
                 for e in self.free() {
-                    if best.is_none_or(|b| e.sectors() > b.sectors()) {
+                    if best.is_none_or(|b| len(&e) > len(&b)) {
                         best = Some(e);
                     }
                 }

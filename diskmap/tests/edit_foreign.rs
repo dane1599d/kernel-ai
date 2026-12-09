@@ -1,14 +1,15 @@
 //! Tables another tool wrote (review r425: the HIGH, MEDIUMs 1, 2 and 4, LOW
 //! 2), made by hand in `common/foreign.rs` rather than by diskmap's writer:
 //! attribute bits and entry numbers are kept through an edit; only diskmap's
-//! own layout is taken (128 entries of 128 bytes at LBA 2); and LBA 0 must
-//! say the disk is GPT's, or hold nothing for a table read from the primary.
+//! own layout is taken (128 entries of 128 bytes at LBA 2), from either
+//! copy; and LBA 0 must say the disk is GPT's, or hold nothing but zeros for
+//! a table read from the primary (review rc290, LOW 1).
 
 mod common;
 
 use common::foreign::{Entry, Gpt, mbr_with, protective_mbr};
 use common::*;
-use diskmap::{EditError, Editor, Guid, Place, Table, read};
+use diskmap::{Allow, EditError, Editor, Guid, Place, Table, read};
 
 const SIZES: [usize; 2] = [512, 4096];
 
@@ -123,7 +124,9 @@ fn entry_numbers_are_kept() {
 }
 
 /// Valid GPTs laid out as diskmap's is not: each reads, and none is edited,
-/// since diskmap's arrays would land on sectors theirs never covered.
+/// since diskmap's arrays would land on sectors theirs never covered. With
+/// the primary gone, the backup alone is refused the same way, whatever is
+/// allowed (review rc290, LOW 3).
 #[test]
 fn only_diskmap_s_layout_is_edited() {
     let m = mib(512);
@@ -148,6 +151,7 @@ fn only_diskmap_s_layout_is_edited() {
             t.last_usable = t.backup_at - 1 - len;
         }
     };
+    // The last case's backup is not at the last LBA, so it is not read alone.
     let cases: [(&str, usize, Change); 7] = [
         ("56 entries (sunxi: its SPL at 8 KiB)", 512, &entries(56)),
         ("16 entries", 512, &entries(16)),
@@ -164,14 +168,28 @@ fn only_diskmap_s_layout_is_edited() {
             t.backup_at -= 1
         }),
     ];
-    for (what, sector, f) in cases {
+    let all = Allow {
+        grown: true,
+        repair: true,
+    };
+    for (i, (what, sector, f)) in cases.into_iter().enumerate() {
         let disk = with(sector, f);
-        let table = read(&mut disk.clone()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
-        assert!(!table.from_backup, "{what}");
-        let ed = Editor::new(table.clone(), &mbr(&disk), sector, disk.sectors);
-        assert_eq!(ed, Err(EditError::Layout), "{what}");
-        let ed = Editor::grown(table, &mbr(&disk), sector, disk.sectors);
-        assert_eq!(ed, Err(EditError::Layout), "{what}");
+        let mut only = disk.clone();
+        only.data.insert(1, vec![0; sector]);
+        let copies = match i {
+            6 => vec![disk],
+            _ => vec![disk, only],
+        };
+        for (backup, disk) in copies.iter().enumerate() {
+            let table = read(&mut disk.clone()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(table.from_backup, backup == 1, "{what}");
+            let ed = Editor::new(table.clone(), &mbr(disk), sector, disk.sectors);
+            assert_eq!(ed, Err(EditError::Layout), "{what}");
+            for allow in [GROWN, REPAIR, all] {
+                let ed = Editor::allowing(table.clone(), &mbr(disk), sector, disk.sectors, allow);
+                assert_eq!(ed, Err(EditError::Layout), "{what}, {allow:?}");
+            }
+        }
     }
     // The same partitions laid out as diskmap's are edited.
     let disk = with(512, &|_| {});
@@ -187,12 +205,18 @@ fn lba_0_says_whose_disk_it_is() {
         let sectors = 32 * m;
         let mut gpt = Gpt::standard(sector, sectors);
         gpt.parts = vec![entry(0, LINUX_FS, g(1), m, 2 * m - 1, 0)];
+        // `Editor::new`, which a grown disk allowed changes nothing for here.
         let take = |disk: &Sparse| {
             let table = read(&mut disk.clone()).expect("a GPT reads");
             let ed = Editor::new(table.clone(), &mbr(disk), sector, sectors);
-            let grown = Editor::grown(table, &mbr(disk), sector, sectors);
+            let grown = Editor::allowing(table, &mbr(disk), sector, sectors, GROWN);
             assert_eq!(ed, grown);
             ed
+        };
+        // With a repair from the backup allowed.
+        let repair = |disk: &Sparse| {
+            let table = read(&mut disk.clone()).expect("a GPT reads");
+            Editor::allowing(table, &mbr(disk), sector, sectors, REPAIR)
         };
         let big = u32::try_from(sectors - 2048).unwrap();
         // A whole-disk LVM physical volume: LBA 0 zero, its label at 1 and
@@ -205,13 +229,16 @@ fn lba_0_says_whose_disk_it_is() {
         gpt.put_backup(&mut lvm);
         assert!(read(&mut lvm.clone()).unwrap().from_backup);
         assert_eq!(take(&lvm), Err(EditError::BackupOnly));
+        assert_eq!(repair(&lvm), Err(EditError::BackupOnly), "even asked");
         // The same with a legacy MBR at LBA 0, or with garbage and no 0x55AA.
         let mut legacy = lvm.clone();
         legacy.put(&[(0, mbr_with(sector, &[(0x8E, 2048, big)]))]);
         assert_eq!(take(&legacy), Err(EditError::ForeignMbr));
+        assert_eq!(repair(&legacy), Err(EditError::ForeignMbr));
         let mut junk = lvm.clone();
         junk.put(&[(0, vec![0x4C; sector])]);
         assert_eq!(take(&junk), Err(EditError::BackupOnly));
+        assert_eq!(repair(&junk), Err(EditError::BackupOnly));
         // An MBR disk (0x83, no 0xEE) with an old GPT whole on it.
         let old = gpt.disk(sectors, mbr_with(sector, &[(0x83, 2048, big)]));
         assert!(!read(&mut old.clone()).unwrap().from_backup);
@@ -233,22 +260,57 @@ fn lba_0_says_whose_disk_it_is() {
         ed.add(part(g(2), &n, Place::Largest, Some(m))).unwrap();
         written(&disk, &ed);
         // No MBR, with the primary whole: a protective MBR is written first.
-        for lba0 in [vec![0; sector], vec![0x4C; sector]] {
-            let disk = gpt.disk(sectors, lba0);
-            let ed = take(&disk).unwrap();
-            assert_eq!(ed.write().unwrap()[0].0, 0);
-            let out = written(&disk, &ed);
-            assert!(protective(&out.sector_at(0), sectors));
-            // ... and is then left alone.
-            assert_eq!(editor(&out).write().unwrap()[0].0, 1);
-        }
-        // A protective MBR and only the backup: the primary is rewritten.
+        let disk = gpt.disk(sectors, vec![0; sector]);
+        let ed = take(&disk).unwrap();
+        assert_eq!(ed.write().unwrap()[0].0, 0);
+        let out = written(&disk, &ed);
+        assert!(protective(&out.sector_at(0), sectors));
+        // ... and is then left alone.
+        assert_eq!(editor(&out).write().unwrap()[0].0, 1);
+        // No 0x55AA but not zeros: something else's, not written over
+        // (review rc290, LOW 1; `edit_lba0.rs` has more).
+        let junk = gpt.disk(sectors, vec![0x4C; sector]);
+        assert_eq!(take(&junk), Err(EditError::ForeignMbr));
+        assert_eq!(repair(&junk), Err(EditError::ForeignMbr));
+        // A protective MBR and only the backup: the primary is rewritten, but
+        // only when asked (review rc290, MEDIUM).
         let mut backup = Sparse::new(sector, sectors);
         backup.put(&[(0, protective_mbr(sector, sectors))]);
         gpt.put_backup(&mut backup);
-        let ed = take(&backup).unwrap();
+        assert_eq!(take(&backup), Err(EditError::FromBackup));
+        let ed = repair(&backup).unwrap();
         assert!(ed.table().from_backup);
         let back = check_both(&written(&backup, &ed));
         assert_eq!(entries(&back), [(0, g(1))]);
+    }
+}
+
+/// A `Table` built with its partitions out of entry order is taken in entry
+/// order, so the lowest free entry is the one a new partition gets (review
+/// rc290, LOW 3: without that, it would share entry 0).
+#[test]
+fn partitions_out_of_entry_order_are_taken_in_order() {
+    for sector in SIZES {
+        let m = mib(sector);
+        let sectors = 32 * m;
+        let mut gpt = Gpt::standard(sector, sectors);
+        gpt.parts = vec![
+            entry(0, LINUX_FS, g(1), m, 2 * m - 1, 0),
+            entry(2, LINUX_FS, g(3), 3 * m, 4 * m - 1, 0),
+            entry(3, LINUX_FS, g(4), 4 * m, 5 * m - 1, 0),
+        ];
+        let disk = gpt.disk(sectors, protective_mbr(sector, sectors));
+        let mut table = read(&mut disk.clone()).unwrap();
+        table.partitions.reverse();
+        let mut ed = Editor::new(table, &mbr(&disk), sector, sectors).unwrap();
+        assert_eq!(entries(ed.table()), [(0, g(1)), (2, g(3)), (3, g(4))]);
+        let n = units("n");
+        let p = ed.add(part(g(2), &n, Place::Largest, Some(m))).unwrap();
+        assert_eq!(p.index, 1);
+        let p = ed.add(part(g(5), &n, Place::Largest, Some(m))).unwrap();
+        assert_eq!(p.index, 4);
+        let back = check_both(&written(&disk, &ed));
+        let want = [(0, g(1)), (1, g(2)), (2, g(3)), (3, g(4)), (4, g(5))];
+        assert_eq!(entries(&back), want);
     }
 }

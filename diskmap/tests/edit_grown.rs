@@ -1,5 +1,5 @@
 //! A disk grown since its table was written (review r425: MEDIUM 3, LOW 3):
-//! refused unless the caller asks (`Editor::grown`); then the backup copy is
+//! refused unless the caller asks (`Allow::grown`); then the backup copy is
 //! written at the new end before the primary, so a write cut short after
 //! any sector still reads as the old table or the new, and the old backup
 //! header is zeroed last, so the disk seen at its old size again does not
@@ -34,7 +34,7 @@ fn moved(sector: usize, small: u64, sectors: u64) -> Sparse {
 
 fn grown(disk: &Sparse) -> Editor {
     let table = read(&mut disk.clone()).unwrap();
-    Editor::grown(table, &mbr(disk), disk.sector, disk.sectors).unwrap()
+    Editor::allowing(table, &mbr(disk), disk.sector, disk.sectors, GROWN).unwrap()
 }
 
 /// `writes`, one sector at a time, in order.
@@ -85,13 +85,18 @@ fn a_grown_disk_is_taken_only_when_asked() {
             Editor::new(table.clone(), &lba0, sector, disk.sectors),
             Err(EditError::Grown)
         );
-        let ed = Editor::grown(table, &lba0, sector, disk.sectors).unwrap();
+        // Asked to repair from the backup instead, it is still refused.
+        assert_eq!(
+            Editor::allowing(table.clone(), &lba0, sector, disk.sectors, REPAIR),
+            Err(EditError::Grown)
+        );
+        let ed = Editor::allowing(table, &lba0, sector, disk.sectors, GROWN).unwrap();
         assert_eq!(ed.table().last_usable, last_usable_in(sector, 16 * m));
-        // Not grown: `grown` takes it as `new` does.
+        // Not grown: allowed to be, it is taken as `new` takes it.
         let disk = moved(sector, 32 * m, 32 * m);
         let table = read(&mut disk.clone()).unwrap();
         assert_eq!(
-            Editor::grown(table.clone(), &lba0, sector, disk.sectors),
+            Editor::allowing(table.clone(), &lba0, sector, disk.sectors, GROWN),
             Editor::new(table, &lba0, sector, disk.sectors)
         );
     }
@@ -116,6 +121,9 @@ fn a_grown_write_puts_the_backup_first_and_every_prefix_reads() {
         assert_eq!((olds, news), (es as usize + 1 + 1, 1 + es as usize + 1));
         let out = written(&disk, &ed);
         assert_eq!(out.sector_at(16 * m - 1), vec![0; sector]);
+        // LBA 0 is left as it was: the protective MBR's size field still
+        // gives the disk's old size (review rc290, LOW 4).
+        assert!(protective(&out.sector_at(0), 16 * m));
         // Read again, the new end is the table's.
         let ed = editor(&out);
         assert_eq!(ed.table().last_usable, last_usable_in(sector, 32 * m));
@@ -185,6 +193,37 @@ fn a_disk_grown_by_a_few_sectors() {
     }
 }
 
+/// Grown by exactly an array: the new backup array starts on the old backup
+/// header, so nothing is zeroed after it. Grown by one sector more, the old
+/// header lies just before the new array and is zeroed last (review rc290,
+/// LOW 3: zeroing it when it is the new array's first sector would spoil
+/// the backup).
+#[test]
+fn a_disk_grown_by_an_array_or_one_sector_more() {
+    for sector in SIZES {
+        let m = mib(sector);
+        let es = entry_sectors(sector);
+        for (by, zeroed) in [(es, false), (es + 1, true)] {
+            let disk = moved(sector, 16 * m, 16 * m + by);
+            let mut ed = grown(&disk);
+            ed.grow(g(2), None).unwrap();
+            let (last, old) = (disk.sectors - 1, 16 * m - 1);
+            let lbas: Vec<u64> = ed.write().unwrap().iter().map(|(lba, _)| *lba).collect();
+            let mut want = vec![last - es, last, 1, 2];
+            match zeroed {
+                true => want.push(old),
+                false => assert_eq!(last - es, old, "the array over the old header"),
+            }
+            assert_eq!(lbas, want, "grown by {by}");
+            let (olds, news) = every_prefix(&disk, &ed);
+            assert!(olds > 1 && news > 1, "grown by {by}");
+            // Both copies whole, the backup read alone too.
+            let out = written(&disk, &ed);
+            assert_eq!(out.sector_at(old) == vec![0; sector], zeroed);
+        }
+    }
+}
+
 /// A table laid out for a larger disk than this one is refused, grown or
 /// not: its backup would be past the end.
 #[test]
@@ -195,9 +234,11 @@ fn a_table_for_a_larger_disk_is_refused() {
         let table = read(&mut disk.clone()).unwrap();
         let lba0 = mbr(&disk);
         for sectors in [32 * m - 1, 32 * m - 10] {
-            for take in [Editor::new, Editor::grown] {
-                let ed = take(table.clone(), &lba0, sector, sectors);
-                assert_eq!(ed, Err(EditError::Geometry), "{sectors}");
+            let ed = Editor::new(table.clone(), &lba0, sector, sectors);
+            assert_eq!(ed, Err(EditError::Geometry), "{sectors}");
+            for allow in [GROWN, REPAIR] {
+                let ed = Editor::allowing(table.clone(), &lba0, sector, sectors, allow);
+                assert_eq!(ed, Err(EditError::Geometry), "{sectors} {allow:?}");
             }
         }
     }

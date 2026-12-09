@@ -192,6 +192,53 @@ fn a_grow_takes_the_free_space_right_after() {
     }
 }
 
+/// How one run of random edits draws them (review rc290, LOW 3: rarer bad
+/// name units and fewer deletes, so tables hold tens of partitions, and a
+/// run that fills the table).
+struct Mix {
+    /// The disk's size in MiB, and the edits made on it.
+    mib: u64,
+    steps: usize,
+    /// Of every 20 edits, how many are adds and how many deletes; the rest
+    /// are grows.
+    adds: usize,
+    deletes: usize,
+    /// Of every 4 adds, how many go into the largest free extent; the rest
+    /// go into an extent drawn at random.
+    largest: usize,
+    /// An add into the largest extent is given all of it only once the
+    /// table has this many partitions: before, that would take most of the
+    /// disk in one partition and keep the table from filling.
+    whole_from: usize,
+    /// The most partitions the table must hold at some step: 128 means an
+    /// add is refused as `Full` at least once.
+    most: usize,
+}
+
+/// Every kind of edit on a small disk: refusals of every kind, and tens of
+/// partitions.
+const CHURN: Mix = Mix {
+    mib: 48,
+    steps: 600,
+    adds: 14,
+    deletes: 2,
+    largest: 2,
+    whole_from: 0,
+    most: 20,
+};
+
+/// Mostly adds, on a disk with room for more than 128 1 MiB boundaries: the
+/// table fills its 128 entries, and an add is refused until a delete.
+const FILL: Mix = Mix {
+    mib: 160,
+    steps: 800,
+    adds: 16,
+    deletes: 2,
+    largest: 3,
+    whole_from: 120,
+    most: 128,
+};
+
 /// Random adds, deletes and grows, valid and not: each refused one changes
 /// nothing, and after each accepted one the table keeps its promises and
 /// reads back as edited from either copy. Each answer, refusals included, is
@@ -201,128 +248,149 @@ fn a_grow_takes_the_free_space_right_after() {
 #[test]
 fn random_edits_keep_every_promise() {
     for sector in SIZES {
-        let m = mib(sector);
-        let mut rng = XorShift::new(0x5e9 + sector as u64);
-        let mut disk = made(sector, 48 * m, &[]);
-        let mut ed = editor(&disk);
-        let lu = last_usable_in(sector, 48 * m);
-        let mut model = Oracle::new(m, ed.table().first_usable, lu);
-        let mut next = 100;
-        let (mut ok, mut refusals) = (0, 0);
-        for step in 0..600 {
-            assert_eq!(ed.free(), model.free(), "step {step}");
-            let parts = ed.table().partitions.clone();
-            let known = |rng: &mut XorShift| match parts.len() {
-                0 => g(1),
-                n => parts[rng.below(n)].guid,
-            };
-            let guid = match rng.below(8) {
-                0 => known(&mut rng),
-                1 => Guid::default(),
-                _ => {
-                    next += 1;
-                    g(next)
+        random_edits(sector, &CHURN);
+    }
+}
+
+/// The same, until the table is full and after.
+#[test]
+fn random_edits_fill_the_table() {
+    for sector in SIZES {
+        random_edits(sector, &FILL);
+    }
+}
+
+fn random_edits(sector: usize, mix: &Mix) {
+    let m = mib(sector);
+    let sectors = mix.mib * m;
+    let mut rng = XorShift::new(0x5e9 + sector as u64);
+    let mut disk = made(sector, sectors, &[]);
+    let mut ed = editor(&disk);
+    let lu = last_usable_in(sector, sectors);
+    let mut model = Oracle::new(m, ed.table().first_usable, lu);
+    let mut next = 100;
+    let (mut ok, mut refusals, mut most, mut full) = (0, 0, 0, 0);
+    for step in 0..mix.steps {
+        assert_eq!(ed.free(), model.free(), "step {step}");
+        let parts = ed.table().partitions.clone();
+        most = most.max(parts.len());
+        let known = |rng: &mut XorShift| match parts.len() {
+            0 => g(1),
+            n => parts[rng.below(n)].guid,
+        };
+        let guid = match rng.below(16) {
+            0 => known(&mut rng),
+            1 => Guid::default(),
+            _ => {
+                next += 1;
+                g(next)
+            }
+        };
+        // A lone surrogate or a NUL now and then, but most names are good,
+        // so most adds get as far as their place.
+        let name: Vec<u16> = (0..rng.below(40))
+            .map(|_| match rng.below(500) {
+                0 => 0xD800,
+                1 => 0,
+                _ => 0x61 + rng.below(26) as u16,
+            })
+            .collect();
+        let lba = |rng: &mut XorShift| rng.next() % (lu + 2 * m);
+        // Some lengths end a partition that starts on a boundary on the
+        // next one's first LBA, or make it a sector or two: the edges a
+        // range off by one is wrong at. Most fit in 1 MiB, so a table fills.
+        let size = |rng: &mut XorShift| match rng.below(8) {
+            0 => None,
+            1 => Some(1 + rng.below(3) as u64 * m),
+            2 => Some(1 + rng.below(2) as u64),
+            3 => Some(rng.next() % (3 * m)),
+            _ => Some(1 + rng.next() % m),
+        };
+        let before = ed.clone();
+        let edit = rng.below(20);
+        let result = if edit < mix.adds {
+            let largest = rng.below(4) < mix.largest;
+            let place = match largest {
+                true => Place::Largest,
+                false => {
+                    let first = lba(&mut rng);
+                    Place::In(Extent {
+                        first,
+                        last: first + rng.next() % (4 * m),
+                    })
                 }
             };
-            let name: Vec<u16> = (0..rng.below(40))
-                .map(|_| match rng.below(30) {
-                    0 => 0xD800,
-                    1 => 0,
-                    _ => 0x61 + rng.below(26) as u16,
-                })
-                .collect();
-            let lba = |rng: &mut XorShift| rng.next() % (lu + 2 * m);
-            // Some lengths end a partition that starts on a boundary on the
-            // next one's first LBA, or make it a sector or two: the edges a
-            // range off by one is wrong at.
-            let size = |rng: &mut XorShift| match rng.below(6) {
-                0 | 1 => None,
-                2 => Some(1 + rng.below(3) as u64 * m),
-                3 => Some(1 + rng.below(2) as u64),
-                _ => Some(rng.next() % (3 * m)),
+            // Now and then a type that is a partition's unique GUID.
+            let kind = match rng.below(10) {
+                0 => Guid::default(),
+                1 => known(&mut rng),
+                _ => KAI_DATA_TYPE,
             };
-            let before = ed.clone();
-            let result = match rng.below(4) {
-                0 | 1 => {
-                    let place = match rng.below(2) {
-                        0 => Place::Largest,
-                        _ => {
-                            let first = lba(&mut rng);
-                            Place::In(Extent {
-                                first,
-                                last: first + rng.next() % (4 * m),
-                            })
-                        }
-                    };
-                    // Now and then a type that is a partition's unique GUID.
-                    let kind = match rng.below(10) {
-                        0 => Guid::default(),
-                        1 => known(&mut rng),
-                        _ => KAI_DATA_TYPE,
-                    };
-                    let sectors = size(&mut rng);
-                    let add = Add {
-                        kind,
-                        ..part(guid, &name, place, sectors)
-                    };
-                    let got = ed.add(add).map(|p| (p.index, p.first, p.last));
-                    assert_eq!(got, model.add(&add), "step {step}: {add:?}");
-                    got.map(|_| ())
-                }
-                2 => {
-                    let guid = known(&mut rng);
-                    let got = ed.delete(guid).map(|p| (p.index, p.first, p.last));
-                    assert_eq!(got, model.delete(guid), "step {step}");
-                    got.map(|_| ())
-                }
-                _ => {
-                    let sectors = size(&mut rng);
-                    let guid = known(&mut rng);
-                    let got = ed.grow(guid, sectors).map(|p| p.last);
-                    assert_eq!(got, model.grow(guid, sectors), "step {step}");
-                    got.map(|_| ())
-                }
+            let sectors = match size(&mut rng) {
+                None if largest && parts.len() < mix.whole_from => Some(1 + rng.next() % m),
+                n => n,
             };
-            let held: Vec<(u32, Guid, u64, u64)> = model
-                .parts
-                .iter()
-                .map(|p| (p.index, p.guid, p.first, p.last))
-                .collect();
-            let have: Vec<(u32, Guid, u64, u64)> = ed
-                .table()
-                .partitions
-                .iter()
-                .map(|p| (p.index, p.guid, p.first, p.last))
-                .collect();
-            assert_eq!(have, held, "step {step}");
-            match result {
-                Err(_) => {
-                    refusals += 1;
-                    assert_eq!(ed, before, "step {step}");
-                }
-                Ok(()) => {
-                    ok += 1;
-                    let t = ed.table();
-                    assert!(t.partitions.len() <= 128);
-                    for (i, p) in t.partitions.iter().enumerate() {
-                        assert!(t.first_usable <= p.first && p.first <= p.last && p.last <= lu);
-                        for q in &t.partitions[i + 1..] {
-                            assert!(p.last < q.first || q.last < p.first, "step {step}");
-                        }
+            let add = Add {
+                kind,
+                ..part(guid, &name, place, sectors)
+            };
+            let got = ed.add(add).map(|p| (p.index, p.first, p.last));
+            assert_eq!(got, model.add(&add), "step {step}: {add:?}");
+            got.map(|_| ())
+        } else if edit < mix.adds + mix.deletes {
+            let guid = known(&mut rng);
+            let got = ed.delete(guid).map(|p| (p.index, p.first, p.last));
+            assert_eq!(got, model.delete(guid), "step {step}");
+            got.map(|_| ())
+        } else {
+            let sectors = size(&mut rng);
+            let guid = known(&mut rng);
+            let got = ed.grow(guid, sectors).map(|p| p.last);
+            assert_eq!(got, model.grow(guid, sectors), "step {step}");
+            got.map(|_| ())
+        };
+        let held: Vec<(u32, Guid, u64, u64)> = model
+            .parts
+            .iter()
+            .map(|p| (p.index, p.guid, p.first, p.last))
+            .collect();
+        let have: Vec<(u32, Guid, u64, u64)> = ed
+            .table()
+            .partitions
+            .iter()
+            .map(|p| (p.index, p.guid, p.first, p.last))
+            .collect();
+        assert_eq!(have, held, "step {step}");
+        match result {
+            Err(why) => {
+                refusals += 1;
+                full += usize::from(why == EditError::Full);
+                assert_eq!(ed, before, "step {step}");
+            }
+            Ok(()) => {
+                ok += 1;
+                let t = ed.table();
+                assert!(t.partitions.len() <= 128);
+                for (i, p) in t.partitions.iter().enumerate() {
+                    assert!(t.first_usable <= p.first && p.first <= p.last && p.last <= lu);
+                    for q in &t.partitions[i + 1..] {
+                        assert!(p.last < q.first || q.last < p.first, "step {step}");
                     }
-                    disk = written(&disk, &ed);
                 }
+                disk = written(&disk, &ed);
             }
         }
-        assert!(
-            ok > 100 && refusals > 100,
-            "{ok} accepted, {refusals} refused"
-        );
-        // What the last write left reads as the editor holds it.
-        let table = read(&mut disk.clone()).unwrap();
-        assert_eq!(table.partitions, ed.table().partitions);
-        assert!(Editor::new(table, &mbr(&disk), sector, 48 * m).is_ok());
     }
+    assert!(
+        ok > 100 && refusals > 100,
+        "{ok} accepted, {refusals} refused"
+    );
+    assert!(most >= mix.most, "{most} partitions at most");
+    assert_eq!(full > 0, mix.most == 128, "{full} adds refused as full");
+    // What the last write left reads as the editor holds it.
+    let table = read(&mut disk.clone()).unwrap();
+    assert_eq!(table.partitions, ed.table().partitions);
+    assert!(Editor::new(table, &mbr(&disk), sector, sectors).is_ok());
 }
 
 /// A partition ending on a 1 MiB boundary: the free run after it starts on
