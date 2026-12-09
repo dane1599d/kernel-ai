@@ -91,11 +91,13 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let qemu = crate::find_qemu()?;
     let firmware = crate::find_firmware(&qemu, &target_dir)?;
     let accel = crate::resolve_accel(args.accel);
-    let mut qemu_args = qemu::args(&firmware, accel, true, None, Sizing::default());
-    // The first boot's reset, after the recovery install, restarts the VM.
-    qemu_args.retain(|arg| arg != "-no-reboot");
-    qemu::boot_from_disk(&mut qemu_args, &image.to_string_lossy())?;
-    qemu_args.extend(qemu::import_disk_args(&model.to_string_lossy()));
+    let mut qemu_args = qemu_args(
+        &firmware,
+        accel,
+        &image.to_string_lossy(),
+        &model.to_string_lossy(),
+        signed.length,
+    )?;
     let monitor = qemu::free_port()?;
     qemu_args.push("-monitor".into());
     qemu_args.push(format!("tcp:127.0.0.1:{monitor},server=on,wait=off"));
@@ -124,6 +126,31 @@ pub fn main(args: &[String]) -> Result<(), String> {
         capture: None,
     };
     qemu::run_test(&qemu, &qemu_args, &target_dir, &run)
+}
+
+/// The release boot's QEMU arguments, short of the monitor: `image` as the
+/// boot disk, `model` (`model_len` bytes) as the import disk, no `-no-reboot`,
+/// and the guest memory a person importing that model would get.
+fn qemu_args(
+    firmware: &crate::Firmware,
+    accel: Accel,
+    image: &str,
+    model: &str,
+    model_len: u64,
+) -> Result<Vec<String>, String> {
+    // Not the 512 MiB default: the full system plan, with the index service
+    // (#1960), does not fit it, and Models sizes a person's VM by
+    // `kabi::model::guest_mib`, so this boot gets what theirs would.
+    let sizing = Sizing {
+        mem_mib: Some(crate::disk::memory_mib_for(model_len)),
+        ..Sizing::default()
+    };
+    let mut args = qemu::args(firmware, accel, true, None, sizing);
+    // The first boot's reset, after the recovery install, restarts the VM.
+    args.retain(|arg| arg != "-no-reboot");
+    qemu::boot_from_disk(&mut args, image)?;
+    args.extend(qemu::import_disk_args(model));
+    Ok(args)
 }
 
 /// What `pkg` prints when the image's repository does not check out, which
@@ -173,6 +200,25 @@ mod tests {
                 .contains(&crate::cases::release::KAI_A_UP)
         );
         assert!(RELEASE_BOOT.data.is_none() && RELEASE_BOOT.import.is_none());
+    }
+
+    /// The release boot's VM has the memory a person importing qwen3-0.6b
+    /// would get (`kabi::model::guest_mib`), more than the 512 MiB default
+    /// the full system plan outgrew with the index service (#1960).
+    #[test]
+    fn the_release_boot_gets_the_memory_a_person_importing_the_model_would() {
+        let firmware = crate::Firmware {
+            code: PathBuf::from("code.fd"),
+            vars: PathBuf::from("target/ovmf-vars.fd"),
+        };
+        let signed = models::release_test().unwrap().remove(0);
+        let list = qemu_args(&firmware, Accel::Kvm, "r.img", "m.gguf", signed.length).unwrap();
+        let mib = crate::disk::memory_mib_for(signed.length);
+        assert!(mib > crate::disk::BASE_MEMORY_MIB);
+        let memory: Vec<_> = list.windows(2).filter(|w| w[0] == "-m").collect();
+        assert_eq!(memory.len(), 1);
+        assert_eq!(memory[0][1], format!("{mib}M"));
+        assert!(!list.iter().any(|arg| arg == "-no-reboot"));
     }
 
     /// `pkg: FAIL`, every case's other forbidden lines and an image with no
