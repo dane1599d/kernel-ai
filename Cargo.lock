@@ -2110,6 +2110,13 @@ name = "kaisession"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaisheet"
+version = "0.1.0-dev"
+dependencies = [
+ "kaidoc",
+]
+
+[[package]]
 name = "kaishot"
 version = "0.1.0-dev"
 dependencies = [
