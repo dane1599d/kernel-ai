@@ -17,46 +17,10 @@ use hda::regs::{CORBCTL, GCTL, GCTL_CRST, GCTL_UNSOL, RING_RUN};
 use hda::verb::{EAPD, PIN_HP_ENABLE, PIN_OUT_ENABLE, Response, Verb, param};
 use hda::{Codec, Controller, Error, FunctionGroup, Regs};
 
-/// Pin caps: presence detect, and a sense measurement needed first.
-const PRESENCE: u32 = 1 << 2;
-const TRIGGER: u32 = 1 << 1;
-/// Widget caps: unsolicited responses.
-const UNSOL: u32 = 1 << 7;
 /// A headphone jack's configuration default with nothing wired to it, and
 /// one whose board overrides presence detect (misc bit 8).
 const HP_UNWIRED: u32 = 0x4221_4020;
 const HP_OVERRIDE: u32 = 0x0221_4120;
-
-const SPEAKER_PIN: u8 = 0x14;
-const HP_PIN: u8 = 0x15;
-
-/// A laptop's codec: DAC 2 feeding an internal speaker (0x14, EAPD, an
-/// output amplifier) and a headphone jack (0x15, presence detect,
-/// unsolicited responses, EAPD, an output amplifier), nothing plugged in.
-fn laptop() -> FakeCodec {
-    let mut c = FakeCodec::default();
-    c.node(0).params.extend([
-        (param::VENDOR_ID, 0x10EC_0269),
-        (param::NODE_COUNT, 0x0001_0001),
-    ]);
-    c.node(1).params.extend([
-        (param::FUNCTION_GROUP_TYPE, 0x01),
-        (param::NODE_COUNT, 0x0002_0016),
-        (param::OUT_AMP_CAP, 0x8005_4040),
-    ]);
-    c.widget(0x02, DAC | STEREO | OUT_AMP);
-    let speaker = c.widget(SPEAKER_PIN, PIN | STEREO | OUT_AMP | CONN_LIST);
-    speaker.params.insert(param::PIN_CAP, PIN_OUT | PIN_EAPD);
-    speaker.config = SPEAKER;
-    speaker.conns = vec![0x02];
-    let hp = c.widget(HP_PIN, PIN | STEREO | OUT_AMP | CONN_LIST | UNSOL);
-    hp.params
-        .insert(param::PIN_CAP, PIN_OUT | PIN_HP | PIN_EAPD | PRESENCE);
-    hp.config = HEADPHONES;
-    hp.conns = vec![0x02];
-    hp.sense = vec![false];
-    c
-}
 
 /// From the next read on, `nid` reads `sense` in turn, the last one after.
 fn plug(regs: &FakeRegs, nid: u8, sense: &[bool]) {

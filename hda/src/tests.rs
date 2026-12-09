@@ -466,6 +466,35 @@ fn dma_memory_is_checked_before_the_device_gets_it() {
     assert_eq!(regs.read8(CORBCTL), 0, "nothing was started");
 }
 
+/// A tone started after a command went unanswered and stopped the rings
+/// fails, and starting it again takes no more memory: the buffer is taken
+/// once and kept, as the rings' page is, where each try once lost its two
+/// pages to a host that frees none (PR 2148's review, r431).
+#[test]
+fn a_tone_retried_after_the_rings_stopped_keeps_its_buffer() {
+    let regs = FakeRegs::new(qemu_duplex());
+    let mut hda = Controller::new(FakeHost::default(), &regs);
+    let opened = hda.open().unwrap();
+    regs.state().codec.silent = true;
+    let nodes = Verb::get_parameter(param::NODE_COUNT);
+    assert!(matches!(
+        hda.command(1, nodes),
+        Err(Error::NoResponse { nid: 1, .. })
+    ));
+    for _ in 0..3 {
+        assert_eq!(
+            hda.start_tone(&opened),
+            Err(Error::Unsupported("the rings are not running"))
+        );
+    }
+    let pages = hda.host_mut().memory.len();
+    assert_eq!(pages, 2, "the rings' page, and the buffer once");
+    regs.state().codec.silent = false;
+    hda.play_tone().unwrap();
+    assert!(regs.state().played.is_some());
+    assert_eq!(hda.host_mut().memory.len(), pages);
+}
+
 #[test]
 fn ring_sizes_and_stream_counts() {
     assert_eq!(ring_size(0x42), Some((2, 256)));

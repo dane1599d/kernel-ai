@@ -57,6 +57,8 @@ const CODEC_WAKE_NS: u64 = 100_000_000;
 pub const VERB_BUDGET: u32 = 4096;
 
 const BRING_UP_OVER: &str = "over 4096 commands in one bring-up";
+const RESTART_OVER: &str = "over 4096 commands restarting the rings";
+const NOT_THE_VENDOR: &str = "after the rings restarted, the vendor read back is not the codec's";
 
 /// Unsolicited responses held for [`Controller::next_unsolicited`]; later
 /// ones are counted in [`Controller::unsolicited_dropped`] and lost.
@@ -114,6 +116,9 @@ pub struct Controller<H: Host, R: Regs> {
     corb_wp: u16,
     rirb_rp: u16,
     codec: u8,
+    /// The codec's vendor as [`Controller::open`] read it, which
+    /// [`Controller::restart_rings`] reads again.
+    vendor: u32,
     /// The stream descriptor programmed, from its reset on; the teardown
     /// stops and clears it.
     stream: Option<u8>,
@@ -149,6 +154,7 @@ impl<H: Host, R: Regs> Controller<H, R> {
             corb_wp: 0,
             rirb_rp: 0,
             codec: 0,
+            vendor: 0,
             stream: None,
             interrupts: false,
             rings_on: false,
@@ -202,6 +208,7 @@ impl<H: Host, R: Regs> Controller<H, R> {
         self.codec = codecs.trailing_zeros() as u8;
         self.start_rings()?;
         let vendor = self.verb(0, Verb::get_parameter(param::VENDOR_ID))?;
+        self.vendor = vendor;
         let group = graph::audio_function_group(self)?;
         let path = graph::output_path(self, &group)?;
         let format = Format::STEREO_48K_16;
@@ -376,13 +383,19 @@ impl<H: Host, R: Regs> Controller<H, R> {
     }
 
     /// Sets up and starts the CORB and RIRB in one page (sections 4.4.1.3 and
-    /// 4.4.2.2), after [`Controller::reset`] stopped them.
+    /// 4.4.2.2), after [`Controller::reset`] stopped them. The page is taken
+    /// once and kept however a start ends: the host never frees DMA memory,
+    /// so each restart that failed would otherwise lose one.
     fn start_rings(&mut self) -> Result<(), Error> {
-        let rings = match self.rings.take() {
-            Some(rings) => rings,
-            None => self.dma(1)?,
+        let base = match &self.rings {
+            Some(rings) => rings.device(),
+            None => {
+                let rings = self.dma(1)?;
+                let base = rings.device();
+                self.rings = Some(rings);
+                base
+            }
         };
-        let base = rings.device();
         let (corb_size, corb_entries) =
             ring_size(self.regs.read8(CORBSIZE)).ok_or(Error::Unsupported("no CORB size"))?;
         let (rirb_size, rirb_entries) =
@@ -420,7 +433,6 @@ impl<H: Host, R: Regs> Controller<H, R> {
         self.corb_wp = 0;
         self.rirb_rp = 0;
         self.held = 0;
-        self.rings = Some(rings);
         self.regs.write8(RIRBCTL, RING_RUN | RIRBCTL_RINTCTL);
         self.regs.write8(CORBCTL, RING_RUN);
         self.wait("the rings to run", RESET_NS, |r| {
@@ -527,26 +539,57 @@ impl<H: Host, R: Regs> Controller<H, R> {
     /// Starts the rings again once a command went unanswered and stopped
     /// them ([`Controller::command`]), for a caller that services the jacks
     /// on: a codec that missed a command (across a power transition, say)
-    /// may answer the next round's. An answer that came while they were
-    /// stopped was dropped by the controller, so none is taken for a later
-    /// command; the unsolicited responses held are let go too, as the
-    /// round's reads find each pin's state. It does nothing while the rings
-    /// run, and nothing after [`Controller::stop`] or a failed bring-up:
-    /// that stop is for good. If they do not start, they are stopped again.
+    /// may answer the next round's. The unsolicited responses held are let
+    /// go, as the round's reads find each pin's state. An answer that came
+    /// while the rings were stopped should have been dropped by the
+    /// controller; one that held it, and wrote it once the RIRB ran again,
+    /// would hand it to the next command, and each later answer a command
+    /// late for one round, with no tag to tell. So what the RIRB holds once
+    /// the rings run is passed over, and what comes in one answer's wait
+    /// (10 ms) after, the rings running: a controller may write what it held
+    /// some microseconds on, not at once. Then the codec is asked its vendor
+    /// (VENDOR_ID on node 0), and the rings run on through one more answer's
+    /// wait, what came in it passed over too: an answer the codec gave late,
+    /// the vendor's own if another was taken for it, comes there and not in
+    /// the round. A vendor other than the one [`Controller::open`]
+    /// read is an error, and the rings are left running: a stop would have
+    /// the controller hold one more late answer. It does nothing while the
+    /// rings run, and nothing after [`Controller::stop`] or a failed
+    /// bring-up: that stop is for good. If they do not start, they are
+    /// stopped again.
     pub fn restart_rings(&mut self) -> Result<(), Error> {
         if !self.unanswered || self.rings_on {
             return Ok(());
         }
-        match self.start_rings() {
-            Ok(()) => {
-                self.unanswered = false;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = self.stop_rings();
-                Err(e)
-            }
+        if let Err(e) = self.start_rings() {
+            let _ = self.stop_rings();
+            return Err(e);
         }
+        self.unanswered = false;
+        self.renew_budget(RESTART_OVER);
+        // What a controller that held answers wrote as the RIRB ran, and
+        // what it writes in the answer's wait after.
+        self.poll_responses()?;
+        self.pass_over_a_wait()?;
+        // Unanswered, the command stops the rings and leaves them to restart.
+        let vendor = self.command(0, Verb::get_parameter(param::VENDOR_ID))?;
+        // One more answer's wait, the rings running: a late answer comes here.
+        self.pass_over_a_wait()?;
+        if vendor != self.vendor {
+            return Err(Error::Codec(NOT_THE_VENDOR));
+        }
+        Ok(())
+    }
+
+    /// Polls the RIRB through one answer's wait (10 ms), then once more:
+    /// what comes is passed over, and unsolicited responses held.
+    fn pass_over_a_wait(&mut self) -> Result<(), Error> {
+        let start = self.host.now_ns();
+        while self.host.now_ns().wrapping_sub(start) <= RESPONSE_NS {
+            self.poll_responses()?;
+            core::hint::spin_loop();
+        }
+        self.poll_responses()
     }
 
     /// Reads what the RIRB holds with no command waiting: unsolicited
@@ -681,23 +724,25 @@ impl<H: Host, R: Regs> Controller<H, R> {
         // From here the descriptor points at memory: the teardown clears it.
         self.stream = Some(s);
 
-        let buffer = match self.buffer.take() {
-            Some(buffer) => buffer,
-            None => self.dma(BUFFER_PAGES)?,
+        // Taken once and kept however a start ends, as the rings' page is.
+        let (cpu, device) = match &self.buffer {
+            Some(buffer) => (buffer.cpu(), buffer.device()),
+            None => {
+                let buffer = self.dma(BUFFER_PAGES)?;
+                let at = (buffer.cpu(), buffer.device());
+                self.buffer = Some(buffer);
+                at
+            }
         };
         let rings = self.rings_ptr()?;
         let bdl = self.rings.as_ref().map(Dma::device).unwrap_or(0) + BDL_AT as u64;
         // SAFETY: the buffer is the host's `BUFFER_PAGES` pages, the driver's
         // alone, and the stream is in reset, so the device is not reading it.
-        let bytes =
-            unsafe { core::slice::from_raw_parts_mut(buffer.cpu().as_ptr(), BUFFER_PAGES * PAGE) };
+        let bytes = unsafe { core::slice::from_raw_parts_mut(cpu.as_ptr(), BUFFER_PAGES * PAGE) };
         stream::tone(bytes);
         for page in 0..BUFFER_PAGES {
-            let entry = stream::bdl_entry(
-                buffer.device() + (page * PAGE) as u64,
-                PAGE as u32,
-                self.interrupts,
-            );
+            let entry =
+                stream::bdl_entry(device + (page * PAGE) as u64, PAGE as u32, self.interrupts);
             // SAFETY: the BDL is in the rings' page, from 3072, and two
             // 16-byte entries end well inside it.
             unsafe {
@@ -718,7 +763,6 @@ impl<H: Host, R: Regs> Controller<H, R> {
             .ok_or(Error::Unsupported("the stream format"))?;
         self.regs.write16(sd(s, SD_FMT), bits);
         self.regs.write8(sd(s, SD_CTL2), STREAM_TAG << 4);
-        self.buffer = Some(buffer);
         if self.interrupts {
             self.regs.write32(INTCTL, INTCTL_GIE | (1 << s));
         }
