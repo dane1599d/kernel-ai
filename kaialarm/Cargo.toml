@@ -1,0 +1,16 @@
+[package]
+name = "kaialarm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaialarm, the clock half of Clock (P6 plan W-1): alarms that repeat on a
+# set of weekdays, snooze, timers and a stopwatch with laps, as pure
+# functions over UTC time and a tzcore zone. Delivery (D-2) is not here.
+# no_std with alloc; the one dependency is in-tree; host-tested.
+[lib]
+doctest = false
+
+[dependencies]
+tzcore = { path = "../tzcore" }
