@@ -5,14 +5,17 @@
 //!    its `References` (or, when that has none, `In-Reply-To`) are linked
 //!    parent to child, each missing one standing in as an empty container.
 //!    A link that would make a loop is not made, and a message's own
-//!    references set its parent; when they give none that can be linked, it
-//!    keeps the one another message's references gave it.
+//!    references set its parent; when it has none, or its last reference
+//!    can't be linked, it keeps the one another message's references gave
+//!    it.
 //! 2. Empty containers are pruned: one with no children goes, and one with
 //!    children gives them to its parent (at the top, only a single child).
 //! 3. Threads at the top with the same base subject (`Re:`, `Fwd:`, `Fw:`,
 //!    `Aw:`, `Sv:`, `Wg:` and `[list]` tags stripped, repeated and with
 //!    counts like `Re[2]:`) are put together, as long as no thread gets two
-//!    originals: messages whose subject has no reply or forward mark.
+//!    originals: messages whose subject has no reply or forward mark. The
+//!    others join the earliest original (by date, then `Message-ID`), not
+//!    the first one the input gives.
 //! 4. Siblings are sorted by date, then by their place in the input, so the
 //!    order is stable.
 //!
@@ -435,8 +438,9 @@ pub fn thread(mails: &[Mail<'_>], lim: &ThreadLimits) -> Result<Threads, Error> 
         b.report.references_cut += cut;
         // In-Reply-To stands in for a References with no ID (JWZ, RFC
         // 5256): added to the end of one, it could put one thread under
-        // another.
+        // another. IDs past the cut were there all the same.
         if refs.is_empty()
+            && cut == 0
             && let Some(irt) = header::message_id(m.in_reply_to)
         {
             refs.push(irt);
@@ -471,8 +475,9 @@ pub fn thread(mails: &[Mail<'_>], lim: &ThreadLimits) -> Result<Threads, Error> 
             }
             prev = rc;
         }
-        // The message's own references say where it goes. With none that
-        // can be linked, it keeps the parent another's references gave it.
+        // The message's last reference says where it goes. With none, or
+        // one that can't be linked, it keeps the parent another's
+        // references gave it.
         if prev != NONE && b.may_link(prev, c) {
             b.unlink(c);
             b.link(prev, c);
@@ -522,33 +527,73 @@ fn top_subject(b: &Builder, mails: &[Mail<'_>], top: u32) -> Option<(String, boo
     (!base.is_empty()).then(|| (base.to_lowercase(), reply))
 }
 
+/// Where an original stands among others with its subject: by date, then
+/// by `Message-ID`, then by place in the input (only for two at one moment
+/// with one ID, or none), so the input's order doesn't choose between them.
+type Rank<'a> = (i64, &'a str, u32);
+
+fn rank<'a>(mails: &[Mail<'a>], m: u32) -> Rank<'a> {
+    let mail = &mails[m as usize];
+    (
+        mail.date,
+        header::message_id(mail.message_id).unwrap_or(""),
+        m,
+    )
+}
+
+/// The first original a top holds, by [`rank`]: its message, if `reply`
+/// (its subject's mark) is false. An empty container holds replies,
+/// whatever their subject, except a child with no mark whose own headers
+/// name no parent: another's references put it there, and it began a
+/// conversation.
+fn first_original<'a>(b: &Builder, mails: &[Mail<'a>], t: u32, reply: bool) -> Option<Rank<'a>> {
+    let n = &b.nodes[t as usize];
+    if n.message != NONE {
+        return (!reply).then(|| rank(mails, n.message));
+    }
+    let mut first: Option<Rank<'a>> = None;
+    let mut c = n.first;
+    while c != NONE {
+        let m = b.nodes[c as usize].message;
+        if let Some(mail) = mails.get(m as usize)
+            && header::msg_ids(mail.references, 0).1 == 0
+            && header::message_id(mail.in_reply_to).is_none()
+            && !base_subject(mail.subject).1
+        {
+            let r = rank(mails, m);
+            first = Some(first.map_or(r, |f| f.min(r)));
+        }
+        c = b.nodes[c as usize].next;
+    }
+    first
+}
+
 /// JWZ's step 5: tops with the same base subject are put together, as long
-/// as no thread gets two originals: messages whose subject has no reply or
-/// forward mark (an empty container holds replies, whatever their subject).
-/// Unrelated mail shares subjects ("Invoice", "Weekly digest"), and only a
-/// reply says two threads are one conversation, so where JWZ and RFC 5256
-/// put two originals under a new empty container, here they stay apart.
+/// as no thread gets two originals (see [`first_original`]). Unrelated mail
+/// shares subjects ("Invoice", "Weekly digest"), and only a reply says two
+/// threads are one conversation, so where JWZ and RFC 5256 put two
+/// originals under a new empty container, here they stay apart.
 fn group(b: &mut Builder, mails: &[Mail<'_>]) {
     let tops = b.tops();
     let empty = |b: &Builder, t: u32| b.nodes[t as usize].message == NONE;
-    // Each top's base subject, and whether it is an original.
-    let subjects: Vec<Option<(String, bool)>> = tops
+    // Each top's base subject, and the first original it holds.
+    let subjects: Vec<Option<(String, Option<Rank<'_>>)>> = tops
         .iter()
         .map(|&t| {
             let (key, reply) = top_subject(b, mails, t)?;
-            Some((key, !reply && !empty(b, t)))
+            Some((key, first_original(b, mails, t, reply)))
         })
         .collect();
-    // Per base subject, the top the others join, and whether its thread
-    // holds an original: the first original, or with none the first top.
-    // (JWZ also lets an empty container replace a full one here; the merge
-    // below already puts a full one under an empty one, whichever is in
-    // the table, so that rule changes nothing.)
-    let mut table: BTreeMap<&str, (u32, bool)> = BTreeMap::new();
+    // Per base subject, the top the others join, and the first original its
+    // thread holds: the top with the first original of all, or with none
+    // the first top. (JWZ also lets an empty container replace a full one
+    // here; the merge below already puts a full one under an empty one,
+    // whichever is in the table, so that rule changes nothing.)
+    let mut table: BTreeMap<&str, (u32, Option<Rank<'_>>)> = BTreeMap::new();
     for (&t, s) in tops.iter().zip(&subjects) {
         let Some((key, original)) = s else { continue };
         match table.get(key.as_str()) {
-            Some(&(_, has_original)) if has_original || !original => {}
+            Some(&(_, held)) if original.is_none_or(|o| held.is_some_and(|h| h < o)) => {}
             _ => {
                 table.insert(key, (t, *original));
             }
@@ -556,7 +601,7 @@ fn group(b: &mut Builder, mails: &[Mail<'_>]) {
     }
     for (&t, s) in tops.iter().zip(&subjects) {
         let Some((key, original)) = s else { continue };
-        let Some(&(that, has_original)) = table.get(key.as_str()) else {
+        let Some(&(that, held)) = table.get(key.as_str()) else {
             continue;
         };
         // A top merged into another already (as the one there before a
@@ -566,21 +611,21 @@ fn group(b: &mut Builder, mails: &[Mail<'_>]) {
             continue;
         }
         // A second original keeps its thread to itself.
-        if *original && has_original {
+        if original.is_some() && held.is_some() {
             continue;
         }
         match (empty(b, t), empty(b, that)) {
             (true, true) => b.adopt(t, that, NONE),
             (false, true) => {
                 b.link(that, t);
-                table.insert(key, (that, has_original || *original));
+                table.insert(key, (that, held.or(*original)));
             }
             (true, false) => {
                 b.link(t, that);
-                table.insert(key, (t, has_original));
+                table.insert(key, (t, held));
             }
             // The original in the table takes a reply.
-            (false, false) if has_original => b.link(that, t),
+            (false, false) if held.is_some() => b.link(that, t),
             // Two replies share a new empty container.
             (false, false) => {
                 let d = b.add(NONE);

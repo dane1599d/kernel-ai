@@ -36,6 +36,48 @@ fn outline(mails: &[Mail<'_>], t: &Threads) -> Vec<String> {
         .collect()
 }
 
+/// Every order of `items`.
+fn orders<T: Copy>(items: &[T]) -> Vec<Vec<T>> {
+    if items.len() < 2 {
+        return vec![items.to_vec()];
+    }
+    let mut out = Vec::new();
+    for i in 0..items.len() {
+        let mut rest = items.to_vec();
+        let first = rest.remove(i);
+        for mut order in orders(&rest) {
+            order.insert(0, first);
+            out.push(order);
+        }
+    }
+    out
+}
+
+fn ids<'a>(mails: &[Mail<'a>]) -> Vec<&'a str> {
+    mails.iter().map(|m| m.message_id).collect()
+}
+
+/// Each node as `label` at the top or `label in parent`, sorted: the
+/// threads' shape, whatever order siblings at one moment are in.
+fn shape(mails: &[Mail<'_>], t: &Threads) -> Vec<String> {
+    let mut path: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for (depth, n) in t.walk() {
+        let label = match n.message() {
+            Some(i) => format!("{}@{}", mails[i].subject, mails[i].date),
+            None => "-".into(),
+        };
+        path.truncate(depth);
+        out.push(match path.last() {
+            Some(parent) => format!("{label} in {parent}"),
+            None => label.clone(),
+        });
+        path.push(label);
+    }
+    out.sort();
+    out
+}
+
 #[test]
 fn message_ids_are_read_from_their_brackets() {
     assert_eq!(message_id("<a@b>"), Some("a@b"));
@@ -109,6 +151,32 @@ fn in_reply_to_is_used_only_when_references_has_no_id() {
     e.in_reply_to = "<b@x>";
     let mails = [a, b, e];
     assert_eq!(outline(&mails, &run(&mails)), ["0 A@1", "1 B@2", "2 E@6"]);
+}
+
+#[test]
+fn in_reply_to_is_not_used_when_every_reference_was_cut() {
+    let lim = ThreadLimits {
+        max_references: 0,
+        ..ThreadLimits::default()
+    };
+    let a = mail("<a@x>", "", "A", 1);
+    let z = mail("<z@x>", "", "Z", 2);
+    // D's References had an ID, so its In-Reply-To stands in for nothing.
+    let mut d = mail("<d@x>", "<a@x>", "D", 3);
+    d.in_reply_to = "<z@x>";
+    // E's had none, so its In-Reply-To is still used.
+    let mut e = mail("<e@x>", "", "E", 4);
+    e.in_reply_to = "<a@x>";
+    for mails in orders(&[a, z, d, e]) {
+        let t = thread(&mails, &lim).unwrap();
+        assert_eq!(
+            outline(&mails, &t),
+            ["0 A@1", "1 E@4", "0 Z@2", "0 D@3"],
+            "{:?}",
+            ids(&mails)
+        );
+        assert_eq!(t.report().references_cut, 1);
+    }
 }
 
 #[test]
@@ -258,29 +326,30 @@ fn threads_with_one_base_subject_are_put_together() {
 
 #[test]
 fn a_thread_takes_one_original_of_a_subject_in_any_order() {
-    // A reply with no references goes under the first original only.
-    let mails = [
-        mail("<a@x>", "", "Invoice", 1),
-        mail("<b@x>", "", "Invoice", 2),
-        mail("<r@x>", "", "Re: Invoice", 3),
-        mail("<s@x>", "", "RE: invoice", 4),
-    ];
-    assert_eq!(
-        outline(&mails, &run(&mails)),
-        [
-            "0 Invoice@1",
-            "1 Re: Invoice@3",
-            "1 RE: invoice@4",
-            "0 Invoice@2"
-        ]
-    );
-    // Replies under an empty container take one original, whichever comes
-    // first, and the other stays apart.
-    let r1 = mail("<r1@x>", "<gone@x>", "Re: Invoice", 3);
-    let r2 = mail("<r2@x>", "<gone@x>", "Re: Invoice", 4);
+    // A reply with no references goes under the earliest original only, in
+    // every order of the input.
     let a = mail("<a@x>", "", "Invoice", 1);
     let b = mail("<b@x>", "", "Invoice", 2);
-    for mails in [[r1, r2, a, b], [a, b, r1, r2], [a, r1, b, r2]] {
+    let r = mail("<r@x>", "", "Re: Invoice", 3);
+    let s = mail("<s@x>", "", "RE: invoice", 4);
+    for mails in orders(&[a, b, r, s]) {
+        assert_eq!(
+            outline(&mails, &run(&mails)),
+            [
+                "0 Invoice@1",
+                "1 Re: Invoice@3",
+                "1 RE: invoice@4",
+                "0 Invoice@2"
+            ],
+            "{:?}",
+            ids(&mails)
+        );
+    }
+    // Replies under an empty container take one original, the earliest,
+    // and the other stays apart.
+    let r1 = mail("<r1@x>", "<gone@x>", "Re: Invoice", 3);
+    let r2 = mail("<r2@x>", "<gone@x>", "Re: Invoice", 4);
+    for mails in orders(&[r1, r2, a, b]) {
         assert_eq!(
             outline(&mails, &run(&mails)),
             [
@@ -291,7 +360,82 @@ fn a_thread_takes_one_original_of_a_subject_in_any_order() {
                 "0 Invoice@2"
             ],
             "{:?}",
-            mails.map(|m| m.message_id)
+            ids(&mails)
+        );
+    }
+}
+
+#[test]
+fn the_earliest_original_takes_the_replies_whichever_container_came_first() {
+    // X's reference makes B's container before A's, in some orders before
+    // A is even seen; A is still the earlier original.
+    let x = mail("<x@x>", "<b@x>", "Re: Invoice", 9);
+    let a = mail("<a@x>", "", "Invoice", 1);
+    let b = mail("<b@x>", "", "Invoice", 2);
+    let r = mail("<r@x>", "", "Re: Invoice", 3);
+    for mails in orders(&[x, a, b, r]) {
+        assert_eq!(
+            outline(&mails, &run(&mails)),
+            [
+                "0 Invoice@1",
+                "1 Re: Invoice@3",
+                "0 Invoice@2",
+                "1 Re: Invoice@9"
+            ],
+            "{:?}",
+            ids(&mails)
+        );
+    }
+    // Two originals at one moment: the lower Message-ID takes the reply.
+    let p = mail("<p@x>", "", "Invoice", 1);
+    let q = mail("<q@x>", "", "INVOICE", 1);
+    let r = mail("<r@x>", "", "Re: invoice", 2);
+    for mails in orders(&[q, p, r]) {
+        assert_eq!(
+            shape(&mails, &run(&mails)),
+            ["INVOICE@1", "Invoice@1", "Re: invoice@2 in Invoice@1"],
+            "{:?}",
+            ids(&mails)
+        );
+    }
+}
+
+#[test]
+fn an_empty_container_holds_an_original_when_a_child_names_no_parent() {
+    // M3's references put M0, which names no parent, under the missing
+    // `gone` beside M2: that thread has its original, and M1 stays apart.
+    let m0 = mail("<m0@x>", "", "Invoice", 1);
+    let m1 = mail("<m1@x>", "", "Invoice", 2);
+    let m2 = mail("<m2@x>", "<gone@x>", "Invoice", 3);
+    let m3 = mail("<m3@x>", "<gone@x> <m0@x>", "Re: Invoice", 4);
+    for mails in orders(&[m0, m1, m2, m3]) {
+        assert_eq!(
+            outline(&mails, &run(&mails)),
+            [
+                "0 -",
+                "1 Invoice@1",
+                "2 Re: Invoice@4",
+                "1 Invoice@3",
+                "0 Invoice@2"
+            ],
+            "{:?}",
+            ids(&mails)
+        );
+    }
+}
+
+#[test]
+fn an_empty_container_is_no_original_for_its_child_s_subject_alone() {
+    // M1 has no mark, but it names a parent: a reply, so A joins them.
+    let m1 = mail("<m1@x>", "<gone@x>", "Invoice", 2);
+    let m2 = mail("<m2@x>", "<gone@x>", "Re: Invoice", 3);
+    let a = mail("<a@x>", "", "Invoice", 1);
+    for mails in orders(&[m1, m2, a]) {
+        assert_eq!(
+            outline(&mails, &run(&mails)),
+            ["0 -", "1 Invoice@1", "1 Invoice@2", "1 Re: Invoice@3"],
+            "{:?}",
+            ids(&mails)
         );
     }
 }
