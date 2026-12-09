@@ -4,6 +4,8 @@
 const CREATE_IO_SQ: u8 = 0x01;
 const CREATE_IO_CQ: u8 = 0x05;
 const IDENTIFY: u8 = 0x06;
+const GET_LOG_PAGE: u8 = 0x02;
+const ASYNC_EVENT_REQUEST: u8 = 0x0C;
 /// NVM command set opcodes.
 const FLUSH: u8 = 0x00;
 const WRITE: u8 = 0x01;
@@ -80,6 +82,24 @@ impl Command {
     /// write cache.
     pub fn flush(cid: u16, nsid: u32) -> Self {
         Self::new(FLUSH, cid, nsid, 0, 0)
+    }
+
+    /// Get Log Page `lid` for `nsid`, `bytes` long (a multiple of 4, at least
+    /// 4) into `prp1`/`prp2`, with RAE clear: reading it clears the
+    /// asynchronous event it answers.
+    pub fn get_log_page(cid: u16, lid: u8, nsid: u32, bytes: u32, prp1: u64, prp2: u64) -> Self {
+        let mut command = Self::new(GET_LOG_PAGE, cid, nsid, prp1, prp2);
+        // NUMD is zero-based, in dwords: its low half in CDW10, high in CDW11.
+        let numd = (bytes / 4).max(1) - 1;
+        command.dwords[10] = u32::from(lid) | ((numd & 0xFFFF) << 16);
+        command.dwords[11] = numd >> 16;
+        command
+    }
+
+    /// An Asynchronous Event Request: it completes when the controller has
+    /// an event to report.
+    pub fn async_event_request(cid: u16) -> Self {
+        Self::new(ASYNC_EVENT_REQUEST, cid, 0, 0, 0)
     }
 
     pub fn cid(&self) -> u16 {
@@ -193,6 +213,25 @@ mod tests {
         assert_eq!(flush.dwords[0], 0x0003_0000);
         assert_eq!(flush.dwords[1], 1);
         assert!(flush.dwords[2..].iter().all(|&w| w == 0));
+    }
+
+    #[test]
+    fn get_log_page_and_async_event_request_words() {
+        // SMART/Health, controller-wide, 512 bytes: NUMD 127, RAE 0.
+        let log = Command::get_log_page(4, 0x02, u32::MAX, 512, 0xA000, 0);
+        assert_eq!(log.dwords[0], 0x0004_0002);
+        assert_eq!(log.dwords[1], u32::MAX);
+        assert_eq!(log.dwords[10], (127 << 16) | 0x02);
+        assert_eq!(log.dwords[11], 0);
+        assert_eq!(log.dwords[6], 0xA000);
+        // 1 MiB: NUMD 0x3FFFF, its high half in CDW11.
+        let big = Command::get_log_page(1, 0x04, 0, 1 << 20, 0, 0);
+        assert_eq!(big.dwords[10] >> 16, 0xFFFF);
+        assert_eq!(big.dwords[11], 0x3);
+        assert_eq!(Command::get_log_page(1, 1, 0, 0, 0, 0).dwords[10] >> 16, 0);
+        let aer = Command::async_event_request(9);
+        assert_eq!(aer.dwords[0], 0x0009_000C);
+        assert!(aer.dwords[1..].iter().all(|&w| w == 0));
     }
 
     #[test]
