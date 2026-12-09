@@ -215,3 +215,28 @@ fn escapes_are_written_in_upper_case() {
     assert_eq!(b.resolve("/a?q=%2f%2F", 99).unwrap(), "/a?q=%2F%2F");
     assert_eq!(b.resolve("/100%25", 99).unwrap(), "/100%25");
 }
+
+/// An escape of a character a path may hold as itself, and that means
+/// nothing in one (letters, digits, `-._~`, `:`, `@`), is written as the
+/// character: `%40` and `@` are one path. What only an escape can say (a
+/// slash, a percent, a space, a sub-delimiter) stays escaped, and the query
+/// is left as it is but for the case.
+#[test]
+fn escapes_of_plain_characters_are_written_plain() {
+    let b = base();
+    assert_eq!(
+        b.resolve("/dav/u%40x/%7e%2D%2e%5F%3a%41z.ics", 99).unwrap(),
+        "/dav/u@x/~-._:Az.ics"
+    );
+    assert_eq!(b.resolve("/u%40x/", 99), b.resolve("/u@x/", 99));
+    assert_eq!(
+        b.resolve("/a%2fb%25%20%3b%2B?q=%40%3a", 99).unwrap(),
+        "/a%2Fb%25%20%3B%2B?q=%40%3A"
+    );
+    assert_eq!(
+        Base::parse("https://cal.example.com/dav/u%40x/")
+            .unwrap()
+            .path(),
+        "/dav/u@x/"
+    );
+}

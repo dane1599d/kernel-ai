@@ -17,7 +17,11 @@
 //!   `calendar-home-set`, `addressbook-home-set` and the collections under a
 //!   home, by PROPFIND.
 //! - **Sync** ([`sync`]): the sync-token and the etags last seen, and what a
-//!   `sync-collection` reply changed.
+//!   `sync-collection` reply changed; and the sync plan ([`sync::Plan`]):
+//!   against the device's members, what to fetch, delete locally, upload
+//!   (`If-Match`) and what is in conflict (the server's copy kept, the local
+//!   one saved as a copy), with the new token kept only after every step
+//!   succeeded.
 //!
 //! The server is the adversary. Every `href` is resolved against the request
 //! URL ([`Base::resolve`]) and one that leaves the origin, changes the scheme,
@@ -63,7 +67,7 @@ mod xmlw;
 pub use discovery::{Collection, Place};
 pub use multistatus::{Multistatus, Props, Propstat, Response, parse as parse_multistatus};
 pub use request::{Component, Condition, Depth, Match, Prop, Request};
-pub use sync::{Changes, SyncState};
+pub use sync::{Changes, Local, Plan, Step, SyncState};
 pub use url::{Base, Fault};
 
 use core::fmt;
