@@ -1904,6 +1904,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaimbox"
+version = "0.1.0-dev"
+dependencies = [
+ "kaimail",
+]
+
+[[package]]
 name = "kaimbr"
 version = "0.1.0-dev"
 
