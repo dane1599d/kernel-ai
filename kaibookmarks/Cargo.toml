@@ -1,0 +1,14 @@
+[package]
+name = "kaibookmarks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Bookmarks and history for the browser app (plan P6 B-6), the host half:
+# Netscape bookmark HTML import and export, which Firefox and Chrome both
+# write, and a visit history with a recency score. URLs are opaque strings,
+# so this crate builds on neither weburl nor webnet. no_std with alloc, no
+# dependencies; host-tested.
+[lib]
+doctest = false

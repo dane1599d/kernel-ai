@@ -1803,6 +1803,10 @@ name = "kaibmp"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaibookmarks"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaibundle"
 version = "0.1.0-dev"
 dependencies = [
