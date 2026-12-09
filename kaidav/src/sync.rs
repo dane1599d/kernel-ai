@@ -1,6 +1,11 @@
 //! What a collection looked like at the last sync: its sync-token and the
 //! entity tag of each member, and what a `sync-collection` reply changed
-//! (RFC 6578). A reply is applied whole or not at all.
+//! (RFC 6578). A reply is applied whole or not at all. With the device's own
+//! members, a reply gives a [`Plan`] of steps, and the token is kept only once
+//! every step succeeded.
+
+mod plan;
+pub use plan::{Local, Outcome, Plan, Server, Step};
 
 use crate::multistatus::Multistatus;
 use crate::precondition::{Failed, precondition};

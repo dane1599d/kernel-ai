@@ -225,3 +225,72 @@ fn a_status_flood_and_entity_text_cost_nothing_more() {
     assert_eq!(r.unwrap_err(), Error::Xml(kaidoc::Error::Doctype));
     assert!(calls <= 20 && bytes <= 4096, "{calls} {bytes}");
 }
+
+/// The sync plan allocates in proportion to the members it is given and the
+/// steps it makes: twice the members, about twice the allocations.
+#[test]
+fn the_plan_allocates_with_its_members_and_no_faster() {
+    use kaidav::Local;
+    let run = |n: usize| {
+        let hrefs: Vec<String> = (0..n).map(|i| format!("/dav/c/{i}.ics")).collect();
+        let local: Vec<Local<'_>> = hrefs
+            .iter()
+            .map(|h| Local {
+                href: h,
+                etag: Some("\"old\""),
+                dirty: false,
+                deleted: false,
+            })
+            .collect();
+        let reply = parse_multistatus(
+            207,
+            wrap(&format!(
+                "{}<D:sync-token>t</D:sync-token>",
+                (0..n)
+                    .map(|i| member(&format!("/dav/c/{i}.ics"), "tag"))
+                    .collect::<String>()
+            ))
+            .as_bytes(),
+            &base(),
+            &Limits::default(),
+        )
+        .unwrap();
+        let st = SyncState::new(&base(), "/dav/c/", &Limits::default()).unwrap();
+        let (plan, calls, bytes) = count(|| st.plan(&local, &reply, &Limits::default()));
+        assert_eq!(plan.unwrap().steps().len(), n);
+        (calls, bytes)
+    };
+    let (c1, b1) = run(5_000);
+    let (c2, b2) = run(10_000);
+    assert!(c2 <= c1 * 2 + 64, "{c1} then {c2} allocations");
+    assert!(b2 <= b1 * 2 + 4096, "{b1} then {b2} bytes");
+    // A step, its href and the map's share each: a few per member.
+    assert!(c2 <= 10_000 * 4, "{c2} allocations for 10,000 members");
+}
+
+/// Past the item cap the plan is refused before it builds anything.
+#[test]
+fn a_plan_over_the_cap_is_refused_before_any_work() {
+    use kaidav::Local;
+    let hrefs: Vec<String> = (0..100_001).map(|i| format!("/dav/c/{i}.ics")).collect();
+    let local: Vec<Local<'_>> = hrefs
+        .iter()
+        .map(|h| Local {
+            href: h,
+            etag: Some("\"1\""),
+            dirty: false,
+            deleted: false,
+        })
+        .collect();
+    let reply = parse_multistatus(
+        207,
+        wrap("<D:sync-token>t</D:sync-token>").as_bytes(),
+        &base(),
+        &Limits::default(),
+    )
+    .unwrap();
+    let st = SyncState::new(&base(), "/dav/c/", &Limits::default()).unwrap();
+    let (r, calls, _) = count(|| st.plan(&local, &reply, &Limits::default()));
+    assert!(matches!(r, Err(Error::TooMany { .. })));
+    assert!(calls <= 4, "{calls} allocations to refuse");
+}
