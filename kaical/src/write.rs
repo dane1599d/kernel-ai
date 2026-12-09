@@ -85,6 +85,9 @@ pub struct Writer {
     open: Vec<String>,
     lines: usize,
     items: usize,
+    /// Writing a vCard 4.0 card: its TEXT has no `\;` escape outside
+    /// compound values (RFC 6350 3.4).
+    vcard4: bool,
 }
 
 impl Writer {
@@ -95,6 +98,7 @@ impl Writer {
             open: Vec::new(),
             lines: 0,
             items: 0,
+            vcard4: false,
         }
     }
 
@@ -135,7 +139,7 @@ impl Writer {
         params: &[Param<'_>],
         value: &str,
     ) -> Result<(), WriteError> {
-        let escaped = self.escape(name, value, String::new())?;
+        let escaped = self.escape(name, value, String::new(), !self.vcard4)?;
         self.property(name, params, &escaped)
     }
 
@@ -148,12 +152,18 @@ impl Writer {
         parts: &[&str],
         sep: char,
     ) -> Result<(), WriteError> {
+        if sep != ';' && sep != ',' {
+            return Err(WriteError::Bad {
+                name: name.into(),
+                why: "a separator other than ; or ,",
+            });
+        }
         let mut escaped = String::new();
         for (i, part) in parts.iter().enumerate() {
             if i > 0 {
                 escaped.push(sep);
             }
-            escaped = self.escape(name, part, escaped)?;
+            escaped = self.escape(name, part, escaped, true)?;
         }
         self.property(name, params, &escaped)
     }
@@ -175,10 +185,17 @@ impl Writer {
         Ok(self.out)
     }
 
-    /// `value` escaped as TEXT onto `out`. Its escaped length is counted
-    /// first, without copying, so a value that can't fit is refused before
-    /// any of it is copied, and one that can is copied once.
-    fn escape(&self, name: &str, value: &str, mut out: String) -> Result<String, WriteError> {
+    /// `value` escaped as TEXT onto `out`, `;` too when `semicolon`. Its
+    /// escaped length is counted first, without copying, so a value that
+    /// can't fit is refused before any of it is copied, and one that can is
+    /// copied once.
+    fn escape(
+        &self,
+        name: &str,
+        value: &str,
+        mut out: String,
+        semicolon: bool,
+    ) -> Result<String, WriteError> {
         let max = self.limits.max_line;
         if out.len() + value.len() > max {
             return Err(WriteError::TooLong(name.into()));
@@ -187,7 +204,8 @@ impl Writer {
         let mut chars = value.chars().peekable();
         while let Some(c) = chars.next() {
             len += match c {
-                '\\' | ';' | ',' | '\n' => 2,
+                '\\' | ',' | '\n' => 2,
+                ';' if semicolon => 2,
                 '\r' => {
                     chars.next_if_eq(&'\n');
                     2
@@ -203,10 +221,11 @@ impl Writer {
         let mut chars = value.chars().peekable();
         while let Some(c) = chars.next() {
             match c {
-                '\\' | ';' | ',' => {
+                '\\' | ',' => {
                     out.push('\\');
                     out.push(c);
                 }
+                ';' if semicolon => out.push_str("\\;"),
                 '\r' => {
                     chars.next_if_eq(&'\n');
                     out.push_str("\\n");
@@ -244,6 +263,11 @@ impl Writer {
             line.push_str(pname);
             line.push('=');
             for (i, v) in values.iter().enumerate() {
+                // Checked before the value is scanned or copied, so a huge
+                // parameter costs nothing.
+                if line.len() + v.len() > self.limits.max_line {
+                    return Err(WriteError::TooLong(name.into()));
+                }
                 if v.chars().any(|c| c == '"' || control(c)) {
                     return Err(WriteError::Param((*pname).into()));
                 }
@@ -349,6 +373,13 @@ fn duration(days: i64, secs: i64) -> Result<String, WriteError> {
     }
     let mut s = String::from(if days < 0 || secs < 0 { "-P" } else { "P" });
     let (days, secs) = (days.unsigned_abs(), secs.unsigned_abs());
+    // The reader holds each number to 2^40; past it the value would change.
+    if days > 1 << 40 || secs / 3600 > 1 << 40 {
+        return Err(WriteError::Bad {
+            name: "DURATION".into(),
+            why: "a duration past what is read back",
+        });
+    }
     if days > 0 || secs == 0 {
         let _ = write!(s, "{days}D");
     }
@@ -397,16 +428,23 @@ fn rule(r: &Rule, start: &When) -> Result<String, WriteError> {
         }
         None => {}
     }
+    if r.count.is_some() && r.until.is_some() {
+        return Err(bad("an RRULE with both COUNT and UNTIL"));
+    }
     if let Some(until) = &r.until {
-        // Read back in DTSTART's terms: the same kind, and the same zone.
-        let same = match (until, start) {
-            (When::Utc(_), _) | (When::Date(_), When::Date(_)) => true,
-            (When::Floating(_), When::Floating(_)) => true,
-            (When::Zoned { tzid: a, .. }, When::Zoned { tzid: b, .. }) => a == b,
-            _ => false,
-        };
-        if !same {
-            return Err(bad("an UNTIL of another kind than DTSTART"));
+        // RFC 5545 3.3.10: a DATE when DTSTART is one, UTC when DTSTART is
+        // UTC or has a TZID, and floating only when DTSTART is. Converting a
+        // wall clock to UTC needs the zone, which the caller has, not this.
+        let fits = matches!(
+            (until, start),
+            (When::Date(_), When::Date(_))
+                | (When::Utc(_), When::Utc(_) | When::Zoned { .. })
+                | (When::Floating(_), When::Floating(_))
+        );
+        if !fits {
+            return Err(bad(
+                "an UNTIL that is not a DATE for a DATE start, UTC for a UTC or zoned one, or floating for a floating one",
+            ));
         }
         let value = match until {
             When::Date(d) => stamp("RRULE", d, true)?,
@@ -540,8 +578,32 @@ pub fn ics(
     w.finish()
 }
 
-/// One `VCARD`, in its own version (3 or 4). An empty `FN` is written as the
-/// reader would make it from `N`, so the card reads back the same.
+/// A card's kinds as `TYPE` values: lowercased, as the reader reads them
+/// back. An empty kind, or one with a `,` (which the reader would split),
+/// is refused.
+fn kinds(name: &str, kinds: &[String]) -> Result<Vec<String>, WriteError> {
+    kinds
+        .iter()
+        .map(|k| {
+            if k.is_empty() || k.contains(',') {
+                return Err(WriteError::Bad {
+                    name: name.into(),
+                    why: "a TYPE that is empty or holds a comma",
+                });
+            }
+            Ok(k.to_ascii_lowercase())
+        })
+        .collect()
+}
+
+/// One `VCARD`, in its own version (3 or 4).
+///
+/// - An empty `FN` is written as the reader would make it from `N`, and a
+///   3.0 card always has an `N` (RFC 2426 asks for one), `N:;;;;` if empty.
+/// - Kinds are written lowercase, and `URL` and `BDAY` trimmed, as the
+///   reader reads them back.
+/// - In 4.0, TEXT has no `\;` outside compound values, and a `TEL` that is a
+///   `tel:` URI is written as one (`VALUE=uri`); other numbers stay text.
 pub fn card(w: &mut Writer, c: &Contact) -> Result<(), WriteError> {
     let version = match c.version {
         3 => "3.0",
@@ -553,6 +615,14 @@ pub fn card(w: &mut Writer, c: &Contact) -> Result<(), WriteError> {
             });
         }
     };
+    let was = w.vcard4;
+    w.vcard4 = c.version == 4;
+    let written = card_body(w, c, version);
+    w.vcard4 = was;
+    written
+}
+
+fn card_body(w: &mut Writer, c: &Contact, version: &str) -> Result<(), WriteError> {
     w.begin("VCARD")?;
     w.raw("VERSION", &[], version)?;
     if !c.uid.is_empty() {
@@ -576,7 +646,7 @@ pub fn card(w: &mut Writer, c: &Contact) -> Result<(), WriteError> {
         &*c.prefix,
         &*c.suffix,
     ];
-    if n.iter().any(|p| !p.is_empty()) {
+    if c.version == 3 || n.iter().any(|p| !p.is_empty()) {
         w.texts("N", &[], &n, ';')?;
     }
     if !c.org.is_empty() {
@@ -586,21 +656,40 @@ pub fn card(w: &mut Writer, c: &Contact) -> Result<(), WriteError> {
     if !c.title.is_empty() {
         w.text("TITLE", &[], &c.title)?;
     }
-
-    for (prop, list) in [("EMAIL", &c.emails), ("TEL", &c.phones)] {
+    for (prop, list) in [("EMAIL", &c.emails), ("TEL", &c.phones), ("URL", &c.urls)] {
         for l in list {
-            let k: Vec<&str> = l.kind.iter().map(String::as_str).collect();
-            let params: &[Param<'_>] = if k.is_empty() { &[] } else { &[("TYPE", &k)] };
-            w.text(prop, params, &l.value)?;
+            let k = kinds(prop, &l.kind)?;
+            let k: Vec<&str> = k.iter().map(String::as_str).collect();
+            let mut params: Vec<Param<'_>> = Vec::new();
+            if !k.is_empty() {
+                params.push(("TYPE", &k));
+            }
+            let uri = prop == "TEL"
+                && c.version == 4
+                && l.value
+                    .get(..4)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("tel:"));
+            if prop == "URL" || uri {
+                // A URI is not escaped; the reader unescapes TEL as text, so
+                // a backslash in one would not come back.
+                if uri && l.value.contains('\\') {
+                    return Err(WriteError::Bad {
+                        name: prop.into(),
+                        why: "a tel: URI with a backslash",
+                    });
+                }
+                if uri {
+                    params.push(("VALUE", &["uri"]));
+                }
+                w.raw(prop, &params, l.value.trim())?;
+            } else {
+                w.text(prop, &params, &l.value)?;
+            }
         }
     }
-    for l in &c.urls {
-        let k: Vec<&str> = l.kind.iter().map(String::as_str).collect();
-        let params: &[Param<'_>] = if k.is_empty() { &[] } else { &[("TYPE", &k)] };
-        w.raw("URL", params, &l.value)?;
-    }
     for a in &c.addresses {
-        let k: Vec<&str> = a.kind.iter().map(String::as_str).collect();
+        let k = kinds("ADR", &a.kind)?;
+        let k: Vec<&str> = k.iter().map(String::as_str).collect();
         let params: &[Param<'_>] = if k.is_empty() { &[] } else { &[("TYPE", &k)] };
         let parts = [
             &*a.po_box,
@@ -614,7 +703,7 @@ pub fn card(w: &mut Writer, c: &Contact) -> Result<(), WriteError> {
         w.texts("ADR", params, &parts, ';')?;
     }
     if let Some(b) = &c.birthday {
-        w.raw("BDAY", &[], b)?;
+        w.raw("BDAY", &[], b.trim())?;
     }
     if !c.note.is_empty() {
         w.text("NOTE", &[], &c.note)?;
