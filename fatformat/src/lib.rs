@@ -67,10 +67,17 @@
 //!
 //! Every write is checked against the partition's size by the one function that
 //! writes, so none reaches past the last sector.
+//!
+//! [`fat16`] formats a partition as FAT16 instead, for SD cards and sticks too
+//! small for FAT32: fatgen103's FAT16 table and formula, one reserved sector, a
+//! root directory of 512 entries, two FATs, and 4,085 to 65,524 clusters (fewer
+//! is [`Error::TooSmall`], more [`Error::UseFat32`]). It writes in the same
+//! order, without FSInfo or a backup boot sector, which FAT16 does not have.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod fat16;
 mod layout;
 mod write;
 
@@ -102,12 +109,18 @@ pub enum Error {
     /// The sector size is not 512 or 4096.
     BadSectorSize,
     /// Too small for FAT32: 66,600 units of 512 bytes or fewer, or under
-    /// 65,525 clusters.
+    /// 65,525 clusters. For [`fat16`]: 8,400 units or fewer, or under 4,085
+    /// clusters (which is FAT12, which this crate does not write).
     TooSmall,
     /// More than 2^32 - 1 sectors, or more clusters than FAT32 can number.
     TooLarge,
+    /// Too large for FAT16 ([`fat16`]), where FAT32 is the fit: over 4,194,304
+    /// units of 512 bytes (2 GiB, past fatgen103's FAT16 table) or over 65,524
+    /// clusters. Format it with [`format`] instead.
+    UseFat32,
     /// A cluster size, reserved count or FAT size that is not valid or whose
-    /// sums do not fit the boot sector's fields.
+    /// sums do not fit the boot sector's fields (on FAT16, clusters over 32
+    /// KiB).
     Overflow,
     /// A label with a byte a short name may not have, over 11 bytes, or
     /// starting with a space.

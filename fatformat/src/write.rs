@@ -22,7 +22,7 @@ pub struct Options<'a> {
 }
 
 /// `label` as the 11 bytes of the boot sector and the root entry, or an error.
-fn label11(label: &str) -> Result<[u8; 11], Error> {
+pub(crate) fn label11(label: &str) -> Result<[u8; 11], Error> {
     let b = label.as_bytes();
     let ok =
         |c: u8| c.is_ascii_uppercase() || c.is_ascii_digit() || b" !#$%&'()-@^_`{}~".contains(&c);
@@ -34,11 +34,11 @@ fn label11(label: &str) -> Result<[u8; 11], Error> {
     Ok(out)
 }
 
-fn put_u16(s: &mut [u8], at: usize, v: u16) {
+pub(crate) fn put_u16(s: &mut [u8], at: usize, v: u16) {
     s[at..at + 2].copy_from_slice(&v.to_le_bytes());
 }
 
-fn put_u32(s: &mut [u8], at: usize, v: u32) {
+pub(crate) fn put_u32(s: &mut [u8], at: usize, v: u32) {
     s[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
@@ -66,9 +66,18 @@ fn boot_sector(s: &mut [u8], l: &Layout, o: &Options<'_>, label: &[u8; 11]) {
     put_u32(s, 67, o.serial);
     s[71..82].copy_from_slice(label);
     s[82..90].copy_from_slice(b"FAT32   ");
-    s[0x5A..0x5A + STUB.len()].copy_from_slice(&STUB);
-    s[0x5A + STUB.len()..0x5A + STUB.len() + MESSAGE.len()].copy_from_slice(MESSAGE);
+    boot_code(s, 0x5A);
     sign(s);
+}
+
+/// [`STUB`] at `at` (where the jump at 0 lands: 0x5A on FAT32, 0x3E on FAT16)
+/// with its SI pointing at [`MESSAGE`], which follows it, as loaded at
+/// 0000:7C00.
+pub(crate) fn boot_code(s: &mut [u8], at: usize) {
+    let msg = at + STUB.len();
+    s[at..msg].copy_from_slice(&STUB);
+    s[at + 6..at + 8].copy_from_slice(&(0x7C00 + msg as u16).to_le_bytes());
+    s[msg..msg + MESSAGE.len()].copy_from_slice(MESSAGE);
 }
 
 /// The boot code at 0x5A (where the jump at 0 lands), 16-bit x86, for a boot
@@ -81,7 +90,7 @@ const STUB: [u8; 32] = [
     0xFC, // cld
     0x31, 0xC0, // xor ax, ax
     0x8E, 0xD8, // mov ds, ax
-    0xBE, 0x7A, 0x7C, // mov si, 0x7C7A (the message: 0x5A + 32, loaded at 0000:7C00)
+    0xBE, 0x7A, 0x7C, // mov si, 0x7C7A (the message: 0x5A + 32 on FAT32; boot_code sets it)
     0xAC, // lodsb
     0x22, 0xC0, // and al, al
     0x74, 0x0B, // jz key
@@ -101,7 +110,7 @@ const STUB: [u8; 32] = [
 const MESSAGE: &[u8] = b"\r\nNot bootable. Press a key.\r\n\0";
 
 /// The 0xAA55 signature at bytes 510 and 511 (and at the end of a larger sector).
-fn sign(s: &mut [u8]) {
+pub(crate) fn sign(s: &mut [u8]) {
     s[510] = 0x55;
     s[511] = 0xAA;
     let n = s.len();
