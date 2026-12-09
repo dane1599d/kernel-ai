@@ -14,12 +14,18 @@
 //!   Arrays nest at most [`MAX_DEPTH`] deep.
 //! * [`convert`] is "convert a value to a key" over the caller's heap
 //!   ([`Heap`]): a hole, a detached buffer and a value of any other type are
-//!   invalid, and so is an array met twice, whether it contains itself or
-//!   appears twice side by side (the spec's `seen` set, which is never
-//!   emptied). It is held to [`Limits`], checked as it goes: arrays nested at
-//!   most `max_depth` deep, at most `max_arrays` arrays (the ids it remembers)
-//!   and an encoding of at most `max_encoded` bytes, so an array claiming a
-//!   length of 2^53 is refused before an element is read.
+//!   invalid, and so is an array that contains itself, directly or deeper
+//!   down. An array that appears twice side by side (`[a, a]`, `[a, [a]]`) is
+//!   a key, as browsers make it: the spec's `seen` set is never emptied, which
+//!   would refuse it, but here it holds only the arrays still being read. It
+//!   is held to [`Limits`], checked as it goes: arrays nested at most
+//!   `max_depth` deep, at most `max_arrays` arrays, a shared one counted each
+//!   time it is met, and an encoding of at most `max_encoded` bytes, so an
+//!   array claiming a length of 2^53 is refused before an element is read.
+//!   Keys for a store come from here, held to the store's limits: the
+//!   constructors [`Key::string`], [`Key::text`], [`Key::binary`] and
+//!   [`Key::array`] are unbounded, and [`Key::encode`] takes no [`Limits`], so
+//!   a key built by hand may encode to more than [`Key::decode`] takes back.
 //! * [`Key::encode`] writes the order-preserving encoding: comparing two
 //!   encodings as bytes (`<[u8]>::cmp`) gives the keys' order. [`Key::decode`]
 //!   reads it back and takes canonical input only, one encoding per key, so
@@ -29,8 +35,8 @@
 //!   unit are refused ([`DecodeError`]).
 //! * [`KeyPath`] is a valid key path: `""` (the value itself), an identifier,
 //!   identifiers joined by `.` (`a.b.c`), or a non-empty list of those.
-//!   `a..b`, `.a`, `a.` and `1a` are refused, as is the escape form `a`
-//!   (browsers refuse it too); see [`Path`] for the identifier rule.
+//!   `a..b`, `.a`, `a.` and `1a` are refused, as is the escape form `\u0061`
+//!   for `a` (browsers refuse it too); see [`Path`] for the identifier rule.
 //!
 //! The encoding is a tag byte and a body for each key; the tags rise with the
 //! type order and `0x00`, below them all, ends a string, binary or array:
@@ -57,6 +63,7 @@ extern crate std;
 mod codec;
 mod convert;
 mod ident;
+mod ident_table;
 mod key;
 mod keypath;
 #[cfg(test)]
@@ -76,8 +83,9 @@ pub struct Limits {
     /// Arrays nested in one another (a key that is not an array is 0 deep, an
     /// array of numbers 1); above [`MAX_DEPTH`] it counts as [`MAX_DEPTH`].
     pub max_depth: usize,
-    /// Arrays in one key, nested ones included: the ids [`convert`]
-    /// remembers to find an array met twice.
+    /// Arrays in one key, nested ones included, a shared one counted each
+    /// time [`convert`] meets it: `[a, a]` is three. So a heap of arrays that
+    /// share one below at every level stops here.
     pub max_arrays: usize,
     /// Bytes of the key's encoding.
     pub max_encoded: usize,
@@ -108,11 +116,13 @@ pub enum KeyError {
     NotATime,
     /// Arrays nested deeper than the limit.
     TooDeep,
-    /// More arrays than [`Limits::max_arrays`].
+    /// More arrays than [`Limits::max_arrays`], each counted every time it is
+    /// met.
     TooManyArrays,
     /// An encoding past [`Limits::max_encoded`].
     TooLarge,
-    /// An array met a second time: it contains itself, or appears twice.
+    /// An array met again while it is still being read: it contains itself,
+    /// directly or deeper down.
     Repeated,
     /// An array index with no own property.
     Hole,

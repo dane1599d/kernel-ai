@@ -262,6 +262,15 @@ fn valid_key_paths() {
         "a\u{203F}b",
         "a\u{663}",
         "\u{915}\u{94D}\u{937}",
+        // Exactly ID_Continue: Tibetan marks (Mn) outside the common blocks.
+        // Other_ID_Start keeps a mark and a sound mark, and Other_ID_Continue
+        // two digits that are not decimal (No).
+        "a\u{F18}",
+        "a\u{F35}",
+        "\u{1885}",
+        "\u{309B}",
+        "a\u{19DA}",
+        "a\u{1369}",
     ] {
         let path = Path::parse(p).unwrap_or_else(|e| panic!("{p:?}: {e:?}"));
         assert_eq!(path.as_str(), p);
@@ -288,6 +297,12 @@ fn invalid_key_paths() {
         ("\u{663}a", BadStart),
         ("\u{301}a", BadStart),
         ("\u{200C}a", BadStart),
+        // Exactly ID_Start: vowel signs and marks Unicode calls alphabetic
+        // only continue one.
+        ("\u{93E}", BadStart),
+        ("\u{345}", BadStart),
+        ("\u{BBE}", BadStart),
+        ("\u{93E}a", BadStart),
         (" a", BadChar),
         ("a ", BadChar),
         ("a b", BadChar),
@@ -305,6 +320,12 @@ fn invalid_key_paths() {
         ("a\u{3000}b", BadChar),
         ("\u{1F600}", BadChar),
         ("a\u{FEFF}", BadChar),
+        // Exactly ID_Continue: numbers that are not decimal digits (No) are in
+        // no identifier.
+        ("a\u{F2A}", BadChar),
+        ("a\u{9F4}", BadChar),
+        ("a\u{10107}", BadChar),
+        ("a.\u{F2A}", BadChar),
     ] {
         assert_eq!(Path::parse(p), Err(want), "{p:?}");
         assert_eq!(KeyPath::parse(p), Err(want), "{p:?}");
