@@ -13,7 +13,7 @@ mod fake;
 
 use fake::*;
 use hda::jack::{self, Event, MAX_PINS, Role, Route};
-use hda::regs::{GCTL, GCTL_UNSOL};
+use hda::regs::{CORBCTL, GCTL, GCTL_CRST, GCTL_UNSOL, RING_RUN};
 use hda::verb::{EAPD, PIN_HP_ENABLE, PIN_OUT_ENABLE, Response, Verb, param};
 use hda::{Codec, Controller, Error, FunctionGroup, Regs};
 
@@ -450,6 +450,53 @@ fn a_codec_that_stops_answering_is_an_error() {
         hda.service_jacks(&mut jacks),
         Err(Error::Unsupported(_))
     ));
+}
+
+#[test]
+fn a_codec_that_misses_a_round_is_read_again_once_the_rings_restart() {
+    let regs = FakeRegs::new(laptop());
+    let (mut hda, opened) = open_on(&regs);
+    let (mut jacks, _) = hda.jacks(&opened).unwrap();
+    assert_eq!(hda.restart_rings(), Ok(()), "running: nothing to do");
+    regs.state().codec.silent = true;
+    assert!(matches!(
+        hda.service_jacks(&mut jacks),
+        Err(Error::NoResponse { nid: HP_PIN, .. })
+    ));
+    // Back (after a power transition, say): the rings run again, and the
+    // headphones plugged meanwhile are confirmed as ever.
+    regs.state().codec.silent = false;
+    plug(&regs, HP_PIN, &[true]);
+    assert_eq!(hda.restart_rings(), Ok(()));
+    assert_ne!(regs.read8(CORBCTL) & RING_RUN, 0);
+    assert_eq!(hda.service_jacks(&mut jacks), Ok(None));
+    assert!(unsolicited(&regs, 0, 2), "GCTL.UNSOL is kept");
+    assert_eq!(hda.service_jacks(&mut jacks), Ok(Some(Route::Headphones)));
+    // A stop is for good: the rings are not started again after it.
+    regs.state().codec.silent = true;
+    assert!(hda.service_jacks(&mut jacks).is_err());
+    hda.stop().unwrap();
+    regs.state().codec.silent = false;
+    assert_eq!(hda.restart_rings(), Ok(()));
+    assert_eq!(regs.read8(CORBCTL) & RING_RUN, 0);
+    assert!(matches!(
+        hda.service_jacks(&mut jacks),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn unsolicited_responses_are_turned_off_again_when_nothing_switches() {
+    let mut codec = laptop();
+    codec.nodes.remove(&HP_PIN);
+    let regs = FakeRegs::new(codec);
+    let (mut hda, opened) = open_on(&regs);
+    let (jacks, _) = hda.jacks(&opened).unwrap();
+    assert!(!jacks.switches());
+    hda.disable_unsolicited();
+    assert_eq!(regs.read32(GCTL) & GCTL_UNSOL, 0);
+    assert_ne!(regs.read32(GCTL) & GCTL_CRST, 0, "still out of reset");
+    assert!(!unsolicited(&regs, 0, 1), "the controller drops them");
 }
 
 /// A codec that holds nothing on the heap, so what allocates is the jack

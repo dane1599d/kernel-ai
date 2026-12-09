@@ -11,15 +11,20 @@
 //! switches stays running, silent, and a kernel thread services its jacks
 //! every [`JACK_ROUND_MS`]: a plug moves the sound to the headphones and
 //! quiets the speakers, an unplug moves it back, each logged once. One with
-//! none is stopped, as before. A round that fails is logged, and that
-//! controller's jacks are left as they are; the stream, if it plays, goes on.
+//! none is stopped, as before, and only a controller whose jacks are
+//! serviced passes on unsolicited responses. A round that fails is tried
+//! again, its rings started again if a command went unanswered; after
+//! [`JACK_TRIES`] in a row that controller's jacks are left as they are,
+//! logged once, and one kept for its jacks alone is stopped and let go. The
+//! stream, if it plays, goes on. Before power-off and reset, [`shutdown`]
+//! stops every controller left running.
 
 use crate::devhost::KernelHost;
 use crate::{hpet, log};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use devkit::{Host, Mmio};
 use hda::regs::{SD_STS, SD_STS_CLEAR, sd};
 use hda::verb::{Device, Kind};
@@ -46,6 +51,14 @@ type KernelController = Controller<KernelHost, Mmio>;
 /// How often the jacks are serviced: the debounce confirms a plug on the
 /// round after the one that first read it, so within half a second.
 pub const JACK_ROUND_MS: u64 = 250;
+/// Rounds of jack service in a row that may fail before a controller's jacks
+/// are given up: a codec that missed a command across a power transition
+/// answers a later round's.
+pub const JACK_TRIES: u8 = 3;
+/// How long [`shutdown`] waits for the running controllers: a round of jack
+/// service holds them for a few dozen commands, each answered within 10 ms or
+/// the round ends.
+const SHUTDOWN_WAIT_NS: u64 = 1_000_000_000;
 
 /// A controller left running: the one playing the tone, and each one whose
 /// jacks switch.
@@ -56,9 +69,13 @@ struct Running {
     tone: Option<Tone>,
     /// Its jacks, while they are serviced.
     jacks: Option<Jacks>,
+    /// Rounds of jack service failed in a row.
+    failed: u8,
 }
 
 static RUNNING: Mutex<Vec<Running>> = Mutex::new(Vec::new());
+/// Set by [`shutdown`]: the jack service ends at its next round.
+static STOPPING: AtomicBool = AtomicBool::new(false);
 /// Where the playing stream's status register is, for the interrupt handler
 /// to acknowledge a buffer completion: set once, before the stream starts,
 /// and read by the handler without a lock.
@@ -97,43 +114,96 @@ pub fn init(functions: Vec<Function>, cmdline: &str) {
 }
 
 /// The jacks of each running controller, a round every [`JACK_ROUND_MS`],
-/// until none is left to service.
+/// until none is left to service or [`shutdown`] begins.
 fn service(_: usize) {
     loop {
         crate::threads::sleep_ms(JACK_ROUND_MS);
         let mut running = RUNNING.lock();
+        if STOPPING.load(Ordering::Relaxed) {
+            return;
+        }
         for r in running.iter_mut() {
             let Some(jacks) = r.jacks.as_mut() else {
                 continue;
             };
-            match r.controller.service_jacks(jacks) {
-                Ok(Some(Route::Headphones)) => {
-                    log!(
-                        "hda: {}: headphones plugged in; the sound goes to them",
-                        r.name
-                    )
+            // After a round whose command went unanswered, the rings first.
+            let round = r
+                .controller
+                .restart_rings()
+                .and_then(|()| r.controller.service_jacks(jacks));
+            let why = match round {
+                Ok(moved) => {
+                    r.failed = 0;
+                    match moved {
+                        Some(Route::Headphones) => log!(
+                            "hda: {}: headphones plugged in; the sound goes to them",
+                            r.name
+                        ),
+                        Some(Route::Speakers) => log!(
+                            "hda: {}: headphones unplugged; the sound goes to the speakers",
+                            r.name
+                        ),
+                        None => {}
+                    }
+                    continue;
                 }
-                Ok(Some(Route::Speakers)) => {
-                    log!(
-                        "hda: {}: headphones unplugged; the sound goes to the speakers",
-                        r.name
-                    )
-                }
-                Ok(None) => {}
-                Err(why) => {
-                    log!("hda: {}: jack service stopped: {why:?}", r.name);
-                    r.jacks = None;
-                    // Kept for its jacks alone: stopped, as one with none is.
-                    if r.tone.is_none()
-                        && let Err(why) = r.controller.stop()
-                    {
+                Err(why) => why,
+            };
+            r.failed = r.failed.saturating_add(1);
+            if r.failed < JACK_TRIES {
+                continue;
+            }
+            log!(
+                "hda: {}: jack service stopped after {JACK_TRIES} failed rounds in a row: {why:?}",
+                r.name
+            );
+            r.jacks = None;
+            match r.tone {
+                // The tone plays on; nothing reads the RIRB any more.
+                Some(_) => r.controller.disable_unsolicited(),
+                // Kept for its jacks alone: stopped, as one with none is.
+                None => {
+                    if let Err(why) = r.controller.stop() {
                         log!("hda: {}: stopping: {why:?}", r.name);
                     }
                 }
             }
         }
+        // One kept for its jacks alone, stopped above, is let go.
+        running.retain(|r| r.tone.is_some() || r.jacks.is_some());
         if running.iter().all(|r| r.jacks.is_none()) {
             return;
+        }
+    }
+}
+
+/// Stops every controller left running before the machine is turned off or
+/// reset (`efi::power_off_after_calls`, `efi::reset`, `efi::reset_after_calls`,
+/// each before it turns interrupts off; not the fault path's
+/// `efi::reset_after_fault`): its stream and its rings, so no buffer read or
+/// RIRB entry (a plug between ResetSystem and the firmware's reset of the
+/// controller) reaches memory that is no longer the kernel's. The jack service
+/// ends at its next round. One line each: "hda: shutdown of <controller>:
+/// ...". A second call finds nothing left.
+pub fn shutdown() {
+    STOPPING.store(true, Ordering::Relaxed);
+    // Taken with interrupts on, so a round preempted on this CPU runs on and
+    // lets go.
+    let until = hpet::nanos() + SHUTDOWN_WAIT_NS;
+    let mut running = loop {
+        if let Some(held) = RUNNING.try_lock() {
+            break held;
+        }
+        if hpet::nanos() > until {
+            log!("hda: shutdown: the controllers are held elsewhere; not stopped");
+            return;
+        }
+        core::hint::spin_loop();
+    };
+    for mut r in running.drain(..) {
+        match r.controller.stop() {
+            Ok(()) => log!("hda: shutdown of {}: stopped, no DMA left running", r.name),
+            Err(why) => log!("hda: shutdown of {}: {why:?}", r.name),
         }
     }
 }
@@ -144,6 +214,7 @@ fn jacks(name: &str, controller: &mut KernelController, opened: &Opened) -> Opti
         Ok(found) => found,
         Err(why) => {
             log!("hda: {name}: jacks: {why:?}");
+            controller.disable_unsolicited();
             return None;
         }
     };
@@ -156,6 +227,9 @@ fn jacks(name: &str, controller: &mut KernelController, opened: &Opened) -> Opti
     );
     if !jacks.switches() {
         log!("hda: {name}: no headphone jack switches; the output stays where it is");
+        // Nothing to service: the codec's unsolicited responses are not
+        // passed on.
+        controller.disable_unsolicited();
         return None;
     }
     log!(
@@ -185,6 +259,7 @@ fn start(function: &Function, tone: bool) -> Result<Option<Running>, hda::Error>
                 controller,
                 tone: None,
                 jacks,
+                failed: 0,
             }));
         }
         // Stopped, no DMA left pointed at memory; the controller is dropped.
@@ -223,6 +298,7 @@ fn start(function: &Function, tone: bool) -> Result<Option<Running>, hda::Error>
         controller,
         tone: Some(tone),
         jacks,
+        failed: 0,
     }))
 }
 
