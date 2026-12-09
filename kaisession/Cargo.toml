@@ -1,0 +1,20 @@
+[package]
+name = "kaisession"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaisession, a tab's session history and the history API's rules (P6 plan
+# B-13): entries of a URL string, an origin key, a title and a serialized state;
+# a current index; a navigation drops the entries after it; pushState and
+# replaceState only within the current entry's origin (the caller's origin key,
+# compared as given, not built on webnet) and under a cap on the state; go, back
+# and forward clamp; the entry count and the total of the states are capped,
+# oldest first, the current entry never dropped; and a versioned, checksummed
+# byte form for restoring the session. no_std with alloc, no dependencies;
+# host-tested only, no browser code uses it yet.
+[lib]
+doctest = false
+
+[dependencies]
