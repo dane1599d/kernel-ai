@@ -170,8 +170,14 @@ fn the_edges_and_corners_pick_their_zones() {
     // is the half. The same along the top and the bottom.
     assert_eq!(z(0, HOT_CORNER - 1), Some(Zone::TopLeft));
     assert_eq!(z(0, HOT_CORNER), Some(Zone::LeftHalf));
-    assert_eq!(z(0, 799 - HOT_CORNER + 1), Some(Zone::BottomLeft));
-    assert_eq!(z(0, 799 - HOT_CORNER), Some(Zone::LeftHalf));
+    // The bottom corner is measured from the work area's bottom (752): 16 px
+    // of work area and the 48 px taskbar.
+    let work_bottom = l.work_area.bottom();
+    assert_eq!(z(0, work_bottom - HOT_CORNER), Some(Zone::BottomLeft));
+    assert_eq!(z(0, work_bottom - HOT_CORNER - 1), Some(Zone::LeftHalf));
+    assert_eq!(z(0, 799), Some(Zone::BottomLeft));
+    assert_eq!(z(1279, work_bottom - HOT_CORNER), Some(Zone::BottomRight));
+    assert_eq!(z(1279, work_bottom - HOT_CORNER - 1), Some(Zone::RightHalf));
     assert_eq!(z(HOT_CORNER - 1, 0), Some(Zone::TopLeft));
     assert_eq!(z(HOT_CORNER, 0), Some(Zone::Full));
     assert_eq!(z(1279 - HOT_CORNER + 1, 799), Some(Zone::BottomRight));

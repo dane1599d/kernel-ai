@@ -11,6 +11,13 @@
 //! rectangle, which stays left of the Kai pane when the pane is open at
 //! 1280 wide and up; every other zone is a part of the whole work area.
 //!
+//! A zone is unavailable when its rectangle `is_empty()`: a screen 1 or 2 px
+//! wide, or with a work area 1 px high, gives zero-size targets for the zones
+//! it cannot split, and a caller does not snap to one. Right-hand zones
+//! (`RightHalf`, `TopRight`, the right thirds) are cut from the whole work
+//! area, so with the Kai pane open they sit under it; only `Full` keeps
+//! clear of it.
+//!
 //! All numbers are logical px, as in the rest of the crate: a caller at a
 //! scale above 1 turns the pointer into logical px first (`scale::to_logical`)
 //! and the rectangle into physical px after (`scale::to_physical`). No
@@ -147,6 +154,8 @@ pub const fn target(layout: &Layout, zone: Zone) -> Rect {
 /// column or row converts to one past the logical screen's (2559 at 3.0 is
 /// 853 on an 853 px screen), so a caller clamps a converted pointer before
 /// [`hot_zone`], which reads a point off the screen as asking for nothing.
+/// It is for points converted from a pointer that is on the physical screen;
+/// a point that was off the screen to begin with should not be clamped in.
 pub const fn clamp_to_screen(layout: &Layout, p: Point) -> Point {
     let mx = if layout.width > 1 {
         layout.width - 1
@@ -178,7 +187,9 @@ pub const fn clamp_to_screen(layout: &Layout, p: Point) -> Point {
 
 /// The zone the pointer at `p` asks for, or none: the top edge maximizes, the
 /// left and right edges snap a half, and the screen's four corners snap a
-/// quarter (within [`HOT_CORNER`] along an edge of the corner). The bottom
+/// quarter (within [`HOT_CORNER`] along an edge of the corner; down a side
+/// edge the bottom corner is measured from the work area's bottom, so a
+/// bottom quarter is 16 px of work area and the 48 px taskbar under it). The bottom
 /// edge snaps only at its corners. A point outside the screen, and a screen
 /// with no work area, ask for nothing.
 pub const fn hot_zone(layout: &Layout, p: Point) -> Option<Zone> {
@@ -193,7 +204,7 @@ pub const fn hot_zone(layout: &Layout, p: Point) -> Option<Zone> {
     let near_left = p.x < HOT_CORNER;
     let near_right = p.x >= w - HOT_CORNER;
     let near_top = p.y < HOT_CORNER;
-    let near_bottom = p.y >= h - HOT_CORNER;
+    let near_bottom = p.y >= layout.work_area.bottom() - HOT_CORNER;
     if top {
         return Some(if near_left {
             Zone::TopLeft
@@ -277,6 +288,13 @@ pub enum Arrow {
 /// and down shrinks (full lets go, a half to its bottom quarter, a top
 /// quarter to its half, a bottom quarter or a free window minimizes). A
 /// minimized window is raised to floating by Up and stays under the others.
+///
+/// This is a simplification of Windows 11, not a copy. It differs, as far as
+/// is known, in: a top quarter's Up (stays here) and Down (to its half here),
+/// Left from a right-hand place (a top-right quarter goes to the top-left one
+/// and a right half lets go here), the thirds and two-thirds (the arrows walk
+/// their columns here, where Windows has no keys for them), and Up on a
+/// minimized window (floats here, without remembering where it was).
 pub const fn step(from: Place, key: Arrow) -> Place {
     use Arrow::*;
     use Zone::*;
