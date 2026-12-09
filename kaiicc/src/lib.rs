@@ -21,21 +21,36 @@
 //! (16 bits), a 3x3 matrix in 16.16 fixed point takes it through the profile
 //! connection space (D50 XYZ, where the colorants already are) to linear sRGB,
 //! and a 4097-entry table with linear interpolation does the sRGB encode.
-//! Per pixel there is only integer arithmetic. The floating point (the curves,
-//! the matrix, the table) is done once, when the transform is built, with a
-//! small `ln` and `exp` of its own since `core` has none. Rendering intent is
-//! relative colorimetric: the profile's white point and `chad` are read but not
-//! applied, and out-of-gamut colours are clipped. The colorants are taken as
+//! Per pixel the matrix path is integer arithmetic only; its floating point
+//! (the curves, the matrix, the table) is done once, when the transform is
+//! built, with a small `ln` and `exp` of its own since `core` has none. (The
+//! lookup-table path below does a few `f32` operations a pixel: the curve
+//! tables, the PCS decode and the 3x3, with integer CLUT lerps; none needs a
+//! library.) Rendering intent for a matrix profile is relative colorimetric:
+//! the profile's white point and `chad` are read but not applied, and
+//! out-of-gamut colours are clipped. The colorants are taken as
 //! the PCS has them (D50): a v2 profile whose colorants are not adapted to D50
 //! gets a colour cast, as it does in lcms and skcms. A malformed `wtpt` or
 //! `chad` does not stop a profile from being read; `Profile::white_point` and
 //! `Profile::chad` report it.
 //!
+//! A profile that has `A2B0`, `A2B1` or `A2B2` but not the matrix tags, or
+//! whose PCS is Lab, is read by its lookup table (`lut.rs`: `lut8`, `lut16` and
+//! `mAB`, with a trilinear CLUT) to the PCS and on to sRGB. The table is
+//! `A2B0` (perceptual) if there is one, else `A2B1`, else `A2B2`; to sRGB it is
+//! the same colorimetric step, with one correction: a version 4 `A2B0` or
+//! `A2B2` puts device black at the perceptual reference medium's black (XYZ
+//! 0.0034 or so), which is scaled back to 0 per component before the sRGB
+//! step, as lcms does, so black stays black. A profile that has the matrix
+//! tags and an XYZ PCS is still read by its matrix, though ICC 8.10 puts a table
+//! first: the matrix is the colorimetric intent exactly, needs no black
+//! correction, and has no ceiling to refuse it on. A LUT profile's faults are
+//! `Lut(..)` ([`LutFault`]), `TagShort` and `TooBig(Clut)`; CMYK stays
+//! `Unsupported(Cmyk)`. Elements of an `mAB` may share bytes.
+//!
 //! What is refused, by name:
 //! - `Unsupported(Cmyk)`, `Unsupported(Space(..))` for any other colour space,
 //!   `Unsupported(Class(..))` for a link, abstract or named-colour profile,
-//!   `Unsupported(Lut)` for a profile that has `A2B0`, `A2B1` or `A2B2` but not
-//!   the matrix tags (a profile that has both is read by its matrix),
 //!   `Unsupported(Pcs(..))` for an RGB matrix profile whose PCS is not XYZ,
 //!   `Unsupported(CurveType(..))` and `Unsupported(Para(..))` for a curve it
 //!   cannot read.
@@ -49,7 +64,12 @@
 //! that reaches past it is a `TagRange` even if the buffer holds more.
 //!
 //! Every ceiling is checked before anything is allocated, and what is
-//! allocated (the tag list) follows `Limits::max_tags`, not the file. A curve
+//! allocated (the tag list) follows `Limits::max_tags`, not the file. A LUT
+//! transform then costs its CLUT (2 bytes an entry, at most `Limits::max_clut`
+//! entries), 12 KiB of input cells and up to two sets of three curve tables
+//! (24 KiB a set) beyond that, all made after every offset, size and ceiling
+//! has been checked; until then a few small vectors of curve views are all a
+//! LUT tag makes. A curve
 //! of any length costs a fixed 256 reads. No input makes a panic, an
 //! out-of-range read or a NaN.
 
@@ -59,11 +79,13 @@
 extern crate alloc;
 
 mod curve;
+mod lut;
 mod mathf;
 mod profile;
 mod transform;
 
 pub use curve::Curve;
+pub use lut::LutFault;
 pub use profile::{Class, Header, Profile, Sig, Space, Xyz};
 pub use transform::Transform;
 
@@ -76,6 +98,8 @@ pub struct Limits {
     pub max_tags: usize,
     /// Entries in one `curv` table.
     pub max_curve: usize,
+    /// Entries (all outputs counted, so 3 a grid point) in a LUT profile's CLUT.
+    pub max_clut: usize,
 }
 
 impl Default for Limits {
@@ -84,6 +108,7 @@ impl Default for Limits {
             max_input: 16 << 20,
             max_tags: 256,
             max_curve: 65536,
+            max_clut: 4 << 20,
         }
     }
 }
@@ -94,6 +119,8 @@ pub enum Ceiling {
     Input,
     Tags,
     Curve,
+    /// A LUT profile's CLUT.
+    Clut,
 }
 
 /// What is valid but not read.
@@ -105,8 +132,6 @@ pub enum Unsupported {
     Space(Space),
     /// A link, abstract or named-colour profile.
     Class(Class),
-    /// A lookup-table profile (`A2B0` and the like) without matrix tags.
-    Lut,
     /// A matrix profile whose PCS is not XYZ.
     Pcs(Space),
     /// A tone curve of some other type.
@@ -154,6 +179,8 @@ pub enum Error {
     /// A `para` curve that divides by zero.
     Divide(Sig),
     Matrix(MatrixFault),
+    /// A lookup-table (`A2B0`, `A2B1`, `A2B2`) profile that breaks its type.
+    Lut(LutFault),
     Unsupported(Unsupported),
     /// A buffer that is not a whole number of RGBA pixels.
     Buffer,
