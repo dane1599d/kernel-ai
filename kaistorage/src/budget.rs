@@ -79,22 +79,27 @@ impl<S: Ord + Clone> Budget<S> {
             return;
         }
         let (b, a) = (before.unwrap_or(0), after.unwrap_or(0));
-        self.units = self.units - b + a;
+        // `before` was added when it was applied, so these never go below 0
+        // while StorageKey's contract holds; saturate rather than wrap if it
+        // doesn't.
+        debug_assert!(self.units >= b, "a partition's units were never added");
+        self.units = self.units.saturating_sub(b).saturating_add(a);
         if !self.sites.contains_key(key.site()) {
             self.sites.insert(key.site().clone(), SiteUse::default());
         }
         let Some(site) = self.sites.get_mut(key.site()) else {
             return;
         };
-        site.units = site.units - b + a;
+        debug_assert!(site.units >= b, "a key's site() changed");
+        site.units = site.units.saturating_sub(b).saturating_add(a);
         match (before, after) {
             (None, Some(_)) => {
                 site.partitions += 1;
                 self.partitions += 1;
             }
             (Some(_), None) => {
-                site.partitions -= 1;
-                self.partitions -= 1;
+                site.partitions = site.partitions.saturating_sub(1);
+                self.partitions = self.partitions.saturating_sub(1);
             }
             _ => {}
         }

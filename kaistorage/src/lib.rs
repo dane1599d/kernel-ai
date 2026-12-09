@@ -7,7 +7,20 @@
 //! top-level site and the origin), and for sessionStorage it also names the
 //! browsing session. The key gives its site through [`StorageKey`], and each
 //! site has its own budget of partitions and code units, so one site can't
-//! use up, or measure, what other sites can store.
+//! use up what other sites can store, or measure it through those budgets.
+//!
+//! Three bounds are shared by every site, as memory bounds:
+//! [`Limits::max_partitions`], [`Limits::area_quota`] and
+//! [`Limits::max_queued_units`]. A site that reaches one of them learns, from
+//! its refused write or its missed events, that the others hold much, so
+//! the defaults sit far above any one site's budget. [`Area::used_total`] and
+//! [`Area::queued_units`] are for the browser, never for pages.
+//!
+//! A third-party frame's storage counts against the top-level site that
+//! embeds it (its key's site), as the partitioning keys it there. So frames on
+//! a page share that page's site budget, and an embedded frame can use up
+//! what the page itself can store, as it can in browsers that partition the
+//! same way.
 //!
 //! An opaque origin (a sandboxed frame, a `data:` document) has no storage:
 //! the HTML standard throws a `SecurityError` there, and the caller must never
@@ -52,9 +65,15 @@ pub use area::{Area, Drained, Event};
 pub use blob::BlobError;
 
 mod budget;
+mod queue;
 
 /// A partition key, and the site it belongs to: each site's partitions and
 /// code units are counted against its own budget.
+///
+/// `site()` must depend only on what `Ord` compares, so two keys that compare
+/// equal always give equal sites, and the caller gives sites in one canonical
+/// form (lowercased, IDNA-mapped, without a trailing dot). Two spellings of
+/// one site would get a budget each.
 pub trait StorageKey: Ord + Clone {
     type Site: Ord + Clone;
     /// The site whose budget this partition uses. For a key of top-level
@@ -99,9 +118,16 @@ pub struct Limits {
     /// The documents attached at once.
     pub max_documents: usize,
     /// The events queued for one document. Past it, or past twice the quota
-    /// in code units the queued events keep alive, the oldest is dropped and
-    /// counted in [`Drained::missed`].
+    /// and 8 Ki in units the queued events keep alive (code units of keys and
+    /// values, and bytes of URLs), the oldest is dropped and counted in
+    /// [`Drained::missed`].
     pub max_queued: usize,
+    /// The units every document's queued events keep alive together. Past
+    /// it the oldest event of any document is dropped, so documents that
+    /// never drain can't hold values the partitions dropped long ago. An
+    /// event larger than this, or than a document's own cap, is counted
+    /// missed and never queued: only a URL past 8 KiB can make one so.
+    pub max_queued_units: usize,
 }
 
 impl Default for Limits {
@@ -115,6 +141,7 @@ impl Default for Limits {
             area_quota: 256 << 20,
             max_documents: 1 << 12,
             max_queued: 1 << 10,
+            max_queued_units: 64 << 20,
         }
     }
 }

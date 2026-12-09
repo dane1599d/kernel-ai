@@ -2,6 +2,7 @@
 //! to them, and the events queued for those documents.
 
 use crate::budget::Budget;
+use crate::queue::Queues;
 use crate::{Doc, Error, Limits, StorageKey};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
@@ -65,12 +66,13 @@ pub struct Event {
 }
 
 impl Event {
-    /// The code units the event keeps alive.
-    fn units(&self) -> usize {
+    /// What the event keeps alive: the code units of its key and values,
+    /// and the bytes of its URL, each counted as a unit.
+    pub(crate) fn units(&self) -> usize {
         [&self.key, &self.old, &self.new]
             .iter()
             .map(|u| u.as_ref().map_or(0, |u| u.len()))
-            .sum()
+            .fold(self.url.len(), usize::saturating_add)
     }
 }
 
@@ -83,13 +85,6 @@ pub struct Drained {
     pub missed: u64,
 }
 
-struct Attached<K> {
-    partition: K,
-    queued: Drained,
-    /// The code units the queued events keep alive, held to twice the quota.
-    units: usize,
-}
-
 /// One kind of storage (localStorage or sessionStorage): its partitions, keyed
 /// by the caller's `K`, and the documents that use them.
 pub struct Area<K: StorageKey> {
@@ -97,7 +92,9 @@ pub struct Area<K: StorageKey> {
     pub(crate) parts: BTreeMap<K, Partition>,
     /// What each site and the whole area hold.
     pub(crate) budget: Budget<K::Site>,
-    docs: BTreeMap<Doc, Attached<K>>,
+    /// Each attached document's partition.
+    docs: BTreeMap<Doc, K>,
+    queues: Queues,
     /// The documents attached to each partition, so an event costs one step
     /// per document that gets it, not one per document attached anywhere.
     watchers: BTreeMap<K, Vec<Doc>>,
@@ -114,6 +111,7 @@ impl<K: StorageKey> Area<K> {
             parts: BTreeMap::new(),
             budget: Budget::default(),
             docs: BTreeMap::new(),
+            queues: Queues::default(),
             watchers: BTreeMap::new(),
         }
     }
@@ -127,7 +125,7 @@ impl<K: StorageKey> Area<K> {
     /// own partition changes nothing.
     pub fn attach(&mut self, doc: Doc, partition: K) -> Result<(), Error> {
         match self.docs.get(&doc) {
-            Some(a) if a.partition == partition => return Ok(()),
+            Some(p) if *p == partition => return Ok(()),
             None if self.docs.len() >= self.limits.max_documents => {
                 return Err(Error::TooManyDocuments);
             }
@@ -138,15 +136,8 @@ impl<K: StorageKey> Area<K> {
             .entry(partition.clone())
             .or_default()
             .push(doc);
-        let queued = Drained::default();
-        self.docs.insert(
-            doc,
-            Attached {
-                partition,
-                queued,
-                units: 0,
-            },
-        );
+        self.docs.insert(doc, partition);
+        self.queues.open(doc);
         Ok(())
     }
 
@@ -155,20 +146,18 @@ impl<K: StorageKey> Area<K> {
         let Some(gone) = self.docs.remove(&doc) else {
             return false;
         };
-        if let Some(list) = self.watchers.get_mut(&gone.partition) {
+        self.queues.close(doc);
+        if let Some(list) = self.watchers.get_mut(&gone) {
             list.retain(|d| *d != doc);
             if list.is_empty() {
-                self.watchers.remove(&gone.partition);
+                self.watchers.remove(&gone);
             }
         }
         true
     }
 
     fn partition_of(&self, doc: Doc) -> Result<&K, Error> {
-        self.docs
-            .get(&doc)
-            .map(|a| &a.partition)
-            .ok_or(Error::NoDocument)
+        self.docs.get(&doc).ok_or(Error::NoDocument)
     }
 
     fn part(&self, doc: Doc) -> Result<Option<&Partition>, Error> {
@@ -307,36 +296,24 @@ impl<K: StorageKey> Area<K> {
         let Some(list) = self.watchers.get(partition) else {
             return;
         };
-        let cap = self.limits.max_queued;
-        // An event holds at most a key and a value that fit the quota, and the
-        // old value, which did too: twice the quota always takes the newest.
-        let cap_units = self.limits.quota.saturating_mul(2);
-        let units = event.units();
+        let seq = self.queues.begin();
         for doc in list.iter().filter(|d| **d != writer) {
-            let Some(attached) = self.docs.get_mut(doc) else {
-                continue;
-            };
-            if cap == 0 {
-                attached.queued.missed = attached.queued.missed.saturating_add(1);
-                continue;
-            }
-            while attached.queued.events.len() >= cap || attached.units + units > cap_units {
-                let Some(oldest) = attached.queued.events.pop_front() else {
-                    break;
-                };
-                attached.units -= oldest.units();
-                attached.queued.missed = attached.queued.missed.saturating_add(1);
-            }
-            attached.units += units;
-            attached.queued.events.push_back(event.clone());
+            self.queues.push(*doc, seq, &event, &self.limits);
         }
     }
 
     /// The events queued for `doc`, which are then forgotten.
     pub fn drain(&mut self, doc: Doc) -> Result<Drained, Error> {
-        let attached = self.docs.get_mut(&doc).ok_or(Error::NoDocument)?;
-        attached.units = 0;
-        Ok(core::mem::take(&mut attached.queued))
+        if !self.docs.contains_key(&doc) {
+            return Err(Error::NoDocument);
+        }
+        Ok(self.queues.take(doc).unwrap_or_default())
+    }
+
+    /// What every queued event keeps alive, of [`Limits::max_queued_units`].
+    /// For the browser, not for pages.
+    pub fn queued_units(&self) -> usize {
+        self.queues.total()
     }
 
     /// Clear-Site-Data, or the user's "clear cookies and site data": drops
@@ -362,10 +339,9 @@ impl<K: StorageKey> Area<K> {
             }
             keep
         });
-        for attached in self.docs.values_mut() {
-            if matches(&attached.partition) {
-                attached.queued = Drained::default();
-                attached.units = 0;
+        for (doc, partition) in &self.docs {
+            if matches(partition) {
+                self.queues.take(*doc);
             }
         }
         before - self.parts.len()
@@ -379,7 +355,7 @@ impl<K: StorageKey> Area<K> {
         let gone: Vec<Doc> = self
             .docs
             .iter()
-            .filter(|(_, a)| matches(&a.partition))
+            .filter(|(_, p)| matches(p))
             .map(|(d, _)| *d)
             .collect();
         for doc in gone {

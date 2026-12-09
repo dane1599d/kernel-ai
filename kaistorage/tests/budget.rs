@@ -7,7 +7,11 @@ mod common;
 mod hostile;
 
 use common::*;
-use kaistorage::{Area, Doc, Error, Limits};
+use kaistorage::{Area, Doc, Error, Event, Limits};
+use std::sync::Arc;
+
+/// What a document's queue takes beyond twice the quota, for URLs.
+const ALLOWANCE: usize = 8 << 10;
 
 type Site = (&'static str, &'static str);
 
@@ -97,6 +101,12 @@ fn the_area_quota_bounds_every_site_together() {
     assert_eq!(a.used_total(), 21);
 }
 
+/// What an event keeps alive, as the crate counts it.
+fn units(e: &Event) -> usize {
+    let len = |u: &Option<Arc<[u16]>>| u.as_ref().map_or(0, |u| u.len());
+    len(&e.key) + len(&e.old) + len(&e.new) + e.url.len()
+}
+
 #[test]
 fn every_change_keeps_the_sums_true() {
     let limits = Limits {
@@ -106,30 +116,34 @@ fn every_change_keeps_the_sums_true() {
         site_quota: 30,
         max_partitions: 4,
         area_quota: 50,
+        max_queued: 5,
+        max_queued_units: 120,
         ..Limits::default()
     };
     let mut a = sites(limits);
     let mut rng = hostile::XorShift::new(0x5173);
-    for _ in 0..50_000 {
+    for step in 0..50_000 {
+        // Each write's own URL, so a drained copy shows which write it is.
+        let tag: Arc<str> = format!("u{step}").into();
+        // Eight documents, five attached to start with.
+        let doc = Doc(rng.below(8) as u64);
         let i = rng.below(ALL.len());
-        let doc = Doc(i as u64);
         let key = [rng.below(4) as u16];
         let value = vec![7u16; rng.below(12)];
-        match rng.below(12) {
-            0 => {
-                let _ = a.clear(doc, &url());
-            }
+        match rng.below(16) {
+            0 => drop(a.clear(doc, &tag)),
             1 => drop(a.copy(&ALL[i], ALL[rng.below(ALL.len())])),
-            2 => {
-                let site = ALL[rng.below(ALL.len())].0;
-                a.clear_site_data(|k| k.0 == site);
-            }
+            2 => drop(a.clear_site_data(|k| k.0 == ALL[i].0)),
             3 => {
                 let blob = a.export(&ALL[rng.below(ALL.len())]);
                 let _ = a.restore(ALL[i], &blob);
             }
-            4 | 5 => drop(a.remove(doc, &url(), &key)),
-            _ => drop(a.set(doc, &url(), &key, &value)),
+            4 => drop(a.attach(doc, ALL[i])),
+            5 => drop(a.detach(doc)),
+            6 => drop(a.drain(doc)),
+            7 => drop(a.end_session(|k| *k == ALL[i])),
+            8 | 9 => drop(a.remove(doc, &tag, &key)),
+            _ => drop(a.set(doc, &tag, &key, &value)),
         }
         let sum: usize = ALL.iter().map(|k| a.used(k)).sum();
         assert_eq!(a.used_total(), sum);
@@ -142,13 +156,93 @@ fn every_change_keeps_the_sums_true() {
             assert!(of.len() <= limits.max_site_partitions);
             assert!(of.iter().map(|k| a.used(k)).sum::<usize>() <= limits.site_quota);
         }
+        assert!(a.queued_units() <= limits.max_queued_units);
+        // Now and then, every queue against the area's total.
+        if step % 97 == 0 {
+            let before = a.queued_units();
+            // Each write counts once, however many queues hold a copy.
+            let mut writes = std::collections::BTreeMap::new();
+            for d in 0..8 {
+                if let Ok(q) = a.drain(Doc(d)) {
+                    let own: usize = q.events.iter().map(units).sum();
+                    assert!(q.events.len() <= limits.max_queued);
+                    assert!(own <= 2 * limits.quota + ALLOWANCE);
+                    for e in &q.events {
+                        writes.insert(Arc::as_ptr(&e.url) as *const u8 as usize, units(e));
+                    }
+                }
+            }
+            assert_eq!(writes.values().sum::<usize>(), before);
+            assert_eq!(a.queued_units(), 0);
+        }
     }
     // Emptied, every budget is whole again.
     a.clear_site_data(|_| true);
     assert_eq!(a.used_total(), 0);
+    for (d, k) in ALL.iter().enumerate() {
+        a.attach(Doc(d as u64), *k).unwrap();
+    }
     a.set(Doc(0), &url(), &[0; 20], &[]).unwrap();
     a.set(Doc(1), &url(), &[0; 10], &[]).unwrap();
     a.set(Doc(3), &url(), &[0; 20], &[]).unwrap();
+}
+
+#[test]
+fn urls_count_toward_the_queue() {
+    let quota = 1_000;
+    let mut a = area_with(Limits {
+        quota,
+        ..Limits::default()
+    });
+    // Each write is small, but tagged with its own 6,000-byte URL, as after a
+    // pushState of a long URL: one such event fits twice the quota and 8 Ki.
+    for i in 0..100u16 {
+        let tag: Arc<str> = format!("https://example.com/{i:04}{}", "p".repeat(5_976)).into();
+        a.set(D1, &tag, &[1], &[i]).unwrap();
+    }
+    let d = a.drain(D2).unwrap();
+    assert_eq!((d.events.len(), d.missed), (1, 99));
+    assert!(d.events[0].url.starts_with("https://example.com/0099"));
+    // An event over the cap on its own is missed, and what was queued stays.
+    a.set(D1, &url(), &[1], &[1]).unwrap();
+    let huge: Arc<str> = "h".repeat(2 * quota + ALLOWANCE).into();
+    a.set(D1, &huge, &[1], &[2]).unwrap();
+    let d = a.drain(D2).unwrap();
+    assert_eq!((d.events.len(), d.missed), (1, 1));
+    assert_eq!(d.events[0].url, url());
+}
+
+#[test]
+fn queued_events_of_every_document_share_one_cap() {
+    let limits = Limits {
+        quota: 100,
+        max_queued_units: 300,
+        ..Limits::default()
+    };
+    let mut a: Area<(u32, u32)> = Area::new(limits);
+    let tag: Arc<str> = "u".into();
+    // A writer and a watcher on each of four partitions of four sites. A set
+    // holds 1 + 99 + 1 units and a clear 1, so about two of each pair fit
+    // the shared 300.
+    for p in 0..4u32 {
+        let (writer, watcher) = (Doc(2 * u64::from(p)), Doc(2 * u64::from(p) + 1));
+        a.attach(writer, (p, 0)).unwrap();
+        a.attach(watcher, (p, 0)).unwrap();
+        a.set(writer, &tag, &[1], &[p as u16; 99]).unwrap();
+        // The clear gives the site budget back; the events stay queued until
+        // the shared cap takes them.
+        a.clear(writer, &tag).unwrap();
+        assert!(a.queued_units() <= 300);
+    }
+    let got: Vec<_> = (0..4u64)
+        .map(|p| {
+            let d = a.drain(Doc(2 * p + 1)).unwrap();
+            (d.events.len(), d.missed)
+        })
+        .collect();
+    // The oldest go first, whichever document holds them.
+    assert_eq!(got, [(0, 2), (1, 1), (2, 0), (2, 0)]);
+    assert_eq!(a.queued_units(), 0);
 }
 
 #[test]
@@ -162,44 +256,72 @@ fn a_document_that_never_drains_keeps_at_most_twice_the_quota() {
         a.set(D1, &url(), &u("k"), &vec![i; quota - 1]).unwrap();
     }
     let drained = a.drain(D2).unwrap();
-    let held: usize = drained
-        .events
-        .iter()
-        .map(|e| {
-            [&e.key, &e.old, &e.new]
-                .iter()
-                .map(|u| u.as_ref().map_or(0, |u| u.len()))
-                .sum::<usize>()
-        })
-        .sum();
-    assert!(held <= 2 * quota, "{held} units");
-    // Each event holds the key, the old value and the new: one fits.
-    assert_eq!(drained.events.len(), 1);
-    assert_eq!(drained.missed, 999);
-    assert_eq!(
-        drained.events[0].new.as_ref().unwrap()[0],
-        999,
-        "the newest is kept"
-    );
+    let held: usize = drained.events.iter().map(units).sum();
+    assert!(held <= 2 * quota + ALLOWANCE, "{held} units");
+    // Each event holds the key, the old value, the new one and the URL, 2,023
+    // units: five fit.
+    assert_eq!(drained.events.len(), 5);
+    assert_eq!(drained.missed, 995);
+    let newest = drained.events.back().unwrap();
+    assert_eq!(newest.new.as_ref().unwrap()[0], 999, "the newest is kept");
+}
+
+#[test]
+fn a_write_heard_by_many_documents_counts_once_toward_the_shared_cap() {
+    let limits = Limits {
+        quota: 6_000,
+        max_queued_units: 2_500,
+        ..Limits::default()
+    };
+    let mut a = area_with(limits);
+    for d in 10..1_010 {
+        a.attach(Doc(d), A).unwrap();
+    }
+    let tag: Arc<str> = "u".into();
+    // Each write's event holds 1 + 999 + 1 units.
+    a.set(D1, &tag, &[1], &[7; 999]).unwrap();
+    a.set(D1, &tag, &[2], &[8; 999]).unwrap();
+    // 1,001 copies of two writes, shared: 2,002 units, not two million.
+    assert_eq!(a.queued_units(), 2 * 1_001);
+    assert_eq!(a.drain(Doc(500)).unwrap().events.len(), 2);
+    // Draining one copy releases nothing; the last copy releases the write.
+    assert_eq!(a.queued_units(), 2 * 1_001);
+    for d in (10..1_010).filter(|d| *d != 500).chain([2]) {
+        a.drain(Doc(d)).unwrap();
+    }
+    assert_eq!(a.queued_units(), 0);
+    // A third write past the shared 2,500 drops the oldest from every queue.
+    for k in 3..6 {
+        a.set(D1, &tag, &[k], &[9; 999]).unwrap();
+    }
+    assert_eq!(a.queued_units(), 2 * 1_001);
+    for d in [Doc(10), Doc(777), D2] {
+        let q = a.drain(d).unwrap();
+        assert_eq!((q.events.len(), q.missed), (2, 1));
+        assert_eq!(q.events[0].key.as_deref(), Some(&[4][..]));
+    }
 }
 
 #[test]
 fn small_events_fill_the_queue_up_to_the_units_cap() {
-    let mut a = area_with(Limits {
+    let limits = Limits {
         quota: 100,
-        max_queued: 1_000,
+        max_queued: 10_000,
         ..Limits::default()
-    });
-    for i in 0..300u16 {
-        a.set(D1, &url(), &[1], &[i]).unwrap();
+    };
+    let mut a = area_with(limits);
+    let tag: Arc<str> = "u".into();
+    for i in 0..6_000u16 {
+        a.set(D1, &tag, &[1], &[i]).unwrap();
     }
-    // Each event after the first holds 3 units, so the queue stops within
-    // one event of 200, far below the count cap.
+    // Each event after the first holds 4 units, so the queue stops within one
+    // event of its cap, far below the count cap.
     let d = a.drain(D2).unwrap();
-    let held: usize = d.events.len() * 3;
-    assert!((198..=200).contains(&held), "{held}");
-    assert_eq!(d.events.len() as u64 + d.missed, 300);
-    assert_eq!(d.events.back().unwrap().new.as_deref(), Some(&[299][..]));
+    let held: usize = d.events.iter().map(units).sum();
+    let cap = 2 * 100 + ALLOWANCE;
+    assert!((cap - 3..=cap).contains(&held), "{held}");
+    assert_eq!(d.events.len() as u64 + d.missed, 6_000);
+    assert_eq!(d.events.back().unwrap().new.as_deref(), Some(&[5_999][..]));
 }
 
 #[test]

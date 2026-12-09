@@ -48,8 +48,12 @@ fn a_write_costs_its_units_once_however_many_documents_hear_it() {
     let value = vec![b'v' as u16; MIB / 2];
     let ((), peak) = hostile::peak_alloc(|| a.set(D1, &url(), &u("k"), &value).unwrap());
     // The value once (1 MiB), the key, a map node, and for each of the 1,001
-    // other documents a first queue of four events of four slice pointers.
-    assert!(peak < MIB + 1_001 * 4 * 64 + 4096, "{peak} bytes");
+    // other documents a first queue of four events of four slice pointers,
+    // four order numbers, and its place in the index of queue fronts.
+    assert!(
+        peak < MIB + 1_001 * (4 * (64 + 8) + 64) + 4096,
+        "{peak} bytes"
+    );
     assert_eq!(a.drain(Doc(500)).unwrap().events.len(), 1);
 }
 
@@ -169,4 +173,52 @@ fn a_document_that_never_drains_pins_no_more_than_twice_the_quota() {
     // the two hundred a count cap alone would keep.
     assert!(peak < 4 * 2 * quota + (64 << 10), "{peak} bytes");
     assert_eq!(a.drain(D2).unwrap().missed, 199);
+}
+
+#[test]
+fn long_distinct_urls_are_held_to_the_queue_cap() {
+    let mut a = area();
+    let ((), peak) = hostile::peak_alloc(|| {
+        for i in 0..64 {
+            // 2 MiB URLs, each its own, as after pushStates.
+            let tag: std::sync::Arc<str> =
+                format!("https://example.com/{i}{}", "p".repeat(2 * MIB)).into();
+            a.set(D1, &tag, &u("k"), &[i]).unwrap();
+        }
+    });
+    // A queue takes 10 Mi units and 8 Ki: five of them, not sixty-four. The
+    // test's own String and its copy into the Arc are two more.
+    assert!(peak < 7 * 2 * MIB + (64 << 10), "{peak} bytes");
+    assert_eq!(a.drain(D2).unwrap().events.len(), 5);
+}
+
+#[test]
+fn writing_clearing_and_moving_on_pins_no_more_than_the_shared_cap() {
+    // A writer and a watcher on 256 partitions of 256 sites: the writer
+    // replaces a near-quota value, clears, and moves on, so each partition's
+    // budget comes back while its watcher keeps the events.
+    let quota = 1 << 16;
+    let limits = Limits {
+        quota,
+        max_queued_units: 1 << 20,
+        ..Limits::default()
+    };
+    let mut a: Area<(u32, u32)> = Area::new(limits);
+    let tag: std::sync::Arc<str> = "u".into();
+    let ((), peak) = hostile::peak_alloc(|| {
+        for p in 0..256u32 {
+            let (writer, watcher) = (Doc(2 * u64::from(p)), Doc(2 * u64::from(p) + 1));
+            a.attach(writer, (p, 0)).unwrap();
+            a.attach(watcher, (p, 0)).unwrap();
+            a.set(writer, &tag, &[0], &vec![1; quota - 1]).unwrap();
+            a.set(writer, &tag, &[0], &vec![2; quota - 1]).unwrap();
+            a.clear(writer, &tag).unwrap();
+            a.detach(writer);
+        }
+    });
+    assert_eq!(a.used_total(), 0);
+    assert!(a.queued_units() <= 1 << 20);
+    // The shared 1 Mi units (2 MiB) and the documents' bookkeeping, not 256
+    // pairs of 128 KiB values (64 MiB).
+    assert!(peak < 3 * MIB, "{peak} bytes");
 }
