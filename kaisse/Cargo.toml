@@ -1,0 +1,13 @@
+[package]
+name = "kaisse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# P6 groundwork (plan 4.1 B-16, B-13), host-only: the text/event-stream
+# parser of the WHATWG HTML Standard (server-sent events) and its reconnect
+# rules. `no_std` with `alloc`, sans-IO, no dependencies; the server is the
+# adversary.
+[lib]
+doctest = false

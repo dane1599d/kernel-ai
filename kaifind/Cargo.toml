@@ -1,0 +1,21 @@
+[package]
+name = "kaifind"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaifind, find in page and find in a PDF, one engine (P6 plan B-6 and M-3):
+# text across a list of runs (a page's text nodes, a PDF page's text runs, as the
+# caller's strings), case-insensitive through the lower-case mapping of core's
+# `char::to_lowercase` (one character to one, no data files), a match free to
+# span runs, whole-word as an option, results as (run, offset) ranges in UTF-8
+# and in UTF-16 (the DOM's), next and previous with wrap and a "3 of 12" count
+# capped at 1000, and the query refined as it grows without reading the page
+# again. One pass of Knuth-Morris-Pratt, so the time is linear in the text and
+# the memory follows the query and the matches. no_std with alloc, no
+# dependencies; host-tested only, no browser or PDF code uses it yet.
+[lib]
+doctest = false
+
+[dependencies]

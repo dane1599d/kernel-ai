@@ -326,3 +326,45 @@ fn a_block_after_the_exif_prefix_in_png_and_webp_and_bare_with_it() {
         assert_eq!(x.orientation, Some(Orientation::Rotate270));
     }
 }
+
+#[test]
+fn text_that_hides_or_reorders_is_dropped() {
+    // The right-to-left override, the isolates, a zero-width space, the
+    // byte-order mark, a line separator and a C1 control are cut out of a
+    // make and a model, so a photo cannot reorder or hide the panel's text.
+    let hostile =
+        "Ca\u{202E}no\u{200B}n\u{2066}\u{2067}\u{2068}\u{2069} \u{FEFF}EOS\u{2028}\u{0085} R5";
+    let p = Parts {
+        ifd0: vec![
+            e(0x010f, ascii(hostile)),
+            e(0x0110, ascii("\u{200B}\u{202E} ")),
+        ],
+        ..Parts::default()
+    };
+    let x = read(&tiff(true, &p), &limits()).unwrap().unwrap();
+    assert_eq!(x.make.as_deref(), Some("Canon EOS R5"));
+    assert_eq!(x.model, None, "nothing left is none");
+    // What stays: accents, other scripts, and ordinary spaces.
+    let p = Parts {
+        ifd0: vec![
+            e(0x010f, ascii("日本 カメラ")),
+            e(0x0110, ascii("Ünï\u{00AD}Cám")),
+        ],
+        ..Parts::default()
+    };
+    let x = read(&tiff(false, &p), &limits()).unwrap().unwrap();
+    assert_eq!(x.make.as_deref(), Some("日本 カメラ"));
+    assert_eq!(
+        x.model.as_deref(),
+        Some("ÜnïCám"),
+        "a soft hyphen draws nothing"
+    );
+    // Still refused whole: an ASCII control byte.
+    let p = Parts {
+        ifd0: vec![e(0x010f, ascii("Ca\u{1}non"))],
+        ..Parts::default()
+    };
+    let x = read(&tiff(true, &p), &limits()).unwrap().unwrap();
+    assert_eq!(x.make, None);
+    assert_eq!(x.skipped, 1);
+}

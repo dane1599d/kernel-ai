@@ -1,5 +1,7 @@
-//! The fake controller's USB devices: keyboards, mice, USB 2 hubs, with the
-//! ports and requests a hub has (USB 2.0 11.24), and mass storage sticks.
+//! The fake controller's USB devices: keyboards, mice, USB 2 and SuperSpeed
+//! hubs, with the ports and requests a hub has (USB 2.0 11.24, USB 3.2
+//! 10.16), and mass storage sticks. A SuperSpeed hub stalls port requests
+//! until SET_HUB_DEPTH, and its ports have link states and warm resets.
 
 use super::stick::{BULK_IN, BULK_OUT, Stick};
 use crate::regs::speed;
@@ -35,6 +37,19 @@ pub struct Device {
     /// Its configuration repeats its HID interface twice more, at the same
     /// interrupt IN (0x81) and at 0x80, as a broken device's might.
     pub doubled: bool,
+    /// On a SuperSpeed hub's port: the link state it is stuck in (Polling,
+    /// Compliance), which hot resets do not leave.
+    pub link: Option<u8>,
+    /// Warm resets after which a stuck link comes up; 0 for never.
+    pub warm_cures: u8,
+    /// Change bits on its hub's port that clearing leaves set.
+    pub sticky: u16,
+    /// For a hub: the hub descriptor it sends instead of its own.
+    pub hub_descriptor: Option<Vec<u8>>,
+    /// Warm resets of its port so far.
+    pub(super) warm_resets: u8,
+    /// For a SuperSpeed hub: the depth SET_HUB_DEPTH gave it.
+    depth: Option<u16>,
     /// On its hub's port; false once unplugged from it, when the port keeps
     /// its connect change for the hub to report.
     present: bool,
@@ -55,6 +70,12 @@ impl Device {
             stick_packet: None,
             refuses_configuration: false,
             doubled: false,
+            link: None,
+            warm_cures: 0,
+            sticky: 0,
+            hub_descriptor: None,
+            warm_resets: 0,
+            depth: None,
             present: true,
             powered: false,
             enabled: false,
@@ -107,6 +128,24 @@ impl Device {
         let mut hub = Self::new(Kind::Hub(ports), speed::SUPER);
         hub.super_speed = true;
         hub
+    }
+
+    /// For a SuperSpeed hub: its depth, once SET_HUB_DEPTH set it.
+    pub fn depth(&self) -> Option<u16> {
+        self.depth
+    }
+
+    /// Warm resets this hub's port `number` had.
+    pub fn warm_resets_on(&self, number: usize) -> u8 {
+        let Kind::Hub(ports) = &self.kind else {
+            return 0;
+        };
+        let device = number.checked_sub(1).and_then(|at| ports.get(at));
+        device.and_then(Option::as_ref).map_or(0, |d| d.warm_resets)
+    }
+
+    fn super_hub_ports(&self) -> bool {
+        self.super_speed && matches!(self.kind, Kind::Hub(_))
     }
 
     fn descriptor(&self) -> [u8; 18] {
@@ -189,6 +228,14 @@ impl Device {
         let length = usize::from(u16::from_le_bytes([setup[6], setup[7]]));
         let value = u16::from_le_bytes([setup[2], setup[3]]);
         let index = usize::from(u16::from_le_bytes([setup[4], setup[5]]));
+        let port_request = matches!((setup[0], setup[1]), (0xA3, 0) | (0x23, 3) | (0x23, 1));
+        if self.super_hub_ports() && port_request {
+            // USB 3.2 10.16.2.9: the depth comes first; a stall till then.
+            self.depth?;
+            let mut answer = self.ss_port_request(setup[0], setup[1], value, index)?;
+            answer.truncate(length);
+            return Some(answer);
+        }
         let mut answer = match (setup[0], setup[1]) {
             (0x80, 6) => match (value >> 8) as u8 {
                 1 => self.descriptor().to_vec(),
@@ -221,6 +268,18 @@ impl Device {
             (0x20, 1) if matches!(self.kind, Kind::Hub(_)) && value < 2 => {
                 self.hub_change &= !(1 << value);
                 Vec::new()
+            }
+            (0x20, 12) if self.super_hub_ports() => {
+                self.depth = Some(value);
+                Vec::new()
+            }
+            (0xA0, 6) if self.hub_descriptor.is_some() => self.hub_descriptor.clone()?,
+            (0xA0, 6) if self.super_hub_ports() => {
+                let Kind::Hub(ports) = &self.kind else {
+                    return None;
+                };
+                // USB 3.2 table 10-3: 12 bytes, 100 ms to power good.
+                vec![12, 0x2A, ports.len() as u8, 0x09, 0, 50, 0, 0, 0, 0, 0, 0]
             }
             (0xA0, 6) => {
                 let Kind::Hub(ports) = &self.kind else {
@@ -276,7 +335,7 @@ impl Device {
                 if let Some(Some(device)) = self.port(index) {
                     // C_PORT_CONNECTION (16) up to C_PORT_RESET (20).
                     if (16..=20).contains(&value) {
-                        device.change &= !(1 << (value - 16));
+                        device.change &= !(1 << (value - 16)) | device.sticky;
                     }
                 } else if self.port(index).is_none() {
                     return None;
@@ -287,6 +346,83 @@ impl Device {
         };
         answer.truncate(length);
         Some(answer)
+    }
+
+    /// A port request to a SuperSpeed hub (USB 3.2 10.16.2): its status with a
+    /// link state, its features with a warm reset; None is a stall.
+    fn ss_port_request(
+        &mut self,
+        kind: u8,
+        request: u8,
+        value: u16,
+        index: usize,
+    ) -> Option<Vec<u8>> {
+        const POWER: u16 = 1 << 9;
+        let port = self.port(index)?;
+        match (kind, request) {
+            (0xA3, 0) => {
+                let Some(device) = port.as_ref().filter(|d| d.powered) else {
+                    return Some(vec![0, 0, 0, 0]);
+                };
+                let (status, change) = if device.present {
+                    let link = device.link.unwrap_or(0);
+                    let on = 1 | u16::from(device.enabled) << 1 | u16::from(link) << 5;
+                    (POWER | on, device.change)
+                } else {
+                    // Powered, Rx.Detect, nothing connected.
+                    (POWER | 5 << 5, device.change)
+                };
+                let [s0, s1] = status.to_le_bytes();
+                let [c0, c1] = change.to_le_bytes();
+                Some(vec![s0, s1, c0, c1])
+            }
+            (0x23, 3) => {
+                let Some(device) = port.as_mut() else {
+                    return Some(Vec::new());
+                };
+                let usable = device.present && device.powered && !device.stuck;
+                match value {
+                    8 => {
+                        device.powered = true;
+                        device.change |= 1;
+                    }
+                    // A hot reset does not leave a stuck link.
+                    4 if usable && device.link.is_none() => {
+                        device.enabled = true;
+                        device.change |= 1 << 4;
+                    }
+                    28 if usable => {
+                        device.warm_resets = device.warm_resets.saturating_add(1);
+                        device.change |= 1 << 5;
+                        if device.warm_cures != 0 && device.warm_resets >= device.warm_cures {
+                            device.link = None;
+                            device.enabled = true;
+                            device.change |= 1 << 4;
+                        }
+                    }
+                    _ => {}
+                }
+                Some(Vec::new())
+            }
+            (0x23, 1) => {
+                let Some(device) = port.as_mut() else {
+                    return Some(Vec::new());
+                };
+                let bit = match value {
+                    16 => 0,
+                    19 => 3,
+                    20 => 4,
+                    29 => 5,
+                    25 => 6,
+                    26 => 7,
+                    // No such change on a SuperSpeed port.
+                    _ => return None,
+                };
+                device.change &= !(1 << bit) | device.sticky;
+                Some(Vec::new())
+            }
+            _ => None,
+        }
     }
 
     /// Takes the device off this hub's port `number`: the port shows nothing
