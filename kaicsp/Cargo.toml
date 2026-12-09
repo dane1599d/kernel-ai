@@ -9,9 +9,10 @@ publish = false
 # B-13): a Content-Security-Policy (Level 3) parser and matcher. The header,
 # report-only header and <meta> forms; several policies, each of which must
 # allow; the fetch directives with their fallback through default-src, plus
-# form-action, base-uri, frame-ancestors and upgrade-insecure-requests; source
-# lists ('self', 'none', schemes, hosts with wildcards, ports and paths, nonces,
-# sha256/384/512 hashes of inline text, 'unsafe-inline' and 'strict-dynamic').
+# form-action, base-uri, frame-ancestors, upgrade-insecure-requests and sandbox
+# (a flag the caller applies); source lists ('self', 'none', schemes, hosts
+# with wildcards, ports and paths, nonces, sha256/384/512 hashes of inline
+# text, 'unsafe-inline' and 'strict-dynamic').
 # A URL is four strings (scheme, host, port, path), so it is not built on
 # webnet. Fails closed: what it cannot read never widens what is allowed.
 # no_std with alloc, sha2 (in-tree) the only dependency; host-tested only, no

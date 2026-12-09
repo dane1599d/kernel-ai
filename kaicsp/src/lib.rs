@@ -16,8 +16,11 @@
 //! by segment, `'self'` with the scheme upgrade, nonces, hashes, and the
 //! fallback lists through `default-src` (with `script-src-elem`,
 //! `script-src-attr`, `style-src-elem`, `style-src-attr` and `child-src`
-//! honoured on the way, so a narrower one is never skipped). Where this crate is
-//! stricter, so that nothing it cannot read widens what a policy allows:
+//! honoured on the way, so a narrower one is never skipped), for every fetch
+//! directive: scripts, styles, images, connections, frames, workers
+//! (`worker-src`, then `child-src` and `script-src`), objects, media, fonts and
+//! manifests. Where this crate is stricter, so that nothing it cannot read
+//! widens what a policy allows:
 //!
 //! * A source list that does not match the standard's grammar allows nothing:
 //!   `'none'` beside other sources, a token that is no source expression, a
@@ -29,15 +32,30 @@
 //!   block everything. A well-formed unknown name is ignored.
 //! * An enforced value over [`MAX_VALUE`] bytes, a policy with more than
 //!   [`MAX_SOURCES`] sources and a list past [`MAX_POLICIES`] policies make the
-//!   list block everything ([`Error`] says why). A report-only one is dropped.
+//!   list block everything ([`Error`] says why); the policies before it in the
+//!   same value are kept. A report-only value is dropped instead: the whole of
+//!   an over-long one, and from the policy over a cap on in the others (the
+//!   ones before it are kept). Report-only policies count toward
+//!   [`MAX_POLICIES`] with the enforced ones, so they can push a later enforced
+//!   value past it, and the list then blocks everything.
 //! * A URL whose parts are not well formed (a non-ASCII host, a bad port, a
-//!   control character) matches no source expression, not even `*`. Nor does a
-//!   `javascript:` URL: it is script, checked as [`Inline::JavascriptUrl`].
-//! * `'strict-dynamic'` is recorded, and under it a script fetch is allowed by
-//!   a nonce only: the trust it passes to scripts that a script inserts is the
-//!   caller's to grant. `'unsafe-hashes'` is not supported, so a hash never
-//!   allows an attribute or a `javascript:` URL. Paths are checked after a
-//!   redirect too, and a `blob:` URL's origin is opaque to `'self'`.
+//!   control character) matches no source expression, not even `*`; nor does
+//!   an http(s), ws(s) or ftp URL whose path the URL parser never leaves (not
+//!   from `/`, or with a `\`, `?`, `#`, or a `.` or `..` segment, `%2e`
+//!   included), whatever directory a source names. Nor does a `javascript:`
+//!   URL: it is script, checked as [`Inline::JavascriptUrl`]. Only a nonce
+//!   still allows one, for a script, worker or style, as the standard checks
+//!   it before the URL.
+//! * `'strict-dynamic'` is recorded, and under it a script or worker fetch is
+//!   allowed by a nonce only: the trust it passes to scripts that a script
+//!   inserts is the caller's to grant. `'unsafe-hashes'` is not supported, so a
+//!   hash never allows an attribute or a `javascript:` URL. Paths are checked
+//!   after a redirect too, and a `blob:` URL's origin is opaque to `'self'`.
+//! * `sandbox` (from a header: the `<meta>` form drops it and a report-only one
+//!   is not enforced) is a flag, [`PolicyList::sandbox`], that the caller must
+//!   honour by sandboxing the document as HTML says; none of the checks here
+//!   applies it. Its `allow-` keywords are not read, and an enforced value that
+//!   could not be read counts as a sandbox.
 //!
 //! As the standard says, a host-source never matches an IP address, and the
 //! `<meta>` form drops `frame-ancestors`. `upgrade-insecure-requests` is a
@@ -66,8 +84,10 @@ pub const MAX_POLICIES: usize = 32;
 pub const MAX_SOURCES: usize = 2048;
 
 /// A URL as four strings, compared without regard to ASCII case where the
-/// standard says so. `port` is empty when the URL has none (or ASCII digits);
-/// `path` is the serialized path with no query or fragment.
+/// standard says so. `port` is ASCII digits, or empty when the URL has none;
+/// `path` is the serialized path with no query or fragment (for a special
+/// scheme with a host, from `/` and with no `.` or `..` segment left, as the
+/// URL parser leaves it, or the URL matches nothing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Url<'a> {
     pub scheme: &'a str,
@@ -98,11 +118,24 @@ pub enum Kind {
     /// An image (`img-src`, `default-src`).
     Image,
     /// fetch, XHR, a beacon, an event source or a WebSocket (`connect-src`,
-    /// `default-src`).
+    /// `default-src`). Pass a WebSocket's URL as Fetch sends it, `ws` as
+    /// `http` and `wss` as `https`.
     Connect,
     /// A frame's or iframe's document (`frame-src`, `child-src`,
     /// `default-src`).
     Frame,
+    /// A dedicated, shared or service worker's script (`worker-src`,
+    /// `child-src`, `script-src`, `default-src`). As for [`Kind::Script`], a
+    /// nonce counts, and under `'strict-dynamic'` only a nonce allows it.
+    Worker,
+    /// An `<object>` or `<embed>` (`object-src`, `default-src`).
+    Object,
+    /// Audio, video or a text track (`media-src`, `default-src`).
+    Media,
+    /// A font (`font-src`, `default-src`).
+    Font,
+    /// A web app manifest (`manifest-src`, `default-src`).
+    Manifest,
     /// A form's submission (`form-action`; no fallback).
     FormAction,
     /// The document's base URL (`base-uri`; no fallback).
@@ -145,10 +178,16 @@ pub enum Directive {
     ConnectSrc,
     FrameSrc,
     ChildSrc,
+    WorkerSrc,
+    ObjectSrc,
+    MediaSrc,
+    FontSrc,
+    ManifestSrc,
     FormAction,
     BaseUri,
     FrameAncestors,
     UpgradeInsecureRequests,
+    Sandbox,
 }
 
 /// Why a value was refused. An enforced one leaves the list blocking
@@ -182,7 +221,8 @@ pub struct PolicyList {
 impl PolicyList {
     /// No policies yet, for a document at `document` (its scheme, host and
     /// port are the origin `'self'` stands for; one that is not http, https,
-    /// ws, wss or ftp with a host is opaque, and `'self'` matches nothing).
+    /// ws, wss or ftp with a host, or not well formed, its path included, is
+    /// opaque, and `'self'` matches nothing).
     pub fn new(document: &Url<'_>) -> Self {
         Self {
             origin: Origin::of(document),
@@ -270,8 +310,9 @@ impl PolicyList {
     }
 
     /// May `url` be fetched or used as `kind`? `nonce` is the element's nonce
-    /// (empty for none); it counts for [`Kind::Script`] and [`Kind::Style`]
-    /// only. Apply [`PolicyList::upgrade`] first, as Fetch does.
+    /// (empty for none); it counts for [`Kind::Script`], [`Kind::Worker`] and
+    /// [`Kind::Style`] only. Apply [`PolicyList::upgrade`] first, as Fetch
+    /// does.
     pub fn check(&self, kind: Kind, url: &Url<'_>, nonce: &str) -> Verdict {
         let url = source::url(url);
         self.verdict(|p| p.allows(&self.origin, kind, url.as_ref(), nonce))
@@ -287,10 +328,27 @@ impl PolicyList {
     }
 
     /// May this document be framed by these ancestors (their origins as
-    /// URLs, the parent first; an opaque one with an empty scheme)? No
-    /// ancestors (a top-level document) is allowed.
+    /// URLs, the parent first; an opaque one with an empty scheme)? Only the
+    /// origin is compared: each ancestor's path is taken as `/`. No ancestors
+    /// (a top-level document) is allowed, unless the list blocks everything
+    /// ([`PolicyList::blocks_everything`], or a policy whose
+    /// [`Policy::blocks_everything`]): then even that is refused, as every
+    /// check is.
     pub fn check_ancestors(&self, ancestors: &[Url<'_>]) -> Verdict {
         self.verdict(|p| p.allows_ancestors(&self.origin, ancestors))
+    }
+
+    /// Whether the document must be sandboxed: an enforced policy from a
+    /// header has `sandbox`, or an enforced value could not be read (the list
+    /// blocks everything, or a policy does), as it might have held one. The
+    /// caller applies it, as HTML's sandboxing does; no check here does.
+    /// Its `allow-` keywords are not read: a caller that does not read them
+    /// from the header itself sets every sandboxing flag.
+    pub fn sandbox(&self) -> bool {
+        self.blocked
+            || self.policies.iter().any(|p| {
+                p.disposition() == Disposition::Enforce && (p.sandbox() || p.blocks_everything())
+            })
     }
 
     /// Whether an enforced policy has `upgrade-insecure-requests`.

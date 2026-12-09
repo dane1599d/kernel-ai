@@ -103,7 +103,8 @@ fn is_host(s: &str) -> bool {
 }
 
 /// RFC 3986 `path-absolute`: `/`, then segments of `pchar`, the first not
-/// empty.
+/// empty, less `;` and `,` (CSP3's path-part excludes them, as they end a
+/// directive or a policy).
 fn is_path(s: &str) -> bool {
     let b = s.as_bytes();
     if b.first() != Some(&b'/') || b.get(1) == Some(&b'/') {
@@ -134,8 +135,6 @@ fn is_path(s: &str) -> bool {
                     | b')'
                     | b'*'
                     | b'+'
-                    | b','
-                    | b';'
                     | b'='
                     | b':'
                     | b'@'
@@ -301,6 +300,8 @@ pub(crate) struct U<'a> {
     host: &'a str,
     port: Option<u16>,
     path: &'a str,
+    /// The path's segments (one more than its `/`s), counted once per check.
+    segments: usize,
     /// The host is a domain (not an IP address, an opaque host or empty).
     domain: bool,
     /// The URL has a tuple origin (a special scheme and a host).
@@ -335,8 +336,36 @@ fn host_kind(h: &str) -> Option<bool> {
     ok.then(|| ends_in_number(h))
 }
 
-/// The caller's URL checked: `None` when a part is not well formed, or the
-/// scheme is `javascript` (script, not a fetch), and then it matches nothing.
+/// A single-dot or double-dot path segment, with `%2e` for either dot in any
+/// case (the URL Standard's; webnet's referrer refuses the same).
+fn dot_segment(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    let mut i = 0;
+    let mut dots = 0;
+    while i < b.len() {
+        if b[i] == b'.' {
+            i += 1;
+        } else if b.len() >= i + 3 && b[i] == b'%' && b[i + 1] == b'2' && (b[i + 2] | 0x20) == b'e'
+        {
+            i += 3;
+        } else {
+            return false;
+        }
+        dots += 1;
+    }
+    dots == 1 || dots == 2
+}
+
+/// A tuple URL's path as the URL parser leaves it: from `/`, with no `\`
+/// (which it reads as `/`), no `?` or `#`, and no `.` or `..` segment (which
+/// it resolves).
+fn canonical_path(p: &str) -> bool {
+    p.starts_with('/') && !p.contains(['\\', '?', '#']) && !p.split('/').any(dot_segment)
+}
+
+/// The caller's URL checked: `None` when a part is not well formed (for a
+/// tuple URL, a path the URL parser never leaves too), or the scheme is
+/// `javascript` (script, not a fetch), and then it matches nothing.
 pub(crate) fn url<'a>(u: &Url<'a>) -> Option<U<'a>> {
     if !is_scheme(u.scheme) || eq(u.scheme, "javascript") {
         return None;
@@ -355,11 +384,15 @@ pub(crate) fn url<'a>(u: &Url<'a>) -> Option<U<'a>> {
         return None;
     }
     let special = default.is_some() && !u.host.is_empty();
+    if special && !canonical_path(u.path) {
+        return None;
+    }
     Some(U {
         scheme: u.scheme,
         host: u.host,
         port: if port == default { None } else { port },
         path: u.path,
+        segments: u.path.bytes().filter(|&c| c == b'/').count() + 1,
         domain: special && !ip,
         tuple: special,
     })
@@ -431,41 +464,59 @@ fn port_part_match(p: PortPat, u: &U<'_>) -> bool {
     }
 }
 
-/// A path piece's bytes, percent-decoded (a `%` without two hex digits is
-/// itself).
-fn decoded(s: &str) -> impl Iterator<Item = u8> + '_ {
-    let b = s.as_bytes();
-    let mut i = 0;
-    core::iter::from_fn(move || {
-        let c = *b.get(i)?;
-        let hex = |at: usize| b.get(at).and_then(|&c| (c as char).to_digit(16));
-        if c == b'%'
-            && let (Some(h), Some(l)) = (hex(i + 1), hex(i + 2))
-        {
-            i += 3;
-            return Some((h * 16 + l) as u8);
-        }
-        i += 1;
-        Some(c)
-    })
+/// One path segment's bytes from `i`, percent-decoded (a `%` without two hex
+/// digits is itself), up to the next `/` (which no `%` pair reads past).
+struct Decoded<'a> {
+    b: &'a [u8],
+    i: usize,
 }
 
-/// CSP3 6.7.2.11 "path-part matching": `a` from the policy, `b` the URL's.
-fn path_part_match(a: &str, b: &str) -> bool {
+impl Iterator for Decoded<'_> {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        let c = *self.b.get(self.i).filter(|&&c| c != b'/')?;
+        let hex = |at: usize| self.b.get(at).and_then(|&c| (c as char).to_digit(16));
+        if c == b'%'
+            && let (Some(h), Some(l)) = (hex(self.i + 1), hex(self.i + 2))
+        {
+            self.i += 3;
+            return Some((h * 16 + l) as u8);
+        }
+        self.i += 1;
+        Some(c)
+    }
+}
+
+fn decoded(s: &str) -> Decoded<'_> {
+    Decoded {
+        b: s.as_bytes(),
+        i: 0,
+    }
+}
+
+/// CSP3 6.7.2.11 "path-part matching": `a` from the policy, `b` the URL's in
+/// `nb` segments. Linear in `a`: each of `b`'s segments is read only as far as
+/// it matches, so a long URL costs its length once per check, not per source.
+fn path_part_match(a: &str, b: &str, nb: usize) -> bool {
     if a.is_empty() || (a == "/" && b.is_empty()) {
         return true;
     }
     let exact = !a.ends_with('/');
     let na = a.split('/').count();
-    let nb = b.split('/').count();
     if na > nb || (exact && na != nb) {
         return false;
     }
     let take = if exact { na } else { na - 1 };
-    a.split('/')
-        .take(take)
-        .zip(b.split('/'))
-        .all(|(x, y)| decoded(x).eq(decoded(y)))
+    let mut y = decoded(b);
+    for x in a.split('/').take(take) {
+        if !decoded(x).eq(y.by_ref()) {
+            return false;
+        }
+        // Past the `/` that ended the segment.
+        y.i += 1;
+    }
+    true
 }
 
 /// CSP3 6.7.2.7 "Does url match expression in origin with redirect count"
@@ -492,7 +543,7 @@ pub(crate) fn matches(s: &Src, text: &str, u: &U<'_>, o: &Origin) -> bool {
                 && !u.host.is_empty()
                 && host_part_match(host, text, u)
                 && port_part_match(port, u)
-                && path.is_none_or(|p| path_part_match(p.of(text), u.path))
+                && path.is_none_or(|p| path_part_match(p.of(text), u.path, u.segments))
         }
         Src::SelfKw => self_matches(o, u),
         Src::Nonce(_) | Src::Hash(..) => false,
@@ -525,6 +576,50 @@ mod tests {
         assert_eq!(d("%zz%4"), b"%zz%4");
         assert_eq!(d("%"), b"%");
         assert_eq!(d("%2f"), b"/");
+    }
+
+    #[test]
+    fn decoding_stops_at_a_slash() {
+        let mut y = decoded("a%2f/b%/c");
+        assert!(y.by_ref().eq(*b"a/"));
+        assert_eq!(y.i, 4);
+        y.i += 1;
+        assert!(y.by_ref().eq(*b"b%"));
+    }
+
+    #[test]
+    fn only_paths_the_url_parser_leaves_are_canonical() {
+        for p in [
+            "/",
+            "/a/b/",
+            "/a.b/.c/c./...",
+            "/%2e%2e%2f",
+            "/a/%2ex",
+            "//",
+        ] {
+            assert!(canonical_path(p), "{p}");
+        }
+        for p in [
+            "", "a/b", ".", "/.", "/..", "/a/./b", "/a/../b", "/%2e", "/%2E/", "/.%2e/", "/%2e./",
+            "/%2E%2e", "/a\\b", "/a?b", "/a#b", "/a/..",
+        ] {
+            assert!(!canonical_path(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn path_matching_takes_the_segments_counted_once() {
+        // The count given is the one used: the URL's path is not re-split.
+        assert!(path_part_match("/a", "/a", 2));
+        assert!(!path_part_match("/a", "/a", 3));
+        assert!(path_part_match("/a/", "/a/b", 3));
+        assert!(!path_part_match("/a/", "/a/b", 2));
+        // Segment by segment, decoded, a segment of the URL read only as far
+        // as it matches.
+        assert!(path_part_match("/a/b/", "/a/b/c", 4));
+        assert!(!path_part_match("/a/b/", "/a/bc/d", 4));
+        assert!(!path_part_match("/a/bc/", "/a/b/c", 4));
+        assert!(path_part_match("/a%2Fb", "/a%2fb", 2));
     }
 
     #[test]

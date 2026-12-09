@@ -1,5 +1,7 @@
-//! Memory follows the policy, not the page: a refused value asks for nothing,
-//! a policy asks for its text and its sources once, and no check allocates.
+//! Memory follows the policy, not the page: an over-long value, or one that
+//! holds no policy, asks for nothing (one refused for too many sources or
+//! policies may ask for what it read before the cap), a policy asks for its
+//! text and its sources once, and no check allocates.
 
 use kaicsp::{Inline, Kind, MAX_VALUE, PolicyList, Url};
 use std::alloc::{GlobalAlloc, Layout, System};

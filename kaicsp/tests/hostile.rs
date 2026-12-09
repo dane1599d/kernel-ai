@@ -28,6 +28,11 @@ fn blocks_all(l: &PolicyList) -> bool {
         Kind::Frame,
         Kind::FormAction,
         Kind::BaseUri,
+        Kind::Worker,
+        Kind::Object,
+        Kind::Media,
+        Kind::Font,
+        Kind::Manifest,
     ]
     .iter()
     .all(|&k| !allows(l, k, &PAGE) && !allows(l, k, &IMG));
@@ -416,4 +421,239 @@ fn malformed_urls_match_nothing() {
         Kind::Image,
         &Url::new("https", "exa mple.com", "", "/")
     ));
+}
+
+#[test]
+fn paths_the_url_parser_never_leaves_match_nothing() {
+    // A browser resolves each to /secret.js (or drops the rest), outside
+    // /img/, and blocks it; here the URL is refused, so not even *, a scheme
+    // or 'self' reads it.
+    let l = list("script-src cdn.test/img/ 'nonce-n'; img-src * https: 'self' cdn.test");
+    let at = |p: &'static str| Url::new("https", "cdn.test", "", p);
+    for p in [
+        "/img/../secret.js",
+        "/img/%2e%2e/secret.js",
+        "/img/%2E%2E/secret.js",
+        "/img/.%2e/secret.js",
+        "/img/%2e./secret.js",
+        "/img/./../secret.js",
+        "/img/..\\secret.js",
+        "/img\\..\\secret.js",
+        "/img/..",
+        "/img/./a.js",
+        "/img/%2e/a.js",
+        "/img/a.js?x",
+        "/img/a.js#x",
+        "img/a.js",
+        "",
+    ] {
+        assert!(!allows(&l, Kind::Script, &at(p)), "{p:?}");
+        assert!(!allows(&l, Kind::Image, &at(p)), "{p:?}");
+        let mine = Url::new("https", "example.com", "", p);
+        assert!(!allows(&l, Kind::Image, &mine), "{p:?}");
+        let http = Url::new("http", "cdn.test", "", p);
+        assert!(!allows(&l, Kind::Image, &http), "{p:?}");
+    }
+    // A nonce still allows the script, as the standard checks it first.
+    assert!(l.check(Kind::Script, &at("/img/../secret.js"), "n").allowed);
+    // Dots that are not a whole segment, and an encoded slash, are a path.
+    for p in [
+        "/img/a.js",
+        "/img/..a.js",
+        "/img/a../b.js",
+        "/img/.../a.js",
+        "/img/%2e%2e%2fa.js",
+    ] {
+        assert!(allows(&l, Kind::Script, &at(p)), "{p:?}");
+    }
+    // An opaque URL's path is its scheme's own.
+    let l = list("img-src data:");
+    assert!(allows(&l, Kind::Image, &Url::new("data", "", "", "./../x")));
+    // A document at such a URL has an opaque origin: 'self' matches nothing.
+    let mut l = PolicyList::new(&Url::new("https", "example.com", "", "/a/../b"));
+    l.add_header("img-src 'self'").unwrap();
+    assert!(!allows(&l, Kind::Image, &PAGE));
+}
+
+#[test]
+fn a_check_is_linear_in_the_url() {
+    // The caps at their worst: 32 policies of 2,048 host-sources, each
+    // naming the URL's host so that its path is compared, against a 2 MB
+    // path of a million segments. Every policy allows (by its last source),
+    // so every source is read. Re-splitting the path per source is ~69 G
+    // steps; counting it once per check is a few million.
+    let srcs = format!("{} cdn.test/a/", " cdn.test/b/".repeat(MAX_SOURCES - 1));
+    let mut l = PolicyList::new(&PAGE);
+    for _ in 0..MAX_POLICIES {
+        l.add_header(&format!("img-src{srcs}")).unwrap();
+    }
+    let path = "/a".repeat(1 << 20);
+    let url = Url::new("https", "cdn.test", "", &path);
+    let t = std::time::Instant::now();
+    assert!(allows(&l, Kind::Image, &url));
+    let took = t.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+}
+
+#[test]
+fn a_comma_is_no_path_part() {
+    // <meta> is not split at commas, so the comma reaches the path: CSP3's
+    // path-part has none, and the list allows nothing.
+    let lib = Url::new("https", "cdn.test", "", "/lib,v2/a.js");
+    let ok = Url::new("https", "cdn.test", "", "/ok/a.js");
+    let mut l = PolicyList::new(&PAGE);
+    l.add_meta("script-src https://cdn.test/lib,v2/ https://cdn.test/ok/")
+        .unwrap();
+    assert!(!allows(&l, Kind::Script, &lib) && !allows(&l, Kind::Script, &ok));
+    // Percent-encoded, it is a path, and the URL's comma matches it.
+    let mut l = PolicyList::new(&PAGE);
+    l.add_meta("script-src https://cdn.test/lib%2Cv2/").unwrap();
+    assert!(allows(&l, Kind::Script, &lib));
+    // In a header the comma ends the policy, and what follows is no directive.
+    assert!(blocks_all(&list("script-src https://cdn.test/lib,v2/")));
+}
+
+#[test]
+fn frame_ancestors_compares_origins_only() {
+    // An origin parsed as a URL has the path /, so a source with a deeper
+    // path matches no ancestor, whatever path the caller passes.
+    let l = list("frame-ancestors https://partner.test/embed/");
+    for p in ["/embed/x", "/embed/", "/", ""] {
+        let a = Url::new("https", "partner.test", "", p);
+        assert!(!l.check_ancestors(&[a]).allowed, "{p:?}");
+    }
+    // And the ancestor's own path, even one the URL parser never leaves, is
+    // not read.
+    let l = list("frame-ancestors https://partner.test/");
+    for p in ["", "/", "/embed/x", "/a/../b", "x?y"] {
+        let a = Url::new("https", "partner.test", "", p);
+        assert!(l.check_ancestors(&[a]).allowed, "{p:?}");
+    }
+}
+
+#[test]
+fn sandbox_is_a_flag_the_caller_must_honour() {
+    // A header of sandbox alone is a policy: the caller sandboxes the
+    // document (so no script runs there); no check here applies it.
+    for h in [
+        "sandbox",
+        "SANDBOX allow-scripts",
+        "img-src *; sandbox",
+        "sandbox; sandbox x",
+    ] {
+        let l = list(h);
+        assert!(l.sandbox() && l.policies().len() == 1, "{h}");
+        let p = &l.policies()[0];
+        assert!(
+            p.sandbox() && p.directive(Directive::Sandbox).is_some(),
+            "{h}"
+        );
+    }
+    assert!(list("img-src *, sandbox").sandbox());
+    assert!(!list("img-src *; upgrade-insecure-requests").sandbox());
+    assert!(!PolicyList::new(&PAGE).sandbox());
+    // Not from <meta> (CSP3 3.3), and not enforced when report-only.
+    let mut l = PolicyList::new(&PAGE);
+    l.add_meta("sandbox").unwrap();
+    assert!(l.policies().is_empty() && !l.sandbox());
+    l.add_report_only_header("sandbox").unwrap();
+    assert!(l.policies()[0].sandbox() && !l.sandbox());
+    // An enforced value that cannot be read might have held one.
+    let mut l = PolicyList::new(&PAGE);
+    let long = format!("sandbox{}", " ".repeat(MAX_VALUE));
+    assert_eq!(l.add_header(&long), Err(Error::TooLong));
+    assert!(l.sandbox());
+    assert!(list("script-src: 'self'; sandbox").sandbox());
+    let mut l = PolicyList::new(&PAGE);
+    l.add_report_only_header("script-src: 'self'; sandbox")
+        .unwrap();
+    assert!(!l.sandbox());
+}
+
+#[test]
+fn the_caps_are_exact_and_shared() {
+    let hosts = |from: usize, n: usize| -> String {
+        (from..from + n).map(|i| format!(" h{i}.test")).collect()
+    };
+    let last = format!("h{}.test", MAX_SOURCES - 1);
+    let last = Url::new("https", &last, "", "/");
+    // One source over the cap is refused.
+    let mut l = PolicyList::new(&PAGE);
+    let over = format!("img-src{}", hosts(0, MAX_SOURCES + 1));
+    assert_eq!(l.add_header(&over), Err(Error::TooMany));
+    assert!(blocks_all(&l));
+    // The cap is the policy's, over all its directives.
+    let half = MAX_SOURCES / 2;
+    let two = |n| format!("img-src{}; script-src{}", hosts(0, half), hosts(half, n));
+    let mut l = PolicyList::new(&PAGE);
+    assert_eq!(l.add_header(&two(half + 1)), Err(Error::TooMany));
+    assert!(blocks_all(&l));
+    let l = list(&two(half));
+    assert!(allows(&l, Kind::Script, &last));
+    // Report-only policies count toward the policy cap.
+    let mut l = PolicyList::new(&PAGE);
+    l.add_report_only_header(&"img-src 'none',".repeat(MAX_POLICIES / 2))
+        .unwrap();
+    l.add_header(&"img-src *,".repeat(MAX_POLICIES / 2))
+        .unwrap();
+    assert_eq!(l.policies().len(), MAX_POLICIES);
+    assert!(allows(&l, Kind::Image, &IMG));
+    assert_eq!(l.add_header("img-src *"), Err(Error::TooMany));
+    assert!(blocks_all(&l));
+    // A report-only value is dropped from the policy past the cap on; the
+    // ones before it are kept, and the list blocks nothing for it.
+    let mut l = PolicyList::new(&PAGE);
+    l.add_header(&"img-src *,".repeat(MAX_POLICIES - 1))
+        .unwrap();
+    let ro = "img-src 'none', script-src 'none'";
+    assert_eq!(l.add_report_only_header(ro), Err(Error::TooMany));
+    assert_eq!(l.policies().len(), MAX_POLICIES);
+    assert!(!l.blocks_everything());
+    let v = l.check(Kind::Image, &IMG, "");
+    assert!(v.allowed && v.report_only_blocked);
+    let v = l.check(Kind::Script, &IMG, "");
+    assert!(v.allowed && !v.report_only_blocked);
+}
+
+#[test]
+fn vertical_tab_is_not_whitespace_and_form_feed_is() {
+    // ASCII whitespace is tab, LF, FF, CR and space. VT is part of a name.
+    let l = list("img-src\x0b*");
+    assert!(l.policies()[0].blocks_everything() && blocks_all(&l));
+    let l = list("img-src\x0c*");
+    assert!(allows(&l, Kind::Image, &IMG));
+    assert_eq!(
+        l.policies()[0].directive(Directive::ImgSrc).unwrap().len(),
+        1
+    );
+    // Between sources: VT joins them into no source, FF splits them.
+    let b = Url::new("https", "b.test", "", "/");
+    let l = list("img-src https://a.test\x0bhttps://b.test");
+    assert!(!allows(&l, Kind::Image, &IMG) && !allows(&l, Kind::Image, &b));
+    let l = list("img-src https://a.test\x0chttps://b.test");
+    assert!(allows(&l, Kind::Image, &IMG) && allows(&l, Kind::Image, &b));
+}
+
+#[test]
+fn a_top_level_document_is_refused_when_everything_is() {
+    // No ancestors is allowed, even under frame-ancestors 'none' ...
+    assert!(list("frame-ancestors 'none'").check_ancestors(&[]).allowed);
+    // ... but not when the list blocks everything: an enforced value refused,
+    let mut l = PolicyList::new(&PAGE);
+    assert_eq!(
+        l.add_header(&" ".repeat(MAX_VALUE + 1)),
+        Err(Error::TooLong)
+    );
+    assert!(!l.check_ancestors(&[]).allowed);
+    // or a policy with a malformed name.
+    assert!(
+        !list("img-src *; frame-ancestors: *")
+            .check_ancestors(&[])
+            .allowed
+    );
+    // Report-only, it is only reported.
+    let mut l = PolicyList::new(&PAGE);
+    l.add_report_only_header("frame-ancestors: *").unwrap();
+    let v = l.check_ancestors(&[]);
+    assert!(v.allowed && v.report_only_blocked);
 }

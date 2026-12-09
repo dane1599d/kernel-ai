@@ -6,12 +6,20 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 use crate::source::{Alg, Src};
 
 /// CSP3 6.7.2.2 "Does nonce match source list": an element's nonce that is
-/// not empty and is exactly a nonce-source's value.
+/// not empty and is exactly a nonce-source's value, compared in constant time.
 pub(crate) fn nonce_matches(text: &str, srcs: &[Src], nonce: &str) -> bool {
     !nonce.is_empty()
         && srcs
             .iter()
-            .any(|s| matches!(s, Src::Nonce(sp) if sp.of(text) == nonce))
+            .any(|s| matches!(s, Src::Nonce(sp) if same(sp.of(text).as_bytes(), nonce.as_bytes())))
+}
+
+/// Equal bytes, in time that depends on the length only (XOR folded over
+/// every byte, never stopping at the first that differs), so a page's script
+/// cannot learn a nonce a byte at a time.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && core::hint::black_box(a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y))) == 0
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -108,6 +116,17 @@ mod tests {
         assert_eq!(b64(b"foob"), "Zm9vYg==");
         assert_eq!(b64(&[0xfb, 0xff]), "+/8=");
         assert_eq!(b64(&[0u8; 64]).len(), 88);
+    }
+
+    #[test]
+    fn nonces_compare_every_byte() {
+        assert!(same(b"", b""));
+        assert!(same(b"abc", b"abc"));
+        assert!(!same(b"abc", b"abd"));
+        assert!(!same(b"abc", b"xbc"));
+        assert!(!same(b"abc", b"ab"));
+        assert!(!same(b"ab", b"abc"));
+        assert!(!same(b"abc", b"ABC"));
     }
 
     #[test]

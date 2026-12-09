@@ -8,7 +8,7 @@ use crate::inline::{self, Digests};
 use crate::source::{self, Origin, Src, Token, U};
 use crate::{Directive, Disposition, Error, Inline, Kind, MAX_SOURCES, Url};
 
-const COUNT: usize = 15;
+const COUNT: usize = 21;
 
 const NAMES: [(&str, Directive); COUNT] = [
     ("default-src", Directive::DefaultSrc),
@@ -22,6 +22,11 @@ const NAMES: [(&str, Directive); COUNT] = [
     ("connect-src", Directive::ConnectSrc),
     ("frame-src", Directive::FrameSrc),
     ("child-src", Directive::ChildSrc),
+    ("worker-src", Directive::WorkerSrc),
+    ("object-src", Directive::ObjectSrc),
+    ("media-src", Directive::MediaSrc),
+    ("font-src", Directive::FontSrc),
+    ("manifest-src", Directive::ManifestSrc),
     ("form-action", Directive::FormAction),
     ("base-uri", Directive::BaseUri),
     ("frame-ancestors", Directive::FrameAncestors),
@@ -29,6 +34,7 @@ const NAMES: [(&str, Directive); COUNT] = [
         "upgrade-insecure-requests",
         Directive::UpgradeInsecureRequests,
     ),
+    ("sandbox", Directive::Sandbox),
 ];
 
 use Directive as D;
@@ -42,6 +48,11 @@ fn chain(kind: Kind) -> &'static [Directive] {
         Kind::Image => &[D::ImgSrc, D::DefaultSrc],
         Kind::Connect => &[D::ConnectSrc, D::DefaultSrc],
         Kind::Frame => &[D::FrameSrc, D::ChildSrc, D::DefaultSrc],
+        Kind::Worker => &[D::WorkerSrc, D::ChildSrc, D::ScriptSrc, D::DefaultSrc],
+        Kind::Object => &[D::ObjectSrc, D::DefaultSrc],
+        Kind::Media => &[D::MediaSrc, D::DefaultSrc],
+        Kind::Font => &[D::FontSrc, D::DefaultSrc],
+        Kind::Manifest => &[D::ManifestSrc, D::DefaultSrc],
         Kind::FormAction => &[D::FormAction],
         Kind::BaseUri => &[D::BaseUri],
     }
@@ -133,7 +144,8 @@ fn tokens(s: &str) -> impl Iterator<Item = (usize, &str)> {
 impl Policy {
     /// CSP3 2.2.1: directives split at `;`, the name up to whitespace in any
     /// case, the first of a name kept. `None` when no directive is one this
-    /// crate reads, so the policy restricts nothing.
+    /// crate reads, so the policy restricts nothing. The `<meta>` form drops
+    /// `frame-ancestors` and `sandbox` (CSP3 3.3).
     pub(crate) fn parse(
         text: &str,
         disposition: Disposition,
@@ -170,10 +182,13 @@ impl Policy {
             let Some(&(_, d)) = NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) else {
                 continue;
             };
-            if p.lists[d as usize].is_some() || (meta && d == D::FrameAncestors) {
+            if p.lists[d as usize].is_some()
+                || (meta && matches!(d, D::FrameAncestors | D::Sandbox))
+            {
                 continue;
             }
-            let list = if d == D::UpgradeInsecureRequests {
+            // Flags: their values are not read.
+            let list = if matches!(d, D::UpgradeInsecureRequests | D::Sandbox) {
                 SourceList {
                     start: 0,
                     end: 0,
@@ -217,6 +232,12 @@ impl Policy {
         self.lists[D::UpgradeInsecureRequests as usize].is_some()
     }
 
+    /// The policy has `sandbox` (never one from `<meta>`). Its value is not
+    /// read; see [`crate::PolicyList::sandbox`].
+    pub fn sandbox(&self) -> bool {
+        self.lists[D::Sandbox as usize].is_some()
+    }
+
     /// CSP3 6.8.4 "Should fetch directive execute": the first of the chain
     /// present governs; none present, the policy does not restrict.
     fn governing(&self, chain: &[Directive]) -> Option<(SourceList, &[Src])> {
@@ -236,12 +257,11 @@ impl Policy {
         if l.nothing {
             return false;
         }
-        if matches!(kind, Kind::Script | Kind::Style)
-            && inline::nonce_matches(&self.text, srcs, nonce)
-        {
+        let scripty = matches!(kind, Kind::Script | Kind::Worker);
+        if (scripty || kind == Kind::Style) && inline::nonce_matches(&self.text, srcs, nonce) {
             return true;
         }
-        if kind == Kind::Script && l.strict_dynamic {
+        if scripty && l.strict_dynamic {
             return false;
         }
         url.is_some_and(|u| srcs.iter().any(|s| source::matches(s, &self.text, u, o)))
@@ -272,7 +292,9 @@ impl Policy {
         inline::nonce_matches(&self.text, srcs, nonce) || inline::hash_matches(&self.text, srcs, d)
     }
 
-    /// CSP3 6.4.2 frame-ancestors: every ancestor's origin must match.
+    /// CSP3 6.4.2 frame-ancestors: every ancestor's origin must match. An
+    /// origin parsed as a URL has the path `/`, so the ancestor's own path is
+    /// never compared.
     pub(crate) fn allows_ancestors(&self, o: &Origin, ancestors: &[Url<'_>]) -> bool {
         if self.blocks_everything {
             return false;
@@ -282,7 +304,7 @@ impl Policy {
         };
         ancestors.iter().all(|a| {
             !l.nothing
-                && source::url(a)
+                && source::url(&Url { path: "/", ..*a })
                     .is_some_and(|u| srcs.iter().any(|s| source::matches(s, &self.text, &u, o)))
         })
     }

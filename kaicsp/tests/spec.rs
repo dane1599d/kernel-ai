@@ -31,7 +31,10 @@ fn run(origin: &str, rows: &[Row]) {
     }
 }
 
-use Kind::{BaseUri, Connect, FormAction, Frame, Image, Script, Style};
+use Kind::{
+    BaseUri, Connect, Font, FormAction, Frame, Image, Manifest, Media, Object, Script, Style,
+    Worker,
+};
 
 #[rustfmt::skip]
 const FROM_HTTPS: &[Row] = &[
@@ -47,6 +50,7 @@ const FROM_HTTPS: &[Row] = &[
     ("6.7.2.8 scheme-part: https: is not http", "img-src https:", Image, "http://cdn.test/", false),
     ("6.7.2.8 scheme-part: http: upgrades to https", "img-src http:", Image, "https://cdn.test/", true),
     ("6.7.2.8 scheme-part: any case", "img-src HTTPS:", Image, "HTTPS://cdn.test/", true),
+    ("6.7.2.8 scheme-part: any case, either side", "img-src HTTPS:", Image, "https://cdn.test/", true),
     ("6.7.2.8 scheme-part: ws: upgrades to wss", "connect-src ws:", Connect, "wss://chat.test/", true),
     ("6.7.2.8 scheme-part: ws: matches https (Fetch's form)", "connect-src ws:", Connect, "https://chat.test/", true),
     ("6.7.2.8 scheme-part: wss: is not ws", "connect-src wss:", Connect, "ws://chat.test/", false),
@@ -147,11 +151,85 @@ fn url_matching_from_an_https_page() {
 }
 
 #[rustfmt::skip]
+const MORE_KINDS: &[Row] = &[
+    // 6.8.3 Get the fallback list: worker-src, child-src, script-src, default-src.
+    ("6.8.3 worker-src governs workers", "script-src 'self'; worker-src 'none'", Worker, "https://example.com/w.js", false),
+    ("6.8.3 worker-src before child-src", "child-src 'none'; worker-src 'self'", Worker, "https://example.com/w.js", true),
+    ("6.8.3 child-src before script-src", "script-src *; child-src 'none'", Worker, "https://cdn.test/w.js", false),
+    ("6.8.3 child-src for workers", "script-src 'none'; child-src https:", Worker, "https://cdn.test/w.js", true),
+    ("6.8.3 script-src before default-src", "default-src *; script-src 'none'", Worker, "https://cdn.test/w.js", false),
+    ("6.8.3 script-src for workers", "default-src 'none'; script-src https://cdn.test", Worker, "https://cdn.test/w.js", true),
+    ("6.8.3 default-src for workers", "default-src 'self'", Worker, "https://cdn.test/w.js", false),
+    ("6.8.3 default-src for workers, the same origin", "default-src 'self'", Worker, "https://example.com/w.js", true),
+    ("6.8.3 script-src-elem is not for workers", "script-src-elem 'none'; script-src 'self'", Worker, "https://example.com/w.js", true),
+    ("6.8.3 frame-src is not for workers", "frame-src 'none'", Worker, "https://cdn.test/w.js", true),
+    ("6.8.3 worker-src is not for scripts", "worker-src 'none'", Script, "https://cdn.test/a.js", true),
+    ("6.8.3 worker-src is not for frames", "worker-src 'none'", Frame, "https://cdn.test/", true),
+    // object-src, media-src, font-src and manifest-src, then default-src.
+    ("6.8.3 object-src", "default-src *; object-src 'none'", Object, "https://cdn.test/a.swf", false),
+    ("6.8.3 object-src before default-src", "default-src 'none'; object-src https:", Object, "https://cdn.test/a.swf", true),
+    ("6.8.3 default-src for objects", "default-src 'none'", Object, "https://cdn.test/a.swf", false),
+    ("6.8.3 nothing else for objects", "script-src 'none'; child-src 'none'; frame-src 'none'", Object, "https://cdn.test/a.swf", true),
+    ("6.8.3 media-src", "default-src *; media-src 'none'", Media, "https://cdn.test/a.mp4", false),
+    ("6.8.3 media-src before default-src", "default-src 'none'; media-src https:", Media, "https://cdn.test/a.mp4", true),
+    ("6.8.3 default-src for media", "default-src 'none'", Media, "https://cdn.test/a.mp4", false),
+    ("6.8.3 nothing else for media", "img-src 'none'; object-src 'none'", Media, "https://cdn.test/a.mp4", true),
+    ("6.8.3 font-src", "default-src *; font-src 'none'", Font, "https://cdn.test/a.woff2", false),
+    ("6.8.3 font-src before default-src", "default-src 'none'; font-src https:", Font, "https://cdn.test/a.woff2", true),
+    ("6.8.3 default-src for fonts", "default-src 'none'", Font, "https://cdn.test/a.woff2", false),
+    ("6.8.3 nothing else for fonts", "style-src 'none'; style-src-elem 'none'", Font, "https://cdn.test/a.woff2", true),
+    ("6.8.3 manifest-src", "default-src *; manifest-src 'none'", Manifest, "https://cdn.test/m.json", false),
+    ("6.8.3 manifest-src before default-src", "default-src 'none'; manifest-src 'self'", Manifest, "https://example.com/m.json", true),
+    ("6.8.3 default-src for manifests", "default-src 'none'", Manifest, "https://example.com/m.json", false),
+    ("6.8.3 nothing else for manifests", "connect-src 'none'; img-src 'none'", Manifest, "https://cdn.test/m.json", true),
+    ("6.8.3 the new directives are not for images", "object-src 'none'; media-src 'none'; font-src 'none'; manifest-src 'none'; worker-src 'none'", Image, "https://cdn.test/a.png", true),
+];
+
+#[test]
+fn workers_objects_media_fonts_and_manifests() {
+    run("https://example.com/page", MORE_KINDS);
+}
+
+#[test]
+fn workers_are_script_like() {
+    // 6.7.1.1: a worker's destination is script-like, so its nonce counts.
+    let evil = u("https://evil.test/w.js");
+    let mut l = PolicyList::new(&u("https://example.com/"));
+    l.add_header("worker-src 'nonce-abc' https://cdn.test")
+        .unwrap();
+    assert!(l.check(Worker, &evil, "abc").allowed);
+    assert!(!l.check(Worker, &evil, "").allowed);
+    assert!(l.check(Worker, &u("https://cdn.test/w.js"), "").allowed);
+    // Stricter, as for scripts: under 'strict-dynamic' a nonce only, from
+    // whichever directive governs.
+    for p in [
+        "worker-src 'strict-dynamic' 'nonce-abc' https://cdn.test",
+        "script-src 'strict-dynamic' 'nonce-abc' https://cdn.test",
+        "default-src 'strict-dynamic' 'nonce-abc' https://cdn.test",
+    ] {
+        let mut l = PolicyList::new(&u("https://example.com/"));
+        l.add_header(p).unwrap();
+        assert!(
+            !l.check(Worker, &u("https://cdn.test/w.js"), "").allowed,
+            "{p}"
+        );
+        assert!(l.check(Worker, &evil, "abc").allowed, "{p}");
+    }
+    // 6.1.6 nonces are for script-like and style requests only.
+    let mut l = PolicyList::new(&u("https://example.com/"));
+    l.add_header("default-src 'nonce-abc'").unwrap();
+    for k in [Object, Media, Font, Manifest, Image, Connect, Frame] {
+        assert!(!l.check(k, &evil, "abc").allowed, "{k:?}");
+    }
+}
+
+#[rustfmt::skip]
 const FROM_HTTP: &[Row] = &[
     ("6.7.2.7 'self': http page, https on the same host", "img-src 'self'", Image, "https://example.com/", true),
     ("6.7.2.7 'self': http page, ws on the same host", "connect-src 'self'", Connect, "ws://example.com/", true),
     ("6.7.2.7 'self': http page, wss on the same host", "connect-src 'self'", Connect, "wss://example.com/", true),
     ("6.7.2.7 'self': the default ports only", "img-src 'self'", Image, "https://example.com:8080/", false),
+    ("6.7.2.7 'self': not https on http's default port", "img-src 'self'", Image, "https://example.com:80/", false),
     ("6.7.2.7 schemeless host-source: http page, upgraded", "img-src cdn.test", Image, "https://cdn.test/", true),
     ("6.7.2.7 schemeless host-source: http page, http", "img-src cdn.test", Image, "http://cdn.test/", true),
 ];
@@ -278,6 +356,8 @@ const INLINE: &[InlineRow] = &[
     ("6.8.2 style-src-attr for the style attribute", "style-src-attr 'none'; style-src 'unsafe-inline'", Inline::StyleAttr, "", "c:red", false),
     ("6.8.2 style-src for the element", "style-src-attr 'none'; style-src 'unsafe-inline'", Inline::Style, "", "p{}", true),
     ("6.8.2 default-src for both", "default-src 'unsafe-inline'", Inline::StyleAttr, "", "c:red", true),
+    ("6.8.2 javascript: through script-src-elem", "script-src-elem 'unsafe-inline'; script-src-attr 'none'", Inline::JavascriptUrl, "", "x()", true),
+    ("6.8.2 javascript: not through script-src-attr", "script-src-elem 'none'; script-src-attr 'unsafe-inline'", Inline::JavascriptUrl, "", "x()", false),
 ];
 
 #[test]
