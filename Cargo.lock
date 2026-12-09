@@ -3246,6 +3246,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "smbios"
+version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
+]
+
+[[package]]
 name = "smoltcp"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
