@@ -287,3 +287,41 @@ fn attributes_of_different_unknown_namespaces_are_not_duplicates() {
     let ok = "<a xmlns:p='urn:one' xmlns:q='urn:two' p:x='1' q:x='2'/>";
     assert_eq!(dump(ok).unwrap().len(), 4);
 }
+
+#[test]
+fn transitional_and_strict_names_of_one_namespace_are_not_duplicates() {
+    // `r:id` and `s:id` bound to the two names of the relationships
+    // namespace fold into one `Ns`, but are two attributes.
+    let two = "<a xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships' \
+               xmlns:s='http://purl.oclc.org/ooxml/officeDocument/relationships' r:id='1' s:id='2'/>";
+    assert_eq!(
+        dump(two).unwrap(),
+        ["<None:a", "@DocRels:id=1", "@DocRels:id=2", ">None:a"]
+    );
+    // Two prefixes of the same one are still a duplicate.
+    for uri in [
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        "http://purl.oclc.org/ooxml/officeDocument/relationships",
+    ] {
+        let dup = format!("<a xmlns:r='{uri}' xmlns:s='{uri}' r:id='1' s:id='2'/>");
+        assert_eq!(dump(&dup), Err(Error::Malformed("duplicate attribute")));
+    }
+}
+
+#[test]
+fn a_value_past_the_ceiling_is_reported_as_dropped() {
+    let limits = Limits {
+        max_value: 4,
+        ..Limits::default()
+    };
+    let src = "<a r='12345' s='1' xml:lang='toolong'/>";
+    let mut xml = Reader::new(src.as_bytes(), limits).unwrap();
+    let Some(Event::Start(tag)) = xml.event().unwrap() else {
+        panic!("no start");
+    };
+    assert_eq!(tag.attr(Ns::None, "r"), None);
+    assert!(tag.was_dropped(Ns::None, "r"));
+    assert!(tag.was_dropped(Ns::Xml, "lang"));
+    assert!(!tag.was_dropped(Ns::None, "s"));
+    assert_eq!(tag.attr(Ns::None, "s"), Some("1"));
+}

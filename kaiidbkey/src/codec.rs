@@ -75,6 +75,8 @@ impl Key {
     }
 
     /// The order-preserving encoding, in one allocation of exactly its size.
+    /// It takes no [`Limits`]: a key from [`crate::convert`] is within the
+    /// ones it was converted under, and `decode` under those takes it back.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.encoded_len());
         self.encode_into(&mut out);

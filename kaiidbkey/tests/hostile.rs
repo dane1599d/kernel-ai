@@ -72,6 +72,25 @@ impl Heap for Endless {
     }
 }
 
+/// Array `l` holds array `l + 1` twice, down to an empty array at `levels`:
+/// `levels + 1` arrays, met 2^(levels + 1) - 1 times in all.
+struct Doubling {
+    levels: u64,
+    reads: Cell<u64>,
+}
+
+impl Heap for Doubling {
+    type Ref = u64;
+    type Error = ();
+    fn length(&self, l: u64) -> Result<u64, ()> {
+        Ok(if l < self.levels { 2 } else { 0 })
+    }
+    fn element(&self, l: u64, _: u64) -> Result<Option<Value<'_, u64>>, ()> {
+        self.reads.set(self.reads.get() + 1);
+        Ok(Some(Value::Array(l + 1)))
+    }
+}
+
 /// One array that claims a length and holds numbers.
 struct Claims {
     len: u64,
@@ -180,19 +199,56 @@ fn an_array_that_contains_itself_is_refused_by_its_id() {
 }
 
 #[test]
-fn the_same_array_twice_side_by_side_is_refused_as_the_seen_set_says() {
+fn the_same_array_twice_side_by_side_is_a_key_as_browsers_make_it() {
+    // The spec's `seen` set is never emptied, so it would refuse these;
+    // browsers take them, and so does this, reading the shared array again.
     let mut h = TestHeap::default();
     let inner = h.add(vec![El::Num(1.0)]);
     let twice = h.add(vec![El::Arr(inner), El::Arr(inner)]);
-    assert_eq!(conv(&h, Value::Array(twice)), invalid(KeyError::Repeated));
-    // A DAG that doubles at every level is refused at its first repeat, not
-    // after 2^60 reads.
-    let mut h = TestHeap::default();
-    for i in 0..60 {
-        h.add(vec![El::Arr(i + 1), El::Arr(i + 1)]);
-    }
-    h.add(vec![]);
-    assert_eq!(conv(&h, Value::Array(0)), invalid(KeyError::Repeated));
+    let wrapped = h.add(vec![El::Arr(inner)]);
+    let below = h.add(vec![El::Arr(inner), El::Arr(wrapped)]);
+    let one = a(vec![n(1.0)]);
+    let want = a(vec![one.clone(), one.clone()]);
+    assert_eq!(conv(&h, Value::Array(twice)), Ok(want));
+    let want = a(vec![one.clone(), a(vec![one.clone()])]);
+    assert_eq!(conv(&h, Value::Array(below)), Ok(want));
+    // An array that contains itself is still refused beside a shared one:
+    // t = [s, t] with s = [1], and u = [s, [s, u]].
+    let t = h.arrays.len();
+    h.add(vec![El::Arr(inner), El::Arr(t)]);
+    assert_eq!(conv(&h, Value::Array(t)), invalid(KeyError::Repeated));
+    let u = h.arrays.len();
+    h.add(vec![El::Arr(inner), El::Arr(u + 1)]);
+    h.add(vec![El::Arr(inner), El::Arr(u)]);
+    assert_eq!(conv(&h, Value::Array(u)), invalid(KeyError::Repeated));
+    // Each time an array is met it counts: [a, a] is three arrays.
+    let cap = |max_arrays| Limits {
+        max_arrays,
+        ..Limits::default()
+    };
+    assert!(convert(&h, Value::Array(twice), &cap(3)).is_ok());
+    assert_eq!(
+        convert(&h, Value::Array(twice), &cap(2)),
+        invalid(KeyError::TooManyArrays)
+    );
+    // So a DAG that doubles at every level stops at the array cap, not after
+    // 2^61 reads: the 10,000 arrays allowed, and the read that met one more.
+    let h = Doubling {
+        levels: 60,
+        reads: Cell::new(0),
+    };
+    let r = convert(&h, Value::Array(0), &Limits::default());
+    assert_eq!(r, Err(ConvertError::Invalid(KeyError::TooManyArrays)));
+    assert_eq!(h.reads.get(), 10_000);
+    // Under the cap it is a key: 11 levels, 2^11 - 1 empty arrays met.
+    let h = Doubling {
+        levels: 10,
+        reads: Cell::new(0),
+    };
+    let k = convert(&h, Value::Array(0), &Limits::default()).unwrap();
+    assert_eq!((k.depth(), k.encoded_len()), (11, 2 * 2047));
+    let r = convert(&h, Value::Array(0), &cap(2046));
+    assert_eq!(r, Err(ConvertError::Invalid(KeyError::TooManyArrays)));
     // Two arrays with the same elements are two ids, and fine.
     let mut h = TestHeap::default();
     let x = h.add(vec![El::Num(1.0)]);
@@ -361,6 +417,21 @@ fn a_length_of_two_to_the_53_is_refused_before_an_element_is_read() {
     hs.arrays[0].push(El::Str(vec![]));
     assert_eq!(
         convert(&hs, Value::Array(0), &tight),
+        invalid(KeyError::TooLarge)
+    );
+    // An array is 2 bytes of its own, its tag and its end: [[""]] is 6, so a
+    // cap of 6 takes it and 5 does not (counting an array as 1 byte would).
+    let mut hs = TestHeap::default();
+    let inner = hs.add(vec![El::Str(vec![])]);
+    let outer = hs.add(vec![El::Arr(inner)]);
+    let cap = |max_encoded| Limits {
+        max_encoded,
+        ..Limits::default()
+    };
+    let k = convert(&hs, Value::Array(outer), &cap(6)).unwrap();
+    assert_eq!(k.encode(), [0x50, 0x50, 0x30, 0x00, 0x00, 0x00]);
+    assert_eq!(
+        convert(&hs, Value::Array(outer), &cap(5)),
         invalid(KeyError::TooLarge)
     );
     // Numbers are 9 bytes: the cap stops them as they come.

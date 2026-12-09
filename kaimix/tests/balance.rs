@@ -35,6 +35,36 @@ fn the_ends_and_the_centre() {
     assert!((20.0 * l.log10() + 3.01).abs() < 0.01);
 }
 
+/// Gains from the angle map, worked out here with cos and sin and not by the
+/// crate's own law: position p is the angle (p + 100) / 200 * pi/2.
+fn angle(p: i32) -> f64 {
+    (p + 100) as f64 / 200.0 * std::f64::consts::FRAC_PI_2
+}
+
+#[test]
+fn the_curve_between_the_ends_and_the_centre() {
+    let near = |a: f32, b: f64| (a as f64 - b).abs() < 1e-6;
+    for (p, l, r) in [(-50, 0.9238795, 0.3826834), (50, 0.3826834, 0.9238795)] {
+        let (gl, gr) = Balance::new(2, p, LAW, 256).unwrap().current();
+        assert!(near(gl, l) && near(gr, r), "{p}: {gl} {gr}");
+        assert!(near(gl, angle(p).cos()) && near(gr, angle(p).sin()), "{p}");
+    }
+    // UnityCentre: sqrt 2 times the far side, the near side held at 1.
+    let s2 = std::f64::consts::SQRT_2;
+    for (p, far) in [(50, 0.5412), (1, 0.99212)] {
+        let (l, r) = Balance::new(2, p, PanLaw::UnityCentre, 256)
+            .unwrap()
+            .current();
+        assert!(near(l, s2 * angle(p).cos()) && (l as f64 - far).abs() < 1e-4);
+        assert!(r >= 0.99999, "{p}: {r}");
+        let (l, r) = Balance::new(2, -p, PanLaw::UnityCentre, 256)
+            .unwrap()
+            .current();
+        assert!(near(r, s2 * angle(-p).sin()) && (r as f64 - far).abs() < 1e-4);
+        assert!(l >= 0.99999, "{p}: {l}");
+    }
+}
+
 #[test]
 fn constant_power_at_every_position() {
     for p in -100..=100 {
@@ -49,7 +79,7 @@ fn the_pan_is_monotonic_and_mirrored() {
     let mut last = (2.0, -1.0);
     for p in -100..=100 {
         let g = Balance::new(2, p, LAW, 256).unwrap().current();
-        assert!(g.0 < last.0 || p == -100 && g.0 == 1.0);
+        assert!(g.0 < last.0);
         assert!(g.1 > last.1);
         last = g;
         let m = Balance::new(2, -p, LAW, 256).unwrap().current();
@@ -253,6 +283,35 @@ fn non_finite_and_huge_samples_are_read_as_the_crate_does() {
         buf.iter()
             .all(|s| s.is_finite() && (*s == 0.0 || s.is_normal()))
     );
+}
+
+#[test]
+fn a_huge_sample_is_clamped_before_the_gain() {
+    // 1e30 is held to the limit first, then scaled: 1e6 x 0.7071, not a
+    // product of 1e30 x 0.7071 that is clamped after.
+    let mut b = Balance::new(2, 0, LAW, 256).unwrap();
+    let mut buf = [1.0e30f32, -1.0e30];
+    b.apply(&mut buf).unwrap();
+    let want = SAMPLE_LIMIT as f64 * std::f64::consts::FRAC_1_SQRT_2;
+    assert!((buf[0] as f64 - want).abs() < 1.0, "{}", buf[0]);
+    assert!((buf[1] as f64 + want).abs() < 1.0, "{}", buf[1]);
+    assert!(buf[0] < SAMPLE_LIMIT * 0.71 && buf[0] > SAMPLE_LIMIT * 0.70);
+}
+
+#[test]
+fn a_product_that_is_subnormal_is_flushed_to_zero() {
+    // 1e-37 is normal; at position 99 the left gain is cos(0.995 pi/2), about
+    // 0.00785, so the product (7.8e-40) is subnormal and must come out 0.
+    assert!(1.0e-37f32.is_normal());
+    let g = angle(99).cos();
+    assert!(1.0e-37 * g < f32::MIN_POSITIVE as f64 && g > 0.0);
+    let mut b = Balance::new(2, 99, LAW, 256).unwrap();
+    let mut buf = [1.0e-37f32, 1.0e-37, -1.0e-37, -1.0e-37];
+    b.apply(&mut buf).unwrap();
+    // The right gain is near 1, so its product stays normal.
+    assert_eq!(buf[0].to_bits(), 0.0f32.to_bits());
+    assert_eq!(buf[2].to_bits(), 0.0f32.to_bits());
+    assert!(buf[1].is_normal() && buf[3].is_normal());
 }
 
 #[test]

@@ -34,6 +34,11 @@ pub enum View<'a> {
 /// An IndexedDB key. Made only by the checked constructors, [`crate::convert`]
 /// and [`Key::decode`], so it is never NaN or -0, a date is a time value and
 /// arrays nest at most [`MAX_DEPTH`] deep.
+///
+/// Only `convert` and `decode` hold a key to [`crate::Limits`]. A key for a
+/// store comes from `convert`: [`Key::string`], [`Key::text`], [`Key::binary`]
+/// and [`Key::array`] take any length and any number of arrays, so a key they
+/// build may encode to more than `decode` takes back.
 #[derive(Debug, Clone)]
 pub struct Key(pub(crate) Repr);
 
