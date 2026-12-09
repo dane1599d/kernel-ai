@@ -390,6 +390,37 @@ impl Builder {
         out
     }
 
+    /// Every container below `t`, parents before children: one walk, with
+    /// no stack.
+    fn below(&self, t: u32) -> impl Iterator<Item = u32> + '_ {
+        let mut at = self.nodes[t as usize].first;
+        core::iter::from_fn(move || {
+            if at == NONE {
+                return None;
+            }
+            let here = at;
+            if self.nodes[at as usize].first != NONE {
+                at = self.nodes[at as usize].first;
+            } else {
+                // Up until a node has a next sibling, or the walk is back
+                // at `t`.
+                loop {
+                    let n = &self.nodes[at as usize];
+                    if n.next != NONE {
+                        at = n.next;
+                        break;
+                    }
+                    at = n.parent;
+                    if at == t {
+                        at = NONE;
+                        break;
+                    }
+                }
+            }
+            Some(here)
+        })
+    }
+
     fn tops(&self) -> Vec<u32> {
         (0..self.nodes.len() as u32)
             .filter(|&i| {
@@ -514,14 +545,25 @@ fn prune(b: &mut Builder) {
     }
 }
 
-/// A top's subject: its message's, or for an empty container its first
-/// child's.
+/// A top's subject: its message's, or for an empty container its
+/// lowest-ranked child's (by [`rank`]), so the order children were linked
+/// in, which follows the input, doesn't choose it.
 fn top_subject(b: &Builder, mails: &[Mail<'_>], top: u32) -> Option<(String, bool)> {
     let n = &b.nodes[top as usize];
     let m = if n.message != NONE {
         n.message
     } else {
-        b.nodes.get(n.first as usize)?.message
+        let mut first: Option<Rank<'_>> = None;
+        let mut c = n.first;
+        while c != NONE {
+            let m = b.nodes[c as usize].message;
+            if m != NONE {
+                let r = rank(mails, m);
+                first = Some(first.map_or(r, |f| f.min(r)));
+            }
+            c = b.nodes[c as usize].next;
+        }
+        first?.2
     };
     let (base, reply) = base_subject(mails.get(m as usize)?.subject);
     (!base.is_empty()).then(|| (base.to_lowercase(), reply))
@@ -530,6 +572,8 @@ fn top_subject(b: &Builder, mails: &[Mail<'_>], top: u32) -> Option<(String, boo
 /// Where an original stands among others with its subject: by date, then
 /// by `Message-ID`, then by place in the input (only for two at one moment
 /// with one ID, or none), so the input's order doesn't choose between them.
+/// A missing or malformed `Message-ID` ranks as "", ahead of every ID at
+/// the same date.
 type Rank<'a> = (i64, &'a str, u32);
 
 fn rank<'a>(mails: &[Mail<'a>], m: u32) -> Rank<'a> {
@@ -541,29 +585,32 @@ fn rank<'a>(mails: &[Mail<'a>], m: u32) -> Rank<'a> {
     )
 }
 
-/// The first original a top holds, by [`rank`]: its message, if `reply`
-/// (its subject's mark) is false. An empty container holds replies,
-/// whatever their subject, except a child with no mark whose own headers
-/// name no parent: another's references put it there, and it began a
-/// conversation.
-fn first_original<'a>(b: &Builder, mails: &[Mail<'a>], t: u32, reply: bool) -> Option<Rank<'a>> {
+/// The first original a top's thread holds, by [`rank`]: its message, if
+/// `reply` (its subject's mark) is false, and any message below it, at any
+/// depth, with no mark, `key` for its base subject, and no parent named in
+/// its own headers: another's references put it there, and it began this
+/// conversation. Replies below a top hold none, and neither does a message
+/// of another subject. Each top's tree is walked once.
+fn first_original<'a>(
+    b: &Builder,
+    mails: &[Mail<'a>],
+    t: u32,
+    key: &str,
+    reply: bool,
+) -> Option<Rank<'a>> {
     let n = &b.nodes[t as usize];
-    if n.message != NONE {
-        return (!reply).then(|| rank(mails, n.message));
-    }
-    let mut first: Option<Rank<'a>> = None;
-    let mut c = n.first;
-    while c != NONE {
-        let m = b.nodes[c as usize].message;
+    let mut first = (n.message != NONE && !reply).then(|| rank(mails, n.message));
+    for x in b.below(t) {
+        let m = b.nodes[x as usize].message;
         if let Some(mail) = mails.get(m as usize)
             && header::msg_ids(mail.references, 0).1 == 0
             && header::message_id(mail.in_reply_to).is_none()
-            && !base_subject(mail.subject).1
+            && let (base, false) = base_subject(mail.subject)
+            && base.to_lowercase() == key
         {
             let r = rank(mails, m);
             first = Some(first.map_or(r, |f| f.min(r)));
         }
-        c = b.nodes[c as usize].next;
     }
     first
 }
@@ -581,7 +628,8 @@ fn group(b: &mut Builder, mails: &[Mail<'_>]) {
         .iter()
         .map(|&t| {
             let (key, reply) = top_subject(b, mails, t)?;
-            Some((key, first_original(b, mails, t, reply)))
+            let original = first_original(b, mails, t, &key, reply);
+            Some((key, original))
         })
         .collect();
     // Per base subject, the top the others join, and the first original its
@@ -599,7 +647,14 @@ fn group(b: &mut Builder, mails: &[Mail<'_>]) {
             }
         }
     }
-    for (&t, s) in tops.iter().zip(&subjects) {
+    // Full tops first: an empty top that takes in a full one takes its place
+    // in the table, and a reply with no references seen after that would
+    // go beside the original, not under it, in some input orders only.
+    let (full, empties): (Vec<_>, Vec<_>) = tops
+        .iter()
+        .zip(&subjects)
+        .partition(|&(&t, _)| !empty(b, t));
+    for (&t, s) in full.into_iter().chain(empties) {
         let Some((key, original)) = s else { continue };
         let Some(&(that, held)) = table.get(key.as_str()) else {
             continue;

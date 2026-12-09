@@ -340,3 +340,35 @@ fn a_star_of_replies_re_parents_in_one_step_each() {
     check(&mails, &t);
     assert!(started.elapsed().as_secs() < 10);
 }
+
+#[test]
+fn originals_two_levels_down_in_a_hundred_thousand_are_found_in_one_walk() {
+    // Each P's references put S, which names no parent, under C, which is
+    // under the missing hub: one empty top over ~10^5 messages, a third of
+    // them originals two levels down. That thread holds the earliest
+    // original, so R, a reply with no references, joins it and A stays
+    // apart.
+    let n = 33_000;
+    let ids = |c: char| -> Vec<String> { (0..n).map(|i| format!("<{c}{i}@x>")).collect() };
+    let (cs, ss, ps) = (ids('c'), ids('s'), ids('p'));
+    let refs: Vec<String> = (0..n)
+        .map(|i| format!("<hub@x> {} {}", cs[i], ss[i]))
+        .collect();
+    let mut mails = Vec::with_capacity(3 * n + 2);
+    for i in 0..n {
+        mails.push(mail(&cs[i], "<hub@x>", "Re: Invoice", 10));
+        mails.push(mail(&ss[i], "", "Invoice", 1));
+        mails.push(mail(&ps[i], &refs[i], "Re: Invoice", 10));
+    }
+    mails.push(mail("<a@x>", "", "Invoice", 2));
+    mails.push(mail("<r@x>", "", "Re: Invoice", 20));
+    let started = Instant::now();
+    let (t, peak) = hostile::peak_alloc(|| thread(&mails, &ThreadLimits::default()).unwrap());
+    let took = started.elapsed();
+    let walk = check(&mails, &t);
+    assert_eq!(t.roots().count(), 2);
+    assert!(walk.contains(&(0, Some(3 * n))), "A at the top");
+    assert!(walk.contains(&(1, Some(3 * n + 1))), "R under the hub");
+    assert!(peak < mails.len() * 200, "{peak} bytes");
+    assert!(took.as_secs() < 10, "{took:?}");
+}
