@@ -107,7 +107,8 @@ fn the_background_shorthand_resets_and_flags() {
     assert!(unverified(
         "<p style='background: lightcyann url(a.png)'>x</p>"
     ));
-    assert!(!unverified(
+    // rc242 MEDIUM 2: text over an image is not read.
+    assert!(unverified(
         "<p style='background: url(a.png) no-repeat center'>x</p>"
     ));
     hidden("<table bgcolor=#000 style='background:none;color:#fff'><tr><td>{}</td></tr></table>");

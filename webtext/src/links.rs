@@ -124,14 +124,6 @@ fn host_of(href: &str, base: Scheme) -> Result<Option<String>, Refused> {
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let (host, port) = if let Some(v6) = host_port.strip_prefix('[') {
         let close = v6.find(']').ok_or(Refused::Host)?;
-        let inner = &v6[..close];
-        if inner.is_empty()
-            || !inner
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-        {
-            return Err(Refused::Host);
-        }
         (&host_port[..close + 2], &v6[close + 1..])
     } else {
         let at = host_port.find(':').unwrap_or(host_port.len());
@@ -155,11 +147,149 @@ fn host_of(href: &str, base: Scheme) -> Result<Option<String>, Refused> {
     } else if !port.is_empty() {
         return Err(Refused::Host);
     }
+    if let Some(inner) = host.strip_prefix('[') {
+        let address = ipv6(&inner[..inner.len() - 1]).ok_or(Refused::Host)?;
+        return Ok(Some(serialize_ipv6(&address)));
+    }
     let host = host.to_ascii_lowercase();
-    if host.starts_with('[') {
-        return Ok(Some(host));
+    // A punycode label is a host whose shown form may be a lookalike, as a
+    // non-ASCII one is; one that is not valid punycode goes nowhere.
+    if host.split('.').any(|label| label.starts_with("xn--")) {
+        return Err(Refused::Host);
     }
     ipv4(&host).map(Some)
+}
+
+/// An IPv6 address's eight pieces, read by the WHATWG parser; `None` for
+/// one it refuses.
+fn ipv6(input: &str) -> Option<[u16; 8]> {
+    let c: alloc::vec::Vec<char> = input.chars().collect();
+    let at = |i: usize| c.get(i).copied();
+    let mut address = [0u16; 8];
+    let (mut piece, mut pointer) = (0usize, 0usize);
+    let mut compress = None;
+    if at(0) == Some(':') {
+        if at(1) != Some(':') {
+            return None;
+        }
+        pointer = 2;
+        piece = 1;
+        compress = Some(1);
+    }
+    while let Some(ch) = at(pointer) {
+        if piece == 8 {
+            return None;
+        }
+        if ch == ':' {
+            if compress.is_some() {
+                return None;
+            }
+            pointer += 1;
+            piece += 1;
+            compress = Some(piece);
+            continue;
+        }
+        let (mut value, mut length) = (0u32, 0usize);
+        while length < 4
+            && let Some(d) = at(pointer).and_then(|h| h.to_digit(16))
+        {
+            value = value * 16 + d;
+            pointer += 1;
+            length += 1;
+        }
+        match at(pointer) {
+            Some('.') => {
+                if length == 0 || piece > 6 {
+                    return None;
+                }
+                pointer -= length;
+                let mut seen = 0;
+                while at(pointer).is_some() {
+                    if seen > 0 {
+                        if at(pointer) != Some('.') || seen >= 4 {
+                            return None;
+                        }
+                        pointer += 1;
+                    }
+                    let mut part: Option<u32> = None;
+                    while let Some(d) = at(pointer).and_then(|h| h.to_digit(10)) {
+                        part = match part {
+                            None => Some(d),
+                            Some(0) => return None,
+                            Some(p) => Some(p * 10 + d),
+                        };
+                        if part > Some(255) {
+                            return None;
+                        }
+                        pointer += 1;
+                    }
+                    let part = part?;
+                    address[piece] = address[piece] * 0x100 + part as u16;
+                    seen += 1;
+                    if seen == 2 || seen == 4 {
+                        piece += 1;
+                    }
+                }
+                if seen != 4 {
+                    return None;
+                }
+                break;
+            }
+            Some(':') => {
+                pointer += 1;
+                at(pointer)?;
+            }
+            Some(_) => return None,
+            None => {}
+        }
+        address[piece] = value as u16;
+        piece += 1;
+    }
+    match compress {
+        Some(compress) => {
+            let mut swaps = piece - compress;
+            let mut i = 7;
+            while i != 0 && swaps > 0 {
+                address.swap(i, compress + swaps - 1);
+                i -= 1;
+                swaps -= 1;
+            }
+        }
+        None if piece != 8 => return None,
+        None => {}
+    }
+    Some(address)
+}
+
+/// An IPv6 address as a browser writes it: bracketed, lowercase hex
+/// without leading zeros, the first longest run of two or more zero
+/// pieces as `::`.
+fn serialize_ipv6(address: &[u16; 8]) -> String {
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = 0;
+    while i < 8 {
+        let run = address[i..].iter().take_while(|&&p| p == 0).count();
+        if run > 1 && best.is_none_or(|(_, len)| run > len) {
+            best = Some((i, run));
+        }
+        i += run.max(1);
+    }
+    let mut out = String::from("[");
+    let mut i = 0;
+    while i < 8 {
+        if let Some((start, len)) = best.filter(|&(start, _)| start == i) {
+            out.push_str(if start == 0 { "::" } else { ":" });
+            i += len;
+            continue;
+        }
+        out.push_str(&alloc::format!("{:x}", address[i]));
+        if i != 7 {
+            out.push(':');
+        }
+        i += 1;
+    }
+    out.push(']');
+    out
 }
 
 /// A host whose last label is a number is an IPv4 address, read by the
@@ -214,6 +344,18 @@ fn ipv4(host: &str) -> Result<String, Refused> {
     }
     let b = address.to_be_bytes();
     Ok(alloc::format!("{}.{}.{}.{}", b[4], b[5], b[6], b[7]))
+}
+
+/// Whether `href` starts with its authority (`//host`, `\\host`), as a URL
+/// parser reads it: it takes its scheme from the base.
+pub fn scheme_relative(href: &str) -> bool {
+    let href: String = href
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .take(2)
+        .collect();
+    href.len() == 2 && href.chars().all(|c| c == '/' || c == '\\')
 }
 
 /// A URL scheme: a letter, then letters, digits, `+`, `-` and `.`.

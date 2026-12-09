@@ -3,12 +3,10 @@
 //! their options, exclusive accordions; and the
 //! links' hosts, settled at the end against the document's first `<base>`.
 
-use super::look::Look;
 use super::{Ns, Reader, counted};
 use crate::Link;
 use crate::color::Paint;
 use crate::links::{self, Scheme};
-use crate::names::TABLE_SCOPE;
 use crate::tokenize::Tag;
 use alloc::string::String;
 
@@ -98,11 +96,21 @@ impl Reader<'_> {
         // The first body's `link` and `vlink` stand, each set once; a body
         // in a template is no document's.
         if &*tag.name == "body" && !self.in_template() {
-            let colour =
-                |name: &str| match tag.attr(name).and_then(|a| crate::color::legacy(&a.value)) {
-                    Some(Paint::Rgb(r, g, b)) => Some((r, g, b)),
-                    _ => None,
-                };
+            // A cut value, or one with a space Chromium trims, is not read
+            // as a browser reads it: unverified.
+            for name in ["link", "vlink"] {
+                self.page.unverified |= tag
+                    .attr(name)
+                    .is_some_and(|a| a.cut || super::look::odd_space(&a.value));
+            }
+            let colour = |name: &str| match tag
+                .attr(name)
+                .filter(|a| !a.cut)
+                .and_then(|a| crate::color::legacy(&a.value))
+            {
+                Some(Paint::Rgb(r, g, b)) => Some((r, g, b)),
+                _ => None,
+            };
             self.link_fg = self.link_fg.or_else(|| colour("link"));
             self.vlink_fg = self.vlink_fg.or_else(|| colour("vlink"));
         }
@@ -112,6 +120,10 @@ impl Reader<'_> {
             "html" => core::mem::replace(&mut self.seen_html, true),
             _ => core::mem::replace(&mut self.seen_body, true),
         };
+        // A second `body` or `html`, or a `body` once the body has begun, is
+        // a parse error (an `html` after another tag is flagged where start
+        // tags are).
+        self.page.unverified |= again || (&*tag.name == "body" && self.in_body);
         // A look set after text was read, or while elements are open, is
         // not the look that text or those elements were judged by.
         let changed = before.fg != self.root.fg
@@ -197,7 +209,10 @@ impl Reader<'_> {
         if tag.attr("open").is_none() {
             return true;
         }
-        let Some(group) = tag.attr("name").map(|n| n.value.clone()) else {
+        // A cut name is not the one a browser reads: it groups nothing, and
+        // which a browser groups is not known.
+        self.page.unverified |= tag.attr("name").is_some_and(|n| n.cut);
+        let Some(group) = tag.attr("name").filter(|n| !n.cut).map(|n| n.value.clone()) else {
             return false;
         };
         if group.is_empty() {
@@ -250,76 +265,6 @@ impl Reader<'_> {
         false
     }
 
-    /// The look and hiding a new element named `name` opens under. One a
-    /// table fosters out (opened with a table part on top, and not one
-    /// of the table's own) is drawn in the table's parent, so its look is
-    /// taken from below the table; the table's own look is returned too,
-    /// and the element hides if it is unreadable under either.
-    pub(super) fn parent_of(&self, name: &str, html: bool) -> (Look, bool, Option<Look>) {
-        const PARTS: &[&str] = &["table", "tbody", "tfoot", "thead", "tr"];
-        const OWN: &[&str] = &[
-            "caption", "col", "colgroup", "form", "input", "script", "style", "table", "tbody",
-            "td", "template", "tfoot", "th", "thead", "tr",
-        ];
-        let top = self.stack.last();
-        let look = top.map_or(self.root, |o| o.look);
-        let hidden = self.hidden();
-        let fostered = html
-            && !OWN.contains(&name)
-            && top.is_some_and(|o| o.ns == Ns::Html && PARTS.contains(&&*o.name));
-        if !fostered {
-            return (look, hidden, None);
-        }
-        self.charge(self.stack.len() as u64);
-        let table = self
-            .stack
-            .iter()
-            .rposition(|o| o.ns == Ns::Html && o.name == "table");
-        match table {
-            Some(0) => (self.root, hidden, Some(look)),
-            Some(t) => {
-                let parent = &self.stack[t - 1];
-                (parent.look, hidden || parent.hidden, Some(look))
-            }
-            None => (look, hidden, None),
-        }
-    }
-
-    /// Table shapes a browser builds otherwise than this keeps them open,
-    /// flagged: a form in a table (popped at once), a child of a colgroup
-    /// other than col, a row or cell closing a caption, a table started on
-    /// a table part or closing an open `p`, and a caption drawn over the
-    /// table's parent's backdrop where the table set its own.
-    pub(super) fn table_shapes(&mut self, name: &str) {
-        const PARTS: &[&str] = &["table", "tbody", "tfoot", "thead", "tr"];
-        let top = self.stack.last().filter(|o| o.ns == Ns::Html);
-        let on_part = top.is_some_and(|o| PARTS.contains(&&*o.name));
-        let in_colgroup = top.is_some_and(|o| o.name == "colgroup");
-        let flagged = match name {
-            "form" => on_part,
-            "table" => on_part || self.in_button_scope("p").is_some(),
-            "tr" | "td" | "th" => self.in_scope(&["caption"], TABLE_SCOPE).is_some(),
-            "caption" => {
-                let table = self
-                    .stack
-                    .iter()
-                    .rposition(|o| o.ns == Ns::Html && o.name == "table");
-                table.is_some_and(|t| {
-                    let below = if t == 0 {
-                        self.root.bg
-                    } else {
-                        self.stack[t - 1].look.bg
-                    };
-                    self.stack[t].look.bg != below
-                })
-            }
-            _ => false,
-        };
-        if flagged || (in_colgroup && name != "col") {
-            self.page.unverified = true;
-        }
-    }
-
     /// Settles each link's host against the first `<base>`: a relative link
     /// is on the base's host, or the page's if the base is itself relative;
     /// under a base that is refused, a relative link is refused too.
@@ -334,7 +279,10 @@ impl Reader<'_> {
             let read = match base {
                 Ok(_) => read(scheme),
                 // Under a base this cannot read, its scheme is unknown: a
-                // link counts only if both schemes give it the same host.
+                // link counts only if both schemes give it the same host,
+                // and never one that starts with its authority (`//host`),
+                // which under an opaque base (`mailto:`) goes nowhere.
+                Err(()) if links::scheme_relative(&pending.href) => Err(links::Refused::Host),
                 Err(()) => match (read(Scheme::Https), read(Scheme::Http)) {
                     (Ok(a), Ok(b)) if a.1.is_some() && a.1 == b.1 => Ok(a),
                     _ => Err(()),

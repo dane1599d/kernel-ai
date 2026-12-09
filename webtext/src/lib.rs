@@ -139,7 +139,26 @@ pub struct Page {
     ///   3D transform or a rotation about another axis, text drawn in
     ///   another order (`bdo`, a bidi override);
     /// - a `link` or `meta` with attributes past the cap, and a refresh to
-    ///   another page within a second.
+    ///   another page within a second;
+    /// - every tree-construction parse error the HTML Standard names, on
+    ///   top of what the reader does there: an ignored start or end tag
+    ///   (a table part outside a table, a second `form`, an end tag that
+    ///   finds nothing), an end tag that closes past elements it should
+    ///   not, the adoption agency on misnested formatting, foster parenting
+    ///   out of a table (elements and text), a cell outside a row, a
+    ///   breakout from `svg` or `math`, a second `body` or `html` or one
+    ///   after the body began, a start tag in a select other than its own,
+    ///   and nested `a`, `button`, `nobr` and headings. Not flagged, as the
+    ///   tree is the same: elements left open at the end, a self-closing
+    ///   non-void tag, and a missing doctype, except where it changes how
+    ///   a table looks;
+    /// - a table under a doctype whose mode is not read (quirks mode gives
+    ///   a table the body's colour), where it would look otherwise;
+    /// - presentational drawing not read: a `background` image attribute
+    ///   (body, tables, rows, cells, columns), a marquee's size over 1px,
+    ///   a column's or column group's background, a `background` shorthand
+    ///   with an image or more than one layer, and a `link`, `vlink` or
+    ///   legacy colour cut, or holding a space only Chromium trims.
     pub unverified: bool,
 }
 

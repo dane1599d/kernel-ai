@@ -42,6 +42,34 @@ const BGCOLOR: &[&str] = &[
     "body", "marquee", "table", "tbody", "td", "tfoot", "th", "thead", "tr",
 ];
 
+/// The elements whose `background` attribute draws an image over their
+/// colour.
+const BACKGROUND: &[&str] = &[
+    "body", "col", "colgroup", "table", "tbody", "td", "tfoot", "th", "thead", "tr",
+];
+
+/// Whether `value` holds a character Chromium trims from a legacy colour
+/// and the standard does not, so which colour a browser reads is not known:
+/// U+000B, U+1680, U+2000-U+200A, U+2028, U+205F and U+3000.
+pub(super) fn odd_space(value: &str) -> bool {
+    value.chars().any(|c| {
+        matches!(
+            u32::from(c),
+            0x0B | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x205F | 0x3000
+        )
+    })
+}
+
+/// A marquee's `width` or `height` as a browser reads it: the leading
+/// number, a `%` of an unknown box read as it is.
+fn marquee_size(value: &str) -> Option<f32> {
+    let value = value.trim_matches(|c: char| c.is_ascii_whitespace());
+    let end = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(value.len());
+    value[..end].parse::<f32>().ok()
+}
+
 /// What a tag sets on its own.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Own {
@@ -69,16 +97,18 @@ pub(super) fn own(tag: &Tag) -> Own {
         None => Style::default(),
     };
     // Chromium trims more whitespace from a legacy colour than the
-    // standard (U+3000, U+2000-U+200A, U+205F, U+1680): which is read is
-    // not known.
-    let mut odd_space = false;
+    // standard: which is read is not known. A value cut (past the cap, or
+    // with a reference this does not know) is not the one a browser reads:
+    // its element hides.
+    let (mut odd, mut cut) = (false, false);
     let mut legacy = |name: &str| {
         let a = tag.attr(name)?;
         bytes += a.value.len() as u64;
-        odd_space |= a
-            .value
-            .chars()
-            .any(|c| matches!(u32::from(c), 0x3000 | 0x2000..=0x200A | 0x205F | 0x1680));
+        odd |= odd_space(&a.value);
+        cut |= a.cut;
+        if a.cut {
+            return None;
+        }
         color::legacy(&a.value)
     };
     let fg = match &*tag.name {
@@ -91,7 +121,24 @@ pub(super) fn own(tag: &Tag) -> Own {
     } else {
         None
     };
+    let name = &*tag.name;
+    // An image over the colour (`background`), or a marquee's box: a size
+    // of 1px or less clips its text away, and any other is not read.
+    let background = BACKGROUND.contains(&name)
+        && tag
+            .attr("background")
+            .is_some_and(|a| !a.value.trim_matches(|c: char| c.is_ascii_whitespace()).is_empty());
+    let mut marquee_hides = false;
+    let mut marquee_sized = false;
+    if name == "marquee" {
+        for size in ["width", "height"].iter().filter_map(|a| tag.attr(a)) {
+            marquee_sized |= !size.value.trim().is_empty();
+            marquee_hides |= size.cut || marquee_size(&size.value).is_some_and(|n| n <= 1.0);
+        }
+    }
     let hidden = tag.attrs_cut
+        || cut
+        || marquee_hides
         || tag.attr("hidden").is_some()
         || tag.attr("popover").is_some()
         || tag
@@ -99,7 +146,7 @@ pub(super) fn own(tag: &Tag) -> Own {
             .is_some_and(|a| a.value.trim().eq_ignore_ascii_case("true"))
         || style.hides;
     let mut style = style;
-    style.unverified |= odd_space;
+    style.unverified |= odd || background || (marquee_sized && !marquee_hides);
     Own {
         style,
         hidden,
@@ -157,7 +204,8 @@ impl Look {
         if let Some(Paint::Rgb(r, g, b)) = style.color.or(own.fg) {
             self.fg = (r, g, b);
         }
-        if let Some(Paint::Rgb(r, g, b)) = own.bg {
+        // `bgcolor` is an author's hint: a `background: revert` drops it.
+        if let Some(Paint::Rgb(r, g, b)) = own.bg.filter(|_| !style.background_revert) {
             self.bg = (r, g, b);
         }
         match style.background {

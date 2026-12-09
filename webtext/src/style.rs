@@ -24,6 +24,13 @@
 //! - positions, margins, insets (logical ones too) and `text-indent` 1000px
 //!   or more off, vw and % read at a 1000px page.
 //!
+//! `opacity` is clamped to [0, 1] and each `opacity()` filter capped at 1
+//! before they multiply. A `background` shorthand counts as a browser
+//! counts it: two colours, or a word or function it does not know, drop the
+//! declaration (flagged); an image or a second layer is flagged; `revert`
+//! gives a browser's own background, dropping a `bgcolor`. Colour
+//! functions take CSS whitespace only between their values.
+//!
 //! Fail-closed: a CSS escape (`d\isplay`) hides, and a computed value
 //! (`var()`, `calc()`, `env()`, `attr()`, `clamp()`, `min()`, `max()`) for
 //! any of these but positions, margins and colours hides. A later
@@ -67,6 +74,9 @@ pub struct Style {
     /// A `background` that sets no colour, or a clear one: the parent's
     /// backdrop shows, over a `bgcolor` or a browser's own.
     pub background_reset: bool,
+    /// The last background is `revert`: a browser's own, so a `bgcolor`
+    /// (an author's hint) is dropped.
+    pub background_revert: bool,
     /// Scale factors (`zoom`, `transform`, `scale`), multiplied: they
     /// compound down the tree with the font size.
     pub scale: Option<f32>,
@@ -84,6 +94,7 @@ impl Style {
         background: None,
         color_inherit: false,
         background_reset: false,
+        background_revert: false,
         scale: None,
         unverified: false,
     };
@@ -128,8 +139,9 @@ pub fn read(style: &str) -> Style {
             "visibility" => matches!(value, "hidden" | "collapse") || computed,
             "content-visibility" => value == "hidden" || computed,
             "opacity" => {
-                // The last `opacity` stands; a filter's multiplies it at the end.
-                opacity = share(value);
+                // The last `opacity` stands, clamped to [0, 1]; a filter's
+                // multiplies it at the end.
+                opacity = share(value).map(|o| o.clamp(0.0, 1.0));
                 computed || opacity.is_none_or(|o| o <= MIN_OPACITY)
             }
             "font-size" | "font" => {
@@ -167,31 +179,32 @@ pub fn read(style: &str) -> Style {
                 let keyword = matches!(value, "inherit" | "unset" | "initial" | "revert");
                 // `background-color` is one colour or a keyword; the shorthand
                 // may carry one among its words. A value a browser drops
-                // leaves the background as it was, and is flagged.
-                let (paint, token, valid) = match prop {
+                // leaves the background as it was, and is flagged; so is a
+                // colour not read, and an image or a second layer.
+                let (paint, token, valid, odd) = match prop {
                     "background-color" => {
                         let paint = color::parse(value);
                         let valid = paint.is_some() || keyword || value == "currentcolor";
-                        (paint, Some(value), valid)
+                        (paint, Some(value), valid, false)
                     }
                     _ => {
+                        let shape = shorthand(value);
                         let token = color::find_token(value);
                         let paint = token.and_then(color::parse);
-                        (
-                            paint,
-                            token,
-                            paint.is_some() || keyword || !background_unread(value),
-                        )
+                        let valid = keyword || (shape.colours <= 1 && !shape.unread);
+                        let unread_colour = shape.colours == 1 && paint.is_none();
+                        (paint, token, valid && !unread_colour, shape.image || shape.layers || unread_colour)
                     }
                 };
-                out.unverified |= !valid || token.is_some_and(color::translucent);
+                out.unverified |= !valid || odd || token.is_some_and(color::translucent);
                 if valid {
                     out.background = paint;
                     // Last one wins: a colourless, clear or inherited
-                    // background shows the backdrop (`revert` keeps a
-                    // browser's own).
+                    // background shows the backdrop; `revert` gives the
+                    // browser's own background, dropping a `bgcolor`.
                     out.background_reset =
                         matches!(paint, None | Some(Paint::Clear)) && value != "revert";
+                    out.background_revert = value == "revert";
                 }
                 // Its background is its text's own colour: nothing shows.
                 value.split_whitespace().any(|v| v == "currentcolor")
@@ -265,7 +278,8 @@ pub fn read(style: &str) -> Style {
                     let arg = &rest[open + 1..close.min(rest.len())];
                     match name {
                         "opacity" => {
-                            filter_opacity *= share(arg).unwrap_or(1.0);
+                            // At most 1; a negative amount stays fail-closed.
+                            filter_opacity *= share(arg).unwrap_or(1.0).min(1.0);
                         }
                         _ => other = true,
                     }
@@ -322,10 +336,29 @@ pub fn read(style: &str) -> Style {
     out
 }
 
-/// Whether a `background` shorthand holds a colour this does not read: a
-/// word or function other than the shorthand's known keywords, `url()` and
-/// gradients.
-fn background_unread(value: &str) -> bool {
+/// What a `background` shorthand holds, as this reads it.
+#[derive(Default)]
+struct Shorthand {
+    /// Colour-like tokens: a `#` value, a colour name, `transparent`,
+    /// `currentcolor`, or a colour function.
+    colours: usize,
+    /// A word or function that is none of those, nor a known keyword or a
+    /// length: a browser drops the declaration, or draws what is not read.
+    unread: bool,
+    /// An image: `url()` or a gradient.
+    image: bool,
+    /// More than one layer.
+    layers: bool,
+}
+
+/// Whether `c` is CSS whitespace.
+pub(crate) fn css_ws(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C')
+}
+
+/// Counts the shorthand token `word` (or the function `function`), then
+/// clears both.
+fn end(out: &mut Shorthand, word: &mut alloc::string::String, function: &mut alloc::string::String) {
     const KEYWORDS: &[&str] = &[
         "auto",
         "border-box",
@@ -335,8 +368,6 @@ fn background_unread(value: &str) -> bool {
         "content-box",
         "cover",
         "fixed",
-        "initial",
-        "inherit",
         "left",
         "local",
         "no-repeat",
@@ -345,44 +376,71 @@ fn background_unread(value: &str) -> bool {
         "repeat",
         "repeat-x",
         "repeat-y",
-        "revert",
         "right",
         "round",
         "scroll",
         "space",
+        "text",
         "top",
-        "transparent",
-        "unset",
     ];
+    const COLOUR_FUNCTIONS: &[&str] = &[
+        "color", "color-mix", "hsl", "hsla", "hwb", "lab", "lch", "light-dark", "oklab",
+        "oklch", "rgb", "rgba",
+    ];
+    let name = core::mem::take(function);
+    let word = core::mem::take(word);
+    if !name.is_empty() {
+        if COLOUR_FUNCTIONS.contains(&name.as_str()) {
+            out.colours += 1;
+        } else if name == "url" || name.ends_with("gradient") {
+            out.image = true;
+        } else {
+            out.unread = true;
+        }
+    } else if word.is_empty() || KEYWORDS.contains(&word.as_str()) {
+    } else if word.starts_with('#')
+        || matches!(word.as_str(), "transparent" | "currentcolor")
+        || color::parse(&word).is_some()
+    {
+        out.colours += 1;
+    } else if px(&word, Some(1.0)).is_none() {
+        out.unread = true;
+    }
+}
+
+/// Reads a `background` shorthand's tokens at the top level.
+fn shorthand(value: &str) -> Shorthand {
+    let mut out = Shorthand::default();
+    let lower = value.to_ascii_lowercase();
     let mut depth = 0usize;
-    let mut words = alloc::string::String::new();
-    for c in value.chars() {
+    let mut token = alloc::string::String::new();
+    let mut function = alloc::string::String::new();
+    for c in lower.chars() {
         match c {
-            '(' => {
-                // A function's name is no word of the shorthand's.
-                while words.ends_with(|w: char| w.is_ascii_alphanumeric() || w == '-') {
-                    words.pop();
-                }
-                depth += 1;
+            '(' if depth == 0 => {
+                function = core::mem::take(&mut token);
+                depth = 1;
             }
-            ')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => words.push(c),
-            _ => {}
+            '(' => depth += 1,
+            ')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    end(&mut out, &mut token, &mut function);
+                }
+            }
+            _ if depth > 0 => {}
+            ',' | '/' => {
+                out.layers |= c == ',';
+                end(&mut out, &mut token, &mut function);
+            }
+            _ if css_ws(c) => end(&mut out, &mut token, &mut function),
+            _ => token.push(c),
         }
     }
-    let functions = value.split('(').rev().skip(1).map(|f| {
-        f.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-            .next()
-            .unwrap_or("")
-    });
-    let odd_function = functions
-        .clone()
-        .any(|f| !(f == "url" || f.ends_with("gradient") || f.is_empty()));
-    let odd_word = words
-        .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
-        .filter(|w| !w.is_empty())
-        .any(|w| !KEYWORDS.contains(&w) && px(w, Some(1.0)).is_none() && !w.starts_with('#'));
-    odd_function || odd_word
+    // An unclosed function, or a word left at the end.
+    out.unread |= depth > 0;
+    end(&mut out, &mut token, &mut function);
+    out
 }
 
 /// The smallest of some factors, as a scale: 1 with none.

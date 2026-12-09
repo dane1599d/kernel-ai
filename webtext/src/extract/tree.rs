@@ -5,7 +5,9 @@
 
 use super::{Entry, Ns, Reader};
 use crate::Error;
-use crate::names::{BLOCK, FORMATTING, MARKERS, SCOPE, SPECIAL, TABLE_SCOPE, has};
+use crate::names::{
+    BLOCK, FOREIGN_ONLY, FORMATTING, IMPLIED, SCOPE, SPECIAL, TABLE_PARTS, TABLE_SCOPE, has,
+};
 use crate::tokenize::Tag;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -78,6 +80,8 @@ impl Reader<'_> {
             return;
         };
         let id = *id;
+        // An `a` inside an `a`: a parse error.
+        self.page.unverified = true;
         self.end_formatting("a");
         self.charge(self.active.len() as u64 + self.stack.len() as u64);
         let still = self.active.iter().position(
@@ -91,11 +95,24 @@ impl Reader<'_> {
         }
     }
 
-    /// Whether the element at `i` ends a scope of `ends`: one of them by
-    /// name, or an svg `title` (an integration point).
+    /// Whether the element at `i` ends a scope of `ends`: an HTML element
+    /// named in them (not one of [`FOREIGN_ONLY`]), or, for a scope built on
+    /// the default one, a MathML text or annotation point or an SVG
+    /// integration point.
     fn ends_scope(&self, i: usize, ends: &[&str]) -> bool {
         let open = &self.stack[i];
-        ends.contains(&&*open.name) || (open.ns == Ns::Svg && open.name == "title")
+        let name = &*open.name;
+        match open.ns {
+            Ns::Html => ends.contains(&name) && !has(FOREIGN_ONLY, name),
+            Ns::Math => {
+                ends.contains(&name)
+                    && matches!(name, "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml")
+            }
+            Ns::Svg => {
+                ends.contains(&"foreignobject")
+                    && matches!(name, "foreignobject" | "desc" | "title")
+            }
+        }
     }
 
     /// The index of the nearest open element named in `names`, looking no
@@ -122,7 +139,7 @@ impl Reader<'_> {
 
     pub(super) fn close_p(&mut self) {
         if let Some(at) = self.in_button_scope("p") {
-            self.pop_to(at);
+            self.close_at(at, &[]);
         }
     }
 
@@ -133,7 +150,7 @@ impl Reader<'_> {
             self.charge(1);
             let name = &*self.stack[i].name;
             if self.stack[i].ns == Ns::Html && names.contains(&name) {
-                self.pop_to(i);
+                self.close_at(i, &[]);
                 return;
             }
             if self.special(i) && !matches!(name, "address" | "div" | "p") {
@@ -144,12 +161,53 @@ impl Reader<'_> {
 
     pub(super) fn close_in_table_scope(&mut self, names: &[&str]) {
         if let Some(at) = self.in_scope(names, TABLE_SCOPE) {
-            self.pop_to(at);
+            self.close_at(at, TABLE_PARTS);
         }
     }
 
+    /// Whether the element at `i` is special: an HTML one in [`SPECIAL`]
+    /// (not one of [`FOREIGN_ONLY`]), or a MathML or SVG one the standard
+    /// lists.
     pub(super) fn special(&self, i: usize) -> bool {
-        has(SPECIAL, &self.stack[i].name) || self.ends_scope(i, &[])
+        let open = &self.stack[i];
+        let name = &*open.name;
+        match open.ns {
+            Ns::Html => has(SPECIAL, name) && !has(FOREIGN_ONLY, name),
+            Ns::Math => matches!(name, "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml"),
+            Ns::Svg => matches!(name, "foreignobject" | "desc" | "title"),
+        }
+    }
+
+    /// Closes the element at `at` and all above it, as an end tag or an
+    /// implied close does once the implied end tags are generated: any
+    /// element above it but those ([`IMPLIED`]) and `extra` was misnested, a
+    /// parse error, flagged. Each cell or caption closed clears the list of
+    /// active formatting elements to its last marker.
+    pub(super) fn close_at(&mut self, at: usize, extra: &[&str]) {
+        self.charge((self.stack.len() - at) as u64);
+        let misnested = self.stack[at + 1..].iter().any(|o| {
+            o.ns != Ns::Html || !(has(IMPLIED, &o.name) || extra.contains(&&*o.name))
+        });
+        self.page.unverified |= misnested;
+        while self.stack.len() > at {
+            let top = &self.stack[self.stack.len() - 1];
+            let cell = top.ns == Ns::Html && matches!(&*top.name, "td" | "th" | "caption");
+            self.pop();
+            if cell {
+                self.clear_to_marker();
+            }
+        }
+    }
+
+    /// Clears the list of active formatting elements to the last marker,
+    /// the marker too.
+    pub(super) fn clear_to_marker(&mut self) {
+        while let Some(entry) = self.active.pop() {
+            self.charge(1);
+            if matches!(entry, Entry::Marker) {
+                break;
+            }
+        }
     }
 
     /// Pops elements until the one at `at` is popped.
@@ -166,8 +224,9 @@ impl Reader<'_> {
     }
 
     /// Takes the element at `at` off the stack: the block it held ends, its
-    /// link ends, a marker it set is cleared, and its formatting entry is no
-    /// longer open.
+    /// link ends, and its formatting entry is no longer open. A marker it
+    /// set stays: a browser clears one only on the closes that
+    /// [`Self::close_at`] and [`Self::end_html`] make.
     pub(super) fn remove_at(&mut self, at: usize) {
         self.charge(1);
         let html = self.stack[at].ns == Ns::Html;
@@ -177,14 +236,6 @@ impl Reader<'_> {
         let open = self.stack.remove(at);
         if self.link.as_ref().is_some_and(|d| d.id == open.id) {
             self.end_link();
-        }
-        if html && has(MARKERS, &open.name) {
-            while let Some(entry) = self.active.pop() {
-                self.charge(1);
-                if matches!(entry, Entry::Marker) {
-                    break;
-                }
-            }
         }
         if open.formatting {
             self.charge(self.active.len() as u64);
@@ -198,7 +249,8 @@ impl Reader<'_> {
         }
     }
 
-    /// An end tag read by the HTML rules.
+    /// An end tag read by the HTML rules. One that finds nothing to close,
+    /// or closes past an element it should not, is a parse error: flagged.
     pub(super) fn end_html(&mut self, name: &str) {
         match name {
             "" | "html" | "body" | "head" => {}
@@ -206,41 +258,61 @@ impl Reader<'_> {
                 self.in_title = false;
                 self.capture_title = false;
             }
-            "br" => self.flush(),
+            // `</br>` is read as `<br>`, and `</p>` with no `p` opens an
+            // empty one: both parse errors.
+            "br" => {
+                self.page.unverified = true;
+                self.flush();
+            }
             "p" => match self.in_button_scope("p") {
-                Some(at) => self.pop_to(at),
-                None => self.flush(),
+                Some(at) => self.close_at(at, &[]),
+                None => {
+                    self.page.unverified = true;
+                    self.flush();
+                }
             },
             "li" => {
                 let ends: Vec<&str> = SCOPE.iter().copied().chain(["ol", "ul"]).collect();
-                if let Some(at) = self.in_scope(&["li"], &ends) {
-                    self.pop_to(at);
-                }
+                self.close_found(self.in_scope(&["li"], &ends), &[]);
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                if let Some(at) = self.in_scope(&["h1", "h2", "h3", "h4", "h5", "h6"], SCOPE) {
-                    self.pop_to(at);
-                }
+                let at = self.in_scope(&["h1", "h2", "h3", "h4", "h5", "h6"], SCOPE);
+                self.page.unverified |= at.is_some_and(|at| self.stack[at].name != name);
+                self.close_found(at, &[]);
             }
             "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" | "table" | "caption" => {
-                if let Some(at) = self.in_scope(&[name], TABLE_SCOPE) {
-                    self.pop_to(at);
-                }
+                self.close_found(self.in_scope(&[name], TABLE_SCOPE), TABLE_PARTS);
             }
             // `</form>` takes the form off the stack and leaves what is open
             // inside it open.
-            "form" => {
-                if let Some(at) = self.in_scope(&["form"], SCOPE) {
+            "form" => match self.in_scope(&["form"], SCOPE) {
+                Some(at) => {
+                    self.page.unverified |= at + 1 != self.stack.len();
                     self.remove_at(at);
                 }
-            }
+                None => self.page.unverified = true,
+            },
             _ if has(FORMATTING, name) => self.end_formatting(name),
-            _ if has(SPECIAL, name) => {
-                if let Some(at) = self.in_scope(&[name], SCOPE) {
-                    self.pop_to(at);
+            _ if has(SPECIAL, name) && !has(FOREIGN_ONLY, name) => {
+                let at = self.in_scope(&[name], SCOPE);
+                let found = at.is_some();
+                self.close_found(at, &[]);
+                // Their own end tags clear the formatting list to its last
+                // marker, as a cell's close does.
+                if found && matches!(name, "applet" | "marquee" | "object" | "template") {
+                    self.clear_to_marker();
                 }
             }
             _ => self.end_other(name),
+        }
+    }
+
+    /// Closes the element an end tag found ([`Self::close_at`]); one that
+    /// found nothing is ignored, a parse error: flagged.
+    fn close_found(&mut self, at: Option<usize>, extra: &[&str]) {
+        match at {
+            Some(at) => self.close_at(at, extra),
+            None => self.page.unverified = true,
         }
     }
 
@@ -255,22 +327,28 @@ impl Reader<'_> {
         let Some(at) = found.map(|i| since + i) else {
             return self.end_other(name);
         };
+        // Any other case than closing the current node is a parse error: the
+        // adoption agency's (flagged, whatever this does).
         let Entry::Formatting { id: Some(id), .. } = self.active[at] else {
             // On the list but no longer open: only the entry goes.
+            self.page.unverified = true;
             self.active.remove(at);
             return;
         };
         for i in (0..self.stack.len()).rev() {
             self.charge(1);
             if self.stack[i].id == id {
+                self.page.unverified |= i + 1 != self.stack.len();
                 self.pop_to(i);
                 self.active.remove(at);
                 return;
             }
             if self.special(i) || self.ends_scope(i, SCOPE) {
+                self.page.unverified = true;
                 return;
             }
         }
+        self.page.unverified = true;
     }
 
     /// Any other end tag: closes the nearest open element of that name,
@@ -279,12 +357,14 @@ impl Reader<'_> {
         for i in (0..self.stack.len()).rev() {
             self.charge(1);
             if self.stack[i].ns == Ns::Html && self.stack[i].name == name {
-                self.pop_to(i);
+                self.close_at(i, &[]);
                 return;
             }
             if self.special(i) {
-                return;
+                break;
             }
         }
+        // Ignored: a parse error.
+        self.page.unverified = true;
     }
 }

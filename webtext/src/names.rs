@@ -306,6 +306,30 @@ pub const SCOPE: &[&str] = &[
     "th",
 ];
 
+/// The end tags the tree builder generates on its own ("generate implied
+/// end tags"): closing one of these by another end tag is no parse error.
+pub const IMPLIED: &[&str] = &[
+    "dd", "dt", "li", "optgroup", "option", "p", "rb", "rp", "rt", "rtc",
+];
+
+/// Names in [`SPECIAL`] and [`SCOPE`] that are special only as MathML or SVG
+/// elements: an HTML element so named is an ordinary one.
+pub const FOREIGN_ONLY: &[&str] = &[
+    "annotation-xml",
+    "desc",
+    "foreignobject",
+    "mi",
+    "mn",
+    "mo",
+    "ms",
+    "mtext",
+];
+
+/// Table parts: a browser ignores their start tags outside a table.
+pub const TABLE_PARTS: &[&str] = &[
+    "caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr",
+];
+
 /// Ends of table scope.
 pub const TABLE_SCOPE: &[&str] = &["html", "table", "template"];
 
@@ -414,6 +438,9 @@ mod tests {
             BREAKOUT,
             SCOPE,
             TABLE_SCOPE,
+            IMPLIED,
+            FOREIGN_ONLY,
+            TABLE_PARTS,
             INLINE,
             ATTRS,
         ] {

@@ -54,13 +54,18 @@ impl Reader<'_> {
         }
     }
 
-    /// A foreign element: inside `svg`, an `svg` one; inside `math`, a
-    /// `math` one; a self-closing one opens nothing.
+    /// A foreign element, in its parent's namespace: inside `svg`, an `svg`
+    /// one, and inside `math` a `math` one, an `svg` tag too, but for an
+    /// `svg` directly in an `annotation-xml`, which opens SVG. A
+    /// self-closing one opens nothing.
     pub(super) fn push_foreign(&mut self, tag: Tag) -> Result<(), Error> {
         let parent = self.stack.last().map_or(Ns::Html, |o| o.ns);
+        let in_annotation = self
+            .stack
+            .last()
+            .is_some_and(|o| o.ns == Ns::Math && o.name == "annotation-xml");
         let ns = match &*tag.name {
-            "svg" => Ns::Svg,
-            "math" => Ns::Math,
+            "svg" if in_annotation => Ns::Svg,
             _ => parent,
         };
         if tag.self_closing {
@@ -87,11 +92,15 @@ impl Reader<'_> {
     /// element of its name, or, once the walk down reaches an HTML element,
     /// is read as HTML.
     pub(super) fn end_foreign(&mut self, name: &str) -> Result<(), Error> {
+        // A breakout, or an end tag not for the current element: parse
+        // errors.
         if matches!(name, "br" | "p") {
+            self.page.unverified = true;
             self.pop_foreign();
             self.end_html(name);
             return Ok(());
         }
+        self.page.unverified |= self.stack.last().is_some_and(|o| o.name != name);
         for i in (0..self.stack.len()).rev() {
             self.charge(1);
             if self.stack[i].ns == Ns::Html {

@@ -104,6 +104,25 @@ pub struct Tokenizer<'a> {
     /// Set by the reader while the current element is an `svg` or `math`
     /// one, integration points too: there `<![CDATA[` starts text.
     pub cdata: bool,
+    /// The doctype before any tag or text, if there was one: whether it is
+    /// the standard `<!DOCTYPE html>` (no quirks), or another, whose mode
+    /// is not read here.
+    pub doctype: Option<bool>,
+    /// A tag or text other than whitespace has been returned: a doctype
+    /// after it is ignored, as a browser ignores it.
+    content: bool,
+}
+
+/// Whether the doctype `decl` (past `<!doctype`, to its `>`) is the
+/// standard one, ASCII case aside: `html`, or `html` with the legacy
+/// system identifier.
+fn standard_doctype(decl: &[u8]) -> bool {
+    let decl = text(decl).trim_end_matches('>').to_ascii_lowercase();
+    let words: Vec<&str> = decl.split_ascii_whitespace().collect();
+    matches!(
+        words[..],
+        ["html"] | ["html", "system", "\"about:legacy-compat\"" | "'about:legacy-compat'"]
+    )
 }
 
 fn is_ws(b: u8) -> bool {
@@ -139,6 +158,8 @@ impl<'a> Tokenizer<'a> {
             mode: Mode::Data,
             foreign: false,
             cdata: false,
+            doctype: None,
+            content: false,
         }
     }
 
@@ -474,13 +495,25 @@ impl Iterator for Tokenizer<'_> {
     type Item = Token;
 
     fn next(&mut self) -> Option<Token> {
+        let token = self.token();
+        self.content |= match &token {
+            Some(Token::Text(t)) => !t.bytes().all(is_ws),
+            Some(_) => true,
+            None => false,
+        };
+        token
+    }
+}
+
+impl Tokenizer<'_> {
+    fn token(&mut self) -> Option<Token> {
         let mut out = String::new();
         if !matches!(self.mode, Mode::Data) {
             self.raw(&mut out);
             return if out.is_empty() && self.pos >= self.src.len() {
                 None
             } else if out.is_empty() {
-                self.next()
+                self.token()
             } else {
                 Some(Token::Text(out))
             };
@@ -565,7 +598,21 @@ impl Iterator for Tokenizer<'_> {
                             i = from;
                             continue;
                         }
-                        Some(b'!' | b'?') => Some(self.past_gt(i + 2)),
+                        Some(b'!' | b'?') => {
+                            let end = self.past_gt(i + 2);
+                            let doctype = self
+                                .src
+                                .get(i + 2..i + 9)
+                                .is_some_and(|d| d.eq_ignore_ascii_case(b"doctype"));
+                            let before = out.bytes().chain(self.src[from..i].iter().copied());
+                            if doctype && !self.content && self.doctype.is_none() {
+                                let mut before = before;
+                                if before.all(is_ws) {
+                                    self.doctype = Some(standard_doctype(&self.src[i + 9..end]));
+                                }
+                            }
+                            Some(end)
+                        }
                         _ => None,
                     };
                     match skip_to {

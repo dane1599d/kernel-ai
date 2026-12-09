@@ -4,6 +4,8 @@
 //! fourth value), `transparent`, and the basic names. Anything else is not
 //! read ([`parse`] gives `None`), and the colour around it stands.
 
+use crate::style::css_ws;
+
 /// A colour as drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Paint {
@@ -14,7 +16,7 @@ pub enum Paint {
 
 /// The colour `value` names, ASCII case aside.
 pub fn parse(value: &str) -> Option<Paint> {
-    let value = value.trim().to_ascii_lowercase();
+    let value = value.trim_matches(css_ws).to_ascii_lowercase();
     let value = value.as_str();
     if value == "transparent" {
         return Some(Paint::Clear);
@@ -188,13 +190,16 @@ fn amount(arg: &str, full: f32) -> Option<f32> {
 }
 
 fn functional(args: &str, hsl: bool) -> Option<Paint> {
-    // One strict form: commas between all values, or spaces with an
-    // optional `/ alpha`; channels all percentages or all numbers.
+    // One strict form: commas between all values, or CSS whitespace with an
+    // optional `/ alpha`; channels all percentages or all numbers. Other
+    // spaces (no-break, ideographic) separate nothing, and a `/` has no
+    // place in the comma form.
     let comma = args.contains(',');
     if comma {
-        let fields: alloc::vec::Vec<&str> = args.split(',').map(str::trim).collect();
+        let fields: alloc::vec::Vec<&str> = args.split(',').map(|f| f.trim_matches(css_ws)).collect();
         if !(3..=4).contains(&fields.len())
-            || fields.iter().any(|f| f.is_empty() || f.contains(' '))
+            || args.contains('/')
+            || fields.iter().any(|f| f.is_empty() || f.contains(css_ws))
         {
             return None;
         }
@@ -213,14 +218,13 @@ fn functional(args: &str, hsl: bool) -> Option<Paint> {
             Some((c, a)) => (c, Some(a)),
             None => (args, None),
         };
-        if channels.split_whitespace().count() != 3
-            || alpha.is_some_and(|a| a.split_whitespace().count() != 1)
-        {
+        let words = |s: &str| s.split(css_ws).filter(|w| !w.is_empty()).count();
+        if words(channels) != 3 || alpha.is_some_and(|a| words(a) != 1) {
             return None;
         }
     }
     let parts: alloc::vec::Vec<&str> = args
-        .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+        .split(|c: char| c == ',' || c == '/' || css_ws(c))
         .filter(|p| !p.is_empty())
         .collect();
     if !(3..=4).contains(&parts.len()) {

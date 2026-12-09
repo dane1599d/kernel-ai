@@ -25,6 +25,7 @@
 mod foreign;
 mod look;
 mod special;
+mod table;
 mod tree;
 
 use alloc::rc::Rc;
@@ -33,11 +34,12 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use crate::names::{
-    BLOCK, CLOSES_P, FORMATTING, MARKERS, PRE, RECONSTRUCT_TOO, SPECIAL, UNSEEN, VOID, has, heading,
+    BLOCK, FORMATTING, MARKERS, PRE, RECONSTRUCT_TOO, SCOPE, SPECIAL, UNSEEN, VOID, has, heading,
 };
 use crate::tokenize::{Name, Tag, Token, Tokenizer};
 use crate::{Block, Error, Kind, Limits, Page};
 use look::{Look, Own, PAGE_LOOK, own};
+use table::Quirks;
 
 /// The most bytes of a link's text kept.
 pub const MAX_LINK_TEXT: usize = 200;
@@ -62,6 +64,9 @@ pub fn read(html: &str, limits: &Limits) -> Result<Page, Error> {
     let mut reader = Reader::new(limits, budget);
     let mut tokens = Tokenizer::new(html);
     while let Some(token) = tokens.next() {
+        // A doctype counts only before the first tag or text, so by any
+        // tag's turn it is settled.
+        reader.quirks = Quirks::of(tokens.doctype);
         match token {
             Token::Start(tag) => reader.start(tag)?,
             Token::End(name) => reader.end(&name)?,
@@ -174,8 +179,15 @@ struct Reader<'l> {
     /// An `html` and a `body` start tag were read.
     seen_html: bool,
     seen_body: bool,
-    /// Some text has been read, shown or not.
+    /// Some text has been read, shown or not, outside raw text.
     seen_text: bool,
+    /// The body has begun: text, or a tag that belongs in no head. A `body`
+    /// or `html` start tag after it is a parse error.
+    in_body: bool,
+    /// A start tag has been read: an `html` one after it is a parse error.
+    any_start: bool,
+    /// The doctype's quirks mode.
+    quirks: Quirks,
     /// Tree work done, and the most allowed.
     work: Cell<u64>,
     budget: u64,
@@ -221,6 +233,9 @@ impl<'l> Reader<'l> {
             seen_html: false,
             seen_body: false,
             seen_text: false,
+            in_body: false,
+            any_start: false,
+            quirks: Quirks::Yes,
             work: Cell::new(0),
             budget,
         }
@@ -248,6 +263,7 @@ impl<'l> Reader<'l> {
     }
 
     fn in_template(&self) -> bool {
+        self.charge(self.stack.len() as u64);
         self.stack
             .iter()
             .any(|o| o.ns == Ns::Html && o.name == "template")
@@ -271,9 +287,12 @@ impl<'l> Reader<'l> {
             if !foreign::breakout(&tag) {
                 return self.push_foreign(tag);
             }
+            // A breakout: a parse error.
+            self.page.unverified = true;
             self.pop_foreign();
         }
-        self.start_html(tag)
+        let first = !core::mem::replace(&mut self.any_start, true);
+        self.start_html(tag, first)
     }
 
     fn end(&mut self, name: &str) -> Result<(), Error> {
@@ -292,10 +311,16 @@ impl<'l> Reader<'l> {
         Ok(())
     }
 
-    fn start_html(&mut self, tag: Tag) -> Result<(), Error> {
+    fn start_html(&mut self, tag: Tag, first: bool) -> Result<(), Error> {
         let name = tag.name.clone();
         let name = &*name;
+        self.start_errors(name, first);
         if self.special_start(&tag) {
+            return Ok(());
+        }
+        // A table part outside a table: ignored, a parse error.
+        if self.stray_part(name) {
+            self.page.unverified = true;
             return Ok(());
         }
         self.implied_closes(name);
@@ -307,10 +332,13 @@ impl<'l> Reader<'l> {
         }
         // A column's background is drawn behind its cells: not read.
         if matches!(name, "col" | "colgroup")
-            && (tag.attr("bgcolor").is_some()
-                || tag
-                    .attr("style")
-                    .is_some_and(|a| a.value.contains("background")))
+            && (tag.attrs_cut
+                || tag.attr("bgcolor").is_some()
+                || tag.attr("background").is_some()
+                || tag.attr("style").is_some_and(|a| {
+                    let style = a.value.to_ascii_lowercase();
+                    a.cut || style.contains("background") || style.contains('\\')
+                }))
         {
             self.page.unverified = true;
         }
@@ -348,60 +376,34 @@ impl<'l> Reader<'l> {
         Ok(())
     }
 
-    /// Closes elements back to the nearest of `context` in table scope,
-    /// as a browser clears the stack back to a table, body or row context:
-    /// a fostered element left open is closed so.
-    fn table_context(&mut self, context: &[&str]) {
-        if let Some(at) = self.in_scope(context, crate::names::TABLE_SCOPE) {
-            self.pop_to(at + 1);
-        }
-    }
-
-    /// What a start tag named `name` closes first: an open `p`, a heading,
-    /// a list item, table parts, an option, or an earlier `a`.
-    fn implied_closes(&mut self, name: &str) {
-        self.table_shapes(name);
-        if has(CLOSES_P, name) {
-            self.close_p();
-        }
-        if heading(name).is_some()
-            && self
-                .stack
-                .last()
-                .is_some_and(|o| o.ns == Ns::Html && heading(&o.name).is_some())
-        {
-            self.pop();
-        }
-        match name {
-            "li" => self.close_list_item(&["li"]),
-            "dd" | "dt" => self.close_list_item(&["dd", "dt"]),
-            "td" | "th" => {
-                self.close_in_table_scope(&["td", "th"]);
-                self.table_context(&["tr", "tbody", "thead", "tfoot", "table"]);
+    /// The parse errors a start tag named `name` makes where it stands,
+    /// flagged ([`crate::Page::unverified`]); `first` if no start tag came
+    /// before it. Those that the table rules make are in [`table`], the
+    /// root's in [`special`].
+    fn start_errors(&mut self, name: &str, first: bool) {
+        const HEAD: &[&str] = &[
+            "base", "basefont", "bgsound", "body", "head", "html", "link", "meta", "noframes",
+            "noscript", "script", "style", "template", "title",
+        ];
+        let error = match name {
+            "html" => !first,
+            "head" => self.in_body,
+            "image" | "frame" => true,
+            "button" | "nobr" => self.in_scope(&[name], SCOPE).is_some(),
+            "form" => {
+                self.charge(self.stack.len() as u64);
+                self.stack
+                    .iter()
+                    .any(|o| o.ns == Ns::Html && o.name == "form")
+                    && !self.in_template()
             }
-            "tr" => {
-                self.close_in_table_scope(&["td", "th"]);
-                self.close_in_table_scope(&["tr"]);
-                self.table_context(&["tbody", "thead", "tfoot", "table"]);
-            }
-            "tbody" | "thead" | "tfoot" | "caption" | "colgroup" => {
-                self.close_in_table_scope(&["td", "th"]);
-                self.close_in_table_scope(&["tr"]);
-                self.close_in_table_scope(&["tbody", "thead", "tfoot"]);
-                self.table_context(&["table"]);
-            }
-            "option" if self.top_is(&["option"]) => self.pop(),
-            "optgroup" => {
-                if self.top_is(&["option"]) {
-                    self.pop();
-                }
-                if self.top_is(&["optgroup"]) {
-                    self.pop();
-                }
-            }
-            "a" => self.close_open_a(),
-            _ => {}
-        }
+            _ => false,
+        };
+        // In a select, a start tag other than these is a parse error.
+        let in_select = !matches!(name, "option" | "optgroup" | "hr" | "script" | "template")
+            && self.in_select();
+        self.page.unverified |= error || in_select;
+        self.in_body |= !HEAD.contains(&name);
     }
 
     /// Opens `tag`'s element, which sets `own`; its id.
@@ -423,7 +425,23 @@ impl<'l> Reader<'l> {
         let name = &*tag.name;
         let html = ns == Ns::Html;
         let len = self.stack.len();
-        let (parent_look, mut parent_hidden, table_look) = self.parent_of(name, html);
+        let (mut parent_look, mut parent_hidden, table_look) = self.parent_of(name, html);
+        // Fostered out of a table: a parse error.
+        self.page.unverified |= table_look.is_some();
+        // In quirks mode a table takes the body's colour and a medium font;
+        // under a doctype not read, whichever: flagged, and it hides if
+        // unreadable under either.
+        let mut quirk_look = None;
+        if html && name == "table" && self.quirks != Quirks::No {
+            let (quirk, differs) = self.quirks_table(parent_look);
+            match self.quirks {
+                Quirks::Yes => parent_look = quirk,
+                _ => {
+                    self.page.unverified |= differs;
+                    quirk_look = differs.then_some(quirk);
+                }
+            }
+        }
         // The first `summary` of a closed `details` shows, unless the
         // details hides by its own attributes or is inside hidden content.
         if html && name == "summary" && len > 0 && self.stack[len - 1].closed_details {
@@ -453,6 +471,7 @@ impl<'l> Reader<'l> {
             || option_hidden
             || look.unreadable()
             || table_look.is_some_and(|t| t.inside(tag, own, link).unreadable())
+            || quirk_look.is_some_and(|q| q.inside(tag, own, link).unreadable())
             || (html && name == "a" && tag.attr("href").is_some() && visited_unreadable);
         let hidden = own_hidden || closed_details || parent_hidden;
         if (own_hidden || closed_details) && !parent_hidden {
@@ -506,12 +525,18 @@ impl<'l> Reader<'l> {
             self.title_text(text);
             return Ok(());
         }
-        self.seen_text |= !text.trim().is_empty();
         // A browser reopens formatting elements for text in the body, never
         // in foreign content or in raw text (a sheet, a script, a textarea).
         const RAW: &[&str] = &[
             "iframe", "noembed", "noframes", "noscript", "script", "style", "textarea", "xmp",
         ];
+        let words = !text.chars().all(is_ws);
+        if words && !self.top_is(RAW) {
+            self.seen_text = true;
+            self.in_body = true;
+        }
+        // Text a table fosters out: a parse error.
+        self.page.unverified |= self.fostered_text(text);
         if !self.foreign_mode() && !self.top_is(RAW) {
             self.reconstruct()?;
         }
