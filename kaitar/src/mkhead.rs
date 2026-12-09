@@ -147,3 +147,27 @@ pub(crate) fn headers(f: &Fields) -> Vec<u8> {
     ));
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The writer refuses sizes over `MAX_OCTAL` for now; the header code
+    /// that gives them a pax `size` is held to its form until it is used.
+    #[test]
+    fn a_size_of_8_gib_is_a_pax_record_and_the_largest_field() {
+        let f = Fields {
+            path: "f",
+            kind: b'0',
+            mode: 0o644,
+            size: 8 << 30,
+            mtime: 1,
+            link: None,
+        };
+        let h = headers(&f);
+        assert_eq!(h.len(), 3 * BLOCK);
+        assert_eq!(h[156], b'x');
+        assert!(h[BLOCK..].starts_with(b"19 size=8589934592\n"));
+        assert_eq!(&h[2 * BLOCK + 124..2 * BLOCK + 135], b"77777777777");
+    }
+}

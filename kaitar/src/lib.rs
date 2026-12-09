@@ -48,7 +48,7 @@
 //! **Writing.** [`Maker`] writes a .tar from entries given one at a time
 //! (folder, file, symbolic link, with mode, time and size), and with a
 //! [`GzipWriter`] under it a .tar.gz, both streamed in a fixed amount of
-//! memory. It holds the reader's rules and [`Limits`], so what it writes is
+//! memory for the data (the names are held, up to [`Limits::max_entries`]). It holds the reader's rules and [`Limits`], so what it writes is
 //! what [`Archive::open`] takes; see [`Maker`] for the format.
 
 #![forbid(unsafe_code)]

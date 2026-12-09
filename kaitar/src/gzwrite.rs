@@ -13,7 +13,10 @@ const OUT: usize = 32 << 10;
 /// A [`Write`] that gzips what it is given into `W`: a header (no name, no
 /// time, so the same bytes give the same archive), raw deflate at the default
 /// level, and the trailer [`GzipWriter::finish`] writes. Memory is the
-/// compressor's state and a 32 KiB buffer, whatever is written.
+/// compressor's state and a 32 KiB buffer, whatever is written. kaitar's
+/// reader refuses what inflates past [`crate::Limits::max_ratio`] (250 times,
+/// past a floor): 10 MiB of zeros packs about 1000:1 and is written fine,
+/// then refused at the default limits.
 pub struct GzipWriter<W: Write> {
     out: W,
     comp: Box<CompressorOxide>,

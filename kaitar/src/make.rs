@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 
 use crate::header::BLOCK;
-use crate::mkhead::{Fields, headers};
+use crate::mkhead::{Fields, MAX_OCTAL, headers};
 use crate::{Error, Limits};
 
 /// The widest time a pax record is written as: 18 digits, which kaitar's
@@ -31,12 +31,16 @@ const MAX_TIME: i64 = 999_999_999_999_999_999;
 ///   past 2^33), and a name or link that is not ASCII is always a pax one.
 ///   The ustar header then holds an ASCII stand-in, the size's largest or
 ///   the time's nearest value. kaitar's reader insists a pax size is the
-///   header's, so it refuses a file of 8 GiB or more, as other tars read it.
+///   header's, so it refuses a file of 8 GiB or more: until that is fixed
+///   there, so does the writer ([`Error::TooLarge`], at 8 GiB less one), and
+///   the pax `size` is not yet written.
 /// - **Modes** are the permission bits and setuid, setgid and sticky
 ///   (`0o7777`). Owners are 0 and unnamed; the archive is the same bytes
 ///   every time.
 /// - **Links** are symbolic, with a relative target that stays within the
-///   archive: no absolute target, no `..` that climbs out. kaitar's reader
+///   archive: no absolute target, no `.` part, and `..` only as leading parts
+///   (at most as many as the link's folder is deep, so a chain of links
+///   cannot climb out either). kaitar's reader
 ///   refuses a symbolic link by name, so the archives with one are for other
 ///   tools.
 /// - **Data** is the `size` given. A source that ends before it, or goes on
@@ -44,8 +48,14 @@ const MAX_TIME: i64 = 999_999_999_999_999_999;
 ///   by then, so after such an error (or any failed write) the writer is
 ///   spent: every later call fails, and what was written is to be dropped.
 ///   Nothing is written for a name, mode, time or count that is refused.
+/// - **Memory** is fixed for the data (a 64 KiB buffer, however large the
+///   file); the names are held to check duplicates, bounded by
+///   [`Limits::max_entries`] and 1 KiB a name.
 /// - **The end** is two zero blocks, from [`Maker::finish`]. For a .tar.gz,
-///   write into a [`crate::GzipWriter`] and finish it after.
+///   write into a [`crate::GzipWriter`] and finish it after. The reader
+///   refuses a .tar.gz that inflates past [`Limits::max_ratio`] (250 times,
+///   once past [`Limits::ratio_floor`]), so a few MiB of zeros, about 1000:1,
+///   is written and cannot be read back at the default limits.
 pub struct Maker<W: Write> {
     out: W,
     limits: Limits,
@@ -290,6 +300,13 @@ impl<W: Write> Maker<W> {
                 }
             }
         }
+        if size > MAX_OCTAL {
+            return Err(Error::TooLarge {
+                name: path,
+                size,
+                max: MAX_OCTAL,
+            });
+        }
         if size > self.limits.max_entry {
             return Err(Error::TooLarge {
                 name: path,
@@ -323,8 +340,10 @@ fn io_error(e: io::Error) -> Error {
     Error::Io(e.to_string())
 }
 
-/// Whether a symbolic link at `path` may point at `target`: a relative path
-/// of plain names that never climbs above the archive's root.
+/// Whether a symbolic link at `path` may point at `target`: `..` parts only
+/// at the front, no more than the link's folder is deep, then plain names; no
+/// `.` part. Counting `..` anywhere would let a chain escape: `up` to `.`,
+/// then `esc` to `up/..`, is the root's parent once extracted.
 fn link_ok(path: &str, target: &str) -> Result<(), &'static str> {
     if target.is_empty() {
         return Err("it is empty");
@@ -339,17 +358,19 @@ fn link_ok(path: &str, target: &str) -> Result<(), &'static str> {
         return Err("it has a control character");
     }
     // The link's own folder is as deep as its name has parents.
-    let mut depth = path.matches('/').count() as i64;
+    let depth = path.matches('/').count();
+    let (mut ups, mut plain) = (0, false);
     for part in target.split('/') {
         match part {
             "" => return Err("it has an empty part"),
-            "." => {}
-            ".." => depth -= 1,
-            _ => depth += 1,
+            "." => return Err("it has a . part"),
+            ".." if plain => return Err("it has a .. after a name"),
+            ".." => ups += 1,
+            _ => plain = true,
         }
-        if depth < 0 {
-            return Err("it climbs out of the archive");
-        }
+    }
+    if ups > depth {
+        return Err("it climbs out of the archive");
     }
     Ok(())
 }

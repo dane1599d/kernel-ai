@@ -372,6 +372,12 @@ fn modes_times_and_links_that_cannot_be_stored_are_refused() {
         "../x",
         "a/../../x",
         "a//b",
+        ".",
+        "./x",
+        "x/.",
+        "x/../y",
+        "a/..",
+        "up/..",
         "t\0",
         "a/",
         "x\n",
@@ -383,14 +389,39 @@ fn modes_times_and_links_that_cannot_be_stored_are_refused() {
             "{target:?}: {r:?}"
         );
     }
-    for target in ["x", "./x", "a/b/c", "x/../y"] {
-        m.symlink(&format!("d/{}", target.len()), 0o777, 1, target)
-            .unwrap();
+    for (i, target) in ["x", "a/b/c", "x.y/z"].into_iter().enumerate() {
+        m.symlink(&format!("d/{i}"), 0o777, 1, target).unwrap();
     }
     m.symlink("d/up", 0o777, 1, "../x").unwrap();
     m.symlink("d/e/up2", 0o777, 1, "../../x").unwrap();
     assert!(m.symlink("d/e2/up3", 0o777, 1, "../../../x").is_err());
     assert!(m.symlink("d/long", 0o777, 1, &"t".repeat(1025)).is_err());
+}
+
+#[test]
+fn a_chain_of_links_cannot_climb_out() {
+    // `up` to `.`, then `esc` to `up/..`: the root's parent once extracted.
+    let mut m = maker();
+    assert!(matches!(
+        m.symlink("up", 0o777, 1, "."),
+        Err(Error::Field { field: "link", .. })
+    ));
+    m.symlink("up", 0o777, 1, "x").unwrap();
+    assert!(matches!(
+        m.symlink("esc", 0o777, 1, "up/.."),
+        Err(Error::Field { field: "link", .. })
+    ));
+    // `d` to `a/..` is `.` again, and `d/..` after it climbs.
+    assert!(m.symlink("d", 0o777, 1, "a/..").is_err());
+    assert!(m.symlink("e", 0o777, 1, "d/..").is_err());
+    // Leading `..` counted against the link's depth is all that is left.
+    m.dir("p", 0o755, 1).unwrap();
+    m.dir("p/q", 0o755, 1).unwrap();
+    m.symlink("p/q/ok", 0o777, 1, "../../x").unwrap();
+    m.symlink("p/ok2", 0o777, 1, "../x/y").unwrap();
+    assert!(m.symlink("p/q/bad", 0o777, 1, "../../../x").is_err());
+    assert!(m.symlink("p/bad2", 0o777, 1, "../../x").is_err());
+    assert!(m.symlink("p/bad3", 0o777, 1, "../x/../y").is_err());
 }
 
 #[test]
@@ -444,70 +475,55 @@ fn size_field(head: &[u8], n: usize) -> &[u8] {
 }
 
 #[test]
-fn eight_gib_less_one_is_ustar_and_eight_gib_is_pax() {
+fn eight_gib_less_one_is_ustar_and_eight_gib_is_refused_for_now() {
     let big = Limits {
         max_entry: u64::MAX,
         max_total: u64::MAX,
         ..Limits::default()
     };
     let eight = 8u64 << 30;
-    for (size, pax) in [(eight - 1, false), (eight, true), (eight + 512, true)] {
-        let sink = Head {
-            head: Vec::new(),
-            keep: 4 * BLOCK,
-            total: 0,
-        };
-        let mut m = Maker::new(sink, big);
-        m.file("f", 0o644, 1, size, &mut Zeros(size)).unwrap();
-        let sink = m.finish().unwrap();
-        let head = &sink.head;
-        // Headers, the data padded to blocks, and the end.
-        let pad = size.div_ceil(512) * 512;
-        let headers = if pax { 3 } else { 1 } * BLOCK as u64;
-        assert_eq!(sink.total, headers + pad + 2 * BLOCK as u64, "{size}");
-        if pax {
-            assert_eq!(head[156], b'x');
-            let records = String::from_utf8_lossy(&head[BLOCK..2 * BLOCK]);
-            assert!(records.contains(&format!(" size={size}\n")), "{records}");
-            assert_eq!(head[2 * BLOCK + 156], b'0');
-            // The ustar field is its largest; the pax record is the size.
-            assert_eq!(size_field(head, 2), b"77777777777");
-            // kaitar's reader wants a pax size to be the header's, so it
-            // refuses this one by name, though it read the record.
-            let r = Archive::open(&head[..], big).err();
-            assert_eq!(r, Some(Error::PaxSize { name: "f".into() }), "{size}");
-        } else {
-            assert_eq!(head[156], b'0');
-            assert_eq!(size_field(head, 0), b"77777777777");
-            assert!(head.len() >= BLOCK);
-            // The reader sees the size, and the data after it is cut.
-            let r = Archive::open(&head[..], big).err();
-            assert_eq!(r, Some(Error::Truncated), "{size}");
-            let small = Limits {
-                max_entry: 1 << 30,
-                ..big
-            };
-            assert_eq!(
-                Archive::open(&head[..], small).err(),
-                Some(Error::TooLarge {
-                    name: "f".into(),
-                    size,
-                    max: 1 << 30
-                })
-            );
-        }
+    let size = eight - 1;
+    let sink = Head {
+        head: Vec::new(),
+        keep: 4 * BLOCK,
+        total: 0,
+    };
+    let mut m = Maker::new(sink, big);
+    m.file("f", 0o644, 1, size, &mut Zeros(size)).unwrap();
+    let sink = m.finish().unwrap();
+    let head = &sink.head;
+    // One header, the data padded to blocks, and the end.
+    assert_eq!(sink.total, BLOCK as u64 + eight + 2 * BLOCK as u64);
+    assert_eq!(head[156], b'0');
+    assert_eq!(size_field(head, 0), b"77777777777");
+    // The reader sees the size, and the data after it is cut.
+    assert_eq!(Archive::open(&head[..], big).err(), Some(Error::Truncated));
+    let small = Limits {
+        max_entry: 1 << 30,
+        ..big
+    };
+    assert_eq!(
+        Archive::open(&head[..], small).err(),
+        Some(Error::TooLarge {
+            name: "f".into(),
+            size,
+            max: 1 << 30
+        })
+    );
+    // 8 GiB and up: the reader would refuse it (PaxSize), so the writer does,
+    // at any limits, before it reads a byte.
+    for size in [eight, eight + 512, u64::MAX] {
+        let mut m = Maker::new(Vec::new(), big);
+        assert_eq!(
+            m.file("f", 0o644, 1, size, &mut Zeros(0)),
+            Err(Error::TooLarge {
+                name: "f".into(),
+                size,
+                max: eight - 1
+            })
+        );
+        assert_eq!(m.finish().unwrap().len(), 2 * BLOCK);
     }
-}
-
-#[test]
-fn eight_gib_is_refused_at_the_default_limits() {
-    let mut m = maker();
-    let eight = 8u64 << 30;
-    assert!(matches!(
-        m.file("f", 0o644, 1, eight, &mut Zeros(eight)),
-        Err(Error::TooLarge { .. })
-    ));
-    assert_eq!(m.finish().unwrap().len(), 2 * BLOCK);
 }
 
 #[test]
