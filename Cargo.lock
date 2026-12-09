@@ -1781,6 +1781,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaialarm"
+version = "0.1.0-dev"
+dependencies = [
+ "tzcore",
+]
+
+[[package]]
 name = "kaiaudio"
 version = "0.1.0-dev"
 dependencies = [
