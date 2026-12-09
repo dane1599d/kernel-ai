@@ -121,7 +121,7 @@ fn reading_a_file_back_allocates_nothing_when_the_buffer_is_warm() {
     let mut buf = Vec::with_capacity(4096);
     let (n, calls, _) = count(|| {
         let mut n = 0;
-        p.read_file(&out[..], &p.entries[0], &mut buf, |c| -> Result<(), ()> {
+        p.read_file(&out[..], 0, &mut buf, |c| -> Result<(), ()> {
             n += c.len();
             Ok(())
         })

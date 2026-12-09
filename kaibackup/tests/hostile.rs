@@ -3,13 +3,13 @@
 
 mod common;
 use common::*;
-use kaibackup::{Error, Limits, Source, verify};
+use kaibackup::{Error, Limits, ReadError, Source, verify};
 
 #[test]
 fn every_prefix_of_a_stream_is_refused_and_only_the_whole_is_taken() {
     let s = sample(lim());
     for n in 0..s.len() {
-        assert!(plan(&s[..n]).is_err(), "prefix {n}");
+        assert_eq!(refused(&s[..n]), Error::Truncated, "prefix {n}");
     }
     assert!(plan(&s).is_ok());
     assert_eq!(refused(&s[..s.len() - 1]), Error::Truncated);
@@ -20,7 +20,7 @@ fn every_prefix_of_a_stream_is_refused_and_only_the_whole_is_taken() {
 fn every_flipped_bit_is_refused() {
     let s = sample(lim());
     for i in 0..s.len() {
-        for bit in [0x01, 0x80] {
+        for bit in [1u8, 2, 4, 8, 16, 32, 64, 128] {
             let mut t = s.clone();
             t[i] ^= bit;
             assert!(plan(&t).is_err(), "byte {i} bit {bit:#x}");
@@ -88,18 +88,17 @@ fn a_size_that_disagrees_with_the_chunks() {
     // Fewer: the next thing read is not a chunk.
     let mut r = Raw::new();
     r.file("f", 8).chunk(b"1234");
-    let e = refused(&r.end());
-    assert!(
-        matches!(e, Error::BadChunk | Error::SizeMismatch | Error::Truncated),
-        "{e:?}"
-    );
-    // A size with no chunks at all, and a size of zero with a chunk after.
+    // (The trailer's tag and count read as a chunk length, 510, over the 4 left.)
+    assert_eq!(refused(&r.end()), Error::SizeMismatch);
+    // A size with no chunks at all.
     let mut r = Raw::new();
     r.file("f", 1);
-    assert!(plan(&r.end()).is_err());
+    assert_eq!(refused(&r.end()), Error::SizeMismatch);
+    // A size of zero with a chunk after: the chunk reads as an entry whose
+    // mode is over 12 bits.
     let mut r = Raw::new();
     r.file("f", 0).chunk(b"x");
-    assert!(plan(&r.end()).is_err());
+    assert_eq!(refused(&r.end()), Error::BadMode);
     // A zero-length chunk is not a way to stall.
     let mut r = Raw::new();
     r.file("f", 1).chunk(b"");
@@ -123,7 +122,7 @@ fn the_root_covers_the_entries() {
     // A stream whose chunk hashes are fine but whose mode was changed.
     let s = sample(lim());
     let mut t = s.clone();
-    t[13 + 1] ^= 0x01; // the first entry's mode (0o755 -> 0o754)
+    t[13] ^= 0x01; // the first entry's mode, 0o755 -> 0o754
     assert_eq!(refused(&t), Error::RootMismatch);
 }
 
@@ -138,8 +137,8 @@ fn a_size_of_two_to_the_63_and_the_caps() {
     // Within the file cap and no chunks: the stream ends first.
     let mut r = Raw::new();
     r.file("f", 1 << 40);
-    let e = refused(&r.end());
-    assert!(matches!(e, Error::BadChunk | Error::Truncated), "{e:?}");
+    // The trailer's tag and count read as a chunk length of 510: not there.
+    assert_eq!(refused(&r.end()), Error::Truncated);
     // The total over all files.
     let l = Limits {
         max_file: 100,
@@ -157,11 +156,7 @@ fn a_chunk_length_is_checked_before_anything_is_made_for_it() {
         let mut r = Raw::new();
         r.file("f", 1 << 30);
         r.b.extend_from_slice(&n.to_le_bytes());
-        let e = refused(&r.end());
-        assert!(
-            matches!(e, Error::BadChunk | Error::SizeMismatch),
-            "{n}: {e:?}"
-        );
+        assert_eq!(refused(&r.end()), Error::BadChunk, "{n}");
     }
     // A length within the caps but longer than the stream.
     let mut r = Raw::new();
@@ -267,16 +262,197 @@ fn a_source_that_fails_is_an_error_not_a_panic() {
     assert_eq!(verify(&Liar(&s), &lim()).unwrap_err(), Error::TrailingBytes);
 }
 
+/// The sample's second chunk (`world`) and its hash, as a range.
+fn world(s: &[u8]) -> usize {
+    s.windows(5).position(|w| w == b"world").unwrap()
+}
+
 #[test]
-fn the_data_changing_after_verifying_is_caught_when_read() {
+fn a_source_rewritten_after_verifying_is_refused_when_read() {
     let s = sample(lim());
     let p = plan(&s).unwrap();
+    let read = |t: &[u8], i: usize| {
+        let mut got = vec![];
+        let r = p.read_file(t, i, &mut vec![], |c| -> Result<(), ()> {
+            got.extend_from_slice(c);
+            Ok(())
+        });
+        (r, got)
+    };
+    assert_eq!(read(&s, 1).0, Ok(()));
+    // A chunk and its own hash rewritten: each chunk is fine, the file is not.
     let mut t = s.clone();
-    let at = t.windows(5).position(|w| w == b"world").unwrap();
-    t[at] ^= 1;
-    let mut buf = vec![];
-    let r = p.read_file(&t[..], &p.entries[1], &mut buf, |_| -> Result<(), ()> {
+    let at = world(&t);
+    t[at..at + 5].copy_from_slice(b"EVIL!");
+    t[at + 5..at + 37].copy_from_slice(&sha(b"EVIL!"));
+    let (r, got) = read(&t, 1);
+    assert_eq!(r, Err(ReadError::Backup(Error::Changed)));
+    // What the sink saw before the refusal is provisional.
+    assert_eq!(got, b"helloEVIL!");
+    // Two chunks merged into one with its own hash.
+    let c1 = s.windows(5).position(|w| w == b"hello").unwrap() - 4;
+    let end = at + 5 + 32;
+    let mut t = s[..c1].to_vec();
+    t.extend_from_slice(&10u32.to_le_bytes());
+    t.extend_from_slice(b"helloworld");
+    t.extend_from_slice(&sha(b"helloworld"));
+    t.extend_from_slice(&s[end..]);
+    assert_eq!(read(&t, 1).0, Err(ReadError::Backup(Error::Changed)));
+    // The length field changed (a chunk cut in two keeps its bytes).
+    let mut t = s.clone();
+    t[c1] = 4;
+    assert!(read(&t, 1).0.is_err());
+}
+
+#[test]
+fn chunks_swapped_between_files_are_refused_when_read() {
+    let mut out = vec![];
+    let mut e = kaibackup::Encoder::new(lim(), |b| out.extend_from_slice(b));
+    e.file("one", 0o644, 0, 8).unwrap();
+    e.data(b"AAAA").unwrap();
+    e.data(b"BBBB").unwrap();
+    e.file("two", 0o644, 0, 8).unwrap();
+    e.data(b"CCCC").unwrap();
+    e.data(b"DDDD").unwrap();
+    e.finish().unwrap();
+    let p = plan(&out).unwrap();
+    let off = |i: usize| match p.entries[i].kind {
+        kaibackup::Kind::File { data, .. } => data as usize,
+        _ => unreachable!(),
+    };
+    let (a, b) = (off(0), off(1));
+    let mut t = out.clone();
+    t[a..a + 80].copy_from_slice(&out[b..b + 80]);
+    t[b..b + 80].copy_from_slice(&out[a..a + 80]);
+    for i in [0, 1] {
+        let r = p.read_file(&t[..], i, &mut vec![], |_| -> Result<(), ()> { Ok(()) });
+        assert_eq!(r, Err(ReadError::Backup(Error::Changed)), "file {i}");
+    }
+    // Only the chunks' order within a file swapped.
+    let mut t = out.clone();
+    t[a..a + 40].copy_from_slice(&out[a + 40..a + 80]);
+    t[a + 40..a + 80].copy_from_slice(&out[a..a + 40]);
+    let r = p.read_file(&t[..], 0, &mut vec![], |_| -> Result<(), ()> { Ok(()) });
+    assert_eq!(r, Err(ReadError::Backup(Error::Changed)));
+    assert_eq!(
+        p.read_file(&out[..], 0, &mut vec![], |_| -> Result<(), ()> { Ok(()) }),
         Ok(())
-    });
-    assert_eq!(r, Err(kaibackup::ReadError::Backup(Error::ChunkHash)));
+    );
+}
+
+#[test]
+fn read_file_takes_an_index_of_a_file() {
+    let s = sample(lim());
+    let p = plan(&s).unwrap();
+    for i in [0usize, 3, 4, usize::MAX] {
+        // A directory, a symlink, and past the end.
+        let r = p.read_file(&s[..], i, &mut vec![], |_| -> Result<(), ()> { Ok(()) });
+        assert_eq!(r, Err(ReadError::Backup(Error::BadIndex)), "{i}");
+    }
+}
+
+#[test]
+fn the_root_catches_a_reorder_a_swap_a_flip_and_a_drop() {
+    let build = |names: &[&str]| {
+        let mut r = Raw::new();
+        for n in names {
+            r.dir(n);
+        }
+        r
+    };
+    let ab = build(&["a", "b"]);
+    let root = sha(&ab.b);
+    let ba = build(&["b", "a"]);
+    assert_eq!(refused(&ba.end_with(2, Some(root))), Error::RootMismatch);
+    assert!(plan(&ba.end()).is_ok());
+    // The last entry dropped, the count fixed, the old root kept.
+    let a = build(&["a"]);
+    assert_eq!(refused(&a.end_with(1, Some(root))), Error::RootMismatch);
+    // An mtime flipped (the 8 bytes after the tag and the mode).
+    let s = sample(lim());
+    let mut t = s.clone();
+    t[12 + 1 + 4] ^= 0x10;
+    assert_eq!(refused(&t), Error::RootMismatch);
+    // Two files' chunks swapped, every hash inside them still good.
+    let mut r = Raw::new();
+    r.file("p", 3).chunk(b"abc").file("q", 3).chunk(b"xyz");
+    let good = r.end();
+    let a = good.windows(3).position(|w| w == b"abc").unwrap() - 4;
+    let b = good.windows(3).position(|w| w == b"xyz").unwrap() - 4;
+    let mut t = good.clone();
+    t[a..a + 39].copy_from_slice(&good[b..b + 39]);
+    t[b..b + 39].copy_from_slice(&good[a..a + 39]);
+    assert_eq!(refused(&t), Error::RootMismatch);
+}
+
+#[test]
+fn the_root_comes_out_of_the_writer_and_the_plan() {
+    let mut out = vec![];
+    let mut e = kaibackup::Encoder::new(lim(), |b| out.extend_from_slice(b));
+    e.dir("a", 0, 0).unwrap();
+    let (n, root) = e.finish().unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(&out[out.len() - 32..], &root);
+    assert_eq!(plan(&out).unwrap().root, root);
+}
+
+#[test]
+fn lengths_that_do_not_fit_their_fields_are_refused_not_cut() {
+    let l = Limits {
+        max_path: 70_000,
+        ..lim()
+    };
+    let long = ["x".repeat(100).as_str(); 700].join("/");
+    assert!(long.len() > 65_535);
+    let mut e = kaibackup::Encoder::new(l, |_| {});
+    assert_eq!(e.dir(&long, 0, 0), Err(Error::BadPath));
+    let mut e = kaibackup::Encoder::new(l, |_| {});
+    e.dir("d", 0, 0).unwrap();
+    assert_eq!(e.symlink("l", &long, 0, 0), Err(Error::BadTarget));
+    // The cap is in effect for the reader too, whatever the limit says.
+    let mut r = Raw::new();
+    r.dir("d");
+    assert!(verify(&r.end()[..], &l).is_ok());
+}
+
+#[test]
+fn a_chunk_size_of_zero_is_refused_not_looped_on() {
+    let l = Limits {
+        max_chunk: 0,
+        ..lim()
+    };
+    let mut e = kaibackup::Encoder::new(l, |_| {});
+    e.file("f", 0, 0, 3).unwrap();
+    assert_eq!(e.data(b"abc"), Err(Error::BadChunk));
+    // A reader with it refuses any file data.
+    let mut r = Raw::new();
+    r.file("f", 1).chunk(b"x");
+    assert_eq!(verify(&r.end()[..], &l).unwrap_err(), Error::BadChunk);
+}
+
+#[test]
+fn names_that_fold_to_one_are_refused_before_any_write() {
+    // On a case-insensitive file system a/l is the link a/L, and a/l/x lands
+    // outside the root.
+    let mut r = Raw::new();
+    r.dir("a").link("a/L", "..").dir("a/l").file("a/l/x", 0);
+    assert_eq!(refused(&r.end()), Error::Duplicate);
+    let mut r = Raw::new();
+    r.dir("a").dir("A");
+    assert_eq!(refused(&r.end()), Error::Duplicate);
+    // A parent found by its folded name is still the same kind of entry.
+    let mut r = Raw::new();
+    r.file("a", 0).file("A/b", 0);
+    assert_eq!(refused(&r.end()), Error::UnderFile);
+    // Off, only exact duplicates: the restorer then owns the folding.
+    let l = Limits {
+        fold_case: false,
+        ..lim()
+    };
+    let mut r = Raw::new();
+    r.dir("a").dir("A");
+    assert_eq!(verify(&r.end()[..], &l).unwrap().entries.len(), 2);
+    let mut e = kaibackup::Encoder::new(lim(), |_| {});
+    e.dir("a", 0, 0).unwrap();
+    assert_eq!(e.dir("A", 0, 0), Err(Error::Duplicate));
 }

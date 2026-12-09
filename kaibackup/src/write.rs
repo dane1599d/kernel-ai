@@ -31,7 +31,7 @@ impl<F: FnMut(&[u8])> Encoder<F> {
         let mut e = Encoder {
             out,
             hash: Sha256::new(),
-            tree: Tree::default(),
+            tree: Tree::new(lim.fold_case),
             lim,
             count: 0,
             path_bytes: 0,
@@ -121,6 +121,9 @@ impl<F: FnMut(&[u8])> Encoder<F> {
 
     /// The next bytes of the open file, cut into chunks of at most `max_chunk`.
     pub fn data(&mut self, mut d: &[u8]) -> Result<(), Error> {
+        if self.lim.max_chunk == 0 {
+            return Err(Error::BadChunk);
+        }
         if d.len() as u64 > self.open {
             return Err(Error::SizeMismatch);
         }
@@ -137,8 +140,9 @@ impl<F: FnMut(&[u8])> Encoder<F> {
         Ok(())
     }
 
-    /// Ends the stream with its trailer; returns the entry count.
-    pub fn finish(mut self) -> Result<u64, Error> {
+    /// Ends the stream with its trailer; returns the entry count and the
+    /// root hash (keep or sign it apart from the stream).
+    pub fn finish(mut self) -> Result<(u64, [u8; 32]), Error> {
         if self.done || self.open > 0 {
             return Err(Error::SizeMismatch);
         }
@@ -147,6 +151,6 @@ impl<F: FnMut(&[u8])> Encoder<F> {
         (self.out)(&[TAG_END]);
         (self.out)(&self.count.to_le_bytes());
         (self.out)(&root);
-        Ok(self.count)
+        Ok((self.count, root))
     }
 }

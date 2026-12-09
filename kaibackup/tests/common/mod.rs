@@ -20,7 +20,7 @@ pub fn sample(l: Limits) -> Vec<u8> {
     e.data(b"world").unwrap();
     e.file("e", 0o600, 0, 0).unwrap();
     e.symlink("d/l", "../e", 0o777, 7).unwrap();
-    assert_eq!(e.finish(), Ok(4));
+    assert_eq!(e.finish().map(|f| f.0), Ok(4));
     out
 }
 

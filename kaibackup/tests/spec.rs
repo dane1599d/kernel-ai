@@ -62,22 +62,18 @@ fn a_round_trip_gives_the_entries_and_the_data() {
     );
     let mut got = vec![];
     let mut buf = vec![];
-    p.read_file(&s[..], &p.entries[1], &mut buf, |c| -> Result<(), ()> {
+    p.read_file(&s[..], 1, &mut buf, |c| -> Result<(), ()> {
         got.push(c.to_vec());
         Ok(())
     })
     .unwrap();
     assert_eq!(got, [b"hello".to_vec(), b"world".to_vec()]);
     // An empty file has no chunks; a directory has no data to read.
-    p.read_file(&s[..], &p.entries[2], &mut buf, |_| -> Result<(), ()> {
-        panic!()
-    })
-    .unwrap();
+    p.read_file(&s[..], 2, &mut buf, |_| -> Result<(), ()> { panic!() })
+        .unwrap();
     assert_eq!(
-        p.read_file(&s[..], &p.entries[0], &mut buf, |_| -> Result<(), ()> {
-            Ok(())
-        }),
-        Err(ReadError::Backup(Error::Order))
+        p.read_file(&s[..], 0, &mut buf, |_| -> Result<(), ()> { Ok(()) }),
+        Err(ReadError::Backup(Error::BadIndex))
     );
 }
 
@@ -94,15 +90,10 @@ fn the_writer_cuts_data_at_the_chunk_size() {
     e.finish().unwrap();
     let p = verify(&out[..], &l).unwrap();
     let mut sizes = vec![];
-    p.read_file(
-        &out[..],
-        &p.entries[0],
-        &mut vec![],
-        |c| -> Result<(), ()> {
-            sizes.push(c.len());
-            Ok(())
-        },
-    )
+    p.read_file(&out[..], 0, &mut vec![], |c| -> Result<(), ()> {
+        sizes.push(c.len());
+        Ok(())
+    })
     .unwrap();
     assert_eq!(sizes, [4, 4, 2]);
     // A reader with a smaller ceiling refuses the same stream.
@@ -123,7 +114,7 @@ fn the_writer_cuts_data_at_the_chunk_size() {
 fn a_sink_error_stops_the_read() {
     let s = sample(lim());
     let p = plan(&s).unwrap();
-    let r = p.read_file(&s[..], &p.entries[1], &mut vec![], |_| Err("full"));
+    let r = p.read_file(&s[..], 1, &mut vec![], |_| Err("full"));
     assert_eq!(r, Err(ReadError::Sink("full")));
 }
 
@@ -296,7 +287,9 @@ fn the_writer_keeps_its_order() {
 fn an_empty_stream_is_a_header_and_a_trailer() {
     let mut out = vec![];
     assert_eq!(
-        Encoder::new(lim(), |b| out.extend_from_slice(b)).finish(),
+        Encoder::new(lim(), |b| out.extend_from_slice(b))
+            .finish()
+            .map(|f| f.0),
         Ok(0)
     );
     assert_eq!(out.len(), 12 + 1 + 8 + 32);

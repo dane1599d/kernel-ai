@@ -41,10 +41,13 @@ impl Source for [u8] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     Dir,
-    /// `data` is where the file's first chunk starts in the stream.
+    /// `data` is where the file's first chunk starts in the stream; `digest`
+    /// is the SHA-256 over each chunk's length and hash as `verify` read
+    /// them, which [`Plan::read_file`] holds the source to.
     File {
         size: u64,
         data: u64,
+        digest: [u8; 32],
     },
     Symlink {
         target: String,
@@ -60,13 +63,16 @@ pub struct Entry {
 }
 
 /// A verified stream's entries, in stream order (a directory before what is
-/// in it). Applying them is the caller's; each one's path is safe to join to
-/// a restore root, with the links and parents as the module doc says.
+/// in it). Applying them is the caller's, and the crate's doc says how: the
+/// paths are only safe to join to a restore root as it describes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub entries: Vec<Entry>,
     /// Bytes of file data in all.
     pub total: u64,
+    /// The stream's root hash. The stream resists tampering only if a caller
+    /// keeps (or signs) this apart from it.
+    pub root: [u8; 32],
     lim: Limits,
 }
 
@@ -145,7 +151,8 @@ pub fn verify<S: Source + ?Sized>(src: &S, lim: &Limits) -> Result<Plan, Error> 
     if rd.u16()? != 0 {
         return Err(Error::BadFlags);
     }
-    let mut tree = Tree::default();
+    let mut tree = Tree::new(lim.fold_case);
+    let pcap = lim.path_cap();
     let mut entries: Vec<Entry> = Vec::new();
     let (mut path_bytes, mut total) = (0u64, 0u64);
     let mut buf: Vec<u8> = Vec::new();
@@ -167,12 +174,12 @@ pub fn verify<S: Source + ?Sized>(src: &S, lim: &Limits) -> Result<Plan, Error> 
         }
         let mtime = rd.u64(true)? as i64;
         let n = rd.u16()?;
-        let path = rd.string(n, lim.max_path, Error::BadPath)?;
+        let path = rd.string(n, pcap, Error::BadPath)?;
         let (k, kind) = match tag {
             TAG_DIR => (K::Dir, Kind::Dir),
             TAG_LINK => {
                 let n = rd.u16()?;
-                let target = rd.string(n, lim.max_path, Error::BadTarget)?;
+                let target = rd.string(n, pcap, Error::BadTarget)?;
                 (K::Link, Kind::Symlink { target })
             }
             _ => {
@@ -180,7 +187,14 @@ pub fn verify<S: Source + ?Sized>(src: &S, lim: &Limits) -> Result<Plan, Error> 
                 if size > lim.max_file {
                     return Err(Error::FileTooBig);
                 }
-                (K::File, Kind::File { size, data: rd.pos })
+                (
+                    K::File,
+                    Kind::File {
+                        size,
+                        data: rd.pos,
+                        digest: [0; 32],
+                    },
+                )
             }
         };
         let target = match &kind {
@@ -192,7 +206,10 @@ pub fn verify<S: Source + ?Sized>(src: &S, lim: &Limits) -> Result<Plan, Error> 
             return Err(Error::PathBytes);
         }
         tree.add(&path, k, target, lim)?;
-        if let Kind::File { size, .. } = kind {
+        let mut kind = kind;
+        if let Kind::File { size, digest, .. } = &mut kind {
+            let size = *size;
+            let mut fd = Sha256::new();
             total = total
                 .checked_add(size)
                 .filter(|t| *t <= lim.max_total)
@@ -217,8 +234,11 @@ pub fn verify<S: Source + ?Sized>(src: &S, lim: &Limits) -> Result<Plan, Error> 
                 if <[u8; 32]>::from(Sha256::digest(&buf)) != h {
                     return Err(Error::ChunkHash);
                 }
+                fd.update(n.to_le_bytes());
+                fd.update(h);
                 left -= u64::from(n);
             }
+            *digest = fd.finalize().into();
         }
         entries.push(Entry {
             path,
@@ -243,24 +263,35 @@ pub fn verify<S: Source + ?Sized>(src: &S, lim: &Limits) -> Result<Plan, Error> 
     Ok(Plan {
         entries,
         total,
+        root: stored,
         lim: *lim,
     })
 }
 
 impl Plan {
-    /// Gives a file's data in its chunks, each hash checked again; the
-    /// source may have changed since [`verify`]. `buf` is the working space.
+    /// Gives the data of file `index` (of [`Plan::entries`]) in its chunks.
+    /// The source is read again and held to what [`verify`] saw: each chunk's
+    /// hash, and at the end a digest over every chunk's length and hash, so a
+    /// source rewritten since (a chunk and its hash, chunks merged, chunks
+    /// swapped with another file's) is [`Error::Changed`]. What the sink has
+    /// been given stays provisional until this returns `Ok`: write to a
+    /// temporary file and rename it only then. `buf` is the working space.
     pub fn read_file<S: Source + ?Sized, E>(
         &self,
         src: &S,
-        entry: &Entry,
+        index: usize,
         buf: &mut Vec<u8>,
         mut sink: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), ReadError<E>> {
-        let Kind::File { size, data } = entry.kind else {
-            return Err(ReadError::Backup(Error::Order));
+        let Some(Entry {
+            kind: Kind::File { size, data, digest },
+            ..
+        }) = self.entries.get(index)
+        else {
+            return Err(ReadError::Backup(Error::BadIndex));
         };
-        let (mut pos, mut left) = (data, size);
+        let (mut pos, mut left) = (*data, *size);
+        let mut fd = Sha256::new();
         while left > 0 {
             let mut l = [0; 4];
             if !src.read_at(pos, &mut l) {
@@ -268,7 +299,7 @@ impl Plan {
             }
             let n = u32::from_le_bytes(l);
             if n == 0 || n > self.lim.max_chunk || u64::from(n) > left {
-                return Err(ReadError::Backup(Error::BadChunk));
+                return Err(ReadError::Backup(Error::Changed));
             }
             buf.resize(n as usize, 0);
             let mut h = [0; 32];
@@ -278,9 +309,14 @@ impl Plan {
             if <[u8; 32]>::from(Sha256::digest(&buf[..])) != h {
                 return Err(ReadError::Backup(Error::ChunkHash));
             }
+            fd.update(l);
+            fd.update(h);
             sink(buf).map_err(ReadError::Sink)?;
             pos += 4 + u64::from(n) + 32;
             left -= u64::from(n);
+        }
+        if <[u8; 32]>::from(fd.finalize()) != *digest {
+            return Err(ReadError::Backup(Error::Changed));
         }
         Ok(())
     }

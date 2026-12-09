@@ -23,7 +23,7 @@ fn name_ok(n: &str) -> bool {
 
 /// The number of names, if `p` is a good path.
 fn path_depth(p: &str, lim: &Limits) -> Option<usize> {
-    if p.is_empty() || p.len() > lim.max_path {
+    if p.is_empty() || p.len() > lim.path_cap() {
         return None;
     }
     let mut n = 0;
@@ -39,7 +39,7 @@ fn path_depth(p: &str, lim: &Limits) -> Option<usize> {
 /// A target: `..` names (at most `depth`, the symlink's directory's depth),
 /// then plain names.
 fn target_ok(t: &str, depth: usize, lim: &Limits) -> bool {
-    if t.is_empty() || t.len() > lim.max_path {
+    if t.is_empty() || t.len() > lim.path_cap() {
         return false;
     }
     let mut ups = 0;
@@ -59,12 +59,27 @@ fn target_ok(t: &str, depth: usize, lim: &Limits) -> bool {
     ups <= depth
 }
 
-#[derive(Default)]
 pub(crate) struct Tree {
     m: BTreeMap<String, K>,
+    fold: bool,
 }
 
 impl Tree {
+    pub(crate) fn new(fold: bool) -> Self {
+        Tree {
+            m: BTreeMap::new(),
+            fold,
+        }
+    }
+
+    fn key(&self, p: &str) -> String {
+        if self.fold {
+            p.to_ascii_lowercase()
+        } else {
+            p.into()
+        }
+    }
+
     /// Checks and records one entry.
     pub(crate) fn add(
         &mut self,
@@ -79,7 +94,8 @@ impl Tree {
         {
             return Err(Error::BadTarget);
         }
-        if let Some((parent, _)) = path.rsplit_once('/') {
+        let key = self.key(path);
+        if let Some((parent, _)) = key.rsplit_once('/') {
             match self.m.get(parent) {
                 Some(K::Dir) => {}
                 Some(K::File) => return Err(Error::UnderFile),
@@ -87,10 +103,10 @@ impl Tree {
                 None => return Err(Error::MissingParent),
             }
         }
-        if self.m.contains_key(path) {
+        if self.m.contains_key(&key) {
             return Err(Error::Duplicate);
         }
-        self.m.insert(path.into(), k);
+        self.m.insert(key, k);
         Ok(())
     }
 }
