@@ -1062,6 +1062,7 @@ dependencies = [
  "sha2 0.11.1",
  "surfabi",
  "termcore",
+ "textsafe",
 ]
 
 [[package]]
@@ -1218,6 +1219,13 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
+name = "fatformat"
+version = "0.1.0-dev"
+dependencies = [
+ "espfat",
+]
 
 [[package]]
 name = "fdeflate"
@@ -1781,6 +1789,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaialarm"
+version = "0.1.0-dev"
+dependencies = [
+ "tzcore",
+]
+
+[[package]]
 name = "kaiaudio"
 version = "0.1.0-dev"
 dependencies = [
@@ -1796,6 +1811,13 @@ dependencies = [
  "sha2 0.11.1",
  "textsafe",
  "zeroize",
+]
+
+[[package]]
+name = "kaibackup"
+version = "0.1.0-dev"
+dependencies = [
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -1877,6 +1899,10 @@ name = "kaiipp"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kailang"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kailink"
 version = "0.1.0-dev"
 dependencies = [
@@ -1886,10 +1912,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kailock"
+version = "0.1.0-dev"
+
+[[package]]
 name = "kaimail"
 version = "0.1.0-dev"
 dependencies = [
  "textsafe",
+]
+
+[[package]]
+name = "kaimbox"
+version = "0.1.0-dev"
+dependencies = [
+ "kaimail",
 ]
 
 [[package]]
@@ -1912,6 +1949,13 @@ version = "0.1.0-dev"
 dependencies = [
  "agentabi",
  "textsafe",
+]
+
+[[package]]
+name = "kaimix"
+version = "0.1.0-dev"
+dependencies = [
+ "libm",
 ]
 
 [[package]]
@@ -1943,6 +1987,13 @@ dependencies = [
  "webpki-roots",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "kainotify"
+version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
 ]
 
 [[package]]
@@ -1997,6 +2048,15 @@ name = "kaisse"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaitar"
+version = "0.1.0-dev"
+dependencies = [
+ "crc32fast",
+ "kaizip",
+ "miniz_oxide 0.9.1",
+]
+
+[[package]]
 name = "kaithumb"
 version = "0.1.0-dev"
 dependencies = [
@@ -2025,6 +2085,9 @@ version = "0.1.0-dev"
 [[package]]
 name = "kaiws"
 version = "0.1.0-dev"
+dependencies = [
+ "miniz_oxide 0.9.1",
+]
 
 [[package]]
 name = "kaizip"
@@ -2069,6 +2132,7 @@ dependencies = [
  "noto-sans-mono-bitmap",
  "nvme",
  "pci",
+ "rtc",
  "sched",
  "serde",
  "serde_json",
@@ -2887,6 +2951,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtc"
+version = "0.1.0-dev"
+dependencies = [
+ "tzcore",
+]
+
+[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3229,6 +3300,13 @@ dependencies = [
  "autocfg",
  "static_assertions",
  "version_check",
+]
+
+[[package]]
+name = "smbios"
+version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
 ]
 
 [[package]]
@@ -3909,6 +3987,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "weburl"
+version = "0.1.0-dev"
+
+[[package]]
 name = "weezl"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4153,6 +4235,7 @@ name = "xhci"
 version = "0.1.0-dev"
 dependencies = [
  "devkit",
+ "kaiscsi",
 ]
 
 [[package]]
@@ -4186,6 +4269,7 @@ dependencies = [
  "kaimem",
  "kainet",
  "kaipkg",
+ "kaiprofile",
  "kaituf",
  "linetable",
  "livecore",

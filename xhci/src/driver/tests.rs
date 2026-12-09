@@ -114,6 +114,10 @@ fn keyboard() -> Controller<FakeHal> {
         deferred: [None; super::DEFERRED],
         spare: [const { None }; super::SPARE_PAGES],
         service: super::ports::Service::Idle,
+        sticks: [const { None }; super::bulk::MAX_STICKS],
+        bulk_buffer: None,
+        bulk_timeout_ns: super::bulk::BULK_TIMEOUT_NS,
+        serial: 0,
     };
     controller.devices[0] = Some(device);
     controller.endpoints[0] = Some(endpoint);

@@ -1,7 +1,8 @@
-//! kaiaudio: Ogg Vorbis and FLAC to interleaved PCM, with tags and duration,
-//! under ceilings (P6 plan M-5, the host half).
+//! kaiaudio: Ogg Vorbis, FLAC, WAVE and AIFF to interleaved PCM, with tags and
+//! duration, under ceilings (P6 plan M-5, the host half).
 //!
-//! [`decode`] sniffs the container (`OggS` or `fLaC`), checks the bytes and the
+//! [`decode`] sniffs the container (`OggS`, `fLaC`, `RIFF`/`RIFX`/`RF64` +
+//! `WAVE`, `FORM` + `AIFF`/`AIFC`), checks the bytes and the
 //! header against [`Limits`] before any sample is made, and refuses a file that
 //! lies about itself: a header past a ceiling, a stream cut short, a FLAC whose
 //! `STREAMINFO` count is not what the frames hold. The header packets are
@@ -16,14 +17,21 @@
 //! comes back.
 //!
 //! Samples are `i32`, interleaved, at the stream's own depth ([`Audio::bits`]):
-//! a FLAC at 16 or 24 bits is bit-exact; Vorbis is decoded to 16 bits.
+//! a FLAC, WAVE or AIFF at 8 to 32 bits is bit-exact; Vorbis is decoded to 16
+//! bits; float WAVE and AIFC are 32-bit integers (`x * 2^31`, clamped). WAVE
+//! and AIFF have no codec, so [`Limits::max_frame`] does not apply to them; the
+//! rest of [`Limits`] does, and each chunk size is checked against the file
+//! before anything is made. See `wav.rs` and `aiff.rs` for what is accepted.
 //!
 //! Opus is not here: no Opus decoder under the free licence class (MIT,
 //! Apache, BSD, ISC, zlib) exists yet.
 
+mod aiff;
+mod chunk;
 mod flac;
 mod vguard;
 mod vorbis;
+mod wav;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
@@ -72,6 +80,8 @@ impl Default for Limits {
 pub enum Format {
     Flac,
     Vorbis,
+    Wav,
+    Aiff,
 }
 
 /// A tag: the key upper-cased (as Vorbis comments compare), the value as is.
@@ -93,6 +103,9 @@ pub struct Audio {
     pub samples: Vec<i32>,
     pub vendor: Option<String>,
     pub tags: Vec<Tag>,
+    /// WAVE's channel mask (`WAVE_FORMAT_EXTENSIBLE`), bit n for speaker n,
+    /// when the file gave a non-zero one; its bit count is `channels`.
+    pub channel_mask: Option<u32>,
 }
 
 impl Audio {
@@ -126,8 +139,9 @@ impl Audio {
 /// Why a file was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Neither `OggS` nor `fLaC` at the start, or an Ogg stream that is not
-    /// Vorbis (Opus, Theora, Speex).
+    /// None of the containers above at the start, an Ogg stream that is not
+    /// Vorbis (Opus, Theora, Speex), or a RIFF or FORM that is not WAVE or
+    /// AIFF/AIFC.
     Unsupported,
     /// A ceiling in [`Limits`], named.
     TooBig(&'static str),
@@ -143,7 +157,7 @@ pub enum Error {
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Error::Unsupported => f.write_str("not Ogg Vorbis or FLAC"),
+            Error::Unsupported => f.write_str("not Ogg Vorbis, FLAC, WAVE or AIFF"),
             Error::TooBig(what) => write!(f, "over the ceiling on {what}"),
             Error::Truncated => f.write_str("the file is cut short"),
             Error::Bad(why) => write!(f, "malformed: {why}"),
@@ -154,7 +168,7 @@ impl core::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Decodes `bytes`, Ogg Vorbis or FLAC, under `limits`.
+/// Decodes `bytes`, Ogg Vorbis, FLAC, WAVE or AIFF, under `limits`.
 pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
     if bytes.len() > limits.max_bytes {
         return Err(Error::TooBig("file bytes"));
@@ -162,6 +176,10 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Audio, Error> {
     let run = || match bytes {
         [b'f', b'L', b'a', b'C', ..] => flac::decode(bytes, limits),
         [b'O', b'g', b'g', b'S', ..] => vorbis::decode(bytes, limits),
+        [b'R', b'I', b'F', b'F' | b'X', ..] | [b'R', b'F', b'6', b'4', ..] => {
+            wav::decode(bytes, limits)
+        }
+        [b'F', b'O', b'R', b'M', ..] => aiff::decode(bytes, limits),
         _ => Err(Error::Unsupported),
     };
     // The codecs are not meant to panic on bad input; a panic is a refusal, not
@@ -196,4 +214,15 @@ pub(crate) fn keep_tag(tags: &mut Vec<Tag>, key: &str, value: &str, limits: &Lim
         key: key.to_ascii_uppercase(),
         value: value.to_owned(),
     });
+}
+
+/// A float sample as the 32-bit integer `round(clamp(x, -1, 1) * 2^31)` (the
+/// top of the range, 2^31, is held at `i32::MAX`); NaN is 0.
+pub(crate) fn float_to_i32(x: f64) -> i32 {
+    if x.is_nan() {
+        return 0;
+    }
+    (x.clamp(-1.0, 1.0) * 2_147_483_648.0)
+        .round()
+        .clamp(-2_147_483_648.0, 2_147_483_647.0) as i32
 }

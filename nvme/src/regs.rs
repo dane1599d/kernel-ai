@@ -25,6 +25,15 @@ pub const CC_ENABLE: u32 = 1;
 pub const CSTS_READY: u32 = 1;
 /// CSTS.CFS: the controller hit a fatal error.
 pub const CSTS_FATAL: u32 = 1 << 1;
+/// CC.SHN, the shutdown notification (bits 15:14): none, normal or abrupt.
+pub const CC_SHN_MASK: u32 = 3 << 14;
+pub const CC_SHN_NORMAL: u32 = 1 << 14;
+pub const CC_SHN_ABRUPT: u32 = 2 << 14;
+/// CSTS.SHST, the shutdown status (bits 3:2): normal operation, shutdown
+/// processing occurring, or shutdown processing complete.
+pub const CSTS_SHST_MASK: u32 = 3 << 2;
+pub const CSTS_SHST_OCCURRING: u32 = 1 << 2;
+pub const CSTS_SHST_COMPLETE: u32 = 2 << 2;
 
 /// What the driver reads from CAP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

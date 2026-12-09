@@ -1,0 +1,17 @@
+[package]
+name = "kainotify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The notification centre's model (D-2, the host half): what apps have posted,
+# who may post, how fast, and what is shown. The app id comes from the
+# caller's badge, never from what is posted, and the only thing a
+# notification can do is open its app. no_std with alloc, no dependencies;
+# host-tested.
+[lib]
+doctest = false
+
+[dependencies]
+textsafe = { path = "../textsafe" }

@@ -237,14 +237,22 @@ fn the_extensions() {
     for line in [
         "Sec-WebSocket-Extensions: x-foo",
         "Sec-WebSocket-Extensions: x-foo; level=1, x-bar",
-        "Sec-WebSocket-Extensions: ",
-        "Sec-WebSocket-Extensions: ,",
     ] {
         assert_eq!(
             check(&h, &reply("101", &good(&[line]))),
             Err(E::ExtensionNotOffered),
             "{line}"
         );
+    }
+    // An answer with no element (empty, or only commas and white space) is no
+    // extension: nothing was agreed, and nothing is refused.
+    for line in [
+        "Sec-WebSocket-Extensions: ",
+        "Sec-WebSocket-Extensions: ,",
+        "Sec-WebSocket-Extensions: , ",
+    ] {
+        let a = check(&h, &reply("101", &good(&[line]))).unwrap().unwrap();
+        assert_eq!(a.deflate, None, "{line}");
     }
     let two = good(&["Sec-WebSocket-Extensions: a", "Sec-WebSocket-Extensions: b"]);
     assert_eq!(check(&h, &reply("101", &two)), Err(E::ExtensionNotOffered));

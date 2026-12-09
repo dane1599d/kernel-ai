@@ -9,7 +9,27 @@ const MAX_CLUSTER: u32 = 0x0FFF_FFF6;
 /// FAT entries in one sector.
 pub(crate) const PER_SECTOR: u32 = (SECTOR / 4) as u32;
 
-/// A FAT32 volume's layout, read from its boot sector.
+/// Which FAT a volume has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FatKind {
+    Fat12,
+    Fat16,
+    Fat32,
+}
+
+impl FatKind {
+    /// The type the FAT specification gives a volume of `clusters` data
+    /// clusters, and nothing else: under 4085 is FAT12, under 65525 FAT16.
+    pub fn from_clusters(clusters: u32) -> FatKind {
+        match clusters {
+            0..4085 => FatKind::Fat12,
+            4085..MIN_CLUSTERS => FatKind::Fat16,
+            _ => FatKind::Fat32,
+        }
+    }
+}
+
+/// A FAT volume's layout, read from its boot sector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
     /// The volume's first sector on the disk.
@@ -30,11 +50,27 @@ pub struct Geometry {
     /// volume turns mirroring off (BPB_ExtFlags bit 7).
     pub first_fat: u32,
     pub used_fats: u32,
+    pub kind: FatKind,
+    /// FAT12 and FAT16: the entries of the fixed root directory, and the
+    /// sectors it takes after the FATs. Both are 0 on FAT32, whose root is a
+    /// chain (and `root_cluster` is 0 on FAT12 and FAT16, which have none).
+    pub root_entries: u32,
+    pub root_sectors: u32,
 }
 
 impl Geometry {
-    /// Reads the boot sector of a volume that starts at `start` and may hold at
-    /// most `room` sectors.
+    /// Reads the boot sector of a FAT12, FAT16 or FAT32 volume that starts at
+    /// `start` and may hold at most `room` sectors: a boot sector with a FAT
+    /// size in 16 bits is read as FAT12 or FAT16, any other as FAT32.
+    pub fn parse_any(s: &[u8; SECTOR], start: u64, room: u64) -> Result<Self, Error> {
+        match u16_at(s, 22) {
+            0 => Self::parse(s, start, room),
+            _ => crate::legacy::parse(s, start, room),
+        }
+    }
+
+    /// Reads the boot sector of a FAT32 volume that starts at `start` and may
+    /// hold at most `room` sectors.
     pub fn parse(s: &[u8; SECTOR], start: u64, room: u64) -> Result<Self, Error> {
         let bad = Error::NotFat32;
         if s[510] != 0x55 || s[511] != 0xAA {
@@ -109,6 +145,9 @@ impl Geometry {
             fs_info,
             first_fat,
             used_fats,
+            kind: FatKind::Fat32,
+            root_entries: 0,
+            root_sectors: 0,
         })
     }
 
@@ -123,8 +162,9 @@ impl Geometry {
 
     /// The disk sector of sector `n` of `cluster`.
     pub(crate) fn cluster_lba(&self, cluster: u32, n: u32) -> u64 {
-        let data =
-            u64::from(self.reserved_sectors) + u64::from(self.fats) * u64::from(self.fat_sectors);
+        let data = u64::from(self.reserved_sectors)
+            + u64::from(self.fats) * u64::from(self.fat_sectors)
+            + u64::from(self.root_sectors);
         self.start
             + data
             + u64::from(cluster - 2) * u64::from(self.sectors_per_cluster)
