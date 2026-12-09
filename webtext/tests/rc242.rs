@@ -472,3 +472,30 @@ fn conforming_pages_are_not_flagged() {
     // In quirks mode the table stays in the `p`.
     hidden("<p hidden>Intro<table><tr><td>{}</table>");
 }
+
+// rc267 MEDIUM: a caption is drawn outside the table's box, over what is
+// below the table, in the table's colour.
+#[test]
+fn a_caption_takes_the_tables_colour_over_the_backdrop() {
+    hidden(&format!(
+        "{STANDARD}<table bgcolor=#000 style='color:#fff'><caption>{{}}</caption><tr><td>x</table>"
+    ));
+    let page = shown(&format!(
+        "{STANDARD}<table bgcolor=#000 style='color:#fff'><caption style='color:#000'>{{}}</caption><tr><td>x</table>"
+    ));
+    assert!(!page.unverified);
+    let page = shown(&format!(
+        "{STANDARD}<table bgcolor=#eee><caption>{{}}</caption><tr><td>x</td></tr></table>"
+    ));
+    assert!(!page.unverified);
+}
+
+// rc267 LOW 1: `</template>` clears the formatting list once, leaving the
+// template's marker, so a `b` closed after it is not reopened.
+#[test]
+fn template_end_clears_the_formatting_list_once() {
+    let page = shown(&format!(
+        "{STANDARD}<p><b hidden><template><td>x</template></p>{{}}"
+    ));
+    assert!(page.unverified, "the b was misnested");
+}

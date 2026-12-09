@@ -175,7 +175,6 @@ fn table_shapes_kept_open_otherwise_are_flagged() {
         "<table><tr><form><td>x</td></form></tr></table>",
         "<table><colgroup><span>x</span></colgroup></table>",
         "<table><tr><table><tr><td>x</td></tr></table></tr></table>",
-        "<table style='background:#000'><caption>x</caption></table>",
     ] {
         assert!(unverified(html), "{html}");
     }
@@ -186,6 +185,8 @@ fn table_shapes_kept_open_otherwise_are_flagged() {
         "<table><caption>c<tr><td>x</td></tr></table>",
         "<p><table><tr><td>x</td></tr></table>",
         "<!DOCTYPE html><p><table><tr><td>x</td></tr></table>",
+        // rc267: a caption is read over the backdrop below the table.
+        "<table style='background:#000'><caption>x</caption></table>",
     ] {
         assert!(!unverified(html), "{html}");
     }

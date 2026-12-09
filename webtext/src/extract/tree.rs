@@ -308,9 +308,11 @@ impl Reader<'_> {
                 };
                 let found = at.is_some();
                 // `</template>` closes cells and table parts in it first, no
-                // error ("thoroughly").
-                let extra = if name == "template" { TABLE_PARTS } else { &[] };
-                self.close_found(at, extra);
+                // error ("thoroughly"), and clears the formatting list once.
+                match (name, at) {
+                    ("template", Some(at)) => self.close_template(at),
+                    _ => self.close_found(at, &[]),
+                }
                 // Their own end tags clear the formatting list to its last
                 // marker, as a cell's close does.
                 if found && matches!(name, "applet" | "marquee" | "object" | "template") {
@@ -319,6 +321,18 @@ impl Reader<'_> {
             }
             _ => self.end_other(name),
         }
+    }
+
+    /// Closes the template at `at`: what is above it but implied elements
+    /// and table parts was misnested, flagged; nothing above it clears the
+    /// formatting list (its end tag clears it once, after).
+    fn close_template(&mut self, at: usize) {
+        self.charge((self.stack.len() - at) as u64);
+        let misnested = self.stack[at + 1..]
+            .iter()
+            .any(|o| o.ns != Ns::Html || !(has(IMPLIED, &o.name) || has(TABLE_PARTS, &o.name)));
+        self.page.unverified |= misnested;
+        self.pop_to(at);
     }
 
     /// Closes the element an end tag found ([`Self::close_at`]); one that

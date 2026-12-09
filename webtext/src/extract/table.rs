@@ -228,11 +228,23 @@ impl Reader<'_> {
         }
     }
 
+    /// The look a `caption` opens under: a browser draws it in the table's
+    /// wrapper box, outside the table's own, so it takes the table's colour
+    /// (quirks mode's too) over what is drawn below the table, never the
+    /// table's background.
+    pub(super) fn caption_look(&self, table: Look) -> Look {
+        let at = self.stack.len() - 1;
+        let below = match at {
+            0 => self.root.bg,
+            _ => self.stack[at - 1].look.bg,
+        };
+        Look { bg: below, ..table }
+    }
+
     /// Table shapes a browser builds otherwise than this keeps them open,
-    /// flagged: a form in a table (popped at once), a child of a colgroup
-    /// other than col, a row or cell closing a caption, a table started on
-    /// a table part or closing an open `p`, and a caption drawn over the
-    /// table's parent's backdrop where the table set its own.
+    /// flagged: a form in a table (popped at once), a table started on a
+    /// table part, and in a column group what the table does not read as
+    /// its own.
     pub(super) fn table_shapes(&mut self, name: &str) {
         let top = self.stack.last().filter(|o| o.ns == Ns::Html);
         let on_part = top.is_some_and(|o| PARTS.contains(&&*o.name));
@@ -245,21 +257,6 @@ impl Reader<'_> {
         let flagged = match name {
             "form" => on_part,
             "table" => on_part,
-            "caption" => {
-                self.charge(self.stack.len() as u64);
-                let table = self
-                    .stack
-                    .iter()
-                    .rposition(|o| o.ns == Ns::Html && o.name == "table");
-                table.is_some_and(|t| {
-                    let below = if t == 0 {
-                        self.root.bg
-                    } else {
-                        self.stack[t - 1].look.bg
-                    };
-                    self.stack[t].look.bg != below
-                })
-            }
             _ => false,
         };
         if flagged || (in_colgroup && !COLGROUP_OK.contains(&name)) {

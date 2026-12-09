@@ -438,6 +438,9 @@ impl<'l> Reader<'l> {
         if html && name == "table" && self.quirks == Quirks::Yes {
             parent_look = self.quirks_table(parent_look);
         }
+        if html && name == "caption" && self.top_is(&["table"]) {
+            parent_look = self.caption_look(parent_look);
+        }
         // The first `summary` of a closed `details` shows, unless the
         // details hides by its own attributes or is inside hidden content.
         if html && name == "summary" && len > 0 && self.stack[len - 1].closed_details {

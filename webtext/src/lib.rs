@@ -150,8 +150,9 @@ pub struct Page {
     ///   table (elements and text), a cell outside a row, ruby parts out of
     ///   place, a breakout from `svg` or `math`, a second `body` or `html`
     ///   or a `body` after the body began, a start tag in a select other
-    ///   than its own, and nested `a`, `button`, `nobr` and headings. None
-    ///   in a template's content, which is no page's. Left unflagged, as
+    ///   than its own, and nested `a`, `button`, `nobr` and headings. In a
+    ///   template's content, which is no page's, start-tag errors are not
+    ///   flagged; end-tag errors there still are. Left unflagged, as
     ///   the tree is the same: an `html` start tag after text (`x<html>`),
     ///   a `head` after the head's content (`<title>t</title><head>`), text
     ///   or tags after `</body>` or `</html>`, a void element fostered out
