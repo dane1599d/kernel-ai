@@ -8,9 +8,10 @@ publish = false
 # "Open with" (D-4, the host half): which app opens a file. The file types each
 # installed package declares, the defaults the person set, and what kaisniff
 # said of the content go in; the default app and the list to choose from come
-# out. The sniffed type wins over the extension. no_std with alloc, no
-# dependencies; host-tested.
+# out. The sniffed type wins over the extension. no_std with alloc, and no dependency
+# but in-tree textsafe (the one list of characters that draw nothing); host-tested.
 [lib]
 doctest = false
 
 [dependencies]
+textsafe = { path = "../textsafe" }

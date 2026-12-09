@@ -123,17 +123,23 @@ fn a_package_claiming_everything_gets_nothing_but_plain_claims() {
 }
 
 #[test]
-fn ten_thousand_types_are_cut_at_the_cap() {
+fn ten_thousand_types_are_refused_and_a_few_too_many_are_cut() {
     let mut r = Registry::new();
     let exts: Vec<String> = (0..10_000).map(|i| format!("e{i}")).collect();
     let mimes: Vec<String> = (0..10_000).map(|i| format!("x/t{i}")).collect();
     let e: Vec<&str> = exts.iter().map(String::as_str).collect();
     let m: Vec<&str> = mimes.iter().map(String::as_str).collect();
-    let added = r.add("many", &e, &m).unwrap();
+    assert_eq!(r.add("many", &e, &m), Err(Error::TooMany));
+    assert_eq!(r.add("many", &e, &[]), Err(Error::TooMany));
+    assert_eq!(r.add("many", &[], &m), Err(Error::TooMany));
+    assert!(apps(&r, "a.e0").is_empty());
+    // At the hard limit it is taken, cut to the cap of each kind.
+    let added = r.add("many", &e[..MAX_OFFERED], &m[..MAX_OFFERED]).unwrap();
     assert_eq!(added.kept, 2 * MAX_CLAIMS);
-    assert_eq!(added.dropped, 20_000 - 2 * MAX_CLAIMS);
+    assert_eq!(added.dropped, 2 * (MAX_OFFERED - MAX_CLAIMS));
     assert_eq!(apps(&r, &format!("a.e{}", MAX_CLAIMS - 1)), ["many"]);
     assert!(apps(&r, &format!("a.e{MAX_CLAIMS}")).is_empty());
+    assert_eq!(r.add("more", &e[..=MAX_OFFERED], &[]), Err(Error::TooMany));
 }
 
 #[test]
@@ -181,16 +187,88 @@ fn app_ids_and_hostile_sniffed_types_are_plain() {
     ] {
         let f = Facts {
             sniffed: Some(s),
-            ext_disagrees: true,
+            ext: ExtVerdict::Disagrees,
         };
         let res = r.resolve("a.jpg", f).unwrap();
-        assert!(!res.mismatch, "{s:?}");
-        assert_eq!(res.apps, ["photos"]);
+        // Not a usable type: no sniff. The extension was said to disagree, so it asks.
+        assert!(res.mismatch && res.sniffed.is_none(), "{s:?}");
+        assert_eq!(res.action, Action::Ask);
     }
     // An upper-case sniffed type is the same type.
     let f = Facts {
         sniffed: Some("IMAGE/JPEG"),
-        ext_disagrees: false,
+        ext: ExtVerdict::Unknown,
     };
     assert_eq!(r.resolve("noext", f).unwrap().apps, ["photos"]);
+}
+
+/// Names that only look like `photo.jpg` are marked and always ask, whatever
+/// the default; none is refused.
+#[test]
+fn a_spoofed_tail_is_marked_and_forces_ask() {
+    let mut r = Registry::new();
+    r.add("photos", &["jpg"], &["image/jpeg"]).unwrap();
+    r.add("browser", &["html"], &["text/html"]).unwrap();
+    r.set_default(Key::mime("text/html").unwrap(), "browser")
+        .unwrap();
+    r.set_default(Key::ext("jpg").unwrap(), "photos").unwrap();
+    let html = Facts {
+        sniffed: Some("text/html"),
+        ext: ExtVerdict::Unknown,
+    };
+    for name in [
+        "photo.jpg ",
+        "photo.jpg  ",
+        "photo.jpg.",
+        "photo.jpg..",
+        "photo.jpg\u{200B}",
+        "photo.jpg\u{FEFF}",
+        "photo.jpg \u{200B}.",
+        "photo\u{2024}jpg",
+        "photo\u{FF0E}jpg",
+        "photo\u{3002}jpg",
+        "photo.\u{FF4A}\u{FF50}\u{FF47}",
+    ] {
+        let res = r.resolve(name, html).unwrap();
+        assert!(res.spoofed, "{name:?}");
+        assert_eq!(res.action, Action::Ask, "{name:?}");
+        assert_eq!(res.apps, ["browser"], "{name:?}");
+        assert_eq!(res.suggested.as_deref(), Some("browser"), "{name:?}");
+        // With no content to go on it asks too, and offers nothing for a
+        // type it cannot read from the name.
+        let res = r.resolve(name, Facts::default()).unwrap();
+        assert!(res.spoofed && res.action == Action::Ask, "{name:?}");
+    }
+    // Honest names are not marked.
+    for name in [
+        "photo.jpg",
+        "photo.jpg.exe",
+        "photo",
+        ".jpg",
+        "a.b c",
+        "photo.JPG",
+        "ph\u{E9}.jpg",
+    ] {
+        let res = r.resolve(name, Facts::default()).unwrap();
+        assert!(!res.spoofed, "{name:?}");
+    }
+}
+
+#[test]
+fn a_bidi_control_in_a_name_is_flagged() {
+    let mut r = Registry::new();
+    r.add("browser", &["html"], &[]).unwrap();
+    r.set_default(Key::ext("html").unwrap(), "browser").unwrap();
+    for name in [
+        "pic\u{202E}gpj.html",
+        "a\u{2066}b.html",
+        "a\u{200F}.html",
+        "a\u{061C}.html",
+    ] {
+        let res = r.resolve(name, Facts::default()).unwrap();
+        assert!(res.bidi, "{name:?}");
+        // The real extension is what the resolver uses.
+        assert_eq!(res.apps, ["browser"]);
+    }
+    assert!(!r.resolve("a.html", Facts::default()).unwrap().bidi);
 }

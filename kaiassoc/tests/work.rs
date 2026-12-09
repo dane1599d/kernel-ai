@@ -31,17 +31,22 @@ fn asked() -> usize {
     ASKED.with(Cell::get)
 }
 
-/// A package with a million claims costs the cap's worth, and the claims past
-/// it are not even looked at.
+/// A package of a million claims is refused on its count, before a byte is
+/// made; one at the hard limit costs the cap's worth.
 #[test]
-fn a_package_of_a_million_claims_costs_its_cap() {
+fn a_package_of_a_million_claims_costs_nothing_and_one_at_the_limit_its_cap() {
     let owned: Vec<String> = (0..1_000_000).map(|i| format!("e{i}")).collect();
     let claims: Vec<&str> = owned.iter().map(String::as_str).collect();
     let types: Vec<String> = (0..1_000_000).map(|i| format!("x/e{i}")).collect();
     let types: Vec<&str> = types.iter().map(String::as_str).collect();
     let mut r = Registry::new();
     let before = asked();
-    let added = r.add("many", &claims, &types).unwrap();
+    assert_eq!(r.add("many", &claims, &types), Err(Error::TooMany));
+    assert_eq!(asked() - before, 0);
+    let before = asked();
+    let added = r
+        .add("many", &claims[..MAX_OFFERED], &types[..MAX_OFFERED])
+        .unwrap();
     assert_eq!(added.kept, 2 * MAX_CLAIMS);
     assert!(asked() - before < 64 * 1024, "{}", asked() - before);
 }
@@ -67,7 +72,7 @@ fn resolving_costs_the_answer_and_a_refusal_nothing() {
                 "f.bin",
                 Facts {
                     sniffed: Some("x/y"),
-                    ext_disagrees: false,
+                    ext: ExtVerdict::Unknown,
                 },
             )
             .unwrap();

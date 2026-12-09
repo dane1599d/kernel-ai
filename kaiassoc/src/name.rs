@@ -58,11 +58,52 @@ pub enum BadName {
     Bad,
 }
 
-/// The extension of `name`: what follows its last `.`, lower case, if that is
-/// a plain claim-shaped run and not the whole name (`.profile` has none).
-/// Anything else (a trailing dot or space, a look-alike dot, an odd byte)
-/// leaves it with none: never an earlier extension in its place.
-pub fn extension(name: &str) -> Result<Option<String>, BadName> {
+/// What a name says besides its extension.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameInfo {
+    /// What follows the last `.`, lower case, if that is a plain claim-shaped
+    /// run and not the whole name (`.profile` has none).
+    pub ext: Option<String>,
+    /// The name looks like it ends in an extension it does not have: a
+    /// trailing dot, space or invisible character after one, a look-alike dot
+    /// before one, or an extension of look-alike letters. The real extension
+    /// is whatever `ext` says (never an earlier one), and the shell is to ask.
+    pub spoofed: bool,
+    /// The name has a bidirectional control, which can reorder what is shown
+    /// (`pic<RLO>gpj.html` is drawn as `pichtml.jpg`).
+    pub bidi: bool,
+}
+
+fn bidi(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
+}
+
+/// A character drawn like a full stop.
+fn lookalike_dot(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2024}'
+            | '\u{FF0E}'
+            | '\u{3002}'
+            | '\u{FE52}'
+            | '\u{FF61}'
+            | '\u{0701}'
+            | '\u{0702}'
+            | '\u{06D4}'
+            | '\u{A4F8}'
+    )
+}
+
+fn plain_ext(name: &str) -> Option<String> {
+    let dot = name.rfind('.')?;
+    if dot == 0 {
+        return None;
+    }
+    claim_ext(&name[dot + 1..])
+}
+
+/// `name` read: its extension, and whether it is dressed up as another.
+pub fn inspect(name: &str) -> Result<NameInfo, BadName> {
     if name.is_empty() {
         return Err(BadName::Empty);
     }
@@ -72,11 +113,51 @@ pub fn extension(name: &str) -> Result<Option<String>, BadName> {
     if name.chars().any(|c| c.is_control() || c == '/') || name == "." || name == ".." {
         return Err(BadName::Bad);
     }
-    let Some(dot) = name.rfind('.') else {
-        return Ok(None);
-    };
-    if dot == 0 {
-        return Ok(None);
+    let ext = plain_ext(name);
+    let bidi_in = name.chars().any(bidi);
+    let mut spoofed = false;
+    // A tail after the extension: `photo.jpg `, `photo.jpg.`, `photo.jpg<ZWSP>`.
+    let trimmed = name
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace() || textsafe::draws_nothing(c));
+    if trimmed.len() != name.len() && plain_ext(trimmed).is_some() {
+        spoofed = true;
     }
-    Ok(claim_ext(&name[dot + 1..]))
+    // A look-alike dot where the full stop would be: `photo<ONE DOT LEADER>jpg`.
+    if ext.is_none() && name.chars().any(lookalike_dot) {
+        let swapped: String = name
+            .chars()
+            .map(|c| if lookalike_dot(c) { '.' } else { c })
+            .collect();
+        if plain_ext(&swapped).is_some() {
+            spoofed = true;
+        }
+    }
+    // An extension of letters that only look like ASCII ones (full-width).
+    if ext.is_none()
+        && let Some(dot) = name.rfind('.')
+    {
+        let tail = &name[dot + 1..];
+        if dot > 0
+            && !tail.is_empty()
+            && !tail.is_ascii()
+            && tail
+                .chars()
+                .all(|c| c.is_alphanumeric() || textsafe::draws_nothing(c))
+        {
+            spoofed = true;
+        }
+    }
+    Ok(NameInfo {
+        ext,
+        spoofed,
+        bidi: bidi_in,
+    })
+}
+
+/// The extension of `name`: what follows its last `.`, lower case, if that is
+/// a plain run and not the whole name. Anything else (a trailing dot or space,
+/// a look-alike dot, an odd byte) leaves it with none: never an earlier
+/// extension in its place.
+pub fn extension(name: &str) -> Result<Option<String>, BadName> {
+    inspect(name).map(|i| i.ext)
 }
