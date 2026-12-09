@@ -71,14 +71,17 @@ fn boot_sector(s: &mut [u8], l: &Layout, o: &Options<'_>, label: &[u8; 11]) {
     sign(s);
 }
 
-/// The boot code at 0x5A (where the jump at 0 lands), 16-bit x86: print the
+/// The boot code at 0x5A (where the jump at 0 lands), 16-bit x86, for a boot
+/// sector loaded at 0000:7C00 (the BIOS's address; DS and DF are set here, not
+/// assumed): print the
 /// message that follows it, wait for a key, and call int 18h (boot failure: the
 /// BIOS goes on to the next device). Without it a legacy BIOS would run the
 /// zeros of an unwritten boot area.
-const STUB: [u8; 29] = [
-    0x0E, // push cs
-    0x1F, // pop ds
-    0xBE, 0x77, 0x7C, // mov si, 0x7C77 (the message: 0x5A + 29)
+const STUB: [u8; 32] = [
+    0xFC, // cld
+    0x31, 0xC0, // xor ax, ax
+    0x8E, 0xD8, // mov ds, ax
+    0xBE, 0x7A, 0x7C, // mov si, 0x7C7A (the message: 0x5A + 32, loaded at 0000:7C00)
     0xAC, // lodsb
     0x22, 0xC0, // and al, al
     0x74, 0x0B, // jz key
@@ -122,10 +125,10 @@ fn third_sector(s: &mut [u8]) {
 
 /// Bytes zeroed at the end of the partition: NTFS keeps a backup boot sector
 /// in the last sector, md (0.90 and 1.0) its superblock in the last 64 to 128
-/// KiB, and ZFS two of its four labels in the last 512 KiB (the second of those
-/// two is within the last 256 KiB; the first, and the two at the start, are not
-/// cleared).
-pub const TAIL_BYTES: u64 = 256 * 1024;
+/// KiB, and ZFS its last two labels (256 KiB each) just below the end rounded
+/// down to 256 KiB, so within the last 768 KiB whatever the size. The two ZFS
+/// labels at the start are not cleared.
+pub const TAIL_BYTES: u64 = 768 * 1024;
 
 /// Formats the whole of `dev` as FAT32: see the crate's docs for the layout and
 /// for what a power cut leaves. The device's sector size and size decide the
@@ -154,21 +157,25 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
         }
     };
 
-    // 1. Nothing an older file system could be found by, from the end of the
-    //    partition first (so that no state has a backup boot sector without
-    //    its primary being whole), then every reserved sector (the boot sector
-    //    and its backup, exFAT's backup region, the ext superblock): zeros,
-    //    flushed.
+    // 1. What an older file system is found by other than the primary boot
+    //    sector, zeroed: the end of the partition (NTFS's backup boot sector,
+    //    md and ZFS labels) and reserved sectors 1 and up (the backup boot
+    //    sector, exFAT's backup region, the ext superblock); flushed.
     let tail = TAIL_BYTES / ss as u64;
     for lba in end - tail..end {
         put(dev, lba, &buf[..ss])?;
     }
-    for lba in 0..u64::from(l.reserved) {
+    for lba in 1..u64::from(l.reserved) {
         put(dev, lba, &buf[..ss])?;
     }
     dev.flush()?;
 
-    // 2. Everything but the boot sector and its backup.
+    // 2. Then the primary boot sector, so it is never zeroed while a backup
+    //    that a driver would use in its place may still be on the device.
+    put(dev, 0, &buf[..ss])?;
+    dev.flush()?;
+
+    // 3. Everything but the boot sector and its backup.
     for lba in [1u64, 2, 7, 8] {
         buf[..ss].fill(0);
         match lba {
@@ -203,13 +210,13 @@ pub fn format<D: BlockDev>(dev: &mut D, o: &Options<'_>) -> Result<Layout, Error
     }
     dev.flush()?;
 
-    // 3. The boot sector.
+    // 4. The boot sector.
     buf[..ss].fill(0);
     boot_sector(&mut buf[..ss], &l, o, &label.unwrap_or(*b"NO NAME    "));
     put(dev, 0, &buf[..ss])?;
     dev.flush()?;
 
-    // 4. Its backup.
+    // 5. Its backup.
     put(dev, 6, &buf[..ss])?;
     dev.flush()?;
     Ok(l)

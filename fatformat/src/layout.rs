@@ -136,7 +136,7 @@ pub fn plan(sector_size: usize, sectors: u64) -> Result<Layout, Error> {
 /// disk, `hidden` sectors before the partition: clusters then do not straddle
 /// the flash pages of a stick. Because the FATs' size depends on the reserved
 /// count, the count is searched for (32 and up, at most a few hundred tries);
-/// `reserved` is then more than 32 and the boot sector says so. `hidden` is the
+/// `reserved` is then 32 or more (often 32 itself) and the boot sector says so. `hidden` is the
 /// partition's first sector.
 pub fn plan_aligned(sector_size: usize, sectors: u64, hidden: u32) -> Result<Layout, Error> {
     let base = plan(sector_size, sectors)?;

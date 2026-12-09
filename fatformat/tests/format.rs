@@ -163,16 +163,17 @@ fn expected_boot(sectors: u32, spc: u8, fat: u32, ss: u16, hidden: u32, serial: 
     b[67..71].copy_from_slice(&serial.to_le_bytes());
     b[71..82].copy_from_slice(b"KAI USB    ");
     b[82..90].copy_from_slice(b"FAT32   ");
-    // The boot code at 0x5A: push cs, pop ds, mov si 0x7c77, lodsb, and al al,
-    // jz +11, push si, mov ah 0e, mov bx 7, int 10h, pop si, jmp -16, xor ah ah,
-    // int 16h, int 18h, jmp $; then the message.
+    // The boot code at 0x5A: cld, xor ax ax, mov ds ax, mov si 0x7c7a, lodsb,
+    // and al al, jz +11, push si, mov ah 0e, mov bx 7, int 10h, pop si, jmp -16,
+    // xor ah ah, int 16h, int 18h, jmp $; then the message at 0x5A + 32.
     let stub = [
-        0x0E, 0x1F, 0xBE, 0x77, 0x7C, 0xAC, 0x22, 0xC0, 0x74, 0x0B, 0x56, 0xB4, 0x0E, 0xBB, 0x07,
-        0x00, 0xCD, 0x10, 0x5E, 0xEB, 0xF0, 0x32, 0xE4, 0xCD, 0x16, 0xCD, 0x18, 0xEB, 0xFE,
+        0xFC, 0x31, 0xC0, 0x8E, 0xD8, 0xBE, 0x7A, 0x7C, 0xAC, 0x22, 0xC0, 0x74, 0x0B, 0x56, 0xB4,
+        0x0E, 0xBB, 0x07, 0x00, 0xCD, 0x10, 0x5E, 0xEB, 0xF0, 0x32, 0xE4, 0xCD, 0x16, 0xCD, 0x18,
+        0xEB, 0xFE,
     ];
-    b[0x5A..0x5A + 29].copy_from_slice(&stub);
+    b[0x5A..0x5A + 32].copy_from_slice(&stub);
     let msg = b"\r\nNot bootable. Press a key.\r\n\0";
-    b[0x77..0x77 + msg.len()].copy_from_slice(msg);
+    b[0x7A..0x7A + msg.len()].copy_from_slice(msg);
     b[510] = 0x55;
     b[511] = 0xAA;
     let n = b.len();
@@ -295,6 +296,9 @@ fn old_marks(d: &mut Sparse) {
     d.store(last, &ntfs);
     d.store(last - 200, &[0xFC, 0x4E, 0x2B, 0xA9].repeat(128));
     d.store(last - 511, &[0x0C, 0xB1, 0xBA, 0x00].repeat(128));
+    // A ZFS label below the last 512 KiB, which is where the end labels are when
+    // the size is not a multiple of 256 KiB (up to 768 KiB from the end).
+    d.store(last - 1500, &[0x0C, 0xB1, 0xBA, 0x00].repeat(128));
     let mut exfat = vec![0u8; 512];
     exfat[3..11].copy_from_slice(b"EXFAT   ");
     d.store(12, &exfat);
@@ -302,7 +306,7 @@ fn old_marks(d: &mut Sparse) {
 }
 
 fn tail_is_zero(d: &Sparse) -> bool {
-    (d.sectors - 512..d.sectors).all(|lba| d.get(lba).iter().all(|&b| b == 0))
+    (d.sectors - 1536..d.sectors).all(|lba| d.get(lba).iter().all(|&b| b == 0))
 }
 
 #[test]
@@ -342,11 +346,13 @@ fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
         writes.len() - 2,
         "the boot sector is the second to last"
     );
-    // The tail is written before sector 0 is zeroed: 512 sectors, then the reserved.
-    assert_eq!(zero0_at, 512);
-    // The first flush ends step 1.
+    // The tail (1536 sectors) and reserved sectors 1..31 first, a flush, then
+    // sector 0 on its own.
+    assert_eq!(zero0_at, 1536 + 31);
+    // The first flush ends step 1; the second follows sector 0's zeros.
     let step1 = d.log.iter().position(Option::is_none).unwrap();
-    assert_eq!(step1, 512 + 32);
+    assert_eq!(step1, 1536 + 31);
+    assert!(d.log[step1 + 1].is_some() && d.log[step1 + 2].is_none());
     for cut in 0..=writes.len() {
         let mut disk = old.clone();
         for (lba, data) in &writes[..cut] {
@@ -394,10 +400,72 @@ fn a_cut_at_any_write_leaves_no_boot_sector_until_the_boot_sector() {
             }
         }
     }
-    // The flushes separate the steps: zeros, the rest, the boot sector, the backup.
+    // The flushes separate the steps: the tail and reserved zeros, sector 0's zeros,
+    // the rest, the boot sector, the backup.
     let flushes = d.log.iter().filter(|w| w.is_none()).count();
-    assert_eq!(flushes, 4);
+    assert_eq!(flushes, 5);
     assert!(d.log.last().unwrap().is_none());
+}
+
+#[test]
+fn a_device_that_reorders_inside_a_flush_interval_leaves_nothing_half_valid() {
+    // The model of the crate's docs: between two flushes, any subset of the
+    // writes may have landed, in any order. Take each interval, and apply the
+    // last k of its writes in reverse order (so the ones written last land
+    // without those before them), on top of every earlier interval whole.
+    let sectors = 131_072u64;
+    let mut old = Sparse::new(512, sectors);
+    let o = Options {
+        serial: 7,
+        label: Some("OLD"),
+        hidden: 0,
+        align_data: false,
+    };
+    format(&mut old, &o).unwrap();
+    old_marks(&mut old);
+    let mut d = old.clone();
+    d.keep_log = true;
+    format(&mut d, &OPTS).unwrap();
+    let mut intervals: Vec<Vec<(u64, Vec<u8>)>> = vec![vec![]];
+    for op in &d.log {
+        match op {
+            Some(w) => intervals.last_mut().unwrap().push(w.clone()),
+            None => intervals.push(vec![]),
+        }
+    }
+    intervals.retain(|i| !i.is_empty());
+    assert_eq!(intervals.len(), 5);
+    let mut done = old.clone();
+    let mut checked = 0;
+    for (n, interval) in intervals.iter().enumerate() {
+        // The step numbers of the docs: 1 tail and reserved, 2 sector 0, 3 the
+        // rest, 4 the boot sector, 5 its backup.
+        for k in (0..=interval.len()).step_by(if interval.len() > 100 { 7 } else { 1 }) {
+            let mut disk = done.clone();
+            for (lba, data) in interval.iter().rev().take(k) {
+                disk.store(*lba, data);
+            }
+            // The primary boot sector is zero only where the tail is.
+            if disk.get(0).iter().all(|&b| b == 0) {
+                assert!(
+                    tail_is_zero(&disk),
+                    "interval {n}, last {k}: a backup is left"
+                );
+            }
+            // The new boot sector is there only when the volume it names is whole.
+            if disk.get(0)[67..71] == 0x1234_ABCDu32.to_le_bytes() {
+                assert!(n >= 3, "interval {n}, last {k}: a boot sector too early");
+                let mut v = Volume::open(disk.clone(), 0, sectors).unwrap();
+                let u = v.check().unwrap();
+                assert_eq!((u.named, u.leaked), (1, 0), "interval {n}, last {k}");
+            }
+            checked += 1;
+        }
+        for (lba, data) in interval {
+            done.store(*lba, data);
+        }
+    }
+    assert!(checked > 300, "{checked}");
 }
 
 #[test]
@@ -407,15 +475,20 @@ fn the_boot_stub_is_where_the_jump_goes() {
     let b = d.get(0);
     // The jump at 0 is EB 58: 0x58 + 2 = 0x5A, the first byte of the stub.
     assert_eq!(&b[..2], &[0xEB, 0x58]);
-    assert_eq!(b[0x5A], 0x0E);
-    // The message the stub's `mov si` names (0x7C77 - 0x7C00), NUL-terminated.
-    let at = 0x77;
+    // The stub sets DF and DS itself (cld, xor ax ax, mov ds ax) and points SI at
+    // the message: 0x7C00 + 0x7A, the byte after the 32 bytes of the stub.
+    assert_eq!(
+        &b[0x5A..0x5A + 8],
+        &[0xFC, 0x31, 0xC0, 0x8E, 0xD8, 0xBE, 0x7A, 0x7C]
+    );
+    assert_eq!(0x5A + 32, 0x7A);
+    let at = 0x7A;
     assert_eq!(&b[at..at + 3], b"\r\nN");
     let end = b[at..].iter().position(|&c| c == 0).unwrap();
     assert!(at + end < 510);
     assert_eq!(&b[at..at + end], b"\r\nNot bootable. Press a key.\r\n");
-    // The stub ends in int 18h and jmp $, and is 29 bytes: the message follows it.
-    assert_eq!(&b[0x5A + 25..0x5A + 29], &[0xCD, 0x18, 0xEB, 0xFE]);
+    // The stub ends in int 18h and jmp $.
+    assert_eq!(&b[0x5A + 28..0x5A + 32], &[0xCD, 0x18, 0xEB, 0xFE]);
 }
 
 #[test]
@@ -447,15 +520,36 @@ fn the_data_area_can_be_aligned_to_a_flash_page() {
         );
         assert!(l.reserved >= 32);
     }
-    // And a format with it reads back, with the reserved count in the boot sector.
+    // And a format with it reads back, with the reserved count in the boot sector:
+    // at hidden 63 the data would start at 63 + 32 + 2 * 16,368 = 32,831, 7 past a
+    // multiple of 8 (so the reserved sectors are 33, not 32); at hidden 1 it is 39.
     let mut d = Sparse::new(512, 16_777_216);
     let o = Options {
         align_data: true,
+        hidden: 63,
         ..OPTS
     };
     let l = format(&mut d, &o).unwrap();
-    assert_eq!((2048 + l.data_start()) % 8, 0);
+    assert_eq!(l.reserved, 33);
+    assert_ne!(l.reserved, 32);
+    assert_eq!((63 + l.data_start()) % 8, 0);
     let mut v = Volume::open(d, 0, 16_777_216).unwrap();
-    assert_eq!(v.geometry().reserved_sectors, l.reserved);
+    assert_eq!(v.geometry().reserved_sectors, 33);
+    assert_eq!(v.check().unwrap().named, 1);
+}
+
+#[test]
+fn the_aligned_read_back_at_hidden_one_has_39_reserved_sectors() {
+    let o = Options {
+        align_data: true,
+        hidden: 1,
+        ..OPTS
+    };
+    let mut d = Sparse::new(512, 16_777_216);
+    let l = format(&mut d, &o).unwrap();
+    assert_eq!(l.reserved, 39);
+    assert_eq!((1 + l.data_start()) % 8, 0);
+    let mut v = Volume::open(d, 0, 16_777_216).unwrap();
+    assert_eq!(v.geometry().reserved_sectors, 39);
     assert_eq!(v.check().unwrap().named, 1);
 }

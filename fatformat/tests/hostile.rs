@@ -358,10 +358,10 @@ fn formatting_the_largest_volume_allocates_nothing_and_writes_inside_it() {
             calls, 0,
             "{ss} {sectors}: {calls} allocations of {bytes} bytes"
         );
-        // The writes: the last 256 KiB zeroed, every reserved sector zeroed,
+        // The writes: the last 768 KiB zeroed, every reserved sector zeroed,
         // FSInfo, its backup and sectors 2 and 8, both FATs, the root cluster,
         // then the boot sector and its backup.
-        let tail = 256 * 1024 / ss as u64;
+        let tail = 768 * 1024 / ss as u64;
         let want = tail
             + u64::from(l.reserved)
             + 4
@@ -369,7 +369,7 @@ fn formatting_the_largest_volume_allocates_nothing_and_writes_inside_it() {
             + u64::from(l.sectors_per_cluster)
             + 2;
         assert_eq!(d.writes, want, "{ss} {sectors}");
-        assert_eq!(d.flushes, 4);
+        assert_eq!(d.flushes, 5);
         // The tail does not reach the root cluster or the FATs.
         assert!(sectors - tail > l.data_start() + u64::from(l.sectors_per_cluster));
         assert!(!d.bad_len);
