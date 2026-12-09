@@ -2040,6 +2040,13 @@ name = "kaiscsi"
 version = "0.1.0-dev"
 
 [[package]]
+name = "kaisheet"
+version = "0.1.0-dev"
+dependencies = [
+ "kaidoc",
+]
+
+[[package]]
 name = "kaisniff"
 version = "0.1.0-dev"
 

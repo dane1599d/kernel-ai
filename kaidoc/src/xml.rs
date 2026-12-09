@@ -41,6 +41,13 @@ pub enum Ns {
     CardDav,
     /// Apple's calendar server extensions (`getctag`).
     CalServer,
+    /// SpreadsheetML, the main namespace of an `.xlsx`'s workbook, sheets,
+    /// shared strings and styles (read by kaisheet).
+    Sheet,
+    /// Open Packaging Conventions relationships (`.rels` parts).
+    PkgRels,
+    /// The `r:` attributes of office documents (`r:id`).
+    DocRels,
     Other,
 }
 
@@ -56,6 +63,11 @@ impl Ns {
             "urn:ietf:params:xml:ns:caldav" => Ns::CalDav,
             "urn:ietf:params:xml:ns:carddav" => Ns::CardDav,
             "http://calendarserver.org/ns/" => Ns::CalServer,
+            "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+            | "http://purl.oclc.org/ooxml/spreadsheetml/main" => Ns::Sheet,
+            "http://schemas.openxmlformats.org/package/2006/relationships" => Ns::PkgRels,
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            | "http://purl.oclc.org/ooxml/officeDocument/relationships" => Ns::DocRels,
             _ => match uri.strip_prefix(ODF) {
                 Some("office:1.0") => Ns::Office,
                 Some("text:1.0") => Ns::Text,

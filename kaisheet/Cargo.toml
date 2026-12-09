@@ -1,0 +1,17 @@
+[package]
+name = "kaisheet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# kaisheet, read-only .xlsx (plan P6 W-4): a workbook's parts, handed over by
+# the caller as kaidoc's are, into sheets of cells (numbers, strings, booleans,
+# errors, dates through the 1900 or 1904 base, a formula's text and its cached
+# value, merged ranges), under ceilings on parts, nesting, cells and text.
+# The XML reader is kaidoc's. no_std with alloc; host-tested.
+[lib]
+doctest = false
+
+[dependencies]
+kaidoc = { path = "../kaidoc" }
