@@ -72,6 +72,16 @@ fn method(name: &[u8], code: &[u8]) -> Vec<u8> {
     out
 }
 
+/// If (`op` 0xA0), Else (0xA1, no predicate) or While (0xA2):
+/// `op`(predicate){terms}.
+fn branch(op: u8, predicate: &[u8], terms: &[u8]) -> Vec<u8> {
+    let mut body = predicate.to_vec();
+    body.extend(terms);
+    let mut out = vec![op];
+    out.extend(pkg(&body));
+    out
+}
+
 /// A DSDT (or `signature`) of `aml`, its length right.
 fn table(signature: &[u8; 4], aml: &[u8]) -> Vec<u8> {
     let mut t = vec![0u8; HEADER];
@@ -127,7 +137,10 @@ fn a_board_s_s5_is_found_by_the_walk() {
     assert_eq!(found.how, How::Walk);
     assert_eq!(found.definitions, 1);
     assert_eq!(found.first.unwrap().1, sleep(5, 0));
-    assert_eq!(sleep_type(&[&t], S5), Some(Sleep { typ_a: 5, typ_b: 0 }));
+    assert_eq!(
+        sleep_type(&[&t], S5),
+        Some((Sleep { typ_a: 5, typ_b: 0 }, How::Walk))
+    );
     // \_S3_ is not there; \_S4_ is, and any name can be asked for.
     assert_eq!(find(&t, S3).unwrap().first, None);
     assert_eq!(find(&t, *b"_S4_").unwrap().first.unwrap().1, sleep(4, 0));
@@ -296,7 +309,9 @@ fn an_unknown_opcode_falls_back_to_the_scan() {
 
 #[test]
 fn nesting_past_the_depth_falls_back_to_the_scan() {
-    let mut aml = name_package(b"_S5_", 2, &[0x0A, 0x05, 0x00]);
+    // Anchored at the root: an unanchored one this deep is \_SB_..._S5_,
+    // not the root's (only_the_root_s_s5_counts).
+    let mut aml = name_package(b"\\_S5_", 2, &[0x0A, 0x05, 0x00]);
     for _ in 0..=MAX_DEPTH + 1 {
         aml = scope(b"_SB_", &aml);
     }
@@ -322,7 +337,7 @@ fn the_dsdt_then_each_ssdt() {
     let method_only = dsdt(&method(b"_S5_", &[0xA4, 0x00]));
     assert_eq!(
         sleep_type(&[&none, &method_only, &ssdt], S5),
-        Some(Sleep { typ_a: 7, typ_b: 7 })
+        Some((Sleep { typ_a: 7, typ_b: 7 }, How::Walk))
     );
     assert_eq!(sleep_type(&[&none], S5), None);
     assert_eq!(sleep_type(&[], S5), None);
@@ -364,4 +379,149 @@ fn every_cut_and_mutation_returns_and_never_allocates() {
             assert!(found.first.is_some() || found.definitions == 0);
         }
     });
+}
+
+#[test]
+fn s5_inside_an_if_an_else_or_a_while_is_found_by_the_walk() {
+    // If (SS3_) { Name (_S5_, Package (4) {5, 5, 0, 0}) }, as AMI writes it.
+    let s5 = name_package(b"_S5_", 4, &[0x0A, 0x05, 0x0A, 0x05, 0x00, 0x00]);
+    let t = dsdt(&branch(0xA0, b"SS3_", &s5));
+    let found = s5_of(&t);
+    assert_eq!((found.how, found.definitions), (How::Walk, 1));
+    assert_eq!(found.first.unwrap(), (HEADER + 6, sleep(5, 5)));
+    assert_eq!(
+        sleep_type(&[&t], S5),
+        Some((Sleep { typ_a: 5, typ_b: 5 }, How::Walk))
+    );
+    // Scope (\) { If (LEqual (OSYS, 0x07DC)) { Noop } Else { If (LAnd
+    // (CondRefOf (\_OSI), LNot (And (PWRS, 2, Zero)))) { Name (_S5_, ...) } } }
+    let mut test = vec![0x90, 0x5B, 0x12];
+    test.extend(b"\\_OSI");
+    test.extend([0x00, 0x92, 0x7B]);
+    test.extend(b"PWRS");
+    test.extend([0x0A, 0x02, 0x00]);
+    let inner = branch(0xA0, &test, &name_package(b"_S5_", 2, &[0x0A, 0x07, 0x00]));
+    let mut equal = vec![0x93];
+    equal.extend(b"OSYS");
+    equal.extend([0x0B, 0xDC, 0x07]);
+    let mut terms = branch(0xA0, &equal, &[0xA3]);
+    terms.extend(branch(0xA1, &[], &inner));
+    let found = s5_of(&dsdt(&scope(b"\\\x00", &terms)));
+    assert_eq!((found.how, found.definitions), (How::Walk, 1));
+    assert_eq!(found.first.unwrap().1, sleep(7, 0));
+    // While (One) { Name (_S5_, ...) }: entered the same way.
+    let looped = branch(
+        0xA2,
+        &[0x01],
+        &name_package(b"_S5_", 2, &[0x0A, 0x03, 0x00]),
+    );
+    let found = s5_of(&dsdt(&looped));
+    assert_eq!(
+        (found.how, found.first.unwrap().1),
+        (How::Walk, sleep(3, 0))
+    );
+}
+
+#[test]
+fn an_if_the_walk_cannot_follow_sends_it_to_the_scan_when_it_finds_nothing() {
+    // If (\_OSI ("Linux")) { Name (_S5_, ...) }: a call with an argument,
+    // which the walk cannot step over.
+    let mut predicate = b"\\_OSI".to_vec();
+    predicate.push(0x0D);
+    predicate.extend(b"Linux\0");
+    let s5 = name_package(b"_S5_", 2, &[0x0A, 0x05, 0x0A, 0x05]);
+    let found = s5_of(&dsdt(&branch(0xA0, &predicate, &s5)));
+    assert_eq!((found.how, found.definitions), (How::Scan, 1));
+    assert_eq!(found.first.unwrap().1, sleep(5, 5));
+}
+
+#[test]
+fn the_scan_takes_no_name_from_a_buffer_or_a_string() {
+    // The walk stops at Store (One, Local0); then a buffer, or a string,
+    // holds NameOp, "_S5_" and a package of 7s; then the root's \_S5_.
+    let fake = name_package(b"_S5_", 2, &[0x0A, 0x07, 0x0A, 0x07]);
+    let mut buffer = vec![0x08];
+    buffer.extend(b"BUF_");
+    buffer.push(0x11);
+    let mut contents = vec![0x0A, fake.len() as u8];
+    contents.extend(&fake);
+    buffer.extend(pkg(&contents));
+    let mut string = vec![0x08];
+    string.extend(b"STR_");
+    string.push(0x0D);
+    string.extend(&fake);
+    string.push(0);
+    for data in [buffer, string] {
+        let mut aml = vec![0x70, 0x01, 0x60];
+        aml.extend(&data);
+        let found = s5_of(&dsdt(&aml));
+        assert_eq!(
+            (found.how, found.definitions, found.first),
+            (How::Scan, 0, None)
+        );
+        aml.extend(name_package(b"\\_S5_", 2, &[0x0A, 0x05, 0x00]));
+        let found = s5_of(&dsdt(&aml));
+        assert_eq!((found.how, found.definitions), (How::Scan, 1));
+        assert_eq!(found.first.unwrap(), (HEADER + 3 + data.len(), sleep(5, 0)));
+    }
+}
+
+#[test]
+fn sleep_type_says_when_the_scan_found_the_values() {
+    let mut aml = vec![0x70, 0x01, 0x60];
+    aml.extend(name_package(b"\\_S5_", 2, &[0x0A, 0x05, 0x00]));
+    let scanned = dsdt(&aml);
+    assert_eq!(
+        sleep_type(&[&scanned], S5),
+        Some((Sleep { typ_a: 5, typ_b: 0 }, How::Scan))
+    );
+    let walked = table(b"SSDT", &name_package(b"_S5_", 2, &[0x0A, 0x07, 0x00]));
+    assert_eq!(
+        sleep_type(&[&walked, &scanned], S5),
+        Some((Sleep { typ_a: 7, typ_b: 0 }, How::Walk))
+    );
+}
+
+#[test]
+fn only_the_root_s_s5_counts() {
+    // Scope (\_SB_) { Device (PCI0) { Name (_S5_, ...) } }, then
+    // Name (\_SB_._S5_, ...), then the root's own.
+    let own = name_package(b"_S5_", 2, &[0x0A, 0x07, 0x0A, 0x07]);
+    let mut aml = scope(b"\\_SB_", &device(b"PCI0", &own));
+    aml.extend(name_package(b"\\\x2E_SB__S5_", 2, &[0x0A, 0x06, 0x00]));
+    let root_at = HEADER + aml.len();
+    aml.extend(name_package(b"_S5_", 2, &[0x0A, 0x05, 0x00]));
+    let found = s5_of(&dsdt(&aml));
+    assert_eq!((found.how, found.definitions), (How::Walk, 1));
+    assert_eq!(found.first.unwrap(), (root_at, sleep(5, 0)));
+    // The scan, after the walk stops at Store (One, Local0), says the same.
+    let mut stopped = vec![0x70, 0x01, 0x60];
+    stopped.extend(&aml);
+    let found = s5_of(&dsdt(&stopped));
+    assert_eq!((found.how, found.definitions), (How::Scan, 1));
+    assert_eq!(found.first.unwrap(), (root_at + 3, sleep(5, 0)));
+    // A device's Method _S5_ is not the root's; Scope (\) is the root, and
+    // a device's Name (\_S5_) names the root's.
+    let mut aml = device(b"DEV_", &method(b"_S5_", &[0xA4, 0x00]));
+    aml.extend(scope(
+        b"\\\x00",
+        &name_package(b"_S5_", 2, &[0x0A, 0x03, 0x00]),
+    ));
+    aml.extend(device(
+        b"DEV2",
+        &name_package(b"\\_S5_", 2, &[0x0A, 0x04, 0x00]),
+    ));
+    let found = s5_of(&dsdt(&aml));
+    assert_eq!((found.how, found.definitions), (How::Walk, 2));
+    assert_eq!(found.first.unwrap().1, sleep(3, 0));
+    // Past the depth the scan keeps, an unanchored _S5_ is not taken.
+    let mut aml = own;
+    for _ in 0..=MAX_DEPTH + 1 {
+        aml = scope(b"_SB_", &aml);
+    }
+    let found = s5_of(&dsdt(&aml));
+    assert_eq!(
+        (found.how, found.definitions, found.first),
+        (How::Scan, 0, None)
+    );
 }
