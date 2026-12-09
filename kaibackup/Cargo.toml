@@ -1,0 +1,15 @@
+[package]
+name = "kaibackup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# P6 groundwork (U-2, the host half): a versioned backup stream and the plan
+# to restore it from. `no_std` with `alloc`, sans-IO; the stream is the
+# adversary. The only dependency is the in-tree sha2.
+[lib]
+doctest = false
+
+[dependencies]
+sha2 = { version = "0.11.1", default-features = false }
