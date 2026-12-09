@@ -149,7 +149,7 @@ fn four_k_sectors() {
     assert_eq!(back.last_usable, lu);
     // The same table is no 512-byte disk's.
     let table = read(&mut disk.clone()).unwrap();
-    let why = Editor::new(table, 512, sectors * 8).unwrap_err();
+    let why = Editor::new(table, &mbr(&disk), 512, sectors * 8).unwrap_err();
     assert_eq!(why, EditError::Unwritable(Error::BadLayout));
 }
 
@@ -265,7 +265,10 @@ fn adding_to_a_full_table() {
         assert!(ed.add(add).is_ok());
         let back = check_both(&written(&disk, &ed));
         assert_eq!(back.partitions.len(), 128);
-        assert_eq!(back.partitions[127].guid, g(500));
+        // The entry `g(64)` left, not the end: no other partition moves.
+        assert_eq!(back.partitions[63].guid, g(500));
+        assert_eq!(back.partitions[63].index, 63);
+        assert_eq!(back.partitions[127].guid, g(128));
     }
 }
 
@@ -319,7 +322,7 @@ fn a_duplicate_unique_guid() {
     let mut twin = table.partitions[0].clone();
     (twin.first, twin.last) = (3 * m, 4 * m - 1);
     table.partitions.push(twin);
-    let why = Editor::new(table, sector, disk.sectors).unwrap_err();
+    let why = Editor::new(table, &mbr(&disk), sector, disk.sectors).unwrap_err();
     assert_eq!(why, EditError::Unwritable(Error::BadLayout));
 }
 
@@ -337,7 +340,7 @@ fn a_table_read_from_the_backup() {
             }
             let table = read(&mut bad.clone()).unwrap();
             assert!(table.from_backup);
-            let mut ed = Editor::new(table, sector, disk.sectors).unwrap();
+            let mut ed = Editor::new(table, &mbr(&bad), sector, disk.sectors).unwrap();
             assert!(ed.table().from_backup, "kept");
             // Unedited, the write puts back the primary copy byte for byte.
             assert_eq!(written(&bad, &ed), disk);
@@ -424,22 +427,25 @@ fn tables_the_writer_cannot_rewrite_are_not_edited() {
     let sectors = 16 * m;
     let disk = gapped(sector, m);
     let table = read(&mut disk.clone()).unwrap();
+    let lba0 = mbr(&disk);
     let with = |edit: TableEdit| {
         let mut t = table.clone();
         edit(&mut t);
-        Editor::new(t, sector, sectors)
+        Editor::new(t, &lba0, sector, sectors)
     };
-    let p = |guid, first, last| Partition {
+    let p = |index, guid, first, last| Partition {
+        index,
         kind: KAI_DATA_TYPE,
         guid,
         first,
         last,
+        attributes: 0,
         name: "p".into(),
     };
     assert!(with(&|_| {}).is_ok());
     for size in [0, 1024, 2048, 8192] {
         assert_eq!(
-            Editor::new(table.clone(), size, sectors),
+            Editor::new(table.clone(), &lba0, size, sectors),
             Err(EditError::SectorSize)
         );
     }
@@ -447,7 +453,7 @@ fn tables_the_writer_cannot_rewrite_are_not_edited() {
     // many bytes to count.
     for n in [8 * m, 10, 0, u64::MAX] {
         assert_eq!(
-            Editor::new(table.clone(), sector, n),
+            Editor::new(table.clone(), &lba0, sector, n),
             Err(EditError::Geometry),
             "{n}"
         );
@@ -471,7 +477,7 @@ fn tables_the_writer_cannot_rewrite_are_not_edited() {
     assert_eq!(
         with(&|t| {
             t.partitions = (0..129)
-                .map(|i| p(g(10 + i), 3 * m + 2 * i as u64, 3 * m + 2 * i as u64))
+                .map(|i| p(i, g(10 + i), 3 * m + 2 * i as u64, 3 * m + 2 * i as u64))
                 .collect();
         }),
         unwritable
@@ -484,7 +490,7 @@ fn tables_the_writer_cannot_rewrite_are_not_edited() {
     assert_eq!(
         with(&|t| {
             t.first_usable = 3;
-            t.partitions.push(p(g(9), 3, 40));
+            t.partitions.push(p(9, g(9), 3, 40));
         }),
         unwritable
     );
@@ -493,11 +499,14 @@ fn tables_the_writer_cannot_rewrite_are_not_edited() {
         t.first_usable = 3 * m;
         t.partitions.retain(|p| p.guid == g(2));
     };
-    assert_eq!(with(&narrow).unwrap().table().first_usable, 3 * m);
+    // A first usable LBA other than diskmap's is another layout's: the
+    // writer would give the sectors before it to the table (review r425,
+    // MEDIUM 2), so it is refused, not narrowed to.
+    assert_eq!(with(&narrow), Err(EditError::Layout));
     assert_eq!(
         with(&|t| {
             narrow(t);
-            t.partitions.push(p(g(9), 2 * m, 2 * m));
+            t.partitions.push(p(9, g(9), 2 * m, 2 * m));
         }),
         Err(EditError::OutsideUsable)
     );
@@ -508,8 +517,9 @@ fn tables_the_writer_cannot_rewrite_are_not_edited() {
     );
 }
 
-/// A disk grown since its table was written: the old range is edited, and
-/// once written and read again the new end is offered.
+/// A disk grown since its table was written: refused unless asked for
+/// (`Editor::grown`); then the old range is edited, and once written and
+/// read again the new end is offered.
 #[test]
 fn a_grown_disk_offers_its_new_end_after_a_write() {
     for sector in SIZES {
@@ -518,7 +528,12 @@ fn a_grown_disk_offers_its_new_end_after_a_write() {
         let mut disk = Sparse::new(sector, 32 * m);
         disk.data = small.data.clone();
         let old = last_usable_in(sector, 16 * m);
-        let mut ed = editor(&disk);
+        let table = read(&mut disk.clone()).unwrap();
+        assert_eq!(
+            Editor::new(table.clone(), &mbr(&disk), sector, disk.sectors),
+            Err(EditError::Grown)
+        );
+        let mut ed = Editor::grown(table, &mbr(&disk), sector, disk.sectors).unwrap();
         assert_eq!(ed.table().last_usable, old);
         assert_eq!(
             refused(&mut ed, |e| e.grow(g(2), None).map(|_| ())),

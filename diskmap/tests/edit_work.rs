@@ -71,7 +71,8 @@ fn each_edit_allocates_a_bounded_amount_whatever_the_table() {
             let (disk, mut ed) = with(sector, n);
             let table = read(&mut disk.clone()).unwrap();
             // Taking a table checks it with the writer: about two arrays.
-            let (made, calls, bytes) = count(|| Editor::new(table, sector, disk.sectors));
+            let lba0 = mbr(&disk);
+            let (made, calls, bytes) = count(|| Editor::new(table, &lba0, sector, disk.sectors));
             assert!(made.is_ok());
             assert!(calls <= 16 && bytes <= 64 * 1024, "new: {calls} {bytes}");
             // The free extents: the partitions' ranges sorted, and the list.
@@ -104,8 +105,11 @@ fn each_edit_allocates_a_bounded_amount_whatever_the_table() {
     }
 }
 
-/// A name of a million units, or a refusal for any reason, is answered
-/// before anything is allocated.
+/// A full table, a name too long (a million units), a unique GUID that is
+/// not one and a shrink are refused before anything is allocated. Not every
+/// refusal is: a lone surrogate or NUL (`BadName`) is found while the name is
+/// decoded into its `String`, and a place, a length or no room (`NoSpace`,
+/// `Overlap`, `OutsideUsable`) after that.
 #[test]
 fn refusals_allocate_nothing() {
     let (_, mut ed) = with(512, 128);

@@ -5,10 +5,12 @@
 //! byte.
 #![allow(dead_code)]
 
+pub mod foreign;
+
 use std::collections::BTreeMap;
 
 use diskmap::{
-    Add, Disk, EditError, Editor, Error, Guid, KAI_DATA_TYPE, Place, Spec, Table, crc32,
+    Add, Disk, EditError, Editor, Error, Guid, KAI_DATA_TYPE, Place, SECTOR, Spec, Table, crc32,
     entry_sectors, layout_in, read,
 };
 
@@ -93,15 +95,17 @@ pub fn units(s: &str) -> Vec<u16> {
 }
 
 /// A disk laid out by diskmap's writer, LBA 0 included: (type, GUID, first,
-/// last, name) per partition.
+/// last, name) per partition, in entries from 0.
 pub fn made(sector: usize, sectors: u64, parts: &[(Guid, Guid, u64, u64, &str)]) -> Sparse {
-    let specs: Vec<Spec> = parts
-        .iter()
-        .map(|&(kind, guid, first, last, name)| Spec {
+    let specs: Vec<Spec> = (0..)
+        .zip(parts)
+        .map(|(index, &(kind, guid, first, last, name))| Spec {
+            index,
             kind,
             guid,
             first,
             last,
+            attributes: 0,
             name,
         })
         .collect();
@@ -110,10 +114,30 @@ pub fn made(sector: usize, sectors: u64, parts: &[(Guid, Guid, u64, u64, &str)])
     disk
 }
 
+/// The MBR's 512 bytes at the start of `disk`'s LBA 0.
+pub fn mbr(disk: &Sparse) -> [u8; SECTOR] {
+    disk.sector_at(0)[..SECTOR].try_into().unwrap()
+}
+
 /// An editor of the table diskmap reads from `disk`.
 pub fn editor(disk: &Sparse) -> Editor {
     let table = read(&mut disk.clone()).expect("the disk reads");
-    Editor::new(table, disk.sector, disk.sectors).expect("the table is editable")
+    Editor::new(table, &mbr(disk), disk.sector, disk.sectors).expect("the table is editable")
+}
+
+/// Whether `s` is the protective MBR diskmap writes on a disk of `sectors`:
+/// one 0xEE entry from LBA 1 over the rest of the disk (or as much as 32
+/// bits count), the signature, and nothing else.
+pub fn protective(s: &[u8], sectors: u64) -> bool {
+    let mut want = vec![0u8; s.len()];
+    want[446 + 1..446 + 4].copy_from_slice(&[0, 2, 0]);
+    want[446 + 4] = 0xEE;
+    want[446 + 5..446 + 8].copy_from_slice(&[0xFF; 3]);
+    want[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+    let size = u32::try_from(sectors - 1).unwrap_or(u32::MAX);
+    want[446 + 12..446 + 16].copy_from_slice(&size.to_le_bytes());
+    want[510..512].copy_from_slice(&[0x55, 0xAA]);
+    s == want
 }
 
 /// A kai-data partition to add.
@@ -128,16 +152,24 @@ pub fn part(guid: Guid, name: &[u16], place: Place, sectors: Option<u64>) -> Add
 }
 
 /// `disk` with what `ed` writes written, which must read back, from either
-/// copy, as the table `ed` holds.
+/// copy, as the table `ed` holds. An MBR at LBA 0 is left alone; with none
+/// there, a protective MBR is written first.
 pub fn written(disk: &Sparse, ed: &Editor) -> Sparse {
     let writes = ed.write().expect("an edited table writes");
-    assert!(
-        writes.iter().all(|(lba, _)| *lba != 0),
-        "LBA 0 is left alone"
-    );
+    let signed = disk.sector_at(0)[510..512] == [0x55, 0xAA];
     let mut out = disk.clone();
     out.put(&writes);
-    assert_eq!(out.sector_at(0), disk.sector_at(0));
+    if signed {
+        assert!(
+            writes.iter().all(|(lba, _)| *lba != 0),
+            "LBA 0 is left alone"
+        );
+        assert_eq!(out.sector_at(0), disk.sector_at(0));
+    } else {
+        assert_eq!(writes[0].0, 0, "a protective MBR first");
+        assert!(writes[1..].iter().all(|(lba, _)| *lba != 0));
+        assert!(protective(&out.sector_at(0), disk.sectors));
+    }
     let table = check_both(&out);
     let want = ed.table();
     assert_eq!(table.partitions, want.partitions, "read back as edited");
@@ -178,6 +210,8 @@ pub fn check_both(disk: &Sparse) -> Table {
     );
     let table = read(&mut disk.clone()).expect("the primary reads");
     assert!(!table.from_backup);
+    assert_eq!((table.alternate, table.entries_at), (last, 2));
+    assert_eq!((table.entries, table.entry_bytes), (128, 128));
     let mut only = disk.clone();
     only.data.insert(1, vec![0; disk.sector]);
     let other = read(&mut only).expect("the backup reads alone");
@@ -186,6 +220,8 @@ pub fn check_both(disk: &Sparse) -> Table {
         other,
         Table {
             from_backup: true,
+            alternate: 1,
+            entries_at: last - es,
             ..table.clone()
         }
     );

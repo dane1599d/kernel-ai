@@ -1,10 +1,14 @@
 //! The editor (P6 plan H-1): free extents on 1 MiB boundaries, partitions
 //! added, deleted and grown, and every edited table written through diskmap's
 //! writer and read back by its reader from both copies (`common::written`).
+//! The random edits are checked against a model that keeps who holds each
+//! sector (`oracle.rs`).
 
 mod common;
 #[path = "../../testkit/hostile.rs"]
 mod hostile;
+#[path = "edit/oracle.rs"]
+mod oracle;
 
 use common::*;
 use diskmap::{
@@ -12,6 +16,7 @@ use diskmap::{
     entry_sectors, last_usable_in, read,
 };
 use hostile::XorShift;
+use oracle::Oracle;
 
 const SIZES: [usize; 2] = [512, 4096];
 
@@ -142,11 +147,21 @@ fn a_delete_frees_its_sectors_and_keeps_the_others_order() {
                 last: 9 * m - 1
             }]
         );
+        // `two`'s entry is left empty, and `three` keeps its own.
+        let back = check_both(&written(&disk, &ed));
+        let entries: Vec<(u32, Guid)> = back.partitions.iter().map(|p| (p.index, p.guid)).collect();
+        assert_eq!(entries, [(0, g(1)), (2, g(3))]);
         let n = units("last");
         ed.add(part(g(4), &n, Place::Largest, Some(2 * m))).unwrap();
         let back = check_both(&written(&disk, &ed));
-        let order: Vec<Guid> = back.partitions.iter().map(|p| p.guid).collect();
-        assert_eq!(order, [g(1), g(3), g(4)], "packed in the table's order");
+        let entries: Vec<(u32, Guid)> = back.partitions.iter().map(|p| (p.index, p.guid)).collect();
+        // Review r425 (MEDIUM 4): numbers stay, so the new partition takes
+        // the lowest free entry, the one `two` left, not one after `three`.
+        assert_eq!(
+            entries,
+            [(0, g(1)), (1, g(4)), (2, g(3))],
+            "the lowest free entry"
+        );
         assert_eq!(ed.delete(g(2)).unwrap_err(), EditError::NoPartition);
     }
 }
@@ -179,7 +194,10 @@ fn a_grow_takes_the_free_space_right_after() {
 
 /// Random adds, deletes and grows, valid and not: each refused one changes
 /// nothing, and after each accepted one the table keeps its promises and
-/// reads back as edited from either copy.
+/// reads back as edited from either copy. Each answer, refusals included, is
+/// the one a model that keeps who holds each sector gives (`oracle.rs`): the
+/// free extents before each edit, each add's entry and range, each delete's,
+/// each grow's end, and each refusal's reason.
 #[test]
 fn random_edits_keep_every_promise() {
     for sector in SIZES {
@@ -188,9 +206,11 @@ fn random_edits_keep_every_promise() {
         let mut disk = made(sector, 48 * m, &[]);
         let mut ed = editor(&disk);
         let lu = last_usable_in(sector, 48 * m);
+        let mut model = Oracle::new(m, ed.table().first_usable, lu);
         let mut next = 100;
         let (mut ok, mut refusals) = (0, 0);
         for step in 0..600 {
+            assert_eq!(ed.free(), model.free(), "step {step}");
             let parts = ed.table().partitions.clone();
             let known = |rng: &mut XorShift| match parts.len() {
                 0 => g(1),
@@ -212,8 +232,13 @@ fn random_edits_keep_every_promise() {
                 })
                 .collect();
             let lba = |rng: &mut XorShift| rng.next() % (lu + 2 * m);
-            let size = |rng: &mut XorShift| match rng.below(3) {
-                0 => None,
+            // Some lengths end a partition that starts on a boundary on the
+            // next one's first LBA, or make it a sector or two: the edges a
+            // range off by one is wrong at.
+            let size = |rng: &mut XorShift| match rng.below(6) {
+                0 | 1 => None,
+                2 => Some(1 + rng.below(3) as u64 * m),
+                3 => Some(1 + rng.below(2) as u64),
                 _ => Some(rng.next() % (3 * m)),
             };
             let before = ed.clone();
@@ -229,23 +254,47 @@ fn random_edits_keep_every_promise() {
                             })
                         }
                     };
+                    // Now and then a type that is a partition's unique GUID.
                     let kind = match rng.below(10) {
                         0 => Guid::default(),
+                        1 => known(&mut rng),
                         _ => KAI_DATA_TYPE,
                     };
                     let sectors = size(&mut rng);
-                    ed.add(Add {
+                    let add = Add {
                         kind,
                         ..part(guid, &name, place, sectors)
-                    })
-                    .map(|_| ())
+                    };
+                    let got = ed.add(add).map(|p| (p.index, p.first, p.last));
+                    assert_eq!(got, model.add(&add), "step {step}: {add:?}");
+                    got.map(|_| ())
                 }
-                2 => ed.delete(known(&mut rng)).map(|_| ()),
+                2 => {
+                    let guid = known(&mut rng);
+                    let got = ed.delete(guid).map(|p| (p.index, p.first, p.last));
+                    assert_eq!(got, model.delete(guid), "step {step}");
+                    got.map(|_| ())
+                }
                 _ => {
                     let sectors = size(&mut rng);
-                    ed.grow(known(&mut rng), sectors).map(|_| ())
+                    let guid = known(&mut rng);
+                    let got = ed.grow(guid, sectors).map(|p| p.last);
+                    assert_eq!(got, model.grow(guid, sectors), "step {step}");
+                    got.map(|_| ())
                 }
             };
+            let held: Vec<(u32, Guid, u64, u64)> = model
+                .parts
+                .iter()
+                .map(|p| (p.index, p.guid, p.first, p.last))
+                .collect();
+            let have: Vec<(u32, Guid, u64, u64)> = ed
+                .table()
+                .partitions
+                .iter()
+                .map(|p| (p.index, p.guid, p.first, p.last))
+                .collect();
+            assert_eq!(have, held, "step {step}");
             match result {
                 Err(_) => {
                     refusals += 1;
@@ -272,6 +321,94 @@ fn random_edits_keep_every_promise() {
         // What the last write left reads as the editor holds it.
         let table = read(&mut disk.clone()).unwrap();
         assert_eq!(table.partitions, ed.table().partitions);
-        assert!(Editor::new(table, sector, 48 * m).is_ok());
+        assert!(Editor::new(table, &mbr(&disk), sector, 48 * m).is_ok());
+    }
+}
+
+/// A partition ending on a 1 MiB boundary: the free run after it starts on
+/// the sector after its end, so its first boundary is the next one, not the
+/// partition's own last LBA.
+#[test]
+fn a_free_run_starts_after_a_partition_s_last_lba() {
+    for sector in SIZES {
+        let m = mib(sector);
+        let lu = last_usable_in(sector, 16 * m);
+        let disk = made(sector, 16 * m, &[(KAI_DATA_TYPE, g(1), m, 2 * m, "on")]);
+        let mut ed = editor(&disk);
+        assert_eq!(
+            ed.free(),
+            [Extent {
+                first: 3 * m,
+                last: lu
+            }]
+        );
+        let n = units("next");
+        let p = ed.add(part(g(2), &n, Place::Largest, Some(m))).unwrap();
+        assert_eq!((p.first, p.last), (3 * m, 4 * m - 1));
+        written(&disk, &ed);
+    }
+}
+
+/// A one-sector partition grows to the next one: its own first LBA is not
+/// the next partition's.
+#[test]
+fn a_one_sector_partition_grows_to_the_next() {
+    for sector in SIZES {
+        let m = mib(sector);
+        let disk = made(
+            sector,
+            16 * m,
+            &[
+                (KAI_DATA_TYPE, g(1), m, m, "one"),
+                (KAI_CACHE_TYPE, g(2), 3 * m, 4 * m - 1, "next"),
+            ],
+        );
+        let mut ed = editor(&disk);
+        let p = ed.grow(g(1), None).unwrap();
+        assert_eq!((p.first, p.last, p.sectors()), (m, 3 * m - 1, 2 * m));
+        written(&disk, &ed);
+    }
+}
+
+/// Deleting the first of three leaves the other two in entry order, in
+/// their own entries.
+#[test]
+fn deleting_the_first_of_three_keeps_the_order() {
+    for sector in SIZES {
+        let disk = three(sector);
+        let mut ed = editor(&disk);
+        assert_eq!(ed.delete(g(1)).unwrap().index, 0);
+        let left: Vec<(u32, Guid)> = ed
+            .table()
+            .partitions
+            .iter()
+            .map(|p| (p.index, p.guid))
+            .collect();
+        assert_eq!(left, [(1, g(2)), (2, g(3))]);
+        let back = check_both(&written(&disk, &ed));
+        assert_eq!(back.partitions, ed.table().partitions);
+    }
+}
+
+/// A new partition's type is no unique GUID on the disk: not a partition's,
+/// and not the disk's (review r425, LOW 5: the check ran one way only).
+#[test]
+fn a_type_that_is_a_unique_guid_is_refused() {
+    for sector in SIZES {
+        let disk = three(sector);
+        let mut ed = editor(&disk);
+        let n = units("t");
+        for kind in [g(2), DISK] {
+            let add = Add {
+                kind,
+                ..part(g(9), &n, Place::Largest, None)
+            };
+            assert_eq!(
+                refused(&mut ed, |e| e.add(add).map(|_| ())),
+                EditError::NotUnique,
+                "{kind:?}"
+            );
+        }
+        written(&disk, &ed);
     }
 }

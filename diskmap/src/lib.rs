@@ -106,11 +106,18 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 /// One partition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Partition {
+    /// Its entry's place in the array, from 0: what `/dev/sdaN` and GRUB's
+    /// `(,gptN)` count from 1, as a firmware device path's `HD(N, ...)` does.
+    pub index: u32,
     pub kind: Guid,
     pub guid: Guid,
     /// First and last LBA, inclusive.
     pub first: u64,
     pub last: u64,
+    /// The entry's attribute bits (bytes 48..56): bit 0 platform required,
+    /// bit 2 legacy BIOS bootable, bits 48..63 the type's own (a ChromeOS
+    /// kernel's priority, tries and success; Windows' read-only and hidden).
+    pub attributes: u64,
     pub name: String,
 }
 
@@ -126,6 +133,17 @@ pub struct Table {
     pub disk_guid: Guid,
     pub first_usable: u64,
     pub last_usable: u64,
+    /// The header's AlternateLBA, where it says the other copy's header is:
+    /// the backup's for a primary, 1 for a backup. The reader does not use
+    /// it; it looks for the backup at the disk's last LBA.
+    pub alternate: u64,
+    /// The header's PartitionEntryLBA, the number of entries and each one's
+    /// size in bytes: diskmap writes 2 (just before the header for the
+    /// backup), 128 and 128.
+    pub entries_at: u64,
+    pub entries: u32,
+    pub entry_bytes: u32,
+    /// In entry order.
     pub partitions: Vec<Partition>,
     /// The primary header or its array was bad and the backup was read.
     pub from_backup: bool,
@@ -183,6 +201,7 @@ fn guid_at(b: &[u8], at: usize) -> Guid {
 
 /// A header's fields, checked against itself and the disk.
 struct Header {
+    alternate: u64,
     first_usable: u64,
     last_usable: u64,
     disk_guid: Guid,
@@ -207,6 +226,7 @@ fn header(sector: &[u8], at: u64, sectors: u64) -> Option<Header> {
         return None;
     }
     let h = Header {
+        alternate: u64_at(sector, 32),
         first_usable: u64_at(sector, 40),
         last_usable: u64_at(sector, 48),
         disk_guid: guid_at(sector, 56),
@@ -256,7 +276,8 @@ fn name(entry: &[u8]) -> String {
 
 fn partitions(h: &Header, array: &[u8]) -> Result<Vec<Partition>, Error> {
     let mut out: Vec<Partition> = Vec::new();
-    for entry in array.chunks_exact(h.entry_bytes as usize) {
+    // At most `MAX_ARRAY / 128` entries, so an index fits a `u32`.
+    for (index, entry) in (0u32..).zip(array.chunks_exact(h.entry_bytes as usize)) {
         let kind = guid_at(entry, 0);
         if kind == Guid::default() {
             continue;
@@ -269,10 +290,12 @@ fn partitions(h: &Header, array: &[u8]) -> Result<Vec<Partition>, Error> {
             return Err(Error::BadPartitions);
         }
         out.push(Partition {
+            index,
             kind,
             guid: guid_at(entry, 16),
             first,
             last,
+            attributes: u64_at(entry, 48),
             name: name(entry),
         });
     }
@@ -295,6 +318,10 @@ fn read_table(disk: &mut dyn Disk, at: u64, sectors: u64, size: usize) -> Result
         disk_guid: h.disk_guid,
         first_usable: h.first_usable,
         last_usable: h.last_usable,
+        alternate: h.alternate,
+        entries_at: h.entries_at,
+        entries: h.entries,
+        entry_bytes: h.entry_bytes,
         partitions: partitions(&h, &array)?,
         from_backup: at != 1,
     })
@@ -327,10 +354,14 @@ pub fn read(disk: &mut dyn Disk) -> Result<Table, Error> {
 /// A partition to write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spec<'a> {
+    /// The entry it is written to, from 0: below 128, and no other's.
+    pub index: u32,
     pub kind: Guid,
     pub guid: Guid,
     pub first: u64,
     pub last: u64,
+    /// Its entry's attribute bits, written as given: 0 for a new partition.
+    pub attributes: u64,
     pub name: &'a str,
 }
 
@@ -373,11 +404,12 @@ pub const TYPES: [Guid; 6] = [
 
 /// The sectors a GPT of `parts` on a disk of `sectors` takes, as (LBA, bytes):
 /// the protective MBR, the primary header and array, the backup array and header.
-/// Nothing in between is touched. Refused when it does not fit, or when a
-/// unique GUID is not one: the disk's or a partition's GUID that is zero, a
-/// type GUID, or the same as the disk's or another partition's. Two disks or
-/// partitions with one GUID are what makes firmware and the kernel pick the
-/// wrong one.
+/// Nothing in between is touched. Each part is written to its own entry
+/// ([`Spec::index`]), the others left zero. Refused when it does not fit, when
+/// two parts share an entry or one's is past the 128th, or when a unique GUID
+/// is not one: the disk's or a partition's GUID that is zero, a type GUID, or
+/// the same as the disk's or another partition's. Two disks or partitions with
+/// one GUID are what makes firmware and the kernel pick the wrong one.
 pub fn layout(
     sectors: u64,
     disk_guid: Guid,
@@ -408,15 +440,13 @@ pub fn layout_in(
     }
     let last = last_usable_in(sector, sectors);
     let mut array = vec![0u8; (ENTRIES * ENTRY_BYTES) as usize];
-    for (i, (part, entry)) in parts
-        .iter()
-        .zip(array.as_chunks_mut::<{ ENTRY_BYTES as usize }>().0)
-        .enumerate()
-    {
+    for (i, part) in parts.iter().enumerate() {
         let overlaps = parts[..i]
             .iter()
             .any(|p| part.first <= p.last && p.first <= part.last);
-        if part.first > part.last
+        if part.index >= ENTRIES
+            || parts[..i].iter().any(|p| p.index == part.index)
+            || part.first > part.last
             || part.first < first_usable(sector)
             || part.last > last
             || overlaps
@@ -428,10 +458,13 @@ pub fn layout_in(
         {
             return Err(Error::BadLayout);
         }
+        let at = part.index as usize * ENTRY_BYTES as usize;
+        let entry = &mut array[at..at + ENTRY_BYTES as usize];
         entry[..16].copy_from_slice(&part.kind.0);
         entry[16..32].copy_from_slice(&part.guid.0);
         entry[32..40].copy_from_slice(&part.first.to_le_bytes());
         entry[40..48].copy_from_slice(&part.last.to_le_bytes());
+        entry[48..56].copy_from_slice(&part.attributes.to_le_bytes());
         for (j, unit) in part.name.encode_utf16().enumerate() {
             entry[56 + 2 * j..58 + 2 * j].copy_from_slice(&unit.to_le_bytes());
         }

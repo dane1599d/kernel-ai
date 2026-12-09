@@ -241,10 +241,12 @@ impl Running {
         for (n, name) in NAMES.iter().enumerate() {
             let count = PARTITION_MIB.get(n).map_or(64 * 2048, |mib| mib * 2048);
             specs.push(Spec {
+                index: n as u32,
                 kind: KINDS[n],
                 guid: Guid(installer::unique(&id, name)),
                 first,
                 last: first + count - 1,
+                attributes: 0,
                 name,
             });
             first += count;

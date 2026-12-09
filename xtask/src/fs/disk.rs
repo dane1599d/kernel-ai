@@ -85,10 +85,12 @@ pub fn create(path: &Path, bytes: u64, name: &str, force: bool) -> Result<Region
     let usable = diskmap::last_usable(sectors) + 1 - DATA_FIRST;
     let last = DATA_FIRST + usable / SECTORS_PER_BLOCK * SECTORS_PER_BLOCK - 1;
     let part = Spec {
+        index: 0,
         kind: KAI_DATA_TYPE,
         guid: Guid(guid(&format!("{name} kai-data partition"))),
         first: DATA_FIRST,
         last,
+        attributes: 0,
         name: "kai-data",
     };
     let disk = Guid(guid(&format!("{name} kai-data disk")));

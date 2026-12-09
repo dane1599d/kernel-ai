@@ -292,13 +292,15 @@ pub fn plan(target: Target<'_>, source: Source<'_>, current: &Current) -> Result
     }
     let parts = parts(sectors, target.id);
     let disk_guid = Guid(unique(target.id, "disk"));
-    let specs: Vec<Spec<'_>> = parts
-        .iter()
-        .map(|p| Spec {
+    let specs: Vec<Spec<'_>> = (0..)
+        .zip(&parts)
+        .map(|(index, p)| Spec {
+            index,
             kind: p.kind,
             guid: p.guid,
             first: p.first,
             last: p.last,
+            attributes: 0,
             name: p.name,
         })
         .collect();

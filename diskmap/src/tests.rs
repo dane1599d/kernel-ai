@@ -30,17 +30,21 @@ fn specs() -> Vec<Spec<'static>> {
     let cache_first = 48 * 2048;
     vec![
         Spec {
+            index: 0,
             kind: KAI_DATA_TYPE,
             guid: g(1),
             first: data_first,
             last: cache_first - 1,
+            attributes: 0,
             name: "kai-data",
         },
         Spec {
+            index: 1,
             kind: KAI_CACHE_TYPE,
             guid: g(2),
             first: cache_first,
             last: last_usable(SECTORS),
+            attributes: 0,
             name: "kai-cache",
         },
     ]
@@ -349,10 +353,12 @@ fn a_4kn_table_reads_back_in_4k_lbas() {
     assert_eq!(first_usable(S4), 6);
     assert_eq!(align_in(S4, first_usable(S4)), 256);
     let parts = [Spec {
+        index: 0,
         kind: KAI_DATA_TYPE,
         guid: g(1),
         first: 256,
         last: last_usable_in(S4, sectors),
+        attributes: 0,
         name: "kai-data",
     }];
     let mut bytes = vec![0u8; sectors as usize * S4];
@@ -383,4 +389,107 @@ fn other_sector_sizes_are_refused() {
         Err(Error::SectorSize)
     );
     assert_eq!(layout_in(1024, 1 << 16, g(9), &[]), Err(Error::SectorSize));
+}
+
+/// What the writer makes of an ADR-like layout (five partitions, entries 0
+/// to 4, no attribute bits) and of an empty one, at both sector sizes, as a
+/// CRC-32 over each sector's LBA and bytes: the values main's writer gave
+/// before entries were written at their index and attributes were kept, so
+/// a fresh disk is still written byte for byte as it was.
+#[test]
+fn a_fresh_layout_is_the_bytes_it_always_was() {
+    let names = [
+        "EFI system partition",
+        "kai-r",
+        "kai-a",
+        "kai-b",
+        "kai-data",
+    ];
+    let kinds = [ESP_TYPE, KAI_R_TYPE, KAI_A_TYPE, KAI_B_TYPE, KAI_DATA_TYPE];
+    let digest = |out: Vec<(u64, Vec<u8>)>| {
+        let mut all = Vec::new();
+        for (lba, bytes) in out {
+            all.extend_from_slice(&lba.to_le_bytes());
+            all.extend_from_slice(&bytes);
+        }
+        crc32(&all)
+    };
+    let want = [
+        (512, 0x5151_fe92, 0x0dc2_0d78),
+        (4096, 0x379f_b00d, 0x14ca_7f72),
+    ];
+    for (sector, five, empty) in want {
+        let m = (1u64 << 20) / sector as u64;
+        let sectors = 640 * m;
+        let mut first = m;
+        let mut specs = Vec::new();
+        for (i, (kind, name)) in kinds.into_iter().zip(names).enumerate() {
+            let last = match i {
+                4 => last_usable_in(sector, sectors),
+                _ => first + 100 * m - 1,
+            };
+            specs.push(Spec {
+                index: i as u32,
+                kind,
+                guid: g(i as u8 + 1),
+                first,
+                last,
+                attributes: 0,
+                name,
+            });
+            first = last + 1;
+        }
+        let out = layout_in(sector, sectors, g(9), &specs).unwrap();
+        assert_eq!(digest(out), five, "{sector}");
+        assert_eq!(
+            digest(layout_in(sector, sectors, g(9), &[]).unwrap()),
+            empty
+        );
+    }
+}
+
+/// Each spec is written to its own entry with its attribute bits, and read
+/// back with both; two in one entry, or one past the 128th, are refused.
+#[test]
+fn entries_and_attributes_are_written_where_asked() {
+    let mut parts = specs();
+    parts[0].index = 4;
+    parts[0].attributes = 0x8000_0000_0000_0001;
+    parts[1].attributes = 1 << 2;
+    let mut d = disk(&parts);
+    let entry = |d: &Mem, i: usize| d.0[2 * SECTOR + 128 * i..2 * SECTOR + 128 * (i + 1)].to_vec();
+    assert!(entry(&d, 0).iter().all(|&b| b == 0), "entry 0 is empty");
+    assert_eq!(entry(&d, 1)[..16], KAI_CACHE_TYPE.0);
+    assert_eq!(entry(&d, 1)[48..56], 4u64.to_le_bytes());
+    assert_eq!(entry(&d, 4)[..16], KAI_DATA_TYPE.0);
+    assert_eq!(entry(&d, 4)[48..56], 0x8000_0000_0000_0001u64.to_le_bytes());
+    let table = read(&mut d).unwrap();
+    let got: Vec<(u32, u64)> = table
+        .partitions
+        .iter()
+        .map(|p| (p.index, p.attributes))
+        .collect();
+    assert_eq!(got, [(1, 1 << 2), (4, 0x8000_0000_0000_0001)]);
+    assert_eq!(table.partitions[1].guid, g(1));
+    let mut twin = specs();
+    twin[1].index = 0;
+    assert_eq!(layout(SECTORS, g(9), &twin), Err(Error::BadLayout));
+    let mut past = specs();
+    past[1].index = ENTRIES;
+    assert_eq!(layout(SECTORS, g(9), &past), Err(Error::BadLayout));
+    past[1].index = ENTRIES - 1;
+    assert!(layout(SECTORS, g(9), &past).is_ok());
+}
+
+/// The reader gives each header's layout: the primary's array at 2 and its
+/// backup at the last LBA, the backup's array just before it.
+#[test]
+fn the_header_s_layout_is_read() {
+    let mut d = disk(&specs());
+    let table = read(&mut d).unwrap();
+    let fields = |t: &Table| (t.alternate, t.entries_at, t.entries, t.entry_bytes);
+    assert_eq!(fields(&table), (SECTORS - 1, 2, 128, 128));
+    d.0[SECTOR] = b'X';
+    let backup = read(&mut d).unwrap();
+    assert_eq!(fields(&backup), (1, SECTORS - 33, 128, 128));
 }
