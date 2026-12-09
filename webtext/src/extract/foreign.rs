@@ -6,13 +6,13 @@
 
 use super::{Ns, Reader};
 use crate::Error;
-use crate::names::BREAKOUT;
+use crate::names::{BREAKOUT, has};
 use crate::tokenize::Tag;
 
 /// Whether `tag` breaks out of foreign content: one of [`BREAKOUT`], or a
 /// `font` with `color`, `face` or `size`.
 pub(super) fn breakout(tag: &Tag) -> bool {
-    BREAKOUT.contains(&&*tag.name)
+    has(BREAKOUT, &tag.name)
         || (tag.name == "font"
             && ["color", "face", "size"]
                 .iter()
@@ -77,7 +77,8 @@ impl Reader<'_> {
             Ns::Html => false,
         };
         let math_text = ns == Ns::Math && matches!(name, "mi" | "mo" | "mn" | "ms" | "mtext");
-        self.push(&tag, ns, integration, math_text, false)?;
+        let own = self.own(&tag);
+        self.push(&tag, &own, ns, integration, math_text, false)?;
         Ok(())
     }
 

@@ -110,9 +110,15 @@ pub fn read(style: &str) -> Style {
             }
             "font-size" | "font" => {
                 let font = match prop {
+                    // The size is the token with a unit, a `%` or a keyword
+                    // (`0` too): a bare number is a weight (`700`).
                     "font" => value
                         .split_whitespace()
-                        .find_map(|t| font_size(t.split('/').next().unwrap_or(""))),
+                        .map(|t| t.split('/').next().unwrap_or(""))
+                        .filter(|t| {
+                            t.bytes().any(|b| b.is_ascii_alphabetic() || b == b'%') || *t == "0"
+                        })
+                        .find_map(font_size),
                     _ => font_size(value),
                 };
                 out.font = font.or(out.font);
@@ -123,11 +129,19 @@ pub fn read(style: &str) -> Style {
                 if prop == "color" {
                     out.color = paint;
                 }
+                // A colour not read (`var()`, `oklch()`, a system colour)
+                // may be the background's: say so.
+                let keyword = matches!(value, "inherit" | "unset" | "revert");
+                out.unverified |= paint.is_none() && !keyword;
                 paint == Some(Paint::Clear)
             }
             "background" | "background-color" => {
                 out.background = color::find(value);
-                false
+                out.unverified |= prop == "background-color"
+                    && out.background.is_none()
+                    && !matches!(value, "inherit" | "unset" | "revert" | "initial");
+                // Its background is its text's own colour: nothing shows.
+                value.split_whitespace().any(|v| v == "currentcolor")
             }
             "width" | "height" | "max-width" | "max-height" => {
                 let size = px(value, None);
@@ -150,7 +164,7 @@ pub fn read(style: &str) -> Style {
             }
             "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" => value != "none",
             "transform" => computed || transform_hides(value),
-            "scale" => computed || lengths(value).any(|n| n == 0.0),
+            "scale" => computed || lengths(value).any(tiny_factor),
             "zoom" => computed || share(value).is_some_and(|z| z < MIN_OPACITY),
             "filter" => {
                 computed
@@ -406,8 +420,14 @@ fn quarter_turn(args: &str) -> bool {
     whole % 2 != 0 && (-0.01..0.01).contains(&frac)
 }
 
-/// `scale` with a zero, a `matrix` that flattens, a quarter turn about X or
-/// Y, or a translation 1000px or more off.
+/// A scale factor that leaves text too small to read: under a tenth.
+fn tiny_factor(n: f32) -> bool {
+    (-0.1..0.1).contains(&n)
+}
+
+/// `scale` with a factor under a tenth, a `matrix` that nearly flattens, a
+/// quarter turn about X or Y, or a translation 1000px or more off. One pass
+/// over the value: each function's arguments are read once.
 fn transform_hides(value: &str) -> bool {
     let mut rest = value;
     while let Some(open) = rest.find('(') {
@@ -415,16 +435,18 @@ fn transform_hides(value: &str) -> bool {
             .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '-')
             .next()
             .unwrap_or("");
-        let args = &rest[open + 1..];
-        let args = &args[..args.find(')').unwrap_or(args.len())];
+        let after = &rest[open + 1..];
+        let close = after.find(')');
+        let args = &after[..close.unwrap_or(after.len())];
         let numbers: alloc::vec::Vec<f32> = args
             .split(|c: char| c.is_whitespace() || c == ',')
             .filter_map(|a| number(a).map(|(n, _)| n))
             .collect();
         let hides = match name {
-            "scale" | "scalex" | "scaley" | "scale3d" => numbers.contains(&0.0),
+            "scale" | "scalex" | "scaley" | "scale3d" => numbers.iter().copied().any(tiny_factor),
             "matrix" => {
-                numbers.len() >= 4 && numbers[0] * numbers[3] - numbers[1] * numbers[2] == 0.0
+                numbers.len() >= 4
+                    && tiny_factor((numbers[0] * numbers[3] - numbers[1] * numbers[2]) * 10.0)
             }
             "rotatex" | "rotatey" => quarter_turn(args),
             "translate" | "translatex" | "translatey" | "translate3d" => lengths(args).any(far),
@@ -433,7 +455,9 @@ fn transform_hides(value: &str) -> bool {
         if hides {
             return true;
         }
-        rest = &rest[open + 1..];
+        // On past this function's arguments, never back into them.
+        let Some(close) = close else { break };
+        rest = &after[close + 1..];
     }
     false
 }

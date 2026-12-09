@@ -9,15 +9,21 @@
 //! reopens them, with their attributes, so `<p><b hidden>x</p>y` keeps `y`
 //! hidden. `svg` and `math` content is read by the tree builder's foreign
 //! content rules ([`foreign`]): breakout tags, integration points, and no
-//! raw text inside. Where a browser would move nodes (the adoption agency,
-//! foster parenting) the reader keeps the element open instead: it may drop
-//! text a browser shows, but never shows text a browser hides.
+//! raw text inside. Where a browser would move nodes (the adoption agency)
+//! the reader keeps the element open instead: it may drop text a browser
+//! shows, but never shows text a browser hides. Text a browser fosters out
+//! of a table is hidden whenever the table's parent is, as it is inside it.
 //!
 //! Each element carries whether it is hidden, its own or from an element
-//! around it, and the opacity, font size and colours its text is drawn in,
-//! set when it opens.
+//! around it, and the opacity, font size and colours its text is drawn in
+//! ([`look`]), set when it opens. Tags with rules of their own (the root,
+//! `base`, `meta`, shadow hosts, selects, accordions) are in [`special`].
+//! Past the output cap, the tree is still read, so a later tag that hides
+//! the page still hides it, but nothing more is kept.
 
 mod foreign;
+mod look;
+mod special;
 mod tree;
 
 use alloc::rc::Rc;
@@ -25,13 +31,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::Cell;
 
-use crate::color::{self, Paint};
 use crate::names::{
-    BLOCK, CLOSES_P, FORMATTING, MARKERS, PRE, RECONSTRUCT_TOO, SPECIAL, UNSEEN, VOID, heading,
+    BLOCK, CLOSES_P, FORMATTING, MARKERS, PRE, RECONSTRUCT_TOO, SPECIAL, UNSEEN, VOID, has, heading,
 };
-use crate::style::{self, Font, MIN_FONT_PX, MIN_OPACITY, Style};
 use crate::tokenize::{Name, Tag, Token, Tokenizer};
-use crate::{Block, Error, Kind, Limits, Link, Page, links};
+use crate::{Block, Error, Kind, Limits, Page};
+use look::{Look, Own, PAGE_LOOK, own};
 
 /// The most bytes of a link's text kept.
 pub const MAX_LINK_TEXT: usize = 200;
@@ -56,16 +61,6 @@ pub fn read(html: &str, limits: &Limits) -> Result<Page, Error> {
     let mut reader = Reader::new(limits, budget);
     let mut tokens = Tokenizer::new(html);
     while let Some(token) = tokens.next() {
-        if reader.page.cut {
-            // Past the output cap, still look for a hiding `body` or `html`,
-            // which hides what was already read.
-            if let Token::Start(tag) = &token
-                && matches!(&*tag.name, "html" | "body")
-            {
-                reader.root_tag(tag);
-            }
-            continue;
-        }
         match token {
             Token::Start(tag) => reader.start(tag)?,
             Token::End(name) => reader.end(&name)?,
@@ -84,56 +79,6 @@ enum Ns {
     Html,
     Svg,
     Math,
-}
-
-/// How an element's text is drawn: colours, opacity and font size,
-/// compounded from the elements around it.
-#[derive(Clone, Copy, Debug)]
-struct Look {
-    fg: (u8, u8, u8),
-    bg: (u8, u8, u8),
-    opacity: f32,
-    font_px: f32,
-}
-
-/// Black 16px text on white, as a browser draws a page with no styles.
-const PAGE_LOOK: Look = Look {
-    fg: (0, 0, 0),
-    bg: (255, 255, 255),
-    opacity: 1.0,
-    font_px: 16.0,
-};
-
-impl Look {
-    /// Text drawn so cannot be read.
-    fn unreadable(&self) -> bool {
-        self.opacity <= MIN_OPACITY || self.font_px < MIN_FONT_PX || color::near(self.fg, self.bg)
-    }
-
-    /// The look inside an element with `tag`'s attributes and `style`.
-    fn inside(mut self, tag: &Tag, style: &Style) -> Look {
-        if let Some(opacity) = style.opacity {
-            self.opacity *= opacity.clamp(0.0, 1.0);
-        }
-        match style.font {
-            Some(Font::Px(px)) => self.font_px = px,
-            Some(Font::Scale(share)) => self.font_px *= share,
-            None => {}
-        }
-        let attr_paint = |name: &str| tag.attr(name).and_then(|a| color::parse(&a.value));
-        let legacy_fg = match &*tag.name {
-            "font" => attr_paint("color"),
-            "body" => attr_paint("text"),
-            _ => None,
-        };
-        if let Some(Paint::Rgb(r, g, b)) = style.color.or(legacy_fg) {
-            self.fg = (r, g, b);
-        }
-        if let Some(Paint::Rgb(r, g, b)) = style.background.or_else(|| attr_paint("bgcolor")) {
-            self.bg = (r, g, b);
-        }
-        self
-    }
 }
 
 /// An open element.
@@ -157,9 +102,10 @@ struct Open {
     summary_seen: bool,
     /// It has an entry on the list of active formatting elements.
     formatting: bool,
-    /// The blocks and links read when it opened.
+    /// The blocks, links and link text read when it opened.
     blocks_at: usize,
     links_at: usize,
+    draft_at: usize,
     look: Look,
     /// A one-line `select`: the options it has had.
     single_select: Option<u32>,
@@ -169,8 +115,10 @@ struct Open {
 enum Entry {
     Marker,
     Formatting {
-        /// Shared, so reopening it allocates nothing.
+        /// Shared, and what it sets read once, so reopening it allocates and
+        /// parses nothing.
         tag: Rc<Tag>,
+        own: Own,
         /// The open element made from it, while that is on the stack.
         id: Option<u64>,
     },
@@ -185,6 +133,14 @@ struct Draft {
     text_cut: bool,
 }
 
+/// A link read, its host settled at the end against the first `<base>`.
+struct Pending {
+    text: String,
+    href: String,
+    href_cut: bool,
+    text_cut: bool,
+}
+
 struct Reader<'l> {
     limits: &'l Limits,
     page: Page,
@@ -196,6 +152,7 @@ struct Reader<'l> {
     /// Whitespace was read since the last character kept.
     space: bool,
     link: Option<Draft>,
+    links: Vec<Pending>,
     /// Inside a `title`, and whether it is the document's.
     in_title: bool,
     capture_title: bool,
@@ -206,35 +163,13 @@ struct Reader<'l> {
     doc_hidden: bool,
     /// How `html` and `body` draw text.
     root: Look,
-    /// The host of the first `<base href>`, if it names one.
-    base_host: Option<String>,
-    base_seen: bool,
+    /// The first `<base href>` outside a template, as written.
+    base: Option<(String, bool)>,
+    /// The names of exclusive accordions with a `details` open.
+    accordions: Vec<String>,
     /// Tree work done, and the most allowed.
     work: Cell<u64>,
     budget: u64,
-}
-
-/// An element's inline style, or one that hides when it is too long to
-/// read whole.
-fn tag_style(tag: &Tag) -> Style {
-    match tag.attr("style") {
-        Some(a) if a.cut => Style::UNREADABLE,
-        Some(a) => style::read(&a.value),
-        None => Style::default(),
-    }
-}
-
-/// Whether a tag's own attributes hide it: `hidden`, `aria-hidden="true"`,
-/// `popover` (shown only when opened), a hiding inline style (or one too
-/// long to read whole), or attributes not all kept.
-fn hidden_by_attrs(tag: &Tag) -> bool {
-    tag.attrs_cut
-        || tag.attr("hidden").is_some()
-        || tag.attr("popover").is_some()
-        || tag
-            .attr("aria-hidden")
-            .is_some_and(|a| a.value.trim().eq_ignore_ascii_case("true"))
-        || tag_style(tag).hides
 }
 
 fn is_ws(c: char) -> bool {
@@ -263,14 +198,15 @@ impl<'l> Reader<'l> {
             block: String::new(),
             space: false,
             link: None,
+            links: Vec::new(),
             in_title: false,
             capture_title: false,
             title_started: false,
             out: 0,
             doc_hidden: false,
             root: PAGE_LOOK,
-            base_host: None,
-            base_seen: false,
+            base: None,
+            accordions: Vec::new(),
             work: Cell::new(0),
             budget,
         }
@@ -303,6 +239,13 @@ impl<'l> Reader<'l> {
             .any(|o| o.ns == Ns::Html && o.name == "template")
     }
 
+    /// What `tag` sets, read once and charged by its bytes.
+    fn own(&self, tag: &Tag) -> Own {
+        let own = own(tag);
+        self.charge(own.bytes);
+        own
+    }
+
     // ---- Start and end tags ----
 
     fn start(&mut self, tag: Tag) -> Result<(), Error> {
@@ -318,6 +261,13 @@ impl<'l> Reader<'l> {
 
     fn end(&mut self, name: &str) -> Result<(), Error> {
         self.charge(1);
+        // A title's text is raw: its `</title>` ends it wherever it stands,
+        // an integration point inside `svg` or `math` too.
+        if self.in_title && name == "title" {
+            self.in_title = false;
+            self.capture_title = false;
+            return Ok(());
+        }
         if self.stack.last().is_some_and(|o| o.ns != Ns::Html) {
             return self.end_foreign(name);
         }
@@ -325,74 +275,20 @@ impl<'l> Reader<'l> {
         Ok(())
     }
 
-    /// `html` and `body` are never pushed: a browser merges a later one into
-    /// the first, so one that hides, or draws its text unreadably, hides the
-    /// whole page.
-    fn root_tag(&mut self, tag: &Tag) {
-        let style = tag_style(tag);
-        self.root = self.root.inside(tag, &style);
-        self.page.unverified |= style.unverified;
-        if hidden_by_attrs(tag) || self.root.unreadable() {
-            self.doc_hidden = true;
-        }
-    }
-
     fn start_html(&mut self, tag: Tag) -> Result<(), Error> {
         let name = tag.name.clone();
         let name = &*name;
-        match name {
-            "html" | "body" => {
-                self.root_tag(&tag);
-                return Ok(());
-            }
-            "head" => return Ok(()),
-            // A frameset is drawn instead of the body.
-            "frameset" => {
-                self.doc_hidden = true;
-                return Ok(());
-            }
-            // A `title` is never drawn on the page; the first in the
-            // document, hidden or not, is the page's.
-            "title" => {
-                let in_template = self.in_template();
-                self.in_title = true;
-                self.capture_title = !self.title_started && !in_template;
-                self.title_started |= !in_template;
-                return Ok(());
-            }
-            "base" => {
-                self.base(&tag);
-                return Ok(());
-            }
-            "link" => {
-                let rel = tag.attr("rel").map_or("", |a| a.value.as_str());
-                if rel
-                    .split_whitespace()
-                    .any(|r| r.eq_ignore_ascii_case("stylesheet"))
-                {
-                    self.page.unverified = true;
-                }
-            }
-            "meta" => self.meta(&tag),
-            "svg" | "math" if tag.self_closing => return Ok(()),
-            "template" => {
-                let mode = tag
-                    .attr("shadowrootmode")
-                    .map(|a| a.value.to_ascii_lowercase());
-                if matches!(mode.as_deref(), Some("open" | "closed")) {
-                    self.shadow_host();
-                }
-            }
-            _ => {}
+        if self.special_start(&tag) {
+            return Ok(());
         }
         self.implied_closes(name);
-        if !SPECIAL.contains(&name) || RECONSTRUCT_TOO.contains(&name) {
+        if !has(SPECIAL, name) || has(RECONSTRUCT_TOO, name) {
             self.reconstruct()?;
         }
-        if BLOCK.contains(&name) {
+        if has(BLOCK, name) {
             self.flush();
         }
-        if VOID.contains(&name) {
+        if has(VOID, name) {
             if name == "input"
                 && !self.hidden()
                 && tag
@@ -408,16 +304,18 @@ impl<'l> Reader<'l> {
             "math" => Ns::Math,
             _ => Ns::Html,
         };
-        if FORMATTING.contains(&name) {
+        let own = self.own(&tag);
+        if has(FORMATTING, name) {
             self.noahs_ark(&tag);
-            let id = self.push(&tag, ns, false, false, true)?;
+            let id = self.push(&tag, &own, ns, false, false, true)?;
             self.active.push(Entry::Formatting {
                 tag: Rc::new(tag),
+                own,
                 id: Some(id),
             });
         } else {
-            self.push(&tag, ns, false, false, false)?;
-            if MARKERS.contains(&name) {
+            self.push(&tag, &own, ns, false, false, false)?;
+            if has(MARKERS, name) {
                 self.active.push(Entry::Marker);
             }
         }
@@ -427,7 +325,7 @@ impl<'l> Reader<'l> {
     /// What a start tag named `name` closes first: an open `p`, a heading,
     /// a list item, table parts, an option, or an earlier `a`.
     fn implied_closes(&mut self, name: &str) {
-        if CLOSES_P.contains(&name) {
+        if has(CLOSES_P, name) {
             self.close_p();
         }
         if heading(name).is_some()
@@ -465,64 +363,11 @@ impl<'l> Reader<'l> {
         }
     }
 
-    /// The first `<base href>`: relative links are on its host.
-    fn base(&mut self, tag: &Tag) {
-        let Some(href) = tag.attr("href").filter(|_| !self.base_seen) else {
-            return;
-        };
-        self.base_seen = true;
-        if let Ok((_, Some(host))) = links::read(&href.value, href.cut) {
-            self.base_host = Some(host);
-        }
-    }
-
-    /// A refresh to elsewhere within a second: what is read may not be what
-    /// is shown.
-    fn meta(&mut self, tag: &Tag) {
-        let refresh = tag
-            .attr("http-equiv")
-            .is_some_and(|a| a.value.trim().eq_ignore_ascii_case("refresh"));
-        let content = tag.attr("content").map_or("", |a| a.value.trim());
-        let delay: String = content.chars().take_while(char::is_ascii_digit).collect();
-        if refresh && delay.parse::<u64>().is_ok_and(|s| s <= 1) {
-            self.page.unverified = true;
-        }
-    }
-
-    /// A declarative shadow root on the element now open: the shadow tree is
-    /// drawn instead of the element's own content, so what it has shown
-    /// already is taken back and it hides from here (fail-closed: the
-    /// shadow tree, a template, hides too). On the body, the page hides.
-    fn shadow_host(&mut self) {
-        let Some(host) = self.stack.last() else {
-            self.doc_hidden = true;
-            return;
-        };
-        if host.hidden {
-            return;
-        }
-        let (id, blocks_at, links_at) = (host.id, host.blocks_at, host.links_at);
-        for block in self.page.blocks.drain(blocks_at..) {
-            self.page.dropped.hidden_chars += counted(&block.text);
-        }
-        self.page.links.truncate(links_at);
-        self.page.dropped.hidden_chars += counted(&self.block);
-        self.block.clear();
-        self.space = false;
-        if self.link.as_ref().is_some_and(|d| d.id >= id) {
-            self.link = None;
-        }
-        self.page.dropped.hidden += 1;
-        if let Some(host) = self.stack.last_mut() {
-            host.hidden = true;
-            host.own = true;
-        }
-    }
-
-    /// Opens `tag`'s element; its id.
+    /// Opens `tag`'s element, which sets `own`; its id.
     fn push(
         &mut self,
         tag: &Tag,
+        own: &Own,
         ns: Ns,
         integration: bool,
         math_text: bool,
@@ -549,22 +394,21 @@ impl<'l> Reader<'l> {
                 parent_hidden = details.own || grandparent_hidden;
             }
         }
-        let style = tag_style(tag);
-        let look = parent_look.inside(tag, &style);
+        let look = parent_look.inside(tag, own);
         let bdo_rtl = name == "bdo"
             && tag
                 .attr("dir")
                 .is_some_and(|d| d.value.trim().eq_ignore_ascii_case("rtl"));
-        self.page.unverified |= style.unverified || bdo_rtl;
-        let option_hidden = html && name == "option" && self.later_option(tag);
-        let closed_details = html && name == "details" && tag.attr("open").is_none();
-        let own = hidden_by_attrs(tag)
-            || UNSEEN.contains(&name)
+        self.page.unverified |= own.style.unverified || bdo_rtl;
+        let option_hidden = html && name == "option" && self.unseen_option(tag);
+        let closed_details = html && name == "details" && self.closed_details(tag);
+        let own_hidden = own.hidden
+            || has(UNSEEN, name)
             || (html && name == "dialog" && tag.attr("open").is_none())
             || option_hidden
             || look.unreadable();
-        let hidden = own || closed_details || parent_hidden;
-        if (own || closed_details) && !parent_hidden {
+        let hidden = own_hidden || closed_details || parent_hidden;
+        if (own_hidden || closed_details) && !parent_hidden {
             self.page.dropped.hidden += 1;
         }
         let id = self.next_id;
@@ -583,13 +427,8 @@ impl<'l> Reader<'l> {
                 text_cut: false,
             });
         }
-        let single = html
-            && name == "select"
-            && tag.attr("multiple").is_none()
-            && tag
-                .attr("size")
-                .is_none_or(|s| s.value.trim().parse::<u32>().is_ok_and(|n| n <= 1));
-        let pre = self.stack.last().is_some_and(|o| o.pre) || (html && PRE.contains(&name));
+        let single = html && name == "select" && special::single_select(tag);
+        let pre = self.stack.last().is_some_and(|o| o.pre) || (html && has(PRE, name));
         self.stack.push(Open {
             name: tag.name.clone(),
             id,
@@ -597,32 +436,18 @@ impl<'l> Reader<'l> {
             integration,
             math_text,
             hidden,
-            own,
+            own: own_hidden,
             pre,
             closed_details,
             summary_seen: false,
             formatting,
             blocks_at: self.page.blocks.len(),
-            links_at: self.page.links.len(),
+            links_at: self.links.len(),
+            draft_at: self.link.as_ref().map_or(0, |d| d.text.len()),
             look,
             single_select: single.then_some(0),
         });
         Ok(id)
-    }
-
-    /// Whether an `option` is one a one-line `select` does not draw: any but
-    /// its first, unless `selected`. Counts it.
-    fn later_option(&mut self, tag: &Tag) -> bool {
-        let select = self
-            .stack
-            .iter()
-            .rposition(|o| !(o.ns == Ns::Html && o.name == "optgroup"))
-            .filter(|&i| self.stack[i].ns == Ns::Html && self.stack[i].name == "select");
-        let Some(count) = select.and_then(|i| self.stack[i].single_select.as_mut()) else {
-            return false;
-        };
-        *count += 1;
-        *count > 1 && tag.attr("selected").is_none()
     }
 
     // ---- Text ----
@@ -635,11 +460,15 @@ impl<'l> Reader<'l> {
         if !self.foreign_mode() {
             self.reconstruct()?;
         }
-        if self.top_is(&["style"]) && style_rules_hide(text) {
+        // A style sheet, in HTML or `svg`, may hide what follows: this does
+        // not read sheets, so it says so.
+        if self.stack.last().is_some_and(|o| o.name == "style") && !text.trim().is_empty() {
             self.page.unverified = true;
         }
-        // Text straight in a `select` is not drawn; only its options are.
-        if self.hidden() || self.top_is(&["select", "optgroup"]) {
+        if self.page.cut {
+            return Ok(());
+        }
+        if self.hidden() || self.unseen_text() {
             self.page.dropped.hidden_chars += counted(text);
             return Ok(());
         }
@@ -729,39 +558,38 @@ impl<'l> Reader<'l> {
         self.block.clear();
     }
 
-    /// Ends the link being read, keeping it if its `href` reads and there is
-    /// room.
+    /// Ends the link being read: kept, its host settled at the end, if there
+    /// is room.
     fn end_link(&mut self) {
         let Some(draft) = self.link.take() else {
             return;
         };
-        if self.page.links.len() >= self.limits.max_links {
+        if self.page.cut {
+            return;
+        }
+        if self.links.len() >= self.limits.max_links {
             self.page.dropped.links_over += 1;
             return;
         }
-        let Ok((href, host)) = links::read(&draft.href, draft.href_cut) else {
-            self.page.dropped.links_refused += 1;
-            return;
-        };
-        let host = host.or_else(|| self.base_host.clone());
         let text = String::from(draft.text.trim());
-        let bytes = text.len() + href.len() + host.as_ref().map_or(0, String::len);
+        let bytes = text.len() + draft.href.len();
         if self.out + self.block.len() + RESERVE + bytes > self.limits.max_output {
             self.page.cut = true;
             return;
         }
         self.out += bytes;
-        self.page.links.push(Link {
+        self.links.push(Pending {
             text,
-            href,
-            host,
-            cut: draft.text_cut,
+            href: draft.href,
+            href_cut: draft.href_cut,
+            text_cut: draft.text_cut,
         });
     }
 
     fn finish(mut self) -> Page {
         self.flush();
         self.end_link();
+        self.settle_links();
         if self.doc_hidden {
             let dropped = &mut self.page.dropped;
             dropped.hidden += 1;
@@ -772,12 +600,4 @@ impl<'l> Reader<'l> {
         }
         self.page
     }
-}
-
-/// Whether a `<style>` sheet's text holds a rule whose declarations hide.
-fn style_rules_hide(sheet: &str) -> bool {
-    sheet
-        .split('{')
-        .skip(1)
-        .any(|rule| style::hides(rule.split('}').next().unwrap_or("")))
 }

@@ -64,6 +64,10 @@ fn every_hiding_form_hides() {
         "filter: opacity(0)",
         "filter: blur(1px) opacity(5%)",
         "content:'/*'; display:none",
+        "transform: scale(0.01)",
+        "scale: 0.05",
+        "transform: matrix(0.005, 0, 0, 1, 0, 0)",
+        "background-color: currentcolor",
     ] {
         assert!(hides(style), "{style} {:?}", read(style));
     }
@@ -96,6 +100,8 @@ fn ordinary_styles_show() {
         "width: calc(100% - 20px)",
         "mask: none",
         "font: italic bold 12px/30px Georgia",
+        "font: 700 12px Arial",
+        "transform: scale(0.5)",
     ] {
         assert!(!hides(style), "{style}");
     }
@@ -118,4 +124,8 @@ fn sizes_opacity_and_colours_are_read_for_the_reader() {
     assert!(read("unicode-bidi: bidi-override").unverified);
     assert!(read("clip-path: polygon(0 0, 1px 0, 0 1px)").unverified);
     assert!(!read("color: red").unverified);
+    assert!(read("color: var(--c)").unverified);
+    assert!(read("color: oklch(0.9 0 0)").unverified);
+    assert!(read("background-color: var(--bg)").unverified);
+    assert_eq!(read("font: 700 12px Arial").font, Some(Font::Px(12.0)));
 }

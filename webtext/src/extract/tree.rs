@@ -5,7 +5,7 @@
 
 use super::{Entry, Ns, Reader};
 use crate::Error;
-use crate::names::{BLOCK, FORMATTING, MARKERS, SCOPE, SPECIAL, TABLE_SCOPE};
+use crate::names::{BLOCK, FORMATTING, MARKERS, SCOPE, SPECIAL, TABLE_SCOPE, has};
 use crate::tokenize::Tag;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -49,12 +49,16 @@ impl Reader<'_> {
         self.charge((self.active.len() - from) as u64);
         for i in from..self.active.len() {
             self.check_work()?;
-            let Entry::Formatting { tag, .. } = &self.active[i] else {
+            let Entry::Formatting { tag, own, .. } = &self.active[i] else {
                 continue;
             };
-            let tag = Rc::clone(tag);
-            let id = self.push(&tag, Ns::Html, false, false, true)?;
-            self.active[i] = Entry::Formatting { tag, id: Some(id) };
+            let (tag, own) = (Rc::clone(tag), *own);
+            let id = self.push(&tag, &own, Ns::Html, false, false, true)?;
+            self.active[i] = Entry::Formatting {
+                tag,
+                own,
+                id: Some(id),
+            };
         }
         Ok(())
     }
@@ -77,7 +81,7 @@ impl Reader<'_> {
         self.end_formatting("a");
         self.charge(self.active.len() as u64 + self.stack.len() as u64);
         let still = self.active.iter().position(
-            |e| matches!(e, Entry::Formatting { id: i, tag } if *i == id && tag.name == "a"),
+            |e| matches!(e, Entry::Formatting { id: i, tag, .. } if *i == id && tag.name == "a"),
         );
         if let Some(at) = still {
             self.active.remove(at);
@@ -145,7 +149,7 @@ impl Reader<'_> {
     }
 
     pub(super) fn special(&self, i: usize) -> bool {
-        SPECIAL.contains(&&*self.stack[i].name) || self.ends_scope(i, &[])
+        has(SPECIAL, &self.stack[i].name) || self.ends_scope(i, &[])
     }
 
     /// Pops elements until the one at `at` is popped.
@@ -167,14 +171,14 @@ impl Reader<'_> {
     pub(super) fn remove_at(&mut self, at: usize) {
         self.charge(1);
         let html = self.stack[at].ns == Ns::Html;
-        if html && BLOCK.contains(&&*self.stack[at].name) {
+        if html && has(BLOCK, &self.stack[at].name) {
             self.flush();
         }
         let open = self.stack.remove(at);
         if self.link.as_ref().is_some_and(|d| d.id == open.id) {
             self.end_link();
         }
-        if html && MARKERS.contains(&&*open.name) {
+        if html && has(MARKERS, &open.name) {
             while let Some(entry) = self.active.pop() {
                 self.charge(1);
                 if matches!(entry, Entry::Marker) {
@@ -230,8 +234,8 @@ impl Reader<'_> {
                     self.remove_at(at);
                 }
             }
-            _ if FORMATTING.contains(&name) => self.end_formatting(name),
-            _ if SPECIAL.contains(&name) => {
+            _ if has(FORMATTING, name) => self.end_formatting(name),
+            _ if has(SPECIAL, name) => {
                 if let Some(at) = self.in_scope(&[name], SCOPE) {
                     self.pop_to(at);
                 }

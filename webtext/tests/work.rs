@@ -92,6 +92,15 @@ fn hostile_pages_cost_in_proportion_to_their_size() {
         ("links", "<a href=/x>y</a>".repeat(60_000)),
         // 255 formatting elements a browser reopens at every `<p> `: ends in
         // TooComplex once its work passes 64 steps a byte.
+        // Styled formatting elements reopened at every `<p> `: their style
+        // is read once, not again at each reopening (rc228).
+        ("reopened styled formatting", {
+            let mut html = String::from("<p>");
+            for i in 0..13 {
+                html.push_str(&format!("<b style='color:#{i:06x};opacity:.9'>"));
+            }
+            html + &"<p> ".repeat(250_000)
+        }),
         ("reopened formatting", {
             let mut html = String::from("<p>");
             for i in 0..255 {

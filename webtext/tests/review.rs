@@ -242,8 +242,14 @@ fn unchecked_drawing_marks_the_page_unverified() {
     ] {
         assert!(read(html, &LIMITS).unwrap().unverified, "{html}");
     }
+    // Any sheet is unverified (rc228): rules this cannot judge alone may hide.
+    assert!(
+        read("<style>p{color:red}</style><p>x</p>", &LIMITS)
+            .unwrap()
+            .unverified
+    );
     for html in [
-        "<style>p{color:red}</style><p>x</p>",
+        "<style> </style><p>x</p>",
         "<meta http-equiv=refresh content=30>",
     ] {
         assert!(!read(html, &LIMITS).unwrap().unverified, "{html}");

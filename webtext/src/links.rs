@@ -39,8 +39,40 @@ pub enum Refused {
     Unreadable,
 }
 
-/// The `href` as a URL parser reads it, and the host it names.
-pub fn read(raw: &str, cut: bool) -> Result<(String, Option<String>), Refused> {
+/// The scheme of the URL relative links are read against: the page's
+/// (`https:` for what `net_fetch` reads) or its `<base href>`'s.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scheme {
+    Http,
+    #[default]
+    Https,
+}
+
+impl Scheme {
+    fn name(self) -> &'static str {
+        match self {
+            Scheme::Http => "http",
+            Scheme::Https => "https",
+        }
+    }
+}
+
+/// A `<base href>`: the scheme and host it sets for relative links (`None`
+/// for one that is itself relative, so on the page's host). A base whose
+/// URL is refused or not `http`/`https` is refused, and so are relative
+/// links under it.
+pub fn base(raw: &str, cut: bool) -> Result<(Scheme, Option<String>), Refused> {
+    let (href, host) = read(raw, cut, Scheme::Https)?;
+    let scheme = match href.split_once(':').map(|(s, _)| s.to_ascii_lowercase()) {
+        Some(s) if s == "http" && host.is_some() => Scheme::Http,
+        _ => Scheme::Https,
+    };
+    Ok((scheme, host))
+}
+
+/// The `href` as a URL parser reads it against a base of scheme `base`, and
+/// the host it names.
+pub fn read(raw: &str, cut: bool, base: Scheme) -> Result<(String, Option<String>), Refused> {
     if cut {
         return Err(Refused::Unreadable);
     }
@@ -57,12 +89,12 @@ pub fn read(raw: &str, cut: bool) -> Result<(String, Option<String>), Refused> {
     {
         return Err(Refused::Unreadable);
     }
-    let host = host_of(&href)?;
+    let host = host_of(&href, base)?;
     Ok((href, host))
 }
 
-/// The host `href` names, or `None` for one relative to an `https:` page.
-fn host_of(href: &str) -> Result<Option<String>, Refused> {
+/// The host `href` names, or `None` for one relative to the base.
+fn host_of(href: &str, base: Scheme) -> Result<Option<String>, Refused> {
     // For `http` and `https` a `\` is a `/`.
     let url: String = href
         .chars()
@@ -74,9 +106,10 @@ fn host_of(href: &str) -> Result<Option<String>, Refused> {
             let scheme = url[..at].to_ascii_lowercase();
             let rest = &url[at + 1..];
             match scheme.as_str() {
-                // On an `https:` page, `https:x` and `https:/x` are paths
-                // there: only two slashes start an authority.
-                "https" if !rest.starts_with("//") => return Ok(None),
+                // In the base's own scheme, `https:x` and `https:/x` are
+                // paths there: only two slashes start an authority. In the
+                // other, any slashes, or none, do.
+                s if s == base.name() && !rest.starts_with("//") => return Ok(None),
                 "http" | "https" => rest.trim_start_matches('/'),
                 _ => return Err(Refused::Scheme),
             }
@@ -131,7 +164,7 @@ mod tests {
     use super::*;
 
     fn host(href: &str) -> Result<Option<String>, Refused> {
-        read(href, false).map(|(_, host)| host)
+        read(href, false, Scheme::Https).map(|(_, host)| host)
     }
 
     fn named(h: &str) -> Result<Option<String>, Refused> {
@@ -169,6 +202,23 @@ mod tests {
         assert_eq!(host("https://[::1]:80/"), named("[::1]"));
     }
 
+    /// Under an `http:` base, `https:x` names a host and `http:x` is a path.
+    #[test]
+    fn the_bases_scheme_decides_what_a_bare_scheme_means() {
+        let under_http = |href| read(href, false, Scheme::Http).map(|(_, host)| host);
+        assert_eq!(
+            under_http("https:evil.example/login"),
+            named("evil.example")
+        );
+        assert_eq!(under_http("http:path/x"), Ok(None));
+        assert_eq!(
+            base("http://bank.example/", false),
+            Ok((Scheme::Http, Some("bank.example".into())))
+        );
+        assert_eq!(base("/dir/", false), Ok((Scheme::Https, None)));
+        assert_eq!(base("javascript:x", false), Err(Refused::Scheme));
+    }
+
     #[test]
     fn relative_links_stay_on_the_page() {
         for href in [
@@ -203,6 +253,9 @@ mod tests {
             host("https://evil.example/\u{7}x"),
             Err(Refused::Unreadable)
         );
-        assert_eq!(read("https://x/", true), Err(Refused::Unreadable));
+        assert_eq!(
+            read("https://x/", true, Scheme::Https),
+            Err(Refused::Unreadable)
+        );
     }
 }

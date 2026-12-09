@@ -11,6 +11,7 @@ pub const VOID: &[&str] = &[
 /// never closes past one of these.
 pub const SPECIAL: &[&str] = &[
     "address",
+    "annotation-xml",
     "applet",
     "area",
     "article",
@@ -27,6 +28,7 @@ pub const SPECIAL: &[&str] = &[
     "col",
     "colgroup",
     "dd",
+    "desc",
     "details",
     "dir",
     "div",
@@ -37,6 +39,7 @@ pub const SPECIAL: &[&str] = &[
     "figcaption",
     "figure",
     "footer",
+    "foreignobject",
     "form",
     "frame",
     "frameset",
@@ -62,6 +65,11 @@ pub const SPECIAL: &[&str] = &[
     "marquee",
     "menu",
     "meta",
+    "mi",
+    "mn",
+    "mo",
+    "ms",
+    "mtext",
     "nav",
     "noembed",
     "noframes",
@@ -93,15 +101,6 @@ pub const SPECIAL: &[&str] = &[
     "ul",
     "wbr",
     "xmp",
-    // MathML and SVG's own special elements.
-    "mi",
-    "mo",
-    "mn",
-    "ms",
-    "mtext",
-    "annotation-xml",
-    "foreignobject",
-    "desc",
 ];
 
 /// The formatting elements, which a browser reopens after a misnested end
@@ -288,24 +287,23 @@ pub const BREAKOUT: &[&str] = &[
 /// Ends of the default scope: an end tag looks for its element no further
 /// down than one of these.
 pub const SCOPE: &[&str] = &[
+    "annotation-xml",
     "applet",
     "caption",
+    "desc",
+    "foreignobject",
     "html",
     "marquee",
+    "mi",
+    "mn",
+    "mo",
+    "ms",
+    "mtext",
     "object",
     "table",
     "td",
     "template",
     "th",
-    // In MathML and SVG.
-    "mi",
-    "mo",
-    "mn",
-    "ms",
-    "mtext",
-    "annotation-xml",
-    "foreignobject",
-    "desc",
 ];
 
 /// Ends of table scope.
@@ -321,61 +319,108 @@ pub fn heading(name: &str) -> Option<u8> {
 
 /// Other elements common enough to name without an allocation.
 const INLINE: &[&str] = &[
-    "abbr", "bdi", "bdo", "cite", "data", "del", "dfn", "ins", "kbd", "label", "mark", "q", "rb",
-    "rt", "rtc", "ruby", "samp", "span", "sub", "sup", "time", "var", "picture", "map", "slot",
-    "colgroup", "legend", "output", "progress", "meter", "optgroup", "option", "dialog",
+    "abbr", "bdi", "bdo", "cite", "colgroup", "data", "del", "dfn", "dialog", "ins", "kbd",
+    "label", "legend", "map", "mark", "meter", "optgroup", "option", "output", "picture",
+    "progress", "q", "rb", "rt", "rtc", "ruby", "samp", "slot", "span", "sub", "sup", "time",
+    "var",
 ];
 
-/// The known element name `raw` spells, ASCII case aside.
+/// The known element name `raw` spells, ASCII case aside: a binary search
+/// in each sorted list.
 pub fn known(raw: &[u8]) -> Option<&'static str> {
+    if raw.len() > 16 {
+        return None;
+    }
+    let mut lower = [0u8; 16];
+    lower[..raw.len()].copy_from_slice(raw);
+    lower[..raw.len()].make_ascii_lowercase();
+    let lower = core::str::from_utf8(&lower[..raw.len()]).ok()?;
     [VOID, SPECIAL, FORMATTING, UNSEEN, BLOCK, INLINE]
         .into_iter()
-        .flat_map(|list| list.iter())
-        .find(|name| name.as_bytes().eq_ignore_ascii_case(raw))
-        .copied()
+        .find_map(|list| list.binary_search(&lower).ok().map(|at| list[at]))
+}
+
+/// Whether `name` is in `list`, which is sorted.
+pub fn has(list: &[&str], name: &str) -> bool {
+    list.binary_search(&name).is_ok()
 }
 
 /// Attribute names read here, and the common others.
 const ATTRS: &[&str] = &[
+    "alt",
     "aria-hidden",
+    "bgcolor",
+    "charset",
+    "class",
+    "color",
+    "content",
+    "dir",
+    "encoding",
+    "face",
+    "height",
     "hidden",
     "href",
-    "open",
-    "style",
-    "type",
-    "alt",
-    "class",
+    "http-equiv",
     "id",
     "lang",
+    "multiple",
     "name",
+    "open",
+    "popover",
     "rel",
     "role",
+    "selected",
+    "shadowrootmode",
+    "size",
     "src",
+    "style",
     "target",
+    "text",
     "title",
+    "type",
     "value",
     "width",
-    "height",
-    "content",
-    "charset",
-    "popover",
-    "shadowrootmode",
-    "bgcolor",
-    "color",
-    "text",
-    "encoding",
-    "size",
-    "multiple",
-    "selected",
-    "dir",
-    "http-equiv",
-    "face",
 ];
 
 /// The known attribute name `raw` spells, ASCII case aside.
 pub fn known_attr(raw: &[u8]) -> Option<&'static str> {
-    ATTRS
-        .iter()
-        .find(|name| name.as_bytes().eq_ignore_ascii_case(raw))
-        .copied()
+    if raw.len() > 16 {
+        return None;
+    }
+    let mut lower = [0u8; 16];
+    lower[..raw.len()].copy_from_slice(raw);
+    lower[..raw.len()].make_ascii_lowercase();
+    let lower = core::str::from_utf8(&lower[..raw.len()]).ok()?;
+    ATTRS.binary_search(&lower).ok().map(|at| ATTRS[at])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every list is sorted, for the binary searches.
+    #[test]
+    fn the_lists_are_sorted() {
+        for list in [
+            VOID,
+            SPECIAL,
+            FORMATTING,
+            MARKERS,
+            CLOSES_P,
+            BLOCK,
+            PRE,
+            UNSEEN,
+            RECONSTRUCT_TOO,
+            BREAKOUT,
+            SCOPE,
+            TABLE_SCOPE,
+            INLINE,
+            ATTRS,
+        ] {
+            assert!(list.windows(2).all(|w| w[0] < w[1]), "{list:?}");
+        }
+        assert_eq!(known(b"DIV"), Some("div"));
+        assert_eq!(known(b"x-custom"), None);
+        assert_eq!(known_attr(b"HREF"), Some("href"));
+    }
 }
