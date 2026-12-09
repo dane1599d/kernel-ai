@@ -5,9 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# kaical, .ics and .vcf reading (P6 plan W-3, the host half): an RFC 5545
-# iCalendar reader with RRULE expanded over a window, and an RFC 6350 vCard
-# reader, under size and count ceilings. Times with a TZID go through tzcore.
+# kaical, .ics and .vcf reading and writing (P6 plan W-3, the host half): an
+# RFC 5545 iCalendar reader with RRULE expanded over a window, an RFC 6350
+# vCard reader, and a writer for both, under size and count ceilings. Times with a TZID go through tzcore.
 # no_std with alloc; host-tested.
 [lib]
 doctest = false
