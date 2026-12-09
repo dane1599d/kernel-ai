@@ -1,13 +1,29 @@
 //! What a collection looked like at the last sync: its sync-token and the
 //! entity tag of each member, and what a `sync-collection` reply changed
-//! (RFC 6578). A reply is applied whole or not at all.
+//! (RFC 6578). A reply is applied whole or not at all. With the device's own
+//! members, a reply gives a [`Plan`] of steps, and the token is kept only once
+//! every step succeeded.
+//!
+//! A state is used in one of two modes, not both:
+//! - **apply** ([`SyncState::apply`], [`SyncState::items`]): the state keeps
+//!   each member's entity tag and says what a reply changed. It never infers
+//!   a member gone from a reply leaving it out.
+//! - **plan** ([`SyncState::plan`], [`SyncState::advance`]): the device holds
+//!   the members and their tags, and the state keeps only the token and, while
+//!   a full listing comes in pages, what its pages listed. `advance` does not
+//!   change `items`.
+//!
+//! `apply` ends a listing `plan` began, so a later reply is read as a delta.
+
+mod plan;
+pub use plan::{Local, Outcome, Plan, Server, Step};
 
 use crate::multistatus::Multistatus;
 use crate::precondition::{Failed, precondition};
 use crate::request::{self, Prop, Request, check_token};
 use crate::url::Base;
 use crate::{Error, Limits};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -18,6 +34,9 @@ pub struct SyncState {
     collection: String,
     token: Option<String>,
     items: BTreeMap<String, String>,
+    /// While a full listing (the first sync, or after a reset) comes in
+    /// pages cut short by `507`: the members its pages so far listed.
+    listing: Option<BTreeSet<String>>,
 }
 
 /// What one reply changed.
@@ -48,6 +67,7 @@ impl SyncState {
             collection: c,
             token: None,
             items: BTreeMap::new(),
+            listing: None,
         })
     }
 
@@ -69,6 +89,7 @@ impl SyncState {
     pub fn reset(&mut self) {
         self.token = None;
         self.items.clear();
+        self.listing = None;
     }
 
     /// The next REPORT.
@@ -111,7 +132,10 @@ impl SyncState {
         }
     }
 
-    /// Apply a `sync-collection` reply. The reply must carry a sync-token.
+    /// Apply a `sync-collection` reply. The reply must carry a sync-token. A
+    /// reply cut short (`507`) at the token it was asked from makes no
+    /// progress, and is refused. It ends any full listing in pages that
+    /// [`SyncState::plan`] began (the modes do not mix; see the module doc).
     pub fn apply(&mut self, ms: &Multistatus, limits: &Limits) -> Result<Changes, Error> {
         let token = ms
             .sync_token
@@ -142,6 +166,9 @@ impl SyncState {
             }
             let etag = r.etag().ok_or(Error::NoEtag)?;
             delta.insert(&r.href, Some(etag));
+        }
+        if truncated && self.token.as_deref() == Some(token) {
+            return Err(Error::Malformed("cut short at the token it was asked from"));
         }
         let mut changes = Changes {
             truncated,
@@ -183,6 +210,7 @@ impl SyncState {
             }
         }
         self.token = Some(String::from(token));
+        self.listing = None;
         Ok(changes)
     }
 }

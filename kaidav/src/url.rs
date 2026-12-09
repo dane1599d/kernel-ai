@@ -207,27 +207,58 @@ fn dots_raw(path: &str) -> Result<String, Fault> {
     Ok(s)
 }
 
+/// A byte a path segment may hold as itself and that means nothing in one
+/// (RFC 3986 unreserved, `:` and `@`): in a path its escape is written as
+/// the byte, so `%40` and `@` are one path.
+fn plain_in_path(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':' | b'@')
+}
+
+/// The byte the escape at `s[i..]` (`%XX`) stands for, if well formed.
+fn escaped(s: &[u8], i: usize) -> Option<u8> {
+    let (h, l) = (hex(*s.get(i + 1)?)?, hex(*s.get(i + 2)?)?);
+    Some(h * 16 + l)
+}
+
+/// Whether every escape in `s` is as `dots` writes it: upper-case hex, and
+/// none for a byte [`plain_in_path`] before the query.
+fn escapes_normal(s: &str) -> bool {
+    let query = s.find('?').unwrap_or(s.len());
+    let b = s.as_bytes();
+    (0..b.len()).filter(|&i| b[i] == b'%').all(|i| {
+        let upper = !b[i + 1..b.len().min(i + 3)]
+            .iter()
+            .any(u8::is_ascii_lowercase);
+        upper && !(i < query && escaped(b, i).is_some_and(plain_in_path))
+    })
+}
+
 /// `dots_raw`, then a path that is a path: one that starts with `//` (as
 /// `/.//host/x` or `/a/..//host/x` do once the dots are gone) reads as a
 /// network-path reference to another host, so it is refused. Escapes are
-/// written with upper-case hex (`%2f`, `%2F` are one path).
+/// written with upper-case hex (`%2f`, `%2F` are one path), and in the path
+/// (not the query) one for a byte [`plain_in_path`] is written as the byte
+/// (`%40`, `@` are one path).
 fn dots(path: &str) -> Result<String, Fault> {
     let mut s = dots_raw(path)?;
     if s.starts_with("//") {
         return Err(Fault::Origin);
     }
-    let lower = s
-        .as_bytes()
-        .windows(3)
-        .any(|w| w[0] == b'%' && (w[1].is_ascii_lowercase() || w[2].is_ascii_lowercase()));
-    if lower {
+    if !escapes_normal(&s) {
+        let query = s.find('?').unwrap_or(s.len());
         let mut out = String::with_capacity(s.len());
         let mut keep = 0;
         for (i, c) in s.char_indices() {
             if c == '%' {
-                out.push_str(&s[keep..=i]);
+                out.push_str(&s[keep..i]);
                 let hex = s.get(i + 1..i + 3).unwrap_or("");
-                out.push_str(&hex.to_ascii_uppercase());
+                match escaped(s.as_bytes(), i) {
+                    Some(b) if i < query && plain_in_path(b) => out.push(char::from(b)),
+                    _ => {
+                        out.push('%');
+                        out.push_str(&hex.to_ascii_uppercase());
+                    }
+                }
                 keep = i + 1 + hex.len();
             }
         }
@@ -235,6 +266,19 @@ fn dots(path: &str) -> Result<String, Fault> {
         s = out;
     }
     Ok(s)
+}
+
+/// Whether `path` is written as [`Base::resolve`] writes a path (so `dots`
+/// would leave it as it is): absolute, URI characters only, no `.` or `..`
+/// segment, not `//` first, and escapes as `dots` writes them. Allocates
+/// nothing.
+pub(crate) fn is_normal_path(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or("");
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && check_chars(path).is_ok()
+        && !p.split('/').any(|seg| matches!(dot_count(seg), 1 | 2))
+        && escapes_normal(path)
 }
 
 impl Base {

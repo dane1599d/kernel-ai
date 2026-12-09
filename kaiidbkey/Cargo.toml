@@ -1,0 +1,14 @@
+[package]
+name = "kaiidbkey"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# P6 groundwork (plan 4.1 B-16, the browser's IndexedDB storage format),
+# host-only: IndexedDB keys (numbers, dates, strings, binary and nested
+# arrays) in the spec's order, "convert a value to a key" over the caller's
+# heap, an order-preserving canonical byte encoding with its decoder, and key
+# paths. `no_std` with `alloc`, no dependencies; the page is the adversary.
+[lib]
+doctest = false
