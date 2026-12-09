@@ -2,14 +2,17 @@
 //! and Thunderbird use it.
 //!
 //! 1. Each message gets a container keyed by its `Message-ID`, and the IDs in
-//!    its `References` (and `In-Reply-To`) are linked parent to child, each
-//!    missing one standing in as an empty container. A link that would make
-//!    a loop is not made, and a message's own references set its parent.
+//!    its `References` (or, when that has none, `In-Reply-To`) are linked
+//!    parent to child, each missing one standing in as an empty container.
+//!    A link that would make a loop is not made, and a message's own
+//!    references set its parent; when they give none that can be linked, it
+//!    keeps the one another message's references gave it.
 //! 2. Empty containers are pruned: one with no children goes, and one with
 //!    children gives them to its parent (at the top, only a single child).
 //! 3. Threads at the top with the same base subject (`Re:`, `Fwd:`, `Fw:`,
 //!    `Aw:`, `Sv:`, `Wg:` and `[list]` tags stripped, repeated and with
-//!    counts like `Re[2]:`) are put together.
+//!    counts like `Re[2]:`) are put together, as long as no thread gets two
+//!    originals: messages whose subject has no reply or forward mark.
 //! 4. Siblings are sorted by date, then by their place in the input, so the
 //!    order is stable.
 //!
@@ -254,7 +257,9 @@ pub fn base_subject(raw: &str) -> (String, bool) {
         }
     }
     let mut s = s.trim_end();
-    while s.len() >= 5 && s[s.len() - 5..].eq_ignore_ascii_case("(fwd)") {
+    // As bytes: the last five may start inside a character, and when they
+    // are `(fwd)` the cut before them is between two.
+    while s.len() >= 5 && s.as_bytes()[s.len() - 5..].eq_ignore_ascii_case(b"(fwd)") {
         s = s[..s.len() - 5].trim_end();
         reply = true;
     }
@@ -315,24 +320,32 @@ impl Builder {
         self.nodes[p as usize].last = c;
     }
 
-    /// Makes `c` (which has no parent) a child of `p`, unless `c` is `p` or
-    /// one of its ancestors, or `p` is deeper than the walk may go.
-    fn try_link(&mut self, p: u32, c: u32) {
+    /// Whether `c` may be a child of `p`: not if `c` is `p` or one of its
+    /// ancestors, or `p` is deeper than the walk may go (each refusal is
+    /// counted). `c`'s own parent, if it has one, changes nothing here.
+    fn may_link(&mut self, p: u32, c: u32) -> bool {
         let mut x = p;
         let mut steps = 0;
         while x != NONE {
             if x == c {
                 self.report.loops += 1;
-                return;
+                return false;
             }
             if steps == self.max_depth {
                 self.report.too_deep += 1;
-                return;
+                return false;
             }
             x = self.nodes[x as usize].parent;
             steps += 1;
         }
-        self.link(p, c);
+        true
+    }
+
+    /// Makes `c` (which has no parent) a child of `p`, if it may be.
+    fn try_link(&mut self, p: u32, c: u32) {
+        if self.may_link(p, c) {
+            self.link(p, c);
+        }
     }
 
     /// Moves every child of `from` to `to`, in order, before `before`
@@ -420,13 +433,12 @@ pub fn thread(mails: &[Mail<'_>], lim: &ThreadLimits) -> Result<Threads, Error> 
         b.nodes[c as usize].message = i as u32;
         let (mut refs, cut) = header::msg_ids(m.references, lim.max_references);
         b.report.references_cut += cut;
-        if let Some(irt) = header::message_id(m.in_reply_to)
-            && refs.last() != Some(&irt)
+        // In-Reply-To stands in for a References with no ID (JWZ, RFC
+        // 5256): added to the end of one, it could put one thread under
+        // another.
+        if refs.is_empty()
+            && let Some(irt) = header::message_id(m.in_reply_to)
         {
-            if refs.len() >= lim.max_references && !refs.is_empty() {
-                refs.remove(0);
-                b.report.references_cut += 1;
-            }
             refs.push(irt);
         }
         let mut prev = NONE;
@@ -459,10 +471,11 @@ pub fn thread(mails: &[Mail<'_>], lim: &ThreadLimits) -> Result<Threads, Error> 
             }
             prev = rc;
         }
-        // The message's own references say where it goes.
-        b.unlink(c);
-        if prev != NONE {
-            b.try_link(prev, c);
+        // The message's own references say where it goes. With none that
+        // can be linked, it keeps the parent another's references gave it.
+        if prev != NONE && b.may_link(prev, c) {
+            b.unlink(c);
+            b.link(prev, c);
         }
     }
     drop(ids);
@@ -509,33 +522,41 @@ fn top_subject(b: &Builder, mails: &[Mail<'_>], top: u32) -> Option<(String, boo
     (!base.is_empty()).then(|| (base.to_lowercase(), reply))
 }
 
-/// JWZ's step 5: tops with the same base subject are put together.
+/// JWZ's step 5: tops with the same base subject are put together, as long
+/// as no thread gets two originals: messages whose subject has no reply or
+/// forward mark (an empty container holds replies, whatever their subject).
+/// Unrelated mail shares subjects ("Invoice", "Weekly digest"), and only a
+/// reply says two threads are one conversation, so where JWZ and RFC 5256
+/// put two originals under a new empty container, here they stay apart.
 fn group(b: &mut Builder, mails: &[Mail<'_>]) {
     let tops = b.tops();
-    let subjects: Vec<Option<(String, bool)>> =
-        tops.iter().map(|&t| top_subject(b, mails, t)).collect();
     let empty = |b: &Builder, t: u32| b.nodes[t as usize].message == NONE;
+    // Each top's base subject, and whether it is an original.
+    let subjects: Vec<Option<(String, bool)>> = tops
+        .iter()
+        .map(|&t| {
+            let (key, reply) = top_subject(b, mails, t)?;
+            Some((key, !reply && !empty(b, t)))
+        })
+        .collect();
+    // Per base subject, the top the others join, and whether its thread
+    // holds an original: the first original, or with none the first top.
+    // (JWZ also lets an empty container replace a full one here; the merge
+    // below already puts a full one under an empty one, whichever is in
+    // the table, so that rule changes nothing.)
     let mut table: BTreeMap<&str, (u32, bool)> = BTreeMap::new();
     for (&t, s) in tops.iter().zip(&subjects) {
-        let Some((key, reply)) = s else { continue };
+        let Some((key, original)) = s else { continue };
         match table.get(key.as_str()) {
-            None => {
-                table.insert(key, (t, *reply));
-            }
-            Some(&(_, old_reply)) => {
-                // JWZ also lets an empty container replace a full one here;
-                // the merge below already puts a full one under an empty
-                // one, whichever is in the table, so that rule changes
-                // nothing.
-                if old_reply && !reply {
-                    table.insert(key, (t, *reply));
-                }
+            Some(&(_, has_original)) if has_original || !original => {}
+            _ => {
+                table.insert(key, (t, *original));
             }
         }
     }
     for (&t, s) in tops.iter().zip(&subjects) {
-        let Some((key, reply)) = s else { continue };
-        let Some(&(that, that_reply)) = table.get(key.as_str()) else {
+        let Some((key, original)) = s else { continue };
+        let Some(&(that, has_original)) = table.get(key.as_str()) else {
             continue;
         };
         // A top merged into another already (as the one there before a
@@ -544,19 +565,28 @@ fn group(b: &mut Builder, mails: &[Mail<'_>]) {
         if that == t || n.parent != NONE || (n.message == NONE && n.first == NONE) {
             continue;
         }
+        // A second original keeps its thread to itself.
+        if *original && has_original {
+            continue;
+        }
         match (empty(b, t), empty(b, that)) {
             (true, true) => b.adopt(t, that, NONE),
-            (false, true) => b.link(that, t),
+            (false, true) => {
+                b.link(that, t);
+                table.insert(key, (that, has_original || *original));
+            }
             (true, false) => {
                 b.link(t, that);
-                table.insert(key, (t, *reply));
+                table.insert(key, (t, has_original));
             }
-            (false, false) if !that_reply && *reply => b.link(that, t),
+            // The original in the table takes a reply.
+            (false, false) if has_original => b.link(that, t),
+            // Two replies share a new empty container.
             (false, false) => {
                 let d = b.add(NONE);
                 b.link(d, that);
                 b.link(d, t);
-                table.insert(key, (d, false));
+                table.insert(key, (d, *original));
             }
         }
     }

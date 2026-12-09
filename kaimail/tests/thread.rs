@@ -88,7 +88,7 @@ fn replies_hang_under_what_they_reply_to() {
 }
 
 #[test]
-fn in_reply_to_is_used_when_references_is_missing_or_ends_elsewhere() {
+fn in_reply_to_is_used_only_when_references_has_no_id() {
     let mut a = mail("<a@x>", "", "A", 1);
     let mut b = mail("<b@x>", "", "B", 2);
     b.in_reply_to = "<a@x> (sent by a@x)";
@@ -96,7 +96,19 @@ fn in_reply_to_is_used_when_references_is_missing_or_ends_elsewhere() {
     c.in_reply_to = "<b@x>";
     a.in_reply_to = "";
     let mails = [a, b, c];
-    assert_eq!(outline(&mails, &run(&mails)), ["0 A@1", "1 B@2", "2 C@3"]);
+    // C's References names its parent; its In-Reply-To is not added on.
+    assert_eq!(outline(&mails, &run(&mails)), ["0 A@1", "1 B@2", "1 C@3"]);
+    // Added on, it would put Z's thread under A's.
+    let z = mail("<z@x>", "", "Z", 4);
+    let mut d = mail("<d@x>", "<a@x>", "D", 5);
+    d.in_reply_to = "<z@x>";
+    let mails = [a, z, d];
+    assert_eq!(outline(&mails, &run(&mails)), ["0 A@1", "1 D@5", "0 Z@4"]);
+    // A References with no ID in it counts as none.
+    let mut e = mail("<e@x>", "junk <not an id>", "E", 6);
+    e.in_reply_to = "<b@x>";
+    let mails = [a, b, e];
+    assert_eq!(outline(&mails, &run(&mails)), ["0 A@1", "1 B@2", "2 E@6"]);
 }
 
 #[test]
@@ -159,6 +171,46 @@ fn base_subjects_strip_every_reply_and_list_mark() {
 }
 
 #[test]
+fn base_subjects_of_wide_characters_are_cut_between_them() {
+    let cases = [
+        ("日本語です", "日本語です", false),
+        ("Grüße!", "Grüße!", false),
+        ("Re: Grüße! (fwd)", "Grüße!", true),
+        ("Fwd: 日本語 (FWD) (fwd)", "日本語", true),
+        ("日(fwd)", "日", true),
+        ("日fwd)", "日fwd)", false),
+        ("😀d)", "😀d)", false),
+        ("x\u{3000}(fwd)", "x", true),
+        ("[日本] Re: 件名", "件名", true),
+        ("Re[日]: x", "Re[日]: x", false),
+        ("Ré: x", "Ré: x", false),
+        ("Re：x", "Re：x", false),
+    ];
+    for (raw, base, reply) in cases {
+        assert_eq!(base_subject(raw), (base.to_string(), reply), "{raw:?}");
+    }
+}
+
+#[test]
+fn wide_subjects_group_like_any_other() {
+    let mails = [
+        mail("<a@x>", "", "日本語です", 1),
+        mail("<b@x>", "", "Grüße!", 2),
+        mail("<c@x>", "", "Re: 日本語です", 3),
+        mail("<d@x>", "", "Grüße! (fwd)", 4),
+    ];
+    assert_eq!(
+        outline(&mails, &run(&mails)),
+        [
+            "0 日本語です@1",
+            "1 Re: 日本語です@3",
+            "0 Grüße!@2",
+            "1 Grüße! (fwd)@4"
+        ]
+    );
+}
+
+#[test]
 fn threads_with_one_base_subject_are_put_together() {
     // A reply with no references goes under the original.
     let mails = [
@@ -178,12 +230,10 @@ fn threads_with_one_base_subject_are_put_together() {
         outline(&mails, &run(&mails)),
         ["0 -", "1 Fwd: Lunch@1", "1 Re: Lunch@2"]
     );
-    // Two originals with the same subject do too.
+    // Two originals with the same subject stay apart: unrelated mail
+    // ("Invoice", "Weekly digest") shares subjects.
     let mails = [mail("<a@x>", "", "Lunch", 2), mail("<b@x>", "", "Lunch", 1)];
-    assert_eq!(
-        outline(&mails, &run(&mails)),
-        ["0 -", "1 Lunch@1", "1 Lunch@2"]
-    );
+    assert_eq!(outline(&mails, &run(&mails)), ["0 Lunch@1", "0 Lunch@2"]);
     // An empty container takes the others with its subject.
     let mails = [
         mail("<b@x>", "<gone@x>", "Re: Lunch", 3),
@@ -204,6 +254,46 @@ fn threads_with_one_base_subject_are_put_together() {
     // An empty base subject groups nothing.
     let mails = [mail("<a@x>", "", "Re:", 1), mail("<b@x>", "", "", 2)];
     assert_eq!(outline(&mails, &run(&mails)), ["0 Re:@1", "0 @2"]);
+}
+
+#[test]
+fn a_thread_takes_one_original_of_a_subject_in_any_order() {
+    // A reply with no references goes under the first original only.
+    let mails = [
+        mail("<a@x>", "", "Invoice", 1),
+        mail("<b@x>", "", "Invoice", 2),
+        mail("<r@x>", "", "Re: Invoice", 3),
+        mail("<s@x>", "", "RE: invoice", 4),
+    ];
+    assert_eq!(
+        outline(&mails, &run(&mails)),
+        [
+            "0 Invoice@1",
+            "1 Re: Invoice@3",
+            "1 RE: invoice@4",
+            "0 Invoice@2"
+        ]
+    );
+    // Replies under an empty container take one original, whichever comes
+    // first, and the other stays apart.
+    let r1 = mail("<r1@x>", "<gone@x>", "Re: Invoice", 3);
+    let r2 = mail("<r2@x>", "<gone@x>", "Re: Invoice", 4);
+    let a = mail("<a@x>", "", "Invoice", 1);
+    let b = mail("<b@x>", "", "Invoice", 2);
+    for mails in [[r1, r2, a, b], [a, b, r1, r2], [a, r1, b, r2]] {
+        assert_eq!(
+            outline(&mails, &run(&mails)),
+            [
+                "0 -",
+                "1 Invoice@1",
+                "1 Re: Invoice@3",
+                "1 Re: Invoice@4",
+                "0 Invoice@2"
+            ],
+            "{:?}",
+            mails.map(|m| m.message_id)
+        );
+    }
 }
 
 #[test]
@@ -343,4 +433,27 @@ fn a_tie_goes_to_the_earlier_message_whatever_was_seen_first() {
         mail("<b@x>", "", "B", 7),
     ];
     assert_eq!(outline(&mails, &run(&mails)), ["0 A@7", "0 B@7", "1 X@9"]);
+}
+
+#[test]
+fn a_message_keeps_the_parent_others_gave_it_when_its_own_give_none() {
+    // X's references put M under A, and M has none of its own.
+    let mails = [
+        mail("<a@x>", "", "A", 1),
+        mail("<x@x>", "<a@x> <m@x>", "X", 3),
+        mail("<m@x>", "", "M", 2),
+    ];
+    let t = run(&mails);
+    assert_eq!(outline(&mails, &t), ["0 A@1", "1 M@2", "2 X@3"]);
+    assert_eq!(t.report(), Report::default());
+    // M's own would close a loop (X is its child), so it is refused, and M
+    // stays where X's put it.
+    let mails = [
+        mail("<a@x>", "", "A", 1),
+        mail("<x@x>", "<a@x> <m@x>", "X", 3),
+        mail("<m@x>", "<x@x>", "M", 2),
+    ];
+    let t = run(&mails);
+    assert_eq!(outline(&mails, &t), ["0 A@1", "1 M@2", "2 X@3"]);
+    assert_eq!(t.report().loops, 1);
 }

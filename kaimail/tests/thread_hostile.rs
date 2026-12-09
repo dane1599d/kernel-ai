@@ -1,14 +1,14 @@
 //! Mail made to break threading: reference loops, messages that refer to
 //! themselves, IDs used twice, References with ten thousand IDs, missing and
-//! malformed IDs, long Re: chains, random graphs, and 10^5 messages. Every
-//! message comes out exactly once, nothing loops, and time and memory stay
-//! bounded.
+//! malformed IDs, long Re: chains, wide characters at every cut of a
+//! subject, random graphs, and 10^5 messages. Every message comes out
+//! exactly once, nothing loops, and time and memory stay bounded.
 
 #[path = "../../testkit/hostile.rs"]
 mod hostile;
 
 use kaimail::Error;
-use kaimail::thread::{Mail, ThreadLimits, Threads, thread};
+use kaimail::thread::{Mail, ThreadLimits, Threads, base_subject, thread};
 use std::time::Instant;
 
 fn mail<'a>(id: &'a str, refs: &'a str, subject: &'a str, date: i64) -> Mail<'a> {
@@ -142,6 +142,73 @@ fn long_reply_chains_in_subjects_group_as_one() {
         walk,
         [(0, Some(0)), (1, Some(1)), (1, Some(3)), (0, Some(2))]
     );
+}
+
+/// Characters of every UTF-8 width past one.
+const WIDE: [&str; 3] = ["ü", "日", "😀"];
+
+/// `s` with its white space collapsed to single spaces.
+fn squeeze(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn wide_characters_at_every_offset_near_every_cut_of_a_subject() {
+    // Between them, the templates have every cut base_subject makes: white
+    // space at both ends, list tags, marks, counts, a spaced colon, (fwd)
+    // tails, and runs of space inside. A wide character goes in at every
+    // offset, and in place of every byte, one or two of it at a time.
+    let templates = [
+        "  Re: Fwd: [list] Re[2]: Re(3) : Plan  for  Q3 (fwd) (FWD)  ",
+        "[a][b]AW:SV:WG:Fw:x(fwd)",
+        "Re:",
+        "(fwd)",
+        "x (fwd)",
+    ];
+    let mut cases = 0;
+    for t in templates {
+        for w in WIDE {
+            for n in 1..=2 {
+                let wide = w.repeat(n);
+                for at in 0..=t.len() {
+                    let mut raws = vec![format!("{}{wide}{}", &t[..at], &t[at..])];
+                    if at < t.len() {
+                        raws.push(format!("{}{wide}{}", &t[..at], &t[at + 1..]));
+                    }
+                    for raw in raws {
+                        let (base, _) = base_subject(&raw);
+                        // What is left is a run of the subject's own text.
+                        assert_eq!(base, squeeze(&base), "{raw:?}");
+                        assert!(squeeze(&raw).contains(&base), "{raw:?} gave {base:?}");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(cases > 1_000, "{cases}");
+    // Inside the text, a wide character stays and the marks still go.
+    let t = "Re: [list] Fwd: Plan for Q3 (fwd)";
+    let body = t.find("Plan").unwrap()..t.find(" (fwd)").unwrap();
+    for w in WIDE {
+        for at in body.clone().skip(1) {
+            let raw = format!("{}{w}{}", &t[..at], &t[at..]);
+            let want = format!("{}{w}{}", &t[body.start..at], &t[at..body.end]);
+            assert_eq!(base_subject(&raw), (want, true), "{raw:?}");
+        }
+    }
+}
+
+#[test]
+fn a_long_fwd_tail_after_a_wide_character_is_cut_in_linear_work() {
+    // Every (fwd) goes, and then the cut would land inside 日.
+    let raw = format!("日fwd){}", " (fwd)".repeat(100_000));
+    let started = Instant::now();
+    let (got, peak) = hostile::peak_alloc(|| base_subject(&raw));
+    assert_eq!(got, ("日fwd)".to_string(), true));
+    // A copy of the subject and the base: nothing that grows with the cuts.
+    assert!(peak < raw.len() + 1024, "{peak} bytes");
+    assert!(started.elapsed().as_secs() < 5);
 }
 
 #[test]
