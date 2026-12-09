@@ -80,48 +80,202 @@ pub fn serial_to_datetime(serial: f64, date1904: bool) -> Option<DateTime> {
     })
 }
 
-/// Whether the built-in number format `id` is a date or time.
-pub(crate) fn builtin_is_date(id: u32) -> bool {
-    matches!(id, 14..=22 | 27..=36 | 45..=47 | 50..=58)
+/// What a number format shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shows {
+    Date,
+    Time,
+    /// A date and a time.
+    Both,
 }
 
-/// Whether a custom format code shows a date or time: a `y`, `d`, `m`, `h` or
-/// `s` outside quotes, escapes and brackets (except `[h]`, `[m]` and `[s]`,
-/// which count elapsed time), in the first section.
-pub(crate) fn code_is_date(code: &str) -> bool {
-    let mut chars = code.chars().peekable();
-    while let Some(c) = chars.next() {
+/// What a cell format does to a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fmt {
+    /// A plain number.
+    Number,
+    /// A date, a time, or both.
+    When(Shows),
+    /// Hours, minutes or seconds counted past their usual end (`[h]:mm`): a
+    /// length of time, which stays a number.
+    Elapsed,
+}
+
+/// What the built-in number format `id` is.
+pub(crate) fn builtin_fmt(id: u32) -> Fmt {
+    match id {
+        14..=17 | 27..=31 | 36 | 50..=58 => Fmt::When(Shows::Date),
+        18..=21 | 32..=35 | 45 | 47 => Fmt::When(Shows::Time),
+        22 => Fmt::When(Shows::Both),
+        46 => Fmt::Elapsed,
+        _ => Fmt::Number,
+    }
+}
+
+/// What a custom format code is, by its first section: a `y`, `d`, `e`, `g` or
+/// `b` (and an `m` that is a month) outside quotes, escapes and brackets is a
+/// date; an `h`, an `s`, an `AM/PM` and an `m` that follows an `h` or comes
+/// before an `s` is a time; `[h]`, `[m]` and `[s]` are elapsed time. `General`
+/// and the `E+` of a scientific format are not letters of it. A stray
+/// unquoted letter of these in a number format reads as one, as it does in
+/// Excel's own check.
+pub(crate) fn code_fmt(code: &str) -> Fmt {
+    let (mut date, mut time) = (false, false);
+    // The letter before an `m` run, and whether one is waiting for the next.
+    let (mut prev, mut before, mut pending) = (0u8, 0u8, false);
+    let resolve = |before: u8, next: u8, date: &mut bool, time: &mut bool| match before == b'h'
+        || next == b's'
+    {
+        true => *time = true,
+        false => *date = true,
+    };
+    let mut it = code.char_indices();
+    while let Some((i, c)) = it.next() {
+        let rest = &code[i..];
+        let starts = |w: &str| {
+            rest.get(..w.len())
+                .is_some_and(|x| x.eq_ignore_ascii_case(w))
+        };
         match c {
-            ';' => return false,
+            ';' => break,
             '"' => {
-                for q in chars.by_ref() {
+                for (_, q) in it.by_ref() {
                     if q == '"' {
                         break;
                     }
                 }
             }
             '\\' | '_' | '*' => {
-                chars.next();
+                it.next();
             }
             '[' => {
                 let mut inner = alloc::string::String::new();
-                for q in chars.by_ref() {
+                for (_, q) in it.by_ref() {
                     if q == ']' {
                         break;
                     }
                     inner.push(q);
                 }
-                let lower = inner.to_ascii_lowercase();
-                let elapsed = !lower.is_empty()
-                    && lower.chars().all(|x| x == lower.as_bytes()[0] as char)
-                    && matches!(lower.as_bytes()[0], b'h' | b'm' | b's');
-                if elapsed {
-                    return true;
+                let l = inner.to_ascii_lowercase();
+                let first = l.as_bytes().first().copied().unwrap_or(0);
+                if matches!(first, b'h' | b'm' | b's') && l.bytes().all(|b| b == first) {
+                    return Fmt::Elapsed;
                 }
             }
-            c if matches!(c.to_ascii_lowercase(), 'y' | 'd' | 'm' | 'h' | 's') => return true,
-            _ => {}
+            _ if starts("general") => {
+                for _ in 0..6 {
+                    it.next();
+                }
+            }
+            _ if starts("am/pm") => {
+                time = true;
+                for _ in 0..4 {
+                    it.next();
+                }
+            }
+            _ if starts("a/p") => {
+                time = true;
+                for _ in 0..2 {
+                    it.next();
+                }
+            }
+            'e' | 'E' if rest[1..].starts_with(['+', '-']) => {}
+            c => {
+                let l = c.to_ascii_lowercase() as u8;
+                if !c.is_ascii()
+                    || !matches!(l, b'y' | b'd' | b'e' | b'g' | b'b' | b'h' | b's' | b'm')
+                {
+                    continue;
+                }
+                if l == b'm' {
+                    if !pending {
+                        (pending, before) = (true, prev);
+                    }
+                    continue;
+                }
+                if pending {
+                    resolve(before, l, &mut date, &mut time);
+                    pending = false;
+                }
+                match l {
+                    b'h' | b's' => time = true,
+                    _ => date = true,
+                }
+                prev = l;
+            }
         }
     }
-    false
+    if pending {
+        resolve(before, 0, &mut date, &mut time);
+    }
+    match (date, time) {
+        (true, true) => Fmt::When(Shows::Both),
+        (true, false) => Fmt::When(Shows::Date),
+        (false, true) => Fmt::When(Shows::Time),
+        (false, false) => Fmt::Number,
+    }
+}
+
+/// An ISO 8601 date (`2023-03-15`) or date and time (`2023-03-15T18:30:00`,
+/// with fraction and `Z` allowed and dropped), as `t="d"` cells hold.
+pub(crate) fn parse_iso(t: &str) -> Option<(DateTime, Shows)> {
+    let b = t.as_bytes();
+    let num = |from: usize, len: usize| -> Option<u32> {
+        let d = b.get(from..from + len)?;
+        d.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| d.iter().fold(0, |n, &x| n * 10 + u32::from(x - b'0')))
+    };
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > days {
+        return None;
+    }
+    let (mut hour, mut minute, mut second, mut shows) = (0, 0, 0, Shows::Date);
+    if b.len() > 10 {
+        if b[10] != b'T' || b.get(13) != Some(&b':') {
+            return None;
+        }
+        (hour, minute) = (num(11, 2)?, num(14, 2)?);
+        let mut end = 16;
+        if b.get(16) == Some(&b':') {
+            second = num(17, 2)?;
+            end = 19;
+            if b.get(19) == Some(&b'.') {
+                let frac = b[20..].iter().take_while(|x| x.is_ascii_digit()).count();
+                if frac == 0 {
+                    return None;
+                }
+                end = 20 + frac;
+            }
+        }
+        if &t[end..] != "Z" && end != b.len() {
+            return None;
+        }
+        if hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        shows = Shows::Both;
+    }
+    Some((
+        DateTime {
+            year: year as u16,
+            month: month as u8,
+            day: day as u8,
+            hour: hour as u8,
+            minute: minute as u8,
+            second: second as u8,
+        },
+        shows,
+    ))
 }

@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use kaisheet::{
-    DateTime, Range, Value, address, col_name, parse_range, parse_ref, serial_to_datetime,
+    DateTime, Range, Shows, Value, address, col_name, parse_range, parse_ref, serial_to_datetime,
 };
 
 fn t(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> DateTime {
@@ -262,51 +262,143 @@ fn styles(codes: &[(u32, &str)], xfs: &[u32]) -> String {
     )
 }
 
-#[test]
-fn a_number_is_a_date_when_its_format_is() {
-    // 0: General, 1: built-in 14, 2: custom date, 3: custom number, 4: custom
-    // time, 5: elapsed hours, 6: text-quoted letters, 7: built-in 2, 8:
-    // locale-prefixed date, 9: escaped.
-    let st = styles(
-        &[
-            (164, "yyyy\\-mm\\-dd"),
-            (165, "0.00"),
-            (166, "h:mm AM/PM"),
-            (167, "[h]:mm:ss"),
-            (168, "&quot;day&quot; 0"),
-            (169, "[$-409]d\\ mmm"),
-            (170, "\\d0"),
-            (171, "0.00E+00"),
-            (172, "[Red]0.0;[Blue]d"),
-        ],
-        &[0, 14, 164, 165, 166, 167, 168, 2, 169, 170, 171, 172, 22],
-    );
-    let cells: String = (0..13)
-        .map(|i| format!(r#"<c r="{}1" s="{i}"><v>45000.5</v></c>"#, col_name(i + 1)))
+/// What each format code does to 45000.5 (2023-03-15 12:00): `None` is a
+/// plain number.
+fn shown(codes: &[&str]) -> Vec<Option<Shows>> {
+    let fmts: Vec<(u32, &str)> = codes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (164 + i as u32, *c))
         .collect();
-    let f = one(&format!("<row r=\"1\">{cells}</row>")).add("xl/styles.xml", &st);
-    let wb = ok(&f);
-    let is_date: Vec<bool> = wb.sheets[0]
+    let ids: Vec<u32> = fmts.iter().map(|(i, _)| *i).collect();
+    let cells: String = (0..codes.len())
+        .map(|i| {
+            format!(
+                r#"<c r="{}1" s="{i}"><v>45000.5</v></c>"#,
+                col_name(i as u32 + 1)
+            )
+        })
+        .collect();
+    let f = one(&format!("<row r=\"1\">{cells}</row>")).add("xl/styles.xml", &styles(&fmts, &ids));
+    ok(&f).sheets[0]
         .cells
         .iter()
-        .map(|c| matches!(c.value, Value::Date(_)))
+        .map(|c| match c.value {
+            Value::Date(_, s) => Some(s),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_number_is_a_date_or_time_when_its_format_says() {
+    let (d, tm, b) = (Some(Shows::Date), Some(Shows::Time), Some(Shows::Both));
+    let table: [(&str, Option<Shows>); 34] = [
+        ("yyyy\\-mm\\-dd", d),
+        ("0.00", None),
+        ("h:mm AM/PM", tm),
+        ("h:mm A/P", tm),
+        ("[h]:mm:ss", None),
+        ("[mm]:ss", None),
+        ("[ss]", None),
+        ("&quot;day&quot; 0", None),
+        ("[$-409]d\\ mmm", d),
+        ("\\d0", None),
+        ("0.00E+00", None),
+        ("0.00E-00", None),
+        ("[Red]0.0;[Blue]d", None),
+        ("General", None),
+        ("m/d/yy h:mm", b),
+        ("yyyy-mm-dd hh:mm:ss", b),
+        ("dd/mm/yyyy hh:mm", b),
+        ("mm:ss", tm),
+        ("mm:ss.0", tm),
+        ("h:mm", tm),
+        ("hh:mm:ss", tm),
+        ("mmm yyyy", d),
+        ("mm-dd-yy", d),
+        ("d-mmm", d),
+        ("m", d),
+        ("mmmm", d),
+        ("hh:mm;@", tm),
+        ("ggge&quot;年&quot;", d),
+        ("yy", d),
+        ("0.0\\ &quot;s&quot;", None),
+        ("#,##0.00", None),
+        ("0%", None),
+        ("@", None),
+        ("[Color10]d", d),
+    ];
+    let codes: Vec<&str> = table.iter().map(|(c, _)| *c).collect();
+    let got = shown(&codes);
+    for (i, (code, want)) in table.iter().enumerate() {
+        assert_eq!(got[i], *want, "{code}");
+    }
+    assert_eq!(
+        ok(
+            &one(r#"<row r="1"><c r="A1" s="0"><v>45000.5</v></c></row>"#).add(
+                "xl/styles.xml",
+                &styles(&[(164, "yyyy-mm-dd hh:mm")], &[164])
+            )
+        )
+        .sheets[0]
+            .cells[0]
+            .value,
+        Value::Date(t(2023, 3, 15, 12, 0, 0), Shows::Both)
+    );
+}
+
+#[test]
+fn built_in_formats_are_dates_times_or_numbers() {
+    let ids: Vec<u32> = (0..=58).collect();
+    let cells: String = ids
+        .iter()
+        .map(|i| format!(r#"<c r="{}1" s="{i}"><v>45000.5</v></c>"#, col_name(i + 1)))
         .collect();
-    assert_eq!(
-        is_date,
-        [
-            false, true, true, false, true, true, false, false, true, false, false, false, true
-        ]
-    );
-    assert_eq!(
-        wb.sheets[0].cells[1].value,
-        Value::Date(t(2023, 3, 15, 12, 0, 0))
-    );
-    // Without styles, nothing is a date; a style index past the table too.
-    let f = one(r#"<row r="1"><c r="A1" s="1"><v>45000</v></c></row>"#);
+    let f = one(&format!("<row r=\"1\">{cells}</row>")).add("xl/styles.xml", &styles(&[], &ids));
+    let wb = ok(&f);
+    let kind = |id: usize| match wb.sheets[0].cells[id].value {
+        Value::Date(_, s) => Some(s),
+        _ => None,
+    };
+    let (d, tm, b) = (Some(Shows::Date), Some(Shows::Time), Some(Shows::Both));
+    for id in 0..=58usize {
+        let want = match id {
+            14..=17 | 27..=31 | 36 | 50..=58 => d,
+            18..=21 | 32..=35 | 45 | 47 => tm,
+            22 => b,
+            _ => None,
+        };
+        assert_eq!(kind(id), want, "built-in {id}");
+    }
+    // 46 is [h]:mm:ss: a length of time, 1.25 days and 6 hours, a number.
+    let f = one(r#"<row r="1"><c r="A1" s="1"><v>1.25</v></c></row>"#)
+        .add("xl/styles.xml", &styles(&[(164, "[h]:mm:ss")], &[0, 164]));
+    assert_eq!(ok(&f).sheets[0].cells[0].value, Value::Number(1.25));
+    let f = one(r#"<row r="1"><c r="A1" s="46"><v>100.5</v></c></row>"#)
+        .add("xl/styles.xml", &styles(&[], &(0..=46).collect::<Vec<_>>()));
+    assert_eq!(ok(&f).sheets[0].cells[0].value, Value::Number(100.5));
+}
+
+#[test]
+fn a_custom_format_that_shares_a_built_in_id_wins_and_the_first_of_an_id_wins() {
+    // Two codes for one id: the first.
+    let st = styles(&[(164, "0.00"), (164, "yyyy")], &[164]);
+    let f = one(r#"<row r="1"><c r="A1" s="0"><v>45000</v></c></row>"#).add("xl/styles.xml", &st);
     assert_eq!(ok(&f).sheets[0].cells[0].value, Value::Number(45_000.0));
-    let f = one(r#"<row r="1"><c r="A1" s="99"><v>45000</v></c></row>"#)
+    // A custom code on a built-in's id is the custom one.
+    let st = styles(&[(14, "0.00")], &[14]);
+    let f = one(r#"<row r="1"><c r="A1" s="0"><v>45000</v></c></row>"#).add("xl/styles.xml", &st);
+    assert_eq!(ok(&f).sheets[0].cells[0].value, Value::Number(45_000.0));
+    // A style past the table, or none, is General, as in Excel.
+    let f = one(r#"<row r="1"><c r="A1" s="99"><v>45000</v></c><c r="B1"><v>45000</v></c></row>"#)
         .add("xl/styles.xml", &styles(&[], &[0, 14]));
-    assert_eq!(ok(&f).sheets[0].cells[0].value, Value::Number(45_000.0));
+    assert!(
+        ok(&f).sheets[0]
+            .cells
+            .iter()
+            .all(|c| matches!(c.value, Value::Number(_)))
+    );
 }
 
 #[test]
@@ -328,7 +420,7 @@ fn the_date_base_is_the_workbooks() {
     assert_eq!(
         v,
         [
-            Value::Date(t(1904, 1, 1, 0, 0, 0)),
+            Value::Date(t(1904, 1, 1, 0, 0, 0), Shows::Date),
             Value::Number(-1.0),
             Value::Number(1e12)
         ]

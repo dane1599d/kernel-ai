@@ -1,7 +1,9 @@
 //! One sheet's XML: rows of cells, and merged ranges.
 
+use crate::date::{self, Fmt};
 use crate::refs::{self, MAX_COL, MAX_ROW};
-use crate::{Cell, Error, Limits, Sheet, Value, date};
+use crate::text::{Skip, xstring};
+use crate::{Cell, Error, Limits, Sheet, Value};
 use alloc::string::String;
 use kaidoc::xml::{Event, Ns, Reader, Tag};
 
@@ -26,8 +28,8 @@ impl Budget {
 /// What a sheet is read against.
 pub(crate) struct Ctx<'a> {
     pub(crate) strings: &'a [String],
-    /// Whether each cell format is a date.
-    pub(crate) dates: &'a [bool],
+    /// What each cell format does to a number.
+    pub(crate) formats: &'a [Fmt],
     pub(crate) date1904: bool,
     pub(crate) limits: &'a Limits,
 }
@@ -78,16 +80,21 @@ pub(crate) fn read(
     let (mut last_row, mut last_col) = (0u32, 0u32);
     let mut open: Option<Open> = None;
     let (mut slot, mut in_is, mut phonetic) = (Slot::None, false, 0usize);
+    let mut skip = Skip::default();
     while let Some(event) = xml.event()? {
+        if skip.skips(&event) {
+            continue;
+        }
         match event {
             Event::Start(tag) if tag.ns == Ns::Sheet => match tag.local {
                 "sheetData" => in_data = true,
                 "row" if in_data => {
-                    let row = match tag.attr(Ns::None, "r") {
-                        Some(_) => number(&tag, "r")
+                    // A number too long to read is a bad one, not an absent one.
+                    let row = match (tag.attr(Ns::None, "r"), tag.was_dropped(Ns::None, "r")) {
+                        (None, false) => last_row + 1,
+                        _ => number(&tag, "r")
                             .filter(|r| (1..=MAX_ROW).contains(r))
-                            .ok_or(reference("a row number is not 1 to 1048576"))?,
-                        None => last_row + 1,
+                            .ok_or_else(|| reference("a row number is not 1 to 1048576"))?,
                     };
                     if row > MAX_ROW {
                         return Err(reference("a row is past 1048576"));
@@ -108,16 +115,17 @@ pub(crate) fn read(
                     if budget.cells > limits.max_cells {
                         return Err(Error::TooBig("cells"));
                     }
-                    let col = match tag.attr(Ns::None, "r") {
-                        Some(at) => {
+                    let col = match (tag.attr(Ns::None, "r"), tag.was_dropped(Ns::None, "r")) {
+                        (None, false) => last_col + 1,
+                        (Some(at), false) => {
                             let (row, col) = refs::parse_ref(at)
-                                .ok_or(reference("a cell is not A1 to XFD1048576"))?;
+                                .ok_or_else(|| reference("a cell is not A1 to XFD1048576"))?;
                             if row != last_row {
                                 return Err(reference("a cell is not in its row"));
                             }
                             col
                         }
-                        None => last_col + 1,
+                        _ => return Err(reference("a cell's reference is too long")),
                     };
                     if col > MAX_COL {
                         return Err(reference("a cell is past XFD"));
@@ -130,6 +138,15 @@ pub(crate) fn read(
                         });
                     }
                     last_col = col;
+                    let bad = |why| Error::Cell {
+                        sheet: name.into(),
+                        row: last_row,
+                        col,
+                        why,
+                    };
+                    if tag.was_dropped(Ns::None, "s") || tag.was_dropped(Ns::None, "t") {
+                        return Err(bad("a style or type is too long"));
+                    }
                     open = Some(Open {
                         row: last_row,
                         col,
@@ -160,7 +177,7 @@ pub(crate) fn read(
                     let range = tag
                         .attr(Ns::None, "ref")
                         .and_then(refs::parse_range)
-                        .ok_or(reference("a merged range is not A1:B2 within the sheet"))?;
+                        .ok_or_else(|| reference("a merged range is not A1:B2 within the sheet"))?;
                     sheet.merged.push(range);
                 }
                 _ => {}
@@ -198,7 +215,9 @@ pub(crate) fn read(
     Ok(sheet)
 }
 
-/// A cell read: its value by its type, or nothing if it holds nothing.
+/// A cell read: its value by its type, or nothing if it holds nothing. A
+/// value that is not valid refuses the workbook, with the cell named: a file
+/// that Excel itself would not open is not guessed at.
 fn finish(c: Open, ctx: &Ctx, name: &str, budget: &mut Budget) -> Result<Option<Cell>, Error> {
     let bad = |why| Error::Cell {
         sheet: name.into(),
@@ -212,18 +231,19 @@ fn finish(c: Open, ctx: &Ctx, name: &str, budget: &mut Budget) -> Result<Option<
         "n" => match trimmed {
             None => Value::Empty,
             Some(t) => {
-                let n = parse_number(t).ok_or(bad("a number is not a number"))?;
-                let is_date = c
+                let n = parse_number(t).ok_or_else(|| bad("a number is not a number"))?;
+                // A style past the table is General, as in Excel.
+                let fmt = c
                     .style
-                    .and_then(|s| ctx.dates.get(s))
+                    .and_then(|s| ctx.formats.get(s))
                     .copied()
-                    .unwrap_or(false);
-                match is_date
-                    .then(|| date::serial_to_datetime(n, ctx.date1904))
-                    .flatten()
-                {
-                    Some(d) => Value::Date(d),
-                    None => Value::Number(n),
+                    .unwrap_or(Fmt::Number);
+                match fmt {
+                    Fmt::When(shows) => match date::serial_to_datetime(n, ctx.date1904) {
+                        Some(d) => Value::Date(d, shows),
+                        None => Value::Number(n),
+                    },
+                    Fmt::Number | Fmt::Elapsed => Value::Number(n),
                 }
             }
         },
@@ -235,7 +255,7 @@ fn finish(c: Open, ctx: &Ctx, name: &str, budget: &mut Budget) -> Result<Option<
                     .all(|b| b.is_ascii_digit())
                     .then(|| t.parse().ok())
                     .flatten()
-                    .ok_or(bad("a shared string index is not a number"))?;
+                    .ok_or_else(|| bad("a shared string index is not a number"))?;
                 let text = usize::try_from(index)
                     .ok()
                     .and_then(|i| ctx.strings.get(i))
@@ -250,12 +270,22 @@ fn finish(c: Open, ctx: &Ctx, name: &str, budget: &mut Budget) -> Result<Option<
                 Value::Text(text.clone())
             }
         },
-        "str" | "d" => v.map_or(Value::Empty, |v| Value::Text(v.into())),
-        "inlineStr" => c.inline.clone().map_or(Value::Empty, Value::Text),
+        "str" => v.map_or(Value::Empty, |v| Value::Text(xstring(v).into_owned())),
+        "d" => match trimmed {
+            None => Value::Empty,
+            Some(t) => {
+                let (d, shows) = date::parse_iso(t).ok_or_else(|| bad("a date is not ISO 8601"))?;
+                Value::Date(d, shows)
+            }
+        },
+        "inlineStr" => c
+            .inline
+            .as_deref()
+            .map_or(Value::Empty, |t| Value::Text(xstring(t).into_owned())),
         "b" => match trimmed {
             None => Value::Empty,
-            Some("1" | "true") => Value::Bool(true),
-            Some("0" | "false") => Value::Bool(false),
+            Some("1") => Value::Bool(true),
+            Some("0") => Value::Bool(false),
             Some(_) => return Err(bad("a boolean is not 0 or 1")),
         },
         "e" => match trimmed {

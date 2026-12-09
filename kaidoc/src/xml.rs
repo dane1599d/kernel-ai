@@ -52,6 +52,12 @@ pub enum Ns {
 }
 
 impl Ns {
+    /// Whether `uri` is one of the strict-OOXML names, which fold into the
+    /// namespace of the transitional one beside it.
+    fn strict(uri: &str) -> bool {
+        uri.starts_with("http://purl.oclc.org/ooxml/")
+    }
+
     fn of(uri: &str) -> Ns {
         const ODF: &str = "urn:oasis:names:tc:opendocument:xmlns:";
         match uri {
@@ -91,9 +97,18 @@ pub struct Tag<'a> {
     pub ns: Ns,
     pub local: &'a str,
     pub attrs: Vec<Attr<'a>>,
+    /// The attributes read as absent for a value past `max_value`: their
+    /// namespace and local name.
+    pub dropped: Vec<(Ns, &'a str)>,
 }
 
 impl Tag<'_> {
+    /// Whether attribute `local` in `ns` was there with a value too long to
+    /// read (so [`Tag::attr`] says none).
+    pub fn was_dropped(&self, ns: Ns, local: &str) -> bool {
+        self.dropped.iter().any(|&(n, l)| n == ns && l == local)
+    }
+
     /// The value of attribute `local` in namespace `ns`.
     pub fn attr(&self, ns: Ns, local: &str) -> Option<&str> {
         self.attrs
@@ -122,7 +137,7 @@ pub struct Reader<'a> {
     pos: usize,
     limits: Limits,
     open: Vec<Open<'a>>,
-    binds: Vec<(&'a str, Ns)>,
+    binds: Vec<(&'a str, Ns, bool)>,
     /// An empty element `<a/>` was just opened: its end is next.
     ending: Option<(Ns, &'a str)>,
     done: bool,
@@ -152,7 +167,7 @@ impl<'a> Reader<'a> {
             pos: 0,
             limits,
             open: Vec::new(),
-            binds: alloc::vec![("xml", Ns::Xml)],
+            binds: alloc::vec![("xml", Ns::Xml, false)],
             ending: None,
             done: false,
         };
@@ -361,28 +376,37 @@ impl<'a> Reader<'a> {
                 // A URI too long to be one of ours.
                 (None, _) => Ns::Other,
             };
-            self.binds.push((prefix, ns));
+            self.binds
+                .push((prefix, ns, value.as_deref().is_some_and(Ns::strict)));
         }
         let (prefix, local) = split(qname);
-        let ns = self.lookup(prefix.unwrap_or(""), prefix.is_some())?;
+        let (ns, _) = self.lookup(prefix.unwrap_or(""), prefix.is_some())?;
         let mut attrs = Vec::with_capacity(raw.len());
+        let mut dropped = Vec::new();
+        // Each attribute's strict flag, so that `r:id` and `s:id` bound to the
+        // transitional and strict names of one namespace are not duplicates.
+        let mut stricts: Vec<bool> = Vec::with_capacity(raw.len());
         for (key, value) in raw {
             if key == "xmlns" || key.starts_with("xmlns:") {
                 continue;
             }
             let (prefix, local) = split(key);
-            let ns = match prefix {
+            let (ns, strict) = match prefix {
                 Some(p) => self.lookup(p, true)?,
-                None => Ns::None,
+                None => (Ns::None, false),
             };
             // The same name under two prefixes of one namespace is a
             // duplicate; unknown namespaces are not told apart, so not checked.
-            let same = |a: &Attr| a.ns == ns && a.local == local;
-            if ns != Ns::Other && attrs.iter().any(same) {
+            let same = |(a, s): (&Attr, &bool)| a.ns == ns && a.local == local && *s == strict;
+            if ns != Ns::Other && attrs.iter().zip(&stricts).any(same) {
                 return Err(Error::Malformed("duplicate attribute"));
             }
-            if let Some(value) = value {
-                attrs.push(Attr { ns, local, value });
+            match value {
+                Some(value) => {
+                    attrs.push(Attr { ns, local, value });
+                    stricts.push(strict);
+                }
+                None => dropped.push((ns, local)),
             }
         }
         if empty {
@@ -399,15 +423,20 @@ impl<'a> Reader<'a> {
                 binds: outer,
             });
         }
-        Ok(Event::Start(Tag { ns, local, attrs }))
+        Ok(Event::Start(Tag {
+            ns,
+            local,
+            attrs,
+            dropped,
+        }))
     }
 
     /// The namespace `prefix` is bound to; an unbound default is no namespace.
-    fn lookup(&self, prefix: &str, needed: bool) -> Result<Ns, Error> {
-        match self.binds.iter().rev().find(|(p, _)| *p == prefix) {
-            Some((_, ns)) => Ok(*ns),
+    fn lookup(&self, prefix: &str, needed: bool) -> Result<(Ns, bool), Error> {
+        match self.binds.iter().rev().find(|(p, _, _)| *p == prefix) {
+            Some((_, ns, strict)) => Ok((*ns, *strict)),
             None if needed => Err(Error::Malformed("unbound namespace prefix")),
-            None => Ok(Ns::None),
+            None => Ok((Ns::None, false)),
         }
     }
 

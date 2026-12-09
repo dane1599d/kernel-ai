@@ -229,20 +229,31 @@ fn a_sheet_named_but_not_given() {
             Error::Workbook(_)
         ));
     }
-    // Targets that are not plain paths.
+    // Targets that climb out of the package, or are not paths.
+    let rel = |target: &str, id: &str| {
+        format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="{id}" Type="x/worksheet" Target="{target}"/></Relationships>"#
+        )
+    };
     for target in [
-        "../x.xml",
-        "a/../b.xml",
-        "a\\\\b.xml",
+        "../../x.xml",
+        "a/../../../b.xml",
+        "/../x.xml",
+        "a\\b.xml",
         "a//b.xml",
-        "./a.xml",
         "/",
+        "",
+        "..",
     ] {
-        let r = format!(
-            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/worksheet" Target="{target}"/></Relationships>"#
-        );
-        let f = book(&[("A", sheet("", ""))]).add("xl/_rels/workbook.xml.rels", &r);
-        assert!(matches!(refused(&f), Error::Workbook(_)), "{target}");
+        let f =
+            book(&[("A", sheet("", ""))]).add("xl/_rels/workbook.xml.rels", &rel(target, "rId1"));
+        assert!(matches!(refused(&f), Error::Workbook(_)), "{target:?}");
+    }
+    // `..` that stays inside is resolved, and the part is then not given.
+    for target in ["../x.xml", "./a.xml", "b/../a.xml", "/xl/a.xml", "/a.xml"] {
+        let f =
+            book(&[("A", sheet("", ""))]).add("xl/_rels/workbook.xml.rels", &rel(target, "rId1"));
+        assert_eq!(refused(&f), Error::MissingSheet("A".into()), "{target:?}");
     }
 }
 
@@ -309,7 +320,7 @@ fn a_date_serial_that_is_negative_or_huge_stays_a_number() {
         ))
         .add("xl/styles.xml", &st);
         assert!(
-            matches!(ok(&f).sheets[0].cells[0].value, Value::Date(_)),
+            matches!(ok(&f).sheets[0].cells[0].value, Value::Date(..)),
             "{serial}"
         );
     }
@@ -492,23 +503,34 @@ fn a_part_that_is_not_xml_is_refused_by_name() {
 }
 
 fn sample() -> Files {
-    let f = book(&[(
+    let wb = format!(
+        r#"<workbook xmlns="{NS}" xmlns:r="{RNS}"><workbookPr date1904="1"/><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="x/sharedStrings" Target="sharedStrings.xml"/><Relationship Id="rId3" Type="x/styles" Target="styles.xml"/><Relationship Id="rId4" Type="x/customXml" Target="../customXml/item1.xml"/></Relationships>"#;
+    let sst = format!(
+        r#"<sst xmlns="{NS}"><si><r><t>s_x000D_</t></r><rPh sb="0" eb="1"><t>ph</t></rPh></si></sst>"#
+    );
+    let st = format!(
+        r#"<styleSheet xmlns="{NS}"><numFmts count="2"><numFmt numFmtId="164" formatCode="[h]:mm"/><numFmt numFmtId="165" formatCode="yyyy-mm-dd"/></numFmts><cellXfs><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="165"/></cellXfs></styleSheet>"#
+    );
+    let rows = r#"<row r="1"><c r="A1"><v>1.5</v></c><c r="B1" t="s"><v>0</v></c><c r="C1" s="0"><v>45000</v></c><c r="D1" t="b"><v>1</v></c><c r="E1" s="1"><v>1.25</v></c><c r="F1" t="d"><v>2023-03-15</v></c></row><row r="2"><c r="A2" t="e"><v>#N/A</v></c><c r="B2"><f>A1*2</f><v>3</v></c><c r="C2" t="inlineStr"><is><t>hi</t></is></c></row>"#;
+    book(&[(
         "Data",
-        sheet(
-            r#"<row r="1"><c r="A1"><v>1.5</v></c><c r="B1" t="s"><v>0</v></c><c r="C1" s="0"><v>45000</v></c><c r="D1" t="b"><v>1</v></c></row><row r="2"><c r="A2" t="e"><v>#N/A</v></c><c r="B2"><f>A1*2</f><v>3</v></c><c r="C2" t="inlineStr"><is><t>hi</t></is></c></row>"#,
-            r#"<mergeCells><mergeCell ref="A1:B1"/></mergeCells>"#,
-        ),
-    )]);
-    f.add("xl/sharedStrings.xml", &strings(&["s"])).add(
-        "xl/styles.xml",
-        &format!(r#"<styleSheet xmlns="{NS}"><cellXfs><xf numFmtId="14"/></cellXfs></styleSheet>"#),
-    )
+        sheet(rows, r#"<mergeCells><mergeCell ref="A1:B1"/></mergeCells>"#),
+    )])
+    .add("xl/workbook.xml", &wb)
+    .add("xl/_rels/workbook.xml.rels", rels)
+    .add("xl/sharedStrings.xml", &sst)
+    .add("xl/styles.xml", &st)
 }
 
 #[test]
 fn every_cut_and_every_flip_is_an_answer_never_a_panic() {
     let f = sample();
-    assert_eq!(ok(&f).sheets[0].cells.len(), 7);
+    let wb = ok(&f);
+    assert!(wb.date1904);
+    assert_eq!(wb.sheets[0].cells.len(), 9);
+    assert_eq!(wb.sheets[0].cells[1].value, Value::Text("s\r".into()));
     for (name, bytes) in f.0.clone() {
         hostile::truncations(&bytes, |_, cut| {
             let mut g = f.clone();
@@ -523,4 +545,62 @@ fn every_cut_and_every_flip_is_an_answer_never_a_panic() {
             let _ = read(&g, &Limits::default());
         });
     }
+}
+
+#[test]
+fn values_swapped_for_hostile_ones_are_answers_never_panics() {
+    let f = sample();
+    let long = "x".repeat(5000);
+    let swaps: Vec<(&str, String)> = vec![
+        ("r=\"A1\"", "r=\"XFD1048577\"".into()),
+        ("r=\"B1\"", "r=\"A1\"".into()),
+        ("<row r=\"2\"", "<row r=\"1\"".into()),
+        ("<row r=\"2\"", "<row r=\"4294967296\"".into()),
+        ("<v>1.5</v>", "<v>1e309</v>".into()),
+        ("<v>1.5</v>", "<v>-</v>".into()),
+        ("<v>1.5</v>", format!("<v>{long}</v>")),
+        ("t=\"s\"><v>0", "t=\"s\"><v>4294967296".into()),
+        ("t=\"s\"><v>0", "t=\"s\"><v>-0".into()),
+        ("numFmtId=\"164\"", "numFmtId=\"99999999999\"".into()),
+        ("numFmtId=\"165\"", "numFmtId=\"164\"".into()),
+        ("[h]", "[x]".into()),
+        ("[h]:mm", format!("[{long}]")),
+        (
+            "formatCode=\"yyyy-mm-dd\"",
+            format!("formatCode=\"{long}\""),
+        ),
+        (
+            "Target=\"worksheets/sheet1.xml\"",
+            "Target=\"../../x\"".into(),
+        ),
+        (
+            "Target=\"styles.xml\"",
+            "Target=\"worksheets/sheet1.xml\"".into(),
+        ),
+        ("Id=\"rId1\"", "Id=\"rId2\"".into()),
+        ("date1904=\"1\"", "date1904=\"2\"".into()),
+        ("r:id=\"rId1\"", "r:id=\"rId9\"".into()),
+        ("name=\"Data\"", format!("name=\"{long}\"")),
+        ("<t>", format!("<t>{long}")),
+        ("<t>hi", "<t>_x".into()),
+        ("t=\"b\"", "t=\"zz\"".into()),
+        ("2023-03-15", "2023-02-30".into()),
+        ("A1:B1", "B1:A1".into()),
+        ("s=\"0\"", "s=\"4294967296\"".into()),
+        ("s=\"1\"", format!("s=\"{long}\"")),
+    ];
+    let mut refused_any = 0;
+    for (name, bytes) in f.0.clone() {
+        let text = String::from_utf8(bytes).unwrap();
+        for (from, to) in &swaps {
+            if !text.contains(from) {
+                continue;
+            }
+            let mut g = f.clone();
+            g.0.retain(|(n, _)| *n != name);
+            g.0.push((name.clone(), text.replacen(from, to, 1).into_bytes()));
+            refused_any += usize::from(read(&g, &Limits::default()).is_err());
+        }
+    }
+    assert!(refused_any >= 10, "{refused_any}");
 }

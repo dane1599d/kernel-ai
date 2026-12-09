@@ -3,47 +3,73 @@
 //!
 //! The caller opens the zip and hands over the parts through [`Parts`]
 //! (kaidoc's trait, so this crate has no zip and no `std`): [`read`] wants
-//! `xl/workbook.xml` (sheet names and order, and the date base), and reads
-//! `xl/_rels/workbook.xml.rels` (which part is each sheet's; without it a
-//! sheet is `xl/worksheets/sheetN.xml`, N its place in the list from 1),
-//! `xl/sharedStrings.xml` and `xl/styles.xml` (which cells are dates) when
-//! they are there. Each sheet's part must be given: a sheet named but not
-//! given is [`Error::MissingSheet`]. A sheet that is a chart sheet (its
-//! relationship is not a worksheet) is left out. The XML reader is kaidoc's
-//! ([`kaidoc::xml`]): any `<!DOCTYPE` is refused, so no entity is expanded.
+//! `xl/workbook.xml` (sheet names and order, and the date base). When
+//! `xl/_rels/workbook.xml.rels` is there it says which part is each sheet's,
+//! and which are the shared strings and the styles (a workbook whose
+//! relationships name neither has none, whatever else is in the file); a
+//! target is a path from `xl/` (or `/` from the root) with `.` and `..`
+//! resolved, refused only when it climbs out of the package, and only the
+//! sheets', the strings' and the styles' targets are looked at. Without the
+//! relationships part a sheet is `xl/worksheets/sheetN.xml` (N its place in
+//! the list from 1), and the strings and styles are `xl/sharedStrings.xml`
+//! and `xl/styles.xml` when given. Two sheets may not share a relationship or
+//! a part, and a name is at most 31 characters, as in Excel. A sheet named but
+//! not given is [`Error::MissingSheet`]; a chart sheet (its relationship is
+//! not a worksheet) is left out. The XML reader is kaidoc's
+//! ([`kaidoc::xml`]): any `<!DOCTYPE` is refused, so no entity is expanded,
+//! and the subtree of an `mc:Fallback` is skipped in every part.
 //!
 //! - **Cells.** A [`Cell`] has its 1-based row and column, a [`Value`] and
 //!   the text of its formula. A value is a number, text (a shared or inline
-//!   string, or a formula's string result), a boolean, an error (`#N/A`,
-//!   `#DIV/0!` and the rest, as written), or a date: a number in a cell whose
-//!   format is a date or time (built in or custom) and that is a valid
-//!   serial. A formula's cached value is its value; its text is kept in
-//!   [`Cell::formula`] and never evaluated (a shared formula's followers have
-//!   no text). A cell with neither value nor formula is left out of
-//!   [`Sheet::cells`], though it counts against [`Limits::max_cells`].
+//!   string, or a formula's string result, with `_xHHHH_` escapes decoded:
+//!   `_x000D_` is a carriage return, `_x005F_` an underscore), a boolean
+//!   (`0` or `1`), an error (`#N/A`, `#DIV/0!` and the rest, as written), or
+//!   a date: a number in a cell whose format shows a date or time, or an ISO
+//!   8601 date a `t="d"` cell holds. A formula's cached value is its value;
+//!   its text is kept in [`Cell::formula`] and never evaluated (a shared
+//!   formula's followers have no text). A cell with neither value nor formula
+//!   is left out of [`Sheet::cells`], though it counts against
+//!   [`Limits::max_cells`]. Text is kept as written, white space and all
+//!   (`xml:space` is not looked at).
 //! - **Dates.** [`serial_to_datetime`] counts from 1900 (with Lotus's
 //!   1900-02-29, serial 60, and serial 0 as 1900-01-00) or, when the workbook
-//!   says `date1904`, from 1904-01-01; to the nearest second. A serial that
-//!   is negative or past 9999-12-31 stays a [`Value::Number`].
+//!   says `date1904`, from 1904-01-01; to the nearest second (a format's
+//!   milliseconds are lost). A [`Value::Date`] says what its format shows
+//!   ([`Shows`]); for a time alone the date part means nothing. A serial that
+//!   is negative or past 9999-12-31 stays a [`Value::Number`], and so does a
+//!   length of time (`[h]:mm`, `[m]`, `[s]`), which is not a point in time.
+//!   A format is read by its first section: a `y`, `d`, `e`, `g`, `b` or an
+//!   `m` that is a month is a date, an `h`, an `s`, AM/PM or an `m` after an
+//!   `h` or before an `s` a time; `General`, quoted and escaped text and the
+//!   `E+` of a scientific format are not. A letter of these left unquoted in
+//!   a number format reads as one. A cell format that is not in the table is
+//!   General and `applyNumberFormat` is not looked at, as in Excel.
 //! - **A1.** A cell's `r` is `A` to `XFD`, then 1 to 1048576, upper case, no
-//!   leading zeros ([`parse_ref`]); a cell with no `r` follows the one before.
-//!   Rows are strictly increasing and so are the cells in a row
-//!   ([`Error::RowOrder`], [`Error::CellOrder`]), so [`Sheet::cells`] is in
-//!   order and [`Sheet::get`] is a search. A cell's `r` must be in its row.
-//! - **Merged ranges** are listed in [`Sheet::merged`] as written; the cells
-//!   they cover are as the file has them.
+//!   leading zeros ([`parse_ref`]); a cell with no `r` follows the one before,
+//!   but one whose `r` (or a row's, or a cell's `s` or `t`) is too long to
+//!   read is refused, not taken as absent. Rows are strictly increasing and so
+//!   are the cells in a row ([`Error::RowOrder`], [`Error::CellOrder`]), so
+//!   [`Sheet::cells`] is in order and [`Sheet::get`] is a search. A cell's `r`
+//!   must be in its row.
+//! - **Merged ranges** are listed in [`Sheet::merged`] as written (a backwards
+//!   one is refused); the cells they cover are as the file has them.
 //! - **Ceilings.** [`Limits`]: a part's size, nesting, the sheets, the cells
 //!   (every `<c>`, empty ones too, over all sheets), the shared strings, the
-//!   merges, and the bytes of text (shared strings, and each copy a cell makes
-//!   of one, with inline strings and formulas). Past one is [`Error::TooBig`].
-//!   A shared string's index past the table is [`Error::SharedIndex`]; a
-//!   number, boolean, error or type that is not valid is [`Error::Cell`]. No
-//!   input panics.
+//!   custom number formats and the cell formats (looked up in a map, so a
+//!   million of the one costs a million searches of thousands, not a
+//!   product), the merges, and the bytes of text (shared strings, and each
+//!   copy a cell makes of one, with inline strings and formulas). Past one is
+//!   [`Error::TooBig`].
+//! - **A bad value refuses the workbook.** A shared string's index past the
+//!   table is [`Error::SharedIndex`]; a number (`inf`, `1e400`), boolean
+//!   (`TRUE`), error, date or type that is not valid, or a reference that is
+//!   not plain A1 (`$A$1`, `a1`), is [`Error::Cell`] or
+//!   [`Error::Reference`], naming the cell: a file Excel would not open is
+//!   not guessed at. No input panics.
 //!
-//! Not read: styles beyond which formats are dates, rich text's runs (a
+//! Not read: styles beyond which formats show dates, rich text's runs (a
 //! string's text is read whole), phonetic text, comments, tables, charts,
-//! defined names, hyperlinks, and cell types of a strict-OOXML `d` (read as
-//! text).
+//! defined names, hyperlinks.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -56,8 +82,9 @@ mod book;
 mod date;
 mod refs;
 mod sheet;
+mod text;
 
-pub use date::{DateTime, serial_to_datetime};
+pub use date::{DateTime, Shows, serial_to_datetime};
 pub use kaidoc::Parts;
 pub use refs::{MAX_COL, MAX_ROW, Range, address, col_name, parse_range, parse_ref};
 
@@ -77,6 +104,8 @@ pub struct Limits {
     pub max_cells: usize,
     /// Shared strings, and cell formats.
     pub max_strings: usize,
+    /// Custom number formats (Excel allows a few hundred).
+    pub max_formats: usize,
     /// Merged ranges over all sheets.
     pub max_merges: usize,
     /// Bytes of text held: shared strings, each copy a cell makes, inline
@@ -96,6 +125,7 @@ impl Default for Limits {
             max_sheets: 256,
             max_cells: 1_000_000,
             max_strings: 1_000_000,
+            max_formats: 5000,
             max_merges: 100_000,
             max_text: 32 << 20,
             max_attrs: 64,
@@ -205,8 +235,11 @@ pub enum Value {
     Bool(bool),
     /// An error as written: `#DIV/0!`, `#N/A`, `#NAME?`.
     Error(String),
-    /// A number in a date or time format.
-    Date(DateTime),
+    /// A number in a date or time format, or an ISO date a cell holds
+    /// (`t="d"`), and what its format shows: for a time alone
+    /// ([`Shows::Time`]) the date part is only the day the serial counts to
+    /// and means nothing. A length of time (`[h]:mm`) stays a [`Value::Number`].
+    Date(DateTime, Shows),
 }
 
 /// One cell with something in it. Rows and columns are 1-based.
