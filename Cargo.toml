@@ -366,6 +366,10 @@ opt-level = 2
 [profile.dev.package.kaiicc]
 opt-level = 2
 
+# The wallpaper tests fill 8K screens, a few hundred ns a pixel unoptimised.
+[profile.dev.package.kaithumb]
+opt-level = 2
+
 # The tests resample seconds of audio at 48 kHz, 64 taps an output sample.
 [profile.dev.package.kaimix]
 opt-level = 2
