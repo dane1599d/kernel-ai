@@ -122,16 +122,6 @@ fn a_port_whose_reset_never_finishes_is_reported_and_the_others_go_on() {
 }
 
 #[test]
-fn a_super_speed_hub_is_left_alone() {
-    let fake = Fake::new(vec![Some(Device::super_hub(vec![
-        Some(Device::keyboard()),
-    ]))]);
-    let (_controller, reports) = enumerate(&fake);
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, Err(Error::Unsupported));
-}
-
-#[test]
 fn hubs_nest_five_deep_and_no_further() {
     // Six hubs in a chain, each on port 1 of the last, a keyboard on the last.
     let mut chain = Device::hub(vec![Some(Device::keyboard())]);
@@ -225,15 +215,4 @@ fn a_broken_hub_holds_the_boot_for_a_bounded_time() {
     assert_eq!(attached(&reports[8]).hub_ports, Some(15));
     assert!(controller.ports_changed());
     assert!(fake.now() < 3_000_000_000, "{} ns", fake.now());
-}
-
-/// A SuperSpeed port gives a hub that says USB 2 no pass.
-#[test]
-fn a_hub_on_a_super_speed_port_is_left_alone_whatever_its_descriptor_says() {
-    let mut hub = Device::hub(vec![Some(Device::keyboard())]);
-    hub.speed = speed::SUPER;
-    let fake = Fake::new(vec![Some(hub)]);
-    let (_controller, reports) = enumerate(&fake);
-    assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, Err(Error::Unsupported));
 }

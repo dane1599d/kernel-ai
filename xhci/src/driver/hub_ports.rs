@@ -9,6 +9,11 @@
 //! endpoint is armed again: until its ports' changes are cleared, a hub would
 //! answer at once with the same bits.
 //!
+//! On a SuperSpeed hub the change bits are cleared with its own features
+//! ([`crate::ss_hub::SS_CHANGES`]), a port whose link is stuck gets one warm
+//! reset (BH_PORT_RESET, until C_BH_PORT_RESET) instead of the hot one, and
+//! the device behind it is set up at SuperSpeed.
+//!
 //! A report of the hub's own change (bit 0: its local power or over-current)
 //! is cleared with GET_STATUS and CLEAR_FEATURE on the hub; a report with
 //! nothing to service arms the endpoint again at once.
@@ -29,6 +34,8 @@ use crate::Error;
 use crate::context::Path;
 use crate::descriptor;
 use crate::hal::Hal;
+use crate::regs::speed;
+use crate::ss_hub;
 
 /// Where a hub port's service stands between two steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,16 +80,15 @@ impl<H: Hal> Controller<H> {
             self.errors += 1;
             return Some(0);
         };
-        // Each change bit is cleared with its feature, C_PORT_CONNECTION up.
-        for bit in 0..5 {
-            if status.change & (1 << bit) != 0 {
-                let feature = descriptor::C_PORT_CONNECTION + bit;
-                if self
+        // Each change bit is cleared with its feature.
+        let super_speed = self.super_hub(hub);
+        for &(bit, feature) in ss_hub::changes(super_speed) {
+            if status.change & (1 << bit) != 0
+                && self
                     .control(hub, descriptor::clear_port_feature(number, feature))
                     .is_err()
-                {
-                    self.errors += 1;
-                }
+            {
+                self.errors += 1;
             }
         }
         let pending = self.devices[hub].as_mut().is_some_and(|d| {
@@ -94,7 +100,8 @@ impl<H: Hal> Controller<H> {
         if connect_change || !(status.connected() && status.enabled()) {
             self.detach_behind(hub, number, report);
         }
-        if connect_change && status.connected() {
+        let stuck = super_speed && ss_hub::needs_warm_reset(&status);
+        if (connect_change && status.connected()) || stuck {
             let slot = self.devices[hub].as_ref().map_or(0, |d| d.slot);
             self.service = Service::Hub {
                 stage: HubStage::Debounce,
@@ -144,9 +151,17 @@ impl<H: Hal> Controller<H> {
             return Some(until - now);
         }
         let status = self.port_status(hub, port);
+        let super_speed = self.super_hub(hub);
         match (stage, status) {
-            (HubStage::Debounce, Ok(status)) if status.connected() => {
-                let reset = descriptor::set_port_feature(port, descriptor::PORT_RESET);
+            (HubStage::Debounce, Ok(status))
+                if status.connected() || (super_speed && ss_hub::needs_warm_reset(&status)) =>
+            {
+                // A stuck link takes a warm reset, once; else a hot one.
+                let feature = match super_speed && ss_hub::needs_warm_reset(&status) {
+                    true => ss_hub::BH_PORT_RESET,
+                    false => descriptor::PORT_RESET,
+                };
+                let reset = descriptor::set_port_feature(port, feature);
                 if self.control(hub, reset).is_err() {
                     self.errors += 1;
                     self.service = Service::Idle;
@@ -161,12 +176,24 @@ impl<H: Hal> Controller<H> {
                 };
                 Some(RESET_POLL_NS)
             }
-            (HubStage::Resetting, Ok(status)) if status.reset_done() => {
-                // Only the reset's change: a connect change since is the next
-                // report's, for a device that came and went meanwhile.
-                let clear = descriptor::clear_port_feature(port, descriptor::C_PORT_RESET);
-                if self.control(hub, clear).is_err() {
-                    self.errors += 1;
+            (HubStage::Resetting, Ok(status))
+                if status.reset_done() || (super_speed && ss_hub::warm_reset_done(&status)) =>
+            {
+                // Only the resets' changes (and a SuperSpeed link's, which
+                // a reset sets): a connect change since is the next report's,
+                // for a device that came and went meanwhile.
+                for (bit, feature) in [
+                    (4, descriptor::C_PORT_RESET),
+                    (5, ss_hub::C_BH_PORT_RESET),
+                    (6, ss_hub::C_PORT_LINK_STATE),
+                ] {
+                    let ours = bit == 4 || super_speed;
+                    if ours && status.change & (1 << bit) != 0 {
+                        let clear = descriptor::clear_port_feature(port, feature);
+                        if self.control(hub, clear).is_err() {
+                            self.errors += 1;
+                        }
+                    }
                 }
                 self.service = Service::Hub {
                     stage: HubStage::Recovering,
@@ -178,9 +205,17 @@ impl<H: Hal> Controller<H> {
                 Some(RESET_RECOVERY_NS)
             }
             (HubStage::Resetting, Ok(_)) if now <= until => Some(RESET_POLL_NS),
-            (HubStage::Recovering, Ok(status)) if status.connected() && status.enabled() => {
+            (HubStage::Recovering, Ok(status))
+                if status.connected()
+                    && status.enabled()
+                    && (!super_speed || ss_hub::ready(&status)) =>
+            {
                 self.service = Service::Idle;
-                self.set_up_behind(hub, port, status.speed(), report);
+                let child_speed = match super_speed {
+                    true => speed::SUPER,
+                    false => status.speed(),
+                };
+                self.set_up_behind(hub, port, child_speed, report);
                 Some(0)
             }
             // Gone before its debounce was over: nothing to set up.
@@ -201,6 +236,13 @@ impl<H: Hal> Controller<H> {
                 Some(0)
             }
         }
+    }
+
+    /// Whether the hub in device `hub` is a SuperSpeed one.
+    fn super_hub(&self, hub: usize) -> bool {
+        self.devices[hub]
+            .as_ref()
+            .is_some_and(|d| d.speed >= speed::SUPER)
     }
 
     /// The hub's own change: read with GET_STATUS on the hub, and each bit

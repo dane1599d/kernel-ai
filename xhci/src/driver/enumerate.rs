@@ -1,9 +1,10 @@
 //! Setting up the devices on the root ports: reset the port, enable a slot,
 //! address the device, read its descriptors, pick its HID interfaces, configure
 //! it and its interrupt endpoints, then queue the first report transfer on each.
-//! A hub (USB 2.0 chapter 11) is set up the same way, then each of its ports is
-//! powered and reset with hub class requests, and what is behind it is set up in
-//! turn, down to [`MAX_TIERS`] hubs deep.
+//! A hub (USB 2.0 chapter 11, or USB 3.2 chapter 10 for a SuperSpeed one) is
+//! set up the same way, then each of its ports is powered and reset with hub
+//! class requests, and what is behind it is set up in turn, down to
+//! [`MAX_TIERS`] hubs deep.
 
 use super::{
     Controller, Decode, Device, DeviceKind, Endpoint, RESET_TIMEOUT_NS, Recovery, StorageId,
@@ -29,7 +30,7 @@ pub const MAX_TIERS: u8 = 5;
 pub(super) const HUB_RESET_TIMEOUT_NS: u64 = 250_000_000;
 pub(super) const HUB_BUDGET_NS: u64 = 2_000_000_000;
 /// How often a hub port's status is read while it resets.
-const POLL_NS: u64 = 10_000_000;
+pub(super) const POLL_NS: u64 = 10_000_000;
 /// Report buffers are this long at most; HID reports are shorter.
 const REPORT_BYTES: u16 = 64;
 /// The longest descriptor read: HID devices' configurations and report
@@ -318,24 +319,31 @@ impl<H: Hal> Controller<H> {
         config: &Configuration,
         report: &mut dyn FnMut(PortReport),
     ) -> Result<Attached, Error> {
-        if device.usb >= 0x0300 || speed >= speed::SUPER || tier >= MAX_TIERS {
-            // A SuperSpeed hub has its own descriptor and depth, and its ports
-            // reset differently; a sixth hub has no nibble left in the route.
-            return Err(match tier >= MAX_TIERS {
-                true => Error::TooMany,
-                false => Error::Unsupported,
-            });
+        // A sixth hub has no nibble left in the route; a USB 3 descriptor
+        // on a slower port is neither kind of hub.
+        if tier >= MAX_TIERS {
+            return Err(Error::TooMany);
+        }
+        let super_speed = speed >= speed::SUPER;
+        if device.usb >= 0x0300 && !super_speed {
+            return Err(Error::Unsupported);
         }
         let slot = self.devices[index].as_ref().ok_or(Error::TooMany)?.slot;
         self.control(index, descriptor::set_configuration(config.value))?;
-        let bytes = self.read(
-            index,
-            descriptor::get_hub_descriptor(descriptor::HUB_DESCRIPTOR_MAX),
-        )?;
-        let hub = descriptor::HubDescriptor::parse(&bytes)?;
-        let info = Hub {
-            ports: hub.ports,
-            think_time: hub.think_time,
+        let (info, power_good_ms) = match super_speed {
+            true => self.ss_hub_descriptor(index)?,
+            false => {
+                let bytes = self.read(
+                    index,
+                    descriptor::get_hub_descriptor(descriptor::HUB_DESCRIPTOR_MAX),
+                )?;
+                let hub = descriptor::HubDescriptor::parse(&bytes)?;
+                let info = Hub {
+                    ports: hub.ports,
+                    think_time: hub.think_time,
+                };
+                (info, hub.power_good_ms)
+            }
         };
         // Its status-change endpoint, listened to for hot-plug behind it.
         let status = match config.hub {
@@ -385,10 +393,15 @@ impl<H: Hal> Controller<H> {
             vendor: device.vendor,
             product: device.product,
             kinds: [None; MAX_HID],
-            hub_ports: Some(hub.ports),
+            hub_ports: Some(info.ports),
             storage: None,
         };
-        let ports = hub.ports.min(descriptor::MAX_HUB_PORTS);
+        if super_speed {
+            // Before any port request: the hub picks its route string nibble
+            // by its depth.
+            self.control(index, crate::ss_hub::set_hub_depth(tier))?;
+        }
+        let ports = info.ports.min(descriptor::MAX_HUB_PORTS);
         if let Some(device) = self.devices[index].as_mut() {
             device.hub_ports = ports;
         }
@@ -398,11 +411,12 @@ impl<H: Hal> Controller<H> {
                 descriptor::set_port_feature(port, descriptor::PORT_POWER),
             )?;
         }
-        self.hal.delay(u64::from(hub.power_good_ms) * 1_000_000);
+        self.hal.delay(u64::from(power_good_ms) * 1_000_000);
         self.hal.delay(SETTLE_NS);
         for port in 1..=ports {
             let status = self.port_status(index, port)?;
-            if !status.connected() {
+            let stuck = super_speed && crate::ss_hub::needs_warm_reset(&status);
+            if !status.connected() && !stuck {
                 continue;
             }
             if self.hal.now_ns() > self.hub_deadline {
@@ -419,16 +433,27 @@ impl<H: Hal> Controller<H> {
             // change only, so the hub's first report after this setup does
             // not take its device for a new one. Cleared before the reset, so
             // a reconnect during the reset still shows.
-            if status.change & 1 != 0 {
+            if super_speed {
+                // Every change, each cleared a bounded number of times.
+                self.clear_ss_changes(index, port)?;
+            } else if status.change & 1 != 0 {
                 self.control(
                     index,
                     descriptor::clear_port_feature(port, descriptor::C_PORT_CONNECTION),
                 )?;
             }
-            let outcome = match self.reset_hub_port(index, port) {
+            let reset = match super_speed {
+                true => self.reset_ss_port(index, port),
+                false => self.reset_hub_port(index, port),
+            };
+            let outcome = match reset {
                 Ok(status) => {
-                    let child = child_path(&path, speed, slot, tier, port, status.speed());
-                    self.attach(child, status.speed(), tier + 1, report)
+                    let child_speed = match super_speed {
+                        true => speed::SUPER,
+                        false => status.speed(),
+                    };
+                    let child = child_path(&path, speed, slot, tier, port, child_speed);
+                    self.attach(child, child_speed, tier + 1, report)
                 }
                 Err(error) => Err(error),
             };
@@ -448,7 +473,7 @@ impl<H: Hal> Controller<H> {
 
     /// Resets hub port `port` and returns its status once the reset is done and
     /// the port enabled.
-    fn reset_hub_port(&mut self, index: usize, port: u8) -> Result<PortStatus, Error> {
+    pub(super) fn reset_hub_port(&mut self, index: usize, port: u8) -> Result<PortStatus, Error> {
         self.control(
             index,
             descriptor::set_port_feature(port, descriptor::PORT_RESET),
