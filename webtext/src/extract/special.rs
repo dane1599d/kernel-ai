@@ -3,18 +3,31 @@
 //! their options, exclusive accordions; and the
 //! links' hosts, settled at the end against the document's first `<base>`.
 
+use super::look::Look;
 use super::{Ns, Reader, counted};
 use crate::Link;
+use crate::color::Paint;
 use crate::links::{self, Scheme};
 use crate::tokenize::Tag;
 use alloc::string::String;
 
 /// Whether a `select` draws one line: no `multiple`, and no `size` over 1.
 pub(super) fn single_select(tag: &Tag) -> bool {
-    tag.attr("multiple").is_none()
-        && tag
-            .attr("size")
-            .is_none_or(|s| s.value.trim().parse::<u32>().is_ok_and(|n| n <= 1))
+    tag.attr("multiple").is_none() && tag.attr("size").is_none_or(|s| list_size(&s.value) <= 1)
+}
+
+/// A `size` as a browser reads it: leading digits after whitespace and a
+/// `+`; anything else, or too large, is 1.
+fn list_size(value: &str) -> u32 {
+    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let mut digits = value.bytes().take_while(u8::is_ascii_digit);
+    digits
+        .try_fold(0u32, |n, d| {
+            n.checked_mul(10)?.checked_add(u32::from(d - b'0'))
+        })
+        .filter(|_| value.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(1)
 }
 
 impl Reader<'_> {
@@ -34,6 +47,12 @@ impl Reader<'_> {
                 self.title_started |= !in_template;
             }
             "base" => self.base_tag(tag),
+            // A tag past the attribute cap may hold what decides it: a cut
+            // `link` or `meta` may be a sheet or a refresh.
+            "link" | "meta" if tag.attrs_cut => {
+                self.page.unverified = true;
+                return false;
+            }
             "svg" | "math" if tag.self_closing => {}
             "link" => {
                 let rel = tag.attr("rel").map_or("", |a| a.value.as_str());
@@ -53,7 +72,8 @@ impl Reader<'_> {
                 let mode = tag
                     .attr("shadowrootmode")
                     .map(|a| a.value.to_ascii_lowercase());
-                if matches!(mode.as_deref(), Some("open" | "closed")) {
+                // A cut template may be a shadow root: taken as one.
+                if tag.attrs_cut || matches!(mode.as_deref(), Some("open" | "closed")) {
                     self.shadow_host();
                 }
                 return false;
@@ -70,14 +90,28 @@ impl Reader<'_> {
     pub(super) fn root_tag(&mut self, tag: &Tag) {
         let own = self.own(tag);
         let before = self.root;
-        self.root = self.root.inside(tag, &own);
+        self.root = self.root.inside(tag, &own, None);
         self.page.unverified |= own.style.unverified;
-        let read_already = !self.page.blocks.is_empty() || !self.block.is_empty();
+        let links_before = self.link_colors.clone();
+        if &*tag.name == "body" {
+            for name in ["link", "vlink"] {
+                if let Some(Paint::Rgb(r, g, b)) =
+                    tag.attr(name).and_then(|a| crate::color::legacy(&a.value))
+                    && !self.link_colors.contains(&(r, g, b))
+                {
+                    self.link_colors.push((r, g, b));
+                }
+            }
+        }
+        // A look set after text was read, or while elements are open, is
+        // not the look that text or those elements were judged by.
         let changed = before.fg != self.root.fg
             || before.bg != self.root.bg
             || before.opacity != self.root.opacity
-            || before.font_px != self.root.font_px;
-        if read_already && changed {
+            || before.font_px != self.root.font_px
+            || before.scale != self.root.scale
+            || links_before != self.link_colors;
+        if changed && (self.seen_text || !self.stack.is_empty()) {
             self.page.unverified = true;
         }
         if own.hidden || self.root.unreadable() {
@@ -93,6 +127,10 @@ impl Reader<'_> {
         }
         if let Some(href) = tag.attr("href") {
             self.base = Some((href.value.clone(), href.cut));
+        } else if tag.attrs_cut {
+            // Its href may be past the cap: a base this cannot read, which
+            // refuses every relative link.
+            self.base = Some((String::new(), true));
         }
     }
 
@@ -156,7 +194,13 @@ impl Reader<'_> {
         if group.is_empty() {
             return false;
         }
-        self.charge(self.accordions.len() as u64);
+        self.charge(
+            self.accordions
+                .iter()
+                .map(|n| n.len() as u64 + 1)
+                .sum::<u64>()
+                + 1,
+        );
         if self.accordions.contains(&group) {
             return true;
         }
@@ -164,10 +208,10 @@ impl Reader<'_> {
         false
     }
 
-    /// Whether an `option` is one a `select` does not draw: one with a
-    /// `label` (the label is drawn instead of its text), or in a one-line
-    /// select any but its first, unless `selected`. Counts it, wherever in
-    /// the select it stands.
+    /// Whether an `option`'s text is one a `select` does not draw: one with
+    /// a `label` (the label is drawn instead), or any in a one-line select,
+    /// which draws only the option chosen when it closes (fail-closed:
+    /// none is kept). Counts it, wherever in the select it stands.
     pub(super) fn unseen_option(&mut self, tag: &Tag) -> bool {
         self.charge(self.stack.len() as u64);
         let labelled = tag.attr("label").is_some_and(|l| !l.value.is_empty());
@@ -179,7 +223,7 @@ impl Reader<'_> {
             return labelled;
         };
         *count += 1;
-        labelled || (*count > 1 && tag.attr("selected").is_none())
+        true
     }
 
     /// Whether text here is not drawn though nothing around it hides: inside
@@ -195,6 +239,37 @@ impl Reader<'_> {
             }
         }
         false
+    }
+
+    /// The look and hiding a new element named `name` opens under. One a
+    /// table fosters out (opened with a table part on top, and not one
+    /// of the table's own) is drawn in the table's parent, so its look is
+    /// taken from below the table; the table's own look is returned too,
+    /// and the element hides if it is unreadable under either.
+    pub(super) fn parent_of(&self, name: &str, html: bool) -> (Look, bool, Option<Look>) {
+        const PARTS: &[&str] = &["table", "tbody", "tfoot", "thead", "tr"];
+        const OWN: &[&str] = &[
+            "caption", "col", "colgroup", "form", "input", "script", "style", "table", "tbody",
+            "td", "template", "tfoot", "th", "thead", "tr",
+        ];
+        let top = self.stack.last();
+        let look = top.map_or(self.root, |o| o.look);
+        let hidden = self.hidden();
+        let fostered = html
+            && !OWN.contains(&name)
+            && top.is_some_and(|o| o.ns == Ns::Html && PARTS.contains(&&*o.name));
+        let table = self
+            .stack
+            .iter()
+            .rposition(|o| o.ns == Ns::Html && o.name == "table");
+        match table.filter(|_| fostered) {
+            Some(0) => (self.root, hidden, Some(look)),
+            Some(t) => {
+                let parent = &self.stack[t - 1];
+                (parent.look, hidden || parent.hidden, Some(look))
+            }
+            None => (look, hidden, None),
+        }
     }
 
     /// Settles each link's host against the first `<base>`: a relative link

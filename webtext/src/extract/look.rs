@@ -16,6 +16,9 @@ pub(super) struct Look {
     pub(super) bg: (u8, u8, u8),
     pub(super) opacity: f32,
     pub(super) font_px: f32,
+    /// Scale factors (`zoom`, `transform`, `scale`) compounded: text is
+    /// drawn at `font_px * scale`.
+    pub(super) scale: f32,
 }
 
 /// Black 16px text on white, as a browser draws a page with no styles.
@@ -24,12 +27,20 @@ pub(super) const PAGE_LOOK: Look = Look {
     bg: (255, 255, 255),
     opacity: 1.0,
     font_px: 16.0,
+    scale: 1.0,
 };
 
 /// A browser's own colours: link text, `mark`, and `button`.
 const LINK_FG: (u8, u8, u8) = (0, 0, 0xEE);
 const MARK_BG: (u8, u8, u8) = (255, 255, 0);
 const BUTTON_BG: (u8, u8, u8) = (0xEF, 0xEF, 0xEF);
+/// A field's own colours: black text on white (`textarea`, `select`).
+const FIELD: ((u8, u8, u8), (u8, u8, u8)) = ((0, 0, 0), (255, 255, 255));
+
+/// The elements a browser maps `bgcolor` on.
+const BGCOLOR: &[&str] = &[
+    "body", "marquee", "table", "tbody", "td", "tfoot", "th", "thead", "tr",
+];
 
 /// What a tag sets on its own.
 #[derive(Clone, Copy, Debug, Default)]
@@ -67,7 +78,11 @@ pub(super) fn own(tag: &Tag) -> Own {
         "body" => legacy("text"),
         _ => None,
     };
-    let bg = legacy("bgcolor");
+    let bg = if BGCOLOR.contains(&&*tag.name) {
+        legacy("bgcolor")
+    } else {
+        None
+    };
     let hidden = tag.attrs_cut
         || tag.attr("hidden").is_some()
         || tag.attr("popover").is_some()
@@ -87,11 +102,14 @@ pub(super) fn own(tag: &Tag) -> Own {
 impl Look {
     /// Text drawn so cannot be read.
     pub(super) fn unreadable(&self) -> bool {
-        self.opacity <= MIN_OPACITY || self.font_px < MIN_FONT_PX || color::near(self.fg, self.bg)
+        self.opacity <= MIN_OPACITY
+            || self.font_px * self.scale < MIN_FONT_PX
+            || color::near(self.fg, self.bg)
     }
 
-    /// The look inside element `tag`, which sets `own`.
-    pub(super) fn inside(mut self, tag: &Tag, own: &Own) -> Look {
+    /// The look inside element `tag`, which sets `own`; `link` is the
+    /// body's `link` colour, if it set one.
+    pub(super) fn inside(mut self, tag: &Tag, own: &Own, link: Option<(u8, u8, u8)>) -> Look {
         let style = &own.style;
         if let Some(opacity) = style.opacity {
             self.opacity *= opacity.clamp(0.0, 1.0);
@@ -101,18 +119,42 @@ impl Look {
             Some(Font::Scale(share)) => self.font_px *= share,
             None => {}
         }
-        // A browser's own colours, under what the page sets.
-        match &*tag.name {
-            "a" if tag.attr("href").is_some() => self.fg = LINK_FG,
-            "mark" => (self.fg, self.bg) = ((0, 0, 0), MARK_BG),
-            "button" => (self.fg, self.bg) = ((0, 0, 0), BUTTON_BG),
-            _ => {}
+        if let Some(scale) = style.scale {
+            self.scale *= if scale < 0.0 { -scale } else { scale };
+        }
+        let backdrop = self.bg;
+        // A browser's own colours, under what the page sets; `inherit` on
+        // the text colour keeps the parent's.
+        let own_fg = match &*tag.name {
+            "a" if tag.attr("href").is_some() => Some(link.unwrap_or(LINK_FG)),
+            "mark" => {
+                self.bg = MARK_BG;
+                Some((0, 0, 0))
+            }
+            "button" => {
+                self.bg = BUTTON_BG;
+                Some((0, 0, 0))
+            }
+            "textarea" | "select" => {
+                self.bg = FIELD.1;
+                Some(FIELD.0)
+            }
+            _ => None,
+        };
+        if let Some(fg) = own_fg.filter(|_| !style.color_inherit) {
+            self.fg = fg;
         }
         if let Some(Paint::Rgb(r, g, b)) = style.color.or(own.fg) {
             self.fg = (r, g, b);
         }
-        if let Some(Paint::Rgb(r, g, b)) = style.background.or(own.bg) {
+        if let Some(Paint::Rgb(r, g, b)) = own.bg {
             self.bg = (r, g, b);
+        }
+        match style.background {
+            Some(Paint::Rgb(r, g, b)) => self.bg = (r, g, b),
+            // No colour, or a clear one: the backdrop shows.
+            _ if style.background_reset => self.bg = backdrop,
+            _ => {}
         }
         self
     }

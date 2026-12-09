@@ -50,8 +50,8 @@ fn a_title_inside_svg_or_math_ends() {
 // HIGH 2: style parsing is linear and charged.
 #[test]
 fn a_style_full_of_open_parentheses_is_read_in_time() {
-    let style = format!("transform:{}", "(".repeat(65_525));
-    let html = format!("<p style='{style}'>x</p>").repeat(63);
+    // Styles under the 2048-byte cap, so each reaches the style reader.
+    let html = format!("<p style='transform:{}'>x</p>", "(".repeat(2030)).repeat(2000);
     let started = std::time::Instant::now();
     let read = read(&html, &LIMITS);
     assert!(matches!(read, Ok(_) | Err(Error::TooComplex)), "{read:?}");

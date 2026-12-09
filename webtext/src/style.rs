@@ -61,6 +61,15 @@ pub struct Style {
     pub font: Option<Font>,
     pub color: Option<Paint>,
     pub background: Option<Paint>,
+    /// `color` takes the parent's (`inherit`, `unset`, `currentcolor`),
+    /// over a browser's own colour for the element.
+    pub color_inherit: bool,
+    /// A `background` that sets no colour, or a clear one: the parent's
+    /// backdrop shows, over a `bgcolor` or a browser's own.
+    pub background_reset: bool,
+    /// Scale factors (`zoom`, `transform`, `scale`), multiplied: they
+    /// compound down the tree with the font size.
+    pub scale: Option<f32>,
     /// Something here is drawn in a way not checked.
     pub unverified: bool,
 }
@@ -73,6 +82,9 @@ impl Style {
         font: None,
         color: None,
         background: None,
+        color_inherit: false,
+        background_reset: false,
+        scale: None,
         unverified: false,
     };
 }
@@ -126,20 +138,24 @@ pub fn read(style: &str) -> Style {
             }
             "color" | "-webkit-text-fill-color" => {
                 let paint = color::parse(value);
+                let inherit = matches!(value, "inherit" | "unset" | "currentcolor");
                 if prop == "color" {
                     out.color = paint;
+                    out.color_inherit |= inherit;
                 }
-                // A colour not read (`var()`, `oklch()`, a system colour)
-                // may be the background's: say so.
-                let keyword = matches!(value, "inherit" | "unset" | "revert");
-                out.unverified |= paint.is_none() && !keyword;
+                // A colour not read (`var()`, `oklch()`, a system colour), a
+                // translucent one, or a fill drawn over the colour, may be
+                // the background's: say so.
+                out.unverified |= (paint.is_none() && !inherit && value != "revert")
+                    || color::translucent(value)
+                    || (prop == "-webkit-text-fill-color" && paint != Some(Paint::Clear));
                 paint == Some(Paint::Clear)
             }
             "background" | "background-color" => {
                 out.background = color::find(value);
-                out.unverified |= prop == "background-color"
-                    && out.background.is_none()
-                    && !matches!(value, "inherit" | "unset" | "revert" | "initial");
+                out.background_reset |= matches!(out.background, None | Some(Paint::Clear))
+                    && !matches!(value, "inherit" | "unset" | "revert");
+                out.unverified |= out.background.is_none() && background_unread(value);
                 // Its background is its text's own colour: nothing shows.
                 value.split_whitespace().any(|v| v == "currentcolor")
             }
@@ -159,18 +175,59 @@ pub fn read(style: &str) -> Style {
                 computed || (value.starts_with("rect(") && lengths(&value[5..]).all(|n| n <= 1.0))
             }
             "clip-path" => {
-                out.unverified |= value.starts_with("polygon(") || value.starts_with("path(");
-                computed || clip_path_hides(value)
+                let hides = computed || clip_path_hides(value);
+                // A clip that leaves some, but not all, unread.
+                out.unverified |= !hides && value != "none";
+                hides
             }
             "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" => value != "none",
-            "transform" => computed || transform_hides(value),
-            "scale" => computed || lengths(value).any(tiny_factor),
-            "zoom" => computed || share(value).is_some_and(|z| z < MIN_OPACITY),
-            "filter" => {
+            "transform" => {
+                let read = transform(value);
+                let hides = read.hides;
+                out.scale = Some(out.scale.unwrap_or(1.0) * read.scale);
+                out.unverified |= ["matrix3d(", "rotate3d(", "perspective("]
+                    .iter()
+                    .any(|f| value.contains(f));
+                computed || hides
+            }
+            "scale" => {
+                out.scale = Some(out.scale.unwrap_or(1.0) * smallest(lengths(value)));
+                computed || lengths(value).any(tiny_factor)
+            }
+            "zoom" => {
+                let zoom = share(value);
+                out.scale = Some(out.scale.unwrap_or(1.0) * zoom.unwrap_or(1.0));
+                computed || zoom.is_some_and(|z| z < MIN_OPACITY)
+            }
+            "rotate" => {
+                // About an axis other than Z, a turn may lay text edge on.
+                out.unverified |= value.split_whitespace().count() > 1;
                 computed
-                    || value.split("opacity(").skip(1).any(|a| {
-                        share(a.split(')').next().unwrap_or("")).is_some_and(|o| o <= MIN_OPACITY)
-                    })
+            }
+            "filter" => {
+                let mut rest = value;
+                let mut other = false;
+                while let Some(open) = rest.find('(') {
+                    let name = rest[..open].trim();
+                    let close = rest[open..].find(')').map_or(rest.len(), |c| open + c);
+                    let arg = &rest[open + 1..close.min(rest.len())];
+                    match name {
+                        "opacity" => {
+                            let o = share(arg).unwrap_or(1.0);
+                            out.opacity = Some(out.opacity.unwrap_or(1.0) * o);
+                        }
+                        _ => other = true,
+                    }
+                    rest = &rest[(close + 1).min(rest.len())..];
+                }
+                // Any filter but opacity (invert, brightness) may draw text
+                // in its background's colour.
+                out.unverified |= other || (value != "none" && !value.contains('('));
+                computed || out.opacity.is_some_and(|o| o <= MIN_OPACITY)
+            }
+            "mix-blend-mode" => {
+                out.unverified |= value != "normal";
+                false
             }
             "unicode-bidi" => {
                 out.unverified |= value.contains("override");
@@ -208,6 +265,95 @@ pub fn read(style: &str) -> Style {
         out.hides |= color::near((r, g, b), (br, bg, bb));
     }
     out
+}
+
+/// Whether a `background` shorthand holds a colour this does not read: a
+/// word or function other than the shorthand's known keywords, `url()` and
+/// gradients.
+fn background_unread(value: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "auto",
+        "border-box",
+        "bottom",
+        "center",
+        "contain",
+        "content-box",
+        "cover",
+        "fixed",
+        "initial",
+        "inherit",
+        "left",
+        "local",
+        "no-repeat",
+        "none",
+        "padding-box",
+        "repeat",
+        "repeat-x",
+        "repeat-y",
+        "revert",
+        "right",
+        "round",
+        "scroll",
+        "space",
+        "top",
+        "transparent",
+        "unset",
+    ];
+    let mut depth = 0usize;
+    let mut words = alloc::string::String::new();
+    for c in value.chars() {
+        match c {
+            '(' => {
+                // A function's name is no word of the shorthand's.
+                while words.ends_with(|w: char| w.is_ascii_alphanumeric() || w == '-') {
+                    words.pop();
+                }
+                depth += 1;
+            }
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => words.push(c),
+            _ => {}
+        }
+    }
+    let functions = value.split('(').rev().skip(1).map(|f| {
+        f.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .next()
+            .unwrap_or("")
+    });
+    let odd_function = functions
+        .clone()
+        .any(|f| !(f == "url" || f.ends_with("gradient") || f.is_empty()));
+    let odd_word = words
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
+        .filter(|w| !w.is_empty())
+        .any(|w| !KEYWORDS.contains(&w) && px(w, Some(1.0)).is_none() && !w.starts_with('#'));
+    odd_function || odd_word
+}
+
+/// The smallest of some factors, as a scale: 1 with none.
+fn smallest(factors: impl Iterator<Item = f32>) -> f32 {
+    factors
+        .map(abs)
+        .fold(None, |least: Option<f32>, f| {
+            Some(least.map_or(f, |l| l.min(f)))
+        })
+        .unwrap_or(1.0)
+}
+
+fn abs(n: f32) -> f32 {
+    if n < 0.0 { -n } else { n }
+}
+
+/// A square root, by Newton's method (no `std` here).
+fn sqrt(n: f32) -> f32 {
+    if n <= 0.0 {
+        return 0.0;
+    }
+    let mut x = if n > 1.0 { n } else { 1.0 };
+    for _ in 0..30 {
+        x = 0.5 * (x + n / x);
+    }
+    x
 }
 
 /// Whether a font size is too small to read on its own.
@@ -425,10 +571,25 @@ fn tiny_factor(n: f32) -> bool {
     (-0.1..0.1).contains(&n)
 }
 
-/// `scale` with a factor under a tenth, a `matrix` that nearly flattens, a
-/// quarter turn about X or Y, or a translation 1000px or more off. One pass
-/// over the value: each function's arguments are read once.
-fn transform_hides(value: &str) -> bool {
+/// What a `transform` does to its text.
+pub struct Transform {
+    /// It hides: a scale under a tenth, a matrix that nearly flattens, a
+    /// quarter turn about X or Y, or a translation 1000px or more off.
+    pub hides: bool,
+    /// The scale it draws at: each function's smallest factor, multiplied
+    /// (a matrix's shorter column).
+    pub scale: f32,
+    /// Bytes looked at: one pass, each function's arguments read once.
+    pub steps: usize,
+}
+
+/// What `value`, a `transform`, does, in one pass over it.
+pub fn transform(value: &str) -> Transform {
+    let mut out = Transform {
+        hides: false,
+        scale: 1.0,
+        steps: 0,
+    };
     let mut rest = value;
     while let Some(open) = rest.find('(') {
         let name = rest[..open]
@@ -438,28 +599,40 @@ fn transform_hides(value: &str) -> bool {
         let after = &rest[open + 1..];
         let close = after.find(')');
         let args = &after[..close.unwrap_or(after.len())];
+        out.steps += open + 1 + args.len() + 1;
         let numbers: alloc::vec::Vec<f32> = args
             .split(|c: char| c.is_whitespace() || c == ',')
             .filter_map(|a| number(a).map(|(n, _)| n))
             .collect();
-        let hides = match name {
-            "scale" | "scalex" | "scaley" | "scale3d" => numbers.iter().copied().any(tiny_factor),
-            "matrix" => {
-                numbers.len() >= 4
-                    && tiny_factor((numbers[0] * numbers[3] - numbers[1] * numbers[2]) * 10.0)
+        match name {
+            "scale" | "scalex" | "scaley" | "scale3d" => {
+                out.hides |= numbers.iter().copied().any(tiny_factor);
+                out.scale *= smallest(numbers.iter().copied());
             }
-            "rotatex" | "rotatey" => quarter_turn(args),
-            "translate" | "translatex" | "translatey" | "translate3d" => lengths(args).any(far),
-            _ => false,
-        };
-        if hides {
-            return true;
+            "matrix" if numbers.len() >= 4 => {
+                // The shorter column: how small the text is drawn.
+                let column = |a: f32, b: f32| sqrt(a * a + b * b);
+                let (x, y) = (
+                    column(numbers[0], numbers[1]),
+                    column(numbers[2], numbers[3]),
+                );
+                let short = x.min(y);
+                // Columns nearly parallel flatten the text into a line.
+                let det = abs(numbers[0] * numbers[3] - numbers[1] * numbers[2]);
+                out.hides |= tiny_factor(short) || det < 0.1 * x * y;
+                out.scale *= short;
+            }
+            "rotatex" | "rotatey" => out.hides |= quarter_turn(args),
+            "translate" | "translatex" | "translatey" | "translate3d" => {
+                out.hides |= lengths(args).any(far);
+            }
+            _ => {}
         }
         // On past this function's arguments, never back into them.
         let Some(close) = close else { break };
         rest = &after[close + 1..];
     }
-    false
+    out
 }
 
 #[cfg(test)]

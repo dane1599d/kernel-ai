@@ -129,3 +129,23 @@ fn sizes_opacity_and_colours_are_read_for_the_reader() {
     assert!(read("background-color: var(--bg)").unverified);
     assert_eq!(read("font: 700 12px Arial").font, Some(Font::Px(12.0)));
 }
+
+/// A transform is read in one pass: its steps stay within twice its bytes
+/// however many unclosed parentheses it holds (rc238 MEDIUM 8).
+#[test]
+fn a_transform_is_read_in_one_pass() {
+    for value in [
+        "(".repeat(2040),
+        "scale(".repeat(340),
+        "translate(1px) ".repeat(130),
+        "a(b(c(d(e(".repeat(200),
+    ] {
+        let read = transform(&value);
+        assert!(
+            read.steps <= 2 * value.len() + 2,
+            "{} steps for {}",
+            read.steps,
+            value.len()
+        );
+    }
+}

@@ -15,12 +15,14 @@
 //! - elements with the `hidden` attribute, `aria-hidden="true"`, `popover`,
 //!   a closed `dialog`, a closed `details` past its first `summary`, the
 //!   light DOM of a declarative shadow host, the options of a one-line
-//!   `select` but the first or `selected`, and `input type=hidden`;
+//!   `select` (which draws one, chosen as it closes), labelled options, and
+//!   `input type=hidden`;
 //! - elements whose inline `style` hides them ([`style`]): `display:none`,
 //!   `visibility:hidden`, a box of no size, a place off the screen, and the
 //!   like; and text whose opacity or font size, compounded down the tree,
 //!   is too small, or whose colour is near its background's (inline styles,
-//!   `<font color>`, `<body text bgcolor>`);
+//!   `<font color>`, `<body text link vlink>`, and `bgcolor` on the body,
+//!   tables and their parts, and `marquee`);
 //! - characters that draw nothing (`textsafe::draws_nothing`, the one shared
 //!   list) and control characters.
 //!
@@ -122,11 +124,22 @@ pub struct Page {
     pub dropped: Dropped,
     /// Reading stopped at [`Limits::max_output`]: the page goes on.
     pub cut: bool,
-    /// The page draws in ways this does not check: a style sheet (`<link
-    /// rel=stylesheet>`, or a `<style>` with a rule that hides), a clipped
-    /// box of set size, text drawn in another order (`bdo`, a bidi
-    /// override), or a refresh to another page within a second. Its text may
-    /// hold what a person does not see.
+    /// The page draws in ways this does not check, so its text may hold
+    /// what a person does not see. Set by:
+    ///
+    /// - a style sheet: `<link rel=stylesheet>`, or any non-empty `<style>`,
+    ///   in HTML or `svg` (`@import` and rules split across chunks too);
+    /// - a colour not read whole: an unparsed `color`, `background-color`
+    ///   or colour in `background`, a translucent one, or a
+    ///   `-webkit-text-fill-color`;
+    /// - a look set on `html` or `body` after text was read or while
+    ///   elements are open (colours, opacity, size, `link`/`vlink`);
+    /// - drawing not modelled: a clipped box of set size, a `clip-path` that
+    ///   does not hide all, any `filter` but `opacity()`, a blend mode, a
+    ///   3D transform or a rotation about another axis, text drawn in
+    ///   another order (`bdo`, a bidi override);
+    /// - a `link` or `meta` with attributes past the cap, and a refresh to
+    ///   another page within a second.
     pub unverified: bool,
 }
 

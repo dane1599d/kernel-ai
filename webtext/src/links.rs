@@ -142,14 +142,78 @@ fn host_of(href: &str, base: Scheme) -> Result<Option<String>, Refused> {
         }
         (host, &host_port[at..])
     };
+    // A port is at most 65535; an empty one is no port.
     if let Some(digits) = port.strip_prefix(':') {
-        if !digits.chars().all(|c| c.is_ascii_digit()) {
+        let fits = digits.bytes().try_fold(0u16, |n, d| {
+            d.is_ascii_digit()
+                .then_some(())
+                .and_then(|_| n.checked_mul(10)?.checked_add(u16::from(d - b'0')))
+        });
+        if fits.is_none() {
             return Err(Refused::Host);
         }
     } else if !port.is_empty() {
         return Err(Refused::Host);
     }
-    Ok(Some(host.to_ascii_lowercase()))
+    let host = host.to_ascii_lowercase();
+    if host.starts_with('[') {
+        return Ok(Some(host));
+    }
+    ipv4(&host).map(Some)
+}
+
+/// A host whose last label is a number is an IPv4 address, read by the
+/// WHATWG rules (decimal, `0x` hex and leading-zero octal parts, the last
+/// filling what is left), and refused if it is not one; any other host is
+/// as it is.
+fn ipv4(host: &str) -> Result<String, Refused> {
+    let mut labels: alloc::vec::Vec<&str> = host.split('.').collect();
+    if labels.len() > 1 && labels.last() == Some(&"") {
+        labels.pop();
+    }
+    let number = |label: &str| -> Option<u64> {
+        let (digits, radix) = match label.as_bytes() {
+            [b'0', b'x' | b'X', ..] => (&label[2..], 16),
+            [b'0', _, ..] => (&label[1..], 8),
+            _ => (label, 10),
+        };
+        if digits.is_empty() {
+            return (radix == 16).then_some(0);
+        }
+        digits.chars().try_fold(0u64, |n, c| {
+            let d = u64::from(c.to_digit(radix)?);
+            n.checked_mul(u64::from(radix))?
+                .checked_add(d)
+                .filter(|&v| v < 1 << 40)
+        })
+    };
+    let last = labels.last().copied().unwrap_or("");
+    let numeric = !last.is_empty()
+        && (last.bytes().all(|b| b.is_ascii_digit())
+            || (last.len() >= 2
+                && last[..2].eq_ignore_ascii_case("0x")
+                && last[2..].bytes().all(|b| b.is_ascii_hexdigit())));
+    if !numeric {
+        return Ok(String::from(host));
+    }
+    if labels.len() > 4 || labels.iter().any(|l| l.is_empty()) {
+        return Err(Refused::Host);
+    }
+    let parts: alloc::vec::Vec<u64> = labels
+        .iter()
+        .map(|l| number(l))
+        .collect::<Option<_>>()
+        .ok_or(Refused::Host)?;
+    let (last, rest) = parts.split_last().ok_or(Refused::Host)?;
+    if rest.iter().any(|&p| p > 255) || *last >= 1 << (8 * (5 - parts.len())) {
+        return Err(Refused::Host);
+    }
+    let mut address = *last;
+    for (i, &p) in rest.iter().enumerate() {
+        address += p << (8 * (3 - i));
+    }
+    let b = address.to_be_bytes();
+    Ok(alloc::format!("{}.{}.{}.{}", b[4], b[5], b[6], b[7]))
 }
 
 /// A URL scheme: a letter, then letters, digits, `+`, `-` and `.`.
@@ -200,6 +264,10 @@ mod tests {
             named("evil.example")
         );
         assert_eq!(host("https://[::1]:80/"), named("[::1]"));
+        assert_eq!(host("https://bank.example:/"), named("bank.example"));
+        assert_eq!(host("https://0x7f.1/"), named("127.0.0.1"));
+        assert_eq!(host("https://127.0.0.1./"), named("127.0.0.1"));
+        assert_eq!(host("https://2130706433/"), named("127.0.0.1"));
     }
 
     /// Under an `http:` base, `https:x` names a host and `http:x` is a path.
@@ -243,6 +311,10 @@ mod tests {
         assert_eq!(host("https://p\u{430}ypal.com/"), Err(Refused::Host));
         assert_eq!(host("https://%65vil.example/"), Err(Refused::Host));
         assert_eq!(host("https://evil.example:80x/"), Err(Refused::Host));
+        assert_eq!(host("https://bank.example:65536/"), Err(Refused::Host));
+        assert_eq!(host("https://bank.example:70000/login"), Err(Refused::Host));
+        assert_eq!(host("https://bank.example.1/"), Err(Refused::Host));
+        assert_eq!(host("https://256.0.0.1/"), Err(Refused::Host));
         assert_eq!(host("https://"), Err(Refused::Host));
         assert_eq!(host("https://[zz]/"), Err(Refused::Host));
         assert_eq!(

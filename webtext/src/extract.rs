@@ -11,8 +11,9 @@
 //! content rules ([`foreign`]): breakout tags, integration points, and no
 //! raw text inside. Where a browser would move nodes (the adoption agency)
 //! the reader keeps the element open instead: it may drop text a browser
-//! shows, but never shows text a browser hides. Text a browser fosters out
-//! of a table is hidden whenever the table's parent is, as it is inside it.
+//! shows, but never shows text a browser hides. An element a browser fosters
+//! out of a table is drawn in the table's parent: it takes that look, and
+//! hides if unreadable under either.
 //!
 //! Each element carries whether it is hidden, its own or from an element
 //! around it, and the opacity, font size and colours its text is drawn in
@@ -167,6 +168,10 @@ struct Reader<'l> {
     base: Option<(String, bool)>,
     /// The names of exclusive accordions with a `details` open.
     accordions: Vec<String>,
+    /// The body's `link` and `vlink` colours, if set.
+    link_colors: Vec<(u8, u8, u8)>,
+    /// Some text has been read, shown or not.
+    seen_text: bool,
     /// Tree work done, and the most allowed.
     work: Cell<u64>,
     budget: u64,
@@ -207,6 +212,8 @@ impl<'l> Reader<'l> {
             root: PAGE_LOOK,
             base: None,
             accordions: Vec::new(),
+            link_colors: Vec::new(),
+            seen_text: false,
             work: Cell::new(0),
             budget,
         }
@@ -382,8 +389,7 @@ impl<'l> Reader<'l> {
         let name = &*tag.name;
         let html = ns == Ns::Html;
         let len = self.stack.len();
-        let parent_look = self.stack.last().map_or(self.root, |o| o.look);
-        let mut parent_hidden = self.hidden();
+        let (parent_look, mut parent_hidden, table_look) = self.parent_of(name, html);
         // The first `summary` of a closed `details` shows, unless the
         // details hides by its own attributes or is inside hidden content.
         if html && name == "summary" && len > 0 && self.stack[len - 1].closed_details {
@@ -394,7 +400,13 @@ impl<'l> Reader<'l> {
                 parent_hidden = details.own || grandparent_hidden;
             }
         }
-        let look = parent_look.inside(tag, own);
+        let link = self.link_colors.first().copied();
+        let look = parent_look.inside(tag, own, link);
+        // A link is drawn in `vlink` once visited: unreadable in either hides.
+        let visited_unreadable = self
+            .link_colors
+            .get(1)
+            .is_some_and(|&v| parent_look.inside(tag, own, Some(v)).unreadable());
         let bdo_rtl = name == "bdo"
             && tag
                 .attr("dir")
@@ -406,7 +418,9 @@ impl<'l> Reader<'l> {
             || has(UNSEEN, name)
             || (html && name == "dialog" && tag.attr("open").is_none())
             || option_hidden
-            || look.unreadable();
+            || look.unreadable()
+            || table_look.is_some_and(|t| t.inside(tag, own, link).unreadable())
+            || (html && name == "a" && tag.attr("href").is_some() && visited_unreadable);
         let hidden = own_hidden || closed_details || parent_hidden;
         if (own_hidden || closed_details) && !parent_hidden {
             self.page.dropped.hidden += 1;
@@ -419,6 +433,8 @@ impl<'l> Reader<'l> {
             && let Some(href) = tag.attr("href")
         {
             self.end_link();
+            // Copied once a link opens, reopened ones too: charged by bytes.
+            self.charge(href.value.len() as u64);
             self.link = Some(Draft {
                 id,
                 href: href.value.clone(),
@@ -457,7 +473,13 @@ impl<'l> Reader<'l> {
             self.title_text(text);
             return Ok(());
         }
-        if !self.foreign_mode() {
+        self.seen_text |= !text.trim().is_empty();
+        // A browser reopens formatting elements for text in the body, never
+        // in foreign content or in raw text (a sheet, a script, a textarea).
+        const RAW: &[&str] = &[
+            "iframe", "noembed", "noframes", "noscript", "script", "style", "textarea", "xmp",
+        ];
+        if !self.foreign_mode() && !self.top_is(RAW) {
             self.reconstruct()?;
         }
         // A style sheet, in HTML or `svg`, may hide what follows: this does

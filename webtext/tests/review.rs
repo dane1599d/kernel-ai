@@ -256,14 +256,13 @@ fn unchecked_drawing_marks_the_page_unverified() {
     }
 }
 
-// LOW 5: a one-line select draws its first or selected option.
+// LOW 5: a one-line select draws one option, chosen when it closes, so no
+// option's text is kept (rc238 MEDIUM 10, fail-closed); a list draws all.
 #[test]
 fn a_select_draws_one_option() {
-    let page = hidden("<select><option>one<option>{}<optgroup><option>{}</select>");
-    assert_eq!(page.text(), "one");
+    let page = hidden("<select><option>{}<option>{}<optgroup><option>{}</select><p>x</p>");
+    assert_eq!(page.text(), "x");
     hidden("<select>{}<option>x</option></select>");
-    let page = shows("<select><option>a<option selected>b</select>", "b");
-    assert!(page.text().contains('a'));
     let page = shows("<select multiple><option>a<option>b</select>", "a");
     assert!(page.text().contains('b'));
 }
