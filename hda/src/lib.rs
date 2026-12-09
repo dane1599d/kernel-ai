@@ -21,6 +21,7 @@ pub mod controller;
 pub mod graph;
 pub mod jack;
 pub mod regs;
+pub mod service;
 pub mod stream;
 pub mod verb;
 
@@ -30,6 +31,7 @@ mod tests;
 pub use controller::{Controller, Opened, Playing, Regs, Tone};
 pub use graph::{Codec, FunctionGroup, Path};
 pub use jack::{Event, Jacks, Route};
+pub use service::{JACK_TRIES, JackService, Round};
 pub use stream::Format;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -442,6 +442,57 @@ mod tests {
         assert!(!plain.forbidden().contains(&RESET_FALLBACKS[0]));
     }
 
+    /// The body of the kernel function whose line starts `signature`, to its
+    /// closing brace at the start of a line.
+    fn body_of(source: &'static str, signature: &str) -> &'static str {
+        let start = source
+            .find(&format!("\n{signature}"))
+            .unwrap_or_else(|| panic!("no {signature:?} in the kernel"));
+        let body = &source[start + 1..];
+        &body[..body.find("\n}\n").expect("the function ends")]
+    }
+
+    /// Each orderly way down stops the HD Audio controllers before it turns
+    /// interrupts off, so no stream or RIRB DMA outlives the kernel, and the
+    /// fault path, which risks nothing more on its way out, does not. Only
+    /// `efi::reset` has a boot case (`hda-shutdown`); PR 2130's review
+    /// (rc283) found the other two unpinned.
+    #[test]
+    fn every_orderly_reset_stops_hd_audio_before_interrupts_go_off() {
+        let efi = include_str!("../../../kernel/src/efi.rs");
+        for name in ["reset", "reset_after_calls", "power_off_after_calls"] {
+            let body = body_of(efi, &format!("pub fn {name}() -> ! {{"));
+            let stopped = body.find("crate::hda::shutdown();");
+            let off = body.find("interrupts::disable();");
+            assert!(
+                matches!((stopped, off), (Some(s), Some(o)) if s < o),
+                "efi::{name} does not stop HD Audio before interrupts go off"
+            );
+        }
+        let fault = body_of(efi, "pub fn reset_after_fault() -> ! {");
+        assert!(fault.contains("interrupts::disable();"));
+        assert!(
+            !fault.contains("hda::shutdown"),
+            "efi::reset_after_fault stops HD Audio"
+        );
+    }
+
+    /// `hda::shutdown` turns each controller's unsolicited responses off
+    /// before it stops it: the controller is let go, and one that ignores RUN
+    /// would otherwise still write a plug's response after ResetSystem (PR
+    /// 2130's review, rc283).
+    #[test]
+    fn hd_audio_shutdown_turns_unsolicited_responses_off_before_each_stop() {
+        let hda = include_str!("../../../kernel/src/hda.rs");
+        let body = body_of(hda, "pub fn shutdown() {");
+        let off = body.find("r.controller.disable_unsolicited();");
+        let stop = body.find("r.controller.stop()");
+        assert!(
+            matches!((off, stop), (Some(o), Some(s)) if o < s),
+            "hda::shutdown stops a controller with unsolicited responses on"
+        );
+    }
+
     /// `fs-powercut` fails a boot whose churn stopped on an error before the
     /// cut, and its cut is armed only by the line the kernel logs once
     /// filecheck has committed actions after the cut before, so no cut lands

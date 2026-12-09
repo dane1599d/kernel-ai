@@ -57,6 +57,8 @@ const CODEC_WAKE_NS: u64 = 100_000_000;
 pub const VERB_BUDGET: u32 = 4096;
 
 const BRING_UP_OVER: &str = "over 4096 commands in one bring-up";
+const RESTART_OVER: &str = "over 4096 commands restarting the rings";
+const NOT_THE_VENDOR: &str = "after the rings restarted, the vendor read back is not the codec's";
 
 /// Unsolicited responses held for [`Controller::next_unsolicited`]; later
 /// ones are counted in [`Controller::unsolicited_dropped`] and lost.
@@ -114,6 +116,9 @@ pub struct Controller<H: Host, R: Regs> {
     corb_wp: u16,
     rirb_rp: u16,
     codec: u8,
+    /// The codec's vendor as [`Controller::open`] read it, which
+    /// [`Controller::restart_rings`] reads again.
+    vendor: u32,
     /// The stream descriptor programmed, from its reset on; the teardown
     /// stops and clears it.
     stream: Option<u8>,
@@ -121,9 +126,9 @@ pub struct Controller<H: Host, R: Regs> {
     interrupts: bool,
     /// The rings' bases are written and their DMA may run.
     rings_on: bool,
-    /// A command went unanswered and stopped the rings, which
-    /// [`Controller::restart_rings`] may start again; a teardown's stop is
-    /// for good.
+    /// A command went unanswered, or a restart read another vendor, and
+    /// stopped the rings, which [`Controller::restart_rings`] may start
+    /// again; a teardown's stop is for good.
     unanswered: bool,
     /// Commands sent since the bring-up or the round began, against
     /// [`VERB_BUDGET`].
@@ -149,6 +154,7 @@ impl<H: Host, R: Regs> Controller<H, R> {
             corb_wp: 0,
             rirb_rp: 0,
             codec: 0,
+            vendor: 0,
             stream: None,
             interrupts: false,
             rings_on: false,
@@ -202,6 +208,7 @@ impl<H: Host, R: Regs> Controller<H, R> {
         self.codec = codecs.trailing_zeros() as u8;
         self.start_rings()?;
         let vendor = self.verb(0, Verb::get_parameter(param::VENDOR_ID))?;
+        self.vendor = vendor;
         let group = graph::audio_function_group(self)?;
         let path = graph::output_path(self, &group)?;
         let format = Format::STEREO_48K_16;
@@ -376,13 +383,19 @@ impl<H: Host, R: Regs> Controller<H, R> {
     }
 
     /// Sets up and starts the CORB and RIRB in one page (sections 4.4.1.3 and
-    /// 4.4.2.2), after [`Controller::reset`] stopped them.
+    /// 4.4.2.2), after [`Controller::reset`] stopped them. The page is taken
+    /// once and kept however a start ends: the host never frees DMA memory,
+    /// so each restart that failed would otherwise lose one.
     fn start_rings(&mut self) -> Result<(), Error> {
-        let rings = match self.rings.take() {
-            Some(rings) => rings,
-            None => self.dma(1)?,
+        let base = match &self.rings {
+            Some(rings) => rings.device(),
+            None => {
+                let rings = self.dma(1)?;
+                let base = rings.device();
+                self.rings = Some(rings);
+                base
+            }
         };
-        let base = rings.device();
         let (corb_size, corb_entries) =
             ring_size(self.regs.read8(CORBSIZE)).ok_or(Error::Unsupported("no CORB size"))?;
         let (rirb_size, rirb_entries) =
@@ -420,7 +433,6 @@ impl<H: Host, R: Regs> Controller<H, R> {
         self.corb_wp = 0;
         self.rirb_rp = 0;
         self.held = 0;
-        self.rings = Some(rings);
         self.regs.write8(RIRBCTL, RING_RUN | RIRBCTL_RINTCTL);
         self.regs.write8(CORBCTL, RING_RUN);
         self.wait("the rings to run", RESET_NS, |r| {
@@ -527,26 +539,34 @@ impl<H: Host, R: Regs> Controller<H, R> {
     /// Starts the rings again once a command went unanswered and stopped
     /// them ([`Controller::command`]), for a caller that services the jacks
     /// on: a codec that missed a command (across a power transition, say)
-    /// may answer the next round's. An answer that came while they were
-    /// stopped was dropped by the controller, so none is taken for a later
-    /// command; the unsolicited responses held are let go too, as the
-    /// round's reads find each pin's state. It does nothing while the rings
-    /// run, and nothing after [`Controller::stop`] or a failed bring-up:
-    /// that stop is for good. If they do not start, they are stopped again.
+    /// may answer the next round's. The unsolicited responses held are let
+    /// go, as the round's reads find each pin's state. An answer that came
+    /// while the rings were stopped should have been dropped by the
+    /// controller; one that held it would hand it to the next command, and
+    /// every later answer a command late, with no tag to tell. So the codec
+    /// is asked its vendor (VENDOR_ID on node 0) first: an answer other than
+    /// the one [`Controller::open`] read stops the rings again, to be started
+    /// afresh next time, and is an error. It does nothing while the rings
+    /// run, and nothing after [`Controller::stop`] or a failed bring-up: that
+    /// stop is for good. If they do not start, they are stopped again.
     pub fn restart_rings(&mut self) -> Result<(), Error> {
         if !self.unanswered || self.rings_on {
             return Ok(());
         }
-        match self.start_rings() {
-            Ok(()) => {
-                self.unanswered = false;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = self.stop_rings();
-                Err(e)
-            }
+        if let Err(e) = self.start_rings() {
+            let _ = self.stop_rings();
+            return Err(e);
         }
+        self.unanswered = false;
+        self.renew_budget(RESTART_OVER);
+        // Unanswered, the command stops the rings and leaves them to restart.
+        let vendor = self.command(0, Verb::get_parameter(param::VENDOR_ID))?;
+        if vendor != self.vendor {
+            let _ = self.stop_rings();
+            self.unanswered = true;
+            return Err(Error::Codec(NOT_THE_VENDOR));
+        }
+        Ok(())
     }
 
     /// Reads what the RIRB holds with no command waiting: unsolicited

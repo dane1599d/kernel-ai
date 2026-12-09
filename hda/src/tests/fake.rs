@@ -241,6 +241,12 @@ pub struct State {
     pub chatter: Option<u32>,
     /// CORBRP's reset bit reads back set until cleared (else it clears at once).
     pub sticky_rp_reset: bool,
+    /// The controller keeps the answer a silent codec gives too late, and
+    /// writes it to the RIRB before the next answer, across a stop and start
+    /// of the rings, instead of dropping it.
+    pub holds_late: bool,
+    /// The late answer kept.
+    pub late: Option<u32>,
     /// What a running stream played: (format, tag, the BDL's buffers' bytes).
     pub played: Option<(u16, u8, Vec<u8>)>,
     pub corb_size: u8,
@@ -300,6 +306,8 @@ impl FakeRegs {
             unsolicited: false,
             chatter: None,
             sticky_rp_reset: true,
+            holds_late: false,
+            late: None,
             played: None,
             corb_size: 0x42,
             commands: 0,
@@ -439,7 +447,13 @@ impl State {
             );
             self.commands += 1;
             if self.codec.silent {
+                if self.holds_late {
+                    self.late = Some(self.codec.answer((cmd >> 20) as u8, cmd & 0xF_FFFF));
+                }
                 continue;
+            }
+            if let Some(late) = self.late.take() {
+                self.respond(late, false);
             }
             if self.unsolicited {
                 self.respond(0xDEAD_BEEF, true);
@@ -627,6 +641,11 @@ pub const PIN_OUT: u32 = 1 << 4;
 pub const PIN_IN: u32 = 1 << 5;
 pub const PIN_HP: u32 = 1 << 3;
 pub const PIN_EAPD: u32 = 1 << 16;
+/// Pin caps: presence detect, and a sense measurement needed first.
+pub const PRESENCE: u32 = 1 << 2;
+pub const TRIGGER: u32 = 1 << 1;
+/// Widget caps: unsolicited responses.
+pub const UNSOL: u32 = 1 << 7;
 /// Configuration defaults: a jack's line out, speaker, headphones, line in;
 /// and a pin wired to nothing.
 pub const LINE_OUT: u32 = 0x0101_0010;
@@ -661,6 +680,37 @@ pub fn qemu_duplex() -> FakeCodec {
     let input = c.widget(5, PIN | STEREO);
     input.params.insert(param::PIN_CAP, PIN_IN);
     input.config = LINE_IN;
+    c
+}
+
+pub const SPEAKER_PIN: u8 = 0x14;
+pub const HP_PIN: u8 = 0x15;
+
+/// A laptop's codec: DAC 2 feeding an internal speaker (0x14, EAPD, an
+/// output amplifier) and a headphone jack (0x15, presence detect,
+/// unsolicited responses, EAPD, an output amplifier), nothing plugged in.
+pub fn laptop() -> FakeCodec {
+    let mut c = FakeCodec::default();
+    c.node(0).params.extend([
+        (param::VENDOR_ID, 0x10EC_0269),
+        (param::NODE_COUNT, 0x0001_0001),
+    ]);
+    c.node(1).params.extend([
+        (param::FUNCTION_GROUP_TYPE, 0x01),
+        (param::NODE_COUNT, 0x0002_0016),
+        (param::OUT_AMP_CAP, 0x8005_4040),
+    ]);
+    c.widget(0x02, DAC | STEREO | OUT_AMP);
+    let speaker = c.widget(SPEAKER_PIN, PIN | STEREO | OUT_AMP | CONN_LIST);
+    speaker.params.insert(param::PIN_CAP, PIN_OUT | PIN_EAPD);
+    speaker.config = SPEAKER;
+    speaker.conns = vec![0x02];
+    let hp = c.widget(HP_PIN, PIN | STEREO | OUT_AMP | CONN_LIST | UNSOL);
+    hp.params
+        .insert(param::PIN_CAP, PIN_OUT | PIN_HP | PIN_EAPD | PRESENCE);
+    hp.config = HEADPHONES;
+    hp.conns = vec![0x02];
+    hp.sense = vec![false];
     c
 }
 
