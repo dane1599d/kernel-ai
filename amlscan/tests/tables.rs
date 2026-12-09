@@ -7,7 +7,7 @@ mod hostile;
 
 mod build;
 
-use amlscan::{How, Refused, S5, Sleep, sleep_answer, sleep_type};
+use amlscan::{Error, HEADER, How, Refused, S5, Sleep, find, sleep_answer, sleep_type};
 use build::*;
 use hostile::peak_alloc;
 
@@ -154,4 +154,36 @@ fn sleep_answer_gives_a_refusal_and_an_absence_their_how() {
         answer_of(&[&stops, &scanned]),
         (Some(sleep(5, 0)), How::Scan)
     );
+}
+
+#[test]
+fn a_table_cut_short_of_the_length_it_claims_is_not_walked_whole() {
+    // A DSDT whose header claims 100 bytes more than were given: find()
+    // refuses it, and it may define \_S5_ past the bytes given. So neither
+    // an SSDT's values after it nor an absence is the walk's.
+    let mut cut = dsdt(&name_package(b"\\_S5_", 2, &[0x0A, 0x05, 0x0A, 0x05]));
+    let claimed = cut.len() + 100;
+    cut[4..8].copy_from_slice(&(claimed as u32).to_le_bytes());
+    assert_eq!(
+        find(&cut, S5),
+        Err(Error::BadLength {
+            claimed: claimed as u64,
+            have: cut.len()
+        })
+    );
+    let later = ssdt(&name_package(b"_S5_", 2, &[0x0A, 0x07, 0x0A, 0x07]));
+    assert_eq!(
+        answer_of(&[&cut, &later]),
+        (Some(sleep(7, 7)), How::Conditional)
+    );
+    assert_eq!(answer_of(&[&cut]), (None, How::Scan));
+    assert_eq!(answer_of(&[&cut, &ssdt(&[])]), (None, How::Scan));
+    // A table that is not AML is still skipped: one shorter than its
+    // header, or another signature.
+    let short = &cut[..HEADER - 1];
+    assert_eq!(find(short, S5), Err(Error::NotAml));
+    for other in [short, &b"FACP"[..]] {
+        assert_eq!(answer_of(&[other, &later]), (Some(sleep(7, 7)), How::Walk));
+        assert_eq!(answer_of(&[other]), (None, How::Walk));
+    }
 }

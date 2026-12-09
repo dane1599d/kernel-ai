@@ -16,7 +16,8 @@
 //! the name is a definition: a Method, a field unit, a buffer field, a Mutex
 //! or a Device made first is what the name is, and a Name after it fails.
 //! An Alias is made only if what it names is there, so one of the name is
-//! under a condition.
+//! under a condition, and so is a buffer field with a name among its
+//! operands, which may be missing or a method call.
 //!
 //! A definition under a condition may not be the firmware's. An If whose
 //! predicate is an integer constant that holds, or fails, alike as 32 bits
@@ -96,7 +97,8 @@ pub enum Refused {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
     /// By the walk of the namespace level, and the firmware's as the table
-    /// loads: it is the only definition and no Alias, the walk stepped over
+    /// loads: it is the only definition, not an Alias nor a buffer field
+    /// with a name among its operands, the walk stepped over
     /// no branch it could not follow and no field list it could not read
     /// where a unit may be the root's, and it is in no Device or its kin, in
     /// no Scope but of the root or of \_SB_, \_PR_, \_GPE, \_TZ_ or \_SI_,
@@ -112,13 +114,16 @@ pub enum How {
     /// Buffer's end, say, which ACPICA may take as the table's failure), nor
     /// AML after the definition, in this table or a later one, that retypes
     /// the name (a Scope of the name past where the walk stopped or in a
-    /// later table).
+    /// later table). And the walk takes a name among the operands of a
+    /// CreateField or its kin for an object, not a method call: a call's
+    /// arguments would be the terms the walk reads after it.
     Walk,
     /// By the walk, but the firmware may give other values or none: the
     /// first definition is under a condition the walk did not evaluate (a
     /// While is never taken to hold), in a Device or its kin or a Scope the
-    /// table may skip, or an Alias, the name is defined more than once, or
-    /// the walk stepped over a branch or a field list it could not follow.
+    /// table may skip, or an Alias or a buffer field with a name among its
+    /// operands, the name is defined more than once, or the walk stepped
+    /// over a branch or a field list it could not follow.
     Conditional,
     /// By the fallback scan for NameOp and the name: the walk could not
     /// follow the table, so the values are not checked.
@@ -232,11 +237,21 @@ pub fn sleep_type(tables: &[&[u8]], name: [u8; 4]) -> Option<(Sleep, How)> {
 /// each walked whole. With any other How the firmware may have values: a
 /// refusal may not be the firmware's, as values may not, and a None is
 /// [`How::Scan`]'s when the walk could not follow a table and the scan
-/// found nothing in it.
+/// found nothing in it, or a table was cut short of the length its header
+/// claims. A table that is not AML is skipped.
 pub fn sleep_answer(tables: &[&[u8]], name: [u8; 4]) -> (Option<Result<Sleep, Refused>>, How) {
     // Each table before was walked whole and defines nothing of the name.
     let mut sure = true;
-    for found in tables.iter().filter_map(|table| find(table, name).ok()) {
+    for table in tables {
+        let found = match find(table, name) {
+            Ok(found) => found,
+            // Cut short: it may define the name past the bytes given.
+            Err(Error::BadLength { claimed, have }) if claimed > have as u64 => {
+                sure = false;
+                continue;
+            }
+            Err(_) => continue,
+        };
         let Some((_, values)) = found.first else {
             sure &= found.how == How::Walk;
             continue;
@@ -580,6 +595,11 @@ fn name_char(byte: u8) -> bool {
     lead_char(byte) || byte.is_ascii_digit()
 }
 
+/// Whether a NameString may start with `byte`.
+fn name_start(byte: u8) -> bool {
+    lead_char(byte) || matches!(byte, b'\\' | b'^' | 0x2E | 0x2F)
+}
+
 /// A NameString: anchored at the root, or `up` scopes above the one it is
 /// in; how many segments it has, and its last (None for the null name).
 #[derive(Clone, Copy)]
@@ -670,9 +690,7 @@ fn skip_data(aml: &[u8], at: usize, end: usize) -> Result<usize, Stop> {
         // Revision.
         0x5B if aml.get(at + 1) == Some(&0x30) => at + 2,
         // A reference to another object.
-        byte if lead_char(byte) || matches!(byte, b'\\' | b'^' | 0x2E | 0x2F) => {
-            name_string(aml, at).ok_or(Stop)?.1
-        }
+        byte if name_start(byte) => name_string(aml, at).ok_or(Stop)?.1,
         _ => return Err(Stop),
     };
     if next > end { Err(Stop) } else { Ok(next) }

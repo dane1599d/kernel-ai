@@ -1,7 +1,7 @@
 //! The walk's table of opcodes: how it steps over each term it knows at the
 //! namespace level, and where it stops.
 
-use crate::{MAX_DEPTH, Stop, Walk, name_string, pkg_length, skip_data, values};
+use crate::{MAX_DEPTH, Stop, Walk, name_start, name_string, pkg_length, skip_data, values};
 
 impl Walk<'_> {
     /// A term list from `at` to `end`, in a scope `scope` deep.
@@ -108,7 +108,10 @@ impl Walk<'_> {
     /// a Buffer, a Package or a name, which is taken for an object, not a
     /// method call with arguments), and the walk stops at any other. Then
     /// the NameString of the buffer field it makes: a definition if it may
-    /// be the name in the root. Returns where it ends.
+    /// be the name in the root. One with a name among its operands is under
+    /// a condition: the name may be missing as the table loads, or a method
+    /// whose arguments are the terms the walk read after it, and then the
+    /// firmware makes no field of the name. Returns where it ends.
     fn create(
         &mut self,
         at: usize,
@@ -118,9 +121,15 @@ impl Walk<'_> {
         scope: usize,
     ) -> Result<usize, Stop> {
         let mut next = from;
+        let mut named = false;
         for _ in 0..operands {
+            named |= self.aml.get(next).is_some_and(|&byte| name_start(byte));
             next = skip_data(self.aml, next, end)?;
         }
-        self.named(at, next, scope)
+        let under = self.under;
+        self.under |= named;
+        let made = self.named(at, next, scope);
+        self.under = under;
+        made
     }
 }

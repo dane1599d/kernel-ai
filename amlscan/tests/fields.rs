@@ -8,7 +8,7 @@ mod hostile;
 
 mod build;
 
-use amlscan::{HEADER, How, Refused, S5, Sleep, sleep_type};
+use amlscan::{HEADER, How, Refused, S5, Sleep, sleep_answer, sleep_type};
 use build::*;
 
 type Said = (How, u32, Option<Result<Sleep, Refused>>);
@@ -186,7 +186,8 @@ fn each_of_the_six_is_stepped_over_by_its_operands() {
 fn an_operand_the_walk_cannot_step_over_still_stops_it() {
     // CreateDWordField (_CRS, 0x10, FLD0) is the walk's, but with the index
     // Add (0x10, 4) or Local0, or the source Arg0 or DerefOf (BUF0), the
-    // walk stops at it, and the scan finds \_S5_ after it.
+    // walk stops at it, and the scan finds \_S5_ after it. So it does at
+    // ObjectType (0x8E), whose opcode sits among the kin's but is not one.
     let stepped = create(&[0x8A], &[b"_CRS", &[0x0A, 0x10]], b"FLD0");
     assert_eq!(values(&[stepped, s5()].concat()), walked());
     for (what, field) in [
@@ -207,6 +208,10 @@ fn an_operand_the_walk_cannot_step_over_still_stops_it() {
         ),
         // No NameString: the next term's NameOp.
         ("no name", create(&[0x8F], &[b"_CRS", &[0x00]], b"")),
+        (
+            "ObjectType",
+            create(&[0x8E], &[b"_CRS", &[0x0A, 0x10]], b"FLD0"),
+        ),
     ] {
         assert_eq!(values(&[field, s5()].concat()), scanned(), "{what}");
     }
@@ -218,12 +223,13 @@ fn an_operand_the_walk_cannot_step_over_still_stops_it() {
 
 #[test]
 fn a_buffer_field_of_the_name_is_a_definition() {
-    // CreateDWordField (BUF0, 0, _S5_) in the root makes \_S5_ a buffer
-    // field, and the Name after it fails: two definitions, the first
-    // giving no values. After the Name, it is the one that fails.
+    // CreateDWordField (BUF0, 0x10, _S5_) and its kin in the root, each
+    // within BUF0's 0x40 bytes, make \_S5_ a buffer field, and the Name
+    // after it fails: two definitions, the first giving no values. After
+    // the Name, it is the one that fails.
     for (what, field) in each(b"BUF0", b"_S5_") {
-        let aml = [buffer(b"BUF0", &[0; 8]), field.clone(), s5()].concat();
-        let at = HEADER + buffer(b"BUF0", &[0; 8]).len();
+        let aml = [buffer(b"BUF0", &[0; 0x40]), field.clone(), s5()].concat();
+        let at = HEADER + buffer(b"BUF0", &[0; 0x40]).len();
         assert_eq!(
             said(found(&dsdt(&aml), S5)),
             (
@@ -248,6 +254,106 @@ fn a_buffer_field_of_the_name_is_a_definition() {
         values(&[anchored, s5()].concat()),
         (How::Conditional, 2, Some(Err(Refused::NeedsInterpreter)))
     );
+}
+
+/// sleep_answer() of \_S5_ over `tables`, checked to allocate nothing on
+/// this thread.
+fn answer(tables: &[&[u8]]) -> (Option<Result<Sleep, Refused>>, How) {
+    let (said, peak) = hostile::peak_alloc(|| sleep_answer(tables, S5));
+    assert_eq!(peak, 0, "sleep_answer allocated");
+    said
+}
+
+#[test]
+fn a_buffer_field_of_the_name_with_a_name_operand_is_under_a_condition() {
+    // The name may be missing as the table loads, or a method whose
+    // arguments the walk read as the field's operands and name: either way
+    // the firmware makes no \_S5_ there, and its values may come after.
+    let refused = Some(Err(Refused::NeedsInterpreter));
+    let ssdt = table(b"SSDT", &name_package(b"\\_S5_", 2, &[0x0A, 7, 0x0A, 7]));
+    // Method (MTHC, 2) {Return (Zero)}.
+    let mut mthc = vec![0x14];
+    mthc.extend(pkg(b"MTHC\x02\xA4\x00"));
+    // CreateDWordField (MISS, 0, \_S5_) Store (One, FLGA) Name (PKG5, {4,
+    // 4}) Alias (PKG5, \_S5_): the firmware's \_S5_ is the Alias, (4, 4).
+    let missing = [
+        create(&[0x8A], &[b"MISS", &[0x00]], b"\\_S5_"),
+        op(&[0x70, 0x01], b"FLGA", &[]),
+        name_package(b"PKG5", 2, &[0x0A, 4, 0x0A, 4]),
+        op(&[0x06], b"PKG5", b"\\_S5_"),
+    ]
+    .concat();
+    assert_eq!(
+        said(found(&dsdt(&missing), S5)),
+        (
+            How::Conditional,
+            1,
+            Some((HEADER, Err(Refused::NeedsInterpreter)))
+        )
+    );
+    // Method (MTHC, 2) Name (PKG5, {7, 3}) CreateQWordField (MTHC (0x21,
+    // _S5_), Zero, BUF0) Alias (PKG5, _S5_): the walk reads _S5_ as the
+    // field's name; the firmware's \_S5_ is the Alias, (7, 3).
+    let pkg5 = name_package(b"PKG5", 2, &[0x0A, 7, 0x0A, 3]);
+    let call = [
+        mthc.clone(),
+        pkg5.clone(),
+        create(&[0x8F], &[b"MTHC", &[0x0A, 0x21]], b"_S5_"),
+        op(&[0x00], b"BUF0", &[]),
+        op(&[0x06], b"PKG5", b"_S5_"),
+    ]
+    .concat();
+    let at = HEADER + mthc.len() + pkg5.len();
+    assert_eq!(
+        said(found(&dsdt(&call), S5)),
+        (
+            How::Conditional,
+            1,
+            Some((at, Err(Refused::NeedsInterpreter)))
+        )
+    );
+    // Across tables, the SSDT's Name (\_S5_, {7, 7}) is the firmware's
+    // after a DSDT of CreateDWordField (BUF0, 0, \_S5_) with no BUF0, or of
+    // Method (MTHC, 2) CreateDWordField (MTHC (One, \_S5_), Zero, FLD0).
+    let no_buf0 = dsdt(&create(&[0x8A], &[b"BUF0", &[0x00]], b"\\_S5_"));
+    let calls = [
+        mthc,
+        create(&[0x8A], &[b"MTHC", &[0x01]], b"\\_S5_"),
+        op(&[0x00], b"FLD0", &[]),
+    ]
+    .concat();
+    for first in [no_buf0, dsdt(&calls)] {
+        assert_eq!(answer(&[&first, &ssdt]), (refused, How::Conditional));
+    }
+    // A name of each encoding, as any operand, puts it under a condition.
+    let some = [0x11, 0x05, 0x0A, 0x02, 0x00, 0x00];
+    let names: [&[u8]; 6] = [
+        b"MISS",
+        b"_MIS",
+        b"\\MISS",
+        b"^MISS",
+        b"\x2EMISSMIS2",
+        b"\x2F\x03_SB_PCI0MISS",
+    ];
+    for name in names {
+        for (what, field) in each(name, b"\\_S5_") {
+            let what = format!("{what} {name:x?}");
+            assert_eq!(values(&field), (How::Conditional, 1, refused), "{what}");
+        }
+        for field in [
+            create(&[0x8A], &[&some, name], b"\\_S5_"),
+            create(&[0x5B, 0x13], &[&some, name, &[0x01]], b"\\_S5_"),
+            create(&[0x5B, 0x13], &[&some, &[0x00], name], b"\\_S5_"),
+        ] {
+            let what = format!("{field:x?}");
+            assert_eq!(values(&field), (How::Conditional, 1, refused), "{what}");
+        }
+    }
+    // With no name among its operands, it is the walk's: CreateDWordField
+    // (Buffer () {0, 0}, 0, \_S5_) makes \_S5_ a buffer field.
+    let field = create(&[0x8A], &[&some, &[0x00]], b"\\_S5_");
+    assert_eq!(values(&field), (How::Walk, 1, refused));
+    assert_eq!(answer(&[&dsdt(&field), &ssdt]), (refused, How::Walk));
 }
 
 #[test]
