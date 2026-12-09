@@ -3984,6 +3984,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "webtext"
+version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
+]
+
+[[package]]
 name = "weburl"
 version = "0.1.0-dev"
 
