@@ -24,21 +24,32 @@
 //!
 //! What is held is judged only by its text: a waiting length is let go
 //! once the joined text passes the message cap (in mboxcl2 that is a
-//! message too large: a stale length with more than the cap of mail after
-//! it fails the file, since which pieces it would have been cannot be told
-//! in bounded memory without reading a body's envelope lines as messages).
+//! message too large: a length that reaches more than the cap into the mail
+//! after it fails the file, since which pieces it would have been cannot be
+//! told in bounded memory without reading a body's envelope lines as
+//! messages).
 //! The memory a read holds is bounded by these terms, with `cap` the
-//! message cap: the records, a [`Slot`] of [`size_of::<Slot>()`](Slot)
-//! bytes for each piece of at least 23 bytes, so about 2.43 times `cap`;
-//! the buffer, the held text, up to `cap` and the piece being added; a
-//! joined message, built once at its exact size, up to `cap`; the message
-//! being read, whose bytes grow by doubling, up to twice `cap`; the line
-//! being read, up to twice `max_line`; and the messages settled and not
-//! yet taken, which a caller taking them as they come keeps small. The
-//! review's worst shape (a lying length over tiny pieces, then a message
-//! of the cap) peaks at 6.4 times `cap`. The buffer and the records give
-//! their room back as they drain, and the buffer all of it, past 64 KiB,
-//! once nothing is held.
+//! message cap, `line` the line cap and `piece` the piece being added (its
+//! envelope line and its text, at most `line + cap`):
+//!
+//! - the records: a [`Slot`] of [`size_of::<Slot>()`](Slot) bytes for each
+//!   piece of at least 23 bytes, so about 2.43 times `cap`;
+//! - the buffer: the held text (up to `cap`), the undrained front (pieces
+//!   taken and not yet drained, up to as much again, since it drains once it
+//!   is half the buffer) and the piece being added: up to `2 * cap + piece`;
+//! - a joined message, built once at its exact size: up to `cap`;
+//! - the message being read, whose bytes grow by doubling: up to `2 * cap`;
+//! - the line being read: up to `2 * line`;
+//! - the messages settled and not yet taken (the reader's `Ready`): a caller
+//!   taking them as they come keeps them small, but one push can settle all
+//!   that is held at once, so within one push they are up to `2 * (cap +
+//!   chunk)`, the doubling of their buffer included.
+//!
+//! The sum is 9.43 times `cap` plus `piece`, `2 * line` and twice the chunk;
+//! the worst shapes found (a lying length over tiny pieces and then a message
+//! of the cap, with a 1 MiB envelope line) peak at 8.9 times
+//! `cap`. The buffer and the records give their room back as they drain, and
+//! the buffer all of it, past 64 KiB, once nothing is held.
 
 use super::Piece;
 use alloc::collections::VecDeque;
@@ -136,13 +147,15 @@ impl Hold {
     pub(super) fn push(&mut self, piece: Piece) {
         self.steps += 1;
         let envelope = self.at();
-        // The buffer doubles as it grows, but never past the cap and the
-        // piece being added: what it holds is judged against the cap.
+        // The buffer doubles as it grows, but never past twice the cap and
+        // the piece being added: its length includes the undrained front
+        // (pieces taken, not yet drained), up to as much as is held, so a
+        // clamp at cap + piece would be a growth of one piece per push.
         let need = piece.envelope.len() + piece.data.len();
         if self.buf.len() + need > self.buf.capacity() {
             let cap = self.buf.capacity();
             let want = (cap * 2)
-                .min(self.max_text + need)
+                .min(2 * self.max_text + need)
                 .max(self.buf.len() + need);
             self.buf.reserve_exact(want - self.buf.len());
         }

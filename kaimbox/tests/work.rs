@@ -157,8 +157,9 @@ fn peak_of(file: &str, format: Format, limits: &Limits) -> (usize, usize) {
 }
 
 /// Tiny pieces held under a length (rc239 MEDIUM 1): what is held stays
-/// within the bound split/hold.rs states (under 4.5 times the cap: the
-/// held text, a joined copy, and a record per piece), at a round cap and an
+/// within the bound split/hold.rs states (under 5.43 times the cap: the
+/// held text with its undrained front, a joined copy, and a record per piece;
+/// 5.43 times with the front), at a round cap and an
 /// unlucky one.
 #[test]
 fn tiny_held_pieces_stay_within_the_stated_bound() {
@@ -188,7 +189,7 @@ fn tiny_held_pieces_stay_within_the_stated_bound() {
                 "{shape} at {cap}: {messages} messages, {peak} bytes held at most ({:.2}x)",
                 peak as f64 / cap as f64
             );
-            assert!(peak * 2 < 9 * cap, "{shape} at {cap}: {peak}");
+            assert!(peak * 100 < 543 * cap, "{shape} at {cap}: {peak}");
         }
     }
 }
@@ -236,9 +237,10 @@ fn small_body_first(messages: &str) -> String {
 }
 
 /// The memory bound by its terms (split/hold.rs): records about 2.43 times
-/// the cap, the buffer up to the cap and a piece, a joined copy up to the
-/// cap, the message being read up to twice it, and the line twice
-/// `max_line`. The review's worst shape stays under their sum.
+/// the cap, the buffer up to twice the cap and a piece (the undrained front
+/// is in it), a joined copy up to the cap, the message being read up to
+/// twice it, the messages settled in one push up to twice the cap and the
+/// chunk, and the line twice `max_line`. The worst shapes stay under it.
 #[test]
 fn the_worst_shape_stays_within_the_bound_by_its_terms() {
     let cap = 2 << 20;
@@ -247,16 +249,33 @@ fn the_worst_shape_stays_within_the_bound_by_its_terms() {
         ..Limits::default()
     };
     let full = format!("{}\n", "x".repeat(998)).repeat(cap / 999);
-    let file = format!("{ENV}\nContent-Length: 999999999\n\nx\n\n")
-        + &"From  Jan 1 1:00 2011\n\n".repeat(91_179)
-        + &format!("{ENV}\n\n{full}\n{ENV}\n\nend\n");
-    let (messages, peak) = peak_of(&file, Format::Mboxcl, &limits);
-    let bound = (243 * cap) / 100 + cap + cap + 2 * cap + 2 * limits.max_line;
-    eprintln!(
-        "worst shape: {messages} messages, {peak} bytes held at most ({:.2}x)",
-        peak as f64 / cap as f64
+    let big = format!(
+        "From {} Fri Jul  8 12:08:34 2011",
+        "a".repeat(limits.max_line - 60)
     );
-    assert!(peak < bound, "{peak} over {bound}");
+    let lying = format!("{ENV}\nContent-Length: 999999999\n\nx\n\n")
+        + &"From  Jan 1 1:00 2011\n\n".repeat(91_179);
+    let files = [
+        lying.clone() + &format!("{ENV}\n\n{full}\n{ENV}\n\nend\n"),
+        // The review's other shape: a line-sized CRLF envelope on the big message.
+        (lying + &format!("{big}\r\n\r\n{full}\r\n{ENV}\r\n\r\nend\r\n")),
+    ];
+    let piece = cap + limits.max_line;
+    let chunk = 64 << 10;
+    let bound = (243 * cap) / 100
+        + (2 * cap + piece)
+        + cap
+        + 2 * cap
+        + 2 * (cap + chunk)
+        + 2 * limits.max_line;
+    for file in &files {
+        let (messages, peak) = peak_of(file, Format::Mboxcl, &limits);
+        eprintln!(
+            "worst shape: {messages} messages, {peak} bytes held at most ({:.2}x)",
+            peak as f64 / cap as f64
+        );
+        assert!(peak < bound, "{peak} over {bound}");
+    }
 }
 
 /// Growth is geometric: on a lying length over many tiny pieces, the bytes
@@ -264,26 +283,35 @@ fn the_worst_shape_stays_within_the_bound_by_its_terms() {
 /// large chunks (rc241 HIGH 2).
 #[test]
 fn growth_moves_little() {
-    let file = format!("{ENV}\nContent-Length: 999999999\n\nx\n\n")
-        + &"From  Jan 1 1:00 2011\n\n".repeat(400_000);
+    let lying = format!("{ENV}\nContent-Length: 999999999\n\nx\n\n");
     let limits = Limits {
         max_message: 2 << 20,
         ..Limits::default()
     };
-    for chunk in [file.len(), 1 << 20] {
-        let moved = MOVED.with(Cell::get);
-        let mut reader = Reader::new(Format::Mboxcl, limits.clone());
-        for piece in file.as_bytes().chunks(chunk) {
-            reader.push(piece).unwrap();
+    // Tiny pieces after a lying length; and (rc243 HIGH) many lying lengths
+    // each followed by a piece, which keeps an undrained front in the buffer
+    // so that its length passes the held text.
+    let files = [
+        lying.clone() + &"From  Jan 1 1:00 2011\n\n".repeat(400_000),
+        format!("{ENV}\nContent-Length: 99999999\n\nx\n\n").repeat(60_000),
+    ];
+    for file in &files {
+        for chunk in [file.len(), 1 << 20, 64 << 10] {
+            let moved = MOVED.with(Cell::get);
+            let mut reader = Reader::new(Format::Mboxcl, limits.clone());
+            for piece in file.as_bytes().chunks(chunk) {
+                reader.push(piece).unwrap();
+                while reader.take_message().is_some() {}
+            }
+            reader.finish().unwrap();
+            while reader.take_message().is_some() {}
+            let moved = MOVED.with(Cell::get) - moved;
+            eprintln!(
+                "chunks of {chunk}: {moved} bytes moved by reallocs for {}",
+                file.len()
+            );
+            assert!(moved < 8 * file.len(), "{moved} for {}", file.len());
         }
-        reader.finish().unwrap();
-        while reader.take_message().is_some() {}
-        let moved = MOVED.with(Cell::get) - moved;
-        eprintln!(
-            "chunks of {chunk}: {moved} bytes moved by reallocs for {}",
-            file.len()
-        );
-        assert!(moved < 8 * file.len(), "{moved}");
     }
 }
 
@@ -313,4 +341,21 @@ fn a_released_hold_gives_its_records_back() {
     }
     eprintln!("after a release: {most} bytes held at most");
     assert!(most < 1 << 20, "{most}");
+}
+
+/// `read` does not keep a second copy of what it settles (rc243 LOW 4): the
+/// memory held while it runs is the messages it returns, not twice them.
+#[test]
+fn read_holds_the_messages_once() {
+    let body = "y".repeat(2000);
+    let file = format!("{ENV}\nSubject: s\n\n{body}\n\n").repeat(5_000);
+    let mut out = Vec::new();
+    let (_, peak) = counted(|| {
+        out = kaimbox::read(file.as_bytes(), Format::Mboxo, Limits::default()).unwrap();
+    });
+    assert_eq!(out.len(), 5_000);
+    eprintln!("read: {peak} bytes held for a file of {}", file.len());
+    // The messages (about the file), a little for the pieces, and the
+    // growth of the vector of them: well under two copies.
+    assert!(peak * 10 < 14 * file.len(), "{peak}");
 }

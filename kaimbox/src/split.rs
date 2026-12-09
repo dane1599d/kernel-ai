@@ -174,6 +174,8 @@ impl Reader {
     pub fn new(format: Format, limits: Limits) -> Self {
         let limits = Limits {
             max_message: limits.max_message.min(u32::MAX as usize),
+            // An envelope is at most a line, and its length is kept as a u32.
+            max_line: limits.max_line.min(u32::MAX as usize - 5),
             ..limits
         };
         Reader {
@@ -323,7 +325,9 @@ impl Reader {
             || (piece.last_blank.is_some() && piece.data.len() > self.limits.max_message)
         {
             return Err(Error::MessageTooLarge {
-                message: self.count + self.hold.len() + 1,
+                // The first message not settled: held pieces may yet join
+                // into one, so they are not counted as messages.
+                message: self.count + 1,
             });
         }
         piece.data.extend_from_slice(line);
@@ -399,9 +403,15 @@ impl Reader {
 /// Reads all of `file` at once: its messages, or the first error.
 pub fn read(file: &[u8], format: Format, limits: Limits) -> Result<Vec<Message>, Error> {
     let mut reader = Reader::new(format, limits);
-    reader.push(file)?;
+    let mut messages = Vec::new();
+    // In pieces, taking as it goes: the settled messages are not kept twice.
+    for piece in file.chunks(1 << 16) {
+        reader.push(piece)?;
+        messages.extend(core::iter::from_fn(|| reader.take_message()));
+    }
     reader.finish()?;
-    Ok(core::iter::from_fn(|| reader.take_message()).collect())
+    messages.extend(core::iter::from_fn(|| reader.take_message()));
+    Ok(messages)
 }
 
 #[cfg(test)]

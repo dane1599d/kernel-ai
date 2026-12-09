@@ -91,7 +91,8 @@ fn zone(token: &[u8]) -> bool {
 /// offset, `UT`, `Z`, or a name of 3 to 5 letters. The trade-off, said:
 /// prose with a 3-5 letter word before the year, or any 1-5 letter word
 /// after it, still reads as an envelope (`From a Mon Jan 1 00:00:00 and
-/// 2024`); a body `From ` line only splits after a blank line anyway.
+/// 2024`); a body `From ` line splits only after a blank line anyway (in mboxrd,
+/// which quotes body `From ` lines, without one too).
 fn zone_before_year(token: &[u8]) -> bool {
     if token.eq_ignore_ascii_case(b"ut") || token.eq_ignore_ascii_case(b"z") {
         return true;

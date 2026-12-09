@@ -273,3 +273,43 @@ fn arbitrary_input_never_panics() {
         }
     }
 }
+
+/// The message number in `MessageTooLarge` is the first one not settled:
+/// pieces held under a length are not counted as messages (rc243 LOW 2).
+#[test]
+fn the_number_in_message_too_large_does_not_count_held_pieces() {
+    let limits = Limits {
+        max_message: 400,
+        ..Limits::default()
+    };
+    let big = "x".repeat(500);
+    // Nothing settled, three pieces held under a lying length, then one
+    // too large: the file's first message is the one in trouble.
+    let held = format!("{ENV_A}\nContent-Length: 99999\n\nx\n\n{ENV_B}\n\ny\n\n{ENV_B}\n\nz\n\n");
+    let file = format!("{held}{ENV_B}\n\n{big}\n");
+    assert_eq!(
+        read(file.as_bytes(), Format::Mboxcl, limits.clone()).unwrap_err(),
+        Error::MessageTooLarge { message: 1 }
+    );
+    // After one message settled, the next number.
+    let file = format!("{ENV_A}\n\nfirst\n\n{held}{ENV_B}\n\n{big}\n");
+    assert_eq!(
+        read(file.as_bytes(), Format::Mboxcl, limits).unwrap_err(),
+        Error::MessageTooLarge { message: 2 }
+    );
+}
+
+/// A line cap past what an envelope length can hold is read as the most it
+/// can (rc243 LOW 3): the reader works, whatever the limit says.
+#[test]
+fn a_huge_line_cap_is_clamped() {
+    let limits = Limits {
+        max_line: usize::MAX,
+        ..Limits::default()
+    };
+    let file = format!("{ENV_A}\n\nhi\n\n{ENV_B}\n\nho\n");
+    assert_eq!(
+        read(file.as_bytes(), Format::Mboxo, limits).unwrap().len(),
+        2
+    );
+}
