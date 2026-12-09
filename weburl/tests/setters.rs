@@ -1,7 +1,7 @@
 //! Cases for each URL API setter: what is ignored, what is partly applied,
 //! and the percent-encode set each component uses. Written in by hand: 55 are
-//! WPT setters_tests.json cases, 35 follow the URL Standard where WPT has none;
-//! all checked against the WPT file of 2026-12-08, none disagrees.
+//! WPT setters_tests.json cases, the rest follow the URL Standard where WPT has
+//! none. Every case here gives WPT's result.
 mod common;
 use common::url;
 use weburl::Url;
@@ -357,6 +357,28 @@ fn search_and_hash() {
         h,
         "javascript:alert(1)#castle",
     );
+}
+
+#[test]
+fn protocol_to_file_keeps_localhost_until_parsed_again() {
+    let mut u = url("http://localhost/x");
+    u.set_protocol("file").unwrap();
+    assert_eq!(u.href(), "file://localhost/x");
+    let again = url(&u.href());
+    assert_eq!(again.href(), "file:///x");
+    assert_eq!(url(&again.href()), again);
+}
+
+#[test]
+fn href_without_its_fragment() {
+    let u = url("https://u:p@example.net:8/a?q#frag");
+    assert_eq!(u.href_without_fragment(), "https://u:p@example.net:8/a?q");
+    assert_eq!(url("sc:opaque#f").href_without_fragment(), "sc:opaque");
+    assert_eq!(
+        url("non-spec:/.//p#").href_without_fragment(),
+        "non-spec:/.//p"
+    );
+    assert_eq!(url("http://x/#").href(), "http://x/#");
 }
 
 #[test]

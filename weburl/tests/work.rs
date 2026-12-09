@@ -89,3 +89,16 @@ fn input_at_the_cap_costs_in_proportion_to_its_length() {
         assert!(calls <= 64, "{calls} allocations for {head:?}…");
     }
 }
+
+#[test]
+fn a_file_path_that_stays_empty_costs_no_allocation_per_segment() {
+    let max = Limits::default().max_len;
+    let mut input = String::from("file:///");
+    while input.len() + 5 <= max {
+        input.push_str("a/../");
+    }
+    let (r, calls, bytes) = count(|| Url::parse(&input));
+    assert_eq!(r.map(|u| u.href()), Ok(String::from("file:///")));
+    assert!(calls <= 64, "{calls} allocations");
+    assert!(bytes <= 24 * input.len(), "{bytes} bytes");
+}

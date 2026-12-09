@@ -9,6 +9,14 @@ use crate::{Path, Url};
 impl fmt::Display for Url {
     /// The URL serializer, fragment included.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.serialize(f, true)
+    }
+}
+
+impl Url {
+    /// The URL serializer, with the fragment or without it (the spec's
+    /// "exclude fragment").
+    fn serialize(&self, f: &mut impl Write, fragment: bool) -> fmt::Result {
         f.write_str(&self.scheme)?;
         f.write_char(':')?;
         if let Some(host) = &self.host {
@@ -34,15 +42,13 @@ impl fmt::Display for Url {
             f.write_char('?')?;
             f.write_str(q)?;
         }
-        if let Some(h) = &self.fragment {
+        if let Some(h) = self.fragment.as_ref().filter(|_| fragment) {
             f.write_char('#')?;
             f.write_str(h)?;
         }
         Ok(())
     }
-}
 
-impl Url {
     fn path_str(&self) -> &str {
         match &self.path {
             Path::Opaque(s) | Path::List(s) => s,
@@ -52,6 +58,14 @@ impl Url {
     /// The URL serializer: the whole URL.
     pub fn href(&self) -> String {
         self.to_string()
+    }
+
+    /// The URL serializer with "exclude fragment" set: the URL without `#`
+    /// and its fragment, as Fetch sends it and a `Referer` is made from.
+    pub fn href_without_fragment(&self) -> String {
+        let mut out = String::new();
+        let _ = self.serialize(&mut out, false);
+        out
     }
 
     /// The scheme and `:`.

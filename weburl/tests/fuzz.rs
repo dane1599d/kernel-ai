@@ -106,6 +106,24 @@ fn stable(url: &Url, what: &str) {
     assert_eq!(again.href(), href, "{what}");
 }
 
+/// `url`, which a setter made, serializes to an href that parses, and that
+/// URL is [`stable`]. It may differ from `url`: the scheme setter does not
+/// run the file host state, so `http://localhost/` made `file:` reads back
+/// with an empty host.
+fn settled(url: &Url, what: &str) {
+    let href = url.href();
+    let again =
+        Url::parse(&href).unwrap_or_else(|e| panic!("{what}: {href:?} does not parse: {e:?}"));
+    if again != *url {
+        assert_eq!(
+            url.scheme(),
+            "file",
+            "{what}: {href:?} reads back differently"
+        );
+    }
+    stable(&again, what);
+}
+
 #[test]
 fn random_urls_never_panic_and_read_back_as_themselves() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
@@ -160,7 +178,7 @@ fn random_setters_never_panic_and_keep_the_url_valid() {
         for _ in 0..1 + rng.below(3) {
             let value = random_input(&mut rng);
             let _ = setters[rng.below(setters.len())](&mut url, &value);
-            stable(&url, &value);
+            settled(&url, &value);
         }
     }
 }

@@ -18,7 +18,10 @@
 //! followed to the letter there: credentials, `\` in special URLs, tab and
 //! newline removal, `..` and `%2e` normalisation, ports (0 is a port; above
 //! 65535 is not), and overflowing IPv4 numbers. Not here yet: UTS 46 mapping
-//! (a later row; a non-ASCII domain is [`Error::NeedsIdna`]), the
+//! (a later row; a non-ASCII domain is [`Error::NeedsIdna`], and an `xn--`
+//! label is decoded and refused for what shows without UTS 46's tables: no
+//! Punycode, nothing or only ASCII decoded, a control or a noncharacter; the
+//! rest of UTS 46's checks on it come with that row), the
 //! `application/x-www-form-urlencoded` query object, and origins.
 
 #![no_std]
@@ -93,7 +96,10 @@ pub enum Error {
 /// Caps on the work a parse does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// The longest input, in bytes, read at all (a setter's value too).
+    /// The longest input, in bytes, read at all. The setters hold their value
+    /// to the default's. The URL it gives can be longer: percent-encoding
+    /// makes a byte up to three, so an href is at most about three times this
+    /// (plus a base's parts, for a relative input).
     pub max_len: usize,
 }
 

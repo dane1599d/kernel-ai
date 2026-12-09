@@ -3,7 +3,14 @@
 //! steps end in a plain return leaves what it was given ignored, or partly
 //! applied (`host = "example.com:"` sets the host and keeps the port), and
 //! one that ends in failure may also have changed part of the URL first; the
-//! URL is a valid URL either way.
+//! URL is a valid URL either way. Each value is held to the default
+//! [`Limits::max_len`].
+//!
+//! A URL a setter made serializes to an href that parses, but not always back
+//! to the same URL: `protocol = "file"` on `http://localhost/` gives
+//! `file://localhost/`, which parses with an empty host (`file:///`), since
+//! the file host state empties `localhost` and the scheme setter does not run
+//! it. Browsers do the same. Parsing that href again gives the same URL.
 
 use alloc::format;
 use alloc::string::String;

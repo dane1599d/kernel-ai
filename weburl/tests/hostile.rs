@@ -187,16 +187,58 @@ fn input_past_the_cap_is_refused() {
 #[test]
 fn long_components_at_the_cap_parse() {
     let max = Limits::default().max_len;
-    let label = format!("http://xn--{}.com/", "a".repeat(max - 20));
-    assert!(url(&label).hostname().starts_with("xn--a"));
-    assert_eq!(
-        weburl::domain_to_unicode(&url(&label).hostname()),
-        url(&label).hostname()
-    );
+    let label = format!("http://{}.com/", "a".repeat(max - 20));
+    assert!(url(&label).hostname().starts_with("aaaa"));
+    // An `xn--` label is decoded to be checked, and one past Punycode's cap
+    // is refused, not decoded at length.
+    let ace = format!("http://xn--{}.com/", "a".repeat(max - 20));
+    assert_eq!(parse(&ace, ""), Err(Error::DomainToAscii));
     let path = format!("http://x/{}", "\u{e9}".repeat((max - 9) / 2));
     assert_eq!(url(&path).pathname().len(), 1 + 6 * ((max - 9) / 2));
     let at = format!("http://{}x/", "@".repeat(max - 9));
     assert!(url(&at).username().starts_with("%40%40"));
+}
+
+#[test]
+fn xn_labels_are_decoded_and_checked() {
+    for bad in [
+        "xn--",
+        "xn---",
+        "xn--a",
+        "xn--abc-",
+        "xn--ls8h-",
+        "XN--A.com",
+        "a.xn--.b",
+    ] {
+        assert_eq!(
+            parse(&format!("http://{bad}/"), ""),
+            Err(Error::DomainToAscii),
+            "{bad}"
+        );
+    }
+    // Noncharacters and controls, encoded here.
+    for c in ['\u{FDD0}', '\u{FFFF}', '\u{10FFFE}', '\u{85}', '\u{9F}'] {
+        let code = weburl::punycode::encode(&['\u{e9}', c]).unwrap();
+        assert_eq!(
+            parse(&format!("http://xn--{code}/"), ""),
+            Err(Error::DomainToAscii),
+            "{c:?}"
+        );
+    }
+    for good in ["xn--nxasmq6b.com", "www.xn--bcher-kva.de", "xn--ls8h.la"] {
+        assert!(parse(&format!("http://{good}/"), "").is_ok(), "{good}");
+    }
+    let mut u = url("http://example.net/");
+    assert_eq!(u.set_host("xn--"), Err(Error::DomainToAscii));
+    assert_eq!(u.href(), "http://example.net/");
+}
+
+/// A known gap until the IDNA row: WPT refuses this host because its label
+/// decodes to compatibility characters (U+3253 and others) that UTS 46 maps,
+/// which only its tables show. When that row lands, this test flips.
+#[test]
+fn an_xn_label_of_mapped_characters_is_taken_until_uts_46_lands() {
+    assert!(parse("http://a.b.c.xn--pokxncvks", "").is_ok());
 }
 
 #[test]

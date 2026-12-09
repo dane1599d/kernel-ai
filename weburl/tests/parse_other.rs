@@ -1,8 +1,7 @@
 //! Parser cases for relative references, `file:` URLs and non-special URLs
 //! (opaque hosts and opaque paths). Written in by hand: part are WPT
 //! urltestdata.json cases, the rest (RFC 3986's examples among them) follow
-//! the URL Standard where WPT has no case; all checked against the WPT file of
-//! 2026-12-08, none disagrees.
+//! the URL Standard where WPT has no case. Every case here gives WPT's result.
 mod common;
 use common::check;
 

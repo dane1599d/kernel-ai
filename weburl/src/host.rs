@@ -140,16 +140,43 @@ fn domain_to_ascii(domain: &str) -> Result<String, Error> {
     if result.is_empty() {
         return Err(Error::DomainToAscii);
     }
+    if result
+        .split('.')
+        .any(|label| label.strip_prefix("xn--").is_some_and(bad_ace_label))
+    {
+        return Err(Error::DomainToAscii);
+    }
     if result.chars().any(forbidden_domain) {
         return Err(Error::DomainInvalidCodePoint);
     }
     Ok(result)
 }
 
+/// Whether an `xn--` label's Punycode (`code`, after the prefix) is one UTS 46
+/// ToASCII refuses for a reason seen without its tables: it does not decode
+/// (or is past [`punycode::MAX_LABEL`]), decodes to nothing or to ASCII alone,
+/// or holds a control or a noncharacter (a surrogate cannot decode at all).
+/// The rest of UTS 46's checks on a decoded label (its code points' status,
+/// NFC, bidi and joiners) come with the IDNA row.
+fn bad_ace_label(code: &str) -> bool {
+    let noncharacter =
+        |c: char| matches!(u32::from(c), 0xFDD0..=0xFDEF) || u32::from(c) & 0xFFFE == 0xFFFE;
+    match punycode::decode(code) {
+        None => true,
+        Some(chars) => {
+            chars.is_empty()
+                || chars.iter().all(char::is_ascii)
+                || chars.iter().any(|&c| c.is_control() || noncharacter(c))
+        }
+    }
+}
+
 /// `domain` for display: each `xn--` label decoded from Punycode. Without the
 /// UTS 46 tables the decoded labels are not checked for validity, so this is
-/// for showing a host, never for comparing one; a label that does not decode
-/// leaves the whole domain as it is (the spec's ToUnicode does the same).
+/// for showing a host, never for comparing one. If any `xn--` label does not
+/// decode to non-ASCII text, the whole domain is given back as it is: this
+/// crate's choice, stricter than UTS 46's ToUnicode, which converts the other
+/// labels and records an error.
 pub fn domain_to_unicode(domain: &str) -> String {
     let mut out = String::new();
     for (i, label) in domain.split('.').enumerate() {

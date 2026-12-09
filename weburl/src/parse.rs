@@ -38,6 +38,12 @@ fn drive_letter(s: &[char]) -> bool {
     s.len() == 2 && s[0].is_ascii_alphabetic() && matches!(s[1], ':' | '|')
 }
 
+/// [`drive_letter`] of a buffer, without collecting it.
+fn drive_letter_str(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && matches!(b[1], b':' | b'|')
+}
+
 /// A normalized Windows drive letter: an ASCII letter and `:`.
 fn normalized_drive_letter(s: &str) -> bool {
     let b = s.as_bytes();
@@ -450,8 +456,7 @@ pub(crate) fn run(
             State::FileHost => {
                 if matches!(c, None | Some('/' | '\\' | '?' | '#')) {
                     p -= 1;
-                    let letters: Vec<char> = buffer.chars().take(3).collect();
-                    if over.is_none() && drive_letter(&letters) {
+                    if over.is_none() && drive_letter_str(&buffer) {
                         state = State::Path;
                     } else if buffer.is_empty() {
                         url.host = Some(Host::Empty);
@@ -507,11 +512,9 @@ pub(crate) fn run(
                     } else if single_dot(&buffer) && !slash {
                         url.push_segment("");
                     } else if !single_dot(&buffer) {
-                        if url.scheme == "file" && url.path_is_empty() {
-                            let letters: Vec<char> = buffer.chars().take(3).collect();
-                            if drive_letter(&letters) {
-                                buffer.replace_range(1..2, ":");
-                            }
+                        if url.scheme == "file" && url.path_is_empty() && drive_letter_str(&buffer)
+                        {
+                            buffer.replace_range(1..2, ":");
                         }
                         url.push_segment(&buffer);
                     }

@@ -2,10 +2,11 @@
 //! credentials, backslashes, ports, IPv4, IPv6, domains, dot segments, and
 //! each component's percent-encode set. Written in by hand: part are WPT
 //! urltestdata.json cases, the rest follow the URL Standard in the same shape
-//! where WPT has no case (each was checked against the WPT file of 2026-12-08;
-//! none disagrees). Left out of the WPT file's cases: hosts that need UTS 46
-//! mapping (non-ASCII, or ASCII mapped such as a soft hyphen), which this
-//! crate refuses as `NeedsIdna` until that row lands, and non-UTF-8 encodings.
+//! where WPT has no case. Every case here gives WPT's result. Left out of
+//! WPT's cases: hosts that need UTS 46's tables (non-ASCII, which this crate
+//! refuses as `NeedsIdna` until the IDNA row; ASCII that UTS 46 maps, such as
+//! a soft hyphen; and an `xn--` label whose decoded text only the tables
+//! refuse, pinned in hostile.rs as a known gap), and non-UTF-8 encodings.
 mod common;
 use common::check;
 
@@ -220,6 +221,15 @@ fn domains() {
             "",
             Some("http://xn--nxasmq6b.com/"),
         ),
+        ("https://xn--/", "", None),
+        ("http://xn--a/", "", None),
+        (
+            "http://xn--zca.xn--zca",
+            "",
+            Some("http://xn--zca.xn--zca/"),
+        ),
+        ("http://a.xn--/", "", None),
+        ("http://xn---/", "", None),
         ("http://a.b-c_d.e/", "", Some("http://a.b-c_d.e/")),
         ("http://localhost", "", Some("http://localhost/")),
         ("http://a b/", "", None),

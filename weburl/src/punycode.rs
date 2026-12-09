@@ -65,9 +65,12 @@ pub fn decode(input: &str) -> Option<Vec<char>> {
         return None;
     }
     let bytes = input.as_bytes();
+    // RFC 3492 6.2: the basic code points are those before the last
+    // delimiter, and the delimiter is consumed only if there are some; one
+    // at the start is not a delimiter, and is not a digit either.
     let (basic, rest) = match bytes.iter().rposition(|&b| b == b'-') {
-        Some(at) => (&bytes[..at], &bytes[at + 1..]),
-        None => (&bytes[..0], bytes),
+        Some(at) if at > 0 => (&bytes[..at], &bytes[at + 1..]),
+        _ => (&bytes[..0], bytes),
     };
     let mut out: Vec<char> = basic.iter().map(|&b| char::from(b)).collect();
     let (mut n, mut i, mut bias) = (INITIAL_N, 0u32, INITIAL_BIAS);
@@ -198,5 +201,8 @@ mod tests {
         assert_eq!(decode("99999999999999"), None);
         assert_eq!(decode("ab-!"), None);
         assert!(decode(&"a".repeat(MAX_LABEL + 1)).is_none());
+        // A delimiter at the start is not one (RFC 3492 6.2).
+        assert_eq!(decode("-kva"), None);
+        assert_eq!(decode("-"), None);
     }
 }
