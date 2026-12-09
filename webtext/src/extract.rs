@@ -117,6 +117,9 @@ struct Open {
     look: Look,
     /// A one-line `select`: the options it has had.
     single_select: Option<u32>,
+    /// Its style sets a `display` or `float` that lays it out otherwise
+    /// (for a table: its caption drawn inside its box).
+    relayout: bool,
 }
 
 /// An entry on the list of active formatting elements.
@@ -438,8 +441,17 @@ impl<'l> Reader<'l> {
         if html && name == "table" && self.quirks == Quirks::Yes {
             parent_look = self.quirks_table(parent_look);
         }
+        // A caption is drawn in the table's wrapper, over what is below the
+        // table; one laid out otherwise (its `display` or `float`, or the
+        // table's) is drawn in the table's box: flagged where that box's
+        // background is not what is below.
         if html && name == "caption" && self.top_is(&["table"]) {
-            parent_look = self.caption_look(parent_look);
+            let caption = self.caption_look(parent_look);
+            let relayout = own.style.relayout || self.stack.last().is_some_and(|t| t.relayout);
+            match relayout {
+                true => self.page.unverified |= caption.bg != parent_look.bg,
+                false => parent_look = caption,
+            }
         }
         // The first `summary` of a closed `details` shows, unless the
         // details hides by its own attributes or is inside hidden content.
@@ -512,6 +524,7 @@ impl<'l> Reader<'l> {
             draft_at: self.link.as_ref().map_or(0, |d| d.text.len()),
             look,
             single_select: single.then_some(0),
+            relayout: own.style.relayout,
         });
         Ok(id)
     }

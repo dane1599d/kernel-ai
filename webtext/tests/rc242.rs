@@ -499,3 +499,27 @@ fn template_end_clears_the_formatting_list_once() {
     ));
     assert!(page.unverified, "the b was misnested");
 }
+
+// rc269 HIGH: a caption laid out otherwise is drawn in the table's box,
+// over its background: the table's look, flagged where that differs.
+#[test]
+fn a_caption_laid_out_otherwise_is_drawn_in_the_table() {
+    for (table, caption) in [
+        ("", "display:block"),
+        ("", "display:inline"),
+        ("", "display:table-cell"),
+        ("", "float:left"),
+        ("display:block", ""),
+        ("display:flex", ""),
+        ("display:grid", ""),
+    ] {
+        let page = hidden(&format!(
+            "{STANDARD}<table style='background:#000;color:#fff;{table}'><caption style='{caption};color:#000'>{{}}</caption><tr><td>x</table>"
+        ));
+        assert!(page.unverified, "{table} {caption}");
+    }
+    // A caption's own layout keeps the wrapper.
+    assert!(!unverified(&format!(
+        "{STANDARD}<table style='background:#000;color:#fff;display:table'><caption style='display:table-caption;color:#000'>x</caption><tr><td>y</table>"
+    )));
+}

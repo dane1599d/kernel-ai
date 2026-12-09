@@ -82,6 +82,8 @@ pub struct Style {
     pub scale: Option<f32>,
     /// Something here is drawn in a way not checked.
     pub unverified: bool,
+    /// A `display` other than a table's own, or a `float`: laid out otherwise.
+    pub relayout: bool,
 }
 
 impl Style {
@@ -97,6 +99,7 @@ impl Style {
         background_revert: false,
         scale: None,
         unverified: false,
+        relayout: false,
     };
 }
 
@@ -135,7 +138,11 @@ pub fn read(style: &str) -> Style {
             .iter()
             .any(|f| value.contains(f));
         let hidden = match prop {
-            "display" => value == "none" || computed,
+            "display" | "float" => {
+                let own = ["none", "table", "table-caption", "inline-table"];
+                out.relayout |= !own.contains(&value);
+                prop == "display" && (value == "none" || computed)
+            }
             "visibility" => matches!(value, "hidden" | "collapse") || computed,
             "content-visibility" => value == "hidden" || computed,
             "opacity" => {
