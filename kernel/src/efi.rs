@@ -391,6 +391,16 @@ pub fn set_variable(vendor: &Guid, name: &str, attributes: u32, data: &[u8]) -> 
 /// Resets the machine through ResetSystem (a cold reset), or through
 /// `power::reboot` without runtime services or if the firmware returns.
 pub fn reset() -> ! {
+    crate::nvme::shutdown();
+    interrupts::disable();
+    reset_now()
+}
+
+/// [`reset`] from the fault path (`slots::on_fault`): the NVMe controllers
+/// are not shut down. The fault may have come in their driver, or with its
+/// locks held, and nothing more is risked on the way out; a write the fault
+/// cut short is no more lost than a power cut's.
+pub fn reset_after_fault() -> ! {
     interrupts::disable();
     reset_now()
 }
@@ -399,6 +409,7 @@ pub fn reset() -> ! {
 /// (a SetVariable, say) finishes first, and none starts after. Its holders run
 /// with interrupts off, so none is on this CPU.
 pub fn reset_after_calls() -> ! {
+    crate::nvme::shutdown();
     interrupts::disable();
     core::mem::forget(CALL.lock());
     reset_now()
@@ -419,9 +430,11 @@ pub fn power_off_fallback() -> bool {
 /// services, or if the firmware returns, the console says it is safe to switch
 /// off and the CPU halts ([`crate::power::safe_to_switch_off`]).
 pub fn power_off_after_calls() -> ! {
+    // A trial's watchdog would reset the machine while the disks shut down.
+    crate::watchdog::disarm();
+    crate::nvme::shutdown();
     interrupts::disable();
     core::mem::forget(CALL.lock());
-    crate::nvme::shutdown();
     if let Some(services) = SERVICES.get().filter(|_| !power_off_fallback()) {
         log!("efi: turning off through ResetSystem");
         in_firmware(|| (services.reset)(RESET_SHUTDOWN, 0, 0, core::ptr::null()));
@@ -430,10 +443,9 @@ pub fn power_off_after_calls() -> ! {
     crate::power::safe_to_switch_off()
 }
 
-/// With interrupts off. The NVMe controllers are shut down first; the
-/// fault path's [`crate::power::reboot`] does not come here, and leaves them.
+/// With interrupts off, the NVMe controllers shut down already by the
+/// orderly paths ([`reset`], [`reset_after_calls`]) and left by the fault's.
 fn reset_now() -> ! {
-    crate::nvme::shutdown();
     if let Some(services) = SERVICES.get() {
         log!("efi: resetting through ResetSystem");
         in_firmware(|| (services.reset)(0, 0, 0, core::ptr::null()));

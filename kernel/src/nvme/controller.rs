@@ -22,7 +22,7 @@ const IO_QID: u16 = 1;
 /// How long one command may take. A timeout disables the controller until
 /// reboot, so this is long enough for a slow SSD under load (garbage collection,
 /// a deep flush) and short enough that a dead one does not hang a boot.
-const COMMAND_TIMEOUT_NS: u64 = 30_000_000_000;
+pub(super) const COMMAND_TIMEOUT_NS: u64 = 30_000_000_000;
 
 /// Anomalies logged so far (a refused command, a bad head): the first few, then
 /// each power of two, so a controller that does it on every command does not

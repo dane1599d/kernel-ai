@@ -26,9 +26,12 @@ pub(crate) const STAGING_BYTES: u64 = 512 * 1024;
 const BAR_MAP_BYTES: u64 = 16 * 1024;
 /// Namespaces taken from one controller at most.
 const MAX_NAMESPACES: usize = 8;
-/// How long [`shutdown`] waits for a lock another CPU holds (a command in
-/// flight there) before it leaves that controller as it is.
-const LOCK_WAIT_NS: u64 = 2_000_000_000;
+/// How long [`shutdown`] waits for a controller's lock: a command another
+/// thread holds it for ends within its own timeout, and a margin.
+const LOCK_WAIT_NS: u64 = controller::COMMAND_TIMEOUT_NS + 5_000_000_000;
+/// How long all of [`shutdown`] may take: a controller not reached by then
+/// is left as it is.
+const SHUTDOWN_NS: u64 = 180_000_000_000;
 
 /// A controller that was brought up, for [`shutdown`].
 struct Started {
@@ -42,10 +45,11 @@ struct Started {
 
 static STARTED: Mutex<Vec<Started>> = Mutex::new(Vec::new());
 
-/// Takes `lock`, waiting at most [`LOCK_WAIT_NS`]: the power-off and reboot
-/// paths run with interrupts off, so a holder on this CPU would never let go.
-fn lock_within<T>(lock: &Mutex<T>) -> Option<spin::MutexGuard<'_, T>> {
-    let deadline = hpet::nanos() + LOCK_WAIT_NS;
+/// Takes `lock`, waiting at most [`LOCK_WAIT_NS`] and never past `until`.
+/// The callers take it with interrupts on, so a holder preempted on this CPU
+/// runs on and lets go.
+fn lock_within<T>(lock: &Mutex<T>, until: u64) -> Option<spin::MutexGuard<'_, T>> {
+    let deadline = (hpet::nanos() + LOCK_WAIT_NS).min(until);
     loop {
         if let Some(held) = lock.try_lock() {
             return Some(held);
@@ -58,18 +62,28 @@ fn lock_within<T>(lock: &Mutex<T>) -> Option<spin::MutexGuard<'_, T>> {
 }
 
 /// Shuts every controller down before the machine is turned off or reset
-/// (`efi::power_off_after_calls`, `efi::reset_now`): FLUSH where there is a
-/// volatile write cache, then a normal shutdown, abrupt if that does not
-/// finish in time ([`nvme::shutdown`]). One line each:
+/// (`efi::power_off_after_calls`, `efi::reset`, `efi::reset_after_calls`,
+/// each before it turns interrupts off; not the fault path's
+/// `efi::reset_after_fault`): FLUSH where there is a volatile write cache,
+/// then a normal shutdown, abrupt if that does not finish in time
+/// ([`nvme::shutdown`]), all within [`SHUTDOWN_NS`]. One line each:
 /// "nvme: shutdown of <controller>: ...". A controller is touched no more
 /// after it, and a second call does nothing.
 pub fn shutdown() {
-    let Some(started) = lock_within(&STARTED) else {
+    let until = hpet::nanos() + SHUTDOWN_NS;
+    let Some(started) = lock_within(&STARTED, until) else {
         log!("nvme: shutdown: the controller list is held elsewhere; not shut down");
         return;
     };
     for each in started.iter() {
-        let Some(mut controller) = lock_within(&each.controller) else {
+        if hpet::nanos() > until {
+            log!(
+                "nvme: shutdown of {}: out of time; not shut down",
+                each.name
+            );
+            continue;
+        }
+        let Some(mut controller) = lock_within(&each.controller, until) else {
             log!(
                 "nvme: shutdown of {}: a command holds it; not shut down",
                 each.name

@@ -8,11 +8,14 @@
 //!    status is left alone: nothing is written to it.
 //! 2. FLUSH, when it has a volatile write cache. A FLUSH that fails is noted
 //!    in the report, and the shutdown goes ahead: the controller still saves
-//!    what it can.
+//!    what it can. CC and CSTS are read again after it, and step 1's checks
+//!    made again: a FLUSH that timed out has the host disable the controller,
+//!    and a write of the CC read before it would enable it again.
 //! 3. CC.SHN to a normal shutdown, keeping CC's other bits.
-//! 4. CSTS.SHST polled until shutdown processing is complete, for RTD3E
-//!    (the controller's own figure), at least [`MIN_WAIT_US`] and at most
-//!    [`MAX_WAIT_US`], or [`DEFAULT_WAIT_US`] when it gives none.
+//! 4. CSTS.SHST polled until shutdown processing is complete, for twice
+//!    RTD3E (the controller's own typical figure), at least [`MIN_WAIT_US`]
+//!    and at most [`MAX_WAIT_US`], or [`DEFAULT_WAIT_US`] when it gives none.
+//!    Complete wins over CSTS.CFS read at the same time: the data is saved.
 //! 5. If that does not complete in time, or CSTS.CFS comes up, CC.SHN to an
 //!    abrupt shutdown, polled for at most [`ABRUPT_WAIT_US`].
 //!
@@ -27,7 +30,7 @@ use core::fmt;
 pub const DEFAULT_WAIT_US: u64 = 10_000_000;
 /// The least wait however small RTD3E is: it is a typical figure, not a
 /// promise.
-pub const MIN_WAIT_US: u64 = 1_000_000;
+pub const MIN_WAIT_US: u64 = 5_000_000;
 /// The most wait however large RTD3E is (it can say 71 minutes).
 pub const MAX_WAIT_US: u64 = 60_000_000;
 /// The wait for an abrupt shutdown.
@@ -43,11 +46,12 @@ pub trait Registers {
     fn pause(&mut self);
 }
 
-/// How long a normal shutdown is waited for, given RTD3E.
+/// How long a normal shutdown is waited for, given RTD3E: twice it, from
+/// [`MIN_WAIT_US`] to [`MAX_WAIT_US`].
 pub fn normal_wait_us(rtd3e_us: u32) -> u64 {
     match rtd3e_us {
         0 => DEFAULT_WAIT_US,
-        us => u64::from(us).clamp(MIN_WAIT_US, MAX_WAIT_US),
+        us => (2 * u64::from(us)).clamp(MIN_WAIT_US, MAX_WAIT_US),
     }
 }
 
@@ -156,6 +160,21 @@ fn poll(regs: &mut impl Registers, wait_us: u64) -> Polled {
     }
 }
 
+/// Why the controller is left alone, from CC and CSTS as they read now.
+fn left_alone(regs: &mut impl Registers) -> Option<Outcome> {
+    if regs.read32(regs::CC) & regs::CC_ENABLE == 0 {
+        return Some(Outcome::NotEnabled);
+    }
+    let csts = regs.read32(regs::CSTS);
+    if csts & regs::CSTS_SHST_MASK == regs::CSTS_SHST_COMPLETE {
+        return Some(Outcome::AlreadyShutDown);
+    }
+    if csts & regs::CSTS_FATAL != 0 {
+        return Some(Outcome::FatalBefore);
+    }
+    None
+}
+
 /// Shuts the controller down in the order the module describes. `flush` is
 /// called (once) when there is a volatile write cache to empty; `None` when
 /// there is none.
@@ -164,26 +183,23 @@ pub fn shut_down<E>(
     rtd3e_us: u32,
     flush: Option<impl FnOnce() -> Result<(), E>>,
 ) -> Report<E> {
-    let left = |outcome| Report {
-        flush: Flush::NotNeeded,
-        outcome,
-    };
-    let cc = regs.read32(regs::CC);
-    if cc & regs::CC_ENABLE == 0 {
-        return left(Outcome::NotEnabled);
-    }
-    let csts = regs.read32(regs::CSTS);
-    if csts & regs::CSTS_SHST_MASK == regs::CSTS_SHST_COMPLETE {
-        return left(Outcome::AlreadyShutDown);
-    }
-    if csts & regs::CSTS_FATAL != 0 {
-        return left(Outcome::FatalBefore);
+    if let Some(outcome) = left_alone(regs) {
+        return Report {
+            flush: Flush::NotNeeded,
+            outcome,
+        };
     }
     let flush = match flush.map(|flush| flush()) {
         None => Flush::NotNeeded,
         Some(Ok(())) => Flush::Done,
         Some(Err(error)) => Flush::Failed(error),
     };
+    // The FLUSH may have changed the controller (one that timed out is
+    // disabled): what is written next is from CC as it is now.
+    if let Some(outcome) = left_alone(regs) {
+        return Report { flush, outcome };
+    }
+    let cc = regs.read32(regs::CC);
     let without = cc & !regs::CC_SHN_MASK;
     regs.write32(regs::CC, without | regs::CC_SHN_NORMAL);
     let (waited_us, fatal) = match poll(regs, normal_wait_us(rtd3e_us)) {

@@ -2,6 +2,8 @@
 //! never does, one that goes fatal, and one already done.
 
 use super::*;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::vec::Vec;
 
 const ENABLED: u32 = 0x0046_0001;
@@ -10,7 +12,10 @@ const ENABLED: u32 = 0x0046_0001;
 /// `normal_us` (never when None); an abrupt one after `abrupt_us`. CFS comes
 /// up `fatal_us` into a shutdown. Each pause is 100 us.
 struct Fake {
-    cc: u32,
+    /// Shared, so a FLUSH can change it, as a timeout's disable does.
+    cc: Rc<Cell<u32>>,
+    /// Bits ORed into every CSTS read, shared so a FLUSH can raise CFS.
+    raised: Rc<Cell<u32>>,
     csts: u32,
     now: u64,
     asked: Option<(u32, u64)>,
@@ -25,7 +30,8 @@ struct Fake {
 impl Fake {
     fn new() -> Self {
         Fake {
-            cc: ENABLED,
+            cc: Rc::new(Cell::new(ENABLED)),
+            raised: Rc::new(Cell::new(0)),
             csts: regs::CSTS_READY,
             now: 0,
             asked: None,
@@ -49,7 +55,7 @@ impl Fake {
 impl Registers for Fake {
     fn read32(&mut self, offset: usize) -> u32 {
         let value = match offset {
-            regs::CC => self.cc,
+            regs::CC => self.cc.get(),
             regs::CSTS => {
                 self.polls += 1;
                 if let Some((shn, at)) = self.asked {
@@ -67,7 +73,7 @@ impl Registers for Fake {
                         self.csts |= regs::CSTS_FATAL;
                     }
                 }
-                self.csts
+                self.csts | self.raised.get()
             }
             _ => 0,
         };
@@ -78,7 +84,7 @@ impl Registers for Fake {
     fn write32(&mut self, offset: usize, value: u32) {
         self.log.push(('w', offset, value));
         if offset == regs::CC {
-            self.cc = value;
+            self.cc.set(value);
             self.asked = Some((value & regs::CC_SHN_MASK, self.now));
         }
     }
@@ -123,9 +129,10 @@ fn flush_goes_first_then_the_shutdown() {
     };
     assert_eq!(order, ["flush"]);
     assert_eq!(report.flush, Flush::Done);
-    // Only CC and CSTS were read before the flush: the first write is after it.
+    // CC and CSTS read, the flush, CC and CSTS read again, CC read, and only
+    // then CC written.
     let first_write = fake.log.iter().position(|a| a.0 == 'w').unwrap();
-    assert_eq!(first_write, 2, "CC and CSTS read, then CC written");
+    assert_eq!(first_write, 5);
     assert_eq!(
         std::format!("{report}"),
         "flushed; shut down normally in 3 ms"
@@ -199,7 +206,14 @@ fn rtd3e_huge_or_0_or_tiny_bounds_the_wait() {
     assert_eq!(normal_wait_us(0), DEFAULT_WAIT_US);
     assert_eq!(normal_wait_us(u32::MAX), MAX_WAIT_US);
     assert_eq!(normal_wait_us(1), MIN_WAIT_US);
-    assert_eq!(normal_wait_us(8_000_000), 8_000_000);
+    assert_eq!(MIN_WAIT_US, 5_000_000);
+    assert_eq!(
+        normal_wait_us(2_000_000),
+        5_000_000,
+        "twice 2 s is under the floor"
+    );
+    assert_eq!(normal_wait_us(8_000_000), 16_000_000, "twice RTD3E");
+    assert_eq!(normal_wait_us(40_000_000), MAX_WAIT_US, "capped");
     // A controller that says 71 minutes and never finishes is waited on for
     // the cap, then shut down abruptly.
     let mut fake = Fake::new();
@@ -237,7 +251,7 @@ fn a_controller_already_shut_down_or_disabled_or_fatal_is_left_alone() {
     assert!(done.writes().is_empty());
     assert_eq!(std::format!("{report}"), "already shut down; left alone");
     let mut off = Fake::new();
-    off.cc = 0;
+    off.cc.set(0);
     assert_eq!(
         shut_down(&mut off, 0, no_flush()).outcome,
         Outcome::NotEnabled
@@ -261,4 +275,81 @@ fn nothing_is_touched_once_the_report_is_made() {
     let last = *fake.log.last().unwrap();
     assert_eq!((last.0, last.1), ('r', regs::CSTS));
     assert_eq!(last.2 & regs::CSTS_SHST_MASK, regs::CSTS_SHST_COMPLETE);
+}
+
+#[test]
+fn shn_bits_already_set_are_replaced_not_ored() {
+    let mut fake = Fake::new();
+    fake.cc.set(ENABLED | regs::CC_SHN_ABRUPT);
+    let report = shut_down(&mut fake, 0, no_flush());
+    assert_eq!(report.outcome, Outcome::Normal { waited_us: 3_000 });
+    assert_eq!(fake.writes(), [ENABLED | regs::CC_SHN_NORMAL]);
+    let mut fake = Fake::new();
+    fake.cc.set(ENABLED | regs::CC_SHN_MASK);
+    fake.normal_us = None;
+    shut_down(&mut fake, 0, no_flush());
+    assert_eq!(
+        fake.writes(),
+        [ENABLED | regs::CC_SHN_NORMAL, ENABLED | regs::CC_SHN_ABRUPT]
+    );
+}
+
+#[test]
+fn a_flush_that_disables_the_controller_leaves_it_disabled() {
+    // A FLUSH that timed out: the host cleared CC.EN to stop it. Nothing is
+    // written after, so EN stays clear.
+    let mut fake = Fake::new();
+    let cc = fake.cc.clone();
+    let report = shut_down(
+        &mut fake,
+        0,
+        Some(move || {
+            cc.set(cc.get() & !regs::CC_ENABLE);
+            Err("nvme: a command timed out")
+        }),
+    );
+    assert_eq!(report.flush, Flush::Failed("nvme: a command timed out"));
+    assert_eq!(report.outcome, Outcome::NotEnabled);
+    assert!(fake.writes().is_empty(), "EN is not set again");
+    assert_eq!(fake.cc.get() & regs::CC_ENABLE, 0);
+}
+
+#[test]
+fn cfs_during_the_flush_leaves_the_controller_alone() {
+    let mut fake = Fake::new();
+    let raised = fake.raised.clone();
+    let report = shut_down(
+        &mut fake,
+        0,
+        Some(move || -> Result<(), &str> {
+            raised.set(regs::CSTS_FATAL);
+            Ok(())
+        }),
+    );
+    assert_eq!(
+        (report.flush, report.outcome),
+        (Flush::Done, Outcome::FatalBefore)
+    );
+    assert!(fake.writes().is_empty());
+    // Fatal before anything: no FLUSH either.
+    let mut fake = Fake::new();
+    fake.csts |= regs::CSTS_FATAL;
+    let report = shut_down(&mut fake, 0, Some(|| -> Result<(), &str> { Ok(()) }));
+    assert_eq!(report.outcome, Outcome::FatalBefore);
+    assert_eq!(
+        report.flush,
+        Flush::NotNeeded,
+        "a fatal controller gets no FLUSH"
+    );
+}
+
+#[test]
+fn complete_and_cfs_read_together_count_as_complete() {
+    let mut fake = Fake::new();
+    fake.fatal_us = Some(3_000);
+    let report = shut_down(&mut fake, 0, no_flush());
+    assert_eq!(report.outcome, Outcome::Normal { waited_us: 3_000 });
+    let last = fake.log.last().unwrap().2;
+    assert_eq!(last & regs::CSTS_SHST_MASK, regs::CSTS_SHST_COMPLETE);
+    assert_ne!(last & regs::CSTS_FATAL, 0, "CFS was read with it");
 }
