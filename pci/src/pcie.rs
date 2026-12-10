@@ -11,8 +11,9 @@
 //! version and kind of function need is refused, and no register the kind
 //! does not have is read; a speed or width code the spec does not give is
 //! kept as unknown; a link that says it runs past what it can do is flagged,
-//! and one counts as degraded only while it is up; a reserved port type is
-//! kept as its number. [`read`] refuses an offset at or past 0x100.
+//! and one counts as degraded only while it is up and all four of its speed
+//! and width codes are known; a reserved port type is kept as its number.
+//! [`read`] refuses an offset at or past 0x100.
 
 use crate::msix::CONFIG_END;
 use crate::{ConfigRegionAccess, PciAddress};
@@ -197,18 +198,21 @@ impl Link {
         faster || wider
     }
 
-    /// Up, and running slower or narrower than it can; never on a speed or
-    /// width code the spec does not give.
+    /// Up, and running slower or narrower than it can; never while any of
+    /// its four speed and width codes is one the spec does not give, in
+    /// either dimension: a link that is down may still read a speed.
     pub fn degraded(&self) -> bool {
-        let known = |s: Speed| s.tenths().is_some();
-        let slower = known(self.speed) && known(self.max_speed) && self.speed < self.max_speed;
-        let narrower = self.width.valid() && self.max_width.valid() && self.width < self.max_width;
-        self.up() && (slower || narrower)
+        let known = self.speed.tenths().is_some()
+            && self.max_speed.tenths().is_some()
+            && self.max_width.valid();
+        // up() checks the fourth, the width it runs at.
+        known && self.up() && (self.speed < self.max_speed || self.width < self.max_width)
     }
 
-    /// Not training, and its data link layer active where it reports that.
+    /// Not training, at a width the spec gives (a link that is down reads
+    /// width 0), and its data link layer active where it reports that.
     fn up(&self) -> bool {
-        !self.training && (self.dll_active || !self.dll_reporting)
+        !self.training && self.width.valid() && (self.dll_active || !self.dll_reporting)
     }
 }
 
@@ -267,9 +271,10 @@ impl Two {
     }
 
     /// The fastest supported speed; None for an empty vector (from before
-    /// PCIe 3.0, or no link).
+    /// PCIe 3.0, or no link). Bit 0 is reserved, and never a speed.
     pub fn max_speed(&self) -> Option<Speed> {
-        (self.supported_speeds != 0).then(|| Speed(7 - self.supported_speeds.leading_zeros() as u8))
+        let vector = self.supported_speeds & 0xFE;
+        (vector != 0).then(|| Speed(7 - vector.leading_zeros() as u8))
     }
 }
 

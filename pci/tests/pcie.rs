@@ -3,7 +3,7 @@
 //! bytes can be wrong; each kind of function sized by the registers it has.
 
 use pci::pcie::{
-    CAP_PCIE, Link, Pcie, PcieError, PortType, Speed, V1_BYTES, V2_BYTES, Width, decode, read,
+    CAP_PCIE, Link, Pcie, PcieError, PortType, Speed, Two, V1_BYTES, V2_BYTES, Width, decode, read,
 };
 use pci::{ConfigRegionAccess, PciAddress};
 use std::cell::RefCell;
@@ -136,6 +136,12 @@ fn a_root_port_s_slot_is_read_and_an_endpoint_s_is_not() {
     bytes[3] |= 1;
     let slot_caps: u32 = 1 << 1 | 1 << 4 | 1 << 5 | 1 << 6 | 7 << 19;
     bytes[0x14..0x18].copy_from_slice(&slot_caps.to_le_bytes());
+    // Each second register its own value: Link Control 2 (target 16 GT/s,
+    // selectable de-emphasis), Link Status 2 (equalization done), Slot
+    // Capabilities 2 (in-band presence detect can be disabled).
+    bytes[0x30..0x32].copy_from_slice(&0x0024u16.to_le_bytes());
+    bytes[0x32..0x34].copy_from_slice(&0x001Fu16.to_le_bytes());
+    bytes[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
     let pcie = decode(&bytes).unwrap();
     assert_eq!(pcie.port, PortType::RootPort);
     assert_eq!(link(&pcie).port_number, 3);
@@ -143,12 +149,19 @@ fn a_root_port_s_slot_is_read_and_an_endpoint_s_is_not() {
     assert!(slot.hot_plug && slot.hot_plug_surprise && slot.power_controller);
     assert!(slot.power_indicator && !slot.attention_button && !slot.mrl_sensor);
     assert_eq!(slot.number, 7);
+    let two = pcie.two.unwrap();
+    assert_eq!(
+        (two.target_speed, two.link_status, two.slot_capabilities),
+        (Speed(4), 0x1F, 1)
+    );
     // The same bit on an endpoint means nothing.
     bytes[2..4].copy_from_slice(&(2u16 | 1 << 8).to_le_bytes());
     assert_eq!(decode(&bytes).unwrap().slot, None);
+    assert_eq!(decode(&bytes).unwrap().two.unwrap().slot_capabilities, 0);
     // Nor without the bit on a root port.
     bytes[2..4].copy_from_slice(&(2u16 | 4 << 4).to_le_bytes());
     assert_eq!(decode(&bytes).unwrap().slot, None);
+    assert_eq!(decode(&bytes).unwrap().two.unwrap().slot_capabilities, 0);
 }
 
 #[test]
@@ -471,6 +484,37 @@ fn a_link_is_degraded_only_when_up_and_its_codes_are_known() {
 }
 
 #[test]
+fn a_link_with_any_unknown_code_is_degraded_in_neither_dimension() {
+    let degraded = |link_caps: u32, link_status: u16| {
+        link(&decode(&capability(1, 0, link_caps, link_status)).unwrap()).degraded()
+    };
+    // Slower, but a width the spec does not give, running or capable: the
+    // speed does not count alone.
+    assert!(!degraded(caps(4, 4, 0), status(3, 0)));
+    assert!(!degraded(caps(4, 4, 0), status(3, 3)));
+    assert!(!degraded(caps(4, 63, 0), status(3, 4)));
+    // Narrower, but a speed the spec does not give: nor the width.
+    assert!(!degraded(caps(4, 4, 0), status(0, 2)));
+    assert!(!degraded(caps(7, 4, 0), status(4, 2)));
+}
+
+#[test]
+fn an_empty_gen2_root_port_with_its_link_down_is_not_degraded() {
+    // Version 2 from before PCIe 3.0, so no Supported Link Speeds Vector:
+    // x4 at 5 GT/s, and no data link layer reporting (allowed at 5 GT/s or
+    // slower without hot-plug). Down, its status reads 2.5 GT/s at width 0.
+    let mut bytes = capability(2, 4, caps(2, 4, 0) & !(1 << 20), status(1, 0) & !(1 << 13));
+    bytes[0x2C..0x34].fill(0);
+    let link = link(&decode(&bytes).unwrap());
+    assert!(!link.training && !link.dll_reporting);
+    assert_eq!(
+        std::format!("{link}"),
+        "width code 0 at 2.5 GT/s of x4 at 5 GT/s"
+    );
+    assert!(!link.degraded());
+}
+
+#[test]
 fn version_2_takes_the_maximum_speed_from_the_supported_speeds() {
     // Link Capabilities says 8 GT/s; the vector goes to 16 GT/s.
     let mut bytes = capability(2, 0, caps(3, 4, 0), status(3, 4));
@@ -498,6 +542,24 @@ fn version_2_takes_the_maximum_speed_from_the_supported_speeds() {
     // Version 1 has no vector.
     let v1 = capability(1, 0, caps(3, 4, 0), status(3, 4));
     assert_eq!(link_of(&v1).max_speed, Speed(3));
+}
+
+#[test]
+fn the_supported_speeds_reserved_bit_0_is_never_the_fastest() {
+    // Built by hand, past decode's mask.
+    let two = |supported_speeds| Two {
+        device_capabilities: 0,
+        device_control: 0,
+        supported_speeds,
+        target_speed: Speed(0),
+        link_status: 0,
+        slot_capabilities: 0,
+    };
+    assert_eq!(two(1).max_speed(), None);
+    assert_eq!(two(0).max_speed(), None);
+    assert_eq!(two(0b11).max_speed(), Some(Speed(1)));
+    assert_eq!(two(0x1F).max_speed(), Some(Speed(4)));
+    assert_eq!(two(0xFF).max_speed(), Some(Speed(7)));
 }
 
 #[test]
