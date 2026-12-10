@@ -200,16 +200,21 @@ enum Answers {
 /// The laptop's jacks serviced a round for each of `modes`, 250 ms apart,
 /// each answer coming its mode's ticks after its command, over a controller
 /// that keeps an answer that came while its RIRB was stopped and writes it
-/// `keeps` ticks after the RIRB runs again (or drops it, `None`): each
-/// round, and whether one of its jack reads took another command's answer.
-/// The restart's read-back of the vendor is not one: it may take a vendor's
-/// answer the controller kept, which reads the same, and its own answer is
-/// then passed over in the window after it.
-fn rounds(keeps: Option<u64>, modes: &[Answers]) -> Vec<(Round, bool)> {
+/// `keeps` ticks after the RIRB runs again (or drops it, `None`), and that,
+/// `holds_late`, keeps the answer a silent codec gives and writes it before
+/// the codec's next: each round, and whether one of its jack reads took
+/// another command's answer. The restart's read-back of the vendor is not
+/// one: it may take a vendor's answer the controller kept, which reads the
+/// same, and its own answer is then passed over in the window after it.
+fn rounds(keeps: Option<u64>, holds_late: bool, modes: &[Answers]) -> Vec<(Round, bool)> {
     let read_back = Verb::get_parameter(param::VENDOR_ID).bits();
     let regs = FakeRegs::new(laptop());
     let (mut hda, mut jacks) = serviced(&regs, false);
-    regs.state().link.keeps = keeps;
+    {
+        let mut s = regs.state();
+        s.link.keeps = keeps;
+        s.holds_late = holds_late;
+    }
     let mut out = Vec::new();
     for &mode in modes {
         let before = {
@@ -257,7 +262,7 @@ fn no_round_that_runs_takes_another_commands_answer() {
         for length in 1..=3 {
             for n in 0..4usize.pow(length) {
                 let seq: Vec<Answers> = (0..length).map(|i| modes[n / 4usize.pow(i) % 4]).collect();
-                let out = rounds(keeps, &seq);
+                let out = rounds(keeps, false, &seq);
                 assert!(
                     !out.iter()
                         .any(|&(round, shifted)| matches!(round, Round::Ran(_)) && shifted),
@@ -268,7 +273,7 @@ fn no_round_that_runs_takes_another_commands_answer() {
     }
     // The review's shortest: the answer kept is passed over, the vendor's
     // comes in time, and the restart's round runs on answers of its own.
-    let out = rounds(Some(0), &[TooLate, InTime, InTime]);
+    let out = rounds(Some(0), false, &[TooLate, InTime, InTime]);
     assert!(matches!(
         out[0],
         (Round::Failed(Error::NoResponse { nid: HP_PIN, .. }), false)
@@ -278,7 +283,7 @@ fn no_round_that_runs_takes_another_commands_answer() {
     // in the wait before the read back and is passed over, so the read back,
     // too late itself, fails the round (the third in a row) where it once ran
     // it a command late.
-    let out = rounds(Some(20), &[Never, TooLate, TooLate]);
+    let out = rounds(Some(20), false, &[Never, TooLate, TooLate]);
     assert!(matches!(
         out[2],
         (
@@ -291,13 +296,36 @@ fn no_round_that_runs_takes_another_commands_answer() {
     ));
 }
 
+/// The wait after the restart's read-back runs whether the vendor matches or
+/// not (PR 2148's range check, rc301). A controller that holds a silent
+/// codec's answer keeps the read-back's that went unanswered on the second
+/// round, and writes it as the third's read-back is sent: the read-back
+/// takes it, and it matches. The read-back's own answer comes 6 ms later, in
+/// that wait, and is passed over there: without the wait, or with it only
+/// on a mismatch, the round's pin read would take it.
+#[test]
+fn the_read_backs_own_answer_is_passed_over_when_the_vendor_matches() {
+    use Answers::*;
+    let sense = Verb::get_pin_sense().bits();
+    let read_back = Verb::get_parameter(param::VENDOR_ID).bits();
+    let gone = |nid, verb| Round::Failed(Error::NoResponse { nid, verb });
+    assert_eq!(
+        rounds(None, true, &[Never, Never, Late]),
+        [
+            (gone(HP_PIN, sense), false),
+            (gone(0, read_back), false),
+            (Round::Ran(None), false),
+        ]
+    );
+}
+
 /// A codec too late every other round runs every other round, as it did
 /// before the read-back: the read-back once failed the round after each
 /// late one too, so the jacks were given up on the third (r431).
 #[test]
 fn a_codec_too_late_every_other_round_is_not_given_up() {
     use Answers::*;
-    let out = rounds(Some(0), &[TooLate, InTime].repeat(3));
+    let out = rounds(Some(0), false, &[TooLate, InTime].repeat(3));
     assert_eq!(out.len(), 6);
     for (i, &(round, shifted)) in out.iter().enumerate() {
         match i % 2 {
