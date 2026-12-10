@@ -129,3 +129,26 @@ fn refusals_of_pasted_text_ask_for_nothing() {
         assert_eq!(asked(|| assert!(decide(&s, &tpl).is_err())), 0, "{:.20}", s);
     }
 }
+
+#[test]
+fn refusals_after_an_opener_ask_for_nothing() {
+    let tpl = SearchTemplate::new("https://s.test/?q=%s").unwrap();
+    // Thousands of openers, and of hosts a mark then a closer ends, are
+    // slices too.
+    let opened = format!("{}C:\\Users\\alice", "[\u{201E} ".repeat(5_000));
+    let hosts = format!("admin:{}", "x@router.lan\u{200B}\u{201D}".repeat(2_000));
+    for s in [
+        opened,
+        hosts,
+        "\"C:\\Users\\alice\\tax.pdf\".".into(),
+        "\"C:\\x\",".into(),
+        "[admin:hunter2@router]".into(),
+        "{https://ghp_token@github.com/x}".into(),
+        "\u{201E}admin:hunter2@router.lan\u{201C}".into(),
+        "admin:hunter2@router.lan\u{200B}\u{3002}".into(),
+        "`https://example.com/@evil.com`".into(),
+        "[C:\\Users\\alice]".into(),
+    ] {
+        assert_eq!(asked(|| assert!(decide(&s, &tpl).is_err())), 0, "{:.20}", s);
+    }
+}
