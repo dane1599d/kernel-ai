@@ -298,8 +298,9 @@ fn a_hybrid_mbr_s_other_entries_stay_true() {
 /// The sectors a hybrid MBR's other entries cover are given
 /// (`Editor::hybrid`) in entry order, as the entries give them, past the
 /// disk's end included (review rc297, LOW 2). `free` does not take them out,
-/// so `Place::Largest` is refused when its pick starts on one although other
-/// extents have room; a caller that leaves them out adds with `Place::In`.
+/// so `Place::Largest` is refused when the partition it places touches one
+/// (here its pick starts on one) although other extents have room; a caller
+/// that leaves them out adds with `Place::In`.
 #[test]
 fn the_sectors_hybrid_entries_cover_are_given() {
     for sector in SIZES {
@@ -349,6 +350,41 @@ fn the_sectors_hybrid_entries_cover_are_given() {
         let mut zeros = plain.clone();
         zeros.put(&[(0, vec![0; sector])]);
         assert_eq!(editor(&zeros).hybrid().count(), 0);
+    }
+}
+
+/// `Place::Largest` is refused when the partition it places touches a hybrid
+/// entry's sectors, not when the extent it picks does (review rc299, LOW 3):
+/// with the Linux entry over a MiB at the end of the only free extent, a
+/// partition from the extent's start up to the sector before it is taken,
+/// and one a sector longer, or all of the extent, is refused.
+#[test]
+fn largest_is_refused_only_when_the_partition_placed_touches_a_hybrid_entry() {
+    for sector in SIZES {
+        let m = mib(sector);
+        let sectors = 32 * m;
+        let lu = last_usable_in(sector, sectors);
+        let mut disk = made(sector, sectors, &[(KAI_DATA_TYPE, g(1), m, 2 * m - 1, "a")]);
+        let at = |lba: u64| u32::try_from(lba).unwrap();
+        let hybrid = [(0xEE, 1, at(m - 1)), (0x83, at(30 * m), at(m))];
+        disk.put(&[(0, mbr_with(sector, &hybrid))]);
+        let mut ed = editor(&disk);
+        let free = Extent {
+            first: 2 * m,
+            last: lu,
+        };
+        assert_eq!(ed.free(), [free]);
+        let n = units("n");
+        for len in [None, Some(28 * m + 1)] {
+            let why = refused(&mut ed, |e| {
+                e.add(part(g(2), &n, Place::Largest, len)).map(drop)
+            });
+            assert_eq!(why, EditError::Hybrid, "{len:?}");
+        }
+        let p = ed
+            .add(part(g(2), &n, Place::Largest, Some(28 * m)))
+            .unwrap();
+        assert_eq!((p.first, p.last), (2 * m, 30 * m - 1));
     }
 }
 
