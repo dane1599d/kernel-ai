@@ -495,6 +495,65 @@ fn a_tone_retried_after_the_rings_stopped_keeps_its_buffer() {
     assert_eq!(hda.host_mut().memory.len(), pages);
 }
 
+/// Each way a tone's start fails once its buffer is taken: the rings
+/// stopped by a command that went unanswered, a format the stream cannot
+/// take, and a stream that never runs. However the start ends, the buffer is
+/// kept for the next, which plays from it: no try takes more memory from a
+/// host that frees none (PR 2148's range check, rc301).
+#[test]
+fn every_failed_tone_start_keeps_its_buffer() {
+    use crate::{Format, Opened, Tone};
+    // Each way to fail a start, and its error.
+    type Start = fn(&FakeRegs, &mut Controller<FakeHost, &FakeRegs>) -> Result<Tone, Error>;
+    let starts: [(Start, Error); 3] = [
+        (
+            |regs, hda| {
+                let opened = hda.open().unwrap();
+                regs.state().codec.silent = true;
+                let nodes = Verb::get_parameter(param::NODE_COUNT);
+                assert!(hda.command(1, nodes).is_err());
+                regs.state().codec.silent = false;
+                hda.start_tone(&opened)
+            },
+            Error::Unsupported("the rings are not running"),
+        ),
+        (
+            |_, hda| {
+                let opened = hda.open().unwrap();
+                let format = Format {
+                    bits: 12,
+                    ..opened.format
+                };
+                hda.start_tone(&Opened { format, ..opened })
+            },
+            Error::Unsupported("the stream format"),
+        ),
+        (
+            |regs, hda| {
+                regs.state().stuck = Some(Stuck::StreamIdle);
+                let tone = hda.play_tone().map(|playing| playing.tone);
+                regs.state().stuck = None;
+                tone
+            },
+            Error::Timeout("the stream to run"),
+        ),
+    ];
+    let regs = FakeRegs::new(qemu_duplex());
+    let mut hda = Controller::new(FakeHost::default(), &regs);
+    for (start, why) in starts {
+        for _ in 0..3 {
+            assert_eq!(start(&regs, &mut hda), Err(why));
+            let pages = hda.host_mut().memory.len();
+            assert_eq!(pages, 2, "the rings' page, and the buffer once: {why:?}");
+            regs.state().played = None;
+            hda.play_tone().unwrap();
+            assert!(regs.state().played.is_some());
+            assert_eq!(hda.host_mut().memory.len(), pages, "{why:?}");
+            hda.stop().unwrap();
+        }
+    }
+}
+
 #[test]
 fn ring_sizes_and_stream_counts() {
     assert_eq!(ring_size(0x42), Some((2, 256)));
