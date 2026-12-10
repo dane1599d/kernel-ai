@@ -496,14 +496,15 @@ fn any_run_of_operations_keeps_the_queue_whole() {
         // The order is a permutation of the list.
         let mut want = ids(&p);
         let mut have: Vec<u32> = {
-            let up: Vec<u32> = p.upcoming().collect();
+            let mut up: Vec<u32> = p.upcoming().collect();
+            up.extend(p.current());
             assert!(up.len() <= p.len());
             up
         };
         want.sort_unstable();
         have.sort_unstable();
         assert!(have.len() <= want.len());
-        // Every track to come is in the list, each as often as it is there.
+        // Every track to come, and the current one, is in the list, each as often as it is there.
         let mut left = want.iter();
         assert!(
             have.iter().all(|h| left.any(|w| w == h)),

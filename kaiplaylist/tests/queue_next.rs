@@ -176,6 +176,23 @@ fn a_moved_ordinary_track_is_not_a_waiting_one() {
 }
 
 #[test]
+fn removing_a_play_next_does_not_leave_ordinary_tracks_waiting() {
+    // Tracks 1-4, 1 playing, 100 and 101 waiting, 3 moved in between them
+    // (an ordinary track, not waiting): removing 101 leaves 100 the only
+    // one waiting, so 102 goes right after it, ahead of 2 and 3.
+    let mut p = q(1..=4);
+    p.next_track();
+    p.play_next(100).unwrap();
+    p.play_next(101).unwrap();
+    p.move_track(3, 2).unwrap();
+    assert_eq!(upcoming(&p), [100, 2, 101, 3, 4]);
+    let at = p.ids().position(|i| i == 101).unwrap();
+    p.remove(at).unwrap();
+    p.play_next(102).unwrap();
+    assert_eq!(upcoming(&p), [100, 102, 2, 3, 4]);
+}
+
+#[test]
 fn back_and_a_jump_drop_the_play_next_place() {
     // Back with a "play next" waiting: the next one goes right after the
     // track Back went to, not after the old one.

@@ -229,6 +229,9 @@ impl Queue {
     /// current track, and no track put in so far counts as waiting again.
     fn drop_waiting(&mut self) {
         self.waiting = 0;
+        // The generation wraps after 2^32 - 1 drops (the `max(1)` skips 0,
+        // which means "not stamped"); a stale stamp would then match again
+        // and count as waiting, but that takes about 4.3 billion drops.
         self.stamp = self.stamp.wrapping_add(1).max(1);
     }
 
@@ -243,6 +246,22 @@ impl Queue {
                 i.stamp = 0;
             }
         }
+    }
+
+    /// The places in the waiting run holding a track "play next" put in
+    /// (stamped with this generation).
+    fn stamped_in_run(&self) -> impl Iterator<Item = usize> + '_ {
+        let a = self.after();
+        let end = a.saturating_add(self.waiting).min(self.order.len());
+        (a..end).filter(|&p| self.order[p].stamp == self.stamp)
+    }
+
+    /// Cuts the waiting run back to its last stamped track, so ordinary
+    /// tracks left at its end (a removal took the "play next" after them)
+    /// do not count as waiting.
+    fn trim_run(&mut self) {
+        let a = self.after();
+        self.waiting = self.stamped_in_run().max().map_or(0, |l| l + 1 - a);
     }
 
     /// After a new round at a wrap: the first is not the track just played
@@ -339,6 +358,7 @@ impl Queue {
             _ if pos < after + self.waiting => self.waiting -= 1,
             _ => {}
         }
+        self.trim_run();
         Ok(Removed {
             id: item.id,
             was_current,
@@ -375,12 +395,7 @@ impl Queue {
             // Only tracks "play next" put in count as waiting, not an
             // ordinary one moved in among them (no allocation: a scan).
             self.unstamp_outside_run();
-            let a = self.after();
-            let end = (a + self.waiting).min(self.order.len());
-            let last = (a..end)
-                .filter(|&p| self.order[p].stamp == self.stamp)
-                .map(new)
-                .max();
+            let last = self.stamped_in_run().map(new).max();
             let moved = self.order.remove(from);
             self.order.insert(to, moved);
             self.cursor = self.cursor.map(new);
@@ -389,7 +404,6 @@ impl Queue {
             }
             let after = self.after();
             self.waiting = last.filter(|&l| l >= after).map_or(0, |l| l + 1 - after);
-            self.unstamp_outside_run();
         }
         Ok(to)
     }
