@@ -255,7 +255,10 @@ pub struct State {
     pub link: link::Link,
     /// What a running stream played: (format, tag, the BDL's buffers' bytes).
     pub played: Option<(u16, u8, Vec<u8>)>,
+    /// The size registers' capability nibble (bits 7:4): CORBSIZE's, and
+    /// RIRBSIZE's too unless `rirb_size` gives one of its own.
     pub corb_size: u8,
+    pub rirb_size: Option<u8>,
     /// Commands the CORB carried.
     pub commands: usize,
     /// Each BDL entry's interrupt-on-completion, as the stream read them.
@@ -317,6 +320,7 @@ impl FakeRegs {
             link: link::Link::default(),
             played: None,
             corb_size: 0x42,
+            rirb_size: None,
             commands: 0,
             ioc: Vec::new(),
             writes: Vec::new(),
@@ -380,6 +384,15 @@ impl State {
             _ => self.chaos() & 0xFFFF,
         };
         self.put(RIRBWP, 2, wp);
+    }
+
+    /// The capability nibble of the size register at `at`.
+    pub fn size_cap(&self, at: u64) -> u8 {
+        let size = match at {
+            RIRBSIZE => self.rirb_size.unwrap_or(self.corb_size),
+            _ => self.corb_size,
+        };
+        size & 0xF0
     }
 
     pub fn entries(size: u8) -> u16 {
@@ -569,7 +582,7 @@ impl FakeRegs {
                 }
             }
             CORBSIZE | RIRBSIZE => {
-                let cap = u64::from(s.corb_size & 0xF0);
+                let cap = u64::from(s.size_cap(at));
                 s.put(at, 1, cap | (value & 3));
             }
             CORBWP => {
@@ -599,7 +612,7 @@ impl Regs for FakeRegs {
         s.tick();
         match offset {
             // The size registers' capability nibble is the controller's.
-            CORBSIZE | RIRBSIZE => (s.corb_size & 0xF0) | (s.get(offset, 1) as u8 & 3),
+            CORBSIZE | RIRBSIZE => s.size_cap(offset) | (s.get(offset, 1) as u8 & 3),
             _ => s.get(offset, 1) as u8,
         }
     }

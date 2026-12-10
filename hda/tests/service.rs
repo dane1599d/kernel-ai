@@ -15,6 +15,9 @@ use hda::{Controller, Error, JACK_TRIES, JackService, Regs, Round, Route};
 
 type Fake<'a> = Controller<FakeHost, &'a FakeRegs>;
 
+const NOT_THE_NODES: &str =
+    "after the rings restarted, the node count read back is not the codec's";
+
 /// The laptop's controller opened, a tone queued when `tone`, and its jacks
 /// handed to a service.
 fn serviced(regs: &FakeRegs, tone: bool) -> (Fake<'_>, JackService) {
@@ -101,9 +104,9 @@ fn giving_up_on_the_tones_controller_leaves_the_tone_playing() {
 }
 
 /// A restart that fails fails a round, however its start fails: the CORB
-/// read pointer never leaving reset, the rings never running, or no CORB
-/// size offered. The next restart takes the same page, so rounds that
-/// alternate never take another from a host that frees none.
+/// read pointer never leaving reset, the rings never running, or no CORB or
+/// no RIRB size offered. The next restart takes the same page, so rounds
+/// that alternate never take another from a host that frees none.
 #[test]
 fn a_ring_restart_that_fails_keeps_its_page() {
     let regs = FakeRegs::new(laptop());
@@ -113,7 +116,7 @@ fn a_ring_restart_that_fails_keeps_its_page() {
     assert_eq!(pages, 1, "the rings' page");
     // Each way to fail a start, set (true) or cleared, and its error.
     type Fail = fn(&mut State, bool);
-    let starts: [(Fail, Error); 3] = [
+    let starts: [(Fail, Error); 4] = [
         (
             |s, on| s.stuck = on.then_some(Stuck::CorbRp),
             Error::Timeout("the CORB read pointer to leave reset"),
@@ -125,6 +128,10 @@ fn a_ring_restart_that_fails_keeps_its_page() {
         (
             |s, on| s.corb_size = if on { 0x02 } else { 0x42 },
             Error::Unsupported("no CORB size"),
+        ),
+        (
+            |s, on| s.rirb_size = on.then_some(0x02),
+            Error::Unsupported("no RIRB size"),
         ),
     ];
     for (fail, why) in starts {
@@ -203,11 +210,13 @@ enum Answers {
 /// `keeps` ticks after the RIRB runs again (or drops it, `None`), and that,
 /// `holds_late`, keeps the answer a silent codec gives and writes it before
 /// the codec's next: each round, and whether one of its jack reads took
-/// another command's answer. The restart's read-back of the vendor is not
-/// one: it may take a vendor's answer the controller kept, which reads the
-/// same, and its own answer is then passed over in the window after it.
+/// another command's answer. The restart's read-backs, of the vendor and
+/// then the node count, are not jack reads: the vendor's may take a vendor's
+/// answer the controller kept, which reads the same, and its own answer
+/// then comes in the window after it and is passed over, or later, and the
+/// node count's read takes it and fails the round.
 fn rounds(keeps: Option<u64>, holds_late: bool, modes: &[Answers]) -> Vec<(Round, bool)> {
-    let read_back = Verb::get_parameter(param::VENDOR_ID).bits();
+    let read_backs = [param::VENDOR_ID, param::NODE_COUNT].map(|p| Verb::get_parameter(p).bits());
     let regs = FakeRegs::new(laptop());
     let (mut hda, mut jacks) = serviced(&regs, false);
     {
@@ -232,7 +241,7 @@ fn rounds(keeps: Option<u64>, holds_late: bool, modes: &[Answers]) -> Vec<(Round
         let round = jacks.round(&mut hda);
         let s = regs.state();
         let shifted = s.link.taken[before..].iter().any(|&(command, of)| {
-            command != of && s.link.words[&command] & 0x0FFF_FFFF != read_back
+            command != of && !read_backs.contains(&(s.link.words[&command] & 0x0FFF_FFFF))
         });
         drop(s);
         out.push((round, shifted));
@@ -250,24 +259,29 @@ fn rounds(keeps: Option<u64>, holds_late: bool, modes: &[Answers]) -> Vec<(Round
 /// every pin read a command late. No round that runs takes another's
 /// answer now, over every three rounds of a codec answering in time, too
 /// late, never or late, whether the controller writes a kept answer as the
-/// RIRB runs again (H1), 20 µs after (H1+20), or drops it. With the
+/// RIRB runs again (H1), 20 µs after (H1+20), or drops it, and whether or
+/// not it holds a silent codec's answer to write before the next. With the
 /// laptop's one sensed pin, H1+20 once ran a round a command late: the kept
 /// answer came 20 µs into the restart, after its first poll of the RIRB, and
-/// was taken for the vendor's.
+/// was taken for the vendor's. So did a held vendor's answer (r440), its
+/// own answer coming after the wait that follows the read-back.
 #[test]
 fn no_round_that_runs_takes_another_commands_answer() {
     use Answers::*;
     let modes = [InTime, TooLate, Never, Late];
-    for keeps in [Some(0), Some(20), None] {
-        for length in 1..=3 {
-            for n in 0..4usize.pow(length) {
-                let seq: Vec<Answers> = (0..length).map(|i| modes[n / 4usize.pow(i) % 4]).collect();
-                let out = rounds(keeps, false, &seq);
-                assert!(
-                    !out.iter()
-                        .any(|&(round, shifted)| matches!(round, Round::Ran(_)) && shifted),
-                    "kept {keeps:?}, {seq:?}: {out:?}"
-                );
+    for holds_late in [false, true] {
+        for keeps in [Some(0), Some(20), None] {
+            for length in 1..=3 {
+                for n in 0..4usize.pow(length) {
+                    let seq: Vec<Answers> =
+                        (0..length).map(|i| modes[n / 4usize.pow(i) % 4]).collect();
+                    let out = rounds(keeps, holds_late, &seq);
+                    assert!(
+                        !out.iter()
+                            .any(|&(round, shifted)| matches!(round, Round::Ran(_)) && shifted),
+                        "kept {keeps:?}, holds_late {holds_late}, {seq:?}: {out:?}"
+                    );
+                }
             }
         }
     }
@@ -294,6 +308,21 @@ fn no_round_that_runs_takes_another_commands_answer() {
             false
         )
     ));
+    // r440's shortest: a controller that holds a silent codec's answer keeps
+    // the vendor's from the second round's restart and writes it as the
+    // third's reads the vendor back, which takes it and matches. The
+    // vendor's own answer, 15 ms late, misses the wait after and once was
+    // taken by the round's pin read; now the node count's read back takes it
+    // and fails the round, the third in a row.
+    let gave_up = Round::GaveUp {
+        why: Error::Codec(NOT_THE_NODES),
+        stopped: Some(Ok(())),
+    };
+    for keeps in [Some(0), Some(20), None] {
+        let out = rounds(keeps, true, &[Never, Never, TooLate]);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2], (gave_up, false), "kept {keeps:?}");
+    }
 }
 
 /// The wait after the restart's read-back runs whether the vendor matches or
@@ -302,7 +331,8 @@ fn no_round_that_runs_takes_another_commands_answer() {
 /// round, and writes it as the third's read-back is sent: the read-back
 /// takes it, and it matches. The read-back's own answer comes 6 ms later, in
 /// that wait, and is passed over there: without the wait, or with it only
-/// on a mismatch, the round's pin read would take it.
+/// on a mismatch, the node count's read back would take it and fail the
+/// round.
 #[test]
 fn the_read_backs_own_answer_is_passed_over_when_the_vendor_matches() {
     use Answers::*;
@@ -317,6 +347,43 @@ fn the_read_backs_own_answer_is_passed_over_when_the_vendor_matches() {
             (Round::Ran(None), false),
         ]
     );
+}
+
+/// The node count's read back fails a restart on the vendor's own answer,
+/// when the vendor's read took one held from the restart before: the
+/// controller holds a silent codec's answer and writes it as the next
+/// restart reads the vendor back, and the vendor's own answer, 15 ms late,
+/// comes after the wait that follows. The rings run on, and the next
+/// round's answers are its own (r440).
+#[test]
+fn a_vendors_answer_held_from_the_last_restart_fails_the_node_count() {
+    let regs = FakeRegs::new(laptop());
+    let (mut hda, mut jacks) = serviced(&regs, false);
+    regs.state().holds_late = true;
+    silent(&regs, true);
+    let sense = Verb::get_pin_sense();
+    assert!(hda.command(HP_PIN, sense).is_err());
+    let vendor = Verb::get_parameter(param::VENDOR_ID).bits();
+    assert_eq!(
+        hda.restart_rings(),
+        Err(Error::NoResponse {
+            nid: 0,
+            verb: vendor
+        })
+    );
+    assert_eq!(regs.state().late.map(|(_, v)| v), Some(0x10EC_0269));
+    silent(&regs, false);
+    regs.state().link.delay = 15_000;
+    assert_eq!(hda.restart_rings(), Err(Error::Codec(NOT_THE_NODES)));
+    assert_ne!(regs.read8(CORBCTL) & RING_RUN, 0, "the rings run on");
+    {
+        let mut s = regs.state();
+        s.pass(250_000);
+        s.link.delay = 40;
+        s.codec.node(HP_PIN).sense = vec![true];
+    }
+    assert_eq!(jacks.round(&mut hda), Round::Ran(None));
+    assert_eq!(jacks.round(&mut hda), Round::Ran(Some(Route::Headphones)));
 }
 
 /// A codec too late every other round runs every other round, as it did
