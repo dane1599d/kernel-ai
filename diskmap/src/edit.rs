@@ -151,7 +151,8 @@ pub enum EditError {
     /// [`Editor::allowing`] takes it with [`Allow::repair`].
     FromBackup,
     /// The table was read from the primary, but its backup copy is bad
-    /// ([`Table::backup_ok`]: it does not read, or is another table): its
+    /// ([`Table::backup_ok`]: it does not read, is another table, or has its
+    /// array outside the spec's window after the usable range): its
     /// sectors may be another system's now (an md metadata 1.0 superblock),
     /// and a write would put the backup back over them, as one read from
     /// the backup puts the primary back ([`EditError::FromBackup`]).
@@ -507,7 +508,11 @@ impl Editor {
     /// or [`EditError::BadBackup`]: the caller asks the user again, and
     /// [`Allow::repair`] writes both copies in step. On a grown disk, a write
     /// cut short before the primary header lands reads as the old table,
-    /// refused as [`EditError::Grown`] again.
+    /// refused as [`EditError::Grown`] again; and as [`EditError::BadBackup`]
+    /// too when the disk grew by no more than one array, since the first
+    /// sector of the new backup array lands on the old copy, so a caller that
+    /// allows only [`Allow::grown`] meets a second refusal (nothing is
+    /// written unasked).
     pub fn write(&self) -> Result<Vec<(u64, Vec<u8>)>, EditError> {
         let specs = specs(&self.table.partitions);
         let out = layout_in(self.sector, self.sectors, self.table.disk_guid, &specs)

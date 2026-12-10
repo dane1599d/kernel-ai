@@ -153,9 +153,10 @@ pub struct Table {
     /// the primary: the backup its AlternateLBA names (past the usable range,
     /// inside the disk) read, header and array, as a primary is read, and has
     /// the same disk GUID, usable range, entry count and size, entries and
-    /// array CRC, its array right after the usable range, and LBA 1 as its
-    /// own AlternateLBA. Not when that backup cannot be read, is not a GPT
-    /// copy or is another table's: its sectors may be another system's now
+    /// array CRC, its array in the spec's window (after the usable range and
+    /// ending before its own header), and LBA 1 as its own AlternateLBA. Not
+    /// when that backup cannot be read, is not a GPT copy or is another
+    /// table's: its sectors may be another system's now
     /// (an md superblock, swap pages), and a write puts the backup back over
     /// them. Always, for a table read from the backup. On a disk grown since
     /// the table was written, the backup checked is the one at the old end.
@@ -361,11 +362,19 @@ fn backup_holds(disk: &mut dyn Disk, t: &Table, crc: u32, sectors: u64, size: us
             && b.alternate == 1
             && b.disk_guid == t.disk_guid
             && (b.first_usable, b.last_usable) == (t.first_usable, t.last_usable)
-            // Its array right after the usable range, where a write puts it:
-            // one read elsewhere (the primary's, at LBA 2) leaves the sectors
-            // that write covers unread (review rc299). `last_usable` is below
-            // the disk's last LBA, so this cannot overflow.
-            && b.entries_at == t.last_usable + 1
+            // Its array inside the spec's window, after the usable range and
+            // ending before the backup header, as UEFI 5.3.2 has it (review
+            // r443); one read elsewhere (the primary's, at LBA 2) leaves the
+            // sectors a write covers unread (review rc299). A write puts it
+            // right after the range, which is the window's only place on any
+            // disk the editor takes (`Layout` refuses the rest), so a gap
+            // after the range is not bad here. Neither sum can overflow: the
+            // range is below the disk's last LBA, the array is under
+            // 2^44 bytes and the header's LBA is a disk's.
+            && b.entries_at > t.last_usable
+            && b.entries_at
+                + (u64::from(t.entries) * u64::from(t.entry_bytes)).div_ceil(size as u64)
+                <= at
             && (b.entries, b.entry_bytes) == (t.entries, t.entry_bytes)
             && b.partitions == t.partitions
     })
