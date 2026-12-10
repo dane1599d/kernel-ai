@@ -72,3 +72,34 @@ fn a_full_queue_refuses_before_it_allocates_and_playing_is_cheap() {
     });
     assert_eq!(asked, 0);
 }
+
+#[test]
+fn a_move_and_back_across_a_shuffled_round_ask_for_nothing() {
+    let mut q = Queue::new();
+    for i in 0..1000 {
+        q.add_to_end(i).unwrap();
+    }
+    q.next_track();
+    for i in 0..10 {
+        q.play_next(5000 + i).unwrap();
+    }
+    // Moves work out what is waiting in place.
+    let (_, asked) = counted(|| {
+        for i in 0..500 {
+            q.move_track(i * 7 % 1010, i * 13 % 1010).unwrap();
+        }
+    });
+    assert_eq!(asked, 0);
+    // Back after a new round moves the track in the order, in place.
+    q.set_shuffle(true, 3);
+    q.set_repeat(Repeat::All);
+    while q.upcoming().next().is_some() {
+        q.next_track();
+    }
+    q.next_track();
+    let (_, asked) = counted(|| {
+        assert!(q.back().is_some_and(|b| !b.restarted));
+        q.next_track();
+    });
+    assert_eq!(asked, 0);
+}

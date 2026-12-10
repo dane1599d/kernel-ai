@@ -23,6 +23,8 @@ fn check(q: &Queue) {
     let upcoming = q.upcoming().count();
     match q.current() {
         Some(_) => assert!(upcoming < q.len()),
+        // Ended: what played is behind the end.
+        None if q.ended() => assert!(upcoming < q.len()),
         None => assert_eq!(upcoming, q.len()),
     }
     if let Some(i) = q.current_index() {
@@ -95,8 +97,13 @@ fn repeat_all_goes_round_and_repeat_one_holds_until_next() {
     assert_eq!(o.next_track(), Some(2));
     assert_eq!(o.track_ended(), Some(2));
     assert_eq!(o.next_track(), Some(3));
-    assert_eq!(o.next_track(), None, "the end, even in repeat one");
     assert_eq!(o.track_ended(), Some(3), "a track that ends still repeats");
+    assert_eq!(
+        o.next_track(),
+        Some(1),
+        "Next at the end goes round, as with all"
+    );
+    assert_eq!(o.track_ended(), Some(1));
     // Repeat one of one track, then Next, with repeat all it plays again.
     let mut s = q(&[9]);
     s.set_repeat(Repeat::All);
@@ -163,7 +170,8 @@ fn removing_tracks_including_the_current_one() {
     let r = e.remove(1).unwrap();
     assert_eq!((r.was_current, r.now), (true, None));
     assert_eq!(e.current(), None);
-    assert_eq!(e.next_track(), Some(1), "Next starts it again");
+    assert!(e.ended());
+    assert_eq!(e.next_track(), None, "Next stays at the end");
     let mut a = q(&[1, 2]);
     a.set_repeat(Repeat::All);
     a.next_track();
@@ -357,7 +365,8 @@ fn tracks_added_in_shuffle_play_this_round_and_play_next_is_next() {
     p.next_track();
     let cur = p.current().unwrap();
     p.add_to_end(99).unwrap();
-    assert_eq!(p.upcoming().last(), Some(99));
+    assert!(p.upcoming().any(|t| t == 99), "it plays this round");
+    assert_eq!(ids(&p).last(), Some(&99), "the list shows it at the end");
     p.play_next(77).unwrap();
     assert_eq!(p.next_track(), Some(77));
     let mut rest: Vec<u32> = p.upcoming().collect();
@@ -365,7 +374,7 @@ fn tracks_added_in_shuffle_play_this_round_and_play_next_is_next() {
     let mut want: Vec<u32> = (1..=4).filter(|&i| i != cur).chain([99]).collect();
     want.sort_unstable();
     // Everything not yet played this round is still to come, once.
-    assert!(rest.len() >= 3);
+    assert_eq!(rest, want);
     check(&p);
 }
 
@@ -487,13 +496,24 @@ fn any_run_of_operations_keeps_the_queue_whole() {
         // The order is a permutation of the list.
         let mut want = ids(&p);
         let mut have: Vec<u32> = {
-            let up: Vec<u32> = p.upcoming().collect();
+            let mut up: Vec<u32> = p.upcoming().collect();
+            up.extend(p.current());
             assert!(up.len() <= p.len());
             up
         };
         want.sort_unstable();
         have.sort_unstable();
         assert!(have.len() <= want.len());
+        // Every track to come, and the current one, is in the list, each as often as it is there.
+        let mut left = want.iter();
+        assert!(
+            have.iter().all(|h| left.any(|w| w == h)),
+            "{have:?} not in {want:?}"
+        );
+        // With nothing played in this order, all of it is to come.
+        if p.current().is_none() && !p.ended() {
+            assert_eq!(have, want);
+        }
         if p.len() > 300 {
             p.clear();
         }
