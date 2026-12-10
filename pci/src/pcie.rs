@@ -8,9 +8,12 @@
 //!
 //! [`decode`] is pure, over the capability's bytes from its header on. What
 //! the device says is checked, not trusted: a capability shorter than its
-//! version needs is refused; a speed or width code the spec does not give is
-//! kept as unknown; a link that says it runs past what it can do is flagged;
-//! a reserved port type is kept as its number.
+//! version and kind of function need is refused, and no register the kind
+//! does not have is read; a speed or width code the spec does not give is
+//! kept as unknown; a link that says it runs past what it can do is flagged,
+//! and one counts as degraded only while it is up and all four of its speed
+//! and width codes are known; a reserved port type is kept as its number.
+//! [`read`] refuses an offset at or past 0x100.
 
 use crate::msix::CONFIG_END;
 use crate::{ConfigRegionAccess, PciAddress};
@@ -18,10 +21,21 @@ use core::fmt;
 
 /// The PCI Express capability's ID.
 pub const CAP_PCIE: u8 = 0x10;
-/// Bytes a version 1 capability has (through Root Status), and a version 2
-/// one (through Slot Status 2).
+/// Bytes of the whole version 1 structure (through Root Status), and of the
+/// version 2 one (through Slot Status 2). A kind of function needs only as
+/// far as its last register: see [`decode`].
 pub const V1_BYTES: usize = 0x24;
 pub const V2_BYTES: usize = 0x3C;
+/// Where each set of registers ends: the device ones (every function), the
+/// link ones (a function with a link), the slot ones (a port with a slot);
+/// the root ones (a root port or event collector) end at [`V1_BYTES`]. From
+/// version 2, the second device and link ones; the second slot ones end at
+/// [`V2_BYTES`].
+const DEVICE_END: usize = 0x0C;
+const LINK_END: usize = 0x14;
+const SLOT_END: usize = 0x1C;
+const DEVICE2_END: usize = 0x2C;
+const LINK2_END: usize = 0x34;
 
 /// What kind of function it is (PCI Express Capabilities bits 7:4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +83,31 @@ impl PortType {
     pub fn has_slot(self) -> bool {
         matches!(self, PortType::RootPort | PortType::DownstreamSwitch)
     }
+
+    /// Whether it has the root registers: a root port or event collector.
+    fn has_root(self) -> bool {
+        matches!(
+            self,
+            PortType::RootPort | PortType::RootComplexEventCollector
+        )
+    }
+
+    /// The bytes a version-`version` capability of this kind needs: through
+    /// its last register, with the slot ones where `slot` (the slot bit, on a
+    /// port that may have one). A reserved type needs the whole structure.
+    fn need(self, version: u8, slot: bool) -> usize {
+        match (version, self) {
+            (1, PortType::Reserved(_)) => V1_BYTES,
+            (_, PortType::Reserved(_)) => V2_BYTES,
+            (1, _) if self.has_root() => V1_BYTES,
+            (1, _) if slot => SLOT_END,
+            (1, _) if self.has_link() => LINK_END,
+            (1, _) => DEVICE_END,
+            _ if slot => V2_BYTES,
+            _ if self.has_link() => LINK2_END,
+            _ => DEVICE2_END,
+        }
+    }
 }
 
 /// A link speed code (1 to 6 for 2.5 to 64 GT/s).
@@ -100,13 +139,14 @@ impl fmt::Display for Speed {
     }
 }
 
-/// A link width (lanes); 1 to 32 are widths, 0 and past 32 are not.
+/// A link width (lanes): x1, x2, x4, x8, x12, x16 and x32 are the widths
+/// the spec encodes, and any other value is not one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Width(pub u8);
 
 impl Width {
     pub fn valid(self) -> bool {
-        (1..=32).contains(&self.0)
+        matches!(self.0, 1 | 2 | 4 | 8 | 12 | 16 | 32)
     }
 }
 
@@ -134,6 +174,9 @@ pub struct Device {
 /// Link Capabilities and Status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
+    /// The fastest it can go: from version 2, the fastest speed in the
+    /// Supported Link Speeds Vector where that is given, as the spec advises
+    /// software to use and Linux does; otherwise Max Link Speed.
     pub max_speed: Speed,
     pub max_width: Width,
     pub speed: Speed,
@@ -155,9 +198,21 @@ impl Link {
         faster || wider
     }
 
-    /// Running slower or narrower than it can.
+    /// Up, and running slower or narrower than it can; never while any of
+    /// its four speed and width codes is one the spec does not give, in
+    /// either dimension: a link that is down may still read a speed.
     pub fn degraded(&self) -> bool {
-        self.speed < self.max_speed || self.width < self.max_width
+        let known = self.speed.tenths().is_some()
+            && self.max_speed.tenths().is_some()
+            && self.max_width.valid();
+        // up() checks the fourth, the width it runs at.
+        known && self.up() && (self.speed < self.max_speed || self.width < self.max_width)
+    }
+
+    /// Not training, at a width the spec gives (a link that is down reads
+    /// width 0), and its data link layer active where it reports that.
+    fn up(&self) -> bool {
+        !self.training && self.width.valid() && (self.dll_active || !self.dll_reporting)
     }
 }
 
@@ -193,7 +248,9 @@ pub struct Slot {
     pub number: u16,
 }
 
-/// The version 2 registers, as given.
+/// The version 2 registers, as given. The link ones are 0 for a function
+/// with no link, and Slot Capabilities 2 is 0 unless it has a slot: they are
+/// not its registers, and the spec has them read as 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Two {
     pub device_capabilities: u32,
@@ -211,6 +268,13 @@ impl Two {
     /// Whether speed code `speed` is among the supported ones.
     pub fn supports(&self, speed: Speed) -> bool {
         (1..=7).contains(&speed.0) && self.supported_speeds & (1 << speed.0) != 0
+    }
+
+    /// The fastest supported speed; None for an empty vector (from before
+    /// PCIe 3.0, or no link). Bit 0 is reserved, and never a speed.
+    pub fn max_speed(&self) -> Option<Speed> {
+        let vector = self.supported_speeds & 0xFE;
+        (vector != 0).then(|| Speed(7 - vector.leading_zeros() as u8))
     }
 }
 
@@ -237,8 +301,10 @@ pub enum PcieError {
     NotPcie(u8),
     /// Version 0: no version the spec gives.
     BadVersion(u8),
-    /// Fewer bytes than its version needs.
+    /// Fewer bytes than its version and kind of function need.
     Short { have: usize, need: usize },
+    /// An offset at or past 0x100, outside conventional configuration space.
+    BadOffset(u16),
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
@@ -268,19 +334,18 @@ pub fn decode(bytes: &[u8]) -> Result<Pcie, PcieError> {
     }
     let caps = u16_at(bytes, 2);
     let version = (caps & 0xF) as u8;
-    let need = match version {
-        0 => return Err(PcieError::BadVersion(0)),
-        1 => V1_BYTES,
-        _ => V2_BYTES,
-    };
+    if version == 0 {
+        return Err(PcieError::BadVersion(0));
+    }
+    let port = PortType::from(((caps >> 4) & 0xF) as u8);
+    let slot_implemented = caps & (1 << 8) != 0 && port.has_slot();
+    let need = port.need(version, slot_implemented);
     if bytes.len() < need {
         return Err(PcieError::Short {
             have: bytes.len(),
             need,
         });
     }
-    let port = PortType::from(((caps >> 4) & 0xF) as u8);
-    let slot_implemented = caps & (1 << 8) != 0;
     let device_caps = u32_at(bytes, 0x04);
     let control = u32::from(u16_at(bytes, 0x08));
     let device = Device {
@@ -289,7 +354,7 @@ pub fn decode(bytes: &[u8]) -> Result<Pcie, PcieError> {
         max_read_request: size((control >> 12) & 0x7),
         flr: device_caps & (1 << 28) != 0,
     };
-    let link = port.has_link().then(|| {
+    let mut link = port.has_link().then(|| {
         let caps = u32_at(bytes, 0x0C);
         let status = u16_at(bytes, 0x12);
         Link {
@@ -303,7 +368,7 @@ pub fn decode(bytes: &[u8]) -> Result<Pcie, PcieError> {
             port_number: (caps >> 24) as u8,
         }
     });
-    let slot = (slot_implemented && port.has_slot()).then(|| {
+    let slot = slot_implemented.then(|| {
         let caps = u32_at(bytes, 0x14);
         let bit = |n: u32| caps & (1 << n) != 0;
         Slot {
@@ -317,14 +382,27 @@ pub fn decode(bytes: &[u8]) -> Result<Pcie, PcieError> {
             number: (caps >> 19) as u16,
         }
     });
-    let two = (version >= 2).then(|| Two {
-        device_capabilities: u32_at(bytes, 0x24),
-        device_control: u16_at(bytes, 0x28),
-        supported_speeds: (u32_at(bytes, 0x2C) & 0xFE) as u8,
-        target_speed: Speed((u16_at(bytes, 0x30) & 0xF) as u8),
-        link_status: u16_at(bytes, 0x32),
-        slot_capabilities: u32_at(bytes, 0x34),
+    let two = (version >= 2).then(|| {
+        // The second link and slot registers only where it has them.
+        let link2 = |at| match link.is_some() {
+            true => u32_at(bytes, at),
+            false => 0,
+        };
+        Two {
+            device_capabilities: u32_at(bytes, 0x24),
+            device_control: u16_at(bytes, 0x28),
+            supported_speeds: (link2(0x2C) & 0xFE) as u8,
+            target_speed: Speed((link2(0x30) & 0xF) as u8),
+            link_status: (link2(0x30) >> 16) as u16,
+            slot_capabilities: match slot_implemented {
+                true => u32_at(bytes, 0x34),
+                false => 0,
+            },
+        }
     });
+    if let (Some(link), Some(fastest)) = (&mut link, two.and_then(|t| t.max_speed())) {
+        link.max_speed = fastest;
+    }
     Ok(Pcie {
         version: version.min(2),
         port,
@@ -338,12 +416,15 @@ pub fn decode(bytes: &[u8]) -> Result<Pcie, PcieError> {
 
 /// Reads and decodes the capability at `offset` of the function's
 /// configuration space: as many of its bytes as lie below 0x100, at most
-/// [`V2_BYTES`].
+/// [`V2_BYTES`]. An offset at or past 0x100 is refused, with nothing read.
 pub fn read(
     access: &impl ConfigRegionAccess,
     address: PciAddress,
     offset: u16,
 ) -> Result<Pcie, PcieError> {
+    if offset >= CONFIG_END {
+        return Err(PcieError::BadOffset(offset));
+    }
     let mut bytes = [0u8; V2_BYTES];
     let start = offset & 0xFC;
     let len = usize::from(CONFIG_END.saturating_sub(start)).min(V2_BYTES);
