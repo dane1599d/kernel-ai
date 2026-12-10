@@ -176,3 +176,301 @@ fn one_label_with_a_port_is_an_intranet_host() {
         searched(s);
     }
 }
+
+#[test]
+fn white_space_never_sends_a_password_to_the_engine() {
+    for s in [
+        "admin:correct horse battery staple@router.lan",
+        "admin:p\tss@router.lan",
+        "admin:p\u{a0}ss@router.lan",
+        "admin:hunter2@router.lan/my page",
+        "admin:hunter2@router.lan is it",
+        // Wide or invisible space at the ends goes, as a plain space does.
+        "admin:hunter2@router.lan\u{a0}",
+        "admin:hunter2@router.lan\u{3000}",
+        "admin:hunter2@router.lan\u{200B}",
+        "\u{a0}admin:hunter2@router.lan",
+        "\u{FEFF}admin:hunter2@router.lan",
+        // A host typed first keeps an `@` in its path only when it opens.
+        "example.com:8080/x:y@z.test and more",
+    ] {
+        refused(s, Refused::Credentials);
+    }
+    assert_eq!(nav("\u{a0}example.com\u{200B}"), "https://example.com/");
+    // Near misses: a space in the user, or at the start of the password, is
+    // a sentence.
+    for s in [
+        "error: user@example.com not found",
+        "RE: lunch@noon",
+        "how to log in: admin@router",
+        "Q: who is @someone",
+    ] {
+        searched(s);
+    }
+}
+
+#[test]
+fn a_password_is_refused_before_a_host_the_bar_would_not_open() {
+    for s in [
+        "admin:hunter2@router",
+        "pi:raspberry@raspberrypi",
+        "admin:x@db/app",
+        "jdbc:mysql://root:pw@db/app",
+        "admin:x@router.lan.",
+        "admin:x@192.168.1.1.",
+        "admin:x@my_nas.lan",
+        "admin:x@router.lan:",
+        "admin:x@router:99999",
+        "admin:x@router:22",
+        "admin:x@router\\x",
+        ":hunter2@router",
+        "from:alice@example.com",
+    ] {
+        refused(s, Refused::Credentials);
+    }
+    // A user that starts with a digit, then one bare word: a time and a place.
+    for s in ["10:30@office", "10:30@office."] {
+        searched(s);
+    }
+}
+
+#[test]
+fn a_password_never_opens_a_host_named_after_its_user() {
+    for s in [
+        "admin:1234/abc@router.lan",
+        "root:2024#Secure@db.internal",
+        "admin:1234?x@router.lan",
+        "devbox:8080/x:y@z.test",
+    ] {
+        refused(s, Refused::Credentials);
+    }
+    // A host typed by its name first keeps an `@` in its path.
+    assert_eq!(
+        nav("router.lan:1234/abc@evil.test"),
+        "https://router.lan:1234/abc@evil.test"
+    );
+    assert_eq!(nav("localhost:3000/@me"), "https://localhost:3000/@me");
+}
+
+#[test]
+fn any_at_after_the_colon_can_end_a_password() {
+    for s in [
+        "admin:hunter2@router.lan/@scope/pkg",
+        "admin:hunter2@router.lan/?e=me@x.test",
+        "admin:hunter2@router.lan@",
+        "admin:p@ss@router.lan/@x",
+    ] {
+        refused(s, Refused::Credentials);
+    }
+    // Near misses: no `:` before an `@`, so no password.
+    for s in [
+        "me@router.lan:8080",
+        "me@router.lan:8080/x",
+        "git@github.com:x/y",
+    ] {
+        searched(s);
+    }
+}
+
+#[test]
+fn a_label_takes_only_a_port_a_server_is_typed_with() {
+    for (s, href) in [
+        ("devbox:80", "https://devbox:80/"),
+        ("devbox:1024", "https://devbox:1024/"),
+        ("db:5432/x", "https://db:5432/x"),
+    ] {
+        assert_eq!(nav(s), href, "{s}");
+    }
+    // Near misses: a verse, a version, a status, a count.
+    for s in [
+        "john3:16",
+        "jer29:11",
+        "postgres:16",
+        "node:20",
+        "python:3",
+        "chapter:12",
+        "error:404",
+        "x:1",
+        "devbox:0",
+        "devbox:442",
+        "devbox:1023",
+    ] {
+        searched(s);
+    }
+}
+
+#[test]
+fn a_scheme_name_with_a_port_is_not_an_intranet_host() {
+    for s in [
+        "sip:5060",
+        "sips:5061",
+        "xmpp:5222",
+        "irc:6667",
+        "ssh:2222",
+        "git:9418",
+        "news:8080",
+        "urn:8080",
+        "callto:8080",
+        // r406: `jar:`, `intent:`, `chrome:` and `kai:` are searched, with
+        // digits after them too.
+        "jar:8080",
+        "intent:8080",
+        "chrome:8080",
+        "kai:8080",
+        // Any case.
+        "TEL:911",
+        "TEL:5060",
+        "Tel:8080",
+        "SMS:8080",
+        "MAILTO:8080",
+        "SSH:2222",
+    ] {
+        searched(s);
+    }
+    // A blocked scheme stays blocked in a host and port's dress.
+    for s in [
+        "javascript:0",
+        "about:80",
+        "javascript:8080",
+        "about:8080",
+        "data:1024",
+        "file:443",
+        "view-source:8080",
+        "vbscript:8080",
+        "blob:8080",
+        "filesystem:8080",
+    ] {
+        refused(s, Refused::Blocked);
+    }
+}
+
+#[test]
+fn more_local_path_shapes_are_refused() {
+    for s in [
+        "\u{a0}/Users/alice/x",
+        "\u{3000}/Users/alice",
+        "\u{200B}/Users/alice",
+        "\u{FEFF}C:\\Users\\alice",
+        "\u{a0}C:\\Users\\alice",
+        "~alice/notes",
+        "~alice/",
+        "./x",
+        "../x",
+        "./secrets/passwords.txt",
+        "../Documents/tax.pdf",
+        "%USERPROFILE%\\Documents\\tax.pdf",
+        "%USERPROFILE%/Documents",
+        "$HOME/x",
+        "$HOME\\x",
+        "${HOME}/x",
+        "\\Users\\alice\\Documents\\tax.pdf",
+        "\\Program Files\\x",
+        // Each of a name's characters after `/`.
+        "/_private/x",
+        "/$HOME",
+        "/-x",
+        "/~",
+        "/.env",
+    ] {
+        refused(s, Refused::Blocked);
+    }
+    // Near misses: no folder's name follows.
+    for s in [
+        "~5/10",
+        "$5/month",
+        "$HOME",
+        "%20",
+        "%%/x",
+        "\\x",
+        "\\alpha",
+        "Documents/tax.pdf",
+    ] {
+        searched(s);
+    }
+}
+
+#[test]
+fn no_password_shape_is_searched_or_opened() {
+    let users = [
+        "admin",
+        "ADMIN",
+        "",
+        "root",
+        "pi",
+        "web-admin",
+        "user_1",
+        "alice@corp.test",
+    ];
+    let passwords = [
+        "hunter2",
+        "",
+        "p@ss",
+        "p/ss",
+        "p?ss",
+        "p#ss",
+        "p:ss",
+        "p\\ss",
+        "123456",
+        "correct horse",
+        "p\tss",
+        "p\u{a0}ss",
+        "1234/abc",
+        "2024#Secure",
+        "80?x",
+    ];
+    let hosts = [
+        "router.lan",
+        "ROUTER.LAN",
+        "192.168.1.1",
+        "[::1]",
+        "[fe80::1]:8080",
+        "localhost",
+        "localhost:3000",
+        "router.lan:8080",
+        "router",
+        "router:8080",
+        "router:22",
+        "router:99999",
+        "router.lan:",
+        "router.lan.",
+        "192.168.1.1.",
+        "my_nas.lan",
+        "raspberrypi",
+        "db",
+        "xn--bcher-kva.de",
+        "bücher.de",
+    ];
+    let around = [
+        "{}",
+        "{}/setup",
+        "{}/@scope/pkg",
+        "{}/?e=me@x.test",
+        "{}?a=1",
+        "{}#x",
+        "{}\\x",
+        "{}/my page",
+        "{} is it",
+        "  {}\t",
+        "\u{a0}{}",
+        "{}\u{a0}",
+        "\u{200B}{}",
+        "{}\u{200B}",
+        "\u{FEFF}{}",
+        "{}\u{3000}",
+        "jdbc:mysql://{}/app",
+    ];
+    let tpl = t();
+    let mut n = 0;
+    for a in around {
+        for u in users {
+            for p in passwords {
+                for h in hosts {
+                    let s = a.replace("{}", &format!("{u}:{p}@{h}"));
+                    assert_eq!(decide(&s, &tpl).err(), Some(Refused::Credentials), "{s:?}");
+                    n += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(n, 17 * 8 * 15 * 20);
+}

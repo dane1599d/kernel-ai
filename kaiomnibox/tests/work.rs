@@ -51,6 +51,11 @@ fn refusals_ask_for_nothing() {
         "admin:hunter2@router.lan".into(),
         "/Users/alice/My Documents/tax 2025.pdf".into(),
         "\\\\fileserver\\hr\\x".into(),
+        "admin:correct horse battery staple@router.lan".into(),
+        "admin:hunter2@router.lan/@scope/pkg".into(),
+        "\u{a0}admin:hunter2@router".into(),
+        "~alice/notes".into(),
+        "$HOME/Documents/tax.pdf".into(),
     ] {
         assert_eq!(asked(|| assert!(decide(&s, &tpl).is_err())), 0, "{:.20}", s);
     }

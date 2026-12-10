@@ -11,9 +11,10 @@ publish = false
 # was a guess, for HTTPS-first); spaces, a leading "?" and everything else go to
 # search, built from the caller's template with the query percent-encoded.
 # javascript:, data:, file:, view-source: and their kin typed in the bar are
-# refused, never navigated; so are local paths and user:password@host, which are
-# never searched either. Parsing is weburl's. no_std with alloc; host-tested
-# only, no browser code uses it yet.
+# refused, never navigated; so are local paths and user:password@host (the
+# shapes are in src/lib.rs), which are never searched either unless asked for
+# with a leading "?". Parsing is weburl's. no_std with alloc; host-tested only,
+# no browser code uses it yet.
 [lib]
 doctest = false
 
