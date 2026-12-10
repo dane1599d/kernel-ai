@@ -14,6 +14,8 @@ use crate::regs::*;
 use crate::stream::{self, Format};
 use crate::verb::{self, Device, Kind, PIN_HP_ENABLE, PIN_OUT_ENABLE, Response, Verb, param};
 
+mod restart;
+
 /// The controller's registers at their own offsets and widths.
 pub trait Regs {
     fn read8(&self, offset: u64) -> u8;
@@ -57,8 +59,6 @@ const CODEC_WAKE_NS: u64 = 100_000_000;
 pub const VERB_BUDGET: u32 = 4096;
 
 const BRING_UP_OVER: &str = "over 4096 commands in one bring-up";
-const RESTART_OVER: &str = "over 4096 commands restarting the rings";
-const NOT_THE_VENDOR: &str = "after the rings restarted, the vendor read back is not the codec's";
 
 /// Unsolicited responses held for [`Controller::next_unsolicited`]; later
 /// ones are counted in [`Controller::unsolicited_dropped`] and lost.
@@ -116,9 +116,11 @@ pub struct Controller<H: Host, R: Regs> {
     corb_wp: u16,
     rirb_rp: u16,
     codec: u8,
-    /// The codec's vendor as [`Controller::open`] read it, which
-    /// [`Controller::restart_rings`] reads again.
+    /// The codec's vendor and its root's node count (NODE_COUNT) as
+    /// [`Controller::open`] read them, which [`Controller::restart_rings`]
+    /// reads again.
     vendor: u32,
+    nodes: u32,
     /// The stream descriptor programmed, from its reset on; the teardown
     /// stops and clears it.
     stream: Option<u8>,
@@ -155,6 +157,7 @@ impl<H: Host, R: Regs> Controller<H, R> {
             rirb_rp: 0,
             codec: 0,
             vendor: 0,
+            nodes: 0,
             stream: None,
             interrupts: false,
             rings_on: false,
@@ -209,7 +212,9 @@ impl<H: Host, R: Regs> Controller<H, R> {
         self.start_rings()?;
         let vendor = self.verb(0, Verb::get_parameter(param::VENDOR_ID))?;
         self.vendor = vendor;
-        let group = graph::audio_function_group(self)?;
+        let nodes = self.verb(0, Verb::get_parameter(param::NODE_COUNT))?;
+        self.nodes = nodes;
+        let group = graph::function_group_under(self, nodes)?;
         let path = graph::output_path(self, &group)?;
         let format = Format::STEREO_48K_16;
         self.open_path(&group, &path, format)?;
@@ -534,62 +539,6 @@ impl<H: Host, R: Regs> Controller<H, R> {
     pub fn disable_unsolicited(&mut self) {
         let gctl = self.regs.read32(GCTL);
         self.regs.write32(GCTL, gctl & !GCTL_UNSOL);
-    }
-
-    /// Starts the rings again once a command went unanswered and stopped
-    /// them ([`Controller::command`]), for a caller that services the jacks
-    /// on: a codec that missed a command (across a power transition, say)
-    /// may answer the next round's. The unsolicited responses held are let
-    /// go, as the round's reads find each pin's state. An answer that came
-    /// while the rings were stopped should have been dropped by the
-    /// controller; one that held it, and wrote it once the RIRB ran again,
-    /// would hand it to the next command, and each later answer a command
-    /// late for one round, with no tag to tell. So what the RIRB holds once
-    /// the rings run is passed over, and what comes in one answer's wait
-    /// (10 ms) after, the rings running: a controller may write what it held
-    /// some microseconds on, not at once. Then the codec is asked its vendor
-    /// (VENDOR_ID on node 0), and the rings run on through one more answer's
-    /// wait, what came in it passed over too: an answer the codec gave late,
-    /// the vendor's own if another was taken for it, comes there and not in
-    /// the round. A vendor other than the one [`Controller::open`]
-    /// read is an error, and the rings are left running: a stop would have
-    /// the controller hold one more late answer. It does nothing while the
-    /// rings run, and nothing after [`Controller::stop`] or a failed
-    /// bring-up: that stop is for good. If they do not start, they are
-    /// stopped again.
-    pub fn restart_rings(&mut self) -> Result<(), Error> {
-        if !self.unanswered || self.rings_on {
-            return Ok(());
-        }
-        if let Err(e) = self.start_rings() {
-            let _ = self.stop_rings();
-            return Err(e);
-        }
-        self.unanswered = false;
-        self.renew_budget(RESTART_OVER);
-        // What a controller that held answers wrote as the RIRB ran, and
-        // what it writes in the answer's wait after.
-        self.poll_responses()?;
-        self.pass_over_a_wait()?;
-        // Unanswered, the command stops the rings and leaves them to restart.
-        let vendor = self.command(0, Verb::get_parameter(param::VENDOR_ID))?;
-        // One more answer's wait, the rings running: a late answer comes here.
-        self.pass_over_a_wait()?;
-        if vendor != self.vendor {
-            return Err(Error::Codec(NOT_THE_VENDOR));
-        }
-        Ok(())
-    }
-
-    /// Polls the RIRB through one answer's wait (10 ms), then once more:
-    /// what comes is passed over, and unsolicited responses held.
-    fn pass_over_a_wait(&mut self) -> Result<(), Error> {
-        let start = self.host.now_ns();
-        while self.host.now_ns().wrapping_sub(start) <= RESPONSE_NS {
-            self.poll_responses()?;
-            core::hint::spin_loop();
-        }
-        self.poll_responses()
     }
 
     /// Reads what the RIRB holds with no command waiting: unsolicited

@@ -105,7 +105,16 @@ impl FunctionGroup {
 
 /// The root node's first audio function group (a modem group is passed over).
 pub fn audio_function_group(codec: &mut dyn Codec) -> Result<FunctionGroup, Error> {
-    let (first, count) = verb::node_count(codec.verb(0, Verb::get_parameter(param::NODE_COUNT))?);
+    let nodes = codec.verb(0, Verb::get_parameter(param::NODE_COUNT))?;
+    function_group_under(codec, nodes)
+}
+
+/// [`audio_function_group`], given the root's NODE_COUNT answer `nodes`.
+pub(crate) fn function_group_under(
+    codec: &mut dyn Codec,
+    nodes: u32,
+) -> Result<FunctionGroup, Error> {
+    let (first, count) = verb::node_count(nodes);
     for nid in first..first.saturating_add(count) {
         let kind = codec.verb(nid, Verb::get_parameter(param::FUNCTION_GROUP_TYPE))?;
         if (kind & 0xFF) as u8 == AUDIO_FUNCTION_GROUP {
