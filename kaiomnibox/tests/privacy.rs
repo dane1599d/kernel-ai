@@ -37,8 +37,9 @@ fn a_password_typed_before_a_host_is_refused_never_searched() {
         // An empty user or password is still the shape.
         "admin:@router.lan",
         ":hunter2@router.lan",
-        // Any `@` after the `:` can end the password; a `/`, `?` or `#` in it
-        // hides nothing.
+        // Any `@` after the `:` can end the password, but one right after
+        // white space, which starts a handle (`site:twitter.com @nasa`); a
+        // `/`, `?` or `#` in it hides nothing.
         "admin:p@ss@router.lan",
         "admin:p/ss@router.lan",
         "admin:p?ss@router.lan",
@@ -477,14 +478,16 @@ fn no_password_shape_is_searched_or_opened() {
 }
 
 #[test]
-fn invisible_format_characters_go_from_the_ends_and_end_a_host() {
-    // Each is trimmed as U+200B is, and ends a password's host: what Windows
-    // puts before a path copied from a file's Security tab, the bidi marks,
-    // the joiners and the soft hyphen.
+fn invisible_format_characters_go_from_the_ends_and_hide_no_host() {
+    // Each is trimmed, and skipped in a password's host (rc306: it ended the
+    // host before): what Windows puts before a path copied from a file's
+    // Security tab, the bidi marks, the joiners, the soft hyphen, the
+    // zero-width space and the BOM.
     let marks = [
         '\u{AD}', '\u{61C}', '\u{180E}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}',
         '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2061}',
         '\u{2062}', '\u{2063}', '\u{2064}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+        '\u{200B}', '\u{FEFF}',
     ];
     for m in marks {
         for s in [
@@ -504,7 +507,12 @@ fn invisible_format_characters_go_from_the_ends_and_end_a_host() {
         ] {
             refused(&s, Refused::Blocked);
         }
-        assert_eq!(nav(&format!("{m}example.com{m}")), "https://example.com/");
+        // A bidi override never opens (rule 5, rc306); the other marks do.
+        if matches!(m, '\u{202D}' | '\u{202E}') {
+            searched(&format!("{m}example.com{m}"));
+        } else {
+            assert_eq!(nav(&format!("{m}example.com{m}")), "https://example.com/");
+        }
         // Inside a scheme's name it makes no scheme, as before: searched.
         searched(&format!("java{m}script:alert(1)"));
     }
@@ -520,6 +528,8 @@ fn an_at_after_white_space_starts_a_handle_not_a_host() {
         "TODO:call mom @home",
         "fix:typo in docs @alice",
         "lang:en @bbc.co.uk",
+        // Any white space, a no-break space too.
+        "site:x.com\u{a0}@nasa",
     ] {
         searched(s);
     }
