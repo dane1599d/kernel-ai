@@ -100,9 +100,23 @@ fn walk(
             }
             return end(&mut src, at);
         }
-        let head = Header::parse(&block, at)?;
+        let mut head = Header::parse(&block, at)?;
         at += BLOCK as u64;
-        let padded = head.size.div_ceil(BLOCK as u64) * BLOCK as u64;
+        // A pax size overrides the header's size field (POSIX), for the file
+        // or folder the pax header belongs to; the long names, labels and pax
+        // headers between keep their own. Its data, padding and the next
+        // header follow it, and it is held to the limits below as any size.
+        if !matches!(head.kind, b'L' | b'K' | b'V' | b'x' | b'X' | b'g')
+            && let Some(size) = pending.pax.as_ref().and_then(|p| p.size)
+        {
+            head.size = size;
+        }
+        // Saturating: a pax size may be near u64::MAX, and is refused (too
+        // large, or cut short) before any of it is read.
+        let padded = head
+            .size
+            .div_ceil(BLOCK as u64)
+            .saturating_mul(BLOCK as u64);
         at = at.saturating_add(padded);
         let shown = || names::shown(&head.name);
         if let Some(kind) = special(head.kind) {
@@ -167,6 +181,8 @@ fn walk(
                         });
                     }
                 } else {
+                    // A global size would stand for every later entry's: it
+                    // is refused, never applied.
                     if pax.path.is_some() || pax.linkpath.is_some() || pax.size.is_some() {
                         return Err(Error::Pax {
                             why: "a global header sets a name or a size",
@@ -202,13 +218,6 @@ fn walk(
             (None, Some(name)) => utf8(name)?,
             (None, None) => utf8(head.name.clone())?,
         };
-        if let Some(size) = pax.size
-            && size != head.size
-        {
-            return Err(Error::PaxSize {
-                name: names::shown(raw.as_bytes()),
-            });
-        }
         let name = strip_dot(&raw);
         if name.is_empty() && !raw.is_empty() && (head.kind == b'5' || raw.ends_with('/')) {
             // The archive's own root, `./` (`tar -C dir -czf x.tgz .`): not

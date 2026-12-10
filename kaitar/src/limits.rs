@@ -61,10 +61,9 @@ pub enum Error {
         field: &'static str,
         why: &'static str,
     },
-    /// A pax `size` that is not the size in the entry's own header.
-    PaxSize { name: String },
-    /// A pax header that cannot be read, is too long, or sets what is
-    /// refused (a global path or size, a sparse file).
+    /// A pax header that cannot be read (a size that is empty or not plain
+    /// digits among them), is too long, or sets what is refused (a global
+    /// path or size, a sparse file).
     Pax { why: &'static str },
     /// GNU long names and pax headers that do not lead to one entry: two of
     /// a kind in a row (a chain), both a long name and a pax path, or one at
@@ -111,7 +110,6 @@ impl fmt::Display for Error {
             Error::Number { name, field, why } => {
                 write!(f, "{name}'s {field} cannot be read: {why}")
             }
-            Error::PaxSize { name } => write!(f, "{name} gives two different sizes"),
             Error::Pax { why } => write!(f, "its extended headers cannot be read: {why}"),
             Error::Chain { why } => write!(f, "its long names are damaged: {why}"),
             Error::TooManyEntries { count, max } => {

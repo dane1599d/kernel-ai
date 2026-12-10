@@ -162,7 +162,8 @@ pub(crate) struct Pax {
 
 /// The records of a pax extended header (`"%d %s=%s\n"`, the length counting
 /// the whole record). A later record overrides an earlier one; an empty value
-/// unsets. GNU's sparse records are refused (a sparse file is not read).
+/// unsets, but for a size (`decimal`). GNU's sparse records are refused (a
+/// sparse file is not read).
 pub(crate) fn pax(mut data: &[u8]) -> Result<Pax, Error> {
     let bad = |why| Error::Pax { why };
     let mut pax = Pax::default();
@@ -193,7 +194,7 @@ pub(crate) fn pax(mut data: &[u8]) -> Result<Pax, Error> {
         match key {
             b"path" => pax.path = (!value.is_empty()).then(|| utf8(value)).transpose()?,
             b"linkpath" => pax.linkpath = (!value.is_empty()).then(|| utf8(value)).transpose()?,
-            b"size" => pax.size = (!value.is_empty()).then(|| decimal(value)).transpose()?,
+            b"size" => pax.size = Some(decimal(value)?),
             b"mtime" => pax.mtime = (!value.is_empty()).then(|| seconds(value)).transpose()?,
             k if k.starts_with(b"GNU.sparse.") => return Err(bad("it is a sparse file")),
             _ => {}
@@ -202,12 +203,15 @@ pub(crate) fn pax(mut data: &[u8]) -> Result<Pax, Error> {
     Ok(pax)
 }
 
-/// A pax `size`: decimal digits only.
+/// A pax `size`: decimal digits only (no sign or space), at most `u64::MAX`.
+/// Empty is refused too: POSIX has it unset the size, back to the header's,
+/// while Python's tarfile and libarchive read it as 0, and where an entry's
+/// data ends must not depend on the reader.
 fn decimal(v: &[u8]) -> Result<u64, Error> {
     let bad = Error::Pax {
         why: "a size is not a number",
     };
-    if v.len() > 20 || !v.iter().all(u8::is_ascii_digit) {
+    if v.is_empty() || v.len() > 20 || !v.iter().all(u8::is_ascii_digit) {
         return Err(bad);
     }
     core::str::from_utf8(v)

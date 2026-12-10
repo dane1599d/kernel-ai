@@ -131,19 +131,6 @@ fn sizes_that_are_negative_base_256_or_not_octal_are_refused() {
 }
 
 #[test]
-fn a_pax_size_that_is_not_the_headers_is_refused() {
-    let bytes = tar(&[pax(b'x', &[("size", "100")]), file("f", b"abc")]);
-    assert_eq!(refused(&bytes), Error::PaxSize { name: "f".into() });
-    let bytes = tar(&[pax(b'x', &[("size", "-1")]), file("f", b"abc")]);
-    assert_eq!(
-        refused(&bytes),
-        Error::Pax {
-            why: "a size is not a number"
-        }
-    );
-}
-
-#[test]
 fn bad_pax_records_are_refused() {
     let raw = |data: &[u8]| {
         tar(&[
