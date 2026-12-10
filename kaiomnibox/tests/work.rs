@@ -84,3 +84,16 @@ fn a_decision_asks_for_memory_linear_in_the_input() {
     // A short one is small.
     assert!(asked(|| assert!(decide("example.com", &tpl).is_ok())) < 1024);
 }
+
+#[test]
+fn refusals_behind_invisible_characters_ask_for_nothing() {
+    let tpl = SearchTemplate::new("https://s.test/?q=%s").unwrap();
+    for s in [
+        "\u{202A}C:\\Users\\alice\\Documents\\tax.pdf",
+        "admin:hunter2@router.lan\u{200E}",
+        "admin:hunter2@router\u{2060}x",
+        "élodie:secret@nas",
+    ] {
+        assert_eq!(asked(|| assert!(decide(s, &tpl).is_err())), 0, "{s:?}");
+    }
+}

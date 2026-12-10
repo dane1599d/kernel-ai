@@ -2,34 +2,46 @@
 //!
 //! The rules, in order:
 //!
-//! 1. White space, control characters up to space, and the invisible U+200B
-//!    and U+FEFF that pasted text carries go from both ends. Nothing left is
-//!    [`Refused::Empty`]; more than [`MAX_INPUT`] bytes is [`Refused::TooLong`],
-//!    said before the text is read.
+//! 1. White space, control characters up to space, and the invisible format
+//!    characters that pasted text carries (U+00AD, U+061C, U+180E,
+//!    U+200B-U+200F, U+202A-U+202E, U+2060-U+2064, U+2066-U+2069 and U+FEFF)
+//!    go from both ends. Nothing left is [`Refused::Empty`]; more than
+//!    [`MAX_INPUT`] bytes is [`Refused::TooLong`], said before the text is read.
 //! 2. A local path is [`Refused::Blocked`], spaces and all: it is the `file:`
 //!    case typed without its scheme, and its folder and file names are not the
 //!    search engine's. A path is one or more `/` then a name (a letter, digit,
-//!    `.`, `_`, `-`, `~` or `$`); `~/` or `~user/`; `./` or `../`; a drive
-//!    letter then `:\` or `:/`; `\\` (UNC, `\\?\` and `\\.\` too); `\` then a
-//!    name then `\` (`\Users\alice\…`); or an environment variable, `%NAME%`,
-//!    `${NAME}` or `$NAME`, then `/` or `\`. `c:foo` is not one, and neither
-//!    is a lone `/`, `/` then a space, `~alice`, `$HOME` or `\frac{1}{2}`: no
-//!    folder's name follows, so nothing private is sent, and they go on to be
-//!    searched.
+//!    `.`, `_`, `-`, `~` or `$`); `~/` or `~user/`; `./` or `../`, then a name
+//!    after any more `/`; a drive letter then `:\` or `:/`; `\\` (UNC, `\\?\`
+//!    and `\\.\` too); `\` then a name then `\` with no space right before it
+//!    (`\Users\alice\…`, `\Program Files\…`); or an environment variable,
+//!    `%NAME%`, `${NAME}`, or `$NAME` for HOME, USERPROFILE, APPDATA,
+//!    LOCALAPPDATA, TEMP, TMP, TMPDIR, PWD or XDG_… in any case, then `/` or
+//!    `\`. `c:foo` is not one, and neither is a lone `/`, `/` then a space,
+//!    `~alice`, `$HOME`, `./ vs ../` or `\frac{1}{2}`: no folder's name
+//!    follows, so nothing private is sent, and they go on to be searched. Nor
+//!    are `\alpha \beta` and `\n vs \r\n` (LaTeX and escapes) or `$BTC/USD`
+//!    (cashtags), searched far more often than typed as paths.
 //! 3. A scheme at the front (`name:`, found the way the URL parser finds it,
 //!    tabs and newlines inside ignored, any case) that is `javascript`, `data`,
 //!    `file`, `view-source` or another script-bearing or local one is
 //!    [`Refused::Blocked`], whatever follows. `http` and `https` are parsed as
-//!    typed, and kept. A name with `//` after it, or `ftp`, `ws`, `wss`, `mailto`,
-//!    `tel`, is [`Refused::Unsupported`]. `localhost:8080`, `example.com:80` and
-//!    `devbox:8080` are a host and a port, not a scheme.
+//!    typed, and kept. A name with `//` after it, or `ftp`, `ws`, `wss`,
+//!    `mailto`, `tel` or `sms`, is [`Refused::Unsupported`], unless a port
+//!    follows the `:` (digits, then nothing or a `/`, `?` or `#`): that is a
+//!    host and a port, not a scheme, and goes on to rule 4 (`localhost:8080`,
+//!    `example.com:80` and `devbox:8080` open; `tel:5060` is searched, as a
+//!    scheme's name is not a host's).
 //! 4. Otherwise: a leading `?` is a search for what follows, whatever it is.
 //!    A password (below) is [`Refused::Credentials`], unless a host the bar
 //!    opens by its name comes first and nothing inside is white space or a
 //!    control character: then the `@` is in that host's path
-//!    (`example.com:8080/x:y@z.test` opens `example.com`). Any white space or
-//!    control character inside is a search. `localhost`, an IPv4 or bracketed
-//!    IPv6 literal, or `name.tld` (a dot, plain labels, a last label of two or
+//!    (`example.com:8080/x:y@z.test` opens `example.com`). A one-label host is
+//!    not such a name, as it may be the password's user
+//!    (`admin:1234/abc@router.lan`), so one with an `@` then a host's shape in
+//!    its path is refused too: `devbox:8080/@me` and `verdaccio:4873/@acme/ui`
+//!    (typed with `https://`, they open). Any white space or control
+//!    character inside is a search. `localhost`, an IPv4 or bracketed IPv6
+//!    literal, or `name.tld` (a dot, plain labels, a last label of two or
 //!    more characters that is not all digits), each with an optional `:port`,
 //!    or one plain ASCII label with a port (`devbox:8080`: see below), each
 //!    then a path, query or fragment, is `https://` and what was typed.
@@ -41,17 +53,21 @@
 //! `:`, with no white space in it (`how to log in: admin@router` is a
 //! sentence). The password does not start with white space (`RE: lunch@noon`)
 //! and may hold anything after that: spaces, `@`, `/`, `?` and `#`. The host
-//! follows any `@` after that `:`, up to a `/`, `?`, `#`, `@`, `\`, white space
-//! or control character, and need not be one the bar would open: one it
-//! opens; any `[` literal; `localhost`, an IPv4 shape or a dotted name (`_`
-//! allowed: `my_nas.lan`), with one trailing dot dropped and an empty or any
-//! digits port; or one plain ASCII label (a letter, then letters, digits, `-`
-//! and `_`: `router`) with a port, or without one after a user that is empty or
-//! starts with a letter (`10:30@office` is a time and a place, and searched).
-//! Other text of that shape, `from:alice@example.com` and
-//! `sip:alice@example.com`, is refused too. A non-ASCII single label
-//! (`ルーター`) or a dotted number that is not an IPv4 shape (`192.168.1`) is
-//! not such a host.
+//! follows any `@` after that `:` with no white space right before it (an `@`
+//! after a space starts a handle: `site:twitter.com @nasa` and
+//! `Subject:Hello @team` are searched, and so is a password that ends in a
+//! space), up to a `/`, `?`, `#`, `@`, `\`, white space, control or invisible
+//! (rule 1) character, and need not be one the bar would open: one it opens;
+//! any `[` literal; `localhost`, an IPv4 shape or a dotted name (`_` allowed:
+//! `my_nas.lan`), with one trailing dot dropped and an empty or any digits
+//! port; or one plain ASCII label (a letter, then letters, digits, `-` and
+//! `_`: `router`) with a port, or without one after a user that is empty or
+//! starts with a letter of any script (`élodie:secret@nas`; `10:30@office` is
+//! a time and a place, and searched). Other text of that shape is refused
+//! too: `from:alice@example.com`, `sip:alice@example.com`, and `time:10@home`
+//! and `python:@property`, which are `admin:@router`'s shape. A non-ASCII
+//! single label (`ルーター`) or a dotted number that is not an IPv4 shape
+//! (`192.168.1`) is not such a host.
 //!
 //! The one-label host is how an intranet machine is typed: a letter, then
 //! ASCII letters, digits and inner `-`, with a port of digits only that a
@@ -237,18 +253,24 @@ fn is_local_path(s: &str) -> bool {
     let drive =
         b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
     let rooted = s.starts_with('/') && s.trim_start_matches('/').starts_with(name_char);
-    // `\Users\alice`: a name, then another `\`, which `\frac{1}{2}` does not have.
+    // `\Users\alice`: a name, then another `\` with no space right before it,
+    // which `\frac{1}{2}`, `\alpha \beta` and `\n vs \r\n` do not have.
     let backslashed = s.strip_prefix('\\').is_some_and(|r| {
+        let next = r.trim_start_matches(|c| name_char(c) || c == ' ');
         r.starts_with(name_char)
-            && r.trim_start_matches(|c| name_char(c) || c == ' ')
-                .starts_with('\\')
+            && next.starts_with('\\')
+            && !r[..r.len() - next.len()].ends_with(' ')
+    });
+    // `./x`, `../x` and `..//x`, not `./ vs ../`.
+    let relative = ["./", "../"].iter().any(|p| {
+        s.strip_prefix(p)
+            .is_some_and(|r| r.trim_start_matches('/').starts_with(name_char))
     });
     drive
         || rooted
         || backslashed
         || s.starts_with("\\\\")
-        || s.starts_with("./")
-        || s.starts_with("../")
+        || relative
         || is_home(s)
         || is_variable(s)
 }
@@ -267,7 +289,8 @@ fn is_home(s: &str) -> bool {
 
 /// `%NAME%`, `${NAME}` or `$NAME`, then `/` or `\`: a folder an environment
 /// variable names. A name is an ASCII letter or `_`, then letters, digits and
-/// `_` (`$5/month` is a price).
+/// `_` (`$5/month` is a price); a bare `$NAME` is only a [`folder_variable`]
+/// (`$BTC/USD` is a pair of cashtags).
 fn is_variable(s: &str) -> bool {
     /// What follows a variable's name at the front of `r`, if one is there.
     fn name(r: &str) -> Option<&str> {
@@ -279,9 +302,28 @@ fn is_variable(s: &str) -> bool {
     } else if let Some(r) = s.strip_prefix("${") {
         name(r).and_then(|r| r.strip_prefix('}'))
     } else {
-        s.strip_prefix('$').and_then(name)
+        s.strip_prefix('$')
+            .and_then(|r| name(r).filter(|a| folder_variable(&r[..r.len() - a.len()])))
     };
     after.is_some_and(|r| r.starts_with(['/', '\\']))
+}
+
+/// The variables a bare `$NAME/` is a folder for, in any case (PowerShell's
+/// `$home\Documents`): HOME, USERPROFILE, APPDATA, LOCALAPPDATA, TEMP, TMP,
+/// TMPDIR, PWD and XDG_ then a name.
+fn folder_variable(name: &str) -> bool {
+    const NAMES: [&str; 8] = [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "PWD",
+    ];
+    let xdg = name.len() > 4 && name.as_bytes()[..4].eq_ignore_ascii_case(b"XDG_");
+    xdg || NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
 }
 
 const SCHEME_MAX: usize = 16;
@@ -400,10 +442,29 @@ fn is_host_like(authority: &str, labels: bool) -> bool {
         || (labels && is_label(host) && is_server_port(port))
 }
 
+/// Invisible format characters that pasted text carries: the soft hyphen,
+/// the Arabic letter mark, the Mongolian vowel separator, the zero-width
+/// space, joiners and direction marks, the bidi embeddings, overrides and
+/// isolates (Windows puts U+202A before a path copied from a file's
+/// Security tab), the word joiner and invisible operators, and the BOM.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}'
+            | '\u{61C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 /// Taken off both ends: space and the control characters below it, white
-/// space, and the invisible U+200B and U+FEFF that pasted text carries.
+/// space, and the [`invisible`] characters.
 fn trimmed(c: char) -> bool {
-    c <= ' ' || c.is_whitespace() || matches!(c, '\u{200B}' | '\u{FEFF}')
+    c <= ' ' || c.is_whitespace() || invisible(c)
 }
 
 /// White space or a control character: text with one inside is not a URL.
@@ -420,11 +481,15 @@ fn has_password(text: &str) -> bool {
     if user.contains(char::is_whitespace) || after.starts_with(char::is_whitespace) {
         return false;
     }
-    let lettered = user.is_empty() || user.starts_with(|c: char| c.is_ascii_alphabetic());
+    let lettered = user.is_empty() || user.starts_with(char::is_alphabetic);
     after.match_indices('@').any(|(i, _)| {
+        // `site:twitter.com @nasa`: an `@` after white space starts a handle.
+        if after[..i].ends_with(char::is_whitespace) {
+            return false;
+        }
         let rest = &after[i + 1..];
         let end = rest
-            .find(|c: char| matches!(c, '/' | '?' | '#' | '@' | '\\') || spaced(c))
+            .find(|c: char| matches!(c, '/' | '?' | '#' | '@' | '\\') || spaced(c) || invisible(c))
             .unwrap_or(rest.len());
         is_password_host(&rest[..end], lettered)
     })

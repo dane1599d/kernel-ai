@@ -37,7 +37,8 @@ fn a_password_typed_before_a_host_is_refused_never_searched() {
         // An empty user or password is still the shape.
         "admin:@router.lan",
         ":hunter2@router.lan",
-        // The last `@` ends the password; a `/`, `?` or `#` in it hides nothing.
+        // Any `@` after the `:` can end the password; a `/`, `?` or `#` in it
+        // hides nothing.
         "admin:p@ss@router.lan",
         "admin:p/ss@router.lan",
         "admin:p?ss@router.lan",
@@ -473,4 +474,159 @@ fn no_password_shape_is_searched_or_opened() {
         }
     }
     assert_eq!(n, 17 * 8 * 15 * 20);
+}
+
+#[test]
+fn invisible_format_characters_go_from_the_ends_and_end_a_host() {
+    // Each is trimmed as U+200B is, and ends a password's host: what Windows
+    // puts before a path copied from a file's Security tab, the bidi marks,
+    // the joiners and the soft hyphen.
+    let marks = [
+        '\u{AD}', '\u{61C}', '\u{180E}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}',
+        '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2061}',
+        '\u{2062}', '\u{2063}', '\u{2064}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    ];
+    for m in marks {
+        for s in [
+            format!("admin:hunter2@router.lan{m}"),
+            format!("admin:hunter2@router{m}"),
+            format!("{m}admin:hunter2@router"),
+            format!("admin:hunter2@router.lan{m}/x"),
+            format!("admin:hunter2@router{m}x"),
+        ] {
+            refused(&s, Refused::Credentials);
+        }
+        for s in [
+            format!("{m}/Users/alice/tax.pdf"),
+            format!("{m}C:\\Users\\alice\\Documents\\tax.pdf"),
+            format!("{m}javascript:alert(1)"),
+            format!("{m}{m}data:text/html,x{m}"),
+        ] {
+            refused(&s, Refused::Blocked);
+        }
+        assert_eq!(nav(&format!("{m}example.com{m}")), "https://example.com/");
+        // Inside a scheme's name it makes no scheme, as before: searched.
+        searched(&format!("java{m}script:alert(1)"));
+    }
+}
+
+#[test]
+fn an_at_after_white_space_starts_a_handle_not_a_host() {
+    for s in [
+        "site:twitter.com @nasa",
+        "Subject:Hello @team",
+        "site:x.com with @elonmusk today",
+        "filter:links @nytimes",
+        "TODO:call mom @home",
+        "fix:typo in docs @alice",
+        "lang:en @bbc.co.uk",
+    ] {
+        searched(s);
+    }
+    // White space elsewhere in a password does not hide it.
+    for s in [
+        "admin:correct horse@router.lan",
+        "admin:p @ss@router.lan",
+        "admin:x y\u{a0}z@router",
+    ] {
+        refused(s, Refused::Credentials);
+    }
+    // What is left: an `@` right after the `:` or a word, `admin:@router`'s
+    // and `from:alice@example.com`'s shapes, is refused.
+    for s in [
+        "time:10@home",
+        "python:@property",
+        "css:@media query",
+        "npm:@babel/core",
+        "from:@elonmusk",
+        "Contact:john@example.com for details",
+    ] {
+        refused(s, Refused::Credentials);
+    }
+}
+
+#[test]
+fn a_user_that_starts_with_a_letter_of_any_script_takes_a_bare_host() {
+    for s in [
+        "élodie:secret@nas",
+        "админ:пароль@router",
+        "Ñandú:x@nas",
+        "管理者:pw@nas",
+        "Ωmega:pw@db",
+    ] {
+        refused(s, Refused::Credentials);
+    }
+    // A digit of any script is not a letter: a time and a place.
+    for s in ["10:30@office", "١٠:٣٠@office", "１０:30@office"] {
+        searched(s);
+    }
+}
+
+#[test]
+fn latex_cashtags_and_a_bare_dot_slash_are_not_paths() {
+    for s in [
+        "\\alpha \\beta",
+        "\\n vs \\r\\n",
+        "\\le \\ge",
+        "\\usepackage \\begin{document}",
+        "\\d \\w regex",
+        "$BTC/USD",
+        "$BTC/USD price",
+        "$AAPL/$MSFT",
+        "$ETH/BTC chart",
+        "$SPY/$QQQ ratio",
+        "./ vs ../",
+        "../ meaning",
+        "./",
+        "../",
+    ] {
+        searched(s);
+    }
+    // Still paths: no space before the second `\` (so `\alpha\beta` too), a
+    // folder's variable in any case, `%NAME%` and `${NAME}` for any name, and
+    // a name after `./` or `../` and any more `/`.
+    for s in [
+        "\\Users\\alice\\My Documents\\x",
+        "\\alpha\\beta",
+        "$HOME/x",
+        "$home\\Documents",
+        "$Temp/x",
+        "$TMP/x",
+        "$TMPDIR/x",
+        "$PWD/x",
+        "$APPDATA\\x",
+        "$USERPROFILE\\Documents",
+        "$LOCALAPPDATA\\Temp",
+        "$XDG_CONFIG_HOME/kai",
+        "${BTC}/x",
+        "%BTC%\\x",
+        "./.env",
+        "../../x",
+        "./~x",
+        "..//etc/passwd",
+    ] {
+        refused(s, Refused::Blocked);
+    }
+}
+
+#[test]
+fn a_one_label_hosts_path_keeps_no_password_shape() {
+    // The trade-off of `a_password_never_opens_a_host_named_after_its_user`:
+    // `devbox` may be the user of `devbox:8080/@me`.
+    for s in ["devbox:8080/@me", "verdaccio:4873/@acme/ui"] {
+        refused(s, Refused::Credentials);
+    }
+    match decide("https://devbox:8080/@me", &t()) {
+        Ok(Decision::Navigate {
+            url,
+            guessed_scheme: false,
+        }) => assert_eq!(url.href(), "https://devbox:8080/@me"),
+        other => panic!("{other:?}"),
+    }
+    // Any `[` after the `@` is a host to refuse for.
+    refused("admin:pw@[oops", Refused::Credentials);
+    // `ftp`, `ws` and `wss` are scheme names too, never an intranet host.
+    for s in ["ftp:2121", "ws:8080", "wss:8443", "FTP:2121", "Wss:8443"] {
+        searched(s);
+    }
 }
