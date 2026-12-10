@@ -374,7 +374,7 @@ fn tracks_added_in_shuffle_play_this_round_and_play_next_is_next() {
     let mut want: Vec<u32> = (1..=4).filter(|&i| i != cur).chain([99]).collect();
     want.sort_unstable();
     // Everything not yet played this round is still to come, once.
-    assert!(rest.len() >= 3);
+    assert_eq!(rest, want);
     check(&p);
 }
 
@@ -503,6 +503,16 @@ fn any_run_of_operations_keeps_the_queue_whole() {
         want.sort_unstable();
         have.sort_unstable();
         assert!(have.len() <= want.len());
+        // Every track to come is in the list, each as often as it is there.
+        let mut left = want.iter();
+        assert!(
+            have.iter().all(|h| left.any(|w| w == h)),
+            "{have:?} not in {want:?}"
+        );
+        // With nothing played in this order, all of it is to come.
+        if p.current().is_none() && !p.ended() {
+            assert_eq!(have, want);
+        }
         if p.len() > 300 {
             p.clear();
         }

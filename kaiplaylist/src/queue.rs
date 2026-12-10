@@ -23,7 +23,8 @@
 //! **Play next** puts a track after the current one and after every earlier
 //! "play next" still waiting: the first added is the first to play. A move
 //! keeps that (what is waiting runs to the last earlier "play next" still after
-//! the current track); Back, a jump and turning shuffle on or off start it
+//! the current track; an ordinary track moved in among them does not count);
+//! Back, a jump and turning shuffle on or off start it
 //! over, so the next "play next" goes right after the current track.
 //!
 //! **Repeat** off stops at the end: Next returns none and the last track stays
@@ -105,6 +106,10 @@ pub struct Back {
 struct Item {
     slot: u64,
     id: TrackId,
+    /// The `Queue::stamp` this track was put in with by `play_next` (0: it
+    /// was not). Only a track stamped with the current one is waiting; it
+    /// fits in the padding after `id`, so entries stay 16 bytes.
+    stamp: u32,
 }
 
 /// The play queue.
@@ -129,6 +134,10 @@ pub struct Queue {
     /// `start`) a new `play_next` goes after: up to the last earlier one
     /// still waiting.
     waiting: usize,
+    /// The generation of the waiting run (never 0): a "play next" stamps its
+    /// track with it, and wherever the run is dropped it goes up, so only
+    /// the tracks put in since then count as waiting after a move.
+    stamp: u32,
 }
 
 impl Queue {
@@ -203,6 +212,7 @@ impl Queue {
         Ok(Item {
             slot: self.next_slot,
             id,
+            stamp: 0,
         })
     }
 
@@ -213,6 +223,35 @@ impl Queue {
     /// The place in the order of the next track to play.
     fn after(&self) -> usize {
         self.cursor.map_or(self.start, |c| c + 1)
+    }
+
+    /// No "play next" is waiting any more: the next one goes right after the
+    /// current track, and no track put in so far counts as waiting again.
+    fn drop_waiting(&mut self) {
+        self.waiting = 0;
+        self.stamp = self.stamp.wrapping_add(1).max(1);
+    }
+
+    /// A track that left the waiting run (played, or moved behind the current
+    /// track) is no "play next" any more, so a later move into the run does
+    /// not make it one.
+    fn unstamp_outside_run(&mut self) {
+        let from = self.after();
+        let to = from.saturating_add(self.waiting);
+        for (p, i) in self.order.iter_mut().enumerate() {
+            if (p < from || p >= to) && i.stamp != 0 {
+                i.stamp = 0;
+            }
+        }
+    }
+
+    /// After a new round at a wrap: the first is not the track just played
+    /// (the last in the history), if there is another.
+    fn avoid_replay(&mut self) {
+        let last = self.history.last().copied();
+        if self.shuffle && self.order.len() > 1 && last == Some(self.order[0].slot) {
+            self.order.swap(0, 1);
+        }
     }
 
     fn position(&self, slot: u64) -> Option<usize> {
@@ -249,7 +288,9 @@ impl Queue {
     /// before it in the order. Returns its place in the list. O(n): see the
     /// module's note on cost.
     pub fn play_next(&mut self, id: TrackId) -> Result<usize, QueueError> {
-        let item = self.new_item(id)?;
+        let mut item = self.new_item(id)?;
+        self.stamp = self.stamp.max(1);
+        item.stamp = self.stamp;
         let in_order = (self.after() + self.waiting).min(self.order.len());
         let at = match in_order.checked_sub(1) {
             None => 0,
@@ -285,6 +326,7 @@ impl Queue {
                     Some(c)
                 } else if c > 0 && self.wraps() {
                     self.new_round(None);
+                    self.avoid_replay();
                     Some(0)
                 } else {
                     // Repeat off at the end: the queue has ended (or is empty).
@@ -323,8 +365,6 @@ impl Queue {
         if !self.shuffle {
             // The order is the list: the same move, and every place in it
             // goes where its track went.
-            let moved = self.order.remove(from);
-            self.order.insert(to, moved);
             let new = |p: usize| {
                 if p == from {
                     return to;
@@ -332,14 +372,24 @@ impl Queue {
                 let p = p - usize::from(p > from);
                 p + usize::from(p >= to)
             };
-            let run = self.after()..self.after() + self.waiting;
-            let last = run.map(new).max();
+            // Only tracks "play next" put in count as waiting, not an
+            // ordinary one moved in among them (no allocation: a scan).
+            self.unstamp_outside_run();
+            let a = self.after();
+            let end = (a + self.waiting).min(self.order.len());
+            let last = (a..end)
+                .filter(|&p| self.order[p].stamp == self.stamp)
+                .map(new)
+                .max();
+            let moved = self.order.remove(from);
+            self.order.insert(to, moved);
             self.cursor = self.cursor.map(new);
             if self.ended() {
                 self.start = new(self.start - 1) + 1;
             }
             let after = self.after();
             self.waiting = last.filter(|&l| l >= after).map_or(0, |l| l + 1 - after);
+            self.unstamp_outside_run();
         }
         Ok(to)
     }
@@ -351,7 +401,7 @@ impl Queue {
         self.history.clear();
         self.cursor = None;
         self.start = 0;
-        self.waiting = 0;
+        self.drop_waiting();
     }
 
     pub fn set_repeat(&mut self, repeat: Repeat) {
@@ -377,7 +427,7 @@ impl Queue {
             self.order.clone_from(&self.items);
             self.cursor = cur.and_then(|s| self.position(s));
             self.start = end.and_then(|s| self.position(s)).map_or(0, |p| p + 1);
-            self.waiting = 0;
+            self.drop_waiting();
         }
     }
 
@@ -386,7 +436,7 @@ impl Queue {
     /// A new order: shuffled if shuffle is on (`first`, if any, leading and
     /// current), else the list's.
     fn new_round(&mut self, first: Option<Item>) {
-        self.waiting = 0;
+        self.drop_waiting();
         self.start = 0;
         if !self.shuffle {
             self.order.clone_from(&self.items);
@@ -429,6 +479,7 @@ impl Queue {
                 self.waiting = self.waiting.saturating_sub(1);
             } else if self.ended() && self.wraps() {
                 self.new_round(None);
+                self.avoid_replay();
                 self.cursor = Some(0);
             } else {
                 return None;
@@ -443,10 +494,7 @@ impl Queue {
         } else if self.wraps() {
             self.remember(here.slot);
             self.new_round(None);
-            // Not the track that just played, first, if there is another.
-            if self.shuffle && self.order.len() > 1 && self.order[0].slot == here.slot {
-                self.order.swap(0, 1);
-            }
+            self.avoid_replay();
             self.cursor = Some(0);
         } else {
             return None;
@@ -486,7 +534,7 @@ impl Queue {
             }
             self.cursor = Some(at);
             self.start = 0;
-            self.waiting = 0;
+            self.drop_waiting();
             return Some(Back {
                 id: self.order[at].id,
                 restarted: false,
@@ -531,5 +579,16 @@ fn below(state: &mut u64, n: u64) -> u64 {
         if r < zone {
             return r % n;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Item;
+
+    #[test]
+    fn an_entry_stays_16_bytes() {
+        // The play-next stamp lives in the padding after the id.
+        assert_eq!(core::mem::size_of::<Item>(), 16);
     }
 }

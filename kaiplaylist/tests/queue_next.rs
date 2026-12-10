@@ -119,6 +119,13 @@ fn any_run_of_moves_keeps_play_next_first_in_first_out() {
                     for w in &waiting {
                         assert!(up[..at].contains(w), "{shuffled} {step}: {w} {up:?}");
                     }
+                    // It lands right after the last one still waiting, or
+                    // first when none wait.
+                    let last = waiting
+                        .iter()
+                        .filter_map(|w| up.iter().position(|t| t == w))
+                        .max();
+                    assert_eq!(at, last.map_or(0, |l| l + 1), "{shuffled} {step}: {up:?}");
                     waiting.push(step);
                 }
                 3 | 4 => {
@@ -143,6 +150,80 @@ fn any_run_of_moves_keeps_play_next_first_in_first_out() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_moved_ordinary_track_is_not_a_waiting_one() {
+    // Tracks 1-5, 1 playing, 100 waiting; 5 moved in front of it and back
+    // out again: it is an ordinary track, so 101 goes right after 100.
+    let mut p = q(1..=5);
+    p.next_track();
+    p.play_next(100).unwrap();
+    p.move_track(5, 1).unwrap();
+    p.move_track(1, 5).unwrap();
+    assert_eq!(p.next_track(), Some(100));
+    p.play_next(101).unwrap();
+    assert_eq!(upcoming(&p), [101, 2, 3, 4, 5]);
+    // The same while 100 still waits: the new one is the second, not last.
+    let mut p = q(1..=5);
+    p.next_track();
+    p.play_next(100).unwrap();
+    p.move_track(5, 1).unwrap();
+    p.move_track(1, 5).unwrap();
+    p.play_next(101).unwrap();
+    assert_eq!(upcoming(&p), [100, 101, 2, 3, 4, 5]);
+}
+
+#[test]
+fn back_and_a_jump_drop_the_play_next_place() {
+    // Back with a "play next" waiting: the next one goes right after the
+    // track Back went to, not after the old one.
+    let mut p = q(1..=4);
+    p.next_track();
+    p.next_track();
+    p.play_next(100).unwrap();
+    assert_eq!(p.back().map(|b| b.id), Some(1));
+    p.play_next(101).unwrap();
+    assert_eq!(upcoming(&p), [101, 2, 100, 3, 4]);
+    // A jump the same.
+    let mut p = q(1..=4);
+    p.next_track();
+    p.play_next(100).unwrap();
+    assert_eq!(p.jump_to(4), Ok(4));
+    p.play_next(101).unwrap();
+    assert_eq!(upcoming(&p), [101]);
+}
+
+#[test]
+fn a_new_round_after_removing_the_last_track_does_not_start_on_the_one_before() {
+    // Removing the playing last track with repeat on goes round, and the new
+    // round does not start on the track just heard before it.
+    for seed in 0..200u64 {
+        let mut p = q(0..3);
+        p.set_repeat(Repeat::One);
+        p.set_shuffle(true, seed);
+        let round: Vec<u32> = (0..3).map(|_| p.next_track().unwrap()).collect();
+        let r = p.remove(round[2] as usize).unwrap();
+        assert!(r.was_current, "seed {seed}");
+        assert_ne!(r.now, Some(round[1]), "seed {seed}");
+        assert_eq!(p.upcoming().count(), 1, "seed {seed}");
+    }
+}
+
+#[test]
+fn a_new_round_after_the_end_does_not_start_on_the_last_played() {
+    // Ended, then repeat on: the new round does not start on the last track
+    // that played before the end.
+    for seed in 0..200u64 {
+        let mut p = q(0..3);
+        p.set_shuffle(true, seed);
+        let round: Vec<u32> = (0..3).map(|_| p.next_track().unwrap()).collect();
+        p.remove(round[2] as usize).unwrap();
+        assert!(p.ended());
+        p.set_repeat(Repeat::All);
+        let first = p.next_track().unwrap();
+        assert_ne!(first, round[1], "seed {seed}");
     }
 }
 
