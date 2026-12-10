@@ -56,6 +56,27 @@ fn claimed_sizes_are_refused_before_they_are_allocated() {
 }
 
 #[test]
+fn a_claimed_pax_size_is_refused_before_it_is_allocated() {
+    let open = Limits {
+        max_entry: u64::MAX,
+        max_total: u64::MAX,
+        ..Limits::default()
+    };
+    // 1 TiB, and the most u64 holds, behind a header that says 0: too large,
+    // or with no limits cut short.
+    for (size, limits) in [
+        ("1099511627776", Limits::default()),
+        ("1099511627776", open),
+        ("18446744073709551615", open),
+    ] {
+        let bytes = tar(&[pax(b'x', &[("size", size)]), file("f", b"")]);
+        let (r, peak) = hostile::peak_alloc(|| Archive::open(&bytes, limits).is_err());
+        assert!(r);
+        assert!(peak < 4096, "{peak} bytes");
+    }
+}
+
+#[test]
 fn long_names_and_pax_headers_that_are_really_long_are_never_held() {
     let name = "n".repeat(1 << 20);
     let long = tar(&[gnu_long(b'L', &name), gnu_file("f", b"")]);

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 
 use crate::header::BLOCK;
-use crate::mkhead::{Fields, MAX_OCTAL, headers};
+use crate::mkhead::{Fields, headers};
 use crate::{Error, Limits};
 
 /// The widest time a pax record is written as: 18 digits, which kaitar's
@@ -30,10 +30,8 @@ const MAX_TIME: i64 = 999_999_999_999_999_999;
 ///   `path`, `linkpath`, `size` (8 GiB and up) or `mtime` (before 1970 or
 ///   past 2^33), and a name or link that is not ASCII is always a pax one.
 ///   The ustar header then holds an ASCII stand-in, the size's largest or
-///   the time's nearest value. kaitar's reader insists a pax size is the
-///   header's, so it refuses a file of 8 GiB or more: until that is fixed
-///   there, so does the writer ([`Error::TooLarge`], at 8 GiB less one), and
-///   the pax `size` is not yet written.
+///   the time's nearest value; a reader that knows pax, kaitar's among them,
+///   takes the pax `size` in its place.
 /// - **Modes** are the permission bits and setuid, setgid and sticky
 ///   (`0o7777`). Owners are 0 and unnamed; the archive is the same bytes
 ///   every time.
@@ -168,7 +166,7 @@ impl<W: Write> Maker<W> {
         let sent = self.copy(path, size, data, &mut buf);
         self.buf = buf;
         sent?;
-        let pad = (size.div_ceil(BLOCK as u64) * BLOCK as u64 - size) as usize;
+        let pad = ((BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64) as usize;
         self.put(&[0u8; BLOCK][..pad])
     }
 
@@ -299,13 +297,6 @@ impl<W: Write> Maker<W> {
                     return Err(over(count));
                 }
             }
-        }
-        if size > MAX_OCTAL {
-            return Err(Error::TooLarge {
-                name: path,
-                size,
-                max: MAX_OCTAL,
-            });
         }
         if size > self.limits.max_entry {
             return Err(Error::TooLarge {

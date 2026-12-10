@@ -5,12 +5,15 @@
 //! - **Formats.** POSIX ustar (its prefix field joined to the name; any
 //!   version after `ustar\0`, and GNU's `ustar ` with any), pax extended
 //!   headers (`x`, and Solaris's `X`: `path`, `linkpath`, `size` and `mtime`
-//!   read; global `g` headers taken, their `mtime` applied to the entries
-//!   after them, unless they set a name, link or size), and GNU long names
-//!   (`L`, `K`) in whatever header they come. A volume label (`V`) is
-//!   skipped. Times are whole seconds, rounded down. A .tar.gz (told by its
-//!   magic) is one gzip member, inflated through miniz_oxide as it is read,
-//!   its CRC-32 and size checked; up to 64 KiB of NULs may follow it.
+//!   read; a `size` overrides the ustar header's, as POSIX has it, so a file
+//!   of 8 GiB or more can be read, and the data, its padding and the next
+//!   header follow it; global `g` headers taken, their `mtime` applied to the
+//!   entries after them, but one that sets a name, link or size is refused,
+//!   so a global size is never applied), and GNU long names (`L`, `K`) in
+//!   whatever header they come. A volume label (`V`) is skipped. Times are
+//!   whole seconds, rounded down. A .tar.gz (told by its magic) is one gzip
+//!   member, inflated through miniz_oxide as it is read, its CRC-32 and size
+//!   checked; up to 64 KiB of NULs may follow it.
 //! - **The end.** Two zero blocks end an archive, and the rest of the 10 KiB
 //!   record they end is ignored, as tar does. One zero block and then nothing
 //!   is taken too. An archive that ends with no zero block is
@@ -25,14 +28,15 @@
 //!   devices, FIFOs, sparse files, GNU dumps and multi-volume parts are
 //!   refused by name ([`Error::Special`]), never made or followed.
 //! - **Bombs and caps.** [`Limits`] caps the entries (the folders their names
-//!   imply, the root, labels and global headers all counted), each file, all
-//!   files together, how far a .tar.gz inflates past a floor (checked as it
-//!   inflates), and each pax header. A long name is at most kaizip's
-//!   [`kaizip::names::MAX_NAME`].
+//!   imply, the root, labels and global headers all counted), each file (by
+//!   its pax size when it has one), all files together, how far a .tar.gz
+//!   inflates past a floor (checked as it inflates), and each pax header. A
+//!   long name is at most kaizip's [`kaizip::names::MAX_NAME`].
 //! - **Damage.** Every header's checksum is checked. A size or time that is
-//!   negative, base-256 (for a size) or not octal; a pax size that is not the
-//!   header's; a chain of long names or pax headers; a truncated block; data
-//!   after the end; and a duplicate name are each refused by name.
+//!   negative, base-256 (for a size) or not octal; a pax size that is empty
+//!   or not plain decimal digits, or past `u64::MAX`; a chain of long names
+//!   or pax headers; a truncated block; data after the end; and a duplicate
+//!   name are each refused by name.
 //! - **Duplicates** are names equal byte for byte, as kaizip's are: names
 //!   that differ only in case or in Unicode normalization (`é` as one code
 //!   point or two) are both taken. On a folder that folds case or

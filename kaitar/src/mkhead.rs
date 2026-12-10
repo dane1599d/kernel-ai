@@ -152,8 +152,8 @@ pub(crate) fn headers(f: &Fields) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// The writer refuses sizes over `MAX_OCTAL` for now; the header code
-    /// that gives them a pax `size` is held to its form until it is used.
+    /// A size past `MAX_OCTAL` is a pax `size` record, under the largest
+    /// ustar size field.
     #[test]
     fn a_size_of_8_gib_is_a_pax_record_and_the_largest_field() {
         let f = Fields {

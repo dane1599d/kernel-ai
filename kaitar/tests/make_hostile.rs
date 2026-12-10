@@ -475,7 +475,7 @@ fn size_field(head: &[u8], n: usize) -> &[u8] {
 }
 
 #[test]
-fn eight_gib_less_one_is_ustar_and_eight_gib_is_refused_for_now() {
+fn eight_gib_less_one_is_ustar_and_eight_gib_is_a_pax_size() {
     let big = Limits {
         max_entry: u64::MAX,
         max_total: u64::MAX,
@@ -510,20 +510,77 @@ fn eight_gib_less_one_is_ustar_and_eight_gib_is_refused_for_now() {
             max: 1 << 30
         })
     );
-    // 8 GiB and up: the reader would refuse it (PaxSize), so the writer does,
-    // at any limits, before it reads a byte.
-    for size in [eight, eight + 512, u64::MAX] {
-        let mut m = Maker::new(Vec::new(), big);
+    // 8 GiB and up: a pax size, under the largest ustar size field, which
+    // the reader takes in its place. The data is cut short here (a round
+    // trip is below); the headers are written before it.
+    for (size, record) in [
+        (eight, &b"19 size=8589934592\n"[..]),
+        (eight + 1, b"19 size=8589934593\n"),
+        (u64::MAX, b"29 size=18446744073709551615\n"),
+    ] {
+        let mut sink = Head {
+            head: Vec::new(),
+            keep: 4 * BLOCK,
+            total: 0,
+        };
+        let mut m = Maker::new(&mut sink, big);
         assert_eq!(
             m.file("f", 0o644, 1, size, &mut Zeros(0)),
-            Err(Error::TooLarge {
+            Err(Error::DataShort {
                 name: "f".into(),
                 size,
-                max: eight - 1
+                got: 0
             })
         );
-        assert_eq!(m.finish().unwrap().len(), 2 * BLOCK);
+        drop(m);
+        let head = &sink.head;
+        assert_eq!(head.len(), 3 * BLOCK);
+        assert_eq!(head[156], b'x');
+        assert!(head[BLOCK..].starts_with(record));
+        assert_eq!(head[2 * BLOCK + 156], b'0');
+        assert_eq!(size_field(head, 2), b"77777777777");
+        assert_eq!(Archive::open(head, big).err(), Some(Error::Truncated));
+        assert_eq!(
+            Archive::open(head, small).err(),
+            Some(Error::TooLarge {
+                name: "f".into(),
+                size,
+                max: 1 << 30
+            })
+        );
     }
+}
+
+#[test]
+fn a_file_past_8_gib_reads_back_through_gzip() {
+    // 8 GiB and a byte of zeros, gzipped as it is written (about 8 MiB), so
+    // no buffer holds it, then read back streamed. Zeros pack about 1000:1,
+    // so the ratio guard is lifted.
+    let size = (8u64 << 30) + 1;
+    let limits = Limits {
+        max_entry: u64::MAX,
+        max_total: u64::MAX,
+        max_ratio: u64::MAX,
+        ..Limits::default()
+    };
+    let mut m = Maker::new(GzipWriter::new(Vec::new()), limits);
+    m.file("big", 0o644, 1, size, &mut Zeros(size)).unwrap();
+    m.file_bytes("after", 0o644, 1, b"after").unwrap();
+    let gz = m.finish().unwrap().finish().unwrap();
+    assert!(gz.len() < 16 << 20, "{} bytes", gz.len());
+    let (list, peak) = hostile::peak_alloc(|| {
+        Archive::open(&gz, limits).map(|a| {
+            a.entries()
+                .iter()
+                .map(|e| (e.path.clone(), e.size))
+                .collect::<Vec<_>>()
+        })
+    });
+    assert_eq!(
+        list,
+        Ok(vec![("big".to_string(), size), ("after".to_string(), 5)])
+    );
+    assert!(peak < 256 << 10, "{peak} bytes");
 }
 
 #[test]
