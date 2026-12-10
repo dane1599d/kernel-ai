@@ -48,6 +48,9 @@ fn refusals_ask_for_nothing() {
         String::new(),
         "   ".into(),
         "?".into(),
+        "admin:hunter2@router.lan".into(),
+        "/Users/alice/My Documents/tax 2025.pdf".into(),
+        "\\\\fileserver\\hr\\x".into(),
     ] {
         assert_eq!(asked(|| assert!(decide(&s, &tpl).is_err())), 0, "{:.20}", s);
     }

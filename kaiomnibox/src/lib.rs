@@ -5,21 +5,39 @@
 //! 1. Leading and trailing spaces and control characters go. Nothing left is
 //!    [`Refused::Empty`]; more than [`MAX_INPUT`] bytes is [`Refused::TooLong`],
 //!    said before the text is read.
-//! 2. A scheme at the front (`name:`, found the way the URL parser finds it,
+//! 2. A local path is [`Refused::Blocked`], spaces and all: it is the `file:`
+//!    case typed without its scheme, and its folder and file names are not the
+//!    search engine's. A path is `/` or `//` then a name (a letter, digit, `.`,
+//!    `_`, `-`, `~` or `$`), `~/`, a drive letter then `:\` or `:/`, or `\\`
+//!    (UNC, `\\?\` and `\\.\` too). `c:foo` is not one, and neither is a lone
+//!    `/` or `/` then a space: no name follows, so nothing private is sent, and
+//!    they go on to be searched.
+//! 3. A scheme at the front (`name:`, found the way the URL parser finds it,
 //!    tabs and newlines inside ignored, any case) that is `javascript`, `data`,
 //!    `file`, `view-source` or another script-bearing or local one is
 //!    [`Refused::Blocked`], whatever follows. `http` and `https` are parsed as
 //!    typed, and kept. A name with `//` after it, or `ftp`, `ws`, `wss`, `mailto`,
-//!    `tel`, is [`Refused::Unsupported`]. `localhost:8080` and `example.com:80`
-//!    are a host and a port, not a scheme.
-//! 3. Otherwise: a leading `?` is a search for what follows; any space or
-//!    control character inside is a search; an `@` before the first `/`, `?` or
-//!    `#` is a search (a bare `user@host` is not a URL: userinfo is shown only
-//!    when typed as `scheme://user@host`); `localhost`, an IPv4 or bracketed
+//!    `tel`, is [`Refused::Unsupported`]. `localhost:8080`, `example.com:80` and
+//!    `devbox:8080` are a host and a port, not a scheme.
+//! 4. Otherwise: a leading `?` is a search for what follows; any space or
+//!    control character inside is a search. `localhost`, an IPv4 or bracketed
 //!    IPv6 literal, or `name.tld` (a dot, plain labels, a last label of two or
-//!    more characters that is not all digits), each with an optional `:port`
-//!    and a path, query or fragment, is `https://` and what was typed; anything
-//!    else is a search.
+//!    more characters that is not all digits), each with an optional `:port`,
+//!    or one plain ASCII label with a port (`devbox:8080`: see below), each
+//!    then a path, query or fragment, is `https://` and what was typed. A `:`
+//!    before the last `@` with a host like those after it
+//!    (`admin:hunter2@router.lan`) is a password: [`Refused::Credentials`].
+//!    Anything else is a search, an `@` before the first `/`, `?` or `#`
+//!    included (a bare `user@host` is not a URL: userinfo is shown only when
+//!    typed as `scheme://user@host`).
+//!
+//! The one-label host is how an intranet machine is typed: a letter, then
+//! ASCII letters, digits and inner `-`, with a port of digits only, at most
+//! 65535. Without a port it is a word (`router/`, `go/payroll`: `and/or` would
+//! be a host too). A port over 65535 is a number, not a port
+//! (`isbn:9780131103627` is searched), a label that starts with a digit is not
+//! a name (`10:30` is a time), and a scheme the bar does not open is not one
+//! (`tel:911` is a number).
 //!
 //! A search is the caller's template with its one `%s` replaced by the query,
 //! percent-encoded (every byte but the unreserved ones), so the engine is a
@@ -57,8 +75,16 @@ pub enum Refused {
     Empty,
     /// Over [`MAX_INPUT`].
     TooLong,
-    /// A scheme that must never be navigated from the bar.
+    /// A scheme that must never be navigated from the bar, or a local path
+    /// (`/…`, `~/…`, `C:\…`, `\\server\…`): `file:` typed without its name.
     Blocked,
+    /// `user:password@host` typed without a scheme: never searched, which
+    /// would send the password to the engine, and never opened, where a
+    /// guessed `https` may fall back to `http` and send it in the clear, and
+    /// `bank.test:login@evil.test` opens `evil.test`. Typed with `https://`, it
+    /// is a URL and opens. Other text of that shape (`sip:alice@example.com`)
+    /// is refused too.
+    Credentials,
     /// A scheme the bar does not open.
     Unsupported,
     /// Typed as a URL, and not one.
@@ -155,9 +181,23 @@ fn blocked(s: &str) -> bool {
     )
 }
 
-/// Schemes that are not the web's, and not opened here.
+/// Schemes that are not the web's, and not opened here. Any case.
 fn unsupported(s: &str) -> bool {
-    matches!(s, "ftp" | "ws" | "wss" | "mailto" | "tel" | "sms")
+    ["ftp", "ws", "wss", "mailto", "tel", "sms"]
+        .iter()
+        .any(|n| s.eq_ignore_ascii_case(n))
+}
+
+/// A local file's path, typed without `file:`: `/` or `//` then a name,
+/// `~/`, a drive letter then `:\` or `:/`, or `\\` (UNC).
+fn is_local_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    let drive =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let rooted = s.starts_with('/')
+        && s.trim_start_matches('/')
+            .starts_with(|c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '~' | '$'));
+    drive || rooted || s.starts_with("~/") || s.starts_with("\\\\")
 }
 
 const SCHEME_MAX: usize = 16;
@@ -198,6 +238,29 @@ fn scheme(s: &str) -> Option<([u8; SCHEME_MAX], usize, &str)> {
 fn is_port_then_path(rest: &str) -> bool {
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
     digits > 0 && (digits == rest.len() || rest[digits..].starts_with(['/', '?', '#']))
+}
+
+/// `:` then a port the URL parser takes: digits only, leading zeros and all,
+/// at most 65535.
+fn is_port(port: &str) -> bool {
+    port.strip_prefix(':').is_some_and(|d| {
+        !d.is_empty()
+            && d.bytes()
+                .try_fold(0u32, |n, b| {
+                    let n = n * 10 + u32::from(b.wrapping_sub(b'0'));
+                    (b.is_ascii_digit() && n <= 65535).then_some(n)
+                })
+                .is_some()
+    })
+}
+
+/// One plain ASCII label, an intranet name: a letter, then letters, digits and
+/// inner `-`; not a scheme the bar does not open (`tel:911` is a number).
+fn is_label(host: &str) -> bool {
+    host.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !host.ends_with('-')
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !unsupported(host)
 }
 
 fn is_ipv4_shape(host: &str) -> bool {
@@ -247,6 +310,17 @@ fn is_host_like(authority: &str) -> bool {
         || host.eq_ignore_ascii_case("localhost")
         || is_ipv4_shape(host)
         || is_domain_shape(host)
+        || (is_label(host) && is_port(port))
+}
+
+/// `user:password@host`: a `:` before the last `@`, and a host-like rest. The
+/// whole text before the `@` counts, so a `/`, `?` or `#` in the password does
+/// not hide it.
+fn has_password(text: &str) -> bool {
+    text.rsplit_once('@').is_some_and(|(user, rest)| {
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        user.contains(':') && is_host_like(&rest[..end])
+    })
 }
 
 fn search(query: &str, template: &SearchTemplate) -> Result<Decision, Refused> {
@@ -268,6 +342,9 @@ pub fn decide(typed: &str, template: &SearchTemplate) -> Result<Decision, Refuse
     let text = typed.trim_matches(|c: char| c <= ' ');
     if text.is_empty() {
         return Err(Refused::Empty);
+    }
+    if is_local_path(text) {
+        return Err(Refused::Blocked);
     }
     if let Some((name, n, rest)) = scheme(text) {
         let name = if n <= SCHEME_MAX {
@@ -306,6 +383,9 @@ pub fn decide(typed: &str, template: &SearchTemplate) -> Result<Decision, Refuse
     let end = text.find(['/', '?', '#']).unwrap_or(text.len());
     let authority = &text[..end];
     if authority.contains('@') || !is_host_like(authority) {
+        if has_password(text) {
+            return Err(Refused::Credentials);
+        }
         return search(text, template);
     }
     let mut full = String::with_capacity(8 + text.len());
