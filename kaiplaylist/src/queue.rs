@@ -11,19 +11,45 @@
 //! **Shuffle** makes the order a permutation from the caller's seed (a fixed
 //! splitmix64 and an unbiased Fisher-Yates, so a seed always gives the same
 //! order): the current track first, then every other once. No track comes
-//! twice before every track has played; at the end of a round, repeat-all
-//! shuffles a new one whose first track is not the one that just played.
-//! Jumping to a track in shuffle starts a new round with that track first.
+//! twice before every track has played; at the end of a round, repeat (all or
+//! one) shuffles a new one whose first track is not the one that just played.
+//! Jumping to a track in shuffle starts a new round with that track first. A
+//! track added at the end in shuffle goes to a random place among those still
+//! to play this round (after any "play next"); the list shows it at the end.
+//! Back in shuffle puts the track it goes back to just before the one that was
+//! playing, so after a new round or a jump Next comes back to where it was
+//! instead of skipping or repeating tracks.
+//!
+//! **Play next** puts a track after the current one and after every earlier
+//! "play next" still waiting: the first added is the first to play. A move
+//! keeps that (what is waiting runs to the last earlier "play next" still after
+//! the current track); Back, a jump and turning shuffle on or off start it
+//! over, so the next "play next" goes right after the current track.
+//!
+//! **Repeat** off stops at the end: Next returns none and the last track stays
+//! current. All and one go round again at the end, in shuffle with a new round
+//! (a person's Next on the last track with repeat-one starts one, as with
+//! all); one also plays a track again when it ends by itself.
 //!
 //! **Removing the current track** while it plays moves on to the one after it
 //! in the order, as if it had been skipped (the answer says so, so the player
-//! starts it); at the end of the order that is the start again for repeat-all
-//! and nothing for the others.
+//! starts it); at the end of the order that is the start again with repeat on
+//! (all or one). With repeat off the queue has then *ended*
+//! ([`Queue::ended`]): nothing is current and, as after Next at the end, Next
+//! returns none, until a track is added after the end (or repeat is turned
+//! on, which goes round again).
 //!
 //! Ceilings: [`MAX_TRACKS`] in the queue (a full queue refuses an add before
 //! it allocates) and [`MAX_HISTORY`] in the history (the oldest goes first).
 //! Every function is total: an empty queue, an index past the end and a move
 //! to the same place are answers, never panics.
+//!
+//! Cost: play next, remove, move, jump, Back and an add in shuffle are O(n) in
+//! the queue's length: a scan for a track's place and an insert's moves in the
+//! list and the order (16-byte entries, so at [`MAX_TRACKS`] about 3 MB a
+//! call; 10^5 of them on a full queue would be about 10^10 moves). That is
+//! fine for a person's taps; a caller putting many tracks in at once adds them
+//! at the end, which outside shuffle is O(1), as Next is within a round.
 
 use alloc::vec::Vec;
 
@@ -43,7 +69,8 @@ pub enum Repeat {
     Off,
     /// Go round again.
     All,
-    /// Play the same track again when it ends (a person's Next still moves).
+    /// Play the same track again when it ends (a person's Next still moves
+    /// on, and on the last track goes round again as with `All`).
     One,
 }
 
@@ -89,14 +116,18 @@ pub struct Queue {
     order: Vec<Item>,
     /// The current track's place in `order`.
     cursor: Option<usize>,
+    /// With nothing current, where in `order` Next plays from: 0, or once
+    /// the queue has ended, the place after the tracks it played.
+    start: usize,
     /// The slots played before, oldest first.
     history: Vec<u64>,
     repeat: Repeat,
     shuffle: bool,
     rng: u64,
     next_slot: u64,
-    /// How many tracks added by `play_next` are still waiting right after
-    /// the current one in the order, so the next one goes after them.
+    /// How many places right after the current one in the order (or after
+    /// `start`) a new `play_next` goes after: up to the last earlier one
+    /// still waiting.
     waiting: usize,
 }
 
@@ -131,7 +162,8 @@ impl Queue {
         self.items.get(index).map(|i| i.id)
     }
 
-    /// The current track.
+    /// The current track: none before anything has played and once the queue
+    /// has ended.
     pub fn current(&self) -> Option<TrackId> {
         self.cursor.map(|c| self.order[c].id)
     }
@@ -145,7 +177,7 @@ impl Queue {
     /// The tracks still to play this round, in order (with repeat they come
     /// round again).
     pub fn upcoming(&self) -> impl Iterator<Item = TrackId> + '_ {
-        let from = self.cursor.map_or(0, |c| c + 1);
+        let from = self.after();
         self.order[from.min(self.order.len())..]
             .iter()
             .map(|i| i.id)
@@ -154,6 +186,13 @@ impl Queue {
     /// How many tracks Back can go through.
     pub fn history_len(&self) -> usize {
         self.history.len()
+    }
+
+    /// The queue has ended: the track playing at the end of the order was
+    /// removed with repeat off. Nothing is current and Next returns none, as
+    /// at the end, until a track is added after it (or repeat is turned on).
+    pub fn ended(&self) -> bool {
+        self.cursor.is_none() && self.start > 0
     }
 
     fn new_item(&mut self, id: TrackId) -> Result<Item, QueueError> {
@@ -171,28 +210,59 @@ impl Queue {
         self.cursor.map(|c| self.order[c].slot)
     }
 
+    /// The place in the order of the next track to play.
+    fn after(&self) -> usize {
+        self.cursor.map_or(self.start, |c| c + 1)
+    }
+
+    fn position(&self, slot: u64) -> Option<usize> {
+        self.order.iter().position(|i| i.slot == slot)
+    }
+
+    /// Repeat goes round again at the end of the order.
+    fn wraps(&self) -> bool {
+        self.repeat != Repeat::Off
+    }
+
     // ---- changing the queue ----
 
-    /// Adds a track at the end of the list and of the order. Returns its
+    /// Adds a track at the end of the list. In the order it goes at the end
+    /// too, or in shuffle at a random place among the tracks still to play
+    /// this round, after any "play next" (each place as likely). Returns its
     /// place in the list.
     pub fn add_to_end(&mut self, id: TrackId) -> Result<usize, QueueError> {
         let item = self.new_item(id)?;
         self.items.push(item);
-        self.order.push(item);
+        let mut at = self.order.len();
+        if self.shuffle {
+            let from = (self.after() + self.waiting).min(at);
+            at = from + below(&mut self.rng, (at - from) as u64 + 1) as usize;
+        }
+        self.order.insert(at, item);
         Ok(self.items.len() - 1)
     }
 
     /// Adds a track to play right after the current one (at the start when
-    /// nothing is current), and after any added this way before it: the
-    /// first "play next" is the first to play. Returns its place in the list.
+    /// nothing has played, after the end once the queue has ended), and after
+    /// every one added this way before it that is still waiting: the first
+    /// "play next" is the first to play. In the list it goes after the track
+    /// before it in the order. Returns its place in the list. O(n): see the
+    /// module's note on cost.
     pub fn play_next(&mut self, id: TrackId) -> Result<usize, QueueError> {
         let item = self.new_item(id)?;
-        let at = self.current_index().map_or(0, |i| i + 1) + self.waiting;
-        self.items.insert(at.min(self.items.len()), item);
-        let in_order = self.cursor.map_or(0, |c| c + 1) + self.waiting;
-        self.order.insert(in_order.min(self.order.len()), item);
+        let in_order = (self.after() + self.waiting).min(self.order.len());
+        let at = match in_order.checked_sub(1) {
+            None => 0,
+            Some(p) => {
+                let slot = self.order[p].slot;
+                let i = self.items.iter().position(|i| i.slot == slot);
+                i.map_or(self.items.len(), |i| i + 1)
+            }
+        };
+        self.items.insert(at, item);
+        self.order.insert(in_order, item);
         self.waiting += 1;
-        Ok(at.min(self.items.len() - 1))
+        Ok(at)
     }
 
     /// Takes the track at `index` of the list out. If it is the current one
@@ -202,32 +272,29 @@ impl Queue {
             return Err(QueueError::NoSuchTrack);
         }
         let item = self.items.remove(index);
-        let pos = self
-            .order
-            .iter()
-            .position(|i| i.slot == item.slot)
-            .unwrap_or(0);
+        let pos = self.position(item.slot).unwrap_or(0);
         self.order.remove(pos);
         self.history.retain(|&s| s != item.slot);
+        let after = self.after();
         let mut was_current = false;
         match self.cursor {
-            Some(c) if pos < c => self.cursor = Some(c - 1),
-            Some(c) if pos > c && pos <= c + self.waiting => self.waiting -= 1,
-            None if pos < self.waiting => self.waiting -= 1,
             Some(c) if pos == c => {
                 was_current = true;
                 self.waiting = self.waiting.saturating_sub(1);
-                self.cursor = if self.order.is_empty() {
-                    None
-                } else if c < self.order.len() {
+                self.cursor = if c < self.order.len() {
                     Some(c)
-                } else if self.repeat == Repeat::All {
+                } else if c > 0 && self.wraps() {
                     self.new_round(None);
                     Some(0)
                 } else {
+                    // Repeat off at the end: the queue has ended (or is empty).
+                    self.start = c;
                     None
                 };
             }
+            Some(c) if pos < c => self.cursor = Some(c - 1),
+            None if pos < self.start => self.start -= 1,
+            _ if pos < after + self.waiting => self.waiting -= 1,
             _ => {}
         }
         Ok(Removed {
@@ -239,7 +306,10 @@ impl Queue {
 
     /// Moves the track at `from` to `to` in the list (past the end is the
     /// end, the same place no change). In shuffle the order is not touched,
-    /// only the list the person sees. Returns where it went.
+    /// only the list the person sees. Otherwise the order follows: the
+    /// current track stays current (an ended queue's end stays after the
+    /// track it followed), and what "play next" put in still plays first in,
+    /// first out, before a later one. Returns where it went.
     pub fn move_track(&mut self, from: usize, to: usize) -> Result<usize, QueueError> {
         if from >= self.items.len() {
             return Err(QueueError::NoSuchTrack);
@@ -248,13 +318,28 @@ impl Queue {
         if from == to {
             return Ok(to);
         }
-        let cur = self.current_slot();
         let item = self.items.remove(from);
         self.items.insert(to, item);
         if !self.shuffle {
-            self.order.clone_from(&self.items);
-            self.cursor = cur.and_then(|s| self.order.iter().position(|i| i.slot == s));
-            self.waiting = 0;
+            // The order is the list: the same move, and every place in it
+            // goes where its track went.
+            let moved = self.order.remove(from);
+            self.order.insert(to, moved);
+            let new = |p: usize| {
+                if p == from {
+                    return to;
+                }
+                let p = p - usize::from(p > from);
+                p + usize::from(p >= to)
+            };
+            let run = self.after()..self.after() + self.waiting;
+            let last = run.map(new).max();
+            self.cursor = self.cursor.map(new);
+            if self.ended() {
+                self.start = new(self.start - 1) + 1;
+            }
+            let after = self.after();
+            self.waiting = last.filter(|&l| l >= after).map_or(0, |l| l + 1 - after);
         }
         Ok(to)
     }
@@ -265,6 +350,7 @@ impl Queue {
         self.order.clear();
         self.history.clear();
         self.cursor = None;
+        self.start = 0;
         self.waiting = 0;
     }
 
@@ -273,8 +359,12 @@ impl Queue {
     }
 
     /// Turns shuffle on (from `seed`; on again with another seed shuffles
-    /// again) or off. On keeps the current track first and shuffles the rest;
-    /// off puts the order back to the list's, the current track where it is.
+    /// again) or off. On keeps the current track first and shuffles the rest
+    /// (with nothing current, all of it, so an ended queue starts afresh);
+    /// off puts the order back to the list's, the current track where it is
+    /// (an ended queue's end after the track it followed). Either way the
+    /// next "play next" goes right after the current track: a toggle drops
+    /// the place of those still waiting (on shuffles them in with the rest).
     pub fn set_shuffle(&mut self, on: bool, seed: u64) {
         self.shuffle = on;
         if on {
@@ -283,8 +373,10 @@ impl Queue {
             self.new_round(cur);
         } else {
             let cur = self.current_slot();
+            let end = self.ended().then(|| self.order[self.start - 1].slot);
             self.order.clone_from(&self.items);
-            self.cursor = cur.and_then(|s| self.order.iter().position(|i| i.slot == s));
+            self.cursor = cur.and_then(|s| self.position(s));
+            self.start = end.and_then(|s| self.position(s)).map_or(0, |p| p + 1);
             self.waiting = 0;
         }
     }
@@ -295,9 +387,10 @@ impl Queue {
     /// current), else the list's.
     fn new_round(&mut self, first: Option<Item>) {
         self.waiting = 0;
+        self.start = 0;
         if !self.shuffle {
             self.order.clone_from(&self.items);
-            self.cursor = first.and_then(|f| self.order.iter().position(|i| i.slot == f.slot));
+            self.cursor = first.and_then(|f| self.position(f.slot));
             return;
         }
         let mut rest: Vec<Item> = self
@@ -325,15 +418,21 @@ impl Queue {
     }
 
     /// Next, as a person asks for it: the track after the current one in the
-    /// order (the first, when nothing is current). At the end, repeat-all
-    /// starts a new round and the others return none and change nothing.
+    /// order (the first, when nothing has played; once the queue has ended, a
+    /// track added after the end). At the end, repeat all or one starts a new
+    /// round and repeat off returns none and changes nothing.
     pub fn next_track(&mut self) -> Option<TrackId> {
         let Some(c) = self.cursor else {
-            if self.order.is_empty() {
+            if self.start < self.order.len() {
+                self.cursor = Some(self.start);
+                self.start = 0;
+                self.waiting = self.waiting.saturating_sub(1);
+            } else if self.ended() && self.wraps() {
+                self.new_round(None);
+                self.cursor = Some(0);
+            } else {
                 return None;
             }
-            self.cursor = Some(0);
-            self.waiting = self.waiting.saturating_sub(1);
             return self.current();
         };
         let here = self.order[c];
@@ -341,7 +440,7 @@ impl Queue {
             self.remember(here.slot);
             self.cursor = Some(c + 1);
             self.waiting = self.waiting.saturating_sub(1);
-        } else if self.repeat == Repeat::All {
+        } else if self.wraps() {
             self.remember(here.slot);
             self.new_round(None);
             // Not the track that just played, first, if there is another.
@@ -365,17 +464,33 @@ impl Queue {
     }
 
     /// Back: the track played before, off the history; with none, the current
-    /// track again. None for an empty queue.
+    /// track again. None with no history and nothing current (an empty or
+    /// ended queue). In shuffle the track goes back in just before the one
+    /// that was playing (before the next one, with nothing current), so Next
+    /// comes back to it and the round goes on, even after a new round or a
+    /// jump.
     pub fn back(&mut self) -> Option<Back> {
         while let Some(slot) = self.history.pop() {
-            if let Some(pos) = self.order.iter().position(|i| i.slot == slot) {
-                self.cursor = Some(pos);
-                self.waiting = 0;
-                return Some(Back {
-                    id: self.order[pos].id,
-                    restarted: false,
-                });
+            let Some(pos) = self.position(slot) else {
+                continue;
+            };
+            let mut at = pos;
+            if self.shuffle {
+                let before = self.cursor.unwrap_or(self.start);
+                at = if pos < before { before - 1 } else { before };
+                if pos < at {
+                    self.order[pos..=at].rotate_left(1);
+                } else {
+                    self.order[at..=pos].rotate_right(1);
+                }
             }
+            self.cursor = Some(at);
+            self.start = 0;
+            self.waiting = 0;
+            return Some(Back {
+                id: self.order[at].id,
+                restarted: false,
+            });
         }
         self.current().map(|id| Back {
             id,
