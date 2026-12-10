@@ -55,11 +55,12 @@ impl Extent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
     /// The largest free extent ([`Editor::free`]), the first of equals. It is
-    /// picked before a hybrid MBR's other entries are looked at: when it
-    /// touches the sectors one covers ([`Editor::hybrid`]), the add is
-    /// refused ([`EditError::Hybrid`]) even if another extent has room. For
-    /// an extent clear of them, give [`Place::In`] one from [`Editor::free`]
-    /// less [`Editor::hybrid`].
+    /// picked before a hybrid MBR's other entries are looked at: when the
+    /// partition placed in it touches the sectors one covers
+    /// ([`Editor::hybrid`]), the add is refused ([`EditError::Hybrid`]) even
+    /// if another extent has room, and one that stops short of them is taken
+    /// though the extent reaches them. For an extent clear of them, give
+    /// [`Place::In`] one from [`Editor::free`] less [`Editor::hybrid`].
     Largest,
     /// Inside this extent, which must lie in the usable LBAs and over no
     /// partition. The partition starts at its first 1 MiB boundary.
@@ -499,6 +500,14 @@ impl Editor {
     ///   the new backup array covered it), so the disk seen at its old size
     ///   again (an HPA put back, an image copied back) does not read the
     ///   table as it was before the edit.
+    ///
+    /// A write cut short between the copies (one changed, or changing, and
+    /// the other not yet) leaves them unlike, so the next [`Editor::new`]
+    /// refuses the table read back, old or new, as [`EditError::FromBackup`]
+    /// or [`EditError::BadBackup`]: the caller asks the user again, and
+    /// [`Allow::repair`] writes both copies in step. On a grown disk, a write
+    /// cut short before the primary header lands reads as the old table,
+    /// refused as [`EditError::Grown`] again.
     pub fn write(&self) -> Result<Vec<(u64, Vec<u8>)>, EditError> {
         let specs = specs(&self.table.partitions);
         let out = layout_in(self.sector, self.sectors, self.table.disk_guid, &specs)
