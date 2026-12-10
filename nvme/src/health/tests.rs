@@ -14,6 +14,8 @@ struct Fake {
     /// Bytes of each page served: the whole page when None.
     served: Option<usize>,
     log_fails: bool,
+    /// Reads of these log pages fail, as every read does with `log_fails`.
+    fail_lids: Vec<u8>,
     aer_fails: bool,
     /// Requests the controller holds.
     held: u32,
@@ -28,6 +30,7 @@ impl Fake {
             smart: well(),
             served: None,
             log_fails: false,
+            fail_lids: Vec::new(),
             aer_fails: false,
             held: 0,
             reads: Vec::new(),
@@ -49,7 +52,7 @@ impl Admin for Fake {
 
     fn log_page(&mut self, lid: u8, nsid: u32, bytes: usize) -> Result<&[u8], &'static str> {
         self.reads.push((lid, nsid, bytes));
-        if self.log_fails {
+        if self.log_fails || self.fail_lids.contains(&lid) {
             return Err("get log page failed");
         }
         self.page = match lid {
@@ -272,10 +275,7 @@ fn each_known_type_reads_its_log_page_to_clear_it() {
         let handled = events.completed(&mut fake, &completion, dword0, 0);
         assert_eq!(handled.event.unwrap().kind, kind);
         assert_eq!(fake.reads, [(read.0, u32::MAX, read.1)], "{kind:?}");
-        assert!(
-            handled.health.is_none(),
-            "only a health event's page is parsed"
-        );
+        assert!(handled.health.is_none(), "only the SMART page is parsed");
         assert!(handled.rearmed);
     }
 }
@@ -289,6 +289,7 @@ fn an_event_of_an_unknown_type_reads_the_log_it_names_and_is_re_armed() {
             (0x00, None),
         ] {
             let mut fake = Fake::new();
+            fake.smart[0] = Critical::RELIABILITY;
             let mut events = Events::new(0);
             events.arm(&mut fake).unwrap();
             let (completion, dword0) = fake.event((log << 16) | kind);
@@ -300,7 +301,13 @@ fn an_event_of_an_unknown_type_reads_the_log_it_names_and_is_re_armed() {
                 read.into_iter().collect::<Vec<_>>(),
                 "{kind} {log}"
             );
-            assert!(handled.health.is_none(), "not a health event");
+            // The SMART page read is parsed, whatever the type: its warning
+            // is not dropped.
+            assert_eq!(
+                handled.health.map(|health| health.unwrap().critical),
+                (log == 0x02).then_some(Critical(Critical::RELIABILITY)),
+                "{kind} {log}"
+            );
             assert!(handled.rearmed);
             assert_eq!(fake.held, 1);
         }
@@ -408,6 +415,22 @@ fn a_failed_request_says_why() {
 }
 
 #[test]
+fn an_aborted_request_is_made_up_by_arm_on_the_same_events() {
+    let mut fake = Fake::new();
+    let mut events = Events::new(3);
+    events.arm(&mut fake).unwrap();
+    // The host aborts one (SCT 0, SC 07h); the controller holds the rest.
+    fake.held -= 1;
+    let aborted = Completion::parse([0, 0, 0, (0x07 << 17) | (1 << 16)]);
+    let handled = events.completed(&mut fake, &aborted, 0, 0);
+    assert_eq!(handled.failure(), Some(Failure::Aborted));
+    assert_eq!((events.outstanding(), fake.held), (3, 3));
+    // As Failure::Aborted says: arm here sends the one missing, no more.
+    assert_eq!(events.arm(&mut fake), Ok(1));
+    assert_eq!((events.outstanding(), fake.held), (4, 4));
+}
+
+#[test]
 fn a_refused_re_arm_is_reported_and_arm_sends_it_later() {
     let mut fake = Fake::new();
     let mut events = Events::new(1);
@@ -447,20 +470,21 @@ fn a_failed_log_read_is_kept_and_read_again() {
     assert_eq!(again.event.unwrap().kind, Kind::Error);
     assert_eq!(again.log_failed, Some("get log page failed"));
     assert!(!again.rearmed && !again.storm);
-    // Then each read succeeds once, the health event's parsed.
+    // Then each read succeeds once, the health event's parsed. It comes
+    // first: the next try starts past the error event's type, tried last.
     fake.log_fails = false;
     fake.reads.clear();
-    let error = events.retry_log(&mut fake).unwrap();
-    assert_eq!(error.event.unwrap().kind, Kind::Error);
-    assert!(error.log_failed.is_none());
     let health = events.retry_log(&mut fake).unwrap();
     assert_eq!(health.event.unwrap().kind, Kind::Health);
     let health = health.health.unwrap().unwrap();
     assert!(health.critical.has(Critical::SPARE));
+    let error = events.retry_log(&mut fake).unwrap();
+    assert_eq!(error.event.unwrap().kind, Kind::Error);
+    assert!(error.log_failed.is_none());
     assert!(events.retry_log(&mut fake).is_none(), "both read");
     assert_eq!(
         fake.reads,
-        [(0x01, u32::MAX, 64), (SMART_LOG, u32::MAX, SMART_BYTES)]
+        [(SMART_LOG, u32::MAX, SMART_BYTES), (0x01, u32::MAX, 64)]
     );
     // Reading again sent no request.
     assert_eq!((events.outstanding(), fake.held), (2, 2));
@@ -477,6 +501,72 @@ fn a_failed_log_read_is_kept_and_read_again() {
             .is_none()
     );
     assert!(events.retry_log(&mut fake).is_none());
+}
+
+/// As `retry_log` says: until None, or until a read fails again.
+fn retry_round(events: &mut Events, fake: &mut Fake) {
+    while let Some(handled) = events.retry_log(fake) {
+        if handled.log_failed.is_some() {
+            return;
+        }
+    }
+}
+
+#[test]
+fn a_read_that_keeps_failing_holds_up_no_other() {
+    let mut fake = Fake::new();
+    let mut events = Events::new(3);
+    events.arm(&mut fake).unwrap();
+    // A notice naming log 0Ch (ANA change), whose reads fail for good, and
+    // a reservation event naming log 80h, whose read fails once.
+    fake.fail_lids = vec![0x0C, 0x80];
+    for (dword0, now) in [(0x000C_0302u32, 0), (0x0080_0006, 1)] {
+        let (completion, dword0) = fake.event(dword0);
+        let handled = events.completed(&mut fake, &completion, dword0, now);
+        assert_eq!(handled.log_failed, Some("get log page failed"));
+    }
+    fake.fail_lids = vec![0x0C];
+    fake.reads.clear();
+    // The next try takes the type past the one that failed, so the second
+    // round reads 80h, though 0Ch fails first in each.
+    retry_round(&mut events, &mut fake);
+    retry_round(&mut events, &mut fake);
+    assert_eq!(
+        fake.reads,
+        [
+            (0x0C, u32::MAX, SMART_BYTES),
+            (0x80, u32::MAX, 64),
+            (0x0C, u32::MAX, SMART_BYTES)
+        ]
+    );
+    // Only 0Ch's is left, tried each time.
+    for _ in 0..3 {
+        let again = events.retry_log(&mut fake).unwrap();
+        assert_eq!(again.event.unwrap().log, 0x0C);
+        assert!(again.log_failed.is_some());
+    }
+}
+
+#[test]
+fn the_newest_failed_read_of_a_type_is_the_one_kept() {
+    let mut fake = Fake::new();
+    let mut events = Events::new(3);
+    events.arm(&mut fake).unwrap();
+    // Two notices fail in turn, on different logs: the first read failed
+    // after the controller cleared it, so it reported the second, which
+    // is the one it waits on now.
+    fake.log_fails = true;
+    for (dword0, now) in [(0x0004_0002u32, 0), (0x0003_0102, 1)] {
+        let (completion, dword0) = fake.event(dword0);
+        events.completed(&mut fake, &completion, dword0, now);
+    }
+    fake.log_fails = false;
+    fake.reads.clear();
+    let again = events.retry_log(&mut fake).unwrap();
+    assert_eq!(again.event.unwrap().log, 0x03);
+    assert!(again.log_failed.is_none());
+    assert!(events.retry_log(&mut fake).is_none(), "one kept per type");
+    assert_eq!(fake.reads, [(0x03, u32::MAX, SMART_BYTES)]);
 }
 
 #[test]
@@ -560,6 +650,42 @@ fn ending_a_storm_re_arms_and_a_new_storm_is_reported_again() {
             assert!(handled.rearmed && !handled.storm);
         }
     }
+}
+
+#[test]
+fn ending_a_storm_with_requests_held_arms_only_those_missing() {
+    let mut fake = Fake::new();
+    let mut events = Events::new(3);
+    events.arm(&mut fake).unwrap();
+    for _ in 0..=STORM_LIMIT {
+        let (completion, dword0) = fake.event(0x0002_0101);
+        events.completed(&mut fake, &completion, dword0, 10);
+    }
+    assert!(events.stormed());
+    assert_eq!((events.outstanding(), fake.held), (3, 3));
+    // The three the controller still holds stay counted.
+    events.end_storm();
+    assert_eq!(events.arm(&mut fake), Ok(1));
+    assert_eq!((events.outstanding(), fake.held), (4, 4));
+}
+
+#[test]
+fn end_storm_with_no_storm_leaves_the_count() {
+    let mut fake = Fake::new();
+    let mut events = Events::new(0);
+    events.arm(&mut fake).unwrap();
+    // A timer calls end_storm in the middle of a burst: the burst is still
+    // a storm at the same completion.
+    for n in 1..=STORM_LIMIT + 1 {
+        if n == STORM_LIMIT / 2 {
+            events.end_storm();
+            assert!(!events.stormed());
+        }
+        let (completion, dword0) = fake.event(0x0002_0101);
+        let handled = events.completed(&mut fake, &completion, dword0, 10);
+        assert_eq!(handled.storm, n == STORM_LIMIT + 1, "{n}");
+    }
+    assert!(events.stormed());
 }
 
 #[test]

@@ -12,16 +12,17 @@
 //! completes, its dword 0 says the event's type, information and log page;
 //! the page is read with RAE clear, which clears the event, and one request
 //! is sent again in its place. Until that read succeeds the controller
-//! reports no more events of that type, so a read that failed is kept and
-//! [`Events::retry_log`] tries it again. An event that names log 0 has no
-//! page read. An event of a type this driver does not know has the log it
-//! names read too, and is still re-armed. More than [`STORM_LIMIT`]
-//! completions in [`STORM_WINDOW_US`] is a storm: nothing more is re-armed,
-//! however late it completes, until the driver calls [`Events::end_storm`],
-//! and the storm is reported once. A failed request (aborted when the queue
-//! goes, or over the limit: [`Failure`]) is not re-armed. After a controller
-//! reset or shutdown the driver builds a new [`Events`]: the requests the
-//! old one counted went with the queue.
+//! reports no more events of that type, so a read that failed is kept, and
+//! [`Events::retry_log`] tries each kept read again in turn. An event that
+//! names log 0 has no page read; one that names the SMART page has it
+//! parsed, whatever its type. An event of a type this driver does not know
+//! has the log it names read too, and is still re-armed. More than
+//! [`STORM_LIMIT`] completions in [`STORM_WINDOW_US`] is a storm: nothing
+//! more is re-armed, however late it completes, until the driver calls
+//! [`Events::end_storm`], and the storm is reported once. A failed request
+//! (aborted, or over the limit: [`Failure`] says what then) is not
+//! re-armed. After a controller reset or shutdown the driver builds a new
+//! [`Events`]: the requests the old one counted went with the queue.
 //!
 //! The commands go through [`Admin`], the kernel's admin queue or a test's
 //! fake, as Identify goes through `namespaces::Identify`.
@@ -282,9 +283,15 @@ impl Event {
 /// and so when [`Events::arm`] is worth calling again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// Aborted by an Abort command (SCT 0, SC 07h) or as its queue went (SC
-    /// 08h), as in a reset or shutdown: arm again only with a new
-    /// [`Events`], once the controller is back.
+    /// Aborted by an Abort command (SCT 0, SC 07h): only this request went,
+    /// and the controller still holds the others, so [`Events::arm`] on
+    /// this same `Events` sends one in its place, where a new `Events`
+    /// would send a full set, past what the controller takes. SC 08h,
+    /// aborted as its queue was deleted, is taken the same, though it never
+    /// comes for this request: the admin queue is never deleted. After a
+    /// controller reset or shutdown the requests went with the queue,
+    /// completed or not, and the driver builds a new [`Events`] once the
+    /// controller is back.
     Aborted,
     /// Asynchronous Event Request Limit Exceeded (SCT 1, SC 05h): the
     /// controller already holds all it takes, the requests still counted
@@ -317,7 +324,8 @@ pub struct Handled<E> {
     ///
     /// [`failure`]: Self::failure
     pub failed: Option<u16>,
-    /// For a health event on the SMART page: what it says.
+    /// When the event names the SMART page (02h), whatever its type: what
+    /// the page says.
     pub health: Option<Result<Health, LogError<E>>>,
     /// The log read that clears the event failed. Until a read of it
     /// succeeds the controller reports no more events of this type, so
@@ -364,6 +372,8 @@ pub struct Events {
     /// By event type, the event whose log read failed: the controller
     /// reports no more of that type until it is read.
     pending: [Option<Event>; 8],
+    /// The type past the one `retry_log` last tried: where it looks next.
+    retry: usize,
 }
 
 impl Events {
@@ -377,6 +387,7 @@ impl Events {
             count: 0,
             stormed: false,
             pending: [None; 8],
+            retry: 0,
         }
     }
 
@@ -442,7 +453,7 @@ impl Events {
             return;
         }
         match admin.log_page(event.log, ALL_NAMESPACES, event.log_bytes()) {
-            Ok(page) if event.kind == Kind::Health && event.log == SMART_LOG => {
+            Ok(page) if event.log == SMART_LOG => {
                 handled.health = Some(Health::parse(page));
             }
             Ok(_) => {}
@@ -453,12 +464,17 @@ impl Events {
         }
     }
 
-    /// Reads again the first log page whose read failed, as
+    /// Reads again a log page whose read failed, as
     /// [`completed`](Self::completed) reads it (nothing is re-armed here);
-    /// None when no read is pending. The driver calls it until None, or
-    /// until a read fails again, when it tries later.
+    /// None when no read is pending. Each call takes the next pending type
+    /// past the one the last call tried, coming round again after type 7,
+    /// so a read that keeps failing holds up no other. The driver calls it
+    /// until None, or until a read fails again, when it tries later.
     pub fn retry_log<A: Admin>(&mut self, admin: &mut A) -> Option<Handled<A::Error>> {
-        let event = self.pending.iter().flatten().next().copied()?;
+        let (slot, event) = (0..self.pending.len())
+            .map(|n| (self.retry + n) % self.pending.len())
+            .find_map(|slot| self.pending[slot].map(|event| (slot, event)))?;
+        self.retry = (slot + 1) % self.pending.len();
         let mut handled = Handled::new();
         self.read_log(admin, event, &mut handled);
         Some(handled)
@@ -467,11 +483,14 @@ impl Events {
     /// Ends a storm: [`arm`](Self::arm) sends requests again, completions
     /// re-arm, and a new storm is reported again. The driver calls it when
     /// it chooses, say from a timer some seconds after the storm was
-    /// reported, then calls `arm`. A controller reset needs a new `Events`
-    /// instead.
+    /// reported, then calls `arm`. With no storm it does nothing, so a
+    /// timer that calls it anyway leaves the count of completions in the
+    /// window as it was. A controller reset needs a new `Events` instead.
     pub fn end_storm(&mut self) {
-        self.stormed = false;
-        self.count = 0;
+        if self.stormed {
+            self.stormed = false;
+            self.count = 0;
+        }
     }
 
     /// Requests the controller takes at once, as kept here.
