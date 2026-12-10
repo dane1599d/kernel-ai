@@ -48,6 +48,14 @@ fn refusals_ask_for_nothing() {
         String::new(),
         "   ".into(),
         "?".into(),
+        "admin:hunter2@router.lan".into(),
+        "/Users/alice/My Documents/tax 2025.pdf".into(),
+        "\\\\fileserver\\hr\\x".into(),
+        "admin:correct horse battery staple@router.lan".into(),
+        "admin:hunter2@router.lan/@scope/pkg".into(),
+        "\u{a0}admin:hunter2@router".into(),
+        "~alice/notes".into(),
+        "$HOME/Documents/tax.pdf".into(),
     ] {
         assert_eq!(asked(|| assert!(decide(&s, &tpl).is_err())), 0, "{:.20}", s);
     }
@@ -75,4 +83,17 @@ fn a_decision_asks_for_memory_linear_in_the_input() {
     assert!(big < 16 * 30_000, "{big}");
     // A short one is small.
     assert!(asked(|| assert!(decide("example.com", &tpl).is_ok())) < 1024);
+}
+
+#[test]
+fn refusals_behind_invisible_characters_ask_for_nothing() {
+    let tpl = SearchTemplate::new("https://s.test/?q=%s").unwrap();
+    for s in [
+        "\u{202A}C:\\Users\\alice\\Documents\\tax.pdf",
+        "admin:hunter2@router.lan\u{200E}",
+        "admin:hunter2@router\u{2060}x",
+        "élodie:secret@nas",
+    ] {
+        assert_eq!(asked(|| assert!(decide(s, &tpl).is_err())), 0, "{s:?}");
+    }
 }
