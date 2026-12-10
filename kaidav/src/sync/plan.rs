@@ -165,8 +165,11 @@ fn twinned<'l, 'r>(left_out: &[&'l str], said: &Words<'r>) -> Option<(&'l str, &
     if left_out.is_empty() {
         return None;
     }
+    // Only a listed href with no escape is its own bytes: one with an
+    // escape is the `escaped` map's, or a different member (`%2525` decodes
+    // to `%25`, which is the member `%`, not that href's bytes).
     let listed = |h: &str| match said.get_key_value(h) {
-        Some((k, (Said::At(_), _))) => Some(*k),
+        Some((k, (Said::At(_), _))) if !k.contains('%') => Some(*k),
         _ => None,
     };
     // A listed href with no escape is its own bytes.

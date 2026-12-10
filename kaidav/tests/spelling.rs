@@ -354,6 +354,29 @@ fn a_full_listing_of_another_spelling_of_a_local_member_is_refused() {
     );
 }
 
+/// A member held as `%2525` (bytes `%25`) is not a twin of a listed `%25`
+/// (the member `%`): decoded once it reads the same as the listed href's
+/// text, but that href is spelled with an escape, so it is another member.
+/// Nothing is refused: the held one is gone (or in conflict) and the listed
+/// one fetched.
+#[test]
+fn a_decoded_escape_is_not_a_twin_of_a_listed_escape() {
+    let href = "/dav/c/%2525";
+    let listed = "/dav/c/%25";
+    let (mut deleted, mut changed) = (held(href, None), held(href, None));
+    deleted.deleted = true;
+    changed.dirty = true;
+    for cut in [false, true] {
+        let reply = ms(&page(&member(listed, "1"), "T1", cut)).unwrap();
+        for local in [deleted, changed] {
+            let p = state().plan(&[local], &reply, &lim()).unwrap();
+            let steps = p.steps();
+            assert!(steps.contains(&fetched(listed)), "{cut} {local:?}");
+            assert_eq!(steps.len(), 1 + usize::from(!cut), "{cut} {local:?}");
+        }
+    }
+}
+
 /// The twin is looked for among what the listing has that the device does
 /// not: a member the device holds under the listed spelling is matched
 /// first, and one beside it under another spelling is simply gone, whatever
