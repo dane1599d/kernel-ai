@@ -2,25 +2,38 @@
 //!
 //! The rules, in order:
 //!
-//! 1. White space, control characters up to space, and the invisible format
-//!    characters that pasted text carries (U+00AD, U+061C, U+180E,
-//!    U+200B-U+200F, U+202A-U+202E, U+2060-U+2064, U+2066-U+2069 and U+FEFF)
-//!    go from both ends. Nothing left is [`Refused::Empty`]; more than
-//!    [`MAX_INPUT`] bytes is [`Refused::TooLong`], said before the text is read.
+//! 1. White space, control characters (C0, DEL and C1), and the characters
+//!    that draw as nothing and that pasted text carries, Unicode's
+//!    Default_Ignorable_Code_Point (U+00AD, U+034F, U+061C, U+115F-U+1160,
+//!    U+17B4-U+17B5, U+180B-U+180F, U+200B-U+200F, U+202A-U+202E,
+//!    U+2060-U+206F, U+3164, U+FE00-U+FE0F, U+FEFF, U+FFA0, U+FFF0-U+FFF8,
+//!    U+1BCA0-U+1BCA3, U+1D173-U+1D17A and U+E0000-U+E0FFF), go from both
+//!    ends. Nothing left is [`Refused::Empty`]; more than [`MAX_INPUT`] bytes
+//!    is [`Refused::TooLong`], said before the text is read.
 //! 2. A local path is [`Refused::Blocked`], spaces and all: it is the `file:`
 //!    case typed without its scheme, and its folder and file names are not the
 //!    search engine's. A path is one or more `/` then a name (a letter, digit,
 //!    `.`, `_`, `-`, `~` or `$`); `~/` or `~user/`; `./` or `../`, then a name
-//!    after any more `/`; a drive letter then `:\` or `:/`; `\\` (UNC, `\\?\`
-//!    and `\\.\` too); `\` then a name then `\` with no space right before it
-//!    (`\Users\alice\…`, `\Program Files\…`); or an environment variable,
-//!    `%NAME%`, `${NAME}`, or `$NAME` for HOME, USERPROFILE, APPDATA,
+//!    after any more `/`; any of those with `\` for `/` (`~\Documents\x`,
+//!    `.\x`, `..\..\Users\x`); a drive letter then `:\` or `:/`; `\\` (UNC,
+//!    `\\?\` and `\\.\` too); `\` then a name then `\` with no space right
+//!    before it (`\Users\alice\…`, `\Program Files\…`); or an environment
+//!    variable, `%NAME%`, `${NAME}`, or `$NAME` for HOME, USERPROFILE, APPDATA,
 //!    LOCALAPPDATA, TEMP, TMP, TMPDIR, PWD or XDG_… in any case, then `/` or
 //!    `\`. `c:foo` is not one, and neither is a lone `/`, `/` then a space,
 //!    `~alice`, `$HOME`, `./ vs ../` or `\frac{1}{2}`: no folder's name
 //!    follows, so nothing private is sent, and they go on to be searched. Nor
 //!    are `\alpha \beta` and `\n vs \r\n` (LaTeX and escapes) or `$BTC/USD`
-//!    (cashtags), searched far more often than typed as paths.
+//!    (cashtags), searched far more often than typed as paths. Text that
+//!    starts and ends with a matching pair of quotes or brackets (`"…"`,
+//!    `'…'`, `` `…` ``, `<…>`, `(…)`, `“…”`, `‘…’`, `«…»` or `「…」`: Windows
+//!    Explorer's "Copy as path" always adds `"`) is checked inside too,
+//!    trimmed as in rule 1, and inside any more pairs: a path there, or a
+//!    scheme rule 3 blocks, is [`Refused::Blocked`]; a password (rule 4), or
+//!    a URL typed with `http://` or `https://` that has userinfo (an `@`
+//!    before its path: `"https://ghp_token@github.com/x"`), is
+//!    [`Refused::Credentials`]. Anything else is decided as typed, the quotes
+//!    and all (`"https://mastodon.social/@Gargron"` is searched).
 //! 3. A scheme at the front (`name:`, found the way the URL parser finds it,
 //!    tabs and newlines inside ignored, any case) that is `javascript`, `data`,
 //!    `file`, `view-source` or another script-bearing or local one is
@@ -48,6 +61,11 @@
 //!    Anything else is a search, an `@` before the first `/`, `?` or `#`
 //!    included (a bare `user@host` is not a URL: userinfo is shown only when
 //!    typed as `scheme://user@host`).
+//! 5. Text that holds U+202D or U+202E (a bidi override) anywhere, the ends
+//!    included, never opens, its scheme typed or not: a field that draws bidi
+//!    shows it reversed. What rules 2 to 4 refuse is still refused (a
+//!    password typed with `https://` is [`Refused::Credentials`]); the rest
+//!    is a search.
 //!
 //! A password is `user:password@host`. The user is the text before the first
 //! `:`, with no white space in it (`how to log in: admin@router` is a
@@ -56,17 +74,20 @@
 //! follows any `@` after that `:` with no white space right before it (an `@`
 //! after a space starts a handle: `site:twitter.com @nasa` and
 //! `Subject:Hello @team` are searched, and so is a password that ends in a
-//! space), up to a `/`, `?`, `#`, `@`, `\`, white space, control or invisible
-//! (rule 1) character, and need not be one the bar would open: one it opens;
-//! any `[` literal; `localhost`, an IPv4 shape or a dotted name (`_` allowed:
-//! `my_nas.lan`), with one trailing dot dropped and an empty or any digits
-//! port; or one plain ASCII label (a letter, then letters, digits, `-` and
-//! `_`: `router`) with a port, or without one after a user that is empty or
-//! starts with a letter of any script (`élodie:secret@nas`; `10:30@office` is
-//! a time and a place, and searched). Other text of that shape is refused
-//! too: `from:alice@example.com`, `sip:alice@example.com`, and `time:10@home`
-//! and `python:@property`, which are `admin:@router`'s shape. A non-ASCII
-//! single label (`ルーター`) or a dotted number that is not an IPv4 shape
+//! space), up to a `/`, `?`, `#`, `@`, `\`, `,`, `;`, `(`, `)`, `'`, `"`, `<`,
+//! `>`, `!`, white space or control character (`admin:hunter2@router.lan,`),
+//! is read with the default-ignorable characters of rule 1 skipped (one right
+//! after the `@` or inside an IPv4 host hides nothing), and need not be one
+//! the bar would open: one it opens; any `[` literal; `localhost`, an IPv4
+//! shape or a dotted name (`_` allowed: `my_nas.lan`), with one trailing dot
+//! dropped and an empty or any digits port; or one plain ASCII label (a
+//! letter, then letters, digits, `-` and `_`: `router`) with a port, or
+//! without one after a user that is empty or starts with a letter of any
+//! script (`élodie:secret@nas`; `10:30@office` is a time and a place, and
+//! searched). Other text of that shape is refused too:
+//! `from:alice@example.com`, `sip:alice@example.com`, and `time:10@home` and
+//! `python:@property`, which are `admin:@router`'s shape. A non-ASCII single
+//! label (`ルーター`) or a dotted number that is not an IPv4 shape
 //! (`192.168.1`) is not such a host.
 //!
 //! The one-label host is how an intranet machine is typed: a letter, then
@@ -115,8 +136,8 @@ pub enum Refused {
     /// Over [`MAX_INPUT`].
     TooLong,
     /// A scheme that must never be navigated from the bar, or a local path
-    /// (`/…`, `~/…`, `./…`, `C:\…`, `\\server\…`, `$HOME/…`; the module's
-    /// rule 2): `file:` typed without its name.
+    /// (`/…`, `~/…`, `./…`, `.\…`, `C:\…`, `\\server\…`, `$HOME/…`, in quotes
+    /// too; the module's rule 2): `file:` typed without its name.
     Blocked,
     /// `user:password@host` (the shape is in the module docs) typed without a
     /// scheme: never searched, which would send the password to the engine,
@@ -124,7 +145,9 @@ pub enum Refused {
     /// send it in the clear, and `bank.test:login@evil.test` opens
     /// `evil.test`. Typed with `https://`, it is a URL and opens; after a host
     /// typed by its name first, it is that host's path (the module's rule 4);
-    /// after a leading `?` it is searched, as asked. Other text of that shape
+    /// after a leading `?` it is searched, as asked. In quotes or brackets,
+    /// or with a bidi override in the text (rules 2 and 5), it is refused,
+    /// its scheme typed or not. Other text of that shape
     /// (`sip:alice@example.com`, `from:alice@example.com`) is refused too.
     Credentials,
     /// A scheme the bar does not open.
@@ -261,10 +284,10 @@ fn is_local_path(s: &str) -> bool {
             && next.starts_with('\\')
             && !r[..r.len() - next.len()].ends_with(' ')
     });
-    // `./x`, `../x` and `..//x`, not `./ vs ../`.
-    let relative = ["./", "../"].iter().any(|p| {
+    // `./x`, `../x`, `..//x` and `.\x`, not `./ vs ../`.
+    let relative = ["./", "../", ".\\", "..\\"].iter().any(|p| {
         s.strip_prefix(p)
-            .is_some_and(|r| r.trim_start_matches('/').starts_with(name_char))
+            .is_some_and(|r| r.trim_start_matches(['/', '\\']).starts_with(name_char))
     });
     drive
         || rooted
@@ -275,15 +298,15 @@ fn is_local_path(s: &str) -> bool {
         || is_variable(s)
 }
 
-/// `~/` or `~user/`, the user an ASCII letter, then letters, digits, `.`, `_`
-/// and `-` (`~5/10` is about half).
+/// `~/` or `~user/`, or with `\`, the user an ASCII letter, then letters,
+/// digits, `.`, `_` and `-` (`~5/10` is about half).
 fn is_home(s: &str) -> bool {
     s.strip_prefix('~').is_some_and(|r| {
         let after = r.trim_start_matches(|c: char| {
             c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
         });
         (after.len() == r.len() || r.starts_with(|c: char| c.is_ascii_alphabetic()))
-            && after.starts_with('/')
+            && after.starts_with(['/', '\\'])
     })
 }
 
@@ -390,28 +413,38 @@ fn is_label(host: &str) -> bool {
         && !scheme_name(host)
 }
 
-fn is_ipv4_shape(host: &str) -> bool {
-    let mut parts = 0;
-    host.split('.').all(|p| {
-        parts += 1;
-        !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit())
-    }) && parts == 4
+/// Four parts of one to three ASCII digits, split by `.`.
+fn is_ipv4_shape(host: impl Iterator<Item = char>) -> bool {
+    let (mut parts, mut digits) = (1, 0);
+    for c in host {
+        match c {
+            '.' if digits > 0 => (parts, digits) = (parts + 1, 0),
+            '0'..='9' if digits < 3 => digits += 1,
+            _ => return false,
+        }
+    }
+    parts == 4 && digits > 0
 }
 
-/// `name.tld`; `underscore` lets a label hold `_` (`my_nas.lan`).
-fn is_domain_shape(host: &str, underscore: bool) -> bool {
-    let mut labels = 0;
-    let mut last = "";
-    let plain = host.split('.').all(|l| {
-        labels += 1;
-        last = l;
-        !l.is_empty()
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-            && l.chars()
-                .all(|c| c.is_alphanumeric() || c == '-' || (underscore && c == '_'))
-    });
-    plain && labels >= 2 && last.chars().count() >= 2 && !last.bytes().all(|b| b.is_ascii_digit())
+/// `name.tld`: two or more labels of letters, digits and inner `-`, the last
+/// of two or more characters and not all digits; `underscore` lets a label
+/// hold `_` (`my_nas.lan`).
+fn is_domain_shape(host: impl Iterator<Item = char>, underscore: bool) -> bool {
+    let (mut labels, mut len, mut digits, mut last) = (1, 0, true, '.');
+    for c in host {
+        if c == '.' {
+            if len == 0 || last == '-' {
+                return false;
+            }
+            (labels, len, digits) = (labels + 1, 0, true);
+        } else if c.is_alphanumeric() || (c == '-' && len > 0) || (underscore && c == '_') {
+            (len, digits) = (len + 1, digits && c.is_ascii_digit());
+        } else {
+            return false;
+        }
+        last = c;
+    }
+    labels >= 2 && len >= 2 && !digits && last != '-'
 }
 
 /// Whether `authority` (up to the first `/`, `?` or `#`) is a host that is
@@ -437,40 +470,64 @@ fn is_host_like(authority: &str, labels: bool) -> bool {
     }
     host.starts_with('[')
         || host.eq_ignore_ascii_case("localhost")
-        || is_ipv4_shape(host)
-        || is_domain_shape(host, false)
+        || is_ipv4_shape(host.chars())
+        || is_domain_shape(host.chars(), false)
         || (labels && is_label(host) && is_server_port(port))
 }
 
-/// Invisible format characters that pasted text carries: the soft hyphen,
-/// the Arabic letter mark, the Mongolian vowel separator, the zero-width
-/// space, joiners and direction marks, the bidi embeddings, overrides and
-/// isolates (Windows puts U+202A before a path copied from a file's
-/// Security tab), the word joiner and invisible operators, and the BOM.
+/// Unicode's Default_Ignorable_Code_Point characters, which draw as nothing
+/// and which pasted text carries: the soft hyphen, the combining grapheme
+/// joiner, the Arabic letter mark, the Hangul fillers, the Khmer inherent
+/// vowels, the Mongolian variation selectors and vowel separator, the
+/// zero-width space, joiners and direction marks, the bidi embeddings,
+/// overrides and isolates (Windows puts U+202A before a path copied from a
+/// file's Security tab), the word joiner, invisible operators and deprecated
+/// format characters, the variation selectors, the BOM, the shorthand format
+/// controls, the musical beam and phrase controls, the tags, and the code
+/// points kept unassigned among them. A fixed table: core has no property API.
 fn invisible(c: char) -> bool {
     matches!(
         c,
         '\u{AD}'
+            | '\u{34F}'
             | '\u{61C}'
-            | '\u{180E}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
     )
 }
 
-/// Taken off both ends: space and the control characters below it, white
-/// space, and the [`invisible`] characters.
+/// `s` with the [`invisible`] characters skipped.
+fn visible(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars().filter(|&c| !invisible(c))
+}
+
+/// Taken off both ends: white space, control characters (C0, DEL and C1),
+/// and the [`invisible`] characters.
 fn trimmed(c: char) -> bool {
-    c <= ' ' || c.is_whitespace() || invisible(c)
+    c.is_whitespace() || c.is_control() || invisible(c)
 }
 
 /// White space or a control character: text with one inside is not a URL.
 fn spaced(c: char) -> bool {
     c.is_whitespace() || c.is_control()
 }
+
+/// What ends a password's host, as white space and control characters do: a
+/// URL's `/`, `?`, `#`, `@` and `\`, and the punctuation around a host in a
+/// sentence or a list (`admin:hunter2@router.lan,`).
+const HOST_END: &str = "/?#@\\,;()'\"<>!";
 
 /// `user:password@host`, the module's shape. Linear: each `@` after the first
 /// `:` is tried once, and the host it starts ends at the next `@` at most.
@@ -489,35 +546,105 @@ fn has_password(text: &str) -> bool {
         }
         let rest = &after[i + 1..];
         let end = rest
-            .find(|c: char| matches!(c, '/' | '?' | '#' | '@' | '\\') || spaced(c) || invisible(c))
+            .find(|c: char| HOST_END.contains(c) || spaced(c))
             .unwrap_or(rest.len());
         is_password_host(&rest[..end], lettered)
     })
 }
 
 /// The host after a password, which need not be one the bar would open: see
-/// the module's shape. `lettered`: the user is empty or starts with a letter,
-/// so one bare label is a host.
+/// the module's shape. It is read with the [`invisible`] characters skipped,
+/// so one right after the `@` or inside an IPv4 host hides nothing.
+/// `lettered`: the user is empty or starts with a letter, so one bare label is
+/// a host.
 fn is_password_host(authority: &str, lettered: bool) -> bool {
-    if authority.starts_with('[') || is_host_like(authority, true) {
+    if visible(authority).next() == Some('[') || is_host_like(authority, true) {
         return true;
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) => (h, Some(p)),
         None => (authority, None),
     };
-    if !port.unwrap_or("").bytes().all(|b| b.is_ascii_digit()) {
+    if !visible(port.unwrap_or("")).all(|c| c.is_ascii_digit()) {
         return false;
     }
+    let host = host.trim_end_matches(invisible);
     let host = host.strip_suffix('.').unwrap_or(host);
-    let label = host.starts_with(|c: char| c.is_ascii_alphabetic())
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-    host.eq_ignore_ascii_case("localhost")
-        || is_ipv4_shape(host)
-        || is_domain_shape(host, true)
+    let label = visible(host)
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic())
+        && visible(host).all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    visible(host)
+        .map(|c| c.to_ascii_lowercase())
+        .eq("localhost".chars())
+        || is_ipv4_shape(visible(host))
+        || is_domain_shape(visible(host), true)
         || (label && (port.is_some() || lettered))
+}
+
+/// Up to the first `/`, `?` or `#`: where the host is in a URL typed without
+/// its scheme.
+fn authority(text: &str) -> &str {
+    &text[..text.find(['/', '?', '#']).unwrap_or(text.len())]
+}
+
+/// Whether `text` opens as `https://` and what was typed (the module's rule
+/// 4): no white space or control character, no `@` before the path, and a
+/// host's shape.
+fn would_open(text: &str) -> bool {
+    let authority = authority(text);
+    !text.contains(spaced) && !authority.contains('@') && is_host_like(authority, true)
+}
+
+/// Whether `text` holds a password ([`has_password`]) to refuse. When the text
+/// `opens`, one in the path of a host typed by its name first opens with it; a
+/// one-label host is not such a name, as it may be the password's user
+/// (`admin:1234/abc@router.lan`).
+fn refused_password(text: &str, opens: bool) -> bool {
+    has_password(text) && !(opens && is_host_like(authority(text), false))
+}
+
+/// Whether the URL after `http:` or `https:` (`rest`) has userinfo: an `@` in
+/// its authority, which the URL parser reads after any `/` and `\` (tabs and
+/// newlines skipped) up to the next `/`, `\`, `?` or `#`. Userinfo with no `:`
+/// counts: a token (`https://ghp_token@github.com`).
+fn has_userinfo(rest: &str) -> bool {
+    let r = rest.trim_start_matches(['/', '\\', '\t', '\n', '\r']);
+    r[..r.find(['/', '\\', '?', '#']).unwrap_or(r.len())].contains('@')
+}
+
+/// The quotes and brackets a pasted path or password comes in: Windows
+/// Explorer's "Copy as path" always adds `"`.
+const PAIRS: [(char, char); 9] = [
+    ('"', '"'),
+    ('\'', '\''),
+    ('`', '`'),
+    ('<', '>'),
+    ('(', ')'),
+    ('\u{201C}', '\u{201D}'),
+    ('\u{2018}', '\u{2019}'),
+    ('\u{AB}', '\u{BB}'),
+    ('\u{300C}', '\u{300D}'),
+];
+
+/// What the matching pair of [`PAIRS`] that `text` starts and ends with
+/// holds, trimmed as rule 1 trims, and what any more pairs inside hold;
+/// `text` when it is in none. Linear: each pair taken off is two characters.
+fn inside(mut text: &str) -> &str {
+    while let Some(inner) = PAIRS
+        .iter()
+        .find_map(|&(open, close)| text.strip_prefix(open)?.strip_suffix(close))
+    {
+        text = inner.trim_matches(trimmed);
+    }
+    text
+}
+
+/// The name [`scheme`] found, or `""` when it is longer than any here.
+fn scheme_str(name: &[u8; SCHEME_MAX], n: usize) -> &str {
+    name.get(..n)
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .unwrap_or("")
 }
 
 fn search(query: &str, template: &SearchTemplate) -> Result<Decision, Refused> {
@@ -543,16 +670,35 @@ pub fn decide(typed: &str, template: &SearchTemplate) -> Result<Decision, Refuse
     if is_local_path(text) {
         return Err(Refused::Blocked);
     }
-    if let Some((name, n, rest)) = scheme(text) {
-        let name = if n <= SCHEME_MAX {
-            core::str::from_utf8(&name[..n]).unwrap_or("")
-        } else {
-            ""
+    // A field that draws bidi shows text with an override reversed: it never
+    // opens (rule 5).
+    let reversed = typed.contains(['\u{202D}', '\u{202E}']);
+    // In quotes or brackets, the inside is checked for a path, a blocked
+    // scheme and a password too (rule 2).
+    let inner = inside(text);
+    if inner.len() < text.len() {
+        let found = scheme(inner);
+        let name = found.as_ref().map_or("", |(n, len, _)| scheme_str(n, *len));
+        if is_local_path(inner) || blocked(name) {
+            return Err(Refused::Blocked);
+        }
+        // A URL typed with `http(s)://` is read as the URL parser reads it:
+        // its credentials are its userinfo, and an `@` in its path is not one.
+        let password = match &found {
+            Some((_, _, rest)) if matches!(name, "http" | "https") => has_userinfo(rest),
+            _ => refused_password(inner, !reversed && would_open(inner)),
         };
+        if password {
+            return Err(Refused::Credentials);
+        }
+    }
+    if let Some((name, n, rest)) = scheme(text) {
+        let name = scheme_str(&name, n);
         if blocked(name) {
             return Err(Refused::Blocked);
         }
-        let plain: Option<String> = matches!(name, "http" | "https").then(|| {
+        let web = matches!(name, "http" | "https");
+        let plain: Option<String> = (web && !reversed).then(|| {
             // The URL parser drops tabs and newlines; so does the text it is given.
             text.chars()
                 .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
@@ -567,19 +713,15 @@ pub fn decide(typed: &str, template: &SearchTemplate) -> Result<Decision, Refuse
                 .map_err(Refused::Invalid);
         }
         let host_and_port = is_port_then_path(rest);
-        if !host_and_port && (unsupported(name) || rest.starts_with("//")) {
+        if !web && !host_and_port && (unsupported(name) || rest.starts_with("//")) {
             return Err(Refused::Unsupported);
         }
     }
     if let Some(q) = text.strip_prefix('?') {
         return search(q, template);
     }
-    let end = text.find(['/', '?', '#']).unwrap_or(text.len());
-    let authority = &text[..end];
-    let opens = !text.contains(spaced) && !authority.contains('@') && is_host_like(authority, true);
-    // A password opens only in the path of a host typed by its name first: a
-    // one-label host may be its user (`admin:1234/abc@router.lan`).
-    if has_password(text) && !(opens && is_host_like(authority, false)) {
+    let opens = !reversed && would_open(text);
+    if refused_password(text, opens) {
         return Err(Refused::Credentials);
     }
     if !opens {
