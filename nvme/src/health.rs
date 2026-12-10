@@ -11,11 +11,17 @@
 //! controller takes (AERL + 1, at most [`MAX_OUTSTANDING`]). When one
 //! completes, its dword 0 says the event's type, information and log page;
 //! the page is read with RAE clear, which clears the event, and one request
-//! is sent again in its place. An event of a type this driver does not know
-//! has no page read and is still re-armed. More than [`STORM_LIMIT`]
+//! is sent again in its place. Until that read succeeds the controller
+//! reports no more events of that type, so a read that failed is kept and
+//! [`Events::retry_log`] tries it again. An event that names log 0 has no
+//! page read. An event of a type this driver does not know has the log it
+//! names read too, and is still re-armed. More than [`STORM_LIMIT`]
 //! completions in [`STORM_WINDOW_US`] is a storm: nothing more is re-armed,
+//! however late it completes, until the driver calls [`Events::end_storm`],
 //! and the storm is reported once. A failed request (aborted when the queue
-//! goes, or over the limit) is not re-armed.
+//! goes, or over the limit: [`Failure`]) is not re-armed. After a controller
+//! reset or shutdown the driver builds a new [`Events`]: the requests the
+//! old one counted went with the queue.
 //!
 //! The commands go through [`Admin`], the kernel's admin queue or a test's
 //! fake, as Identify goes through `namespaces::Identify`.
@@ -38,8 +44,12 @@ pub const STORM_WINDOW_US: u64 = 1_000_000;
 /// Where the commands go: the kernel's admin queue, or a test's fake.
 pub trait Admin {
     type Error;
-    /// Get Log Page `lid` for `nsid`, `bytes` long, with RAE clear; the
-    /// bytes the controller wrote.
+    /// Get Log Page `lid` for `nsid`, `bytes` long, with RAE clear. The
+    /// slice is the bytes the controller actually transferred, never a
+    /// buffer of `bytes` zero-filled past them, and a read that did not
+    /// complete is an error. A short page is then [`LogError::Short`],
+    /// where zeros would read as a healthy drive: no warnings, 0 media
+    /// errors.
     fn log_page(&mut self, lid: u8, nsid: u32, bytes: usize) -> Result<&[u8], Self::Error>;
     /// Submits one Asynchronous Event Request; it is not waited for.
     fn async_event_request(&mut self) -> Result<(), Self::Error>;
@@ -60,13 +70,16 @@ impl Critical {
     pub const READ_ONLY: u8 = 1 << 3;
     /// The volatile memory backup has failed.
     pub const VOLATILE_BACKUP: u8 = 1 << 4;
+    /// The Persistent Memory Region is read-only or unreliable.
+    pub const PMR_READ_ONLY: u8 = 1 << 5;
 
-    const NAMES: [(u8, &'static str); 5] = [
+    const NAMES: [(u8, &'static str); 6] = [
         (Self::SPARE, "spare low"),
         (Self::TEMPERATURE, "temperature"),
         (Self::RELIABILITY, "reliability degraded"),
         (Self::READ_ONLY, "read-only"),
         (Self::VOLATILE_BACKUP, "volatile backup failed"),
+        (Self::PMR_READ_ONLY, "PMR read-only or unreliable"),
     ];
 
     pub fn any(self) -> bool {
@@ -91,8 +104,8 @@ impl fmt::Display for Critical {
                 first = false;
             }
         }
-        // Bits 5 to 7: newer or reserved ones, shown as they are.
-        let rest = self.0 & !0x1F;
+        // Bits 6 and 7: reserved, shown as they are.
+        let rest = self.0 & !0x3F;
         if rest != 0 {
             write!(f, "{}bits {rest:#04x}", if first { "" } else { ", " })?;
         }
@@ -204,13 +217,28 @@ pub enum Kind {
     Unknown(u8),
 }
 
+impl Kind {
+    /// The type's number in dword 0, 0 to 7.
+    fn code(self) -> u8 {
+        match self {
+            Kind::Error => 0,
+            Kind::Health => 1,
+            Kind::Notice => 2,
+            Kind::CommandSet => 6,
+            Kind::Vendor => 7,
+            Kind::Unknown(code) => code & 0x7,
+        }
+    }
+}
+
 /// One asynchronous event, from its completion's dword 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Event {
     pub kind: Kind,
     /// Asynchronous Event Information: what in particular.
     pub info: u8,
-    /// The log page that tells more, and whose read clears the event.
+    /// The log page that tells more, and whose read clears the event; 0
+    /// names none.
     pub log: u8,
 }
 
@@ -231,36 +259,101 @@ impl Event {
         }
     }
 
-    /// How much of its log page is read to clear it: an error log entry is
-    /// 64 bytes, the changed namespace list 4 KiB, and the rest one SMART
+    /// Whether the event names a log page to read. Log 0 names none: many
+    /// controllers refuse Get Log Page 0, and it clears no event.
+    pub fn has_log(&self) -> bool {
+        self.log != 0
+    }
+
+    /// How much of its log page is read to clear it: an error log entry and
+    /// the reservation notification page are 64 bytes, the changed
+    /// namespace list 4 KiB, and the rest (an unknown type's too) one SMART
     /// page's worth.
     pub fn log_bytes(&self) -> usize {
         match self.log {
-            0x01 => 64,
+            0x01 | 0x80 => 64,
             0x04 => 4096,
             _ => SMART_BYTES,
         }
     }
 }
 
-/// What came of one Asynchronous Event Request's completion.
+/// Why an Asynchronous Event Request failed, from its completion's status,
+/// and so when [`Events::arm`] is worth calling again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// Aborted by an Abort command (SCT 0, SC 07h) or as its queue went (SC
+    /// 08h), as in a reset or shutdown: arm again only with a new
+    /// [`Events`], once the controller is back.
+    Aborted,
+    /// Asynchronous Event Request Limit Exceeded (SCT 1, SC 05h): the
+    /// controller already holds all it takes, the requests still counted
+    /// outstanding. `arm` would send one more over the limit; each of those
+    /// held is re-armed in its place as it completes.
+    LimitExceeded,
+    /// Any other status, as the completion gave it: SCT, then SC.
+    Other(u16),
+}
+
+impl Failure {
+    /// A failed completion's status (SCT in bits 10:8, SC in bits 7:0).
+    pub fn of(status: u16) -> Self {
+        match status {
+            0x007 | 0x008 => Failure::Aborted,
+            0x105 => Failure::LimitExceeded,
+            other => Failure::Other(other),
+        }
+    }
+}
+
+/// What came of one Asynchronous Event Request's completion, or of a log
+/// read again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Handled<E> {
     /// The event, when the request completed with one.
     pub event: Option<Event>,
-    /// The request failed with this status: not re-armed.
+    /// The request failed with this status: not re-armed. [`failure`]
+    /// says why.
+    ///
+    /// [`failure`]: Self::failure
     pub failed: Option<u16>,
     /// For a health event on the SMART page: what it says.
     pub health: Option<Result<Health, LogError<E>>>,
-    /// The log read that clears the event failed.
+    /// The log read that clears the event failed. Until a read of it
+    /// succeeds the controller reports no more events of this type, so
+    /// [`Events`] keeps it for [`Events::retry_log`].
     pub log_failed: Option<E>,
     /// Another request went out in its place.
     pub rearmed: bool,
+    /// Sending one in its place failed with this: one fewer is outstanding
+    /// until [`Events::arm`] sends it.
+    pub rearm_failed: Option<E>,
     /// The first completion past the storm limit: re-arming stops here.
     pub storm: bool,
 }
 
-/// The Asynchronous Event Requests kept outstanding.
+impl<E> Handled<E> {
+    fn new() -> Self {
+        Self {
+            event: None,
+            failed: None,
+            health: None,
+            log_failed: None,
+            rearmed: false,
+            rearm_failed: None,
+            storm: false,
+        }
+    }
+
+    /// Why the request failed, when it did.
+    pub fn failure(&self) -> Option<Failure> {
+        self.failed.map(Failure::of)
+    }
+}
+
+/// The Asynchronous Event Requests kept outstanding. After a controller
+/// reset or shutdown the driver builds a new one: the requests counted here
+/// went with the queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Events {
     limit: u8,
@@ -268,6 +361,9 @@ pub struct Events {
     window: u64,
     count: u32,
     stormed: bool,
+    /// By event type, the event whose log read failed: the controller
+    /// reports no more of that type until it is read.
+    pending: [Option<Event>; 8],
 }
 
 impl Events {
@@ -280,11 +376,12 @@ impl Events {
             window: 0,
             count: 0,
             stormed: false,
+            pending: [None; 8],
         }
     }
 
     /// Sends requests until [`limit`](Self::limit) are outstanding (none
-    /// after a storm); how many went.
+    /// after a storm, until [`end_storm`](Self::end_storm)); how many went.
     pub fn arm<A: Admin>(&mut self, admin: &mut A) -> Result<u8, A::Error> {
         let mut sent = 0;
         while !self.stormed && self.outstanding < self.limit {
@@ -305,28 +402,15 @@ impl Events {
         now_us: u64,
     ) -> Handled<A::Error> {
         self.outstanding = self.outstanding.saturating_sub(1);
-        let mut handled = Handled {
-            event: None,
-            failed: None,
-            health: None,
-            log_failed: None,
-            rearmed: false,
-            storm: false,
-        };
+        let mut handled = Handled::new();
         if !completion.ok() {
             handled.failed = Some(completion.status);
             return handled;
         }
-        let event = Event::decode(dword0);
-        handled.event = Some(event);
-        if !matches!(event.kind, Kind::Unknown(_)) {
-            match admin.log_page(event.log, ALL_NAMESPACES, event.log_bytes()) {
-                Ok(page) if event.kind == Kind::Health && event.log == SMART_LOG => {
-                    handled.health = Some(Health::parse(page));
-                }
-                Ok(_) => {}
-                Err(error) => handled.log_failed = Some(error),
-            }
+        self.read_log(admin, Event::decode(dword0), &mut handled);
+        if self.stormed {
+            // However late it comes: only end_storm starts re-arming.
+            return handled;
         }
         if now_us.saturating_sub(self.window) >= STORM_WINDOW_US || now_us < self.window {
             self.window = now_us;
@@ -334,15 +418,60 @@ impl Events {
         }
         self.count = self.count.saturating_add(1);
         if self.count > STORM_LIMIT {
-            handled.storm = !self.stormed;
+            handled.storm = true;
             self.stormed = true;
             return handled;
         }
-        if admin.async_event_request().is_ok() {
-            self.outstanding += 1;
-            handled.rearmed = true;
+        match admin.async_event_request() {
+            Ok(()) => {
+                self.outstanding += 1;
+                handled.rearmed = true;
+            }
+            Err(error) => handled.rearm_failed = Some(error),
         }
         handled
+    }
+
+    /// Reads the log page `event` names, which clears it, into `handled`; a
+    /// read that fails is kept for [`retry_log`](Self::retry_log).
+    fn read_log<A: Admin>(&mut self, admin: &mut A, event: Event, handled: &mut Handled<A::Error>) {
+        handled.event = Some(event);
+        let pending = &mut self.pending[usize::from(event.kind.code())];
+        *pending = None;
+        if !event.has_log() {
+            return;
+        }
+        match admin.log_page(event.log, ALL_NAMESPACES, event.log_bytes()) {
+            Ok(page) if event.kind == Kind::Health && event.log == SMART_LOG => {
+                handled.health = Some(Health::parse(page));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                handled.log_failed = Some(error);
+                *pending = Some(event);
+            }
+        }
+    }
+
+    /// Reads again the first log page whose read failed, as
+    /// [`completed`](Self::completed) reads it (nothing is re-armed here);
+    /// None when no read is pending. The driver calls it until None, or
+    /// until a read fails again, when it tries later.
+    pub fn retry_log<A: Admin>(&mut self, admin: &mut A) -> Option<Handled<A::Error>> {
+        let event = self.pending.iter().flatten().next().copied()?;
+        let mut handled = Handled::new();
+        self.read_log(admin, event, &mut handled);
+        Some(handled)
+    }
+
+    /// Ends a storm: [`arm`](Self::arm) sends requests again, completions
+    /// re-arm, and a new storm is reported again. The driver calls it when
+    /// it chooses, say from a timer some seconds after the storm was
+    /// reported, then calls `arm`. A controller reset needs a new `Events`
+    /// instead.
+    pub fn end_storm(&mut self) {
+        self.stormed = false;
+        self.count = 0;
     }
 
     /// Requests the controller takes at once, as kept here.
@@ -354,7 +483,8 @@ impl Events {
         self.outstanding
     }
 
-    /// Whether a storm stopped re-arming.
+    /// Whether a storm stopped re-arming, until
+    /// [`end_storm`](Self::end_storm).
     pub fn stormed(&self) -> bool {
         self.stormed
     }
