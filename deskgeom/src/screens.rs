@@ -7,12 +7,18 @@
 //! and the whole is one piece (a corner touch joins nothing). Anything else is
 //! snapped, never refused: the primary stays where it was put, and each other
 //! screen, nearest to the primary first, goes to the nearest place that touches
-//! a screen already placed and overlaps none.
+//! a screen already placed and overlaps none. Before that, a position more than
+//! 2^24 px from the origin on either axis is cut to 2^24, the primary's too,
+//! and that counts as snapped.
 //!
 //! A pointer lives in physical px of its screen ([`Pointer`]). Moving off an
-//! edge, it is carried through the shared space to whichever screen holds that
-//! point, in that screen's own px, so there is no row or column of a shared edge
-//! that it cannot cross; off every screen, it stops at the nearest one's edge.
+//! edge, it leaves by the first physical px past that edge on its way. Where
+//! no screen holds that px, it stops at its own screen's edge, so it never
+//! crosses a row or column of an edge that no screen shares. Else it is
+//! carried through the shared space to the screen holding the point it was
+//! moved to, in that screen's own px, or, where none holds that point, to the
+//! nearest px of the screen it left into; so there is no row or column of a
+//! shared edge that it cannot cross, however it slants or overshoots.
 //!
 //! no_std, no alloc: at most [`MAX_SCREENS`] screens, in an array.
 
@@ -23,7 +29,8 @@ use crate::{Point, Rect, TASKBAR};
 pub const MAX_SCREENS: usize = 8;
 /// Most physical px on a side of a screen.
 pub const MAX_SIDE: u32 = 16_384;
-/// Requested positions are cut to this far from the origin.
+/// Requested positions are cut to this far from the origin; a cut counts as
+/// snapped.
 const MAX_AT: i32 = 1 << 24;
 
 /// A screen as the caller found it, and where it would like it.
@@ -206,9 +213,33 @@ fn floor_div(a: i64, b: i64) -> i64 {
     a.div_euclid(b)
 }
 
+/// The first physical px past a screen's edge on the way from `c`, on the
+/// screen, by `d`, a way that goes out of `0..end` on the axes marked `out`.
+/// An axis takes `c + 1` steps to reach -1, or `end - c` to reach `end`. The
+/// one that reaches it in the smaller share of its move leaves first (the
+/// shares compared crosswise, in i64), and the other is where the way is then,
+/// cut toward `c`; on a tie that is past its edge too, the corner px. The
+/// steps are under 2^15 and `d` under 2^33, so no product passes 2^48.
+fn exit(c: [i64; 2], d: [i64; 2], end: [i64; 2], out: [bool; 2]) -> [i64; 2] {
+    let steps = |i: usize| if d[i] < 0 { c[i] + 1 } else { end[i] - c[i] };
+    let f = if out[0] && (!out[1] || steps(0) * d[1].abs() <= steps(1) * d[0].abs()) {
+        0
+    } else {
+        1
+    };
+    let o = 1 - f;
+    let k = [steps(f), steps(f) * d[o].abs() / d[f].abs()];
+    let mut e = [0; 2];
+    for (i, k) in [(f, k[0]), (o, k[1])] {
+        e[i] = if d[i] < 0 { c[i] - k } else { c[i] + k };
+    }
+    e
+}
+
 impl Screens {
-    /// The arrangement of `specs` with `primary` (an id) as the primary,
-    /// snapped if it is not valid; [`Screens::snapped`] says whether it was.
+    /// The arrangement of `specs` with `primary` (an id) as the primary: each
+    /// position cut to 2^24 px from the origin, then snapped if it is not
+    /// valid; [`Screens::snapped`] says whether either moved a screen.
     pub fn new(specs: &[Spec], primary: u32) -> Result<Screens, Error> {
         if specs.is_empty() {
             return Err(Error::Empty);
@@ -218,6 +249,7 @@ impl Screens {
         }
         let mut list = [Screen::default(); MAX_SCREENS];
         let mut at = None;
+        let mut cut = false;
         for (i, sp) in specs.iter().enumerate() {
             if sp.width == 0 || sp.height == 0 || sp.width > MAX_SIDE || sp.height > MAX_SIDE {
                 return Err(Error::Size);
@@ -228,17 +260,17 @@ impl Screens {
             let sc = scale::for_screen(sp.width, sp.width_mm);
             let lg =
                 |v: u32| (floor_div(i64::from(v) * i64::from(ONE), i64::from(sc)).max(1)) as i32;
+            let (x, y) = (
+                sp.at.x.clamp(-MAX_AT, MAX_AT),
+                sp.at.y.clamp(-MAX_AT, MAX_AT),
+            );
+            cut |= (x, y) != (sp.at.x, sp.at.y);
             list[i] = Screen {
                 id: sp.id,
                 width: sp.width,
                 height: sp.height,
                 scale: sc,
-                rect: Rect::new(
-                    sp.at.x.clamp(-MAX_AT, MAX_AT),
-                    sp.at.y.clamp(-MAX_AT, MAX_AT),
-                    lg(sp.width),
-                    lg(sp.height),
-                ),
+                rect: Rect::new(x, y, lg(sp.width), lg(sp.height)),
             };
             if sp.id == primary {
                 at = Some(i);
@@ -249,7 +281,7 @@ impl Screens {
             list,
             n: specs.len(),
             primary,
-            snapped: false,
+            snapped: cut,
         };
         if !valid(me.screens()) {
             snap(&mut me.list[..me.n], primary);
@@ -270,7 +302,8 @@ impl Screens {
         self.screens().iter().find(|s| s.id == id)
     }
 
-    /// Whether any screen was moved to make the arrangement valid, when made or
+    /// Whether any screen was moved: when made, its position cut to 2^24 px
+    /// from the origin or snapped to make the arrangement valid; or snapped
     /// after the last removal.
     pub fn snapped(&self) -> bool {
         self.snapped
@@ -366,78 +399,155 @@ impl Screens {
         )
     }
 
-    /// The shared-space point under a pointer.
+    /// The shared-space point under a pointer. Physical px past the last whole
+    /// logical px (column 2559 of 2560 at 1.5) belong to that last one, so a
+    /// pointer on its screen is at a point of that screen, not its neighbour's.
     pub fn shared(&self, p: Pointer) -> Option<Point> {
         let s = self.get(p.screen)?;
-        let at = |v: i32, from: i32| {
-            let l = i64::from(from) + floor_div(i64::from(v) * i64::from(ONE), i64::from(s.scale));
-            l.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        let at = |v: i32, from: i32, size: i32| {
+            let l = floor_div(i64::from(v) * i64::from(ONE), i64::from(s.scale))
+                .min(i64::from(size) - 1);
+            (i64::from(from) + l).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
         };
         Some(Point {
-            x: at(p.x, s.rect.x),
-            y: at(p.y, s.rect.y),
+            x: at(p.x, s.rect.x, s.rect.w),
+            y: at(p.y, s.rect.y, s.rect.h),
         })
     }
 
     /// The pointer at a shared-space point, in that screen's own px.
     pub fn pointer_at(&self, p: Point) -> Option<Pointer> {
         let s = self.locate(p)?;
-        Some(self.on(s, i64::from(p.x), i64::from(p.y)))
+        Some(self.on(s, i64::from(p.x), i64::from(p.y), false, false))
     }
 
-    /// Physical px on `s` of a shared-space point, cut to the screen.
-    fn on(&self, s: &Screen, x: i64, y: i64) -> Pointer {
-        let ph = |v: i64, from: i32, side: u32| {
-            let p = floor_div((v - i64::from(from)) * i64::from(s.scale), i64::from(ONE));
+    /// Physical px on `s` of a shared-space point, cut to the screen: the first
+    /// physical px of that logical px, or with `last_x` (`last_y`) the last
+    /// across (down). The last logical px also owns the physical px past it
+    /// (see [`Screens::shared`]).
+    fn on(&self, s: &Screen, x: i64, y: i64, last_x: bool, last_y: bool) -> Pointer {
+        let (sc, one) = (i64::from(s.scale), i64::from(ONE));
+        let ph = |v: i64, from: i32, size: i32, side: u32, last: bool| {
+            let l = v - i64::from(from);
+            let p = if !last {
+                // ceil(l * sc / one): the floor is a px of logical l - 1
+                // wherever l * sc / one is not whole (1.25, 1.5).
+                floor_div(l * sc + one - 1, one)
+            } else if l + 1 >= i64::from(size) {
+                i64::from(side) - 1
+            } else {
+                // ceil((l + 1) * sc / one) - 1
+                floor_div((l + 1) * sc - 1, one)
+            };
             p.clamp(0, i64::from(side) - 1) as i32
         };
         Pointer {
             screen: s.id,
-            x: ph(x, s.rect.x, s.width),
-            y: ph(y, s.rect.y, s.height),
+            x: ph(x, s.rect.x, s.rect.w, s.width, last_x),
+            y: ph(y, s.rect.y, s.rect.h, s.height, last_y),
         }
     }
 
     /// The pointer moved by `dx`, `dy` physical px of its screen. Inside the
-    /// screen it just moves. Past an edge it is carried through the shared
-    /// space onto the screen that holds that point; where none does, it stops at
-    /// the edge of the nearest. A pointer on a screen that is gone goes to the
-    /// primary's top-left.
+    /// screen it just moves. Off it, it leaves by the first physical px past
+    /// the edge on its way (the edge of its logical px, for a side under one).
+    /// Where no screen holds that px it stops at its own screen's edge: it
+    /// never jumps across a row or column of an edge that no screen shares.
+    /// Else it is carried through the shared space onto the screen that holds
+    /// the point it was moved to, or, where none does, onto the nearest px of
+    /// the screen holding that first px. Entering from the right or below, it
+    /// is on the last physical px of its logical px, so one px back crosses
+    /// again. A pointer on a screen that is gone goes to the primary's
+    /// top-left.
     pub fn move_by(&self, p: Pointer, dx: i32, dy: i32) -> Pointer {
         let Some(s) = self.get(p.screen) else {
             return self.on(
                 self.primary(),
                 i64::from(self.primary().rect.x),
                 i64::from(self.primary().rect.y),
+                false,
+                false,
             );
         };
-        let (nx, ny) = (
+        let side = [i64::from(s.width), i64::from(s.height)];
+        let n = [
             i64::from(p.x) + i64::from(dx),
             i64::from(p.y) + i64::from(dy),
-        );
-        if nx >= 0 && ny >= 0 && nx < i64::from(s.width) && ny < i64::from(s.height) {
+        ];
+        if (0..2).all(|i| n[i] >= 0 && n[i] < side[i]) {
             return Pointer {
                 screen: p.screen,
-                x: nx as i32,
-                y: ny as i32,
+                x: n[0] as i32,
+                y: n[1] as i32,
             };
         }
-        let lg = |v: i64| floor_div(v * i64::from(ONE), i64::from(s.scale));
-        let (lx, ly) = (i64::from(s.rect.x) + lg(nx), i64::from(s.rect.y) + lg(ny));
-        // The screen holding the point; else the nearest, the pointer's own
-        // first among equals.
-        let mut best: Option<(i128, &Screen)> = None;
-        for t in core::iter::once(s).chain(self.screens().iter().filter(|t| t.id != s.id)) {
-            let r = &t.rect;
-            let cx = lx.clamp(i64::from(r.x), i64::from(r.right()) - 1);
-            let cy = ly.clamp(i64::from(r.y), i64::from(r.bottom()) - 1);
-            // i128: two squared 33-bit gaps do not fit an i64.
-            let d = i128::from(cx - lx).pow(2) + i128::from(cy - ly).pow(2);
-            if best.is_none_or(|(b, _)| d < b) {
-                best = Some((d, t));
-            }
+        let stay = Pointer {
+            screen: s.id,
+            x: n[0].clamp(0, side[0] - 1) as i32,
+            y: n[1].clamp(0, side[1] - 1) as i32,
+        };
+        let (sc, one) = (i64::from(s.scale), i64::from(ONE));
+        let (from, size) = ([s.rect.x, s.rect.y], [s.rect.w, s.rect.h]);
+        // Where each axis leaves its own logical px: at -1, and at the first
+        // physical px whose logical px is past them; that is the side, or past
+        // it for a side under one logical px (its rect is still one px).
+        let end: [i64; 2] = core::array::from_fn(|i| {
+            side[i].max(floor_div(i64::from(size[i]) * sc + one - 1, one))
+        });
+        let out: [bool; 2] = core::array::from_fn(|i| n[i] < 0 || n[i] >= end[i]);
+        if out == [false, false] {
+            return stay;
         }
-        let t = best.map_or(s, |(_, t)| t);
-        self.on(t, lx, ly)
+        // The shared-space point of a physical px: one on the screen maps as
+        // in `shared`, so px past the last whole logical px stay in its rect.
+        let at = |v: [i64; 2]| -> [i64; 2] {
+            core::array::from_fn(|i| {
+                let l = floor_div(v[i] * one, sc);
+                let l = if (0..side[i]).contains(&v[i]) {
+                    l.min(i64::from(size[i]) - 1)
+                } else {
+                    l
+                };
+                i64::from(from[i]) + l
+            })
+        };
+        // Neither point is in the pointer's own rect (an axis is past it), so
+        // the screen holding one is another.
+        let holder = |l: [i64; 2]| {
+            self.screens().iter().find(|t| {
+                let r = &t.rect;
+                l[0] >= i64::from(r.x)
+                    && l[0] < i64::from(r.right())
+                    && l[1] >= i64::from(r.y)
+                    && l[1] < i64::from(r.bottom())
+            })
+        };
+        // From where it is, on its screen.
+        let c = [
+            i64::from(p.x).clamp(0, side[0] - 1),
+            i64::from(p.y).clamp(0, side[1] - 1),
+        ];
+        let Some(via) = holder(at(exit(c, [n[0] - c[0], n[1] - c[1]], end, out))) else {
+            return stay;
+        };
+        let [lx, ly] = at(n);
+        if let Some(t) = holder([lx, ly]) {
+            return self.on(t, lx, ly, dx < 0, dy < 0);
+        }
+        // Past every screen: the nearest px of the one it left into, so a
+        // point past its right or bottom edge is on its last physical px.
+        let cut = |v: i64, from: i32, size: i32, back: bool| {
+            let (lo, hi) = (i64::from(from), i64::from(from) + i64::from(size) - 1);
+            if v > hi {
+                (hi, true)
+            } else if v < lo {
+                (lo, false)
+            } else {
+                (v, back)
+            }
+        };
+        let (x, last_x) = cut(lx, via.rect.x, via.rect.w, dx < 0);
+        let (y, last_y) = cut(ly, via.rect.y, via.rect.h, dy < 0);
+        self.on(via, x, y, last_x, last_y)
     }
 }

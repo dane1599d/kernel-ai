@@ -180,6 +180,8 @@ const fn control_x(bar: Rect, n: i32) -> i32 {
 }
 
 #[cfg(test)]
+mod screens_move_tests;
+#[cfg(test)]
 mod screens_tests;
 #[cfg(test)]
 mod snap_tests;

@@ -1,7 +1,8 @@
 use crate::screens::{Error, MAX_SCREENS, Pointer, Screens, Spec, valid};
 use crate::{Point, Rect, TASKBAR, scale};
+use core::ops::Range;
 
-fn spec(id: u32, w: u32, h: u32, mm: u32, x: i32, y: i32) -> Spec {
+pub(crate) fn spec(id: u32, w: u32, h: u32, mm: u32, x: i32, y: i32) -> Spec {
     Spec {
         id,
         width: w,
@@ -12,10 +13,10 @@ fn spec(id: u32, w: u32, h: u32, mm: u32, x: i32, y: i32) -> Spec {
 }
 
 /// 1920 x 1080 at 1.0, and the same size at 3.0 (5760 x 3240 over 508 mm).
-fn hd(id: u32, x: i32, y: i32) -> Spec {
+pub(crate) fn hd(id: u32, x: i32, y: i32) -> Spec {
     spec(id, 1920, 1080, 0, x, y)
 }
-fn big(id: u32, x: i32, y: i32) -> Spec {
+pub(crate) fn big(id: u32, x: i32, y: i32) -> Spec {
     spec(id, 5760, 3240, 508, x, y)
 }
 
@@ -95,6 +96,31 @@ fn eight_big_screens_at_the_corner_of_the_range_do_not_overflow() {
     let all: [Spec; 8] =
         core::array::from_fn(|i| spec(i as u32, 16_384, 16_384, 0, i32::MIN, i32::MIN));
     ok(&Screens::new(&all, 7).unwrap());
+}
+
+#[test]
+fn a_position_cut_to_the_range_counts_as_snapped() {
+    const R: i32 = 1 << 24;
+    // One screen is always valid, so only the cut can move it.
+    for (x, y) in [(i32::MAX, 0), (0, i32::MIN), (R + 1, -R - 1)] {
+        let s = Screens::new(&[hd(1, x, y)], 1).unwrap();
+        assert!(s.snapped(), "{x} {y}");
+        assert_eq!(
+            s.primary().rect,
+            Rect::new(x.clamp(-R, R), y.clamp(-R, R), 1920, 1080)
+        );
+    }
+    // At the end of the range it is not cut, and stays where it was put.
+    let s = Screens::new(&[hd(1, R, -R), hd(2, R - 1920, -R)], 1).unwrap();
+    assert!(!s.snapped());
+    assert_eq!(s.get(1).unwrap().rect, Rect::new(R, -R, 1920, 1080));
+    assert_eq!(s.get(2).unwrap().rect, Rect::new(R - 1920, -R, 1920, 1080));
+    // A cut to any screen counts, not only to the last one listed: the first
+    // is cut, the second is not, and the two are then valid.
+    let s = Screens::new(&[hd(1, R + 5, 0), hd(2, R - 1920, 0)], 1).unwrap();
+    assert!(s.snapped());
+    assert_eq!(s.get(1).unwrap().rect, Rect::new(R, 0, 1920, 1080));
+    assert_eq!(s.get(2).unwrap().rect, Rect::new(R - 1920, 0, 1920, 1080));
 }
 
 #[test]
@@ -180,7 +206,7 @@ fn a_shorter_neighbour_takes_the_rows_it_has_and_clamps_the_rest() {
         0,
     );
     assert_eq!((q.screen, q.x, q.y), (2, 0, 100));
-    // Past the neighbour's last row it stops on the nearer edge (its own, 1919).
+    // Past the neighbour's last row it stops at its own edge, 1919.
     let q = s.move_by(
         Pointer {
             screen: 1,
@@ -221,7 +247,10 @@ fn a_shorter_neighbour_takes_the_rows_it_has_and_clamps_the_rest() {
         i32::MAX,
         i32::MAX,
     );
-    assert_eq!(q.screen, 2);
+    // The point it would reach is on no screen, and the way there leaves
+    // screen 1 by its bottom edge, which no screen shares: it stops in screen
+    // 1's corner, not on screen 2, the nearest.
+    assert_eq!((q.screen, q.x, q.y), (1, 1919, 1079));
 }
 
 #[test]
@@ -242,6 +271,217 @@ fn a_pointer_maps_to_the_shared_space_and_back() {
         }),
         None
     );
+}
+
+/// Screen 1 is 1920 x 1080 at (0, 0) and `other` is screen 2, sharing part of
+/// one of its edges.
+pub(crate) fn two(other: Spec) -> Screens {
+    let s = Screens::new(&[hd(1, 0, 0), other], 1).unwrap();
+    assert!(!s.snapped());
+    s
+}
+
+/// For each place `i` along an edge of screen 1, a pointer at `at(i)` moved
+/// out by `by(k)` and `j` px along the edge, with `|j| < k`, leaves by that
+/// edge at `i`. Where `i` is in `shared` it lands on screen 2 at
+/// `lands(i + j, k)`, cut to screen 2 when thrown past it (k = 5000); else it
+/// stays on its own edge, slid along it to `at(i + j)`, cut to that edge.
+fn edge(
+    s: &Screens,
+    along: i32,
+    shared: Range<i32>,
+    at: impl Fn(i32) -> (i32, i32),
+    by: impl Fn(i32) -> (i32, i32),
+    lands: impl Fn(i32, i32) -> (i32, i32),
+) {
+    let o = s.get(2).unwrap();
+    let ((x0, y0), (x1, y1)) = (at(0), at(1));
+    for i in 0..along {
+        let (x, y) = at(i);
+        for k in [1, 10, 500, 5000] {
+            for j in [0, k - 1, 1 - k] {
+                let (dx, dy) = by(k);
+                let (dx, dy) = (dx + j * (x1 - x0), dy + j * (y1 - y0));
+                let q = s.move_by(Pointer { screen: 1, x, y }, dx, dy);
+                let want = if shared.contains(&i) {
+                    let (x, y) = lands(i + j, k);
+                    (
+                        2,
+                        x.clamp(0, o.width as i32 - 1),
+                        y.clamp(0, o.height as i32 - 1),
+                    )
+                } else {
+                    let (x, y) = at((i + j).clamp(0, along - 1));
+                    (1, x, y)
+                };
+                assert_eq!((q.screen, q.x, q.y), want, "at {i} by {k} along {j}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_pointer_stops_at_an_edge_row_the_screens_do_not_share() {
+    // 1920 x 540 right of 1920 x 1080: row 545 has no neighbour, so 10 px
+    // right from 1919 stays at 1919, though screen 2 is the nearer.
+    let s = two(spec(2, 1920, 540, 0, 1920, 0));
+    let q = s.move_by(
+        Pointer {
+            screen: 1,
+            x: 1919,
+            y: 545,
+        },
+        10,
+        0,
+    );
+    assert_eq!((q.screen, q.x, q.y), (1, 1919, 545));
+    // At the corner row 539 crosses and row 540 does not, by 1, 10 or 500 px.
+    for (y, to) in [(539, 2), (540, 1)] {
+        for k in [1, 10, 500] {
+            let q = s.move_by(
+                Pointer {
+                    screen: 1,
+                    x: 1919,
+                    y,
+                },
+                k,
+                0,
+            );
+            assert_eq!(q.screen, to, "row {y} by {k}");
+        }
+    }
+    // Every row of that edge, and of the left, bottom and top edges with the
+    // neighbour likewise on half of it.
+    edge(
+        &s,
+        1080,
+        0..540,
+        |y| (1919, y),
+        |k| (k, 0),
+        |y, k| (k - 1, y),
+    );
+    let s = two(spec(2, 1920, 540, 0, -1920, 0));
+    edge(
+        &s,
+        1080,
+        0..540,
+        |y| (0, y),
+        |k| (-k, 0),
+        |y, k| (1920 - k, y),
+    );
+    let s = two(spec(2, 960, 1080, 0, 0, 1080));
+    edge(
+        &s,
+        1920,
+        0..960,
+        |x| (x, 1079),
+        |k| (0, k),
+        |x, k| (x, k - 1),
+    );
+    let s = two(spec(2, 960, 1080, 0, 0, -1080));
+    edge(
+        &s,
+        1920,
+        0..960,
+        |x| (x, 0),
+        |k| (0, -k),
+        |x, k| (x, 1080 - k),
+    );
+    // A neighbour in the middle of the edge: a corner at each end.
+    let s = two(spec(2, 1920, 540, 0, 1920, 270));
+    edge(
+        &s,
+        1080,
+        270..810,
+        |y| (1919, y),
+        |k| (k, 0),
+        |y, k| (k - 1, y - 270),
+    );
+}
+
+#[test]
+fn entering_from_the_right_or_below_lands_on_the_last_physical_px() {
+    // A 1.0 screen right of a 3.0 one: one px left lands on the 3.0 one's last
+    // physical column, so one px right crosses back.
+    let s = Screens::new(&[big(1, 0, 0), hd(2, 1920, 0)], 1).unwrap();
+    assert!(!s.snapped());
+    for y in 0..1080 {
+        let q = s.move_by(Pointer { screen: 2, x: 0, y }, -1, 0);
+        assert_eq!((q.screen, q.x, q.y), (1, 5759, y * 3), "row {y}");
+        let b = s.move_by(q, 1, 0);
+        assert_eq!((b.screen, b.x, b.y), (2, 0, y), "row {y}");
+    }
+    // A 1.0 screen below a 3.0 one: its last physical row, and back.
+    let s = Screens::new(&[big(1, 0, 0), hd(2, 0, 1080)], 1).unwrap();
+    assert!(!s.snapped());
+    for x in 0..1920 {
+        let q = s.move_by(Pointer { screen: 2, x, y: 0 }, 0, -1);
+        assert_eq!((q.screen, q.x, q.y), (1, x * 3, 3239), "column {x}");
+        let b = s.move_by(q, 0, 1);
+        assert_eq!((b.screen, b.x, b.y), (2, x, 0), "column {x}");
+    }
+}
+
+#[test]
+fn the_physical_px_past_the_last_logical_px_at_one_and_a_half_stay_on_their_screen() {
+    // 2560 x 1600 over 452 mm is 1.5, so 1706 x 1066 logical: physical column
+    // 2559 and row 1599 are past the last whole logical px (2559 / 1.5 =
+    // 1706). Screen 2 is right of it and screen 3 below.
+    let s = Screens::new(
+        &[
+            spec(1, 2560, 1600, 452, 0, 0),
+            hd(2, 1706, 0),
+            spec(3, 1700, 900, 0, 0, 1066),
+        ],
+        1,
+    )
+    .unwrap();
+    assert!(!s.snapped());
+    assert_eq!(s.get(1).unwrap().scale, 180);
+    assert_eq!(s.get(1).unwrap().rect, Rect::new(0, 0, 1706, 1066));
+    // They belong to the last logical px, not to the neighbour.
+    assert_eq!(
+        s.shared(Pointer {
+            screen: 1,
+            x: 2559,
+            y: 1599
+        }),
+        Some(Point { x: 1705, y: 1065 })
+    );
+    let back = |x, y| {
+        let at = s.shared(Pointer { screen: 1, x, y }).unwrap();
+        s.pointer_at(at).map(|q| q.screen)
+    };
+    for x in 0..2560 {
+        for y in [0, 800, 1598, 1599] {
+            assert_eq!(back(x, y), Some(1), "{x} {y}");
+        }
+    }
+    for y in 0..1600 {
+        for x in [0, 1280, 2558, 2559] {
+            assert_eq!(back(x, y), Some(1), "{x} {y}");
+        }
+    }
+    // Entering from screen 2 lands on column 2559, from screen 3 on row 1599,
+    // and one px back crosses again. Along the edge it is on the first
+    // physical px of the same logical px, ceil(1.5 v), so it comes back to the
+    // row or column it left.
+    for y in 0..1066 {
+        let q = s.move_by(Pointer { screen: 2, x: 0, y }, -1, 0);
+        assert_eq!((q.screen, q.x, q.y), (1, 2559, (3 * y + 1) / 2), "row {y}");
+        let b = s.move_by(q, 1, 0);
+        assert_eq!((b.screen, b.x, b.y), (2, 0, y), "row {y}");
+    }
+    for x in 0..1700 {
+        let q = s.move_by(Pointer { screen: 3, x, y: 0 }, 0, -1);
+        assert_eq!(
+            (q.screen, q.x, q.y),
+            (1, (3 * x + 1) / 2, 1599),
+            "column {x}"
+        );
+        let b = s.move_by(q, 0, 1);
+        assert_eq!((b.screen, b.x, b.y), (3, x, 0), "column {x}");
+    }
 }
 
 #[test]
