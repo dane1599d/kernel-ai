@@ -14,11 +14,12 @@
 //! none is stopped, as before, and only a controller whose jacks are
 //! serviced passes on unsolicited responses. A round that fails is tried
 //! again, its rings started again if a command went unanswered and the
-//! codec's vendor read back; after [`hda::JACK_TRIES`] in a row that
-//! controller's jacks are left as they are, logged once, its unsolicited
-//! responses turned off, and one kept for its jacks alone is stopped and let
-//! go ([`hda::JackService`]). The stream, if it plays, goes on. Before
-//! power-off and reset, [`shutdown`] stops every controller left running.
+//! codec's vendor and node count read back; after [`hda::JACK_TRIES`] in a
+//! row that controller's jacks are left as they are, logged once, its
+//! unsolicited responses turned off, and one kept for its jacks alone is
+//! stopped and let go ([`hda::JackService`]). The stream, if it plays, goes
+//! on. Before power-off and reset, [`shutdown`] stops every controller left
+//! running.
 
 use crate::devhost::KernelHost;
 use crate::{hpet, log};
@@ -55,11 +56,12 @@ pub const JACK_ROUND_MS: u64 = 250;
 /// How long [`shutdown`] waits for the running controllers, which a round of
 /// jack service holds while it services each in turn. For each, after a
 /// command went unanswered, the rings are started again first: their waits,
-/// the 10 ms before the vendor's read back for an answer held, the read back
-/// and the 10 ms after it for a late answer, up to about 330 ms when they
-/// time out. Then come a few dozen commands, each answered within 10 ms or
-/// the round ends (its rings' stop waited up to 100 ms). Past the wait,
-/// [`shutdown`] says so and stops none.
+/// the 10 ms before the first read back for an answer held, then the two
+/// read backs (the vendor, then NODE_COUNT), each with the 10 ms after it
+/// for a late answer, up to about 350 ms for the worst restart (about 341 ms
+/// by the model: an unanswered NODE_COUNT read, then the rings stop). Then come a few dozen commands, each answered
+/// within 10 ms or the round ends (its rings' stop waited up to 100 ms).
+/// Past the wait, [`shutdown`] says so and stops none.
 const SHUTDOWN_WAIT_NS: u64 = 1_000_000_000;
 
 /// A controller left running: the one playing the tone, and each one whose
