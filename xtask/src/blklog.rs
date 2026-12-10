@@ -112,22 +112,19 @@ pub fn partitions(data_sectors: u64, cache_mib: u64) -> ([diskmap::Spec<'static>
     let cache_last = cache_first + cache_mib * 2048 - 1;
     // The backup array and header follow, then the disk ends on a whole MiB.
     let sectors = (cache_last + 1 + diskmap::ENTRY_SECTORS + 1).next_multiple_of(2048);
-    let guid = |label: &str| diskmap::Guid(crate::image::gpt::guid(label));
+    // Entry 0 is kai-data's, entry 1 kai-cache's.
+    let spec = |index: u32, first, last, name: &'static str| diskmap::Spec {
+        index,
+        kind: [diskmap::KAI_DATA_TYPE, diskmap::KAI_CACHE_TYPE][index as usize],
+        guid: diskmap::Guid(crate::image::gpt::guid(&format!("ci {name} partition"))),
+        first,
+        last,
+        attributes: 0,
+        name,
+    };
     let parts = [
-        diskmap::Spec {
-            kind: diskmap::KAI_DATA_TYPE,
-            guid: guid("ci kai-data partition"),
-            first: DATA_FIRST,
-            last: cache_first - 1,
-            name: "kai-data",
-        },
-        diskmap::Spec {
-            kind: diskmap::KAI_CACHE_TYPE,
-            guid: guid("ci kai-cache partition"),
-            first: cache_first,
-            last: cache_last,
-            name: "kai-cache",
-        },
+        spec(0, DATA_FIRST, cache_first - 1, "kai-data"),
+        spec(1, cache_first, cache_last, "kai-cache"),
     ];
     (parts, sectors)
 }

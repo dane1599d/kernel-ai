@@ -739,3 +739,28 @@ fn an_installed_disks_first_r_boot_labels_kai_a_with_its_own_release() {
     assert_eq!(slot(bootslot::Slot::B).reason, bootslot::Reason::Unbootable);
     assert_eq!(nv.record.min_release_seq, 0);
 }
+
+/// The table a fresh install writes is the bytes main wrote before diskmap's
+/// entries took an index and attribute bits (2026-12-09): a CRC-32 over each
+/// write's LBA and bytes, the protective MBR, both arrays and both headers.
+#[test]
+fn a_fresh_install_writes_the_table_it_always_did() {
+    for slot in [KAI_A_TYPE, KAI_B_TYPE] {
+        let running = Running::new(7, slot);
+        let disk = Mem::new(disk_sectors());
+        let plan = plan(
+            target("install-1"),
+            running.source(),
+            &current(&mut disk.clone()),
+        )
+        .unwrap();
+        let mut all = Vec::new();
+        for step in &plan.steps {
+            if let Step::Write { lba, bytes } = step {
+                all.extend_from_slice(&lba.to_le_bytes());
+                all.extend_from_slice(bytes);
+            }
+        }
+        assert_eq!((diskmap::crc32(&all), all.len()), (0x5546_6288, 34_344));
+    }
+}

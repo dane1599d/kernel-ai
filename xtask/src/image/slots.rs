@@ -260,13 +260,15 @@ pub(super) fn plan(
         specs.push((diskmap::KAI_DATA_TYPE, DATA_NAME, at, at + count - 1));
         first = at + count;
     }
-    let parts: Vec<diskmap::Spec<'_>> = specs
-        .iter()
-        .map(|&(kind, name, first, last)| diskmap::Spec {
+    let parts: Vec<diskmap::Spec<'_>> = (0..)
+        .zip(&specs)
+        .map(|(index, &(kind, name, first, last))| diskmap::Spec {
+            index,
             kind,
             guid: diskmap::Guid(gpt::unique(image_id, &format!("partition {name}"))),
             first,
             last,
+            attributes: 0,
             name,
         })
         .collect();

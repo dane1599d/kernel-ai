@@ -11,8 +11,8 @@ mod harness;
 mod hostile;
 
 use diskmap::{
-    FIRST_USABLE, Guid, KAI_A_TYPE, KAI_B_TYPE, KAI_DATA_TYPE, KAI_R_TYPE, SECTOR, Spec,
-    last_usable, layout, read,
+    ENTRY_SECTORS, FIRST_USABLE, Guid, KAI_A_TYPE, KAI_B_TYPE, KAI_DATA_TYPE, KAI_R_TYPE, SECTOR,
+    Spec, last_usable, layout, read,
 };
 use hostile::{XorShift, fuzz, sweep_fields};
 
@@ -37,10 +37,12 @@ fn sample() -> Vec<u8> {
         .iter()
         .enumerate()
         .map(|(i, &(kind, first, last, name))| Spec {
+            index: i as u32,
             kind,
             guid: g(i as u8 + 1),
             first,
             last,
+            attributes: 0,
             name,
         })
         .collect();
@@ -74,6 +76,10 @@ fn a_bad_primary_falls_back_to_the_backup_and_both_bad_reads_nothing() {
     assert_eq!(table, {
         let mut t = harness::check(&sample()).unwrap();
         t.from_backup = true;
+        // The backup's own header: the primary is its other copy, and its
+        // array is just before it.
+        t.alternate = 1;
+        t.entries_at = SECTORS - 1 - ENTRY_SECTORS;
         t
     });
     disk[BACKUP + 40] ^= 1;

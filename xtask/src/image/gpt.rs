@@ -31,10 +31,12 @@ pub fn disk(volume: &[u8], image_id: &str) -> Vec<u8> {
     let partition = volume.len() as u64 / SECTOR as u64;
     let sectors = disk_sectors(partition);
     let esp = diskmap::Spec {
+        index: 0,
         kind: diskmap::ESP_TYPE,
         guid: diskmap::Guid(unique(image_id, "partition")),
         first: FIRST_LBA,
         last: FIRST_LBA + partition - 1,
+        attributes: 0,
         name: "EFI system partition",
     };
     let mut disk = laid_out(sectors, &unique(image_id, "disk"), &[esp]);
@@ -174,10 +176,12 @@ mod tests {
     fn a_4kn_layout_keeps_the_partitions_bytes() {
         let sectors = 64 * 2048;
         let parts = [diskmap::Spec {
+            index: 0,
             kind: ESP_TYPE,
             guid: diskmap::Guid(unique("x", "partition")),
             first: FIRST_LBA,
             last: FIRST_LBA + 16 * 2048 - 1,
+            attributes: 0,
             name: "EFI system partition",
         }];
         let guid = diskmap::Guid(unique("x", "disk"));
