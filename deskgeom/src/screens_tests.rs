@@ -2,7 +2,7 @@ use crate::screens::{Error, MAX_SCREENS, Pointer, Screens, Spec, valid};
 use crate::{Point, Rect, TASKBAR, scale};
 use core::ops::Range;
 
-fn spec(id: u32, w: u32, h: u32, mm: u32, x: i32, y: i32) -> Spec {
+pub(crate) fn spec(id: u32, w: u32, h: u32, mm: u32, x: i32, y: i32) -> Spec {
     Spec {
         id,
         width: w,
@@ -13,10 +13,10 @@ fn spec(id: u32, w: u32, h: u32, mm: u32, x: i32, y: i32) -> Spec {
 }
 
 /// 1920 x 1080 at 1.0, and the same size at 3.0 (5760 x 3240 over 508 mm).
-fn hd(id: u32, x: i32, y: i32) -> Spec {
+pub(crate) fn hd(id: u32, x: i32, y: i32) -> Spec {
     spec(id, 1920, 1080, 0, x, y)
 }
-fn big(id: u32, x: i32, y: i32) -> Spec {
+pub(crate) fn big(id: u32, x: i32, y: i32) -> Spec {
     spec(id, 5760, 3240, 508, x, y)
 }
 
@@ -115,6 +115,12 @@ fn a_position_cut_to_the_range_counts_as_snapped() {
     assert!(!s.snapped());
     assert_eq!(s.get(1).unwrap().rect, Rect::new(R, -R, 1920, 1080));
     assert_eq!(s.get(2).unwrap().rect, Rect::new(R - 1920, -R, 1920, 1080));
+    // A cut to any screen counts, not only to the last one listed: the first
+    // is cut, the second is not, and the two are then valid.
+    let s = Screens::new(&[hd(1, R + 5, 0), hd(2, R - 1920, 0)], 1).unwrap();
+    assert!(s.snapped());
+    assert_eq!(s.get(1).unwrap().rect, Rect::new(R, 0, 1920, 1080));
+    assert_eq!(s.get(2).unwrap().rect, Rect::new(R - 1920, 0, 1920, 1080));
 }
 
 #[test]
@@ -269,15 +275,17 @@ fn a_pointer_maps_to_the_shared_space_and_back() {
 
 /// Screen 1 is 1920 x 1080 at (0, 0) and `other` is screen 2, sharing part of
 /// one of its edges.
-fn two(other: Spec) -> Screens {
+pub(crate) fn two(other: Spec) -> Screens {
     let s = Screens::new(&[hd(1, 0, 0), other], 1).unwrap();
     assert!(!s.snapped());
     s
 }
 
 /// For each place `i` along an edge of screen 1, a pointer at `at(i)` moved
-/// out by `by(k)` lands on screen 2 at `lands(i, k)` where `i` is in `shared`,
-/// and else stays where it was.
+/// out by `by(k)` and `j` px along the edge, with `|j| < k`, leaves by that
+/// edge at `i`. Where `i` is in `shared` it lands on screen 2 at
+/// `lands(i + j, k)`, cut to screen 2 when thrown past it (k = 5000); else it
+/// stays on its own edge, slid along it to `at(i + j)`, cut to that edge.
 fn edge(
     s: &Screens,
     along: i32,
@@ -286,18 +294,28 @@ fn edge(
     by: impl Fn(i32) -> (i32, i32),
     lands: impl Fn(i32, i32) -> (i32, i32),
 ) {
+    let o = s.get(2).unwrap();
+    let ((x0, y0), (x1, y1)) = (at(0), at(1));
     for i in 0..along {
         let (x, y) = at(i);
-        for k in [1, 10, 500] {
-            let (dx, dy) = by(k);
-            let q = s.move_by(Pointer { screen: 1, x, y }, dx, dy);
-            let want = if shared.contains(&i) {
-                let (x, y) = lands(i, k);
-                (2, x, y)
-            } else {
-                (1, x, y)
-            };
-            assert_eq!((q.screen, q.x, q.y), want, "at {i} by {k}");
+        for k in [1, 10, 500, 5000] {
+            for j in [0, k - 1, 1 - k] {
+                let (dx, dy) = by(k);
+                let (dx, dy) = (dx + j * (x1 - x0), dy + j * (y1 - y0));
+                let q = s.move_by(Pointer { screen: 1, x, y }, dx, dy);
+                let want = if shared.contains(&i) {
+                    let (x, y) = lands(i + j, k);
+                    (
+                        2,
+                        x.clamp(0, o.width as i32 - 1),
+                        y.clamp(0, o.height as i32 - 1),
+                    )
+                } else {
+                    let (x, y) = at((i + j).clamp(0, along - 1));
+                    (1, x, y)
+                };
+                assert_eq!((q.screen, q.x, q.y), want, "at {i} by {k} along {j}");
+            }
         }
     }
 }
@@ -445,18 +463,24 @@ fn the_physical_px_past_the_last_logical_px_at_one_and_a_half_stay_on_their_scre
         }
     }
     // Entering from screen 2 lands on column 2559, from screen 3 on row 1599,
-    // and one px back crosses again.
+    // and one px back crosses again. Along the edge it is on the first
+    // physical px of the same logical px, ceil(1.5 v), so it comes back to the
+    // row or column it left.
     for y in 0..1066 {
         let q = s.move_by(Pointer { screen: 2, x: 0, y }, -1, 0);
-        assert_eq!((q.screen, q.x), (1, 2559), "row {y}");
+        assert_eq!((q.screen, q.x, q.y), (1, 2559, (3 * y + 1) / 2), "row {y}");
         let b = s.move_by(q, 1, 0);
-        assert_eq!((b.screen, b.x), (2, 0), "row {y}");
+        assert_eq!((b.screen, b.x, b.y), (2, 0, y), "row {y}");
     }
     for x in 0..1700 {
         let q = s.move_by(Pointer { screen: 3, x, y: 0 }, 0, -1);
-        assert_eq!((q.screen, q.y), (1, 1599), "column {x}");
+        assert_eq!(
+            (q.screen, q.x, q.y),
+            (1, (3 * x + 1) / 2, 1599),
+            "column {x}"
+        );
         let b = s.move_by(q, 0, 1);
-        assert_eq!((b.screen, b.y), (3, 0), "column {x}");
+        assert_eq!((b.screen, b.x, b.y), (3, x, 0), "column {x}");
     }
 }
 
