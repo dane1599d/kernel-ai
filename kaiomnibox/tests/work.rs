@@ -97,3 +97,35 @@ fn refusals_behind_invisible_characters_ask_for_nothing() {
         assert_eq!(asked(|| assert!(decide(s, &tpl).is_err())), 0, "{s:?}");
     }
 }
+
+#[test]
+fn refusals_of_pasted_text_ask_for_nothing() {
+    let tpl = SearchTemplate::new("https://s.test/?q=%s").unwrap();
+    // Thousands of pairs, and of marks in a host, are slices too.
+    let nested = format!(
+        "{}C:\\Users\\alice{}",
+        "(\"".repeat(5_000),
+        "\")".repeat(5_000)
+    );
+    let marked = format!("admin:hunter2@{}router.lan", "\u{200B}".repeat(5_000));
+    for s in [
+        nested,
+        marked,
+        "\"C:\\Users\\alice\\Documents\\tax.pdf\"".into(),
+        "\u{201C}admin:hunter2@router.lan\u{201D}".into(),
+        "(https://admin:hunter2@router.lan)".into(),
+        "<file:///etc/passwd>".into(),
+        "admin:hunter2@\u{200B}router.lan".into(),
+        "admin:hunter2@192.168\u{FE0F}.1.1".into(),
+        "\u{3164}/Users/alice/tax.pdf".into(),
+        "\u{9F}C:\\Users\\alice".into(),
+        ".\\Documents\\x".into(),
+        "~\\Documents\\x".into(),
+        "admin:hunter2@router.lan,".into(),
+        "\u{202E}admin:hunter2@router.lan".into(),
+        "https://admin:hunter2@router.lan/\u{202E}".into(),
+        "\u{202D}ftp://example.com".into(),
+    ] {
+        assert_eq!(asked(|| assert!(decide(&s, &tpl).is_err())), 0, "{:.20}", s);
+    }
+}
