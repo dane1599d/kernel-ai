@@ -367,6 +367,11 @@ impl<'l> Reader<'l> {
         if has(FORMATTING, name) {
             self.noahs_ark(&tag);
             let id = self.push(&tag, &own, ns, false, false, true)?;
+            // Those a misnested end tag closed stay listed with their
+            // attributes: past the stack's cap they would hold megabytes.
+            if self.active.len() >= self.limits.max_depth {
+                return Err(Error::TooComplex);
+            }
             self.active.push(Entry::Formatting {
                 tag: Rc::new(tag),
                 own,

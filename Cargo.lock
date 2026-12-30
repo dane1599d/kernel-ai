@@ -1633,8 +1633,6 @@ dependencies = [
  "serde",
  "serde_json",
  "smoltcp",
- "spike-rhai",
- "spike-wasmi",
  "spin 0.12.3",
  "supervise",
  "talc",
@@ -2495,6 +2493,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "termcore",
+ "webtext",
 ]
 
 [[package]]
@@ -2575,20 +2574,6 @@ dependencies = [
  "defmt",
  "heapless",
  "managed",
-]
-
-[[package]]
-name = "spike-rhai"
-version = "0.1.0-dev"
-dependencies = [
- "rhai",
-]
-
-[[package]]
-name = "spike-wasmi"
-version = "0.1.0-dev"
-dependencies = [
- "wasmi",
 ]
 
 [[package]]

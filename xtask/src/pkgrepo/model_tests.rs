@@ -108,6 +108,23 @@ fn each_model_has_its_chunk_list_signed_beside_it() {
     assert_eq!(checked.models.len() + checked.embedders.len(), signed.len());
 }
 
+/// The image carries every list its role signs, under a name the bundle takes
+/// (`image_layout` refuses a longer one), so a download needs no repository
+/// but the model's own.
+#[test]
+fn the_image_carries_every_chunk_list_its_role_signs() {
+    let signed = models::for_image().unwrap();
+    let repo = tuf::build_with_models(&[], &signed, &keys(1), NOW).unwrap();
+    let mut files = image_layout(repo).unwrap();
+    let checked = kaipkg::models::check(&mut files).unwrap();
+    assert_eq!(checked.chunks.len(), signed.len());
+    for (sha, target) in &checked.chunks {
+        let bytes = kaipkg::models::image_chunks(&mut files, sha, target).unwrap();
+        let list = kainet::chunks::Chunks::parse(&bytes.unwrap()).unwrap();
+        assert_eq!(list.blob, *sha);
+    }
+}
+
 #[test]
 fn every_catalog_model_has_its_committed_chunk_list() {
     for model in models::catalog().unwrap() {

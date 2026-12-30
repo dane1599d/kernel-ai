@@ -98,10 +98,10 @@ pub struct Data {
 pub const DATA_FIRST: u64 = 4096;
 /// `kai-data`'s size on a GPT data disk: 64 MiB.
 pub const DATA_SECTORS: u64 = 64 * 2048;
-/// `kai-cache`'s size by default: 1 GiB. The model lane's interim KV store
-/// (S10-3) takes two 320 MiB regions from its start, and skips the cache on a
-/// smaller one; its contents are rebuildable and never hold user data.
-pub const CACHE_MIB: u64 = 1024;
+/// `kai-cache`'s size by default: an install's. The model lane's interim KV
+/// store (S10-3) takes two 320 MiB regions from its start, and skips the cache
+/// on a smaller one.
+pub const CACHE_MIB: u64 = installer::CACHE_MIB;
 
 /// The partitions of a GPT data disk with a `kai-data` of `data_sectors`
 /// ([`DATA_SECTORS`] unless a case stores more, as `net-download` does) and a

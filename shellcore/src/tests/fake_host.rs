@@ -459,11 +459,11 @@ impl Host for FakeHost {
         Ok(())
     }
 
-    fn net_fetch(&self, host: &str, path: &str) -> Result<String, String> {
+    fn net_fetch(&self, host: &str, path: &str) -> Result<crate::Fetched, String> {
         self.net_seen
             .borrow_mut()
             .push(format!("net_fetch {host}{path}"));
-        Ok(format!("<p>the page at {host}</p>"))
+        Ok(super::netrows::served(host))
     }
 
     fn net_resolve(&self, host: &str) -> Result<Vec<String>, String> {

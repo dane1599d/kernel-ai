@@ -27,10 +27,7 @@ pub fn build_id(root: &Path, options: &Options) -> Option<String> {
     if commit.ends_with("-dirty") || commit == "unknown" {
         return None;
     }
-    Some(format!(
-        "{commit} release={} spikes={}",
-        options.release, options.spikes
-    ))
+    Some(format!("{commit} release={}", options.release))
 }
 
 /// What a test run boots.

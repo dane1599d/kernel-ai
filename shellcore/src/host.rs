@@ -32,6 +32,14 @@ pub enum Proof {
     Undo { id: u64 },
 }
 
+/// What `net_fetch` got from a site.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetched {
+    /// The `Content-Type` the site gave the body, if any.
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
 /// A read the `fs` server answers (P2 task 11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsRead<'a> {
@@ -378,9 +386,9 @@ pub trait Host {
     fn pkg_local(&self, _name: &str, _path: &str, _sha256: Option<&str>) -> Result<String, String> {
         Err(String::from("there is no pkg service here"))
     }
-    /// `net_fetch` (P5 task 11): the text of `path` on `host`, which consent
-    /// grounded. None here until kainet's HTTP client is wired in.
-    fn net_fetch(&self, _host: &str, _path: &str) -> Result<String, String> {
+    /// `net_fetch` (P5 task 11): what `path` on `host`, which consent
+    /// grounded, holds. Only the row reads it (`script::net`).
+    fn net_fetch(&self, _host: &str, _path: &str) -> Result<Fetched, String> {
         Err(String::from(NO_NET))
     }
     /// A held send that is due (`outbox`): `send.body` posted to `send.path`

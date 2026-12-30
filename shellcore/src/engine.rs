@@ -136,6 +136,20 @@ pub(crate) fn capture_output(line: &Line, max: usize, text: &str) {
     }
 }
 
+/// Captures `text`, or its start when it does not fit: a long page or file
+/// shown is its start, not nothing. A cut text leaves 1 KiB, or half of what is
+/// left if that is less, so a short answer after it still shows.
+pub(crate) fn capture_start(line: &Line, max: usize, text: &str) {
+    let mut room = max.saturating_sub(line.output.borrow().len() + 1);
+    if text.len() > room {
+        room -= (room / 2).min(1024);
+    }
+    let start = &text[..text.floor_char_boundary(room)];
+    capture_output(line, max, start);
+    line.dropped
+        .set(line.dropped.get() + text.len() - start.len());
+}
+
 /// A Rhai engine with the standard packages, every limit set, output captured into
 /// `line`, and the run stopped when `line`'s deadline, an interrupt or the heap
 /// budget is reached.

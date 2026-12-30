@@ -1,10 +1,10 @@
 //! `cargo xtask release-image [--image-id SEED] [--out PATH]` (ADR 0009 D7, ADR 0008 section 8;
 //! measured by spike S09-1 with S08-2): the release-profile slot disk a `v*`
-//! tag ships (ESP, `kai-r`, `kai-a`, `kai-b` and an empty `kai-data`,
-//! `image/slots.rs`), with no model
-//! and an empty command line, each slot holding release `release/seq`, and its
-//! size and SHA-256. It holds only the programs and components the shipped plan
-//! can start (`components::shipped`), and the kernel stripped. Two runners that
+//! tag ships (ESP, `kai-r`, `kai-a`, `kai-b`, an empty `kai-data` and an
+//! unwritten `kai-cache`, `image/slots.rs`), with no model and an empty command
+//! line, each slot holding release `release/seq`, and its size and SHA-256. It
+//! holds only the programs and components the shipped plan can start
+//! (`components::shipped`), and the kernel stripped. Two runners that
 //! print the same hash have built the same image. `release/seq` is the committed
 //! `release_seq` (ADR 0008 §2): it only rises, and `release.yml` refuses a tag
 //! whose number is not above the last. `NOTICES.txt` is written beside it,
@@ -122,6 +122,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     println!("xtask: release_seq {release_seq}");
     println!("xtask: image id {image_id}");
     println!("xtask: kai-data {data_mib} MiB, partition 5");
+    println!("xtask: kai-cache {} MiB, partition 6", installer::CACHE_MIB);
     let notices = out.with_file_name(crate::notices::FILE);
     esp::copy(&esp_dir.join(crate::notices::FILE), &notices)?;
     println!("xtask: release image {}", out.display());
@@ -178,9 +179,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 /// The modules for the image's repository: `signed`, the committed
 /// `release/pkgrepo`, beneath `pkgrepo/` with `packages`' bytes, which it
-/// signs, at their target paths, and its root as [`TRUST_ANCHOR`]. `test`,
-/// `--test-root`'s repository, replaces it beneath `pkgrepo/` only:
-/// [`TRUST_ANCHOR`] stays the founder's.
+/// signs, at their target paths, and the catalog's chunk lists, which it signs
+/// too, and its root as [`TRUST_ANCHOR`]. `test`, `--test-root`'s repository,
+/// replaces it beneath `pkgrepo/` only: [`TRUST_ANCHOR`] stays the founder's.
 pub(crate) fn repository(
     signed: Option<crate::release_repo::RepoFiles>,
     test: Option<Vec<esp::Module>>,
@@ -204,6 +205,7 @@ pub(crate) fn repository(
                 .iter()
                 .map(|(path, bytes)| (format!("targets/{path}"), bytes.clone()));
             files.extend(targets);
+            files.extend(crate::pkgrepo::models::image_lists()?);
             modules.extend(crate::pkgrepo::as_modules(crate::pkgrepo::Repository {
                 files,
             })?)
@@ -289,8 +291,8 @@ mod tests {
     }
 
     /// The committed repository's root is `kai.root.json` too, byte for byte,
-    /// the packages it signs go beside it at their target paths, and
-    /// `--test-root` swaps the repository alone.
+    /// the packages it signs go beside it at their target paths, then the
+    /// catalog's chunk lists, and `--test-root` swaps the repository alone.
     #[test]
     fn the_founders_root_is_the_trust_anchor_and_stays_under_a_test_root() {
         let signed = vec![
@@ -301,7 +303,7 @@ mod tests {
         let real = repository(Some(signed.clone()), None, &packages).unwrap();
         let paths: Vec<&str> = real.iter().map(|m| m.path.as_str()).collect();
         assert_eq!(
-            paths,
+            paths[..4],
             [
                 TRUST_ANCHOR,
                 "pkgrepo/metadata/1.root.json",
@@ -309,6 +311,7 @@ mod tests {
                 "pkgrepo/targets/notes-1.0.0.kpkg"
             ]
         );
+        assert!(paths.len() > 4 && paths[4..].iter().all(|p| p.ends_with(".chunks")));
         assert_eq!(real[0].bytes, real[1].bytes);
         assert_eq!(real[3].bytes, b"kpkg");
         let test = vec![module("pkgrepo/metadata/1.root.json")];

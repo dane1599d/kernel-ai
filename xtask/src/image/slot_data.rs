@@ -1,5 +1,5 @@
 //! The slot disk with `kai-data` on it (G58 part C): partition 5 after the
-//! slots, as on a release disk, so `fs` mounts the boot disk's own `kai-data`
+//! slots and before an empty `kai-cache`, as on a release disk, so `fs` mounts the boot disk's own `kai-data`
 //! and not a disk of its own. A chained case's first boot formats it; every
 //! later boot rebuilds the slots from its own build, as [`slots::build`] does,
 //! and keeps `kai-data` as the last boot left it.
@@ -154,7 +154,7 @@ mod tests {
         let out = dir.join("slots.img");
         build(&esp, &out, "test=files", RECORD, 4096, true).unwrap();
         let parts = &table(&out, 4096);
-        assert_eq!(parts.len(), 5);
+        assert_eq!(parts.len(), 6);
         assert_eq!(parts[4].kind, diskmap::KAI_DATA_TYPE);
         assert_eq!(parts[4].sectors() * 4096, DATA_MIB << 20);
         assert_eq!((parts[4].first * 4096) % (1 << 20), 0);

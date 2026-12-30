@@ -92,8 +92,6 @@ members = [
     "searchcore",
     "semindex",
     "shellcore",
-    "spikes/rhai",
-    "spikes/wasmi",
     "supervise",
     "surfabi",
     "systemabi",
@@ -111,7 +109,7 @@ members = [
     "xhci",
     "xtask",
 ]
-# Host builds only build the xtask runner; the kernel, spikes and most user programs are built by xtask for x86_64-unknown-none, and llm, probe and vecstress for user/x86_64-kai-user.json.
+# Host builds only build the xtask runner; the kernel and most user programs are built by xtask for x86_64-unknown-none, and llm, probe and vecstress for user/x86_64-kai-user.json.
 default-members = [
     "acpitables",
     "agentabi",

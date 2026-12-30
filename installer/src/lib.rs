@@ -1,9 +1,11 @@
 //! The installer's plan (ADR 0008 §1 and §12, P8 row 2): given a target disk's
-//! size, the ordered writes that lay out ADR 0008 §1's five partitions from the
-//! running image. The ESP and `kai-r` are copied from the running disk, and the
-//! running system's committed slot, A or B, becomes the install's `kai-a`.
-//! `kai-b` is left empty, and `kai-data` is formatted as a release image's is.
-//! The disk's and partitions' GUIDs come from an install id, as `xtask
+//! size, the ordered writes that lay out ADR 0008 §1's five partitions and
+//! `kai-cache` from the running image. The ESP and `kai-r` are copied from the
+//! running disk, and the running system's committed slot, A or B, becomes the
+//! install's `kai-a`. `kai-b` is left empty, and `kai-data` is formatted as a
+//! release image's is. `kai-cache` is left as it is: llm checks all it reads
+//! there against the model and its prompts, and computes again what does not
+//! match. The disk's and partitions' GUIDs come from an install id, as `xtask
 //! release-image --image-id` derives them, so every install has its own.
 //!
 //! [`plan`] decides; [`apply`] writes. The order is what makes a cut safe:
@@ -47,21 +49,26 @@ pub const FIRST_LBA: u64 = MIB_SECTORS;
 /// ADR 0008 §1's sizes in MiB, in disk order: the ESP, `kai-r`, `kai-a`,
 /// `kai-b`. 2,368 MiB before `kai-data`.
 pub const PARTITION_MIB: [u64; 4] = [64, 256, 1024, 1024];
+/// `kai-cache`'s size in MiB: llm's two 320 MiB prompt states, then room for
+/// agents' answers that give way.
+pub const CACHE_MIB: u64 = 1024;
 /// The partitions' GPT names, in disk order.
-pub const NAMES: [&str; 5] = [
+pub const NAMES: [&str; 6] = [
     "EFI system partition",
     "kai-r",
     "kai-a",
     "kai-b",
     "kai-data",
+    "kai-cache",
 ];
 /// Their type GUIDs, in the same order.
-pub const KINDS: [Guid; 5] = [
+pub const KINDS: [Guid; 6] = [
     diskmap::ESP_TYPE,
     diskmap::KAI_R_TYPE,
     diskmap::KAI_A_TYPE,
     diskmap::KAI_B_TYPE,
     diskmap::KAI_DATA_TYPE,
+    diskmap::KAI_CACHE_TYPE,
 ];
 /// Sectors of `kai-b`'s start that are zeroed, so no old volume is found there.
 pub const CLEARED: u64 = MIB_SECTORS;
@@ -191,7 +198,7 @@ pub struct Plan {
     /// refuses a target that no longer holds this.
     pub wipes: Current,
     pub disk_guid: Guid,
-    /// The five partitions, in disk order.
+    /// The partitions, in disk order.
     pub parts: Vec<Part>,
     pub steps: Vec<Step>,
 }
@@ -235,28 +242,26 @@ pub fn data_first() -> u64 {
 }
 
 /// The fewest sectors a target may have: the layout, `kai-data`'s minimum
-/// ([`DATA_MIN_BLOCKS`]) and the backup GPT.
+/// ([`DATA_MIN_BLOCKS`], in whole MiB), `kai-cache` and the backup GPT.
 pub fn minimum_sectors() -> u64 {
-    let data = DATA_MIN_BLOCKS * BLOCK_SECTORS;
-    // last_usable(sectors) = sectors - 2 - ENTRY_SECTORS must reach the data's end.
-    data_first() + data + 1 + diskmap::ENTRY_SECTORS
+    let data = (DATA_MIN_BLOCKS * BLOCK_SECTORS).next_multiple_of(MIB_SECTORS);
+    // last_usable(sectors) = sectors - 2 - ENTRY_SECTORS must reach the cache's end.
+    data_first() + data + CACHE_MIB * MIB_SECTORS + 1 + diskmap::ENTRY_SECTORS
 }
 
-/// The partitions for a target of `sectors`. `kai-data` takes the rest, in
-/// whole kaifs blocks.
+/// The partitions for a target of `sectors`. `kai-cache` ends on the target's
+/// last whole MiB, and `kai-data` takes the room before it, which is whole
+/// kaifs blocks.
 fn parts(sectors: u64, id: &str) -> Vec<Part> {
+    let end = (diskmap::last_usable(sectors) + 1) / MIB_SECTORS * MIB_SECTORS;
+    let cache = CACHE_MIB * MIB_SECTORS;
+    let rest = [end - cache - data_first(), cache];
+    let counts = PARTITION_MIB.iter().map(|mib| mib * MIB_SECTORS);
     let mut first = FIRST_LBA;
     let mut out = Vec::new();
-    for (n, name) in NAMES.iter().enumerate() {
-        let count = match PARTITION_MIB.get(n) {
-            Some(mib) => mib * MIB_SECTORS,
-            None => {
-                let room = diskmap::last_usable(sectors) + 1 - first;
-                room - room % BLOCK_SECTORS
-            }
-        };
+    for ((name, kind), count) in NAMES.iter().zip(KINDS).zip(counts.chain(rest)) {
         out.push(Part {
-            kind: KINDS[n],
+            kind,
             guid: Guid(unique(id, &format!("partition {name}"))),
             first,
             last: first + count - 1,

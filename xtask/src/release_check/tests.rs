@@ -16,6 +16,7 @@ struct Branch {
     jobs: BTreeMap<u64, Vec<Job>>,
     logs: BTreeMap<u64, String>,
     job_logs: BTreeMap<u64, String>,
+    trees: BTreeMap<String, &'static str>,
 }
 
 impl Facts for Branch {
@@ -58,6 +59,13 @@ impl Facts for Branch {
     }
     fn log(&self, id: u64) -> Result<String, String> {
         self.logs.get(&id).cloned().ok_or(format!("no log {id}"))
+    }
+    fn tree(&self, commit: &str) -> Result<String, String> {
+        let tree = self
+            .trees
+            .get(commit)
+            .ok_or(format!("no commit {commit}"))?;
+        Ok(tree.to_string())
     }
 }
 
@@ -709,4 +717,70 @@ fn the_model_paths_are_the_batchers() {
     assert!(pattern.starts_with("^(llmproto/|infer/src/"), "{pattern}");
     assert!(pattern.ends_with(')'), "{pattern}");
     assert_eq!(model_paths_in("MODEL_PATHS=x"), None);
+}
+
+/// The merge batch run 44 a landed commit's boots are in, and main's own run
+/// 45, which skipped them: GitHub lists a skipped matrix as one job.
+fn landed() -> Branch {
+    const MERGE: &str = "7538b97d530d649580111b126e398a94a7846542";
+    let mut b = ready();
+    b.runs.insert(
+        "ci.yml",
+        vec![run(45, "rc2", "success"), pr_run(44, "rc2", "success")],
+    );
+    let skipped = "Boot test (${{ matrix.accel }}, shard ${{ matrix.shard }}/${{ matrix.of }})";
+    b.jobs.insert(45, jobs(45, &[(skipped, "skipped")]));
+    b.jobs
+        .insert(44, boots(&[("kvm", 3, "success"), ("tcg", 4, "success")]));
+    // `boots` numbers the shards 1 to 7, after the lint job.
+    for shard in 1..=7 {
+        let p = "Boot test\tRun actions/checkout\t2026-12-30T05:52:12Z";
+        let log = format!("{p} [command]/usr/bin/git log -1 --format=%H\n{p} {MERGE}\n");
+        b.job_logs.insert(shard, log);
+    }
+    b.trees.insert("rc2".into(), "tree-2");
+    b.trees.insert(MERGE.into(), "tree-2");
+    b.trees.insert("0".repeat(40), "tree-1");
+    b
+}
+
+/// ci.yml does not boot again what a merge batch passed, so that batch's run
+/// meets the boot line, but only with every shard passed on REV's exact tree.
+#[test]
+fn a_batch_run_meets_the_boot_line_only_on_revs_own_tree() {
+    let line = |b: &Branch| check(b, "rc2").unwrap().remove(4);
+    let met = line(&landed());
+    assert_eq!(met.state, State::Met, "{met:?}");
+    assert_eq!(
+        met.detail,
+        "CI run 44 (pull_request: REV merged into its base) at rc2: \
+         3 KVM and 4 TCG shards passed on REV's tree"
+    );
+
+    type Spoil = fn(&mut Branch);
+    let spoils: [(&str, Spoil); 6] = [
+        ("one shard checked out another tree", |b| {
+            let log = b.job_logs.get_mut(&7).unwrap();
+            *log = log.replace("7538b97d530d649580111b126e398a94a7846542", &"0".repeat(40));
+        }),
+        ("a shard's log is gone", |b| {
+            b.job_logs.remove(&3);
+        }),
+        ("a log that names no commit", |b| {
+            b.job_logs.insert(3, "no checkout".into());
+        }),
+        ("GitHub has neither commit", |b| b.trees.clear()),
+        ("a shard failed", |b| {
+            b.jobs.get_mut(&44).unwrap()[7].conclusion = "failure".into();
+        }),
+        ("no batch ran there", |b| {
+            b.runs.insert("ci.yml", vec![run(45, "rc2", "success")]);
+        }),
+    ];
+    for (what, spoil) in spoils {
+        let mut b = landed();
+        spoil(&mut b);
+        let got = line(&b);
+        assert_eq!(got.state, State::Missing, "{what}: {got:?}");
+    }
 }
