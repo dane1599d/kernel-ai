@@ -60,6 +60,7 @@ use kabi::Error;
 use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, MAX_TRANSFER, RecvInfo};
 use kabi::update::{BLOCK, DISK, IMPORT, MAX_IO, NONE, SECTOR, WRITABLE};
 use modelchan::asker::Asker;
+use restore::Outcome;
 use updatenet::blocks;
 use user::{println, sys};
 
@@ -128,7 +129,7 @@ fn main() -> i32 {
     {
         println!("updated: model trial: {why}");
     }
-    let undone = reconciled == Ok(restore::Outcome::Restored);
+    let last = reconciled.clone().ok();
     let result = match (step, reconciled) {
         (_, Err(why)) => Err(why),
         (Some("check"), _) => check(handle),
@@ -181,7 +182,7 @@ fn main() -> i32 {
             restart_here(handle);
         }
     }
-    serve(handle, undone, channel)
+    serve(handle, last, channel)
 }
 
 /// The `model-download` case's step (P5 task 9): what is offered with the
@@ -378,7 +379,7 @@ fn asker(pid: u64) -> Asker {
 /// Every request is at most [`REQUEST`] bytes and every answer one message.
 /// With no model store (no `fs`), each model request is answered at once that there
 /// is none, so the shell never waits on it.
-fn serve(handle: Handle, mut undone: bool, mut channel: Option<models::Channel>) -> ! {
+fn serve(handle: Handle, mut last: Option<Outcome>, mut channel: Option<models::Channel>) -> ! {
     const REQUEST: usize = 128;
     // One byte more than a request may be: the kernel cuts a longer one to
     // the buffer, so a full buffer means too long.
@@ -399,7 +400,7 @@ fn serve(handle: Handle, mut undone: bool, mut channel: Option<models::Channel>)
                     (Ok(()), true) => String::from("err request too long"),
                     (Ok(()), false) if modelchan::osupdate::wait_ms(text).is_some() => {
                         let idle = !channel.as_ref().is_some_and(|c| c.busy());
-                        request::answer(handle, &mut undone, info.caller_pid, idle, text)
+                        request::answer(handle, &mut last, info.caller_pid, idle, text)
                     }
                     (Ok(()), false) => match channel.as_mut() {
                         Some(channel) => channel.answer(text),

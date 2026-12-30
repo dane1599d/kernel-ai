@@ -1,5 +1,4 @@
-//! The update a person asks for by typing `update`: what the shell asks
-//! `updated`, and what it answers.
+//! What the shell asks `updated` when a person types `update`, and the answers.
 //!
 //! - `update`: `ok ready <release> <version>`, `ok none <words>` or `err <words>`;
 //! - `update install <release> once=<badge> id=<entry>`: `ok staged <release>`
@@ -12,6 +11,7 @@ pub const NO_SLOTS: &str = "This computer cannot update itself from here.";
 const UNSETTLED: &str = "This release is still being checked. Use the computer for about 10 minutes, or leave it on for 40, then type update again.";
 const NO_FILES: &str =
     "Your files' disk is missing, so an update could not be undone. Nothing was changed.";
+const UNCLEAN: &str = "The last update is not cleaned up yet. Restart, then type update again.";
 const MODELS_BUSY: &str = "A model is being copied or tried. Type update when it is done.";
 const NO_DISK: &str = "No update disk found. Attach it, restart, and type update.";
 const NOT_OURS: &str = "This disk is not a Kernel AI update.";
@@ -37,8 +37,7 @@ const SAID: &[(&str, &str)] = &[
     ("refused: the update disk has no ", DAMAGED),
 ];
 
-/// The person's words for why `updated` refused, from its log line or a
-/// sentence that is in their words already.
+/// The person's words for a refusal, from its log line or a sentence already in them.
 pub fn say(why: &str) -> String {
     // Only `updated`'s own line: a `kaituf` error may quote an unsigned disk.
     let ours = why.strip_prefix("refused: release ");
@@ -53,11 +52,13 @@ pub fn say(why: &str) -> String {
     }
 }
 
-/// Whether the running system may take an update now, or the first reason not.
-pub fn gate(settled: bool, files: bool, models_idle: bool) -> Result<(), &'static str> {
+/// Whether the running system may take an update now, or the first reason not. Not
+/// `clean`: a new one would drop the snapshot the last may yet be undone from.
+pub fn gate(settled: bool, files: bool, clean: bool, idle: bool) -> Result<(), &'static str> {
     settled.then_some(()).ok_or(UNSETTLED)?;
     files.then_some(()).ok_or(NO_FILES)?;
-    models_idle.then_some(()).ok_or(MODELS_BUSY)
+    clean.then_some(()).ok_or(UNCLEAN)?;
+    idle.then_some(()).ok_or(MODELS_BUSY)
 }
 
 pub fn installed(release: u32) -> String {
@@ -107,10 +108,11 @@ mod tests {
 
     #[test]
     fn a_gate_and_a_refusal_give_the_persons_words() {
-        assert_eq!(gate(true, true, true), Ok(()));
-        assert_eq!(gate(false, true, true), Err(UNSETTLED));
-        assert_eq!(gate(true, false, true), Err(NO_FILES));
-        assert_eq!(gate(true, true, false), Err(MODELS_BUSY));
+        assert_eq!(gate(true, true, true, true), Ok(()));
+        assert_eq!(gate(false, true, true, true), Err(UNSETTLED));
+        assert_eq!(gate(true, false, true, true), Err(NO_FILES));
+        assert_eq!(gate(true, true, false, true), Err(UNCLEAN));
+        assert_eq!(gate(true, true, true, false), Err(MODELS_BUSY));
         assert_eq!(say(UNSETTLED), UNSETTLED);
         let older = "refused: release 2 is not newer than 3 (anti-rollback)";
         assert_eq!(say(older), "You already have release 3 or newer.");
