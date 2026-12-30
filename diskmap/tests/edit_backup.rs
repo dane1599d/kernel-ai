@@ -254,8 +254,8 @@ fn backup_alone(disk: &Sparse) -> diskmap::Table {
 /// reads whole and holds this table, while the sectors a write puts the
 /// backup's array over go unread: here md 1.0's superblock, as in
 /// `an_md_superblock_in_the_backup_is_written_over_only_when_asked`. A
-/// backup's array must be right after the usable range, where diskmap and
-/// every tool put it, so this backup is bad, and the superblock is written
+/// backup's array must be after the usable range, where diskmap and every
+/// tool, on a disk laid out as diskmap's, put it, so this backup is bad, and the superblock is written
 /// over only when asked.
 #[test]
 fn a_backup_whose_array_is_elsewhere_is_bad() {
@@ -328,6 +328,42 @@ fn a_backup_with_another_last_usable_lba_is_bad() {
         assert_eq!(new, Err(EditError::BadBackup));
         let ed = Editor::allowing(table, &lba0, sector, sectors, REPAIR).unwrap();
         assert_eq!(written(&short, &ed), disk);
+    }
+}
+
+/// A whole backup with a gap after the usable range (sfdisk's `last-lba:`;
+/// both headers say a LastUsableLBA one lower, the arrays stay where they
+/// were; review r443). Its array is inside the spec's window, after the
+/// usable range and ending before its header, so it is whole: `backup_ok`
+/// is not "the array is where diskmap writes it". The editor still refuses
+/// the disk as `Layout` before any write, so no sector outside the table is
+/// ever covered. (The window's other edges are tested by
+/// `a_backup_whose_array_is_elsewhere_is_bad`: an array at LBA 2 is before
+/// the usable range. One that reaches its header cannot be made whole, since
+/// its last sector would be the header.)
+#[test]
+fn a_backup_with_a_gap_after_the_usable_range_is_whole() {
+    for sector in SIZES {
+        let m = mib(sector);
+        let sectors = 64 * m;
+        let last = sectors - 1;
+        let lu = last_usable_in(sector, sectors);
+        let disk = made(
+            sector,
+            sectors,
+            &[(KAI_DATA_TYPE, g(1), m, 32 * m - 1, "d")],
+        );
+        let lower = |h: &mut [u8]| h[48..56].copy_from_slice(&(lu - 1).to_le_bytes());
+        let gap = reheadered(&reheadered(&disk, 1, lower), last, lower);
+        let table = read(&mut gap.clone()).unwrap();
+        assert_eq!((table.last_usable, table.alternate), (lu - 1, last));
+        assert!(!table.from_backup && table.backup_ok);
+        assert_eq!(backup_alone(&gap).entries_at, lu + 1, "a gap of one");
+        let lba0 = mbr(&gap);
+        for allow in [Allow::default(), BOTH] {
+            let ed = Editor::allowing(table.clone(), &lba0, sector, sectors, allow);
+            assert_eq!(ed, Err(EditError::Layout), "{allow:?}");
+        }
     }
 }
 

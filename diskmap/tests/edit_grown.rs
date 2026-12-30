@@ -9,8 +9,8 @@ mod common;
 
 use common::*;
 use diskmap::{
-    EditError, Editor, Error, KAI_CACHE_TYPE, KAI_DATA_TYPE, Partition, Place, entry_sectors,
-    last_usable_in, read,
+    Allow, EditError, Editor, Error, KAI_CACHE_TYPE, KAI_DATA_TYPE, Partition, Place,
+    entry_sectors, last_usable_in, read,
 };
 
 const SIZES: [usize; 2] = [512, 4096];
@@ -256,5 +256,39 @@ fn a_grown_editor_s_partitions_keep_to_the_old_range() {
         let p: &Partition = ed.grow(g(2), None).unwrap();
         assert_eq!(p.last, old);
         written(&disk, &ed);
+    }
+}
+
+/// A disk grown by no more than one array: the first sector of the new
+/// backup array lands on the old copy, so a write cut after it leaves the
+/// old table's backup bad as well as the disk grown (review r443, LOW 2).
+/// Asked only for `Allow::grown`, the caller meets `BadBackup` until the
+/// primary header lands, a second refusal; nothing is written unasked. A
+/// disk grown by more leaves the old backup whole, so only `Grown` shows.
+#[test]
+fn a_cut_write_on_a_disk_grown_by_an_array_or_less_meets_two_refusals() {
+    use EditError::{BadBackup, Grown};
+    for sector in SIZES {
+        let m = mib(sector);
+        let es = entry_sectors(sector);
+        for (by, first) in [(1, BadBackup), (es, BadBackup), (es + 1, Grown)] {
+            let disk = moved(sector, 16 * m, 16 * m + by);
+            let mut ed = grown(&disk);
+            ed.delete(g(2)).unwrap();
+            let lba0 = mbr(&disk);
+            let writes = sectors_of(&ed.write().unwrap(), sector);
+            let ask = |cut: &Sparse, allow| {
+                let table = read(&mut cut.clone()).unwrap();
+                Editor::allowing(table, &lba0, sector, disk.sectors, allow).err()
+            };
+            let mut cut = disk.clone();
+            assert_eq!(ask(&cut, Allow::default()), Some(Grown), "grown by {by}");
+            assert_eq!(ask(&cut, GROWN), None, "grown by {by}");
+            // The first sector written is the new backup array's.
+            cut.put(&writes[..1]);
+            assert_eq!(ask(&cut, Allow::default()), Some(Grown), "grown by {by}");
+            let want = (first == BadBackup).then_some(BadBackup);
+            assert_eq!(ask(&cut, GROWN), want, "grown by {by}");
+        }
     }
 }
