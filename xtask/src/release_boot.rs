@@ -1,4 +1,4 @@
-//! `cargo xtask release-boot --image PATH --model PATH [--accel kvm]
+//! `cargo xtask release-boot --image PATH --model PATH|download [--accel kvm]
 //! [--timeout SECS]`: boots a release image as it is (the release itself
 //! once `release/pkgrepo` is committed, else a `release-image --test-root`
 //! one), its one disk on virtio-blk, with the model file attached read-only as the
@@ -23,8 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const USAGE: &str =
-    "usage: cargo xtask release-boot --image PATH --model PATH [--accel kvm] [--timeout SECS]";
+const USAGE: &str = "usage: cargo xtask release-boot --image PATH --model PATH|download [--accel kvm] [--timeout SECS]";
 /// Three starts, an import, an answer and the typing: about a minute under KVM.
 const DEFAULT_TIMEOUT_S: u64 = 300;
 /// `--model download`: no import disk, and the same steps with the model
