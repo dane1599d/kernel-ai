@@ -1,8 +1,8 @@
 //! Typed package lines (ADR 0011 §9) and the `pkg_*` rows the AI calls. What
 //! is installed or offered is `pkg`'s own catalogue. A packaged agent installs
-//! and is removed by its own ask (`agentinstall`, `agentremove`); any other
-//! install or remove is refused with why, before anything is asked, because
-//! nothing here can do it yet.
+//! and is removed by its own ask (`agentinstall`, `agentremove`), and an app
+//! Kai built is removed (`appinstall`); any other install or remove is refused
+//! with why, before anything is asked, because nothing here can do it yet.
 
 use crate::actions::Pending;
 use crate::pkg::Package;
@@ -29,9 +29,9 @@ impl Shell {
             Command::Info(name) => return self.pkg_info(name),
             Command::Upgrade => None,
             Command::Install(names) => self.agent_install(self.next_id, request, names, None),
-            Command::Remove(names) => {
-                self.agent_remove(self.next_id, request, names, "typed", true)
-            }
+            Command::Remove(names) => self
+                .agent_remove(self.next_id, request, names, "typed", true)
+                .or_else(|| self.app_remove(self.next_id, request, names, "typed", true)),
         };
         match agent {
             Some(reply) => {
@@ -63,13 +63,15 @@ impl Shell {
             "pkg_list" => return self.pkg_list(),
             "pkg_search" => return self.pkg_search(&arg("text")),
             "pkg_install" => self.agent_install(id, request, &names, Some(decision)),
-            // An agent's remove runs only where a remove runs (`agentremove`).
+            // A remove runs only where one may run (`agentremove`).
             "pkg_remove" => {
                 let consent = match decision.why {
                     Why::TakenAs => "taken-as",
                     _ => "asked",
                 };
-                self.agent_remove(id, request, &names, consent, decision.tier == Tier::Run)
+                let runs = decision.tier == Tier::Run;
+                self.agent_remove(id, request, &names, consent, runs)
+                    .or_else(|| self.app_remove(id, request, &names, consent, runs))
             }
             other => return Reply::err(format!("{other} is typed at the prompt for now")),
         };

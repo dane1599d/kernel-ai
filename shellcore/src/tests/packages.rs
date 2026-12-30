@@ -27,6 +27,14 @@ fn call(json: &str) -> Result<Call, ActError> {
     Ok(llmproto::act::parse(json).unwrap())
 }
 
+/// `pkg`'s answer to `app-remove notes`.
+fn not_built_here(host: &FakeHost) {
+    let why = "notes is not an installed app built here";
+    host.pkg_answers
+        .borrow_mut()
+        .push_back(Err(String::from(why)));
+}
+
 /// Nothing asked, nothing done.
 fn refused(shell: &mut Shell, reply: &Reply, line: &str) {
     assert_eq!(*reply, Reply::err(NO_PACKAGES), "{line}");
@@ -49,7 +57,9 @@ fn a_typed_install_upgrade_or_remove_says_it_cannot_and_asks_nothing() {
     ] {
         let host = FakeHost::new();
         let mut shell = shell(&host);
-        // `pkg` answers that `notes` is no agent, so nothing here installs it.
+        // `pkg` answers that `notes` is neither an agent nor an app built
+        // here, so nothing here installs or removes it.
+        not_built_here(&host);
         host.agent_pkg.borrow_mut().push((
             String::from("agent-manifest notes"),
             Err(String::from("no agent called notes")),
@@ -88,6 +98,7 @@ fn an_install_the_ai_calls_is_refused_before_any_question() {
         ),
     ] {
         let (host, mut shell) = with_calls(vec![call(json)]);
+        not_built_here(&host);
         host.agent_pkg.borrow_mut().push((
             String::from("agent-manifest notes"),
             Err(String::from("no agent called notes")),

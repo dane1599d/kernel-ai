@@ -216,15 +216,16 @@ pub(crate) fn answer(line: &str, refused: impl Fn(&str) -> Option<String>) -> Op
     ))
 }
 
-/// Whether some row backs a clarify `option`: every word of it that names a
-/// thing ("cpu", "frequency" in "increase CPU frequency") is in one row's
-/// name or description. An option of verbs alone is kept.
-pub(crate) fn backed(option: &str) -> bool {
+/// Whether some row that works here (`refused` as for [`answer`]) backs a
+/// clarify `option`: every word of it that names a thing ("cpu", "frequency"
+/// in "increase CPU frequency") is in the row's name or description. An option
+/// of verbs alone is kept.
+pub(crate) fn backed(option: &str, refused: impl Fn(&str) -> Option<String>) -> bool {
     // Split as row text is, so "round-robin" meets set_policy's "round-robin".
     let things: Vec<String> = option
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty() && !VERBS.contains(&word.to_ascii_lowercase().as_str()))
         .map(stem)
         .collect();
-    things.is_empty() || registry().any(|row| names(row, &things))
+    things.is_empty() || registry().any(|row| names(row, &things) && refused(row.name).is_none())
 }

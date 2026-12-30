@@ -413,6 +413,13 @@ pub fn spawn_service(
             .min(kabi::layout::MAX_STACK_PAGES),
     };
     let me = super::identity(slot).pid;
+    // An app built here has no line of its own: exactly the `start=local`
+    // line's limits and capabilities, or it does not start.
+    let plan = PLAN.get().map(|plan| supervise::parse_plan(plan));
+    if plan.is_some_and(|plan| !plan.fits(name, &limits)) {
+        log!("supervision: {name}: not the plan's limits for an app built here");
+        return Err(Error::Permission);
+    }
     // Its routes, folders and boot files come from the kernel's own copy of the
     // plan, never the request: the plan line is the authority (ADR 0011 §12).
     // Its folders and boot files go only to the program the line names.

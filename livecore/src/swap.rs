@@ -14,6 +14,9 @@ use kabi::live::{flag, kind};
 
 type Step<I> = Result<(Mode<I>, Vec<u8>), Exit>;
 
+/// Swaps `active` for version `label`. Without `probation` it is the version
+/// `pkg` names as a host starts, which an undo makes an older one: nothing
+/// runs yet that the active version's world would have to fit.
 pub(crate) fn swap<E: Env>(
     core: &mut Core<E>,
     mut active: Version<E::Instance>,
@@ -85,8 +88,8 @@ pub(crate) fn swap<E: Env>(
         }
     }
     core.checkpoint = blob.clone();
-    let world = active.manifest.world.clone();
-    let mut candidate = match core.stage(label, artifact, Some(&world), false) {
+    let world = probation.then(|| active.manifest.world.clone());
+    let mut candidate = match core.stage(label, artifact, world.as_deref(), false) {
         Ok(candidate) => candidate,
         Err(fault) => return refused(core, active, label, &fault, 0),
     };

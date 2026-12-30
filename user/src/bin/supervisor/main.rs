@@ -67,6 +67,26 @@ struct Service {
     started_by: Option<StartedBy>,
 }
 
+impl Service {
+    fn new(spec: ServiceSpec, record: Record, now: u64) -> Self {
+        Service {
+            spec,
+            pid: (record.pid != 0).then_some(record.pid),
+            // Known from the saved state for an instance a predecessor started.
+            started_ms: match record.started_ms {
+                0 => now,
+                at => at,
+            },
+            record,
+            start_at_ms: None,
+            restart_on_exit: false,
+            withdrawn: false,
+            back_on_demand: false,
+            started_by: None,
+        }
+    }
+}
+
 fn now_ms() -> u64 {
     sys::time_ns() / 1_000_000
 }
@@ -89,7 +109,9 @@ fn main() -> i32 {
             return 1;
         }
     };
-    let plan = supervise::parse_plan(&plan);
+    let mut plan = supervise::parse_plan(&plan);
+    plan.restore_local(&saved);
+    pkg::set_line(plan.local.take());
     for error in &plan.errors {
         println!("plan line skipped: {error}");
     }
@@ -108,23 +130,7 @@ fn main() -> i32 {
                 .find(|record| record.name == spec.name)
                 .cloned()
                 .unwrap_or_else(|| Record::new(&spec.name));
-            let pid = (record.pid != 0).then_some(record.pid);
-            // Known from the saved state for an instance a predecessor started.
-            let started_ms = match record.started_ms {
-                0 => now,
-                at => at,
-            };
-            Service {
-                spec,
-                record,
-                pid,
-                started_ms,
-                start_at_ms: None,
-                restart_on_exit: false,
-                withdrawn: false,
-                back_on_demand: false,
-                started_by: None,
-            }
+            Service::new(spec, record, now)
         })
         .collect();
     // Exits of instances a previous supervisor started but never handled.
@@ -150,7 +156,8 @@ fn main() -> i32 {
             && service.start_at_ms.is_none()
             && (service.spec.start == Start::Boot
                 // A package version a predecessor ran, saved in its record.
-                || (service.spec.start == Start::Pkg && service.record.version.is_some()))
+                || (matches!(service.spec.start, Start::Pkg | Start::Local)
+                    && service.record.version.is_some()))
         {
             service.start_at_ms = Some(now);
         }
@@ -206,7 +213,7 @@ fn main() -> i32 {
 }
 
 /// Takes the waiting request and answers it: `ok`, or why not.
-fn serve(services: &mut [Service], classes: &mut Vec<(u64, u64)>) {
+fn serve(services: &mut Vec<Service>, classes: &mut Vec<(u64, u64)>) {
     // One message: an `app-call` carries a whole `kai-call 1`.
     let mut buf = vec![0u8; supervise::appcall::MAX_SERVED];
     let mut caller = 0;
@@ -236,7 +243,7 @@ struct StartedBy {
     was_held: bool,
 }
 
-fn handle(services: &mut [Service], text: &str, caller: u64) -> String {
+fn handle(services: &mut Vec<Service>, text: &str, caller: u64) -> String {
     let records: Vec<Record> = services.iter().map(|s| s.record.clone()).collect();
     if text.trim() == supervise::SERVICES {
         return supervise::listing(&records);
@@ -264,8 +271,14 @@ fn handle(services: &mut [Service], text: &str, caller: u64) -> String {
         let answer = supervise::may_run_agent(name, net, &held, caller);
         return String::from(answer.map_or_else(|why| why, |()| "ok"));
     }
+    if let Some(name) = supervise::parse_may_run_local(text) {
+        return String::from(pkg::place(services, name, caller).map_or_else(|why| why, |_| "ok"));
+    }
     if let Some(run) = supervise::Run::parse(text) {
-        return pkg::run_package(services, run, caller);
+        return pkg::run_package(services, run, false, caller);
+    }
+    if let Some(run) = supervise::Run::parse_local(text) {
+        return pkg::run_package(services, run, true, caller);
     }
     if let Some(installed) = supervise::InstalledAgent::parse(text) {
         return pkg::installed_agent(services, installed, caller);
@@ -646,8 +659,8 @@ fn running_services() -> Vec<(u64, String)> {
 fn start(service: &mut Service, now: u64) -> Result<(), kabi::Error> {
     let version = match (service.spec.start, &service.record.version) {
         (Start::Boot | Start::Demand, _) => String::new(),
-        (Start::Pkg, Some(version)) => format!(" version={version}"),
-        (Start::Pkg, None) => {
+        (Start::Pkg | Start::Local, Some(version)) => format!(" version={version}"),
+        (Start::Pkg | Start::Local, None) => {
             println!("{} waits for pkg to name its version", service.spec.name);
             service.start_at_ms = None;
             return Ok(());
@@ -688,10 +701,10 @@ fn start(service: &mut Service, now: u64) -> Result<(), kabi::Error> {
         }
         Err(error) => {
             println!("cannot start {}: {error:?}", service.spec.name);
-            // An app that starts on demand and found no memory waits for the
-            // next demand: it must not open by itself once memory frees, after
+            // An app that starts on demand, or one built here, and found no
+            // memory waits to be opened: it must not open by itself once memory frees, after
             // the person was told it could not (lane C's review of #519).
-            let asked_for = service.spec.start == Start::Demand;
+            let asked_for = matches!(service.spec.start, Start::Demand | Start::Local);
             service.start_at_ms = match (asked_for, error) {
                 (true, kabi::Error::NoMemory) => None,
                 _ => Some(now + 1000),
@@ -701,7 +714,7 @@ fn start(service: &mut Service, now: u64) -> Result<(), kabi::Error> {
     }
 }
 
-fn on_exit(services: &mut [Service], exit: &ExitRecord) {
+fn on_exit(services: &mut Vec<Service>, exit: &ExitRecord) {
     let Some(service) = services.iter_mut().find(|s| s.pid == Some(exit.pid)) else {
         println!("pid {} ({}) ended but is not ours", exit.pid, exit.name());
         return;
@@ -728,6 +741,7 @@ fn on_exit(services: &mut [Service], exit: &ExitRecord) {
         supervise::Ending::Withdrawn => {
             println!("{name} {reason}; withdrawn, so not restarted: it waits for pkg");
             service.start_at_ms = None;
+            services.retain(pkg::kept);
             save(services);
             return;
         }

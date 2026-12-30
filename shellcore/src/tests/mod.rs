@@ -262,9 +262,10 @@ struct FakeHost {
     pub warms: RefCell<Vec<llmproto::script::Lang>>,
     /// Set to let `script_take` hand over the answer in flight.
     pub answered: Cell<bool>,
+    /// The artifact each build writes, and the last one written.
+    pub cc_artifact: RefCell<crate::ccbuild::Artifact>,
+    pub written: RefCell<crate::ccbuild::LastWritten<()>>,
     /// `cc_trial`'s answers in turn; past them, the trial passes.
-    /// What `cc_artifact` gives for the app built last.
-    pub cc_artifact: RefCell<Option<crate::ccbuild::Artifact>>,
     pub cc_trials: RefCell<VecDeque<Result<String, String>>>,
     /// Each app's source `app_source` wrote, in order.
     pub app_sources: RefCell<Vec<(String, String)>>,
@@ -456,9 +457,7 @@ impl FakeHost {
         book.push((badge, termcore::once::digest_call(id, call), false));
         badge
     }
-}
 
-impl FakeHost {
     fn new() -> Rc<Self> {
         Rc::new(Self {
             clock: Cell::new(0),
@@ -541,13 +540,13 @@ impl FakeHost {
             cc_built: RefCell::new(None),
             cc_builds: RefCell::new(VecDeque::new()),
             cc_trials: RefCell::new(VecDeque::new()),
-            cc_artifact: RefCell::new(Some(crate::ccbuild::Artifact {
+            cc_artifact: RefCell::new(crate::ccbuild::Artifact {
                 sha256: String::from(ARTIFACT_SHA),
-                imports: alloc::vec![
-                    String::from("kai:app/log@0.1.0"),
-                    String::from("kai:ui/view@0.1.0"),
-                ],
-            })),
+                imports: ["kai:app/log@0.1.0", "kai:ui/view@0.1.0"]
+                    .map(String::from)
+                    .to_vec(),
+            }),
+            written: RefCell::new(crate::ccbuild::LastWritten::NONE),
             background: Cell::new(false),
             in_flight: Cell::new(None),
             tickets: Cell::new(0),

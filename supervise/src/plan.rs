@@ -11,19 +11,21 @@ use kabi::cap;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plan {
     pub services: Vec<ServiceSpec>,
+    /// The `start=local` line, which is no service itself.
+    pub local: Option<ServiceSpec>,
     pub errors: Vec<String>,
 }
 
 impl Plan {
     /// The routes (`uses=`), folders (`dir=`) and boot files (`bootfiles=`) this plan
-    /// grants service `name` running `program`; none for a service it does not
-    /// list. A line's folders and boot files go only to its own program, its
+    /// grants service `name` running `program`; for one it does not list, only
+    /// what an app built here has ([`Plan::unlisted`]). A line's folders and boot files go only to its own program, its
     /// `program=` or else its name: started with any other, the service is
     /// refused, as PUBLISH is, so a spawn that keeps the name and swaps the
     /// program never gets them (ADR 0011 §12).
     pub fn grants(&self, name: &str, program: &str) -> Result<Grants, String> {
         let Some(service) = self.services.iter().find(|s| s.name == name) else {
-            return Ok(Grants::default());
+            return self.unlisted(name, program);
         };
         let bound = [
             (!service.dirs.is_empty(), "dir="),
@@ -65,14 +67,18 @@ impl Plan {
 
 /// Reads the plan: one service per line, `name [program=P] [pages=N] [stack_pages=N]
 /// [burst_ms=N] [caps=serve+net+call+policy+component+publish+model+threads+stop+script]
-/// [uses=A+B] [dir=pkg] [bootfiles=pkgrepo] [netdest=proto:tcp,hosts:example.org|llm] [agent=kai] [start=pkg|demand] [backoff_max_ms=N] [max_restarts=N] [unsupervised] [other=args ...]`. The supervisor keys set limits,
+/// [uses=A+B] [dir=pkg] [bootfiles=pkgrepo] [netdest=proto:tcp,hosts:example.org|llm] [agent=kai] [start=pkg|demand|local] [backoff_max_ms=N] [max_restarts=N] [unsupervised] [other=args ...]`. The supervisor keys set limits,
 /// routes, folders and policy; everything else is passed to the program. A bad line skips only
 /// that service, so one typo cannot keep every other service down.
 pub fn parse_plan(text: &str) -> Plan {
     let mut plan = Plan::default();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         match parse_line(line, &plan.services) {
-            Ok(spec) => plan.services.push(spec),
+            Ok(spec) if spec.start != Start::Local => plan.services.push(spec),
+            Ok(spec) if plan.local.is_none() => plan.local = Some(spec),
+            Ok(spec) => plan
+                .errors
+                .push(format!("{}: a second start=local line", spec.name)),
             Err(error) => plan.errors.push(error),
         }
     }
@@ -191,9 +197,10 @@ pub(crate) fn parse_line(line: &str, earlier: &[ServiceSpec]) -> Result<ServiceS
                 start = Some(match value {
                     "pkg" => Start::Pkg,
                     "demand" => Start::Demand,
+                    "local" => Start::Local,
                     _ => {
                         return Err(format!(
-                            "{name}: start= is pkg, demand or not given, not {value:?}"
+                            "{name}: start= is pkg, demand, local or not given, not {value:?}"
                         ));
                     }
                 });
@@ -367,6 +374,9 @@ pub(crate) fn parse_line(line: &str, earlier: &[ServiceSpec]) -> Result<ServiceS
             "{name}: {held} startup handles, more than the {} a process is given",
             kabi::handle::MAX_STARTUP
         ));
+    }
+    if start == Start::Local {
+        crate::local::check_line(&spec)?;
     }
     Ok(spec)
 }

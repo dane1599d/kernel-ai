@@ -28,9 +28,8 @@ pub(super) fn built() -> (Rc<FakeHost>, Shell) {
 /// A shell that has built the timer, whose artifact imports `imports`.
 fn built_with(imports: &[&str]) -> (Rc<FakeHost>, Shell) {
     let host = FakeHost::new();
-    if let Some(artifact) = host.cc_artifact.borrow_mut().as_mut() {
-        artifact.imports = imports.iter().map(|i| format!("kai:{i}@0.1.0")).collect();
-    }
+    host.cc_artifact.borrow_mut().imports =
+        imports.iter().map(|i| format!("kai:{i}@0.1.0")).collect();
     host.calls
         .borrow_mut()
         .push_back(Ok(llmproto::act::parse(TIMER).unwrap()));
@@ -145,6 +144,106 @@ fn an_app_pkg_did_not_start_is_not_said_to_open() {
     );
 }
 
+/// `remove timer` takes out an installed app whatever came since, and its undo
+/// brings it back; an agent's step may not.
+#[test]
+fn remove_takes_out_an_app_kai_built_and_undo_brings_it_back() {
+    let (host, mut shell) = built();
+    let says = |text: &str| {
+        let answer = Ok(String::from(text));
+        host.pkg_answers.borrow_mut().push_back(answer);
+    };
+    shell.eval("install timer");
+    says("timer 0.0.1 generation 5 from 4 started");
+    let once = host.mint(2, &call_for(&host));
+    assert!(shell.eval(&format!("answer 2 allow once={once}")).ok);
+
+    let text = "kai-app 1\nid helper\nabi 1.0\nagent 1\nclass background\n\
+        model tokens/day=50000 kv=1024 pool=64m\nactions pkg_remove\nmemory none\nnet none\n";
+    let helper = kaiagent::Manifest::parse(text).unwrap();
+    let badge = u64::from(shell.roster_mut().install(helper).unwrap().badge());
+    let call = r#"{"name":"pkg_remove","arguments":{"name":"timer"}}"#;
+    let wire = super::agentstep::step(&mut shell, badge, call);
+    assert!(wire.contains("an agent may not remove apps"), "{wire}");
+    let asked = |host: &FakeHost| host.pkg_sent.borrow().last().cloned().unwrap();
+    assert!(!asked(&host).starts_with("app-remove"), "an agent's step");
+
+    says("generation 6 from 5; withdrawn: timer as p-1");
+    assert_eq!(
+        shell.eval("remove timer"),
+        ok("Removed timer: it is closed, and its source stays. undo brings it back.")
+    );
+    assert_eq!(asked(&host), "app-remove timer");
+    // Not installed now, so it may be asked about again.
+    let card = shell.eval("install it");
+    assert!(card.to_wire().starts_with("menu "), "{card:?}");
+    shell.eval("n");
+    answers_switch_back(&host);
+    assert_eq!(
+        shell.eval("undo"),
+        ok("Undone: packages back to generation 5")
+    );
+    assert_eq!(asked(&host), "switch-back 5 6");
+    let again = shell.eval("install it");
+    assert!(again.text.contains("is installed already"), "{again:?}");
+}
+
+/// An install leaves the artifact held, so after an undo or a remove the same
+/// bytes go in again on a new card's Allow, and one that failed is tried again.
+#[test]
+fn an_app_taken_out_installs_again_from_the_same_bytes() {
+    let (host, mut shell) = built();
+    let call = call_for(&host);
+    let install = |shell: &mut Shell, pkg: Result<&str, &str>| {
+        let card = shell.eval("install it");
+        let menu = termcore::menu::Menu::decode(&card.to_wire()).expect("a card");
+        assert_eq!(menu.call(), call);
+        assert!(menu.question().contains("using app/log, ui/view"));
+        let pkg = pkg.map(String::from).map_err(String::from);
+        host.pkg_answers.borrow_mut().push_back(pkg);
+        let once = host.mint(menu.id, &call);
+        let done = shell.eval(&format!("answer {} allow once={once}", menu.id));
+        assert_eq!(
+            host.pkg_sent.borrow().last().unwrap(),
+            &format!("local timer /home/user/apps/timer.kai sha256 {ARTIFACT_SHA}")
+        );
+        done.ok
+    };
+    assert!(!install(&mut shell, Err("4 apps: remove one first")));
+    assert!(install(
+        &mut shell,
+        Ok("timer 0.0.1 generation 5 from 4 started")
+    ));
+    answers_switch_back(&host);
+    assert!(shell.eval("undo").ok);
+    assert!(install(
+        &mut shell,
+        Ok("timer 0.0.1 generation 7 from 6 started")
+    ));
+    let removed = String::from("generation 8 from 7; withdrawn: timer as p-1");
+    host.pkg_answers.borrow_mut().push_back(Ok(removed));
+    assert!(shell.eval("remove timer").ok);
+    assert!(install(
+        &mut shell,
+        Ok("timer 0.0.1 generation 9 from 8 started")
+    ));
+    assert_eq!(locals(&host), 4);
+}
+
+/// Only the last build is held: an earlier app of Kai's is built again, and
+/// the line says so, not that this version installs no packages.
+#[test]
+fn an_app_built_before_the_last_one_is_to_be_built_again() {
+    let (host, mut shell) = built();
+    shell.app_built = None;
+    for line in ["install timer", "install it"] {
+        let reply = shell.eval(line);
+        assert!(!reply.ok && reply.text.contains("ask Kai to"), "{reply:?}");
+        assert!(!reply.text.contains("package"), "{reply:?}");
+    }
+    assert_eq!(locals(&host), 0);
+}
+
 fn answers_switch_back(host: &FakeHost) {
     host.pkg_answers
         .borrow_mut()
@@ -235,7 +334,9 @@ fn install_of_a_name_kai_did_not_build_is_a_package_line() {
     let mut none = super::shell(&fresh);
     assert_eq!(
         none.eval("install it"),
-        Reply::err("Kai has built no app to install")
+        Reply::err(
+            "Kai has built no app since the system started, so there is none to install: ask Kai to build it"
+        )
     );
 }
 
@@ -316,17 +417,21 @@ fn the_card_names_every_import_or_how_many_and_show_uses_lists_them() {
 #[test]
 fn an_artifact_the_host_no_longer_holds_is_not_asked_about() {
     let (host, mut shell) = built();
-    *host.cc_artifact.borrow_mut() = None;
+    // The person's own `cc build` wrote one since.
+    let clock = host.cc_artifact.borrow().clone();
+    let write = |path: &str, artifact| host.written.borrow_mut().replace(path, (), artifact);
+    write("/home/user/c/clock.kai", clock);
     let gone = shell.eval("install timer");
     assert!(
         !gone.ok && !gone.text.starts_with("menu ") && gone.text.contains("imports cannot be read"),
         "{gone:?}"
     );
     // Another build's artifact, written since, is not this one.
-    *host.cc_artifact.borrow_mut() = Some(crate::ccbuild::Artifact {
+    let another = crate::ccbuild::Artifact {
         sha256: String::from("b6"),
         imports: Vec::new(),
-    });
+    };
+    write("/home/user/apps/timer.kai", another);
     let other = shell.eval("install timer");
     assert!(
         !other.ok && other.text.contains("imports cannot be read"),

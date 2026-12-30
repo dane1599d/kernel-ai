@@ -6,7 +6,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# The names an app built here may not have: the OS's row groups, and what is no
+# WIT name.
+agentabi = { path = "../agentabi" }
 kabi = { path = "../kabi" }
+livecore = { path = "../livecore" }
 netdest = { path = "../netdest" }
 termcore = { path = "../termcore" }
 
