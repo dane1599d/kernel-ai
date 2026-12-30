@@ -11,9 +11,9 @@
 //! ([`fat32::fitting_sectors`]) at the start of its partition, as `updated`
 //! writes a slot image; the rest of the partition is zeros.
 //!
-//! The release disk adds `kai-data` as partition 5 ([`build_release`]), which
-//! `fs` finds by its type as it finds a disk of its own; the boot cases attach
-//! `kai-data` as a disk of its own.
+//! The release disk adds `kai-data` and `kai-cache` as partitions 5 and 6
+//! ([`build_release`]), which `fs` and the kernel find by their types as on a
+//! disk of their own, as most boot cases attach them.
 
 use super::fat32::{self, Node};
 use super::{MIB, SECTOR, gpt};
@@ -181,8 +181,8 @@ pub(super) enum Keep {
 }
 
 /// The layout for the directory ESP `esp`, whose kernel and bundle every slot
-/// gets, with `records` as kai-r's, kai-a's and kai-b's `boot/slot`, then a
-/// `kai-data` partition of `data_mib` MiB if asked for. The partitions are
+/// gets, with `records` as kai-r's, kai-a's and kai-b's `boot/slot`, then, if
+/// asked for, a `kai-data` of `data_mib` MiB and a `kai-cache`. The rest are
 /// [`PARTITION_MIB`]; `room` says what a larger volume does.
 pub(super) fn plan(
     esp: &Path,
@@ -254,11 +254,14 @@ pub(super) fn plan(
         partitions.push((first, count));
         first = (first + count).next_multiple_of(2048);
     }
-    // Partition 5 (ADR 0004): starts on a MiB, so on a kaifs block too.
+    // Partition 5 (ADR 0004): starts on a MiB, so on a kaifs block too. Then
+    // the model's cache, left zeros: the first boot with a model fills it.
     let data = data_mib.map(|mib| (first, mib * MIB / u64::from(SECTOR)));
     if let Some((at, count)) = data {
-        specs.push((diskmap::KAI_DATA_TYPE, DATA_NAME, at, at + count - 1));
-        first = at + count;
+        let cache = at + count;
+        first = cache + installer::CACHE_MIB * 2048;
+        specs.push((diskmap::KAI_DATA_TYPE, "kai-data", at, cache - 1));
+        specs.push((diskmap::KAI_CACHE_TYPE, "kai-cache", cache, first - 1));
     }
     let parts: Vec<diskmap::Spec<'_>> = (0..)
         .zip(&specs)
@@ -346,8 +349,6 @@ pub fn build(
     Ok(plan.bytes())
 }
 
-/// `kai-data`'s GPT name, which is also its type GUID's label.
-const DATA_NAME: &str = "kai-data";
 /// The release image's `kai-data`, in MiB: room for Qwen3-4B (2.5 GB) and a
 /// second model beside it, with the home folder.
 pub const RELEASE_DATA_MIB: u64 = 8192;
@@ -404,11 +405,11 @@ fn fill_lines(plan: &Plan) -> Vec<String> {
 /// Writes the release disk to `out`: the slot disk with an empty command line
 /// and exactly [`PARTITION_MIB`] (a build whose files do not fit is refused),
 /// then `kai-data` as partition 5, formatted with a fixed volume id, so every
-/// build of a commit writes the same bytes. `updated` never writes it: it
-/// writes only `kai-a` and `kai-b`. The disk is written a piece at a time and
-/// left sparse where the system allows, never held in memory. `image_id`
-/// seeds its disk, partition and `kai-data` volume GUIDs ([`DISK_NAME`] for
-/// CI's). Its size.
+/// build of a commit writes the same bytes, and an empty `kai-cache`. `updated`
+/// writes neither: it writes only `kai-a` and `kai-b`. The disk is written a
+/// piece at a time and left sparse where the system allows, never held in
+/// memory. `image_id` seeds its disk, partition and `kai-data` volume GUIDs
+/// ([`DISK_NAME`] for CI's). Its size.
 pub fn build_release(
     esp: &Path,
     out: &Path,
@@ -567,18 +568,15 @@ mod tests {
         build(&esp, &slots, "", [RECORD; 3], 512).unwrap();
         let parts = partitions(&one);
         let names: Vec<&str> = parts.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "EFI system partition",
-                "kai-r",
-                "kai-a",
-                "kai-b",
-                "kai-data"
-            ]
-        );
+        assert_eq!(names, installer::NAMES);
         assert_eq!(parts[4].kind, diskmap::KAI_DATA_TYPE);
         assert_eq!(parts[4].sectors(), 32 * 2048);
+        // The two regions llm keeps its prompts in fit the cache, all zeros.
+        assert_eq!(parts[5].kind, diskmap::KAI_CACHE_TYPE);
+        let regions = kabi::model::KV_REGIONS * kabi::model::KV_REGION_BYTES;
+        assert!(regions <= parts[5].sectors() * 512);
+        let head = read_at(&one, parts[5].first * 512, MIB as usize);
+        assert!(head.iter().all(|byte| *byte == 0));
         assert!(same(&one, &slots, 2048 * 512, (parts[3].last + 1) * 512));
         // kaifs on it mounts and checks, with its first folders.
         let path = one.display().to_string();
@@ -656,10 +654,11 @@ mod tests {
         let len = build_release(&now, &out, RECORD, 32, DISK_NAME).unwrap();
         let parts = partitions(&out);
         let sizes: Vec<u64> = parts.iter().map(|p| p.sectors() / 2048).collect();
-        assert_eq!(sizes, [64, 256, 1024, 1024, 32]);
-        // 2,368 MiB after the first, then kai-data, then the backup GPT's MiB.
+        assert_eq!(sizes, [64, 256, 1024, 1024, 32, 1024]);
+        // 2,368 MiB after the first, then kai-data and kai-cache, then the
+        // backup GPT's MiB.
         assert_eq!(parts[4].first, 2048 * (1 + 2368));
-        assert_eq!(len, (1 + 2368 + 32 + 1) * MIB);
+        assert_eq!(len, (1 + 2368 + 32 + 1024 + 1) * MIB);
         let image = slot_image(&later, RECORD).unwrap();
         let own = slot_image(&now, RECORD).unwrap();
         assert!(image.len() > own.len(), "the later image is the larger");

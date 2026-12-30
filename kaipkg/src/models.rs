@@ -17,8 +17,9 @@
 //! From P5 the role also signs each downloadable model's `kai-chunks 1` list
 //! beside it, the target `<sha256 of the GGUF>.chunks` (P5 tasks 6 and 9). A
 //! list is not a model to offer: [`check`] sets each apart, by its model's
-//! hash, for the download that fetches and parses it, and refuses one whose
-//! name is not a model's hash or that names no model of the role.
+//! hash, for the download that parses it, and refuses one whose name is not a
+//! model's hash or that names no model of the role. The image carries the
+//! lists too ([`image_chunks`]).
 
 use crate::Sha;
 use crate::catalog::reorders;
@@ -47,6 +48,30 @@ pub const CHUNKS_EXTENSION: &str = ".chunks";
 /// The target path of the chunk list for the model whose GGUF has `sha256`.
 pub fn chunks_path(sha256: &Sha) -> String {
     format!("{}{CHUNKS_EXTENSION}", crate::hex(sha256))
+}
+
+/// Where the image's repository holds the chunk list for the model whose GGUF
+/// has `sha256`: named by half of it, as [`chunks_path`] beneath the
+/// repository's folder is past `kai-bundle 1`'s 64 bytes.
+pub fn image_chunks_path(sha256: &Sha) -> String {
+    format!("targets/{}{CHUNKS_EXTENSION}", &crate::hex(sha256)[..32])
+}
+
+/// The image's own copy of `list`, the chunk list the role signs for the model
+/// `sha256`, held to its signed length and SHA-256; `None` when the image
+/// carries none.
+pub fn image_chunks(
+    files: &mut dyn Files,
+    sha256: &Sha,
+    list: &TargetFile,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(bytes) = files.file(&image_chunks_path(sha256), list.length)? else {
+        return Ok(None);
+    };
+    match bytes.len() as u64 == list.length && crate::sha256(&bytes) == target_sha256(list)? {
+        true => Ok(Some(bytes)),
+        false => Err("the image's chunk list is not the one the role signs".into()),
+    }
 }
 
 /// The SHA-256 the role signs for `target`, such as a chunk list of
@@ -272,6 +297,48 @@ mod tests {
             hashes: alloc::vec![("sha256".into(), alloc::vec![0xcd; 32])],
             custom: json!({}),
         }
+    }
+
+    /// An image that holds `.1` at `.0`, whatever length is asked for.
+    struct Holding(String, Vec<u8>);
+
+    impl Files for Holding {
+        fn file(&mut self, path: &str, _max: u64) -> Result<Option<Vec<u8>>, String> {
+            Ok((path == self.0).then(|| self.1.clone()))
+        }
+    }
+
+    #[test]
+    fn the_images_chunk_list_is_taken_only_as_the_role_signs_it() {
+        let text = b"kai-chunks 1\n";
+        let sha = [0xab; 32];
+        let signed = TargetFile {
+            length: text.len() as u64,
+            hashes: alloc::vec![("sha256".into(), crate::sha256(text).to_vec())],
+            ..list(chunks_path(&sha))
+        };
+        let path = image_chunks_path(&sha);
+        assert_eq!(path, format!("targets/{}.chunks", "ab".repeat(16)));
+        let read = |bytes: &[u8]| {
+            let mut image = Holding(path.clone(), bytes.to_vec());
+            image_chunks(&mut image, &sha, &signed)
+        };
+        assert_eq!(read(text), Ok(Some(text.to_vec())));
+        for bad in [
+            &b"kai-chunks 2\n"[..],
+            b"kai-chunks 1",
+            b"kai-chunks 1\n\n",
+            b"",
+        ] {
+            assert!(
+                read(bad)
+                    .unwrap_err()
+                    .contains("not the one the role signs")
+            );
+        }
+        // Another model's list, or none, is no list of this one's.
+        let mut other = Holding(image_chunks_path(&[0xcd; 32]), text.to_vec());
+        assert_eq!(image_chunks(&mut other, &sha, &signed), Ok(None));
     }
 
     #[test]

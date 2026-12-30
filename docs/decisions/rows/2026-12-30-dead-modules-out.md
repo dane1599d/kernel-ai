@@ -1,0 +1,4 @@
+needed-by: The first release from main, as `2026-12-29-park-unused-crates`
+decision: Modules that nothing calls, inside crates that ship, and the finished M0 `spikes` feature are removed from main; every file is in main at commit 8aa4820d2624499231113c5fbd341c61bb5d5ccd
+---
+Gone: `nvme::health` (the SMART log and asynchronous events), `pci::pcie`, `pci::cfg::allow_write` with its fuzz target `dev_cfg`, `gfxcore::edid_ext`, `deskgeom::screens`, `diskmap::Editor`, `uipaint`'s drawing of pictures, and `spikes/rhai` and `spikes/wasmi` with `--spikes`. The branch `parked/p6-groundwork` has them too, and its `diskmap` is the newer one. A module comes back in the pull request that gives it its first caller. **DEV_CFG:** no driver call writes configuration space yet; the one that does (ADR 0007 section 5) needs `allow_write` and its fuzz target back with it. `spikes/s03-1` stays: `oracle.yml` runs it. Older rows that name these stay as history.

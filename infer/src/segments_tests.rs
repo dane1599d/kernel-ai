@@ -221,6 +221,40 @@ fn every_mismatch_leaves_the_slot_empty() {
     );
 }
 
+/// `kai-cache` as a new disk has it (zeros), with another disk's bytes in it,
+/// and with a header whose count of positions was damaged: each is refused, a
+/// count the slot cannot hold before any room is made for it, and the reply is
+/// then a fresh engine's.
+#[test]
+fn a_blank_foreign_or_damaged_region_costs_only_the_prefill() {
+    let bytes = fixture::build(&Spec::tiny());
+    let tier = Tier::best();
+    let mut fresh = Engine::load(&bytes, tier, 256, ROOMY).unwrap();
+    let good = file(&mut fresh, &key(tier));
+    let want = reply(&mut fresh, &later(), 12);
+    let positions = |n: u32| {
+        let mut b = good.clone();
+        b[76..80].copy_from_slice(&n.to_le_bytes());
+        b
+    };
+    let held = u32::from_le_bytes(good[76..80].try_into().unwrap());
+    let noise = (0..good.len()).map(|i| (i * 167 + 13) as u8).collect();
+    for (what, region, why) in [
+        ("blank", alloc::vec![0; good.len()], Refused::Magic),
+        ("foreign", noise, Refused::Magic),
+        ("no positions", positions(0), Refused::Shape),
+        ("one too many", positions(257), Refused::Shape),
+        ("the most", positions(u32::MAX), Refused::Shape),
+        ("one fewer", positions(held - 1), Refused::Tokens),
+    ] {
+        let mut engine = Engine::load(&bytes, tier, 256, ROOMY).unwrap();
+        let refused = engine.restore_slot(&key(tier), &later(), &mut reader(&region));
+        assert_eq!(refused, Err(why), "{what}");
+        let got = reply(&mut engine, &later(), 12);
+        assert_eq!((got.cached, got.bytes), (0, want.bytes.clone()), "{what}");
+    }
+}
+
 #[test]
 fn a_stopped_writer_leaves_a_file_that_is_refused() {
     let bytes = fixture::build(&Spec::tiny());

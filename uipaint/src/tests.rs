@@ -326,6 +326,48 @@ fn an_icon_draws_its_kai_glyph_and_an_unknown_name_its_frame() {
     assert_eq!(at(&img, 47, 17), window);
 }
 
+#[test]
+fn an_image_is_a_raised_box_at_each_scale() {
+    use uikit::geom::Rect as Logical;
+    use uikit::list::{DisplayList, Group};
+    let palette = &look::DARK;
+    let mut t = text(true);
+    let all = Logical::new(0, 0, 40, 20);
+    let list = DisplayList {
+        groups: alloc::vec![Group {
+            node: 1,
+            clip: all,
+            bounds: all,
+            ops: alloc::vec![Op::Image {
+                rect: Logical::new(20, 0, 20, 20),
+                source: "photo".into(),
+            }],
+        }],
+    };
+    for scale in [120, 180, 240] {
+        let s = Scale::of(scale);
+        let (size, r) = (s.rect(all), s.rect(Logical::new(20, 0, 20, 20)));
+        let mut img = Image::new(size.w, size.h);
+        let mut p = Painter {
+            palette,
+            text: &mut t,
+            scale: s,
+        };
+        let bounds = img.bounds();
+        p.paint(&mut img.canvas(), &list, bounds);
+        let (window, raised) = (
+            palette.window | crate::OPAQUE,
+            palette.raised | crate::OPAQUE,
+        );
+        for y in 0..size.h {
+            for x in 0..size.w {
+                let want = if x >= r.x { raised } else { window };
+                assert_eq!(at(&img, x, y), want, "({x},{y}) at {scale}");
+            }
+        }
+    }
+}
+
 /// Text size and legible type reach the layout, not only the paint: at 150% the
 /// window's rows are taller and each line is lower, and the type the layout
 /// measured is the one drawn.

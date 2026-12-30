@@ -1,7 +1,7 @@
 //! Build and run tool for Kernel AI.
 //!
-//! cargo xtask build [--release] [--spikes] [--out DIR]
-//! cargo xtask run   [--release] [--spikes] [--accel auto|kvm|whpx|tcg] [--cpus N] [--mem SIZE] [--llm IP:PORT] [--model NAME] [--edit] [--gpu] [--headless] [--model-disk PATH | --local ID [--store DIR]] [--workload A|B|C [--seed N]]
+//! cargo xtask build [--release] [--out DIR]
+//! cargo xtask run   [--release] [--accel auto|kvm|whpx|tcg] [--cpus N] [--mem SIZE] [--llm IP:PORT] [--model NAME] [--edit] [--gpu] [--headless] [--model-disk PATH | --local ID [--store DIR]] [--workload A|B|C [--seed N]]
 //! cargo xtask test  [--release] [--accel auto|kvm|whpx|tcg] [--timeout SECS] [--cpus N] [--mem SIZE] [--cpu-model NAME] [--no-8042] [--no-hpet] [--shard K/N] [--prebuilt DIR --prebuilt-sha SHA]
 //! cargo xtask soak  [--accel auto|kvm|whpx|tcg]   (10-minute storm, M5 exit test)
 //! (`--accel wsl` on Windows: QEMU with KVM inside WSL2; see wsl/launch.rs)
@@ -15,7 +15,6 @@
 //! cargo xtask tune --sim ... | demo | check | record | ab   (M10a; see tune/mod.rs)
 //! cargo xtask tokens --gguf PATH   (S10-0: real token counts of the prompt parts; see tokens.rs)
 //! cargo xtask actbench --local ID [--arm act,..] [--seed N,..] [--limit N] [--gate]   (task 18 gate, S02-1, S10-1; GitHub only; see actbench/mod.rs)
-//! cargo xtask groups --local ID [--arm layered,flat] [--limit N] [--gate]   (spike S10-2: app groups and the name stop against a flat pack; GitHub only; see groups/mod.rs)
 //! cargo xtask latency --local ID [--store DIR] [--accel kvm]   (S02-2: Enter to busy sign and to done, real model in the guest)
 //! cargo xtask doctor   (can this PC run Kernel AI in an accelerated VM, and what to fix; read-only)
 //! cargo xtask vbox [--start [--headless]]   (the VirtualBox VM "Kernel AI"; see vbox/mod.rs)
@@ -38,7 +37,7 @@
 //! `test` boots the kernel headless once per test case (boot and memory checks,
 //! page fault, double fault, write-protect, stack overflow, 60 s timer, keyboard,
 //! scheduling latency under load, policy watchdog; keys are typed through the QEMU
-//! monitor) with the spikes enabled. Each case passes only if the kernel reports
+//! monitor). Each case passes only if the kernel reports
 //! success through QEMU's isa-debug-exit device.
 //!
 //! Every `build`, `run`, `test` and `soak` checks that the kernel ELF has no x87,
@@ -64,7 +63,6 @@ mod floatguard;
 mod fluency;
 #[path = "fs/mod.rs"]
 mod fs_tool;
-mod groups;
 mod hang;
 mod httpd;
 mod icount;
@@ -141,7 +139,6 @@ fn main() -> ExitCode {
         Some("tune") => tune::main(&args[1..]),
         Some("tokens") => tokens::main(&args[1..]),
         Some("actbench") => actbench::main(&args[1..], &workspace_root().join("target")),
-        Some("groups") => groups::main(&args[1..], &workspace_root().join("target")),
         Some("latency") => latency::main(&args[1..]),
         Some("embed") => embed::main(&args[1..]),
         Some("doctor") => doctor::main(&args[1..]),

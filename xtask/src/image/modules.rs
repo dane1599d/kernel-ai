@@ -124,6 +124,24 @@ mod tests {
         }
     }
 
+    /// A release carries the chunk list of every model it signs, as `updated`
+    /// reads it, so a download asks no repository for one.
+    #[test]
+    fn a_release_ships_the_chunk_list_of_every_model_it_signs() {
+        let files = release_repository()
+            .into_iter()
+            .filter_map(|m| Some((m.path.strip_prefix("pkgrepo/")?.to_string(), m.bytes)));
+        let mut files = pkgrepo::Repository {
+            files: files.collect(),
+        };
+        let checked = kaipkg::models::check(&mut files).unwrap();
+        assert_eq!(checked.chunks.len(), models::catalog().unwrap().len());
+        for (sha, target) in &checked.chunks {
+            let list = kaipkg::models::image_chunks(&mut files, sha, target).unwrap();
+            assert!(list.is_some(), "{}", target.path);
+        }
+    }
+
     /// Run and vbox never go without a signed root. A release does only
     /// before the founder's repository is committed, and never with a trust
     /// anchor but no repository.

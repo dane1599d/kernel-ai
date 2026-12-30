@@ -188,8 +188,6 @@ mod slot_volume;
 mod slots;
 mod smp;
 mod smp_tests;
-#[cfg(feature = "spikes")]
-mod spikes;
 mod standing_tests;
 mod start_tests;
 mod stop_tests;
@@ -341,7 +339,8 @@ extern "C" fn kmain() -> ! {
 }
 
 /// Pages in the boot thread's stack. Limine's boot stack is only guaranteed 64 KiB
-/// and has no guard page; the debug-build interpreters in the spikes need more.
+/// and has no guard page. Sized when debug-build interpreters ran on it, and not
+/// measured since.
 const BOOT_STACK_PAGES: u64 = 63;
 
 /// Leaves Limine's stack for a large, guarded one, then continues booting there.
@@ -423,10 +422,6 @@ extern "C" fn boot_continue() -> ! {
 
     dispatch::run(test);
 
-    #[cfg(feature = "spikes")]
-    if let Err(message) = spikes::run() {
-        fail(message);
-    }
     if test == SelfTest::Boot {
         boot_self_test();
     }

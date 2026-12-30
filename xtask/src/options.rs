@@ -33,7 +33,6 @@ pub enum Accel {
 pub struct Options {
     pub task: Task,
     pub release: bool,
-    pub spikes: bool,
     pub accel: Accel,
     pub timeout: Duration,
     /// LLM server as HOST:PORT for `run`, for example the Mac mini on the LAN.
@@ -144,7 +143,6 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         task,
         release: false,
-        spikes: task == Task::Test,
         accel: Accel::Auto,
         timeout: Duration::from_secs(match task {
             Task::Soak => SOAK_TIMEOUT_SECS,
@@ -176,7 +174,6 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--release" => options.release = true,
-            "--spikes" => options.spikes = true,
             "--accel" => {
                 let name = rest.next().map(String::as_str);
                 options.wsl = name == Some("wsl");
@@ -411,10 +408,9 @@ mod tests {
     }
 
     #[test]
-    fn test_task_enables_spikes_by_default() {
+    fn test_task_picks_its_accelerator_by_default() {
         let options = parse_args(&args(&["test"])).unwrap();
         assert_eq!(options.task, Task::Test);
-        assert!(options.spikes);
         assert_eq!(options.accel, Accel::Auto);
     }
 
@@ -430,7 +426,6 @@ mod tests {
         ]))
         .unwrap();
         assert!(options.release);
-        assert!(!options.spikes);
         assert_eq!(options.accel, Accel::Tcg);
         assert_eq!(options.timeout, Duration::from_secs(5));
     }
@@ -479,7 +474,7 @@ mod tests {
 
     #[test]
     fn build_writes_out_and_test_boots_prebuilt_with_its_sha() {
-        let build = parse_args(&args(&["build", "--spikes", "--out", "o"])).unwrap();
+        let build = parse_args(&args(&["build", "--out", "o"])).unwrap();
         assert_eq!(build.out, Some(PathBuf::from("o")));
         let sha = "ab".repeat(32);
         let test = parse_args(&args(&["test", "--prebuilt", "o", "--prebuilt-sha", &sha])).unwrap();
@@ -594,7 +589,6 @@ mod tests {
         let options = parse_args(&args(&["icount", "--shift", "6", "--boots", "3"])).unwrap();
         assert_eq!(options.task, Task::Icount);
         assert_eq!((options.shift, options.boots), (6, 3));
-        assert!(!options.spikes);
         let defaults = parse_args(&args(&["icount"])).unwrap();
         assert_eq!((defaults.shift, defaults.boots), (3, 2));
         assert_eq!(defaults.timeout, Duration::from_secs(ICOUNT_TIMEOUT_SECS));

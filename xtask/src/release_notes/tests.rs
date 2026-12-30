@@ -50,6 +50,9 @@ impl Facts for Fixture {
     fn log(&self, id: u64) -> Result<String, String> {
         self.logs.get(&id).cloned().ok_or(format!("no log {id}"))
     }
+    fn tree(&self, _: &str) -> Result<String, String> {
+        Err("no commit".into())
+    }
 }
 
 fn run(id: u64, event: &str, conclusion: &str) -> Run {

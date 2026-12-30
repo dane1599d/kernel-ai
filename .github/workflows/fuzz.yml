@@ -21,8 +21,8 @@
 # FAT32 reads), whose bodies are in each crate's
 # tests (hostile/harness.rs, hostile/image.rs, harness/gguf_file.rs), seeded
 # with that test's samples; and the device-facing readers, `nvme_identify` and
-# `xhci_descriptors` (USB descriptors, hub descriptor and port status), and
-# pci's DEV_CFG filter, `dev_cfg`; the HD Audio driver over a hostile codec and
+# `xhci_descriptors` (USB descriptors, hub descriptor and port status); the HD
+# Audio driver over a hostile codec and
 # RIRB, `hda_codec` (hda/src/tests/harness.rs), and the IOMMU's event log and
 # command ring head, `amdvi_events` (amdvi/tests/hostile/harness.rs); and
 # `appabi`'s guest calls and WAVE text (`appabi_call`, `appabi_wave`, in
@@ -168,7 +168,6 @@ jobs:
             llm_answer) mkdir -p "$FUZZ_SEED_DIR/$TARGET"; cp fuzz/seeds/llm_answer/* "$FUZZ_SEED_DIR/$TARGET/"; exit 0 ;;
             nvme_identify) seed="-p nvme --test hostile" ;;
             xhci_descriptors) seed="-p xhci --test hostile" ;;
-            dev_cfg) seed="-p pci --test hostile" ;;
             appabi_call | appabi_wave) seed="-p appabi --test hostile" ;;
             live_sections) seed="-p livecore --test hostile" ;;
             hda_codec) seed="-p hda --test hostile" ;;

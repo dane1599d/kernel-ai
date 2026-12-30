@@ -373,7 +373,9 @@ pub fn online_repository(
 /// `repository` laid out as the image holds it (`kaipkg::image`): each target at
 /// `targets/<name>-<version>.kpkg`, its target path, without the SHA-256 prefix
 /// a mirror's consistent snapshots use, since a `kai-bundle 1` path is at most
-/// [`kaibundle::MAX_PATH`] bytes. A path that does not fit even so is an error.
+/// [`kaibundle::MAX_PATH`] bytes, and a model's chunk list at its shorter
+/// `kaipkg::models::image_chunks_path`. A path that does not fit even so is an
+/// error.
 pub fn image_layout(repository: Repository) -> Result<Repository, String> {
     let mut files = Vec::new();
     for (path, bytes) in repository.files {
@@ -382,14 +384,13 @@ pub fn image_layout(repository: Repository) -> Result<Repository, String> {
                 let (_, target) = file
                     .split_once('.')
                     .ok_or_else(|| format!("target {file} has no hash prefix"))?;
-                // A model's chunk list is for a download from the online
-                // repository, which serves it; the image only imports, and the
-                // role's metadata still signs the list. Its name, a 64-digit
-                // hash, is also past the bundle's path limit.
-                if target.ends_with(kaipkg::models::CHUNKS_EXTENSION) {
-                    continue;
+                match target
+                    .strip_suffix(kaipkg::models::CHUNKS_EXTENSION)
+                    .and_then(kaipkg::unhex)
+                {
+                    Some(model) => kaipkg::models::image_chunks_path(&model),
+                    None => format!("targets/{target}"),
                 }
-                format!("targets/{target}")
             }
             None => path,
         };
