@@ -98,7 +98,7 @@ pub fn check() -> Result<(), &'static str> {
     // The marker is durable once written, but `pkg` syncs it next, and an
     // action of the kernel's begun first would make that sync Busy.
     threads::sleep_ms(SYNC_MS);
-    write_sources()?;
+    write_sources(&[NAME])?;
     start()?;
     let first = line("cc build hello")?;
     if !first.starts_with("ok built hello 0.0.1 (") || !first.ends_with("as generation 2. undo") {
@@ -106,7 +106,7 @@ pub fn check() -> Result<(), &'static str> {
         return Err("c-build: the first build was not installed as generation 2");
     }
     log!("c-build: cc build hello built 0.0.1, and pkg installed it from local as generation 2");
-    let label = wait_up("0.0.1")?;
+    let label = wait_up(NAME, "0.0.1")?;
     log!("c-build: hello 0.0.1 runs as {label}");
     // The shell's own trial of that build, through the rights it really moves.
     let tried = line("cc trial hello")?;
@@ -127,31 +127,31 @@ pub fn check() -> Result<(), &'static str> {
         return Err("c-build: the second build was not 0.0.2");
     }
     log!("c-build: undo switched back to generation 1, and the next build is 0.0.2");
-    let label = wait_up("0.0.2")?;
+    let label = wait_up(NAME, "0.0.2")?;
     log!("c-build: hello 0.0.2 runs as {label}");
     Ok(())
 }
 
-/// Waits until `hello` serves on the package version of `version`, which the
-/// ledger names active only after its `init` and a state it saved, so its line
-/// is out; that version's label.
-pub(crate) fn wait_up(version: &str) -> Result<String, &'static str> {
-    let world = format!("app:{NAME}/{NAME}@{version}");
+/// Waits until built app `name` serves on the package version of `version`,
+/// which the ledger names active only after its `init` and a state it saved, so
+/// its line is out; that version's label.
+pub(crate) fn wait_up(name: &str, version: &str) -> Result<String, &'static str> {
+    let world = format!("app:{name}/{name}@{version}");
     for _ in 0..UP_MS / POLL_MS {
-        let label = components::component(NAME).and_then(|component| {
+        let label = components::component(name).and_then(|component| {
             let found = component.versions().iter().find(|v| v.world == world);
             found.map(|v| v.label.clone())
         });
-        let active = components::ledger(NAME).and_then(|l| l.active().map(String::from));
+        let active = components::ledger(name).and_then(|l| l.active().map(String::from));
         if let Some(label) = label
             && active.as_deref() == Some(label.as_str())
-            && ipc::server_of(NAME).is_some()
+            && ipc::server_of(name).is_some()
         {
             return Ok(label);
         }
         threads::sleep_ms(POLL_MS);
     }
-    log!("c-build: hello {version} did not run within {UP_MS} ms");
+    log!("c-build: {name} {version} did not run within {UP_MS} ms");
     Err("c-build: the built app did not start")
 }
 
@@ -164,17 +164,18 @@ fn line(text: &str) -> Result<String, &'static str> {
     Ok(String::from_utf8_lossy(&reply).into_owned())
 }
 
-/// `/home/user/c/hello/hello.c`, in one action.
-pub(crate) fn write_sources() -> Result<(), &'static str> {
+/// `/home/user/c/<name>/<name>.c` for each of `names`, in one action.
+pub(crate) fn write_sources(names: &[&str]) -> Result<(), &'static str> {
     let home = kabi::fs::HOME_USER;
     let done = |reply: Reply| match reply {
         Reply::Done => Ok(()),
         _ => Err("c-build: fs refused a request"),
     };
     done(ask(home, Request::Begin { action: 13 })?)?;
-    for folder in ["c", "c/hello"] {
+    let folders = names.iter().map(|name| format!("c/{name}"));
+    for folder in core::iter::once(String::from("c")).chain(folders) {
         let open = Request::Open {
-            path: folder.into(),
+            path: folder,
             rights: (Rights::READ | Rights::ENUMERATE).bits(),
             how: How::Mkdir,
         };
@@ -182,19 +183,21 @@ pub(crate) fn write_sources() -> Result<(), &'static str> {
             return Err("c-build: a folder cannot be made");
         }
     }
-    let open = Request::Open {
-        path: "c/hello/hello.c".into(),
-        rights: (Rights::READ | Rights::WRITE).bits(),
-        how: How::CreateFile,
-    };
-    let Reply::Opened(_, file) = ask(home, open)? else {
-        return Err("c-build: hello.c cannot be made");
-    };
-    let write = Request::Write {
-        off: 0,
-        data: SOURCE.as_bytes().to_vec(),
-    };
-    done(ask(file, write)?)?;
+    for name in names {
+        let open = Request::Open {
+            path: format!("c/{name}/{name}.c"),
+            rights: (Rights::READ | Rights::WRITE).bits(),
+            how: How::CreateFile,
+        };
+        let Reply::Opened(_, file) = ask(home, open)? else {
+            return Err("c-build: a source cannot be made");
+        };
+        let write = Request::Write {
+            off: 0,
+            data: SOURCE.as_bytes().to_vec(),
+        };
+        done(ask(file, write)?)?;
+    }
     match ask(home, Request::Commit)? {
         Reply::Committed { .. } => Ok(()),
         _ => Err("c-build: the sources did not commit"),

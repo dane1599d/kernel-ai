@@ -124,8 +124,11 @@ impl Shell {
             Ok(text) => text,
             Err(why) => return Reply::err(why),
         };
+        // llm meters the goals agent whether or not the plan runs it.
+        let goals = self.unplanned("goal_list", "").is_none();
         let lines: Vec<String> = listed(&text)
             .iter()
+            .filter(|a| goals || a.agent != "goals")
             .map(|a| {
                 format!(
                     "{} ({}): {} tokens today, {}, {}",

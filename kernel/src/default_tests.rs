@@ -26,8 +26,8 @@
 //! kernel only keeps the boot up long enough.
 //!
 //! `test=desk-honest`: the same system asked for what its plan cannot do. The
-//! mock model answers the goal's and the app's lines with `goal_set` and
-//! `app_build`, as in `goal-run` and `app-build`, whose plans can.
+//! mock model answers the goal's line with `goal_set`, as in `goal-run`, whose
+//! plan can.
 
 use crate::display::claim;
 use crate::process::SpawnRequest;
@@ -65,7 +65,7 @@ const CALL_MS: u64 = 60_000;
 const NOT_ENOUGH: &str = "Not enough memory to open Notes";
 
 /// The desktop drawn, the shell up, and `pkg` seeded with the image's windows.
-fn system_up() -> Result<(), &'static str> {
+pub(crate) fn system_up() -> Result<(), &'static str> {
     desk_tests::wait("desktop to draw", || {
         desk_tests::desktop_shows() && claim::flushes() > 0
     })?;
@@ -256,9 +256,8 @@ pub fn warming_check() -> Result<(), &'static str> {
     Ok(())
 }
 
-const NO_PACKAGES: &str = "err This version of Kernel AI cannot install, upgrade or remove packages, so nothing was changed.";
+const NO_PACKAGES: &str = "err This version of Kernel AI cannot install or upgrade packages, or remove one Kai did not build, so nothing was changed.";
 const NO_GOALS: &str = "err Goals do not work in this version of Kernel AI, so there are none.";
-const NO_APPS: &str = "err This version of Kernel AI cannot open an app Kai builds, so Kai did not build or install it.";
 /// Each line's whole answer, so none is a card, and `undo` last: nothing was
 /// recorded as done.
 const HONEST: &[(&str, Expect)] = &[
@@ -276,7 +275,6 @@ const HONEST: &[(&str, Expect)] = &[
         Exact(NO_GOALS),
     ),
     ("show my goals", Exact(NO_GOALS)),
-    ("build me an app called shopping", Exact(NO_APPS)),
     ("undo", Exact("err nothing to undo")),
 ];
 
@@ -285,7 +283,7 @@ pub fn honest_check() -> Result<(), &'static str> {
     shell_tests::start()?;
     shell_tests::expect_lines(HONEST)?;
     log!(
-        "desk-honest: a goal, an install and an app were each refused with why, with no card and nothing recorded as done"
+        "desk-honest: a goal, an install and a remove were each refused with why, with no card and nothing recorded as done"
     );
     Ok(())
 }

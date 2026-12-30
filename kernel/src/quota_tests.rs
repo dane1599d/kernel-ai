@@ -23,6 +23,9 @@ use kabi::handle::agent::GOALS;
 const CASE: &str = "agent-quota";
 /// The terminal's window, which the person types the raise in.
 pub const APPS: &str = "term uses=desktop caps=call+term pages=4096 stack_pages=512";
+/// `goals`, planned so [`LIST`] shows it and never started: this case asks llm
+/// in its place.
+pub const GOALS_LINE: &str = "goals caps=call uses=llm+shell agent=goals pages=1024 stack_pages=64 burst_ms=10000 start=demand";
 const LOWER: &str = "set the quota of goals to 0 tokens a day";
 const RAISE: &str = "set the quota of goals to 50000 tokens a day";
 const LIST: &str = "which agents are running";

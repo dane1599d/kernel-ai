@@ -13,7 +13,6 @@
 974 kaifs/src/fs.rs
 1006 kaifs/tests/namespace.rs
 910 kaimem/tests/memory_bait.rs
-870 kaipkg/src/local.rs
 985 kernel/src/ipc.rs
 1063 kernel/src/terminal.rs
 915 livecore/src/actions.rs

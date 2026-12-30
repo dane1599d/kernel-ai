@@ -21,10 +21,12 @@ pub mod agentbadge;
 pub mod agentnet;
 pub mod appcall;
 pub mod budget;
+mod local;
 mod pkgrun;
 mod plan;
 mod state;
 
+pub use local::*;
 pub use pkgrun::*;
 pub use plan::*;
 pub use state::*;
@@ -283,6 +285,9 @@ pub enum Start {
     /// first needs it. A call that waits for it makes the kernel send the
     /// supervisor [`DEMAND`] for it ([`check_demand`]).
     Demand,
+    /// `start=local`: no service, but the one line apps built here run on,
+    /// each under its own name ([`Plan::local`]).
+    Local,
 }
 
 /// What a plan line grants its service besides capability bits.

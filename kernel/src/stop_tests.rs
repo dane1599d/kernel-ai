@@ -43,11 +43,7 @@ pub fn check() -> Result<(), &'static str> {
         ipc::server_of("shell").is_some() && running(SERVICE) && running(UNSUPERVISED)
     })
     .map_err(|_| "proc-stop: the shell, spin and ticker did not all come up")?;
-    let shell = ipc::server_of("shell")
-        .and_then(|pid| {
-            process::with_table(|table| table.iter().position(|p| p.live() && p.pid == pid))
-        })
-        .ok_or("proc-stop: the shell has no slot")?;
+    let shell = shell_slot()?;
     let mut ids = FIRST_ID..;
     kernel_side(shell, &mut ids)?;
     wait_within(STOP_WAIT_MS, || !running(UNSUPERVISED))
@@ -57,6 +53,19 @@ pub fn check() -> Result<(), &'static str> {
         "proc-stop: PROC_STOP_ONCE and the supervisor's stop, start and restart ran only with their ONCE and kept to their rules"
     );
     Ok(())
+}
+
+fn shell_slot() -> Result<usize, &'static str> {
+    ipc::server_of("shell")
+        .and_then(|pid| {
+            process::with_table(|table| table.iter().position(|p| p.live() && p.pid == pid))
+        })
+        .ok_or("proc-stop: the shell has no slot")
+}
+
+/// Stops service `name` with the person's yes, for another case.
+pub(crate) fn stop(name: &str) -> Result<(), &'static str> {
+    allowed(shell_slot()?, &mut (FIRST_ID..), Request::Stop(name), "ok")
 }
 
 /// PROC_STOP_ONCE as the shell meets it.

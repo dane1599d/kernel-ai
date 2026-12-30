@@ -696,12 +696,16 @@ fn supervisor() -> Handle {
 /// it by the supervisor (`run`) as its service, its own name or its window's
 /// (`kaipkg::app`); `name version as label` for each. An app the plan runs
 /// from the image's own version, as every built-in window does in v0.1, or
-/// does not run at all, is said so and never loaded.
+/// does not run at all, is said so and never loaded. One built on this device
+/// runs on the plan's `start=local` line, and no other package does.
 fn start_apps(vol: &mut dyn Volume, n: u64) -> Result<Vec<String>, String> {
     // Only a generation that cannot be read fails it; each package's start
     // is its own (`kaipkg::app::start_each`), so one never stops the rest.
     let packages = store::generation(vol, n)?.packages;
-    let starts = kaipkg::app::start_each(&packages, |package| start_app(vol, n, package));
+    let built = local::built_here(vol);
+    let starts = kaipkg::app::start_each(&packages, |package| {
+        start_app(vol, n, package, built.contains(&package.sha))
+    });
     for line in &starts.not_started {
         println!("pkg: {line}");
     }
@@ -715,13 +719,14 @@ fn start_app(
     vol: &mut dyn Volume,
     n: u64,
     package: &kaipkg::generation::Installed,
+    built_here: bool,
 ) -> Result<Option<String>, String> {
     let name = &package.name;
     let Some((service, artifact)) = app_artifact(vol, name, &package.sha)? else {
         return Ok(None);
     };
     let version = &package.version;
-    if let Some(why) = local::not_started_here(&service)? {
+    if let Some(why) = local::not_started_here(&service, built_here)? {
         println!("pkg: {name} {version} is installed and not started from generation {n}: {why}");
         return Ok(None);
     }
@@ -736,18 +741,16 @@ fn start_app(
         version: &label,
         agent: None,
     };
-    let mut reply = [0u8; 256];
-    let len = sys::call_route(supervisor(), run.encode().as_bytes(), &mut reply, CALL_MS)
-        .map_err(|e| format!("the supervisor did not answer {name}'s run: {e:?}"))?;
-    let reply = core::str::from_utf8(&reply[..len.min(reply.len())]).unwrap_or("");
-    // Another version already serves it: shown, never hidden. `may-run`
-    // answered for a plan line that takes no package version.
-    let shadowed = match reply {
+    let reply = local::run(run, built_here)?;
+    // Another version already serves it, or it stays closed: shown, never
+    // hidden. `may-run` answered for a plan line that takes no package version.
+    let passed_over = match reply.as_str() {
         "ok" => None,
         supervise::RUNS_ANOTHER => Some("it already runs another version"),
+        supervise::STAYS_DOWN => supervise::STAYS_DOWN.strip_prefix("err "),
         _ => return Err(format!("the supervisor refused {name}'s run: {reply}")),
     };
-    match shadowed {
+    match passed_over {
         Some(why) => {
             println!(
                 "pkg: {name} {version} ({label}) is installed but not started from generation {n}: {why}"
