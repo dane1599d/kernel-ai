@@ -21,7 +21,8 @@
 //! - The boot cases at REV under KVM and TCG: a ci.yml run at REV in which every
 //!   `Boot test (kvm, ...)` and `Boot test (tcg, ...)` shard passed, at least
 //!   one of each (a pull request's own run boots KVM only; a batch, a push to
-//!   main or a `full-ci-all` label boots both).
+//!   main no batch had passed, ci.yml run by hand or a `full-ci-all` label boots
+//!   both), each on REV's own tree.
 //! - The release signed by the founder's root: always the founder's, as is the
 //!   tag itself.
 //!
@@ -32,6 +33,9 @@
 //! merge ref, not REV; for the fluency and actbench lines it judged the merge
 //! ref's model input, which is REV's only if the base's `MODEL_PATHS` and
 //! [`GATE_PATHS`] files are. A run gh lists with no event is skipped.
+//! The CI line alone takes a `pull_request` run whose every shard shows that
+//! the merge it checked out has REV's tree ([`on_own_tree`]): ci.yml does not
+//! boot a commit of main again when its merge batch did.
 //!
 //! It reads git and, through `gh`, the repository's Actions runs; it starts,
 //! dispatches and signs nothing. Exit 1 when a line a machine checks is missing.
@@ -101,6 +105,9 @@ pub trait Facts {
     fn job_log(&self, job: u64) -> Result<String, String>;
     /// A run's log.
     fn log(&self, id: u64) -> Result<String, String>;
+    /// A commit's tree as GitHub has it: a pull request's merge commit is in
+    /// no clone.
+    fn tree(&self, commit: &str) -> Result<String, String>;
 }
 
 /// Which runs [`Facts::runs`] lists.
@@ -493,6 +500,29 @@ pub fn act_job(log: &str) -> Result<u32, String> {
     }
 }
 
+/// The commit a job's log says actions/checkout left checked out.
+pub fn checked_out(log: &str) -> Option<&str> {
+    let mut lines = log
+        .lines()
+        .skip_while(|l| !l.trim_end().ends_with("git log -1 --format=%H"));
+    let commit = lines.nth(1)?.split_whitespace().last()?;
+    (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then_some(commit)
+}
+
+/// Whether every shard of a `pull_request` run checked out a merge with REV's
+/// own tree, as a merge batch's do: its base had nothing REV lacks. A log or a
+/// commit that cannot be read is no.
+fn on_own_tree(facts: &dyn Facts, jobs: &[Job], sha: &str) -> bool {
+    let Ok(own) = facts.tree(sha) else {
+        return false;
+    };
+    let mut shards = jobs.iter().filter(|j| j.name.starts_with("Boot test ("));
+    shards.all(|j| {
+        let log = facts.job_log(j.id).unwrap_or_default();
+        checked_out(&log).is_some_and(|c| facts.tree(c).as_ref() == Ok(&own))
+    })
+}
+
 fn boot_line(facts: &dyn Facts, sha: &str, short: &str) -> Result<Line, String> {
     const WHAT: &str = "the boot cases under KVM and TCG";
     let at: Vec<Run> = own_tree_first(
@@ -518,14 +548,14 @@ fn boot_line(facts: &dyn Facts, sha: &str, short: &str) -> Result<Line, String> 
         };
         let (kvm, tcg) = (shards("kvm"), shards("tcg"));
         let full = kvm.0 > 0 && kvm.0 == kvm.1 && tcg.0 > 0 && tcg.0 == tcg.1;
-        if full && run.event == "pull_request" {
+        if full && run.event == "pull_request" && !on_own_tree(facts, &jobs, sha) {
             merge_ref.get_or_insert(run);
         } else if full {
             return Ok(Line::new(
                 WHAT,
                 State::Met,
                 format!(
-                    "CI run {} at {short}: {} KVM and {} TCG shards passed",
+                    "CI run {} at {short}: {} KVM and {} TCG shards passed on REV's tree",
                     run.named(),
                     kvm.0,
                     tcg.0
@@ -734,6 +764,12 @@ impl Facts for Live {
 
     fn log(&self, id: u64) -> Result<String, String> {
         output(Command::new("gh").args(["run", "view", &id.to_string(), "--log"]))
+    }
+
+    fn tree(&self, commit: &str) -> Result<String, String> {
+        let path = format!("repos/{{owner}}/{{repo}}/git/commits/{commit}");
+        let tree = output(Command::new("gh").args(["api", &path, "--jq", ".tree.sha"]))?;
+        Ok(tree.trim().to_string())
     }
 }
 
