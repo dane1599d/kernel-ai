@@ -3,8 +3,7 @@
 //! FADT's CENTURY register or, with none, the years 2000 to 2099. A FADT that
 //! says the machine has no CMOS RTC is believed, and the ports left alone.
 //! The `rtc` crate decodes and checks what the chip says. The reading is only
-//! logged today: nothing keeps time from it yet, and kaintp is to correct the
-//! clock later.
+//! logged today: nothing keeps time from it yet.
 
 use crate::port::{inb, outb};
 use crate::{hpet, log};

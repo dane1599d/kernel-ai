@@ -1,8 +1,8 @@
-//! One HTTP/1.1 exchange for the browser's `webnet` (plan P6 F-4, the host
-//! half): any of the request methods, the caller's own request headers, a
-//! request body of any size sent as it is read, every response header kept,
-//! the response body of any status streamed to the caller and, when asked,
-//! its gzip or brotli coding undone. It is [`Fetch::exchange`].
+//! One HTTP/1.1 exchange for a browser (plan P6 F-4, the host half): any of the
+//! request methods, the caller's own request headers, a request body of any
+//! size sent as it is read, every response header kept, the response body of
+//! any status streamed to the caller and, when asked, its gzip or brotli coding
+//! undone. It is [`Fetch::exchange`].
 //!
 //! - **One exchange, no redirect followed.** A 3xx comes back as itself, with
 //!   [`Answer::location`] made absolute: the browser walks redirects itself,

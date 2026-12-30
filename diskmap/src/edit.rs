@@ -97,8 +97,8 @@ pub struct Allow {
     /// disk's end, over sectors past the old end that the table never held:
     /// another system may keep data at a disk's end (a fake-RAID member's
     /// metadata). LBA 0 is left as it is, so a protective MBR's size field
-    /// still gives the old size; diskmap and kaimbr take an MBR as GPT's by
-    /// its 0xEE entry at LBA 1, whatever its size.
+    /// still gives the old size; diskmap takes an MBR as GPT's by its
+    /// 0xEE entry at LBA 1, whatever its size.
     pub grown: bool,
     /// A table read from the backup ([`EditError::FromBackup`]): its primary
     /// copy is bad, and [`Editor::write`] puts it back over LBA 1 to the end
@@ -569,7 +569,7 @@ impl Editor {
     }
 }
 
-/// What LBA 0 holds: an MBR by kaimbr's rule, or none.
+/// What LBA 0 holds: an MBR, or none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lba0 {
     /// A protective or hybrid MBR: 0x55AA, and 0xEE entries, each starting
@@ -607,8 +607,8 @@ fn holds(s: &[u8]) -> Lba0 {
 }
 
 /// The sectors an MBR's entries other than GPT's cover: each entry that is
-/// neither empty (type 0, as kaimbr counts them) nor GPT's (0xEE), and not
-/// 0 sectors long. Its LBAs are the disk's, as GPT's are.
+/// neither empty (type 0) nor GPT's (0xEE), and not 0 sectors long. Its LBAs
+/// are the disk's, as GPT's are.
 fn others(s: &[u8]) -> [Option<Extent>; 4] {
     let mut out = [None; 4];
     for (o, e) in out.iter_mut().zip(s[446..510].as_chunks::<16>().0) {
