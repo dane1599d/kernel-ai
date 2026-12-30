@@ -89,12 +89,8 @@ fn latency_case(
 fn keys(text: &str) -> Result<&'static [&'static str], String> {
     let mut names = Vec::with_capacity(text.len() + 1);
     for c in text.chars() {
-        let name: &'static str = match c {
-            ' ' => "spc",
-            'a'..='z' | '0'..='9' => String::from(c).leak(),
-            other => return Err(format!("no key name for {other:?}")),
-        };
-        names.push(name);
+        let name = u8::try_from(c).ok().and_then(crate::cases::key);
+        names.push(name.ok_or_else(|| format!("no key name for {c:?}"))?);
     }
     names.push("ret");
     Ok(names.leak())
