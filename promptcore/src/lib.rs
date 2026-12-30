@@ -30,6 +30,10 @@ use core::fmt;
 
 /// Longest entry, in bytes (D1).
 pub const MAX_ENTRY: usize = 4096;
+/// Most bytes of declared types an entry's unit repeats, each once for each
+/// name it declares: many names behind a long type would otherwise make a unit
+/// hundreds of times the entry.
+pub const MAX_REPEATED: usize = 4 * MAX_ENTRY;
 /// kai.h's macro that shows a value by its type (convenience 2).
 pub const SHOW: &str = "__kai_show";
 /// kai.h's formatted print (conveniences 3 and 5).

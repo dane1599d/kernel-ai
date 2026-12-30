@@ -118,6 +118,10 @@ fn deep_and_long_entries_stay_bounded() {
         "#define A\n".repeat(max / 10),
         "enum { ".to_string() + &"A,".repeat(max / 2 - 8) + "};",
         "struct S { ".to_string() + &"struct S { ".repeat(max / 12),
+        // Half type, half names: the type is written again for each name.
+        "typedef ".to_string() + &"const ".repeat(max / 12) + "int " + &"a,".repeat(max / 4 - 8),
+        "extern ".to_string() + &"const ".repeat(max / 12) + "int " + &"a,".repeat(max / 4 - 8),
+        "const ".repeat(max / 12) + "int " + &"a,".repeat(max / 4 - 8),
     ] {
         entry(&defs, text.as_bytes());
     }
@@ -232,9 +236,33 @@ fn the_fuzz_targets_return_for_their_seeds_and_mutations() {
     hostile::fuzz(ENTRY.as_bytes(), 0xCE, 3_000, harness::cc_entry);
 }
 
+/// The unit repeats a declaration's type for each of its names, so many names
+/// behind a long type are refused, at their line, before the text is built.
+#[test]
+fn a_long_type_with_many_names_is_refused() {
+    let defs = session();
+    harness::cc_entry(harness::MANY_NAMES.as_bytes());
+    let names = |n: usize| vec!["a"; n].join(",");
+    let long = "const ".repeat(200) + "int ";
+    for storage in ["", "typedef ", "extern "] {
+        let fits = format!("{storage}{long}{};", names(8));
+        assert!(defs.prepare(9, &fits, Mode::Eval).is_ok(), "{storage}");
+        let over = format!("I64 x;\n{storage}{long}{};", names(400));
+        let ((), peak) = hostile::peak_alloc(|| {
+            let e = defs.prepare(9, &over, Mode::Eval).unwrap_err();
+            assert_eq!(e.line(), 2, "{storage}: {e}");
+        });
+        assert!(peak <= 64 * over.len(), "{peak} bytes");
+    }
+    // Written once for all its names, so it is not held to the bound.
+    let once = format!("static {long}{};", names(400));
+    assert!(defs.prepare(9, &once, Mode::Eval).is_ok());
+}
+
 /// Writes the `cc_wire` and `cc_entry` targets' seeds to
 /// `$FUZZ_SEED_DIR/cc_wire/` and `cc_entry/`: each request, with an even byte
-/// first, the reply sample with an odd one, and the sample entry.
+/// first, the reply sample with an odd one, the sample entry, and the crash
+/// [`harness::MANY_NAMES`].
 #[test]
 #[ignore = "writes the fuzz corpus seeds; fuzz.yml runs it"]
 fn write_fuzz_seeds() {
@@ -252,4 +280,5 @@ fn write_fuzz_seeds() {
     }
     std::fs::write(wire.join("reply"), [&[1u8][..], REPLY].concat()).unwrap();
     std::fs::write(entries.join("entry"), ENTRY).unwrap();
+    std::fs::write(entries.join("many-names"), harness::MANY_NAMES).unwrap();
 }

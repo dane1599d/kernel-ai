@@ -10,6 +10,7 @@ use crate::dev::BlockDev;
 use crate::format::{self, BlockPtr, FLAG_SEALED, FLAG_SHARED, KIND_NODE, KIND_RECORD, PTR_BYTES};
 use crate::tree::{MAX_VALUE, Node, Store};
 use crate::{BLOCK, Block};
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -88,6 +89,11 @@ pub struct Io<D> {
 
 impl<D: BlockDev> Io<D> {
     pub fn load_node(&mut self, ptr: &BlockPtr) -> Result<Node, Error> {
+        self.load_node_block(ptr).map(|(node, _)| node)
+    }
+
+    /// [`Io::load_node`], with the block it was read from.
+    pub(crate) fn load_node_block(&mut self, ptr: &BlockPtr) -> Result<(Node, Box<Block>), Error> {
         if ptr.kind != KIND_NODE {
             return Err(Error::Corrupt("node pointer kind"));
         }
@@ -95,7 +101,7 @@ impl<D: BlockDev> Io<D> {
         let block = format::read_checked(&mut self.dev, self.kind, ptr, "node")?;
         let node = Node::decode(&block)?;
         match node.level() == ptr.level {
-            true => Ok(node),
+            true => Ok((node, block)),
             false => Err(Error::Corrupt("node level")),
         }
     }
