@@ -45,7 +45,7 @@ Changing the kernel or the supervisor's core means a rebuild and a reboot. A liv
 |---|---|---|---|
 | **M0-M9, local model** | Kernel, user mode, shell, live editing, our engine | Done | M7's exit test was never written |
 | **M10a** | The model tunes the scheduler (`tune`) | Passed once, on 2026-11-11 ([row](decisions/rows/2026-11-10-m10-mix-a-keeps.md)) | The weekly re-check has never passed on `main`; it needs a new recording |
-| **M10b** | Demand paging | Not started | Nothing waits for it since [ADR 0006](adr/0006-existing-software.md) |
+| **M10b** | Demand paging | Not started | P6 no longer needs it ([ADR 0006](adr/0006-existing-software.md)) |
 | **P0** | Design records | Done 2026-10-22 ([ADRs](adr/README.md)) | |
 | **P1** | Agent core: actions, tiers, consent, log, undo | Done 2026-10-27 ([plan](history/p1-agent-core.md)) | |
 | **P2** | Files and storage | Done 2026-11-04 ([plan](history/p2-files-storage.md)) | 25 MB/s against a 50 MB/s target, accepted for v0.1 |
@@ -69,7 +69,7 @@ Changing the kernel or the supervisor's core means a rebuild and a reboot. A liv
 
 ## 5. Testing
 
-- Every milestone and phase has exit tests that run in QEMU in CI, under KVM and TCG.
+- Every milestone but M7, and every phase built so far, has exit tests that run in QEMU in CI, under KVM and TCG.
 - Pure logic lives in crates with host tests. Scheduler policies run in a simulator first.
 - A crashing service, a runaway process, a bad policy, a broken live edit and a power cut each have a test that the system survives.
 - The real model is measured by hand-started jobs: 50 script requests (fluency), the action benchmark (actbench) and 20 app requests. CI's boot cases use a mock or a generated model.
