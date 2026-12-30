@@ -49,7 +49,9 @@ const ASKED: &str = "1 Allow";
 /// qwen3-0.6b loaded and its trial is over. A restart before this would go
 /// back to no model.
 pub const MODEL_KEPT: &str = "updated: model 9465e63a22ad kept";
-/// qwen3-0.6b's length, for the import's rate.
+/// `updated` has the whole model in the store, each part and the whole checked.
+const DOWNLOADED: &str = "updated: downloaded ";
+/// qwen3-0.6b's length, for the import's and the download's rate.
 pub const MODEL_BYTES: u64 = 639_446_688;
 
 const TO_CONSOLE: &[&str] = &["~1000", "ctrl-alt-f12"];
@@ -83,25 +85,40 @@ const STEPS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// [`STEPS`]' lines, then their keys, as [`TestCase`] takes them.
-const KEYS_ON: [&str; STEPS.len()] = {
+const MODELS_DOWNLOAD: &[&str] = typed!("models download qwen3-0.6b\n");
+/// [`STEPS`] with the model downloaded in the system, not imported from a disk:
+/// what is typed for it, and the line that says it is stored and checked.
+const DOWNLOAD_STEPS: &[(&str, &[&str])] = &{
+    let mut steps = [STEPS[0]; STEPS.len()];
+    let mut at = 0;
+    while at < STEPS.len() {
+        steps[at] = STEPS[at];
+        at += 1;
+    }
+    steps[1].1 = MODELS_DOWNLOAD;
+    steps[3].0 = DOWNLOADED;
+    steps
+};
+
+/// The steps' lines, then their keys, as [`TestCase`] takes them.
+const fn lines(steps: &[(&'static str, &[&str])]) -> [&'static str; STEPS.len()] {
     let mut lines = [""; STEPS.len()];
     let mut at = 0;
     while at < STEPS.len() {
-        lines[at] = STEPS[at].0;
+        lines[at] = steps[at].0;
         at += 1;
     }
     lines
-};
-const KEYS: [&[&str]; STEPS.len()] = {
+}
+const fn keys(steps: &[(&str, &'static [&'static str])]) -> [&'static [&'static str]; STEPS.len()] {
     let mut keys = [TO_CONSOLE; STEPS.len()];
     let mut at = 0;
     while at < STEPS.len() {
-        keys[at] = STEPS[at].1;
+        keys[at] = steps[at].1;
         at += 1;
     }
     keys
-};
+}
 
 /// What a person waits for. Runners differ two times in speed, so each limit is
 /// more than twice CI's usual time; one stall of 30 s, as first boots once had,
@@ -138,9 +155,28 @@ const LIMITS: &[Limit] = &[
     },
 ];
 
+/// [`LIMITS`] with the download's waits for the import's. The internet's speed
+/// is not ours, so the longer one allows down to 0.6 MB/s; the rate it had is
+/// printed either way.
+const DOWNLOAD_LIMITS: &[Limit] = &[
+    LIMITS[0],
+    Limit {
+        what: "download, from Enter to its question",
+        from: Some("kai> models download"),
+        ..LIMITS[1]
+    },
+    Limit {
+        what: "download, from the Allow to stored and checked",
+        to: DOWNLOADED,
+        most: Duration::from_secs(20 * 60),
+        ..LIMITS[2]
+    },
+    LIMITS[3],
+];
+
 pub const RELEASE_BOOT: TestCase = TestCase {
-    keys: &KEYS,
-    keys_on: &KEYS_ON,
+    keys: &keys(STEPS),
+    keys_on: &lines(STEPS),
     limits: LIMITS,
     expect: &[
         "slots: in R with no record: installed release ",
@@ -157,4 +193,14 @@ pub const RELEASE_BOOT: TestCase = TestCase {
     server: false,
     forbid: FORBID,
     ..case("release-boot", "")
+};
+
+/// [`RELEASE_BOOT`] with no import disk: the model comes from Hugging Face over
+/// the VM's own network, as for a person whose VM cannot attach one.
+pub const RELEASE_DOWNLOAD: TestCase = TestCase {
+    keys: &keys(DOWNLOAD_STEPS),
+    keys_on: &lines(DOWNLOAD_STEPS),
+    limits: DOWNLOAD_LIMITS,
+    expect: &[KAI_A_UP, "Downloading qwen3-0.6b, ", "= = \"milk\""],
+    ..RELEASE_BOOT
 };
