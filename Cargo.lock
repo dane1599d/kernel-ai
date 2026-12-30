@@ -569,6 +569,7 @@ name = "comp-notes-ui"
 version = "0.1.0-dev"
 dependencies = [
  "comp-notes",
+ "comp-ui-bind",
  "compsdk",
  "deskcore",
  "gfx2d",
@@ -595,10 +596,10 @@ version = "0.1.0-dev"
 dependencies = [
  "comp-notes",
  "comp-notes-ui",
+ "comp-ui-bind",
  "compsdk",
  "minicbor",
  "uikit",
- "wit-bindgen 0.63.0",
 ]
 
 [[package]]
