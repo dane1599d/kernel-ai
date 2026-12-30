@@ -46,6 +46,8 @@ const OPEN: &str = "a bracket is still open: type the whole line in the terminal
 pub(crate) const FAILED: &str = "it did not run: `show` in the terminal says why";
 const C_WAITS: &str = "a C entry waits for an answer: answer it in the terminal first";
 const C_LINE: &str = "C goes in the terminal";
+/// The panel shows one line of a result, and `:setup` is a page.
+const SETUP_LINE: &str = "type :setup in the Terminal window, which shows every step";
 
 /// What a panel line may change of the terminal's own state, set aside. An
 /// app's terminal (`appline`) keeps one of its own.
@@ -81,6 +83,9 @@ impl Shell {
         }
         if line == ":c" || line.starts_with(":c ") || line == ":rhai" {
             return PanelResult::Refused(String::from(C_LINE));
+        }
+        if line == ":setup" {
+            return PanelResult::Refused(String::from(SETUP_LINE));
         }
         let mut terminal = Terminal {
             partial: self.partial.take(),

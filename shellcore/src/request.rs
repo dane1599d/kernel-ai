@@ -83,6 +83,9 @@ impl Shell {
                     error.describe(),
                 )),
                 Err(error) => {
+                    // No model at all: what to do is code's own line, so the
+                    // panel shows it.
+                    self.asked_model = !matches!(error, AnswerError::Unavailable(_));
                     outcome = error.describe();
                     None
                 }

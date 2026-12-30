@@ -391,8 +391,9 @@ pub struct Shell {
     /// The terminals of apps that run shell lines, by app (`appline`): each has an
     /// entry, question and proposal of its own.
     fronts: alloc::collections::BTreeMap<String, panel::Terminal>,
-    /// Since the last panel line: whether the line went to the model, whether
-    /// it answered in words, and code's result line for what ran.
+    /// Since the last panel line: whether the line went to the model (cleared
+    /// when none answered, as code then says why), whether it answered in
+    /// words, and code's result line for what ran.
     asked_model: bool,
     worded: bool,
     done_line: Option<String>,

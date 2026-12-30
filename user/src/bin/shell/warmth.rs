@@ -95,8 +95,9 @@ impl Warmth {
         // warm-up, and no try is spent while llm is down or loading.
         match self.list {
             List::Asked => self.name(),
+            _ if !self.readiness.confirmed() => {}
             List::Unserved => self.ask_list(),
-            List::None if due && self.readiness.confirmed() => self.ask_list(),
+            List::None if due => self.ask_list(),
             List::None => {}
         }
     }
