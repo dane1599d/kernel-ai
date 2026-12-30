@@ -481,6 +481,10 @@ mod tests {
         }
         assert!(!super::may_be_model("other", b"KAIREPLAY1\n"));
         assert!(!super::may_be_model("other", b""));
+        let (update, is_update) = (b"KAIBNDL1 and the rest", crate::update::may_be_update);
+        assert!(is_update("VBOX NVMe 1234", update) && !is_update("VBOX NVMe 1234", gguf));
+        let roles = ["kai-import", "kai-model", "kai-data"];
+        assert!(!roles.iter().any(|role| is_update(role, update)));
         // The import and update disks are slots no slot number shares.
         use crate::update::{A, B, DISK, IMPORT, NONE, R};
         let numbers = [R, A, B, DISK, IMPORT, NONE];

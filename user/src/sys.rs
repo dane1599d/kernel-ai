@@ -1323,7 +1323,7 @@ pub fn rule_check(pid: u64, text: &str) -> Result<(), Error> {
 }
 
 /// [`once_check`] for a call made by process `pid`, which must hold the `ONCE`
-/// (needs SUPERVISE).
+/// (needs SUPERVISE or UPDATE).
 pub fn once_check_for(pid: u64, badge: u64, digest: &[u8; 32]) -> Result<(), Error> {
     call(
         call::ONCE_CHECK_FOR,

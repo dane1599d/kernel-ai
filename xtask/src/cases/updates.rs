@@ -299,6 +299,7 @@ const B_HELD: TestCase = TestCase {
 const B_AGAIN: TestCase = TestCase {
     then: Some(&B_HELD),
     data: Some(DATA),
+    keeps_slot_b: true,
     ..boot(
         "update-disk (4: kai-b commits)",
         "test=slot slot-do=commit panic=reset",
@@ -308,43 +309,61 @@ const B_AGAIN: TestCase = TestCase {
         ],
     )
 };
-/// `update-disk` boot 3: B boots release 2 on trial. The same disk offered
-/// again checks out from the root `/system/trust` kept, and is refused: it
-/// would be written over A, which the trial falls back to.
+/// The console, then `update` and Enter, at a boot with no `test=` mode.
+const TO_CONSOLE: &[&str] = &["~1000", "ctrl-alt-f12"];
+const UPDATE: &[&str] = &["~2000", "u", "p", "d", "a", "t", "e", "ret"];
+const CONSOLE_UP: &str = "desktop: lost the screen to the console";
+/// `update-disk` boot 3: the bytes `updated` wrote start (kai-b is kept), on
+/// trial, with the log boot 2 saved. No update is taken before B commits.
 const B_FROM_DISK: TestCase = TestCase {
     then: Some(&B_AGAIN),
     data: Some(DATA),
     update: Some(UpdateDisk::ROOT1),
+    keeps_slot_b: true,
+    keys: &[TO_CONSOLE, UPDATE, &["~2000", "l", "o", "g", "ret"]],
+    keys_on: &["slots: up in kai-b", CONSOLE_UP, "still being checked"],
+    stops: true,
     ..boot(
         "update-disk (3: kai-b boots release 2)",
-        "test=update updated=update panic=reset",
+        "",
         &[
             "slots: booted kai-b (record read)",
             "slots: up in kai-b (trial, 2 tries left)",
             "updated: reconciled: OnTrial",
-            "updated: the trusted root is /system/trust's",
-            "updated: FAIL refused: B is a trial and A is committed; staging A would leave nothing to fall back to",
-            "updated: restarting into the running slot",
+            "This release is still being checked.",
+            "#2 update: ran",
         ],
     )
 };
-/// `update-disk` boot 2: `updated` in A verifies the update disk and writes B.
+/// `update-disk` boot 2: a person types `update`. A Deny writes nothing, so the
+/// second one asks again; its Allow writes B from the disk and restarts.
 const A_FROM_DISK: TestCase = TestCase {
     then: Some(&B_FROM_DISK),
     data: Some(DATA),
     update: Some(UpdateDisk::ROOT1),
+    keys: &[TO_CONSOLE, UPDATE, &["~1000", "n"], UPDATE, &["~1000", "y"]],
+    keys_on: &["up in kai-a", CONSOLE_UP, "1 Allow", "declined", "1 Allow"],
     ..boot(
-        "update-disk (2: updated writes kai-b from the disk)",
-        "test=update updated=update panic=reset",
+        "update-disk (2: the person's update writes kai-b)",
+        "",
         &[
+            "Install release 2 and restart",
             "updated: the trusted root is the slot's own",
             "updated: the update disk's repository verifies: slot.img is release 2, ",
             "updated: wrote release 2 into B and checked its sha256",
             "updated: the verified metadata is in /system/trust",
             "updated: took update snapshot ",
-            "update: restarting into kai-b",
+            "request 2: restarting",
         ],
     )
+};
+/// `update-tampered` boot 4: the firmware's variables lost, kai-b holds no release.
+const R_AFTER_REFUSAL: TestCase = TestCase {
+    name: "update-tampered (4: recovery arms kai-a)",
+    slot_b: SlotB::Same,
+    keeps_slot_b: true,
+    fresh_vars: true,
+    ..REBUILD_B_CLEARED
 };
 /// `update-tampered` boot 3: A again, and B, refused, cannot boot.
 const A_AFTER_REFUSAL: TestCase = boot(
@@ -358,7 +377,11 @@ const A_AFTER_REFUSAL: TestCase = boot(
 );
 /// `update-tampered` boot 2: the image on the disk is not the one signed.
 const A_REFUSES: TestCase = TestCase {
-    then: Some(&A_AFTER_REFUSAL),
+    then: Some(&TestCase {
+        then: Some(&R_AFTER_REFUSAL),
+        keeps_slot_b: true,
+        ..A_AFTER_REFUSAL
+    }),
     update: Some(UpdateDisk::TAMPERED),
     ..boot(
         "update-tampered (2: updated refuses the image)",

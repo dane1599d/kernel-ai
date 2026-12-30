@@ -39,6 +39,8 @@ use comp_models::{Models, Sha256, hex, size};
 use modelchan::fetch::{self, Fit};
 use modelchan::{listing, offered};
 
+pub(crate) mod osupdate;
+
 /// The one app whose switches the shell takes: the model manager's window, by
 /// its plan line's name, the one the image grants `kai:models`.
 pub const MODELS_APP: &str = modelchan::asker::WINDOW;
@@ -59,6 +61,8 @@ pub(crate) enum Waiting {
         id: String,
         subject: String,
     },
+    /// The update disk's release, by its number (`osupdate`).
+    Update(u32),
 }
 
 impl Shell {
@@ -286,6 +290,9 @@ impl Shell {
         let Some(waiting) = pending.model.clone() else {
             return Reply::err("nothing to confirm");
         };
+        if let Waiting::Update(release) = waiting {
+            return self.answer_update(pending, text, release);
+        }
         if let Err(reply) = self.allowed(&pending, text) {
             return reply;
         }
@@ -295,6 +302,7 @@ impl Shell {
         };
         let call = pending.checked.script.clone();
         let reply = match waiting {
+            Waiting::Update(_) => return Reply::err("nothing to confirm"),
             Waiting::Use { to, back } => {
                 self.model_switch(id, &pending.request, &call, to, back, how)
             }

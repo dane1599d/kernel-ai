@@ -42,7 +42,7 @@ const LINES: &[&str] = &[
 
 /// `text` lower-cased, with a leading "please" or "kai,", a trailing ", kai",
 /// "please" or full stop or "!" taken off. `None` for a question.
-fn plain(text: &str) -> Option<String> {
+pub(crate) fn plain(text: &str) -> Option<String> {
     let text = text.trim().to_ascii_lowercase();
     if text.contains('?') {
         return None;

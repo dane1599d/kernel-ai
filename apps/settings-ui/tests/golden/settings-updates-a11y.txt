@@ -3,4 +3,4 @@
 [2] tab_list "" = "Updates"
 [3] group ""
 [4] label "Updates"
-[40] switch "Restart for an update by itself, in a time window" = "off"
+[40] label "To update: attach the update disk, start the computer,\nand type update in Terminal."
