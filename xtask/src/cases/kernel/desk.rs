@@ -42,7 +42,8 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         ..case("desk-wheel", "test=desk-wheel")
     },
     // P3 task 7: the shell takes the panel's line from `desktop` and reports
-    // its result back.
+    // its result back; and it answers a line at the console at once, while the
+    // console has the screen.
     TestCase {
         expect: &[
             "desktop: the panel queued a request (2 characters)",
@@ -50,6 +51,8 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
             "ms after Enter (within 100 ms)",
             "desktop: the panel shows ",
             "desk-panel-shell: typed \"hi\" in the panel",
+            "desktop: lost the screen to the console",
+            "desk-panel-shell: with the console on the screen a line was answered in ",
         ],
         ..case("desk-panel-shell", "test=desk-panel-shell")
     },

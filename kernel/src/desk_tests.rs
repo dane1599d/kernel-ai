@@ -15,7 +15,7 @@
 use crate::display::claim;
 use crate::pointer::{self, Event, Motion, Source};
 use crate::ui_tests::DESK;
-use crate::{console, input, log, process, threads};
+use crate::{console, hpet, input, log, process, threads};
 
 /// The plan lines this case adds.
 pub const PLAN: &str = "desktop caps=display+input+serve+ask pages=8192 stack_pages=512\n\
@@ -25,6 +25,9 @@ pub const BOOT_PLAN: &str = "desktop caps=display+input+serve+ask pages=8192 sta
 const WAIT_MS: u64 = 60_000;
 /// How long the screen must go without a flush before the screendump.
 const STILL_MS: u64 = 1_000;
+/// The longest a line at the console may take while `desktop` is off the screen:
+/// one call the shell gives up on takes 5 s.
+const CONSOLE_LINE_MS: u64 = 3_000;
 /// Time for `desktop` to take each step in.
 const STEP_MS: u64 = 400;
 /// Where `desktop` starts the pointer: the middle of 1280x800.
@@ -194,7 +197,8 @@ pub fn boot_check() -> Result<(), &'static str> {
 /// `test=desk-panel-shell` (P3 task 7): a line typed in the panel reaches the
 /// shell, which takes it from `desktop` and reports what came of it; `desktop`
 /// logs both, which the host checks. The shell calls `desktop`, never the other
-/// way.
+/// way. Then the console takes the screen: `desktop` still answers the shell, so
+/// a line there is answered at once.
 pub fn panel_shell_check() -> Result<(), &'static str> {
     const CTRL_SPACE: [u8; 4] = [0x1D, 0x39, 0xB9, 0x9D];
     const HI_ENTER: [u8; 6] = [0x23, 0xA3, 0x17, 0x97, 0x1C, 0x9C];
@@ -208,6 +212,22 @@ pub fn panel_shell_check() -> Result<(), &'static str> {
     // The shell looks every 250 ms; the model answers a greeting in words.
     threads::sleep_ms(10_000);
     log!("desk-panel-shell: typed \"hi\" in the panel");
+    crate::claim_tests::type_keys(&crate::claim_tests::CTRL_ALT_F12);
+    wait("the console to take the screen", || {
+        !desktop_shows() && !console::suspended()
+    })?;
+    // Past the shell's 2 s wait, so it has begun asking `desktop` for work.
+    threads::sleep_ms(3_000);
+    let asked = hpet::nanos();
+    let reply = crate::ipc::call("shell", b"1 + 1", 60_000);
+    let ms = (hpet::nanos() - asked) / 1_000_000;
+    if !reply.is_ok_and(|reply| reply.starts_with(b"ok 2")) {
+        return Err("desk-panel-shell: the shell did not answer the console's line");
+    }
+    log!("desk-panel-shell: with the console on the screen a line was answered in {ms} ms");
+    if ms >= CONSOLE_LINE_MS {
+        return Err("desk-panel-shell: the console's line waited on desktop");
+    }
     Ok(())
 }
 

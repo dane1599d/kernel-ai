@@ -7,7 +7,8 @@ use super::*;
 /// kernel's table holds a handle until it is closed, a message may move up to
 /// [`kabi::handle::MAX_TRANSFER`] of them, and only a surface client's first
 /// one (a pool's `Shm`) is ever kept, by `pools`.
-pub(super) fn serve(state: &mut State, screen: &Screen, bytes: &[u8], info: &RecvInfo) {
+/// `screen` is `None` while the console has it.
+pub(super) fn serve(state: &mut State, screen: Option<&Screen>, bytes: &[u8], info: &RecvInfo) {
     let kept = serve_one(state, screen, bytes, info);
     let moved = (info.handle_count as usize).min(info.handles.len());
     for (n, handle) in info.handles[..moved].iter().enumerate() {
@@ -18,9 +19,16 @@ pub(super) fn serve(state: &mut State, screen: &Screen, bytes: &[u8], info: &Rec
 }
 
 /// True when the message's first handle was kept (a pool's).
-fn serve_one(state: &mut State, screen: &Screen, bytes: &[u8], info: &RecvInfo) -> bool {
+fn serve_one(state: &mut State, screen: Option<&Screen>, bytes: &[u8], info: &RecvInfo) -> bool {
     let pid = info.caller_pid;
-    if let Some(reply) = perf::request(state, screen, bytes, pid) {
+    let first = match screen {
+        Some(screen) => perf::request(state, screen, bytes, pid),
+        None => core::str::from_utf8(bytes)
+            .ok()
+            .and_then(deskcore::kept::refused_away)
+            .map(String::from),
+    };
+    if let Some(reply) = first {
         let _ = sys::reply_h(reply.as_bytes(), &[]);
         return false;
     }

@@ -257,7 +257,7 @@ fn main() -> i32 {
     let mut kept = deskcore::kept::Kept::default();
     loop {
         let Some(screen) = claim(painter.palette()) else {
-            if !wait_for_screen() {
+            if !wait_for_screen(None) {
                 return 1;
             }
             continue;
@@ -335,7 +335,16 @@ fn main() -> i32 {
                 screen.info.width, screen.info.height
             );
         }
-        let result = run(&mut state, &screen);
+        let Some(back) = run(&mut state, &screen) else {
+            return 1;
+        };
+        let _ = sys::shm_unmap(screen.address);
+        let _ = sys::handle_close(screen.shm);
+        println!("desktop: lost the screen to the console");
+        if !back && !wait_for_screen(Some(&mut state)) {
+            return 1;
+        }
+        println!("desktop: the screen is back");
         // The clients' pools go with this connection's state; they greet again.
         for pool in &state.pools {
             pools::release(pool);
@@ -355,16 +364,6 @@ fn main() -> i32 {
             net: state.net,
             models: state.models,
         };
-        let Some(back) = result else {
-            return 1;
-        };
-        let _ = sys::shm_unmap(screen.address);
-        let _ = sys::handle_close(screen.shm);
-        println!("desktop: lost the screen to the console");
-        if !back && !wait_for_screen() {
-            return 1;
-        }
-        println!("desktop: the screen is back");
         // The draft's length, never its text: the line is the person's.
         println!(
             "desktop: the Kai pane came back with a {}-character line",
@@ -416,10 +415,7 @@ fn run(state: &mut State, screen: &Screen) -> Option<bool> {
             }
             input(state, screen, event);
         }
-        let mut info = RecvInfo::default();
-        if let Ok(len) = sys::recv_h(&mut request, CLIENT_WAIT_MS, &mut info) {
-            serve(state, screen, &request[..len.min(request.len())], &info);
-        }
+        receive(state, Some(screen), &mut request);
         report(state);
         post_events(state);
         refresh_bar(state);
@@ -430,6 +426,14 @@ fn run(state: &mut State, screen: &Screen) -> Option<bool> {
         lease(state);
         theme(state, screen);
         draw(state, screen);
+    }
+}
+
+/// Serves the next client's message, if one comes within [`CLIENT_WAIT_MS`].
+fn receive(state: &mut State, screen: Option<&Screen>, request: &mut [u8]) {
+    let mut info = RecvInfo::default();
+    if let Ok(len) = sys::recv_h(request, CLIENT_WAIT_MS, &mut info) {
+        serve(state, screen, &request[..len.min(request.len())], &info);
     }
 }
 
