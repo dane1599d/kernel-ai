@@ -9,7 +9,7 @@ Kernel AI is our own operating system: an x86_64 kernel and everything above it,
 - **AI-native.** Every feature declares its actions when it is built: name, arguments, risk tier and undo. No feature ships without them.
 - **Local and private.** The model runs inside Kernel AI, on the CPU. There is no cloud AI.
 - **One security model.** Capabilities cover processes, apps, files, the network and the AI's actions alike.
-- **Autonomy by tier.** Reads, and changes the user asked for that can be undone, run at once. Changes with no undo, sends, and anything the AI added itself ask first. Some never run. Code decides, never the model ([ADR 0002](adr/0002-agent-actions.md)).
+- **Autonomy by tier.** Reads, and changes the user asked for that can be undone, run at once. Changes with no undo, sends, anything the AI added itself, and a few others such as installing an app it wrote ask first. Some never run. Code decides, never the model ([ADR 0002](adr/0002-agent-actions.md)).
 - **Hints, not decisions.** The model picks among built-in scheduler policies and bounded settings. It is never in the scheduling path, and a watchdog replaces a policy that misbehaves.
 - **Stable interfaces.** The system-call ABI, the app ABI and on-disk formats are versioned from their first release.
 - **Design before building.** Each phase starts with a written design that the founder approves.
@@ -44,14 +44,14 @@ Changing the kernel or the supervisor's core means a rebuild and a reboot. A liv
 | Part | What it is | State | What is missing |
 |---|---|---|---|
 | **M0-M9, local model** | Kernel, user mode, shell, live editing, our engine | Done | M7's exit test was never written |
-| **M10a** | The model tunes the scheduler (`tune`) | Passed once, on 2026-11-11 ([row](decisions/rows/2026-11-10-m10-mix-a-keeps.md)) | The weekly re-check has never passed on `main`; it needs a new recording |
+| **M10a** | The model tunes the scheduler (`tune`) | Passed once, on 2026-11-11 ([row](decisions/rows/2026-11-10-m10-mix-a-keeps.md)) | The weekly re-check has never passed on `main`; it needs a new recording. A normal boot does not start the test's programs, so `run --workload` has no effect |
 | **M10b** | Demand paging | Not started | P6 no longer needs it ([ADR 0006](adr/0006-existing-software.md)) |
 | **P0** | Design records | Done 2026-10-22 ([ADRs](adr/README.md)) | |
 | **P1** | Agent core: actions, tiers, consent, log, undo | Done 2026-10-27 ([plan](history/p1-agent-core.md)) | |
 | **P2** | Files and storage | Done 2026-11-04 ([plan](history/p2-files-storage.md)) | 25 MB/s against a 50 MB/s target, accepted for v0.1 |
 | **P3** | Desktop | Done 2026-11-03 ([plan](plans/p3-desktop.md)); the taskbar, Start and Kai's pane came later | Clipboard; a choice of keyboard layout |
 | **P4** | Built-in apps and the first release | Partly ([plan](plans/p4-apps.md)) | Signing keys, so v0.1.0 is not out |
-| **P5** | Secure networking | Partly; its plan closed 2026-11-18 ([plan](plans/p5-networking.md)) | Nothing in the OS starts an online install or an update, and the public update site is not live. A model download needs that site too |
+| **P5** | Secure networking | Partly; its plan closed 2026-11-18 ([plan](plans/p5-networking.md)) | Nothing in the OS starts an online install or an update, and the public update site is not live. A model download needs that site too. No built-in app reaches a site; the per-site question for apps is tested only with a test app |
 | **Packages** | `install`, signed packages | Partly ([ADR 0011](adr/0011-packages.md)) | Typed `install` is a stub that changes nothing. Only the built-in apps, and apps Kai builds, are real packages |
 | **Kai builds apps** | Kai writes a C app on request | Partly ([plan](history/kai-builds-apps.md)) | The app installs, but the shipped system has no service entry to open it |
 | **`c>` compiler** | C at the prompt | Done on the console ([ADR 0012](adr/0012-terminal-compiler.md)) | It does not run in the Terminal window |
@@ -69,7 +69,7 @@ Changing the kernel or the supervisor's core means a rebuild and a reboot. A liv
 
 ## 5. Testing
 
-- Every milestone but M7, and every phase built so far, has exit tests that run in QEMU in CI, under KVM and TCG.
+- The exit tests of M0-M9 and of P1-P5 run in QEMU in CI, under KVM and TCG, with two exceptions: M7's was never written, and M8's gate (the fluency run) needs the real model and is started by hand. M10a's exit test, `tune ab`, runs in its own weekly workflow, under TCG with `icount` only, and fails today.
 - Pure logic lives in crates with host tests. Scheduler policies run in a simulator first.
 - A crashing service, a runaway process, a bad policy, a broken live edit and a power cut each have a test that the system survives.
 - The real model is measured by hand-started jobs: 50 script requests (fluency), the action benchmark (actbench) and 20 app requests. CI's boot cases use a mock or a generated model.

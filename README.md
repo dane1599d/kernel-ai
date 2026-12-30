@@ -14,7 +14,7 @@ This is `main` on 29 December 2026.
 | **Files** | Our own filesystem, with a trash, snapshots, `undo` and search by keyword. Files survive a reboot, and a power cut in tests. | No search by meaning. |
 | **Packages** | In an image you build, the built-in apps are signed packages. | `install` is a stub: it answers "Done" and installs nothing. Nothing in the OS starts an online install. |
 | **Updates** | Two system slots, with rollback if a new one fails. Tested with a test disk and a mock server. | Nothing in the OS starts an update, and there is no public update server. |
-| **Network** | DNS and HTTPS on a virtio network card. An app has to ask before it reaches a site. | Downloading a model inside the OS: it needs files from a repository that is still private. |
+| **Network** | DNS and HTTPS on a virtio network card. Kai can fetch a page from a site you name. | No built-in app reaches a site; the question an app must ask first has only been tried with a test app. Downloading a model inside the OS needs files from a repository that is still private. |
 | **Hardware** | QEMU and VirtualBox. | Real PCs are not supported. There is no installer and no driver for a real network card, and no app can play sound. |
 | **Release** | [v0.1.0-rc.1](https://github.com/dane1599d/kernel-ai/releases) (November 2026) boots to an older desktop. | It cannot import a model or update itself. The next release waits on signing keys that have not been made. |
 
@@ -22,8 +22,8 @@ This is `main` on 29 December 2026.
 
 Kai answers a request in words, or with an OS action, an app's own action or a short script. Code, not the model, then decides what happens:
 
-- **Runs at once:** anything that only reads, and a change you plainly asked for that can be undone. If your request names no action, one undoable change may run, and the reply starts "Taken as".
-- **Asks first:** a change with no undo, anything that sends your data out or reaches a site you did not name, and any change Kai added by itself.
+- **Runs at once:** anything that only reads, and most changes you plainly asked for that can be undone. If your request names no action, one undoable change may run, and the reply starts "Taken as".
+- **Asks first:** a change with no undo, anything that sends your data out or reaches a site you did not name, and any change Kai added by itself. A few changes always ask even though they can be undone, such as installing an app Kai wrote, setting a goal or closing a window.
 - **Refused:** a few actions that are off limits.
 
 Every action is logged, and `undo` reverses the last one that can be undone.
@@ -78,21 +78,21 @@ Use your own copy of `OVMF_VARS.fd`; the firmware writes to it. The first start 
 
 ### Things to type
 
-Press Super for Start or Ctrl+Space for Kai's pane, or open Terminal for the `kai>` prompt. Ctrl+Alt+F12 switches to a full-screen console and back.
+Press Super for Start or Ctrl+Space for Kai's pane, or open Terminal for the `kai>` prompt. Ctrl+Alt+F12 switches to a full-screen console, with the same prompt, and back. Lines that start with `:` are kernel commands (`:help` lists them) and work only on the console. So does what asks a question the desktop cannot show: `tune`, and a script Kai wrote that needs your yes.
 
 | Type at `kai>` | What happens |
 |---|---|
-| `help`, `:help` | Lists the commands. |
+| `help` | Lists the shell's commands. |
 | `show me the cpus please` | Kai turns it into an action that only reads, and runs it. |
 | `ask What does an operating system kernel do?` | The model answers in words. |
-| `:model` | Shows the model and times a test prompt. |
 | `ps`, `mem`, `threads`, `policy` | Shows services, memory, scheduler counts or the scheduling policy. |
 | `let x = 6; fn sq(n) { n * n }; sq(x)` | Runs as [Rhai](https://rhai.rs), the shell's script language. |
 | `undo` | Reverses the last action that can be undone. |
-| `:c` | On the full-screen console only: a `c>` prompt that compiles and runs C as you press Enter. `:rhai` goes back. |
+| `:model` | Console only. Shows the model and times a test prompt. |
+| `:c` | Console only. A `c>` prompt that compiles and runs C as you press Enter. `:rhai` goes back. |
 
-- **Tune the scheduler:** add `--workload C` to `cargo xtask run`, then type `tune editor`. The model proposes a policy, you type yes, and the kernel measures a trial and reverts it if a guard fails. On 11 November 2026 the editor's p99 latency fell to 0.50-0.67x of the default's in this test, over five seeds. The weekly re-check on `main` has never passed: its recorded answer is out of date.
-- **Edit a running component:** start with `cargo xtask run --edit`. A component you edit in the OS is built on the host, then replaces the running one without a reboot and keeps its state. It rolls back if the new version breaks.
+- **Tune the scheduler:** on the console, type `tune` and a name from `ps`, such as `tune shell`. The shell watches for 3 seconds, and the model keeps the policy or proposes another. If you type yes, the kernel measures a trial and reverts it if a guard fails. In a test on 11 November 2026, with an editor running beside a heavy build, the editor's p99 latency fell to 0.50-0.67x of the default's over five seeds. The weekly re-check on `main` has never passed: its recorded answer is out of date. You cannot repeat the test by hand: `cargo xtask run` takes `--workload C`, but a normal boot does not start the test's programs.
+- **Edit a running component:** start with `cargo xtask run --edit`. On the console, `:edit notes` opens the source of a small service, `help` then lists the editor's commands, `build` builds your change on the host, and `:apply` asks and swaps it in without a reboot. The service keeps its state, and rolls back if the new version breaks.
 
 ## How it is built
 
