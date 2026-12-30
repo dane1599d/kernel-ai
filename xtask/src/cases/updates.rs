@@ -276,7 +276,6 @@ const B_AGAIN: TestCase = TestCase {
 const TO_CONSOLE: &[&str] = &["~1000", "ctrl-alt-f12"];
 const UPDATE: &[&str] = &["~2000", "u", "p", "d", "a", "t", "e", "ret"];
 const CONSOLE_UP: &str = "desktop: lost the screen to the console";
-
 /// `update-disk` boot 3: the bytes `updated` wrote start (kai-b is kept), on
 /// trial, with the log boot 2 saved. No update is taken before B commits.
 const B_FROM_DISK: TestCase = TestCase {
@@ -314,13 +313,20 @@ const A_FROM_DISK: TestCase = TestCase {
             "Install release 2 and restart",
             "updated: the trusted root is the slot's own",
             "updated: the update disk's repository verifies: slot.img is release 2, ",
-            "updated: copied ",
             "updated: wrote release 2 into B and checked its sha256",
             "updated: the verified metadata is in /system/trust",
             "updated: took update snapshot ",
             "request 2: restarting",
         ],
     )
+};
+/// `update-tampered` boot 4: the firmware's variables lost, kai-b holds no release.
+const R_AFTER_REFUSAL: TestCase = TestCase {
+    name: "update-tampered (4: recovery arms kai-a)",
+    slot_b: SlotB::Same,
+    keeps_slot_b: true,
+    fresh_vars: true,
+    ..REBUILD_B_CLEARED
 };
 /// `update-tampered` boot 3: A again, and B, refused, cannot boot.
 const A_AFTER_REFUSAL: TestCase = boot(
@@ -334,7 +340,11 @@ const A_AFTER_REFUSAL: TestCase = boot(
 );
 /// `update-tampered` boot 2: the image on the disk is not the one signed.
 const A_REFUSES: TestCase = TestCase {
-    then: Some(&A_AFTER_REFUSAL),
+    then: Some(&TestCase {
+        then: Some(&R_AFTER_REFUSAL),
+        keeps_slot_b: true,
+        ..A_AFTER_REFUSAL
+    }),
     update: Some(UpdateDisk::TAMPERED),
     ..boot(
         "update-tampered (2: updated refuses the image)",

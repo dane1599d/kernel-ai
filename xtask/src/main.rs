@@ -524,7 +524,7 @@ fn execute(options: &Options) -> Result<(), String> {
             let firmware = wsl::firmware(wsl.as_ref(), &qemu, &target_dir)?;
             // A chained slot boot starts on the variables the last boot left.
             let saved_vars = target_dir.join(SLOT_VARS);
-            if case.slots && !fresh {
+            if case.slots && !fresh && !case.fresh_vars {
                 esp::copy(&saved_vars, &firmware.vars)?;
             }
             let monitor = qemu::free_port()?;

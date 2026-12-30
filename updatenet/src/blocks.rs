@@ -90,3 +90,17 @@ pub fn write_blocks<E: From<&'static str>>(
     }
     Ok(())
 }
+
+/// Puts an image into a slot with its first piece, where a volume starts, last:
+/// `start` makes that piece durable, blank past what it is given, and `rest` checks
+/// the whole. A copy cut off or refused has no start, so nothing can start it.
+pub fn start_last<E>(
+    first: &[u8],
+    mut start: impl FnMut(&[u8]) -> Result<(), E>,
+    rest: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    start(&[])?;
+    rest()?;
+    // A write that failed may have landed.
+    start(first).or_else(|why| start(&[]).and(Err(why)))
+}
