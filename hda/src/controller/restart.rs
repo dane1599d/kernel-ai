@@ -63,6 +63,10 @@ impl<H: Host, R: Regs> Controller<H, R> {
         // A held answer taken for the vendor's leaves the vendor's own to come
         // before this read's: taken here, it is not the node count.
         let nodes = self.command(0, Verb::get_parameter(param::NODE_COUNT))?;
+        // Defensive: no modelled sequence needs this wait, and no test pins
+        // it. It guards a controller that writes a late answer after this
+        // read's own, which would otherwise be taken by the next command.
+        // It costs 10 ms per successful restart.
         self.pass_over_a_wait()?;
         if nodes != self.nodes {
             return Err(Error::Codec(NOT_THE_NODES));
