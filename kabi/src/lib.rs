@@ -37,6 +37,7 @@ pub mod plan;
 pub mod policy;
 pub mod probe;
 mod process;
+pub mod recovery;
 pub mod ring;
 pub mod sched;
 pub mod thread;

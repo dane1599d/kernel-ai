@@ -1,11 +1,12 @@
 //! U, updates and the trust root: `kaituf`, `bootslot`, `updated` (ADR 0008).
 //!
 //! The boot lever on the R/A/B slot disk. One case boots
-//! twelve times on one variable store, each boot a `then` of the one before, and
-//! every boot must land where `bootslot` says: a fresh install in R, A's first
-//! start, which commits it, more starts of A than a trial has tries, B staged,
-//! B failing all three of its tries through R, and A again, saying what
-//! happened to B.
+//! fourteen times on one variable store, each boot a `then` of the one before,
+//! and every boot must land where `bootslot` says: a fresh install in R, A's
+//! first start, which commits it, more starts of A than a trial has tries, B
+//! staged, B failing all three of its tries through R, A again, saying what
+//! happened to B, R staying up once A has failed too, and A again after the
+//! restart a person types there.
 
 use super::{SlotB, TestCase, UpdateDisk, case};
 use crate::blklog::Data;
@@ -37,18 +38,54 @@ pub(super) const fn boot(
     }
 }
 
-const A_AGAIN: TestCase = boot(
-    "slot-ab (12: back on kai-a)",
+const A_RESTARTED: TestCase = boot(
+    "slot-ab (14: kai-a after the restart)",
     "test=slot panic=reset",
     &[
-        // A slot boot holds updated's record calls until its lever has run.
-        "slots: the record waits for this boot's lever",
         "slots: booted kai-a (record read)",
         "slots: up in kai-a (committed, 0 tries left)",
-        "slots: the last boot of kai-b faulted (kind 1)",
         "slots: next boot kai-a",
     ],
 );
+/// The shipped system in R, with no `test=`: its desktop opens on the Kai pane
+/// and the message, and `restart` typed there, allowed on the card (`y` twice),
+/// starts the kept kai-a again.
+const R_STAYS: TestCase = TestCase {
+    then: Some(&A_RESTARTED),
+    keys: &[
+        &["~2000", "r", "e", "s", "t", "a", "r", "t", "ret"],
+        &["~1000", "y", "y"],
+    ],
+    keys_on: &[
+        "desktop: the Kai pane says this is recovery",
+        " shows on the card",
+    ],
+    ..boot(
+        "slot-ab (13: R stays up and a person restarts it)",
+        "",
+        &[
+            "slots: booted recovery (record read)",
+            "slots: nothing bootable; R stays up",
+            "Kernel AI could not start your system, so this is recovery. Type restart to try again.",
+            "slots: a restart asked for in recovery arms kai-a again (committed)",
+        ],
+    )
+};
+const A_AGAIN: TestCase = TestCase {
+    then: Some(&R_STAYS),
+    ..boot(
+        "slot-ab (12: back on kai-a, which has one failure to spare)",
+        "test=slot slot-do=last-chance panic=reset",
+        &[
+            // A slot boot holds updated's record calls until its lever has run.
+            "slots: the record waits for this boot's lever",
+            "slots: booted kai-a (record read)",
+            "slots: up in kai-a (committed, 0 tries left)",
+            "slots: the last boot of kai-b faulted (kind 1)",
+            "slots: next boot recovery",
+        ],
+    )
+};
 const R_GIVES_UP_ON_B: TestCase = TestCase {
     then: Some(&A_AGAIN),
     ..boot(

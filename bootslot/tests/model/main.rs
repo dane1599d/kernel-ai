@@ -16,7 +16,8 @@
 //!   any read `updated` made and each of its sets (`plans.rs`);
 //! - the fault path: [`bootslot::fault_writes`] on the record it was last
 //!   told;
-//! - R: [`bootslot::arm_writes`], or the record alone when it stays.
+//! - R: [`bootslot::arm_writes`], or the record alone when it stays, and then
+//!   perhaps the person's restart, through [`bootslot::arm_writes`] too.
 //!
 //! The firmware only takes the one-shot (Limine erases it); the kernel never
 //! runs [`bootslot::boot`]. After each write the walk checks:
@@ -61,6 +62,13 @@
 //!     staying up, not in two slots taking turns ([`walk::left`]);
 //! 12. it moves to a trial of another release only while nothing has
 //!     committed.
+//!
+//! And when the person restarts the machine in an R that stayed up, the one
+//! event no reset, fault or power cut makes ([`bootslot::start_again`]):
+//!
+//! 13. once R has given up, the best slot that may boot is armed, kept before
+//!     trial and then the newest, with the failures cleared and nothing else
+//!     changed; before that, or with no such slot, nothing is.
 //!
 //! The kernel's glue around these steps ([`bootslot::glue`]: what
 //! BOOTREC_SET hands `may_set`, what *up* keeps when its record is lost, and
@@ -141,8 +149,8 @@ fn r_rebuilds_from_any_disk_and_every_sequence_keeps_the_rule() {
 
 /// The walk's size, from its own run.
 const STARTS: usize = 4_883;
-const STATES: usize = 593_698;
-const TRANSITIONS: u64 = 3_966_720;
+const STATES: usize = 529_232;
+const TRANSITIONS: u64 = 3_417_284;
 
 /// [`budget`]'s bound is reached: a trial of 3 tries that comes up and is
 /// reset, then dies before *up*, three times over, boots 5 times before R

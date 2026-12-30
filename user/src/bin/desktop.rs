@@ -255,6 +255,8 @@ fn main() -> i32 {
     let mut look_text = Appearance::default().encode();
     // The Kai pane and the apps' queues outlive a lost screen (H3-25).
     let mut kept = deskcore::kept::Kept::default();
+    // Said once, in the Kai pane, when the recovery slot stays up.
+    let mut recovery = user::arg(&user::args(), "recovery").map(kabi::recovery::notice);
     loop {
         let Some(screen) = claim(painter.palette()) else {
             if !wait_for_screen(None) {
@@ -334,6 +336,9 @@ fn main() -> i32 {
                 "desktop: scale {scale}/120 on {}x{} px",
                 screen.info.width, screen.info.height
             );
+        }
+        if let Some(notice) = recovery.take() {
+            requests::recovery_notice(&mut state, &notice);
         }
         let Some(back) = run(&mut state, &screen) else {
             return 1;

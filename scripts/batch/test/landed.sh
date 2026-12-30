@@ -28,6 +28,7 @@ esac
 if [ "$f" = log ]; then
   case "${STUB_GH:-new} ${3:-}" in "new --allow-escape-sequences"|"old ") ;; *) exit 1;; esac
 fi
+[ -f "$STUB_T/$f" ] || { echo "stub gh: no $f, asked with ${3:-no flag}" >&2; exit 1; }
 cat "$STUB_T/$f"
 STUB
 chmod +x "$T/bin/gh"
@@ -112,9 +113,12 @@ spoilt "a docs-only lint job"            jobs '.jobs |= map(if .id == 70 then .s
 spoilt "a merge into a stale main"       commit '.tree.sha = "0"'
 record "$CODE"; echo "no checkout here" > "$T/api/log"
 want no "a log that names no commit" "$CODE"
-for f in runs jobs log commit; do
+for f in runs jobs commit log; do
   record "$CODE"; rm "$T/api/$f"
   want no "GitHub gives no $f" "$CODE"
 done
+# The log was the last: both ways of asking failed, and the first one's error shows too.
+if grep -q "no log, asked with --allow-escape-sequences" "$T/out"; then echo "ok   the first log read's error is shown"; else
+  echo "FAIL the first log read's error is lost"; fails=$((fails+1)); fi
 
 [ "$fails" = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
