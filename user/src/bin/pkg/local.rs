@@ -3,19 +3,25 @@
 //!
 //! - `local-next <component>`: the version the next build takes, `ok <version>`;
 //!   read-only, from any caller.
-//! - `opens <name>`, from the shell only: whether an app called that starts
-//!   here once installed, `ok yes` or `ok no`. Asked before an app is built.
+//! - `opens [<name>]`, from the shell only: whether an app called that, or
+//!   any at all, starts here once installed: `ok yes`, `ok no`, or `ok no
+//!   <why>` for a name it may not have or one app too many. Asked before an
+//!   app is built.
 //! - `local <component> sha256 <hex>`, from the shell only, with the
 //!   artifact's File handle moved by CALL_H, and nothing else: refused unless
 //!   the bytes read are the ones `cc` built, by that hash (C on #626), then
 //!   published into `local`, signed by the
 //!   device key, checked, installed as a new generation and started; `ok <name>
 //!   <version> generation <n> from <parent>`, which the shell's undo switches
-//!   back to, and ` started` after it only if the app runs now. `pkg` reads
-//!   that one file through its handle and no other.
+//!   back to, and ` started` after it only if the app runs now. One that could
+//!   not start is not installed. `pkg` reads that one file through its handle
+//!   and no other.
+//! - `app-remove <name>`, from the shell only: an app built here, removed as a
+//!   new generation, and ended; `ok generation <n> from <parent>`.
 //! - `switch-back <to> <from>`, from the shell only: its undo of such an
-//!   install, back to `<from>`'s parent `<to>`, only while `<from>` is still
-//!   current, and each app it takes out ends (`withdraw`); `ok generation <n>`.
+//!   install or remove, back to `<from>`'s parent `<to>`, only while `<from>`
+//!   is still current; each app it takes out ends (`withdraw`), and each it
+//!   puts back starts; `ok generation <n>`.
 //!
 //! - `agent-manifest`, `agent-install`, `agent-remove` and `agent-run`, from
 //!   the shell only: packaged agents from the image's signed repository
@@ -41,7 +47,7 @@ use kabi::handle::{Handle, Kind};
 use kaipkg::fsvol::FsVolume;
 use kaipkg::local;
 use kaipkg::sign::Key;
-use kaipkg::store::{self, Ctx, Store};
+use kaipkg::store::{self, Ctx, Store, Volume};
 use sha2::{Digest, Sha256};
 use user::{println, sys};
 
@@ -63,7 +69,7 @@ pub(crate) fn answer(
     let answer = match verb {
         "local-next" => next(vol, rest),
         "opens" | "local" | "switch-back" | "install-agent" | "agent-manifest"
-        | "agent-install" | "agent-remove" | "agent-run" | "agent-list"
+        | "agent-install" | "agent-remove" | "agent-run" | "agent-list" | "app-remove"
             if !from_shell(caller) =>
         {
             Err(format!("only the shell may ask for {verb}"))
@@ -71,7 +77,8 @@ pub(crate) fn answer(
         "install-agent" => agent::install(vol, rest, handles),
         "agent-manifest" => agent::manifest(vol, rest),
         "agent-install" => agent::install_signed(vol, rest),
-        "agent-remove" => agent::remove(vol, rest),
+        "agent-remove" => agent::remove(vol, rest, false),
+        "app-remove" => agent::remove(vol, rest, true),
         "agent-run" => agent::run_installed(vol, rest),
         "agent-list" => agent::list(vol),
         "opens" => opens(rest),
@@ -94,26 +101,83 @@ fn from_shell(pid: u64) -> bool {
         .any(|p| p.pid == pid && pid != 0 && p.name() == SHELL)
 }
 
-/// `opens <name>`: an app of a name no package may have never starts.
+/// `opens [<name>]`: an app of a name no package may have never starts.
 fn opens(name: &str) -> Result<String, String> {
-    let yes = kabi::pkgname::is_valid(name) && not_started_here(name)?.is_none();
-    Ok(format!("ok {}", if yes { "yes" } else { "no" }))
+    if !name.is_empty() && !kabi::pkgname::is_valid(name) {
+        return Ok("ok no".into());
+    }
+    Ok(match not_started_here(name, true)? {
+        None => "ok yes".into(),
+        // Said to the person: the rest is only that no plan line runs it.
+        Some(why) if why == NO_SERVICE => "ok no".into(),
+        Some(why) => format!("ok no {why}"),
+    })
+}
+
+/// Why no app starts that the plan has no line for.
+const NO_SERVICE: &str = "this system plans no service for it";
+
+/// The SHA-256 of each package built on this device: only these may run on the
+/// plan's `start=local` line. None if `local` does not verify.
+pub(crate) fn built_here(vol: &mut dyn Volume) -> Vec<kaipkg::Sha> {
+    let shas = match local::saved_key(vol) {
+        Ok(Some(key)) => local::shas(vol, &key, kaipkg::PROVIDED),
+        Ok(None) => return Vec::new(),
+        Err(why) => Err(why),
+    };
+    shas.unwrap_or_else(|why| {
+        println!("pkg: no app built here starts: {why}");
+        Vec::new()
+    })
 }
 
 /// Why no package may start `service` on this system, as the supervisor's plan
-/// has it; `None` when one may.
-pub(crate) fn not_started_here(service: &str) -> Result<Option<&'static str>, String> {
-    let ask = supervise::encode_may_run(service);
+/// has it; `None` when one may. `built_here`: the package is `local`'s.
+pub(crate) fn not_started_here(
+    service: &str,
+    built_here: bool,
+) -> Result<Option<&'static str>, String> {
+    let ask = match built_here {
+        true => format!("{} {service}", supervise::MAY_RUN_LOCAL),
+        false => supervise::encode_may_run(service),
+    };
+    let ask = ask.trim_end();
     let mut reply = [0u8; 256];
     let len = sys::call_route(supervisor(), ask.as_bytes(), &mut reply, CALL_MS)
         .map_err(|e| format!("the supervisor did not answer {service}'s may-run: {e:?}"))?;
     match core::str::from_utf8(&reply[..len.min(reply.len())]).unwrap_or("") {
         "ok" => Ok(None),
         supervise::NOT_FROM_PKG => Ok(Some("its plan line runs the image's version")),
-        supervise::NOT_PLANNED => Ok(Some("this system plans no service for it")),
+        supervise::NOT_PLANNED => Ok(Some(NO_SERVICE)),
+        supervise::RESERVED => Ok(supervise::RESERVED.strip_prefix("err ")),
+        supervise::FULL => Ok(supervise::FULL.strip_prefix("err ")),
         other => Err(format!(
             "the supervisor refused {service}'s may-run: {other}"
         )),
+    }
+}
+
+/// How often a run is asked again while the version before it still ends.
+const RUN_TRIES: u32 = 20;
+
+/// The supervisor's answer to `run`, of a package built on this device or not.
+pub(crate) fn run(run: supervise::Run, built_here: bool) -> Result<String, String> {
+    let ask = match built_here {
+        true => run.encode_local(),
+        false => run.encode(),
+    };
+    let mut reply = [0u8; 256];
+    let mut tries = 0;
+    loop {
+        let len = sys::call_route(supervisor(), ask.as_bytes(), &mut reply, CALL_MS)
+            .map_err(|e| format!("the supervisor did not answer {}'s run: {e:?}", run.name))?;
+        let said = core::str::from_utf8(&reply[..len.min(reply.len())]).unwrap_or("");
+        // The version it replaces was withdrawn, and takes a moment to end.
+        if said != supervise::RUNS_ANOTHER || tries == RUN_TRIES {
+            return Ok(said.into());
+        }
+        tries += 1;
+        sys::sleep_ms(supervise::WITHDRAW_RETRY_MS);
     }
 }
 
@@ -159,6 +223,10 @@ fn install(vol: &mut FsVolume<Calls>, rest: &str, handles: &[Handle]) -> Result<
             manifest.component
         ));
     }
+    // Before anything is signed: what could not open is not installed.
+    if let Some(why) = not_started_here(component, true)? {
+        return Err(why.into());
+    }
     let key = local::device_key(vol, entropy)?;
     let taken = taken(vol, &key)?;
     let taken: Vec<&str> = taken.iter().map(String::as_str).collect();
@@ -187,6 +255,10 @@ fn install(vol: &mut FsVolume<Calls>, rest: &str, handles: &[Handle]) -> Result<
     // parent for the shell's undo, even if starting the app fails or the
     // parent cannot be read (then the shell has no undo to offer).
     let parent = store::generation(vol, n).ok().map(|g| g.parent);
+    // The version it replaces ends first.
+    if let Some(parent) = parent {
+        end_apps(vol, parent, n);
+    }
     let lines = start_apps(vol, n).unwrap_or_else(|why| {
         println!("pkg: generation {n} is current, but not started: {why}");
         Vec::new()
@@ -221,11 +293,9 @@ fn taken(vol: &mut FsVolume<Calls>, key: &Key) -> Result<Vec<String>, String> {
         true => taken.extend(kaipkg::mirror::cached_names(vol)?),
     }
     let built = local::shas(vol, key, kaipkg::PROVIDED)?;
-    let held = local::names(vol, key, kaipkg::PROVIDED)?;
     let current = store::current(vol)?;
     let installed = store::generation(vol, current)?.packages;
-    // A name local holds is local's, also after an upgrade was undone.
-    taken.extend(local::foreign(&installed, &built, &held));
+    taken.extend(local::foreign(&installed, &built));
     Ok(taken)
 }
 
@@ -274,8 +344,21 @@ fn switch_back(vol: &mut FsVolume<Calls>, rest: &str) -> Result<String, String> 
         .rollback(&mut cx, to)
         .map_err(|e| format!("{e:?}"))?;
     println!("pkg: switched back from generation {from} to {to}'s packages as generation {n}");
-    // The switch is made; an app it took out ends, and one that does not is
-    // shown, never hidden.
+    end_apps(vol, from, n);
+    match start_apps(vol, n) {
+        Ok(lines) => {
+            for line in lines {
+                println!("pkg: runs from generation {n}: {line}");
+            }
+        }
+        Err(why) => println!("pkg: generation {n} is current, but not started: {why}"),
+    }
+    Ok(format!("ok generation {n}"))
+}
+
+/// Ends each app generation `from` had and `n`, current now, has not; one that
+/// does not end is shown, never hidden.
+fn end_apps(vol: &mut FsVolume<Calls>, from: u64, n: u64) {
     match withdraw_apps(vol, from, n) {
         Ok(ended) => {
             for line in ended {
@@ -284,7 +367,6 @@ fn switch_back(vol: &mut FsVolume<Calls>, rest: &str) -> Result<String, String> 
         }
         Err(why) => println!("pkg: generation {n} is current, but its undone apps run on: {why}"),
     }
-    Ok(format!("ok generation {n}"))
 }
 
 /// The device key's seed: ENTROPY's, and none without a hardware source, so no
