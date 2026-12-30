@@ -105,13 +105,21 @@ const KEYS: [&[&str]; STEPS.len()] = {
 
 /// What a person waits for. Runners differ two times in speed, so each limit is
 /// more than twice CI's usual time; one stall of 30 s, as first boots once had,
-/// goes over any of them.
+/// goes over any of them. The console shows an answer all at once, so its wait
+/// covers writing it too.
 const LIMITS: &[Limit] = &[
     Limit {
         what: "first start to Ready",
         from: None,
         to: "Ready on ",
         most: Duration::from_secs(20),
+        bytes: 0,
+    },
+    Limit {
+        what: "import, from Enter to its question",
+        from: Some("kai> models import"),
+        to: ASKED,
+        most: Duration::from_secs(5),
         bytes: 0,
     },
     Limit {
@@ -122,7 +130,7 @@ const LIMITS: &[Limit] = &[
         bytes: MODEL_BYTES,
     },
     Limit {
-        what: "Enter to the answer's first word",
+        what: "Enter to the answer",
         from: Some("kai> ask "),
         to: REPLY,
         most: Duration::from_secs(10),
