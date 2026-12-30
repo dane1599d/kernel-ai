@@ -257,14 +257,6 @@ impl<'l> Reader<'l> {
         }
     }
 
-    fn check_depth(&self, held: usize) -> Result<(), Error> {
-        let max = self.limits.max_depth;
-        match held >= max {
-            true => Err(Error::TooDeep { max }),
-            false => Ok(()),
-        }
-    }
-
     fn hidden(&self) -> bool {
         self.stack.last().is_some_and(|o| o.hidden)
     }
@@ -374,10 +366,12 @@ impl<'l> Reader<'l> {
         let own = self.own(&tag);
         if has(FORMATTING, name) {
             self.noahs_ark(&tag);
+            let id = self.push(&tag, &own, ns, false, false, true)?;
             // Those a misnested end tag closed stay listed with their
             // attributes: past the stack's cap they would hold megabytes.
-            self.check_depth(self.active.len())?;
-            let id = self.push(&tag, &own, ns, false, false, true)?;
+            if self.active.len() >= self.limits.max_depth {
+                return Err(Error::TooComplex);
+            }
             self.active.push(Entry::Formatting {
                 tag: Rc::new(tag),
                 own,
@@ -436,7 +430,11 @@ impl<'l> Reader<'l> {
         math_text: bool,
         formatting: bool,
     ) -> Result<u64, Error> {
-        self.check_depth(self.stack.len())?;
+        if self.stack.len() >= self.limits.max_depth {
+            return Err(Error::TooDeep {
+                max: self.limits.max_depth,
+            });
+        }
         self.charge(1);
         let name = &*tag.name;
         let html = ns == Ns::Html;

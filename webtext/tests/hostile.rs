@@ -186,6 +186,15 @@ fn nesting_past_the_cap_is_a_named_error() {
     // Inline elements and reopened formatting count too.
     let html = "<b>".repeat(100_000);
     assert_eq!(read(&html, &LIMITS), Err(Error::TooDeep { max: 256 }));
+    // Formatting closed by misnesting is kept to reopen: too much of it is too
+    // much work, on a page that nests few elements.
+    let html: String = (0..300)
+        .map(|i| match i % 20 {
+            0 => "</p><table><td><p>".into(),
+            _ => format!("<b {i}>"),
+        })
+        .collect();
+    assert_eq!(read(&html, &LIMITS), Err(Error::TooComplex));
     // Closed as it goes, depth stays low however long the page.
     let html = "<div><p>x</p></div>".repeat(10_000);
     assert_eq!(read(&html, &LIMITS).unwrap().blocks.len(), 10_000);

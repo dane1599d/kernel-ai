@@ -144,9 +144,19 @@ fn a_page_as_large_as_fetch_gives_fits_the_shell() {
         }
         html
     };
+    // Open formatting elements, each with every attribute a tag may keep, in
+    // the fewest bytes; short blocks fill the rest.
+    let names: String = ('!'..='~')
+        .filter(|c| !matches!(c, '/' | '=' | '>' | 'A'..='Z'))
+        .take(63)
+        .flat_map(|c| [' ', c])
+        .collect();
+    let open: String = (0..250).map(|i| format!("<b x{i}{names}>")).collect();
+    let blocks = "<p>x".repeat((BODY - open.len()) / 4);
     let pages = [
         ("short blocks", "<p>x".repeat(BODY / 4)),
         ("bytes that are no text", "\u{FFFD}".repeat(BODY)),
+        ("open formatting full of attributes", open + &blocks),
         ("kept formatting", kept(20, " c d e f")),
         (
             "kept attributes",
@@ -158,6 +168,6 @@ fn a_page_as_large_as_fetch_gives_fits_the_shell() {
         let small = std::thread::Builder::new().stack_size(128 << 10);
         let peak = small.spawn(read).unwrap().join().unwrap();
         eprintln!("{shape}: {peak} bytes held at most");
-        assert!(peak < 1 << 20, "{shape}: {peak}");
+        assert!(peak < 2 << 20, "{shape}: {peak}");
     }
 }

@@ -207,8 +207,8 @@ pub struct Limits {
     pub max_output: usize,
     /// The most links returned; more are counted in [`Dropped::links_over`].
     pub max_links: usize,
-    /// The most elements open at once, and the most formatting elements kept
-    /// to reopen; deeper is [`Error::TooDeep`].
+    /// The most elements open at once; deeper is [`Error::TooDeep`]. Also the
+    /// most formatting elements kept to reopen; more is [`Error::TooComplex`].
     pub max_depth: usize,
 }
 
@@ -226,11 +226,11 @@ pub const LIMITS: Limits = Limits {
 pub enum Error {
     /// The HTML is longer than [`Limits::max_input`].
     TooLarge { bytes: usize, max: usize },
-    /// More than [`Limits::max_depth`] elements were open, or kept to reopen,
-    /// at once.
+    /// More than [`Limits::max_depth`] elements were open at once.
     TooDeep { max: usize },
     /// The page took more tree work than its size allows: 64 steps a byte,
-    /// and a million more (misnesting that reopens elements over and over).
+    /// and a million more (misnesting that reopens elements over and over). Or
+    /// it left more than [`Limits::max_depth`] formatting elements to reopen.
     TooComplex,
 }
 
