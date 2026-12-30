@@ -8,7 +8,6 @@
 //! page, which only the window holds: no request, no card.
 
 use crate::rows::Room;
-use crate::tree::{entry, label, row, wide};
 use crate::*;
 use comp_settings::MAX_MEMORY_WORDS;
 use uikit::widget::TextField;

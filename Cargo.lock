@@ -614,6 +614,7 @@ name = "comp-settings-ui"
 version = "0.1.0-dev"
 dependencies = [
  "comp-settings",
+ "comp-ui-bind",
  "deskcore",
  "gfx2d",
  "look",

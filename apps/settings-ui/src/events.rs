@@ -1,8 +1,7 @@
 //! The window's events: each resolved against what the tree last built showed
-//! (`View`'s rows), and the draw that follows.
+//! (`View`'s rows).
 
 use crate::rows::Slots;
-use crate::tree::{Change, Entry, diff};
 use crate::*;
 use comp_settings::files::Appearance;
 use comp_settings::{Intent, Page, Settings};
@@ -15,22 +14,9 @@ fn nth(id: NodeId, base: NodeId) -> Option<usize> {
         .filter(|&i| i < MAX_ROWS)
 }
 
-/// The changes that draw `new` over `old`: [`diff`], with the control the last
-/// change came from put again whatever it holds. `uikit` moved that control
-/// itself, and the model may have refused the change or not taken it yet.
-pub fn redraw(old: &[Entry], new: &[Entry], view: &mut View) -> Vec<Change> {
-    match view.touched.take() {
-        Some(id) => {
-            let old: Vec<Entry> = old.iter().filter(|e| e.id != id).cloned().collect();
-            diff(&old, new)
-        }
-        None => diff(old, new),
-    }
-}
-
 /// Handles one event: changes `view` for a page or a selection, and answers a
 /// choice with the intent to carry out, resolved against what the tree last
-/// built showed. True if the window must be drawn again ([`redraw`]).
+/// built showed. True if the window must be drawn again.
 pub fn on_ui(settings: &Settings, view: &mut View, e: &UiEvent) -> (bool, Option<Intent>) {
     match e {
         UiEvent::Changed(TABS, Value::Index(i)) if (*i as usize) < Page::ALL.len() => {
@@ -55,14 +41,10 @@ pub fn on_ui(settings: &Settings, view: &mut View, e: &UiEvent) -> (bool, Option
         // The words typed for a Change, kept for the next draw.
         UiEvent::Changed(MEMORY_WORDS, Value::Text(text)) => {
             view.memory_words = text.clone();
-            view.touched = Some(MEMORY_WORDS);
             (true, None)
         }
         UiEvent::Pressed(id) => (false, pressed(settings, view, *id)),
-        UiEvent::Changed(id, value) => {
-            view.touched = Some(*id);
-            (true, changed(settings, view, *id, value))
-        }
+        UiEvent::Changed(id, value) => (true, changed(settings, view, *id, value)),
         _ => (false, None),
     }
 }

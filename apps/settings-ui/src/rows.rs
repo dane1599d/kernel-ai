@@ -2,8 +2,8 @@
 //! window's caps.
 
 use crate::MAX_ROWS;
-use crate::tree::Entry;
 use alloc::vec::Vec;
+use comp_ui_bind::tree::Entry;
 use uikit::tree::{MAX_BYTES, MAX_NODES};
 
 /// Row ids that stay with what they show: a row keeps its slot while it is

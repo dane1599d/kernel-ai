@@ -1,7 +1,7 @@
 //! The Settings app's window on `kai:ui` (ADR 0005 section 4; P4 task 7): tabs
 //! for its pages, and the page under them. As Notes' window does, it rebuilds
-//! the tree whole from the model after each event and [`diff`]s it against the
-//! last one. A choice comes back from [`on_ui`] as the model's
+//! the tree whole from the model after each event, and `comp_ui_bind::Shown`
+//! sends what changed. A choice comes back from [`on_ui`] as the model's
 //! [`Intent`](comp_settings::Intent), which the component carries out through the agent's rows, so the
 //! window itself changes nothing in the OS.
 
@@ -13,7 +13,6 @@ mod events;
 mod memories;
 pub use memories::MEMORY_ROWS_SHOWN;
 mod rows;
-mod tree;
 
 use alloc::format;
 use alloc::string::String;
@@ -21,10 +20,10 @@ use alloc::vec::Vec;
 use comp_settings::access::Access;
 use comp_settings::files::DAY_MINUTES;
 use comp_settings::{Page, RuleRef, Settings};
-pub use events::{on_ui, redraw};
+pub use comp_ui_bind::tree::{Change, Entry, diff};
+use comp_ui_bind::tree::{column, entry, label, row, wide};
+pub use events::on_ui;
 use rows::{Room, Slots};
-pub use tree::{Change, Entry, diff};
-use tree::{entry, label, row, wide};
 use uikit::style::{Tone, TypeStyle};
 use uikit::widget::{Axis, Layout, NodeId, ROOT, Widget};
 
@@ -124,9 +123,6 @@ pub struct View {
     /// What the rows showed when the tree was last built, so an event names
     /// what the person saw, not what is at that place now.
     pub(crate) shown: Shown,
-    /// The control the last change came from, put again on the next draw
-    /// ([`redraw`]).
-    pub(crate) touched: Option<NodeId>,
     /// The words typed on "What Kernel AI remembers", for a Change.
     pub(crate) memory_words: String,
     /// The page of memories shown, from 0.
@@ -183,7 +179,7 @@ pub fn build(settings: &Settings, view: &mut View) -> Vec<Entry> {
         entry(
             PAGE,
             COLUMN,
-            tree::column(12, 8),
+            column(12, 8),
             Widget::Stack { axis: Axis::Column }
         ),
         entry(
