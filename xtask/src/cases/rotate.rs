@@ -31,7 +31,7 @@ const fn rotates(name: &'static str, then: &'static TestCase) -> TestCase {
 
 /// `update-root-rotate` boot 3: B boots release 2 and starts from root
 /// version 2, kept in `/system/trust`, not its own v1. The same disk again
-/// checks out, and is refused only because B is still a trial.
+/// checks out, and is refused first because B is still a trial.
 const ROTATED_B: TestCase = TestCase {
     data: Some(DATA),
     update: Some(UpdateDisk::ROOT2),
