@@ -1,0 +1,4 @@
+needed-by: v0.2.0, the first release that can take an update
+decision: A person updates by attaching the release's update file as a disk and typing `update`; one Allow names the release
+---
+The shell asks and `updated` checks the disk and writes the slot, so the Allow is passed on unspent and `updated` has the kernel check it: ONCE_CHECK_FOR now takes the UPDATE right, which only `updated` holds, as well as SUPERVISE. No standing rule is on offer, and no model call, script or app names the update. It is refused while the running release is on trial, without the data disk that holds the way back, and while a model is being copied or tried. A disk with no serial of its own (VirtualBox) is found by the update file's first bytes; the signature checks are the same. The automatic restart window left Settings, since nothing in the shipped system used it.

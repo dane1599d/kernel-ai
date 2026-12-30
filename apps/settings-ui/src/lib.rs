@@ -18,7 +18,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use comp_settings::access::Access;
-use comp_settings::files::DAY_MINUTES;
 use comp_settings::{Page, RuleRef, Settings};
 pub use comp_ui_bind::tree::{Change, Entry, diff};
 use comp_ui_bind::tree::{column, entry, label, row, wide};
@@ -80,9 +79,7 @@ pub const NO_NAP: NodeId = 33;
 pub const MORE_NAP: NodeId = 36;
 pub const KEEP: NodeId = 9000;
 // Updates.
-pub const WINDOW_ON: NodeId = 40;
-pub const START: NodeId = 41;
-pub const END: NodeId = 42;
+pub const UPDATE_HOW: NodeId = 40;
 // Network (P5 task 13): the hosts each app may reach, each with Revoke.
 pub const NO_NET: NodeId = 50;
 pub const MORE_NET: NodeId = 51;
@@ -110,8 +107,6 @@ pub const MEMORY_FORGET: NodeId = 18_000;
 pub const MAX_ROWS: usize = 1000;
 /// The window's size.
 pub const SIZE: (u16, u16) = (640, 460);
-/// The restart window a switch turns on with: 02:00 to 05:00.
-pub const DEFAULT_WINDOW: (u16, u16) = (120, 300);
 
 /// What the window shows that the model does not hold.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -194,7 +189,7 @@ pub fn build(settings: &Settings, view: &mut View) -> Vec<Entry> {
         Page::Access => access(settings, view, &mut tree),
         Page::Rules => rules(settings, &mut view.shown, &mut tree),
         Page::Apps => apps(settings, &mut view.shown, &mut tree),
-        Page::Updates => updates(settings, &mut tree),
+        Page::Updates => updates(&mut tree),
         Page::Network => network(settings, &mut view.shown, &mut tree),
         Page::About => about(settings, &mut tree),
         Page::Memories => memories::memories(settings, view, &mut tree),
@@ -484,39 +479,11 @@ fn apps(s: &Settings, shown: &mut Shown, tree: &mut Vec<Entry>) {
     more(tree, MORE_NAP, s.nappable.len() - fitted);
 }
 
-fn updates(s: &Settings, tree: &mut Vec<Entry>) {
-    let window = s.updates.restart_window;
-    tree.push(entry(
-        WINDOW_ON,
-        PAGE,
-        wide(),
-        Widget::Toggle {
-            label: String::from("Restart for an update by itself, in a time window"),
-            on: window.is_some(),
-        },
-    ));
-    let Some((start, end)) = window else {
-        return;
-    };
-    let slider = |text: String, value: u16| Widget::Slider {
-        label: text,
-        min: 0,
-        max: i32::from(DAY_MINUTES - 15),
-        step: 15,
-        value: i32::from(value),
-    };
-    tree.push(entry(
-        START,
-        PAGE,
-        wide(),
-        slider(format!("From {}", clock(start)), start),
-    ));
-    tree.push(entry(
-        END,
-        PAGE,
-        wide(),
-        slider(format!("Until {}", clock(end)), end),
-    ));
+fn updates(tree: &mut Vec<Entry>) {
+    let how =
+        "To update: attach the update disk, start the computer,\nand type update in Terminal.";
+    let how = label(how, TypeStyle::Body, Tone::Normal);
+    tree.push(entry(UPDATE_HOW, PAGE, wide(), how));
 }
 
 fn network(s: &Settings, shown: &mut Shown, tree: &mut Vec<Entry>) {

@@ -182,36 +182,41 @@ fn find(serial: &str) -> Option<Arc<Mutex<Disk>>> {
 }
 
 /// Runs `f` on the first disk whose serial is `serial`, if there is one. Only that
-/// disk stays locked while `f` runs.
+/// disk stays locked while `f` runs. The update disk is found by its content too.
 pub fn with_disk<R>(serial: &str, f: impl FnOnce(&mut dyn Device) -> R) -> Option<R> {
-    let disk = find(serial)?;
+    let disk = match find(serial) {
+        None if serial == kabi::update::DISK_SERIAL => find_by_start(kabi::update::may_be_update),
+        found => found,
+    }?;
     let mut disk = disk.lock();
     Some(f(&mut *disk))
+}
+
+/// The first disk whose serial and first sector `is` takes. VirtualBox gives
+/// NVMe disks a serial of its own, so there the content tells a disk apart.
+fn find_by_start(is: impl Fn(&str, &[u8]) -> bool) -> Option<Arc<Mutex<Disk>>> {
+    let both = |e: &Entry| (e.serial.clone(), e.disk.clone());
+    let disks: Vec<_> = DISKS.lock().iter().map(both).collect();
+    let mut disks = disks.into_iter();
+    let found = disks.find(|(serial, disk)| disk.lock().read(0, 1).is_ok_and(|s| is(serial, s)));
+    found.map(|(_, disk)| disk)
 }
 
 /// Runs `f` on the model disk: the one with serial `kai-model`, or else the first
 /// whose first sector starts with the GGUF magic and whose serial gives it no
 /// other role (`kabi::model::may_be_model`): an import disk's GGUF file is only
-/// ever imported. VirtualBox gives NVMe disks a serial of its own, so there the
-/// content is what tells the model disk apart.
+/// ever imported.
 pub fn with_model_disk<R>(f: impl FnOnce(&mut dyn Device) -> R) -> Option<R> {
     let serial = kabi::model::SERIAL;
     let disk = match find(serial) {
         Some(disk) => disk,
         None => {
-            let disks: Vec<_> = DISKS
-                .lock()
-                .iter()
-                .map(|e| (e.serial.clone(), e.disk.clone()))
-                .collect();
-            let (_, disk) = disks.into_iter().find(|(serial, disk)| {
-                let mut locked = disk.lock();
-                let Ok(first) = locked.read(0, 1) else {
-                    return false;
-                };
+            let disk = find_by_start(|serial, first| {
                 let model = kabi::model::may_be_model(serial, first);
                 if !model && first.starts_with(&kabi::model::MAGIC) {
-                    log!("block: {serial} disk holds a GGUF file; a disk with a role is never the model");
+                    log!(
+                        "block: {serial} disk holds a GGUF file; a disk with a role is never the model"
+                    );
                 }
                 model
             })?;

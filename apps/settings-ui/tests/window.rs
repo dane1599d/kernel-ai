@@ -6,8 +6,8 @@ use comp_settings::access;
 use comp_settings::files::Apps;
 use comp_settings::{About, Intent, NetLine, Page, RuleLine, RuleRef, Settings};
 use comp_settings_ui::{
-    APP_LIST, Change, END, Entry, KEEP, LEGIBLE, NET_REVOKE, PROFILES, REMOVE, RESTORE, REVOKE,
-    SIZE, START, TABS, THEME, View, WINDOW_ON, ZONE, build, clock, diff, on_ui, zone_label,
+    APP_LIST, Change, Entry, KEEP, LEGIBLE, NET_REVOKE, PROFILES, REMOVE, RESTORE, REVOKE, SIZE,
+    TABS, THEME, View, ZONE, build, diff, on_ui, zone_label,
 };
 use comp_ui_bind::Shown;
 use uihost::Host;
@@ -381,9 +381,8 @@ fn a_second_press_after_a_rule_is_removed_never_names_another_rule() {
 /// the next draw puts the control back to what the model holds, once.
 #[test]
 fn a_refused_change_puts_the_control_back() {
-    let mut s = settings();
-    s.updates.restart_window = Some((120, 300));
-    let mut view = View::page(4);
+    let s = settings();
+    let mut view = View::page(3);
     let (mut window, mut shown) = (Window::new("Settings", SIZE.0, SIZE.1), Shown::new());
     let draw = |shown: &mut Shown, window: &mut Window, view: &mut View| {
         let mut host = Host::of(window);
@@ -393,16 +392,14 @@ fn a_refused_change_puts_the_control_back() {
         host.sent
     };
     let first = draw(&mut shown, &mut window, &mut view);
-    // The end of the window: a start there would leave it empty.
-    let moved = Some(Value::Number(300));
-    let events = window.act(START, Action::SetValue, moved, &FixedAdvance);
+    let events = window.act(KEEP, Action::Click, None, &FixedAdvance);
     for event in events.unwrap() {
         shown.heard(&event);
-        assert_eq!(on_ui(&s, &mut view, &event), (true, None));
+        assert!(on_ui(&s, &mut view, &event).1.is_some());
     }
     let put = draw(&mut shown, &mut window, &mut view);
     assert_eq!(put.len(), 1, "{put:?}");
-    assert!(first.contains(&put[0]) && matches!(&put[0], Change::Put(e) if e.id == START));
+    assert!(first.contains(&put[0]) && matches!(&put[0], Change::Put(e) if e.id == KEEP));
     assert!(draw(&mut shown, &mut window, &mut view).is_empty());
 }
 
@@ -439,39 +436,6 @@ fn rules_profiles_and_keep_running_give_their_intents() {
     assert_eq!(
         on_ui(&s, &mut view, &UiEvent::Changed(KEEP + 1, Value::On(true))).1,
         None
-    );
-}
-
-#[test]
-fn the_restart_window_turns_on_and_moves_in_quarter_hours() {
-    let mut s = settings();
-    let mut view = View::page(4);
-    let (_, on) = on_ui(&s, &mut view, &UiEvent::Changed(WINDOW_ON, Value::On(true)));
-    assert_eq!(on, Some(Intent::RestartWindow(Some((120, 300)))));
-    s.applied(&on.unwrap());
-    let tree = names(&build(&s, &mut view));
-    assert!(tree.iter().any(|n| n.contains(&clock(120))), "{tree:?}");
-    assert_eq!(
-        on_ui(&s, &mut view, &UiEvent::Changed(END, Value::Number(360))).1,
-        Some(Intent::RestartWindow(Some((120, 360))))
-    );
-    // A start equal to the end is no window, and a negative minute is ignored.
-    assert_eq!(
-        on_ui(&s, &mut view, &UiEvent::Changed(START, Value::Number(300))).1,
-        None
-    );
-    assert_eq!(
-        on_ui(&s, &mut view, &UiEvent::Changed(START, Value::Number(-15))).1,
-        None
-    );
-    assert_eq!(
-        on_ui(
-            &s,
-            &mut view,
-            &UiEvent::Changed(WINDOW_ON, Value::On(false))
-        )
-        .1,
-        Some(Intent::RestartWindow(None))
     );
 }
 

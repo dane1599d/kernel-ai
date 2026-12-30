@@ -6,7 +6,7 @@
 
 use comp_settings::files::Appearance;
 use comp_settings::{Intent, Page, RuleLine, RuleRef, Settings};
-use comp_settings_ui::{DEFAULT_WINDOW, SIZE, View, WINDOW_ON, build, on_ui};
+use comp_settings_ui::{SIZE, View, build, on_ui};
 use comp_ui_bind::Shown;
 use uihost::Host;
 use uikit::input::{Input, Key, Mods};
@@ -99,56 +99,6 @@ fn tab_then_tab_then_enter_presses_the_theme_button() {
     );
 }
 
-#[test]
-fn the_restart_window_is_set_from_its_page_by_keys() {
-    let mut w = Keyed::new(settings());
-    // Tab to the page tabs, then Right to the Updates page.
-    w.key(Key::Tab);
-    let at = Page::ALL.iter().position(|p| *p == Page::Updates).unwrap();
-    for _ in 0..at {
-        assert!(w.key(Key::Right).is_empty());
-    }
-    assert_eq!(w.view.page, at);
-    assert!(w.shown.holds(WINDOW_ON));
-    // Tab to the switch and press it.
-    w.key(Key::Tab);
-    let intents = w.key(Key::Space);
-    assert_eq!(
-        intents,
-        [Intent::RestartWindow(Some(DEFAULT_WINDOW))],
-        "{intents:?}"
-    );
-}
-
-/// The two key sequences the `app-settings` boot case sends, one after the
-/// other in the same window: the theme, then back round to the tabs for the
-/// restart window. QEMU names them `tab tab ret` and `tab tab tab tab right
-/// right right right tab spc`: Theme, Legible, Reduce motion and the time zone
-/// are the Appearance page's four stops.
-#[test]
-fn the_boot_cases_two_key_sequences_in_one_session() {
-    let mut w = Keyed::new(settings());
-    let mut sent = Vec::new();
-    for key in [Key::Tab, Key::Tab, Key::Enter] {
-        sent.extend(w.key(key));
-    }
-    // The model has not taken the theme (the OS has not answered), so the
-    // window is still on Appearance, with the Theme button focused.
-    assert_eq!(w.view.page, 0);
-    for key in [Key::Tab, Key::Tab, Key::Tab, Key::Tab] {
-        sent.extend(w.key(key));
-    }
-    for key in [Key::Right, Key::Right, Key::Right, Key::Right] {
-        sent.extend(w.key(key));
-    }
-    for key in [Key::Tab, Key::Space] {
-        sent.extend(w.key(key));
-    }
-    assert_eq!(sent.len(), 2, "{sent:?}");
-    assert!(matches!(&sent[0], Intent::Appearance(_)), "{sent:?}");
-    assert_eq!(sent[1], Intent::RestartWindow(Some(DEFAULT_WINDOW)));
-}
-
 /// The keys that revoke an app's row in Settings and give it back, as the boot
 /// case sends them: `tab right tab tab ret` to the Revoke button of the first
 /// app, which the page has chosen without a key, then, once the row shows
@@ -217,10 +167,9 @@ fn down_in_the_list_moves_to_the_next_app_and_its_rows() {
 
 /// Everything the boot case sends to Settings' window, in its order, with the
 /// OS's answers applied between: the removal of the rule the case added, the
-/// revoke and the restore of the fixture's row, then the theme, then the restart
-/// window. QEMU names them `tab right right tab ret`, `tab left tab tab ret`,
-/// `tab tab tab ret`, `tab left tab ret` and `tab tab tab tab right right right
-/// right tab spc`.
+/// revoke and the restore of the fixture's row, then the theme. QEMU names them
+/// `tab right right tab ret`, `tab left tab tab ret`, `tab tab tab ret` and
+/// `tab left tab ret`.
 #[test]
 fn the_boot_cases_whole_session_in_settings_window() {
     let access = comp_settings::access::parse("fixture-window\tfs_list\tallowed\n").unwrap();
@@ -261,24 +210,6 @@ fn the_boot_cases_whole_session_in_settings_window() {
     let theme = one(run(&mut w, &[Key::Tab, Key::Left, Key::Tab, Key::Enter]));
     assert!(matches!(theme, Intent::Appearance(_)), "{theme:?}");
     assert_eq!(w.view.page, 0);
-    // Round to the page tabs, past the time zone, the Updates page and its
-    // switch.
-    let window = one(run(
-        &mut w,
-        &[
-            Key::Tab,
-            Key::Tab,
-            Key::Tab,
-            Key::Tab,
-            Key::Right,
-            Key::Right,
-            Key::Right,
-            Key::Right,
-            Key::Tab,
-            Key::Space,
-        ],
-    ));
-    assert_eq!(window, Intent::RestartWindow(Some(DEFAULT_WINDOW)));
 }
 
 /// The `net-grant` boot case's keys in a freshly started Settings: Tab to the

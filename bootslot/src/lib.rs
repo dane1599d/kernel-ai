@@ -754,6 +754,14 @@ pub fn may_boot(record: &Record, slot: Slot) -> bool {
             && !record.below_floor(slot))
 }
 
+/// The newer release a restart from `running` starts: not one whose one-shot was
+/// never stored, since `running` armed itself again at its next *up*.
+pub fn next_release(record: &Record, running: Slot) -> Option<u32> {
+    let next = record.armed.filter(|slot| may_boot(record, *slot))?;
+    let release = record.slot(next).release_seq;
+    (release > record.slot(running).release_seq).then_some(release)
+}
+
 /// The IEEE CRC-32 that GPT uses (as xtask/src/image/gpt.rs).
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;

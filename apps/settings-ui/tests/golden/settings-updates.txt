@@ -16,6 +16,5 @@ node 2 clip 0,0 640x460
 node 4 clip 0,0 640x460
   text 12,44 heading text "Updates"
 node 40 clip 0,0 640x460
-  fill 12,81 32x18 line_strong r9
-  fill 14,83 14x14 text r7
-  text 52,80 body text "Restart for an update by itself, in a time window"
+  text 12,76 body text "To update: attach the update disk, start the computer,"
+  text 12,96 body text "and type update in Terminal."

@@ -13,7 +13,7 @@ This is `main` on 29 December 2026.
 | **Kai** | Answers questions, runs OS actions, operates the apps, and remembers facts you ask it to. It can write a small app, which opens once you allow its install, four at a time. It got 46 of 50 requests right in our script test on 8 December 2026. | It cannot keep a goal, and says so when you ask. What you type into an app it wrote is gone after a restart. It sees only the first 4 KB of a web page, as raw HTML. |
 | **Files** | Our own filesystem, with a trash, snapshots, `undo` and search by keyword. Files survive a reboot, and a power cut in tests. | No search by meaning. |
 | **Packages** | In an image you build, the built-in apps are signed packages. | `install` says it does not work yet, and `remove` takes out only an app Kai built. Nothing in the OS starts an online install. |
-| **Updates** | Two system slots, with rollback if a new one fails. Tested with a test disk and a mock server. | Nothing in the OS starts an update, and there is no public update server. |
+| **Updates** | Two system slots, with rollback if a new one fails. Tested with a test disk and a mock server. | An update comes as a file you attach as a disk ([below](#updating)); there is no public update server. No update file is published yet. |
 | **Network** | DNS and HTTPS on a virtio network card. Kai can fetch a page from a site you name. | No built-in app reaches a site; the question an app must ask first has only been tried with a test app. Downloading a model inside the OS needs files from a repository that is still private. |
 | **Hardware** | QEMU and VirtualBox. | Real PCs are not supported. There is no installer and no driver for a real network card, and no app can play sound. |
 | **Release** | [v0.1.0-rc.1](https://github.com/dane1599d/kernel-ai/releases) (November 2026) boots to an older desktop. | It cannot import a model or update itself. The next release waits on signing keys that have not been made. |
@@ -59,6 +59,10 @@ cargo xtask run --accel wsl --local qwen3-4b-2507   # Windows, with QEMU inside 
 ```
 
 Without `--local` it boots with no model attached; everything except the AI works.
+
+### Updating
+
+Only a machine started from a release image, v0.2.0 or later, can update this way; what `cargo xtask vbox` and `cargo xtask run` start is updated by building again. With the machine off, attach the release's update file as one more disk; disks are only seen at start. In QEMU: `-drive if=none,id=update,format=raw,readonly=on,file=update.img -device virtio-blk-pci,drive=update,serial=kai-update`. In VirtualBox: `VBoxManage convertfromraw update.img update.vdi`, then attach `update.vdi` to the NVMe port right after the last disk, raising the port count if there is none. Start, type `update` and answer Allow: the system copies the release, which can take minutes, restarts into it, and goes back to the old one if it fails. After an update, leave the computer on for 40 minutes once: after three shorter starts it goes back to the old release too, and settings and app changes made since are undone. USB sticks do not work yet. Do not put a new image in place of the old image file: your files are inside it.
 
 ### From the rc.1 image
 

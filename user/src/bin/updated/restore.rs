@@ -25,8 +25,16 @@ use user::{println, sys};
 pub const PENDING: &str = "pending";
 
 /// Records the update in flight, after its snapshot was taken.
+/// The snapshot of the one before, written over by now, is dropped; on a failure, its own.
 pub fn record_pending(updates: Handle, pending: Pending) -> Result<(), String> {
-    folders::write(updates, PENDING, format!("{pending}").as_bytes())
+    let record = || {
+        let text = folders::read(updates, PENDING)?.unwrap_or_default();
+        if let Some(older) = core::str::from_utf8(&text).ok().and_then(Pending::parse) {
+            drop_snapshot(updates, older.snapshot);
+        }
+        folders::write(updates, PENDING, format!("{pending}").as_bytes())
+    };
+    record().inspect_err(|_| drop_snapshot(updates, pending.snapshot))
 }
 
 /// What reconciling found.

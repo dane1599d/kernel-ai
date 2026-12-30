@@ -89,6 +89,7 @@ mod notlanded;
 mod notlanded_begins;
 mod notlanded_drop;
 mod notlanded_save;
+mod osupdate;
 mod outbox;
 mod packages;
 mod panel;
@@ -456,9 +457,7 @@ impl FakeHost {
         book.push((badge, termcore::once::digest_call(id, call), false));
         badge
     }
-}
 
-impl FakeHost {
     fn new() -> Rc<Self> {
         Rc::new(Self {
             clock: Cell::new(0),
