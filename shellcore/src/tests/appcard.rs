@@ -141,7 +141,10 @@ fn a_card_whose_build_was_edited_since_drops_quietly_with_a_notice() {
 fn a_card_whose_artifact_was_replaced_since_drops_quietly_too() {
     let (host, mut shell) = built_in_background();
     let _ = shell.take_notices();
-    *host.cc_artifact.borrow_mut() = None;
+    let other = host.cc_artifact.borrow().clone();
+    host.written
+        .borrow_mut()
+        .replace("/home/user/c/clock.kai", (), other);
     assert_eq!(shell.eval_console(TAKE_CARD).to_wire(), "ok ");
     let notices = shell.take_notices();
     assert!(

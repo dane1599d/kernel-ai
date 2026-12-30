@@ -736,11 +736,13 @@ impl Host for FakeHost {
         self.pkg_sent
             .borrow_mut()
             .push(format!("cc_build {at} {version}"));
-        if let Some(built) = self.cc_builds.borrow_mut().pop_front() {
-            return built;
-        }
-        let built = self.cc_built.borrow_mut().take();
-        built.unwrap_or_else(|| Err(String::from("no cc here")))
+        let next = self.cc_builds.borrow_mut().pop_front();
+        let built = next
+            .or_else(|| self.cc_built.borrow_mut().take())
+            .unwrap_or_else(|| Err(String::from("no cc here")))?;
+        let artifact = self.cc_artifact.borrow().clone();
+        self.written.borrow_mut().replace(&built.path, (), artifact);
+        Ok(built)
     }
 
     fn cc_trial(&self, name: &str) -> Result<String, String> {
@@ -749,8 +751,9 @@ impl Host for FakeHost {
         next.unwrap_or_else(|| Ok(String::from(TRIAL_REPORT)))
     }
 
-    fn cc_artifact(&self, _name: &str) -> Option<crate::ccbuild::Artifact> {
-        self.cc_artifact.borrow().clone()
+    fn cc_artifact(&self, name: &str) -> Option<crate::ccbuild::Artifact> {
+        let path = format!("{}/{name}.kai", crate::ccbuild::APPS_DIR);
+        self.written.borrow().at(&path).cloned()
     }
 
     fn app_source(&self, name: &str, text: &str) -> Result<(), String> {
@@ -770,6 +773,7 @@ impl Host for FakeHost {
     }
 
     fn pkg_local(&self, name: &str, path: &str, sha256: Option<&str>) -> Result<String, String> {
+        self.written.borrow().to_install(path, sha256)?;
         match sha256 {
             Some(sha) => self.pkg(&format!("local {name} {path} sha256 {sha}")),
             None => self.pkg(&format!("local {name} {path}")),

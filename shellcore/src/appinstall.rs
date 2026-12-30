@@ -17,7 +17,8 @@
 //! - **Checking:** the ask and the Allow both refuse a build that is not the
 //!   last one, one whose `main.c` changed since it was built (stale or
 //!   edited), or one installed already, each with why. The ask refuses one
-//!   whose artifact the host no longer holds, so its imports are known.
+//!   whose artifact the host no longer holds, so its imports are known; an
+//!   install leaves it held ([`crate::ccbuild::LastWritten`]).
 //! - **Installing:** `pkg`'s `local`, given the artifact's SHA-256 the build
 //!   logged, installs exactly those bytes or refuses; it publishes them, signs
 //!   them with the device key
@@ -180,10 +181,12 @@ impl Shell {
                 let id = self.take_id();
                 Some(match built {
                     Some(built) => self.app_install_ask(id, input, &built),
-                    None => Reply::err("Kai has built no app to install"),
+                    None => Reply::err(
+                        "Kai has built no app since the system started, so there is none to install: ask Kai to build it",
+                    ),
                 })
             }
-            _ if built.as_deref() == Some(name) => {
+            _ if built.as_deref() == Some(name) || self.kai_built(name) => {
                 let id = self.take_id();
                 Some(self.app_install_ask(id, input, name))
             }
@@ -230,6 +233,11 @@ impl Shell {
     fn installable(&self, name: &str) -> Result<Built, String> {
         let built = match &self.app_built {
             Some(built) if built.name == name => built.clone(),
+            _ if self.kai_built(name) => {
+                return Err(format!(
+                    "Kai's build of {name} is not held any more, since Kai built another app or the system restarted: ask Kai to build it again"
+                ));
+            }
             _ => {
                 return Err(format!(
                     "Kai has not built an app called {name} to install: ask Kai to build it"
@@ -536,6 +544,14 @@ impl Shell {
                     && e.script.lines().any(|l| l == line)
         })
         .is_some_and(|e| e.script != removed)
+    }
+
+    /// Whether the log holds a build of app `name`, the last one or not.
+    fn kai_built(&self, name: &str) -> bool {
+        let res = format!("{APPS_DIR}/{name}");
+        let built = |c: &Change| c.action == "app_build" && c.res == res;
+        let mut done = self.log.entries().filter(|e| e.state == State::Done);
+        done.any(|e| e.changes.iter().any(built))
     }
 
     /// `show uses`: every interface the last build of app `name` imports, as
