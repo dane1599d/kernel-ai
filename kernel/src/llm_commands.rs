@@ -1,27 +1,17 @@
-//! Terminal commands for the local model: `:setup`, the host commands that set one
-//! up, and `:model`, the machine check, the model found and one timed test prompt.
+//! Terminal commands for the local model: `:setup`, how to set one up, and
+//! `:model`, the machine check, the model found and one timed test prompt.
 //! The kernel reads only the CPU and its own memory; the model's name, licence and
 //! speed come from the llm service, which parses the file in ring 3.
 
 use crate::{llm, log, memory, model};
+use llmproto::chat::SETUP;
 use llmproto::text::printable;
 
 pub const HELP: &[(&str, &str)] = &[
     (":model", "the machine, the model and a timed test prompt"),
-    (":setup", "how to set up a local AI model on the host"),
+    (":setup", "how to set up a local AI model"),
 ];
 
-/// What `:setup` prints: the host commands, in order.
-const SETUP: &[&str] = &[
-    "To set up the local AI model, run these on the host PC, in the Kernel AI folder:",
-    "  1. cargo xtask setup",
-    "     checks the PC, downloads Qwen3-0.6B (639 MB) and checks its SHA-256; the file goes",
-    "     to D:\\kai-models on Windows, ~/kai-models elsewhere, or KAI_MODELS if it is set",
-    "  2. cargo xtask run --local qwen3-0.6b",
-    "     boots Kernel AI with that model attached; then type: ask <question>",
-    "The model runs on this computer's CPU, inside Kernel AI; questions go nowhere else.",
-    "Answers take seconds with KVM or WHPX, and minutes when QEMU emulates the CPU.",
-];
 const LINE_CHARS: usize = 160;
 
 /// Runs `command` if it is one of these; false otherwise.

@@ -4,6 +4,7 @@
 //! drops the ceiling; no agent sets or changes a goal.
 
 use super::agentstep::{step, with_agent};
+use super::goalkeep::kept_off_refusal;
 use super::*;
 use crate::goalrows::{GOALS_ONLY, MAX_QUEUED, PERSON_ONLY};
 
@@ -434,4 +435,319 @@ fn goal_ids_are_never_used_twice_after_a_restart() {
     let once = host.mint(id, &format!("goal_set({id})"));
     let set = shell.eval(&format!("answer {id} allow once={once}"));
     assert!(set.text.starts_with("Goal 2 set"), "{set:?}");
+}
+
+/// H2-7: the shell stamps a goal in the boot's ms, and the goals agent runs it
+/// in the same ms (`goalcore::now_ms`). Run against wall-clock ms instead, as
+/// the agent did, the goal was over its wall budget at its first turn and no
+/// step ever ran.
+#[test]
+fn a_goal_the_shell_sets_runs_its_first_step_on_the_agents_clock() {
+    use goalcore::runner::{Event, Outcome, Parts, Plan, Planner, Runner, Steps};
+    use goalcore::{Door, Goal, Presence, Step, StepDone, Tier};
+    struct OneStep;
+    impl Planner<()> for OneStep {
+        fn next(&mut self, _goal: &Goal, _now: u64) -> (Plan<()>, u64) {
+            let step = Step {
+                row: String::from("fs_list"),
+                targets: alloc::vec![String::from("notes/q3")],
+                tokens_est: 0,
+                call: (),
+            };
+            (Plan::Step(step), 0)
+        }
+    }
+    struct InCeiling;
+    impl Door<()> for InCeiling {
+        fn tier(&self, _step: &Step<()>) -> Tier {
+            Tier::Run
+        }
+    }
+    struct Ran;
+    impl Steps<()> for Ran {
+        fn run(&mut self, _goal: u64, _step: &Step<()>) -> Outcome {
+            Outcome::Done(StepDone {
+                entry: Some(9),
+                tokens: 0,
+                failed: None,
+            })
+        }
+    }
+    let turn = |file: &str, now: u64| {
+        let mut goals = goalcore::Goals::parse(file).unwrap();
+        let mut parts = Parts {
+            planner: &mut OneStep,
+            door: &InCeiling,
+            steps: &mut Ran,
+        };
+        Runner::new().turn(&mut goals, now, Presence::Here, &mut parts)
+    };
+    let (host, mut shell) = with_goal();
+    // Ten minutes after boot, on a machine whose firmware gave the date.
+    host.clock.set(600_000_000_000);
+    host.wall_clock.set(Some(1_790_000_000));
+    let next = goals_step(&mut shell, "next");
+    let file = next.split_once('\n').unwrap().1;
+    let events = turn(file, goalcore::now_ms(host.clock.get()));
+    assert!(
+        matches!(events.as_slice(), [Event::Ran { goal: 1, .. }]),
+        "{events:?}"
+    );
+    // The agent's old clock, wall-clock ms: paused before any step.
+    let events = turn(file, 1_790_000_000 * 1000);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Paused { .. })),
+        "{events:?}"
+    );
+}
+
+/// bug-hunt-3 H3-24: a shell started again reads its goals from the log on
+/// disk, `goal_1` for `goal 1`, and never gives goal id 1 again.
+#[test]
+fn goal_ids_are_never_used_twice_after_a_shell_restart() {
+    let (host, _first) = with_goal();
+    let mut shell = shell(&host);
+    host.calls.borrow_mut().push_back(call(SET));
+    let asked = shell.eval("keep tidying the files in notes/q3");
+    let id = asked.confirm.expect("asked");
+    let once = host.mint(id, &format!("goal_set({id})"));
+    let set = shell.eval(&format!("answer {id} allow once={once}"));
+    assert!(set.text.starts_with("Goal 2 set"), "{set:?}");
+}
+
+/// #16: a `by` that fits a u64 but not one added to now is refused, never
+/// an overflow (an abort in a debug build).
+#[test]
+fn a_deadline_too_far_off_to_add_to_now_is_refused() {
+    let host = FakeHost::new();
+    host.clock.set(60_000_000_000);
+    let mut shell = shell(&host);
+    host.calls.borrow_mut().push_back(call(
+        r#"{"name":"goal_set","arguments":{"text":"tidy notes/q3","steps":3,"tokens":100,"wall":"1h","by":"307445734561825m"}}"#,
+    ));
+    let reply = shell.eval("keep tidying the files in notes/q3 until much later");
+    assert!(
+        !reply.ok && reply.text.contains("90m, 2h or 1d"),
+        "{reply:?}"
+    );
+    assert!(shell.pending.is_none());
+}
+
+/// #18: a goal step's path the folder check calls inside is inside where
+/// the fs rows act too: `~/` is home for both.
+#[test]
+fn a_path_inside_a_goals_folders_is_inside_them_where_the_files_are() {
+    let folders = [String::from("notes")];
+    for path in ["~/notes/x", "~/notes", "/home/user/notes/x", "notes/x", "~"] {
+        if !crate::goalscope::path_inside(&folders, path) {
+            continue;
+        }
+        let at = crate::script::home_path(path);
+        assert!(
+            at.is_some_and(|at| at == "notes" || at.starts_with("notes/")),
+            "{path} passes the check but is {at:?} to the fs rows"
+        );
+    }
+    assert_eq!(crate::script::home_path("~"), Some(""));
+}
+
+/// Sets one more goal on the person's allow and has `goals` take it: the
+/// reply to the line, and to the allow when there was a card.
+fn set_another(host: &FakeHost, shell: &mut Shell) -> (Reply, Option<Reply>) {
+    host.calls.borrow_mut().push_back(call(SET));
+    let asked = shell.eval("keep tidying the files in notes/q3 for the next two hours");
+    let Some(menu) = asked
+        .text
+        .strip_prefix("menu ")
+        .and_then(|rest| rest.split_once(' '))
+        .and_then(|(n, _)| n.parse::<u64>().ok())
+    else {
+        return (asked, None);
+    };
+    let short = asked.text.lines().last().unwrap().to_string();
+    let once = host.mint(menu, &short);
+    let set = shell.eval(&format!("answer {menu} allow once={once}"));
+    let next = goals_step(shell, "next");
+    let n = next
+        .strip_prefix("ok #")
+        .unwrap()
+        .split_once(' ')
+        .unwrap()
+        .0;
+    goals_step(shell, &format!("report {n} ok"));
+    (asked, Some(set))
+}
+
+/// bug-hunt-6 H6-25: with sixteen goals running, a seventeenth is refused
+/// before the card, never after the person's yes; once one ends, the next is
+/// asked and set.
+#[test]
+fn a_seventeenth_goal_is_refused_before_the_ask_and_set_once_one_ends() {
+    let host = FakeHost::new();
+    let mut shell = shell(&host);
+    for n in 1..=goalcore::MAX_GOALS {
+        let (_, set) = set_another(&host, &mut shell);
+        let set = set.expect("a card");
+        assert!(set.text.starts_with(&format!("Goal {n} set")), "{set:?}");
+    }
+    let (asked, set) = set_another(&host, &mut shell);
+    assert!(set.is_none(), "no card for the seventeenth: {asked:?}");
+    assert!(
+        !asked.ok && asked.text.contains("16 goals are running or paused"),
+        "{asked:?}"
+    );
+    assert!(shell.roster.goal_rows(17).is_none());
+    // `goals` ends goal 1: its place comes back.
+    goals_step(&mut shell, "goal=1 end");
+    let (_, set) = set_another(&host, &mut shell);
+    let set = set.expect("a card once a goal ended");
+    assert!(set.text.starts_with("Goal 17 set"), "{set:?}");
+}
+
+/// A joined folder name is the name's words (#1467 review): its "delete"
+/// names no row and its "not" negates none, so "sort the files in my
+/// do-not-delete folder" is a goal that lists files, with no trash or remove
+/// in it and no refusal.
+#[test]
+fn a_cue_inside_a_folder_name_adds_no_row() {
+    let scope = crate::goalscope::scope("sort the files in my do-not-delete folder", |_| Ok(()));
+    assert_eq!(
+        scope.map(|scope| scope.rows),
+        Ok(alloc::vec!["fs_list".to_string()])
+    );
+    // A delete said outside a name is still read, and its negation too.
+    let scope = crate::goalscope::scope("sort notes/q3 and never delete anything", |_| Ok(()));
+    assert!(scope.is_err(), "{scope:?}");
+    // A joined word of only negation is no name: it still says not to
+    // (#1467's round 20).
+    for line in [
+        "sort notes/q3 and do-not move anything",
+        "sort notes/q3 and don't-ever move anything",
+    ] {
+        let scope = crate::goalscope::scope(line, |_| Ok(()));
+        assert!(scope.is_err(), "{line}: {scope:?}");
+    }
+}
+
+/// A dropped name leaves its punctuation (#1467's round 21): "todo.txt," still
+/// ends the "don't" clause, so the move after it is asked for.
+#[test]
+fn a_dropped_name_keeps_its_clause_break() {
+    let scope = crate::goalscope::scope(
+        "sort notes/q3: don't touch todo.txt, move the rest into notes/old",
+        |_| Ok(()),
+    );
+    assert!(
+        scope
+            .as_ref()
+            .is_ok_and(|scope| scope.rows.iter().any(|r| r == "fs_move")),
+        "{scope:?}"
+    );
+}
+
+/// A negation joined to the cue is no name (#1467's round 21): "dont-delete
+/// the finals" still says not to, unless a determiner or a possessive makes
+/// it a folder's name.
+#[test]
+fn a_negation_joined_to_the_cue_still_refuses_a_goal() {
+    for line in [
+        "trash the drafts in notes/q3, dont-delete the finals",
+        "sort notes/q3, never-move the finals",
+        "sort notes/q3 and do-not-move anything",
+        // A folder's path between a determiner and the word is no name's
+        // lead (#1556's review).
+        "trash the drafts in my notes/q3, dont-delete the finals",
+        "trash the drafts in my notes/q3 dont-delete the finals",
+    ] {
+        let scope = crate::goalscope::scope(line, |_| Ok(()));
+        assert!(scope.is_err(), "{line}: {scope:?}");
+    }
+    for line in [
+        "sort the files in my do-not-delete folder",
+        "sort the files in Bob's dont-delete folder",
+    ] {
+        let scope = crate::goalscope::scope(line, |_| Ok(()));
+        assert_eq!(
+            scope.map(|scope| scope.rows),
+            Ok(alloc::vec!["fs_list".to_string()]),
+            "{line}"
+        );
+    }
+}
+
+/// #1577's review: a word that ends its clause leads nothing, so "this:"
+/// before "dont-delete" leaves it a negation; and a folder said not to be
+/// touched is never a goal's folder, in either order.
+#[test]
+fn a_clause_mark_ends_a_lead_and_a_folder_kept_off_refuses_the_goal() {
+    for line in [
+        "trash the drafts in notes/q3, keep this: dont-delete the finals",
+        "don't touch notes/q3, trash the drafts in notes/old",
+        "trash the drafts in notes/old, don't touch notes/q3",
+        "sort everything in notes/ except notes/q3",
+    ] {
+        let scope = crate::goalscope::scope(line, |_| Ok(()));
+        assert!(scope.is_err(), "{line}: {scope:?}");
+    }
+    // Both word orders name the folder kept off (#1577's second review).
+    for line in [
+        "don't touch notes/q3, trash the drafts in notes/old",
+        "trash the drafts in notes/old, don't touch notes/q3",
+    ] {
+        assert_eq!(
+            crate::goalscope::scope(line, |_| Ok(())),
+            Err(kept_off_refusal("notes/q3")),
+            "{line}"
+        );
+    }
+    // A negation after the folder, or describing files, keeps it.
+    for line in [
+        "sort notes/q3, it's not urgent",
+        "move the files with no tag into notes/untagged",
+    ] {
+        let scope = crate::goalscope::scope(line, |_| Ok(()));
+        assert!(scope.is_ok(), "{line}: {scope:?}");
+    }
+}
+
+/// A quoted negation still refuses the goal (#1467 review): its cue is read
+/// even inside the quotes.
+#[test]
+fn a_quoted_negation_still_refuses_a_goal() {
+    let scope = crate::goalscope::scope(
+        "sort the files in notes/ by topic, \"never move anything\"",
+        |_| Ok(()),
+    );
+    assert!(scope.is_err(), "{scope:?}");
+}
+
+/// A goal never holds a memory row, so its line is not read for one: "remember"
+/// or "don't forget" is how the person says the goal, and neither adds a
+/// memory row (which `grant_goal` refuses whole) nor refuses the goal.
+#[test]
+fn a_memory_word_in_a_goals_line_adds_no_row_and_refuses_nothing() {
+    for line in [
+        "sort the files in notes/q3, and remember the drafts",
+        "sort the files in notes/q3 and don't forget the drafts",
+        "sort the files in notes/q3 and list my memories",
+    ] {
+        let scope = crate::goalscope::scope(line, |_| Ok(()));
+        assert_eq!(
+            scope.map(|scope| scope.rows),
+            Ok(alloc::vec!["fs_list".to_string(), "fs_read".to_string()]),
+            "{line}"
+        );
+    }
+}
+
+/// The memory rows' cues still start an order when a goal's line is split
+/// into clauses (r236), though a goal's scope never holds them: "and remember
+/// never to touch it" is an order of its own, so the folder before it, with no
+/// topic, is refused as on main.
+#[test]
+fn a_memory_word_still_starts_an_order_in_a_goals_line() {
+    let scope =
+        crate::goalscope::scope("as for notes/q3 and remember never to touch it", |_| Ok(()));
+    assert!(scope.is_err(), "{scope:?}");
+    assert!(crate::goalscope::starts_order("remember"));
 }

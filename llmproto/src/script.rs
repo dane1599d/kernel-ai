@@ -413,6 +413,16 @@ impl Lang {
             Lang::App => APP_LIMITS,
         }
     }
+
+    /// The longest repair script a request in it carries: its answer's
+    /// limit, and for C and apps what `precheck` may put in front, since the
+    /// shell sends back (and keeps) the source it built (`precheck::ADDED_BYTES`).
+    pub fn repair_bytes(self) -> usize {
+        match self {
+            Lang::Rhai => self.limits().bytes,
+            Lang::C | Lang::App => self.limits().bytes + crate::precheck::ADDED_BYTES,
+        }
+    }
 }
 
 /// Cuts `text` to at most `max` bytes at a character boundary (for error text only).
@@ -456,7 +466,7 @@ impl ScriptRequest {
             .checked_add(error_len)?;
         if body.len() != total
             || request_len > REQUEST_MAX_BYTES
-            || script_len > lang.limits().bytes
+            || script_len > lang.repair_bytes()
         {
             return None;
         }

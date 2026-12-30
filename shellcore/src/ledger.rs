@@ -17,13 +17,27 @@
 //! shell takes the action's file changes out of its entries
 //! ([`take_not_landed`]): nothing of them is undone later, whatever the
 //! number has come to mean by then.
+//!
+//! Until then the line changes no more files ([`Ledger::may_begin`]): its
+//! next action would begin as the lost one's number, and its changes would
+//! be told apart from the lost ones by nothing (bug-hunt-6 H6-24).
 
-use crate::actlog::{ActLog, Change};
+use crate::actlog::{self, ActLog, Change, MAX_TEXT};
 use crate::undo::Inverse;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+
+/// Why an action that got no answer to its Commit did not land: `fs` handed its
+/// number out again.
+pub const REISSUED: &str = "fs gave no answer to its Commit and handed its number out again";
+
+/// Said to a caller whose action `fs` began as the number of a Commit that got
+/// no answer (`Files::begin` refuses it); the door tells a refusal that is this
+/// one from the rest by it.
+pub const REISSUED_BEGIN: &str =
+    "fs gave no answer to the last Commit and began this action as its number";
 
 /// What an `undo` of a generation does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +57,12 @@ pub struct Ledger {
     open: Option<u64>,
     lost: Option<u64>,
     unlanded: Option<u64>,
+    /// The generation of a Commit `fs` gave no answer to: whether it landed is
+    /// not known, and the next action's number says ([`Ledger::reissued`]).
+    ambiguous: Option<u64>,
+    /// `unlanded` is a number `fs` handed out again after a Commit with no
+    /// answer: its words say so, not that `fs` dropped it before a Commit.
+    no_answer: bool,
 }
 
 impl Ledger {
@@ -55,6 +75,61 @@ impl Ledger {
     pub fn begin(&mut self, generation: u64) {
         self.open = Some(generation);
         self.lost = None;
+    }
+
+    /// Whether the line may begin an action (a change, an undo's restore):
+    /// not once it lost one, until its log says so. The next action would
+    /// commit as the lost one's number, and the log would call the lost
+    /// changes landed with it, or take the landed ones out with them.
+    pub fn may_begin(&self) -> Result<(), String> {
+        match self.unlanded {
+            Some(_) if self.no_answer => Err(format!(
+                "Dropped: {REISSUED}; no more file changes until the log says so"
+            )),
+            Some(_) => Err(String::from(
+                "Dropped: fs dropped this line's earlier file changes, so it makes no more",
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The Commit of `generation` got no answer. If `fs` dropped it, the next
+    /// action begins as the same number, and a log with two entries of one
+    /// generation would restore one's files for the other's undo.
+    pub fn commit_unknown(&mut self, generation: u64) {
+        self.ambiguous = Some(generation);
+    }
+
+    /// Whether a Commit that got no answer is not yet known to have landed or
+    /// not.
+    pub fn unsure(&self) -> bool {
+        self.ambiguous.is_some()
+    }
+
+    /// An action `fs` began as `generation`: whether that is the number of a
+    /// Commit that got no answer, which then did not land (`fs` hands out a
+    /// number once it is committed). It is lost, as a refused one is, and
+    /// the caller refuses this action: the earlier one's log entry is told so
+    /// before another entry carries its number. Any other number says the
+    /// earlier Commit landed.
+    pub fn reissued(&mut self, generation: u64) -> bool {
+        self.seen(generation)
+    }
+
+    /// Something committed as `generation` (the log's own write, a restore, a
+    /// build's file) or began as it: `fs`'s counter moves only on a commit, so
+    /// the number of a Commit that got no answer, handed out again, is that
+    /// Commit dropped, and a later one says it landed. Whether it was the
+    /// earlier one that was dropped.
+    fn seen(&mut self, generation: u64) -> bool {
+        match self.ambiguous.take() {
+            Some(unknown) if unknown == generation => {
+                self.lose(generation);
+                self.no_answer = true;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// `fs` dropped the open action, if there is one.
@@ -89,13 +164,12 @@ impl Ledger {
     }
 
     /// `fs` committed something as `generation` (an undo's restore): that
-    /// number names a real change now, so its redo restores.
+    /// number names a real change now, so its redo restores. A loss the
+    /// line has not said yet stays: its changes are not the ones that landed.
     pub fn committed(&mut self, generation: u64) {
+        self.seen(generation);
         if self.lost == Some(generation) {
             self.lost = None;
-        }
-        if self.unlanded == Some(generation) {
-            self.unlanded = None;
         }
     }
 
@@ -107,13 +181,17 @@ impl Ledger {
         let Some(txn) = self.unlanded.take() else {
             return commit;
         };
+        let no_answer = core::mem::take(&mut self.no_answer);
         match commit {
             Err(LogFailed::NotLanded { txn: refused, why }) if refused == txn => {
                 Err(LogFailed::NotLanded { txn, why })
             }
             _ => Err(LogFailed::NotLanded {
                 txn,
-                why: String::from("fs dropped the action before its Commit"),
+                why: String::from(match no_answer {
+                    true => REISSUED,
+                    false => "fs dropped the action before its Commit",
+                }),
             }),
         }
     }
@@ -152,13 +230,16 @@ pub enum LogFailed {
     NotLanded { txn: u64, why: String },
     /// The log was not written; the files, if any, are as the line left them.
     Failed(String),
+    /// `fs` gave no answer to the Commit of the line's action: whether the
+    /// files and the log with them landed is not known.
+    Unknown(String),
 }
 
 impl fmt::Display for LogFailed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LogFailed::NotLanded { why, .. } => write!(f, "the files did not land: {why}"),
-            LogFailed::Failed(why) => f.write_str(why),
+            LogFailed::Failed(why) | LogFailed::Unknown(why) => f.write_str(why),
         }
     }
 }
@@ -174,7 +255,7 @@ pub fn after_commit(generation: u64, answer: CommitAnswer) -> Result<(), LogFail
             txn: generation,
             why,
         }),
-        CommitAnswer::Unknown(why) => Err(LogFailed::Failed(why)),
+        CommitAnswer::Unknown(why) => Err(LogFailed::Unknown(why)),
     }
 }
 
@@ -192,15 +273,57 @@ pub fn take_not_landed(log: &mut ActLog, txn: u64, why: &str) -> Vec<(u64, Vec<S
         let whats = entry.changes.iter().filter(|c| lost(c)).map(Change::what);
         let whats = whats.collect();
         entry.changes.retain(|c| !lost(c));
-        entry.outcome = format!("{}; its file changes did not land: {why}", entry.outcome);
+        let note = format!("; its file changes did not land: {why}");
+        entry.outcome = noted(&entry.outcome, &note);
         taken.push((entry.id, whats));
     }
     taken
 }
 
+/// Marks entry `id`'s outcome as unconfirmed: `fs` gave no answer to the
+/// Commit its changes went in, so it may or may not have landed. The entry
+/// keeps its changes, for an undo if it did.
+pub fn mark_unconfirmed(log: &mut ActLog, id: u64) {
+    for entry in log.entries_mut().filter(|e| e.id == id) {
+        entry.outcome = noted(&entry.outcome, "; may not have landed");
+    }
+}
+
+/// `outcome`, then `note`, as one log record carries them: the outcome gives
+/// way, so the note is kept whole and an outcome already clipped (a long `c>`
+/// entry's) never goes past [`MAX_TEXT`], which would set the whole log aside
+/// at the next start.
+fn noted(outcome: &str, note: &str) -> String {
+    let marked = " ...".len();
+    let room = (MAX_TEXT - marked).saturating_sub(note.len() + marked);
+    let kept = crate::show::truncate(outcome, room);
+    actlog::clip(&format!("{kept}{note}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_number_handed_out_again_after_a_commit_with_no_answer_did_not_land() {
+        let mut ledger = Ledger::default();
+        ledger.begin(7);
+        let generation = ledger.take_for_commit().unwrap();
+        ledger.commit_unknown(generation);
+        // fs began the next action as 7: the Commit was dropped.
+        assert!(ledger.reissued(7));
+        assert!(ledger.may_begin().is_err());
+        assert!(matches!(
+            ledger.landed(Ok(())),
+            Err(LogFailed::NotLanded { txn: 7, .. })
+        ));
+        // The next number says the Commit landed: nothing is lost.
+        ledger.commit_unknown(7);
+        assert!(!ledger.reissued(8));
+        assert_eq!(ledger.landed(Ok(())), Ok(()));
+        // And it is asked once.
+        assert!(!ledger.reissued(8));
+    }
 
     #[test]
     fn a_commit_is_done_only_as_its_own_generation() {
@@ -228,7 +351,7 @@ mod tests {
     fn a_commit_with_no_answer_is_not_called_lost() {
         assert!(matches!(
             after_commit(7, CommitAnswer::Unknown("timed out".into())),
-            Err(LogFailed::Failed(_))
+            Err(LogFailed::Unknown(_))
         ));
     }
 
@@ -311,16 +434,40 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_number_that_commits_again_in_the_line_landed() {
-        // A drop, then the line's next action commits as the same number:
-        // that number's changes are on the disk.
+    fn a_lost_number_that_commits_again_in_the_line_still_did_not_land() {
+        // A drop, then something commits as the same number: only its own
+        // changes are on the disk, not the lost ones (bug-hunt-6 H6-24).
         let mut ledger = Ledger::default();
         ledger.begin(7);
         ledger.dropped_open();
         ledger.begin(7);
         let generation = ledger.take_for_commit().unwrap();
         ledger.committed(generation);
-        assert_eq!(ledger.landed(Ok(())), Ok(()));
+        assert!(matches!(
+            ledger.landed(Ok(())),
+            Err(LogFailed::NotLanded { txn: 7, .. })
+        ));
+    }
+
+    #[test]
+    fn a_line_that_lost_its_action_begins_no_other_until_its_log() {
+        let mut ledger = Ledger::default();
+        assert_eq!(ledger.may_begin(), Ok(()));
+        ledger.begin(7);
+        ledger.dropped_open();
+        assert!(ledger.may_begin().is_err());
+        assert!(ledger.landed(Ok(())).is_err());
+        // The next line begins as it likes.
+        assert_eq!(ledger.may_begin(), Ok(()));
+        ledger.begin(7);
+        let generation = ledger.take_for_commit().unwrap();
+        ledger.commit_refused(generation);
+        assert!(ledger.may_begin().is_err());
+        // The shell's own abort is no loss.
+        ledger.landed(Ok(())).unwrap_err();
+        ledger.begin(8);
+        ledger.aborted(8);
+        assert_eq!(ledger.may_begin(), Ok(()));
     }
 
     #[test]
@@ -342,6 +489,19 @@ mod tests {
         let generation = ledger.take_for_commit().unwrap();
         ledger.committed(generation);
         assert_eq!(ledger.landed(Ok(())), Ok(()));
+    }
+
+    #[test]
+    fn a_drop_then_the_same_number_again_then_an_abort_still_did_not_land() {
+        let mut ledger = Ledger::default();
+        ledger.begin(7);
+        ledger.dropped_open();
+        ledger.begin(7);
+        assert_eq!(ledger.undo(7), Undo::AbortOpen);
+        assert!(matches!(
+            ledger.landed(Ok(())),
+            Err(LogFailed::NotLanded { txn: 7, .. })
+        ));
     }
 
     #[test]

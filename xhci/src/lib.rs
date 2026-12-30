@@ -9,12 +9,20 @@
 //!
 //! The driver brings up the controller, resets each connected root port, gives
 //! each device an address, reads its descriptors, configures its HID interfaces
-//! and keeps one interrupt-IN transfer queued on each. Hubs, hot-plug,
-//! isochronous and bulk transfers are left out: a keyboard and a pointer on root
-//! ports are what VirtualBox and most PCs offer.
+//! and keeps one interrupt-IN transfer queued on each. A USB 2 or SuperSpeed
+//! hub is enumerated, down to five tiers, and what is behind it set up like a
+//! device on a root port ([`ss_hub`] has what a SuperSpeed one adds: its
+//! descriptor, its depth, and its ports' link states and warm resets). Devices plugged in or
+//! unplugged later are set up or dropped by [`Controller::service_ports`].
+//!
+//! A Bulk-Only mass storage stick on a root port gets its bulk endpoints, and
+//! [`storage::BulkOnly`] moves its bytes one transfer at a time, each waited
+//! for as setup's control transfers are (a stick behind a hub is not bound
+//! yet). Isochronous transfers are left out.
 //!
 //! Written from the eXtensible Host Controller Interface specification 1.2, the
-//! USB 2.0 specification (chapter 9) and Device Class Definition for HID 1.11
+//! USB 2.0 specification (chapters 9 and 11), the USB 3.2 specification
+//! (chapter 10, for SuperSpeed hubs) and Device Class Definition for HID 1.11
 //! with its usage tables; no code was taken from another driver.
 
 #![no_std]
@@ -30,9 +38,13 @@ pub mod hid;
 pub mod host;
 pub mod regs;
 pub mod ring;
+pub mod ss_hub;
+pub mod storage;
 pub mod trb;
 
-pub use driver::{Attached, Controller, DeviceKind, Input, PortReport};
+pub use driver::{
+    Attached, Change, Controller, DeviceKind, Input, Place, PortReport, Stick, StorageId,
+};
 pub use hal::{Dma, Hal};
 
 /// The page size the driver uses for every structure it hands the controller.
@@ -55,6 +67,15 @@ pub enum Error {
     BadDescriptor,
     /// More devices or endpoints than the driver keeps track of.
     TooMany,
+    /// A kind of device the driver does not drive (a hub with a USB 3
+    /// descriptor on a USB 2 port), or a request a stick's class requests
+    /// may not carry.
+    Unsupported,
+    /// The controller reported a transfer that was not asked for: a length
+    /// past what a TRB asked, or a TRB that was never queued.
+    BadEvent,
+    /// The device was unplugged, or is no longer the one the handle named.
+    Detached,
 }
 
 impl Error {
@@ -68,6 +89,9 @@ impl Error {
             Error::Completion(code) => trb::completion_text(code),
             Error::BadDescriptor => "a device sent a bad descriptor",
             Error::TooMany => "more devices than the driver keeps",
+            Error::Unsupported => "a device the driver does not drive",
+            Error::BadEvent => "the controller reported a transfer not asked for",
+            Error::Detached => "the device is gone",
         }
     }
 }

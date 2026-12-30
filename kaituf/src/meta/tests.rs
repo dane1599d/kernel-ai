@@ -177,3 +177,14 @@ fn hashes_must_be_known_and_match() {
             .contains("unknown hash algorithm md5")
     );
 }
+
+#[test]
+fn a_hostile_pattern_costs_no_more_than_its_length_times_the_text() {
+    let started = std::time::Instant::now();
+    let pattern = "*a".repeat(20) + "b";
+    assert!(!path_matches(&pattern, &"a".repeat(40)));
+    // A million stars in a row are one star, and the stack stays flat.
+    assert!(!path_matches(&("*".repeat(1 << 20) + "x"), "y"));
+    assert!(path_matches(&("*".repeat(1 << 20) + "x"), "yx"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}

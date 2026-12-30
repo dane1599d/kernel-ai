@@ -2,16 +2,19 @@
 //! [--timeout SECS]`: boots a release image as it is (the release itself
 //! once `release/pkgrepo` is committed, else a `release-image --test-root`
 //! one), its one disk on virtio-blk, with the model file attached read-only as the
-//! import disk (`kai-import`), and passes once the console shows the desk, the
-//! shell's answer to `models import` and `updated`'s import line
-//! ([`crate::cases::release::RELEASE_BOOT`]). With no `test=` mode the kernel
-//! never exits by itself, so QEMU is stopped then. `release.yml` runs it.
+//! import disk (`kai-import`), and passes once a person's first steps are done,
+//! none slower than its limit ([`crate::cases::release::RELEASE_BOOT`]): the
+//! model imported, chosen and asked, and a file saved and found after a restart.
+//! With no `test=` mode the kernel never exits by itself, so QEMU is stopped
+//! then. `release.yml` runs it.
 //!
 //! A fresh image's first boot is the recovery install: R finds no boot record,
 //! installs the release in `kai-a` and `kai-b` as trials, arms `kai-a` and
 //! resets. So this boot, unlike the cases', runs without `-no-reboot`: the
 //! same QEMU, disk and firmware variables go on into `kai-a`, as a person's
-//! VM does, and the desk and the keys come on that boot.
+//! VM does, and the desk and the keys come on that boot. The keys wait for
+//! `slots: up in kai-a`, which R's boot never prints: R's desktop may print
+//! `desktop: claimed` just before its reset, and keys sent then are lost.
 
 use crate::cases::release::RELEASE_BOOT;
 use crate::options::{Accel, Sizing};
@@ -23,8 +26,8 @@ use std::time::Duration;
 
 const USAGE: &str =
     "usage: cargo xtask release-boot --image PATH --model PATH [--accel kvm|tcg] [--timeout SECS]";
-/// The import alone moves 639 MB in 7 KiB pushes.
-const DEFAULT_TIMEOUT_S: u64 = 900;
+/// Three starts, an import, an answer and the typing: about a minute under KVM.
+const DEFAULT_TIMEOUT_S: u64 = 300;
 
 struct Args {
     image: PathBuf,
@@ -89,11 +92,13 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let qemu = crate::find_qemu()?;
     let firmware = crate::find_firmware(&qemu, &target_dir)?;
     let accel = crate::resolve_accel(args.accel);
-    let mut qemu_args = qemu::args(&firmware, accel, true, None, Sizing::default());
-    // The first boot's reset, after the recovery install, restarts the VM.
-    qemu_args.retain(|arg| arg != "-no-reboot");
-    qemu::boot_from_disk(&mut qemu_args, &image.to_string_lossy())?;
-    qemu_args.extend(qemu::import_disk_args(&model.to_string_lossy()));
+    let mut qemu_args = qemu_args(
+        &firmware,
+        accel,
+        &image.to_string_lossy(),
+        &model.to_string_lossy(),
+        signed.length,
+    )?;
     let monitor = qemu::free_port()?;
     qemu_args.push("-monitor".into());
     qemu_args.push(format!("tcp:127.0.0.1:{monitor},server=on,wait=off"));
@@ -122,6 +127,31 @@ pub fn main(args: &[String]) -> Result<(), String> {
         capture: None,
     };
     qemu::run_test(&qemu, &qemu_args, &target_dir, &run)
+}
+
+/// The release boot's QEMU arguments, short of the monitor: `image` as the
+/// boot disk, `model` (`model_len` bytes) as the import disk, no `-no-reboot`,
+/// and the guest memory a person importing that model would get.
+fn qemu_args(
+    firmware: &crate::Firmware,
+    accel: Accel,
+    image: &str,
+    model: &str,
+    model_len: u64,
+) -> Result<Vec<String>, String> {
+    // Not the 512 MiB default: the full system plan, with the index service
+    // (#1960), does not fit it, and Models sizes a person's VM by
+    // `kabi::model::guest_mib`, so this boot gets what theirs would.
+    let sizing = Sizing {
+        mem_mib: Some(crate::disk::memory_mib_for(model_len)),
+        ..Sizing::default()
+    };
+    let mut args = qemu::args(firmware, accel, true, None, sizing);
+    // The first boot's reset, after the recovery install, restarts the VM.
+    args.retain(|arg| arg != "-no-reboot");
+    qemu::boot_from_disk(&mut args, image)?;
+    args.extend(qemu::import_disk_args(model));
+    Ok(args)
 }
 
 /// What `pkg` prints when the image's repository does not check out, which
@@ -163,7 +193,43 @@ mod tests {
         const { assert!(RELEASE_BOOT.stops) };
         assert_eq!(RELEASE_BOOT.keys.len(), RELEASE_BOOT.keys_on.len());
         assert!(RELEASE_BOOT.expect.iter().all(|text| !text.is_empty()));
+        assert_eq!(RELEASE_BOOT.keys_on[0], crate::cases::release::KAI_A_UP);
+        assert!(RELEASE_BOOT.keys_on[0].contains("kai-a"));
+        assert!(
+            RELEASE_BOOT
+                .expect
+                .contains(&crate::cases::release::KAI_A_UP)
+        );
         assert!(RELEASE_BOOT.data.is_none() && RELEASE_BOOT.import.is_none());
+    }
+
+    /// The model the case waits for and times is the one it imports.
+    #[test]
+    fn the_case_names_the_model_the_catalog_pins() {
+        use crate::cases::release::{MODEL_BYTES, MODEL_KEPT};
+        let signed = models::release_test().unwrap().remove(0);
+        assert_eq!(MODEL_BYTES, signed.length);
+        let kept = format!("updated: model {} kept", &signed.sha256[..12]);
+        assert_eq!(MODEL_KEPT, kept);
+    }
+
+    /// The release boot's VM has the memory a person importing qwen3-0.6b
+    /// would get (`kabi::model::guest_mib`), more than the 512 MiB default
+    /// the full system plan outgrew with the index service (#1960).
+    #[test]
+    fn the_release_boot_gets_the_memory_a_person_importing_the_model_would() {
+        let firmware = crate::Firmware {
+            code: PathBuf::from("code.fd"),
+            vars: PathBuf::from("target/ovmf-vars.fd"),
+        };
+        let signed = models::release_test().unwrap().remove(0);
+        let list = qemu_args(&firmware, Accel::Kvm, "r.img", "m.gguf", signed.length).unwrap();
+        let mib = crate::disk::memory_mib_for(signed.length);
+        assert!(mib > crate::disk::BASE_MEMORY_MIB);
+        let memory: Vec<_> = list.windows(2).filter(|w| w[0] == "-m").collect();
+        assert_eq!(memory.len(), 1);
+        assert_eq!(memory[0][1], format!("{mib}M"));
+        assert!(!list.iter().any(|arg| arg == "-no-reboot"));
     }
 
     /// `pkg: FAIL`, every case's other forbidden lines and an image with no

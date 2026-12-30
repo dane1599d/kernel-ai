@@ -106,15 +106,21 @@ impl Lease {
         unsafe { core::slice::from_raw_parts_mut(self.address as *mut u8, self.len) }
     }
 
-    /// `request` on `file` with a duplicate of the `Shm` moved in.
+    /// `request` on `file` with a duplicate of the `Shm` moved in, asked again
+    /// while another caller's action keeps it Busy (`super::unbusy`; a Busy
+    /// answer closes the copy it moved, so each try moves a fresh one).
     /// Refused once the `Shm` is poisoned ([`poisoned`]), so a caller that
     /// holds a lease can never send it again.
     pub fn ask(&self, file: Handle, request: Request) -> Result<Reply, String> {
+        super::unbusy(|| self.ask_once(file, &request), fsproto::busy::is_busy)
+    }
+
+    fn ask_once(&self, file: Handle, request: &Request) -> Result<Reply, String> {
         if poisoned() {
             return Err(String::from("the bulk Shm is poisoned"));
         }
         let copy = sys::handle_dup(self.handle, MOVED).map_err(|e| format!("HANDLE_DUP: {e:?}"))?;
-        let bytes = fsproto::encode_request(&request);
+        let bytes = fsproto::encode_request(request);
         let mut reply = alloc::vec![0u8; fsproto::MAX_MESSAGE];
         let mut moved = [Handle::NONE; MAX_TRANSFER];
         let call = sys::call_h(

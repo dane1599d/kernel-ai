@@ -10,19 +10,18 @@ name = "kernel"
 test = false
 bench = false
 
-[features]
-# Links the Rhai and wasmi spikes into the kernel and runs them at boot (M0 spike).
-spikes = ["dep:spike-rhai", "dep:spike-wasmi"]
-
 [dependencies]
 acpitables = { path = "../acpitables" }
+amdvi = { path = "../amdvi" }
 captable = { path = "../captable" }
 cpufeat = { path = "../cpufeat" }
 csprng = { path = "../csprng" }
 devkit = { path = "../devkit" }
+hda = { path = "../hda" }
 devmatch = { path = "../devmatch" }
 deskgeom = { path = "../deskgeom" }
 diskmap = { path = "../diskmap" }
+espfat = { path = "../espfat" }
 fsproto = { path = "../fsproto" }
 kabi = { path = "../kabi" }
 kaiprofile = { path = "../kaiprofile" }
@@ -39,6 +38,7 @@ netcore = { path = "../netcore" }
 netdest = { path = "../netdest" }
 nvme = { path = "../nvme" }
 pci = { path = "../pci" }
+rtc = { path = "../rtc" }
 sched = { path = "../sched" }
 supervise = { path = "../supervise" }
 termcore = { path = "../termcore" }
@@ -46,7 +46,9 @@ gfxcore = { path = "../gfxcore" }
 serde = { version = "1.0.229", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 smoltcp = { version = "0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "proto-dns", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4"] }
-virtio-drivers = { version = "0.13.0", default-features = false, features = ["alloc"] }
+# Pinned: entropy.rs sizes the virtio-rng's bounce slots from its private
+# queue depth (8), so a new version is checked against RNG_QUEUE_SIZE first.
+virtio-drivers = { version = "=0.13.0", default-features = false, features = ["alloc"] }
 talc = "5.1.1"
 noto-sans-mono-bitmap = { version = "0.3.2", default-features = false, features = ["regular", "bold", "size_16", "size_20", "size_24", "size_32", "unicode-basic-latin", "unicode-latin-1-supplement", "unicode-specials"] }
 spin = "0.12.3"
@@ -56,5 +58,3 @@ x86_64 = "0.15.5"
 # Already in the tree through virtio-drivers; named for the Transport trait's bounds.
 zerocopy = { version = "0.8.40", default-features = false }
 bitflags = { version = "2.13.2", default-features = false }
-spike-rhai = { path = "../spikes/rhai", optional = true }
-spike-wasmi = { path = "../spikes/wasmi", optional = true }

@@ -86,6 +86,29 @@ fn may_run_asks_what_a_run_would_get_and_starts_nothing() {
     }
 }
 
+/// An agent's may-run is `ok` only for an `agent=pkg` line, so the shell
+/// mints no badge for a line that would refuse it (P4b's review, r237).
+#[test]
+fn may_run_agent_wants_an_agent_pkg_line() {
+    let plan = parse_plan(&format!(
+        "llm caps=serve\n{RUN_PLAN}\nhelper program=comphost caps=serve+component+call uses=llm+shell start=pkg agent=pkg"
+    ));
+    assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+    let pids = [None, Some(10), Some(11), None, Some(13), None];
+    let held: Vec<(&ServiceSpec, Option<u64>)> = plan.services.iter().zip(pids).collect();
+    assert_eq!(
+        parse_may_run_agent("may-run-agent helper"),
+        Some(("helper", None))
+    );
+    assert_eq!(encode_may_run_agent("helper", None), "may-run-agent helper");
+    assert_eq!(parse_may_run_agent("may-run helper"), None);
+    assert_eq!(may_run_agent("helper", None, &held, 11), Ok(()));
+    // An app's start=pkg line runs no agent.
+    assert_eq!(may_run_agent("notes", None, &held, 11), Err(NOT_AGENT_LINE));
+    assert_eq!(may_run_agent("files", None, &held, 11), Err(NOT_PLANNED));
+    assert!(may_run_agent("helper", None, &held, 13).is_err());
+}
+
 #[test]
 fn a_withdraw_reads_as_a_run_and_is_gated_as_one() {
     let plan = parse_plan(RUN_PLAN);
@@ -136,16 +159,17 @@ fn the_v0_1_system_plan_parses_and_its_routes_come_first() {
             assert_eq!(service.program, "comphost", "{name}");
         }
         // The shell's routes after `updated`: `desktop`, and with `pkg` (where the
-        // editor's builds install) `pkg` after it.
+        // editor's builds install) `pkg` after it, then `index` (`search_files`).
         let shell = named("shell").expect("the shell is planned");
         let tail: &[&str] = if files {
-            &["desktop", "pkg", "fetch", "send"]
+            &["desktop", "pkg", "index", "fetch", "send"]
         } else {
             &["desktop", "fetch", "send"]
         };
         assert_eq!(shell.uses[shell.uses.len() - tail.len()..], *tail);
         assert_eq!(named("pkg").is_some(), files);
         assert_eq!(named("fs").is_some(), files);
+        assert_eq!(named("index").is_some(), files);
         let desktop = named("desktop").expect("the desktop is planned");
         assert_eq!(desktop.uses.contains(&String::from("pkg")), files);
         // `updated` reaches Hugging Face's resolve host and its file storage,

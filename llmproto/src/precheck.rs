@@ -16,6 +16,13 @@ const STRING_H: [&str; 14] = [
     "strstr", "memcpy", "memset", "memcmp", "memmove",
 ];
 
+/// The include a program that calls one of [`STRING_H`] gets in front.
+const STRING_H_INCLUDE: &str = "#include <string.h>\n";
+/// The most bytes [`prepare`] puts in front of a source. The source it
+/// returns is what the shell builds, keeps and sends back for a repair or a
+/// change, so a repair's framing allows them (`script::Lang::repair_bytes`).
+pub const ADDED_BYTES: usize = STRING_H_INCLUDE.len();
+
 /// Type words that start a declaration.
 const TYPES: [&str; 9] = [
     "I64", "int", "long", "char", "short", "unsigned", "signed", "double", "float",
@@ -50,7 +57,7 @@ fn checked(source: &str, calls: &[&str], header: &str) -> Prepared {
         .lines()
         .any(|line| line.trim_start().starts_with("#include") && line.contains("<string.h>"));
     let (source, shift) = match needs_string_h && !has_string_h {
-        true => (format!("#include <string.h>\n{source}"), 1),
+        true => (format!("{STRING_H_INCLUDE}{source}"), 1),
         false => (source.to_string(), 0),
     };
     let mut problems = shadowed(&tokens, calls, header);
@@ -398,5 +405,16 @@ mod tests {
         assert_eq!(state.problems.len(), 1, "{:?}", state.problems);
         let fine = prepare_app(crate::pack::capp1::TEMPLATE);
         assert_eq!(fine.problems, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_include_is_all_prepare_adds() {
+        assert_eq!(ADDED_BYTES, "#include <string.h>\n".len());
+        let source = "I64 n = strlen(\"ab\");";
+        assert_eq!(
+            prepare(source, &CALLS).source.len(),
+            source.len() + ADDED_BYTES
+        );
+        assert_eq!(prepare_app(source).source.len(), source.len() + ADDED_BYTES);
     }
 }

@@ -8,6 +8,7 @@ use crate::goalrows::GOALS_ONLY;
 use crate::{Reply, Shell};
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use goalcore::report::Report;
 
 impl Shell {
@@ -19,15 +20,73 @@ impl Shell {
         text: &str,
     ) -> Option<Reply> {
         let report = text.strip_prefix("report ");
-        if text != "next" && report.is_none() {
+        let post = text.strip_prefix("post ");
+        let state = text.strip_prefix("state ");
+        let asking = text.strip_prefix("asking ");
+        if text != "next"
+            && report.is_none()
+            && post.is_none()
+            && state.is_none()
+            && asking.is_none()
+        {
             return None;
         }
         if caller.name().as_str() != "goals" {
             return Some(Reply::err(GOALS_ONLY));
         }
-        Some(match report {
-            Some(rest) => self.goal_report(rest),
-            None => self.goal_next(),
+        if let Some(rest) = asking {
+            return Some(self.goal_asking(rest));
+        }
+        Some(match (report, post, state) {
+            (Some(rest), ..) => self.goal_report(rest),
+            (_, Some(line), _) => self.goal_post(line),
+            (.., Some(word)) => self.goal_state(word.trim()),
+            _ => self.goal_next(),
+        })
+    }
+
+    /// `agent-step post <line>`: one line for the panel's history, a goal's check-in
+    /// or "waiting for you". It is kept as one printable line (the words are the
+    /// goal's, never run), and the shell gives it to `desktop`
+    /// ([`Shell::take_goal_posts`]).
+    fn goal_post(&mut self, line: &str) -> Reply {
+        let line = one_line(line);
+        if line.is_empty() {
+            return Reply::err("usage: agent-step post <line>");
+        }
+        if speaks_as_maint(&line) {
+            return Reply::err("a goal's line may not begin as maint's lines do");
+        }
+        self.goal_book.post(line);
+        Reply::ok("posted")
+    }
+
+    /// `agent-step state working|waiting|paused|none`: how the panel shows the
+    /// goals agent.
+    fn goal_state(&mut self, word: &str) -> Reply {
+        let state = match word {
+            "none" => None,
+            word => match goalcore::AgentState::from_word(word) {
+                Some(state) => Some(state),
+                None => return Reply::err("usage: agent-step state working|waiting|paused|none"),
+            },
+        };
+        self.goal_book.agent_state = state;
+        Reply::ok("noted")
+    }
+
+    /// The lines `goals` posted for the panel since the last call, oldest first.
+    pub fn take_goal_posts(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.goal_book.posts)
+    }
+
+    /// The goals agent's state for the panel when it changed since the last call:
+    /// `Some(state)` to tell (`None` inside: nothing to show), `None` for no change.
+    pub fn take_goal_agent_state(&mut self) -> Option<Option<goalcore::AgentState>> {
+        let book = &mut self.goal_book;
+        (book.agent_state != book.told).then(|| {
+            book.told = book.agent_state;
+            book.agent_state
         })
     }
 
@@ -68,6 +127,9 @@ impl Shell {
                 for status in statuses.iter().filter(|s| s.state.is_final()) {
                     self.goal_ended(status.goal, status.state.word());
                 }
+                for status in statuses.iter().filter(|s| !s.state.is_final()) {
+                    self.goal_stands(status.goal, status.state);
+                }
             }
             Some(Report::Gone(goal)) if *goal == queued.goal => {
                 self.goal_ended(queued.goal, "forgotten");
@@ -81,6 +143,14 @@ impl Shell {
         // ceiling back: the safe way round.
         let refused_add =
             queued.command.starts_with("goal-add ") && !matches!(report, Some(Report::Ok(_)));
+        // An extend goals did not give: the goal is as it was before the yes.
+        if let (Some(before), false) = (&queued.before, matches!(report, Some(Report::Ok(_))))
+            && let Ok(kept) = self.goal_book.goal(queued.goal)
+        {
+            kept.budget = before.budget;
+            kept.by_ms = before.by_ms;
+            kept.stop.clone_from(&before.stop);
+        }
         if refused_add {
             self.roster.revoke_goal(queued.goal);
         }
@@ -102,6 +172,26 @@ impl Shell {
         }
     }
 
+    /// Goal `goal` stands at `state`, as `goals` reported it: one going again
+    /// was given what it lacked, and one still stopped (an extend that gave
+    /// something else) is again for its resume (`goalresume`).
+    fn goal_stands(&mut self, goal: u64, state: goalcore::State) {
+        let Ok(kept) = self.goal_book.goal(goal) else {
+            return;
+        };
+        match state {
+            goalcore::State::Paused(stop) if goalcore::queue::STOPS.contains(&stop) => {
+                // In `STOPS`' order, as `goals`' own word gives them.
+                let held = core::mem::take(&mut kept.stop);
+                kept.stop = goalcore::queue::STOPS
+                    .into_iter()
+                    .filter(|s| *s == stop || held.contains(s))
+                    .collect();
+            }
+            _ => kept.stop.clear(),
+        }
+    }
+
     /// Goal `goal` takes no more steps (`word` says why): its ceiling goes.
     fn goal_ended(&mut self, goal: u64, word: &'static str) {
         self.roster.revoke_goal(goal);
@@ -114,7 +204,14 @@ impl Shell {
 /// What goals reported, as one printable line for `goal_list` and the audit:
 /// every character but printable ASCII (a newline, a control) a space, runs of spaces one, at
 /// most `goalcore::MAX_TEXT` characters.
-fn one_line(text: &str) -> String {
+/// Whether `line` begins "maint:", as the panel shows `maint`'s lines (it names
+/// the agent that way): a goal's words must not pass for them.
+fn speaks_as_maint(line: &str) -> bool {
+    let name = line.trim_start().split(':').next().unwrap_or("");
+    line.contains(':') && name.trim_end().eq_ignore_ascii_case("maint")
+}
+
+pub(crate) fn one_line(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         let c = if (' '..='~').contains(&c) { c } else { ' ' };

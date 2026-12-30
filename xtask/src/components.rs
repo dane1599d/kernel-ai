@@ -7,6 +7,7 @@ use crate::esp::Module;
 use crate::sha256_hex;
 use kabi::live::{ACTIONS_SECTION, MANIFEST_SECTION, SOURCE_SECTION};
 use livecore::artifact::{self, Manifest};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
@@ -112,7 +113,7 @@ pub const NOTES_RECIPE: Recipe = Recipe {
 pub const NOTES_WINDOW_RECIPE: Recipe = Recipe {
     component: "notes-window",
     krate: "comp-notes-window",
-    dirs: &[WINDOW, NOTES_UI, NOTES],
+    dirs: &[WINDOW, NOTES_UI, NOTES, "apps/ui-bind"],
     feature: None,
     wit: &[WINDOW_WIT, "wit/kai-ui", NOTES_WIT],
 };
@@ -206,24 +207,9 @@ const fn bad(label: &'static str, feature: &'static str) -> Version {
     }
 }
 
-/// Every version that ships on the boot drive: `notes` 1 and 2 and the apps.
-/// The broken `notes` versions the M9a test expects to roll back are
-/// [`TEST_ONLY`].
+/// Every version that ships on the boot drive: the apps the system plan starts
+/// ([`shipped`]).
 pub const VERSIONS: &[Version] = &[
-    Version {
-        label: "1",
-        recipe: Recipe {
-            component: "notes",
-            krate: "comp-notes-v1",
-            dirs: &["components/fixtures/notes-v1"],
-            feature: None,
-            wit: &[NOTES_WIT],
-        },
-    },
-    Version {
-        label: "2",
-        recipe: NOTES_RECIPE,
-    },
     // The windows P4 ships, each also a package of the image's repository.
     Version {
         label: WINDOW_LABEL,
@@ -255,13 +241,29 @@ pub const VERSIONS: &[Version] = &[
     },
 ];
 
-/// Versions only the test images carry: a fixture that exists to be driven by a
-/// boot case, never shipped. [`build`] leaves them out, so the release and slot
-/// images, the VM image and the package repository never hold one;
-/// [`build_for_tests`] adds them for the images `cargo xtask test` boots, and
-/// [`check_no_test_only`] fails an image that has one. A version here is not also
-/// in [`VERSIONS`].
+/// Versions only the images `cargo xtask test` and `run` boot carry, never
+/// shipped: the headless `notes`, which needs a build service, and fixtures that
+/// exist to be driven by a boot case. [`build`] leaves them out, so the release
+/// and slot images, the VM image and the package repository never hold one;
+/// [`build_for_tests`] adds them, and [`check_no_test_only`] fails an image that
+/// has one. A version here is not also in [`VERSIONS`].
 pub const TEST_ONLY: &[Version] = &[
+    // The headless `notes` the live-edit cases update from 1 to 2, and whose 2
+    // `run --edit` edits.
+    Version {
+        label: "1",
+        recipe: Recipe {
+            component: "notes",
+            krate: "comp-notes-v1",
+            dirs: &["components/fixtures/notes-v1"],
+            feature: None,
+            wit: &[NOTES_WIT],
+        },
+    },
+    Version {
+        label: "2",
+        recipe: NOTES_RECIPE,
+    },
     // `notes` versions that fail to import, fail their health check, trap and
     // spin: live-update rolls each back (M9a), and `:fault notes` names
     // 3-trap's panic. A release must never offer one to update into.
@@ -329,38 +331,81 @@ pub fn build(root: &Path) -> Result<Vec<Module>, String> {
 /// run, and nothing else.
 pub fn build_for_tests(root: &Path) -> Result<Vec<Module>, String> {
     check_target()?;
-    VERSIONS
+    let mut modules: Vec<Module> = VERSIONS
         .iter()
         .chain(TEST_ONLY)
         .map(|version| build_one(root, version))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    modules.extend(agents::build(root)?);
+    Ok(modules)
 }
 
-/// Fails if one of `modules` is a [`TEST_ONLY`] fixture: what an image that
-/// ships (the release and slot images, a VM image) is checked with before it is
-/// made.
+/// Programs the kernel starts itself, on no plan line: the supervisor, and the
+/// runner of a script's jobs.
+const KERNEL_STARTS: [&str; 2] = ["supervisor", "scriptrun"];
+
+/// Where each program and component a shipped image can start sits on its boot
+/// drive: what the kernel starts itself, and what each line of the system plan
+/// runs. The one list of what ships, so a program ships once it is planned.
+/// `edit` is not on it: only a boot with a build service (`build=`) plans it.
+pub fn shipped() -> BTreeSet<String> {
+    let mut programs = BTreeSet::from(KERNEL_STARTS.map(String::from));
+    let mut paths = BTreeSet::new();
+    for files in [false, true] {
+        for line in kabi::plan::system::plan("llm", files).lines() {
+            let name = line.split_whitespace().next().unwrap_or_default();
+            let word = |key: &str| line.split_whitespace().find_map(|w| w.strip_prefix(key));
+            programs.insert(word("program=").unwrap_or(name).into());
+            if let Some(version) = word("version=") {
+                paths.insert(format!("comp/{name}/{version}.wasm"));
+            }
+        }
+    }
+    for program in programs {
+        paths.insert(format!("user/{program}.elf"));
+        paths.insert(format!("user/{program}.lines"));
+    }
+    paths
+}
+
+/// Fails if one of `modules` is a program or component the shipped plan cannot
+/// start ([`shipped`]), or a test agent: what an image that ships (the release
+/// and slot images, a VM image) is checked with before it is made.
 pub fn check_no_test_only(modules: &[Module]) -> Result<(), String> {
-    check_none_of(modules, TEST_ONLY)
+    let shipped = shipped();
+    if let Some(module) = modules.iter().find(|m| {
+        (m.path.starts_with("user/") || m.path.starts_with("comp/")) && !shipped.contains(&m.path)
+    }) {
+        return Err(format!(
+            "{} is nothing the shipped plan starts and must not ship in this image",
+            module.path
+        ));
+    }
+    for agent in agents::AGENTS {
+        let path = agents::module_path(agent);
+        if modules.iter().any(|m| m.path == path) {
+            return Err(format!(
+                "{path} is a test agent and must not ship in this image"
+            ));
+        }
+        // Nor as an offer in the image's signed repository (P4d).
+        let target = format!("/targets/{}-", agent.name);
+        if let Some(m) = modules
+            .iter()
+            .find(|m| m.path.contains(&target) && m.path.ends_with(".kpkg"))
+        {
+            return Err(format!(
+                "{} is a test agent's offer and must not ship in this image",
+                m.path
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Where a version's module sits on the boot drive.
 fn module_path(version: &Version) -> String {
     format!("comp/{}/{}.wasm", version.recipe.component, version.label)
-}
-
-/// By exact module path: a component may ship some versions and keep others for
-/// the tests (notes ships 1 and 2 and tests 3-import), so the component's name
-/// alone is not the fixture.
-fn check_none_of(modules: &[Module], fixtures: &[Version]) -> Result<(), String> {
-    for fixture in fixtures {
-        let path = module_path(fixture);
-        if modules.iter().any(|m| m.path == path) {
-            return Err(format!(
-                "{path} is a test fixture and must not ship in this image"
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn check_target() -> Result<(), String> {
@@ -378,7 +423,13 @@ fn check_target() -> Result<(), String> {
     Ok(())
 }
 
-fn build_one(root: &Path, version: &Version) -> Result<Module, String> {
+/// Builds crate `krate` for wasm32 with the `component` profile: its module.
+pub(crate) fn compile(
+    root: &Path,
+    krate: &str,
+    label: &str,
+    feature: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut command = Command::new(cargo);
     command
@@ -387,31 +438,33 @@ fn build_one(root: &Path, version: &Version) -> Result<Module, String> {
             "build",
             "--quiet",
             "-p",
-            version.recipe.krate,
+            krate,
             "--target",
             TARGET,
             "--profile",
             "component",
         ])
-        .env("KAI_VERSION", version.label);
-    if let Some(feature) = version.recipe.feature {
+        .env("KAI_VERSION", label);
+    if let Some(feature) = feature {
         command.args(["--features", feature]);
     }
     let status = command
         .status()
         .map_err(|e| format!("cannot run cargo: {e}"))?;
     if !status.success() {
-        return Err(format!(
-            "building {} {} failed",
-            version.recipe.component, version.label
-        ));
+        return Err(format!("building {krate} {label} failed"));
     }
     let wasm = root
         .join("target")
         .join(TARGET)
         .join("component")
-        .join(format!("{}.wasm", version.recipe.krate.replace('-', "_")));
-    let module = fs::read(&wasm).map_err(|e| format!("cannot read {}: {e}", wasm.display()))?;
+        .join(format!("{}.wasm", krate.replace('-', "_")));
+    fs::read(&wasm).map_err(|e| format!("cannot read {}: {e}", wasm.display()))
+}
+
+fn build_one(root: &Path, version: &Version) -> Result<Module, String> {
+    let recipe = &version.recipe;
+    let module = compile(root, recipe.krate, version.label, recipe.feature)?;
     let source = bundle_source(root, version.recipe.dirs)?;
     let (module_len, source_len) = (module.len(), source.len());
     let bytes = pack(root, &version.recipe, version.label, module, &source)?;
@@ -509,5 +562,6 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
+pub mod agents;
 #[cfg(test)]
 mod tests;

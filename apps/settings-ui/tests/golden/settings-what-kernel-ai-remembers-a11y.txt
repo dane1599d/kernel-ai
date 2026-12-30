@@ -1,0 +1,16 @@
+[0] window "Settings"
+[1] group ""
+[2] tab_list "" = "What Kernel AI remembers"
+[3] group ""
+[4] label "What Kernel AI remembers"
+[52] text_input "New words" = ""
+[53] button "Forget all" runs memory_forget_all
+[15000] group ""
+[16000] label "2: My sister is Ana"
+[17000] button "Change" runs memory_edit
+[18000] button "Forget" runs memory_forget
+[15001] group ""
+[16001] label "1: I use metric units"
+[17001] button "Change" runs memory_edit
+[18001] button "Forget" runs memory_forget
+[59] switch "Kai may propose memories" = "on"

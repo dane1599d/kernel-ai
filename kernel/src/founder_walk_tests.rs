@@ -18,6 +18,7 @@
 //! 5. `open notes` shows its window, its close control closes it, and `open
 //!    notes` brings it back.
 
+use crate::agent_desk_tests::{printed, window_up};
 use crate::claim_tests::{type_keys, type_text};
 use crate::desk_tests;
 use crate::display::claim;
@@ -29,8 +30,6 @@ use core::ops::Range;
 
 const CASE: &str = "founder-walk";
 const CALL_MS: u64 = 60_000;
-/// Time for comphost to start an app and paint its first frames under TCG.
-const OPEN_MS: u64 = 10_000;
 /// Time for a typed line or a click to show.
 const SETTLE_MS: u64 = 2_000;
 /// How long a line may take to show its answer, a model's rounds included.
@@ -63,7 +62,7 @@ const READ_ROWS: &str =
 const COUNT_NOTES: &str = "kai-call 1\nfunc app:notes/actions@1.0.0#count\nargs {}\n";
 
 /// The lines the walk types, which the mock model answers
-/// (`xtask/src/mock_llm.rs`), and what their answers show.
+/// (`xtask/src/mock_llm/`), and what their answers show.
 const CPUS_LINE: &str = "show me the cpus please";
 const ABILITIES_LINE: &str = "what can you do with the cpus";
 const CLARIFY_LINE: &str = "do more with the cpus";
@@ -241,10 +240,8 @@ fn typed_line_shows(before: &[u64], across: usize) -> Result<(), &'static str> {
 /// row before Enter, and Enter runs it.
 fn terminal_runs_the_line() -> Result<(), &'static str> {
     panel_line("open terminal");
-    desk_tests::wait("founder-walk: the Terminal to start", || {
-        !process::named(TERMINAL).is_empty()
-    })?;
-    threads::sleep_ms(OPEN_MS);
+    window_up(CASE, TERMINAL)?;
+    printed(CASE, "Done: window terminal open (was closed).")?;
     log!("{CASE}: the Terminal opened from the panel");
     let (before, across) = still_screen()?;
     type_text(CPUS_LINE);
@@ -435,8 +432,9 @@ fn notes_came_back() -> Result<(), &'static str> {
 /// again; it must be open again, as the host also checks.
 fn notes_open_close_open() -> Result<(), &'static str> {
     let desk = desk()?;
+    // Its window is there since step 4, so this brings it to the front.
     panel_line("open notes");
-    threads::sleep_ms(OPEN_MS);
+    printed(CASE, "Done: keyboard focus on w2")?;
     // The pane `open notes` was sent from may cover Notes' close control
     // (at 1024x768 it floats over the windows' right side): closed by its
     // close item, which works at every size.
@@ -445,7 +443,7 @@ fn notes_open_close_open() -> Result<(), &'static str> {
     threads::sleep_ms(SETTLE_MS);
     log!("{CASE}: Notes' window was closed from its control");
     panel_line("open notes");
-    threads::sleep_ms(OPEN_MS);
+    printed(CASE, "Done: window notes open (was closed).")?;
     if process::named(NOTES).is_empty() {
         return Err("founder-walk: Notes ended instead of coming back");
     }

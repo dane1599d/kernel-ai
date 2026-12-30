@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Look up the catalog entry
         id: entry
         env:
@@ -41,7 +41,8 @@ jobs:
         run: |
           git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp
           test "$(git -C llama.cpp rev-parse HEAD)" = "$LLAMA_COMMIT"
-          cmake -S llama.cpp -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF
+          # No web UI: a shallow clone is build b1, which has no prebuilt UI; the goldens use only the HTTP API.
+          cmake -S llama.cpp -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_USE_PREBUILT_UI=OFF
           cmake --build build --target llama-server -j "$(nproc)"
       - name: Record tokenizer and greedy ids
         env:
@@ -101,7 +102,7 @@ jobs:
           json.dump(out, open("goldens.json", "w"), indent=2)
           print(json.dumps(out)[:2000])
           EOF
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: goldens-${{ inputs.model }}
           path: goldens.json

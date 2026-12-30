@@ -67,6 +67,8 @@ pub struct CoreInstance {
     pub(crate) on_edit_reply: Option<String>,
     /// The `kai:files/replies` `on-done` export, when the module has one.
     pub(crate) on_files_reply: Option<String>,
+    /// The `kai:agent/run` exports, by name, when the module has them.
+    pub(crate) agent_run: Vec<(&'static str, String)>,
 }
 
 impl CoreInstance {
@@ -163,6 +165,7 @@ pub fn load_core_granted(
         model_uses: Default::default(),
         edit: Default::default(),
         files: Default::default(),
+        agent: Default::default(),
         memory: None,
     };
     let mut store = Store::new(&engine, state);
@@ -220,6 +223,11 @@ pub fn load_core_granted(
         .iter()
         .find(|f| f.interface == crate::edit::REPLIES && f.name == "on-reply")
         .and_then(|f| export_for(&module, f));
+    let agent_run = crate::agent_tables::AGENT_EXPORTS
+        .iter()
+        .filter(|f| f.interface == crate::agent::RUN)
+        .filter_map(|f| export_for(&module, f).map(|export| (f.name, export)))
+        .collect();
     let on_files_reply = tables::EXPORTS
         .iter()
         .find(|f| f.interface == crate::files::REPLIES && f.name == "on-done")
@@ -247,6 +255,7 @@ pub fn load_core_granted(
         on_models_used,
         on_edit_reply,
         on_files_reply,
+        agent_run,
     })
 }
 
@@ -290,6 +299,7 @@ fn link_imports(
             return Err(link_err(format!("{qualified} {name} is not a function")));
         };
         let entry = link::find(tables::IMPORTS, qualified, name)
+            .or_else(|| link::find(crate::agent_tables::AGENT_IMPORTS, qualified, name))
             .ok_or_else(|| link_err(format!("no host function {qualified} {name}")))?;
         if !link::core_matches(entry.core_params, ty.params())
             || !link::core_matches(entry.core_results, ty.results())
@@ -297,6 +307,30 @@ fn link_imports(
             return Err(link_err(format!("{qualified} {name} has the wrong type")));
         }
         let bound = match (entry.interface, entry.name) {
+            // An agent's world is its own: nothing past it links (P3).
+            (interface, _) if grants.agent && !crate::agent::may_import(interface) => {
+                return Err(link_err(format!("{interface} is not in an agent's world")));
+            }
+            (crate::agent::MODEL | crate::agent::MEMORY, _) if !crate::agent::granted(grants) => {
+                return Err(link_err(format!(
+                    "{qualified} is an agent's, and this component is not loaded as one"
+                )));
+            }
+            (crate::agent::MODEL, "prompt") => {
+                linker.func_wrap(qualified, name, crate::agent::prompt)
+            }
+            (crate::agent::MODEL, "tokens-left") => {
+                linker.func_wrap(qualified, name, crate::agent::tokens_left)
+            }
+            (crate::agent::MEMORY, "search") => {
+                linker.func_wrap(qualified, name, crate::agent::search)
+            }
+            (crate::agent::MEMORY, "remember") => {
+                linker.func_wrap(qualified, name, crate::agent::remember)
+            }
+            (crate::agent::MEMORY, "forget") => {
+                linker.func_wrap(qualified, name, crate::agent::forget)
+            }
             ("kai:app/log", "write") => linker.func_wrap(qualified, name, log),
             ("kai:app/log", "panic") => linker.func_wrap(qualified, name, panic),
             ("kai:app/clock", "now-ms") => {
@@ -430,6 +464,7 @@ impl CoreInstance {
         self.system_call_begins();
         self.models_call_begins();
         self.net_call_begins();
+        self.agent_call_begins();
         let result = appabi::call(self, func, args).map_err(|trap| {
             self.last
                 .take()
@@ -440,6 +475,7 @@ impl CoreInstance {
             self.system_call_faulted();
             self.models_call_faulted();
             self.net_call_faulted();
+            self.agent_call_faulted();
         }
         result
     }
@@ -560,6 +596,10 @@ impl Guest for CoreInstance {
                 _ => Err(Trap("a result outside the core types".into())),
             })
             .collect()
+    }
+
+    fn has_export(&mut self, export: &str) -> bool {
+        self.instance.get_func(&self.store, export).is_some()
     }
 
     fn rep(&mut self, _h: u32) -> Result<u32, Trap> {

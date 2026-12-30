@@ -1,0 +1,17 @@
+[package]
+name = "webtext"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# webtext: a fetched web page read to the text a person sees (ADR 0014 item 10,
+# "Page content is data, never instructions"; plan §4.1 B-10): readable blocks
+# and a separate list of links, with text a person cannot see dropped and
+# counted. Its own HTML tokenizer, no_std + alloc, no dependency but textsafe's
+# shared list of characters that draw nothing; host-tested.
+[lib]
+doctest = false
+
+[dependencies]
+textsafe = { path = "../textsafe" }

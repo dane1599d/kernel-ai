@@ -1,0 +1,100 @@
+name: embedding golden
+
+# Manual (agents OS plan row S2, ADR 0013 section 4): search's embedder, the
+# pinned Qwen3-Embedding-0.6B Q8_0 (xtask/models.json `embedders`) through
+# `semindex::qwen` and `infer`'s last-token pooling, against llama.cpp's
+# `--pooling last` on S13-3's 100 strings. The bar: a cosine of at least 0.999
+# on every string and the same token ids (`cargo xtask embed check`). It runs a
+# real model, so only here, on GitHub's runner; the manager dispatches it.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # llama.cpp b11399, 2026-10-04, as llama-goldens.yml and S13-3.
+  LLAMA_TAG: b11399
+  LLAMA_COMMIT: 2ca15f5404760548c39e7b92bd43116a09414a1a
+
+jobs:
+  golden:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Look up the pinned embedder
+        id: entry
+        run: |
+          jq -e '.embedders[] | select(.id == "qwen3-embedding-0.6b")' xtask/models.json > entry.json
+          echo "url=https://huggingface.co/$(jq -r .repo entry.json)/resolve/$(jq -r .revision entry.json)/$(jq -r .file entry.json)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(jq -r .sha256 entry.json)" >> "$GITHUB_OUTPUT"
+      - name: Download the pinned model and check its SHA-256
+        run: |
+          curl -fL --retry 5 -o "$RUNNER_TEMP/embed.gguf" "${{ steps.entry.outputs.url }}"
+          echo "${{ steps.entry.outputs.sha }}  $RUNNER_TEMP/embed.gguf" | sha256sum -c -
+      - name: Build llama-server at the pinned tag
+        run: |
+          git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp
+          test "$(git -C llama.cpp rev-parse HEAD)" = "$LLAMA_COMMIT"
+          # No web UI: a shallow clone is build b1, which has no prebuilt UI; the goldens use only the HTTP API.
+          cmake -S llama.cpp -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DLLAMA_BUILD_TESTS=OFF -DBUILD_SHARED_LIBS=OFF -DLLAMA_USE_PREBUILT_UI=OFF
+          cmake --build build --target llama-server -j "$(nproc)"
+      - name: Install pinned toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build xtask
+        run: cargo build --release -p xtask
+      - name: llama.cpp's --pooling last vectors and token ids for the 100 strings
+        env:
+          MODEL_SHA256: ${{ steps.entry.outputs.sha }}
+        run: |
+          target/release/xtask embed strings --out strings.json
+          # An f32 KV cache and no flash attention, as the goldens job; a batch
+          # that holds any one string whole, as pooling needs.
+          ./build/bin/llama-server -m "$RUNNER_TEMP/embed.gguf" --embeddings --pooling last \
+            --port 8080 -c 4096 -b 4096 -ub 4096 -np 1 -t "$(nproc)" -ctk f32 -ctv f32 -fa off &
+          for i in $(seq 120); do curl -sf localhost:8080/health && break; sleep 2; done
+          python3 - <<'EOF'
+          import json, os, urllib.request
+
+          def post(path, body):
+              req = urllib.request.Request(
+                  "http://localhost:8080" + path,
+                  data=json.dumps(body).encode(),
+                  headers={"Content-Type": "application/json"},
+              )
+              with urllib.request.urlopen(req, timeout=600) as r:
+                  return json.load(r)
+
+          strings = json.load(open("strings.json"))
+          tokens, embeddings = [], []
+          for text in strings:
+              tokens.append(post("/tokenize", {"content": text, "add_special": True,
+                                               "parse_special": True})["tokens"])
+              data = post("/v1/embeddings", {"input": text, "encoding_format": "float"})
+              embeddings.append(data["data"][0]["embedding"])
+          out = {"llama_cpp": os.environ["LLAMA_TAG"], "pooling": "last",
+                 "sha256": os.environ["MODEL_SHA256"], "tokens": tokens,
+                 "embeddings": embeddings}
+          json.dump(out, open("llama.json", "w"))
+          print(len(strings), "strings;", len(embeddings[0]), "dimensions")
+          EOF
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: embed-golden-llama
+          path: |
+            strings.json
+            llama.json
+      - name: Cosine against llama.cpp (bar 0.999, ids equal)
+        run: |
+          set -o pipefail
+          target/release/xtask embed check --file "$RUNNER_TEMP/embed.gguf" --llama llama.json | tee check.log
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep -h "S2 embedding golden\|xtask: lowest\|our ids" check.log 2>/dev/null
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

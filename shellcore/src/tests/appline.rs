@@ -300,3 +300,17 @@ fn a_typed_models_import_is_refused_here_and_a_switch_runs_logged() {
     );
     assert_eq!(host.models.borrow().store.next, None);
 }
+
+/// "type :setup" is what a machine with no model says, and a downloaded image
+/// starts on the desktop: the whole text comes back there.
+#[test]
+fn setup_is_answered_in_the_terminal_window() {
+    let host = FakeHost::new();
+    let mut shell = shell(&host);
+    let shown = unescaped(&typed(&mut shell, ":setup").unwrap());
+    assert_eq!(
+        shown,
+        format!("ok {}", llmproto::chat::SETUP.join("\n")),
+        "none of it is cut"
+    );
+}

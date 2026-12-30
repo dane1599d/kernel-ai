@@ -12,10 +12,10 @@
 //! and the answer comes back as a row. The AI reads the rows with
 //! `terminal_window_read`.
 
-use crate::display::claim;
+use crate::agent_desk_tests::window_up;
 use crate::shell_tests::Expect::Contains;
 use crate::shell_tests::expect_lines;
-use crate::{allow, console, ipc, log, process, threads};
+use crate::{allow, ipc, log, threads};
 use alloc::string::String;
 use termcore::menu::{self, Answer};
 
@@ -24,10 +24,7 @@ const NAME: &str = "terminal-window";
 /// which has a route to `desktop` (`SHELL_DESK`).
 pub const PLAN: &str = "desktop caps=display+input+serve+ask pages=8192 stack_pages=512\n\
      terminal-window program=comphost caps=serve+component+call uses=desktop pages=8192 stack_pages=512 burst_ms=20000 version=1";
-const WAIT_MS: u64 = 60_000;
 const CALL_MS: u64 = 60_000;
-/// Time for comphost to start the app and paint its first frame under TCG.
-const OPEN_MS: u64 = 10_000;
 /// How long the AI's typed line may sit before the case checks that it did not run.
 const SETTLE_MS: u64 = 2_000;
 /// How long Enter may take to become a reply row.
@@ -81,20 +78,7 @@ fn type_after_allow() -> Result<String, &'static str> {
 }
 
 pub fn check() -> Result<(), &'static str> {
-    for _ in 0..WAIT_MS / 50 {
-        let desktop = process::named("desktop").first().map(|&(pid, _)| pid);
-        let shows = desktop.and_then(|pid| {
-            process::with_table(|t| t.iter().position(|p| p.live() && p.pid == pid))
-        });
-        if shows.is_some_and(claim::shows) && !process::named(NAME).is_empty() {
-            break;
-        }
-        threads::sleep_ms(50);
-    }
-    if !console::suspended() {
-        return Err("app-terminal: the desktop never took the screen");
-    }
-    threads::sleep_ms(OPEN_MS);
+    window_up("app-terminal", NAME)?;
 
     // The AI asks to type the line; once allowed, the app answers at once.
     let allowed = type_after_allow()?;

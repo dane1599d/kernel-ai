@@ -490,18 +490,50 @@ pub fn path_matches(pattern: &str, path: &str) -> bool {
 }
 
 /// `*`, `?`, `[set]` and `[!set]` with ranges; a `[` with no closing `]` is itself.
+///
+/// One saved place to go back to, the text after the last `*`, so the work is at
+/// most the pattern times the text and the stack does not grow with either.
 fn fnmatch(pattern: &[u8], text: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => text.is_empty(),
-        Some((b'*', rest)) => (0..=text.len()).any(|i| fnmatch(rest, &text[i..])),
-        Some((b'?', rest)) => !text.is_empty() && fnmatch(rest, &text[1..]),
-        Some((b'[', rest)) => match class(rest) {
-            Some((set, after)) => text
-                .split_first()
-                .is_some_and(|(&c, t)| set(c) && fnmatch(after, t)),
-            None => text.first() == Some(&b'[') && fnmatch(rest, &text[1..]),
+    let (mut p, mut t) = (0, 0);
+    let mut back: Option<(usize, usize)> = None;
+    loop {
+        if pattern.get(p) == Some(&b'*') {
+            while pattern.get(p) == Some(&b'*') {
+                p += 1;
+            }
+            back = Some((p, t));
+            continue;
+        }
+        if p == pattern.len() {
+            if t == text.len() {
+                return true;
+            }
+        } else if t < text.len()
+            && let Some(used) = step(&pattern[p..], text[t])
+        {
+            p += used;
+            t += 1;
+            continue;
+        }
+        match back {
+            Some((after, at)) if at < text.len() => {
+                back = Some((after, at + 1));
+                (p, t) = (after, at + 1);
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// How many bytes of `pattern` its first item takes, if that item matches `c`.
+fn step(pattern: &[u8], c: u8) -> Option<usize> {
+    match pattern[0] {
+        b'?' => Some(1),
+        b'[' => match class(&pattern[1..]) {
+            Some((set, after)) => set(c).then(|| pattern.len() - after.len()),
+            None => (c == b'[').then_some(1),
         },
-        Some((&c, rest)) => text.first() == Some(&c) && fnmatch(rest, &text[1..]),
+        b => (c == b).then_some(1),
     }
 }
 

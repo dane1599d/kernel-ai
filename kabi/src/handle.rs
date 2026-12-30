@@ -16,7 +16,32 @@ use bitflags::bitflags;
 /// kernel; apps reach the OS through WIT, never raw calls; and no outside
 /// package exists before v1.0. Any later change to an existing call's meaning
 /// bumps the major.
-pub const ABI: (u32, u32) = (1, 5);
+///
+/// Recorded beside it, with no bump: a new refusal that only makes a call keep
+/// a meaning already written. Audit K #17's on RESOLVE_ON was one. Within 1.5,
+/// GRANT_DUP refuses with Permission to give a handle that is under a grant
+/// node again under a node outside it, so GRANT_REVOKE of the source's
+/// node still reaches the copy (bug hunt 2's H2-18; decision row
+/// `2026-11-25-grant-revoke-reaches-derived-handles`). No in-tree caller did so.
+///
+/// 1.7 (P3, agents in comphost): SPAWN's second argument is a packaged
+/// agent's badge for a plan line whose `agent=` is [`agent::PACKAGED`], at
+/// least [`agent::FIRST_PACKAGED`]. 0 is no badge, the meaning it had for
+/// every caller before 1.7, which passed 0 there (`user::sys::spawn`).
+///
+/// 1.8 (P5 task 14, agents' network budgets): SPAWN's third and fourth
+/// arguments are the address and length of a packaged agent's network,
+/// `<dest> <mib>` (`supervise::agentnet`), for a plan line whose `agent=` is
+/// [`agent::PACKAGED`]. Length 0 is none: the agent gets no `NetDest`. Every
+/// caller before 1.8 passed 0 in both (`user::sys::spawn`), and before 1.8
+/// such a line was never given one but by its own `netdest=`.
+///
+/// 1.9 (the search service in the system plan): STARTUP lists up to
+/// [`MAX_STARTUP`] handles, 20 where it was 16, so the system's shell holds a
+/// route to `index` beside its others and its `NetDest`. A program from
+/// before passes a buffer of 16 and gets the count as always; no plan line
+/// before 1.9 gave a process more than 16, so none loses a handle.
+pub const ABI: (u32, u32) = (1, 9);
 
 /// The name of the ELF note that carries [`ABI`], and its type.
 pub const NOTE_NAME: &[u8; 4] = b"KAI\0";
@@ -27,8 +52,11 @@ pub const TABLE_START: usize = 256;
 pub const TABLE_MAX: usize = 4096;
 /// Bits of a handle that index the table; the rest are the slot's generation.
 pub const INDEX_BITS: u32 = 12;
-/// Startup handles a process gets at most, one or two per capability bit.
-pub const MAX_STARTUP: usize = 16;
+/// Startup handles a process gets at most, one or two per capability bit, its
+/// routes, its folders and its `NetDest` (ABI 1.9; 16 before). The kernel
+/// keeps room for this many per process (4 bytes each), and a program lists
+/// them into an array of this size.
+pub const MAX_STARTUP: usize = 20;
 
 /// A handle as ring 3 holds it. 0 is never valid. Bits 0-11 are the table index
 /// and bits 12-31 the slot's generation, so a closed handle stays dead even after
@@ -327,9 +355,17 @@ pub mod agent {
     pub const BUILTIN: [(&str, u64, &str); 4] = [
         ("kai", KAI, "shell"),
         ("goals", GOALS, "goals"),
-        ("index", INDEX, "index"),
+        ("index", INDEX, "search"),
         ("maint", MAINT, "maint"),
     ];
+
+    /// A plan line's `agent=pkg`: a packaged agent, whose badge the roster
+    /// minted at install and the supervisor gives at SPAWN from `pkg`'s `run`
+    /// (row P3). The kernel holds it to the line's own plan copy.
+    pub const PACKAGED: &str = "pkg";
+    /// The lowest packaged agent's badge: every one below is a built-in's or
+    /// no agent's.
+    pub const FIRST_PACKAGED: u64 = MAINT + 1;
 
     /// The badge of the built-in agent `name`, and the program it runs.
     pub fn builtin(name: &str) -> Option<(u64, &'static str)> {
@@ -367,5 +403,41 @@ mod tests {
         }
         assert_eq!(Kind::from_raw(0), None);
         assert_eq!(Kind::from_raw(24), None);
+    }
+
+    /// 1.7 adds SPAWN's packaged badge as its second argument, beside an
+    /// unchanged request: a caller from before passes 0 there, no badge, and
+    /// no packaged badge is ever a built-in's or 0.
+    #[test]
+    fn a_packaged_badge_is_spawns_second_argument_and_none_is_zero() {
+        assert_eq!(ABI.0, 1);
+        assert!(ABI.1 >= 7);
+        assert_eq!(core::mem::size_of::<crate::SpawnRequest>(), 10 * 8);
+        assert_eq!(agent::FIRST_PACKAGED, 5);
+        assert!(
+            agent::BUILTIN
+                .iter()
+                .all(|(_, badge, _)| *badge < agent::FIRST_PACKAGED)
+        );
+        assert_eq!(agent::PACKAGED, "pkg");
+        assert!(agent::builtin(agent::PACKAGED).is_none());
+    }
+
+    /// 1.8 adds SPAWN's agent network as its third and fourth arguments, an
+    /// address and a length, with the request unchanged: a caller from
+    /// before passes 0 in both, which is none.
+    #[test]
+    fn an_agents_network_is_spawns_third_and_fourth_arguments_and_none_is_zero() {
+        assert!(ABI.1 >= 8);
+        assert_eq!(core::mem::size_of::<crate::SpawnRequest>(), 10 * 8);
+        assert_eq!(crate::call::SPAWN, 7);
+    }
+
+    /// 1.9 raises STARTUP's list to 20 handles, an addition: a buffer of 16
+    /// from before still gets the count.
+    #[test]
+    fn startup_lists_up_to_twenty_handles_from_1_9() {
+        assert_eq!(ABI, (1, 9));
+        assert_eq!(MAX_STARTUP, 20);
     }
 }

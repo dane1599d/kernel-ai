@@ -50,4 +50,8 @@ fn net_mib_needs_a_destination_and_a_whole_number_within_the_most() {
 #[test]
 fn the_most_is_an_agent_manifests_most() {
     assert_eq!(MAX_NET_MIB, kaiagent::MAX_NET_MIB_PER_DAY);
+    assert_eq!(
+        crate::agentnet::DEFAULT_MIB,
+        kaiagent::NetBudget::DEFAULT.mib_per_day
+    );
 }

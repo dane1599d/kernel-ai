@@ -135,6 +135,9 @@ pub trait Guest {
     fn realloc(&mut self, old: u32, old_size: u32, align: u32, size: u32) -> Result<u32, Trap>;
     /// Calls the core export `export`.
     fn call(&mut self, export: &str, args: &[Core]) -> Result<Vec<Core>, Trap>;
+    /// Whether the guest has the core export `export`: a `cabi_post_*` it
+    /// lacks is skipped, while one it has is called and its trap is the call's.
+    fn has_export(&mut self, export: &str) -> bool;
     /// The resource representation behind handle `h`, for a borrow.
     fn rep(&mut self, h: u32) -> Result<u32, Trap>;
 }
@@ -181,8 +184,11 @@ pub fn call(guest: &mut dyn Guest, func: &Func, args: &[Val]) -> Result<Option<V
     };
     let post = post_name(&func.export);
     // `cabi_post_*` gets the export's own results; a guest without one has
-    // nothing to free.
-    let _ = guest.call(&post, &returned).ok();
+    // nothing to free. A trap in one it has traps the call, as the Canonical
+    // ABI says: the guest's memory may be left half freed.
+    if guest.has_export(&post) {
+        guest.call(&post, &returned)?;
+    }
     Ok(Some(value))
 }
 

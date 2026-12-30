@@ -549,11 +549,6 @@ fn the_net_line_is_none_or_a_destination_an_agent_may_hold() {
     assert_eq!(dest.hosts, ["api.weather.example"]);
     // It reads back as it was written.
     assert_eq!(Manifest::parse(&parsed.format()).unwrap(), parsed);
-    let few = with("net", "proto:tcp,ports:8000-8015,hosts:a.example");
-    assert!(
-        Manifest::parse(&few).is_ok(),
-        "a range of 16 ports is named"
-    );
     for (value, why) in [
         ("any", "netdest"),
         ("example.com", "netdest"),
@@ -570,6 +565,24 @@ fn the_net_line_is_none_or_a_destination_an_agent_may_hold() {
         ("proto:tcp,hosts:a.example", "ports"),
         ("proto:tcp,ports:1-65535,hosts:a.example", "ports"),
         ("proto:tcp,ports:8000-8016,hosts:a.example", "ports"),
+        // `fetch` connects to 443 alone (r268): another port, or one more,
+        // names nothing an agent can use. The old fuzz sample's range too.
+        (
+            "proto:tcp,ports:8000-8015,hosts:a.example",
+            "ports are 443 alone",
+        ),
+        (
+            "proto:tcp,ports:8443,hosts:a.example",
+            "ports are 443 alone",
+        ),
+        (
+            "proto:tcp,ports:443+8443,hosts:a.example",
+            "ports are 443 alone",
+        ),
+        (
+            "proto:tcp,ports:440-443,match:exact,hosts:a.example",
+            "ports are 443 alone",
+        ),
         ("proto:tcp,ports:443", "at least one host"),
         ("proto:tcp,ports:443,hosts:com", "netdest"),
         ("proto:tcp,ports:443,hosts:any", "the shell's alone"),

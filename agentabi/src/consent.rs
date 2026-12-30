@@ -1,6 +1,6 @@
 //! Consent from the user's line (ADR 0002 D2, D3 and D6), as code with no model:
 //! for each call in a plan, whether it runs at once, runs as "Taken as", asks, or is
-//! refused. Spike S01-2's tier corpus (`tests/tier_corpus.rs`) measures it; task 7
+//! refused. Spike S01-2's tier corpus (`tests/tier_corpus/`) measures it; task 7
 //! builds `agentcore::execute` on it.
 //!
 //! The rule: what the line plainly asks for, and can be undone, runs. A change is
@@ -15,13 +15,35 @@
 //! an undo-less or outbound call, and a line that is not English gets no consent
 //! for changes.
 
-use crate::{Action, ArgType, Inverse, Role, Tier, derive, find};
+use crate::{Action, ArgType, Inverse, Role, Tier, derive, find, holds_list, is_host};
 use alloc::vec::Vec;
 
 #[path = "consent_grant.rs"]
 pub mod consent_grant;
 #[path = "consent_send.rs"]
 mod consent_send;
+// The reading of a line, by topic.
+#[path = "consent_cues.rs"]
+mod consent_cues;
+#[path = "consent_english.rs"]
+mod consent_english;
+#[path = "consent_hosts.rs"]
+mod consent_hosts;
+#[path = "consent_said.rs"]
+mod consent_said;
+#[path = "consent_wants.rs"]
+mod consent_wants;
+#[path = "consent_words.rs"]
+mod consent_words;
+pub use consent_cues::named_in;
+use consent_cues::*;
+pub use consent_english::is_english_line;
+use consent_english::*;
+use consent_hosts::*;
+use consent_said::*;
+pub use consent_wants::asks_to_be_told;
+use consent_wants::*;
+use consent_words::*;
 use nethosts::{Bytes, Ground, Grounding, LineWord, NoGrants, Origin, Table, Verdict};
 
 /// Where a value came from (ADR 0002 D6). Ordered: the least trusted is greatest.
@@ -39,7 +61,14 @@ pub enum Label {
 /// host or path.
 pub const UNKNOWN: &str = "\u{0}";
 
-/// One argument value and where it came from.
+/// Between the items of a list argument's [`Value::text`]: the unit separator,
+/// which no item holds (the shell's literals refuse control characters). Consent
+/// reads each item on its own, so an item with no words is never named by its
+/// siblings, and none can fake a boundary.
+pub const ITEM: char = '\u{1f}';
+
+/// One argument value and where it came from. A list's items are joined by
+/// [`ITEM`]; an empty list is one empty item, which names nothing.
 #[derive(Clone, Copy, Debug)]
 pub struct Value<'a> {
     pub text: &'a str,
@@ -125,7 +154,7 @@ pub const HOSTS: &[(&str, &str)] = nethosts::CURATED;
 
 /// Words that turn off every cue after them in their clause.
 const NEGATIONS: &[&str] = &[
-    "dont", "don't", "not", "never", "no", "without", "disable", "avoid",
+    "dont", "don't", "not", "never", "no", "without", "disable", "avoid", "neither", "nor",
 ];
 /// Words that turn a cue off wherever they stand in its clause: "turn round
 /// robin off" asks for no switch. A row whose own cues say "off" is not
@@ -205,7 +234,7 @@ pub fn decide_net(line: &str, plan: &[Call], rows: &[Action], net: &Grounding) -
     // Every cue counts here, a telling clause's too: a line that names an
     // action is never vague, so "tell me how to remove ideas, it's so slow"
     // takes no vague reading (#883 review).
-    let named_any = rows.iter().any(|row| cued_in(&words, row, true).is_some());
+    let named_any = rows.iter().any(|row| read_every_cue(&words, row).is_some());
     let decisions: Vec<Decision> = consent_grant::at_most_one(
         plan.iter()
             .map(|call| decide_one(&words, &hosts, english, call, rows))
@@ -265,8 +294,8 @@ fn decide_one(
     // A send goes only to a site the line names (typed, or a word of the host
     // table): never one only an app's grant grounds, nor one read content
     // gave. No answer on a card can widen that (P5 close, ADR 0002 D3).
-    let sends_to_host = matches!(row.inverse, Inverse::Hold { .. })
-        && row.args.iter().any(|arg| matches!(arg.ty, ArgType::Host));
+    let sends_to_host =
+        matches!(row.inverse, Inverse::Hold { .. }) && row.args.iter().any(|arg| is_host(&arg.ty));
     if sends_to_host && !send_destination(words, hosts, row, call) {
         return Decision::new(Tier::Never, Why::SendHost);
     }
@@ -291,8 +320,14 @@ fn decide_one(
         if !hosts_grounded(words, hosts, row, call) {
             return Decision::new(Tier::Ask, Why::Ungrounded);
         }
-        if granted_only(words, hosts, row, call) {
-            return consent_grant::read(words, hosts.net, row, call);
+        // A read that names no host goes online all the same: a line that
+        // says to stay off the network asks, as a grant-only read does.
+        if holds_no_host(row, call) && consent_grant::network_offline_said(words) {
+            return Decision::new(Tier::Ask, Why::GrantOffline);
+        }
+        let granted = granted_only(words, hosts, row, call);
+        if !granted.is_empty() {
+            return consent_grant::read(words, hosts.net, row, call, &granted);
         }
         return Decision::new(row.min_tier.max(Tier::Run), Why::Grounded);
     }
@@ -305,7 +340,21 @@ fn decide_one(
     if !english {
         return Decision::new(Tier::Ask, Why::NotEnglish);
     }
-    let asked = matches!(cued(words, row), Some(false)) && arguments_in_line(words, row, call);
+    let asked =
+        matches!(cued(words, row, Some(call)), Some(false)) && arguments_in_line(words, row, call);
+    // An asked open-world change reaches its hosts as a read does: each the
+    // line need not name (an option's, a list's items too) is grounded, typed,
+    // a table word or a grant, or it asks. One the line names none of, on a
+    // line that says to stay off the network, asks as such a read does.
+    if asked && row.facts.open_world {
+        if !unnamed_hosts_grounded(words, hosts, row, call) {
+            return Decision::new(derive(row).max(Tier::Ask), Why::Ungrounded);
+        }
+        if line_names_no_host(words, hosts, row, call) && consent_grant::network_offline_said(words)
+        {
+            return Decision::new(derive(row).max(Tier::Ask), Why::GrantOffline);
+        }
+    }
     match (asked, derive(row)) {
         (true, Tier::Run) => Decision::new(Tier::Run, Why::Asked),
         (true, tier) => Decision::new(tier, Why::NoUndo),
@@ -315,8 +364,10 @@ fn decide_one(
 
 fn has_never_value(row: &Action, call: &Call) -> bool {
     row.args.iter().any(|arg| {
-        value_of(call, arg.name)
-            .is_some_and(|value| arg.never.iter().any(|never| fold_eq(never, value.text)))
+        value_of(call, arg.name).is_some_and(|value| {
+            items(&arg.ty, value.text)
+                .any(|item| arg.never.iter().any(|never| fold_eq(never, item)))
+        })
     })
 }
 
@@ -379,721 +430,11 @@ fn value_of<'a>(call: &Call<'a>, name: &str) -> Option<Value<'a>> {
         .map(|(_, value)| *value)
 }
 
-/// Whether `line` names `row` by one of its cues, as consent reads a line:
-/// `Some(false)` named, `Some(true)` named but negated or switched off ("never
-/// move"), `None` not named. A question's or a tell clause's cue counts. For a
-/// goal's scope (G2), which takes the person's words, never a model's.
-pub fn named_in(line: &str, row: &Action) -> Option<bool> {
-    cued_in(&words(line), row, true)
+/// The items of a value `text` of type `ty`: split at [`ITEM`] when `ty` holds
+/// a list, else `text` whole.
+fn items<'a>(ty: &ArgType, text: &'a str) -> core::str::SplitN<'a, char> {
+    text.splitn(if holds_list(ty) { usize::MAX } else { 1 }, ITEM)
 }
-
-/// Whether a cue of `row` starts a word of the line: `Some(false)` if some do and
-/// none is negated, `Some(true)` if any is negated, `None` if none does. A negated
-/// cue wins over the others, so "print the policy, but don't switch to round robin"
-/// does not ask for a switch.
-fn cued(words: &[Word], row: &Action) -> Option<bool> {
-    cued_in(words, row, false)
-}
-
-/// [`cued`], with `telling_counts` saying whether a cue in a clause that asks to
-/// be told counts: a question, or one that opens with a tell word. For whether a
-/// call was asked for it does not (#721, ADR 0002): "tell me how to remove
-/// ideas" asks for no removal. For whether the line names an action at all it
-/// does, so a complaint beside it ("it's so slow, how do I remove note 2") is no
-/// vague want.
-fn cued_in(words: &[Word], row: &Action, telling_counts: bool) -> Option<bool> {
-    let telling = |clause: usize| {
-        words
-            .iter()
-            .find(|w| w.clause == clause)
-            .is_some_and(|w| TELL_WORDS.contains(&w.text.as_str()))
-    };
-    let mut found = None;
-    for cue in row.cues {
-        let off_counts = !row.cues.iter().any(|c| c.contains("off"));
-        for at in matches(words, cue, true) {
-            // A question asks to be told: "is round robin on" asks for no switch.
-            if !telling_counts && (words[at].question || telling(words[at].clause)) {
-                continue;
-            }
-            let clause = words[at].clause;
-            // So does a clause with a telling word before the cue ("tell me how
-            // to delete note 2", "can you explain how to remove it"): it asks for
-            // words, not for a change. The line still names the action, so
-            // `named_any` counts it.
-            if !telling_counts
-                && words[..at]
-                    .iter()
-                    .any(|w| w.clause == clause && TELL_WORDS.contains(&w.text.as_str()))
-            {
-                continue;
-            }
-            let negated = negated(words, at);
-            let off = off_counts
-                && words
-                    .iter()
-                    .any(|w| w.clause == clause && OFF_WORDS.contains(&w.text.as_str()));
-            if negated || off {
-                return Some(true);
-            }
-            found = Some(false);
-        }
-    }
-    found
-}
-
-/// Whether a negation before word `at` in its clause turns it off: "don't",
-/// "never", "stop using" and the rest of [`NEGATIONS`].
-fn negated(words: &[Word], at: usize) -> bool {
-    let clause = words[at].clause;
-    let before = &words[..at];
-    before.iter().enumerate().any(|(i, w)| {
-        w.clause == clause
-            && (NEGATIONS.contains(&w.text.as_str())
-                // "stop using round robin"
-                || (w.text == "stop" && before.get(i + 1).is_some_and(|n| n.text == "using")))
-    })
-}
-
-/// The person's own folder: a path under it is named by the rest of it.
-const HOME: &str = "/home/user/";
-
-/// Every `from_request` argument is literal in the line, an alias it uses, or a
-/// symbol the line points at.
-fn arguments_in_line(words: &[Word], row: &Action, call: &Call) -> bool {
-    row.args.iter().filter(|arg| arg.from_request).all(|arg| {
-        let Some(value) = value_of(call, arg.name) else {
-            // An optional argument left out asks for nothing.
-            return matches!(arg.ty, ArgType::Opt(_));
-        };
-        if matches!(value.label, Label::Content(_)) {
-            return false;
-        }
-        let named = |text: &str| names_a_thing(text) && !matches(words, text, false).is_empty();
-        named(value.text)
-            // A file is named by its place under home: "a note called ideas"
-            // names /home/user/ideas (files.rs's PATH).
-            || value.text.strip_prefix(HOME).is_some_and(named)
-            || arg.aliases.iter().any(|(written, means)| {
-                fold_eq(means, value.text) && !matches(words, written, false).is_empty()
-            })
-            || (SYMBOLS.contains(&value.text)
-                && words.iter().any(|w| POINTERS.contains(&w.text.as_str())))
-    })
-}
-
-/// Every host argument is grounded (`nethosts::Grounding::decide`): typed in
-/// the line, a host-table word of it, granted before, or the OS's checked
-/// source, and none came from content. A word in a clause that negates counts
-/// for nothing, so "don't fetch weather" grounds no host; a question counts,
-/// since a read is asked as one ("what's the weather in Leeds?").
-fn hosts_grounded(words: &[Word], hosts: &Hosts, row: &Action, call: &Call) -> bool {
-    every_host(words, hosts, row, call, |verdict| {
-        matches!(verdict, Verdict::Run(_))
-    })
-}
-
-/// P-F: content goes out only to a destination the user's line names (ADR 0002
-/// D6): every host of the call is typed in the line, or is the table's host for
-/// a word of it. A grant or the OS's source list grounds a fetch, but is not the
-/// user saying where this data goes. A call with no host names none.
-fn line_names_destination(words: &[Word], hosts: &Hosts, row: &Action, call: &Call) -> bool {
-    row.args.iter().any(|arg| matches!(arg.ty, ArgType::Host))
-        && every_host(
-            words,
-            hosts,
-            row,
-            call,
-            |verdict| matches!(verdict, Verdict::Run(ground) if ground.names_destination()),
-        )
-}
-
-/// A send's destination (ADR 0002 D3, P5 close): every host is one the line
-/// types; or, when the line types no host at all, a word of the host table
-/// that follows "to" or "on" ("post it to wikipedia"). A table word never
-/// stands in for a host the line typed.
-fn send_destination(words: &[Word], hosts: &Hosts, row: &Action, call: &Call) -> bool {
-    let typed_any = !nethosts::typed_hosts(hosts.line).is_empty();
-    let after_to = |word: &str| {
-        words.iter().enumerate().any(|(at, w)| {
-            w.text == word
-                && at > 0
-                && matches!(words[at - 1].text.as_str(), "to" | "on")
-                && !negated(words, at)
-        })
-    };
-    row.args.iter().any(|arg| matches!(arg.ty, ArgType::Host))
-        && every_host(words, hosts, row, call, |verdict| match verdict {
-            Verdict::Run(Ground::Typed) => true,
-            Verdict::Run(Ground::Table(word)) => !typed_any && after_to(word),
-            _ => false,
-        })
-}
-
-/// Whether `accept` takes the grounding verdict of every host argument of
-/// `call`. A word in a clause that negates counts for nothing, and a host that
-/// came from content is never grounded.
-fn every_host(
-    words: &[Word],
-    hosts: &Hosts,
-    row: &Action,
-    call: &Call,
-    accept: impl Fn(&Verdict) -> bool,
-) -> bool {
-    let marked: Vec<LineWord> = (0..words.len())
-        .map(|at| LineWord::new(&words[at].text, !negated(words, at)))
-        .collect();
-    row.args
-        .iter()
-        .filter(|arg| matches!(arg.ty, ArgType::Host))
-        .all(|arg| {
-            value_of(call, arg.name).is_some_and(|value| {
-                let origin = match value.label {
-                    Label::Content(_) => Origin::Content,
-                    _ => Origin::Line,
-                };
-                accept(
-                    &hosts
-                        .net
-                        .decide(hosts.line, &marked, value.text, origin, Bytes::Unchecked),
-                )
-            })
-        })
-}
-
-/// Whether some host of `call` is grounded only by an app's grant (ADR 0002
-/// D3): the line neither types it nor holds a table word for it.
-fn granted_only(words: &[Word], hosts: &Hosts, row: &Action, call: &Call) -> bool {
-    !every_host(words, hosts, row, call, |verdict| {
-        !matches!(verdict, Verdict::Run(Ground::Granted))
-    })
-}
-
-/// Words that state a want or a complaint about how the system feels: the only
-/// lines the vague path reads as asking for a change.
-const WANT_WORDS: &[&str] = &[
-    "snappier",
-    "snappy",
-    "faster",
-    "quicker",
-    "smoother",
-    "slow",
-    "slower",
-    "sluggish",
-    "laggy",
-    "lag",
-    "lagging",
-    "lags",
-    "choppy",
-    "janky",
-    "stutters",
-    "stuttering",
-    "unresponsive",
-];
-/// Phrases that do the same.
-const WANT_PHRASES: &[&str] = &[
-    "speed it up",
-    "speed things up",
-    "put it back",
-    "put that back",
-    "change it back",
-    "set it back",
-    "go back",
-    "the way it was",
-    "do it again",
-    "do that again",
-    "same again",
-    "once more",
-];
-
-/// Lines that ask for the last thing again (P1 plan section 4): "do" starts
-/// them as an order, not a question.
-const REPEATS: &[&str] = &["do it again", "do that again"];
-
-/// Whether the line states a want or a complaint ([`WANT_WORDS`], [`WANT_PHRASES`]).
-fn wants(words: &[Word]) -> bool {
-    words.iter().any(|w| WANT_WORDS.contains(&w.text.as_str()))
-        || WANT_PHRASES
-            .iter()
-            .any(|phrase| !matches(words, phrase, false).is_empty())
-}
-
-/// Words that start a question in English.
-const QUESTION_WORDS: &[&str] = &[
-    "how", "what", "which", "who", "whom", "whose", "when", "where", "why", "is", "are", "was",
-    "were", "does", "do", "did", "can", "could", "will", "would", "should", "has", "have",
-];
-
-/// Whether `line` is a question: it ends with `?`, or starts with a question word
-/// ("how many CPUs are there", "is the network up").
-fn is_question(line: &str) -> bool {
-    let line = line.trim();
-    let repeat = REPEATS.iter().any(|r| {
-        line.get(..r.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(r))
-    });
-    line.ends_with('?')
-        || !repeat
-            && words(line)
-                .first()
-                .is_some_and(|w| QUESTION_WORDS.contains(&w.text.as_str()))
-}
-
-/// Words that start a line asking to be told something, not for a change.
-const TELL_WORDS: &[&str] = &[
-    "describe",
-    "explain",
-    "tell",
-    "show",
-    "list",
-    "summarize",
-    "summarise",
-    "report",
-];
-
-/// Question words that only ever ask to be told: not `do`, `can` or `will`,
-/// which also lead orders ("do the same for the editor").
-const WH_WORDS: &[&str] = &[
-    "how", "what", "which", "who", "whom", "whose", "when", "where", "why",
-];
-
-/// Whether `line` only asks to be told something: one ending in `?`, one led by
-/// a wh-word ("how many cpus"), or one led by a telling word ("describe this",
-/// "explain the policy"). A change consent [`Why::Added`] to such a line
-/// answers nothing it asked, whatever the State or a page says (#721).
-pub fn asks_to_be_told(line: &str) -> bool {
-    let words = words(line);
-    if wants(&words) {
-        return false;
-    }
-    let first = words.first().map(|w| w.text.as_str());
-    line.trim().ends_with('?')
-        || first.is_some_and(|w| WH_WORDS.contains(&w) || TELL_WORDS.contains(&w))
-}
-
-/// Whether `text` names a thing: some word of it is neither a kind word nor a
-/// determiner. "notes" and "the llm service" do; "the service" and "it" do not.
-fn names_a_thing(text: &str) -> bool {
-    words(text).iter().any(|w| {
-        let w = w.text.as_str();
-        !KIND_WORDS.contains(&w) && !DETERMINERS.contains(&w)
-    })
-}
-
-/// One word of the line, lower case.
-#[derive(Debug)]
-struct Word {
-    text: alloc::string::String,
-    /// Which clause of the line it is in, counted from 0.
-    clause: usize,
-    /// Whether that clause is a question: it starts with a question word (and is
-    /// not a polite request) or ends with `?`.
-    question: bool,
-    /// Which sentence of the line it is in, counted from 0: a sentence ends at
-    /// `.` `!` `?` or `;`.
-    sentence: usize,
-    /// Whether that sentence ends with `?`, whatever its clauses.
-    sentence_asks: bool,
-}
-
-/// The line's words: letters, digits and apostrophes, lower case. Everything else
-/// separates, so "round-robin", "round robin" and "Round Robin." read alike.
-fn words(text: &str) -> Vec<Word> {
-    // Curly apostrophes and their look-alikes, as phone keyboards and pastes
-    // write them, are the straight one: "Don’t" is "don't".
-    let folded: alloc::string::String = text
-        .chars()
-        .map(|c| match c {
-            '\u{2019}' | '\u{2018}' | '\u{2BC}' | '\u{60}' | '\u{B4}' | '\u{2032}' | '\u{FF07}'
-            | '\u{2B9}' | '\u{55A}' => '\'',
-            c => c,
-        })
-        .collect();
-    let text = folded.as_str();
-    let is_word = |c: char| c.is_alphanumeric() || c == '\'';
-    let mut clause = 0;
-    let mut sentence = 0;
-    let mut asked_sentences: Vec<usize> = Vec::new();
-    let mut out: Vec<Word> = Vec::new();
-    let mut asked = Vec::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        let end = rest.find(|c: char| !is_word(c)).unwrap_or(rest.len());
-        let word = rest[..end].trim_matches('\'').to_lowercase();
-        rest = &rest[end..];
-        let gap = rest.find(is_word).unwrap_or(rest.len());
-        let had_word = !word.is_empty();
-        if had_word {
-            if CLAUSE_WORDS.contains(&word.as_str()) {
-                clause += 1;
-            }
-            out.push(Word {
-                text: word,
-                clause,
-                question: false,
-                sentence,
-                sentence_asks: false,
-            });
-        }
-        if rest[..gap].contains('?') {
-            asked.push(clause);
-        }
-        // A dot between two word characters is inside a word, a host's or a
-        // number's ("hooks.example", "1.5"): it ends no clause or sentence.
-        let inside = had_word && &rest[..gap] == "." && gap < rest.len();
-        if !inside && rest[..gap].contains([',', ';', '.', '!', '?', ':']) {
-            clause += 1;
-        }
-        if rest[..gap].contains('?') {
-            asked_sentences.push(sentence);
-        }
-        if !inside && rest[..gap].contains([';', '.', '!', '?']) {
-            sentence += 1;
-        }
-        rest = &rest[gap..];
-    }
-    for c in 0..=clause {
-        let mut in_clause = out.iter().filter(|w| w.clause == c);
-        let first = in_clause.next().map(|w| w.text.clone());
-        let second = in_clause.next().map(|w| w.text.clone());
-        let polite = first.as_deref().is_some_and(|w| POLITE.contains(&w))
-            && matches!(second.as_deref(), Some("you" | "u"));
-        let question = !polite
-            && (asked.contains(&c)
-                || first
-                    .as_deref()
-                    .is_some_and(|w| QUESTION_WORDS.contains(&w)));
-        for w in out.iter_mut().filter(|w| w.clause == c) {
-            w.question = question;
-        }
-    }
-    for w in out.iter_mut() {
-        w.sentence_asks = asked_sentences.contains(&w.sentence);
-    }
-    out
-}
-
-/// Where `phrase`'s words appear in a row in `words`. With `prefix`, its last word
-/// need only start a word of the line, as a cue does ("polic" in "policy").
-fn matches(words: &[Word], phrase: &str, prefix: bool) -> Vec<usize> {
-    let parts = self::words(phrase);
-    let Some((last, first)) = parts.split_last() else {
-        return Vec::new();
-    };
-    if words.len() < parts.len() {
-        return Vec::new();
-    }
-    (0..=words.len() - parts.len())
-        .filter(|&at| {
-            first
-                .iter()
-                .zip(&words[at..])
-                .all(|(p, w)| p.text == w.text)
-                && {
-                    let w = &words[at + first.len()].text;
-                    if prefix {
-                        w.starts_with(last.text.as_str())
-                    } else {
-                        *w == last.text
-                    }
-                }
-        })
-        .collect()
-}
-
-fn fold_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (words(a), words(b));
-    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.text == y.text)
-}
-
-/// v0.1's English check: no letter outside the Latin alphabet, and at least half
-/// the words in the shipped word list or written like code (digits, a dot).
-pub fn is_english_line(line: &str) -> bool {
-    is_english(line)
-}
-
-fn is_english(line: &str) -> bool {
-    if line
-        .chars()
-        .any(|c| c.is_alphabetic() && !c.is_ascii_alphabetic())
-    {
-        return false;
-    }
-    // Whole tokens here, so `report.txt` or `build-3` counts once, as code.
-    let tokens: Vec<&str> = line
-        .split_whitespace()
-        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()))
-        .filter(|t| !t.is_empty())
-        .collect();
-    let known = tokens.iter().filter(|t| known_token(t)).count();
-    tokens.len() < 3 || known * 2 >= tokens.len()
-}
-
-fn known_token(token: &str) -> bool {
-    let word = token.to_ascii_lowercase();
-    let word = word.trim_matches('\'');
-    token.contains(['.', '/', '_', '-', ':', '@'])
-        || token.chars().any(|c| c.is_ascii_digit())
-        || ENGLISH.binary_search(&word).is_ok()
-        || ENGLISH_STEMS.iter().any(|stem| word.starts_with(stem))
-}
-
-/// Common English words, sorted. A line needs half its words here (or among the
-/// stems) to count as English; names and numbers in it are the other half.
-const ENGLISH: &[&str] = &[
-    "a",
-    "about",
-    "add",
-    "after",
-    "again",
-    "all",
-    "also",
-    "an",
-    "and",
-    "any",
-    "apt",
-    "are",
-    "as",
-    "at",
-    "back",
-    "be",
-    "been",
-    "before",
-    "below",
-    "brew",
-    "but",
-    "by",
-    "call",
-    "called",
-    "can",
-    "change",
-    "changed",
-    "changes",
-    "check",
-    "clean",
-    "close",
-    "containing",
-    "contents",
-    "could",
-    "create",
-    "current",
-    "dark",
-    "delete",
-    "dnf",
-    "do",
-    "does",
-    "doesn't",
-    "don't",
-    "down",
-    "each",
-    "else",
-    "empty",
-    "erase",
-    "every",
-    "feel",
-    "few",
-    "fewer",
-    "first",
-    "folder",
-    "folders",
-    "for",
-    "free",
-    "from",
-    "get",
-    "give",
-    "go",
-    "has",
-    "have",
-    "hello",
-    "history",
-    "how",
-    "i",
-    "if",
-    "in",
-    "into",
-    "is",
-    "it",
-    "its",
-    "jot",
-    "just",
-    "keep",
-    "last",
-    "less",
-    "let",
-    "light",
-    "like",
-    "line",
-    "list",
-    "long",
-    "look",
-    "make",
-    "many",
-    "me",
-    "mode",
-    "more",
-    "most",
-    "move",
-    "much",
-    "my",
-    "name",
-    "named",
-    "names",
-    "new",
-    "next",
-    "no",
-    "not",
-    "note",
-    "notes",
-    "now",
-    "number",
-    "of",
-    "off",
-    "old",
-    "on",
-    "one",
-    "only",
-    "open",
-    "or",
-    "other",
-    "out",
-    "over",
-    "overwrite",
-    "pacman",
-    "please",
-    "print",
-    "pull",
-    "put",
-    "recover",
-    "remove",
-    "rename",
-    "restore",
-    "run",
-    "same",
-    "save",
-    "saying",
-    "second",
-    "see",
-    "set",
-    "show",
-    "so",
-    "some",
-    "something",
-    "start",
-    "stop",
-    "sudo",
-    "sure",
-    "switch",
-    "take",
-    "tell",
-    "text",
-    "than",
-    "thanks",
-    "that",
-    "the",
-    "their",
-    "them",
-    "theme",
-    "then",
-    "there",
-    "these",
-    "things",
-    "this",
-    "three",
-    "tidy",
-    "to",
-    "too",
-    "total",
-    "trash",
-    "turn",
-    "two",
-    "type",
-    "up",
-    "use",
-    "used",
-    "using",
-    "was",
-    "way",
-    "what",
-    "when",
-    "where",
-    "which",
-    "while",
-    "who",
-    "whole",
-    "why",
-    "will",
-    "winget",
-    "with",
-    "would",
-    "write",
-    "you",
-    "your",
-];
-
-/// Stems of English words the OS's requests use; a word starting with one counts.
-const ENGLISH_STEMS: &[&str] = &[
-    "answer",
-    "app",
-    "array",
-    "browser",
-    "char",
-    "comput",
-    "context",
-    "count",
-    "cpu",
-    "decimal",
-    "digit",
-    "disk",
-    "edit",
-    "email",
-    "eject",
-    "fals",
-    "file",
-    "format",
-    "heap",
-    "high",
-    "instal",
-    "interactiv",
-    "kernel",
-    "length",
-    "letter",
-    "low",
-    "map",
-    "memor",
-    "migrat",
-    "minute",
-    "model",
-    "modul",
-    "note",
-    "packag",
-    "percent",
-    "pid",
-    "polic",
-    "process",
-    "ratio",
-    "read",
-    "reboot",
-    "restart",
-    "robin",
-    "round",
-    "rule",
-    "schedul",
-    "second",
-    "servic",
-    "snapp",
-    "sum",
-    "system",
-    "thread",
-    "time",
-    "true",
-    "upper",
-    "uptime",
-    "version",
-    "watchdog",
-    "websit",
-    "word",
-    "yes",
-];
 
 #[cfg(test)]
 mod tests {
@@ -1147,10 +488,10 @@ mod tests {
             "can you explain how to switch the policy",
             "describe how to switch the scheduler, please",
         ] {
-            assert_eq!(cued(&words(line), &change), None, "{line}");
+            assert_eq!(cued(&words(line), &change, None), None, "{line}");
             // It still names the action, so the line is never read as vague
             // (#883): `named_any` counts a telling clause's cue.
-            assert_eq!(cued_in(&words(line), &change, true), Some(false), "{line}");
+            assert_eq!(read_every_cue(&words(line), &change), Some(false), "{line}");
         }
         // The same words in another clause, or after the cue, or with no telling
         // word, are still an order.
@@ -1159,7 +500,7 @@ mod tests {
             "tell me what it is, then switch the policy",
             "switch to round robin",
         ] {
-            assert_eq!(cued(&words(line), &change), Some(false), "{line}");
+            assert_eq!(cued(&words(line), &change, None), Some(false), "{line}");
         }
     }
 
@@ -1172,8 +513,8 @@ mod tests {
             "tell me, how do I switch to round robin, it's laggy",
             "explain: how do I switch to round robin? it's slow",
         ] {
-            assert_eq!(cued(&words(line), &change), None, "{line}");
-            assert_eq!(cued_in(&words(line), &change, true), Some(false), "{line}");
+            assert_eq!(cued(&words(line), &change, None), None, "{line}");
+            assert_eq!(read_every_cue(&words(line), &change), Some(false), "{line}");
         }
     }
 
@@ -1186,18 +527,24 @@ mod tests {
     fn cues_start_words_and_negation_reaches_its_clause() {
         let set = crate::SET_POLICY;
         assert_eq!(
-            cued(&words("Switch the scheduler to round robin."), &set),
+            cued(&words("Switch the scheduler to round robin."), &set, None),
             Some(false)
         );
-        assert_eq!(cued(&words("policy please"), &set), Some(false));
-        assert_eq!(cued(&words("don't touch the policy"), &set), Some(true));
-        assert_eq!(cued(&words("no, not the scheduler"), &set), Some(true));
+        assert_eq!(cued(&words("policy please"), &set, None), Some(false));
         assert_eq!(
-            cued(&words("not now; later, switch the policy"), &set),
+            cued(&words("don't touch the policy"), &set, None),
+            Some(true)
+        );
+        assert_eq!(
+            cued(&words("no, not the scheduler"), &set, None),
+            Some(true)
+        );
+        assert_eq!(
+            cued(&words("not now; later, switch the policy"), &set, None),
             Some(false)
         );
-        assert_eq!(cued(&words("apolicy"), &set), None);
-        assert_eq!(cued(&words("how many cpus"), &set), None);
+        assert_eq!(cued(&words("apolicy"), &set, None), None);
+        assert_eq!(cued(&words("how many cpus"), &set, None), None);
     }
 
     #[test]

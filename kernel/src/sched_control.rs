@@ -80,6 +80,7 @@ static CONTROL: Mutex<Control> = Mutex::new(Control {
 
 /// Runs `f` on the control state with preemption off.
 pub(crate) fn with<R>(f: impl FnOnce(&mut Control) -> R) -> R {
+    crate::threads::ready::not_in_ready(&"the scheduling control");
     threads::preempt_disable();
     let result = f(&mut CONTROL.lock());
     threads::preempt_enable();
@@ -133,9 +134,14 @@ pub fn installed() -> (PolicySpec, Vec<u64>) {
 }
 
 /// Whether `pid` may be labelled background: a live process that is not a
-/// protected service.
+/// protected service, and that the profile floors let run background (never
+/// `desktop`, never a holder of a system capability), as PROC_CLASS_SET checks.
 pub fn labelable(pid: u64) -> bool {
-    process::name_of(pid).is_some_and(|(name, supervisor)| !supervisor && !protected(&name))
+    let (Some((name, supervisor)), Some(caps)) = (process::name_of(pid), process::caps_of(pid))
+    else {
+        return false;
+    };
+    !supervisor && !protected(&name) && process::profile::may_be_background(name.as_str(), caps)
 }
 
 fn protected(name: &Name) -> bool {

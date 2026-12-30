@@ -15,6 +15,8 @@
 //!
 //! POWER_OFF asks ResetSystem for a shutdown; without it the console says it
 //! is safe to switch off. ACPI's \_S5 (uACPI) comes later, ahead of both.
+//! The power button (`crate::button`) takes the same path, but waits for the
+//! first two at most 10 s: past that, a call `fs` holds is cut short.
 
 use super::need;
 use kabi::{Error, call, cap};
@@ -37,7 +39,7 @@ enum Kind {
 
 fn power(slot: usize, kind: Kind) -> Result<u64, Error> {
     need(slot, cap::POWER)?;
-    if !crate::slots::lever_done() || fs_serving() {
+    if waiting_on().is_some() {
         return Err(Error::Busy);
     }
     let process = crate::process::identity(slot);
@@ -54,6 +56,25 @@ fn power(slot: usize, kind: Kind) -> Result<u64, Error> {
         Kind::Restart => crate::slots::reset_when_set(),
         Kind::Off => crate::slots::power_off_when_set(),
     }
+}
+
+/// What a power-off or restart waits for now, if anything.
+#[derive(Clone, Copy)]
+pub(crate) enum Busy {
+    /// This boot's lever has not written its boot record yet.
+    BootRecord,
+    /// `fs` holds a call.
+    Fs,
+}
+
+/// What a power-off or restart must wait for before it goes, if anything.
+/// POWER_OFF is refused as Busy meanwhile; the power button waits, but only
+/// for 10 s (`crate::button`).
+pub(crate) fn waiting_on() -> Option<Busy> {
+    if !crate::slots::lever_done() {
+        return Some(Busy::BootRecord);
+    }
+    fs_serving().then_some(Busy::Fs)
 }
 
 /// Whether the file system service holds a call now.

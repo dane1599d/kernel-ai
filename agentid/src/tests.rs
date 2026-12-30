@@ -62,7 +62,8 @@ fn a_packaged_agent_is_its_manifest_under_a_new_badge() {
     let parsed = kaiagent::Manifest::parse(NOTES).unwrap();
     assert_eq!(agent.manifest(), Some(&parsed));
     assert_eq!(agent.budgets().unwrap().tokens_per_day, 50_000);
-    assert!(agent.allows("fs_list") && !agent.allows("set_policy"));
+    let (list, policy) = (find("fs_list"), find("set_policy"));
+    assert!(agent.allows(&list, "fs_list") && !agent.allows(&policy, "set_policy"));
     let caller = roster.caller(5).unwrap();
     assert_eq!((caller.id(), caller.name().as_str()), (id, "notes-agent"));
     assert!(!caller.is_kai());
@@ -221,6 +222,37 @@ fn kai_may_call_any_row_and_a_packaged_agent_only_what_its_manifest_names() {
         Err(Denied::OutsideGrants)
     );
     assert_eq!(roster.admit(&notes, "fs_write"), Err(Denied::OutsideGrants));
+}
+
+#[test]
+fn a_group_grant_holds_its_own_packages_rows_not_a_longer_packages() {
+    let mut roster = Roster::new();
+    let id = roster
+        .install(manifest_with("ui_open notes_* fs_*"))
+        .unwrap();
+    let caller = roster.caller(id.badge()).unwrap();
+    let row = |name: &'static str, package: &'static str| {
+        let mut row = find("fs_read");
+        row.name = name;
+        row.owner = agentabi::Owner::App(package);
+        row
+    };
+    // `notes-vault`'s and `fs-vault`'s rows start with the groups' names.
+    for (name, package) in [
+        ("notes_vault_open", "notes-vault"),
+        ("fs_vault_open", "fs-vault"),
+    ] {
+        let rows = [row(name, package)];
+        let admitted = roster.admit_in(&caller, name, &rows);
+        assert_eq!(admitted, Err(Denied::OutsideGrants), "{name}");
+    }
+    let rows = [row("notes_open", "notes")];
+    assert!(roster.admit_in(&caller, "notes_open", &rows).is_ok());
+    assert!(roster.admit(&caller, "fs_read").is_ok());
+    // An OS group holds no package's row, even one named as the OS's would be.
+    let rows = [row("fs_read", "fs-vault")];
+    let admitted = roster.admit_in(&caller, "fs_read", &rows);
+    assert_eq!(admitted, Err(Denied::OutsideGrants));
 }
 
 #[test]

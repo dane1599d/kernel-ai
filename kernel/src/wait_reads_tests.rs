@@ -7,7 +7,7 @@
 //! came, with the time from the key by its clock. The host sends the keys
 //! when this case says it is ready for them. The mock model answers [`SLOW`]'s
 //! `act` only after 8 s, and [`FAIL`]'s with an error after 6 s
-//! (`xtask/src/mock_llm.rs`).
+//! (`xtask/src/mock_llm/`).
 //!
 //! 1. With no line running, a read is answered (the app's rows load).
 //! 2. During [`SLOW`]: a read is answered in under [`READ_MS`], before the line
@@ -22,8 +22,7 @@
 //! The shell's log has each change once. There is no Stop for a line while it
 //! waits on the model yet, so a model call that fails partway stands for one.
 
-use crate::agent_desk_tests::{START, click};
-use crate::display::claim;
+use crate::agent_desk_tests::{START, click, window_up};
 use crate::{hpet, ipc, log, process, threads};
 use alloc::format;
 use alloc::string::String;
@@ -37,7 +36,7 @@ pub const SHELL: &str = kabi::plan::SHELL_DESK_FILES;
 pub const APPS: &str = "wait-window program=comphost caps=serve+component+call uses=desktop pages=8192 stack_pages=512 burst_ms=20000 version=1";
 
 const CASE: &str = "wait-reads";
-/// `xtask/src/mock_llm.rs`'s `SLOW_LINE` and `FAIL_LINE`.
+/// `xtask/src/mock_llm/mod.rs`'s `WAIT_SLOW_LINE` and `WAIT_FAIL_LINE`.
 const SLOW: &str = "take a while over the cpu count";
 const FAIL: &str = "stop partway through the cpu count";
 /// The longest an app's read may wait while the model thinks.
@@ -46,8 +45,6 @@ const READ_MS: u64 = 1_000;
 const IN_CALL_MS: u64 = 700;
 /// The app's window: the first frame, at 48,52, and its title bar 8 px down.
 const TITLE: (i32, i32) = (150, 60);
-/// Time for comphost to start the app and paint its window under TCG.
-const OPEN_MS: u64 = 20_000;
 /// How often `seen` is asked: well over comphost's `ui::POLL_MS` (20 ms),
 /// the most it waits between looks at its windows and its effects' results,
 /// so the asking never crowds those looks out.
@@ -281,14 +278,7 @@ fn logged_once(ticket: u32) -> Result<(), &'static str> {
 
 /// The app's window, given the keys, and a read with no line running.
 fn first_read() -> Result<(), &'static str> {
-    let deadline = now_ms() + OPEN_MS * 3;
-    while !claim::showing() || process::named("wait-window").is_empty() {
-        if now_ms() > deadline {
-            return Err("wait-reads: desktop or the app never started");
-        }
-        threads::sleep_ms(100);
-    }
-    threads::sleep_ms(OPEN_MS);
+    window_up(CASE, "wait-window")?;
     let mut at = START;
     click(&mut at, TITLE);
     threads::sleep_ms(1_000);

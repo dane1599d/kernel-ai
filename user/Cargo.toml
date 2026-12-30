@@ -19,6 +19,12 @@ bench = false
 agentsched = { path = "../agentsched" }
 # The goals agent (ADR 0013 section 5): its loop and its rows.
 goalcore = { path = "../goalcore" }
+# The maint agent (ADR 0013 section 7): its rules.
+maintcore = { path = "../maintcore" }
+# The search service the `index` agent runs (ADR 0013 section 4): its loop and
+# its index and embedder.
+searchcore = { path = "../searchcore" }
+semindex = { path = "../semindex" }
 agentabi = { path = "../agentabi" }
 appabi = { path = "../appabi" }
 bootslot = { path = "../bootslot" }
@@ -43,6 +49,8 @@ updatenet = { path = "../updatenet" }
 kainet = { path = "../kainet", features = ["roots"] }
 netdest = { path = "../netdest" }
 rustls = { version = "=0.23.46", default-features = false }
+# llm wipes its copies of agents' spilled KV (F4). In the tree through kainet; MIT or Apache-2.0.
+zeroize = { version = "1.9.1", default-features = false, features = ["alloc"] }
 kaituf = { path = "../kaituf" }
 modelchan = { path = "../modelchan" }
 comp-models = { path = "../apps/models" }
@@ -53,6 +61,8 @@ sched = { path = "../sched" }
 serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.11.1", default-features = false }
 supervise = { path = "../supervise" }
+# An agent package checked at install (row P3): pkg and the shell read it as hostile.
+kaiagent = { path = "../kaiagent" }
 systemabi = { path = "../systemabi" }
 kaiprofile = { path = "../kaiprofile" }
 shellcore = { path = "../shellcore" }

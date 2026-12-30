@@ -1,3 +1,6 @@
 #!/usr/bin/env bash
-# The tests run the scripts without waiting.
+# The tests run the scripts without waiting. With $STUB_T/stop-on-sleep set, the
+# first sleep also stops batch-auto.sh, so its loop ends after one pass: a case
+# that checks the state after exactly one pass cannot race a second one.
+[ -f "${STUB_T:-/nonexistent}/stop-on-sleep" ] && touch "$STUB_T/state/batch-auto.stop" 2>/dev/null
 exit 0

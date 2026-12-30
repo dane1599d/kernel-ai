@@ -5,21 +5,22 @@
 //!
 //! | Read | Answer |
 //! |---|---|
-//! | `rules` | one line a rule: `<n> <words>` or `S<n> <words>` |
+//! | `rules`, `rules <from>` | one line a rule: `<n> <words>` or `S<n> <words>`; a last line `more <n>` when lines are left, which `rules <n>` goes on from |
 //! | `grants` | the names of the apps that have effect rows, one a line |
 //! | `grants <app>` | one line a row of that app: `<app>`, `<row>` and `allowed` or `withheld`, tab apart |
 //! | `about` | `<key>: <value>` lines for `version`, `commit`, `licence`, `source` and `notices` |
 //! | `profiles` | one name a line, the one in use marked `* ` |
 //! | `apps` | the names of the apps that can nap, one a line |
-//! | `file appearance`, `file apps`, `file updates` | the settings file's bytes |
-//! | `net` | one line a network grant: `#<n> <app> <host> <session or always>` |
+//! | `file appearance`, `file apps`, `file updates`, `file memory` | the settings file's bytes |
+//! | `net`, `net <from>` | one line a network grant: `#<n> <app> <host> <session or always>`, and `more <n>` as `rules` |
+//! | `memories`, `memories <from>` | one line a memory: `<n> <words>`, an agent's own `<n> (<agent>) <words>`, the words printable ASCII as the shell's cards show them, and `more <n>` as `rules` |
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use comp_settings::access;
-use comp_settings::files::{Appearance, Apps, Updates};
-use comp_settings::{NetLine, RuleLine, RuleRef, Settings};
+use comp_settings::files::{Appearance, Apps, Memory, Updates};
+use comp_settings::{MemoryLine, NetLine, RuleLine, RuleRef, Settings};
 use comp_settings_ui::clock;
 
 /// Most lines kept of a list.
@@ -30,8 +31,53 @@ pub const MAX_LINE: usize = 200;
 pub const MAX_NAME: usize = 64;
 /// Largest answer read (the host gives no more: `wasmhost::settings::MAX_REPLY`).
 pub const MAX_ANSWER: usize = 64 << 10;
+/// Most memories kept: all the shell can hold, the person's and agents'
+/// together, so the page reaches every one. A list longer than this is not
+/// shown cut: the page says it could not be read.
+pub const MAX_MEMORIES: usize = kaimem::record::MAX_MEMORIES;
+/// A memory's number: at most a `u64`'s 20 digits.
+const MAX_MEMORY_ID: usize = 20;
+/// The most a `memories` line holds after its number and space: an agent's
+/// own memory's `(<agent>) ` and then its words (the shell's
+/// `shellcore::memsettings`), as many characters as bytes, since the shell
+/// lists the words in printable ASCII.
+pub const MAX_MEMORY_WORDS: usize =
+    "(".len() + kaimem::record::MAX_AGENT_NAME + ") ".len() + kaimem::record::MAX_TEXT;
+/// The widest `memories` line, without its newline.
+pub const MAX_MEMORY_LINE: usize = MAX_MEMORY_ID + " ".len() + MAX_MEMORY_WORDS;
+/// The most `memories` can come to over all its pages: every memory on the
+/// widest line, each with its newline. Each page of it is at most the host's
+/// reply.
+pub const MAX_MEMORIES_ANSWER: usize = MAX_MEMORIES * (MAX_MEMORY_LINE + 1);
 
-/// The reads the window makes when the app starts.
+impl Read {
+    /// The largest whole answer this read takes, over all its pages.
+    pub const fn limit(self) -> usize {
+        match self {
+            Read::Memories => MAX_MEMORIES_ANSWER,
+            _ => MAX_ANSWER,
+        }
+    }
+}
+
+/// `answer` without its last line, and the line after it, if that line is
+/// `more <n>`: a long list's page, with the line the next one starts from.
+pub fn split_more(answer: &[u8]) -> Option<(&[u8], usize)> {
+    let at = answer
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let last = core::str::from_utf8(&answer[at..]).ok()?;
+    let n = last.strip_prefix("more ")?;
+    let n = (!n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| n.parse().ok())
+        .flatten()?;
+    Some((&answer[..at.saturating_sub(1)], n))
+}
+
+/// The reads the window makes: those it makes when the app starts
+/// ([`Read::ALL`]), and `file memory`, which follows each read of the
+/// memories, so the start's reads stay within half the host's queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Read {
     Rules,
@@ -43,11 +89,13 @@ pub enum Read {
     FileApps,
     FileUpdates,
     Net,
+    Memories,
+    FileMemory,
 }
 
 impl Read {
     /// All of them: no more than a call may queue (`wasmhost::settings::MAX_QUEUED`).
-    pub const ALL: [Read; 9] = [
+    pub const ALL: [Read; 10] = [
         Read::Rules,
         Read::Grants,
         Read::About,
@@ -57,6 +105,7 @@ impl Read {
         Read::FileApps,
         Read::FileUpdates,
         Read::Net,
+        Read::Memories,
     ];
 
     /// The request that asks for it.
@@ -71,6 +120,8 @@ impl Read {
             Read::FileApps => "file apps",
             Read::FileUpdates => "file updates",
             Read::Net => "net",
+            Read::Memories => "memories",
+            Read::FileMemory => "file memory",
         }
     }
 
@@ -78,18 +129,22 @@ impl Read {
     /// apps whose rows are still to be read (`grants <app>`, [`apply_rows`]);
     /// the other reads give none.
     pub fn apply(self, settings: &mut Settings, answer: &[u8]) -> Result<Vec<String>, String> {
-        if answer.len() > MAX_ANSWER {
+        if answer.len() > self.limit() {
             return Err(String::from("the answer is too large"));
         }
         match self {
             Read::FileAppearance => settings.appearance = Appearance::decode(answer),
             Read::FileApps => settings.apps = Apps::decode(answer),
             Read::FileUpdates => settings.updates = Updates::decode(answer),
+            Read::FileMemory => settings.memory = Memory::decode(answer),
             _ => {
                 let text = core::str::from_utf8(answer)
                     .map_err(|_| String::from("the answer is not text"))?;
                 match self {
-                    Read::Rules => settings.rules = rules(text),
+                    Read::Rules => {
+                        settings.rules = rules(text);
+                        settings.rules_unread = false;
+                    }
                     Read::Grants => {
                         let apps = access::parse_apps(text)
                             .ok_or_else(|| String::from("the apps with rows are not readable"))?;
@@ -104,7 +159,17 @@ impl Read {
                         settings.profile = current;
                     }
                     Read::Apps => settings.nappable = names(text),
-                    Read::Net => settings.net = net(text),
+                    Read::Net => {
+                        settings.net = net(text);
+                        settings.net_unread = false;
+                    }
+                    Read::Memories => {
+                        if text.lines().count() > MAX_MEMORIES {
+                            return Err(format!("more than {MAX_MEMORIES} memories"));
+                        }
+                        settings.memories = memories(text);
+                        settings.memories_unread = false;
+                    }
                     _ => {}
                 }
             }
@@ -131,11 +196,21 @@ impl Read {
             Read::FileAppearance => format!("appearance theme {}", settings.appearance.theme),
             Read::FileApps => format!("keep running {}", settings.apps.keep_running.len()),
             Read::Net => format!("net {} grants", settings.net.len()),
+            // How many, never their words.
+            Read::Memories => format!("memories {}", settings.memories.len()),
+            Read::FileMemory => format!("memory proposals {}", on_off(settings.memory.proposals)),
             Read::FileUpdates => match settings.updates.restart_window {
                 Some((start, end)) => format!("restart window {}-{}", clock(start), clock(end)),
                 None => String::from("restart window off"),
             },
         }
+    }
+}
+
+fn on_off(on: bool) -> &'static str {
+    match on {
+        true => "on",
+        false => "off",
     }
 }
 
@@ -164,20 +239,34 @@ pub fn apply_rows(settings: &mut Settings, app: &str, answer: &[u8]) -> Result<(
     Ok(())
 }
 
-/// Characters that are not drawn as themselves: controls, the zero-width and
-/// direction marks, the line and paragraph separators, and the byte-order mark.
-fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
-        )
+/// What the shell said about a change it took, for the log, when it said
+/// anything: a removal it could not save says it holds for this boot only and
+/// may come back after a restart (#1344's review), which the page alone, with
+/// the rule gone, does not show. One line, cut and cleaned as every answer is.
+pub fn change_note(answer: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(answer);
+    let text = line(text.trim(), 300);
+    (!text.is_empty()).then(|| format!("settings: {text}"))
 }
 
-/// `text` as one line: hidden characters become spaces and it is cut.
+/// Characters that are not drawn as themselves: controls, and those that draw
+/// nothing or reorder the text around them ([`textsafe::draws_nothing`]). A
+/// prepended mark (an Arabic number sign) draws a sign, so a name may hold one.
+fn hidden(c: char) -> bool {
+    c.is_control() || (textsafe::draws_nothing(c) && !textsafe::prepended_mark(c))
+}
+
+/// `text` as one line: a control character or a line or paragraph separator
+/// becomes a space, a character that draws nothing goes (so one inside a word
+/// does not split it), and it is cut.
 fn line(text: &str, max: usize) -> String {
     text.chars()
-        .map(|c| if hidden(c) { ' ' } else { c })
+        .filter_map(|c| match c {
+            '\u{2028}' | '\u{2029}' => Some(' '),
+            c if c.is_control() => Some(' '),
+            c if textsafe::draws_nothing(c) => None,
+            c => Some(c),
+        })
         .take(max)
         .collect::<String>()
         .trim()
@@ -230,6 +319,29 @@ fn net(text: &str) -> Vec<NetLine> {
         if out.len() < MAX_LINES && !out.iter().any(|n| n.id == id) {
             let text = line(&format!("{app}: {host} ({life})"), MAX_LINE);
             out.push(NetLine { id, text });
+        }
+    }
+    out
+}
+
+/// `memories`' lines as the page shows them, the first [`MAX_MEMORIES`]; a line
+/// out of shape is left out, so it offers no Change or Forget.
+fn memories(text: &str) -> Vec<MemoryLine> {
+    let mut out: Vec<MemoryLine> = Vec::new();
+    for l in text.lines() {
+        let Some((id, words)) = l.split_once(' ') else {
+            continue;
+        };
+        let digits = id.len() <= MAX_MEMORY_ID && id.bytes().all(|b| b.is_ascii_digit());
+        let id = (!id.is_empty() && digits)
+            .then(|| id.parse::<u64>().ok())
+            .flatten();
+        let text = line(words, MAX_MEMORY_WORDS);
+        if let (Some(id), false) = (id, text.is_empty())
+            && out.len() < MAX_MEMORIES
+            && !out.iter().any(|m| m.id == id)
+        {
+            out.push(MemoryLine { id, text });
         }
     }
     out
@@ -304,6 +416,48 @@ mod tests {
     }
 
     #[test]
+    fn file_memory_is_the_proposals_switch_and_a_read() {
+        assert_eq!(classify(Read::FileMemory.request()), Ok(Kind::Read));
+        let off = read(Read::FileMemory, "kai-memprefs 1\nproposals off\n");
+        assert!(!off.memory.proposals);
+        assert_eq!(Read::FileMemory.summary(&off, 0), "memory proposals off");
+        let on = read(Read::FileMemory, "");
+        assert_eq!(Read::FileMemory.summary(&on, 0), "memory proposals on");
+    }
+
+    #[test]
+    fn a_change_the_shell_could_not_save_is_noted_and_a_silent_one_is_not() {
+        let unsaved = b"Removed rule #1 (process_stop) for this boot: the rules were not \
+            saved (no /system/state here), so it may come back after a restart\n";
+        let note = change_note(unsaved).unwrap();
+        assert!(note.starts_with("settings: Removed rule #1"), "{note}");
+        assert!(note.ends_with("may come back after a restart"), "{note}");
+        assert_eq!(change_note(b""), None);
+        assert_eq!(change_note(b"\n"), None);
+    }
+
+    #[test]
+    fn memories_lines_become_the_page_and_bad_ones_are_left_out() {
+        let s = read(
+            Read::Memories,
+            concat!(
+                "2 My sister is Ana\n",
+                "1 I use metric units\n",
+                "x not a number\n",
+                "3\n",
+                "1 again\n",
+                "-4 negative\n",
+            ),
+        );
+        let got: Vec<(u64, &str)> = s.memories.iter().map(|m| (m.id, m.text.as_str())).collect();
+        assert_eq!(got, [(2, "My sister is Ana"), (1, "I use metric units")]);
+        assert!(!s.memories_unread);
+        // The log counts them, never their words.
+        assert_eq!(Read::Memories.summary(&s, 0), "memories 2");
+        assert_eq!(read(Read::Memories, "").memories, []);
+    }
+
+    #[test]
     fn net_lines_become_the_network_page_and_bad_ones_are_left_out() {
         let s = read(
             Read::Net,
@@ -366,12 +520,20 @@ mod tests {
             Read::Rules,
             "1 allow\u{202e}evil\u{200b}\u{2028}tail\n2 ok\u{feff}",
         );
-        assert_eq!(s.rules[0].text, "allow evil  tail");
+        assert_eq!(s.rules[0].text, "allowevil tail");
         assert_eq!(s.rules[1].text, "ok");
         let s = read(Read::Apps, "no\u{200b}tes\nfiles\n");
         assert_eq!(s.nappable, ["files"]);
         let s = read(Read::Profiles, "qui\u{202e}et\nfocus");
         assert_eq!(s.profiles, ["focus"]);
+        // textsafe's list: the soft hyphen, the Arabic letter mark, a
+        // variation selector and the tag characters were drawn before; one
+        // inside a word goes and does not split it.
+        let s = read(Read::Rules, "1 a\u{ad}b\u{61c}c\u{fe0f}d\u{e0041}e");
+        assert_eq!(s.rules[0].text, "abcde");
+        // A name may hold an Arabic number sign, which draws.
+        let s = read(Read::Apps, "files\u{600}2\nno\u{fe0f}tes\n");
+        assert_eq!(s.nappable, ["files\u{600}2"]);
     }
 
     #[test]

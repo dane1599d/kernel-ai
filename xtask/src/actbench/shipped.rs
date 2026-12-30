@@ -144,6 +144,7 @@ fn answer(loaded: &Loaded, grammar: &local_act::Grammar, task: &Task) -> (bool, 
         &request,
         &history(task),
         Slots::ONE,
+        |engine, slot| engine.use_slot(slot),
         |_| true,
         |_| Next::Continue,
     );

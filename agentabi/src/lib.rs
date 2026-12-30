@@ -12,12 +12,14 @@
 
 extern crate alloc;
 
+mod agents;
 pub mod consent;
 mod desk;
 mod files;
 mod goals;
 mod grants;
 mod look;
+mod memory;
 mod names;
 mod net;
 mod power;
@@ -26,11 +28,13 @@ mod send;
 mod show;
 mod ui;
 
+pub use agents::*;
 pub use desk::*;
 pub use files::*;
 pub use goals::*;
 pub use grants::*;
 pub use look::*;
+pub use memory::*;
 pub use names::{RESERVED_GROUPS, is_reserved, takes_os_name};
 pub use net::*;
 pub use power::*;
@@ -350,10 +354,20 @@ const fn check_row(row: &Action) -> Result<(), &'static str> {
     Ok(())
 }
 
-const fn is_host(ty: &ArgType) -> bool {
+/// Whether `ty` is a host, or holds one in an option or a list.
+pub(crate) const fn is_host(ty: &ArgType) -> bool {
     match ty {
         ArgType::Host => true,
         ArgType::List(inner, _) | ArgType::Opt(inner) => is_host(inner),
+        _ => false,
+    }
+}
+
+/// Whether `ty` is a list, or an option of one.
+pub(crate) const fn holds_list(ty: &ArgType) -> bool {
+    match ty {
+        ArgType::List(..) => true,
+        ArgType::Opt(inner) => holds_list(inner),
         _ => false,
     }
 }

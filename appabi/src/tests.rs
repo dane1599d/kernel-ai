@@ -49,6 +49,10 @@ impl Guest for Fake {
         Err(trap(format!("no export {export}")))
     }
 
+    fn has_export(&mut self, _: &str) -> bool {
+        false
+    }
+
     fn rep(&mut self, h: u32) -> Result<u32, Trap> {
         Ok(h)
     }
@@ -329,4 +333,61 @@ fn host_imports_lift_their_arguments_flat_or_by_pointer() {
         lift_args(&mut g, &many, &[Core::I32(at as i32)]),
         Ok((vals, None))
     );
+}
+
+/// A guest whose export `f` returns 7, with a `cabi_post_f` that traps, does
+/// nothing, or is not there.
+struct Post {
+    inner: Fake,
+    post: Option<Result<(), &'static str>>,
+}
+
+impl Guest for Post {
+    fn read(&mut self, at: u32, len: u32) -> Result<Vec<u8>, Trap> {
+        self.inner.read(at, len)
+    }
+
+    fn write(&mut self, at: u32, bytes: &[u8]) -> Result<(), Trap> {
+        self.inner.write(at, bytes)
+    }
+
+    fn realloc(&mut self, old: u32, old_size: u32, align: u32, size: u32) -> Result<u32, Trap> {
+        self.inner.realloc(old, old_size, align, size)
+    }
+
+    fn call(&mut self, export: &str, _: &[Core]) -> Result<Vec<Core>, Trap> {
+        match (export, self.post) {
+            ("f", _) => Ok(vec![Core::I32(7)]),
+            ("cabi_post_f", Some(Ok(()))) => Ok(Vec::new()),
+            ("cabi_post_f", Some(Err(why))) => Err(trap(why)),
+            _ => Err(trap(format!("no export {export}"))),
+        }
+    }
+
+    fn has_export(&mut self, export: &str) -> bool {
+        export == "f" || (export == "cabi_post_f" && self.post.is_some())
+    }
+
+    fn rep(&mut self, h: u32) -> Result<u32, Trap> {
+        Ok(h)
+    }
+}
+
+#[test]
+fn a_trap_in_the_post_return_traps_the_call() {
+    let func = Func {
+        export: "f".into(),
+        params: Vec::new(),
+        result: Some(Ty::U32),
+    };
+    let call_with = |post| {
+        let mut guest = Post {
+            inner: Fake::new(),
+            post,
+        };
+        call(&mut guest, &func, &[])
+    };
+    assert_eq!(call_with(Some(Err("boom"))), Err(trap("boom")));
+    assert_eq!(call_with(Some(Ok(()))), Ok(Some(Val::U32(7))));
+    assert_eq!(call_with(None), Ok(Some(Val::U32(7))));
 }

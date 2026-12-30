@@ -16,6 +16,11 @@ use rustls::unbuffered::{
 /// TLS's largest records (2^14 bytes of plaintext and 256 of overhead).
 pub const MAX_INCOMING: usize = 64 * 1024;
 
+/// A transport's word for the kernel refusing a send or a receive on a
+/// counted `NetDest`'s stream, its day's bytes spent: the fetch is refused by
+/// its host's name, not a broken connection (r268).
+pub const REFUSED: &str = "the network refused it";
+
 /// Why a connection stopped.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TlsError {
@@ -356,6 +361,16 @@ impl<C: Side, T: Transport> Session<C, T> {
 
     pub fn tls(&self) -> &Tls<C> {
         &self.tls
+    }
+
+    /// Whether decrypted bytes wait that no read has taken, once what the
+    /// transport already gave is decrypted. It never waits on the transport,
+    /// so bytes still in it are not seen. A failure counts as bytes waiting.
+    pub fn unread(&mut self) -> bool {
+        if self.tls.plain().is_empty() && self.advance(None).is_err() {
+            return true;
+        }
+        !self.tls.plain().is_empty()
     }
 
     /// Gives up a read after `bytes` taken in with no plaintext, in place of

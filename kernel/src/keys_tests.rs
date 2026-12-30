@@ -11,8 +11,8 @@
 //! comphost polls its windows on a deadline as well as when idle, so the keys
 //! still arrive; every call is answered too.
 
-use crate::display::claim;
-use crate::{console, hpet, ipc, log, process, threads};
+use crate::agent_desk_tests::window_up;
+use crate::{hpet, ipc, log, threads};
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -20,10 +20,7 @@ const NAME: &str = "notes-window";
 /// The plan lines this case adds.
 pub const PLAN: &str = "desktop caps=display+input+serve pages=8192 stack_pages=512\n\
      notes-window program=comphost caps=serve+component+call uses=desktop pages=8192 stack_pages=512 burst_ms=20000 version=1";
-const WAIT_MS: u64 = 60_000;
 const CALL_MS: u64 = 60_000;
-/// Time for comphost to start the app and paint its first frame under TCG.
-const OPEN_MS: u64 = 10_000;
 /// The harness's seven keys, a key each 150 ms after 200 ms, with room.
 const KEYS_MS: u64 = 6_000;
 /// How often `busy` calls Notes: well under comphost's 20 ms poll.
@@ -113,20 +110,7 @@ fn stop_hammer(started: u64) -> Result<(), &'static str> {
 }
 
 pub fn check(busy: bool) -> Result<(), &'static str> {
-    for _ in 0..WAIT_MS / 50 {
-        let desktop = process::named("desktop").first().map(|&(pid, _)| pid);
-        let shows = desktop.and_then(|pid| {
-            process::with_table(|t| t.iter().position(|p| p.live() && p.pid == pid))
-        });
-        if shows.is_some_and(claim::shows) && !process::named(NAME).is_empty() {
-            break;
-        }
-        threads::sleep_ms(50);
-    }
-    if !console::suspended() {
-        return Err("ui-keys: the desktop never took the screen");
-    }
-    threads::sleep_ms(OPEN_MS);
+    window_up("ui-keys", NAME)?;
     let started = now_ms();
     if busy {
         BUSY.store(true, Ordering::SeqCst);

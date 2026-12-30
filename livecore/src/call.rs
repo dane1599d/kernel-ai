@@ -186,26 +186,33 @@ pub fn serve(
 }
 
 /// The `max=` and `min=` of each argument: text length in bytes, integer value.
+/// Inside an option they bound the value, and on a list each element, as the
+/// shell reads the row.
 fn check_bounds(row: &crate::actions::ActionRow, args: &[Val]) -> Result<(), String> {
     for (arg, value) in row.args.iter().zip(args) {
-        let n: Option<i128> = match value {
-            Val::String(s) => Some(s.len() as i128),
-            Val::U8(v) => Some((*v).into()),
-            Val::U16(v) => Some((*v).into()),
-            Val::U32(v) => Some((*v).into()),
-            Val::U64(v) => Some((*v).into()),
-            Val::S8(v) => Some((*v).into()),
-            Val::S16(v) => Some((*v).into()),
-            Val::S32(v) => Some((*v).into()),
-            Val::S64(v) => Some((*v).into()),
-            _ => None,
-        };
-        let Some(n) = n else { continue };
-        if arg.max.is_some_and(|max| n > max.into()) || arg.min.is_some_and(|min| n < min.into()) {
+        if out_of_bounds(value, arg.max, arg.min) {
             return Err(format!("{} is out of its bounds", arg.name));
         }
     }
     Ok(())
+}
+
+fn out_of_bounds(value: &Val, max: Option<i64>, min: Option<i64>) -> bool {
+    let n: i128 = match value {
+        Val::Option(Some(inner)) => return out_of_bounds(inner, max, min),
+        Val::List(items) => return items.iter().any(|item| out_of_bounds(item, max, min)),
+        Val::String(s) => s.len() as i128,
+        Val::U8(v) => (*v).into(),
+        Val::U16(v) => (*v).into(),
+        Val::U32(v) => (*v).into(),
+        Val::U64(v) => (*v).into(),
+        Val::S8(v) => (*v).into(),
+        Val::S16(v) => (*v).into(),
+        Val::S32(v) => (*v).into(),
+        Val::S64(v) => (*v).into(),
+        _ => return false,
+    };
+    max.is_some_and(|max| n > max.into()) || min.is_some_and(|min| n < min.into())
 }
 
 #[cfg(test)]
@@ -329,5 +336,33 @@ refused args: expected a record
             parse_reply(&reply),
             Err(String::from("refused args: expected a record"))
         );
+    }
+
+    /// H8-18: `max=` and `min=` hold inside an option and on each list element.
+    #[test]
+    fn bounds_hold_inside_an_option_and_on_each_list_element() {
+        let call = |text: &str| {
+            format!("kai-call 1\nfunc app:notes/actions@1.0.0#add\nargs {{text: {text}}}\n")
+        };
+        let with = |kind: &str, sig: &str| {
+            let rows = actions::tests::NOTES
+                .replace("sig func(text: string)", &format!("sig func(text: {sig})"))
+                .replace("arg text text max=2000", &format!("arg text {kind} max=3"));
+            actions::parse(&rows).unwrap()
+        };
+        let option = with("option:text", "option<string>");
+        let list = with("list:text", "list<string>");
+        let refused = |actions: &Actions, text: &str| {
+            matches!(
+                serve(&mut Notes, actions, &call(text)),
+                Err(CallError::Request(_))
+            )
+        };
+        assert!(refused(&option, "some(\"far too long\")"));
+        assert!(refused(&list, "[\"ok\", \"far too long\"]"));
+        // Within the bound the call reaches the app (which faults on its shape).
+        assert!(!refused(&option, "some(\"ok\")"));
+        assert!(!refused(&list, "[\"ok\", \"no\"]"));
+        assert!(!refused(&option, "none"));
     }
 }

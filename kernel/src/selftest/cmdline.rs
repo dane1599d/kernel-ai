@@ -2,7 +2,9 @@
 
 use super::{ActCase, SelfTest};
 
-const DEFAULT_STORM_SECONDS: u64 = 60;
+/// The written length of the timer's and the storm's exit tests, which run
+/// weekly; the boot cases name a shorter one.
+const FULL_SECONDS: u64 = 60;
 
 /// The self-test the command line names. It runs at the top of `kmain`, before
 /// the heap exists, so nothing it calls may allocate.
@@ -15,11 +17,12 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=double-fault" => Some(SelfTest::DoubleFault),
             "test=write-protect" => Some(SelfTest::WriteProtect),
             "test=stack-overflow" => Some(SelfTest::StackOverflow),
-            "test=timer" => Some(SelfTest::Timer),
             "test=keyboard" => Some(SelfTest::Keyboard),
             "test=pointer" => Some(SelfTest::Pointer),
             "test=display" => Some(SelfTest::Display),
             "test=usb" => Some(SelfTest::Usb),
+            "test=hda" => Some(SelfTest::Hda),
+            "test=usb-hotplug" => Some(SelfTest::UsbHotplug),
             "test=sched" => Some(SelfTest::Sched),
             "test=watchdog" => Some(SelfTest::Watchdog),
             "test=smp" => Some(SelfTest::Smp),
@@ -29,6 +32,14 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=shell" => Some(SelfTest::Shell),
             "test=c-prompt" => Some(SelfTest::CPrompt),
             "test=c-build" => Some(SelfTest::CBuild),
+            "test=agent-pkg-run" => Some(SelfTest::AgentPkgRun),
+            "test=agent-net-budget" => Some(SelfTest::AgentNetBudget),
+            "test=agent-net-wide" => Some(SelfTest::AgentNetWide),
+            "test=agent-net-fetch" => Some(SelfTest::AgentNetFetch),
+            "test=agent-pkg-install" => Some(SelfTest::AgentPkgInstall),
+            "test=agent-mirror-install" => Some(SelfTest::AgentMirrorInstall),
+            "test=app-build" => Some(SelfTest::AppBuild { deny: false }),
+            "test=app-build-deny" => Some(SelfTest::AppBuild { deny: true }),
             "test=scripts" => Some(SelfTest::Scripts),
             "test=act-plain" => Some(SelfTest::Act(ActCase::Plain)),
             "test=act-run" => Some(SelfTest::Act(ActCase::Run)),
@@ -41,11 +52,12 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=net-pf" => Some(SelfTest::Act(ActCase::NetPf)),
             "test=net-pf-page" => Some(SelfTest::Act(ActCase::NetPfPage)),
             "test=net-pf-query" => Some(SelfTest::Act(ActCase::NetPfQuery)),
+            "test=net-hold" => Some(SelfTest::Act(ActCase::NetHold)),
             "test=act-rule" => Some(SelfTest::Act(ActCase::Rule)),
             "test=act-stop" => Some(SelfTest::Act(ActCase::Stop)),
-            "test=pkg-local" => Some(SelfTest::Act(ActCase::PkgLocal)),
             "test=act-convo" => Some(SelfTest::Act(ActCase::Convo)),
             "test=fs-act" => Some(SelfTest::Act(ActCase::FsAct)),
+            "test=fs-busy" => Some(SelfTest::Act(ActCase::FsBusy)),
             "test=fs-undo" => Some(SelfTest::Act(ActCase::FsUndo)),
             "test=fs-trash" => Some(SelfTest::Act(ActCase::FsTrash)),
             "test=app-route" => Some(SelfTest::Act(ActCase::AppRoute)),
@@ -104,6 +116,14 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             )),
             "test=model" => Some(SelfTest::Model),
             "test=local-ask" => Some(SelfTest::LocalAsk),
+            "test=agent-preempt" => Some(SelfTest::AgentPreempt),
+            "test=agent-spill" => Some(SelfTest::AgentSpill),
+            "test=agent-classes" => Some(SelfTest::AgentClasses),
+            "test=agent-badge" => Some(SelfTest::AgentBadge),
+            "test=agent-lease" => Some(SelfTest::AgentLease),
+            "test=search-index" => Some(SelfTest::SearchIndex),
+            "test=search-files" => Some(SelfTest::SearchFiles),
+            "test=search-inject" => Some(SelfTest::SearchInject),
             "test=local-script" => Some(SelfTest::LocalScript),
             "test=latency" => Some(SelfTest::Latency),
             "test=proc-stop" => Some(SelfTest::ProcStop),
@@ -141,6 +161,7 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=keep-running" => Some(SelfTest::KeepRunning {
                 reread: cmdline.split_whitespace().any(|w| w == "reread"),
             }),
+            "test=desk-many" => Some(SelfTest::DeskMany),
             "test=desk-card" => Some(SelfTest::DeskCard),
             "test=desk-standing" => Some(SelfTest::DeskStanding),
             "test=desk-standing-refused" => Some(SelfTest::DeskStandingRefused),
@@ -157,9 +178,23 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
                 reread: cmdline.split_whitespace().any(|w| w == "reread"),
             }),
             "test=desk-agent" => Some(SelfTest::DeskAgent),
+            "test=goal-run" => Some(SelfTest::GoalRun),
+            "test=mem-remember" => Some(SelfTest::MemRemember),
+            "test=mem-settings" => Some(SelfTest::MemSettings),
+            "test=mem-volume" => Some(SelfTest::MemVolume {
+                after: cmdline.split_whitespace().any(|w| w == "after"),
+                all: cmdline.split_whitespace().any(|w| w == "all"),
+            }),
+            "test=agent-quota" => Some(SelfTest::AgentQuota),
+            "test=mem-forgets" => Some(SelfTest::MemForgets),
+            "test=goal-checkin" => Some(SelfTest::GoalCheckin),
+            "test=goal-answer" => Some(SelfTest::GoalAnswer),
+            "test=goal-set" => Some(SelfTest::GoalSet),
+            "test=maint-propose" => Some(SelfTest::MaintPropose),
             "test=desk-default" => Some(SelfTest::DeskDefault),
             "test=desk-no-memory" => Some(SelfTest::DeskNoMemory),
             "test=desk-warming" => Some(SelfTest::DeskWarming),
+            "test=desk-honest" => Some(SelfTest::DeskHonest),
             "test=app-settings" => Some(SelfTest::AppSettings),
             "test=desk-tour" => Some(SelfTest::DeskTour),
             "test=founder-walk" => Some(SelfTest::FounderWalk),
@@ -168,6 +203,7 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=desk-reopen" => Some(SelfTest::DeskReopen),
             "test=desk-start" => Some(SelfTest::DeskStart),
             "test=desk-start-esc" => Some(SelfTest::DeskStartEsc),
+            "test=desk-taskbar" => Some(SelfTest::DeskTaskbar),
             "test=scriptrun" => Some(SelfTest::Scriptrun),
             "test=fpu" => Some(SelfTest::Fpu),
             "test=probe" => Some(SelfTest::Probe),
@@ -178,12 +214,14 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=threads" => Some(SelfTest::Threads),
             "test=threads-kill" => Some(SelfTest::ThreadsKill),
             "test=thread-pin" => Some(SelfTest::ThreadPin),
-            "test=runaway-stall" => Some(SelfTest::RunawayStall),
+            "test=runaway-stall" => Some(SelfTest::Clock { switch: false }),
+            "test=clock-switch" => Some(SelfTest::Clock { switch: true }),
             "test=matvec" => Some(SelfTest::Matvec),
             "test=compute-keys" => Some(SelfTest::ComputeKeys),
             "test=bigmap" => Some(SelfTest::Bigmap),
             "test=icount-probe" => Some(SelfTest::IcountProbe),
             "test=reboot" => Some(SelfTest::Reboot),
+            "test=reboot-memory" => Some(SelfTest::RebootMemory),
             "test=panic-reset" => Some(SelfTest::PanicReset),
             "test=efi" => Some(SelfTest::Efi),
             "test=efi-reset" => Some(SelfTest::EfiReset),
@@ -214,10 +252,16 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=net-grant" => Some(SelfTest::NetGrant),
             "test=wait-reads" => Some(SelfTest::WaitReads),
             "test=entropy-boots" => Some(SelfTest::EntropyBoots),
-            other => other.strip_prefix("test=storm").map(|rest| {
-                let seconds = rest.strip_prefix('-').and_then(|s| s.parse().ok());
-                SelfTest::Storm(seconds.unwrap_or(DEFAULT_STORM_SECONDS))
-            }),
+            other => seconds(other, "test=timer")
+                .map(SelfTest::Timer)
+                .or_else(|| seconds(other, "test=storm").map(SelfTest::Storm)),
         })
         .unwrap_or(SelfTest::None)
+}
+
+/// The length `name` or `name-SECONDS` asks for.
+fn seconds(arg: &str, name: &str) -> Option<u64> {
+    let rest = arg.strip_prefix(name)?;
+    let asked = rest.strip_prefix('-').and_then(|s| s.parse().ok());
+    Some(asked.unwrap_or(FULL_SECONDS))
 }

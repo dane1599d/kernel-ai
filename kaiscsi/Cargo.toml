@@ -1,0 +1,15 @@
+[package]
+name = "kaiscsi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# P6 groundwork (plan 6.4 H-3, ahead of P7), host-only: the protocol layer for
+# USB mass storage. It speaks Bulk-Only Transport (CBW, CSW, reset recovery) and
+# the SCSI commands a stick needs (INQUIRY, TEST UNIT READY, REQUEST SENSE,
+# READ CAPACITY, READ, WRITE, SYNCHRONIZE CACHE, MODE SENSE). `no_std`, sans-IO
+# (the caller moves the bytes), no dependencies; the device is treated as the
+# adversary.
+[lib]
+doctest = false

@@ -4,6 +4,9 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use kabi::live::valid_label;
 
+/// The bare plan word that runs a line's version as an agent (row P3).
+pub const AGENT_WORD: &str = "agent";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// The version to start when the ledger has none.
@@ -46,10 +49,12 @@ impl Settings {
     };
 
     /// Reads `key=value` words. `version` is required; `restart`, which the
-    /// supervisor adds, is ignored; anything else unknown is refused.
+    /// supervisor adds, is ignored, and so is the bare word [`AGENT_WORD`],
+    /// which runs the version as an agent (comphost's agent mode, row P3);
+    /// anything else unknown is refused.
     pub fn parse(args: &str) -> Result<Self, String> {
         let mut settings = Self::DEFAULT;
-        for word in args.split_whitespace() {
+        for word in args.split_whitespace().filter(|w| *w != AGENT_WORD) {
             let (key, value) = word
                 .split_once('=')
                 .ok_or_else(|| format!("expected key=value, got {word:?}"))?;
@@ -89,6 +94,16 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Row P3: comphost's agent mode's word parses, and only that word.
+    #[test]
+    fn the_agent_word_parses_and_nothing_like_it() {
+        let settings = Settings::parse("restart=0 version=p-0a1b2c3d4e5f agent").unwrap();
+        assert_eq!(settings.version, "p-0a1b2c3d4e5f");
+        for bad in ["version=1 agents", "version=1 agent=pkg", "version=1 Agent"] {
+            assert!(Settings::parse(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn the_plan_arguments_parse_with_defaults_for_the_rest() {

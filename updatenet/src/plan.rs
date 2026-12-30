@@ -67,7 +67,8 @@ impl Refused {
                 format!("release {seq} is not newer than {newest} (anti-rollback)")
             }
             Self::Room { need, room } => {
-                format!("the image is {need} bytes and the slot holds {room}")
+                let need = crate::blocks::shown(*need);
+                format!("the image is {need} and the slot holds {room}")
             }
             Self::Staged(seq) => format!("release {seq} is staged already"),
         }
@@ -119,15 +120,18 @@ pub fn release_of(target: &TargetFile) -> Result<Release, Refused> {
 }
 
 /// The signed metadata, refreshed from `remote` (against the root the device
-/// holds and the roles it cached, at `now` seconds since 1970), and the two
-/// targets of the release it names. Metadata that does not verify, is expired,
-/// rolls back or is missing is [`Refused::Repository`].
+/// holds and the roles it cached, at the time `now` reads as the refresh
+/// starts, in seconds since 1970), and the two targets of the release it names.
+/// Metadata that does not verify, is expired, rolls back or is missing is
+/// [`Refused::Repository`], and so is a clock that cannot be read. The clock is
+/// read on every call, never once for a whole update: the refresh asked again
+/// after a long download must see metadata that expired meanwhile.
 pub fn refresh(
     remote: &mut dyn Remote,
     cache: &mut dyn Cache,
-    now: u64,
+    now: &dyn Fn() -> Result<u64, Refused>,
 ) -> Result<(TargetFile, TargetFile), Refused> {
-    let mut updater = Updater::new(remote, cache, now).map_err(repository)?;
+    let mut updater = Updater::new(remote, cache, now()?).map_err(repository)?;
     updater.refresh().map_err(repository)?;
     // Only the top-level role signs the release: a delegation's entry for
     // either path never stands in.
@@ -158,9 +162,15 @@ pub struct Machine<'a> {
 
 impl Machine<'_> {
     /// The slot an update is written into: the other system slot, or in R the one
-    /// the caller named.
+    /// the caller named. From a trial, never the committed other slot: it is
+    /// what the trial falls back to ([`bootslot::may_stage`]).
     pub fn slot(&self) -> Result<Slot, Refused> {
         match (self.running, self.into) {
+            (running @ (Slot::A | Slot::B), _) if !bootslot::may_stage(self.record, running) => {
+                Err(Refused::Slot(
+                    "a trial slot never stages over the committed slot it falls back to",
+                ))
+            }
             (Slot::A, _) => Ok(Slot::B),
             (Slot::B, _) => Ok(Slot::A),
             (Slot::R, Some(slot @ (Slot::A | Slot::B))) => Ok(slot),
@@ -216,7 +226,7 @@ pub fn plan(
             newest,
         });
     }
-    if release.length == 0 || release.length > machine.room {
+    if !crate::blocks::fits(release.length, machine.room) {
         return Err(Refused::Room {
             need: release.length,
             room: machine.room,

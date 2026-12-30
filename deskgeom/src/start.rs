@@ -112,6 +112,35 @@ pub const fn all_row(area: Rect, i: i32) -> Rect {
     )
 }
 
+/// How many of `n` rows of `h` px from `top` (an offset from the area's top)
+/// fit above `limit` (an offset too), at most `max`.
+const fn fit(top: i32, h: i32, limit: i32, max: i32) -> i32 {
+    let n = (limit - top) / h;
+    if n < 0 {
+        0
+    } else if n < max {
+        n
+    } else {
+        max
+    }
+}
+
+/// The Recent rows that fit above the footer of Start at `area`: all
+/// [`RECENT_ROWS`] when Start is its full height.
+pub const fn recent_rows(area: Rect) -> i32 {
+    fit(RECENT_AT, RECENT_H, area.h - FOOTER_H, RECENT_ROWS)
+}
+
+/// The search rows that fit in Start at `area`.
+pub const fn search_rows(area: Rect) -> i32 {
+    fit(SEARCH_AT, ROW_H, area.h, SEARCH_ROWS)
+}
+
+/// The All apps rows that fit in Start at `area`.
+pub const fn all_rows(area: Rect) -> i32 {
+    fit(ALL_AT, ROW_H, area.h, ALL_ROWS)
+}
+
 /// The box a tooltip for the taskbar item `item` may take: centred over it,
 /// 8 above the taskbar, kept on the screen. A tooltip is drawn inside it,
 /// and its damage is this box.

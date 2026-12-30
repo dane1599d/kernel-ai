@@ -10,6 +10,7 @@ const SETTINGS: Grants = Grants {
     edit: false,
     files: false,
     net: false,
+    agent: false,
 };
 
 #[test]

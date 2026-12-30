@@ -103,3 +103,76 @@ fn a_wall_clock_behind_the_disks_never_moves_kaifs_back() {
     assert!(made >= ahead);
     assert!(expiries(&mut c, HOME).contains(&(made + UNDO_LIFE)));
 }
+
+/// `request` on `/home/user` by a call at `at` (ns since boot).
+fn at(c: &mut Client<'_>, at: u64, request: Request) -> Reply {
+    let request = fsproto::encode_request(&request);
+    let answer = c.server.call(&Call {
+        caller: ALICE,
+        badge: HOME_USER,
+        rights: DIR_RIGHTS,
+        request: &request,
+        now: at,
+    });
+    fsproto::decode_reply(&answer.reply).unwrap()
+}
+
+/// `/home/user`'s trash listed by a call at `when`: each item's `deleted`,
+/// and the reply's `now`.
+fn trash_at(c: &mut Client<'_>, when: u64) -> (Vec<u64>, u64) {
+    match at(c, when, Request::TrashList { after: None }) {
+        Reply::Trash { items, now, .. } => (items.iter().map(|i| i.deleted).collect(), now),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Files `names` made in `/home/user` and trashed.
+fn trashed(c: &mut Client<'_>, names: &[&str]) {
+    for name in names {
+        c.open(name, How::CreateFile).unwrap();
+        c.trash(HOME_USER, name);
+    }
+}
+
+/// A trash list's `now` is kaifs's clock moved to the call's time: past every
+/// item's `deleted`, a day on for a call a day on, and never back for a call
+/// behind it.
+#[test]
+fn a_trash_lists_now_on_its_own_clock_moved_to_the_call() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let mut c = started(&mut disk, Some(BOOT));
+    trashed(&mut c, &["a", "b"]);
+    let (deleted, now) = trash_at(&mut c, HOUR);
+    assert_eq!(deleted.len(), 2);
+    assert!(deleted.iter().all(|d| *d <= now), "{deleted:?} after {now}");
+    assert!(now >= BOOT + HOUR, "{now}");
+    assert_eq!(trash_at(&mut c, HOUR + DAY).1, now + DAY);
+    assert_eq!(trash_at(&mut c, HOUR).1, now + DAY);
+}
+
+/// Across restarts, with the firmware's date behind the disk's or with none,
+/// a trash list's `now` never goes behind what `fs` last committed, and so
+/// never behind an item's `deleted`. A list commits nothing: time since the
+/// last commit is not on the disk, so without a later wall clock a restart
+/// goes on from the commit's.
+#[test]
+fn a_trash_lists_now_never_goes_back_across_a_restart() {
+    let mut disk = MemDisk::new(BLOCKS);
+    let committed = {
+        let mut c = started(&mut disk, Some(BOOT + 10 * DAY));
+        trashed(&mut c, &["a"]);
+        c.open("b", How::CreateFile).unwrap();
+        let trash = Request::Trash { name: "b".into() };
+        assert_eq!(at(&mut c, DAY, trash), Reply::Done);
+        let (deleted, now) = trash_at(&mut c, DAY);
+        assert_eq!(deleted.iter().max(), Some(&now));
+        now
+    };
+    for wall in [Some(BOOT), None] {
+        let mut c = started(&mut disk, wall);
+        let (deleted, now) = trash_at(&mut c, 1);
+        assert_eq!(deleted.len(), 2);
+        assert!(now >= committed, "{wall:?}: {now} before {committed}");
+        assert!(deleted.iter().all(|d| *d <= now), "{deleted:?} after {now}");
+    }
+}

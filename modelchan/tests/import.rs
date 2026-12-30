@@ -3,7 +3,7 @@
 
 use comp_models::{Refusal, Sha256, Signed};
 use kabi::model::Fnv1a;
-use modelchan::import::{Imported, start};
+use modelchan::import::{Imported, pass, start};
 use sha2::{Digest, Sha256 as Hasher};
 
 /// A GGUF file of `len` bytes: the magic, then filler.
@@ -148,4 +148,26 @@ fn the_sectors_past_the_file_must_be_zeros_and_are_never_hashed() {
     assert_eq!(importing.push(&longer).unwrap(), &model[..]);
     assert_eq!(importing.read(), 4608);
     assert_eq!(importing.finish(&role).unwrap().length, 4100);
+}
+
+/// An import reads step after step, and still looks for a request 20 times a
+/// second: 100 steps of 2 ms (a 128 KiB read each) take a few passes, not 100.
+#[test]
+fn an_import_reads_on_and_still_answers_soon() {
+    let clock = std::cell::Cell::new(0u64);
+    let (mut left, mut passes) = (100, 0);
+    while left > 0 {
+        let began = clock.get();
+        pass(
+            || clock.get(),
+            || {
+                clock.set(clock.get() + 2_000_000);
+                left -= 1;
+                left > 0
+            },
+        );
+        passes += 1;
+        assert!(clock.get() - began <= 52_000_000);
+    }
+    assert!(passes <= 5, "{passes} passes");
 }

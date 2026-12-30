@@ -311,6 +311,7 @@ pub fn run(loaded: &Loaded, seed: u64, target_dir: &Path) -> Result<(bool, Strin
                 request,
                 &History::new(),
                 Slots::ONE,
+                |engine, slot| engine.use_slot(slot),
                 |_| true,
                 |_: Step| Next::Continue,
             )

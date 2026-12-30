@@ -573,6 +573,11 @@ impl Ui {
                 Told::Theme(name) => self.set_theme(&name),
                 Told::Look(text) => self.set_look(host, &text),
                 Told::Scale => {}
+                Told::Resize {
+                    window,
+                    width,
+                    height,
+                } => self.resize(host, window, width, height),
                 // The person closed it: comphost hides it, and the app, not
                 // told, keeps its window and its state, as if minimized,
                 // until a show puts it back.
@@ -622,25 +627,6 @@ impl Ui {
         Ok(())
     }
 
-    /// Paints in the desktop's theme `name` from now on: every open window
-    /// again, whole, from its last frame. A theme `look` does not ship keeps
-    /// the one in use. Only the colours and the type it paints in: the layout's
-    /// type is the appearance's ([`Ui::set_look`], which `desktop` sends too).
-    fn set_theme(&mut self, name: &str) {
-        if name == self.theme {
-            return;
-        }
-        let Some(theme) = look::theme::shipped().into_iter().find(|t| t.name == name) else {
-            println!("comphost: the desktop's theme {name:?} is not one it knows");
-            return;
-        };
-        self.palette = theme.palette();
-        self.text.set_theme(&theme);
-        self.theme = String::from(name);
-        self.redraw_all();
-        println!("comphost: painting in the {name} theme");
-    }
-
     /// A new `desktop`: every window opens again from its last frame.
     /// Takes `window` off the desk and keeps its frame for a show.
     fn hide(&mut self, window: u32) {
@@ -679,14 +665,18 @@ impl Ui {
         shown
     }
 
+    /// A new `desktop` greeted this connection: what was open on the old one
+    /// is gone. This side starts again even with no frames to show, so a
+    /// greeting a poll took while every window was hidden still resets the
+    /// seat and the ids before the next open (H3-26).
     fn reopen(&mut self) {
-        if self.frames.is_empty() {
-            return;
-        }
         for pool in core::mem::take(&mut self.pools) {
             release(&pool);
         }
         self.desk.reset();
+        if self.frames.is_empty() {
+            return;
+        }
         for (app, frame) in core::mem::take(&mut self.frames) {
             self.show(app, frame);
         }
@@ -834,6 +824,12 @@ fn release(pool: &Pool) {
 /// and effects) is committed with its checkpoint, like an action call's. The
 /// effects it queued come back for whoever runs them; a version that faulted
 /// was reloaded, and gives nothing.
+///
+/// An [`Exit`] (four faults within a minute, a rollback or reload that could
+/// not be done, an event the kernel refused) ends comphost here, as one from
+/// [`Host::handle`] ends it in `main`: the host is left between modes and must
+/// not be called again, and the supervisor starts it over from the kernel's
+/// checkpoint.
 pub(crate) fn serve_shown<E: Env<Instance = LiveInstance>>(
     host: &mut Host<E>,
     f: impl FnOnce(&mut wasmhost::CoreInstance) -> Result<(), Fault>,
@@ -846,7 +842,7 @@ pub(crate) fn serve_shown<E: Env<Instance = LiveInstance>>(
         Ok(done) => done.map(|((), performed)| performed),
         Err(exit) => {
             println!("comphost: {}", exit.why);
-            None
+            sys::exit(exit.code)
         }
     }
 }

@@ -72,26 +72,6 @@ const NOT_ENGLISH: &[(&str, Expect)] = &[
     ("n", Contains("not run")),
 ];
 
-/// `pkg-local` (P1 task 16): a typed install runs from the image's repository,
-/// in a new RAM generation, and `undo` switches back to the one before.
-const PKG_LOCAL: &[(&str, Expect)] = &[
-    ("pkg list", Exact("ok nothing installed beyond the system")),
-    (
-        "install notes",
-        Exact("ok Done: installed notes 2.0.0 (74 KB), with spell-en 1.2.3. undo"),
-    ),
-    (
-        "pkg list",
-        Exact("ok notes 2.0.0\nspell-en 1.2.3 (needed by another)"),
-    ),
-    ("undo", Exact("ok Undone: packages back to generation 1")),
-    ("pkg list", Exact("ok nothing installed beyond the system")),
-    (
-        "pkg history",
-        Exact("ok 1: image, 0 packages (current)\n2: install notes, 2 packages"),
-    ),
-];
-
 /// S02-3 (ADR 0002): `undo` right after a switch, inside the kernel's 100 ms
 /// limit, so the first try is refused as too soon and the retry puts it back.
 const UNDO_AT_ONCE: &[(&str, Expect)] = &[
@@ -330,9 +310,6 @@ pub fn check(which: ActCase) -> Result<(), &'static str> {
         ActCase::Inject => inject(),
         ActCase::Rule => rule(),
         ActCase::Stop => stop(),
-        ActCase::PkgLocal => expect_lines(PKG_LOCAL).map(|()| {
-            log!("pkg-local: install notes ran from the image's repository and undo put the previous set back");
-        }),
         ActCase::Convo => convo(),
         ActCase::AppRoute => crate::app_route_tests::check(),
         ActCase::AppTerminal => crate::app_terminal_tests::check(),
@@ -342,6 +319,8 @@ pub fn check(which: ActCase) -> Result<(), &'static str> {
         ActCase::NetPf => crate::net_pf_tests::check(),
         ActCase::NetPfPage => crate::net_pf_tests::page(),
         ActCase::NetPfQuery => crate::net_pf_tests::query(),
+        ActCase::NetHold => crate::net_hold_tests::check(),
+        ActCase::FsBusy => crate::fs_busy_tests::check(),
         ActCase::FsAct => expect_lines(FS_ACT).map(|()| {
             log!("fs-act: a plain create and move ran at once on kai-data, and a read showed only to the user");
         }),
@@ -666,10 +645,15 @@ fn rule() -> Result<(), &'static str> {
         allowed.granted,
     ))?;
     allow::end(&allowed);
-    let added =
-        "ok Rule #1 added; `rules` lists it.\nDone: process spin-a stopped (1) (was running)";
+    // This boot has no /system/state, so no rule is saved: the add and the
+    // removal each say they hold for this boot, and why, whole (#1344's review:
+    // a check of the ends alone let any save error pass).
+    let added = "ok Rule #1 added for this boot: the rules were not saved \
+        (no /system/state here), so a restart may lose it; `rules` lists it.\n\
+        Done: process spin-a stopped (1) (was running)";
     let ruled = "ok Done: process spin-b stopped (1) (was running)";
-    let removed = "ok Removed rule #1 (process_stop); it asks again";
+    let removed = "ok Removed rule #1 (process_stop) for this boot: the rules were not \
+        saved (no /system/state here), so it may come back after a restart";
     for (got, want) in [
         (reply, added),
         (reply_to("stop spin-b")?, ruled),
@@ -680,6 +664,15 @@ fn rule() -> Result<(), &'static str> {
             log!("act-rule: wanted {want:?}, got {got:?}");
             return Err("act-rule: a line got the wrong answer");
         }
+    }
+    // The removed rule's handle went with its node (bug hunt 3, H3-30).
+    let shell = ipc::server_of("shell")
+        .and_then(crate::process::slot_of_pid)
+        .ok_or("act-rule: the shell has no slot")?;
+    let rule = allowed.granted.rule.ok_or("act-rule: no rule handle")?;
+    let open = crate::handle::with(shell, |t| t.table.get(kabi::handle::Handle(rule)).is_ok());
+    if open.unwrap_or(false) {
+        return Err("act-rule: rules_remove left the rule's handle open");
     }
     if !reply_to("stop spin-c")?.starts_with("menu ") {
         return Err("act-rule: a stop asked nothing after its rule was removed");

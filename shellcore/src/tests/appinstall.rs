@@ -89,7 +89,7 @@ fn install_timer_asks_on_the_card_and_an_allow_installs_it_with_its_undo() {
     assert_eq!(locals(&host), 0, "nothing installs before the Allow");
     host.pkg_answers
         .borrow_mut()
-        .push_back(Ok(String::from("timer 0.0.1 generation 5 from 4")));
+        .push_back(Ok(String::from("timer 0.0.1 generation 5 from 4 started")));
     let once = host.mint(2, &call);
     let done = shell.eval(&format!("answer 2 allow once={once}"));
     assert_eq!(
@@ -125,6 +125,24 @@ fn install_timer_asks_on_the_card_and_an_allow_installs_it_with_its_undo() {
     // Undone, the same build may be asked about again.
     let after = shell.eval("install it");
     assert!(after.to_wire().starts_with("menu "), "{after:?}");
+}
+
+/// "It opens now" is pkg's word that it started, never a guess.
+#[test]
+fn an_app_pkg_did_not_start_is_not_said_to_open() {
+    let (host, mut shell) = built();
+    shell.eval("install timer");
+    host.pkg_answers
+        .borrow_mut()
+        .push_back(Ok(String::from("timer 0.0.1 generation 5 from 4")));
+    let once = host.mint(2, &call_for(&host));
+    let done = shell.eval(&format!("answer 2 allow once={once}"));
+    assert_eq!(
+        done,
+        ok(
+            "Installed Kai's app timer 0.0.1 as generation 5, but it did not start. undo removes it, and its source stays in /home/user/apps/timer/."
+        )
+    );
 }
 
 fn answers_switch_back(host: &FakeHost) {

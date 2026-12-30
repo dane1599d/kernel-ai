@@ -28,7 +28,10 @@ pub enum Kind {
     Wheel = 5,
     /// Ours, not ADR 0007's: the screen changed hands. `value` 0 when
     /// Ctrl+Alt+F12 gave it to the console (the claim is revoked), 1 when a
-    /// second press gives it back (claim it again).
+    /// second press gives it back (claim it again). Added 2026-11-25, with
+    /// no ABI bump: [`INPUT_LOST`] (2), events were dropped before this one.
+    /// A reader acts only on the values it knows and passes over any other,
+    /// as every reader in the tree does.
     Screen = 6,
 }
 
@@ -150,6 +153,16 @@ pub struct Set1 {
     super_alone: bool,
     /// The last key decoded was a Super tap's release.
     super_tap: bool,
+    /// Every key held, by make code: bits 0-127 plain, 128-255 after `E0`.
+    /// Unlike the console's decoder, it is never started afresh when the
+    /// keys change hands.
+    down: [u64; 4],
+    /// Ctrl+Alt+F12 went down and nothing was decoded since but its repeats
+    /// (typematic repeats only the last key pressed): [`Set1::switch_press`].
+    /// A lost F12 break followed only by releases (Ctrl and Alt still held)
+    /// cannot be told from a held F12 and a key let go, so the next F12 press
+    /// is taken for a repeat: one press is lost, and its break clears the flag.
+    switch_down: bool,
 }
 
 impl Set1 {
@@ -162,7 +175,17 @@ impl Set1 {
             gui: 0,
             super_alone: false,
             super_tap: false,
+            down: [0; 4],
+            switch_down: false,
         }
+    }
+
+    /// The keys held now, as the scancode bytes that pressed them: a make code,
+    /// and whether `E0` came first.
+    pub fn held_makes(&self) -> impl Iterator<Item = (bool, u8)> + '_ {
+        (0..256usize)
+            .filter(|&n| self.down[n / 64] >> (n % 64) & 1 != 0)
+            .map(|n| (n >= 128, (n % 128) as u8))
     }
 
     pub fn feed(&mut self, byte: u8) -> Option<(u16, bool)> {
@@ -179,12 +202,18 @@ impl Set1 {
                 // Pause: a key pressed, though it decodes to none.
                 self.skip = 5;
                 self.super_alone = false;
+                self.switch_down = false;
                 return None;
             }
             _ => {}
         }
         let extended = core::mem::take(&mut self.extended);
         let (make, down) = (byte & 0x7F, byte & 0x80 == 0);
+        let slot = usize::from(extended) * 128 + usize::from(make);
+        match down {
+            true => self.down[slot / 64] |= 1 << (slot % 64),
+            false => self.down[slot / 64] &= !(1 << (slot % 64)),
+        }
         let usage = match extended {
             false => SET1.get(usize::from(make)).map(|u| u16::from(*u)),
             true => SET1_E0
@@ -193,6 +222,14 @@ impl Set1 {
                 .map(|(_, u)| u16::from(*u)),
         }
         .unwrap_or(0);
+        // F12's own release ends a press of it, and so does another key's
+        // make (typematic repeats only the last key pressed, so after one the
+        // F12 make is a new press): a lost break is forgiven once the user
+        // presses another key, Ctrl or Alt again, say. Another key's release
+        // does not: Shift let go while F12 is held leaves its repeats repeats.
+        if usage == usage::F12 && !down || usage != usage::F12 && down {
+            self.switch_down = false;
+        }
         if usage == 0 {
             // A key with no usage here (PrintScreen, media keys, a fake
             // shift, `UNMAPPED`): pressed with Super, Super was not tapped.
@@ -244,6 +281,15 @@ impl Set1 {
     /// (the USB poll injects a report's earlier keys before a pointer report).
     pub fn break_tap(&mut self) {
         self.super_alone = false;
+    }
+
+    /// Whether the Ctrl+Alt+F12 make just routed ([`KeyRoute::Screen`]) is a
+    /// new press, not a typematic repeat of one: true once per press. A held
+    /// key repeats its make, and a repeat must not switch the screen again.
+    pub fn switch_press(&mut self, down: bool) -> bool {
+        let first = down && !self.switch_down;
+        self.switch_down |= down;
+        first
     }
 
     /// Whether a Ctrl and an Alt key are both held.
@@ -307,10 +353,57 @@ impl Set1 {
 /// event that opens Start.
 pub const TAP: i32 = 3;
 
+/// [`Kind::Screen`]'s value when the kernel's queue was full and dropped
+/// its oldest events since the last INPUT_READ: the read starts with it,
+/// once. A button's or a key's release may be among those dropped, so
+/// `desktop` ends what one held (a press in a window, a move).
+pub const INPUT_LOST: i32 = 2;
+
 /// The set 1 make code a USB keyboard's key with no set 1 code is sent as
 /// (its break with bit 7): it decodes to no usage, so it reaches no one, but
 /// it is a key pressed, so Super held with it is not a tap.
 pub const UNMAPPED: u8 = 0x54;
+
+/// Who gets the keys: the console (the screen is its, or a lease lends them)
+/// or `desktop`. Changed only at a sequence boundary ([`Set1::at_boundary`]).
+/// Whenever it changes, either way, the side that loses the keys never sees
+/// the releases of keys it saw go down, and the side that gets them never saw
+/// those go down: so the console's ring is emptied and its key decoder starts
+/// afresh (`kernel/src/input`), or a Ctrl held across Ctrl+Alt+F12 stays held
+/// in the console for good (bug hunt 2, H2-13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hands {
+    console: bool,
+}
+
+impl Hands {
+    /// The console holds the screen at boot, and its keys.
+    pub const fn new() -> Self {
+        Self { console: true }
+    }
+
+    /// At a sequence boundary: `desktop` holds the screen (`taking`), and a
+    /// lease lends the keys to the console (`leased`, which counts only while
+    /// `desktop` holds the screen). True if the keys changed hands.
+    pub fn settle(&mut self, taking: bool, leased: bool) -> bool {
+        let console = !taking || leased;
+        let changed = console != self.console;
+        self.console = console;
+        changed
+    }
+
+    /// Whether keys go to the console now.
+    pub fn console(&self) -> bool {
+        self.console
+    }
+}
+
+impl Default for Hands {
+    /// As [`Hands::new`]: the console holds the keys at boot, not neither.
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Where a key goes ([`Set1::route`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -332,277 +425,4 @@ pub enum KeyRoute {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn feed(bytes: &[u8]) -> alloc::vec::Vec<(u16, bool)> {
-        let mut set1 = Set1::new();
-        bytes.iter().filter_map(|&b| set1.feed(b)).collect()
-    }
-
-    #[test]
-    fn set1_makes_and_breaks_turn_into_hid_usages() {
-        // a, Enter, Esc, F12 down and up; keypad Enter and Up behind E0.
-        assert_eq!(feed(&[0x1E, 0x9E]), [(0x04, true), (0x04, false)]);
-        assert_eq!(
-            feed(&[0x1C, 0x01, 0x58, 0xD8]),
-            [(0x28, true), (0x29, true), (0x45, true), (0x45, false)]
-        );
-        assert_eq!(
-            feed(&[0xE0, 0x1C, 0xE0, 0x48, 0xE0, 0xC8]),
-            [(0x58, true), (0x52, true), (0x52, false)]
-        );
-        assert_eq!(feed(&[0xE0, 0x5B]), [(usage::LEFT_GUI, true)]);
-        // Pause's E1 sequence and unknown codes give nothing.
-        assert_eq!(feed(&[0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5, 0x54, 0x7F]), []);
-    }
-
-    #[test]
-    fn every_set1_usage_is_one_key() {
-        let mut seen = alloc::vec::Vec::new();
-        for usage in SET1.iter().chain(SET1_E0.iter().map(|(_, u)| u)) {
-            if *usage != 0 {
-                assert!(!seen.contains(usage), "{usage:#x} twice");
-                seen.push(*usage);
-            }
-        }
-        assert_eq!(seen.len(), 86 + 17);
-    }
-
-    /// Where each key of `bytes` goes, under a lease (`leased`) or not.
-    fn routes(bytes: &[u8], leased: bool) -> alloc::vec::Vec<(u16, bool, KeyRoute)> {
-        let mut set1 = Set1::new();
-        bytes
-            .iter()
-            .filter_map(|&b| set1.feed(b).map(|(u, d)| (u, d, set1.route(u, d, leased))))
-            .collect()
-    }
-
-    /// A table row: what was typed, its set 1 bytes, and each key's route.
-    type Case<'a> = (&'a str, &'a [u8], &'a [(u16, bool, KeyRoute)]);
-
-    /// The route, key by key, for each sequence a person types under a
-    /// terminal's lease, and that nothing is held back without one.
-    #[test]
-    fn keys_under_a_lease_reach_desktop_only_to_switch_away() {
-        use KeyRoute::*;
-        let (gui, esc, ctrl, alt, tab, a) = (
-            usage::LEFT_GUI,
-            usage::ESCAPE,
-            usage::LEFT_CTRL,
-            usage::LEFT_ALT,
-            usage::TAB,
-            0x04,
-        );
-        let table: &[Case<'_>] = &[
-            (
-                "Super tap",
-                &[0xE0, 0x5B, 0xE0, 0xDB],
-                &[(gui, true, Console), (gui, false, Tap)],
-            ),
-            // Super+A, say Super+L: all the terminal's; desktop sees none.
-            (
-                "Super+letter",
-                &[0xE0, 0x5B, 0x1E, 0x9E, 0xE0, 0xDB],
-                &[
-                    (gui, true, Console),
-                    (a, true, Console),
-                    (a, false, Console),
-                    (gui, false, Console),
-                ],
-            ),
-            (
-                "Ctrl+Esc",
-                &[0x1D, 0x01, 0x81, 0x9D],
-                &[
-                    (ctrl, true, Both),
-                    (esc, true, Chord),
-                    (esc, false, Console),
-                    (ctrl, false, Both),
-                ],
-            ),
-            // Esc down, then Ctrl, then Esc up: no chord on a release.
-            (
-                "Esc, Ctrl rollover",
-                &[0x01, 0x1D, 0x81, 0x9D],
-                &[
-                    (esc, true, Console),
-                    (ctrl, true, Both),
-                    (esc, false, Console),
-                    (ctrl, false, Both),
-                ],
-            ),
-            (
-                "Esc alone",
-                &[0x01, 0x81],
-                &[(esc, true, Console), (esc, false, Console)],
-            ),
-            (
-                "a letter",
-                &[0x1E, 0x9E],
-                &[(a, true, Console), (a, false, Console)],
-            ),
-            (
-                "Alt+Tab",
-                &[0x38, 0x0F, 0x8F, 0xB8],
-                &[
-                    (alt, true, Both),
-                    (tab, true, Chord),
-                    (tab, false, Console),
-                    (alt, false, Both),
-                ],
-            ),
-            // Tab down, then Alt, then Tab up: no chord on a release.
-            (
-                "Tab, Alt rollover",
-                &[0x0F, 0x38, 0x8F, 0xB8],
-                &[
-                    (tab, true, Console),
-                    (alt, true, Both),
-                    (tab, false, Console),
-                    (alt, false, Both),
-                ],
-            ),
-            // Super with a key that decodes to none (PrintScreen's E0 37,
-            // Pause, a USB key mapped to `UNMAPPED`): no tap.
-            (
-                "Super+PrintScreen",
-                &[0xE0, 0x5B, 0xE0, 0x37, 0xE0, 0xB7, 0xE0, 0xDB],
-                &[(gui, true, Console), (gui, false, Console)],
-            ),
-            (
-                "Super+Pause",
-                &[0xE0, 0x5B, 0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5, 0xE0, 0xDB],
-                &[(gui, true, Console), (gui, false, Console)],
-            ),
-            (
-                "Super+unmapped USB key",
-                &[0xE0, 0x5B, UNMAPPED, UNMAPPED | 0x80, 0xE0, 0xDB],
-                &[(gui, true, Console), (gui, false, Console)],
-            ),
-            (
-                "Ctrl+Alt+F12",
-                &[0x1D, 0x38, 0x58, 0xD8, 0xB8, 0x9D],
-                &[
-                    (ctrl, true, Both),
-                    (alt, true, Both),
-                    (usage::F12, true, Screen),
-                    (usage::F12, false, Screen),
-                    (alt, false, Both),
-                    (ctrl, false, Both),
-                ],
-            ),
-        ];
-        for (what, bytes, want) in table {
-            assert_eq!(&routes(bytes, true), want, "{what}");
-            // Without a lease every key is desktop's, F12's chord aside, and
-            // a Super tap is still the kernel's call.
-            let free = routes(bytes, false);
-            let tapped = want.iter().any(|r| r.2 == Tap);
-            assert!(
-                free.iter()
-                    .all(|r| r.2 == Desk || r.2 == Screen || (tapped && r.2 == Tap)),
-                "{what}: {free:?}"
-            );
-        }
-    }
-
-    /// A pointer press between Super's press and release breaks the tap,
-    /// with a lease or without one.
-    #[test]
-    fn a_click_with_super_held_is_no_tap() {
-        for leased in [false, true] {
-            let mut set1 = Set1::new();
-            assert_eq!(set1.feed(0xE0), None);
-            let down = set1.feed(0x5B).unwrap();
-            set1.route(down.0, down.1, leased);
-            set1.break_tap();
-            assert_eq!(set1.feed(0xE0), None);
-            let up = set1.feed(0xDB).unwrap();
-            let want = match leased {
-                true => KeyRoute::Console,
-                false => KeyRoute::Desk,
-            };
-            assert_eq!(set1.route(up.0, up.1, leased), want, "leased {leased}");
-        }
-    }
-
-    /// Super's typematic repeat after a click is no new tap: E0 5B,
-    /// `break_tap`, E0 5B again, E0 DB.
-    #[test]
-    fn a_repeat_after_a_click_does_not_restart_the_tap() {
-        let mut set1 = Set1::new();
-        for b in [0xE0, 0x5B] {
-            set1.feed(b);
-        }
-        set1.break_tap();
-        assert_eq!(set1.feed(0xE0), None);
-        let repeat = set1.feed(0x5B).unwrap();
-        assert_eq!(repeat, (usage::LEFT_GUI, true));
-        assert_eq!(set1.route(repeat.0, repeat.1, false), KeyRoute::Desk);
-        assert_eq!(set1.feed(0xE0), None);
-        let up = set1.feed(0xDB).unwrap();
-        assert_eq!(set1.route(up.0, up.1, false), KeyRoute::Desk);
-        // Released, the next press is a first make again: a tap.
-        let taps = routes(&[0xE0, 0x5B, 0xE0, 0x5B, 0xE0, 0xDB], false);
-        assert_eq!(taps.last().unwrap().2, KeyRoute::Tap, "repeats alone");
-    }
-
-    /// A Super whose break was lost (a USB unplug, a full ring) does not
-    /// stop the other Super's taps: Right Super and a letter with no break
-    /// for Right Super, then Left Super tapped.
-    #[test]
-    fn a_lost_break_of_one_super_leaves_the_others_taps() {
-        let routes = routes(&[0xE0, 0x5C, 0x1E, 0x9E, 0xE0, 0x5B, 0xE0, 0xDB], false);
-        assert_eq!(
-            routes.last(),
-            Some(&(usage::LEFT_GUI, false, KeyRoute::Tap)),
-            "{routes:?}"
-        );
-    }
-
-    /// Without a lease a lone Super tap is still [`KeyRoute::Tap`], and
-    /// Super with PrintScreen, Pause or an unmapped USB key is no tap:
-    /// `desktop` never sees those keys, so only this side can tell.
-    #[test]
-    fn without_a_lease_only_a_lone_super_is_a_tap() {
-        use KeyRoute::*;
-        let gui = usage::LEFT_GUI;
-        assert_eq!(
-            routes(&[0xE0, 0x5B, 0xE0, 0xDB], false),
-            [(gui, true, Desk), (gui, false, Tap)]
-        );
-        for (what, bytes) in [
-            (
-                "PrintScreen",
-                &[0xE0, 0x5B, 0xE0, 0x37, 0xE0, 0xB7, 0xE0, 0xDB][..],
-            ),
-            (
-                "Pause",
-                &[0xE0, 0x5B, 0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5, 0xE0, 0xDB],
-            ),
-            (
-                "unmapped",
-                &[0xE0, 0x5B, UNMAPPED, UNMAPPED | 0x80, 0xE0, 0xDB],
-            ),
-            ("letter", &[0xE0, 0x5B, 0x1E, 0x9E, 0xE0, 0xDB]),
-        ] {
-            let free = routes(bytes, false);
-            assert!(free.iter().all(|r| r.2 == Desk), "Super+{what}: {free:?}");
-        }
-    }
-
-    #[test]
-    fn ctrl_alt_is_tracked_across_left_and_right() {
-        let mut set1 = Set1::new();
-        for b in [0x1D, 0xE0, 0x38] {
-            set1.feed(b);
-        }
-        assert!(set1.ctrl_alt());
-        set1.feed(0x9D);
-        assert!(!set1.ctrl_alt());
-        set1.feed(0xE0);
-        set1.feed(0x1D);
-        assert!(set1.ctrl_alt());
-    }
-}
+mod tests;

@@ -429,3 +429,34 @@ fn desk_layout(w: i32, h: i32) -> deskgeom::Layout {
 
 #[path = "pane_input_tests.rs"]
 mod input;
+
+/// The header names each agent and how it stands, and only there: a change to
+/// the agents repaints the header and nothing else of the pane.
+#[test]
+fn the_header_names_the_agents_and_how_each_stands() {
+    use crate::panel_agents::AgentState;
+    use alloc::vec;
+    let desk = open(1280, 800);
+    let chat = Chat::default();
+    let mut panel = Panel::new();
+    let none = paint(&desk, &panel, &chat, None);
+    let working = vec![(String::from("goals"), AgentState::Working)];
+    assert!(panel.set_agents(working.clone()));
+    assert!(!panel.set_agents(working), "no change, no repaint");
+    let shown = paint(&desk, &panel, &chat, None);
+    assert_ne!(none.px, shown.px);
+    // Waiting is another word, in another ink.
+    assert!(panel.set_agents(vec![(String::from("goals"), AgentState::Waiting)]));
+    let waiting = paint(&desk, &panel, &chat, None);
+    assert_ne!(shown.px, waiting.px);
+    // Only the header differs.
+    let header = crate::paint_pane::header_area(&desk);
+    let outside = |image: &Image| {
+        let (w, h) = desk_size(&desk);
+        let below = Rect::new(0, header.bottom() + 2, w, h - header.bottom() - 2);
+        pixels(image, below)
+    };
+    assert_eq!(outside(&none), outside(&waiting));
+    panel.set_agents(Vec::new());
+    assert_eq!(paint(&desk, &panel, &chat, None).px, none.px);
+}

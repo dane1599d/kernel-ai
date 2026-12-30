@@ -7,11 +7,17 @@ use comp_settings::files::Apps;
 use comp_settings::{About, Intent, NetLine, Page, RuleLine, RuleRef, Settings};
 use comp_settings_ui::{
     APP_LIST, Change, END, Entry, KEEP, LEGIBLE, NET_REVOKE, PROFILES, REMOVE, RESTORE, REVOKE,
-    SIZE, START, TABS, THEME, View, WINDOW_ON, ZONE, build, clock, diff, on_ui, redraw, zone_label,
+    SIZE, START, TABS, THEME, View, WINDOW_ON, ZONE, build, clock, diff, on_ui, zone_label,
 };
+use comp_ui_bind::Shown;
+use uihost::Host;
+use uikit::a11y::Action;
 use uikit::layout::FixedAdvance;
 use uikit::widget::{UiEvent, Value, Widget};
 use uikit::window::Window;
+
+#[path = "../../../testkit/uihost.rs"]
+mod uihost;
 
 const GRANTS: &str = "notes\tnotes_add\tallowed\nbrowser\tnet_fetch\tallowed\n";
 
@@ -41,6 +47,16 @@ fn settings() -> Settings {
             source: "https://github.com/dane1599d/kernel-ai".into(),
             notices: "54 crates; see NOTICES.txt".into(),
         },
+        memories: vec![
+            comp_settings::MemoryLine {
+                id: 2,
+                text: "My sister is Ana".into(),
+            },
+            comp_settings::MemoryLine {
+                id: 1,
+                text: "I use metric units".into(),
+            },
+        ],
         ..Settings::default()
     }
 }
@@ -362,25 +378,32 @@ fn a_second_press_after_a_rule_is_removed_never_names_another_rule() {
 }
 
 /// `uikit` moves a slider or a toggle itself; when the model does not follow,
-/// the next draw puts the control back to what the model holds.
+/// the next draw puts the control back to what the model holds, once.
 #[test]
 fn a_refused_change_puts_the_control_back() {
     let mut s = settings();
     s.updates.restart_window = Some((120, 300));
     let mut view = View::page(4);
-    let old = build(&s, &mut view);
-    let (draw, intent) = on_ui(&s, &mut view, &UiEvent::Changed(START, Value::Number(300)));
-    assert!(draw && intent.is_none());
-    let new = build(&s, &mut view);
-    let changes = redraw(&old, &new, &mut view);
-    assert!(
-        changes
-            .iter()
-            .any(|c| matches!(c, Change::Put(e) if e.id == START && e.widget == old.iter().find(|o| o.id == START).unwrap().widget)),
-        "{changes:?}"
-    );
-    // Only once: the draw after that sends nothing.
-    assert!(redraw(&new, &build(&s, &mut view), &mut view).is_empty());
+    let (mut window, mut shown) = (Window::new("Settings", SIZE.0, SIZE.1), Shown::new());
+    let draw = |shown: &mut Shown, window: &mut Window, view: &mut View| {
+        let mut host = Host::of(window);
+        shown
+            .present(&mut host, "Settings", SIZE, build(&s, view))
+            .unwrap();
+        host.sent
+    };
+    let first = draw(&mut shown, &mut window, &mut view);
+    // The end of the window: a start there would leave it empty.
+    let moved = Some(Value::Number(300));
+    let events = window.act(START, Action::SetValue, moved, &FixedAdvance);
+    for event in events.unwrap() {
+        shown.heard(&event);
+        assert_eq!(on_ui(&s, &mut view, &event), (true, None));
+    }
+    let put = draw(&mut shown, &mut window, &mut view);
+    assert_eq!(put.len(), 1, "{put:?}");
+    assert!(first.contains(&put[0]) && matches!(&put[0], Change::Put(e) if e.id == START));
+    assert!(draw(&mut shown, &mut window, &mut view).is_empty());
 }
 
 #[test]
@@ -561,5 +584,140 @@ fn the_agents_view_of_every_settings_page_is_whole_and_fits_300_tokens() {
         if n == 0 {
             appview::paints("settings", &f);
         }
+    }
+}
+
+/// With more memories than the window holds, each page's rows are inside
+/// the window, the paging line says which they are, and nothing off the
+/// window is built to take focus.
+#[test]
+fn twenty_memories_show_seven_a_page_every_page_inside_the_window() {
+    use comp_settings_ui::{
+        MEMORY_FORGET, MEMORY_NEXT, MEMORY_PREVIOUS, MEMORY_ROWS_SHOWN, MORE_MEMORIES,
+    };
+    let s = Settings {
+        memories: (1..=20)
+            .map(|id| comp_settings::MemoryLine {
+                id,
+                text: format!("memory number {id}"),
+            })
+            .collect(),
+        ..settings()
+    };
+    let at = Page::ALL.iter().position(|p| *p == Page::Memories).unwrap();
+    for (page, shown, rows) in [
+        (0, "1-7 of 20", 7),
+        (1, "8-14 of 20", 7),
+        (2, "15-20 of 20", 6),
+    ] {
+        let mut view = View::page(at);
+        view.memory_page = page;
+        let tree = build(&s, &mut view);
+        let mut w = Window::new("Settings", SIZE.0, SIZE.1);
+        for e in &tree {
+            w.put(e.id, e.parent, e.layout, e.widget.clone()).unwrap();
+        }
+        let f = w.commit(&FixedAdvance);
+        for n in &f.a11y {
+            let b = n.bounds;
+            assert!(
+                b.x + b.w <= i32::from(SIZE.0) && b.y + b.h <= i32::from(SIZE.1),
+                "page {page}: {} {:?} is off the window",
+                n.id,
+                n.name
+            );
+        }
+        let has = |id| tree.iter().any(|e| e.id == id);
+        let forgets = tree
+            .iter()
+            .filter(|e| (MEMORY_FORGET..MEMORY_FORGET + 1000).contains(&e.id))
+            .count();
+        assert!(forgets == rows && rows <= MEMORY_ROWS_SHOWN, "page {page}");
+        let line = f.a11y.iter().find(|n| n.id == MORE_MEMORIES).unwrap();
+        assert_eq!(line.name, shown);
+        assert_eq!(has(MEMORY_PREVIOUS), page > 0, "page {page}");
+        assert_eq!(has(MEMORY_NEXT), page < 2, "page {page}");
+    }
+    // A page past the last, after memories went, shows the last.
+    let mut view = View::page(at);
+    view.memory_page = 9;
+    build(&s, &mut view);
+    assert_eq!(view.memory_page, 2);
+}
+
+/// Past the 64 a list once kept: with 300 memories the last page is reached,
+/// and it too is inside the window.
+#[test]
+fn the_last_of_three_hundred_memories_is_on_a_page_inside_the_window() {
+    use comp_settings_ui::{MEMORY_NEXT, MORE_MEMORIES};
+    let s = Settings {
+        memories: (1..=300)
+            .map(|id| comp_settings::MemoryLine {
+                id,
+                text: format!("memory number {id}"),
+            })
+            .collect(),
+        ..settings()
+    };
+    let at = Page::ALL.iter().position(|p| *p == Page::Memories).unwrap();
+    let mut view = View::page(at);
+    view.memory_page = usize::MAX;
+    let tree = build(&s, &mut view);
+    assert_eq!(view.memory_page, 42);
+    let mut w = Window::new("Settings", SIZE.0, SIZE.1);
+    for e in &tree {
+        w.put(e.id, e.parent, e.layout, e.widget.clone()).unwrap();
+    }
+    let f = w.commit(&FixedAdvance);
+    for n in &f.a11y {
+        let b = n.bounds;
+        assert!(b.y + b.h <= i32::from(SIZE.1), "{} {:?}", n.id, n.name);
+    }
+    let line = f.a11y.iter().find(|n| n.id == MORE_MEMORIES).unwrap();
+    assert_eq!(line.name, "295-300 of 300");
+    assert!(f.a11y.iter().any(|n| n.name == "300: memory number 300"));
+    assert!(!tree.iter().any(|e| e.id == MEMORY_NEXT));
+}
+
+/// The memories page's last control is the switch for Kai's memory
+/// proposals: it shows the saved state, and turning it asks the system for
+/// the change only when it is one.
+#[test]
+fn the_memory_proposals_switch_shows_and_turns_the_setting() {
+    use comp_settings::files::Memory;
+    use comp_settings_ui::MEMORY_PROPOSALS;
+    let at = Page::ALL.iter().position(|p| *p == Page::Memories).unwrap();
+    for on in [true, false] {
+        let s = Settings {
+            memory: Memory { proposals: on },
+            ..settings()
+        };
+        let mut view = View::page(at);
+        let tree = build(&s, &mut view);
+        let last = tree.last().unwrap();
+        assert_eq!(last.id, MEMORY_PROPOSALS);
+        assert!(
+            matches!(&last.widget, Widget::Toggle { on: shown, .. } if *shown == on),
+            "{:?}",
+            last.widget
+        );
+        assert_eq!(
+            on_ui(
+                &s,
+                &mut view,
+                &UiEvent::Changed(MEMORY_PROPOSALS, Value::On(!on))
+            )
+            .1,
+            Some(Intent::MemoryProposals(!on))
+        );
+        assert_eq!(
+            on_ui(
+                &s,
+                &mut view,
+                &UiEvent::Changed(MEMORY_PROPOSALS, Value::On(on))
+            )
+            .1,
+            None
+        );
     }
 }

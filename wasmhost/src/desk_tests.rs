@@ -162,25 +162,85 @@ fn a_late_modifiers_message_never_changes_the_keys_already_in_the_ring() {
 }
 
 #[test]
-fn a_new_size_is_a_new_window_and_a_restart_forgets_them() {
+fn a_new_size_keeps_the_window_and_a_restart_forgets_them() {
     let mut d = Desk::new();
     assert!(d.frame(1, &frame("a", 100, 100, "x")).is_err());
     assert!(d.frame(1, &frame("a", 100, 100, "y")).is_ok());
+    // Another size is the same window on a pool of the new size: nothing ends
+    // its toplevel.
     let Err(bigger) = d.frame(1, &frame("a", 200, 100, "y")) else {
-        panic!("a new size reopens");
+        panic!("a new size needs a new pool");
     };
-    let mut client = Client::new(7, "notes-window");
-    client.take_events(8192);
-    // The reopen first ends the old window, then makes the new one.
-    assert!(
-        client
-            .handle(&mut Screen::new(1280, 800), &bigger.calls[0], true)
-            .is_err(),
-        "the old objects are not this client's"
-    );
+    assert_eq!(bigger.pool_bytes, 4096 + 2 * 200 * 100 * 4);
+    let is_end = |r: &Request<'_>| matches!(r, Request::ToplevelDestroy);
+    assert_eq!(position(&bigger.calls.concat(), is_end), None);
+    assert_eq!(d.windows(), [1]);
     d.reset();
     assert!(d.windows().is_empty());
     assert!(d.frame(1, &frame("a", 100, 100, "x")).is_err());
+}
+
+/// The desk maximizes the window: it is configured, comphost hears the size,
+/// and the same window shows at it, acknowledged, still maximized.
+#[test]
+fn a_configure_resizes_the_open_window_in_place() {
+    let mut screen = Screen::new(1280, 800);
+    let mut client = Client::new(7, "notes-window");
+    let mut d = Desk::new();
+    assert_eq!(d.told(&client.take_events(8192)), []);
+    let Err(open) = d.frame(1, &frame("Notes", 320, 200, "Go")) else {
+        panic!("a first frame opens a window");
+    };
+    let needs = serve(&mut client, &mut screen, &open.calls, true);
+    let [Need::MapPool { pool, .. }, Need::Show { window, .. }] = needs[..] else {
+        panic!("{needs:?}");
+    };
+    client.pool_mapped(pool);
+    client.take_events(8192);
+    // As `Desk::toggle_maximize` tells it.
+    client.apply(&[Effect::Configure {
+        window,
+        size: deskcore::geom::Size { w: 896, h: 700 },
+        maximized: true,
+        activated: true,
+    }]);
+    assert_eq!(
+        d.told(&client.take_events(8192)),
+        [Told::Resize {
+            window: 1,
+            width: 896,
+            height: 700
+        }]
+    );
+    let Err(grown) = d.frame(1, &frame("Notes", 896, 700, "Go")) else {
+        panic!("a new size needs a new pool");
+    };
+    let all = grown.calls.concat();
+    let acked = |r: &Request<'_>| matches!(r, Request::AckConfigure { .. });
+    let committed = |r: &Request<'_>| matches!(r, Request::Commit);
+    assert!(position(&all, acked).unwrap() < position(&all, committed).unwrap());
+    let needs = serve(&mut client, &mut screen, &grown.calls, true);
+    let [
+        Need::MapPool { pool, .. },
+        Need::Show {
+            window: same,
+            buffer,
+            ..
+        },
+    ] = needs[..]
+    else {
+        panic!("{needs:?}");
+    };
+    client.pool_mapped(pool);
+    assert_eq!((same, buffer.width, buffer.height), (window, 896, 700));
+    assert_eq!(screen.windows().len(), 1);
+    let content = screen.window(window).unwrap().content();
+    assert_eq!((content.w, content.h), (896, 700));
+    // The next picture goes to the other buffer, and is not acknowledged twice.
+    let Ok(show) = d.frame(1, &frame("Notes", 896, 700, "Go on")) else {
+        panic!("an open window takes new pictures");
+    };
+    assert_eq!(position(&show.calls.concat(), acked), None);
 }
 
 #[test]
@@ -308,7 +368,7 @@ fn position(calls: &[u8], is: impl Fn(&Request<'_>) -> bool) -> Option<usize> {
     None
 }
 
-const INTERFACES: [Interface; 2] = [Interface::Toplevel, Interface::A11y];
+const INTERFACES: [Interface; 3] = [Interface::Toplevel, Interface::A11y, Interface::Surface];
 
 /// A client told 1.25x opens its window with buffers 1.25 times as big,
 /// declares the scale before the first buffer, and `desktop` lays out the
@@ -371,4 +431,143 @@ fn a_client_told_the_scale_draws_at_it_and_the_desk_sizes_the_window_in_logical_
     client.scale(9_999);
     assert!(d.told(&client.take_events(8192)).is_empty());
     assert_eq!(d.scale(), 120);
+}
+
+/// H3-26: `desktop` forgot the connection while nothing of the app's was on
+/// the desk, and comphost, which polls only while a window is open, never
+/// heard. It asks before it opens: the greeting comes then, this side starts
+/// again, and the window opens once.
+#[test]
+fn a_show_after_desktop_forgot_the_connection_opens_one_window() {
+    let mut screen = Screen::new(1280, 800);
+    let mut client = Client::new(7, "notes-window");
+    let mut d = Desk::new();
+    assert!(d.ask_before_open(), "no greeting yet");
+    assert_eq!(
+        d.told_before_open(&client.take_events(8192)),
+        (Vec::new(), false)
+    );
+    let Err(open) = d.frame(1, &frame("Notes", 320, 200, "Go")) else {
+        panic!("a first frame opens a window");
+    };
+    let needs = serve(&mut client, &mut screen, &open.calls, true);
+    let Some(Need::MapPool { pool, .. }) = needs.first().copied() else {
+        panic!("{needs:?}");
+    };
+    client.pool_mapped(pool);
+    assert!(!d.ask_before_open(), "a window is open, so comphost polls");
+    // The person closes it: comphost hides it and stops polling.
+    serve(&mut client, &mut screen, &[d.closed(1)], false);
+    assert!(d.ask_before_open());
+    // `desktop` forgets the connection: a new desk, a new client for the pid.
+    let mut screen = Screen::new(1280, 800);
+    let mut client = Client::new(7, "notes-window");
+    // The show's empty call first: its reply is the new greeting.
+    serve(&mut client, &mut screen, &[Vec::new()], false);
+    let (told, anew) = d.told_before_open(&client.take_events(8192));
+    assert!(anew && !told.contains(&Told::Restarted), "{told:?}");
+    let Err(open) = d.frame(1, &frame("Notes", 320, 200, "Go")) else {
+        panic!("the show opens the window again");
+    };
+    let needs = serve(&mut client, &mut screen, &open.calls, true);
+    let Some(Need::MapPool { pool, .. }) = needs.first().copied() else {
+        panic!("{needs:?}");
+    };
+    client.pool_mapped(pool);
+    // The open's reply is no greeting: nothing reopens the window.
+    assert!(!d.told(&client.take_events(8192)).contains(&Told::Restarted));
+    assert_eq!(client.windows().count(), 1);
+    assert_eq!(screen.windows().len(), 1);
+}
+
+/// H3-27: a window opened and closed many times (an app hidden and shown, or
+/// resized) costs `desktop`'s connection nothing: its pool, surface and a11y
+/// end with it, so the 340th open is not refused for a full table.
+#[test]
+fn opening_and_closing_a_window_for_ever_never_fills_the_connection() {
+    let mut screen = Screen::new(1280, 800);
+    let mut client = Client::new(7, "notes-window");
+    let mut d = Desk::new();
+    d.told(&client.take_events(8192));
+    for round in 0..1100 {
+        let Err(open) = d.frame(1, &frame("Notes", 320, 200, "Go")) else {
+            panic!("round {round}: a closed window opens anew");
+        };
+        let needs = serve(&mut client, &mut screen, &open.calls, true);
+        let Some(Need::MapPool { pool, .. }) = needs.first().copied() else {
+            panic!("round {round}: {needs:?}");
+        };
+        client.pool_mapped(pool);
+        let needs = serve(&mut client, &mut screen, &[d.closed(1)], false);
+        assert!(
+            matches!(needs[..], [Need::Closed { .. }]),
+            "round {round}: {needs:?}"
+        );
+        // `desktop` lets an unused pool go (`pools::after_closed`).
+        client.pool_gone(pool);
+        client.take_events(8192);
+    }
+    assert_eq!(client.windows().count(), 0);
+    assert!(screen.windows().is_empty());
+}
+
+/// A window bigger than any buffer `desktop` takes: its buffers are cut to the
+/// most a window may be, never past a u32 (bug hunt 2, H2-11). Before, these
+/// sizes overflowed `w * h * 4` and `BUFFERS * ...` and aborted comphost.
+#[test]
+fn a_window_too_big_for_a_buffer_is_cut_to_the_largest() {
+    assert_eq!(desk::MAX_BUFFER_PX, deskcore::server::MAX_BUFFER_PX);
+    for (w, h) in [(32768, 32768), (65535, 8193), (65535, 65535)] {
+        let mut d = Desk::new();
+        let Err(open) = d.frame(1, &frame("x", w, h, "Go")) else {
+            panic!("a first picture opens a window");
+        };
+        let side = u32::from(desk::MAX_WINDOW_PX);
+        assert_eq!(open.target.width, side.min(u32::from(w)));
+        assert_eq!(open.target.height, side.min(u32::from(h)));
+        assert!(open.pool_bytes > 2 * open.target.stride * open.target.height);
+    }
+}
+
+/// H3-26 (review follow-up): a poll's reply, not an open's, carries a new
+/// desktop's greeting while every window is hidden (a pending effect keeps
+/// comphost polling). comphost's `reopen` resets the desk then, though it has
+/// no frames to show, so the next open binds the seat on the new desktop and
+/// the window hears its focus there.
+#[test]
+fn a_restart_heard_with_every_window_hidden_binds_the_seat_again() {
+    let mut screen = Screen::new(1280, 800);
+    let mut client = Client::new(7, "notes-window");
+    let mut d = Desk::new();
+    assert!(d.told(&client.take_events(8192)).is_empty());
+    let Err(open) = d.frame(1, &frame("Notes", 320, 200, "Go")) else {
+        panic!("a first frame opens a window");
+    };
+    let needs = serve(&mut client, &mut screen, &open.calls, true);
+    let Some(Need::MapPool { pool, .. }) = needs.first().copied() else {
+        panic!("{needs:?}");
+    };
+    client.pool_mapped(pool);
+    serve(&mut client, &mut screen, &[d.closed(1)], false);
+    assert!(d.windows().is_empty());
+    // A new desktop; the poll's empty call is answered with its greeting.
+    let mut screen = Screen::new(1280, 800);
+    let mut client = Client::new(7, "notes-window");
+    serve(&mut client, &mut screen, &[Vec::new()], false);
+    assert!(d.told(&client.take_events(8192)).contains(&Told::Restarted));
+    // What comphost's `reopen` does before its empty-frames return.
+    d.reset();
+    let Err(open) = d.frame(1, &frame("Notes", 320, 200, "Go")) else {
+        panic!("the show opens the window again");
+    };
+    let needs = serve(&mut client, &mut screen, &open.calls, true);
+    let [Need::MapPool { pool, .. }, Need::Show { window, .. }] = needs[..] else {
+        panic!("{needs:?}");
+    };
+    client.pool_mapped(pool);
+    client.take_events(8192);
+    client.apply(&[Effect::Focus(Focus::Panel)]);
+    client.take_events(8192);
+    client.apply(&[Effect::Focus(Focus::Window(window))]);
+    assert_eq!(d.told(&client.take_events(8192)), [Told::Focus(1)]);
 }

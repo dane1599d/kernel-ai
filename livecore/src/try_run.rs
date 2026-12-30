@@ -67,7 +67,9 @@ fn run<E: Env>(
             failed(&fault)
         ),
     })?;
-    verify(&mut candidate).map_err(|fault| failed(&fault))?;
+    verify(&mut candidate)
+        .and_then(|blob| crate::state::fits(&blob, &core.storage))
+        .map_err(|fault| failed(&fault))?;
     let replayed = replay(core, &mut old, &mut candidate)?;
     // The old copy has run the replay; a fresh one reads the reverse migration.
     drop(old);

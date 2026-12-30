@@ -14,5 +14,6 @@ publish = false
 doctest = false
 
 [dependencies]
+textsafe = { path = "../../textsafe" }
 minicbor = { version = "2.3.0", default-features = false, features = ["alloc", "derive"] }
 termcore = { path = "../../termcore" }

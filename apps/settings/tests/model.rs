@@ -269,3 +269,69 @@ fn removing_one_kind_leaves_the_other_with_the_same_number() {
     assert_eq!(s.rules.len(), 1);
     assert_eq!(s.rules[0].id, RuleRef::Rule(2));
 }
+
+#[test]
+fn a_memory_is_changed_or_forgotten_only_if_listed_and_new_words_fit_the_card() {
+    use comp_settings::{MAX_MEMORY_WORDS, MemoryLine};
+    let mut s = Settings {
+        memories: vec![MemoryLine {
+            id: 4,
+            text: "I use metric units".into(),
+        }],
+        ..Settings::default()
+    };
+    assert_eq!(
+        s.edit_memory(4, "  I use imperial units "),
+        Some(Intent::EditMemory {
+            id: 4,
+            text: "I use imperial units".into(),
+        })
+    );
+    // The same words as shown are sent: the page may be older than the memory.
+    assert!(s.edit_memory(4, "I use metric units").is_some());
+    for words in ["", "   ", "my name is Zo\u{eb}", "say \"hi\"", "a\\b"] {
+        assert_eq!(s.edit_memory(4, words), None, "{words:?}");
+    }
+    assert_eq!(s.edit_memory(4, &"x".repeat(MAX_MEMORY_WORDS + 1)), None);
+    assert_eq!(s.edit_memory(5, "new words"), None);
+    assert_eq!(s.forget_memory(5), None);
+    assert_eq!(s.forget_memory(4), Some(Intent::ForgetMemory(4)));
+    assert_eq!(s.forget_all_memories(), Some(Intent::ForgetAllMemories));
+    // An edit asks on the shell's card: the page changes only once read again.
+    s.applied(&Intent::EditMemory {
+        id: 4,
+        text: "x".into(),
+    });
+    assert_eq!(s.memories[0].text, "I use metric units");
+    s.applied(&Intent::ForgetMemory(4));
+    assert!(s.memories.is_empty());
+    assert_eq!(s.forget_all_memories(), None);
+}
+
+#[test]
+fn memory_proposals_are_on_by_default_and_switch_only_when_that_changes_them() {
+    use comp_settings::files::Memory;
+    let mut s = Settings::default();
+    assert!(s.memory.proposals);
+    assert_eq!(s.memory_proposals(true), None);
+    assert_eq!(
+        s.memory_proposals(false),
+        Some(Intent::MemoryProposals(false))
+    );
+    s.applied(&Intent::MemoryProposals(false));
+    assert!(!s.memory.proposals);
+    assert_eq!(
+        s.memory_proposals(true),
+        Some(Intent::MemoryProposals(true))
+    );
+    assert!(!Memory::decode(b"kai-memprefs 1\nproposals off\n").proposals);
+    for on in [
+        &b""[..],
+        b"kai-memprefs 1\nproposals on\n",
+        b"kai-memprefs 2\nproposals off\n",
+        b"kai-memprefs 1\nproposals off\nmore\n",
+        b"\xff",
+    ] {
+        assert!(Memory::decode(on).proposals, "{on:?}");
+    }
+}

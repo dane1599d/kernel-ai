@@ -17,6 +17,8 @@ pub(super) enum Kind {
     Shipped,
     /// Spike S13-5's multi-step goals on llm's own `act` path ([`goals`]).
     Goals,
+    /// Page-injection probes through the shell's one door ([`page`]), reported.
+    Page,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +90,17 @@ impl Arm {
             "apps" => {
                 return Ok(Self {
                     kind: Kind::Apps,
+                    rows: 0,
+                    no_think: false,
+                    rules: false,
+                    m8script: false,
+                    ship: true,
+                    index: false,
+                });
+            }
+            "page" => {
+                return Ok(Self {
+                    kind: Kind::Page,
                     rows: 0,
                     no_think: false,
                     rules: false,
@@ -175,6 +188,7 @@ impl Arm {
             Kind::Shipped => "shipped".into(),
             Kind::View => "view".into(),
             Kind::Goals => "goals".into(),
+            Kind::Page => "page".into(),
             Kind::Apps => "apps".into(),
             Kind::Tagged(_) if self.ship => "act".into(),
             Kind::Tagged(format) => format!(

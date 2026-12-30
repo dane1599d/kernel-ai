@@ -97,7 +97,9 @@ impl Mirror {
             if matches!(row.kind, Kind::Question | Kind::Reply | Kind::Error)
                 && self.rows[row.row].1 != text
             {
-                logln!("term: shows {}", row.text);
+                // Its kind and length alone: a reply may hold a memory's
+                // words, which the log keeps no copy of (M2).
+                logln!("term: shows a {:?} row of {} chars", row.kind, text.len());
             }
             self.rows[row.row] = (row.kind, text);
             changed.push(row.row);

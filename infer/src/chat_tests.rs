@@ -74,6 +74,7 @@ fn the_callback_runs_after_every_step_and_can_stop_anywhere() {
                 Step::Cached(tokens) => cached = Some(tokens),
                 Step::Prompt => prompted += 1,
                 Step::Token(_) => made += 1,
+                Step::Layer => {}
             }
             Next::Continue
         })

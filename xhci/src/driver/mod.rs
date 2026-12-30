@@ -2,8 +2,32 @@
 //! ring, all waited on synchronously while devices are set up; afterwards
 //! [`Controller::poll`] turns interrupt-IN completions into [`Input`].
 
+mod bulk;
+#[cfg(test)]
+mod bulk_glue;
+#[cfg(test)]
+mod bulk_hostile;
+#[cfg(test)]
+mod bulk_tests;
 mod enumerate;
+#[cfg(test)]
+mod fake;
+#[cfg(test)]
+mod hotplug;
+#[cfg(test)]
+mod hub_hotplug;
+mod hub_ports;
+#[cfg(test)]
+mod hubs;
+#[cfg(test)]
+mod hunt7;
 mod poll;
+mod ports;
+#[cfg(test)]
+mod ss_hubs;
+mod ss_ports;
+#[cfg(test)]
+mod tests;
 
 use crate::hal::{Dma, Hal};
 use crate::hid::{self, PointerLayout};
@@ -12,7 +36,9 @@ use crate::ring::{self, Consumer, Producer};
 use crate::trb::{self, Direction, Event, Trb};
 use crate::{Error, PAGE};
 
-pub use enumerate::{Attached, PortReport};
+pub use bulk::{Stick, StorageId};
+pub use enumerate::{Attached, Place, PortReport};
+pub use ports::Change;
 
 /// Devices and interrupt endpoints the driver keeps.
 const MAX_DEVICES: usize = 8;
@@ -26,6 +52,16 @@ const POLL_LIMIT: usize = 64;
 const MODERATION: u32 = 1000;
 /// Transfer errors in a row after which an endpoint is given up.
 const MAX_FAILURES: u8 = 8;
+/// Pages a detached device gives back, for the next one: a device's five and
+/// an endpoint ring each. `Dma` is never freed, so without them every
+/// re-attach would take new pages.
+const SPARE_PAGES: usize = 5 * MAX_DEVICES + MAX_ENDPOINTS + 2 * bulk::MAX_STICKS;
+/// Events [`Controller::wait_event`] keeps for the next poll. Each endpoint
+/// has at most one transfer, one recovery command or one halt being cleared
+/// (two EP0 events) in flight, and a detached device's last transfer may
+/// still come in: three per endpoint covers them all. A stick's pipe adds
+/// the event of a TD it stopped, and the late one of a TD that ended short.
+const DEFERRED: usize = 3 * MAX_ENDPOINTS + 4 * bulk::MAX_STICKS;
 
 /// What a HID interface turned out to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +101,8 @@ enum Decode {
     BootKeyboard(hid::Keyboard),
     BootMouse,
     Report(DeviceKind, PointerLayout),
+    /// A hub's status-change endpoint: a bitmap of its ports that changed.
+    HubStatus,
 }
 
 /// One interrupt-IN endpoint with its ring and report buffer.
@@ -87,21 +125,47 @@ struct Endpoint {
 }
 
 /// An endpoint that halted on a transfer error is reset, then pointed past its
-/// abandoned transfer, then armed again. Each step waits for its command's
-/// completion in a later poll, so the poll never blocks.
+/// abandoned transfer, then has its halt cleared on the device, then is armed
+/// again. One that halted on a transaction error is reset keeping its transfer
+/// state, then rung to retry the transfer. Each step waits for its command's or
+/// request's completion in a later poll, so the poll never blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Recovery {
     Idle,
     /// Reset Endpoint was queued; the command TRB's address.
     Resetting(u64),
+    /// Reset Endpoint keeping the transfer state was queued.
+    Retrying(u64),
     /// Set TR Dequeue Pointer was queued.
     Moving(u64),
+    /// CLEAR_FEATURE(ENDPOINT_HALT) was queued on the device's EP0: its setup
+    /// and status TRBs' addresses.
+    Clearing {
+        setup: u64,
+        status: u64,
+    },
 }
 
-/// The memory one device's slot uses for as long as the controller runs.
+/// The memory one device's slot uses for as long as it is attached.
 struct Device {
     slot: u8,
-    _output: Dma,
+    /// Where it is: its root port, and its route behind hubs (0 on the port).
+    root_port: u8,
+    route: u32,
+    speed: u8,
+    /// The transaction translator a low- or full-speed device behind a
+    /// high-speed hub talks through: that hub's slot and port.
+    translator: Option<(u8, u8)>,
+    /// For a hub: its ports whose status changed, a bit per port (bit 0 the
+    /// hub itself), from its status-change endpoint, not serviced yet.
+    hub_changed: u16,
+    /// For a hub: its ports whose connect change was read and cleared but
+    /// whose service was cut short by a change on the way to the hub; they
+    /// are serviced again as connect changes.
+    hub_connects: u16,
+    /// For a hub: its number of ports, which bound its marks.
+    hub_ports: u8,
+    output: Dma,
     input: Dma,
     ep0: Producer,
     ep0_mem: Dma,
@@ -124,6 +188,24 @@ pub struct Controller<H: Hal> {
     endpoints: [Option<Endpoint>; MAX_ENDPOINTS],
     /// Transfers that ended in an error, since start.
     errors: u64,
+    /// When hub ports stop being waited for in this `enumerate`.
+    hub_deadline: u64,
+    /// Root ports with a status change not serviced yet, a bit per port.
+    changed: [u64; 4],
+    /// Events that came while a command or a control transfer was waited for,
+    /// handled by the next poll.
+    deferred: [Option<Event>; DEFERRED],
+    /// Pages of detached devices, zeroed again when taken.
+    spare: [Option<Dma>; SPARE_PAGES],
+    /// Where servicing the root ports stands.
+    service: ports::Service,
+    /// Bound mass storage sticks.
+    sticks: [Option<bulk::Bound>; bulk::MAX_STICKS],
+    /// Bulk data's bounce buffer, taken on the first bulk transfer.
+    bulk_buffer: Option<Dma>,
+    bulk_timeout_ns: u64,
+    /// Counts sticks bound, so a handle to one that left names no other.
+    serial: u32,
 }
 
 impl<H: Hal> Controller<H> {
@@ -152,6 +234,15 @@ impl<H: Hal> Controller<H> {
             devices: [const { None }; MAX_DEVICES],
             endpoints: [const { None }; MAX_ENDPOINTS],
             errors: 0,
+            hub_deadline: 0,
+            changed: [0; 4],
+            deferred: [None; DEFERRED],
+            spare: [const { None }; SPARE_PAGES],
+            service: ports::Service::Idle,
+            sticks: [const { None }; bulk::MAX_STICKS],
+            bulk_buffer: None,
+            bulk_timeout_ns: bulk::BULK_TIMEOUT_NS,
+            serial: 0,
         };
         controller.take_from_firmware();
         controller.reset()?;
@@ -318,8 +409,9 @@ impl<H: Hal> Controller<H> {
         self.write64(self.caps.rt(regs::ERDP), self.events.erdp());
     }
 
-    /// Waits for the event `wanted` picks out, dropping others (port changes,
-    /// and nothing else while devices are being set up).
+    /// Waits for the event `wanted` picks out, keeping others (`keep`): at
+    /// boot only port changes come, but a device attached later is set up
+    /// while the others' reports keep coming.
     fn wait_event(&mut self, mut wanted: impl FnMut(&Event) -> bool) -> Result<Event, Error> {
         let start = self.hal.now_ns();
         loop {
@@ -328,6 +420,7 @@ impl<H: Hal> Controller<H> {
                 if wanted(&event) {
                     return Ok(event);
                 }
+                self.keep(event);
                 continue;
             }
             if self.op_read(regs::USBSTS) & (regs::STS_HOST_ERROR | regs::STS_CONTROLLER_ERROR) != 0
@@ -338,6 +431,28 @@ impl<H: Hal> Controller<H> {
                 return Err(Error::Timeout);
             }
             core::hint::spin_loop();
+        }
+    }
+
+    /// An event no one is waiting for: a port change marks its port for
+    /// [`Self::service_ports`]; a transfer or a command completion is kept for
+    /// the next poll, since dropping it would leave its endpoint waiting for
+    /// it for good. Past [`DEFERRED`] (which in-flight work cannot fill) it is
+    /// counted as an error.
+    fn keep(&mut self, event: Event) {
+        match event {
+            Event::PortStatus { port } => self.mark(port),
+            // A stick's TD that was stopped, or one that ended short, may
+            // still report; no transfer waits for it, and it must not fill
+            // what is kept for the interrupt endpoints.
+            Event::Transfer { slot, dci, .. } if self.is_stick_pipe(slot, dci) => {}
+            Event::Transfer { .. } | Event::Command { .. } => {
+                match self.deferred.iter_mut().find(|e| e.is_none()) {
+                    Some(free) => *free = Some(event),
+                    None => self.errors += 1,
+                }
+            }
+            Event::Other { .. } => {}
         }
     }
 
@@ -418,9 +533,15 @@ impl<H: Hal> Controller<H> {
     /// pointer past what was queued.
     fn recover_ep0(&mut self, index: usize) -> Result<(), Error> {
         let device = self.devices[index].as_ref().ok_or(Error::TooMany)?;
-        let (slot, (dequeue, cycle)) = (device.slot, device.ep0.dequeue());
-        self.command(Trb::reset_endpoint(slot, 1))?;
-        self.command(Trb::set_dequeue(slot, 1, dequeue, cycle))?;
+        let (slot, dequeue) = (device.slot, device.ep0.dequeue());
+        self.reset_and_skip(slot, 1, dequeue)
+    }
+
+    /// Resets `slot`'s halted endpoint `dci` and points it at `dequeue`
+    /// (with its cycle state), past what was queued.
+    fn reset_and_skip(&mut self, slot: u8, dci: u8, dequeue: (u64, bool)) -> Result<(), Error> {
+        self.command(Trb::reset_endpoint(slot, dci))?;
+        self.command(Trb::set_dequeue(slot, dci, dequeue.0, dequeue.1))?;
         Ok(())
     }
 

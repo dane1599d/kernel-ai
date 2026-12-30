@@ -32,14 +32,15 @@ const RESULT: &str = "ran 1";
 /// Whether `checked` may run apart: its calls are all run-tier rows a child can
 /// make with the handles it is given. Ask-tier rows (the stops) stay in the shell
 /// until the child can show the kernel their ONCE (task 14, part B), and so do
-/// file rows: the child holds no `Dir`, and `fs` keys an open action by the
-/// caller's process (P2 task 11). So do the window rows: `desktop` answers the
+/// file rows, every one of `agentabi::FS_ROWS` by name (`search_files` too, which
+/// needs the shell's route to `index` and its home `Dir`): the child holds no
+/// `Dir`, and `fs` keys an open action by the caller's process (P2 task 11). So do the window rows: `desktop` answers the
 /// shell alone, over the shell's route (P3 task 10).
 pub fn may_run_apart(checked: &Checked) -> bool {
     !checked.script.is_empty()
         && checked.plan.names().iter().all(|name| {
             !agentabi::CALL_ONLY.iter().any(|row| row.name == *name)
-                && !name.starts_with("fs_")
+                && !agentabi::FS_ROWS.iter().any(|row| row.name == *name)
                 && !agentabi::UI_ROWS.iter().any(|row| row.name == *name)
                 // The network reads need the shell's route to `fetch` and
                 // its network handle; the child holds neither.

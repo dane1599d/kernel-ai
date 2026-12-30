@@ -7,8 +7,11 @@
 //! would type, `install <name>` or `open <name>`, by the row's own name, so
 //! it runs with the same consent as a typed one; the shell opens `open
 //! <name>` itself, with no model. Ask Kai sends the typed text, and only
-//! that: rows are data, never queued to the model. Esc, a press outside it,
-//! a card or the focus leaving it closes Start.
+//! that: rows are data, never queued to the model. Agents (kind `agent`,
+//! P4d) are listed under their own heading after the apps, never pinned: an
+//! offered one sends `install <name>`, an installed one `remove <name>`, the
+//! lines a person would type. Esc, a press outside it, a card or the focus
+//! leaving it closes Start.
 //!
 //! `desktop` calls `pkg`, never the other way, and only when Start opens.
 
@@ -74,13 +77,16 @@ pub(super) fn open(state: &mut State) {
     if state.start.is_some() {
         return;
     }
-    let mut apps: Vec<App> = match rows() {
+    let rows: Vec<App> = match rows() {
         Ok(rows) => rows.into_iter().map(app).collect(),
         Err(why) => {
             println!("desktop: the Apps sheet has no package rows: {why}");
             Vec::new()
         }
     };
+    // Agents are counted and listed apart: the apps' lines say what they
+    // said before agents were listed.
+    let (mut apps, agents): (Vec<App>, Vec<App>) = rows.into_iter().partition(|a| !a.is_agent());
     if apps.is_empty() {
         apps = BUILT_IN.into_iter().map(built_in).collect();
     }
@@ -88,6 +94,18 @@ pub(super) fn open(state: &mut State) {
         .iter()
         .filter(|a| a.source == Source::Installed)
         .count();
+    for agent in &agents {
+        let state = match agent.on_machine() {
+            true => "installed: its row removes it",
+            false => "offered: its row installs it",
+        };
+        // Shown as text, which this line is too.
+        let summary = deskcore::paint_start::agent_summary(agent).unwrap_or_default();
+        println!(
+            "desktop: Start lists agent {} under Agents, {state}: {summary:?}",
+            agent.name
+        );
+    }
     println!(
         "desktop: the Apps sheet lists {} apps, {installed} installed",
         apps.len()
@@ -104,10 +122,11 @@ pub(super) fn open(state: &mut State) {
     }
     let on_machine: Vec<String> = apps
         .iter()
-        .filter(|a| matches!(a.source, Source::Installed | Source::BuiltIn))
+        .filter(|a| a.on_machine())
         .map(|a| a.name.clone())
         .collect();
     state.desk.set_installed(on_machine);
+    apps.extend(agents);
     let mut start = Start::new(apps, false);
     start.set_caps(state.desk.caps());
     state.start = Some(start);
@@ -194,6 +213,7 @@ fn carry_out(state: &mut State, pick: Pick, now_ms: u64, by_key: bool) {
         Pick::Close => None,
         Pick::Open(name) => Some((format!("open {name}"), false)),
         Pick::Install(name) => Some((format!("install {name}"), false)),
+        Pick::Remove(name) => Some((format!("remove {name}"), false)),
         Pick::Ask(text) => Some((text, true)),
     };
     let asked = matches!(line, Some((_, true)));
@@ -222,25 +242,17 @@ fn carry_out(state: &mut State, pick: Pick, now_ms: u64, by_key: bool) {
     }
 }
 
-/// Every page of `pkg`'s catalogue, from offset 0 until a page holds no row.
+/// `pkg`'s whole catalogue.
 fn rows() -> Result<Vec<Row>, String> {
     let route = pkg().ok_or("no route to pkg")?;
-    let mut rows = Vec::new();
     let mut reply = vec![0u8; kabi::MAX_MESSAGE];
-    while rows.len() < catalog::MAX_ROWS {
-        let request = format!("catalog {}", rows.len());
+    catalog::read(|request| {
         let len = sys::call_route(route, request.as_bytes(), &mut reply, CATALOG_MS)
             .map_err(|error| format!("pkg did not answer ({error:?})"))?;
-        let text = core::str::from_utf8(&reply[..len.min(reply.len())])
-            .map_err(|_| String::from("the catalogue is not text"))?;
-        let page = catalog::parse(text)?;
-        if page.is_empty() {
-            break;
-        }
-        rows.extend(page);
-    }
-    rows.truncate(catalog::MAX_ROWS);
-    Ok(rows)
+        core::str::from_utf8(&reply[..len.min(reply.len())])
+            .map(String::from)
+            .map_err(|_| String::from("the catalogue is not text"))
+    })
 }
 
 /// A catalogue row as the sheet draws it.

@@ -62,17 +62,104 @@ pub fn parse(bytes: &[u8]) -> Result<Item, &'static str> {
     Ok(item)
 }
 
-/// The length of the one CBOR item at the start of `bytes`.
+/// The length of the one CBOR item at the start of `bytes`. Unlike [`parse`],
+/// nothing is capped but the bytes: open arrays and maps are counts on a stack,
+/// not calls, so a state nested deeper than [`MAX_DEPTH`] or holding more than
+/// [`MAX_ITEMS`] items is measured as well as any other.
 pub fn item_len(bytes: &[u8]) -> Result<usize, &'static str> {
     let mut reader = Reader {
         rest: bytes,
         items: 0,
-        // Every item takes a byte, so the bytes bound the count.
         max_items: usize::MAX,
         stopped: false,
     };
-    reader.item(0)?;
+    // The items each open container still holds; `Until` runs to a break.
+    enum Open {
+        Left(u64),
+        Until { map: bool, read: u64 },
+    }
+    let mut open = alloc::vec![Open::Left(1)];
+    while let Some(top) = open.last_mut() {
+        match top {
+            Open::Left(0) => {
+                open.pop();
+                continue;
+            }
+            Open::Left(left) => *left -= 1,
+            Open::Until { map, read } => {
+                if reader.at_break()? {
+                    if *map && *read % 2 == 1 {
+                        return Err("a map has a key with no value");
+                    }
+                    open.pop();
+                    continue;
+                }
+                *read += 1;
+            }
+        }
+        let head = reader.byte()?;
+        let (major, info) = (head >> 5, head & 0x1f);
+        if major == 7 {
+            reader.simple(info)?;
+            continue;
+        }
+        match (major, reader.argument(info)?) {
+            (0 | 1, Some(_)) => {}
+            (2 | 3, Some(len)) => {
+                let len = reader.count(len, 1)?;
+                reader.take(len)?;
+            }
+            (2 | 3, None) => {
+                reader.chunks(major)?;
+            }
+            (4, Some(count)) => open.push(Open::Left(reader.count(count, 1)? as u64)),
+            (5, Some(count)) => open.push(Open::Left(2 * reader.count(count, 2)? as u64)),
+            (4 | 5, None) => open.push(Open::Until {
+                map: major == 5,
+                read: 0,
+            }),
+            (6, Some(_)) => open.push(Open::Left(1)),
+            _ => return Err("an integer or a tag has no value"),
+        }
+    }
     Ok(bytes.len() - reader.rest.len())
+}
+
+/// A stored key's text and its value's bytes.
+pub type Entry = (Vec<u8>, Vec<u8>);
+
+/// A map of text keys to byte strings, as [`crate::state::join`] writes the
+/// storage, which must be all of `bytes`. Every entry is read: the bytes, not
+/// [`MAX_ITEMS`], bound how many there are.
+pub fn text_to_bytes(bytes: &[u8]) -> Result<Vec<Entry>, &'static str> {
+    let mut reader = Reader {
+        rest: bytes,
+        items: 0,
+        max_items: usize::MAX,
+        stopped: false,
+    };
+    let part = |reader: &mut Reader<'_>, major: u8| -> Result<Vec<u8>, &'static str> {
+        let head = reader.byte()?;
+        let len = match (head >> 5 == major, reader.argument(head & 0x1f)?) {
+            (true, Some(len)) => reader.count(len, 1)?,
+            _ => return Err("a stored entry is not text to bytes"),
+        };
+        Ok(reader.take(len)?.to_vec())
+    };
+    let head = reader.byte()?;
+    let count = match (head >> 5, reader.argument(head & 0x1f)?) {
+        (5, Some(count)) => reader.count(count, 2)?,
+        _ => return Err("the storage is not a map"),
+    };
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let key = part(&mut reader, 3)?;
+        entries.push((key, part(&mut reader, 2)?));
+    }
+    if !reader.rest.is_empty() {
+        return Err("bytes follow the storage");
+    }
+    Ok(entries)
 }
 
 impl<'a> Reader<'a> {

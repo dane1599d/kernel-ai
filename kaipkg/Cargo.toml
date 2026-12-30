@@ -17,6 +17,7 @@ doctest = false
 online = ["dep:kainet"]
 
 [dependencies]
+textsafe = { path = "../textsafe" }
 agentabi = { path = "../agentabi" }
 ed25519-compact = { version = "2.6.0", default-features = false, features = ["opt_size"] }
 fsproto = { path = "../fsproto" }

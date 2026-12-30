@@ -7,8 +7,10 @@
 //! name. Down four times, past `editor`, `files`, `models` and `monitor`, and Enter on
 //! `notes` sends `open notes` as a panel line, the shell takes it and opens
 //! it itself, a code-made `ui_open` with no model (#885), which starts
-//! `notes-window` on demand, and its window opens. The host checks
-//! `desktop`'s and the supervisor's lines.
+//! `notes-window` on demand, and its window opens. First, the search service
+//! the system plans with `kai-data` (`kabi::plan::INDEX`) answers `status`,
+//! keyword only, and the shell's startup route to it can call it. The host
+//! checks `desktop`'s and the supervisor's lines.
 //!
 //! `test=desk-no-memory`: the same system and the same steps, but first a
 //! process takes what is left of the admission budget (free / 2), so the
@@ -22,11 +24,17 @@
 //! not warm for the case's `llm.cold_ms`. The host checks that `desktop` says
 //! the model is getting ready and then ready, and stops QEMU once it has; the
 //! kernel only keeps the boot up long enough.
+//!
+//! `test=desk-honest`: the same system asked for what its plan cannot do. The
+//! mock model answers the goal's and the app's lines with `goal_set` and
+//! `app_build`, as in `goal-run` and `app-build`, whose plans can.
 
 use crate::display::claim;
 use crate::process::SpawnRequest;
-use crate::{desk_tests, ipc, log, process, threads};
+use crate::shell_tests::Expect::{self, Exact};
+use crate::{desk_tests, handle, ipc, log, process, shell_tests, threads};
 use alloc::string::String;
+use kabi::handle::Rights;
 use kabi::{ExitReason, Limits};
 
 /// Time for `desktop` to take each step in.
@@ -95,12 +103,41 @@ fn open_notes_row() {
     crate::claim_tests::type_keys(&ENTER);
 }
 
+/// What `index` says to `status` with no embedder mapped (`test=search-index`).
+const KEYWORD_ONLY: &str = "ok keyword-only ";
+
+/// The search service up, keyword only, and the shell's route to it able to
+/// call it.
+fn index_up() -> Result<(), &'static str> {
+    let answer = ipc::call("index", b"status", CALL_MS)
+        .map_err(|_| "desk-default: index did not answer status")?;
+    let status = String::from_utf8_lossy(&answer);
+    if !status.starts_with(KEYWORD_ONLY) {
+        log!("desk-default: index's status is {status:?}");
+        return Err("desk-default: index is not keyword only");
+    }
+    let shell = match process::named("shell").as_slice() {
+        [(pid, _)] => *pid,
+        _ => return Err("desk-default: not one shell"),
+    };
+    let slot = process::slot_of_pid(shell).ok_or("desk-default: the shell is gone")?;
+    match handle::route_of(slot, "index") {
+        Some((_, rights)) if rights.contains(Rights::CALL) => {}
+        Some((_, rights)) => {
+            log!("desk-default: the shell's route to index has {rights:?}");
+            return Err("desk-default: the shell's route to index cannot call");
+        }
+        None => return Err("desk-default: the shell has no route to index"),
+    }
+    log!("desk-default: index answers status, keyword only, and the shell's route to it has CALL");
+    Ok(())
+}
+
 pub fn check() -> Result<(), &'static str> {
     system_up()?;
+    index_up()?;
     open_notes_row();
-    desk_tests::wait("the app to start", || !process::named(APP).is_empty())?;
-    // comphost starts the app and paints its first frame, slowly under TCG.
-    threads::sleep_ms(10_000);
+    crate::agent_desk_tests::window_up("desk-default", APP)?;
     log!(
         "desk-default: the desktop came up, the Apps sheet listed the image's seven apps, and Enter on Notes opened notes-window"
     );
@@ -109,13 +146,8 @@ pub fn check() -> Result<(), &'static str> {
 
 /// What the admission budget still has room for.
 fn room() -> u64 {
-    let committed: u64 = process::with_table(|t| {
-        t.iter()
-            .filter(|p| p.live())
-            .map(|p| p.limits.max_pages)
-            .sum()
-    });
-    process::page_budget().saturating_sub(committed)
+    // As admission counts it (H5-17): a quota, or what is held past it.
+    process::page_budget().saturating_sub(process::committed_pages())
 }
 
 /// Names for the processes that hold the rest, one quota each at most
@@ -221,5 +253,39 @@ pub fn warming_check() -> Result<(), &'static str> {
     desk_tests::wait("the shell", || ipc::server_of("shell").is_some())?;
     threads::sleep_ms(WARMING_MS);
     log!("desk-warming: the desk stayed up past llm's warm-up");
+    Ok(())
+}
+
+const NO_PACKAGES: &str = "err This version of Kernel AI cannot install, upgrade or remove packages, so nothing was changed.";
+const NO_GOALS: &str = "err Goals do not work in this version of Kernel AI, so there are none.";
+const NO_APPS: &str = "err This version of Kernel AI cannot open an app Kai builds, so Kai did not build or install it.";
+/// Each line's whole answer, so none is a card, and `undo` last: nothing was
+/// recorded as done.
+const HONEST: &[(&str, Expect)] = &[
+    ("install notes", Exact(NO_PACKAGES)),
+    ("install weather", Exact(NO_PACKAGES)),
+    ("remove notes", Exact(NO_PACKAGES)),
+    (
+        "pkg list",
+        Exact(
+            "ok editor 1.0.0, installed\nfiles 1.0.0, installed\nmodels 1.0.0, installed\nmonitor 1.0.0, installed\nnotes 1.0.0, installed\nsettings 1.0.0, installed\nterminal 1.0.0, installed",
+        ),
+    ),
+    (
+        "move the files in notes/q3 into folders and keep at it",
+        Exact(NO_GOALS),
+    ),
+    ("show my goals", Exact(NO_GOALS)),
+    ("build me an app called shopping", Exact(NO_APPS)),
+    ("undo", Exact("err nothing to undo")),
+];
+
+pub fn honest_check() -> Result<(), &'static str> {
+    system_up()?;
+    shell_tests::start()?;
+    shell_tests::expect_lines(HONEST)?;
+    log!(
+        "desk-honest: a goal, an install and an app were each refused with why, with no card and nothing recorded as done"
+    );
     Ok(())
 }

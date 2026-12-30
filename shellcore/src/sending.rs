@@ -58,7 +58,7 @@ impl Shell {
         });
         self.host
             .audit(&format!("request {id}: a send to {host} is held {ms} ms"));
-        self.save_log();
+        self.save_log_marking(id);
         Reply::ok(line)
     }
 

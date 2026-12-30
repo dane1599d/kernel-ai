@@ -18,6 +18,14 @@ pub const DATA_SERIAL: &str = "kai-data";
 pub const SYSTEM: u8 = 1;
 pub const HOME: u8 = 2;
 pub const MODELS: u8 = 3;
+/// ADR 0013's `memory` volume (kaifs's `vol::MEMORY`): the user's approved
+/// memories. `fs` mints its root only to the shell, on a `kai-fs 1`
+/// `MemoryRoot` request sent on its [`SYSTEM_STATE`] `Dir`, so no fixed badge
+/// names it.
+pub const MEMORY: u8 = 4;
+/// ADR 0013's `index` volume (kaifs's `vol::INDEX`): the search index, derived
+/// data. Its root is [`INDEX_ROOT`], the `index` agent's alone.
+pub const INDEX: u8 = 5;
 
 const FILE_BIT: u64 = 1 << 55;
 const EPOCH_SHIFT: u32 = 40;
@@ -156,6 +164,35 @@ pub const MODELS_ROOT: u64 = Badge {
 }
 .raw();
 
+/// The badge of the startup `Dir` a plan line's `dir=embedder` grants: the
+/// `models` volume's `/embedder` folder, where the search index's embedding
+/// model is kept (ADR 0013 §4), read only. Only the `index` agent's line holds
+/// it: the kernel gives it READ and ENUMERATE, and `fs` refuses any change
+/// through it, as for [`SYSTEM_SETTINGS`]. `fs` looks the folder up at each
+/// call, so one made after it started is found; with none, it is not found.
+/// Fixed; object 1 tells it from [`MODELS_ROOT`].
+pub const MODELS_EMBEDDER: u64 = Badge {
+    volume: MODELS,
+    file: false,
+    epoch: 0,
+    object: 1,
+}
+.raw();
+
+/// The badge of the startup `Dir` a plan line's `dir=index` grants: the `index`
+/// volume's root, where the `index` agent keeps `kai-index 1` (ADR 0013 §4).
+/// Only the line named `index`, running `search`, may hold it: the grant is
+/// the gate, as for every fixed folder (`fs` cannot see an agent's badge,
+/// which rides only on routes to `llm` and the shell). Fixed, as
+/// [`MODELS_ROOT`].
+pub const INDEX_ROOT: u64 = Badge {
+    volume: INDEX,
+    file: false,
+    epoch: 0,
+    object: 0,
+}
+.raw();
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +236,8 @@ mod tests {
             SYSTEM_APPS,
             SYSTEM_RESTART,
             MODELS_ROOT,
+            INDEX_ROOT,
+            MODELS_EMBEDDER,
         ];
         for (i, a) in fixed.iter().enumerate() {
             assert_eq!(Badge::parse(*a).epoch, 0);

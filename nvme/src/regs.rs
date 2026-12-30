@@ -25,6 +25,15 @@ pub const CC_ENABLE: u32 = 1;
 pub const CSTS_READY: u32 = 1;
 /// CSTS.CFS: the controller hit a fatal error.
 pub const CSTS_FATAL: u32 = 1 << 1;
+/// CC.SHN, the shutdown notification (bits 15:14): none, normal or abrupt.
+pub const CC_SHN_MASK: u32 = 3 << 14;
+pub const CC_SHN_NORMAL: u32 = 1 << 14;
+pub const CC_SHN_ABRUPT: u32 = 2 << 14;
+/// CSTS.SHST, the shutdown status (bits 3:2): normal operation, shutdown
+/// processing occurring, or shutdown processing complete.
+pub const CSTS_SHST_MASK: u32 = 3 << 2;
+pub const CSTS_SHST_OCCURRING: u32 = 1 << 2;
+pub const CSTS_SHST_COMPLETE: u32 = 2 << 2;
 
 /// What the driver reads from CAP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +61,14 @@ impl Capabilities {
             page_min_shift: 12 + ((cap >> 48) & 0xF) as u32,
             page_max_shift: 12 + ((cap >> 52) & 0xF) as u32,
         }
+    }
+
+    /// Entries for a queue of at most `most`, within MQES; `None` below the 2
+    /// entries a queue needs (a full queue keeps one empty). The spec forbids
+    /// an MQES of 0, but CAP is device input.
+    pub fn queue_entries(&self, most: u16) -> Option<u16> {
+        let entries = u32::from(most).min(self.max_entries);
+        (entries >= 2).then_some(entries as u16)
     }
 
     /// Whether the controller takes the driver's 4 KiB pages.
@@ -131,6 +148,17 @@ mod tests {
         assert_eq!(admin_queue_attributes(32), 0x001F_001F);
         assert_eq!(enable_configuration(), 0x0046_0001);
         assert_eq!(version(0x0001_0400), (1, 4, 0));
+    }
+
+    #[test]
+    fn queues_need_two_entries() {
+        // H7-6: MQES 0 with the NVM set gives queues of one entry, which
+        // SubmissionQueue::new refuses with a panic.
+        assert_eq!(Capabilities::parse(1 << 37).queue_entries(64), None);
+        assert_eq!(Capabilities::parse(1 << 37 | 1).queue_entries(64), Some(2));
+        let qemu = Capabilities::parse(0x0040_0020_0f01_07ff);
+        assert_eq!(qemu.queue_entries(64), Some(64));
+        assert_eq!(qemu.queue_entries(1), None);
     }
 
     #[test]

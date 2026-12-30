@@ -2,8 +2,8 @@
 //! most soft-float like the kernel, and the ones that use x87, SSE or AVX for the
 //! hard-float `user/x86_64-kai-user.json`.
 
-use crate::KERNEL_TARGET;
 use crate::options::Options;
+use crate::{KERNEL_TARGET, components};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,9 +22,11 @@ const USER_PROGRAMS: &[&str] = &[
     "scriptrun",
     "fs",
     "filecheck",
+    "searchcheck",
     "deskdemo",
     "tufbench",
     "goals",
+    "maint",
 ];
 /// Ring-3 programs built for the hard-float target: `llm`, whose engine needs SSE and
 /// AVX; `comphost`, whose wasmi runs guests' floats natively (ADR 0003 section 6);
@@ -32,7 +34,8 @@ const USER_PROGRAMS: &[&str] = &[
 /// renderer (`gfx2d`) works in floats (ADR 0005 §1); `cc`, whose wasmi runs the
 /// compiler and the `c>` sessions (ADR 0012 D2); `pkg`, a TLS client (plan
 /// p5-networking §4, item 3: AES-NI and the vector paths run only here); and the
-/// tests that check the kernel keeps vector state apart.
+/// tests that check the kernel keeps vector state apart; and `search`, whose
+/// embedder runs on `infer`.
 const USER_FLOAT_PROGRAMS: &[&str] = &[
     "llm",
     "desktop",
@@ -48,6 +51,7 @@ const USER_FLOAT_PROGRAMS: &[&str] = &[
     "httpscheck",
     "fetch",
     "dlcheck",
+    "search",
 ];
 /// The view guest `appbench` embeds, built first.
 const APPBENCH_GUEST: &str = "comp-viewbench";
@@ -63,14 +67,39 @@ const BUILD_STD: &[&str] = &[
 
 /// Builds every user program, each for its target; returns (name, ELF path) pairs.
 pub fn build_user(root: &Path, options: &Options) -> Result<Vec<(&'static str, PathBuf)>, String> {
-    build_guest(root)?;
+    build_some(root, options, |_| true)
+}
+
+/// [`build_user`], but only the programs an image that ships can start
+/// ([`components::shipped`]).
+pub fn build_shipped(
+    root: &Path,
+    options: &Options,
+) -> Result<Vec<(&'static str, PathBuf)>, String> {
+    let shipped = components::shipped();
+    build_some(root, options, |name| {
+        shipped.contains(&format!("user/{name}.elf"))
+    })
+}
+
+fn build_some(
+    root: &Path,
+    options: &Options,
+    wanted: impl Fn(&str) -> bool,
+) -> Result<Vec<(&'static str, PathBuf)>, String> {
+    if wanted("appbench") {
+        build_guest(root)?;
+    }
+    let pick = |names: &[&'static str]| -> Vec<&'static str> {
+        names.iter().copied().filter(|name| wanted(name)).collect()
+    };
     let mut programs = build_programs(
         root,
         options,
         &[],
         KERNEL_TARGET,
         KERNEL_TARGET,
-        USER_PROGRAMS,
+        &pick(USER_PROGRAMS),
     )?;
     programs.extend(build_programs(
         root,
@@ -78,7 +107,7 @@ pub fn build_user(root: &Path, options: &Options) -> Result<Vec<(&'static str, P
         BUILD_STD,
         USER_FLOAT_TARGET,
         USER_FLOAT_DIR,
-        USER_FLOAT_PROGRAMS,
+        &pick(USER_FLOAT_PROGRAMS),
     )?);
     Ok(programs)
 }
@@ -89,12 +118,7 @@ fn build_guest(root: &Path) -> Result<(), String> {
     let status = Command::new(cargo)
         .current_dir(root)
         .args(["build", "--quiet", "-p", APPBENCH_GUEST])
-        .args([
-            "--target",
-            crate::components::TARGET,
-            "--profile",
-            "component",
-        ])
+        .args(["--target", components::TARGET, "--profile", "component"])
         .status()
         .map_err(|e| format!("cannot run cargo: {e}"))?;
     if !status.success() {

@@ -27,6 +27,33 @@ pub struct Budget {
     pub wall_ms: u64,
 }
 
+impl Budget {
+    /// No more of anything.
+    pub const NONE: Self = Self {
+        steps: 0,
+        tokens: 0,
+        wall_ms: 0,
+    };
+
+    /// This budget with `more` added to each limit, each held to its most:
+    /// tokens to `goal_set`'s ([`crate::MAX_GOAL_TOKENS`]), never below what the
+    /// budget already had.
+    pub fn plus(self, more: Self) -> Self {
+        let tokens = self
+            .tokens
+            .saturating_add(more.tokens)
+            .min(crate::MAX_GOAL_TOKENS);
+        Self {
+            steps: self.steps.saturating_add(more.steps).min(crate::MAX_STEPS),
+            tokens: tokens.max(self.tokens),
+            wall_ms: self
+                .wall_ms
+                .saturating_add(more.wall_ms)
+                .min(crate::MAX_WALL_MS),
+        }
+    }
+}
+
 /// A row's own tier, as the shell decides it: a `Run` row runs at once, an `Ask`
 /// row (no undo, or the open world) waits for the person.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +133,16 @@ pub enum AskKind {
     /// The planner needs an answer before it can plan the next step (its
     /// `clarify`): there is no step to approve, see [`Goal::answered`].
     Question,
+}
+
+/// The person's answer to a goal's question, kept on the goal until the planner
+/// has been given it (its next plan), so a restart before then does not lose it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// The question the goal asked, as the panel showed it.
+    pub question: String,
+    /// The person's words, one printable line of at most [`crate::MAX_ANSWER`].
+    pub text: String,
 }
 
 /// What a goal waits on, and why.
@@ -323,6 +360,8 @@ pub struct Goal {
     /// Whether the runner checked the goal was met, once it is [`State::Done`].
     pub met: Option<bool>,
     pub waiting: Option<Ask>,
+    /// The person's answer to its question, until the planner is given it.
+    pub answer: Option<Answer>,
     /// The step running now: at most one at a time.
     pub flight: Option<u32>,
     pub posted: Posted,

@@ -21,14 +21,19 @@
 //! now: its old entry stays and the next walk tries again. After [`MAX_TRIES`]
 //! failed reads a file is given up (its entry leaves and it is reported), so one
 //! file that never reads cannot hold every later change back.
+//!
+//! A file whose vectors llm's lease held back is one that could not be read now,
+//! with no try counted: its old entry stays, no chunk of it goes in without its
+//! vector, and the mark stays below it. Everything else the walk does, the
+//! removals of trashed, deleted and moved-out files above all, still lands.
 
-use super::{BATCH_FILES, Search, entry_records};
+use super::{BATCH_FILES, BATCH_TEXT, MAX_REFUSED, Search, entry_records};
 use crate::{Changed, Files, Models, Store};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use semindex::format::MAX_BATCH;
+use semindex::format::{MAX_BATCH, frame_len};
 use semindex::index::MAX_FILE;
 use semindex::scope::{self, HOME};
 use semindex::{Estimate, Index, Record};
@@ -54,17 +59,56 @@ pub enum Walked {
         /// Files given up after [`MAX_TRIES`] failed reads: out of the index until
         /// they change again.
         gave_up: Vec<String>,
+        /// New files left out because the index has no more room under
+        /// [`crate::MAX_INDEX`]: not searchable until room is made. Their changes
+        /// hold the mark, so a later walk tries them again.
+        unindexed: usize,
+        /// This walk is the first to find the index full since it last was not:
+        /// the one to say so.
+        say_full: bool,
         generation: u64,
     },
     /// The index embeds, and there is no room to map the model now: nothing was
     /// done, and the next walk tries again.
     NoRoom,
+    /// The embedder's lease from llm was refused or taken back partway. The files
+    /// it held back keep their old entries, with the mark below them, and the
+    /// next walk does them; the rest of the walk, its removals too, landed. The
+    /// generation the index is now complete up to.
+    HeldBack { generation: u64 },
+}
+
+/// Why a changed file's entry could not be brought up to date now.
+enum Unread {
+    /// Its bytes could not be read: a try is counted.
+    Failed,
+    /// llm's lease held its vectors back: no try is counted.
+    HeldBack,
+    /// A new file the index has no room for: no try is counted.
+    Full,
 }
 
 impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     /// Indexes everything changed since the index's generation (see the module's
     /// docs).
     pub fn walk(&mut self, now_ns: u64) -> Result<Walked, String> {
+        if let Some(embedder) = self.embedder.as_deref_mut() {
+            embedder.resume();
+        }
+        match self.walk_once(now_ns)? {
+            Walked::Indexed { generation, .. } if self.held_back() => {
+                Ok(Walked::HeldBack { generation })
+            }
+            walked => Ok(walked),
+        }
+    }
+
+    /// Whether llm's lease held the embedder back since it last resumed.
+    pub(super) fn held_back(&self) -> bool {
+        self.embedder.as_ref().is_some_and(|e| e.held_back())
+    }
+
+    fn walk_once(&mut self, now_ns: u64) -> Result<Walked, String> {
         if !self.lease(now_ns)? {
             return Ok(Walked::NoRoom);
         }
@@ -82,7 +126,18 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             .filter(|(_, path, _)| scope::clean(path) && scope::within(path, HOME))
             .collect();
         let mut rescanned = false;
-        if self.fallbacks != Some(changes.fallbacks) {
+        // A listing cut at its limit left folders out: what changed under them is
+        // not seen through them, so the whole home folder is reconciled too.
+        // (At most once a [`crate::CUT_RECONCILE_NS`]: it lists and opens all of
+        // home.)
+        let cut_due = changes.truncated
+            && self
+                .cut_reconciled
+                .is_none_or(|at| now_ns.saturating_sub(at) >= crate::CUT_RECONCILE_NS);
+        if self.fallbacks != Some(changes.fallbacks) || cut_due {
+            if cut_due {
+                self.cut_reconciled = Some(now_ns);
+            }
             match self.reconcile(HOME, &mut walk)? {
                 true => {
                     rescanned = true;
@@ -115,8 +170,13 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             Some(first) => first.saturating_sub(1).clamp(since, top),
             None => top,
         };
-        if !walk.pending.records.is_empty() || mark > since {
-            self.commit(walk.pending.records, mark)?;
+        // A mark with no records moves on in memory alone: `fs`'s generation
+        // counts this agent's own appends, so writing it would be a commit that
+        // the next walk sees, forever. The next batch with records writes it,
+        // and a start from an older mark only looks at those changes again.
+        match walk.pending.records.is_empty() {
+            true => self.index.generation = mark,
+            false => self.commit(walk.pending.records, mark)?,
         }
         // `fs` fell back to an earlier commit, so its generations went back: the
         // index, reconciled whole, is written anew with its mark at `fs`'s, or
@@ -127,12 +187,17 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
         if self.index.header.embedder.is_some() {
             self.used_ns = now_ns;
         }
+        self.full = walk.unindexed > 0;
+        let say_full = self.full && !self.said_full;
+        self.said_full = self.full;
         Ok(Walked::Indexed {
             files: walk.done.files,
             removed: walk.done.removed,
             skipped: walk.done.skipped,
             failed: walk.done.failed,
             gave_up: walk.gave_up,
+            unindexed: walk.unindexed,
+            say_full,
             generation: self.index.generation,
         })
     }
@@ -145,14 +210,36 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
         self.folders.insert(object, String::from(path));
     }
 
-    /// Adds one file's records to the batch, committing the batch first if they
-    /// would not fit.
-    fn push(&mut self, walk: &mut Walk, records: Vec<Record>) -> Result<(), String> {
+    /// Adds one file's records, `text` bytes of text behind them, to the batch,
+    /// committing the batch first if they would not fit.
+    fn push(&mut self, walk: &mut Walk, records: Vec<Record>, text: u64) -> Result<(), String> {
         if walk.pending.full(records.len()) {
-            self.commit(core::mem::take(&mut walk.pending.records), walk.since)?;
-            walk.pending = Pending::new(&self.index);
+            self.flush(walk)?;
         }
-        walk.pending.add(records);
+        walk.pending.add(records, text);
+        Ok(())
+    }
+
+    /// Writes the index file anew, once a walk, when anything was appended since
+    /// it was last written whole: a replaced or removed file leaves dead records
+    /// in the room a new file needs, and how many is not known. Whether it was.
+    fn rewritten_for_room(&mut self, walk: &mut Walk) -> Result<bool, String> {
+        if walk.rewritten || self.stored <= self.compacted {
+            return Ok(false);
+        }
+        walk.rewritten = true;
+        if !walk.pending.records.is_empty() {
+            self.flush(walk)?;
+        }
+        Ok(self.rewrite(self.index.generation).is_ok())
+    }
+
+    /// Commits the batch so far and starts the next.
+    fn flush(&mut self, walk: &mut Walk) -> Result<(), String> {
+        self.commit(core::mem::take(&mut walk.pending.records), walk.since)?;
+        // Another batch follows: a writer waiting on `fs` gets in first.
+        self.store.gap();
+        walk.pending = Pending::new(&self.index);
         Ok(())
     }
 
@@ -161,12 +248,44 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     fn file(&mut self, row: &Changed, walk: &mut Walk) -> Result<bool, String> {
         let object = row.stat.object;
         walk.seen.insert(object);
-        let records = match self.file_records(row, &walk.pending, &mut walk.done) {
-            Ok(records) => {
+        // Held below the mark by another file, it is listed again as the entry
+        // the index holds is (the generation, size and time `reconcile` takes
+        // for the same file): nothing to read.
+        let current = self.index.file(object).is_some_and(|entry| {
+            entry.generation == row.stat.changed
+                && entry.length == row.stat.size
+                && entry.modified_ns == row.stat.mtime
+                && Some(&entry.path) == row.path.as_ref()
+        });
+        if current && !walk.pending.records.iter().any(|r| touches(r, object)) {
+            return Ok(true);
+        }
+        // Before the file is read: what is built from it, and what the batch
+        // holds already, stay within the batch's share of text.
+        if walk.pending.over_text(row.stat.size) {
+            self.flush(walk)?;
+        }
+        let mut built = self.file_records(row, &walk.pending, &mut walk.done);
+        // No room may be dead records: written anew once a walk, the file is
+        // as large as what is live, and the file is tried again.
+        if matches!(built, Err(Unread::Full)) && self.rewritten_for_room(walk)? {
+            built = self.file_records(row, &walk.pending, &mut walk.done);
+        }
+        let (records, read) = match built {
+            Ok(built) => {
                 self.tries.remove(&object);
-                records
+                built
             }
-            Err(()) => {
+            Err(Unread::Full) => {
+                walk.failed(row.stat.changed);
+                walk.unindexed += 1;
+                return Ok(false);
+            }
+            Err(Unread::HeldBack) => {
+                walk.failed(row.stat.changed);
+                return Ok(false);
+            }
+            Err(Unread::Failed) => {
                 let tries = self.tries.entry(object).or_default();
                 *tries += 1;
                 if *tries < MAX_TRIES {
@@ -175,16 +294,22 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                 }
                 self.tries.remove(&object);
                 walk.gave_up.push(row.path.clone().unwrap_or_default());
-                match walk.pending.indexed(object) {
+                let records = match walk.pending.indexed(object) {
                     true => {
                         walk.done.removed += 1;
                         Vec::from([Record::Remove { object }])
                     }
                     false => Vec::new(),
-                }
+                };
+                (records, 0)
             }
         };
-        self.push(walk, records)?;
+        self.push(walk, records, read)?;
+        // What was read, not what was listed, counts: a file may have grown
+        // since. The batch that passed its share goes now.
+        if walk.pending.text > BATCH_TEXT {
+            self.flush(walk)?;
+        }
         Ok(true)
     }
 
@@ -224,8 +349,15 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                     Vec::from([Record::Remove { object }])
                 }
                 // The very version indexed: after a fall back a file's generation
-                // may go back, and an older one is not the one indexed.
-                (Ok(()), Some(entry)) if entry.generation == row.stat.changed => {
+                // may go back, and an older one is not the one indexed; and one
+                // may come again for another write (kaifs counts from the
+                // generation it mounted at), so the file's size and time must
+                // be the indexed ones too.
+                (Ok(()), Some(entry))
+                    if entry.generation == row.stat.changed
+                        && entry.length == row.stat.size
+                        && entry.modified_ns == row.stat.mtime =>
+                {
                     walk.seen.insert(object);
                     if walk.pending.path_of(object) == Some(path) {
                         continue;
@@ -239,7 +371,7 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                     continue;
                 }
             };
-            self.push(walk, records)?;
+            self.push(walk, records, row.stat.size)?;
         }
         // What the index holds under the folder and the folder does not.
         let gone: Vec<u64> = walk
@@ -250,7 +382,7 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             .collect();
         for object in gone {
             walk.done.removed += 1;
-            self.push(walk, Vec::from([Record::Remove { object }]))?;
+            self.push(walk, Vec::from([Record::Remove { object }]), 0)?;
         }
         if read_all {
             for (object, path) in folders {
@@ -280,7 +412,7 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
                         .collect();
                     for object in gone {
                         walk.done.removed += 1;
-                        self.push(walk, Vec::from([Record::Remove { object }]))?;
+                        self.push(walk, Vec::from([Record::Remove { object }]), 0)?;
                     }
                 }
                 Err(_) => looked = false,
@@ -290,13 +422,14 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
     }
 
     /// The records that bring one changed file's entry up to date, or `Err` when
-    /// its bytes could not be read: its entry is then kept as it is.
+    /// its bytes could not be read or its vectors were held back: its entry is
+    /// then kept as it is.
     fn file_records(
         &mut self,
         row: &Changed,
         pending: &Pending,
         done: &mut Done,
-    ) -> Result<Vec<Record>, ()> {
+    ) -> Result<(Vec<Record>, u64), Unread> {
         let object = row.stat.object;
         let indexed = pending.indexed(object);
         let remove = |done: &mut Done| match indexed {
@@ -307,15 +440,31 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             false => Vec::new(),
         };
         let Some(path) = &row.path else {
-            return Ok(remove(done));
+            return Ok((remove(done), 0));
         };
         if self.scope.check(path).is_err() || row.stat.size > MAX_FILE {
             done.skipped += 1;
-            return Ok(remove(done));
+            return Ok((remove(done), 0));
+        }
+        // A file the index does not hold waits for room, unread when there is
+        // none: the index file stays under [`crate::MAX_INDEX`], and the index
+        // in memory, about three times it, with it.
+        if !indexed {
+            if !self.room_for(pending.encoded, 0) {
+                return Err(Unread::Full);
+            }
+            // Read, built and refused before, and not changed since: it waits for
+            // as much room as it needed, not read again to find that out.
+            let refused = self.refused.get(&object);
+            if refused.is_some_and(|&(changed, needed)| {
+                changed == row.stat.changed && !self.room_for(pending.encoded, needed)
+            }) {
+                return Err(Unread::Full);
+            }
         }
         let Ok(bytes) = self.files.read(path, MAX_FILE) else {
             done.failed += 1;
-            return Err(());
+            return Err(Unread::Failed);
         };
         let prepared = semindex::prepare(
             &self.scope,
@@ -327,14 +476,29 @@ impl<F: Files, S: Store, M: Models> Search<F, S, M> {
             &Estimate,
             self.embedder.as_deref_mut(),
         );
+        if self.held_back() {
+            done.failed += 1;
+            return Err(Unread::HeldBack);
+        }
         let Ok(prepared) = prepared else {
             done.skipped += 1;
-            return Ok(remove(done));
+            return Ok((remove(done), 0));
         };
+        if !indexed {
+            let add: usize = prepared.records.iter().map(frame_len).sum();
+            if !self.room_for(pending.encoded, add) {
+                if self.refused.len() >= MAX_REFUSED {
+                    self.refused.clear();
+                }
+                self.refused.insert(object, (row.stat.changed, add));
+                return Err(Unread::Full);
+            }
+            self.refused.remove(&object);
+        }
         done.files += 1;
         let mut records = pending.make_room(path, object);
         records.extend(prepared.records);
-        Ok(records)
+        Ok((records, bytes.len() as u64))
     }
 }
 
@@ -355,6 +519,10 @@ struct Walk {
     pending: Pending,
     seen: BTreeSet<u64>,
     gave_up: Vec<String>,
+    /// New files left out for want of room.
+    unindexed: usize,
+    /// The index file was written anew to make room.
+    rewritten: bool,
     failed_at: Option<u64>,
 }
 
@@ -366,12 +534,23 @@ impl Walk {
             pending: Pending::new(index),
             seen: BTreeSet::new(),
             gave_up: Vec::new(),
+            unindexed: 0,
+            rewritten: false,
             failed_at: None,
         }
     }
 
     fn failed(&mut self, changed: u64) {
         self.failed_at = Some(self.failed_at.map_or(changed, |at| at.min(changed)));
+    }
+}
+
+/// Whether `record` is about file `object`.
+fn touches(record: &Record, object: u64) -> bool {
+    match record {
+        Record::File { object: o, .. }
+        | Record::Chunk { object: o, .. }
+        | Record::Remove { object: o } => *o == object,
     }
 }
 
@@ -391,6 +570,10 @@ fn child(folder: &str, path: &str) -> Option<String> {
 struct Pending {
     records: Vec<Record>,
     files: usize,
+    /// Bytes of text the batch's files had, as read.
+    text: u64,
+    /// Bytes its records take in the index file.
+    encoded: usize,
     /// Each path's object, as the index holds them with this batch applied.
     paths: BTreeMap<String, u64>,
     /// Objects the index holds, with this batch applied.
@@ -402,6 +585,8 @@ impl Pending {
         Self {
             records: Vec::new(),
             files: 0,
+            text: 0,
+            encoded: 0,
             paths: index.files().map(|f| (f.path.clone(), f.object)).collect(),
             objects: index.files().map(|f| f.object).collect(),
         }
@@ -448,7 +633,13 @@ impl Pending {
         self.files > 0 && (self.files >= BATCH_FILES || self.records.len() + frames >= MAX_BATCH)
     }
 
-    fn add(&mut self, records: Vec<Record>) {
+    /// Whether a file of `size` bytes would take the batch past [`BATCH_TEXT`] of
+    /// text: one file alone is a batch however large.
+    fn over_text(&self, size: u64) -> bool {
+        self.files > 0 && self.text + size > BATCH_TEXT
+    }
+
+    fn add(&mut self, records: Vec<Record>, text: u64) {
         for record in &records {
             match record {
                 Record::File { object, path, .. } => {
@@ -463,8 +654,10 @@ impl Pending {
                 Record::Chunk { .. } => {}
             }
         }
+        self.encoded += records.iter().map(frame_len).sum::<usize>();
         if !records.is_empty() {
             self.files += 1;
+            self.text += text;
         }
         self.records.extend(records);
     }

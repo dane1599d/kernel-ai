@@ -27,6 +27,29 @@ pub const MAX_SUMMARY: usize = 80;
 pub const MAX_LICENCE: usize = 64;
 /// The most grants one row names.
 pub const MAX_GRANTS: usize = 16;
+/// An agent row's one grant is `actions:<n>`, how many actions its manifest
+/// names (at most [`MAX_AGENT_ACTIONS`], kaiagent's own cap): the patterns
+/// themselves (`notes_*`) fit no grant, and the card shows them, not the row.
+pub const AGENT_ACTIONS: &str = "actions:";
+pub const MAX_AGENT_ACTIONS: usize = 32;
+
+/// An agent row's grant for `actions` actions.
+pub fn agent_grant(actions: usize) -> String {
+    format!("{AGENT_ACTIONS}{actions}")
+}
+
+/// The count an agent row's grants hold: exactly one [`agent_grant`].
+pub fn agent_actions(grants: &[String]) -> Option<usize> {
+    let [grant] = grants else {
+        return None;
+    };
+    let n = grant.strip_prefix(AGENT_ACTIONS)?;
+    let plain = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let n: usize = (plain && (n == "0" || !n.starts_with('0')))
+        .then(|| n.parse().ok())
+        .flatten()?;
+    (n <= MAX_AGENT_ACTIONS).then_some(n)
+}
 
 /// Where a row's package is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +87,7 @@ pub struct Row {
     pub place: Place,
     pub name: String,
     pub version: Version,
-    /// `app`, `data`, `model` or `linux-layer`.
+    /// `app`, `data`, `model`, `linux-layer` or `agent`.
     pub kind: String,
     pub size: u64,
     pub licence: String,
@@ -127,11 +150,11 @@ pub fn rows(installed: &[Index], image: &[Index], mirror: &[Index]) -> Vec<Row> 
     out
 }
 
-/// Characters that reorder or hide the text around them: the bidirectional
-/// controls and the zero-width ones. A summary drawn as data loses them, so it
+/// Characters that reorder or hide the text around them
+/// ([`textsafe::draws_nothing`]). A summary drawn as data loses them, so it
 /// shows what it says.
 pub(crate) fn reorders(c: char) -> bool {
-    matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+    textsafe::draws_nothing(c)
 }
 
 /// `text` made safe to draw as one row's summary: printable ASCII and other
@@ -206,6 +229,21 @@ pub fn page(rows: &[Row], offset: usize, max: usize) -> String {
     out
 }
 
+/// The whole catalogue: `ask` sends `pkg` one request, and each page is asked
+/// for from the rows already had until one holds none.
+pub fn read(mut ask: impl FnMut(&str) -> Result<String, String>) -> Result<Vec<Row>, String> {
+    let mut rows = Vec::new();
+    while rows.len() < MAX_ROWS {
+        let page = parse(&ask(&format!("catalog {}", rows.len()))?)?;
+        if page.is_empty() {
+            break;
+        }
+        rows.extend(page);
+    }
+    rows.truncate(MAX_ROWS);
+    Ok(rows)
+}
+
 /// A `kai-catalog 1` answer, read strictly: any field out of shape fails the
 /// whole answer, so the sheet never draws a row it half understood.
 pub fn parse(text: &str) -> Result<Vec<Row>, String> {
@@ -244,7 +282,7 @@ fn row(line: &str) -> Result<Row, String> {
     let place = Place::parse(place).ok_or_else(|| format!("no place {place:?}"))?;
     valid_name(name).map_err(|why| format!("{name:?}: {why}"))?;
     let version = Version::parse(version).map_err(|why| format!("{name}: {why}"))?;
-    if !matches!(kind, "app" | "data" | "model" | "linux-layer") {
+    if !matches!(kind, "app" | "data" | "model" | "linux-layer" | "agent") {
         return Err(format!("{name}: no kind {kind:?}"));
     }
     let plain = !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit());
@@ -270,6 +308,11 @@ fn row(line: &str) -> Result<Row, String> {
     };
     if grants.len() > MAX_GRANTS || !grants.iter().all(grant_ok) {
         return Err(format!("{name}: bad grants"));
+    }
+    if kind == "agent" && agent_actions(&grants).is_none() {
+        return Err(format!(
+            "{name}: an agent row's grant is its count of actions"
+        ));
     }
     let installed = match installed {
         "-" => None,
@@ -314,6 +357,31 @@ mod tests {
             sha: [0; 32],
             size: 74_510,
         }
+    }
+
+    #[test]
+    fn the_whole_catalogue_is_read_page_by_page() {
+        let all: Vec<Row> = ["files", "notes", "paint"]
+            .iter()
+            .map(|name| Row::of(Place::Installed, &index(name, "1.0.0"), None))
+            .collect();
+        let one = page(&all[..1], 0, usize::MAX).len();
+        let mut asked = Vec::new();
+        let got = read(|request| {
+            asked.push(request.to_string());
+            let offset = request.strip_prefix("catalog ").unwrap().parse().unwrap();
+            // Room for one row a page.
+            Ok(page(&all, offset, one + 2))
+        });
+        assert_eq!(got, Ok(all.clone()));
+        assert_eq!(asked, ["catalog 0", "catalog 1", "catalog 2", "catalog 3"]);
+        // A page that fails, or is no catalogue, fails the read: no half list.
+        let fails = |request: &str| match request {
+            "catalog 0" => Ok(page(&all, 0, one + 2)),
+            _ => Err(String::from("gone")),
+        };
+        assert_eq!(read(fails), Err("gone".into()));
+        assert!(read(|_| Ok("err no store".into())).is_err());
     }
 
     #[test]
@@ -430,6 +498,9 @@ mod tests {
         assert!(!rows[0].summary.contains(['\t', '\n']));
         assert_eq!(summary_of("a\u{7}b\tc"), "ab c");
         assert_eq!(summary_of("safe \u{202E}txt.exe\u{200B}"), "safe txt.exe");
+        // textsafe's list: the soft hyphen, a variation selector, the Hangul
+        // filler and the tag characters too.
+        assert_eq!(summary_of("a\u{AD}b\u{FE0F}c\u{3164}d\u{E0041}e"), "abcde");
         assert_eq!(summary_of(&"é".repeat(60)).len(), 80);
     }
 

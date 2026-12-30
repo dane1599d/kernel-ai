@@ -81,8 +81,8 @@ fn a_disk_filled_by_growth_can_still_be_emptied_through_fs() {
 
 /// The tiers each request gets: all of the reserve only for work that frees
 /// space at once, half for a trash or a truncate, none for growth or a Sync
-/// outside an action, and an action's commit (by Commit or its owner's Sync)
-/// the least of its changes'.
+/// (its owner's, in an action, is refused), and an action's Commit the least
+/// of its changes'.
 #[test]
 fn each_request_gets_its_tier_and_a_commit_the_least_of_its_actions() {
     let mut disk = MemDisk::new(2 * 1024);
@@ -109,12 +109,12 @@ fn each_request_gets_its_tier_and_a_commit_the_least_of_its_actions() {
     assert_eq!(tier(&mut c, ALICE, sealed_push), Spend::Keep);
     assert_eq!(tier(&mut c, ALICE, Request::Sync), Spend::Keep);
     assert_eq!(tier(&mut c, ALICE, write()), Spend::Keep);
-    // An action of trashes and truncates commits at half; Bob's Sync in it,
-    // which is not his, keeps to the reserve.
+    // An action of trashes and truncates commits at half. A Sync in it keeps
+    // to the reserve, Alice's (refused) as Bob's, and leaves her tier alone.
     assert_eq!(home(&mut c, Request::Begin { action: 1 }), Reply::Done);
     tier(&mut c, ALICE, trash());
     tier(&mut c, ALICE, truncate());
-    assert_eq!(tier(&mut c, ALICE, Request::Sync), Spend::Half);
+    assert_eq!(tier(&mut c, ALICE, Request::Sync), Spend::Keep);
     assert_eq!(tier(&mut c, BOB, Request::Sync), Spend::Keep);
     assert_eq!(tier(&mut c, ALICE, Request::Commit), Spend::Half);
     assert_eq!(home(&mut c, Request::Abort), Reply::Done);
@@ -357,4 +357,41 @@ fn a_shared_memory_push_keeps_the_reserve() {
     let push = Request::SealedPushShm { len: 4096 };
     let tier = c.server.spends_reserve(ALICE, &push, changes(&push));
     assert_eq!(tier, Spend::Keep);
+}
+
+/// H3-9: a disk that stays under a tenth free with nothing to free does not
+/// run a whole GC pass and an empty commit on every idle tick; a client's
+/// commit arms the next pass, which still gives space back.
+#[test]
+fn a_full_disk_with_nothing_to_free_goes_quiet() {
+    let mut disk = MemDisk::new(2 * 1024);
+    let (mut c, _) = Client::start(&mut disk);
+    let made = fill(&mut c);
+    assert!(c.server.fs().space_low());
+    // What the fill freed waits out its two commits first.
+    for tick in 0..4u64 {
+        c.server.idle(1_000_000 + tick);
+    }
+    let (generation, space) = (c.server.generation(), c.server.fs().space());
+    for tick in 0..100u64 {
+        c.server.idle(2_000_000 + tick * 100_000_000);
+    }
+    let commits = c.server.generation() - generation;
+    assert!(commits <= 1, "{commits} commits in 100 quiet ticks");
+    assert_eq!(c.server.fs().space(), space);
+    // A change arms the pass again: what an emptied trash frees comes back.
+    let trash = Request::Trash {
+        name: made[0].clone(),
+    };
+    assert_eq!(home(&mut c, trash), Reply::Done);
+    let emptied = home(&mut c, Request::EmptyTrash);
+    assert!(matches!(emptied, Reply::Emptied { .. }), "{emptied:?}");
+    // Its freed block waits out two commits: the quiet disk must not keep it.
+    assert!(c.server.fs.io.alloc.has_pending());
+    let emptied_at = c.server.generation();
+    for tick in 0..4u64 {
+        c.server.idle(20_000_000_000 + tick);
+    }
+    assert!(c.server.generation() > emptied_at);
+    assert!(!c.server.fs.io.alloc.has_pending());
 }

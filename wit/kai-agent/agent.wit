@@ -9,7 +9,7 @@
 /// calls are `kai:app` effects, which go through the agent core's one door
 /// (`agentcore::execute`) under the agent's name and its manifest's `actions`
 /// ceiling, so tiers, the action log and undo are the OS's.
-package kai:agent@0.1.0;
+package kai:agent@0.1.1;
 
 interface model {
     /// Prompts the model with `text` for at most `max-tokens` tokens of answer
@@ -127,11 +127,24 @@ interface run {
 /// An agent package's component. It logs and reads the clock as an app does,
 /// and its only way to act is `kai:app` effects. From P3 the host caps each
 /// agent's log lines per minute, so a background agent cannot flood the log.
+///
+/// From 0.1.1 it may fetch over HTTPS (`kai:net`), on the network its
+/// manifest's `net` line names and no other (P5 task 14). The install card
+/// named those hosts and the bytes a day, and the person's Allow there is the
+/// grant (P5 plan question 10), so no host is asked about again: a host, or
+/// a redirect's host, outside them is refused by its name. Every byte, TLS
+/// included, counts against the manifest's bytes a day; past them each
+/// request is refused by its host's name until the next day. An agent whose
+/// manifest says `net none` is refused every request.
 world agent {
     import kai:app/log@0.1.0;
     import kai:app/clock@0.1.0;
     import kai:app/effects@0.1.0;
     import model;
     import memory;
+    @since(version = 0.1.1)
+    import kai:net/http@0.1.0;
     export run;
+    @since(version = 0.1.1)
+    export kai:net/responses@0.1.0;
 }

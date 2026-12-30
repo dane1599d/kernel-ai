@@ -198,7 +198,7 @@ pub fn publish(
 /// (ADR 0001 D9's `kai-app 1`) names it `name` once and holds only `id` and
 /// `abi` lines, no `use` or `expose`. A build on plain `kai:app/component` has
 /// none, and is an artifact only.
-fn is_app(artifact: &[u8], name: &str) -> Result<(), String> {
+pub fn is_app(artifact: &[u8], name: &str) -> Result<(), String> {
     let section = livecore::artifact::custom_section(artifact, APP_SECTION)?
         .ok_or_else(|| format!("{name} has no {APP_SECTION}: only apps install from local"))?;
     let text = core::str::from_utf8(section).map_err(|_| "its kai.app is not text")?;
@@ -444,6 +444,14 @@ impl Source for Held<'_> {
 /// The longest request `pkg` takes on its endpoint, `local`'s included: a
 /// longer one is refused whole, never cut short (C on #626).
 pub const MAX_REQUEST: usize = 128;
+
+/// Whether `pkg` serves on after a receive on its endpoint failed with
+/// `error`. Only NotFound (no RECV_H) and Permission (no `serve` in its plan
+/// line) mean there is nothing to serve; any other failure, NoMemory copying
+/// a queued request say, is one receive gone wrong (H3-12).
+pub fn serves_on(error: kabi::Error) -> bool {
+    !matches!(error, kabi::Error::NotFound | kabi::Error::Permission)
+}
 
 /// `local <component> sha256 <hex>`: the shell's ask to install the artifact
 /// it moves, only if its bytes have that SHA-256.
@@ -838,5 +846,25 @@ mod tests {
         let back = format!("switch-back {} {}", u64::MAX, u64::MAX);
         assert!(back.len() <= MAX_REQUEST);
         assert!(format!("local-next {name}").len() <= MAX_REQUEST);
+    }
+
+    /// H3-12: only an endpoint `pkg` cannot serve ends its serving; any
+    /// other failed receive is tried again.
+    #[test]
+    fn only_no_endpoint_ends_serving() {
+        use kabi::Error;
+        for stops in [Error::NotFound, Error::Permission] {
+            assert!(!serves_on(stops), "{stops:?}");
+        }
+        let again = [
+            Error::NoMemory,
+            Error::Busy,
+            Error::Woken,
+            Error::Dead,
+            Error::Fault,
+        ];
+        for error in again {
+            assert!(serves_on(error), "{error:?}");
+        }
     }
 }

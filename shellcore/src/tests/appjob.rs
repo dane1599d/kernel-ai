@@ -11,14 +11,14 @@ const SOURCE: &str = "#include <kaiapp.h>\nstruct state { I64 left; };\n";
 const TIMER: &str =
     r#"{"name":"app_build","arguments":{"name":"timer","request":"a countdown timer"}}"#;
 
-fn app() -> Result<Answer, AnswerError> {
+pub(super) fn app() -> Result<Answer, AnswerError> {
     Ok(Answer {
         summary: String::from("A countdown timer."),
         script: String::from(SOURCE),
     })
 }
 
-fn built() -> CcBuilt {
+pub(super) fn built() -> CcBuilt {
     CcBuilt {
         app: true,
         bytes: 9_216,
@@ -31,7 +31,7 @@ fn built() -> CcBuilt {
 
 /// A shell on a host that asks off the line, whose model calls `app_build`
 /// for the timer, then writes `cards`.
-fn background(cards: Vec<Result<Answer, AnswerError>>) -> (Rc<FakeHost>, Shell) {
+pub(super) fn background(cards: Vec<Result<Answer, AnswerError>>) -> (Rc<FakeHost>, Shell) {
     let host = FakeHost::new();
     host.background.set(true);
     host.calls
@@ -43,7 +43,7 @@ fn background(cards: Vec<Result<Answer, AnswerError>>) -> (Rc<FakeHost>, Shell) 
 }
 
 /// The model answers what is in flight, and the shell goes on.
-fn answer(host: &FakeHost, shell: &mut Shell) -> Option<crate::PanelResult> {
+pub(super) fn answer(host: &FakeHost, shell: &mut Shell) -> Option<crate::PanelResult> {
     host.answered.set(true);
     shell.app_poll()
 }

@@ -441,3 +441,63 @@ fn a_top_level_target_is_never_a_delegations() {
     let list = updater.top_level_target("list.chunks").unwrap().unwrap();
     assert_eq!(list.length, b"the list".len() as u64);
 }
+
+/// A cache that notes every key it is given.
+#[derive(Default)]
+struct Noting {
+    kept: Memory,
+    keys: Vec<String>,
+}
+
+impl kaituf::updater::Cache for Noting {
+    fn load(&mut self, role: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.keys.push(role.into());
+        self.kept.load(role)
+    }
+
+    fn save(&mut self, role: &str, bytes: &[u8]) -> Result<(), Error> {
+        self.keys.push(role.into());
+        self.kept.save(role, bytes)
+    }
+}
+
+#[test]
+fn a_delegated_role_is_never_cached_where_a_top_level_one_is() {
+    use kaituf::updater::Cache;
+    let mut repo = Repo::new();
+    repo.delegate("targets", "./timestamp", Signer::ed25519(70), &["*"], false);
+    repo.delegate(
+        "targets",
+        "plain-name_1",
+        Signer::ed25519(71),
+        &["p/*"],
+        false,
+    );
+    repo.add_artifact("./timestamp", "x", b"x");
+    repo.add_artifact("plain-name_1", "p/y", b"y");
+    repo.publish(&["./timestamp", "plain-name_1", "targets"]);
+    let mut cache = Noting {
+        kept: fresh(&repo),
+        keys: Vec::new(),
+    };
+    let mut remote = Served {
+        repo: &repo,
+        log: Vec::new(),
+    };
+    let mut updater = Updater::new(&mut remote, &mut cache, NOW).unwrap();
+    updater.refresh().unwrap();
+    assert!(updater.target("x").unwrap().is_some());
+    assert!(updater.target("p/y").unwrap().is_some());
+    drop(updater);
+    assert!(
+        cache.keys.iter().all(|k| !k.contains('/')),
+        "{:?}",
+        cache.keys
+    );
+    // A name that works today is still kept under itself.
+    assert!(cache.keys.iter().any(|k| k == "plain-name_1"));
+    // The cached timestamp is still the timestamp.
+    let kept = cache.load("timestamp").unwrap().unwrap();
+    let kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+    assert_eq!(kept["signed"]["_type"], "timestamp");
+}

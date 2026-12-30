@@ -137,6 +137,9 @@ struct Pool {
 struct Screen {
     info: DisplayInfo,
     address: u64,
+    /// The `Shm` handle `DISPLAY_CLAIM` minted. Every claim mints a new one, and
+    /// only a close frees its table slot (H6-21).
+    shm: Handle,
 }
 
 struct State {
@@ -149,8 +152,8 @@ struct State {
     /// each with the hashes of the rows of its picture then
     /// (`frame::wheel_rows`) and how many more pictures to check
     /// (`WHEEL_PICTURES` at first): the first picture of one is logged, and
-    /// whether any of them scrolled, which tells a boot case the app took the
-    /// wheel and moved its content.
+    /// each that scrolled or did not, a line apiece, which tells a boot case
+    /// the app took the wheel and moved its content.
     wheeled: Vec<(WindowId, Vec<u64>, usize)>,
     frame: Image,
     /// Which window's content was painted last at each px of `frame`, 0 for
@@ -218,8 +221,11 @@ struct State {
     too_long: Option<u64>,
     /// When the ask box was last read.
     asked_ms: u64,
-    /// Frames as last logged, to report moves and closes once.
-    known: Vec<(WindowId, Rect)>,
+    /// Frames and whether minimized, as last logged, to report moves,
+    /// minimizes, restores and closes once.
+    known: Vec<(WindowId, Rect, bool)>,
+    /// Whether the Kai pane was open when last logged.
+    pane_shown: bool,
     focus: Focus,
     /// What standing instructions hear about: window events and idle.
     watch: Watch,
@@ -247,9 +253,11 @@ fn main() -> i32 {
     let mut painted_in = Appearance::default();
     let mut theme_name = Appearance::default().theme.clone();
     let mut look_text = Appearance::default().encode();
+    // The Kai pane and the apps' queues outlive a lost screen (H3-25).
+    let mut kept = deskcore::kept::Kept::default();
     loop {
         let Some(screen) = claim(painter.palette()) else {
-            if !wait_for_screen() {
+            if !wait_for_screen(None) {
                 return 1;
             }
             continue;
@@ -269,6 +277,7 @@ fn main() -> i32 {
         let scale = deskcore::scale::for_screen(screen.info.width, width_mm);
         let width = deskcore::upscale::logical(screen.info.width as i32, scale);
         let height = deskcore::upscale::logical(screen.info.height as i32, scale);
+        let carried = kept.for_claim();
         let mut state = State {
             desk: Desk::new(width, height),
             clients: Vec::new(),
@@ -291,15 +300,15 @@ fn main() -> i32 {
             log_wheel: logs_wheel(),
             key_logged: false,
             log_bar: logs_bar(),
-            panel: Panel::new(),
-            chat: Chat::default(),
+            panel: carried.panel,
+            chat: carried.chat,
             start: None,
-            effects: effects::Queue::default(),
-            running: deskcore::running::Running::default(),
-            files: deskcore::files::Files::default(),
-            settings: settings::Queue::default(),
-            net: deskcore::net_wire::Queue::default(),
-            models: settings::Queue::default(),
+            effects: carried.effects,
+            running: carried.running,
+            files: carried.files,
+            settings: carried.settings,
+            net: carried.net,
+            models: carried.models,
             agent: deskcore::agent::Agent::default(),
             ticked_ms: 0,
             card: None,
@@ -307,6 +316,7 @@ fn main() -> i32 {
             too_long: None,
             asked_ms: 0,
             known: Vec::new(),
+            pane_shown: false,
             focus: Focus::Nothing,
             watch: Watch::new(now_ms()),
             lease: Lease::new(),
@@ -325,7 +335,16 @@ fn main() -> i32 {
                 screen.info.width, screen.info.height
             );
         }
-        let result = run(&mut state, &screen);
+        let Some(back) = run(&mut state, &screen) else {
+            return 1;
+        };
+        let _ = sys::shm_unmap(screen.address);
+        let _ = sys::handle_close(screen.shm);
+        println!("desktop: lost the screen to the console");
+        if !back && !wait_for_screen(Some(&mut state)) {
+            return 1;
+        }
+        println!("desktop: the screen is back");
         // The clients' pools go with this connection's state; they greet again.
         for pool in &state.pools {
             pools::release(pool);
@@ -335,15 +354,21 @@ fn main() -> i32 {
         appearance = state.appearance;
         theme_name = state.theme_name;
         look_text = state.look_text;
-        let Some(back) = result else {
-            return 1;
+        kept = deskcore::kept::Kept {
+            panel: state.panel,
+            chat: state.chat,
+            effects: state.effects,
+            running: state.running,
+            files: state.files,
+            settings: state.settings,
+            net: state.net,
+            models: state.models,
         };
-        let _ = sys::shm_unmap(screen.address);
-        println!("desktop: lost the screen to the console");
-        if !back && !wait_for_screen() {
-            return 1;
-        }
-        println!("desktop: the screen is back");
+        // The draft's length, never its text: the line is the person's.
+        println!(
+            "desktop: the Kai pane came back with a {}-character line",
+            kept.panel.text().chars().count()
+        );
     }
 }
 
@@ -352,12 +377,15 @@ fn main() -> i32 {
 fn claim(palette: &Palette) -> Option<Screen> {
     let mut info = DisplayInfo::default();
     let shm = sys::display_claim(&mut info).ok()?;
-    let address = sys::shm_map(shm, true).ok()?;
+    let Ok(address) = sys::shm_map(shm, true) else {
+        let _ = sys::handle_close(shm);
+        return None;
+    };
     if info.cursor != 0 {
         let _ = sys::display_cursor(&arrow(palette), (0, 0));
         let _ = sys::display_cursor_move(info.width / 2, info.height / 2);
     }
-    Some(Screen { info, address })
+    Some(Screen { info, address, shm })
 }
 
 /// Serves until the screen is taken: `Some(back)` then, `back` when the same
@@ -376,6 +404,9 @@ fn run(state: &mut State, screen: &Screen) -> Option<bool> {
             return None;
         };
         for (at, event) in events[..n].iter().enumerate() {
+            if event.kind == Kind::Screen && event.value == kabi::input::INPUT_LOST {
+                println!("desktop: the kernel dropped input; a release may be lost");
+            }
             if event.kind == Kind::Screen && event.value == 0 {
                 let back = events[at + 1..n]
                     .iter()
@@ -384,10 +415,7 @@ fn run(state: &mut State, screen: &Screen) -> Option<bool> {
             }
             input(state, screen, event);
         }
-        let mut info = RecvInfo::default();
-        if let Ok(len) = sys::recv_h(&mut request, CLIENT_WAIT_MS, &mut info) {
-            serve(state, screen, &request[..len.min(request.len())], &info);
-        }
+        receive(state, Some(screen), &mut request);
         report(state);
         post_events(state);
         refresh_bar(state);
@@ -398,6 +426,14 @@ fn run(state: &mut State, screen: &Screen) -> Option<bool> {
         lease(state);
         theme(state, screen);
         draw(state, screen);
+    }
+}
+
+/// Serves the next client's message, if one comes within [`CLIENT_WAIT_MS`].
+fn receive(state: &mut State, screen: Option<&Screen>, request: &mut [u8]) {
+    let mut info = RecvInfo::default();
+    if let Ok(len) = sys::recv_h(request, CLIENT_WAIT_MS, &mut info) {
+        serve(state, screen, &request[..len.min(request.len())], &info);
     }
 }
 

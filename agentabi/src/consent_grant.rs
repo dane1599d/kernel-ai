@@ -15,13 +15,14 @@
 //!    contiguous run of the line's words, in order, lower case, each once,
 //!    joined by `/`: no query, no other character.
 //! 4. One such fetch in a plan, and none in a loop (the shell's plan lists a
-//!    looped call twice): any more asks.
+//!    looped call twice): any more asks. One fetch holds one such host: a
+//!    call with two (two host arguments, or two items of a list) asks too.
 //!
 //! What still leaks: which host of the app's grants, and which run of up to
 //! three of the user's own words, a plan picked.
 
 use super::{Call, Decision, Label, Value, Why, Word, negated, value_of};
-use crate::{Action, ArgType, Tier};
+use crate::{Action, Tier, is_host};
 use alloc::string::String;
 use alloc::vec::Vec;
 use nethosts::Grounding;
@@ -104,12 +105,6 @@ const NEGATING_STARTS: &[&str] = &["avoid", "forbid", "prohibit"];
 /// "I'm disconnected", "airplane mode".
 const OFFLINE_WORDS: &[&str] = &["disconnected", "unplugged", "airplane", "aeroplane"];
 
-/// Auxiliaries that, with `nt` and no apostrophe, negate: "dont", "isnt".
-const AUXILIARIES: &[&str] = &[
-    "do", "does", "did", "is", "are", "was", "were", "has", "have", "had", "ca", "wo", "should",
-    "could", "would", "must", "need", "ai", "might", "dare",
-];
-
 /// A word that negates, for a grant.
 fn negating(text: &str) -> bool {
     super::NEGATIONS.contains(&text)
@@ -119,7 +114,7 @@ fn negating(text: &str) -> bool {
         || text.ends_with("n't")
         || text
             .strip_suffix("nt")
-            .is_some_and(|stem| AUXILIARIES.contains(&stem))
+            .is_some_and(|stem| super::NT_AUXILIARIES.contains(&stem))
 }
 
 /// A word in a clause that negates, for a grant.
@@ -143,19 +138,28 @@ fn phrase_at(words: &[Word], at: usize, phrase: &[&str]) -> bool {
 /// row's cues) and any word that negates, before or after it. A question's
 /// sentence runs on into its answer: "search online? no, just guess".
 fn offline_said(words: &[Word], row: &Action) -> bool {
+    offline_said_by(words, |w| {
+        row.cues
+            .iter()
+            .any(|cue| cue.split(' ').any(|c| c == w.text))
+    })
+}
+
+/// [`offline_said`] in the network's own words only: no row's cue, so "list
+/// my notes, not the archived ones" says nothing of the network.
+pub(super) fn network_offline_said(words: &[Word]) -> bool {
+    offline_said_by(words, |_| false)
+}
+
+/// [`offline_said`], with `cue` the words heard beside the network's own.
+fn offline_said_by(words: &[Word], cue: impl Fn(&Word) -> bool) -> bool {
     let off = words.iter().enumerate().any(|(at, w)| {
         w.text.starts_with("offline")
             || OFFLINE_WORDS.contains(&w.text.as_str())
             || (w.text == "off" && phrase_at(words, at + 1, &["line"]))
             || (w.text == "off" && phrase_at(words, at + 1, &["grid"]))
     });
-    let hint = |w: &Word| {
-        NET_HINTS.iter().any(|start| w.text.starts_with(start))
-            || row
-                .cues
-                .iter()
-                .any(|cue| cue.split(' ').any(|c| c == w.text))
-    };
+    let hint = |w: &Word| NET_HINTS.iter().any(|start| w.text.starts_with(start)) || cue(w);
     off || words.iter().filter(|w| hint(w)).any(|w| {
         let answered = |n: &Word| w.sentence_asks && n.sentence == w.sentence + 1;
         words
@@ -226,7 +230,7 @@ fn app_word(app: &str) -> bool {
 fn digits_in(row: &Action, call: &Call) -> bool {
     row.args
         .iter()
-        .filter(|arg| !matches!(arg.ty, ArgType::Host))
+        .filter(|arg| !is_host(&arg.ty))
         .filter_map(|arg| value_of(call, arg.name))
         .any(|value| value.text.bytes().any(|b| b.is_ascii_digit()))
 }
@@ -274,7 +278,7 @@ fn path_ok(words: &[Word], text: &str) -> bool {
 fn arguments_ok(words: &[Word], row: &Action, call: &Call) -> bool {
     row.args
         .iter()
-        .filter(|arg| !matches!(arg.ty, ArgType::Host))
+        .filter(|arg| !is_host(&arg.ty))
         .filter_map(|arg| value_of(call, arg.name))
         .all(|value: Value| {
             // `path_ok` refuses `UNKNOWN` too; it is said here outright so an
@@ -285,19 +289,23 @@ fn arguments_ok(words: &[Word], row: &Action, call: &Call) -> bool {
         })
 }
 
-/// The apps that hold a grant for a host of `call`.
-fn holders(net: &Grounding, row: &Action, call: &Call) -> Vec<String> {
-    row.args
-        .iter()
-        .filter(|arg| matches!(arg.ty, ArgType::Host))
-        .filter_map(|arg| value_of(call, arg.name))
-        .filter_map(|value| nethosts::Host::parse(value.text).ok())
-        .flat_map(|host| net.granted.holders(&host))
-        .collect()
+/// The apps that hold a grant for `host`: only its own holders' words ask
+/// for it, never those of another host the call holds.
+fn holders(net: &Grounding, host: &str) -> Vec<String> {
+    nethosts::Host::parse(host)
+        .map(|host| net.granted.holders(&host))
+        .unwrap_or_default()
 }
 
-/// The decision for a read whose host only a grant grounds.
-pub(super) fn read(words: &[Word], net: &Grounding, row: &Action, call: &Call) -> Decision {
+/// The decision for a read whose hosts `granted` only a grant grounds (at
+/// least one).
+pub(super) fn read(
+    words: &[Word],
+    net: &Grounding,
+    row: &Action,
+    call: &Call,
+    granted: &[&str],
+) -> Decision {
     // The line's own word comes first: no rule waives it (ADR 0002 D3).
     if offline_said(words, row) {
         return Decision::new(Tier::Ask, Why::GrantOffline);
@@ -307,7 +315,11 @@ pub(super) fn read(words: &[Word], net: &Grounding, row: &Action, call: &Call) -
         Label::System => return Decision::new(Tier::Ask, Why::GrantSteered(SYSTEM)),
         Label::Literal => {}
     }
-    if !online_asked(words, row, call, &holders(net, row, call)) {
+    // Rule 4 within one call: each grant-only host is a fetch of its own.
+    let [host] = granted else {
+        return Decision::new(Tier::Ask, Why::GrantMany);
+    };
+    if !online_asked(words, row, call, &holders(net, host)) {
         return Decision::new(Tier::Ask, Why::Ungrounded);
     }
     if !arguments_ok(words, row, call) {

@@ -24,6 +24,20 @@ pub const CUT_OFF: &str = " (cut off)";
 /// What `ask`, `:why` and plain-English requests say when there is neither a
 /// model on the `kai-model` disk nor an LLM server.
 pub const NO_MODEL: &str = "No AI model is set up. Everything else works; type :setup";
+/// What `:setup` prints: how a model reaches a downloaded image, then one built
+/// from source.
+pub const SETUP: &[&str] = &[
+    "Kernel AI needs one model file, a GGUF; the default is qwen3-4b-2507 (2.5 GB).",
+    "With a downloaded release, give the VM that file as a second, read-only disk. If the release",
+    "signs its models, give the disk the serial kai-import, start, and type:",
+    "  models import                 checks the file and stores it; models shows when it is done",
+    "  models use qwen3-4b-2507      runs it from the next restart",
+    "If models import answers that this release signs no models, give the disk the serial kai-model",
+    "instead: the model on it runs from the next start.",
+    "From the source tree, on the host PC: cargo xtask setup, then the run command it prints.",
+    "The model runs on this computer's CPU, inside Kernel AI; questions go nowhere else.",
+    "Answers take seconds with KVM or WHPX, and minutes when QEMU emulates the CPU.",
+];
 
 /// Who wrote a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -133,6 +147,23 @@ mod tests {
             text: String::from(text),
             cut_off: false,
         }
+    }
+
+    /// `:setup` names the catalog's default model, with its size, and no other.
+    #[test]
+    fn setup_names_the_default_model_alone() {
+        let catalog = include_str!("../../xtask/models.json");
+        let catalog: serde_json::Value = serde_json::from_str(catalog).unwrap();
+        let text = SETUP.join("\n");
+        for model in catalog["models"].as_array().unwrap() {
+            let id = model["id"].as_str().unwrap();
+            assert_eq!(text.contains(id), catalog["default"] == id, "{id}");
+            if catalog["default"] == id {
+                let gb = model["size"].as_f64().unwrap() / 1e9;
+                assert!(text.contains(&format!("{id} ({gb:.1} GB)")), "{gb}");
+            }
+        }
+        assert!(SETUP.iter().all(|line| line.len() <= 100));
     }
 
     #[test]

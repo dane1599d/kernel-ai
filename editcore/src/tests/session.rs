@@ -120,7 +120,7 @@ fn undo_takes_back_up_to_32_edits_and_reset_drops_them_all() {
     }
     assert!(!session.undo());
     assert_eq!(lib_text(&session), "edit 2\nline 2\nline 3\n");
-    session.reset();
+    session.reset().unwrap();
     assert_eq!(lib_text(&session), original);
     assert!(!session.changed());
 }

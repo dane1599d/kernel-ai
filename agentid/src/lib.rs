@@ -14,6 +14,7 @@
 //!   good once, for the agent and row that asked while it is still on the roster.
 //! - [`stamp`]: the `agent=<name>` of every `actlog 2` entry, `undo <agent>`'s pick,
 //!   and `kai` for a record that has none.
+//! - [`badgefile`]: `kai-agents 1`, the next badge, saved before it is minted.
 //!
 //! The kernel delivers the badge and the compositor marks the input; this crate holds
 //! the rules both feed. `no_std` + `alloc` and host-tested only: nothing in the OS uses
@@ -26,6 +27,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod asks;
+pub mod badgefile;
 mod digest;
 pub mod door;
 pub mod goalgrant;
@@ -43,6 +45,7 @@ pub use goalgrant::{GrantRefused, INSTALL_ROWS, MAX_GOAL_GRANTS};
 pub use mark::{Line, Mark, Source};
 pub use name::{BadName, Name};
 pub use roster::{
-    Agent, AgentId, Builtin, Caller, InstallError, Kind, MAX_PACKAGED, Roster, UnknownBadge,
+    Agent, AgentId, Builtin, Caller, FIRST_PACKAGED, InstallError, Kind, MAX_PACKAGED, Roster,
+    UnknownBadge,
 };
 pub use stamp::{FieldError, Stamp, last_live, read_field};

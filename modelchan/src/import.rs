@@ -36,6 +36,16 @@ pub struct Imported {
     pub fnv: u64,
 }
 
+/// How long an import reads on between two looks for a request.
+const PASS_NS: u64 = 50_000_000;
+
+/// One pass of an import: `step` for as long as it says more is ready, until
+/// [`PASS_NS`] by the clock `now`. The caller then looks for a request.
+pub fn pass(now: impl Fn() -> u64, mut step: impl FnMut() -> bool) {
+    let end = now().saturating_add(PASS_NS);
+    while step() && now() < end {}
+}
+
 /// An import from a disk of `disk` bytes, held to `signed`: the one target it
 /// can hold, or why it is not read at all.
 pub fn start(signed: &[Signed], disk: u64) -> Result<Importing, Refusal> {

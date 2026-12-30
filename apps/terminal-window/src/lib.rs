@@ -9,10 +9,6 @@
 //! Effects and the app's reply to them run in a transaction (`Host::serve_with`
 //! for a window's input, a request for an action), so only calls can queue
 //! them: the window opens in `init` and nothing is asked for until a call.
-//!
-//! The window is presented here rather than by `comp_ui_bind::Shown`: the input
-//! line keeps what a person typed in the window's field between trees, and the
-//! scrollback has a row a line, so the diff must be quick and must know that.
 
 #![cfg_attr(target_family = "wasm", no_std)]
 
@@ -26,17 +22,14 @@ use alloc::vec::Vec;
 use comp_terminal::Terminal;
 use comp_terminal::os::Os;
 use comp_terminal::state::{self, State};
-use comp_terminal_ui::{Change, Entry, View, next, on_ui};
-use comp_ui_bind::tree;
-use comp_ui_bind::{OnUi, Sink};
+use comp_terminal_ui::{View, on_ui};
+use comp_ui_bind::{OnUi, Shown, Sink};
 use compsdk::app::{Effect, Event, Events};
 use compsdk::{Component, ImportError};
 use uikit::widget::{UiError, UiEvent};
 
 /// The component's state schema: the terminal's own.
 pub const SCHEMA: u32 = state::SCHEMA;
-/// The window's title.
-pub const TITLE: &str = "Terminal";
 
 /// The effect queue: `kai:app/effects`.
 pub struct Effects;
@@ -53,8 +46,7 @@ impl Os for Effects {
 pub struct TerminalWindow {
     pub term: Terminal,
     view: View,
-    /// The open window, and the tree it was last sent.
-    window: Option<(u32, Vec<Entry>)>,
+    shown: Shown,
 }
 
 impl TerminalWindow {
@@ -62,35 +54,18 @@ impl TerminalWindow {
         Self {
             term,
             view: View::default(),
-            window: None,
+            shown: Shown::new(),
         }
     }
 
     /// The open window's id.
     pub fn window(&self) -> Option<u32> {
-        self.window.as_ref().map(|(id, _)| *id)
+        self.shown.id()
     }
 
-    /// Opens the window if it is closed, sends what changed since the last tree,
-    /// gives the input line the focus when it has just appeared, and commits. On
-    /// an error the last tree is kept, so the next call sends the changes again.
+    /// Draws the window through `sink`: opens it if it is closed.
     pub fn present(&mut self, sink: &mut dyn Sink) -> Result<(), UiError> {
-        let (id, mut shown) = match self.window.take() {
-            Some(open) => open,
-            None => {
-                let (w, h) = comp_terminal_ui::SIZE;
-                (sink.open(TITLE, w, h)?, Vec::new())
-            }
-        };
-        let n = next(&mut shown, &self.term, &self.view);
-        let sent = send(sink, id, &n.changes)
-            .and_then(|()| n.focus.map_or(Ok(()), |node| sink.focus(id, node)))
-            .and_then(|()| sink.commit(id));
-        if sent.is_ok() {
-            self.view.sent();
-        }
-        self.window = Some((id, if sent.is_ok() { n.tree } else { shown }));
-        sent
+        comp_terminal_ui::present(&mut self.shown, sink, &self.term, &self.view)
     }
 
     /// Draws the window, or logs why it could not.
@@ -123,26 +98,15 @@ impl TerminalWindow {
     }
 }
 
-/// Sends `changes` to `window`, stopping at the first the host refuses.
-fn send(sink: &mut dyn Sink, window: u32, changes: &[Change]) -> Result<(), UiError> {
-    changes.iter().try_for_each(|change| match change {
-        Change::Put(e) => sink.put(
-            window,
-            &tree::entry(e.id, e.parent, e.layout, e.widget.clone()),
-        ),
-        Change::Remove(node) => sink.remove(window, *node),
-    })
-}
-
 impl OnUi for TerminalWindow {
     fn on_ui(&mut self, sink: &mut dyn Sink, window: u32, event: &UiEvent) -> Result<(), UiError> {
         if self.window() != Some(window) {
             return Ok(());
         }
         if *event == UiEvent::CloseRequested {
-            self.window = None;
-            return sink.close(window);
+            return self.shown.closed(sink, window).map(|_| ());
         }
+        self.shown.heard(event);
         match on_ui(&mut self.term, &mut Effects, &mut self.view, event) {
             true => self.present(sink),
             false => Ok(()),

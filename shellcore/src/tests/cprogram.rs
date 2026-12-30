@@ -179,3 +179,38 @@ fn no_program_needed_is_the_summary() {
     assert_eq!(shell.eval("? reboot").text, "I cannot reboot.");
     assert!(!shell.eval("?").ok);
 }
+
+/// A refused answer has no program of its own: the next round sends the one
+/// the refused round had; a first round with none still sends none.
+#[test]
+fn a_refused_answer_is_asked_again_with_the_program_being_repaired() {
+    let host = FakeHost::new();
+    let mut shell = c_shell(&host);
+    answers(&host, &["nope;"]);
+    let too_long = || AnswerError::Rejected(String::from("the script is 4116 bytes"));
+    host.answers.borrow_mut().push_back(Err(too_long()));
+    answers(&host, &[CPUS]);
+    assert!(shell.eval("? how many cpus").ok);
+    let asked = host.script_requests.borrow();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(
+        asked[2].repair.clone().map(|r| r.0),
+        Some(String::from("nope;"))
+    );
+    assert_eq!(
+        asked[2].repair.clone().map(|r| r.1),
+        Some(String::from("the script is 4116 bytes"))
+    );
+    drop(asked);
+    // Nothing to repair in a first round: a refused first answer sends none.
+    host.answers
+        .borrow_mut()
+        .push_back(Err(AnswerError::Rejected(String::from("too long"))));
+    answers(&host, &[CPUS]);
+    assert!(shell.eval("? again").ok);
+    let asked = host.script_requests.borrow();
+    assert_eq!(
+        asked[4].repair,
+        Some((String::new(), String::from("too long")))
+    );
+}

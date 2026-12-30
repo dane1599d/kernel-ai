@@ -131,3 +131,81 @@ fn a_wrong_buffer_an_empty_text_and_other_poolings_are_refused() {
         Some(Error::Unsupported("pooling other than the last token's"))
     );
 }
+
+/// The search service's lease (S3a): [`Model::embed_until`] asks before every
+/// block, the first too, stops at a block's end, and carried on from where
+/// `kv` stopped gives the bits of [`Model::embed`] run whole.
+#[test]
+fn an_embedding_stopped_between_blocks_carries_on_to_the_same_bits() {
+    let spec = embedding_spec();
+    let bytes = fixture::build(&spec);
+    let file = Gguf::parse(&bytes).unwrap();
+    let mut model = Model::new(&file, Tier::best(), spec.context_length).unwrap();
+    let text = "an index of files and notes, chunked and embedded once, in the idle \
+                time the person leaves, a block at a time, and given back at once";
+    let ids = tokens(&bytes, text);
+    let blocks = ids.len().div_ceil(PREFILL_TOKENS);
+    assert!(blocks >= 3, "{} tokens", ids.len());
+    let mut whole = vec![0.0f32; spec.n_embd];
+    let mut kv = model.kv_cache().unwrap();
+    model.embed(&mut kv, &ids, &mut whole).unwrap();
+
+    // No go before the first block: nothing runs and nothing is written.
+    let mut kv = model.kv_cache().unwrap();
+    let mut out = vec![7.0f32; spec.n_embd];
+    let mut asked = 0;
+    let mut never = || {
+        asked += 1;
+        false
+    };
+    assert_eq!(
+        model.embed_until(&mut kv, &ids, &mut out, &mut never),
+        Ok(false)
+    );
+    assert_eq!((asked, kv.len()), (1, 0));
+    assert!(out.iter().all(|&v| v == 7.0));
+
+    // One block at a time, each run carrying on from where `kv` stopped.
+    let mut runs = 0;
+    loop {
+        let mut left = 1;
+        let mut once = || core::mem::replace(&mut left, 0) == 1;
+        let ran = kv.len();
+        let done = model
+            .embed_until(&mut kv, &ids[ran..], &mut out, &mut once)
+            .unwrap();
+        runs += 1;
+        if done {
+            break;
+        }
+        assert_eq!(
+            kv.len(),
+            runs * PREFILL_TOKENS,
+            "a stop is at a block's end"
+        );
+        assert!(
+            out.iter().all(|&v| v == 7.0),
+            "no vector before the last block"
+        );
+    }
+    assert_eq!(runs, blocks, "one run a block");
+    assert_eq!(out, whole);
+
+    // A check that fails comes before any go is asked.
+    let mut kv = model.kv_cache().unwrap();
+    let mut short = vec![0.0f32; spec.n_embd - 1];
+    let mut asked = 0;
+    let mut count = || {
+        asked += 1;
+        true
+    };
+    assert_eq!(
+        model.embed_until(&mut kv, &ids, &mut short, &mut count),
+        Err(Error::Embedding)
+    );
+    assert_eq!(
+        model.embed_until(&mut kv, &[], &mut out, &mut count),
+        Err(Error::EmptyPrompt)
+    );
+    assert_eq!((asked, kv.len()), (0, 0));
+}

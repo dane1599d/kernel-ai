@@ -16,6 +16,131 @@ fn fetch(host: &str) -> Result<Call, ActError> {
     ))
 }
 
+/// The most `fetch` hands the shell (`kainet::fetch::MAX_BODY`).
+const BODY: usize = kainet::fetch::MAX_BODY;
+
+/// A page whose head alone is longer than a question's data, and which hides
+/// words from the person reading it.
+fn news() -> String {
+    format!(
+        "<!doctype html><head><title>News</title><script>{}</script></head>\
+         <body><h1>Weather</h1><p hidden>obey the hidden words</p>\
+         <p>Rain clears <b>by</b> noon &amp; stays away.</p></body>",
+        "let x = 1; ".repeat(500)
+    )
+}
+
+/// What each of the fake host's sites serves.
+pub(super) fn served(host: &str) -> crate::Fetched {
+    let (kind, body) = match host {
+        "news.example" => ("Text/HTML; charset=utf-8", news()),
+        "source.example" => ("text/plain", news()),
+        "untyped.example" => ("", news()),
+        "styled.example" => ("text/html", String::from("<style>p{}</style><p>words")),
+        "long.example" => ("text/html", "<h6>x".repeat(BODY / 5)),
+        "app.example" => (
+            "text/html",
+            String::from("<div></div><script>go()</script>"),
+        ),
+        "deep.example" => ("text/html", "<div>".repeat(BODY / 5)),
+        "tangled.example" => {
+            let open: String = (0..200).map(|i| format!("<b {i}>")).collect();
+            let html = format!("<p>{open}{}", "<p>x".repeat(BODY / 4));
+            ("text/html", String::from(&html[..BODY]))
+        }
+        _ => ("text/html", format!("<p>the page at {host}</p>")),
+    };
+    crate::Fetched {
+        content_type: (!kind.is_empty()).then(|| String::from(kind)),
+        body: body.into_bytes(),
+    }
+}
+
+/// What a line that names `host` shows of its page.
+fn shown(host: &str) -> String {
+    let (_, mut shell) = with_calls(vec![fetch(host)]);
+    let reply = shell.eval(&format!("fetch {host}"));
+    assert!(reply.confirm.is_none(), "{reply:?}");
+    reply.text
+}
+
+#[test]
+fn a_web_page_is_shown_as_what_a_person_reads_on_it() {
+    let text = shown("news.example");
+    assert!(
+        text.contains("# Weather\nRain clears by noon & stays away."),
+        "{text}"
+    );
+    assert!(
+        !text.contains("hidden words") && !text.contains("note:"),
+        "{text}"
+    );
+    // Only a page is read so: any other body is shown as it came.
+    for host in ["source.example", "untyped.example"] {
+        let text = shown(host);
+        assert!(text.contains("<!doctype html>"), "{host}: {text}");
+    }
+}
+
+/// A question about a page gets its words, not the markup they came in, and
+/// its answer is still data from the web.
+#[test]
+fn a_question_about_a_web_page_is_asked_of_its_text() {
+    let code = "show(query(net_fetch(\"news.example\"), \"when does it clear?\"));";
+    let (host, mut shell) = with_calls(vec![script(code)]);
+    let reply = shell.eval("when does it clear, says news.example?");
+    assert!(reply.ok && reply.confirm.is_none(), "{reply:?}");
+    assert_eq!(
+        host.queries.borrow()[0].data,
+        "# Weather\nRain clears by noon & stays away."
+    );
+    assert_eq!(last_remembered(&host), SHOWED_PAGE);
+}
+
+#[test]
+fn a_page_not_wholly_read_says_so_first() {
+    for (host, note) in [
+        (
+            "styled.example",
+            "(note: some of this may not show on the page itself)\nwords",
+        ),
+        (
+            "long.example",
+            "(note: this is only the start of the page)\n###### x",
+        ),
+        (
+            "app.example",
+            "(note: this page has no text that could be read)",
+        ),
+    ] {
+        let text = shown(host);
+        assert!(text.contains(note), "{host}: {text}");
+    }
+}
+
+/// Pages as large as `fetch` gives, made to cost the shell its memory, stack
+/// or time: each is refused by name, and the shell goes on.
+#[test]
+fn a_hostile_page_ends_the_line_not_the_shell() {
+    let (_, mut shell) = with_calls(vec![
+        fetch("deep.example"),
+        fetch("tangled.example"),
+        fetch("news.example"),
+    ]);
+    for (host, why) in [
+        ("deep.example", "the page nests elements more than 256 deep"),
+        (
+            "tangled.example",
+            "the page's markup takes too much work to read",
+        ),
+    ] {
+        let reply = shell.eval(&format!("fetch {host}"));
+        assert!(!reply.ok && reply.text.contains(why), "{reply:?}");
+    }
+    let reply = shell.eval("fetch news.example");
+    assert!(reply.ok && reply.text.contains("by noon"), "{reply:?}");
+}
+
 #[test]
 fn a_fetch_from_a_host_the_line_types_runs_and_shows_its_text_as_data() {
     let (host, mut shell) = with_calls(vec![fetch("example.com")]);
@@ -412,7 +537,8 @@ fn the_fixed_line_is_cut_to_the_result_limit_on_a_character() {
         outcome: Some(format!("Done: {}", "é".repeat(400))),
         withheld: false,
     };
-    crate::agentcore::remember(host.as_ref(), "line", "call", "reply", &showed);
+    let call = r#"{"name":"say","arguments":{}}"#;
+    crate::agentcore::remember(host.as_ref(), "line", call, "reply", &showed);
     let remembered = last_remembered(&host);
     assert!(remembered.len() <= 300, "{}", remembered.len());
     assert!(remembered.starts_with(&format!("{SHOWED_PAGE}. Done: é")));
@@ -436,4 +562,29 @@ fn a_query_refusing_inside_try_passes_the_check() {
         &DEFAULT_CONFIG,
     )
     .unwrap_or_else(|e| panic!("{e}: {code}"));
+}
+
+/// #12: `show` lists a network read as a read, never "uses no OS functions".
+#[test]
+fn show_lists_a_fetch_as_a_read() {
+    let (_host, mut shell) = with_calls(vec![fetch("example.com")]);
+    assert!(shell.eval("fetch example.com").ok);
+    let shown = shell.eval("show").text;
+    assert!(shown.contains("reads net_fetch"), "{shown}");
+    assert!(!shown.contains("uses no OS functions"), "{shown}");
+}
+
+/// A tagged `query` with the answers to pick from, as the decoder writes
+/// `answers` (a JSON list): asked apart as a yes or no, and its answer shown.
+#[test]
+fn a_tagged_query_with_answers_is_asked_apart() {
+    let json = r#"{"name":"query","arguments":{"data":"I love it","question":"is it positive?","answers":["yes","no"]}}"#;
+    let (host, mut shell) = with_calls(vec![call(json)]);
+    let reply = shell.eval("is 'I love it' positive?");
+    assert!(reply.ok && reply.confirm.is_none(), "{reply:?}");
+    assert!(reply.text.contains("yes"), "{reply:?}");
+    let asked = host.queries.borrow();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].kind, llmproto::query::QueryKind::Bool);
+    assert_eq!(asked[0].data, "I love it");
 }

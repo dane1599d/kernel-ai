@@ -18,7 +18,7 @@ mod chat;
 mod check;
 mod decode;
 mod fetch;
-mod hostpool;
+pub(crate) mod hostpool;
 mod inventory;
 mod machine;
 mod pin;
@@ -176,6 +176,11 @@ impl Loaded {
             entry: Some(entry),
             bytes,
         })
+    }
+
+    /// The file's bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     /// The file's bytes, for an engine that outlives this value.

@@ -27,11 +27,17 @@ pub(crate) fn uncoerce(v: Core, want: Flat) -> Result<Core, Trap> {
     })
 }
 
-pub(crate) fn flag_set(bits: u32, n: usize) -> Result<Vec<u32>, Trap> {
+/// A flags value: one index per set bit, charged for that vector on top of the
+/// value itself, so a list of full flags stays inside [`MAX_LIFT_UNITS`].
+fn flag_set(g: &mut Lift<'_>, bits: u32, n: usize) -> Result<Val, Trap> {
     if n < 32 && bits >> n != 0 {
         return Err(trap("a flag beyond the declared ones is set"));
     }
-    Ok((0..n as u32).filter(|i| bits & (1 << i) != 0).collect())
+    let count = bits.count_ones() as usize;
+    g.charge(4 * count as u64)?;
+    let mut set = Vec::with_capacity(count);
+    set.extend((0..n as u32).filter(|i| bits & (1 << i) != 0));
+    Ok(Val::Flags(set))
 }
 
 /// What lifting one result may cost: [`VALUE_UNITS`] per value and 1 per byte
@@ -122,10 +128,7 @@ pub(crate) fn lift(
             }
             Val::Enum(i)
         }
-        Ty::Flags(names) => Val::Flags(flag_set(
-            i32_of(take(slots, Flat::I32)?) as u32,
-            names.len(),
-        )?),
+        Ty::Flags(names) => flag_set(g, i32_of(take(slots, Flat::I32)?) as u32, names.len())?,
         Ty::Own => Val::Own(i32_of(take(slots, Flat::I32)?) as u32),
         Ty::Borrow => Val::Borrow(i32_of(take(slots, Flat::I32)?) as u32),
         Ty::String => {
@@ -264,7 +267,10 @@ pub(crate) fn load(g: &mut Lift<'_>, ty: &Ty, at: u32) -> Result<Val, Trap> {
             }
             Val::Enum(i)
         }
-        Ty::Flags(names) => Val::Flags(flag_set(int(g, size(ty))? as u32, names.len())?),
+        Ty::Flags(names) => {
+            let bits = int(g, size(ty))? as u32;
+            flag_set(g, bits, names.len())?
+        }
         Ty::String => {
             let (ptr, len) = (int(g, 4)? as u32, load_u32(g, offset(at, 4)?)?);
             Val::String(read_string(g, ptr, len)?)

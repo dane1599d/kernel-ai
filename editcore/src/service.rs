@@ -422,13 +422,9 @@ fn run(session: &mut Session, command: Command<'_>) -> String {
                 Err(why) => Err(why.to_string()),
             }
         }
-        Command::Reset => {
-            session.reset();
-            Ok(format!(
-                "back to {} {} as opened",
-                session.component, session.label
-            ))
-        }
+        Command::Reset => session
+            .reset()
+            .map(|()| format!("back to {} {} as opened", session.component, session.label)),
         Command::Build | Command::Try | Command::Help | Command::Status => {
             unreachable!("handled before")
         }

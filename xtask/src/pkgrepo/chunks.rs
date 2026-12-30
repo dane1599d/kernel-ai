@@ -10,7 +10,7 @@
 //! this runs on GitHub's runners (model-chunks.yml, release.yml), never on the
 //! founder's PC.
 
-use crate::models::catalog::{Catalog, Entry};
+use crate::models::catalog::Catalog;
 use kainet::chunks::{CHUNK, Chunks};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -79,17 +79,37 @@ pub fn of_file(path: &Path) -> Result<Chunks, String> {
     })
 }
 
-/// Checks or writes every catalog model's committed list from the GGUFs in
-/// `models`.
+/// A pinned GGUF: a catalog model, or an embedder (which has a list as well).
+struct Pin<'a> {
+    id: &'a str,
+    file: &'a str,
+    size: u64,
+    sha256: &'a str,
+}
+
+/// Checks or writes every catalog model's and embedder's committed list from
+/// the GGUFs in `models`.
 pub fn run(root: &Path, models: &Path, write: bool) -> Result<(), String> {
     let catalog = Catalog::load()?;
     let mut wrong = Vec::new();
-    for entry in &catalog.models {
-        match one(root, models, entry, write) {
+    let models_pins = catalog.models.iter().map(|e| Pin {
+        id: &e.id,
+        file: &e.file,
+        size: e.size,
+        sha256: &e.sha256,
+    });
+    let embedders = catalog.embedders.iter().map(|e| Pin {
+        id: &e.id,
+        file: &e.file,
+        size: e.size,
+        sha256: &e.sha256,
+    });
+    for entry in models_pins.chain(embedders) {
+        match one(root, models, &entry, write) {
             Ok(line) => println!("xtask: {line}"),
             Err(why) => {
                 println!("xtask: {}: {why}", entry.id);
-                wrong.push(entry.id.clone());
+                wrong.push(entry.id.to_string());
             }
         }
     }
@@ -102,8 +122,8 @@ pub fn run(root: &Path, models: &Path, write: bool) -> Result<(), String> {
     }
 }
 
-fn one(root: &Path, models: &Path, entry: &Entry, write: bool) -> Result<String, String> {
-    let list = of_file(&models.join(&entry.file))?;
+fn one(root: &Path, models: &Path, entry: &Pin<'_>, write: bool) -> Result<String, String> {
+    let list = of_file(&models.join(entry.file))?;
     if list.size != entry.size || kaipkg::hex(&list.blob) != entry.sha256 {
         return Err(format!(
             "{} is not the pinned file ({} bytes, SHA-256 {})",
@@ -115,8 +135,8 @@ fn one(root: &Path, models: &Path, entry: &Entry, write: bool) -> Result<String,
     let text = list.render();
     // Read back as `modelchan`'s Job::check_list will: the same blob, size
     // and 2 MiB chunk as the pin, before the list is kept or compared.
-    check(&text, entry.size, &entry.sha256)?;
-    let path = committed(root, &entry.sha256);
+    check(&text, entry.size, entry.sha256)?;
+    let path = committed(root, entry.sha256);
     if write {
         fs::create_dir_all(root.join(DIR)).map_err(|e| e.to_string())?;
         fs::write(&path, &text).map_err(|e| format!("cannot write {}: {e}", path.display()))?;

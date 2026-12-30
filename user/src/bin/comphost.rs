@@ -24,6 +24,8 @@ use sha2::{Digest, Sha256};
 use user::{arg, args, println, sys};
 use wasmhost::{Limits, LiveInstance};
 
+#[path = "comphost/agent.rs"]
+mod agent;
 #[path = "comphost/disk.rs"]
 mod disk;
 #[path = "comphost/edit.rs"]
@@ -163,6 +165,20 @@ impl Env for SysEnv {
         sys::time_ns() / 1_000_000
     }
 
+    fn instance_seed(&mut self) -> u64 {
+        let mut bytes = [0u8; 8];
+        match sys::entropy(&mut bytes) {
+            Ok(8) => u64::from_le_bytes(bytes),
+            // No RDSEED or RDRAND: the date in ms, which differs between
+            // instances unless the clock was set back or there is none.
+            _ => {
+                let since_boot_ms = sys::time_ns() / 1_000_000;
+                let date_s = sys::clock_now().unwrap_or(0);
+                date_s.wrapping_mul(1000).wrapping_add(since_boot_ms % 1000)
+            }
+        }
+    }
+
     fn log(&mut self, text: &str) {
         println!("{text}");
     }
@@ -178,6 +194,16 @@ fn main() -> i32 {
             return 1;
         }
     };
+    // An agent package's component runs on its badged routes, with no
+    // window, lifecycle or ledger (row P3).
+    if agent::wanted(&args) {
+        let limits = Limits {
+            fuel_call: settings.fuel_call,
+            fuel_life: settings.fuel_life,
+            memory_bytes: settings.memory_kib as usize * 1024,
+        };
+        return agent::run(&args, limits);
+    }
     let mut windows = ui::Ui::new();
     let mut env = SysEnv {
         windows: windows.is_some(),

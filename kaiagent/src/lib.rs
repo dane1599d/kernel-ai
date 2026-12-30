@@ -41,8 +41,10 @@
 //!   another's.
 //! - **Net.** `none`, or the most its network handle may reach, in `netdest`'s
 //!   text form ([`net`]): TCP to named ports and named hosts, never addresses.
-//!   It is a ceiling: each host still asks once, and a manifest with any asks
-//!   at install. After a destination, `bytes/day=Nm` says how many MiB a day that
+//!   The install card names it in full, every host and its bytes a day, and
+//!   the person's Allow there is the agent's grant for those hosts (P5 plan
+//!   question 10): its fetches ask no one again, and reach nothing past it.
+//!   After a destination, `bytes/day=Nm` says how many MiB a day that
 //!   network may move, both ways (10 when it does not, at most 512; [`DayBytes`]
 //!   counts it).
 //!
@@ -56,8 +58,11 @@ extern crate std;
 
 mod actions;
 mod budgets;
+#[cfg(test)]
+mod group_tests;
 mod meter;
 pub mod net;
+pub mod package;
 mod refusal;
 #[cfg(test)]
 mod tests;
@@ -254,10 +259,19 @@ impl Manifest {
         self.class == Class::Background || self.net.is_some()
     }
 
-    /// Whether the manifest lets the agent call the row `name`. Whether it may in
-    /// fact is for the tiers to say, after this.
+    /// Whether the manifest names the row `name`, by its name alone. The door
+    /// asks [`Manifest::holds`].
     pub fn allows(&self, name: &str) -> bool {
         self.actions.iter().any(|pattern| pattern.allows(name))
+    }
+
+    /// Whether the manifest lets the agent call the row `name`, which `owner`
+    /// runs ([`Pattern::holds`]). Whether it may in fact is for the tiers to say,
+    /// after this.
+    pub fn holds(&self, name: &str, owner: &agentabi::Owner) -> bool {
+        self.actions
+            .iter()
+            .any(|pattern| pattern.holds(name, owner))
     }
 }
 

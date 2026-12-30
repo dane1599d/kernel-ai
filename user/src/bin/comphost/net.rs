@@ -28,6 +28,16 @@
 //! - **Answers go to the instance that asked**: a request is kept with the
 //!   serial of the version that queued it, and an answer for one no longer
 //!   shown is dropped.
+//! - **An agent asks no one** (P5 task 14, `kai:agent@0.1.1`;
+//!   [`Net::for_agent`]). Its ceiling is its own `NetDest` record, the
+//!   manifest's `net` line the kernel checked and counts at its bytes a day,
+//!   and its install card, which named those hosts and bytes, was the ask
+//!   (P5 plan question 10). So each request, and each redirect's host, is
+//!   narrowed from the record at once: a host off it is refused by its name,
+//!   with no ask to fall back on, and narrowing never widens. Every narrowing
+//!   shares the record's meter, so the kernel counts each byte `fetch` moves,
+//!   TLS included; past the day `fetch`'s lookup on it is refused, and the
+//!   answer is the host refused by name.
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -149,7 +159,9 @@ fn body_of(shm: Handle, len: usize) -> Result<Vec<u8>, NetError> {
 pub struct Net {
     ceiling: Handle,
     ceiling_text: String,
-    desktop: Handle,
+    /// The shell's route for the per-host ask; none for an agent, which is
+    /// never asked about a host.
+    desktop: Option<Handle>,
     fetch: Handle,
     /// The next start's id, comphost's own.
     next_id: u32,
@@ -175,9 +187,22 @@ impl Net {
             .find_map(|w| w.strip_prefix("netdest="))?
             .to_string();
         let ceiling = ceiling_handle()?;
-        let desktop = user::route(0)?;
+        let desktop = Some(user::route(0)?);
         let fetch = user::route(1)?;
-        Some(Self {
+        Some(Self::with(ceiling, ceiling_text, desktop, fetch))
+    }
+
+    /// An agent's network side: its own `NetDest` record, which the kernel
+    /// gave this process at SPAWN, and its route to `fetch`, the line's third
+    /// (`uses=llm+shell+fetch`). None when its line gave it either not.
+    pub fn for_agent() -> Option<Self> {
+        let fetch = user::route(2)?;
+        let ceiling = ceiling_handle()?;
+        Some(Self::with(ceiling, String::new(), None, fetch))
+    }
+
+    fn with(ceiling: Handle, ceiling_text: String, desktop: Option<Handle>, fetch: Handle) -> Self {
+        Self {
             ceiling,
             ceiling_text,
             desktop,
@@ -186,7 +211,32 @@ impl Net {
             jobs: VecDeque::new(),
             reply: alloc::vec![0u8; kabi::MAX_MESSAGE],
             said: false,
-        })
+        }
+    }
+
+    /// A request's first step: the per-host ask, or for an agent its start.
+    fn first_step(&self) -> Step {
+        match self.desktop {
+            Some(_) => Step::Ask,
+            None => Step::Start,
+        }
+    }
+
+    /// An agent's turn: takes what its last calls queued, moves the oldest on,
+    /// and returns the answers for it, by ticket.
+    pub fn pump_agent(
+        &mut self,
+        core: &mut wasmhost::CoreInstance,
+        now_ms: u64,
+    ) -> Vec<(u32, Result<NetResponse, NetError>)> {
+        let taken = core
+            .take_net()
+            .into_iter()
+            .map(|(t, r)| (0, t, r))
+            .collect();
+        let mut answers = self.held(taken, now_ms);
+        answers.extend(self.step(now_ms));
+        answers.into_iter().map(|(_, t, o)| (t, o)).collect()
     }
 
     /// How long until the next pass is due, for the host's wait; `None` when
@@ -255,7 +305,18 @@ impl Net {
                 }
             }
         });
+        self.held(taken, now_ms)
+    }
+
+    /// `taken`, each kept as a job, or answered at once when `fetch` would
+    /// never take it or past [`MAX_HELD`].
+    fn held(
+        &mut self,
+        taken: Vec<(u64, u32, NetRequest)>,
+        now_ms: u64,
+    ) -> Vec<(u64, u32, Result<NetResponse, NetError>)> {
         let mut answers = Vec::new();
+        let first = self.first_step();
         for (serial, ticket, asked) in taken {
             let request = request_of(&asked);
             match host_of(&request.url) {
@@ -270,7 +331,7 @@ impl Net {
                     ticket,
                     request,
                     hops: 0,
-                    step: Step::Ask,
+                    step: first,
                     next_ms: now_ms,
                     since_ms: now_ms,
                 }),
@@ -303,8 +364,13 @@ impl Net {
             Ok(host) => host,
             Err(error) => return Next::Answer(Err(error)),
         };
+        let Some(desktop) = self.desktop else {
+            // An agent is never asked about: its record is its grant.
+            job.step = Step::Start;
+            return self.start(job, now_ms);
+        };
         let ask = net_wire::encode_ask(&host, &self.ceiling_text);
-        let answer = sys::call_route(self.desktop, ask.as_bytes(), &mut self.reply, DESKTOP_MS)
+        let answer = sys::call_route(desktop, ask.as_bytes(), &mut self.reply, DESKTOP_MS)
             .ok()
             .map(|len| {
                 String::from_utf8_lossy(&self.reply[..len.min(self.reply.len())]).into_owned()
@@ -388,7 +454,12 @@ impl Net {
         let handle = match sys::netdest_narrow(self.ceiling, &net_wire::call_dest(&host), rights) {
             Ok(handle) => handle,
             Err(error) => {
-                println!("comphost: the ceiling does not reach {host} ({error:?})");
+                match self.desktop {
+                    Some(_) => println!("comphost: the ceiling does not reach {host} ({error:?})"),
+                    None => println!(
+                        "comphost: the agent's network does not reach {host}: refused ({error:?})"
+                    ),
+                }
                 return Next::Answer(Err(NetError::Refused(host)));
             }
         };
@@ -465,12 +536,16 @@ impl Net {
             None => Vec::new(),
         };
         if let Some(location) = head.location {
-            // Not followed: a host of its own, asked about by its name.
+            // Not followed: a host of its own, asked about by its name, or
+            // for an agent narrowed from its record by its name.
             let to = host_of(&location).unwrap_or_default();
-            println!("comphost: a redirect to {to} is asked about by its own name");
+            match self.desktop {
+                Some(_) => println!("comphost: a redirect to {to} is asked about by its own name"),
+                None => println!("comphost: the agent's redirect to {to} is held to its network"),
+            }
             job.request.url = location;
             job.hops = head.hops.saturating_add(1);
-            job.step = Step::Ask;
+            job.step = self.first_step();
             job.next_ms = now_ms;
             job.since_ms = now_ms;
             return Next::Wait;
@@ -483,6 +558,22 @@ impl Net {
             body,
         }))
     }
+}
+
+/// An agent's requests when its line gave it no network (no record, or no
+/// route to `fetch`): each refused by its host's name, a URL `fetch` would
+/// not take as `bad-url`.
+pub fn refuse_all(core: &mut wasmhost::CoreInstance) -> Vec<(u32, Result<NetResponse, NetError>)> {
+    core.take_net()
+        .into_iter()
+        .map(|(ticket, asked)| {
+            let outcome = host_of(&asked.url).and_then(|host| {
+                println!("comphost: the agent has no network: {host} refused");
+                Err(NetError::Refused(host))
+            });
+            (ticket, outcome)
+        })
+        .collect()
 }
 
 /// Whether the shown version has requests not yet taken.

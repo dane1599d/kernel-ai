@@ -19,8 +19,25 @@ LOG="$S/batch-auto.log"
 say() { echo "$(date -u '+%m-%d %H:%M') $*" >> "$LOG"; }
 
 unlabel() {  # $1 PR, $2 comment
-  gh pr edit "$1" --repo "$R" --remove-label batch-ready >/dev/null 2>&1
-  gh pr comment "$1" --repo "$R" --body "$2" >/dev/null 2>&1
+  # A label that stays on would be batched again, with a comment that says it
+  # was removed: no comment, and the log says so.
+  gh pr edit "$1" --repo "$R" --remove-label batch-ready >/dev/null 2>&1 \
+    || { say "#$1: removing batch-ready failed; no comment posted"; return 1; }
+  # The label is off by here: a comment that fails is not a label kept.
+  gh pr comment "$1" --repo "$R" --body "$2" >/dev/null 2>&1 || say "#$1: the comment failed to post"
+  return 0
+}
+
+# unlabel, then the log line $3 only if the label came off. A label that stays
+# would have the PR batched again, so the second failure in a row for the same
+# PR stops the batcher instead of looping on it.
+left_out() {  # $1 PR, $2 comment, $3 log line when removed
+  local n f="$S/unlabel-fail-$1"
+  if unlabel "$1" "$2"; then rm -f "$f"; say "$3"; return 0; fi
+  n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo $n > "$f"
+  say "#$1: label kept (it could not be removed; $n in a row)"
+  [ $n -ge 2 ] && { say "#$1: the label stays on twice in a row: stopping the batcher"; touch "$S/batch-auto.stop"; }
+  return 1
 }
 
 # Whether PR $1's head is no longer the one the batch in batch-ff.sh output $2
@@ -112,8 +129,8 @@ eligible() {
     # the PR merged (11-24: #1188, carried in by another PR's merge, its base
     # a merged PR's branch): batched, it left an empty commit on main every loop.
     if [ -n "$head" ] && git -C "$G" merge-base --is-ancestor "$head" "origin/$MAIN" 2>/dev/null; then
-      unlabel $p "Batcher: this PR's head ${head:0:7} is already on main, so there is nothing to land. If GitHub has not marked it merged within a few minutes, close it."
-      say "#$p left out: its head ${head:0:7} is already on main; label removed"
+      left_out $p "Batcher: this PR's head ${head:0:7} is already on main, so there is nothing to land. If GitHub has not marked it merged within a few minutes, close it." \
+        "#$p left out: its head ${head:0:7} is already on main; label removed"
       continue
     fi
     ok=1
@@ -183,22 +200,22 @@ batch() {  # PR numbers, or --resume, or --noboot and PR numbers; a failed batch
       say "#$p left out: conflicted at batch start, but its new head merges cleanly; label kept"
       continue
     fi
-    unlabel $p "Batcher: left out of a merge batch because it conflicts with main in: $files. Rebase onto main, push once, and add \`batch-ready\` again."
-    say "#$p left out: conflicts in $files"
+    left_out $p "Batcher: left out of a merge batch because it conflicts with main in: $files. Rebase onto main, push once, and add \`batch-ready\` again." \
+      "#$p left out: conflicts in $files"
   done
-  for p in $(grep -oE "^  #[0-9]+: MERGED" "$out" | grep -oE "[0-9]+"); do say "#$p merged"; done
+  for p in $(grep -oE "^  #[0-9]+: MERGED" "$out" | grep -oE "[0-9]+"); do say "#$p merged"; rm -f "$S/unlabel-fail-$p"; done
   # Its head is on main, but with its label kept the next loop lands it again.
   for p in $(grep -oE "^  #[0-9]+ landed but GitHub still shows it open" "$out" | grep -oE "[0-9]+"); do
-    unlabel $p "Batcher: this PR's head is on main now, but GitHub still shows the PR open, so there is nothing left to land. If GitHub has not marked it merged within a few minutes, close it."
-    say "#$p landed but GitHub still shows it open; label removed"
+    left_out $p "Batcher: this PR's head is on main now, but GitHub still shows the PR open, so there is nothing left to land. If GitHub has not marked it merged within a few minutes, close it." \
+      "#$p landed but GitHub still shows it open; label removed"
   done
   grep -q "CI did not finish" "$out" || rm -f "$S/batch-timeouts"
   grep -q "fast-forwarded" "$out" && return
   # Kept labels would have the batcher compose the same no-op batch every loop.
   if grep -q "adds nothing to main" "$out"; then
     for p in $(grep -oE "^  \+ #[0-9]+" "$out" | grep -oE "[0-9]+"); do
-      unlabel $p "Batcher: merged with main, this PR's batch changes nothing (its change is already on main), so there is nothing to land. Close it, or mark it merged by hand."
-      say "#$p left out: its batch adds nothing to main; label removed"
+      left_out $p "Batcher: merged with main, this PR's batch changes nothing (its change is already on main), so there is nothing to land. Close it, or mark it merged by hand." \
+        "#$p left out: its batch adds nothing to main; label removed"
     done
     return
   fi
@@ -238,8 +255,8 @@ batch() {  # PR numbers, or --resume, or --noboot and PR numbers; a failed batch
       if moved $m "$out"; then
         say "#$m failed the fluency gate, but it was pushed to since the batch took it; label kept"
       else
-        unlabel $m "Batcher: this PR was its merge batch's only change to what the model sees, and the fluency gate failed: $fails. Fix it, push once, and add \`batch-ready\` again."
-        say "#$m failed the fluency gate: $fails"
+        left_out $m "Batcher: this PR was its merge batch's only change to what the model sees, and the fluency gate failed: $fails. Fix it, push once, and add \`batch-ready\` again." \
+          "#$m failed the fluency gate: $fails"
       fi
       while read -r g; do
         case " $g " in *" $m "*) ;; *) rest+=($g);; esac
@@ -252,9 +269,23 @@ batch() {  # PR numbers, or --resume, or --noboot and PR numbers; a failed batch
         say "#$1 failed alone, but it was pushed to since the batch took it; label kept"
         return
       fi
-      fails=$(grep -E "=failure|fluency run|failed case: |compile error: " "$out" | sed 's/^ *//; s/^failed case: xtask: //' | tr '\n' ' ')
-      unlabel $1 "Batcher: this PR failed in a merge batch on its own: $fails. Fix it, push once, and add \`batch-ready\` again."
-      say "#$1 failed alone: $fails"
+      fails=$(grep -E "=(failure|cancelled|timed_out|startup_failure)|fluency run|failed case: |compile error: " "$out" | sed 's/^ *//; s/^failed case: xtask: //' | tr '\n' ' ')
+      # A cancelled or timed-out job is a reason (a PR that hangs a shard).
+      # A run that gives none at all keeps the label once, for the same head;
+      # the second such failure in a row unlabels, so it cannot loop forever.
+      if [ -z "${fails// /}" ]; then
+        local head seen="$S/no-reason-$1"
+        head=$(gh pr view $1 --repo "$R" --json headRefOid --jq .headRefOid)
+        if [ -n "$head" ] && [ "$(cat "$seen" 2>/dev/null)" != "$head" ]; then
+          echo "$head" > "$seen"
+          say "#$1 failed alone, but no failure could be read from the run; label kept (the second in a row unlabels it)"
+          return
+        fi
+        fails="no failure could be read from the run, twice in a row"
+      fi
+      rm -f "$S/no-reason-$1"
+      left_out $1 "Batcher: this PR failed in a merge batch on its own: $fails. Fix it, push once, and add \`batch-ready\` again." \
+        "#$1 failed alone: $fails"
     elif [ $# -gt 1 ]; then
       say "batch of $* failed; splitting it"
       local -a gs first second

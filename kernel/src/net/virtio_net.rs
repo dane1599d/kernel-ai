@@ -1,6 +1,8 @@
 //! Our own virtio-net driver (VirtIO 1.2, 5.1), on virtio-drivers' public
 //! [`VirtQueue`]: two queues, with receive buffers added without a kick and
-//! the device kicked once for each batch ([`VirtioNet::kick_receive`]).
+//! each batch checked once ([`VirtioNet::kick_receive`]): with
+//! VIRTIO_F_EVENT_IDX the device is kicked only when its `avail_event` asks,
+//! and without it on every batch.
 //!
 //! virtio-drivers' `VirtIONetRaw` kicks on every receive buffer given back.
 //! With the ring nearly empty, as it is when the host sends faster than the
@@ -8,9 +10,18 @@
 //! which it delivers the next frames itself: 50-62 µs of a frame's 52-98 µs
 //! under KVM (P5-S2's profile). A batch of buffers and one kick lets one exit
 //! fill them all.
+//!
+//! Even one kick a batch was a VM exit for every poll that handed a buffer
+//! back: 331 k of them per GiB, about 46 µs each, 92% of a download's time
+//! with the TSC as the clock (G67). So with VIRTIO_F_EVENT_IDX a batch is
+//! kicked only when the device asked to hear of it, read from its
+//! `avail_event` in wrapping arithmetic ([`netcore::kick::need_event`]), which
+//! `VirtQueue::should_notify` gets wrong at the 16-bit wrap.
 
+use crate::virtio::split::SplitTransport;
 use bitflags::bitflags;
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 use virtio_drivers::queue::VirtQueue;
 use virtio_drivers::transport::Transport;
 use virtio_drivers::{Error, Hal};
@@ -32,14 +43,54 @@ const TRANSMIT: u16 = 1;
 /// `virtio_net_hdr` with VERSION_1: 12 bytes, all zero on a send.
 pub const HEADER: usize = 12;
 
+/// Kicks of the receive and the transmit queue since boot.
+static RX_KICKS: AtomicU64 = AtomicU64::new(0);
+static TX_KICKS: AtomicU64 = AtomicU64::new(0);
+
+/// How many times the card was kicked for receive buffers and for frames to
+/// send since boot.
+pub fn kicks() -> (u64, u64) {
+    (
+        RX_KICKS.load(Ordering::Relaxed),
+        TX_KICKS.load(Ordering::Relaxed),
+    )
+}
+
+/// A transport that can read a queue's published available index and the
+/// device's `avail_event` for it.
+pub trait EventIndex {
+    fn avail_idx(&self, queue: u16) -> Option<u16>;
+    fn avail_event(&self, queue: u16) -> Option<u16>;
+}
+
+impl EventIndex for SplitTransport {
+    fn avail_idx(&self, queue: u16) -> Option<u16> {
+        SplitTransport::avail_idx(self, queue)
+    }
+
+    fn avail_event(&self, queue: u16) -> Option<u16> {
+        SplitTransport::avail_event(self, queue)
+    }
+}
+
+/// One queue's kick check.
+#[derive(Default)]
+struct Kick {
+    /// Buffers added since the last check.
+    added: usize,
+    /// The published available index at the last check.
+    checked: u16,
+}
+
 pub struct VirtioNet<H: Hal, T: Transport, const SIZE: usize> {
     transport: T,
     rx: VirtQueue<H, SIZE>,
     tx: VirtQueue<H, SIZE>,
     mac: [u8; 6],
-    /// Receive buffers and frames to send added since each queue's last kick.
-    unkicked: usize,
-    unkicked_tx: usize,
+    /// Whether the device takes VIRTIO_F_EVENT_IDX.
+    event_idx: bool,
+    rx_kick: Kick,
+    tx_kick: Kick,
 }
 
 impl<H: Hal, T: Transport, const SIZE: usize> fmt::Debug for VirtioNet<H, T, SIZE> {
@@ -48,7 +99,7 @@ impl<H: Hal, T: Transport, const SIZE: usize> fmt::Debug for VirtioNet<H, T, SIZ
     }
 }
 
-impl<H: Hal, T: Transport, const SIZE: usize> VirtioNet<H, T, SIZE> {
+impl<H: Hal, T: Transport + EventIndex, const SIZE: usize> VirtioNet<H, T, SIZE> {
     /// Negotiates VERSION_1 and MAC, and sets up both queues; Unsupported when
     /// the device lacks either.
     pub fn new(mut transport: T) -> Result<Self, Error> {
@@ -66,16 +117,31 @@ impl<H: Hal, T: Transport, const SIZE: usize> VirtioNet<H, T, SIZE> {
         let indirect = features.contains(Features::RING_INDIRECT_DESC);
         let event_idx = features.contains(Features::RING_EVENT_IDX);
         let rx = VirtQueue::new(&mut transport, RECEIVE, indirect, event_idx)?;
-        let tx = VirtQueue::new(&mut transport, TRANSMIT, indirect, event_idx)?;
+        let tx = match VirtQueue::new(&mut transport, TRANSMIT, indirect, event_idx) {
+            Ok(tx) => tx,
+            Err(error) => {
+                // The transport resets the device before rx's rings are
+                // freed, not after: locals drop before a parameter.
+                drop(transport);
+                drop(rx);
+                return Err(error);
+            }
+        };
         transport.finish_init();
         Ok(Self {
             transport,
             rx,
             tx,
             mac,
-            unkicked: 0,
-            unkicked_tx: 0,
+            event_idx,
+            rx_kick: Kick::default(),
+            tx_kick: Kick::default(),
         })
+    }
+
+    /// Whether the device took VIRTIO_F_EVENT_IDX.
+    pub fn event_idx(&self) -> bool {
+        self.event_idx
     }
 
     pub fn mac_address(&self) -> [u8; 6] {
@@ -84,6 +150,10 @@ impl<H: Hal, T: Transport, const SIZE: usize> VirtioNet<H, T, SIZE> {
 
     pub fn transport(&self) -> &T {
         &self.transport
+    }
+
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
     }
 
     pub fn disable_interrupts(&mut self) {
@@ -107,22 +177,16 @@ impl<H: Hal, T: Transport, const SIZE: usize> VirtioNet<H, T, SIZE> {
     pub unsafe fn add_receive(&mut self, buffer: &mut [u8]) -> Result<u16, Error> {
         // SAFETY: the caller keeps `buffer` for the device until it is popped.
         let token = unsafe { self.rx.add(&[], &mut [buffer])? };
-        self.unkicked += 1;
+        self.rx_kick.added += 1;
         Ok(token)
     }
 
-    /// Kicks the device for the receive buffers added since the last kick: one
-    /// exit for the whole batch. How many there were. Always, when any were
-    /// added: `VirtQueue::should_notify` compares the 16-bit ring indexes
-    /// without their wrap (`avail_idx >= avail_event + 1`), so once a batch
-    /// crosses 65,536 adds it says no, the device never hears, and receiving
-    /// stops (P5-S2, run 41896431110).
+    /// Kicks the device for the receive buffers added since the last check,
+    /// one exit for the whole batch, when it asked to hear of one of them
+    /// ([`notify`]). How many there were.
     pub fn kick_receive(&mut self) -> usize {
-        let added = core::mem::take(&mut self.unkicked);
-        if added != 0 {
-            self.transport.notify(RECEIVE);
-        }
-        added
+        let event_idx = self.event_idx;
+        notify::<T, SIZE>(&mut self.transport, &mut self.rx_kick, RECEIVE, event_idx)
     }
 
     /// The token of the next filled receive buffer, if any. The fence orders
@@ -169,18 +233,15 @@ impl<H: Hal, T: Transport, const SIZE: usize> VirtioNet<H, T, SIZE> {
     pub unsafe fn transmit_begin(&mut self, buffer: &[u8]) -> Result<u16, Error> {
         // SAFETY: the caller keeps `buffer` for the device until it is popped.
         let token = unsafe { self.tx.add(&[buffer], &mut [])? };
-        self.unkicked_tx += 1;
+        self.tx_kick.added += 1;
         Ok(token)
     }
 
-    /// Kicks the device for the frames queued since the last kick, always
-    /// when there are any, for the wrap [`Self::kick_receive`] describes.
+    /// Kicks the device for the frames queued since the last check, as
+    /// [`Self::kick_receive`] does.
     pub fn kick_transmit(&mut self) -> usize {
-        let added = core::mem::take(&mut self.unkicked_tx);
-        if added != 0 {
-            self.transport.notify(TRANSMIT);
-        }
-        added
+        let event_idx = self.event_idx;
+        notify::<T, SIZE>(&mut self.transport, &mut self.tx_kick, TRANSMIT, event_idx)
     }
 
     /// The token of the next sent buffer, if any.
@@ -197,4 +258,59 @@ impl<H: Hal, T: Transport, const SIZE: usize> VirtioNet<H, T, SIZE> {
         unsafe { self.tx.pop_used(token, &[buffer], &mut [])? };
         Ok(())
     }
+}
+
+/// Notifies the device of `queue`'s buffers added since the last check when
+/// it asked to hear of one of them, or always without EVENT_IDX, its
+/// `avail_event` or the published index. How many were added.
+///
+/// The range is the published index's, read from the ring, so a buffer added
+/// some other way than `add_receive` or `transmit_begin` is in it too, but
+/// only in a batch that also had an add through one of those: with none,
+/// `added` is 0 and the ring is not read, so such a buffer waits for the
+/// next batch that has one (#1633's review). Every buffer the driver adds
+/// goes through those two today.
+/// [`netcore::kick::need_event`] holds for under 65,536 adds between two
+/// checks; more than a queue's `SIZE` cannot come from one poll's refill, so
+/// that many kick without the check (#1623's review).
+///
+/// The fence orders `VirtQueue::add`'s store of the available index before
+/// the load of `avail_event`. The device stores `avail_event`, then reads the
+/// available index again before it waits (VirtIO 1.2, 2.7.10), so either it
+/// sees these buffers or this sees its word, never neither.
+fn notify<T: Transport + EventIndex, const SIZE: usize>(
+    transport: &mut T,
+    kick: &mut Kick,
+    queue: u16,
+    event_idx: bool,
+) -> usize {
+    let added = core::mem::take(&mut kick.added);
+    if added == 0 {
+        return 0;
+    }
+    let Some(new) = transport.avail_idx(queue) else {
+        transport.notify(queue);
+        count(queue);
+        return added;
+    };
+    let old = core::mem::replace(&mut kick.checked, new);
+    fence(Ordering::SeqCst);
+    let asked = match transport.avail_event(queue) {
+        _ if added > SIZE => true,
+        Some(event) if event_idx => netcore::kick::need_event(event, new, old),
+        _ => true,
+    };
+    if asked {
+        transport.notify(queue);
+        count(queue);
+    }
+    added
+}
+
+fn count(queue: u16) {
+    match queue {
+        RECEIVE => &RX_KICKS,
+        _ => &TX_KICKS,
+    }
+    .fetch_add(1, Ordering::Relaxed);
 }

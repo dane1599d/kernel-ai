@@ -43,7 +43,7 @@ pub struct State {
 
 /// A value as the line shows it: printable ASCII without `"` or `\`, other
 /// characters as `?`, cut to [`MAX_VALUE`] characters.
-fn clean(value: &str) -> String {
+pub(crate) fn clean(value: &str) -> String {
     value
         .chars()
         .take(MAX_VALUE)

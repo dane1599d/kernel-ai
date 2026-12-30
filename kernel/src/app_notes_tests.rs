@@ -1,7 +1,7 @@
 //! `test=app-notes` (P4's close, the agent-driven Notes case): Kai makes notes
 //! in Notes' window, the window shows them, they are on disk, and `undo` takes
 //! one back. Lines go to the shell as typed lines, and the mock model answers
-//! each by its line (`xtask/src/mock_llm.rs`):
+//! each by its line (`xtask/src/mock_llm/`):
 //!
 //! 1. "add a note saying buy milk" runs Notes' `notes_add` over the app route.
 //!    The text is in the person's own words, so the call runs without asking
@@ -22,9 +22,9 @@
 //! same disk, starts from that saved state: one note, "buy milk", in the
 //! window. Had the undo not been saved, boot 2 would find two.
 
+use crate::agent_desk_tests::window_up;
 use crate::app_editor_files_tests::shell;
-use crate::display::claim;
-use crate::{console, ipc, log, process, threads};
+use crate::{ipc, log};
 use alloc::string::String;
 
 /// Notes' window as the image plans it with `kai-data` (its folder for its
@@ -39,9 +39,6 @@ const NAME: &str = "notes-window";
 const COUNT: &str = "kai-call 1\nfunc app:notes/actions@1.0.0#count\nargs {}\n";
 const GET_FIRST: &str = "kai-call 1\nfunc app:notes/actions@1.0.0#get\nargs {id: 1}\n";
 const CALL_MS: u64 = 60_000;
-const WAIT_MS: u64 = 120_000;
-/// Time for comphost to start Notes and paint its first frame under TCG.
-const OPEN_MS: u64 = 20_000;
 /// The model's second round after "what do my notes say": what the view held.
 const VIEW_LINE: &str = "what do my notes say";
 
@@ -85,28 +82,8 @@ fn shown() -> Result<(bool, bool), &'static str> {
     Ok((said.contains("buy milk"), said.contains("call mom")))
 }
 
-/// Waits for `desktop` to take the screen and Notes to run, then for its window.
-fn desktop_and_notes() -> Result<(), &'static str> {
-    for _ in 0..WAIT_MS / 50 {
-        let desktop = process::named("desktop").first().map(|&(pid, _)| pid);
-        let shows = desktop.and_then(|pid| {
-            process::with_table(|t| t.iter().position(|p| p.live() && p.pid == pid))
-        });
-        if shows.is_some_and(claim::shows) && ipc::server_of(NAME).is_some() {
-            break;
-        }
-        threads::sleep_ms(50);
-    }
-    if !console::suspended() || ipc::server_of(NAME).is_none() {
-        log!("app-notes: the desktop or Notes never started");
-        return Err("app-notes: the desktop or Notes never started");
-    }
-    threads::sleep_ms(OPEN_MS);
-    Ok(())
-}
-
 pub fn check(reread: bool) -> Result<(), &'static str> {
-    desktop_and_notes()?;
+    window_up("app-notes", NAME)?;
     if reread {
         expect_count(1, "app-notes: boot 2 did not find the one note")?;
         if shown()? != (true, false) {

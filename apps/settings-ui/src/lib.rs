@@ -1,7 +1,7 @@
 //! The Settings app's window on `kai:ui` (ADR 0005 section 4; P4 task 7): tabs
 //! for its pages, and the page under them. As Notes' window does, it rebuilds
-//! the tree whole from the model after each event and [`diff`]s it against the
-//! last one. A choice comes back from [`on_ui`] as the model's
+//! the tree whole from the model after each event, and `comp_ui_bind::Shown`
+//! sends what changed. A choice comes back from [`on_ui`] as the model's
 //! [`Intent`](comp_settings::Intent), which the component carries out through the agent's rows, so the
 //! window itself changes nothing in the OS.
 
@@ -10,8 +10,9 @@
 extern crate alloc;
 
 mod events;
+mod memories;
+pub use memories::MEMORY_ROWS_SHOWN;
 mod rows;
-mod tree;
 
 use alloc::format;
 use alloc::string::String;
@@ -19,10 +20,10 @@ use alloc::vec::Vec;
 use comp_settings::access::Access;
 use comp_settings::files::DAY_MINUTES;
 use comp_settings::{Page, RuleRef, Settings};
-pub use events::{on_ui, redraw};
+pub use comp_ui_bind::tree::{Change, Entry, diff};
+use comp_ui_bind::tree::{column, entry, label, row, wide};
+pub use events::on_ui;
 use rows::{Room, Slots};
-pub use tree::{Change, Entry, diff};
-use tree::{entry, label, row, wide};
 use uikit::style::{Tone, TypeStyle};
 use uikit::widget::{Axis, Layout, NodeId, ROOT, Widget};
 
@@ -90,6 +91,20 @@ pub const NET_TEXT: NodeId = 13_000;
 pub const NET_REVOKE: NodeId = 14_000;
 // About.
 pub const ABOUT: NodeId = 10_000;
+// What Kernel AI remembers (agents M3): each memory with Change and Forget.
+pub const MEMORY_WORDS: NodeId = 52;
+pub const FORGET_ALL: NodeId = 53;
+pub const NO_MEMORIES: NodeId = 54;
+pub const MORE_MEMORIES: NodeId = 55;
+pub const MEMORY_PAGES: NodeId = 56;
+pub const MEMORY_PREVIOUS: NodeId = 57;
+pub const MEMORY_NEXT: NodeId = 58;
+// Kai's memory proposals, on or off (ADR 0013 question 5), above the memories.
+pub const MEMORY_PROPOSALS: NodeId = 59;
+pub const MEMORY: NodeId = 15_000;
+pub const MEMORY_TEXT: NodeId = 16_000;
+pub const MEMORY_EDIT: NodeId = 17_000;
+pub const MEMORY_FORGET: NodeId = 18_000;
 
 /// Most slots of one kind of row: one block of ids.
 pub const MAX_ROWS: usize = 1000;
@@ -108,9 +123,10 @@ pub struct View {
     /// What the rows showed when the tree was last built, so an event names
     /// what the person saw, not what is at that place now.
     pub(crate) shown: Shown,
-    /// The control the last change came from, put again on the next draw
-    /// ([`redraw`]).
-    pub(crate) touched: Option<NodeId>,
+    /// The words typed on "What Kernel AI remembers", for a Change.
+    pub(crate) memory_words: String,
+    /// The page of memories shown, from 0.
+    pub memory_page: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -123,6 +139,8 @@ pub(crate) struct Shown {
     pub(crate) keep: Slots<String>,
     /// The network grants shown, by number.
     pub(crate) net: Slots<u32>,
+    /// The memories shown, by number.
+    pub(crate) memories: Slots<u64>,
 }
 
 impl View {
@@ -161,7 +179,7 @@ pub fn build(settings: &Settings, view: &mut View) -> Vec<Entry> {
         entry(
             PAGE,
             COLUMN,
-            tree::column(12, 8),
+            column(12, 8),
             Widget::Stack { axis: Axis::Column }
         ),
         entry(
@@ -179,6 +197,7 @@ pub fn build(settings: &Settings, view: &mut View) -> Vec<Entry> {
         Page::Updates => updates(settings, &mut tree),
         Page::Network => network(settings, &mut view.shown, &mut tree),
         Page::About => about(settings, &mut tree),
+        Page::Memories => memories::memories(settings, view, &mut tree),
     }
     tree
 }
@@ -354,7 +373,15 @@ fn rules(s: &Settings, shown: &mut Shown, tree: &mut Vec<Entry>) {
             NO_RULES,
             PAGE,
             wide(),
-            label("None: every ask still asks.", TypeStyle::Body, Tone::Muted),
+            label(
+                if s.rules_unread {
+                    "The rules could not be read: try again in a moment."
+                } else {
+                    "None: every ask still asks."
+                },
+                TypeStyle::Body,
+                Tone::Muted,
+            ),
         ));
     }
     let ids: Vec<RuleRef> = s.rules.iter().map(|r| r.id).collect();
@@ -499,7 +526,11 @@ fn network(s: &Settings, shown: &mut Shown, tree: &mut Vec<Entry>) {
             PAGE,
             wide(),
             label(
-                "No app may reach a host yet: each asks the first time.",
+                if s.net_unread {
+                    "The network grants could not be read: try again in a moment."
+                } else {
+                    "No app may reach a host yet: each asks the first time."
+                },
                 TypeStyle::Body,
                 Tone::Muted,
             ),

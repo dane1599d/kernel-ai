@@ -21,7 +21,7 @@ use kabi::handle::{Handle, HandleInfo, Kind, Rights};
 use kainet::fetch::{Error as FetchError, Request};
 use kainet::http::Method;
 use kainet::wire::{self, Ask};
-use shellcore::outbox;
+use shellcore::{Fetched, outbox};
 use spin::Once;
 use user::sys;
 
@@ -60,8 +60,8 @@ fn narrowed(host: &str, rights: u32) -> Result<Handle, String> {
         .map_err(|_| format!("{host} is outside the shell's network ceiling"))
 }
 
-/// GET `path` from `host` over HTTPS: the body, as text.
-pub fn fetch(host: &str, path: &str) -> Result<String, String> {
+/// GET `path` from `host` over HTTPS: the body, and the type the host gave it.
+pub fn fetch(host: &str, path: &str) -> Result<Fetched, String> {
     let route = crate::routes::named("fetch").ok_or("the shell has no route to fetch")?;
     let host = host_name(host)?;
     let host = host.as_str();
@@ -106,7 +106,7 @@ pub fn fetch(host: &str, path: &str) -> Result<String, String> {
             return Err(why);
         }
     };
-    let body = match shm {
+    let mut body = match shm {
         Some(shm) => take_body(shm, head.len)?,
         None => Vec::new(),
     };
@@ -118,8 +118,11 @@ pub fn fetch(host: &str, path: &str) -> Result<String, String> {
     if !(200..300).contains(&head.status) {
         return Err(format!("{host} answered {}", head.status));
     }
-    let len = head.len.min(body.len());
-    Ok(String::from_utf8_lossy(&body[..len]).into_owned())
+    body.truncate(head.len);
+    Ok(Fetched {
+        content_type: head.content_type,
+        body,
+    })
 }
 
 /// How long one send may take: the send service's own 30 s, and its start

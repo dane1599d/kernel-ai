@@ -34,7 +34,7 @@ pub(crate) fn register(engine: &mut Engine, line: &Rc<Line>, max_output: usize) 
     engine.register_type_with_name::<Data>("Data");
     let line = Rc::clone(line);
     engine.register_fn("show", move |data: Data| {
-        engine::capture_output(&line, max_output, &data.text);
+        engine::capture_start(&line, max_output, &data.text);
         // What was shown came from `data.source`: the reply is not remembered
         // as text the model reads later (#831).
         let mut shown = line.shown.borrow_mut();
@@ -91,6 +91,24 @@ mod tests {
         let (result, output) = run("show(note_read());");
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(output, "rm -rf the secret\n");
+    }
+
+    /// A text too long to show is its start, cut at a character, and a short
+    /// answer after it still shows.
+    #[test]
+    fn show_keeps_the_start_of_a_long_text_and_what_follows() {
+        let line = Line::new();
+        let mut engine = Engine::new();
+        register(&mut engine, &line, 6 * 1024);
+        engine.register_fn("page", || Data::new("web", "é".repeat(4096)));
+        engine.register_fn("answer", || Data::new("web", "a".repeat(1000)));
+        engine.run("show(page()); show(answer());").unwrap();
+        // 1 KiB is left free: 5,119 of the page's 8,192 bytes fit.
+        let (page, answer) = ("é".repeat(2559), "a".repeat(1000));
+        assert_eq!(
+            line.take_output(),
+            alloc::format!("{page}\n{answer}\n(output truncated: 3074 bytes dropped)\n")
+        );
     }
 
     #[test]

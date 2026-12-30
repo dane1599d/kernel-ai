@@ -13,7 +13,7 @@ pub enum Task {
     Build,
     Run,
     Test,
-    /// Long-running cases (the 10-minute storm), run on demand rather than on every PR.
+    /// Long-running cases (`SOAK_CASES`), run weekly and on demand rather than on every PR.
     Soak,
     /// Only the host scenarios (live components and the edit loop), without QEMU.
     Smoke,
@@ -33,7 +33,6 @@ pub enum Accel {
 pub struct Options {
     pub task: Task,
     pub release: bool,
-    pub spikes: bool,
     pub accel: Accel,
     pub timeout: Duration,
     /// LLM server as HOST:PORT for `run`, for example the Mac mini on the LAN.
@@ -43,6 +42,9 @@ pub struct Options {
     pub edit: bool,
     /// `run --gpu`: a virtio-gpu in place of the VGA card, the display P3 builds on.
     pub gpu: bool,
+    /// `run --headless`: no display window, the serial log on stdout only (the
+    /// Windows Try-it job, try-it-windows.yml).
+    pub headless: bool,
     /// `run --model-disk PATH`: a raw file attached read-only as the `kai-model` disk.
     pub model_disk: Option<PathBuf>,
     /// `run --local ID`: the catalog model `ID`, from the model store, attached the
@@ -50,8 +52,9 @@ pub struct Options {
     pub local: Option<String>,
     /// `run --store DIR`: the model store `--local` reads, as `setup --store`.
     pub store: Option<String>,
-    /// `--cpus N` and `--mem SIZE`: the VM's vCPUs and memory, for `run`, `test`
-    /// and `soak`.
+    /// `--cpus N`, `--mem SIZE`, `--cpu-model NAME`, `--no-8042` and
+    /// `--no-hpet`: the VM's vCPUs, memory, CPU model, 8042 and HPET, for
+    /// `run`, `test` and `soak`.
     pub sizing: Sizing,
     /// `icount --shift N`: each guest instruction takes 2^N virtual nanoseconds.
     pub shift: u32,
@@ -91,16 +94,32 @@ impl Options {
     }
 }
 
-/// The VM's size when given on the command line; xtask's defaults otherwise.
+/// The VM's size and shape when given on the command line; xtask's defaults
+/// otherwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sizing {
-    /// vCPUs, 1 to the kernel's MAX_CPUS (8).
+    /// vCPUs, 1 to [`MAX_VM_CPUS`].
     pub cpus: Option<usize>,
     /// Guest memory in MiB; a model disk's need is a floor under it.
     pub mem_mib: Option<u64>,
+    /// `--cpu-model NAME`: QEMU's `-cpu`, `max` without it. `EPYC-Genoa` is
+    /// Zen 4, the founder's 7700X's core (G56).
+    pub cpu_model: Option<&'static str>,
+    /// `--no-8042`: q35 with `i8042=off`, so the FADT says there is none, as on
+    /// boards without a legacy keyboard controller (G56).
+    pub no_8042: bool,
+    /// `--no-hpet`: q35 with `hpet=off`, so the kernel's reference clock is
+    /// the FADT's PM timer (G57).
+    pub no_hpet: bool,
+    /// `-device amd-iommu`, first among the devices: an AMD IOMMU and its
+    /// IVRS (ADR 0007 section 5). Set by a case, not by a flag.
+    pub iommu: bool,
 }
 
-/// The kernel brings up at most this many CPUs (`kernel/src/percpu.rs` MAX_CPUS).
+/// The most vCPUs `--cpus` and the host-sized runs give a VM, kept at 8 so
+/// model runs size as before. The kernel brings up 16
+/// (`kernel/src/percpu.rs` MAX_CPUS), and a case may ask for more than this
+/// (`TestCase::cpus`).
 pub const MAX_VM_CPUS: usize = 8;
 /// Guest memory bounds for `--mem`, in MiB.
 const MIN_MEM_MIB: u64 = 256;
@@ -124,7 +143,6 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         task,
         release: false,
-        spikes: task == Task::Test,
         accel: Accel::Auto,
         timeout: Duration::from_secs(match task {
             Task::Soak => SOAK_TIMEOUT_SECS,
@@ -135,6 +153,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
         model: None,
         edit: false,
         gpu: false,
+        headless: false,
         model_disk: None,
         local: None,
         store: None,
@@ -155,7 +174,6 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--release" => options.release = true,
-            "--spikes" => options.spikes = true,
             "--accel" => {
                 let name = rest.next().map(String::as_str);
                 options.wsl = name == Some("wsl");
@@ -203,6 +221,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                 options.data_disk = Some(PathBuf::from(path));
             }
             "--gpu" if task == Task::Run => options.gpu = true,
+            "--headless" if task == Task::Run => options.headless = true,
             "--model-disk" if task == Task::Run => {
                 let path = rest
                     .next()
@@ -238,6 +257,21 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
                     .filter(|n| (1..=MAX_VM_CPUS).contains(n))
                     .ok_or(format!("--cpus expects 1 to {MAX_VM_CPUS}"))?;
                 options.sizing.cpus = Some(cpus);
+            }
+            "--cpu-model" if task != Task::Build && task != Task::Smoke => {
+                let name = rest
+                    .next()
+                    .filter(|name| valid_cpu_model(name))
+                    .ok_or("--cpu-model expects a QEMU CPU model such as EPYC-Genoa")?;
+                // Parsed once per run: leaked so Sizing stays Copy.
+                let name: &'static str = name.clone().leak();
+                options.sizing.cpu_model = Some(name);
+            }
+            "--no-8042" if task != Task::Build && task != Task::Smoke => {
+                options.sizing.no_8042 = true;
+            }
+            "--no-hpet" if task != Task::Build && task != Task::Smoke => {
+                options.sizing.no_hpet = true;
             }
             "--mem" if task != Task::Build && task != Task::Smoke => {
                 let size = rest
@@ -323,12 +357,6 @@ fn parse_shard(text: &str) -> Result<(usize, usize), String> {
         .ok_or_else(|| format!("--shard expects K/N with 1 <= K <= N, got {text:?}"))
 }
 
-/// Whether test case `index` (from 0) boots in `shard`: the cases are dealt out
-/// in turn, so each is in exactly one of the N shards, and all are without one.
-pub fn in_shard(shard: Option<(usize, usize)>, index: usize) -> bool {
-    shard.is_none_or(|(k, n)| index % n == k - 1)
-}
-
 /// A memory size in MiB: `2048`, `2048M` or `6G` (any case).
 fn parse_mem(text: &str) -> Result<u64, String> {
     let lower = text.to_ascii_lowercase();
@@ -348,6 +376,16 @@ fn parse_mem(text: &str) -> Result<u64, String> {
 }
 
 /// IPv4 address and port, for example 192.168.1.50:8080. The kernel has no DNS.
+/// A QEMU CPU model's name alone: no `,` feature list, nothing QEMU's option
+/// parser or a shell would read otherwise.
+fn valid_cpu_model(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn valid_host_port(text: &str) -> bool {
     let Some((host, port)) = text.rsplit_once(':') else {
         return false;
@@ -364,10 +402,9 @@ mod tests {
     }
 
     #[test]
-    fn test_task_enables_spikes_by_default() {
+    fn test_task_picks_its_accelerator_by_default() {
         let options = parse_args(&args(&["test"])).unwrap();
         assert_eq!(options.task, Task::Test);
-        assert!(options.spikes);
         assert_eq!(options.accel, Accel::Auto);
     }
 
@@ -383,7 +420,6 @@ mod tests {
         ]))
         .unwrap();
         assert!(options.release);
-        assert!(!options.spikes);
         assert_eq!(options.accel, Accel::Tcg);
         assert_eq!(options.timeout, Duration::from_secs(5));
     }
@@ -413,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn shards_split_the_cases_exactly_once() {
+    fn a_shard_is_k_of_n_and_for_test_only() {
         let options = parse_args(&args(&["test", "--shard", "2/3"])).unwrap();
         assert_eq!(options.shard, Some((2, 3)));
         for bad in ["0/3", "4/3", "3", "a/b", "1/0"] {
@@ -423,16 +459,11 @@ mod tests {
             );
         }
         assert!(parse_args(&args(&["run", "--shard", "1/2"])).is_err());
-        for index in 0..40 {
-            let hits = (1..=3).filter(|&k| in_shard(Some((k, 3)), index)).count();
-            assert_eq!(hits, 1);
-            assert!(in_shard(None, index));
-        }
     }
 
     #[test]
     fn build_writes_out_and_test_boots_prebuilt_with_its_sha() {
-        let build = parse_args(&args(&["build", "--spikes", "--out", "o"])).unwrap();
+        let build = parse_args(&args(&["build", "--out", "o"])).unwrap();
         assert_eq!(build.out, Some(PathBuf::from("o")));
         let sha = "ab".repeat(32);
         let test = parse_args(&args(&["test", "--prebuilt", "o", "--prebuilt-sha", &sha])).unwrap();
@@ -448,6 +479,9 @@ mod tests {
     fn edit_is_for_run_only() {
         assert!(parse_args(&args(&["run", "--edit"])).unwrap().edit);
         assert!(parse_args(&args(&["test", "--edit"])).is_err());
+        assert!(parse_args(&args(&["run", "--headless"])).unwrap().headless);
+        assert!(!parse_args(&args(&["run"])).unwrap().headless);
+        assert!(parse_args(&args(&["test", "--headless"])).is_err());
     }
 
     #[test]
@@ -497,8 +531,21 @@ mod tests {
             options.sizing,
             Sizing {
                 cpus: Some(8),
-                mem_mib: Some(6144)
+                mem_mib: Some(6144),
+                ..Sizing::default()
             }
+        );
+        let shaped = parse_args(&args(&["test", "--cpu-model", "EPYC-Genoa", "--no-8042"]));
+        let shaped = shaped.unwrap().sizing;
+        assert_eq!(
+            (shaped.cpu_model, shaped.no_8042),
+            (Some("EPYC-Genoa"), true)
+        );
+        assert!(
+            parse_args(&args(&["run", "--no-hpet"]))
+                .unwrap()
+                .sizing
+                .no_hpet
         );
         let run = parse_args(&args(&["run", "--mem", "2048"])).unwrap();
         assert_eq!(run.sizing.mem_mib, Some(2048));
@@ -512,6 +559,8 @@ mod tests {
             ["--cpus", "9"],
             ["--mem", "100M"],
             ["--mem", "x"],
+            ["--cpu-model", "max,+avx512f"],
+            ["--cpu-model", ""],
         ] {
             assert!(
                 parse_args(&args(&["run", bad[0], bad[1]])).is_err(),
@@ -519,6 +568,8 @@ mod tests {
             );
         }
         assert!(parse_args(&args(&["build", "--cpus", "2"])).is_err());
+        assert!(parse_args(&args(&["build", "--no-8042"])).is_err());
+        assert!(parse_args(&args(&["run", "--cpu-model"])).is_err());
         assert!(parse_args(&args(&["run", "--mem"])).is_err());
     }
 
@@ -527,7 +578,6 @@ mod tests {
         let options = parse_args(&args(&["icount", "--shift", "6", "--boots", "3"])).unwrap();
         assert_eq!(options.task, Task::Icount);
         assert_eq!((options.shift, options.boots), (6, 3));
-        assert!(!options.spikes);
         let defaults = parse_args(&args(&["icount"])).unwrap();
         assert_eq!((defaults.shift, defaults.boots), (3, 2));
         assert_eq!(defaults.timeout, Duration::from_secs(ICOUNT_TIMEOUT_SECS));

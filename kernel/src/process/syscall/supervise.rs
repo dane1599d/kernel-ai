@@ -28,7 +28,7 @@ fn run(slot: usize, number: u64, a: &[u64; 6]) -> Result<u64, Error> {
     match number {
         call::SPAWN => {
             need(slot, cap::SUPERVISE)?;
-            supervision::spawn_service(slot, a[0])
+            supervision::spawn_service(slot, a[0], a[1], (a[2], a[3]))
         }
         call::WAIT_CHILD => {
             need(slot, cap::SUPERVISE)?;

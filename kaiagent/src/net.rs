@@ -5,13 +5,15 @@
 //! (`bytes/day=10m`, whole MiB: [`NetBudget`], 10 when the line does not say, at
 //! most 512).
 //!
-//! It is a ceiling, never a grant: each host the agent reaches still asks the
-//! person once (P5 task 13's per-app grant), and a fetch still runs only from a
-//! host consent grounds. So the line is held to what an agent's network use
-//! needs and no more:
+//! It is the agent's whole network: the install card names it in full, every
+//! host and its bytes a day, and the person's Allow there is the agent's grant
+//! for those hosts (P5 plan question 10), so its fetches (`kai:agent@0.1.1`)
+//! ask no one again and reach nothing past it. So the line is held to what an
+//! agent's network use needs and no more:
 //!
-//! - TCP only, to named ports: an agent fetches over TLS, and `ports:any`,
-//!   none, or a range of [`MAX_RANGE`] ports or more names nothing it can use.
+//! - TCP to port 443 alone: an agent fetches over HTTPS (`kai:net`), and
+//!   `fetch` connects to that port and no other (`kainet::fetch::PORT`), so
+//!   any other port names nothing it can use (r268).
 //! - Host names, never literal addresses: what an agent reaches is what a
 //!   person can read in the install ask, and connect follows resolve.
 //! - At least one host, each a name of two labels or more, so no suffix is a
@@ -24,9 +26,9 @@ use crate::budgets::NetBudget;
 use alloc::string::ToString;
 use netdest::{AddrRange, Dest, PortRange, Protocol};
 
-/// The widest port range that still names ports (C on #695: `1-65535` is
-/// `any` written out).
-pub const MAX_RANGE: u16 = 16;
+/// The one port an agent's network names: HTTPS's, the only one `fetch`
+/// connects to.
+pub const PORT: u16 = 443;
 
 /// The `net` line's value: `None` for `none`, or the destination, with the bytes a
 /// day it may move (the default when the line does not say, none for `none`).
@@ -49,9 +51,10 @@ pub fn parse(value: &str) -> Result<(Option<Dest>, NetBudget), Refusal> {
     if dest.addrs != AddrRange::NoAddrs {
         return Err(refuse("an agent names hosts, never addresses"));
     }
-    let wide = matches!(dest.ports, PortRange::Range(low, high) if high - low >= MAX_RANGE);
-    if wide || matches!(dest.ports, PortRange::Any | PortRange::NoPorts) {
-        return Err(refuse("an agent names the ports it uses"));
+    if dest.ports != PortRange::Port(PORT) {
+        return Err(refuse(
+            "an agent fetches over HTTPS: its ports are 443 alone",
+        ));
     }
     if dest.any_host {
         return Err(refuse(

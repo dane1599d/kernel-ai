@@ -158,11 +158,30 @@ impl<'a> Model<'a> {
         tokens: &[u32],
         logits: Option<&mut [f32]>,
     ) -> Result<(), Error> {
+        self.forward_until(kv, tokens, logits, None).map(|_| ())
+    }
+
+    /// [`Model::forward_batch`], asking `layer` between each two layers whether
+    /// to go on: `Ok(false)` when it said no, before the block in flight grew
+    /// the cache. For at most [`PREFILL_TOKENS`] tokens, `kv` then holds
+    /// exactly what it held (more, the blocks before stay); the rows past its
+    /// length the block wrote are written again before any read, so run again
+    /// it gives the same bits. With `None` nothing is asked: the person's
+    /// requests (S13-1).
+    pub fn forward_until(
+        &mut self,
+        kv: &mut KvCache,
+        tokens: &[u32],
+        logits: Option<&mut [f32]>,
+        layer: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<bool, Error> {
         let c = self.config;
         if logits.as_deref().is_some_and(|l| l.len() != c.vocab) {
             return Err(Error::Logits);
         }
-        let last = self.run_blocks(kv, tokens)?;
+        let Some(last) = self.run_until(kv, tokens, &mut || true, layer)? else {
+            return Ok(false);
+        };
         if let Some(logits) = logits {
             let e = c.n_embd;
             let (w, s) = (&self.weights, &mut self.s);
@@ -176,7 +195,7 @@ impl<'a> Model<'a> {
             let jobs = &mut [(&w.output, logits)];
             run(self.par, self.tier, &s.q_embd, 1, &mut s.rows, jobs);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Runs `tokens` at the next positions of `kv` and writes the last token's
@@ -192,11 +211,33 @@ impl<'a> Model<'a> {
         tokens: &[u32],
         embedding: &mut [f32],
     ) -> Result<(), Error> {
+        self.embed_until(kv, tokens, embedding, &mut || true)
+            .map(|_| ())
+    }
+
+    /// [`Model::embed`], asking `go` before each block of [`PREFILL_TOKENS`],
+    /// the first too: `Ok(false)` when it said no before a block, with the
+    /// blocks before it in `kv` and `embedding` untouched. The caller carries on
+    /// with the tokens `kv` does not hold yet (`tokens[ran..]`, where `ran` is
+    /// how far `kv` grew), and the vector has the bits of [`Model::embed`] run
+    /// whole, since a block gives the bits of its tokens run one at a time.
+    /// Every check comes before `go` is asked or the cache changes. The search
+    /// service's lease (S3a): embedding stops at a block's end once llm takes
+    /// the CPU back, and never starts a block without it.
+    pub fn embed_until(
+        &mut self,
+        kv: &mut KvCache,
+        tokens: &[u32],
+        embedding: &mut [f32],
+        go: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, Error> {
         let e = self.config.n_embd;
         if embedding.len() != e {
             return Err(Error::Embedding);
         }
-        let last = self.run_blocks(kv, tokens)?;
+        let Some(last) = self.run_until(kv, tokens, go, None)? else {
+            return Ok(false);
+        };
         let (w, c) = (&self.weights, &self.config);
         rms_norm(
             &self.s.x[last * e..][..e],
@@ -209,13 +250,21 @@ impl<'a> Model<'a> {
             let scale = (1.0 / norm) as f32;
             embedding.iter_mut().for_each(|v| *v *= scale);
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Checks `tokens` and `kv`, then runs the tokens in blocks; the index of
-    /// the last token within the last block, whose row of the residual stream
-    /// the caller reads. Every check comes before the cache changes.
-    fn run_blocks(&mut self, kv: &mut KvCache, tokens: &[u32]) -> Result<usize, Error> {
+    /// Checks `tokens` and `kv`, then runs the tokens in blocks, asking `go`
+    /// before each block and `layer` between its layers: `None` once either
+    /// says no, else the index of the last token within the last block, whose
+    /// row of the residual stream the caller reads. Every check comes before
+    /// either is asked, or the cache changes.
+    fn run_until(
+        &mut self,
+        kv: &mut KvCache,
+        tokens: &[u32],
+        go: &mut dyn FnMut() -> bool,
+        mut layer: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<Option<usize>, Error> {
         let c = self.config;
         if tokens.is_empty() {
             return Err(Error::EmptyPrompt);
@@ -231,10 +280,12 @@ impl<'a> Model<'a> {
         }
         let mut last = 0;
         for block in tokens.chunks(PREFILL_TOKENS) {
-            self.block(kv, block);
+            if !go() || !self.block(kv, block, layer.as_deref_mut()) {
+                return Ok(None);
+            }
             last = block.len() - 1;
         }
-        Ok(last)
+        Ok(Some(last))
     }
 
     /// Whether `kv` was made for this model: its shape, and no more positions
@@ -243,18 +294,29 @@ impl<'a> Model<'a> {
         kv.fits(&self.config) && kv.capacity() <= self.context
     }
 
-    /// Runs one block of at most [`PREFILL_TOKENS`] checked tokens.
-    fn block(&mut self, kv: &mut KvCache, tokens: &[u32]) {
+    /// Runs one block of at most [`PREFILL_TOKENS`] checked tokens, asking
+    /// `layer` before each layer but the first: false when it said no, with
+    /// `kv`'s length as it was.
+    fn block(
+        &mut self,
+        kv: &mut KvCache,
+        tokens: &[u32],
+        mut go: Option<&mut (dyn FnMut() -> bool + '_)>,
+    ) -> bool {
         let e = self.config.n_embd;
         let embd = self.weights.token_embd;
         for (&token, x) in tokens.iter().zip(self.s.x.chunks_exact_mut(e)) {
             embd.dequantize_row(token as usize, x);
         }
         for layer in 0..self.config.n_layer {
+            if layer > 0 && go.as_mut().is_some_and(|go| !go()) {
+                return false;
+            }
             self.attention(kv, layer, tokens.len());
             self.feed_forward(layer, tokens.len());
         }
         kv.advance(tokens.len());
+        true
     }
 
     fn attention(&mut self, kv: &mut KvCache, layer: usize, n: usize) {

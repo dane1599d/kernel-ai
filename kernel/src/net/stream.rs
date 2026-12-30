@@ -16,12 +16,20 @@
 //!   done ([`reap`]), so it counts against every limit until then. A peer that
 //!   never sends its FIN cannot keep it: [`CLOSE_DEADLINE_MS`] after the close
 //!   the stream is aborted (bug hunt #13).
+//! - **A revoked grant** (bug hunt 2's H2-18): a stream connected on a
+//!   `NetDest` given under a grant node is under that node too. Revoking it
+//!   aborts the stream at once ([`on_revoke`]): the peer gets a reset, the
+//!   buffers are freed, and nothing more leaves or arrives. Its handle stays
+//!   until closed and answers Revoked to every use; a NET_POLL waiting on it
+//!   returns Revoked at its next look. It no longer counts against the limits.
 //!
 //! Locks: `NET`, then `STREAMS`, never the other way.
 
 use super::{NET, Net, next_port};
+use crate::handle::grant::Kernel;
 use crate::hpet;
 use alloc::vec::Vec;
+use captable::grant::{GrantRef, Live};
 use core::net::Ipv4Addr;
 use kabi::Error;
 use netcore::streams::{Held, Limits, Linger};
@@ -81,12 +89,29 @@ pub mod ready {
 
 struct Stream {
     owner: u64,
-    socket: SocketHandle,
+    /// `None` once its grant was revoked ([`on_revoke`]): the socket is
+    /// aborted and gone, and the place waits for the handle to close, so its
+    /// id never names a later stream meanwhile.
+    socket: Option<SocketHandle>,
     bulk: bool,
     /// The day's bytes of the agent `NetDest` it was connected on, if any.
     meter: Option<super::dest::Meter>,
     /// It has been established at least once.
     connected: bool,
+    /// The grant node the `NetDest` it was connected on was given under.
+    grant: Option<GrantRef>,
+}
+
+impl Stream {
+    /// It has a socket: it counts against the limits.
+    fn open(&self) -> bool {
+        self.socket.is_some()
+    }
+
+    /// It has a socket and its grant node was revoked: [`on_revoke`] aborts it.
+    fn revoked(&self) -> bool {
+        self.open() && self.grant.is_some_and(|grant| !Kernel.alive(grant))
+    }
 }
 
 /// A closed stream whose close is not done yet.
@@ -104,9 +129,11 @@ struct Streams {
 }
 
 impl Streams {
-    /// Every stream the limits count: open, and closed but not done.
+    /// Every stream the limits count: open with a socket, and closed but not
+    /// done.
     fn held(&self) -> impl Iterator<Item = Held> + '_ {
-        let open = self.open.iter().flatten().map(|s| (s.owner, s.bulk));
+        let open = self.open.iter().flatten().filter(|s| s.open());
+        let open = open.map(|s| (s.owner, s.bulk));
         let closing = self.closing.iter().map(|c| (c.owner, c.bulk));
         open.chain(closing)
             .map(|(owner, bulk)| Held { owner, bulk })
@@ -118,6 +145,20 @@ static STREAMS: Mutex<Streams> = Mutex::new(Streams {
     closing: Vec::new(),
 });
 
+/// How many streams with a socket were connected on a `NetDest` given under
+/// `grant` (`agent-net-fetch`: none once the agent that owned it ended). A
+/// revoke aborts them at once ([`on_revoke`]), and a closed stream lingers
+/// with no meter, so nothing counts on that node after.
+pub fn open_under(grant: GrantRef) -> usize {
+    STREAMS
+        .lock()
+        .open
+        .iter()
+        .flatten()
+        .filter(|s| s.open() && s.grant == Some(grant))
+        .count()
+}
+
 /// A stream's object id: its index, plus 1.
 fn index(id: u64) -> Option<usize> {
     usize::try_from(id.checked_sub(1)?).ok()
@@ -125,13 +166,15 @@ fn index(id: u64) -> Option<usize> {
 
 /// Opens a stream for `owner` to `addr`:`port`, which the caller checked
 /// against its `NetDest`; `bulk` gives it the larger buffer, and `meter` is
-/// that `NetDest`'s day's bytes, if it is an agent's. Its id.
+/// that `NetDest`'s day's bytes, if it is an agent's. `grant` is the node
+/// that `NetDest` was given under: Revoked if it is gone. Its id.
 pub fn connect(
     owner: u64,
     addr: Ipv4Addr,
     port: u16,
     bulk: bool,
     meter: Option<super::dest::Meter>,
+    grant: Option<GrantRef>,
 ) -> Result<u64, Error> {
     let mut guard = NET.lock();
     let net = guard.as_mut().ok_or(Error::Unavailable)?;
@@ -139,6 +182,11 @@ pub fn connect(
         return Err(Error::Unavailable);
     }
     let mut streams = STREAMS.lock();
+    // Under this lock, which [`on_revoke`] takes only after the generations
+    // moved on: a revoke is either seen here or finds the stream there.
+    if grant.is_some_and(|grant| !Kernel.alive(grant)) {
+        return Err(Error::Revoked);
+    }
     // Closes done since the last poll free their slots first.
     sweep(net, &mut streams, hpet::nanos());
     if !LIMITS.allow(streams.held(), owner, bulk) {
@@ -158,10 +206,11 @@ pub fn connect(
     let socket = start(net, socket, addr, port)?;
     let stream = Stream {
         owner,
-        socket,
+        socket: Some(socket),
         bulk,
         meter,
         connected: false,
+        grant,
     };
     let at = match streams.open.iter().position(Option::is_none) {
         Some(at) => at,
@@ -190,31 +239,44 @@ fn start(
     port: u16,
 ) -> Result<SocketHandle, Error> {
     socket.set_nagle_enabled(false);
+    // Every ephemeral port held: as full as the stream limits (H5-19).
+    let local = next_port(&net.sockets).ok_or(Error::Busy)?;
     socket
-        .connect(
-            net.iface.context(),
-            (IpAddress::Ipv4(addr), port),
-            next_port(),
-        )
+        .connect(net.iface.context(), (IpAddress::Ipv4(addr), port), local)
         .map_err(|_| Error::Invalid)?;
     Ok(net.sockets.add(socket))
 }
 
-/// Runs `f` on `owner`'s stream `id` with the interface just polled.
+/// Runs `f` on `owner`'s stream `id` with the interface just polled, and
+/// polls it again after; Revoked once its grant was ([`on_revoke`]).
 fn with<R>(
     owner: u64,
     id: u64,
     f: impl FnOnce(&mut tcp::Socket, &mut bool) -> R,
 ) -> Result<R, Error> {
+    with_polls(owner, id, true, f)
+}
+
+/// [`with`], polling before `f` only when `before` says to.
+fn with_polls<R>(
+    owner: u64,
+    id: u64,
+    before: bool,
+    f: impl FnOnce(&mut tcp::Socket, &mut bool) -> R,
+) -> Result<R, Error> {
+    crate::threads::ready::not_in_ready(&"the network");
     let mut guard = NET.lock();
     let net = guard.as_mut().ok_or(Error::Unavailable)?;
-    net.poll();
+    if before {
+        net.poll();
+    }
     let mut streams = STREAMS.lock();
     let stream = index(id)
         .and_then(|at| streams.open.get_mut(at)?.as_mut())
         .filter(|s| s.owner == owner)
         .ok_or(Error::BadHandle)?;
-    let socket = net.sockets.get_mut::<tcp::Socket>(stream.socket);
+    let socket = stream.socket.ok_or(Error::Revoked)?;
+    let socket = net.sockets.get_mut::<tcp::Socket>(socket);
     if matches!(
         socket.state(),
         tcp::State::Established | tcp::State::CloseWait
@@ -256,6 +318,16 @@ pub fn meter_of(owner: u64, id: u64) -> Option<super::dest::Meter> {
     (stream.owner == owner).then(|| stream.meter.clone())?
 }
 
+/// The local port `owner`'s stream `id` was given: `test=net-stream`'s look
+/// at port reuse (bug hunt 5's H5-19).
+pub fn local_port(owner: u64, id: u64) -> Option<u16> {
+    with(owner, id, |socket, _| {
+        socket.local_endpoint().map(|end| end.port)
+    })
+    .ok()
+    .flatten()
+}
+
 /// NET_SEND: queues up to [`MAX_CALL`] bytes of `data`; how many it took,
 /// which is 0 while the send buffer is full. Dead once the stream can no
 /// longer send.
@@ -276,9 +348,26 @@ pub fn send(owner: u64, id: u64, data: &[u8]) -> Result<usize, Error> {
 
 /// NET_RECV: up to `out.len()` (at most [`MAX_CALL`]) bytes received; 0 once
 /// the peer closed and everything was read; Busy while none has come yet.
+///
+/// One poll, after the read: it sends the window the read opened and takes in
+/// the frames the next read gets. A poll before it too was a second smoltcp
+/// pass each call, with its clock reads, each a VM exit when the HPET is the
+/// clock (G67); the frames it would have taken in wait for that next read, or
+/// wake a NET_POLL.
 pub fn recv(owner: u64, id: u64, out: &mut [u8]) -> Result<usize, Error> {
+    recv_with(owner, id, false, out)
+}
+
+/// [`recv`], polling before the read as well: for a caller that answers from
+/// this one call, such as an over-budget receive into no room, which must
+/// see a FIN still in the card's ring to answer 0 (#1623's review).
+pub fn recv_polled(owner: u64, id: u64, out: &mut [u8]) -> Result<usize, Error> {
+    recv_with(owner, id, true, out)
+}
+
+fn recv_with(owner: u64, id: u64, before: bool, out: &mut [u8]) -> Result<usize, Error> {
     let cap = out.len().min(MAX_CALL);
-    with(owner, id, |socket, connected| {
+    with_polls(owner, id, before, |socket, connected| {
         match socket.recv_slice(&mut out[..cap]) {
             Ok(0) | Err(tcp::RecvError::InvalidState) if *connected && !socket.may_recv() => Ok(0),
             Ok(0) => Err(Error::Busy),
@@ -315,7 +404,7 @@ pub fn poll(
 
 /// NET_CLOSE: closes `owner`'s stream `id`. What it sent still goes out; the
 /// socket stays, and counts against the limits, until its close is done or
-/// [`CLOSE_DEADLINE_MS`] has passed.
+/// [`CLOSE_DEADLINE_MS`] has passed. A revoked stream's place is freed.
 pub fn close(owner: u64, id: u64) -> Result<(), Error> {
     let mut guard = NET.lock();
     let net = guard.as_mut().ok_or(Error::Unavailable)?;
@@ -331,12 +420,16 @@ pub fn close(owner: u64, id: u64) -> Result<(), Error> {
     let Some(stream) = streams.open[at].take() else {
         return Err(Error::BadHandle);
     };
-    net.sockets.get_mut::<tcp::Socket>(stream.socket).close();
+    // A revoked stream's socket went at the revoke.
+    let Some(socket) = stream.socket else {
+        return Ok(());
+    };
+    net.sockets.get_mut::<tcp::Socket>(socket).close();
     // Within the room connect reserved: the limits keep open and closing
     // streams together to MAX_STREAMS.
     streams.closing.push(Closing {
         owner: stream.owner,
-        socket: stream.socket,
+        socket,
         bulk: stream.bulk,
         deadline: netcore::streams::deadline(hpet::nanos(), CLOSE_DEADLINE_MS),
     });
@@ -357,13 +450,51 @@ pub fn on_exit(pid: u64) {
     for slot in streams.open.iter_mut() {
         if slot.as_ref().is_some_and(|s| s.owner == pid)
             && let Some(stream) = slot.take()
+            && let Some(socket) = stream.socket
         {
-            net.sockets.get_mut::<tcp::Socket>(stream.socket).abort();
-            net.sockets.remove(stream.socket);
+            net.sockets.get_mut::<tcp::Socket>(socket).abort();
+            net.sockets.remove(socket);
         }
     }
     drop(streams);
     net.poll();
+}
+
+/// After a grant node was revoked (`handle::grant::revoke`): every stream
+/// connected on a `NetDest` given under a dead node is aborted, so the peer
+/// gets a reset, its buffers go, and nothing more leaves or arrives. Its place
+/// stays, socket-less, until its handle closes, and every use answers Revoked.
+pub fn on_revoke() {
+    // Most revokes end a request that held no stream: no need for NET then.
+    // A stream connected after this look sees the revoke itself (`connect`).
+    if !STREAMS.lock().open.iter().flatten().any(Stream::revoked) {
+        return;
+    }
+    let mut guard = NET.lock();
+    let Some(net) = guard.as_mut() else {
+        return;
+    };
+    // Only streams with a socket are aborted, and those are never more than
+    // the limit.
+    let mut aborted = [None; MAX_STREAMS];
+    let mut streams = STREAMS.lock();
+    let revoked = streams
+        .open
+        .iter_mut()
+        .flatten()
+        .filter(|stream| stream.revoked());
+    for (place, stream) in aborted.iter_mut().zip(revoked) {
+        if let Some(socket) = stream.socket.take() {
+            net.sockets.get_mut::<tcp::Socket>(socket).abort();
+            *place = Some(socket);
+        }
+    }
+    drop(streams);
+    // One poll sends each aborted socket's reset; then the sockets go.
+    net.poll();
+    for socket in aborted.into_iter().flatten() {
+        net.sockets.remove(socket);
+    }
 }
 
 /// Removes the closed streams whose close is done, and aborts the ones past
@@ -395,10 +526,10 @@ fn sweep(net: &mut Net, streams: &mut Streams, now: u64) {
     });
 }
 
-/// Streams open now: `owner`'s, and in all.
+/// Streams open now, with a socket: `owner`'s, and in all.
 pub fn count(owner: u64) -> (usize, usize) {
     let streams = STREAMS.lock();
-    let open = streams.open.iter().flatten();
+    let open = streams.open.iter().flatten().filter(|s| s.open());
     let mine = open.clone().filter(|s| s.owner == owner).count();
     (mine, open.count())
 }
@@ -406,4 +537,15 @@ pub fn count(owner: u64) -> (usize, usize) {
 /// Closed streams whose close is not done yet, in all.
 pub fn closing() -> usize {
     STREAMS.lock().closing.len()
+}
+
+/// Places of `owner`'s revoked streams whose handles are not closed yet.
+pub fn revoked_places(owner: u64) -> usize {
+    let streams = STREAMS.lock();
+    streams
+        .open
+        .iter()
+        .flatten()
+        .filter(|s| s.owner == owner && !s.open())
+        .count()
 }

@@ -263,6 +263,27 @@ impl<T: Transport> FsVolume<T> {
         Ok(out)
     }
 
+    /// The first bytes of file `path`, at most `len` and one message's
+    /// worth: what a package's header is read from without the rest of it.
+    /// `None` when there is no such file.
+    pub fn read_head(&mut self, path: &str, len: u32) -> Result<Option<Vec<u8>>, String> {
+        let path = local(path)?;
+        let Some(file) = self.open(&path, How::Existing, Rights::READ.bits())? else {
+            return Ok(None);
+        };
+        let request = Request::Read {
+            off: 0,
+            len: len.min(fsproto::MAX_DATA as u32),
+        };
+        let result = match self.ask(file, request) {
+            Ok((Reply::Data(data), _)) => Ok(Some(data)),
+            Ok((other, _)) => Err(format!("reading {path}: {other:?}")),
+            Err(why) => Err(format!("reading {path}: {why}")),
+        };
+        self.transport.close(file);
+        result
+    }
+
     /// Reads `file` into `out`, up to `size` bytes, through the bulk `Shm` if
     /// there is one and `fs` takes ReadShm; the rest goes a message at a time.
     fn read_bulk(&mut self, file: T::Handle, size: u64, out: &mut Vec<u8>) -> Result<(), String> {

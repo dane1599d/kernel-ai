@@ -113,12 +113,14 @@ pub(super) const CASES: &[TestCase] = &[
     // image's repository with no `step=`, its seven apps, and loads none (each
     // app's plan line runs the image's version), the Apps sheet lists them,
     // and Enter on `notes` opens Notes' window through the shell and the model's
-    // `ui_open`.
+    // `ui_open`. The search service, `index`, answers `status` keyword only,
+    // and the shell's route to it can call it.
     // The whole system and an app fit the admission budget (free / 2) only with
     // more than the 512 MiB default: `desktop`, `fs` and each app's window are
     // 32 MiB each.
     TestCase {
         server: true,
+        sata: true,
         data: Some(VIRTIO),
         memory_mib: Some(2048),
         expect: &[
@@ -126,6 +128,7 @@ pub(super) const CASES: &[TestCase] = &[
             "pkg: notes 1.0.0 is installed and not started from generation 1: its plan line runs the image's version",
             "pkg: generation 1 starts no app from a package",
             "desktop: drew the desk at ",
+            "desk-default: index answers status, keyword only, and the shell's route to it has CALL",
             "desktop: the Apps sheet lists 7 apps, 7 installed",
             "desktop: the Apps sheet sent \"open notes\"",
             "process notes-window (pid ",
@@ -146,6 +149,18 @@ pub(super) const CASES: &[TestCase] = &[
             "desk-no-memory: with no memory left, opening Notes said so plainly: Not enough memory to open Notes",
         ],
         ..case("desk-no-memory", "test=desk-no-memory")
+    },
+    // The same system asked for a goal, an install and an app: its plan runs
+    // no `goals`, installs nothing and has no `start=pkg` line, so each answer
+    // says so at once. The mock model picks the rows.
+    TestCase {
+        server: true,
+        data: Some(VIRTIO),
+        memory_mib: Some(2048),
+        expect: &[
+            "desk-honest: a goal, an install and an app were each refused with why, with no card and nothing recorded as done",
+        ],
+        ..case("desk-honest", "test=desk-honest")
     },
     // P4 task 8: a saved appearance repaints `desktop` at once and holds across
     // its restart, read from the screen's own pixels. `kai-data` holds the

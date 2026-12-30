@@ -8,6 +8,7 @@ mod fake;
 mod file;
 mod journal;
 mod restart;
+mod room;
 mod rules;
 mod scenario;
 mod screen;

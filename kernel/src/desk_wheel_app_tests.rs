@@ -10,17 +10,14 @@
 //! and logs "window 1 scrolled N rows" only when the content moved
 //! (`deskcore::scrolled`). The host checks the lines.
 
+use crate::agent_desk_tests::window_up;
 use crate::desk_tests::{report, report_wheel};
-use crate::display::claim;
-use crate::{ipc, log, process, threads};
+use crate::{ipc, log, threads};
 
 /// The plan lines: `ui-window`'s, with `desktop` logging the wheel (`wheel_log=on`).
 pub const PLAN: &str = "desktop caps=display+input+serve pages=8192 stack_pages=512 wheel_log=on\n\
      notes-window program=comphost caps=serve+component+call uses=desktop pages=8192 stack_pages=512 burst_ms=20000 version=1";
 const CASE: &str = "desk-wheel-app";
-const WAIT_MS: u64 = 60_000;
-/// Time for comphost to start the app and paint its first frame under TCG.
-const OPEN_MS: u64 = 10_000;
 const CALL_MS: u64 = 10_000;
 /// Notes added: twice what its list shows at 640x420.
 const NOTES: u32 = 30;
@@ -31,20 +28,7 @@ const START: (i32, i32) = (640, 400);
 const LIST: (i32, i32) = (150, 350);
 
 pub fn check() -> Result<(), &'static str> {
-    for _ in 0..WAIT_MS / 50 {
-        if crate::desk_tests::desktop_shows()
-            && claim::flushes() > 0
-            && !process::named("notes-window").is_empty()
-        {
-            break;
-        }
-        threads::sleep_ms(50);
-    }
-    if !crate::desk_tests::desktop_shows() {
-        log!("{CASE}: the desktop never took the screen");
-        return Err("desk-wheel-app: the desktop never took the screen");
-    }
-    threads::sleep_ms(OPEN_MS);
+    window_up(CASE, "notes-window")?;
     for n in 0..NOTES {
         let add = alloc::format!(
             "kai-call 1

@@ -46,7 +46,11 @@
 //! quantum for each other request of its class; and while agents of a class all have
 //! work, each one's share of the tokens stays within 20% of its share of the weights.
 //! The user's request waits for the quantum in flight and the moves its slot needs.
-//! The tests check these over random workloads.
+//! The tests check these over random workloads. Whole jobs
+//! ([`Scheduler::next_whole`], llm's agent jobs) have the same order, but the
+//! bounds are in jobs: a job waits at most [`AGING_MS`] plus a whole run of each
+//! job ahead of it in its class (an answer held in its slot goes first), and the
+//! token shares hold over many jobs (`jobs::turns_tests`).
 //!
 //! **Grammar-shaped answers** ([`Shape::Grammar`]: `act`'s call and `script`'s code)
 //! are decoded under a grammar whose state the engine does not keep across a stop,

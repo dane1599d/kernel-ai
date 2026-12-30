@@ -96,7 +96,15 @@ impl<'a> Object<'a> {
                     });
                 }
                 Payload::DataSection(reader) => {
-                    object.data_count = reader.count();
+                    // The header's count is the input's, and sizes
+                    // `segment_align` in `attach`: count the segments that
+                    // parse, so it cannot name more than the section holds.
+                    let mut count = 0u32;
+                    for segment in reader.clone() {
+                        segment.map_err(parse_err)?;
+                        count += 1;
+                    }
+                    object.data_count = count;
                     object.data = Some(Patchable {
                         index: section,
                         payload: slice(wasm, reader.range())?,
@@ -111,7 +119,9 @@ impl<'a> Object<'a> {
                     }
                     KnownCustom::Reloc(reader) => {
                         let entries = reader.entries();
-                        let mut list = Vec::with_capacity(entries.count() as usize);
+                        // The count is the input's, so it sizes nothing: a
+                        // count of 2^28 in a 20-byte section is an error below.
+                        let mut list = Vec::new();
                         for entry in entries {
                             list.push(entry.map_err(parse_err)?);
                         }

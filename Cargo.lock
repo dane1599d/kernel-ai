@@ -106,6 +106,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloc-no-stdlib"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
+dependencies = [
+ "alloc-no-stdlib",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -116,6 +131,10 @@ name = "allocator-api2"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c880a97d28a3681c0267bd29cff89621202715b065127cd445fa0f0fe0aa2880"
+
+[[package]]
+name = "amdvi"
+version = "0.1.0-dev"
 
 [[package]]
 name = "anyhow"
@@ -211,6 +230,27 @@ name = "bpe"
 version = "0.1.0-dev"
 dependencies = [
  "gguf",
+]
+
+[[package]]
+name = "brotli"
+version = "9.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9071f285ed78f04f37d675abaaef5de7689e2f30a216c8dc6795465d81910a13"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
+ "brotli-decompressor",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "664148598c930650998ef56df301329ffe7b4cdb02d49b2a3fca3bcaf2185bcb"
+dependencies = [
+ "alloc-no-stdlib",
+ "alloc-stdlib",
 ]
 
 [[package]]
@@ -326,6 +366,13 @@ name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+
+[[package]]
+name = "comp-agent-fixture"
+version = "0.1.0-dev"
+dependencies = [
+ "wit-bindgen 0.63.0",
+]
 
 [[package]]
 name = "comp-editor-ui"
@@ -522,6 +569,7 @@ name = "comp-notes-ui"
 version = "0.1.0-dev"
 dependencies = [
  "comp-notes",
+ "comp-ui-bind",
  "compsdk",
  "deskcore",
  "gfx2d",
@@ -548,10 +596,10 @@ version = "0.1.0-dev"
 dependencies = [
  "comp-notes",
  "comp-notes-ui",
+ "comp-ui-bind",
  "compsdk",
  "minicbor",
  "uikit",
- "wit-bindgen 0.63.0",
 ]
 
 [[package]]
@@ -567,6 +615,7 @@ name = "comp-settings-ui"
 version = "0.1.0-dev"
 dependencies = [
  "comp-settings",
+ "comp-ui-bind",
  "deskcore",
  "gfx2d",
  "look",
@@ -586,8 +635,10 @@ dependencies = [
  "comp-settings-ui",
  "comp-ui-bind",
  "compsdk",
+ "kaimem",
  "livecore",
  "minicbor",
+ "textsafe",
  "uikit",
  "wasmhost",
  "wit-bindgen 0.63.0",
@@ -599,6 +650,7 @@ version = "0.1.0-dev"
 dependencies = [
  "minicbor",
  "termcore",
+ "textsafe",
 ]
 
 [[package]]
@@ -606,6 +658,7 @@ name = "comp-terminal-ui"
 version = "0.1.0-dev"
 dependencies = [
  "comp-terminal",
+ "comp-ui-bind",
  "deskcore",
  "gfx2d",
  "look",
@@ -838,9 +891,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -933,6 +986,7 @@ dependencies = [
  "sha2 0.11.1",
  "surfabi",
  "termcore",
+ "textsafe",
 ]
 
 [[package]]
@@ -1063,6 +1117,10 @@ name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
+name = "espfat"
+version = "0.1.0-dev"
 
 [[package]]
 name = "fallible-iterator"
@@ -1290,6 +1348,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hda"
+version = "0.1.0-dev"
+dependencies = [
+ "devkit",
+]
+
+[[package]]
 name = "heapless"
 version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1367,6 +1432,7 @@ dependencies = [
  "libm",
  "quant",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -1376,6 +1442,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b5cf4372d022092674a83b8febf5865f7a573cc0c5baec5e49c879b6a20978f"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "installer"
+version = "0.1.0-dev"
+dependencies = [
+ "bootslot",
+ "diskmap",
+ "espfat",
+ "kaifs",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -1409,6 +1486,7 @@ dependencies = [
  "agentabi",
  "kabi",
  "kaipkg",
+ "livecore",
  "netdest",
 ]
 
@@ -1430,6 +1508,9 @@ dependencies = [
 [[package]]
 name = "kaigrants"
 version = "0.0.0"
+dependencies = [
+ "captable",
+]
 
 [[package]]
 name = "kailink"
@@ -1445,6 +1526,7 @@ name = "kaimem"
 version = "0.1.0-dev"
 dependencies = [
  "agentabi",
+ "textsafe",
 ]
 
 [[package]]
@@ -1452,13 +1534,18 @@ name = "kainet"
 version = "0.1.0-dev"
 dependencies = [
  "aes-gcm",
+ "brotli",
+ "brotli-decompressor",
  "chacha20poly1305",
+ "crc32fast",
  "ed25519-dalek",
+ "flate2",
  "getrandom 0.3.4",
  "hmac",
  "httparse",
  "kabi",
  "kainet",
+ "miniz_oxide",
  "netdest",
  "p256",
  "p384",
@@ -1489,10 +1576,15 @@ dependencies = [
  "llmproto",
  "serde_json",
  "sha2 0.11.1",
+ "textsafe",
 ]
 
 [[package]]
 name = "kaiprofile"
+version = "0.1.0-dev"
+
+[[package]]
+name = "kaiscsi"
 version = "0.1.0-dev"
 
 [[package]]
@@ -1510,6 +1602,7 @@ name = "kernel"
 version = "0.1.0-dev"
 dependencies = [
  "acpitables",
+ "amdvi",
  "bitflags 2.13.2",
  "bootslot",
  "captable",
@@ -1520,8 +1613,10 @@ dependencies = [
  "devmatch",
  "diskmap",
  "editcore",
+ "espfat",
  "fsproto",
  "gfxcore",
+ "hda",
  "kabi",
  "kaibundle",
  "kaiprofile",
@@ -1536,12 +1631,11 @@ dependencies = [
  "noto-sans-mono-bitmap",
  "nvme",
  "pci",
+ "rtc",
  "sched",
  "serde",
  "serde_json",
  "smoltcp",
- "spike-rhai",
- "spike-wasmi",
  "spin 0.12.3",
  "supervise",
  "talc",
@@ -1610,6 +1704,7 @@ dependencies = [
  "sched",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -1637,6 +1732,9 @@ dependencies = [
 [[package]]
 name = "maintcore"
 version = "0.1.0-dev"
+dependencies = [
+ "supervise",
+]
 
 [[package]]
 name = "managed"
@@ -1700,6 +1798,7 @@ dependencies = [
  "comp-models",
  "fsproto",
  "kabi",
+ "llmproto",
  "sha2 0.11.1",
 ]
 
@@ -2149,6 +2248,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rtc"
+version = "0.1.0-dev"
+dependencies = [
+ "tzcore",
+]
+
+[[package]]
 name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2241,7 +2347,10 @@ name = "searchcore"
 version = "0.1.0-dev"
 dependencies = [
  "fsproto",
+ "infer",
+ "quant",
  "semindex",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -2268,6 +2377,7 @@ dependencies = [
  "infer",
  "libm",
  "quant",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -2308,9 +2418,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -2361,12 +2471,15 @@ dependencies = [
  "bootslot",
  "ccserve",
  "comp-models",
+ "comp-settings-window",
  "deskcore",
  "editcore",
+ "fsproto",
  "goalcore",
  "kabi",
  "kaiagent",
  "kaigrants",
+ "kaimem",
  "kainet",
  "kaiprofile",
  "livecore",
@@ -2378,9 +2491,12 @@ dependencies = [
  "promptcore",
  "rhai",
  "sched",
+ "searchcore",
+ "semindex",
  "serde_json",
  "sha2 0.11.1",
  "termcore",
+ "webtext",
 ]
 
 [[package]]
@@ -2461,20 +2577,6 @@ dependencies = [
  "defmt",
  "heapless",
  "managed",
-]
-
-[[package]]
-name = "spike-rhai"
-version = "0.1.0-dev"
-dependencies = [
- "rhai",
-]
-
-[[package]]
-name = "spike-wasmi"
-version = "0.1.0-dev"
-dependencies = [
- "wasmi",
 ]
 
 [[package]]
@@ -2613,6 +2715,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "textsafe"
+version = "0.1.0-dev"
+
+[[package]]
 name = "thin-vec"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2711,6 +2817,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "tzcore"
+version = "0.1.0-dev"
+
+[[package]]
 name = "uelf"
 version = "0.1.0-dev"
 
@@ -2762,6 +2872,7 @@ name = "updatenet"
 version = "0.1.0-dev"
 dependencies = [
  "bootslot",
+ "kabi",
  "kainet",
  "kaipkg",
  "kaituf",
@@ -2790,6 +2901,7 @@ dependencies = [
  "goalcore",
  "infer",
  "kabi",
+ "kaiagent",
  "kaibundle",
  "kaifs",
  "kainet",
@@ -2799,6 +2911,7 @@ dependencies = [
  "livecore",
  "llmproto",
  "look",
+ "maintcore",
  "modelchan",
  "netdest",
  "p256",
@@ -2806,6 +2919,8 @@ dependencies = [
  "quant",
  "rustls",
  "sched",
+ "searchcore",
+ "semindex",
  "serde_json",
  "sha2 0.11.1",
  "shellcore",
@@ -2819,6 +2934,7 @@ dependencies = [
  "uipaint",
  "updatenet",
  "wasmhost",
+ "zeroize",
 ]
 
 [[package]]
@@ -3050,6 +3166,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "webtext"
+version = "0.1.0-dev"
+dependencies = [
+ "textsafe",
+]
+
+[[package]]
 name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3273,6 +3396,7 @@ name = "xhci"
 version = "0.1.0-dev"
 dependencies = [
  "devkit",
+ "kaiscsi",
 ]
 
 [[package]]
@@ -3292,17 +3416,21 @@ dependencies = [
  "diskmap",
  "ed25519-compact",
  "editcore",
+ "espfat",
  "getrandom 0.2.17",
  "gfxcore",
  "gguf",
  "goalcore",
  "infer",
+ "installer",
  "kabi",
+ "kaiagent",
  "kaibundle",
  "kaifs",
  "kaimem",
  "kainet",
  "kaipkg",
+ "kaiprofile",
  "kaituf",
  "linetable",
  "livecore",
@@ -3315,6 +3443,7 @@ dependencies = [
  "rustc-demangle",
  "rustls",
  "sched",
+ "semindex",
  "semver",
  "serde_json",
  "sha2 0.11.1",

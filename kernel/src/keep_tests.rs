@@ -13,6 +13,7 @@
 //! - Boot 2 (`reread`), on the same disk: the shell replays the saved list at
 //!   start, so Notes again does not nap; `keep-running off` lets it nap.
 
+use crate::agent_desk_tests::window_up;
 use crate::display::claim;
 use crate::{hpet, ipc, log, process, threads};
 use alloc::format;
@@ -32,8 +33,6 @@ pub const PLAN: &str = "desktop caps=display+input+serve pages=8192 stack_pages=
      settings-window program=spinner pages=64 idle=1";
 const WAIT_MS: u64 = 60_000;
 const CALL_MS: u64 = 60_000;
-/// Time for comphost to start the app and paint its first frame under TCG.
-const OPEN_MS: u64 = 10_000;
 /// The nap, and time for comphost to notice it is due.
 const NAP_MS: u64 = 3_000 + 4_000;
 /// How often the stand-in asks `desktop` for its answers.
@@ -60,6 +59,12 @@ fn pid_of(name: &str) -> Result<u64, &'static str> {
 /// `service`'s answer to `request`, sent as process `pid` would.
 fn call_as(service: &str, pid: u64, request: &str) -> Result<String, &'static str> {
     let deadline = hpet::nanos() + CALL_MS * 1_000_000;
+    // A service binds its endpoint on its first receive, which can be after
+    // it is on screen and its processes exist. `ipc::call` (`call_from_unless`)
+    // waits for the bind; `call_as` does not, so a call made too early failed
+    // at once: wait here, and say so when it never binds.
+    ipc::wait_bound(service, deadline, || false)
+        .map_err(|_| "keep-running: a service never bound its endpoint")?;
     ipc::call_as(service, request.as_bytes(), pid, deadline, || false)
         .map(|reply| String::from_utf8_lossy(&reply).into_owned())
         .map_err(|_| "keep-running: a service did not reply")
@@ -98,7 +103,7 @@ fn naps_when_left() -> Result<bool, &'static str> {
 
 /// Sends `request` as the Settings app, with `user` as comphost would set it,
 /// and waits for the shell's answer: `ok` or `err`, then its text.
-fn settings(ticket: u32, user: bool, request: &str) -> Result<String, &'static str> {
+pub(crate) fn settings(ticket: u32, user: bool, request: &str) -> Result<String, &'static str> {
     let pid = pid_of(SETTINGS)?;
     let put = format!("settings put\n{ticket}\t{}\t{request}", u8::from(user));
     if call_as("desktop", pid, &put)? != "ok" {
@@ -147,8 +152,7 @@ fn up() -> Result<(), &'static str> {
                     .all(|name| !process::named(name).is_empty())
         },
     )?;
-    threads::sleep_ms(OPEN_MS);
-    Ok(())
+    window_up("keep-running", APP)
 }
 
 pub fn check(reread: bool) -> Result<(), &'static str> {

@@ -5,6 +5,8 @@
 //! never more than `MAX_ADDRESSES` addresses, and an allocation bounded by
 //! the input.
 
+#[path = "../../fuzz/dns_harness.rs"]
+mod harness;
 #[path = "../../testkit/hostile.rs"]
 mod hostile;
 
@@ -126,4 +128,37 @@ fn every_field_at_every_extreme_stays_in_bounds() {
 fn seeded_mutations_stay_in_bounds() {
     hostile::fuzz(&cname_and_a(), 0xD45, MUTATIONS, check);
     hostile::fuzz(&many_a(), 0xD46, MUTATIONS, check);
+}
+
+/// The fuzz target's body (`fuzz/dns_harness.rs`) over the samples, every
+/// prefix and mutations of them.
+#[test]
+fn the_fuzz_target_returns_for_the_samples_and_their_mutations() {
+    for (n, sample) in [cname_and_a(), many_a()].iter().enumerate() {
+        harness::dns_reply(sample);
+        hostile::truncations(sample, |_, prefix| harness::dns_reply(prefix));
+        hostile::fuzz(sample, 0xD47 + n as u64, MUTATIONS, harness::dns_reply);
+    }
+}
+
+/// Writes the `dns_reply` target's seeds, one file each, to
+/// `$FUZZ_SEED_DIR/dns_reply/`: the two samples, an NXDOMAIN, a truncated
+/// reply and a cut one.
+#[test]
+#[ignore = "writes the fuzz corpus seeds; fuzz.yml runs it"]
+fn write_fuzz_seeds() {
+    let dir = std::env::var("FUZZ_SEED_DIR").expect("FUZZ_SEED_DIR names the corpus folder");
+    let folder = std::path::Path::new(&dir).join("dns_reply");
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut nxdomain = many_a();
+    nxdomain[3] = 0x83;
+    let mut truncated = cname_and_a();
+    truncated[2] = 0x83;
+    let cut = cname_and_a()[..30].to_vec();
+    for (n, seed) in [cname_and_a(), many_a(), nxdomain, truncated, cut]
+        .into_iter()
+        .enumerate()
+    {
+        std::fs::write(folder.join(format!("seed-{n}")), seed).unwrap();
+    }
 }

@@ -8,7 +8,8 @@ use fsproto::{Error, Reply};
 use modelchan::Sha256;
 use modelchan::fetch::{
     self, CopyRefused, DISK_MARGIN, FIXTURE, Fit, HUGGING_FACE, Hosts, MODEL_CHUNK, Machine,
-    PARTIAL_DIR, Refused, Source, ask, disk_need, guest_mib_of, offers, plan, subject,
+    PARTIAL_DIR, Refused, Source, ask, disk_need, embedder_name, guest_mib_of, offers, plan,
+    plan_embedder, subject,
 };
 
 const GIB: u64 = 1 << 30;
@@ -91,7 +92,7 @@ fn a_4_gib_guest_is_offered_the_1_7b_and_a_6_gib_one_the_4b() {
     assert_eq!(
         four[0].fit,
         Fit::Memory {
-            need_mib: 4160,
+            need_mib: 4544,
             have_mib: 4096
         }
     );
@@ -235,9 +236,9 @@ fn the_one_ask_names_the_model_its_size_and_the_host() {
 fn the_guest_reads_as_the_step_its_vm_was_sized_in() {
     const MIB: u64 = 1 << 20;
     // xtask's VM for Qwen3-4B, less a little the firmware keeps.
-    assert_eq!(guest_mib_of(4160 * MIB - 10 * MIB), 4160);
-    assert_eq!(guest_mib_of(4160 * MIB), 4160);
-    // 4 GiB, whole or less a little, is not 4,160.
+    assert_eq!(guest_mib_of(4544 * MIB - 10 * MIB), 4544);
+    assert_eq!(guest_mib_of(4544 * MIB), 4544);
+    // 4 GiB, whole or less a little, is not 4,544.
     assert_eq!(guest_mib_of(4096 * MIB), 4096);
     assert_eq!(guest_mib_of(4096 * MIB - 640 * 1024), 4096);
     assert_eq!(guest_mib_of(0), 0);
@@ -248,7 +249,7 @@ fn the_guest_reads_as_the_step_its_vm_was_sized_in() {
     // So a VM sized for the 4B by xtask is offered it, and a 4 GiB one is not.
     let role = role();
     let sized = Machine {
-        memory_mib: guest_mib_of(4150 * MIB),
+        memory_mib: guest_mib_of(4534 * MIB),
         ..machine(6)
     };
     assert_eq!(fetch::fit(&role[2], &sized), Fit::Fits);
@@ -316,7 +317,7 @@ fn a_job_reaches_its_source_and_storage_hosts_on_443_and_lands_in_the_store() {
         (
             "qwen3-4b-2507",
             Refused::Memory {
-                need_mib: 4160,
+                need_mib: 4544,
                 have_mib: 4096,
             },
         ),
@@ -327,11 +328,11 @@ fn a_job_reaches_its_source_and_storage_hosts_on_443_and_lands_in_the_store() {
     }
     assert_eq!(
         Refused::Memory {
-            need_mib: 4160,
+            need_mib: 4544,
             have_mib: 4096
         }
         .why(),
-        "it needs 4160 MiB of memory and this machine has 4096 MiB"
+        "it needs 4544 MiB of memory and this machine has 4096 MiB"
     );
 }
 
@@ -417,4 +418,69 @@ fn a_copy_refused_for_its_hash_is_the_partials_fault() {
         assert_eq!(refused, CopyRefused::Store(Reply::Failed(error)));
         assert!(refused.why().starts_with("the store refused the model"));
     }
+}
+
+const EMBEDDER: u64 = 639_150_592;
+
+fn embedder() -> Vec<Signed> {
+    vec![signed(
+        "qwen3-embedding-0.6b",
+        "Qwen3-Embedding-0.6B Q8_0",
+        EMBEDDER,
+        0x42,
+        "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/370f27d7550e0def9b39c1f16d3fbaa13aa67728/Qwen3-Embedding-0.6B-Q8_0.gguf",
+    )]
+}
+
+#[test]
+fn an_embedder_lands_in_the_stores_embedder_folder_and_is_no_chat_model() {
+    let job = plan_embedder(&embedder(), &machine(6), "qwen3-embedding-0.6b").unwrap();
+    let name = format!("embedder/{}.gguf", "42".repeat(32));
+    assert_eq!(embedder_name(&[0x42; 32]), name);
+    assert!(job.embedder);
+    assert_eq!(job.path, format!("/system/models/{name}"));
+    assert_eq!(job.chunks, format!("{}.chunks", "42".repeat(32)));
+    // The same job for a chat model lands in the root.
+    let chat = plan(&role(), &machine(6), "qwen3-0.6b").unwrap();
+    assert!(!chat.embedder);
+    assert!(!chat.path.contains("embedder"));
+    // Planned as a chat model, the role of embedders is not the role's.
+    assert!(matches!(
+        plan(&embedder(), &machine(6), "qwen3-embedding-0.6b").map(|j| j.embedder),
+        Ok(false)
+    ));
+}
+
+#[test]
+fn an_embedder_is_not_held_to_the_guests_memory_but_to_its_disk_and_store() {
+    let id = "qwen3-embedding-0.6b";
+    // A guest too small to run a model of its size still takes the embedder,
+    // which `search` maps only when there is room.
+    let small = Machine {
+        memory_mib: 512,
+        ..machine(4)
+    };
+    assert!(plan(&embedder(), &small, id).is_err());
+    assert!(plan_embedder(&embedder(), &small, id).is_ok());
+    let tight = Machine {
+        free_bytes: disk_need(EMBEDDER, 0) - 1,
+        ..machine(6)
+    };
+    assert!(matches!(
+        plan_embedder(&embedder(), &tight, id),
+        Err(Refused::Disk { .. })
+    ));
+    let store = Store {
+        blobs: vec![Stored {
+            sha256: [0x42; 32],
+            length: EMBEDDER,
+        }],
+        ..Store::default()
+    };
+    let held = Machine {
+        store: &store,
+        ..machine(6)
+    };
+    assert_eq!(plan_embedder(&embedder(), &held, id), Err(Refused::Stored));
+    assert!(plan_embedder(&role(), &machine(6), id).is_err());
 }

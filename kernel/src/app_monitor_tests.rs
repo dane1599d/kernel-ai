@@ -7,8 +7,8 @@
 //! same sample. "stop spin-a" is the OS's `process_stop`, which asks: the case
 //! reads the menu, answers Deny, and the spinner is still running.
 
-use crate::display::claim;
-use crate::{console, ipc, log, process, threads};
+use crate::agent_desk_tests::{printed, window_up};
+use crate::{ipc, log, process};
 use alloc::format;
 use alloc::string::String;
 
@@ -25,12 +25,8 @@ pub fn plan() -> String {
     )
 }
 
-const WAIT_MS: u64 = 60_000;
 const CALL_MS: u64 = 60_000;
-/// Time for comphost to start the app, paint its first frame and give it a few
-/// samples under TCG.
-const OPEN_MS: u64 = 12_000;
-/// The requests the mock model answers (`xtask/src/mock_llm.rs`).
+/// The requests the mock model answers (`xtask/src/mock_llm/acts.rs`).
 const SORT: &str = "sort the monitor by memory";
 const SELECT: &str = "select spin-a in the monitor";
 const STOP: &str = "stop spin-a";
@@ -43,20 +39,8 @@ fn reply_to(line: &str) -> Result<String, &'static str> {
 }
 
 pub fn check() -> Result<(), &'static str> {
-    for _ in 0..WAIT_MS / 50 {
-        let desktop = process::named("desktop").first().map(|&(pid, _)| pid);
-        let shows = desktop.and_then(|pid| {
-            process::with_table(|t| t.iter().position(|p| p.live() && p.pid == pid))
-        });
-        if shows.is_some_and(claim::shows) && !process::named(NAME).is_empty() {
-            break;
-        }
-        threads::sleep_ms(50);
-    }
-    if !console::suspended() {
-        return Err("app-monitor: the desktop never took the screen");
-    }
-    threads::sleep_ms(OPEN_MS);
+    window_up("app-monitor", NAME)?;
+    printed("app-monitor", "comphost: the first system sample reached")?;
 
     // The agent sorts by memory; the app names the top process from its sample.
     let sorted = reply_to(SORT)?;

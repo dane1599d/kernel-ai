@@ -107,7 +107,8 @@ pub enum Refused {
     NotInstalled(String),
     /// Resolution's one sentence.
     Unresolved(String),
-    /// The download's length or SHA-256 is not its index entry's.
+    /// The download's length or SHA-256 is not its index entry's, or the entry's
+    /// length is more than a package may be.
     BadHash(String),
     /// The object's own header differs from its index entry (cargo's rule).
     HeaderDiffers(String),
@@ -248,14 +249,55 @@ pub fn in_action(
     }
 }
 
-fn object_header(bytes: &[u8]) -> Result<Header, String> {
+/// The header says what the entry says of the package: its name, version and
+/// depends (cargo's rule, as far as an `Entry` carries it).
+fn names_entry(h: &Header, entry: &Entry) -> bool {
+    h.name == entry.name && h.version == entry.version && h.depends == entry.depends
+}
+
+/// `bytes`' header; one of `kind agent` only when `agents` says so: what is
+/// stored already, and [`Store::install_agent`]'s fetch, never another fetch.
+fn object_header(bytes: &[u8], agents: bool) -> Result<Header, String> {
     let files = bundle::files(bytes)?;
     let (_, header) = files
         .first()
         .filter(|(p, _)| *p == HEADER)
         .ok_or("no header")?;
     let header = core::str::from_utf8(header).map_err(|_| "a header is not text")?;
-    Header::parse(header)
+    Header::parse_with(header, agents)
+}
+
+/// An entry for each package of `installed` whose object `index` does not
+/// list, made from its own stored header, for [`resolve::resolve_stored`]: an
+/// install or a remove with another repository's index, as `local`'s after a
+/// mirror install, keeps what the kept packages depend on (H3-13). Only its
+/// name, version, hash, size, dependencies and grants are filled in: it is
+/// never fetched.
+fn stored_entries(
+    vol: &mut dyn Volume,
+    installed: &[Installed],
+    index: &[Entry],
+) -> Result<Vec<Entry>, String> {
+    let mut stored = Vec::new();
+    for p in installed
+        .iter()
+        .filter(|p| !index.iter().any(|e| e.sha == p.sha))
+    {
+        let bytes = vol.read(&object_path(&p.sha))?.ok_or_else(|| {
+            alloc::format!("{} is installed but its object is not stored", p.name)
+        })?;
+        stored.push(Entry {
+            name: p.name.clone(),
+            version: p.version,
+            sha: p.sha,
+            size: bytes.len() as u64,
+            depends: object_header(&bytes, true)?.depends,
+            grants: p.grants.clone(),
+            effects: Vec::new(),
+            yanked: false,
+        });
+    }
+    Ok(stored)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -294,7 +336,7 @@ impl Store {
             return Ok(false);
         }
         for (entry, bytes) in image {
-            self.fetch(cx, &mut Local(bytes), entry)?;
+            self.fetch(cx, &mut Local(bytes), entry, false)?;
         }
         let packages = image
             .iter()
@@ -344,17 +386,33 @@ impl Store {
 
     /// Fetches `entry`'s object unless it is stored: piece by piece into
     /// `.partial` (resuming what is there), then checked and renamed in.
-    fn fetch(&self, cx: &mut Ctx<'_>, source: &mut dyn Source, entry: &Entry) -> Result<(), Error> {
+    fn fetch(
+        &self,
+        cx: &mut Ctx<'_>,
+        source: &mut dyn Source,
+        entry: &Entry,
+        agents: bool,
+    ) -> Result<(), Error> {
         if present(cx.vol, &entry.sha)? {
-            // Already here, and checked when it came; but this entry's effects
+            // Already here, and checked when it came; but this entry must say
+            // what the object's header says (an entry for 1.0.1 with the 1.0.0
+            // object's hash would record the wrong version), and its effects
             // are what the card showed, so they must be the object's too.
             let object = cx.vol.read(&object_path(&entry.sha))?.unwrap_or_default();
-            let declared =
-                object_header(&object).and_then(|h| effects::check(&h, &object, &entry.effects));
+            let header = object_header(&object, agents);
+            if !header.as_ref().is_ok_and(|h| names_entry(h, entry)) {
+                return refuse(Refused::HeaderDiffers(entry.name.clone()));
+            }
+            let declared = header.and_then(|h| effects::check(&h, &object, &entry.effects));
             return match declared {
                 Ok(()) => Ok(()),
                 Err(_) => refuse(Refused::EffectsDiffer(entry.name.clone())),
             };
+        }
+        // The size is the signed index's, and a mirror's partial is read whole
+        // below: nothing over what a package may be is fetched.
+        if entry.size > crate::bundle::MAX_BYTES as u64 {
+            return refuse(Refused::BadHash(entry.name.clone()));
         }
         let partial = partial_path(&entry.sha);
         let mut have = cx.vol.read(&partial)?.map_or(0, |b| b.len() as u64);
@@ -372,12 +430,8 @@ impl Store {
         let why = if got.len() as u64 != entry.size || sha256(&got) != entry.sha {
             Some(Refused::BadHash(entry.name.clone()))
         } else {
-            match object_header(&got) {
-                Ok(h)
-                    if h.name == entry.name
-                        && h.version == entry.version
-                        && h.depends == entry.depends =>
-                {
+            match object_header(&got, agents) {
+                Ok(h) if names_entry(&h, entry) => {
                     if effects::check(&h, &got, &entry.effects).is_err() {
                         Some(Refused::EffectsDiffer(entry.name.clone()))
                     } else {
@@ -411,6 +465,39 @@ impl Store {
         wants: &[Want<'_>],
         force: bool,
     ) -> Result<u64, Error> {
+        self.install_kinds(cx, source, index, provided, wants, force, false)
+    }
+
+    /// Installs agent package `entry` alone, as [`Store::install`] would,
+    /// its object's `kind agent` header taken: `pkg`'s agent path only, which
+    /// has checked the bytes as an agent's (`kaiagent::package::check`). Every
+    /// other fetch refuses an agent's header (P4b's review, r237).
+    pub fn install_agent(
+        &self,
+        cx: &mut Ctx<'_>,
+        source: &mut dyn Source,
+        entry: Entry,
+        provided: &[(&str, Version)],
+    ) -> Result<u64, Error> {
+        let name = entry.name.clone();
+        let want = [Want {
+            name: &name,
+            range: None,
+        }];
+        self.install_kinds(cx, source, &[entry], provided, &want, false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_kinds(
+        &self,
+        cx: &mut Ctx<'_>,
+        source: &mut dyn Source,
+        index: &[Entry],
+        provided: &[(&str, Version)],
+        wants: &[Want<'_>],
+        force: bool,
+        agents: bool,
+    ) -> Result<u64, Error> {
         let cur = current(cx.vol)?;
         let now = generation(cx.vol, cur)?;
         let fresh: Vec<&Want<'_>> = wants
@@ -438,7 +525,8 @@ impl Store {
             name: w.name,
             range: w.range,
         }));
-        let picks = resolve::resolve(index, provided, &now.packages, &all)
+        let stored = stored_entries(cx.vol, &now.packages, index)?;
+        let picks = resolve::resolve_stored(index, &stored, provided, &now.packages, &all)
             .map_err(|why| Error::Refused(Refused::Unresolved(why)))?;
         let bad = failed(cx.vol)?;
         if let Some(p) = picks
@@ -448,7 +536,7 @@ impl Store {
             return refuse(Refused::Failed(p.name.clone()));
         }
         for entry in picks.iter().filter_map(|p| p.entry.as_ref()) {
-            self.fetch(cx, source, entry)?;
+            self.fetch(cx, source, entry, agents)?;
         }
         let packages = picks
             .into_iter()
@@ -498,7 +586,8 @@ impl Store {
                 range: None,
             })
             .collect();
-        let picks = resolve::resolve(index, provided, &now.packages, &keep)
+        let stored = stored_entries(cx.vol, &now.packages, index)?;
+        let picks = resolve::resolve_stored(index, &stored, provided, &now.packages, &keep)
             .map_err(|why| Error::Refused(Refused::Unresolved(why)))?;
         // Only what was installed stays: removing never fetches.
         let packages = now
@@ -640,7 +729,7 @@ pub fn check(vol: &mut dyn Volume, store: &Store, now: Time) -> Result<Summary, 
         let bytes = vol
             .read(&object_path(&p.sha))?
             .ok_or_else(|| alloc::format!("current {cur} names {}, which is not stored", p.name))?;
-        let header = object_header(&bytes)?;
+        let header = object_header(&bytes, true)?;
         for d in header
             .depends
             .iter()
@@ -697,70 +786,4 @@ pub fn check(vol: &mut dyn Volume, store: &Store, now: Time) -> Result<Summary, 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::memvol::MemVolume;
-
-    /// A volume whose writes to `current` fail, as a full disk's would.
-    struct Full(MemVolume);
-
-    impl Volume for Full {
-        fn begin(&mut self, action: u64) -> Result<(), String> {
-            self.0.begin(action)
-        }
-        fn commit(&mut self) -> Result<(), String> {
-            self.0.commit()
-        }
-        fn abort(&mut self) -> Result<(), String> {
-            self.0.abort()
-        }
-        fn read(&mut self, path: &str) -> Result<Option<Vec<u8>>, String> {
-            self.0.read(path)
-        }
-        fn list(&mut self, dir: &str) -> Result<Vec<String>, String> {
-            self.0.list(dir)
-        }
-        fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
-            match path == CURRENT {
-                true => Err("no space".into()),
-                false => self.0.write(path, bytes),
-            }
-        }
-        fn append(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
-            self.0.append(path, bytes)
-        }
-        fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
-            self.0.rename(from, to)
-        }
-        fn remove(&mut self, path: &str) -> Result<(), String> {
-            self.0.remove(path)
-        }
-    }
-
-    struct NoLedger;
-
-    impl Ledger for NoLedger {
-        fn switched(&mut self, _: &mut dyn Volume, _: u64, _: &Generation) -> Result<(), String> {
-            Ok(())
-        }
-        fn collected(&mut self, _: &mut dyn Volume, _: &[u64], _: usize) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_switch_that_fails_partway_aborts_its_action() {
-        let mut vol = Full(MemVolume::default());
-        let mut cx = Ctx {
-            vol: &mut vol,
-            ledger: &mut NoLedger,
-            now: Time(1),
-            action: 1,
-        };
-        let failed = Store::default().setup(&mut cx, Vec::new());
-        assert_eq!(failed, Err(Error::Store("no space".into())));
-        assert!(vol.0.files().is_empty(), "nothing of it is kept");
-        // No action is left open to block the next writer.
-        assert_eq!(vol.0.begin(2), Ok(()));
-    }
-}
+mod tests;

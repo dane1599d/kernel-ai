@@ -9,8 +9,10 @@
 //! reads a request only between compute slices of about a second. So the
 //! shell asks two ways:
 //! - right before it sends the panel's line ([`Warmth::before_request`]),
-//!   waiting up to [`ASK_MS`]: the person waits on llm then anyway. It asks
-//!   again once the answer is in ([`Warmth::after_request`]);
+//!   waiting up to [`ASK_MS`], but only while llm's warmth is in doubt
+//!   (unconfirmed, or the panel says getting ready): a confirmed llm is not
+//!   asked, so the ask never holds the line back. It asks again once the
+//!   answer is in ([`Warmth::after_request`]);
 //! - between lines, every few seconds, with a short wait ([`PEEK_MS`]) that
 //!   never holds up the shell's loop: an idle llm answers at once, and a busy
 //!   one changes nothing.
@@ -32,8 +34,8 @@ use user::{println, sys};
 const PEEK_MS: u64 = 20;
 /// The wait before a panel line: longer than one of llm's warm-up slices.
 const ASK_MS: u64 = 1_500;
-/// The wait for `updated`'s list of models: past `updated`'s own 3 s wait
-/// on llm's `health`, so a late answer is never left behind.
+/// How long `updated` has for its list of models, while the shell goes on: past
+/// `updated`'s own 3 s wait on llm's `health`.
 const MODELS_MS: u64 = 3_500;
 /// The most tries at naming the model to one `desktop`.
 const NAME_TRIES: u8 = 3;
@@ -63,32 +65,48 @@ pub(crate) struct Warmth {
     told: Option<(bool, u64)>,
     /// The `desktop` told the model's name, or tried at it: how many times.
     named: Option<(u64, u8)>,
+    list: List,
+}
+
+/// Where the ask for `updated`'s list of models is.
+#[derive(Default, PartialEq)]
+enum List {
+    #[default]
+    None,
+    /// `updated` was not serving yet: asked again at every pass.
+    Unserved,
+    /// Sent: the answer wakes the shell's loop.
+    Asked,
 }
 
 impl Warmth {
     /// Between lines, when it is time: a short ask.
     pub(crate) fn peek(&mut self) {
-        if !self.readiness.due(sys::time_ns()) {
-            return;
+        let due = self.readiness.due(sys::time_ns());
+        if due {
+            if self.look() {
+                self.ask(PEEK_MS, false);
+            }
+            self.tell();
         }
-        if self.look() {
-            self.ask(PEEK_MS, false);
-        }
-        self.tell();
         // Between lines only, never on a panel line's path, and only once
         // llm confirmed it is warm (not merely "ready" across a cool or a
         // restart): `updated`'s `health` call answers at once and cuts no
         // warm-up, and no try is spent while llm is down or loading.
-        if self.readiness.confirmed()
-            && let (Some(route), Some(to)) = (desktop(), desktop_pid())
-        {
-            self.name(route, to);
+        match self.list {
+            List::Asked => self.name(),
+            _ if !self.readiness.confirmed() => {}
+            List::Unserved => self.ask_list(),
+            List::None if due => self.ask_list(),
+            List::None => {}
         }
     }
 
-    /// Right before the panel's line goes to llm.
+    /// Right before the panel's line goes to llm. The ask waits on llm, so it
+    /// is made only while its warmth is in doubt (`ask_before_line`): a llm
+    /// confirmed warm is not asked, and the person's line goes at once.
     pub(crate) fn before_request(&mut self) {
-        if self.look() {
+        if self.look() && self.readiness.ask_before_line() {
             self.ask(ASK_MS, true);
         }
         self.tell();
@@ -146,43 +164,62 @@ impl Warmth {
         }
     }
 
-    /// The running model's name, to `desktop` `to`, once it took it: tried
-    /// at most [`NAME_TRIES`] times a `desktop`, so a quiet `updated` costs
-    /// the loop a bounded wait.
-    fn name(&mut self, route: kabi::handle::Handle, to: u64) {
+    /// Asks `updated` for its list, never waiting on it: at boot it serves
+    /// only once the kernel has heard from this very loop, so each would wait
+    /// for the other until the time ran out. Tried at most [`NAME_TRIES`] times
+    /// a `desktop`; one `updated` was not there to take is no try.
+    fn ask_list(&mut self) {
+        let Some(to) = desktop_pid() else {
+            return;
+        };
         let tries = match self.named {
             Some((pid, tries)) if pid == to => tries,
             _ => 0,
         };
         if tries >= NAME_TRIES {
+            self.list = List::None;
             return;
         }
-        let Some(name) = running_model() else {
-            self.named = Some((to, tries + 1));
+        match sys::call_submit(super::updated(), b"models", MODELS_MS) {
+            Ok(()) => {
+                self.list = List::Asked;
+                self.named = Some((to, tries + 1));
+            }
+            // Only a call that waits starts an `updated` that is on demand.
+            Err(_) if self.list == List::None => {
+                self.list = List::Unserved;
+                let _ = sys::call_route(super::updated(), b"models", &mut [0; 16], PEEK_MS);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// The running model's name, to `desktop`, once `updated`'s list is in.
+    fn name(&mut self) {
+        let mut reply = alloc::vec![0u8; kabi::MAX_MESSAGE];
+        let listing = sys::call_poll(&mut reply, 0);
+        if listing == Err(kabi::Error::Busy) {
+            return;
+        }
+        self.list = List::None;
+        let name = listing
+            .ok()
+            .and_then(|len| running_model(reply.get(..len)?));
+        let (Some(name), Some(route), Some(to)) = (name, desktop(), desktop_pid()) else {
             return;
         };
         match ask_desktop(route, &panel_wire::encode_model(&name)) {
             Ok(answer) if answer == "ok" => self.named = Some((to, NAME_TRIES)),
-            Ok(answer) => {
-                self.named = Some((to, tries + 1));
-                println!("the panel was not told the model's name: {answer}");
-            }
-            Err(why) => {
-                self.named = Some((to, tries + 1));
-                println!("the panel was not told the model's name: {why}");
-            }
+            Ok(answer) => println!("the panel was not told the model's name: {answer}"),
+            Err(why) => println!("the panel was not told the model's name: {why}"),
         }
     }
 }
 
 /// The model the OS runs, by name, from `updated`'s list: the shell's
-/// record of what it loaded. None when `updated` does not answer or names
-/// none running.
-fn running_model() -> Option<alloc::string::String> {
-    let mut reply = alloc::vec![0u8; kabi::MAX_MESSAGE];
-    let len = sys::call_route(super::updated(), b"models", &mut reply, MODELS_MS).ok()?;
-    let text = core::str::from_utf8(reply.get(..len)?).ok()?;
-    let models = modelchan::listing::parse(text).ok()?;
+/// record of what it loaded. None when the list names none running.
+fn running_model(list: &[u8]) -> Option<alloc::string::String> {
+    let models = modelchan::listing::parse(core::str::from_utf8(list).ok()?).ok()?;
     models
         .rows()
         .iter()

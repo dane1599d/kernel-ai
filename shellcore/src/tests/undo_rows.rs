@@ -102,6 +102,11 @@ fn goals_step(shell: &mut Shell, text: &str) -> String {
 const GOAL_PAUSE: &str = r#"{"name":"goal_pause","arguments":{"id":1}}"#;
 const GOAL_RESUME: &str = r#"{"name":"goal_resume","arguments":{"id":1}}"#;
 
+const REMEMBER: &str = r#"{"name":"memory_remember","arguments":{"text":"I use metric units"}}"#;
+const MEMORY_EDIT: &str =
+    r#"{"name":"memory_edit","arguments":{"id":1,"text":"I use imperial units"}}"#;
+const MEMORY_FORGET: &str = r#"{"name":"memory_forget","arguments":{"id":1}}"#;
+
 const FS_CREATE: &str = r#"{"name":"fs_create","arguments":{"path":"notes.txt","text":"hello"}}"#;
 const MAKE_NOTES: &str = "create notes.txt saying hello";
 
@@ -120,10 +125,6 @@ const CASES: &[(&str, Run)] = &[
             &[],
             "start notes",
         )
-    }),
-    ("pkg_install", || line(&[], &[], "install notes")),
-    ("pkg_remove", || {
-        line(&[], &["install notes"], "remove notes")
     }),
     ("fs_create", || line(&[FS_CREATE], &[], MAKE_NOTES)),
     ("fs_write", || {
@@ -215,6 +216,31 @@ const CASES: &[(&str, Run)] = &[
             "game",
         )
     }),
+    ("memory_remember", || {
+        line(&[REMEMBER], &[], "remember that I use metric units")
+    }),
+    ("memory_edit", || {
+        line(
+            &[REMEMBER, MEMORY_EDIT],
+            &["remember that I use metric units"],
+            "change memory 1 to I use imperial units",
+        )
+    }),
+    ("memory_forget", || {
+        line(
+            &[REMEMBER, MEMORY_FORGET],
+            &["remember that I use metric units"],
+            "forget memory 1",
+        )
+    }),
+    // A lowering runs (F5); its undo lifts the quota again.
+    ("agent_quota_set", || {
+        line(
+            &[r#"{"name":"agent_quota_set","arguments":{"agent":"goals","tokens":0}}"#],
+            &[],
+            "set the quota of goals to 0 tokens a day",
+        )
+    }),
 ];
 
 /// Rows with no undo case yet, each with why; a row leaves this list when it
@@ -224,6 +250,10 @@ const NO_CASE: &[(&str, &str)] = &[
     ("tune_undo", "it is the undo of tune"),
     // No runner anywhere yet: a call is refused as typed-only.
     ("component_revert", "nothing runs it yet"),
+    // Only a packaged agent goes in or out, by its own ask, and its undo is
+    // tested there (tests/agentinstall.rs, tests/agentremove.rs).
+    ("pkg_install", "an agent's only"),
+    ("pkg_remove", "an agent's only"),
     // Its undo is "nothing installed until the card's yes": a build installs
     // nothing, so there is nothing to put back (tests/appbuild.rs).
     ("app_build", "a build installs nothing"),

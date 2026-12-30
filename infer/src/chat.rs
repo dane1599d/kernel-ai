@@ -29,6 +29,9 @@ pub use bpe::chat::{Role, Turn};
 use gguf::Gguf;
 use quant::{Parallel, Tier};
 
+mod forget;
+mod yields;
+
 /// Pieces the shape's mask is split into over the workers: several each, so a
 /// slow worker does not hold the step.
 const MASK_PIECES: usize = 32;
@@ -55,8 +58,7 @@ pub enum LoadError {
     File(gguf::Error),
     Tokenizer(bpe::Error),
     Model(Error),
-    /// The tokenizer, logits and tables would take this many bytes, more than the
-    /// budget allows.
+    /// The tokenizer, logits and tables would take this many bytes, past the budget.
     TooLarge(usize),
     /// The KV budget holds fewer than [`MIN_CONTEXT`] positions of this model.
     NoContext(usize),
@@ -105,6 +107,8 @@ pub enum Step {
     /// A prompt token went through the model; a block of them (up to
     /// [`crate::PREFILL_TOKENS`]) runs at once, then one step comes per token.
     Prompt,
+    /// Between layers, while [`Engine::set_yielding`]: stop gives way before the cache grows.
+    Layer,
     /// The model made this token of the answer.
     Token(u32),
 }
@@ -122,8 +126,7 @@ pub enum Ending {
     ContextFull,
     /// The callback said stop.
     Stopped,
-    /// Under a shape, the model picked a token past a field's limit; the answer
-    /// ends before it.
+    /// Under a shape, the model picked a token past a field's limit; it ends before.
     Overflow(Overflow),
 }
 
@@ -159,8 +162,7 @@ pub struct Engine<'a> {
     tok: Tokenizer,
     chat: Chat,
     logits: Vec<f32>,
-    /// The token at each position of `kv`, so a prompt that starts like the last
-    /// one runs only from where they part.
+    /// The token at each position of `kv`: a prompt like the last runs from where they part.
     cached: Vec<u32>,
     /// The tokens a JSON shape may ever allow: those of printable ASCII alone.
     ascii: Vec<u32>,
@@ -173,14 +175,15 @@ pub struct Engine<'a> {
     /// Tokens jump-forward fed in the last reply.
     forced: usize,
     /// A counter the caller may set ([`Engine::set_clock`]), and its count spent
-    /// picking tokens (the shape's mask and the sampler) since
-    /// [`Engine::take_picking`].
+    /// picking tokens (mask and sampler) since [`Engine::take_picking`].
     clock: fn() -> u64,
     picking: u64,
     /// The other KV slots (see [`Engine::add_slot`]), each a cache with the
     /// tokens behind it; `None` at the index in use, whose cache is `kv`.
     slots: Vec<Option<(KvCache, Vec<u32>)>>,
     slot: usize,
+    /// Whether a block gives way between layers: [`Engine::set_yielding`].
+    yields: bool,
     about: About,
 }
 
@@ -210,10 +213,7 @@ impl<'a> Engine<'a> {
         let chat = Chat::new(&tok).map_err(LoadError::Tokenizer)?;
         let model = Model::new(&file, tier, context).map_err(LoadError::Model)?;
         let kv = model.kv_cache().map_err(LoadError::Model)?;
-        let mut cached = Vec::new();
-        cached
-            .try_reserve_exact(kv.capacity())
-            .map_err(|_| LoadError::Model(Error::OutOfMemory))?;
+        let cached = forget::tokens(kv.capacity()).map_err(LoadError::Model)?;
         let mut logits = Vec::new();
         logits
             .try_reserve_exact(config.vocab)
@@ -256,29 +256,25 @@ impl<'a> Engine<'a> {
             picking: 0,
             slots: alloc::vec![None],
             slot: 0,
+            yields: false,
             about,
         })
     }
 
-    /// Adds a KV slot of as many positions as slot 0: a second cache with its own
-    /// prompt cache, so two prompts that share no start (the skill pack and the
-    /// script prompt, S02-2) each stay computed. It takes as much memory as slot
-    /// 0. Returns its index; [`Engine::use_slot`] switches to it.
-    pub fn add_slot(&mut self) -> Result<usize, Error> {
-        let kv = self.model.kv_cache()?;
-        let mut cached = Vec::new();
-        cached
-            .try_reserve_exact(kv.capacity())
-            .map_err(|_| Error::OutOfMemory)?;
+    /// Adds a KV slot of `positions` (at most slot 0's) with its own prompt cache,
+    /// so prompts that share no start each stay computed (S02-2): its index, for
+    /// [`Engine::use_slot`]. A smaller slot's answers end where its cache does.
+    pub fn add_slot(&mut self, positions: usize) -> Result<usize, Error> {
+        let kv = KvCache::new(&self.about.config, positions.min(self.about.context))?;
+        let cached = forget::tokens(kv.capacity())?;
         self.slots.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         self.about.kv_bytes += kv.bytes();
         self.slots.push(Some((kv, cached)));
         Ok(self.slots.len() - 1)
     }
 
-    /// Answers from KV slot `slot` from now on (its own cache, untouched by the
-    /// others); an unknown slot changes nothing. Switching moves no keys or
-    /// values: the slots swap places.
+    /// Answers from KV slot `slot` from now on, its own cache untouched by the
+    /// others (an unknown slot changes nothing); the slots swap places, no copy.
     pub fn use_slot(&mut self, slot: usize) {
         if slot == self.slot || slot >= self.slots.len() {
             return;
@@ -292,10 +288,14 @@ impl<'a> Engine<'a> {
         self.slot = slot;
     }
 
-    /// How many tokens the slot in use holds computed: after
-    /// [`Engine::restore_slot`], the file's.
+    /// How many tokens the slot in use holds computed (after a restore, the file's).
     pub fn cached_len(&self) -> usize {
         self.cached.len()
+    }
+
+    /// Wipes the slot in use, its keys, values and tokens zeroed: nothing kept.
+    pub fn wipe_slot(&mut self) {
+        self.keep_only(0);
     }
 
     /// Writes the slot in use as a `kai-kv 1` file ([`crate::segments`]) to
@@ -321,9 +321,9 @@ impl<'a> Engine<'a> {
     ) -> Result<usize, crate::segments::Refused> {
         let prompt = self.chat.conversation(&self.tok, turns);
         self.cached.clear();
-        let tokens = crate::segments::restore(key, &mut self.kv, &prompt, input)?;
-        self.cached.extend_from_slice(&tokens);
-        let shared = tokens
+        crate::segments::restore_into(key, &mut self.kv, &prompt, input, &mut self.cached)?;
+        let shared = self
+            .cached
             .iter()
             .zip(&prompt)
             .take_while(|(a, b)| a == b)
@@ -362,9 +362,9 @@ impl<'a> Engine<'a> {
     ) -> Result<usize, crate::segments::Refused> {
         let prompt = self.chat.conversation(&self.tok, turns);
         self.cached.clear();
-        let tokens = crate::segments::restore_snapshot(key, &mut self.kv, &prompt, from)?;
-        self.cached.extend_from_slice(&tokens);
-        let shared = tokens
+        crate::segments::restore_ram_into(key, &mut self.kv, &prompt, from, &mut self.cached)?;
+        let shared = self
+            .cached
             .iter()
             .zip(&prompt)
             .take_while(|(a, b)| a == b)
@@ -377,8 +377,7 @@ impl<'a> Engine<'a> {
         self.slot
     }
 
-    /// Runs the model on `par`'s workers from now on (one thread until this is
-    /// called), with the same bits.
+    /// Runs the model on `par`'s workers from now on (one thread before), same bits.
     pub fn set_parallel(&mut self, par: &'a dyn Parallel) {
         self.model.set_parallel(par);
         self.about.workers = par.workers();
@@ -420,8 +419,9 @@ impl<'a> Engine<'a> {
     /// counting one per byte (on the safe side); [`Error::NoRoom`] comes before
     /// anything runs when they are too few from the start. `on_step` gets
     /// [`Step::Cached`] once, then runs after each prompt token the cache did not
-    /// hold and each token of the answer; when it says stop, the answer ends
-    /// there. A prompt longer than the context is [`Error::ContextFull`].
+    /// hold, each token of the answer and (while [`Engine::set_yielding`]) each
+    /// layer; when it says stop, the answer ends there. A prompt longer than the
+    /// context is [`Error::ContextFull`].
     pub fn reply(
         &mut self,
         turns: &[Turn<'_>],
@@ -489,10 +489,9 @@ impl<'a> Engine<'a> {
                 reply.ending = ending;
                 return Ok(reply);
             }
-            if !block.is_empty() {
-                self.model
-                    .forward_batch(&mut self.kv, &block, Some(&mut self.logits))?;
-                self.cached.extend_from_slice(&block);
+            if !block.is_empty() && self.run_all(&block, &mut on_step)? {
+                reply.ending = Ending::Stopped;
+                return Ok(reply);
             }
         }
         let mut made = reply.tokens;
@@ -559,22 +558,16 @@ impl<'a> Engine<'a> {
                 reply.ending = Ending::ContextFull;
                 return Ok(reply);
             }
-            match block[..] {
-                [one] => self
-                    .model
-                    .forward(&mut self.kv, one, Some(&mut self.logits))?,
-                _ => self
-                    .model
-                    .forward_batch(&mut self.kv, &block, Some(&mut self.logits))?,
+            if self.run_all(&block, &mut on_step)? {
+                reply.ending = Ending::Stopped;
+                return Ok(reply);
             }
-            self.cached.extend_from_slice(&block);
         }
         Ok(reply)
     }
 
-    /// Carries on an answer that `on_step` stopped, or that ran out of `max_new`
-    /// (ADR 0013 section 2: a background agent is paused mid-sentence and resumed
-    /// exactly): the next tokens, picked as the stopped reply would have picked them.
+    /// Carries on an answer that `on_step` stopped, or that ran out of `max_new` (ADR 0013
+    /// section 2): the next tokens, picked as the stopped reply would have picked them.
     ///
     /// `pending` is the last token that reply picked and the caller saw as
     /// [`Step::Token`]: it is not in the cache yet, because a reply that stops (or
@@ -586,9 +579,9 @@ impl<'a> Engine<'a> {
     /// `sampler` carries the draw state on, so a seeded one continues its sequence.
     ///
     /// The tokens, the bytes and the ending are those of the new part only, and a
-    /// stop token ends it as in [`Engine::reply`]. A reply stopped during the prompt
-    /// is carried on by asking for the same reply again: the cache has what was run.
-    /// No shape: an answer under a grammar is not carried on here.
+    /// stop token ends it as in [`Engine::reply`]. A reply stopped in its prompt is asked
+    /// again (the cache has what ran); one that gave way on `pending` itself, with no
+    /// token, is carried on from `pending` again. No shape: not for an answer under a grammar.
     pub fn continue_reply(
         &mut self,
         pending: u32,
@@ -611,8 +604,10 @@ impl<'a> Engine<'a> {
             forced: 0,
             ending: Ending::MaxTokens,
         };
-        self.model
-            .forward(&mut self.kv, pending, Some(&mut self.logits))?;
+        if self.run(&[pending], true, true, &mut on_step)? {
+            reply.ending = Ending::Stopped;
+            return Ok(reply);
+        }
         self.cached.push(pending);
         let mut made = 0;
         while made < max_new {
@@ -637,8 +632,10 @@ impl<'a> Engine<'a> {
                 reply.ending = Ending::ContextFull;
                 return Ok(reply);
             }
-            self.model
-                .forward(&mut self.kv, token, Some(&mut self.logits))?;
+            if self.run(&[token], true, true, &mut on_step)? {
+                reply.ending = Ending::Stopped;
+                return Ok(reply);
+            }
             self.cached.push(token);
         }
         Ok(reply)
@@ -697,13 +694,10 @@ impl<'a> Engine<'a> {
         grammar.is_done(state).then_some(Ending::EndToken)
     }
 
-    /// Runs `prompt` through the model after the longest start it shares with the
-    /// tokens the cache holds, which stay; the last token runs whatever is cached,
-    /// for its logits. The rest runs in blocks of [`crate::PREFILL_TOKENS`], with
-    /// a [`Step::Prompt`] per token after each block. Returns how many tokens came
-    /// from the cache, and whether `on_step` said stop. Every check in
-    /// `forward_batch` comes before the cache changes, so the tokens behind it
-    /// stay exactly those it holds.
+    /// Runs `prompt` past the longest start it shares with the cache's tokens, which
+    /// stay (the last runs anyway, for its logits), a [`Step::Prompt`] per token after
+    /// each block; how many came from the cache, and whether `on_step` said stop. The
+    /// model checks all before the cache changes: the tokens behind it stay its own.
     fn feed(
         &mut self,
         prompt: &[u32],
@@ -719,8 +713,9 @@ impl<'a> Engine<'a> {
         let rest = &prompt[cached..];
         let blocks = rest.chunks(crate::PREFILL_TOKENS).count();
         for (b, block) in rest.chunks(crate::PREFILL_TOKENS).enumerate() {
-            let logits = (b + 1 == blocks).then_some(self.logits.as_mut_slice());
-            self.model.forward_batch(&mut self.kv, block, logits)?;
+            if self.run(block, b + 1 == blocks, true, on_step)? {
+                return Ok((cached, true));
+            }
             self.cached.extend_from_slice(block);
             for _ in block {
                 if on_step(Step::Prompt) == Next::Stop {
@@ -803,8 +798,7 @@ impl<'a> Engine<'a> {
         self.clock = clock;
     }
 
-    /// What token picks (the shape's mask and the sampler) took by the clock
-    /// set since the last call, which starts the count again; 0 with no clock.
+    /// Token picks' time by the clock set, since the last call; 0 with no clock.
     pub fn take_picking(&mut self) -> u64 {
         core::mem::take(&mut self.picking)
     }

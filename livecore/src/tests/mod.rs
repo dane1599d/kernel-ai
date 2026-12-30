@@ -538,3 +538,22 @@ fn the_source_of_the_active_version_can_be_listed_and_read() {
         "err no file nope in version 1"
     );
 }
+
+#[test]
+fn a_candidate_whose_state_fits_only_without_the_storage_rolls_back() {
+    // b's state alone is just under the kernel's limit; joined with the two
+    // keys `kadd` stores, it is over, so a COMMIT would end the host (TooBig).
+    let padded = Spec {
+        reads: &[1],
+        bug: Bug::Pad(65_525),
+        ..Spec::new("b", 2)
+    };
+    let kernel = kernel(&[V1, padded]);
+    let mut host = host_with(&kernel, 10, "version=1 probation_calls=0 probation_ms=0");
+    call(&mut host, "kadd");
+    let reply = call(&mut host, "ctl swap b");
+    assert!(reply.starts_with("err rolled back b: export"), "{reply}");
+    assert_eq!(reason_count(&kernel, Reason::Export), 1);
+    assert_eq!(ledger(&kernel).active(), Some("1"));
+    assert_eq!(call(&mut host, "get"), "ok 1 schema 1");
+}

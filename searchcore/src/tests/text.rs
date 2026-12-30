@@ -53,14 +53,24 @@ fn replies() -> Vec<Reply> {
     vec![
         Reply::Hits(vec![]),
         Reply::Hits(vec![
-            hit("/home/user/notes/trip.txt", MAX_SCORE),
-            hit("/home/user/my notes/a b.txt", 0),
+            hit("notes/trip.txt", MAX_SCORE),
+            hit("my notes/a b.txt", 0),
         ]),
         Reply::Hits(
             (0..MAX_HITS)
-                .map(|n| hit(&format!("/home/user/{n}"), 500))
+                .map(|n| hit(&format!("{n}.txt"), 500))
                 .collect(),
         ),
+        Reply::Keyword(vec![]),
+        Reply::Keyword(vec![hit("notes/trip.txt", 250)]),
+        Reply::Unchecked {
+            hits: vec![],
+            keyword: false,
+        },
+        Reply::Unchecked {
+            hits: vec![hit("notes/trip.txt", 250)],
+            keyword: true,
+        },
         Reply::Err("the folder is not under /home/user".to_string()),
     ]
 }
@@ -121,7 +131,7 @@ fn a_request_out_of_shape_is_refused_whole() {
 
 #[test]
 fn a_reply_out_of_shape_is_refused_whole() {
-    let good = "hit 500 1 0 10 /home/user/a.txt";
+    let good = "hit 500 1 0 10 a.txt";
     for text in [
         "",
         "ok",
@@ -131,14 +141,18 @@ fn a_reply_out_of_shape_is_refused_whole() {
         "ok 0\n",
         format!("ok 2\n{good}").as_str(),
         format!("ok 1\n{good}\n").as_str(),
-        "ok 1\nhit 1001 1 0 10 /home/user/a.txt",
-        "ok 1\nhit 500 1 0 10 /home/user/../a.txt",
+        "ok 1\nhit 1001 1 0 10 a.txt",
+        "ok 1\nhit 500 1 0 10 ../a.txt",
+        "ok 1\nhit 500 1 0 10 notes/../../a.txt",
+        // Absolute: a path names nothing above the caller's `Dir`.
+        "ok 1\nhit 500 1 0 10 /home/user/a.txt",
         "ok 1\nhit 500 1 0 10 /system/a.txt",
-        "ok 1\nhit 500 1 0 10 /home/user",
-        "ok 1\nhit 500 1 0 10 /home/user/",
+        "ok 1\nhit 500 1 0 10 notes/",
+        "ok 1\nhit 500 1 0 10 a//b.txt",
+        "ok 1\nhit 500 1 0 10 ./a.txt",
         "ok 1\nhit 500 1 0 10",
-        "ok 1\nhit 500 1 0 4294967296 /home/user/a.txt",
-        "ok 1\nhit  500 1 0 10 /home/user/a.txt",
+        "ok 1\nhit 500 1 0 4294967296 a.txt",
+        "ok 1\nhit  500 1 0 10 a.txt",
         "err ",
         "err  padded",
         "err line\nok 0",
@@ -147,7 +161,7 @@ fn a_reply_out_of_shape_is_refused_whole() {
         assert_eq!(Reply::parse(text), None, "{text:?}");
     }
     let many: Vec<Hit> = (0..=MAX_HITS)
-        .map(|n| hit(&format!("/home/user/{n}"), 1))
+        .map(|n| hit(&format!("{n}.txt"), 1))
         .collect();
     assert_eq!(Reply::parse(&Reply::Hits(many).encode()), None);
 }

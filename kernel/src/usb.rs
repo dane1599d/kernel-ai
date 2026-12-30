@@ -13,7 +13,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use devkit::Host;
 use spin::Mutex;
 use xhci::host::HostHal;
-use xhci::{Controller, DeviceKind, Hal, Input};
+use xhci::{Controller, DeviceKind, Hal, Input, PortReport};
+
+pub mod hotplug;
 
 /// An xHCI controller the PCI probe found, with its BAR0 assigned by firmware.
 pub struct Function {
@@ -58,6 +60,8 @@ pub fn init(functions: Vec<Function>) {
     }
     *CONTROLLERS.lock() = running;
     READY.store(true, Ordering::Release);
+    // Only with a controller running: a boot without one keeps its threads.
+    hotplug::start();
     // An interrupt that came while the controllers started found nothing to
     // poll and left IMAN.IP set, which holds back every later one: poll once.
     let waiter = x86_64::instructions::interrupts::without_interrupts(|| poll(true));
@@ -90,8 +94,24 @@ fn start(function: &Function) -> Result<Controller<KernelHal>, &'static str> {
             None => String::from("polled from the timer"),
         }
     );
-    controller.enumerate(|report| match report.outcome {
+    controller.enumerate(log_report);
+    Ok(controller)
+}
+
+/// Logs what was set up on a port, at boot or plugged in later, and counts its
+/// keyboards and pointers.
+fn log_report(report: PortReport) {
+    match report.outcome {
         Ok(device) => {
+            if let Some(ports) = device.hub_ports {
+                log!(
+                    "usb: port {}: hub {:04x}:{:04x} of {ports} ports, {}",
+                    report.place(),
+                    device.vendor,
+                    device.product,
+                    xhci::regs::speed::name(device.speed)
+                );
+            }
             for kind in device.kinds.iter().flatten() {
                 let count = match kind {
                     DeviceKind::Keyboard => &KEYBOARDS,
@@ -100,25 +120,24 @@ fn start(function: &Function) -> Result<Controller<KernelHal>, &'static str> {
                 count.fetch_add(1, Ordering::Relaxed);
                 log!(
                     "usb: port {}: {} {:04x}:{:04x}, {}",
-                    report.port,
+                    report.place(),
                     kind.name(),
                     device.vendor,
                     device.product,
                     xhci::regs::speed::name(device.speed)
                 );
             }
-            if device.kinds.iter().all(Option::is_none) {
+            if device.hub_ports.is_none() && device.kinds.iter().all(Option::is_none) {
                 log!(
                     "usb: port {}: {:04x}:{:04x} has no keyboard or pointer",
-                    report.port,
+                    report.place(),
                     device.vendor,
                     device.product
                 );
             }
         }
-        Err(error) => log!("usb: port {}: {}", report.port, error.text()),
-    });
-    Ok(controller)
+        Err(error) => log!("usb: port {}: {}", report.place(), error.text()),
+    }
 }
 
 /// Called from the timer interrupt: the boot CPU, which also takes IRQ1, polls
@@ -150,6 +169,7 @@ fn poll(interrupts: bool) -> Option<usize> {
     let mut bytes = [0u8; 64];
     let mut len = 0;
     let mut woke = None;
+    let mut changed = false;
     let mine = controllers
         .iter_mut()
         .filter(|(_, on_irq)| *on_irq == interrupts);
@@ -175,6 +195,11 @@ fn poll(interrupts: bool) -> Option<usize> {
                 pointer::push(pointer_event(report));
             }
         });
+        changed |= controller.ports_changed();
+    }
+    drop(controllers);
+    if changed {
+        hotplug::changed();
     }
     if len == 0 {
         return woke;

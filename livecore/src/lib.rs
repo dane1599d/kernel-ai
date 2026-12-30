@@ -41,6 +41,7 @@ pub mod uploads;
 pub mod why;
 
 pub use serve_with::Performed;
+pub use undo::RESTARTED;
 
 use alloc::string::String;
 use alloc::vec::Vec;

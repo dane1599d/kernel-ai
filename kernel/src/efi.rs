@@ -18,6 +18,7 @@
 use crate::log;
 use crate::memory;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use limine::request::{EfiMemmapRequest, EfiRequest};
 use spin::{Mutex, Once};
 use x86_64::instructions::interrupts;
@@ -104,6 +105,13 @@ struct Services {
 static SERVICES: Once<Services> = Once::new();
 /// One firmware call at a time.
 static CALL: Mutex<()> = Mutex::new(());
+/// The CPU inside the firmware, plus one; 0 when none is (bug hunt 4, H4-11).
+/// The fault path reads it to tell a fault taken inside a firmware call, whose
+/// CALL guard never drops ([`after_fault`]).
+static CALLER: AtomicUsize = AtomicUsize::new(0);
+/// How long the fault path waits for a firmware call on another CPU to end.
+/// Our calls took at most 24.7 ms on OVMF (decisions.md, the A/B/R row).
+const AFTER_FAULT_WAIT_NS: u64 = 100_000_000;
 
 /// One runtime region from the firmware's memory map.
 struct Region {
@@ -255,9 +263,83 @@ fn set_virtual_address_map(
 fn call<R>(f: impl FnOnce(&Services) -> R) -> Result<R, Error> {
     let services = SERVICES.get().ok_or(Error::Unavailable)?;
     Ok(interrupts::without_interrupts(|| {
-        let _one = CALL.lock();
-        crate::fpu::around_firmware(|| f(services))
+        // CALLER is cleared after the guard drops: a fault between the two
+        // leaves a skipped record, not a hang ([`after_fault`]).
+        let me = me();
+        let result = {
+            let _one = CALL.lock();
+            CALLER.store(me, Ordering::SeqCst);
+            crate::fpu::around_firmware(|| f(services))
+        };
+        let _ = CALLER.compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst);
+        result
     }))
+}
+
+/// This CPU's mark in CALLER.
+fn me() -> usize {
+    crate::percpu::index() + 1
+}
+
+/// Runs `f` (a call into the firmware) with this CPU marked in CALLER. The mark
+/// is cleared only if it is still this CPU's, so a CPU that marks itself after
+/// this one keeps its mark.
+fn in_firmware<R>(f: impl FnOnce() -> R) -> R {
+    let me = me();
+    CALLER.store(me, Ordering::SeqCst);
+    let result = crate::fpu::around_firmware(f);
+    let _ = CALLER.compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst);
+    result
+}
+
+/// Why the fault path must not enter the firmware ([`after_fault`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Busy {
+    /// The fault came inside a firmware call on this CPU (runtime code that
+    /// faulted, an NMI, a machine check). Its CALL guard never drops, and
+    /// UEFI forbids entering the variable services again.
+    InCall,
+    /// CALL stayed held for [`AFTER_FAULT_WAIT_NS`]: a CPU halted inside a
+    /// firmware call (it faulted there while another CPU reported), or this
+    /// CPU faulted between taking CALL and marking itself.
+    Held,
+}
+
+/// For the fault path, with interrupts off: whether the firmware may be
+/// entered to record the fault. Waits a bounded time for a call on another CPU
+/// to end, so the fault path never spins on CALL for ever.
+pub fn after_fault() -> Result<(), Busy> {
+    if CALLER.load(Ordering::SeqCst) == me() {
+        return Err(Busy::InCall);
+    }
+    let start = crate::hpet::nanos();
+    while CALL.is_locked() {
+        if crate::hpet::nanos().wrapping_sub(start) > AFTER_FAULT_WAIT_NS {
+            return Err(Busy::Held);
+        }
+        core::hint::spin_loop();
+    }
+    Ok(())
+}
+
+/// `slot-do=efi-fault` on a `test=slot` boot (bug hunt 4, H4-11): a page fault
+/// inside a firmware call, as runtime code touching memory the firmware gave
+/// back takes. The fault path never returns here.
+pub fn fault_in_call() -> ! {
+    let called = call(|_| {
+        // SAFETY: deliberately faults on an unmapped lower-half address.
+        unsafe {
+            core::arch::asm!(
+                "mov {tmp}, [{addr}]",
+                addr = in(reg) crate::faults::PAGE_FAULT_TARGET,
+                tmp = out(reg) _,
+            );
+        }
+    });
+    match called {
+        Err(_) => crate::fail("efi: no runtime services to fault inside"),
+        Ok(()) => crate::fail("efi: the read inside a firmware call did not fault"),
+    }
 }
 
 /// `name` as NUL-terminated UTF-16; ASCII only.
@@ -309,6 +391,18 @@ pub fn set_variable(vendor: &Guid, name: &str, attributes: u32, data: &[u8]) -> 
 /// Resets the machine through ResetSystem (a cold reset), or through
 /// `power::reboot` without runtime services or if the firmware returns.
 pub fn reset() -> ! {
+    crate::power::going_down();
+    crate::hda::shutdown();
+    crate::nvme::shutdown();
+    interrupts::disable();
+    reset_now()
+}
+
+/// [`reset`] from the fault path (`slots::on_fault`): the NVMe controllers
+/// are not shut down, nor the HD Audio ones stopped. The fault may have come
+/// in their driver, or with its locks held, and nothing more is risked on the
+/// way out; a write the fault cut short is no more lost than a power cut's.
+pub fn reset_after_fault() -> ! {
     interrupts::disable();
     reset_now()
 }
@@ -317,6 +411,9 @@ pub fn reset() -> ! {
 /// (a SetVariable, say) finishes first, and none starts after. Its holders run
 /// with interrupts off, so none is on this CPU.
 pub fn reset_after_calls() -> ! {
+    crate::power::going_down();
+    crate::hda::shutdown();
+    crate::nvme::shutdown();
     interrupts::disable();
     core::mem::forget(CALL.lock());
     reset_now()
@@ -332,25 +429,36 @@ pub fn power_off_fallback() -> bool {
 }
 
 /// Turns the machine off through ResetSystem (EfiResetShutdown) once no
-/// firmware call is under way, as [`reset_after_calls`] does. Without runtime
+/// firmware call is under way, as [`reset_after_calls`] does, with the HD
+/// Audio controllers stopped and the NVMe ones shut down first
+/// ([`crate::hda::shutdown`], [`crate::nvme::shutdown`]). Without runtime
 /// services, or if the firmware returns, the console says it is safe to switch
 /// off and the CPU halts ([`crate::power::safe_to_switch_off`]).
 pub fn power_off_after_calls() -> ! {
+    // A trial slot's watchdog resets the machine once a CPU stops ticking.
+    // From here on CPUs wind down (and ResetSystem may take its time with
+    // interrupts off): a reset then would boot the machine again instead of
+    // turning it off, so it is disarmed first, before the disks' shutdown.
+    crate::watchdog::disarm();
+    crate::power::going_down();
+    crate::hda::shutdown();
+    crate::nvme::shutdown();
     interrupts::disable();
     core::mem::forget(CALL.lock());
     if let Some(services) = SERVICES.get().filter(|_| !power_off_fallback()) {
         log!("efi: turning off through ResetSystem");
-        crate::fpu::around_firmware(|| (services.reset)(RESET_SHUTDOWN, 0, 0, core::ptr::null()));
+        in_firmware(|| (services.reset)(RESET_SHUTDOWN, 0, 0, core::ptr::null()));
         log!("efi: ResetSystem returned from a shutdown");
     }
     crate::power::safe_to_switch_off()
 }
 
-/// With interrupts off.
+/// With interrupts off, the NVMe controllers shut down already by the
+/// orderly paths ([`reset`], [`reset_after_calls`]) and left by the fault's.
 fn reset_now() -> ! {
     if let Some(services) = SERVICES.get() {
         log!("efi: resetting through ResetSystem");
-        crate::fpu::around_firmware(|| (services.reset)(0, 0, 0, core::ptr::null()));
+        in_firmware(|| (services.reset)(0, 0, 0, core::ptr::null()));
         log!("efi: ResetSystem returned; resetting another way");
     }
     crate::power::reboot()

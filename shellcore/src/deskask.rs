@@ -61,7 +61,12 @@ const LAPSED: &str = "Not run: it waited more than two minutes for the card.";
 /// The line for a card's question answered after its two minutes: the
 /// card's countdown says Deny then, and a late answer at the console finds it
 /// expired too (the kernel sends the two alike), so neither ran.
-const UNANSWERED: &str = "Not run: it was not answered within two minutes.";
+pub(crate) const UNANSWERED: &str = "Not run: it was not answered within two minutes.";
+
+/// Whether `line` is what an agent's question is told when nobody answered it.
+pub(crate) fn is_lapse(line: &str) -> bool {
+    line == UNANSWERED || line == LAPSED
+}
 /// The line for a question on the card that the console's own line let go.
 const DROPPED: &str = "Not run: a line typed in the console let the question go.";
 /// What a window's decline is told once its question is on the card.
@@ -296,7 +301,7 @@ impl Shell {
             match asker {
                 Asker::App(app) => self.card_came_to(&app, pending.id, &Reply::ok(LAPSED)),
                 Asker::Agent(agent) => {
-                    self.agent_told(agent, pending.id, false, String::from(LAPSED));
+                    self.agent_told(agent, pending.id, (false, false), String::from(LAPSED));
                 }
                 Asker::Panel => {}
             }
@@ -326,7 +331,21 @@ impl Shell {
             return;
         };
         let declined = word == termcore::menu::Answer::Deny.word();
-        let (ran, line) = match (lapsed, declined, reply.ok) {
+        // The kernel's countdown and a person late at the console both send
+        // Deny after the two minutes, and the two cannot be told apart. A window
+        // or the panel is told neither ran; an agent takes it as the person's
+        // no, which keeps a step that may have been refused from being asked
+        // over and over, where a Deny that is not one only costs a resume.
+        let lapsed = lapsed && !(declined && matches!(asker, Asker::Agent(_)));
+        // A yes the shell then refused (its rule not kept, its Allow not
+        // checked) is logged as declined and replies ok: it ran nothing, so
+        // where the line was typed it is no "Done." (#17).
+        let refused = !declined && self.log.get(id).is_some_and(|e| e.outcome == "declined");
+        // It ran, and `fs` gave no answer to its Commit: it is told it ran,
+        // with the note, never that it did not run or did not land.
+        let unconfirmed = self.take_unconfirmed().filter(|_| !lapsed && !declined);
+        let reply_ok = reply.ok || unconfirmed.is_some();
+        let (ran, line) = match (lapsed, declined, reply_ok && !refused) {
             (true, _, _) => (false, UNANSWERED),
             (false, true, _) => (false, DECLINED),
             (false, false, true) => (true, ""),
@@ -334,6 +353,13 @@ impl Shell {
         };
         // It ran, but its file changes did not land: that, never "Done".
         let not_landed = self.take_not_landed_line().filter(|_| !lapsed && !declined);
+        let not_landed = not_landed.filter(|_| unconfirmed.is_none());
+        // An agent is told the fixed words, for the goals agent's planner to
+        // key on: what the log write said stays in the audit and the entry.
+        let not_landed = not_landed.map(|line| match asker {
+            Asker::Agent(_) => String::from(goalcore::reply::NOT_LANDED),
+            _ => line,
+        });
         // A send the card allowed is held, not done: its line says so, with
         // its undo, as the console's does (#1142's review), made from the
         // outbox's entry, never the reply's text.
@@ -345,6 +371,15 @@ impl Shell {
             false => None,
         };
         let line = match (ran, held) {
+            (true, held) if unconfirmed.is_some() => {
+                let done = self
+                    .done_line
+                    .take()
+                    .map(|line| crate::panel::without_undo(&line));
+                let base = held.or(done).unwrap_or_else(|| String::from("Done."));
+                let note = unconfirmed.unwrap_or_default();
+                format!("{}; {note}", base.trim_end_matches('.'))
+            }
             (true, Some(held)) => held,
             (true, None) => self
                 .done_line
@@ -356,6 +391,9 @@ impl Shell {
         // Don't and a lapse are no failure: only a run that failed is an
         // error row.
         let failed = !ran && !declined && !lapsed;
+        // An agent's step the shell refused (its Allow not checked) ran
+        // nothing: that is a no for it, not a run that failed.
+        let failed = failed && !(refused && matches!(asker, Asker::Agent(_)));
         self.desk_told(id, asker, ran, failed, line);
     }
 
@@ -393,7 +431,12 @@ impl Shell {
                 };
                 self.card_came_to(&app, id, &told);
             }
-            Asker::Agent(agent) => self.agent_told(agent, id, ran, line),
+            Asker::Agent(agent) => {
+                // `failed` is a run the person allowed that then failed (its
+                // file changes not landing too); a question let go of unrun
+                // is told with `failed` false, whatever its words.
+                self.agent_told(agent, id, (ran, failed), line);
+            }
         }
     }
 

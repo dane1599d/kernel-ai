@@ -20,6 +20,13 @@ const SURFACE: u32 = 2;
 const SEAT: u32 = 3;
 /// Buffers a window draws in turn.
 const BUFFERS: u32 = 2;
+/// The most px a buffer has on a side that `desktop` takes: deskcore's
+/// `server::MAX_BUFFER_PX`, which `desk_tests` checks this against.
+pub(crate) const MAX_BUFFER_PX: u32 = 16_384;
+/// The widest or tallest window an app may have, in logical px: at the
+/// largest scale its buffers are still within [`MAX_BUFFER_PX`] a side, and
+/// its pool's size within a u32 (bug hunt 2, H2-11).
+pub const MAX_WINDOW_PX: u16 = (MAX_BUFFER_PX * SCALE_ONE / SCALE_MAX) as u16;
 
 /// Where to draw a window's next picture: an offset into its pool, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +86,14 @@ pub enum Told {
     /// The scale `desktop` prefers changed (`registry.scale`) while windows
     /// were open and no new `desktop` came: every window is drawn again at it.
     Scale,
+    /// `desktop` configured the app's `window` to this content size in
+    /// logical px (a maximize, a restore, an edge drag, the pane opening
+    /// beside a maximized window): the app's window takes it and draws again.
+    Resize {
+        window: u32,
+        width: u32,
+        height: u32,
+    },
 }
 
 struct Window {
@@ -102,6 +117,9 @@ struct Window {
     unsaved: bool,
     /// Whether `desktop` was last told it is kept from the agent.
     agent_private: bool,
+    /// The serial of the last configure not yet acknowledged: the next
+    /// picture's commit says `ack_configure` first.
+    ack: Option<u32>,
 }
 
 /// `logical` px at `scale` in buffer px, rounded to the nearest as
@@ -179,12 +197,6 @@ impl Desk {
         self.scale
     }
 
-    /// Whether `desktop`'s greeting has come: until it has, the scale is not
-    /// known.
-    pub fn greeted(&self) -> bool {
-        self.greeted
-    }
-
     fn id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
@@ -202,7 +214,11 @@ impl Desk {
 
     /// The first picture of the app's window `app`, or a new picture of it.
     pub fn frame(&mut self, app: u32, frame: &Frame) -> Result<Show, Open> {
-        let (w, h) = (frame.size.0.max(1) as u32, frame.size.1.max(1) as u32);
+        // Bounded as `view.open` bounds it: a size past it (a resize, or a
+        // window opened before the bound) is drawn cut to it, never
+        // overflowing the buffers' arithmetic.
+        let side = |px: i32| px.clamp(1, i32::from(MAX_WINDOW_PX)) as u32;
+        let (w, h) = (side(frame.size.0), side(frame.size.1));
         let scale = self.scale;
         let damage = surface::damage(frame, self.scale);
         let tree = surface::tree_update(frame).encode();
@@ -213,6 +229,13 @@ impl Desk {
             let back = 1 - win.front;
             win.front = back;
             let mut requests = Vec::new();
+            if let Some(serial) = win.ack.take() {
+                encode(
+                    &mut requests,
+                    win.toplevel,
+                    Request::AckConfigure { serial },
+                );
+            }
             encode(
                 &mut requests,
                 win.surface,
@@ -236,7 +259,17 @@ impl Desk {
                 calls: calls(&requests),
             });
         }
-        // New, or a new size: a window of its own from the start.
+        // The same window at a new size (a configure): its surface and
+        // toplevel stay, so it keeps its place, its state and the focus; it
+        // moves to a pool of the new size and the old one goes after.
+        if self
+            .windows
+            .iter()
+            .any(|win| win.app == app && win.scale == scale)
+        {
+            return Err(self.regrow(app, frame, (w, h), &tree));
+        }
+        // New: a window of its own from the start.
         let mut requests = self.forget(app);
         let seat = self.seat.is_none().then(|| self.id());
         if let Some(seat) = seat {
@@ -257,6 +290,7 @@ impl Desk {
             bound: Vec::new(),
             unsaved: false,
             agent_private: false,
+            ack: None,
         };
         let pool_bytes = PAGE as u32 + BUFFERS * win.buffer_bytes();
         encode(&mut requests, REGISTRY, bind(POOL, "pool", win.pool));
@@ -326,6 +360,79 @@ impl Desk {
         })
     }
 
+    /// Moves the open window `app` to new buffers of `size` logical px.
+    fn regrow(&mut self, app: u32, frame: &Frame, size: (u32, u32), tree: &[u8]) -> Open {
+        let new_pool = self.id();
+        let new_buffers = [self.id(), self.id()];
+        let Some(at) = self.windows.iter().position(|w| w.app == app) else {
+            unreachable!("regrow is for an open window");
+        };
+        let win = &mut self.windows[at];
+        let (old_pool, old_buffers) = (win.pool, win.buffers);
+        win.pool = new_pool;
+        win.buffers = new_buffers;
+        (win.width, win.height, win.front) = (size.0, size.1, 0);
+        let pool_bytes = PAGE as u32 + BUFFERS * win.buffer_bytes();
+        let mut requests = Vec::new();
+        encode(&mut requests, REGISTRY, bind(POOL, "pool", win.pool));
+        encode(
+            &mut requests,
+            win.pool,
+            Request::PoolCreate { size: pool_bytes },
+        );
+        for (n, &buffer) in win.buffers.iter().enumerate() {
+            let t = win.target(n);
+            let made = Request::PoolBuffer {
+                id: buffer,
+                offset: t.offset,
+                width: t.width,
+                height: t.height,
+                stride: t.stride,
+                format: Format::Xrgb8888,
+            };
+            encode(&mut requests, win.pool, made);
+        }
+        if let Some(serial) = win.ack.take() {
+            encode(
+                &mut requests,
+                win.toplevel,
+                Request::AckConfigure { serial },
+            );
+        }
+        encode(
+            &mut requests,
+            win.surface,
+            Request::Attach {
+                buffer: win.buffers[0],
+            },
+        );
+        let (bw, bh) = win.buffer_size();
+        let all = Rect {
+            x: 0,
+            y: 0,
+            w: bw,
+            h: bh,
+        };
+        encode(&mut requests, win.surface, Request::DamageBuffer(all));
+        encode(&mut requests, win.surface, Request::Commit);
+        if !frame.title.is_empty() {
+            encode(&mut requests, win.toplevel, Request::SetTitle(&frame.title));
+        }
+        push_private(&mut requests, win, frame);
+        push_tree(&mut requests, win.a11y, tree);
+        push_state(&mut requests, win, frame);
+        for buffer in old_buffers {
+            encode(&mut requests, buffer, Request::BufferDestroy);
+        }
+        encode(&mut requests, old_pool, Request::PoolDestroy);
+        let target = win.target(0);
+        Open {
+            pool_bytes,
+            target,
+            calls: calls(&requests),
+        }
+    }
+
     /// The app closed `app`: the requests that end its window, if it had one.
     pub fn closed(&mut self, app: u32) -> Vec<u8> {
         self.forget(app)
@@ -341,6 +448,12 @@ impl Desk {
         for buffer in win.buffers {
             encode(&mut out, buffer, Request::BufferDestroy);
         }
+        // Its a11y, its surface (its role gone first) and its pool too, so a
+        // window opened and closed for ever never fills the connection's
+        // table at `desktop` (H3-27).
+        encode(&mut out, win.a11y, Request::A11yDestroy);
+        encode(&mut out, win.surface, Request::SurfaceDestroy);
+        encode(&mut out, win.pool, Request::PoolDestroy);
         out
     }
 
@@ -349,6 +462,33 @@ impl Desk {
         self.windows.clear();
         self.seat = None;
         self.next_id = REGISTRY + 1;
+    }
+
+    /// Whether comphost must call `desktop` before it opens a window: no
+    /// greeting has come, or nothing of this connection is open there, so
+    /// comphost, which polls only while a window is open, would not have
+    /// heard that `desktop` forgot the connection meanwhile (the console
+    /// took the screen, it restarted, or `reap` dropped a hidden app's
+    /// unread events).
+    pub fn ask_before_open(&self) -> bool {
+        !self.greeted || self.windows.is_empty()
+    }
+
+    /// The events in the reply to that call. A new desktop's greeting is
+    /// acted on here, not told: nothing of this connection is open there, so
+    /// this side starts again and the next window opens once, on the
+    /// connection `desktop` has now. Left to the open's own reply, it made
+    /// comphost reopen the window it had just opened, as a second one that
+    /// could never close (H3-26). True in the second place when it started
+    /// again.
+    pub fn told_before_open(&mut self, reply: &[u8]) -> (Vec<Told>, bool) {
+        let mut told = self.told(reply);
+        let anew = told.contains(&Told::Restarted);
+        if anew {
+            told.retain(|t| *t != Told::Restarted);
+            self.reset();
+        }
+        (told, anew)
     }
 
     /// What one reply's events ask for. Events for objects this connection no
@@ -407,8 +547,25 @@ impl Desk {
             }
             let by_toplevel = self.windows.iter().find(|w| w.toplevel == header.object);
             if let Some(w) = by_toplevel {
-                if Event::decode(Interface::Toplevel, header.opcode, args) == Ok(Event::Close) {
-                    out.push(Told::Close(w.app));
+                let app = w.app;
+                match Event::decode(Interface::Toplevel, header.opcode, args) {
+                    Ok(Event::Close) => out.push(Told::Close(app)),
+                    Ok(Event::Configure {
+                        serial,
+                        width,
+                        height,
+                        ..
+                    }) => {
+                        if let Some(w) = self.window(app) {
+                            w.ack = Some(serial);
+                        }
+                        out.push(Told::Resize {
+                            window: app,
+                            width,
+                            height,
+                        });
+                    }
+                    _ => {}
                 }
                 continue;
             }

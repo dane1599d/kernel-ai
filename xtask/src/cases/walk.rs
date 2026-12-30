@@ -37,7 +37,7 @@ macro_rules! walk {
                 "founder-walk: what Kai can do with the cpus came from the rows",
                 "founder-walk: the model's clarify offered only what a row backs",
                 // The line after the clarify was a request of its own.
-                "the question about \"do more with the cpus\" was left: \"save a note for the terminal\" reads as a new request",
+                ": the question about \"do more with the cpus\" was left: the next line reads as a new request",
                 // The file is not in the line, so the call was added: it asks.
                 "fs_create is ask (Added)",
                 "card: the shell's waiting card goes to desktop",

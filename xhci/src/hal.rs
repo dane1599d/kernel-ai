@@ -84,6 +84,15 @@ impl Dma {
         }
     }
 
+    /// Copies `bytes` into the memory from `offset` on.
+    pub fn write_bytes(&mut self, offset: usize, bytes: &[u8]) {
+        self.check(offset, bytes.len(), false);
+        for (index, &byte) in bytes.iter().enumerate() {
+            // SAFETY: checked to lie inside the memory.
+            unsafe { self.virt.as_ptr().add(offset + index).write_volatile(byte) };
+        }
+    }
+
     /// Zeroes `len` bytes from `offset`.
     pub fn zero(&mut self, offset: usize, len: usize) {
         self.check(offset, len, false);

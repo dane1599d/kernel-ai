@@ -3,33 +3,18 @@
 //! in from `comp-notes`'s schema 2 or from the window between calls.
 
 use comp_notes::{Actions, Notes};
-use comp_notes_ui::{Entry, NEW};
+use comp_notes_ui::NEW;
+use comp_notes_window::NotesWindow;
 use comp_notes_window::stored::{self, INDEX, V3};
-use comp_notes_window::{NotesWindow, Sink};
+use comp_ui_bind::OnUi;
 use compsdk::Component;
 use compsdk::app::fake;
-use uikit::widget::{NodeId, UiError, UiEvent};
+use uihost::Host;
+use uikit::widget::UiEvent;
+use uikit::window::Window;
 
-/// A sink that takes everything: these tests are about storage.
-struct Quiet;
-
-impl Sink for Quiet {
-    fn open(&mut self, _: &str, _: u16, _: u16) -> Result<u32, UiError> {
-        Ok(1)
-    }
-    fn put(&mut self, _: u32, _: &Entry) -> Result<(), UiError> {
-        Ok(())
-    }
-    fn remove(&mut self, _: u32, _: NodeId) -> Result<(), UiError> {
-        Ok(())
-    }
-    fn commit(&mut self, _: u32) -> Result<(), UiError> {
-        Ok(())
-    }
-    fn close(&mut self, _: u32) -> Result<(), UiError> {
-        Ok(())
-    }
-}
+#[path = "../../../testkit/uihost.rs"]
+mod uihost;
 
 fn v3(app: &NotesWindow) -> V3 {
     let bytes = app.export(stored::SCHEMA).unwrap();
@@ -77,9 +62,11 @@ fn a_schema_2_state_arrives_pending_and_the_next_add_stores_it() {
 fn an_edit_from_the_window_waits_in_the_checkpoint() {
     fake::reset();
     let mut app = NotesWindow::init();
-    app.present(&mut Quiet).unwrap();
+    let mut window = Window::new("Notes", 640, 420);
+    let mut host = Host::of(&mut window);
+    app.present(&mut host).unwrap();
     let w = app.window().unwrap();
-    app.event(&mut Quiet, w, &UiEvent::Pressed(NEW)).unwrap();
+    app.on_ui(&mut host, w, &UiEvent::Pressed(NEW)).unwrap();
     assert_eq!(app.count().notes, 1);
     fake::with(|os| assert!(os.storage.is_empty(), "no storage outside a call"));
     assert!(v3(&app).pending.is_some());

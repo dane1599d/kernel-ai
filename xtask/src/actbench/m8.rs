@@ -64,6 +64,7 @@ pub fn shipping(
             &request,
             &History::new(),
             local::act::Slots::ONE,
+            |engine, slot| engine.use_slot(slot),
             |_| true,
             |_| Next::Continue,
         );

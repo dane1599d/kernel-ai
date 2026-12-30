@@ -12,4 +12,5 @@ publish = false
 doctest = false
 
 [dependencies]
+textsafe = { path = "../textsafe" }
 agentabi = { path = "../agentabi" }

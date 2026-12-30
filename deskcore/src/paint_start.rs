@@ -4,10 +4,11 @@
 //! getting ready · search apps" while the model warms), focused with a 2 px
 //! `ai` rule and the ember caret; then the view: Home (the pinned grid,
 //! your own recent lines, the footer), Search ("Ask Kai: <text>" and the
-//! matching apps) or All apps. A selected row takes the `hover` fill and a
+//! matching apps) or All apps, its agents under their own heading, Agents.
+//! A selected row takes the `hover` fill and a
 //! 3 px `accent` edge; ember is Kai's alone. Rows are the catalog's data.
 
-use crate::catalog::{App, Source};
+use crate::catalog::{App, Slot};
 use crate::chat::Who;
 use crate::geom::{Point, Rect};
 use crate::paint::{Painter, Scene, app_icon, fill, g};
@@ -27,6 +28,22 @@ const EDGE: i32 = 3;
 const PLACEHOLDER: &str = "Ask Kai or search apps";
 const WARMING: &str = "Kai is getting ready \u{b7} search apps";
 const CUT: &str = "<";
+const AGENTS: &str = "Agents";
+const AGENTS_NOTE: &str = "They work while you're away, only within what you allowed";
+
+/// An agent row's summary line: how many actions it may ask for, then its
+/// summary (data). `None` for an app's row.
+pub fn agent_summary(app: &App) -> Option<String> {
+    if !app.is_agent() {
+        return None;
+    }
+    let actions = match app.actions() {
+        Some(1) => String::from("1 action"),
+        Some(n) => alloc::format!("{n} actions"),
+        None => String::from("its actions unknown"),
+    };
+    Some(alloc::format!("{actions} \u{b7} {}", app.summary))
+}
 
 /// Start's pinned apps ([`Start::pinned`]).
 pub fn pinned(start: &Start) -> Vec<usize> {
@@ -43,9 +60,16 @@ pub fn recent(chat: &crate::chat::Chat) -> Vec<String> {
         .collect()
 }
 
-/// The first All apps row shown, so the selected one is in view.
-fn first_shown(start: &Start) -> usize {
-    (start.sheet().selected_index() + 1).saturating_sub(geo::ALL_ROWS as usize)
+/// The first All apps slot shown in Start at `area`, so the selected row is
+/// in view: the Agents heading takes a row's place.
+fn first_shown(start: &Start, area: Rect) -> usize {
+    let sheet = start.sheet();
+    (sheet.slot_of(sheet.selected_index()) + 1).saturating_sub(geo::all_rows(area) as usize)
+}
+
+/// The first search row shown in Start at `area`, so the selected one is in view.
+fn first_found(start: &Start, area: Rect) -> usize {
+    (start.selected() + 1).saturating_sub(geo::search_rows(area) as usize)
 }
 
 /// What a click at `at` inside Start does: a tile, a recent line, "All
@@ -71,7 +95,8 @@ pub fn click(
                     return (false, Some(crate::start::open(&start.apps()[i])));
                 }
             }
-            for (n, line) in recent(chat).iter().enumerate() {
+            let shown = geo::recent_rows(area) as usize;
+            for (n, line) in recent(chat).iter().enumerate().take(shown) {
                 if geo::recent_row(area, n as i32).contains(at) {
                     start.set_text(line);
                     return (true, None);
@@ -80,14 +105,21 @@ pub fn click(
             (false, None)
         }
         View::Search => {
-            let rows = start.rows().len() as i32;
-            let hit = (0..rows).find(|&n| geo::search_row(area, n).contains(at));
-            (false, hit.and_then(|n| start.pick_row(n as usize)))
+            let first = first_found(start, area);
+            let rows = (start.rows().len() - first.min(start.rows().len())) as i32;
+            let hit = (0..rows.min(geo::search_rows(area)))
+                .find(|&n| geo::search_row(area, n).contains(at));
+            (false, hit.and_then(|n| start.pick_row(first + n as usize)))
         }
         View::AllApps => {
-            let first = first_shown(start);
-            let hit = (0..geo::ALL_ROWS).find(|&n| geo::all_row(area, n).contains(at));
-            let app = hit.and_then(|n| start.apps().get(first + n as usize));
+            let first = first_shown(start, area);
+            let hit = (0..geo::all_rows(area)).find(|&n| geo::all_row(area, n).contains(at));
+            // The heading is no row: a click on it asks for nothing.
+            let slot = hit.and_then(|n| start.sheet().slots().get(first + n as usize).copied());
+            let app = match slot {
+                Some(Slot::App(i)) => start.apps().get(i),
+                _ => None,
+            };
             (false, app.map(crate::start::open))
         }
     }
@@ -102,8 +134,7 @@ impl Painter {
         if crate::paint::reach(at).intersect(&clip).is_none() {
             return;
         }
-        self.far.draw(c, g(at), g(clip));
-        self.near.draw(c, g(at), g(clip));
+        self.cast(c, at, clip);
         // The pointer over Start, in its own px: what takes the hover fill.
         let p = scene.desk.pointer();
         let hover = at.contains(p).then(|| Point {
@@ -112,6 +143,7 @@ impl Painter {
         });
         let layer = self.start_layer(at, start, scene, hover);
         c.draw_window(&layer, (at.x, at.y), g(clip), RADIUS, true);
+        self.cover(at, RADIUS, clip);
     }
 
     fn start_layer(
@@ -248,7 +280,8 @@ impl Painter {
             "Recent",
         );
         let muted = self.palette.muted;
-        for (n, line) in recent(scene.chat).iter().enumerate() {
+        let shown = geo::recent_rows(area) as usize;
+        for (n, line) in recent(scene.chat).iter().enumerate().take(shown) {
             let row = geo::recent_row(area, n as i32);
             if hover.is_some_and(|p| row.contains(p)) {
                 self.start_fill(c, row, area);
@@ -314,9 +347,12 @@ impl Painter {
         start: &Start,
         hover: Option<Point>,
     ) {
-        for (n, row) in start.rows().iter().enumerate() {
+        let first = first_found(start, area);
+        let rows = start.rows();
+        let shown = rows.iter().enumerate().skip(first);
+        for (n, (i, row)) in shown.take(geo::search_rows(area) as usize).enumerate() {
             let r = geo::search_row(area, n as i32);
-            let selected = n == start.selected();
+            let selected = i == start.selected();
             let hovered = hover.is_some_and(|p| r.contains(p));
             self.start_row_ground(c, r, area, selected, hovered);
             match row {
@@ -350,15 +386,39 @@ impl Painter {
             text,
             "All apps",
         );
-        let first = first_shown(start);
-        let apps = start.apps().iter().enumerate().skip(first);
-        for (n, (i, app)) in apps.take(geo::ALL_ROWS as usize).enumerate() {
+        let first = first_shown(start, area);
+        let slots = start.sheet().slots();
+        for (n, slot) in slots
+            .iter()
+            .skip(first)
+            .take(geo::all_rows(area) as usize)
+            .enumerate()
+        {
             let r = geo::all_row(area, n as i32);
+            let i = match *slot {
+                Slot::App(i) => i,
+                Slot::Agents => {
+                    self.start_agents_heading(c, r);
+                    continue;
+                }
+            };
             let selected = i == start.sheet().selected_index();
             let hovered = hover.is_some_and(|p| r.contains(p));
             self.start_row_ground(c, r, area, selected, hovered);
-            self.start_app_row(c, r, app);
+            self.start_app_row(c, r, &start.apps()[i]);
         }
+    }
+
+    /// The Agents heading, in a row's place: "Agents", and in `muted` what
+    /// sets them apart.
+    fn start_agents_heading(&mut self, c: &mut Canvas<'_>, r: Rect) {
+        let y = self.baseline(r.y + r.h - 30, 30, TypeStyle::Label);
+        let text = self.palette.text;
+        let muted = self.palette.muted;
+        let x = (r.x + 12) as f32;
+        self.draw_text(c, r, x, y, TypeStyle::Label, text, AGENTS);
+        let w = self.text.measure(TypeStyle::Label, AGENTS).0;
+        self.draw_text(c, r, x + w + 12.0, y, TypeStyle::Small, muted, AGENTS_NOTE);
     }
 
     /// A row's ground: selected, the hover cue and a 3 px `accent` edge;
@@ -402,15 +462,18 @@ impl Painter {
         let muted = self.palette.muted;
         let name_y = self.baseline(r.y + 4, 22, TypeStyle::Label);
         self.draw_text(c, r, x, name_y, TypeStyle::Label, text, &app.name);
-        let tag = match app.source {
-            Source::Installed | Source::BuiltIn => "Installed",
-            _ => "Install",
+        let tag = match (app.on_machine(), app.is_agent()) {
+            (true, true) => "Remove",
+            (true, false) => "Installed",
+            (false, _) => "Install",
         };
         let w = self.text.measure(TypeStyle::Small, tag).0;
         let tag_x = r.right() as f32 - 12.0 - w;
         self.draw_text(c, r, tag_x, name_y, TypeStyle::Small, muted, tag);
         let text_end = Rect::new(r.x, r.y, (tag_x as i32 - 8 - r.x).max(0), r.h);
         let sum_y = self.baseline(r.y + 26, 20, TypeStyle::Small);
-        self.draw_text(c, text_end, x, sum_y, TypeStyle::Small, muted, &app.summary);
+        let summary = agent_summary(app);
+        let summary = summary.as_deref().unwrap_or(&app.summary);
+        self.draw_text(c, text_end, x, sum_y, TypeStyle::Small, muted, summary);
     }
 }

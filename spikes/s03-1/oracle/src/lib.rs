@@ -286,6 +286,10 @@ impl Guest for WasmiGuest {
         Ok(results.iter().map(from_wasmi).collect())
     }
 
+    fn has_export(&mut self, export: &str) -> bool {
+        self.instance.get_func(&self.store, export).is_some()
+    }
+
     fn rep(&mut self, h: u32) -> Result<u32, Trap> {
         self.store
             .data()

@@ -57,8 +57,57 @@ const MIN_CONNECT_TTL_S: u64 = 60;
 const FRESH_NS: u64 = 1_000_000_000;
 
 /// An agent destination's bytes a day, shared by every record narrowed from
-/// it and every stream on them.
-pub type Meter = Arc<Mutex<DayMeter>>;
+/// it and every stream on them, with the agent's name, which its refusals
+/// are logged under.
+pub type Meter = Arc<Metered>;
+
+pub struct Metered {
+    /// The plan line it was made for.
+    pub agent: alloc::string::String,
+    day: Mutex<DayMeter>,
+    /// The day of the last refusal logged, and which kinds were logged on it
+    /// ([`Metered::first`]).
+    logged: Mutex<(u32, u8)>,
+}
+
+/// The kinds of refusal a meter logs, each at most once a day.
+pub mod refused {
+    pub const SEND: u8 = 1;
+    pub const RECEIVE: u8 = 2;
+    pub const CONNECT: u8 = 4;
+    pub const RESOLVE: u8 = 8;
+}
+
+impl Metered {
+    /// Whether a refusal of `kind` ([`refused`]) on `today` is the first of
+    /// its kind that day, worth a log line: an agent that keeps asking past
+    /// its budget does not fill the log. A clock gone back is the same day.
+    pub fn first(&self, kind: u8, today: u32) -> bool {
+        without_interrupts(|| {
+            let mut logged = self.logged.lock();
+            if today > logged.0 {
+                *logged = (today, 0);
+            }
+            let first = logged.1 & kind == 0;
+            logged.1 |= kind;
+            first
+        })
+    }
+
+    /// The kinds of refusal ([`refused`]) logged on `today`
+    /// (`agent-net-fetch` waits for one).
+    pub fn logged_on(&self, today: u32) -> u8 {
+        without_interrupts(|| {
+            let logged = self.logged.lock();
+            if logged.0 == today { logged.1 } else { 0 }
+        })
+    }
+}
+
+/// What one lookup on an agent's `NetDest` counts against its day: a DNS
+/// message's worth, out and back, at its classic 512-byte most. Resolves
+/// count against the budget.
+pub const RESOLVE_BYTES: u64 = 512;
 
 struct Record {
     /// Its slot's generation when it was made: part of its id.
@@ -83,14 +132,42 @@ pub fn today() -> u32 {
         .unwrap_or(NO_CLOCK)
 }
 
-/// A meter of `mib` MiB a day, from today.
-pub fn meter(mib: u32) -> Meter {
-    Arc::new(Mutex::new(DayMeter::from_mib(mib, today())))
+/// A meter of `mib` MiB a day for agent `agent`, from today.
+pub fn meter(mib: u32, agent: &str) -> Meter {
+    Arc::new(Metered {
+        agent: agent.into(),
+        day: Mutex::new(DayMeter::from_mib(mib, today())),
+        logged: Mutex::new((0, 0)),
+    })
+}
+
+/// Each counted line's meter for the boot, by its name: a line started again
+/// (a crash, a restart, a run after a remove's undo) counts on the same day,
+/// so an agent that ends itself buys no fresh bytes.
+static METERS: Mutex<Vec<Meter>> = Mutex::new(Vec::new());
+
+/// Line `agent`'s meter of `mib` MiB a day: the one it had this boot, its
+/// budget changed in place when `mib` changed, so the day and what it
+/// counted carry on (r261: a fresh meter would start a new day).
+pub fn meter_for(agent: &str, mib: u32) -> Meter {
+    without_interrupts(|| {
+        let mut meters = METERS.lock();
+        if let Some(meter) = meters.iter().find(|m| m.agent == agent) {
+            meter
+                .day
+                .lock()
+                .set_budget(u64::from(mib) * netdest::meter::MIB);
+            return meter.clone();
+        }
+        let fresh = meter(mib, agent);
+        meters.push(fresh.clone());
+        fresh
+    })
 }
 
 /// `f` on `meter`, with interrupts off as every lock here is taken.
 pub fn with_meter<R>(meter: &Meter, f: impl FnOnce(&mut DayMeter) -> R) -> R {
-    without_interrupts(|| f(&mut meter.lock()))
+    without_interrupts(|| f(&mut meter.day.lock()))
 }
 
 static RECORDS: Mutex<Vec<Option<Record>>> = Mutex::new(Vec::new());

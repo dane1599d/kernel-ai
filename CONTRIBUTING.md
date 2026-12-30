@@ -31,6 +31,10 @@ Every commit has a human author, who answers for the code (ADR 0009 D3). If an A
 
 A decision goes in the log as a file of its own, `docs/decisions/rows/<date>-<slug>.md`, not as a row appended to the table in `docs/decisions.md`: a row at the end of that one table conflicts with every other pull request that adds one. `cargo xtask decisions new <slug>` makes the file; [its README](docs/decisions/rows/README.md) has the format. `cargo xtask decisions` prints the table of all the row files. `cargo xtask decisions check` must pass.
 
+## New crates and modules
+
+A new crate or module lands in the pull request that makes something shipped use it, not before. xtask's `unused_crates` test fails, naming the crate, when nothing we build uses it.
+
 ## Dependencies
 
 A new crate under MIT, Apache-2.0, BSD, ISC, Zlib or the other free licences in `deny.toml` may be added without asking; list it with its licence in the pull request. Anything else (MPL-2.0 dependencies, GPL, LGPL, AGPL, unlicensed or custom terms) needs the maintainer's approval first (ADR 0009 D4). `cargo xtask licences check` and `cargo xtask notices --check` must pass.

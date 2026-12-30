@@ -15,7 +15,7 @@ mod handle;
 mod interrupt;
 mod job;
 mod net;
-mod power;
+pub(crate) mod power;
 mod sched;
 mod service;
 mod shm;

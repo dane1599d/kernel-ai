@@ -201,3 +201,74 @@ fn an_embedder_that_did_not_make_the_index_is_not_used_and_search_falls_back() {
     let keyword = search(&index, &scope, &ask("lisbon"), Some(&mut Other)).unwrap();
     assert_eq!(paths(&keyword), ["/home/user/notes/trip.md"]);
 }
+
+/// H8-14: a file's hit is its chunk of the highest merged score, the one it is
+/// ranked by, not the first with a keyword.
+#[test]
+fn a_hit_is_the_chunk_of_the_best_merged_score_not_the_first_with_the_keyword() {
+    use crate::format::{Header, Record};
+    use crate::half::narrow;
+    use crate::index::{ChunkEntry, Index};
+    use alloc::{format, vec};
+
+    struct Right;
+    impl Embedder for Right {
+        fn id(&self) -> EmbedderId {
+            EmbedderId {
+                name: String::from("right"),
+                sha256: [3; 32],
+                dims: 2,
+            }
+        }
+        fn embed_document(&mut self, _: &str, out: &mut [f32]) -> Result<(), EmbedError> {
+            out.copy_from_slice(&[1.0, 0.0]);
+            Ok(())
+        }
+        fn embed_query(&mut self, text: &str, out: &mut [f32]) -> Result<(), EmbedError> {
+            self.embed_document(text, out)
+        }
+    }
+    let mut index = Index::new(Header {
+        embedder: Some(Right.id()),
+    });
+    let chunk = |offset: u64, terms: Vec<(String, u16)>, vector: [f32; 2]| ChunkEntry {
+        offset,
+        len: 10,
+        terms,
+        vector: Some(vec![narrow(vector[0]), narrow(vector[1])]),
+    };
+    let file = |object: u64, path: &str| Record::File {
+        object,
+        path: String::from(path),
+        generation: 1,
+        modified_ns: 5,
+        length: 1000,
+    };
+    // A: chunk 0 holds "hotel" once among many words and points away from the
+    // query; chunk 1 has no "hotel" and points at it. B holds "hotel" often.
+    let mut filler: Vec<(String, u16)> = (0..100).map(|i| (format!("aa{i:03}"), 1)).collect();
+    filler.push((String::from("hotel"), 1));
+    let records = [
+        file(1, "/home/user/a.txt"),
+        Record::Chunk {
+            object: 1,
+            chunk: chunk(0, filler, [0.0, 1.0]),
+        },
+        Record::Chunk {
+            object: 1,
+            chunk: chunk(500, vec![(String::from("zz"), 1)], [1.0, 0.0]),
+        },
+        file(2, "/home/user/b.txt"),
+        Record::Chunk {
+            object: 2,
+            chunk: chunk(0, vec![(String::from("hotel"), 40)], [0.0, 1.0]),
+        },
+    ];
+    for record in records {
+        index.apply(record).unwrap();
+    }
+    let hits = search(&index, &Scope::new(), &ask("hotel"), Some(&mut Right)).unwrap();
+    let a = hits.iter().find(|h| h.path == "/home/user/a.txt").unwrap();
+    assert_eq!(a.offset, 500, "the chunk the query's vector points at");
+    assert!(a.score >= 0.5, "{}", a.score);
+}

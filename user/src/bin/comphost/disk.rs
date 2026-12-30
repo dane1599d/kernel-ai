@@ -29,7 +29,20 @@ pub struct Disk {
     next: u64,
 }
 
+/// One request on `on`, asked again while another caller's action keeps it
+/// Busy (`user::kaifs::unbusy`); a failure is an error.
 fn call(on: Handle, request: &Request) -> Result<(Reply, Option<Handle>), String> {
+    let answer = user::kaifs::unbusy(
+        || call_once(on, request),
+        |(reply, _)| fsproto::busy::is_busy(reply),
+    )?;
+    match answer {
+        (Reply::Failed(error), _) => Err(alloc::format!("fs: {error:?}")),
+        answer => Ok(answer),
+    }
+}
+
+fn call_once(on: Handle, request: &Request) -> Result<(Reply, Option<Handle>), String> {
     let bytes = fsproto::encode_request(request);
     let mut reply = alloc::vec![0u8; fsproto::MAX_MESSAGE];
     let mut moved = [Handle::NONE; MAX_TRANSFER];
@@ -37,10 +50,7 @@ fn call(on: Handle, request: &Request) -> Result<(Reply, Option<Handle>), String
         .map_err(|e| alloc::format!("fs: {e:?}"))?;
     let reply = fsproto::decode_reply(&reply[..len.min(reply.len())])
         .map_err(|e| alloc::format!("fs reply: {e:?}"))?;
-    match reply {
-        Reply::Failed(error) => Err(alloc::format!("fs: {error:?}")),
-        reply => Ok((reply, (came > 0).then_some(moved[0]))),
-    }
+    Ok((reply, (came > 0).then_some(moved[0])))
 }
 
 fn open(dir: Handle, name: &str, how: How) -> Result<Handle, String> {

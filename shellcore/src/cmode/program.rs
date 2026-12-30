@@ -54,10 +54,17 @@ impl Shell {
         self.c.rebinds.clear();
         let calls: Vec<&str> = agentabi::SCRIPT_API.iter().map(|row| row.name).collect();
         let mut repair: Option<(String, String)> = None;
+        // The source the last round sent, for a round whose answer was refused.
+        let mut sent: String;
         for round in 0..=MAX_REPAIRS {
+            let carried = repair.take();
+            sent = carried
+                .as_ref()
+                .map(|(source, _)| source.clone())
+                .unwrap_or_default();
             let ask = ScriptRequest {
                 request: request.to_string(),
-                repair: repair.take(),
+                repair: carried,
                 timeout_ms: SCRIPT_ROUND_MS,
                 lang: Lang::C,
             };
@@ -68,7 +75,7 @@ impl Shell {
                     return Reply::ok(summary);
                 }
                 Err(error) if error.repairable() && round < MAX_REPAIRS => {
-                    repair = Some((String::new(), error.describe()));
+                    repair = Some((sent.clone(), error.describe()));
                     continue;
                 }
                 Err(error) => return Reply::err(error.describe()),

@@ -1,7 +1,7 @@
 //! `test=app-files` (P4 task 5's exit case): the agent changes the person's files
 //! and the Files window shows each state. The Files app runs on the desktop, its
 //! effects answered by the shell, on a `kai-data` disk; the mock model answers
-//! each request line with its call (`xtask/src/mock_llm.rs`).
+//! each request line with its call (`xtask/src/mock_llm/acts.rs`).
 //!
 //! The OS's own rows change the files, so their tiers and `undo` are the OS's: a
 //! create, a move and a trash are all logged and undoable, so each runs at once and
@@ -34,9 +34,9 @@
 //! the entry undone), asked right after each: it keeps its last 64 entries, and the
 //! polling adds some.
 
-use crate::display::claim;
+use crate::agent_desk_tests::{printed, window_up};
 use crate::files_tests::ask;
-use crate::{console, ipc, log, process, threads};
+use crate::{ipc, log, threads};
 use alloc::format;
 use alloc::string::String;
 use fsproto::{How, Reply, Request};
@@ -55,17 +55,13 @@ pub fn plan() -> String {
     )
 }
 
-const WAIT_MS: u64 = 60_000;
 const CALL_MS: u64 = 60_000;
-/// Time for comphost to start the app, paint its first frame and have its first
-/// listing answered, under TCG.
-const OPEN_MS: u64 = 12_000;
 /// How long the window may take to show a change the agent asked for: the shell
 /// runs the app's listing and the answer comes back through comphost.
 const SHOW_MS: u64 = 120_000;
 const POLL_MS: u64 = 1_000;
 
-/// The requests the mock model answers (`xtask/src/mock_llm.rs`).
+/// The requests the mock model answers (`xtask/src/mock_llm/acts.rs`).
 const CREATE: &str = "create notes.txt saying hello";
 const MOVE: &str = "move notes.txt to plan.txt";
 const TRASH: &str = "trash notes.txt";
@@ -252,20 +248,9 @@ fn shows_without_being_asked() -> Result<(), &'static str> {
 }
 
 pub fn check() -> Result<(), &'static str> {
-    for _ in 0..WAIT_MS / 50 {
-        let desktop = process::named("desktop").first().map(|&(pid, _)| pid);
-        let shows = desktop.and_then(|pid| {
-            process::with_table(|t| t.iter().position(|p| p.live() && p.pid == pid))
-        });
-        if shows.is_some_and(claim::shows) && !process::named(NAME).is_empty() {
-            break;
-        }
-        threads::sleep_ms(50);
-    }
-    if !console::suspended() {
-        return Err("app-files: the desktop never took the screen");
-    }
-    threads::sleep_ms(OPEN_MS);
+    window_up("app-files", NAME)?;
+    // Its first list of the home folder.
+    printed("app-files", "files window: ticket 1 came back")?;
     make_docs()?;
 
     does(CREATE, "ok Done: file notes.txt created (was absent). undo")?;

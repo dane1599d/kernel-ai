@@ -181,9 +181,9 @@ impl Desk {
         use deskgeom::start as geo;
         let now = [
             spot(geo::GRID_COLS * geo::GRID_ROWS, &|i| geo::cell(area, i)),
-            spot(geo::RECENT_ROWS, &|i| geo::recent_row(area, i)),
-            spot(geo::SEARCH_ROWS, &|i| geo::search_row(area, i)),
-            spot(geo::ALL_ROWS, &|i| geo::all_row(area, i)),
+            spot(geo::recent_rows(area), &|i| geo::recent_row(area, i)),
+            spot(geo::search_rows(area), &|i| geo::search_row(area, i)),
+            spot(geo::all_rows(area), &|i| geo::all_row(area, i)),
         ];
         if now != self.start_spot {
             self.start_spot = now;

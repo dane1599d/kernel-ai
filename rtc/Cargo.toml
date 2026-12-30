@@ -1,0 +1,15 @@
+[package]
+name = "rtc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The CMOS real-time clock (plan 6.6 L-1): the MC146818 registers decoded to
+# a checked date and Unix seconds. no_std, host-tested; the kernel reads the
+# registers through its `Cmos` trait.
+[lib]
+doctest = false
+
+[dependencies]
+tzcore = { path = "../tzcore" }

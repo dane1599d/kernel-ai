@@ -24,6 +24,7 @@ pub mod input;
 mod ipc;
 pub mod layout;
 pub mod live;
+pub mod logbook;
 mod metrics;
 pub mod model;
 pub mod modelhint;
@@ -40,6 +41,7 @@ pub mod ring;
 pub mod sched;
 pub mod thread;
 pub mod update;
+pub mod vm;
 
 pub use error::Error;
 pub use ipc::{CallRequest, HttpRequest, MAX_MESSAGE};
