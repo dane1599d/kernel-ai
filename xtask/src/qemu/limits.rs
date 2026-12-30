@@ -45,8 +45,8 @@ impl Waits {
         }
     }
 
-    /// A line for each wait, and which of them went over or never ended.
-    fn told(&self) -> (Vec<String>, Vec<&'static str>) {
+    /// A line for each wait, and those of them that went over or never ended.
+    fn told(&self) -> (Vec<String>, Vec<String>) {
         let mut over = Vec::new();
         let lines = self.0.iter().map(|(limit, wait)| {
             let time = |took: Duration| match limit.bytes {
@@ -56,19 +56,16 @@ impl Waits {
                     format!("{:.1} s, {rate:.1} MB/s", took.as_secs_f64())
                 }
             };
-            let took = match *wait {
-                Wait::Took(took) => Some(took),
-                _ => None,
+            let (took, kept) = match *wait {
+                Wait::Before => (String::from("never began"), false),
+                Wait::Since(_) => (String::from("never ended"), false),
+                Wait::Took(took) => (time(took), took <= limit.most),
             };
-            if took.is_none_or(|took| took > limit.most) {
-                over.push(limit.what);
+            let line = format!("{}: {took} (limit {})", limit.what, time(limit.most));
+            if !kept {
+                over.push(line.clone());
             }
-            format!(
-                "{}: {} (limit {})",
-                limit.what,
-                took.map_or_else(|| String::from("never ended"), time),
-                time(limit.most)
-            )
+            line
         });
         (lines.collect(), over)
     }
@@ -80,7 +77,9 @@ impl Waits {
         for line in &lines {
             println!("xtask: wait: {line}");
         }
-        if !lines.is_empty()
+        // A unit test's waits are not the job's.
+        if !cfg!(test)
+            && !lines.is_empty()
             && let Ok(path) = std::env::var("GITHUB_STEP_SUMMARY")
             && let Ok(mut summary) = std::fs::OpenOptions::new().append(true).open(path)
         {
@@ -88,7 +87,7 @@ impl Waits {
         }
         match over.is_empty() {
             true => Ok(()),
-            false => Err(format!("FAIL: over the limit: {}", over.join(", "))),
+            false => Err(format!("over the limit: {}", over.join("; "))),
         }
     }
 }
@@ -124,7 +123,7 @@ mod tests {
     ];
 
     /// The waits of a console whose lines came at these seconds.
-    fn told(lines: &[(u64, &str)]) -> (Vec<String>, Vec<&'static str>) {
+    fn told(lines: &[(u64, &str)]) -> (Vec<String>, Vec<String>) {
         let start = Instant::now();
         let mut waits = Waits::new(LIMITS, start);
         for (at, line) in lines {
@@ -169,7 +168,14 @@ mod tests {
             (50, "kai> ask what is 2 plus 2"),
             (51, "! the model cannot run"),
         ]);
-        assert_eq!(over, ["answer", "import"]);
-        assert_eq!(lines[1], "answer: never ended (limit 20.0 s)");
+        assert_eq!(over, lines[1..]);
+        assert_eq!(
+            over,
+            [
+                "answer: never ended (limit 20.0 s)",
+                "import: 31.0 s, 3.2 MB/s (limit 20.0 s, 5.0 MB/s)",
+            ]
+        );
+        assert_eq!(told(&[]).1[1], "answer: never began (limit 20.0 s)");
     }
 }

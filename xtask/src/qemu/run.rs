@@ -301,13 +301,19 @@ fn run_once(
             );
             let _ = child.kill();
             let _ = child.wait();
-            // A forbidden line before the hang is often why: say it too.
-            let forbidden = reader.join().ok().and_then(|(.., forbidden)| forbidden);
+            let read = reader.join();
             let _ = echo.join();
-            let seen = forbidden.map_or_else(String::new, |line| {
-                format!("; a forbidden line was on the console first: {line}")
-            });
-            return Err(format!("timed out after {} s{seen}", timeout.as_secs()));
+            let mut why = format!("timed out after {} s", timeout.as_secs());
+            if let Ok((waits, .., forbidden)) = read {
+                // A forbidden line before the hang is often why: say it too.
+                if let Some(line) = forbidden {
+                    why += &format!("; a forbidden line was on the console first: {line}");
+                }
+                if let Err(over) = waits.verdict() {
+                    why += &format!("; {over}");
+                }
+            }
+            return Err(why);
         }
         thread::sleep(Duration::from_millis(50));
     };
@@ -365,7 +371,7 @@ fn run_once(
     if !unseen.is_empty() {
         return Err(format!("FAIL: never saw the exact lines {unseen:?}"));
     }
-    waited?;
+    waited.map_err(|over| format!("FAIL: {over}"))?;
     println!("xtask: PASS");
     Ok(())
 }
@@ -437,6 +443,64 @@ mod tests {
         assert!(!failed.contains("could not bind"), "{failed}");
         assert!(!dir.join("first").exists(), "not started a second time");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A case that saw every line it expects still fails on a wait over its
+    /// limit, and one that times out names the wait that never ended. The "QEMU"
+    /// is a shell that prints the lines.
+    #[cfg(unix)]
+    #[test]
+    fn a_wait_over_its_limit_or_with_no_end_fails_the_case() {
+        use super::super::limits::Limit;
+        use super::{TestRun, run_test};
+        use crate::Accel;
+        use crate::cases::{TestCase, case};
+        use std::path::Path;
+        use std::time::Duration;
+
+        const fn at_most(most: Duration) -> Limit {
+            Limit {
+                what: "the wait",
+                from: Some("it starts"),
+                to: "it ends",
+                most,
+                bytes: 0,
+            }
+        }
+        const NONE: &[Limit] = &[at_most(Duration::ZERO)];
+        const LONG: &[Limit] = &[at_most(Duration::from_secs(20))];
+        let ran = |limits, timeout, script: &str| {
+            let fake = TestCase {
+                expect: &["it ends"],
+                stops: true,
+                limits,
+                ..case("fake", "test=fake")
+            };
+            let run = TestRun {
+                case: &fake,
+                accel: Accel::Tcg,
+                timeout: Duration::from_secs(timeout),
+                monitor: 1111,
+                qmp: None,
+                exact: Vec::new(),
+                contains: Vec::new(),
+                cut: None,
+                capture: None,
+            };
+            let args = ["-c".to_string(), script.to_string()];
+            run_test(Path::new("/bin/sh"), &args, &std::env::temp_dir(), &run)
+        };
+        let ends = "echo it starts; sleep 0.1; echo it ends; exec sleep 30";
+        assert_eq!(ran(LONG, 20, ends), Ok(()));
+        let over = ran(NONE, 20, ends).unwrap_err();
+        assert!(
+            over.starts_with("FAIL: over the limit: the wait: 0."),
+            "{over}"
+        );
+        assert_eq!(
+            ran(LONG, 2, "echo it starts; exec sleep 30").unwrap_err(),
+            "timed out after 2 s; over the limit: the wait: never ended (limit 20.0 s)"
+        );
     }
 
     /// Only `guest-shutdown` passes: a reset that paused QEMU is a FAIL, and so
