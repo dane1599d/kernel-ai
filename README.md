@@ -70,7 +70,16 @@ Open Terminal from Start and type these, one at a time. A question shows as a ca
 
 ### VirtualBox
 
-**Nobody has started the release image in VirtualBox yet.** The commands below use the source build's settings, which have run there. Get the image and `SHA256SUMS` as in step 1, but not the model. On Windows (steps nobody has tried), unpack the image with a tool that opens .zst files, compare `certutil -hashfile <file> SHA256` with `SHA256SUMS`, and run VBoxManage from `C:\Program Files\Oracle\VirtualBox`.
+**Nobody has started the release image in VirtualBox yet.** The commands below use the source build's settings, which have run there. Get the image and `SHA256SUMS` as in step 1, but not the model.
+
+On Windows (steps nobody has tried), open PowerShell in the folder that holds the two files. Type the first line below in every new PowerShell window, so that it finds `VBoxManage`. The second prints the image's checksum: compare it with the one in `SHA256SUMS`.
+
+```powershell
+$env:Path += ";C:\Program Files\Oracle\VirtualBox"
+certutil -hashfile kernel-ai-v0.2.0-x86_64.img.zst SHA256
+```
+
+Then unpack the image into the same folder with a tool that opens .zst files. The rest is the same on Windows and Linux:
 
 ```bash
 VBoxManage convertfromraw kernel-ai-v0.2.0-x86_64.img kernel-ai.vdi --format VDI
@@ -82,13 +91,13 @@ VBoxManage storageattach kernel-ai-v0.2.0 --storagectl NVMe --port 0 --device 0 
 VBoxManage startvm kernel-ai-v0.2.0
 ```
 
-Then follow step 3, but type `models download qwen3-4b-2507` in place of `models import`, which cannot find its disk here. The system fetches the 2.5 GB from Hugging Face itself and checks them the same way. In our test in QEMU a smaller model (640 MB) came this way in about a minute and a half; the 2.5 GB one has not been tried.
+Then follow step 3, but type `models download qwen3-4b-2507` in place of `models import`, which cannot find its disk here. The system fetches the 2.5 GB from Hugging Face itself and checks them the same way. In our two tests in QEMU, on a fast connection, a smaller model (640 MB) came this way in one and a half to two and a half minutes; the 2.5 GB one has not been tried. To turn the machine off, close its window and choose "Send the shutdown signal" (not tested).
 
-Leave `--paravirtprovider` at `minimal`: with another setting the system is much slower. In a test in November 2026 the clock of a machine with these settings jumped ahead by two minutes, and the cause was not found. If the date is wrong, restart.
+Leave `--paravirtprovider` at `minimal`: only then does the system use its faster clock. How much that matters has not been measured. In a test in November 2026 the clock of a machine with these settings jumped ahead by two minutes, and the cause was not found. If the date is wrong, restart.
 
 ### Things to type
 
-The Kai button, Ctrl+Esc or the Windows key (Command on a Mac) opens Start. Ctrl+Space opens Kai's pane. Ctrl+Alt+F12 switches to the full-screen console and back; a Mac laptop also needs fn. If your own desktop takes that key, open the monitor from QEMU's View menu and type `sendkey ctrl-alt-f12`. Some questions can only be answered on the console: a script Kai wrote that needs your yes, an undo that asks first and, on a small screen, a message Kai would send.
+The Kai button, Ctrl+Esc or the Windows key (Command on a Mac) opens Start. Ctrl+Space opens Kai's pane. Ctrl+Alt+F12 switches to the full-screen console and back; a Mac laptop also needs fn. If your own desktop takes that key, open the monitor from QEMU's View menu and type `sendkey ctrl-alt-f12`; in VirtualBox, try Soft Keyboard under Input, Keyboard. Some questions can only be answered on the console: a script Kai wrote that needs your yes, an undo that asks first and, on a small screen, a message Kai would send.
 
 - `show me the cpus please` becomes an action that only reads, and runs. `ask What does an operating system kernel do?` gets an answer in words.
 - `help` lists the shell's commands. `ps` shows services, `mem` memory, and `undo` takes back the last change. On the console only, `:c` opens a C prompt that runs each line as you press Enter (`:rhai` leaves it), and `:help` lists more.
@@ -103,13 +112,13 @@ VBoxManage storagectl kernel-ai-v0.2.0 --name NVMe --portcount 2
 VBoxManage storageattach kernel-ai-v0.2.0 --storagectl NVMe --port 1 --device 0 --type hdd --medium update.vdi
 ```
 
-Start, type `update` and answer Run on the card that names the release. The system copies it and restarts into it. That can take minutes, and the desktop shows nothing meanwhile (the console does), so do not turn it off. Then leave the computer on for 40 minutes once. Until then the new release is on trial: if it fails, or after three shorter starts, the old one comes back and the settings and apps you changed since are undone. Your files stay.
+Start, type `update` and answer Run on the card that names the release. Our tests type it on the full-screen console; if no card appears, do the same, as in [step 3](#3-give-it-the-model). The system copies it and restarts into it. That can take minutes, and the desktop shows nothing meanwhile (the console does), so do not turn it off. Then leave the computer on for 40 minutes once. Until then the new release is on trial: if it fails, or after three shorter starts, the old one comes back and the settings and apps you changed since are undone. Your files stay.
 
 ### What does not work, or was never tested
 
 - **Real PCs** do not work: there is no installer and no driver for a real network card. USB sticks do not work either. Also missing: web browser, mail, office apps, sound, clipboard, keyboard layouts other than US, a login, disk encryption, search by meaning.
 - **`install`** works only for an app Kai just wrote; there is no app store. Lasting goals for Kai do not work. Files shows a text file but cannot open it in the Editor.
-- **Tests** start this image in QEMU with KVM on Linux, import a smaller model (Qwen3-0.6B), ask it a question and restart. Once a week a second test downloads that model from Hugging Face instead. The default model is scored outside the virtual machine. Web pages come from a test server. Never tried: a Mac, the image or an update in VirtualBox, a real power cut during an update.
+- **Tests** start this image in QEMU with KVM on Linux, import a smaller model (Qwen3-0.6B), ask it a question and restart. Once a week a second test downloads that model from Hugging Face instead. An update from a disk is tested in QEMU on a small test disk, not on this image. The default model is scored outside the virtual machine. Web pages come from a test server. Never tried: a Mac, the image or an update in VirtualBox, a real power cut during an update.
 
 ### Build and test it from source
 

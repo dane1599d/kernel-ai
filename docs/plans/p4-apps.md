@@ -230,7 +230,7 @@ No ADR settles these. Each is small and can change in review.
 5. **Index text is data.** The catalogue draws a package's summary (at most 80 bytes) and its action names as text in the panel's data style; they never reach the model as instructions and never change a tier (ADR 0011 §10, ADR 0010 question 3).
 6. **`cc`'s compiler runs without wasmi's strict limits.** S12-1 found `cc.wasm` has 2,538 active data segments, over the strict limit of 1,000. Only the SHA-pinned `cc.wasm` runs that way; session code keeps strict limits.
 7. **Per-app cases use the mock model.** Keyed by request, like P2's and P3's, so they run on every PR. The real model is measured by task 15's fluency and actbench runs.
-8. **Tags.** `v0.1.0-rc.N` until section 3.5 holds, then `v0.1.0`. The workspace version is `0.1.0-dev` from task 16a (ADR 0009 D7); updates order by `release_seq`, never by SemVer.
+8. **Tags.** `v0.1.0-rc.N` until section 3.5 holds, then `v0.2.0` ([row](../decisions/rows/2026-12-30-one-release-from-main.md)). The workspace version is `0.1.0-dev` from task 16a (ADR 0009 D7); updates order by `release_seq`, never by SemVer.
 9. **The assistant is Kai** (founder, 2026-10-27). The project and the OS stay "Kernel AI", the way a company names its model apart from itself. The name shows where the assistant speaks or is spoken of: ask cards, the prompt, the docs, and the model's self-introduction. Giving the model the name in its system prompt is a model-input change, so it is its own small PR in the model lane and passes the fluency gate (fluency at least 90%, as for any change to model input); the docs and UI strings follow in the PRs that touch them. The pre-v0.1 trademark search covers "Kai" as well as "Kernel AI".
 
 ## 5. Spikes

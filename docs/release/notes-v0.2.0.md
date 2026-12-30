@@ -5,7 +5,7 @@ An x86_64 operating system written from scratch in Rust, with a language model t
 ## New since v0.1.0-rc.1
 
 - **The model can be brought in.** Attach its file as a disk and type `models import`, or type `models download qwen3-4b-2507` and the system fetches it from Hugging Face. Either way it is checked against the list signed with this release.
-- **Updates.** From this release on, attach a later release's update file as a disk and type `update`. If the new release fails to start, the old one comes back. Leave the computer on for 40 minutes once after an update, or the old release comes back after three short starts and the settings and apps changed since are undone.
+- **Updates.** If a later release comes with an update file, attach it as a disk and type `update`. None is published yet. If the new release fails to start, the old one comes back. Leave the computer on for 40 minutes once after an update, or the old release comes back after three short starts and the settings and apps changed since are undone.
 - **Desktop.** A Start menu and a taskbar. Most questions Kai asks can now be answered on the desktop, not only on the full-screen console. `restart` works from inside.
 - **Kai** remembers facts you ask it to, reads the text of a web page from a site you name, and searches your files by keyword. In this project's test of 50 requests that need a short script, the default model got 47 right.
 - **Apps Kai writes now open**, after you allow the install, with four installed at a time. `remove` takes one out and `undo` brings it back.
@@ -29,5 +29,5 @@ There is no update from v0.1.0-rc.1. Files saved in its image stay in that image
 - Nobody has started this image in VirtualBox, or tried it on a Mac, where Kai will probably be too slow to answer.
 - In a test in November 2026 the clock of a VirtualBox machine jumped ahead by two minutes, and the cause was not found. If the date is wrong, restart.
 - What you type in an app Kai wrote is gone after a restart.
-- No update file is published yet, and there is no online update.
+- There is no online update.
 - No web browser, mail, office apps, sound or clipboard. US keyboard layout only. No login and no disk encryption.
