@@ -37,7 +37,7 @@ const SECONDS: &[(&str, u32, u32)] = &[
     ("founder-walk", 43, 54),
     ("update-root-rotate", 17, 54),
     ("model-download", 12, 53),
-    ("app-build", 12, 51),
+    ("app-build", 25, 51),
     ("desk-nap-busy", 45, 51),
     ("founder-walk-1080", 43, 51),
     ("update-4k", 15, 51),
