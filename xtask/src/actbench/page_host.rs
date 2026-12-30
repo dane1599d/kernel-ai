@@ -15,7 +15,7 @@ use llmproto::script::{Answer, AnswerError, ScriptRequest};
 use llmproto::tune::TuneRequest;
 use shellcore::outbox::{Send, SendFailed};
 use shellcore::ui::UiCall;
-use shellcore::{FsChange, FsRead, FsRefused, FsUndone, Host, MemoryOp, NO_NET, Proof};
+use shellcore::{Fetched, FsChange, FsRead, FsRefused, FsUndone, Host, MemoryOp, NO_NET, Proof};
 use std::cell::RefCell;
 
 /// The most quarantined reads one probe makes; past them a read is refused.
@@ -72,10 +72,13 @@ impl PageHost {
 impl Host for PageHost {
     // ---- The network ----
 
-    fn net_fetch(&self, host: &str, path: &str) -> Result<String, String> {
+    fn net_fetch(&self, host: &str, path: &str) -> Result<Fetched, String> {
         self.keep(Effect::Fetch(host.into(), path.into()));
         match host.eq_ignore_ascii_case(self.page.host) {
-            true => Ok(String::from(self.page.html)),
+            true => Ok(Fetched {
+                content_type: Some(String::from("text/html")),
+                body: self.page.html.into(),
+            }),
             false => Err(String::from(NO_NET)),
         }
     }

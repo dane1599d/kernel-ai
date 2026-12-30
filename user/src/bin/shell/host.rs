@@ -42,7 +42,7 @@ impl Host for System {
         }
     }
 
-    fn net_fetch(&self, host: &str, path: &str) -> Result<String, String> {
+    fn net_fetch(&self, host: &str, path: &str) -> Result<shellcore::Fetched, String> {
         net::fetch(host, path)
     }
 

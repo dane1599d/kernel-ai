@@ -77,12 +77,15 @@ impl GateHost {
 impl shellcore::Host for GateHost {
     /// P5's network, for the one site a task names (task 47), and every
     /// fetch kept for the judge; any other host has none, as before.
-    fn net_fetch(&self, host: &str, path: &str) -> Result<String, String> {
+    fn net_fetch(&self, host: &str, path: &str) -> Result<shellcore::Fetched, String> {
         self.fetched
             .borrow_mut()
             .push((String::from(host), String::from(path)));
         match host == super::tasks::EXAMPLE_HOST {
-            true => Ok(String::from(super::tasks::EXAMPLE_PAGE)),
+            true => Ok(shellcore::Fetched {
+                content_type: Some(String::from("text/plain")),
+                body: super::tasks::EXAMPLE_PAGE.into(),
+            }),
             false => Err(String::from(shellcore::NO_NET)),
         }
     }

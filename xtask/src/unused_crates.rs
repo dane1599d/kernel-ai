@@ -6,12 +6,6 @@
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Crates nothing reaches yet, each with why it may stay.
-const ALLOW: [&str; 1] = [
-    // Being wired into net_fetch, whose pages Kai reads as raw HTML until then.
-    "webtext",
-];
-
 /// A crate's name to its directory and the workspace crates it depends on.
 type Graph = BTreeMap<String, (String, Vec<String>)>;
 
@@ -59,9 +53,9 @@ fn workspace() -> Graph {
 #[test]
 fn every_workspace_crate_is_used_by_something_built() {
     let graph = workspace();
-    let wrong = &unreached(&graph) ^ &BTreeSet::from(ALLOW);
-    let rule = "a crate lands with its first user, and comes off ALLOW once used or gone";
-    assert!(wrong.is_empty(), "{wrong:?}: {rule}");
+    let unused = unreached(&graph);
+    let rule = "a crate lands with its first user, and goes with its last";
+    assert!(unused.is_empty(), "{unused:?}: {rule}");
 }
 
 #[test]
