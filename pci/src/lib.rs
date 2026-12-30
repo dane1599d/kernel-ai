@@ -6,17 +6,12 @@
 //! [`msix`] reads capabilities and sets up MSI-X, and [`bar_range`] keeps an
 //! offset the device gives inside its BAR, and [`sizable_bar`] says which BARs
 //! may be sized. [`virtio`] checks a virtio function's structures.
-//! [`cfg::allow_write`] is the filter for a driver's writes to its own
-//! configuration space (DEV_CFG). [`pcie`] decodes the PCI Express
-//! capability: the port type, payload sizes, FLR, the link and the slot.
 
 #![no_std]
 
 extern crate alloc;
 
-pub mod cfg;
 pub mod msix;
-pub mod pcie;
 pub mod virtio;
 
 use alloc::vec::Vec;
