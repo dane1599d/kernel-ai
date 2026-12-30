@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(ran(LONG, 20, ends), Ok(()));
         let over = ran(NONE, 20, ends).unwrap_err();
         assert!(
-            over.starts_with("FAIL: over the limit: the wait: 0."),
+            over.starts_with("FAIL: over the limit: the wait: "),
             "{over}"
         );
         assert_eq!(

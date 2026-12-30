@@ -19,7 +19,7 @@ mod rebuild;
 pub mod slotfile;
 pub mod window;
 
-pub use rebuild::{install, rebuild};
+pub use rebuild::{install, rebuild, start_again};
 
 /// The record's magic and version.
 pub const MAGIC: &[u8; 4] = b"KAB1";
@@ -553,17 +553,21 @@ pub fn restart_into(nv: &mut Nv, slot: Slot) {
     arm(nv, slot);
 }
 
+/// The failures in a row end, both slots': were the other left with none to
+/// spare, this one's next three would end in R.
+fn forgive(record: &mut Record) {
+    for state in &mut record.slots {
+        state.failures = 0;
+    }
+    record.safe_once = false;
+}
+
 /// *up*: the booted `slot`'s required checks passed.
 pub fn up(nv: &mut Nv, slot: Slot) {
     if slot == Slot::R {
         return;
     }
-    // The failures in a row end here, the other slot's too: were it left with
-    // none to spare, this one's next three would end in R for good.
-    for state in &mut nv.record.slots {
-        state.failures = 0;
-    }
-    nv.record.safe_once = false;
+    forgive(&mut nv.record);
     let state = nv.record.slot_mut(slot);
     if state.successful {
         arm(nv, slot);
@@ -603,10 +607,10 @@ pub fn commit(nv: &mut Nv, slot: Slot, epoch: u32) {
         .other()
         .map_or(0, |other| nv.record.slot(other).priority)
         .saturating_add(1);
+    forgive(&mut nv.record);
     let state = nv.record.slot_mut(slot);
     state.successful = true;
     state.tries = 0;
-    state.failures = 0;
     state.priority = above;
     let release_seq = state.release_seq;
     nv.record.min_release_seq = nv.record.min_release_seq.max(release_seq);

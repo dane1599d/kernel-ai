@@ -5,7 +5,7 @@
 
 use bootslot::{
     InR, MAX_FAILURES, Nv, Reason, Slot, TRIES, boot, commit, commits_at_up, install, r_boots,
-    rebuild, restart_into, rollback, stage_begin, stage_end, up,
+    rebuild, restart_into, rollback, stage_begin, stage_end, start_again, up,
 };
 
 const RELEASE: u32 = 4;
@@ -156,4 +156,72 @@ fn a_rebuilt_record_that_is_no_first_install_still_needs_probation() {
         );
     }
     assert!(!commits_at_up(&fresh().record, Slot::R), "R never commits");
+}
+
+/// Both copies of a kept release spent their starts, so R gave up. It stays
+/// up however often it is reset, until the person restarts it there: then each
+/// copy has its three starts again, and one that comes up is kept as before.
+#[test]
+fn a_restart_asked_for_in_recovery_gives_both_kept_copies_their_starts_again() {
+    let mut nv = fresh();
+    short_sitting(&mut nv);
+    cut_before_up(&mut nv, MAX_FAILURES);
+    assert_eq!(short_sitting(&mut nv), Slot::B);
+    let gave_up = |nv: &mut Nv| {
+        cut_before_up(nv, MAX_FAILURES);
+        assert_eq!(cut_before_up(nv, MAX_FAILURES), InR::Stay);
+    };
+    gave_up(&mut nv);
+    for _ in 0..10 {
+        assert_eq!(boot(&mut nv), Slot::R, "a reset or a power cut in R");
+        assert_eq!(r_boots(&mut nv), InR::Stay);
+    }
+    assert_eq!(start_again(&mut nv), Some(Slot::A), "one release: kai-a");
+    gave_up(&mut nv);
+    assert_eq!(start_again(&mut nv), Some(Slot::A));
+    assert_eq!(short_sitting(&mut nv), Slot::A);
+    assert_eq!(nv.record.min_release_seq, RELEASE);
+}
+
+/// What a restart in R never starts: a trial out of tries, a slot half
+/// written, one below the floors. With nothing else, the record stays as it is.
+#[test]
+fn a_restart_in_recovery_starts_only_a_slot_that_may_boot() {
+    let kept = |nv: &mut Nv, slot, release| {
+        stage_end(nv, slot, release);
+        commit(nv, slot, EPOCH);
+        nv.record.armed = None;
+    };
+    // The newest of two kept ones, and a kept one before a newer trial.
+    let mut nv = Nv::default();
+    kept(&mut nv, Slot::A, RELEASE);
+    stage_end(&mut nv, Slot::B, RELEASE + 1);
+    assert_eq!(start_again(&mut nv.clone()), Some(Slot::A));
+    nv.record.slots[Slot::B as usize].successful = true;
+    assert_eq!(start_again(&mut nv.clone()), Some(Slot::B));
+    // With a slot still armed, R itself counts its start.
+    nv.record.armed = Some(Slot::A);
+    assert_eq!(start_again(&mut nv), None);
+
+    for refused in [Reason::Unbootable, Reason::Updating, Reason::None] {
+        let mut nv = Nv::default();
+        stage_end(&mut nv, Slot::A, RELEASE);
+        nv.record.slots[Slot::A as usize].reason = refused;
+        nv.record.min_release_seq = RELEASE + u32::from(refused == Reason::None);
+        let before = nv;
+        assert_eq!(start_again(&mut nv), None, "{refused:?}");
+        assert_eq!(nv, before);
+    }
+}
+
+/// kai-a, kept, was given up after three failed starts, and kai-b, its copy, is
+/// kept in its place: a commit clears both slots' failures, as an *up* does.
+#[test]
+fn a_commit_clears_both_slots_failures() {
+    let mut nv = fresh();
+    short_sitting(&mut nv);
+    assert_eq!(cut_before_up(&mut nv, MAX_FAILURES), InR::Arm(Slot::B));
+    assert_eq!(nv.record.slot(Slot::A).failures, MAX_FAILURES);
+    commit(&mut nv, Slot::B, EPOCH);
+    assert_eq!(nv.record.slot(Slot::A).failures, 0);
 }

@@ -1,5 +1,4 @@
-//! What the shell asks `updated` when a person types `update`, and the answers.
-//!
+//! What the shell asks `updated` when a person types `update`, and the answers:
 //! - `update`: `ok ready <release> <version>`, `ok none <words>` or `err <words>`;
 //! - `update install <release> once=<badge> id=<entry>`: `ok staged <release>`
 //!   or `err <words>`. The badge is the person's Allow, for the kernel to check.
@@ -9,16 +8,14 @@ use alloc::{format, string::String};
 pub const CHECK: &str = "update";
 pub const NO_SLOTS: &str = "This computer cannot update itself from here.";
 const UNSETTLED: &str = "This release is still being checked. Use the computer for about 10 minutes, or leave it on for 40, then type update again.";
-const NO_FILES: &str =
-    "Your files' disk is missing, so an update could not be undone. Nothing was changed.";
+const NO_FILES: &str = "Your files' disk is missing. An update could not be undone without it.";
 const UNCLEAN: &str = "The last update is not cleaned up yet. Restart, then type update again.";
 const MODELS_BUSY: &str = "A model is being copied or tried. Type update when it is done.";
 const NO_DISK: &str = "No update disk found. Attach it, restart, and type update.";
 const NOT_OURS: &str = "This disk is not a Kernel AI update.";
 const OLD: &str = "This update file is too old, or the clock is wrong. Download it again.";
 const UNSIGNED: &str = "This update is not signed by Kernel AI. Nothing was changed.";
-const DAMAGED: &str =
-    "The update file is damaged. Nothing was changed; the computer still starts as before.";
+const DAMAGED: &str = "The update file is damaged. Download it again. Your files are unchanged.";
 
 /// How a refusal's log line starts (`updated`'s and `kaituf`'s), and the
 /// person's words for it. Metadata older than the kept one makes an old file.
@@ -80,7 +77,6 @@ pub fn install(release: u32, badge: u64, id: u64) -> String {
     format!("{CHECK} install {release} once={badge} id={id}")
 }
 
-/// [`install`]'s release, badge and entry.
 pub fn parse(request: &str) -> Option<(u32, u64, u64)> {
     let words = request.strip_prefix("update install ")?;
     let (release, rest) = words.split_once(" once=")?;
@@ -88,7 +84,6 @@ pub fn parse(request: &str) -> Option<(u32, u64, u64)> {
     Some((release.parse().ok()?, badge.parse().ok()?, id.parse().ok()?))
 }
 
-/// An `ok ready` answer's release and version.
 pub fn ready(answer: &str) -> Option<(u32, &str)> {
     let (release, version) = answer.strip_prefix("ok ready ")?.split_once(' ')?;
     Some((release.parse().ok()?, version))

@@ -16,9 +16,8 @@ pub const IMPORT: u64 = 4;
 /// The serials those two disks are found by.
 pub const DISK_SERIAL: &str = "kai-update";
 pub const IMPORT_SERIAL: &str = "kai-import";
-/// Whether the disk with `serial`, whose first sector is `first`, may be the
-/// update disk when none has [`DISK_SERIAL`]: it starts as `kai-bundle 1` does
-/// and has no other role, as [`crate::model::may_be_model`].
+/// Whether a disk may be the update disk when none has [`DISK_SERIAL`]: it starts as
+/// `kai-bundle 1` does and has no other role, as [`crate::model::may_be_model`].
 pub fn may_be_update(serial: &str, first: &[u8]) -> bool {
     use crate::model::{ROLE_SERIALS, SERIAL};
     first.starts_with(b"KAIBNDL1") && serial != SERIAL && !ROLE_SERIALS.contains(&serial)

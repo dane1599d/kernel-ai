@@ -157,6 +157,9 @@ pub fn plan(test: SelfTest) -> Option<String> {
         if matches!(test, SelfTest::FounderWalk | SelfTest::PaneStates) {
             plan = crate::founder_walk_tests::plan(&plan);
         }
+        if let Some(words) = crate::slots::recovery::words() {
+            plan = plan.replace("\ndesktop ", &format!("\ndesktop recovery={words} "));
+        }
         if let Some(edit) = crate::build_service::plan_line() {
             plan.push('\n');
             plan.push_str(&crate::boot_manifest::plan_line());

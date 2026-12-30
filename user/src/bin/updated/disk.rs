@@ -279,16 +279,17 @@ pub fn update(
     bootslot::stage_begin(&mut nv, other);
     set(handle, &nv, false)?;
     let started = sys::time_ns();
-    let got = stream(handle, offset, length, other as u64)?;
+    let first = read(handle, offset, length.min(MAX_IO))?;
+    // On an error the slot stays Updating: it never boots, and the next update rewrites it.
+    let start = |piece: &[u8]| write_start(handle, other as u64, piece);
+    blocks::start_last(&first, start, || {
+        let got = stream(handle, offset, length, other as u64, &first)?;
+        let same = (got[..] == want[..]).then_some(());
+        let why = "does not match its signed sha256";
+        same.ok_or_else(|| format!("refused: {TARGET} {why}; {other:?} stays unbootable"))
+    })?;
     let ms = (sys::time_ns() - started) / 1_000_000;
-    println!("updated: copied {length} bytes and read them back in {ms} ms");
-    if got[..] != want[..] {
-        // The slot stays Updating: it never boots, and the next update rewrites it.
-        return Err(format!(
-            "refused: {TARGET} does not match its signed sha256; {other:?} stays unbootable"
-        ));
-    }
-    println!("updated: wrote release {release_seq} into {other:?} and checked its sha256");
+    println!("updated: wrote release {release_seq} into {other:?} and checked its sha256, {ms} ms");
     if dirs.trust.is_some() {
         println!("updated: the verified metadata is in /system/trust");
     }
@@ -337,16 +338,27 @@ pub fn update(
     })
 }
 
-/// Copies `length` bytes from `offset` of the update disk into slot `to` and
-/// flushes it, then reads the slot back and returns the SHA-256 of what it
-/// holds: the read-back hash ADR 0008's *stage* asks for.
-fn stream(handle: Handle, offset: u64, length: u64, to: u64) -> Result<Vec<u8>, String> {
+/// Writes slot `to`'s first piece, zero past `start`, flushes it and reads it back.
+fn write_start(handle: Handle, to: u64, start: &[u8]) -> Result<(), String> {
+    let (mut piece, mut back) = (vec![0u8; MAX_IO as usize], vec![0u8; MAX_IO as usize]);
+    piece[..start.len()].copy_from_slice(start);
+    sys::slot_write(handle, to, 0, &piece).map_err(|e| format!("SLOT_WRITE: {e:?}"))?;
+    sys::slot_flush(handle, to).map_err(|e| format!("SLOT_FLUSH: {e:?}"))?;
+    sys::slot_read(handle, to, 0, &mut back).map_err(|e| format!("SLOT_READ: {e:?}"))?;
+    let same = (back == piece).then_some(());
+    same.ok_or("the slot's start does not read back as written".into())
+}
+
+/// Copies `length` bytes from `at` of the update disk, all but their `first`
+/// piece, into slot `to` and flushes it, then reads the slot back and returns the
+/// SHA-256 of `first` and the rest: the read-back hash ADR 0008's *stage* asks for.
+fn stream(handle: Handle, at: u64, length: u64, to: u64, first: &[u8]) -> Result<Vec<u8>, String> {
     let (mut from, mut buf) = (vec![0u8; MAX_IO as usize], vec![0u8; MAX_IO as usize]);
-    let mut done = 0;
+    let mut done = first.len() as u64;
     while done < length {
         let want = (length - done).min(MAX_IO);
         let read = &mut from[..want.next_multiple_of(SECTOR) as usize];
-        sys::slot_read(handle, DISK, (offset + done) / SECTOR, read)
+        sys::slot_read(handle, DISK, (at + done) / SECTOR, read)
             .map_err(|e| format!("reading the update disk: {e:?}"))?;
         // A last partial block is written whole, zero past the image's end.
         let image = &from[..want as usize];
@@ -358,8 +370,8 @@ fn stream(handle: Handle, offset: u64, length: u64, to: u64) -> Result<Vec<u8>, 
         pause(done / SECTOR);
     }
     sys::slot_flush(handle, to).map_err(|e| format!("SLOT_FLUSH: {e:?}"))?;
-    let mut hash = Sha256::new();
-    let mut done = 0;
+    let mut hash = Sha256::new_with_prefix(first);
+    let mut done = first.len() as u64;
     while done < length {
         let want = (length - done).min(MAX_IO);
         let chunk = &mut buf[..want.next_multiple_of(SECTOR) as usize];

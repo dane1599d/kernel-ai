@@ -109,9 +109,8 @@ fn kernel_side(shell: usize, ids: &mut impl Iterator<Item = u64>) -> Result<(), 
         handle::create(spare, caps, 99, &[]).map_err(|_| "proc-stop: no spare table")?;
         let allowed = handle::need_once_checker(spare).is_ok();
         handle::destroy(spare);
-        if allowed != may {
-            return Err("proc-stop: ONCE_CHECK_FOR went by the wrong right");
-        }
+        let right = (allowed == may).then_some(());
+        right.ok_or("proc-stop: ONCE_CHECK_FOR went by the wrong right")?;
     }
     end(request);
     // A request that ended takes its ONCE with it.

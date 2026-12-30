@@ -5,7 +5,7 @@
 //! was once rebuilt as both slots at R's own release, A armed, so a retired
 //! older slot booted and committed, and a newer committed one was never armed.
 
-use crate::{Nv, Reason, Record, Slot, SlotState, arm, may_boot, stage_end};
+use crate::{Nv, Reason, Record, Slot, SlotState, arm, forgive, may_boot, stage_end};
 
 /// The rebuilt record: `a` and `b` the `release_seq` each slot's `boot/slot`
 /// names, `None` for one R could not read. `floor` is R's own release: R is
@@ -66,4 +66,21 @@ pub(crate) fn fallback(record: &Record, slot: Slot) -> Option<Slot> {
             .any(|&s| record.slot(s).successful);
         ((!committed || record.same_release(slot)) && may_boot(record, other)).then_some(other)
     })
+}
+
+/// *start again*: the person typed a restart in R after R gave up (nothing is
+/// armed), and never R by itself, so no loop runs without them. Arms the best
+/// slot that may boot, a kept one first and the newest among equals, with both
+/// slots' failures cleared: the other kept copy gets its turn too if this one
+/// still never comes up. A trial out of tries stays retired (ADR 0008 §4). With
+/// a slot armed it changes nothing: R's next boot counts that one.
+pub fn start_again(nv: &mut Nv) -> Option<Slot> {
+    let record = &nv.record;
+    let best = [Slot::B, Slot::A]
+        .into_iter()
+        .filter(|&slot| record.armed.is_none() && may_boot(record, slot))
+        .max_by_key(|&slot| (record.slot(slot).successful, record.slot(slot).release_seq))?;
+    forgive(&mut nv.record);
+    arm(nv, best);
+    Some(best)
 }

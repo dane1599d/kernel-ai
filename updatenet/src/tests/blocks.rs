@@ -2,7 +2,7 @@
 //! slot that, as the kernel does on a 4Kn disk, refuses a write of part of a
 //! block, one off a block, or one past `MAX_IO`.
 
-use crate::blocks::{BLOCK, SECTOR, copy_sectors, fits, padded, shown, write_blocks};
+use crate::blocks::*;
 use crate::plan::Release;
 use crate::slot::{Checkpoint, Mark, READ_BACK, SlotIo, SlotPartial};
 use alloc::format;
@@ -205,4 +205,21 @@ fn a_copy_of_the_running_slot_is_checked_whole_blocks() {
             .unwrap_err()
             .contains("more than whole 4 KiB blocks")
     );
+}
+
+/// Step `bad` of the three fails, though it has landed; none does when it is 4.
+#[test]
+fn a_slot_has_a_start_only_once_its_image_checked_out() {
+    let ends = "blank, blank rest, blank rest start blank, blank rest start";
+    for (bad, steps) in (1..).zip(ends.split(", ")) {
+        let done = core::cell::RefCell::new(Vec::new());
+        let step = |name| {
+            done.borrow_mut().push(name);
+            (done.borrow().len() != bad).then_some(()).ok_or(bad)
+        };
+        let start = |piece: &[u8]| step(if piece.is_empty() { "blank" } else { "start" });
+        let put = start_last(&[7], start, || step("rest"));
+        assert_eq!(done.borrow().join(" "), steps);
+        assert_eq!(put, if bad == 4 { Ok(()) } else { Err(bad) });
+    }
 }
