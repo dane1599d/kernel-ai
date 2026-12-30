@@ -457,9 +457,7 @@ impl FakeHost {
         book.push((badge, termcore::once::digest_call(id, call), false));
         badge
     }
-}
 
-impl FakeHost {
     fn new() -> Rc<Self> {
         Rc::new(Self {
             clock: Cell::new(0),
