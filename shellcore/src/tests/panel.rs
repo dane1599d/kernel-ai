@@ -137,6 +137,33 @@ fn at_most_four_questions_wait_for_the_card() {
     );
 }
 
+/// A request no model answered shows code's own reason in the bar, not a hint at
+/// `show`, which holds nothing of it: how far a cold model is, or that there is
+/// no model and what to type. `:setup` is a page, so it goes to the Terminal.
+#[test]
+fn a_model_that_is_loading_or_missing_is_said_in_the_bar() {
+    let loading = "it is still loading: 120 of 5000 prompt tokens, about 90 s to go";
+    let (_host, mut shell) = with_calls(vec![Err(ActError::Local(loading.into()))]);
+    let shown = shell.eval_panel("how many cpus are there");
+    assert!(
+        matches!(&shown, PanelResult::Refused(why) if why.contains(loading)),
+        "{shown:?}"
+    );
+    assert_eq!(shell.take_panel_said(), None, "none of it is Kai's words");
+
+    let none = llmproto::chat::NO_MODEL;
+    let (host, mut shell) = with_calls(vec![Err(ActError::Unavailable(none.into()))]);
+    host.answers
+        .borrow_mut()
+        .push_back(Err(AnswerError::Unavailable(none.into())));
+    assert_eq!(shell.eval_panel("hi"), PanelResult::Refused(none.into()));
+    let setup = shell.eval_panel(":setup");
+    assert!(
+        matches!(&setup, PanelResult::Refused(why) if why.contains("Terminal window")),
+        "{setup:?}"
+    );
+}
+
 #[test]
 fn a_panel_line_neither_joins_nor_leaves_an_open_terminal_entry() {
     let host = FakeHost::new();

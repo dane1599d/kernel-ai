@@ -372,11 +372,13 @@ fn a_window_that_reads_only_binds_no_row_and_says_what_to_ask_kai() {
         "{shown:?}"
     );
     assert!(has(&build(&m, &view), NOTE));
-    // The disks section says how to import, and lists no disk.
+    // The disks section says how to import with no Kai to ask, and lists no
+    // disk.
+    let import = shown
+        .iter()
+        .find(|n| n.starts_with("To import a model, attach the disk"));
     assert!(
-        shown
-            .iter()
-            .any(|n| n.starts_with("To import a model, attach the disk")),
+        import.is_some_and(|n| n.contains("models import") && !n.contains("Kai")),
         "{shown:?}"
     );
     assert!(!build(&m, &view).iter().any(|e| e.id >= IMPORT));

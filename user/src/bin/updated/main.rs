@@ -382,8 +382,7 @@ fn serve(mut channel: Option<models::Channel>) -> ! {
     // the buffer, so a full buffer means too long.
     let mut request = [0u8; REQUEST + 1];
     loop {
-        let busy = channel.as_ref().is_some_and(models::Channel::busy);
-        let wait = if busy { 10 } else { 60_000 };
+        let wait = channel.as_ref().map_or(IDLE_MS, wait_ms);
         let mut info = RecvInfo::default();
         match sys::recv_h(&mut request, wait, &mut info) {
             Ok(len) => {
@@ -408,32 +407,52 @@ fn serve(mut channel: Option<models::Channel>) -> ! {
                 reply.truncate(end);
                 let _ = sys::svc_reply(reply.as_bytes());
             }
-            Err(Error::TimedOut) => tick(&mut channel),
+            Err(Error::TimedOut) => channel.iter_mut().for_each(tick),
             // No `serve` in the plan line (Permission): work without serving.
             Err(Error::NotFound | Error::Permission) => {
                 let Some(channel) = channel.as_mut() else {
                     idle()
                 };
                 loop {
-                    channel.tick();
-                    sys::sleep_ms(if channel.busy() { 10 } else { 60_000 });
+                    tick(channel);
+                    sys::sleep_ms(wait_ms(channel));
                 }
             }
             // Anything else is one receive gone wrong, not the end of serving
             // (K's review of #447).
             Err(why) => {
                 println!("updated: a receive failed: {why:?}");
-                tick(&mut channel);
+                channel.iter_mut().for_each(tick);
                 sys::sleep_ms(1_000);
             }
         }
     }
 }
 
-fn tick(channel: &mut Option<models::Channel>) {
-    if let Some(channel) = channel.as_mut() {
-        channel.tick();
+/// The wait for a request with nothing else to do.
+const IDLE_MS: u64 = 60_000;
+
+/// Whether an import is reading: its next step is ready at once. A download
+/// may be waiting out a failed chunk, and a trial waits on `llm`.
+fn importing(channel: &models::Channel) -> bool {
+    channel.busy() && !channel.downloading() && !channel.on_trial()
+}
+
+/// The wait for a request between two passes of work.
+fn wait_ms(channel: &models::Channel) -> u64 {
+    match channel.busy() {
+        // Not 0, which is the longest wait there is.
+        true if importing(channel) => 1,
+        true => 10,
+        false => IDLE_MS,
     }
+}
+
+fn tick(channel: &mut models::Channel) {
+    modelchan::import::pass(sys::time_ns, || {
+        channel.tick();
+        importing(channel)
+    });
 }
 
 /// Restarts into the slot this boot runs in, with the record as it stands.

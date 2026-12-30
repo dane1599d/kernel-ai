@@ -12,7 +12,22 @@
 
 use crate::chat::Chat;
 use crate::panel::Panel;
-use crate::{effects, files, net_wire, running, settings_wire};
+use crate::{effects, files, net_wire, running, sendview, settings_wire};
+
+/// What `desktop` answers a request it cannot serve while the console has the
+/// screen: the agent's window rows, a send's text beside its card and the
+/// timed scenes all need what a person sees. `None` for every other request,
+/// served as ever, so the shell never waits out a call to take its work.
+pub fn refused_away(request: &str) -> Option<&'static str> {
+    let needs_screen = ["ui ", sendview::PREVIEW, "perf "];
+    match request {
+        sendview::FITS => Some("no"),
+        _ if needs_screen.iter().any(|word| request.starts_with(word)) => {
+            Some("err the console has the screen")
+        }
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 pub struct Kept {
@@ -48,6 +63,33 @@ mod tests {
     use super::*;
     use crate::chat::Who;
     use crate::running::Line;
+
+    /// On the console every take and report of the shell's is still served; a
+    /// window is not acted in, and a send asks on the console.
+    #[test]
+    fn the_shells_calls_are_served_while_the_console_has_the_screen() {
+        for served in [
+            crate::panel_wire::TAKE,
+            effects::TAKE,
+            net_wire::TAKE,
+            settings_wire::SETTINGS.take,
+            crate::models_wire::MODELS.take,
+            "files take",
+            "panel ready yes",
+            "",
+        ] {
+            assert_eq!(refused_away(served), None, "{served}");
+        }
+        assert_eq!(refused_away(sendview::FITS), Some("no"));
+        for refused in [
+            crate::agent::Request::Windows.encode(),
+            crate::agent::Request::Agent(None).encode(),
+            sendview::encode_preview(7, "hello"),
+        ] {
+            let answer = refused_away(&refused).unwrap_or_default();
+            assert!(answer.starts_with("err "), "{refused}: {answer}");
+        }
+    }
 
     /// The pane and the queues come back with the screen as they were; the
     /// focus and Caps Lock do not, as the new desk has neither, and the held

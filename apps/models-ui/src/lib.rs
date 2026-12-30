@@ -318,7 +318,7 @@ fn ask_for_disks(tree: &mut Vec<Entry>) {
         COLUMN,
         wide(),
         label(
-            "To import a model, attach the disk that holds it and ask Kai: \"fetch the model from the attached disk\".",
+            "To import a model, attach the disk that holds it and type models import in the Terminal.\nIf the release signs no models, type :setup there for the other way.",
             TypeStyle::Body,
             Tone::Muted,
         ),

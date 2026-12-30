@@ -98,16 +98,24 @@ pub(super) fn theme(state: &mut State, screen: &Screen) {
     state.painted_in = state.appearance.clone();
 }
 
-/// Waits for the screen to come back: `false` on an error.
-pub(super) fn wait_for_screen() -> bool {
+/// Waits for the screen to come back: `false` on an error. `held`, the desk as
+/// the console found it, goes on serving its clients meanwhile, drawing
+/// nothing: the shell asks it for work before each line it takes, so a desktop
+/// that answered nobody held every line typed at the console for 30 s.
+pub(super) fn wait_for_screen(mut held: Option<&mut State>) -> bool {
     let mut events = [InputEvent {
         time_ns: 0,
         kind: Kind::Screen,
         code: 0,
         value: 0,
     }; 8];
+    let wait_ms = match held {
+        Some(_) => INPUT_WAIT_MS,
+        None => 1000,
+    };
+    let mut request = vec![0u8; kabi::MAX_MESSAGE];
     loop {
-        let Ok(n) = sys::input_read(&mut events, 1000) else {
+        let Ok(n) = sys::input_read(&mut events, wait_ms) else {
             return false;
         };
         if events[..n]
@@ -115,6 +123,14 @@ pub(super) fn wait_for_screen() -> bool {
             .any(|e| e.kind == Kind::Screen && e.value == 1)
         {
             return true;
+        }
+        if let Some(state) = held.as_deref_mut() {
+            receive(state, None, &mut request);
+            // Once a second: a client that ended leaves its windows and pools.
+            refresh_bar(state);
+            // Never drawn: the screen comes back to a desk made anew.
+            state.extra.clear();
+            state.desk.take_damage();
         }
     }
 }

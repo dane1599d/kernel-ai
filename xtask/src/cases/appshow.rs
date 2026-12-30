@@ -58,6 +58,7 @@ pub(super) const CASES: &[TestCase] = &[
             "desktop: focus Panel",
             "desktop: the Apps sheet lists ",
             "desktop: the Apps sheet sent \"open notes\"",
+            SOON,
             "desk-start: \"not\" and Enter opened Notes from Start",
         ],
         forbid: START_FORBID,
@@ -69,6 +70,7 @@ pub(super) const CASES: &[TestCase] = &[
             "desk-start-esc: the terminal holds the keys",
             "desk-start-esc: Ctrl+Esc reached desktop through the lease",
             "desktop: the Apps sheet sent \"open notes\"",
+            SOON,
             "desk-start-esc: \"not\" and Enter opened Notes from Start",
         ],
         forbid: START_FORBID,
@@ -85,6 +87,7 @@ pub(super) const CASES: &[TestCase] = &[
         expect: &[
             "desk-taskbar: clicked the Notes pin",
             "desktop: the taskbar sent \"open notes\"",
+            SOON,
             "desktop: window 2 \"Notes\" opened at ",
             "desktop: window 2 minimized",
             "desktop: window 2 restored",
@@ -98,6 +101,9 @@ pub(super) const CASES: &[TestCase] = &[
         ..case("desk-taskbar", "test=desk-taskbar")
     },
 ];
+
+/// The shell took the line at once: nothing it does at boot holds its loop.
+const SOON: &str = "ms after Enter (within 100 ms)";
 
 /// Notes' frame once its maximize control is clicked with the pane open: the
 /// layout's maximized rectangle at 1280x800, beside the pane (comphost

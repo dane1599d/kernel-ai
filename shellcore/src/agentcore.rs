@@ -110,6 +110,9 @@ impl Shell {
             // gets no second, slower try as a script request (S02-2): that
             // request pays its own prompt and the same time limit again.
             Err(error @ (ActError::Local(_) | ActError::CutOff)) => {
+                // Why is code's own line, such as how far a cold model is: the
+                // panel shows it, since `show` holds nothing of this request.
+                self.asked_model = false;
                 self.host
                     .audit(&format!("request {id}: no call ({})", error.describe()));
                 self.record(

@@ -62,6 +62,11 @@ impl Shell {
         if input.is_empty() {
             return Reply::ok("");
         }
+        // The console's kernel answers this itself; a line of the desktop's,
+        // where a downloaded image starts, comes here.
+        if input == ":setup" {
+            return Reply::ok(llmproto::chat::SETUP.join("\n"));
+        }
         // The answer to a clarifying question joins the request it clarifies; a typed
         // command, a Rhai line or a request of its own instead leaves it.
         if let Some((asked, request)) = self.clarifying.take()

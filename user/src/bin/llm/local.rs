@@ -15,6 +15,8 @@ use crate::speed::Speed;
 
 #[path = "forget.rs"]
 mod forget;
+#[path = "loading.rs"]
+mod loading;
 #[path = "pool.rs"]
 pub mod pool;
 use agentsched::jobs::Gate;

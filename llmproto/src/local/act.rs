@@ -22,7 +22,7 @@ use infer::tagged::{Action, Arg, Kind, Tagged};
 use infer::{Next, Sampler};
 
 mod routed;
-pub use routed::{routed, script_stage};
+pub use routed::{loading, routed, script_stage};
 
 const fn text(chars: u16, lines: u8, line_chars: u16, empty: bool) -> Kind<'static> {
     Kind::Text {

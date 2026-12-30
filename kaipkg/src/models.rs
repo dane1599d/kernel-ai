@@ -29,7 +29,12 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use kaituf::meta::TargetFile;
+use kaituf::updater::ROOT_MAX;
 use serde_json::Value;
+
+/// Why an image whose release signed no repository offers no model. `:setup`
+/// quotes its first half (`llmproto::chat::SETUP`).
+pub const UNSIGNED: &str = "this release signs no models; type :setup for the other way";
 
 /// The role every model sits under, delegated by `targets` for `*.gguf`.
 pub const ROLE: &str = "models";
@@ -93,9 +98,13 @@ pub struct Checked {
     pub chunks: Vec<(Sha, TargetFile)>,
 }
 
-/// The `models` role in the image's repository `files`. An error means the
-/// metadata did not verify, and no model is kept.
+/// The `models` role in the image's repository `files`. An error means there is
+/// no repository ([`UNSIGNED`]) or its metadata did not verify, and no model is
+/// kept.
 pub fn check(files: &mut dyn Files) -> Result<Checked, String> {
+    if files.file(image::ROOT, ROOT_MAX)?.is_none() {
+        return Err(UNSIGNED.into());
+    }
     let image::Listed { targets, refused } = image::listed(files, ROLE)?;
     Ok(sort(targets, refused))
 }
@@ -231,6 +240,28 @@ mod tests {
             "licence": "Apache-2.0",
             "source": "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946/m.gguf",
         })
+    }
+
+    /// An image's repository: its root, if it has one, and nothing else.
+    struct Rooted(Option<&'static [u8]>);
+
+    impl Files for Rooted {
+        fn file(&mut self, path: &str, _max: u64) -> Result<Option<Vec<u8>>, String> {
+            let root = self.0.filter(|_| path == image::ROOT);
+            Ok(root.map(Vec::from))
+        }
+    }
+
+    /// A person who typed `models import` on a release that signs none is told
+    /// so in the words `:setup` quotes; a root that does not verify is not that.
+    #[test]
+    fn an_image_that_signs_no_models_says_so_as_setup_quotes_it() {
+        let why = check(&mut Rooted(None)).unwrap_err();
+        let (said, next) = why.split_once("; ").unwrap();
+        assert!(llmproto::chat::SETUP.iter().any(|line| line.contains(said)));
+        assert!(next.contains(":setup"));
+        let bad = check(&mut Rooted(Some(b"{}"))).unwrap_err();
+        assert!(!bad.contains(said), "{bad}");
     }
 
     /// A chunk list's target at `path`.
