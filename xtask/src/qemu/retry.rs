@@ -9,9 +9,14 @@
 //! qemu-system-x86_64: -qmp tcp:127.0.0.1:39381,server=on,wait=off: Failed to find an available port: Address already in use
 //! ```
 //!
+//! The taker can also be QEMU itself: the monitor's port and QMP's are picked
+//! one after the other with neither held, so both can be one number, and `-qmp`
+//! then finds it bound by `-monitor`.
+//!
 //! Only that line is retried, at most [`TRIES`] times in all, each time with a
-//! fresh port for the option that named the taken one. Any other early exit
-//! fails as it always did.
+//! fresh port for the option that named the taken one and no other, or two equal
+//! ports would move together and clash on every try. Any other early exit fails
+//! as it always did.
 
 /// How many times a case is started in all.
 pub(super) const TRIES: usize = 3;
@@ -54,13 +59,19 @@ pub(super) fn clash(line: &str) -> Option<Clash> {
     })
 }
 
-/// `args` with the local TCP option on `old` moved to `new`.
-fn moved(args: &[String], old: u16, new: u16) -> Vec<String> {
+/// `args` with the option that named the taken port moved to `new`.
+fn moved(args: &[String], taken: Clash, new: u16) -> Vec<String> {
     let (from, to) = (
-        format!("tcp:127.0.0.1:{old},"),
+        format!("tcp:127.0.0.1:{},", taken.port),
         format!("tcp:127.0.0.1:{new},"),
     );
-    args.iter().map(|arg| arg.replace(&from, &to)).collect()
+    let mut args = args.to_vec();
+    for at in 1..args.len() {
+        if args[at - 1] == taken.option {
+            args[at] = args[at].replace(&from, &to);
+        }
+    }
+    args
 }
 
 /// One start of the case: the arguments, the monitor and QMP ports they hold,
@@ -92,7 +103,7 @@ pub(super) fn retrying(
             taken.port,
             attempt + 1
         );
-        args = moved(&args, taken.port, new);
+        args = moved(&args, taken, new);
         if taken.option == "-qmp" {
             qmp = Some(new);
         } else {
@@ -149,7 +160,11 @@ mod tests {
         ]
         .map(String::from)
         .into();
-        let after = moved(&args, 2222, 3333);
+        let taken = Clash {
+            option: "-qmp",
+            port: 2222,
+        };
+        let after = moved(&args, taken, 3333);
         assert_eq!(after[1], args[1]);
         assert_eq!(after[3], "tcp:127.0.0.1:3333,server=on,wait=off");
         assert_eq!(after[5], args[5], "another use of the number is left");
@@ -158,17 +173,24 @@ mod tests {
     /// What each start was given: its arguments, monitor port and QMP port.
     type Starts = Vec<(Vec<String>, u16, Option<u16>)>;
 
-    /// A starter that clashes on its first `clashes` starts, on `-qmp`, then runs.
-    fn run(clashes: usize) -> (Result<(), String>, Starts) {
-        let args = vec![
-            "-qmp".to_string(),
-            "tcp:127.0.0.1:2222,server=on,wait=off".to_string(),
+    fn local(port: u16) -> String {
+        format!("tcp:127.0.0.1:{port},server=on,wait=off")
+    }
+
+    /// A starter with its monitor on `monitor` and QMP on 2222 that clashes on
+    /// its first `clashes` starts, on `-qmp`, then runs.
+    fn run(monitor: u16, clashes: usize) -> (Result<(), String>, Starts) {
+        let args = [
+            "-monitor".into(),
+            local(monitor),
+            "-qmp".into(),
+            local(2222),
         ];
         let mut seen = Vec::new();
         let mut next = 5000;
         let result = retrying(
             &args,
-            1111,
+            monitor,
             Some(2222),
             &mut |args, monitor, qmp, taken| {
                 seen.push((args.to_vec(), monitor, qmp));
@@ -191,18 +213,22 @@ mod tests {
 
     #[test]
     fn a_clash_starts_the_case_again_on_a_fresh_port() {
-        let (result, seen) = run(1);
-        assert_eq!(result, Ok(()));
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen[0].2, Some(2222));
-        assert_eq!(seen[1].2, Some(5001));
-        assert_eq!(seen[1].1, 1111, "the monitor port is not touched");
-        assert_eq!(seen[1].0[1], "tcp:127.0.0.1:5001,server=on,wait=off");
+        // 2222 is QMP's own number: the two must come apart on the second start.
+        for monitor in [1111, 2222] {
+            let (result, seen) = run(monitor, 1);
+            assert_eq!(result, Ok(()));
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].2, Some(2222));
+            assert_eq!(seen[1].2, Some(5001));
+            assert_eq!(seen[1].1, monitor, "the monitor port is not touched");
+            assert_eq!(seen[1].0[1], local(monitor), "nor its argument");
+            assert_eq!(seen[1].0[3], local(5001));
+        }
     }
 
     #[test]
     fn three_clashes_are_the_error_and_a_failure_that_is_not_one_is_not_retried() {
-        let (result, seen) = run(3);
+        let (result, seen) = run(1111, 3);
         assert_eq!(result, Err("QEMU exited with exit status: 1".into()));
         assert_eq!(seen.len(), TRIES);
         assert_eq!(

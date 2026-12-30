@@ -400,15 +400,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kai-qmp-retry-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("fake-qemu");
-        // $1 is the -qmp option's value. The first start leaves a marker and
+        // $2 is the -qmp option's value. The first start leaves a marker and
         // fails as QEMU does; the second says what the case expects.
         std::fs::write(
             &script,
             format!(
                 "#!/bin/sh\n\
                  if [ ! -e '{m}' ]; then : > '{m}'; \
-                 echo \"qemu-system-x86_64: -qmp $1: Failed to find an available port: Address already in use\" >&2; exit 1; fi\n\
-                 case \"$1\" in *:2222,*) echo 'taken again' >&2; exit 1;; esac\n\
+                 echo \"qemu-system-x86_64: -qmp $2: Failed to find an available port: Address already in use\" >&2; exit 1; fi\n\
+                 case \"$2\" in *:2222,*) echo 'taken again' >&2; exit 1;; esac\n\
                  echo 'hello from the guest'; exec sleep 30\n",
                 m = dir.join("first").display()
             ),
@@ -431,7 +431,7 @@ mod tests {
             cut: None,
             capture: None,
         };
-        let args = vec!["tcp:127.0.0.1:2222,server=on,wait=off".to_string()];
+        let args = ["-qmp", "tcp:127.0.0.1:2222,server=on,wait=off"].map(String::from);
         // The first start clashes on 2222; the script has no way to know the
         // fresh port, so the second start passes on it not being 2222.
         let result = run_test(&script, &args, &dir, &run);
