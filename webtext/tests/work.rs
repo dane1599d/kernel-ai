@@ -121,3 +121,43 @@ fn hostile_pages_cost_in_proportion_to_their_size() {
         assert!(peak < 2 << 20, "{shape}");
     }
 }
+
+/// The largest body `fetch` hands the shell, 64 KiB, in the shapes that hold
+/// the most: the shell has 16 MiB for its image, its 2 MiB stack and its heap,
+/// and the kernel kills it past that. Read on a small stack too, as a read is
+/// called from inside a script.
+#[test]
+fn a_page_as_large_as_fetch_gives_fits_the_shell() {
+    const BODY: usize = 64 << 10;
+    // Formatting elements with attributes, closed by misnesting and shut off
+    // by a cell, so none is reopened and all stay listed.
+    let kept = |per: usize, attrs: &str| {
+        let mut html = String::new();
+        for i in 0.. {
+            match i % per {
+                0 => html.push_str("</p><table><td><p>"),
+                _ => html.push_str(&format!("<b {i:x}{attrs}>")),
+            }
+            if html.len() >= BODY {
+                break;
+            }
+        }
+        html
+    };
+    let pages = [
+        ("short blocks", "<p>x".repeat(BODY / 4)),
+        ("bytes that are no text", "\u{FFFD}".repeat(BODY)),
+        ("kept formatting", kept(20, " c d e f")),
+        (
+            "kept attributes",
+            kept(150, " g h i j k l m n o p q r s t u v"),
+        ),
+    ];
+    for (shape, html) in pages {
+        let read = move || counted(|| drop(read(&html, &LIMITS))).1;
+        let small = std::thread::Builder::new().stack_size(128 << 10);
+        let peak = small.spawn(read).unwrap().join().unwrap();
+        eprintln!("{shape}: {peak} bytes held at most");
+        assert!(peak < 1 << 20, "{shape}: {peak}");
+    }
+}
