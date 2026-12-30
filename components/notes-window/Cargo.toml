@@ -6,8 +6,9 @@ license.workspace = true
 publish = false
 
 # Notes with its window (ADR 0005 section 4): `comp-notes`'s logic and actions,
-# `comp-notes-ui`'s tree, and the `kai:ui` glue every app shares (`comp-ui-bind`). All of Notes' logic stays in
-# `comp-notes`, so an edit the edit loop makes there reaches this build too.
+# `comp-notes-ui`'s tree, and the `kai:ui` glue every app shares
+# (`comp-ui-bind`). All of Notes' logic stays in `comp-notes`, so an edit the
+# edit loop makes there reaches this build too.
 [lib]
 crate-type = ["cdylib", "rlib"]
 doctest = false

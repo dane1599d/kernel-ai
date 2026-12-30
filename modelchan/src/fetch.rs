@@ -434,8 +434,8 @@ pub struct Job {
     pub path: String,
     /// The role's sibling target that holds the model's `kai-chunks 1` list,
     /// named by the model's SHA-256 so it cannot be paired with another model:
-    /// fetched from the repository host, then held to the model by
-    /// [`Job::check_list`] before any range is fetched.
+    /// read from the image, then held to the model by [`Job::check_list`]
+    /// before any range is fetched.
     pub chunks: String,
     /// `search`'s embedder: it lands beneath [`EMBEDDER_DIR`] and is never a
     /// model of the store's root.

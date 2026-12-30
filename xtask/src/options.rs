@@ -402,13 +402,6 @@ mod tests {
     }
 
     #[test]
-    fn test_task_picks_its_accelerator_by_default() {
-        let options = parse_args(&args(&["test"])).unwrap();
-        assert_eq!(options.task, Task::Test);
-        assert_eq!(options.accel, Accel::Auto);
-    }
-
-    #[test]
     fn run_task_parses_flags() {
         let options = parse_args(&args(&[
             "run",

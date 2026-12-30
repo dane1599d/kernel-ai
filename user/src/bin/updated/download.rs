@@ -2,10 +2,8 @@
 //! `models` role fetched from its pinned source into the model store.
 //!
 //! - **The list first.** The role signs each model's `kai-chunks 1` list as
-//!   `<sha256>.chunks`. The image carries it (`kaipkg::models::image_chunks`);
-//!   without the image's, it is fetched from the repository's targets,
-//!   consistent-snapshot named (`targets/<list sha256>.<sha256>.chunks`).
-//!   Either is held to the signed length and SHA-256, then to the model
+//!   `<sha256>.chunks`, and the image carries it. It is held to the signed
+//!   length and SHA-256 (`kaipkg::models::image_chunks`), then to the model
 //!   (`Job::check_list`), before any range of the model is asked for.
 //! - **A chunk at a time.** `kainet`'s `Download` steps one 2 MiB chunk per
 //!   tick of the serve loop, so the shell's and Models' requests are answered
@@ -25,26 +23,22 @@
 //!   checks every chunk it names.
 //!
 //! The model's hosts are its source's and that host's storage hosts on 443
-//! (`Job::reaches`), on `updated`'s own `NetDest`; a fetched list's is the
-//! repository's.
+//! (`Job::reaches`), on `updated`'s own `NetDest`.
 
 use crate::folders;
 use crate::models::BootRepo;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec;
-use alloc::vec::Vec;
 use comp_models::{Sha256, hex};
 use fsproto::{How, MAX_DATA, Reply, Request};
 use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, Rights};
-use kainet::chunks::{Chunks, MAX_LIST};
+use kainet::chunks::Chunks;
 use kainet::download::{self as dl, Answer, Download, DownloadError, Step};
 use kainet::http::{Fetch, HttpError, Keep, Limits, Method, TlsConnect, Url};
 use kaituf::meta::TargetFile;
 use modelchan::fetch::{self, Job, Machine, PARTIAL_IN_STORE};
-use rustls::ClientConfig;
 use user::kaifs::{self, Kaifs};
 use user::tls::{self, NetDial};
 use user::{println, sys};
@@ -53,8 +47,6 @@ use user::{println, sys};
 /// request to `updated` waits behind a step. A chunk cut by it is asked for
 /// again from its start.
 const CHUNK_NS: u64 = 60_000_000_000;
-/// How long the list's fetch may take.
-const LIST_NS: u64 = 30_000_000_000;
 /// Failed tries of one chunk in a row before the download is refused, and
 /// the first wait between them, doubled after each, at most `MAX_WAIT_NS`.
 const MAX_TRIES: u32 = 8;
@@ -62,18 +54,6 @@ const FIRST_WAIT_NS: u64 = 1_000_000_000;
 const MAX_WAIT_NS: u64 = 60_000_000_000;
 /// Bytes copied into the store per tick: a chunk.
 const COPY_STEP: u64 = fetch::MODEL_CHUNK;
-
-/// Where the role's chunk lists are fetched from: the repository's targets,
-/// beside its metadata.
-pub fn lists(test: bool) -> String {
-    let hosts = match test {
-        true => kaipkg::online::Hosts::mock(),
-        false => kaipkg::online::Hosts::github(),
-    };
-    let metadata = hosts.metadata;
-    let base = metadata.strip_suffix("metadata/").unwrap_or(&metadata);
-    format!("{base}targets/")
-}
 
 /// The `NetDest` handle among the startup handles.
 fn netdest() -> Option<Handle> {
@@ -175,16 +155,15 @@ pub struct Done {
 
 /// `models download <id>`: the job planned against `machine` (`embedder`: from
 /// the role's embedders, which land in the store's `embedder/` folder), its
-/// chunk list read from the image or fetched and held to the role, and the run
-/// started from what `.partial/` holds. The list's target is the role's, from
-/// `lists` (`checked.chunks`).
+/// chunk list read from the image and held to the role, and the run started
+/// from what `.partial/` holds. The list's target is the role's, from
+/// `lists_signed` (`checked.chunks`).
 pub fn start(
     store: Handle,
     signed: &[comp_models::Signed],
     lists_signed: &[(Sha256, TargetFile)],
     machine: &Machine<'_>,
     id: &str,
-    base: &str,
     embedder: bool,
 ) -> Result<Running, String> {
     let planned = match embedder {
@@ -198,15 +177,8 @@ pub fn start(
         .ok_or_else(|| format!("the signed models role has no chunk list for {id}"))?;
     let dest = netdest().ok_or("updated has no NetDest handle")?;
     let config = tls::config().map_err(|e| format!("no TLS configuration: {e:?}"))?;
-    let own = kaipkg::models::image_chunks(&mut BootRepo, &job.sha256, target);
-    let own = own.unwrap_or_else(|why| {
-        println!("updated: {why}; fetching it");
-        None
-    });
-    let bytes = match own {
-        Some(bytes) => bytes,
-        None => fetch_list(dest, &config, base, target)?,
-    };
+    let bytes = kaipkg::models::image_chunks(&mut BootRepo, &job.sha256, target)?
+        .ok_or_else(|| format!("the image has no chunk list for {id}"))?;
     let list = Chunks::parse(&bytes).map_err(|why| format!("the chunk list: {why}"))?;
     job.check_list(&list.blob, list.size, list.chunk)
         .map_err(|why| why.why())?;
@@ -246,53 +218,6 @@ pub fn start(
             fetched: 0,
         },
     })
-}
-
-/// The list `target` from the repository at `base`, held to its signed
-/// length and SHA-256.
-fn fetch_list(
-    dest: Handle,
-    config: &Arc<ClientConfig>,
-    base: &str,
-    target: &TargetFile,
-) -> Result<Vec<u8>, String> {
-    let sha = kaipkg::models::target_sha256(target)?;
-    if target.length == 0 || target.length > MAX_LIST as u64 {
-        return Err(format!("the chunk list is {} bytes", target.length));
-    }
-    let url = format!("{base}{}.{}", hex(&sha), target.path);
-    let url = Url::parse(&url).map_err(|why| format!("the chunk list's address: {why}"))?;
-    let host = url.host.clone();
-    let allow = |h: &str, port: u16| h == host && port == fetch::HTTPS_PORT;
-    let clock = || sys::time_ns();
-    let deadline_ns = sys::time_ns().saturating_add(LIST_NS);
-    let mut connect = TlsConnect {
-        config: config.clone(),
-        dial: NetDial {
-            dest,
-            bulk: false,
-            deadline_ns,
-        },
-    };
-    let request = Fetch {
-        limits: Limits::new(target.length, deadline_ns),
-        allow: &allow,
-        clock: &clock,
-    };
-    let mut bytes = Vec::new();
-    let got = request
-        .run(&mut connect, Method::Get, &url, None, &mut |part| {
-            bytes.extend_from_slice(part);
-            Ok(())
-        })
-        .map_err(|e| format!("the chunk list: {e:?}"))?;
-    if got.head.status != 200 {
-        return Err(format!("the chunk list answered {}", got.head.status));
-    }
-    if bytes.len() as u64 != target.length || kaipkg::sha256(&bytes) != sha {
-        return Err(String::from("the chunk list is not the one the role signs"));
-    }
-    Ok(bytes)
 }
 
 impl Running {

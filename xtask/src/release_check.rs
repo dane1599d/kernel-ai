@@ -276,8 +276,8 @@ pub fn seq_number(text: &str) -> Result<u32, &'static str> {
     }
 }
 
-/// What a Release or CI line says when its only full run is a `pull_request`
-/// one, which built a merge ref, not REV.
+/// What a Release, Soak or CI line says when its only full run is a
+/// `pull_request` one, which built a merge ref, not REV.
 fn merge_ref_only(what: &str, run: &Run, short: &str) -> String {
     format!(
         "only a pull_request run (merge ref): {what} run {} at {short}: re-run on push or workflow_dispatch",
