@@ -62,7 +62,7 @@ Without `--local` it boots with no model attached; everything except the AI work
 
 ### Updating
 
-With the machine off, attach the release's update file as one more disk; disks are only seen at start. In QEMU: `-drive if=none,id=update,format=raw,readonly=on,file=update.img -device virtio-blk-pci,drive=update,serial=kai-update`. In VirtualBox: `VBoxManage convertfromraw update.img update.vdi`, then attach `update.vdi` to the next free NVMe port, with no empty port before it. Start, type `update` and answer Allow: the system copies the release, restarts into it, and goes back to the old one if it fails. USB sticks do not work yet. Do not put a new image in place of the old image file: your files are inside it.
+With the machine off, attach the release's update file as one more disk; disks are only seen at start. In QEMU: `-drive if=none,id=update,format=raw,readonly=on,file=update.img -device virtio-blk-pci,drive=update,serial=kai-update`. In VirtualBox: `VBoxManage convertfromraw update.img update.vdi`, then attach `update.vdi` to the NVMe port right after the last disk, raising the port count if there is none. Start, type `update` and answer Allow: the system copies the release, restarts into it, and goes back to the old one if it fails. USB sticks do not work yet. Do not put a new image in place of the old image file: your files are inside it.
 
 ### From the rc.1 image
 
