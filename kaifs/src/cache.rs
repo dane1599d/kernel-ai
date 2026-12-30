@@ -23,7 +23,7 @@ pub const DEFAULT_BLOCKS: usize = (64 << 20) / BLOCK;
 /// (`kabi::heap::BIG_BYTES`). Allocated one by one, the blocks of a full cache
 /// left the heap in pieces, so a sealed file's 2 MiB buffers grew it past the
 /// quota.
-const SLAB: usize = (4 << 20) / BLOCK;
+pub const SLAB: usize = (4 << 20) / BLOCK;
 
 struct Slot {
     addr: u64,

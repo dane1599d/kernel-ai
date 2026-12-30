@@ -56,6 +56,8 @@ const IDLE_MS: u64 = 100;
 const CACHE_MIB: usize = 16;
 /// The largest cache fs takes: ADR 0004's ([`kaifs::cache::DEFAULT_BLOCKS`]).
 const MAX_CACHE_MIB: usize = 64;
+// The heap maps each piece of the cache apart ([`kaifs::cache::SLAB`]).
+const _: () = assert!(kaifs::cache::SLAB * kaifs::BLOCK >= kabi::heap::BIG_BYTES);
 
 /// The cache's size in MiB from fs's `cache_mib=` word, within 16 to 64.
 fn cache_mib(args: &str) -> usize {

@@ -203,7 +203,10 @@ fn run_once(
             }
             missing.retain(|text| !line.contains(text.as_str()));
             unseen.retain(|text| line.trim_end_matches('\r') != text);
-            if (stops || powers_off) && missing.is_empty() && unseen.is_empty() {
+            // A boot that never ends by itself has failed by now: no wait for
+            // the timeout.
+            let failed = stops && forbidden.is_some();
+            if failed || (stops || powers_off) && missing.is_empty() && unseen.is_empty() {
                 let _ = seen_tx.send(());
             }
             // A named line sends the next stage, whoever printed it.
@@ -473,6 +476,7 @@ mod tests {
             let fake = TestCase {
                 expect: &["it ends"],
                 stops: true,
+                forbid: &["it broke"],
                 limits,
                 ..case("fake", "test=fake")
             };
@@ -500,6 +504,11 @@ mod tests {
         assert_eq!(
             ran(LONG, 2, "echo it starts; exec sleep 30").unwrap_err(),
             "timed out after 2 s; over the limit: the wait: never ended (limit 20.0 s)"
+        );
+        // A forbidden line ends it at once, not at the timeout.
+        assert_eq!(
+            ran(LONG, 5, "echo it starts; echo it broke; exec sleep 30").unwrap_err(),
+            "FAIL: a forbidden line was on the console: it broke"
         );
     }
 

@@ -13,7 +13,8 @@
 # `pkgrepo/` a throwaway root signs, and checks the two images' boot modules and
 # parts agree beneath it. The boot covers the first-start recovery install and
 # the restart as `release-boot` does. `release-download` is that boot with the
-# model downloaded from Hugging Face inside the system instead.
+# model downloaded from Hugging Face inside the system instead: qwen3-0.6b, or
+# the one a person starting it by hand names.
 #
 # No real key (a test root, never a founder's) and no real model but the one
 # release-boot imports and asks one short question, so it does not queue
@@ -29,6 +30,10 @@ on:
     paths:
       - .github/workflows/release-boot-weekly.yml
   workflow_dispatch:
+    inputs:
+      model:
+        description: The model release-download takes, by its id in xtask/models.json
+        default: qwen3-0.6b
 
 permissions:
   contents: read
@@ -191,12 +196,15 @@ jobs:
   # TLS, as in VirtualBox. Every other test of that path has a mock server. It
   # needs the internet, so it never runs for a pull request or a merge batch.
   release-download:
-    name: The release downloads qwen3-0.6b from Hugging Face and answers with it
+    name: The release downloads ${{ inputs.model || 'qwen3-0.6b' }} from Hugging Face and answers with it
     needs: build
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
-    # 20 for the image, 30 for the boot, and up to 20 more for a QEMU build.
-    timeout-minutes: 80
+    # 20 for the image, 95 for the default model's boot at its limits (30 for
+    # qwen3-0.6b's; xtask stops it then), and up to 20 more for a QEMU build.
+    timeout-minutes: 140
+    env:
+      MODEL_ID: ${{ inputs.model || 'qwen3-0.6b' }}
     steps:
       - *checkout
       - *qemu
@@ -211,4 +219,4 @@ jobs:
       - name: Boot it with no import disk; download, use, restart, ask, save, restart
         run: |
           cargo xtask release-boot --image "$RUNNER_TEMP/boot.img" \
-            --model download --accel kvm --timeout 1800
+            --model "download:$MODEL_ID" --accel kvm

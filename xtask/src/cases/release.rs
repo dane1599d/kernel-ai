@@ -18,7 +18,8 @@
 //! model's; that one came is checked, never what it says.
 
 use super::typed::typed;
-use super::{TestCase, case};
+use super::{TestCase, case, key};
+use crate::pkgrepo::models::{Model, RELEASE_TEST};
 use crate::qemu::{Limit, REPLY};
 use std::time::Duration;
 
@@ -26,8 +27,8 @@ use std::time::Duration;
 /// installs its built-in apps (`release_boot.rs` expects them kept).
 pub const NO_PACKAGES: &str = "generation 1 is its packages: no packages";
 
-/// The lines no release boot may print: every case's
-/// ([`super::FORBID`]), and [`NO_PACKAGES`].
+/// The lines no release boot may print: every case's ([`super::FORBID`]),
+/// [`NO_PACKAGES`], and the ends of a download and of a model that did not load.
 const FORBID: &[&str] = &[
     "pkg: FAIL",
     "cannot ask yet",
@@ -36,6 +37,8 @@ const FORBID: &[&str] = &[
     "supervision: supervisor died",
     super::ROOM_WARNING,
     NO_PACKAGES,
+    "updated: model download stopped: ",
+    " rolled back: ",
 ];
 
 /// The line only the `kai-a` boot prints, after its display claim and just
@@ -50,7 +53,7 @@ const ASKED: &str = "1 Allow";
 pub const MODEL_KEPT: &str = "updated: model 9465e63a22ad kept";
 /// `updated` has the whole model in the store, each part and the whole checked.
 const DOWNLOADED: &str = "updated: downloaded ";
-/// qwen3-0.6b's length, for the import's and the download's rate.
+/// qwen3-0.6b's length, for the import's rate.
 pub const MODEL_BYTES: u64 = 639_446_688;
 
 const TO_CONSOLE: &[&str] = &["~1000", "ctrl-alt-f12"];
@@ -78,21 +81,6 @@ const STEPS: &[(&str, &[&str])] = &[
         typed!(":c char b[9];fs_read(\"todo\",b,9);(const char*)b\n"),
     ),
 ];
-
-const MODELS_DOWNLOAD: &[&str] = typed!("models download qwen3-0.6b\n");
-/// [`STEPS`] with the model downloaded in the system, not imported from a disk:
-/// what is typed for it, and the line that says it is stored and checked.
-const DOWNLOAD_STEPS: &[(&str, &[&str])] = &{
-    let mut steps = [STEPS[0]; STEPS.len()];
-    let mut at = 0;
-    while at < STEPS.len() {
-        steps[at] = STEPS[at];
-        at += 1;
-    }
-    steps[1].1 = MODELS_DOWNLOAD;
-    steps[3].0 = DOWNLOADED;
-    steps
-};
 
 /// The steps' lines, then their keys, as [`TestCase`] takes them.
 const fn lines(steps: &[(&'static str, &[&str])]) -> [&'static str; STEPS.len()] {
@@ -149,25 +137,6 @@ const LIMITS: &[Limit] = &[
     },
 ];
 
-/// [`LIMITS`] with the download's waits for the import's. The internet's speed
-/// is not ours, so the longer one allows down to 0.6 MB/s; the rate it had is
-/// printed either way.
-const DOWNLOAD_LIMITS: &[Limit] = &[
-    LIMITS[0],
-    Limit {
-        what: "download, from Enter to its question",
-        from: Some("kai> models download"),
-        ..LIMITS[1]
-    },
-    Limit {
-        what: "download, from the Allow to stored and checked",
-        to: DOWNLOADED,
-        most: Duration::from_secs(20 * 60),
-        ..LIMITS[2]
-    },
-    LIMITS[3],
-];
-
 pub const RELEASE_BOOT: TestCase = TestCase {
     keys: &keys(STEPS),
     keys_on: &lines(STEPS),
@@ -189,12 +158,38 @@ pub const RELEASE_BOOT: TestCase = TestCase {
     ..case("release-boot", "")
 };
 
-/// [`RELEASE_BOOT`] with no import disk: the model comes from Hugging Face over
-/// the VM's own network, as for a person whose VM cannot attach one.
-pub const RELEASE_DOWNLOAD: TestCase = TestCase {
-    keys: &keys(DOWNLOAD_STEPS),
-    keys_on: &lines(DOWNLOAD_STEPS),
-    limits: DOWNLOAD_LIMITS,
-    expect: &[KAI_A_UP, "Downloading qwen3-0.6b, ", "= = \"milk\""],
-    ..RELEASE_BOOT
-};
+/// [`RELEASE_BOOT`] with no import disk: `model` comes from Hugging Face over
+/// the VM's own network, as for a person whose VM cannot attach one. One bigger
+/// than [`RELEASE_TEST`] may answer as late as `llm` lets it: two minutes.
+pub fn download(model: &Model) -> TestCase {
+    let typed = |line: String| -> &'static [&'static str] {
+        let key = |c| key(c).expect("a character with no key");
+        line.bytes().map(key).collect::<Vec<_>>().leak()
+    };
+    let mut steps = STEPS.to_vec();
+    steps[1].1 = typed(format!("models download {}\n", model.id));
+    steps[3] = (DOWNLOADED, typed(format!("models use {}\n", model.id)));
+    steps[6].0 = format!("updated: model {} kept", &model.sha256[..12]).leak();
+    let mut limits = LIMITS.to_vec();
+    limits[1].what = "download, from Enter to its question";
+    limits[1].from = Some("kai> models download");
+    limits[2] = Limit {
+        what: "download, from the Allow to stored and checked",
+        to: DOWNLOADED,
+        // Down to 0.5 MB/s: the internet's speed is not ours.
+        most: Duration::from_secs(model.length / 500_000),
+        bytes: model.length,
+        ..LIMITS[2]
+    };
+    if model.id != RELEASE_TEST {
+        limits[3].most = Duration::from_secs(120);
+    }
+    let asked = format!("Downloading {}, ", model.id).leak();
+    TestCase {
+        keys: Box::leak(Box::new(keys(&steps))),
+        keys_on: Box::leak(Box::new(lines(&steps))),
+        limits: limits.leak(),
+        expect: vec![KAI_A_UP, asked, "= = \"milk\""].leak(),
+        ..RELEASE_BOOT
+    }
+}

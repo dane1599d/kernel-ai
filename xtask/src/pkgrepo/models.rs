@@ -171,16 +171,12 @@ fn signed(disk: Fixture, id: &str, name: &str) -> Model {
 /// The model the release-boot case imports: the catalog's smallest.
 pub const RELEASE_TEST: &str = "qwen3-0.6b";
 
-/// What `release-image --test-root`'s repository signs: [`RELEASE_TEST`] alone.
-pub fn release_test() -> Result<Vec<Model>, String> {
-    let models: Vec<Model> = catalog()?
+/// The catalog's chat model `id`.
+pub fn chat(id: &str) -> Result<Model, String> {
+    catalog()?
         .into_iter()
-        .filter(|model| model.id == RELEASE_TEST)
-        .collect();
-    match models.len() {
-        1 => Ok(models),
-        _ => Err(format!("the catalog has no {RELEASE_TEST}")),
-    }
+        .find(|model| model.id == id && !model.embedder)
+        .ok_or_else(|| format!("the catalog has no chat model {id}"))
 }
 
 /// What an image's repository signs: the catalog, then [`fixture`],
