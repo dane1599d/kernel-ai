@@ -229,6 +229,21 @@ pub fn page(rows: &[Row], offset: usize, max: usize) -> String {
     out
 }
 
+/// The whole catalogue: `ask` sends `pkg` one request, and each page is asked
+/// for from the rows already had until one holds none.
+pub fn read(mut ask: impl FnMut(&str) -> Result<String, String>) -> Result<Vec<Row>, String> {
+    let mut rows = Vec::new();
+    while rows.len() < MAX_ROWS {
+        let page = parse(&ask(&format!("catalog {}", rows.len()))?)?;
+        if page.is_empty() {
+            break;
+        }
+        rows.extend(page);
+    }
+    rows.truncate(MAX_ROWS);
+    Ok(rows)
+}
+
 /// A `kai-catalog 1` answer, read strictly: any field out of shape fails the
 /// whole answer, so the sheet never draws a row it half understood.
 pub fn parse(text: &str) -> Result<Vec<Row>, String> {
@@ -342,6 +357,31 @@ mod tests {
             sha: [0; 32],
             size: 74_510,
         }
+    }
+
+    #[test]
+    fn the_whole_catalogue_is_read_page_by_page() {
+        let all: Vec<Row> = ["files", "notes", "paint"]
+            .iter()
+            .map(|name| Row::of(Place::Installed, &index(name, "1.0.0"), None))
+            .collect();
+        let one = page(&all[..1], 0, usize::MAX).len();
+        let mut asked = Vec::new();
+        let got = read(|request| {
+            asked.push(request.to_string());
+            let offset = request.strip_prefix("catalog ").unwrap().parse().unwrap();
+            // Room for one row a page.
+            Ok(page(&all, offset, one + 2))
+        });
+        assert_eq!(got, Ok(all.clone()));
+        assert_eq!(asked, ["catalog 0", "catalog 1", "catalog 2", "catalog 3"]);
+        // A page that fails, or is no catalogue, fails the read: no half list.
+        let fails = |request: &str| match request {
+            "catalog 0" => Ok(page(&all, 0, one + 2)),
+            _ => Err(String::from("gone")),
+        };
+        assert_eq!(read(fails), Err("gone".into()));
+        assert!(read(|_| Ok("err no store".into())).is_err());
     }
 
     #[test]

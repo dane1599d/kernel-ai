@@ -49,8 +49,6 @@ pub(crate) struct Pending {
     /// The call its Allow / Deny menu showed, canonical, which the Allow's
     /// `ONCE` digest must name; `None` for a y/n question.
     pub menu: Option<String>,
-    /// For a package switch, the switch that waits on the answer.
-    pub pkg: Option<crate::pkg::Switch>,
     /// For `rules_add`, the standing instruction that waits on the answer.
     pub standing: Option<crate::standing::grammar::Draft>,
     /// For a `model_*` row, what waits on the answer.
@@ -246,7 +244,6 @@ impl Shell {
             call: None,
             offer: None,
             menu: None,
-            pkg: None,
             standing: None,
             model: None,
             app: None,

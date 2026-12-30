@@ -439,7 +439,6 @@ impl Shell {
             call: None,
             offer: None,
             menu: Some(String::from(call)),
-            pkg: None,
             standing: None,
             model: None,
             app: None,

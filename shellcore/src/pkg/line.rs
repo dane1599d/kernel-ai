@@ -1,6 +1,6 @@
 //! Package lines (ADR 0011 §9), caught before Rhai: `install notes`, and the
-//! other systems' spellings of the same few commands. A leading `sudo` is dropped
-//! with a note, and `-y`/`--yes` are ignored: the tier decides, never a flag.
+//! other systems' spellings of the same few commands. A leading `sudo`, `-y` and
+//! `--yes` are ignored: the tier decides, never a flag.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -9,19 +9,10 @@ use alloc::vec::Vec;
 pub enum Command {
     Install(Vec<String>),
     Remove(Vec<String>),
-    Upgrade(Option<String>),
+    Upgrade,
     Search(String),
     Info(String),
     List,
-    History,
-    Rollback(Option<u64>),
-}
-
-/// A package line: the command, and whether a `sudo` was dropped.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Line {
-    pub command: Command,
-    pub sudo: bool,
 }
 
 /// The spellings that start each command, longest first so `apt-get install`
@@ -87,21 +78,20 @@ fn names(rest: &[&str]) -> Result<Vec<String>, String> {
 
 /// Reads `text` as a package line. `None` when it is not one, so the line goes
 /// on to Rhai or the AI; `Some(Err)` when it starts like one but is not right.
-pub fn parse(text: &str) -> Option<Result<Line, String>> {
+pub fn parse(text: &str) -> Option<Result<Command, String>> {
     let mut words: Vec<&str> = text.split_whitespace().collect();
-    let sudo = words.first() == Some(&"sudo");
-    if sudo {
+    if words.first() == Some(&"sudo") {
         words.remove(0);
     }
     words.retain(|w| !matches!(*w, "-y" | "--yes"));
-    let command = if let Some(n) = starts(&words, INSTALL) {
+    Some(if let Some(n) = starts(&words, INSTALL) {
         names(&words[n..]).map(Command::Install)
     } else if let Some(n) = starts(&words, REMOVE) {
         names(&words[n..]).map(Command::Remove)
     } else if let Some(n) = starts(&words, UPGRADE) {
         match &words[n..] {
-            [] => Ok(Command::Upgrade(None)),
-            [name] if is_name(name) => Ok(Command::Upgrade(Some(String::from(*name)))),
+            [] => Ok(Command::Upgrade),
+            [name] if is_name(name) => Ok(Command::Upgrade),
             _ => Err(String::from("upgrade takes one package, or none for all")),
         }
     } else {
@@ -115,19 +105,10 @@ pub fn parse(text: &str) -> Option<Result<Line, String>> {
                 false => Err(alloc::format!("{name} is not a package name")),
             },
             ["pkg", "list"] | ["apt", "list", "--installed"] => Ok(Command::List),
-            ["pkg", "history"] => Ok(Command::History),
-            ["pkg", "rollback"] => Ok(Command::Rollback(None)),
-            ["pkg", "rollback", n] => match n.parse::<u64>() {
-                Ok(n) if n > 0 => Ok(Command::Rollback(Some(n))),
-                _ => Err(String::from("rollback takes a generation number")),
-            },
-            ["pkg", ..] => Err(String::from(
-                "pkg search, info, list, history or rollback [n]",
-            )),
+            ["pkg", ..] => Err(String::from("pkg list, search or info")),
             _ => return None,
         }
-    };
-    Some(command.map(|command| Line { command, sudo }))
+    })
 }
 
 /// The first word of a package line, which must not be a variable in scope for
@@ -161,15 +142,9 @@ mod tests {
             "pacman -S notes",
             "apt install -y notes",
             "install notes --yes",
+            "sudo apt install notes",
         ] {
-            assert_eq!(
-                parse(text),
-                Some(Ok(Line {
-                    command: install(&["notes"]),
-                    sudo: false
-                })),
-                "{text}"
-            );
+            assert_eq!(parse(text), Some(Ok(install(&["notes"]))), "{text}");
         }
         for text in [
             "remove notes",
@@ -179,7 +154,7 @@ mod tests {
             "pacman -R notes",
         ] {
             assert_eq!(
-                parse(text).unwrap().unwrap().command,
+                parse(text).unwrap().unwrap(),
                 Command::Remove(vec![String::from("notes")]),
                 "{text}"
             );
@@ -187,39 +162,21 @@ mod tests {
     }
 
     #[test]
-    fn sudo_is_dropped_and_said_so() {
-        let line = parse("sudo apt install notes spell-en").unwrap().unwrap();
-        assert!(line.sudo);
-        assert_eq!(line.command, install(&["notes", "spell-en"]));
-        assert_eq!(first_word("sudo apt install x"), Some("apt"));
-    }
-
-    #[test]
     fn the_other_commands_and_what_is_not_a_package_line() {
-        assert_eq!(
-            parse("upgrade").unwrap().unwrap().command,
-            Command::Upgrade(None)
-        );
-        assert_eq!(
-            parse("pkg search word list").unwrap().unwrap().command,
-            Command::Search(String::from("word list"))
-        );
-        assert_eq!(
-            parse("apt show notes").unwrap().unwrap().command,
-            Command::Info(String::from("notes"))
-        );
-        assert_eq!(
-            parse("apt list --installed").unwrap().unwrap().command,
-            Command::List
-        );
-        assert_eq!(
-            parse("pkg rollback 3").unwrap().unwrap().command,
-            Command::Rollback(Some(3))
-        );
-        assert_eq!(
-            parse("install notes@^2.0").unwrap().unwrap().command,
-            install(&["notes@^2.0"])
-        );
+        for (text, command) in [
+            ("upgrade", Command::Upgrade),
+            ("apt upgrade notes", Command::Upgrade),
+            (
+                "pkg search word list",
+                Command::Search(String::from("word list")),
+            ),
+            ("apt show notes", Command::Info(String::from("notes"))),
+            ("apt list --installed", Command::List),
+            ("install notes@^2.0", install(&["notes@^2.0"])),
+        ] {
+            assert_eq!(parse(text), Some(Ok(command)), "{text}");
+        }
+        assert_eq!(first_word("sudo apt install x"), Some("apt"));
         // Bare search and list stay free for files; other words go on to Rhai.
         for text in [
             "search notes",
@@ -238,7 +195,7 @@ mod tests {
             "install a-name-too-long",
             "install notes@x",
             "install ../x",
-            "pkg rollback zero",
+            "pkg rollback 3",
             "pkg frobnicate",
             "upgrade a b",
         ] {

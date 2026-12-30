@@ -2,7 +2,8 @@
 //! passes through it. Re-exported at the crate root.
 
 use crate::{
-    LogFailed, appbuild, appjob, apps, ccbuild, outbox, standing, state, targets, ui, waiting,
+    LogFailed, Need, Package, appbuild, appjob, apps, ccbuild, outbox, standing, state, targets,
+    ui, waiting,
 };
 use alloc::boxed::Box;
 use alloc::format;
@@ -298,6 +299,14 @@ pub trait Host {
     /// its `ok`, or why not (P4 task 13).
     fn pkg(&self, _request: &str) -> Result<String, String> {
         Err(String::from("there is no pkg service here"))
+    }
+    /// Every package `pkg` lists: the installed ones, then those offered.
+    fn packages(&self) -> Result<Vec<Package>, String> {
+        Err(String::from("there is no pkg service here"))
+    }
+    /// Whether this system runs what a row needs (`planned`).
+    fn planned(&self, need: Need<'_>) -> Result<bool, String> {
+        crate::planned::asked(self, need)
     }
     /// Seconds since 1970 UTC from the kernel's clock (`CLOCK_NOW`), or `None`
     /// where the firmware gave no date.

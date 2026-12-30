@@ -46,10 +46,6 @@ pub enum Inverse {
     Started(Name),
     /// Start the service an undo stopped again: the redo of [`Inverse::Started`].
     Stopped(Name),
-    /// Make package generation `to` current again, but only while `from` (the one
-    /// the switch made) still is. The shell's package store does it
-    /// (`Shell::revert_entry`), not the host.
-    Generation { from: u64, to: u64 },
     /// Make generation `to` of `pkg`'s store current again while `from`, the
     /// one a `cc build` install made, still is: `pkg`'s `switch-back`, which
     /// goes back to the parent only, so an install is not redone (P4 task 13).
@@ -311,7 +307,7 @@ pub fn target(inverse: Inverse) -> String {
         Inverse::Spec { policy, preset, .. } => spec_name(policy, preset),
         Inverse::Started(name) => format!("{} stopped", name.as_str()),
         Inverse::Stopped(name) => format!("{} running", name.as_str()),
-        Inverse::Generation { to, .. } | Inverse::Local { to, .. } => format!("generation {to}"),
+        Inverse::Local { to, .. } => format!("generation {to}"),
         Inverse::Fs { .. } => String::from("the files as they were"),
         Inverse::Fired { app, .. } => format!("{} as it was", app.as_str()),
         Inverse::Instruction { id, made: true } => format!("standing instruction S{id} removed"),
@@ -349,7 +345,7 @@ pub fn target(inverse: Inverse) -> String {
         Inverse::NetGrant { id, held: false } => format!("network grant #{id}"),
         Inverse::Unsend { .. } => String::from("the send not sent"),
         Inverse::Refused { n } => format!("refused rules file {n}"),
-        Inverse::Unread(_) => String::from("what a newer shell recorded"),
+        Inverse::Unread(_) => String::from("what another version recorded"),
     }
 }
 
@@ -462,9 +458,6 @@ fn revert_one(
         Inverse::Local { .. } => Err(Refused::Failed(String::from(
             "a local build is installed again by cc build, or by Kai's install card",
         ))),
-        Inverse::Generation { .. } => Err(Refused::Failed(String::from(
-            "a package switch is put back by the shell's store",
-        ))),
         Inverse::Fs { .. }
         | Inverse::Fired { .. }
         | Inverse::Refocus { .. }
@@ -498,7 +491,7 @@ fn revert_one(
             "it is put back by the shell's own store",
         ))),
         Inverse::Unread(_) => Err(Refused::Failed(String::from(
-            "a newer shell recorded how, and this one cannot read it",
+            "another version of the shell recorded how, and this one cannot read it",
         ))),
     }
 }
@@ -525,7 +518,6 @@ pub fn reverse(inverse: Inverse) -> Inverse {
         },
         Inverse::Started(name) => Inverse::Stopped(name),
         Inverse::Stopped(name) => Inverse::Started(name),
-        Inverse::Generation { from, to } => Inverse::Generation { from: to, to: from },
         Inverse::Local { from, to } => Inverse::Local { from: to, to: from },
         // Only the `fs` server knows the restore's own transaction ([`revert`]),
         // and only the app its undo's id.

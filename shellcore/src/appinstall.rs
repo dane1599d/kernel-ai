@@ -311,7 +311,6 @@ impl Shell {
             call: None,
             offer: None,
             menu: Some(call.clone()),
-            pkg: None,
             standing: None,
             model: None,
             app: None,

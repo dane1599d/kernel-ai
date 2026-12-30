@@ -94,6 +94,7 @@ mod packages;
 mod paging;
 mod panel;
 mod pkg;
+mod planned;
 mod power;
 mod profiles;
 mod refused;
@@ -138,6 +139,8 @@ pub use host::{
 };
 pub use ledger::LogFailed;
 pub use panel::PanelResult;
+pub use pkg::Package;
+pub use planned::Need;
 use rhai::{AST, Dynamic, Engine, EvalAltResult, Scope};
 use tiers::Tier;
 
@@ -341,10 +344,6 @@ pub struct Shell {
     /// Each network card the person answered Deny: refused with no card for
     /// `netask::DENY_HOLDS_NS`.
     net_denied: Vec<netask::Denied>,
-    /// Installed software: the image's repository and its generations.
-    pkgs: pkg::Store,
-    /// Whether the `sudo` note was said already.
-    said_no_sudo: bool,
     /// The words that name a site for the agent's network rows: the curated host
     /// table, and each installed app's word for its own hosts (P5 task 11).
     hosts: nethosts::Table,
@@ -518,8 +517,6 @@ impl Shell {
             net_revoked: Vec::new(),
             net_high: 0,
             net_denied: Vec::new(),
-            pkgs: pkg::Store::default(),
-            said_no_sudo: false,
             hosts: nethosts::Table::curated(),
             roster: agentid::Roster::new(),
             badges: agentbadges::Badges::default(),

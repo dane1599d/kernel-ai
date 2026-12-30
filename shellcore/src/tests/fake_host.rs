@@ -708,6 +708,15 @@ impl Host for FakeHost {
         Ok(())
     }
 
+    fn packages(&self) -> Result<Vec<crate::Package>, String> {
+        super::packages::catalogue()
+    }
+
+    /// A system that plans every service; `planned.rs` has the shipped one.
+    fn planned(&self, _: crate::Need<'_>) -> Result<bool, String> {
+        Ok(true)
+    }
+
     fn pkg(&self, request: &str) -> Result<String, String> {
         self.pkg_sent.borrow_mut().push(String::from(request));
         let answer = self.pkg_answers.borrow_mut().pop_front();

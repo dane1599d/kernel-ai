@@ -242,25 +242,17 @@ fn carry_out(state: &mut State, pick: Pick, now_ms: u64, by_key: bool) {
     }
 }
 
-/// Every page of `pkg`'s catalogue, from offset 0 until a page holds no row.
+/// `pkg`'s whole catalogue.
 fn rows() -> Result<Vec<Row>, String> {
     let route = pkg().ok_or("no route to pkg")?;
-    let mut rows = Vec::new();
     let mut reply = vec![0u8; kabi::MAX_MESSAGE];
-    while rows.len() < catalog::MAX_ROWS {
-        let request = format!("catalog {}", rows.len());
+    catalog::read(|request| {
         let len = sys::call_route(route, request.as_bytes(), &mut reply, CATALOG_MS)
             .map_err(|error| format!("pkg did not answer ({error:?})"))?;
-        let text = core::str::from_utf8(&reply[..len.min(reply.len())])
-            .map_err(|_| String::from("the catalogue is not text"))?;
-        let page = catalog::parse(text)?;
-        if page.is_empty() {
-            break;
-        }
-        rows.extend(page);
-    }
-    rows.truncate(catalog::MAX_ROWS);
-    Ok(rows)
+        core::str::from_utf8(&reply[..len.min(reply.len())])
+            .map(String::from)
+            .map_err(|_| String::from("the catalogue is not text"))
+    })
 }
 
 /// A catalogue row as the sheet draws it.

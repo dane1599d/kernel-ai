@@ -294,6 +294,7 @@ fn every_host_method_that_changes_something_is_kept() {
         "unix_seconds",
         "wall_ns",
         "installed_rows",
+        "packages",
         "package_installed",
         "cc_artifact",
         "app_source_read",

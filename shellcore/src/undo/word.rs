@@ -19,7 +19,6 @@ pub fn inverse_word(inverse: Option<Inverse>) -> String {
         }) => format!("spec:{policy}:{preset}:{}:{}", after.0, after.1),
         Some(Inverse::Started(name)) => format!("started:{}", name.escaped()),
         Some(Inverse::Stopped(name)) => format!("stopped:{}", name.escaped()),
-        Some(Inverse::Generation { from, to }) => format!("generation:{from}:{to}"),
         Some(Inverse::Local { from, to }) => format!("local:{from}:{to}"),
         Some(Inverse::Fs { txn }) => format!("fs:{txn}"),
         Some(Inverse::Refused { n }) => format!("refused:{n}"),
@@ -108,10 +107,6 @@ pub fn parse_inverse(text: &str) -> Option<Option<Inverse>> {
         },
         "started" => Inverse::Started(Name::from_word(parts.next()?)?),
         "stopped" => Inverse::Stopped(Name::from_word(parts.next()?)?),
-        "generation" => Inverse::Generation {
-            from: number(parts.next())?,
-            to: number(parts.next())?,
-        },
         "local" => Inverse::Local {
             from: number(parts.next())?,
             to: number(parts.next())?,

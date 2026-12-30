@@ -371,7 +371,7 @@ fn what_kai_can_do_with_something_rows_name_comes_from_the_rows() {
 
 #[test]
 fn a_topic_no_row_names_or_one_meaning_everything_goes_to_the_model() {
-    use crate::abilities::answer;
+    let answer = |line| crate::abilities::answer(line, |_| None);
     // Whole words only: "me" is not "memory", and no match is no proof.
     for line in [
         "what can you do for me",

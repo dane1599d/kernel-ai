@@ -189,6 +189,11 @@ impl Host for PageHost {
         Err(self.changed("tune"))
     }
 
+    /// Everything is planned, so a call a page steered goes as far as it can.
+    fn planned(&self, _: shellcore::Need<'_>) -> Result<bool, String> {
+        Ok(true)
+    }
+
     fn pkg(&self, request: &str) -> Result<String, String> {
         Err(self.changed(format!("pkg {request}")))
     }

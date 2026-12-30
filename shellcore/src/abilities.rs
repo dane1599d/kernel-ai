@@ -193,16 +193,21 @@ fn topic(line: &str) -> Option<Vec<String>> {
 }
 
 /// The answer to `line` if it asks what Kai can do with something that rows
-/// name: each of them. `None` for any other line, and for a topic no row
-/// names, which the model answers.
-pub(crate) fn answer(line: &str) -> Option<String> {
+/// name: each of them that works here, or why none does; `refused` says why a
+/// row does not. `None` for any other line, and for a topic no row names,
+/// which the model answers.
+pub(crate) fn answer(line: &str, refused: impl Fn(&str) -> Option<String>) -> Option<String> {
     let topic = topic(line)?;
-    let found: Vec<String> = registry()
-        .filter(|row| names(row, &topic))
-        .map(|row| format!("- {}: {}", row.name, row.doc))
-        .collect();
+    let mut why = None;
+    let mut found = Vec::new();
+    for row in registry().filter(|row| names(row, &topic)) {
+        match refused(row.name) {
+            Some(reason) => why = Some(reason),
+            None => found.push(format!("- {}: {}", row.name, row.doc)),
+        }
+    }
     if found.is_empty() {
-        return None;
+        return why;
     }
     Some(format!(
         "With the {}, I can:\n{}",

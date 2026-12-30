@@ -325,6 +325,11 @@ impl Shell {
             .iter()
             .map(|(name, value)| (*name, value.as_str()));
         let (arg, value) = crate::guard::placeholder_target(row, values, request)?;
+        // Whatever its name, it could not be done: no question.
+        if let Some(why) = self.never_works(row.name) {
+            self.record(id, request, "", &format!("refused: {why}"));
+            return Some(Reply::err(why));
+        }
         self.host.audit(&format!(
             "request {id}: {}'s {arg} is a placeholder; asking which",
             row.name
@@ -392,6 +397,9 @@ impl Shell {
         if row.name == agentabi::POWER_REBOOT.name {
             let why = "a restart is typed by the person: restart";
             return self.refuse(id, request, call, Why::Unknown, why);
+        }
+        if let Some(why) = self.unplanned(row.name, &text_arg(call, "name")) {
+            return self.cannot(id, request, call, &why);
         }
         let (row, subject) = match self.target(id, request, row, call) {
             Ok(found) => found,
@@ -592,6 +600,12 @@ impl Shell {
             }
         };
         outcome(decision.tier, decision.why, reply)
+    }
+
+    /// A row this system cannot do: `why` as it is, with no question asked.
+    fn cannot(&mut self, id: u64, request: &str, call: &Call, why: &str) -> Outcome {
+        self.record(id, request, &call.text(), &format!("refused: {why}"));
+        outcome(Tier::Never, Why::Unknown, Reply::err(why))
     }
 
     fn refuse(&mut self, id: u64, request: &str, call: &Call, why: Why, detail: &str) -> Outcome {
