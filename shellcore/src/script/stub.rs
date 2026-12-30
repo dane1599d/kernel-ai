@@ -70,8 +70,11 @@ impl Host for Stub {
         Ok(searchcore::text::Reply::Hits(alloc::vec::Vec::new()).encode())
     }
     // A trial reaches no host: the network rows answer as an empty network.
-    fn net_fetch(&self, _: &str, _: &str) -> Result<String, String> {
-        Ok(String::new())
+    fn net_fetch(&self, _: &str, _: &str) -> Result<crate::Fetched, String> {
+        Ok(crate::Fetched {
+            content_type: None,
+            body: Vec::new(),
+        })
     }
     fn net_resolve(&self, _: &str) -> Result<Vec<String>, String> {
         Ok(Vec::new())

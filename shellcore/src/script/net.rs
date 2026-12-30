@@ -3,8 +3,9 @@
 //! host consent grounded (`agentabi::consent`, through `nethosts`); the plan
 //! check here makes sure the call that runs names the host the line was
 //! decided for. What a fetch or a lookup reads comes back as `Data`, so it can
-//! steer nothing that follows without a question (ADR 0002 D6). Nothing is
-//! changed, so nothing is journalled.
+//! steer nothing that follows without a question (ADR 0002 D6). A web page
+//! comes back as the text a person sees on it ([`webtext`]), any other body as
+//! it is. Nothing is changed, so nothing is journalled.
 
 use super::{RhaiResult, Tx, rhai_error};
 use crate::{Host, data};
@@ -29,6 +30,39 @@ fn url_fits(host: &str, path: &str) -> Result<(), String> {
     }
 }
 
+/// A page's caps: its links are not returned, so none are kept.
+const PAGE: webtext::Limits = webtext::Limits {
+    max_links: 0,
+    ..webtext::LIMITS
+};
+
+/// What `path` on `host` holds, as text.
+fn fetch(h: &dyn Host, host: &str, path: &str) -> Result<data::Data, String> {
+    let got = h.net_fetch(host, path)?;
+    let text = String::from_utf8_lossy(&got.body);
+    let kind = got.content_type.as_deref().unwrap_or("");
+    let kind = kind.split(';').next().unwrap_or("").trim();
+    let text = match kind.eq_ignore_ascii_case("text/html") {
+        true => page_text(&text)?,
+        false => text.into_owned(),
+    };
+    Ok(data::Data::new("web", text))
+}
+
+/// The readable text of a page, under a note when it is not all there or not
+/// sure to be what the page shows. The note comes first: `query` and `show`
+/// keep only the start.
+fn page_text(html: &str) -> Result<String, String> {
+    let page = webtext::read(html, &PAGE).map_err(|why| format!("{why}"))?;
+    let note = match (page.blocks.is_empty(), page.cut, page.unverified) {
+        (true, _, _) => "(note: this page has no text that could be read)\n",
+        (_, true, _) => "(note: this is only the start of the page)\n",
+        (_, _, true) => "(note: some of this may not show on the page itself)\n",
+        _ => "",
+    };
+    Ok(format!("{note}{}", page.text()))
+}
+
 pub(super) fn bind(engine: &mut Engine, name: &'static str, h: Rc<dyn Host>, tx: Tx) -> bool {
     let fail = move |why: String| rhai_error(format!("{name}: {why}"));
     match name {
@@ -37,9 +71,7 @@ pub(super) fn bind(engine: &mut Engine, name: &'static str, h: Rc<dyn Host>, tx:
             engine.register_fn(name, move |host: &str| -> RhaiResult<data::Data> {
                 url_fits(host, "").map_err(fail)?;
                 tx2.approved(name, &[host])?;
-                h2.net_fetch(host, "")
-                    .map(|text| data::Data::new("web", text))
-                    .map_err(fail)
+                fetch(h2.as_ref(), host, "").map_err(fail)
             });
             let (h3, tx3) = (Rc::clone(&h), tx.clone());
             engine.register_fn(
@@ -47,9 +79,7 @@ pub(super) fn bind(engine: &mut Engine, name: &'static str, h: Rc<dyn Host>, tx:
                 move |host: &str, path: &str| -> RhaiResult<data::Data> {
                     url_fits(host, path).map_err(fail)?;
                     tx.approved(name, &[host, path])?;
-                    h.net_fetch(host, path)
-                        .map(|text| data::Data::new("web", text))
-                        .map_err(fail)
+                    fetch(h.as_ref(), host, path).map_err(fail)
                 },
             );
             // Read content as the path: the one way `Data` leaves the machine.
@@ -60,9 +90,7 @@ pub(super) fn bind(engine: &mut Engine, name: &'static str, h: Rc<dyn Host>, tx:
                 move |host: &str, path: data::Data| -> RhaiResult<data::Data> {
                     url_fits(host, path.text()).map_err(fail)?;
                     tx3.approved(name, &[host, path.text()])?;
-                    h3.net_fetch(host, path.text())
-                        .map(|text| data::Data::new("web", text))
-                        .map_err(fail)
+                    fetch(h3.as_ref(), host, path.text()).map_err(fail)
                 },
             );
         }

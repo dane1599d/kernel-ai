@@ -151,7 +151,7 @@ impl Content {
         Self::default()
     }
 
-    /// `bytes` at `path` on `host`.
+    /// `bytes` at `path` on `host`: a web page if `path` ends in `.html`.
     pub fn file(mut self, host: &str, path: &str, bytes: Vec<u8>) -> Self {
         self.files
             .insert((host.into(), path.into()), Arc::new(bytes));
@@ -529,9 +529,11 @@ fn answer(request: &http::Request, sni: &str, content: &Content, faults: &Faults
         ));
     }
     answer.headers.push(("Accept-Ranges", "bytes".into()));
-    answer
-        .headers
-        .push(("Content-Type", "application/octet-stream".into()));
+    let kind = match request.path.ends_with(".html") {
+        true => "text/html; charset=utf-8",
+        false => "application/octet-stream",
+    };
+    answer.headers.push(("Content-Type", kind.into()));
     answer.body = file[start..end].to_vec();
     answer.range = Some((start, end));
     answer.offset = start;

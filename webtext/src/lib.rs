@@ -207,12 +207,13 @@ pub struct Limits {
     pub max_output: usize,
     /// The most links returned; more are counted in [`Dropped::links_over`].
     pub max_links: usize,
-    /// The most elements open at once; deeper is [`Error::TooDeep`].
+    /// The most elements open at once; deeper is [`Error::TooDeep`]. Also the
+    /// most formatting elements kept to reopen; more is [`Error::TooComplex`].
     pub max_depth: usize,
 }
 
-/// The caps `net_fetch` reads with: 4 MiB of HTML, 64 KiB out, 200 links,
-/// 256 elements deep.
+/// The caps for a whole page: 4 MiB of HTML, 64 KiB out, 200 links, 256
+/// elements deep. `net_fetch` reads with these and no links.
 pub const LIMITS: Limits = Limits {
     max_input: 4 << 20,
     max_output: 64 << 10,
@@ -228,7 +229,8 @@ pub enum Error {
     /// More than [`Limits::max_depth`] elements were open at once.
     TooDeep { max: usize },
     /// The page took more tree work than its size allows: 64 steps a byte,
-    /// and a million more (misnesting that reopens elements over and over).
+    /// and a million more (misnesting that reopens elements over and over). Or
+    /// it left more than [`Limits::max_depth`] formatting elements to reopen.
     TooComplex,
 }
 
