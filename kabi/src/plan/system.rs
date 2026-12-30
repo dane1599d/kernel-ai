@@ -16,6 +16,7 @@
 //! - the shell, with its routes to `updated`, `desktop` and, with `kai-data`,
 //!   `pkg`, where the editor's builds of a C component install, and `index`,
 //!   which `search_files` asks;
+//! - with `kai-data`, the line apps built here run on ([`LOCAL_APPS`]);
 //! - with `kai-data`, the model manager's window, on demand, after `updated`,
 //!   its second route (P4 task 10).
 //!
@@ -118,6 +119,11 @@ pub const EDITOR_APP: &str = app!("editor", "desktop", "+edit", "", " fuel_call=
 /// no model store to list.
 pub const MODELS_APP: &str = app!("models-window", "desktop+updated");
 
+/// The one line apps Kai builds run on, each under its own name, as `pkg`
+/// starts it from the device's `local` repository: a window and nothing else.
+/// supervise's `check_line` holds a `start=local` line to this shape.
+pub const LOCAL_APPS: &str = "on-this-device program=comphost caps=serve+component+call uses=desktop pages=8192 stack_pages=512 burst_ms=20000 start=local";
+
 /// The system's lines after `llm`'s and before `updated`'s and the shell's, in
 /// plan order; `files` when the disk has a `kai-data` partition, so `fs`, `pkg`
 /// and `index` run.
@@ -133,7 +139,7 @@ pub fn lines(files: bool) -> Vec<&'static str> {
         false => app,
     }));
     if files {
-        lines.push(EDITOR_APP);
+        lines.extend([EDITOR_APP, LOCAL_APPS]);
     }
     lines
 }

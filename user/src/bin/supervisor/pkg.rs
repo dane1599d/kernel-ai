@@ -2,21 +2,64 @@
 //! package version, and takes one back out (`supervise::pkgrun`).
 
 use super::{Service, now_ms, save, try_save};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use supervise::ServiceSpec;
+use supervise::{Plan, Record, ServiceSpec, Start};
 use user::{println, sys};
+
+/// The plan's `start=local` line, which apps built here run on.
+static LINE: spin::Mutex<Option<ServiceSpec>> = spin::Mutex::new(None);
+
+pub(super) fn set_line(line: Option<ServiceSpec>) {
+    *LINE.lock() = line;
+}
+
+/// Where `caller` may start app `name`, built here (`supervise::check_run_local`).
+pub(super) fn place(
+    services: &[Service],
+    name: &str,
+    caller: u64,
+) -> Result<Option<usize>, &'static str> {
+    let held: Vec<(&ServiceSpec, Option<u64>)> =
+        services.iter().map(|s| (&s.spec, s.pid)).collect();
+    supervise::check_run_local(name, LINE.lock().is_some(), &held, caller)
+}
+
+/// Whether `service` stays known: every line's, and an app built here until
+/// its version is withdrawn and it has ended.
+pub(super) fn kept(service: &Service) -> bool {
+    service.spec.start != Start::Local || service.record.version.is_some() || service.pid.is_some()
+}
 
 /// `run <name> version=<label>` from `caller`: a `start=pkg` app on the package
 /// version the store holder added, and only from that holder
 /// (`supervise::check_run`). A running app keeps its version: swapping one is
-/// comphost's, under probation.
-pub(super) fn run_package(services: &mut [Service], run: supervise::Run, caller: u64) -> String {
-    let held: Vec<(&ServiceSpec, Option<u64>)> =
-        services.iter().map(|s| (&s.spec, s.pid)).collect();
-    let index = match supervise::check_run(run, &held, caller) {
-        Ok(index) => index,
-        Err(why) => {
+/// comphost's, under probation. With `local` (`run-local`), an app built here,
+/// which may be a new service on the `start=local` line.
+pub(super) fn run_package(
+    services: &mut Vec<Service>,
+    run: supervise::Run,
+    local: bool,
+    caller: u64,
+) -> String {
+    let checked = match local {
+        true => place(services, run.name, caller),
+        false => {
+            let held: Vec<(&ServiceSpec, Option<u64>)> =
+                services.iter().map(|s| (&s.spec, s.pid)).collect();
+            supervise::check_run(run, &held, caller).map(Some)
+        }
+    };
+    let index = match (checked, LINE.lock().as_ref()) {
+        (Ok(Some(index)), _) => index,
+        (Ok(None), Some(line)) => {
+            let spec = Plan::local_app(line, run.name);
+            services.push(Service::new(spec, Record::new(run.name), now_ms()));
+            services.len() - 1
+        }
+        (Ok(None), None) => return String::from(supervise::NOT_PLANNED),
+        (Err(why), _) => {
             println!("{:?} from pid {caller} refused: {why}", run.encode());
             return String::from(why);
         }
@@ -50,8 +93,16 @@ pub(super) fn run_package(services: &mut [Service], run: supervise::Run, caller:
     service.record.gave_up = false;
     service.start_at_ms = Some(now_ms());
     println!("{name} starts on package version {} for pkg", run.version);
+    // An app built here starts before the answer, which the person is told.
+    let started = match service.spec.start {
+        Start::Local => super::start(service, now_ms()),
+        _ => Ok(()),
+    };
     save(services);
-    String::from("ok")
+    match started {
+        Ok(()) => String::from("ok"),
+        Err(error) => format!("err it did not start: {error:?}"),
+    }
 }
 
 /// The packaged agents' badges `pkg` told of (`installed-agent`, row P3); a
@@ -110,13 +161,15 @@ pub(super) fn installed_agent(
 /// another version keeps running. Until the app's exit is seen its pid stays
 /// set, so a `run` arriving in that gap is RUNS_ANOTHER, which `pkg` may retry.
 pub(super) fn withdraw_package(
-    services: &mut [Service],
+    services: &mut Vec<Service>,
     withdraw: supervise::Run,
     caller: u64,
 ) -> String {
     let held: Vec<(&ServiceSpec, Option<u64>)> =
         services.iter().map(|s| (&s.spec, s.pid)).collect();
-    let index = match supervise::check_run(withdraw, &held, caller) {
+    // With no line, only an app already on it is found.
+    let found = supervise::check_run_local(withdraw.name, false, &held, caller);
+    let index = match found.and_then(|at| at.ok_or(supervise::NOT_PLANNED)) {
         Ok(index) => index,
         Err(why) => {
             println!(
@@ -138,7 +191,7 @@ pub(super) fn withdraw_package(
     let pid = service.pid;
     service.withdrawn = pid.is_some();
     let withdrawn = supervise::withdraw_saving_first(
-        &mut *services,
+        services.as_mut_slice(),
         |services| services[index].record.version.take(),
         |services, version| services[index].record.version = version,
         try_save,
@@ -161,5 +214,6 @@ pub(super) fn withdraw_package(
         "{name} ends: pkg took package version {} back out",
         withdraw.version
     );
+    services.retain(kept);
     String::from("ok")
 }
