@@ -125,7 +125,7 @@ const LIMITS: &[Limit] = &[
         what: "Enter to the answer's first word",
         from: Some("kai> ask "),
         to: REPLY,
-        most: Duration::from_secs(25),
+        most: Duration::from_secs(10),
         bytes: 0,
     },
 ];
