@@ -7,6 +7,23 @@ use crate::cases::SlotB;
 use crate::image;
 use std::path::Path;
 
+/// Moves the directory ESP from q35's SATA disk to virtio-blk, which the
+/// firmware reads several times faster. It has a PCI address of its own, so
+/// every other device keeps the one it has without it.
+pub fn esp_on_virtio(args: &mut Vec<String>) -> Result<(), String> {
+    let device = "virtio-blk-pci,drive=esp,serial=kai-esp,addr=0x1d,bootindex=0";
+    replace_esp(args, &format!("if=none,id=esp,{ESP_DRIVE}"), device)
+}
+
+/// Puts `drive`, on `device`, in the directory ESP's place.
+fn replace_esp(args: &mut Vec<String>, drive: &str, device: &str) -> Result<(), String> {
+    let at = args.iter().position(|arg| arg == ESP_DRIVE);
+    let at = at.ok_or("no directory ESP drive to replace")?;
+    args[at] = drive.into();
+    args.splice(at + 1..at + 1, ["-device".into(), device.into()]);
+    Ok(())
+}
+
 /// The image case: builds the GPT disk image of `esp` as `target/boot.img` and
 /// boots from it in place of the directory ESP.
 pub fn boot_from_image(args: &mut [String], esp: &Path, target_dir: &Path) -> Result<(), String> {
@@ -105,11 +122,8 @@ pub fn boot_from_disk(args: &mut Vec<String>, name: &str) -> Result<(), String> 
 
 /// [`boot_from_disk`] on the device `boot` names.
 pub fn boot_from_disk_on(args: &mut Vec<String>, name: &str, boot: BootDisk) -> Result<(), String> {
-    let at = args.iter().position(|arg| arg == ESP_DRIVE);
-    let at = at.ok_or("no directory ESP drive to replace")?;
-    args[at] = format!("if=none,id=slots,format=raw,file={name}");
-    args.splice(at + 1..at + 1, ["-device".to_string(), boot.device()]);
-    Ok(())
+    let drive = format!("if=none,id=slots,format=raw,file={name}");
+    replace_esp(args, &drive, &boot.device())
 }
 
 /// The update disk `name` in `target/`, read-only, found by its serial.

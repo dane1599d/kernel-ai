@@ -8,7 +8,7 @@
 //! line it sent, which the host checks, and never queues a request for the
 //! model.
 
-use crate::agent_desk_tests::{OPEN_MS, wait};
+use crate::agent_desk_tests::{printed, wait, window_up};
 use crate::{claim_tests, input, log, process, terminal, threads};
 
 /// Left Super down and up (set 1, E0-prefixed).
@@ -43,10 +43,8 @@ fn open_from_start(case: &str, what: &str, chord: &[u8]) -> Result<(), &'static 
     log!("{case}: {what} reached desktop through the lease");
     threads::sleep_ms(600);
     claim_tests::type_keys(&NOT_ENTER);
-    wait(case, "Start to open Notes", || {
-        !process::named("notes-window").is_empty()
-    })?;
-    threads::sleep_ms(OPEN_MS);
+    window_up(case, "notes-window")?;
+    printed(case, "desktop: the panel shows done")?;
     log!("{case}: \"not\" and Enter opened Notes from Start");
     Ok(())
 }

@@ -351,6 +351,16 @@ pub fn with_grid<R>(f: impl FnOnce(&Screen) -> R) -> Option<R> {
     })
 }
 
+/// Whether the console's text shows `text`, also while `desktop` holds the
+/// screen: how a boot case waits for a line another program printed.
+pub fn shows(text: &str) -> bool {
+    serial::with_line(|| {
+        CONSOLE
+            .try_lock()
+            .is_some_and(|console| console.grid.shows(text))
+    })
+}
+
 impl Console {
     /// Brings the framebuffer up to date with the grid, then copies the repainted
     /// rows to serial under `screenlog`. Interrupts are off, so it repaints only

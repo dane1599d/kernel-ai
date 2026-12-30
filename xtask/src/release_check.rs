@@ -23,13 +23,15 @@
 //!   one of each (a pull request's own run boots KVM only; a batch, a push to
 //!   main no batch had passed, ci.yml run by hand or a `full-ci-all` label boots
 //!   both), each on REV's own tree.
+//! - The exit tests ci.yml only boots for 10 s, at their written length (the
+//!   60 s timer and the 10-minute storm): a green Soak run (soak.yml) at REV.
 //! - The release signed by the founder's root: always the founder's, as is the
 //!   tag itself.
 //!
 //! Each line names its run's event. A `pull_request` run tested REV merged
 //! into its base, not REV's tree alone, so a run from any other event is
 //! taken first, and a green `pull_request` run alone is missing: its merge
-//! ref may sit on a stale main. For the Release and CI lines it built the
+//! ref may sit on a stale main. For the Release, CI and Soak lines it built the
 //! merge ref, not REV; for the fluency and actbench lines it judged the merge
 //! ref's model input, which is REV's only if the base's `MODEL_PATHS` and
 //! [`GATE_PATHS`] files are. A run gh lists with no event is skipped.
@@ -189,6 +191,7 @@ pub fn check(facts: &dyn Facts, rev: &str) -> Result<Vec<Line>, String> {
         fluency_line(facts, &sha)?,
         actbench_line(facts, &sha)?,
         boot_line(facts, &sha, short)?,
+        soak_line(facts, &sha, short)?,
         Line::new(
             "the release signed by the founder's root",
             State::Founders,
@@ -295,26 +298,43 @@ fn merge_ref_model_only(what: &str, run: &Run) -> String {
 
 fn notices_line(facts: &dyn Facts, sha: &str, short: &str) -> Result<Line, String> {
     const WHAT: &str = "NOTICES.txt the same in the image and the release";
+    let release = ("release.yml", "Release");
+    green_line(facts, WHAT, release, sha, short, "assemble cmps it")
+}
+
+fn soak_line(facts: &dyn Facts, sha: &str, short: &str) -> Result<Line, String> {
+    const WHAT: &str = "the 60 s timer and the 10-minute storm";
+    let soak = ("soak.yml", "Soak");
+    green_line(facts, WHAT, soak, sha, short, "under KVM and TCG")
+}
+
+/// A line met by a green run of `workflow` (its file and name) at REV, which
+/// shows it `how`.
+fn green_line(
+    facts: &dyn Facts,
+    what: &'static str,
+    (file, name): (&str, &str),
+    sha: &str,
+    short: &str,
+    how: &str,
+) -> Result<Line, String> {
     let at: Vec<Run> = own_tree_first(
         facts
-            .runs("release.yml", Which::At(sha))?
+            .runs(file, Which::At(sha))?
             .into_iter()
             .filter(|r| r.sha == sha)
             .collect(),
     );
     Ok(match at.iter().find(|r| r.conclusion == "success") {
         Some(run) if run.event == "pull_request" => {
-            Line::new(WHAT, State::Missing, merge_ref_only("Release", run, short))
+            Line::new(what, State::Missing, merge_ref_only(name, run, short))
         }
         Some(run) => Line::new(
-            WHAT,
+            what,
             State::Met,
-            format!(
-                "Release run {} at {short} passed (assemble cmps it)",
-                run.named()
-            ),
+            format!("{name} run {} at {short} passed ({how})", run.named()),
         ),
-        None => Line::new(WHAT, State::Missing, none_green("Release", short, &at)),
+        None => Line::new(what, State::Missing, none_green(name, short, &at)),
     })
 }
 

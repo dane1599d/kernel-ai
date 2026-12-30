@@ -12,7 +12,7 @@
 //! with the click's consent; the shell's log shows it, and `undo` typed at the
 //! shell puts fixture back for the next restart.
 
-use crate::agent_desk_tests::{KEYS_MS, START, click, wait};
+use crate::agent_desk_tests::{START, click, printed, wait};
 use crate::display::claim;
 use crate::{allow, ipc, log, process, threads};
 use alloc::string::String;
@@ -30,9 +30,9 @@ const CALL_MS: u64 = 60_000;
 /// import, under TCG.
 const WAIT_MS: u64 = 120_000;
 const POLL_MS: u64 = 1_000;
-/// Time for one stage of keys and what they do: a list read again, or a
-/// switch through the shell.
-const SETTLE_MS: u64 = 2 * KEYS_MS;
+/// Time for the harness's keys on Refresh and the list read again, which
+/// prints nothing.
+const REFRESH_MS: u64 = 8_000;
 
 fn shell(line: &str) -> Result<String, &'static str> {
     let reply = ipc::call("shell", line.as_bytes(), CALL_MS)
@@ -71,13 +71,6 @@ fn import_typed() -> Result<String, &'static str> {
     reply
 }
 
-/// One stage of keys to the window that has them: the harness sends them.
-fn keys() {
-    threads::sleep_ms(1_000);
-    log!("{CASE}: ready for keys");
-    threads::sleep_ms(SETTLE_MS);
-}
-
 pub fn check() -> Result<(), &'static str> {
     wait(CASE, "the desktop and the Models window", || {
         claim::showing() && !process::named("models-window").is_empty()
@@ -98,8 +91,13 @@ pub fn check() -> Result<(), &'static str> {
     // The window has the keys: Refresh, then fixture-2 and Use.
     let mut at = START;
     click(&mut at, TITLE);
-    keys();
-    keys();
+    log!("{CASE}: ready for keys");
+    threads::sleep_ms(REFRESH_MS);
+    log!("{CASE}: ready for keys");
+    printed(
+        CASE,
+        "comphost: the first model switch answer reached the app",
+    )?;
     list_until("(fixture-2): from the next restart")?;
     let logged = shell("log actlog")?;
     if !logged.contains("consent=user-click:models") {

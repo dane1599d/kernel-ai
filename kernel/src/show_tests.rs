@@ -10,6 +10,7 @@
 //! connection, which has nothing on the desk to poll for, and the show must
 //! still open one window, not two.
 
+use crate::agent_desk_tests::window_up;
 use crate::claim_tests::{CTRL_ALT_F12, type_keys};
 use crate::display::claim;
 use crate::ui_tests::report;
@@ -25,8 +26,6 @@ pub const PLAN: &str = "desktop caps=display+input+serve pages=8192 stack_pages=
 const NAP_MS: u64 = 3_000 + 4_000;
 const WAIT_MS: u64 = 60_000;
 const CALL_MS: u64 = 60_000;
-/// Time for comphost to start the app and paint its first frame under TCG.
-const OPEN_MS: u64 = 10_000;
 /// Where `desktop` starts the pointer: the middle of 1280x800.
 const START: (i32, i32) = DESK.screen_centre();
 /// The window's close control, as `ui-window` finds it.
@@ -39,20 +38,7 @@ fn call(request: &str) -> Result<String, &'static str> {
 }
 
 pub fn check() -> Result<(), &'static str> {
-    for _ in 0..WAIT_MS / 50 {
-        let desktop = process::named("desktop").first().map(|&(pid, _)| pid);
-        let shows = desktop.and_then(|pid| {
-            process::with_table(|t| t.iter().position(|p| p.live() && p.pid == pid))
-        });
-        if shows.is_some_and(claim::shows) && !process::named(NAME).is_empty() {
-            break;
-        }
-        threads::sleep_ms(50);
-    }
-    if !console::suspended() {
-        return Err("ui-window-show: the desktop never took the screen");
-    }
-    threads::sleep_ms(OPEN_MS);
+    window_up("ui-window-show", NAME)?;
     report(CLOSE.0 - START.0, CLOSE.1 - START.1, 0);
     report(0, 0, 1);
     report(0, 0, 0);

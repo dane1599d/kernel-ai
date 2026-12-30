@@ -137,9 +137,7 @@ pub fn check() -> Result<(), &'static str> {
     system_up()?;
     index_up()?;
     open_notes_row();
-    desk_tests::wait("the app to start", || !process::named(APP).is_empty())?;
-    // comphost starts the app and paints its first frame, slowly under TCG.
-    threads::sleep_ms(10_000);
+    crate::agent_desk_tests::window_up("desk-default", APP)?;
     log!(
         "desk-default: the desktop came up, the Apps sheet listed the image's seven apps, and Enter on Notes opened notes-window"
     );

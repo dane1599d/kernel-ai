@@ -3,7 +3,7 @@
 //! cargo xtask build [--release] [--out DIR]
 //! cargo xtask run   [--release] [--accel auto|kvm|whpx|tcg] [--cpus N] [--mem SIZE] [--llm IP:PORT] [--model NAME] [--edit] [--gpu] [--headless] [--model-disk PATH | --local ID [--store DIR]] [--workload A|B|C [--seed N]]
 //! cargo xtask test  [--release] [--accel auto|kvm|whpx|tcg] [--timeout SECS] [--cpus N] [--mem SIZE] [--cpu-model NAME] [--no-8042] [--no-hpet] [--shard K/N] [--prebuilt DIR --prebuilt-sha SHA]
-//! cargo xtask soak  [--accel auto|kvm|whpx|tcg]   (10-minute storm, M5 exit test)
+//! cargo xtask soak  [--accel auto|kvm|whpx|tcg]   (the exit tests at full length: 60 s timer, 10-minute storm)
 //! (`--accel wsl` on Windows: QEMU with KVM inside WSL2; see wsl/launch.rs)
 //! cargo xtask smoke   (the live, edit and boot manifest scenarios on the host only, no QEMU)
 //! cargo xtask icount [--shift N] [--boots N] [--timeout SECS]   (icount determinism, M10a-2)
@@ -325,22 +325,19 @@ fn execute(options: &Options) -> Result<(), String> {
     } else {
         cases::test_cases()
     };
-    let cases = cases
+    // A case that times a step boots only where it runs at speed, and the run
+    // says it left it out.
+    let cases = cases.into_iter().filter(|case| {
+        let skip = (accel == Accel::Tcg)
+            .then(|| cases::tcg_skip(case))
+            .flatten();
+        if let Some(line) = &skip {
+            println!("{line}");
+        }
+        skip.is_none()
+    });
+    let cases = cases::shards::deal(cases.collect(), options.shard, accel)
         .into_iter()
-        .enumerate()
-        .filter(|&(index, _)| options::in_shard(options.shard, index))
-        .map(|(_, case)| case)
-        // A case that times a step boots only where it runs at speed, and
-        // the run says it left it out.
-        .filter(|case| {
-            let skip = (accel == Accel::Tcg)
-                .then(|| cases::tcg_skip(case))
-                .flatten();
-            if let Some(line) = &skip {
-                println!("{line}");
-            }
-            skip.is_none()
-        })
         // `XTASK_CASE=name` boots only that case, which may be one booted only
         // when named (the screenshot tour).
         .chain(match env::var("XTASK_CASE") {
@@ -570,6 +567,8 @@ fn execute(options: &Options) -> Result<(), String> {
             }
             if case.image {
                 qemu::boot_from_image(&mut args, &esp, &target_dir)?;
+            } else if !case.slots && !case.sata {
+                qemu::esp_on_virtio(&mut args)?;
             }
             if case.slots {
                 qemu::boot_from_slots(

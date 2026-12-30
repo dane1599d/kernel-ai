@@ -13,6 +13,7 @@
 //! - Boot 2 (`reread`), on the same disk: the shell replays the saved list at
 //!   start, so Notes again does not nap; `keep-running off` lets it nap.
 
+use crate::agent_desk_tests::window_up;
 use crate::display::claim;
 use crate::{hpet, ipc, log, process, threads};
 use alloc::format;
@@ -32,8 +33,6 @@ pub const PLAN: &str = "desktop caps=display+input+serve pages=8192 stack_pages=
      settings-window program=spinner pages=64 idle=1";
 const WAIT_MS: u64 = 60_000;
 const CALL_MS: u64 = 60_000;
-/// Time for comphost to start the app and paint its first frame under TCG.
-const OPEN_MS: u64 = 10_000;
 /// The nap, and time for comphost to notice it is due.
 const NAP_MS: u64 = 3_000 + 4_000;
 /// How often the stand-in asks `desktop` for its answers.
@@ -153,8 +152,7 @@ fn up() -> Result<(), &'static str> {
                     .all(|name| !process::named(name).is_empty())
         },
     )?;
-    threads::sleep_ms(OPEN_MS);
-    Ok(())
+    window_up("keep-running", APP)
 }
 
 pub fn check(reread: bool) -> Result<(), &'static str> {
