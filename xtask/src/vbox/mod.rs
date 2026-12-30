@@ -39,9 +39,6 @@ const MODEL_DISK: &str = "kai-model.vmdk";
 const MODEL_TAIL: &str = "kai-model.tail";
 const DATA_DISK: &str = "kai-data.vdi";
 const SERIAL_LOG: &str = "serial.log";
-/// The kernel's clock and tick rate in the VM: HPET reads and APIC timer exits are
-/// slow under VirtualBox on Hyper-V (kernel/src/hpet.rs and timer.rs).
-const CLOCK: &str = "clock=tsc hz=250";
 /// Each serial line starts with the kernel clock and the HPET's own, in seconds:
 /// a host stall moves both on, a TSC jump only the first (the founder's test,
 /// 2026-11-14).
@@ -149,7 +146,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let model_words = disk
         .as_ref()
         .map_or_else(String::new, disk::ModelDisk::cmdline);
-    let cmdline = format!("{CLOCK} {STAMPS} {model_words} {}", args.cmdline);
+    let cmdline = format!("{STAMPS} {model_words} {}", args.cmdline);
     let esp = build_esp(&cmdline, args.powercut)?;
     let raw = dir.join("kai-os.img");
     let bytes = image::build(&esp, &raw)?;
@@ -401,6 +398,8 @@ fn modify(dir: &Path, memory: u64) -> Result<(), String> {
     let cpus = host.clamp(1, options::MAX_VM_CPUS).to_string();
     let memory = memory.to_string();
     let serial = dir.join(SERIAL_LOG);
+    // `minimal` is the interface that reports the TSC's rate, without which the
+    // kernel keeps the slow HPET as its clock (`cpufeat::clock`).
     #[rustfmt::skip]
     let args = [
         "modifyvm", vm(),

@@ -469,6 +469,11 @@ pub fn need(slot: usize, bits: u64) -> Result<(), kabi::Error> {
     Ok(())
 }
 
+/// What ONCE_CHECK_FOR needs: the supervisor checks a stop's yes, `updated` an update's.
+pub fn need_once_checker(slot: usize) -> Result<(), kabi::Error> {
+    need(slot, cap::SUPERVISE).or_else(|_| need(slot, cap::UPDATE))
+}
+
 /// What a call on one fixed object needs: a live handle to that object itself,
 /// of `kind` with `rights`. Permission otherwise, whatever else of the kind
 /// `slot` holds.

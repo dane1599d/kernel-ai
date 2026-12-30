@@ -379,9 +379,9 @@ pub const MODEL_FILL: u64 = 80;
 /// `once_check_for(pid, badge, digest_ptr) -> 0`: [`ONCE_CHECK`] for a server
 /// that runs a call for process `pid`: the `ONCE` must also be one `pid`
 /// holds, so a process that only saw the badge cannot spend it. Needs
-/// [`super::cap::SUPERVISE`]. NotFound when `pid` does not hold it; pid 0, the
-/// kernel's own request, holds no table and is not checked for one. Numbered at
-/// merge (lane K's spare block).
+/// [`super::cap::SUPERVISE`] or [`super::cap::UPDATE`] (`updated`, for the update
+/// it installs). NotFound when `pid` does not hold it; pid 0, the kernel's own
+/// request, holds no table and is not checked for one.
 pub const ONCE_CHECK_FOR: u64 = 82;
 /// `entropy(buf, len) -> len`: fills `buf` with `len` random bytes, at most
 /// [`ENTROPY_MAX`], from the kernel's ChaCha20 generator, seeded at boot from the

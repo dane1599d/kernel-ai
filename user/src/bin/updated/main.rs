@@ -31,7 +31,7 @@
 //! It prints a line for each step that passed, or `updated: FAIL ...`. With no
 //! step, as every boot with a shell plans it (`kabi::plan::with_updated`), it
 //! does nothing at boot but settle a model trial left pending. Then, with
-//! `serve` in its plan line, it answers the shell's model requests and the
+//! `serve` in its plan line, it answers the shell's `update`, model requests and the
 //! model manager's window's `models` read, and judges a model on trial;
 //! without, it idles: the supervisor would restart an exited service.
 
@@ -47,6 +47,7 @@ mod folders;
 mod models;
 mod offers;
 mod online;
+mod request;
 mod restore;
 mod split;
 mod window;
@@ -59,6 +60,7 @@ use kabi::Error;
 use kabi::handle::{Handle, HandleInfo, Kind, MAX_STARTUP, MAX_TRANSFER, RecvInfo};
 use kabi::update::{BLOCK, DISK, IMPORT, MAX_IO, NONE, SECTOR, WRITABLE};
 use modelchan::asker::Asker;
+use restore::Outcome;
 use updatenet::blocks;
 use user::{println, sys};
 
@@ -127,6 +129,7 @@ fn main() -> i32 {
     {
         println!("updated: model trial: {why}");
     }
+    let last = reconciled.clone().ok();
     let result = match (step, reconciled) {
         (_, Err(why)) => Err(why),
         (Some("check"), _) => check(handle),
@@ -139,7 +142,7 @@ fn main() -> i32 {
         (Some("probation"), _) => probation_check(channel.as_mut()),
         (Some("update"), _) => {
             let now = !args.split_whitespace().any(|w| w == "restart=window");
-            disk::update(handle, now).map(|staged| {
+            disk::update(handle, now, |_, _| Ok(())).map(|staged| {
                 if !now {
                     window::wait(handle, staged, args);
                 }
@@ -179,7 +182,7 @@ fn main() -> i32 {
             restart_here(handle);
         }
     }
-    serve(channel)
+    serve(handle, last, channel)
 }
 
 /// The `model-download` case's step (P5 task 9): what is offered with the
@@ -374,9 +377,9 @@ fn asker(pid: u64) -> Asker {
 /// on `updated`'s endpoint, and between them judges a trial and moves an import
 /// on; with no endpoint, only that.
 /// Every request is at most [`REQUEST`] bytes and every answer one message.
-/// With no model store (no `fs`), each request is answered at once that there
+/// With no model store (no `fs`), each model request is answered at once that there
 /// is none, so the shell never waits on it.
-fn serve(mut channel: Option<models::Channel>) -> ! {
+fn serve(handle: Handle, mut last: Option<Outcome>, mut channel: Option<models::Channel>) -> ! {
     const REQUEST: usize = 128;
     // One byte more than a request may be: the kernel cuts a longer one to
     // the buffer, so a full buffer means too long.
@@ -395,6 +398,10 @@ fn serve(mut channel: Option<models::Channel>) -> ! {
                 let mut reply = match (asked, len > REQUEST) {
                     (Err(why), _) => format!("err {why}"),
                     (Ok(()), true) => String::from("err request too long"),
+                    (Ok(()), false) if modelchan::osupdate::wait_ms(text).is_some() => {
+                        let idle = !channel.as_ref().is_some_and(|c| c.busy());
+                        request::answer(handle, &mut last, info.caller_pid, idle, text)
+                    }
                     (Ok(()), false) => match channel.as_mut() {
                         Some(channel) => channel.answer(text),
                         None => String::from("err there is no model store: no data disk"),

@@ -75,6 +75,9 @@ pub struct TestCase {
     pub no_8042: bool,
     /// Boot q35 with `hpet=off`, whatever `--no-hpet` says (G57).
     pub no_hpet: bool,
+    /// VirtualBox's OEM ID in the ACPI tables, so the kernel picks its clock and
+    /// tick rate as it does there.
+    pub vbox_tables: bool,
     /// Boot with `-device amd-iommu` (ADR 0007 section 5).
     pub iommu: bool,
     /// The virtio devices with `iommu_platform=on`, and the IOMMU with
@@ -202,6 +205,8 @@ pub struct TestCase {
     /// a download that was stopped can resume from what it had written (P5
     /// task 10); otherwise every boot makes the slots anew from its bundle.
     pub keeps_slot_b: bool,
+    /// A `then` boot of a slot case on fresh firmware variables, the last lost.
+    pub fresh_vars: bool,
     /// What a slot case's kai-b holds as its `boot/slot`.
     pub slot_b: SlotB,
     /// The POSTs the HTTPS mock must have taken, each `(path, body)`, in order
@@ -310,6 +315,7 @@ pub(crate) const fn case(name: &'static str, cmdline: &'static str) -> TestCase 
         cpus: None,
         no_8042: false,
         no_hpet: false,
+        vbox_tables: false,
         iommu: false,
         iommu_platform: false,
         kvm_only: false,
@@ -351,6 +357,7 @@ pub(crate) const fn case(name: &'static str, cmdline: &'static str) -> TestCase 
         online: None,
         online_release: None,
         keeps_slot_b: false,
+        fresh_vars: false,
         slot_b: SlotB::Same,
         posts: &[],
     }

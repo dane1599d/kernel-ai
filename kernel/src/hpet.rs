@@ -10,20 +10,22 @@
 //! every HPET read is a trip to the hypervisor: under VirtualBox on Hyper-V, with
 //! 8 vCPUs ticking at 1 kHz, those trips take all the CPU time there is, and
 //! under KVM they held a download to 18 MB/s where the TSC gives 29 (spike P5-S2).
-//! Which clock (the boot log says which, and why):
-//! - `clock=tsc`: the TSC wherever it calibrates (`cargo xtask vbox` boots so);
+//! Which clock ([`cpufeat::clock::choose`]; the boot log says which, and why):
+//! - `clock=tsc`: the TSC wherever it calibrates;
 //! - `clock=hpet`: the HPET always;
-//! - neither: the TSC under KVM ([`cpufeat::default_clock`]), whether or not it
-//!   is invariant or the hypervisor reports its rate (P6 G67), but not under
-//!   VirtualBox's KVM provider (its ACPI tables say VBOX); the HPET everywhere
-//!   else, TCG included.
+//! - neither: the TSC under KVM, whether or not it is invariant or the
+//!   hypervisor reports its rate (P6 G67), and under VirtualBox (its ACPI
+//!   tables or its CPUID signature say so) when it reports the rate; the HPET
+//!   everywhere else, TCG included.
 //!
 //! The TSC is kept only if it calibrates, and then agrees with the HPET within
 //! [`DRIFT_PPM`] between two windows of [`DRIFT_WINDOW_NS`], in one of
 //! [`DRIFT_TRIES`] tries; otherwise the HPET stays the clock. After boot it is
 //! re-checked against the HPET every [`RECHECK_NS`] ([`recheck`]): a TSC that
-//! changed rate later puts the HPET back as the clock, unless `clock=tsc` asked
-//! for the TSC, which only warns.
+//! changed rate later puts the HPET back as the clock, except under VirtualBox
+//! or when `clock=tsc` asked for the TSC, which only warn. It reads CPU 0's TSC
+//! alone and wants two misses in a row, so it finds a lasting change of rate, not
+//! one jump, nor a jump on another CPU.
 //!
 //! With `clock=icount`, `nanos` reads the TSC at exactly 1 GHz, unmeasured: under
 //! QEMU's `-icount` the TSC is the virtual clock in nanoseconds, a fixed number per
@@ -38,6 +40,7 @@ use crate::{log, memory};
 use acpitables::fadt::PM_TIMER_HZ;
 use acpitables::hpet_counter::{DRIFT_TRIES, Recheck, Verdict, drift_try, steady_drift};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use cpufeat::clock::{self, Clock};
 use spin::Mutex;
 use x86_64::structures::paging::PageTableFlags;
 
@@ -83,8 +86,9 @@ pub const RECHECK_PPM: u64 = 1_000;
 static RECHECK: Mutex<Option<Recheck>> = Mutex::new(None);
 /// The tick of CPU 0 at which the next re-check is due.
 static RECHECK_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
-/// `clock=tsc` asked for the TSC: a re-check that misses only warns, once.
-static EXPLICIT: AtomicBool = AtomicBool::new(false);
+/// The TSC stays whatever a re-check finds, which then only warns, once
+/// ([`Clock::Tsc`]).
+static KEPT: AtomicBool = AtomicBool::new(false);
 static WARNED: AtomicBool = AtomicBool::new(false);
 /// The largest drift a re-check saw, in ppm, for the timer case's log.
 static RECHECK_MAX_PPM: AtomicU64 = AtomicU64::new(0);
@@ -239,7 +243,7 @@ fn recheck_sample(mult: u64) -> (u64, u64) {
 /// From CPU 0's tick: ends a re-check window (see [`RECHECK_NS`]) and acts on
 /// it; whether the next window is the confirming one, which starts from a fresh
 /// sample. A confirmed miss puts the reference counter back as the clock
-/// ([`fall_back`]), or with `clock=tsc` warns once.
+/// ([`fall_back`]), or for a [`KEPT`] TSC warns once.
 fn recheck() -> bool {
     let mult = TSC_MULT.load(Ordering::Acquire);
     let Some(mut guard) = RECHECK.try_lock() else {
@@ -260,11 +264,11 @@ fn recheck() -> bool {
     if verdict != Verdict::Switch {
         return confirming;
     }
-    if EXPLICIT.load(Ordering::Relaxed) {
+    if KEPT.load(Ordering::Relaxed) {
         if !WARNED.swap(true, Ordering::Relaxed) {
             let r = reference();
             log!(
-                "ci-warning: clock: the TSC clock moved over {RECHECK_PPM} ppm from the {r} in two re-checks; kept, as clock=tsc asks"
+                "ci-warning: clock: the TSC clock moved over {RECHECK_PPM} ppm from the {r} in two re-checks; kept, as it is under VirtualBox or with clock=tsc"
             );
         }
         return confirming;
@@ -417,41 +421,19 @@ fn pair_after(from: (u64, u64), window_ns: u64) -> (u64, u64) {
 
 /// Picks the clock (see the module's docs) and logs which, and why. Runs on the
 /// boot CPU before the others start.
-pub fn select_clock(cmdline: &str, virtualbox: bool) {
-    let r = reference();
-    let said = |word: &str| cmdline.split_whitespace().any(|w| w == word);
-    if said("clock=icount") {
-        set_zero(0);
-        TSC_MULT.store(1 << 32, Ordering::Release);
-        log!("clock: the TSC at 1 GHz, as QEMU's icount runs it (clock=icount)");
-        return;
+pub fn select_clock(cmdline: &str, on: clock::Machine) {
+    match clock::choose(cmdline, on) {
+        Clock::Icount => {
+            set_zero(0);
+            TSC_MULT.store(1 << 32, Ordering::Release);
+            log!("clock: the TSC at 1 GHz, as QEMU's icount runs it (clock=icount)");
+        }
+        Clock::Reference(why) => log!("clock: the {} ({why})", reference()),
+        Clock::Tsc { why, kept } => {
+            KEPT.store(kept, Ordering::Relaxed);
+            try_tsc(why);
+        }
     }
-    if said("clock=hpet") {
-        log!("clock: the {r} (clock=hpet)");
-        return;
-    }
-    EXPLICIT.store(said("clock=tsc"), Ordering::Relaxed);
-    let why = match said("clock=tsc") {
-        true => "clock=tsc",
-        false => match cpufeat::default_clock(
-            cpufeat::hypervisor_signature(),
-            cpufeat::invariant_tsc(),
-            cpufeat::hypervisor_tsc_khz(),
-        ) {
-            // VirtualBox's KVM provider shows KVM's signature, but its TSC runs
-            // slow, and steadily so, after power-on (#1628's review).
-            cpufeat::DefaultClock::Tsc(_) if virtualbox => {
-                log!("clock: the {r} (VirtualBox's ACPI tables; clock=tsc tries the TSC)");
-                return;
-            }
-            cpufeat::DefaultClock::Tsc(why) => why,
-            cpufeat::DefaultClock::Hpet(why) => {
-                log!("clock: the {r} ({why})");
-                return;
-            }
-        },
-    };
-    try_tsc(why);
 }
 
 /// Switches `nanos` to the TSC if it keeps the right rate against the HPET, and

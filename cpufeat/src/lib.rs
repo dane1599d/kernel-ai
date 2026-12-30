@@ -8,6 +8,7 @@
 #![no_std]
 
 pub mod apic;
+pub mod clock;
 
 /// XCR0 bits for the x87, SSE, AVX (upper ymm), opmask and two ZMM state components.
 pub const XCR0_X87: u64 = 1 << 0;
@@ -430,49 +431,6 @@ pub fn invariant_tsc() -> bool {
     false
 }
 
-/// What the kernel's clock is when the command line names none: the TSC is
-/// tried under KVM, whose every HPET read exits to the host, and kept only if
-/// it settles against the HPET and passes the drift check
-/// (`hpet::select_clock`); everywhere else the HPET. Each with the reason, for
-/// the boot log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DefaultClock {
-    /// Try the TSC, calibrated against the HPET.
-    Tsc(&'static str),
-    Hpet(&'static str),
-}
-
-/// How far a second measured TSC rate `check` is from the first, `rate`, in
-/// parts per million: the kernel's drift check after calibrating.
-pub fn drift_ppm(rate: u64, check: u64) -> u64 {
-    (u128::from(rate.abs_diff(check)) * 1_000_000 / u128::from(rate.max(1))) as u64
-}
-
-/// [`DefaultClock`] from the hypervisor's signature, CPUID's invariant-TSC bit
-/// and the TSC rate the hypervisor reports.
-pub fn default_clock(
-    signature: Option<[u8; 12]>,
-    invariant: bool,
-    reported_khz: Option<u32>,
-) -> DefaultClock {
-    match signature {
-        None => DefaultClock::Hpet("no hypervisor"),
-        Some(sig) if &sig == b"KVMKVMKVM\0\0\0" => match (invariant, reported_khz) {
-            (true, _) => DefaultClock::Tsc("KVM, invariant TSC"),
-            (false, Some(_)) => DefaultClock::Tsc("KVM, the hypervisor reports the TSC's rate"),
-            // QEMU's CPU models often hide the invariant bit, and KVM reports
-            // no rate (P6 G67: GitHub's Xeon 6975P-C runners). The settle and
-            // drift checks stand in for them: such a TSC took a download from
-            // 24.2 to 65.5 MB/s there.
-            (false, None) => DefaultClock::Tsc(
-                "KVM, with no invariant bit or reported rate: kept only on the drift check",
-            ),
-        },
-        Some(sig) if &sig == b"TCGTCGTCGTCG" => DefaultClock::Hpet("TCG, which emulates the TSC"),
-        Some(_) => DefaultClock::Hpet("a hypervisor other than KVM; clock=tsc tries the TSC"),
-    }
-}
-
 /// The TSC's rate in kHz as the hypervisor reports it (CPUID 0x40000010, the
 /// timing leaf VMware and VirtualBox fill), when a hypervisor offers that leaf.
 #[cfg(target_arch = "x86_64")]
@@ -589,48 +547,6 @@ mod tests {
         assert!(n.svm.is_none() && !n.vmx);
         assert_eq!(n.leaf_a, (1, 16, 0, 0x1000_9479));
         assert!(std::format!("{n}").starts_with("vmx=0 svm=0 npt=0 nrips=0 "));
-    }
-
-    #[test]
-    fn the_tsc_is_the_default_only_under_kvm() {
-        let kvm = Some(*b"KVMKVMKVM\0\0\0");
-        assert_eq!(
-            default_clock(kvm, true, None),
-            DefaultClock::Tsc("KVM, invariant TSC")
-        );
-        assert!(matches!(
-            default_clock(kvm, false, Some(2_400_000)),
-            DefaultClock::Tsc(_)
-        ));
-        // Neither bit: still tried, and kept only on the drift check (G67).
-        assert!(matches!(
-            default_clock(kvm, false, None),
-            DefaultClock::Tsc(why) if why.contains("drift check")
-        ));
-        for other in [
-            *b"TCGTCGTCGTCG",
-            *b"Microsoft Hv",
-            *b"VBoxVBoxVBox",
-            *b"VMwareVMware",
-        ] {
-            assert!(matches!(
-                default_clock(Some(other), true, Some(1)),
-                DefaultClock::Hpet(_)
-            ));
-        }
-        assert_eq!(
-            default_clock(None, true, None),
-            DefaultClock::Hpet("no hypervisor")
-        );
-    }
-
-    #[test]
-    fn drift_is_parts_per_million_either_way() {
-        assert_eq!(drift_ppm(2_400_000_000, 2_400_000_000), 0);
-        assert_eq!(drift_ppm(2_400_000_000, 2_400_240_000), 100);
-        assert_eq!(drift_ppm(2_400_000_000, 2_399_760_000), 100);
-        assert_eq!(drift_ppm(2_400_000_000, 2_400_250_000), 104);
-        assert_eq!(drift_ppm(0, 5), 5_000_000);
     }
 
     #[test]

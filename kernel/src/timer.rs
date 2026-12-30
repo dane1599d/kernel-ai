@@ -1,5 +1,6 @@
-//! The tick from the local APIC timer in one-shot mode: 1 kHz, or the rate `hz=`
-//! on the command line gives (100 to 1000).
+//! The tick from the local APIC timer in one-shot mode: 1 kHz, 250 Hz under
+//! VirtualBox, or the rate `hz=` on the command line gives (100 to 1000;
+//! [`cpufeat::clock::tick_hz`]).
 //!
 //! Each tick re-arms the timer for an absolute deadline measured on the kernel
 //! clock (the TSC or the HPET, see `hpet`), so interrupt latency never
@@ -7,17 +8,12 @@
 //! will later allow tickless idle, but not as it stands: the hardware watchdog
 //! is petted only once every online CPU has ticked ([`crate::watchdog`]), so
 //! an idle CPU that stopped ticking would reset a healthy trial; tickless idle
-//! must have `watchdog::on_tick` skip idle CPUs first. Under VirtualBox on Hyper-V every tick costs two
-//! exits to VirtualBox's local APIC emulation, and 8 vCPUs ticking at 1 kHz leave
-//! the guest a few percent of its CPU time; `cargo xtask vbox` boots with `hz=250`.
+//! must have `watchdog::on_tick` skip idle CPUs first.
 
 use crate::{apic, hpet, log, percpu};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// The default tick rate, and the range `hz=` may pick from.
-pub const HZ: u64 = 1000;
-const MIN_HZ: u64 = 100;
-static RATE_HZ: AtomicU64 = AtomicU64::new(HZ);
+static RATE_HZ: AtomicU64 = AtomicU64::new(cpufeat::clock::HZ);
 
 /// The tick rate in use.
 pub fn rate_hz() -> u64 {
@@ -55,13 +51,9 @@ pub fn init_ap() {
 /// Calibrates the local APIC timer against the HPET (or the PM timer standing
 /// in for it) and starts ticking.
 /// Interrupts must still be disabled.
-pub fn init() -> Result<(), &'static str> {
-    let asked = crate::cmdline()
-        .split_whitespace()
-        .find_map(|word| word.strip_prefix("hz=")?.parse::<u64>().ok());
-    if let Some(hz) = asked {
-        RATE_HZ.store(hz.clamp(MIN_HZ, HZ), Ordering::Relaxed);
-    }
+pub fn init(on: cpufeat::clock::Machine) -> Result<(), &'static str> {
+    let hz = cpufeat::clock::tick_hz(crate::cmdline(), on);
+    RATE_HZ.store(hz, Ordering::Relaxed);
     apic::timer_configure();
     apic::timer_start(u32::MAX);
     let mut points = [(0, 0); CALIBRATION_WINDOWS + 1];
