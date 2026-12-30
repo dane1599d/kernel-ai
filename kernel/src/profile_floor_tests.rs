@@ -105,8 +105,13 @@ fn room() -> u64 {
 }
 
 pub fn check() -> Result<(), &'static str> {
-    wait("desktop, the shell and llm", || {
-        desktop_shows() && !process::named("shell").is_empty() && !process::named("llm").is_empty()
+    // The shell asks `updated` for the model's name as it starts, and that
+    // starts `updated`, whose quota comes out of the room measured below.
+    wait("desktop, the shell, llm and updated", || {
+        desktop_shows()
+            && ["shell", "llm", "updated"]
+                .iter()
+                .all(|name| !process::named(name).is_empty())
     })?;
     let (app, service) = (
         spawn(APP, cap::SERVE)?,
