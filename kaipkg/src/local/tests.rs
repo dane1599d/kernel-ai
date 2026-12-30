@@ -375,6 +375,24 @@ fn a_build_installs_from_local_as_a_generation_and_a_rebuild_replaces_it() {
     let ours = shas(&mut vol, &key, PROVIDED).unwrap();
     let back = store::generation(&mut vol, 4).unwrap().packages;
     assert_eq!((ours.len(), ours.contains(&back[0].sha)), (2, true));
+    // The build undone installs again, its very bytes, with nothing signed
+    // again; other bytes at its version do not.
+    let before = vol.files().clone();
+    let undone = artifact("hello", "0.0.2", "int y;\n");
+    let later = Time(NOW.0 + 1);
+    assert!(publish(&mut vol, &key, &undone, &[], PROVIDED, later).is_ok());
+    assert_eq!(*vol.files(), before);
+    let other = artifact("hello", "0.0.2", "int z;\n");
+    assert!(publish(&mut vol, &key, &other, &[], PROVIDED, later).is_err());
+    assert_eq!(build(&mut vol, "0.0.2", "int y;\n"), 5);
+    assert_eq!(installed(&mut vol, 5), ["hello 0.0.2"]);
+    let mut cx = Ctx {
+        vol: &mut vol,
+        ledger: &mut NoLedger,
+        now: NOW,
+        action: 1,
+    };
+    assert_eq!(store.rollback(&mut cx, 4), Ok(6));
     // With no room left, only builds not installed make some, and of those let
     // go the oldest is forgotten, though not hello 0.0.1, which is installed.
     let hello = back[0].sha;
@@ -384,6 +402,11 @@ fn a_build_installs_from_local_as_a_generation_and_a_rebuild_replaces_it() {
     }
     let past = past(&mut vol).unwrap();
     assert_eq!((past.len(), past[0]), (MAX_LET_GO, hello));
+    // Its 0.0.2 was dropped too, and the next build is still a newer one.
+    assert_eq!(
+        next(&mut vol, Some(&key), PROVIDED, "hello"),
+        Ok(Version::new(0, 0, 2))
+    );
 }
 
 /// The longest `local` and `switch-back` lines fit [`MAX_REQUEST`].

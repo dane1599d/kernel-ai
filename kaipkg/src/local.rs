@@ -17,10 +17,11 @@
 //!   a signed package.
 //! - **Versions:** the artifact's own, from its manifest's world
 //!   (`app:<name>/<world>@<version>`, as the packer reads one), newer than the
-//!   build it replaces; [`next`] proposes one. The manifest's label carries the
-//!   same version with dashes (`0-0-3`), so the two cannot disagree. `local`
-//!   holds the newest build of each name only, and remembers the SHA-256 of
-//!   those it let go of ([`shas`]): an undo can bring one back.
+//!   build it replaces; [`next`] proposes one. The very build `local` holds is
+//!   published already, so an undone install can be made again. The manifest's
+//!   label carries the same version with dashes (`0-0-3`), so the two cannot
+//!   disagree. `local` holds the newest build of each name only, and remembers
+//!   the SHA-256 of those it let go of ([`shas`]): an undo can bring one back.
 //! - **Only apps that ask for nothing:** an app's artifact has a `kai.app`
 //!   naming it (ADR 0001 D9) with no `use` or `expose`, and a `kai.actions` with
 //!   no rows and no `effects` (ADR 0012 D7). A build on plain `kai:app/component`
@@ -110,7 +111,8 @@ pub struct Published {
 type Build = (Header, String, Vec<u8>);
 
 /// The version the next build of `name` takes unless the user names one: one
-/// patch past the newest build `local` holds, or `0.0.1`. `key` is the device
+/// patch past the newest of the build `local` holds and the one installed,
+/// which `local` may have dropped for room, or `0.0.1`. `key` is the device
 /// key ([`saved_key`]); with none, `local` holds nothing yet.
 pub fn next(
     vol: &mut dyn Volume,
@@ -122,21 +124,27 @@ pub fn next(
         Some(key) => verified(vol, key, provided)?,
         None => Vec::new(),
     };
-    Ok(
-        match held.iter().find(|(header, _, _)| header.name == name) {
-            Some((old, _, _)) => {
-                Version::new(old.version.major, old.version.minor, old.version.patch + 1)
-            }
-            None => Version::new(0, 0, 1),
-        },
-    )
+    let current = store::current(vol).and_then(|n| store::generation(vol, n));
+    let installed = current.map_or_else(|_| Vec::new(), |g| g.packages);
+    let held = held
+        .iter()
+        .map(|(header, ..)| (&header.name, header.version));
+    let newest = held
+        .chain(installed.iter().map(|p| (&p.name, p.version)))
+        .filter(|(held, _)| *held == name)
+        .map(|(_, version)| version)
+        .max();
+    Ok(newest.map_or(Version::new(0, 0, 1), |v| {
+        Version::new(v.major, v.minor, v.patch + 1)
+    }))
 }
 
 /// `artifact`, an app `cc build` wrote, as a package in `local`, signed by
 /// `key`: named and versioned by its manifest, refused if `taken` holds that
 /// name, the version is not newer than the build it replaces, or it asks for
-/// anything. The builds that verified are written again with it, in one action,
-/// so a crash leaves the old repository or the new.
+/// anything. The very build `local` holds is left as it is. The builds that
+/// verified are written again with a new one, in one action, so a crash leaves
+/// the old repository or the new.
 pub fn publish(
     vol: &mut dyn Volume,
     key: &Key,
@@ -170,9 +178,21 @@ pub fn publish(
     }
     is_app(artifact, &name)?;
     declares_nothing(parsed.actions, &name)?;
+    let text = format!(
+        "kai-package 1\nname {name}\nversion {version}\nkind app\nsummary {SUMMARY}\n\
+         licence {}\nworld {WORLD}\ndepends kai:app ^0.1\n",
+        manifest.licence
+    );
+    let header = Header::parse(&text)?;
+    let bytes = bundle::build(&[(HEADER, text.as_bytes()), (ARTIFACT, artifact)]);
     let mut held = verified(vol, key, provided)?;
     let mut gone = Vec::new();
     if let Some(at) = held.iter().position(|(header, _, _)| header.name == name) {
+        // The same bytes again: an undo or a remove took it out, and only the
+        // install is made again.
+        if held[at].2 == bytes {
+            return Ok(Published { name, version });
+        }
         let old = held[at].0.version;
         if version <= old {
             return Err(format!(
@@ -181,13 +201,6 @@ pub fn publish(
         }
         gone.push(sha256(&held.remove(at).2));
     }
-    let text = format!(
-        "kai-package 1\nname {name}\nversion {version}\nkind app\nsummary {SUMMARY}\n\
-         licence {}\nworld {WORLD}\ndepends kai:app ^0.1\n",
-        manifest.licence
-    );
-    let header = Header::parse(&text)?;
-    let bytes = bundle::build(&[(HEADER, text.as_bytes()), (ARTIFACT, artifact)]);
     let full = |held: &[Build]| {
         let total: usize = held.iter().map(|(_, _, bytes)| bytes.len()).sum();
         held.len() >= MAX_BUILDS || total + bytes.len() > MAX_BYTES
