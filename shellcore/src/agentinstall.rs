@@ -30,6 +30,7 @@
 use crate::actions::Pending;
 use crate::actlog::{Change, Entry, Form, State};
 use crate::goalrows::Asked;
+use crate::planned::Need;
 use crate::tiers::Tier;
 use crate::{Reply, Shell};
 use agentabi::consent::{Decision, Why};
@@ -290,6 +291,10 @@ impl Shell {
             // Not an agent. Any other refusal is pkg's to tell (r242).
             Ok(Err(why)) if why.starts_with("no agent called") => return Ok(None),
             Ok(Err(why)) => return Err(why),
+            // No `pkg` in the plan (no data disk): nothing is installed here.
+            Err(_) if matches!(self.host.planned(Need::Service("pkg")), Ok(Some(_))) => {
+                return Ok(None);
+            }
             Err(why) => {
                 return Err(format!(
                     "this version of Kernel AI installs no packages but agents, and pkg did not \

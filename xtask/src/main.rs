@@ -28,7 +28,7 @@
 //! cargo xtask fs mkfs|import|ls|cat|check|replay ...   (kaifs data disks on the host, no WSL; see fs/mod.rs)
 //! cargo xtask release-image [--test-root] [--out PATH]   (the release image and its NOTICES.txt; release.yml runs it)
 //! cargo xtask image-hashes list IMAGE | compare LABEL=LISTING...   (the release image's hashes by partition and file, for repro.yml; see image_hashes.rs)
-//! cargo xtask release-boot --image PATH --model PATH [--accel kvm|tcg] [--timeout SECS]   (boots a --test-root image, imports the model and asks it; see release_boot.rs)
+//! cargo xtask release-boot --image PATH --model PATH [--accel kvm] [--timeout SECS]   (boots a --test-root image, imports the model and asks it; see release_boot.rs)
 //! cargo xtask release-repo prepare|prepare-timestamp|assemble [--dir DIR] | check   (the founder-signed release/pkgrepo; see release_repo/mod.rs)
 //! cargo xtask release notes [REV]   (a Markdown draft of the release notes from the pins; see release_notes.rs)
 //! cargo xtask release check [REV]   (the v0.1 checklist lines a machine checks, each met, missing or the founder's; see release_check.rs)

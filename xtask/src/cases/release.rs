@@ -7,9 +7,8 @@
 //! `kai-a` and `kai-b` and resets (`release_boot.rs` lets the VM restart),
 //! then on `kai-a` the desk comes up, Ctrl+Alt+F12
 //! gives the console the screen (the keys wait for `slots: up in kai-a`, a
-//! line only that boot prints, since R's own supervisor can print
-//! `desktop: claimed` just before its reset and keys sent then reach `kai-a`
-//! before its display claim, where they are lost with no log line), `models import` asks once, and `y` allows
+//! line only that boot prints, and after its display claim: keys sent before
+//! that are lost with no log line), `models import` asks once, and `y` allows
 //! it. The import line, with the model's id, hash and length, is added by
 //! `release_boot.rs` from the catalog.
 //!
@@ -58,15 +57,10 @@ const TO_CONSOLE: &[&str] = &["~1000", "ctrl-alt-f12"];
 const ALLOW: &[&str] = &["~1000", "y"];
 const RESTART: &[&str] = typed!("restart\n");
 
-/// "models import" and Enter.
-const MODELS_IMPORT: &[&str] = &[
-    "~2000", "m", "o", "d", "e", "l", "s", "spc", "i", "m", "p", "o", "r", "t", "ret",
-];
-
 /// Every stage of keys, after the line it waits for.
 const STEPS: &[(&str, &[&str])] = &[
     (KAI_A_UP, TO_CONSOLE),
-    (AT_CONSOLE, MODELS_IMPORT),
+    (AT_CONSOLE, typed!("models import\n")),
     (ASKED, ALLOW),
     ("updated: imported ", typed!("models use qwen3-0.6b\n")),
     ("= Done: the next restart uses it", RESTART),

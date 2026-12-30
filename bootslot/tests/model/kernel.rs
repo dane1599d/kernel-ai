@@ -28,6 +28,8 @@ pub struct Kernel {
     pub arm_writes: fn(Option<Slot>, Slot, OneShot, Step) -> ArmDone,
     /// [`bootslot::r_boots`]: what R arms.
     pub r_boots: fn(&mut Nv) -> InR,
+    /// [`bootslot::start_again`]: what a restart the person asks for in R arms.
+    pub start_again: fn(&mut Nv) -> Option<Slot>,
     /// [`bootslot::commits_at_up`]: whether *up* commits with no probation.
     pub commits_at_up: fn(&Record, Slot) -> bool,
     /// [`bootslot::may_set`]: BOOTREC_SET's refusals.
@@ -56,6 +58,7 @@ pub const REAL: Kernel = Kernel {
     fault_writes: |record, one_shot| bootslot::fault_writes(record, one_shot),
     arm_writes: |armed, next, one_shot, record| bootslot::arm_writes(armed, next, one_shot, record),
     r_boots: bootslot::r_boots,
+    start_again: bootslot::start_again,
     commits_at_up: bootslot::commits_at_up,
     may_set: bootslot::may_set,
     rebase: bootslot::rebase,

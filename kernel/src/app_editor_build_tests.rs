@@ -80,7 +80,7 @@ pub fn check() -> Result<(), &'static str> {
     // The marker is durable once written, but `pkg` syncs it next, and an action of
     // the kernel's begun first would make that sync Busy.
     threads::sleep_ms(SYNC_MS);
-    write_sources()?;
+    write_sources(&["hello"])?;
     desktop_and_editor()?;
     log!(
         "app-editor-build: the editor says {}",
@@ -88,7 +88,7 @@ pub fn check() -> Result<(), &'static str> {
     );
     open_the_source()?;
     build_from_the_editor()?;
-    let label = wait_up("0.0.1")?;
+    let label = wait_up("hello", "0.0.1")?;
     log!("app-editor-build: hello 0.0.1 runs as {label}");
     let undone = shell("undo")?;
     if !undone.contains("packages back to generation 1") {

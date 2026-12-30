@@ -261,7 +261,8 @@ impl<'a> World<'a> {
     }
 }
 
-fn kebab(part: &str) -> bool {
+/// Whether `part` is a WIT name: words between dashes, each from a letter on.
+pub fn kebab(part: &str) -> bool {
     part.split('-').all(|word| {
         word.as_bytes()
             .first()

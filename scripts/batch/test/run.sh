@@ -793,7 +793,7 @@ rm -f "$T/stop-on-sleep"
 check "second time in a row: unlabelled"      'grep -q "#1 failed alone: no failure could be read from the run, twice in a row" "$L" && [ ! -s "$T/prs/1/labels" ] && grep -q "pr comment 1 .*twice in a row" "$T/gh.log"'
 
 # A sourced file that stops early (a syntax error) must not pass unnoticed.
-for f in startup.sh unlabel.sh; do . "$HERE/$f" || { echo "FAIL $f did not run to its end"; fails=$((fails+1)); }; done
+for f in startup.sh unlabel.sh colour.sh; do . "$HERE/$f" || { echo "FAIL $f did not run to its end"; fails=$((fails+1)); }; done
 
 echo "branches left: $(branches)"
 [ $fails = 0 ] && echo "all batcher tests pass" || { echo "$fails batcher test(s) failed"; exit 1; }

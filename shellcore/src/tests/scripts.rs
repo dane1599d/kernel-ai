@@ -529,6 +529,18 @@ fn a_for_loop_over_a_list_and_floor_run() {
 }
 
 #[test]
+fn rusts_names_for_upper_and_lower_case_run_the_first_time() {
+    let script = "let name = processes()[0].name;\n\
+                  print(name.to_uppercase() + \" \" + \"ABC\".to_lowercase());";
+    let (host, mut shell) = with_answers(vec![answer(script, "Prints a name in capitals.")]);
+    assert_eq!(
+        ran(&shell.eval("? the first service in upper case")),
+        "LLM abc\n"
+    );
+    assert_eq!(host.script_requests.borrow().len(), 1);
+}
+
+#[test]
 fn fixed_writes_decimals_with_leading_zeros() {
     let script = "print(fixed(4021, 3) + \" \" + fixed(-5, 2) + \" \" + fixed(7, 0) + \" \" + fixed(123, 1));";
     let (_host, mut shell) = with_answers(vec![answer(script, "Prints seconds.")]);

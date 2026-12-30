@@ -151,9 +151,10 @@ pub enum Inverse {
     /// which asks, takes a copy away (`Shell::revert_entry`).
     Refused { n: u64 },
     /// An inverse this shell cannot read, as `/system/log` holds it: one a
-    /// newer shell wrote, read back after a slot rollback. It has no undo
-    /// here, and is written back word for word, so the newer shell finds it
-    /// again once the slot moves forward.
+    /// newer shell wrote, read back after a slot rollback, or an older one of
+    /// a kind no longer made. It has no undo here, and is written back word
+    /// for word, so the newer shell finds it again once the slot moves
+    /// forward.
     Unread(Raw),
 }
 

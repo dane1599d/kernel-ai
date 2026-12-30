@@ -14,7 +14,8 @@ use std::rc::Rc;
 pub struct State {
     pub record: Option<Key>,
     pub one_shot: Option<u8>,
-    /// Boots of each system slot while it was a trial, since it was staged.
+    /// Boots of each system slot while it was a trial, since it was staged, or
+    /// since R moved to it as the other copy of a kept release ([`Tag::Copy`]).
     pub spent: [u8; 3],
     /// What [`spent`](State::spent) may reach.
     pub budget: [u8; 3],
@@ -434,8 +435,8 @@ fn outcomes(
     let (plans, meant) = match (slot, record) {
         (Slot::R, _) => r_plans(k, record, disk),
         // NoRecord: nothing is written, so R installs next.
-        (_, None) => (vec![vec![]], None),
-        (_, Some(record)) => (plans(k, slot, record), None),
+        (_, None) => (vec![vec![]], vec![]),
+        (_, Some(record)) => (plans(k, slot, record), vec![]),
     };
     let faults = slot != Slot::R && record.is_some();
     let start = State {
@@ -480,8 +481,9 @@ fn outcomes(
             // The boot ends here: power lost, a reset, or a fault the
             // firmware must not record.
             let mut end = now;
-            if let Some(meant) = &meant {
-                end.spared = end.one_shot.is_some() && end.record != Some(key(meant));
+            if !meant.is_empty() {
+                let stored = meant.iter().any(|m| end.record == Some(key(m)));
+                end.spared = end.one_shot.is_some() && !stored;
                 // Rule 8: R's boot that ran to its end (a reset, or staying
                 // up) leaves no one-shot its record did not count.
                 assert!(

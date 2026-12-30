@@ -27,7 +27,8 @@
 //!   as <label>`. Only signed packages: never a file.
 //! - `agent-remove <name>`: an installed agent's package removed as a new
 //!   generation, and the agent withdrawn. `ok generation <n> from <parent>`.
-//!   The shell's undo is `switch-back`, then `agent-run`.
+//!   The shell's undo is `switch-back`, then `agent-run`. `app-remove <name>`
+//!   is the same for an app built here, which `switch-back` alone undoes.
 //! - `agent-list`: each agent the current generation installs, by its
 //!   header's kind, as `<name> <sha256>` lines after `ok`: what the shell
 //!   reconciles its roster with at start (P4c-1).
@@ -181,12 +182,17 @@ pub(crate) fn install_signed(vol: &mut Vol, rest: &str) -> Result<String, String
     }
 }
 
-/// `agent-remove <name>`.
-pub(crate) fn remove(vol: &mut Vol, name: &str) -> Result<String, String> {
+/// `agent-remove <name>`, or, for an `app` built here, `app-remove <name>`.
+pub(crate) fn remove(vol: &mut Vol, name: &str, app: bool) -> Result<String, String> {
     // By its header's kind, not the full check: an agent a newer check
     // refuses can still be removed.
-    if !stored(vol, name)?.is_some_and(|object| is_agent(&object)) {
-        return Err(format!("{name} is not an installed agent"));
+    let removable = stored(vol, name)?.is_some_and(|object| match app {
+        true => super::built_here(vol).contains(&kaipkg::sha256(&object)),
+        false => is_agent(&object),
+    });
+    if !removable {
+        let what = if app { "app built here" } else { "agent" };
+        return Err(format!("{name} is not an installed {what}"));
     }
     let store = Store::default();
     let mut ledger = NoLedger;

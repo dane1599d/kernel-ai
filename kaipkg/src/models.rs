@@ -115,7 +115,7 @@ pub struct Checked {
     pub embedders: Vec<Model>,
     pub refused: Vec<(String, String)>,
     /// Each model's chunk list the role signs: the GGUF's SHA-256 and the
-    /// list's target, whose length and hash the fetched list is held to.
+    /// list's target, whose length and hash the image's copy is held to.
     pub chunks: Vec<(Sha, TargetFile)>,
 }
 

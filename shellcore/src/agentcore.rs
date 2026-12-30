@@ -297,7 +297,7 @@ impl Shell {
         // An option no row backs ("increase CPU frequency") is not offered.
         let options: Vec<&str> = options
             .into_iter()
-            .filter(|option| crate::abilities::backed(option))
+            .filter(|option| crate::abilities::backed(option, |row| self.never_works(row)))
             .collect();
         self.record(id, request, "", "asked the user to clarify");
         self.clarifying = Some((id, request.to_string()));
@@ -398,7 +398,14 @@ impl Shell {
             let why = "a restart is typed by the person: restart";
             return self.refuse(id, request, call, Why::Unknown, why);
         }
-        if let Some(why) = self.unplanned(row.name, &text_arg(call, "name")) {
+        // A placeholder names no app yet: which one is asked below, where any
+        // app could open.
+        let name = text_arg(call, "name");
+        let named = match crate::guard::placeholder(&name, request) {
+            true => "",
+            false => name.as_str(),
+        };
+        if let Some(why) = self.unplanned(row.name, named) {
             return self.cannot(id, request, call, &why);
         }
         let (row, subject) = match self.target(id, request, row, call) {

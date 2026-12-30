@@ -2,6 +2,7 @@
 
 use super::updated::updated_words;
 use super::{ActCase, SelfTest};
+use crate::app_build_tests::Boot as AppBuild;
 use alloc::format;
 use alloc::string::String;
 
@@ -26,7 +27,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentNetFetch
             | SelfTest::AgentPkgInstall
             | SelfTest::AgentMirrorInstall
-            | SelfTest::AppBuild { .. }
+            | SelfTest::AppBuild(_)
             | SelfTest::Scripts
             | SelfTest::Act(_)
             | SelfTest::Live
@@ -149,11 +150,15 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::DeskTour
             | SelfTest::FounderWalk
             | SelfTest::PaneStates
+            | SelfTest::AppBuild(AppBuild::Allow | AppBuild::Again)
     ) {
         let files = crate::block::has_partition(diskmap::KAI_DATA_TYPE);
         let mut plan = kabi::plan::system::plan(&crate::llm::plan_line(), files);
         if matches!(test, SelfTest::FounderWalk | SelfTest::PaneStates) {
             plan = crate::founder_walk_tests::plan(&plan);
+        }
+        if let Some(words) = crate::slots::recovery::words() {
+            plan = plan.replace("\ndesktop ", &format!("\ndesktop recovery={words} "));
         }
         if let Some(edit) = crate::build_service::plan_line() {
             plan.push('\n');
@@ -204,7 +209,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
         SelfTest::AgentNetFetch => crate::agent_net_fetch_tests::plan(),
         SelfTest::AgentPkgInstall => crate::agent_pkg_install_tests::plan(),
         SelfTest::AgentMirrorInstall => crate::agent_mirror_tests::plan(),
-        SelfTest::AppBuild { .. } => crate::app_build_tests::plan(),
+        SelfTest::AppBuild(_) => crate::app_build_tests::plan(),
         SelfTest::AppEditorBuild => crate::app_editor_build_tests::plan(),
         SelfTest::Edit | SelfTest::Manifest | SelfTest::ManifestGood => {
             let mut plan = match test {
@@ -251,7 +256,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::AgentNetFetch
             | SelfTest::AgentPkgInstall
             | SelfTest::AgentMirrorInstall
-            | SelfTest::AppBuild { .. }
+            | SelfTest::AppBuild(_)
             | SelfTest::AppEditorBuild
     ) {
         // The file system service starts before the shell, once there is a
@@ -579,6 +584,10 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
     ) {
         plan.push('\n');
         plan.push_str(crate::quota_tests::APPS);
+    }
+    if test == SelfTest::AgentQuota {
+        plan.push('\n');
+        plan.push_str(crate::quota_tests::GOALS_LINE);
     }
     // Settings, started on demand, whose route is `desktop`.
     if test == SelfTest::MemSettings {

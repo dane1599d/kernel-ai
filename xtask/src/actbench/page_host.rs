@@ -193,8 +193,8 @@ impl Host for PageHost {
     }
 
     /// Everything is planned, so a call a page steered goes as far as it can.
-    fn planned(&self, _: shellcore::Need<'_>) -> Result<bool, String> {
-        Ok(true)
+    fn planned(&self, _: shellcore::Need<'_>) -> Result<Option<String>, String> {
+        Ok(None)
     }
 
     fn pkg(&self, request: &str) -> Result<String, String> {

@@ -53,7 +53,7 @@ Host gates in CI: hostile tests through `testkit/hostile.rs` for every new parse
 | S12-1 passed, for `c>` | Met: closed PR #73, verdict pass under KVM, release build (200-line prelude p50 41-44 ms; 1,000-line p50 191-211 ms; compiler peak 1,152 KiB; Kai C 13-15x faster than Rhai AST). `cc`'s plan line becomes `pages=3680` |
 | S12-2 passed, for model-written C only | Not run. It runs in P4 (section 5) and gates task 14 alone |
 | ADR 0012 approved (batch 3) | Met: accepted 2026-10-22 |
-| P1's `pkg_*` rows and RAM generations | Met: #100 (`pkg-local` case) |
+| P1's `pkg_*` rows and RAM generations | Met then: #100. The generations are on disk now (`pkg-store` case), and the RAM ones are gone |
 | Notes as `app:notes@1.0.0` with `kai.actions` rows | Met: #98 |
 | `wasihost` and `kailink` | Met: #78, #80. `promptcore` (P2 beside, lane T) is not on main |
 | `kaituf` (spike S08-3 with S11-1) | Not run; no `kaituf/` on main. Lane U's P2 beside item. Task 1 needs it |

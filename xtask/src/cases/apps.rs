@@ -22,6 +22,20 @@ pub(super) const WINDOW_AND_FS_MIB: u64 = 1024;
 /// fs, pkg, the model, cc, desktop, the shell and the built app's window
 /// together pass the default 512 MiB guest's page budget, as `c-build`'s do.
 const APP_BUILD_MIB: u64 = 1024;
+/// The shipped plan (`desk-default`'s size) and four built apps, 32 MiB each.
+const SHIPPED_MIB: u64 = 2048;
+
+/// `app-build`'s next boot, on the disk it left with four built apps.
+const APP_BUILD_AGAIN: TestCase = TestCase {
+    expect: &[
+        "app-build-again: the four apps installed before the reboot run again",
+        "app-build-again: remove ended chess, and undo started it again",
+    ],
+    data: Some(DATA),
+    memory_mib: Some(SHIPPED_MIB),
+    min_timeout: Some(Duration::from_secs(300)),
+    ..case("app-build (boot 2)", "test=app-build-again")
+};
 
 pub(super) const CASES: &[TestCase] = &[
     // P4 task 4: the AI types into the Terminal app, a person's Enter runs the line
@@ -124,15 +138,19 @@ pub(super) const CASES: &[TestCase] = &[
         import: Some(Fixture::Gguf2),
         ..case("app-models", "test=app-models")
     },
-    // "Kai builds apps" end to end with the mock model
+    // "Kai builds apps" end to end with the mock model, on the shipped plan
     // (`kernel/src/app_build_tests.rs`): a typed line calls `app_build`, llm
     // runs the `c-app-1` round as a job, the mock answers with the card's
     // shopping list, and the shell builds and tries it in the background.
     // Its install card opens by itself; `y y` (the card's two-step Allow)
     // installs it from `local` as generation 2 and its window opens, and
-    // `undo` removes it while its source stays.
+    // `undo` removes it while its source stays; `install it` and `y y` install
+    // it again, until another `undo`. Four more built apps then fill the plan's
+    // line for them, one with a name like `pkg`'s and a fifth are
+    // refused, a new version of one takes its place until `undo`, and the next
+    // boot starts the four again.
     TestCase {
-        keys: &[&["~600", "y", "y"]],
+        keys: &[&["~600", "y", "y"], &["~600", "y", "y"]],
         expect: &[
             "pkg: generation 1 starts no app from a package",
             "app-build: the line started building shopping in the background",
@@ -146,17 +164,27 @@ pub(super) const CASES: &[TestCase] = &[
             "pkg: switched back from generation 2 to 1's packages as generation 3",
             "pkg: ended, undone: shopping as p-",
             "app-build: undo removed shopping, and its source stays in /home/user/apps/shopping/",
+            "app-build: install it put the undone shopping 0.0.1 back in, and undo took it out again",
+            "app-build: four built apps run, and a fifth and one named like pkg were refused with what to do",
+            // Snake, which was stopped, when chess 0.0.2 went in.
+            "it was stopped or could not run, so it stays closed",
+            "app-build: chess 0.0.2 ran in 0.0.1's place, undo ran 0.0.1 again, and snake, stopped, stayed closed",
         ],
         data: Some(DATA),
-        memory_mib: Some(APP_BUILD_MIB),
-        min_timeout: Some(Duration::from_secs(600)),
+        memory_mib: Some(SHIPPED_MIB),
+        min_timeout: Some(Duration::from_secs(900)),
+        then: Some(&APP_BUILD_AGAIN),
         ..case("app-build", "test=app-build")
     },
     // The same build ending on the card's Deny (`n`, at once): nothing is
-    // installed or started, and the source stays.
+    // installed or started, and the source stays. Its plan has the line for
+    // built apps and none for the image's: a repository's package does not
+    // start on it.
     TestCase {
         keys: &[&["~600", "n"]],
         expect: &[
+            "pkg: notes 1.0.0 is installed and not started from generation 1: this system plans no service for it",
+            "pkg: generation 1 starts no app from a package",
             "app-build-deny: the line started building shopping in the background",
             "card: the shell's waiting card goes to desktop",
             "app-build-deny: shopping 0.0.1 was built and tried, and its install card opened by itself on desktop; nothing is installed",
