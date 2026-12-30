@@ -126,20 +126,48 @@ fn the_package_version_pkg_names_skips_probation_so_the_withdrawn_one_never_answ
     assert_eq!(ledger(&kernel).active(), Some(new.as_str()));
 }
 
+/// A build as `cc` makes one: its version in its world too.
+const OLD: super::fake::Spec = super::fake::Spec {
+    world: "app:counter/counter@0.0.1",
+    ..super::fake::Spec::new("0-0-1", 1)
+};
+const NEW: super::fake::Spec = super::fake::Spec {
+    world: "app:counter/counter@0.0.2",
+    ..super::fake::Spec::new("0-0-2", 1)
+};
+
+/// A host started by `pkg` on `label`, after `adds` more counts.
+fn runs(kernel: &super::Kernel, pid: u64, label: &str, adds: usize) -> alloc::string::String {
+    let mut host = host_with(kernel, pid, &alloc::format!("version={label}"));
+    for _ in 0..adds {
+        call(&mut host, "add");
+    }
+    let count = call(&mut host, "get");
+    assert_eq!(ledger(kernel).active(), Some(label), "{count}");
+    count
+}
+
 #[test]
-fn a_package_version_that_fails_its_checks_leaves_the_old_one_serving() {
+fn an_update_undone_runs_the_older_package_version_with_the_state() {
     let kernel = kernel(&[]);
-    let old = add_package(&kernel, V1);
-    let new = add_package(&kernel, super::broken("2", super::fake::Bug::SelfTest));
-    let settings = |label: &str| alloc::format!("version={label}");
-    let mut first = host_with(&kernel, 10, &settings(&old));
-    call(&mut first, "add");
-    drop(first);
-    let mut second = host_with(&kernel, 11, &settings(&new));
-    assert_eq!(call(&mut second, "get"), "ok 1 schema 1");
-    let ledger = ledger(&kernel);
-    assert_eq!(
-        (ledger.active(), ledger.counters.rollbacks),
-        (Some(old.as_str()), 1)
-    );
+    let (old, new) = (add_package(&kernel, OLD), add_package(&kernel, NEW));
+    assert_eq!(runs(&kernel, 10, &old, 1), "ok 1 schema 1");
+    assert_eq!(runs(&kernel, 11, &new, 1), "ok 2 schema 1");
+    assert_eq!(runs(&kernel, 12, &old, 0), "ok 2 schema 1");
+}
+
+#[test]
+fn a_package_version_that_cannot_take_the_state_starts_empty_and_the_old_one_never_serves() {
+    let failing = super::fake::Spec {
+        bug: super::fake::Bug::HealthAt(2),
+        ..NEW
+    };
+    let kernel = kernel(&[]);
+    let (old, new) = (add_package(&kernel, OLD), add_package(&kernel, failing));
+    assert_eq!(runs(&kernel, 10, &old, 2), "ok 2 schema 1");
+    assert_eq!(runs(&kernel, 11, &new, 0), "ok 0 schema 1");
+    assert_eq!(ledger(&kernel).counters.rollbacks, 1);
+    // Having failed once does not cost it the state it can take.
+    assert_eq!(runs(&kernel, 12, &old, 1), "ok 1 schema 1");
+    assert_eq!(runs(&kernel, 13, &new, 0), "ok 1 schema 1");
 }

@@ -312,8 +312,9 @@ pub trait Host {
     fn packages(&self) -> Result<Vec<Package>, String> {
         Err(String::from("there is no pkg service here"))
     }
-    /// Whether this system runs what a row needs (`planned`).
-    fn planned(&self, need: Need<'_>) -> Result<bool, String> {
+    /// Why this system does not run what a row needs (`planned`), empty if
+    /// that is all there is to say; `None` when it does.
+    fn planned(&self, need: Need<'_>) -> Result<Option<String>, String> {
         crate::planned::asked(self, need)
     }
     /// Seconds since 1970 UTC from the kernel's clock (`CLOCK_NOW`), or `None`

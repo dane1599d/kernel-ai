@@ -33,6 +33,16 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// `run-local <name> version=<label>`: a [`Run`] of a package `pkg` holds
+    /// from its `local` repository ([`check_run_local`]).
+    pub fn parse_local(text: &'a str) -> Option<Self> {
+        Self::parse_verb(text, "run-local")
+    }
+
+    pub fn encode_local(self) -> String {
+        format!("run-local {} version={}", self.name, self.version)
+    }
+
     /// `withdraw <name> version=<label>`: the holder of `/system/pkg` took
     /// package version `label` of `start=pkg` service `name` back out of the
     /// current generation (an undo), so the app ends if it runs that version,
@@ -476,6 +486,8 @@ pub fn check_run_name(
         .ok_or(NOT_PLANNED)?;
     match services[index].0.start {
         Start::Pkg => Ok(index),
+        // Only for what `pkg` says is `local`'s ([`check_run_local`]).
+        Start::Local => Err(NOT_PLANNED),
         Start::Boot | Start::Demand => Err(NOT_FROM_PKG),
     }
 }

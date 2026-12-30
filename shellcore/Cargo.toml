@@ -48,6 +48,8 @@ comp-settings-window = { path = "../apps/settings-window" }
 editcore = { path = "../editcore" }
 # A held request given back twice runs once, on desktop's own queues (#938).
 deskcore = { path = "../deskcore" }
+# Which apps the shipped plan opens is the supervisor's own answer.
+supervise = { path = "../supervise" }
 
 [features]
 # Rhai Grain, the bytecode VM, for `Exec::Grain` (ADR 0012 D9; off until S12-3 passes).

@@ -41,7 +41,7 @@ const NOT_BY_AGENTS: &str = "an agent may not install or remove agents";
 
 impl Shell {
     /// A remove of `names` when it is one packaged agent: `None` for anything
-    /// else, which P1's packages remove. `runs` is false for a call that
+    /// else, which may be an app Kai built (`appinstall`). `runs` is false for a call that
     /// would ask: an agent's remove is then typed.
     pub(crate) fn agent_remove(
         &mut self,
@@ -637,9 +637,9 @@ fn redo_refusal(inverse: &Inverse) -> Option<String> {
     })
 }
 
-/// `agent-remove`'s `generation <n> from <parent>; …`: the generation it
+/// `agent-remove`'s and `app-remove`'s `generation <n> from <parent>; …`: the generation it
 /// made, and its parent.
-fn generations(text: &str) -> Option<(u64, u64)> {
+pub(crate) fn generations(text: &str) -> Option<(u64, u64)> {
     let words: Vec<&str> = text.split([' ', ';']).collect();
     match words.as_slice() {
         ["generation", to, "from", from, ..] => Some((to.parse().ok()?, from.parse().ok()?)),

@@ -61,6 +61,48 @@ pub struct Artifact {
     pub imports: alloc::vec::Vec<String>,
 }
 
+/// The last artifact a build wrote, with the File it was written through: all
+/// that a card may ask about and `pkg` may be handed. An install leaves it, so
+/// the same bytes can go in again after an undo or a remove; only the next
+/// build's takes its place.
+pub struct LastWritten<F>(Option<(String, F, Artifact)>);
+
+impl<F: Copy> LastWritten<F> {
+    pub const NONE: Self = Self(None);
+
+    /// Holds `artifact`, written at `path` through `file`; gives back the File
+    /// of the one before, to close.
+    pub fn replace(&mut self, path: &str, file: F, artifact: Artifact) -> Option<F> {
+        let old = self.0.replace((path.to_string(), file, artifact));
+        old.map(|(_, file, _)| file)
+    }
+
+    /// The artifact at `path`, if it is the last one written.
+    pub fn at(&self, path: &str) -> Option<&Artifact> {
+        self.held(path).map(|(_, artifact)| artifact)
+    }
+
+    /// The File to hand `pkg` for the artifact at `path`, and the hash `pkg`
+    /// holds its bytes to. With `asked`, the hash an Allow was given for, only
+    /// that artifact.
+    pub fn to_install(&self, path: &str, asked: Option<&str>) -> Result<(F, &str), String> {
+        let (file, artifact) = self
+            .held(path)
+            .ok_or_else(|| format!("{path} is not the last artifact a build wrote"))?;
+        match asked {
+            Some(sha) if sha != artifact.sha256 => {
+                Err(format!("{path} is not the artifact the card asked about"))
+            }
+            _ => Ok((file, &artifact.sha256)),
+        }
+    }
+
+    fn held(&self, path: &str) -> Option<(F, &Artifact)> {
+        let (at, file, artifact) = self.0.as_ref()?;
+        (at == path).then_some((*file, artifact))
+    }
+}
+
 /// What `cc` built, from its `build` reply: `<kind> <bytes> <provenance>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CcBuilt {

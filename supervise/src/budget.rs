@@ -16,7 +16,8 @@ pub const MIN_ROOM_MIB: u64 = 16;
 /// The pages the services started at every boot commit, the supervisor's own
 /// `supervisor_pages` included. `start=pkg` lines count: pkg starts the
 /// installed apps at every boot. `start=demand` lines start only when asked
-/// for and are not counted.
+/// for and are not counted, nor are apps on the `start=local` line: one that
+/// finds no memory is not started, and `pkg` says so.
 pub fn boot_pages(plan: &Plan, supervisor_pages: u64) -> u64 {
     plan.services
         .iter()
@@ -64,7 +65,7 @@ pub fn fs_cache(plan: &Plan, supervisor_pages: u64, budget: u64) -> Option<FsCac
     }
     let others = boot_pages(plan, supervisor_pages).saturating_sub(match fs.start {
         Start::Boot | Start::Pkg => fs.limits.max_pages,
-        Start::Demand => 0,
+        Start::Demand | Start::Local => 0,
     });
     let margin = plan
         .services
