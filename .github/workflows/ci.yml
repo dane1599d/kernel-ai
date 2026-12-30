@@ -227,13 +227,13 @@ jobs:
   # in release.yml and in .github/actions/qemu together; the build itself is
   # .github/actions/qemu/build.sh, which release.yml runs on a cache miss.
   #
-  # The boot, icount and observe jobs all need this one, so this condition gates
+  # The boot, perf and observe jobs all need this one, so this condition gates
   # them too (founder, 2026-10-27): they run on main, on merge-batch PRs
   # (`batch/...`), and on a PR labelled `full-ci`. A plain PR push runs only the
   # lint and host-test job above; merges still need every job green in a batch.
   #
-  # A `full-ci` PR boots its cases under KVM only, without the TCG shards, icount
-  # or observe: those ran on every lane's PR and starved the merge batches of the
+  # A `full-ci` PR boots its cases under KVM only, without the TCG shards or
+  # observe: those ran on every lane's PR and starved the merge batches of the
   # account's 20 job slots (2026-10-27). Batches and main still run everything,
   # and a PR labelled `full-ci-all` gets the whole set too, e.g. to chase a TCG hang.
   # Whether this run may skip the boot jobs: only a `batch/noboot-...` run, and
@@ -474,37 +474,6 @@ jobs:
           XTASK_CMDLINE: clock=tsc
         run: cargo xtask test --release --accel kvm --timeout 300
     timeout-minutes: 30
-
-  # M10a-2's spike, not a gate: boots `icount-probe` twice under single-threaded
-  # TCG with icount and requires the same digest; it also prints host seconds per
-  # virtual second, which fixes shift and the trial's window length.
-  # Not a gate, so not on merge batches either (2026-11-19: 6-10 runner minutes
-  # and a job slot per batch, while batches queue for runners): it runs on main
-  # pushes, where a drift shows the commit that brought it, and on a PR
-  # labelled `full-ci-all`.
-  icount:
-    name: icount determinism probe (not a gate)
-    if: >-
-      !cancelled() && needs.qemu.result == 'success' &&
-      (github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'full-ci-all'))
-    runs-on: ubuntu-24.04
-    needs: qemu
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: ./.github/actions/qemu
-      - name: Install pinned toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - name: Install the WebAssembly target for live components
-        run: rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: qemu
-          save-if: false
-      - name: Boot icount-probe twice and compare digests
-        run: cargo xtask icount --shift 3 --boots 2 --timeout 900
-    timeout-minutes: 45
 
   # The M10 exit test's recording names the summary an observe boot built, and
   # `tune ab` refuses it unless a new observe boot builds it again, on another
