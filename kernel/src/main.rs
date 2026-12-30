@@ -610,6 +610,7 @@ fn start_user_space(test: SelfTest) {
     log!("process: {} programs loaded as modules", programs.len());
     let free = memory::with(|m| m.free_frames());
     process::set_page_budget(free / 2);
+    slots::recovery::before_user_space();
     let Some(plan) = selftest::plan(test) else {
         return;
     };

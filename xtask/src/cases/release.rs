@@ -7,9 +7,8 @@
 //! `kai-a` and `kai-b` and resets (`release_boot.rs` lets the VM restart),
 //! then on `kai-a` the desk comes up, Ctrl+Alt+F12
 //! gives the console the screen (the keys wait for `slots: up in kai-a`, a
-//! line only that boot prints, since R's own supervisor can print
-//! `desktop: claimed` just before its reset and keys sent then reach `kai-a`
-//! before its display claim, where they are lost with no log line), `models import` asks once, and `y` allows
+//! line only that boot prints, and after its display claim: keys sent before
+//! that are lost with no log line), `models import` asks once, and `y` allows
 //! it. The import line, with the model's id, hash and length, is added by
 //! `release_boot.rs` from the catalog.
 //!
