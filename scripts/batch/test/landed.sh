@@ -24,6 +24,10 @@ case "$1 $2" in
   "api repos/o/r/git/commits/7538b97d530d649580111b126e398a94a7846542") f=commit;;
   *) exit 1;;
 esac
+# A log's colour codes: gh gives them only for the flag, or is too old to know it.
+if [ "$f" = log ]; then
+  case "${STUB_GH:-new} ${3:-}" in "new --allow-escape-sequences"|"old ") ;; *) exit 1;; esac
+fi
 cat "$STUB_T/$f"
 STUB
 chmod +x "$T/bin/gh"
@@ -80,6 +84,7 @@ spoilt() {  # $1 description, $2 answer, $3 jq filter: a full batch with that ch
 
 record "$CODE"
 want yes "a full batch at the same tree" "$CODE"
+STUB_GH=old want yes "the same, read by an older gh" "$CODE"
 edit jobs '.jobs |= map(if .name | startswith("Build the boot") then .conclusion = "failure" else . end)'
 want yes "its shared build failed, which is no gate" "$CODE"
 record "$DOC"; noboot
