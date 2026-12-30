@@ -27,7 +27,7 @@ pub enum Page {
     Rules,
     /// App nap's keep-running switches.
     Apps,
-    /// The restart window.
+    /// How to update.
     Updates,
     /// The hosts each app may reach (P5 task 13).
     Network,

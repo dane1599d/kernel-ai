@@ -332,6 +332,12 @@ fn staged() -> Nv {
 fn a_staged_update_is_waiting_until_it_boots_then_on_trial() {
     let mut nv = staged();
     assert_eq!(trial(&nv.record, Slot::B, 2, Slot::A), Trial::Waiting);
+    assert_eq!(next_release(&nv.record, Slot::A), Some(2));
+    // Cut before its one-shot was stored, A starts and may stage B again.
+    let one_shot = Some(Slot::A);
+    let mut cut = Nv { one_shot, ..nv };
+    assert_eq!(step(&mut cut, Event::Up), Slot::A);
+    assert_eq!(next_release(&cut.record, Slot::A), None);
     assert_eq!(step(&mut nv, Event::Up), Slot::B);
     assert_eq!(trial(&nv.record, Slot::B, 2, Slot::B), Trial::OnTrial);
 }

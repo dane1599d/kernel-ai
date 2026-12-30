@@ -8,8 +8,6 @@ use kabi::handle::Handle;
 use modelchan::osupdate;
 use user::{println, sys};
 
-type Answer = Result<String, String>;
-
 /// The answer to `text` from process `caller`, with no model at work if `idle`.
 /// `undone` until told: this boot undid the last update.
 pub fn answer(handle: Handle, undone: &mut bool, caller: u64, idle: bool, text: &str) -> String {
@@ -18,15 +16,16 @@ pub fn answer(handle: Handle, undone: &mut bool, caller: u64, idle: bool, text: 
         None => check(handle, undone, idle),
     };
     answer.unwrap_or_else(|why| {
-        println!("updated: {why}");
+        // Escaped: an unsigned disk's words stay inside this one line.
+        println!("updated: {}", why.escape_debug());
         format!("err {}", osupdate::say(&why))
     })
 }
 
-fn check(handle: Handle, undone: &mut bool, idle: bool) -> Answer {
-    let (running, next) = gate(handle, idle)?;
-    if let Some(installed) = next.filter(|next| *next > running) {
-        return Ok(format!("ok none {}", osupdate::installed(installed)));
+fn check(handle: Handle, undone: &mut bool, idle: bool) -> Result<String, String> {
+    let (running, installed) = gate(handle, idle)?;
+    if let Some(release) = installed {
+        return Ok(format!("ok none {}", osupdate::installed(release)));
     }
     if core::mem::take(undone) {
         return Ok(format!("ok none {}", osupdate::undone(running)));
@@ -39,10 +38,10 @@ fn check(handle: Handle, undone: &mut bool, idle: bool) -> Answer {
     ready.map_or(refused.map(|_| String::new()), Ok)
 }
 
-fn install(handle: Handle, caller: u64, idle: bool, allowed: (u32, u64, u64)) -> Answer {
-    let (release, badge, id) = allowed;
+fn install(handle: Handle, pid: u64, idle: bool, ask: (u32, u64, u64)) -> Result<String, String> {
+    let (release, badge, id) = ask;
     let digest = termcore::once::digest_call(id, &osupdate::call_text(release));
-    let checked = sys::once_check_for(caller, badge, &digest);
+    let checked = sys::once_check_for(pid, badge, &digest);
     checked.map_err(|why| format!("not allowed: {why:?}"))?;
     gate(handle, idle)?;
     // The shell restarts, once its log is saved.
@@ -56,17 +55,16 @@ fn install(handle: Handle, caller: u64, idle: bool, allowed: (u32, u64, u64)) ->
     Ok(format!("ok staged {release}"))
 }
 
-/// The release running and the one that can start from the other slot, if this
+/// The release running and a newer one that waits for a restart, if this
 /// computer may take an update now.
 fn gate(handle: Handle, idle: bool) -> Result<(u32, Option<u32>), String> {
     let info = sys::slot_info(handle, 1).map_err(|_| osupdate::NO_SLOTS)?;
     let active = slot_of(info.active)?;
-    let other = active.other().ok_or(osupdate::NO_SLOTS)?;
+    active.other().ok_or(osupdate::NO_SLOTS)?;
     let record = record(handle)?;
-    let (running, next) = (record.slot(active), record.slot(other).release_seq);
+    let running = record.slot(active);
     let dirs = Folders::from_startup()?;
     let files = dirs.trust.is_some() && dirs.updates.is_some();
     osupdate::gate(running.successful, files, idle)?;
-    let next = bootslot::may_boot(&record, other).then_some(next);
-    Ok((running.release_seq, next))
+    Ok((running.release_seq, bootslot::next_release(&record, active)))
 }

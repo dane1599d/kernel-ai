@@ -195,8 +195,7 @@ pub(crate) fn trusted(handle: Handle) -> Result<Trusted, String> {
 /// `step=update`: stages the update disk's release into the other slot, and
 /// restarts into it at once when `restart_now`; otherwise its one-shot is set
 /// and the restart waits (`window.rs`).
-/// `agreed` gets the release and its version once every check passed: its error
-/// is the answer, and no slot is written.
+/// `agreed` gets the release and version once every check passed; its error stops it there.
 pub fn update(
     handle: Handle,
     restart_now: bool,
@@ -275,7 +274,7 @@ pub fn update(
     }
     // The signed `tag` is the version, if it is short enough for a question.
     let tag = target.custom["kai"]["tag"].as_str();
-    let tag = tag.filter(|tag| plan::tag_ok(tag) && tag.len() <= 24);
+    let tag = tag.filter(|tag| plan::tag_ok(tag) && tag.len() <= 16);
     agreed(release_seq, tag.unwrap_or(&format!("{release_seq}")))?;
     bootslot::stage_begin(&mut nv, other);
     set(handle, &nv, false)?;

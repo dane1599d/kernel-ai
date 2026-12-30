@@ -16,7 +16,7 @@ This is `main` on 29 December 2026.
 | **Updates** | Two system slots, with rollback if a new one fails. Tested with a test disk and a mock server. | An update comes as a file you attach as a disk ([below](#updating)); there is no public update server. No update file is published yet. |
 | **Network** | DNS and HTTPS on a virtio network card. Kai can fetch a page from a site you name. | No built-in app reaches a site; the question an app must ask first has only been tried with a test app. Downloading a model inside the OS needs files from a repository that is still private. |
 | **Hardware** | QEMU and VirtualBox. | Real PCs are not supported. There is no installer and no driver for a real network card, and no app can play sound. |
-| **Release** | [v0.1.0-rc.1](https://github.com/dane1599d/kernel-ai/releases) (November 2026) boots to an older desktop. | It cannot import a model or update itself, and the update disk does not work with it. The next release waits on signing keys that have not been made. |
+| **Release** | [v0.1.0-rc.1](https://github.com/dane1599d/kernel-ai/releases) (November 2026) boots to an older desktop. | It cannot import a model or update itself. The next release waits on signing keys that have not been made. |
 
 ### What Kai may do without asking
 
@@ -62,7 +62,7 @@ Without `--local` it boots with no model attached; everything except the AI work
 
 ### Updating
 
-With the machine off, attach the release's update file as one more disk; disks are only seen at start. In QEMU: `-drive if=none,id=update,format=raw,readonly=on,file=update.img -device virtio-blk-pci,drive=update,serial=kai-update`. In VirtualBox: `VBoxManage convertfromraw update.img update.vdi`, then attach `update.vdi` to the NVMe port right after the last disk, raising the port count if there is none. Start, type `update` and answer Allow: the system copies the release, restarts into it, and goes back to the old one if it fails. USB sticks do not work yet. Do not put a new image in place of the old image file: your files are inside it.
+Only a machine started from a release image, v0.2.0 or later, can update this way; what `cargo xtask vbox` and `cargo xtask run` start is updated by building again. With the machine off, attach the release's update file as one more disk; disks are only seen at start. In QEMU: `-drive if=none,id=update,format=raw,readonly=on,file=update.img -device virtio-blk-pci,drive=update,serial=kai-update`. In VirtualBox: `VBoxManage convertfromraw update.img update.vdi`, then attach `update.vdi` to the NVMe port right after the last disk, raising the port count if there is none. Start, type `update` and answer Allow: the system copies the release, which can take minutes, restarts into it, and goes back to the old one if it fails. USB sticks do not work yet. Do not put a new image in place of the old image file: your files are inside it.
 
 ### From the rc.1 image
 

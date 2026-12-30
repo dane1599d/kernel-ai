@@ -1,8 +1,7 @@
-//! The person's update from an attached disk: they type `update`, one card
-//! names the release, and an Allow installs it and restarts. Only their own
-//! line reaches it, as with a restart (`crate::power`): no pack, script or app
-//! names it, and no standing rule is on offer. `updated` checks the disk and
-//! writes the slot; the Allow goes to it unspent, for the kernel to check.
+//! The person's update from an attached disk. Only their own line reaches it,
+//! as with a restart (`crate::power`): no pack, script or app names it, and no
+//! standing rule is on offer. `updated` checks the disk and writes the slot, so
+//! the Allow goes to it unspent, for the kernel to check.
 
 use crate::actions::Pending;
 use crate::{Reply, Shell, actlog::Change, power, script::Checked};
@@ -25,18 +24,15 @@ impl Shell {
     pub(crate) fn update_line(&mut self, request: &str) -> Reply {
         let answer = self.ask_updated(osupdate::CHECK);
         let Some((release, version)) = osupdate::ready(&answer) else {
-            return match answer.strip_prefix("ok none ") {
-                Some(words) => Reply::ok(words),
-                None => Reply::err(answer.trim_start_matches("err ")),
-            };
+            let words = answer.strip_prefix("ok none ").map(Reply::ok);
+            return words.unwrap_or_else(|| Reply::err(answer.trim_start_matches("err ")));
         };
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.take_id();
         let call = osupdate::call_text(release);
         self.host.audit(&format!("request {id}: {call} asks"));
         let checked = Checked::shown_only(&call);
         let subject = Some(format!("Install release {version} and restart"));
-        let stay = Some(String::from("your files stay"));
+        let stay = Some(String::from("your files stay; copying can take minutes"));
         let reply = self.ask_call_with(id, request, checked, Why::NoUndo, None, subject, stay);
         if let Some(pending) = &mut self.pending {
             pending.model = Some(super::Waiting::Update(release));
@@ -75,6 +71,7 @@ impl Shell {
         self.save_log();
         self.host.audit(&format!("request {id}: restarting"));
         let _ = self.host.power_reboot();
+        self.done_line = Some(osupdate::installed(release));
         Reply::ok(osupdate::installed(release))
     }
 

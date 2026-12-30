@@ -130,6 +130,10 @@ impl Shell {
         {
             return self.show_agent(name.trim());
         }
+        // An update is the person's own line; "install the update" is no package line.
+        if models::osupdate::is_update_line(input) && !self.scope.contains("update") {
+            return self.update_line(input);
+        }
         // Package lines come before Rhai, unless their first word is a variable.
         if let Some(word) = pkg::line::first_word(input)
             && !self.scope.contains(word)
@@ -149,10 +153,6 @@ impl Shell {
             && !self.scope.contains("reboot")
         {
             return self.power_line(input);
-        }
-        // So is an update.
-        if models::osupdate::is_update_line(input) && !self.scope.contains("update") {
-            return self.update_line(input);
         }
         if let Some(which) = input.strip_prefix("rules_remove ")
             && !self.scope.contains("rules_remove")

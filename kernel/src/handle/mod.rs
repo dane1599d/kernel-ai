@@ -469,8 +469,7 @@ pub fn need(slot: usize, bits: u64) -> Result<(), kabi::Error> {
     Ok(())
 }
 
-/// What ONCE_CHECK_FOR needs: `updated` checks the yes to an update as the
-/// supervisor does one to a stop, so neither takes the shell's word for it.
+/// What ONCE_CHECK_FOR needs: the supervisor checks a stop's yes, `updated` an update's.
 pub fn need_once_checker(slot: usize) -> Result<(), kabi::Error> {
     need(slot, cap::SUPERVISE).or_else(|_| need(slot, cap::UPDATE))
 }

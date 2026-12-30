@@ -95,12 +95,12 @@ fn kernel_side(shell: usize, ids: &mut impl Iterator<Item = u64>) -> Result<(), 
     }
     // Only the supervisor and `updated` may ask that.
     let spare = process::MAX_PROCESSES - 1;
-    let (stops, updates) = (kabi::cap::SUPERVISE, kabi::cap::UPDATE);
-    for caps in [stops, updates, kabi::cap::POWER] {
+    use kabi::cap::{POWER, SUPERVISE, UPDATE};
+    for (caps, may) in [(SUPERVISE, true), (UPDATE, true), (POWER, false)] {
         handle::create(spare, caps, 99, &[]).map_err(|_| "proc-stop: no spare table")?;
         let allowed = handle::need_once_checker(spare).is_ok();
         handle::destroy(spare);
-        if allowed != (caps == stops || caps == updates) {
+        if allowed != may {
             return Err("proc-stop: ONCE_CHECK_FOR went by the wrong right");
         }
     }

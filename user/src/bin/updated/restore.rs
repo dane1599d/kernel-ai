@@ -24,15 +24,15 @@ use user::{println, sys};
 /// The file in `/system/updates` that names the update in flight.
 pub const PENDING: &str = "pending";
 
-/// Records the update in flight, after its snapshot was taken. One staged before
-/// it that never started is written over by now, so that one's snapshot goes.
+/// Records the update in flight, after its snapshot was taken. The snapshot of
+/// one staged before it, written over by now, goes; so does its own on a failure.
 pub fn record_pending(updates: Handle, pending: Pending) -> Result<(), String> {
     let text = folders::read(updates, PENDING)?.unwrap_or_default();
-    let older = core::str::from_utf8(&text).ok().and_then(Pending::parse);
-    if let Some(older) = older {
+    if let Some(older) = core::str::from_utf8(&text).ok().and_then(Pending::parse) {
         drop_snapshot(updates, older.snapshot);
     }
-    folders::write(updates, PENDING, format!("{pending}").as_bytes())
+    let wrote = folders::write(updates, PENDING, format!("{pending}").as_bytes());
+    wrote.inspect_err(|_| drop_snapshot(updates, pending.snapshot))
 }
 
 /// What reconciling found.

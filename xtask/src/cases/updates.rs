@@ -262,6 +262,7 @@ const B_HELD: TestCase = TestCase {
 const B_AGAIN: TestCase = TestCase {
     then: Some(&B_HELD),
     data: Some(DATA),
+    keeps_slot_b: true,
     ..boot(
         "update-disk (4: kai-b commits)",
         "test=slot slot-do=commit panic=reset",
@@ -305,13 +306,7 @@ const A_FROM_DISK: TestCase = TestCase {
     data: Some(DATA),
     update: Some(UpdateDisk::ROOT1),
     keys: &[TO_CONSOLE, UPDATE, &["~1000", "n"], UPDATE, &["~1000", "y"]],
-    keys_on: &[
-        "slots: up in kai-a",
-        CONSOLE_UP,
-        "1 Allow",
-        "script 1 declined",
-        "1 Allow",
-    ],
+    keys_on: &["up in kai-a", CONSOLE_UP, "1 Allow", "declined", "1 Allow"],
     ..boot(
         "update-disk (2: the person's update writes kai-b)",
         "",

@@ -4,6 +4,7 @@
 use super::*;
 
 const CALL: &str = "update_install(2)";
+const INSTALLED: &str = "Release 2 is installed. Type restart to start it.";
 
 /// The requests that installed something, or tried to.
 fn installs(host: &FakeHost) -> Vec<String> {
@@ -18,16 +19,12 @@ fn installs(host: &FakeHost) -> Vec<String> {
 fn an_allow_on_the_card_installs_the_release_it_named_and_restarts() {
     let host = FakeHost::new();
     let mut shell = shell(&host);
-    for (allowed, told) in [
-        ("update_install(3)", (false, "Refused.")),
-        (CALL, (true, "Done.")),
-    ] {
+    for (allowed, told) in [("update_install(3)", "Refused."), (CALL, INSTALLED)] {
         assert!(host.reboots.borrow().is_empty());
         shell.eval_panel("Check for updates");
         shell.eval_panel("yes");
         let card = shell.eval_console(termcore::menu::TAKE_CARD);
-        let question =
-            "Install release v0.3.0 and restart with update_install(2)? Your files stay.";
+        let question = "Install release v0.3.0 and restart with update_install(2)? Your files stay; copying can take minutes.";
         assert!(card.text.contains(question), "{card:?}");
         let id = card.confirm.expect("asks");
         let once = host.mint(id, allowed);
@@ -35,7 +32,7 @@ fn an_allow_on_the_card_installs_the_release_it_named_and_restarts() {
         let request = format!("update install 2 once={once} id={id}");
         assert_eq!(installs(&host).last(), Some(&request));
         let (ran, line) = shell.take_card_result().unwrap();
-        assert_eq!((ran, line.as_str()), told);
+        assert_eq!((ran, line.as_str()), (allowed == CALL, told));
     }
     assert_eq!(installs(&host).len(), 2);
     let reboots = host.reboots.borrow();
@@ -48,7 +45,7 @@ fn a_deny_an_expiry_and_a_typed_yes_install_nothing() {
     let host = FakeHost::new();
     let mut shell = shell(&host);
     for (answer, seconds) in [("deny", 0), ("y", 0), ("allow", 0), ("allow once=", 121)] {
-        let id = shell.eval("update").confirm.expect("asks");
+        let id = shell.eval("install the update").confirm.expect("asks");
         let once = host.mint(id, CALL);
         host.clock.set(host.clock.get() + seconds * 1_000_000_000);
         let answer = answer.replace("once=", &format!("once={once}"));

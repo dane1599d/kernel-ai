@@ -13,6 +13,7 @@ const UNSETTLED: &str = "This release is still being checked. Use the computer f
 const NO_FILES: &str =
     "Your files' disk is missing, so an update could not be undone. Nothing was changed.";
 const MODELS_BUSY: &str = "A model is being copied or tried. Type update when it is done.";
+const NO_DISK: &str = "No update disk found. Attach it, restart, and type update.";
 const NOT_OURS: &str = "This disk is not a Kernel AI update.";
 const OLD: &str = "This update file is too old, or the clock is wrong. Download it again.";
 const UNSIGNED: &str = "This update is not signed by Kernel AI. Nothing was changed.";
@@ -22,10 +23,7 @@ const DAMAGED: &str =
 /// How a refusal's log line starts (`updated`'s and `kaituf`'s), and the
 /// person's words for it. Metadata older than the kept one makes an old file.
 const SAID: &[(&str, &str)] = &[
-    (
-        "no update disk",
-        "No update disk found. Attach it, restart, and type update.",
-    ),
+    ("no update disk", NO_DISK),
     ("update disk: ", NOT_OURS),
     ("refused: not found", NOT_OURS),
     ("refused: expired", OLD),
@@ -36,13 +34,16 @@ const SAID: &[(&str, &str)] = &[
     ("refused: length or hash", UNSIGNED),
     ("refused: slot.img does not match", DAMAGED),
     ("refused: targets/slot.img is ", DAMAGED),
+    ("refused: the update disk has no ", DAMAGED),
 ];
 
 /// The person's words for why `updated` refused, from its log line or a
 /// sentence that is in their words already.
 pub fn say(why: &str) -> String {
-    if let Some((_, newest)) = why.split_once(" is not newer than ") {
-        let newest = newest.split(' ').next().unwrap_or_default();
+    // Only `updated`'s own line: a `kaituf` error may quote an unsigned disk.
+    let ours = why.strip_prefix("refused: release ");
+    let newest = ours.and_then(|ours| ours.split_once(" is not newer than ")?.1.split(' ').next());
+    if let Some(newest) = newest.and_then(|newest| newest.parse::<u32>().ok()) {
         return format!("You already have release {newest} or newer.");
     }
     match SAID.iter().find(|(start, _)| why.starts_with(start)) {
@@ -54,12 +55,9 @@ pub fn say(why: &str) -> String {
 
 /// Whether the running system may take an update now, or the first reason not.
 pub fn gate(settled: bool, files: bool, models_idle: bool) -> Result<(), &'static str> {
-    match (settled, files, models_idle) {
-        (false, ..) => Err(UNSETTLED),
-        (_, false, _) => Err(NO_FILES),
-        (.., false) => Err(MODELS_BUSY),
-        _ => Ok(()),
-    }
+    settled.then_some(()).ok_or(UNSETTLED)?;
+    files.then_some(()).ok_or(NO_FILES)?;
+    models_idle.then_some(()).ok_or(MODELS_BUSY)
 }
 
 pub fn installed(release: u32) -> String {
@@ -116,6 +114,8 @@ mod tests {
         assert_eq!(say(UNSETTLED), UNSETTLED);
         let older = "refused: release 2 is not newer than 3 (anti-rollback)";
         assert_eq!(say(older), "You already have release 3 or newer.");
+        let forged = "refused: malformed metadata: unsupported spec_version x is not newer than 9";
+        assert_eq!(say(forged), UNSIGNED);
         assert_eq!(say("refused: expired: timestamp"), OLD);
         assert!(say("SLOT_WRITE: Busy").contains("did not finish (SLOT_WRITE: Busy)"));
     }
