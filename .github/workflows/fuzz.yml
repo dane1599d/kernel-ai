@@ -43,9 +43,8 @@
 # their hostile tests' samples. Weekly, every target for 300 s, and on demand
 # (Actions tab, "Fuzz", Run workflow), on a GitHub runner, never on a
 # developer's PC. A crash's input and report are kept as an artifact for 14
-# days and nowhere else: this repository is public, its logs and issues too, and
-# a crash may be a security hole. A failure on main opens or adds to one issue,
-# which names the target and links the run (scripts/fuzz/issue.sh).
+# days and nowhere else: this repository is public, its logs too, and a crash may
+# be a security hole.
 name: Fuzz
 
 on:
@@ -217,22 +216,3 @@ jobs:
             fuzz/artifacts
             fuzz.log
           retention-days: 14
-
-  # One job after them all, so a run with several failures writes once, and the
-  # jobs that build and run the targets hold no right to write.
-  report:
-    name: Issue for a failed run
-    needs: fuzz
-    if: failure() && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read # scripts/fuzz/issue.sh
-      actions: read # which targets' jobs failed
-      issues: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: bash scripts/fuzz/issue.sh
