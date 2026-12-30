@@ -44,7 +44,7 @@ Changing the kernel or the supervisor's core means a rebuild and a reboot. A liv
 | Part | What it is | State | What is missing |
 |---|---|---|---|
 | **M0-M9, local model** | Kernel, user mode, shell, live editing, our engine | Done | M7's exit test was never written |
-| **M10a** | The model tunes the scheduler (`tune`) | Passed once, on 2026-11-11 ([row](decisions/rows/2026-11-10-m10-mix-a-keeps.md)) | The weekly re-check has never passed on `main`; it needs a new recording. A normal boot does not start the test's programs, so `run --workload` has no effect |
+| **M10a** | The model tunes the scheduler (`tune`) | Passed on 2026-11-11 ([row](decisions/rows/2026-11-10-m10-mix-a-keeps.md)) | The weekly re-check has never passed on `main`; it needs a new recording. A normal boot does not start the test's programs, so `run --workload` has no effect |
 | **M10b** | Demand paging | Not started | P6 no longer needs it ([ADR 0006](adr/0006-existing-software.md)) |
 | **P0** | Design records | Done 2026-10-22 ([ADRs](adr/README.md)) | |
 | **P1** | Agent core: actions, tiers, consent, log, undo | Done 2026-10-27 ([plan](history/p1-agent-core.md)) | |

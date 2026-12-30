@@ -91,7 +91,7 @@ Press Super for Start or Ctrl+Space for Kai's pane, or open Terminal for the `ka
 | `:model` | Console only. Shows the model and times a test prompt. |
 | `:c` | Console only. A `c>` prompt that compiles and runs C as you press Enter. `:rhai` goes back. |
 
-- **Tune the scheduler:** on the console, type `tune` and a name from `ps`, such as `tune shell`. The shell watches for 3 seconds, and the model keeps the policy or proposes another. If you type yes, the kernel measures a trial and reverts it if a guard fails. In a test on 11 November 2026, with an editor running beside a heavy build, the editor's p99 latency fell to 0.50-0.67x of the default's over five seeds. The weekly re-check on `main` has never passed: its recorded answer is out of date. You cannot repeat the test by hand: `cargo xtask run` takes `--workload C`, but a normal boot does not start the test's programs.
+- **Tune the scheduler:** on the console, type `tune` and a name from `ps`, such as `tune shell`. The shell watches for 3 seconds, and the model keeps the policy or proposes another. If you type yes, the kernel measures a trial and keeps the change only if it is clearly faster and starves nothing; otherwise it puts the old policy back. In a test on 11 November 2026, with an editor running beside a heavy build, the editor's p99 latency fell to 0.50-0.67x of the default's over five seeds. The test is `cargo xtask tune ab`, which needs QEMU but no KVM and no model. Its weekly run on `main` has never passed. Today it stops and asks for a new recording, because the figures the model was shown have changed since its answer was recorded; `cargo xtask tune record --local qwen3-4b-2507 --mix C` makes one. You cannot repeat the test at the prompt, because a normal boot does not start its programs.
 - **Edit a running component:** start with `cargo xtask run --edit`. On the console, `:edit notes` opens the source of a small service, `help` then lists the editor's commands, `build` builds your change on the host, and `:apply` asks and swaps it in without a reboot. The service keeps its state, and rolls back if the new version breaks.
 
 ## How it is built
@@ -111,7 +111,7 @@ The kernel boots through Limine on UEFI. Services, the shell, the apps and the m
 
 ## Tests
 
-Most logic is in `no_std` crates with host tests. CI ([.github/workflows](.github/workflows)) runs them on every pull request that changes code. On `main` and on each batch of merges it also boots the OS in QEMU for every boot case, under KVM and TCG. Boot cases use a mock model or a small generated one. Runs with the real model are started by hand.
+Most logic is in `no_std` crates with host tests. CI ([.github/workflows](.github/workflows)) runs them on every pull request that changes code. On `main`, and on each batch of merges that can change the image, it also boots the OS in QEMU for every boot case, under KVM and TCG. Boot cases use a mock model or a small generated one. Runs with the real model are started by hand.
 
 ```bash
 cargo xtask test --accel kvm   # every boot case (Linux or WSL2)
