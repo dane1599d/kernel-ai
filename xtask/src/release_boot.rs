@@ -1,4 +1,4 @@
-//! `cargo xtask release-boot --image PATH --model PATH [--accel kvm|tcg]
+//! `cargo xtask release-boot --image PATH --model PATH [--accel kvm]
 //! [--timeout SECS]`: boots a release image as it is (the release itself
 //! once `release/pkgrepo` is committed, else a `release-image --test-root`
 //! one), its one disk on virtio-blk, with the model file attached read-only as the
@@ -6,7 +6,7 @@
 //! none slower than its limit ([`crate::cases::release::RELEASE_BOOT`]): the
 //! model imported, chosen and asked, and a file saved and found after a restart.
 //! With no `test=` mode the kernel never exits by itself, so QEMU is stopped
-//! then. `release.yml` runs it.
+//! then. `release.yml` runs it. It needs KVM: TCG can hardly meet those limits.
 //!
 //! A fresh image's first boot is the recovery install: R finds no boot record,
 //! installs the release in `kai-a` and `kai-b` as trials, arms `kai-a` and
@@ -24,33 +24,26 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const USAGE: &str =
-    "usage: cargo xtask release-boot --image PATH --model PATH [--accel kvm|tcg] [--timeout SECS]";
+    "usage: cargo xtask release-boot --image PATH --model PATH [--accel kvm] [--timeout SECS]";
 /// Three starts, an import, an answer and the typing: about a minute under KVM.
 const DEFAULT_TIMEOUT_S: u64 = 300;
 
 struct Args {
     image: PathBuf,
     model: PathBuf,
-    accel: Accel,
     timeout: Duration,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
     let (mut image, mut model) = (None, None);
-    let (mut accel, mut timeout) = (Accel::Auto, Duration::from_secs(DEFAULT_TIMEOUT_S));
+    let mut timeout = Duration::from_secs(DEFAULT_TIMEOUT_S);
     let mut words = args.iter();
     while let Some(flag) = words.next() {
         let value = words.next().ok_or(USAGE)?;
         match flag.as_str() {
             "--image" => image = Some(PathBuf::from(value)),
             "--model" => model = Some(PathBuf::from(value)),
-            "--accel" => {
-                accel = match value.as_str() {
-                    "kvm" => Accel::Kvm,
-                    "tcg" => Accel::Tcg,
-                    _ => return Err(USAGE.into()),
-                }
-            }
+            "--accel" if value == "kvm" => {}
             "--timeout" => {
                 let secs = value
                     .parse()
@@ -63,7 +56,6 @@ fn parse(args: &[String]) -> Result<Args, String> {
     Ok(Args {
         image: image.ok_or(USAGE)?,
         model: model.ok_or(USAGE)?,
-        accel,
         timeout,
     })
 }
@@ -90,7 +82,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     fs::create_dir_all(&target_dir).map_err(|e| format!("cannot make target/: {e}"))?;
     let qemu = crate::find_qemu()?;
     let firmware = crate::find_firmware(&qemu, &target_dir)?;
-    let accel = crate::resolve_accel(args.accel);
+    let accel = Accel::Kvm;
     let mut qemu_args = qemu_args(
         &firmware,
         accel,
@@ -179,11 +171,10 @@ mod tests {
             "--image a.img --model m.gguf --accel kvm --timeout 60",
         ))
         .unwrap();
-        assert_eq!(both.accel, Accel::Kvm);
         assert_eq!(both.timeout, Duration::from_secs(60));
         assert!(parse(&words("--image a.img")).is_err());
         assert!(parse(&words("--model m.gguf")).is_err());
-        assert!(parse(&words("--image a.img --model m.gguf --accel whpx")).is_err());
+        assert!(parse(&words("--image a.img --model m.gguf --accel tcg")).is_err());
         assert!(parse(&words("--image a.img --model")).is_err());
     }
 

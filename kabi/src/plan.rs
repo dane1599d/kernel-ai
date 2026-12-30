@@ -168,11 +168,9 @@ pub const UPDATED: &str = "updated caps=update+serve+call uses=llm \
 /// `updated`'s words in the system plan beyond [`UPDATED`]'s (P5 task 9): the
 /// `NetDest` the model download reaches Hugging Face through, on 443, its
 /// resolve host and its file storage under `cdn.hf.co`, which
-/// `modelchan::fetch::HUGGING_FACE` narrows to the names under it, and the
-/// repository's Pages host, which serves the signed chunk lists. A test boot
+/// `modelchan::fetch::HUGGING_FACE` narrows to the names under it. A test boot
 /// plans its own (`kernel/src/selftest/updated.rs`), since a line takes one `netdest=`.
-pub const UPDATED_NET: &str =
-    " netdest=proto:tcp,ports:443,hosts:huggingface.co+cdn.hf.co+dane1599d.github.io";
+pub const UPDATED_NET: &str = " netdest=proto:tcp,ports:443,hosts:huggingface.co+cdn.hf.co";
 /// The live `notes` component, run by the shared `comphost` program, without its
 /// arguments.
 const NOTES_BASE: &str =
