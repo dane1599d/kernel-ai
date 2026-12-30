@@ -75,13 +75,13 @@ impl<E: Env> Host<E> {
         Ok(Self { core, mode })
     }
 
-    /// `pkg` names the package version a `start=pkg` app runs; after an undo
-    /// withdrew the one the ledger still names active, it may name another.
-    /// That one is swapped in and committed at once, with no probation, since
-    /// the withdrawn one must not answer first; the state moves and the
-    /// candidate is checked as in any swap, and a swap it fails leaves the old
-    /// version serving, as any rollback does; so does a version the ledger
-    /// holds as failed before (BEGIN refused), which only the log line shows.
+    /// `pkg` names the package version an app runs; after an undo or an update
+    /// withdrew the one the ledger still names active, it names another, older
+    /// or newer. That one is swapped in and committed at once, with no
+    /// probation, since the withdrawn one must not answer first; the state
+    /// moves and the candidate is checked as in any swap, even one that failed
+    /// before. If the swap fails, the named version starts empty: the
+    /// withdrawn one never serves again, which `pkg` told the person.
     /// A disabled app does not follow: it waits for `ctl reset`, after which
     /// the empty ledger starts the version `pkg` names. Only a package version
     /// replaces a package version: a build the person swapped in stays.
@@ -94,13 +94,26 @@ impl<E: Env> Host<E> {
             return Ok(Mode::Serving(active));
         }
         let was = active.label.clone();
-        let (mode, reply) = crate::swap::swap(core, active, &named, false, false)?;
+        let (mode, reply) = crate::swap::swap(core, active, &named, true, false)?;
         let reply = String::from_utf8_lossy(&reply).into_owned();
         core.env.log(&format!(
             "{} runs {was} but pkg names {named}: {reply}",
             core.name
         ));
-        Ok(mode)
+        if matches!(&mode, Mode::Serving(now) if now.label == named) {
+            return Ok(mode);
+        }
+        // Loaded first: one that cannot load ends the host and costs no state.
+        let mut version = load(core, &named)?;
+        core.report(&Report {
+            reason: Some(Reason::Migrate),
+            detail: "pkg names another version, which did not take the state",
+            ..Report::new(kind::DISABLED)
+        })?;
+        core.report(&Report::new(kind::RESET))?;
+        core.storage.clear();
+        version.instance.view(&core.storage);
+        Self::fresh(core, version)
     }
 
     /// A fresh start on the configured version, or on the fallback when that one
