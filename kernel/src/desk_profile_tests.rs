@@ -11,6 +11,7 @@
 //!   `desktop`, Notes' service) keep their class and quota.
 //! - `undo` of the firing puts `default` back: both spinners normal again.
 
+use crate::agent_desk_tests::window_up;
 use crate::desk_tests::report;
 use crate::display::claim;
 use crate::ui_tests::DESK;
@@ -32,8 +33,6 @@ const APPS: [&str; 2] = ["spin-a", "spin-b"];
 const SYSTEM: [&str; 4] = ["shell", "supervisor", "desktop", "notes-window"];
 const WAIT_MS: u64 = 60_000;
 const CALL_MS: u64 = 30_000;
-/// Time for comphost to start Notes and paint its first frame under TCG.
-const OPEN_MS: u64 = 10_000;
 /// Where `desktop` starts the pointer: the middle of 1280x800.
 const START: (i32, i32) = DESK.screen_centre();
 /// Notes' title bar, clear of its controls: it is the first window.
@@ -107,7 +106,7 @@ pub fn check() -> Result<(), &'static str> {
             && settings(&SYSTEM).is_some()
             && settings(&APPS).is_some()
     })?;
-    threads::sleep_ms(OPEN_MS);
+    window_up("desk-profile", "notes-window")?;
     let (apps, system) = (
         settings(&APPS).ok_or("desk-profile: an app is gone")?,
         settings(&SYSTEM).ok_or("desk-profile: a service is gone")?,

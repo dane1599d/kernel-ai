@@ -38,7 +38,7 @@
 //! xtask then reads the disk: no tree of the volume, live or any snapshot's,
 //! holds any of the three's words.
 
-use crate::agent_desk_tests::{START, TERM_TITLE, click, wait};
+use crate::agent_desk_tests::{START, TERM_TITLE, click, printed, wait};
 use crate::app_editor_files_tests::shell;
 use crate::claim_tests::{type_keys, type_text};
 use crate::display::claim;
@@ -170,6 +170,7 @@ fn before_all() -> Result<(), &'static str> {
     wait(ALL_CASE, "desktop and term", || {
         claim::showing() && ask_box::alive() && !process::named("term").is_empty()
     })?;
+    printed(ALL_CASE, "term: opened its window")?;
     for (n, (line, _)) in ALL.iter().enumerate() {
         expect(
             line,
@@ -184,8 +185,6 @@ fn before_all() -> Result<(), &'static str> {
         return Err("mem-volume-all: the list does not show memories 1, 2 and 3");
     }
     log!("{ALL_CASE}: the person's lines kept memories 1, 2 and 3");
-    // term opens its window with its first call.
-    threads::sleep_ms(3_000);
     let mut at = START;
     click(&mut at, TERM_TITLE);
     wait(

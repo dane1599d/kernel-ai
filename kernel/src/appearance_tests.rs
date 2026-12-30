@@ -32,10 +32,6 @@ const LINES: [&str; 3] = [
 /// Notes' window as an app that starts only when asked: `SelfTest::DeskAppearance`
 /// plans it after the shell, as the agent cases plan theirs.
 pub const NOTES: &str = "notes-window program=comphost caps=serve+component+call uses=desktop pages=8192 stack_pages=512 burst_ms=20000 version=1 start=demand";
-/// How long Notes may take to start and greet `desktop`, and its first pump
-/// to lay out and log (under TCG a component's first frame takes seconds).
-const NOTES_MS: u64 = 60_000;
-const LAYOUT_MS: u64 = 10_000;
 /// How long the light desk may take: the shell looks for a new `desktop`
 /// every 2 s, and a restart paints its first frames before that.
 const LIGHT_MS: u64 = 30_000;
@@ -125,16 +121,7 @@ pub fn check() -> Result<(), &'static str> {
     // `desktop`, hears the whole appearance and lays out in it.
     type_line(1)?;
     type_line(2)?;
-    for _ in 0..NOTES_MS / 100 {
-        if !process::named("notes-window").is_empty() {
-            break;
-        }
-        threads::sleep_ms(100);
-    }
-    if process::named("notes-window").is_empty() {
-        return Err("desk-appearance: notes-window did not start");
-    }
-    threads::sleep_ms(LAYOUT_MS);
+    crate::agent_desk_tests::window_up("desk-appearance", "notes-window")?;
     log!("desk-appearance: Notes started at the saved text size");
     Ok(())
 }

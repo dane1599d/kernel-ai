@@ -26,6 +26,8 @@
 //!   record, a request past it is refused and logged under its name, and
 //!   ended then, no handle names its record.
 
+use crate::agent_desk_tests::printed;
+use crate::agent_pkg_run_tests::LAST_LINE;
 use crate::handle::grant::Kernel;
 use crate::{handle, log, net, process, threads};
 use alloc::string::String;
@@ -57,7 +59,7 @@ pub fn plan() -> String {
 pub fn check() -> Result<(), &'static str> {
     // Not agent-pkg-run's Kai turns: agentfix's slow request is ended
     // mid-body below, and it must not have run into `fetch`'s 30 s first.
-    crate::agent_pkg_run_tests::started()?;
+    crate::agent_pkg_run_tests::started("agentfix: fetch 1 https://updates.kai.test/away: ")?;
     let (pid, object, node) = record()?;
     let want = netdest::Dest::parse(MANIFEST_DEST)
         .map_err(|_| "agent-net-fetch: a bad test destination")?;
@@ -172,7 +174,7 @@ fn usable_on(meter: &net::dest::Meter, node: GrantRef) -> usize {
 /// its day, logged under its name: whichever of send, receive, connect or
 /// resolve met the spent day first, each logged once a day. It then makes no
 /// more requests, so once no stream under `node` is open, its refusal is on
-/// its way back to it, and it is given time to log it before it is ended.
+/// its way back to it, and it logs it before it is ended.
 fn refused_past_its_day(meter: &net::dest::Meter, node: GrantRef) -> Result<(), &'static str> {
     let today = net::dest::today();
     if !poll(SPEND_MS, || meter.logged_on(today) != 0) {
@@ -182,8 +184,7 @@ fn refused_past_its_day(meter: &net::dest::Meter, node: GrantRef) -> Result<(), 
         return Err("agent-net-fetch: agentfix kept a stream open past its day");
     }
     log!("agent-net-fetch: a request past agentfix's day was refused and logged under its name");
-    threads::sleep_ms(crate::agent_pkg_run_tests::SETTLE_MS);
-    Ok(())
+    printed("agent-net-fetch", LAST_LINE)
 }
 
 /// Whether `done` came true within `ms`.

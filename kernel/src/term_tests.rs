@@ -64,8 +64,7 @@ pub fn check() -> Result<(), &'static str> {
     wait("desktop and term", || {
         showing().is_some() && !process::named("term").is_empty()
     })?;
-    // term opens its window with its first call.
-    threads::sleep_ms(3_000);
+    crate::agent_desk_tests::printed("desk-term", "term: opened its window")?;
     let mut at = START;
     click(&mut at, TITLE);
     wait("desktop to lend the keys to the terminal", input::leased)?;

@@ -174,6 +174,16 @@ impl<const CELLS: usize> Grid<CELLS> {
             && cells.all(|&ch| is_blank(ch))
     }
 
+    /// Whether a row shows `text` anywhere along it.
+    pub fn shows(&self, text: &str) -> bool {
+        (0..self.rows).map(|row| self.row(row)).any(|cells| {
+            (0..cells.len()).any(|at| {
+                let mut rest = cells[at..].iter();
+                text.chars().all(|ch| rest.next() == Some(&ch))
+            })
+        })
+    }
+
     /// Writes log text. `\n` starts a line, `\r` goes back to its start, `\x08`
     /// moves back a cell (to the end of the row above from the first column) and
     /// `\x0c` clears the screen. Other control characters are dropped, so no cell

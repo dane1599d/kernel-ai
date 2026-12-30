@@ -22,8 +22,7 @@
 //! The shell's log has each change once. There is no Stop for a line while it
 //! waits on the model yet, so a model call that fails partway stands for one.
 
-use crate::agent_desk_tests::{START, click};
-use crate::display::claim;
+use crate::agent_desk_tests::{START, click, window_up};
 use crate::{hpet, ipc, log, process, threads};
 use alloc::format;
 use alloc::string::String;
@@ -46,8 +45,6 @@ const READ_MS: u64 = 1_000;
 const IN_CALL_MS: u64 = 700;
 /// The app's window: the first frame, at 48,52, and its title bar 8 px down.
 const TITLE: (i32, i32) = (150, 60);
-/// Time for comphost to start the app and paint its window under TCG.
-const OPEN_MS: u64 = 20_000;
 /// How often `seen` is asked: well over comphost's `ui::POLL_MS` (20 ms),
 /// the most it waits between looks at its windows and its effects' results,
 /// so the asking never crowds those looks out.
@@ -281,14 +278,7 @@ fn logged_once(ticket: u32) -> Result<(), &'static str> {
 
 /// The app's window, given the keys, and a read with no line running.
 fn first_read() -> Result<(), &'static str> {
-    let deadline = now_ms() + OPEN_MS * 3;
-    while !claim::showing() || process::named("wait-window").is_empty() {
-        if now_ms() > deadline {
-            return Err("wait-reads: desktop or the app never started");
-        }
-        threads::sleep_ms(100);
-    }
-    threads::sleep_ms(OPEN_MS);
+    window_up(CASE, "wait-window")?;
     let mut at = START;
     click(&mut at, TITLE);
     threads::sleep_ms(1_000);

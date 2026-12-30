@@ -32,7 +32,7 @@
 //! first`; an ask the retire finds still waiting says `dropped: the agent was
 //! retired`. Either counts (#1913's second CI run).
 
-use crate::agent_desk_tests::{START, TERM_TITLE, click, wait};
+use crate::agent_desk_tests::{START, TERM_TITLE, click, printed, wait};
 use crate::app_editor_files_tests::shell;
 use crate::claim_tests::{type_keys, type_text};
 use crate::display::claim;
@@ -227,8 +227,7 @@ pub fn check() -> Result<(), &'static str> {
     wait(CASE, "desktop and term", || {
         claim::showing() && ask_box::alive() && running("term")
     })?;
-    // term opens its window with its first call.
-    threads::sleep_ms(3_000);
+    printed(CASE, "term: opened its window")?;
     let mut at = START;
 
     typed(&mut at, INSTALL)?;
