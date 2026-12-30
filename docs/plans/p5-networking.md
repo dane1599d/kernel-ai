@@ -1,6 +1,6 @@
 # P5 plan: secure networking
 
-Status: **closed** on 2026-11-18, but for `Hold`, its one open item (section 11). Approved by the founder on 2026-10-27, with the defaults (#165). Tasks 1-13 are on main, and every exit case passes there under KVM and TCG. Task 14 is deferred to after the v0.1 tag. `Hold` ("undo send", founder 2026-11-16) has its transport on main; its outbox and its row are in review.
+Status: **closed** on 2026-11-18. `Hold`, the one item section 11 lists as open, landed that day ([row](../decisions/rows/2026-11-18-hold-built-for-p5-close.md)); section 11 was written before it did. What a person can reach today is in [the roadmap](../roadmap.md#3-status). Approved by the founder on 2026-10-27, with the defaults (#165). Tasks 1-13 are on main, and every exit case passes there under KVM and TCG. Task 14 is deferred to after the v0.1 tag.
 
 This plan covers the work that the accepted ADRs and the execution plan ([ADR 0000](../adr/0000-execution-plan.md) §3 and §5, P5 rows) put in P5:
 - [ADR 0001](../adr/0001-capabilities.md): `NetDest` per app;

@@ -1,126 +1,125 @@
 # Kernel AI
 
-**An operating system with a local AI built in.** Kernel AI is a from-scratch x86_64 OS written in Rust. A language model (Qwen3-4B) runs inside the OS, on the CPU, through our own inference engine. There is no cloud and no external server. You talk to the system at one prompt, `kai>`, and the model can answer questions, write scripts that act on the system, and tune the scheduler.
-
-![The kai> prompt: the local model proposes a scheduler change, asks before trying it, and its guard rolls the trial back](docs/images/tune-demo.png)
-
-*An early `tune editor` run. The model proposes a policy and explains why. The OS asks before it runs a trial, measures the result, and rolls the change back by itself when a guard fails.*
-
-## What it does
-
-- **One prompt for everything.** The shell is a REPL. Built-in commands, scripts in [Rhai](https://rhai.rs) and plain English all go to `kai>`.
-- **The AI acts, within limits.** Plain-English requests become scripts. The OS parses each script again and shows it to you. A script that only reads runs at once; one that changes anything runs only after you type yes. Every script is logged.
-- **The AI tunes the OS.** `tune` lets the model choose a scheduler policy for a program. The kernel runs it as a measured trial with guardrails and reverts it on any regression. The model never sits in the scheduling path. This is milestone M10, and it passes its exit test: across 5 seeds the editor's p99 latency fell to 0.44-0.67x of the default's, with background work unharmed.
-- **Live-editable, as in TempleOS.** User-mode components carry their own source. A component edited in the OS rebuilds and reloads without a reboot, keeps its state, and rolls back by itself if the new version breaks. Faults and stack frames point to source lines.
-- **Our own engine.** The GGUF reader, tokenizer, quantised kernels (AVX2, AVX-512, VNNI) and Qwen3 forward pass are written for this project. Every SIMD tier is tested to give the same bits as the plain one.
+Kernel AI is an x86_64 operating system written from scratch in Rust, with a language model built in that runs on the CPU and uses no cloud service. It is early work that runs in a virtual machine: something to try and read, not a system to rely on.
 
 ## Status
 
-The first release candidate, **v0.1.0-rc.1, "an AI-native OS you can try"**, is out on the [Releases page](https://github.com/dane1599d/kernel-ai/releases). It runs in a VM (QEMU or VirtualBox) and boots to a desktop with seven built-in apps (Terminal, Files, Notes, Settings, System Monitor, Models and an editor). Each app is a signed package whose actions the AI calls by name. There is a writable disk with undo, and TempleOS's idea of a `c>` prompt that runs C as you press Enter. rc.1 has no browser, no internet and no real-hardware drivers. v0.1.0 itself stays as it was cut, on the `release/v0.1` branch, plus the release signing and the rc.1 VirtualBox fixes. rc.2 and the final tag wait on [the P4 checklist](docs/plans/p4-apps.md#35-the-v01-checklist).
+This is `main` on 29 December 2026.
 
-Since rc.1, `main` has gained two big pieces, which ship in **v0.2**, not in v0.1:
+| Area | Works today | Not yet |
+|---|---|---|
+| **Desktop** | Boots to a desktop with windows, a Start menu, a taskbar and a side pane for Kai, the assistant. | No clipboard. US keyboard layout only. |
+| **Apps** | Terminal, Files, Notes, Settings, System Monitor, Models and an Editor. | No browser, mail, office or media apps. Files previews a text file but cannot open it in the Editor. |
+| **Kai** | Answers questions, runs OS actions, operates the apps, and remembers facts you ask it to. It got 46 of 50 requests right in our script test on 8 December 2026. | A goal you give it is accepted but never run. An app it writes for you is installed but does not open. It sees only the first 4 KB of a web page, as raw HTML. |
+| **Files** | Our own filesystem, with a trash, snapshots, `undo` and search by keyword. Files survive a reboot, and a power cut in tests. | No search by meaning. |
+| **Packages** | In an image you build, the built-in apps are signed packages. | `install` is a stub: it answers "Done" and installs nothing. Nothing in the OS starts an online install. |
+| **Updates** | Two system slots, with rollback if a new one fails. Tested with a test disk and a mock server. | Nothing in the OS starts an update, and there is no public update server. |
+| **Network** | DNS and HTTPS on a virtio network card. Kai can fetch a page from a site you name. | No built-in app reaches a site; the question an app must ask first has only been tried with a test app. Downloading a model inside the OS needs files from a repository that is still private. |
+| **Hardware** | QEMU and VirtualBox. | Real PCs are not supported. There is no installer and no driver for a real network card, and no app can play sound. |
+| **Release** | [v0.1.0-rc.1](https://github.com/dane1599d/kernel-ai/releases) (November 2026) boots to an older desktop. | It cannot import a model or update itself. The next release waits on signing keys that have not been made. |
 
-- **Kai Desk:** a Windows 11-style desktop with a Start menu on the Super key, a taskbar and Kai's side pane.
-- **Networking (P5, closing now):** installs from the online package store, model downloads and signed updates over the internet. Apps can reach a website after you allow that site once.
+### What Kai may do without asking
 
-The next goal is a production-grade OS people have a reason to use, with the local AI able to operate everything in it. That plan is the [product roadmap](docs/roadmap.md#3b-product-roadmap-draft-for-founder-approval-2026-10-20): a desktop, files, networking, existing apps and real hardware. It is a draft and a multi-year program.
+Kai answers a request in words, or with an OS action, an app's own action or a short script. Code, not the model, then decides what happens:
+
+- **Runs at once:** anything that only reads, and most changes you plainly asked for that can be undone. If your request names no action, one undoable change may run, and the reply starts "Taken as".
+- **Asks first:** a change with no undo, anything that sends your data out or reaches a site you did not name, and any change Kai added by itself. A few changes always ask even though they can be undone, such as installing an app Kai wrote, setting a goal or closing a window.
+- **Refused:** a few actions that are off limits.
+
+Every action is logged, and `undo` reverses the last one that can be undone.
 
 ## Try it
 
-### Requirements
+### From source
 
-- **CPU:** x86_64 with AVX2, FMA and F16C (most PCs from the last ten years). AVX-512 is used when present.
-- **Memory for the VM:** 4 GiB at least, 6 GiB or more recommended. Qwen3-4B, the default, needs a guest of about 4.1 GiB, so a host with 8 GB of RAM or more; with 4 GiB, `setup` offers the smaller Qwen3-1.7B.
-- **Disk:** about 2.5 GB for the model, plus a few GB for the build.
-- **Software:** Rust through [rustup](https://rustup.rs) (the pinned nightly in `rust-toolchain.toml` installs itself), `curl` and `tar`, and either VirtualBox 7 or QEMU with OVMF.
-
-The tooling is developed on Windows; the QEMU path also runs on Linux. First, check your PC. This changes nothing; it prints a ✓ or ✗ for each requirement, the fix for each ✗, and the path it recommends:
+- **PC:** Windows or Linux on x86_64. Without AVX2, FMA and F16C the model is several times slower.
+- **Memory:** 8 GB or more for Qwen3-4B, whose VM needs about 4.5 GiB. From 4 GB, `setup` offers Qwen3-1.7B, whose VM needs about 3.2 GiB. Both are pinned in [`xtask/models.json`](xtask/models.json).
+- **Disk:** 10 GB free. The model takes 2.5 GB of it.
+- **Software:** [rustup](https://rustup.rs), which installs the nightly pinned in `rust-toolchain.toml`; `curl` and `tar`; and VirtualBox 7 or QEMU with OVMF.
 
 ```bash
-cargo xtask doctor
+cargo xtask doctor   # checks the PC, changes nothing, and says how to fix what is missing
+cargo xtask setup    # recommends a model for your RAM, asks, downloads it and checks its SHA-256
 ```
 
-Then download the model. The image holds none. `setup` recommends the largest model your RAM can run, asks, downloads it with resume and checks its SHA-256:
+**VirtualBox** is the simplest way on Windows:
 
 ```bash
-cargo xtask setup
+cargo xtask vbox            # builds the OS and creates or updates the VM "Kernel AI"
+cargo xtask vbox --start    # boots it in a window
 ```
 
-The models are pinned in [`xtask/models.json`](xtask/models.json): each one's Hugging Face repository, revision, file, size and SHA-256. `setup` downloads only those bytes. In the OS, Models checks a model it imports against the same SHA-256, in the image's signed `models` role, and refuses any other file.
+The VM has three disks: the OS, rebuilt by each `cargo xtask vbox`; the model, read in place; and your files, which are kept. Power the VM off before you build again. It lives in `D:\kai-vbox`, or in the folder `KAI_VBOX_DIR` names, on the same drive as the model. On a Ryzen 7 7700X the model loaded in 5-10 s and answered at 11-12 tokens/s (October 2026).
 
-### VirtualBox (simplest on Windows)
-
-```bash
-cargo xtask vbox            # build the release kernel and its boot disk; create or update the VM "Kernel AI"
-cargo xtask vbox --start    # boot it in a VirtualBox window (--start --headless for none)
-```
-
-The VM is EFI with NVMe disks: one for the OS, one for the model, which is read in place and never copied, so keep the model store on the same drive as the VM folder (`KAI_VBOX_DIR`). Power the VM off before running `cargo xtask vbox` again. `--name NAME` makes a separate VM, and nothing else in VirtualBox is touched. Input is a USB keyboard and tablet on the VM's xHCI controller, so the pointer moves in and out of the window without being captured (no Right Ctrl). The xHCI controller is in VirtualBox's base package since 7.0, so no Extension Pack is needed; `:mouse` at the terminal shows the last pointer report. On a Ryzen 7 7700X with 8 vCPUs the model loads in 5-10 s and answers at 11-12 tokens/s.
-
-### QEMU
-
-QEMU needs a hardware accelerator to be usable with the model: KVM on Linux, KVM inside WSL2 on Windows (what CI uses), or WHPX. `cargo xtask doctor` says which you have and the steps for the rest. Then, for example:
+**QEMU** needs KVM, or WHPX on Windows, to be fast enough for the model:
 
 ```bash
 cargo xtask run --accel kvm --local qwen3-4b-2507   # Linux
-cargo xtask run --accel wsl --local qwen3-4b-2507   # Windows, QEMU in WSL2
-cargo xtask run --accel kvm --local qwen3-4b-2507 --workload A   # with the demo workload for `tune editor`
+cargo xtask run --accel wsl --local qwen3-4b-2507   # Windows, with QEMU inside WSL2
 ```
 
-### From a release image, in QEMU
+Without `--local` it boots with no model attached; everything except the AI works.
 
-A release (from `v0.1.0-rc.1`) has the image, `kernel-ai-<version>-x86_64.img.zst`, with `SHA256SUMS` and notes naming the model. Unpack it with `zstd -d`, download the model the notes name (or run `cargo xtask setup`), and boot with the model as a read-only disk with the serial `kai-import`. The image carries its own writable `kai-data` (partition 5, 8 GiB), so no other disk is needed. For example, on Linux with KVM:
+### From the rc.1 image
+
+This needs QEMU but no build. rc.1 is older than `main` and cannot fetch anything from the internet. Get `kernel-ai-v0.1.0-rc.1-x86_64.img.zst` from the [Releases page](https://github.com/dane1599d/kernel-ai/releases) and unpack it with `zstd -d`. Download the model file its notes name, and check its SHA-256 yourself, because this way of attaching it skips the signature check. On Linux:
 
 ```bash
-qemu-system-x86_64 -machine q35 -accel kvm -cpu max -smp 4 -m 6G -drive if=pflash,format=raw,readonly=on,file=OVMF_CODE.fd -drive if=pflash,format=raw,file=OVMF_VARS.fd -drive if=none,id=boot,format=raw,file=kernel-ai-0.1.0-x86_64.img -device virtio-blk-pci,drive=boot,serial=kai-boot,bootindex=0 -drive if=none,id=import,format=raw,readonly=on,file=Qwen3-4B-Instruct-2507-Q4_K_M.gguf -device virtio-blk-pci,drive=import,serial=kai-import
+qemu-system-x86_64 -machine q35 -accel kvm -cpu max -smp 4 -m 6G \
+  -drive if=pflash,format=raw,readonly=on,file=OVMF_CODE.fd \
+  -drive if=pflash,format=raw,file=OVMF_VARS.fd \
+  -drive if=none,id=boot,format=raw,file=kernel-ai-v0.1.0-rc.1-x86_64.img \
+  -device virtio-blk-pci,drive=boot,serial=kai-boot,bootindex=0 \
+  -drive if=none,id=model,format=raw,readonly=on,file=Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+  -device virtio-blk-pci,drive=model,serial=kai-model
 ```
 
-The first start installs the release into its slots and restarts once by itself; leave the VM running. Then no model runs yet, so import it yourself: press Ctrl+Alt+F12 for the console, type `models import` and press `y` to allow it. `models` shows when it is stored; then `models use qwen3-4b-2507` makes it the model from the next restart. A release imports only a model its signed `models` role names, and that role comes with task 18, so until `v0.1.0-rc.1` no release image can import one. Use your own copy of `OVMF_VARS.fd`, which the firmware writes to. VirtualBox needs a VDI made with `VBoxManage convertfromraw`; `cargo xtask vbox` above sets up the same VM from source.
+Use your own copy of `OVMF_VARS.fd`; the firmware writes to it. The first start installs the system and restarts once by itself. The release notes say to import the model instead, but rc.1 cannot: it has no signed list of models to check a file against. Attaching the model as a `kai-model` disk is read from rc.1's code and has not been tried. CI booted that build, with a test key added, but not with such a disk.
 
-### Things to type at `kai>`
+### Things to type
 
-| Type | What happens |
+Press Super for Start or Ctrl+Space for Kai's pane, or open Terminal for the `kai>` prompt. Ctrl+Alt+F12 switches to a full-screen console, with the same prompt, and back. Lines that start with `:` are kernel commands (`:help` lists them) and work only on the console. So does what asks a question the desktop cannot show: `tune`, and a script Kai wrote that needs your yes.
+
+| Type at `kai>` | What happens |
 |---|---|
-| `help` and `:help` | The commands and the terminal's own `:` commands. |
-| `show me the cpus please` | The model writes a read-only script; it is shown and runs at once. |
-| `ask What does an operating system kernel do?` | The local model answers. |
-| `:model` | The model, its CPU tier, and one timed prompt with tokens/s. |
-| `let x = 6; fn sq(n) { n * n }; sq(x)` | Rhai, run directly. |
-| `threads`, `policy`, `ps`, `mem` | Scheduler statistics, the current policy, services, memory. |
-| `tune editor` | With `--workload A`: the model proposes a scheduler change, you type yes, the kernel trials it. `tune undo` reverts. |
+| `help` | Lists the shell's commands. |
+| `show me the cpus please` | Kai turns it into an action that only reads, and runs it. |
+| `ask What does an operating system kernel do?` | The model answers in words. |
+| `ps`, `mem`, `threads`, `policy` | Shows services, memory, scheduler counts or the scheduling policy. |
+| `let x = 6; fn sq(n) { n * n }; sq(x)` | Runs as [Rhai](https://rhai.rs), the shell's script language. |
+| `undo` | Reverses the last action that can be undone. |
+| `:model` | Console only. Shows the model and times a test prompt. |
+| `:c` | Console only. A `c>` prompt that compiles and runs C as you press Enter. `:rhai` goes back. |
 
-With no model attached, everything except the AI works, and `:setup` prints the steps.
+- **Tune the scheduler:** on the console, type `tune` and a name from `ps`, such as `tune shell`. The shell watches for 3 seconds, and the model keeps the policy or proposes another. If you type yes, the kernel measures a trial and keeps the change only if it is clearly faster and starves nothing; otherwise it puts the old policy back. In a test on 11 November 2026, with an editor running beside a heavy build, the editor's p99 latency fell to 0.50-0.67x of the default's over five seeds. The test is `cargo xtask tune ab`, which needs QEMU but no KVM and no model. Its weekly run on `main` has never passed. Today it stops and asks for a new recording, because the figures the model was shown have changed since its answer was recorded; `cargo xtask tune record --local qwen3-4b-2507 --mix C` makes one. You cannot repeat the test at the prompt, because a normal boot does not start its programs.
+- **Edit a running component:** start with `cargo xtask run --edit`. On the console, `:edit notes` opens the source of a small service, `help` then lists the editor's commands, `build` builds your change on the host, and `:apply` asks and swaps it in without a reboot. The service keeps its state, and rolls back if the new version breaks.
 
-## How it's built
+## How it is built
 
-The kernel boots through Limine on UEFI. Services, the shell and the model run in ring 3 under a supervisor that restarts them when they crash. xtask builds everything and drives QEMU and VirtualBox.
+The kernel boots through Limine on UEFI. Services, the shell, the apps and the model run in user mode, under a supervisor that restarts them when they crash.
 
 | Path | What it is |
 |---|---|
-| `kernel/` | The kernel: memory, interrupts, SMP scheduler, virtio and NVMe drivers, syscalls, terminal. |
-| `user/` | Ring-3 programs, including the `llm` service that runs the model. |
-| `xtask/` | Host tool: build, run, boot tests, model setup, benchmarks, `doctor`, `vbox`, `tune`. |
-| `gguf/`, `bpe/`, `quant/`, `infer/`, `cpufeat/` | The inference engine: model files, tokenizer, quantised SIMD kernels, Qwen3 forward pass, CPU features. |
-| `shellcore/`, `termcore/`, `llmproto/` | The shell and its AI script path, terminal logic, the protocol to the `llm` service. |
-| `sched/`, `mm/` | Scheduler policies, watchdog and simulator; memory and reclaim logic. |
-| `livecore/`, `wasmhost/`, `compsdk/`, `components/`, `editcore/` | Live-editable WebAssembly components and the edit loop. |
-| `supervise/`, `kabi/`, `uelf/`, `nvme/`, `acpitables/`, `linetable/` | Supervisor, kernel ABI, ELF loading, NVMe, ACPI, address-to-source tables. |
+| `kernel/`, `sched/`, `mm/` | The kernel, its scheduling policies and its memory logic. |
+| `user/`, `supervise/` | The user-mode programs and their supervisor. |
+| `gguf/`, `bpe/`, `quant/`, `infer/` | The inference engine: model files, tokenizer, SIMD kernels, Qwen3. |
+| `shellcore/`, `agentabi/`, `llmproto/` | The shell, the list of actions Kai can use, and the protocol to the model. |
+| `deskcore/`, `uikit/`, `apps/` | The desktop, its widgets and the built-in apps. |
+| `kaifs/`, `kainet/`, `kaipkg/`, `kaituf/` | The filesystem, HTTPS, packages, and signed metadata. |
+| `wasmhost/`, `livecore/`, `components/` | WebAssembly apps and live-editable components. |
+| `xtask/` | The host tool that builds, runs and tests everything. |
 
-Most logic lives in `no_std` crates with host unit tests. CI ([.github/workflows](.github/workflows)) runs format, lint and those tests, then boots the kernel in QEMU under both KVM and TCG for every boot case. The cases cover faults, timers, scheduling latency, SMP storms, live edits, and the model path on generated test models. Separate workflows run the 10-minute soak, the deterministic (icount) A/B test of `tune`, and real-model jobs.
+## Tests
+
+Most logic is in `no_std` crates with host tests. CI ([.github/workflows](.github/workflows)) runs them on every pull request that changes code. On `main`, and on each batch of merges that can change the image, it also boots the OS in QEMU for every boot case, under KVM and TCG. Boot cases use a mock model or a small generated one. Runs with the real model are started by hand.
 
 ```bash
-cargo xtask test --accel kvm   # every boot case (Linux or WSL2), as CI runs them
-cargo xtask soak               # the 10-minute spawn/exit/sleep storm
-cargo xtask bench quant        # the engine's speed on this CPU
+cargo xtask test --accel kvm   # every boot case (Linux or WSL2)
 cargo xtask model chat "What does an operating system kernel do?"   # the engine on the host, no VM
 ```
 
-More:
-
-- [docs/roadmap.md](docs/roadmap.md): what is built, milestone by milestone, and the product roadmap.
-- [docs/decisions.md](docs/decisions.md): design decisions, settled and open.
-- [docs/research/](docs/research/): the research behind them.
+The [roadmap](docs/roadmap.md) has the plan, [docs/adr](docs/adr/README.md) the design records, and [docs/decisions.md](docs/decisions.md) the log of decisions.
 
 ## Licence
 
-Kernel AI is under the [Mozilla Public License 2.0](LICENSE) (ADR [0009](docs/adr/0009-licence.md)). `kabi/`, `compsdk/` and the interfaces under `wit/` are `MIT OR Apache-2.0`, so programs written for Kernel AI can compile them in under any licence, and the AI's worked examples (`llmproto/src/examples.rs`) are `0BSD`. What the AI writes for you is yours. Contributions are welcome under the same terms, signed off with the DCO: see [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) for reporting a vulnerability. Third-party code keeps its own licence, listed in [NOTICES.txt](NOTICES.txt); the models are not bundled and keep theirs (Qwen3: Apache-2.0).
+Kernel AI is under the [Mozilla Public License 2.0](LICENSE) (ADR [0009](docs/adr/0009-licence.md)). `kabi/`, `compsdk/` and the interfaces under `wit/` are `MIT OR Apache-2.0`, so programs written for Kernel AI can compile them in under any licence, and the AI's worked examples (`llmproto/src/examples.rs`) are `0BSD`. What the AI writes for you is yours. Contributions are welcome under the same terms, signed off with the DCO: see [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) for reporting a vulnerability. Third-party code keeps its own licence, listed in [NOTICES.txt](NOTICES.txt). The models are not bundled and keep theirs (Qwen3: Apache-2.0).

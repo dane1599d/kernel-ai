@@ -1,6 +1,6 @@
 # Search's embedder and the memory admission rule
 
-Status: a proposal for the founder to decide. No code, and no ADR text is changed here. Figures are from the repo's constants at `7ff6e54e` and from #1949's measured peaks; anything estimated says so.
+Status: a proposal for the founder to decide. No code, and no ADR text is changed here. Figures are from the repo's constants at `7ff6e54e` and from #1949's measured peaks; anything estimated says so. Since then #1960 put `index` in the shipped plan with `pages=20480` (80 MiB), so what this says about the keyword line is done; the embedder's admission is still open.
 
 ## The problem
 

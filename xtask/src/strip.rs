@@ -1,10 +1,20 @@
-//! Shrinks a user program for the boot drive: the kernel's loader reads only the
-//! ELF header, the program headers, the loadable segments and the "KAI" note, so
-//! everything after the last of them (debug info, section headers) is cut off. The line table is
-//! built from the full file on the host before this.
+//! Shrinks the kernel and the user programs for the boot drive: their loaders
+//! (Limine, and the kernel) read only the ELF header, the program headers, the
+//! loadable segments and the "KAI" note, so everything after the last of them
+//! (debug info, section headers) is cut off. The line table is built from the
+//! full file on the host before this. The full file, for a debugger, stays where
+//! cargo built it; release-images.yml keeps the release kernel's as `kernel-elf`.
 
-/// Returns `elf` truncated after its last loadable byte, without section headers.
-pub fn for_boot(elf: &[u8]) -> Result<Vec<u8>, String> {
+use std::ops::Range;
+
+/// Where the kernel's segments load: `kernel/linker.ld`'s base to the last page.
+pub const KERNEL: Range<u64> = 0xffff_ffff_8000_0000..0xffff_ffff_ffff_f000;
+/// Where a user program's segments load.
+pub const PROGRAM: Range<u64> = 0x1_0000..kabi::layout::HEAP_BASE;
+
+/// Returns `elf`, whose segments must load within `allowed`, truncated after its
+/// last loadable byte, without section headers.
+pub fn for_boot(elf: &[u8], allowed: Range<u64>) -> Result<Vec<u8>, String> {
     let read = |at: usize, len: usize| -> Result<u64, String> {
         let bytes = elf.get(at..at + len).ok_or("ELF header is cut short")?;
         let mut value = [0u8; 8];
@@ -34,7 +44,6 @@ pub fn for_boot(elf: &[u8]) -> Result<Vec<u8>, String> {
     stripped[40..48].fill(0);
     stripped[60..64].fill(0);
     // Same segments, same contents, as the kernel will see them.
-    let allowed = 0x1_0000..kabi::layout::HEAP_BASE;
     let before = uelf::parse(elf, allowed.clone()).map_err(|e| format!("{e:?}"))?;
     let after = uelf::parse(&stripped, allowed).map_err(|e| format!("{e:?}"))?;
     let same = before.entry == after.entry
@@ -51,11 +60,11 @@ pub fn for_boot(elf: &[u8]) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::for_boot;
+    use super::{PROGRAM, for_boot};
 
     #[test]
     fn rejects_non_elf_input() {
-        assert!(for_boot(b"not an elf at all, just text").is_err());
-        assert!(for_boot(&[0x7F, b'E', b'L', b'F', 2]).is_err());
+        assert!(for_boot(b"not an elf at all, just text", PROGRAM).is_err());
+        assert!(for_boot(&[0x7F, b'E', b'L', b'F', 2], PROGRAM).is_err());
     }
 }

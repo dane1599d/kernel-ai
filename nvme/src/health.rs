@@ -298,7 +298,9 @@ pub enum Failure {
     /// outstanding. `arm` would send one more over the limit; each of those
     /// held is re-armed in its place as it completes.
     LimitExceeded,
-    /// Any other status, as the completion gave it: SCT, then SC.
+    /// Any other status, as the completion gave it: SCT, then SC. Status
+    /// 0x005 (command aborted due to power loss notification) stays here: a
+    /// reset follows, so the driver builds a new [`Events`].
     Other(u16),
 }
 

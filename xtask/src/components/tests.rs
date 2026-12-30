@@ -29,19 +29,6 @@ fn the_source_bundle_holds_the_crate_and_its_component_dependencies() {
     assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
 }
 
-fn fixture(component: &'static str) -> Version {
-    Version {
-        label: "1",
-        recipe: Recipe {
-            component,
-            krate: "none",
-            dirs: &[],
-            feature: None,
-            wit: &[],
-        },
-    }
-}
-
 #[test]
 fn the_test_only_versions_are_not_in_the_set_that_ships() {
     for fixture in TEST_ONLY {
@@ -61,46 +48,67 @@ fn the_test_only_versions_are_not_in_the_set_that_ships() {
     }
 }
 
-#[test]
-fn an_image_that_ships_refuses_a_fixture() {
-    let module = |path: &str| Module {
+fn module(path: &str) -> Module {
+    Module {
         path: path.into(),
         bytes: Vec::new(),
-    };
-    let fixtures = [fixture("fixture-window")];
-    let clean = [
-        module("comp/notes/1.wasm"),
-        module("comp/settings-window/1.wasm"),
-    ];
-    assert_eq!(check_none_of(&clean, &fixtures), Ok(()));
-    let dirty = [
-        module("comp/notes/1.wasm"),
-        module("comp/fixture-window/1.wasm"),
-    ];
-    assert_eq!(module_path(&fixtures[0]), "comp/fixture-window/1.wasm");
-    let why = check_none_of(&dirty, &fixtures).unwrap_err();
-    assert!(why.contains("comp/fixture-window/1.wasm"), "{why}");
-    // A component whose name only starts the same, or another version of the
-    // same component, is not the fixture.
-    let near = [
-        module("comp/fixture-window-x/1.wasm"),
-        module("comp/fixture-window/2.wasm"),
-    ];
-    assert_eq!(check_none_of(&near, &fixtures), Ok(()));
-    // The list that ships is checked with `check_no_test_only`: `notes` 1
-    // and 2 ship, its broken versions do not.
-    assert_eq!(check_no_test_only(&clean), Ok(()));
-    let shipped: Vec<Module> = VERSIONS.iter().map(|v| module(&module_path(v))).collect();
+    }
+}
+
+/// The components built for a release are the ones the shipped plan starts, and
+/// it builds every program that plan needs.
+#[test]
+fn a_release_carries_all_the_shipped_plan_starts() {
+    let shipped = shipped();
+    let components: BTreeSet<String> = VERSIONS.iter().map(module_path).collect();
+    let planned = shipped.iter().filter(|path| path.starts_with("comp/"));
+    assert_eq!(planned.cloned().collect::<BTreeSet<_>>(), components);
+    let root = crate::workspace_root();
+    for program in shipped.iter().filter_map(|path| {
+        path.strip_prefix("user/")
+            .and_then(|path| path.strip_suffix(".elf"))
+    }) {
+        let source = root.join("user/src/bin").join(program);
+        assert!(
+            source.with_extension("rs").exists() || source.join("main.rs").exists(),
+            "{program} is planned but is no user program"
+        );
+    }
+    // The name the kernel itself starts a script's jobs by.
+    let job = include_str!("../../../kernel/src/process/job.rs");
+    assert!(job.contains("PROGRAM: &str = \"scriptrun\";"));
+}
+
+#[test]
+fn an_image_that_ships_refuses_what_its_plan_cannot_start() {
+    let shipped: Vec<Module> = shipped().iter().map(|path| module(path)).collect();
     assert_eq!(check_no_test_only(&shipped), Ok(()));
-    for broken in ["3-import", "3-health", "3-trap", "3-spin"] {
-        let path = std::format!("comp/notes/{broken}.wasm");
-        let why = check_no_test_only(&[module("comp/notes/2.wasm"), module(&path)]);
-        assert!(why.unwrap_err().contains(&path), "{broken}");
+    // What is neither a program nor a component is not the check's business.
+    let others = [module("kernel.lines"), module("pkgrepo/root.json")];
+    assert_eq!(check_no_test_only(&others), Ok(()));
+    let fixtures = TEST_ONLY.iter().map(module_path);
+    for path in fixtures.chain(
+        [
+            // Test programs, and the ones no shipped plan line starts.
+            "user/crasher.elf",
+            "user/hog.lines",
+            "user/term.elf",
+            "user/goals.elf",
+            "user/maint.elf",
+            // The edit service needs a build service, which no release has.
+            "user/edit.elf",
+            // Another version of a component that ships.
+            "comp/files-window/2.wasm",
+        ]
+        .map(String::from),
+    ) {
+        let why = check_no_test_only(&[module("user/shell.elf"), module(&path)]);
+        assert!(why.unwrap_err().contains(&path), "{path}");
     }
     // A test agent offered in the image's repository does not ship either
     // (P4d); an app's target does.
     let offer = "pkgrepo/targets/agentask-1.0.0.kpkg";
-    let why = check_no_test_only(&[module("comp/notes/2.wasm"), module(offer)]);
+    let why = check_no_test_only(&[module(offer)]);
     assert!(why.unwrap_err().contains(offer));
     let app = module("pkgrepo/targets/notes-1.0.0.kpkg");
     assert_eq!(check_no_test_only(&[app]), Ok(()));
@@ -122,6 +130,7 @@ fn the_shipping_images_run_the_check_and_only_the_test_images_build_fixtures() {
             "{name}"
         );
         assert!(!source.contains("build_for_tests"), "{name}");
+        assert!(source.contains("userbuild::build_shipped("), "{name}");
     }
     // The tasks that boot test cases (build, test, the smoke) and tune build
     // the test images, with the fixtures; none of them packs only what ships.
@@ -370,14 +379,8 @@ fn a_packed_module_keeps_its_bytes_and_says_what_it_is() {
     let module = Vec::from(&b"\0asm\x01\0\0\0"[..]);
     let source = artifact::bundle(&[("components/notes/src/lib.rs", b"//")]);
     let root = crate::workspace_root();
-    let bytes = pack(
-        &root,
-        &TEST_ONLY[0].recipe,
-        TEST_ONLY[0].label,
-        module.clone(),
-        &source,
-    )
-    .unwrap();
+    let broken = TEST_ONLY.iter().find(|v| v.label == "3-import").unwrap();
+    let bytes = pack(&root, &broken.recipe, broken.label, module.clone(), &source).unwrap();
     let parsed = artifact::parse(&bytes).unwrap();
     assert_eq!(parsed.manifest.lifecycle, 2);
     let actions = livecore::actions::parse(parsed.actions.unwrap()).unwrap();
