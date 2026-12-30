@@ -55,8 +55,10 @@ proves() {  # $1 run id; 0 when the run passed $tree
       else empty end' "$T/jobs")
   [ -n "${lint:-}" ] || { echo "landed: run $1 did not pass every gate"; return 1; }
 
-  # actions/checkout prints the commit it left checked out.
-  api "actions/jobs/$lint/logs" log || return 1
+  # actions/checkout prints the commit it left checked out. A log has colour
+  # codes, which newer gh withholds without this flag and older gh has no flag for.
+  gh api "repos/$R/actions/jobs/$lint/logs" --allow-escape-sequences > "$T/log" 2> /dev/null \
+    || api "actions/jobs/$lint/logs" log || return 1
   merge=$(awk '/git log -1 --format=%H\r?$/ { getline; print $2; exit }' "$T/log" | tr -d '\r')
   [[ $merge =~ ^[0-9a-f]{40}$ ]] || { echo "landed: run $1 does not say what it checked out"; return 1; }
   api "git/commits/$merge" commit || return 1
