@@ -19,7 +19,9 @@
 //!    keys`) is the person's Allow. `pkg` installs the build's exact bytes from
 //!    `local` as generation 2 and starts the app on the plan's `start=local`
 //!    line, and its window, "Shopping", opens. `undo` puts packages back to
-//!    generation 1, which ends the app; the source stays. Then `cc build`
+//!    generation 1, which ends the app; the source stays. `install it` opens
+//!    that build's card again, and a second `y` installs it until the next
+//!    `undo`. Then `cc build`
 //!    fills the line with [`APPS`]: one named like a service of the system's
 //!    and a fifth are each refused with what to do, and nothing of them runs.
 //!    A new version of chess still fits: it runs in the old one's place, and
@@ -41,6 +43,7 @@ use crate::pkg_tests::{Step, generation, wait_for};
 use crate::{ask_box, ipc, log, process, terminal, threads};
 use alloc::format;
 use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering};
 use fsproto::{How, Reply, Request};
 use kabi::handle::Rights;
 
@@ -113,6 +116,7 @@ pub fn check(boot: Boot) -> Result<(), &'static str> {
         return denied(case);
     }
     allowed(case)?;
+    allowed_again(case)?;
     full(case)?;
     replaced(case)
 }
@@ -177,6 +181,38 @@ fn allowed(case: &str) -> Result<(), &'static str> {
     })?;
     source_stays(case)?;
     log!("{case}: undo removed {NAME}, and its source stays in /home/user/apps/{NAME}/");
+    Ok(())
+}
+
+static ANSWERED: AtomicBool = AtomicBool::new(false);
+
+/// Types `install it`, whose card is answered as the terminal has it answered.
+fn install_it(_: usize) {
+    terminal::shell_line_answered("install it");
+    ANSWERED.store(true, Ordering::Release);
+}
+
+/// The undone build installs again, though `local` holds it already, and
+/// `undo` takes it out again.
+fn allowed_again(case: &str) -> Result<(), &'static str> {
+    threads::spawn("install it", install_it, 0)?;
+    until(case, "the second install card", STEP_MS, ask_box::shown)?;
+    threads::sleep_ms(CARD_MS);
+    // "y" on the card again.
+    log!("{case}: ready for keys");
+    until(case, "the second card's answer", STEP_MS, || {
+        ANSWERED.load(Ordering::Acquire)
+    })?;
+    runs(case, NAME)?;
+    let undone = line(case, "undo")?;
+    if !undone.contains("packages back to generation ") {
+        log!("{case}: undo: {undone:?}");
+        return Err("app-build: undo did not take the second install out");
+    }
+    until(case, "the app to end again", STEP_MS, || {
+        process::named(NAME).is_empty()
+    })?;
+    log!("{case}: install it put the undone {NAME} 0.0.1 back in, and undo took it out again");
     Ok(())
 }
 

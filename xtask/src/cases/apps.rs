@@ -144,12 +144,13 @@ pub(super) const CASES: &[TestCase] = &[
     // shopping list, and the shell builds and tries it in the background.
     // Its install card opens by itself; `y y` (the card's two-step Allow)
     // installs it from `local` as generation 2 and its window opens, and
-    // `undo` removes it while its source stays. Four more built apps then fill
-    // the plan's line for them, one with a name like `pkg`'s and a fifth are
+    // `undo` removes it while its source stays; `install it` and `y y` install
+    // it again, until another `undo`. Four more built apps then fill the plan's
+    // line for them, one with a name like `pkg`'s and a fifth are
     // refused, a new version of one takes its place until `undo`, and the next
     // boot starts the four again.
     TestCase {
-        keys: &[&["~600", "y", "y"]],
+        keys: &[&["~600", "y", "y"], &["~600", "y", "y"]],
         expect: &[
             "pkg: generation 1 starts no app from a package",
             "app-build: the line started building shopping in the background",
@@ -163,7 +164,10 @@ pub(super) const CASES: &[TestCase] = &[
             "pkg: switched back from generation 2 to 1's packages as generation 3",
             "pkg: ended, undone: shopping as p-",
             "app-build: undo removed shopping, and its source stays in /home/user/apps/shopping/",
+            "app-build: install it put the undone shopping 0.0.1 back in, and undo took it out again",
             "app-build: four built apps run, and a fifth and one named like pkg were refused with what to do",
+            // Snake, which was stopped, when chess 0.0.2 went in.
+            "it was stopped or could not run, so it stays closed",
             "app-build: chess 0.0.2 ran in 0.0.1's place, undo ran 0.0.1 again, and snake, stopped, stayed closed",
         ],
         data: Some(DATA),
