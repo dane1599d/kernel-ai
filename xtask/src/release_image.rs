@@ -179,9 +179,9 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 /// The modules for the image's repository: `signed`, the committed
 /// `release/pkgrepo`, beneath `pkgrepo/` with `packages`' bytes, which it
-/// signs, at their target paths, and its root as [`TRUST_ANCHOR`]. `test`,
-/// `--test-root`'s repository, replaces it beneath `pkgrepo/` only:
-/// [`TRUST_ANCHOR`] stays the founder's.
+/// signs, at their target paths, and the catalog's chunk lists, which it signs
+/// too, and its root as [`TRUST_ANCHOR`]. `test`, `--test-root`'s repository,
+/// replaces it beneath `pkgrepo/` only: [`TRUST_ANCHOR`] stays the founder's.
 pub(crate) fn repository(
     signed: Option<crate::release_repo::RepoFiles>,
     test: Option<Vec<esp::Module>>,
@@ -205,6 +205,7 @@ pub(crate) fn repository(
                 .iter()
                 .map(|(path, bytes)| (format!("targets/{path}"), bytes.clone()));
             files.extend(targets);
+            files.extend(crate::pkgrepo::models::image_lists()?);
             modules.extend(crate::pkgrepo::as_modules(crate::pkgrepo::Repository {
                 files,
             })?)
@@ -290,8 +291,8 @@ mod tests {
     }
 
     /// The committed repository's root is `kai.root.json` too, byte for byte,
-    /// the packages it signs go beside it at their target paths, and
-    /// `--test-root` swaps the repository alone.
+    /// the packages it signs go beside it at their target paths, then the
+    /// catalog's chunk lists, and `--test-root` swaps the repository alone.
     #[test]
     fn the_founders_root_is_the_trust_anchor_and_stays_under_a_test_root() {
         let signed = vec![
@@ -302,7 +303,7 @@ mod tests {
         let real = repository(Some(signed.clone()), None, &packages).unwrap();
         let paths: Vec<&str> = real.iter().map(|m| m.path.as_str()).collect();
         assert_eq!(
-            paths,
+            paths[..4],
             [
                 TRUST_ANCHOR,
                 "pkgrepo/metadata/1.root.json",
@@ -310,6 +311,7 @@ mod tests {
                 "pkgrepo/targets/notes-1.0.0.kpkg"
             ]
         );
+        assert!(paths.len() > 4 && paths[4..].iter().all(|p| p.ends_with(".chunks")));
         assert_eq!(real[0].bytes, real[1].bytes);
         assert_eq!(real[3].bytes, b"kpkg");
         let test = vec![module("pkgrepo/metadata/1.root.json")];

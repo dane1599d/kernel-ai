@@ -101,6 +101,19 @@ pub fn catalog() -> Result<Vec<Model>, String> {
         .collect()
 }
 
+/// The catalog's chunk lists, each at its path in the image's repository.
+pub fn image_lists() -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut lists = Vec::new();
+    for model in catalog()? {
+        let sha = kaipkg::unhex(&model.sha256).ok_or("a pin is not a SHA-256")?;
+        if let Some(list) = model.chunks {
+            let path = kaipkg::models::image_chunks_path(&sha);
+            lists.push((path, list.into_bytes()));
+        }
+    }
+    Ok(lists)
+}
+
 /// The committed chunk list for the file of `length` bytes and SHA-256
 /// `sha256`, held to both; `None` while none is committed.
 fn committed_list(
