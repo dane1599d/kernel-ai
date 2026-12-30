@@ -582,6 +582,10 @@ spin-b program=spinner burst_ms=3600000 unsupervised",
         plan.push('\n');
         plan.push_str(crate::quota_tests::APPS);
     }
+    if test == SelfTest::AgentQuota {
+        plan.push('\n');
+        plan.push_str(crate::quota_tests::GOALS_LINE);
+    }
     // Settings, started on demand, whose route is `desktop`.
     if test == SelfTest::MemSettings {
         plan.push('\n');
