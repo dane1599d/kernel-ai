@@ -711,7 +711,7 @@ fn script(backends: &mut Backends, text: &str, response: &mut [u8]) -> Result<St
 fn act(backends: &mut Backends, text: &str, response: &mut [u8]) -> Result<String, String> {
     let request = ActRequest::decode(text).ok_or("malformed act request")?;
     let answer = match (&mut backends.local, &backends.server) {
-        (Some(Ok(local)), _) => local.act(&request),
+        (Some(Ok(local)), _) => local.act_or_loading(&request, backends.warming),
         (_, Some(server)) => server.act(&request, &backends.history, response),
         (Some(Err(why)), None) => Err(ActError::Unavailable(format!(
             "the model cannot run ({why})"
