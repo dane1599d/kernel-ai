@@ -12,7 +12,8 @@
 # repository committed it builds the same image with `--test-root`, whose
 # `pkgrepo/` a throwaway root signs, and checks the two images' boot modules and
 # parts agree beneath it. The boot covers the first-start recovery install and
-# the restart as `release-boot` does.
+# the restart as `release-boot` does. `release-download` is that boot with the
+# model downloaded from Hugging Face inside the system instead.
 #
 # No real key (a test root, never a founder's) and no real model but the one
 # release-boot imports and asks one short question, so it does not queue
@@ -80,17 +81,21 @@ jobs:
     env:
       MODEL_ID: qwen3-0.6b
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # QEMU as release.yml's `release-boot`: restored, or built here on a miss.
-      - id: qemu
+      - &qemu
+        id: qemu
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/qemu
           key: qemu-${{ env.QEMU_VERSION }}-ubuntu-24.04-v1
-      - name: Build QEMU ${{ env.QEMU_VERSION }} (the cache missed)
+      - &build-qemu
+        name: Build QEMU ${{ env.QEMU_VERSION }} (the cache missed)
         if: steps.qemu.outputs.cache-hit != 'true'
         run: bash .github/actions/qemu/build.sh
-      - name: OVMF, QEMU's runtime libraries, and KVM for the runner user
+      - &ovmf
+        name: OVMF, QEMU's runtime libraries, and KVM for the runner user
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ovmf libpixman-1-0 libslirp0 libglib2.0-0t64 libfdt1
@@ -98,7 +103,8 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: The QEMU is ${{ env.QEMU_VERSION }}
+      - &qemu-version
+        name: The QEMU is ${{ env.QEMU_VERSION }}
         run: |
           version=$("$HOME/qemu/bin/qemu-system-x86_64" --version | head -1)
           echo "$version"
@@ -106,8 +112,10 @@ jobs:
             "QEMU emulator version $QEMU_VERSION" | "QEMU emulator version $QEMU_VERSION "*) ;;
             *) echo "~/qemu holds '$version', not QEMU $QEMU_VERSION"; exit 1 ;;
           esac
-      - run: rustup show active-toolchain || rustup toolchain install
-      - run: rustup target add wasm32-unknown-unknown
+      - &rustup
+        run: rustup show active-toolchain || rustup toolchain install
+      - &wasm
+        run: rustup target add wasm32-unknown-unknown
       - name: Read the pinned file from the catalog
         id: pin
         run: |
@@ -141,13 +149,15 @@ jobs:
         with:
           path: ${{ runner.temp }}/kai-models
           key: model-${{ steps.pin.outputs.sha256 }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - &build-a
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: build-a
           # Outside the checkout, as every output here: an untracked file marks
           # the build -dirty, which the slot record, the kernel and NOTICES carry.
           path: ${{ runner.temp }}/build-a
-      - name: Boot the release itself once its signed repository is committed
+      - &image
+        name: Boot the release itself once its signed repository is committed
         id: image
         run: |
           if [ -f release/pkgrepo/metadata/1.root.json ]; then
@@ -157,7 +167,8 @@ jobs:
           else
             echo "test_root=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: With none, the test-root build, which differs from build-a's only beneath pkgrepo/
+      - &test-root
+        name: With none, the test-root build, which differs from build-a's only beneath pkgrepo/
         if: steps.image.outputs.test_root == 'true'
         run: |
           test -z "$(git status --porcelain)"
@@ -174,3 +185,30 @@ jobs:
         run: |
           cargo xtask release-boot --image "$RUNNER_TEMP/boot.img" \
             --model "$RUNNER_TEMP/kai-models/$FILE" --accel kvm
+
+  # The same boot with no import disk: `models download` fetches the model
+  # inside the system from Hugging Face, over the kernel's TCP and `kainet`'s
+  # TLS, as in VirtualBox. Every other test of that path has a mock server. It
+  # needs the internet, so it never runs for a pull request or a merge batch.
+  release-download:
+    name: The release downloads qwen3-0.6b from Hugging Face and answers with it
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    # 20 for the image, 30 for the boot, and up to 20 more for a QEMU build.
+    timeout-minutes: 80
+    steps:
+      - *checkout
+      - *qemu
+      - *build-qemu
+      - *ovmf
+      - *qemu-version
+      - *rustup
+      - *wasm
+      - *build-a
+      - *image
+      - *test-root
+      - name: Boot it with no import disk; download, use, restart, ask, save, restart
+        run: |
+          cargo xtask release-boot --image "$RUNNER_TEMP/boot.img" \
+            --model download --accel kvm --timeout 1800
