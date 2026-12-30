@@ -196,11 +196,11 @@ jobs:
   # TLS, as in VirtualBox. Every other test of that path has a mock server. It
   # needs the internet, so it never runs for a pull request or a merge batch.
   release-download:
-    name: The release downloads ${{ inputs.model || 'qwen3-0.6b' }} from Hugging Face and answers with it
+    name: The release downloads a model from Hugging Face and answers with it
     needs: build
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
-    # 20 for the image, 95 for the default model's boot at its limits (30 for
+    # 20 for the image, 90 for the default model's boot at its limits (30 for
     # qwen3-0.6b's; xtask stops it then), and up to 20 more for a QEMU build.
     timeout-minutes: 140
     env:

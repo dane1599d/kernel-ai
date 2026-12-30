@@ -241,17 +241,9 @@ fn fill_model<D: kaifs::BlockDev>(server: &mut Server<D>, part: Handle) {
         let _ = sys::model_fill(part, &[], 0);
         return;
     }
-    // The kernel reads each call's runs on `fs`'s time, and a sleep ends its
-    // burst: in one call, the default model on a slow disk took longer than
-    // the burst limit, and `fs` was killed at the start.
-    const PIECE: u64 = (2 << 20) / kaifs::BLOCK as u64;
-    let pieces = extents.iter().flat_map(|&(first, blocks)| {
-        let piece = move |at| (first + at, PIECE.min(blocks - at));
-        (0..blocks).step_by(PIECE as usize).map(piece)
-    });
     let mut offset = 0;
-    for chunk in pieces.collect::<Vec<_>>().chunks(32) {
-        match sys::model_fill(part, chunk, offset) {
+    for call in kaifs::sealed::fill_calls(&extents) {
+        match sys::model_fill(part, &call, offset) {
             Ok(filled) => offset = filled,
             // The boot used a kai-model disk or a boot module instead.
             Err(Error::NotFound) => return,
@@ -260,6 +252,7 @@ fn fill_model<D: kaifs::BlockDev>(server: &mut Server<D>, part: Handle) {
                 return;
             }
         }
+        // The next call's time starts at 0 after a sleep.
         sys::sleep_ms(1);
     }
     println!(

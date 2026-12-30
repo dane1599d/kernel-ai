@@ -161,8 +161,7 @@ pub const RELEASE_BOOT: TestCase = TestCase {
 };
 
 /// [`RELEASE_BOOT`] with no import disk: `model` comes from Hugging Face over
-/// the VM's own network, as for a person whose VM cannot attach one. One bigger
-/// than [`RELEASE_TEST`] may answer as late as `llm` lets it: two minutes.
+/// the VM's own network, as for a person whose VM cannot attach one.
 pub fn download(model: &Model) -> TestCase {
     let typed = |line: String| -> &'static [&'static str] {
         let key = |c| key(c).expect("a character with no key");
@@ -184,7 +183,8 @@ pub fn download(model: &Model) -> TestCase {
         ..LIMITS[2]
     };
     if model.id != RELEASE_TEST {
-        limits[3].most = Duration::from_secs(120);
+        // The default model's first two answers in CI took 2.6 s and 3.3 s.
+        limits[3].most = Duration::from_secs(30);
     }
     let asked = format!("Downloading {}, ", model.id).leak();
     TestCase {
