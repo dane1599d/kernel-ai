@@ -81,7 +81,7 @@ fn repository(error: kaituf::Error) -> Refused {
 
 /// A plain tag: letters, digits, dots, hyphens and underscores, not starting with a
 /// dot (so never `.` or `..`).
-fn tag_ok(tag: &str) -> bool {
+pub fn tag_ok(tag: &str) -> bool {
     !tag.is_empty()
         && tag.len() <= MAX_TAG
         && !tag.starts_with('.')

@@ -11,6 +11,7 @@
 //!   the one ask, and the job `kainet`'s verified download runs;
 //! - [`offered`]: `kai-offers 1`, the targets `updated` answers `models
 //!   offers` with, and whether each fits;
+//! - [`osupdate`]: the person's `update`: a new release from the update disk;
 //! - [`remove`]: `models remove`, the undo of a `model_fetch`, and when it may
 //!   not.
 //!
@@ -26,6 +27,7 @@ pub mod fetch;
 pub mod import;
 pub mod listing;
 pub mod offered;
+pub mod osupdate;
 pub mod remove;
 pub mod trial;
 

@@ -373,8 +373,7 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
             // revoke the fixture's row; press (refused); the test types `undo`
             // at the shell, which gives the row back; press (runs); the test
             // types `undo` again, which withholds it; restore the row from
-            // Settings; press (runs); then the Theme button, and the Updates
-            // page's switch for the restart window.
+            // Settings; press (runs); then the Theme button.
             &["alt-tab", "tab", "ret"],
             &["tab", "right", "right", "tab", "ret"],
             &["tab", "left", "tab", "tab", "ret"],
@@ -383,9 +382,6 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
             &["tab", "tab", "tab", "ret"],
             &["tab", "ret"],
             &["tab", "left", "tab", "ret"],
-            &[
-                "tab", "tab", "tab", "tab", "right", "right", "right", "right", "tab", "spc",
-            ],
             &[
                 "l", "o", "o", "k", "spc", "a", "t", "spc", "s", "e", "t", "t", "i", "n", "g", "s",
                 "ret",
@@ -422,10 +418,8 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
             "app-settings: undo gave the revoked row back and undo again withheld it",
             "fixture: fs_list ok #4",
             // The theme the key press sets, from the theme before (`dark`), read
-            // back from the shell, and the restart window set from the page and
-            // read back through `file updates`.
+            // back from the shell.
             "settings: appearance theme light",
-            "settings: restart window 02:00-05:00",
             // What each other page was given, from the app's log (its window is
             // private to the agent): the rules, the apps with rows, About, the
             // profiles, the apps that can nap, the keep-running list and the

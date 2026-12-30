@@ -47,6 +47,14 @@ impl FakeHost {
         let words: Vec<&str> = request.split(' ').collect();
         Ok(match words.as_slice() {
             ["models"] => modelchan::listing::encode(&m),
+            ["update"] => String::from("ok ready 2 v0.3.0"),
+            // As `updated` has the kernel do: the Allow must come unspent.
+            ["update", ..] => {
+                let (_, badge, id) = modelchan::osupdate::parse(request).unwrap();
+                let digest = termcore::once::digest_call(id, "update_install(2)");
+                let spent = self.once_check(badge, &digest);
+                spent.map_or("err Refused.", |()| "ok staged 2").into()
+            }
             ["models", "import"] => String::from("ok importing fixture 4096"),
             // P5 task 9: the fixture may be downloaded; the 4B is too large
             // for this machine's memory.

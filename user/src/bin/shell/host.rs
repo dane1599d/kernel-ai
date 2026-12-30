@@ -111,7 +111,8 @@ impl Host for System {
 
     fn models(&self, request: &str) -> Result<String, String> {
         let mut reply = vec![0u8; kabi::MAX_MESSAGE];
-        let len = sys::call_route(updated(), request.as_bytes(), &mut reply, UPDATED_CALL_MS)
+        let wait_ms = osupdate::wait_ms(request).unwrap_or(UPDATED_CALL_MS);
+        let len = sys::call_route(updated(), request.as_bytes(), &mut reply, wait_ms)
             .map_err(|error| format!("the model channel did not answer ({error:?})"))?;
         let text = core::str::from_utf8(&reply[..len.min(reply.len())])
             .map_err(|_| String::from("the model channel's answer is not text"))?;

@@ -150,6 +150,10 @@ impl Shell {
         {
             return self.power_line(input);
         }
+        // So is an update.
+        if models::osupdate::is_update_line(input) && !self.scope.contains("update") {
+            return self.update_line(input);
+        }
         if let Some(which) = input.strip_prefix("rules_remove ")
             && !self.scope.contains("rules_remove")
         {

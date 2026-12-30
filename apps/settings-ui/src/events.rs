@@ -72,13 +72,6 @@ fn changed(settings: &Settings, view: &View, id: NodeId, value: &Value) -> Optio
             (known && Some(name) != settings.profile.as_ref())
                 .then(|| Intent::UseProfile(name.clone()))
         }
-        (WINDOW_ON, Value::On(on)) => settings.restart_window(on.then_some(DEFAULT_WINDOW)),
-        (START | END, Value::Number(n)) => {
-            let (start, end) = settings.updates.restart_window?;
-            let n = u16::try_from(*n).ok()?;
-            let w = if id == START { (n, end) } else { (start, n) };
-            settings.restart_window(Some(w))
-        }
         (MEMORY_PROPOSALS, Value::On(on)) => settings.memory_proposals(*on),
         (_, Value::On(on)) => {
             let app = view.shown.keep.get(nth(id, KEEP)?)?;

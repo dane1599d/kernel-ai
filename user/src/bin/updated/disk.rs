@@ -23,7 +23,7 @@ use kaituf::Error as TufError;
 use kaituf::meta::Root;
 use kaituf::updater::{Cache, Remote, Updater};
 use sha2::{Digest, Sha256};
-use updatenet::blocks;
+use updatenet::{blocks, plan};
 use user::{println, sys};
 
 /// The target an update disk carries.
@@ -195,7 +195,13 @@ pub(crate) fn trusted(handle: Handle) -> Result<Trusted, String> {
 /// `step=update`: stages the update disk's release into the other slot, and
 /// restarts into it at once when `restart_now`; otherwise its one-shot is set
 /// and the restart waits (`window.rs`).
-pub fn update(handle: Handle, restart_now: bool) -> Result<Staged, String> {
+/// `agreed` gets the release and its version once every check passed: its error
+/// is the answer, and no slot is written.
+pub fn update(
+    handle: Handle,
+    restart_now: bool,
+    agreed: impl FnOnce(u32, &str) -> Result<(), String>,
+) -> Result<Staged, String> {
     let mut repo = Repo::open(handle)?;
     let Trusted {
         dirs,
@@ -267,9 +273,16 @@ pub fn update(handle: Handle, restart_now: bool) -> Result<Staged, String> {
             target.length
         ));
     }
+    // The signed `tag` is the version, if it is short enough for a question.
+    let tag = target.custom["kai"]["tag"].as_str();
+    let tag = tag.filter(|tag| plan::tag_ok(tag) && tag.len() <= 24);
+    agreed(release_seq, tag.unwrap_or(&format!("{release_seq}")))?;
     bootslot::stage_begin(&mut nv, other);
     set(handle, &nv, false)?;
+    let started = sys::time_ns();
     let got = stream(handle, offset, length, other as u64)?;
+    let ms = (sys::time_ns() - started) / 1_000_000;
+    println!("updated: copied {length} bytes and read them back in {ms} ms");
     if got[..] != want[..] {
         // The slot stays Updating: it never boots, and the next update rewrites it.
         return Err(format!(

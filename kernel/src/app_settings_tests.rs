@@ -158,11 +158,8 @@ pub fn check() -> Result<(), &'static str> {
     // first app) and the next key in the fixture is refused; after `undo` the one
     // after runs, and after `undo` again `tab tab tab ret` restores it and the
     // one after that runs;
-    // `tab left tab ret` presses the Theme button; and `tab tab tab tab right
-    // right right right tab spc` goes round, past the time zone, to the Updates
-    // page and its switch, which
-    // turns the restart window on. Each change is read back from the shell
-    // (`apps/settings-ui/tests/keys.rs` pins the sequences).
+    // and `tab left tab ret` presses the Theme button. Each change is read back
+    // from the shell (`apps/settings-ui/tests/keys.rs` pins the sequences).
     const SETTLE_MS: u64 = 2 * KEYS_MS;
     // The stack is now the fixture, the Terminal (typing raised it over the
     // fixture) and Settings. The first stage is Alt+Tab, which raises the
@@ -181,7 +178,6 @@ pub fn check() -> Result<(), &'static str> {
     log!("{CASE}: undo gave the revoked row back and undo again withheld it");
     keys_in(CASE, &mut at, SETTINGS_TITLE, SETTLE_MS);
     keys_in(CASE, &mut at, FIXTURE_TITLE, SETTLE_MS);
-    keys_in(CASE, &mut at, SETTINGS_TITLE, SETTLE_MS);
     keys_in(CASE, &mut at, SETTINGS_TITLE, SETTLE_MS);
     log!("{CASE}: keys were pressed in Settings' window");
     // "look at settings": a view of a private window, then an act that asks.

@@ -113,7 +113,7 @@ fn run(slot: usize, number: u64, a: &[u64; 6]) -> Result<u64, Error> {
         }
         call::RULE_CHECK => rule_check(slot, a[0], a[1], a[2]),
         call::ONCE_CHECK_FOR => {
-            super::need(slot, kabi::cap::SUPERVISE)?;
+            crate::handle::need_once_checker(slot)?;
             let mut digest = [0u8; 32];
             uaccess::copy_from_user(slot, a[2], &mut digest)?;
             grants::spend_once_for(a[0], a[1], &digest).map(|()| 0)

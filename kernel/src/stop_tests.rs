@@ -93,6 +93,17 @@ fn kernel_side(shell: usize, ids: &mut impl Iterator<Item = u64>) -> Result<(), 
     if grants::spend_once_for(llm, badge, &digest) != Err(Error::NotFound) {
         return Err("proc-stop: a ONCE was spent for a process that does not hold it");
     }
+    // Only the supervisor and `updated` may ask that.
+    let spare = process::MAX_PROCESSES - 1;
+    let (stops, updates) = (kabi::cap::SUPERVISE, kabi::cap::UPDATE);
+    for caps in [stops, updates, !(stops | updates)] {
+        handle::create(spare, caps, 99, &[]).map_err(|_| "proc-stop: no spare table")?;
+        let allowed = handle::need_once_checker(spare).is_ok();
+        handle::destroy(spare);
+        if allowed != (caps == stops || caps == updates) {
+            return Err("proc-stop: ONCE_CHECK_FOR went by the wrong right");
+        }
+    }
     end(request);
     // A request that ended takes its ONCE with it.
     let id = ids.next().unwrap_or_default();

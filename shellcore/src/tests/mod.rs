@@ -89,6 +89,7 @@ mod notlanded;
 mod notlanded_begins;
 mod notlanded_drop;
 mod notlanded_save;
+mod osupdate;
 mod outbox;
 mod packages;
 mod panel;
