@@ -50,6 +50,9 @@ pub const RELEASE_BOOT: TestCase = TestCase {
     expect: &[
         "slots: in R with no record: installed release ",
         KAI_A_UP,
+        // Where llm keeps its prompts across boots; without it every start
+        // computes them again.
+        "block: kai-cache is ",
         "desktop: claimed",
         "Importing qwen3-0.6b (",
     ],

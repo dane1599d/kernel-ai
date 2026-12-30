@@ -4,11 +4,11 @@
 //!
 //! The image's role signs `fixture-dl` (`pkgrepo::models::fixture_dl`), whose
 //! pinned source is the mock's resolve URL on `models.kai.test`; that URL
-//! redirects to the storage path on `assets.kai.test`, which serves the bytes,
-//! and the role's chunk list is on the repository host's targets. `updated`
-//! (`updated=download`, with `fetch=test` and a `NetDest` for those three
-//! hosts) says what it offers, asks once, fetches the list and holds it to the
-//! role, then fetches the model a chunk at a time. The storage host cuts the
+//! redirects to the storage path on `assets.kai.test`, which serves the bytes.
+//! No host serves the role's chunk list: `updated` (`updated=download`, with
+//! `fetch=test` and a `NetDest` for the mock's hosts) says what it offers, asks
+//! once, reads the list from the image and holds it to the role, then fetches
+//! the model a chunk at a time. The storage host cuts the
 //! download at 40% and 80%, and each cut is tried again from the chunk in
 //! flight. The model is copied into the store's sealed blob, and `updated`
 //! prints the bytes, the time and MB/s, the founder's throughput figure.
@@ -18,13 +18,12 @@
 
 use super::{Https, TestCase, case};
 use crate::blklog::Data;
-use crate::mock_https::{ASSETS, Content, Fault, MODELS, REPO};
+use crate::mock_https::{ASSETS, Content, Fault, MODELS};
 use crate::pkgrepo::models::{
     FIXTURE_DL_FILE, FIXTURE_DL_LEN, FIXTURE_DL_REPO, FIXTURE_DL_REVISION, FIXTURE_DL_STORAGE,
     FIXTURE_EMBEDDER_FILE, FIXTURE_EMBEDDER_REPO, FIXTURE_EMBEDDER_STORAGE, fixture_dl_bytes,
     fixture_embedder_bytes,
 };
-use kainet::chunks::{CHUNK, Chunks};
 
 const DATA: Data = Data {
     nvme: false,
@@ -39,15 +38,12 @@ const DATA_MIB: u64 = 512;
 /// The storage host cuts the model's download at 40% and 80%.
 const FAULTS: &[(&str, &str, Fault)] = &[(ASSETS, FIXTURE_DL_STORAGE, Fault::CutsAt(&[40, 80]))];
 
-/// The mock as Hugging Face and the repository serve `fixture-dl`: the
-/// resolve URL redirects to the storage host, which serves the bytes, and the
-/// role's chunk list is a consistent-snapshot target on the repository host.
+/// The mock as Hugging Face serves `fixture-dl`: the resolve URL redirects to
+/// the storage host, which serves the bytes.
 fn content() -> Content {
-    let (bytes, list, target) = served(&fixture_dl_bytes());
     let resolve = format!("/{FIXTURE_DL_REPO}/resolve/{FIXTURE_DL_REVISION}/{FIXTURE_DL_FILE}");
     // The embedder fixture, as the same host serves an embedding model: a
     // second, smaller file in its own repository, with no cuts.
-    let (own, own_list, own_target) = served(&fixture_embedder_bytes());
     let own_resolve =
         format!("/{FIXTURE_EMBEDDER_REPO}/resolve/{FIXTURE_DL_REVISION}/{FIXTURE_EMBEDDER_FILE}");
     Content::new()
@@ -56,26 +52,13 @@ fn content() -> Content {
             &resolve,
             &format!("https://{ASSETS}{FIXTURE_DL_STORAGE}"),
         )
-        .file(ASSETS, FIXTURE_DL_STORAGE, bytes)
-        .file(REPO, &target, list)
+        .file(ASSETS, FIXTURE_DL_STORAGE, fixture_dl_bytes())
         .redirect(
             MODELS,
             &own_resolve,
             &format!("https://{ASSETS}{FIXTURE_EMBEDDER_STORAGE}"),
         )
-        .file(ASSETS, FIXTURE_EMBEDDER_STORAGE, own)
-        .file(REPO, &own_target, own_list)
-}
-
-/// A file's bytes, its chunk list, and the list's consistent-snapshot target.
-fn served(bytes: &[u8]) -> (Vec<u8>, Vec<u8>, String) {
-    let list = Chunks::of(bytes, CHUNK).render().into_bytes();
-    let target = format!(
-        "/targets/{}.{}.chunks",
-        crate::sha256_hex(&list),
-        crate::sha256_hex(bytes)
-    );
-    (bytes.to_vec(), list, target)
+        .file(ASSETS, FIXTURE_EMBEDDER_STORAGE, fixture_embedder_bytes())
 }
 
 pub const CASES: &[TestCase] = &[TestCase {
