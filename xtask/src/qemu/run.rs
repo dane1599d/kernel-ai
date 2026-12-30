@@ -203,8 +203,11 @@ fn run_once(
             }
             missing.retain(|text| !line.contains(text.as_str()));
             unseen.retain(|text| line.trim_end_matches('\r') != text);
-            if (stops || powers_off) && missing.is_empty() && unseen.is_empty() {
-                let _ = seen_tx.send(());
+            // A boot that never ends by itself has failed by now: no wait for
+            // the timeout.
+            let failed = stops && forbidden.is_some();
+            if failed || (stops || powers_off) && missing.is_empty() && unseen.is_empty() {
+                let _ = seen_tx.send(failed);
             }
             // A named line sends the next stage, whoever printed it.
             if let (Some(&on), Some(&keys)) = (keys_on.get(stage), stages.get(stage))
@@ -269,7 +272,9 @@ fn run_once(
         {
             break status;
         }
-        if seen_rx.try_recv().is_ok() {
+        if let Ok(failed) = seen_rx.try_recv() {
+            // The lines after a forbidden one often say why it came.
+            thread::sleep(Duration::from_secs(if failed { 2 } else { 0 }));
             // A power-off case: the guest must have turned the machine off,
             // not reset it (both pause QEMU under -no-shutdown).
             if let Some(events) = shutdown.as_ref().filter(|_| powers_off) {
@@ -456,6 +461,7 @@ mod tests {
         use crate::Accel;
         use crate::cases::{TestCase, case};
         use std::path::Path;
+        use std::sync::{Arc, Mutex};
         use std::time::Duration;
 
         const fn at_most(most: Duration) -> Limit {
@@ -469,10 +475,12 @@ mod tests {
         }
         const NONE: &[Limit] = &[at_most(Duration::ZERO)];
         const LONG: &[Limit] = &[at_most(Duration::from_secs(20))];
+        let why = Arc::new(Mutex::new(None));
         let ran = |limits, timeout, script: &str| {
             let fake = TestCase {
                 expect: &["it ends"],
                 stops: true,
+                forbid: &["it broke"],
                 limits,
                 ..case("fake", "test=fake")
             };
@@ -485,7 +493,7 @@ mod tests {
                 exact: Vec::new(),
                 contains: Vec::new(),
                 cut: None,
-                capture: None,
+                capture: Some(("why: ", why.clone())),
             };
             let args = ["-c".to_string(), script.to_string()];
             run_test(Path::new("/bin/sh"), &args, &std::env::temp_dir(), &run)
@@ -501,6 +509,14 @@ mod tests {
             ran(LONG, 2, "echo it starts; exec sleep 30").unwrap_err(),
             "timed out after 2 s; over the limit: the wait: never ended (limit 20.0 s)"
         );
+        // A forbidden line ends it soon, not at the timeout, and the lines just
+        // after it are still read.
+        let broke = "echo it starts; echo it broke; sleep 0.5; echo why: so; exec sleep 30";
+        assert_eq!(
+            ran(LONG, 5, broke).unwrap_err(),
+            "FAIL: a forbidden line was on the console: it broke"
+        );
+        assert_eq!(why.lock().unwrap().as_deref(), Some("so"));
     }
 
     /// Only `guest-shutdown` passes: a reset that paused QEMU is a FAIL, and so

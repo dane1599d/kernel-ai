@@ -21,10 +21,10 @@
 //!
 //! `--test-root` builds the same image with one difference: a `pkgrepo/`
 //! signed by a fresh test root, whose `packages` role lists this build's
-//! packages and whose `models` role names only `qwen3-0.6b`
+//! packages and whose `models` role names the catalog's models
 //! (`pkgrepo::release_test`), in place of the committed one. `kai.root.json`
 //! stays the founder's. It exists for the case that boots the release and
-//! imports that model (`release_boot.rs`) while no repository is committed.
+//! gives it a model (`release_boot.rs`) while no repository is committed.
 //! Each boot module's hash is printed, so `release.yml` can check that the two
 //! builds differ only beneath `pkgrepo/`.
 //!

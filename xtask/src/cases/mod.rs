@@ -367,7 +367,7 @@ mod tests {
         let mut todo: Vec<&'static TestCase> = test_cases();
         todo.extend(named_only());
         todo.extend(SOAK_CASES.iter());
-        todo.extend([&release::RELEASE_BOOT, &release::RELEASE_DOWNLOAD]);
+        todo.push(&release::RELEASE_BOOT);
         let mut all = Vec::new();
         while let Some(case) = todo.pop() {
             todo.extend(case.then);
