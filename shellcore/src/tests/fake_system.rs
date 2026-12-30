@@ -41,7 +41,8 @@ impl FakeHost {
     pub(super) fn fake_models(&self, request: &str) -> Result<String, String> {
         self.model_requests.borrow_mut().push(String::from(request));
         if let Some(answer) = self.model_answer.borrow().clone() {
-            return Ok(answer);
+            let ok = answer != "died";
+            return ok.then_some(answer).ok_or("PeerClosed".into());
         }
         let mut m = self.models.borrow_mut();
         let words: Vec<&str> = request.split(' ').collect();

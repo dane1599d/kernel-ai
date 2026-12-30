@@ -1,7 +1,6 @@
-//! The person's update from an attached disk. Only their own line reaches it,
-//! as with a restart (`crate::power`): no pack, script or app names it, and no
-//! standing rule is on offer. `updated` checks the disk and writes the slot, so
-//! the Allow goes to it unspent, for the kernel to check.
+//! The person's update from an attached disk. As with a restart (`crate::power`),
+//! only their own line reaches it, and no standing rule is on offer. `updated`
+//! writes the slot, so the Allow goes to it unspent, for the kernel to check.
 
 use crate::actions::Pending;
 use crate::{Reply, Shell, actlog::Change, power, script::Checked};
@@ -14,7 +13,6 @@ use termcore::menu::{Answer, read_answer};
 const LINES: &str =
     "update|update the system|update the computer|check for updates|install the update";
 
-/// Whether `text` is the person asking to update the computer.
 pub(crate) fn is_update_line(text: &str) -> bool {
     power::plain(text).is_some_and(|line| LINES.split('|').any(|l| l == line))
 }
@@ -40,8 +38,7 @@ impl Shell {
         reply
     }
 
-    /// The answer to the update's question. After an Allow the reply comes
-    /// back only when the computer did not restart.
+    /// The answer to the question; after an Allow, only if no restart came.
     pub(crate) fn answer_update(&mut self, pending: Pending, text: &str, release: u32) -> Reply {
         let (id, request, call) = (pending.id, &pending.request, &pending.checked.script);
         let allow = read_answer(text.trim()).filter(|(answer, _)| *answer == Answer::Allow);
@@ -79,8 +76,8 @@ impl Shell {
     fn ask_updated(&self, request: &str) -> String {
         let answer = self.host.models(request);
         answer.unwrap_or_else(|why| match why.contains("TimedOut") {
-            true => String::from("Still copying. Type update to check, then restart."),
-            false => why,
+            true => "Still copying. Type update to check, then restart.".into(),
+            false => "The update did not finish. Type update to try again.".into(),
         })
     }
 }

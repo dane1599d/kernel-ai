@@ -318,15 +318,14 @@ pub(super) fn write(plan: &Plan, out: &Path, keep: Option<(&Path, Keep)>) -> Res
 }
 
 /// [`build`], but slot B keeps the bytes it holds in the disk already at `out`
-/// when that disk has the same layout. A machine that reboots between two runs
+/// (an error if its layout is another). A machine that reboots between two runs
 /// of `updated` has the slot it was writing as it left it, so a resumed download
 /// finds the chunks the first run wrote; `build` makes every boot's slots anew.
 pub fn build_keeping_b(esp: &Path, out: &Path, cmdline: &str, record: &str) -> Result<u64, String> {
     let plan = plan(esp, cmdline, [record; 3], None, Room::Grow, DISK_NAME, 512)?;
     let same = fs::metadata(out).is_ok_and(|old| old.len() == plan.bytes());
     if !same {
-        write(&plan, out, None)?;
-        return Ok(plan.bytes());
+        return Err("the last boot's disk has another layout: no kai-b to keep".into());
     }
     // The new disk beside the old, whose B it copies, then in its place.
     let next = out.with_extension("next");
@@ -699,7 +698,7 @@ mod tests {
     fn slot_b_keeps_what_a_run_of_updated_wrote_into_it_and_nothing_else_does() {
         let esp = fake_esp("keep-b");
         let out = esp.join("slots.img");
-        let len = build_keeping_b(&esp, &out, "test=slot", RECORD).unwrap();
+        let len = build(&esp, &out, "test=slot", [RECORD; 3], 512).unwrap();
         let parts = partitions(&out);
         let at = |p: usize| parts[p].first * 512;
         // Past the end of B's volume, as a larger update's chunks are.
@@ -726,9 +725,7 @@ mod tests {
         assert_eq!(read_at(&out, past, 8), [0u8; 8]);
         // A disk of another size is not carried over.
         fs::write(&out, b"short").unwrap();
-        build_keeping_b(&esp, &out, "test=update", RECORD).unwrap();
-        assert_eq!(fs::metadata(&out).unwrap().len(), len);
-        assert_eq!(read_at(&out, at(3) + 4096, 8), fresh_b);
+        build_keeping_b(&esp, &out, "test=update", RECORD).unwrap_err();
         fs::remove_dir_all(&esp).unwrap();
     }
 

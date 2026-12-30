@@ -6,15 +6,12 @@ use super::*;
 const CALL: &str = "update_install(2)";
 const INSTALLED: &str = "Release 2 is installed. Type restart to start it.";
 
-/// The requests that installed something, or tried to.
 fn installs(host: &FakeHost) -> Vec<String> {
-    let mut asked = host.model_requests.borrow().clone();
-    asked.retain(|request| request != "update");
-    asked
+    let asked = host.model_requests.borrow();
+    asked.iter().filter(|r| *r != "update").cloned().collect()
 }
 
-/// Typed at the panel, it asks on the trusted card. An Allow of another release
-/// is refused where it is spent, and the panel is told the refusal's words.
+/// An Allow of another release is refused where it is spent; the panel is told so.
 #[test]
 fn an_allow_on_the_card_installs_the_release_it_named_and_restarts() {
     let host = FakeHost::new();
@@ -38,6 +35,8 @@ fn an_allow_on_the_card_installs_the_release_it_named_and_restarts() {
     let reboots = host.reboots.borrow();
     let log = reboots[0].as_deref().unwrap_or_default();
     assert!(log.contains(CALL) && log.contains("after=2"), "{log}");
+    *host.model_answer.borrow_mut() = Some("died".into());
+    assert!(shell.eval("update").text.contains("did not finish. Type"));
 }
 
 #[test]
