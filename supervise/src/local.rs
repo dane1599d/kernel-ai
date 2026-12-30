@@ -14,20 +14,35 @@ pub const MAX_LOCAL: usize = 4;
 /// The answer to an app whose name could pass for one of the system's.
 pub const RESERVED: &str =
     "err that name is one of Kernel AI's own, or too close to one: give the app another name";
+/// The answer to a name no package may have (`kabi::pkgname::RULE`).
+pub const BAD_NAME: &str = "err an app's name is 2-12 of a-z, 0-9 and -, starting with a letter";
 /// The answer to one app more than [`MAX_LOCAL`].
 pub const FULL: &str = "err this system runs at most 4 apps built here: remove one first";
 
-/// The system's own names a plan may not list, beside its built-in agents'.
-const SYSTEM: [&str; 9] = [
+/// The system's own names a plan may not list, beside its built-in agents':
+/// its programs, the product's, and each everyday name `ui_open` takes for one
+/// of its apps (`agentabi::UI_OPEN`).
+const SYSTEM: [&str; 20] = [
     "agent",
+    "commandline",
     "comphost",
+    "console",
+    "controlpanel",
     "edit",
+    "fileexplorer",
+    "filemanager",
     "goal",
+    "kaios",
     "kernel",
+    "kernelai",
+    "preferences",
     "scriptrun",
     "supervisor",
     "system",
+    "taskmanager",
     "term",
+    "texteditor",
+    "updater",
 ];
 
 /// Whether `spec` is the one shape a `start=local` line may have: an app's
@@ -127,16 +142,32 @@ pub fn check_run_local(
         checked => return checked.map(Some),
     }
     let at = services.iter().position(|(spec, _)| spec.name == name);
-    let runs = |start| services.iter().filter(move |(spec, _)| spec.start == start);
+    let apps = services.iter().filter(|(s, _)| s.start == Start::Local);
     match line {
         _ if at.is_some() => Ok(at),
-        false if name.is_empty() && runs(Start::Pkg).any(|(spec, _)| !spec.agent_pkg) => Ok(None),
         false => Err(NOT_PLANNED),
         true if name.is_empty() => Ok(None),
+        true if !kabi::pkgname::is_valid(name) => Err(BAD_NAME),
         true if !may_be_called(name, services.iter().map(|(spec, _)| *spec)) => Err(RESERVED),
-        true if runs(Start::Local).count() >= MAX_LOCAL => Err(FULL),
+        true if apps.count() >= MAX_LOCAL => Err(FULL),
         true => Ok(None),
     }
+}
+
+/// Whether an app that is down stays down when `pkg` names `version` for it.
+/// `pkg` names every installed app after each change to one of them, and that
+/// must not open one the person stopped, or that gave up or found no memory:
+/// an app built here starts by itself only on a version new to it.
+pub fn stays_down(spec: &ServiceSpec, record: &Record, version: &str) -> bool {
+    spec.start == Start::Local && record.version.as_deref() == Some(version)
+}
+
+/// Whether a `withdraw` of `version` ends the app: the version it is on, and
+/// for an app built here any other too, since an older one whose own withdraw
+/// failed runs on.
+pub fn withdraws(spec: &ServiceSpec, record: &Record, version: &str) -> bool {
+    let on = record.version.as_deref();
+    on == Some(version) || (on.is_some() && spec.start == Start::Local)
 }
 
 /// `may-run-local [<name>]`: [`check_run_local`]'s answer, `ok` or why not,
@@ -353,13 +384,16 @@ mod tests {
             "agent-x",
             "comphost",
             "kernel",
-            "Timer",
-            "a",
-            "toolongforapp",
-            "on-this-device",
+            "kernel-ai",
+            "kaios",
+            "updater",
         ] {
             assert_eq!(asked(name, &held, PKG), Err(RESERVED), "{name}");
         }
+        for name in ["Timer", "a", "toolongforapp", "to do", "on-this-device"] {
+            assert_eq!(asked(name, &held, PKG), Err(BAD_NAME), "{name}");
+        }
+        assert!(BAD_NAME.ends_with(kabi::pkgname::RULE));
         for name in [
             "shopping",
             "timer2",
@@ -408,6 +442,32 @@ mod tests {
         assert_eq!(asked("four", &full, PKG), Ok(Some(full.len() - 1)));
         assert_eq!(asked("", &full, PKG), Ok(None), "some app can run here");
         assert!(FULL.contains(&format!("at most {MAX_LOCAL} apps")));
+    }
+
+    #[test]
+    fn only_an_app_built_here_stays_down_or_ends_whatever_its_version() {
+        let plan = plan();
+        let app = Plan::local_app(plan.local.as_ref().unwrap(), "shopping");
+        let other = ServiceSpec {
+            start: Start::Pkg,
+            ..app.clone()
+        };
+        let (old, new) = ("p-000000000001", "p-000000000002");
+        let on = |version: Option<&str>| Record {
+            version: version.map(String::from),
+            stopped: true,
+            ..Record::new("shopping")
+        };
+        // Another app's install names it again; a new version of it opens it.
+        assert!(stays_down(&app, &on(Some(old)), old));
+        assert!(!stays_down(&app, &on(Some(old)), new));
+        assert!(!stays_down(&app, &on(None), new));
+        assert!(!stays_down(&other, &on(Some(old)), old));
+        // A remove of the new version ends an old one that would not end.
+        assert!(withdraws(&app, &on(Some(old)), new));
+        assert!(!withdraws(&other, &on(Some(old)), new));
+        assert!(withdraws(&other, &on(Some(old)), old));
+        assert!(!withdraws(&app, &on(None), new));
     }
 
     #[test]

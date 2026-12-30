@@ -254,6 +254,43 @@ fn an_app_that_could_not_open_is_refused_with_what_to_do() {
     assert!(host.written.get() > 0, "timer's next version was refused");
 }
 
+/// A name no app may have gets the rule for one, not a word on what this
+/// version cannot do, and a placeholder for a name gets the question.
+#[test]
+fn a_bad_name_is_answered_with_the_rule_and_a_placeholder_with_a_question() {
+    let build = |files, name: &str| {
+        let (host, mut shell) = planned(files, "");
+        let mut call = app();
+        call.arguments.insert("name".into(), name.into());
+        let reply = said(&host, &mut shell, "make me an app for my shopping", call);
+        assert_eq!(host.written.get(), 0, "{name} spent a model round");
+        reply
+    };
+    let rule = "an app's name is 2-12 of a-z, 0-9 and -, starting with a letter";
+    for name in ["shopping-list", "todo_list", "To Do"] {
+        assert_eq!(build(true, name), Reply::err(format!("{name}: {rule}")));
+        assert_eq!(build(false, name), Reply::err(NO_APPS), "{name}");
+    }
+    let asked = build(true, "app_name");
+    assert!(
+        asked.ok && asked.text.starts_with("Which name?"),
+        "{asked:?}"
+    );
+}
+
+/// "open console" is the Terminal, so no app Kai builds may be called that.
+#[test]
+fn no_app_takes_an_everyday_name_of_the_systems_apps() {
+    let (host, _) = planned(true, "");
+    let aliases = agentabi::UI_OPEN.args.iter().flat_map(|arg| arg.aliases);
+    for (alias, app) in aliases {
+        for name in [alias.replace(' ', "-"), alias.replace(' ', "")] {
+            let answer = host.pkg(&format!("opens {name}")).unwrap();
+            assert!(answer.starts_with("no "), "{name}, {app}: {answer}");
+        }
+    }
+}
+
 /// What Kai offers as a choice it does not then refuse.
 #[test]
 fn a_choice_that_never_works_is_not_offered() {

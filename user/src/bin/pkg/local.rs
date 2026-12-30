@@ -101,12 +101,14 @@ fn from_shell(pid: u64) -> bool {
         .any(|p| p.pid == pid && pid != 0 && p.name() == SHELL)
 }
 
-/// `opens [<name>]`: an app of a name no package may have never starts.
+/// `opens [<name>]`: a name no package may have is answered here, since the
+/// supervisor's request takes no space or capital.
 fn opens(name: &str) -> Result<String, String> {
-    if !name.is_empty() && !kabi::pkgname::is_valid(name) {
-        return Ok("ok no".into());
-    }
-    Ok(match not_started_here(name, true)? {
+    let why = match name.is_empty() || kabi::pkgname::is_valid(name) {
+        true => not_started_here(name, true)?,
+        false => supervise::BAD_NAME.strip_prefix("err "),
+    };
+    Ok(match why {
         None => "ok yes".into(),
         // Said to the person: the rest is only that no plan line runs it.
         Some(why) if why == NO_SERVICE => "ok no".into(),

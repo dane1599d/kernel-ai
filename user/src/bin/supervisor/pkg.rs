@@ -36,7 +36,8 @@ pub(super) fn kept(service: &Service) -> bool {
 /// version the store holder added, and only from that holder
 /// (`supervise::check_run`). A running app keeps its version: swapping one is
 /// comphost's, under probation. With `local` (`run-local`), an app built here,
-/// which may be a new service on the `start=local` line.
+/// which may be a new service on the `start=local` line, and which stays down
+/// if it was down on that version (`supervise::stays_down`).
 pub(super) fn run_package(
     services: &mut Vec<Service>,
     run: supervise::Run,
@@ -86,6 +87,9 @@ pub(super) fn run_package(
             false => String::from(supervise::RUNS_ANOTHER),
         };
     }
+    if supervise::stays_down(&service.spec, &service.record, run.version) {
+        return String::from("ok");
+    }
     service.record.version = Some(String::from(run.version));
     service.record.agent = run.agent;
     service.record.net = net;
@@ -98,6 +102,10 @@ pub(super) fn run_package(
         Start::Local => super::start(service, now_ms()),
         _ => Ok(()),
     };
+    if started.is_err() {
+        // Told that it did not, so it does not open by itself a second later.
+        service.start_at_ms = None;
+    }
     save(services);
     match started {
         Ok(()) => String::from("ok"),
@@ -158,7 +166,8 @@ pub(super) fn installed_agent(
 /// package version back out (an undo), so the `start=pkg` app ends if it runs
 /// it and waits for `pkg` to name a version again, its end counted as no crash
 /// (`withdrawn`). Only from that holder (`supervise::check_run`); an app on
-/// another version keeps running. Until the app's exit is seen its pid stays
+/// another version keeps running, unless it was built here
+/// (`supervise::withdraws`). Until the app's exit is seen its pid stays
 /// set, so a `run` arriving in that gap is RUNS_ANOTHER, which `pkg` may retry.
 pub(super) fn withdraw_package(
     services: &mut Vec<Service>,
@@ -180,7 +189,7 @@ pub(super) fn withdraw_package(
         }
     };
     let service = &mut services[index];
-    if service.record.version.as_deref() != Some(withdraw.version) {
+    if !supervise::withdraws(&service.spec, &service.record, withdraw.version) {
         return String::from("ok");
     }
     let name = service.spec.name.clone();

@@ -398,7 +398,14 @@ impl Shell {
             let why = "a restart is typed by the person: restart";
             return self.refuse(id, request, call, Why::Unknown, why);
         }
-        if let Some(why) = self.unplanned(row.name, &text_arg(call, "name")) {
+        // A placeholder names no app yet: which one is asked below, where any
+        // app could open.
+        let name = text_arg(call, "name");
+        let named = match crate::guard::placeholder(&name, request) {
+            true => "",
+            false => name.as_str(),
+        };
+        if let Some(why) = self.unplanned(row.name, named) {
             return self.cannot(id, request, call, &why);
         }
         let (row, subject) = match self.target(id, request, row, call) {
