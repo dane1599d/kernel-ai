@@ -6,8 +6,8 @@ use crate::kernel::Kernel;
 use crate::walk::{Disk, committed, fallback, left, other_copy};
 use bootslot::glue::SetFailed;
 use bootslot::{
-    InR, Nv, Record, Refused, Slot, Told, rebuild, recovery, restart_into, rollback, stage_begin,
-    stage_end, up,
+    InR, Nv, Record, Refused, Slot, Told, may_boot, rebuild, recovery, restart_into, rollback,
+    stage_begin, stage_end, up,
 };
 use std::cell::{Cell, RefCell};
 
@@ -197,14 +197,11 @@ impl Up {
 /// commit, and the tag of its set; `None` when it would not set.
 type Racer = fn(&mut Nv, Slot) -> Option<Tag>;
 
-/// R's boot: what it may write, and the record it means to store if that
+/// R's boot: what it may write, and the records it means to store where one
 /// changed. With no record, R rebuilds one from `disk`, and writes nothing
-/// when no slot qualifies (`slots::in_r`). Checks rules 7, 11 and 12.
-pub fn r_plans(
-    k: &Kernel,
-    record: Option<Record>,
-    disk: Disk,
-) -> (Vec<Vec<Write>>, Option<Record>) {
+/// when no slot qualifies (`recovery::in_r`). Where it stays up the person may
+/// restart it ([`asked_again`]). Checks rules 7, 11, 12 and 13.
+pub fn r_plans(k: &Kernel, record: Option<Record>, disk: Disk) -> (Vec<Vec<Write>>, Vec<Record>) {
     let before = Nv {
         record: record.unwrap_or_default(),
         one_shot: None,
@@ -256,45 +253,107 @@ pub fn r_plans(
         Some(_) => nv.record != before.record,
     };
     let mut out = Vec::new();
+    let mut meant: Vec<Record> = changed.then_some(nv.record).into_iter().collect();
     // The one-shot's write failing (0) or the record's (1), or neither.
     for fail in [None, Some(0), Some(1)] {
-        let tape = Tape::default();
-        match decision {
-            InR::Arm(next) => {
-                let _ = (k.arm_writes)(
-                    before.record.armed,
-                    next,
-                    &mut |one_shot| {
-                        if one_shot.is_some() && fail == Some(0) {
-                            return Err(());
-                        }
-                        tape.push(Write::OneShot(one_shot));
-                        Ok(())
-                    },
-                    &mut || {
-                        if !changed {
-                            return Ok(());
-                        }
-                        if fail == Some(1) {
-                            return Err(());
-                        }
-                        tape.push(Write::Record(nv.record, tag));
-                        Ok(())
-                    },
-                );
-            }
-            InR::Stay => {
-                if changed && fail != Some(1) {
-                    tape.push(Write::Record(nv.record, tag));
+        let plan = match decision {
+            InR::Arm(next) => arm(
+                k,
+                &before.record,
+                next,
+                changed.then_some(nv.record),
+                tag,
+                fail,
+            ),
+            InR::Stay if changed && fail != Some(1) => vec![Write::Record(nv.record, tag)],
+            InR::Stay => vec![],
+        };
+        // R stays up when it arms nothing, or its record is not stored.
+        let kept = if fail == Some(1) {
+            record
+        } else {
+            Some(nv.record)
+        };
+        if (decision == InR::Stay || fail == Some(1))
+            && let Some(kept) = kept
+            && let Some((slot, again)) = asked_again(k, kept)
+        {
+            meant.push(again);
+            for fail in [None, Some(0), Some(1)] {
+                let mut plan = plan.clone();
+                plan.extend(arm(k, &kept, slot, Some(again), Tag::Other, fail));
+                if !out.contains(&plan) {
+                    out.push(plan);
                 }
             }
         }
-        let plan = tape.take();
         if !out.contains(&plan) {
             out.push(plan);
         }
     }
-    (out, changed.then_some(nv.record))
+    (out, meant)
+}
+
+/// R's writes to arm `next` from the record `before`, storing `record` if it
+/// changed (`slots::write_arm`).
+fn arm(
+    k: &Kernel,
+    before: &Record,
+    next: Slot,
+    record: Option<Record>,
+    tag: Tag,
+    fail: Option<u8>,
+) -> Vec<Write> {
+    let tape = Tape::default();
+    let _ = (k.arm_writes)(
+        before.armed,
+        next,
+        &mut |one_shot| {
+            if one_shot.is_some() && fail == Some(0) {
+                return Err(());
+            }
+            tape.push(Write::OneShot(one_shot));
+            Ok(())
+        },
+        &mut || {
+            let Some(record) = record else {
+                return Ok(());
+            };
+            if fail == Some(1) {
+                return Err(());
+            }
+            tape.push(Write::Record(record, tag));
+            Ok(())
+        },
+    );
+    tape.take()
+}
+
+/// The person restarts R, which stayed up on `record`: the slot that arms and
+/// the record it stores (`recovery::start_again`). Nothing else in the walk
+/// makes this event. Rule 13.
+fn asked_again(k: &Kernel, record: Record) -> Option<(Slot, Record)> {
+    let mut nv = Nv {
+        record,
+        one_shot: None,
+    };
+    let armed = (k.start_again)(&mut nv);
+    let rank = |&s: &Slot| (committed(&record, s), record.slot(s).release_seq);
+    let best = [Slot::A, Slot::B]
+        .into_iter()
+        .filter(|&s| record.armed.is_none() && may_boot(&record, s))
+        .map(|s| rank(&s))
+        .max();
+    assert_eq!(armed.as_ref().map(rank), best, "{armed:?} of {record:?}");
+    // Its failures are given back, and nothing else: no try, no retired or
+    // half-written slot, no floor.
+    let mut expected = record;
+    if armed.is_some() {
+        expected.slots.iter_mut().for_each(|s| s.failures = 0);
+        (expected.armed, expected.safe_once, expected.came_up) = (armed, false, false);
+    }
+    assert_eq!(nv.record, expected, "a restart in R from {record:?}");
+    armed.map(|slot| (slot, nv.record))
 }
 
 /// What a system slot's boot may do once it is up: nothing more; a commit if

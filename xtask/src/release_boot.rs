@@ -12,8 +12,7 @@
 //! resets. So this boot, unlike the cases', runs without `-no-reboot`: the
 //! same QEMU, disk and firmware variables go on into `kai-a`, as a person's
 //! VM does, and the desk and the keys come on that boot. The keys wait for
-//! `slots: up in kai-a`, which R's boot never prints: R's desktop may print
-//! `desktop: claimed` just before its reset, and keys sent then are lost.
+//! `slots: up in kai-a`, which R's boot never prints.
 
 use crate::cases::release::RELEASE_BOOT;
 use crate::options::{Accel, Sizing};

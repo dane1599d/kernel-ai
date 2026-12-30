@@ -332,6 +332,16 @@ fn chat_push(state: &mut State, who: Who, text: &str) -> bool {
     added
 }
 
+/// Recovery's message, in the Kai pane, which opens with its input focused:
+/// the restart it offers is typed there.
+pub(super) fn recovery_notice(state: &mut State, notice: &str) {
+    chat_push(state, Who::Note, notice);
+    let mut effects = Vec::new();
+    state.desk.focus_pane(&mut effects);
+    deliver(state, &effects);
+    println!("desktop: the Kai pane says this is recovery");
+}
+
 /// The shell's saved appearance (`panel_wire::APPEARANCE`): painted in from
 /// the next frame, the whole screen and the cursor (`theme`). Only the shell's,
 /// by the kernel's name for the caller, and only text `look` takes.

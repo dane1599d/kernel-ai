@@ -15,14 +15,14 @@ mod starts;
 mod walk;
 
 use bootslot::{
-    ArmFailed, InR, Nv, Refused, Slot, UpFailed, commit, may_boot, may_set, one_shot_first,
-    r_boots, restart_into,
+    ArmFailed, InR, Nv, Reason, Refused, Slot, UpFailed, commit, may_boot, may_set, one_shot_first,
+    r_boots, restart_into, start_again,
 };
 use kernel::{Kernel, REAL};
 use std::panic::{self, AssertUnwindSafe};
 
 /// The kernel's fixes, each undone.
-const UNDONE: [(&str, Kernel); 16] = [
+const UNDONE: [(&str, Kernel); 18] = [
     (
         // #1561 F2a: *up* told the fault path its record only after writing
         // it and the one-shot.
@@ -152,6 +152,29 @@ const UNDONE: [(&str, Kernel); 16] = [
         "R passes between two kept slots that never come up for ever",
         Kernel {
             r_boots: |nv| moves_on(nv, true),
+            ..REAL
+        },
+    ),
+    (
+        "R that gave up starts a slot again by itself",
+        Kernel {
+            r_boots: |nv| match r_boots(nv) {
+                InR::Stay => start_again(nv).map_or(InR::Stay, InR::Arm),
+                arm => arm,
+            },
+            ..REAL
+        },
+    ),
+    (
+        "a restart in R gives a slot out of tries another",
+        Kernel {
+            start_again: |nv| {
+                start_again(nv).or_else(|| {
+                    let state = &mut nv.record.slots[Slot::A as usize];
+                    (state.reason, state.tries) = (Reason::None, 1);
+                    start_again(nv)
+                })
+            },
             ..REAL
         },
     ),

@@ -5,9 +5,10 @@
 //! - In R: what `bootslot::r_boots` arms, after a fault or a lost boot; with no
 //!   record, `bootslot::rebuild` from kai-a's and kai-b's `boot/slot`.
 //! - In A or B: once the required checks pass (the supervisor running and the
-//!   shell serving), *up*; a first install commits there, any other trial after
-//!   probation. A fault from then on goes through [`on_fault`], which records it
-//!   and deletes the one-shot, so R boots next.
+//!   shell serving), *up*; a first install commits there, and so does the copy
+//!   it left in kai-b once R falls back to that; any other trial after probation.
+//!   A fault from then on goes through [`on_fault`], which records it and
+//!   deletes the one-shot, so R boots next.
 //!
 //! A boot is on a slot image when its entry's command line names `slot=`
 //! (`r`, `a` or `b`): Limine 12 reports partition 0 for a file loaded through
@@ -18,6 +19,8 @@
 //! `slot-do=commit`, `slot-do=stage` (the other slot, as `slot-seq=`),
 //! `slot-do=panic` (before the checks) and `slot-do=efi-fault` (a fault inside
 //! a firmware call, before the checks), each ending the boot in a reset;
+//! `slot-do=last-chance`, after *up*, as if this slot had failed all its starts
+//! but one and is lost now, so the next boot of R gives it up;
 //! `slot-do=wait`, which stays up twice the watchdog's time before its reset;
 //! and the hangs only the watchdog ends, interrupts off for good:
 //! `slot-do=hang` (on the lever's CPU, before the checks), `slot-do=hang-cpu1`
@@ -31,11 +34,13 @@
 //! other failed read leaves it armed, petted, for the whole boot.
 
 use crate::efi::{self, Guid, KAI, NV_BS_RT};
-use crate::{bootfiles, ipc, log, slot_volume, threads};
+use crate::{bootfiles, ipc, log, threads};
 use bootslot::glue::SetFailed;
-use bootslot::{ArmFailed, InR, Nv, Reason, Record, Refused, Slot, UpFailed};
+use bootslot::{ArmFailed, Nv, Reason, Record, Refused, Slot, UpFailed};
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
+
+pub mod recovery;
 
 /// The Boot Loader Interface's vendor GUID, which Limine reads its variables under.
 const BLI: Guid = Guid {
@@ -124,15 +129,6 @@ impl Unread {
             }
         }
     }
-}
-
-/// Writes what `after` changed from `before`: the record, then the one-shot.
-fn write(before: &Nv, after: &Nv) -> Result<(), efi::Error> {
-    write_record(before, after)?;
-    if after.one_shot == before.one_shot {
-        return Ok(());
-    }
-    write_one_shot(after.one_shot)
 }
 
 /// R's arm, in [`bootslot::arm_writes`]'s order: the one-shot first only to
@@ -231,6 +227,7 @@ pub enum Action {
     Hang,
     HangCpu1,
     HangUp,
+    LastChance,
     Wait,
 }
 
@@ -244,6 +241,7 @@ fn action() -> Action {
         Some("hang") => Action::Hang,
         Some("hang-cpu1") => Action::HangCpu1,
         Some("hang-up") => Action::HangUp,
+        Some("last-chance") => Action::LastChance,
         Some("wait") => Action::Wait,
         _ => Action::Restart,
     }
@@ -253,7 +251,11 @@ fn action() -> Action {
 /// off a slot image, or R stays up, or a slot boot is up and stays running
 /// outside `test=slot`.
 pub fn on_boot(test: bool) {
-    lever(test);
+    match recovery::words() {
+        // R's lever ran before user space, and R stays up.
+        Some(words) => log!("{}", kabi::recovery::notice(&words)),
+        None => lever(test),
+    }
     LEVER_DONE.store(true, Ordering::SeqCst);
 }
 
@@ -303,7 +305,7 @@ fn lever(test: bool) {
     );
     match bootslot::start(slot, record) {
         bootslot::Start::RBoots(_) | bootslot::Start::Install => {
-            return in_r(record.is_some(), before, nv);
+            return recovery::in_r(record.is_some(), before, nv);
         }
         // *Up* on no record would write one with no floors, armed nowhere: R,
         // booting next with none, installs instead.
@@ -402,6 +404,10 @@ fn lever(test: bool) {
                 "slots: staged {} as release {release_seq}; restarting into it",
                 entry_id(other)
             );
+        }
+        Action::LastChance => {
+            nv.record.slots[slot as usize].failures = bootslot::MAX_FAILURES - 1;
+            nv.one_shot = None;
         }
         Action::Restart
         | Action::Panic
@@ -554,52 +560,6 @@ fn commit(slot: Slot, why: &str) {
     }
 }
 
-fn in_r(had_record: bool, before: Nv, mut nv: Nv) {
-    let decision = if had_record {
-        bootslot::r_boots(&mut nv)
-    } else {
-        // Each slot's own release, not R's: R's is the floor (ADR 0008 §4, H7-14).
-        let ((a, b), floor) = (slot_volume::releases(), own_release().map_or(0, |r| r.0));
-        let Some(armed) = bootslot::rebuild(&mut nv, a, b, floor) else {
-            log!("slots: no record; kai-a {a:?}, kai-b {b:?}, R's release {floor}; R stays up");
-            return;
-        };
-        match (a, b) {
-            (Some(a), Some(b)) if a == b => log!(
-                "slots: in R with no record: installed release {a} in kai-a and kai-b as trials"
-            ),
-            _ => {
-                log!("slots: in R with no record: rebuilt from boot/slot: kai-a {a:?}, kai-b {b:?}")
-            }
-        }
-        InR::Arm(armed)
-    };
-    match decision {
-        InR::Arm(slot) => {
-            log!(
-                "slots: R arms {} ({})",
-                entry_id(slot),
-                describe(&nv.record, slot)
-            );
-            match write_arm(&before, &nv, slot) {
-                // Nothing R writes sticks: a reset would only bring it back
-                // to the same record, so it stays up.
-                Err(ArmFailed::Record(error)) => {
-                    log!("slots: SetVariable failed: {error:?}; R stays up");
-                }
-                Err(ArmFailed::OneShot(error)) => finish(&nv, Err(error)),
-                Ok(()) => finish(&nv, Ok(())),
-            }
-        }
-        InR::Stay => {
-            log!("slots: nothing bootable; R stays up");
-            if let Err(error) = write(&before, &nv) {
-                log!("slots: SetVariable failed: {error:?}");
-            }
-        }
-    }
-}
-
 /// ADR 0008 section 5's required checks: the supervisor running and the shell
 /// serving, which the shell's endpoint shows, since only the supervisor starts
 /// it. `kai-data` mounted and the compositor's frame join later.
@@ -728,9 +688,11 @@ fn set_held(record: Record, one_shot: Option<Slot>) -> Result<(), SetError> {
 /// POWER_REBOOT's reset: once a BOOTREC_SET under way has written both its
 /// variables, and no firmware call is running ([`efi::reset_after_calls`]).
 /// The caller checks [`lever_done`] first. The lock's holder may be a thread
-/// preempted on this CPU, so the wait sleeps rather than spins.
+/// preempted on this CPU, so the wait sleeps rather than spins. In R it first
+/// gives a slot its start again ([`recovery::start_again`]).
 pub fn reset_when_set() -> ! {
     hold_setting();
+    recovery::start_again();
     efi::reset_after_calls()
 }
 
