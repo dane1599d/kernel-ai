@@ -311,7 +311,6 @@ impl Shell {
             call: None,
             offer: None,
             menu: Some(call.clone()),
-            pkg: None,
             standing: None,
             model: None,
             app: None,
@@ -405,9 +404,9 @@ impl Shell {
             action: String::from("app_install"),
             owner: String::from("pkg"),
             res: String::from("pkg-generation"),
-            before: made.map_or_else(String::new, |(_, parent)| format!("{parent}")),
-            after: made.map_or_else(String::new, |(n, _)| format!("{n}")),
-            inverse: made.map(|(n, parent)| Inverse::Local {
+            before: made.map_or_else(String::new, |(_, parent, _)| format!("{parent}")),
+            after: made.map_or_else(String::new, |(n, _, _)| format!("{n}")),
+            inverse: made.map(|(n, parent, _)| Inverse::Local {
                 from: n,
                 to: parent,
             }),
@@ -415,8 +414,12 @@ impl Shell {
         self.push_install(id, &pending.request, how, script, "ran", Some(change));
         self.remember(pending, "installed");
         match made {
-            Some((n, _)) => Reply::ok(format!(
-                "Installed Kai's app {name} {version} as generation {n}; it opens now. undo removes it, and its source stays in {APPS_DIR}/{name}/."
+            Some((n, _, started)) => Reply::ok(format!(
+                "Installed Kai's app {name} {version} as generation {n}{}. undo removes it, and its source stays in {APPS_DIR}/{name}/.",
+                match started {
+                    true => "; it opens now",
+                    false => ", but it did not start",
+                }
             )),
             None => Reply::ok(format!(
                 "Installed Kai's app {name} {version}, but pkg's answer gives no undo: {}",

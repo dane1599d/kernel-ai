@@ -110,6 +110,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::DeskDefault
             | SelfTest::DeskNoMemory
             | SelfTest::DeskWarming
+            | SelfTest::DeskHonest
             | SelfTest::AppSettings
             | SelfTest::NetGrant
             | SelfTest::WaitReads
@@ -144,6 +145,7 @@ pub fn plan(test: SelfTest) -> Option<String> {
             | SelfTest::DeskDefault
             | SelfTest::DeskNoMemory
             | SelfTest::DeskWarming
+            | SelfTest::DeskHonest
             | SelfTest::DeskTour
             | SelfTest::FounderWalk
             | SelfTest::PaneStates

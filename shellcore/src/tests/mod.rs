@@ -10,7 +10,6 @@ use llmproto::act::{ActError, ActRequest, Call};
 use llmproto::script::{Answer, AnswerError, ScriptRequest};
 use std::collections::VecDeque;
 
-/// What the fake `cc_trial` answers past its queue.
 /// The SHA-256 of the artifact the fake `cc` wrote.
 const ARTIFACT_SHA: &str = "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5";
 const TRIAL_REPORT: &str = "init, started, a key and a click ran; 1 window";
@@ -93,6 +92,7 @@ mod notlanded_save;
 mod outbox;
 mod packages;
 mod panel;
+mod planned;
 mod power;
 mod profiles;
 mod quota;

@@ -10,7 +10,7 @@
 //! 0. Once the listing is done, `pkg` holds no `NetDest`: no way to the
 //!    repository is left for an install to take.
 //! 1. Neither refused agent installs: `install agentbad` and `install
-//!    agentflip` find no offer, and are answered as no package of that name.
+//!    agentflip` find no offer, and are answered that nothing can install them.
 //! 2. `install agentwide` is refused before any card: its manifest's network
 //!    is wider than its plan line's `netdest=`.
 //! 3. `install agentnet`, typed in the Terminal, asks on desktop's card, which
@@ -179,7 +179,7 @@ pub fn check() -> Result<(), &'static str> {
     let mut at = START;
 
     for name in ["agentbad", "agentflip"] {
-        refused(&format!("install {name}"), &format!("package named {name}"))?;
+        refused(&format!("install {name}"), "cannot install")?;
         if until(QUIET_MS, || running(name)) {
             return Err("agent-mirror-install: a refused agent runs");
         }

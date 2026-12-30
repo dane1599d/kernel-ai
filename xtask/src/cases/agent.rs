@@ -136,12 +136,6 @@ pub(super) const CASES: &[TestCase] = &[
     },
     TestCase {
         expect: &[
-            "pkg-local: install notes ran from the image's repository and undo put the previous set back",
-        ],
-        ..case("pkg-local", "test=pkg-local")
-    },
-    TestCase {
-        expect: &[
             "act-convo: a second turn read \"do it again\", \"undo that\" and \"the same for\" from memory, still asked, and `new` forgot it",
         ],
         ..case("act-convo", "test=act-convo")
