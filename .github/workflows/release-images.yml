@@ -8,7 +8,8 @@
 # Artifacts, for the caller's later jobs: `build-a` and `build-b`
 # (kernel-ai.img.zst, kernel-ai.cdx.json, NOTICES.txt, build.log), `source`
 # (kernel-ai-source.tar.zst; release.yml names the asset with its version) and
-# `offline` (offline.img.zst, NOTICES.txt, offline.log).
+# `offline` (offline.img.zst, NOTICES.txt, offline.log). `kernel-elf` is for a
+# person: the image's kernel before it was stripped, with its symbols.
 name: Release images
 
 on:
@@ -85,6 +86,16 @@ jobs:
             ${{ env.OUT }}/kernel-ai.cdx.json
             ${{ env.OUT }}/NOTICES.txt
             ${{ env.OUT }}/build.log
+      # The image's kernel is stripped. This is the same build with its symbols and
+      # debug info; one runner, since both build the same bytes.
+      - name: The kernel with its symbols
+        if: matrix.runner == 'a'
+        run: zstd -q target/x86_64-unknown-none/release/kernel -o "$OUT/kernel.elf.zst"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: matrix.runner == 'a'
+        with:
+          name: kernel-elf
+          path: ${{ env.OUT }}/kernel.elf.zst
 
   source:
     name: Source tarball
