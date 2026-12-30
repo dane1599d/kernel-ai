@@ -91,7 +91,7 @@ VBoxManage storageattach kernel-ai-v0.2.0 --storagectl NVMe --port 0 --device 0 
 VBoxManage startvm kernel-ai-v0.2.0
 ```
 
-Then follow step 3, but type `models download qwen3-4b-2507` in place of `models import`, which cannot find its disk here. The system fetches the 2.5 GB from Hugging Face itself and checks them the same way. In our one test of this, in QEMU and on a fast connection, the download took just under five minutes. To turn the machine off, close its window and choose "Send the shutdown signal" (not tested).
+Then follow step 3, but type `models download qwen3-4b-2507` in place of `models import`, which cannot find its disk here. The system fetches the 2.5 GB from Hugging Face itself and checks them the same way. In our tests of this, in QEMU and on a fast connection, the download took about five to seven minutes. To turn the machine off, close its window and choose "Send the shutdown signal" (not tested).
 
 Leave `--paravirtprovider` at `minimal`: only then does the system use its faster clock. How much that matters has not been measured. In a test in November 2026 the clock of a machine with these settings jumped ahead by two minutes, and the cause was not found. If the date is wrong, restart.
 
@@ -118,7 +118,7 @@ Start, type `update` and answer Run on the card that names the release. Our test
 
 - **Real PCs** do not work: there is no installer and no driver for a real network card. USB sticks do not work either. Also missing: web browser, mail, office apps, sound, clipboard, keyboard layouts other than US, a login, disk encryption, search by meaning.
 - **`install`** works only for an app Kai just wrote; there is no app store. Lasting goals for Kai do not work. Files shows a text file but cannot open it in the Editor.
-- **Tests** start this image in QEMU with KVM on Linux, import a smaller model (Qwen3-0.6B), ask it a question and restart. Once a week a second test downloads that model from Hugging Face instead. The default model was downloaded this way once, and answered; otherwise it is scored outside the virtual machine. An update from a disk is tested in QEMU on a small test disk, not on this image. Web pages come from a test server. Never tried: importing the default model from a disk, a Mac, the image or an update in VirtualBox, a real power cut during an update.
+- **Tests** start this image in QEMU with KVM on Linux, import a smaller model (Qwen3-0.6B), ask it a question and restart. Once a week a second test downloads that model from Hugging Face instead. The default model has been downloaded this way too, in runs started by hand, and answered; otherwise it is scored outside the virtual machine. An update from a disk is tested in QEMU on a small test disk, not on this image. Web pages come from a test server. Never tried: importing the default model from a disk, a Mac, the image or an update in VirtualBox, a real power cut during an update.
 
 ### Build and test it from source
 
