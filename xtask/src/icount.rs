@@ -27,7 +27,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Virtual nanoseconds per guest instruction are 2^shift. 3 gives 125 million
-/// instructions per virtual second; the CI job reports what that costs.
+/// instructions per virtual second; `cargo xtask icount` reports what that costs.
 pub const DEFAULT_SHIFT: u32 = 3;
 /// At shift 6 a virtual millisecond is 15,625 instructions. Much fewer and the
 /// debug kernel's 1 kHz tick handler cannot finish between two ticks, so the

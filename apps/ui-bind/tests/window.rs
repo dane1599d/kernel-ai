@@ -367,16 +367,22 @@ fn a_control_a_person_moved_is_put_back_only_if_the_app_did_not_follow() {
             label: label("Keep"),
             on,
         };
+        let list = Widget::ItemList {
+            label: label("Profiles"),
+            selected: Some(picked),
+        };
         [
             toggle,
             slider,
             Widget::TextLine(field),
             tabs(picked),
             table(picked),
+            list,
         ]
         .into_iter()
         .enumerate()
         .map(|(i, widget)| entry(1 + i as u32, ROOT, wide(), widget))
+        .chain([7, 8].map(|item| entry(item, 6, wide(), row())))
         .collect::<Vec<_>>()
     };
     let used = [
@@ -385,6 +391,7 @@ fn a_control_a_person_moved_is_put_back_only_if_the_app_did_not_follow() {
         (3, Some(Value::Text(String::from("typed")))),
         (4, Some(Value::Index(1))),
         (5, Some(Value::Index(1))),
+        (6, Some(Value::Index(1))),
     ];
     let (before, after) = (tree(false, 1, "", 0), tree(true, 5, "typed", 1));
     for (next, puts) in [(&before, used.len() as u32), (&after, 0)] {

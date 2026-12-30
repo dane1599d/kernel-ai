@@ -1,8 +1,8 @@
 //! The slot disk with `kai-data` on it (G58 part C): partition 5 after the
-//! slots and before an empty `kai-cache`, as on a release disk, so `fs` mounts the boot disk's own `kai-data`
-//! and not a disk of its own. A chained case's first boot formats it; every
-//! later boot rebuilds the slots from its own build, as [`slots::build`] does,
-//! and keeps `kai-data` as the last boot left it.
+//! slots and before an empty `kai-cache`, as on a release disk, so `fs` mounts
+//! the boot disk's own `kai-data` and not a disk of its own. A chained case's
+//! first boot formats it; every later boot rebuilds the slots from its own
+//! build, as [`slots::build`] does, and keeps `kai-data` as the last boot left it.
 
 use super::slots::{self, DISK_NAME, Keep, Room};
 use super::{MIB, gpt};

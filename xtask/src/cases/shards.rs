@@ -56,6 +56,7 @@ const SECONDS: &[(&str, u32, u32)] = &[
     ("agent-preempt", 36, 40),
     ("async-call", 35, 38),
     ("desk-taskbar", 34, 38),
+    ("model-restart", 15, 38),
     ("slot-idle", 34, 38),
     ("app-editor-files", 28, 36),
     ("desk-perf", 35, 0),
