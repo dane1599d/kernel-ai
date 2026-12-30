@@ -29,9 +29,6 @@ pub(crate) fn build_kernel(root: &Path, options: &Options) -> Result<PathBuf, St
     if options.release {
         command.arg("--release");
     }
-    if options.spikes {
-        command.args(["--features", "spikes"]);
-    }
     let status = command
         .status()
         .map_err(|e| format!("cannot run cargo: {e}"))?;

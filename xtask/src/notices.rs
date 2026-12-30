@@ -1,6 +1,6 @@
 //! `cargo xtask notices [--check]` (ADR 0009 D6): writes `NOTICES.txt`, the
 //! notices every part of the image owes, from
-//! 1. cargo-about 0.9.2 over the shipped graphs: the kernel (with the spikes)
+//! 1. cargo-about 0.9.2 over the shipped graphs: the kernel
 //!    and the ring-3 programs for `x86_64-unknown-none`, and the components for
 //!    `wasm32-unknown-unknown`, normal dependencies only, no proc-macros;
 //! 2. the hand list `xtask/notices.json`: parts no Cargo.lock entry covers, with
@@ -31,11 +31,11 @@ const REPOSITORY: &str = "https://github.com/dane1599d/kernel-ai";
 const RULE: &str =
     "--------------------------------------------------------------------------------";
 
-/// The shipped graphs: package, features, target.
-const GRAPHS: [(&str, &str, &str); 3] = [
-    ("kernel", "spikes", crate::KERNEL_TARGET),
-    ("user", "", crate::KERNEL_TARGET),
-    ("comp-notes", "", "wasm32-unknown-unknown"),
+/// The shipped graphs: package, target.
+const GRAPHS: [(&str, &str); 3] = [
+    ("kernel", crate::KERNEL_TARGET),
+    ("user", crate::KERNEL_TARGET),
+    ("comp-notes", "wasm32-unknown-unknown"),
 ];
 
 pub fn main(args: &[String]) -> Result<(), String> {
@@ -269,8 +269,8 @@ fn render(root: &Path) -> Result<String, String> {
     let shipped = shipped(root)?;
     let mut texts: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut crates: BTreeMap<(String, String), String> = BTreeMap::new();
-    for (package, features, target) in GRAPHS {
-        for license in about(root, package, features, target)? {
+    for (package, target) in GRAPHS {
+        for license in about(root, package, target)? {
             let id = license["id"].as_str().unwrap_or_default().to_owned();
             let text = license["text"]
                 .as_str()
@@ -418,7 +418,7 @@ fn limine_dir(root: &Path, version: &str) -> Result<std::path::PathBuf, String> 
 /// proc-macros, no crates of our own.
 fn shipped(root: &Path) -> Result<BTreeSet<(String, String)>, String> {
     let mut all = BTreeSet::new();
-    for (package, features, target) in GRAPHS {
+    for (package, target) in GRAPHS {
         let mut args = vec![
             "tree",
             "--locked",
@@ -428,10 +428,6 @@ fn shipped(root: &Path) -> Result<BTreeSet<(String, String)>, String> {
             "none",
         ];
         args.extend(["--format", "{p}", "--target", target, "-p", package]);
-        let features = format!("{package}/{features}");
-        if !features.ends_with('/') {
-            args.extend(["--features", &features]);
-        }
         all.extend(cargo(root, &args)?.lines().filter_map(registry_crate));
     }
     Ok(all)
@@ -452,12 +448,7 @@ fn registry_crate(line: &str) -> Option<(String, String)> {
 }
 
 /// cargo-about's licences for one graph, offline so every runner agrees.
-fn about(
-    root: &Path,
-    package: &str,
-    features: &str,
-    target: &str,
-) -> Result<Vec<serde_json::Value>, String> {
+fn about(root: &Path, package: &str, target: &str) -> Result<Vec<serde_json::Value>, String> {
     let manifest = member_manifest(root, package)?;
     let mut args = vec![
         "about",
@@ -469,9 +460,6 @@ fn about(
         "about.toml",
     ];
     args.extend(["-m", &manifest, "--target", target]);
-    if !features.is_empty() {
-        args.extend(["--features", features]);
-    }
     let json: serde_json::Value = serde_json::from_str(&cargo(root, &args)?)
         .map_err(|e| format!("cargo about ({package}): {e}"))?;
     Ok(json["licenses"].as_array().cloned().unwrap_or_default())

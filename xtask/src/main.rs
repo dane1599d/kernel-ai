@@ -1,7 +1,7 @@
 //! Build and run tool for Kernel AI.
 //!
-//! cargo xtask build [--release] [--spikes] [--out DIR]
-//! cargo xtask run   [--release] [--spikes] [--accel auto|kvm|whpx|tcg] [--cpus N] [--mem SIZE] [--llm IP:PORT] [--model NAME] [--edit] [--gpu] [--headless] [--model-disk PATH | --local ID [--store DIR]] [--workload A|B|C [--seed N]]
+//! cargo xtask build [--release] [--out DIR]
+//! cargo xtask run   [--release] [--accel auto|kvm|whpx|tcg] [--cpus N] [--mem SIZE] [--llm IP:PORT] [--model NAME] [--edit] [--gpu] [--headless] [--model-disk PATH | --local ID [--store DIR]] [--workload A|B|C [--seed N]]
 //! cargo xtask test  [--release] [--accel auto|kvm|whpx|tcg] [--timeout SECS] [--cpus N] [--mem SIZE] [--cpu-model NAME] [--no-8042] [--no-hpet] [--shard K/N] [--prebuilt DIR --prebuilt-sha SHA]
 //! cargo xtask soak  [--accel auto|kvm|whpx|tcg]   (10-minute storm, M5 exit test)
 //! (`--accel wsl` on Windows: QEMU with KVM inside WSL2; see wsl/launch.rs)
@@ -38,7 +38,7 @@
 //! `test` boots the kernel headless once per test case (boot and memory checks,
 //! page fault, double fault, write-protect, stack overflow, 60 s timer, keyboard,
 //! scheduling latency under load, policy watchdog; keys are typed through the QEMU
-//! monitor) with the spikes enabled. Each case passes only if the kernel reports
+//! monitor). Each case passes only if the kernel reports
 //! success through QEMU's isa-debug-exit device.
 //!
 //! Every `build`, `run`, `test` and `soak` checks that the kernel ELF has no x87,
