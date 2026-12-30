@@ -30,7 +30,8 @@
 //! [`kabi::perf::COMPOSITE_CAP_HUNDREDTHS`] of the reference-scaled budget, so
 //! a slow (a)-(c) run, or a whole-composite slowdown, lifts (g)'s budget by at
 //! most 15%.
-//! Under TCG the figures are recorded and not judged, with fewer frames.
+//! Under WHPX, which can also boot it, the figures are recorded and not judged:
+//! the budgets are KVM's. xtask never boots it under TCG.
 //!
 //! First `desktop` times `kabi::perf`'s fixed reference work. Under KVM a
 //! median over 3.5 times its recorded baseline is a runner too slow for any
@@ -50,14 +51,13 @@ use kabi::{ExitReason, Limits};
 /// page beside it, and bursts as long as a scene.
 pub const PLAN: &str = "desktop caps=display+input+serve+ask pages=16384 stack_pages=512 burst_ms=60000 perf=on\n\
      deskdemo uses=desktop caps=call pages=2048 size=800x600";
-/// Frames for (a) and pages for (c) warm: S05-1's 300 under KVM.
-const KVM_FRAMES: usize = 300;
-const TCG_FRAMES: usize = 30;
+/// Frames for (a) and pages for (c) warm: S05-1's 300.
+const FRAMES: usize = 300;
 /// Letters typed for (e).
 const KEYS: usize = 50;
 /// Between them: a key a frame or two apart, as a fast typist's.
 const KEY_GAP_MS: u64 = 60;
-/// A scene under TCG takes minutes.
+/// Far more than a scene takes on a slow runner, and less than xtask gives the case.
 const SCENES_MS: u64 = 900_000;
 /// Time for `deskdemo` to open its windows, and for keys to land.
 const SETTLE_MS: u64 = 3_000;
@@ -337,14 +337,14 @@ fn loaded_drag(gated: bool) -> impl FnMut() -> Result<Vec<u8>, &'static str> {
 
 /// (g): full composites with Start and the pane open; Start opens on the
 /// first run only, and stays open for a second.
-fn open_scene(frames: usize) -> impl FnMut() -> Result<Vec<u8>, &'static str> {
+fn open_scene() -> impl FnMut() -> Result<Vec<u8>, &'static str> {
     let mut opened = false;
     move || {
         if !core::mem::replace(&mut opened, true) {
             crate::claim_tests::type_keys(&SUPER);
             threads::sleep_ms(SETTLE_MS);
         }
-        perf(&format!("perf open {frames}"))
+        perf(&format!("perf open {FRAMES}"))
     }
 }
 
@@ -392,8 +392,7 @@ pub fn check() -> Result<(), &'static str> {
             scale(reference)
         );
     }
-    let frames = if kvm { KVM_FRAMES } else { TCG_FRAMES };
-    let request = format!("perf scenes {frames}");
+    let request = format!("perf scenes {FRAMES}");
     // (a)'s p50, the larger over its runs: what (g) is also judged against.
     let mut composite = None::<u64>;
     let scenes = || {
@@ -410,13 +409,7 @@ pub fn check() -> Result<(), &'static str> {
     threads::sleep_ms(SETTLE_MS);
     misses.extend(scene(gated, reference, None, "(e)", keys)?);
     misses.extend(scene(gated, reference, None, "(f)", loaded_drag(gated))?);
-    misses.extend(scene(
-        gated,
-        reference,
-        composite,
-        "(g)",
-        open_scene(frames),
-    )?);
+    misses.extend(scene(gated, reference, composite, "(g)", open_scene())?);
     log!("desk-perf: the figures are in");
     if !kvm {
         log!("desk-perf: recorded without KVM, not judged");

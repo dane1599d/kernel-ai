@@ -60,7 +60,8 @@ pub struct TestCase {
     /// nothing there.
     pub kvm_only: bool,
     /// Boot the directory ESP from q35's emulated SATA disk. Every other case
-    /// has it on virtio-blk, which the firmware reads several times faster.
+    /// has it on virtio-blk, which the firmware reads several times faster. The
+    /// IOMMU cases keep SATA so the only virtio devices there are those they test.
     pub sata: bool,
     /// Guest memory in MiB when the case needs more than its disk does (`bigmap`
     /// needs RAM above 4 GiB); `--mem` still wins if larger.
