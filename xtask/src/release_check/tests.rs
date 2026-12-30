@@ -180,6 +180,7 @@ fn ready() -> Branch {
     b.jobs.insert(40, boots(&[("kvm", 3, "success")]));
     b.jobs
         .insert(41, boots(&[("kvm", 3, "success"), ("tcg", 4, "success")]));
+    b.runs.insert("soak.yml", vec![run(50, "rc2", "success")]);
     b
 }
 
@@ -192,7 +193,7 @@ fn a_ready_branch_meets_every_line_a_machine_checks() {
     let lines = check(&ready(), "rc2").unwrap();
     let got: Vec<State> = lines.iter().map(|l| l.state).collect();
     use State::*;
-    assert_eq!(got, [Met, Met, Met, Met, Met, Founders], "{lines:#?}");
+    assert_eq!(got, [Met, Met, Met, Met, Met, Met, Founders], "{lines:#?}");
     assert_eq!(lines[0].detail, "2, above v0.1.0-rc.1's 1");
     assert!(
         lines[1].detail.starts_with("Release run 10 (push) at rc2"),
@@ -214,6 +215,10 @@ fn a_ready_branch_meets_every_line_a_machine_checks() {
             .starts_with("CI run 41 (push) at rc2: 3 KVM and 4 TCG shards"),
         "{lines:#?}"
     );
+    assert_eq!(
+        lines[5].detail,
+        "Soak run 50 (push) at rc2 passed (under KVM and TCG)"
+    );
 }
 
 /// What release/v0.1 looked like before rc.2: seq not bumped, fluency at
@@ -230,11 +235,15 @@ fn a_branch_short_of_rc2_names_each_line_left() {
     b.runs
         .insert("actbench-model.yml", vec![run(31, "old", "success")]);
     b.runs.insert("ci.yml", vec![run(40, "rc2", "success")]);
+    // Last week's soak was at another commit.
+    b.runs.insert("soak.yml", vec![run(51, "docs", "success")]);
     let lines = check(&b, "rc2").unwrap();
     use State::*;
     assert_eq!(
         states(&lines).iter().map(|s| s.1).collect::<Vec<_>>(),
-        [Missing, Missing, Missing, Missing, Missing, Founders],
+        [
+            Missing, Missing, Missing, Missing, Missing, Missing, Founders
+        ],
         "{lines:#?}"
     );
     assert_eq!(
@@ -251,6 +260,7 @@ fn a_branch_short_of_rc2_names_each_line_left() {
         lines[4].detail,
         "no run with every shard of both: run 40 (push): KVM 3/3, TCG 0/0"
     );
+    assert_eq!(lines[5].detail, "no Soak run at rc2");
 }
 
 /// A run at another model input never counts, nor one of another language,

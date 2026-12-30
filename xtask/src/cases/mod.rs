@@ -207,8 +207,12 @@ pub fn test_cases() -> Vec<&'static TestCase> {
     LANES.iter().flat_map(|lane| lane.iter()).collect()
 }
 
-/// The M5 exit test: a 10-minute spawn, exit and sleep storm.
-pub const SOAK_CASES: &[TestCase] = &[case("storm-10min", "test=storm-600")];
+/// The written exit tests too long for every merge, run weekly: M3's 60 s of
+/// timer ticks within 2%, and M5's 10-minute spawn, exit and sleep storm.
+pub const SOAK_CASES: &[TestCase] = &[
+    case("timer-60s", "test=timer-60"),
+    case("storm-10min", "test=storm-600"),
+];
 
 /// Cases booted only when `XTASK_CASE` names one: the screenshot tour, and
 /// the throughput workflow's `net-throughput`.

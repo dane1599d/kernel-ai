@@ -189,22 +189,23 @@ pub fn boot_check() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// M3 exit test: 60 000 ticks must take 60 s of kernel clock time, within 2%,
-/// and on the TSC that clock must keep within 1000 ppm of the HPET's counter.
-pub fn sixty_second_check() -> Result<(), &'static str> {
-    let ticks_60s = 60 * rate_hz();
-    log!("timer: measure-start, counting {ticks_60s} ticks");
+/// M3 exit test, at 60 `seconds`: that many seconds of ticks must take as long
+/// in kernel clock time, within 2%, and on the TSC that clock must keep within
+/// 1000 ppm of the HPET's counter.
+pub fn tick_check(seconds: u64) -> Result<(), &'static str> {
+    let ticks = seconds * rate_hz();
+    log!("timer: measure-start, counting {ticks} ticks");
     let counter = hpet::counter_nanos();
-    let elapsed = wait_ticks(ticks_60s, 90_000_000_000)?;
+    let elapsed = wait_ticks(ticks, seconds * 1_500_000_000)?;
     let counted = hpet::counter_nanos().saturating_sub(counter);
     log!(
         "timer: measure-end, {} ms of kernel clock time",
         elapsed / 1_000_000
     );
-    let error_ppm = elapsed.abs_diff(60_000_000_000) / 60_000;
+    let error_ppm = elapsed.abs_diff(seconds * 1_000_000_000) / (seconds * 1_000);
     log!("timer: error {} ppm (limit 20000)", error_ppm);
     if error_ppm > 20_000 {
-        return Err("timer: 1 kHz tick drifted more than 2% over 60 s");
+        return Err("timer: the tick drifted more than 2% from the kernel clock");
     }
     // On the TSC the ticks above measure the TSC against itself; this measures
     // it against the HPET's own counter (#1628's review).
@@ -215,7 +216,7 @@ pub fn sixty_second_check() -> Result<(), &'static str> {
         hpet::recheck_max_ppm()
     );
     if hpet::tsc_clock() && clock_ppm > hpet::RECHECK_PPM {
-        return Err("timer: the TSC clock drifted from the HPET over 60 s");
+        return Err("timer: the TSC clock drifted from the HPET");
     }
     Ok(())
 }

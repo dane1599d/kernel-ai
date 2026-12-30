@@ -13,7 +13,7 @@ pub enum Task {
     Build,
     Run,
     Test,
-    /// Long-running cases (the 10-minute storm), run on demand rather than on every PR.
+    /// Long-running cases (`SOAK_CASES`), run weekly and on demand rather than on every PR.
     Soak,
     /// Only the host scenarios (live components and the edit loop), without QEMU.
     Smoke,

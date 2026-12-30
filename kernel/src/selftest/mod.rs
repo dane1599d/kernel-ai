@@ -71,7 +71,8 @@ pub enum SelfTest {
     DoubleFault,
     WriteProtect,
     StackOverflow,
-    Timer,
+    /// The tick against the kernel clock, for this many seconds.
+    Timer(u64),
     Keyboard,
     /// M9d: mouse moves and clicks arrive in order with the keyboard's Ctrl.
     Pointer,

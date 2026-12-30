@@ -3,7 +3,7 @@
 //! cargo xtask build [--release] [--spikes] [--out DIR]
 //! cargo xtask run   [--release] [--spikes] [--accel auto|kvm|whpx|tcg] [--cpus N] [--mem SIZE] [--llm IP:PORT] [--model NAME] [--edit] [--gpu] [--headless] [--model-disk PATH | --local ID [--store DIR]] [--workload A|B|C [--seed N]]
 //! cargo xtask test  [--release] [--accel auto|kvm|whpx|tcg] [--timeout SECS] [--cpus N] [--mem SIZE] [--cpu-model NAME] [--no-8042] [--no-hpet] [--shard K/N] [--prebuilt DIR --prebuilt-sha SHA]
-//! cargo xtask soak  [--accel auto|kvm|whpx|tcg]   (10-minute storm, M5 exit test)
+//! cargo xtask soak  [--accel auto|kvm|whpx|tcg]   (the exit tests at full length: 60 s timer, 10-minute storm)
 //! (`--accel wsl` on Windows: QEMU with KVM inside WSL2; see wsl/launch.rs)
 //! cargo xtask smoke   (the live, edit and boot manifest scenarios on the host only, no QEMU)
 //! cargo xtask icount [--shift N] [--boots N] [--timeout SECS]   (icount determinism, M10a-2)

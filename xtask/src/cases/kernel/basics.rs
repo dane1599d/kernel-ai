@@ -121,7 +121,9 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
     case("double-fault", "test=double-fault"),
     case("write-protect", "test=write-protect"),
     case("stack-overflow", "test=stack-overflow"),
-    case("timer", "test=timer"),
+    // Ten seconds of the timer and the storm here; the weekly soak runs both
+    // at the length their exit tests are written for (`SOAK_CASES`).
+    case("timer", "test=timer-10"),
     // Told the accelerator: TCG gets its own wake limit (#973).
     TestCase {
         keys: &[KAI],
@@ -150,7 +152,7 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         expect: &["apic: xAPIC", "smp: 12 CPU(s) online"],
         ..case("smp-xapic-12", "test=smp")
     },
-    case("storm", "test=storm"),
+    case("storm", "test=storm-10"),
     case("fpu", "test=fpu"),
     case("probe", "test=probe"),
     // P1 tasks 5, 12 and 13: handle tables, startup handles and need() on handles,
