@@ -1,23 +1,19 @@
-//! Lane U's half of P5 task 9 over the HTTPS mock: the `models` role as xtask
-//! signs it, with each model's `kai-chunks 1` list beside it as
-//! `<sha256>.chunks`, read from the repository host and verified by `kaituf`
-//! the way the OS verifies it; then the model downloaded by `kainet` against
-//! that list. A list whose bytes changed after signing, and a list that names
-//! another model, are refused before any of the model is fetched.
+//! A model downloaded against the chunk list the image carries: the `models`
+//! role as xtask signs it, in the image's layout, its `kai-chunks 1` list read
+//! as `updated` reads it (`kaipkg::models`), then the model fetched by `kainet`
+//! from the HTTPS mock and held to that list.
 
 use super::*;
-use crate::pkgrepo::{models, tuf};
+use crate::pkgrepo::{image_layout, models, tuf};
 use kainet::chunks::{CHUNK, Chunks};
 use kainet::client::{self, Wall};
 use kainet::download::{Answer, DownloadError, Partial, download};
 use kainet::http::{Dial, Fetch, HttpError, Limits, Method, Range, TlsConnect, Url};
 use kaipkg::generation::Time;
-use kaituf::trusted::{ROOT, TrustedSet};
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 
-/// 2030-01-01: inside the mock's certificates, and the repository is signed
-/// then, so its roles are fresh.
+/// 2030-01-01, inside the mock's certificates.
 const NOW: u64 = 1_893_456_000;
 const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -54,106 +50,20 @@ fn connect(mock: &Mock) -> TlsConnect<Local> {
 }
 
 fn on_443(host: &str, port: u16) -> bool {
-    port == 443 && (host == REPO || host == MODELS)
+    port == 443 && host == MODELS
 }
 
-/// The whole of `path` on `host`, as `updated` reads the repository.
-fn get(mock: &Mock, host: &str, path: &str) -> Vec<u8> {
-    let zero = || 0;
-    let fetch = Fetch {
-        limits: Limits::new(1 << 24, u64::MAX),
-        allow: &on_443,
-        clock: &zero,
-    };
-    let url = Url::parse(&format!("https://{host}{path}")).unwrap();
-    let mut body = Vec::new();
-    let got = fetch
-        .run(&mut connect(mock), Method::Get, &url, None, &mut |bytes| {
-            body.extend_from_slice(bytes);
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(got.head.status, 200, "{host}{path}");
-    body
-}
-
-/// The fixture model, its GGUF's bytes, and the repository xtask signs for it,
-/// laid out as the update repository serves it.
-struct Signed {
-    model: models::Model,
-    bytes: Vec<u8>,
-    files: Vec<(String, Vec<u8>)>,
-}
-
-fn signed() -> Signed {
-    let model = models::fixture();
-    let bytes = crate::disk::Fixture::Gguf.bytes();
+/// The list the image carries for `model`, held to its signed target.
+fn signed_list(model: &models::Model) -> Chunks {
     let keys = tuf::Keys::generate().unwrap();
-    let repo = tuf::build_with_models(&[], std::slice::from_ref(&model), &keys, Time(NOW)).unwrap();
-    Signed {
-        model,
-        bytes,
-        files: repo.files,
-    }
-}
-
-/// A target's SHA-256, as 32 bytes.
-fn sha256_of(target: &kaituf::meta::TargetFile) -> [u8; 32] {
-    let (_, sha) = target
-        .hashes
-        .iter()
-        .find(|(name, _)| name == "sha256")
-        .unwrap();
-    sha.as_slice().try_into().unwrap()
-}
-
-/// The `models` role, trusted from the root the repository was signed with,
-/// fetched role by role from the repository host.
-fn trusted(mock: &Mock) -> TrustedSet {
-    let root = get(mock, REPO, "/metadata/1.root.json");
-    let mut set = TrustedSet::new(&root, NOW).unwrap();
-    set.update_timestamp(&get(mock, REPO, "/metadata/timestamp.json"))
-        .unwrap();
-    set.update_snapshot(&get(mock, REPO, "/metadata/1.snapshot.json"), false)
-        .unwrap();
-    set.update_targets(
-        &get(mock, REPO, "/metadata/1.targets.json"),
-        "targets",
-        ROOT,
-    )
-    .unwrap();
-    set.update_targets(
-        &get(mock, REPO, "/metadata/1.models.json"),
-        "models",
-        "targets",
-    )
-    .unwrap();
-    set
-}
-
-/// The model's list as the role signs it: fetched by its consistent-snapshot
-/// name and held to the role's length and SHA-256, then parsed and held to the
-/// model's target. The error says which check refused it.
-fn signed_list(mock: &Mock, set: &TrustedSet, gguf: &str) -> Result<Chunks, String> {
-    let role = &set
-        .targets("models")
-        .ok_or("no models role")?
-        .signed
-        .targets;
-    let model = role.get(gguf).ok_or("no model target")?;
-    let model_sha = sha256_of(model);
-    let name = kaipkg::models::chunks_path(&model_sha);
-    let list = role.get(&name).ok_or("no chunk list beside the model")?;
-    let list_sha = kaipkg::hex(&sha256_of(list));
-    let bytes = get(mock, REPO, &format!("/targets/{list_sha}.{name}"));
-    if bytes.len() as u64 != list.length || crate::sha256_hex(&bytes) != list_sha {
-        return Err("the list is not the one the role signs".into());
-    }
-    let chunks = Chunks::parse(&bytes).map_err(|why| why.to_string())?;
-    if chunks.size != model.length || chunks.blob != model_sha {
-        return Err("the list is for another model".into());
-    }
-    Ok(chunks)
+    let repo = tuf::build_with_models(&[], std::slice::from_ref(model), &keys, Time(NOW)).unwrap();
+    let mut image = image_layout(repo).unwrap();
+    let checked = kaipkg::models::check(&mut image).unwrap();
+    let [(sha, target)] = checked.chunks.as_slice() else {
+        panic!("one model, one list");
+    };
+    let bytes = kaipkg::models::image_chunks(&mut image, sha, target).unwrap();
+    Chunks::parse(&bytes.unwrap()).unwrap()
 }
 
 #[derive(Default)]
@@ -199,22 +109,12 @@ impl Partial for Memory {
 }
 
 #[test]
-fn the_signed_list_beside_a_model_checks_its_download_chunk_by_chunk() {
-    let Signed {
-        model,
-        bytes,
-        files,
-    } = signed();
+fn the_images_signed_list_checks_a_models_download_chunk_by_chunk() {
+    let model = models::fixture();
+    let bytes = crate::disk::Fixture::Gguf.bytes();
     let file = "fixture.gguf";
-    let mock = start(Content::new().repository(files).model(
-        "kai/fixture",
-        REVISION,
-        file,
-        bytes.clone(),
-    ))
-    .unwrap();
-    let set = trusted(&mock);
-    let list = signed_list(&mock, &set, &model.target()).unwrap();
+    let mock = start(Content::new().model("kai/fixture", REVISION, file, bytes.clone())).unwrap();
+    let list = signed_list(&model);
     assert_eq!(list.chunk, CHUNK);
     assert_eq!(list.count() as u64, model.length.div_ceil(CHUNK));
     let zero = || 0;
@@ -236,49 +136,4 @@ fn the_signed_list_beside_a_model_checks_its_download_chunk_by_chunk() {
     .unwrap();
     assert!(partial.finished);
     assert_eq!(partial.bytes, bytes);
-}
-
-#[test]
-fn a_changed_list_and_a_list_for_another_model_are_refused_before_the_model() {
-    let Signed {
-        model,
-        bytes,
-        mut files,
-    } = signed();
-    // One byte of the served list changes after signing.
-    let list = files
-        .iter_mut()
-        .find(|(path, _)| path.ends_with(".chunks"))
-        .unwrap();
-    *list.1.last_mut().unwrap() ^= 1;
-    let mock = start(Content::new().repository(files.clone()).model(
-        "kai/fixture",
-        REVISION,
-        "fixture.gguf",
-        bytes.clone(),
-    ))
-    .unwrap();
-    let set = trusted(&mock);
-    let why = signed_list(&mock, &set, &model.target()).unwrap_err();
-    assert!(why.contains("not the one the role signs"), "{why}");
-    assert!(mock.served().iter().all(|s| s.host != MODELS));
-
-    // A list made for the second fixture, signed as if it were this model's,
-    // names another blob, so it never pairs.
-    let other = models::fixture_2();
-    let mut forged = models::fixture();
-    forged.chunks = other.chunks.clone();
-    let keys = tuf::Keys::generate().unwrap();
-    let repo = tuf::build_with_models(&[], &[forged], &keys, Time(NOW)).unwrap();
-    let mock = start(Content::new().repository(repo.files).model(
-        "kai/fixture",
-        REVISION,
-        "fixture.gguf",
-        bytes,
-    ))
-    .unwrap();
-    let set = trusted(&mock);
-    let why = signed_list(&mock, &set, &model.target()).unwrap_err();
-    assert!(why.contains("another model"), "{why}");
-    assert!(mock.served().iter().all(|s| s.host != MODELS));
 }

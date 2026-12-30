@@ -56,15 +56,10 @@ const TO_CONSOLE: &[&str] = &["~1000", "ctrl-alt-f12"];
 const ALLOW: &[&str] = &["~1000", "y"];
 const RESTART: &[&str] = typed!("restart\n");
 
-/// "models import" and Enter.
-const MODELS_IMPORT: &[&str] = &[
-    "~2000", "m", "o", "d", "e", "l", "s", "spc", "i", "m", "p", "o", "r", "t", "ret",
-];
-
 /// Every stage of keys, after the line it waits for.
 const STEPS: &[(&str, &[&str])] = &[
     (KAI_A_UP, TO_CONSOLE),
-    (AT_CONSOLE, MODELS_IMPORT),
+    (AT_CONSOLE, typed!("models import\n")),
     (ASKED, ALLOW),
     ("updated: imported ", typed!("models use qwen3-0.6b\n")),
     ("= Done: the next restart uses it", RESTART),
