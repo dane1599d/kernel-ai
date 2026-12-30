@@ -181,16 +181,18 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         ],
         ..case("handles", "test=handles")
     },
-    // Serial stamps (`stamp=ms`, as `cargo xtask vbox` boots): the reader takes
-    // them off, so the kernel's and the programs' lines match as without them.
-    // The lines are exact, so one still carrying its stamp fails the case.
+    // Serial stamps (`stamp=ms`) and 250 ticks a second, as `cargo xtask vbox`
+    // boots: the reader takes the stamps off, so the kernel's and the programs'
+    // lines match as without them. The exact lines fail the case if one still
+    // carries its stamp.
     TestCase {
+        expect: &["ticking at 250 Hz"],
         exact: &[
             "serial: each line starts with [the kernel clock h the HPET], in seconds",
             "[handles] handles: every check passed",
             "handles: CALL_H, RECV_H and REPLY_H moved a request and a handle there and back",
         ],
-        ..case("serial-stamps", "test=handles stamp=ms")
+        ..case("serial-stamps", "test=handles stamp=ms hz=250")
     },
     // IPC round trips, 0 B, 1 KiB and 7 KiB, kernel to ring 3 and ring 3 to
     // ring 3, p50 and p99 each: recorded, not judged.
@@ -258,15 +260,11 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         ..case("runaway-stall", "test=runaway-stall")
     },
     // The TSC clock's fall back to the HPET, forced while every CPU reads the
-    // clock (#1680's review): on KVM, where the TSC is the clock. At the tick
-    // rate a boot in VirtualBox takes.
+    // clock (#1680's review): on KVM, where the TSC is the clock.
     TestCase {
         kvm_only: true,
-        expect: &[
-            "ticking at 250 Hz",
-            "clock-switch: no CPU's time went back or stood still across the switch",
-        ],
-        ..case("clock-switch", "test=clock-switch clock=tsc hz=250")
+        expect: &["clock-switch: no CPU's time went back or stood still across the switch"],
+        ..case("clock-switch", "test=clock-switch clock=tsc")
     },
     case("matvec", "test=matvec"),
     // The graft: the model window past 4 GiB, with RAM above 4 GiB for its copies.

@@ -23,7 +23,9 @@
 //! [`DRIFT_TRIES`] tries; otherwise the HPET stays the clock. After boot it is
 //! re-checked against the HPET every [`RECHECK_NS`] ([`recheck`]): a TSC that
 //! changed rate later puts the HPET back as the clock, except under VirtualBox
-//! or when `clock=tsc` asked for the TSC, which only warn.
+//! or when `clock=tsc` asked for the TSC, which only warn. It reads CPU 0's TSC
+//! alone and wants two misses in a row, so it finds a lasting change of rate, not
+//! one jump, nor a jump on another CPU.
 //!
 //! With `clock=icount`, `nanos` reads the TSC at exactly 1 GHz, unmeasured: under
 //! QEMU's `-icount` the TSC is the virtual clock in nanoseconds, a fixed number per
@@ -266,7 +268,7 @@ fn recheck() -> bool {
         if !WARNED.swap(true, Ordering::Relaxed) {
             let r = reference();
             log!(
-                "ci-warning: clock: the TSC clock moved over {RECHECK_PPM} ppm from the {r} in two re-checks; kept (clock=hpet takes the {r})"
+                "ci-warning: clock: the TSC clock moved over {RECHECK_PPM} ppm from the {r} in two re-checks; kept, since the {r} would be far slower"
             );
         }
         return confirming;
