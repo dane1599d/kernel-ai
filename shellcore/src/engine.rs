@@ -136,10 +136,14 @@ pub(crate) fn capture_output(line: &Line, max: usize, text: &str) {
     }
 }
 
-/// Captures `text`, or as much of its start as fits: a long page or file shown
-/// is its start, not nothing.
+/// Captures `text`, or its start when it does not fit: a long page or file
+/// shown is its start, not nothing. A cut text leaves 1 KiB, or half of what is
+/// left if that is less, so a short answer after it still shows.
 pub(crate) fn capture_start(line: &Line, max: usize, text: &str) {
-    let room = max.saturating_sub(line.output.borrow().len() + 1);
+    let mut room = max.saturating_sub(line.output.borrow().len() + 1);
+    if text.len() > room {
+        room -= (room / 2).min(1024);
+    }
     let start = &text[..text.floor_char_boundary(room)];
     capture_output(line, max, start);
     line.dropped

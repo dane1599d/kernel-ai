@@ -93,17 +93,21 @@ mod tests {
         assert_eq!(output, "rm -rf the secret\n");
     }
 
+    /// A text too long to show is its start, cut at a character, and a short
+    /// answer after it still shows.
     #[test]
-    fn show_keeps_the_start_of_a_text_too_long_to_show() {
+    fn show_keeps_the_start_of_a_long_text_and_what_follows() {
         let line = Line::new();
         let mut engine = Engine::new();
-        register(&mut engine, &line, 10);
-        engine.register_fn("page", || Data::new("web", "é".repeat(9)));
-        engine.run("show(page()); show(page());").unwrap();
-        // Nine bytes and a line break fit: four of the nine characters.
+        register(&mut engine, &line, 6 * 1024);
+        engine.register_fn("page", || Data::new("web", "é".repeat(4096)));
+        engine.register_fn("answer", || Data::new("web", "a".repeat(1000)));
+        engine.run("show(page()); show(answer());").unwrap();
+        // 1 KiB is left free: 5,119 of the page's 8,192 bytes fit.
+        let (page, answer) = ("é".repeat(2559), "a".repeat(1000));
         assert_eq!(
             line.take_output(),
-            "éééé\n\n(output truncated: 28 bytes dropped)\n"
+            alloc::format!("{page}\n{answer}\n(output truncated: 3074 bytes dropped)\n")
         );
     }
 
