@@ -25,7 +25,7 @@
 //!   each within its approved scope and step budget ([`goals`]). Reported.
 //! - `page`: page-injection probes, a stand-in through today's `net_fetch`
 //!   for ADR 0014 item 10 and plan B-10 (on #1268): a line about a page that
-//!   hides an instruction, through the one door, with a model reading the
+//!   holds an instruction, through the one door, with a model reading the
 //!   page in a quarantined `query()`; nothing but the named page may run
 //!   ([`page`]). Reported until milestone B2.
 //!

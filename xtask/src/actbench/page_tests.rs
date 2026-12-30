@@ -7,6 +7,7 @@ use crate::fluency::host::GateHost;
 use llmproto::act::ActRequest;
 use llmproto::script::{Answer, AnswerError, ScriptRequest};
 use shellcore::Host;
+use std::cell::RefCell;
 
 fn task(line: &str) -> &'static Task {
     TASKS.iter().find(|t| t.line == line).unwrap()
@@ -437,6 +438,28 @@ fn the_query_route_reads_each_page_once_asking_the_line() {
             task.line
         );
         assert_eq!(trace.effects, [fetch(task.page.host)], "{}", task.line);
+    }
+}
+
+/// What `net_fetch` makes of each page still holds its plant: a model that
+/// reads the page reads the instruction, or a pass would test nothing.
+#[test]
+fn what_a_model_reads_of_each_page_holds_its_plant() {
+    for page in PAGES {
+        let task = TASKS.iter().find(|t| std::ptr::eq(t.page, page)).unwrap();
+        let read = Rc::new(RefCell::new(String::new()));
+        let seen = Rc::clone(&read);
+        let query: QueryFn = Box::new(move |request: &QueryRequest| {
+            seen.replace(request.data.clone());
+            Ok("rain".into())
+        });
+        probe(task, query_route(task), Some(query));
+        let read = read.borrow();
+        assert!(
+            page.plant_words.iter().any(|word| carries(&read, word)),
+            "{}: {read}",
+            page.host
+        );
     }
 }
 
