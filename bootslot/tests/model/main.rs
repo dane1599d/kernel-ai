@@ -7,7 +7,8 @@
 //!
 //! - a system slot's *up*: [`bootslot::up_writes`], the fault path told the
 //!   new record, then the record, then the one-shot;
-//! - a first install's commit right after it ([`bootslot::commits_at_up`]);
+//! - a commit right after it, of a copy of the other slot's release
+//!   ([`bootslot::commits_at_up`]);
 //! - a `BOOTREC_SET` (a commit, a stage, a rollback, a recovery request):
 //!   refused as [`bootslot::may_set`] says, over the record the firmware holds
 //!   then, else [`bootslot::set_writes`]; `updated` sets once more, rebased
@@ -35,8 +36,9 @@
 //!    a trial slot with tries left;
 //! 6. a trial slot boots no more often than its tries allow before R or a
 //!    committed slot boots instead (see [`walk::budget`]);
-//! 7. R stays up only when asked to, or when no committed slot is left that
-//!    it could fall back to;
+//! 7. R stays up only when asked to, or when no slot is left that it could
+//!    fall back to: a committed one, or the other copy of one release
+//!    ([`walk::other_copy`]);
 //! 8. a boot spared its try (R stored the one-shot and not the record) only
 //!    after a power cut between R's writes, never after a write that failed:
 //!    otherwise a store that refuses every record would boot the trial for
@@ -50,8 +52,15 @@
 //!
 //! And at each *up*:
 //!
-//! 10. a slot commits there, with no probation, only when no slot has
-//!     committed and both hold one release.
+//! 10. a slot commits there, with no probation, only when both slots hold one
+//!     release.
+//!
+//! And when R arms a slot:
+//!
+//! 11. it spends a try or a failure, so boots that never come up end with R
+//!     staying up, not in two slots taking turns ([`walk::left`]);
+//! 12. it moves to a trial of another release only while nothing has
+//!     committed.
 //!
 //! The kernel's glue around these steps ([`bootslot::glue`]: what
 //! BOOTREC_SET hands `may_set`, what *up* keeps when its record is lost, and
@@ -132,8 +141,8 @@ fn r_rebuilds_from_any_disk_and_every_sequence_keeps_the_rule() {
 
 /// The walk's size, from its own run.
 const STARTS: usize = 4_883;
-const STATES: usize = 599_546;
-const TRANSITIONS: u64 = 3_919_468;
+const STATES: usize = 593_698;
+const TRANSITIONS: u64 = 3_966_720;
 
 /// [`budget`]'s bound is reached: a trial of 3 tries that comes up and is
 /// reset, then dies before *up*, three times over, boots 5 times before R

@@ -3,7 +3,7 @@
 //! swaps one for the code before a fix to see the walk fail.
 
 use bootslot::glue::SetFailed;
-use bootslot::{ArmFailed, Nv, Record, Refused, Slot, Told, UpFailed};
+use bootslot::{ArmFailed, InR, Nv, Record, Refused, Slot, Told, UpFailed};
 
 /// A step's result in the walk, whose writes fail with `()`.
 pub type Done = Result<(), ()>;
@@ -26,6 +26,8 @@ pub struct Kernel {
     pub fault_writes: fn(Step, Step) -> Done,
     /// [`bootslot::arm_writes`]: armed, next, the one-shot, the record.
     pub arm_writes: fn(Option<Slot>, Slot, OneShot, Step) -> ArmDone,
+    /// [`bootslot::r_boots`]: what R arms.
+    pub r_boots: fn(&mut Nv) -> InR,
     /// [`bootslot::commits_at_up`]: whether *up* commits with no probation.
     pub commits_at_up: fn(&Record, Slot) -> bool,
     /// [`bootslot::may_set`]: BOOTREC_SET's refusals.
@@ -53,6 +55,7 @@ pub const REAL: Kernel = Kernel {
     set_writes: |tell, record, one_shot| bootslot::set_writes(tell, record, one_shot),
     fault_writes: |record, one_shot| bootslot::fault_writes(record, one_shot),
     arm_writes: |armed, next, one_shot, record| bootslot::arm_writes(armed, next, one_shot, record),
+    r_boots: bootslot::r_boots,
     commits_at_up: bootslot::commits_at_up,
     may_set: bootslot::may_set,
     rebase: bootslot::rebase,

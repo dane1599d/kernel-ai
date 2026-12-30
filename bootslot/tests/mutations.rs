@@ -14,12 +14,15 @@ mod starts;
 #[path = "model/walk.rs"]
 mod walk;
 
-use bootslot::{ArmFailed, Nv, Refused, UpFailed, commit, may_boot, may_set, one_shot_first};
+use bootslot::{
+    ArmFailed, InR, Nv, Refused, Slot, UpFailed, commit, may_boot, may_set, one_shot_first,
+    r_boots, restart_into,
+};
 use kernel::{Kernel, REAL};
 use std::panic::{self, AssertUnwindSafe};
 
 /// The kernel's fixes, each undone.
-const UNDONE: [(&str, Kernel); 13] = [
+const UNDONE: [(&str, Kernel); 16] = [
     (
         // #1561 F2a: *up* told the fault path its record only after writing
         // it and the one-shot.
@@ -119,6 +122,39 @@ const UNDONE: [(&str, Kernel); 13] = [
             ..REAL
         },
     ),
+    (
+        "R stays up beside the untouched copy of the release that stopped coming up",
+        Kernel {
+            r_boots: |nv| {
+                let before = nv.record;
+                let decision = r_boots(nv);
+                let kept = |slot: Slot| before.slot(slot).successful;
+                match (before.armed, decision) {
+                    (Some(slot), InR::Arm(next)) if kept(slot) && slot != next && !kept(next) => {
+                        nv.record.armed = None;
+                        nv.one_shot = None;
+                        InR::Stay
+                    }
+                    _ => decision,
+                }
+            },
+            ..REAL
+        },
+    ),
+    (
+        "R moves from a kept slot to any trial, an update nobody kept too",
+        Kernel {
+            r_boots: |nv| moves_on(nv, false),
+            ..REAL
+        },
+    ),
+    (
+        "R passes between two kept slots that never come up for ever",
+        Kernel {
+            r_boots: |nv| moves_on(nv, true),
+            ..REAL
+        },
+    ),
     // The kernel's glue around those steps (`bootslot::glue`, #1567's
     // review): each argument `kernel/src/slots.rs` hands on, undone.
     (
@@ -174,6 +210,24 @@ const UNDONE: [(&str, Kernel); 13] = [
         },
     ),
 ];
+
+/// [`r_boots`], but where a kept slot is done and R stays, it moves on to the
+/// other slot if that may boot and is itself kept, or not, as `to_kept` says.
+fn moves_on(nv: &mut Nv, to_kept: bool) -> InR {
+    let before = nv.record;
+    let decision = r_boots(nv);
+    let kept = |slot: Slot| nv.record.slot(slot).successful;
+    let other = before
+        .armed
+        .filter(|&slot| kept(slot) && decision == InR::Stay && !before.recovery_once)
+        .and_then(Slot::other)
+        .filter(|&other| kept(other) == to_kept && may_boot(&nv.record, other));
+    let Some(other) = other else {
+        return decision;
+    };
+    restart_into(nv, other);
+    InR::Arm(other)
+}
 
 /// Boots each walk goes to: the model's own depth.
 const DEPTH: u8 = 10;

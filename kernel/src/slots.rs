@@ -26,7 +26,7 @@
 //!
 //! A boot of A or B runs with the hardware watchdog armed
 //! ([`crate::watchdog`]) from the PCI bind. Once the lever has read the record
-//! it stays armed for a trial, until probation commits it, and is disarmed
+//! it stays armed for a trial, until the trial commits, and is disarmed
 //! for a committed slot, no record or one that does not decode or fit. Any
 //! other failed read leaves it armed, petted, for the whole boot.
 
@@ -57,7 +57,7 @@ const FAULT_PANIC: u8 = 1;
 /// fault path writes from.
 static BOOTED: Mutex<Option<(Nv, Slot)>> = Mutex::new(None);
 /// Held across BOOTREC_SET's read of the record and its writes (the record,
-/// then the one-shot), and across probation's commit from the record it reads,
+/// then the one-shot), and across a commit, from the record it reads,
 /// so POWER_REBOOT's reset ([`reset_when_set`]) never lands between the writes
 /// and each change is made to the record as the firmware holds it.
 static SETTING: Mutex<()> = Mutex::new(());
@@ -445,7 +445,7 @@ fn lever(test: bool) {
         threads::sleep_ms(seconds * 1000);
         log!("slots: slot-do=wait: up {seconds} s past the lever, with no reset");
     }
-    // On a first install probation has no older release to go back to.
+    // Both slots hold one release: probation has no older one to go back to.
     if bootslot::commits_at_up(&nv.record, slot) {
         commit(slot, "came up with no other release to go back to");
     }

@@ -164,9 +164,9 @@ fn a_committed_slot_gets_safe_mode_then_r_when_the_other_is_below_the_floor() {
     assert_eq!(nv.record.armed, None);
 }
 
-/// No install or update leaves two slots committed at one release, so this
-/// state is built by hand: it holds that the floor rule alone would not stop
-/// such a fall-back, not that a machine ever takes one.
+/// Two slots committed at one release, as a first install is once R has moved
+/// to its other copy (`tests/first_install.rs` goes there start by start):
+/// the floor rule does not stop the fall-back.
 #[test]
 fn a_committed_slot_falls_back_to_another_of_the_same_release() {
     let mut nv = installed();
