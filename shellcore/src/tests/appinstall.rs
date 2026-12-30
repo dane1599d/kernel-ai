@@ -145,6 +145,50 @@ fn an_app_pkg_did_not_start_is_not_said_to_open() {
     );
 }
 
+/// `remove timer` takes out an installed app whatever came since, and its undo
+/// brings it back; an agent's step may not.
+#[test]
+fn remove_takes_out_an_app_kai_built_and_undo_brings_it_back() {
+    let (host, mut shell) = built();
+    let says = |text: &str| {
+        let answer = Ok(String::from(text));
+        host.pkg_answers.borrow_mut().push_back(answer);
+    };
+    shell.eval("install timer");
+    says("timer 0.0.1 generation 5 from 4 started");
+    let once = host.mint(2, &call_for(&host));
+    assert!(shell.eval(&format!("answer 2 allow once={once}")).ok);
+
+    let text = "kai-app 1\nid helper\nabi 1.0\nagent 1\nclass background\n\
+        model tokens/day=50000 kv=1024 pool=64m\nactions pkg_remove\nmemory none\nnet none\n";
+    let helper = kaiagent::Manifest::parse(text).unwrap();
+    let badge = u64::from(shell.roster_mut().install(helper).unwrap().badge());
+    let call = r#"{"name":"pkg_remove","arguments":{"name":"timer"}}"#;
+    let wire = super::agentstep::step(&mut shell, badge, call);
+    assert!(wire.contains("an agent may not remove apps"), "{wire}");
+    let asked = |host: &FakeHost| host.pkg_sent.borrow().last().cloned().unwrap();
+    assert!(!asked(&host).starts_with("app-remove"), "an agent's step");
+
+    says("generation 6 from 5; withdrawn: timer as p-1");
+    assert_eq!(
+        shell.eval("remove timer"),
+        ok("Removed timer: it is closed, and its source stays. undo brings it back.")
+    );
+    assert_eq!(asked(&host), "app-remove timer");
+    // Not installed now, so it may be asked about again.
+    let card = shell.eval("install it");
+    assert!(card.to_wire().starts_with("menu "), "{card:?}");
+    shell.eval("n");
+    answers_switch_back(&host);
+    assert_eq!(
+        shell.eval("undo"),
+        ok("Undone: packages back to generation 5")
+    );
+    assert_eq!(asked(&host), "switch-back 5 6");
+    let again = shell.eval("install it");
+    assert!(again.text.contains("is installed already"), "{again:?}");
+}
+
 fn answers_switch_back(host: &FakeHost) {
     host.pkg_answers
         .borrow_mut()

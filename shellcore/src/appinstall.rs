@@ -24,7 +24,9 @@
 //!   and installs it as a new generation, and the app starts, as any installed
 //!   app does. Nothing installs without the Allow.
 //! - **Undo:** `undo` switches back to the generation before, which removes the
-//!   app; its source stays in `/home/user/apps/<name>/`.
+//!   app; its source stays in `/home/user/apps/<name>/`. `remove <name>`
+//!   removes any app built here, whatever was installed since, and undo of
+//!   that brings it back ([`Shell::app_remove`]).
 //!
 //! The card opens from a line the person types, not by itself: a card that
 //! opened on its own would need the kernel's terminal to take it while it
@@ -50,6 +52,8 @@ pub const MENU_TEXT: usize = MAX_TEXT;
 /// How many hex digits of `main.c`'s SHA-256 the card's call shows. The
 /// Allow is checked against the whole hash.
 const SHOWN_SOURCE: usize = 16;
+/// How `pkg` ends its refusal to remove what is no app built here.
+const NOT_BUILT_HERE: &str = "is not an installed app built here";
 /// The interface prefix the card leaves out: every import an app has is `kai:`.
 const KAI: &str = "kai:";
 
@@ -428,6 +432,65 @@ impl Shell {
         }
     }
 
+    /// Removes `names` when it is one app built here: `None` for anything
+    /// else. `runs` is false for a call that would ask: it is then typed.
+    pub(crate) fn app_remove(
+        &mut self,
+        id: u64,
+        request: &str,
+        names: &[String],
+        consent: &str,
+        runs: bool,
+    ) -> Option<Reply> {
+        let [name] = names else {
+            return None;
+        };
+        if self.never_works("pkg_remove").is_some() {
+            return None;
+        }
+        if self.acting.is_some() {
+            return Some(Reply::err("an agent may not remove apps"));
+        }
+        if !runs {
+            return Some(Reply::err(format!(
+                "Not removed: type `remove {name}` to remove an app Kai built"
+            )));
+        }
+        let said = match self.host.pkg(&format!("app-remove {name}")) {
+            Ok(said) => said,
+            Err(why) if why.ends_with(NOT_BUILT_HERE) => return None,
+            Err(why) => return Some(Reply::err(format!("remove {name}: {}", shown(&why)))),
+        };
+        self.grant_memo.forget_installed();
+        if let Err(why) = self.drop_package_grants(name, &format!("{name} was removed")) {
+            self.host
+                .audit(&format!("{name}'s network grants were not dropped: {why}"));
+        }
+        let made = crate::agentremove::generations(&said);
+        let change = Change {
+            action: String::from("pkg_remove"),
+            owner: String::from("pkg"),
+            res: String::from("pkg-generation"),
+            before: made.map_or_else(String::new, |(_, parent)| format!("{parent}")),
+            after: made.map_or_else(String::new, |(n, _)| format!("{n}")),
+            inverse: made.map(|(from, to)| Inverse::Local { from, to }),
+        };
+        let how = How {
+            form: Form::Call,
+            tier: Tier::Run,
+            consent: String::from(consent),
+        };
+        let call = crate::packages::call("pkg_remove", names);
+        self.push_install(id, request, how, call, "ran", Some(change));
+        let closed = match said.contains("; withdrawn: ") {
+            true => "it is closed",
+            false => "if it is still open, it closes at the next start",
+        };
+        Some(Reply::ok(format!(
+            "Removed {name}: {closed}, and its source stays. undo brings it back."
+        )))
+    }
+
     fn push_install(
         &mut self,
         id: u64,
@@ -442,7 +505,8 @@ impl Shell {
             "ran" => State::Done,
             _ => State::Nothing,
         };
-        self.host.audit(&format!("app_install {id}: {outcome}"));
+        let action = change.as_ref().map_or("app_install", |c| &c.action);
+        self.host.audit(&format!("{action} {id}: {outcome}"));
         self.log.push(Entry {
             agent: agentid::Name::kai(),
             id,
@@ -461,14 +525,17 @@ impl Shell {
     }
 
     /// Whether `built` is installed: an `app_install` of its source stands in
-    /// the log, not undone.
+    /// the log, not undone, with no remove of it since.
     fn app_installed(&self, built: &Built) -> bool {
         let line = source_line(&built.name, &built.source);
-        self.log.entries().rev().any(|e| {
-            e.state == State::Done
-                && e.changes.iter().any(|c| c.action == "app_install")
-                && e.script.lines().any(|l| l == line)
+        let removed = crate::packages::call("pkg_remove", core::slice::from_ref(&built.name));
+        let mut done = self.log.entries().rev().filter(|e| e.state == State::Done);
+        done.find(|e| {
+            e.script == removed
+                || e.changes.iter().any(|c| c.action == "app_install")
+                    && e.script.lines().any(|l| l == line)
         })
+        .is_some_and(|e| e.script != removed)
     }
 
     /// `show uses`: every interface the last build of app `name` imports, as

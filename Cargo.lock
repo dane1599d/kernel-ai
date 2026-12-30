@@ -2494,6 +2494,7 @@ dependencies = [
  "semindex",
  "serde_json",
  "sha2 0.11.1",
+ "supervise",
  "termcore",
  "webtext",
 ]

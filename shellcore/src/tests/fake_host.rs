@@ -713,8 +713,8 @@ impl Host for FakeHost {
     }
 
     /// A system that plans every service; `planned.rs` has the shipped one.
-    fn planned(&self, _: crate::Need<'_>) -> Result<bool, String> {
-        Ok(true)
+    fn planned(&self, _: crate::Need<'_>) -> Result<Option<String>, String> {
+        Ok(None)
     }
 
     fn pkg(&self, request: &str) -> Result<String, String> {

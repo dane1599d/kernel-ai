@@ -297,7 +297,7 @@ impl Shell {
         // An option no row backs ("increase CPU frequency") is not offered.
         let options: Vec<&str> = options
             .into_iter()
-            .filter(|option| crate::abilities::backed(option))
+            .filter(|option| crate::abilities::backed(option, |row| self.never_works(row)))
             .collect();
         self.record(id, request, "", "asked the user to clarify");
         self.clarifying = Some((id, request.to_string()));

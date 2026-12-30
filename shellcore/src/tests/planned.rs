@@ -3,7 +3,8 @@
 //! run is refused with why, before a card or a model round.
 
 use super::*;
-use crate::planned::{NO_APPS, NO_GOALS};
+use crate::planned::{NO_APPS, NO_GOALS, NO_PACKAGES};
+use supervise::{Plan, check_run_local, parse_plan};
 
 /// The plan line each of the pack's row groups works through. A new group
 /// fails [`no_group_is_offered_without_its_service`] until it is here.
@@ -15,14 +16,14 @@ const NEEDS: &[(&str, &str)] = &[
     ("ui", "desktop"),
     ("appearance", "desktop"),
     ("models", "updated"),
-    ("apps", FROM_PKG),
+    ("apps", LOCAL_APPS),
     ("net", "fetch"),
     ("goal", "goals"),
     ("memory", "fs"),
     ("agent", "llm"),
 ];
-/// The word of a line that runs an app `pkg` installed.
-const FROM_PKG: &str = "start=pkg";
+/// The word of the line apps built here run on.
+const LOCAL_APPS: &str = "start=local";
 
 /// A host that knows its plan and nothing else.
 struct Planned {
@@ -32,6 +33,8 @@ struct Planned {
     written: Cell<u32>,
     /// Whether the supervisor answers.
     answers: Cell<bool>,
+    /// The apps Kai built that are installed.
+    apps: Vec<&'static str>,
 }
 
 impl Host for Planned {
@@ -80,14 +83,30 @@ impl Host for Planned {
             })
             .collect())
     }
-    /// As `pkg` answers `opens`, and the next version of anything.
+    /// As `pkg` answers `opens`, by the supervisor's rule on this plan, and
+    /// the next version of anything.
     fn pkg(&self, request: &str) -> Result<String, String> {
-        let Some(name) = request.strip_prefix("opens ") else {
+        let Some(name) = request.strip_prefix("opens") else {
             return Ok(String::from("0.0.1"));
         };
-        let from_pkg = |l: &str| l.starts_with(&format!("{name} ")) && has(l, FROM_PKG);
-        let yes = self.plan.lines().any(from_pkg);
-        Ok(String::from(if yes { "yes" } else { "no" }))
+        let mut plan = parse_plan(&self.plan);
+        if let Some(line) = &plan.local {
+            let apps = self.apps.iter().map(|app| Plan::local_app(line, app));
+            plan.services.extend(apps);
+        }
+        let pid = |name: &str| (name == "pkg").then_some(1);
+        let held: Vec<_> = plan.services.iter().map(|s| (s, pid(&s.name))).collect();
+        let answer = check_run_local(name.trim(), plan.local.is_some(), &held, 1);
+        Ok(match answer {
+            Ok(_) => String::from("yes"),
+            Err(supervise::NOT_PLANNED) => String::from("no"),
+            Err(why) => why.replacen("err", "no", 1),
+        })
+    }
+    fn agent_quota(&self, _: &str) -> Result<String, String> {
+        Ok(String::from(
+            "goals background 0 none idle\nindex background 0 none idle",
+        ))
     }
 }
 
@@ -97,11 +116,17 @@ fn has(line: &str, word: &str) -> bool {
 
 /// The shipped plan on a disk with `kai-data`, or without, and `more` lines.
 fn planned(files: bool, more: &str) -> (Rc<Planned>, Shell) {
+    with_apps(files, more, &[])
+}
+
+/// [`planned`], with these of Kai's apps installed.
+fn with_apps(files: bool, more: &str, apps: &[&'static str]) -> (Rc<Planned>, Shell) {
     let host = Rc::new(Planned {
         plan: format!("{}{more}", kabi::plan::system::plan("llm", files)),
         calls: RefCell::default(),
         written: Cell::new(0),
         answers: Cell::new(true),
+        apps: apps.to_vec(),
     });
     let shell = Shell::new(host.clone(), crate::DEFAULT_CONFIG);
     (host, shell)
@@ -132,7 +157,7 @@ fn no_group_is_offered_without_its_service() {
             .unwrap_or_else(|| panic!("add the service {group} needs to NEEDS"));
         let runs = match *need {
             "supervisor" => true,
-            FROM_PKG => plan.lines().any(|l| has(l, FROM_PKG)),
+            LOCAL_APPS => plan.lines().any(|l| has(l, LOCAL_APPS)),
             name => plan.lines().any(|l| l.split(' ').next() == Some(name)),
         };
         if runs {
@@ -180,8 +205,6 @@ fn a_goal_and_an_app_work_once_the_plan_runs_their_service() {
         let (host, mut shell) = planned(files, "");
         let reply = said(&host, &mut shell, GOAL_LINE, goal());
         assert_eq!(reply, Reply::err(NO_GOALS), "files={files}");
-        let reply = said(&host, &mut shell, APP_LINE, app());
-        assert_eq!(reply, Reply::err(NO_APPS), "files={files}");
         assert_eq!(
             shell.eval("goal_answer 1 yes"),
             Reply::err(NO_GOALS),
@@ -190,18 +213,81 @@ fn a_goal_and_an_app_work_once_the_plan_runs_their_service() {
         untouched(&host, &mut shell, "the shipped plan");
         assert_eq!(shell.eval("undo"), Reply::err("nothing to undo"));
     }
-    let (host, mut shell) = planned(true, "\ngoals start=demand\ntimer start=pkg");
+    let (host, mut shell) = planned(true, "\ngoals start=demand");
     let reply = said(&host, &mut shell, GOAL_LINE, goal());
     assert!(reply.to_wire().starts_with("menu "), "{reply:?}");
+    // The shipped plan opens an app Kai builds, where there is a disk for it.
+    let (host, mut shell) = planned(true, "");
     said(&host, &mut shell, APP_LINE, app());
     assert!(
         host.written.get() > 0,
         "the model was not asked to write it"
     );
-    // A line that runs the image's own version opens no built app.
-    let (host, mut shell) = planned(true, "\ntimer start=demand");
+    let (host, mut shell) = planned(false, "");
     let reply = said(&host, &mut shell, APP_LINE, app());
     assert_eq!(reply, Reply::err(NO_APPS));
+    untouched(&host, &mut shell, "a plan with no disk");
+}
+
+/// A name of the system's, or one app too many, is said before the model
+/// writes anything, in words the person can act on; a new version of an app
+/// that is installed is neither.
+#[test]
+fn an_app_that_could_not_open_is_refused_with_what_to_do() {
+    let apps = ["one", "two", "three", "timer"];
+    for (more, apps, why) in [
+        (
+            "\ntimers start=demand",
+            &apps[..0],
+            "give the app another name",
+        ),
+        ("", &["one", "two", "three", "four"][..], "remove one first"),
+    ] {
+        let (host, mut shell) = with_apps(true, more, apps);
+        let reply = said(&host, &mut shell, APP_LINE, app());
+        assert!(!reply.ok && reply.text.contains(why), "{reply:?}");
+        assert!(reply.text.starts_with("timer: "), "{reply:?}");
+        untouched(&host, &mut shell, why);
+    }
+    let (host, mut shell) = with_apps(true, "", &apps);
+    said(&host, &mut shell, APP_LINE, app());
+    assert!(host.written.get() > 0, "timer's next version was refused");
+}
+
+/// What Kai offers as a choice it does not then refuse.
+#[test]
+fn a_choice_that_never_works_is_not_offered() {
+    let options = r#"["set a goal","install a package","build an app","show the files"]"#;
+    let question =
+        format!(r#"{{"name":"clarify","arguments":{{"question":"Which?","options":{options}}}}}"#);
+    let asked = |files| {
+        let (host, mut shell) = planned(files, "");
+        let call = llmproto::act::parse(&question).unwrap();
+        said(&host, &mut shell, "sort this out somehow", call).text
+    };
+    assert_eq!(asked(true), "Which? (build an app, show the files)");
+    assert_eq!(asked(false), "Which? (show the files)");
+}
+
+#[test]
+fn the_goals_agent_is_listed_only_where_goals_run() {
+    for (more, shown) in [("", false), ("\ngoals start=demand", true)] {
+        let (host, mut shell) = planned(true, more);
+        let call = llmproto::act::parse(r#"{"name":"agent_list","arguments":{}}"#).unwrap();
+        let reply = said(&host, &mut shell, "which agents are running", call);
+        assert!(reply.text.contains("index "), "{reply:?}");
+        assert_eq!(reply.text.contains("goals "), shown, "{reply:?}");
+    }
+}
+
+/// With no data disk there is no `pkg` to ask, and the refusal is the plain one.
+#[test]
+fn an_install_with_no_disk_speaks_of_packages_only() {
+    let (host, mut shell) = planned(false, "");
+    for line in ["install weather", "remove weather"] {
+        assert_eq!(shell.eval(line), Reply::err(NO_PACKAGES), "{line}");
+    }
+    untouched(&host, &mut shell, "a system with no disk");
 }
 
 /// A system that cannot be asked promises nothing either.
