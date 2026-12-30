@@ -214,15 +214,18 @@ fn no_script_can_reach_the_door() {
 }
 
 /// What `app` is told of its `shell_edit` for `path`, with `front`'s window in
-/// front and `answer` the editor's result; and whether the editor was asked and
-/// whether it was raised.
+/// front (then the window list `later`, if any) and `answer` the editor's result; and
+/// whether the editor was asked and whether it was raised.
 fn edit(
     (host, shell): &mut (Rc<FakeHost>, Shell),
     (app, user, front): (&str, bool, &'static str),
+    later: Option<&'static str>,
     path: &str,
     answer: &str,
 ) -> (Result<String, String>, bool, bool) {
+    let read = Cell::new(false);
     *host.ui_answer.borrow_mut() = Some(Box::new(move |call: &UiCall| match call {
+        UiCall::Windows if let Some(list) = later.filter(|_| read.replace(true)) => Ok(list.into()),
         UiCall::Windows => Ok(format!("w3\t{front}\tFront\t1\nw2\tfiles-window\tFiles\t0")),
         _ => Ok(String::from("focused w4 w3")),
     }));
@@ -242,7 +245,7 @@ const PERSON: (&str, bool, &str) = (FILES_APP, true, FILES_APP);
 #[test]
 fn a_persons_open_in_files_has_the_editor_show_the_file_and_raises_it() {
     let mut os = setup();
-    let (told, asked, raised) = edit(&mut os, PERSON, "todo.txt", "ok(\"Opening it.\")");
+    let (told, asked, raised) = edit(&mut os, PERSON, None, "todo.txt", "ok(\"Opening it.\")");
     assert_eq!((told.as_deref(), asked, raised), (Ok("opened"), true, true));
     let request = "kai-call 1\nfunc app:editor/actions@1.0.0#open-file\nargs {path: \"/home/user/todo.txt\"}\n";
     let asked = [(String::from(DOOR_APP), String::from(request))];
@@ -263,9 +266,22 @@ fn only_a_persons_press_in_the_files_window_in_front_opens_a_file() {
         // The person went on to Notes while the press waited.
         (FILES_APP, true, "notes-window"),
     ] {
-        let (told, asked, raised) = edit(&mut setup(), who, "todo.txt", "ok(\"\")");
+        let (told, asked, raised) = edit(&mut setup(), who, None, "todo.txt", "ok(\"\")");
         assert!(told.unwrap_err().starts_with("shell_edit "), "{who:?}");
         assert!(!asked && !raised, "{who:?}");
+    }
+    // Where the focus is once the editor has the file.
+    let behind = Err(String::from("The file is open in the Editor"));
+    let opened = Ok(String::from("opened"));
+    for (later, says, raises) in [
+        // The editor's own new window, which took no focus; then Notes.
+        ("w4\teditor\tE\t0\nw2\tfiles-window\tF\t1", &opened, true),
+        ("w3\tnotes\tN\t1\nw2\tfiles-window\tF\t0", &behind, false),
+        // Files closed.
+        ("w3\tnotes\tN\t1", &opened, false),
+    ] {
+        let got = edit(&mut setup(), PERSON, Some(later), "todo.txt", "ok(\"\")");
+        assert_eq!(got, (says.clone(), true, raises), "{later}");
     }
 }
 
@@ -286,15 +302,20 @@ fn a_file_the_editor_cannot_show_is_one_sentence_and_raises_nothing() {
         ),
         ("todo.txt", "", "the Editor did not answer", true),
     ] {
-        let (told, asked, raised) = edit(&mut setup(), PERSON, path, answer);
+        let (told, asked, raised) = edit(&mut setup(), PERSON, None, path, answer);
         let told = told.unwrap_err();
         assert!(told.contains(says), "{path}: {told}");
         assert_eq!((asked, raised), (asks, false), "{path}");
     }
     let mut os = setup();
     *os.0.withheld_disk.borrow_mut() = Some("kai-withheld 1\neditor fs_read\n".into());
-    let (told, asked, _) = edit(&mut os, PERSON, "todo.txt", ok);
+    let (told, asked, _) = edit(&mut os, PERSON, None, "todo.txt", ok);
     assert!(told.unwrap_err().contains("the Editor cannot read it") && !asked);
+    let mut os = setup();
+    let refused = supervise::appcall::no_memory(DOOR_APP).replacen("err ", "", 1);
+    os.0.app_errors.borrow_mut().push_back(refused);
+    let (told, _, raised) = edit(&mut os, PERSON, None, "todo.txt", ok);
+    assert!(told.unwrap_err().contains("Not enough memory") && !raised);
     // The file service's own words, which the fake host does not say.
     for (why, says) in [
         ("fs_read: the file is not text", "it is not text"),

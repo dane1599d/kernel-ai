@@ -225,7 +225,8 @@ impl Shell {
     /// comes to the front, unless it holds unsaved text. Only for [`FILES_APP`],
     /// for a person's key or click there (`user`), and while its window has the
     /// focus: a click that waited behind a line takes the front from nothing the
-    /// person went on to. Files gets `opened`, or one sentence for the person.
+    /// person went on to, and nor does an editor that was slow to start. Files gets
+    /// `opened`, or one sentence for the person.
     ///
     /// The file is read here first, with the editor's own right, because the
     /// editor starts a new file at a path that is not there.
@@ -260,6 +261,10 @@ impl Shell {
             Ok(Val::Result(Err(Some(why)))) if let Val::String(why) = &**why => {
                 return Err(format!("The Editor says: {why}"));
             }
+            // `supervise::appcall::NO_MEMORY`, less its `err `.
+            Err(why) if why.starts_with("no memory to start ") => {
+                return Err(String::from("Not enough memory to open the Editor"));
+            }
             _ => return Err(String::from("Not opened: the Editor did not answer")),
         }
         let open = UiCall::Open {
@@ -267,10 +272,17 @@ impl Shell {
             arg: None,
             person: true,
         };
-        match self.host.ui(&open) {
-            Ok(_) => Ok(String::from("opened")),
-            Err(why) => Err(format!("The Editor has it, but did not come up: {why}")),
+        let not_up = |why| format!("The Editor has it, but did not come up: {why}");
+        // Asked again after the editor's start: its own new window takes no focus
+        // from Files (`Desk::may_activate`), so only the person moved it.
+        let now = windows(self.host.as_ref()).map_err(not_up)?;
+        match now.iter().filter(|w| w.app == app).map(|w| w.focused).max() {
+            Some(true) => drop(self.host.ui(&open).map_err(not_up)?),
+            Some(false) => return Err(String::from("The file is open in the Editor")),
+            // Files closed: there is no one to tell.
+            None => {}
         }
+        Ok(String::from("opened"))
     }
 }
 
