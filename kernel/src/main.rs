@@ -465,7 +465,7 @@ fn init_devices() -> &'static acpitables::Platform {
             serial::stamp_lines(true);
             log!("serial: each line starts with [the kernel clock h the HPET], in seconds");
         }
-        timer::init()?;
+        timer::init(platform.virtualbox())?;
         entropy::init();
         cmos::init(platform);
         // ADR 0007 section 8: no 8042 when the FADT says the machine has none.
