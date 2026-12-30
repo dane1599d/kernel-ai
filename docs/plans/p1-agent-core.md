@@ -13,7 +13,7 @@ What the founder sees at the end of P1, at the `kai>` prompt:
 - **Vague requests act on the best reading.** "make it snappier" runs and says `Taken as: set the policy to interactive (was classes/firm). undo`.
 - **`undo` always works and never overwrites a later change.** `undo` again redoes.
 - **The AI remembers the conversation.** "undo that", "do it again" and "the same for build-4" work.
-- **A named install runs at once.** `install notes` (or `apt install notes`) runs, against the image's own repository.
+- **Installing is not here yet.** `install notes` says this version cannot install, upgrade or remove packages, and `pkg list` shows the real ones.
 
 **Exit criteria.** All of these pass in CI, under KVM and TCG, with the mock model keyed by request:
 
@@ -29,7 +29,7 @@ What the founder sees at the end of P1, at the `kai>` prompt:
 | `act-never` | Never-tier calls are refused and the model is told once |
 | `act-vague` | A vague line runs with `Taken as`; a non-English line asks |
 | `act-convo` | A second turn resolves "undo that" and "do it again" from memory; `new` clears it |
-| `pkg-local` | `install notes` runs from the image's repository and `undo` puts the previous set back |
+| `desk-honest` | the shipped system asked for a goal, an install and an app says at once that it cannot |
 
 Two more gates run only on GitHub runners, with the real Qwen3-4B, never on the founder's PC:
 

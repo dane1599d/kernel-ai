@@ -166,7 +166,7 @@ Production grade is a multi-year program. The long poles are P6 (a browser) and 
 - **Consent and tiers:** consent from the user's line and tiers enforced in code. A vague line runs one undoable reading and says `Taken as`.
 - **Log, undo and menu:** an action log with compare-and-set `undo` and redo, and the Allow / Deny menu with standing rules.
 - **Memory:** conversation memory on every backend.
-- **Installs:** `install notes` and its aliases over RAM generations.
+- **Installs:** `install notes` and its aliases over RAM generations. Taken out since: they only recorded an install, so the shell now says it cannot install packages.
 - **Scripts:** model-written scripts run in a pooled `scriptrun` child holding only run-tier handles.
 - **The ONCE:** asked stops and restarts run only on a ONCE or a rule that the kernel or the supervisor checks, not the shell.
 
