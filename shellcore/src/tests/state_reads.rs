@@ -393,29 +393,3 @@ fn an_appearance_change_is_never_written_over_a_file_that_could_not_be_read() {
     assert_eq!((now.theme.as_str(), now.scale), ("light", 150));
     assert_eq!(now.time_zone_min, 120);
 }
-
-/// Turning the restart window off while it cannot be read is not "off already":
-/// the window stays on disk, and `updated` would restart inside it.
-#[test]
-fn a_restart_window_is_not_called_off_when_it_could_not_be_read() {
-    let host = FakeHost::new();
-    let mut shell = shell(&host);
-    shell
-        .settings(SETTINGS_APP, "restart-window 120 240", true)
-        .unwrap();
-    let saved = host.restart_file.borrow().clone();
-    assert!(saved.is_some());
-    host.read_errors.borrow_mut().push("restart_read");
-    let reply = shell.settings(SETTINGS_APP, "restart-window off", true);
-    let why = reply.unwrap_err();
-    assert!(why.contains("could not be read"), "{why}");
-    assert_eq!(*host.restart_file.borrow(), saved);
-    assert!(shell.settings(SETTINGS_APP, "file updates", false).is_err());
-    host.read_errors.borrow_mut().clear();
-    assert!(
-        shell
-            .settings(SETTINGS_APP, "restart-window off", true)
-            .unwrap()
-            .contains("off")
-    );
-}

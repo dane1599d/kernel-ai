@@ -14,9 +14,9 @@ use crate::{Nv, Reason, Record, Slot, SlotState, arm, forgive, may_boot, stage_e
 /// Each slot with a record at or above `floor` is a trial of its own release,
 /// the newer above the older (A above B on a tie), and the newer is armed;
 /// any other slot is Unbootable. Nothing is committed and the record's floors
-/// stay 0 until a slot commits: at its first *up* when both hold one release
-/// ([`commits_at_up`](crate::commits_at_up)), else after probation. The slot
-/// armed, or `None` when no slot qualifies and R stays up.
+/// stay 0 until a slot commits: at its first *up* with no other release to go
+/// back to ([`commits_at_up`](crate::commits_at_up)), else after probation. The
+/// slot armed, or `None` when no slot qualifies and R stays up.
 pub fn rebuild(nv: &mut Nv, a: Option<u32>, b: Option<u32>, floor: u32) -> Option<Slot> {
     nv.record = Record::default();
     let (a, b) = (a.filter(|&s| s >= floor), b.filter(|&s| s >= floor));

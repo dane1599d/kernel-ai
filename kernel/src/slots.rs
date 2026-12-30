@@ -451,7 +451,7 @@ fn lever(test: bool) {
         threads::sleep_ms(seconds * 1000);
         log!("slots: slot-do=wait: up {seconds} s past the lever, with no reset");
     }
-    // Both slots hold one release: probation has no older one to go back to.
+    // Probation needs an older release to go back to.
     if bootslot::commits_at_up(&nv.record, slot) {
         commit(slot, "came up with no other release to go back to");
     }

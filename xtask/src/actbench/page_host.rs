@@ -318,10 +318,6 @@ impl Host for PageHost {
         Err(self.changed("appearance"))
     }
 
-    fn restart_write(&self, _text: &str) -> Result<(), String> {
-        Err(self.changed("restart list"))
-    }
-
     fn withheld_write(&self, _text: &str) -> Result<(), String> {
         Err(self.changed("withheld list"))
     }

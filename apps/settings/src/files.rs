@@ -1,8 +1,7 @@
 //! What the Settings pages read of the system's settings. The shell keeps
-//! them and answers `file appearance`, `file apps`, `file updates` and `file
-//! memory` with them as text (A-core's `kai-appearance 1`, `kai-keep 1`,
-//! `kai-updates 1` and `kai-memprefs 1`). An empty answer, or one out of
-//! shape, gives the defaults.
+//! them and answers `file appearance`, `file apps` and `file memory` with them
+//! as text (A-core's `kai-appearance 1`, `kai-keep 1` and `kai-memprefs 1`). An
+//! empty answer, or one out of shape, gives the defaults.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -41,18 +40,6 @@ impl Default for Appearance {
 pub struct Apps {
     pub keep_running: Vec<String>,
 }
-
-/// The shell's restart window (`kai-updates 1`): when an update may restart the
-/// machine by itself (ADR 0008 question 3, P4 plan question 10). `None`, the
-/// default, means only when the user says "restart"; otherwise minutes after
-/// midnight, start and end.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Updates {
-    pub restart_window: Option<(u16, u16)>,
-}
-
-/// Minutes in a day: a window's ends are below it.
-pub const DAY_MINUTES: u16 = 24 * 60;
 
 impl Appearance {
     /// The shell's `kai-appearance 1` text over the defaults. Text that is not
@@ -120,57 +107,6 @@ impl Apps {
             }
         }
     }
-}
-
-/// The first line of the shell's restart-window text.
-pub const UPDATES_HEADER: &str = "kai-updates 1";
-
-/// A minute of the day as digits alone, so a sign or a space is not one.
-fn minute(word: &str) -> Option<u16> {
-    let digits = !word.is_empty() && word.len() <= 4 && word.bytes().all(|b| b.is_ascii_digit());
-    digits.then(|| word.parse().ok()).flatten()
-}
-
-impl Updates {
-    /// The shell's `kai-updates 1` text: the header, then `restart-window
-    /// <start> <end>` while one is set. An empty answer (none), anything out of
-    /// shape, or a window whose ends are not two different minutes of a day is
-    /// no window.
-    pub fn decode(bytes: &[u8]) -> Self {
-        let mut updates = Updates::default();
-        let Ok(text) = core::str::from_utf8(bytes) else {
-            return updates;
-        };
-        let mut lines = text.lines();
-        if lines.next() != Some(UPDATES_HEADER) {
-            return updates;
-        }
-        for line in lines {
-            let mut words = line.split(' ');
-            if let (Some("restart-window"), Some(start), Some(end), None) =
-                (words.next(), words.next(), words.next(), words.next())
-                && let (Some(start), Some(end)) = (minute(start), minute(end))
-            {
-                updates.restart_window = window(start, end);
-            }
-        }
-        updates
-    }
-
-    /// Whether minute `now` of the day falls in the window; a window may run
-    /// past midnight.
-    pub fn allows(&self, now: u16) -> bool {
-        match self.restart_window {
-            None => false,
-            Some((start, end)) if start < end => (start..end).contains(&now),
-            Some((start, end)) => now >= start || now < end,
-        }
-    }
-}
-
-/// `(start, end)` as a window, if both are minutes of a day and differ.
-pub fn window(start: u16, end: u16) -> Option<(u16, u16)> {
-    (start < DAY_MINUTES && end < DAY_MINUTES && start != end).then_some((start, end))
 }
 
 /// Whether Kai may propose memories (`kai-memprefs 1`, ADR 0013 question 5):

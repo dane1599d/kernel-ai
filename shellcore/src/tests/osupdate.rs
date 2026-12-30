@@ -37,6 +37,8 @@ fn an_allow_on_the_card_installs_the_release_it_named_and_restarts() {
     assert!(log.contains(CALL) && log.contains("after=2"), "{log}");
     *host.model_answer.borrow_mut() = Some("died".into());
     assert!(shell.eval("update").text.contains("did not finish. Type"));
+    let audited = host.audit.borrow().last().cloned();
+    assert_eq!(audited.as_deref(), Some("update: PeerClosed"));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! The restart window (ADR 0008 question 3, P4 plan question 10): once a
 //! release is staged, `updated` restarts into it by itself only inside the
-//! window the shell saves from a Settings click, `kai-updates 1` text in
+//! window a setting may save (none does today), `kai-updates 1` text in
 //! `/system/state/restart/window`, which its plan line's read-only
 //! `dir=restart` gives it, after a heads-up. With no window, the default, or a
 //! file out of shape, the staged slot waits for the user's "restart"; its

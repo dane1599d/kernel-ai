@@ -16,7 +16,6 @@ searchcore = { path = "../searchcore" }
 semindex = { path = "../semindex" }
 agentabi = { path = "../agentabi" }
 appabi = { path = "../appabi" }
-bootslot = { path = "../bootslot" }
 comp-models = { path = "../apps/models" }
 fsproto = { path = "../fsproto" }
 kabi = { path = "../kabi" }

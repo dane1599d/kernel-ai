@@ -138,15 +138,11 @@ fn a_kept_slot_never_falls_back_to_an_update_on_trial() {
     assert_eq!(cut_before_up(&mut nv, MAX_FAILURES), InR::Stay);
 }
 
-/// A record rebuilt from two releases, or from one slot alone, keeps probation
-/// too: only two copies of one release leave nothing to choose between.
+/// A record rebuilt from two releases keeps probation too: the older one is
+/// there to go back to.
 #[test]
-fn a_rebuilt_record_that_is_no_first_install_still_needs_probation() {
-    for (a, b, armed) in [
-        (Some(4), Some(6), Slot::B),
-        (Some(6), Some(4), Slot::A),
-        (Some(4), None, Slot::A),
-    ] {
+fn a_rebuilt_record_of_two_releases_still_needs_probation() {
+    for (a, b, armed) in [(Some(4), Some(6), Slot::B), (Some(6), Some(4), Slot::A)] {
         let mut nv = Nv::default();
         assert_eq!(rebuild(&mut nv, a, b, 0), Some(armed));
         assert_eq!(short_sitting(&mut nv), armed);
@@ -156,6 +152,24 @@ fn a_rebuilt_record_that_is_no_first_install_still_needs_probation() {
         );
     }
     assert!(!commits_at_up(&fresh().record, Slot::R), "R never commits");
+}
+
+/// The firmware's variables were lost while kai-b held no release, after an
+/// update that was refused or cut off: short sittings keep kai-a, with the
+/// floors of any commit, and the next update beside it is on probation.
+#[test]
+fn short_sittings_never_leave_a_slot_alone_in_recovery() {
+    let mut nv = Nv::default();
+    assert_eq!(rebuild(&mut nv, Some(RELEASE), None, 0), Some(Slot::A));
+    for start in 1..=4 * TRIES {
+        assert_eq!(short_sitting(&mut nv), Slot::A, "start {start}");
+        let floors = (nv.record.min_release_seq, nv.record.min_epoch);
+        assert_eq!(floors, (RELEASE, EPOCH), "start {start}");
+    }
+    stage_begin(&mut nv, Slot::B);
+    assert!(!commits_at_up(&nv.record, Slot::B), "being written");
+    stage_end(&mut nv, Slot::B, RELEASE + 1);
+    assert!(!commits_at_up(&nv.record, Slot::B), "on trial");
 }
 
 /// Both copies of a kept release spent their starts, so R gave up. It stays

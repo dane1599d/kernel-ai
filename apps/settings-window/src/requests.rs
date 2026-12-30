@@ -13,7 +13,6 @@
 //! | Network's `Revoke` | `net-revoke <n>` |
 //! | `Restore` | `grants-restore <app> <row>` |
 //! | `KeepRunning` | `keep-running on\|off <app>` |
-//! | `RestartWindow` | `restart-window <start> <end>` or `restart-window off` |
 //! | `EditMemory` | `memory-edit <id> <words>`, which the shell asks about on its card |
 //! | `ForgetMemory` | `memory-forget <id>` |
 //! | `ForgetAllMemories` | `memory-forget-all`, which the shell asks about on its card |
@@ -58,7 +57,6 @@ impl Applied {
             | Applied::TimeZone(_) => Some(Read::FileAppearance),
             Applied::Intent(Intent::Appearance(_)) => Some(Read::FileAppearance),
             Applied::Intent(Intent::KeepRunning { .. }) => Some(Read::FileApps),
-            Applied::Intent(Intent::RestartWindow(_)) => Some(Read::FileUpdates),
             Applied::Intent(Intent::MemoryProposals(_)) => Some(Read::FileMemory),
             // What the shell keeps now: a forget is gone, and an edit or
             // Forget all waits for the card's yes.
@@ -152,8 +150,6 @@ pub fn plan(before: &Appearance, intent: &Intent) -> Vec<Planned> {
         Intent::KeepRunning { app, on: keep } if name_ok(app, MAX_APP) => {
             one(format!("keep-running {} {app}", on(*keep)))
         }
-        Intent::RestartWindow(Some((start, end))) => one(format!("restart-window {start} {end}")),
-        Intent::RestartWindow(None) => one(String::from("restart-window off")),
         Intent::RevokeNet(id) => one(format!("net-revoke {id}")),
         Intent::EditMemory { id, text } if comp_settings::memory_words_ok(text) => {
             one(format!("memory-edit {id} {text}"))
@@ -276,11 +272,6 @@ mod tests {
                 },
                 "keep-running off notes",
             ),
-            (
-                Intent::RestartWindow(Some((120, 300))),
-                "restart-window 120 300",
-            ),
-            (Intent::RestartWindow(None), "restart-window off"),
         ];
         for (intent, want) in cases {
             let planned = plan(&dark(), &intent);
@@ -397,11 +388,6 @@ mod tests {
         };
         assert_eq!(read(keep), Some(Read::FileApps));
         assert_eq!(
-            read(Intent::RestartWindow(Some((120, 300)))),
-            Some(Read::FileUpdates)
-        );
-        assert_eq!(read(Intent::RestartWindow(None)), Some(Read::FileUpdates));
-        assert_eq!(
             read(Intent::RemoveRule(RuleRef::Rule(1))),
             Some(Read::Rules)
         );
@@ -433,8 +419,6 @@ mod tests {
                 app: "notes".into(),
                 on: true,
             },
-            Intent::RestartWindow(Some((1, 2))),
-            Intent::RestartWindow(None),
             Intent::EditMemory {
                 id: 3,
                 text: "I use imperial units".into(),

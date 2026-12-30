@@ -525,13 +525,14 @@ pub fn plans(k: &Kernel, slot: Slot, record: Record) -> Vec<Vec<Write>> {
             lost: lost.get(),
         };
         let mut ups = vec![(base, up)];
-        // A copy of one release commits next, before `updated` may set anything
+        // With no other release it commits next, before `updated` may set anything
         // (`slots::lever_done`); if that is not stored, it is on probation.
         if (k.commits_at_up)(&upped.record, slot) {
             // Rule 10.
             let [a, b] = [Slot::A, Slot::B].map(|s| *record.slot(s));
+            let other = slot.other().expect("a system slot");
             assert!(
-                a.release_seq == b.release_seq,
+                a.release_seq == b.release_seq || !may_boot(&record, other),
                 "{slot:?} commits at *up*, with no probation, beside another release: {record:?}"
             );
             let (base, _) = ups.remove(0);

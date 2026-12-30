@@ -4,9 +4,10 @@
 //! bytes), and `updated` checks it exactly as it will a
 //! download from P5 on: `kaituf` refreshes from the root this slot was built
 //! with, finds `slot.img`, and the release it names must be newer than every
-//! release this machine has committed. The image then streams into the other
-//! slot, marked Updating first so a half-written slot never boots, its SHA-256
-//! computed on the way; it becomes a trial only if length and hash match.
+//! release this machine has committed. The image then goes into the other slot,
+//! marked Updating first so a half-written slot never boots. Its first piece is
+//! written last, once the slot is read back and its SHA-256 matches, and only
+//! then does the slot become a trial.
 
 use crate::folders::{self, Folders};
 use crate::window::Staged;
@@ -191,7 +192,6 @@ pub(crate) fn trusted(handle: Handle) -> Result<Trusted, String> {
     Ok(Trusted { dirs, cache, now })
 }
 
-/// `step=update`.
 /// `step=update`: stages the update disk's release into the other slot, and
 /// restarts into it at once when `restart_now`; otherwise its one-shot is set
 /// and the restart waits (`window.rs`).
