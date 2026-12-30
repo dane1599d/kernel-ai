@@ -88,7 +88,7 @@ pub(super) fn run_package(
         };
     }
     if supervise::stays_down(&service.spec, &service.record, run.version) {
-        return String::from("ok");
+        return String::from(supervise::STAYS_DOWN);
     }
     service.record.version = Some(String::from(run.version));
     service.record.agent = run.agent;
@@ -97,11 +97,15 @@ pub(super) fn run_package(
     service.record.gave_up = false;
     service.start_at_ms = Some(now_ms());
     println!("{name} starts on package version {} for pkg", run.version);
+    // Saved before the start too: a supervisor that dies between the two has a
+    // successor that finds the app by its record, counts it and can end it.
+    save(services);
+    let service = &mut services[index];
+    if service.spec.start != Start::Local {
+        return String::from("ok");
+    }
     // An app built here starts before the answer, which the person is told.
-    let started = match service.spec.start {
-        Start::Local => super::start(service, now_ms()),
-        _ => Ok(()),
-    };
+    let started = super::start(service, now_ms());
     if started.is_err() {
         // Told that it did not, so it does not open by itself a second later.
         service.start_at_ms = None;

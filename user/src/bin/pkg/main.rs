@@ -742,14 +742,15 @@ fn start_app(
         agent: None,
     };
     let reply = local::run(run, built_here)?;
-    // Another version already serves it: shown, never hidden. `may-run`
-    // answered for a plan line that takes no package version.
-    let shadowed = match reply.as_str() {
+    // Another version already serves it, or it stays closed: shown, never
+    // hidden. `may-run` answered for a plan line that takes no package version.
+    let passed_over = match reply.as_str() {
         "ok" => None,
         supervise::RUNS_ANOTHER => Some("it already runs another version"),
+        supervise::STAYS_DOWN => supervise::STAYS_DOWN.strip_prefix("err "),
         _ => return Err(format!("the supervisor refused {name}'s run: {reply}")),
     };
-    match shadowed {
+    match passed_over {
         Some(why) => {
             println!(
                 "pkg: {name} {version} ({label}) is installed but not started from generation {n}: {why}"

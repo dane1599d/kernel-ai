@@ -13,9 +13,10 @@
 //!   published into `local`, signed by the
 //!   device key, checked, installed as a new generation and started; `ok <name>
 //!   <version> generation <n> from <parent>`, which the shell's undo switches
-//!   back to, and ` started` after it only if the app runs now. One that could
-//!   not start is not installed. `pkg` reads that one file through its handle
-//!   and no other.
+//!   back to, and ` started` after it only if the app runs now. An app the
+//!   plan would not run, for its name or the limit, is not installed; one
+//!   whose start fails is, without that ` started`. `pkg` reads that one file
+//!   through its handle and no other.
 //! - `app-remove <name>`, from the shell only: an app built here, removed as a
 //!   new generation, and ended; `ok generation <n> from <parent>`.
 //! - `switch-back <to> <from>`, from the shell only: its undo of such an
