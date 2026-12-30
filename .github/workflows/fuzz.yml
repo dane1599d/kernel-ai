@@ -9,9 +9,8 @@
 # `pkg` and `updated` read from a repository and `fs`'s wire (ADR 0000 P8):
 # kaipkg's `.kpkg` reader, kaituf's TUF metadata and fsproto's requests and
 # replies, whose bodies are fuzz/pkg_harness.rs and fuzz/fsproto_harness.rs;
-# kaimedia's PNG, JPEG, GIF and WebP decoders (P6 groundwork G8); and the
-# shell's records on disk, `kai-grants 1` and `actlog`, and an agent package's
-# manifest, whose bodies are fuzz/grants_harness.rs, fuzz/actlog_harness.rs and
+# and the shell's records on disk, `kai-grants 1` and `actlog`, and an agent
+# package's manifest, whose bodies are fuzz/grants_harness.rs, fuzz/actlog_harness.rs and
 # fuzz/agent_harness.rs, seeded with their samples; and the firmware tables
 # (`acpi_tables`: the MADT, HPET, MCFG and FADT readers over a memory window;
 # `ivrs_tables`: IVRS), whose bodies are acpitables/tests/hostile/harness.rs
@@ -39,8 +38,7 @@
 # entries it prepares (`cc_entry`), in fuzz/cc_harness.rs; and two agent records, `kai-profile 1` (`kai_profile`) and
 # `kai-index 1` (`kai_index`), in fuzz/{profile,index}_harness.rs.
 # The targets are fuzz/fuzz_targets/*.rs, outside the workspace; their bodies
-# are fuzz/harness.rs, fuzz/surfabi_harness.rs, fuzz/look_harness.rs and
-# fuzz/media_harness.rs, which
+# are fuzz/harness.rs, fuzz/surfabi_harness.rs and fuzz/look_harness.rs, which
 # the crates' host tests also run, and the P3 targets' corpora are seeded with
 # their hostile tests' samples. Weekly, every target for 300 s, and on demand
 # (Actions tab, "Fuzz", Run workflow), on a GitHub runner, never on a
@@ -132,9 +130,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --version 0.13.2 --locked
-      # The P3, P8 and kaimedia targets start from their tests' samples: each
-      # job builds and runs only the test that writes its own target's corpus
-      # (#1517's review). A target that gains a `write_fuzz_seeds` joins here.
+      # The P3 and P8 targets start from their tests' samples: each job builds
+      # and runs only the test that writes its own target's corpus (#1517's
+      # review). A target that gains a `write_fuzz_seeds` joins here.
       - name: Seed the corpus
         env:
           TARGET: ${{ matrix.target }}
@@ -145,7 +143,6 @@ jobs:
             surfabi_stream | header_page | tree_records) seed="-p surfabi --test hostile" ;;
             kai_theme) seed="-p look --test hostile" ;;
             desk_server | desk_queues | desk_parsers | desk_agent) seed="-p deskcore --test hostile" ;;
-            media_decode) seed="-p kaimedia --test hostile" ;;
             kpkg | tuf_metadata) seed="-p kaipkg --test fuzz_harness" ;;
             fsproto_request | fsproto_reply) seed="-p fsproto --test fuzz_harness" ;;
             kai_grants) seed="-p kaigrants --test hostile" ;;

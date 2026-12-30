@@ -13,7 +13,6 @@
 830 kaifs/src/allocator.rs
 974 kaifs/src/fs.rs
 1006 kaifs/tests/namespace.rs
-820 kaimail/tests/imap.rs
 910 kaimem/tests/memory_bait.rs
 870 kaipkg/src/local.rs
 985 kernel/src/ipc.rs

@@ -278,9 +278,8 @@ fn a_hybrid_mbr_s_other_entries_stay_true() {
         let out = written(&disk, &ed);
         assert_eq!(out.sector_at(0), disk.sector_at(0));
         // A protective MBR covers nothing an edit could touch, and nor does
-        // an empty entry (type 0, as kaimbr counts it) whatever it names, or
-        // a typed one of no sectors, which here starts inside the partition
-        // (review rc297, LOW 3).
+        // an empty entry (type 0) whatever it names, or a typed one of no
+        // sectors, which here starts inside the partition (review rc297, LOW 3).
         let mut plain = made(sector, sectors, &[(KAI_DATA_TYPE, g(1), m, 2 * m - 1, "p")]);
         let empty = [
             (0xEE, 1, at(sectors - 1)),
