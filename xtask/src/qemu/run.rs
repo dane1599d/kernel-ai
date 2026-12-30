@@ -100,6 +100,7 @@ pub fn run_test(
         &mut |args, monitor, qmp, clash| {
             run_once(qemu, args, target_dir, run, (monitor, qmp), clash)
         },
+        &mut thread::sleep,
         &mut super::free_port,
     )
 }

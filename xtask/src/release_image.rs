@@ -30,9 +30,9 @@
 //!
 //! `--image-id SEED` gives the disk, its partitions and `kai-data`'s volume
 //! GUIDs of their own (ADR 0008 §1), so two installs in one PC do not share
-//! one. Type GUIDs and every slot's bytes stay as they are. Without it the
-//! image takes the fixed id CI and `release.yml` use
-//! (`image::slots::DISK_NAME`), and two runners still print one hash.
+//! one. Type GUIDs and every slot's bytes stay as they are. Without it the id
+//! is the release's own, from `release/seq` ([`disk_id`]): two releases' disks
+//! differ, and two runners still print one hash.
 
 use crate::{components, esp, floatguard, image, options, userbuild};
 use image::modules::{Image, TRUST_ANCHOR};
@@ -57,6 +57,12 @@ pub(crate) fn release_seq(root: &std::path::Path) -> Result<u32, String> {
         })
 }
 
+/// The image's id: `seed` if one was given, else this release's own, so the
+/// kernel can tell two releases' disks apart in one computer.
+fn disk_id(seed: Option<String>, release_seq: u32) -> String {
+    seed.unwrap_or_else(|| format!("{}-{release_seq}", image::slots::DISK_NAME))
+}
+
 pub fn main(args: &[String]) -> Result<(), String> {
     let root = crate::workspace_root();
     let Args {
@@ -69,10 +75,8 @@ pub fn main(args: &[String]) -> Result<(), String> {
         false => "kernel-ai.img",
     };
     let out = out.unwrap_or_else(|| root.join("target").join(name));
-    let image_id = match &image_id {
-        Some(seed) => image::image_id(seed)?,
-        None => image::slots::DISK_NAME,
-    };
+    let release_seq = release_seq(&root)?;
+    let image_id = disk_id(image_id, release_seq);
     let options = options::parse_args(&["build".into(), "--release".into()])?;
     let kernel = crate::build_kernel(&root, &options)?;
     floatguard::check(&kernel)?;
@@ -88,7 +92,6 @@ pub fn main(args: &[String]) -> Result<(), String> {
     modules.extend(versions);
     // Nothing the shipped plan cannot start ships.
     components::check_no_test_only(&modules)?;
-    let release_seq = release_seq(&root)?;
     let record = image::slots::slot_record(&root, release_seq)?;
     // R's install and the commit read the slot's own `kai-slot 1` (`kernel/src/slots.rs`).
     modules.push(esp::Module {
@@ -118,7 +121,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     });
     esp::make_esp(&esp_dir, &kernel, &modules, &efi, "")?;
     let data_mib = image::slots::RELEASE_DATA_MIB;
-    let bytes = image::slots::build_release(&esp_dir, &out, &record, data_mib, image_id)?;
+    let bytes = image::slots::build_release(&esp_dir, &out, &record, data_mib, &image_id)?;
     println!("xtask: release_seq {release_seq}");
     println!("xtask: image id {image_id}");
     println!("xtask: kai-data {data_mib} MiB, partition 5");
@@ -357,6 +360,10 @@ mod tests {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
         assert!(image::image_id("pc-1").is_ok());
+        // With none given, each release has its own, which is a valid seed.
+        assert_eq!(disk_id(Some("pc-1".into()), 2), "pc-1");
+        assert_ne!(disk_id(None, 1), disk_id(None, 2));
+        assert!(image::image_id(&disk_id(None, u32::MAX)).is_ok());
         for seed in ["", "a b", "é", &"x".repeat(65), "-x", "--test-root"] {
             assert!(image::image_id(seed).is_err(), "{seed:?}");
         }

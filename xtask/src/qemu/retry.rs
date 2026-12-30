@@ -10,8 +10,11 @@
 //! ```
 //!
 //! Only that line is retried, at most [`TRIES`] times in all, each time with a
-//! fresh port for the option that named the taken one. Any other early exit
-//! fails as it always did.
+//! fresh port for the option that named the taken one, after 1 s and then 2 s:
+//! on 2026-12-30 three tries with no wait were spent within 0.15 s. Any other
+//! early exit fails as it always did.
+
+use std::time::Duration;
 
 /// How many times a case is started in all.
 pub(super) const TRIES: usize = 3;
@@ -69,13 +72,14 @@ pub(super) type Start<'a> =
     dyn FnMut(&[String], u16, Option<u16>, &mut Option<Clash>) -> Result<(), String> + 'a;
 
 /// Runs `start` with `args` and, while it fails for a port QEMU could not bind,
-/// again with that port swapped for one `fresh` gives, up to [`TRIES`] starts
-/// in all. The result is the last start's.
+/// again after a `wait`, with that port swapped for one `fresh` gives, up to
+/// [`TRIES`] starts in all. The result is the last start's.
 pub(super) fn retrying(
     args: &[String],
     monitor: u16,
     qmp: Option<u16>,
     start: &mut Start<'_>,
+    wait: &mut dyn FnMut(Duration),
     fresh: &mut dyn FnMut() -> Result<u16, String>,
 ) -> Result<(), String> {
     let (mut args, mut monitor, mut qmp) = (args.to_vec(), monitor, qmp);
@@ -85,6 +89,7 @@ pub(super) fn retrying(
         let Some(taken) = taken.filter(|_| attempt < TRIES) else {
             return result;
         };
+        wait(Duration::from_secs(attempt as u64));
         let new = fresh()?;
         println!(
             "xtask: {} port {} was taken; starting again with {new} (try {} of {TRIES})",
@@ -158,13 +163,14 @@ mod tests {
     /// What each start was given: its arguments, monitor port and QMP port.
     type Starts = Vec<(Vec<String>, u16, Option<u16>)>;
 
-    /// A starter that clashes on its first `clashes` starts, on `-qmp`, then runs.
-    fn run(clashes: usize) -> (Result<(), String>, Starts) {
+    /// A starter that clashes on its first `clashes` starts, on `-qmp`, then
+    /// runs. The last list is the waits asked for, in seconds.
+    fn run(clashes: usize) -> (Result<(), String>, Starts, Vec<u64>) {
         let args = vec![
             "-qmp".to_string(),
             "tcp:127.0.0.1:2222,server=on,wait=off".to_string(),
         ];
-        let mut seen = Vec::new();
+        let (mut seen, mut waits) = (Vec::new(), Vec::new());
         let mut next = 5000;
         let result = retrying(
             &args,
@@ -181,18 +187,20 @@ mod tests {
                 }
                 Ok(())
             },
+            &mut |pause| waits.push(pause.as_secs()),
             &mut || {
                 next += 1;
                 Ok(next)
             },
         );
-        (result, seen)
+        (result, seen, waits)
     }
 
     #[test]
     fn a_clash_starts_the_case_again_on_a_fresh_port() {
-        let (result, seen) = run(1);
+        let (result, seen, waits) = run(1);
         assert_eq!(result, Ok(()));
+        assert_eq!(waits, [1]);
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].2, Some(2222));
         assert_eq!(seen[1].2, Some(5001));
@@ -202,9 +210,10 @@ mod tests {
 
     #[test]
     fn three_clashes_are_the_error_and_a_failure_that_is_not_one_is_not_retried() {
-        let (result, seen) = run(3);
+        let (result, seen, waits) = run(3);
         assert_eq!(result, Err("QEMU exited with exit status: 1".into()));
         assert_eq!(seen.len(), TRIES);
+        assert_eq!(waits, [1, 2], "no wait after the last try");
         assert_eq!(
             seen.iter().map(|s| s.2).collect::<Vec<_>>(),
             [Some(2222), Some(5001), Some(5002)]
@@ -218,6 +227,7 @@ mod tests {
                 starts += 1;
                 Err("FAIL: never saw [\"x\"] on the console".into())
             },
+            &mut |_| panic!("waited for a try that never comes"),
             &mut || Ok(9),
         );
         assert!(result.is_err());
