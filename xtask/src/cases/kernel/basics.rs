@@ -181,10 +181,14 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         ],
         ..case("handles", "test=handles")
     },
-    // Serial stamps (`stamp=ms`, as `cargo xtask vbox` boots): the reader takes
+    // Serial stamps (`stamp=ms`), as `cargo xtask vbox` boots: the reader takes
     // them off, so the kernel's and the programs' lines match as without them.
-    // The lines are exact, so one still carrying its stamp fails the case.
+    // The exact lines fail the case if one still carries its stamp. With
+    // VirtualBox's ACPI tables, the kernel's choice of clock and tick rate must
+    // name VirtualBox, on every host.
     TestCase {
+        vbox_tables: true,
+        expect: &["(VirtualBox", "ticking at 250 Hz"],
         exact: &[
             "serial: each line starts with [the kernel clock h the HPET], in seconds",
             "[handles] handles: every check passed",

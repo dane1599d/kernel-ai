@@ -13,16 +13,20 @@
 
 use crate::dev::{BlockDev, DevInfo, IoError};
 use crate::{BLOCK, Block};
-use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 /// The plan's cap: 64 MiB of 4 KiB blocks.
 pub const DEFAULT_BLOCKS: usize = (64 << 20) / BLOCK;
 
+/// Blocks in one of the cache's allocations: 4 MiB, which `fs`'s heap maps apart
+/// (`kabi::heap::BIG_BYTES`). Allocated one by one, the blocks of a full cache
+/// left the heap in pieces, so a sealed file's 2 MiB buffers grew it past the
+/// quota.
+const SLAB: usize = (4 << 20) / BLOCK;
+
 struct Slot {
     addr: u64,
-    block: Box<Block>,
     referenced: bool,
 }
 
@@ -31,6 +35,8 @@ pub struct Cached<D> {
     pub dev: D,
     capacity: usize,
     slots: Vec<Slot>,
+    /// Slot `n`'s block is block `n % SLAB` of slab `n / SLAB`.
+    slabs: Vec<Vec<Block>>,
     index: BTreeMap<u64, usize>,
     hand: usize,
     pub hits: u64,
@@ -44,6 +50,7 @@ impl<D: BlockDev> Cached<D> {
             dev,
             capacity: capacity.max(1),
             slots: Vec::new(),
+            slabs: Vec::new(),
             index: BTreeMap::new(),
             hand: 0,
             hits: 0,
@@ -62,16 +69,20 @@ impl<D: BlockDev> Cached<D> {
     /// Keeps `data` as block `addr`, evicting by CLOCK when full.
     fn keep(&mut self, addr: u64, data: &Block) {
         if let Some(&at) = self.index.get(&addr) {
-            let slot = &mut self.slots[at];
-            slot.block.copy_from_slice(data);
-            slot.referenced = true;
+            self.slabs[at / SLAB][at % SLAB] = *data;
+            self.slots[at].referenced = true;
             return;
         }
-        if self.slots.len() < self.capacity {
-            self.index.insert(addr, self.slots.len());
+        let at = self.slots.len();
+        if at < self.capacity {
+            if at.is_multiple_of(SLAB) {
+                let blocks = SLAB.min(self.capacity - at);
+                self.slabs.push(Vec::with_capacity(blocks));
+            }
+            self.slabs[at / SLAB].push(*data);
+            self.index.insert(addr, at);
             self.slots.push(Slot {
                 addr,
-                block: Box::new(*data),
                 referenced: true,
             });
             return;
@@ -86,8 +97,8 @@ impl<D: BlockDev> Cached<D> {
         self.index.remove(&slot.addr);
         self.index.insert(addr, self.hand);
         slot.addr = addr;
-        slot.block.copy_from_slice(data);
         slot.referenced = true;
+        self.slabs[self.hand / SLAB][self.hand % SLAB] = *data;
         self.hand = (self.hand + 1) % self.slots.len();
     }
 
@@ -97,6 +108,7 @@ impl<D: BlockDev> Cached<D> {
     /// what the disk holds: the next reads go to the device.
     fn clear(&mut self) {
         self.slots.clear();
+        self.slabs.clear();
         self.index.clear();
         self.hand = 0;
     }
@@ -109,9 +121,8 @@ impl<D: BlockDev> BlockDev for Cached<D> {
 
     fn read(&mut self, addr: u64, buf: &mut Block) -> Result<(), IoError> {
         if let Some(&at) = self.index.get(&addr) {
-            let slot = &mut self.slots[at];
-            buf.copy_from_slice(&slot.block[..]);
-            slot.referenced = true;
+            *buf = self.slabs[at / SLAB][at % SLAB];
+            self.slots[at].referenced = true;
             self.hits += 1;
             return Ok(());
         }

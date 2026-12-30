@@ -26,12 +26,14 @@ pub const FULL: &str = "err this system runs at most 4 apps built here: remove o
 pub const STAYS_DOWN: &str = "err it was stopped or could not run, so it stays closed";
 
 /// The system's own names a plan may not list, beside its built-in agents':
-/// its programs, the product's, each everyday name `ui_open` takes for one
-/// of its apps (`agentabi::UI_OPEN`), and what a card that asks for consent
-/// says, since `desktop` puts an app's name before its window's own title.
-const SYSTEM: [&str; 25] = [
+/// its programs, the product's, the desktop's "Ask Kai", each everyday name
+/// `ui_open` takes for one of its apps (`agentabi::UI_OPEN`), and what a card
+/// that asks for consent says, since `desktop` puts an app's name before its
+/// window's own title.
+const SYSTEM: [&str; 26] = [
     "agent",
     "allow",
+    "askai",
     "commandline",
     "comphost",
     "consent",
@@ -412,6 +414,7 @@ mod tests {
             "kaiapp",
             "ka12",
             "ask-kai",
+            "ask-ai",
             "my-kai-app",
             "k-ai",
             "k-ai-timer",

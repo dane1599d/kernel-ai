@@ -186,7 +186,7 @@ impl Shell {
                     ),
                 })
             }
-            _ if built.as_deref() == Some(name) || self.kai_built(name) => {
+            _ if built.as_deref() == Some(name) || self.kai_built(name) || self.app_runs(name) => {
                 let id = self.take_id();
                 Some(self.app_install_ask(id, input, name))
             }
@@ -233,6 +233,11 @@ impl Shell {
     fn installable(&self, name: &str) -> Result<Built, String> {
         let built = match &self.app_built {
             Some(built) if built.name == name => built.clone(),
+            _ if self.app_runs(name) => {
+                return Err(format!(
+                    "{name} is installed already: `remove {name}` takes it out"
+                ));
+            }
             _ if self.kai_built(name) => {
                 return Err(format!(
                     "Kai's build of {name} is not held any more, since Kai built another app or the system restarted: ask Kai to build it again"
@@ -554,6 +559,18 @@ impl Shell {
         done.any(|e| e.changes.iter().any(built))
     }
 
+    /// Whether an app built here has the line it runs on, open or stopped: the
+    /// supervisor lists it, by a name the plan gives to no service of its own.
+    /// Where no app has that line, a name listed may be a package's not yet
+    /// installed.
+    fn app_runs(&self, name: &str) -> bool {
+        let listed = self.host.services();
+        listed.is_ok_and(|all| all.iter().any(|service| service.name == name))
+            && ["", name]
+                .iter()
+                .all(|name| self.unplanned("app_install", name).is_none())
+    }
+
     /// `show uses`: every interface the last build of app `name` imports, as
     /// its artifact holds them; the card names them, or how many and this line.
     fn app_uses(&self, name: &str) -> Reply {
@@ -570,6 +587,9 @@ impl Shell {
                     imports.len()
                 ))
             }
+            _ if self.kai_built(name) || self.app_runs(name) => Reply::err(format!(
+                "what {name} uses is shown only until Kai builds another app or the system restarts"
+            )),
             _ => Reply::err(format!("Kai has not built an app called {name}")),
         }
     }
