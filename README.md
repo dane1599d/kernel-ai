@@ -10,7 +10,7 @@ This is `main` on 29 December 2026.
 |---|---|---|
 | **Desktop** | Boots to a desktop with windows, a Start menu, a taskbar and a side pane for Kai, the assistant. | No clipboard. US keyboard layout only. |
 | **Apps** | Terminal, Files, Notes, Settings, System Monitor, Models and an Editor. | No browser, mail, office or media apps. Files previews a text file but cannot open it in the Editor. |
-| **Kai** | Answers questions, runs OS actions, operates the apps, and remembers facts you ask it to. It got 46 of 50 requests right in our script test on 8 December 2026. | It cannot keep a goal or open an app it writes for you, and says so when you ask. It sees only the first 4 KB of a web page, as raw HTML. |
+| **Kai** | Answers questions, runs OS actions, operates the apps, and remembers facts you ask it to. It can write a small app, which opens once you allow its install, four at a time. It got 46 of 50 requests right in our script test on 8 December 2026. | It cannot keep a goal, and says so when you ask. What you type into an app it wrote is gone after a restart. It sees only the first 4 KB of a web page, as raw HTML. |
 | **Files** | Our own filesystem, with a trash, snapshots, `undo` and search by keyword. Files survive a reboot, and a power cut in tests. | No search by meaning. |
 | **Packages** | In an image you build, the built-in apps are signed packages. | `install` says it does not work yet, and `remove` takes out only an app Kai built. Nothing in the OS starts an online install. |
 | **Updates** | Two system slots, with rollback if a new one fails. Tested with a test disk and a mock server. | Nothing in the OS starts an update, and there is no public update server. |
