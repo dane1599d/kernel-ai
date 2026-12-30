@@ -375,13 +375,15 @@ fn a_build_installs_from_local_as_a_generation_and_a_rebuild_replaces_it() {
     let ours = shas(&mut vol, &key, PROVIDED).unwrap();
     let back = store::generation(&mut vol, 4).unwrap().packages;
     assert_eq!((ours.len(), ours.contains(&back[0].sha)), (2, true));
-    // With no room left, only builds not installed make some.
-    for n in 1..=2 * MAX_BUILDS {
+    // With no room left, only builds not installed make some, and of those let
+    // go the oldest is forgotten, though not hello 0.0.1, which is installed.
+    let hello = back[0].sha;
+    for n in 1..=MAX_LET_GO + 2 * MAX_BUILDS {
         let app = artifact(&format!("app{n}"), "0.0.1", "int x;\n");
         publish(&mut vol, &key, &app, &[], PROVIDED, NOW).unwrap();
     }
-    let ours = shas(&mut vol, &key, PROVIDED).unwrap();
-    assert_eq!(ours.len(), 2 + 2 * MAX_BUILDS, "none is forgotten");
+    let past = past(&mut vol).unwrap();
+    assert_eq!((past.len(), past[0]), (MAX_LET_GO, hello));
 }
 
 /// The longest `local` and `switch-back` lines fit [`MAX_REQUEST`].

@@ -30,7 +30,7 @@
 //!   publish fits `pkg`'s heap.
 
 use crate::bundle::{self, ARTIFACT, HEADER};
-use crate::generation::{Installed, Time};
+use crate::generation::{Generation, Installed, Time};
 use crate::header::{Header, valid_name};
 use crate::image::{self, Checked, Files, ROOT};
 use crate::mirror::SAVE_ACTION;
@@ -50,7 +50,7 @@ pub const DIR: &str = "pkg/local";
 pub const KEY: &str = "pkg/local/key";
 /// The SHA-256 of each build `local` let go of, one a line, oldest first.
 const LET_GO: &str = "pkg/local/let-go";
-/// Most of those it remembers.
+/// Most of those it remembers, beside any that is installed.
 const MAX_LET_GO: usize = 64;
 /// The world every app built in the OS is on (ADR 0012 D7).
 pub const WORLD: &str = "kai:app@0.1";
@@ -192,9 +192,12 @@ pub fn publish(
         let total: usize = held.iter().map(|(_, _, bytes)| bytes.len()).sum();
         held.len() >= MAX_BUILDS || total + bytes.len() > MAX_BYTES
     };
+    let current = store::current(vol)
+        .and_then(|n| store::generation(vol, n))
+        .ok();
     // Room comes first from builds no longer installed.
     if full(&held)
-        && let Ok(current) = store::current(vol).and_then(|n| store::generation(vol, n))
+        && let Some(current) = &current
     {
         held.retain(|(_, _, bytes)| {
             let sha = sha256(bytes);
@@ -212,7 +215,18 @@ pub fn publish(
         ));
     }
     held.push((header, text, bytes));
-    write(vol, key, &held, &gone, now)?;
+    let mut let_go = past(vol)?;
+    let_go.extend(gone);
+    // The oldest are forgotten first, but never one that is installed: it
+    // would no longer start, nor could it be removed.
+    let mut over = let_go.len().saturating_sub(MAX_LET_GO);
+    let_go.retain(|sha| {
+        let installed = |g: &Generation| g.packages.iter().any(|p| p.sha == *sha);
+        let forget = over > 0 && !current.as_ref().is_some_and(installed);
+        over -= usize::from(forget);
+        !forget
+    });
+    write(vol, key, &held, &let_go, now)?;
     Ok(Published { name, version })
 }
 
@@ -293,7 +307,8 @@ fn verified(
 
 /// `local` as `held` says, signed by `key`, in one action: its metadata, each
 /// build at `targets/<name>-<version>.kpkg` (the image's layout), and no other
-/// target; `let_go` is remembered in the same action.
+/// target; `let_go` is what it remembers of builds it no longer holds, kept in
+/// the same action.
 fn write(
     vol: &mut dyn Volume,
     key: &Key,
@@ -301,9 +316,7 @@ fn write(
     let_go: &[Sha],
     now: Time,
 ) -> Result<(), String> {
-    let mut past = past(vol)?;
-    past.extend(let_go);
-    let past: Vec<String> = past.iter().rev().take(MAX_LET_GO).rev().map(hex).collect();
+    let past: Vec<String> = let_go.iter().map(hex).collect();
     let targets: Vec<Target> = held
         .iter()
         .map(|(header, text, bytes)| Target {
