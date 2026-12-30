@@ -7,6 +7,7 @@
 //!
 //! - a system slot's *up*: [`bootslot::up_writes`], the fault path told the
 //!   new record, then the record, then the one-shot;
+//! - a first install's commit right after it ([`bootslot::commits_at_up`]);
 //! - a `BOOTREC_SET` (a commit, a stage, a rollback, a recovery request):
 //!   refused as [`bootslot::may_set`] says, over the record the firmware holds
 //!   then, else [`bootslot::set_writes`]; `updated` sets once more, rebased
@@ -46,6 +47,11 @@
 //! 9. the record is the commit of the record the firmware held, so a
 //!    BOOTREC_SET that landed before it is kept (probation holds SETTING
 //!    from its read to its set, and `updated`'s set racing it waits).
+//!
+//! And at each *up*:
+//!
+//! 10. a slot commits there, with no probation, only when no slot has
+//!     committed and both hold one release.
 //!
 //! The kernel's glue around these steps ([`bootslot::glue`]: what
 //! BOOTREC_SET hands `may_set`, what *up* keeps when its record is lost, and
@@ -126,8 +132,8 @@ fn r_rebuilds_from_any_disk_and_every_sequence_keeps_the_rule() {
 
 /// The walk's size, from its own run.
 const STARTS: usize = 4_883;
-const STATES: usize = 596_176;
-const TRANSITIONS: u64 = 3_863_000;
+const STATES: usize = 599_546;
+const TRANSITIONS: u64 = 3_919_468;
 
 /// [`budget`]'s bound is reached: a trial of 3 tries that comes up and is
 /// reset, then dies before *up*, three times over, boots 5 times before R

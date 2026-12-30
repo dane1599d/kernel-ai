@@ -418,8 +418,8 @@ pub fn set_writes<E>(
 
 /// Whether a boot running in `running` may stage the other slot: from a
 /// committed slot, or from a trial when the other slot is not committed
-/// either (a fresh install's first update). Never over the committed slot a
-/// trial would fall back to: that would leave none.
+/// either (a record rebuilt from two releases). Never over the committed slot
+/// a trial would fall back to: that would leave none.
 pub fn may_stage(record: &Record, running: Slot) -> bool {
     running
         .other()
@@ -572,7 +572,20 @@ pub fn up(nv: &mut Nv, slot: Slot) {
     }
 }
 
-/// *commit*: `slot` passed probation; the floors rise from it, a good slot.
+/// Whether `slot`, now that it is *up*, commits with no probation: nothing has
+/// committed yet and the other system slot holds the same release, as on a
+/// first install. Probation chooses between a new release and the older one
+/// that worked; here there is no older one, and sittings shorter than
+/// probation would only spend both slots' tries and leave the machine in R.
+pub fn commits_at_up(record: &Record, slot: Slot) -> bool {
+    slot.other().is_some_and(|other| {
+        let (this, other) = (record.slot(slot), record.slot(other));
+        !this.successful && !other.successful && this.release_seq == other.release_seq
+    })
+}
+
+/// *commit*: `slot` passed probation, or needed none ([`commits_at_up`]); the
+/// floors rise from it, a good slot.
 pub fn commit(nv: &mut Nv, slot: Slot, epoch: u32) {
     if slot == Slot::R {
         return;

@@ -142,15 +142,15 @@ impl Up {
     /// Probation's commit, from the record the firmware holds now, read and
     /// set under SETTING (`slots::commit`).
     fn commit(&mut self, tape: &Tape) {
-        self.commit_racing(tape, None);
+        self.commit_racing(tape, None, false);
     }
 
     /// [`Up::commit`], with `updated`'s BOOTREC_SET of `racing` (from the
     /// record the firmware holds when it runs) trying to land just after the
     /// commit reads the record: while SETTING is held it waits until the
     /// commit's set is done. `racing` gives the set's tag, or `None` when
-    /// `updated` would not set at all.
-    fn commit_racing(&mut self, tape: &Tape, racing: Option<Racer>) {
+    /// `updated` would not set at all. The record's write fails when `fails`.
+    fn commit_racing(&mut self, tape: &Tape, racing: Option<Racer>, fails: bool) {
         if committed(&self.fw, self.slot) {
             return;
         }
@@ -183,7 +183,7 @@ impl Up {
             &mut |nv| {
                 let mut up = me.borrow_mut();
                 let tag = Tag::Commit(up.slot);
-                up.bootrec_set(tape, nv, tag, false).map(drop).map_err(drop)
+                up.bootrec_set(tape, nv, tag, fails).map(drop).map_err(drop)
             },
         );
         *self = me.into_inner();
@@ -310,7 +310,7 @@ fn tails(up: Up) -> Vec<Vec<Write>> {
             },
         ];
         for racer in racers {
-            run(&|up, tape| up.commit_racing(tape, Some(racer)));
+            run(&|up, tape| up.commit_racing(tape, Some(racer), false));
         }
     }
     let commits: &[bool] = if trial { &[false, true] } else { &[false] };
@@ -440,11 +440,30 @@ pub fn plans(k: &Kernel, slot: Slot, record: Record) -> Vec<Vec<Write>> {
             told: told.get(),
             lost: lost.get(),
         };
-        for tail in tails(up) {
-            let mut plan = base.clone();
-            plan.extend(tail);
-            if !out.contains(&plan) {
-                out.push(plan);
+        let mut ups = vec![(base, up)];
+        // A first install commits next, before `updated` may set anything
+        // (`slots::lever_done`); if that is not stored, it is on probation.
+        if (k.commits_at_up)(&upped.record, slot) {
+            // Rule 10.
+            let [a, b] = [Slot::A, Slot::B].map(|s| *record.slot(s));
+            assert!(
+                !a.successful && !b.successful && a.release_seq == b.release_seq,
+                "{slot:?} commits at *up*, with no probation, beside another release: {record:?}"
+            );
+            let (base, _) = ups.remove(0);
+            for fails in [false, true] {
+                let (mut up, tape) = (up, Tape::default());
+                up.commit_racing(&tape, None, fails);
+                ups.push(([base.clone(), tape.take()].concat(), up));
+            }
+        }
+        for (base, up) in ups {
+            for tail in tails(up) {
+                let mut plan = base.clone();
+                plan.extend(tail);
+                if !out.contains(&plan) {
+                    out.push(plan);
+                }
             }
         }
     }

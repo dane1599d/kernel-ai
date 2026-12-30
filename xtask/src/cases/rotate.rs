@@ -30,8 +30,8 @@ const fn rotates(name: &'static str, then: &'static TestCase) -> TestCase {
 }
 
 /// `update-root-rotate` boot 3: B boots release 2 and starts from root
-/// version 2, kept in `/system/trust`, not its own v1. The same disk again is
-/// refused only as no newer release.
+/// version 2, kept in `/system/trust`, not its own v1. The same disk again
+/// checks out, and is refused only because B is still a trial.
 const ROTATED_B: TestCase = TestCase {
     data: Some(DATA),
     update: Some(UpdateDisk::ROOT2),
@@ -41,7 +41,8 @@ const ROTATED_B: TestCase = TestCase {
         &[
             "slots: booted kai-b (record read)",
             "updated: the trusted root is /system/trust's, version 2",
-            "updated: FAIL refused: release 2 is not newer than 2 (anti-rollback)",
+            "updated: the update disk's repository verifies: slot.img is release 2, ",
+            "updated: FAIL refused: B is a trial and A is committed; ",
             "updated: restarting into the running slot",
         ],
     )

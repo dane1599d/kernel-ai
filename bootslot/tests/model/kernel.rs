@@ -26,6 +26,8 @@ pub struct Kernel {
     pub fault_writes: fn(Step, Step) -> Done,
     /// [`bootslot::arm_writes`]: armed, next, the one-shot, the record.
     pub arm_writes: fn(Option<Slot>, Slot, OneShot, Step) -> ArmDone,
+    /// [`bootslot::commits_at_up`]: whether *up* commits with no probation.
+    pub commits_at_up: fn(&Record, Slot) -> bool,
     /// [`bootslot::may_set`]: BOOTREC_SET's refusals.
     pub may_set: MaySet,
     /// [`bootslot::rebase`]: `updated`'s second try after a Busy.
@@ -51,6 +53,7 @@ pub const REAL: Kernel = Kernel {
     set_writes: |tell, record, one_shot| bootslot::set_writes(tell, record, one_shot),
     fault_writes: |record, one_shot| bootslot::fault_writes(record, one_shot),
     arm_writes: |armed, next, one_shot, record| bootslot::arm_writes(armed, next, one_shot, record),
+    commits_at_up: bootslot::commits_at_up,
     may_set: bootslot::may_set,
     rebase: bootslot::rebase,
     bootrec_set: |may, read, lost, running, next, one_shot, writes| {
