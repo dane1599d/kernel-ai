@@ -721,21 +721,7 @@ fn start_app(
         return Ok(None);
     };
     let version = &package.version;
-    let ask = supervise::encode_may_run(&service);
-    let mut reply = [0u8; 256];
-    let len = sys::call_route(supervisor(), ask.as_bytes(), &mut reply, CALL_MS)
-        .map_err(|e| format!("the supervisor did not answer {service}'s may-run: {e:?}"))?;
-    let not_here = match core::str::from_utf8(&reply[..len.min(reply.len())]).unwrap_or("") {
-        "ok" => None,
-        supervise::NOT_FROM_PKG => Some("its plan line runs the image's version"),
-        supervise::NOT_PLANNED => Some("this system plans no service for it"),
-        other => {
-            return Err(format!(
-                "the supervisor refused {service}'s may-run: {other}"
-            ));
-        }
-    };
-    if let Some(why) = not_here {
+    if let Some(why) = local::not_started_here(&service)? {
         println!("pkg: {name} {version} is installed and not started from generation {n}: {why}");
         return Ok(None);
     }
