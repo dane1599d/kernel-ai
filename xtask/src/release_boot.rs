@@ -2,10 +2,11 @@
 //! [--timeout SECS]`: boots a release image as it is (the release itself
 //! once `release/pkgrepo` is committed, else a `release-image --test-root`
 //! one), its one disk on virtio-blk, with the model file attached read-only as the
-//! import disk (`kai-import`), and passes once the console shows the desk, the
-//! shell's answer to `models import` and `updated`'s import line
-//! ([`crate::cases::release::RELEASE_BOOT`]). With no `test=` mode the kernel
-//! never exits by itself, so QEMU is stopped then. `release.yml` runs it.
+//! import disk (`kai-import`), and passes once a person's first steps are done,
+//! none slower than its limit ([`crate::cases::release::RELEASE_BOOT`]): the
+//! model imported, chosen and asked, and a file saved and found after a restart.
+//! With no `test=` mode the kernel never exits by itself, so QEMU is stopped
+//! then. `release.yml` runs it.
 //!
 //! A fresh image's first boot is the recovery install: R finds no boot record,
 //! installs the release in `kai-a` and `kai-b` as trials, arms `kai-a` and
@@ -25,8 +26,8 @@ use std::time::Duration;
 
 const USAGE: &str =
     "usage: cargo xtask release-boot --image PATH --model PATH [--accel kvm|tcg] [--timeout SECS]";
-/// The import alone moves 639 MB in 7 KiB pushes.
-const DEFAULT_TIMEOUT_S: u64 = 900;
+/// Three starts, an import, an answer and the typing: about a minute under KVM.
+const DEFAULT_TIMEOUT_S: u64 = 300;
 
 struct Args {
     image: PathBuf,
@@ -200,6 +201,16 @@ mod tests {
                 .contains(&crate::cases::release::KAI_A_UP)
         );
         assert!(RELEASE_BOOT.data.is_none() && RELEASE_BOOT.import.is_none());
+    }
+
+    /// The model the case waits for and times is the one it imports.
+    #[test]
+    fn the_case_names_the_model_the_catalog_pins() {
+        use crate::cases::release::{MODEL_BYTES, MODEL_KEPT};
+        let signed = models::release_test().unwrap().remove(0);
+        assert_eq!(MODEL_BYTES, signed.length);
+        let kept = format!("updated: model {} kept", &signed.sha256[..12]);
+        assert_eq!(MODEL_KEPT, kept);
     }
 
     /// The release boot's VM has the memory a person importing qwen3-0.6b

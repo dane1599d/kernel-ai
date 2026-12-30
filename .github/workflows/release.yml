@@ -32,8 +32,11 @@
 # with test keys.
 #
 # The `release-boot` job boots build-a's image itself, with qwen3-0.6b attached
-# as the import disk, types `models import` and passes on the import line
-# (`cargo xtask release-boot`): the role that ships is the one that imports.
+# as the import disk (`cargo xtask release-boot`), and takes a person's first
+# steps: `models import`, `models use` and a restart, a question the model
+# answers, a file saved, and the file found after one more restart. The role
+# that ships is the one that imports. First start, import and answer each have a
+# limit, and their times go to the job's summary.
 # With no repository committed, it builds the same image with `--test-root`
 # instead, whose `pkgrepo/` a throwaway root signs, checks that every other boot
 # module and part hashes as build-a's did, and boots that.
@@ -51,7 +54,7 @@
 # The models are only hashed, never run.
 #
 # Stubbed until the YubiKey root (root-ceremony.md): the publish to
-# `dane1599d/kernel-ai-updates`. No LLM runs.
+# `dane1599d/kernel-ai-updates`. No LLM runs but `release-boot`'s one answer.
 # Every action is pinned by commit SHA. On a tag nothing comes from the Actions
 # cache: `vm` and `release-boot` build QEMU from its checked tarball, and every
 # model is downloaded and checked. Caches are saved from main only.
@@ -246,7 +249,7 @@ jobs:
           done
 
   release-boot:
-    name: The release boots and imports qwen3-0.6b under its models role
+    name: The release boots, imports qwen3-0.6b, answers with it and keeps a file
     needs: images
     runs-on: ubuntu-24.04
     # 90, and up to 20 more for a QEMU build (a tag, or a cache miss).
@@ -348,12 +351,12 @@ jobs:
           test -s "$RUNNER_TEMP/release.parts"
           diff "$RUNNER_TEMP/release.parts" "$RUNNER_TEMP/test-root.parts"
           grep -E '^xtask: module pkgrepo/' "$RUNNER_TEMP/test-root.log"
-      - name: Boot it with qwen3-0.6b as the import disk; models import, allowed
+      - name: Boot it with qwen3-0.6b as the import disk; import, use, restart, ask, save, restart
         env:
           FILE: ${{ steps.pin.outputs.file }}
         run: |
           cargo xtask release-boot --image "$RUNNER_TEMP/boot.img" \
-            --model "$RUNNER_TEMP/kai-models/$FILE" --accel kvm --timeout 1200
+            --model "$RUNNER_TEMP/kai-models/$FILE" --accel kvm
 
   # Round 1's folder as `release-repo prepare` leaves it, for the test keys
   # (RFC 8032's test 1 and test 2 seeds) at this runner's clock, for the macOS
