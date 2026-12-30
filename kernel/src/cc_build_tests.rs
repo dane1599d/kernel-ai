@@ -106,7 +106,7 @@ pub fn check() -> Result<(), &'static str> {
         return Err("c-build: the first build was not installed as generation 2");
     }
     log!("c-build: cc build hello built 0.0.1, and pkg installed it from local as generation 2");
-    let label = wait_up("0.0.1")?;
+    let label = wait_up(NAME, "0.0.1")?;
     log!("c-build: hello 0.0.1 runs as {label}");
     // The shell's own trial of that build, through the rights it really moves.
     let tried = line("cc trial hello")?;
@@ -127,31 +127,31 @@ pub fn check() -> Result<(), &'static str> {
         return Err("c-build: the second build was not 0.0.2");
     }
     log!("c-build: undo switched back to generation 1, and the next build is 0.0.2");
-    let label = wait_up("0.0.2")?;
+    let label = wait_up(NAME, "0.0.2")?;
     log!("c-build: hello 0.0.2 runs as {label}");
     Ok(())
 }
 
-/// Waits until `hello` serves on the package version of `version`, which the
-/// ledger names active only after its `init` and a state it saved, so its line
-/// is out; that version's label.
-pub(crate) fn wait_up(version: &str) -> Result<String, &'static str> {
-    let world = format!("app:{NAME}/{NAME}@{version}");
+/// Waits until built app `name` serves on the package version of `version`,
+/// which the ledger names active only after its `init` and a state it saved, so
+/// its line is out; that version's label.
+pub(crate) fn wait_up(name: &str, version: &str) -> Result<String, &'static str> {
+    let world = format!("app:{name}/{name}@{version}");
     for _ in 0..UP_MS / POLL_MS {
-        let label = components::component(NAME).and_then(|component| {
+        let label = components::component(name).and_then(|component| {
             let found = component.versions().iter().find(|v| v.world == world);
             found.map(|v| v.label.clone())
         });
-        let active = components::ledger(NAME).and_then(|l| l.active().map(String::from));
+        let active = components::ledger(name).and_then(|l| l.active().map(String::from));
         if let Some(label) = label
             && active.as_deref() == Some(label.as_str())
-            && ipc::server_of(NAME).is_some()
+            && ipc::server_of(name).is_some()
         {
             return Ok(label);
         }
         threads::sleep_ms(POLL_MS);
     }
-    log!("c-build: hello {version} did not run within {UP_MS} ms");
+    log!("c-build: {name} {version} did not run within {UP_MS} ms");
     Err("c-build: the built app did not start")
 }
 

@@ -88,7 +88,7 @@ pub fn check() -> Result<(), &'static str> {
     );
     open_the_source()?;
     build_from_the_editor()?;
-    let label = wait_up("0.0.1")?;
+    let label = wait_up("hello", "0.0.1")?;
     log!("app-editor-build: hello 0.0.1 runs as {label}");
     let undone = shell("undo")?;
     if !undone.contains("packages back to generation 1") {

@@ -22,6 +22,8 @@
 //!    generation 1, which ends the app; the source stays. Then `cc build`
 //!    fills the line with [`APPS`]: one named like a service of the system's
 //!    and a fifth are each refused with what to do, and nothing of them runs.
+//!    A new version of chess still fits: it runs in the old one's place, and
+//!    `undo` runs the old one again, while snake, which was stopped, stays so.
 //! 4. `app-build-again`, the next boot on that disk: the four start by
 //!    themselves. `remove chess` ends chess, and `undo` starts it again.
 //! 5. `app-build-deny`: the host's `n` is the person's Deny. Nothing starts,
@@ -111,7 +113,8 @@ pub fn check(boot: Boot) -> Result<(), &'static str> {
         return denied(case);
     }
     allowed(case)?;
-    full(case)
+    full(case)?;
+    replaced(case)
 }
 
 /// The line, the build in the background, and its install card on
@@ -209,7 +212,38 @@ fn full(case: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The boot after [`full`]'s.
+/// A new version of an app takes the running one's place on the full line, and
+/// `undo` gives it back, without opening an app the person stopped.
+fn replaced(case: &str) -> Result<(), &'static str> {
+    let up = crate::cc_build_tests::wait_up;
+    let [name, stopped, ..] = APPS;
+    crate::stop_tests::stop(stopped)?;
+    until(case, "the stopped app to end", STEP_MS, || {
+        process::named(stopped).is_empty()
+    })?;
+    up(name, "0.0.1")?;
+    let built = line(case, &format!("cc build {name}"))?;
+    if !built.starts_with(&format!("ok built {name} 0.0.2 (")) || built.contains("did not start") {
+        log!("{case}: cc build {name} again: {built:?}");
+        return Err("app-build: a new version of an app did not take its place");
+    }
+    up(name, "0.0.2")?;
+    let undone = line(case, "undo")?;
+    if !undone.contains("packages back to generation ") {
+        log!("{case}: undo: {undone:?}");
+        return Err("app-build: undo did not switch back to the version before");
+    }
+    up(name, "0.0.1")?;
+    if !process::named(stopped).is_empty() {
+        return Err("app-build: a build or its undo opened an app the person stopped");
+    }
+    log!(
+        "{case}: {name} 0.0.2 ran in 0.0.1's place, undo ran 0.0.1 again, and {stopped}, stopped, stayed closed"
+    );
+    Ok(())
+}
+
+/// The next boot, on [`replaced`]'s disk.
 fn again(case: &str) -> Result<(), &'static str> {
     until(case, "the shell", STEP_MS, || {
         ipc::server_of("shell").is_some()
