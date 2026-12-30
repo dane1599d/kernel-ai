@@ -28,7 +28,8 @@ use std::time::Duration;
 pub const NO_PACKAGES: &str = "generation 1 is its packages: no packages";
 
 /// The lines no release boot may print: every case's ([`super::FORBID`]),
-/// [`NO_PACKAGES`], and the ends of a download and of a model that did not load.
+/// [`NO_PACKAGES`], a program the kernel killed, and the ends of a download and
+/// of a model that did not load.
 const FORBID: &[&str] = &[
     "pkg: FAIL",
     "cannot ask yet",
@@ -37,6 +38,7 @@ const FORBID: &[&str] = &[
     "supervision: supervisor died",
     super::ROOM_WARNING,
     NO_PACKAGES,
+    ") killed: ",
     "updated: model download stopped: ",
     " rolled back: ",
 ];

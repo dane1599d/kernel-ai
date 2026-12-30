@@ -216,8 +216,8 @@ fn main() -> i32 {
 }
 
 /// Hands the kernel the model `kai-modelhint 1` names, if it reserved room for
-/// one at boot (P2 task 10): its block runs in `kai-data`, 64 at a time. The
-/// kernel reads, checks and publishes it; NotFound means it waits for none.
+/// one at boot (P2 task 10): its block runs in `kai-data`, 64 MiB at a time.
+/// The kernel reads, checks and publishes it; NotFound means it waits for none.
 fn fill_model<D: kaifs::BlockDev>(server: &mut Server<D>, part: Handle) {
     let mut sector = [0u8; kabi::modelhint::SIZE];
     let hint = sys::part_read(part, 0, &mut sector)
@@ -241,8 +241,16 @@ fn fill_model<D: kaifs::BlockDev>(server: &mut Server<D>, part: Handle) {
         let _ = sys::model_fill(part, &[], 0);
         return;
     }
+    // The kernel reads each call's runs on `fs`'s time, and a sleep ends its
+    // burst: in one call, the default model on a slow disk took longer than
+    // the burst limit, and `fs` was killed at the start.
+    const PIECE: u64 = (2 << 20) / kaifs::BLOCK as u64;
+    let pieces = extents.iter().flat_map(|&(first, blocks)| {
+        let piece = move |at| (first + at, PIECE.min(blocks - at));
+        (0..blocks).step_by(PIECE as usize).map(piece)
+    });
     let mut offset = 0;
-    for chunk in extents.chunks(64) {
+    for chunk in pieces.collect::<Vec<_>>().chunks(32) {
         match sys::model_fill(part, chunk, offset) {
             Ok(filled) => offset = filled,
             // The boot used a kai-model disk or a boot module instead.
@@ -252,6 +260,7 @@ fn fill_model<D: kaifs::BlockDev>(server: &mut Server<D>, part: Handle) {
                 return;
             }
         }
+        sys::sleep_ms(1);
     }
     println!(
         "fs: the model store's model is filled, {offset} of {} bytes",
