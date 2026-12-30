@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Checks scripts/fuzz/bins.awk on hand-written tables and on fuzz/Cargo.toml:
-# every file in fuzz/fuzz_targets has a [[bin]] with that file as its path.
-# Usage: bash scripts/fuzz/test.sh   (needs awk and bash only)
+# every file in fuzz/fuzz_targets has a [[bin]] with that file as its path. Then
+# scripts/fuzz/issue.sh against a stand-in for gh.
+# Usage: bash scripts/fuzz/test.sh   (needs awk, bash and jq)
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
@@ -66,5 +67,43 @@ for f in "$ROOT"/fuzz/fuzz_targets/*.rs; do
     echo "FAIL fuzz/Cargo.toml has no [[bin]] for $t"; fails=$((fails+1)); fi
 done
 echo "ok   fuzz/Cargo.toml: $(echo "$bins" | wc -l | tr -d ' ') bins read"
+
+# A stand-in for gh: `api` answers from $T/jobs.json or $T/issues.json through
+# the --jq filter given, and `issue` writes its words and its body to $T/said.
+mkdir "$T/bin"
+cat > "$T/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = issue ]; then { echo "$*"; cat; } > "$T/said"; exit; fi
+case "$*" in */jobs*) from=jobs ;; *) from=issues ;; esac
+while [ "$1" != --jq ]; do shift; done
+jq -r "$2" "$T/$from.json"
+EOF
+chmod +x "$T/bin/gh"
+echo '{"jobs": [{"name": "Targets", "conclusion": "success"},
+  {"name": "libFuzzer url (300 s)", "conclusion": "success"},
+  {"name": "libFuzzer cc_entry (300 s)", "conclusion": "failure"},
+  {"name": "libFuzzer $(id)`id` (300 s)", "conclusion": "failure"},
+  {"name": "libFuzzer gpt_read (300 s)", "conclusion": "failure"}]}' > "$T/jobs.json"
+
+says() {  # $1 description, $2 the open issues, $3 gh's words, $4 the targets listed
+  echo "$2" > "$T/issues.json"; rm -f "$T/said"
+  T="$T" PATH="$T/bin:$PATH" GH_REPO=o/r GITHUB_RUN_ID=7 GITHUB_RUN_ATTEMPT=1 \
+    GITHUB_SERVER_URL=https://github.com bash "$HERE/issue.sh"
+  local status=$? first listed
+  first=$(head -n 1 "$T/said"); listed=$(grep '^- ' "$T/said" | tr '\n' ' ')
+  if [ "$status" = 0 ] && [ "$first" = "$3" ] && [ "$listed" = "$4" ] \
+    && grep -qF https://github.com/o/r/actions/runs/7 "$T/said"; then echo "ok   $1"; else
+    echo "FAIL $1: exit $status, said: $(cat "$T/said")"; fails=$((fails+1)); fi
+}
+# shellcheck disable=SC2016 # the backquotes are Markdown's
+both='- `cc_entry` - `gpt_read` '
+says "a failed run opens an issue naming its targets" '[{"number": 3, "title": "Another"}]' \
+  "issue create --title Fuzz: a target failed --body-file -" "$both"
+says "the next failed run adds to the open issue" \
+  '[{"number": 3, "title": "Another"}, {"number": 5, "title": "Fuzz: a target failed"}]' \
+  "issue comment 5 --body-file -" "$both"
+echo '{"jobs": [{"name": "Targets", "conclusion": "failure"}]}' > "$T/jobs.json"
+says "a run that failed before its targets says so" '[]' \
+  "issue create --title Fuzz: a target failed --body-file -" "- no target: the run failed before they started "
 
 [ "$fails" = 0 ] || { echo "$fails failed"; exit 1; }
