@@ -1,4 +1,4 @@
-//! `cargo xtask release-boot --image PATH --model PATH [--accel kvm]
+//! `cargo xtask release-boot --image PATH --model PATH|download [--accel kvm]
 //! [--timeout SECS]`: boots a release image as it is (the release itself
 //! once `release/pkgrepo` is committed, else a `release-image --test-root`
 //! one), its one disk on virtio-blk, with the model file attached read-only as the
@@ -15,18 +15,21 @@
 //! VM does, and the desk and the keys come on that boot. The keys wait for
 //! `slots: up in kai-a`, which R's boot never prints.
 
-use crate::cases::release::RELEASE_BOOT;
+use crate::cases::release::{RELEASE_BOOT, RELEASE_DOWNLOAD};
 use crate::options::{Accel, Sizing};
 use crate::pkgrepo::models;
 use crate::qemu::{self, TestRun};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const USAGE: &str =
-    "usage: cargo xtask release-boot --image PATH --model PATH [--accel kvm] [--timeout SECS]";
+const USAGE: &str = "usage: cargo xtask release-boot --image PATH --model PATH|download [--accel kvm] [--timeout SECS]";
 /// Three starts, an import, an answer and the typing: about a minute under KVM.
 const DEFAULT_TIMEOUT_S: u64 = 300;
+/// `--model download`: no import disk, and the same steps with the model
+/// downloaded from Hugging Face inside the system ([`RELEASE_DOWNLOAD`]). It
+/// needs the internet, so only `release-boot-weekly.yml` runs it.
+const DOWNLOAD: &str = "download";
 
 struct Args {
     image: PathBuf,
@@ -63,9 +66,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
 pub fn main(args: &[String]) -> Result<(), String> {
     let args = parse(args)?;
     let signed = models::release_test()?.remove(0);
-    let length = fs::metadata(&args.model)
-        .map_err(|e| format!("cannot read {}: {e}", args.model.display()))?
-        .len();
+    let download = args.model == Path::new(DOWNLOAD);
+    let length = match download {
+        true => signed.length,
+        false => fs::metadata(&args.model)
+            .map_err(|e| format!("cannot read {}: {e}", args.model.display()))?
+            .len(),
+    };
     if length != signed.length {
         return Err(format!(
             "{} is {length} bytes; {} is {}",
@@ -77,7 +84,14 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let absolute = |path: &PathBuf| {
         fs::canonicalize(path).map_err(|e| format!("cannot find {}: {e}", path.display()))
     };
-    let (image, model) = (absolute(&args.image)?, absolute(&args.model)?);
+    let image = absolute(&args.image)?;
+    let (case, model, got, from) = match download {
+        true => (&RELEASE_DOWNLOAD, None, "downloaded", "from Hugging Face"),
+        false => {
+            let model = Some(absolute(&args.model)?);
+            (&RELEASE_BOOT, model, "imported", "as the import disk")
+        }
+    };
     let target_dir = crate::workspace_root().join("target");
     fs::create_dir_all(&target_dir).map_err(|e| format!("cannot make target/: {e}"))?;
     let qemu = crate::find_qemu()?;
@@ -87,19 +101,19 @@ pub fn main(args: &[String]) -> Result<(), String> {
         &firmware,
         accel,
         &image.to_string_lossy(),
-        &model.to_string_lossy(),
+        model.as_ref().map(|path| path.to_string_lossy()).as_deref(),
         signed.length,
     )?;
     let monitor = qemu::free_port()?;
     qemu_args.push("-monitor".into());
     qemu_args.push(format!("tcp:127.0.0.1:{monitor},server=on,wait=off"));
     println!(
-        "xtask: release boot of {} with {} as the import disk",
+        "xtask: release boot of {} with {} {from}",
         image.display(),
         signed.id
     );
     let run = TestRun {
-        case: &RELEASE_BOOT,
+        case,
         accel,
         timeout: args.timeout,
         monitor,
@@ -107,7 +121,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         exact: Vec::new(),
         contains: vec![
             format!(
-                "updated: imported {} ({}), {} bytes",
+                "updated: {got} {} ({}), {} bytes",
                 signed.id,
                 &signed.sha256[..12],
                 signed.length
@@ -121,13 +135,13 @@ pub fn main(args: &[String]) -> Result<(), String> {
 }
 
 /// The release boot's QEMU arguments, short of the monitor: `image` as the
-/// boot disk, `model` (`model_len` bytes) as the import disk, no `-no-reboot`,
+/// boot disk, `model` (`model_len` bytes) as the import disk, if any, no `-no-reboot`,
 /// and the guest memory a person importing that model would get.
 fn qemu_args(
     firmware: &crate::Firmware,
     accel: Accel,
     image: &str,
-    model: &str,
+    model: Option<&str>,
     model_len: u64,
 ) -> Result<Vec<String>, String> {
     // Not the 512 MiB default: the full system plan, with the index service
@@ -141,7 +155,9 @@ fn qemu_args(
     // The first boot's reset, after the recovery install, restarts the VM.
     args.retain(|arg| arg != "-no-reboot");
     qemu::boot_from_disk(&mut args, image)?;
-    args.extend(qemu::import_disk_args(model));
+    if let Some(model) = model {
+        args.extend(qemu::import_disk_args(model));
+    }
     Ok(args)
 }
 
@@ -180,17 +196,31 @@ mod tests {
 
     #[test]
     fn the_case_waits_on_named_lines_and_stops_on_its_lines() {
-        const { assert!(RELEASE_BOOT.stops) };
-        assert_eq!(RELEASE_BOOT.keys.len(), RELEASE_BOOT.keys_on.len());
-        assert!(RELEASE_BOOT.expect.iter().all(|text| !text.is_empty()));
-        assert_eq!(RELEASE_BOOT.keys_on[0], crate::cases::release::KAI_A_UP);
-        assert!(RELEASE_BOOT.keys_on[0].contains("kai-a"));
-        assert!(
-            RELEASE_BOOT
-                .expect
-                .contains(&crate::cases::release::KAI_A_UP)
-        );
-        assert!(RELEASE_BOOT.data.is_none() && RELEASE_BOOT.import.is_none());
+        for case in [&RELEASE_BOOT, &RELEASE_DOWNLOAD] {
+            assert!(case.stops);
+            assert_eq!(case.keys.len(), case.keys_on.len());
+            assert!(case.expect.iter().all(|text| !text.is_empty()));
+            assert_eq!(case.keys_on[0], crate::cases::release::KAI_A_UP);
+            assert!(case.keys_on[0].contains("kai-a"));
+            assert!(case.expect.contains(&crate::cases::release::KAI_A_UP));
+            assert!(case.data.is_none() && case.import.is_none());
+        }
+    }
+
+    /// The two stages the download boot changes, by number, are the import's.
+    #[test]
+    fn the_download_boot_changes_only_how_the_model_comes() {
+        let (import, download) = (&RELEASE_BOOT, &RELEASE_DOWNLOAD);
+        assert!(import.keys[1].ends_with(&["i", "m", "p", "o", "r", "t", "ret"]));
+        assert_eq!(import.keys_on[3], "updated: imported ");
+        for n in 0..import.keys.len() {
+            assert_eq!(import.keys[n] == download.keys[n], n != 1, "stage {n}");
+            assert_eq!(
+                import.keys_on[n] == download.keys_on[n],
+                n != 3,
+                "stage {n}"
+            );
+        }
     }
 
     /// The model the case waits for and times is the one it imports.
@@ -213,13 +243,18 @@ mod tests {
             vars: PathBuf::from("target/ovmf-vars.fd"),
         };
         let signed = models::release_test().unwrap().remove(0);
-        let list = qemu_args(&firmware, Accel::Kvm, "r.img", "m.gguf", signed.length).unwrap();
+        let args = |model| qemu_args(&firmware, Accel::Kvm, "r.img", model, signed.length).unwrap();
+        let list = args(Some("m.gguf"));
         let mib = crate::disk::memory_mib_for(signed.length);
         assert!(mib > crate::disk::BASE_MEMORY_MIB);
         let memory: Vec<_> = list.windows(2).filter(|w| w[0] == "-m").collect();
         assert_eq!(memory.len(), 1);
         assert_eq!(memory[0][1], format!("{mib}M"));
         assert!(!list.iter().any(|arg| arg == "-no-reboot"));
+        // The download boot is the same VM with no import disk.
+        let bare = args(None);
+        assert!(!bare.iter().any(|arg| arg.contains("import")));
+        assert_eq!(bare, list[..bare.len()]);
     }
 
     /// `pkg: FAIL`, every case's other forbidden lines and an image with no

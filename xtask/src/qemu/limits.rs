@@ -6,6 +6,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 /// A wait a person sits through, and the longest it may take.
+#[derive(Clone, Copy)]
 pub struct Limit {
     pub what: &'static str,
     /// The line it starts on; `None` for QEMU's own start.

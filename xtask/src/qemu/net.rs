@@ -99,6 +99,10 @@ pub fn net_behind_bridge(args: &mut Vec<String>) {
 /// failing with nowhere for its keys to go.
 pub fn input_args(case: &TestCase, no_8042: bool) -> Result<(Vec<String>, Option<u16>), String> {
     let mut args = Vec::new();
+    if case.vbox_tables {
+        // Merged with the first `-machine`. The ID is six bytes, so two spaces.
+        args.extend(["-machine".into(), "x-oem-id=VBOX  ".into()]);
+    }
     if case.hda {
         // The WAV backend takes the samples at the sample rate, so the
         // stream's position moves as on hardware, and keeps them to listen to.
