@@ -1,6 +1,6 @@
 //! When an update may restart the machine by itself (ADR 0008 question 3, P4
-//! plan question 10): the window the shell saves from a Settings click, in
-//! `/system/state/restart/window`, as `kai-updates 1` text:
+//! plan question 10): the window in `/system/state/restart/window`, which no
+//! setting writes today, as `kai-updates 1` text:
 //!
 //! ```text
 //! kai-updates 1
@@ -17,9 +17,7 @@ pub const DAY_MINUTES: u16 = 24 * 60;
 pub const HEADER: &str = "kai-updates 1";
 /// The window's line, before its two minutes.
 pub const LINE: &str = "restart-window";
-/// The file's path beneath `/system/state`; `updated`'s `dir=restart` gives it
-/// the folder alone.
-pub const FOLDER: &str = "restart";
+/// The file's name in the folder `updated`'s `dir=restart` gives it.
 pub const FILE: &str = "window";
 
 /// `(start, end)` as a window, if both are minutes of a day and differ.

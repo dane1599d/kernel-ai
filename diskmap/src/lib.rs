@@ -140,6 +140,30 @@ impl Table {
     }
 }
 
+/// The place in `tables`, one for each disk as the kernel found them, of the
+/// disk whose partition of type `kind` a boot uses: the one it started from,
+/// whose GUID the loader names as `boot`, else the first other, since a build
+/// from source keeps `kai-data` on its own disk. A slot is only ever the boot
+/// disk's: the loader starts slots from there alone, so an update written to
+/// another disk would never run.
+pub fn chosen(tables: &[Table], boot: Option<Guid>, kind: Guid) -> Option<usize> {
+    let has = |&n: &usize| tables[n].find(kind).is_some();
+    let slot = [KAI_R_TYPE, KAI_A_TYPE, KAI_B_TYPE].contains(&kind);
+    let first = || (0..tables.len()).find(has).filter(|_| !slot);
+    boot_disk(tables, boot).filter(has).or_else(first)
+}
+
+/// The one disk with the GUID the loader named or, when it named none, the one
+/// with a `kai-r`. Two such disks leave it unknown.
+fn boot_disk(tables: &[Table], boot: Option<Guid>) -> Option<usize> {
+    let is = |t: &Table| match boot {
+        Some(guid) => t.disk_guid == guid,
+        None => t.find(KAI_R_TYPE).is_some(),
+    };
+    let mut those = (0..tables.len()).filter(|&n| is(&tables[n]));
+    those.next().filter(|_| those.next().is_none())
+}
+
 /// Why a disk's table cannot be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

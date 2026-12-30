@@ -3,7 +3,7 @@
 //! the OS carries out, or none when there is nothing to do.
 
 use comp_settings::access;
-use comp_settings::files::{Appearance, Apps, DAY_MINUTES, Updates};
+use comp_settings::files::{Appearance, Apps};
 use comp_settings::{Intent, RuleLine, RuleRef, Settings};
 
 const GRANTS: &str = "notes\tnotes_add\tallowed\n\
@@ -102,28 +102,6 @@ fn keep_running_is_only_for_apps_that_nap_and_only_when_it_changes() {
     assert_eq!(s.keep_running("notes", true), None);
 }
 
-#[test]
-fn a_restart_window_must_be_two_different_minutes_of_a_day() {
-    let s = settings();
-    assert_eq!(s.restart_window(None), None);
-    assert_eq!(s.restart_window(Some((60, 60))), None);
-    assert_eq!(s.restart_window(Some((0, DAY_MINUTES))), None);
-    assert_eq!(
-        s.restart_window(Some((120, 300))),
-        Some(Intent::RestartWindow(Some((120, 300))))
-    );
-}
-
-#[test]
-fn a_window_past_midnight_allows_both_sides() {
-    let u = Updates {
-        restart_window: Some((23 * 60, 60)),
-    };
-    assert!(u.allows(23 * 60 + 30) && u.allows(30));
-    assert!(!u.allows(12 * 60));
-    assert!(!Updates::default().allows(0));
-}
-
 const SAVED: &str = "kai-appearance 1\ntheme = light\nscale = 150\nreduced_motion = on\n";
 
 #[test]
@@ -168,53 +146,12 @@ fn the_shells_keep_list_is_a_header_and_one_app_a_line() {
 }
 
 #[test]
-fn the_shells_restart_window_text_gives_the_window() {
-    for (text, want) in [
-        ("kai-updates 1\nrestart-window 120 300\n", Some((120, 300))),
-        ("kai-updates 1\nrestart-window 1439 0\n", Some((1439, 0))),
-        (
-            "kai-updates 1\nrestart-window 0 1\nrestart-window 5 6\n",
-            Some((5, 6)),
-        ),
-        ("kai-updates 1\n", None),
-    ] {
-        assert_eq!(
-            Updates::decode(text.as_bytes()).restart_window,
-            want,
-            "{text:?}"
-        );
-    }
-}
-
-#[test]
-fn nothing_set_or_a_window_that_is_not_one_is_no_window() {
-    for none in [
-        &b""[..],
-        b"junk",
-        b"kai-updates 2\nrestart-window 120 300\n",
-        b"restart-window 120 300\n",
-        b"kai-updates 1\nrestart-window 300 300\n",
-        b"kai-updates 1\nrestart-window 1440 5\n",
-        b"kai-updates 1\nrestart-window 5 1440\n",
-        b"kai-updates 1\nrestart-window +5 6\n",
-        b"kai-updates 1\nrestart-window 5\n",
-        b"kai-updates 1\nrestart-window 5 6 7\n",
-        b"kai-updates 1\nrestart-window  5 6\n",
-        b"kai-updates 1\nrestart-window off\n",
-        &[0xff, 0xfe],
-    ] {
-        assert_eq!(Updates::decode(none), Updates::default(), "{none:?}");
-    }
-}
-
-#[test]
 fn hostile_bytes_give_defaults_never_a_panic() {
     let mut apps = Apps::default();
     apps.set("notes", true);
-    let samples: [Vec<u8>; 3] = [
+    let samples: [Vec<u8>; 2] = [
         SAVED.as_bytes().to_vec(),
         b"kai-keep 1\nnotes\nfiles\n".to_vec(),
-        b"kai-updates 1\nrestart-window 10 20\n".to_vec(),
     ];
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
     for sample in &samples {
@@ -230,10 +167,6 @@ fn hostile_bytes_give_defaults_never_a_panic() {
             assert!(look::THEMES.iter().any(|p| p.name == a.theme));
             let apps = Apps::decode(&bytes);
             assert!(apps.keep_running.windows(2).all(|w| w[0] < w[1]));
-            let u = Updates::decode(&bytes);
-            if let Some((s, e)) = u.restart_window {
-                assert!(s < DAY_MINUTES && e < DAY_MINUTES && s != e);
-            }
         }
     }
 }

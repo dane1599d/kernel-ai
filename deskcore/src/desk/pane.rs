@@ -1,8 +1,8 @@
-//! The Kai pane on the desk (ADR 0005 §8): closed at boot, opened by
-//! Ctrl+Space or a Super tap (each focuses its input), closed by its close
-//! item. It floats over the windows; at 1280 wide and up it stays open when
-//! the focus leaves it and maximized windows fit beside it, under 1280 it is
-//! a flyout that closes when the focus leaves it.
+//! The Kai pane on the desk (ADR 0005 §8): closed at boot, except in recovery,
+//! whose message opens it; opened by Ctrl+Space or a Super tap (each focuses
+//! its input), closed by its close item. It floats over the windows; at 1280
+//! wide and up it stays open when the focus leaves it and maximized windows fit
+//! beside it, under 1280 it is a flyout that closes when the focus leaves it.
 
 use super::{Desk, Effect, Focus};
 use crate::geom::{Point, Rect, Size};

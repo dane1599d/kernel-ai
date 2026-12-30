@@ -159,7 +159,7 @@ pub const INDEX: &str = "index program=search caps=files+call+serve uses=llm age
 /// The update service (ADR 0008 §10): the only holder of the slots and the boot
 /// record. `kaituf`'s JSON and `kai-fs 1`'s CBOR decoders recurse, hence the
 /// larger stack, which counts within its pages with a 512 KiB root buffer and
-/// two 128 KiB slot buffers. It is also the model channel (P4 task 10): it
+/// three 128 KiB slot buffers. It is also the model channel (P4 task 10): it
 /// serves the shell's model requests, asks `llm` for its health to judge a
 /// model on trial, writes the model store (`dir=models`), and reads the signed
 /// `models` role from the image's repository (`bootfiles=pkgrepo`).

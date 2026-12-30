@@ -7,7 +7,7 @@
 //!
 //! - a system slot's *up*: [`bootslot::up_writes`], the fault path told the
 //!   new record, then the record, then the one-shot;
-//! - a commit right after it, of a copy of the other slot's release
+//! - a commit right after it, with no other release to go back to
 //!   ([`bootslot::commits_at_up`]);
 //! - a `BOOTREC_SET` (a commit, a stage, a rollback, a recovery request):
 //!   refused as [`bootslot::may_set`] says, over the record the firmware holds
@@ -54,7 +54,7 @@
 //! And at each *up*:
 //!
 //! 10. a slot commits there, with no probation, only when both slots hold one
-//!     release.
+//!     release or the other may not boot.
 //!
 //! And when R arms a slot:
 //!
@@ -149,8 +149,8 @@ fn r_rebuilds_from_any_disk_and_every_sequence_keeps_the_rule() {
 
 /// The walk's size, from its own run.
 const STARTS: usize = 4_883;
-const STATES: usize = 529_232;
-const TRANSITIONS: u64 = 3_417_284;
+const STATES: usize = 530_720;
+const TRANSITIONS: u64 = 3_483_322;
 
 /// [`budget`]'s bound is reached: a trial of 3 tries that comes up and is
 /// reset, then dies before *up*, three times over, boots 5 times before R

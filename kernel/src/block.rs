@@ -4,8 +4,8 @@
 //! or the model disk by what it holds.
 //!
 //! Once every driver has registered its disks, [`scan`] reads each disk's GPT
-//! with `diskmap` and finds `kai-data` and `kai-cache` by partition type GUID,
-//! never by serial (ADR 0004 §5); [`with_partition`] reaches one.
+//! with `diskmap` and finds the `kai-*` partitions by partition type GUID, never
+//! by serial (ADR 0004 §5), the boot disk's first; [`with_partition`] reaches one.
 //!
 //! A disk is writable only if a write can be made durable (ADR 0004 §6): one
 //! whose cache may hold writes back must also offer a flush, or it is refused
@@ -234,11 +234,9 @@ pub fn with_model_disk<R>(f: impl FnOnce(&mut dyn Device) -> R) -> Option<R> {
     Some(f(&mut *disk))
 }
 
-/// A partition the scan found.
+/// A partition the scan chose.
 struct Found {
     kind: diskmap::Guid,
-    /// The GUID of the disk's GPT.
-    disk_guid: diskmap::Guid,
     disk: Arc<Mutex<Disk>>,
     first: u64,
     sectors: u64,
@@ -287,11 +285,12 @@ impl diskmap::Disk for Reader<'_> {
     }
 }
 
-/// Reads every disk's partition table and keeps the `kai-*` partitions, the
-/// first of each type. A disk with no GPT, or a bad one, is skipped.
+/// Reads every disk's partition table and keeps one `kai-*` partition of each
+/// type for the whole boot ([`diskmap::chosen`]), whatever order the drivers
+/// found the disks in. A disk with no GPT, or a bad one, is skipped.
 pub fn scan() {
     let disks: Vec<_> = DISKS.lock().iter().map(|e| e.disk.clone()).collect();
-    let mut found: Vec<Found> = Vec::new();
+    let (mut on, mut tables) = (Vec::new(), Vec::new());
     for disk in disks {
         let table = {
             let mut locked = disk.lock();
@@ -318,23 +317,30 @@ pub fn scan() {
                 Err(_) => continue,
             }
         };
-        // The table's LBAs are the disk's blocks; the block layer's are
-        // 512-byte sectors.
-        let block = disk.lock().block_sectors();
-        for (kind, name) in KNOWN {
+        on.push(disk);
+        tables.push(table);
+    }
+    let boot = crate::slot_volume::boot_disk();
+    let mut found: Vec<Found> = Vec::new();
+    for (kind, name) in KNOWN {
+        let chosen = diskmap::chosen(&tables, boot, kind);
+        for (n, table) in tables.iter().enumerate() {
             let Some(part) = table.find(kind) else {
                 continue;
             };
+            if chosen != Some(n) {
+                log!("block: the {name} partition on another disk is not used");
+                continue;
+            }
+            let disk = &on[n];
+            // The table's LBAs are the disk's blocks; the block layer's are
+            // 512-byte sectors.
+            let block = disk.lock().block_sectors();
             let (first, last, sectors) = (
                 part.first * block,
                 (part.last + 1) * block - 1,
                 part.sectors() * block,
             );
-            // Kept, for the slots on the boot disk ([`with_boot_partition`]);
-            // every other caller takes the first.
-            if found.iter().any(|f| f.kind == kind) {
-                log!("block: a second {name} partition; the first one found is used");
-            }
             let locked = disk.lock();
             log!(
                 "block: {name} is {} disk {:?}, sectors {} to {} ({} MiB)",
@@ -347,7 +353,6 @@ pub fn scan() {
             drop(locked);
             found.push(Found {
                 kind,
-                disk_guid: table.disk_guid,
                 disk: disk.clone(),
                 first,
                 sectors,
@@ -413,52 +418,21 @@ pub fn has_partition(kind: diskmap::Guid) -> bool {
     PARTITIONS.lock().iter().any(|p| p.kind == kind)
 }
 
-/// Runs `f` on the partition of type `kind` the scan found, as a disk whose
+/// Runs `f` on the partition of type `kind` the scan chose, as a disk whose
 /// sector 0 is the partition's first. Only its disk stays locked while `f` runs.
 pub fn with_partition<R>(kind: diskmap::Guid, f: impl FnOnce(&mut dyn Device) -> R) -> Option<R> {
-    let found = PARTITIONS
+    let (disk, first, sectors) = PARTITIONS
         .lock()
         .iter()
         .find(|p| p.kind == kind)
         .map(|p| (p.disk.clone(), p.first, p.sectors))?;
-    Some(on_part(found, f))
-}
-
-/// [`with_partition`] for a partition of the boot disk: the disk whose GPT
-/// GUID is `boot_disk` (what Limine says it loaded the kernel from) if the
-/// scan found a `kai-r` on it, or else the only disk with a `kai-r`. `None`
-/// when neither picks a disk, or it has no partition of type `kind`: a slot
-/// on another Kernel AI disk is never taken for this one's.
-pub fn with_boot_partition<R>(
-    boot_disk: Option<diskmap::Guid>,
-    kind: diskmap::Guid,
-    f: impl FnOnce(&mut dyn Device) -> R,
-) -> Option<R> {
-    let found = {
-        let parts = PARTITIONS.lock();
-        let r = || parts.iter().filter(|p| p.kind == diskmap::KAI_R_TYPE);
-        let named = boot_disk.and_then(|guid| r().find(|p| p.disk_guid == guid));
-        let boot = named.or_else(|| (r().count() == 1).then(|| r().next()).flatten())?;
-        parts
-            .iter()
-            .find(|p| p.kind == kind && Arc::ptr_eq(&p.disk, &boot.disk))
-            .map(|p| (p.disk.clone(), p.first, p.sectors))?
-    };
-    Some(on_part(found, f))
-}
-
-/// Runs `f` on `sectors` sectors of `disk` from `first`, as a disk of its own.
-fn on_part<R>(
-    (disk, first, sectors): (Arc<Mutex<Disk>>, u64, u64),
-    f: impl FnOnce(&mut dyn Device) -> R,
-) -> R {
     let mut disk = disk.lock();
     let mut part = Part {
         disk: &mut disk,
         first,
         sectors,
     };
-    f(&mut part)
+    Some(f(&mut part))
 }
 
 /// Passes the first `len` bytes of `disk` to `f(offset, bytes)` in order, one read

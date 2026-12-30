@@ -16,7 +16,6 @@
 985 kernel/src/ipc.rs
 1063 kernel/src/terminal.rs
 915 livecore/src/actions.rs
-826 llmproto/src/local/act.rs
 1161 modelchan/tests/trial.rs
 834 shellcore/src/tests/models.rs
 956 termcore/src/menu.rs

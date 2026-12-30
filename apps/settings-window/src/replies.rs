@@ -11,7 +11,7 @@
 //! | `about` | `<key>: <value>` lines for `version`, `commit`, `licence`, `source` and `notices` |
 //! | `profiles` | one name a line, the one in use marked `* ` |
 //! | `apps` | the names of the apps that can nap, one a line |
-//! | `file appearance`, `file apps`, `file updates`, `file memory` | the settings file's bytes |
+//! | `file appearance`, `file apps`, `file memory` | the settings file's bytes |
 //! | `net`, `net <from>` | one line a network grant: `#<n> <app> <host> <session or always>`, and `more <n>` as `rules` |
 //! | `memories`, `memories <from>` | one line a memory: `<n> <words>`, an agent's own `<n> (<agent>) <words>`, the words printable ASCII as the shell's cards show them, and `more <n>` as `rules` |
 
@@ -19,9 +19,8 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use comp_settings::access;
-use comp_settings::files::{Appearance, Apps, Memory, Updates};
+use comp_settings::files::{Appearance, Apps, Memory};
 use comp_settings::{MemoryLine, NetLine, RuleLine, RuleRef, Settings};
-use comp_settings_ui::clock;
 
 /// Most lines kept of a list.
 pub const MAX_LINES: usize = 64;
@@ -87,7 +86,6 @@ pub enum Read {
     Apps,
     FileAppearance,
     FileApps,
-    FileUpdates,
     Net,
     Memories,
     FileMemory,
@@ -95,7 +93,7 @@ pub enum Read {
 
 impl Read {
     /// All of them: no more than a call may queue (`wasmhost::settings::MAX_QUEUED`).
-    pub const ALL: [Read; 10] = [
+    pub const ALL: [Read; 9] = [
         Read::Rules,
         Read::Grants,
         Read::About,
@@ -103,7 +101,6 @@ impl Read {
         Read::Apps,
         Read::FileAppearance,
         Read::FileApps,
-        Read::FileUpdates,
         Read::Net,
         Read::Memories,
     ];
@@ -118,7 +115,6 @@ impl Read {
             Read::Apps => "apps",
             Read::FileAppearance => "file appearance",
             Read::FileApps => "file apps",
-            Read::FileUpdates => "file updates",
             Read::Net => "net",
             Read::Memories => "memories",
             Read::FileMemory => "file memory",
@@ -135,7 +131,6 @@ impl Read {
         match self {
             Read::FileAppearance => settings.appearance = Appearance::decode(answer),
             Read::FileApps => settings.apps = Apps::decode(answer),
-            Read::FileUpdates => settings.updates = Updates::decode(answer),
             Read::FileMemory => settings.memory = Memory::decode(answer),
             _ => {
                 let text = core::str::from_utf8(answer)
@@ -199,10 +194,6 @@ impl Read {
             // How many, never their words.
             Read::Memories => format!("memories {}", settings.memories.len()),
             Read::FileMemory => format!("memory proposals {}", on_off(settings.memory.proposals)),
-            Read::FileUpdates => match settings.updates.restart_window {
-                Some((start, end)) => format!("restart window {}-{}", clock(start), clock(end)),
-                None => String::from("restart window off"),
-            },
         }
     }
 }
@@ -663,7 +654,6 @@ mod tests {
         let before = s.clone();
         Read::FileAppearance.apply(&mut s, b"junk").unwrap();
         Read::FileApps.apply(&mut s, &[0xff; 32]).unwrap();
-        Read::FileUpdates.apply(&mut s, b"").unwrap();
         assert_eq!(s, before);
     }
 
@@ -679,10 +669,6 @@ mod tests {
             .unwrap();
         assert_eq!(s.appearance.theme, "light");
         assert!(s.appearance.legible);
-        Read::FileUpdates
-            .apply(&mut s, b"kai-updates 1\nrestart-window 120 300\n")
-            .unwrap();
-        assert_eq!(s.updates.restart_window, Some((120, 300)));
     }
 
     #[test]
@@ -709,11 +695,6 @@ mod tests {
             "appearance theme light"
         );
         assert_eq!(say(Read::FileApps, "kai-keep 1\nnotes\n"), "keep running 1");
-        assert_eq!(say(Read::FileUpdates, ""), "restart window off");
-        assert_eq!(
-            say(Read::FileUpdates, "kai-updates 1\nrestart-window 120 300\n"),
-            "restart window 02:00-05:00"
-        );
         assert!(!say(Read::Rules, rules).contains("cache"));
     }
 }

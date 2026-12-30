@@ -93,14 +93,6 @@ fn an_appearance_click_whose_commit_got_no_answer_is_not_told_done() {
 }
 
 #[test]
-fn a_restart_window_click_whose_commit_got_no_answer_is_not_told_done() {
-    let host = FakeHost::new();
-    let mut shell = shell(&host);
-    let why = settings(&mut shell, &host, "restart-window 120 240").unwrap();
-    told(&why, &shell);
-}
-
-#[test]
 fn a_keep_running_click_whose_commit_got_no_answer_is_not_told_done() {
     let host = FakeHost::new();
     host.lists_services.set(true);

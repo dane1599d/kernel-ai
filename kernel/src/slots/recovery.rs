@@ -8,6 +8,11 @@ use super::{
 use crate::{log, slot_volume};
 use alloc::string::String;
 use bootslot::{ArmFailed, InR, Nv, Record, Slot};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// The firmware refused what R's lever decided this boot, so its next boot
+/// finds the same record.
+static NOT_STORED: AtomicBool = AtomicBool::new(false);
 
 /// R's lever, before user space starts: a boot of R that arms a slot resets
 /// here, and one that stays up can say so from the desktop's first frame.
@@ -22,7 +27,8 @@ pub fn before_user_space() {
 /// `desktop`'s words for [`kabi::recovery::notice`], in R once it stays up.
 pub fn words() -> Option<String> {
     let files = crate::block::has_partition(diskmap::KAI_DATA_TYPE);
-    (this_slot()? == Slot::R).then(|| kabi::recovery::words(restart_helps(), files))
+    let stored = !NOT_STORED.load(Ordering::SeqCst);
+    (this_slot()? == Slot::R).then(|| kabi::recovery::words(restart_helps(), stored, files))
 }
 
 /// Whether a restart may start a slot: [`start_again`] finds one, or what R
@@ -108,6 +114,7 @@ pub(super) fn in_r(had_record: bool, before: Nv, mut nv: Nv) {
                 // to the same record, so it stays up.
                 Err(ArmFailed::Record(error)) => {
                     log!("slots: SetVariable failed: {error:?}; R stays up");
+                    NOT_STORED.store(true, Ordering::SeqCst);
                 }
                 Err(ArmFailed::OneShot(error)) => finish(&nv, Err(error)),
                 Ok(()) => finish(&nv, Ok(())),
@@ -117,6 +124,7 @@ pub(super) fn in_r(had_record: bool, before: Nv, mut nv: Nv) {
             log!("slots: nothing bootable; R stays up");
             if let Err(error) = write_record(&before, &nv) {
                 log!("slots: SetVariable failed: {error:?}");
+                NOT_STORED.store(true, Ordering::SeqCst);
             }
         }
     }

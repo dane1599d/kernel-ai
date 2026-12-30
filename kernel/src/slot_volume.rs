@@ -1,9 +1,7 @@
 //! A system slot's `boot/slot` record, read from the slot's own FAT32 volume
 //! through `espfat`, read-only: R rebuilds a lost `KaiBootState` from these
-//! (ADR 0008 §4, [`bootslot::rebuild`]). Only the boot disk's slots are read
-//! ([`block::with_boot_partition`]): a second Kernel AI disk's records are
-//! never taken for this one's. Nothing here writes a slot; `updated` alone
-//! does, through its SLOT_* calls.
+//! (ADR 0008 §4, [`bootslot::rebuild`]). Nothing here writes a slot; `updated`
+//! alone does, through its SLOT_* calls.
 
 use crate::block::{self, Device};
 use bootslot::Slot;
@@ -40,21 +38,19 @@ pub fn releases() -> (Option<u32>, Option<u32>) {
 
 /// The boot disk's GPT GUID, from the file Limine loaded the kernel from;
 /// `None` when it names none.
-fn boot_disk() -> Option<diskmap::Guid> {
-    let uuid = crate::EXECUTABLE_FILE
-        .response()?
-        .executable_file()
-        .gpt_disk_uuid;
-    if uuid.is_null() {
-        return None;
-    }
-    // GPT keeps the first three fields little-endian, as Limine reads them.
-    let mut guid = [0u8; 16];
-    guid[..4].copy_from_slice(&uuid.a.to_le_bytes());
-    guid[4..6].copy_from_slice(&uuid.b.to_le_bytes());
-    guid[6..8].copy_from_slice(&uuid.c.to_le_bytes());
-    guid[8..].copy_from_slice(&uuid.d);
-    Some(diskmap::Guid(guid))
+pub fn boot_disk() -> Option<diskmap::Guid> {
+    // Where Limine's `limine_file` has `gpt_disk_uuid`, the GPT's own bytes.
+    // limine 0.6.5's fields read other bytes: its `File` lacks the unused word
+    // before `tftp_ip`, and its `Uuid` is not `repr(C)`.
+    const AT: usize = 64;
+    const { assert!(AT + 16 <= size_of::<limine::file::File>()) };
+    let file = crate::EXECUTABLE_FILE.response()?.executable_file();
+    // SAFETY: the bytes are inside `file`, as just checked, and Limine set them.
+    let guid = unsafe {
+        let at = core::ptr::from_ref(file).cast::<u8>().add(AT);
+        at.cast::<[u8; 16]>().read()
+    };
+    (guid != [0; 16]).then_some(diskmap::Guid(guid))
 }
 
 /// The `release_seq` the `kai-slot 1` record at `boot/slot` in system slot
@@ -68,7 +64,7 @@ fn release(slot: Slot) -> Option<u32> {
         Slot::B => diskmap::KAI_B_TYPE,
         Slot::R => return None,
     };
-    block::with_boot_partition(boot_disk(), kind, |part| {
+    block::with_partition(kind, |part| {
         let sectors = part.sectors();
         let mut volume = espfat::Volume::open(Volume(part), 0, sectors).ok()?;
         let record = volume.read_file("boot/slot", RECORD_MAX).ok()?;

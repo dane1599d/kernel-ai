@@ -149,8 +149,7 @@ pub enum Folder {
     /// per app, named for it (P4). comphost is the OS's own host and the app's
     /// wasm never reaches `fs`, so a host only touches its own app's folder.
     Apps,
-    /// `/system/state/restart`, read only: the restart window the shell saves
-    /// from a Settings click (`kai-updates 1`), `updated`'s alone.
+    /// `/system/state/restart`, read only: the restart window, `updated`'s alone.
     Restart,
     /// The `models` volume's root, the model store: `updated`'s only, which
     /// imports a signed model into it and points `kai-modelhint 1` at one

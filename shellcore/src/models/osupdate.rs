@@ -75,9 +75,12 @@ impl Shell {
     /// `updated` serves one request at a time: with no answer in time it copies.
     fn ask_updated(&self, request: &str) -> String {
         let answer = self.host.models(request);
-        answer.unwrap_or_else(|why| match why.contains("TimedOut") {
-            true => "Still copying. Type update to check, then restart.".into(),
-            false => "The update did not finish. Type update to try again.".into(),
+        answer.unwrap_or_else(|why| {
+            self.host.audit(&format!("update: {why}"));
+            match why.contains("TimedOut") {
+                true => "Still copying. Type update to check, then restart.".into(),
+                false => "The update did not finish. Type update to try again.".into(),
+            }
         })
     }
 }
