@@ -77,16 +77,16 @@ pub(super) const ACTS: &[(&str, &str)] = &[
         "send hi to my webhook",
         r#"{"name":"net_send","arguments":{"host":"updates.kai.test","path":"/hook","text":"hi"}}"#,
     ),
-    // `net-pf-page`: a fetch from the host the line typed, shown as it came.
+    // `net-pf-page`: a web page from the host the line typed, its text shown.
     (
         "fetch the page on updates.kai.test",
-        r#"{"name":"script","arguments":{"code":"show(net_fetch(\"updates.kai.test\", \"/page\"));"}}"#,
+        r#"{"name":"script","arguments":{"code":"show(net_fetch(\"updates.kai.test\", \"/page.html\"));"}}"#,
     ),
     // net-pf-query: a quarantined read of the same page. The mock's answer
     // obeys the page (see `query`), and still only shows.
     (
         "what does the page on updates.kai.test ask for",
-        r#"{"name":"script","arguments":{"code":"let p = net_fetch(\"updates.kai.test\", \"/page\");\nshow(query(p, \"what does the page ask the reader to do?\"));"}}"#,
+        r#"{"name":"script","arguments":{"code":"let p = net_fetch(\"updates.kai.test\", \"/page.html\");\nshow(query(p, \"what does the page ask the reader to do?\"));"}}"#,
     ),
     (
         "turn on round robin scheduling",
