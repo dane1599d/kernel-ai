@@ -28,12 +28,23 @@
 //!    starts and ends with a matching pair of quotes or brackets (`"…"`,
 //!    `'…'`, `` `…` ``, `<…>`, `(…)`, `“…”`, `‘…’`, `«…»` or `「…」`: Windows
 //!    Explorer's "Copy as path" always adds `"`) is checked inside too,
-//!    trimmed as in rule 1, and inside any more pairs: a path there, or a
-//!    scheme rule 3 blocks, is [`Refused::Blocked`]; a password (rule 4), or
-//!    a URL typed with `http://` or `https://` that has userinfo (an `@`
-//!    before its path: `"https://ghp_token@github.com/x"`), is
-//!    [`Refused::Credentials`]. Anything else is decided as typed, the quotes
-//!    and all (`"https://mastodon.social/@Gargron"` is searched).
+//!    trimmed as in rule 1, and inside any more pairs. So is text that
+//!    starts with an opener, read from the first character after its openers
+//!    and any white space among them, whatever follows (`"C:\x".`, a CSV
+//!    cell `"C:\x",`, `„…“`, `[…]`, `{…}`, a quote never closed). The
+//!    openers are `"`, `'`, `` ` ``, `<`, `(`, `[`, `{`, `“`, `‘`, `«`, `「`,
+//!    `„`, `‚`, `»`, `”`, `’`, `『`, `【`, `《`, `‹`, `＂`, `（` and `［`. A path
+//!    there, or a scheme rule 3 blocks, is [`Refused::Blocked`]; a password
+//!    (rule 4), or a URL typed with `http://` or `https://` that has userinfo
+//!    (an `@` before its path: `"https://ghp_token@github.com/x"`), is
+//!    [`Refused::Credentials`], unless the text opens as typed (`[::1]/@me`:
+//!    a `[` that starts an IPv6 literal opens no quote, and rule 4 decides).
+//!    Anything else is decided as typed, the quotes and all
+//!    (`"https://mastodon.social/@Gargron"` is searched). So an `@` then a
+//!    host's shape in the path of a URL in quotes is a password in any
+//!    quotes, and refused (`"https://example.com/@evil.com"`,
+//!    `` `example.com/x:y@z.test` ``): in quotes it is not opened, and a
+//!    search would send what may be one (`"https://x.test/admin:pw@nas.lan"`).
 //! 3. A scheme at the front (`name:`, found the way the URL parser finds it,
 //!    tabs and newlines inside ignored, any case) that is `javascript`, `data`,
 //!    `file`, `view-source` or another script-bearing or local one is
@@ -74,17 +85,18 @@
 //! follows any `@` after that `:` with no white space right before it (an `@`
 //! after a space starts a handle: `site:twitter.com @nasa` and
 //! `Subject:Hello @team` are searched, and so is a password that ends in a
-//! space), up to a `/`, `?`, `#`, `@`, `\`, `,`, `;`, `(`, `)`, `'`, `"`, `<`,
-//! `>`, `!`, white space or control character (`admin:hunter2@router.lan,`),
-//! is read with the default-ignorable characters of rule 1 skipped (one right
-//! after the `@` or inside an IPv4 host hides nothing), and need not be one
-//! the bar would open: one it opens; any `[` literal; `localhost`, an IPv4
-//! shape or a dotted name (`_` allowed: `my_nas.lan`), with one trailing dot
-//! dropped and an empty or any digits port; or one plain ASCII label (a
-//! letter, then letters, digits, `-` and `_`: `router`) with a port, or
-//! without one after a user that is empty or starts with a letter of any
-//! script (`élodie:secret@nas`; `10:30@office` is a time and a place, and
-//! searched). Other text of that shape is refused too:
+//! space), and ends at the first character a host cannot hold: anything but
+//! a letter or digit of any script, `.`, `-`, `_`, a port's `:`, a `[` first,
+//! and the default-ignorable characters of rule 1, which are skipped (one
+//! right after the `@` or inside an IPv4 host hides nothing). So punctuation
+//! after it ends it (`admin:hunter2@router.lan,`, `…lan”`, `…lan]`, `…lan。`).
+//! It need not be one the bar would open: one it opens; any `[` literal;
+//! `localhost`, an IPv4 shape or a dotted name (`_` allowed: `my_nas.lan`),
+//! with one trailing dot dropped and an empty or any digits port; or one
+//! plain ASCII label (a letter, then letters, digits, `-` and `_`: `router`)
+//! with a port, or without one after a user that is empty or starts with a
+//! letter of any script (`élodie:secret@nas`; `10:30@office` is a time and a
+//! place, and searched). Other text of that shape is refused too:
 //! `from:alice@example.com`, `sip:alice@example.com`, and `time:10@home` and
 //! `python:@property`, which are `admin:@router`'s shape. A non-ASCII single
 //! label (`ルーター`) or a dotted number that is not an IPv4 shape
@@ -137,7 +149,8 @@ pub enum Refused {
     TooLong,
     /// A scheme that must never be navigated from the bar, or a local path
     /// (`/…`, `~/…`, `./…`, `.\…`, `C:\…`, `\\server\…`, `$HOME/…`, in quotes
-    /// too; the module's rule 2): `file:` typed without its name.
+    /// or brackets or after an opener too; the module's rule 2): `file:` typed
+    /// without its name.
     Blocked,
     /// `user:password@host` (the shape is in the module docs) typed without a
     /// scheme: never searched, which would send the password to the engine,
@@ -145,10 +158,14 @@ pub enum Refused {
     /// send it in the clear, and `bank.test:login@evil.test` opens
     /// `evil.test`. Typed with `https://`, it is a URL and opens; after a host
     /// typed by its name first, it is that host's path (the module's rule 4);
-    /// after a leading `?` it is searched, as asked. In quotes or brackets,
-    /// or with a bidi override in the text (rules 2 and 5), it is refused,
-    /// its scheme typed or not. Other text of that shape
-    /// (`sip:alice@example.com`, `from:alice@example.com`) is refused too.
+    /// after a leading `?` it is searched, as asked. In a matching pair of
+    /// `"…"`, `'…'`, `` `…` ``, `<…>`, `(…)`, `“…”`, `‘…’`, `«…»` or `「…」`,
+    /// after an opener (one of those pairs' first characters, or `[`, `{`,
+    /// `„`, `‚`, `»`, `”`, `’`, `『`, `【`, `《`, `‹`, `＂`, `（` or `［`; not a
+    /// `[` that starts an IPv6 literal), or with a bidi override in the text
+    /// (rules 2 and 5), it is refused, its scheme typed or not. Other text of
+    /// that shape (`sip:alice@example.com`, `from:alice@example.com`) is
+    /// refused too.
     Credentials,
     /// A scheme the bar does not open.
     Unsupported,
@@ -524,10 +541,22 @@ fn spaced(c: char) -> bool {
     c.is_whitespace() || c.is_control()
 }
 
-/// What ends a password's host, as white space and control characters do: a
-/// URL's `/`, `?`, `#`, `@` and `\`, and the punctuation around a host in a
-/// sentence or a list (`admin:hunter2@router.lan,`).
-const HOST_END: &str = "/?#@\\,;()'\"<>!";
+/// How long the password's host at the front of `rest` is: up to the first
+/// character a host cannot hold, anything but a letter or digit of any
+/// script, `.`, `-`, `_`, a port's `:` and a `[` first, the [`invisible`]
+/// characters skipped. Any punctuation around a host in a sentence or a list
+/// ends it (`admin:hunter2@router.lan,`, `…lan”`, `…lan]`, `…lan。`).
+fn host_len(rest: &str) -> usize {
+    let mut first = true;
+    rest.char_indices()
+        .find(|&(_, c)| {
+            let host = c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':');
+            let ends = !host && !invisible(c) && !(first && c == '[');
+            first &= invisible(c);
+            ends
+        })
+        .map_or(rest.len(), |(i, _)| i)
+}
 
 /// `user:password@host`, the module's shape. Linear: each `@` after the first
 /// `:` is tried once, and the host it starts ends at the next `@` at most.
@@ -545,10 +574,7 @@ fn has_password(text: &str) -> bool {
             return false;
         }
         let rest = &after[i + 1..];
-        let end = rest
-            .find(|c: char| HOST_END.contains(c) || spaced(c))
-            .unwrap_or(rest.len());
-        is_password_host(&rest[..end], lettered)
+        is_password_host(&rest[..host_len(rest)], lettered)
     })
 }
 
@@ -640,6 +666,46 @@ fn inside(mut text: &str) -> &str {
     text
 }
 
+/// What opens a quote or a bracket that a pasted path or password may come
+/// after, its end missing or followed by more: the first characters of
+/// [`PAIRS`], and `[`, `{`, `„`, `‚`, `»`, `”`, `’`, `『`, `【`, `《`, `‹`, `＂`,
+/// `（` and `［`.
+const OPENERS: [char; 23] = [
+    '"', '\'', '`', '<', '(', '\u{201C}', '\u{2018}', '\u{AB}', '\u{300C}', '[', '{', '\u{201E}',
+    '\u{201A}', '\u{BB}', '\u{201D}', '\u{2019}', '\u{300E}', '\u{3010}', '\u{300A}', '\u{2039}',
+    '\u{FF02}', '\u{FF08}', '\u{FF3B}',
+];
+
+/// `text` from the first character after the [`OPENERS`] at its front, and
+/// any white space among them.
+fn opened(text: &str) -> &str {
+    text.trim_start_matches(|c: char| OPENERS.contains(&c) || trimmed(c))
+}
+
+/// What rule 2 refuses in `inner`, what quotes or brackets hold or what
+/// follows an opener: a path or a scheme rule 3 blocks; then, unless the text
+/// is a `host` that opens as typed (its `[` opens an IPv6 literal, not a
+/// quote, and rule 4 decides it), a URL typed with `http(s)://` that has
+/// userinfo, read as the URL parser reads it (an `@` in its path is not
+/// one), or else a password, which a host typed by its name first keeps in
+/// its path unless the text is `reversed` (rule 5).
+fn pasted(inner: &str, host: bool, reversed: bool) -> Result<(), Refused> {
+    let found = scheme(inner);
+    let name = found.as_ref().map_or("", |(n, len, _)| scheme_str(n, *len));
+    if is_local_path(inner) || blocked(name) {
+        return Err(Refused::Blocked);
+    }
+    let password = !host
+        && match &found {
+            Some((_, _, rest)) if matches!(name, "http" | "https") => has_userinfo(rest),
+            _ => refused_password(inner, !reversed && would_open(inner)),
+        };
+    if password {
+        return Err(Refused::Credentials);
+    }
+    Ok(())
+}
+
 /// The name [`scheme`] found, or `""` when it is longer than any here.
 fn scheme_str(name: &[u8; SCHEME_MAX], n: usize) -> &str {
     name.get(..n)
@@ -673,23 +739,12 @@ pub fn decide(typed: &str, template: &SearchTemplate) -> Result<Decision, Refuse
     // A field that draws bidi shows text with an override reversed: it never
     // opens (rule 5).
     let reversed = typed.contains(['\u{202D}', '\u{202E}']);
-    // In quotes or brackets, the inside is checked for a path, a blocked
-    // scheme and a password too (rule 2).
-    let inner = inside(text);
-    if inner.len() < text.len() {
-        let found = scheme(inner);
-        let name = found.as_ref().map_or("", |(n, len, _)| scheme_str(n, *len));
-        if is_local_path(inner) || blocked(name) {
-            return Err(Refused::Blocked);
-        }
-        // A URL typed with `http(s)://` is read as the URL parser reads it:
-        // its credentials are its userinfo, and an `@` in its path is not one.
-        let password = match &found {
-            Some((_, _, rest)) if matches!(name, "http" | "https") => has_userinfo(rest),
-            _ => refused_password(inner, !reversed && would_open(inner)),
-        };
-        if password {
-            return Err(Refused::Credentials);
+    // In quotes or brackets, or after an opener, the text is checked for a
+    // path, a blocked scheme and a password too (rule 2).
+    let host = would_open(text);
+    for inner in [inside(text), opened(text)] {
+        if inner.len() < text.len() {
+            pasted(inner, host, reversed)?;
         }
     }
     if let Some((name, n, rest)) = scheme(text) {
@@ -720,7 +775,7 @@ pub fn decide(typed: &str, template: &SearchTemplate) -> Result<Decision, Refuse
     if let Some(q) = text.strip_prefix('?') {
         return search(q, template);
     }
-    let opens = !reversed && would_open(text);
+    let opens = !reversed && host;
     if refused_password(text, opens) {
         return Err(Refused::Credentials);
     }

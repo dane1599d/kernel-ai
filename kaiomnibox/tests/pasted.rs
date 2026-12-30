@@ -122,13 +122,19 @@ fn a_password_in_quotes_or_brackets_is_refused() {
         "\"https://mastodon.social/@Gargron\"",
         "\u{201C}https://medium.com/@user/post\u{201D}",
         "(https://www.npmjs.com/package/@scope/pkg)",
-        "`https://example.com/@evil.com`",
         // A host typed by its name first keeps an `@` in its path, inside too.
-        "`example.com:8080/x:y@z.test`",
         "\u{201C}localhost:3000/@me\u{201D}",
-        "\u{AB}example.com/x:y@z.test\u{BB}",
     ] {
         searched(s);
+    }
+    // But an `@` then a host's shape in a quoted URL's path is a password in
+    // any quotes, as in `"…"` (r448 item 3): these three were searched.
+    for s in [
+        "`https://example.com/@evil.com`",
+        "`example.com:8080/x:y@z.test`",
+        "\u{AB}example.com/x:y@z.test\u{BB}",
+    ] {
+        refused(s, Refused::Credentials);
     }
 }
 
@@ -320,6 +326,13 @@ fn text_with_a_bidi_override_never_opens() {
             format!("https://admin:hunter2@router.lan/{o}"),
             // Its host does not open, so the `@` is not in an opened path.
             format!("example.com:8080/x:y@z.test{o}"),
+            // Inside quotes or after an opener too, where the override is
+            // all that refuses a bare `@z` (r448 item 4).
+            format!("`example.com:8080/x:y@z.test{o}`"),
+            format!("`example.com:8080/x:y@z{o}`"),
+            format!("\"example.com:8080/x:y@z{o}\""),
+            format!("[example.com:8080/x:y@z{o}]"),
+            format!("\u{201E}localhost:3000/me:pw@nas{o}"),
         ] {
             refused(&s, Refused::Credentials);
         }
