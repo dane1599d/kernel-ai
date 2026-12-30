@@ -1,4 +1,4 @@
-//! `cargo xtask release check [REV]` (P6 G62): a branch against the v0.1
+//! `cargo xtask release check [REV]` (P6 G62): a branch against the release
 //! checklist lines a machine can check (the P4 plan, section 3.5), each printed
 //! as met, missing or the founder's, with the run or file that decides it.
 //!

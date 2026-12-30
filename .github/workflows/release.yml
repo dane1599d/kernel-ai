@@ -8,6 +8,10 @@
 # in the protected `release` environment, attest the assets and draft the GitHub
 # Release. The founder publishes the draft by hand.
 #
+# The release notes are docs/release/notes-<tag>.md, then the exact model file
+# from xtask/models.json (.github/release/notes.py). On a tag, `seq` fails in its
+# first step when that file is missing or the tag is not Cargo.toml's version.
+#
 # `release-dry` is this workflow on a pull request that changes it, or on
 # demand: everything but the attestation and the draft, as `v0.1.0-rc.0`.
 #
@@ -109,13 +113,14 @@ jobs:
   # release: a dry run (a pull request, or on demand) is not, and once a tag
   # exists its unbumped seq would fail every dry run (#754, after v0.1.0-rc.1).
   seq:
-    name: release/seq is above the last release's
+    name: The tag is Cargo.toml's version, has its notes and a higher release/seq
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+      - run: python3 -I .github/release/notes.py "$VERSION" --tag
       - run: |
           seq=$(cat release/seq)
           case "$seq" in ''|*[!0-9]*) echo "release/seq holds '$seq', not a number"; exit 1;; esac
@@ -184,16 +189,7 @@ jobs:
           cp build-a/NOTICES.txt release-assets/NOTICES.txt
           cp build-a/kernel-ai.cdx.json "release-assets/kernel-ai-$VERSION.cdx.json"
           cp source/kernel-ai-source.tar.zst "release-assets/kernel-ai-$VERSION-source.tar.zst"
-          python3 - "$VERSION" > release-assets/RELEASE-NOTES.md <<'EOF'
-          import json, sys
-          catalog = json.load(open("xtask/models.json"))
-          model = next(m for m in catalog["models"] if m["id"] == catalog["default"])
-          print(f"# Kernel AI {sys.argv[1]}\n")
-          print("The image holds no AI model. Attach this one as a disk; Models imports and checks it:\n")
-          print(f"- `{model['repo']}`, file `{model['file']}`, revision `{model['revision']}`")
-          print(f"- SHA-256 `{model['sha256']}`, {model['size']} bytes, licence {model['license']}")
-          print("- Base model: Qwen/Qwen3-4B-Instruct-2507")
-          EOF
+          python3 -I .github/release/notes.py "$VERSION" > release-assets/RELEASE-NOTES.md
           (cd release-assets && sha256sum -- * > SHA256SUMS)
           cat release-assets/SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

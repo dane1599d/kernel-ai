@@ -1,6 +1,6 @@
 # Kernel AI: roadmap
 
-Revision 4, 2026-12-29. This page is the plan and the one place that says what state each part is in. The dated status notes it used to hold, the milestones M0-M10 and the local-model steps are in [history/roadmap-status-2026.md](history/roadmap-status-2026.md). Documents that cite this file's section 3b, a phase's status or a line number mean that one. Design records are in [adr/](adr/README.md), and the log of decisions is [decisions.md](decisions.md) with [decisions/rows/](decisions/rows/README.md).
+Revision 5, 2026-12-30. This page is the plan and the one place that says what state each part is in. The dated status notes it used to hold, the milestones M0-M10 and the local-model steps are in [history/roadmap-status-2026.md](history/roadmap-status-2026.md). Documents that cite this file's section 3b, a phase's status or a line number mean that one. Design records are in [adr/](adr/README.md), and the log of decisions is [decisions.md](decisions.md) with [decisions/rows/](decisions/rows/README.md).
 
 ## 1. What we are building
 
@@ -50,20 +50,21 @@ Changing the kernel or the supervisor's core means a rebuild and a reboot. A liv
 | **P1** | Agent core: actions, tiers, consent, log, undo | Done 2026-10-27 ([plan](history/p1-agent-core.md)) | |
 | **P2** | Files and storage | Done 2026-11-04 ([plan](history/p2-files-storage.md)) | 25 MB/s against a 50 MB/s target, accepted for v0.1 |
 | **P3** | Desktop | Done 2026-11-03 ([plan](plans/p3-desktop.md)); the taskbar, Start and Kai's pane came later | Clipboard; a choice of keyboard layout |
-| **P4** | Built-in apps and the first release | Partly ([plan](plans/p4-apps.md)) | Signing keys, so v0.1.0 is not out |
-| **P5** | Secure networking | Partly; its plan closed 2026-11-18 ([plan](plans/p5-networking.md)) | Nothing in the OS starts an online install or an update, and the public update site is not live. A model download needs that site too. No built-in app reaches a site; the per-site question for apps is tested only with a test app |
-| **Packages** | `install`, signed packages | Partly ([ADR 0011](adr/0011-packages.md)) | Typed `install` says it does not work yet, and `remove` takes out only an app Kai built. Only the built-in apps, and apps Kai builds, are real packages |
-| **Kai builds apps** | Kai writes a C app on request | Yes ([plan](history/kai-builds-apps.md)) | The app opens once you allow its install, four at a time. It opens again after a restart, but without what was typed in it |
+| **P4** | Built-in apps and the first release | The apps are done; the release is not out ([plan](plans/p4-apps.md)) | Signing keys. Without them a release cannot bring in a model or take an update |
+| **P5** | Secure networking | Partly; its plan closed 2026-11-18 ([plan](plans/p5-networking.md)). Kai reads a web page, and `models download` fetches a model from Hugging Face | Nothing in the OS starts an online install or an online update, and there is no public update site. No built-in app reaches a site; the per-site question for apps is tested only with a test app |
+| **Packages** | `install`, signed packages | Partly ([ADR 0011](adr/0011-packages.md)) | `install` and `remove` work only for an app Kai built, and there is nowhere to install others from. Only the built-in apps, and apps Kai builds, are real packages |
+| **Kai builds apps** | Kai writes a C app on request, and it opens once you allow its install | Done ([plan](history/kai-builds-apps.md)) | Four at a time. Such an app has no network and no files, and after a restart it opens without what was typed in it |
 | **`c>` compiler** | C at the prompt | Done on the console ([ADR 0012](adr/0012-terminal-compiler.md)) | It does not run in the Terminal window |
 | **Agents** | Memory, search, goals, agent packages | Partly ([plan](plans/agents-os.md)) | The agent that runs goals is not started, so the shell says goals do not work. No line of the shipped plan runs an agent package. Search is by keyword until the founder [decides on its model](plans/search-embedding-memory.md) |
 | **P6** | Existing apps and a browser | Not started in the OS | A plan and ADR 0014 are proposed in [#1268](https://github.com/dane1599d/kernel-ai/pull/1268), not approved |
 | **P7** | Real hardware, one PC first | Not started | NVMe, USB and audio drivers run in VMs only. No driver for a real network card, no installer |
-| **P8** | Production: installer, accounts, security review, crash reports | Not started | Signed A/B updates with rollback and weekly fuzzing exist already |
+| **P8** | Production: installer, accounts, security review, crash reports | Not started | A person can already update from an attached disk by typing `update`, and a release that fails gives way to the old one; no update file is published yet. Fuzzing runs weekly |
 
 ## 4. Releases
 
-- **v0.1, "an AI-native OS you can try"**, in a VM: P1-P4 with M10a. v0.1.0-rc.1 came out on 2026-11-14. v0.1.0 is kept on the `release/v0.1` branch and waits on the founder's [key setup](release/root-ceremony.md) and [the checklist](plans/p4-apps.md#35-the-v01-checklist).
-- **v0.2, "the internet and existing apps"**: P5 and P6. `main` has P5 and the newer desktop. Whether v0.2 waits for P6 is open.
+- **v0.1.0-rc.1** came out on 2026-11-14. There will be no v0.1.0: on 2026-12-30 the founder chose one release from `main` in its place ([row](decisions/rows/2026-12-30-one-release-from-main.md)). The branch `release/v0.1` stays as it is.
+- **v0.2.0, the next release**, in a VM: `main` as it is, which is P1-P5 as far as section 3 says, with M10a. It waits on the founder's [key setup](release/root-ceremony.md) and [the checklist](plans/p4-apps.md#35-the-v01-checklist).
+- **P6**, existing apps and a browser, is not in v0.2.0. Its plan is not approved, so no release is set for it.
 - **v0.3, "on real hardware"**: P7 on the founder's PC.
 - **v1.0**: P8 and more hardware.
 

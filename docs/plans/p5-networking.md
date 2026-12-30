@@ -13,7 +13,7 @@ Section 4 lists what the plan decides itself. Section 7 lists the crates, with t
 
 ## 1. Goal and exit
 
-**Goal** (roadmap P5 row): DNS, TLS 1.3 and an HTTP client; verified downloads with resume; in-OS model setup and download (L7 folds in here); network permission per app; network actions in the ask tier. With P6 this is v0.2, "the internet and existing apps".
+**Goal** (roadmap P5 row): DNS, TLS 1.3 and an HTTP client; verified downloads with resume; in-OS model setup and download (L7 folds in here); network permission per app; network actions in the ask tier. What main has of it ships in v0.2.0, without P6 (the founder, 2026-12-30).
 
 What the founder sees at the end of P5, in a VM with a network:
 - **`install weather` reaches the internet.** It fetches the package from the signed repository on GitHub over TLS, checks it, and switches generations; `undo` works as in v0.1.
@@ -36,7 +36,7 @@ What the founder sees at the end of P5, in a VM with a network:
 
 Host gates in CI: hostile tests through `testkit/hostile.rs`, and a fuzz target, for every new parser: the HTTP response reader, chunked encoding, `kai-chunks 1`, and the certificate path through rustls-webpki. The TLS client also runs against a second implementation, `openssl s_server` on the CI host, which runs there and never ships. `cargo deny` gains the approved licences only (section 7).
 
-**Real-model gates, on GitHub only.** P5 changes model input: the open-world rows join the pack, and so does the host table. Task 11's PR runs `fluency-model.yml` (at least 47/50) and `actbench-model.yml`, with S02-1's bait probes added (at most 0 false runs, ADR 0000 §5 P5 row 5). S10-2 runs before v0.2 (section 5). No P5 gate runs a model on the founder's PC.
+**Real-model gates, on GitHub only.** P5 changes model input: the open-world rows join the pack, and so does the host table. Task 11's PR runs `fluency-model.yml` (at least 47/50) and `actbench-model.yml`, with S02-1's bait probes added (at most 0 false runs, ADR 0000 §5 P5 row 5). S10-2 has run (section 11). No P5 gate runs a model on the founder's PC.
 
 ## 2. Entry, and what comes before P5's first PR
 
@@ -120,7 +120,7 @@ Each row is one PR. "Needs" names what must merge first. Sizes are lines with te
 
 - **Lane D**: virtio-net interrupts in place of polling, if P5-S2 shows the 2 ms poll gap limits throughput. `netd` and the real PC's network chip stay P7's (ADR 0007).
 - **Lane V, P6**: the Linux guest's network goes through `vmm`'s virtio-net onto a `NetDest` held by `vmm` (ADR 0006). Not P5's exit.
-- **Model lane**: S10-2 and the index level, before v0.2 (section 5).
+- **Model lane**: S10-2 (run, section 11) and the index level.
 
 ### 3.3 Running sessions in parallel
 
@@ -169,7 +169,7 @@ None runs a model on the founder's PC, and none runs QEMU there.
 | **P5-S1** `tls-nostd` | roadmap P5 | Host tests and a KVM boot case on GitHub Actions; the real hosts are reached only from a GitHub runner | About 1 week | Task 4 | At approval |
 | **P5-S2** `net-throughput` | 0007, 0008 | KVM and TCG boot cases on GitHub Actions against the mock, with added latency | Days | Task 2's buffer sizes; whether lane D's virtio-net interrupts come first | At approval |
 | **S11-3** `model-mirror` | 0011 | A `workflow_dispatch` job with `packages: write` on a GitHub runner; the model is moved and hashed, never run | Days | Task 9's mirror | P5 entry |
-| **S10-2** groups and swap | 0010 | GitHub runner, real model | About 1 week | Whether the index level ships in v0.2 | Before v0.2 |
+| **S10-2** groups and swap | 0010 | GitHub runner, real model | About 1 week | Whether the index level ships | Run 2026-11-25 |
 
 **P5-S1, `tls-nostd`.**
 - **Build:**
@@ -250,7 +250,7 @@ Not adopted: aws-lc-rs and ring, rustls's default providers. Both build C or ass
   - `kai:net` and `fetch` 1,200;
   - grants 600;
   - agents' budgets 500.
-- **Timing:** the roadmap says weeks to months. With N-t and N-k in parallel, P5's length is set by P5-S1, task 4, task 6, then tasks 8-10: **about 8-11 weeks (est.)** from P5's entry. About 3 of those weeks (the spikes, the mock, the HTTP client and TLS's host half) run before entry, beside P3 and P4. P5 is half of v0.2. P6, the long pole of v0.2, sets that release's date, not P5.
+- **Timing:** the roadmap says weeks to months. With N-t and N-k in parallel, P5's length is set by P5-S1, task 4, task 6, then tasks 8-10: **about 8-11 weeks (est.)** from P5's entry. About 3 of those weeks (the spikes, the mock, the HTTP client and TLS's host half) run before entry, beside P3 and P4. v0.2.0 ships what main has of P5, without P6 (the founder, 2026-12-30).
 
 **Start with these two, in parallel, once the plan is approved:**
 1. **P5-S1, then task 7** (session 1). Host-only and GitHub only.
@@ -272,7 +272,7 @@ Not adopted: aws-lc-rs and ring, rustls's default providers. Both build C or ass
 
 ## 10. Deferred, and where it goes
 
-- **P6 (v0.2):** the Linux guest's network through `vmm`; the browser's TLS is Firefox's own, inside the guest.
+- **P6:** the Linux guest's network through `vmm`; the browser's TLS is Firefox's own, inside the guest.
 - **P7 (v0.3):** `netd` in ring 3 for the real network chip (ADR 0007); the stack may move with it.
 - **P8 (v1.0):** a second independent mirror; fuzzing of `kainet` at scale; a security review of the TLS provider and `fetch`; TLS client certificates if accounts need them.
 - **Later, on request:** TLS 1.2, IPv6, the Public Suffix List, an MCP bridge, HTTP/2. (`Hold` for sends was built for the close: task 11.)
@@ -341,8 +341,8 @@ The tasks' own exit checks:
 |---|---|---|
 | P5-S1 `tls-nostd` | Run, passed | rustls 0.23.46 runs without std on our RustCrypto provider (#363, 2026-10-28), and again on `kainet` itself in ring 3 (spike #654, 2026-11-04). Both have decisions rows |
 | P5-S2 `net-throughput` | Run, passed under KVM | It missed its bar at first, at 18.2 MB/s. It has passed since K's virtio-net driver: about 34 MB/s at a 20 ms round trip (run 41962939272). Both have decisions rows. `net-download`'s latest end-to-end figure, after #814, is below |
-| S11-3 `model-mirror` | Not run: due before v0.2 | No result row on main, and no lane holds it. Task 9 (#772) downloads from the pinned Hugging Face revision, which S11-3's fail rule keeps as the source (ADR 0000), so P5 closes without it. The mirror is question 7's privacy step for v0.2 |
-| S10-2 groups and swap | Not run: due before v0.2 | No result row on main. It is the model lane's. It decides whether the index level ships in v0.2, not anything P5 closes on |
+| S11-3 `model-mirror` | Not run | No lane holds it ([row](../decisions/rows/2026-11-10-s11-3-model-mirror-not-run.md)). Task 9 (#772) downloads from the pinned Hugging Face revision, which S11-3's fail rule keeps as the source (ADR 0000), so P5 closes without it. The mirror is question 7's privacy step. Whether v0.2.0 ships with Hugging Face as its only source is the founder's |
+| S10-2 groups and swap | Run 2026-11-25, failed | The index level got 90 of 120 tasks, the flat list 118 ([row](../decisions/rows/2026-12-30-s10-2-groups-result.md)). Nothing P5 closes on |
 
 **A verified download runs well under P5-S2's bar.** P5-S2 measures the network alone, and `net-download` measures the whole download, with its checks, kaifs and the case's faults in the path. The case sets no speed bar.
 - **Before:** 2.66 MB/s over both boots under KVM (#770), with two TLS connections a chunk.
