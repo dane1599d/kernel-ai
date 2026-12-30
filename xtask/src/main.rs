@@ -34,7 +34,6 @@
 //! cargo xtask release notes [REV]   (a Markdown draft of the release notes from the pins; see release_notes.rs)
 //! cargo xtask release check [REV]   (the v0.1 checklist lines a machine checks, each met, missing or the founder's; see release_check.rs)
 //! cargo xtask limine   (fetches and checks Limine's pinned files, for the release's source tarball)
-//! cargo xtask wpt commit | run --wpt DIR [--renderer stub] [--filter PREFIX]... [--limit N] [--out DIR]   (WPT reftests at a pinned commit, P6 G10; web-wpt.yml only; see wpt/mod.rs)
 //!
 //! `test` boots the kernel headless once per test case (boot and memory checks,
 //! page fault, double fault, write-protect, stack overflow, 60 s timer, keyboard,
@@ -112,7 +111,6 @@ mod wit;
 mod wit_tables;
 #[cfg(test)]
 mod workflow_lint;
-mod wpt;
 mod wsl;
 
 use case_disks::{damage_hint, store_model, update_disk, update_image};
@@ -156,7 +154,6 @@ fn main() -> ExitCode {
         Some("wit-check") => wit::main(&args[1..]),
         Some("wit-tables") => wit_tables::main(&args[1..]),
         Some("fs") => fs_tool::main(&args[1..]),
-        Some("wpt") => wpt::main(&args[1..]),
         Some("pkgrepo") => pkgrepo::main(&args[1..]),
         Some("release-image") => release_image::main(&args[1..]),
         Some("image-hashes") => image_hashes::main(&args[1..]),
