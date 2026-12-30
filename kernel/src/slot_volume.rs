@@ -39,20 +39,19 @@ pub fn releases() -> (Option<u32>, Option<u32>) {
 /// The boot disk's GPT GUID, from the file Limine loaded the kernel from;
 /// `None` when it names none.
 pub fn boot_disk() -> Option<diskmap::Guid> {
-    let uuid = crate::EXECUTABLE_FILE
-        .response()?
-        .executable_file()
-        .gpt_disk_uuid;
-    if uuid.is_null() {
-        return None;
-    }
-    // GPT keeps the first three fields little-endian, as Limine reads them.
+    // limine 0.6.5's `File` leaves out the unused word Limine has after
+    // `media_type`, so the GUID starts 4 bytes into its `gpt_disk_uuid`. A
+    // version that puts it right stops the build here.
+    const { assert!(core::mem::offset_of!(limine::file::File, gpt_disk_uuid) == 60) };
+    let file = crate::EXECUTABLE_FILE.response()?.executable_file();
+    let (start, end) = (file.gpt_disk_uuid, file.gpt_part_uuid.a);
+    // The bytes as the GPT has them.
     let mut guid = [0u8; 16];
-    guid[..4].copy_from_slice(&uuid.a.to_le_bytes());
-    guid[4..6].copy_from_slice(&uuid.b.to_le_bytes());
-    guid[6..8].copy_from_slice(&uuid.c.to_le_bytes());
-    guid[8..].copy_from_slice(&uuid.d);
-    Some(diskmap::Guid(guid))
+    guid[..2].copy_from_slice(&start.b.to_le_bytes());
+    guid[2..4].copy_from_slice(&start.c.to_le_bytes());
+    guid[4..12].copy_from_slice(&start.d);
+    guid[12..].copy_from_slice(&end.to_le_bytes());
+    (guid != [0; 16]).then_some(diskmap::Guid(guid))
 }
 
 /// The `release_seq` the `kai-slot 1` record at `boot/slot` in system slot
