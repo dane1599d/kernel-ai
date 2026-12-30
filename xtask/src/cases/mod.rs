@@ -28,6 +28,7 @@ mod pkg;
 pub mod release;
 mod rotate;
 mod search;
+pub(crate) mod shards;
 mod storage;
 mod testcase;
 mod throughput;
@@ -271,6 +272,42 @@ mod tests {
         );
         let any = cases.iter().find(|case| !case.kvm_only).unwrap();
         assert_eq!(tcg_skip(any), None);
+    }
+
+    /// Every case off the TCG shards is here by decision: one that times a
+    /// step TCG cannot keep to, one whose figures mean nothing there, or
+    /// `net-grant` (#972). One added to pass CI fails here.
+    #[test]
+    fn only_these_cases_leave_tcg() {
+        let mut kvm_only: Vec<&str> = test_cases()
+            .iter()
+            .filter(|case| case.kvm_only)
+            .map(|case| case.name)
+            .collect();
+        kvm_only.sort_unstable();
+        let want = [
+            "agent-lease",
+            "appbench",
+            "clock-switch",
+            "desk-perf",
+            "desk-perf-1440",
+            "desk-sends",
+            "net-grant",
+            "net-hold",
+        ];
+        assert_eq!(kvm_only, want);
+    }
+
+    /// The firmware's own path to a SATA disk stays booted: the plain boot,
+    /// the default desktop, and the disk image.
+    #[test]
+    fn some_cases_still_boot_from_sata() {
+        for name in ["boot", "desk-default"] {
+            let cases = test_cases();
+            let case = cases.iter().find(|case| case.name == name).unwrap();
+            assert!(case.sata && !case.slots, "{name}");
+        }
+        assert!(test_cases().iter().any(|case| case.image));
     }
 
     #[test]

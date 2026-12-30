@@ -56,8 +56,12 @@ pub struct TestCase {
     /// case also fails if the mock gets any request while it runs.
     pub server: bool,
     /// The case boots under KVM only: a step it times (an `undo` within a
-    /// 5 s hold) would flake under TCG's emulation.
+    /// 5 s hold) would flake under TCG's emulation, or what it measures means
+    /// nothing there.
     pub kvm_only: bool,
+    /// Boot the directory ESP from q35's emulated SATA disk. Every other case
+    /// has it on virtio-blk, which the firmware reads several times faster.
+    pub sata: bool,
     /// Guest memory in MiB when the case needs more than its disk does (`bigmap`
     /// needs RAM above 4 GiB); `--mem` still wins if larger.
     pub memory_mib: Option<u64>,
@@ -305,6 +309,7 @@ pub(crate) const fn case(name: &'static str, cmdline: &'static str) -> TestCase 
         iommu: false,
         iommu_platform: false,
         kvm_only: false,
+        sata: false,
         nvme: false,
         four_k: false,
         boot_nvme: false,

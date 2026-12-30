@@ -328,22 +328,19 @@ fn execute(options: &Options) -> Result<(), String> {
     } else {
         cases::test_cases()
     };
-    let cases = cases
+    // A case that times a step boots only where it runs at speed, and the run
+    // says it left it out.
+    let cases = cases.into_iter().filter(|case| {
+        let skip = (accel == Accel::Tcg)
+            .then(|| cases::tcg_skip(case))
+            .flatten();
+        if let Some(line) = &skip {
+            println!("{line}");
+        }
+        skip.is_none()
+    });
+    let cases = cases::shards::deal(cases.collect(), options.shard, accel)
         .into_iter()
-        .enumerate()
-        .filter(|&(index, _)| options::in_shard(options.shard, index))
-        .map(|(_, case)| case)
-        // A case that times a step boots only where it runs at speed, and
-        // the run says it left it out.
-        .filter(|case| {
-            let skip = (accel == Accel::Tcg)
-                .then(|| cases::tcg_skip(case))
-                .flatten();
-            if let Some(line) = &skip {
-                println!("{line}");
-            }
-            skip.is_none()
-        })
         // `XTASK_CASE=name` boots only that case, which may be one booted only
         // when named (the screenshot tour).
         .chain(match env::var("XTASK_CASE") {
@@ -573,6 +570,8 @@ fn execute(options: &Options) -> Result<(), String> {
             }
             if case.image {
                 qemu::boot_from_image(&mut args, &esp, &target_dir)?;
+            } else if !case.slots && !case.sata {
+                qemu::esp_on_virtio(&mut args)?;
             }
             if case.slots {
                 qemu::boot_from_slots(
