@@ -81,7 +81,7 @@ fn volume_sha256(disk: &mut FileDisk, lba: u64) -> [u8; 32] {
 }
 
 /// An install with an id lays out the disk as a release image with that id
-/// does, GUIDs and all; only kai-data takes the target's rest.
+/// does, GUIDs and all, on a target of the image's size.
 #[test]
 fn an_install_lays_out_as_a_release_image_with_its_id() {
     let esp = fake_esp("install-layout");
@@ -104,15 +104,15 @@ fn an_install_lays_out_as_a_release_image_with_its_id() {
     };
     let plan = installer::plan(target, source, &installer::Current::Blank).unwrap();
     assert_eq!(plan.disk_guid, release.disk_guid);
-    for (n, (want, got)) in release.partitions.iter().zip(&plan.parts).enumerate() {
+    assert_eq!(release.partitions.len(), plan.parts.len());
+    for (want, got) in release.partitions.iter().zip(&plan.parts) {
         assert_eq!(
-            (want.kind, want.guid, want.first),
-            (got.kind, got.guid, got.first)
+            (want.kind, want.guid, want.first, want.last),
+            (got.kind, got.guid, got.first, got.last),
+            "{}",
+            want.name
         );
         assert_eq!(want.name, got.name);
-        if n < 4 {
-            assert_eq!(want.last, got.last, "{}", want.name);
-        }
     }
     fs::remove_dir_all(&esp).unwrap();
 }
@@ -159,7 +159,7 @@ fn an_install_from_a_release_disk_reads_back_and_checks() {
     let got = installer::current(&mut target).gpt().unwrap();
     assert!(!got.from_backup);
     assert_eq!(got.disk_guid, plan.disk_guid);
-    assert_eq!(got.partitions.len(), 5);
+    assert_eq!(got.partitions.len(), 6);
     let a = got.find(diskmap::KAI_A_TYPE).unwrap().first;
     assert_eq!(volume_sha256(&mut target, a), committed.sha256);
     crate::fs_tool::main(&["check".into(), to.display().to_string()]).unwrap();

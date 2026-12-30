@@ -1,10 +1,10 @@
 //! `cargo xtask release-image [--image-id SEED] [--out PATH]` (ADR 0009 D7, ADR 0008 section 8;
 //! measured by spike S09-1 with S08-2): the release-profile slot disk a `v*`
-//! tag ships (ESP, `kai-r`, `kai-a`, `kai-b` and an empty `kai-data`,
-//! `image/slots.rs`), with no model
-//! and an empty command line, each slot holding release `release/seq`, and its
-//! size and SHA-256. It holds only the programs and components the shipped plan
-//! can start (`components::shipped`), and the kernel stripped. Two runners that
+//! tag ships (ESP, `kai-r`, `kai-a`, `kai-b`, an empty `kai-data` and an
+//! unwritten `kai-cache`, `image/slots.rs`), with no model and an empty command
+//! line, each slot holding release `release/seq`, and its size and SHA-256. It
+//! holds only the programs and components the shipped plan can start
+//! (`components::shipped`), and the kernel stripped. Two runners that
 //! print the same hash have built the same image. `release/seq` is the committed
 //! `release_seq` (ADR 0008 §2): it only rises, and `release.yml` refuses a tag
 //! whose number is not above the last. `NOTICES.txt` is written beside it,
@@ -122,6 +122,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     println!("xtask: release_seq {release_seq}");
     println!("xtask: image id {image_id}");
     println!("xtask: kai-data {data_mib} MiB, partition 5");
+    println!("xtask: kai-cache {} MiB, partition 6", installer::CACHE_MIB);
     let notices = out.with_file_name(crate::notices::FILE);
     esp::copy(&esp_dir.join(crate::notices::FILE), &notices)?;
     println!("xtask: release image {}", out.display());
