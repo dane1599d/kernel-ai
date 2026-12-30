@@ -114,8 +114,15 @@ fn base() -> Rc<Base> {
     })
 }
 
+/// Crashes libFuzzer found. Each signs the volume table's one leaf with a lower
+/// item count (4, then 3), which loses `home` and `models`; `check` passed it.
+pub const CUT_SHORT: [&[u8]; 2] = [
+    &[1, 8, 1, 0, 0x30, 0, 4, 0],
+    &[0xDD, 0xFF, 0xFF, 0xFF, 1, 0, 8, 2, 0, 0x23, 3],
+];
+
 /// The corpus to start from: the sample as a raw disk, and as edits that
-/// change nothing, signed and unsigned.
+/// change nothing, signed and unsigned; and [`CUT_SHORT`].
 pub fn seeds() -> Vec<Vec<u8>> {
     let disk = base().disk.clone();
     let mut raw = vec![0];
@@ -126,11 +133,13 @@ pub fn seeds() -> Vec<Vec<u8>> {
         raw.truncate(raw.len() - BLOCK);
     }
     let no_op = [0u8, 0, 0, 0];
-    vec![
+    let mut seeds = vec![
         raw,
         [&[EDITS][..], &no_op].concat(),
         [&[EDITS | FLIP][..], &no_op].concat(),
-    ]
+    ];
+    seeds.extend(CUT_SHORT.map(<[u8]>::to_vec));
+    seeds
 }
 
 pub fn kaifs_image(data: &[u8]) {
@@ -171,7 +180,7 @@ fn raw(bytes: &[u8], sign: bool) -> MemDisk {
     disk
 }
 
-fn edited(mut rest: &[u8], sign: bool) -> (MemDisk, Vec<Vec<u8>>) {
+pub fn edited(mut rest: &[u8], sign: bool) -> (MemDisk, Vec<Vec<u8>>) {
     let base = base();
     let (mut disk, mut map) = (base.disk.clone(), base.map.clone());
     let slots: BTreeSet<u64> = format::all_slots(BLOCKS).collect();

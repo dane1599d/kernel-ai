@@ -551,8 +551,23 @@ fn the_kaifs_image_body_answers_or_refuses_hostile_images_within_their_size() {
     eprintln!("kaifs_image: at most {most} bytes at once");
 }
 
+/// A node whose item count was lowered still reads, without its last items:
+/// `check` must see that something is gone.
+#[test]
+fn a_node_cut_short_does_not_check() {
+    use kaifs::Fs;
+    use kaifs::check::{Cache, check};
+    for input in image::CUT_SHORT {
+        let (disk, _) = image::edited(&input[1..], true);
+        let mut fs = Fs::mount(disk).unwrap();
+        assert_eq!(fs.volumes(), [(1, "system".to_string())]);
+        let why = check(&mut fs, &mut Cache::default()).unwrap_err();
+        assert!(why.contains("bytes its items do not account for"), "{why}");
+    }
+}
+
 /// Writes the `kaifs_image` target's seeds, one file each, to
-/// `$FUZZ_SEED_DIR/kaifs_image/`: the sample disk raw, and as edits that change nothing, signed and not.
+/// `$FUZZ_SEED_DIR/kaifs_image/`: what [`image::seeds`] gives.
 #[test]
 #[ignore = "writes the fuzz corpus; run by the fuzz workflow"]
 fn write_fuzz_seeds() {
