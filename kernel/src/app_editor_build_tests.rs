@@ -80,7 +80,7 @@ pub fn check() -> Result<(), &'static str> {
     // The marker is durable once written, but `pkg` syncs it next, and an action of
     // the kernel's begun first would make that sync Busy.
     threads::sleep_ms(SYNC_MS);
-    write_sources()?;
+    write_sources(&["hello"])?;
     desktop_and_editor()?;
     log!(
         "app-editor-build: the editor says {}",

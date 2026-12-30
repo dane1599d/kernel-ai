@@ -1,6 +1,7 @@
 //! The self-test a kernel command line names.
 
 use super::{ActCase, SelfTest};
+use crate::app_build_tests::Boot as AppBuild;
 
 const DEFAULT_STORM_SECONDS: u64 = 60;
 
@@ -37,8 +38,9 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=agent-net-fetch" => Some(SelfTest::AgentNetFetch),
             "test=agent-pkg-install" => Some(SelfTest::AgentPkgInstall),
             "test=agent-mirror-install" => Some(SelfTest::AgentMirrorInstall),
-            "test=app-build" => Some(SelfTest::AppBuild { deny: false }),
-            "test=app-build-deny" => Some(SelfTest::AppBuild { deny: true }),
+            "test=app-build" => Some(SelfTest::AppBuild(AppBuild::Allow)),
+            "test=app-build-again" => Some(SelfTest::AppBuild(AppBuild::Again)),
+            "test=app-build-deny" => Some(SelfTest::AppBuild(AppBuild::Deny)),
             "test=scripts" => Some(SelfTest::Scripts),
             "test=act-plain" => Some(SelfTest::Act(ActCase::Plain)),
             "test=act-run" => Some(SelfTest::Act(ActCase::Run)),

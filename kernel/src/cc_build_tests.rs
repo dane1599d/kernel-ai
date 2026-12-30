@@ -98,7 +98,7 @@ pub fn check() -> Result<(), &'static str> {
     // The marker is durable once written, but `pkg` syncs it next, and an
     // action of the kernel's begun first would make that sync Busy.
     threads::sleep_ms(SYNC_MS);
-    write_sources()?;
+    write_sources(&[NAME])?;
     start()?;
     let first = line("cc build hello")?;
     if !first.starts_with("ok built hello 0.0.1 (") || !first.ends_with("as generation 2. undo") {
@@ -164,17 +164,18 @@ fn line(text: &str) -> Result<String, &'static str> {
     Ok(String::from_utf8_lossy(&reply).into_owned())
 }
 
-/// `/home/user/c/hello/hello.c`, in one action.
-pub(crate) fn write_sources() -> Result<(), &'static str> {
+/// `/home/user/c/<name>/<name>.c` for each of `names`, in one action.
+pub(crate) fn write_sources(names: &[&str]) -> Result<(), &'static str> {
     let home = kabi::fs::HOME_USER;
     let done = |reply: Reply| match reply {
         Reply::Done => Ok(()),
         _ => Err("c-build: fs refused a request"),
     };
     done(ask(home, Request::Begin { action: 13 })?)?;
-    for folder in ["c", "c/hello"] {
+    let folders = names.iter().map(|name| format!("c/{name}"));
+    for folder in core::iter::once(String::from("c")).chain(folders) {
         let open = Request::Open {
-            path: folder.into(),
+            path: folder,
             rights: (Rights::READ | Rights::ENUMERATE).bits(),
             how: How::Mkdir,
         };
@@ -182,19 +183,21 @@ pub(crate) fn write_sources() -> Result<(), &'static str> {
             return Err("c-build: a folder cannot be made");
         }
     }
-    let open = Request::Open {
-        path: "c/hello/hello.c".into(),
-        rights: (Rights::READ | Rights::WRITE).bits(),
-        how: How::CreateFile,
-    };
-    let Reply::Opened(_, file) = ask(home, open)? else {
-        return Err("c-build: hello.c cannot be made");
-    };
-    let write = Request::Write {
-        off: 0,
-        data: SOURCE.as_bytes().to_vec(),
-    };
-    done(ask(file, write)?)?;
+    for name in names {
+        let open = Request::Open {
+            path: format!("c/{name}/{name}.c"),
+            rights: (Rights::READ | Rights::WRITE).bits(),
+            how: How::CreateFile,
+        };
+        let Reply::Opened(_, file) = ask(home, open)? else {
+            return Err("c-build: a source cannot be made");
+        };
+        let write = Request::Write {
+            off: 0,
+            data: SOURCE.as_bytes().to_vec(),
+        };
+        done(ask(file, write)?)?;
+    }
     match ask(home, Request::Commit)? {
         Reply::Committed { .. } => Ok(()),
         _ => Err("c-build: the sources did not commit"),

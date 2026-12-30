@@ -149,15 +149,15 @@ pub(super) const CASES: &[TestCase] = &[
         ],
         ..case("desk-no-memory", "test=desk-no-memory")
     },
-    // The same system asked for a goal, an install and an app: its plan runs
-    // no `goals`, installs nothing and has no `start=pkg` line, so each answer
-    // says so at once. The mock model picks the rows.
+    // The same system asked for a goal, an install and a remove of an image
+    // package: its plan runs no `goals` and nothing installs a package, so each
+    // answer says so at once. The mock model picks the goal's row.
     TestCase {
         server: true,
         data: Some(VIRTIO),
         memory_mib: Some(2048),
         expect: &[
-            "desk-honest: a goal, an install and an app were each refused with why, with no card and nothing recorded as done",
+            "desk-honest: a goal, an install and a remove were each refused with why, with no card and nothing recorded as done",
         ],
         ..case("desk-honest", "test=desk-honest")
     },

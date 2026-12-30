@@ -1,7 +1,8 @@
-//! `test=app-build` and `test=app-build-deny` ("Kai builds apps", end to end
-//! with the mock model): a typed line builds an app in the background, its
-//! install card wakes the terminal by itself, and the person's key on
-//! `desktop`'s card decides.
+//! `test=app-build`, `test=app-build-again` and `test=app-build-deny` ("Kai
+//! builds apps", end to end with the mock model): a typed line builds an app in
+//! the background, its install card wakes the terminal by itself, and the
+//! person's key on `desktop`'s card decides. The first two boot the shipped
+//! plan, with no line of the case's own.
 //!
 //! 1. "build me an app called shopping": the mock model's act answer is
 //!    `app_build("shopping", "a shopping list")` (`xtask/src/mock_llm/acts.rs`).
@@ -16,11 +17,17 @@
 //!    ...)`. Packages are still generation 1.
 //! 3. `app-build`: the host's `y` on the card (the case logs `ready for
 //!    keys`) is the person's Allow. `pkg` installs the build's exact bytes from
-//!    `local` as generation 2 and starts the app on its `start=pkg` line
-//!    ([`SHOPPING`]), and its window, "Shopping", opens. `undo` puts packages
-//!    back to generation 1, which ends the app; the source stays.
-//! 4. `app-build-deny`: the host's `n` is the person's Deny. Nothing starts,
-//!    packages stay at generation 1, and the source stays.
+//!    `local` as generation 2 and starts the app on the plan's `start=local`
+//!    line, and its window, "Shopping", opens. `undo` puts packages back to
+//!    generation 1, which ends the app; the source stays. Then `cc build`
+//!    fills the line with [`APPS`]: one named like a service of the system's
+//!    and a fifth are each refused with what to do, and nothing of them runs.
+//! 4. `app-build-again`, the next boot on that disk: the four start by
+//!    themselves. `remove chess` ends chess, and `undo` starts it again.
+//! 5. `app-build-deny`: the host's `n` is the person's Deny. Nothing starts,
+//!    packages stay at generation 1, and the source stays. Its plan has the
+//!    `start=local` line and none for the image's packages, which the
+//!    repository signed: none of them starts on it.
 //!
 //! The host checks comphost's, `desktop`'s and `pkg`'s lines.
 
@@ -40,10 +47,13 @@ use kabi::handle::Rights;
 // consent reads the noun "list" as asking to be told (#1214, held).
 const LINE: &str = "build me an app called shopping";
 const NAME: &str = "shopping";
-/// The built app's plan line: a window app `pkg` starts, as `c-build`'s
-/// `hello` is. With no `start=pkg` line, the supervisor refuses `pkg`'s
-/// `run` for it.
-const SHOPPING: &str = "shopping program=comphost caps=serve+component+call uses=desktop pages=8192 stack_pages=512 burst_ms=20000 start=pkg";
+/// As many apps as the `start=local` line takes, built after the undo.
+const APPS: [&str; supervise::MAX_LOCAL] = ["chess", "snake", "dice", "sudoku"];
+/// Two it refuses, each with the words that say what to do.
+const REFUSED: [(&str, &str); 2] = [
+    ("pkgs", "give the app another name"),
+    ("puzzle", "remove one first"),
+];
 /// What the mock's source holds, read back at the end.
 const SOURCE_MARK: &str = "const char TITLE[] = \"Shopping\";";
 /// Longest wait for a step that is not a build: `desktop`, the card's answer,
@@ -53,29 +63,42 @@ const STEP_MS: u64 = 120_000;
 const QUIET_MS: u64 = 10_000;
 const POLL_MS: u64 = 50;
 
-/// `pkg`'s image step and `fs`, the model, `cc`, `desktop` with its card, the
-/// built app's line, and the shell with `updated` just before it, started on
-/// demand, with routes to `desktop` and `pkg`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boot {
+    Allow,
+    Again,
+    Deny,
+}
+
+/// `app-build-deny`'s: `pkg`'s image step and `fs`, the model, `cc`, `desktop`
+/// with its card, the line built apps run on, and the shell with `updated`
+/// just before it, started on demand, with routes to `desktop` and `pkg`.
 pub fn plan() -> String {
     format!(
-        "{}\n{}\n{}\n{DESK}\n{SHOPPING}\n{}",
+        "{}\n{}\n{}\n{DESK}\n{}\n{}",
         crate::pkg_tests::plan(Step::Image),
         crate::llm::plan_line(),
         kabi::plan::CC,
+        kabi::plan::system::LOCAL_APPS,
         kabi::plan::with_updated(kabi::plan::SHELL_DESK_BUILD, kabi::plan::ON_DEMAND),
     )
 }
 
-pub fn check(deny: bool) -> Result<(), &'static str> {
-    let case = match deny {
-        true => "app-build-deny",
-        false => "app-build",
+pub fn check(boot: Boot) -> Result<(), &'static str> {
+    let case = match boot {
+        Boot::Allow => "app-build",
+        Boot::Again => return again("app-build-again"),
+        Boot::Deny => "app-build-deny",
     };
-    wait_for(&format!("case/{}.done", Step::Image.name()))
-        .map_err(|_| "app-build: pkg did not finish its image step")?;
-    // The marker is durable once written, but `pkg` syncs it next, and an
-    // action of the kernel's begun first would make that sync Busy.
-    threads::sleep_ms(SYNC_MS);
+    if boot == Boot::Allow {
+        crate::default_tests::system_up()?;
+    } else {
+        wait_for(&format!("case/{}.done", Step::Image.name()))
+            .map_err(|_| "app-build: pkg did not finish its image step")?;
+        // The marker is durable once written, but `pkg` syncs it next, and an
+        // action of the kernel's begun first would make that sync Busy.
+        threads::sleep_ms(SYNC_MS);
+    }
     threads::spawn("terminal", terminal::run, 0)?;
     until(case, "desktop to read its ask box", STEP_MS, || {
         claim::showing() && ask_box::alive()
@@ -84,10 +107,11 @@ pub fn check(deny: bool) -> Result<(), &'static str> {
         ipc::server_of("shell").is_some()
     })?;
     build(case)?;
-    match deny {
-        true => denied(case),
-        false => allowed(case),
+    if boot == Boot::Deny {
+        return denied(case);
     }
+    allowed(case)?;
+    full(case)
 }
 
 /// The line, the build in the background, and its install card on
@@ -154,6 +178,70 @@ fn allowed(case: &str) -> Result<(), &'static str> {
     source_stays(case)?;
     log!("{case}: undo removed {NAME}, and its source stays in /home/user/apps/{NAME}/");
     Ok(())
+}
+
+/// The line takes [`APPS`] and neither of [`REFUSED`].
+fn full(case: &str) -> Result<(), &'static str> {
+    let refused = REFUSED.map(|(name, _)| name);
+    crate::cc_build_tests::write_sources(&[&APPS[..], &refused].concat())?;
+    for name in APPS {
+        let built = line(case, &format!("cc build {name}"))?;
+        if !built.starts_with("ok ") || built.contains("did not start") {
+            log!("{case}: cc build {name}: {built:?}");
+            return Err("app-build: an app was not installed and started");
+        }
+        runs(case, name)?;
+    }
+    let before = generation()?;
+    for (name, why) in REFUSED {
+        let said = line(case, &format!("cc build {name}"))?;
+        if !said.starts_with("err ") || !said.contains(why) {
+            log!("{case}: cc build {name}: {said:?}");
+            return Err("app-build: an app that may not run was not refused with why");
+        }
+        if generation()? != before || !process::named(name).is_empty() {
+            return Err("app-build: a refused app was installed or runs");
+        }
+    }
+    log!(
+        "{case}: four built apps run, and a fifth and one named like pkg were refused with what to do"
+    );
+    Ok(())
+}
+
+/// The boot after [`full`]'s.
+fn again(case: &str) -> Result<(), &'static str> {
+    until(case, "the shell", STEP_MS, || {
+        ipc::server_of("shell").is_some()
+    })?;
+    for name in APPS {
+        runs(case, name)?;
+    }
+    log!("{case}: the four apps installed before the reboot run again");
+    let name = APPS[0];
+    let removed = line(case, &format!("remove {name}"))?;
+    if !removed.starts_with(&format!("ok Removed {name}: it is closed")) {
+        log!("{case}: remove {name}: {removed:?}");
+        return Err("app-build: remove did not take the app out");
+    }
+    until(case, "the removed app to end", STEP_MS, || {
+        process::named(name).is_empty()
+    })?;
+    let undone = line(case, "undo")?;
+    if !undone.contains("packages back to generation ") {
+        log!("{case}: undo: {undone:?}");
+        return Err("app-build: undo did not bring the removed app back");
+    }
+    runs(case, name)?;
+    log!("{case}: remove ended {name}, and undo started it again");
+    Ok(())
+}
+
+/// Waits until built app `name` serves.
+fn runs(case: &str, name: &str) -> Result<(), &'static str> {
+    until(case, "a built app to serve", STEP_MS, || {
+        ipc::server_of(name).is_some()
+    })
 }
 
 /// `n` on the card: nothing starts, and packages stay at generation 1.
