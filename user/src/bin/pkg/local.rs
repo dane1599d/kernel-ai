@@ -153,6 +153,7 @@ pub(crate) fn not_started_here(
         supervise::NOT_FROM_PKG => Ok(Some("its plan line runs the image's version")),
         supervise::NOT_PLANNED => Ok(Some(NO_SERVICE)),
         supervise::RESERVED => Ok(supervise::RESERVED.strip_prefix("err ")),
+        supervise::BAD_PART => Ok(supervise::BAD_PART.strip_prefix("err ")),
         supervise::FULL => Ok(supervise::FULL.strip_prefix("err ")),
         other => Err(format!(
             "the supervisor refused {service}'s may-run: {other}"

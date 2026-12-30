@@ -254,6 +254,25 @@ fn an_app_that_could_not_open_is_refused_with_what_to_do() {
     assert!(host.written.get() > 0, "timer's next version was refused");
 }
 
+/// A name `cc` and the package store would refuse is said first too: no round
+/// of the model's could mend it.
+#[test]
+fn a_name_that_cannot_be_built_is_refused_before_the_model_writes() {
+    for name in ["memory", "my-2048"] {
+        let (host, mut shell) = planned(true, "");
+        let mut call = app();
+        call.arguments.insert("name".into(), name.into());
+        let reply = said(&host, &mut shell, "make me a game to play", call);
+        assert!(
+            !reply.ok
+                && reply.text.starts_with(&format!("{name}: "))
+                && reply.text.ends_with("give the app another name"),
+            "{reply:?}"
+        );
+        untouched(&host, &mut shell, name);
+    }
+}
+
 /// A name no app may have gets the rule for one, not a word on what this
 /// version cannot do, and a placeholder for a name gets the question.
 #[test]

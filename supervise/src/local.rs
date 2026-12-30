@@ -16,6 +16,10 @@ pub const RESERVED: &str =
     "err that name is one of Kernel AI's own, or too close to one: give the app another name";
 /// The answer to a name no package may have (`kabi::pkgname::RULE`).
 pub const BAD_NAME: &str = "err an app's name is 2-12 of a-z, 0-9 and -, starting with a letter";
+/// The answer to a name `cc` cannot build, though a package may have it: it
+/// names the app's WIT world too (`livecore::manifest::kebab`).
+pub const BAD_PART: &str =
+    "err each part of an app's name between dashes starts with a letter: give the app another name";
 /// The answer to one app more than [`MAX_LOCAL`].
 pub const FULL: &str = "err this system runs at most 4 apps built here: remove one first";
 /// The answer to a `run-local` of an app that stays closed ([`stays_down`]).
@@ -110,15 +114,18 @@ fn glance(name: &str) -> String {
     }
 }
 
-/// Whether `name` starts or ends with the product's: `kaii`, `my-ka1`.
+/// Whether a word of `name` starts or ends with the product's, or its words
+/// spell it: `kaii`, `my-ka1`, `k-ai`, and not `task-ai`.
 fn says_kai(name: &str) -> bool {
-    let name = name.replace('-', "").replace('1', "i").replace('4', "a");
-    name.starts_with("kai") || name.ends_with("kai")
+    let name = name.replace('1', "i").replace('4', "a");
+    let words: Vec<&str> = name.split('-').collect();
+    (0..words.len()).any(|at| words[at].ends_with("kai") || words[at..].concat().starts_with("kai"))
 }
 
 /// Whether an app built here may be called `name`: a package's name that no
 /// one could take for a `planned` service or its program, a system window, a
-/// built-in agent, a goal or Kai.
+/// built-in agent, a goal or Kai, and no group of the OS's rows, which neither
+/// `cc` nor the package store takes.
 fn may_be_called<'a>(name: &str, planned: impl Iterator<Item = &'a ServiceSpec>) -> bool {
     let plain = |name: &'a str| name.strip_suffix("-window").unwrap_or(name);
     let own = planned
@@ -128,10 +135,13 @@ fn may_be_called<'a>(name: &str, planned: impl Iterator<Item = &'a ServiceSpec>)
         .chain(kabi::handle::agent::BUILTIN.map(|(agent, ..)| agent))
         .map(glance)
         .collect::<Vec<_>>();
-    // `notes-2`, `notes-app` and `notesapp` are read as Notes too.
-    let short = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-');
+    // `notes-2`, `notes-app` and `notes2app` are read as Notes too.
+    let tail = |c: char| c.is_ascii_digit() || c == '-';
+    let short = name.trim_end_matches(tail);
     let short = short.strip_suffix("app").unwrap_or(short);
+    let short = short.trim_end_matches(tail);
     kabi::pkgname::is_valid(name)
+        && !agentabi::is_reserved(name)
         && !name.ends_with("-window")
         && !["goal-", "agent-"].iter().any(|own| name.starts_with(own))
         && ![name, short]
@@ -166,6 +176,7 @@ pub fn check_run_local(
         true if name.is_empty() => Ok(None),
         true if !kabi::pkgname::is_valid(name) => Err(BAD_NAME),
         true if !may_be_called(name, services.iter().map(|(spec, _)| *spec)) => Err(RESERVED),
+        true if !livecore::manifest::kebab(name) => Err(BAD_PART),
         true if apps.count() >= MAX_LOCAL => Err(FULL),
         true => Ok(None),
     }
@@ -381,6 +392,8 @@ mod tests {
             "notes-2",
             "notes-app",
             "notesapp",
+            "notes2app",
+            "notes-2-app",
             "n0tes",
             "notes-window",
             "editor",
@@ -400,6 +413,8 @@ mod tests {
             "ka12",
             "ask-kai",
             "my-kai-app",
+            "k-ai",
+            "k-ai-timer",
             "goal",
             "goal-1",
             "goals",
@@ -418,8 +433,16 @@ mod tests {
             "permission",
             "security",
             "allow",
+            "memory",
+            "media",
+            "browser",
+            "power",
+            "set",
         ] {
             assert_eq!(asked(name, &held, PKG), Err(RESERVED), "{name}");
+        }
+        for name in ["my-2048", "top-10", "to--do", "todo-"] {
+            assert_eq!(asked(name, &held, PKG), Err(BAD_PART), "{name}");
         }
         for name in ["Timer", "a", "toolongforapp", "to do", "on-this-device"] {
             assert_eq!(asked(name, &held, PKG), Err(BAD_NAME), "{name}");
@@ -434,6 +457,10 @@ mod tests {
             "kalender",
             "whatsapp",
             "goalie",
+            "task-ai",
+            "book-ai",
+            "talk-ai",
+            "my2048",
         ] {
             assert_eq!(asked(name, &held, PKG), Ok(None), "{name}");
         }
