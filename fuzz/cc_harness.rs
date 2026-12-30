@@ -20,7 +20,7 @@
 use std::cell::OnceCell;
 
 use promptcore::wire::{Record, Reply, Request, parse_reply};
-use promptcore::{Defs, Mode, open};
+use promptcore::{Defs, MAX_REPEATED, Mode, open};
 
 /// A request that reads gives back the same text.
 pub fn request(bytes: &[u8]) {
@@ -61,7 +61,11 @@ pub fn session() -> Defs {
     defs
 }
 
-/// An entry is prepared or refused in each mode; what is prepared stays within
+/// A crash libFuzzer found: one type name of 52 bytes for 20 names, more text
+/// than [`entry`] allowed while it took the unit for linear in the entry.
+pub const MANY_NAMES: &str = "typedefyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy else#deo n,nn,nnn,n,ne n,n,o n,ndouble,n,no n,n,nnn,n,n n,n,o n,n,nnn,n,nn nl";
+
+/// An entry is prepared or refused in each mode; what is prepared is bounded by
 /// the entry's size.
 pub fn entry(defs: &Defs, bytes: &[u8]) {
     let Ok(text) = core::str::from_utf8(bytes) else {
@@ -70,10 +74,16 @@ pub fn entry(defs: &Defs, bytes: &[u8]) {
     let _ = open(text);
     for mode in [Mode::Eval, Mode::Replay] {
         if let Ok(p) = defs.prepare(9, text, mode) {
-            // The unit is the prelude, the entry's text a few times over, and
-            // fixed wrappers.
+            // The unit is the prelude, the entry's text a few times over, fixed
+            // wrappers, and each declaration's type once for each of its names.
+            // A type of S bytes and N names, two bytes each with their commas,
+            // take S + 2N of the entry, so S * N is at most an eighth of its
+            // length squared; a quarter allows for spaces `split` adds, and
+            // promptcore refuses more than MAX_REPEATED.
             let prelude = defs.prelude(&[]).len();
-            assert!(p.source.len() <= 64 + prelude + 8 * text.len(), "{text:?}");
+            let repeated = (text.len() * text.len() / 4).min(MAX_REPEATED);
+            let most = 64 + prelude + 8 * text.len() + repeated;
+            assert!(p.source.len() <= most, "{text:?}");
             assert!(p.defs.len() <= text.len());
         }
     }
