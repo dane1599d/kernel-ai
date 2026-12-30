@@ -3,11 +3,13 @@
 //! tag ships (ESP, `kai-r`, `kai-a`, `kai-b` and an empty `kai-data`,
 //! `image/slots.rs`), with no model
 //! and an empty command line, each slot holding release `release/seq`, and its
-//! size and SHA-256. Two runners that print the same hash have built the same
-//! image. `release/seq` is the committed `release_seq` (ADR 0008 §2): it only
-//! rises, and `release.yml` refuses a tag whose number is not above the last.
-//! `NOTICES.txt` is written beside it, byte-identical to the image's copy, as
-//! the release's second asset. `release.yml` runs it.
+//! size and SHA-256. It holds only the programs and components the shipped plan
+//! can start (`components::shipped`), and the kernel stripped. Two runners that
+//! print the same hash have built the same image. `release/seq` is the committed
+//! `release_seq` (ADR 0008 §2): it only rises, and `release.yml` refuses a tag
+//! whose number is not above the last. `NOTICES.txt` is written beside it,
+//! byte-identical to the image's copy, as the release's second asset.
+//! `release.yml` runs it.
 //!
 //! When `release/pkgrepo/` is committed (P4 task 18's interim key files,
 //! `release_repo`), the image carries it as `pkgrepo/`, checked first: its
@@ -74,7 +76,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let options = options::parse_args(&["build".into(), "--release".into()])?;
     let kernel = crate::build_kernel(&root, &options)?;
     floatguard::check(&kernel)?;
-    let programs = userbuild::build_user(&root, &options)?;
+    let programs = userbuild::build_shipped(&root, &options)?;
     let target_dir = root.join("target");
     let mut modules = esp::boot_modules(&kernel, &programs, &root)?;
     let versions = components::build(&root)?;
@@ -84,7 +86,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
     let targets = crate::release_repo::packages::pack(&root, &versions)?;
     let packages = crate::release_repo::packages::built(&targets);
     modules.extend(versions);
-    // Nothing that exists to be driven by a boot case ships.
+    // Nothing the shipped plan cannot start ships.
     components::check_no_test_only(&modules)?;
     let release_seq = release_seq(&root)?;
     let record = image::slots::slot_record(&root, release_seq)?;

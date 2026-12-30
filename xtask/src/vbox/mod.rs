@@ -150,7 +150,7 @@ pub fn main(args: &[String]) -> Result<(), String> {
         .as_ref()
         .map_or_else(String::new, disk::ModelDisk::cmdline);
     let cmdline = format!("{CLOCK} {STAMPS} {model_words} {}", args.cmdline);
-    let esp = build_esp(&cmdline)?;
+    let esp = build_esp(&cmdline, args.powercut)?;
     let raw = dir.join("kai-os.img");
     let bytes = image::build(&esp, &raw)?;
     println!("xtask: boot image {} ({} MiB)", raw.display(), bytes >> 20);
@@ -228,13 +228,17 @@ fn model_path(model: &Model) -> Result<Option<PathBuf>, String> {
 }
 
 /// Builds the release kernel, the programs and the components, and lays out the
-/// directory ESP the image is made from.
-fn build_esp(cmdline: &str) -> Result<PathBuf, String> {
+/// directory ESP the image is made from: what a release ships, or with
+/// `powercut` the test programs too, whose `filecheck` writes the churn.
+fn build_esp(cmdline: &str, powercut: bool) -> Result<PathBuf, String> {
     let root = crate::workspace_root();
     let options = options::parse_args(&["build".into(), "--release".into()])?;
     let kernel = crate::build_kernel(&root, &options)?;
     floatguard::check(&kernel)?;
-    let programs = userbuild::build_user(&root, &options)?;
+    let programs = match powercut {
+        true => userbuild::build_user(&root, &options)?,
+        false => userbuild::build_shipped(&root, &options)?,
+    };
     let target_dir = root.join("target");
     let mut modules = esp::boot_modules(&kernel, &programs, &root)?;
     let versions = components::build(&root)?;
@@ -244,7 +248,9 @@ fn build_esp(cmdline: &str) -> Result<PathBuf, String> {
     let repository = pkgrepo::image(&root, &versions)?;
     modules.extend(versions);
     let modules = image::modules::image_modules(Vbox, modules, repository.modules)?;
-    components::check_no_test_only(&modules)?;
+    if !powercut {
+        components::check_no_test_only(&modules)?;
+    }
     let efi = crate::ensure_limine(&target_dir)?;
     let esp = target_dir.join("vbox-esp");
     esp::make_esp(&esp, &kernel, &modules, &efi, cmdline)?;
