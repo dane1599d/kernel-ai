@@ -164,6 +164,13 @@ impl Record {
         })
     }
 
+    /// Whether the other system slot holds `slot`'s own release. A release is
+    /// never 0, which a slot being written, or one R could not read, holds.
+    fn same_release(&self, slot: Slot) -> bool {
+        slot.other()
+            .is_some_and(|other| self.slot(slot).release_seq == self.slot(other).release_seq)
+    }
+
     /// The bytes of the record, its CRC-32 last.
     pub fn encode(&self) -> [u8; BYTES] {
         let mut out = [0u8; BYTES];
@@ -264,7 +271,7 @@ pub enum Start {
     RBoots(Record),
     /// R with none: [`rebuild`], from kai-a's and kai-b's `boot/slot`.
     Install,
-    /// A system slot with its record: *up*, then probation.
+    /// A system slot with its record: *up*, then a trial's commit or probation.
     Slot(Record),
     /// A system slot with no record (NVRAM lost it, the one-shot survived):
     /// nothing is written, so R, booting next, still rebuilds. *Up* on an
@@ -551,10 +558,14 @@ pub fn up(nv: &mut Nv, slot: Slot) {
     if slot == Slot::R {
         return;
     }
+    // The failures in a row end here, the other slot's too: were it left with
+    // none to spare, this one's next three would end in R for good.
+    for state in &mut nv.record.slots {
+        state.failures = 0;
+    }
+    nv.record.safe_once = false;
     let state = nv.record.slot_mut(slot);
     if state.successful {
-        state.failures = 0;
-        nv.record.safe_once = false;
         arm(nv, slot);
     } else {
         state.tries = state.tries.saturating_sub(1);
@@ -572,16 +583,14 @@ pub fn up(nv: &mut Nv, slot: Slot) {
     }
 }
 
-/// Whether `slot`, now that it is *up*, commits with no probation: nothing has
-/// committed yet and the other system slot holds the same release, as on a
-/// first install. Probation chooses between a new release and the older one
-/// that worked; here there is no older one, and sittings shorter than
-/// probation would only spend both slots' tries and leave the machine in R.
+/// Whether `slot`, now that it is *up*, commits with no probation: a trial
+/// whose release the other system slot holds too, as on a first install and
+/// when R falls back to the copy that install left. Probation chooses between
+/// a new release and the older one that worked; here there is no older one,
+/// and sittings shorter than probation would only spend the tries and leave
+/// the machine in R. An update is newer than what runs, so it is never this.
 pub fn commits_at_up(record: &Record, slot: Slot) -> bool {
-    slot.other().is_some_and(|other| {
-        let (this, other) = (record.slot(slot), record.slot(other));
-        !this.successful && !other.successful && this.release_seq == other.release_seq
-    })
+    !record.slot(slot).successful && record.same_release(slot)
 }
 
 /// *commit*: `slot` passed probation, or needed none ([`commits_at_up`]); the
@@ -668,7 +677,10 @@ pub fn r_boots(nv: &mut Nv) -> InR {
                 nv.record.safe_once = true;
                 Some(slot)
             }
-            _ => nv.record.other_successful(slot),
+            // Not to a slot out of failures too: two that never come up end
+            // in R, not in each other for ever.
+            _ => rebuild::fallback(&nv.record, slot)
+                .filter(|other| nv.record.slot(*other).failures < MAX_FAILURES),
         }
     } else if came_up && state.tries > 0 {
         // It came up and spent its try at *up*: the fault after spends none.

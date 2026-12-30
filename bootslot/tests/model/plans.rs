@@ -3,11 +3,11 @@
 //! each step on a [`Tape`].
 
 use crate::kernel::Kernel;
-use crate::walk::{Disk, committed, fallback};
+use crate::walk::{Disk, committed, fallback, left, other_copy};
 use bootslot::glue::SetFailed;
 use bootslot::{
-    InR, Nv, Record, Refused, Slot, Told, r_boots, rebuild, recovery, restart_into, rollback,
-    stage_begin, stage_end, up,
+    InR, Nv, Record, Refused, Slot, Told, rebuild, recovery, restart_into, rollback, stage_begin,
+    stage_end, up,
 };
 use std::cell::{Cell, RefCell};
 
@@ -28,12 +28,14 @@ pub enum Write {
 pub enum Tag {
     /// *Up* of this slot.
     Up(Slot),
-    /// A commit of this slot, after its probation passed.
+    /// A commit of this slot, at *up* or after its probation passed.
     Commit(Slot),
     /// A stage beginning over this slot: it is being written.
     StageBegin(Slot),
     /// A stage of this slot: its tries start again.
     Stage(Slot),
+    /// R moving from a committed slot to the other copy of its release.
+    Copy(Slot),
     /// R with no record: the record rebuilt from the slots' `boot/slot`.
     Install,
     Other,
@@ -197,7 +199,7 @@ type Racer = fn(&mut Nv, Slot) -> Option<Tag>;
 
 /// R's boot: what it may write, and the record it means to store if that
 /// changed. With no record, R rebuilds one from `disk`, and writes nothing
-/// when no slot qualifies (`slots::in_r`). Checks rule 7.
+/// when no slot qualifies (`slots::in_r`). Checks rules 7, 11 and 12.
 pub fn r_plans(
     k: &Kernel,
     record: Option<Record>,
@@ -209,22 +211,45 @@ pub fn r_plans(
     };
     let mut nv = before;
     let decision = match record {
-        Some(_) => r_boots(&mut nv),
+        Some(_) => (k.r_boots)(&mut nv),
         None => match rebuild(&mut nv, disk.a, disk.b, disk.floor) {
             Some(slot) => InR::Arm(slot),
             None => InR::Stay,
         },
     };
-    let tag = if record.is_some() {
-        Tag::Other
-    } else {
-        Tag::Install
+    let tag = match (record, decision) {
+        (None, _) => Tag::Install,
+        (Some(record), InR::Arm(next))
+            if record
+                .armed
+                .is_some_and(|armed| armed != next && committed(&record, armed))
+                && !committed(&record, next) =>
+        {
+            Tag::Copy(next)
+        }
+        _ => Tag::Other,
     };
-    if let (Some(record), InR::Stay) = (record, decision) {
-        assert!(
-            record.recovery_once || ![Slot::A, Slot::B].into_iter().any(|s| fallback(&record, s)),
-            "R stays up with a committed slot to fall back to: {record:?}"
-        );
+    match (record, decision) {
+        (Some(record), InR::Stay) => assert!(
+            record.recovery_once
+                || !([Slot::A, Slot::B].into_iter().any(|s| fallback(&record, s))
+                    || other_copy(&record).is_some()),
+            "R stays up with a slot to fall back to: {record:?}"
+        ),
+        (Some(record), InR::Arm(next)) => {
+            assert!(
+                record.armed == Some(next)
+                    || committed(&record, next)
+                    || other_copy(&record) == Some(next),
+                "R moves to {next:?}, a trial of another release: {record:?}"
+            );
+            assert!(
+                left(&nv.record) < left(&record),
+                "R arms {next:?} and spends nothing: {record:?} to {:?}",
+                nv.record
+            );
+        }
+        (None, _) => {}
     }
     let changed = match record {
         None => decision != InR::Stay,
@@ -441,13 +466,13 @@ pub fn plans(k: &Kernel, slot: Slot, record: Record) -> Vec<Vec<Write>> {
             lost: lost.get(),
         };
         let mut ups = vec![(base, up)];
-        // A first install commits next, before `updated` may set anything
+        // A copy of one release commits next, before `updated` may set anything
         // (`slots::lever_done`); if that is not stored, it is on probation.
         if (k.commits_at_up)(&upped.record, slot) {
             // Rule 10.
             let [a, b] = [Slot::A, Slot::B].map(|s| *record.slot(s));
             assert!(
-                !a.successful && !b.successful && a.release_seq == b.release_seq,
+                a.release_seq == b.release_seq,
                 "{slot:?} commits at *up*, with no probation, beside another release: {record:?}"
             );
             let (base, _) = ups.remove(0);

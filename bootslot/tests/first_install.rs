@@ -4,8 +4,8 @@
 //! a try, nothing gave one back, and both slots hold the one release.
 
 use bootslot::{
-    InR, Nv, Reason, Slot, TRIES, boot, commit, commits_at_up, install, r_boots, rebuild,
-    restart_into, stage_begin, stage_end, up,
+    InR, MAX_FAILURES, Nv, Reason, Slot, TRIES, boot, commit, commits_at_up, install, r_boots,
+    rebuild, restart_into, rollback, stage_begin, stage_end, up,
 };
 
 const RELEASE: u32 = 4;
@@ -48,6 +48,48 @@ fn short_sittings_never_leave_a_first_install_in_recovery() {
     }
 }
 
+/// A power cut before *up*, `times` starts in a row: whether R still arms a
+/// slot at the end.
+fn cut_before_up(nv: &mut Nv, times: u8) -> InR {
+    let mut last = InR::Stay;
+    for _ in 0..times {
+        let slot = boot(nv);
+        assert_ne!(slot, Slot::R, "R restarts by itself");
+        assert_eq!(boot(nv), Slot::R, "nothing armed it before *up*");
+        last = r_boots(nv);
+    }
+    last
+}
+
+/// kai-a was kept at the first start, then never comes up again: R moves to
+/// kai-b, the same release and untouched, and short sittings do not spend it.
+#[test]
+fn the_other_copy_takes_over_when_the_kept_one_stops_coming_up() {
+    let mut nv = fresh();
+    assert_eq!(short_sitting(&mut nv), Slot::A);
+    assert_eq!(cut_before_up(&mut nv, MAX_FAILURES), InR::Arm(Slot::B));
+    for start in 1..=4 * TRIES {
+        assert_eq!(short_sitting(&mut nv), Slot::B, "start {start}");
+        assert!(nv.record.slot(Slot::B).successful, "start {start}");
+    }
+    // Now kai-b stops. Its good starts gave kai-a its failures back, so R
+    // tries kai-a again; when neither comes up R stays, where a person can
+    // reach it, and does not pass between the two for ever.
+    assert_eq!(cut_before_up(&mut nv, MAX_FAILURES), InR::Arm(Slot::A));
+    assert_eq!(cut_before_up(&mut nv, MAX_FAILURES), InR::Stay);
+}
+
+/// Neither copy comes up after the first start: R stays once kai-b has spent
+/// its tries and kai-a has had one start more.
+#[test]
+fn a_kept_slot_and_a_copy_that_never_comes_up_end_in_recovery() {
+    let mut nv = fresh();
+    assert_eq!(short_sitting(&mut nv), Slot::A);
+    let starts = MAX_FAILURES + TRIES;
+    assert_eq!(cut_before_up(&mut nv, starts), InR::Arm(Slot::A));
+    assert_eq!(cut_before_up(&mut nv, 1), InR::Stay);
+}
+
 /// kai-a never comes up: kai-b, the same release, does, and is the one kept.
 #[test]
 fn the_other_copy_commits_when_the_first_never_comes_up() {
@@ -72,18 +114,28 @@ fn an_update_still_needs_probation() {
     short_sitting(&mut nv);
     stage_begin(&mut nv, Slot::B);
     assert!(!commits_at_up(&nv.record, Slot::B), "being written");
-    // Even one that names the running release again.
-    for release in [RELEASE, RELEASE + 1] {
-        let mut nv = nv;
-        stage_end(&mut nv, Slot::B, release);
-        restart_into(&mut nv, Slot::B);
-        for _ in 0..TRIES {
-            assert_eq!(short_sitting(&mut nv), Slot::B);
-            assert!(!nv.record.slot(Slot::B).successful);
-        }
-        assert_eq!(short_sitting(&mut nv), Slot::A);
-        assert_eq!(nv.record.min_release_seq, RELEASE);
+    stage_end(&mut nv, Slot::B, RELEASE + 1);
+    restart_into(&mut nv, Slot::B);
+    for _ in 0..TRIES {
+        assert_eq!(short_sitting(&mut nv), Slot::B);
+        assert!(!nv.record.slot(Slot::B).successful);
     }
+    assert_eq!(short_sitting(&mut nv), Slot::A);
+    assert_eq!(nv.record.min_release_seq, RELEASE);
+}
+
+/// kai-a stops coming up while an update waits on trial in kai-b: R stays, as
+/// ADR 0008 §4 has it, and never moves to the release nobody has kept.
+#[test]
+fn a_kept_slot_never_falls_back_to_an_update_on_trial() {
+    let mut nv = fresh();
+    short_sitting(&mut nv);
+    stage_begin(&mut nv, Slot::B);
+    stage_end(&mut nv, Slot::B, RELEASE + 1);
+    restart_into(&mut nv, Slot::B);
+    assert_eq!(short_sitting(&mut nv), Slot::B);
+    assert!(rollback(&mut nv, Slot::B));
+    assert_eq!(cut_before_up(&mut nv, MAX_FAILURES), InR::Stay);
 }
 
 /// A record rebuilt from two releases, or from one slot alone, keeps probation

@@ -119,6 +119,37 @@ pub fn fallback(record: &Record, slot: Slot) -> bool {
         && state.failures < last
 }
 
+/// The trial R moves to when the armed slot is done, if any: the other slot,
+/// with tries, while nothing has committed or when both hold one release.
+pub fn other_copy(record: &Record) -> Option<Slot> {
+    let armed = record.armed?;
+    armed.other().filter(|&other| {
+        let same = record.slot(armed).release_seq == record.slot(other).release_seq;
+        !committed(record, other) && may_boot(record, other) && (same || !committed(record, armed))
+    })
+}
+
+/// What R's arms still have to spend if no boot comes up (rule 11): two for
+/// each failure a committed slot has to spare and for each try of a trial, one
+/// for its mark. An armed slot with nothing left counts too, two if it may not
+/// boot and one if it may: R's next arm spends that by moving on.
+pub fn left(record: &Record) -> u8 {
+    let of = |s: Slot| {
+        let state = record.slot(s);
+        let armed = record.armed == Some(s);
+        let spare = match committed(record, s) {
+            true => 2 * MAX_FAILURES.saturating_sub(state.failures),
+            false => 2 * state.tries + u8::from(record.came_up && armed),
+        };
+        match may_boot(record, s) {
+            true if armed => spare.max(1),
+            true => spare,
+            false => 2 * u8::from(armed),
+        }
+    };
+    of(Slot::A) + of(Slot::B)
+}
+
 /// What R's no-record boot finds on the disk: the `release_seq` in kai-a's
 /// and kai-b's `boot/slot`, `None` for one it cannot read, and R's own, the
 /// rebuild's floor ([`bootslot::rebuild`]).
@@ -240,6 +271,12 @@ pub fn apply(state: &mut State, write: Write, slot: Slot, path: &[Step]) {
             state.spent[s as usize] = 0;
             state.budget[s as usize] = budget_of(s);
         }
+        // What the record holds is what it has left: a boot whose *up* was
+        // never stored, then a rollback, had spent none of it.
+        Tag::Copy(s) => {
+            state.spent[s as usize] = 0;
+            state.budget[s as usize] = budget(record.slot(s).tries, false);
+        }
         Tag::Install => {
             state.spent = [0; 3];
             state.budget = [0, budget_of(Slot::A), budget_of(Slot::B)];
@@ -289,7 +326,7 @@ impl Walk {
             frontier = next;
         }
         for state in frontier {
-            self.check_next(state, &self.path(state));
+            self.check_next(state);
         }
     }
 
@@ -305,20 +342,20 @@ impl Walk {
     }
 
     /// Rule 5, for the boot `state` starts.
-    fn check_next(&self, state: State, path: &[Step]) {
+    fn check_next(&self, state: State) {
         let slot = state.one_shot.map_or(Slot::R, slot_of);
         if let Some(record) = state.record.as_ref().map(unkey) {
             assert!(
                 may_boot(&record, slot),
-                "{path:?}: the next boot is {slot:?} with {record:?}"
+                "{:?}: the next boot is {slot:?} with {record:?}",
+                self.path(state)
             );
         }
     }
 
     /// Each way the boot `state` starts may end, once each.
     fn boot(&mut self, state: State) -> Vec<(State, Step)> {
-        let path = &mut self.path(state);
-        self.check_next(state, path);
+        self.check_next(state);
         let slot = state.one_shot.map_or(Slot::R, slot_of);
         let record = state.record.as_ref().map(unkey);
         // The firmware takes the one-shot; a trial's boot is counted.
@@ -334,17 +371,20 @@ impl Walk {
             booted.spent[i] += 1;
             assert!(
                 booted.spent[i] <= booted.budget[i],
-                "{path:?}: {slot:?} booted {} times as a trial, its budget {}",
+                "{:?}: {slot:?} booted {} times as a trial, its budget {}",
+                self.path(state),
                 booted.spent[i],
                 booted.budget[i]
             );
         }
-        let (k, disk) = (self.k, self.disk);
-        let outcomes = self
-            .outcomes
-            .entry((slot as u8, state.record))
-            .or_insert_with(|| Rc::new(outcomes(&k, disk, slot, record, path)))
-            .clone();
+        // The path only here and in a check that fails: finding it for every
+        // state took a fifth of the walk's time.
+        let from = (slot as u8, state.record);
+        if !self.outcomes.contains_key(&from) {
+            let ends = outcomes(&self.k, self.disk, slot, record, &mut self.path(state));
+            self.outcomes.insert(from, Rc::new(ends));
+        }
+        let outcomes = Rc::clone(&self.outcomes[&from]);
         let mut next = Vec::new();
         let mut seen = HashSet::new();
         for o in outcomes.iter() {
