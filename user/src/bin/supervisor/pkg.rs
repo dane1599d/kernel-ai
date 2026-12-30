@@ -88,7 +88,11 @@ pub(super) fn run_package(
         };
     }
     if supervise::stays_down(&service.spec, &service.record, run.version) {
-        return String::from(supervise::STAYS_DOWN);
+        // One that only waits out its restart delay opens again by itself.
+        return String::from(match service.start_at_ms {
+            Some(_) => "ok",
+            None => supervise::STAYS_DOWN,
+        });
     }
     service.record.version = Some(String::from(run.version));
     service.record.agent = run.agent;
