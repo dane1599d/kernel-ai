@@ -177,7 +177,7 @@ pub fn bind(config: u64, bar: u64, bar_len: u64) -> Result<&'static str, &'stati
 
 /// Whether this boot reaches the lever, as `main.rs` dispatches its
 /// self-test: none, `test=slot`, `test=update` or `test=probation`.
-fn lever_runs() -> bool {
+pub fn lever_runs() -> bool {
     matches!(
         crate::selftest::from_cmdline(crate::cmdline()),
         SelfTest::None | SelfTest::Slot | SelfTest::Update | SelfTest::Probation

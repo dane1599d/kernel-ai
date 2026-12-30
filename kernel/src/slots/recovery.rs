@@ -11,9 +11,10 @@ use bootslot::{ArmFailed, InR, Nv, Record, Slot};
 
 /// R's lever, before user space starts: a boot of R that arms a slot resets
 /// here, and one that stays up can say so from the desktop's first frame.
-/// Nothing in A or B, whose lever waits for their checks.
+/// Nothing in A or B, whose lever waits for their checks, nor in a self-test
+/// that runs none (`test=files` on `os-4k`'s boots 3 and 4).
 pub fn before_user_space() {
-    if this_slot() == Some(Slot::R) {
+    if this_slot() == Some(Slot::R) && crate::watchdog::lever_runs() {
         lever(false);
     }
 }
