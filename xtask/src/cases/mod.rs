@@ -32,6 +32,7 @@ mod storage;
 mod testcase;
 mod throughput;
 mod tour;
+mod typed;
 mod updates;
 mod vm;
 mod walk;
@@ -39,6 +40,7 @@ mod warming;
 
 pub(crate) use testcase::case;
 pub use testcase::{Https, SlotB, TestCase, UpdateDisk};
+pub(crate) use typed::key;
 
 /// Lines no case expects, from the founder's second walkthrough: a package
 /// service that failed, a line the panel or an app terminal dropped, an answer
