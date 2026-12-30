@@ -42,7 +42,11 @@
 # the crates' host tests also run, and the P3 targets' corpora are seeded with
 # their hostile tests' samples. Weekly, every target for 300 s, and on demand
 # (Actions tab, "Fuzz", Run workflow), on a GitHub runner, never on a
-# developer's PC. A crash's input is kept as an artifact.
+# developer's PC. This repository is public, its logs too, and a crash may be a
+# security hole, so a crash's input and report are only in the run's artifact.
+# Anyone signed in to GitHub can still download that. It is kept GitHub's 90
+# days all the same, because a failed run tells nobody: someone has to read
+# `gh run list --workflow fuzz.yml`.
 name: Fuzz
 
 on:
@@ -179,23 +183,29 @@ jobs:
           cargo test $seed write_fuzz_seeds -- --ignored --exact
           [ -n "$(ls -A "$FUZZ_SEED_DIR/$TARGET" 2>/dev/null)" ] \
             || { echo "::error::the seeding test wrote no corpus for $TARGET"; exit 1; }
+      # Built on its own, so a target that does not build says why in the log.
+      - name: Build the target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo fuzz build --fuzz-dir fuzz "$TARGET"
       - name: Fuzz
         env:
           TARGET: ${{ matrix.target }}
           SECONDS_EACH: ${{ inputs.seconds || 300 }}
-        # The summary is written whatever the run's result, so a crash's
-        # summary shows its report too (#1517's review); the step then fails
-        # with the run's own status.
+        # libFuzzer prints a crash's input, so its output goes to the artifact's
+        # fuzz.log. The summary, written whatever the run's result, has only its
+        # counts, cut before the pieces of input that end those lines; the step
+        # then fails with the run's own status.
         run: |
           set +e
           cargo fuzz run --fuzz-dir fuzz "$TARGET" -- -max_total_time="$SECONDS_EACH" -rss_limit_mb=2048 \
-            2>&1 | tee fuzz.log
-          status=${PIPESTATUS[0]}
+            > fuzz.log 2>&1
+          status=$?
           {
             echo "### $TARGET"
             echo "Runner: $RUNNER_NAME, run $GITHUB_RUN_ID, commit $GITHUB_SHA. Exit status $status."
             echo '```'
-            tail -n 20 fuzz.log
+            sed -nE -e 's/^(#[0-9]+.* rss: [0-9]+Mb).*/\1/p' -e '/^Done [0-9]+ runs/p' fuzz.log | tail -n 5
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
@@ -203,4 +213,6 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-crashes-${{ matrix.target }}
-          path: fuzz/artifacts
+          path: |
+            fuzz/artifacts
+            fuzz.log

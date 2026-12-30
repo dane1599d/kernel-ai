@@ -13,7 +13,7 @@ pub enum Task {
     Build,
     Run,
     Test,
-    /// Long-running cases (the 10-minute storm), run on demand rather than on every PR.
+    /// Long-running cases (`SOAK_CASES`), run weekly and on demand rather than on every PR.
     Soak,
     /// Only the host scenarios (live components and the edit loop), without QEMU.
     Smoke,
@@ -357,12 +357,6 @@ fn parse_shard(text: &str) -> Result<(usize, usize), String> {
         .ok_or_else(|| format!("--shard expects K/N with 1 <= K <= N, got {text:?}"))
 }
 
-/// Whether test case `index` (from 0) boots in `shard`: the cases are dealt out
-/// in turn, so each is in exactly one of the N shards, and all are without one.
-pub fn in_shard(shard: Option<(usize, usize)>, index: usize) -> bool {
-    shard.is_none_or(|(k, n)| index % n == k - 1)
-}
-
 /// A memory size in MiB: `2048`, `2048M` or `6G` (any case).
 fn parse_mem(text: &str) -> Result<u64, String> {
     let lower = text.to_ascii_lowercase();
@@ -455,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn shards_split_the_cases_exactly_once() {
+    fn a_shard_is_k_of_n_and_for_test_only() {
         let options = parse_args(&args(&["test", "--shard", "2/3"])).unwrap();
         assert_eq!(options.shard, Some((2, 3)));
         for bad in ["0/3", "4/3", "3", "a/b", "1/0"] {
@@ -465,11 +459,6 @@ mod tests {
             );
         }
         assert!(parse_args(&args(&["run", "--shard", "1/2"])).is_err());
-        for index in 0..40 {
-            let hits = (1..=3).filter(|&k| in_shard(Some((k, 3)), index)).count();
-            assert_eq!(hits, 1);
-            assert!(in_shard(None, index));
-        }
     }
 
     #[test]

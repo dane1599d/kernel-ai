@@ -209,8 +209,9 @@ pub fn panel_shell_check() -> Result<(), &'static str> {
     crate::claim_tests::type_keys(&CTRL_SPACE);
     threads::sleep_ms(STEP_MS);
     crate::claim_tests::type_keys(&HI_ENTER);
-    // The shell looks every 250 ms; the model answers a greeting in words.
-    threads::sleep_ms(10_000);
+    // The shell looks every 250 ms; the mock model's words for a greeting are
+    // no call, so the panel shows the line refused.
+    crate::agent_desk_tests::printed("desk-panel-shell", "desktop: the panel shows refused")?;
     log!("desk-panel-shell: typed \"hi\" in the panel");
     crate::claim_tests::type_keys(&crate::claim_tests::CTRL_ALT_F12);
     wait("the console to take the screen", || {

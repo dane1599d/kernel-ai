@@ -551,8 +551,36 @@ fn the_kaifs_image_body_answers_or_refuses_hostile_images_within_their_size() {
     eprintln!("kaifs_image: at most {most} bytes at once");
 }
 
+/// A node whose item count was lowered still reads, without its last items:
+/// `check` must see that something is gone. Repair cannot bring it back: it
+/// keeps what reads, says so, and leaves a sound disk with `system` alone,
+/// which the fuzz body must take for one.
+#[test]
+fn a_node_cut_short_does_not_check_and_repair_keeps_what_reads() {
+    use kaifs::Fs;
+    use kaifs::check::{Cache, check};
+    use kaifs::repair_fs::repair_fs;
+    for input in image::CUT_SHORT {
+        let (disk, _) = image::edited(&input[1..], true);
+        let mut fs = Fs::mount(disk).unwrap();
+        let system = [(1, "system".to_string())];
+        assert_eq!(fs.volumes(), system);
+        let why = check(&mut fs, &mut Cache::default()).unwrap_err();
+        assert!(why.contains("bytes its items do not account for"), "{why}");
+
+        let lines = repair_fs(&mut fs).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].contains("bytes its items do not account for"));
+        assert!(lines[0].ends_with("written again from the entries that read"));
+        let mut fs = Fs::mount(fs.into_dev()).unwrap();
+        check(&mut fs, &mut Cache::default()).unwrap();
+        assert_eq!(fs.volumes(), system);
+        image::readers(fs.into_dev(), &[]);
+    }
+}
+
 /// Writes the `kaifs_image` target's seeds, one file each, to
-/// `$FUZZ_SEED_DIR/kaifs_image/`: the sample disk raw, and as edits that change nothing, signed and not.
+/// `$FUZZ_SEED_DIR/kaifs_image/`: what [`image::seeds`] gives.
 #[test]
 #[ignore = "writes the fuzz corpus; run by the fuzz workflow"]
 fn write_fuzz_seeds() {

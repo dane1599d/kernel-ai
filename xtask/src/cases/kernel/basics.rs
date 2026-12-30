@@ -24,6 +24,7 @@ const NO_HPET_BOOT: TestCase = TestCase {
 /// reads the IVRS and leaves the unit alone (the opt-in default until spike
 /// S07-2).
 const IOMMU_DEFAULT_BOOT: TestCase = TestCase {
+    sata: true,
     iommu: true,
     expect: &[
         "iommu: 1 unit in the IVRS (0 entries not read)",
@@ -67,6 +68,7 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
     // The plain q35 boot: its CMOS RTC is read (plan 6.6 L-1), BCD and
     // 24-hour, with the century register the FADT names.
     TestCase {
+        sata: true,
         expect: &["as UTC (unix ", "BCD, 24-hour, century from CMOS 0x32"],
         ..case("boot", "test")
     },
@@ -85,6 +87,7 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
     // QEMU's amd-iommu: a store that lands, invalidations that log nothing,
     // the Status bits, and a bad command decoded as ILLEGAL_COMMAND_ERROR.
     TestCase {
+        sata: true,
         iommu: true,
         expect: &[
             "iommu: 1 unit in the IVRS (0 entries not read)",
@@ -121,7 +124,9 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
     case("double-fault", "test=double-fault"),
     case("write-protect", "test=write-protect"),
     case("stack-overflow", "test=stack-overflow"),
-    case("timer", "test=timer"),
+    // Ten seconds of the timer and the storm here; the weekly soak runs both
+    // at the length their exit tests are written for (`SOAK_CASES`).
+    case("timer", "test=timer-10"),
     // Told the accelerator: TCG gets its own wake limit (#973).
     TestCase {
         keys: &[KAI],
@@ -150,7 +155,7 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
         expect: &["apic: xAPIC", "smp: 12 CPU(s) online"],
         ..case("smp-xapic-12", "test=smp")
     },
-    case("storm", "test=storm"),
+    case("storm", "test=storm-10"),
     case("fpu", "test=fpu"),
     case("probe", "test=probe"),
     // P1 tasks 5, 12 and 13: handle tables, startup handles and need() on handles,

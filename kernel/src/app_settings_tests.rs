@@ -19,9 +19,10 @@
 //! back (the fixture's next press runs), then again to withhold the row for the
 //! restore click that follows.
 
-use crate::agent_desk_tests::{KEYS_MS, OPEN_MS, START, click, terminal_keys, wait};
-use crate::display::claim;
-use crate::{ask_box, ipc, log, process, terminal, threads};
+use crate::agent_desk_tests::{
+    START, click, printed, terminal_keys, terminal_line, terminal_up, window_up, yes_on_the_card,
+};
+use crate::{ipc, log, process, terminal, threads};
 use alloc::string::String;
 
 /// `desktop`'s shell with a state directory as well (`SHELL_DESK_FILES`), planned
@@ -48,17 +49,21 @@ pub const APPS: &str = "term uses=desktop caps=call+term pages=4096 stack_pages=
      settings-window program=comphost caps=serve+component+call uses=desktop pages=8192 stack_pages=512 burst_ms=20000 version=1 start=demand";
 
 /// One stage of keys to the window that has them: the harness sends them, and
-/// their effects have `settle_ms` to show.
-fn keys_here(case: &str, settle_ms: u64) {
-    threads::sleep_ms(1_000);
+/// `done` is the line an app prints once their effect came back to it.
+fn keys_here(case: &str, done: &'static str) -> Result<(), &'static str> {
     log!("{case}: ready for keys");
-    threads::sleep_ms(settle_ms);
+    printed(case, done)
 }
 
 /// A click on `title` gives that window the keys, then one stage of them.
-fn keys_in(case: &str, at: &mut (i32, i32), title: (i32, i32), settle_ms: u64) {
+fn keys_in(
+    case: &str,
+    at: &mut (i32, i32),
+    title: (i32, i32),
+    done: &'static str,
+) -> Result<(), &'static str> {
     click(at, title);
-    keys_here(case, settle_ms);
+    keys_here(case, done)
 }
 
 /// How long the shell may take to answer a line, and how long the log may take
@@ -104,18 +109,13 @@ pub fn check() -> Result<(), &'static str> {
     const CASE: &str = "app-settings";
     let mut at = START;
     threads::spawn("terminal", terminal::run, 0)?;
-    wait(CASE, "desktop and term", || {
-        claim::showing() && !process::named("term").is_empty()
-    })?;
-    // term opens its window with its first call.
-    threads::sleep_ms(3_000);
+    terminal_up(CASE)?;
     if !process::named("settings-window").is_empty() {
         return Err("settings-window ran before ui_open asked for it");
     }
     // "switch to the light theme": `appearance_set` runs at once and the shell
     // saves it, before Settings is there to read it.
-    terminal_keys(CASE, &mut at)?;
-    threads::sleep_ms(KEYS_MS);
+    terminal_line(CASE, &mut at)?;
     log!("{CASE}: the theme was set before Settings opened");
     // The person takes the change back: `undo` puts the theme before it back,
     // and the log lists the undo. Settings reads the theme when it starts, so
@@ -129,27 +129,17 @@ pub fn check() -> Result<(), &'static str> {
     // "rules_add on time(22:00) -> app_suspend(game)": a standing instruction,
     // asked on `desktop`'s card; `y` allows it. Settings lists it when it starts.
     terminal_keys(CASE, &mut at)?;
-    wait(CASE, "the ask on desktop's card", ask_box::shown)?;
-    threads::sleep_ms(KEYS_MS);
-    // "y" on the card.
-    log!("{CASE}: ready for keys");
-    wait(CASE, "the card's answer", || !ask_box::shown())?;
-    threads::sleep_ms(KEYS_MS);
+    yes_on_the_card(CASE)?;
     log!("{CASE}: a standing rule was added before Settings opened");
     // "open fixture": the test app, first, so its frame is the second.
-    terminal_keys(CASE, &mut at)?;
-    wait(CASE, "ui_open to start the fixture", || {
-        !process::named("fixture-window").is_empty()
-    })?;
-    threads::sleep_ms(OPEN_MS / 2);
+    terminal_line(CASE, &mut at)?;
+    window_up(CASE, "fixture-window")?;
     log!("{CASE}: ui_open started the fixture and its window opened");
     // "open settings"
-    terminal_keys(CASE, &mut at)?;
-    wait(CASE, "ui_open to start Settings", || {
-        !process::named("settings-window").is_empty()
-    })?;
-    // The app opens its window, reads its pages and gets its answers.
-    threads::sleep_ms(OPEN_MS);
+    terminal_line(CASE, &mut at)?;
+    window_up(CASE, "settings-window")?;
+    // The last of the answers its pages are read from.
+    printed(CASE, "settings: memory proposals ")?;
     log!("{CASE}: ui_open started Settings and its window opened");
     // A person's keys in two windows, a gesture the OS can tell from the
     // agent's: a key in the fixture queues its one `fs_list` and the OS runs it;
@@ -160,34 +150,31 @@ pub fn check() -> Result<(), &'static str> {
     // one after that runs;
     // and `tab left tab ret` presses the Theme button. Each change is read back
     // from the shell (`apps/settings-ui/tests/keys.rs` pins the sequences).
-    const SETTLE_MS: u64 = 2 * KEYS_MS;
     // The stack is now the fixture, the Terminal (typing raised it over the
     // fixture) and Settings. The first stage is Alt+Tab, which raises the
     // bottom window, the fixture, and gives it the keys, so no click is needed
     // on a title bar the Terminal covers. Clicks after that find the Terminal
     // at the bottom, and both title bars free.
-    keys_here(CASE, SETTLE_MS);
-    keys_in(CASE, &mut at, SETTINGS_TITLE, SETTLE_MS);
-    keys_in(CASE, &mut at, SETTINGS_TITLE, SETTLE_MS);
-    keys_in(CASE, &mut at, FIXTURE_TITLE, SETTLE_MS);
+    keys_here(CASE, "fixture: fs_list ok #1")?;
+    keys_in(CASE, &mut at, SETTINGS_TITLE, "settings: rules 0")?;
+    let withheld = "settings: grants fixture-window 1 rows, 1 withheld";
+    keys_in(CASE, &mut at, SETTINGS_TITLE, withheld)?;
+    keys_in(CASE, &mut at, FIXTURE_TITLE, "fixture: fs_list refused #2")?;
     // The revoke is a click, logged as one: `undo` gives the row back, so the
     // next press runs, and `undo` again withholds it for the restore click.
     undo(CASE, "ok Undone: fixture-window may call fs_list")?;
-    keys_in(CASE, &mut at, FIXTURE_TITLE, SETTLE_MS);
+    keys_in(CASE, &mut at, FIXTURE_TITLE, "fixture: fs_list ok #3")?;
     undo(CASE, "ok Undone: fixture-window may not call fs_list")?;
     log!("{CASE}: undo gave the revoked row back and undo again withheld it");
-    keys_in(CASE, &mut at, SETTINGS_TITLE, SETTLE_MS);
-    keys_in(CASE, &mut at, FIXTURE_TITLE, SETTLE_MS);
-    keys_in(CASE, &mut at, SETTINGS_TITLE, SETTLE_MS);
+    let allowed = "settings: fixture-window fs_list allowed";
+    keys_in(CASE, &mut at, SETTINGS_TITLE, allowed)?;
+    keys_in(CASE, &mut at, FIXTURE_TITLE, "fixture: fs_list ok #4")?;
+    let light = "settings: appearance theme light";
+    keys_in(CASE, &mut at, SETTINGS_TITLE, light)?;
     log!("{CASE}: keys were pressed in Settings' window");
     // "look at settings": a view of a private window, then an act that asks.
     terminal_keys(CASE, &mut at)?;
-    wait(CASE, "the ask on desktop's card", ask_box::shown)?;
-    threads::sleep_ms(KEYS_MS);
-    // "y" on the card.
-    log!("{CASE}: ready for keys");
-    wait(CASE, "the card's answer", || !ask_box::shown())?;
-    threads::sleep_ms(KEYS_MS);
+    yes_on_the_card(CASE)?;
     log!(
         "app-settings: the agent looked at Settings, saw only that it is private, and could not act in it"
     );

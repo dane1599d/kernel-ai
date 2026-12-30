@@ -1,7 +1,9 @@
 name: Soak
 
-# The 10-minute spawn/exit/sleep storm (M5 exit test). Too slow for every PR, so it
-# runs on demand, weekly, and on pull requests that carry the "soak" label.
+# The exit tests at their written length: 60 s of timer ticks (M3) and the
+# 10-minute spawn/exit/sleep storm (M5). ci.yml boots both for 10 s. Too slow
+# for every PR, so this runs on demand, weekly, and on pull requests that carry
+# the "soak" label; `cargo xtask release check` wants a green run.
 on:
   workflow_dispatch:
   schedule:
@@ -23,8 +25,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  storm:
-    name: 10-minute storm (${{ matrix.accel }})
+  soak:
+    name: 60 s timer and 10-minute storm (${{ matrix.accel }})
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'soak')
     runs-on: ubuntu-24.04
     timeout-minutes: 30

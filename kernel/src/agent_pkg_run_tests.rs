@@ -12,6 +12,7 @@
 //! the door refuses. The serial lines (xtask's case) show the refusal reach
 //! the agent, and no card, ask or stop.
 
+use crate::agent_desk_tests::printed;
 use crate::files_tests::ask;
 use crate::pkg_tests::{Step, wait_for};
 use crate::{ipc, log, threads};
@@ -29,8 +30,9 @@ const PACKAGE: &str = "agentfix.kpkg";
 const BOOT_FILE: &str = "test/agentfix.kpkg";
 const UP_MS: u64 = 180_000;
 const POLL_MS: u64 = 100;
-/// Time for the agent's start, its effect and the refusal to be logged.
-pub const SETTLE_MS: u64 = 15_000;
+const CASE: &str = "agent-pkg-run";
+/// agentfix's last line, once a fetch was refused for good.
+pub const LAST_LINE: &str = "agentfix: refused after ";
 
 /// How long a Kai line may take: its turn, and the rows it asks the apps for.
 const TURN_MS: u64 = 30_000;
@@ -52,14 +54,15 @@ pub fn plan_with(agent: &str) -> String {
 }
 
 pub fn check() -> Result<(), &'static str> {
-    started()?;
+    // Its effect refused, then every fetch: it has no network here.
+    started(LAST_LINE)?;
     kai_turns()
 }
 
-/// agentfix written, installed, started and given [`SETTLE_MS`] for its
-/// effect's refusal (`agent-net-fetch` runs this alone: its agent's slow
-/// request must still be in flight after it, within `fetch`'s 30 s).
-pub fn started() -> Result<(), &'static str> {
+/// agentfix written, installed and started, until it printed `line`
+/// (`agent-net-fetch` runs this alone: its agent's slow request must still be
+/// in flight after it, within `fetch`'s 30 s).
+pub fn started(line: &'static str) -> Result<(), &'static str> {
     written()?;
     let mut up = false;
     for _ in 0..UP_MS / POLL_MS {
@@ -73,8 +76,7 @@ pub fn started() -> Result<(), &'static str> {
         return Err("agent-pkg-run: the agent did not start");
     }
     log!("agent-pkg-run: agentfix runs in comphost under its badge");
-    threads::sleep_ms(SETTLE_MS);
-    Ok(())
+    printed(CASE, line)
 }
 
 fn kai_turns() -> Result<(), &'static str> {

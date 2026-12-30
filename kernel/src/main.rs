@@ -6,7 +6,7 @@
 //! addresses resolve to source lines from the `kernel.lines` module. The kernel
 //! command line selects a self-test: `test` (boot checks), or `test=` one of
 //! `page-fault`, `double-fault`, `write-protect`, `stack-overflow`, `timer`,
-//! `keyboard`, `pointer`, `sched`, `watchdog`, `smp`, `tlb`, `storm`, `storm-SECONDS`,
+//! `timer-SECONDS`, `keyboard`, `pointer`, `sched`, `watchdog`, `smp`, `tlb`, `storm`, `storm-SECONDS`,
 //! `net`, `terminal`, `blk`, `model`, `fpu`, `probe` or `icount-probe`. `llm=IP:PORT` and `model=NAME` point the
 //! LLM client at a server; `model_len=` and `model_fnv=` describe the file behind the
 //! `kai-model` disk; `pointerlog` logs every pointer move and click, and `screenlog` copies

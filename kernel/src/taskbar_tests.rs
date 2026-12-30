@@ -17,7 +17,7 @@
 //! The taskbar's items are the Kai button and the pins of the image's five
 //! apps, terminal, files, notes, monitor and settings: Notes is item 3 of 6.
 
-use crate::agent_desk_tests::{OPEN_MS, wait};
+use crate::agent_desk_tests::{printed, wait, window_up};
 use crate::desk_tests::click_at;
 use crate::ui_tests::{APP_FRAME_W, DESK};
 use crate::{input, log, process, terminal, threads};
@@ -51,10 +51,8 @@ pub fn check() -> Result<(), &'static str> {
     };
     let notes = DESK.taskbar_item(NOTES_ITEM, ITEMS);
     click("the Notes pin", notes);
-    wait(CASE, "the pin to open Notes", || {
-        !process::named("notes-window").is_empty()
-    })?;
-    threads::sleep_ms(OPEN_MS);
+    window_up(CASE, "notes-window")?;
+    printed(CASE, "desktop: the panel shows done")?;
     click("Notes' item, its window focused", notes);
     click("Notes' item, its window minimized", notes);
     let kai = DESK.taskbar_item(0, ITEMS);

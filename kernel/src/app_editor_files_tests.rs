@@ -23,11 +23,11 @@
 //! only takes longer. Each step shows in comphost's and this test's log lines, which the
 //! case in `xtask/src/cases/components.rs` expects.
 
-use crate::app_editor_tests::{NAME, OPEN_MS, WAIT_MS, cursor, status, until};
-use crate::display::claim;
+use crate::agent_desk_tests::window_up;
+use crate::app_editor_tests::{NAME, WAIT_MS, cursor, status, until};
 use crate::ui_tests::DESK;
 use crate::ui_tests::report;
-use crate::{console, ipc, log, process, threads};
+use crate::{ipc, log, threads};
 use alloc::string::String;
 
 /// `desktop`, planned before the shell, whose route to it the panel and the file door
@@ -51,22 +51,7 @@ pub(crate) fn shell(line: &str) -> Result<String, &'static str> {
 
 /// Waits for `desktop` to take the screen and the editor to run.
 pub(crate) fn desktop_and_editor() -> Result<(), &'static str> {
-    for _ in 0..WAIT_MS / 50 {
-        let desktop = process::named("desktop").first().map(|&(pid, _)| pid);
-        let shows = desktop.and_then(|pid| {
-            process::with_table(|t| t.iter().position(|p| p.live() && p.pid == pid))
-        });
-        if shows.is_some_and(claim::shows) && !process::named(NAME).is_empty() {
-            break;
-        }
-        threads::sleep_ms(50);
-    }
-    if !console::suspended() {
-        log!("app-editor-files: the desktop never took the screen");
-        return Err("app-editor-files: the desktop never took the screen");
-    }
-    threads::sleep_ms(OPEN_MS);
-    Ok(())
+    window_up("app-editor-files", NAME)
 }
 
 /// Whether the editor shows the file called `name` of its own: its reply is `kai-reply 1` and a

@@ -95,6 +95,7 @@ pub(super) const CASES: &[TestCase] = &[
     // boot carries on without it.
     TestCase {
         server: false,
+        sata: true,
         expect: &[
             "iommu: iommu=on, but no unit kept: virtio devices are NOT DRIVEN",
             "NOT DRIVEN under iommu=on: iommu=on, but no IOMMU unit was kept",
@@ -220,6 +221,7 @@ pub(super) const CASES: &[TestCase] = &[
 const IOMMU_ON: TestCase = TestCase {
     dns: true,
     server: false,
+    sata: true,
     iommu: true,
     iommu_platform: true,
     expect: &[

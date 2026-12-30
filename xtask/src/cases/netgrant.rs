@@ -78,6 +78,8 @@ pub(super) const CASES: &[TestCase] = &[
             "net-fixture: done",
             "net-grant: each card named net-fixture and its host; a redirect's host was asked about by its own name; Settings' revoke was asked about again and undo gave it back with no card",
         ],
+        // Under TCG the wait for the Deny's refusal sometimes times out (#972).
+        kvm_only: true,
         ..case("net-grant", "test=net-grant")
     },
 ];

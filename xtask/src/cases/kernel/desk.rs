@@ -148,8 +148,9 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
     // under KVM, best of three (a scene with a miss is measured again, and a
     // figure over budget in two runs a third time; one over in all fails it),
     // each budget scaled by how many times its baseline the reference work took
-    // (at least 1), unless that is over 3.5; under TCG nothing is judged.
+    // (at least 1), unless that is over 3.5. Under TCG nothing would be judged.
     TestCase {
+        kvm_only: true,
         gpu: true,
         memory_mib: Some(2048),
         min_timeout: Some(std::time::Duration::from_secs(1_200)),
@@ -171,6 +172,7 @@ pub(in crate::cases) const CASES: &[TestCase] = &[
     // The same scenes at 2560x1440 (1.25x: the desk is composed at 2048x1152 and
     // resampled), judged against 1.8 times S05-1's budgets (the plan's section 5).
     TestCase {
+        kvm_only: true,
         gpu: true,
         memory_mib: Some(2048),
         min_timeout: Some(std::time::Duration::from_secs(1_200)),
