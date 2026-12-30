@@ -9,7 +9,7 @@ An x86_64 operating system written from scratch in Rust, with a language model t
 - **Desktop.** A Start menu and a taskbar. Most questions Kai asks can now be answered on the desktop, not only on the full-screen console. `restart` works from inside.
 - **Kai** remembers facts you ask it to, reads the text of a web page from a site you name, and searches your files by keyword. In this project's test of 50 requests that need a short script, the default model got 47 right.
 - **Apps Kai writes now open**, after you allow the install, with four installed at a time. `remove` takes one out and `undo` brings it back.
-- **Network.** HTTPS works, with the server's certificate checked. Opening and closing connections can no longer use up the kernel's memory.
+- **Network.** HTTPS works, with the server's certificate checked.
 - **Starting.** A fresh install no longer ends in recovery after a few short sittings. If recovery does stay up, it says so, and says whether `restart` can start your system again.
 - **VirtualBox.** The image now picks the faster clock there by itself, if the machine's paravirtualization interface is Minimal, as the README sets it. It has not been tried there yet.
 - **Honest answers.** `install` for anything but an app Kai wrote, and lasting goals, do not work yet, and now say so.
@@ -25,9 +25,9 @@ There is no update from v0.1.0-rc.1. Files saved in its image stay in that image
 ## Known limits
 
 - Virtual machines only: no installer, no driver for a real network card, no USB sticks.
-- Tested in QEMU with KVM on Linux, with the small model Qwen3-0.6B, imported from a disk; a weekly test downloads it from Hugging Face instead. The default model, Qwen3-4B, has been downloaded this way too, in runs started by hand, and answered. Importing it from a disk has not been tested.
+- Tested in QEMU with KVM on Linux, with the small model Qwen3-0.6B, imported from a disk; a weekly test downloads it from Hugging Face instead. The default model, Qwen3-4B, was downloaded this way too, in runs started by hand on GitHub's runners, and answered. Importing it from a disk has not been tested.
 - Nobody has started this image in VirtualBox, or tried it on a Mac, where Kai will probably be too slow to answer.
-- In a test in November 2026 the clock of a VirtualBox machine jumped ahead by two minutes, and the cause was not found. If the date is wrong, restart.
+- In a test in November 2026 the clock of a VirtualBox machine jumped ahead by at least two minutes, and the cause was not found. If the date is wrong, restart.
 - What you type in an app Kai wrote is gone after a restart.
 - There is no online update.
 - No web browser, mail, office apps, sound or clipboard. US keyboard layout only. No login and no disk encryption.

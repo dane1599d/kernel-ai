@@ -302,4 +302,17 @@ mod tests {
                 .all(|line| !line.contains(PKG_FAIL))
         );
     }
+
+    /// Both lines the kernel ends a stored model's wait with fail the boot.
+    #[test]
+    fn the_release_boot_fails_when_a_start_gives_up_on_the_model() {
+        let kernel = include_str!("../../kernel/src/model/fill.rs");
+        for line in [
+            "model: fs has no file for the hinted model; the boot runs without one",
+            "model: MODEL_FILL failed ({error:?}); the boot runs without the model",
+        ] {
+            assert!(kernel.contains(line), "the kernel no longer logs {line:?}");
+            assert!(RELEASE_BOOT.forbid.iter().any(|bad| line.contains(bad)));
+        }
+    }
 }

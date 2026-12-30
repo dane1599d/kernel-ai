@@ -11,7 +11,7 @@ Kernel AI is an x86_64 operating system written from scratch in Rust, with a lan
 - **Your files stay** on the machine's disk, with a trash, `undo` and search by keyword.
 - **Updates** come as a file you attach as a disk; then you type `update`. A new release is on trial at first, and the old one comes back if it fails. No update file is published yet.
 
-Code decides what Kai may do, not the model. Anything that only reads runs at once, and so do most changes you plainly asked for that can be undone. Kai asks first before a change with no undo, anything that sends your data out or reaches a site you did not name, any change it added by itself, and a few others, such as installing an app it wrote. A few actions are always refused. Every action is logged, and `undo` reverses the last one that can be undone.
+Code decides what Kai may do, not the model. Anything that only reads runs at once, and so do most changes you plainly asked for that can be undone. Kai asks first before a change with no undo, anything that sends your data out or reaches a site you did not name, any change it added by itself, and a few others, such as installing an app it wrote. One exception: if your request names no action, such as "make it snappier", Kai may, without asking, make one change that can be undone; the reply then starts with "Taken as". A few actions are always refused. Every action is logged, and `undo` reverses the last one that can be undone.
 
 ## Try it
 
@@ -70,16 +70,16 @@ Open Terminal from Start and type these, one at a time. A question shows as a ca
 
 ### VirtualBox
 
-**Nobody has started the release image in VirtualBox yet.** The commands below use the source build's settings, which have run there. Get the image and `SHA256SUMS` as in step 1, but not the model.
+**Nobody has started the release image in VirtualBox yet, or tried the steps for Windows.** The commands below use the source build's settings, which have run there. Get the image and `SHA256SUMS` as in step 1, but not the model.
 
-On Windows (steps nobody has tried), open PowerShell in the folder that holds the two files. Type the first line below in every new PowerShell window, so that it finds `VBoxManage`. The second prints the image's checksum: compare it with the one in `SHA256SUMS`.
+On Windows, open PowerShell in the folder that holds the two files. Type the first line below in every new PowerShell window, so that it finds `VBoxManage`. The second prints the image's checksum: compare it with the one in `SHA256SUMS`.
 
 ```powershell
 $env:Path += ";C:\Program Files\Oracle\VirtualBox"
 certutil -hashfile kernel-ai-v0.2.0-x86_64.img.zst SHA256
 ```
 
-Then unpack the image into the same folder with a tool that opens .zst files. The rest is the same on Windows and Linux:
+Then unpack the image into the same folder with [7-Zip](https://www.7-zip.org), version 24.01 or later. The rest is the same on Windows and Linux:
 
 ```bash
 VBoxManage convertfromraw kernel-ai-v0.2.0-x86_64.img kernel-ai.vdi --format VDI
@@ -91,20 +91,20 @@ VBoxManage storageattach kernel-ai-v0.2.0 --storagectl NVMe --port 0 --device 0 
 VBoxManage startvm kernel-ai-v0.2.0
 ```
 
-Then follow step 3, but type `models download qwen3-4b-2507` in place of `models import`, which cannot find its disk here. The system fetches the 2.5 GB from Hugging Face itself and checks them the same way. In our tests of this, in QEMU and on a fast connection, the download took about five to seven minutes. To turn the machine off, close its window and choose "Send the shutdown signal" (not tested).
+Then follow step 3, but type `models download qwen3-4b-2507` in place of `models import`, which cannot find its disk here. In our tests, in QEMU on a fast connection, the 2.5 GB took about five to seven minutes. To turn the machine off, close its window and choose "Send the shutdown signal" (not tested).
 
-Leave `--paravirtprovider` at `minimal`: only then does the system use its faster clock. How much that matters has not been measured. In a test in November 2026 the clock of a machine with these settings jumped ahead by two minutes, and the cause was not found. If the date is wrong, restart.
+Leave `--paravirtprovider` at `minimal`: only then does the system use its faster clock. In a test in November 2026 the clock of a machine with these settings jumped ahead by at least two minutes, and the cause was not found. If the date is wrong, restart.
 
 ### Things to type
 
 The Kai button, Ctrl+Esc or the Windows key (Command on a Mac) opens Start. Ctrl+Space opens Kai's pane. Ctrl+Alt+F12 switches to the full-screen console and back; a Mac laptop also needs fn. If your own desktop takes that key, open the monitor from QEMU's View menu and type `sendkey ctrl-alt-f12`; in VirtualBox, try Soft Keyboard under Input, Keyboard. Some questions can only be answered on the console: a script Kai wrote that needs your yes, an undo that asks first and, on a small screen, a message Kai would send.
 
 - `show me the cpus please` becomes an action that only reads, and runs. `ask What does an operating system kernel do?` gets an answer in words.
-- `help` lists the shell's commands. `ps` shows services, `mem` memory, and `undo` takes back the last change. On the console only, `:c` opens a C prompt that runs each line as you press Enter (`:rhai` leaves it), and `:help` lists more.
+- `help` lists the shell's commands, such as `ps` for services and `mem` for memory. On the console only, `:c` opens a C prompt that runs each line as you press Enter (`:rhai` leaves it), and `:help` lists more.
 
 ### Update later
 
-This is for a machine started from a release image; one you built is updated by building again. No update file is published yet. When a release has one, turn the machine off and attach the file as one more disk. In QEMU add `-drive if=none,id=update,format=raw,readonly=on,file=update.img -device virtio-blk-pci,drive=update,serial=kai-update`. In VirtualBox:
+This is for a machine started from a release image; one you built is updated by building again. When a release has an update file, turn the machine off and attach the file as one more disk. In QEMU add `-drive if=none,id=update,format=raw,readonly=on,file=update.img -device virtio-blk-pci,drive=update,serial=kai-update`. In VirtualBox:
 
 ```bash
 VBoxManage convertfromraw update.img update.vdi --format VDI
@@ -112,13 +112,13 @@ VBoxManage storagectl kernel-ai-v0.2.0 --name NVMe --portcount 2
 VBoxManage storageattach kernel-ai-v0.2.0 --storagectl NVMe --port 1 --device 0 --type hdd --medium update.vdi
 ```
 
-Start, type `update` and answer Run on the card that names the release. Our tests type it on the full-screen console; if no card appears, do the same, as in [step 3](#3-give-it-the-model). The system copies it and restarts into it. That can take minutes, and the desktop shows nothing meanwhile (the console does), so do not turn it off. Then leave the computer on for 40 minutes once. Until then the new release is on trial: if it fails, or after three shorter starts, the old one comes back and the settings and apps you changed since are undone. Your files stay.
+Start, type `update` and answer Run on the card that names the release; if no card appears, use the full-screen console, as in [step 3](#3-give-it-the-model). The system copies it and restarts into it. That can take minutes, and the desktop shows nothing meanwhile (the console does), so do not turn it off. Then leave the computer on for 40 minutes once. Until then the new release is on trial: if it fails, or after three shorter starts, the old one comes back and the settings and apps you changed since are undone. Your files stay.
 
 ### What does not work, or was never tested
 
 - **Real PCs** do not work: there is no installer and no driver for a real network card. USB sticks do not work either. Also missing: web browser, mail, office apps, sound, clipboard, keyboard layouts other than US, a login, disk encryption, search by meaning.
 - **`install`** works only for an app Kai just wrote; there is no app store. Lasting goals for Kai do not work. Files shows a text file but cannot open it in the Editor.
-- **Tests** start this image in QEMU with KVM on Linux, import a smaller model (Qwen3-0.6B), ask it a question and restart. Once a week a second test downloads that model from Hugging Face instead. The default model has been downloaded this way too, in runs started by hand, and answered; otherwise it is scored outside the virtual machine. An update from a disk is tested in QEMU on a small test disk, not on this image. Web pages come from a test server. Never tried: importing the default model from a disk, a Mac, the image or an update in VirtualBox, a real power cut during an update.
+- **Tests** start this image in QEMU with KVM on Linux, import a smaller model (Qwen3-0.6B), ask it a question and restart. Once a week a second test downloads that model from Hugging Face instead. The default model was downloaded this way too, in runs started by hand on GitHub's runners, and answered; otherwise it is scored outside the virtual machine. An update from a disk is tested in QEMU on a small test disk, not on this image. Web pages come from a test server. Never tried: importing the default model from a disk, a Mac, the image or an update in VirtualBox, a real power cut during an update.
 
 ### Build and test it from source
 
@@ -136,7 +136,7 @@ Without `--local`, `cargo xtask run` starts with no model, and everything except
 
 ## Status
 
-v0.2.0 is the first release that can import a model and take later updates. It replaces v0.1.0-rc.1, which could do neither. Expect faults, and keep nothing in it that you cannot lose.
+v0.2.0 is the first release that can import a model and take later updates. It replaces v0.1.0-rc.1, which could do neither. Keep nothing in it that you cannot lose.
 
 ## Licence
 
