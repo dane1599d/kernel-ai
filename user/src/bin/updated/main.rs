@@ -518,6 +518,7 @@ fn check(handle: Handle) -> Result<(), String> {
     if sys::slot_write(handle, active as u64, 0, &sector) != Err(Error::Permission) {
         return Err(String::from("SLOT_WRITE took the active slot"));
     }
+    println!("updated: SLOT_WRITE refuses the active slot");
     // R is writable from a committed slot, so it is probed only from a trial:
     // a write from a committed one would zero R's first sector.
     if !record(handle)?.slot(active).successful {
@@ -525,8 +526,8 @@ fn check(handle: Handle) -> Result<(), String> {
         if r_write != Err(Error::Permission) || r.flags & WRITABLE != 0 {
             return Err(String::from("SLOT_WRITE took R from a trial slot"));
         }
+        println!("updated: SLOT_WRITE refuses R from a trial slot");
     }
-    println!("updated: SLOT_WRITE refuses the active slot, and R from a trial slot");
     import_disk(handle)?;
 
     let mut nv = Nv {

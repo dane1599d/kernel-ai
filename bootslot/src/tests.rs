@@ -39,6 +39,14 @@ fn installed() -> Nv {
     nv
 }
 
+/// *Up* as the kernel's lever takes it: a first install commits there.
+fn come_up(nv: &mut Nv, slot: Slot) {
+    up(nv, slot);
+    if commits_at_up(&nv.record, slot) {
+        commit(nv, slot, 1);
+    }
+}
+
 /// One boot: the firmware picks, R decides if it is R, then `event`.
 fn step(nv: &mut Nv, event: Event) -> Slot {
     let slot = boot(nv);
@@ -55,9 +63,9 @@ fn step(nv: &mut Nv, event: Event) -> Slot {
         }
     }
     match event {
-        Event::Up => up(nv, slot),
+        Event::Up => come_up(nv, slot),
         Event::UpCommit => {
-            up(nv, slot);
+            come_up(nv, slot);
             commit(nv, slot, 1);
         }
         Event::Fault => fault(nv, slot, 1, 0),

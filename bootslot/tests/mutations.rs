@@ -19,7 +19,7 @@ use kernel::{Kernel, REAL};
 use std::panic::{self, AssertUnwindSafe};
 
 /// The kernel's fixes, each undone.
-const UNDONE: [(&str, Kernel); 12] = [
+const UNDONE: [(&str, Kernel); 13] = [
     (
         // #1561 F2a: *up* told the fault path its record only after writing
         // it and the one-shot.
@@ -109,6 +109,13 @@ const UNDONE: [(&str, Kernel); 12] = [
                     one_shot(Some(next)).map_err(ArmFailed::OneShot)
                 }
             },
+            ..REAL
+        },
+    ),
+    (
+        "every trial commits at up, an update beside the release that worked too",
+        Kernel {
+            commits_at_up: |record, slot| !record.slot(slot).successful,
             ..REAL
         },
     ),
