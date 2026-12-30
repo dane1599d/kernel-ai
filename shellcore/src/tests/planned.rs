@@ -68,7 +68,8 @@ impl Host for Planned {
     fn fs_read(&self, _: FsRead) -> Result<String, String> {
         Ok(String::new())
     }
-    /// As the supervisor lists them: every line but the shell's and llm's.
+    /// As the supervisor lists them: every line but the shell's and llm's, and
+    /// the apps built here.
     fn services(&self) -> Result<Vec<crate::targets::Service>, String> {
         if !self.answers.get() {
             return Err(String::from("the supervisor did not answer"));
@@ -76,6 +77,7 @@ impl Host for Planned {
         let names = self.plan.lines().filter_map(|l| l.split(' ').next());
         let listed = names.filter(|name| !matches!(*name, "shell" | "llm"));
         Ok(listed
+            .chain(self.apps.iter().copied())
             .map(|name| crate::targets::Service {
                 name: String::from(name),
                 pid: 0,
@@ -334,6 +336,23 @@ fn the_goals_agent_is_listed_only_where_goals_run() {
         assert!(reply.text.contains("index "), "{reply:?}");
         assert_eq!(reply.text.contains("goals "), shown, "{reply:?}");
     }
+}
+
+/// An app Kai built before the last one, or before a restart, is not said to
+/// need another build while it is open; a service's name is no app's.
+#[test]
+fn an_app_that_is_open_is_installed_already() {
+    let (host, mut shell) = with_apps(true, "", &["timer"]);
+    let again = shell.eval("install timer");
+    let said = "timer is installed already: `remove timer` takes it out";
+    assert_eq!(again, Reply::err(said));
+    let uses = shell.eval("show uses timer").text;
+    assert!(uses.contains("until Kai builds another app"), "{uses}");
+    for line in ["install fs", "install clock"] {
+        let reply = shell.eval(line);
+        assert!(!reply.ok && !reply.text.contains("already"), "{reply:?}");
+    }
+    untouched(&host, &mut shell, "an app that is open");
 }
 
 /// With no data disk there is no `pkg` to ask, and the refusal is the plain one.
