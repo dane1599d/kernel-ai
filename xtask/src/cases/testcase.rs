@@ -24,6 +24,8 @@ pub struct TestCase {
     /// included, contains entry N, in place of "ready for keys": a boot with no
     /// `test=` mode logs no such line (the release boot, `release_boot.rs`).
     pub keys_on: &'static [&'static str],
+    /// The waits it times and the longest each may take.
+    pub limits: &'static [crate::qemu::Limit],
     /// Texts that must all appear on the serial console for the case to pass.
     pub expect: &'static [&'static str],
     /// Tell the kernel the accelerator, `accel=kvm` or `accel=tcg`, for a
@@ -288,6 +290,7 @@ pub(crate) const fn case(name: &'static str, cmdline: &'static str) -> TestCase 
         forbid: FORBID,
         keys: &[],
         keys_on: &[],
+        limits: &[],
         expect: &[],
         accel: false,
         exact: &[],

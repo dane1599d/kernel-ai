@@ -1,8 +1,9 @@
 //! Running QEMU as a test: the console reader, the case's stages and cuts,
 //! and the verdict at the end.
 
-use super::console::{CPU_LINE, ci_warning, forbidden_verdict};
+use super::console::{CPU_LINE, ci_warning, forbidden_verdict, says};
 use super::keys::Typist;
+use super::limits::Waits;
 use super::retry::{self, Clash};
 use super::{QEMU_PASS, from_programs, shutdown, without_stamp};
 use crate::Accel;
@@ -164,7 +165,16 @@ fn run_once(
     let (seen_tx, seen_rx) = mpsc::channel();
     let cut_at = run.cut.clone();
     let capture = run.capture.clone();
-    let all = (expect.clone(), exact.clone(), None, Vec::new(), None);
+    let waits = || Waits::new(run.case.limits, started);
+    let all = (
+        waits(),
+        expect.clone(),
+        exact.clone(),
+        None,
+        Vec::new(),
+        None,
+    );
+    let mut waits = waits();
     // The echo runs apart from the reader, as in icount.rs: printing to a slow CI
     // log must never stop QEMU's output being read. A full pipe makes QEMU hold
     // the serial port busy, and the guest then waits for it with interrupts off,
@@ -186,6 +196,7 @@ fn run_once(
         for raw in BufReader::new(stdout).lines().map_while(Result::ok) {
             let _ = echo_tx.send(raw.clone());
             let line = without_stamp(&raw).to_string();
+            waits.line(&line, Instant::now());
             // A forbidden text fails the case from any program's line too.
             if forbidden.is_none() && forbid.iter().any(|text| line.contains(text)) {
                 forbidden = Some(line.trim_end().to_string());
@@ -197,7 +208,7 @@ fn run_once(
             }
             // A named line sends the next stage, whoever printed it.
             if let (Some(&on), Some(&keys)) = (keys_on.get(stage), stages.get(stage))
-                && line.contains(on)
+                && says(&line, on)
             {
                 stage += 1;
                 typist.send(keys);
@@ -246,7 +257,7 @@ fn run_once(
                 );
             }
         }
-        (missing, unseen, cpu_line, warnings, forbidden)
+        (waits, missing, unseen, cpu_line, warnings, forbidden)
     });
     let mut cut_seen = None;
     let mut stopped = false;
@@ -314,7 +325,7 @@ fn run_once(
             taken.option, taken.port
         ));
     }
-    let (missing, unseen, cpu_line, warnings, forbidden) = reader.join().unwrap_or(all);
+    let (waits, missing, unseen, cpu_line, warnings, forbidden) = reader.join().unwrap_or(all);
     // Every echoed line is out before the verdict.
     let _ = echo.join();
     for text in warnings {
@@ -330,6 +341,7 @@ fn run_once(
             accel
         );
     }
+    let waited = waits.verdict();
     // Before QEMU's own verdict: a forbidden line is said however the run ended.
     forbidden_verdict(forbidden)?;
     let reset = resets && !stopped && status.code() == Some(0);
@@ -353,6 +365,7 @@ fn run_once(
     if !unseen.is_empty() {
         return Err(format!("FAIL: never saw the exact lines {unseen:?}"));
     }
+    waited?;
     println!("xtask: PASS");
     Ok(())
 }

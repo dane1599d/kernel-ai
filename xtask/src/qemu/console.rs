@@ -9,6 +9,20 @@ pub(super) fn forbidden_verdict(forbidden: Option<String>) -> Result<(), String>
     }
 }
 
+/// A [`says`] text: any reply of the shell's, whatever its words.
+pub const REPLY: &str = "= ";
+
+/// Whether `line` holds `text`; for [`REPLY`], whether it starts with the lead
+/// of a reply and has words after it.
+pub(super) fn says(line: &str, text: &str) -> bool {
+    match text {
+        REPLY => line
+            .strip_prefix(REPLY)
+            .is_some_and(|words| !words.trim().is_empty()),
+        _ => line.contains(text),
+    }
+}
+
 /// The kernel's boot line naming the guest's vector features and XCR0, which a
 /// test repeats at its end.
 pub(super) const CPU_LINE: &str = "cpu: vector features:";

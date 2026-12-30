@@ -11,6 +11,7 @@ use std::thread;
 mod boot;
 mod console;
 mod keys;
+mod limits;
 pub mod net;
 mod retry;
 mod run;
@@ -23,9 +24,10 @@ pub use boot::{
 };
 #[cfg(test)]
 use console::ci_warning;
-pub use console::{from_programs, without_stamp};
+pub use console::{REPLY, from_programs, without_stamp};
 #[cfg(test)]
 use keys::Typist;
+pub use limits::Limit;
 #[cfg(test)]
 use net::command_word;
 use net::{NET_DEVICE, USER_NET};
