@@ -39,6 +39,14 @@ fn installed() -> Nv {
     nv
 }
 
+/// *Up* as the kernel's lever takes it: a first install commits there.
+fn come_up(nv: &mut Nv, slot: Slot) {
+    up(nv, slot);
+    if commits_at_up(&nv.record, slot) {
+        commit(nv, slot, 1);
+    }
+}
+
 /// One boot: the firmware picks, R decides if it is R, then `event`.
 fn step(nv: &mut Nv, event: Event) -> Slot {
     let slot = boot(nv);
@@ -55,9 +63,9 @@ fn step(nv: &mut Nv, event: Event) -> Slot {
         }
     }
     match event {
-        Event::Up => up(nv, slot),
+        Event::Up => come_up(nv, slot),
         Event::UpCommit => {
-            up(nv, slot);
+            come_up(nv, slot);
             commit(nv, slot, 1);
         }
         Event::Fault => fault(nv, slot, 1, 0),
@@ -156,9 +164,9 @@ fn a_committed_slot_gets_safe_mode_then_r_when_the_other_is_below_the_floor() {
     assert_eq!(nv.record.armed, None);
 }
 
-/// No install or update leaves two slots committed at one release, so this
-/// state is built by hand: it holds that the floor rule alone would not stop
-/// such a fall-back, not that a machine ever takes one.
+/// Two slots committed at one release, as a first install is once R has moved
+/// to its other copy (`tests/first_install.rs` goes there start by start):
+/// the floor rule does not stop the fall-back.
 #[test]
 fn a_committed_slot_falls_back_to_another_of_the_same_release() {
     let mut nv = installed();

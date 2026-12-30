@@ -5,8 +5,9 @@
 //! - In R: what `bootslot::r_boots` arms, after a fault or a lost boot; with no
 //!   record, `bootslot::rebuild` from kai-a's and kai-b's `boot/slot`.
 //! - In A or B: once the required checks pass (the supervisor running and the
-//!   shell serving), *up*. A fault from then on goes through [`on_fault`], which
-//!   records it and deletes the one-shot, so R boots next.
+//!   shell serving), *up*; a first install commits there, any other trial after
+//!   probation. A fault from then on goes through [`on_fault`], which records it
+//!   and deletes the one-shot, so R boots next.
 //!
 //! A boot is on a slot image when its entry's command line names `slot=`
 //! (`r`, `a` or `b`): Limine 12 reports partition 0 for a file loaded through
@@ -25,7 +26,7 @@
 //!
 //! A boot of A or B runs with the hardware watchdog armed
 //! ([`crate::watchdog`]) from the PCI bind. Once the lever has read the record
-//! it stays armed for a trial, until probation commits it, and is disarmed
+//! it stays armed for a trial, until the trial commits, and is disarmed
 //! for a committed slot, no record or one that does not decode or fit. Any
 //! other failed read leaves it armed, petted, for the whole boot.
 
@@ -56,7 +57,7 @@ const FAULT_PANIC: u8 = 1;
 /// fault path writes from.
 static BOOTED: Mutex<Option<(Nv, Slot)>> = Mutex::new(None);
 /// Held across BOOTREC_SET's read of the record and its writes (the record,
-/// then the one-shot), and across probation's commit from the record it reads,
+/// then the one-shot), and across a commit, from the record it reads,
 /// so POWER_REBOOT's reset ([`reset_when_set`]) never lands between the writes
 /// and each change is made to the record as the firmware holds it.
 static SETTING: Mutex<()> = Mutex::new(());
@@ -267,7 +268,7 @@ pub fn lever_done() -> bool {
 }
 
 static LEVER_DONE: AtomicBool = AtomicBool::new(false);
-/// Probation committed this boot's slot (and logged it).
+/// This boot committed its slot (and logged it).
 static COMMITTED: AtomicBool = AtomicBool::new(false);
 /// *Up*'s record write failed: the firmware still holds the try this boot
 /// spent, so [`set`] never arms this slot again while it is a trial.
@@ -444,6 +445,10 @@ fn lever(test: bool) {
         threads::sleep_ms(seconds * 1000);
         log!("slots: slot-do=wait: up {seconds} s past the lever, with no reset");
     }
+    // Both slots hold one release: probation has no older one to go back to.
+    if bootslot::commits_at_up(&nv.record, slot) {
+        commit(slot, "came up with no other release to go back to");
+    }
     if test {
         finish(&nv, written);
     }
@@ -451,7 +456,7 @@ fn lever(test: bool) {
     if let Err(error) = written {
         log!("slots: SetVariable failed: {error:?}");
     }
-    let trial = !nv.record.slot(slot).successful;
+    let trial = !nv.record.slot(slot).successful && !COMMITTED.load(Ordering::SeqCst);
     // A trial slot runs on probation until it commits (ADR 0008 §5).
     if trial && let Err(why) = threads::spawn("probation", probation, slot as usize) {
         log!(
@@ -516,15 +521,17 @@ fn probation(raw: usize) {
             if !checks_pass() {
                 crate::fail("slots: the last check before commit failed");
             }
-            return commit(slot, calls, elapsed);
+            let s = elapsed / 1000;
+            let why = alloc::format!("passed probation ({calls} requests, {s} s)");
+            return commit(slot, &why);
         }
     }
 }
 
 /// *commit*: from the record as the firmware holds it now, read and written
 /// under SETTING, so a change `updated` made since boot stays and no
-/// BOOTREC_SET lands between the read and the write.
-fn commit(slot: Slot, calls: u64, elapsed_ms: u64) {
+/// BOOTREC_SET lands between the read and the write. `why` is for the log.
+fn commit(slot: Slot, why: &str) {
     let epoch = own_release().map_or(0, |(_, epoch)| epoch);
     let committed = bootslot::glue::commit_step(
         || SETTING.lock(),
@@ -539,11 +546,7 @@ fn commit(slot: Slot, calls: u64, elapsed_ms: u64) {
     };
     match committed {
         Ok(()) => {
-            log!(
-                "slots: {} passed probation ({calls} requests, {} s) and is committed",
-                entry_id(slot),
-                elapsed_ms / 1000
-            );
+            log!("slots: {} {why} and is committed", entry_id(slot));
             COMMITTED.store(true, Ordering::SeqCst);
             crate::watchdog::disarm();
         }

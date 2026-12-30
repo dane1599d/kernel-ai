@@ -14,8 +14,9 @@ use crate::{Nv, Reason, Record, Slot, SlotState, arm, may_boot, stage_end};
 /// Each slot with a record at or above `floor` is a trial of its own release,
 /// the newer above the older (A above B on a tie), and the newer is armed;
 /// any other slot is Unbootable. Nothing is committed and the record's floors
-/// stay 0 until a slot passes probation. The slot armed, or `None` when no
-/// slot qualifies and R stays up.
+/// stay 0 until a slot commits: at its first *up* when both hold one release
+/// ([`commits_at_up`](crate::commits_at_up)), else after probation. The slot
+/// armed, or `None` when no slot qualifies and R stays up.
 pub fn rebuild(nv: &mut Nv, a: Option<u32>, b: Option<u32>, floor: u32) -> Option<Slot> {
     nv.record = Record::default();
     let (a, b) = (a.filter(|&s| s >= floor), b.filter(|&s| s >= floor));
@@ -50,17 +51,19 @@ pub fn install(nv: &mut Nv, release_seq: u32) {
     rebuild(nv, Some(release_seq), Some(release_seq), release_seq);
 }
 
-/// What R arms after `slot` is given up: the other committed slot; or, while
-/// nothing has committed since a rebuild (neither slot successful), the other
-/// slot as long as it may boot, its own tries bounding the loop. Without
-/// that, a rebuild that armed a newer slot whose update had failed would
-/// leave the older one, good but now a trial, never booted again.
+/// What R arms after `slot` is given up: the other committed slot; or the
+/// other slot as long as it may boot, its own tries bounding the loop, while
+/// nothing has committed since a rebuild (neither slot successful) or when it
+/// holds `slot`'s own release. Without the first, a rebuild that armed a newer
+/// slot whose update had failed would leave the older one, good but now a
+/// trial, never booted again; without the second, a first install's untouched
+/// copy. A newer trial beside a committed slot is not armed (ADR 0008 §4).
 pub(crate) fn fallback(record: &Record, slot: Slot) -> Option<Slot> {
     record.other_successful(slot).or_else(|| {
         let other = slot.other()?;
         let committed = [Slot::A, Slot::B]
             .iter()
             .any(|&s| record.slot(s).successful);
-        (!committed && may_boot(record, other)).then_some(other)
+        ((!committed || record.same_release(slot)) && may_boot(record, other)).then_some(other)
     })
 }

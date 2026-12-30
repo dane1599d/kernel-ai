@@ -76,6 +76,8 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu max -smp 4 -m 6G \
 
 Use your own copy of `OVMF_VARS.fd`; the firmware writes to it. The first start installs the system and restarts once by itself. The release notes say to import the model instead, but rc.1 cannot: it has no signed list of models to check a file against. Attaching the model as a `kai-model` disk is read from rc.1's code and has not been tried. CI booted that build, with a test key added, but not with such a disk.
 
+If rc.1 stays in recovery after a few short sittings, power it off and start it again with a fresh copy of `OVMF_VARS.fd`: that clears the record of those starts, and your files stay on the disk image (read from rc.1's code, not tried).
+
 ### Things to type
 
 Press Super for Start or Ctrl+Space for Kai's pane, or open Terminal for the `kai>` prompt. Ctrl+Alt+F12 switches to a full-screen console, with the same prompt, and back. Lines that start with `:` are kernel commands (`:help` lists them) and work only on the console. So does what asks a question the desktop cannot show: `tune`, and a script Kai wrote that needs your yes.

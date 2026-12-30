@@ -299,7 +299,7 @@ const STAGE_2: TestCase = TestCase {
         "test=update panic=reset",
         true,
         &[
-            "updated: SLOT_WRITE refuses the active slot, and R from a trial slot",
+            "updated: SLOT_WRITE refuses the active slot",
             "updated: staged B as release 2: ",
             "update: restarting into kai-b",
             NVME_DOWN,
