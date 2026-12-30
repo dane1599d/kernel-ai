@@ -1,5 +1,5 @@
-//! `Op::Image` drawn as itself: an RGBA8 picture (straight alpha, as kaimedia
-//! gives) scaled into a rectangle of the frame and blended over what is there.
+//! `Op::Image` drawn as itself: an RGBA8 picture (straight alpha) scaled
+//! into a rectangle of the frame and blended over what is there.
 //!
 //! * Fit: [`Fit::Contain`] keeps the whole picture inside the rectangle,
 //!   [`Fit::Cover`] fills it and cuts what overhangs; both keep the aspect and
