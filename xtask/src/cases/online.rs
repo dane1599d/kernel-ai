@@ -225,16 +225,52 @@ const INSTALL: &[&str] = &[
     "slots: next boot kai-a",
 ];
 
-/// `update-online` boot 3: B boots release 2, and the same repository offered
+/// `update-online` boot 4: B kept release 2, and the same repository offered
 /// again is refused, now from the root `/system/trust` kept.
 const B_FROM_NET: TestCase = online_boot(
-    "update-online (3: kai-b boots release 2)",
+    "update-online (4: kai-b is offered release 2 again)",
+    &[
+        "slots: booted kai-b (record read)",
+        "slots: up in kai-b (committed, 0 tries left)",
+        "updated: reconciled: Held",
+        "updated: the trusted root is /system/trust's",
+        "updated: FAIL refused: release 2 is not newer than 2 (anti-rollback)",
+        "updated: restarting into the running slot",
+    ],
+    Fault::None,
+);
+
+/// Boot 3 of a chain that offers the committed B another update: B boots
+/// release 2 and commits.
+const fn b_commits(name: &'static str, then: &'static TestCase) -> TestCase {
+    TestCase {
+        then: Some(then),
+        ..slot_boot(
+            name,
+            "test=slot slot-do=commit panic=reset",
+            &[
+                "slots: booted kai-b (record read)",
+                "slots: up in kai-b (trial, 2 tries left)",
+                "slots: committed kai-b",
+            ],
+        )
+    }
+}
+const B_COMMITS: TestCase = b_commits(
+    "update-online (3: kai-b boots release 2 and commits)",
+    &B_FROM_NET,
+);
+
+/// The last boot of `update-online-retry` and `-resume`: B boots release 2 on
+/// trial, from which nothing is written over A, what it falls back to.
+const B_ON_TRIAL: TestCase = online_boot(
+    "update-online (last: kai-b boots release 2 on trial)",
     &[
         "slots: booted kai-b (record read)",
         "slots: up in kai-b (trial, 2 tries left)",
         "updated: reconciled: OnTrial",
         "updated: the trusted root is /system/trust's",
-        "updated: FAIL refused: release 2 is not newer than 2 (anti-rollback)",
+        "updated: FAIL refused: a trial slot never stages over the committed slot it falls back to",
         "updated: restarting into the running slot",
     ],
     Fault::None,
@@ -243,7 +279,7 @@ const B_FROM_NET: TestCase = online_boot(
 /// `update-online` boot 2: `updated` in A reads the repository's metadata over
 /// TLS, streams release 2 into B in checked 2 MiB chunks, and restarts into it.
 const A_FROM_NET: TestCase = TestCase {
-    then: Some(&B_FROM_NET),
+    then: Some(&B_COMMITS),
     ..online_boot(
         "update-online (2: updated writes kai-b over the network)",
         &[
@@ -276,7 +312,7 @@ const A_AFTER_FLIP: TestCase = slot_boot(
     "test=slot panic=reset",
     &[
         "slots: booted kai-a (record read)",
-        "slots: up in kai-a (trial, 1 tries left)",
+        "slots: up in kai-a (committed, 0 tries left)",
         "slots: kai-b cannot boot (Updating)",
     ],
 );
@@ -307,15 +343,15 @@ const A_REFUSES_EXPIRED: TestCase = online_boot(
     Fault::Expired,
 );
 
-/// `update-online-rollback` boot 3: B boots release 2, and the repository now
+/// `update-online-rollback` boot 4: B kept release 2, and the repository now
 /// serves a timestamp at a newer version that names an older snapshot than the
 /// one boot 2 trusted: refused by name, from the metadata `/system/trust` kept.
 const B_ROLLED_BACK: TestCase = online_boot(
-    "update-online-rollback (3: kai-b is offered older metadata)",
+    "update-online-rollback (4: kai-b is offered older metadata)",
     &[
         "slots: booted kai-b (record read)",
-        "slots: up in kai-b (trial, 2 tries left)",
-        "updated: reconciled: OnTrial",
+        "slots: up in kai-b (committed, 0 tries left)",
+        "updated: reconciled: Held",
         "updated: the trusted root is /system/trust's",
         "updated: FAIL refused: the repository was refused: bad version: timestamp names an older snapshot",
         "updated: restarting into the running slot",
@@ -323,10 +359,15 @@ const B_ROLLED_BACK: TestCase = online_boot(
     Fault::RolledBack,
 );
 
+const B_COMMITS_NEWER: TestCase = b_commits(
+    "update-online-rollback (3: kai-b boots release 2 and commits)",
+    &B_ROLLED_BACK,
+);
+
 /// `update-online-rollback` boot 2: the update is taken from metadata at version
 /// 2 of the timestamp and the snapshot, which `/system/trust` then keeps.
 const A_NEWER_METADATA: TestCase = TestCase {
-    then: Some(&B_ROLLED_BACK),
+    then: Some(&B_COMMITS_NEWER),
     ..online_boot(
         "update-online-rollback (2: updated takes metadata at version 2)",
         &[
@@ -344,7 +385,7 @@ const A_NEWER_METADATA: TestCase = TestCase {
 /// boot, and the second call keeps those three after reading them back, and
 /// fetches the rest.
 const A_RETRIES: TestCase = TestCase {
-    then: Some(&B_FROM_NET),
+    then: Some(&B_ON_TRIAL),
     ..online_boot(
         "update-online-retry (2: updated tries again after a cut)",
         &[
@@ -362,7 +403,7 @@ const A_RETRIES: TestCase = TestCase {
 /// the mark in `/system/updates` (the data disk carries over) says so: the
 /// run keeps those three after reading them back, and fetches the rest.
 const A_RESUMED: TestCase = TestCase {
-    then: Some(&B_FROM_NET),
+    then: Some(&B_ON_TRIAL),
     keeps_slot_b: true,
     ..online_boot(
         "update-online-resume (3: updated resumes where it was stopped)",

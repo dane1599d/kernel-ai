@@ -166,7 +166,7 @@ fn a_boot_in_b_writes_a_and_a_boot_in_r_writes_the_slot_it_names() {
 }
 
 /// A trial never stages over the committed slot it would fall back to; with
-/// neither committed (a fresh install), it may.
+/// neither committed (a record rebuilt from two releases), it may.
 #[test]
 fn a_trial_slot_never_stages_over_the_committed_one() {
     let record = record(SEQ - 1);

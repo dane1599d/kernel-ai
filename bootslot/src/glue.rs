@@ -61,10 +61,11 @@ pub fn up_step<E, T, R, O>(
     written
 }
 
-/// Probation's commit of `slot`: SETTING held (`hold`) before the record is
-/// read (`read`), so no BOOTREC_SET lands between the read and the set and a
-/// change `updated` made meanwhile stays; then [`commit`](crate::commit) at `epoch`, set by
-/// `set` while SETTING is still held. `None` when there is no record.
+/// The commit of `slot`, after probation or at *up* ([`commits_at_up`](crate::commits_at_up)):
+/// SETTING held (`hold`) before the record is read (`read`), so no BOOTREC_SET
+/// lands between the read and the set and a change `updated` made meanwhile
+/// stays; then [`commit`](crate::commit) at `epoch`, set by `set` while
+/// SETTING is still held. `None` when there is no record.
 pub fn commit_step<G, E>(
     hold: impl FnOnce() -> G,
     read: impl FnOnce() -> Option<Record>,

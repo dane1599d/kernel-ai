@@ -1,10 +1,11 @@
 //! U, updates and the trust root: `kaituf`, `bootslot`, `updated` (ADR 0008).
 //!
 //! The boot lever on the R/A/B slot disk. One case boots
-//! ten times on one variable store, each boot a `then` of the one before, and
+//! twelve times on one variable store, each boot a `then` of the one before, and
 //! every boot must land where `bootslot` says: a fresh install in R, A's first
-//! trial boot and commit, B staged, B failing all three of its tries through R,
-//! and A again, saying what happened to B.
+//! start, which commits it, more starts of A than a trial has tries, B staged,
+//! B failing all three of its tries through R, and A again, saying what
+//! happened to B.
 
 use super::{SlotB, TestCase, UpdateDisk, case};
 use crate::blklog::Data;
@@ -37,7 +38,7 @@ pub(super) const fn boot(
 }
 
 const A_AGAIN: TestCase = boot(
-    "slot-ab (10: back on kai-a)",
+    "slot-ab (12: back on kai-a)",
     "test=slot panic=reset",
     &[
         // A slot boot holds updated's record calls until its lever has run.
@@ -51,7 +52,7 @@ const A_AGAIN: TestCase = boot(
 const R_GIVES_UP_ON_B: TestCase = TestCase {
     then: Some(&A_AGAIN),
     ..boot(
-        "slot-ab (9: R moves to kai-a)",
+        "slot-ab (11: R moves to kai-a)",
         "test=slot panic=reset",
         &[
             "slots: booted recovery (record read)",
@@ -62,7 +63,7 @@ const R_GIVES_UP_ON_B: TestCase = TestCase {
 const B_FAILS_3: TestCase = TestCase {
     then: Some(&R_GIVES_UP_ON_B),
     ..boot(
-        "slot-ab (8: kai-b fails a third time)",
+        "slot-ab (10: kai-b fails a third time)",
         "test=slot slot-do=panic panic=reset",
         &[
             "slots: booted kai-b",
@@ -73,7 +74,7 @@ const B_FAILS_3: TestCase = TestCase {
 const R_RETRIES_B_2: TestCase = TestCase {
     then: Some(&B_FAILS_3),
     ..boot(
-        "slot-ab (7: R tries kai-b again)",
+        "slot-ab (9: R tries kai-b again)",
         "test=slot panic=reset",
         &["slots: R arms kai-b (trial)"],
     )
@@ -81,7 +82,7 @@ const R_RETRIES_B_2: TestCase = TestCase {
 const B_FAILS_2: TestCase = TestCase {
     then: Some(&R_RETRIES_B_2),
     ..boot(
-        "slot-ab (6: kai-b fails again)",
+        "slot-ab (8: kai-b fails again)",
         "test=slot slot-do=panic panic=reset",
         &[
             "slots: booted kai-b",
@@ -92,7 +93,7 @@ const B_FAILS_2: TestCase = TestCase {
 const R_RETRIES_B: TestCase = TestCase {
     then: Some(&B_FAILS_2),
     ..boot(
-        "slot-ab (5: R tries kai-b again)",
+        "slot-ab (7: R tries kai-b again)",
         "test=slot panic=reset",
         &[
             "slots: booted recovery (record read)",
@@ -103,7 +104,7 @@ const R_RETRIES_B: TestCase = TestCase {
 const B_FAILS: TestCase = TestCase {
     then: Some(&R_RETRIES_B),
     ..boot(
-        "slot-ab (4: kai-b fails before its checks)",
+        "slot-ab (6: kai-b fails before its checks)",
         "test=slot slot-do=panic panic=reset",
         &[
             "slots: booted kai-b (record read)",
@@ -114,7 +115,7 @@ const B_FAILS: TestCase = TestCase {
 const A_STAGES_B: TestCase = TestCase {
     then: Some(&B_FAILS),
     ..boot(
-        "slot-ab (3: kai-a stages kai-b)",
+        "slot-ab (5: kai-a stages kai-b)",
         "test=slot slot-do=stage slot-seq=2 panic=reset",
         &[
             "slots: up in kai-a (committed, 0 tries left)",
@@ -123,15 +124,35 @@ const A_STAGES_B: TestCase = TestCase {
         ],
     )
 };
-const A_COMMITS: TestCase = TestCase {
-    then: Some(&A_STAGES_B),
+/// A short start of the committed kai-a: it spends no try.
+const fn a_short(name: &'static str, then: &'static TestCase) -> TestCase {
+    TestCase {
+        then: Some(then),
+        ..boot(
+            name,
+            "test=slot panic=reset",
+            &[
+                "slots: up in kai-a (committed, 0 tries left)",
+                "slots: next boot kai-a",
+            ],
+        )
+    }
+}
+const A_THIRD: TestCase = a_short("slot-ab (4: a third short start)", &A_STAGES_B);
+const A_SECOND: TestCase = a_short("slot-ab (3: a second short start)", &A_THIRD);
+/// A first install's first start commits it (`bootslot::commits_at_up`), with
+/// no probation. Were it a trial, three short starts would spend its tries and
+/// boot 5 would be R's.
+const A_FIRST: TestCase = TestCase {
+    then: Some(&A_SECOND),
     ..boot(
-        "slot-ab (2: kai-a commits)",
-        "test=slot slot-do=commit panic=reset",
+        "slot-ab (2: kai-a's first start commits it)",
+        "test=slot panic=reset",
         &[
             "slots: booted kai-a (record read)",
             "slots: up in kai-a (trial, 2 tries left)",
-            "slots: committed kai-a",
+            "slots: kai-a came up with no other release to go back to and is committed",
+            "watchdog: disarmed",
             "slots: next boot kai-a",
         ],
     )
@@ -161,29 +182,37 @@ const REBUILD_B_CLEARED: TestCase = TestCase {
         ],
     )
 };
-/// The same with kai-b at a newer release than kai-a: the newer is armed.
-const REBUILD_B_NEWER: TestCase = TestCase {
-    slot_b: SlotB::Release(2),
-    ..boot(
-        "slot-rebuild-b-newer",
-        "test=slot panic=reset",
-        &[
-            "slots: booted recovery (record missing)",
-            "slots: in R with no record: rebuilt from boot/slot: kai-a Some(1), kai-b Some(2)",
-            "slots: R arms kai-b (trial)",
-            "slots: next boot kai-b",
-        ],
-    )
-};
+/// The same with kai-b at a newer release than kai-a: the newer is armed. A
+/// trial beside another release, so probation's cases start from it too.
+const fn b_newer(name: &'static str, then: Option<&'static TestCase>) -> TestCase {
+    TestCase {
+        slot_b: SlotB::Release(2),
+        then,
+        ..boot(
+            name,
+            "test=slot panic=reset",
+            &[
+                "slots: booted recovery (record missing)",
+                "slots: in R with no record: rebuilt from boot/slot: kai-a Some(1), kai-b Some(2)",
+                "slots: R arms kai-b (trial)",
+                "slots: next boot kai-b",
+            ],
+        )
+    }
+}
 
-/// `update-stage` boot 3: B, written by `updated`, boots as its trial.
+/// `update-stage` boot 3: B, written by `updated`, boots as its trial, beside
+/// the committed A: from it R and A are not to be written.
 const B_UP: TestCase = boot(
     "update-stage (3: kai-b boots its trial)",
-    "test=slot panic=reset",
+    "test=update panic=reset",
     &[
         "slots: booted kai-b (record read)",
         "slots: up in kai-b (trial, 2 tries left)",
-        "slots: next boot kai-b",
+        "updated: SLOT_WRITE refuses the active slot",
+        "updated: SLOT_WRITE refuses R from a trial slot",
+        "updated: FAIL refused: B is a trial and A is committed; staging A would leave nothing to fall back to",
+        "update: restarting into kai-b",
     ],
 );
 /// `update-stage` boot 2: `updated` in A checks the Update calls, the import
@@ -201,7 +230,7 @@ const A_UPDATES: TestCase = TestCase {
             "updated: slots R ",
             "this boot runs in A",
             "block: kai-import disk holds a GGUF file; a disk with a role is never the model",
-            "updated: SLOT_WRITE refuses the active slot, and R from a trial slot",
+            "updated: SLOT_WRITE refuses the active slot",
             "updated: the import disk reads, 4104 sectors of a GGUF file, and SLOT_WRITE refuses it",
             "updated: BOOTREC_SET refuses a bad record and arming a slot being written",
             "updated: staged B as release 2: ",
@@ -211,18 +240,21 @@ const A_UPDATES: TestCase = TestCase {
 };
 
 /// `update-disk` boot 5: committed B finds `pending` and clears it, with no
-/// restore.
+/// restore, and the same disk offered again is no newer release.
 const B_HELD: TestCase = TestCase {
     data: Some(DATA),
+    update: Some(UpdateDisk::ROOT1),
     ..boot(
         "update-disk (5: the update held)",
-        "test=update updated=reconcile panic=reset",
+        "test=update updated=update panic=reset",
         &[
             "slots: booted kai-b (record read)",
             "updated: release 2 in B committed; the update held",
             "updated: update snapshot ",
             " is dropped",
             "updated: reconciled: Held",
+            "updated: FAIL refused: release 2 is not newer than 2 (anti-rollback)",
+            "updated: restarting into the running slot",
         ],
     )
 };
@@ -239,8 +271,9 @@ const B_AGAIN: TestCase = TestCase {
         ],
     )
 };
-/// `update-disk` boot 3: B boots release 2, and the same disk offered again is
-/// refused, now from the root `/system/trust` kept.
+/// `update-disk` boot 3: B boots release 2 on trial. The same disk offered
+/// again checks out from the root `/system/trust` kept, and is refused: it
+/// would be written over A, which the trial falls back to.
 const B_FROM_DISK: TestCase = TestCase {
     then: Some(&B_AGAIN),
     data: Some(DATA),
@@ -253,7 +286,7 @@ const B_FROM_DISK: TestCase = TestCase {
             "slots: up in kai-b (trial, 2 tries left)",
             "updated: reconciled: OnTrial",
             "updated: the trusted root is /system/trust's",
-            "updated: FAIL refused: release 2 is not newer than 2 (anti-rollback)",
+            "updated: FAIL refused: B is a trial and A is committed; staging A would leave nothing to fall back to",
             "updated: restarting into the running slot",
         ],
     )
@@ -282,7 +315,7 @@ const A_AFTER_REFUSAL: TestCase = boot(
     "test=slot panic=reset",
     &[
         "slots: booted kai-a (record read)",
-        "slots: up in kai-a (trial, 1 tries left)",
+        "slots: up in kai-a (committed, 0 tries left)",
         "slots: kai-b cannot boot (Updating)",
     ],
 );
@@ -301,24 +334,28 @@ const A_REFUSES: TestCase = TestCase {
     )
 };
 
-/// After probation: the next boot of A finds it committed.
-const A_COMMITTED: TestCase = boot(
-    "slot-probation (3: kai-a committed)",
+/// After probation: the next boot of B finds it committed, and the floor its
+/// release set retired A.
+const B_COMMITTED: TestCase = boot(
+    "slot-probation (3: kai-b committed)",
     "test=slot panic=reset",
-    &["slots: up in kai-a (committed, 0 tries left)"],
+    &[
+        "slots: up in kai-b (committed, 0 tries left)",
+        "slots: kai-a cannot boot (Unbootable)",
+    ],
 );
 /// Probation's busy rule: 6 shell requests and 3 s, then a last check.
-const A_PROBATION: TestCase = TestCase {
-    then: Some(&A_COMMITTED),
+const B_PROBATION: TestCase = TestCase {
+    then: Some(&B_COMMITTED),
     resets: false,
     ..boot(
-        "slot-probation (2: kai-a on probation)",
+        "slot-probation (2: kai-b on probation)",
         "test=probation probation_calls=5 probation_ms=3000 probation-lines=6 panic=reset",
         &[
-            "slots: up in kai-a (trial, 2 tries left)",
+            "slots: up in kai-b (trial, 2 tries left)",
             "probation: sent the shell 6 requests",
-            "slots: kai-a passed probation (",
-            "probation: kai-a is committed",
+            "slots: kai-b passed probation (",
+            "probation: kai-b is committed",
         ],
     )
 };
@@ -326,29 +363,29 @@ const A_PROBATION: TestCase = TestCase {
 /// The trial runs about 24 s against a 10 s watchdog, so the petting is what
 /// keeps it up (#1571's review): a watchdog reset fails the boot. 10 s, not
 /// 5, rides out a few seconds' vCPU stall (#1632's review).
-const A_IDLE: TestCase = TestCase {
+const B_IDLE: TestCase = TestCase {
     resets: false,
     ..boot(
-        "slot-idle (2: an idle kai-a commits, petted past a 10 s watchdog)",
+        "slot-idle (2: an idle kai-b commits, petted past a 10 s watchdog)",
         "test=probation probation_calls=1000 probation_ms=6000 watchdog_s=10 panic=reset",
         &[
             "watchdog: armed for 10 s",
             "probation: sent the shell 0 requests",
-            "slots: kai-a passed probation (0 requests, ",
+            "slots: kai-b passed probation (0 requests, ",
             "watchdog: disarmed",
-            "probation: kai-a is committed",
+            "probation: kai-b is committed",
         ],
     )
 };
 
 /// `slot-rebase` boot 3: the commit a stale set would have dropped is there.
 const REBASE_KEPT: TestCase = boot(
-    "slot-rebase (3: kai-a committed)",
+    "slot-rebase (3: kai-b committed)",
     "test=slot panic=reset",
-    &["slots: up in kai-a (committed, 0 tries left)"],
+    &["slots: up in kai-b (committed, 0 tries left)"],
 );
 /// `slot-rebase` boot 2 (#1567's review): `updated` reads the record while
-/// kai-a is a trial and sets it only after probation commits it, so
+/// kai-b is a trial and sets it only after probation commits it, so
 /// BOOTREC_SET answers Busy and `updated`'s `set` rebases onto the commit.
 /// `probation_ms=15000` puts the idle commit about 60 s in, well after the
 /// read and inside `updated`'s 120 s wait.
@@ -358,12 +395,12 @@ const REBASE_SETS: TestCase = TestCase {
         "slot-rebase (2: a set from before the commit is rebased)",
         "test=update updated=rebase probation_calls=1000 probation_ms=15000 panic=reset",
         &[
-            "slots: up in kai-a (trial, 2 tries left)",
-            "updated: rebase: read the record while A is a trial",
-            "slots: kai-a passed probation (0 requests, ",
-            "updated: rebase: A is committed; setting the record read before",
-            "updated: A committed meanwhile; setting the record again with it",
-            "updated: rebase: A's commit stayed",
+            "slots: up in kai-b (trial, 2 tries left)",
+            "updated: rebase: read the record while B is a trial",
+            "slots: kai-b passed probation (0 requests, ",
+            "updated: rebase: B is committed; setting the record read before",
+            "updated: B committed meanwhile; setting the record again with it",
+            "updated: rebase: B's commit stayed",
             "updated: restarting into the running slot",
         ],
     )
@@ -550,7 +587,7 @@ pub(super) const CASES: &[TestCase] = &[
         ..case("tuf-bench", "test=tuf-bench")
     },
     TestCase {
-        then: Some(&A_COMMITS),
+        then: Some(&A_FIRST),
         ..boot("slot-ab", "test=slot panic=reset", INSTALL)
     },
     // A trial that hangs with interrupts off (ADR 0008 §5): the hardware
@@ -576,20 +613,11 @@ pub(super) const CASES: &[TestCase] = &[
     },
     // Probation (ADR 0008 §5): a trial slot commits after its requests and
     // time with no fault, or, idle, after 4 times the time and 2 checks.
-    TestCase {
-        then: Some(&A_PROBATION),
-        ..boot("slot-probation", "test=slot panic=reset", INSTALL)
-    },
-    TestCase {
-        then: Some(&A_IDLE),
-        ..boot("slot-idle", "test=slot panic=reset", INSTALL)
-    },
+    b_newer("slot-probation", Some(&B_PROBATION)),
+    b_newer("slot-idle", Some(&B_IDLE)),
     // A set from a record read before probation's commit: Busy, then rebased
     // onto the commit, which the next boot still finds.
-    TestCase {
-        then: Some(&REBASE_SETS),
-        ..boot("slot-rebase", "test=slot panic=reset", INSTALL)
-    },
+    b_newer("slot-rebase", Some(&REBASE_SETS)),
     // A fault inside a firmware call still resets, and R boots next.
     TestCase {
         then: Some(&A_EFI_FAULT),
@@ -640,5 +668,5 @@ pub(super) const CASES: &[TestCase] = &[
         Some(&RB_COMMIT),
     ),
     REBUILD_B_CLEARED,
-    REBUILD_B_NEWER,
+    b_newer("slot-rebuild-b-newer", None),
 ];
