@@ -117,10 +117,10 @@ fn main() -> i32 {
     // judges a trial it finds by what `llm` says this boot runs.
     let folders = folders::Folders::from_startup().ok();
     let test = args.split_whitespace().any(|w| w == "fetch=test");
-    let (hosts, lists) = (offers::hosts(test), download::lists(test));
+    let hosts = offers::hosts(test);
     let mut channel = folders
         .as_ref()
-        .and_then(|f| models::Channel::open(handle, f, user::route(0), hosts, lists));
+        .and_then(|f| models::Channel::open(handle, f, user::route(0), hosts));
     let again = modelchan::trial::started_again(args);
     if let Some(channel) = &mut channel
         && let Err(why) = channel.at_boot(again)

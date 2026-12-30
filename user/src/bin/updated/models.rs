@@ -86,7 +86,7 @@ fn role() -> Result<Vec<Signed>, String> {
 pub(crate) type Lists = Vec<(Sha256, TargetFile)>;
 
 /// The role's models, and the chunk lists it signs beside them, each by its
-/// model's SHA-256 (the download fetches a list and holds it to its target).
+/// model's SHA-256 (the download holds the image's copy to its target).
 fn role_and_lists() -> Result<(Vec<Signed>, Lists), String> {
     let checked = kaipkg::models::check(&mut BootRepo)?;
     for (path, why) in &checked.refused {
@@ -129,10 +129,8 @@ pub struct Channel {
     /// When the probation's last look at `llm` ended, and what `llm` said.
     asked_ms: u64,
     last_health: Option<(u64, Option<String>)>,
-    /// The hosts models are downloaded from (`offers::hosts`), and where the
-    /// role's chunk lists are (`download::lists`).
+    /// The hosts models are downloaded from (`offers::hosts`).
     hosts: &'static [Hosts],
-    lists: String,
     download: Option<download::Running>,
     /// The last download's end: the target it stored, or why it stopped.
     downloaded: Option<Result<String, String>>,
@@ -150,7 +148,6 @@ impl Channel {
         folders: &Folders,
         llm: Option<Handle>,
         hosts: &'static [Hosts],
-        lists: String,
     ) -> Option<Channel> {
         Some(Channel {
             update,
@@ -163,7 +160,6 @@ impl Channel {
             asked_ms: 0,
             last_health: None,
             hosts,
-            lists,
             download: None,
             downloaded: None,
         })
@@ -321,15 +317,7 @@ impl Channel {
         let store = self.stored(&signed, embedder)?;
         let facts = offers::Facts::read(self.store, &signed)?;
         let machine = facts.machine(&store, self.hosts);
-        let run = download::start(
-            self.store,
-            &signed,
-            &lists,
-            &machine,
-            id,
-            &self.lists,
-            embedder,
-        )?;
+        let run = download::start(self.store, &signed, &lists, &machine, id, embedder)?;
         let target = signed
             .iter()
             .find(|t| t.id == run.id())

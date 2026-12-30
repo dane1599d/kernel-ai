@@ -68,17 +68,13 @@ pub fn image_chunks(
     let Some(bytes) = files.file(&image_chunks_path(sha256), list.length)? else {
         return Ok(None);
     };
-    match bytes.len() as u64 == list.length && crate::sha256(&bytes) == target_sha256(list)? {
+    let signed = crate::index::sha256(list)?;
+    match bytes.len() as u64 == list.length && crate::sha256(&bytes) == signed {
         true => Ok(Some(bytes)),
         false => Err("the image's chunk list is not the one the role signs".into()),
     }
 }
 
-/// The SHA-256 the role signs for `target`, such as a chunk list of
-/// [`Checked::chunks`], which a fetched copy must hash to.
-pub fn target_sha256(target: &TargetFile) -> Result<Sha, String> {
-    sha256(target)
-}
 /// `custom.kai`'s fields, all required.
 const FIELDS: [&str; 3] = ["name", "licence", "source"];
 /// `custom.kai`'s one optional field: `kind`, whose only value is

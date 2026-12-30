@@ -352,9 +352,9 @@ main() {
     list=$(echo "$rows" | awk '{print $1}')
     # A no-boot batch, which needs lint alone, only when every eligible PR is
     # one the boot jobs cannot see: with any boot PR waiting, one full batch
-    # takes them all, as a no-boot batch first would cost its landing's full
-    # run on main as well (#1108's review). A failed no-boot batch is tried
-    # once as a full batch before anything is unlabelled or split.
+    # takes them all, as a no-boot batch first would be one more CI run to wait
+    # for. A failed no-boot batch is tried once as a full batch before anything
+    # is unlabelled or split.
     if [ "$NOBOOT" = 1 ]; then
       nb=$(echo "$rows" | while read -r p h f; do noboot_ok "$h" && echo $p; done)
       if [ -n "$nb" ] && [ "$(echo $nb)" = "$(echo $list)" ]; then

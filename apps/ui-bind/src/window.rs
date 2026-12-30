@@ -75,7 +75,8 @@ impl Shown {
     }
 
     /// Gives `node` the keyboard focus with the next [`Shown::present`] that
-    /// reaches a tree with it, before its commit.
+    /// gets its whole tree there, before its commit. The request outlives a
+    /// refused present, and is dropped if the tree that gets there lacks `node`.
     pub fn focus(&mut self, node: NodeId) {
         self.focus = Some(node);
     }

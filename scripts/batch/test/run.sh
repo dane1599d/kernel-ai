@@ -163,6 +163,10 @@ done <<< "$guards"
 check "jobs with needs are listed"            'echo "$guards" | grep -q "^boot|landed,qemu,prebuild|" && echo "$guards" | grep -q "^observe-compare|observe|"'
 check "each guards its needs explicitly"      '[ -z "$bad_guard" ] || { echo "  missing:$bad_guard"; false; }'
 check "only a proven tree skips the boots"    '[ "$(echo "$guards" | grep -E "^(boot|observe)\|" | grep -cF "needs.landed.outputs.tested != '"'true'"'")" = 2 ]'
+# The step that cuts main's lint job short, run as ci.yml has it.
+scope=$(awk '/^        id: scope$/ {s=1} s && /^      [-#]/ {exit} r; s && /^        run: [|]$/ {r=1}' "$CI")
+builds() { : > "$T/scope"; EVENT=push TESTED=$1 CACHED=$2 GITHUB_OUTPUT="$T/scope" bash -ec "$scope" > /dev/null; sed -n 's/^code=//p' "$T/scope"; }
+check "a short lint needs a proven tree and a cache hit" '[ "$(builds true true),$(builds true ""),$(builds "" true)" = false,true,true ]'
 
 echo "== noboot.sh: every arm of the rule"
 # A repo of its own: each case is one commit on a branch from `base`, judged
