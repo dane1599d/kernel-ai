@@ -739,7 +739,7 @@ pub const PART_PEER_NAME: u64 = 191;
 /// ranges, or an address it resolved within the answer's TTL, on its ports
 /// (never a loopback, link-local or broadcast answer). Returns a `Stream`
 /// handle at once, or once closed streams holding the last slots are done
-/// ([`super::net::STREAM_CLOSE_MS`]; Interrupted on Ctrl-C or a kill).
+/// (at most 6 s, then Busy; Interrupted on Ctrl-C or a kill).
 /// [`NET_POLL`] says when it is connected or failed. `flags`:
 /// [`super::net::STREAM_BULK`]. Permission where the destination does not
 /// allow it, or while the day's bytes are spent (which can be brief: a receive

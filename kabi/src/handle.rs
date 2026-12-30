@@ -24,6 +24,12 @@ use bitflags::bitflags;
 /// node still reaches the copy (bug hunt 2's H2-18; decision row
 /// `2026-11-25-grant-revoke-reaches-derived-handles`). No in-tree caller did so.
 ///
+/// A second exception, within 1.9 (decision row
+/// `2026-11-25-net-closing-streams`): NET_CONNECT may now wait, at most 6 s, for
+/// closed streams to free a slot, and answer Interrupted; NET_CLOSE gives what
+/// was sent 5 s to go out, then resets the stream. No bump, because every
+/// caller of the two is a program in this tree, built with the kernel.
+///
 /// 1.7 (P3, agents in comphost): SPAWN's second argument is a packaged
 /// agent's badge for a plan line whose `agent=` is [`agent::PACKAGED`], at
 /// least [`agent::FIRST_PACKAGED`]. 0 is no badge, the meaning it had for

@@ -281,7 +281,8 @@ fn port_check(server: Ipv4Addr, port: u16) -> Result<(), &'static str> {
 /// Closed streams keep their buffers while a peer keeps its end open, so they
 /// count against the limits, and are reset at their deadline: with a process's
 /// two bulk streams closed on a server that never closes its own end, the next
-/// bulk one opens only once the deadline has passed.
+/// bulk one opens only once the deadline has passed. A connect cancelled while
+/// it waits for them answers Interrupted.
 fn closing_check(server: Ipv4Addr, port: u16) -> Result<(), &'static str> {
     use kabi::net::STREAM_WRITABLE;
     use net::stream;
@@ -296,6 +297,10 @@ fn closing_check(server: Ipv4Addr, port: u16) -> Result<(), &'static str> {
     let started = hpet::nanos();
     for id in held {
         stream::close(0, id).map_err(|_| "net-stream: cannot close a held stream")?;
+    }
+    let cancelled = stream::connect(0, server, port, true, None, None, || true);
+    if cancelled != Err(kabi::Error::Interrupted) {
+        return Err("net-stream: a cancelled connect did not answer Interrupted");
     }
     let next = connect().map_err(|_| "net-stream: a closed stream outlasted its deadline")?;
     let waited_ms = hpet::nanos().saturating_sub(started) / 1_000_000;
