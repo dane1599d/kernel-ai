@@ -8,13 +8,18 @@ use comp_terminal::span::{Kind, MAX_SPANS};
 use comp_terminal::{Phase, Source, Submitted, Terminal};
 use comp_terminal_ui::{
     CANCEL, CLEAR, CLEAR_ACTION, Change, Entry, INPUT, SHOWN_SPANS, SIZE, SPANS, STATUS, View,
-    WAITING, build, diff, next, on_ui, wants_focus,
+    WAITING, build, diff, on_ui, present,
 };
+use comp_ui_bind::Shown;
+use uihost::Host;
 use uikit::a11y::Action;
 use uikit::input::{Input, Key, Mods};
 use uikit::layout::FixedAdvance as M;
 use uikit::widget::{ROOT, UiEvent, Value, Widget};
 use uikit::window::Window;
+
+#[path = "../../../testkit/uihost.rs"]
+mod uihost;
 
 fn window() -> Window {
     Window::new("Terminal", SIZE.0, SIZE.1)
@@ -33,12 +38,12 @@ fn apply(w: &mut Window, changes: &[Change]) {
     }
 }
 
-/// The window, its last tree and the view, as the component keeps them.
+/// The window, what it shows and the view, as the component keeps them.
 struct App {
     term: Terminal,
     os: Recorder,
     view: View,
-    shown: Vec<Entry>,
+    shown: Shown,
     w: Window,
 }
 
@@ -48,7 +53,7 @@ impl App {
             term: Terminal::new(),
             os: Recorder::default(),
             view: View::default(),
-            shown: Vec::new(),
+            shown: Shown::new(),
             w: window(),
         };
         app.present();
@@ -57,20 +62,15 @@ impl App {
 
     /// Sends what changed; the changes that went.
     fn present(&mut self) -> Vec<Change> {
-        let n = next(&mut self.shown, &self.term, &self.view);
-        apply(&mut self.w, &n.changes);
-        if let Some(focus) = n.focus {
-            self.w.focus(focus).unwrap();
-        }
-        self.shown = n.tree;
-        self.view.sent();
-        self.w.commit(&M);
-        n.changes
+        let mut host = Host::of(&mut self.w);
+        present(&mut self.shown, &mut host, &self.term, &self.view).unwrap();
+        host.sent
     }
 
     /// Delivers `e` as the component would; the line it sent to the shell, if any.
     fn event(&mut self, e: &UiEvent) -> Option<String> {
         let before = self.os.lines().len();
+        self.shown.heard(e);
         if on_ui(&mut self.term, &mut self.os, &mut self.view, e) {
             self.present();
         }
@@ -444,21 +444,27 @@ fn a_diff_turns_any_phase_into_any_other() {
     }
 }
 
+/// A line running: Stop never takes the keys, so typing ahead or a second Enter
+/// cannot stop it. While the input stays, a new row leaves the focus where the
+/// person put it.
 #[test]
 fn focus_goes_to_the_input_only_when_it_appears() {
-    let t = Terminal::new();
-    let ready = build(&t, &View::default());
-    assert_eq!(wants_focus(&[], &ready), Some(INPUT));
-    assert_eq!(wants_focus(&ready, &ready), None);
-    let mut busy = Terminal::new();
-    busy.submit("x", Source::Typed);
-    let waiting = build(&busy, &View::default());
-    assert!(waiting.iter().any(|e| e.id == WAITING));
-    // A line running: Stop never takes the keys, so typing ahead or a
-    // second Enter cannot stop it.
-    assert_eq!(wants_focus(&ready, &waiting), None);
-    assert_eq!(wants_focus(&waiting, &waiting), None);
-    assert_eq!(wants_focus(&waiting, &ready), Some(INPUT));
+    let mut app = App::new();
+    assert_eq!(app.w.focus_node(), Some(INPUT));
+    app.w.focus(CLEAR).unwrap();
+    app.term.submit("a\nb", Source::Ai);
+    app.present();
+    assert_eq!(app.w.focus_node(), Some(CLEAR));
+    app.w.focus(INPUT).unwrap();
+    app.term.submit("x", Source::Typed);
+    app.present();
+    assert!(app.shown.holds(WAITING) && app.shown.holds(CANCEL));
+    assert_eq!(app.w.focus_node(), None);
+    app.present();
+    assert_eq!(app.w.focus_node(), None);
+    app.term.reply("ok", None);
+    app.present();
+    assert_eq!(app.w.focus_node(), Some(INPUT));
 }
 
 #[test]
@@ -488,15 +494,11 @@ fn a_running_line_offers_stop_which_asks_to_stop_the_shell() {
         app.term.run(&mut app.os, "what time is it", Source::Typed),
         Submitted::Send(_)
     ));
-    let n = next(&mut app.shown, &app.term, &app.view);
-    assert_eq!(n.focus, None, "Stop never takes the keys");
-    let stop = n
-        .tree
-        .iter()
-        .find(|e| e.id == CANCEL)
-        .expect("a Stop button");
+    app.present();
+    assert_eq!(app.w.focus_node(), None, "Stop never takes the keys");
+    let tree = build(&app.term, &app.view);
+    let stop = tree.iter().find(|e| e.id == CANCEL).expect("a Stop button");
     assert!(matches!(&stop.widget, Widget::Button { text, .. } if text == "Stop"));
-    app.shown = n.tree;
     let asked = app.os.asked.len();
     assert!(
         on_ui(
@@ -517,8 +519,8 @@ fn a_running_line_offers_stop_which_asks_to_stop_the_shell() {
     );
     // #892's re-review: until the Stop's answer comes, it says so, and a
     // second press asks nothing more.
-    let n = next(&mut app.shown, &app.term, &app.view);
-    let status = n.tree.iter().find(|e| e.id == STATUS).unwrap();
+    let tree = build(&app.term, &app.view);
+    let status = tree.iter().find(|e| e.id == STATUS).unwrap();
     assert!(
         matches!(&status.widget, Widget::Label { text, .. } if text.starts_with("Stopping ")),
         "{status:?}"

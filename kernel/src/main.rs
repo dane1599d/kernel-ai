@@ -6,7 +6,7 @@
 //! addresses resolve to source lines from the `kernel.lines` module. The kernel
 //! command line selects a self-test: `test` (boot checks), or `test=` one of
 //! `page-fault`, `double-fault`, `write-protect`, `stack-overflow`, `timer`,
-//! `keyboard`, `pointer`, `sched`, `watchdog`, `smp`, `tlb`, `storm`, `storm-SECONDS`,
+//! `timer-SECONDS`, `keyboard`, `pointer`, `sched`, `watchdog`, `smp`, `tlb`, `storm`, `storm-SECONDS`,
 //! `net`, `terminal`, `blk`, `model`, `fpu`, `probe` or `icount-probe`. `llm=IP:PORT` and `model=NAME` point the
 //! LLM client at a server; `model_len=` and `model_fnv=` describe the file behind the
 //! `kai-model` disk; `pointerlog` logs every pointer move and click, and `screenlog` copies
@@ -188,8 +188,6 @@ mod slot_volume;
 mod slots;
 mod smp;
 mod smp_tests;
-#[cfg(feature = "spikes")]
-mod spikes;
 mod standing_tests;
 mod start_tests;
 mod stop_tests;
@@ -341,7 +339,8 @@ extern "C" fn kmain() -> ! {
 }
 
 /// Pages in the boot thread's stack. Limine's boot stack is only guaranteed 64 KiB
-/// and has no guard page; the debug-build interpreters in the spikes need more.
+/// and has no guard page. Sized when debug-build interpreters ran on it, and not
+/// measured since.
 const BOOT_STACK_PAGES: u64 = 63;
 
 /// Leaves Limine's stack for a large, guarded one, then continues booting there.
@@ -423,10 +422,6 @@ extern "C" fn boot_continue() -> ! {
 
     dispatch::run(test);
 
-    #[cfg(feature = "spikes")]
-    if let Err(message) = spikes::run() {
-        fail(message);
-    }
     if test == SelfTest::Boot {
         boot_self_test();
     }

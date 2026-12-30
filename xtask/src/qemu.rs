@@ -19,7 +19,8 @@ mod shutdown;
 #[cfg(test)]
 pub use boot::boot_from_disk_on;
 pub use boot::{
-    BootDisk, boot_from_disk, boot_from_image, boot_from_slots, import_disk_args, update_disk_args,
+    BootDisk, boot_from_disk, boot_from_image, boot_from_slots, esp_on_virtio, import_disk_args,
+    update_disk_args,
 };
 #[cfg(test)]
 use console::ci_warning;
@@ -430,6 +431,19 @@ mod tests {
         };
         let list = super::args(&firmware, Accel::Tcg, true, None, Default::default());
         assert!(list.contains(&"format=raw,file=fat:rw:esp".to_string()));
+        // On virtio-blk the drive is the same directory, booted first, at an
+        // address no other device has.
+        let mut virtio = list.clone();
+        super::esp_on_virtio(&mut virtio).unwrap();
+        assert!(virtio.windows(4).any(|w| {
+            w == [
+                "-drive",
+                "if=none,id=esp,format=raw,file=fat:rw:esp",
+                "-device",
+                "virtio-blk-pci,drive=esp,serial=kai-esp,addr=0x1d,bootindex=0",
+            ]
+        }));
+        assert_eq!(virtio.len(), list.len() + 2);
         assert!(list.windows(2).any(|w| w[0] == "-m" && w[1] == "512M"));
         let sized = Sizing {
             cpus: Some(8),

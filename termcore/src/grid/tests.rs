@@ -196,6 +196,20 @@ fn control_characters_never_reach_a_cell() {
 }
 
 #[test]
+fn shows_finds_text_within_one_row_until_it_scrolls_off() {
+    let mut grid = grid();
+    grid.log("[notes] window 1 shown\n");
+    assert!(grid.shows("window 1 shown"));
+    assert!(!grid.shows("window 2"));
+    assert!(!grid.shows("shown at"));
+    grid.log("abcdefghijklmnopqrstuvwxyz\n");
+    assert!(grid.shows("vwx") && grid.shows("yz"));
+    assert!(!grid.shows("xyz"), "a wrapped row is not joined");
+    grid.log("a\nb\nc\nd\ne\n");
+    assert!(!grid.shows("window 1 shown"));
+}
+
+#[test]
 fn a_log_line_with_the_input_hidden_draws_no_input() {
     let mut grid = grid();
     grid.log("one\n");

@@ -19,11 +19,11 @@
 //! `desktop`'s and the edit service's log lines, which the case in
 //! `xtask/src/cases/components.rs` expects.
 
-use crate::display::claim;
+use crate::agent_desk_tests::{wait, window_up};
 use crate::process::components;
 use crate::ui_tests::DESK;
 use crate::ui_tests::report;
-use crate::{build_service, console, ipc, log, process, threads};
+use crate::{build_service, ipc, log, process, threads};
 use alloc::format;
 use alloc::string::String;
 
@@ -51,8 +51,6 @@ const CALL_MS: u64 = 60_000;
 pub(crate) const WAIT_MS: u64 = 120_000;
 /// A build on the host, from the key to the upload, under TCG.
 const BUILD_MS: u64 = 200_000;
-/// Time for comphost to start the app and paint its first frame under TCG.
-pub(crate) const OPEN_MS: u64 = 10_000;
 /// Time for the host's Ctrl to be down before the click: the harness answers the
 /// log line and QEMU queues the key at once, so this is long enough on any guest,
 /// and the hold outlasts the three reports.
@@ -126,25 +124,10 @@ fn built() -> bool {
 
 /// Waits for `desktop` to take the screen and the editor and Notes to run.
 fn desktop_and_apps() -> Result<(), &'static str> {
-    for _ in 0..WAIT_MS / 50 {
-        let desktop = process::named("desktop").first().map(|&(pid, _)| pid);
-        let shows = desktop.and_then(|pid| {
-            process::with_table(|t| t.iter().position(|p| p.live() && p.pid == pid))
-        });
-        if shows.is_some_and(claim::shows)
-            && !process::named(NAME).is_empty()
-            && !process::named("notes").is_empty()
-        {
-            break;
-        }
-        threads::sleep_ms(50);
-    }
-    if !console::suspended() {
-        log!("app-editor: the desktop never took the screen");
-        return Err("app-editor: the desktop never took the screen");
-    }
-    threads::sleep_ms(OPEN_MS);
-    Ok(())
+    wait("app-editor", "Notes to run", || {
+        !process::named("notes").is_empty()
+    })?;
+    window_up("app-editor", NAME)
 }
 
 /// The agent's door: the component's source at a line, shown in the window.

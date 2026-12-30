@@ -1,48 +1,31 @@
 //! Notes with its window: the app P4 ships, where `comp-notes` alone is the
 //! edit loop's (M9) build. [`NotesWindow`] is `comp-notes`'s [`Notes`] with the
-//! window's view state; it opens its window when it starts, and after each
-//! event or change of state it sends `comp-notes-ui`'s [`diff`] of the tree
-//! and commits. The calls go through a [`Sink`]: `kai:ui/view` in WebAssembly
-//! (`bind`), and a test's own on the host.
+//! window's view state; it opens its window when it starts, and draws it again
+//! after each event or change of state.
 
 #![cfg_attr(target_family = "wasm", no_std)]
 
 extern crate alloc;
 
-#[cfg(target_family = "wasm")]
-mod bind;
 pub mod stored;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use comp_notes::{Actions, Notes, Tally};
-use comp_notes_ui::{self as ui, Change, Entry, View, build, diff};
+use comp_notes_ui::{self as ui, View};
+use comp_ui_bind::{OnUi, Shown, Sink};
 use compsdk::{Component, ImportError};
-use uikit::widget::{NodeId, UiError, UiEvent};
+use uikit::widget::{UiError, UiEvent};
 
 /// The window's title.
 pub const TITLE: &str = "Notes";
-
-/// `kai:ui/view`, as the window uses it.
-pub trait Sink {
-    fn open(&mut self, title: &str, width: u16, height: u16) -> Result<u32, UiError>;
-    fn put(&mut self, window: u32, entry: &Entry) -> Result<(), UiError>;
-    fn remove(&mut self, window: u32, node: NodeId) -> Result<(), UiError>;
-    fn commit(&mut self, window: u32) -> Result<(), UiError>;
-    fn close(&mut self, window: u32) -> Result<(), UiError>;
-    /// Asks for the keyboard focus on `node` inside the window.
-    fn focus(&mut self, _window: u32, _node: NodeId) -> Result<(), UiError> {
-        Ok(())
-    }
-}
 
 pub struct NotesWindow {
     pub notes: Notes,
     pub view: View,
     /// Whether `notes` holds notes storage does not have yet ([`stored`]).
     pending: bool,
-    /// The open window, and the tree it was last sent.
-    window: Option<(u32, Vec<Entry>)>,
+    shown: Shown,
 }
 
 impl NotesWindow {
@@ -51,61 +34,43 @@ impl NotesWindow {
             notes,
             view: View::default(),
             pending: false,
-            window: None,
+            shown: Shown::new(),
         }
     }
 
     /// The open window's id.
     pub fn window(&self) -> Option<u32> {
-        self.window.as_ref().map(|(id, _)| *id)
+        self.shown.id()
     }
 
-    /// Opens the window if it is closed, sends what changed and commits. On an
-    /// error the last tree is kept, so the next call sends the changes again.
+    /// Draws the window through `sink`: opens it if it is closed.
     pub fn present(&mut self, sink: &mut dyn Sink) -> Result<(), UiError> {
-        let (id, shown) = match self.window.take() {
-            Some(open) => open,
-            None => {
-                let (w, h) = ui::SIZE;
-                (sink.open(TITLE, w, h)?, Vec::new())
-            }
-        };
-        let tree = build(&self.notes, &self.view);
-        let sent = send(sink, id, &diff(&shown, &tree)).and_then(|()| sink.commit(id));
-        self.window = Some((id, if sent.is_ok() { tree } else { shown }));
-        sent
-    }
-
-    /// One event from `window`: a close request closes it, and anything that
-    /// changes the tree is sent.
-    pub fn event(&mut self, sink: &mut dyn Sink, window: u32, e: &UiEvent) -> Result<(), UiError> {
-        if self.window() != Some(window) {
-            return Ok(());
-        }
-        if *e == UiEvent::CloseRequested {
-            self.window = None;
-            return sink.close(window);
-        }
-        if ui::on_ui(&mut self.notes, &mut self.view, e, compsdk::app::now_ms()) {
-            // Storage is written in action calls only: the change waits.
-            self.pending = true;
-            self.present(sink)?;
-            // After New, typing goes to the new note's text, not nowhere
-            // (the founder's second test, backlog item 5).
-            if *e == UiEvent::Pressed(ui::NEW) {
-                sink.focus(window, ui::EDITOR)?;
-                sink.commit(window)?;
-            }
-        }
-        Ok(())
+        let tree = ui::build(&self.notes, &self.view);
+        self.shown.present(sink, TITLE, ui::SIZE, tree)
     }
 }
 
-fn send(sink: &mut dyn Sink, window: u32, changes: &[Change]) -> Result<(), UiError> {
-    changes.iter().try_for_each(|c| match c {
-        Change::Put(e) => sink.put(window, e),
-        Change::Remove(node) => sink.remove(window, *node),
-    })
+impl OnUi for NotesWindow {
+    fn on_ui(&mut self, sink: &mut dyn Sink, window: u32, event: &UiEvent) -> Result<(), UiError> {
+        if self.shown.id() != Some(window) {
+            return Ok(());
+        }
+        if *event == UiEvent::CloseRequested {
+            return self.shown.closed(sink, window).map(|_| ());
+        }
+        let now = compsdk::app::now_ms();
+        if ui::on_ui(&mut self.notes, &mut self.view, event, now) {
+            // Storage is written in action calls only: the change waits.
+            self.pending = true;
+            // After New, typing goes to the new note's text, not nowhere
+            // (the founder's second test, backlog item 5).
+            if *event == UiEvent::Pressed(ui::NEW) {
+                self.shown.focus(ui::EDITOR);
+            }
+            self.present(sink)?;
+        }
+        Ok(())
+    }
 }
 
 /// Shows the window, or logs why it could not.
@@ -117,7 +82,7 @@ fn shown(mut app: NotesWindow) -> NotesWindow {
 impl NotesWindow {
     fn present_logged(&mut self) {
         #[cfg(target_family = "wasm")]
-        if let Err(e) = self.present(&mut bind::View) {
+        if let Err(e) = self.present(&mut comp_ui_bind::bind::View) {
             compsdk::log(&alloc::format!("notes window: {e:?}"));
         }
     }
@@ -243,3 +208,5 @@ impl Actions for NotesWindow {
 }
 
 comp_notes::app!(NotesWindow);
+#[cfg(target_family = "wasm")]
+comp_ui_bind::input!(NotesWindow);

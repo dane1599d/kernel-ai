@@ -14,13 +14,13 @@ mod map;
 
 use hostile::XorShift;
 use kaifs::check::{Cache, Leaves, check, summarise};
-use kaifs::format::{BlockPtr, KIND_NODE};
+use kaifs::format::{BlockPtr, KIND_NODE, PTR_BYTES};
 use kaifs::fs::{HOME, SYSTEM};
 use kaifs::items::K_INODE;
 use kaifs::ns_check::check_namespace;
 use kaifs::repair::repair;
 use kaifs::repair_fs::{mount_to_repair, repair_fs};
-use kaifs::tree::{Child, Key, Node};
+use kaifs::tree::{Child, KEY_BYTES, Key, Node};
 use kaifs::vol::SnapKind;
 use kaifs::{BLOCK, Block, CsumKind, FileType, Fs, MemDisk, ROOT};
 use map::{Holder, Map, What, block};
@@ -493,6 +493,22 @@ fn the_memo_holds_every_pointer_to_a_node_to_its_own_birth() {
     let older = BlockPtr { birth: 1, ..root };
     let refused = summarise(&mut fs.io, &older, Leaves::Values, &mut cache).unwrap_err();
     assert!(refused.contains("a child newer than it"), "{refused}");
+}
+
+/// A node's header and pointers have reserved bytes a later minor version may
+/// use, so `check` does not call a node that has them set damaged.
+#[test]
+fn reserved_bytes_in_a_node_still_check() {
+    let (mut disk, _) = changed_after_a_snapshot();
+    let root = Fs::mount(disk.clone()).unwrap().live_root_of(HOME).unwrap();
+    assert!(root.level > 0, "a branch holds pointers");
+    let mut changed = block(&disk, root.addr);
+    // The header's last byte, and the last of the first child's pointer.
+    changed[15] = 1;
+    changed[16 + KEY_BYTES + PTR_BYTES - 1] = 1;
+    disk.put(root.addr, Rc::new(changed));
+    Map::of(&mut disk.clone()).sign(&mut disk, root.addr);
+    check_of(disk).unwrap();
 }
 
 /// A volume table whose root is newer than its commit: repair writes the

@@ -45,7 +45,7 @@ jobs:
           save-if: false
       - id: build
         run: |
-          cargo xtask build --spikes --out "$RUNNER_TEMP/prebuilt"
+          cargo xtask build --out "$RUNNER_TEMP/prebuilt"
           echo "sha=$(sha256sum "$RUNNER_TEMP/prebuilt/manifest.txt" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

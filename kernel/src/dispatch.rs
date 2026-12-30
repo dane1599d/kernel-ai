@@ -21,7 +21,7 @@ pub(crate) fn run(test: SelfTest) {
             let result = memory::selftest::trigger_stack_overflow();
             fail(result.err().unwrap_or("stack-overflow test returned"));
         }
-        SelfTest::Timer => run_case(timer::sixty_second_check),
+        SelfTest::Timer(seconds) => run_case(|| timer::tick_check(seconds)),
         SelfTest::Keyboard => run_case(keyboard::typing_check),
         SelfTest::Pointer => run_case(pointer::self_test),
         SelfTest::Display => run_case(display_tests::check),

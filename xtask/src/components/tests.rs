@@ -29,6 +29,28 @@ fn the_source_bundle_holds_the_crate_and_its_component_dependencies() {
     assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
 }
 
+/// The source that ships in an app holds every crate of `apps/` and
+/// `components/` it is built from, the shared window code among them.
+#[test]
+fn a_shipped_versions_source_holds_every_app_crate_it_is_built_from() {
+    let root = crate::workspace_root().canonicalize().unwrap();
+    for version in VERSIONS {
+        let dirs = version.recipe.dirs;
+        for dir in dirs {
+            let crate_dir = root.join(dir);
+            let manifest = fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap();
+            let built = manifest.split("[dev-dependencies]").next().unwrap();
+            for path in built.split("path = \"").skip(1) {
+                let path = crate_dir.join(path.split('"').next().unwrap());
+                let path = path.canonicalize().unwrap();
+                let dep = path.strip_prefix(&root).unwrap().to_str().unwrap();
+                let of_an_app = dep.starts_with("apps/") || dep.starts_with("components/");
+                assert!(!of_an_app || dirs.contains(&dep), "{dir} needs {dep}");
+            }
+        }
+    }
+}
+
 #[test]
 fn the_test_only_versions_are_not_in_the_set_that_ships() {
     for fixture in TEST_ONLY {

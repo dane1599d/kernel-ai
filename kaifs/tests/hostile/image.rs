@@ -114,8 +114,15 @@ fn base() -> Rc<Base> {
     })
 }
 
+/// Crashes libFuzzer found. Each signs the volume table's one leaf with a lower
+/// item count (4, then 3), which loses `home` and `models`; `check` passed it.
+pub const CUT_SHORT: [&[u8]; 2] = [
+    &[1, 8, 1, 0, 0x30, 0, 4, 0],
+    &[0xDD, 0xFF, 0xFF, 0xFF, 1, 0, 8, 2, 0, 0x23, 3],
+];
+
 /// The corpus to start from: the sample as a raw disk, and as edits that
-/// change nothing, signed and unsigned.
+/// change nothing, signed and unsigned; and [`CUT_SHORT`].
 pub fn seeds() -> Vec<Vec<u8>> {
     let disk = base().disk.clone();
     let mut raw = vec![0];
@@ -126,11 +133,13 @@ pub fn seeds() -> Vec<Vec<u8>> {
         raw.truncate(raw.len() - BLOCK);
     }
     let no_op = [0u8, 0, 0, 0];
-    vec![
+    let mut seeds = vec![
         raw,
         [&[EDITS][..], &no_op].concat(),
         [&[EDITS | FLIP][..], &no_op].concat(),
-    ]
+    ];
+    seeds.extend(CUT_SHORT.map(<[u8]>::to_vec));
+    seeds
 }
 
 pub fn kaifs_image(data: &[u8]) {
@@ -171,7 +180,7 @@ fn raw(bytes: &[u8], sign: bool) -> MemDisk {
     disk
 }
 
-fn edited(mut rest: &[u8], sign: bool) -> (MemDisk, Vec<Vec<u8>>) {
+pub fn edited(mut rest: &[u8], sign: bool) -> (MemDisk, Vec<Vec<u8>>) {
     let base = base();
     let (mut disk, mut map) = (base.disk.clone(), base.map.clone());
     let slots: BTreeSet<u64> = format::all_slots(BLOCKS).collect();
@@ -222,7 +231,7 @@ fn edited(mut rest: &[u8], sign: bool) -> (MemDisk, Vec<Vec<u8>>) {
     (disk, values)
 }
 
-fn readers(mut disk: MemDisk, values: &[Vec<u8>]) {
+pub fn readers(mut disk: MemDisk, values: &[Vec<u8>]) {
     if let Ok(slots) = format::read_rings(&mut disk) {
         rings_hold(&mut disk, &slots);
     }
@@ -320,8 +329,12 @@ fn walk(fs: &mut Fs<MemDisk>) -> Result<Files, Error> {
 }
 
 /// Writes [`WRITTEN`] to a new file in home's root, in one action: its inode,
-/// or `None` when the disk is full, read-only or already has the name.
+/// or `None` when the disk has no home (`system` alone is a sound disk), is
+/// full or read-only, or already has the name.
 fn write(fs: &mut Fs<MemDisk>) -> Result<Option<u64>, Error> {
+    if fs.volumes().iter().all(|(id, _)| *id != HOME) {
+        return Ok(None);
+    }
     let ok = |e: &Error| matches!(e, Error::NoSpace | Error::ReadOnly | Error::Exists);
     let done = (|| {
         fs.set_volume(HOME)?;

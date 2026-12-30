@@ -164,6 +164,16 @@ impl Node {
         }
     }
 
+    /// Bytes of its block the node takes, header and items: a writer leaves
+    /// the rest zero.
+    pub(crate) fn bytes(&self) -> usize {
+        HEADER
+            + match self {
+                Node::Leaf(items) => leaf_bytes(items),
+                Node::Branch(_, children) => children.len() * BRANCH_ENTRY,
+            }
+    }
+
     /// The node as a block. Every child must be clean.
     pub fn encode(&self) -> Block {
         let mut block = [0; BLOCK];

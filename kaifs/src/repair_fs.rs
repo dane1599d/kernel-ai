@@ -20,8 +20,10 @@
 //!    snapshot still reads.
 //!
 //! Before those, a volume table that does not check (its root newer than its
-//! commit, a pointer newer than the node holding it) is written again whole
-//! from its entries, its own commit; the old one's blocks wait for the GC.
+//! commit, a pointer newer than the node holding it, a node whose item count is
+//! too low) is written again whole from the entries that read, its own commit;
+//! the old one's blocks wait for the GC. Entries a low count hides are lost,
+//! whole volumes among them, and a snapshot with such a node is dropped.
 //! Then rules 1-6 run on each volume's live tree, in volume order. It refuses
 //! what [`repair`] refuses.
 
@@ -186,7 +188,7 @@ fn volume_table<D: BlockDev>(fs: &mut Fs<D>) -> Result<Option<String>, Error> {
     }
     fs.volumes = table;
     Ok(Some(format!(
-        "the volume table does not check ({why}): written again"
+        "the volume table does not check ({why}): written again from the entries that read"
     )))
 }
 

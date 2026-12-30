@@ -569,6 +569,7 @@ name = "comp-notes-ui"
 version = "0.1.0-dev"
 dependencies = [
  "comp-notes",
+ "comp-ui-bind",
  "compsdk",
  "deskcore",
  "gfx2d",
@@ -595,10 +596,10 @@ version = "0.1.0-dev"
 dependencies = [
  "comp-notes",
  "comp-notes-ui",
+ "comp-ui-bind",
  "compsdk",
  "minicbor",
  "uikit",
- "wit-bindgen 0.63.0",
 ]
 
 [[package]]
@@ -614,6 +615,7 @@ name = "comp-settings-ui"
 version = "0.1.0-dev"
 dependencies = [
  "comp-settings",
+ "comp-ui-bind",
  "deskcore",
  "gfx2d",
  "look",
@@ -656,6 +658,7 @@ name = "comp-terminal-ui"
 version = "0.1.0-dev"
 dependencies = [
  "comp-terminal",
+ "comp-ui-bind",
  "deskcore",
  "gfx2d",
  "look",
@@ -1633,8 +1636,6 @@ dependencies = [
  "serde",
  "serde_json",
  "smoltcp",
- "spike-rhai",
- "spike-wasmi",
  "spin 0.12.3",
  "supervise",
  "talc",
@@ -2577,20 +2578,6 @@ dependencies = [
  "defmt",
  "heapless",
  "managed",
-]
-
-[[package]]
-name = "spike-rhai"
-version = "0.1.0-dev"
-dependencies = [
- "rhai",
-]
-
-[[package]]
-name = "spike-wasmi"
-version = "0.1.0-dev"
-dependencies = [
- "wasmi",
 ]
 
 [[package]]

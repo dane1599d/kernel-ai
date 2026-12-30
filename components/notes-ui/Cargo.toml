@@ -12,6 +12,7 @@ doctest = false
 
 [dependencies]
 comp-notes = { path = "../notes", default-features = false }
+comp-ui-bind = { path = "../../apps/ui-bind" }
 compsdk = { path = "../../compsdk" }
 uikit = { path = "../../uikit" }
 

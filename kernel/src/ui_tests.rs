@@ -7,18 +7,14 @@
 //! the window, and comphost ends its toplevel. Each step shows in comphost's
 //! and `desktop`'s log lines.
 
-use crate::display::claim;
 use crate::pointer::{self, Event, Motion, Source};
-use crate::{console, log, process, threads};
+use crate::{log, threads};
 
 /// The plan lines this case adds.
 pub const PLAN: &str = "desktop caps=display+input+serve pages=8192 stack_pages=512\n\
      notes-window program=comphost caps=serve+component+call uses=desktop pages=8192 stack_pages=512 burst_ms=20000 version=1";
-const WAIT_MS: u64 = 60_000;
 /// Time for `desktop` to take each step in.
 const STEP_MS: u64 = 400;
-/// Time for comphost to start the app and paint its first frame under TCG.
-const OPEN_MS: u64 = 10_000;
 /// The desk's points at the selftests' 1280x800 (deskgeom), so a layout change
 /// moves every selftest's clicks with it.
 pub(crate) const DESK: deskgeom::Points = deskgeom::points(1280, 800);
@@ -54,21 +50,7 @@ pub(crate) fn report(dx: i32, dy: i32, buttons: u8) {
 }
 
 pub fn check() -> Result<(), &'static str> {
-    for _ in 0..WAIT_MS / 50 {
-        let desktop = process::named("desktop").first().map(|&(pid, _)| pid);
-        let shows = desktop.and_then(|pid| {
-            process::with_table(|t| t.iter().position(|p| p.live() && p.pid == pid))
-        });
-        if shows.is_some_and(claim::shows) && !process::named("notes-window").is_empty() {
-            break;
-        }
-        threads::sleep_ms(50);
-    }
-    if !console::suspended() {
-        log!("ui-window: the desktop never took the screen");
-        return Err("ui-window: the desktop never took the screen");
-    }
-    threads::sleep_ms(OPEN_MS);
+    crate::agent_desk_tests::window_up("ui-window", "notes-window")?;
     report(CLOSE.0 - START.0, CLOSE.1 - START.1, 0);
     report(0, 0, 1);
     report(0, 0, 0);

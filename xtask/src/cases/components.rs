@@ -191,8 +191,9 @@ pub(super) const CASES: &[TestCase] = &[
         ..case("manifest-good", "test=manifest-good")
     },
     // S03-1's deferred figures: the view rebuild and layout pass in hard-float
-    // ring 3, reported in the log.
+    // ring 3, reported in the log. TCG's would be the emulator's.
     TestCase {
+        kvm_only: true,
         expect: &["appbench: done"],
         server: false,
         ..case("appbench", "test=appbench")

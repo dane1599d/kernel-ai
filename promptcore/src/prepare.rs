@@ -24,7 +24,7 @@
 use crate::defs::{Def, Defs, Kind, MAX_DEFS};
 use crate::lex::lex;
 use crate::split::{Decl, Declarator, Form, Func, Item, Storage, What, split};
-use crate::{Error, MAX_ENTRY, PRINT, RUN_PREFIX, SHOW};
+use crate::{Error, MAX_ENTRY, MAX_REPEATED, PRINT, RUN_PREFIX, SHOW};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -167,6 +167,22 @@ impl Defs {
         }
         let is_type = |name: &str| BASE_TYPES.contains(&name) || self.is_type(name);
         let items = split(entry, &tokens, &is_type)?;
+        let mut repeated = 0;
+        for item in &items {
+            repeated += match &item.what {
+                What::Decl(d) if !d.anonymous && d.storage != Storage::Static => {
+                    d.specifiers.len() * d.declarators.len()
+                }
+                _ => 0,
+            };
+            if repeated > MAX_REPEATED {
+                let what = "too many names for so long a type; declare fewer in one entry";
+                return Err(Error::Syntax {
+                    line: item.line,
+                    what,
+                });
+            }
+        }
         let local_funcs: Vec<&str> = items
             .iter()
             .filter_map(|item| match &item.what {

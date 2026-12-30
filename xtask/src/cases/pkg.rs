@@ -120,6 +120,7 @@ pub(super) const CASES: &[TestCase] = &[
     // 32 MiB each.
     TestCase {
         server: true,
+        sata: true,
         data: Some(VIRTIO),
         memory_mib: Some(2048),
         expect: &[

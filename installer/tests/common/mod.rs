@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use diskmap::{Guid, Spec, Table};
-use installer::{Committed, Disk, IoError, KINDS, NAMES, PARTITION_MIB, Source};
+use installer::{CACHE_MIB, Committed, Disk, IoError, KINDS, NAMES, PARTITION_MIB, Source};
 use sha2::{Digest, Sha256};
 
 pub const S: usize = 512;
@@ -217,9 +217,9 @@ pub fn fat32(disk: &mut Mem, at: u64, seed: u8, release_seq: Option<u32>) {
     disk.put(at + VOLUME, [0xEE; S]);
 }
 
-/// A target with 64 MiB for `kai-data`.
+/// A target with 64 MiB for `kai-data`, and a few sectors past the last MiB.
 pub fn disk_sectors() -> u64 {
-    installer::data_first() + 64 * 2048 + 34
+    installer::data_first() + (64 + CACHE_MIB) * 2048 + 34
 }
 
 /// A running disk and its source: the ADR's layout, a FAT32 volume in the
@@ -238,8 +238,9 @@ impl Running {
         let mut first = installer::FIRST_LBA;
         let mut specs = Vec::new();
         let id = format!("running-{seed}");
-        for (n, name) in NAMES.iter().enumerate() {
-            let count = PARTITION_MIB.get(n).map_or(64 * 2048, |mib| mib * 2048);
+        let sizes = PARTITION_MIB.iter().chain(&[64, CACHE_MIB]);
+        for ((n, name), mib) in NAMES.iter().enumerate().zip(sizes) {
+            let count = mib * 2048;
             specs.push(Spec {
                 index: n as u32,
                 kind: KINDS[n],

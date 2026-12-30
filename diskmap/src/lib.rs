@@ -7,19 +7,13 @@
 //! range and not overlapping) before any of it is used, and a bad primary header
 //! falls back to the backup at the disk's last sector. A table read from the
 //! primary says whether its backup copy is whole too ([`Table::backup_ok`]).
-//!
-//! An [`Editor`] (`edit.rs`) changes a table read here in memory and writes it
-//! back through the same writer.
 
 #![no_std]
 
 extern crate alloc;
 
-mod edit;
 #[cfg(test)]
 mod tests;
-
-pub use edit::{Add, Allow, EditError, Editor, Extent, Place};
 
 use alloc::string::String;
 use alloc::vec;

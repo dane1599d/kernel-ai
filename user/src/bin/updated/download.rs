@@ -2,11 +2,11 @@
 //! `models` role fetched from its pinned source into the model store.
 //!
 //! - **The list first.** The role signs each model's `kai-chunks 1` list as
-//!   `<sha256>.chunks`, a target the image's metadata holds but its bundle does
-//!   not carry. It is fetched from the repository's targets, consistent-snapshot
-//!   named (`targets/<list sha256>.<sha256>.chunks`), held to the signed length
-//!   and SHA-256, then to the model (`Job::check_list`), before any range of
-//!   the model is asked for.
+//!   `<sha256>.chunks`. The image carries it (`kaipkg::models::image_chunks`);
+//!   without the image's, it is fetched from the repository's targets,
+//!   consistent-snapshot named (`targets/<list sha256>.<sha256>.chunks`).
+//!   Either is held to the signed length and SHA-256, then to the model
+//!   (`Job::check_list`), before any range of the model is asked for.
 //! - **A chunk at a time.** `kainet`'s `Download` steps one 2 MiB chunk per
 //!   tick of the serve loop, so the shell's and Models' requests are answered
 //!   meanwhile. Each chunk is checked against the list before it is written to
@@ -25,10 +25,11 @@
 //!   checks every chunk it names.
 //!
 //! The model's hosts are its source's and that host's storage hosts on 443
-//! (`Job::reaches`), on `updated`'s own `NetDest`; the list's is the
+//! (`Job::reaches`), on `updated`'s own `NetDest`; a fetched list's is the
 //! repository's.
 
 use crate::folders;
+use crate::models::BootRepo;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
@@ -173,9 +174,10 @@ pub struct Done {
 }
 
 /// `models download <id>`: the job planned against `machine` (`embedder`: from
-/// the role's embedders, which land in the store's `embedder/` folder), its chunk list
-/// fetched and held to the role, and the run started from what `.partial/`
-/// holds. The list's target is the role's, from `lists` (`checked.chunks`).
+/// the role's embedders, which land in the store's `embedder/` folder), its
+/// chunk list read from the image or fetched and held to the role, and the run
+/// started from what `.partial/` holds. The list's target is the role's, from
+/// `lists` (`checked.chunks`).
 pub fn start(
     store: Handle,
     signed: &[comp_models::Signed],
@@ -196,7 +198,15 @@ pub fn start(
         .ok_or_else(|| format!("the signed models role has no chunk list for {id}"))?;
     let dest = netdest().ok_or("updated has no NetDest handle")?;
     let config = tls::config().map_err(|e| format!("no TLS configuration: {e:?}"))?;
-    let bytes = fetch_list(dest, &config, base, target)?;
+    let own = kaipkg::models::image_chunks(&mut BootRepo, &job.sha256, target);
+    let own = own.unwrap_or_else(|why| {
+        println!("updated: {why}; fetching it");
+        None
+    });
+    let bytes = match own {
+        Some(bytes) => bytes,
+        None => fetch_list(dest, &config, base, target)?,
+    };
     let list = Chunks::parse(&bytes).map_err(|why| format!("the chunk list: {why}"))?;
     job.check_list(&list.blob, list.size, list.chunk)
         .map_err(|why| why.why())?;

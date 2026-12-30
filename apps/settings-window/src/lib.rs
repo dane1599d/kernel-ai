@@ -23,9 +23,8 @@ pub mod requests;
 use alloc::string::String;
 use alloc::vec::Vec;
 use comp_settings::{Intent, Page, Settings};
-use comp_settings_ui::{Change, Entry, SIZE, View};
-use comp_ui_bind::tree;
-use comp_ui_bind::{OnUi, Sink};
+use comp_settings_ui::{SIZE, View};
+use comp_ui_bind::{OnUi, Shown, Sink};
 use compsdk::app::{Event, Events};
 use compsdk::{Component, ImportError};
 use minicbor::{Decode, Encode};
@@ -50,67 +49,6 @@ const ROWS_IN_FLIGHT: usize = 4;
 /// restart starts on the first page; everything the pages show is read again.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Encode, Decode)]
 pub struct V1 {}
-
-/// The window the app has open, and the tree it was last sent.
-#[derive(Default)]
-struct Shown {
-    window: Option<(u32, Vec<Entry>)>,
-}
-
-/// `comp-settings-ui`'s entry as `kai:ui/view` takes it. The two crates keep
-/// separate copies of the node type until `uikit` holds one.
-fn entry(e: &Entry) -> tree::Entry {
-    tree::Entry {
-        id: e.id,
-        parent: e.parent,
-        layout: e.layout,
-        widget: e.widget.clone(),
-    }
-}
-
-/// Opens the window and keeps it from the agent before any of its tree is
-/// sent: the rules and grants it shows are typed-only data, and Kai must not
-/// read them or park focus on Revoke. If the system will not keep it private
-/// the window is closed again, so it is never shown shared.
-fn open_private(sink: &mut dyn Sink) -> Result<u32, UiError> {
-    let id = sink.open(TITLE, SIZE.0, SIZE.1)?;
-    if let Err(e) = sink.set_agent_private(id, true) {
-        let _ = sink.close(id);
-        return Err(e);
-    }
-    Ok(id)
-}
-
-impl Shown {
-    /// Opens the window if it is closed, sends what changed to reach `next`
-    /// ([`comp_settings_ui::redraw`], which puts back a control the model
-    /// refused) and commits. On an error the last tree is kept, so the next
-    /// call sends the changes again.
-    fn present(
-        &mut self,
-        sink: &mut dyn Sink,
-        next: Vec<Entry>,
-        view: &mut View,
-    ) -> Result<(), UiError> {
-        let (id, last) = match self.window.take() {
-            Some(open) => open,
-            None => (open_private(sink)?, Vec::new()),
-        };
-        let sent = comp_settings_ui::redraw(&last, &next, view)
-            .iter()
-            .try_for_each(|c| match c {
-                Change::Put(e) => sink.put(id, &entry(e)),
-                Change::Remove(node) => sink.remove(id, *node),
-            })
-            .and_then(|()| sink.commit(id));
-        self.window = Some((id, if sent.is_ok() { next } else { last }));
-        sent
-    }
-
-    fn id(&self) -> Option<u32> {
-        self.window.as_ref().map(|(id, _)| *id)
-    }
-}
 
 /// What a request is waiting to do when its answer comes.
 enum Pending {
@@ -176,7 +114,9 @@ impl SettingsWindow {
         Self {
             settings: Settings::default(),
             view: View::page(page),
-            shown: Shown::default(),
+            // The rules and grants it shows are typed-only data: Kai must not
+            // read them or park the focus on Revoke.
+            shown: Shown::private(),
             pending: Vec::new(),
             to_ask: Vec::new(),
             memories_stale: false,
@@ -186,7 +126,7 @@ impl SettingsWindow {
     /// Draws the window through `sink`: opens it if it is closed.
     pub fn present(&mut self, sink: &mut dyn Sink) -> Result<(), UiError> {
         let tree = comp_settings_ui::build(&self.settings, &mut self.view);
-        self.shown.present(sink, tree, &mut self.view)
+        self.shown.present(sink, TITLE, SIZE, tree)
     }
 
     /// Draws the window, or logs why it could not.
@@ -442,9 +382,9 @@ impl OnUi for SettingsWindow {
             return Ok(());
         }
         if *event == UiEvent::CloseRequested {
-            self.shown.window = None;
-            return sink.close(window);
+            return self.shown.closed(sink, window).map(|_| ());
         }
+        self.shown.heard(event);
         self.read_memories_for(event);
         let (redraw, intent) = comp_settings_ui::on_ui(&self.settings, &mut self.view, event);
         if let Some(intent) = intent {
@@ -511,6 +451,80 @@ comp_ui_bind::input!(SettingsWindow);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use comp_ui_bind::tree::Entry;
+    use uikit::widget::NodeId;
+
+    /// `kai:ui/view` that notes each call, and may refuse to keep a window
+    /// from the agent.
+    #[derive(Default)]
+    struct Calls {
+        said: Vec<&'static str>,
+        shares: bool,
+    }
+
+    impl Sink for Calls {
+        fn open(&mut self, _: &str, _: u16, _: u16) -> Result<u32, UiError> {
+            self.said.push("open");
+            Ok(1)
+        }
+        fn put(&mut self, _: u32, _: &Entry) -> Result<(), UiError> {
+            self.said.push("put");
+            Ok(())
+        }
+        fn remove(&mut self, _: u32, _: NodeId) -> Result<(), UiError> {
+            self.said.push("remove");
+            Ok(())
+        }
+        fn commit(&mut self, _: u32) -> Result<(), UiError> {
+            self.said.push("commit");
+            Ok(())
+        }
+        fn close(&mut self, _: u32) -> Result<(), UiError> {
+            self.said.push("close");
+            Ok(())
+        }
+        fn set_agent_private(&mut self, _: u32, private: bool) -> Result<(), UiError> {
+            self.said.push(if private { "private" } else { "shared" });
+            match self.shares {
+                true => Err(UiError::NoWindow),
+                false => Ok(()),
+            }
+        }
+    }
+
+    /// Each time the window opens it is kept from the agent before any of its
+    /// tree is sent; a system that will not keep it shows nothing.
+    #[test]
+    fn the_window_is_private_before_any_of_it_is_sent() {
+        let mut app = SettingsWindow::new(0);
+        for _ in 0..2 {
+            let mut os = Calls::default();
+            app.present(&mut os).unwrap();
+            assert_eq!(os.said[..3], ["open", "private", "put"]);
+            app.on_ui(&mut os, 1, &UiEvent::CloseRequested).unwrap();
+            assert_eq!((os.said.last(), app.window()), (Some(&"close"), None));
+        }
+        let mut os = Calls {
+            shares: true,
+            ..Calls::default()
+        };
+        assert_eq!(app.present(&mut os), Err(UiError::NoWindow));
+        assert_eq!(os.said, ["open", "private", "close"]);
+        assert_eq!(app.window(), None);
+    }
+
+    /// The window moves a switch itself; the page changes only when the answer
+    /// says it is done, so until then the switch is put back.
+    #[test]
+    fn a_switch_is_put_back_until_its_change_is_done() {
+        let mut app = SettingsWindow::new(0);
+        let mut os = Calls::default();
+        app.present(&mut os).unwrap();
+        os.said.clear();
+        let moved = UiEvent::Changed(comp_settings_ui::LEGIBLE, Value::On(true));
+        app.on_ui(&mut os, 1, &moved).unwrap();
+        assert_eq!(os.said, ["put", "commit"]);
+    }
 
     #[test]
     fn every_page_opens_by_its_word_and_a_wrong_word_lists_them_all() {

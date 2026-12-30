@@ -6,6 +6,9 @@ on:
   pull_request:
     # `labeled` lets adding `full-ci` start the boot jobs on a PR.
     types: [opened, synchronize, reopened, labeled]
+  # A full run by hand, for a commit of main that `landed` below let skip its
+  # boots: `cargo xtask release check` wants every shard passed on its tree.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,19 +24,67 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The batcher fast-forwards main to the very commit whose CI it waited for, so
+  # most pushes bring a tree that passed minutes ago: then the lint, unit, boot
+  # and observe jobs below do not test it again. The proof is GitHub's record of
+  # that run (scripts/batch/landed.sh). A direct push, a doubt or an error
+  # leaves `tested` unset or false, and everything runs. The perf marks always
+  # run, and so does what fills the caches only main saves.
+  landed:
+    name: Already passed in a merge batch (scripts/batch/landed.sh)
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    continue-on-error: true
+    outputs:
+      tested: ${{ steps.rule.outputs.tested }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - id: rule
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          tested=false
+          # The copy main had before this push: a change to the rule must not
+          # judge itself.
+          if git show "$BEFORE:scripts/batch/landed.sh" > "$RUNNER_TEMP/landed.sh" \
+             && bash "$RUNNER_TEMP/landed.sh" "$BEFORE" "$SHA"; then
+            tested=true
+          fi
+          echo "tested=$tested" >> "$GITHUB_OUTPUT"
+    timeout-minutes: 10
+
   lint-and-unit:
     name: Format, lint, host unit tests
-    if: github.event.action != 'labeled' || startsWith(github.event.label.name, 'full-ci')
+    needs: landed
+    if: >-
+      !cancelled() &&
+      (github.event.action != 'labeled' || startsWith(github.event.label.name, 'full-ci'))
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # The DCO step reads every commit of the pull request.
           fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+      - name: Install pinned toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: cache
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # What this run checks: everything on main and on a merge batch
       # (`batch/...`), and on a pull request unless it changes only docs (files
       # under docs/ or ending in .md, none of them named by Rust code), which
-      # needs only DCO and the decision rows. Batches and main keep every gate.
+      # needs only DCO and the decision rows. Batches keep every gate, and so
+      # does main unless a batch passed its tree (`landed`). Even then a new
+      # cache key builds it all, without running the unit tests: only this job on
+      # main fills that cache.
       - name: What this run checks
         id: scope
         env:
@@ -41,8 +92,11 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
+          TESTED: ${{ needs.landed.outputs.tested }}
+          CACHED: ${{ steps.cache.outputs.cache-hit }}
         run: |
           code=true
+          if [ "$TESTED" = true ] && [ "$CACHED" = true ]; then code=false; fi
           if [ "$EVENT" = pull_request ] && [ "${HEAD_REF#batch/}" = "$HEAD_REF" ]; then
             changed=$(git diff --name-only "$BASE" "$HEAD")
             if ! grep -qvE '^docs/|\.md$' <<<"$changed"; then
@@ -95,14 +149,9 @@ jobs:
             failed=1
           done
           exit "$failed"
-      - name: Install pinned toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
       - name: Install the WebAssembly target for live components
         if: steps.scope.outputs.code == 'true'
         run: rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - if: steps.scope.outputs.code == 'true'
         run: cargo fmt --all --check
       # One file per call: `bash -n a.sh b.sh` reads b.sh as a.sh's argument.
@@ -112,6 +161,9 @@ jobs:
       - name: The merge batcher lands, resumes and tidies as it should (stub gh)
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/batch/test/run.sh
+      - name: Main skips only what a batch proves it passed (stub gh)
+        if: steps.scope.outputs.code == 'true'
+        run: bash scripts/batch/test/landed.sh
       - name: The fuzz plan reads fuzz/Cargo.toml's [[bin]] tables (scripts/fuzz)
         if: steps.scope.outputs.code == 'true'
         run: bash scripts/fuzz/test.sh
@@ -179,7 +231,7 @@ jobs:
       - if: steps.scope.outputs.code == 'true'
         run: cargo clippy --all-targets --features linetable/alloc,kaibundle/alloc -- -D warnings
       - if: steps.scope.outputs.code == 'true'
-        run: cargo clippy -p kernel --target x86_64-unknown-none --features spikes -- -D warnings
+        run: cargo clippy -p kernel --target x86_64-unknown-none -- -D warnings
       - name: Clippy for the engine crates on the soft-float kernel target
         if: steps.scope.outputs.code == 'true'
         run: cargo clippy -p gguf -p cpufeat -p quant -p bpe -p infer -p installer --target x86_64-unknown-none -- -D warnings
@@ -219,7 +271,7 @@ jobs:
         if: steps.scope.outputs.code == 'true'
         run: for bug in bug-import bug-health bug-trap bug-spin; do cargo clippy -p comp-notes-bad --target wasm32-unknown-unknown --features $bug -- -D warnings; done
       - if: steps.scope.outputs.code == 'true'
-        run: cargo test --features linetable/alloc,kaibundle/alloc
+        run: cargo test --features linetable/alloc,kaibundle/alloc ${{ needs.landed.outputs.tested == 'true' && '--no-run' || '' }}
 
   # QEMU for every boot job, built once per version from a pinned source tarball
   # and cached: Ubuntu 24.04's QEMU 8.2 segfaulted under TCG in vector-heavy
@@ -227,15 +279,16 @@ jobs:
   # in release.yml and in .github/actions/qemu together; the build itself is
   # .github/actions/qemu/build.sh, which release.yml runs on a cache miss.
   #
-  # The boot, icount and observe jobs all need this one, so this condition gates
-  # them too (founder, 2026-10-27): they run on main, on merge-batch PRs
-  # (`batch/...`), and on a PR labelled `full-ci`. A plain PR push runs only the
-  # lint and host-test job above; merges still need every job green in a batch.
+  # The boot, perf and observe jobs all need this one, so this condition gates
+  # them too (founder, 2026-10-27): they run on main (but see `landed` above), on
+  # merge-batch PRs (`batch/...`), and on a PR labelled `full-ci`. A plain PR push
+  # runs only the lint and host-test job above; merges still need every job green
+  # in a batch.
   #
-  # A `full-ci` PR boots its cases under KVM only, without the TCG shards, icount
-  # or observe: those ran on every lane's PR and starved the merge batches of the
-  # account's 20 job slots (2026-10-27). Batches and main still run everything,
-  # and a PR labelled `full-ci-all` gets the whole set too, e.g. to chase a TCG hang.
+  # A `full-ci` PR boots its cases under KVM only, without the TCG shards or
+  # observe: those ran on every lane's PR and starved the merge batches of the
+  # account's 20 job slots (2026-10-27). Batches still run everything, and a PR
+  # labelled `full-ci-all` gets the whole set too, e.g. to chase a TCG hang.
   # Whether this run may skip the boot jobs: only a `batch/noboot-...` run, and
   # only when main's copy of scripts/batch/noboot.sh finds that nothing the
   # change touches reaches the image or the boot runs. The answer comes from
@@ -310,9 +363,10 @@ jobs:
   # download only when its manifest hashes to that output and names the
   # shard's commit and options, and every file hashes as listed; a failed
   # build, a failed download or any mismatch and the shard builds for itself.
+  # With no shards to boot (`landed`), it builds only for a new cache key.
   prebuild:
     name: Build the boot artifacts once
-    needs: noboot
+    needs: [landed, noboot]
     if: >-
       !cancelled() &&
       needs.noboot.outputs.skip != 'true' &&
@@ -334,15 +388,18 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
       # The shards' cache: this job now builds what they used to.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: cache
         with:
           shared-key: qemu
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - id: build
         name: Build the kernel, user programs and component versions (as test does)
+        if: needs.landed.outputs.tested != 'true' || steps.cache.outputs.cache-hit != 'true'
         run: |
-          cargo xtask build --spikes --out "$RUNNER_TEMP/prebuilt"
+          cargo xtask build --out "$RUNNER_TEMP/prebuilt"
           echo "sha=$(sha256sum "$RUNNER_TEMP/prebuilt/manifest.txt" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: needs.landed.outputs.tested != 'true'
         with:
           name: prebuilt
           path: ${{ runner.temp }}/prebuilt
@@ -351,19 +408,19 @@ jobs:
     timeout-minutes: 30
 
   # Every case boots under both KVM and TCG (KVM only on a `full-ci` PR, see
-  # above); `--shard K/N` deals the cases out in turn across three KVM runners
-  # and four TCG ones (TCG cases run about 1.3 times as long: 28-38 minutes a
-  # shard against KVM's 20-23 across three, 2026-11-19), and shard 1 of each also
-  # runs the host smokes.
+  # above, and for the few marked `kvm_only`); `--shard K/N` deals the cases out
+  # longest first (xtask/src/cases/shards.rs) across three KVM runners and four
+  # TCG ones, whose cases take longer, and shard 1 of each also runs the host
+  # smokes.
   boot:
     name: Boot test (${{ matrix.accel }}, shard ${{ matrix.shard }}/${{ matrix.of }})
     runs-on: ubuntu-24.04
     # `prebuild` is read by its output: a shard runs past a failed build job
     # and builds for itself.
-    needs: [qemu, prebuild]
+    needs: [landed, qemu, prebuild]
     # Explicit: a job's implicit success() covers its needs' needs too, and the
     # `noboot` job above `qemu` is skipped on every run but a no-boot batch.
-    if: ${{ !cancelled() && needs.qemu.result == 'success' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && needs.landed.outputs.tested != 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -411,7 +468,7 @@ jobs:
         with:
           name: prebuilt
           path: ${{ runner.temp }}/prebuilt
-      - name: Boot kernel with spikes and check pass/fail
+      - name: Boot the kernel and check pass/fail
         env:
           PREBUILT_SHA: ${{ needs.prebuild.outputs.sha }}
         run: |
@@ -475,37 +532,6 @@ jobs:
         run: cargo xtask test --release --accel kvm --timeout 300
     timeout-minutes: 30
 
-  # M10a-2's spike, not a gate: boots `icount-probe` twice under single-threaded
-  # TCG with icount and requires the same digest; it also prints host seconds per
-  # virtual second, which fixes shift and the trial's window length.
-  # Not a gate, so not on merge batches either (2026-11-19: 6-10 runner minutes
-  # and a job slot per batch, while batches queue for runners): it runs on main
-  # pushes, where a drift shows the commit that brought it, and on a PR
-  # labelled `full-ci-all`.
-  icount:
-    name: icount determinism probe (not a gate)
-    if: >-
-      !cancelled() && needs.qemu.result == 'success' &&
-      (github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'full-ci-all'))
-    runs-on: ubuntu-24.04
-    needs: qemu
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: ./.github/actions/qemu
-      - name: Install pinned toolchain from rust-toolchain.toml
-        run: rustup show active-toolchain || rustup toolchain install
-      - name: Install the WebAssembly target for live components
-        run: rustup target add wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: qemu
-          save-if: false
-      - name: Boot icount-probe twice and compare digests
-        run: cargo xtask icount --shift 3 --boots 2 --timeout 900
-    timeout-minutes: 45
-
   # The M10 exit test's recording names the summary an observe boot built, and
   # `tune ab` refuses it unless a new observe boot builds it again, on another
   # runner. Each of two runners boots observe twice; all four summaries must match.
@@ -513,11 +539,12 @@ jobs:
     name: Observe determinism (${{ matrix.runner }})
     if: >-
       !cancelled() && needs.qemu.result == 'success' &&
+      needs.landed.outputs.tested != 'true' &&
       (github.event_name != 'pull_request' ||
       startsWith(github.head_ref, 'batch/') ||
       contains(github.event.pull_request.labels.*.name, 'full-ci-all'))
     runs-on: ubuntu-24.04
-    needs: qemu
+    needs: [landed, qemu]
     strategy:
       fail-fast: false
       matrix:

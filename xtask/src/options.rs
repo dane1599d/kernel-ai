@@ -13,7 +13,7 @@ pub enum Task {
     Build,
     Run,
     Test,
-    /// Long-running cases (the 10-minute storm), run on demand rather than on every PR.
+    /// Long-running cases (`SOAK_CASES`), run weekly and on demand rather than on every PR.
     Soak,
     /// Only the host scenarios (live components and the edit loop), without QEMU.
     Smoke,
@@ -33,7 +33,6 @@ pub enum Accel {
 pub struct Options {
     pub task: Task,
     pub release: bool,
-    pub spikes: bool,
     pub accel: Accel,
     pub timeout: Duration,
     /// LLM server as HOST:PORT for `run`, for example the Mac mini on the LAN.
@@ -144,7 +143,6 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         task,
         release: false,
-        spikes: task == Task::Test,
         accel: Accel::Auto,
         timeout: Duration::from_secs(match task {
             Task::Soak => SOAK_TIMEOUT_SECS,
@@ -176,7 +174,6 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--release" => options.release = true,
-            "--spikes" => options.spikes = true,
             "--accel" => {
                 let name = rest.next().map(String::as_str);
                 options.wsl = name == Some("wsl");
@@ -360,12 +357,6 @@ fn parse_shard(text: &str) -> Result<(usize, usize), String> {
         .ok_or_else(|| format!("--shard expects K/N with 1 <= K <= N, got {text:?}"))
 }
 
-/// Whether test case `index` (from 0) boots in `shard`: the cases are dealt out
-/// in turn, so each is in exactly one of the N shards, and all are without one.
-pub fn in_shard(shard: Option<(usize, usize)>, index: usize) -> bool {
-    shard.is_none_or(|(k, n)| index % n == k - 1)
-}
-
 /// A memory size in MiB: `2048`, `2048M` or `6G` (any case).
 fn parse_mem(text: &str) -> Result<u64, String> {
     let lower = text.to_ascii_lowercase();
@@ -411,10 +402,9 @@ mod tests {
     }
 
     #[test]
-    fn test_task_enables_spikes_by_default() {
+    fn test_task_picks_its_accelerator_by_default() {
         let options = parse_args(&args(&["test"])).unwrap();
         assert_eq!(options.task, Task::Test);
-        assert!(options.spikes);
         assert_eq!(options.accel, Accel::Auto);
     }
 
@@ -430,7 +420,6 @@ mod tests {
         ]))
         .unwrap();
         assert!(options.release);
-        assert!(!options.spikes);
         assert_eq!(options.accel, Accel::Tcg);
         assert_eq!(options.timeout, Duration::from_secs(5));
     }
@@ -460,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn shards_split_the_cases_exactly_once() {
+    fn a_shard_is_k_of_n_and_for_test_only() {
         let options = parse_args(&args(&["test", "--shard", "2/3"])).unwrap();
         assert_eq!(options.shard, Some((2, 3)));
         for bad in ["0/3", "4/3", "3", "a/b", "1/0"] {
@@ -470,16 +459,11 @@ mod tests {
             );
         }
         assert!(parse_args(&args(&["run", "--shard", "1/2"])).is_err());
-        for index in 0..40 {
-            let hits = (1..=3).filter(|&k| in_shard(Some((k, 3)), index)).count();
-            assert_eq!(hits, 1);
-            assert!(in_shard(None, index));
-        }
     }
 
     #[test]
     fn build_writes_out_and_test_boots_prebuilt_with_its_sha() {
-        let build = parse_args(&args(&["build", "--spikes", "--out", "o"])).unwrap();
+        let build = parse_args(&args(&["build", "--out", "o"])).unwrap();
         assert_eq!(build.out, Some(PathBuf::from("o")));
         let sha = "ab".repeat(32);
         let test = parse_args(&args(&["test", "--prebuilt", "o", "--prebuilt-sha", &sha])).unwrap();
@@ -594,7 +578,6 @@ mod tests {
         let options = parse_args(&args(&["icount", "--shift", "6", "--boots", "3"])).unwrap();
         assert_eq!(options.task, Task::Icount);
         assert_eq!((options.shift, options.boots), (6, 3));
-        assert!(!options.spikes);
         let defaults = parse_args(&args(&["icount"])).unwrap();
         assert_eq!((defaults.shift, defaults.boots), (3, 2));
         assert_eq!(defaults.timeout, Duration::from_secs(ICOUNT_TIMEOUT_SECS));

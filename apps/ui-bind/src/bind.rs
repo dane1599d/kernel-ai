@@ -1,7 +1,7 @@
 //! `kai:ui@0.1.0`'s bindings for every app with a window (`wit/ui.wit`, world
 //! `window-only`): [`View`] is `kai:ui/view` as a [`Sink`], [`event`] lifts what
 //! `kai:ui/input` hands in, and [`input!`](crate::input) binds an app's
-//! [`OnUi`](crate::OnUi) to it. The conversions are `comp-notes-window`'s.
+//! [`OnUi`](crate::OnUi) to it.
 
 use crate::Sink;
 use crate::tree::Entry;

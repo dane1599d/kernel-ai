@@ -33,7 +33,7 @@
 //!
 //! The host checks comphost's, `desktop`'s and `pkg`'s lines.
 
-use crate::agent_desk_tests::{DESK, KEYS_MS, OPEN_MS};
+use crate::agent_desk_tests::{CARD_MS, DESK, window_up};
 use crate::cc_build_tests::{BUILD_MS, SYNC_MS};
 use crate::display::claim;
 use crate::files_tests::ask;
@@ -150,7 +150,7 @@ fn build(case: &str) -> Result<(), &'static str> {
 /// `y` on the card: `pkg` installs the app and starts it, and `undo` takes
 /// it away while its source stays.
 fn allowed(case: &str) -> Result<(), &'static str> {
-    threads::sleep_ms(KEYS_MS);
+    threads::sleep_ms(CARD_MS);
     // "y" on the card: the person's Allow.
     log!("{case}: ready for keys");
     until(case, "the card's answer", STEP_MS, || !ask_box::shown())?;
@@ -160,10 +160,7 @@ fn allowed(case: &str) -> Result<(), &'static str> {
     // The host waits for its window's "shown at" and "opened at" lines, so
     // `undo` must not take the app away before it paints: under TCG comphost
     // takes seconds to load the app after its process starts.
-    until(case, "the app to serve", STEP_MS, || {
-        ipc::server_of(NAME).is_some()
-    })?;
-    threads::sleep_ms(OPEN_MS);
+    window_up(case, NAME)?;
     let installed = generation()?;
     if installed != 2 {
         log!("{case}: packages are generation {installed}");
@@ -280,7 +277,7 @@ fn runs(case: &str, name: &str) -> Result<(), &'static str> {
 
 /// `n` on the card: nothing starts, and packages stay at generation 1.
 fn denied(case: &str) -> Result<(), &'static str> {
-    threads::sleep_ms(KEYS_MS);
+    threads::sleep_ms(CARD_MS);
     // "n" on the card: the person's Deny.
     log!("{case}: ready for keys");
     until(case, "the card's answer", STEP_MS, || !ask_box::shown())?;

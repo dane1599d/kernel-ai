@@ -15,10 +15,10 @@
 //! the app, granted `kai:models` by its name, opens its window and asks for the
 //! list, and comphost gives it `updated`'s (it says so once in its log).
 
-use crate::display::claim;
+use crate::agent_desk_tests::{printed, window_up};
 use crate::ui_tests::DESK;
 use crate::ui_tests::report;
-use crate::{console, log, process, threads};
+use crate::{log, threads};
 use alloc::format;
 use alloc::string::String;
 
@@ -51,10 +51,6 @@ pub fn models_plan() -> String {
     )
 }
 
-const WAIT_MS: u64 = 60_000;
-/// Time for comphost to start the app, paint its first frame and, for the
-/// Monitor, give it a sample, under TCG.
-const OPEN_MS: u64 = 12_000;
 /// Where `desktop` starts the pointer: the middle of 1280x800.
 const START: (i32, i32) = DESK.screen_centre();
 /// An app window's close control: the window is at the first cascade spot, as
@@ -63,30 +59,20 @@ const fn close_at(content_width: i32) -> (i32, i32) {
     DESK.close(0, content_width + 2 * deskgeom::FRAME)
 }
 
-/// Waits for the desktop to take the screen and the app `process` to run, gives
-/// it time to open, and presses the close control of its window, `content_width`
-/// px wide. `never` is what fails the case; `done` is what it logs.
+/// Waits for `process_name`'s window to open, and for what comphost says of the
+/// data the app was `given` if it gets any, and presses the close control of the
+/// window, `content_width` px wide. `done` is what it logs.
 fn window_check(
+    case: &str,
     process_name: &str,
     content_width: i32,
-    never: &'static str,
+    given: Option<&'static str>,
     done: &'static str,
 ) -> Result<(), &'static str> {
-    for _ in 0..WAIT_MS / 50 {
-        let desktop = process::named("desktop").first().map(|&(pid, _)| pid);
-        let shows = desktop.and_then(|pid| {
-            process::with_table(|t| t.iter().position(|p| p.live() && p.pid == pid))
-        });
-        if shows.is_some_and(claim::shows) && !process::named(process_name).is_empty() {
-            break;
-        }
-        threads::sleep_ms(50);
+    window_up(case, process_name)?;
+    if let Some(given) = given {
+        printed(case, given)?;
     }
-    if !console::suspended() {
-        log!("{never}");
-        return Err(never);
-    }
-    threads::sleep_ms(OPEN_MS);
     let close = close_at(content_width);
     report(close.0 - START.0, close.1 - START.1, 0);
     report(0, 0, 1);
@@ -98,27 +84,30 @@ fn window_check(
 
 pub fn monitor_check() -> Result<(), &'static str> {
     window_check(
+        "ui-monitor",
         "monitor-window",
         640,
-        "ui-monitor: the desktop never took the screen",
+        Some("comphost: the first system sample reached the monitor"),
         "ui-monitor: the Monitor's window was shown, and its close control pressed",
     )
 }
 
 pub fn files_check() -> Result<(), &'static str> {
     window_check(
+        "ui-files",
         "files-window",
         720,
-        "ui-files: the desktop never took the screen",
+        None,
         "ui-files: the Files window was shown, and its close control pressed",
     )
 }
 
 pub fn models_check() -> Result<(), &'static str> {
     window_check(
+        "ui-models",
         "models-window",
         640,
-        "ui-models: the desktop never took the screen",
+        Some("comphost: the first model list reached the window"),
         "ui-models: the model manager's window was shown, and its close control pressed",
     )
 }

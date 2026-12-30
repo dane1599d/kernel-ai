@@ -3,7 +3,9 @@
 use super::{ActCase, SelfTest};
 use crate::app_build_tests::Boot as AppBuild;
 
-const DEFAULT_STORM_SECONDS: u64 = 60;
+/// The written length of the timer's and the storm's exit tests, which run
+/// weekly; the boot cases name a shorter one.
+const FULL_SECONDS: u64 = 60;
 
 /// The self-test the command line names. It runs at the top of `kmain`, before
 /// the heap exists, so nothing it calls may allocate.
@@ -16,7 +18,6 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=double-fault" => Some(SelfTest::DoubleFault),
             "test=write-protect" => Some(SelfTest::WriteProtect),
             "test=stack-overflow" => Some(SelfTest::StackOverflow),
-            "test=timer" => Some(SelfTest::Timer),
             "test=keyboard" => Some(SelfTest::Keyboard),
             "test=pointer" => Some(SelfTest::Pointer),
             "test=display" => Some(SelfTest::Display),
@@ -253,10 +254,16 @@ pub fn from_cmdline(cmdline: &str) -> SelfTest {
             "test=net-grant" => Some(SelfTest::NetGrant),
             "test=wait-reads" => Some(SelfTest::WaitReads),
             "test=entropy-boots" => Some(SelfTest::EntropyBoots),
-            other => other.strip_prefix("test=storm").map(|rest| {
-                let seconds = rest.strip_prefix('-').and_then(|s| s.parse().ok());
-                SelfTest::Storm(seconds.unwrap_or(DEFAULT_STORM_SECONDS))
-            }),
+            other => seconds(other, "test=timer")
+                .map(SelfTest::Timer)
+                .or_else(|| seconds(other, "test=storm").map(SelfTest::Storm)),
         })
         .unwrap_or(SelfTest::None)
+}
+
+/// The length `name` or `name-SECONDS` asks for.
+fn seconds(arg: &str, name: &str) -> Option<u64> {
+    let rest = arg.strip_prefix(name)?;
+    let asked = rest.strip_prefix('-').and_then(|s| s.parse().ok());
+    Some(asked.unwrap_or(FULL_SECONDS))
 }

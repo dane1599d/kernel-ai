@@ -37,7 +37,7 @@
 //! Every key is the case's own (`claim_tests::type_keys`), as `desk-sends`
 //! types; the host sends none.
 
-use crate::agent_desk_tests::{START, TERM_TITLE, click, wait};
+use crate::agent_desk_tests::{START, TERM_OPENED, TERM_TITLE, click, printed, wait};
 use crate::claim_tests::{type_keys, type_text};
 use crate::display::claim;
 use crate::files_tests::ask;
@@ -75,10 +75,6 @@ const MAX_YES: usize = 5;
 const STEPS_MS: u64 = 300_000;
 const POLL_MS: u64 = 200;
 const CALL_MS: u64 = 60_000;
-/// Time for the planner's `say` to close the goal ("goals: goal 1 done")
-/// before the case ends: the boot ends with the case, and xtask needs the line.
-/// A planning job and a few of the agent's one-second turns, under TCG too.
-const DONE_MS: u64 = 30_000;
 /// The goal's deadline is a minute from the person's yes, so 75% is at 45 s: this
 /// is past it, and past the check-in's trip through the shell to `desktop`, but
 /// not past the deadline (the goal pauses there). The yes itself is part of it.
@@ -169,8 +165,7 @@ fn open_terminal(at: &mut (i32, i32)) -> Result<(), &'static str> {
             && !process::named("term").is_empty()
             && !process::named("goals").is_empty()
     })?;
-    // term opens its window with its first call.
-    threads::sleep_ms(3_000);
+    printed(CASE, TERM_OPENED)?;
     click(at, TERM_TITLE);
     wait(
         CASE,
@@ -245,7 +240,7 @@ pub fn check() -> Result<(), &'static str> {
     if !exists(BEFORE) || exists(AFTER) {
         return Err("goal-run: undo goals did not put a.txt back");
     }
-    threads::sleep_ms(DONE_MS);
+    printed(CASE, "goals: goal 1 done")?;
     log!(
         "goal-run: the goal ran two steps unattended, asked for the third, ran it on y, and undo goals put it back"
     );
@@ -329,7 +324,7 @@ pub fn answer() -> Result<(), &'static str> {
     if !ended {
         return Err("goal-answer: goal 1 did not end after its answer");
     }
-    threads::sleep_ms(DONE_MS);
+    printed(CASE, "goals: goal 1 done")?;
     log!("{CASE}: the answer went to the planner and the goal ended");
     Ok(())
 }

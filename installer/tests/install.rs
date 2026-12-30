@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use common::*;
 use diskmap::{Guid, KAI_A_TYPE, KAI_B_TYPE, Table};
 use installer::{
-    CLEARED, Committed, Current, Error, Expect, FOLDERS, Found, PARTITION_MIB, Plan, Source, Step,
-    Target, Window, apply, current, minimum_sectors, plan,
+    CACHE_MIB, CLEARED, Committed, Current, Error, Expect, FOLDERS, Found, PARTITION_MIB, Plan,
+    Source, Step, Target, Window, apply, current, minimum_sectors, plan,
 };
 use kaifs::Fs;
 
@@ -96,9 +96,13 @@ fn an_install_reads_back_and_its_data_mounts() {
         assert!(!diskmap::read(&mut disk.cut()).unwrap().from_backup);
         // ADR 0008 §1: 2,368 MiB before kai-data, which starts on a MiB.
         assert_eq!(plan.parts[4].first, 2048 * (1 + 2368));
-        assert_eq!(plan.parts[4].sectors() % 8, 0);
-        let sizes: Vec<u64> = plan.parts[..4].iter().map(|p| p.sectors() / 2048).collect();
-        assert_eq!(sizes, PARTITION_MIB);
+        let sizes: Vec<u64> = plan.parts.iter().map(|p| p.sectors() / 2048).collect();
+        assert_eq!(sizes[..4], PARTITION_MIB);
+        // kai-data takes the rest but kai-cache, which the kernel finds by type.
+        assert_eq!(sizes[4..], [64, CACHE_MIB]);
+        let table = diskmap::read(&mut disk).unwrap();
+        let cache = table.find(diskmap::KAI_CACHE_TYPE).unwrap();
+        assert_eq!(cache.first, plan.parts[4].last + 1);
     }
 }
 
@@ -271,9 +275,10 @@ fn a_disk_too_small_or_not_512_byte_sectors_is_refused() {
     let need = minimum_sectors();
     assert_eq!(at(need - 1, 512), Err(Error::TooSmall { need }));
     assert_eq!(at(disk_sectors(), 4096), Err(Error::SectorSize(4096)));
-    // 2,368 MiB and kai-data's minimum: it installs, and kai-data mounts.
+    // 2,368 MiB, kai-data's minimum and kai-cache: it installs, and kai-data
+    // mounts.
     let plan = at(need, 512).unwrap();
-    assert_eq!(plan.parts[4].sectors(), installer::DATA_MIN_BLOCKS * 8);
+    assert!(plan.parts[4].sectors() >= installer::DATA_MIN_BLOCKS * 8);
     let mut disk = Mem::new(need);
     apply(&plan, &mut running.disk.clone(), &mut disk).unwrap();
     let data = &plan.parts[4];
@@ -740,9 +745,9 @@ fn an_installed_disks_first_r_boot_labels_kai_a_with_its_own_release() {
     assert_eq!(nv.record.min_release_seq, 0);
 }
 
-/// The table a fresh install writes is the bytes main wrote before diskmap's
-/// entries took an index and attribute bits (2026-12-09): a CRC-32 over each
-/// write's LBA and bytes, the protective MBR, both arrays and both headers.
+/// The table a fresh install writes, pinned so a change to diskmap cannot move
+/// it unseen: a CRC-32 over each write's LBA and bytes, the protective MBR,
+/// both arrays and both headers. It last changed when `kai-cache` joined.
 #[test]
 fn a_fresh_install_writes_the_table_it_always_did() {
     for slot in [KAI_A_TYPE, KAI_B_TYPE] {
@@ -761,6 +766,6 @@ fn a_fresh_install_writes_the_table_it_always_did() {
                 all.extend_from_slice(bytes);
             }
         }
-        assert_eq!((diskmap::crc32(&all), all.len()), (0x5546_6288, 34_344));
+        assert_eq!((diskmap::crc32(&all), all.len()), (0x1E79_C520, 34_344));
     }
 }

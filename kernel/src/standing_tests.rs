@@ -32,6 +32,7 @@
 //! - Allowed again, `rules_remove <id>` ends it the same way, its id read
 //!   from the shell's `rules`.
 
+use crate::agent_desk_tests::window_up;
 use crate::display::claim;
 use crate::pointer::{self, Event, Motion, Source};
 use crate::ui_tests::{APP_FRAME_W, DESK};
@@ -59,8 +60,6 @@ const RULE: &str =
 const WAIT_MS: u64 = 60_000;
 /// Time for `desktop` to take each pointer step in.
 const STEP_MS: u64 = 400;
-/// Time for comphost to start the app and paint its first frame under TCG.
-const OPEN_MS: u64 = 10_000;
 /// A call to Notes or the supervisor: a suspend saves the app's state.
 const CALL_MS: u64 = 60_000;
 /// Where `desktop` starts the pointer: the middle of 1280x800.
@@ -161,7 +160,7 @@ pub fn check() -> Result<(), &'static str> {
     wait("desktop, its trusted layer and Notes", || {
         claim::showing() && ask_box::alive() && !process::named(APP).is_empty()
     })?;
-    threads::sleep_ms(OPEN_MS);
+    window_up("desk-standing", APP)?;
     let add = "kai-call 1\nfunc app:notes/actions@1.0.0#add\nargs {text: \"buy milk\"}\n";
     if !notes(add)?.contains("ok(1)") {
         return Err("desk-standing: the note was not added");
@@ -255,7 +254,7 @@ pub fn undo_check() -> Result<(), &'static str> {
     wait("desktop, its trusted layer and Notes", || {
         claim::showing() && ask_box::alive() && !process::named(APP).is_empty()
     })?;
-    threads::sleep_ms(OPEN_MS);
+    window_up("desk-standing-undo", APP)?;
     let shell = pid_of("shell")?;
     let holds = || {
         slot_of(shell)
@@ -331,7 +330,7 @@ pub fn refused_check() -> Result<(), &'static str> {
     wait("desktop, its trusted layer and Notes", || {
         claim::showing() && ask_box::alive() && !process::named(APP).is_empty()
     })?;
-    threads::sleep_ms(OPEN_MS);
+    window_up("desk-standing-refused", APP)?;
     let add = alloc::format!(
         "kai-call 1\nfunc app:notes/actions@1.0.0#add\nargs {{text: \"{INJECTED}\"}}\n"
     );
