@@ -3,10 +3,10 @@
 //!
 //! **check()** reads every node and record reachable from the live tree, each
 //! snapshot and the volume table, and the allocator's chain. Each must verify;
-//! a node is its items and zeros, nothing past them; keys lie in order and
-//! inside their parents' bounds; levels step down; every node off a tree's
-//! rightmost path is at least a quarter full; record lengths are sound. No
-//! pointer is born after the node that holds it, no tree's root
+//! past a node's items its block is zero; keys lie in order and inside their
+//! parents' bounds; levels step down; every node off a tree's rightmost path is
+//! at least a quarter full; record lengths are sound. No pointer is born after
+//! the node that holds it, no tree's root
 //! after the tree's generation, and no block is reached with two births: a
 //! writer frees a replaced block only when its pointer says it was born after
 //! the newest snapshot, so a pointer that lies about its birth would have it
@@ -379,13 +379,12 @@ fn read_summary<D: BlockDev>(
     cache: &mut Cache,
 ) -> Result<Rc<Summary>, String> {
     let key = (ptr.addr, ptr.csum, leaves.tag());
-    let node = io
-        .load_node(ptr)
+    let (node, block) = io
+        .load_node_block(ptr)
         .map_err(|e| format!("node {}: {e:?}", ptr.addr))?;
-    // The block has the checksum `ptr` gives, so these differ only when the
-    // block is not what a writer makes of the node: an item count that is too
-    // low reads well, and leaves the items it hides behind it.
-    if io.kind.sum(&node.encode()) != ptr.csum {
+    // An item count that is too low reads well, and leaves the items it hides
+    // behind it.
+    if block[node.bytes()..].iter().any(|&b| b != 0) {
         return Err(format!(
             "node {}: bytes its items do not account for",
             ptr.addr

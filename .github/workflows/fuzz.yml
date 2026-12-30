@@ -42,9 +42,11 @@
 # the crates' host tests also run, and the P3 targets' corpora are seeded with
 # their hostile tests' samples. Weekly, every target for 300 s, and on demand
 # (Actions tab, "Fuzz", Run workflow), on a GitHub runner, never on a
-# developer's PC. A crash's input and report are kept as an artifact for 14
-# days and nowhere else: this repository is public, its logs too, and a crash may
-# be a security hole.
+# developer's PC. This repository is public, its logs too, and a crash may be a
+# security hole, so a crash's input and report are only in the run's artifact.
+# Anyone signed in to GitHub can still download that. It is kept GitHub's 90
+# days all the same, because a failed run tells nobody: someone has to read
+# `gh run list --workflow fuzz.yml`.
 name: Fuzz
 
 on:
@@ -215,4 +217,3 @@ jobs:
           path: |
             fuzz/artifacts
             fuzz.log
-          retention-days: 14

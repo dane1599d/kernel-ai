@@ -231,7 +231,7 @@ pub fn edited(mut rest: &[u8], sign: bool) -> (MemDisk, Vec<Vec<u8>>) {
     (disk, values)
 }
 
-fn readers(mut disk: MemDisk, values: &[Vec<u8>]) {
+pub fn readers(mut disk: MemDisk, values: &[Vec<u8>]) {
     if let Ok(slots) = format::read_rings(&mut disk) {
         rings_hold(&mut disk, &slots);
     }
@@ -329,8 +329,12 @@ fn walk(fs: &mut Fs<MemDisk>) -> Result<Files, Error> {
 }
 
 /// Writes [`WRITTEN`] to a new file in home's root, in one action: its inode,
-/// or `None` when the disk is full, read-only or already has the name.
+/// or `None` when the disk has no home (`system` alone is a sound disk), is
+/// full or read-only, or already has the name.
 fn write(fs: &mut Fs<MemDisk>) -> Result<Option<u64>, Error> {
+    if fs.volumes().iter().all(|(id, _)| *id != HOME) {
+        return Ok(None);
+    }
     let ok = |e: &Error| matches!(e, Error::NoSpace | Error::ReadOnly | Error::Exists);
     let done = (|| {
         fs.set_volume(HOME)?;
